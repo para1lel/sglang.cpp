@@ -192,7 +192,7 @@ void run(const std::vector<Input>& inputs, const std::vector<Dispatch>& expected
     };
     const bool scheduled = execute_partial_projection_groups(
         grants[0].data(), count, cudaStreamPerThread, stats, schedule, min_rows, gqa_rank_geometry,
-        0, false, true, ranked);
+        PrefillStagingPlan(), true, ranked);
     need(scheduled == !expected.empty() && observed.size() == expected.size(),
          "Unexpected dispatch count");
     for (std::size_t step = 0; step < expected.size(); ++step) {
@@ -211,6 +211,34 @@ void run(const std::vector<Input>& inputs, const std::vector<Dispatch>& expected
     }
     need(stats.layerwise_prefill_rows == rows && stats.layerwise_prefill_groups == groups,
          "Incorrect grouped row accounting");
+}
+
+void check_resident_extents() {
+    const DeviceScope device(0);
+    Request first(0);
+    Request second(0);
+    first.cached_gqa_tokens = 64896;
+    second.cached_gqa_tokens = 90001;
+    PrefillGrant grants[]{
+        {&first, nullptr, 65536, 2432, 1024, 2432, nullptr, nullptr},
+        {&second, nullptr, 90001, 383, 1024, 383, nullptr, nullptr},
+    };
+    auto staging = plan_prefill_gqa_staging(0, grants, 2);
+    need(staging.preferred.visible == 67968 && staging.fallback.visible == 67584 &&
+             staging.preferred.resident && staging.fallback.resident,
+         "Resident extent excludes an eligible final tile");
+    grants[1].rows = 384;
+    staging = plan_prefill_gqa_staging(0, grants, 2);
+    need(staging.preferred.visible == 90385 && staging.fallback.visible == 67584,
+         "Mixed resident extent omits the longer unaligned tail");
+    staging = plan_prefill_gqa_staging(66560, grants + 1, 1);
+    need(staging.preferred.visible == 90385 && staging.fallback.visible == 66560 &&
+             staging.preferred.resident && !staging.fallback.resident,
+         "Resident extension displaced the original serial extent");
+    staging = plan_prefill_gqa_staging(0, grants + 1, 1);
+    need(staging.preferred.visible == 90385 && staging.fallback.visible == 90385 &&
+             staging.preferred.resident && staging.fallback.resident,
+         "Resident-only partial staging changed its prior extent");
 }
 }
 
@@ -287,18 +315,18 @@ void check_tp2_prefill_plan() {
             {&second, nullptr, 65536, 1024, 1024, 1024, nullptr, nullptr},
             {&third, nullptr, 8192, 1024, 1024, 1024, nullptr, nullptr},
         };
-        need(resident_gqa_staging_visible(grants, 3) == 66024, "Resident lane extent mismatch");
+        need(plan_prefill_gqa_staging(0, grants, 3).preferred.visible == 66024,
+             "Resident lane extent mismatch");
         need(wants_resident_gqa_staging(65535, 65000, 384) &&
                  !wants_resident_gqa_staging(65535, 65000, 383),
              "Resident row boundary mismatch");
         second.cached_gqa_tokens = 65536;
         grants[1].rows = 991;
-        need(resident_gqa_staging_visible(grants, 3) == 66024 &&
-                 resident_gqa_staging_visible(grants + 1, 1) == 66527 &&
-                 resident_gqa_staging_visible(grants + 1, 1, true) == 0,
-             "Optional partial staging displaced the original extent");
+        const auto staging = plan_prefill_gqa_staging(0, grants, 3);
+        need(staging.preferred.visible == 66527 && staging.fallback.visible == 66024,
+             "Optional partial staging lost the original extent");
         grants[1].rows = 992;
-        need(resident_gqa_staging_visible(grants, 3) == 66528,
+        need(plan_prefill_gqa_staging(0, grants, 3).fallback.visible == 66528,
              "Original resident staging boundary changed");
         grants[1].rows = 1024;
         grants[0].position = grants[2].position;
@@ -308,5 +336,6 @@ void check_tp2_prefill_plan() {
         grants[1].position = grants[0].position;
         need(can_batch_staged_gqa(grants, 2), "Equal-position staged GQA pair declined");
     }
+    check_resident_extents();
     std::cout << "TP2 causal planner, peer grant ownership and token boundaries passed\n";
 }

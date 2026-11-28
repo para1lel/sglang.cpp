@@ -303,14 +303,17 @@ void Chunk::gqa_gate() const {
 
 PrefillGqaStaging select_gqa_staging(const PrefillWorkspace& target,
                                      const PrefillWorkspace* counterpart) {
-    if (counterpart != nullptr && counterpart->long_gqa_staging().keys == nullptr) {
-        return {};
+    auto scratch = target.long_gqa_staging();
+    bool resident = target.resident_gqa_staging();
+    if (counterpart != nullptr) {
+        const auto peer = counterpart->long_gqa_staging();
+        if (peer.keys == nullptr)
+            return {};
+        scratch.key_bytes = std::min(scratch.key_bytes, peer.key_bytes);
+        scratch.value_bytes = std::min(scratch.value_bytes, peer.value_bytes);
+        resident = resident && counterpart->resident_gqa_staging();
     }
-    return {
-        target.long_gqa_staging(),
-        target.resident_gqa_staging() &&
-            (counterpart == nullptr || counterpart->resident_gqa_staging()),
-    };
+    return {scratch, resident};
 }
 
 Chunk::Chunk(PrefillProjections projections, const TileBuffers& buffers, int position,

@@ -23,8 +23,8 @@ struct PrefillSegment {
 
 int long_serial_visible(const PrefillGrant* grants, int count, bool grouped);
 bool wants_resident_gqa_staging(int cached_tokens, int position, int rows);
-int resident_gqa_staging_visible(const PrefillGrant* grants, int count,
-                                 bool serial_staging = false);
+PrefillStagingPlan plan_prefill_gqa_staging(int serial_visible, const PrefillGrant* grants,
+                                            int count);
 
 void validate_prefill_tile(const PrefillGrant& grant, const PrefillWorkspace& workspace,
                            int capacity);
@@ -43,6 +43,6 @@ bool execute_partial_projection_groups(const PrefillGrant* grants, int count, cu
                                        const PartialProjectionSchedule& schedule,
                                        int min_rows = min_partial_prefill_rows,
                                        GqaGeometry staged_geometry = gqa_rank_geometry,
-                                       int staged_visible = 0, bool resident_staging = false,
+                                       PrefillStagingPlan staging = PrefillStagingPlan(),
                                        bool whole_tiles = true, bool ranked = false);
 }

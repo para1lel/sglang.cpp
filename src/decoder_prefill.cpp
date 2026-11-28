@@ -77,9 +77,8 @@ void each_prefill_segment(const PrefillGrant* grants, int count, int offset, Run
 template <typename Group, typename Native, typename Prepare>
 bool schedule_projection_groups(const PrefillGrant* grants, int count, cudaStream_t stream,
                                 DecoderBatchStepStats& stats, Group group, Native native,
-                                Prepare prepare, int min_rows, int staged_visible,
-                                GqaGeometry geometry, bool resident_staging, bool whole_tiles,
-                                bool ranked = false) {
+                                Prepare prepare, int min_rows, GqaGeometry geometry,
+                                PrefillStagingPlan staging, bool whole_tiles, bool ranked = false) {
     struct Callbacks {
         Group group;
         Native native;
@@ -104,8 +103,7 @@ bool schedule_projection_groups(const PrefillGrant* grants, int count, cudaStrea
         },
     };
     return execute_partial_projection_groups(grants, count, stream, stats, schedule, min_rows,
-                                             geometry, staged_visible, resident_staging,
-                                             whole_tiles, ranked);
+                                             geometry, staging, whole_tiles, ranked);
 }
 struct PrefillGroupPlan {
     bool native = false;
@@ -466,7 +464,7 @@ bool decoder::try_prefill_projection_groups(
     if (count == 0)
         return false;
     if (!model.backend.tensor_core_prefill) return false;
-    const int resident_visible = resident_gqa_staging_visible(grants, count);
+    const auto staging = plan_prefill_gqa_staging(0, grants, count);
     return schedule_projection_groups(
         grants, count, stream, stats,
         [&](const PrefillSegment*, const PrefillGrant* group, PrefillGroup rows,
@@ -476,8 +474,8 @@ bool decoder::try_prefill_projection_groups(
         [&](int, const PrefillGrant* grant, PrefillWorkspace& workspace, int capacity, int offset) {
             enqueue_native_prefill_grants(model, grant, 1, workspace, capacity, offset);
         },
-        [](int, bool&) { return true; }, min_partial_prefill_rows, resident_visible,
-        gqa_full_geometry, resident_visible != 0, model.backend.paired_prefill);
+        [](int, bool&) { return true; }, min_partial_prefill_rows, gqa_full_geometry, staging,
+        model.backend.paired_prefill);
 }
 
 void Decoder::Model::prefill_chunk(Request& request, const int* tokens, int rows, int position,
@@ -612,8 +610,7 @@ bool try_prefill_projection_groups_tp(const DecoderModel& model, const DecoderMo
                                       TensorParallel& group, DecoderBatchStepStats& stats) {
     if (!model.backend.tensor_core_prefill || !peer.backend.tensor_core_prefill) return false;
     const int legacy_visible = long_serial_visible(grants, count, true);
-    const int resident_visible = resident_gqa_staging_visible(grants, count, legacy_visible != 0);
-    const int staged_visible = std::max(resident_visible, legacy_visible);
+    const auto staging = plan_prefill_gqa_staging(legacy_visible, grants, count);
     std::optional<PrefillWorkspace> peer_workspace;
     const auto scheduled = schedule_projection_groups(
         grants, count, stream, stats,
@@ -644,12 +641,11 @@ bool try_prefill_projection_groups_tp(const DecoderModel& model, const DecoderMo
                 peer_workspace->close();
                 check(cudaStreamSynchronize(peer_stream), "Release provisional peer prefill");
             }
-            peer_workspace.emplace(peer_stream, capacity, gqa_rank_geometry, staged_visible,
-                                   resident_visible != 0);
+            peer_workspace.emplace(peer_stream, capacity, gqa_rank_geometry, staging);
             resident = resident && peer_workspace->resident_gqa_staging();
             return peer_workspace->data() != nullptr;
         },
-        prefill_chunk_rows, staged_visible, gqa_rank_geometry, resident_visible != 0,
+        prefill_chunk_rows, gqa_rank_geometry, staging,
         model.backend.paired_prefill && peer.backend.paired_prefill, true);
     if (peer_workspace) {
         const DeviceScope scope(peer.device);
@@ -672,11 +668,11 @@ void Decoder::Model::prefill_grants(const PrefillGrant* grants, int count, cudaS
     for (int index = 0; index < count; ++index) {
         capacity = std::max(capacity, grants[index].tile_rows);
     }
-    const int staged_visible =
-        backend.tensor_core_prefill ? resident_gqa_staging_visible(grants, count) : 0;
+    const auto staging = backend.tensor_core_prefill ? plan_prefill_gqa_staging(0, grants, count)
+                                                     : PrefillStagingPlan{};
     std::optional<PrefillWorkspace> workspace(std::in_place, stream, capacity, gqa_full_geometry,
-                                              staged_visible, staged_visible != 0);
-    if (!workspace->data() && capacity > prefill_chunk_rows) {
+                                              staging);
+    if (workspace->data() == nullptr && capacity > prefill_chunk_rows) {
         workspace.emplace(stream, prefill_chunk_rows);
     }
     stats.prefill_workspace_bytes = std::max(stats.prefill_workspace_bytes, workspace->bytes());
@@ -702,18 +698,15 @@ void Decoder::Model::prefill_grants_tp(const Model& peer, const PrefillGrant* gr
     }
     const bool tensor_core = backend.tensor_core_prefill && peer.backend.tensor_core_prefill;
     const int legacy_visible = tensor_core ? long_serial_visible(grants, count, false) : 0;
-    const int resident_visible =
-        tensor_core ? resident_gqa_staging_visible(grants, count, legacy_visible != 0) : 0;
-    const int staged_visible = std::max(resident_visible, legacy_visible);
+    const auto staging = tensor_core ? plan_prefill_gqa_staging(legacy_visible, grants, count)
+                                     : PrefillStagingPlan{};
     std::optional<PrefillWorkspace> workspace;
     std::optional<PrefillWorkspace> peer_workspace;
     for (;;) {
-        workspace.emplace(stream, capacity, gqa_rank_geometry, staged_visible,
-                          resident_visible != 0);
+        workspace.emplace(stream, capacity, gqa_rank_geometry, staging);
         if (workspace->data() != nullptr || capacity == 1) {
             const DeviceScope scope(peer.device);
-            peer_workspace.emplace(peer_stream, capacity, gqa_rank_geometry, staged_visible,
-                                   resident_visible != 0);
+            peer_workspace.emplace(peer_stream, capacity, gqa_rank_geometry, staging);
             if (capacity == 1 || peer_workspace->data() != nullptr)
                 break;
         }

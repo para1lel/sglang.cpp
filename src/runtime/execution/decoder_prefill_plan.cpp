@@ -273,11 +273,15 @@ int resident_gqa_extent(int min_rows, const PrefillGrant* grants, int count) {
 
 }
 
-int resident_gqa_staging_visible(const PrefillGrant* grants, int count, bool serial_staging) {
+PrefillStagingPlan plan_prefill_gqa_staging(int serial_visible, const PrefillGrant* grants,
+                                            int count) {
+    const int resident = resident_gqa_extent(staged_resident_min_rows, grants, count);
     const int existing = resident_gqa_extent(staged_serial_min_rows, grants, count);
-    if (existing != 0 || serial_staging)
-        return existing;
-    return resident_gqa_extent(staged_resident_min_rows, grants, count);
+    const int original = existing == 0 && serial_visible == 0 ? resident : existing;
+    return {
+        {std::max(resident, serial_visible), resident != 0},
+        {std::max(original, serial_visible), original != 0},
+    };
 }
 
 void validate_prefill_tile(const PrefillGrant& grant, const PrefillWorkspace& workspace,
@@ -317,8 +321,8 @@ void validate_ranked_prefill_grants(std::array<const PrefillGrant*, 2> ranks, in
 bool execute_partial_projection_groups(const PrefillGrant* grants, int count, cudaStream_t stream,
                                        DecoderBatchStepStats& stats,
                                        const PartialProjectionSchedule& schedule, int min_rows,
-                                       GqaGeometry staged_geometry, int staged_visible,
-                                       bool resident_staging, bool whole_tiles, bool ranked) {
+                                       GqaGeometry staged_geometry, PrefillStagingPlan staging,
+                                       bool whole_tiles, bool ranked) {
     if (count == 0)
         return false;
     if (count < 0 || count > decoder_batch_max_lanes) {
@@ -336,7 +340,7 @@ bool execute_partial_projection_groups(const PrefillGrant* grants, int count, cu
     bool resident = false;
     std::optional<PrefillWorkspace> workspace;
     const auto prepare = [&](int capacity, bool require_resident) {
-        workspace.emplace(stream, capacity, staged_geometry, staged_visible, resident_staging);
+        workspace.emplace(stream, capacity, staged_geometry, staging);
         if (workspace->data() == nullptr)
             return false;
         resident = workspace->resident_gqa_staging();
@@ -355,14 +359,14 @@ bool execute_partial_projection_groups(const PrefillGrant* grants, int count, cu
             return false;
         const int capacity = std::max(grouped_capacity, serial_capacity);
         int resident_capacity = 0;
-        if (resident_staging && max_rows >= 3 * batch_prefill_tile_rows) {
+        if (staging.fallback.resident && max_rows >= 3 * batch_prefill_tile_rows) {
             cursor.resident = true;
             resident_capacity = projection_capacity(cursor);
             if (resident_capacity > capacity && prepare(resident_capacity, true))
                 break;
         }
         if (prepare(capacity, false)) {
-            resident = resident && resident_capacity <= capacity;
+            resident = staging.fallback.resident && resident && resident_capacity <= capacity;
             break;
         }
         constexpr int pair_rows = 2 * batch_prefill_tile_rows;

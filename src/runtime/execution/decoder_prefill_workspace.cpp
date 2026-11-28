@@ -64,7 +64,7 @@ void decoder::reclaim_prefill_workspaces(int device) {
 }
 
 PrefillWorkspace::PrefillWorkspace(cudaStream_t stream, int capacity, GqaGeometry staged_geometry,
-                                   int staged_visible, bool resident_staging)
+                                   PrefillStagingPlan staging)
     : stream_(stream), capacity_(capacity) {
     const int staged_kv_heads = staged_geometry.kv_heads;
     if (stream == nullptr || capacity < 1 || capacity > grouped_prefill_max_rows ||
@@ -82,39 +82,40 @@ PrefillWorkspace::PrefillWorkspace(cudaStream_t stream, int capacity, GqaGeometr
     const auto base = prefill_workspace_bytes(capacity);
     constexpr std::size_t alignment = 128;
     const auto offset = (base + alignment - 1) / alignment * alignment;
-    const auto visible = std::clamp(staged_visible, 0, text_attention_max_tokens);
-    const auto pages = (visible + mxfp8_page_size - 1) / mxfp8_page_size;
-    const auto page_heads = static_cast<std::size_t>(pages) * staged_kv_heads;
+    const auto page_heads_for = [staged_kv_heads](int extent) {
+        const auto visible = std::clamp(extent, 0, text_attention_max_tokens);
+        const auto pages = (visible + mxfp8_page_size - 1) / mxfp8_page_size;
+        return static_cast<std::size_t>(pages) * staged_kv_heads;
+    };
     constexpr std::size_t bytes_per_page_head =
         static_cast<std::size_t>(mxfp8_page_size) * mxfp8_head_dim * sizeof(__nv_bfloat16);
     static_assert(bytes_per_page_head % alignment == 0);
-    const auto plane = page_heads * bytes_per_page_head;
-    const auto values = plane + page_heads * sizeof(int);
-    auto bytes = plane ? offset + plane + values : base;
-    void* data = nullptr;
-    try {
-        data = arena_->allocate(bytes);
-    } catch (const CudaError& error) {
-        if (error.status != cudaErrorMemoryAllocation)
-            throw;
-        if (plane == 0)
-            return;
-        bytes = base;
+    const auto allocate = [&](std::size_t page_heads, bool resident) {
+        const auto plane = page_heads * bytes_per_page_head;
+        const auto values = plane + (page_heads * sizeof(int));
+        const auto bytes = plane != 0 ? offset + plane + values : base;
         try {
-            data = arena_->allocate(bytes);
-        } catch (const CudaError& fallback) {
-            if (fallback.status != cudaErrorMemoryAllocation)
+            data_ = arena_->allocate(bytes);
+        } catch (const CudaError& error) {
+            if (error.status != cudaErrorMemoryAllocation)
                 throw;
-            return;
+            return false;
         }
-    }
-    data_ = data;
-    bytes_ = bytes;
-    if (bytes != base) {
-        auto* keys = static_cast<std::byte*>(data) + offset;
-        staging_ = {keys, plane, keys + plane, values};
-        resident_staging_ = resident_staging;
-    }
+        bytes_ = bytes;
+        if (plane != 0) {
+            auto* keys = static_cast<std::byte*>(data_) + offset;
+            staging_ = {keys, plane, keys + plane, values};
+            resident_staging_ = resident;
+        }
+        return true;
+    };
+    const auto preferred = page_heads_for(staging.preferred.visible);
+    if (allocate(preferred, staging.preferred.resident) || preferred == 0)
+        return;
+    const auto fallback = page_heads_for(staging.fallback.visible);
+    if (fallback != 0 && fallback < preferred && allocate(fallback, staging.fallback.resident))
+        return;
+    allocate(0, false);
 }
 
 std::size_t PrefillWorkspace::bytes() const { return bytes_; }

@@ -75,11 +75,21 @@ struct PrefillProjections {
     void project_seed_fc(Bf16Weight weight, const Bf16* input, Bf16* output) const;
 };
 
+struct PrefillStagingExtent {
+    int visible = 0;
+    bool resident = false;
+};
+
+struct PrefillStagingPlan {
+    PrefillStagingExtent preferred;
+    PrefillStagingExtent fallback;
+};
+
 class PrefillWorkspace {
 public:
   PrefillWorkspace(cudaStream_t stream, int capacity,
-                   GqaGeometry staged_geometry = gqa_rank_geometry, int staged_visible = 0,
-                   bool resident_staging = false);
+                   GqaGeometry staged_geometry = gqa_rank_geometry,
+                   PrefillStagingPlan staging = PrefillStagingPlan());
   ~PrefillWorkspace();
   PrefillWorkspace(const PrefillWorkspace&) = delete;
   PrefillWorkspace& operator=(const PrefillWorkspace&) = delete;

@@ -102,6 +102,9 @@ struct DecoderBatch::State {
     void publish_prefill_checkpoint(Lane& lane, const PrefillCheckpoint& local,
                                     const PrefillCheckpoint* peer);
     ResidentPrefixRead prepare_resident_read(const Lane& lane) const;
+    void register_prefix_restore(Lane& lane, const PrefixCacheRead& read,
+                                 const PrefixSnapshots& snapshots,
+                                 const PrefixRestoreExtent* extent = nullptr) const;
     void apply_resident_read(Lane& lane, const ResidentPrefixRead& hit);
     void initialize_resident_prefix(Lane& lane);
     bool stage_resident_restore(Lane& lane) const;

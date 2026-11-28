@@ -97,27 +97,6 @@ void DecoderBatch::TpDriver::reset_peer_cold(decoder::Lane& lane) const {
                    "Reset peer decoder after failed prefix restore");
 }
 
-void DecoderBatch::TpDriver::register_prefix_restore(
-    decoder::Lane& lane, const std::shared_ptr<const decoder::PrefixCacheRead>& read,
-    cudaStream_t stream, const decoder::PrefixSnapshots& snapshots,
-    const decoder::PrefixRestoreExtent* extent) const {
-    auto view =
-        decoder::restore_prefix_view(*lane.request, *read, stream, lane.draft.get(),
-                                     &decoder::tp2_prefix_layouts()[0], snapshots[0], extent);
-
-    std::optional<decoder::PendingBatchPrefix> peer;
-    {
-        decoder::DeviceScope peer_scope(tp.peer_device);
-        peer.emplace(decoder::restore_prefix_view(
-            *lane.peer_request, *read, tp.peer_stream, lane.peer_draft.get(),
-            &decoder::tp2_prefix_layouts()[1], snapshots[1], extent));
-    }
-    lane.prefix = std::make_unique<decoder::PendingBatchPrefix>(std::move(view));
-    lane.peer_prefix = std::make_unique<decoder::PendingBatchPrefix>(std::move(*peer));
-    lane.prefix->completion = lane.options.restore_prefix(lane.prefix->command);
-    lane.peer_prefix->completion = lane.options.restore_prefix(lane.peer_prefix->command);
-}
-
 void DecoderBatch::TpDriver::finish_peer_restore(decoder::Lane& lane) const {
     if (!lane.peer_prefix) return;
     decoder::DeviceScope peer(tp.peer_device);

@@ -136,7 +136,6 @@ void DecoderBatch::State::initialize_request_workspace(Lane& lane, int slot) {
 }
 
 void DecoderBatch::State::initialize_prefix(Lane& lane, ResidentPrefixRead& reuse) {
-    auto* const stream = execution.stream();
     const auto& opts = lane.options;
     auto read = lane.prefill_lookup;
     if (lane.resident_prefix) {
@@ -155,13 +154,7 @@ void DecoderBatch::State::initialize_prefix(Lane& lane, ResidentPrefixRead& reus
                 read = std::move(attention);
             }
         }
-        if (tp_driver) {
-            tp_driver->register_prefix_restore(lane, read, stream, snapshots);
-        } else {
-            lane.prefix = std::make_unique<PendingBatchPrefix>(restore_prefix_view(
-                *lane.request, *read, stream, lane.draft.get(), nullptr, snapshots.front()));
-            lane.prefix->completion = opts.restore_prefix(lane.prefix->command);
-        }
+        register_prefix_restore(lane, *read, snapshots);
     }
 }
 

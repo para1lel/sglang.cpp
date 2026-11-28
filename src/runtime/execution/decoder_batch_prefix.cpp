@@ -23,11 +23,19 @@ int cacheable_draft_rows(const Lane& lane, int endpoint) {
     return lane.peer_draft ? std::min(local, lane.peer_draft->valid_prefix()) : 0;
 }
 
-void commit_resident_draft(Lane& lane, int rows) {
+struct ResidentPrefixRows {
+    int gqa;
+    int draft;
+};
+
+void commit_resident_prefix(Lane& lane, const ResidentPrefixRead& hit, ResidentPrefixRows rows) {
+    lane.request->cached_gqa_tokens = rows.gqa;
+    lane.resident_target_end = hit.gqa_tokens / prefix_gqa_chunk_tokens * prefix_gqa_chunk_tokens;
+    lane.resident_draft_end = hit.draft_rows / prefix_gqa_chunk_tokens * prefix_gqa_chunk_tokens;
     if (lane.draft)
-        lane.draft->commit_restored_prefix(rows);
+        lane.draft->commit_restored_prefix(rows.draft);
     if (lane.peer_draft)
-        lane.peer_draft->commit_restored_prefix(rows);
+        lane.peer_draft->commit_restored_prefix(rows.draft);
 }
 
 bool attention_only(const PrefixDeviceTransfer& transfer) {
@@ -407,11 +415,29 @@ ResidentPrefixRead DecoderBatch::State::prepare_resident_read(const Lane& lane) 
     return result;
 }
 
+void DecoderBatch::State::register_prefix_restore(Lane& lane, const PrefixCacheRead& read,
+                                                  const PrefixSnapshots& snapshots,
+                                                  const PrefixRestoreExtent* extent) const {
+    const auto* layout = tp != nullptr ? &tp2_prefix_layouts()[0] : nullptr;
+    auto view = restore_prefix_view(*lane.request, read, execution.stream(), lane.draft.get(),
+                                    layout, snapshots[0], extent);
+    std::optional<PrefixDeviceTransfer> peer;
+    if (tp != nullptr) {
+        const DeviceScope device(tp->peer_device);
+        peer.emplace(restore_prefix_view(*lane.peer_request, read, tp->peer_stream,
+                                         lane.peer_draft.get(), &tp2_prefix_layouts()[1],
+                                         snapshots[1], extent));
+    }
+    lane.prefix = std::make_unique<PendingBatchPrefix>(std::move(view));
+    if (peer)
+        lane.peer_prefix = std::make_unique<PendingBatchPrefix>(std::move(*peer));
+    lane.prefix->completion = lane.options.restore_prefix(lane.prefix->command);
+    if (peer)
+        lane.peer_prefix->completion = lane.options.restore_prefix(lane.peer_prefix->command);
+}
+
 void DecoderBatch::State::apply_resident_read(Lane& lane, const ResidentPrefixRead& hit) {
-    lane.request->cached_gqa_tokens = hit.gqa_tokens;
-    lane.resident_target_end = hit.gqa_tokens / prefix_gqa_chunk_tokens * prefix_gqa_chunk_tokens;
-    lane.resident_draft_end = hit.draft_rows / prefix_gqa_chunk_tokens * prefix_gqa_chunk_tokens;
-    commit_resident_draft(lane, hit.draft_rows);
+    commit_resident_prefix(lane, hit, {hit.gqa_tokens, hit.draft_rows});
     restore_resident_checkpoint(lane, hit.gdn);
     prefix_stats.gqa_matched_tokens += hit.gqa_tokens;
     prefix_stats.gdn_matched_tokens += hit.matched_gdn;
@@ -484,14 +510,7 @@ bool DecoderBatch::State::stage_resident_restore(Lane& lane) const {
         }
         return false;
     }
-    auto* const stream = execution.stream();
-    if (tp_driver) {
-        tp_driver->register_prefix_restore(lane, cpu, stream, staged, &extent);
-    } else {
-        lane.prefix = std::make_unique<PendingBatchPrefix>(restore_prefix_view(
-            *lane.request, *cpu, stream, lane.draft.get(), nullptr, staged[0], &extent));
-        lane.prefix->completion = lane.options.restore_prefix(lane.prefix->command);
-    }
+    register_prefix_restore(lane, *cpu, staged, &extent);
     lane.desired_gdn = std::move(hot);
     lane.desired_gdn_tokens = hot_end;
     return true;
@@ -553,10 +572,7 @@ void DecoderBatch::State::finish_resident_restore(Lane& lane, bool transferred) 
     const bool restored_draft = complete && command.layout.draft.end > 0;
     const int gqa = restored_gqa ? command.layout.gqa.end : hit.gqa_tokens;
     const int draft = restored_draft ? command.layout.draft.end : hit.draft_rows;
-    lane.request->cached_gqa_tokens = gqa;
-    commit_resident_draft(lane, draft);
-    lane.resident_target_end = hit.gqa_tokens / prefix_gqa_chunk_tokens * prefix_gqa_chunk_tokens;
-    lane.resident_draft_end = hit.draft_rows / prefix_gqa_chunk_tokens * prefix_gqa_chunk_tokens;
+    commit_resident_prefix(lane, hit, {gqa, draft});
     int end = hit.gdn_tokens;
     PrefixSnapshots snapshots = hit.gdn;
     const bool restored_gdn = complete && command.layout.gdn.end > 0;

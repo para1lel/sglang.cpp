@@ -22,9 +22,9 @@ In a scoped B200 witness with 64 prompt tokens and 12 requested outputs, TP2 pro
 
 ## Rank-local draft storage
 
-Each TP2 rank holds its own draft shard, KV page map and request workspace. Draft seed, proposal and repair use device-local state. The peer gets the recurrent input needed for its shard as part of the ordered rank wave. Target-forward replay leaves these draft stages outside capture. [Ranked proposal](../../src/decoder_tp.cpp#L245)<!-- prefix: "bool Decoder" --> · [Ranked repair](../../src/decoder_tp.cpp#L306)<!-- prefix: "void Decoder" --> · [Ranked seeding](../../src/decoder_tp.cpp#L342)<!-- prefix: "void Decoder" -->
+Each TP2 rank holds its own draft shard, KV page map and request workspace. Draft seed, proposal and repair use device-local state. The peer gets the recurrent input needed for its shard as part of the ordered rank wave. Target-forward replay leaves these draft stages outside capture. [Ranked proposal](../../src/decoder_tp.cpp#L224)<!-- prefix: "bool Decoder" --> · [Ranked repair](../../src/decoder_tp.cpp#L285)<!-- prefix: "void Decoder" --> · [Ranked seeding](../../src/decoder_tp.cpp#L321)<!-- prefix: "void Decoder" -->
 
-Resident MTP admission prepares target verification on both ranks with the same prompt prefix and reserved row count. The verification workspace follows the effective output budget. The nonresident path prepares the peer at first verification with the current prefix and packet capacity. [Verifier setup](../../src/decoder_batch.cpp#L117)<!-- prefix: "void Decoder" --> · [Peer verifier](../../src/decoder_tp.cpp#L171)<!-- prefix: "void Decoder" -->
+Resident MTP admission prepares target verification on both ranks with the same prompt prefix and reserved row count. The verification workspace follows the effective output budget. The nonresident path prepares the peer at first verification with the current prefix and packet capacity. [Verifier setup](../../src/decoder_batch.cpp#L117)<!-- prefix: "void Decoder" --> · [Peer verifier](../../src/decoder_tp.cpp#L150)<!-- prefix: "void Decoder" -->
 
 The rank-local resident state remains owned until its stream and transfer leases complete. Check the [ranked restart contract](lmcache.md#standalone-verification) before treating a reused page or checkpoint as ready on both ranks.
 

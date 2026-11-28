@@ -26,6 +26,9 @@ struct PagedPrefillSequence {
     __nv_bfloat16* output;
 };
 
+std::optional<cudaError_t> try_pair_raw_paged_prefill(const PagedPrefillSequence* sequences,
+                                                      cudaStream_t stream);
+
 std::optional<cudaError_t> try_batched_paged_prefill(
     const PagedPrefillSequence* sequences, int count, cudaStream_t stream);
 

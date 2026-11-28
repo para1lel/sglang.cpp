@@ -247,10 +247,9 @@ void prefill_partial_gdn(const Chunk& chunk, const GdnLayer& layer, int bank,
             ++run;
         }
         const int rows = run * first.rows;
-        if (activation.values && chunk.tensor_core_fp8 && dims.is_local_gdn() &&
-            count == 4 && run == 4 && rows == grouped_prefill_max_rows &&
-            first.rows == batch_prefill_tile_rows && !first.media &&
-            first.position % batch_prefill_tile_rows == 0) {
+        if (chunk.tensor_core_fp8 && dims.is_local_gdn() && count == 4 && run == 4 &&
+            rows == grouped_prefill_max_rows && first.rows == batch_prefill_tile_rows &&
+            first.media == nullptr && first.position % batch_prefill_tile_rows == 0) {
             const bool ordered_first = bank == 0 && first.position == 0;
             if (ordered_first) {
                 const auto segment = prefill_attention_segment(chunk, first, row);
@@ -291,6 +290,25 @@ void prefill_partial_gdn(const Chunk& chunk, const GdnLayer& layer, int bank,
     }
 }
 
+static void prefill_raw_pair(const Chunk& chunk, const GqaLayer& layer, int bank,
+                             const PrefillGrant* grants, PairedPrefillScratch scratch,
+                             bool postgate) {
+    const PagedPrefillSequence sequences[]{
+        append_prefill_sequence(chunk, layer, bank, grants[0], 0),
+        append_prefill_sequence(chunk, layer, bank, grants[1], grants[0].rows),
+    };
+    const auto packed = try_pair_raw_paged_prefill(sequences, chunk.stream);
+    if (packed)
+        check(*packed, "Read grouped raw prefill MXFP8 attention");
+    for (int lane = 0, offset = 0; lane < 2; offset += grants[lane++].rows) {
+        const auto segment = prefill_attention_segment(chunk, grants[lane], offset);
+        if (!packed)
+            segment.gqa_read(sequences[lane].cache, sequences[lane].pages, scratch);
+        if (postgate)
+            segment.gqa_gate();
+    }
+}
+
 void prefill_serial_gqa(const Chunk& chunk, const GqaLayer& layer, int bank,
                                const PrefillGrant* grants, int count, int serial_capacity,
                                bool causal, bool postgate) {
@@ -300,6 +318,15 @@ void prefill_serial_gqa(const Chunk& chunk, const GqaLayer& layer, int bank,
     } else if (prefill_grouped_partial_gqa(
                    chunk, layer, bank, grants, count, scratch, chunk.work.gqa_scratch(),
                    postgate)) {
+        return;
+    }
+    if (!causal && count == 2 && chunk.tensor_core_fp8 &&
+        chunk.long_staging.scratch.keys == nullptr && grants[0].request != grants[1].request &&
+        grants[0].media == nullptr && grants[1].media == nullptr &&
+        grants[0].request->caches[bank].kv_heads == gqa_rank_geometry.kv_heads &&
+        grants[0].position >= staged_serial_min_position &&
+        grants[1].position >= staged_serial_min_position) {
+        prefill_raw_pair(chunk, layer, bank, grants, scratch, postgate);
         return;
     }
     for (int lane = 0, offset = 0; lane < count; offset += grants[lane++].rows) {

@@ -331,6 +331,24 @@ __launch_bounds__(tmem_threads, 1)
                             value_map, rows, blockIdx.x * flash_rows);
 }
 
+struct RawPrefillPair {
+    Attention lanes[2];
+    CUtensorMap keys[2]{};
+    CUtensorMap values[2]{};
+    int rows[2]{};
+};
+
+__global__ __launch_bounds__(tmem_threads, 1) void tmem_flash_attention_pair(
+    const __grid_constant__ RawPrefillPair requests) {
+    alignas(1024) extern __shared__ unsigned char shared_tmem[];
+    const int lane = static_cast<int>(blockIdx.z);
+    const int row = static_cast<int>(blockIdx.x) * flash_rows;
+    if (row >= requests.rows[lane])
+        return;
+    tmem_flash_tile<true>(*reinterpret_cast<TmemFlashTile*>(shared_tmem), requests.lanes[lane],
+                          requests.keys[lane], requests.values[lane], requests.rows[lane], row);
+}
+
 __device__ void pair_copy_payload(const CUtensorMap* map, void* destination, Word barrier,
                                   int channel, int token, int page) {
     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes "
@@ -705,6 +723,52 @@ std::optional<cudaError_t> launch_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTabl
     void* args[] = {&request, &key_map, &value_map, &active};
     const dim3 blocks((rows + flash_rows - 1) / flash_rows, gqa_head_pairs(cache));
     return cudaLaunchKernel(kernel, blocks, tmem_threads, args, dynamic_shared, stream);
+}
+
+std::optional<cudaError_t>
+decoder::try_pair_raw_paged_prefill(const PagedPrefillSequence* sequences, cudaStream_t stream) {
+    const int heads = gqa_rank_geometry.kv_heads;
+    constexpr int min_rows = 4 * flash_rows;
+    if (sequences[0].pages.device_pages == sequences[1].pages.device_pages)
+        return std::nullopt;
+    for (int lane = 0; lane < 2; ++lane) {
+        const auto& sequence = sequences[lane];
+        if (sequence.cache.kv_heads != heads || sequence.position < max_multirow_visible_tokens ||
+            sequence.cache.page_count > max_physical_pages ||
+            !valid_paged_prefill_sequence(sequence, min_rows, decoder::staged_serial_max_tokens)) {
+            return std::nullopt;
+        }
+    }
+    const int max_rows = std::max(sequences[0].rows, sequences[1].rows);
+    const int q_tiles = (max_rows + flash_rows - 1) / flash_rows;
+    const int head_pairs = gqa_head_pairs(sequences[0].cache);
+    cudaDeviceProp properties{};
+    if (const auto status = ragged_device(properties); !status || *status != cudaSuccess) {
+        return status;
+    }
+    if (2 * q_tiles * head_pairs > properties.multiProcessorCount)
+        return std::nullopt;
+    const auto* kernel = reinterpret_cast<const void*>(tmem_flash_attention_pair);
+    constexpr auto shared = sizeof(TmemFlashTile);
+    if (const auto status = prepare_flash_kernel(kernel, shared, properties, true);
+        !status || *status != cudaSuccess)
+        return status;
+    RawPrefillPair requests{};
+    for (int lane = 0; lane < 2; ++lane) {
+        const auto& sequence = sequences[lane];
+        requests.lanes[lane] = {
+            sequence.cache,  sequence.pages.device_pages, sequence.position, sequence.queries,
+            sequence.output,
+        };
+        requests.rows[lane] = sequence.rows;
+        const auto status =
+            encode_flash_maps(sequence.cache, requests.keys[lane], requests.values[lane], true);
+        if (!status || *status != cudaSuccess)
+            return status;
+    }
+    void* args[] = {&requests};
+    return cudaLaunchKernel(kernel, dim3(q_tiles, head_pairs, 2), tmem_threads, args, shared,
+                            stream);
 }
 
 std::optional<cudaError_t> launch_paired_tmem_prefill(

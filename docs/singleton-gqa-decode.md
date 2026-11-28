@@ -26,7 +26,7 @@ When that route declines, eager prefill can use the scratch-free reader. It uses
 
 ### Draft singleton reroute
 
-Scored draft singletons use the batch entry. Unscored seed skips attention. On B200, eligible lanes use grouped online split GQA at 2,048 or more visible tokens; other lanes stay per row. A geometry mismatch rejects the batch after possible earlier submission. Target scores choose winners and verified rows repair draft state, while approximate probabilities can change draft proposals. [Scored singleton](../src/decoder_mtp.cpp#L533)<!-- prefix: "const DraftA" --> · [Batch entry](../src/text/gqa/draft_attention.cu#L298)<!-- prefix: "cudaError_t " --> · [Draft attention](native-model-info.md#draft-attention)
+Scored draft singletons use the batch entry. Unscored seed skips attention. On B200, eligible lanes use grouped online split GQA at 2,048 or more visible tokens; other lanes stay per row. A geometry mismatch rejects the batch after possible earlier submission. Target scores choose winners and verified rows repair draft state, while approximate probabilities can change draft proposals. [Scored singleton](../src/decoder_mtp.cpp#L504)<!-- prefix: "const DraftA" --> · [Batch entry](../src/text/gqa/draft_attention.cu#L298)<!-- prefix: "cudaError_t " --> · [Draft attention](native-model-info.md#draft-attention)
 
 ### Grouped long draft reads
 

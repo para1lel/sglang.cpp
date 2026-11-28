@@ -1,5 +1,6 @@
 #include "sglang/text/mtp/draft_state.h"
 
+#include "runtime/model/qwen_layer_weights.h"
 #include "sglang/decoder_media_internal.h"
 #include "sglang/decoder_prefill.h"
 #include "sglang/decoder_verify.h"
@@ -116,38 +117,8 @@ MtpDraftWeights::State::State(const std::filesystem::path& directory, int device
                                  shard.rank * row_count, row_count);
     input_norm = upload.bf16("mtp.layers.0.input_layernorm.weight", {hidden_size});
     attention_norm = upload.bf16("mtp.layers.0.post_attention_layernorm.weight", {hidden_size});
-    const std::string attention = "mtp.layers.0.self_attn.";
-    const int q_gate_width = shard.local_q_gate_width();
-    const int kv_width = shard.local_gqa_kv_width();
-    const auto qkv = upload.packed_fp8(
-        {
-            {attention + "q_proj", text_gqa_q_gate_width, shard.rank * q_gate_width, q_gate_width},
-            {attention + "k_proj", text_gqa_kv_width, shard.rank * kv_width, kv_width},
-            {attention + "v_proj", text_gqa_kv_width, shard.rank * kv_width, kv_width},
-        },
-        hidden_size);
-    const int q_width = shard.local_q_width();
-    gqa = {
-        qkv[0],
-        qkv[1],
-        qkv[2],
-        upload.bf16(attention + "q_norm.weight", {mxfp8_head_dim}),
-        upload.bf16(attention + "k_norm.weight", {mxfp8_head_dim}),
-        upload.fp8_matrix_columns(attention + "o_proj", hidden_size, text_gqa_q_width,
-                                  shard.rank * q_width, q_width),
-    };
-    const std::string mlp = "mtp.layers.0.mlp.";
-    const int ffn = shard.local_intermediate_size();
-    const auto gate_up = upload.packed_fp8(
-        {
-            {mlp + "gate_proj", intermediate_size, shard.rank * ffn, ffn},
-            {mlp + "up_proj", intermediate_size, shard.rank * ffn, ffn},
-        },
-        hidden_size);
-    mlp_gate = gate_up[0];
-    mlp_up = gate_up[1];
-    mlp_down = upload.fp8_matrix_columns(mlp + "down_proj", hidden_size, intermediate_size,
-                                         shard.rank * ffn, ffn);
+    gqa = load_qwen_gqa(upload, shard, "mtp.layers.0.self_attn.");
+    std::tie(mlp_gate, mlp_up, mlp_down) = load_qwen_mlp(upload, shard, "mtp.layers.0.");
     final_norm = upload.bf16("mtp.norm.weight", {hidden_size});
     const int int8_rows = shared_target_head ? vocab_size : vocab_rows;
     if (capabilities.int8_head) {

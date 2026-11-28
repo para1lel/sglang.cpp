@@ -1,3 +1,5 @@
+#include "qwen_layer_weights.h"
+
 #include "sglang/decoder_internal.h"
 
 #include "sglang/decoder_prefill.h"
@@ -53,8 +55,23 @@ GdnLayer load_gdn(QwenWeightUpload& weights, const QwenTextModel& model,
     };
 }
 
-GqaLayer load_gqa(QwenWeightUpload& weights, const QwenTextModel& model,
-                  const WeightSharding& shard, const std::string& prefix) {
+void load_layer(QwenWeightUpload& weights, const QwenTextModel& model, const WeightSharding& shard,
+                Layer& layer, int index, const std::string& root) {
+    const auto prefix = root + "layers." + std::to_string(index) + ".";
+    layer.input_norm = weights.bf16(prefix + "input_layernorm.weight", {hidden_size});
+    layer.attention_norm = weights.bf16(prefix + "post_attention_layernorm.weight", {hidden_size});
+    if (model.is_full_attention(index)) {
+        layer.gqa = load_qwen_gqa(weights, shard, prefix + "self_attn.");
+    } else {
+        layer.gdn = load_gdn(weights, model, shard, prefix + "linear_attn.");
+    }
+    std::tie(layer.mlp_gate, layer.mlp_up, layer.mlp_down) = load_qwen_mlp(weights, shard, prefix);
+}
+
+}
+
+GqaLayer decoder::load_qwen_gqa(QwenWeightUpload& weights, const WeightSharding& shard,
+                                const std::string& prefix) {
     const int rank = shard.rank;
     const int q_gate_width = shard.local_q_gate_width();
     const int kv_width = shard.local_gqa_kv_width();
@@ -65,43 +82,32 @@ GqaLayer load_gqa(QwenWeightUpload& weights, const QwenTextModel& model,
             Fp8PackSlice{prefix + "k_proj", text_gqa_kv_width, rank * kv_width, kv_width},
             Fp8PackSlice{prefix + "v_proj", text_gqa_kv_width, rank * kv_width, kv_width},
         },
-        model.hidden_size);
+        hidden_size);
     return {
-        bank[0], bank[1], bank[2],
+        bank[0],
+        bank[1],
+        bank[2],
         weights.bf16(prefix + "q_norm.weight", {mxfp8_head_dim}),
         weights.bf16(prefix + "k_norm.weight", {mxfp8_head_dim}),
-        weights.fp8_matrix_columns(prefix + "o_proj", model.hidden_size, text_gqa_q_width,
+        weights.fp8_matrix_columns(prefix + "o_proj", hidden_size, text_gqa_q_width,
                                    rank * shard.local_q_width(), shard.local_q_width()),
     };
 }
 
-void load_layer(QwenWeightUpload& weights, const QwenTextModel& model,
-                const WeightSharding& shard, Layer& layer, int index, const std::string& root) {
-    const auto prefix = root + "layers." + std::to_string(index) + ".";
-    layer.input_norm = weights.bf16(prefix + "input_layernorm.weight", {hidden_size});
-    layer.attention_norm = weights.bf16(prefix + "post_attention_layernorm.weight", {hidden_size});
-    if (model.is_full_attention(index)) {
-        layer.gqa = load_gqa(weights, model, shard, prefix + "self_attn.");
-    } else {
-        layer.gdn = load_gdn(weights, model, shard, prefix + "linear_attn.");
-    }
+std::tuple<Fp8Weight, Fp8Weight, Fp8Weight> decoder::load_qwen_mlp(QwenWeightUpload& weights,
+                                                                   const WeightSharding& shard,
+                                                                   const std::string& prefix) {
     const int rank = shard.rank;
     const int local_ffn = shard.local_intermediate_size();
     const auto bank = weights.packed_fp8(
         {
-            Fp8PackSlice{prefix + "mlp.gate_proj", intermediate_size, rank * local_ffn,
-                         local_ffn},
-            Fp8PackSlice{prefix + "mlp.up_proj", intermediate_size, rank * local_ffn,
-                         local_ffn},
+            Fp8PackSlice{prefix + "mlp.gate_proj", intermediate_size, rank * local_ffn, local_ffn},
+            Fp8PackSlice{prefix + "mlp.up_proj", intermediate_size, rank * local_ffn, local_ffn},
         },
-        model.hidden_size);
-    layer.mlp_gate = bank[0];
-    layer.mlp_up = bank[1];
-    layer.mlp_down = weights.fp8_matrix_columns(prefix + "mlp.down_proj", model.hidden_size,
-                                                model.intermediate_size, rank * local_ffn,
-                                                local_ffn);
-}
-
+        hidden_size);
+    const auto down = weights.fp8_matrix_columns(prefix + "mlp.down_proj", hidden_size,
+                                                 intermediate_size, rank * local_ffn, local_ffn);
+    return {bank[0], bank[1], down};
 }
 
 Decoder::Model::Model(const std::filesystem::path& directory, int cuda_device,

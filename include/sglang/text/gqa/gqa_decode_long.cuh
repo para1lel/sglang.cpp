@@ -51,7 +51,6 @@ struct BoundLongBatch {
 
 struct LongDecodeShape {
     int splits;
-    bool remap_rows;
 
     bool operator==(const LongDecodeShape& other) const;
 };

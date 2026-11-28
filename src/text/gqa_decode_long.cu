@@ -294,9 +294,9 @@ __device__ void issue_raw(Shared& shared, const LongTensorMaps& maps, int kv_hea
     }
 }
 
-template <int Operand, bool RemapRows, typename Decoded>
-__device__ __forceinline__ void decode_operand(Shared& shared, Decoded& decoded,
-                                                int slot, int first, int end, int producer) {
+template <int Operand, typename Decoded>
+__device__ __forceinline__ void decode_operand(Shared& shared, Decoded& decoded, int slot,
+                                               int first, int end, int producer) {
     constexpr int vector_width = 16;
     constexpr int vectors = columns / vector_width;
     const int vector = producer % vectors;
@@ -332,9 +332,10 @@ __device__ __forceinline__ void decode_operand(Shared& shared, Decoded& decoded,
     __syncwarp();
 }
 
-template <int Operand, bool RemapRows>
-__device__ void load_operands(Shared& shared, const LongRequest& request, int begin,
-                              int chunks, int producer) {
+template <int Operand>
+__device__ void load_operands(Shared& shared, const LongRequest& request, int begin, int chunks) {
+    constexpr int producer_warp = Operand == 0 ? key_warp : value_warp;
+    const int producer = static_cast<int>(threadIdx.x) - (producer_warp * 32);
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk % stages;
         const int raw_slot = chunk % raw_stages;
@@ -349,11 +350,11 @@ __device__ void load_operands(Shared& shared, const LongRequest& request, int be
             wait(&consumed[previous % stages], previous / stages & 1);
         }
         if constexpr (Operand == 0) {
-            decode_operand<0, RemapRows>(shared, shared.key[chunk % decoded_slots], raw_slot,
-                                         first, end, producer);
+            decode_operand<0>(shared, shared.key[chunk % decoded_slots], raw_slot, first, end,
+                              producer);
         } else {
-            decode_operand<1, RemapRows>(shared, shared.value[chunk % decoded_slots], raw_slot,
-                                         first, end, producer);
+            decode_operand<1>(shared, shared.value[chunk % decoded_slots], raw_slot, first, end,
+                              producer);
         }
         if (!(producer % 32)) {
             arrive(Operand == 0 ? &shared.key_ready[slot] : &shared.value_ready[slot]);
@@ -546,7 +547,7 @@ __device__ void softmax(Shared& shared, const LongRequest& request, int begin, i
     }
 }
 
-template <int Splits, bool RemapRows>
+template <int Splits>
 __device__ __forceinline__ void decode_long_body(Shared& shared, const LongRequest& request,
                                                  const LongTensorMaps& maps) {
     const int last_position = request.first + request.count - 1;
@@ -579,11 +580,9 @@ __device__ __forceinline__ void decode_long_body(Shared& shared, const LongReque
             }
         }
     } else if (warp < value_warp) {
-        load_operands<0, RemapRows>(shared, request, first, last - first,
-                                    threadIdx.x - key_warp * 32);
+        load_operands<0>(shared, request, first, last - first);
     } else {
-        load_operands<1, RemapRows>(shared, request, first, last - first,
-                                    threadIdx.x - value_warp * 32);
+        load_operands<1>(shared, request, first, last - first);
     }
     __syncthreads();
     if (warp == mma_warp) tensor_dealloc(shared.tensor, tensor_columns);
@@ -594,14 +593,14 @@ __device__ __forceinline__ Shared& long_decode_shared() {
     return *reinterpret_cast<Shared*>(storage);
 }
 
-template <int Splits, bool RemapRows = false>
+template <int Splits>
 __global__ __launch_bounds__(threads, 1) void decode_long(const __grid_constant__ LongBatch batch,
                                                           const __grid_constant__ BatchMaps maps) {
-    decode_long_body<Splits, RemapRows>(long_decode_shared(), batch.requests[blockIdx.z],
-                                        maps.requests[blockIdx.z]);
+    decode_long_body<Splits>(long_decode_shared(), batch.requests[blockIdx.z],
+                             maps.requests[blockIdx.z]);
 }
 
-template <int Splits, bool RemapRows = false>
+template <int Splits>
 __global__
 __launch_bounds__(threads, 1) void decode_bound_long(const __grid_constant__ BoundLongBatch batch) {
     const auto& binding = *batch.requests[blockIdx.z];
@@ -615,7 +614,7 @@ __launch_bounds__(threads, 1) void decode_bound_long(const __grid_constant__ Bou
                          &binding.maps.scale[operand])
                      : "memory");
     }
-    decode_long_body<Splits, RemapRows>(long_decode_shared(), binding.request, binding.maps);
+    decode_long_body<Splits>(long_decode_shared(), binding.request, binding.maps);
 }
 
 std::optional<cudaError_t> encode_maps(const LongRequest* batch, int requests,
@@ -686,7 +685,6 @@ cudaError_t long_decode_status(cudaError_t status) {
 
 LongDecodeShape long_decode_shape(const LongBatch& batch, int requests) {
     bool rank_wide = requests == long_rank_wide_requests;
-    bool deep_rank = requests == decoder::wide_mtp_lanes;
     for (int index = 0; index < requests; ++index) {
         const auto& request = batch.requests[index];
         if (request.count < 1 || request.count > long_rows)
@@ -694,16 +692,13 @@ LongDecodeShape long_decode_shape(const LongBatch& batch, int requests) {
         rank_wide &= request.count == long_rows &&
                      request.cache.kv_heads == gqa_rank_geometry.kv_heads &&
                      request.first >= long_min_position && request.first < long_rank_wide_end;
-        deep_rank &= request.count == long_rows &&
-                     request.cache.kv_heads == gqa_rank_geometry.kv_heads &&
-                     request.first >= 1024 * mxfp8_page_size;
     }
     if (rank_wide)
-        return {long_rank_wide_splits, true};
+        return {long_rank_wide_splits};
     if (requests == 1 && batch.requests[0].cache.kv_heads == gqa_rank_geometry.kv_heads &&
         batch.requests[0].first >= long_min_position)
-        return {long_single_rank_splits, false};
-    return {max_splits, deep_rank};
+        return {long_single_rank_splits};
+    return {max_splits};
 }
 
 namespace {
@@ -721,10 +716,10 @@ std::optional<cudaError_t> long_decode_supported() {
     return cudaSuccess;
 }
 
-template <auto Regular, auto Remapped, auto Rank, auto Wide, typename Batch>
+template <auto Regular, auto Rank, auto Wide, typename Batch>
 cudaError_t submit_long_decode(const Batch& batch, int requests, int kv_heads,
                                LongDecodeShape shape, void** arguments, cudaStream_t stream) {
-    auto kernel = shape.remap_rows ? Remapped : Regular;
+    auto kernel = Regular;
     if (shape.splits == long_rank_wide_splits) {
         kernel = Wide;
     } else if (shape.splits == long_single_rank_splits) {
@@ -768,9 +763,8 @@ std::optional<cudaError_t> launch_long_decode(LongBatch& batch, int requests, cu
     if (!encoded || *encoded != cudaSuccess)
         return encoded;
     void* arguments[] = {&batch, &maps};
-    return submit_long_decode<decode_long<max_splits>, decode_long<max_splits, true>,
-                              decode_long<long_single_rank_splits>,
-                              decode_long<long_rank_wide_splits, true>>(
+    return submit_long_decode<decode_long<max_splits>, decode_long<long_single_rank_splits>,
+                              decode_long<long_rank_wide_splits>>(
         batch, requests, batch.requests[0].cache.kv_heads, shape, arguments, stream);
 }
 
@@ -779,9 +773,9 @@ std::optional<cudaError_t> launch_long_decode(BoundLongBatch& batch, int request
     if (requests < 1 || requests > long_requests || shape.splits == 0)
         return std::nullopt;
     void* arguments[] = {&batch};
-    return submit_long_decode<decode_bound_long<max_splits>, decode_bound_long<max_splits, true>,
+    return submit_long_decode<decode_bound_long<max_splits>,
                               decode_bound_long<long_single_rank_splits>,
-                              decode_bound_long<long_rank_wide_splits, true>>(
-        batch, requests, kv_heads, shape, arguments, stream);
+                              decode_bound_long<long_rank_wide_splits>>(batch, requests, kv_heads,
+                                                                        shape, arguments, stream);
 }
 }

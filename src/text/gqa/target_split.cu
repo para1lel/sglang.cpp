@@ -170,7 +170,7 @@ cudaError_t decoder::target_split_gqa(const BoundPagedDecodeLane* lanes, int cou
 }
 
 bool gqa_decode::LongDecodeShape::operator==(const LongDecodeShape& other) const {
-    return splits == other.splits && remap_rows == other.remap_rows;
+    return splits == other.splits;
 }
 
 cudaError_t decoder::target_split_gqa_graph(const BoundPagedDecodeLane* lanes, int count,

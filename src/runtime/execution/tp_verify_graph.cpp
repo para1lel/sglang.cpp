@@ -109,6 +109,8 @@ struct Layout {
     gqa_decode::LongDecodeShape long_shape{};
     std::uint32_t decode_split = 0;
     bool ordinary = false;
+    std::array<int, max_rows> short_split_rows{};
+    int short_split_count = 0;
     bool operator==(const Layout& other) const;
 };
 
@@ -120,7 +122,8 @@ bool Layout::operator==(const Layout& other) const {
            long_count == other.long_count && singleton_fused == other.singleton_fused &&
            splits == other.splits && split_groups == other.split_groups &&
            long_shape == other.long_shape && decode_split == other.decode_split &&
-           ordinary == other.ordinary;
+           ordinary == other.ordinary && short_split_rows == other.short_split_rows &&
+           short_split_count == other.short_split_count;
 }
 
 bool distinct_seed(const VerificationRow* packet, const VerificationRow& seed, const Layout& layout,
@@ -223,7 +226,9 @@ void plan_attention(Layout& layout, const VerificationRow* packet, bool packed) 
             if (layout.long_count != 0 && selected[index])
                 continue;
             const auto& row = packet[index];
-            if (row.position < target_split_first_position) {
+            if (short_split_verify_position(row, text_attention_max_tokens)) {
+                layout.short_split_rows[layout.short_split_count++] = index;
+            } else if (row.position < target_split_first_position) {
                 layout.short_rows[layout.short_count++] = index;
             } else {
                 reads[layout.split_count - start] = {
@@ -399,6 +404,9 @@ struct Rank {
                 };
             }
         }
+        if (layout.short_split_count != 0 &&
+            !short_split_readable(*staging, layout.short_split_rows, layout.short_split_count))
+            return false;
         for (int layer = 0; layer < gdn_layers; ++layer) {
             for (int lane = 0; lane < layout.lane_count; ++lane) {
                 auto job = gdn[lane];
@@ -649,12 +657,15 @@ public:
     }
 
     static HostBinding make_binding(const Rank& rank, const Layout& layout) {
-        return {
+        HostBinding result{
             rank.stream,         rank.table,          layout.row_count,   layout.lane_count,
             layout.max_depth,    layout.short_rows,   layout.short_count, layout.split_rows,
             layout.splits,       layout.split_groups, layout.long_count,  layout.long_shape,
             layout.decode_split,
         };
+        result.short_split_rows = layout.short_split_rows;
+        result.short_split_count = layout.short_split_count;
+        return result;
     }
 
     template <typename Forward>

@@ -1,10 +1,12 @@
 #include "sglang/text/gqa/decode_kernels.cuh"
+#include "sglang/text/gqa_verify_batch.h"
 #include <algorithm>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
 namespace sglang {
+
 namespace {
 
 using namespace gqa_device;
@@ -64,10 +66,10 @@ __device__ inline bool combine_head(const decoder::PagedDecodeLane& lane, int he
 
 }
 
-template <typename Binding, int FixedSplits = 0>
+template <typename Binding, int FixedSplits = 0, bool AllowShort = false>
 __global__ void target_split_combine(const __grid_constant__ Binding binding) {
     const auto lane = gqa_decode::resolve(binding);
-    if (!decoder::target_split_position(lane.position, binding.end) ||
+    if ((!AllowShort && !decoder::target_split_position(lane.position, binding.end)) ||
         !gqa_decode::readable(lane)) {
         return;
     }
@@ -241,6 +243,41 @@ cudaError_t decoder::target_split_gqa(const PagedDecodeLane* lanes, int count, i
         }
     }
     return cudaSuccess;
+}
+
+namespace decoder {
+template <typename Batch>
+static cudaError_t launch_short_batch(const Batch& batch, int count, cudaStream_t stream) {
+    const auto status = gqa_decode::launch_short(batch, count, stream);
+    if (status != cudaSuccess)
+        return status;
+    const int heads = gqa_query_heads(target_split_kv_heads(batch));
+    target_split_combine<Batch, 0, true>
+        <<<dim3(heads, 1, count), mxfp8_head_dim, 0, stream>>>(batch);
+    return cudaGetLastError();
+}
+
+cudaError_t target_short_split_gqa(const PagedDecodeLane* lanes, int count, cudaStream_t stream) {
+    if (lanes == nullptr || count < 1 || count > target_split_eager_max_rows)
+        return cudaErrorInvalidValue;
+    gqa_decode::EagerTargetBatch batch{{}, text_attention_max_tokens};
+    std::copy_n(lanes, count, batch.lanes);
+    return launch_short_batch(batch, count, stream);
+}
+
+cudaError_t target_short_split_gqa(const BoundPagedDecodeLane* lanes, int count, int kv_heads,
+                                   cudaStream_t stream) {
+    if (lanes == nullptr || count < 1 || count > target_split_eager_max_rows)
+        return cudaErrorInvalidValue;
+    gqa_decode::TargetBatch batch{
+        {},
+        text_attention_max_tokens,
+        count >= 2 * text_gdn_max_verify_rows,
+        kv_heads,
+    };
+    std::copy_n(lanes, count, batch.lanes);
+    return launch_short_batch(batch, count, stream);
+}
 }
 
 namespace {

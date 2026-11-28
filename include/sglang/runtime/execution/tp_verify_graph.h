@@ -63,6 +63,9 @@ struct DeviceBinding {
     gdn_replay_ssm::Lane gdn[gdn_layers][max_lanes];
 };
 
+bool short_split_readable(const DeviceBinding& staging, const std::array<int, max_rows>& rows,
+                          int count);
+
 struct HostBinding {
     cudaStream_t stream;
     DeviceBinding* device;
@@ -81,6 +84,8 @@ struct HostBinding {
     int gdn_calls = 0;
     int collectives = 0;
     int two_shot = 0;
+    std::array<int, max_rows> short_split_rows{};
+    int short_split_count = 0;
 };
 
 HostBinding* binding(cudaStream_t stream);

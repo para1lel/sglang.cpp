@@ -11,6 +11,10 @@
 namespace sglang::gqa_decode {
 namespace {
 
+__device__ __forceinline__ __nv_bfloat16 probability_residual(float weight, __nv_bfloat16 rounded) {
+    return __float2bfloat16_rn(weight - __bfloat162float(rounded));
+}
+
 constexpr int group_heads = mxfp8_query_heads / mxfp8_kv_heads;
 constexpr int warps = 4;
 constexpr int threads = warps * 32;
@@ -121,11 +125,6 @@ __device__ __forceinline__ void expand(unsigned int bytes, unsigned int& low, un
     asm("{\n.reg .b16 l, h;\nmov.b32 {l, h}, %2;\n"
         "cvt.rn.bf16x2.e4m3x2 %0, l;\ncvt.rn.bf16x2.e4m3x2 %1, h;\n}"
         : "=r"(low), "=r"(high) : "r"(bytes));
-}
-
-__device__ __forceinline__ unsigned int pack(float low, float high) {
-    const auto pair = __floats2bfloat162_rn(low, high);
-    return *reinterpret_cast<const unsigned int*>(&pair);
 }
 
 __device__ __forceinline__ int byte_of(unsigned int word, int index) {
@@ -371,7 +370,7 @@ __device__ void update(Running& run, const float (&score)[4], float min_delta,
     }
 }
 
-template <bool SharedTail = false>
+template <bool SharedTail = false, bool Compensated = false>
 __device__ void accumulate(const Stage& stage, const WarpScales& scales, const float (&weight)[4],
                            int warp, int row, int quad, Running& run, int last = 0) {
     const int token = warp * tile_tokens + 2 * quad;
@@ -380,8 +379,14 @@ __device__ void accumulate(const Stage& stage, const WarpScales& scales, const f
     for (int group = 0; group < mxfp8_groups; ++group) {
         const auto low = *reinterpret_cast<const float2*>(&scales.value[group][2 * quad]);
         const auto high = *reinterpret_cast<const float2*>(&scales.value[group][8 + 2 * quad]);
-        const auto b0 = pack(weight[0] * low.x, weight[1] * low.y);
-        const auto b1 = pack(weight[2] * high.x, weight[3] * high.y);
+        const float a = weight[0] * low.x;
+        const float b = weight[1] * low.y;
+        const float c = weight[2] * high.x;
+        const float d = weight[3] * high.y;
+        const auto rounded_ab = __floats2bfloat162_rn(a, b);
+        const auto rounded_cd = __floats2bfloat162_rn(c, d);
+        const auto b0 = *reinterpret_cast<const unsigned int*>(&rounded_ab);
+        const auto b1 = *reinterpret_cast<const unsigned int*>(&rounded_cd);
         const auto* column = base + group * mxfp8_group_size;
         const auto wa = SharedTail && token > last ? 0u :
             *reinterpret_cast<const unsigned int*>(column);
@@ -398,10 +403,23 @@ __device__ void accumulate(const Stage& stage, const WarpScales& scales, const f
         expand(__byte_perm(wc, wd, 0x7362u), cd[2], cd[3]);
         mma(run.out[2 * group], ab[0], ab[1], cd[0], cd[1], b0, b1);
         mma(run.out[2 * group + 1], ab[2], ab[3], cd[2], cd[3], b0, b1);
+        if constexpr (Compensated) {
+            const auto residual_ab =
+                __halves2bfloat162(probability_residual(a, __low2bfloat16(rounded_ab)),
+                                   probability_residual(b, __high2bfloat16(rounded_ab)));
+            const auto residual_cd =
+                __halves2bfloat162(probability_residual(c, __low2bfloat16(rounded_cd)),
+                                   probability_residual(d, __high2bfloat16(rounded_cd)));
+            const auto r0 = *reinterpret_cast<const unsigned int*>(&residual_ab);
+            const auto r1 = *reinterpret_cast<const unsigned int*>(&residual_cd);
+            const auto output = 2 * static_cast<std::ptrdiff_t>(group);
+            mma(run.out[output], ab[0], ab[1], cd[0], cd[1], r0, r1);
+            mma(run.out[output + 1], ab[2], ab[3], cd[2], cd[3], r0, r1);
+        }
     }
 }
 
-template <bool SharedTail = false, bool Transposed = false>
+template <bool SharedTail = false, bool Transposed = false, bool Compensated = false>
 __device__ void process_tile(const Stage& stage, WarpScales& scales, const Query& query,
                              Running& run, int chunk, int position, int warp, int lane) {
     const int first = chunk * chunk_tokens;
@@ -427,7 +445,8 @@ __device__ void process_tile(const Stage& stage, WarpScales& scales, const Query
     }
     float weight[4];
     update(run, score, min_delta, valid, quad, weight);
-    accumulate<SharedTail>(stage, scales, weight, warp, row, quad, run, position - first);
+    accumulate<SharedTail, Compensated>(stage, scales, weight, warp, row, quad, run,
+                                        position - first);
 }
 
 __device__ void store_warp(Merge& merge, const Running& run, int warp, int row, int quad) {
@@ -525,13 +544,13 @@ __device__ void write_weighted_partials(Merge& merge, void* scratch, int kv_head
     }
 }
 
-template <typename Input, bool SingleStage = false>
+template <typename Input, bool SingleStage = false, bool AllowShort = false>
 __global__ void __launch_bounds__(threads, SingleStage ? 3 : 2)
-split_kernel(const __grid_constant__ Input input) {
+    split_kernel(const __grid_constant__ Input input) {
     alignas(16) extern __shared__ unsigned char shared_raw[];
     constexpr int stage_count = SingleStage ? 1 : stages;
     auto& shared = *reinterpret_cast<Shared<stage_count>*>(shared_raw);
-    const auto lane = resolve_input(input);
+    const auto lane = AllowShort ? resolve(input) : resolve_input(input);
     if (!readable(lane) || !tensor_aligned(lane)) {
         return;
     }
@@ -568,8 +587,9 @@ split_kernel(const __grid_constant__ Input input) {
             commit();
             wait_pending<0>();
             __syncwarp();
-            process_tile<false, true>(shared.stage[0], shared.scales[warp], shared.query,
-                                     run, chunk, lane.position, warp, lane_id);
+            process_tile<false, true, AllowShort>(shared.stage[0], shared.scales[warp],
+                                                  shared.query, run, chunk, lane.position, warp,
+                                                  lane_id);
             __syncwarp();
         }
     } else {
@@ -590,8 +610,9 @@ split_kernel(const __grid_constant__ Input input) {
                                 next, first_page, warp, lane_id);
             }
             commit();
-            process_tile(shared.stage[(chunk - first) % stages], shared.scales[warp], shared.query,
-                         run, chunk, lane.position, warp, lane_id);
+            process_tile<false, false, AllowShort>(shared.stage[(chunk - first) % stages],
+                                                   shared.scales[warp], shared.query, run, chunk,
+                                                   lane.position, warp, lane_id);
         }
         wait_pending<0>();
     }
@@ -618,17 +639,20 @@ int input_kv_heads(const EagerTargetBatch& batch) {
     return batch.lanes[0].cache.kv_heads;
 }
 
-template <bool SingleStage = false, typename Input>
+template <bool SingleStage = false, bool AllowShort = false, typename Input>
 cudaError_t launch_split(const Input& input, int count, cudaStream_t stream) {
     constexpr std::size_t shared_bytes = sizeof(Shared<SingleStage ? 1 : stages>);
-    const auto status = cudaFuncSetAttribute(split_kernel<Input, SingleStage>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(shared_bytes));
+    const auto status = cudaFuncSetAttribute(split_kernel<Input, SingleStage, AllowShort>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             static_cast<int>(shared_bytes));
     if (status != cudaSuccess) {
         return status;
     }
-    split_kernel<Input, SingleStage>
-        <<<dim3(max_splits, input_kv_heads(input), count), threads, shared_bytes, stream>>>(input);
+    const int blocks =
+        AllowShort ? split_count(decoder::target_split_first_position + split_chunk_tokens - 1)
+                   : max_splits;
+    split_kernel<Input, SingleStage, AllowShort>
+        <<<dim3(blocks, input_kv_heads(input), count), threads, shared_bytes, stream>>>(input);
     return cudaGetLastError();
 }
 
@@ -850,6 +874,16 @@ SplitVariant split_variant(const decoder::PagedDecodeLane* lanes, int count, int
         return tensor_aligned(lane) && supports_eager_wide_split(lane.position);
     });
     return wide ? SplitVariant::single_stage : SplitVariant::multi_stage;
+}
+
+cudaError_t launch_short(const TargetBatch& batch, int count, cudaStream_t stream) {
+    return batch.single_stage ? launch_split<true, true>(batch, count, stream)
+                              : launch_split<false, true>(batch, count, stream);
+}
+
+cudaError_t launch_short(const EagerTargetBatch& batch, int count, cudaStream_t stream) {
+    return count >= 2 * text_gdn_max_verify_rows ? launch_split<true, true>(batch, count, stream)
+                                                 : launch_split<false, true>(batch, count, stream);
 }
 
 cudaError_t launch(TargetLane lane, cudaStream_t stream) {

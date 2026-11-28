@@ -61,9 +61,15 @@ gqa_verify_append_bound(const GqaVerifyRows<GqaVerifyAppendRow, max_wide_mtp_row
 bool cache_covers(Mxfp8KvCache cache, Mxfp8PageTable pages, std::int64_t token_count);
 PagedDecodeBuffers paged_gqa_buffers(Workspace& work);
 
+bool short_split_verify_position(const VerificationRow& row, int split_end);
+
+cudaError_t target_short_split_gqa(const PagedDecodeLane* lanes, int count, cudaStream_t stream);
+cudaError_t target_short_split_gqa(const BoundPagedDecodeLane* lanes, int count, int kv_heads,
+                                   cudaStream_t stream);
+
 bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows, int count,
                           int cache_index, bool vector_attention, int split_end,
-                          cudaStream_t stream);
+                          cudaStream_t stream, bool short_split = false);
 
 bool try_gqa_verify_short(const GqaLayer& layer, const VerificationRow* rows, int count,
                           int cache_index, bool vector_attention, cudaStream_t stream,

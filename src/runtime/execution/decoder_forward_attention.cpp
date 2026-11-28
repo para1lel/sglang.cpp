@@ -8,6 +8,21 @@
 
 namespace sglang::decoder::tp_verify_graph {
 
+bool short_split_readable(const DeviceBinding& staging, const std::array<int, max_rows>& rows,
+                          int count) {
+    for (int index = 0; index < count; ++index) {
+        const int row = rows[index];
+        for (const auto& layer : staging.gqa) {
+            const auto& read = layer.reads[row];
+            if (!gqa_geometry_matches(gqa_rank_geometry, read.cache) ||
+                !gqa_decode::readable(read) || !gqa_decode::tensor_aligned(read)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool run_gdn(cudaStream_t stream, int layer, TextGdnWeights weights) {
     auto* live = binding(stream);
     if (live == nullptr)
@@ -42,6 +57,23 @@ void attend_gqa(HostBinding& live, const GqaLayer& layer, const VerificationRow*
     if (live.short_count != 0) {
         check(read(cache, live.short_rows, live.short_count, geometry.query_heads, live.stream),
               "Capture bound short verifier attention");
+    }
+    for (int offset = 0; offset < live.short_split_count; offset += verification_packet_rows) {
+        std::array<BoundPagedDecodeLane, verification_packet_rows> reads{};
+        const int count = std::min(verification_packet_rows, live.short_split_count - offset);
+        for (int index = 0; index < count; ++index) {
+            const int row = live.short_split_rows[offset + index];
+            const auto& state = cache->reads[row];
+            reads[index] = {
+                &state.cache,
+                &state.pages,
+                &state.position,
+                nullptr,
+                paged_gqa_buffers(*packet[row].work),
+            };
+        }
+        check(target_short_split_gqa(reads.data(), count, geometry.kv_heads, live.stream),
+              "Capture bound lower-span split attention");
     }
     for (int group = 0; group < live.split_groups; ++group) {
         const auto& split = live.splits[group];
@@ -357,10 +389,12 @@ void attend_bound_gqa(const GqaLayer& layer, const LayerBatch<BatchGraphLane>& b
 
 using ShortVerifyRows = std::bitset<verification_packet_rows>;
 
-ShortVerifyRows shared_short_rows(const VerificationRow* rows, int count, bool bound) {
-    const auto eligible = [bound](const VerificationRow& row) {
+ShortVerifyRows shared_short_rows(const VerificationRow* rows, int count, bool bound,
+                                  int split_end = 0) {
+    const auto eligible = [bound, split_end](const VerificationRow& row) {
         return bound ? row.graph_attention == VerificationAttention::direct
-                     : row.position < target_split_first_position && !row.constrained;
+                     : row.position < target_split_first_position && !row.constrained &&
+                           !short_split_verify_position(row, split_end);
     };
     ShortVerifyRows selected;
     for (int index = 0; index < count; ++index) {
@@ -437,6 +471,8 @@ void attend_verify_gqa(const GqaLayer& layer, const LayerBatch<VerificationRow>&
         const int width = batch.verification_packet(offset).count;
         std::array<BoundPagedDecodeLane, verification_packet_rows> split{};
         int split_count = 0;
+        std::array<BoundPagedDecodeLane, verification_packet_rows> short_split{};
+        int short_split_count = 0;
         std::array<int, verification_packet_rows> short_indices{};
         std::array<const void*, verification_packet_rows> short_requests{};
         int short_count = 0;
@@ -461,6 +497,8 @@ void attend_verify_gqa(const GqaLayer& layer, const LayerBatch<VerificationRow>&
             };
             if (row.graph_attention == VerificationAttention::split) {
                 split[split_count++] = read;
+            } else if (row.graph_attention == VerificationAttention::short_split) {
+                short_split[short_split_count++] = read;
             } else {
                 check(read_bound_gqa(read, batch.vector_attention, 0, batch.stream),
                       "Read bound verification MXFP8 attention");
@@ -470,6 +508,11 @@ void attend_verify_gqa(const GqaLayer& layer, const LayerBatch<VerificationRow>&
             check(short_verify_gqa_shared(live, short_indices.data(), short_requests.data(),
                                           short_count, geometry, batch.stream),
                   "Read shared bound target MXFP8 attention");
+        }
+        if (short_split_count != 0) {
+            check(target_short_split_gqa(short_split.data(), short_split_count, geometry.kv_heads,
+                                         batch.stream),
+                  "Read bound lower-span split attention");
         }
         if (split_count != 0) {
             const auto variant = batch.lanes[offset].graph_split;
@@ -574,6 +617,9 @@ void attend_eager_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int 
     std::array<Workspace*, decoder_batch_max_lanes> pending;
     std::array<PagedDecodeLane, target_split_eager_max_rows> split_reads;
     std::array<Workspace*, target_split_eager_max_rows> split_pending;
+    std::array<PagedDecodeLane, verification_packet_rows> lower_reads;
+    std::array<Workspace*, verification_packet_rows> lower_pending{};
+    int lower_count = 0;
     const bool grouped = std::is_same_v<Lane, VerificationRow> &&
                          batch.grouped_target_attention && batch.count > 1;
     int count = 0;
@@ -589,6 +635,15 @@ void attend_eager_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int 
         }
         split_count = 0;
     };
+    const auto flush_lower = [&] {
+        if (lower_count == 0)
+            return;
+        check(target_short_split_gqa(lower_reads.data(), lower_count, batch.stream),
+              "Read lower-span split target attention");
+        for (int index = 0; index < lower_count; ++index)
+            gate_gqa(*lower_pending[index], batch.stream, batch.gqa_geometry());
+        lower_count = 0;
+    };
     for (int row = 0; row < batch.count; ++row) {
         if constexpr (std::is_same_v<Lane, VerificationRow>) {
             if (skip.test(static_cast<std::size_t>(row)))
@@ -599,6 +654,25 @@ void attend_eager_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int 
         const auto& request = *lane.request;
         const auto cache = request.caches[cache_index];
         prepare_eager_gqa(layer, batch, lane, work, cache);
+        if constexpr (std::is_same_v<Lane, VerificationRow>) {
+            if (batch.vector_attention &&
+                short_split_verify_position(lane, batch.target_split_end)) {
+                const PagedDecodeLane read{
+                    cache,
+                    request.pages,
+                    lane.position,
+                    paged_gqa_buffers(work),
+                };
+                if (gqa_decode::readable(read) && gqa_decode::valid_buffers(read.buffers) &&
+                    gqa_decode::tensor_aligned(read)) {
+                    lower_reads[lower_count] = read;
+                    lower_pending[lower_count++] = &work;
+                    if (lower_count == verification_packet_rows)
+                        flush_lower();
+                    continue;
+                }
+            }
+        }
         if (const auto read = eager_paged_read(batch, lane, work, cache)) {
             reads[count] = *read;
             pending[count++] = &work;
@@ -621,6 +695,8 @@ void attend_eager_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int 
         read_direct_eager_gqa(batch, lane, work, cache);
     }
     flush_split();
+    if constexpr (std::is_same_v<Lane, VerificationRow>)
+        flush_lower();
     if (count > 0) {
         const auto status = paged_decode_gqa(reads.data(), count, batch.stream);
         check(status, "Read paged MXFP8 attention");
@@ -634,7 +710,8 @@ ShortVerifyRows attend_shared_short(const GqaLayer& layer,
                                     const LayerBatch<VerificationRow>& packet, int cache_index) {
     if (packet.tensor_parallel || !packet.ordered_attention || !packet.vector_attention)
         return {};
-    const auto selected = shared_short_rows(packet.lanes, packet.count, false);
+    const auto selected =
+        shared_short_rows(packet.lanes, packet.count, false, packet.target_split_end);
     if (selected.none())
         return {};
     std::array<VerificationRow, verification_packet_rows> rows;
@@ -655,14 +732,23 @@ void attend_eager_verification(const GqaLayer& layer,
         return;
     }
     const auto attend = [&](const auto& packet) {
-        if (packet.tensor_parallel &&
+        const bool lower =
+            packet.vector_attention &&
+            std::any_of(packet.lanes, packet.lanes + packet.count, [&](const auto& row) {
+                return short_split_verify_position(row, packet.target_split_end);
+            });
+        if (lower && try_gqa_verify_batch(layer, packet.lanes, packet.count, cache_index, true,
+                                          packet.target_split_end, packet.stream, true)) {
+            return;
+        }
+        if (!lower && packet.tensor_parallel &&
             try_gqa_verify_short(layer, packet.lanes, packet.count, cache_index,
                                  packet.vector_attention, packet.stream)) {
             return;
         }
-        if (!try_gqa_verify_batch(layer, packet.lanes, packet.count, cache_index,
-                                  packet.vector_attention, packet.target_split_end,
-                                  packet.stream)) {
+        if (lower || !try_gqa_verify_batch(layer, packet.lanes, packet.count, cache_index,
+                                           packet.vector_attention, packet.target_split_end,
+                                           packet.stream)) {
             attend_eager_gqa(layer, packet, cache_index,
                              attend_shared_short(layer, packet, cache_index));
         }

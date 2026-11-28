@@ -10,7 +10,8 @@
 namespace sglang::decoder {
 
 bool VerificationGraphLaneShape::operator==(const VerificationGraphLaneShape& other) const {
-    return rows == other.rows && split_begin == other.split_begin && long_begin == other.long_begin;
+    return rows == other.rows && short_split_begin == other.short_split_begin &&
+           split_begin == other.split_begin && long_begin == other.long_begin;
 }
 
 bool VerificationGraphShape::operator==(const VerificationGraphShape& other) const {
@@ -63,7 +64,7 @@ auto tensor_map_identity(const Mxfp8KvCache& cache) {
 }
 
 VerificationGraphShape graph_shape(const VerificationRow* rows, int total, bool packed,
-                                   int split_end) {
+                                   int split_end, bool short_split) {
     VerificationGraphShape shape{};
     shape.packed = packed;
     for (int first = 0; first < total;) {
@@ -113,6 +114,8 @@ VerificationGraphShape graph_shape(const VerificationRow* rows, int total, bool 
                 };
             } else {
                 ++lane.split_begin;
+                if (!short_split || !short_split_verify_position(row, split_end))
+                    ++lane.short_split_begin;
             }
         }
         shape.split[packet] = gqa_decode::split_variant(split.data(), split_count, split_end);
@@ -122,7 +125,8 @@ VerificationGraphShape graph_shape(const VerificationRow* rows, int total, bool 
 }
 
 bool bind_verification_gqa(VerificationGraphBinding& host, const VerificationSequence& sequence,
-                           const VerificationRow& row, int index, int begin, Workspace& work) {
+                           const VerificationRow& row, int index, int begin, Workspace& work,
+                           bool short_split) {
     const auto& request = *row.request;
     for (int layer = 0; layer < full_attention_layers; ++layer) {
         const auto& cache = request.caches[layer];
@@ -131,6 +135,8 @@ bool bind_verification_gqa(VerificationGraphBinding& host, const VerificationSeq
         if (!gqa_decode::readable(read) || !gqa_geometry_matches(gqa_full_geometry, cache)) {
             return false;
         }
+        if (short_split && !gqa_decode::tensor_aligned(read))
+            return false;
         if (row.binding_row < begin)
             continue;
         if (!gqa_decode::tensor_aligned(read))
@@ -169,6 +175,8 @@ VerificationRow bind_verification_row(VerificationRow row, const VerificationGra
         row.graph_attention = VerificationAttention::long_context;
     } else if (row.binding_row >= lane.split_begin) {
         row.graph_attention = VerificationAttention::split;
+    } else if (row.binding_row >= lane.short_split_begin) {
+        row.graph_attention = VerificationAttention::short_split;
     }
     const int packet = row.binding_lane / decoder_batch_max_mtp_lanes;
     row.graph_split = shape.split[packet];
@@ -235,7 +243,10 @@ bool VerificationGraphScratch::upload(const VerificationSequence* sequences, int
         host.scores[index] = work.gqa_scores(request.pages.page_count * mxfp8_page_size);
         host.rotary[index] = row.rotary_position;
         const int begin = shape.lanes[row.binding_lane].long_begin;
-        if (!bind_verification_gqa(host, sequence, row, index, begin, work))
+        const auto& lane_shape = shape.lanes[row.binding_lane];
+        const bool short_split = row.binding_row >= lane_shape.short_split_begin &&
+                                 row.binding_row < lane_shape.split_begin;
+        if (!bind_verification_gqa(host, sequence, row, index, begin, work, short_split))
             return false;
     }
     auto* device = device_binding;
@@ -271,7 +282,8 @@ bool VerificationGraph::replay(const DecoderModel& model, const VerificationSequ
         }))
         return false;
 
-    const auto shape = graph_shape(rows, total, packed, split_end);
+    const auto shape =
+        graph_shape(rows, total, packed, split_end, model.backend.vector_decode_attention);
     const bool wide_forward =
         packed || (count > decoder_batch_max_mtp_lanes && model.backend.tensor_core_decode);
     auto* slot = std::find_if(slots.begin(), slots.end(),

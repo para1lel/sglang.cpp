@@ -15,7 +15,7 @@ inline constexpr int target_verify_max_rows = decoder_max_mtp_steps + 1;
 static_assert(target_verify_max_rows <= text_fp8_max_batch);
 static_assert(target_verify_max_rows <= text_gdn_max_verify_rows);
 
-enum class VerificationAttention { direct, split, long_context };
+enum class VerificationAttention { direct, split, long_context, short_split };
 
 struct VerificationRow {
     Request* request;
@@ -81,6 +81,7 @@ VerificationGraphBinding* Allocations::allocate<VerificationGraphBinding>(std::s
 
 struct VerificationGraphLaneShape {
     int rows = 0;
+    int short_split_begin = 0;
     int split_begin = 0;
     int long_begin = 0;
     bool operator==(const VerificationGraphLaneShape& other) const;

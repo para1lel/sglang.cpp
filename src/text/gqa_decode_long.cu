@@ -305,8 +305,8 @@ __device__ __forceinline__ void decode_operand(Shared& shared, Decoded& decoded,
     const int column = channel % tmem_swizzle;
     const auto& raw = shared.raw[slot];
     int first_invalid = text_attention_max_tokens;
-    int first_row = producer / vectors;
-    if constexpr (RemapRows) first_row ^= group & 1;
+    const auto row = static_cast<unsigned>(producer / vectors);
+    const int first_row = static_cast<int>(row ^ (static_cast<unsigned>(group) & 1U));
     #pragma unroll 2
     for (int index = first_row; index < keys; index += copy_warps * 32 / vectors) {
         const int raw_index = first % raw_tokens + index;

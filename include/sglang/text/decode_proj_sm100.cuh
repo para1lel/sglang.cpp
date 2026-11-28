@@ -112,6 +112,11 @@ __device__ void bf16_tile(Pipeline& pipe, unsigned char* tiles,
                           int token, int row, int first, int count, int active,
                           float (&result)[Columns]);
 
+template <int Columns, int Slots>
+__device__ void bf16_tile_scatter(DecodePipeline<Slots>& pipe, unsigned char* tiles,
+                                  const CUtensorMap* weight, const CUtensorMap* input, int row_base,
+                                  int count, int active_rows, float (&result)[Columns]);
+
 __device__ void cluster_sync();
 
 __device__ void reduce_store(const float* partials, int splits, int active, int row_base,

@@ -538,6 +538,46 @@ void decoder::project_verification_bf16(Bf16Weight weight, const VerificationRow
 namespace {
 static_assert(tc_vocab_short_rows == 2 * target_verify_max_rows);
 
+void select_verification_winners(const VerificationRow* rows, int count, cudaStream_t stream) {
+    for (const auto* row = rows; row != rows + count; ++row) {
+        if (row->constrained)
+            continue;
+        const auto& work = *row->work;
+        check(text_argmax(work.logits, vocab_size, work.argmax_scratch, work.argmax, stream),
+              "Select target verification winner");
+    }
+}
+
+bool score_wide_bf16_target_rows(const DecoderModel& model, const VerificationRow* rows, int count,
+                                 cudaStream_t stream, bool packetized) {
+    static_assert(bf16_head_wide_rows * hidden_size <=
+                  verification_packet_rows * (hidden_size + vocab_size));
+    if (count < 2 || count > (packetized ? bf16_head_wide_rows : verification_packet_rows))
+        return false;
+    for (int first = 0; first < count;) {
+        const int size =
+            packetized ? tp_verify_graph::packet_rows(&rows[first], count - first) : count;
+        const auto* verification = rows[first].verification;
+        if (size < 2 || verification == nullptr || verification->bf16_head_staging() == nullptr)
+            return false;
+        first += size;
+    }
+    std::array<Bf16HeadRow, bf16_head_wide_rows> projection{};
+    for (int index = 0; index < count; ++index) {
+        auto& work = *rows[index].work;
+        model.normalize_final(work, stream);
+        projection[index] = {work.normalized, work.logits};
+    }
+    const auto status = project_bf16_head_wide(model.lm_head.values, model.lm_head.rows,
+                                               model.lm_head.columns, projection.data(), count,
+                                               rows->verification->bf16_head_staging(), stream);
+    if (!status)
+        return false;
+    check(*status, "Project target verification rows through the BF16 head");
+    select_verification_winners(rows, count, stream);
+    return true;
+}
+
 void score_verification_packet(const DecoderModel& model, const VerificationRow* first,
                                int size, const TcVocabScratch* vocabulary,
                                cudaStream_t stream, bool short_packet = false) {
@@ -593,14 +633,7 @@ void score_verification_packet(const DecoderModel& model, const VerificationRow*
     if (!projected) {
         project_verification_bf16(model.lm_head, first, size, &Workspace::logits, stream);
     }
-    for (int index = 0; index < size; ++index) {
-        const auto& row = first[index];
-        const auto& work = *row.work;
-        if (!row.constrained) {
-            check(text_argmax(work.logits, vocab_size, work.argmax_scratch, work.argmax, stream),
-                  "Select target verification winner");
-        }
-    }
+    select_verification_winners(first, size, stream);
 }
 
 void score_target_rows(const DecoderModel& model, const VerificationRow* rows, int count,
@@ -762,6 +795,8 @@ bool score_paired_target_rows(const DecoderModel& model, const VerificationRow* 
 
 void score_target_rows(const DecoderModel& model, const VerificationRow* rows, int total,
                        const TcVocabScratch* vocabulary, cudaStream_t stream, bool packed) {
+    if (vocabulary == nullptr && score_wide_bf16_target_rows(model, rows, total, stream, packed))
+        return;
     if (!packed) {
         score_verification_packet(model, rows, total, vocabulary, stream);
         return;
@@ -875,7 +910,9 @@ bool Decoder::Model::verify_mtp_tp(
                                 peer_packed, vocabulary != nullptr, capture, eager_replicated);
     const tp_verify_graph::Submission submitted(group, captured);
     if (count <= decoder_batch_max_mtp_lanes) {
-        score_verification_packet(*this, rows.data(), total, vocabulary, stream, count == 2);
+        if (vocabulary != nullptr ||
+            !score_wide_bf16_target_rows(*this, rows.data(), total, stream, false))
+            score_verification_packet(*this, rows.data(), total, vocabulary, stream, count == 2);
     } else if (!score_paired_target_rows(*this, rows.data(), total, vocabulary, stream)) {
         score_target_rows(*this, rows.data(), total, vocabulary, stream, true);
     }
@@ -924,18 +961,19 @@ bool Decoder::Model::forward_verify(const VerificationSequence* sequences, int c
     if (graph != nullptr &&
         graph->replay(*this, sequences, count, rows.data(), total, wide, stream)) {
         if (joined) {
+            const auto exact_head = [](const auto& sequence) { return sequence.exact_head; };
+            if ((vocabulary == nullptr || std::all_of(sequences, sequences + count, exact_head)) &&
+                score_wide_bf16_target_rows(*this, rows.data(), total, stream, true))
+                return true;
             for (int first = 0; first < total;) {
-                const int packet = rows[first].binding_lane / decoder_batch_max_mtp_lanes;
-                int end = first + 1;
-                bool exact = sequences[rows[first].binding_lane].exact_head;
-                for (;
-                     end < total && rows[end].binding_lane / decoder_batch_max_mtp_lanes == packet;
-                     ++end) {
-                    exact |= sequences[rows[end].binding_lane].exact_head;
-                }
-                score_verification_packet(*this, rows.data() + first, end - first,
-                                          exact ? nullptr : vocabulary, stream);
-                first = end;
+                const auto* packet = &rows[first];
+                const int size = tp_verify_graph::packet_rows(packet, total - first);
+                bool exact = false;
+                for (int index = 0; index < size; ++index)
+                    exact |= sequences[packet[index].binding_lane].exact_head;
+                score_verification_packet(*this, packet, size, exact ? nullptr : vocabulary,
+                                          stream);
+                first += size;
             }
         } else {
             score_target_rows(*this, rows.data(), total, vocabulary, stream, wide);

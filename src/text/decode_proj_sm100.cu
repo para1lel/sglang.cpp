@@ -209,8 +209,9 @@ __device__ void multiply(DecodePipeline<Slots>& pipe, unsigned shared, int count
     }
 }
 
-template <int Columns>
-__device__ void collect_bf16(Pipeline& pipe, int active, float (&result)[Columns]) {
+template <int Columns, int Slots>
+static __device__ void collect_bf16(DecodePipeline<Slots>& pipe, int active,
+                                    float (&result)[Columns]) {
     const int warp = threadIdx.x / warp_size;
     const unsigned lane_base = pipe.tmem + (static_cast<unsigned>(warp * warp_size) << 16);
     wait_barrier(&pipe.accum_ready[0], 0);
@@ -234,14 +235,16 @@ __device__ void collect_bf16(Pipeline& pipe, int active, float (&result)[Columns
     fence_before_sync();
 }
 
-template <int Columns>
-__device__ __inline_hint__ void bf16_tile(Pipeline& pipe, unsigned char* tiles,
-                                        const CUtensorMap* weight, const CUtensorMap* input,
-                                        int token, int row, int first, int count, int active,
-                                        float (&result)[Columns]) {
+template <int Columns, int Slots>
+static __device__ __forceinline__ void
+bf16_tile_impl(DecodePipeline<Slots>& pipe, unsigned char* tiles, const CUtensorMap* weight,
+               const CUtensorMap* input, int token, int row, int first, int count,
+               float (&result)[Columns], int active) {
     const int warp = threadIdx.x / warp_size;
     if (threadIdx.x == 0) init_pipeline(pipe);
-    if (warp == mma_warp) allocate_tmem<Columns>(pipe);
+    constexpr int accumulators = Slots == stages ? 0 : 1;
+    if (warp == mma_warp)
+        allocate_tmem<Columns, accumulators>(pipe);
     __syncthreads();
     const unsigned shared = shared_address(tiles);
     if (warp < consumer_warps) {
@@ -254,7 +257,23 @@ __device__ __inline_hint__ void bf16_tile(Pipeline& pipe, unsigned char* tiles,
     }
     wait_dependencies();
     __syncthreads();
-    if (warp == mma_warp) free_tmem<Columns>(pipe);
+    if (warp == mma_warp)
+        free_tmem<Columns, accumulators>(pipe);
+}
+
+template <int Columns>
+__device__ __inline_hint__ void
+bf16_tile(Pipeline& pipe, unsigned char* tiles, const CUtensorMap* weight, const CUtensorMap* input,
+          int token, int row, int first, int count, int active, float (&result)[Columns]) {
+    bf16_tile_impl(pipe, tiles, weight, input, token, row, first, count, result, active);
+}
+
+template <int Columns, int Slots>
+__device__ __inline_hint__ void bf16_tile_scatter(DecodePipeline<Slots>& pipe, unsigned char* tiles,
+                                                  const CUtensorMap* weight,
+                                                  const CUtensorMap* input, int row_base, int count,
+                                                  int active_rows, float (&result)[Columns]) {
+    bf16_tile_impl(pipe, tiles, weight, input, row_base, 0, 0, count, result, active_rows);
 }
 __device__ __inline_hint__ void cluster_sync() {
     asm volatile("barrier.cluster.arrive.release.aligned;\n"
@@ -438,6 +457,15 @@ template __device__ void bf16_tile<32>(Pipeline&, unsigned char*, const CUtensor
     const CUtensorMap*, int, int, int, int, int, float (&)[32]);
 template __device__ void bf16_tile<64>(Pipeline&, unsigned char*, const CUtensorMap*,
     const CUtensorMap*, int, int, int, int, int, float (&)[64]);
+template __device__ void bf16_tile_scatter<32>(DecodePipeline<4>&, unsigned char*,
+                                               const CUtensorMap*, const CUtensorMap*, int, int,
+                                               int, float (&)[32]);
+template __device__ void bf16_tile_scatter<64>(DecodePipeline<4>&, unsigned char*,
+                                               const CUtensorMap*, const CUtensorMap*, int, int,
+                                               int, float (&)[64]);
+template __device__ void bf16_tile_scatter<80>(DecodePipeline<4>&, unsigned char*,
+                                               const CUtensorMap*, const CUtensorMap*, int, int,
+                                               int, float (&)[80]);
 
 template __device__ void store_result<8>(const float (&)[8], float*, int, int, int, int,
     __nv_bfloat16* const*);

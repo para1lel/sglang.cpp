@@ -47,6 +47,11 @@ std::optional<cudaError_t> prepare_launch(cudaStream_t stream, LaunchTarget& tar
 
 bool aligned16(const void* pointer);
 
+std::optional<cudaError_t> scatter_bf16_head(const __nv_bfloat16* weight,
+                                             const __nv_bfloat16* input, int out_width,
+                                             int in_width, int rows, __nv_bfloat16* const* output,
+                                             cudaStream_t stream);
+
 struct SplitPlan {
     int splits;
     int shared_bytes;

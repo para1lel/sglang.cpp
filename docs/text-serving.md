@@ -88,7 +88,7 @@ CUDA orders scores descending, breaking ties by lowest token ID. It exponentiate
 
 Unseeded sampling resolves one seed with `std::random_device`. Text can use [sampled MTP](mtp.md#sampled-mtp), including constraints. K0 uses eager or [eligible graph logits](batch-graphs.md#runtime-path).
 
-Negative infinity masks a token. NaN, positive infinity, or no finite logits yields `DecoderSamplingError` in direct unconstrained generation and `sampling_failed` in batch mode. The failed lane retires and peers continue. See [HTTP failure mapping](http-server.md#completion-streams). [Seed resolution](../src/decoder.cpp#L123)<!-- prefix: "SamplingPara" --> · [Cutoff and draw](../src/decoder_sampling.cu#L218)<!-- prefix: "__global__ v" --> · [Batch dispatch](../apps/server/batch_service.cpp#L823)<!-- prefix: "DecoderResul" --> · [Sample readback](../src/decoder.cpp#L379)<!-- prefix: "int read_tok" --> · [Batch retirement](../src/decoder_batch.cpp#L834)<!-- prefix: "if (result.s" -->
+Negative infinity masks a token. NaN, positive infinity, or no finite logits yields `DecoderSamplingError` in direct unconstrained generation and `sampling_failed` in batch mode. The failed lane retires and peers continue. See [HTTP failure mapping](http-server.md#completion-streams). [Seed resolution](../src/decoder.cpp#L123)<!-- prefix: "SamplingPara" --> · [Cutoff and draw](../src/decoder_sampling.cu#L218)<!-- prefix: "__global__ v" --> · [Batch dispatch](../apps/server/batch_service.cpp#L827)<!-- prefix: "DecoderResul" --> · [Sample readback](../src/decoder.cpp#L379)<!-- prefix: "int read_tok" --> · [Batch retirement](../src/decoder_batch.cpp#L834)<!-- prefix: "if (result.s" -->
 
 ## Finite-choice constraints
 
@@ -108,7 +108,7 @@ Usage counts prompt and emitted IDs. `prompt_tokens_details.cached_tokens` sums 
 
 Choice text omits special and unmapped IDs. The writer holds incomplete UTF-8 and replaces malformed or flushed incomplete bytes with U+FFFD. Diagnostics can carry an ID with empty text or final text with zero IDs. The first diagnostic SSE choice includes `prompt_token_ids`, including terminal zero-budget choices.
 
-Text stops match generated output [before commit](native-generate.md#text-stops), also with MTP or `ignore_eos: true`. They conflict with constraints. The writer holds possible stop prefixes, hides the match and suffix, and releases unmatched prefixes at finish. Count through the matching token and report `stop`. Other choices continue. [Batch response](../apps/server/text_completion.cpp#L844)<!-- prefix: "void complet" --> · [Response writer](../apps/server/text_completion.cpp#L624)<!-- prefix: "bool TextRes" --> · [Stop preview](../apps/server/text_completion.cpp#L356)<!-- prefix: "std::functio" --> · [Batch token delivery](../apps/server/text_completion.cpp#L706)<!-- prefix: "bool consume" -->
+Text stops match generated output [before commit](native-generate.md#text-stops), also with MTP or `ignore_eos: true`. They conflict with constraints. The writer holds possible stop prefixes, hides the match and suffix, and releases unmatched prefixes at finish. Count through the matching token and report `stop`. Other choices continue. [Batch response](../apps/server/text_completion.cpp#L847)<!-- prefix: "void complet" --> · [Response writer](../apps/server/text_completion.cpp#L624)<!-- prefix: "bool TextRes" --> · [Stop preview](../apps/server/text_completion.cpp#L356)<!-- prefix: "std::functio" --> · [Batch token delivery](../apps/server/text_completion.cpp#L706)<!-- prefix: "bool consume" -->
 
 ## Run with bundled libraries
 
@@ -141,6 +141,29 @@ On a reserved B200, run `python -B tests/text/test_native_text.py --port 17384 -
 Require matched seeded IDs, finishes, and usage across text/chat and JSON/SSE at identical logits, including eager, replay and slot reuse. Use the [CUDA oracle](../tests/text/README.md#sampling) for tie, cutoff, mask and invalid rows. Check greedy and seed boundaries, omitted seed, `top_k` clamping, invalid controls, peer survival and one four-byte readback per sampled row without diagnostics. Apply the [positive depth gates](mtp.md#sampled-verification).
 
 Use a separate checkpoint directory sharing immutable weights. Remove or invalidate its tokenizer and run the fixture with `--expect-tokenizer-error`. Require exit zero, text 500 and unchanged token-ID alias output. Restore the tokenizer and require the next text request to succeed in the same process. Follow the [streaming smoke check](development.md#streaming-verification).
+
+### Scalar streaming verification
+
+The scalar OpenAI text and chat path can queue two decode packets once the writer acknowledges the whole seed packet. The [HTTP scheduler](http-server.md#bounded-decode-output) describes eligibility and the delivery rules.
+
+Fixed-composition seeded checks matched IDs and usage for warm text, cold text, and cold chat. A separate replay froze the same lane’s second output draw, with history `[468]`, the seed `8702614944677027418`, and uniform `0.17393206337163725`. At position 67,968, two repeats each at widths 1 and 8 matched bitwise before and after the mailbox change at the same width. Across widths, 205,566 of 248,320 BF16 target scores differed. Both widths rejected proposal 13. The target selected ID 8 at width 1 and ID 362 at width 8. Those literal cohorts differ from the concurrent wave roster, where some sampled outputs also differed between arms. The concurrent lane’s second ID was 289 before the change and 362 after it.
+
+In the public CPU loopback chat fixture with a stalled socket, an actual `EAGAIN` let the slow lane reach two packets. It stayed full for all eight observed sibling steps during the stall, and the sibling completed. The trace showed zero full-lane selections, zero seed overlap, and zero further decode for the closed slot after TCP reset. Separate controls returned `A` with a `BC` text stop and three charged output tokens, returned an HTTP 503 before SSE began on injected admission failure, and reused the slot with four exact IDs. The socket fixture exercised the actual route and writer with a CPU decode fixture.
+
+In one paired 16-request TP2 MTP4 warm wave on NV18 GPUs 6 and 7, each lane had 64,896 cached IDs, 3,072 uncached prompt rows, and 128 output IDs. Full-width decode rounds with all lanes admitted increased from 4 of 43 to 30 of 30. Omitted lane-rounds attributed to output acknowledgement fell from 232 to zero. All-lane graph replay increased from 24 of 44 to 29 of 31 measured rounds. The wave had no socket `EAGAIN`.
+
+| Latency in ms | Before | Two-packet mailbox |
+| --- | ---: | ---: |
+| P90 header acknowledgement | 378.879 | 378.424 |
+| P90 time to first token | 2,511.553 | 2,512.076 |
+| P90 first-to-second output chunk | 1,370.288 | 1,376.768 |
+| P90 time per output token after first | 25.184 | 22.257 |
+| P90 end to end | 4,389.706 | 3,964.760 |
+| Whole-wave wall time | 4,584.778 | 4,096.241 |
+
+Time to first token stayed within 1 ms. The mailbox keeps the prefill policy and the wave retained the roughly 1.37 s first-to-second chunk gap. A separate single-wave comparison with pinned vLLM recorded native/vLLM P90 TTFT of 2,492.185/2,706.032 ms, first-to-second chunk of 1,352.204/1,074.612 ms, TPOT of 20.812/18.341 ms, and end-to-end latency of 3,984.722/4,138.048 ms. Native processed 3,072 uncached prompt rows per lane and vLLM processed 4,736. That comparison used different cache coverage and left native with a longer first-to-second gap and higher TPOT. These timed fixtures are single waves.
+
+Receipts `qualification-receipt.json`, `literal-position-receipt.json`, and `real-chat-backpressure-verified/receipt.json` are in `artifacts/generalization/admission-progress/native-tail-width/`.
 
 ### Finite-choice verification
 

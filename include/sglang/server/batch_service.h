@@ -127,6 +127,7 @@ public:
     bool start_profile(std::string name, std::size_t iterations);
     std::optional<BatchProfile> stop_profile();
     BatchTopology topology() const noexcept;
+    bool uses_mtp() const noexcept;
     void set_tp_ar_source(const Decoder* decoder);
 
 private:

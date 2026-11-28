@@ -772,6 +772,10 @@ BatchMetrics BatchService::metrics() const {
 
 void BatchService::set_tp_ar_source(const Decoder* decoder) { tp_ar_source_ = decoder; }
 
+bool BatchService::uses_mtp() const noexcept {
+    return state_->mtp_steps > 0;
+}
+
 BatchRuntimeState BatchService::runtime_state() const {
     const std::lock_guard lock(state_->mutex);
     const int running = std::count_if(state_->jobs.begin(), state_->jobs.end(),

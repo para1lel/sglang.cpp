@@ -793,6 +793,9 @@ void complete_text(const Socket& connection, const TextRequest& request,
         [&] { return response.start(); },
         [&] { return background ? !cancelled() : response.poll(); },
     };
+    callbacks.buffer_decode_output = request.stream && !request.anthropic &&
+                                     request.responses == nullptr && !request.media &&
+                                     request.stop_text.empty() && service.uses_mtp();
     if (request.options.generated_top_logprobs >= 0) {
         callbacks.on_scored_token = [&](int token, const ScoreRow& score) {
             return response.token(token, &score);

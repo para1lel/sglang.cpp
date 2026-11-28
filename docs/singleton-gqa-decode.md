@@ -71,6 +71,19 @@ Supplemental legacy fixtures matched 835,584 BF16 output bytes and exposed two n
 Canonical receipts are under `artifacts/generalization/mini-profile/compact-842267cb.XcmaAudS`.
 
 
+### Compensated short reader on the public wire
+
+Hot raw-token SSE phases on B200 measured the following parent / compensated / pinned vLLM results.
+
+| Native width and sampler | P90 score, output tok/s/user | Output tok/s/chip |
+| --- | ---: | ---: |
+| TP1 × 8 sampled | 28.299 / 35.012 / 43.392 | 291.200 / 397.812 / 372.307 |
+| TP1 × 8 greedy | 51.895 / 51.499 / 45.572 | 442.545 / 503.262 / 434.759 |
+| TP2 × 16 sampled | 37.003 / 42.369 / 87.752 | 277.220 / 327.592 / 678.027 |
+| TP2 × 16 greedy | 53.832 / 49.034 / 149.551 | 420.977 / 384.747 / 1194.920 |
+
+The sampled phases improved against the native parent. TP2 greedy lost score and throughput despite earlier first tokens. [Builds, threshold regressions, cache state and token differences](long-paged-decode.md#compensated-short-target-gqa-wire-controls)
+
 ### Shared KV reads for long K4 packets
 
 Under the full-context policy, a 20-row eager packet can share reads across four distinct caches and page tables, with five consecutive positions in one 64-token chunk per request. Every zero-based position is 32,768–40,959, with readable KV, alignment and valid scratch. Each request/KV-head/split CTA shares staged K/V and scales across five rows, with independent masks and partials. Other packets use ordinary split. [Packet dispatch](../src/text/gqa/target_split.cu#L221)<!-- prefix: "if (count ==" --> · [Eligibility](../src/text/gqa_decode_split.cu#L764)<!-- prefix: "bool make_re" --> · [Causal operands](../src/text/gqa_decode_split.cu#L735)<!-- prefix: "if (chunk \u003c " -->

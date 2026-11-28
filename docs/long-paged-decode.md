@@ -108,6 +108,33 @@ The corresponding bound-verifier witness compared all 248,320 BF16 logits at 160
 
 All 16 isolated upper-only rows at 2,048–2,056 visible tokens matched bitwise. Seven of 13 other upper rows changed after an earlier compensated row in the same lane and packet, despite retaining the same upper-reader dispatch. The forced histories and the separate signed-cancellation operator check are recorded under `artifacts/generalization/mini-compare/short-gqa-teacher-corrected/` and `artifacts/generalization/GraphRepair/short-split.uaMLdJoV/qualification-cancellation.log`.
 
+#### Compensated short target GQA wire controls
+
+The loopback raw-token SSE measurement runs from client offer through `[DONE]`, including dispatch, HTTP, queueing, detokenization and SSE parsing. Prompt serialization and model load are outside the interval. On B200, TP1 serves eight closed-loop agents for three turns after the width-two phase. TP2 serves 16 simultaneous one-turn offers with 1,792 prompt IDs and 32 output IDs per request. Checkpoint sampling holds prompts, seeds and the explicit controls fixed across engines (`temperature=1`, `top_k=20`, `top_p=.95`, `min_p=0`). The pinned TP2 greedy phase follows a separate checkpoint diagnostic. [Hot-phase score and throughput](singleton-gqa-decode.md#compensated-short-reader-on-the-public-wire)
+
+| Build | Snapshot tree or upstream revision | Server image SHA-256 |
+| --- | --- | --- |
+| Native parent `f1490862` | `6c71b220625d0c661793178eb28ccc978793e114` | `7d32c68eef5ffc4da3c0913d5f9ebf3ad8ae8d337e61a4e2d30ab29c8ad610da` |
+| Compensated native | `cc0c3b99083420fae4514f34ab71f0b55eab3f02` | `8aad487effe792ad128cd67e3a4ab2b68c638a98ca9fd6cf6214adf8a4f6ba42` |
+| Pinned vLLM | `81a8cb063e6247fe254d7caf7e98a6691d71022a` | `25358fa092260117176d78f4efeabfd06a0e49731d29bbcffd717dfedc498ad9` |
+
+TP1 sampled improves score and per-chip throughput over the parent, with lower score and higher throughput than pinned vLLM. TP2 sampled improves both over the parent and trails pinned vLLM on both. TP1 greedy loses a little score and gains throughput against the parent, while exceeding pinned vLLM on both. TP2 greedy trails both comparators on both. Its parent-to-compensated p95 first-token latency falls from 156.836 to 115.493 ms, while the after-first interval rises from 483.770 to 574.987 ms and end-to-end rises from 607.872 to 655.827 ms.
+
+The threshold controls use 1,022, 1,023, 2,046 and 2,047 prompt IDs. Their first verifier rows see 1,023, 1,024, 2,047 and 2,048 visible tokens respectively. The requests can advance across a boundary during the phase, and the measurements include scheduler-selected packets. The hot 2,046-prompt score falls at both widths. At 2,047 the hot score rises at both widths, while TP2 output throughput falls.
+
+| Prompt IDs | Phase | TP1 score / output tok/s/chip, parent → compensated | TP2 score / output tok/s/chip, parent → compensated |
+| ---: | --- | --- | --- |
+| 2,046 | Cold | 21.271 → 28.218 / 166.238 → 222.390 | 52.401 → 46.852 / 403.975 → 359.681 |
+| 2,046 | Hot | 60.676 → 60.120 / 458.770 → 459.544 | 58.820 → 54.813 / 436.229 → 433.972 |
+| 2,047 | Cold | 29.374 → 21.971 / 232.288 → 170.496 | 48.322 → 48.238 / 379.166 → 376.186 |
+| 2,047 | Hot | 62.150 → 65.921 / 484.903 → 495.316 | 54.582 → 56.450 / 431.968 → 415.744 |
+
+The cold phases can recover prefixes. Actual hits changed in TP1 at 1,023 (0 → 7,161), 2,046 (0 → 6,132) and 2,047 (7,161 → 0), and in TP2 at 1,023 (15,345 → 14,322) and 2,046 (30,690 → 28,644). The corresponding ceilings were identical across each parent/candidate pair. Cold differences in these cells include different amounts of uncached work. Hot native hit counts matched in every compared phase.
+
+Other p95 regressions include the stream tail in both TP1 hot agent phases, the TP2 hot greedy phase, both TP1 1,022 phases and the TP1 2,046 cold and 2,047 hot phases. TP1 also has higher first-token latency at 1,022 cold and hot and 2,047 cold, higher after-first latency at 2,046 cold and hot and 2,047 cold, and higher end-to-end latency at 2,046 hot and 2,047 cold. TP2 has higher first-token and tail latency at 1,022 cold, 1,023 cold and hot, and 2,047 cold and hot. At the upper boundary, TP2 also has higher after-first latency at 2,046 cold and hot and 2,047 hot, higher first-token latency at 2,046 cold, a longer tail at 2,046 hot, and higher end-to-end latency at 2,046 cold and hot. These are single-phase comparisons.
+
+In the matched hot agent phases, emitted IDs differ from the native parent in 18/24 greedy and 22/24 sampled requests at TP1 and in 16/16 requests for each sampler at TP2. These are free-running histories. The fixed teacher histories above preserved all 144 TP1 and 145 TP2 incumbent winners with margins greater than twice the row's maximum absolute logit change. Across all 160 fixed rows per width there was one TP1 exact-tie switch and zero TP2 switches. [Fixed-history qualification](#compensated-short-target-gqa-qualification)
+
 ### Packed route drift evidence
 
 Historical packed runs diverged above width one. Fixed-input probes implicated FP8 projection reduction order and BF16 softmax-weight rounding. [Frozen drift details](https://github.com/para1lel/sglang.cpp/blob/6debe50edccdeda34ff307235ed38e74b6b8f2ee/docs/long-paged-decode.md#packed-route-drift-evidence)

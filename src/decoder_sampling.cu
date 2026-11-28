@@ -108,11 +108,41 @@ template <typename Value> __device__ Value block_sum(Value value) {
     return value;
 }
 
-template <int Capacity>
+constexpr int histogram_blocks = 128;
+constexpr unsigned shared_bins = 2048;
+constexpr unsigned count_bits = 16;
+constexpr unsigned count_mask = (1U << count_bits) - 1;
+constexpr int histogram_stride = histogram_blocks * group_size;
+static_assert(key_count == 1U << count_bits);
+constexpr int max_histogram_rounds =
+    ((max_stripes * stripe_size) + histogram_stride - 1) / histogram_stride;
+static_assert(max_histogram_rounds * group_size <= count_mask);
+
+__device__ void accumulate_score(unsigned* local, int* counts, unsigned key, unsigned count) {
+    const unsigned slot = (key ^ (key >> 11)) & (shared_bins - 1);
+    const unsigned packed_key = key << count_bits;
+    const unsigned prior = atomicCAS(local + slot, 0U, packed_key | count);
+    if (prior == 0U)
+        return;
+    if ((prior >> count_bits) == key) {
+        atomicAdd(local + slot, count);
+    } else {
+        atomicAdd(counts + key, static_cast<int>(count));
+    }
+}
+
+template <int Capacity, bool Combine>
 __global__ void histogram_scores(const __grid_constant__ SamplingRows<Capacity> rows,
                                  int vocabulary, Scratch* scratch) {
     const auto* scores = rows.bind(scratch).scores;
     auto* histogram = &scratch->histogram;
+    __shared__ unsigned local[Combine ? shared_bins : 1];
+    if constexpr (Combine) {
+        for (unsigned slot = threadIdx.x; slot < shared_bins; slot += blockDim.x) {
+            local[slot] = 0;
+        }
+        __syncthreads();
+    }
     int highest = 0;
     for (int start = static_cast<int>(blockIdx.x * blockDim.x); start < vocabulary;
          start += static_cast<int>(gridDim.x * blockDim.x)) {
@@ -123,7 +153,22 @@ __global__ void histogram_scores(const __grid_constant__ SamplingRows<Capacity> 
         if (key > 0 && key < key_count) {
             const unsigned matches = __match_any_sync(mask, key);
             if (static_cast<int>(threadIdx.x % 32) == __ffs(matches) - 1) {
-                atomicAdd(&histogram->counts[key], __popc(matches));
+                if constexpr (Combine) {
+                    accumulate_score(local, histogram->counts, static_cast<unsigned>(key),
+                                     static_cast<unsigned>(__popc(matches)));
+                } else {
+                    atomicAdd(&histogram->counts[key], __popc(matches));
+                }
+            }
+        }
+    }
+    if constexpr (Combine) {
+        __syncthreads();
+        for (unsigned slot = threadIdx.x; slot < shared_bins; slot += blockDim.x) {
+            const unsigned packed = local[slot];
+            if (packed != 0U) {
+                atomicAdd(histogram->counts + (packed >> count_bits),
+                          static_cast<int>(packed & count_mask));
             }
         }
     }
@@ -347,7 +392,14 @@ cudaError_t launch_sampling(const SamplingRows<Capacity>& rows, int count, int v
     if (status != cudaSuccess)
         return status;
     const int stripes = (vocabulary + stripe_size - 1) / stripe_size;
-    histogram_scores<<<dim3(128, count), group_size, 0, stream>>>(rows, vocabulary, scratch);
+    const dim3 grid(histogram_blocks, count);
+    if (vocabulary >= histogram_stride) {
+        histogram_scores<Capacity, true>
+            <<<grid, group_size, 0, stream>>>(rows, vocabulary, scratch);
+    } else {
+        histogram_scores<Capacity, false>
+            <<<grid, group_size, 0, stream>>>(rows, vocabulary, scratch);
+    }
     measure_groups<<<dim3(group_count, count), group_size, 0, stream>>>(rows, scratch);
     choose_score<<<dim3(1, count), 1, 0, stream>>>(rows, scratch);
     count_stripes<<<dim3(stripes, count), group_size, 0, stream>>>(rows, vocabulary, scratch);

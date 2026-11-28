@@ -19,31 +19,6 @@ constexpr int draft_carry_stride = vector_replay_channels + 2;
 constexpr int draft_carry_per_head = draft_replay_groups * draft_carry_stride;
 static_assert(draft_score_chunk % mxfp8_page_size == 0);
 
-__device__ bool draft_replay_weights(
-    float score, int count, int lane, float& maximum, float2* weights) {
-    const bool unit = isfinite(maximum) && __all_sync(warp_mask, score <= maximum);
-    float prefix = fmaxf(maximum, score);
-    if (unit) {
-        if (lane < count) {
-            weights[lane] = {1.0f, expf(score - prefix)};
-        }
-        return true;
-    }
-    #pragma unroll
-    for (int offset = 1; offset < replay_tile; offset *= 2) {
-        const float earlier = __shfl_up_sync(warp_mask, prefix, offset);
-        if (lane >= offset) {
-            prefix = fmaxf(earlier, prefix);
-        }
-    }
-    const float previous = __shfl_up_sync(warp_mask, prefix, 1);
-    if (lane < count) {
-        weights[lane] = {expf((lane == 0 ? maximum : previous) - prefix), expf(score - prefix)};
-    }
-    maximum = __shfl_sync(warp_mask, prefix, replay_tile - 1);
-    return false;
-}
-
 __device__ void draft_range_replay(
     Mxfp8KvCache cache, const std::int32_t* pages, int count, const float* scores,
     float* state, bool initial, bool last_range, __nv_bfloat16* output) {
@@ -68,7 +43,7 @@ __device__ void draft_range_replay(
         bool unit = false;
         if (thread < vector_replay_channels) {
             const float score = thread < tile ? scores[first + thread] : -CUDART_INF_F;
-            unit = draft_replay_weights(score, tile, thread, maximum, weights);
+            unit = replay_tile_weights(score, weights, tile, thread, maximum);
         }
         __syncthreads();
         if (thread < vector_replay_channels) {
@@ -76,11 +51,7 @@ __device__ void draft_range_replay(
                             : replay_vector_channel<false>(values, weights, tile, thread, weighted);
         }
         if (thread == vector_replay_channels) {
-            #pragma unroll 8
-            for (int index = 0; index < tile; ++index) {
-                const auto factor = weights[index];
-                mass = fmaf(factor.x, mass, factor.y);
-            }
+            mass = replay_tile_mass(mass, weights, tile);
         }
         __syncthreads();
     }
@@ -380,36 +351,46 @@ __device__ bool verify_head(const Batch& input, const decoder::PagedDecodeLane& 
            gqa_query_heads(lane.cache.kv_heads) <= heads && lane.position < input.position_bound;
 }
 
-template <typename Batch>
+template <typename Batch, int Heads>
 __global__ void verify_scores_kernel(const __grid_constant__ Batch input) {
     const auto& lane = verify_lane(input);
-    if (verify_head(input, lane, blockIdx.y, gridDim.y)) {
-        exact_scores(lane.cache, lane.pages.device_pages, lane.position, lane.buffers.queries,
-                     {static_cast<float*>(lane.buffers.scratch), input.position_bound});
+    if (verify_head(input, lane, blockIdx.y * Heads, gridDim.y * Heads)) {
+        exact_scores<Heads>(lane.cache, lane.pages.device_pages, lane.position,
+                            lane.buffers.queries,
+                            {static_cast<float*>(lane.buffers.scratch), input.position_bound});
     }
 }
 
-template <typename Batch>
+template <typename Batch, int Heads>
 __global__ void verify_replay_kernel(const __grid_constant__ Batch input) {
     const auto& lane = verify_lane(input);
-    if (verify_head(input, lane, blockIdx.x, gridDim.x)) {
-        vector_replay_body(lane.cache, lane.pages.device_pages, lane.position,
-                           {static_cast<float*>(lane.buffers.scratch), input.position_bound},
-                           lane.buffers.output, blockIdx.x, blockIdx.y);
+    if (verify_head(input, lane, blockIdx.x * Heads, gridDim.x * Heads)) {
+        vector_replay_body<Heads>(lane.cache, lane.pages.device_pages, lane.position,
+                                  {static_cast<float*>(lane.buffers.scratch), input.position_bound},
+                                  lane.buffers.output, blockIdx.x * Heads, blockIdx.y);
     }
+}
+
+template <int Heads, typename Batch>
+cudaError_t launch_verify_width(Batch& batch, int count, cudaStream_t stream, int heads) {
+    const int blocks = std::min(32, (batch.position_bound + score_warps) / score_warps);
+    const int groups = heads / Heads;
+    void* args[] = {&batch};
+    const auto status =
+        cudaLaunchKernel(verify_scores_kernel<Batch, Heads>, dim3(blocks, groups, count),
+                         score_warps * mxfp8_group_size, args, 0, stream);
+    if (status != cudaSuccess)
+        return status;
+    return cudaLaunchKernel(verify_replay_kernel<Batch, Heads>,
+                            dim3(groups, draft_replay_groups, count), vector_replay_threads, args,
+                            0, stream);
 }
 
 template <typename Batch>
 cudaError_t launch_verify(Batch& batch, int count, int heads, cudaStream_t stream) {
-    const int blocks = std::min(32, (batch.position_bound + score_warps) / score_warps);
-    void* args[] = {&batch};
-    const auto status = cudaLaunchKernel(verify_scores_kernel<Batch>, dim3(blocks, heads, count),
-                                         score_warps * mxfp8_group_size, args, 0, stream);
-    if (status != cudaSuccess)
-        return status;
-    return cudaLaunchKernel(verify_replay_kernel<Batch>,
-                            dim3(heads, mxfp8_head_dim / vector_replay_channels, count),
-                            vector_replay_threads, args, 0, stream);
+    if (heads == gqa_rank_geometry.query_heads)
+        return launch_verify_width<2>(batch, count, stream, heads);
+    return launch_verify_width<1>(batch, count, stream, heads);
 }
 
 using VerifyRequestIds = std::array<const void*, decoder::target_split_eager_max_rows>;
@@ -507,42 +488,6 @@ __global__ void shared_verify_scores(const __grid_constant__ SharedVerifyBatch<I
     }
 }
 
-__device__ __forceinline__ bool short_tile_weights(const float* scores, int count, int lane,
-                                                   float2* weights, float& maximum) {
-    const float score = lane < count ? scores[lane] : -CUDART_INF_F;
-    const bool unit = isfinite(maximum) && (__all_sync(warp_mask, int{score <= maximum}) != 0);
-    float prefix = fmaxf(maximum, score);
-    if (unit) {
-        if (lane < count)
-            weights[lane] = {1.0F, expf(score - prefix)};
-        return true;
-    }
-#pragma unroll
-    for (int offset = 1; offset < replay_tile; offset *= 2) {
-        const float earlier = __shfl_up_sync(warp_mask, prefix, offset);
-        if (lane >= offset)
-            prefix = fmaxf(earlier, prefix);
-    }
-    const float previous = __shfl_up_sync(warp_mask, prefix, 1);
-    if (lane < count) {
-        weights[lane] = {
-            expf((lane == 0 ? maximum : previous) - prefix),
-            expf(score - prefix),
-        };
-    }
-    maximum = __shfl_sync(warp_mask, prefix, replay_tile - 1);
-    return false;
-}
-
-__device__ __forceinline__ float short_tile_mass(float mass, const float2* weights, int size) {
-#pragma unroll 8
-    for (int index = 0; index < size; ++index) {
-        const auto factor = weights[index];
-        mass = fmaf(factor.x, mass, factor.y);
-    }
-    return mass;
-}
-
 template <typename Input>
 __global__ void shared_verify_values(const __grid_constant__ SharedVerifyBatch<Input> batch) {
     __shared__ alignas(16) float values[replay_tile][vector_replay_channels];
@@ -573,8 +518,8 @@ __global__ void shared_verify_values(const __grid_constant__ SharedVerifyBatch<I
                                last_count, aligned, values);
         }
         const bool active = row < group.count && count > 0;
-        const bool unit =
-            active && short_tile_weights(scores + first, count, lane, weights[row], maximum);
+        const float score = active && lane < count ? scores[first + lane] : -CUDART_INF_F;
+        const bool unit = active && replay_tile_weights(score, weights[row], count, lane, maximum);
         __syncthreads();
         if (active) {
             weighted =
@@ -584,7 +529,7 @@ __global__ void shared_verify_values(const __grid_constant__ SharedVerifyBatch<I
         if (row == text_gdn_max_verify_rows && lane < group.count) {
             const auto denominator_view = verify_row(input, group.rows[lane]);
             const int size = min(replay_tile, denominator_view.position - first + 1);
-            mass = short_tile_mass(mass, weights[lane], size);
+            mass = replay_tile_mass(mass, weights[lane], size);
             denominators[lane] = mass;
         }
         __syncthreads();

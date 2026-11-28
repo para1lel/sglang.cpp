@@ -73,7 +73,7 @@ Link `sglang_cuda`. Apply RoPE to Q and K. Append contiguous BF16 K and V `[toke
 
 For group maximum magnitude `amax`, clamp `ceil(log2(max(amax, 1e-30) / 448)) + 127` to `[0, 254]`. See the [scratch-free reader](singleton-gqa-decode.md#scratch-free-ordered-attention) for direct attention. [Scale calculation](../src/text/gqa/kv_append.cu#L14)<!-- prefix: "__device__ i" -->
 
-Exact scoring reduces eight groups in FP32, sums in group order, and scales by `1/16`. Ordered replay uses token-ordered FMAs and divides in FP32 before BF16 rounding. [Score](../src/mxfp8_gqa.cu#L51)<!-- prefix: "__device__ _" --> · [Replay](../src/mxfp8_gqa.cu#L229)<!-- prefix: "__device__ v" -->
+Exact scoring reduces eight groups in FP32, sums in group order, and scales by `1/16`. Ordered replay uses token-ordered FMAs and divides in FP32 before BF16 rounding. [Score](../src/mxfp8_gqa.cu#L72)<!-- prefix: "__device__ _" --> · [Replay](../src/mxfp8_gqa.cu#L281)<!-- prefix: "__device__ v" -->
 
 See [singleton and grouped split decode](singleton-gqa-decode.md) for current routes, and [archived packed decode](long-paged-decode.md#fused-packed-gqa) for the former K0 implementation.
 

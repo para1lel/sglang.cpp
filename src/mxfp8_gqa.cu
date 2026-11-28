@@ -48,51 +48,81 @@ __device__ __inline_hint__ void load_query(int query_heads, const __nv_bfloat16*
     }
 }
 
-__device__ __inline_hint__ float attention_score(Mxfp8KvCache cache, int physical_page,
-                                                int token, int kv_head, int lane,
-                                                const float (&query)[mxfp8_groups]) {
+template <int Heads>
+static __device__ __inline_hint__ void
+attention_scores(Mxfp8KvCache cache, int physical_page, int token, int kv_head, int lane,
+                 const float (*query)[mxfp8_groups], float (&dots)[Heads]) {
     const auto payload = payload_offset(cache.kv_heads, physical_page, token, kv_head) + lane;
     const auto scale = scale_offset(cache.kv_heads, physical_page, token, kv_head, 0);
-    float dot = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int group = 0; group < mxfp8_groups; ++group) {
-        const float key = decode_e8m0(cache.key_payload[payload + group * mxfp8_group_size],
-                                      cache.key_scales[scale + group]);
-        const float product = warp_sum(query[group] * key);
-        if (lane == 0) {
-            dot += product;
+        const int offset = group * mxfp8_group_size;
+        const float key =
+            decode_e8m0(cache.key_payload[payload + offset], cache.key_scales[scale + group]);
+#pragma unroll
+        for (int head = 0; head < Heads; ++head) {
+            const float product = warp_sum(query[head][group] * key);
+            if (lane == 0) {
+                dots[head] += product;
+            }
         }
     }
-    return dot * softmax_scale;
+}
+
+__device__ __inline_hint__ float attention_score(Mxfp8KvCache cache, int physical_page, int token,
+                                                 int kv_head, int lane,
+                                                 const float (&query)[mxfp8_groups]) {
+    float dot[1]{};
+    attention_scores(cache, physical_page, token, kv_head, lane, &query, dot);
+    return dot[0] * softmax_scale;
+}
+
+template <int Heads>
+__device__ __inline_hint__ void exact_scores(Mxfp8KvCache cache, const std::int32_t* pages,
+                                             int last, const __nv_bfloat16* queries,
+                                             decoder::ExactGqaWorkspace workspace) {
+    static_assert(queries_per_kv_head % Heads == 0);
+    const int thread = static_cast<int>(threadIdx.x);
+    const int warp = thread / mxfp8_group_size;
+    const int lane = thread % mxfp8_group_size;
+    const int query_head = static_cast<int>(blockIdx.y) * Heads;
+    const int query_heads = gqa_query_heads(cache.kv_heads);
+    const int first = (static_cast<int>(blockIdx.x) * score_warps) + warp;
+    if (query_head >= query_heads || first > last) {
+        return;
+    }
+    const int kv_head = query_head / queries_per_kv_head;
+    float query[Heads][mxfp8_groups];
+#pragma unroll
+    for (int head = 0; head < Heads; ++head) {
+        load_query(query_heads, queries, query_head + head, lane, query[head]);
+    }
+    auto* scores = workspace.scores + static_cast<std::ptrdiff_t>(query_head * workspace.capacity);
+    const int stride = static_cast<int>(gridDim.x) * score_warps;
+    for (int index = first; index <= last; index += stride) {
+        const int physical_page = pages[index / mxfp8_page_size];
+        const int token = index % mxfp8_page_size;
+        float dots[Heads]{};
+        attention_scores(cache, physical_page, token, kv_head, lane, query, dots);
+        if (lane == 0) {
+#pragma unroll
+            for (int head = 0; head < Heads; ++head) {
+                scores[(head * workspace.capacity) + index] = dots[head] * softmax_scale;
+            }
+        }
+    }
 }
 
 __device__ __inline_hint__ void exact_scores(Mxfp8KvCache cache, const std::int32_t* pages,
                                              int last, const __nv_bfloat16* queries,
                                              decoder::ExactGqaWorkspace workspace) {
-    const int warp = threadIdx.x / mxfp8_group_size;
-    const int lane = threadIdx.x % mxfp8_group_size;
-    const int query_head = blockIdx.y;
-    if (query_head >= gqa_query_heads(cache.kv_heads)) {
-        return;
-    }
-    const int kv_head = query_head / queries_per_kv_head;
-    const int first = blockIdx.x * score_warps + warp;
-    if (first > last) {
-        return;
-    }
-    float query[mxfp8_groups];
-    load_query(gqa_query_heads(cache.kv_heads), queries, query_head, lane, query);
-    auto* scores = workspace.scores + query_head * workspace.capacity;
-    const int stride = gridDim.x * score_warps;
-    for (int index = first; index <= last; index += stride) {
-        const int physical_page = pages[index / mxfp8_page_size];
-        const int token = index % mxfp8_page_size;
-        const float score = attention_score(cache, physical_page, token, kv_head, lane, query);
-        if (lane == 0) {
-            scores[index] = score;
-        }
-    }
+    exact_scores<1>(cache, pages, last, queries, workspace);
 }
+
+template __device__ void exact_scores<1>(Mxfp8KvCache, const std::int32_t*, int,
+                                         const __nv_bfloat16*, decoder::ExactGqaWorkspace);
+template __device__ void exact_scores<2>(Mxfp8KvCache, const std::int32_t*, int,
+                                         const __nv_bfloat16*, decoder::ExactGqaWorkspace);
 
 __device__ __inline_hint__ bool replay_values_aligned(Mxfp8KvCache cache) {
     return reinterpret_cast<std::uintptr_t>(cache.value_payload) % alignof(std::uint32_t) == 0;
@@ -148,77 +178,99 @@ __device__ __inline_hint__ float replay_vector_channel(
     return weighted;
 }
 
-__device__ void vector_replay_body(Mxfp8KvCache cache, const std::int32_t* pages,
-                                    int last, decoder::ExactGqaWorkspace workspace,
-                                    __nv_bfloat16* output, int head, int group) {
+__device__ __inline_hint__ bool replay_tile_weights(float score, float2* weights, int count,
+                                                    int lane, float& maximum) {
+    const bool unit = isfinite(maximum) && (__all_sync(warp_mask, int{score <= maximum}) != 0);
+    float prefix = fmaxf(maximum, score);
+    if (unit) {
+        if (lane < count) {
+            weights[lane] = {1.0F, expf(score - prefix)};
+        }
+        return true;
+    }
+#pragma unroll
+    for (int offset = 1; offset < replay_tile; offset *= 2) {
+        const float earlier = __shfl_up_sync(warp_mask, prefix, offset);
+        if (lane >= offset) {
+            prefix = fmaxf(earlier, prefix);
+        }
+    }
+    const float previous = __shfl_up_sync(warp_mask, prefix, 1);
+    if (lane < count) {
+        weights[lane] = {expf((lane == 0 ? maximum : previous) - prefix), expf(score - prefix)};
+    }
+    maximum = __shfl_sync(warp_mask, prefix, replay_tile - 1);
+    return false;
+}
+
+__device__ __inline_hint__ float replay_tile_mass(float mass, const float2* weights, int count) {
+#pragma unroll 8
+    for (int index = 0; index < count; ++index) {
+        const auto factor = weights[index];
+        mass = fmaf(factor.x, mass, factor.y);
+    }
+    return mass;
+}
+
+template <int Heads>
+__device__ __inline_hint__ void vector_replay_body(Mxfp8KvCache cache, const std::int32_t* pages,
+                                                   int last, decoder::ExactGqaWorkspace workspace,
+                                                   __nv_bfloat16* output, int head, int group) {
+    static_assert(queries_per_kv_head % Heads == 0);
     __shared__ alignas(16) float values[replay_tile][vector_replay_channels];
-    __shared__ float2 weights[replay_tile];
-    __shared__ float denominator;
-    __shared__ bool unit_history;
-    const int query_heads = gqa_query_heads(cache.kv_heads);
-    const int kv_head = head / queries_per_kv_head;
+    __shared__ float2 weights[Heads][replay_tile];
+    __shared__ float denominator[Heads];
     const int thread = threadIdx.x;
+    const int warp = thread / mxfp8_group_size;
     const int lane = thread % mxfp8_group_size;
-    const int column = group * vector_replay_channels;
-    const auto* scores = workspace.scores + head * workspace.capacity;
+    const int query_head = head + min(warp, Heads - 1);
+    const auto* scores =
+        workspace.scores + static_cast<std::ptrdiff_t>(query_head * workspace.capacity);
     float maximum = -CUDART_INF_F;
     float mass = 0.0f;
     float weighted = 0.0f;
     const bool aligned_values = replay_values_aligned(cache);
     for (int first = 0; first <= last; first += replay_tile) {
         const int count = min(replay_tile, last - first + 1);
-        const int physical_page = pages[first / mxfp8_page_size];
-        const int token = first % mxfp8_page_size;
-        load_replay_values(cache, physical_page, token, kv_head, group, count, aligned_values,
-                           values);
-        if (thread < mxfp8_group_size) {
+        load_replay_values(cache, pages[first / mxfp8_page_size], first % mxfp8_page_size,
+                           head / queries_per_kv_head, group, count, aligned_values, values);
+        bool unit = false;
+        if (warp < Heads) {
             const float score = lane < count ? scores[first + lane] : -CUDART_INF_F;
-            const bool unit = isfinite(maximum) && __all_sync(warp_mask, score <= maximum);
-            if (lane == 0) {
-                unit_history = unit;
-            }
-            float prefix = fmaxf(maximum, score);
-            if (unit) {
-                if (lane < count) {
-                    weights[lane] = {1.0f, expf(score - prefix)};
-                }
-            } else {
-                #pragma unroll
-                for (int offset = 1; offset < replay_tile; offset *= 2) {
-                    const float earlier = __shfl_up_sync(warp_mask, prefix, offset);
-                    if (lane >= offset) {
-                        prefix = fmaxf(earlier, prefix);
-                    }
-                }
-                const float previous = __shfl_up_sync(warp_mask, prefix, 1);
-                if (lane < count) {
-                    weights[lane] = {expf((lane == 0 ? maximum : previous) - prefix),
-                                     expf(score - prefix)};
-                }
-                maximum = __shfl_sync(warp_mask, prefix, replay_tile - 1);
-            }
+            unit = replay_tile_weights(score, weights[warp], count, lane, maximum);
         }
         __syncthreads();
-        if (thread < mxfp8_group_size) {
-            weighted = unit_history
-                ? replay_vector_channel<true>(values, weights, count, lane, weighted)
-                : replay_vector_channel<false>(values, weights, count, lane, weighted);
+        if (warp < Heads) {
+            weighted =
+                unit ? replay_vector_channel<true>(values, weights[warp], count, lane, weighted)
+                     : replay_vector_channel<false>(values, weights[warp], count, lane, weighted);
         }
-        if (thread == mxfp8_group_size) {
-            #pragma unroll 8
-            for (int index = 0; index < count; ++index) {
-                const auto factor = weights[index];
-                mass = fmaf(factor.x, mass, factor.y);
-            }
-            denominator = mass;
+        if (warp == Heads && lane < Heads) {
+            mass = replay_tile_mass(mass, weights[lane], count);
+            denominator[lane] = mass;
         }
         __syncthreads();
     }
-    if (thread < mxfp8_group_size) {
-        output[row_offset(0, query_heads, head) + column + lane] =
-            __float2bfloat16_rn(weighted / denominator);
+    if (warp < Heads) {
+        const int column = group * vector_replay_channels;
+        const int index =
+            row_offset(0, gqa_query_heads(cache.kv_heads), query_head) + column + lane;
+        output[index] = __float2bfloat16_rn(weighted / denominator[warp]);
     }
 }
+
+__device__ void vector_replay_body(Mxfp8KvCache cache, const std::int32_t* pages, int last,
+                                   decoder::ExactGqaWorkspace workspace, __nv_bfloat16* output,
+                                   int head, int group) {
+    vector_replay_body<1>(cache, pages, last, workspace, output, head, group);
+}
+
+template __device__ void vector_replay_body<1>(Mxfp8KvCache, const std::int32_t*, int,
+                                               decoder::ExactGqaWorkspace, __nv_bfloat16*, int,
+                                               int);
+template __device__ void vector_replay_body<2>(Mxfp8KvCache, const std::int32_t*, int,
+                                               decoder::ExactGqaWorkspace, __nv_bfloat16*, int,
+                                               int);
 
 template __device__ float replay_vector_channel<true>(
     const float (&)[replay_tile][vector_replay_channels], const float2*, int, int, float);

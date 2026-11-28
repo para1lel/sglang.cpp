@@ -284,6 +284,8 @@ __device__ int tmem_swizzled(int row, int channel);
 __device__ void tmem_decode(std::uint16_t* destination, uint4 payload,
                                              int scale, bool& bad);
 
+__device__ void tmem_decode_scaled(std::uint16_t* destination, uint4 payload, int scale, bool& bad);
+
 template <bool Key>
 __device__ void pair_decode_tail(
     std::uint16_t* output, const Mxfp8KvCache& cache, int page, int token, int kv_head,

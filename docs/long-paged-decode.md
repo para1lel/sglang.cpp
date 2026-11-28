@@ -12,6 +12,12 @@ The verifier owns rank-local projection dispatch and KV repair. [Packed projecti
 
 The former K0 path fused KV append, split attention and gating with FP64 head recovery. [Frozen runtime and staging](https://github.com/para1lel/sglang.cpp/blob/a5974ba4eb99bd8e8f890c2e7262a27dbc3aace1/docs/long-paged-decode.md#fused-packed-gqa) · [Operand range regression](lessons.md#l006--fp16-operand-loss-in-split-gqa)
 
+#### Fused long-reader KV unpack
+
+The long Tensor Core verifier converts pairs of packed E4M3 KV values to BF16 with a single scaled conversion. For finite E4M3 input and E8M0 scale codes 15–148, this replaces separate conversion and BF16 scaling and preserves the BF16 operands. Other scale codes and FP8 NaNs use the existing exact conversion and recovery path. The reader keeps its tile and split layout, softmax order, and FP64 head recovery. Prefill keeps its separate conversion and scale operation. [Long call](../src/text/gqa_decode_long.cu#L263)<!-- prefix: "tmem_decode_" --> · [Scaled conversion](../src/text/gqa/tmem_ops.cu#L24)<!-- prefix: "asm(\"cvt.rn." --> · [Fallback](../src/text/gqa/tmem_ops.cu#L47)<!-- prefix: "if (scale \u003c " --> · [Prefill conversion](../src/text/gqa/tmem_ops.cu#L63)<!-- prefix: "__device__ _" -->
+
+On the B200 operator witness, 44 fixed-operand cases matched all 4,737,024 BF16 outputs and had the same peak normalized FP64 error of 0.002926. The separate wide case matched all 245,760 outputs. Median reader time fell 1.9%–3.2% across five timed shapes. For the two-local-KV-head, 16-request case at 67,968 tokens, median reader time was 508.513 µs before and 496.458 µs after. These are isolated reader measurements. See `artifacts/generalization/TensorGraphs.long-exact-kv.gs0E6EYi/result.json`.
+
 ### Packed FP8 projections
 
 Packed eager and replay share bucket-width FP8 dispatch. Four-stage gate/up requires 5,120 inputs, two 17,408-wide outputs, and 16–32 rows. Bucket 16 uses 16 columns. Buckets 24 and 32 use 32. [Packed MLP](https://github.com/para1lel/sglang.cpp/blob/93648269d852e0fee78f7af4d1c3ffe4897aa361/src/text/decoder_graph_packed.cpp#L345)<!-- prefix: "check(text_f" --> · [Shape filter](../src/text/decode_proj_fp8.cu#L493)<!-- prefix: "bool use_mlp" --> · [Tile width](../src/text/decode_proj_fp8.cu#L715)<!-- prefix: "if (rows \u003c= " --> · [Pipeline dispatch](../src/text/decode_proj_fp8.cu#L737)<!-- prefix: "const bool s" -->

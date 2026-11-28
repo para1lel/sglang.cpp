@@ -9,7 +9,7 @@
 namespace sglang::gqa_decode {
 namespace {
 
-using gqa_prefill::tmem::tmem_decode;
+using gqa_prefill::tmem::tmem_decode_scaled;
 using gqa_prefill::tmem::tmem_swizzle;
 using gqa_prefill::tmem::tmem_swizzled;
 
@@ -259,7 +259,9 @@ __device__ __forceinline__ bool expand(std::uint16_t* target, int swizzled,
                                        uint4 payload, unsigned scale, bool live) {
     alignas(16) uint4 decoded[2]{};
     bool bad = false;
-    if (live) tmem_decode(reinterpret_cast<std::uint16_t*>(decoded), payload, scale, bad);
+    if (live)
+        tmem_decode_scaled(reinterpret_cast<std::uint16_t*>(decoded), payload,
+                           static_cast<int>(scale), bad);
     *reinterpret_cast<uint4*>(target + swizzled) = decoded[0];
     *reinterpret_cast<uint4*>(target + (swizzled ^ 8)) = decoded[1];
     return bad;

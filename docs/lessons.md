@@ -127,3 +127,19 @@ Validation checked the target communicator and rank identity. Output agreement a
 For a sharded draft policy, prove which weights each rank loads and which useful draft work each rank executes. Check proposal, acceptance and rejection repair, and committed KV on both ranks. Check cold seeding and restoration of the same endpoint from LMCache. Use controls that expose missing peer draft work and stale peer state. Report draft topology separately from target topology and measure its memory and latency costs. [Optimized route verification rules](../.agents/skills/coding-mode/SKILL.md#prepare-the-candidate)
 
 **Correction verified in scoped checks.** The TP2 draft runs shard-local proposals and repairs on both ranks. Mixed greedy and sampled fixtures recorded useful proposal and repair rows on rank 1, including rank-1 vocabulary winners. A restart control restored both ranks’ draft state. Missing-rank controls exercised draft-only and target-GQA-only reuse, with matching seeded continuation. [Ranked draft contract](serving/tp2.md#two-rank-wide-verification) · [Restart checks](prefix-cache.md#verification)
+
+## L016 · A sampled packet tail needed scalar scratch
+
+In `1303a994849c`, a mixed MTP packet reached post-target sampling with 13 rows, 12 staging slots, and no separate scalar scratch. The first 12 rows used batch staging. The last row passed a null scratch pointer to `cudaMemsetAsync`. Both TP1 graph and TP2 eager diagnostics reported `Sample target verification packet: invalid argument`. [Original scalar dispatch](https://github.com/para1lel/sglang.cpp/blob/1303a994849cdb15bb7e44b4a85e265bcfadca76/src/decoder_sampling.cu#L384)<!-- prefix: "if (batch_co" -->
+
+**Corrected in `0c69f6d354ed`.** The sampler can reuse the first complete staging slot for the final row on the same CUDA stream. A nonempty packet with no usable scratch now fails before enqueuing work. The scoped model checks completed on TP1 graph and TP2 eager with the correction. [Scratch selection](https://github.com/para1lel/sglang.cpp/blob/0c69f6d354ed3044cfcff897dfa7a61c8a4c0782/src/decoder_sampling.cu#L381)<!-- prefix: "if (single_w" -->
+
+When a chunked path falls back for its last row, test a packet one row larger than staging capacity with batch-only scratch. On a reserved CUDA GPU in the project Pixi environment, run the synthetic check without a checkpoint:
+
+```bash
+xmake f -m release --sampling-check=y
+xmake build sampling-check
+xmake run sampling-check
+```
+
+The packet regression must match seeded scalar IDs at every row. Invalid and empty packets must add zero graph nodes. Carry the regression to the pre-fix revision to reproduce the null-scratch failure. [Packet regression](https://github.com/para1lel/sglang.cpp/blob/0c69f6d354ed3044cfcff897dfa7a61c8a4c0782/tests/text/sampling_check.cpp#L106)<!-- prefix: "void check_p" --> · [Sampling check setup](../tests/text/README.md#sampling)

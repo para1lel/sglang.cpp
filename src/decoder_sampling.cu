@@ -378,6 +378,10 @@ cudaError_t sample_logits_rows(const SamplingRow* rows, int count, int vocabular
                              ? static_cast<int>(std::min<std::size_t>(
                                    max_sampling_rows, batch_bytes / sizeof(Scratch)))
                              : 0;
+    if (single_workspace == nullptr && capacity > 0)
+        single_workspace = batch_workspace;
+    if (count > 0 && single_workspace == nullptr)
+        return cudaErrorInvalidValue;
     for (int first = 0; first < count;) {
         const int batch_count = std::max(1, std::min(capacity, count - first));
         cudaError_t status = cudaSuccess;

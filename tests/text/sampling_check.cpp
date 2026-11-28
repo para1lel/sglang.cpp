@@ -103,6 +103,65 @@ std::vector<int> draws(const std::vector<float>& scores, SamplingParameters opti
     return tokens;
 }
 
+void check_packet_scratch() {
+    using sglang::decoder::sample_logits_rows;
+    using sglang::decoder::SamplingRow;
+    constexpr int count = 13;
+    constexpr int capacity = 12;
+    const std::vector<float> scores{0.0F, 1.5F, -1.0F, 1.0F, 0.5F};
+    const int vocabulary = static_cast<int>(scores.size());
+    const std::vector<__nv_bfloat16> encoded(scores.begin(), scores.end());
+    const SamplingParameters sampling{0.8, 0.95, 4, 7391};
+    const auto expected = draws(scores, sampling, count);
+    const auto row_bytes = sglang::decoder::sampling_workspace_bytes();
+    const DeviceBuffer<__nv_bfloat16> input(scores.size());
+    DeviceBuffer<int> output(count);
+    const DeviceBuffer<std::byte> single(row_bytes);
+    const DeviceBuffer<std::byte> batch(capacity * row_bytes);
+    check(cudaMemcpy(input.data, encoded.data(), encoded.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyHostToDevice));
+    std::array<SamplingRow, count> rows;
+    for (int index = 0; index < count; ++index)
+        rows[index] = {input.data, output.data + index, sampling, index};
+
+    const auto verify = [&](int size, void* singleton, std::size_t bytes, void* staging) {
+        check(cudaMemset(output.data, 0xFF, static_cast<std::size_t>(size) * sizeof(int)));
+        const auto status =
+            sample_logits_rows(rows.data(), size, vocabulary, singleton, bytes, staging, nullptr);
+        check(status);
+        std::vector<int> actual(size);
+        check(cudaMemcpy(actual.data(), output.data, size * sizeof(int), cudaMemcpyDeviceToHost));
+        require(std::equal(actual.begin(), actual.end(), expected.begin()),
+                "Sampler workspace selection changed seeded output");
+    };
+    verify(count, single.data, 0, nullptr);
+    verify(count, nullptr, capacity * row_bytes, batch.data);
+    verify(count, single.data, capacity * row_bytes, batch.data);
+    verify(5, nullptr, capacity * row_bytes, batch.data);
+    verify(1, nullptr, capacity * row_bytes, batch.data);
+    verify(3, nullptr, row_bytes, batch.data);
+    verify(3, single.data, row_bytes - 1, batch.data);
+
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    require(sample_logits_rows(rows.data(), 1, vocabulary, nullptr, 0, nullptr, stream) ==
+                cudaErrorInvalidValue,
+            "No sampler workspace must be rejected");
+    require(sample_logits_rows(rows.data(), 1, vocabulary, nullptr, row_bytes - 1, batch.data,
+                               stream) == cudaErrorInvalidValue,
+            "Undersized sampler workspace must be rejected");
+    check(sample_logits_rows(rows.data(), 0, vocabulary, nullptr, 0, nullptr, stream));
+    cudaGraph_t graph = nullptr;
+    check(cudaStreamEndCapture(stream, &graph));
+    std::size_t nodes = 0;
+    check(cudaGraphGetNodes(graph, nullptr, &nodes));
+    require(nodes == 0, "Rejected or empty sampler packet enqueued CUDA work");
+    check(cudaGraphDestroy(graph));
+    check(cudaStreamDestroy(stream));
+    std::cout << "packet scratch: seeded batch, singleton and validation passed\n";
+}
+
 void check_law(const char* name, const std::vector<float>& scores, SamplingParameters options) {
     constexpr int samples = 4096;
     const Law law = probabilities({scores.begin(), scores.end()}, options);
@@ -126,6 +185,7 @@ void check_law(const char* name, const std::vector<float>& scores, SamplingParam
 }
 
 void check_kernel() {
+    check_packet_scratch();
     const auto inf = std::numeric_limits<float>::infinity();
     const auto nan = std::numeric_limits<float>::quiet_NaN();
     check_law("full mass before cap", {0, 1, 0, 0, 0}, {1, 0.5, 2, 84});

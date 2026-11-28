@@ -381,7 +381,7 @@ int DecoderBatch::admit(int slot, const std::vector<int>& prompt, const DecoderO
     if (health) {
         std::cerr << "cpu health prompt=0\n";
         if (health_control("reject")) {
-            throw DecoderCapacityError("Injected health admission failure", true);
+            throw DecoderCapacityError("Injected health admission failure", false);
         }
     }
     lane.emplace(Lane{options, prompt.size()});

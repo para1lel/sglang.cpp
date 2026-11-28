@@ -94,52 +94,6 @@ __device__ Interval interval(int raw, const Stats& weight, const Stats& input,
             __bfloat162float(__float2bfloat16_rn(upper))};
 }
 
-__device__ float block_max(float score) {
-    __shared__ float maxima[threads / 32];
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    for (int offset = 16; offset; offset /= 2) {
-        score = fmaxf(score, __shfl_down_sync(0xffffffff, score, offset));
-    }
-    if (lane == 0) {
-        maxima[warp] = score;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        for (int index = 1; index < threads / 32; ++index) {
-            score = fmaxf(score, maxima[index]);
-        }
-    }
-    return score;
-}
-
-__global__ void lower_bounds(int* scores, const Stats* weight, const Stats* inputs, float* lower) {
-    const int row = blockIdx.y;
-    const auto offset = static_cast<std::size_t>(row) * vocabulary;
-    float maximum = -CUDART_INF_F;
-    for (int index = threadIdx.x; index < tile; index += threads) {
-        const int token = blockIdx.x * tile + index;
-        if (token < vocabulary) {
-            const auto value = interval(scores[offset + token], weight[token], inputs[row]);
-            maximum = fmaxf(maximum, value.lower);
-            scores[offset + token] = __float_as_int(value.upper);
-        }
-    }
-    maximum = block_max(maximum);
-    if (threadIdx.x == 0) {
-        lower[row * tiles + blockIdx.x] = maximum;
-    }
-}
-
-__global__ void thresholds(const float* lower, float* threshold) {
-    const int row = blockIdx.x;
-    const int item = threadIdx.x;
-    const float value = block_max(item < tiles ? lower[row * tiles + item] : -CUDART_INF_F);
-    if (item == 0) {
-        threshold[row] = value;
-    }
-}
-
 __global__ void candidates(const int* bounds, const float* threshold, int* count, int* ids) {
     const int row = blockIdx.y;
     const int token = blockIdx.x * blockDim.x + threadIdx.x;
@@ -206,6 +160,63 @@ __device__ float score_exact(const Bf16* weight, const Bf16* input) {
     }
     return __bfloat162float(__float2bfloat16_rn(sum));
 }
+
+static __device__ inline Winner warp_best(Winner winner) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        winner = best(winner, {
+                                  __shfl_down_sync(0xffffffff, winner.score, offset),
+                                  __shfl_down_sync(0xffffffff, winner.token, offset),
+                              });
+    }
+    return winner;
+}
+
+static __global__ void lower_bounds(int* scores, const Stats* weight, const Stats* inputs,
+                                    Winner* seeds) {
+    const int row = static_cast<int>(blockIdx.y);
+    const auto offset = static_cast<std::size_t>(row) * vocabulary;
+    Winner winner{-CUDART_INF_F, -1};
+    for (int index = static_cast<int>(threadIdx.x); index < tile; index += threads) {
+        const int token = (static_cast<int>(blockIdx.x) * tile) + index;
+        if (token < vocabulary) {
+            const auto value = interval(scores[offset + token], weight[token], inputs[row]);
+            if (isfinite(value.lower)) {
+                winner = best(winner, {value.lower, token});
+            }
+            scores[offset + token] = __float_as_int(value.upper);
+        }
+    }
+    winner = block_best(warp_best(winner));
+    if (threadIdx.x == 0) {
+        seeds[(row * refine_tiles) + blockIdx.x] = winner;
+    }
+}
+
+static __global__ void thresholds(const Winner* seeds, const Bf16* weight, Inputs inputs,
+                                  float* threshold) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int item = static_cast<int>(threadIdx.x);
+    const Winner seed =
+        item < tiles ? seeds[(row * refine_tiles) + item] : Winner{-CUDART_INF_F, -1};
+    const auto winner = block_best(warp_best(seed));
+    __shared__ Winner selected;
+    if (item == 0) {
+        selected = winner;
+    }
+    __syncthreads();
+    if (item >= 32)
+        return;
+    float value = selected.score;
+    if (selected.token >= 0) {
+        const auto offset = static_cast<std::size_t>(selected.token) * width;
+        value = fmaxf(value, score_exact(weight + offset, inputs.rows[row]));
+    }
+    if (item == 0) {
+        threshold[row] = value;
+    }
+}
+
+static_assert(tiles <= refine_tiles && tiles <= threads);
 
 __global__ void refine(const Bf16* weight, Inputs inputs, const int* count, const int* ids,
                        Winner* results) {
@@ -286,14 +297,6 @@ __device__ inline float warp_max(float value) {
         value = fmaxf(value, __shfl_down_sync(0xffffffff, value, offset));
     }
     return value;
-}
-
-__device__ inline Winner warp_best(Winner winner) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        winner = best(winner, {__shfl_down_sync(0xffffffff, winner.score, offset),
-                               __shfl_down_sync(0xffffffff, winner.token, offset)});
-    }
-    return winner;
 }
 
 __device__ inline Interval packed_interval(int raw, const Stats& weight, const Stats& input) {
@@ -635,14 +638,14 @@ cudaError_t launch_vocabulary_scores(const CUtensorMap& weight, const CUtensorMa
 }
 
 cudaError_t launch_lower_bounds(int count, int* scores, const Stats* weight, const Stats* inputs,
-                               float* lower, cudaStream_t stream) {
-    lower_bounds<<<dim3(tiles, count), threads, 0, stream>>>(scores, weight, inputs, lower);
+                                Winner* seeds, cudaStream_t stream) {
+    lower_bounds<<<dim3(tiles, count), threads, 0, stream>>>(scores, weight, inputs, seeds);
     return cudaGetLastError();
 }
 
-cudaError_t launch_thresholds(int count, const float* lower, float* threshold,
-                              cudaStream_t stream) {
-    thresholds<<<count, threads, 0, stream>>>(lower, threshold);
+cudaError_t launch_thresholds(int count, const Winner* seeds, const Bf16* weight,
+                              const Inputs& inputs, float* threshold, cudaStream_t stream) {
+    thresholds<<<count, threads, 0, stream>>>(seeds, weight, inputs, threshold);
     return cudaGetLastError();
 }
 

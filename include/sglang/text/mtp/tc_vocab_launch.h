@@ -65,8 +65,9 @@ cudaError_t launch_vocabulary_scores(const CUtensorMap& weight, const CUtensorMa
 cudaError_t launch_paired_scores(const CUtensorMap& weight, const CUtensorMap& input, int* scores,
                                  cudaStream_t stream);
 cudaError_t launch_lower_bounds(int count, int* scores, const Stats* weight, const Stats* inputs,
-                               float* lower, cudaStream_t stream);
-cudaError_t launch_thresholds(int count, const float* lower, float* threshold, cudaStream_t stream);
+                                Winner* seeds, cudaStream_t stream);
+cudaError_t launch_thresholds(int count, const Winner* seeds, const Bf16* weight,
+                              const Inputs& inputs, float* threshold, cudaStream_t stream);
 cudaError_t launch_candidates(int count, const int* bounds, const float* threshold,
                               int* count_per_row, int* ids, cudaStream_t stream);
 cudaError_t launch_refine(int count, const Bf16* weight, const Inputs& inputs,

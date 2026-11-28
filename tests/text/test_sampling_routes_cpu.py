@@ -11,6 +11,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from functools import partial
+from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -87,6 +88,12 @@ def send(port, route, payload):
             assert response.read() == b""
             return response.status, events
         return response.status, json.load(response)
+
+
+def check_native_error(test: unittest.TestCase, port: int, payload: object, message: str) -> None:
+    status, result = send(port, "/generate", payload)
+    test.assertEqual(status, HTTPStatus.BAD_REQUEST, result)
+    test.assertIn(message, result["error"]["message"])
 
 
 def receipts(log):
@@ -207,20 +214,18 @@ class Routes(unittest.TestCase):
             payload = partial(greedy_payload, route, budget=1)
 
             with self.subTest(route=route):
-                for fields in ({}, {"logit_bias": None}, {"logit_bias": {}},
-                               {"logit_bias": {"32": 4, "032": -0.0}}):
+                last_token = self.vocab - 1
+                mixed = {"95": -2.25, "32": 1, " +0032 ": 0.125, str(last_token): 2**70}
+                for fields, expected in (
+                    ({}, []),
+                    ({"logit_bias": None}, []),
+                    ({"logit_bias": {}}, []),
+                    ({"logit_bias": {"32": 4, "032": -0.0}}, []),
+                    ({"logit_bias": mixed}, [[32, 0.125], [95, -2.25], [last_token, 2**70]]),
+                    ({"logit_bias": {" +0032 ": 0.125, "32": 1}}, [[32, 1]]),
+                ):
                     _, seen = self.exchange(route, payload(fields))
-                    self.assertEqual(seen["logit_bias"], [])
-                _, seen = self.exchange(route, payload({"logit_bias": {
-                    "95": -2.25, "32": 1, " +0032 ": 0.125, str(self.vocab - 1): 2**70,
-                }}))
-                self.assertEqual(seen["logit_bias"], [
-                    [32, 0.125], [95, -2.25], [self.vocab - 1, 2**70],
-                ])
-                _, seen = self.exchange(route, payload({"logit_bias": {
-                    " +0032 ": 0.125, "32": 1,
-                }}))
-                self.assertEqual(seen["logit_bias"], [[32, 1]])
+                    self.assertEqual(seen["logit_bias"], expected)
                 for invalid in ([], 1, {"": 1}, {"32x": 1}, {"+-0": 1}, {"-1": 1},
                                 {str(self.vocab): 1}, {"32": True}, {"32": "1"},
                                 {"32": None}, {"32": 1e31}, {"32": -1e31}):
@@ -258,9 +263,7 @@ class Routes(unittest.TestCase):
                 with self.subTest(params=params, fields=fields, stream=stream):
                     payload = {"input_ids": [32], "sampling_params": params,
                                "stream": stream, **fields}
-                    status, result = send(self.port, "/generate", payload)
-                    self.assertEqual(status, 400, result)
-                    self.assertIn(message, result["error"]["message"])
+                    check_native_error(self, self.port, payload, message)
         self.assertEqual(len(receipts(self.log)), first)
 
     def test_native_schema_null_and_empty_use_plain_sampling(self):

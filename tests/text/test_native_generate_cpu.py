@@ -18,6 +18,7 @@ from test_sampling_routes_cpu import (
     MODELS,
     TEXT,
     body,
+    check_native_error,
     receipts,
     run_cpu_suite,
     send,
@@ -204,9 +205,7 @@ class NativeGenerate(unittest.TestCase):
         first = len(receipts(self.log))
         for payload, field in invalid:
             with self.subTest(payload=str(payload)[:300]):
-                status, result = send(self.port, GENERATE, payload)
-                self.assertEqual(status, 400, result)
-                self.assertIn(field, result["error"]["message"])
+                check_native_error(self, self.port, payload, field)
         for method, wire, headers, expected in (
             ("POST", None, HEADERS, 411),
             ("POST", b'{"text":"A",}', HEADERS, 400),
@@ -225,11 +224,9 @@ class NativeGenerate(unittest.TestCase):
                         connection.putheader("Content-Length", str(len(wire)))
                     connection.endheaders(wire)
                     with connection.getresponse() as response:
-                        status = response.status
-                        content_type = response.headers.get_content_type()
                         data = response.read()
-                self.assertEqual(status, expected, data)
-                self.assertEqual(content_type, "application/json")
+                self.assertEqual(response.status, expected, data)
+                self.assertEqual(response.headers.get_content_type(), "application/json")
                 if expected == 200:
                     self.check_packet(json.loads(data), "A", [32], {"type": "length", "length": 1})
                 else:
@@ -248,16 +245,10 @@ class NativeGenerate(unittest.TestCase):
         first = len(receipts(self.log))
         for params, fields, message in invalid:
             with self.subTest(params=params, fields=fields):
-                status, result = send(self.port, GENERATE, {
-                    "text": "A", "stream": True, "sampling_params": params, **fields,
-                })
-                self.assertEqual(status, 400, result)
-                self.assertIn(message, result["error"]["message"])
-        status, result = send(self.port, GENERATE, {
-            "input_ids": [[32], [33]], "sampling_params": [{"regex": "A"}, {"regex": False}],
-        })
-        self.assertEqual(status, 400, result)
-        self.assertIn("regex must be a string", result["error"]["message"])
+                payload = {"text": "A", "stream": True, "sampling_params": params, **fields}
+                check_native_error(self, self.port, payload, message)
+        mixed = {"input_ids": [[32], [33]], "sampling_params": [{"regex": "A"}, {"regex": False}]}
+        check_native_error(self, self.port, mixed, "regex must be a string")
         self.assertEqual(len(receipts(self.log)), first)
         items = self.generate({
             "text": ["A", "B"], "sampling_params": [
@@ -332,9 +323,7 @@ class NativeGenerate(unittest.TestCase):
         with server(self.binary, self.checkpoint, log, "--max-active", "2") as port:
             for payload, field in invalid:
                 with self.subTest(field=field, payload=str(payload)[:240]):
-                    status, result = send(port, GENERATE, payload)
-                    self.assertEqual(status, 400, result)
-                    self.assertIn(field, result["error"]["message"])
+                    check_native_error(self, port, payload, field)
                 self.assertNotIn("cpu admit", log.read_text())
 
     def test_batch_repetition_penalty_forwarding(self):

@@ -611,8 +611,9 @@ bool try_prefill_projection_groups_tp(const DecoderModel& model, const DecoderMo
                                       int count, cudaStream_t stream, cudaStream_t peer_stream,
                                       TensorParallel& group, DecoderBatchStepStats& stats) {
     if (!model.backend.tensor_core_prefill || !peer.backend.tensor_core_prefill) return false;
-    const int resident_visible = resident_gqa_staging_visible(grants, count);
-    const int staged_visible = std::max(resident_visible, long_serial_visible(grants, count, true));
+    const int legacy_visible = long_serial_visible(grants, count, true);
+    const int resident_visible = resident_gqa_staging_visible(grants, count, legacy_visible != 0);
+    const int staged_visible = std::max(resident_visible, legacy_visible);
     std::optional<PrefillWorkspace> peer_workspace;
     const auto scheduled = schedule_projection_groups(
         grants, count, stream, stats,
@@ -700,8 +701,9 @@ void Decoder::Model::prefill_grants_tp(const Model& peer, const PrefillGrant* gr
         capacity = std::max(capacity, grants[index].tile_rows);
     }
     const bool tensor_core = backend.tensor_core_prefill && peer.backend.tensor_core_prefill;
-    const int resident_visible = tensor_core ? resident_gqa_staging_visible(grants, count) : 0;
     const int legacy_visible = tensor_core ? long_serial_visible(grants, count, false) : 0;
+    const int resident_visible =
+        tensor_core ? resident_gqa_staging_visible(grants, count, legacy_visible != 0) : 0;
     const int staged_visible = std::max(resident_visible, legacy_visible);
     std::optional<PrefillWorkspace> workspace;
     std::optional<PrefillWorkspace> peer_workspace;

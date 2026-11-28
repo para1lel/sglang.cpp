@@ -288,9 +288,19 @@ void check_tp2_prefill_plan() {
             {&third, nullptr, 8192, 1024, 1024, 1024, nullptr, nullptr},
         };
         need(resident_gqa_staging_visible(grants, 3) == 66024, "Resident lane extent mismatch");
-        need(wants_resident_gqa_staging(65535, 65000, 992) &&
-                 !wants_resident_gqa_staging(65535, 65000, 991),
+        need(wants_resident_gqa_staging(65535, 65000, 384) &&
+                 !wants_resident_gqa_staging(65535, 65000, 383),
              "Resident row boundary mismatch");
+        second.cached_gqa_tokens = 65536;
+        grants[1].rows = 991;
+        need(resident_gqa_staging_visible(grants, 3) == 66024 &&
+                 resident_gqa_staging_visible(grants + 1, 1) == 66527 &&
+                 resident_gqa_staging_visible(grants + 1, 1, true) == 0,
+             "Optional partial staging displaced the original extent");
+        grants[1].rows = 992;
+        need(resident_gqa_staging_visible(grants, 3) == 66528,
+             "Original resident staging boundary changed");
+        grants[1].rows = 1024;
         grants[0].position = grants[2].position;
         const auto partners = mixed_prefill_partners(grants, 3);
         need(partners && (*partners)[0] == 2 && (*partners)[1] == 1 && (*partners)[2] == 0,

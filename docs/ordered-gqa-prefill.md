@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-Model prefill appends uncovered KV and selects the attention path. The native dispatcher picks Flash, staged or direct ordered tiles, or protected single-row attention. Ordered attention owns causal FP32 scoring and token-ordered accumulation. [Caller](../src/runtime/execution/decoder_prefill_tiles.cpp#L346)<!-- prefix: "void Chunk::" --> · [Policy](../src/decoder_prefill.cpp#L666)<!-- prefix: "void Decoder" --> · [Dispatch](../src/text/gqa/ordered_prefill.cu#L382)<!-- prefix: "cudaError_t " --> · [Score](../src/text/gqa/ordered_prefill.cu#L34)<!-- prefix: "__device__ v" --> · [Tile loop](../src/text/gqa/ordered_prefill.cu#L188)<!-- prefix: "for (int fir" -->
+Model prefill appends uncovered KV and selects the attention path. The native dispatcher picks Flash, staged or direct ordered tiles, or protected single-row attention. Ordered attention owns causal FP32 scoring and token-ordered accumulation. [Caller](../src/runtime/execution/decoder_prefill_tiles.cpp#L346)<!-- prefix: "void Chunk::" --> · [Policy](../src/decoder_prefill.cpp#L667)<!-- prefix: "void Decoder" --> · [Dispatch](../src/text/gqa/ordered_prefill.cu#L382)<!-- prefix: "cudaError_t " --> · [Score](../src/text/gqa/ordered_prefill.cu#L34)<!-- prefix: "__device__ v" --> · [Tile loop](../src/text/gqa/ordered_prefill.cu#L188)<!-- prefix: "for (int fir" -->
 
 ## Runtime path
 
@@ -12,7 +12,7 @@ Staged ordered attention double-buffers packed K/V and scales in 32-key blocks, 
 
 ### Grouped partial grants
 
-The [partial-grant projection path](native-prefill-workspace.md#partial-grant-projection-groups) appends new KV before selecting a reader. Each lane keeps its own page table, causal mask and unwritten KV/query-tail guards. Staged and raw grouped readers require a common KV head count across lanes. [Grouping](../src/runtime/execution/decoder_prefill_staged_gqa.cpp#L49)<!-- prefix: "for (; first" --> · [Staged guard](../src/text/gqa/tmem_staged.cu#L476)<!-- prefix: "if (rows \u003c m" --> · [KV head guard](../src/text/gqa/tmem_staged.cu#L472)<!-- prefix: "if (sequence" --> · [Buffer validation](../src/text/gqa/prefill_common.cu#L375)<!-- prefix: "bool valid_p" -->
+The [partial-grant projection path](native-prefill-workspace.md#partial-grant-projection-groups) appends new KV before selecting a reader. Each lane keeps its own page table, causal mask and unwritten KV/query-tail guards. Staged and raw grouped readers require a common KV head count across lanes. [Grouping](../src/runtime/execution/decoder_prefill_staged_gqa.cpp#L49)<!-- prefix: "for (; first" --> · [Staged guard](../src/text/gqa/tmem_staged.cu#L478)<!-- prefix: "if (rows \u003c m" --> · [KV head guard](../src/text/gqa/tmem_staged.cu#L474)<!-- prefix: "if (sequence" --> · [Buffer validation](../src/text/gqa/prefill_common.cu#L375)<!-- prefix: "bool valid_p" -->
 
 | Reader | Eligibility and sequence |
 | --- | --- |
@@ -24,7 +24,7 @@ Queued predecode precedes fallback on the same stream. Pending/unexpected errors
 
 ### Long serial TP2 tiles
 
-The ordinary long serial TP2 route stages 992–1,024 rows at 32,769–131,072 visible tokens, including new rows. Each rank has 12 Q heads and two KV heads of dimension 256. The page reader stages BF16 K/V, masks causal tails, and writes only live rows. See [warm cached GQA](flash-prefill.md#warm-cached-gqa-through-the-full-context) for the dedicated route. [Shape guard](../src/text/gqa/geometry.cpp#L48)<!-- prefix: "bool wants_l" --> · [Serial reader](../src/text/gqa/tmem_staged.cu#L604)<!-- prefix: "std::optiona" -->
+The ordinary long serial TP2 route stages 992–1,024 rows at 32,769–131,072 visible tokens, including new rows. Each rank has 12 Q heads and two KV heads of dimension 256. The page reader stages BF16 K/V, masks causal tails, and writes only live rows. See [warm cached GQA](flash-prefill.md#warm-cached-gqa-through-the-full-context) for the dedicated resident route, which also supports eligible text tails of 384–991 rows. [Shape guard](../src/text/gqa/geometry.cpp#L48)<!-- prefix: "bool wants_l" --> · [Serial reader](../src/text/gqa/tmem_staged.cu#L606)<!-- prefix: "std::optiona" -->
 
 A mixed 4,096-row group can use this reader after grouped readers decline. Contiguous causal groups use their [causal reader](flash-prefill.md#same-request-causal-gqa). Clean setup decline uses ordinary per-lane GQA. CUDA errors propagate. [Lane fallback](../src/runtime/execution/decoder_prefill_staged_gqa.cpp#L72)<!-- prefix: "if (!submitt" --> · [Reader dispatch](../src/runtime/execution/decoder_prefill_tiles.cpp#L328)<!-- prefix: "if (long_sta" -->
 

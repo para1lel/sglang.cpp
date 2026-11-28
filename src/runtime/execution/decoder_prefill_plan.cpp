@@ -249,25 +249,35 @@ int long_serial_visible(const PrefillGrant* grants, int count, bool grouped) {
 
 bool wants_resident_gqa_staging(int cached_tokens, int position, int rows) {
     return cached_tokens >= staged_serial_min_position && position >= staged_serial_min_position &&
-           rows >= staged_serial_min_rows && position <= text_attention_max_tokens - rows;
+           rows >= staged_resident_min_rows && position <= text_attention_max_tokens - rows;
 }
 
-int resident_gqa_staging_visible(const PrefillGrant* grants, int count) {
+namespace {
+
+int resident_gqa_extent(int min_rows, const PrefillGrant* grants, int count) {
     int visible = 0;
     for (int index = 0; index < count; ++index) {
         const auto& grant = grants[index];
-        if (grant.request == nullptr || grant.media != nullptr ||
-            grant.tile_rows < staged_serial_min_rows)
+        if (grant.request == nullptr || grant.media != nullptr || grant.tile_rows < min_rows)
             continue;
         const int tail = grant.rows % grant.tile_rows;
-        const int rows = tail >= staged_serial_min_rows ? tail : grant.tile_rows;
-        const int end = grant.position + grant.rows - (tail < staged_serial_min_rows ? tail : 0);
+        const int rows = tail >= min_rows ? tail : grant.tile_rows;
+        const int end = grant.position + grant.rows - (tail < min_rows ? tail : 0);
         if (end - grant.position >= rows &&
             wants_resident_gqa_staging(grant.request->cached_gqa_tokens, end - rows, rows)) {
             visible = std::max(visible, end);
         }
     }
     return visible;
+}
+
+}
+
+int resident_gqa_staging_visible(const PrefillGrant* grants, int count, bool serial_staging) {
+    const int existing = resident_gqa_extent(staged_serial_min_rows, grants, count);
+    if (existing != 0 || serial_staging)
+        return existing;
+    return resident_gqa_extent(staged_resident_min_rows, grants, count);
 }
 
 void validate_prefill_tile(const PrefillGrant& grant, const PrefillWorkspace& workspace,

@@ -452,7 +452,9 @@ std::optional<cudaError_t> launch_staged_requests(const decoder::PagedPrefillSeq
                                                  decoder::PairedPrefillScratch scratch) {
     const int position = sequences[0].position;
     const int kv_heads = sequences[0].cache.kv_heads;
-    constexpr int min_partial_rows = LongPage ? decoder::staged_serial_min_rows : 256;
+    constexpr int long_min_rows =
+        CausalGroup ? decoder::staged_resident_min_rows : decoder::staged_serial_min_rows;
+    constexpr int min_partial_rows = LongPage ? long_min_rows : 256;
     constexpr int max_serial_visible = LongPage ? decoder::staged_serial_max_tokens : 32768;
     constexpr int max_partial_visible =
         CausalGroup ? text_attention_max_tokens : max_serial_visible;

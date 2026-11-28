@@ -1,6 +1,7 @@
 #include "sglang/text/mtp/draft_projection.h"
 #include "sglang/text/decode_proj.h"
 #include "sglang/text/mtp/draft_batch_ops.h"
+#include "sglang/text/mtp/draft_depth.h"
 #include "sglang/decoder_prefill.h"
 #include "sglang/runtime/backend/tensor_parallel.h"
 #include "sglang/text/mtp/draft_state.h"
@@ -457,7 +458,7 @@ void MtpDraftRequest::enqueue_tp(MtpDraftInput* const (&rows)[2], int count, boo
                 work.normalize_output(model.final_norm);
             });
             State* const* const score_states[] = {states[0], states[1]};
-            score_tp(score_states, count, streams, group, scratch, allowed);
+            score_tp(score_states, count, streams, packed, group, scratch, allowed);
         }
     } catch (...) {
         for (const auto& rank : states) {
@@ -492,15 +493,44 @@ void MtpDraftRequest::seed_tp(MtpDraftInput primary, MtpDraftInput peer, TensorP
 }
 
 void MtpDraftRequest::score_tp(State* const* const (&states)[2], int count,
-                               const cudaStream_t (&streams)[2], TensorParallel& group,
-                               const ConstraintWorkspace* scratch,
+                               const cudaStream_t (&streams)[2], std::uint8_t* const (&packed)[2],
+                               TensorParallel& group, const ConstraintWorkspace* scratch,
                                const ConstraintCandidates* const* allowed) {
     const auto& root = *states[0][0]->weights->state_;
     const auto& peer = *states[1][0]->weights->state_;
     const bool int8 = root.quantized_head != nullptr && peer.quantized_head != nullptr;
+    const bool wide = int8 && count >= 2 * draft_wave_rows &&
+                      (allowed == nullptr || std::none_of(allowed, allowed + count,
+                                                          [](const auto* value) { return value; }));
     for (int rank = 0; rank < 2; ++rank) {
         const auto& model = rank != 0 ? peer : root;
         const DeviceScope scope(model.device);
+        bool projected = false;
+        if (wide && packed[rank] != nullptr) {
+            DraftDepthScratch depth;
+            depth.activation = packed[rank];
+            constexpr auto activation_bytes = std::ptrdiff_t{decoder_batch_max_lanes} * hidden_size;
+            depth.maxima = reinterpret_cast<float*>(packed[rank] + activation_bytes);
+            const auto status = prepare_draft_depth(depth, model.quantized_head, false,
+                                                    streams[rank], model.lm_head.rows);
+            if (status) {
+                check(*status, "Prepare rank-local INT8 MTP vocabulary head");
+                DraftDepthRows input{};
+                for (int lane = 0; lane < count; ++lane) {
+                    const auto& work = states[rank][lane]->work;
+                    input.row[lane] = {
+                        work.normalized,
+                        work.activation.values,
+                        work.activation.scales,
+                        work.logits,
+                    };
+                }
+                check(project_draft_depth(depth, model.quantized_head_maxima, input, count,
+                                          streams[rank], model.lm_head.rows),
+                      "Run rank-local INT8 MTP vocabulary head");
+                projected = true;
+            }
+        }
         State* unconstrained[draft_wave_rows];
         int size = 0;
         for (int first = 0; first < count; first += draft_wave_rows) {
@@ -515,7 +545,8 @@ void MtpDraftRequest::score_tp(State* const* const (&states)[2], int count,
                 }
             }
             if (size != 0) {
-                State::project_scores(unconstrained, size, int8, streams[rank]);
+                if (!projected)
+                    State::project_scores(unconstrained, size, int8, streams[rank]);
                 State::select_tp_wave(unconstrained, size, int8, streams[rank]);
                 size = 0;
             }

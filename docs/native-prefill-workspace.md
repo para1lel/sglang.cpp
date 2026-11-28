@@ -69,7 +69,7 @@ B200 TP2 can group the first two 1,024-row tiles from each of two distinct cold 
 
 ### Seed scratch
 
-TP2 seed projects and appends the rank-local KV shard on each rank and validates equal starting draft prefixes. Draft rows use the shifted prompt tokens and matched rank-local seed buffers. Verify both ranks’ seeds at the prefill/first-target boundary. [Ranked draft seed](../src/text/draft_projection.cpp#L575)<!-- prefix: "void MtpDraf" -->
+TP2 seed projects and appends the rank-local KV shard on each rank and validates equal starting draft prefixes. Draft rows use the shifted prompt tokens and matched rank-local seed buffers. Verify both ranks’ seeds at the prefill/first-target boundary. [Ranked draft seed](../src/text/draft_projection.cpp#L606)<!-- prefix: "void MtpDraf" -->
 
 ### Partial-grant projection groups
 

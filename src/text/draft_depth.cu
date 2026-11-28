@@ -238,8 +238,11 @@ std::optional<cudaError_t> configure() {
 }
 
 std::optional<cudaError_t> prepare_draft_depth(DraftDepthScratch& scratch,
-                                             const std::uint8_t* weights, bool tensor_parallel,
-                                             cudaStream_t stream) {
+                                               const std::uint8_t* weights, bool tensor_parallel,
+                                               cudaStream_t stream, int vocabulary_rows) {
+    if (vocabulary_rows <= 0 || vocabulary_rows % tile_rows != 0 ||
+        (tensor_parallel && vocabulary_rows != V))
+        return std::nullopt;
     const auto pending = cudaGetLastError();
     if (pending != cudaSuccess) return pending;
     LaunchTarget target{};
@@ -248,7 +251,7 @@ std::optional<cudaError_t> prepare_draft_depth(DraftDepthScratch& scratch,
     const auto type = CU_TENSOR_MAP_DATA_TYPE_UINT8;
     constexpr int rows = decoder_batch_max_lanes;
     const auto weight_map = setup_status(tensor_map_status(
-        encode_map(target, scratch.weights, weights, type, 1, V, K, tile_rows)));
+        encode_map(target, scratch.weights, weights, type, 1, vocabulary_rows, K, tile_rows)));
     if (weight_map != cudaSuccess) return weight_map;
     const auto small_map = setup_status(tensor_map_status(
         encode_map(target, scratch.activation16, scratch.activation, type, 1, rows, K, 16)));
@@ -270,17 +273,22 @@ std::optional<cudaError_t> prepare_draft_depth(DraftDepthScratch& scratch,
 }
 
 cudaError_t project_draft_depth(const DraftDepthScratch& scratch, const float* maxima,
-                                DraftDepthRows rows, int count, cudaStream_t stream) {
-    if (count < 1 || count > decoder_batch_max_lanes) return cudaErrorInvalidValue;
+                                DraftDepthRows rows, int count, cudaStream_t stream,
+                                int vocabulary_rows) {
+    if (count < 1 || count > decoder_batch_max_lanes || vocabulary_rows <= 0 ||
+        vocabulary_rows % tile_rows != 0)
+        return cudaErrorInvalidValue;
     quantize<32><<<count, 32, 0, stream>>>(rows, count,
         reinterpret_cast<std::int8_t*>(scratch.activation), scratch.maxima);
     if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
     if (count <= 16) {
-        head_tc<16, 2><<<V / tile_rows, threads, 2 * stage_bytes<16>, stream>>>(
-            scratch.weights, scratch.activation16, maxima, scratch.maxima, rows, count);
+        head_tc<16, 2>
+            <<<vocabulary_rows / tile_rows, threads, 2 * std::size_t{stage_bytes<16>}, stream>>>(
+                scratch.weights, scratch.activation16, maxima, scratch.maxima, rows, count);
     } else {
-        head_tc<32, 2><<<V / tile_rows, threads, 2 * stage_bytes<32>, stream>>>(
-            scratch.weights, scratch.activation32, maxima, scratch.maxima, rows, count);
+        head_tc<32, 2>
+            <<<vocabulary_rows / tile_rows, threads, 2 * std::size_t{stage_bytes<32>}, stream>>>(
+                scratch.weights, scratch.activation32, maxima, scratch.maxima, rows, count);
     }
     return cudaGetLastError();
 }

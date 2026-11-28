@@ -140,8 +140,8 @@ public:
 
     struct State;
     static void score_tp(State* const* const (&states)[2], int count,
-                         const cudaStream_t (&streams)[2], TensorParallel& group,
-                         const ConstraintWorkspace* scratch,
+                         const cudaStream_t (&streams)[2], std::uint8_t* const (&packed)[2],
+                         TensorParallel& group, const ConstraintWorkspace* scratch,
                          const ConstraintCandidates* const* allowed);
     std::unique_ptr<State> state_;
 };

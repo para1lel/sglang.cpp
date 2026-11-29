@@ -24,7 +24,7 @@ text response when a rank is selected, unless the list includes `all`.
 JSON is the default. Only the exact value `format=prometheus` selects
 `text/plain; version=0.0.4; charset=utf-8`. The text format emits numeric
 fields as `sglang_` gauges with the label `dp_rank="0"`. Queue fields use the
-`sglang_queues_` prefix. [Filter and response writer](../../apps/server/loads.cpp#L177)<!-- prefix: "void write_l" -->
+`sglang_queues_` prefix. [Filter and response writer](../../apps/server/loads.cpp#L172)<!-- prefix: "void write_l" -->
 
 ## Native counters
 

@@ -37,7 +37,7 @@ NCCL handles ordinary oversize calls and independent captures when the transport
 
 One host thread enqueues both ranks in order. Each rank reserves 536,870,912 bytes with triple Lamport buffers. The rank sum normalizes negative zero to protect the sentinel. Multicast packs use 128-bit `multimem.st.relaxed.sys`. Unicast scatter and receive use ordinary accesses. [Sentinel](../../src/runtime/backend/mnnvl_ar.cu#L34)<!-- prefix: "constexpr st" --> · [Multicast store](../../src/runtime/backend/mnnvl_ar.cu#L129)<!-- prefix: "__device__ v" -->
 
-`/metrics` counts successful enqueues per rank by transport and six NCCL fallback reasons. Graph replays do not increment these counters. [Counters](../../apps/server/loads.cpp#L234)<!-- prefix: "emit_rank(\"t" --> · [Fallback reasons](../../src/runtime/backend/tensor_parallel.cpp#L99)<!-- prefix: "enum class A" -->
+`/metrics` counts successful enqueues per rank by transport and six NCCL fallback reasons. Graph replays do not increment these counters. [Counters](../../apps/server/loads.cpp#L229)<!-- prefix: "emit_rank(\"t" --> · [Fallback reasons](../../src/runtime/backend/tensor_parallel.cpp#L99)<!-- prefix: "enum class A" -->
 
 The [TP2 transport fixture](../../tests/decoder/tp2/serving_check.sh#L5)<!-- prefix: "printf '%s\\n" --> wraps NCCL submissions and compares output IDs across TP1 and TP2 and against target-only decode. Follow the [TP2 lease isolation checks](../../tests/prefix/README.md#tp2-release-isolation) for ranked cache behavior.
 

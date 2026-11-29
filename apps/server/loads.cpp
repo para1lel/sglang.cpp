@@ -106,19 +106,14 @@ struct LoadMetric {
 };
 
 void append_metric(std::string& body, const LoadMetric& metric) {
-    body += ",\"";
-    body += metric.name;
-    body += "\":";
-    body += metric.value;
+    body.append(",\"").append(metric.name).append("\":").append(metric.value);
 }
 
 void append_gauge(std::string& body, const LoadMetric& metric,
                   std::string_view section = std::string_view{}) {
-    std::string name = "sglang_";
-    name += section;
-    name += metric.name;
-    body += "# TYPE " + name + " gauge\n";
-    body += name + "{dp_rank=\"0\"} " + metric.value + '\n';
+    body.append("# TYPE sglang_").append(section).append(metric.name);
+    body.append(" gauge\nsglang_").append(section).append(metric.name);
+    body.append("{dp_rank=\"0\"} ").append(metric.value).push_back('\n');
 }
 
 void write_snapshot(const Socket& connection, LoadSnapshot snapshot, bool present, bool queues,
@@ -165,7 +160,7 @@ void write_snapshot(const Socket& connection, LoadSnapshot snapshot, bool presen
         for (const auto& metric : core)
             append_metric(body, metric);
         if (queues)
-            body += R"(,"queues":{"waiting":)" + waiting.value + '}';
+            body.append(R"(,"queues":{"waiting":)").append(waiting.value).push_back('}');
         body += '}';
     }
     body += "]}";

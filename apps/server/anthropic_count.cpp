@@ -487,12 +487,12 @@ bool server_tool_decimal(char32_t scalar) {
 
 bool server_tool(const OrderedObject& tool, std::string_view field) {
     const auto kind = text(tool, "type");
-    for (const auto family : {"web_search"sv, "computer"sv, "bash"sv, "text_editor"sv}) {
-        const auto prefix = std::string(family) + '_';
-        if (kind.compare(0, prefix.size(), prefix) != 0) continue;
+    for (const auto prefix : {"web_search_"sv, "computer_"sv, "bash_"sv, "text_editor_"sv}) {
+        if (!kind.starts_with(prefix))
+            continue;
+        const auto family = prefix.substr(0, prefix.size() - 1);
         const auto suffix = kind.substr(prefix.size());
-        const auto digits = suffix.size() >= 8 && suffix.size() <= 32
-            ? read_utf8(suffix) : std::u32string();
+        const auto digits = suffix.size() >= 8 && suffix.size() <= 32 ? read_utf8(suffix) : U"";
         if (digits.size() != 8 || !std::all_of(digits.begin(), digits.end(), server_tool_decimal)) {
             invalid("tools.type", "Expected a server tool type with an eight-digit version");
         }

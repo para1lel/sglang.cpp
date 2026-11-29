@@ -145,28 +145,22 @@ The TP2 hot greedy wave repeated one synthetic 1,792-ID prompt across all 16 lan
 
 ### Matched 30K–256K synthetic tail
 
-One sampled TP1 W8 or TP2 W16 barrier followed four cold parents. Inputs, seeds and output lengths matched per width. Cells show native/pinned vLLM (`81a8cb06`). P90 components share interpolation weights. Per-chip rates use barrier-to-last-`[DONE]` wall.
+Synthetic B200 sampled TP1 W8/TP2 W16 waves matched prompts, seeds and completion lengths. Mixed spans 29,952–256,256-ID parents (GPU6→7). Sustained uses 64,896 cached + 3,072 suffix and 512 output IDs (GPU4→5). Native uses MTP4, 32,768 batch rows, 262,144 context and a 0.88 HBM pool. Mixed and sustained reference trees are `332829d7` and `7d46bf26`.
 
-| TP | Hot wall s | P90 ms/ID (TTFT + after-first) | Out/chip-s | Hot hit IDs |
-|---:|---:|---|---:|---:|
-| 1 | 9.091/11.175 | 41.10/40.97 (23.05+18.06 / 24.41+16.57) | 332.65/270.61 | 951,808/938,496 |
-| 2 | 10.214/8.157 | 45.19/43.66 (22.67+22.52 / 21.00+22.66) | 296.06/370.74 | 1,903,616/1,876,992 |
+Triples show prior/successor/pinned vLLM. E2E ms/ID and its components share P90 interpolation weights. Chip rates use barrier-to-last-DONE wall.
 
-Native reached both literal hit ceilings. Native CPU-read bytes and vLLM external hits were zero. TP2 median lower-prefix (29,952/63,232) TTFT was 3,838/2,709 ms. Higher-prefix (126,464/256,256) after-first was 5,389/4,032 ms.
+| Wave | TP | P90 ms/ID | TTFT + after-first (ms/ID) | Output/s/user | Input/chip-s | Output/chip-s | Slowest cold (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixed | 1 | 41.100/41.686/40.973 | 23.045+18.055/22.830+18.856/24.408+16.565 | 24.33/23.99/24.41 | 107,771/106,122/87,673 | 332.65/327.56/270.61 | 56.529/56.319/32.634 |
+| Mixed | 2 | 45.191/43.378/43.656 | 22.673+22.518/28.694+14.684/20.999+22.657 | 22.13/23.05/22.91 | 95,891/101,071/120,079 | 296.06/312.05/370.74 | 31.488/31.446/17.849 |
+| Sustained | 1 | 12.208/12.272/13.958 | 3.601+8.606/1.874+10.398/4.836+9.122 | 81.92/81.49/71.64 | 81,861/81,513/66,242 | 616.65/614.04/499.00 | 28.287/28.384/26.448 |
+| Sustained | 2 | 13.535/12.337/10.899 | 3.538+9.997/4.056+8.281/2.836+8.063 | 73.88/81.06/91.75 | 57,914/80,471/92,959 | 436.26/606.18/700.25 | 34.402/34.437/29.723 |
 
-| TP | Cold TTFT s at 29,952 | 63,232 | 126,464 | 256,256 |
-|---:|---:|---:|---:|---:|
-| 1 | 5.007/1.708 | 13.481/4.925 | 29.275/32.629 | 56.517/26.681 |
-| 2 | 3.321/0.853 | 8.372/2.600 | 17.392/17.843 | 31.476/14.425 |
+Versus prior native, TP1 P90 rose. TP2 P90 fell despite higher TTFT. TP2 chip rates trailed pinned. Native hit ceilings. Pinned reused fewer IDs. Native CPU reads, resident retries and pinned external hits were zero. Prior vectors matched 8/8, 15/16, 5/8 and 12/16 lanes. Timings leave causes unresolved.
 
-Separate solo TP2 profiles on B200s 6→7 matched submitted IDs and retained natural cache hits. Times are milliseconds.
+Ready HBM stayed at 162,162 MiB for TP1 and 163,296/163,298 MiB for TP2. Earlier staging can enlarge temporary leases. TP2 uses common capacity or falls back under pressure. [Workspace and fallback](native-prefill-workspace.md#dedicated-long-context-staging)
 
-| Submitted IDs | Uncached IDs | TTFT | Offer-to-device | Device active | GQA |
-|---:|---:|---:|---:|---:|---:|
-| 33,024 | 3,072/4,736 | 256.08/145.43 | 32.68/6.81 | 220.82/128.70 | 104.20/18.53 |
-| 131,072 | 4,608/6,272 | 360.70/312.96 | 116.98/21.07 | 239.38/251.66 | 121.36/98.49 |
-
-GQA explains 85.67 of the smaller solo fork’s 92.12 ms device excess. Larger native lookup took 106.98 ms with zero external restores. A cold 29,952-ID solo control spent 406.37/12.26 ms before device work. Solo timings describe individual forks. Timing used tree `332829d7d7ee661a247e409de65d19eef7a302a3` and server SHA-256 `f5c342f897baac2cf8cdc7af7735a03f800547b68ce97763144078b9675c7f70`. The separate formatter bridge to `ef64ffc0` matched 102 linked SM100 functions and the host wrapper.
+Measured tree `504d2959d038c2f54b9f820fe88a408a47bfe138`, server SHA-256 `2ba902d0c540fbd7a340b6660357349f30968ab73747c4b1d1184af35ed26e32`. See `artifacts/generalization/mini-compare/successor-tail-504d2959/`. [Prior mixed and solo profiles](https://github.com/para1lel/sglang.cpp/blob/0d9e6c8fbc8cdd0bedd66c299a4af5c403383b91/docs/long-paged-decode.md#matched-30k256k-synthetic-tail) · [Formal AgentX](agentx-256k.md)
 
 ### Packed route drift evidence
 

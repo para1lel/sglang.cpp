@@ -1,8 +1,6 @@
 # AgentX 256k benchmark
 
-Compare native serving with LMCache against pinned vLLM with Simple KV Offload on NVIDIA B200. Use the [AgentX methodology][methodology] for replay and the [InferenceX DeepSeek V4.1 Flash page][leaderboard] as a reporting reference. Formal profiles use the local Qwen checkpoint and 30 minutes of dispatch.
-
-Use the [PR5 recovery record](pr5-recovery.md) to locate archived benchmark evidence and resume source development.
+Formal AgentX profiles use the local Qwen checkpoint and 30 minutes of dispatch on NVIDIA B200. See the [replay methodology][methodology] and [InferenceX reporting reference][leaderboard]. The [PR5 recovery record](pr5-recovery.md) locates the archives.
 
 ## Frozen inputs
 
@@ -17,11 +15,11 @@ Use the [PR5 recovery record](pr5-recovery.md) to locate archived benchmark evid
 | Trace | `semianalysisai/cc-traces-weka-062126-256k`, revision `8fecd2fc56694469f758f0afbbb6335ad3043740`, file `traces.jsonl`. SHA-256 `e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef`. The corpus has 393 trajectories and 68,266 recorded requests. The largest recorded request has 255,999 combined input and output tokens. [Pinned trace][trace] · [Corpus description][corpus] |
 | Replay and scoring | `agentx-harness==1.0.14` in its own Python environment. The [client lock](../../../benchmarks/agentx/pixi.lock) has SHA-256 `710a36ec0e441a4a482362524c811ee9db12863d9050f37a7c736f62ebfe6863`. Use InferenceX revision `d490919c996b5169a3e9345ae3c64e32ccfba357` for the published request metrics. [Standalone client][client] · [Metric source][scorer] |
 
-The two newer seals are under `agentx-qualification-82dfde5b/sealed/<commit>/` in the [recovery root](pr5-recovery.md#recover-archived-evidence). The takeover and final seal receipts have SHA-256 `b2d438d26e2e2f8eed8c4829cc1fe3b0aa100b56a84be423ddc253ec5feae7c6` and `97d0e38a4c32de9194344dce732ff556b5ca8f5bd584e22bc7894d82201da94c`, respectively. Both include the same frozen scorer, SHA-256 `ac8b134bf255fa94e361611d6559a2f613f683cda10410e9e46e775c3edbbfd8`.
+The takeover and final PR5 seals are under `agentx-qualification-82dfde5b/sealed/<commit>/` in the [recovery root](pr5-recovery.md#recover-archived-evidence). The takeover and final seal receipts have SHA-256 `b2d438d26e2e2f8eed8c4829cc1fe3b0aa100b56a84be423ddc253ec5feae7c6` and `97d0e38a4c32de9194344dce732ff556b5ca8f5bd584e22bc7894d82201da94c`, respectively. Both include the same frozen scorer, SHA-256 `ac8b134bf255fa94e361611d6559a2f613f683cda10410e9e46e775c3edbbfd8`.
 
 ## Run matrix
 
-At each width, native and vLLM used the same ordered GPU UUIDs. The two native profiles overlapped on separate NUMA nodes.
+Each historical engine comparison used matching GPU UUIDs and rank order. Native widths can overlap across separate NUMA nodes.
 
 | TP | Engine | CPU cache capacity | Physical GPUs in rank order | Live agent clients | Profile |
 | ---: | --- | ---: | --- | ---: | ---: |
@@ -34,14 +32,14 @@ TP1 uses B200 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`) on NUMA node 1. Pin
 
 ## Execution
 
-1. Freeze the launch commands before profiling. Set `--max-num-batched-tokens 32768` on both engines at TP1 and TP2. Use 8 running-request slots at TP1 and 16 at TP2. Verify the resolved limits and 262,144-token context capacity in every arm. Match and record CPU affinity, NUMA placement, and tokenizer. The replay relies on server sampling defaults. Record the effective sampling parameters, KV format, scheduler limits, speculative method, and draft depth for each engine. A published golden SPEED-Bench acceptance calibration is unavailable for this exact checkpoint.
-2. Start a fresh engine for each arm. For native, start a private [LMCache daemon](../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) with the matrix capacity and UUIDs. Set `--gpu-memory-utilization 0.88` and use automatic GQA page and GDN checkpoint capacities. Pass the daemon socket to `sglang-server` with `--lmcache-socket`. Use one daemon and the same ordered UUIDs for both [TP2 ranks](../../parallel-runtime/docs/serving/tp2.md#prerequisites-and-command).
-3. For vLLM, use `vllm serve` in the pinned environment with `--tensor-parallel-size` set to the matrix width, `--max-num-seqs` set to the running-request slots, and `--max-model-len 262144`. Set `VLLM_USE_SIMPLE_KV_OFFLOAD=1` and `--kv-offloading-backend native`. Set `--kv-offloading-size` to the matrix capacity across all ranks. Enable prefix caching and `--enable-prompt-tokens-details`. Verify that the worker selects `SimpleCPUOffloadConnector`. [Pinned environment](../../../benchmarks/vllm/README.md) · [Connector selection][offload] · [Capacity option][capacity]
-4. Confirm each engine serves streaming `/v1/chat/completions` with the local tokenizer and context capacity. Check the terminal usage for prompt, completion, and cached prompt tokens. Preserve the readiness receipt. Restart with a fresh cache if the readiness requests populated it.
-5. Verify the pinned trace bytes before invoking AgentX. Verify the preset resolves seed `42`, a 25–75% trajectory start range, and `first_turn_prefix` cache busting. Use ten warmup requests per lane. Retain the trace timing and subagent dependencies. Use one live agent client per lane, with eight lanes per GPU. Subagent fan-out can create more simultaneous HTTP requests than live clients. [Replay methodology][methodology]
-6. Verify the resolved plan before starting. Dispatch profiling requests for 1,800 seconds after the warmup barrier. Allow 30 seconds for outstanding requests after dispatch closes. Include valid profiling responses received during that grace period. Exclude primers and warmup requests. Record the phase times and drain deadline.
+1. Freeze commands and record effective settings. Verify 262,144-token context. Record scheduler, sampling, KV format and draft depth. This checkpoint has no published golden SPEED-Bench acceptance calibration. For the current native profile, use eight default slots at TP1 and set 16 slots at TP2. Use defaults for other runtime options. Historical native runs explicitly pinned those slots, 32,768 batch tokens, MTP4 and GPU utilization `.88`.
+2. Start a fresh engine per arm. Start a private [LMCache daemon](../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) at the matrix capacity. Pass its socket with `--lmcache-socket`. Share the daemon and ordered UUIDs across both [TP2 ranks](../../parallel-runtime/docs/serving/tp2.md#prerequisites-and-command).
+3. For the historical control, configure vLLM with the matrix TP size, 8/16 sequences, and `--max-model-len 262144`. Set `--max-num-batched-tokens 32768`. Set `VLLM_USE_SIMPLE_KV_OFFLOAD=1` and `--kv-offloading-backend native`. Set `--kv-offloading-size` to the matrix total. Enable prefix caching and `--enable-prompt-tokens-details`. Verify `SimpleCPUOffloadConnector`. [Pinned environment](../../../benchmarks/vllm/README.md) · [Connector selection][offload] · [Capacity option][capacity]
+4. Verify streaming `/v1/chat/completions`, tokenizer, context and terminal prompt, completion, and cached token counts. Preserve the readiness receipt. Start fresh after cache-populating probes.
+5. Verify the trace digest, seed `42`, 25–75% trajectory start range, and `first_turn_prefix` cache busting. Warm up ten requests per lane with whole trajectories. Replay trace timing and subagent dependencies across eight lanes per GPU. Fan-out can exceed the lane count.
+6. Dispatch for 1,800 seconds after warmup. Give outstanding requests 30 seconds to drain. Score valid profiling responses, including those from drain. Record phase boundaries. [Replay methodology][methodology]
 
-Put Pixi on `PATH` and stage the pinned trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl`. Use the proxy at `http://127.0.0.1:7890` to fetch dependencies and the pinned corpus. Set `TP` to `1` or `2`, `CLIENT_CPUS` from the run matrix, `SERVER_URL` and `SERVED_MODEL` to the active server, and `RUN_DIR` to a new output directory. Run from the repository root. The wrapper verifies the trace digest, stages the dataset name recognized by the upstream loader, and uses the locked client environment for offline replay. [Pinned trace][trace] · [AgentX replay command](../../../benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
+Put Pixi on `PATH` and stage the trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl`. Fetch dependencies and the trace through `http://127.0.0.1:7890`. The wrapper verifies the trace and uses the locked client offline. Run from the repository root with matrix client affinity and a new `RUN_DIR`. [Replay command](../../../benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
 
 ```bash
 taskset --cpu-list "$CLIENT_CPUS" bash benchmarks/agentx/run-agentx.sh \
@@ -67,36 +65,51 @@ python3 benchmarks/agentx/score.py "$RUN_DIR" --chips "$TP" \
 | Actual KV cache hit rate | % | Divide the sum of server-reported `usage.prompt_tokens_details.cached_tokens` by the sum of `usage.prompt_tokens` over the same turns. Count logical tokens once at TP2. Report usage coverage and use engine counters to corroborate reuse. [Native final stream usage](../../api-protocols/src/text_completion.cpp#L201)<!-- prefix: "void finish_" --> |
 | Theoretical KV cache hit rate | % | Divide the replay's hit blocks by its total 64-token blocks over the same finalized turns. Keep the harness aggregate `theoretical_prefix_cache_hit` as a cross-check. Report any difference in the scoring cohorts. [InferenceX metric][scorer] |
 
-The theoretical KV hit rate is fixed for an identical scored trace cohort, including the
-same replay turns, input block counts, and trace-derived hit blocks. A difference between
-closed-loop runs can reflect which turns finalized. Use theoretical hit rate to describe
-the scored cohort and compare actual hit rate on matched turns to assess cache reuse.
-Engine improvements can raise actual reuse, interactivity, or throughput while the
-theoretical rate stays fixed. [Pinned scorer][scorer]
+The theoretical hit rate describes the finalized replay cohort. Closed-loop runs can finalize different turns. To compare cache reuse directly, use actual hit counts on matched turns. [Pinned scorer][scorer]
 
-Keep one evidence directory per run under `artifacts/agentx-256k/`. Record its path and a SHA-256 manifest with the results. Preserve the following material:
-
-- Exact command lines, effective configs, build and dependency receipts, and binary or wheel hashes. Include model, tokenizer, trace, client, and scorer identities.
-- GPU UUIDs and rank order, topology, clock and power settings, driver versions, and competing-process snapshots. Record CPU and memory placement.
-- Replay plan, phase timestamps, raw SSE, `profile_export_aiperf.json`, `dataset-manifest.json`, logs, and final stream usage. [Archived manifest digests](#run-receipts)
-- Raw `/metrics` samples at warmup and profiling boundaries and after drain. Retain native LMCache activity and vLLM local and offload activity with the engine receipts.
-- Scoring invocation, numerators, denominators, sample counts, and any exclusion reason.
+Keep evidence under `artifacts/agentx-256k/`. Seal commands, resolved configs, binary and dependency digests, and workload identities. Preserve topology, clocks, competing-process snapshots, and CPU and memory placement. Retain the plan, phase timestamps, raw SSE, metric exports, and dataset manifest. Save engine counters at warmup, dispatch, and drain boundaries. Keep score numerators, denominators, and exclusions. [Archived manifest digests](#run-receipts)
 
 ## Timed AgentX results
 
 Closed-loop dependencies can change the mix of finalized requests. Metrics use each run’s own finalized cohort and observation span.
 
+### Current native results
+
+The current campaign used Release `c7a6ab2114b8859b91c7fd66bd24aa6c6aa3815e` with the formal replay and B200 placement above. Each run started a fresh private LMCache 0.5.8 daemon with 64 GiB per GPU. The installed Release receipt is `artifacts/gpu-scaled-prefix-pool/RoundtripQA/installed-release.sha256`, SHA-256 `4e22df3e730b4438887e4f0a6b60b2f6c700b1ce3ebbf4aef96305e9cc52f0e9`.
+
+TP1 used the default eight active requests. TP2 set `--max-active 16` to serve the 16 replay lanes and match the archived formal admission setting. Both used defaults for the 32,768-token batch limit, MTP4, `.88` GPU memory utilization and automatic prefix pools. Checkpoint sampling was `temperature=1.0`, `top_k=20`, `top_p=0.95`. Final PR5 explicitly set the same admission, batch and MTP limits and memory utilization. Both current runs reported the `qwen3` reasoning parser. Final PR5 reported no reasoning parser. [Scheduler defaults](../../generation-scheduler/src/scheduler_config.cpp#L79)<!-- prefix: "options.conf" -->
+
+The automatic pools reported 16,384 and 32,768 GQA pages and 93 and 293 GDN slots at TP1 and TP2, respectively. TP2 sharded the MTP draft across both ranks.
+
+| TP | P90 output tokens/s/user | Input tokens/s/chip | Output tokens/s/chip | Actual KV hit | Theoretical KV hit | Finalized / sent |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 35.93 | 36,340.73 | 325.48 | 91.27% | 96.07% | 765 / 765 |
+| 2 | 25.23 | 29,678.07 | 275.02 | 93.69% | 96.43% | 1,037 / 1,037 |
+
+| TP | Observation (s) | Chip-seconds | Input tokens | Cached input tokens | Output tokens | Theoretical hit / total blocks |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,805.963948822 | 1,805.963948822 | 65,630,048 | 59,899,801 | 587,808 | 981,385 / 1,021,523 |
+| 2 | 1,821.155392381 | 3,642.310784762 | 108,096,757 | 101,278,221 | 1,001,726 | 1,624,008 / 1,684,110 |
+
+Both profiles dispatched for 1,800 seconds and allowed a 30-second drain. Warmup finalized 87 TP1 and 176 TP2 requests. Profiling contributed 765 and 1,037 positive-latency samples, respectively. Every finalized request had terminal SSE usage, timings and matched theoretical blocks. Both runs recorded zero errors, cancellations, HTTP rejections and context-overflow skips. Peak combined prompt and completion lengths were 248,081 and 256,383 tokens, below the 262,144-token cap. Every scored stream reached its replay completion-token cap.
+
+The eight-slot TP2 diagnostic used the same 16 replay lanes. Its server admitted up to eight active and eight waiting completions. The 16 snapshot primers finished before warmup fan-out filled the queue. Of 110 credits sent, 93 returned and 17 were still in flight at abort. Raw records include 16 complete streams and 77 queue-full HTTP 503s (31 root, 46 subagent). The first terminal root failure stopped warmup. Profiling dispatched zero requests. [HTTP admission](../../api-protocols/src/prefix_controls.cpp#L679)<!-- prefix: "const int id" -->
+
+Closed-loop replay shared 745 TP1 and 988 TP2 finalized turns with Final PR5. The vLLM results below come from earlier campaigns.
+
+Run receipts are under `artifacts/agentx-256k/c7a6ab2/`. The dataset manifests match the archived native manifest in [run receipts](#run-receipts). Formal runs include the raw SSE, per-request metrics, phase timestamps, and scores reproduced from the frozen scorer.
+
+| Run directory | Result document SHA-256 | `run.sha256` SHA-256 |
+| --- | --- | --- |
+| `native-tp1/` | `score.json` `1a5fc3289b9de099b9af0fc5c176e1e0135126c492cf4751be65df53126cf760` | `2107496fd9f457fd1ccd41742c94167c63e913c07fefe9d659f6f8d1ce453e60` |
+| `native-tp2-c16/` | `score.json` `640c46dff13ba1c0169724ab2ace93e39bd822d42d8bd9df326606e74ca76011` | `9752e6217f5c9742f46e349e18458f43d2de0a83fd6e09eb0d4f566e9357bc40` |
+| `native-tp2/` | `failure-audit.json` `491bedc779210f331f4a496d75e46ae01f107dc78247469437bc2a4528ce03b6` | `9364f009ebbc73415c6e8c2fc22febdf9adf130d65e044bea899585d00e449e1` |
+
 ### Final PR5 comparison
 
-The formal campaign compares the takeover and final native seals with fresh pinned vLLM at each width. Each width uses the same GPU reservation across its three arms. Each arm starts a fresh server.
+The campaign used fresh servers and matching GPU reservations at each width. All six arms used 262,144 context, 32,768 batch tokens, MTP4, and the formal replay settings. Native used `.88` GPU memory utilization and a private LMCache daemon. vLLM reserved 112 GiB of GPU KV at TP1 and 128 GiB per rank at TP2. [Sampling and cache settings](#effective-server-and-cache-settings)
 
-The profile dispatches for 1,800 seconds with a 30-second completion grace period, seed `42`, and eight clients per GPU. All arms use 262,144 context, a 32,768-token batch limit, and four-token MTP.
-
-Native uses `.88` GPU memory utilization and a private LMCache daemon. The host cache budget is 64 GiB at TP1 and 128 GiB at TP2 for both engines. vLLM reserves 112 GiB of GPU KV at TP1 and 128 GiB per rank at TP2. The engine-specific sampling policies are described in the [archived settings](#effective-server-and-cache-settings).
-
-Both native seals report 16,384 GQA pages and 93 GDN slots at TP1, and 32,768 pages and 293 slots at TP2. Both TP2 seals shard the MTP draft across both ranks.
-
-The native and vLLM replay caches use different outer manifest identities. Their 9,602-conversation replay metadata matches byte for byte. [Manifest digests](#run-receipts)
+Both native seals had 16,384 GQA pages and 93 GDN slots at TP1, and 32,768 pages and 293 slots at TP2. Both TP2 seals sharded the draft. Outer manifests varied by engine. Embedded replay metadata for 9,602 conversations was byte-identical. [Manifest digests](#run-receipts)
 
 | TP | Engine | P90 output tokens/s/user | Input tokens/s/chip | Output tokens/s/chip | Actual KV hit | Theoretical KV hit | Finalized / sent |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -177,7 +190,7 @@ For each native width, `measurement-counter-deltas.json` records the measured-wi
 
 ## Prefix pool sizing diagnostics
 
-Automatic sizing gave 93 GDN slots at TP1 and 293 at TP2 for the later B200 replay settings. The formal runs used 49 and 107 slots, respectively. [Allocator rules](../../sequence-cache/docs/prefix-cache.md#runtime-path)
+Later historical B200 settings gave 93 GDN slots at TP1 and 293 at TP2. The `b0596c25` formal runs used 49 and 107 slots, respectively. [Allocator rules](../../sequence-cache/docs/prefix-cache.md#runtime-path)
 
 The 420-second TP1 comparison held peak GPU memory at 162,162 MiB on one B200 and pinned both pool splits. The candidate moved from 16,384 to 15,387 target pages and from 93 to 121 GDN slots. Both arms kept 16,384 draft pages and filled their GDN slots. Peak leased target pages fell from 15,151 to 14,910, leaving 477 candidate pages through drain. Formal TP1 resident occupancy alone reached 16,384 pages.
 

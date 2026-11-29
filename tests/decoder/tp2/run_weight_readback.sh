@@ -19,6 +19,7 @@ sources=(
     src/runtime/model/{qwen_checkpoint,qwen_text_model,qwen_weight_shard}.cpp
     src/runtime/model/{qwen_weight_upload,decoder_weights}.cpp
     src/runtime/backend/{cuda_resources,cuda_error,cuda_backend_policy,retired_request_blocks}.cpp
+    src/runtime/backend/device_arena.cpp
     src/runtime/execution/decoder_execution_policy.cpp
     src/text/text_dimensions.cpp
 )

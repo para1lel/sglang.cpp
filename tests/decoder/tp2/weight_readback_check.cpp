@@ -1,5 +1,6 @@
 #include "sglang/checkpoint.h"
 #include "sglang/decoder_internal.h"
+#include "sglang/runtime/backend/device_arena.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -204,6 +205,8 @@ int main(int argc, char** argv) {
         const int world = std::stoi(argv[2]);
         const int rank = std::stoi(argv[3]);
         require((world == 1 || world == 2) && rank >= 0 && rank < world, "invalid rank/world");
+        const auto arena =
+            sglang::decoder::DeviceArena::start(0, sglang::decoder::default_gpu_memory_utilization);
         Readback oracle(argv[1], rank, world);
         if (world == 1) oracle.check(DecoderModel(argv[1], 0));
         else oracle.check(DecoderModel(argv[1], 0, WeightSharding{rank, world}));

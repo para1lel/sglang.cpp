@@ -1,4 +1,4 @@
-#include "model_state.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
 #include "sglang/decoder_constraint.h"
 #include "sglang/server/http.h"
 #include "sglang/server/text_completion.h"

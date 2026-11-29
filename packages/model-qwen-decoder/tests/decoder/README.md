@@ -146,7 +146,7 @@ For an ordered-only baseline, link the SM100 attention kernel and CUDA support a
 ```bash
 toolkit="$CONDA_PREFIX/targets/x86_64-linux"
 "$CXX" -std=c++23 -O3 -Dsglang=sglang_sm100_kernels -DSGLANG_GQA_ORDERED_ONLY \
-    -I"$attention/include" -I"$ops/include" -I"$ops/tests" -I"$cache/include" -isystem "$toolkit/include" \
+    -I"$attention/include" -I"$ops/include" -I"$cache/include" -isystem "$toolkit/include" \
     "$attention/tests/decoder/gqa_split_fp64_check.cpp" "$ops/tests/cuda_fixture.cpp" \
     -Wl,--start-group "$out"/lib/libsglang_ops_sm100_attention_{kernels,arch}.a \
     "$out/lib/libsglang_ops_sm100_cuda_support.a" -Wl,--end-group \

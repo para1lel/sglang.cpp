@@ -1,4 +1,4 @@
-#include "plugin_fixture.h"
+#include "sglang/http_transport/testing/plugin_fixture.h"
 #include "sglang/core/plugin_api.h"
 #include "sglang/http_transport.h"
 #include "sglang/service_control.h"

@@ -1,4 +1,4 @@
-#include "fixture.h"
+#include "sglang/execution_cuda/testing/fixture.h"
 
 #include "sglang/decoder.h"
 #include "sglang/decoder_batch.h"

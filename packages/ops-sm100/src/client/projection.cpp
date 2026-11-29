@@ -1,4 +1,4 @@
-#include "binding.h"
+#include "sglang/ops_sm100/detail/client/binding.h"
 
 #include "sglang/text/target_fp8.h"
 #include "sglang/text/bf16_head_projection.h"

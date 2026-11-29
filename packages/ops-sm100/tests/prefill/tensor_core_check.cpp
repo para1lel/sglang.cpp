@@ -1,4 +1,4 @@
-#include "cuda_fixture.h"
+#include "sglang/ops_sm100/testing/cuda_fixture.h"
 #include "sglang/prefill_fp8.h"
 
 #include <algorithm>

@@ -23,7 +23,7 @@ common=("$cache"/src/*.cpp "$cache"/src/client/lmcache_*.cpp
         "$model/src/media/decoder_media_identity.cpp"
         "$model/src/tokenizer/digest.cpp")
 "${CC:-cc}" -std=c23 -O2 -Wall -Wextra -Werror \
-    -c "$cache/src/lmcache_pidfd.c" -o "$output/lmcache_pidfd.o"
+    -I"$cache/include" -c "$cache/src/lmcache_pidfd.c" -o "$output/lmcache_pidfd.o"
 common+=("$output/lmcache_pidfd.o")
 "${CXX:-c++}" -std=c++23 -O1 -pthread -DSGLANG_SEQUENCE_CACHE_BUILTIN \
     -ffunction-sections -fdata-sections "${includes[@]}" \

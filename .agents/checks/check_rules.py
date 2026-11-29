@@ -322,6 +322,20 @@ def incremental_paths(root, paths, changed):
         selected.update(incoming)
 
 
+def check_header_placement(root: Path, changed: list[str]) -> int:
+    failed = False
+    for name in changed:
+        relative = Path(name)
+        if relative.suffix.lower() not in function_spans.HEADER_SUFFIXES:
+            continue
+        path = root / relative
+        if "include" in relative.parent.parts or not (path.is_symlink() or path.is_file()):
+            continue
+        print(f"{name}: Place native headers under an include directory.", file=sys.stderr)
+        failed = True
+    return int(failed)
+
+
 def check_headers(root, paths):
     parsers = {}
     measured = {}
@@ -465,6 +479,16 @@ def commit_message(path):
     return 0
 
 
+def check_staged(root: Path, selection_path: Path) -> int:
+    selection = json.loads(selection_path.read_text(encoding="utf-8"))
+    if check_header_placement(root, selection["changed"]):
+        return 1
+    paths = [root / name for name in selection["files"]]
+    changed = None if selection["full"] else selection["changed"]
+    selected = paths if changed is None else incremental_paths(root, paths, changed)
+    return check(root, selected, paths, changed, policy=selection["changed"])
+
+
 def main():
     parser = argparse.ArgumentParser(description="Repository rule checks and code links.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -518,11 +542,7 @@ def main():
             return check(root, package_files(root), configuration=configuration,
                          project_headers=False)
         if arguments.command == "check" and arguments.selection:
-            selection = json.loads(arguments.selection.read_text(encoding="utf-8"))
-            paths = [root / name for name in selection["files"]]
-            changed = None if selection["full"] else selection["changed"]
-            selected = paths if changed is None else incremental_paths(root, paths, changed)
-            return check(root, selected, paths, changed, policy=selection["changed"])
+            return check_staged(root, arguments.selection)
         return check(root) if arguments.command == "check" else code_link(root, arguments)
     except (OSError, ValueError, yaml.YAMLError, subprocess.SubprocessError) as error:
         print(f"Error: {error}", file=sys.stderr)

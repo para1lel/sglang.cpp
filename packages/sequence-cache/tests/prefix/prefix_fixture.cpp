@@ -1,4 +1,4 @@
-#include "sglang/testing/prefix_fixture.h"
+#include "sglang/sequence_cache/testing/prefix_fixture.h"
 
 #include "sglang/decoder_internal.h"
 #include "sglang/decoder_prefix_cache.h"

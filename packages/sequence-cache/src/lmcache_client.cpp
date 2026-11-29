@@ -1,7 +1,7 @@
-#include "lmcache_pidfd.h"
+#include "sglang/sequence_cache/detail/lmcache_pidfd.h"
 
-#include "lmcache_client.h"
-#include "wire_types.h"
+#include "sglang/sequence_cache/detail/lmcache_client.h"
+#include "sglang/sequence_cache/detail/wire_types.h"
 
 #include <algorithm>
 #include <array>

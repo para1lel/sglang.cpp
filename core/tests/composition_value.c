@@ -1,4 +1,4 @@
-#include "composition_fixture.h"
+#include "sglang/core/testing/composition_fixture.h"
 
 #include <stdlib.h>
 #include <string.h>

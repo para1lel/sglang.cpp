@@ -1,4 +1,4 @@
-#include "service_mtp_mailbox_fixture.h"
+#include "sglang/generation_scheduler/testing/batch/fixtures/service_mtp_mailbox_fixture.h"
 
 #include <chrono>
 #include <future>

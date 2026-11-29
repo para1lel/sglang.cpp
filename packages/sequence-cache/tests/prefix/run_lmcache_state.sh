@@ -50,7 +50,6 @@ for name in "${names[@]}"; do
         extra_sources=("$scheduler/src/batch_request.cpp")
     fi
     native_build_flags "$root" "$build" "${fixtures[*]}"
-    native_includes+=(-I"$scheduler/src" -I"$cache/tests/include")
     "${CXX:-c++}" -std=c++23 -O3 -pthread -ffunction-sections -fdata-sections \
         "${native_includes[@]}" "$cache/tests/prefix/lmcache_$name.cpp" \
         "$cache/tests/prefix/prefix_fixture.cpp" "${native_sources[@]}" "${extra_sources[@]}" \

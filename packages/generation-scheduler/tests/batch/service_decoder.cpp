@@ -1,7 +1,7 @@
 #include "sglang/decoder.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/parallel/counters.h"
-#include "fixtures/service_script.h"
+#include "sglang/generation_scheduler/testing/batch/fixtures/service_script.h"
 
 #include <cstdlib>
 

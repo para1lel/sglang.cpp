@@ -1,7 +1,7 @@
-#include "../../../src/plugin/qwen_parser.h"
-#include "../../../src/plugin/qwen_serving_profile.h"
+#include "sglang/model_qwen/detail/plugin/qwen_parser.h"
+#include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 
-#include "qwen_tool_syntax.h"
+#include "sglang/model_qwen/detail/server/qwen/qwen_tool_syntax.h"
 
 #include <algorithm>
 #include <array>
@@ -746,8 +746,7 @@ bool ChatToolFrame::emit(std::string_view input, const ChatOutputOptions& option
     return content(input.substr(emitted));
 }
 
-ChatOutputParser::ChatOutputParser(const ChatOutputOptions& options)
-    : options_(options), phase_(Phase::content) {
+ChatOutputParser::ChatOutputParser(const ChatOutputOptions& options) : options_(options) {
     if (options.separate_reasoning)
         phase_ = options.prompt_has_open_think ? Phase::reasoning : Phase::opening;
 }

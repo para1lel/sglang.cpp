@@ -1,4 +1,4 @@
-#include "residency.h"
+#include "sglang/sequence_cache/detail/residency.h"
 
 #include <algorithm>
 #include <limits>

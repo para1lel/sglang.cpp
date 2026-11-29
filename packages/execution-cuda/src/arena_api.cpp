@@ -1,4 +1,4 @@
-#include "arena.h"
+#include "sglang/execution_cuda/detail/arena.h"
 #include "sglang/sequence_cache_api.h"
 
 #include <algorithm>

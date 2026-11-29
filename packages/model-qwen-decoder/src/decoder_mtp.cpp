@@ -1,6 +1,6 @@
 #include "sglang/text/mtp/draft_state.h"
 
-#include "runtime/model/qwen_layer_weights.h"
+#include "sglang/model_qwen_decoder/detail/runtime/model/qwen_layer_weights.h"
 #include "sglang/decoder_verify.h"
 #include "sglang/runtime/cache/prefix_residency.h"
 #include "sglang/runtime/model/qwen_weight_upload.h"

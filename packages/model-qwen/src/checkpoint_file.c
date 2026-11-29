@@ -1,4 +1,4 @@
-#include "checkpoint_file.h"
+#include "sglang/model_qwen/detail/checkpoint_file.h"
 
 #include <fcntl.h>
 

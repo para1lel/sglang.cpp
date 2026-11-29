@@ -13,8 +13,7 @@ native_build_flags() {
 print(sysconfig.get_path("purelib") + "/nvidia/nccl")')
     fi
     native_includes=(-I"$source/core/include" -I"$model/include" -I"$decoder/include"
-                     -isystem "$toolkit/include" -isystem "$nccl/include"
-                     -I"$packages/execution-cuda/tests" -I"$packages/sequence-cache/tests/include")
+                     -isystem "$toolkit/include" -isystem "$nccl/include")
     local package
     for package in ops-sm100 ops-sm100-attention execution-cuda sequence-cache parallel-runtime \
                    model-qwen-sampling model-qwen-vision generation-scheduler service-control \
@@ -22,7 +21,8 @@ print(sysconfig.get_path("purelib") + "/nvidia/nccl")')
         native_includes+=(-I"$packages/$package/include")
     done
     native_sources=("$decoder"/tests/fixtures/{cuda_execution_fixture,model_execution_fixture}.cpp)
-    native_inputs=("${native_sources[@]}" "$decoder/tests/fixtures/native_provider.h")
+    native_inputs=("${native_sources[@]}"
+                   "$decoder/include/sglang/model_qwen_decoder/testing/fixtures/native_provider.h")
     native_libraries=("$build"/lib/libsglang_{decoder,checkpoint,model_qwen_text}.a
                       "$build/lib/libsglang_model_qwen_options.a"
                       "$build/lib/libsglang_model_qwen_media_identity.a"

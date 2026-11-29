@@ -1,6 +1,6 @@
-#include "model_runtime.h"
+#include "sglang/model_qwen/detail/plugin/model_runtime.h"
 
-#include "qwen_serving_profile.h"
+#include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 #include "sglang/decoder.h"
 
 #include <charconv>

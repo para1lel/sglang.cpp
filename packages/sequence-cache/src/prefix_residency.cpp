@@ -1,6 +1,6 @@
-#include "residency.h"
+#include "sglang/sequence_cache/detail/residency.h"
 
-#include "lmcache_group.h"
+#include "sglang/sequence_cache/detail/lmcache_group.h"
 
 #include <algorithm>
 #include <chrono>

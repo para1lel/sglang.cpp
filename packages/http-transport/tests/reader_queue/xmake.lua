@@ -29,10 +29,8 @@ target("reader-queue")
     add_deps("sglang_runtime")
     add_deps("reader-queue-plugin", "reader-queue-transport", "sglang-service-control",
              "sglang-telemetry", {inherit = false})
-    add_includedirs("../../include", path.join(root, "packages/model-qwen/src/plugin"),
-                    path.join(root, "packages/api-protocols/include"),
+    add_includedirs("../../include", path.join(root, "packages/api-protocols/include"),
                     path.join(root, "packages/api-tokenization/include"),
-                    path.join(root, "packages/api-tokenization/src"),
                     path.join(root, "packages/generation-scheduler/include"),
                     path.join(root, "packages/model-qwen/include"),
                     path.join(root, "packages/model-qwen-decoder/include"),

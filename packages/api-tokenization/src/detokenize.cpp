@@ -1,4 +1,4 @@
-#include "tokenization.h"
+#include "sglang/api_tokenization/detail/tokenization.h"
 
 #include "sglang/server/tokenization_validation.h"
 #include "sglang/utf8.h"

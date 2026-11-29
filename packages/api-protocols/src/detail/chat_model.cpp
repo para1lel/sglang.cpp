@@ -1,6 +1,6 @@
 #include "sglang/server/json_options.h"
 
-#include "model_client_internal.h"
+#include "sglang/api_protocols/detail/model_client_internal.h"
 
 #include <exception>
 #include <utility>

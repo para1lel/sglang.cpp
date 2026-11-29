@@ -1,4 +1,4 @@
-#include "connection_controls.h"
+#include "sglang/api_protocols/detail/connection_controls.h"
 
 #include "sglang/server/flush_cache.h"
 #include "sglang/server/loads.h"

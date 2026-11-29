@@ -1,4 +1,4 @@
-#include "tables.h"
+#include "sglang/ops_sm100/detail/api/tables.h"
 
 #include "sglang/text/gdn/replay_ssm.h"
 

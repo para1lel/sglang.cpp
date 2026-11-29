@@ -1,4 +1,4 @@
-#include "binding.h"
+#include "sglang/ops_sm100/detail/client/binding.h"
 
 #include "sglang/text/gdn/replay_ssm.h"
 

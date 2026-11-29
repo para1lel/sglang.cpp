@@ -1,4 +1,4 @@
-#include "fixture.h"
+#include "sglang/http_transport/testing/reader_queue/fixture.h"
 
 #include "sglang/generation_scheduler_api.h"
 

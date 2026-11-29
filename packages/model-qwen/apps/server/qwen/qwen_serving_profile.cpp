@@ -1,4 +1,4 @@
-#include "../../../src/plugin/model_state.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
 
 #include <algorithm>
 

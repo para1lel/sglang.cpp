@@ -1,4 +1,4 @@
-#include "cuda_fixture.h"
+#include "sglang/ops_sm100/testing/cuda_fixture.h"
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/ops/sm100/gqa_long_records.h"
 #include "sglang/text/gqa_decode_split.cuh"

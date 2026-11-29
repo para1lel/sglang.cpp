@@ -1,4 +1,4 @@
-#include "composition_fixture.h"
+#include "sglang/core/testing/composition_fixture.h"
 
 #include <inttypes.h>
 #include <pthread.h>

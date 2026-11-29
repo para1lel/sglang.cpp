@@ -1,6 +1,6 @@
-#include "scheduler_service.h"
+#include "sglang/generation_scheduler/detail/scheduler_service.h"
 
-#include "scheduler_output.h"
+#include "sglang/generation_scheduler/detail/scheduler_output.h"
 
 #include <algorithm>
 #include <limits>

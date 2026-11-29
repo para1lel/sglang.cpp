@@ -191,7 +191,7 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER
     --checkpoint "$checkpoint" --evidence "$out/kv-admission-fault"
 ```
 
-The runner replays the recorded XMake object and flag order to produce byte-identical baselines for `model-qwen-decoder` and `execution-cuda`. The fault build wraps arena leases and returns in the decoder and stream synchronization in both packages. A test-only shared library holds the fault state used by both wrappers. The host loads the instrumented libraries through a test manifest and uses its default limits with cache disabled. [Fault manifest and link verification](run_admission.py#L644-L704)<!-- prefix: "def build_fa" -->
+The runner replays the recorded XMake object and flag order to produce byte-identical baselines for `model-qwen-decoder` and `execution-cuda`. The fault build wraps arena leases and returns in the decoder and stream synchronization in both packages. A test-only shared library holds the fault state used by both wrappers. The host loads the instrumented libraries through a test manifest and uses its default limits with cache disabled. [Fault manifest and link verification](run_admission.py#L644-L705)<!-- prefix: "def build_fa" -->
 
 A four-token prompt and a 1,149-token output budget require nine KV pages.
 The probe allows the 36-byte page table lease for the shared GQA pages, then

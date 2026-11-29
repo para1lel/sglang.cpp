@@ -1,6 +1,6 @@
 #include "sglang/server/batch_client.h"
 
-#include "scheduler_metrics.h"
+#include "sglang/generation_scheduler/detail/scheduler_metrics.h"
 
 #include <span>
 

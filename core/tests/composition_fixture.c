@@ -1,4 +1,4 @@
-#include "composition_fixture.h"
+#include "sglang/core/testing/composition_fixture.h"
 
 #include <errno.h>
 #include <stdarg.h>

@@ -1,6 +1,6 @@
 #include "sglang/runtime/cache/prefix_snapshot.h"
 
-#include "prefix_cuda.h"
+#include "sglang/sequence_cache/detail/client/prefix_cuda.h"
 #include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/runtime/backend/device_arena.h"
 #include "sglang/runtime/cache/kv_residency_policy.h"

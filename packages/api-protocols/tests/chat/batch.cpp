@@ -1,6 +1,6 @@
-#include "batch.h"
+#include "sglang/api_protocols/testing/chat/batch.h"
 
-#include "model_state.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/sequence_cache_api.h"
 

@@ -38,9 +38,7 @@ if has_config("vision-encoder-check") then
         add_deps("sglang_vision", "sglang_model_qwen_cuda_fixture",
                  "sglang_execution_cuda_test_fixture", "sglang_ops_sm100_test_provider",
                  "sglang_ops_sm100_attention_test_provider")
-        add_includedirs("../model-qwen-decoder/tests/fixtures", "../execution-cuda/tests",
-                        "../ops-sm100-attention/include")
-        add_includedirs("../model-qwen-decoder/include")
+        add_includedirs("../ops-sm100-attention/include", "../model-qwen-decoder/include")
         add_syslinks("dl", "pthread")
         add_files("tests/vision/encoder_lifetime.cpp")
     target_end()

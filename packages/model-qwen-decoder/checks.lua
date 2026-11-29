@@ -47,14 +47,11 @@ for _, check in ipairs(checks) do
             end
             if check.execution then
                 add_deps("sglang_execution_cuda_test_fixture")
-                add_includedirs("../execution-cuda/tests")
             end
             if check.cuda_fixture then
                 add_deps("sglang_ops_sm100_test_fixture")
-                add_includedirs("../ops-sm100/tests")
             end
             if check.prefix_fixture then
-                add_includedirs("../sequence-cache/tests/include")
                 add_files("../sequence-cache/tests/prefix/prefix_fixture.cpp")
             end
             if check.wraps then

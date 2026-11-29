@@ -1,4 +1,4 @@
-#include "api/tables.h"
+#include "sglang/ops_sm100_attention/detail/api/tables.h"
 
 #include "sglang/ops/sm100_attention_test_provider.h"
 

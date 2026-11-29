@@ -1,6 +1,6 @@
-#include "model_state.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
 
-#include "qwen_serving_profile.h"
+#include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 
 #include <algorithm>
 #include <atomic>

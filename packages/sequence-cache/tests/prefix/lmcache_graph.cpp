@@ -2,7 +2,7 @@
 #include "sglang/decoder_prefix_cache.h"
 #include "sglang/runtime/cache/lmcache_group.h"
 #include "sglang/testing/model_execution_fixture.h"
-#include "sglang/testing/prefix_fixture.h"
+#include "sglang/sequence_cache/testing/prefix_fixture.h"
 #include "sglang/server/batch_service.h"
 
 #include <chrono>

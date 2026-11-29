@@ -44,7 +44,7 @@ build_service_fixture() {
     shift
     local pidfd="$output.lmcache_pidfd.o"
     "${CC:-cc}" -std=c23 -O2 -Wall -Wextra -Werror \
-        -c "$cache/src/lmcache_pidfd.c" -o "$pidfd"
+        -I"$cache/include" -c "$cache/src/lmcache_pidfd.c" -o "$pidfd"
     "${CXX:-c++}" -std=c++23 -O2 -pthread -Wall -Wextra -Werror \
         -DSGLANG_SEQUENCE_CACHE_BUILTIN -DSGLANG_TEST_PREFIX_RESTORE_WAITING \
         -ffunction-sections -fdata-sections "${service_includes[@]}" \

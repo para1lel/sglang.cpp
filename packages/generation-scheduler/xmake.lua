@@ -44,6 +44,7 @@ target("sglang-generation-scheduler")
     add_syslinks("pthread")
     if has_config("chat-cpu-clock") then
         add_deps("sglang-chat-clock")
+        add_includedirs("../api-protocols/include")
         add_files("../api-protocols/tests/chat/clock_wrap.cpp")
         add_shflags("-Wl,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv", {force = true})
         add_rpathdirs("$ORIGIN", "$ORIGIN/../api-protocols")

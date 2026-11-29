@@ -1,6 +1,6 @@
 #include "sglang/decoder_batch.h"
 #include "sglang/testing/model_execution_fixture.h"
-#include "sglang/testing/prefix_fixture.h"
+#include "sglang/sequence_cache/testing/prefix_fixture.h"
 #include "sglang/text/decoder_logprobs.h"
 
 #include <algorithm>

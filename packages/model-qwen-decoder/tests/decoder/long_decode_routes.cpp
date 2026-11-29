@@ -1,6 +1,6 @@
 #include "sglang/testing/model_execution_fixture.h"
 #include "sglang/ops/sm100_test_provider.h"
-#include "sglang/testing/prefix_fixture.h"
+#include "sglang/sequence_cache/testing/prefix_fixture.h"
 #include "sglang/decoder_internal.h"
 #include "sglang/runtime/backend/device_arena.h"
 #include "sglang/text_ops.h"

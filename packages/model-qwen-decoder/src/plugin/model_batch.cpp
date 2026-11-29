@@ -1,6 +1,6 @@
-#include "model_batch.h"
+#include "sglang/model_qwen_decoder/detail/plugin/model_batch.h"
 
-#include "decoded_media.h"
+#include "sglang/model_qwen_decoder/detail/plugin/decoded_media.h"
 #include "sglang/decoder_media.h"
 
 #include <span>

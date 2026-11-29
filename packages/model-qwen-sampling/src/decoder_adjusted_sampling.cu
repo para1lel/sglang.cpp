@@ -1,4 +1,4 @@
-#include "sampling_kernels.h"
+#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/device/device_merge_sort.cuh>

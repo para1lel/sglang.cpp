@@ -1,6 +1,6 @@
 #include "sglang/checkpoint.h"
 
-#include "checkpoint_file.h"
+#include "sglang/model_qwen/detail/checkpoint_file.h"
 
 #include "sglang/json.h"
 #include "sglang/runtime/model/qwen_checkpoint.h"

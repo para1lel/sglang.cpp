@@ -14,6 +14,18 @@ Keep a package's headers, implementation, docs and tests with the package. Verif
 
 ## Constraints and failure behavior
 
+### Native header placement
+
+Put native headers under `core/include/` or the owning package's `packages/<name>/include/`.
+Use `sglang/<owner>/detail/` for private implementation headers and `sglang/<owner>/testing/` for test headers.
+Use underscores in place of hyphens in the owner directory name.
+Pre-commit requires an exact `include` directory component for each added or modified native header path in the selected Git index.
+The check covers regular files and symbolic links, including destinations of renames, copies and type changes.
+It skips deletions and submodule entries. [Placement check](../.agents/checks/check_rules.py#L325-L336)<!-- prefix: "def check_he" -->
+
+Private and test headers support in-tree build targets. Public ABI headers and their public dependencies form the installed SDK.
+The composition installs only the headers declared for installation by its dependencies. [SDK installation](../core/install_artifacts.lua#L73-L75)<!-- prefix: "local header" -->
+
 <a id="framework-code-size"></a>
 
 ### Plugin code size

@@ -117,7 +117,6 @@ for _, check in ipairs(checks) do
             set_kind("binary")
             set_targetdir("$(builddir)/bin")
             add_deps("sglang_ops_sm100_attention_kernels", "sglang_ops_sm100_test_fixture")
-            add_includedirs("../ops-sm100/tests")
             if check.base_ops then
                 add_deps("sglang_ops_sm100_kernels")
             end

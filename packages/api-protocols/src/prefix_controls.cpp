@@ -1,6 +1,6 @@
 #include "sglang/server/prefix_controls.h"
 
-#include "detail/connection_controls.h"
+#include "sglang/api_protocols/detail/connection_controls.h"
 #include "sglang/server/responses.h"
 
 #include "sglang/json.h"

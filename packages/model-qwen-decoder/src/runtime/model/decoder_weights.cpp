@@ -1,4 +1,4 @@
-#include "qwen_layer_weights.h"
+#include "sglang/model_qwen_decoder/detail/runtime/model/qwen_layer_weights.h"
 
 #include "sglang/decoder_internal.h"
 

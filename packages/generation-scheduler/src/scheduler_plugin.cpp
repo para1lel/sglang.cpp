@@ -1,6 +1,6 @@
-#include "scheduler_config.h"
-#include "scheduler_metrics.h"
-#include "scheduler_service.h"
+#include "sglang/generation_scheduler/detail/scheduler_config.h"
+#include "sglang/generation_scheduler/detail/scheduler_metrics.h"
+#include "sglang/generation_scheduler/detail/scheduler_service.h"
 
 #include "sglang/sequence_cache_api.h"
 #include "sglang/service_control.h"

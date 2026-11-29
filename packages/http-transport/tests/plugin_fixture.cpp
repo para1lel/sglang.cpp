@@ -1,4 +1,4 @@
-#include "plugin_fixture.h"
+#include "sglang/http_transport/testing/plugin_fixture.h"
 
 #include <chrono>
 #include <cstdlib>

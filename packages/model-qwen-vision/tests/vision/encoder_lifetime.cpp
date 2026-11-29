@@ -1,5 +1,5 @@
-#include "fixture.h"
-#include "native_provider.h"
+#include "sglang/execution_cuda/testing/fixture.h"
+#include "sglang/model_qwen_decoder/testing/fixtures/native_provider.h"
 
 #include "sglang/checkpoint.h"
 #include "sglang/ops/sm100_attention.h"

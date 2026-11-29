@@ -1,5 +1,5 @@
-#include "launch.h"
-#include "../src/plugin/model_runtime.h"
+#include "sglang/model_qwen_decoder/detail/launch.h"
+#include "sglang/model_qwen_decoder/detail/plugin/model_runtime.h"
 
 #include "sglang/decoder.h"
 #include "sglang/runtime/backend/cuda_backend_policy.h"

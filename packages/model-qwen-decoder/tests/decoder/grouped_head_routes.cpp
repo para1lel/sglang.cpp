@@ -1,5 +1,5 @@
 #include "sglang/testing/model_execution_fixture.h"
-#include "fixture.h"
+#include "sglang/execution_cuda/testing/fixture.h"
 #include "sglang/ops/sm100_test_provider.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/decoder_sampling.h"

@@ -1,4 +1,4 @@
-#include "wire_types.h"
+#include "sglang/sequence_cache/detail/wire_types.h"
 
 #include <openssl/evp.h>
 

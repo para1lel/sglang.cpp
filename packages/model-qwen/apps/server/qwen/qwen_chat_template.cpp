@@ -1,8 +1,8 @@
-#include "../../../src/plugin/qwen_serving_profile.h"
+#include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 
-#include "../../../src/plugin/chat_template.h"
+#include "sglang/model_qwen/detail/plugin/chat_template.h"
 
-#include "qwen_tool_syntax.h"
+#include "sglang/model_qwen/detail/server/qwen/qwen_tool_syntax.h"
 
 #include "sglang/tokenizer/digest.h"
 #include "sglang/utf8.h"

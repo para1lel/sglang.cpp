@@ -1,4 +1,4 @@
-#include "cuda_fixture.h"
+#include "sglang/ops_sm100/testing/cuda_fixture.h"
 #include "sglang/mxfp8_gqa.h"
 
 #ifndef SGLANG_GQA_ORDERED_ONLY

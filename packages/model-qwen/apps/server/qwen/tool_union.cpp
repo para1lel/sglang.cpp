@@ -1,4 +1,4 @@
-#include "../../../src/plugin/tool_union.h"
+#include "sglang/model_qwen/detail/plugin/tool_union.h"
 
 #include <algorithm>
 #include <array>

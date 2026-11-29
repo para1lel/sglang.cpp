@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from importlib import import_module
@@ -235,8 +236,13 @@ def worktree_files(root: Path) -> dict[Path, tuple[int, bytes | None]]:
         if child.name == ".git":
             continue
         for path in (child, *child.rglob("*")):
-            contents = path.read_bytes() if path.is_file() else None
-            paths[path.relative_to(root)] = path.stat().st_mode, contents
+            mode = path.lstat().st_mode
+            contents = None
+            if stat.S_ISLNK(mode):
+                contents = os.fsencode(path.readlink())
+            elif stat.S_ISREG(mode):
+                contents = path.read_bytes()
+            paths[path.relative_to(root)] = mode, contents
     return paths
 
 
@@ -281,9 +287,9 @@ def test_header_rule_rejects_retained_internal_definition(alternate_index: GateR
     ("staged", "worktree"),
     [
         ({}, {"build/generated.hpp": "int generated() { return 7; }\n"}),
-        ({"src/new.cuh": "#pragma once\nint declared();\n"}, {}),
-        ({"tests/probe.ipp": "#pragma once\nint declared();\n"}, {}),
-        ({"tools/probe.tpp": "#pragma once\nint declared();\n"}, {}),
+        ({"include/new.cuh": "#pragma once\nint declared();\n"}, {}),
+        ({"tests/include/probe.ipp": "#pragma once\nint declared();\n"}, {}),
+        ({"tools/include/probe.tpp": "#pragma once\nint declared();\n"}, {}),
     ],
     ids=["generated-header", "cuda-header", "implementation-header", "template-header"],
 )
@@ -447,7 +453,7 @@ def test_cpp_macro_literals_and_line_splicing(tmp_path: Path, comment_parser: Mo
 def test_staged_headers_reject_function_definitions(
     comment_repository: GateRepository, extension: str, line: int, source: str
 ) -> None:
-    path = f"tests/fixtures/probe.{extension}"
+    path = f"tests/include/fixtures/probe.{extension}"
     assert_header_rejected(comment_repository.staged_hook({path: source}), path, line)
 
 
@@ -467,8 +473,8 @@ def test_header_rule_uses_staged_blob(comment_repository: GateRepository) -> Non
 
 
 def test_cuda_header_rule_uses_staged_qualifier_macro(comment_repository: GateRepository) -> None:
-    qualifiers = "src/probe/qualifiers.cuh"
-    probe = "src/probe/function.cuh"
+    qualifiers = "include/probe/qualifiers.cuh"
+    probe = "include/probe/function.cuh"
     declaration = '#include "qualifiers.cuh"\nQUAL int probe();\n'
     qualifier_source = "#ifdef __CUDACC__\n#define QUAL __device__\n#else\n#define QUAL\n#endif\n"
     assert_passed(

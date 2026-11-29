@@ -1,4 +1,4 @@
-#include "sampling_kernels.h"
+#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
 
 #include <cstring>
 #include <iterator>

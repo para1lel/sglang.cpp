@@ -34,6 +34,7 @@ native_build_flags "$source" "$build" 'execution parallel'
 native_provider_environment "$build"
 probe_sources=("$tests"/{serving_check,serving_probe,prefill_plan_check}.cpp)
 sha256sum "${native_libraries[@]}" "${native_inputs[@]}" "${probe_sources[@]}" \
+    "$model/include/sglang/model_qwen_decoder/testing/decoder/tp2/serving_probe.h" \
     "$model"/include/sglang/{decoder_mtp,decoder_batch}.h "$golden" \
     "$SGLANG_TEST_OPS_SM100_PLUGIN" "$SGLANG_TEST_SEQUENCE_CACHE_PLUGIN" \
     "$SGLANG_TEST_OPS_SM100_ATTENTION_PLUGIN" "$SGLANG_TEST_QWEN_SAMPLING_PLUGIN" \

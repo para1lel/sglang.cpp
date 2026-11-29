@@ -1,4 +1,4 @@
-#include "binding.h"
+#include "sglang/ops_sm100/detail/client/binding.h"
 
 #include "sglang/mxfp8_gqa.h"
 #include "sglang/text/gqa_decode_split.cuh"

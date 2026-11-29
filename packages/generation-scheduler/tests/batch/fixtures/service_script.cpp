@@ -1,4 +1,4 @@
-#include "service_script.h"
+#include "sglang/generation_scheduler/testing/batch/fixtures/service_script.h"
 
 #include "sglang/decoder_media.h"
 #include "sglang/runtime/server/single_device_batch_executor.h"

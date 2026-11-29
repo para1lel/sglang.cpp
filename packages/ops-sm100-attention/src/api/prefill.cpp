@@ -1,4 +1,4 @@
-#include "tables.h"
+#include "sglang/ops_sm100_attention/detail/api/tables.h"
 
 #include "sglang/text/prefill_attn_sm100.h"
 

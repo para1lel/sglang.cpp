@@ -1,7 +1,7 @@
 #include "sglang/testing/model_execution_fixture.h"
-#include "fixture.h"
+#include "sglang/execution_cuda/testing/fixture.h"
 #include "sglang/parallel/test_fixture.h"
-#include "serving_probe.h"
+#include "sglang/model_qwen_decoder/testing/decoder/tp2/serving_probe.h"
 
 #include "sglang/decoder_batch.h"
 

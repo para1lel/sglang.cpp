@@ -1,4 +1,4 @@
-#include "model_client_internal.h"
+#include "sglang/api_protocols/detail/model_client_internal.h"
 
 #include <cstddef>
 #include <exception>

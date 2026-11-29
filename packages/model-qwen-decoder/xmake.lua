@@ -40,7 +40,7 @@ target("sglang-model-qwen-decoder")
     add_deps("sglang-model-qwen-vision", "sglang-model-qwen-sampling", "sglang-execution-cuda",
              "sglang-parallel-runtime", "sglang-sequence-cache", "sglang-ops-sm100",
              {inherit = false})
-    add_includedirs("src/plugin", "apps", "../model-qwen-vision/include")
+    add_includedirs("../model-qwen-vision/include")
     add_files("src/plugin/*.cpp", "apps/launch.cpp", "apps/generate_model.cpp")
     add_headerfiles("include/(sglang/qwen_decoder_api.h)")
     add_headerfiles("../model-qwen/include/(sglang/model_api.h)",

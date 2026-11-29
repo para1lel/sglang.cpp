@@ -1,4 +1,4 @@
-#include "fixtures/service_script.h"
+#include "sglang/generation_scheduler/testing/batch/fixtures/service_script.h"
 
 #include "sglang/runtime/server/single_device_batch_executor.h"
 #include "sglang/server/indexed_admission.h"

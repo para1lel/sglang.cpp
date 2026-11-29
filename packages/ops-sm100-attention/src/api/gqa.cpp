@@ -1,4 +1,4 @@
-#include "tables.h"
+#include "sglang/ops_sm100_attention/detail/api/tables.h"
 
 #include "sglang/mxfp8_gqa.h"
 #include "sglang/text/gqa_decode_split.cuh"

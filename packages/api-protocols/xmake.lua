@@ -17,6 +17,7 @@ if has_config("chat-cpu-clock") then
         set_kind("shared")
         set_default(false)
         set_targetdir("$(builddir)/packages/api-protocols")
+        add_includedirs("include")
         add_files("tests/chat/clock.cpp")
     target_end()
 
@@ -28,7 +29,7 @@ if has_config("chat-cpu-clock") then
         set_targetdir("$(builddir)/packages/api-protocols")
         add_rules("sglang.plugin")
         add_deps("sglang_model_qwen_text", "sglang-chat-clock")
-        add_includedirs("../model-qwen/include", "../model-qwen/src/plugin",
+        add_includedirs("include", "../model-qwen/include",
                         "../model-qwen-decoder/include", "../parallel-runtime/include",
                         "../sequence-cache/include")
         if prefix then
@@ -43,7 +44,7 @@ if has_config("chat-cpu-clock") then
         set_default(false)
         set_targetdir("$(builddir)/bin")
         add_deps("sglang_model_qwen_text", "sglang_json")
-        add_includedirs("include", "../model-qwen/include", "../model-qwen/src/plugin",
+        add_includedirs("include", "../model-qwen/include",
                         "../generation-scheduler/include", "../model-qwen-decoder/include",
                         "../parallel-runtime/include")
         if prefix then

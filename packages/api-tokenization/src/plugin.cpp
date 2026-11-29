@@ -1,4 +1,4 @@
-#include "tokenization.h"
+#include "sglang/api_tokenization/detail/tokenization.h"
 
 #include <algorithm>
 #include <cstring>

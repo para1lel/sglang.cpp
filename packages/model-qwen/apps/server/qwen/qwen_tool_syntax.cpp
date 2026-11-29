@@ -1,4 +1,4 @@
-#include "qwen_tool_syntax.h"
+#include "sglang/model_qwen/detail/server/qwen/qwen_tool_syntax.h"
 
 #include <algorithm>
 #include <charconv>

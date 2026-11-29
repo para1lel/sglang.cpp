@@ -1,4 +1,4 @@
-#include "responses_request.h"
+#include "sglang/api_protocols/detail/responses_request.h"
 
 #include "sglang/server/model_client.h"
 #include "sglang/server/http.h"

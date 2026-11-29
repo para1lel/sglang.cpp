@@ -1,4 +1,4 @@
-#include "api/tables.h"
+#include "sglang/ops_sm100/detail/api/tables.h"
 
 #include "sglang/core/plugin_api.h"
 #include "sglang/ops/sm100_test_provider.h"

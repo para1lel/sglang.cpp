@@ -1,4 +1,4 @@
-#include "chat_output.h"
+#include "sglang/model_qwen/detail/plugin/chat_output.h"
 #include "sglang/tokenizer/tokenizer.h"
 #include "sglang/utf8.h"
 

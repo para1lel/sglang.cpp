@@ -1,4 +1,4 @@
-#include "fixtures/service_script.h"
+#include "sglang/generation_scheduler/testing/batch/fixtures/service_script.h"
 
 #include <array>
 #include <chrono>

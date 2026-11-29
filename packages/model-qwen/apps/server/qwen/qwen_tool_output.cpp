@@ -1,10 +1,10 @@
-#include "../../../src/plugin/qwen_parser.h"
-#include "../../../src/plugin/qwen_serving_profile.h"
+#include "sglang/model_qwen/detail/plugin/qwen_parser.h"
+#include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 
-#include "qwen_tool_syntax.h"
+#include "sglang/model_qwen/detail/server/qwen/qwen_tool_syntax.h"
 
-#include "../../../src/plugin/tool_literal.h"
-#include "../../../src/plugin/tool_union.h"
+#include "sglang/model_qwen/detail/plugin/tool_literal.h"
+#include "sglang/model_qwen/detail/plugin/tool_union.h"
 
 #include <algorithm>
 #include <array>

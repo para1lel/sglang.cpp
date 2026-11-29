@@ -48,7 +48,7 @@ GPU_UUID="$GPU_UUID" LMCACHE_SOCKET="$LMCACHE_SOCKET" \
     bash packages/sequence-cache/tests/prefix/run_lmcache_state.sh "${release_build:?set the Release build directory}" "$checkpoint" "$evidence"
 ```
 
-Require exit zero and `PASS` in `state.log`, `graph.log`, and `release.log`. The runner bounds each binary, including its STORE worker and receipt waits. `LMCACHE_TEST_TIMEOUT` defaults to `5m`. At the deadline GNU `timeout` sends SIGTERM, then SIGKILL if the process survives another five seconds. A timeout fails the run. [Device runner](run_lmcache_state.sh#L58)<!-- prefix: "CUDA_VISIBLE" -->
+Require exit zero and `PASS` in `state.log`, `graph.log`, and `release.log`. The runner bounds each binary, including its STORE worker and receipt waits. `LMCACHE_TEST_TIMEOUT` defaults to `5m`. At the deadline GNU `timeout` sends SIGTERM, then SIGKILL if the process survives another five seconds. A timeout fails the run. [Device runner](run_lmcache_state.sh#L57)<!-- prefix: "CUDA_VISIBLE" -->
 
 The state check compares payloads and scores and counts KV writes with imported GQA. It covers unequal GQA and GDN coverage, a hole in GQA, and K4 continuation. It checks prefill views across allocation growth and a failed STORE. Detached attention pages retain their source blocks after retirement without copying them. The fixture queues a prefill copy before cancelling and replacing its source request. It also injects allocation, copy, and event failures. [Prefill view](lmcache_state.cpp#L508)<!-- prefix: "void check_d" --> · [Detached pages](lmcache_state.cpp#L533)<!-- prefix: "void check_p" --> · [Delayed copy](lmcache_state.cpp#L590)<!-- prefix: "void check_d" --> · [Copy failure](lmcache_state.cpp#L643)<!-- prefix: "void check_c" -->
 

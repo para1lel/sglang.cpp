@@ -1,4 +1,4 @@
-#include "scheduler_output.h"
+#include "sglang/generation_scheduler/detail/scheduler_output.h"
 
 #include <limits>
 #include <span>

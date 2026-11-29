@@ -1,4 +1,4 @@
-#include "tokenization.h"
+#include "sglang/api_tokenization/detail/tokenization.h"
 
 #include "sglang/json.h"
 #include "sglang/server/anthropic_count.h"

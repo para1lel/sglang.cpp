@@ -1,5 +1,5 @@
-#include "cuda_fixture.h"
-#include "mxfp8_gqa_checks.h"
+#include "sglang/ops_sm100/testing/cuda_fixture.h"
+#include "sglang/ops_sm100_attention/testing/mxfp8_gqa_checks.h"
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/mxfp8_gqa.h"
 

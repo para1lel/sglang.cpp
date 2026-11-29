@@ -1,7 +1,7 @@
-#include "fixture.h"
-#include "../../../model-qwen/src/plugin/model_state.h"
-#include "tokenization.h"
-#include "transport.h"
+#include "sglang/http_transport/testing/reader_queue/fixture.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
+#include "sglang/api_tokenization/detail/tokenization.h"
+#include "sglang/http_transport/testing/reader_queue/transport.h"
 
 #include "sglang/server/batch_client.h"
 #include "sglang/server/completions.h"

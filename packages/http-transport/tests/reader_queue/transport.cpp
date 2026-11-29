@@ -1,6 +1,6 @@
-#include "transport.h"
+#include "sglang/http_transport/testing/reader_queue/transport.h"
 
-#include "fixture.h"
+#include "sglang/http_transport/testing/reader_queue/fixture.h"
 #include "sglang/core/plugin_manifest.h"
 #include "sglang/server/batch_client.h"
 #include "sglang/server/http.h"

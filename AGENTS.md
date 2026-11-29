@@ -64,6 +64,9 @@ and here-documents are not comments. Remove comments only from code files you ac
 do not clean up untouched legacy files. Perform semantic and English review separately.
 Keep raw results in `artifacts/`.
 
+Put every native project header under its owner's `include/` directory.
+[Header layout and pre-commit rules](docs/development.md#native-header-placement)
+
 The declaration-only function rule applies to every tracked project header, including
 private headers and `.ipp` and `.tpp` files. Put function bodies, lambdas, and `= default`
 definitions in compiled `.cpp` or `.cu` files. The sole exception is a deleted function

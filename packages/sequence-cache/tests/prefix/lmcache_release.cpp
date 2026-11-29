@@ -1,4 +1,4 @@
-#include "fixture.h"
+#include "sglang/execution_cuda/testing/fixture.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/decoder_internal.h"
 #include "sglang/runtime/backend/cuda_resources.h"

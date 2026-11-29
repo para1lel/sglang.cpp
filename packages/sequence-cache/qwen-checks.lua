@@ -28,13 +28,13 @@ for _, check in ipairs(checks) do
         set_kind("binary")
         set_targetdir("$(builddir)/bin")
         add_deps("sglang_model_qwen_execution_fixture")
-        add_includedirs("tests/include", "../execution-cuda/tests", "../service-control/include",
+        add_includedirs("include", "../service-control/include",
                         "../telemetry/include", "../model-qwen-decoder/include",
                         "../model-qwen-sampling/include", "../parallel-runtime/include")
         add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"))
         add_files(check.source, "tests/prefix/prefix_fixture.cpp")
         if check.scheduler_sources then
-            add_includedirs("../generation-scheduler/include", "../generation-scheduler/src")
+            add_includedirs("../generation-scheduler/include")
             add_files(check.scheduler_sources)
             add_cxxflags("-ffunction-sections", "-fdata-sections")
             add_ldflags("-Wl,--gc-sections", {force = true})

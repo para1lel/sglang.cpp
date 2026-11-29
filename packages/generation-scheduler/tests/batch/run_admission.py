@@ -653,7 +653,12 @@ def build_fault_probe(args: argparse.Namespace) -> tuple[Path, list[str]]:
         )
         for name in (FAULT_MODEL, FAULT_EXECUTION)
     )
-    wrapper_dir = source / "packages/model-qwen-decoder/tests/faults"
+    decoder = source / "packages/model-qwen-decoder"
+    wrapper_dir = decoder / "tests/faults"
+    decoder_include = decoder / "include"
+    state_header = (
+        decoder_include / "sglang/model_qwen_decoder/testing/faults/kv_admission_fault_state.h"
+    )
     allocations, sync, state = (
         wrapper_dir / f"kv_admission_{suffix}.cpp"
         for suffix in ("fault", "sync_fault", "fault_state")
@@ -662,24 +667,21 @@ def build_fault_probe(args: argparse.Namespace) -> tuple[Path, list[str]]:
         out / f"{path.stem}.o" for path in (allocations, sync, state)
     )
     model_includes = [
-        source / path
-        for path in (
-            "packages/model-qwen/include",
-            "packages/model-qwen-decoder/include",
-            "packages/execution-cuda/include",
-            "packages/sequence-cache/include",
-            "packages/ops-sm100/include",
-            "packages/parallel-runtime/include",
-            "packages/generation-scheduler/include",
-            "core/include",
-        )
+        source / "packages/model-qwen/include",
+        decoder_include,
+        source / "packages/execution-cuda/include",
+        source / "packages/sequence-cache/include",
+        source / "packages/ops-sm100/include",
+        source / "packages/parallel-runtime/include",
+        source / "packages/generation-scheduler/include",
+        source / "core/include",
     ]
     compiler = model.link["compiler"]
     helper = out / FAULT_STATE_LIBRARY
     steps = [
         compile_fault_object(compiler, allocations, allocation_obj, model_includes),
-        compile_fault_object(compiler, sync, sync_obj, ()),
-        compile_fault_object(compiler, state, state_obj, ()),
+        compile_fault_object(compiler, sync, sync_obj, (decoder_include,)),
+        compile_fault_object(compiler, state, state_obj, (decoder_include,)),
         [compiler, "-shared", f"-Wl,-soname,{helper.name}", str(state_obj), "-o", str(helper)],
     ]
     model_base, model_steps = relink_plugin(
@@ -690,7 +692,7 @@ def build_fault_probe(args: argparse.Namespace) -> tuple[Path, list[str]]:
     native.write_json(out / "link.json", steps)
     for step in steps:
         run_executable(step, cwd=source, check=True)
-    inputs = [allocations, sync, state, state.with_suffix(".h"), helper]
+    inputs = [allocations, sync, state, state_header, helper]
     for plugin, baseline in ((model, model_base), (execution, execution_base)):
         inputs.extend([plugin.original, baseline, plugin.wrapped, source / plugin.link["record"]])
         inputs.extend(source / name for name in plugin.link["files"])

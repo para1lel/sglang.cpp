@@ -1,4 +1,4 @@
-#include "model_state.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
 #include "sglang/json.h"
 #include "sglang/server/score.h"
 #include "sglang/text/label_logprobs.h"

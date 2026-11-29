@@ -1,4 +1,4 @@
-#include "scheduler_metrics.h"
+#include "sglang/generation_scheduler/detail/scheduler_metrics.h"
 
 #include <algorithm>
 #include <span>

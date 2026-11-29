@@ -1,6 +1,6 @@
-#include "model_runtime.h"
+#include "sglang/model_qwen_decoder/detail/plugin/model_runtime.h"
 
-#include "../../apps/launch.h"
+#include "sglang/model_qwen_decoder/detail/launch.h"
 #include "sglang/decoder_sampling.h"
 #include "sglang/ops/sm100.h"
 #include "sglang/ops/sm100_client.h"

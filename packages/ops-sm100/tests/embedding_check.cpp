@@ -1,4 +1,4 @@
-#include "cuda_fixture.h"
+#include "sglang/ops_sm100/testing/cuda_fixture.h"
 
 #include "sglang/core/plugin_runtime.h"
 #include "sglang/ops/sm100.h"

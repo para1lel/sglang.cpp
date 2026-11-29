@@ -1,4 +1,4 @@
-#include "prefix_cuda.h"
+#include "sglang/sequence_cache/detail/client/prefix_cuda.h"
 
 #include "sglang/runtime/backend/cuda_resources.h"
 

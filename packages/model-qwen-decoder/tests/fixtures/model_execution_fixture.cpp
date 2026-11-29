@@ -1,6 +1,6 @@
 #include "sglang/testing/model_execution_fixture.h"
 
-#include "native_provider.h"
+#include "sglang/model_qwen_decoder/testing/fixtures/native_provider.h"
 #include "sglang/decoder_sampling.h"
 #include "sglang/ops/sm100.h"
 #include "sglang/ops/sm100_attention.h"

@@ -1,6 +1,6 @@
-#include "provider_pool.h"
+#include "sglang/sequence_cache/detail/provider_pool.h"
 
-#include "provider_methods.h"
+#include "sglang/sequence_cache/detail/provider_methods.h"
 
 #include <algorithm>
 #include <limits>

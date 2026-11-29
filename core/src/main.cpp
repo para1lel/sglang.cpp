@@ -1,4 +1,4 @@
-#include "plugin_registry.h"
+#include "sglang/core/detail/plugin_registry.h"
 #include "sglang/core/plugin_manifest.h"
 
 #include <array>

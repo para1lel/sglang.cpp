@@ -1,5 +1,5 @@
 #include "sglang/testing/model_execution_fixture.h"
-#include "fixture.h"
+#include "sglang/execution_cuda/testing/fixture.h"
 #include "sglang/decoder.h"
 
 #include <cuda_runtime_api.h>

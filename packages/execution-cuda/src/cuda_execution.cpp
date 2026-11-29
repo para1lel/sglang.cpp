@@ -1,5 +1,5 @@
-#include "arena.h"
-#include "row_copy.h"
+#include "sglang/execution_cuda/detail/arena.h"
+#include "sglang/execution_cuda/detail/row_copy.h"
 
 #include <cuda_runtime_api.h>
 

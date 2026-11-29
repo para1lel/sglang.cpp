@@ -1,4 +1,4 @@
-#include "sampling_kernels.h"
+#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
 
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_reduce.cuh>

@@ -1,5 +1,5 @@
 #include "sglang/testing/cuda_execution_fixture.h"
-#include "cuda_fixture.h"
+#include "sglang/ops_sm100/testing/cuda_fixture.h"
 #include "sglang/runtime/execution/verification_row_copy.h"
 #include "sglang/runtime/model/qwen_text_model.h"
 

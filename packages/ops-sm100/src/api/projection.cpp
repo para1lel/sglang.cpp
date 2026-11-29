@@ -1,4 +1,4 @@
-#include "tables.h"
+#include "sglang/ops_sm100/detail/api/tables.h"
 
 #include "sglang/text/target_fp8.h"
 #include "sglang/text/bf16_head_projection.h"

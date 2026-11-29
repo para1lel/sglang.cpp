@@ -215,7 +215,7 @@ target("sglang_ops_sm100_test_fixture")
     set_kind("static")
     set_default(false)
     set_targetdir("$(builddir)/lib")
-    add_includedirs("tests", path.join(toolkit, "include"), {public = true})
+    add_includedirs("include", path.join(toolkit, "include"), {public = true})
     add_files("tests/cuda_fixture.cpp")
 target_end()
 

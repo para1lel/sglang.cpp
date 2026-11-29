@@ -1,4 +1,4 @@
-#include "fixture.h"
+#include "sglang/service_control/testing/fixture.h"
 #include "sglang/core/plugin_runtime.h"
 #include "sglang/telemetry.h"
 

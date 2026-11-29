@@ -1,4 +1,4 @@
-#include "model_runtime.h"
+#include "sglang/model_qwen/detail/plugin/model_runtime.h"
 
 #include <chrono>
 #include <cstring>

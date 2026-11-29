@@ -273,7 +273,13 @@ def project_include_dirs(repository: Path, owner: Path) -> tuple[Path, ...]:
         return (core, legacy) if legacy.is_dir() else (core,)
     if len(parts) >= PACKAGE_FILE_DEPTH and parts[0] == "packages":
         package = repository / "packages" / parts[1]
-        dependencies = declared_package_includes(package / "xmake.lua", testing=parts[2] == "tests")
+        testing = parts[2] == "tests" or parts[2:6] == (
+            "include",
+            "sglang",
+            package.name.replace("-", "_"),
+            "testing",
+        )
+        dependencies = declared_package_includes(package / "xmake.lua", testing=testing)
         includes = (package / "include", core, *dependencies)
         return (*includes, legacy) if legacy.is_dir() else includes
     return (legacy,)

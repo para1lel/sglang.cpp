@@ -1,5 +1,5 @@
-#include "model_media.h"
-#include "model_state.h"
+#include "sglang/model_qwen/detail/plugin/model_media.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
 
 #include "sglang/media_preprocess.h"
 

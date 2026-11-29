@@ -1,4 +1,4 @@
-#include "scheduler_config.h"
+#include "sglang/generation_scheduler/detail/scheduler_config.h"
 
 #include "sglang/decoder_batch.h"
 

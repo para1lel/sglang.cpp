@@ -1,6 +1,6 @@
-#include "model_runtime.h"
+#include "sglang/model_qwen_decoder/detail/plugin/model_runtime.h"
 
-#include "decoded_media.h"
+#include "sglang/model_qwen_decoder/detail/plugin/decoded_media.h"
 #include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/tokenizer/digest.h"
 

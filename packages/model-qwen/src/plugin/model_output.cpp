@@ -1,6 +1,6 @@
-#include "model_state.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
 
-#include "qwen_parser.h"
+#include "sglang/model_qwen/detail/plugin/qwen_parser.h"
 
 SglangModelParserV1::SglangModelParserV1(sglang::model_qwen::ChatOutputOptions settings)
     : options(std::move(settings)), parser(options) {

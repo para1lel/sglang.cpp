@@ -1,6 +1,6 @@
 #include "sglang/testing/cuda_execution_fixture.h"
 
-#include "native_provider.h"
+#include "sglang/model_qwen_decoder/testing/fixtures/native_provider.h"
 #include "sglang/runtime/backend/cuda_resources.h"
 
 #include <dlfcn.h>

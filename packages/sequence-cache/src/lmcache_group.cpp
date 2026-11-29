@@ -1,5 +1,5 @@
-#include "lmcache_group.h"
-#include "wire_types.h"
+#include "sglang/sequence_cache/detail/lmcache_group.h"
+#include "sglang/sequence_cache/detail/wire_types.h"
 
 #include <algorithm>
 #include <chrono>

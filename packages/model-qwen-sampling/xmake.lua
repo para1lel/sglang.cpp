@@ -43,12 +43,11 @@ for _, check in ipairs(checks) do
             add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"))
             add_files(check.source)
             if check.name == "generated-logprobs-check" then
-                add_includedirs("../sequence-cache/tests/include", "../sequence-cache/include")
+                add_includedirs("../sequence-cache/include")
                 add_files("../sequence-cache/tests/prefix/prefix_fixture.cpp")
             end
             if check.cuda_fixture then
                 add_deps("sglang_ops_sm100_test_fixture")
-                add_includedirs("../ops-sm100/tests")
             end
             if check.wrap then
                 add_ldflags(check.wrap, {force = true})

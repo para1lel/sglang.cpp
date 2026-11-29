@@ -26,4 +26,4 @@ The scheduler fixtures cover slot order with active peers, capacity retry and sl
 
 `xmake run generation-scheduler-check` verifies stable rotation and an absent slot. The public scheduler header also compiles as C11 with the core and scheduler include directories. [Admission order test](../tests/admission_order.cpp#L34)<!-- prefix: "int main() {" -->
 
-`xmake run generation-scheduler-split-model-check` verifies that composition rejects separate model and batch instances during scheduler activation. [Split-model fixture target](../xmake.lua#L82-L99)<!-- prefix: "target(\"gene" -->
+`xmake run generation-scheduler-split-model-check` verifies that composition rejects separate model and batch instances during scheduler activation. [Split-model fixture target](../xmake.lua#L83-L100)<!-- prefix: "target(\"gene" -->

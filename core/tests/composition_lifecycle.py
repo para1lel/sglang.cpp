@@ -42,6 +42,8 @@ def compile_library(
         "-pthread",
         "-I",
         str(include_dir),
+        "-I",
+        str(HERE.parent / "include"),
         f'-DPACKAGE_VERSION="{version}"',
         *definitions,
     ]

@@ -1,6 +1,6 @@
-#include "model_executor.h"
+#include "sglang/generation_scheduler/detail/model_executor.h"
 
-#include "batch_abi.h"
+#include "sglang/generation_scheduler/detail/batch_abi.h"
 #include "sglang/runtime/cache/lmcache_group.h"
 #include "sglang/runtime/cache/prefix_payload.h"
 #include "sglang/sequence_cache_api.h"

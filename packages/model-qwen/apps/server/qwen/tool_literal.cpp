@@ -1,4 +1,4 @@
-#include "../../../src/plugin/tool_literal.h"
+#include "sglang/model_qwen/detail/plugin/tool_literal.h"
 
 #include "sglang/utf8.h"
 

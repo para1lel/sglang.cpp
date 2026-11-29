@@ -32,7 +32,7 @@ sources=(
     "$root/packages/ops-sm100/src/text/text_dimensions.cpp"
 )
 "${CC:-cc}" -std=c23 -O2 -Wall -Wextra -Wpedantic -Werror -ffunction-sections \
-    -fdata-sections -c "$model/src/checkpoint_file.c" -o "$out/checkpoint_file.o"
+    -fdata-sections -I"$model/include" -c "$model/src/checkpoint_file.c" -o "$out/checkpoint_file.o"
 "${CXX:?Missing Pixi C++ compiler}" -std=c++23 -O2 -ffunction-sections -fdata-sections \
     -Iinclude -I"$model/include" -I"$root/core/include" -I"$cuda/include" \
     -I"$root/packages/ops-sm100/include" -I"$root/packages/sequence-cache/include" \
@@ -41,7 +41,9 @@ sources=(
     "$out/checkpoint_file.o" -Wl,--gc-sections -L"$kit/lib" -Wl,-rpath,"$kit/lib" -lcudart \
     -pthread -ldl -o "$out/weight-readback-check"
 sha256sum "${sources[@]}" include/sglang/runtime/model/qwen_{weight_shard,weight_upload,layers}.h \
-    "$model/src/checkpoint_file.c" tests/fixtures/native_provider.h "$out/checkpoint_file.o" \
+    "$model/src/checkpoint_file.c" "$model/include/sglang/model_qwen/detail/checkpoint_file.h" \
+    include/sglang/model_qwen_decoder/detail/runtime/model/qwen_layer_weights.h \
+    include/sglang/model_qwen_decoder/testing/fixtures/native_provider.h "$out/checkpoint_file.o" \
     "$SGLANG_TEST_EXECUTION_CUDA_PLUGIN" \
     "$out/weight-readback-check" "$checkpoint"/{config.json,model.safetensors.index.json}
 exec 8<"/tmp/gpu-coord/$gpu.lock"

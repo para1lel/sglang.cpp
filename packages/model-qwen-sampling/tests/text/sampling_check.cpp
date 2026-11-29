@@ -1,4 +1,4 @@
-#include "cuda_fixture.h"
+#include "sglang/ops_sm100/testing/cuda_fixture.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/decoder_sampling.h"
 #include "sglang/testing/model_execution_fixture.h"

@@ -1,4 +1,4 @@
-#include "serving_probe.h"
+#include "sglang/model_qwen_decoder/testing/decoder/tp2/serving_probe.h"
 
 #include "sglang/checkpoint.h"
 #include "sglang/decoder_internal.h"

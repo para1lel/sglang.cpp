@@ -1,6 +1,6 @@
 #include "sglang/server/batch_client.h"
 
-#include "batch_abi.h"
+#include "sglang/generation_scheduler/detail/batch_abi.h"
 
 #include <limits>
 #include <span>

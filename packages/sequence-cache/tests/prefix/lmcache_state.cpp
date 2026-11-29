@@ -1,4 +1,4 @@
-#include "fixture.h"
+#include "sglang/execution_cuda/testing/fixture.h"
 #include "sglang/decoder_internal.h"
 #include "sglang/decoder_mtp.h"
 #include "sglang/decoder_prefill.h"
@@ -10,7 +10,7 @@
 #include "sglang/runtime/server/batch_cache.h"
 #include "sglang/text/decoder_logprobs.h"
 #include "sglang/testing/model_execution_fixture.h"
-#include "sglang/testing/prefix_fixture.h"
+#include "sglang/sequence_cache/testing/prefix_fixture.h"
 #include "sglang/tokenizer/digest.h"
 
 #include <algorithm>

@@ -108,6 +108,8 @@ Native TP1 engine counters matched finalized warmup and profiling SSE exactly. N
 
 Native used 8/16 running-request slots, a 32,768-token batch limit, 262,144 context, and four-token MTP with model sampling defaults. Target GQA used `grouped-split`. At `--gpu-memory-utilization 0.88`, the automatic HBM prefix pools reported 16,384 GQA pages and 49 GDN checkpoint slots at TP1. TP2 reported 32,768 pages and 107 slots. The native GQA and draft caches used MXFP8. LMCache 0.5.8 reported `0.5.8+native-v5` over SLC3. [Native prefix cache](prefix-cache.md#checkpoint-compatibility-and-resume)
 
+The sampled resident target GQA high-water was 16,384 of 16,384 pages at TP1 and 32,672 of 32,768 pages at TP2. The gauge counts resident prefix pages. Active requests and transfers can also hold page leases. See each native arm's `client/server_metrics_export.json` in the [run receipts](#run-receipts). [Resident page accounting](../src/runtime/cache/prefix_residency.cpp#L802)<!-- prefix: "void PrefixR" -->
+
 The archived replay payloads omitted temperature, top-k, and top-p. Native used checkpoint defaults (`temperature=1.0`, `top_k=20`, `top_p=0.95`). Both vLLM arms used `--generation-config vllm`, which selected vLLM defaults (`temperature=1.0`, `top_k=0`, `top_p=1.0`). The measurements compare those effective policies. [Run receipts](#run-receipts) · [vLLM default resolution](https://github.com/vllm-project/vllm/blob/81a8cb063e6247fe254d7caf7e98a6691d71022a/vllm/config/model.py#L1978)
 
 At TP1, each engine used one GPU for the target and MTP draft. At TP2, native split the target across both ranks and ran the MTP draft on rank 0. The pinned vLLM TP2 configuration recorded tensor parallel size 2 for both the target and draft.
@@ -130,6 +132,24 @@ For each native width, `measurement-counter-deltas.json` records the measured-wi
 | `vllm-tp1/` | `5633e6b6cce333d3311e1ea4874a15115aa0f8626b1985255428f45d853ff5cb` | `86be678c2a3c44f9d6278f143bd5897bba09298d46c382e173ee79043e37ecaa` |
 | `native-tp2/` | `22c4624f6eb1a8864508f66d9df1aad84e1571bda46a0278a7731c819857eaf2` | `c97d42587cccd55d8a3fac5a3a0ab4d437bb36d2a3dce0615295c0dde1ccbf9f` |
 | `vllm-tp2/` | `c79f6d33492c2f1408559f817b5f1020a98c9f5131f78a582082df49fce38e2b` | `a37ddc962e4d830e236f29e397aa5621c47a8c51706eb803094e2397a8431424` |
+
+## Prefix pool sizing diagnostics
+
+Automatic sizing gave 93 GDN slots at TP1 and 293 at TP2 for the later B200 replay settings. The formal runs used 49 and 107 slots, respectively. [Allocator rules](prefix-cache.md#runtime-path)
+
+The 420-second TP1 comparison held peak GPU memory at 162,162 MiB on one B200 and pinned both pool splits. The candidate moved from 16,384 to 15,387 target pages and from 93 to 121 GDN slots. Both arms kept 16,384 draft pages and filled their GDN slots. Peak leased target pages fell from 15,151 to 14,910, leaving 477 candidate pages through drain. Formal TP1 resident occupancy alone reached 16,384 pages.
+
+The TP1 score moved from 243.14 to 246.20 output tokens/s/chip, 22.12 to 21.67 P90 interactivity, and 90.71% to 92.21% cache hit rate. In the final 120 seconds, 105 matched turns had the same payload after removing the random cache-bust marker and the same output. Prompt lengths differed by one to three tokens. Uncached prompt tokens fell from 651,719 to 564,295. Median time to first token rose from 847 to 1,156 ms and median end-to-end latency fell from 4,804 to 4,447 ms. LMCache evicted records in both arms and GDN checkpoint-equivalent reloads fell from 13 to 12.
+
+The TP1 receipts are `ax/tp1-pool-study/comparison.json`, SHA-256 `009e9b11d4d827b42aa990cedb613e3976032404fbc4cfee63808071f276ca05`, and `ax/tp1-pool-study/payload-join.json`, SHA-256 `e6a46c601a73bb15f07cc1d16c2c7c8dddc50d2f204e12a5137706d1b059fb37`, in the [PR5 recovery root](pr5-recovery.md#recover-archived-evidence).
+
+The 210-second TP2 comparison used two B200s, 16 lanes, MTP4, a 32,768-token batch limit, and `0.88` GPU memory utilization. Both arms used stock LMCache 0.5.8 LRU with a 128 GiB host arena. The candidate cut target pages from 32,768 to 31,744 and increased GDN slots from 293 to 321. Both kept 32,768 draft pages. During profiling and drain, both filled GDN and sampled resident target occupancy peaked at 31,464 and 30,513 pages, respectively.
+
+The 22 finalized turns with byte-identical inputs reused 1,996,628 of 2,163,097 prompt tokens in each arm. Sampled output content differed. Both fixed long returns lost their exact GDN endpoints in HBM and LMCache on both ranks. They still reused independent GQA and draft rows and reported zero coherent cached tokens.
+
+The TP2 comparison is recorded in `qualification/gdn-sizing-tp2/sizing-disposition.txt` in the [PR5 recovery root](pr5-recovery.md#recover-archived-evidence), SHA-256 `d07dadd476c17a7d9ff8f8d1502bf641c2fc56b57d7e1108a2b08ff2ac16852e`.
+
+Keep the automatic split for this workload. Compare coherent reuse on identical inputs, check leased target pages through drain, and check exact GDN retention on every rank before trading pages for slots. Short sizing diagnostics leave the formal AgentX results unchanged.
 
 [methodology]: https://inferencex.semianalysis.com/agentx/methodology
 [leaderboard]: https://inferencex.semianalysis.com/zh/infx/inference/deepseek-v41-flash

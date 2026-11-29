@@ -948,4 +948,11 @@ void Decoder::Model::compute_logits(Workspace& work, cudaStream_t stream, bool d
           "Select greedy token");
 }
 
+std::optional<int> Decoder::cuda_device_for_rank(int rank) const {
+    if (rank == 0)
+        return model_->device;
+    if (rank == 1 && tp_)
+        return tp_->peer_device;
+    return std::nullopt;
+}
 }

@@ -280,12 +280,14 @@ std::string server_info_json(const Arguments& arguments, double startup_seconds,
     body += R"(,"resident_prefix_cache":)";
     body += arguments.lmcache_enabled ? "true" : "false";
     body += R"(,"device_memory_pools":[)";
-    for (int rank = 0; rank < arguments.tensor_parallel; ++rank) {
-        const int device = arguments.device + rank;
-        const auto arena = sglang::decoder::DeviceArena::current(device);
+    for (int rank = 0;; ++rank) {
+        const auto device = decoder.cuda_device_for_rank(rank);
+        if (!device)
+            break;
+        const auto arena = sglang::decoder::DeviceArena::current(*device);
         if (rank != 0)
             body += ',';
-        body += R"({"device":)" + std::to_string(device);
+        body += R"({"device":)" + std::to_string(*device);
         body += R"(,"capacity_bytes":)" + std::to_string(arena->capacity());
         body += R"(,"budget_bytes":)" + std::to_string(arena->budget_bytes());
         body += R"(,"cache_bytes":)" + std::to_string(arena->cache_capacity());

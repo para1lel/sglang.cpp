@@ -88,6 +88,9 @@ fi
 if [[ $(<"$source/include/sglang/decoder.h") == *backend_policy* ]]; then
     media_api+=(-DSGLANG_TEST_BACKEND_POLICY)
 fi
+if [[ $(<"$source/include/sglang/decoder.h") == *cuda_device_for_rank* ]]; then
+    media_api+=(-DSGLANG_TEST_CUDA_DEVICE_FOR_RANK)
+fi
 vision_header="$source/include/sglang/server/vision_completion.h"
 if [[ -f "$vision_header" && $(<"$vision_header") == *'generate(const Decoder&'* ]]; then
     media_api+=(-DSGLANG_TEST_SERIAL_MEDIA)

@@ -7,7 +7,7 @@ target model. It supports greedy decoding and sampling.
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Generator and server | Set the proposal limit and pass request options to the decoder. | [Generator options](../apps/sglang-generate.cpp#L37)<!-- prefix: "void usage(s" --> · [Server dispatch](../apps/sglang-server.cpp#L442)<!-- prefix: "BatchService" --> |
+| Generator and server | Set the proposal limit and pass request options to the decoder. | [Generator options](../apps/sglang-generate.cpp#L37)<!-- prefix: "void usage(s" --> · [Server dispatch](../apps/sglang-server.cpp#L444)<!-- prefix: "BatchService" --> |
 | MTP round | Draft proposals and commit target outputs in order. | [Proposals](../src/decoder_verify.cpp#L161)<!-- prefix: "bool MtpRoun" --> · [Commit](../src/decoder_verify.cpp#L291)<!-- prefix: "bool MtpRoun" --> |
 | Target verifier | Process causal rows by layer and commit each request's consumed prefix. | [Forward](../src/decoder_verify.cpp#L926)<!-- prefix: "bool Decoder" --> · [State commit](../src/runtime/execution/decoder_verify_workspace.cpp#L354)<!-- prefix: "void TargetV" --> |
 
@@ -87,7 +87,7 @@ Draft prefix advances after successful append submission. On a later preparation
 
 For recoverable TP1 verifier setup failures, eager fallback requires ended capture, a drained stream, and successful handle cleanup. This disables only the verifier executable. A binding upload failure follows speculative step recovery without replaying the failed round. A verification launch error or unconfirmed capture cleanup disables the batch without reevaluating the target. Resources stay live until safe cleanup. [Graph recovery](../src/runtime/backend/cuda_resources.cpp#L572)<!-- prefix: "const auto f" --> · [Launch](../src/runtime/backend/cuda_resources.cpp#L653)<!-- prefix: "const auto l" -->
 
-If a constrained draft row has no valid winner, drafting stops and the target can still select an output. For an invalid winner on a consumed constrained row, direct generation throws `DecoderConstraintError`. The batch reports `constraint_failed` and retires the lane. For an invalid unconstrained sample, direct generation throws `DecoderSamplingError`. The batch reports `sampling_failed`. HTTP drops the failed lane's unpublished step tokens. Rows discarded after a mismatch or stop have no effect. [Batch consumption](../include/sglang/runtime/model/decoder_batch_lane.h#L57)<!-- prefix: "void finish_" --> · [HTTP failure](../apps/server/batch_service.cpp#L264)<!-- prefix: "if (step.sam" -->
+If a constrained draft row has no valid winner, drafting stops and the target can still select an output. For an invalid winner on a consumed constrained row, direct generation throws `DecoderConstraintError`. The batch reports `constraint_failed` and retires the lane. For an invalid unconstrained sample, direct generation throws `DecoderSamplingError`. The batch reports `sampling_failed`. HTTP drops the failed lane's unpublished step tokens. Rows discarded after a mismatch or stop have no effect. [Batch consumption](../include/sglang/runtime/model/decoder_batch_lane.h#L58)<!-- prefix: "void finish_" --> · [HTTP failure](../apps/server/batch_service.cpp#L264)<!-- prefix: "if (step.sam" -->
 
 ## Verification
 

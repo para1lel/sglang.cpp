@@ -199,6 +199,7 @@ public:
                                       const DecoderCallbacks& callbacks = DecoderCallbacks{}) const;
     std::size_t model_device_allocation_bytes() const;
     std::string_view accelerator_name() const;
+    std::optional<int> cuda_device_for_rank(int rank) const;
     const decoder::CudaBackendPolicy& backend_policy() const;
     bool uses_b200_operators() const;
     bool has_int8_draft_head() const;

@@ -298,6 +298,12 @@ std::string_view Decoder::accelerator_name() const {
     return {};
 }
 
+#ifdef SGLANG_TEST_CUDA_DEVICE_FOR_RANK
+std::optional<int> Decoder::cuda_device_for_rank(int) const {
+    return std::nullopt;
+}
+#endif
+
 #ifdef SGLANG_TEST_BACKEND_POLICY
 const decoder::CudaBackendPolicy& Decoder::backend_policy() const {
     static const decoder::CudaBackendPolicy backend{};

@@ -2,6 +2,7 @@
 
 #include "sglang/runtime/model/decoder_batch_checkpoint.h"
 #include "sglang/decoder_media_internal.h"
+#include "sglang/decoder_mtp.h"
 #include "sglang/decoder_sampling.h"
 #include "sglang/decoder_verify.h"
 

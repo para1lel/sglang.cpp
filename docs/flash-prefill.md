@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-The decoder selects tiles and appends uncovered KV. The native dispatcher chooses Flash, ordered or protected attention. [Policy](../src/decoder_prefill.cpp#L663)<!-- prefix: "void Decoder" --> · [Attention call](../src/runtime/execution/decoder_prefill_tiles.cpp#L350)<!-- prefix: "void Chunk::" --> · [Dispatch](../src/text/gqa/ordered_prefill.cu#L382)<!-- prefix: "cudaError_t " --> · [Paired attention](../src/text/mxfp8_gqa_prefill_tmem.cu#L448)<!-- prefix: "__global__ v" --> · [Single-CTA attention](../src/text/mxfp8_gqa_prefill_tmem.cu#L325)<!-- prefix: "__global__ v" --> · [Serial prefill](text-serving.md#serial-prefill) · [Batch planner](batch-graphs.md#runtime-path)
+The decoder selects tiles and appends uncovered KV. The native dispatcher chooses Flash, ordered or protected attention. [Policy](../src/decoder_prefill.cpp#L642)<!-- prefix: "void Decoder" --> · [Attention call](../src/runtime/execution/decoder_prefill_tiles.cpp#L350)<!-- prefix: "void Chunk::" --> · [Dispatch](../src/text/gqa/ordered_prefill.cu#L382)<!-- prefix: "cudaError_t " --> · [Paired attention](../src/text/mxfp8_gqa_prefill_tmem.cu#L448)<!-- prefix: "__global__ v" --> · [Single-CTA attention](../src/text/mxfp8_gqa_prefill_tmem.cu#L325)<!-- prefix: "__global__ v" --> · [Serial prefill](text-serving.md#serial-prefill) · [Batch planner](batch-graphs.md#runtime-path)
 
 ## Runtime path
 
@@ -59,7 +59,7 @@ The production prefill scheduler runs eagerly. Isolated fixed-address GQA probes
 
 | Route | Eligibility or dynamic shared bytes, plus static allocation |
 | --- | --- |
-| Regular Flash | 144–1,024 rows, 16-byte-aligned payloads and up to 262,144 visible tokens. Visibility is start plus rows. Model and public multirow calls share dispatch. A model one-row tile uses ordinary forward. [Eligibility](../src/text/gqa/ordered_prefill.cu#L404)<!-- prefix: "if (flash_el" --> · [Public entry](../src/text/gqa/ordered_prefill.cu#L414)<!-- prefix: "cudaError_t " --> · [Decoder](../src/decoder_prefill.cpp#L495)<!-- prefix: "if (rows == " --> |
+| Regular Flash | 144–1,024 rows, 16-byte-aligned payloads and up to 262,144 visible tokens. Visibility is start plus rows. Model and public multirow calls share dispatch. A model one-row tile uses ordinary forward. [Eligibility](../src/text/gqa/ordered_prefill.cu#L404)<!-- prefix: "if (flash_el" --> · [Public entry](../src/text/gqa/ordered_prefill.cu#L414)<!-- prefix: "cudaError_t " --> · [Decoder](../src/decoder_prefill.cpp#L474)<!-- prefix: "if (rows == " --> |
 | Regular variants | 32/48/88 rows use 135,440/152,464/195,024 B. The 64-row async/sync variants use 169,488/135,696 B. Async needs both scale bases aligned to 8 B. Capacity or alignment can select another fitting variant. |
 | Ordered TMEM | Capability 10.0, signed 32-bit TMA token coordinates and 214,016 B for single-CTA ordered. The raw launcher uses one stock or tuned pipeline kernel with no device scratch allocation. [Resource checks](../src/text/mxfp8_gqa_prefill_tmem.cu#L667)<!-- prefix: "std::optiona" --> |
 | Raw paired TMEM | Four 16-byte-aligned KV bases, 416 threads, a resident two-CTA cluster and 218,112 B. [Paired checks](../src/text/mxfp8_gqa_prefill_tmem.cu#L774)<!-- prefix: "std::optiona" --> · [Device and occupancy](../src/text/mxfp8_gqa_prefill_tmem.cu#L624)<!-- prefix: "std::optiona" --> |

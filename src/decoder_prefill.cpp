@@ -23,8 +23,8 @@ namespace {
 using namespace decoder;
 using namespace decoder::prefill_detail;
 
-template <typename Run>
-void visit_layers(const std::array<Layer, layer_count>& layers, Run run) {
+template <typename Normalize, typename Gqa, typename Gdn, typename Mlp, typename... Tables>
+void run_layers(Normalize normalize, Gqa gqa, Gdn gdn, Mlp mlp, const Tables&... tables) {
     for (int index = 0; index < layer_count; ++index) {
         const auto route = qwen_text_model.layer_mapping(index);
         const auto input = [first = index == 0](const auto& work) {
@@ -34,35 +34,14 @@ void visit_layers(const std::array<Layer, layer_count>& layers, Run run) {
         const auto output = [](const auto& work) {
             return LayerResidual{work.projected_attention, work.residual};
         };
-        run(layers[index], index, route, input, output);
+        normalize(input, !route.full_attention, tables[index].input_norm...);
+        if (route.full_attention)
+            gqa(route.bank, tables[index].gqa...);
+        else
+            gdn(route.bank, tables[index].gdn...);
+        normalize(output, false, tables[index].attention_norm...);
+        mlp(index + 1 == layer_count, tables[index]...);
     }
-}
-
-template <typename Normalize, typename Gqa, typename Gdn, typename Mlp>
-void run_layers(const std::array<Layer, layer_count>& layers, Normalize normalize,
-                Gqa gqa, Gdn gdn, Mlp mlp) {
-    visit_layers(layers, [&](const Layer& layer, int, auto route, auto input, auto output) {
-        normalize(layer.input_norm, "Normalize layer input", input);
-        if (route.full_attention) gqa(layer.gqa, route.bank);
-        else gdn(layer.gdn, route.bank);
-        normalize(layer.attention_norm, "Normalize post-attention residual", output);
-        mlp(layer);
-    });
-}
-
-template <typename Normalize, typename Attention, typename Mlp>
-void run_tp_layers(const std::array<Layer, layer_count>& primary_layers,
-                   const std::array<Layer, layer_count>& peer_layers, Normalize normalize,
-                   Attention attention, Mlp mlp) {
-    visit_layers(primary_layers,
-        [&](const Layer& primary, int index, auto route, auto input, auto output) {
-            const auto& peer = peer_layers[index];
-            normalize(primary.input_norm, peer.input_norm, input, !route.full_attention);
-            if (route.full_attention) attention(primary.gqa, peer.gqa, route.bank);
-            else attention(primary.gdn, peer.gdn, route.bank);
-            normalize(primary.attention_norm, peer.attention_norm, output, false);
-            mlp(primary, peer);
-        });
 }
 
 template <typename Run>
@@ -381,17 +360,18 @@ void prefill_layerwise_tp(const DecoderModel& model, const DecoderModel& peer,
             gather_embeddings(peer.embedding, grant.tokens, grant.rows, residual, peer_stream);
         });
     });
-    run_tp_layers(model.layers, peer.layers,
-        [&](const Bf16* weight, const Bf16* peer_weight, const auto& residuals,
-            bool save_normalized) {
-            run.normalize(weight, peer_weight, residuals, save_normalized);
+    const auto attention = [&](int bank, const auto& layer, const auto& peer_layer) {
+        run.attention(layer, peer_layer, bank);
+    };
+    run_layers(
+        [&](const auto& residuals, bool save, const Bf16* weight, const Bf16* peer_weight) {
+            run.normalize(weight, peer_weight, residuals, save);
         },
-        [&](const auto& layer, const auto& peer_layer, int bank) {
-            run.attention(layer, peer_layer, bank);
+        attention, attention,
+        [&](bool last, const Layer& layer, const Layer& peer_layer) {
+            run.mlp(layer, peer_layer, last);
         },
-        [&](const Layer& layer, const Layer& peer_layer) {
-            run.mlp(layer, peer_layer, &layer == &model.layers.back());
-        });
+        model.layers, peer.layers);
     finish_prefill_group_tp(model, peer, chunk, peer_chunk, {grants, peer_grants}, group.grants,
                             comm);
 }
@@ -434,21 +414,20 @@ void prefill_layerwise(const DecoderModel& model, const PrefillGrant* grants, Pr
         if (grant.media) grant.media->substitute(residual, grant.position, grant.rows, stream);
     });
     run_layers(
-        model.layers,
-        [&](const Bf16* weight, const char*, const auto& residuals) {
+        [&](const auto& residuals, bool, const Bf16* weight) {
             const auto [branch, residual] = residuals(buffers);
             chunk.normalize(branch, residual, weight, plan.rms_launch);
         },
-        [&](const GqaLayer& layer, int bank) {
+        [&](int bank, const GqaLayer& layer) {
             chunk.gqa_input(layer, reuse_all_gqa);
             run_group_gqa(chunk, layer, bank, grants, group.grants, plan, serial_capacity);
             project_group_gqa(chunk, layer, grants, group.grants, plan, scaled_output);
         },
-        [&](const GdnLayer& layer, int bank) {
+        [&](int bank, const GdnLayer& layer) {
             chunk.gdn_input(layer);
             run_group_gdn(chunk, layer, bank, grants, group.grants, plan, scaled_output);
         },
-        [&](const Layer& layer) { chunk.mlp(layer); });
+        [&](bool, const Layer& layer) { chunk.mlp(layer); }, model.layers);
     finish_prefill_group(model, chunk, grants, group.grants, buffers, stream);
 }
 

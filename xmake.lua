@@ -183,7 +183,6 @@ target("sglang_prefill_fp8_sm100")
     add_includedirs("include", path.join(toolkit, "include"))
     add_deps("sglang_cuda_support")
     add_files("src/text/gqa/geometry.cpp")
-    add_files("src/text/draft_seed_fc_sm100.cu")
     add_files("src/text/decode_proj_host.cu")
     add_packages("sglang-cutlass-headers")
     add_files("src/text/prefill_down_sm100.cu", {cuflags = "--expt-relaxed-constexpr"})
@@ -193,6 +192,7 @@ target("sglang_prefill_fp8_sm100")
         "src/text/decode_proj_fp8.cu",
         "src/text/decode_proj_bf16.cu",
         "src/text/draft_depth.cu",
+        "src/text/draft_seed_fc_sm100.cu",
         "src/text/gqa_decode_long.cu",
         "src/text/gqa_decode_split.cu",
         "src/text/mxfp8_gqa_prefill_tmem.cu",

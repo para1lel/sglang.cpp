@@ -4,15 +4,18 @@
 
 ## Source and continuation
 
-The long-term framework cap remains 30,000 maintained physical lines. Use the [framework code inventory](development.md#framework-code-size) for the census. Run the formal 1,800-second AgentX replay at TP1 and TP2 on the final PR5 source tree.
+The long-term framework cap remains 30,000 maintained physical lines. Use the [framework code inventory](development.md#framework-code-size) for the census.
 
 | Source | Git identity | Source and support lines | Embedded code lines | Total | Above 30,000 |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Published baseline before recovery | Commit `d24ce1408eec8b17391224010f758449fdcfc8e0`, tree `abc83213fc5e1da444fde62b6820e88bc68eda86` | 127,316 | 562 | 127,878 | 97,878 |
+| Frozen PR5 measurement source | Commit `081d990bc1b170e69c16616f5c5d322ee14f6b8a`, tree `4990ee11d41dc6f357c48534429f3d71bd0c5f16` | 126,697 | 564 | 127,261 | 97,261 |
 | Checkpoint transfer census | Commit `d249ca4681a9b0e7bc57bedaa24297594f99b8da`, tree `33261847ca49718931f15fdd5813801293928511` | 126,857 | 562 | 127,419 | 97,419 |
 | Unadopted structural donor | Tree `a69bb3564e248158b94fe951631d97fc6f91831f` | 126,354 | 564 | 126,918 | 96,918 |
 
 The [maintained code inventory](development.md#framework-code-size) at `d249ca46` records 459 fewer lines than the published baseline. Production fell from 73,519 to 73,209 and fixtures from 47,585 to 47,436. Embedded code stayed at 562 lines, gate code at 2,948, and tooling at 3,264. The source and support path count rose from 503 to 507. The census is `qualification/census/d249ca46.tsv`, SHA-256 `25179fe2f1d2b69b7ab124a89de0d9b5f9ebe65333b3d5cc55c1f5553e194024`.
+
+The frozen source has 617 fewer maintained physical lines than the takeover baseline. It contains 73,050 production, 47,433 fixture, 2,948 gate, and 3,266 tooling lines. The census is `qualification/census/progress-081d990b.tsv`, SHA-256 `ccfa2285fc9798ec0be0eb42a95df5cc0aa1a343cb7927ba036d37247dc2adb1`.
 
 The donor ledger records 72,754 production, 47,388 fixture, 2,948 gate, and 3,264 tooling lines. Its total is 960 lines below the published tree. The ledger uses the [maintained code inventory](development.md#framework-code-size).
 
@@ -43,9 +46,26 @@ For continuation, port a selected change onto the current PR branch. Run the aff
 
 ## Formal AgentX 256k results
 
-The formal native image is commit `b0596c25eab50dfbe4b5a340da3a06f84f89b339`, tree `b250c6c96860e860ca4983d78c9b2bac02e6e06f`. Its executable SHA-256 is `59748dd6424d97019d49360fe42d87ea9d6aaaf5472ed98cdfc19b41a3a806d8`. The vLLM reference is `81a8cb063e6247fe254d7caf7e98a6691d71022a`.
+See the [final PR5 comparison](agentx-256k.md#final-pr5-comparison) for the frozen seals, replay protocol, and native and vLLM comparisons.
 
-The restored receipts remain the formal TP1 and TP2 results. The recovered source changes have no new formal AgentX result.
+The [recovery root](#recover-archived-evidence) stores takeover and fresh vLLM receipts under `ax/runs/final-controls/d24ce1408eec8b17391224010f758449fdcfc8e0/full/`, in `pr-tp1`, `pr-tp2`, `vllm-tp1`, and `vllm-tp2`. Final native arms use `ax/runs/final-candidate/081d990bc1b170e69c16616f5c5d322ee14f6b8a/full/pr-tp{1,2}/`.
+
+Each completed arm records `commands.txt`, `execution.sha256`, `readiness.sha256`, `phase-times.tsv`, GPU ownership samples, raw client exports, the replay manifest, and `score.json`.
+
+The six scores were reproduced byte-for-byte with the sealed scorer. The final rows use the same per-width replay, GPU reservation, and configured dispatch and grace as the freshly run controls.
+
+| TP | Arm | `score.json` SHA-256 | `client/profile_export_raw.jsonl` SHA-256 |
+| ---: | --- | --- | --- |
+| 1 | Takeover | `43106f12cec7283e5bdbb89874402268db6af71f7e3ce985a33f966341c6add0` | `2aea2d4f816bb087bdb8d3cfdf5ae719dd6943c5f00c2fd6c70f2b68424b1865` |
+| 1 | Final | `faf36be9434fe12d503613cb8179ed9d5ab1ba51c24f2c6bd4d733c02c2be27c` | `45f256869a370d271ff0a836bffd013a65c1f9908474df8d308972886de8dea9` |
+| 1 | Pinned vLLM | `1debee5c8953ea13a68a3278efb6b0d3e8cbd9561c177550bdb4884573a7b326` | `5dc730c7ee819fea115f7d4422a483b1ad58d0bf2b680ba25c280b85ac590075` |
+| 2 | Takeover | `d8d6a0d2901f2b1957a3de7ef4db191a9c545630417c02d3038bff7d71e2e388` | `f0a4827053706ccdb405443f97abe6e843164ba293a4b8621fcc812df447caa4` |
+| 2 | Final | `4077f247b76467b55de1deb850aa31ab3a5fbce60f44fd354c381fb16776c0c7` | `e884f46cc3bbf5b9e3aa798df93b6361efec8e34275f2ece9a8f35b2bfa5bca7` |
+| 2 | Pinned vLLM | `607583a43cd9e9e50f4292c6f64046f44e9f953a3336ae079d0a6104b8eb4393` | `0cdf96ab1d128345e333e609fd71f5f29e0d914f087b688e891b6bd40eeedd07` |
+
+### Archived formal comparison
+
+The archived native image is commit `b0596c25eab50dfbe4b5a340da3a06f84f89b339`, tree `b250c6c96860e860ca4983d78c9b2bac02e6e06f`. Its executable SHA-256 is `59748dd6424d97019d49360fe42d87ea9d6aaaf5472ed98cdfc19b41a3a806d8`. The vLLM reference is `81a8cb063e6247fe254d7caf7e98a6691d71022a`.
 
 | TP | Engine | P90 output tokens/s/user | Input tokens/s/chip | Output tokens/s/chip | Actual KV hit | Theoretical KV hit | Finalized / sent |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -163,4 +183,4 @@ The native formal archive SHA-256 is `aeb24045dfbd1d28b70f617c6f7732fe62742c50e1
 
 Use `tar --zstd -xf ARCHIVE -C DESTINATION MEMBER...` for selective extraction. If a digest differs, stop using that copy and locate the matching archive.
 
-For formal rescoring, restore the formal native and pinned vLLM archives into the same scratch root. Use the native campaign's `score-run.py` and the archived vLLM scorer at `artifacts/agentx-256k/scoring/score.py`.
+For archived formal rescoring, restore the historical native and pinned vLLM archives into the same scratch root. Use the native campaign's `score-run.py` and the archived vLLM scorer at `artifacts/agentx-256k/scoring/score.py`.

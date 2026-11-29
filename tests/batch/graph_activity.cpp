@@ -6,7 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sstream>
+#include <print>
+#include <system_error>
 
 namespace {
 
@@ -32,13 +33,10 @@ void request_buffer(std::uint8_t** buffer, std::size_t* size, std::size_t* limit
 }
 
 void record_kernel(const CUpti_ActivityKernel13& kernel) {
-    std::ostringstream line;
-    line << "node\t" << kernel.graphId << '\t' << kernel.graphNodeId << '\t' << kernel.correlationId
-         << '\t' << kernel.deviceId << '\t' << kernel.start << '\t' << kernel.end << '\t'
-         << (kernel.name != nullptr ? kernel.name : "(null)") << '\t' << kernel.gridX << '\t'
-         << kernel.gridY << '\t' << kernel.gridZ << '\n';
-    if (std::fputs(line.str().c_str(), trace) == EOF)
-        std::abort();
+    std::println(trace, "node\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", +kernel.graphId,
+                 +kernel.graphNodeId, +kernel.correlationId, +kernel.deviceId, +kernel.start,
+                 +kernel.end, kernel.name != nullptr ? kernel.name : "(null)", +kernel.gridX,
+                 +kernel.gridY, +kernel.gridZ);
 }
 
 void record_api(const CUpti_ActivityAPI& api, bool runtime) {
@@ -49,24 +47,17 @@ void record_api(const CUpti_ActivityAPI& api, bool runtime) {
         (std::strstr(name, "Graph") == nullptr && std::strstr(name, "Capture") == nullptr &&
          (!record_kernels || std::strstr(name, "LaunchKernel") == nullptr)))
         return;
-    std::ostringstream line;
-    line << (runtime ? "runtime" : "driver") << '\t' << name << '\t' << api.correlationId << '\t'
-         << api.returnValue << '\t' << api.start << '\t' << api.end << '\n';
-    if (std::fputs(line.str().c_str(), trace) == EOF)
-        std::abort();
+    std::println(trace, "{}\t{}\t{}\t{}\t{}\t{}", runtime ? "runtime" : "driver", name,
+                 +api.correlationId, +api.returnValue, +api.start, +api.end);
 }
 
 void record_graph(const CUpti_ActivityGraphTrace2& graph) {
-    std::ostringstream line;
-    line << "gpu\t" << graph.correlationId << '\t' << graph.graphId << '\t' << graph.deviceId
-         << '\t' << graph.contextId << '\t' << graph.streamId << '\t' << graph.start << '\t'
-         << graph.end << '\n';
-    if (std::fputs(line.str().c_str(), trace) == EOF)
-        std::abort();
+    std::println(trace, "gpu\t{}\t{}\t{}\t{}\t{}\t{}\t{}", +graph.correlationId, +graph.graphId,
+                 +graph.deviceId, +graph.contextId, +graph.streamId, +graph.start, +graph.end);
 }
 
 void complete_buffer(CUcontext context, std::uint32_t stream, std::uint8_t* buffer,
-                     std::size_t buffer_size, std::size_t valid_size) {
+                     std::size_t buffer_size, std::size_t valid_size) try {
     if (valid_size > buffer_size)
         std::abort();
     flockfile(trace);
@@ -103,6 +94,8 @@ void complete_buffer(CUcontext context, std::uint32_t stream, std::uint8_t* buff
     }
     funlockfile(trace);
     std::free(buffer);
+} catch (const std::system_error&) {
+    std::abort();
 }
 
 void flush() {

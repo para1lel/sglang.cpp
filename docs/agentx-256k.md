@@ -2,6 +2,8 @@
 
 Compare native serving with LMCache against previously measured vLLM with Simple KV Offload on NVIDIA B200. Use the [AgentX methodology][methodology] for replay and the [InferenceX DeepSeek V4.1 Flash page][leaderboard] as a reporting reference. Both engines used the local Qwen checkpoint and a 30-minute profiling window.
 
+Use the [PR5 recovery record](pr5-recovery.md) to locate archived benchmark evidence and resume source development.
+
 ## Frozen inputs
 
 | Input | Identity |

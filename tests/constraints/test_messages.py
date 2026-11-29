@@ -11,6 +11,7 @@ import struct
 import sys
 import zlib
 from contextlib import closing
+from http import HTTPStatus
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -128,12 +129,6 @@ def normalize(payload):
 
 def paired(port, messages, chat):
     reference = json_response(port, CHAT, chat)
-    connection, reply = request(port, CHAT, chat | {
-        "stream": True, "stream_options": {"include_usage": True},
-    })
-    with closing(connection), reply:
-        assert reply.status == 200, (reply.status, reply.read())
-        chat_stream = reply.read().decode()
     message = json_response(port, ROUTE, messages)
     events = stream(port, messages)
     folded = replay(events)
@@ -157,7 +152,7 @@ def paired(port, messages, chat):
          "input": json.loads(call["function"]["arguments"])}
         for call in first.get("tool_calls", [])
     ]
-    return {"response": message, "events": events, "chat": reference, "chat_stream": chat_stream}
+    return {"response": message, "events": events, "chat": reference}
 
 
 def invalid_cases():
@@ -282,6 +277,12 @@ def exercise(port, mode):
         }}], "tool_choice": {"type": "function", "function": {"name": "lookup"}}}
         result["tool"] = paired(port, forced, chat)
         assert result["tool"]["response"]["stop_reason"] == "tool_use"
+        connection, reply = request(
+            port, CHAT, chat | {"stream": True, "stream_options": {"include_usage": True}}
+        )
+        with closing(connection), reply:
+            assert reply.status == HTTPStatus.OK, (reply.status, reply.read())
+            result["tool"]["chat_stream"] = reply.read().decode()
         result["image"] = paired(port, *visual_case())
         result["schema"] = paired(port, *schema_case())
         text = result["schema"]["response"]["content"][0]["text"]

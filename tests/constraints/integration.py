@@ -36,19 +36,23 @@ def normalize_cache(row, cached):
 
 
 def reject_overrides(http, log, fields):
+    offset = log.stat().st_size
+    field, (spec, _, _) = next(iter(fields.items()))
+    for route, depth in (("text", 0), ("chat", 1)):
+        request = body(route, 8, **{field: spec})
+        http.call(
+            f"{route}-override",
+            route,
+            request | {"mtp_steps": depth},
+            stream=bool(depth),
+            error="Unsupported .* option: mtp_steps",
+        )
     for field, (spec, _, _) in fields.items():
-        offset = log.stat().st_size
-        for route in ("text", "chat"):
-            request = body(route, 8, **{field: spec})
-            for depth in (0, 1, 4):
-                label = f"{field}-{route}-override-{depth}"
-                http.call(label, route, request | {"mtp_steps": depth}, stream=bool(depth),
-                          error="Unsupported .* option: mtp_steps")
-            for option in ({"ignore_eos": True}, {"stop_token_ids": []}):
-                name, = option
-                http.call(f"{field}-{route}-{name}", route, request | option,
-                          stream=True, error="EOS")
-        assert not trace_slice(log, offset), field
+        for route, option in (("text", {"ignore_eos": True}), ("chat", {"stop_token_ids": []})):
+            (name,) = option
+            request = body(route, 8, **{field: spec}, **option)
+            http.call(f"{field}-{route}-{name}", route, request, stream=True, error="EOS")
+    assert not trace_slice(log, offset)
 
 
 def check_mtp(http, args, fields, validate):

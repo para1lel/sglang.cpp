@@ -2,16 +2,14 @@
 
 import argparse
 import base64
-import http.client
 import json
 import re
 import subprocess
-from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
-from http_routes import CHAT, HEADERS, MODEL, RGB8, Json, received, serve, stream_result
+from http_routes import CHAT, MODEL, RGB8, Json, exchange, received, serve, stream_result
 
 FIXTURES = Path(__file__).resolve().with_name("fixtures")
 MEDIA_KINDS = ("image", "video")
@@ -71,14 +69,10 @@ def decoded_request(case, frozen, path):
 
 def post(args, port, label, request, status, mime):
     (args.evidence / f"{label}.request").write_bytes(request)
-    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=90)) as client:
-        client.request("POST", CHAT, request, HEADERS)
-        with client.getresponse() as response:
-            raw = response.read()
-            kind = response.headers.get_content_type()
-            (args.evidence / f"{label}.body").write_bytes(raw)
-            (args.evidence / f"{label}.http").write_text(f"{response.status} {kind}\n")
-            assert (response.status, kind) == (status, mime), (label, response.status, raw[:300])
+    code, kind, raw = exchange(port, CHAT, request)
+    (args.evidence / f"{label}.body").write_bytes(raw)
+    (args.evidence / f"{label}.http").write_text(f"{code} {kind}\n")
+    assert (code, kind) == (status, mime), (label, code, raw[:300])
     return raw
 
 

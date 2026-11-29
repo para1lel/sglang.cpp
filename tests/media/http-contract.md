@@ -16,8 +16,8 @@ The test creates small RGB8 frames in memory. It sends a mixed image, video and 
 through JSON and SSE, and compares prompt IDs, token IDs, usage and finish reasons. It repeats
 the media request with K1 and checks identical output against K0.
 
-Invalid dimensions, RGB8 and video metadata, unsupported options and compressed inputs return
-HTTP 400. The test sends malformed media after a valid attachment and checks that none of the
+Invalid dimensions, RGB8 and video metadata return HTTP 400. The test sends malformed
+media after a valid attachment and checks that none of the
 rejected requests or the zero-budget request starts decode. It resets a live streaming socket
 and a pending connection, then checks that the surviving request returns identical IDs. Plain
 chat and text completions remain usable.

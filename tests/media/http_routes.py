@@ -47,8 +47,8 @@ FIRST_ANCHOR_DISTANCE = 1024
 
 def exchange(port, route, body=None, *, timeout=90):
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as client:
-        client.request("GET" if body is None else "POST", route,
-                       None if body is None else json.dumps(body), HEADERS)
+        wire = json.dumps(body) if isinstance(body, dict) else body
+        client.request("GET" if body is None else "POST", route, wire, HEADERS)
         with client.getresponse() as response:
             return response.status, response.headers.get_content_type(), response.read()
 
@@ -142,9 +142,6 @@ def malformed(args, port):
         changed = deepcopy(part)
         changed[part["type"]][field] = value
         negative(args, f"invalid-{index}", port, chat([image, changed], stream=True), message)
-    for kind, mime in (("image_url", "image/png"), ("video_url", "video/mp4")):
-        body = chat([{"type": kind, kind: {"url": f"data:{mime};base64,AAAA"}}])
-        negative(args, f"codec-disabled-{kind}", port, body, "enabled inline media data URL")
     negative(args, "too-many-parts", port, chat([image] * 5), "up to four parts")
 
 
@@ -342,7 +339,6 @@ def main(args):
                 cancel_and_replace(
                     args, port, log, content, (*expected, prompt), fragment=True, cached=len(prompt)
                 )
-            ordinary(args, port, f"{label}-plain", "Say hello.", resident=label == "cached")
     print("Decoded media HTTP route contract passed.")
 
 

@@ -1,24 +1,23 @@
 """Opt-in real-checkpoint acceptance for native greedy MTP."""
 
 import argparse
-from contextlib import contextmanager
 import http.client
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
 
-
-ROOT = Path(__file__).resolve().parent
-BATCH = ROOT.parent / "batch"
-sys.path.insert(0, str(ROOT.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from batch.run_native import (
     Stream,
     burst,
     choose_port,
+    request,
     request_body,
     require,
     stop_server,
@@ -27,6 +26,9 @@ from batch.run_native import (
 )
 from prefill.run_native import load_cases as load_prefill_cases
 
+ROOT = Path(__file__).resolve().parent
+BATCH = ROOT.parent / "batch"
+
 COUNTERS = ("mtp_drafted_tokens", "mtp_accepted_tokens", "mtp_rounds")
 STEPS = (1, 2, 3, 4)
 BATCH_SPOT = [(2, steps) for steps in STEPS] + [(4, max(STEPS))]
@@ -34,11 +36,6 @@ VERIFY_ROWS = re.compile(rb"^batch verify lanes=(\d+) rows=(\d+) ", re.M)
 MTP_ROUND = re.compile(rb"drafted=(\d+) accepted=(\d+) verified=(\d+) replayed=\d+ boundary=(\d+)")
 SEED_LENGTHS = (129, 257)
 SEED_STEPS = (1, max(STEPS))
-
-
-class CompletionStream(Stream):
-    def choice(self, ids, finish=None, first=False):
-        super().choice(ids, finish, first=first or not self.events)
 
 
 def load_cases():
@@ -142,8 +139,6 @@ def check_draft_totals(result, steps, label, *, terminal_at_budget=False):
     require(0 <= rounds <= decode_outputs, label)
     require(rounds <= drafted <= rounds * steps, label)
     require(0 <= accepted <= min(drafted, decode_outputs), label)
-    # One terminal proposal can suppress the correction or bonus. One final
-    # output can use an ordinary target step without a draft round.
     terminal_proposal = accepted > 0 and (terminal_at_budget or result["finish_reason"] == "stop")
     require(rounds - terminal_proposal <= decode_outputs - accepted <= rounds + 1, label)
     print(f"{label}: {output} output, {drafted} drafted, {accepted} accepted, {rounds} rounds")
@@ -212,13 +207,20 @@ def mtp_server(args, steps, width=1, *, token_budget=None):
         command.extend(("--max-num-batched-tokens", str(token_budget)))
     if width > 1 or steps in SEED_STEPS or token_budget is not None:
         command.append("--trace-batches")
+    with launch_server(command, port, evidence):
+        yield port, evidence
+
+
+@contextmanager
+def launch_server(
+    command: list[str], port: int, evidence: Path
+) -> Generator[tuple[Path, dict[str, object]], None, None]:
     write_json(evidence / "command.json", command)
     log_path = evidence / "server.log"
     with log_path.open("wb") as log:
         process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
         try:
-            wait_until_ready(process, port, log_path)
-            yield port, evidence
+            yield log_path, wait_until_ready(process, port, log_path)
         finally:
             stop_server(process, None)
 
@@ -240,11 +242,11 @@ def check_recovery(port, evidence, log_path, prompt, target):
     cancelled = {"name": "cancel-after-verification", "prompt": prompt,
                  "max_tokens": len(output), "output": output, "finish_reason": "length"}
     offset = log_path.stat().st_size
-    with CompletionStream(port, cancelled, budget=128) as stream:
+    with Stream(port, cancelled, budget=128) as stream:
         stream.post()
         stream.open()
-        for token in output[:2]:
-            stream.choice([token])
+        for index, token in enumerate(output[:2]):
+            stream.choice([token], first=index == 0)
         stream.reset()
     retirement = await_retirement(log_path, offset)
     write_json(evidence / "cancel-after-verification.json",
@@ -253,10 +255,7 @@ def check_recovery(port, evidence, log_path, prompt, target):
     continuation = {"name": "resume", "prompt": prompt + output[:2],
                     "max_tokens": len(output) - 2, "output": output[2:],
                     "finish_reason": target["finish_reason"]}
-    with CompletionStream(port, continuation) as stream:
-        stream.post()
-        stream.complete()
-        write_json(evidence / "resume.json", stream.evidence())
+    write_json(evidence / "resume.json", request(port, continuation).evidence())
 
 
 def check_cli_policy(args):
@@ -361,9 +360,7 @@ def check_seed_http(port, evidence, log_path, name, seed, steps):
     case = {"name": name, "prompt": prompt, "max_tokens": len(output),
             "finish_reason": target["finish_reason"], "output": output}
     offset = log_path.stat().st_size
-    with CompletionStream(port, case) as stream:
-        stream.post()
-        stream.complete()
+    stream = request(port, case)
     rows = read_rounds(log_path, offset, output, steps)
     first_drafted, first_accepted, _, _ = rows[0]
     require(first_drafted == steps and first_accepted > 0,
@@ -385,10 +382,7 @@ def check_http(args, cases, controls, seeds):
                             "finish_reason": target["finish_reason"]}
                 if stop is not None:
                     expected["stop_token_id"] = stop
-                with CompletionStream(port, expected) as stream:
-                    stream.post()
-                    stream.complete()
-                    write_json(evidence / f"{name}.json", stream.evidence())
+                write_json(evidence / f"{name}.json", request(port, expected).evidence())
             log_path = evidence / "server.log"
             if steps in SEED_STEPS:
                 for name, seed in seeds.items():
@@ -430,10 +424,7 @@ def check_round_accounting(args, prompt, target, candidate, token_budget):
     case = {"name": "round-accounting", "prompt": prompt, "max_tokens": len(output),
             "finish_reason": "length", "output": output}
     with mtp_server(args, 1, token_budget=token_budget) as (port, evidence):
-        with CompletionStream(port, case) as stream:
-            stream.post()
-            stream.complete()
-            write_json(evidence / "round-accounting.json", stream.evidence())
+        write_json(evidence / "round-accounting.json", request(port, case).evidence())
     rows = read_rounds(evidence / "server.log", 0, output, 1)
     drafted, accepted, positive = draft_totals(rows)
     zero_proposal = sum(drafted == 0 and verified == 1 for drafted, _, verified, _ in rows)
@@ -456,8 +447,6 @@ def read_rounds(log_path, offset, output, steps):
     _, accepted, positive = draft_totals(rows)
     zero_proposal = sum(drafted == 0 and verified == 1 for drafted, _, verified, _ in rows)
     ordinary_tail = sum(boundary for _, _, _, boundary in rows)
-    # For these requests that reach the output limit, each verification round
-    # emits one target token in addition to its accepted proposals.
     require(len(output) == 1 + accepted + positive + zero_proposal + ordinary_tail, rows)
     require(ordinary_tail <= 1 and (not ordinary_tail or rows[-1] == (0, 0, 0, 1)), rows)
     return rows

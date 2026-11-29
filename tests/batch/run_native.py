@@ -142,7 +142,7 @@ class Stream:
         output = self.case["output"]
         for position, token in enumerate(output):
             self.choice([token], first=position == 0)
-        self.choice([], self.case["finish_reason"])
+        self.choice([], self.case["finish_reason"], first=not output)
         usage_event = self.event()
         expected = {
             "prompt_tokens": len(self.request["prompt"]),

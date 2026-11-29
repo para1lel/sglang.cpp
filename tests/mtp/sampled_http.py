@@ -17,8 +17,9 @@ from typing import TypedDict
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from batch.run_native import Stream, choose_port, require, stop_server, wait_until_ready, write_json
+from batch.run_native import Stream, choose_port, require, write_json
 from checkpoint_prompts import load_prompt
+from mtp.run_native import launch_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prefix"))
 from live_controls import GDN_ENTRIES, Controls
@@ -61,18 +62,14 @@ def server(args, output, width, depth, flags=(), token_budget=TOKEN_BUDGET):
                "--port", str(port), "--max-active", str(width), "--mtp-steps", str(depth),
                "--max-num-batched-tokens", str(token_budget),
                "--trace-batches", *flags]
-    write_json(output / "command.json", command)
-    log = output / "server.log"
-    with log.open("wb") as stream:
-        process = subprocess.Popen(command, stdout=stream, stderr=stream, start_new_session=True)
-        try:
-            health = wait_until_ready(process, port, log)
-            write_json(output / "health.json", health)
-            require(health.get("max_active") == width and
-                    health.get("max_num_batched_tokens") == token_budget, health)
-            yield port, log
-        finally:
-            stop_server(process, None)
+    with launch_server(command, port, output) as (log, health):
+        write_json(output / "health.json", health)
+        require(
+            health.get("max_active") == width
+            and health.get("max_num_batched_tokens") == token_budget,
+            health,
+        )
+        yield port, log
 
 
 def post(port, route, body, stream=True, barrier=None, status=200):

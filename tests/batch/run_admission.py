@@ -391,9 +391,21 @@ def build_fault_probe(args):
         "baseline-server", "fault-server", "kv_admission_fault.o"))
     wrapper_source = Path(__file__).resolve().with_name("kv_admission_fault.cpp")
     toolkit = Path(os.environ["CONDA_PREFIX"]) / "targets/x86_64-linux"
-    compile_wrapper = [compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                       "-Iinclude", "-isystem", str(toolkit / "include"), "-c",
-                       str(wrapper_source), "-o", str(wrapper)]
+    compile_wrapper = [
+        compiler,
+        "-std=c++23",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Iinclude",
+        "-isystem",
+        str(toolkit / "include"),
+        "-c",
+        str(wrapper_source),
+        "-o",
+        str(wrapper),
+    ]
     command = [compiler, *objects]
     clean = [*command, *flags, "-o", str(baseline)]
     wrap = [

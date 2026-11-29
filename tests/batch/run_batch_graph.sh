@@ -50,7 +50,7 @@ fi
 compile_observer() {
     local source=$1
     shift
-    "$cxx" -std=c++17 -O2 -fPIC -shared -Iinclude -I"$toolkit/include" \
+    "$cxx" -std=c++23 -O2 -fPIC -shared -Iinclude -I"$toolkit/include" \
         "$tests/graph_$source.cpp" "$@" -o "$out/$source.so"
 }
 

@@ -22,12 +22,15 @@ bool integer_space(std::string_view scalar) {
         const char character = scalar.front();
         return character == ' ' || (character >= '\t' && character <= '\r');
     }
-    if (scalar.size() == 2)
-        return scalar == u8"\u0085" || scalar == u8"\u00a0";
-    constexpr std::string_view spaces = u8"\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
-                                        u8"\u2006\u2007\u2008\u2009\u200a\u2028\u2029"
-                                        u8"\u202f\u205f\u3000";
-    return scalar.size() == 3 && spaces.find(scalar) != std::string_view::npos;
+    if (scalar.size() == 2) {
+        static constexpr char next_line[] = u8"\u0085";
+        static constexpr char no_break_space[] = u8"\u00a0";
+        return scalar == next_line || scalar == no_break_space;
+    }
+    static constexpr char spaces[] = u8"\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+                                     u8"\u2006\u2007\u2008\u2009\u200a\u2028\u2029"
+                                     u8"\u202f\u205f\u3000";
+    return scalar.size() == 3 && std::string_view(spaces).find(scalar) != std::string_view::npos;
 }
 
 std::string_view trim_integer_text(std::string_view text) {

@@ -31,7 +31,7 @@ fi
 build_service_fixture() {
     local fixture=$1
     shift
-    "${CXX:-c++}" -std=c++17 -O2 -pthread -Wall -Wextra -Werror \
+    "${CXX:-c++}" -std=c++23 -O2 -pthread -Wall -Wextra -Werror \
         -I"$source/include" -isystem "$sdk/targets/x86_64-linux/include" \
         "${service_features[@]}" "$tests/$fixture.cpp" "${service_sources[@]}" "$@" \
         "${crypto[@]}" -o "$output"

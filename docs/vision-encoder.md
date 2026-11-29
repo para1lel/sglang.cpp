@@ -56,7 +56,7 @@ Output rows follow temporal pair and then spatial block order.
 
 ## Build and verify
 
-Use the C++17 and CUDA toolkit in the project's default Pixi environment.
+Use the C++23 compiler and CUDA toolkit in the project's default Pixi environment.
 Run this command from the repository root.
 
 ```bash

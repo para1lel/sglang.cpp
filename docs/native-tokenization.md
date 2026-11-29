@@ -206,7 +206,7 @@ audio, message-level tools, `input_ids`, request-supplied templates,
 other model adapters, and generation grammars. Native normalizes tool schema
 aliases such as `varchar` and checks selected keywords such as `type` and
 `required`. Pinned Python performs full JSON Schema Draft 2020-12 validation.
-[Native tool schema validation](../apps/server/tokenization_validation.cpp#L367)<!-- prefix: "Value normal" --> ·
+[Native tool schema validation](../apps/server/tokenization_validation.cpp#L370)<!-- prefix: "Value normal" --> ·
 [Python tool schema validation](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/openai/serving_chat.py#L1101)<!-- prefix: "normalize_js" -->
 
 Chat checks the form of messages, including media metadata and assistant
@@ -215,7 +215,7 @@ also checks the completion token budget and selected `response_format` schemas.
 It requires `return_meta_info: true` when `return_sampling_mask` is enabled.
 Native supports the template options described in [Encode chat](#encode-chat).
 Validation diagnostics can differ from pinned Python.
-[Chat input](../apps/server/tokenization.cpp#L519)<!-- prefix: "ChatTokeniza" --> · [Generation field checks](../apps/server/tokenization_validation.cpp#L335)<!-- prefix: "void validat" -->
+[Chat input](../apps/server/tokenization.cpp#L519)<!-- prefix: "ChatTokeniza" --> · [Generation field checks](../apps/server/tokenization_validation.cpp#L338)<!-- prefix: "void validat" -->
 
 Encode and decode route errors return a JSON object with `object: "error"`, `message`, `type`,
 `param: null`, and an integer `code` matching the HTTP status. For example,

@@ -45,7 +45,7 @@ environment. Run it with a reserved SM100 device visible.
 
 ```sh
 toolkit="$CONDA_PREFIX/targets/x86_64-linux"
-c++ -std=c++17 -O3 -I include -isystem "$toolkit/include" \
+c++ -std=c++23 -O3 -I include -isystem "$toolkit/include" \
     tests/prefill/tensor_core_check.cpp tests/cuda_fixture.cpp \
     -Wl,--start-group build/lib/libsglang_prefill_fp8_sm100.a \
     build/lib/libsglang_cuda.a build/lib/libsglang_cuda_support.a -Wl,--end-group \

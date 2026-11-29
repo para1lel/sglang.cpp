@@ -106,14 +106,14 @@ nccl=$(python -I -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/n
 forward=_ZNK6sglang7Decoder5Model7forwardEPKNS_7decoder11ForwardLaneEiP11CUstream_st
 gemm=_ZN6sglang13text_fp8_gemmEPKhPK13__nv_bfloat16iiPKNS_17TextFp8ProjectionEiP11CUstream_st
 cuda_lib=(-L"$toolkit/lib" -Wl,-rpath,"$toolkit/lib")
-"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
+"$CXX" -std=c++23 -O2 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
     tests/batch/check_wide_lanes.cpp "${cuda_lib[@]}" -L"$toolkit/lib/stubs" \
     -Wl,--wrap="$forward" -Wl,--wrap="$gemm" \
     -Wl,--start-group "$out"/lib/libsglang_*.a -Wl,--end-group \
     -Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2" -lcuda -lcudart -pthread \
     -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata -lcrypto \
     -o "$out/bin/check-wide-lanes"
-"$CXX" -std=c++17 -O2 -fPIC -shared -I"$toolkit/include" \
+"$CXX" -std=c++23 -O2 -fPIC -shared -I"$toolkit/include" \
     tests/batch/graph_activity.cpp "${cuda_lib[@]}" -lcupti -o "$out/bin/wide-activity.so"
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER=PCI_BUS_ID \
     python3 -IB tests/batch/run_wide.py --binary "$out/bin/sglang-server" \
@@ -132,7 +132,7 @@ toolkit="${CONDA_PREFIX:?Activate the managed Pixi default environment}/targets/
 build="${out:?Set out to the Release build directory}"
 score_check=build/check-score-slab
 mkdir -p "$(dirname "$score_check")"
-"$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
+"$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" -std=c++23 -O2 -Wall -Wextra -Werror -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Iinclude -I"$toolkit/include" \
     tests/batch/check_score_slab.cpp src/runtime/backend/cuda_resources.cpp \

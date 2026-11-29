@@ -1,6 +1,6 @@
 # CPU media preprocessing
 
-Link the C++17 static target `sglang_media_preprocess` and include `sglang/media_preprocess.h`.
+Link the C++23 static target `sglang_media_preprocess` and include `sglang/media_preprocess.h`.
 To submit media bytes to the server, use the [chat attachment contract](chat-serving.md#image-and-video-inputs).
 The library converts decoded RGB8 frames into normalized patches for the Qwen3.8-27B-FP8 vision encoder.
 It uses the standard C++ runtime and runs on the CPU without loading checkpoint assets.

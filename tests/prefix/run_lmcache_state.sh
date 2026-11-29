@@ -43,7 +43,7 @@ for name in "${names[@]}"; do
     else
         extra_sources=(apps/server/detail/batch_state.cpp)
     fi
-    "${CXX:-c++}" -std=c++17 -O3 -pthread -ffunction-sections -fdata-sections \
+    "${CXX:-c++}" -std=c++23 -O3 -pthread -ffunction-sections -fdata-sections \
         -Iinclude -I"$toolkit/include" \
         "tests/prefix/lmcache_$name.cpp" tests/prefix/prefix_fixture.cpp \
         src/runtime/cache/{lmcache_client,lmcache_group}.cpp "${extra_sources[@]}" \

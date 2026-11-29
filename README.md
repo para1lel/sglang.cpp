@@ -8,7 +8,8 @@ generator, and a C++ decoder.
 
 On the Linux x86-64 project host, use the checkpoint at
 `/data0/shared/Qwen3.8-27B-FP8` and the locked Pixi environment with GCC 15 and
-CUDA 13.4. Run these commands from the repository root in Bash.
+CUDA 13.4. The build uses C++23 for both host and CUDA source. Run these commands
+from the repository root in Bash.
 
 ```bash
 export PATH="/data1/shared/dongwu.chen/bin:$PATH"

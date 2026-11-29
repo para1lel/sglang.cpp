@@ -240,7 +240,7 @@ def cutlass_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
 def cuda_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
     arch = "sm_100a" if name in SM100A_SOURCES or name.lower().endswith(".cuh") else "sm_100"
     flags = [
-        "-std=c++17",
+        "-std=c++23",
         "-x",
         "cuda",
         f"--cuda-path={prefix}",
@@ -272,7 +272,7 @@ def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
         return cuda_flags(name, prefix)
     if suffix == ".c":
         return (["-std=c11", "-x", "c"],)
-    flags = ["-std=c++17", "-x", "c++"]
+    flags = ["-std=c++23", "-x", "c++"]
     if name.startswith("src/"):
         flags.append("-DSGLANG_MNNVL_AR=1")
     if name == "apps/server/chat_media.cpp":

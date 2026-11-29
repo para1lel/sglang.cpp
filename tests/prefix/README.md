@@ -9,7 +9,7 @@ and explicit barriers for final responses and reset acknowledgement. It needs no
 ```bash
 out="$PWD/build/prefix-readers"
 mkdir -p "$out"
-"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-sections \
+"${CXX:-c++}" -std=c++23 -O2 -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-sections \
     -isystem "$CONDA_PREFIX/include" -Iinclude tests/prefix/reader_queue.cpp \
     apps/server/{prefix_controls,flush_cache,http,loads,completions,ollama_discovery}.cpp \
     apps/server/{parse_function_call,native_sessions,responses,native_generate,ollama_generate}.cpp \

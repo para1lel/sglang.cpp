@@ -90,7 +90,7 @@ if [[ -f "$vision_header" && $(<"$vision_header") == *'generate(const Decoder&'*
     media_api+=(-DSGLANG_TEST_SERIAL_MEDIA)
 fi
 
-"${CXX:-c++}" -std=c++17 -O2 -pthread \
+"${CXX:-c++}" -std=c++23 -O2 -pthread \
     -Wall -Wextra -Wpedantic -Werror -ffunction-sections -fdata-sections \
     -I"$source/include" -isystem "$prefix/targets/x86_64-linux/include" -isystem "$prefix/include" \
     "${media_api[@]}" "${lmcache_api[@]}" "${sources[@]}" "$tests/chat_cpu_decoder.cpp" \

@@ -6,7 +6,7 @@ From the repository root in managed Pixi, set `build` to the Release server's bu
 tests=tests/constraints
 toolkit="$CONDA_PREFIX/targets/x86_64-linux"
 nccl=$(python -I -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/nccl")')
-host_flags=(-std=c++17 -O2 -Wall -Wextra -Werror -Iinclude)
+host_flags=(-std=c++23 -O2 -Wall -Wextra -Werror -Iinclude)
 decoder_lib=(
     -Wl,--start-group "$build/lib/"*.a -Wl,--end-group
     -L"$toolkit/lib" -L"$toolkit/lib/stubs" -Wl,-rpath,"$toolkit/lib" -Wl,-rpath,"$nccl/lib"

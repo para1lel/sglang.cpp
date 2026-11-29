@@ -22,7 +22,7 @@ operator_lib=(-Wl,--wrap=cudaLaunchKernel "${operator_archives[@]}" -lcudart)
 Set `out` to the Release build directory containing the decoder archives. Supply four distinct token ID files of at least 145 whitespace-separated IDs each. Match scores, normalized rows, and committed KV and GDN state against scalar decode at cuts 0–5 and on replacement. The single-lane five-row probe uses eager warmup, graph capture, and graph reuse with cuts of 5, 2, and 0.
 
 ```bash
-"$CXX" -std=c++20 -O3 -pthread -Iinclude -isystem "$toolkit/include" \
+"$CXX" -std=c++23 -O3 -pthread -Iinclude -isystem "$toolkit/include" \
     tests/decoder/gdn_verify_checkpoint.cpp \
     -Wl,--start-group "$out"/lib/libsglang_*.a -Wl,--end-group \
     "${cuda_lib[@]}" -L"$toolkit/lib/stubs" "${nccl_lib[@]}" \
@@ -39,7 +39,7 @@ Build the native CUDA library. This deterministic fixture uses no checkpoint.
 out="$PWD/build/fp8-alias"
 xmake f -P "$PWD" -o "$out" "${release[@]}"
 xmake build -P "$PWD" sglang_cuda sglang_prefill_fp8_sm100
-"$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
+"$CXX" -std=c++23 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
     tests/decoder/decode_fp8_alias_check.cpp tests/cuda_fixture.cpp -L"$out/lib" \
     "${cuda_lib[@]}" "${operator_lib[@]}" -o "$out/decode-fp8-alias-check"
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}" "$out/decode-fp8-alias-check"
@@ -55,10 +55,10 @@ Build `sglang-generate` for the production decoder and CUDA libraries.
 out="$PWD/build/decode-bandwidth"
 xmake f -P "$PWD" -o "$out" "${release[@]}"
 xmake build -P "$PWD" sglang-generate
-"$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
+"$CXX" -std=c++23 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
     tests/decoder/decode_bandwidth_check.cpp tests/cuda_fixture.cpp -L"$out/lib" \
     "${cuda_lib[@]}" "${operator_lib[@]}" -o "$out/decode-bandwidth-check"
-"$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
+"$CXX" -std=c++23 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
     tests/decoder/decode_graph_check.cpp "${cuda_lib[@]}" -L"$toolkit/lib/stubs" \
     -Wl,--wrap=cudaGraphLaunch -Wl,--wrap=cudaStreamBeginCapture \
     -Wl,--start-group "$out"/lib/libsglang_*.a -Wl,--end-group \
@@ -77,7 +77,7 @@ Use the Release archives above. Check the width-four kernel, argmax, seeded samp
 
 ```bash
 sampler=_ZN6sglang7decoder13sample_logitsEPK13__nv_bfloat16iPiNS0_18SamplingParametersEiPvP11CUstream_st
-"$CXX" -std=c++20 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
+"$CXX" -std=c++23 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
     tests/decoder/grouped_head_routes.cpp "${cuda_lib[@]}" -L"$toolkit/lib/stubs" \
     -Wl,--wrap=cudaLaunchKernel \
     -Wl,--wrap=cudaStreamBeginCapture -Wl,--wrap=cudaStreamEndCapture \
@@ -122,7 +122,7 @@ out="$PWD/build/checkpoint-metadata"
 xmake f -P "$PWD" -o "$out" "${release[@]}"
 xmake build -P "$PWD" sglang_checkpoint
 for check in checkpoint_check checkpoint_metadata_probe; do
-    "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Iinclude \
+    "$CXX" -std=c++23 -O3 -Wall -Wextra -Werror -Iinclude \
         "tests/decoder/$check.cpp" -L"$out/lib" -lsglang_checkpoint -lsglang_json -o "$out/$check"
 done
 "$out/checkpoint_check" "$checkpoint/config.json" "$out/checkpoint-fixtures"

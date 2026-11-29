@@ -12,7 +12,7 @@ toolkit="${CUDA_HOME:-${CONDA_PREFIX:?Run in the managed Pixi environment}}/targ
 prefix=${CONDA_PREFIX:?Run in the managed Pixi environment}
 mkdir -p "$output"
 cd "$root"
-"${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+"${CXX:-c++}" -std=c++23 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
     -Iinclude -isystem "$toolkit/include" tests/decoder/score_check.cpp apps/server/score.cpp \
     src/text/label_logprobs.cpp src/runtime/execution/decoder_options.cpp \
     -isystem "$prefix/include" src/json.cpp src/utf8.cpp src/tokenizer/*.cpp \

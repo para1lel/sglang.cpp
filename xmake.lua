@@ -1,6 +1,6 @@
 set_xmakever("3.1.2")
 set_project("sglang.cpp")
-set_languages("cxx17")
+set_languages("cxx23")
 set_policy("build.ccache", false)
 add_rules("mode.release")
 

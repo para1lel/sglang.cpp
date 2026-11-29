@@ -121,9 +121,10 @@ struct Compilation {
 Compilation compile_kernel() {
     Program program;
     const std::string target = std::string("--gpu-architecture=") + architecture;
-    const char* options[] = {target.c_str(), "--no-cache"};
+    const std::array options{target.c_str(), "--no-cache", "--std=c++23"};
     const auto start = std::chrono::steady_clock::now();
-    const auto status = nvrtcCompileProgram(program.get(), 2, options);
+    const auto status =
+        nvrtcCompileProgram(program.get(), static_cast<int>(options.size()), options.data());
     const auto end = std::chrono::steady_clock::now();
     if (status != NVRTC_SUCCESS) {
         const auto log = compiler_log(program.get());

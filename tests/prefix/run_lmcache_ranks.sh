@@ -9,14 +9,14 @@ if [[ -n ${CONDA_PREFIX:-} ]]; then
     crypto=(-isystem "$CONDA_PREFIX/include" -L"$CONDA_PREFIX/lib"
             -Wl,-rpath,"$CONDA_PREFIX/lib" -lcrypto)
 fi
-"${CXX:-c++}" -std=c++17 -O1 -pthread -Iinclude -I"$toolkit/targets/x86_64-linux/include" \
+"${CXX:-c++}" -std=c++23 -O1 -pthread -Iinclude -I"$toolkit/targets/x86_64-linux/include" \
     tests/prefix/lmcache_rank_client.cpp src/runtime/cache/{lmcache_client,lmcache_group}.cpp \
     src/runtime/cache/{prefix_cache_layout,prefix_payload}.cpp \
     src/runtime/model/qwen_text_model.cpp src/media/multimodal_prompt.cpp \
     src/tokenizer/digest.cpp "${crypto[@]}" -o "$output/lmcache-rank-client"
 CUDA_VISIBLE_DEVICES='' "${LMCACHE_PYTHON:-python3}" -B tests/prefix/lmcache_rank_roundtrip.py \
     "$output/lmcache-rank-client"
-"${CXX:-c++}" -std=c++17 -O1 -pthread -Iinclude -I"$toolkit/targets/x86_64-linux/include" \
+"${CXX:-c++}" -std=c++23 -O1 -pthread -Iinclude -I"$toolkit/targets/x86_64-linux/include" \
     tests/prefix/lmcache_service_client.cpp apps/server/batch_cache.cpp \
     src/runtime/cache/{lmcache_client,lmcache_group}.cpp \
     src/runtime/cache/{prefix_cache_layout,prefix_payload}.cpp \

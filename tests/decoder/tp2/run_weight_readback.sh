@@ -22,7 +22,7 @@ sources=(
     src/runtime/execution/decoder_execution_policy.cpp
     src/text/text_dimensions.cpp
 )
-"${CXX:?Missing Pixi C++ compiler}" -std=c++17 -O2 -ffunction-sections -fdata-sections \
+"${CXX:?Missing Pixi C++ compiler}" -std=c++23 -O2 -ffunction-sections -fdata-sections \
     -Iinclude -isystem "$kit/include" "${sources[@]}" -Wl,--gc-sections \
     -L"$kit/lib" -Wl,-rpath,"$kit/lib" -lcudart -pthread -o "$out/weight-readback-check"
 sha256sum "${sources[@]}" include/sglang/runtime/model/qwen_{weight_shard,weight_upload,layers}.h \

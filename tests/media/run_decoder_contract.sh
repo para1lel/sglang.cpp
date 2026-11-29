@@ -47,7 +47,7 @@ for index in "${!names[@]}"; do
     name=${names[index]}
     wrap+=("-Wl,--wrap=$symbol" "-Dreal_$name=__real_$symbol" "-Dtraced_$name=__wrap_$symbol")
 done
-"${CXX:-c++}" -std=c++17 -O2 -pthread -Wall -Wextra -Werror -I"$repo/include" -I"$toolkit/include" \
+"${CXX:-c++}" -std=c++23 -O2 -pthread -Wall -Wextra -Werror -I"$repo/include" -I"$toolkit/include" \
     "$repo/tests/media/decoder_contract.cpp" "$repo/tests/media/decoder_trace.cpp" \
     "$repo/tests/media/decoder_fixture.cpp" \
     -L"$lib" -L"$toolkit/lib" -L"$toolkit/lib/stubs" -Wl,-rpath,"$toolkit/lib" "${wrap[@]}" \

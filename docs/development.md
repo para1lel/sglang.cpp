@@ -137,7 +137,7 @@ The decoder retains CUDA resources and transfer buffers while completion is unce
 
 Workspace sizing, row-wise fallback, and pool retention are documented with the prefill allocation contract. [Prefill workspace](native-prefill-workspace.md#constraints-and-failure-behavior)
 
-Use `--top-logits N` for raw scores sorted by descending score then ascending ID. [Logit output](../apps/sglang-generate.cpp#L286)<!-- prefix: "void write_r" -->
+Use `--top-logits N` for raw scores sorted by descending score then ascending ID. [Logit output](../apps/sglang-generate.cpp#L260)<!-- prefix: "void write_r" -->
 
 ### Verification
 
@@ -167,9 +167,9 @@ Run the [prefill checks](../tests/prefill/README.md). Compare exact scoring and 
 
 ## Native streaming server
 
-Use `--max-active` for the 1–32 HTTP lane limit and `--max-num-batched-tokens` for the 1–32,768 aggregate step budget. `--gpu-memory-utilization` sets the arena’s startup HBM fraction and defaults to `0.88`. `--prefix-gqa-pages` and `--prefix-gdn-slots` default to automatic sizing. Verify caps at `/health` and resolved settings at `/server_info`. [CLI limits](../apps/sglang-server.cpp#L207)<!-- prefix: "} else if (o" --> · [HTTP transport](http-server.md) · [Server information](native-model-info.md#server-information)
+Use `--max-active` for the 1–32 HTTP lane limit and `--max-num-batched-tokens` for the 1–32,768 aggregate step budget. `--gpu-memory-utilization` sets the arena’s startup HBM fraction and defaults to `0.88`. `--prefix-gqa-pages` and `--prefix-gdn-slots` default to automatic sizing. Verify caps at `/health` and resolved settings at `/server_info`. [CLI limits](../apps/sglang-server.cpp#L181)<!-- prefix: "} else if (o" --> · [HTTP transport](http-server.md) · [Server information](native-model-info.md#server-information)
 
-Startup injects the Qwen serving profile and a batch executor into `BatchService`. The worker owns the batch and topology. Startup waits for the first cache snapshot. Shutdown closes the queue and wakes the worker before joining. [Composition](../apps/sglang-server.cpp#L412)<!-- prefix: "auto executo" --> · [Executor lifecycle](../src/runtime/server/single_device_batch_executor.cpp#L87)<!-- prefix: "void SingleD" --> · [Startup handshake](../apps/server/batch_service.cpp#L41)<!-- prefix: "void BatchSe" -->
+Startup injects the Qwen serving profile and a batch executor into `BatchService`. The worker owns the batch and topology. Startup waits for the first cache snapshot. Shutdown closes the queue and wakes the worker before joining. [Composition](../apps/sglang-server.cpp#L386)<!-- prefix: "auto executo" --> · [Executor lifecycle](../src/runtime/server/single_device_batch_executor.cpp#L87)<!-- prefix: "void SingleD" --> · [Startup handshake](../apps/server/batch_service.cpp#L41)<!-- prefix: "void BatchSe" -->
 
 The scheduler uses the session for admission, cancellation, and whole batch steps. The [batch planner](batch-graphs.md#runtime-path) allocates rows. Operator dispatch runs within each planned step. Lanes share device weights and own request KV, GDN state, and output. The [resident-memory limit](batch-graphs.md#resident-memory-admission) applies separately from row and lane limits. [Scheduler loop](../apps/server/batch_service.cpp#L299)<!-- prefix: "void BatchSe" -->
 

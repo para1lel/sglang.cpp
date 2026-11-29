@@ -1,3 +1,5 @@
+#include "launch.h"
+
 #include "sglang/decoder.h"
 #include "sglang/runtime/backend/cuda_backend_policy.h"
 #include "sglang/runtime/backend/device_arena.h"
@@ -7,7 +9,6 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
-#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -20,33 +21,6 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-void print_tp_receipt(const sglang::Decoder& decoder) {
-    const auto* info = decoder.tensor_parallel_info();
-    if (info == nullptr) {
-        return;
-    }
-    for (int rank = 0; rank < info->world_size && rank < 2; ++rank) {
-        const auto& entry = info->ranks[rank];
-        char uuid[33];
-        for (int i = 0; i < 16; ++i) {
-            std::snprintf(uuid + 2 * i, 3, "%02x",
-                          static_cast<unsigned char>(entry.uuid[i]));
-        }
-        std::cerr << "tp2 rank=" << rank << " device=" << entry.cuda_device
-                  << " uuid=" << uuid << " pid=" << entry.pid
-                  << " nccl=" << (entry.nccl_established ? "ok" : "missing")
-                  << " weights=" << entry.weight_bytes
-                  << " lm_head=" << (entry.lm_head ? 1 : 0)
-                  << " mtp=" << (entry.mtp ? 1 : 0) << '\n';
-        std::cerr << "tp2 draft rank=" << rank << " bytes=" << entry.draft_weight_bytes
-                  << " vocab_begin=" << entry.draft_vocab_begin
-                  << " vocab_rows=" << entry.draft_vocab_rows
-                  << " kv_heads=" << entry.draft_kv_heads << '\n';
-    }
-    std::cerr << "tp2 world=" << info->world_size << " ranks="
-              << info->world_size << '\n';
-}
 
 struct Arguments {
     std::filesystem::path checkpoint = "/data0/shared/Qwen3.8-27B-FP8";
@@ -335,7 +309,7 @@ int main(int argc, char** argv) {
         const sglang::Decoder decoder(arguments.checkpoint, arguments.device,
                                       arguments.options.mtp_steps != 0, arguments.tensor_parallel,
                                       {arguments.gpu_memory_utilization});
-        print_tp_receipt(decoder);
+        sglang::print_tp_receipt(decoder);
         const double load_ms = milliseconds(Clock::now() - start);
         const auto measured = measure(decoder, arguments);
         write_result(arguments, measured, decoder, load_ms);

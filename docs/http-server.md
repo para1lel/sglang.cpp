@@ -1,6 +1,6 @@
 # Native HTTP transport
 
-The loopback server uses one HTTP reader and one batch scheduler at every capacity. [Launch options](../README.md#serve-token-ids-over-http) · [Startup](../apps/sglang-server.cpp#L478)<!-- prefix: "serve_connec" -->
+The loopback server uses one HTTP reader and one batch scheduler at every capacity. [Launch options](../README.md#serve-token-ids-over-http) · [Startup](../apps/sglang-server.cpp#L452)<!-- prefix: "serve_connec" -->
 
 ## Request targets and redirects
 
@@ -24,7 +24,7 @@ Health checks use empty GETs outside the completion queue.
 | `/ready` | 200 with `{"ready":true}` or 503 with `{"ready":false,"reason":"worker_failed"}`. |
 | `/health_generate` | A dedicated worker returns 200 on progress, or 503 on overload, probe failure, timeout, permanent worker failure, or shutdown. Both replies have `Content-Length: 0` and `Connection: close`. |
 
-Permanent worker failure also makes new completions return 500. A generation probe timeout leaves readiness unchanged. Defaults are eight active requests per participating GPU and 32,768 tokens per step. Set `--max-active` (1–32) and `--max-num-batched-tokens` (1–32,768), then verify them at `/health`. By default the server attempts a same-GPU LMCache connection. Daemon availability is independent. Check [server information](native-model-info.md#server-information) before warming the [daemon](prefix-cache.md#lmcache-daemon). [Health response](../apps/sglang-server.cpp#L238)<!-- prefix: "std::string " --> · [Readiness response](../apps/server/http.cpp#L691)<!-- prefix: "void write_r" --> · [Worker flag](../apps/server/batch_service.cpp#L694)<!-- prefix: "bool BatchSe" --> · [Dispatch](../apps/server/prefix_controls.cpp#L431)<!-- prefix: "void Connect" --> · [Reply](../apps/server/http.cpp#L700)<!-- prefix: "void write_g" --> · [Batch failure](../apps/server/batch_service.cpp#L86)<!-- prefix: "void BatchSe" --> · [Default capacity](../apps/sglang-server.cpp#L40)<!-- prefix: "const int de" --> · [Default budget](../include/sglang/decoder.h#L55)<!-- prefix: "inline const" -->
+Permanent worker failure also makes new completions return 500. A generation probe timeout leaves readiness unchanged. Defaults are eight active requests per participating GPU and 32,768 tokens per step. Set `--max-active` (1–32) and `--max-num-batched-tokens` (1–32,768), then verify them at `/health`. By default the server attempts a same-GPU LMCache connection. Daemon availability is independent. Check [server information](native-model-info.md#server-information) before warming the [daemon](prefix-cache.md#lmcache-daemon). [Health response](../apps/sglang-server.cpp#L212)<!-- prefix: "std::string " --> · [Readiness response](../apps/server/http.cpp#L691)<!-- prefix: "void write_r" --> · [Worker flag](../apps/server/batch_service.cpp#L694)<!-- prefix: "bool BatchSe" --> · [Dispatch](../apps/server/prefix_controls.cpp#L431)<!-- prefix: "void Connect" --> · [Reply](../apps/server/http.cpp#L700)<!-- prefix: "void write_g" --> · [Batch failure](../apps/server/batch_service.cpp#L86)<!-- prefix: "void BatchSe" --> · [Default capacity](../apps/sglang-server.cpp#L41)<!-- prefix: "const int de" --> · [Default budget](../include/sglang/decoder.h#L55)<!-- prefix: "inline const" -->
 
 ### Generation probe lifecycle
 

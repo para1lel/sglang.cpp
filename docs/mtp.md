@@ -7,13 +7,13 @@ target model. It supports greedy decoding and sampling.
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Generator and server | Set the proposal limit and pass request options to the decoder. | [Generator options](../apps/sglang-generate.cpp#L63)<!-- prefix: "void usage(s" --> · [Server dispatch](../apps/sglang-server.cpp#L468)<!-- prefix: "BatchService" --> |
+| Generator and server | Set the proposal limit and pass request options to the decoder. | [Generator options](../apps/sglang-generate.cpp#L37)<!-- prefix: "void usage(s" --> · [Server dispatch](../apps/sglang-server.cpp#L442)<!-- prefix: "BatchService" --> |
 | MTP round | Draft proposals and commit target outputs in order. | [Proposals](../src/decoder_verify.cpp#L161)<!-- prefix: "bool MtpRoun" --> · [Commit](../src/decoder_verify.cpp#L291)<!-- prefix: "bool MtpRoun" --> |
 | Target verifier | Process causal rows by layer and commit each request's consumed prefix. | [Forward](../src/decoder_verify.cpp#L926)<!-- prefix: "bool Decoder" --> · [State commit](../src/runtime/execution/decoder_verify_workspace.cpp#L354)<!-- prefix: "void TargetV" --> |
 
 ## Runtime path
 
-`sglang-server` and `sglang-generate` default to MTP depth four (K4). Use `--mtp-steps 0` to disable MTP (K0). Values `1`–`4` limit draft proposals per round. Both commands accept `--mtp-k` as an alias. C++ `DecoderOptions` defaults to K0. [Depth option](../apps/sglang-server.cpp#L173)<!-- prefix: "} else if (o" --> · [Server default](../apps/sglang-server.cpp#L56)<!-- prefix: "int mtp_step" --> · [Generator default](../apps/sglang-generate.cpp#L157)<!-- prefix: "arguments.op" --> · [C++ options](../include/sglang/decoder.h#L68)<!-- prefix: "int mtp_step" -->
+`sglang-server` and `sglang-generate` default to MTP depth four (K4). Use `--mtp-steps 0` to disable MTP (K0). Values `1`–`4` limit draft proposals per round. Both commands accept `--mtp-k` as an alias. C++ `DecoderOptions` defaults to K0. [Depth option](../apps/sglang-server.cpp#L147)<!-- prefix: "} else if (o" --> · [Server default](../apps/sglang-server.cpp#L57)<!-- prefix: "int mtp_step" --> · [Generator default](../apps/sglang-generate.cpp#L131)<!-- prefix: "arguments.op" --> · [C++ options](../include/sglang/decoder.h#L68)<!-- prefix: "int mtp_step" -->
 
 At capacities 1–32, configured positive depth applies to eligible generation. Greedy [token logprobs](native-generate.md#token-logprobs), [sampling](#sampled-mtp), and [constraints](#constrained-mtp) apply their own verification paths. Pointwise scores and target-only options use K0. `Decoder::generate` uses one batch lane for MTP. Each request owns target state, draft MXFP8 KV, and verifier storage. TP2 loads rank-local draft weights and KV on both ranks. C++ selects depth per lane. Positive-depth lanes can [restore paired prefixes](prefix-cache.md#checkpoint-compatibility-and-resume). [Primary draft weights](../src/decoder.cpp#L521)<!-- prefix: "model_->mtp_" --> · [Peer draft weights](../src/decoder.cpp#L527)<!-- prefix: "peer.mtp_wei" -->
 

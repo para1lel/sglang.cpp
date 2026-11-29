@@ -7,6 +7,9 @@ build=${2:?Pass the matching Release build directory or - for a source build}
 output=$(realpath -m -- "${3:?Pass the output executable path}")
 
 sources=("$source/apps/sglang-server.cpp")
+if [[ -f "$source/apps/launch.cpp" ]]; then
+    sources+=("$source/apps/launch.cpp")
+fi
 executor="$source/src/runtime/server/single_device_batch_executor.cpp"
 if [[ -f "$executor" ]]; then
     sources+=("$executor")

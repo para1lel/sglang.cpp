@@ -294,7 +294,7 @@ target("sglang-generate")
     set_targetdir("$(builddir)/bin")
     add_deps("sglang_decoder")
     add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"))
-    add_files("apps/sglang-generate.cpp")
+    add_files("apps/sglang-generate.cpp", "apps/launch.cpp")
 
 option("media-codec-prefix")
     set_default("")
@@ -320,7 +320,7 @@ target("sglang-server")
     set_targetdir("$(builddir)/bin")
     add_deps("sglang_decoder", "sglang_tokenizer", "sglang_media_preprocess", "sglang_vision")
     add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"))
-    add_files("apps/sglang-server.cpp", "apps/server/batch_service.cpp",
+    add_files("apps/sglang-server.cpp", "apps/launch.cpp", "apps/server/batch_service.cpp",
               "apps/server/batch_cache.cpp",
               "apps/server/completions.cpp",
               "apps/server/flush_cache.cpp", "apps/server/http.cpp", "apps/server/loads.cpp",

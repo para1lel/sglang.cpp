@@ -1,6 +1,6 @@
 # TP2 serving
 
-`--tp` accepts 1 or 2 and defaults to 1. TP2 enables eligible [ordinary and verification replay](../batch-graphs.md#runtime-path) by default. `--eager` disables both. Each graph remains subject to rank-local state, topology, and shape eligibility. [TP option](../../apps/sglang-server.cpp#L189)<!-- prefix: "} else if (o" --> · [Graph options](../../apps/sglang-server.cpp#L408)<!-- prefix: "arguments.en" -->
+`--tp` accepts 1 or 2 and defaults to 1. TP2 enables eligible [ordinary and verification replay](../batch-graphs.md#runtime-path) by default. `--eager` disables both. Each graph remains subject to rank-local state, topology, and shape eligibility. [TP option](../../apps/sglang-server.cpp#L163)<!-- prefix: "} else if (o" --> · [Graph options](../../apps/sglang-server.cpp#L382)<!-- prefix: "arguments.en" -->
 
 TP2 uses one node-local LMCache daemon, socket and namespace across both ranks. Each rank still needs independent device and transfer receipts. [Ranked transport](lmcache.md#ranked-tp2-transport)
 

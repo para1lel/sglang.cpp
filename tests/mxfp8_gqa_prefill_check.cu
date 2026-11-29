@@ -31,13 +31,10 @@ constexpr int query_elements = query_heads * head_width;
 constexpr std::size_t kv_elements_per_token = kv_heads * head_width;
 
 unsigned check_grid(const Graph& graph, int visible, unsigned width) {
-    std::size_t count = 0;
-    check_cuda(cudaGraphGetNodes(graph.get(), nullptr, &count), "Count attention graph nodes");
-    if (count != 1) {
+    if (graph.node_count("Count attention graph nodes") != 1) {
         throw std::runtime_error("Expected one attention graph kernel");
     }
-    cudaGraphNode_t node = nullptr;
-    check_cuda(cudaGraphGetNodes(graph.get(), &node, &count), "Get attention graph node");
+    auto* const node = graph.first_node("Get attention graph node");
     cudaKernelNodeParams kernel{};
     check_cuda(cudaGraphKernelNodeGetParams(node, &kernel), "Get attention graph grid");
     if (kernel.gridDim.x != width || kernel.gridDim.y != query_heads / 2) {
@@ -48,20 +45,6 @@ unsigned check_grid(const Graph& graph, int visible, unsigned width) {
     }
     return kernel.gridDim.x;
 }
-
-struct RawCache {
-    const int page_count = physical_pages;
-    const std::size_t payload = page_count * sglang::mxfp8_payload_bytes_per_page;
-    const std::size_t scales = page_count * sglang::mxfp8_scale_bytes_per_page;
-    DeviceBuffer<Byte> keys{payload};
-    DeviceBuffer<Byte> values{payload};
-    DeviceBuffer<Byte> key_scales{scales};
-    DeviceBuffer<Byte> value_scales{scales};
-
-    sglang::Mxfp8KvCache view() const {
-        return {keys.get(), values.get(), key_scales.get(), value_scales.get(), page_count};
-    }
-};
 
 using sglang::decoder::BoundPagedDecodeLane;
 using sglang::decoder::ExactGqaWorkspace;
@@ -543,10 +526,7 @@ void check_ordered_prefill_extent(cudaStream_t stream) {
     constexpr int rows = 64;
     const Pages pages{reverse_page_mapping({page_count, page_count}), stream};
     const RawCache raw{page_count};
-    raw.keys.fill(0x38, stream);
-    raw.values.fill(0x38, stream);
-    raw.key_scales.fill(127, stream);
-    raw.value_scales.fill(127, stream);
+    raw.fill(0x38, 0x38, stream);
     const auto cache = raw.view();
     constexpr int masked_rows = 135;
     for (const auto [first, count] : {
@@ -557,34 +537,29 @@ void check_ordered_prefill_extent(cudaStream_t stream) {
             poison_unused_values(raw.values.get(), page_count, first + count, stream);
         }
         const auto host_queries = make_queries(first, count);
-        const DeviceBuffer<BFloat> queries(host_queries.size());
-        const DeviceBuffer<BFloat> output(count * query_elements + 2 * query_elements);
-        queries.upload(host_queries.data(), stream);
-        output.fill(attention_sentinel, stream);
-        check_cuda(sglang::decoder::tensor_core_multirow_prefill_gqa(
-                       cache, pages.view(), first, count, queries.get(),
-                       output.get() + query_elements, stream), "Launch prefill at dispatch edge");
-        const auto actual = download_prefill(output, stream, query_elements);
+        const MultirowPrefill run{count, stream, query_elements};
+        run.queries.upload(host_queries, stream);
+        run.reset();
+        check_cuda(run.launch(cache, pages.view(), first), "Launch prefill at dispatch edge");
+        const auto actual = run.result();
         if (!std::all_of(actual.begin(), actual.end(), [](BFloat value) {
             return __bfloat162float(value) == 1.0f;
         })) {
             throw std::runtime_error("Constant-value prefill failed at dispatch edge");
         }
         verify_ordered_prefill("prefill dispatch edge", cache, pages.view(), first, count,
-                               queries.get(), actual, stream);
+                               run.queries.get(), actual, stream);
         std::printf("Ordered prefill dispatch edge first=%d rows=%d\n", first, count);
     }
 }
 
 void check_ordered_prefill_precision(cudaStream_t stream) {
     constexpr int rows = page_tokens;
-    constexpr auto elements = rows * query_elements;
     const Pages pages{{5}, stream};
-    const RawCache cache;
+    const RawCache cache{physical_pages};
     const auto view = cache.view();
-    const DeviceBuffer<BFloat> queries(elements);
-    const DeviceBuffer<BFloat> output(elements + 2 * prefill_guard);
-    queries.fill(0, stream);
+    const MultirowPrefill run{rows, stream};
+    run.queries.fill(0, stream);
     cache.keys.fill(0, stream);
     cache.key_scales.fill(127, stream);
     const auto first_payload = view.value_payload
@@ -598,11 +573,9 @@ void check_ordered_prefill_precision(cudaStream_t stream) {
         cache.value_scales.fill(scale, stream);
         check_cuda(cudaMemsetAsync(first_payload, leading, kv_elements_per_token, stream),
                    "Set leading token payload");
-        output.fill(attention_sentinel, stream);
-        check_cuda(sglang::decoder::tensor_core_multirow_prefill_gqa(
-                       view, pages.view(), 0, rows, queries.get(), output.get() + prefill_guard,
-                       stream), "Launch precision-boundary prefill");
-        const auto actual = download_prefill(output, stream);
+        run.reset();
+        check_cuda(run.launch(view, pages.view(), 0), "Launch precision-boundary prefill");
+        const auto actual = run.result();
         const double baseline = decode_value(background, scale);
         const double first_token = decode_value(leading, scale);
         for (int row = 0; row < rows; ++row) {
@@ -618,7 +591,7 @@ void check_ordered_prefill_precision(cudaStream_t stream) {
         }
         if (scale != 252) {
             verify_ordered_prefill("prefill scale boundary", view, pages.view(), 0, rows,
-                                   queries.get(), actual, stream);
+                                   run.queries.get(), actual, stream);
         }
     }
     std::puts("Multirow prefill matches BF16 tie-to-even, extreme scales and overflow recovery");
@@ -636,10 +609,7 @@ void check_ordered_prefill_score_overflow(cudaStream_t stream) {
     const DeviceBuffer<Byte> unaligned_keys(cache.payload + 1);
     const auto view = cache.view();
     const auto offset = pages.mapping.front() * sglang::mxfp8_payload_bytes_per_page;
-    cache.keys.fill(0, stream);
-    cache.key_scales.fill(127, stream);
-    cache.values.fill(0x38, stream);
-    cache.value_scales.fill(127, stream);
+    cache.fill(0, 0x38, stream);
     check_cuda(cudaMemsetAsync(view.key_payload + offset, 0x58, head_width, stream),
                "Set leading overflow key");
     check_cuda(cudaMemsetAsync(view.value_payload + offset, 0x40, head_width, stream),
@@ -653,25 +623,19 @@ void check_ordered_prefill_score_overflow(cudaStream_t stream) {
     for (int row = 0; row < rows; ++row) {
         std::fill_n(&input[row * query_elements], head_width, __float2bfloat16_rn(0x1p126f));
     }
-    const DeviceBuffer<BFloat> queries(input.size());
-    queries.upload(input.data(), stream);
-    const DeviceBuffer<BFloat> output(rows * query_elements + 2 * prefill_guard);
+    const MultirowPrefill run{rows, stream};
+    run.queries.upload(input, stream);
     for (const auto [visible, expected_width] : cases) {
         const int first = visible - rows;
-        const auto launch = [&](sglang::Mxfp8KvCache cache) {
-            return sglang::decoder::tensor_core_multirow_prefill_gqa(
-                cache, pages.view(), first, rows, queries.get(), output.get() + prefill_guard,
-                stream);
-        };
         Graph graph(stream);
-        graph.finish(stream, launch(view));
+        graph.finish(stream, run.launch(view, pages.view(), first));
         const auto width = check_grid(graph, visible, expected_width);
-        output.fill(attention_sentinel, stream);
+        run.reset();
         graph.replay(stream);
-        const auto actual = download_prefill(output, stream);
-        output.fill(attention_sentinel, stream);
-        check_cuda(launch(control), "Launch unaligned overflow control");
-        require_same(actual, download_prefill(output, stream), "Protected overflow parity");
+        const auto actual = run.result();
+        run.reset();
+        check_cuda(run.launch(control, pages.view(), first), "Launch unaligned overflow control");
+        require_same(actual, run.result(), "Protected overflow parity");
         for (int row = 0; row < rows; ++row) {
             const float mean = __bfloat162float(__double2bfloat16(1.0 + 1.0 / (first + row + 1)));
             for (int head = 0; head < query_heads; ++head) {
@@ -693,6 +657,118 @@ void check_ordered_prefill_score_overflow(cudaStream_t stream) {
 }
 
 namespace gqa_test {
+
+template <class Element>
+DeviceBuffer<Element>::DeviceBuffer(std::size_t count)
+    : storage_(count * sizeof(Element), "Allocate test buffer") {
+}
+
+template <class Element> Element* DeviceBuffer<Element>::get() const {
+    return reinterpret_cast<Element*>(storage_.data);
+}
+
+template <class Element>
+void DeviceBuffer<Element>::upload(const Element* source, cudaStream_t stream) const {
+    const auto* bytes = reinterpret_cast<const std::byte*>(source);
+    storage_.upload_async(bytes, storage_.count, stream, "Upload test buffer");
+}
+
+template <class Element>
+void DeviceBuffer<Element>::upload(const std::vector<Element>& source, cudaStream_t stream,
+                                   std::size_t offset) const {
+    check_cuda(cudaMemcpyAsync(get() + offset, source.data(), source.size() * sizeof(Element),
+                               cudaMemcpyHostToDevice, stream),
+               "Upload test buffer");
+}
+
+template <class Element>
+void DeviceBuffer<Element>::fill(std::uint8_t sentinel, cudaStream_t stream) const {
+    check_cuda(cudaMemsetAsync(get(), sentinel, storage_.count, stream), "Fill test buffer");
+}
+
+template <class Element>
+std::vector<Element> DeviceBuffer<Element>::download(cudaStream_t stream) const {
+    std::vector<Element> result(storage_.count / sizeof(Element));
+    storage_.download_async(reinterpret_cast<std::byte*>(result.data()), storage_.count, stream,
+                            "Download test buffer");
+    check_cuda(cudaStreamSynchronize(stream), "Complete test stream");
+    return result;
+}
+
+template class DeviceBuffer<Byte>;
+template class DeviceBuffer<BFloat>;
+template class DeviceBuffer<std::byte>;
+template class DeviceBuffer<std::int32_t>;
+template class DeviceBuffer<float>;
+template class DeviceBuffer<sglang::Mxfp8KvCache>;
+template class DeviceBuffer<sglang::Mxfp8PageTable>;
+template class DeviceBuffer<PagedBinding>;
+template class DeviceBuffer<replay::Cursor>;
+template class DeviceBuffer<replay::State>;
+
+RawCache::RawCache(int pages, CacheOffsets padding)
+    : page_count(pages), keys(payload + padding.key), values(payload + padding.value),
+      key_scales(scales + padding.key_scale), value_scales(scales + padding.value_scale) {
+}
+
+sglang::Mxfp8KvCache RawCache::view(CacheOffsets offset) const {
+    return {
+        keys.get() + offset.key,
+        values.get() + offset.value,
+        key_scales.get() + offset.key_scale,
+        value_scales.get() + offset.value_scale,
+        page_count,
+    };
+}
+
+void RawCache::fill(std::uint8_t key, std::uint8_t value, cudaStream_t stream) const {
+    keys.fill(key, stream);
+    values.fill(value, stream);
+    key_scales.fill(127, stream);
+    value_scales.fill(127, stream);
+}
+
+template <class Element>
+void require_same(const std::vector<Element>& actual, const std::vector<Element>& expected,
+                  const char* message) {
+    if (actual.size() != expected.size() ||
+        std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(Element)) != 0) {
+        throw std::runtime_error(message);
+    }
+}
+
+template void require_same(const std::vector<BFloat>&, const std::vector<BFloat>&, const char*);
+template void require_same(const std::vector<Byte>&, const std::vector<Byte>&, const char*);
+template void require_same(const std::vector<float>&, const std::vector<float>&, const char*);
+template void require_same(const std::vector<std::int32_t>&, const std::vector<std::int32_t>&,
+                           const char*);
+
+template <class Element>
+bool poisoned(const std::vector<Element>& data, std::size_t first, std::size_t end,
+              std::uint8_t sentinel) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data());
+    return std::all_of(bytes + (first * sizeof(Element)), bytes + (end * sizeof(Element)),
+                       [sentinel](std::uint8_t byte) { return byte == sentinel; });
+}
+
+template bool poisoned(const std::vector<BFloat>&, std::size_t, std::size_t, std::uint8_t);
+template bool poisoned(const std::vector<Byte>&, std::size_t, std::size_t, std::uint8_t);
+template bool poisoned(const std::vector<float>&, std::size_t, std::size_t, std::uint8_t);
+
+void MultirowPrefill::reset() const {
+    output.fill(attention_sentinel, stream);
+}
+
+cudaError_t MultirowPrefill::launch(sglang::Mxfp8KvCache cache, sglang::Mxfp8PageTable pages,
+                                    int first) const {
+    return sglang::decoder::tensor_core_multirow_prefill_gqa(
+        cache, pages, first, rows, queries.get(), output.get() + guard, stream);
+}
+
+std::vector<BFloat> MultirowPrefill::result() const {
+    return download_prefill(output, stream, guard);
+}
+
 void check_bound_gdn(cudaStream_t stream) {
     using namespace sglang;
     constexpr auto convolution_size = std::size_t{text_gdn_qkv_width} * (text_gdn_history_taps + 1);
@@ -798,89 +874,4 @@ void check_raw_attention(cudaStream_t stream) {
     check_paged_finite_range(stream);
 }
 
-template <class Element> DeviceBuffer<Element>::DeviceBuffer(std::size_t count) : count_(count) {
-    check_cuda(cudaMalloc(&data_, bytes()), "Allocate test buffer");
-}
-
-template <class Element> DeviceBuffer<Element>::~DeviceBuffer() {
-    cudaFree(data_);
-}
-
-template <class Element> Element* DeviceBuffer<Element>::get() const {
-    return data_;
-}
-
-template <class Element>
-void DeviceBuffer<Element>::upload(const Element* source, cudaStream_t stream) const {
-    upload(source, count_, stream, 0);
-}
-
-template <class Element>
-void DeviceBuffer<Element>::upload(const std::vector<Element>& source, cudaStream_t stream,
-                                   int offset) const {
-    upload(source.data(), source.size(), stream, offset);
-}
-
-template <class Element>
-void DeviceBuffer<Element>::fill(std::uint8_t sentinel, cudaStream_t stream) const {
-    check_cuda(cudaMemsetAsync(data_, sentinel, bytes(), stream), "Fill test buffer");
-}
-
-template <class Element>
-std::vector<Element> DeviceBuffer<Element>::download(cudaStream_t stream) const {
-    std::vector<Element> result(count_);
-    check_cuda(cudaMemcpyAsync(result.data(), data_, bytes(), cudaMemcpyDeviceToHost, stream),
-               "Download test buffer");
-    check_cuda(cudaStreamSynchronize(stream), "Complete test stream");
-    return result;
-}
-
-template <class Element> std::size_t DeviceBuffer<Element>::bytes() const {
-    return count_ * sizeof(Element);
-}
-
-template <class Element>
-void DeviceBuffer<Element>::upload(const Element* source, std::size_t count, cudaStream_t stream,
-                                   int offset) const {
-    check_cuda(cudaMemcpyAsync(data_ + offset, source, count * sizeof(Element),
-                               cudaMemcpyHostToDevice, stream),
-               "Upload test buffer");
-}
-
-template class DeviceBuffer<Byte>;
-template class DeviceBuffer<BFloat>;
-template class DeviceBuffer<std::byte>;
-template class DeviceBuffer<std::int32_t>;
-template class DeviceBuffer<float>;
-template class DeviceBuffer<sglang::Mxfp8KvCache>;
-template class DeviceBuffer<sglang::Mxfp8PageTable>;
-template class DeviceBuffer<PagedBinding>;
-template class DeviceBuffer<replay::Cursor>;
-template class DeviceBuffer<replay::State>;
-
-template <class Element>
-void require_same(const std::vector<Element>& actual, const std::vector<Element>& expected,
-                  const char* message) {
-    if (actual.size() != expected.size() ||
-        std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(Element)) != 0) {
-        throw std::runtime_error(message);
-    }
-}
-
-template void require_same(const std::vector<Byte>&, const std::vector<Byte>&, const char*);
-template void require_same(const std::vector<BFloat>&, const std::vector<BFloat>&, const char*);
-template void require_same(const std::vector<float>&, const std::vector<float>&, const char*);
-template void require_same(const std::vector<std::int32_t>&, const std::vector<std::int32_t>&,
-                           const char*);
-
-template <class Element>
-bool poisoned(const std::vector<Element>& data, std::size_t first, std::size_t end) {
-    const auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data());
-    return std::all_of(bytes + (first * sizeof(Element)), bytes + (end * sizeof(Element)),
-                       [](std::uint8_t byte) { return byte == attention_sentinel; });
-}
-
-template bool poisoned(const std::vector<Byte>&, std::size_t, std::size_t);
-template bool poisoned(const std::vector<BFloat>&, std::size_t, std::size_t);
-template bool poisoned(const std::vector<float>&, std::size_t, std::size_t);
 }

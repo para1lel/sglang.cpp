@@ -13,6 +13,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -31,7 +32,6 @@ constexpr int prefix_tokens = page_tokens - 1;
 constexpr int prefill_tokens = 3;
 constexpr int prefill_end = page_tokens + 1;
 constexpr int decode_end = prefill_end + 1;
-constexpr double softmax_scale = 1.0 / 16.0;
 constexpr double scale_amax_floor = 1e-30;
 constexpr std::size_t kv_elements_per_token = kv_heads * head_width;
 constexpr std::size_t payload_bytes = physical_pages * page_tokens * kv_elements_per_token;
@@ -101,9 +101,8 @@ void gqa_test::check_cuda(cudaError_t status, const char* operation) {
 
 gqa_test::Graph::Graph() = default;
 
-gqa_test::Graph::Graph(cudaStream_t stream) {
-    check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-               "Begin attention capture");
+gqa_test::Graph::Graph(cudaStream_t stream, const char* operation) {
+    check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), operation);
 }
 
 gqa_test::Graph::~Graph() {
@@ -122,12 +121,21 @@ void gqa_test::Graph::finish(cudaStream_t stream, cudaError_t launch_status) {
     instantiate();
 }
 
-cudaGraph_t gqa_test::Graph::get() const {
-    return graph_;
-}
-
 cudaError_t gqa_test::Graph::end_capture(cudaStream_t stream) {
     return cudaStreamEndCapture(stream, &graph_);
+}
+
+std::size_t gqa_test::Graph::node_count(const char* operation) const {
+    std::size_t count = 0;
+    check_cuda(cudaGraphGetNodes(graph_, nullptr, &count), operation);
+    return count;
+}
+
+cudaGraphNode_t gqa_test::Graph::first_node(const char* operation) const {
+    cudaGraphNode_t node = nullptr;
+    std::size_t count = 1;
+    check_cuda(cudaGraphGetNodes(graph_, &node, &count), operation);
+    return node;
 }
 
 void gqa_test::Graph::instantiate() {
@@ -155,6 +163,14 @@ std::size_t gqa_test::scale_index(std::size_t page_head, ScaleSlot slot) {
     const auto lane = (page_head * group_width) + (slot.token % group_width);
     const auto row = (lane * (page_tokens / group_width)) + (slot.token / group_width);
     return (row * groups) + slot.group;
+}
+
+std::vector<std::int32_t> gqa_test::identity_page_mapping(int count) {
+    std::vector<std::int32_t> mapping(count);
+    for (int page = 0; page < count; ++page) {
+        mapping[page] = page;
+    }
+    return mapping;
 }
 
 std::vector<std::int32_t> gqa_test::reverse_page_mapping(PageExtent extent) {
@@ -261,64 +277,6 @@ std::vector<BFloat> gqa_test::make_queries(int start_token, int count) {
     }
     return result;
 }
-
-namespace {
-
-template <class Kv>
-void reference_head(const BFloat* queries, ReferenceKv<Kv> cache, int kv_head,
-                    std::vector<double>& scores, int visible, Normalize normalize, double* result) {
-    for (int token = 0; token < visible; ++token) {
-        const auto kv_row = row_index(token, kv_head, kv_heads) * head_width;
-        double score = 0;
-        for (int channel = 0; channel < head_width; ++channel) {
-            score += __bfloat162float(queries[channel]) *
-                     static_cast<double>(cache.keys[kv_row + channel]);
-        }
-        scores[token] = score * softmax_scale;
-    }
-    const double maximum = *std::max_element(scores.begin(), scores.begin() + visible);
-    double denominator = 0;
-    for (int token = 0; token < visible; ++token) {
-        scores[token] = std::exp(scores[token] - maximum);
-        denominator += scores[token];
-    }
-    for (int token = 0; token < visible; ++token) {
-        const auto kv_row = row_index(token, kv_head, kv_heads) * head_width;
-        const double weight =
-            normalize == Normalize::weights ? scores[token] / denominator : scores[token];
-        for (int channel = 0; channel < head_width; ++channel) {
-            result[channel] += weight * cache.values[kv_row + channel];
-        }
-    }
-    if (normalize == Normalize::output) {
-        for (int channel = 0; channel < head_width; ++channel) {
-            result[channel] /= denominator;
-        }
-    }
-}
-
-}
-
-template <class Kv>
-std::vector<double> gqa_test::reference_attention(const std::vector<BFloat>& queries,
-                                                  ReferenceKv<Kv> cache, int start_token, int count,
-                                                  Normalize normalize) {
-    std::vector<double> result(queries.size());
-    std::vector<double> scores(start_token + count);
-    for (int query = 0; query < count; ++query) {
-        const int visible = start_token + query + 1;
-        for (int head = 0; head < query_heads; ++head) {
-            const int kv_head = head / (query_heads / kv_heads);
-            const auto query_row = row_index(query, head, query_heads) * head_width;
-            reference_head(queries.data() + query_row, cache, kv_head, scores, visible, normalize,
-                           result.data() + query_row);
-        }
-    }
-    return result;
-}
-
-template std::vector<double> gqa_test::reference_attention(const std::vector<BFloat>&,
-                                                           ReferenceKv<float>, int, int, Normalize);
 
 double gqa_test::output_tolerance(double expected) {
     const double magnitude = std::abs(expected);
@@ -434,6 +392,11 @@ struct TestCache {
     }
 };
 
+void verify_cache(const TestCache& cache, const char* phase, cudaStream_t stream) {
+    cache.keys.verify(phase, stream);
+    cache.values.verify(phase, stream);
+}
+
 void check_append(const char* phase, TestCache& cache, const Pages& pages, const KvSequence& input,
                   int first, int count, cudaStream_t stream, bool report = true) {
     const auto offset = first * kv_elements_per_token;
@@ -446,8 +409,7 @@ void check_append(const char* phase, TestCache& cache, const Pages& pages, const
                                       values.get(), stream), phase);
     cache.keys.record_append(input.encoded_keys, pages, first, count);
     cache.values.record_append(input.encoded_values, pages, first, count);
-    cache.keys.verify(phase, stream);
-    cache.values.verify(phase, stream);
+    verify_cache(cache, phase, stream);
     if (report) {
         std::cout << phase << " verified interval [" << first << ',' << first + count << ") across "
                   << 2 * (payload_bytes + scale_bytes) << " cache bytes\n";
@@ -496,12 +458,8 @@ constexpr int score_capacity = physical_pages * page_tokens;
 
 void compare_decode(const char* phase, int position, const std::vector<BFloat>& actual,
                     const std::vector<BFloat>& direct) {
-    const auto bytes = reinterpret_cast<const Byte*>(actual.data());
-    for (const auto guard : {bytes, bytes + (query_elements + 1) * sizeof(BFloat)}) {
-        if (!std::all_of(guard, guard + sizeof(BFloat),
-                         [](Byte byte) { return byte == attention_sentinel; })) {
-            throw std::runtime_error("Decode overwrote an output guard");
-        }
+    if (!poisoned(actual, 0, 1) || !poisoned(actual, query_elements + 1, actual.size())) {
+        throw std::runtime_error("Decode overwrote an output guard");
     }
     for (int index = 0; index < query_elements; ++index) {
         if (std::memcmp(&actual[index + 1], &direct[index], sizeof(BFloat)) != 0) {
@@ -515,21 +473,43 @@ void compare_decode(const char* phase, int position, const std::vector<BFloat>& 
 
 void check_score_tail(const DeviceBuffer<float>& scores, int position, cudaStream_t stream) {
     const auto host = scores.download(stream);
-    const auto bytes = reinterpret_cast<const Byte*>(host.data());
-    const auto check = [](const Byte* first, const Byte* end) {
-        if (!std::all_of(first, end, [](Byte byte) { return byte == attention_sentinel; })) {
-            throw std::runtime_error("Decode overwrote an inactive score slot");
-        }
-    };
-    check(bytes, bytes + sizeof(float));
+    if (!poisoned(host, 0, 1) || !poisoned(host, host.size() - 1, host.size())) {
+        throw std::runtime_error("Decode overwrote an inactive score slot");
+    }
     for (int head = 0; head < query_heads; ++head) {
         const int row = head * score_capacity + 1;
-        check(bytes + (row + position + 1) * sizeof(float),
-              bytes + (row + score_capacity) * sizeof(float));
+        if (!poisoned(host, row + position + 1, row + score_capacity)) {
+            throw std::runtime_error("Decode overwrote an inactive score slot");
+        }
     }
-    const auto end = bytes + host.size() * sizeof(float);
-    check(end - sizeof(float), end);
 }
+
+struct DecodeReplay {
+    cudaStream_t stream;
+    DeviceBuffer<BFloat> queries{query_elements}, direct{query_elements},
+        output{query_elements + 2};
+    DeviceBuffer<float> scores{(query_heads * score_capacity) + 2};
+    DeviceBuffer<int> position{1};
+    sglang::decoder::ExactGqaWorkspace workspace{scores.get() + 1, score_capacity};
+
+    void reset() const {
+        output.fill(attention_sentinel, stream);
+        scores.fill(attention_sentinel, stream);
+    }
+
+    std::vector<BFloat> direct_result(sglang::Mxfp8KvCache cache, sglang::Mxfp8PageTable table,
+                                      int last, const char* message) const {
+        check_cuda(sglang::mxfp8_gqa_attention(cache, table, last + 1, last, 1, queries.get(),
+                                               direct.get(), stream),
+                   message);
+        return direct.download(stream);
+    }
+
+    void verify(const char* phase, int last, const std::vector<BFloat>& expected) const {
+        compare_decode(phase, last, output.download(stream), expected);
+        check_score_tail(scores, last, stream);
+    }
+};
 
 void check_exact_decode(cudaStream_t stream) {
     TestCache cache;
@@ -540,13 +520,9 @@ void check_exact_decode(cudaStream_t stream) {
     check_append("exact decode cache append", cache, pages, input, 0, long_position + 1, stream);
 
     const auto queries = make_queries(long_position, 1);
-    const DeviceBuffer<BFloat> device_queries(query_elements);
-    const DeviceBuffer<BFloat> direct(query_elements);
-    const DeviceBuffer<BFloat> output(query_elements + 2);
-    const DeviceBuffer<float> scores(query_heads * score_capacity + 2);
-    const DeviceBuffer<int> position(1);
-    const sglang::decoder::ExactGqaWorkspace workspace{scores.get() + 1, score_capacity};
-    device_queries.upload(queries.data(), stream);
+    const DecodeReplay replay{stream};
+    replay.queries.upload(queries, stream);
+    const auto workspace = replay.workspace;
     const auto view = cache.view();
     const auto table = pages.view();
     const auto invalid = [](cudaError_t result) {
@@ -555,59 +531,50 @@ void check_exact_decode(cudaStream_t stream) {
         }
     };
     const auto eager = [&](int last, sglang::decoder::ExactGqaWorkspace scratch) {
-        return sglang::decoder::exact_decode_gqa_attention(view, table, last,
-            device_queries.get(), output.get() + 1, scratch, stream);
+        return sglang::decoder::exact_decode_gqa_attention(
+            view, table, last, replay.queries.get(), replay.output.get() + 1, scratch, stream);
     };
-    output.fill(attention_sentinel, stream);
-    scores.fill(attention_sentinel, stream);
+    replay.reset();
     invalid(eager(-1, workspace));
     invalid(eager(score_capacity, workspace));
     invalid(eager(0, {nullptr, score_capacity}));
-    invalid(eager(0, {scores.get() + 1, 0}));
-    invalid(eager(0, {scores.get() + 1, score_capacity + 1}));
-    invalid(sglang::decoder::exact_decode_gqa_attention(view, table,
-        static_cast<const int*>(nullptr), device_queries.get(), output.get() + 1,
-        workspace, stream));
-    const auto untouched = output.download(stream);
-    const auto first = reinterpret_cast<const Byte*>(untouched.data());
-    if (!std::all_of(first, first + untouched.size() * sizeof(BFloat),
-                     [](Byte byte) { return byte == attention_sentinel; })) {
+    invalid(eager(0, {workspace.scores, 0}));
+    invalid(eager(0, {workspace.scores, score_capacity + 1}));
+    invalid(sglang::decoder::exact_decode_gqa_attention(
+        view, table, static_cast<const int*>(nullptr), replay.queries.get(),
+        replay.output.get() + 1, workspace, stream));
+    const auto untouched = replay.output.download(stream);
+    if (!poisoned(untouched, 0, untouched.size())) {
         throw std::runtime_error("Invalid decode overwrote output");
     }
-    check_score_tail(scores, -1, stream);
+    check_score_tail(replay.scores, -1, stream);
 
     Graph graph(stream);
     graph.finish(stream, sglang::decoder::exact_decode_gqa_attention(
-                             view, table, position.get(), device_queries.get(), output.get() + 1,
-                             workspace, stream));
+                             view, table, replay.position.get(), replay.queries.get(),
+                             replay.output.get() + 1, workspace, stream));
 
     for (const int last : {0, 31, 32, 127, 128, long_position, 1024, 1}) {
-        check_cuda(sglang::mxfp8_gqa_attention(view, table, last + 1, last, 1,
-            device_queries.get(), direct.get(), stream), "Launch direct decode oracle");
-        const auto expected = direct.download(stream);
-        output.fill(attention_sentinel, stream);
-        scores.fill(attention_sentinel, stream);
+        const auto expected =
+            replay.direct_result(view, table, last, "Launch direct decode oracle");
+        replay.reset();
         check_cuda(eager(last, workspace), "Launch eager decode");
-        compare_decode("eager decode", last, output.download(stream), expected);
-        check_score_tail(scores, last, stream);
-        output.fill(attention_sentinel, stream);
-        scores.fill(attention_sentinel, stream);
-        check_cuda(sglang::decoder::set_decode_position(position.get(), last, stream),
+        replay.verify("eager decode", last, expected);
+        replay.reset();
+        check_cuda(sglang::decoder::set_decode_position(replay.position.get(), last, stream),
                    "Set device decode position");
         graph.replay(stream);
-        compare_decode("graph decode", last, output.download(stream), expected);
-        check_score_tail(scores, last, stream);
-        if (position.download(stream).front() != last) {
+        replay.verify("graph decode", last, expected);
+        if (replay.position.download(stream).front() != last) {
             throw std::runtime_error("Attention changed the graph position");
         }
     }
-    const auto actual_queries = device_queries.download(stream);
+    const auto actual_queries = replay.queries.download(stream);
     if (std::memcmp(actual_queries.data(), queries.data(), query_elements * sizeof(BFloat)) != 0 ||
         pages.device.download(stream) != pages.mapping) {
         throw std::runtime_error("Decode changed its queries or page table");
     }
-    cache.keys.verify("exact decode preserves cache", stream);
-    cache.values.verify("exact decode preserves cache", stream);
+    verify_cache(cache, "exact decode preserves cache", stream);
     std::puts("Exact BF16 decode matched eager and repeated graph positions through 2048");
 }
 
@@ -649,24 +616,20 @@ void run_check(const cuda_fixture::Stream& stream) {
 void check_bound_cache(cudaStream_t stream) {
     const DeviceBuffer<sglang::Mxfp8KvCache> binding(1);
     const DeviceBuffer<sglang::Mxfp8PageTable> table(1);
-    const DeviceBuffer<int> position(1);
     const DeviceBuffer<BFloat> keys(kv_elements_per_token), values(kv_elements_per_token);
-    const DeviceBuffer<BFloat> queries(query_elements), output(query_elements + 2);
-    const DeviceBuffer<BFloat> direct(query_elements);
-    const DeviceBuffer<float> scores(query_heads * score_capacity + 2);
-    const sglang::decoder::ExactGqaWorkspace workspace{scores.get() + 1, score_capacity};
+    const DecodeReplay replay{stream};
     TestCache first, second;
     const Pages forward{{3, 1}, stream};
     const Pages reverse{{6, 2}, stream};
     const auto submit = [&] {
         const auto append = sglang::decoder::decode_kv_append(
-            binding.get(), table.get(), position.get(), keys.get(), values.get(), stream);
+            binding.get(), table.get(), replay.position.get(), keys.get(), values.get(), stream);
         if (append != cudaSuccess) {
             return append;
         }
         return sglang::decoder::exact_decode_gqa_attention(
-            binding.get(), table.get(), position.get(), queries.get(), output.get() + 1,
-            workspace, stream);
+            binding.get(), table.get(), replay.position.get(), replay.queries.get(),
+            replay.output.get() + 1, replay.workspace, stream);
     };
     Graph graph(stream);
     graph.finish(stream, submit());
@@ -687,17 +650,15 @@ void check_bound_cache(cudaStream_t stream) {
         const auto query = make_queries(last, 1);
         binding.upload(&cache_view, stream);
         table.upload(&pages_view, stream);
-        position.upload(&last, stream);
+        replay.position.upload(&last, stream);
         keys.upload(input.keys.data() + last * kv_elements_per_token, stream);
         values.upload(input.values.data() + last * kv_elements_per_token, stream);
-        queries.upload(query.data(), stream);
-        output.fill(attention_sentinel, stream);
-        scores.fill(attention_sentinel, stream);
+        replay.queries.upload(query, stream);
+        replay.reset();
         graph.replay(stream);
-        check_cuda(sglang::mxfp8_gqa_attention(oracle.view(), pages_view, last + 1, last, 1,
-            queries.get(), direct.get(), stream), "Launch bound eager oracle");
-        compare_decode("rebound cache", last, output.download(stream), direct.download(stream));
-        check_score_tail(scores, last, stream);
+        replay.verify(
+            "rebound cache", last,
+            replay.direct_result(oracle.view(), pages_view, last, "Launch bound eager oracle"));
         cache.keys.record_append(input.encoded_keys, pages, last, 1);
         cache.values.record_append(input.encoded_values, pages, last, 1);
         cache.keys.verify("rebound keys", stream);
@@ -791,22 +752,28 @@ void check_finite_range_decode(cudaStream_t stream) {
             throw std::runtime_error("Finite-range FP64 reference did not round to BF16 one");
         }
         queries.upload(host_queries.data(), stream);
-        output.fill(attention_sentinel, stream);
-        check_cuda(submit(last, 0), "Launch ordered finite-range attention");
-        passed &= check_finite_output(test.name, "ordered eager", output, stream);
-        output.fill(attention_sentinel, stream);
-        ordered.replay(stream);
-        passed &= check_finite_output(test.name, "ordered graph", output, stream);
-        output.fill(attention_sentinel, stream);
-        scores.fill(attention_sentinel, stream);
-        check_cuda(submit(last, workspace_bytes), "Launch split finite-range attention");
-        require_page_partial();
-        passed &= check_finite_output(test.name, "split eager", output, stream);
-        output.fill(attention_sentinel, stream);
-        scores.fill(attention_sentinel, stream);
-        split.replay(stream);
-        require_page_partial();
-        passed &= check_finite_output(test.name, "split graph", output, stream);
+        for (const auto [eager, uses_split, route] : {
+                 std::tuple{true, false, "ordered eager"},
+                 {false, false, "ordered graph"},
+                 {true, true, "split eager"},
+                 {false, true, "split graph"},
+             }) {
+            output.fill(attention_sentinel, stream);
+            if (uses_split) {
+                scores.fill(attention_sentinel, stream);
+            }
+            if (eager) {
+                check_cuda(submit(last, uses_split ? workspace_bytes : 0),
+                           uses_split ? "Launch split finite-range attention"
+                                      : "Launch ordered finite-range attention");
+            } else {
+                (uses_split ? split : ordered).replay(stream);
+            }
+            if (uses_split) {
+                require_page_partial();
+            }
+            passed &= check_finite_output(test.name, route, output, stream);
+        }
     }
     if (!passed) {
         throw std::runtime_error("Finite-range attention differs from its FP64 reference");
@@ -835,40 +802,34 @@ void check_ordered_multirow_prefill(cudaStream_t stream) {
     const KvSequence original_kv(tokens, 0);
     auto values = original_kv.values;
     const auto host_queries = make_queries(first, rows);
-    const DeviceBuffer<BFloat> queries(host_queries.size());
-    const DeviceBuffer<BFloat> output(host_queries.size() + 2 * prefill_guard);
-    queries.upload(host_queries.data(), stream);
-    const auto submit = [&] {
-        return sglang::decoder::tensor_core_multirow_prefill_gqa(
-            cache.view(), pages.view(), first, rows, queries.get(), output.get() + prefill_guard,
-            stream);
-    };
+    const MultirowPrefill run{rows, stream};
+    run.queries.upload(host_queries, stream);
     const auto verify = [&](const char* phase, const KvSequence& input) {
         const auto reference = reference_attention(host_queries, input.encoded_keys,
                                                    input.encoded_values, first, rows);
-        const auto actual = download_prefill(output, stream);
+        const auto actual = run.result();
         verify_attention(phase, actual, reference);
         gqa_test::verify_ordered_prefill(phase, cache.view(), pages.view(), first, rows,
-                                         queries.get(), actual, stream);
-        cache.keys.verify(phase, stream);
-        cache.values.verify(phase, stream);
-        require_same(queries.download(stream), host_queries, "Multirow prefill modified queries");
+                                         run.queries.get(), actual, stream);
+        verify_cache(cache, phase, stream);
+        require_same(run.queries.download(stream), host_queries,
+                     "Multirow prefill modified queries");
         require_same(pages.device.download(stream), pages.mapping,
                      "Multirow prefill modified page mapping");
         return actual;
     };
 
     check_append("ordered multirow KV", cache, pages, original_kv, 0, tokens, stream);
-    output.fill(attention_sentinel, stream);
-    check_cuda(submit(), "Launch ordered multirow prefill");
+    run.reset();
+    check_cuda(run.launch(cache.view(), pages.view(), first), "Launch ordered multirow prefill");
     const auto original = verify("ordered multirow prefill", original_kv);
 
     Graph graph(stream);
-    graph.finish(stream, submit());
+    graph.finish(stream, run.launch(cache.view(), pages.view(), first));
     std::fill_n(values.begin() + changed_offset, group_width, __float2bfloat16_rn(8.0f));
     const KvSequence future(original_kv.keys, std::move(values));
     check_append("ordered future KV", cache, pages, future, changed_token, 1, stream);
-    output.fill(attention_sentinel, stream);
+    run.reset();
     graph.replay(stream);
     const auto perturbed = verify("ordered multirow prefill graph", future);
     const auto causal_bytes = causal_rows * query_elements * sizeof(BFloat);
@@ -894,14 +855,11 @@ void check_ordered_prefill_masked_score_overflow(cudaStream_t stream) {
     const KvSequence input(std::move(keys), std::move(values));
     check_append("masked score overflow KV", cache, pages, input, 0, rows, stream);
     const std::vector<BFloat> host_queries(rows * query_elements, __float2bfloat16_rn(0x1p120f));
-    const DeviceBuffer<BFloat> queries(host_queries.size());
-    const DeviceBuffer<BFloat> output(host_queries.size() + 2 * prefill_guard);
-    queries.upload(host_queries.data(), stream);
-    output.fill(attention_sentinel, stream);
-    check_cuda(sglang::decoder::tensor_core_multirow_prefill_gqa(
-                   cache.view(), pages.view(), 0, rows, queries.get(),
-                   output.get() + prefill_guard, stream), "Launch masked score overflow prefill");
-    const auto actual = download_prefill(output, stream);
+    const MultirowPrefill run{rows, stream};
+    run.queries.upload(host_queries, stream);
+    run.reset();
+    check_cuda(run.launch(cache.view(), pages.view(), 0), "Launch masked score overflow prefill");
+    const auto actual = run.result();
     bool passed = true;
     for (const int row : {1, rows - 1}) {
         const auto begin = actual.begin() + row * query_elements;

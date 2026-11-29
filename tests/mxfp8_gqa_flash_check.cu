@@ -10,9 +10,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -47,8 +49,7 @@ struct Input {
           keys(physical_pages * mxfp8_payload_bytes_per_page, 0x7f), values(keys),
           key_scales(physical_pages * mxfp8_scale_bytes_per_page, 255), value_scales(key_scales),
           queries(static_cast<std::size_t>(count) * row_width) {
-        pages.resize(physical_pages);
-        std::iota(pages.begin(), pages.end(), 0);
+        pages = identity_page_mapping(physical_pages);
         std::mt19937 random(1729);
         std::shuffle(pages.begin(), pages.end(), random);
         pages.resize(physical_pages - 3);
@@ -79,12 +80,8 @@ struct Input {
     }
 
     std::size_t scale_offset(int token, int head) const {
-        const auto page_head = static_cast<std::size_t>(pages[token / mxfp8_page_size])
-            * mxfp8_kv_heads + head;
-        const int in_page = token % mxfp8_page_size;
-        constexpr int token_groups = mxfp8_page_size / mxfp8_group_size;
-        return ((page_head * mxfp8_group_size + in_page % mxfp8_group_size) * token_groups
-            + in_page / mxfp8_group_size) * mxfp8_groups;
+        const auto page_head = row_index(pages[token / mxfp8_page_size], head, mxfp8_kv_heads);
+        return scale_index(page_head, {token % mxfp8_page_size, 0});
     }
 
     void add_causal_marker(int position, int row) {
@@ -132,6 +129,50 @@ struct Sample {
     std::array<double, channels> reference;
 };
 
+template <class Keys, class Values>
+void reference_head(const __nv_bfloat16* queries, Keys keys, Values values,
+                    std::span<double> scores, Normalize normalize, double* result) {
+    std::array<double, channels> query{};
+    std::transform(queries, queries + query.size(), query.begin(), __bfloat162float);
+    for (std::size_t token = 0; token < scores.size(); ++token) {
+        const auto row = keys(token);
+        double dot = 0;
+        for (std::size_t channel = 0; channel < query.size(); ++channel) {
+            dot += query[channel] * static_cast<double>(row[channel]);
+        }
+        scores[token] = dot / 16;
+    }
+    const double maximum = *std::max_element(scores.begin(), scores.end());
+    double mass = 0;
+    for (auto& score : scores) {
+        score = std::exp(score - maximum);
+        mass += score;
+    }
+    for (std::size_t token = 0; token < scores.size(); ++token) {
+        const auto row = values(token);
+        const double weight =
+            normalize == Normalize::weights ? scores[token] / mass : scores[token];
+        for (std::size_t channel = 0; channel < query.size(); ++channel) {
+            result[channel] += weight * static_cast<double>(row[channel]);
+        }
+    }
+    if (normalize == Normalize::output) {
+        for (std::size_t channel = 0; channel < query.size(); ++channel) {
+            result[channel] /= mass;
+        }
+    }
+}
+
+struct PackedReferenceRow {
+    const DecodeTable* table;
+    const Byte* payload;
+    const Byte* scales;
+
+    double operator[](std::size_t channel) const {
+        return (*table)[scales[channel / mxfp8_group_size] - first_scale][payload[channel]];
+    }
+};
+
 std::vector<Sample> attention_samples(const Input& input, int position, int count = rows) {
     const auto table = make_decode_table();
     std::vector<Sample> samples;
@@ -141,43 +182,22 @@ std::vector<Sample> attention_samples(const Input& input, int position, int coun
             auto& sample = samples.emplace_back(Sample{offset, {}});
             const int kv_head = head / queries_per_kv;
             const int visible = position + row + 1;
-            std::array<double, channels> query;
-            for (int channel = 0; channel < channels; ++channel) {
-                query[channel] = __bfloat162float(input.queries[offset + channel]);
-            }
+            const auto map = [&](int token, const auto& payload, const auto& scales) {
+                return PackedReferenceRow{
+                    &table,
+                    payload.data() + input.payload_offset(token, kv_head),
+                    scales.data() + input.scale_offset(token, kv_head),
+                };
+            };
+            const auto key = [&](std::size_t token) {
+                return map(static_cast<int>(token), input.keys, input.key_scales);
+            };
+            const auto value = [&](std::size_t token) {
+                return map(static_cast<int>(token), input.values, input.value_scales);
+            };
             std::vector<double> scores(visible);
-            for (int token = 0; token < visible; ++token) {
-                const auto payload = input.payload_offset(token, kv_head);
-                const auto scale = input.scale_offset(token, kv_head);
-                double dot = 0;
-                for (int group = 0; group < mxfp8_groups; ++group) {
-                    const auto& decoded = table[input.key_scales[scale + group] - first_scale];
-                    for (int channel = group * mxfp8_group_size;
-                         channel < (group + 1) * mxfp8_group_size; ++channel) {
-                        dot += query[channel] * decoded[input.keys[payload + channel]];
-                    }
-                }
-                scores[token] = dot / 16;
-            }
-            const double maximum = *std::max_element(scores.begin(), scores.end());
-            double mass = 0;
-            for (int token = 0; token < visible; ++token) {
-                const double probability = std::exp(scores[token] - maximum);
-                const auto payload = input.payload_offset(token, kv_head);
-                const auto scale = input.scale_offset(token, kv_head);
-                mass += probability;
-                for (int group = 0; group < mxfp8_groups; ++group) {
-                    const auto& decoded = table[input.value_scales[scale + group] - first_scale];
-                    for (int channel = group * mxfp8_group_size;
-                         channel < (group + 1) * mxfp8_group_size; ++channel) {
-                        sample.reference[channel] +=
-                            probability * decoded[input.values[payload + channel]];
-                    }
-                }
-            }
-            for (auto& value : sample.reference) {
-                value /= mass;
-            }
+            reference_head(input.queries.data() + offset, key, value, scores, Normalize::output,
+                           sample.reference.data());
         }
     }
     return samples;
@@ -227,18 +247,14 @@ void check_dispatch_errors(cudaStream_t stream) {
         Case{"paired missing cache and page table", 8192, rows, cudaErrorInvalidValue},
     };
     std::array<cudaError_t, cases.size()> statuses{};
-    Graph graph;
-    check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-               "Begin invalid prefill capture");
+    Graph graph(stream, "Begin invalid prefill capture");
     for (std::size_t index = 0; index < cases.size(); ++index) {
         const auto& request = cases[index];
         statuses[index] = decoder::tensor_core_multirow_prefill_gqa(
             {}, {}, request.position, request.count, nullptr, nullptr, stream);
     }
     check_cuda(graph.end_capture(stream), "End invalid prefill capture");
-    std::size_t count = 0;
-    check_cuda(cudaGraphGetNodes(graph.get(), nullptr, &count), "Count invalid prefill launches");
-    if (count != 0) {
+    if (graph.node_count("Count invalid prefill launches") != 0) {
         throw std::runtime_error("Empty or invalid prefill dispatched a kernel");
     }
     for (std::size_t index = 0; index < cases.size(); ++index) {
@@ -281,15 +297,11 @@ void check_kernel(const char* label, cudaGraphNode_t node, Dispatch expected) {
     }
 }
 
-void check_dispatch(const char* label, cudaGraph_t graph, Dispatch expected) {
-    std::size_t count = 0;
-    check_cuda(cudaGraphGetNodes(graph, nullptr, &count), "Count Flash check launch nodes");
-    if (count != 1) {
+void check_dispatch(const char* label, const Graph& graph, Dispatch expected) {
+    if (graph.node_count("Count Flash check launch nodes") != 1) {
         throw std::runtime_error(std::string(label) + ": expected one prefill CUDA graph node");
     }
-    cudaGraphNode_t node = nullptr;
-    check_cuda(cudaGraphGetNodes(graph, &node, &count), "Get Flash check launch node");
-    check_kernel(label, node, expected);
+    check_kernel(label, graph.first_node("Get Flash check launch node"), expected);
 }
 
 void check_guards(const char* label, const std::vector<BFloat>& output, int count) {
@@ -346,39 +358,42 @@ void check_output(const char* label, const std::vector<BFloat>& output,
 
 struct RunOptions {
     int count = rows;
-    int key_offset = 0;
-    int value_offset = 0;
-    int key_scale_offset = 0;
-    int value_scale_offset = 0;
+    CacheOffsets offset{};
     bool use_exact = false;
     bool repeat_graph = false;
 };
 
+struct DispatchCase {
+    const char* label = nullptr;
+    int first = 0;
+    Dispatch dispatch;
+    RunOptions options{};
+};
+
 struct DeviceInput {
-    DeviceBuffer<Byte> keys, values, key_scales, value_scales;
+    const Input& input;
+    cudaStream_t stream;
+    RawCache raw;
     DeviceBuffer<std::int32_t> pages;
     DeviceBuffer<BFloat> queries;
     DeviceBuffer<BFloat> output{output_elements + 2 * guard};
 
-    explicit DeviceInput(const Input& input)
-        : keys(input.keys.size() + 1), values(input.values.size() + 1),
-          key_scales(input.key_scales.size() + 1), value_scales(input.value_scales.size() + 8),
-          pages(input.pages.size()), queries(input.queries.size()) {}
+    DeviceInput(const Input& source, cudaStream_t execution_stream)
+        : input(source), stream(execution_stream), raw(input.physical_pages, {1, 1, 1, 8}),
+          pages(input.pages.size()), queries(input.queries.size()) {
+    }
 
-    void check_missing_tail_page(int position, cudaStream_t stream) const {
+    void check_missing_tail_page(int position) const {
         const int floor_pages = (position + rows) / mxfp8_page_size;
         for (bool short_table : {false, true}) {
-            const Mxfp8KvCache cache{keys.get(), values.get(), key_scales.get(),
-                                     value_scales.get(), floor_pages + short_table};
-            const Mxfp8PageTable table{pages.get(), floor_pages + !short_table};
-            Graph graph;
-            check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-                       "Begin missing tail page capture");
+            auto cache = raw.view();
+            cache.page_count = floor_pages + static_cast<int>(short_table);
+            const Mxfp8PageTable table{pages.get(), floor_pages + static_cast<int>(!short_table)};
+            Graph graph(stream, "Begin missing tail page capture");
             const auto status = decoder::tensor_core_multirow_prefill_gqa(
                 cache, table, position, rows, queries.get(), output.get() + guard, stream);
             check_cuda(graph.end_capture(stream), "End missing tail page capture");
-            std::size_t count = 0;
-            check_cuda(cudaGraphGetNodes(graph.get(), nullptr, &count), "Count missing page nodes");
+            const auto count = graph.node_count("Count missing page nodes");
             if (status != cudaErrorInvalidValue || count) {
                 throw std::runtime_error("Short page count admitted an unaligned paired tile");
             }
@@ -386,25 +401,19 @@ struct DeviceInput {
         std::puts("MXFP8 paired tail rejects short physical cache and logical page table");
     }
 
-    std::vector<BFloat> run(const char* label, const Input& input, int position, Dispatch expected,
-                            const std::vector<Sample>& samples, cudaStream_t stream,
-                            RunOptions options = RunOptions()) {
-        keys.upload(input.keys, stream, options.key_offset);
-        values.upload(input.values, stream, options.value_offset);
-        key_scales.upload(input.key_scales, stream, options.key_scale_offset);
-        value_scales.upload(input.value_scales, stream, options.value_scale_offset);
+    std::vector<BFloat> run(const char* label, int position, Dispatch expected,
+                            const std::vector<Sample>& samples,
+                            RunOptions options = RunOptions{}) const {
+        raw.keys.upload(input.keys, stream, options.offset.key);
+        raw.values.upload(input.values, stream, options.offset.value);
+        raw.key_scales.upload(input.key_scales, stream, options.offset.key_scale);
+        raw.value_scales.upload(input.value_scales, stream, options.offset.value_scale);
         pages.upload(input.pages, stream);
         queries.upload(input.queries, stream);
         output.fill(attention_sentinel, stream);
-        const Mxfp8KvCache cache{keys.get() + options.key_offset,
-                                 values.get() + options.value_offset,
-                                 key_scales.get() + options.key_scale_offset,
-                                 value_scales.get() + options.value_scale_offset,
-                                 input.physical_pages};
+        const auto cache = raw.view(options.offset);
         const Mxfp8PageTable page_table{pages.get(), static_cast<int>(input.pages.size())};
-        Graph graph;
-        check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-                   "Begin Flash check capture");
+        Graph graph(stream, "Begin Flash check capture");
         const auto dispatch = options.use_exact
             ? mxfp8_gqa_attention(cache, page_table, position + options.count, position,
                                   options.count, queries.get(), output.get() + guard, stream)
@@ -414,7 +423,7 @@ struct DeviceInput {
         const auto capture = graph.end_capture(stream);
         check_cuda(dispatch, "Dispatch captured prefill");
         check_cuda(capture, "End Flash check capture");
-        check_dispatch(label, graph.get(), expected);
+        check_dispatch(label, graph, expected);
         graph.instantiate();
         graph.replay(stream);
         auto result = output.download(stream);
@@ -433,8 +442,28 @@ struct DeviceInput {
         return result;
     }
 
-    void check_staged_scratch(const Input& input, int position, const std::vector<BFloat>& raw,
-                              cudaStream_t stream, Dispatch raw_capture) const {
+    std::vector<BFloat> run(const char* label, int position, Dispatch expected,
+                            RunOptions options = RunOptions{}) const {
+        return run(label, position, expected, attention_samples(input, position, options.count),
+                   options);
+    }
+
+    void run_cases(std::initializer_list<DispatchCase> cases) const {
+        for (const auto& [label, first, dispatch, options] : cases) {
+            run(label, first, dispatch, options);
+        }
+    }
+
+    void check_unaligned_payloads(const std::string& prefix, int first, Dispatch expected,
+                                  const std::vector<Sample>& samples, int count = rows) const {
+        run((prefix + "unaligned key").c_str(), first, expected, samples,
+            {.count = count, .offset = {.key = 1}});
+        run((prefix + "unaligned value").c_str(), first, expected, samples,
+            {.count = count, .offset = {.value = 1}});
+    }
+
+    void check_staged_scratch(int position, const std::vector<BFloat>& raw_output,
+                              Dispatch raw_capture) const {
         constexpr std::size_t scratch_guard = 128;
         constexpr Byte poison = 0xa5;
         const auto page_heads = static_cast<std::size_t>((position + rows) / mxfp8_page_size) *
@@ -443,18 +472,14 @@ struct DeviceInput {
         const auto value_bytes = key_bytes + page_heads * sizeof(int);
         DeviceBuffer<Byte> key_scratch(key_bytes + 2 * scratch_guard);
         DeviceBuffer<Byte> value_scratch(value_bytes + 2 * scratch_guard);
-        const Mxfp8KvCache cache{keys.get(), values.get(), key_scales.get(), value_scales.get(),
-                                 input.physical_pages};
+        const auto cache = raw.view();
         const Mxfp8PageTable table{pages.get(), static_cast<int>(input.pages.size())};
         const auto check_scratch = [&](const DeviceBuffer<Byte>& buffer, std::size_t bytes,
                                        bool written) {
             const auto contents = buffer.download(stream);
-            const auto clean = [](Byte value) { return value == poison; };
-            const auto begin = contents.begin() + scratch_guard;
-            const auto end = begin + bytes;
-            if (!std::all_of(contents.begin(), begin, clean) ||
-                !std::all_of(end, contents.end(), clean) ||
-                std::all_of(begin, end, clean) == written) {
+            if (!poisoned(contents, 0, scratch_guard, poison) ||
+                !poisoned(contents, scratch_guard + bytes, contents.size(), poison) ||
+                poisoned(contents, scratch_guard, scratch_guard + bytes, poison) == written) {
                 throw std::runtime_error("Paired prefill wrote the wrong scratch span");
             }
         };
@@ -480,11 +505,11 @@ struct DeviceInput {
                 check_cuda(graph.end_capture(stream), "End paired capture with scratch");
                 check_dispatch(position % mxfp8_page_size == 0 ? "early tile capture with scratch"
                                                                : "staged tile capture with scratch",
-                               graph.get(), raw_capture);
+                               graph, raw_capture);
                 graph.instantiate();
                 graph.replay(stream);
             }
-            require_same(output.download(stream), raw,
+            require_same(output.download(stream), raw_output,
                          "Paired workspace changed the raw attention output");
             check_scratch(key_scratch, key_bytes, mode == "fit");
             check_scratch(value_scratch, value_bytes, mode == "fit");
@@ -493,17 +518,16 @@ struct DeviceInput {
     }
 };
 
-void check_future_values(const char* label, Input& input, DeviceInput& device, int position,
-                         int first_changed_row, const std::vector<BFloat>& baseline,
-                         Dispatch dispatch, cudaStream_t stream) {
+void check_future_values(const char* label, Input& input, const DeviceInput& device, int position,
+                         const std::vector<BFloat>& baseline, int first_changed_row,
+                         Dispatch dispatch) {
     for (int row = first_changed_row; row < std::min(rows, first_changed_row + 64); ++row) {
         const auto payload = input.payload_offset(position + row, 0);
         const auto scale = input.scale_offset(position + row, 0);
         std::fill_n(input.values.begin() + payload, channels, 0x48);
         std::fill_n(input.value_scales.begin() + scale, mxfp8_groups, 127);
     }
-    const auto changed = device.run(label, input, position, dispatch,
-                                    attention_samples(input, position), stream);
+    const auto changed = device.run(label, position, dispatch);
     const auto prefix = static_cast<std::size_t>(first_changed_row) * row_width;
     std::size_t suffix_differences = 0;
     for (std::size_t index = 0; index < output_elements; ++index) {
@@ -558,49 +582,47 @@ void check_paired_prefill(cudaStream_t stream) {
     Input input(position + rows + mxfp8_page_size);
     input.add_causal_marker(position, 64);
     input.add_causal_marker(position, rows - 1);
-    DeviceInput device(input);
+    const DeviceInput device(input, stream);
     const auto samples = attention_samples(input, position);
-    const auto baseline = device.run("default paired start", input, position, tmem_paired,
-                                     samples, stream, {.repeat_graph = true});
-    device.run("paired value scales aligned to eight bytes", input, position, flash,
-               samples, stream, {.value_scale_offset = 8});
-    device.run("paired unaligned value scales", input, position, synchronous, samples, stream,
-               {.value_scale_offset = 1});
-    device.run("paired page-aligned before staging bound", input, position - mxfp8_page_size,
-               tmem_paired, attention_samples(input, position - mxfp8_page_size), stream);
-    device.run("paired page-aligned nonchunk start", input, position + mxfp8_page_size, tmem_paired,
-               attention_samples(input, position + mxfp8_page_size), stream);
+    const auto baseline =
+        device.run("default paired start", position, tmem_paired, samples, {.repeat_graph = true});
+    device.run("paired value scales aligned to eight bytes", position, flash, samples,
+               {.offset = {.value_scale = 8}});
+    device.run("paired unaligned value scales", position, synchronous, samples,
+               {.offset = {.value_scale = 1}});
+    device.run_cases({
+        {"paired page-aligned before staging bound", position - mxfp8_page_size, tmem_paired},
+        {"paired page-aligned nonchunk start", position + mxfp8_page_size, tmem_paired},
+    });
     const auto partial_samples = attention_samples(input, position, partial);
-    const auto aligned_partial = device.run("paired partial tile", input, position,
-                                            long_1023_dispatch(), partial_samples, stream,
-                                            {.count = partial});
+    const auto aligned_partial = device.run("paired partial tile", position, long_1023_dispatch(),
+                                            partial_samples, {.count = partial});
     constexpr Dispatch synchronous_partial{"flash_prefill_attentionILi64ELb1ELb0EE",
                                             16, head_blocks, 1, 256};
-    const auto unaligned_partial = device.run("paired partial tile with unaligned value scales",
-                                              input, position, synchronous_partial, partial_samples,
-                                              stream, {.count = partial, .value_scale_offset = 1});
+    const auto unaligned_partial =
+        device.run("paired partial tile with unaligned value scales", position, synchronous_partial,
+                   partial_samples, {.count = partial, .offset = {.value_scale = 1}});
     require_same(aligned_partial, unaligned_partial,
                  "Unaligned scales changed the partial Flash output");
-    check_future_values("paired final page causality", input, device, position,
-                        rows - mxfp8_page_size / 2, baseline, tmem_paired, stream);
+    check_future_values("paired final page causality", input, device, position, baseline,
+                        rows - (mxfp8_page_size / 2), tmem_paired);
 }
 
-std::vector<BFloat> check_paired_tail_matches_wide(const char* label, const Input& input,
-                                                 DeviceInput& device, int position,
-                                                 const std::vector<Sample>& samples,
-                                                 cudaStream_t stream) {
-    const auto paired = device.run(label, input, position, tmem_paired_tail, samples, stream,
-                                   {.repeat_graph = true});
+std::vector<BFloat> check_paired_tail_matches_wide(const char* label, const DeviceInput& device,
+                                                   int position,
+                                                   const std::vector<Sample>& samples) {
+    const auto paired =
+        device.run(label, position, tmem_paired_tail, samples, {.repeat_graph = true});
     const auto control = std::string(label) + " scale-alignment fallback";
-    const auto wide = device.run(control.c_str(), input, position, flash, {}, stream,
-                                 {.value_scale_offset = 8});
+    const auto wide =
+        device.run(control.c_str(), position, flash, {}, {.offset = {.value_scale = 8}});
     const auto mismatch = std::string(label) + ": unaligned paired output differs from wide";
     require_same(paired, wide, mismatch.c_str());
     return paired;
 }
 
-void check_paired_tail_repair(Input& input, DeviceInput& device, int position,
-                              const std::vector<BFloat>& clean, cudaStream_t stream) {
+void check_paired_tail_repair(Input& input, const DeviceInput& device, int position,
+                              const std::vector<BFloat>& clean) {
     constexpr int rows_per_cta = 64;
     constexpr int keys_per_rank = 32;
     const int partial_start = position + 1;
@@ -609,9 +631,9 @@ void check_paired_tail_repair(Input& input, DeviceInput& device, int position,
         const auto offset = input.payload_offset(token, 0);
         const auto saved = input.keys[offset];
         input.keys[offset] = 0x7f;
-        const auto repaired = check_paired_tail_matches_wide(
-            rank == 0 ? "rank zero dirty tail key" : "rank one dirty tail key",
-            input, device, position, {}, stream);
+        const auto repaired = check_paired_tail_matches_wide(rank == 0 ? "rank zero dirty tail key"
+                                                                       : "rank one dirty tail key",
+                                                             device, position, {});
         input.keys[offset] = saved;
         const auto prefix = static_cast<std::size_t>(token - position) * row_width;
         if (std::memcmp(clean.data() + guard, repaired.data() + guard, prefix * sizeof(BFloat))) {
@@ -636,16 +658,15 @@ void check_unaligned_paired_prefill(cudaStream_t stream) {
         Input input(position + rows);
         input.add_causal_marker(position, 64);
         input.add_causal_marker(position, rows - 1);
-        DeviceInput device(input);
+        const DeviceInput device(input, stream);
         const auto label = "paired page offset " + std::to_string(offset);
-        const auto clean = check_paired_tail_matches_wide(
-            label.c_str(), input, device, position, attention_samples(input, position),
-            stream);
+        const auto clean = check_paired_tail_matches_wide(label.c_str(), device, position,
+                                                          attention_samples(input, position));
         if (offset == 1) {
-            device.check_missing_tail_page(position, stream);
+            device.check_missing_tail_page(position);
         }
         if (offset == 127) {
-            check_paired_tail_repair(input, device, position, clean, stream);
+            check_paired_tail_repair(input, device, position, clean);
         }
     }
 }
@@ -654,21 +675,17 @@ void check_paired_lower_edge(cudaStream_t stream) {
     constexpr int first = 4096;
     constexpr int key_tile = 64;
     Input input(first + rows + 1);
-    DeviceInput device(input);
-    device.run("TMEM unaligned start before 4096", input, first - key_tile, tmem_paired_tail,
-               attention_samples(input, first - key_tile), stream);
-    device.run("TMEM lower edge predecessor", input, first - 1, tmem_paired_tail,
-               attention_samples(input, first - 1), stream);
+    const DeviceInput device(input, stream);
+    device.run_cases({
+        {"TMEM unaligned start before 4096", first - key_tile, tmem_paired_tail},
+        {"TMEM lower edge predecessor", first - 1, tmem_paired_tail},
+    });
     const auto samples = attention_samples(input, first);
-    const auto raw = device.run("TMEM first aligned start", input, first, tmem_paired,
-                                samples, stream, {.repeat_graph = true});
-    device.check_staged_scratch(input, first, raw, stream, tmem_paired);
-    device.run("TMEM nonaligned start", input, first + 1, tmem_paired_tail,
-               attention_samples(input, first + 1), stream);
-    device.run("TMEM unaligned key", input, first, multirow, samples, stream,
-               {.key_offset = 1});
-    device.run("TMEM unaligned value", input, first, multirow, samples, stream,
-               {.value_offset = 1});
+    const auto raw =
+        device.run("TMEM first aligned start", first, tmem_paired, samples, {.repeat_graph = true});
+    device.check_staged_scratch(first, raw, tmem_paired);
+    device.run("TMEM nonaligned start", first + 1, tmem_paired_tail);
+    device.check_unaligned_payloads("TMEM ", first, multirow, samples);
 }
 
 void check_long_flash(cudaStream_t stream) {
@@ -678,58 +695,47 @@ void check_long_flash(cudaStream_t stream) {
     constexpr int partial = rows - 1;
     constexpr Dispatch long_ragged{"tmem_flash_attentionILb1ELb1EE", 16, head_blocks};
     Input input(page_aligned_above);
-    DeviceInput device(input);
+    const DeviceInput device(input, stream);
     for (int visible : {ordered_visible, ordered_visible + 1}) {
         const int position = visible - rows;
         const auto label = std::to_string(visible) + " visible";
         const auto samples = attention_samples(input, position);
         const auto expected = visible == ordered_visible ? tmem_paired : tmem_paired_tail;
-        device.run(label.c_str(), input, position, expected, samples, stream);
+        device.run(label.c_str(), position, expected, samples);
         if (visible == ordered_visible + 1) {
             constexpr Dispatch sync{"flash_prefill_attentionILi64ELb0ELb0EE", rows / 64};
-            const auto baseline =
-                device.run("32769 with eight-byte-aligned value scales", input, position, flash,
-                           samples, stream, {.value_scale_offset = 8});
+            const auto baseline = device.run("32769 with eight-byte-aligned value scales", position,
+                                             flash, samples, {.offset = {.value_scale = 8}});
             const auto scale_label = label + " with unaligned key scales";
-            const auto unaligned = device.run(scale_label.c_str(), input, position,
-                                              sync, samples, stream, {.key_scale_offset = 1});
+            const auto unaligned = device.run(scale_label.c_str(), position, sync, samples,
+                                              {.offset = {.key_scale = 1}});
             require_same(unaligned, baseline,
                          "Unaligned Flash scales changed the wide tile output");
-            device.run("32769 unaligned key", input, position, protected_rows, samples, stream,
-                       {.key_offset = 1});
-            device.run("32769 unaligned value", input, position, protected_rows, samples, stream,
-                       {.value_offset = 1});
+            device.check_unaligned_payloads("32769 ", position, protected_rows, samples);
         }
     }
-    device.run("32768 partial tile", input, ordered_visible - partial, long_1023_dispatch(),
-               attention_samples(input, ordered_visible - partial, partial), stream,
-               {.count = partial});
-    device.run("32769 partial tile", input, ordered_visible + 1 - partial, long_ragged,
-               attention_samples(input, ordered_visible + 1 - partial, partial), stream,
-               {.count = partial});
-    device.run("TMEM first long aligned start", input, ordered_visible, tmem_paired,
-               attention_samples(input, ordered_visible), stream, {.repeat_graph = true});
+    device.run_cases({
+        {"32768 partial tile", ordered_visible - partial, long_1023_dispatch(), {.count = partial}},
+        {"32769 partial tile", ordered_visible + 1 - partial, long_ragged, {.count = partial}},
+        {"TMEM first long aligned start", ordered_visible, tmem_paired, {.repeat_graph = true}},
+    });
     for (int visible : {65536, 98304}) {
         const int position = visible - rows;
         const auto label = std::to_string(visible) + " visible";
-        device.run(label.c_str(), input, position, tmem_paired,
-                   attention_samples(input, position), stream);
+        device.run(label.c_str(), position, tmem_paired);
     }
     const int position = flash_visible - rows;
     const auto samples = attention_samples(input, position);
-    const auto baseline =
-        device.run("131072 visible", input, position, tmem_paired, samples, stream);
-    device.run("131072 exact", input, position, exact, samples, stream, {.use_exact = true});
-    device.run("131073 visible", input, position + 1, tmem_paired_tail,
-               attention_samples(input, position + 1), stream);
-    const int page_aligned_start = page_aligned_above - rows;
-    device.run("TMEM page-aligned nonchunk long start", input, page_aligned_start, tmem_paired,
-               attention_samples(input, page_aligned_start), stream);
-    check_future_values("131072 future value perturbation", input, device, position, 65,
-                        baseline, tmem_paired, stream);
+    const auto baseline = device.run("131072 visible", position, tmem_paired, samples);
+    device.run("131072 exact", position, exact, samples, {.use_exact = true});
+    device.run_cases({
+        {"131073 visible", position + 1, tmem_paired_tail},
+        {"TMEM page-aligned nonchunk long start", page_aligned_above - rows, tmem_paired},
+    });
+    check_future_values("131072 future value perturbation", input, device, position, baseline, 65,
+                        tmem_paired);
     input.add_score_overflow(position);
-    device.run("131072 score overflow recovery", input, position, tmem_paired,
-               attention_samples(input, position), stream);
+    device.run("131072 score overflow recovery", position, tmem_paired);
 }
 
 void check_partial_boundaries(cudaStream_t stream) {
@@ -737,7 +743,7 @@ void check_partial_boundaries(cudaStream_t stream) {
     for (int count : {143, 144, 191, 192, 193, 1023, rows}) {
         Input input(position + count, count);
         input.add_causal_marker(position, count - 1);
-        DeviceInput device(input);
+        const DeviceInput device(input, stream);
         const auto samples = attention_samples(input, position, count);
         const auto label = std::to_string(count) + " query rows";
         auto expected = flash_dispatch(count);
@@ -746,23 +752,32 @@ void check_partial_boundaries(cudaStream_t stream) {
         } else if (count == rows) {
             expected = tmem_paired_tail;
         }
-        const auto baseline = device.run(label.c_str(), input, position, expected, samples,
-                                         stream, {.count = count});
+        const auto baseline =
+            device.run(label.c_str(), position, expected, samples, {.count = count});
         if (count == 144) {
-            device.run("144 rows unaligned key", input, position, ordered_dispatch(count),
-                       samples, stream, {.count = count, .key_offset = 1});
-            device.run("144 rows unaligned value", input, position, ordered_dispatch(count),
-                       samples, stream, {.count = count, .value_offset = 1});
+            device.check_unaligned_payloads("144 rows ", position, ordered_dispatch(count), samples,
+                                            count);
         }
         if (count == 193) {
             constexpr Dispatch sync{"flash_prefill_attentionILi64ELb1ELb0EE", 4};
-            const auto key = device.run("193 rows unaligned key scales", input, position, sync,
-                                        samples, stream, {.count = count, .key_scale_offset = 1});
-            const auto value = device.run("193 rows unaligned value scales", input, position,
-                                          sync, samples, stream,
-                                          {.count = count, .value_scale_offset = 1});
-            require_same(key, baseline, "Unaligned Flash scales changed the output");
-            require_same(value, baseline, "Unaligned Flash scales changed the output");
+            for (const auto& test : {
+                     DispatchCase{
+                         "193 rows unaligned key scales",
+                         position,
+                         sync,
+                         {.count = count, .offset = {.key_scale = 1}},
+                     },
+                     DispatchCase{
+                         "193 rows unaligned value scales",
+                         position,
+                         sync,
+                         {.count = count, .offset = {.value_scale = 1}},
+                     },
+                 }) {
+                const auto control =
+                    device.run(test.label, test.first, test.dispatch, samples, test.options);
+                require_same(control, baseline, "Unaligned Flash scales changed the output");
+            }
         }
     }
 }
@@ -770,18 +785,15 @@ void check_partial_boundaries(cudaStream_t stream) {
 void check_tail_recovery(cudaStream_t stream, int position, int count, Dispatch expected) {
     const int last = count - 1;
     Input input(position + count, count);
-    DeviceInput device(input);
+    const DeviceInput device(input, stream);
     const RunOptions options{.count = count};
     input.add_score_overflow(position, last);
-    const auto baseline = device.run("final row score overflow", input, position,
-                                     expected, attention_samples(input, position, count),
-                                     stream, options);
+    const auto baseline = device.run("final row score overflow", position, expected, options);
     const auto changed_value = input.payload_offset(position + last, 0);
     input.values[changed_value] = 0x7f;
     input.queries[last * row_width + 2 * queries_per_kv * channels] =
         __ushort_as_bfloat16(0x7f80);
-    const auto changed = device.run("final row nonfinite inputs", input, position,
-                                    expected, {}, stream, options);
+    const auto changed = device.run("final row nonfinite inputs", position, expected, {}, options);
     const auto last_offset = static_cast<std::size_t>(last) * row_width;
     for (std::size_t index = 0; index < last_offset; ++index) {
         if (__bfloat16_as_ushort(baseline[guard + index]) !=
@@ -817,8 +829,8 @@ void check_exceptional_repair(const char* label, int position, Dispatch dispatch
     input.keys[input.payload_offset(position + key_row, 0)] = 0x7f;
     const int query = ((count - 1) * row_width) + (queries_per_kv * channels);
     input.queries[query] = __ushort_as_bfloat16(0x7fc0);
-    DeviceInput device(input);
-    const auto repaired = device.run(label, input, position, dispatch, {}, stream, options);
+    const DeviceInput device(input, stream);
+    const auto repaired = device.run(label, position, dispatch, {}, options);
     for (int row = 0; row < count; ++row) {
         for (int head = 0; head < mxfp8_query_heads; ++head) {
             const bool bad_key = row >= key_row && head < queries_per_kv;
@@ -843,13 +855,46 @@ void check_tmem_repair(cudaStream_t stream) {
     constexpr int pipeline_rows = 144;
     constexpr Dispatch pipeline{"tmem_pipeline_attention", 5, head_blocks, 1, 416};
     check_mixed_grouped_prefill(stream);
-    check_exceptional_repair("paired exceptional repair", 4096, tmem_paired, stream);
-    check_exceptional_repair("pipeline exceptional repair", 8192, pipeline, stream,
-                             {.count = pipeline_rows});
-    check_exceptional_repair("wide Flash exceptional repair", 1025, flash, stream,
-                             {.value_scale_offset = 8});
+    for (const auto& [label, first, dispatch, options] : {
+             DispatchCase{"paired exceptional repair", 4096, tmem_paired},
+             DispatchCase{"pipeline exceptional repair", 8192, pipeline, {.count = pipeline_rows}},
+             DispatchCase{
+                 "wide Flash exceptional repair",
+                 1025,
+                 flash,
+                 {.offset = {.value_scale = 8}},
+             },
+         }) {
+        check_exceptional_repair(label, first, dispatch, stream, options);
+    }
 }
 }
+
+template <class Kv>
+std::vector<double> reference_attention(const std::vector<BFloat>& queries, ReferenceKv<Kv> cache,
+                                        int first, int count, Normalize normalize) {
+    std::vector<double> result(queries.size());
+    std::vector<double> scores(first + count);
+    for (int row = 0; row < count; ++row) {
+        const int visible = first + row + 1;
+        for (int head = 0; head < mxfp8_query_heads; ++head) {
+            const int kv_head = head / queries_per_kv;
+            const auto offset = row_index(row, head, mxfp8_query_heads) * channels;
+            const auto key = [=](std::size_t token) {
+                return cache.keys + ((token * mxfp8_kv_heads) + kv_head) * channels;
+            };
+            const auto value = [=](std::size_t token) {
+                return cache.values + ((token * mxfp8_kv_heads) + kv_head) * channels;
+            };
+            reference_head(queries.data() + offset, key, value, std::span(scores).first(visible),
+                           normalize, result.data() + offset);
+        }
+    }
+    return result;
+}
+
+template std::vector<double> reference_attention(const std::vector<BFloat>&, ReferenceKv<float>,
+                                                 int, int, Normalize);
 
 void check_flash_prefill(cudaStream_t stream, bool repair_only) {
     check_tmem_repair(stream);
@@ -863,10 +908,9 @@ void check_flash_prefill(cudaStream_t stream, bool repair_only) {
     {
         constexpr int position = 8193;
         Input input(position + rows);
-        DeviceInput device(input);
-        const auto raw = device.run("paired scratch raw reference", input, position,
-                                    tmem_paired_tail, attention_samples(input, position), stream);
-        device.check_staged_scratch(input, position, raw, stream, tmem_paired_tail);
+        const DeviceInput device(input, stream);
+        const auto raw = device.run("paired scratch raw reference", position, tmem_paired_tail);
+        device.check_staged_scratch(position, raw, tmem_paired_tail);
     }
     check_partial_boundaries(stream);
     check_tail_recovery(stream, 61, 193, flash_dispatch(193));
@@ -879,16 +923,16 @@ void check_flash_prefill(cudaStream_t stream, bool repair_only) {
         input.add_causal_marker(position, 67);
         input.add_causal_marker(position, rows - 1);
         const auto samples = attention_samples(input, position);
-        DeviceInput device(input);
-        device.run("aligned causal tail", input, position, tmem_paired_tail, samples, stream);
-        device.run("aligned exact", input, position, exact, samples, stream, {.use_exact = true});
-        device.run("unaligned key", input, position, multirow, samples, stream, {.key_offset = 1});
-        device.run("unaligned value", input, position, multirow, samples, stream,
-                   {.value_offset = 1});
+        const DeviceInput device(input, stream);
+        device.run("aligned causal tail", position, tmem_paired_tail, samples);
+        device.run("aligned exact", position, exact, samples, {.use_exact = true});
+        device.check_unaligned_payloads("", position, multirow, samples);
         input.add_score_overflow(position);
-        device.run("Early paired score overflow recovery", input, position, tmem_paired_tail,
-                   attention_samples(input, position), stream);
+        device.run("Early paired score overflow recovery", position, tmem_paired_tail);
     }
     check_long_flash(stream);
 }
+
+template std::vector<double> reference_attention(const std::vector<BFloat>&, ReferenceKv<double>,
+                                                 int, int, Normalize);
 }

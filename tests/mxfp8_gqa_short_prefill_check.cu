@@ -28,35 +28,32 @@ constexpr int channels = mxfp8_query_heads * mxfp8_head_dim;
 constexpr auto payload_bytes = page_count * mxfp8_payload_bytes_per_page;
 constexpr auto scale_bytes = page_count * mxfp8_scale_bytes_per_page;
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
+using cuda_fixture::check;
+
+struct DecodeOutput {
+    static constexpr std::uint8_t sentinel = 0xa5;
+    cudaStream_t stream;
+    DeviceBuffer<Bf16> values{channels + 2};
+
+    Bf16* reset() const {
+        values.fill(sentinel, stream);
+        return values.get() + 1;
     }
-}
 
-using Output = std::array<std::uint16_t, channels + 2>;
-
-Output download_output(const Bf16* output, cudaStream_t stream, const char* error) {
-    Output host;
-    check(cudaMemcpyAsync(host.data(), output, sizeof(host), cudaMemcpyDeviceToHost, stream));
-    check(cudaStreamSynchronize(stream));
-    if (host.front() != 0xa5a5 || host.back() != 0xa5a5 ||
-        std::any_of(host.begin() + 1, host.end() - 1, [](auto value) { return value == 0xa5a5; })) {
-        throw std::runtime_error(error);
+    std::vector<Bf16> read(const char* error) const {
+        auto host = values.download(stream);
+        if (!poisoned(host, 0, 1, sentinel) ||
+            !poisoned(host, channels + 1, host.size(), sentinel) ||
+            std::any_of(host.begin() + 1, host.end() - 1,
+                        [](Bf16 value) { return __bfloat16_as_ushort(value) == 0xa5a5; })) {
+            throw std::runtime_error(error);
+        }
+        return host;
     }
-    return host;
-}
-
-Output replay(Mxfp8KvCache cache, Mxfp8PageTable pages, int last, const Bf16* query, Bf16* output,
-              decoder::ExactGqaWorkspace workspace, bool prefill, cudaStream_t stream) {
-    check(cudaMemsetAsync(output, 0xa5, sizeof(Output), stream));
-    check(decoder::exact_decode_gqa_attention(cache, pages, last, query, output + 1, workspace,
-                                              stream, 0, prefill));
-    return download_output(output, stream, "Short prefill output or canaries were incomplete");
-}
+};
 
 void check_draft_replay(Mxfp8KvCache cache, Mxfp8PageTable pages, const Bf16* query,
-                        Bf16* output, float* scores, cudaStream_t stream) {
+                        const DecodeOutput& output, float* scores, cudaStream_t stream) {
     constexpr int short_capacity = 5173;
     constexpr int chunk_capacity = 4368;
     constexpr std::array<std::uint8_t, 4> codes{0x34, 0xb0, 0x39, 0x42};
@@ -66,15 +63,12 @@ void check_draft_replay(Mxfp8KvCache cache, Mxfp8PageTable pages, const Bf16* qu
     }
     check(cudaMemcpyAsync(cache.value_payload, varied_values.data(), payload_bytes,
                           cudaMemcpyHostToDevice, stream));
-    const auto download = [&] {
-        return download_output(output, stream, "Draft replay output or canaries were incomplete");
-    };
+    constexpr auto incomplete = "Draft replay output or canaries were incomplete";
     DeviceBuffer<std::uint8_t> offset_values(payload_bytes + 3);
     for (const int visible : {5174, 5173, 257, 256, 8, 7, 8192}) {
-        check(cudaMemsetAsync(output, 0xa5, sizeof(Output), stream));
-        check(mxfp8_gqa_attention(cache, pages, visible, visible - 1, 1, query, output + 1,
+        check(mxfp8_gqa_attention(cache, pages, visible, visible - 1, 1, query, output.reset(),
                                   stream));
-        const auto expected = download();
+        const auto expected = output.read(incomplete);
         for (const int offset : {0, 1, 2, 3}) {
             auto variant = cache;
             if (offset != 0) {
@@ -84,23 +78,19 @@ void check_draft_replay(Mxfp8KvCache cache, Mxfp8PageTable pages, const Bf16* qu
             }
             for (const int capacity : {short_capacity, chunk_capacity, chunk_capacity - 1}) {
                 const decoder::ExactGqaWorkspace workspace{scores, capacity};
-                check(cudaMemsetAsync(output, 0xa5, sizeof(Output), stream));
                 std::printf("Draft V alignment visible=%d capacity=%d offset=%d\n",
                             visible, capacity, offset);
                 std::fflush(stdout);
-                check(decoder::mtp_gqa_attention(variant, pages, visible - 1, query, output + 1,
+                check(decoder::mtp_gqa_attention(variant, pages, visible - 1, query, output.reset(),
                                                  workspace, stream));
-                if (download() != expected) {
-                    throw std::runtime_error("Draft replay differs bitwise from direct attention");
-                }
+                require_same(output.read(incomplete), expected,
+                             "Draft replay differs bitwise from direct attention");
             }
             if (visible == 257) {
-                check(cudaMemsetAsync(output, 0xa5, sizeof(Output), stream));
                 check(decoder::vector_decode_gqa_attention(
-                    variant, pages, visible - 1, query, output + 1, {scores, visible}, stream));
-                if (download() != expected) {
-                    throw std::runtime_error("Vector decode differs bitwise from direct attention");
-                }
+                    variant, pages, visible - 1, query, output.reset(), {scores, visible}, stream));
+                require_same(output.read(incomplete), expected,
+                             "Vector decode differs bitwise from direct attention");
             }
         }
     }
@@ -115,12 +105,8 @@ void check_mixed_staged_heads(cudaStream_t stream) {
     constexpr auto elements = std::ptrdiff_t{rows} * channels;
     const DeviceBuffer<std::uint8_t> payload(pages * mxfp8_payload_bytes_per_page);
     const DeviceBuffer<std::uint8_t> scales(pages * mxfp8_scale_bytes_per_page);
-    const DeviceBuffer<std::int32_t> mapping(pages);
+    const Pages mapping{identity_page_mapping(pages), stream};
     const DeviceBuffer<Bf16> queries(elements);
-    std::array<std::int32_t, pages> page_table{};
-    for (int page = 0; page < pages; ++page)
-        page_table[page] = page;
-    mapping.upload(page_table.data(), stream);
     payload.fill(0, stream);
     scales.fill(127, stream);
     queries.fill(0, stream);
@@ -132,10 +118,10 @@ void check_mixed_staged_heads(cudaStream_t stream) {
     auto rank_cache = cache;
     rank_cache.kv_heads = gqa_rank_geometry.kv_heads;
     const decoder::PagedPrefillSequence full{
-        cache, {mapping.get(), pages}, position, rows, queries.get(), output.get(),
+        cache, mapping.view(), position, rows, queries.get(), output.get(),
     };
     const decoder::PagedPrefillSequence rank{
-        rank_cache, {mapping.get(), pages}, position, rows, queries.get(), output.get() + elements,
+        rank_cache, mapping.view(), position, rows, queries.get(), output.get() + elements,
     };
     std::array lanes{full, rank};
     for (int order = 0; order < 2; ++order) {
@@ -167,41 +153,28 @@ void check_tiled_prefill_scales(cudaStream_t stream) {
     constexpr auto page_payload = mxfp8_payload_bytes_per_page;
     constexpr auto page_scales = mxfp8_scale_bytes_per_page;
     constexpr auto elements = std::size_t{rows} * channels;
-    const DeviceBuffer<std::int32_t> mapping(2);
-    constexpr std::array<std::int32_t, 2> host_mapping{1, 0};
-    mapping.upload(host_mapping.data(), stream);
-    const DeviceBuffer<std::uint8_t> keys(physical_pages * page_payload);
-    const DeviceBuffer<std::uint8_t> values(physical_pages * page_payload);
-    const DeviceBuffer<std::uint8_t> key_scales(physical_pages * page_scales);
-    const DeviceBuffer<std::uint8_t> value_scales(physical_pages * page_scales);
-    const Mxfp8KvCache cache{
-        keys.get(), values.get(), key_scales.get(), value_scales.get(), physical_pages,
-    };
-    const Mxfp8PageTable pages{mapping.get(), 2};
+    const Pages pages{{1, 0}, stream};
+    const RawCache raw{physical_pages};
+    const auto cache = raw.view();
     const DeviceBuffer<Bf16> queries(elements);
     const DeviceBuffer<Bf16> direct(elements);
     const DeviceBuffer<Bf16> tiled(elements);
     const auto host_queries = make_queries(first, rows);
     queries.upload(host_queries, stream);
-    check(cudaMemsetAsync(keys.get(), 0, 2 * page_payload, stream));
-    check(cudaMemsetAsync(key_scales.get(), 127, 2 * page_scales, stream));
-    std::vector<Bf16> expected(elements);
-    std::vector<Bf16> actual(elements);
+    check(cudaMemsetAsync(cache.key_payload, 0, 2 * page_payload, stream));
+    check(cudaMemsetAsync(cache.key_scales, 127, 2 * page_scales, stream));
     for (const auto [exponent, payload] : {std::pair{0, 0x38U}, std::pair{255, 0x01U}}) {
-        check(
-            cudaMemsetAsync(values.get(), static_cast<int>(payload | 0x80U), page_payload, stream));
-        check(cudaMemsetAsync(values.get() + page_payload, static_cast<int>(payload), page_payload,
+        check(cudaMemsetAsync(cache.value_payload, static_cast<int>(payload | 0x80U), page_payload,
                               stream));
-        check(cudaMemsetAsync(value_scales.get(), exponent, 2 * page_scales, stream));
-        check(mxfp8_gqa_attention(cache, pages, first + rows, first, rows, queries.get(),
+        check(cudaMemsetAsync(cache.value_payload + page_payload, static_cast<int>(payload),
+                              page_payload, stream));
+        check(cudaMemsetAsync(cache.value_scales, exponent, 2 * page_scales, stream));
+        check(mxfp8_gqa_attention(cache, pages.view(), first + rows, first, rows, queries.get(),
                                   direct.get(), stream));
-        check(decoder::tensor_core_prefill_gqa(cache, pages, first, rows, queries.get(),
+        check(decoder::tensor_core_prefill_gqa(cache, pages.view(), first, rows, queries.get(),
                                                tiled.get(), stream));
-        check(cudaMemcpyAsync(expected.data(), direct.get(), elements * sizeof(Bf16),
-                              cudaMemcpyDeviceToHost, stream));
-        check(cudaMemcpyAsync(actual.data(), tiled.get(), elements * sizeof(Bf16),
-                              cudaMemcpyDeviceToHost, stream));
-        check(cudaStreamSynchronize(stream));
+        const auto expected = direct.download(stream);
+        const auto actual = tiled.download(stream);
         const float first_value = __bfloat162float(expected.front());
         if (!std::isfinite(first_value) || first_value <= 0.0F ||
             std::memcmp(actual.data(), expected.data(), elements * sizeof(Bf16)) != 0) {
@@ -213,52 +186,44 @@ void check_tiled_prefill_scales(cudaStream_t stream) {
 }
 
 void check_short_prefill_replay(cudaStream_t stream) {
-    DeviceBuffer<std::uint8_t> keys(payload_bytes), values(payload_bytes);
+    const RawCache raw{page_count};
     DeviceBuffer<std::uint8_t> offset(payload_bytes + 1);
-    DeviceBuffer<std::uint8_t> key_scales(scale_bytes), value_scales(scale_bytes);
+    const Pages pages{reverse_page_mapping({page_count, page_count}), stream};
     DeviceBuffer<std::uint8_t> scale_offset(scale_bytes + 1);
-    DeviceBuffer<std::int32_t> mapping(page_count);
-    DeviceBuffer<Bf16> query(channels), output(channels + 2);
+    const DeviceBuffer<Bf16> query(channels);
+    const DecodeOutput output{stream};
     DeviceBuffer<float> scores(capacity * mxfp8_query_heads);
-    std::array<std::int32_t, page_count> reversed;
-    for (int page = 0; page < page_count; ++page) {
-        reversed[page] = page_count - 1 - page;
-    }
-    mapping.upload(reversed.data(), stream);
-    keys.fill(0x30, stream);
-    values.fill(0x34, stream);
-    key_scales.fill(127, stream);
-    value_scales.fill(127, stream);
+    raw.fill(0x30, 0x34, stream);
+    const auto cache = raw.view();
     query.fill(0x3f, stream);
     constexpr auto token_bytes = mxfp8_payload_bytes_per_page / mxfp8_page_size;
-    check(cudaMemsetAsync(keys.get(), 0x40, token_bytes, stream));
-    check(cudaMemsetAsync(values.get(), 0x42, token_bytes, stream));
-    check(cudaMemsetAsync(values.get() + token_bytes, 0x7e,
+    check(cudaMemsetAsync(cache.key_payload, 0x40, token_bytes, stream));
+    check(cudaMemsetAsync(cache.value_payload, 0x42, token_bytes, stream));
+    check(cudaMemsetAsync(cache.value_payload + token_bytes, 0x7e,
                           mxfp8_payload_bytes_per_page - token_bytes, stream));
-    check(cudaMemsetAsync(value_scales.get(), 128, mxfp8_groups, stream));
-    check(cudaMemcpyAsync(offset.get() + 1, values.get(), payload_bytes, cudaMemcpyDeviceToDevice,
-                          stream));
-    check(cudaMemcpyAsync(scale_offset.get() + 1, value_scales.get(), scale_bytes,
+    check(cudaMemsetAsync(cache.value_scales, 128, mxfp8_groups, stream));
+    check(cudaMemcpyAsync(offset.get() + 1, cache.value_payload, payload_bytes,
                           cudaMemcpyDeviceToDevice, stream));
-    const Mxfp8PageTable pages{mapping.get(), page_count};
-    const Mxfp8KvCache cache{keys.get(), values.get(), key_scales.get(), value_scales.get(),
-                             page_count};
+    check(cudaMemcpyAsync(scale_offset.get() + 1, cache.value_scales, scale_bytes,
+                          cudaMemcpyDeviceToDevice, stream));
     auto unaligned_values = cache;
     unaligned_values.value_payload = offset.get() + 1;
     auto unaligned_scales = cache;
     unaligned_scales.value_scales = scale_offset.get() + 1;
     const decoder::ExactGqaWorkspace workspace{scores.get(), capacity};
+    const auto replay = [&](Mxfp8KvCache variant, int last, bool prefill) {
+        check(decoder::exact_decode_gqa_attention(variant, pages.view(), last, query.get(),
+                                                  output.reset(), workspace, stream, 0, prefill));
+        return output.read("Short prefill output or canaries were incomplete");
+    };
     for (const int last : {position - 2, position - 1, position}) {
-        const auto expected =
-            replay(cache, pages, last, query.get(), output.get(), workspace, false, stream);
+        const auto expected = replay(cache, last, false);
         for (auto variant : {cache, unaligned_values, unaligned_scales}) {
-            if (replay(variant, pages, last, query.get(), output.get(), workspace, true, stream) !=
-                expected) {
-                throw std::runtime_error("Short prefill differs bitwise from exact replay");
-            }
+            require_same(replay(variant, last, true), expected,
+                         "Short prefill differs bitwise from exact replay");
         }
     }
-    check_draft_replay(unaligned_scales, pages, query.get(), output.get(), scores.get(), stream);
+    check_draft_replay(unaligned_scales, pages.view(), query.get(), output, scores.get(), stream);
 }
 
 void check_mixed_grouped_prefill(cudaStream_t stream) {
@@ -270,24 +235,19 @@ void check_mixed_grouped_prefill(cudaStream_t stream) {
     DeviceBuffer<std::uint8_t> keys(pages * mxfp8_payload_bytes_per_page);
     DeviceBuffer<std::uint8_t> values(pages * mxfp8_payload_bytes_per_page);
     DeviceBuffer<std::uint8_t> scales(pages * mxfp8_scale_bytes_per_page);
-    DeviceBuffer<std::int32_t> mapping(pages);
+    const Pages mapping{identity_page_mapping(pages), stream};
     DeviceBuffer<Bf16> query(elements);
     DeviceBuffer<Bf16> output(lanes * elements);
-    std::array<std::int32_t, pages> page_table{};
-    for (int page = 0; page < pages; ++page)
-        page_table[page] = page;
-    mapping.upload(page_table.data(), stream);
     keys.fill(0, stream);
     values.fill(0x38, stream);
     scales.fill(127, stream);
     query.fill(0, stream);
-    std::vector<Bf16> actual(lanes * elements);
     for (const int start : {0, position}) {
         std::array<decoder::PagedPrefillSequence, lanes> batch{};
         for (int lane = 0; lane < lanes; ++lane) {
             batch[lane] = {
                 {keys.get(), values.get(), scales.get(), scales.get(), pages},
-                {mapping.get(), pages},
+                mapping.view(),
                 start,
                 rows,
                 query.get(),
@@ -300,14 +260,10 @@ void check_mixed_grouped_prefill(cudaStream_t stream) {
                                                                            requests.size(), stream);
         };
         const auto capture = [&](const auto& requests, bool admitted) {
-            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            Graph graph(stream);
             const auto status = launch(requests);
-            cudaGraph_t graph = nullptr;
-            check(cudaStreamEndCapture(stream, &graph));
-            std::size_t nodes = 0;
-            const auto counted = cudaGraphGetNodes(graph, nullptr, &nodes);
-            check(cudaGraphDestroy(graph));
-            check(counted);
+            check(graph.end_capture(stream));
+            const auto nodes = graph.node_count("Count grouped prefill nodes");
             if (status.has_value() != admitted || (status && *status != cudaSuccess) ||
                 nodes != static_cast<std::size_t>(admitted)) {
                 throw std::runtime_error("Grouped prefill admission disagrees with KV heads");
@@ -328,9 +284,7 @@ void check_mixed_grouped_prefill(cudaStream_t stream) {
                 request.cache, request.pages, request.position, request.rows, request.queries,
                 request.output, stream, decoder::PairedPrefillScratch{}));
         }
-        check(cudaMemcpyAsync(actual.data(), output.get(), actual.size() * sizeof(Bf16),
-                              cudaMemcpyDeviceToHost, stream));
-        check(cudaStreamSynchronize(stream));
+        const auto actual = output.download(stream);
         for (const auto& request : batch) {
             const auto begin = actual.begin() + (request.output - output.get());
             const auto active = elements * request.cache.kv_heads / mxfp8_kv_heads;

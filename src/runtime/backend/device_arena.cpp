@@ -9,7 +9,9 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -69,34 +71,38 @@ class ArenaDevice {
     bool switched_ = false;
 };
 
+struct ReleaseBacking {
+    void operator()(void* pointer) const noexcept {
+        report(cudaFree(pointer), "Destroy CUDA arena backing");
+    }
+};
+
 struct Regions {
-    void* base = nullptr;
+    std::unique_ptr<void, ReleaseBacking> backing;
     std::size_t bytes = 0;
     std::size_t available = 0;
     std::map<std::size_t, std::size_t> free;
     std::map<std::size_t, std::size_t> occupied;
 
-    void open(std::size_t size) {
+    explicit Regions(std::size_t size = 0) {
         if (size == 0)
             return;
         free.emplace(0, size);
+        void* base = nullptr;
         check(cudaMalloc(&base, size), "Create CUDA arena backing");
+        backing.reset(base);
         bytes = available = size;
-    }
-
-    void close() const noexcept {
-        if (base != nullptr)
-            report(cudaFree(base), "Destroy CUDA arena backing");
     }
 
     bool contains(const void* pointer) const {
         const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-        const auto first = reinterpret_cast<std::uintptr_t>(base);
+        const auto first = reinterpret_cast<std::uintptr_t>(backing.get());
         return address >= first && address - first < bytes;
     }
 
     std::size_t offset(const void* pointer) const {
-        return reinterpret_cast<std::uintptr_t>(pointer) - reinterpret_cast<std::uintptr_t>(base);
+        return reinterpret_cast<std::uintptr_t>(pointer) -
+               reinterpret_cast<std::uintptr_t>(backing.get());
     }
 
     void* take(std::size_t count) {
@@ -113,7 +119,7 @@ struct Regions {
             free.insert(std::move(remainder));
         }
         available -= count;
-        return static_cast<std::byte*>(base) + start;
+        return static_cast<std::byte*>(backing.get()) + start;
     }
 
     void give(void* pointer) noexcept {
@@ -180,24 +186,27 @@ struct DeviceArena::State {
 
     ~State() {
         const ArenaDevice selected(device);
-        if (selected.status != cudaSuccess) {
-            report(selected.status, "Select device to destroy CUDA arena");
-            return;
+        auto status = selected.status;
+        if (status != cudaSuccess) {
+            report(status, "Select device to destroy CUDA arena");
+        } else if (!deferred.empty() || unsafe_release) {
+            status = cudaDeviceSynchronize();
+            report(status, "Drain CUDA arena before teardown");
         }
-        if (!deferred.empty() || unsafe_release) {
-            const auto status = cudaDeviceSynchronize();
-            if (status != cudaSuccess) {
-                report(status, "Drain CUDA arena before teardown");
-                return;
-            }
+        if (status == cudaSuccess) {
+            for (const auto& entry : deferred)
+                report(cudaEventDestroy(entry.event), "Destroy arena event");
         }
-        for (const auto& entry : deferred) {
-            report(cudaEventDestroy(entry.event), "Destroy arena event");
-        }
-        cache.close();
-        general.close();
-        for (const auto& region : startup)
-            region.close();
+        const auto dispose = [status](Regions& region) {
+            if (status == cudaSuccess)
+                region.backing.reset();
+            else
+                std::ignore = region.backing.release();
+        };
+        dispose(cache);
+        dispose(general);
+        for (auto& region : startup)
+            dispose(region);
     }
 
     std::size_t remaining() const {
@@ -225,13 +234,7 @@ struct DeviceArena::State {
             throw CudaError(cudaErrorMemoryAllocation, "Lease startup CUDA model storage");
         }
         const auto backing = std::min(limit, std::max(minimum, startup_backing));
-        startup.emplace_back();
-        try {
-            startup.back().open(backing);
-        } catch (...) {
-            startup.pop_back();
-            throw;
-        }
+        startup.emplace_back(backing);
         charged += backing;
         return startup.back().take(bytes);
     }
@@ -381,15 +384,10 @@ void DeviceArena::commit(std::size_t cache_bytes) {
     check(selected.status, "Select device to reserve CUDA arena backing");
     const auto amount = align_down(state_->remaining(), backing_alignment);
     const auto cache_amount = align_down(std::min(cache_bytes, amount), backing_alignment);
-    try {
-        state_->general.open(amount - cache_amount);
-        state_->cache.open(cache_amount);
-    } catch (...) {
-        state_->general.close();
-        state_->general = {};
-        state_->cache = {};
-        throw;
-    }
+    Regions general(amount - cache_amount);
+    Regions cache(cache_amount);
+    state_->general = std::move(general);
+    state_->cache = std::move(cache);
     state_->committed = true;
 }
 
@@ -537,7 +535,7 @@ ArenaAddress DeviceArena::export_address(const void* pointer, std::size_t bytes)
     if (inside >= block->second || bytes > block->second - inside) {
         throw std::invalid_argument("CUDA IPC span exceeds its cache lease");
     }
-    return {state_->cache.base, state_->cache.bytes, offset};
+    return {state_->cache.backing.get(), state_->cache.bytes, offset};
 }
 
 }

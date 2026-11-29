@@ -98,9 +98,13 @@ bool detach_exported_block(DeviceBlock& block) {
 }
 
 struct Allocations::State {
-    struct BatchGraph {
+    struct Graph {
         cudaGraph_t capture = nullptr;
         cudaGraphExec_t executable = nullptr;
+    };
+
+    struct GraphSlot {
+        Graph graph;
         bool disabled = false;
     };
 
@@ -164,8 +168,10 @@ struct Allocations::State {
     CleanupError release_selected(std::shared_ptr<const void>& drained_owners);
     CleanupError release(std::shared_ptr<const void>& drained_owners);
     CleanupError failure(CleanupError error);
-    CleanupError destroy_capture(cudaGraph_t& handle);
-    CleanupError destroy_executable(cudaGraphExec_t& handle);
+    template <typename Handle, typename Destroy>
+    CleanupError destroy_handle(Handle& handle, Destroy destroy, const char* operation);
+    CleanupError destroy_capture(Graph& graph);
+    CleanupError destroy_graph(Graph& graph);
 
     template <typename Element>
     CleanupError release_pinned(Element*& pointer, const char* operation) {
@@ -180,9 +186,8 @@ struct Allocations::State {
     RequestBlockCache* cache;
     std::shared_ptr<DeviceArena> arena;
     cudaStream_t stream = nullptr;
-    cudaGraph_t capture = nullptr;
-    cudaGraphExec_t graph = nullptr;
-    std::array<BatchGraph, batch_graph_slots + verification_graph_slots> batch_graphs{};
+    Graph graph;
+    std::array<GraphSlot, batch_graph_slots + verification_graph_slots> batch_graphs{};
     bool verification_graph_incomplete = false;
     bool uncertain_stream = false;
     bool uncertain_graph = false;
@@ -205,30 +210,31 @@ CleanupError Allocations::State::failure(CleanupError error) {
     return error;
 }
 
-CleanupError Allocations::State::destroy_capture(cudaGraph_t& handle) {
-    if (handle) {
-        const CleanupError error{cudaGraphDestroy(handle), "Destroy decode capture graph"};
-        if (error) {
-            uncertain_graph = true;
-            uncertain = error;
-            return failure(error);
-        }
-        handle = nullptr;
+template <typename Handle, typename Destroy>
+CleanupError Allocations::State::destroy_handle(Handle& handle, Destroy destroy,
+                                                const char* operation) {
+    if (handle == nullptr)
+        return {};
+    const CleanupError error{destroy(handle), operation};
+    if (error) {
+        uncertain_graph = true;
+        uncertain = error;
+        return failure(error);
     }
+    handle = nullptr;
     return {};
 }
 
-CleanupError Allocations::State::destroy_executable(cudaGraphExec_t& handle) {
-    if (handle) {
-        const CleanupError error{cudaGraphExecDestroy(handle), "Destroy decode executable graph"};
-        if (error) {
-            uncertain_graph = true;
-            uncertain = error;
-            return failure(error);
-        }
-        handle = nullptr;
+CleanupError Allocations::State::destroy_capture(Graph& graph) {
+    return destroy_handle(graph.capture, cudaGraphDestroy, "Destroy decode capture graph");
+}
+
+CleanupError Allocations::State::destroy_graph(Graph& graph) {
+    if (const auto error = destroy_handle(graph.executable, cudaGraphExecDestroy,
+                                          "Destroy decode executable graph")) {
+        return error;
     }
-    return {};
+    return destroy_capture(graph);
 }
 
 CleanupError Allocations::State::close_stream(std::shared_ptr<const void>& drained_owners) {
@@ -239,17 +245,11 @@ CleanupError Allocations::State::close_stream(std::shared_ptr<const void>& drain
     if (sync) {
         return failure(sync);
     }
-    if (const auto error = destroy_executable(graph)) {
-        return error;
-    }
-    if (const auto error = destroy_capture(capture)) {
+    if (const auto error = destroy_graph(graph)) {
         return error;
     }
     for (auto& batch : batch_graphs) {
-        if (const auto error = destroy_executable(batch.executable)) {
-            return error;
-        }
-        if (const auto error = destroy_capture(batch.capture)) {
+        if (const auto error = destroy_graph(batch.graph)) {
             return error;
         }
     }
@@ -514,22 +514,24 @@ ExactGqaWorkspace Allocations::prepare_singleton_scores() {
 
 cudaStream_t Allocations::stream() const { return state_->stream; }
 
-cudaGraphExec_t Allocations::graph() const { return state_->graph; }
+cudaGraphExec_t Allocations::graph() const {
+    return state_->graph.executable;
+}
 
 void Allocations::capture_graph(const std::function<void()>& enqueue) {
     const auto stream = state_->stream;
+    auto& graph = state_->graph;
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
           "Begin decode graph capture");
     try {
         enqueue();
     } catch (...) {
-        report_cleanup(cudaStreamEndCapture(stream, &state_->capture),
+        report_cleanup(cudaStreamEndCapture(stream, &graph.capture),
                        "End interrupted decode graph capture");
         throw;
     }
-    check(cudaStreamEndCapture(stream, &state_->capture), "End decode graph capture");
-    check(cudaGraphInstantiate(&state_->graph, state_->capture, 0),
-          "Instantiate decode graph");
+    check(cudaStreamEndCapture(stream, &graph.capture), "End decode graph capture");
+    check(cudaGraphInstantiate(&graph.executable, graph.capture, 0), "Instantiate decode graph");
 }
 
 bool Allocations::replay_batch_graph(int width, const std::function<void()>& prepare,
@@ -556,8 +558,7 @@ void Allocations::reset_verification_graph(int slot) {
 
 void Allocations::reset_graph_slot(int index) {
     auto& batch = state_->batch_graphs.at(index);
-    state_->destroy_executable(batch.executable).raise();
-    state_->destroy_capture(batch.capture).raise();
+    state_->destroy_graph(batch.graph).raise();
     batch.disabled = false;
 }
 
@@ -568,6 +569,7 @@ bool Allocations::replay_graph_slot(int index, int width, const std::function<vo
     if (batch.disabled) {
         return false;
     }
+    auto& graph = batch.graph;
     const auto stream = state_->stream;
     const auto fallback = [&](cudaError_t rejected, const char* operation) {
         const auto previous = cudaGetLastError();
@@ -580,8 +582,7 @@ bool Allocations::replay_graph_slot(int index, int width, const std::function<vo
             check(rejected, operation);
         }
         check(cudaStreamSynchronize(stream), "Drain stream before eager batch fallback");
-        state_->destroy_executable(batch.executable).raise();
-        state_->destroy_capture(batch.capture).raise();
+        state_->destroy_graph(graph).raise();
         batch.disabled = true;
         if (target_verify) {
             state_->verification_graph_incomplete = false;
@@ -591,7 +592,7 @@ bool Allocations::replay_graph_slot(int index, int width, const std::function<vo
                   << (target_verify ? "target verification" : "batch decode") << '\n';
         return false;
     };
-    if (!batch.executable) {
+    if (graph.executable == nullptr) {
         check(cudaGetLastError(), "Check CUDA error before batch graph capture");
         try {
             prepare();
@@ -617,16 +618,16 @@ bool Allocations::replay_graph_slot(int index, int width, const std::function<vo
         } catch (const CudaError& error) {
             enqueue_status = error.status;
             if (!capture_rejected(enqueue_status)) {
-                report_cleanup(cudaStreamEndCapture(stream, &batch.capture),
+                report_cleanup(cudaStreamEndCapture(stream, &graph.capture),
                                "End failed batch graph capture");
                 throw;
             }
         } catch (...) {
-            report_cleanup(cudaStreamEndCapture(stream, &batch.capture),
+            report_cleanup(cudaStreamEndCapture(stream, &graph.capture),
                            "End interrupted batch graph capture");
             throw;
         }
-        const auto ended = cudaStreamEndCapture(stream, &batch.capture);
+        const auto ended = cudaStreamEndCapture(stream, &graph.capture);
         if (capture_rejected(ended)) {
             return fallback(ended, "End batch graph capture");
         }
@@ -634,12 +635,12 @@ bool Allocations::replay_graph_slot(int index, int width, const std::function<vo
         if (enqueue_status != cudaSuccess) {
             return fallback(enqueue_status, "Record batch graph");
         }
-        const auto built = cudaGraphInstantiate(&batch.executable, batch.capture, 0);
+        const auto built = cudaGraphInstantiate(&graph.executable, graph.capture, 0);
         if (capture_rejected(built) || built == cudaErrorInvalidValue) {
             return fallback(built, "Instantiate batch graph");
         }
         check(built, "Instantiate batch graph");
-        state_->destroy_capture(batch.capture).raise();
+        state_->destroy_capture(graph).raise();
         if (target_verify) {
             state_->verification_graph_incomplete = false;
         }
@@ -650,7 +651,7 @@ bool Allocations::replay_graph_slot(int index, int width, const std::function<vo
         return false;
     }
     check(cudaGetLastError(), "Check CUDA error before batch graph launch");
-    const auto launched = cudaGraphLaunch(batch.executable, stream);
+    const auto launched = cudaGraphLaunch(graph.executable, stream);
     if (target_verify && launched != cudaSuccess) {
         state_->verification_graph_incomplete = true;
     } else if (launched == cudaErrorInvalidValue || launched == cudaErrorInvalidResourceHandle ||
@@ -708,8 +709,7 @@ void Allocations::recycle_after_completion() {
 }
 
 void Allocations::discard_graph() {
-    state_->destroy_executable(state_->graph).raise();
-    state_->destroy_capture(state_->capture).raise();
+    state_->destroy_graph(state_->graph).raise();
 }
 
 std::shared_ptr<const void> Allocations::retain_block(const void* pointer) const {

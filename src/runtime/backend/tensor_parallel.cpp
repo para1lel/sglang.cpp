@@ -126,6 +126,9 @@ struct TensorParallel::State {
     std::map<std::size_t, ArWidthEntry> ar_widths;
     std::set<std::size_t> logged_widths;
 
+    template <typename Enqueue>
+    ncclResult_t run_group(const char* operation, const Enqueue& enqueue);
+
     void enqueue_nccl_allreduce(__nv_bfloat16* const buffers[], const cudaStream_t streams[],
                                 std::size_t count);
     void bump_transport_width(std::size_t count, std::size_t payload, bool vendor,
@@ -163,33 +166,35 @@ struct TensorParallel::State {
     }
 };
 
-void TensorParallel::State::enqueue_nccl_allreduce(__nv_bfloat16* const buffers[],
-                                                   const cudaStream_t streams[],
-                                                   std::size_t count) {
-    check_nccl(ncclGroupStart(), "Open the NCCL operation group");
+template <typename Enqueue>
+ncclResult_t TensorParallel::State::run_group(const char* operation, const Enqueue& enqueue) {
+    check_nccl(ncclGroupStart(), operation);
     try {
-        CallerDevice device_scope;
+        CallerDevice caller;
         for (std::size_t rank = 0; rank < devices.size(); ++rank) {
-            device_scope.select(devices[rank], "Select a tensor-parallel device");
-            const ncclResult_t status =
-                ncclAllReduce(buffers[rank], buffers[rank], count, ncclBfloat16, ncclSum,
-                              comms[rank], streams[rank]);
-            if (status != ncclSuccess) {
-                throw std::runtime_error(std::string("Enqueue the NCCL BF16 allreduce: ") +
-                                         ncclGetErrorString(status));
-            }
+            caller.select(devices[rank], "Select a tensor-parallel device");
+            enqueue(rank);
         }
     } catch (...) {
         (void)ncclGroupEnd();
         failed = true;
         throw;
     }
-    const ncclResult_t grouped = ncclGroupEnd();
-    if (grouped != ncclSuccess) {
+    const auto status = ncclGroupEnd();
+    if (status != ncclSuccess)
         failed = true;
-        throw std::runtime_error(std::string("Close the NCCL operation group: ") +
-                                 ncclGetErrorString(grouped));
-    }
+    return status;
+}
+
+void TensorParallel::State::enqueue_nccl_allreduce(__nv_bfloat16* const buffers[],
+                                                   const cudaStream_t streams[],
+                                                   std::size_t count) {
+    const auto status = run_group("Open the NCCL operation group", [&](std::size_t rank) {
+        check_nccl(ncclAllReduce(buffers[rank], buffers[rank], count, ncclBfloat16, ncclSum,
+                                 comms[rank], streams[rank]),
+                   "Enqueue the NCCL BF16 allreduce");
+    });
+    check_nccl(status, "Close the NCCL operation group");
 }
 
 void TensorParallel::State::bump_transport_width(std::size_t count, std::size_t payload,
@@ -373,23 +378,14 @@ TensorParallel::TensorParallel(std::vector<int> devices) : state_(new State) {
     check_nccl(ncclGetUniqueId(&id), "Create an NCCL communicator id");
     state_->comms.assign(ranks, nullptr);
 
-    check_nccl(ncclGroupStart(), "Open the NCCL communicator group");
     ncclResult_t first = ncclSuccess;
-    try {
-        CallerDevice device_scope;
-        for (std::size_t rank = 0; rank < ranks; ++rank) {
-            device_scope.select(state_->devices[rank], "Select a tensor-parallel device");
-            const ncclResult_t status =
-                ncclCommInitRank(&state_->comms[rank], static_cast<int>(ranks), id,
-                                 static_cast<int>(rank));
-            if (status != ncclSuccess && first == ncclSuccess) first = status;
-        }
-    } catch (...) {
-        (void)ncclGroupEnd();
-        state_->failed = true;
-        throw;
-    }
-    const ncclResult_t grouped = ncclGroupEnd();
+    const auto grouped =
+        state_->run_group("Open the NCCL communicator group", [&](std::size_t rank) {
+            const auto status = ncclCommInitRank(&state_->comms[rank], static_cast<int>(ranks), id,
+                                                 static_cast<int>(rank));
+            if (status != ncclSuccess && first == ncclSuccess)
+                first = status;
+        });
     if (first != ncclSuccess || grouped != ncclSuccess) {
         state_->failed = true;
         throw std::runtime_error(std::string("Initialize NCCL tensor-parallel communicators: ") +
@@ -602,23 +598,11 @@ void TensorParallel::allgather_bf16(const __nv_bfloat16* const input[],
     }
     ensure_healthy();
     validate_collective_streams(state_->devices, streams, ranks);
-    check_nccl(ncclGroupStart(), "Open NCCL allgather group");
-    try {
-        CallerDevice scope;
-        for (std::size_t rank = 0; rank < ranks; ++rank) {
-            scope.select(state_->devices[rank], "Select a tensor-parallel device");
-            check_nccl(ncclAllGather(input[rank], output[rank], rank_elements, ncclBfloat16,
-                                     state_->comms[rank], streams[rank]),
-                       "Enqueue NCCL BF16 allgather");
-        }
-    } catch (...) {
-        (void)ncclGroupEnd();
-        state_->failed = true;
-        throw;
-    }
-    const auto status = ncclGroupEnd();
-    if (status != ncclSuccess)
-        state_->failed = true;
+    const auto status = state_->run_group("Open NCCL allgather group", [&](std::size_t rank) {
+        check_nccl(ncclAllGather(input[rank], output[rank], rank_elements, ncclBfloat16,
+                                 state_->comms[rank], streams[rank]),
+                   "Enqueue NCCL BF16 allgather");
+    });
     check_nccl(status, "Close NCCL allgather group");
 }
 
@@ -642,30 +626,12 @@ void TensorParallel::broadcast_int32(std::int32_t* const buffers[], const cudaSt
     ensure_healthy();
     validate_collective_streams(state_->devices, streams, ranks);
 
-    check_nccl(ncclGroupStart(), "Open the NCCL operation group");
-    try {
-        CallerDevice device_scope;
-        for (std::size_t rank = 0; rank < ranks; ++rank) {
-            device_scope.select(state_->devices[rank], "Select a tensor-parallel device");
-            const ncclResult_t status =
-                ncclBroadcast(buffers[rank], buffers[rank], count, ncclInt32, root,
-                              state_->comms[rank], streams[rank]);
-            if (status != ncclSuccess) {
-                throw std::runtime_error(std::string("Enqueue the NCCL int32 broadcast: ") +
-                                         ncclGetErrorString(status));
-            }
-        }
-    } catch (...) {
-        (void)ncclGroupEnd();
-        state_->failed = true;
-        throw;
-    }
-    const ncclResult_t grouped = ncclGroupEnd();
-    if (grouped != ncclSuccess) {
-        state_->failed = true;
-        throw std::runtime_error(std::string("Close the NCCL operation group: ") +
-                                 ncclGetErrorString(grouped));
-    }
+    const auto status = state_->run_group("Open the NCCL operation group", [&](std::size_t rank) {
+        check_nccl(ncclBroadcast(buffers[rank], buffers[rank], count, ncclInt32, root,
+                                 state_->comms[rank], streams[rank]),
+                   "Enqueue the NCCL int32 broadcast");
+    });
+    check_nccl(status, "Close the NCCL operation group");
 }
 
 bool TensorParallel::graph_eligible() const noexcept { return nccl_supports_cuda_graphs; }

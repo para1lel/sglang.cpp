@@ -221,7 +221,7 @@ void check_resident_extents() {
     second.cached_gqa_tokens = 90001;
     PrefillGrant grants[]{
         {&first, nullptr, 65536, 2432, 1024, 2432, nullptr, nullptr},
-        {&second, nullptr, 90001, 383, 1024, 383, nullptr, nullptr},
+        {&second, nullptr, 90001, 127, 1024, 127, nullptr, nullptr},
     };
     auto staging = plan_prefill_gqa_staging(0, grants, 2);
     need(staging.preferred.visible == 67968 && staging.fallback.visible == 67584 &&
@@ -245,16 +245,16 @@ void check_earlier_resident_staging() {
     const DeviceScope device(0);
     Request request(0);
     request.cached_gqa_tokens = 16383;
-    PrefillGrant grant{&request, nullptr, 16384, 384, 1024, 384, nullptr, nullptr};
+    PrefillGrant grant{&request, nullptr, 16384, 128, 1024, 128, nullptr, nullptr};
     need(plan_prefill_gqa_staging(0, &grant, 1).preferred.visible == 0,
          "Resident staging requires restored context at the residency floor");
     request.cached_gqa_tokens = 16384;
-    need(!wants_resident_gqa_staging(16384, 16383, 384) &&
-             !wants_resident_gqa_staging(16384, 16384, 383) &&
-             wants_resident_gqa_staging(16384, 16384, 384),
+    need(!wants_resident_gqa_staging(16384, 16383, 128) &&
+             !wants_resident_gqa_staging(16384, 16384, 127) &&
+             wants_resident_gqa_staging(16384, 16384, 128),
          "Resident staging changed its position or row boundary");
     const auto staging = plan_prefill_gqa_staging(0, &grant, 1);
-    need(staging.preferred.visible == 16768 && staging.preferred.resident &&
+    need(staging.preferred.visible == 16512 && staging.preferred.resident &&
              staging.fallback.visible == 0 && !staging.fallback.resident,
          "Earlier resident staging must preserve the fallback without staging");
     request.cached_gqa_tokens = 32767;
@@ -343,8 +343,8 @@ void check_tp2_prefill_plan() {
         };
         need(plan_prefill_gqa_staging(0, grants, 3).preferred.visible == 66024,
              "Resident lane extent mismatch");
-        need(wants_resident_gqa_staging(65535, 65000, 384) &&
-                 !wants_resident_gqa_staging(65535, 65000, 383),
+        need(wants_resident_gqa_staging(65535, 65000, 128) &&
+                 !wants_resident_gqa_staging(65535, 65000, 127),
              "Resident row boundary mismatch");
         second.cached_gqa_tokens = 65536;
         grants[1].rows = 991;

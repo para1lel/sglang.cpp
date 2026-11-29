@@ -43,7 +43,7 @@ inline constexpr int staged_serial_min_position = 32768;
 inline constexpr int staged_serial_max_tokens = 131072;
 inline constexpr int staged_serial_min_rows = 1024 - mxfp8_group_size;
 inline constexpr int staged_resident_min_position = 16384;
-inline constexpr int staged_resident_min_rows = 384;
+inline constexpr int staged_resident_min_rows = 128;
 
 bool wants_long_serial_staging(int position, int rows);
 

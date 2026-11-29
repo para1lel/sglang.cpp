@@ -452,12 +452,8 @@ std::optional<cudaError_t> launch_staged_requests(const decoder::PagedPrefillSeq
                                                  decoder::PairedPrefillScratch scratch) {
     const int position = sequences[0].position;
     const int kv_heads = sequences[0].cache.kv_heads;
-    constexpr int long_min_rows =
-        CausalGroup ? decoder::staged_resident_min_rows : decoder::staged_serial_min_rows;
-    constexpr int min_partial_rows = LongPage ? long_min_rows : 256;
-    constexpr int max_serial_visible = LongPage ? decoder::staged_serial_max_tokens : 32768;
-    constexpr int max_partial_visible =
-        CausalGroup ? text_attention_max_tokens : max_serial_visible;
+    constexpr int min_partial_rows = LongPage ? decoder::staged_resident_min_rows : 256;
+    constexpr int max_partial_visible = LongPage ? text_attention_max_tokens : 32768;
     constexpr int max_partial_rows = CausalGroup ? staged_causal_group_rows : flash_chunk;
     if (!StagedRange(scratch.keys, scratch.key_bytes, 1).valid() ||
         !StagedRange(scratch.values, scratch.value_bytes, 1).valid()) return std::nullopt;
@@ -607,7 +603,7 @@ std::optional<cudaError_t> decoder::try_long_serial_staged_paged_prefill(
     const PagedPrefillSequence& sequence, cudaStream_t stream, PairedPrefillScratch scratch) {
     if (sequence.cache.kv_heads != gqa_rank_geometry.kv_heads ||
         !wants_long_serial_staging(sequence.position, sequence.rows)) return std::nullopt;
-    return launch_staged_requests<1, true, false, true>(&sequence, stream, scratch);
+    return try_resident_staged_paged_prefill(sequence, stream, scratch);
 }
 
 std::optional<cudaError_t>

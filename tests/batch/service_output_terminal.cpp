@@ -7,6 +7,7 @@
 #include <iostream>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -112,19 +113,21 @@ void check_terminal(Outcome outcome, bool scored) {
             if (slot == 0 && outcome == Outcome::stop) {
                 options.stop_token_id = queued_token;
             }
+            const auto on_token = [&, slot](int token) {
+                return events.deliver(slot, ++received[slot], token);
+            };
+            std::vector<int> ids(decoder_batch_max_step_tokens, slot);
+            auto* const request_id = slot == 0 ? &id : nullptr;
             if (scored && slot == 0) {
                 options.generated_top_logprobs = 1;
-                BatchPrompt prompt;
-                prompt.prompt.assign(decoder_batch_max_step_tokens, slot);
-                prompt.options = options;
-                prompt.request_id = &id;
+                const BatchPrompt prompt{std::move(ids), options, request_id};
                 const BatchCallbacks callbacks{{}, {}, {},
                     [&](std::size_t index, const DecoderResult& result, bool terminal) {
                         require(index == 0, "Scored scalar got an unexpected batch index");
                         check_scores(result);
                         const auto delivered = static_cast<std::size_t>(received[slot]);
                         if (result.output_token_ids.size() > delivered) {
-                            events.deliver(slot, ++received[slot], result.output_token_ids.back());
+                            on_token(result.output_token_ids.back());
                         }
                         if (terminal) {
                             results[slot] = result;
@@ -135,12 +138,8 @@ void check_terminal(Outcome outcome, bool scored) {
                         "Scored scalar batch disconnected");
                 return;
             }
-            DecoderCallbacks callbacks{[&, slot](int token) {
-                return events.deliver(slot, ++received[slot], token);
-            }, {}, {}, {}, true};
-            results[slot] = service.generate(
-                slot, std::vector<int>(decoder_batch_max_step_tokens, slot),
-                options, callbacks, {}, 0, slot == 0 ? &id : nullptr);
+            const DecoderCallbacks callbacks{on_token, {}, {}, {}, true};
+            results[slot] = service.generate(slot, ids, options, callbacks, {}, 0, request_id);
         });
     }
     {

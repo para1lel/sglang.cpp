@@ -1,7 +1,10 @@
 #include "fixtures/service_script.h"
 
+#include <algorithm>
+#include <array>
 #include <iostream>
 #include <sstream>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -26,14 +29,16 @@ enum class Interrupt { none, callback, poll };
 struct Scenario {
     const char* name;
     Interrupt interrupt;
-    std::vector<int> expected_ids;
+    std::size_t expected_count;
     std::size_t expected_accepted;
     Finish finish;
     bool scored = false;
 };
 
 bool check(const Scenario& scenario) {
-    const bool seed_only = scenario.expected_ids.size() == 1;
+    constexpr std::array sequence{100, 101, 102, 103, 104, 105};
+    const auto expected = std::span{sequence}.first(scenario.expected_count);
+    const bool seed_only = expected.size() == 1;
     sglang::DecoderOptions options;
     options.max_new_tokens = seed_only ? 1 : 6;
     if (scenario.scored) options.generated_top_logprobs = 1;
@@ -49,8 +54,7 @@ bool check(const Scenario& scenario) {
     const auto emit = [&](int token) {
         require(admitted, "Token callback before admission callback");
         emitted.push_back(token);
-        return scenario.interrupt != Interrupt::callback ||
-               emitted.size() < scenario.expected_ids.size();
+        return scenario.interrupt != Interrupt::callback || emitted.size() < expected.size();
     };
     callbacks.on_token = [&](int token) {
         require(!scenario.scored, "Scored token used the unscored callback");
@@ -66,8 +70,7 @@ bool check(const Scenario& scenario) {
         return emit(token);
     };
     callbacks.is_cancelled = [&] {
-        return scenario.interrupt == Interrupt::poll &&
-               emitted.size() >= scenario.expected_ids.size();
+        return scenario.interrupt == Interrupt::poll && emitted.size() >= expected.size();
     };
     std::ostringstream trace;
     auto* original = std::cerr.rdbuf(trace.rdbuf());
@@ -83,7 +86,7 @@ bool check(const Scenario& scenario) {
     }
     std::cerr.rdbuf(original);
 
-    require(emitted == scenario.expected_ids && result.output_token_ids == scenario.expected_ids,
+    require(std::ranges::equal(emitted, expected) && result.output_token_ids == emitted,
             "Unexpected callback or result token IDs");
     require(scores == result.generated_logprobs &&
                 scores.size() == (scenario.scored ? emitted.size() : 0),
@@ -199,22 +202,21 @@ int main() {
                 "Unexpected standalone decoder budget default");
         require(sglang::DecoderBatchOptions{}.max_num_batched_tokens == 32768,
                 "Unexpected batch decoder budget default");
-        const bool seed = check({"seed only", Interrupt::none, {100}, 0, Finish::length});
-        const bool callback = check({"callback false", Interrupt::callback, {100, 101}, 1,
-                                     Finish::cancelled});
-        const bool poll = check({"mid-round cancel", Interrupt::poll, {100, 101, 102}, 2,
-                                 Finish::cancelled});
-        const bool full = check({"full round", Interrupt::none, {100, 101, 102, 103, 104, 105}, 4,
-                                 Finish::length});
-        const bool scored_full = check({"scored full round", Interrupt::none,
-            {100, 101, 102, 103, 104, 105}, 4, Finish::length, true});
-        const bool scored_callback = check({"scored callback false", Interrupt::callback,
-            {100, 101, 102}, 2, Finish::cancelled, true});
-        const bool scored_poll = check({"scored mid-round cancel", Interrupt::poll,
-            {100, 101, 102, 103}, 3, Finish::cancelled, true});
+        const Scenario scenarios[]{
+            {"seed only", Interrupt::none, 1, 0, Finish::length},
+            {"callback false", Interrupt::callback, 2, 1, Finish::cancelled},
+            {"mid-round cancel", Interrupt::poll, 3, 2, Finish::cancelled},
+            {"full round", Interrupt::none, 6, 4, Finish::length},
+            {"scored full round", Interrupt::none, 6, 4, Finish::length, true},
+            {"scored callback false", Interrupt::callback, 3, 2, Finish::cancelled, true},
+            {"scored mid-round cancel", Interrupt::poll, 4, 3, Finish::cancelled, true},
+        };
+        bool passed = true;
+        for (const auto& scenario : scenarios) {
+            passed = check(scenario) && passed;
+        }
         check_media_callbacks();
-        return seed && callback && poll && full && scored_full && scored_callback && scored_poll
-            ? 0 : 1;
+        return passed ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 2;

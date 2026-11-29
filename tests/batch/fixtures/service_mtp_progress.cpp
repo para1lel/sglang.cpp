@@ -8,15 +8,12 @@ namespace sglang::server::mailbox_fixture {
 namespace {
 using namespace std::chrono_literals;
 using Finish = DecoderFinishReason;
-using test::make_service;
 
 enum class CapacityOutcome { admitted, aborted, exhausted };
 
 void check_mixed_mailboxes(int lanes, bool sampled_writer) {
-    Fixture observed;
-    observed.max_lanes = lanes;
-    const Decoder decoder({}, 0, true);
-    auto service = make_mailbox_service(decoder, lanes);
+    Fixture observed(lanes);
+    auto service = observed.start();
     const auto start = [&](int slot, bool sampled) {
         return std::async(std::launch::async, [&, slot, sampled] {
             const int base = 100 + (100 * slot);
@@ -35,11 +32,9 @@ void check_mixed_mailboxes(int lanes, bool sampled_writer) {
                         "Mixed mailbox reordered or duplicated output");
                 delivered.push_back(token);
                 if (slot == 0 && token == base + 1) {
-                    std::unique_lock lock(observed.mutex);
-                    observed.hold(lock, observed.writer);
+                    observed.hold(observed.writer);
                 } else if (slot != 0 && token == base) {
-                    std::unique_lock lock(observed.mutex);
-                    observed.hold(lock, observed.consumers[slot]);
+                    observed.hold(observed.consumers[slot]);
                 }
                 return true;
             };
@@ -58,7 +53,7 @@ void check_mixed_mailboxes(int lanes, bool sampled_writer) {
     {
         std::unique_lock lock(observed.mutex);
         for (int slot = 1; slot < lanes; ++slot) {
-            observed.await(lock, [&] { return observed.consumers[slot].entered; });
+            observed.await(lock, observed.consumers[slot]);
         }
         require(observed.primary_steps == 3, "Slow writer did not fill exactly two steps");
     }
@@ -114,25 +109,18 @@ void check_capacity_order(CapacityOutcome outcome) {
     Fixture observed;
     observed.limit_capacity = true;
     observed.exhaust_capacity = outcome == CapacityOutcome::exhausted;
-    const Decoder decoder({}, 0, true);
-    BatchExecutor::Options executor_options{true, 4, 0, decoder_default_max_num_batched_tokens};
-    executor_options.resident_prefix_cache = true;
-    auto service = make_service(decoder, executor_options);
+    auto service = observed.start({.mtp_steps = 0, .resident_prefix = true});
     DecoderOptions options;
     options.max_new_tokens = 2;
     DecoderCallbacks holder_callbacks;
     holder_callbacks.on_token = [&](int token) {
-        if (token < 102) {
-            std::unique_lock lock(observed.mutex);
-            observed.hold(lock, token == 100 ? observed.writer : observed.peer);
-        }
+        if (token < 102)
+            observed.hold(token == 100 ? observed.writer : observed.peer);
         return true;
     };
-    auto holder = std::async(std::launch::async, [&] {
-        auto holder_options = options;
-        holder_options.max_new_tokens = 3;
-        return service.generate(0, {100}, holder_options, holder_callbacks);
-    });
+    auto holder_options = options;
+    holder_options.max_new_tokens = 3;
+    auto holder = start_request(service, 0, {100}, holder_options, holder_callbacks);
     observed.wait_for(observed.writer);
     BatchRequestId oldest_id("capacity-oldest");
     int oldest_acks = 0;
@@ -141,30 +129,26 @@ void check_capacity_order(CapacityOutcome outcome) {
         ++oldest_acks;
         return true;
     };
-    auto oldest = std::async(std::launch::async, [&] {
-        return service.generate(1, {200}, options, oldest_callbacks, {}, 0, &oldest_id);
-    });
+    auto oldest = start_request(service, 1, {200}, options, oldest_callbacks, &oldest_id);
     observed.wait_for(observed.capacity_rejected);
     int younger_acks = 0;
     DecoderCallbacks younger_callbacks;
     younger_callbacks.is_cancelled = [&] {
-        std::unique_lock lock(observed.mutex);
-        observed.hold(lock, observed.consumers[2]);
+        observed.hold(observed.consumers[2]);
         return false;
     };
     younger_callbacks.on_admitted = [&] {
         ++younger_acks;
         return true;
     };
-    auto younger = std::async(
-        std::launch::async, [&] { return service.generate(2, {300}, options, younger_callbacks); });
+    auto younger = start_request(service, 2, {300}, options, younger_callbacks);
     {
         std::unique_lock lock(observed.mutex);
-        observed.await(lock, [&] { return observed.consumers[2].entered; });
+        observed.await(lock, observed.consumers[2]);
         observed.release(observed.capacity_rejected);
         observed.await(lock, [&] { return observed.capacity_rejections >= 2; });
         observed.release(observed.writer);
-        observed.await(lock, [&] { return observed.peer.entered; });
+        observed.await(lock, observed.peer);
         require(observed.capacity_admissions == std::vector{0},
                 "Younger allocation bypassed the oldest resident retry");
     }

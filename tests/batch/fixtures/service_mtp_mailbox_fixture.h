@@ -4,6 +4,7 @@
 
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <mutex>
 
 namespace sglang::server::mailbox_fixture {
@@ -11,13 +12,22 @@ namespace sglang::server::mailbox_fixture {
 using test::require;
 using test::Selection;
 
-BatchService make_mailbox_service(const Decoder& decoder, int width = 4, int prefix_entries = 0,
-                                  bool trace = false);
 void check_progress();
+std::future<DecoderResult> start_request(BatchService& service, int slot, std::vector<int> prompt,
+                                         DecoderOptions options = DecoderOptions(),
+                                         DecoderCallbacks callbacks = DecoderCallbacks(),
+                                         BatchRequestId* id = nullptr);
 
 struct Barrier {
     bool entered = false;
     bool released = false;
+};
+
+struct ServiceOptions {
+    int prefix_entries = 0;
+    int mtp_steps = 4;
+    bool trace = false;
+    bool resident_prefix = false;
 };
 
 struct Fixture {
@@ -42,7 +52,6 @@ struct Fixture {
     bool limit_capacity = false;
     bool exhaust_capacity = false;
     bool inspect_prefill = false;
-    int max_lanes = 4;
     int hold_prefill_slot = 0;
     int fail_admission_slot = -1;
     int primary_steps = 0;
@@ -53,18 +62,22 @@ struct Fixture {
     bool fail_after_claim = false;
     bool permanent = false;
 
-    Fixture();
+    explicit Fixture(int lanes = 4);
+    BatchService start(ServiceOptions options = ServiceOptions()) const;
 
     void await(std::unique_lock<std::mutex>& lock, const std::function<bool()>& ready,
                const char* message = "Timed out at a decoder or writer barrier");
     void wait_for(const Barrier& barrier);
+    void wait_for(const std::function<bool()>& ready);
     void hold(std::unique_lock<std::mutex>& lock, Barrier& barrier);
+    void await(std::unique_lock<std::mutex>& lock, const Barrier& barrier);
+    void hold(Barrier& barrier);
     void release(Barrier& barrier);
 
   private:
-    test::TokenSequence admit(int slot, const std::vector<int>& prompt, std::size_t media,
-                              const test::Lanes& lanes);
-    bool advance(int slot, test::Lanes& lanes);
+    const Decoder decoder{{}, 0, true};
+    const int max_lanes;
+    test::TokenSequence admit(int slot, const std::vector<int>& prompt, const test::Lanes& lanes);
     void publish_checkpoint(const std::function<bool()>& claim, DecoderBatchStep& step);
 };
 

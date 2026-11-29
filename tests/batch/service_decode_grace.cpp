@@ -133,22 +133,21 @@ bool check_stream(sglang::server::BatchService& service) {
     }
     require(!service.reset_prefix_cache(), "Reset succeeded while the stream was active");
 
-    fixture.release_seeds(24);
-    fixture.await([&] { return fixture.blocked_item == 24; });
-    const auto wait = fixture.wake_worker();
-    fixture.await([&] { return fixture.grace_waits > wait.second || fixture.advances.size() > 1; });
+    const auto observe_seed_limit = [&](int limit) {
+        fixture.release_seeds(limit);
+        fixture.await([&] { return fixture.blocked_item == limit; });
+        const auto wait = fixture.wake_worker();
+        fixture.await(
+            [&] { return fixture.grace_waits > wait.second || fixture.advances.size() > 1; });
+    };
+    observe_seed_limit(24);
     {
         std::lock_guard lock(fixture.mutex);
         require(fixture.advances == std::vector{all},
                 "Twenty-four acknowledged mailboxes bypassed grace");
     }
 
-    fixture.release_seeds(25);
-    fixture.await([&] { return fixture.blocked_item == 25; });
-    const auto threshold = fixture.wake_worker();
-    fixture.await([&] {
-        return fixture.grace_waits > threshold.second || fixture.advances.size() > 1;
-    });
+    observe_seed_limit(25);
     const bool early = [&] {
         std::lock_guard lock(fixture.mutex);
         return fixture.advances.size() == 2 && fixture.advances.back() == first25;

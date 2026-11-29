@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tempfile
+from collections import deque
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from tree_sitter import Node
 
 HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".h++", ".cuh", ".inl", ".ipp", ".tpp"}
+PACKAGE_FILE_DEPTH = 3
 GRAMMARS = {
     **dict.fromkeys(HEADER_SUFFIXES | {".cc", ".cpp", ".cxx"}, "cpp"),
     ".c": "c",
@@ -63,6 +65,14 @@ TRIVIA = rb"(?:\s|/\*.*?\*/|//[^\n]*\n)*"
 CLASS_START = re.compile(TRIVIA + rb"(?:class|struct|union)\b", re.DOTALL)
 EXTERN_PREFIX = re.compile(rb"(?<!\w)(extern)" + TRIVIA + rb"\Z", re.DOTALL)
 CLASS_SPECIFIERS = {"class_specifier", "struct_specifier", "union_specifier"}
+PACKAGE_INCLUDE = re.compile(r"(?:packages/|\.\./)([a-z0-9-]+)/(include|(?:src|tests)(?:/[^/]+)*)")
+LOCAL_TEST_INCLUDE = re.compile(r"(?:src|tests)(?:/[^/]+)*")
+LOCAL_LUA_INCLUDE = """
+    ((function_call name: (identifier) @_name
+      arguments: (arguments (string content: (string_content) @path)))
+     (#eq? @_name "includes"))
+"""
+LUA_STRINGS = "(string content: (string_content) @path)"
 DECLARATOR_OPERATORS = {
     "array_declarator",
     "function_declarator",
@@ -190,11 +200,97 @@ def mask_token(source, node):
     source[node.start_byte:node.end_byte] = b" " * (node.end_byte - node.start_byte)
 
 
+def package_build_files(build: Path) -> list[Path]:
+    package = build.parent
+    files = [build]
+    pending = deque(files)
+    while pending:
+        current = pending.popleft()
+        parser = parser_for(current)
+        source = parser.parse(current.read_bytes())
+        for literal in captures(parser, source.root_node, LOCAL_LUA_INCLUDE).get("path", ()):
+            child = (current.parent / literal.text.decode()).resolve()
+            if (
+                child.is_relative_to(package)
+                and child.suffix == ".lua"
+                and child.is_file()
+                and child not in files
+            ):
+                files.append(child)
+                pending.append(child)
+    return files
+
+
+@lru_cache
+def declared_package_includes(build: Path, *, testing: bool) -> tuple[Path, ...]:
+    if not build.is_file():
+        return ()
+    package_root = build.parent.parent
+    directories = []
+    for current in package_build_files(build) if testing else (build,):
+        parser = parser_for(current)
+        tree = parser.parse(current.read_bytes())
+        literals = sorted(
+            captures(parser, tree.root_node, LUA_STRINGS).get("path", ()),
+            key=lambda node: node.start_byte,
+        )
+        for literal in literals:
+            directory = package_include_path(
+                current,
+                package_root,
+                literal.text.decode(),
+                testing=testing,
+            )
+            if directory and directory.is_relative_to(package_root) and directory.is_dir():
+                directories.append(directory)
+    return tuple(dict.fromkeys(directories))
+
+
+def package_include_path(
+    build: Path,
+    package_root: Path,
+    value: str,
+    *,
+    testing: bool,
+) -> Path | None:
+    declaration = PACKAGE_INCLUDE.fullmatch(value)
+    if declaration:
+        package, directory = declaration.groups()
+        if testing or directory == "include":
+            parent = package_root if value.startswith("packages/") else build.parent.parent
+            return (parent / package / directory).resolve()
+    elif testing and LOCAL_TEST_INCLUDE.fullmatch(value):
+        return (build.parent / value).resolve()
+    return None
+
+
+def project_include_dirs(repository: Path, owner: Path) -> tuple[Path, ...]:
+    absolute = owner if owner.is_absolute() else owner.resolve()
+    parts = absolute.relative_to(repository).parts if absolute.is_relative_to(repository) else ()
+    core = repository / "core/include"
+    legacy = repository / "include"
+    if parts and parts[0] == "core":
+        return (core, legacy) if legacy.is_dir() else (core,)
+    if len(parts) >= PACKAGE_FILE_DEPTH and parts[0] == "packages":
+        package = repository / "packages" / parts[1]
+        testing = parts[2] == "tests" or parts[2:6] == (
+            "include",
+            "sglang",
+            package.name.replace("-", "_"),
+            "testing",
+        )
+        dependencies = declared_package_includes(package / "xmake.lua", testing=testing)
+        includes = (package / "include", core, *dependencies)
+        return (*includes, legacy) if legacy.is_dir() else includes
+    return (legacy,)
+
+
 def included_header(include, owner, repository):
+    project_dirs = project_include_dirs(repository, owner)
     if include.type == "string_literal":
-        directories = (owner.parent, repository / "include", repository)
+        directories = (owner.parent, *project_dirs, repository)
     elif include.type == "system_lib_string":
-        directories = (repository / "include",)
+        directories = project_dirs
     else:
         return None
     name = Path(include.text[1:-1].decode())
@@ -304,8 +400,11 @@ def expand_macros(path: Path, repository: Path, source: bytes) -> tuple[bytes, l
                 configuration.name,
                 "-iquote",
                 str(path.parent.resolve()),
-                "-I",
-                str(repository / "include"),
+                *(
+                    flag
+                    for directory in project_include_dirs(repository, path)
+                    for flag in ("-I", str(directory))
+                ),
                 "-I",
                 str(repository),
                 "-",

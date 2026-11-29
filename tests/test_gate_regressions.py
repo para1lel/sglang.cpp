@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
+import sys
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
@@ -21,6 +22,132 @@ from test_gate_contract import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def placement_diagnostic(name: str) -> str:
+    return f"{name}: Place native headers under an include directory."
+
+
+def test_header_placement_uses_selected_index(tmp_path: Path) -> None:
+    legacy = "src/legacy.HPP"
+    declaration = "int probe();\n"
+    repo = seed_repository(tmp_path, {legacy: declaration})
+    selected = repo.alternate(relative=True)
+    repo.stage({"src/default_index.h": declaration})
+    selected.stage({"AGENTS.md": "# Gate fixture\n", "module/include/nested/valid.HH": declaration})
+    selected.write("src/unstaged.hpp", declaration)
+    assert_passed(selected.hook())
+
+    selected.stage({legacy: "int updated_probe();\n"})
+    (repo.root / legacy).rename(repo.root / "module/include/nested/legacy.HPP")
+    result = selected.hook()
+    assert_rejected(result, placement_diagnostic(legacy), stderr_only=True)
+    assert placement_diagnostic("src/default_index.h") not in result.stderr
+
+    selected.git("rm", "--cached", "-f", "--", legacy)
+    selected.write(legacy, declaration)
+    assert_passed(selected.hook())
+
+
+def test_header_placement_covers_native_suffixes_on_initial_index(tmp_path: Path) -> None:
+    paths = (
+        "src/probe.h",
+        "includes/probe.Hh",
+        "Include/probe.HpP",
+        "xinclude/probe.HxX",
+        "include-old/probe.H++",
+        "src/probe.CuH",
+        "src/probe.InL",
+        "src/probe.iPP",
+        "include.TpP",
+    )
+    declaration = "int probe();\n"
+    repo = seed_repository(tmp_path, dict.fromkeys(paths, declaration), commit=False)
+    assert_rejected(repo.hook(), *(placement_diagnostic(path) for path in paths), stderr_only=True)
+
+    repo.git("rm", "--cached", "--", *paths)
+    valid = {"include/nested/probe.HPP": declaration, "src/probe.h.txt": ""}
+    assert_passed(repo.staged_hook(valid))
+
+
+def test_header_placement_checks_rename_and_copy_destinations(tmp_path: Path) -> None:
+    declaration = "int probe();\n"
+    source = "src/legacy.h"
+    destination = "include/renamed.h"
+    copied = "src/copied.h"
+    repo = seed_repository(tmp_path, {source: declaration})
+
+    repo.stage({copied: declaration})
+    assert f"C100\t{source}\t{copied}" in repo.git(
+        "diff", "--cached", "--name-status", "--find-copies-harder"
+    )
+    assert_rejected(repo.hook(), placement_diagnostic(copied), stderr_only=True)
+    repo.git("rm", "--cached", "--", copied)
+
+    (repo.root / "include").mkdir()
+    repo.git("mv", source, destination)
+    assert f"R100\t{source}\t{destination}" in repo.git("diff", "--cached", "--name-status", "-M")
+    assert_passed(repo.hook())
+    repo.git("mv", destination, "src/renamed.h")
+    assert_rejected(repo.hook(), placement_diagnostic("src/renamed.h"), stderr_only=True)
+
+
+def test_header_placement_checks_staged_symlinks(tmp_path: Path) -> None:
+    target = "include/probe.h"
+    valid = "include/linked.h"
+    outside = "linked.h"
+    dangling = "dangling.HPP"
+    repo = seed_repository(tmp_path, {target: "int probe();\n"})
+    (repo.root / valid).symlink_to("probe.h")
+    (repo.root / outside).symlink_to(target)
+    (repo.root / dangling).symlink_to("missing.h")
+    repo.git("add", "--", valid, outside, dangling)
+
+    (repo.root / outside).unlink()
+    repo.write(outside, "int unstaged();\n")
+    (repo.root / dangling).unlink()
+    result = repo.hook()
+    assert_rejected(
+        result, placement_diagnostic(outside), placement_diagnostic(dangling), stderr_only=True
+    )
+    assert placement_diagnostic(valid) not in result.stderr
+
+    repo.git("rm", "--cached", "-f", "--", outside, dangling)
+    (repo.root / valid).unlink()
+    (repo.root / valid).symlink_to("missing.h")
+    assert_passed(repo.hook())
+    repo.git("add", "--", valid)
+    assert_passed(repo.hook())
+
+
+def test_header_placement_ignores_staged_gitlinks(tmp_path: Path) -> None:
+    repo = seed_repository(tmp_path)
+    commit = repo.git("rev-parse", "HEAD").strip()
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{commit},submodule.hpp")
+    repo.write("submodule.hpp", "int unstaged();\n")
+    assert_passed(repo.hook())
+
+
+def test_staged_testing_header_resolves_test_include_roots(tmp_path: Path) -> None:
+    package = "packages/fixture-package"
+    include_root = f"{package}/include/sglang/fixture_package"
+    dependency = "packages/dependency/include/dependency.h"
+    fixture = '#pragma once\n\n#include "dependency.h"\n\nvoid probe();\n'
+    repo = seed_repository(
+        tmp_path,
+        {
+            dependency: "#pragma once\n",
+            f"{package}/xmake.lua": 'includes("checks.lua")\n',
+            f"{package}/checks.lua": 'add_includedirs("../dependency/include")\n',
+        },
+        style=True,
+    )
+    assert_passed(repo.staged_hook({f"{include_root}/testing/probe.h": fixture}))
+
+    production = f"{include_root}/detail/probe.h"
+    assert_rejected(
+        repo.staged_hook({production: fixture}), f"{production}:3:", "'dependency.h' file not found"
+    )
 
 
 @pytest.mark.parametrize("explicit_adapter", [False, True])
@@ -43,7 +170,7 @@ def test_baseline_measures_inline_header(tmp_path: Path, *, explicit_adapter: bo
 
 def test_staged_pure_virtual_destructor_is_a_declaration(tmp_path: Path) -> None:
     repo = seed_repository(tmp_path)
-    name = "probe.hpp"
+    name = "include/probe.hpp"
     declaration = "struct Probe { virtual ~Probe() = 0; };\n"
     assert_passed(repo.staged_hook({name: declaration}))
     definition = declaration.replace("= 0;", "= default;")
@@ -52,7 +179,7 @@ def test_staged_pure_virtual_destructor_is_a_declaration(tmp_path: Path) -> None
 
 @pytest.mark.parametrize(
     ("name", "header_name"),
-    [("probe.cpp", "<detail//probe.h>"), ("probe.hpp", '"detail//probe.h"')],
+    [("probe.cpp", "<detail//probe.h>"), ("include/probe.hpp", '"detail//probe.h"')],
 )
 def test_staged_has_include_header_name_can_contain_slashes(
     tmp_path: Path, name: str, header_name: str
@@ -82,7 +209,7 @@ def test_staged_ruff_diagnostics_ignore_output_file(
 def test_staged_header_checks_consumers_with_different_macros(
     tmp_path: Path, include_style: str
 ) -> None:
-    name = "probe.hpp"
+    name = "include/probe.hpp"
     header = (
         "#pragma once\n\n"
         "inline constexpr int value = 0;\n\n"
@@ -100,7 +227,7 @@ def test_staged_header_checks_consumers_with_different_macros(
     }
     fixture = {}
     if include_style == "via_header":
-        fixture["bridge.hpp"] = f"#pragma once\n\n{macro_include}"
+        fixture["include/bridge.hpp"] = f"#pragma once\n\n{macro_include}"
     source = (
         f"{includes[include_style]}\n"
         "int read_probe() {\n"
@@ -129,7 +256,7 @@ def test_staged_header_checks_consumers_with_different_macros(
 
 
 def test_staged_header_deletion_checks_macro_include_consumers(tmp_path: Path) -> None:
-    name = "probe.hpp"
+    name = "include/probe.hpp"
     repo = seed_repository(
         tmp_path,
         {
@@ -183,17 +310,17 @@ SHARED_STORAGE = (
 
 
 FORMATTED_NATIVE_CASES = {
-    "probe.hpp": FormattedNativeCase(
+    "include/probe.hpp": FormattedNativeCase(
         "void probe(double);\nvoid probe(int) = delete;\n",
         "void probe(int);\nvoid probe(int) = delete;\n",
-        ("probe.hpp", "deleted definition must be first declaration"),
+        ("include/probe.hpp", "deleted definition must be first declaration"),
     ),
     "checkpoint_probe.cpp": FormattedNativeCase(
         CHECKPOINT_SOURCE,
         CHECKPOINT_SOURCE + "\nint invalid_metadata() { int* value = nullptr; return *value; }\n",
         ("checkpoint_probe.cpp", "clang-analyzer-core.NullDereference"),
         headers={
-            "checkpoint_probe.h": "#pragma once\n#include <filesystem>\n"
+            "include/checkpoint_probe.h": "#pragma once\n#include <filesystem>\n"
             "bool checkpoint_exists(const std::filesystem::path&);\n",
         },
     ),
@@ -204,7 +331,7 @@ FORMATTED_NATIVE_CASES = {
             GUARDED_PTX + "    int* pointer = nullptr;\n    *pointer = static_cast<int>(lane);\n",
         ),
         ("src/probe_sm100.cu", "clang-analyzer-core.NullDereference"),
-        headers={"src/probe_sm100.h": "#pragma once\nvoid launch_lane(int* output);\n"},
+        headers={"include/probe_sm100.h": "#pragma once\nvoid launch_lane(int* output);\n"},
     ),
     "probe.cu": FormattedNativeCase(
         SHARED_STORAGE,
@@ -262,3 +389,115 @@ def test_staged_hook_rejects_head_advance_during_change_selection(tmp_path: Path
 
     assert_rejected(repo.hook(host_root=host), "HEAD changed during verification")
     assert repo.git("rev-parse", "HEAD").strip() == advanced
+
+
+def plugin_at_line_limit(name: str) -> dict[str, str]:
+    package = f"packages/{name}"
+    sources = {
+        f"{package}/{directory}/module_{index}.py": "value = 1\n" + "\n" * 999
+        for directory, count in (("src", 15), ("tests", 14))
+        for index in range(count)
+    }
+    return {
+        **sources,
+        f"{package}/xmake.lua": f'target("sglang-{name}")\n',
+        f"{package}/tools/maintain.py": "# Existing source\n" + "\n" * 997 + "value = 1",
+    }
+
+
+def test_plugin_line_limit_uses_selected_index(tmp_path: Path) -> None:
+    repo = seed_repository(
+        tmp_path, {**plugin_at_line_limit("alpha"), **plugin_at_line_limit("beta")}
+    ).alternate(relative=True)
+    path = "packages/alpha/tools/overflow.py"
+    repo.stage({".gitignore": "packages/alpha/tools/maintain.py\n", "root.py": "value = 1\n"})
+    repo.write(path, "value = 2")
+    assert_passed(repo.hook())
+
+    repo.git("add", "--", path)
+    repo.write(path, "")
+    output = assert_rejected(repo.hook(), "packages/alpha:", "30001", "30000")
+    assert "packages/beta:" not in output
+
+
+def test_plugin_line_limit_transfers_renamed_code_and_drops_deleted_code(tmp_path: Path) -> None:
+    repo = seed_repository(
+        tmp_path, {**plugin_at_line_limit("alpha"), **plugin_at_line_limit("beta")}
+    )
+    added = "packages/beta/src/renamed.py"
+    deleted = "packages/beta/src/module_0.py"
+    repo.git("mv", "packages/alpha/src/module_0.py", added)
+    assert_rejected(repo.hook(), "packages/beta:", "31000", "30000")
+
+    repo.git("rm", "--cached", deleted)
+    assert (repo.root / deleted).is_file()
+    assert_passed(repo.hook())
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "target"),
+    [
+        ("packages/alpha/src/linked.py", "../../../shared/source.py"),
+        ("packages/alpha/src", "../../shared"),
+        ("packages/alpha", "../shared"),
+        ("packages", "shared"),
+    ],
+)
+def test_plugin_line_limit_rejects_staged_symlinks(
+    tmp_path: Path, relative_path: str, target: str
+) -> None:
+    repo = seed_repository(tmp_path, {"shared/source.py": "value = 1\n"})
+    link = repo.root / relative_path
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    assert link.exists()
+    repo.git("add", "--", relative_path)
+    link.unlink()
+    repo.write(relative_path, "value = 2\n")
+    assert_rejected(repo.hook(), f"{relative_path}:", "Symlinks and gitlinks are unsupported")
+
+
+def test_plugin_line_limit_rejects_staged_gitlink(tmp_path: Path) -> None:
+    repo = seed_repository(tmp_path)
+    path = "packages/alpha"
+    commit = repo.git("rev-parse", "HEAD").strip()
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{commit},{path}")
+    assert_rejected(repo.hook(), f"{path}:", "Symlinks and gitlinks are unsupported")
+
+
+def test_plugin_census_classifies_programs_and_data(tmp_path: Path) -> None:
+    prefix = "packages/example/"
+    executable = "tools/run"
+    repo = seed_repository(
+        tmp_path,
+        {
+            prefix + name: text
+            for name, text in {
+                "xmake.lua": 'target("sglang-example")\n',
+                "Makefile": "check:\n\ttrue\n",
+                "Taskfile.yml": "tasks:\n  check:\n    cmds: [true]\n",
+                ".github/workflows/check.yaml": "jobs:\n  check:\n    steps:\n      - run: true\n",
+                "tests/setup": "#!/bin/sh\r\n\r\ntrue",
+                executable: "true\n",
+                "tools/license.py": "print('license checker')\n",
+                "tests/inputs.json.fixture": '{"values": [1, 2]}\n',
+                "tests/image.http-body": '{"model": "benchmark", "messages": []}\n',
+                "tests/settings.yaml": "value: 1\n",
+                "tools/requirements.txt": "pytest==8.4.2\n",
+                "docs/guide.md": (
+                    "# Fixture guide\n\n```python\nexample = 1\n```\n\n"
+                    "```python sglang-code\nvalue = 1\n\n```\n"
+                ),
+            }.items()
+        },
+    )
+    repo.git("update-index", "--chmod=+x", prefix + executable)
+    binary = prefix + "tests/input.bin"
+    (repo.root / binary).write_bytes(b"\0\xff\n")
+    repo.git("add", "--", binary)
+    command = [sys.executable, "-IB", ".agents/checks/staged_check.py", "--plugin-lines"]
+    census = json.loads(assert_passed(repo.hook(command=command)))
+    assert census == {
+        "limit": 30_000,
+        "packages": {"packages/example": {"code_files": 8, "physical_lines": 17}},
+    }

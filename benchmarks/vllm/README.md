@@ -1,7 +1,7 @@
 # Pinned vLLM environment
 
 Provision the vLLM environment from the repository root on the benchmark host. The
-[AgentX runbook](../../docs/agentx-256k.md) defines the serving launch and replay.
+[AgentX runbook](../../packages/model-qwen/docs/agentx-256k.md) defines the serving launch and replay.
 
 ```bash
 bash benchmarks/vllm/setup.sh

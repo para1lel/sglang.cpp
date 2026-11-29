@@ -37,10 +37,10 @@ Default role boundaries are:
 
 | Role | Possible writes | Exclusions |
 | --- | --- | --- |
-| Research | Assigned `docs/research/**`. | All other project files. |
+| Research | Assigned `docs/research/**` and `packages/*/docs/research/**`. | All other project files. |
 | Coding | Assigned production, build, dependency, instruction, and root files. | Research, durable `docs/**`, and test-owned files. |
 | Test | Assigned tests, fixtures, benchmarks, check resources, and ignored verification artifacts. | Production repairs, durable documents, and research. |
-| Doc | Assigned `docs/**`. | `docs/research/**`, root documents, instructions outside `docs/`, and implementation files. |
+| Doc | Assigned `docs/**` and `packages/*/docs/**`. | Research directories, root documents, instructions outside `docs/`, and implementation files. |
 
 These boundaries limit an assignment; they do not grant every listed path automatically.
 For mixed files, assign the entire file to one worker at a time.

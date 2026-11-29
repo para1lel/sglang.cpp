@@ -81,8 +81,9 @@ unset NVCC_PREPEND_FLAGS
 "$prefix/bin/nvcc" --version
 sha256sum "$base/pixi.toml" "$base/pixi.lock"
 check=${SGLANG_MXFP8_CHECK:-n}
-if [[ "$check" == y && ! -f tests/mxfp8_gqa_check.cu ]]; then
-    echo "The optional MXFP8 check requires tests/mxfp8_gqa_check.cu." >&2
+check_source=packages/ops-sm100-attention/tests/mxfp8_gqa_check.cu
+if [[ "$check" == y && ! -f "$check_source" ]]; then
+    echo "The optional MXFP8 check requires $check_source." >&2
     exit 1
 fi
 if [[ "$offline" == y || -z ${SGLANG_CUTLASS_ARCHIVE:-} ]]; then
@@ -90,7 +91,8 @@ if [[ "$offline" == y || -z ${SGLANG_CUTLASS_ARCHIVE:-} ]]; then
 fi
 export SGLANG_CUTLASS_ARCHIVE
 "$xmake" g --network=private
-"$xmake" f -y -P . -o "$work/build" -p linux -a x86_64 -m release --mxfp8-gqa-check="$check"
+"$xmake" f -y -P . -o "$work/build" -p linux -a x86_64 -m release \
+    --qwen=y --cuda="$prefix" --mxfp8-gqa-check="$check"
 "$xmake" build -P . -v toolchain-probe
 
 probe="$work/build/bin/toolchain-probe"
@@ -116,13 +118,27 @@ fi
 echo "NVRTC library: $nvrtc"
 sha256sum "$nvrtc_probe" "$nvrtc"
 
+"$xmake" build -P . -v sglang-server
 "$xmake" build -P . -v sglang-generate
-generator="$work/build/bin/sglang-generate"
-echo "Native generator: $generator"
-sha256sum "$generator" "$work/build/lib/libsglang_checkpoint.a" \
-    "$work/build/lib/libsglang_cuda.a" "$work/build/lib/libsglang_decoder.a" \
-    "$work/build/lib/libsglang_prefill_fp8_sm100.a" "$work/build/lib/libsglang_mnnvl_ar.a" \
-    "$work/build/lib/libsglang_cuda_support.a"
+bin="$work/build/bin"
+sha256sum "$bin/sglang-server" "$bin/runtime.json" \
+    "$bin/sglang-generate" "$bin/sglang-generate.runtime.json"
+"$prefix/bin/python3" -IB - "$bin/runtime.json" "$bin/sglang-generate.runtime.json" <<'PY'
+import json
+import sys
+from hashlib import file_digest
+from pathlib import Path
+
+libraries = set()
+for manifest_name in sys.argv[1:]:
+    manifest = Path(manifest_name)
+    for plugin in json.loads(manifest.read_text(encoding="utf-8"))["plugins"]:
+        libraries.add((manifest.parent / plugin["path"]).resolve(strict=True))
+for library in sorted(libraries):
+    with library.open("rb") as stream:
+        print(f"{file_digest(stream, 'sha256').hexdigest()}  {library}")
+PY
+
 if [[ "$check" == y ]]; then
     "$xmake" build -P . -v mxfp8-gqa-check
     sha256sum "$work/build/bin/mxfp8-gqa-check"

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from function_spans import HEADER_SUFFIXES
+from function_spans import HEADER_SUFFIXES, project_include_dirs
 from native_tokens import DIRECTIVE_IDENTIFIER, SPLICE
 from tool_process import invoke as invoke_tool
 
@@ -45,7 +45,7 @@ GQA_DEVICE_SOURCES = {
     "src/text/gqa/device_geometry.cu",
     "src/text/gqa/prefill_common.cu",
 }
-MEDIA_SOURCES = {"apps/server/media_mp4.cpp", "apps/server/media_png.cpp"}
+MEDIA_SOURCES = {"media_mp4.cpp", "media_png.cpp"}
 PROBES = ("tools/toolchain-probe.cpp", "tools/toolchain-probe.cu")
 BLOCK_COMMENT = rb"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/"
 INCLUDE_SPACE = rb"(?:[ \t\v\f]|" + BLOCK_COMMENT + rb")*"
@@ -132,12 +132,12 @@ def include_parents(root: Path) -> tuple[IncludeParents, set[str]]:
     for owner in root.rglob("*"):
         if owner.suffix.lower() not in SOURCE_SUFFIXES | HEADER_SUFFIXES or not owner.is_file():
             continue
-        relative = owner.relative_to(root).as_posix()
+        relative, roots = owner.relative_to(root).as_posix(), project_include_dirs(root, owner)
         for quote, name in include_directives(owner.read_bytes()):
             if not quote:
                 macro_owners.add(relative)
                 continue
-            directories = (owner.parent, root / "include") if quote == b'"' else (root / "include",)
+            directories = (owner.parent, *roots) if quote == b'"' else roots
             for directory in directories:
                 candidate = (directory / os.fsdecode(name)).resolve()
                 if candidate.is_relative_to(root) and candidate.is_file():
@@ -188,7 +188,7 @@ def system_includes(includes: list[Path]) -> list[str]:
 
 
 def cutlass_archive(root: Path, prefix: Path) -> tuple[Path, str]:
-    spec = CUTLASS_PACKAGE.search((root / "xmake.lua").read_text(encoding="utf-8"))
+    spec = cutlass_spec(root)
     if spec is None:
         raise ValueError("Cannot read the pinned CUTLASS version and SHA-256 from xmake.lua.")
     version, checksum = spec.groups()
@@ -269,19 +269,37 @@ def cuda_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
 def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
     suffix = Path(name).suffix.lower()
     if suffix in CUDA_SUFFIXES:
-        return cuda_flags(name, prefix)
+        return cuda_flags(package_source(name), prefix)
     if suffix == ".c":
         return (["-std=c11", "-x", "c"],)
     flags = ["-std=c++23", "-x", "c++"]
+    name = package_source(name)
     if name.startswith("src/"):
         flags.append("-DSGLANG_MNNVL_AR=1")
-    if name == "apps/server/chat_media.cpp":
+    filename = Path(name).name
+    if filename == "chat_media.cpp":
         return flags, [*flags, "-DSGLANG_MEDIA_CODECS"]
-    if name in MEDIA_SOURCES:
+    if filename in MEDIA_SOURCES:
         flags.append("-DSGLANG_MEDIA_CODECS")
     if name in {"src/media_preprocess.cpp", "src/media_resize.cpp"}:
         flags.append("-ffp-contract=off")
     return (flags,)
+
+
+def cutlass_spec(root: Path) -> re.Match[str] | None:
+    for name in ("packages/ops-sm100/xmake.lua", "packages/qwen/xmake.lua", "xmake.lua"):
+        path = root / name
+        if path.is_file() and (spec := CUTLASS_PACKAGE.search(path.read_text(encoding="utf-8"))):
+            return spec
+    return None
+
+
+def package_source(name: str) -> str:
+    if name == "packages/parallel-runtime/src/mnnvl_ar.cu":
+        return "src/runtime/backend/mnnvl_ar.cu"
+    if name.startswith("packages/"):
+        return name.split("/", 2)[-1]
+    return name
 
 
 def project_path(root: Path, path: str) -> str:
@@ -403,7 +421,8 @@ class ClangTidy:
             path = self.wrapper
         diagnostics = []
         included = set()
-        options = ["-Wall", "-Wextra", f"-I{root / 'include'}", *self.flags]
+        includes = [f"-I{directory}" for directory in project_include_dirs(root, root / name)]
+        options = ["-Wall", "-Wextra", *includes, *self.flags]
         if trace:
             options.append("-H")
         for variant in source_flags(name, self.prefix):

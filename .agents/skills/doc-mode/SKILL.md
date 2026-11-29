@@ -6,8 +6,8 @@ disable-model-invocation: true
 
 # Doc mode
 
-Maintain current project knowledge within explicitly assigned `docs/**` paths.
-Exclude `docs/research/**`, which research owns.
+Maintain current project knowledge within explicitly assigned `docs/**` and `packages/*/docs/**` paths.
+Research owns the `research/` directories in both locations.
 Use implementation and verification evidence to update contracts accurately.
 
 Read [the worker contract](../main-mode/references/delegation.md#worker-contract).
@@ -85,7 +85,7 @@ Keep change-specific results and limits in the commit, pull request, or handoff.
 Main owns the final Git and delivery record.
 
 Keep durable conclusions in component documents and project knowledge.
-Research reports remain under `docs/research/` with their own owner.
+Keep research reports under `docs/research/` for cross-package work or under the owning package's `docs/research/`.
 Use a run record for values that change on a rerun while the contract stays the same.
 Examples include candidate tree IDs, report hashes, check totals, timings, and local report paths.
 Follow the target project's formal performance standard. For sglang.cpp, use AgentX as documented in `docs/performance.md` at the project root.
@@ -97,7 +97,8 @@ A local ignored path alone cannot supply evidence to another checkout.
 
 ## Maintain lessons and accepted rules
 
-Use `docs/lessons.md` for verified failures, observations, causes, and their evidence.
+Record verified failures, observations, causes, and evidence in the owning package's `docs/lessons.md`.
+Use the project-level `docs/lessons.md` for shared lessons and the package lesson index.
 Give findings stable identifiers and explicit dispositions.
 Merge another occurrence of the same cause into the existing lesson.
 Record the cause, affected invariant, and prevention mechanism.

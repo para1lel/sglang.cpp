@@ -15,10 +15,10 @@ Main's input is reserved for the user.
 
 The following roles and their resources are bundled with this checkout.
 
-- [Research](.agents/skills/research-mode/SKILL.md) verifies unknowns under `docs/research/`.
+- [Research](.agents/skills/research-mode/SKILL.md) verifies unknowns under `docs/research/` and package `docs/research/` directories.
 - [Coding](.agents/skills/coding-mode/SKILL.md) owns implementation, builds and root files.
 - [Test](.agents/skills/test-mode/SKILL.md) independently reviews, tests and preserves evidence.
-- [Doc](.agents/skills/doc-mode/SKILL.md) maintains the other project documents under `docs/`.
+- [Doc](.agents/skills/doc-mode/SKILL.md) maintains the other documents under project and package `docs/` directories.
 
 For kernel work pass [Blackwell](.agents/skills/principle-blackwell/SKILL.md).
 For model or serving behavior pass [inference](.agents/skills/principle-inference/SKILL.md).
@@ -54,8 +54,8 @@ For CUTLASS sources, the hook reads the verified archive at
 `$SGLANG_HOST_ROOT/cache/cutlass/<sha256>/cutlass-<version>.tar.gz`.
 Set `SGLANG_CUTLASS_ARCHIVE` for an archive elsewhere, or `SGLANG_LINT_CUTLASS_INCLUDE`
 for an installed include directory. The host root defaults to `/data1/shared/dongwu.chen`.
-For FFmpeg or libpng headers outside standard paths, set `SGLANG_LINT_MEDIA_INCLUDE` to the
-absolute include path.
+Use `SGLANG_LINT_MEDIA_INCLUDE` for an absolute FFmpeg or libpng include path. The fallback is
+`git config --local sglang.lintMediaInclude /absolute/path/to/include`.
 
 Hooks check the selected index and commit message. Keep comments out of project code files.
 The pre-commit hook rejects added or changed code files whose staged content contains comments,
@@ -64,12 +64,16 @@ and here-documents are not comments. Remove comments only from code files you ac
 do not clean up untouched legacy files. Perform semantic and English review separately.
 Keep raw results in `artifacts/`.
 
+Put every native project header under its owner's `include/` directory.
+[Header layout and pre-commit rules](docs/development.md#native-header-placement)
+
 The declaration-only function rule applies to every tracked project header, including
 private headers and `.ipp` and `.tpp` files. Put function bodies, lambdas, and `= default`
 definitions in compiled `.cpp` or `.cu` files. The sole exception is a deleted function
 written `= delete` on its first declaration.
 
-Keep maintained framework code within the [30,000-line project-wide cap](docs/development.md#framework-code-size).
+Keep each plugin within the [30,000-line code cap](docs/development.md#plugin-code-size).
+Pre-commit counts all staged code under each plugin's directory in `packages/`.
 
 Run tests only when concrete evidence strongly supports the expected outcome.
 Prioritize operator and framework tuning and focused local measurements.

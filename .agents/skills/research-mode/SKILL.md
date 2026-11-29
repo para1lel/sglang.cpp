@@ -7,7 +7,7 @@ disable-model-invocation: true
 # Research mode
 
 Answer the assigned question from pinned primary sources and existing project knowledge.
-Own only explicitly assigned paths under the target repository's `docs/research/`.
+Own only explicitly assigned paths under the repository's `docs/research/` or `packages/*/docs/research/`.
 Return recommendations with evidence and limitations.
 
 Read [the worker contract](../main-mode/references/delegation.md#worker-contract).
@@ -23,14 +23,14 @@ Separate factual questions, implementation questions, comparison criteria, and u
 State relevant versions, platforms, workload boundaries, and excluded topics.
 Ask main for missing constraints only when they prevent useful progress.
 
-Search existing `docs/research/` reports before external research.
+Search existing project and package `docs/research/` reports before external research.
 Reuse verified sources and conclusions that still match the scope and version.
 Update an assigned report when it already owns the question.
 Identify conclusions that still hold and those that need new evidence.
 Avoid parallel reports that disagree without an explicit reconciliation.
 
 Use [the writing rules](../doc-mode/references/writing.md) for report text, document size, and code links.
-A research report belongs under `docs/research/`.
+Write the report under the owning package's `docs/research/`, or under the repository's `docs/research/` for shared research.
 Keep raw experiment logs and unrelated durable contracts out of the report.
 Return requests for implementation, experiments, or other document edits to main.
 

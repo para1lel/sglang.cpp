@@ -1,0 +1,5 @@
+option("media-codec-prefix")
+    set_default("")
+    set_showmenu(true)
+    set_description("Prefix with libpng and FFmpeg development libraries for inline chat media")
+option_end()

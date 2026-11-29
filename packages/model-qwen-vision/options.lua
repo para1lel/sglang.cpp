@@ -1,0 +1,5 @@
+option("vision-encoder-check")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the native Qwen vision encoder lifetime check")
+option_end()

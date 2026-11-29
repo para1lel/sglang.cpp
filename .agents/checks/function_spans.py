@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from tree_sitter import Node
 
 HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".h++", ".cuh", ".inl", ".ipp", ".tpp"}
+PACKAGE_FILE_DEPTH = 3
 GRAMMARS = {
     **dict.fromkeys(HEADER_SUFFIXES | {".cc", ".cpp", ".cxx"}, "cpp"),
     ".c": "c",
@@ -63,6 +64,8 @@ TRIVIA = rb"(?:\s|/\*.*?\*/|//[^\n]*\n)*"
 CLASS_START = re.compile(TRIVIA + rb"(?:class|struct|union)\b", re.DOTALL)
 EXTERN_PREFIX = re.compile(rb"(?<!\w)(extern)" + TRIVIA + rb"\Z", re.DOTALL)
 CLASS_SPECIFIERS = {"class_specifier", "struct_specifier", "union_specifier"}
+PACKAGE_INCLUDE = re.compile(r"(?:packages/|\.\./)([a-z0-9-]+)/(include|tests(?:/[^/]+)*)")
+LUA_STRINGS = "(string content: (string_content) @path)"
 DECLARATOR_OPERATORS = {
     "array_declarator",
     "function_declarator",
@@ -190,11 +193,49 @@ def mask_token(source, node):
     source[node.start_byte:node.end_byte] = b" " * (node.end_byte - node.start_byte)
 
 
+@lru_cache
+def declared_package_includes(build: Path, *, testing: bool) -> tuple[Path, ...]:
+    if not build.is_file():
+        return ()
+    parser = parser_for(build)
+    tree = parser.parse(build.read_bytes())
+    literals = sorted(
+        captures(parser, tree.root_node, LUA_STRINGS).get("path", ()),
+        key=lambda node: node.start_byte,
+    )
+    package_root = build.parent.parent
+    directories = []
+    for literal in literals:
+        declaration = PACKAGE_INCLUDE.fullmatch(literal.text.decode())
+        if not declaration:
+            continue
+        package, directory = declaration.groups()
+        if testing or directory == "include":
+            candidate = (package_root / package / directory).resolve()
+            if candidate.is_relative_to(package_root):
+                directories.append(candidate)
+    return tuple(dict.fromkeys(directories))
+
+
+def project_include_dirs(repository: Path, owner: Path) -> tuple[Path, ...]:
+    absolute = owner if owner.is_absolute() else owner.resolve()
+    parts = absolute.relative_to(repository).parts if absolute.is_relative_to(repository) else ()
+    core = repository / "core/include"
+    if parts and parts[0] == "core":
+        return (core,)
+    if len(parts) >= PACKAGE_FILE_DEPTH and parts[0] == "packages":
+        package = repository / "packages" / parts[1]
+        dependencies = declared_package_includes(package / "xmake.lua", testing=parts[2] == "tests")
+        return (package / "include", core, *dependencies)
+    return (repository / "include",)
+
+
 def included_header(include, owner, repository):
+    project_dirs = project_include_dirs(repository, owner)
     if include.type == "string_literal":
-        directories = (owner.parent, repository / "include", repository)
+        directories = (owner.parent, *project_dirs, repository)
     elif include.type == "system_lib_string":
-        directories = (repository / "include",)
+        directories = project_dirs
     else:
         return None
     name = Path(include.text[1:-1].decode())
@@ -304,8 +345,11 @@ def expand_macros(path: Path, repository: Path, source: bytes) -> tuple[bytes, l
                 configuration.name,
                 "-iquote",
                 str(path.parent.resolve()),
-                "-I",
-                str(repository / "include"),
+                *(
+                    flag
+                    for directory in project_include_dirs(repository, path)
+                    for flag in ("-I", str(directory))
+                ),
                 "-I",
                 str(repository),
                 "-",

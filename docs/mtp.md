@@ -69,7 +69,7 @@ Discarded rows leave their output indices available on the corrected history. Id
 
 Independent unconstrained BF16 rows share the five selection kernel launches across each packet chunk. Each row retains its own settings, draw, scratch, and token result. After the score rows are scattered, the sampler reuses projection staging for packet scratch. It uses the scalar sampler for a single row, including a packet tail, and when staging cannot hold multiple rows. If separate scalar scratch is absent, the scalar sampler can reuse the first scratch slot in staging on the same CUDA stream. A nonempty packet with neither a scalar workspace nor one full staging slot returns `cudaErrorInvalidValue` before enqueuing work. Rows with an active stop mask use the ordinary adjusted-score selector until their output position reaches the minimum. [Packet selection](../src/decoder_sampling.cu#L424)<!-- prefix: "cudaError_t " --> · [Scratch selection](../src/decoder_sampling.cu#L433)<!-- prefix: "if (single_w" -->
 
-The packet-scratch regression compares seeded results across scalar-only, batch-only, and combined staging, including 13 rows in 12 slots. It also checks that invalid-workspace and empty-packet calls add no CUDA graph nodes. [Regression](../tests/text/sampling_check.cpp#L106)<!-- prefix: "void check_p" -->
+The packet-scratch regression compares seeded results across scalar-only, batch-only, and combined staging, including 13 rows in 12 slots. It also checks that invalid-workspace and empty-packet calls add no CUDA graph nodes. [Regression](../tests/text/sampling_check.cpp#L99)<!-- prefix: "void check_p" -->
 
 ### Constrained MTP
 

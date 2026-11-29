@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/text_attention.h"
 
 #include <algorithm>
@@ -25,44 +26,33 @@ constexpr int history_width = 3;
 constexpr std::size_t state_size = value_width * head_dim;
 constexpr double epsilon = 1e-6;
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
-    }
-}
+using cuda_fixture::check;
 
-template <typename Value>
-class Device {
-public:
-    explicit Device(std::size_t count) : count_(count) {
-        check(cudaMalloc(&data_, count_ * sizeof(Value)));
-    }
-    ~Device() { cudaFree(data_); }
-    Device(const Device&) = delete;
-    Device& operator=(const Device&) = delete;
+template <typename Value> class Device : public cuda_fixture::DeviceBuffer<Value> {
+    using Buffer = cuda_fixture::DeviceBuffer<Value>;
 
-    Value* data() const { return data_; }
+  public:
+    using Buffer::Buffer;
+
+    Value* data() const {
+        return Buffer::data;
+    }
 
     void upload(const std::vector<Value>& values) const {
-        if (values.size() > count_) {
+        if (values.size() > Buffer::count) {
             throw std::length_error("Fixture exceeds device allocation");
         }
-        check(cudaMemcpy(data_, values.data(), values.size() * sizeof(Value),
-                         cudaMemcpyHostToDevice));
+        Buffer::upload(values);
     }
 
     std::vector<Value> download(std::size_t count) const {
-        if (count > count_) {
+        if (count > Buffer::count) {
             throw std::length_error("Readback exceeds device allocation");
         }
         std::vector<Value> result(count);
-        check(cudaMemcpy(result.data(), data_, count * sizeof(Value), cudaMemcpyDeviceToHost));
+        Buffer::download(result);
         return result;
     }
-
-private:
-    Value* data_ = nullptr;
-    std::size_t count_;
 };
 
 class Stream {

@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/decoder_sampling.h"
 
@@ -34,15 +35,7 @@ void check(cudaError_t status) {
     require(status == cudaSuccess, cudaGetErrorString(status));
 }
 
-template <typename Value>
-class DeviceBuffer {
-public:
-    explicit DeviceBuffer(std::size_t count) { check(cudaMalloc(&data, sizeof(Value) * count)); }
-    ~DeviceBuffer() { cudaFree(data); }
-    DeviceBuffer(const DeviceBuffer&) = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    Value* data = nullptr;
-};
+using cuda_fixture::DeviceBuffer;
 
 using Law = std::vector<std::pair<int, long double>>;
 

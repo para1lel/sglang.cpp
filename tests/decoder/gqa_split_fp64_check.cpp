@@ -1,6 +1,4 @@
-// Build with xmake f --long-decode-check=y, then xmake build gqa-split-fp64-check.
-// Run xmake run gqa-split-fp64-check on the selected GPU. No checkpoint is needed.
-// For a baseline without split GQA, compile with SGLANG_GQA_ORDERED_ONLY and link sglang_cuda.
+#include "../cuda_fixture.h"
 #include "sglang/mxfp8_gqa.h"
 
 #ifndef SGLANG_GQA_ORDERED_ONLY
@@ -26,35 +24,9 @@ constexpr int token_stride = mxfp8_kv_heads * mxfp8_head_dim;
 constexpr int scale_head_stride = mxfp8_page_size * mxfp8_groups;
 constexpr double relative_tolerance = 0.008;
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
-    }
-}
+using cuda_fixture::check;
 
-template <typename Element>
-class Device {
-public:
-    explicit Device(std::size_t size) : count(size) {
-        check(cudaMalloc(reinterpret_cast<void**>(&data), count * sizeof(Element)));
-    }
-    ~Device() { cudaFree(data); }
-    Device(const Device&) = delete;
-    Device& operator=(const Device&) = delete;
-
-    void upload(const Element* source) const {
-        check(cudaMemcpy(data, source, count * sizeof(Element), cudaMemcpyHostToDevice));
-    }
-
-    std::vector<Element> read() const {
-        std::vector<Element> host(count);
-        check(cudaMemcpy(host.data(), data, count * sizeof(Element), cudaMemcpyDeviceToHost));
-        return host;
-    }
-
-    Element* data = nullptr;
-    const std::size_t count;
-};
+template <typename Element> using Device = cuda_fixture::DeviceBuffer<Element>;
 
 struct Case {
     const char* name;

@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/decoder_verify.h"
 
@@ -44,11 +45,7 @@ unsigned successful_launches = 0;
 unsigned attempted_launches = 0;
 bool reject_launch = false;
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
-    }
-}
+using cuda_fixture::check;
 
 void require_launches(ExpectedLaunches expected, const char* message) {
     if (successful_launches != expected.count) {
@@ -63,39 +60,25 @@ void require_launches(ExpectedLaunches expected, const char* message) {
     }
 }
 
-template <typename Value>
-class Device {
-public:
-    explicit Device(std::size_t count) : count_(count) {
-        void* storage = nullptr;
-        check(cudaMalloc(&storage, count * sizeof(Value)));
-        data = static_cast<Value*>(storage);
-    }
-    ~Device() { cudaFree(data); }
-    Device(const Device&) = delete;
-    Device& operator=(const Device&) = delete;
+template <typename Value> class Device : public cuda_fixture::DeviceBuffer<Value> {
+    using Buffer = cuda_fixture::DeviceBuffer<Value>;
 
-    void reset() { check(cudaMemset(data, 0x55, count_ * sizeof(Value))); }
+  public:
+    using Buffer::Buffer;
 
-    void upload(const std::vector<Value>& source) {
-        check(cudaMemcpy(data, source.data(), count_ * sizeof(Value), cudaMemcpyHostToDevice));
+    void reset() {
+        check(cudaMemset(Buffer::data, 0x55, Buffer::count * sizeof(Value)));
     }
 
     void match(const Device& reference, const char* message) const {
-        std::vector<Value> actual(count_);
-        std::vector<Value> expected(count_);
-        const auto bytes = count_ * sizeof(Value);
-        check(cudaMemcpy(actual.data(), data, bytes, cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(expected.data(), reference.data, bytes, cudaMemcpyDeviceToHost));
-        if (std::memcmp(actual.data(), expected.data(), bytes) != 0) {
+        std::vector<Value> actual(Buffer::count);
+        std::vector<Value> expected(Buffer::count);
+        Buffer::download(actual);
+        reference.download(expected);
+        if (std::memcmp(actual.data(), expected.data(), Buffer::count * sizeof(Value)) != 0) {
             throw std::runtime_error(message);
         }
     }
-
-    Value* data = nullptr;
-
-private:
-    std::size_t count_;
 };
 
 void fill(Device<BFloat>& device, int count, int seed) {
@@ -104,7 +87,7 @@ void fill(Device<BFloat>& device, int count, int seed) {
         const int sample = ((index + seed) * (31 + seed) ^ (index >> 4)) % 127 - 63;
         host[index] = __float2bfloat16(sample * 0.03125f);
     }
-    device.upload(host);
+    device.upload(host.data());
 }
 
 void verification_gates(int channels, decltype(&try_verify_bf16_gdn_gates) gate) {
@@ -310,7 +293,7 @@ void quantization(int width, int input_offset, int output_offset,
         const float scale = index < sglang::text_fp8_group_size ? 1.0f : 0x1p-48f;
         host[index] = __float2bfloat16(samples[index % samples.size()] * scale);
     }
-    input.upload(host);
+    input.upload(host.data());
     actual_values.reset();
     expected_values.reset();
     actual_scales.reset();

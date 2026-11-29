@@ -373,6 +373,7 @@ target("sglang_decoder")
 target_end()
 
 local cuda_launch_wrap = "-Wl,--wrap=cudaLaunchKernel"
+local cuda_fixture = "tests/cuda_fixture.cpp"
 local prefix_fixture = "tests/prefix/prefix_fixture.cpp"
 local checks = {
     {
@@ -386,12 +387,12 @@ local checks = {
     },
     {
         name = "sampling-check", deps = {"sglang_decoder"}, decoder_rpaths = true,
-        sources = {"tests/text/sampling_check.cpp"},
+        sources = {"tests/text/sampling_check.cpp", cuda_fixture},
     },
     {
         name = "gdn-check", deps = {"sglang_cuda"}, cuda = true,
         defines = {"SGLANG_TEST_GDN_TILED", "SGLANG_TEST_GDN_CHUNK"},
-        ldflags = {cuda_launch_wrap}, sources = {"tests/decoder/gdn_check.cu"},
+        ldflags = {cuda_launch_wrap}, sources = {"tests/decoder/gdn_check.cu", cuda_fixture},
     },
     {
         name = "gdn-routes", option = "gdn-check", decoder_rpaths = true,
@@ -420,11 +421,12 @@ local checks = {
     },
     {
         name = "gqa-split-fp64-check", option = "long-decode-check", deps = {"sglang_cuda"},
-        sources = {"tests/decoder/gqa_split_fp64_check.cpp"},
+        sources = {"tests/decoder/gqa_split_fp64_check.cpp", cuda_fixture},
     },
     {
         name = "long-decode-check", deps = {"sglang_cuda"}, cuda = true,
-        ldflags = {cuda_launch_wrap}, sources = {"tests/decoder/long_decode_check.cu"},
+        ldflags = {cuda_launch_wrap},
+        sources = {"tests/decoder/long_decode_check.cu", cuda_fixture},
     },
     {
         name = "long-decode-routes", option = "long-decode-check", decoder_rpaths = true,

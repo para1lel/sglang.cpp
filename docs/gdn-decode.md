@@ -36,7 +36,7 @@ The isolated B200 probe matched the packaged `81b477126d5b` build bitwise in 40 
 
 The packaged TP1 checkpoint check passed six cases and graph reuse at accepted cuts of 5, 2 and 0 rows.
 
-Compare every row count from 2 to 160 against packeted B/A for full and rank-local widths in eager and captured execution. Require bitwise BF16 output, intact guards and zero submissions for invalid counts or misalignment. The isolated B200 gate check covered all 159 counts at both widths. A fixed-input TP1 four-by-five model witness matched complete BF16 logits in warmup, capture and replay. Already coalesced packets can have the same gate count in both versions. [Gate fixture](../tests/decoder/decode_bandwidth_check.cpp#L110)<!-- prefix: "void verific" -->
+Compare every row count from 2 to 160 against packeted B/A for full and rank-local widths in eager and captured execution. Require bitwise BF16 output, intact guards and zero submissions for invalid counts or misalignment. The isolated B200 gate check covered all 159 counts at both widths. A fixed-input TP1 four-by-five model witness matched complete BF16 logits in warmup, capture and replay. Already coalesced packets can have the same gate count in both versions. [Gate fixture](../tests/decoder/decode_bandwidth_check.cpp#L93)<!-- prefix: "void verific" -->
 
 ### TP2 80-row caller checks
 

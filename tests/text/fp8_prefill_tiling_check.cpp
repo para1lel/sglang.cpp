@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/checkpoint.h"
 #include "sglang/prefill_fp8.h"
 #include "sglang/tokenizer/digest.h"
@@ -32,27 +33,7 @@ void check(cudaError_t status) {
     require(status == cudaSuccess, cudaGetErrorString(status));
 }
 
-template<class Value>
-class Device {
-public:
-    explicit Device(std::size_t size) {
-        check(cudaMalloc(&data, size * sizeof(Value)));
-    }
-    ~Device() {
-        cudaFree(data);
-    }
-    Device(const Device&) = delete;
-    Device& operator=(const Device&) = delete;
-    Device(Device&&) = delete;
-    Device& operator=(Device&&) = delete;
-
-    void upload(const std::vector<Value>& values) {
-        check(
-            cudaMemcpy(data, values.data(), values.size() * sizeof(Value), cudaMemcpyHostToDevice));
-    }
-
-    Value* data = nullptr;
-};
+template <typename Value> using Device = cuda_fixture::DeviceBuffer<Value>;
 
 struct Launch {
     dim3 grid;

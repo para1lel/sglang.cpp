@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/decoder_cuda.cuh"
 
 #include <cstddef>
@@ -18,11 +19,7 @@ constexpr int groups = 5;
 constexpr std::uint16_t canary = 0x5555;
 unsigned kernel_launches = 0;
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
-    }
-}
+using cuda_fixture::check;
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -39,27 +36,7 @@ void reject(Operation operation, const char* message) {
     require(kernel_launches == launches_before, "Rejected alias submitted a CUDA kernel");
 }
 
-template <typename Value>
-class Device {
-public:
-    explicit Device(std::size_t count) : count_(count) {
-        void* storage = nullptr;
-        check(cudaMalloc(&storage, count_ * sizeof(Value)));
-        data = static_cast<Value*>(storage);
-    }
-    ~Device() { cudaFree(data); }
-    Device(const Device&) = delete;
-    Device& operator=(const Device&) = delete;
-
-    void upload(const std::vector<Value>& values) {
-        check(cudaMemcpy(data, values.data(), count_ * sizeof(Value), cudaMemcpyHostToDevice));
-    }
-
-    Value* data = nullptr;
-
-private:
-    std::size_t count_;
-};
+template <typename Value> using Device = cuda_fixture::DeviceBuffer<Value>;
 
 class Outputs {
 public:
@@ -156,10 +133,10 @@ int main() try {
     for (std::size_t index = 0; index < weights_host.size(); ++index) {
         weights_host[index] = static_cast<std::uint8_t>(0x30 + ((index / width) & 7));
     }
-    activation.upload(std::vector<std::uint8_t>(width, 0x38));
-    activation_scales.upload(std::vector<float>(groups, 1.0f / 512));
-    weights.upload(weights_host);
-    scales.upload(std::vector<BFloat>(groups, __float2bfloat16(1.0f)));
+    activation.upload(std::vector<std::uint8_t>(width, 0x38).data());
+    activation_scales.upload(std::vector<float>(groups, 1.0F / 512).data());
+    weights.upload(weights_host.data());
+    scales.upload(std::vector<BFloat>(groups, __float2bfloat16(1.0F)).data());
     const TextFp8ActivationView input{activation.data, activation_scales.data};
     Outputs actual;
     Outputs expected;

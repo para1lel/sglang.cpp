@@ -12,7 +12,8 @@ toolkit="$CONDA_PREFIX/targets/x86_64-linux"
 nccl=$(python -I -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/nccl")')
 cuda_lib=(-L"$toolkit/lib" -Wl,-rpath,"$toolkit/lib")
 nccl_lib=(-Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2")
-operator_lib=(-Wl,--wrap=cudaLaunchKernel -lsglang_cuda -lsglang_cuda_support -lcudart)
+operator_archives=(-Wl,--start-group -lsglang_cuda -lsglang_prefill_fp8_sm100 -lsglang_cuda_support -Wl,--end-group)
+operator_lib=(-Wl,--wrap=cudaLaunchKernel "${operator_archives[@]}" -lcudart)
 ```
 
 ## Batched target GDN
@@ -36,9 +37,9 @@ Build the native CUDA library. This deterministic fixture uses no checkpoint.
 ```bash
 out="$PWD/build/fp8-alias"
 xmake f -P "$PWD" -o "$out" "${release[@]}"
-xmake build -P "$PWD" sglang_cuda
+xmake build -P "$PWD" sglang_cuda sglang_prefill_fp8_sm100
 "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
-    tests/decoder/decode_fp8_alias_check.cpp -L"$out/lib" \
+    tests/decoder/decode_fp8_alias_check.cpp tests/cuda_fixture.cpp -L"$out/lib" \
     "${cuda_lib[@]}" "${operator_lib[@]}" -o "$out/decode-fp8-alias-check"
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}" "$out/decode-fp8-alias-check"
 ```
@@ -54,7 +55,7 @@ out="$PWD/build/decode-bandwidth"
 xmake f -P "$PWD" -o "$out" "${release[@]}"
 xmake build -P "$PWD" sglang-generate
 "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
-    tests/decoder/decode_bandwidth_check.cpp -L"$out/lib" \
+    tests/decoder/decode_bandwidth_check.cpp tests/cuda_fixture.cpp -L"$out/lib" \
     "${cuda_lib[@]}" "${operator_lib[@]}" -o "$out/decode-bandwidth-check"
 "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Iinclude -I"$toolkit/include" \
     tests/decoder/decode_graph_check.cpp "${cuda_lib[@]}" -L"$toolkit/lib/stubs" \
@@ -130,12 +131,13 @@ python3 -B tests/decoder/test_checkpoint_metadata.py \
 
 ## Wide long-context decode
 
-The operator probe uses synthetic MXFP8 attention. The graph probe cycles checkpoint token IDs.
+The operator probe uses synthetic MXFP8 attention. The graph probe cycles checkpoint token IDs. With the same xmake configuration, build and run `gqa-split-fp64-check` on the selected GPU without a checkpoint. For an ordered-only baseline, compile `tests/decoder/gqa_split_fp64_check.cpp` and `tests/cuda_fixture.cpp` with `-DSGLANG_GQA_ORDERED_ONLY` and link with `"${cuda_lib[@]}" "${operator_archives[@]}" -lcudart`.
 
 ```bash
 out="$PWD/build/long-decode"
 xmake f -P "$PWD" -o "$out" "${release[@]}" --long-decode-check=y
-xmake build -P "$PWD" long-decode-check long-decode-routes
+xmake build -P "$PWD" long-decode-check long-decode-routes gqa-split-fp64-check
+CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}" "$out/bin/gqa-split-fp64-check"
 python3 -c 'import json, sys; print(*json.load(open(sys.argv[1]))["prompt"])' \
     tests/prefix/route-cases.json >"$out/prompt.ids"
 for mode in full recovery small unaligned; do

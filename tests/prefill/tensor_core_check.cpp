@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/prefill_fp8.h"
 
 #include <algorithm>
@@ -21,11 +22,7 @@ constexpr int groups = width / group_width;
 constexpr int guard = 16;
 constexpr std::uint16_t poison = 0x7fc1;
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
-    }
-}
+using cuda_fixture::check;
 
 void expect(std::optional<cudaError_t> actual, std::optional<cudaError_t> expected,
             const char* name) {
@@ -35,30 +32,7 @@ void expect(std::optional<cudaError_t> actual, std::optional<cudaError_t> expect
     }
 }
 
-template <typename Value>
-class DeviceBuffer {
-public:
-    explicit DeviceBuffer(std::size_t count) {
-        void* allocation = nullptr;
-        check(cudaMalloc(&allocation, count * sizeof(Value)));
-        data = static_cast<Value*>(allocation);
-    }
-    DeviceBuffer(const DeviceBuffer&) = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    ~DeviceBuffer() { cudaFree(data); }
-
-    void upload(const std::vector<Value>& values) const {
-        check(cudaMemcpy(data, values.data(), values.size() * sizeof(Value),
-                         cudaMemcpyHostToDevice));
-    }
-
-    void download(std::vector<Value>& values) const {
-        check(cudaMemcpy(values.data(), data, values.size() * sizeof(Value),
-                         cudaMemcpyDeviceToHost));
-    }
-
-    Value* data = nullptr;
-};
+using cuda_fixture::DeviceBuffer;
 
 class Stream {
 public:

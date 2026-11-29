@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/text/gqa_decode_split.cuh"
@@ -53,14 +54,7 @@ void cuda_check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
-template <typename Value>
-struct Buffer {
-    explicit Buffer(std::size_t count) { cuda_check(cudaMalloc(&data, count * sizeof(Value))); }
-    ~Buffer() { cudaFree(data); }
-    Buffer(const Buffer&) = delete;
-    Buffer& operator=(const Buffer&) = delete;
-    Value* data = nullptr;
-};
+template <typename Value> using Buffer = cuda_fixture::DeviceBuffer<Value>;
 
 int page_map(int lane, int logical, int physical_pages) {
     return (logical * 197 + lane * 37 + 11) % physical_pages;

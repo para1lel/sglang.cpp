@@ -72,7 +72,7 @@ LaunchState& launches() {
     return state;
 }
 
-constexpr char paired_kernel[] = "TileILi128ELi128ELi6ELi2ELi1ELi2EE";
+constexpr char paired_kernel[] = "TileILi128ELi128ELi6ELi2ELi1ELi2ELb0EE";
 
 struct Case {
     int outputs;
@@ -106,8 +106,8 @@ int ceil_div(int value, int divisor) {
     return (value + divisor - 1) / divisor;
 }
 
-std::array<int, 2> expected_tile(bool tiling, int rows, int outputs, int inputs) {
-    if ((rows <= 64 && outputs >= 4096) || (inputs >= 8192 && (!tiling || rows < 1024))) {
+std::array<int, 2> expected_tile(bool paired, int rows, int outputs, int inputs) {
+    if (!paired && ((rows <= 64 && outputs >= 4096) || (inputs >= 8192 && rows < 1024))) {
         return {64, 128};
     }
     if (outputs >= 8192 || inputs >= 6144) {
@@ -241,8 +241,23 @@ void verify_output(const std::uint16_t* active, std::size_t words, const std::st
         key + " left poison or produced nonfinite outputs");
 }
 
-void projection(const Checkpoint& checkpoint, const Case& shape, bool tiling, bool paired,
-                bool compare,
+std::array<int, 2> verify_geometry(const Launch& observed, bool paired, int rows, const Case& shape,
+                                   const std::string& key) {
+    const auto [tile_rows, tile_columns] = expected_tile(paired, rows, shape.outputs, shape.inputs);
+    const std::string kernel =
+        "TileILi" + std::to_string(tile_rows) + "ELi" + std::to_string(tile_columns) + "E";
+    const auto row_tiles = static_cast<unsigned>(ceil_div(rows, tile_rows));
+    const auto column_tiles = static_cast<unsigned>(ceil_div(shape.outputs, tile_columns));
+    require(observed.grid.x == (paired ? column_tiles * row_tiles : column_tiles) &&
+                observed.grid.y == (paired ? 1U : row_tiles) &&
+                (observed.name.find(paired_kernel) != std::string::npos) == paired &&
+                observed.name.find(kernel) != std::string::npos,
+            key + " wrong launch geometry " + std::to_string(observed.grid.x) + "x" +
+                std::to_string(observed.grid.y) + " " + observed.name);
+    return {tile_rows, tile_columns};
+}
+
+void projection(const Checkpoint& checkpoint, const Case& shape, bool verify_fallback, bool compare,
                 const std::filesystem::path& baseline, cudaStream_t stream) {
     auto& state = launches();
     const int inputs = shape.inputs;
@@ -294,21 +309,14 @@ void projection(const Checkpoint& checkpoint, const Case& shape, bool tiling, bo
         std::fill_n(active, active_words, poison);
         check(cudaMemcpy(output.data, active, active_bytes, cudaMemcpyHostToDevice));
         state.count = 0;
-        const bool paired_shape = paired && rows == 1024 && outputs == 5120 && inputs == 17408;
+        const bool paired_down = rows == 1024 && outputs == 5120 && inputs == 17408;
+        const bool paired_shape =
+            paired_down || (rows >= 129 && rows <= 1023 && (outputs >= 8192 || inputs >= 6144));
         const auto status = try_text_fp8_gemm_sm100(weights.data, weight_scales.data,
             activation_view, rows, outputs, inputs, output.data + guard, stream, true);
         require(status == cudaSuccess && state.count == 1, key + " failed SM100 dispatch");
-        const auto [tile_rows, tile_columns] = expected_tile(tiling, rows, outputs, inputs);
-        const std::string kernel = "TileILi" + std::to_string(tile_rows) + "ELi" +
-                                   std::to_string(tile_columns) + "E";
-        const auto row_tiles = static_cast<unsigned>(ceil_div(rows, tile_rows));
-        const auto column_tiles = static_cast<unsigned>(ceil_div(outputs, tile_columns));
-        const auto& observed = state.observed;
-        require(observed.grid.x == (paired_shape ? column_tiles * row_tiles : column_tiles) &&
-                    observed.grid.y == (paired_shape ? 1U : row_tiles) &&
-                    (observed.name.find(paired_kernel) != std::string::npos) == paired_shape &&
-                    observed.name.find(kernel) != std::string::npos,
-                key + " wrong launch geometry");
+        const auto [tile_rows, tile_columns] =
+            verify_geometry(state.observed, paired_shape, rows, shape, key);
         check(cudaStreamSynchronize(stream));
         check(cudaMemcpy(active, output.data, active_bytes, cudaMemcpyDeviceToHost));
         verify_output(active, words, key);
@@ -331,7 +339,7 @@ void projection(const Checkpoint& checkpoint, const Case& shape, bool tiling, bo
         std::cout << key << '\t' << tile_rows << 'x' << tile_columns << '\t' << words << '\t'
                   << std::setprecision(8) << max_error << '\t'
                   << tokenizer::sha256({bytes, words * sizeof(*result)}) << '\n';
-        if (paired_shape) {
+        if (verify_fallback && paired_down) {
             verify_paired_fallback(weights.data, weight_scales.data, activation_view,
                                    output.data + guard, stream);
         }
@@ -341,7 +349,6 @@ void projection(const Checkpoint& checkpoint, const Case& shape, bool tiling, bo
                           output.data + guard, stream);
     }
 }
-
 }
 
 extern "C" cudaError_t real_launch_kernel(const void* function, dim3 grid, dim3 block, void** args,
@@ -395,7 +402,6 @@ int main(int argc, const char* const* argv) try {
     require(arm == "base" || arm == "tiling" || arm == "wide-base" || arm == "paired",
             "Unexpected arm");
     const bool paired = arm == "paired";
-    const bool tiling = arm != "base";
     const bool compare = paired || arm == "tiling";
     const Checkpoint checkpoint(argv[1]);
     cudaStream_t stream = nullptr;
@@ -413,7 +419,7 @@ int main(int argc, const char* const* argv) try {
         {4096, 5120, nullptr, {64, 65}},
     };
     for (const auto& shape : shapes) {
-        projection(checkpoint, shape, tiling, paired, compare, argv[3], stream);
+        projection(checkpoint, shape, paired, compare, argv[3], stream);
     }
     check(cudaStreamDestroy(stream));
     return 0;

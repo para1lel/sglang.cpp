@@ -27,40 +27,6 @@ ExactGqaWorkspace singleton_scores(Allocations& execution, const ForwardLane& la
     return scores;
 }
 
-std::optional<DecodeGraphs::Slot> decode_graph_shape(const DecoderModel& model,
-                                                     const ForwardLane* lanes, int count) {
-    DecodeGraphs::Slot shape;
-    shape.width = count;
-    for (int index = 0; index < count; ++index) {
-        const auto& lane = lanes[index];
-        if (lane.mode != TextGdnMode::decode || lane.position < 0 || lane.token_id < 0 ||
-            lane.token_id >= vocab_size) {
-            return std::nullopt;
-        }
-        const auto& request = *lane.request;
-        if (!std::all_of(request.caches.begin(), request.caches.end(), [&](const auto& cache) {
-                return gqa_geometry_matches(gqa_full_geometry, cache) &&
-                       cache_covers(cache, request.pages, lane.position + 1);
-            })) {
-            return std::nullopt;
-        }
-        const bool split = model.backend.vector_decode_attention &&
-                           target_split_position(lane.position, model.backend.target_split_end);
-        const bool paged = !model.backend.ordered_attention && count > 1 &&
-                           count <= paged_decode_lanes && paged_decode_position(lane.position);
-        if (!split && !paged && lane.singleton_scores.scores == nullptr &&
-            lane.position >= request.work.gqa_scores(text_attention_max_tokens).capacity) {
-            return std::nullopt;
-        }
-        const auto bit = std::uint32_t{1} << static_cast<unsigned>(index);
-        if (split)
-            shape.split |= bit;
-        if (paged)
-            shape.paged |= bit;
-    }
-    return shape;
-}
-
 Workspace& graph_workspace(BatchGraphScratch& scratch, int index) {
     auto& work = scratch.work[index];
     if (!work.has_value()) {
@@ -128,15 +94,40 @@ void refresh_decode_bindings(BatchGraphScratch& scratch, const ForwardLane* lane
 
 bool replay_decode(const DecoderModel& model, Allocations& execution, DecodeGraphs& graphs,
                    const ForwardLane* lanes, int count) {
-    const auto shape = decode_graph_shape(model, lanes, count);
-    if (!shape.has_value()) {
-        return false;
+    DecodeGraphs::Slot shape;
+    shape.width = count;
+    for (int index = 0; index < count; ++index) {
+        const auto& lane = lanes[index];
+        if (lane.mode != TextGdnMode::decode || lane.position < 0 || lane.token_id < 0 ||
+            lane.token_id >= vocab_size) {
+            return false;
+        }
+        const auto& request = *lane.request;
+        if (!std::all_of(request.caches.begin(), request.caches.end(), [&](const auto& cache) {
+                return gqa_geometry_matches(gqa_full_geometry, cache) &&
+                       cache_covers(cache, request.pages, lane.position + 1);
+            })) {
+            return false;
+        }
+        const bool split = model.backend.vector_decode_attention &&
+                           target_split_position(lane.position, model.backend.target_split_end);
+        const bool paged = !model.backend.ordered_attention && count > 1 &&
+                           count <= paged_decode_lanes && paged_decode_position(lane.position);
+        if (!split && !paged && lane.singleton_scores.scores == nullptr &&
+            lane.position >= request.work.gqa_scores(text_attention_max_tokens).capacity) {
+            return false;
+        }
+        const auto bit = std::uint32_t{1} << static_cast<unsigned>(index);
+        if (split)
+            shape.split |= bit;
+        if (paged)
+            shape.paged |= bit;
     }
     auto* const begin = graphs.slots.begin();
     auto* const end = graphs.slots.end();
     auto* slot = std::find_if(begin, end, [&](const auto& entry) {
-        return entry.width == shape->width && entry.split == shape->split &&
-               entry.paged == shape->paged;
+        return entry.width == shape.width && entry.split == shape.split &&
+               entry.paged == shape.paged;
     });
     if (slot == end) {
         slot = std::min_element(begin, end,
@@ -144,7 +135,7 @@ bool replay_decode(const DecoderModel& model, Allocations& execution, DecodeGrap
         if (slot->used != 0U) {
             execution.reset_batch_graph(static_cast<int>(slot - begin));
         }
-        *slot = *shape;
+        *slot = shape;
         slot->used = ++graphs.clock;
         return false;
     }
@@ -157,7 +148,7 @@ bool replay_decode(const DecoderModel& model, Allocations& execution, DecodeGrap
             }
             graphs.scratch->prepare(count);
         },
-        [&] { capture_decode_graph(model, *graphs.scratch, *shape, execution.stream()); },
+        [&] { capture_decode_graph(model, *graphs.scratch, shape, execution.stream()); },
         [&] {
             refresh_decode_bindings(*graphs.scratch, lanes, count, execution.stream());
             return true;

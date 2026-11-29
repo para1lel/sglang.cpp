@@ -138,14 +138,6 @@ struct ProjectionCursor {
         return true;
     }
 
-    void causal_group(ProjectionStep& step, int source) {
-        const int tiles = std::min(remaining(source), max_rows) / batch_prefill_tile_rows;
-        step.attention = PrefillAttentionMode::causal_segments;
-        for (int lane = 0; lane < tiles; ++lane) {
-            add(step, source, batch_prefill_tile_rows);
-        }
-    }
-
     bool prefer_resident_group(int source, int tiles) const {
         const auto& grant = grants[source];
         const int start = position(source);
@@ -167,14 +159,14 @@ struct ProjectionCursor {
             return false;
         const int first_rows = remaining(first);
         const int causal_tiles = std::min(first_rows, max_rows) / batch_prefill_tile_rows;
-        if (prefer_resident_group(first, causal_tiles)) {
-            causal_group(step, first);
+        const bool resident_group = prefer_resident_group(first, causal_tiles);
+        if (!resident_group && (cold_pair(step, first) || full_tiles(step, first)))
             return true;
-        }
-        if (cold_pair(step, first) || full_tiles(step, first))
-            return true;
-        if (has_tile(first) && causal_tiles >= 3) {
-            causal_group(step, first);
+        if (resident_group || (has_tile(first) && causal_tiles >= 3)) {
+            step.attention = PrefillAttentionMode::causal_segments;
+            for (int lane = 0; lane < causal_tiles; ++lane) {
+                add(step, first, batch_prefill_tile_rows);
+            }
             return true;
         }
         add(step, first, first_rows);

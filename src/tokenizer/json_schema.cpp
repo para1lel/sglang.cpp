@@ -300,6 +300,15 @@ int item_count(const json::OrderedObject& schema, std::string_view key, int fall
     return fallback;
 }
 
+void check_member_name(std::set<std::string_view>& seen, std::string_view name, bool xml) {
+    if (name.size() > 64 ||
+        (xml && (name.empty() || name.find_first_of("<>\r\n") != std::string_view::npos)) ||
+        !seen.insert(name).second) {
+        invalid(xml ? "XML parameter names must be unique valid labels of up to 64 bytes"
+                    : "property names must be unique and at most 64 UTF-8 bytes");
+    }
+}
+
 class Compiler {
 public:
     std::string node(const json::Value& value, int depth, bool xml = false);
@@ -308,12 +317,17 @@ public:
 private:
     std::string object(const json::OrderedObject& schema, int depth);
     std::string array(const json::OrderedObject& schema, int depth);
+    MemberSyntax root_syntax_ = MemberSyntax::json;
     int node_count_ = 0;
 };
 
 std::string Compiler::object(const json::OrderedObject& schema, int depth) {
-    if (const auto* additional = json::get(schema, "additionalProperties")) {
-        if (additional->boolean() != false) invalid("additionalProperties must be false");
+    const auto syntax = depth == 1 ? root_syntax_ : MemberSyntax::json;
+    const bool xml = syntax == MemberSyntax::xml;
+    const auto* additional = json::get(schema, "additionalProperties");
+    if (additional != nullptr && additional->boolean() != false) {
+        invalid(xml ? "tool parameters must be a closed ordered object"
+                    : "additionalProperties must be false");
     }
     auto required = required_names(schema);
     std::vector<Member> members;
@@ -322,16 +336,17 @@ std::string Compiler::object(const json::OrderedObject& schema, int depth) {
         if (values.size() > 8) invalid("an object supports at most eight properties");
         std::set<std::string_view> seen;
         for (const auto& [name, value] : values) {
-            if (name.size() > 64 || !seen.insert(name).second) {
-                invalid("property names must be unique and at most 64 UTF-8 bytes");
-            }
-            auto pattern = json_literal(name) + ':';
-            append_pattern(pattern, node(value, depth + 1));
+            check_member_name(seen, name, xml);
+            auto pattern =
+                xml ? regex_literal("<parameter=" + name + ">\n") : json_literal(name) + ':';
+            append_pattern(pattern, node(value, depth + 1, xml));
+            if (xml)
+                append_pattern(pattern, "\n</parameter>\n");
             members.push_back({std::move(pattern), required.erase(name) != 0});
         }
     }
     if (!required.empty()) invalid("required contains a name outside properties");
-    return member_sequence(members, MemberSyntax::json);
+    return member_sequence(members, syntax);
 }
 
 std::string Compiler::array(const json::OrderedObject& schema, int depth) {
@@ -388,30 +403,11 @@ std::string Compiler::xml_parameters(const json::Value& value) {
     const auto& schema = fields(value);
     check_keywords(schema, "object");
     const auto* type = json::get(schema, "type");
-    const auto* additional = json::get(schema, "additionalProperties");
-    if ((type && type->string() != "object") || json::get(schema, "enum") ||
-        (additional && additional->boolean() != false)) {
+    if ((type != nullptr && type->string() != "object") || json::get(schema, "enum") != nullptr) {
         invalid("tool parameters must be a closed ordered object");
     }
-    auto required = required_names(schema);
-    std::vector<Member> members;
-    std::set<std::string_view> seen;
-    if (const auto* properties = json::get(schema, "properties")) {
-        const auto& values = fields(*properties);
-        if (values.size() > 8) invalid("an object supports at most eight properties");
-        for (const auto& [name, property] : values) {
-            if (name.empty() || name.size() > 64 || name.find_first_of("<>\r\n") != name.npos ||
-                !seen.insert(name).second) {
-                invalid("XML parameter names must be unique valid labels of up to 64 bytes");
-            }
-            auto pattern = regex_literal("<parameter=" + name + ">\n");
-            append_pattern(pattern, node(property, 2, true));
-            append_pattern(pattern, "\n</parameter>\n");
-            members.push_back({std::move(pattern), required.erase(name) != 0});
-        }
-    }
-    if (!required.empty()) invalid("required contains a name outside properties");
-    return member_sequence(members, MemberSyntax::xml);
+    root_syntax_ = MemberSyntax::xml;
+    return object(schema, 1);
 }
 
 }

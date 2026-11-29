@@ -1,6 +1,8 @@
 #include "plugin_registry.h"
 
 #include <algorithm>
+#include <limits>
+#include <span>
 #include <cstring>
 #include <filesystem>
 #include <ranges>
@@ -11,6 +13,15 @@ namespace sglang::core::detail {
 namespace {
 
 using PackageIndex = std::map<std::string_view, std::size_t, std::less<>>;
+
+std::span<const std::string>
+effective_options(const std::vector<std::string>& global,
+                  const std::optional<std::vector<std::string>>& override) {
+    if (override)
+        return *override;
+    const std::span<const std::string> arguments(global);
+    return arguments.subspan(global.empty() ? 0 : 1);
+}
 using Packages = std::vector<PlannedPackage>;
 
 const SemVer& version_of(const Provider& provider) {
@@ -184,9 +195,13 @@ Plan::Plan(std::vector<PluginSelection> selections, std::vector<std::string> arg
     PackageIndex indices;
     Packages selected;
     selected.reserve(selections.size());
-    const bool changed_arguments = previous != nullptr && previous->arguments_ != arguments_;
+    const bool changed_program =
+        previous != nullptr && !std::ranges::equal(arguments_ | std::views::take(1),
+                                                   previous->arguments_ | std::views::take(1));
     for (auto& selection : selections) {
         const auto* old_node = find_package(previous, selection.name);
+        auto argument_override = std::move(selection.args);
+        selection.args.reset();
         auto package = select_package(std::move(selection), old_node, failure);
         if (!indices.emplace(package->selection.name, selected.size()).second) {
             throw std::runtime_error("Duplicate package selection: " + package->selection.name);
@@ -194,9 +209,12 @@ Plan::Plan(std::vector<PluginSelection> selections, std::vector<std::string> arg
         for (std::size_t i = 0; i < package->capabilities.size(); ++i) {
             providers_[package->capabilities[i].name].push_back({package.get(), i});
         }
-        const bool restart =
-            old_node == nullptr || old_node->package != package || changed_arguments;
-        selected.push_back({std::move(package), {}, restart});
+        const bool restart = old_node == nullptr || old_node->package != package ||
+                             changed_program ||
+                             !std::ranges::equal(effective_options(arguments_, argument_override),
+                                                 effective_options(previous->arguments_,
+                                                                   old_node->argument_override));
+        selected.push_back({std::move(package), {}, std::move(argument_override), {}, restart});
     }
     for (auto& [name, versions] : providers_) {
         std::ranges::sort(versions, std::greater<>{}, version_of);
@@ -215,18 +233,43 @@ Plan::Plan(std::vector<PluginSelection> selections, std::vector<std::string> arg
         }
     }
     packages = order_packages(indices, selected);
+    prepare_arguments();
+    for (const auto& node : packages)
+        node.package->validate_arguments(arguments_view(node));
+}
+
+Plan::~Plan() = default;
+
+void Plan::prepare_arguments() {
+    argv_.reserve(arguments_.size() + 1);
+    for (const auto& value : arguments_)
+        argv_.push_back(value.c_str());
+    argv_.push_back(nullptr);
+    for (auto& node : packages) {
+        if (!node.argument_override)
+            continue;
+        const std::size_t argc = node.argument_override->size() + (arguments_.empty() ? 0 : 1);
+        if (argc > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw std::runtime_error("Too many arguments for package " +
+                                     node.package->selection.name);
+        node.argv.reserve(argc + 1);
+        if (!arguments_.empty())
+            node.argv.push_back(arguments_.front().c_str());
+        for (const auto& value : *node.argument_override)
+            node.argv.push_back(value.c_str());
+        node.argv.push_back(nullptr);
+    }
+}
+
+SglangPluginArgsV1 Plan::arguments_view(const PlannedPackage& node) const noexcept {
+    const auto& argv = node.argument_override ? node.argv : argv_;
+    return {static_cast<int>(argv.size() - 1), argv.data()};
 }
 
 void Plan::start() {
-    std::vector<const char*> argv;
-    argv.reserve(arguments_.size() + 1);
-    for (const auto& value : arguments_)
-        argv.push_back(value.c_str());
-    argv.push_back(nullptr);
-    const SglangPluginArgsV1 args{static_cast<int>(arguments_.size()), argv.data()};
     for (const auto& node : packages) {
         if (!node.package->needs_stop())
-            node.package->start(node.bindings, args);
+            node.package->start(node.bindings, arguments_view(node));
     }
 }
 

@@ -7,6 +7,26 @@
 #include <stdexcept>
 
 namespace sglang::core {
+namespace {
+
+std::optional<std::vector<std::string>> read_arguments(const json::Value* value) {
+    if (value == nullptr)
+        return std::nullopt;
+    const auto* values = value->array();
+    if (values == nullptr)
+        throw std::invalid_argument("Expected plugin args array");
+    std::vector<std::string> arguments;
+    arguments.reserve(values->size());
+    for (const auto& item : *values) {
+        const auto argument = item.string();
+        if (!argument || argument->find('\0') != std::string_view::npos)
+            throw std::invalid_argument("Expected plugin args strings without null bytes");
+        arguments.emplace_back(*argument);
+    }
+    return arguments;
+}
+
+}
 
 std::filesystem::path adjacent_manifest() {
     const auto executable = std::filesystem::read_symlink("/proc/self/exe");
@@ -39,8 +59,9 @@ PluginManifest read_manifest(const std::filesystem::path& manifest) {
     selected.plugins.reserve(plugins->size());
     for (const auto& value : *plugins) {
         const auto* fields = value.object();
-        if (fields == nullptr || fields->size() != 3)
-            throw std::invalid_argument("Expected plugin path, name and version");
+        const auto* args = fields != nullptr ? json::get(*fields, "args") : nullptr;
+        if (fields == nullptr || fields->size() != (args == nullptr ? 3 : 4))
+            throw std::invalid_argument("Expected plugin path, name, version and optional args");
         const auto path = json::get_string(*fields, "path");
         const auto name = json::get_string(*fields, "name");
         const auto version = json::get_string(*fields, "version");
@@ -49,7 +70,8 @@ PluginManifest read_manifest(const std::filesystem::path& manifest) {
             throw std::invalid_argument("Expected nonempty plugin path, name and version strings");
         }
         const auto library = manifest.parent_path() / std::filesystem::path(*path);
-        selected.plugins.push_back({library.string(), std::string(*name), std::string(*version)});
+        selected.plugins.emplace_back(library.string(), std::string(*name), std::string(*version),
+                                      read_arguments(args));
     }
     return selected;
 }

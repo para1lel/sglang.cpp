@@ -9,6 +9,7 @@ local function service_provider(target_name, version)
         add_deps("sglang-telemetry", {inherit = false})
         add_defines('SGLANG_SERVICE_CONTROL_PACKAGE_VERSION="' .. version .. '"')
         add_includedirs("include", "../telemetry/include")
+        add_headerfiles("include/(sglang/service_control.h)")
         add_files("src/service_control.cpp")
     target_end()
 end

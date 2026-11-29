@@ -221,10 +221,20 @@ constexpr SglangDependencyV1 dependencies[]{
 };
 
 constexpr SglangPluginV1 plugin{
-    SGLANG_PLUGIN_ABI_V1, sizeof(SglangPluginV1),  "http-transport", "1.0.0",        nullptr, 0,
-    dependencies,         std::size(dependencies), start_transport,  stop_transport, nullptr,
+    SGLANG_PLUGIN_ABI_V1,
+    sizeof(SglangPluginV1),
+    "http-transport",
+    "1.0.0",
+    nullptr,
+    0,
+    dependencies,
+    std::size(dependencies),
+    start_transport,
+    stop_transport,
+    nullptr,
+    nullptr,
+    "  --port PORT  Listen on 127.0.0.1 (default 17384).\n",
 };
-
 }
 
 Admission::Admission() noexcept = default;

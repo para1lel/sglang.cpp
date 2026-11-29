@@ -44,10 +44,10 @@ They require no old CLI, runtime, template renderer, row schema, or control serv
 
 | Need | Worker instructions | Ownership boundary |
 | --- | --- | --- |
-| Unknown facts, papers, existing projects, or design comparisons | [Research mode](../research-mode/SKILL.md) | Assigned paths under `docs/research/` only. |
+| Unknown facts, papers, existing projects, or design comparisons | [Research mode](../research-mode/SKILL.md) | Assigned `docs/research/**` and `packages/*/docs/research/**`. |
 | Production code, build changes, or root instructions | [Coding mode](../coding-mode/SKILL.md) | Assigned implementation, build, configuration, and root files. |
 | Static correctness review, tests, or measurement | [Test mode](../test-mode/SKILL.md) | Assigned tests, verification resources, and separate evidence paths. |
-| Current project contracts and knowledge | [Doc mode](../doc-mode/SKILL.md) | Assigned `docs/**`, excluding `docs/research/**`. |
+| Current project contracts and knowledge | [Doc mode](../doc-mode/SKILL.md) | Assigned project and package `docs/**` paths outside `research/`. |
 
 Assign root `AGENTS.md`, `CLAUDE.md`, and `README.md` edits to coding.
 Give each worker explicit paths, exclusions, completion conditions, and a source identity.

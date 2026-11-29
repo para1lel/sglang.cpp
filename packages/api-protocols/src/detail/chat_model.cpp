@@ -1,0 +1,223 @@
+#include "json_options.h"
+
+#include "model_client_internal.h"
+
+#include <exception>
+#include <utility>
+
+namespace sglang::server {
+
+namespace {
+
+SglangModelToolsV1 abi_tools(const ChatTools& tools, std::string& serialized) {
+    serialized = model_json(tools.tools);
+    return {
+        bytes(serialized),
+        static_cast<int32_t>(tools.choice),
+        static_cast<int32_t>(tools.parallel),
+        static_cast<int32_t>(tools.strict),
+    };
+}
+
+ChatTools read_tools(const SglangModelToolsV1& tools) {
+    ChatTools result;
+    if (tools.tools.size != 0) {
+        auto parsed = json::parse(view(tools.tools), python_request_json);
+        if (parsed.array() == nullptr) {
+            throw std::runtime_error("Model returned invalid chat tools");
+        }
+        result.tools = std::move(*parsed.array());
+    }
+    result.choice = static_cast<ChatToolChoice>(tools.choice);
+    result.parallel = tools.parallel != 0;
+    result.strict = tools.strict != 0;
+    return result;
+}
+
+int collect_tools(void* context, const SglangModelToolsV1* tools) noexcept {
+    try {
+        *static_cast<ChatTools*>(context) = read_tools(*tools);
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+int collect_options(void* context, const SglangModelOutputOptionsV1* options) noexcept {
+    try {
+        *static_cast<ChatOutputOptions*>(context) = {
+            read_tools(options->tools),
+            options->separate_reasoning != 0,
+            options->stream_reasoning != 0,
+            options->prompt_has_open_think != 0,
+            options->complete_truncated_calls != 0,
+        };
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+struct OutputDelivery {
+    const ChatOutputSink* sink;
+    std::exception_ptr error;
+    bool rejected = false;
+
+    bool result(int status, const SglangErrorV1& diagnostic) const {
+        if (error) {
+            std::rethrow_exception(error);
+        }
+        if (rejected) {
+            return false;
+        }
+        model_status(status, diagnostic);
+        return true;
+    }
+};
+
+int deliver_output(void* context, const SglangModelEventV1* event) noexcept {
+    auto& output = *static_cast<OutputDelivery*>(context);
+    try {
+        const ChatOutputEvent delta{
+            static_cast<ChatOutputKind>(event->kind),
+            view(event->text),
+            event->index,
+            view(event->name),
+        };
+        output.rejected = !(*output.sink)(delta);
+        return output.rejected ? 1 : 0;
+    } catch (...) {
+        output.error = std::current_exception();
+        return 1;
+    }
+}
+
+}
+
+bool ChatOutputOptions::enabled() const {
+    return separate_reasoning || !tools.tools.empty();
+}
+
+bool ChatOutputOptions::accepts_tool_calls(std::size_t calls) const {
+    return !tools.tools.empty() && (tools.parallel || calls == 0);
+}
+
+ChatTemplate::ChatTemplate(const Tokenizer& model) : model_(&model) {
+}
+
+std::string ChatTemplate::render(const json::OrderedObject& chat, ChatInput input,
+                                 const ChatTools* tools) const {
+    const auto source = model_json(chat);
+    std::string selection;
+    const auto selected = tools == nullptr ? SglangModelToolsV1{} : abi_tools(*tools, selection);
+    std::string prompt;
+    SglangErrorV1 error{};
+    const int status = model_->api().render_chat(
+        model_->context(), bytes(source), static_cast<int32_t>(input),
+        tools == nullptr ? nullptr : &selected, collect_model_bytes, &prompt, &error);
+    model_status(status, error);
+    return prompt;
+}
+
+std::string ChatTemplate::render(const json::OrderedObject& chat, ChatInput input,
+                                 const ChatTools& tools) const {
+    return render(chat, input, &tools);
+}
+
+json::OrderedObject ChatTemplate::normalize(const json::OrderedObject& chat) const {
+    const auto source = model_json(chat);
+    std::string normalized;
+    SglangErrorV1 error{};
+    model_status(model_->api().normalize_chat(model_->context(), bytes(source), collect_model_bytes,
+                                              &normalized, &error),
+                 error);
+    auto parsed = json::parse(normalized, python_request_json);
+    if (parsed.ordered_object() == nullptr) {
+        throw std::runtime_error("Model returned invalid chat options");
+    }
+    return std::move(*parsed.ordered_object());
+}
+
+bool ChatTemplate::is_option(std::string_view key) const {
+    return model_->api().is_chat_template_option(model_->context(), bytes(key)) != 0;
+}
+
+ChatTools ChatTemplate::select_tools(const json::OrderedObject& chat) const {
+    const auto source = model_json(chat);
+    ChatTools tools;
+    SglangErrorV1 error{};
+    model_status(model_->api().select_chat_tools(model_->context(), bytes(source), collect_tools,
+                                                 &tools, &error),
+                 error);
+    return tools;
+}
+
+ModelConstraint ChatTemplate::prepare_output(const json::OrderedObject& chat,
+                                             std::string_view prompt, const ChatTools& tools,
+                                             bool media, bool constrained, bool model_eos,
+                                             bool text_stops, ChatOutputOptions& output) const {
+    const auto source = model_json(chat);
+    std::string selection;
+    const SglangModelOutputRequestV1 request{
+        bytes(source),
+        bytes(prompt),
+        abi_tools(tools, selection),
+        static_cast<int32_t>(media),
+        static_cast<int32_t>(constrained),
+        static_cast<int32_t>(model_eos),
+        static_cast<int32_t>(text_stops),
+    };
+    SglangModelConstraintV1* constraint = nullptr;
+    SglangErrorV1 error{};
+    const int status = model_->api().prepare_output(model_->context(), &request, collect_options,
+                                                    &output, &constraint, &error);
+    auto result = own_constraint(model_->api(), constraint);
+    model_status(status, error);
+    return result;
+}
+
+ChatOutputParser::ChatOutputParser(const Tokenizer& model, const ChatOutputOptions& options)
+    : api_(model.api()) {
+    std::string selection;
+    const SglangModelOutputOptionsV1 arguments{
+        abi_tools(options.tools, selection),
+        static_cast<int32_t>(options.separate_reasoning),
+        static_cast<int32_t>(options.stream_reasoning),
+        static_cast<int32_t>(options.prompt_has_open_think),
+        static_cast<int32_t>(options.complete_truncated_calls),
+    };
+    SglangErrorV1 error{};
+    const int status = api_.parser_create(model.context(), &arguments, &parser_, &error);
+    if (status != SGLANG_MODEL_OK && parser_ != nullptr) {
+        api_.parser_release(std::exchange(parser_, nullptr));
+    }
+    model_status(status, error);
+    if (parser_ == nullptr) {
+        throw std::runtime_error("Model returned no chat output parser");
+    }
+}
+
+ChatOutputParser::~ChatOutputParser() {
+    api_.parser_release(parser_);
+}
+
+bool ChatOutputParser::push(std::string_view text, const ChatOutputSink& sink) {
+    OutputDelivery output{&sink, {}};
+    SglangErrorV1 error{};
+    const int status = api_.parser_push(parser_, bytes(text), deliver_output, &output, &error);
+    return output.result(status, error);
+}
+
+bool ChatOutputParser::finish(ChatEnd end, const ChatOutputSink& sink) {
+    OutputDelivery output{&sink, {}};
+    SglangErrorV1 error{};
+    const int status =
+        api_.parser_finish(parser_, static_cast<int32_t>(end), deliver_output, &output, &error);
+    return output.result(status, error);
+}
+
+std::size_t ChatOutputParser::calls() const {
+    return api_.parser_calls(parser_);
+}
+
+}

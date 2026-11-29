@@ -6,6 +6,7 @@ target("sglang-telemetry")
     set_targetdir("$(builddir)/packages/telemetry")
     add_rules("sglang.plugin")
     add_includedirs("include")
+    add_headerfiles("include/(sglang/telemetry.h)")
     add_files("src/telemetry.cpp")
 target_end()
 

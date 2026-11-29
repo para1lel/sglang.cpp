@@ -22,7 +22,15 @@ do
     git --no-replace-objects show ":.agents/checks/$helper" > "$temporary/$helper"
 done
 case "$1" in
-    pre-commit) "$python" -IB "$temporary/staged_check.py" "$root" ;;
+    pre-commit)
+        if [ -z "${SGLANG_LINT_MEDIA_INCLUDE:-}" ]; then
+            SGLANG_LINT_MEDIA_INCLUDE=$(
+                git config --local --path --get sglang.lintMediaInclude || :
+            )
+            export SGLANG_LINT_MEDIA_INCLUDE
+        fi
+        "$python" -IB "$temporary/staged_check.py" "$root"
+        ;;
     commit-msg) "$python" -IB "$temporary/check_rules.py" commit-message "$2" ;;
     *) exit 2 ;;
 esac

@@ -11,9 +11,14 @@
 namespace sglang::core {
 
 struct PluginSelection {
+    PluginSelection();
+    PluginSelection(std::string path, std::string name, std::string version,
+                    std::optional<std::vector<std::string>> args = std::nullopt);
+
     std::string path;
     std::string name;
     std::string version;
+    std::optional<std::vector<std::string>> args;
 };
 
 struct RuntimeUpdate {

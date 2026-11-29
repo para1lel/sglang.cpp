@@ -21,6 +21,7 @@ class SharedLibrary {
     SharedLibrary(SharedLibrary&&) = delete;
     SharedLibrary& operator=(SharedLibrary&&) = delete;
     const SglangPluginV1& descriptor() const;
+    const char* usage(const PluginSelection& selection) const;
 
   private:
     void* handle_;
@@ -74,6 +75,7 @@ struct Package {
     Package(Package&&) = delete;
     Package& operator=(Package&&) = delete;
 
+    void validate_arguments(const SglangPluginArgsV1& arguments) const;
     void start(const BindingList& bindings, const SglangPluginArgsV1& arguments);
     void stop();
     bool needs_stop() const noexcept;
@@ -104,6 +106,8 @@ using ProviderIndex = std::map<std::string_view, std::vector<Provider>, std::les
 struct PlannedPackage {
     std::shared_ptr<Package> package;
     BindingList bindings;
+    std::optional<std::vector<std::string>> argument_override;
+    std::vector<const char*> argv;
     bool restart;
 };
 
@@ -116,6 +120,11 @@ struct Plan {
     Plan(std::vector<PluginSelection> selections, std::vector<std::string> args,
          std::string_view coordinator, const Plan* previous,
          const std::shared_ptr<RuntimeFailure>& failure);
+    ~Plan();
+    Plan(const Plan&) = delete;
+    Plan& operator=(const Plan&) = delete;
+    Plan(Plan&&) = delete;
+    Plan& operator=(Plan&&) = delete;
     void start();
     void stop(const Plan* next);
     void stop_restarted();
@@ -128,11 +137,14 @@ struct Plan {
     std::vector<PlannedPackage> packages;
 
   private:
+    void prepare_arguments();
+    SglangPluginArgsV1 arguments_view(const PlannedPackage& node) const noexcept;
     static int resolve_composition(void* context, const char* name, const char* version_range,
                                    SglangCapabilityV1* capability, SglangErrorV1* error) noexcept;
 
     ProviderIndex providers_;
     std::vector<std::string> arguments_;
+    std::vector<const char*> argv_;
     std::optional<Provider> coordinator_;
     std::optional<SglangCapabilityV1> engaged_coordinator_;
     std::vector<SglangPackageVersionV1> package_versions_;

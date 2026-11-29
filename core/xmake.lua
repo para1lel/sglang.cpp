@@ -5,6 +5,8 @@ rule("sglang.plugin")
                                       os.projectdir())
         target:set("filename", filename)
         target:add("includedirs", path.join(os.projectdir(), "core/include"))
+        target:add("headerfiles", path.join(os.projectdir(),
+                                            "core/include/(sglang/core/plugin_api.h)"))
         target:add("cxxflags", "-fno-gnu-unique", {force = true})
         target:add("shflags", "-Wl,-soname," .. filename, "-Wl,--no-undefined",
                    "-Wl,--version-script=" .. exports, {force = true})
@@ -19,6 +21,10 @@ rule("sglang.plugin")
             io.writefile(exports, contents)
         end
     end)
+    on_install(function (target)
+        import("install_artifacts", {rootdir = path.join(os.projectdir(), "core")})
+        install_artifacts.package(target)
+    end)
 rule_end()
 
 target("sglang_runtime")
@@ -27,8 +33,13 @@ target("sglang_runtime")
     set_targetdir("$(builddir)/lib")
     add_deps("sglang_json")
     add_includedirs("include", {public = true})
+    add_headerfiles("include/(sglang/core/plugin_api.h)")
     add_syslinks("dl", "pthread", {public = true})
     add_files("src/plugin_*.cpp", "src/semver.cpp")
+    on_install(function (target)
+        import("install_artifacts", {rootdir = path.join(os.projectdir(), "core")})
+        install_artifacts.package(target)
+    end)
 target_end()
 
 rule("sglang.composition")
@@ -52,21 +63,8 @@ rule("sglang.composition")
         io.writefile(path.join(directory, filename), manifest .. "\n")
     end)
     on_install(function (target)
-        local bindir = target:bindir()
-        os.mkdir(bindir)
-        os.cp(target:targetfile(), bindir)
-        for _, dependency in ipairs(target:orderdeps()) do
-            local name = dependency:values("sglang.plugin.name")
-            if name then
-                local relative = path.relative(dependency:targetdir(), target:targetdir())
-                local directory = path.join(bindir, relative)
-                os.mkdir(directory)
-                os.cp(dependency:targetfile(), directory)
-            end
-        end
-        local filename = target:values("sglang.composition.manifest")
-                         or path.filename(target:targetfile()) .. ".runtime.json"
-        os.cp(path.join(target:targetdir(), filename), bindir)
+        import("install_artifacts", {rootdir = path.join(os.projectdir(), "core")})
+        install_artifacts.composition(target)
     end)
 rule_end()
 

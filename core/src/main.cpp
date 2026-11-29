@@ -1,3 +1,4 @@
+#include "plugin_registry.h"
 #include "sglang/core/plugin_manifest.h"
 
 #include <array>
@@ -139,6 +140,24 @@ int run(const HostArguments& arguments) {
     return started.applied && stopped.applied && !fatal ? 0 : 1;
 }
 
+void print_usage(const HostArguments& arguments, const char* program) {
+    std::cout << "Usage: " << program << " [--plugin-manifest PATH] [--] [package options]\n";
+    const bool implicit_manifest = arguments.manifest.empty();
+    const auto path = implicit_manifest ? sglang::core::adjacent_manifest() : arguments.manifest;
+    if (implicit_manifest && !std::filesystem::exists(path))
+        return;
+    const auto manifest = sglang::core::read_manifest(path);
+    for (const auto& selection : manifest.plugins) {
+        const sglang::core::detail::SharedLibrary library(
+            std::filesystem::canonical(selection.path).string());
+        if (const char* usage = library.usage(selection); usage != nullptr && *usage != '\0') {
+            const std::string_view text(usage);
+            std::cout << text;
+            if (text.back() != '\n')
+                std::cout << '\n';
+        }
+    }
+}
 }
 
 int main(int argc, const char* const* argv) {
@@ -146,7 +165,7 @@ int main(int argc, const char* const* argv) {
         const auto arguments = parse_arguments(argc, argv);
         if (!arguments.help)
             return run(arguments);
-        std::cout << "Usage: " << argv[0] << " [--plugin-manifest PATH] [--] [package options]\n";
+        print_usage(arguments, argv[0]);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

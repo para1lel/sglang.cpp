@@ -108,6 +108,8 @@ static const SglangPluginV1 plugin = {
     start,
     stop,
     get_capability,
+    NULL,
+    NULL,
 };
 
 const SglangPluginV1* sglang_plugin_v1(void) {

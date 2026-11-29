@@ -142,10 +142,12 @@ RuntimeUpdate RuntimeImpl::apply(std::vector<PluginSelection> selections,
     if (args.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         return {false, "Too many plugin arguments"};
     try {
+        const auto* previous =
+            active_ || failed_candidate_ || interrupted_replacement_ ? installed_.get() : nullptr;
+        auto candidate = std::make_unique<Plan>(std::move(selections), std::move(args), coordinator,
+                                                previous, failure);
         if (!active_ && (installed_ || failed_candidate_))
             recover();
-        auto candidate = std::make_unique<Plan>(std::move(selections), std::move(args), coordinator,
-                                                installed_.get(), failure);
         if (installed_ && !interrupted_quiescence_ && installed_->equivalent(*candidate))
             return {true, {}};
         return replace(std::move(candidate));
@@ -220,6 +222,14 @@ RuntimeUpdate RuntimeImpl::shutdown() {
 }
 
 namespace sglang::core {
+
+PluginSelection::PluginSelection() = default;
+
+PluginSelection::PluginSelection(std::string path, std::string name, std::string version,
+                                 std::optional<std::vector<std::string>> args)
+    : path(std::move(path)), name(std::move(name)), version(std::move(version)),
+      args(std::move(args)) {
+}
 
 PluginRuntime::PluginRuntime() : implementation_(std::make_unique<detail::RuntimeImpl>()) {
 }

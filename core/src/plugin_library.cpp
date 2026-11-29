@@ -85,10 +85,16 @@ const SglangPluginV1& SharedLibrary::descriptor() const {
     const auto entry = reinterpret_cast<SglangPluginEntryV1>(address);
     const auto* descriptor = entry();
     if (descriptor == nullptr || descriptor->abi_version != SGLANG_PLUGIN_ABI_V1 ||
-        descriptor->struct_size < sizeof(SglangPluginV1)) {
+        descriptor->struct_size < offsetof(SglangPluginV1, validate_args)) {
         throw std::runtime_error("Unsupported plugin ABI descriptor");
     }
     return *descriptor;
+}
+
+const char* SharedLibrary::usage(const PluginSelection& selection) const {
+    const auto& plugin = checked_descriptor(*this, selection);
+    constexpr auto size = offsetof(SglangPluginV1, usage) + sizeof(SglangPluginV1::usage);
+    return plugin.struct_size < size ? nullptr : plugin.usage;
 }
 
 bool Provider::operator==(const Provider& other) const = default;
@@ -115,6 +121,16 @@ Package::Package(PluginSelection selected, std::shared_ptr<RuntimeFailure> failu
 }
 
 Package::~Package() = default;
+
+void Package::validate_arguments(const SglangPluginArgsV1& arguments) const {
+    constexpr auto size =
+        offsetof(SglangPluginV1, validate_args) + sizeof(SglangPluginV1::validate_args);
+    if (descriptor.struct_size < size || descriptor.validate_args == nullptr)
+        return;
+    SglangErrorV1 error{};
+    if (descriptor.validate_args(&arguments, &error) != 0)
+        throw callback_error(*this, "validate_args", error);
+}
 
 bool Package::needs_stop() const noexcept {
     return started_ || instance_ != nullptr || !cleanups_.empty();

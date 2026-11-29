@@ -47,9 +47,13 @@
       "kind": "static",
       "path_only": true,
       "paths": [
-        "xmake.lua", "tools/build.sh", "tools/build-probe.sh", "tools/toolchain-xmake.sh",
-        "src/*", "include/*", "*.c", "*.cc", "*.cpp", "*.cxx", "*.cu", "*.h", "*.hh",
-        "*.hpp", "*.hxx", "*.h++", "*.cuh", "*.inl", "*.ipp", "*.tpp"
+        "xmake.lua", "tools/xmake.lua", "tools/build.sh", "tools/build-probe.sh",
+        "tools/toolchain-xmake.sh",
+        "src/*", "include/*",
+        "packages/*/*.lua", "core/*.lua", "core/src/*", "core/include/*",
+        "packages/*/src/*", "packages/*/include/*", "packages/*/apps/*",
+        "*.c", "*.cc", "*.cpp", "*.cxx", "*.cu", "*.h", "*.hh", "*.hpp", "*.hxx", "*.h++",
+        "*.cuh", "*.inl", "*.ipp", "*.tpp"
       ],
       "command": ["/bin/bash", "tools/build.sh", "--offline"],
       "timeout": 480
@@ -57,7 +61,7 @@
     {
       "name": "maintenance contract",
       "kind": "test",
-      "paths": [".agents/*", ".githooks/*", "tests/*"],
+      "paths": [".agents/*", ".githooks/*", "tests/*", "core/tests/*", "packages/*/tests/*"],
       "command": [
         "{python}", "-IB", "-m", "pytest", "-q", "-p", "no:cacheprovider",
         "tests/test_gate_contract.py", "tests/test_gate_regressions.py",
@@ -67,5 +71,5 @@
       "timeout": 90
     }
   ],
-  "shared_paths": ["tests/conftest.py"]
+  "shared_paths": ["tests/conftest.py", "core/tests/conftest.py", "packages/*/tests/conftest.py"]
 }

@@ -1,0 +1,302 @@
+#include "sglang/sequence_cache_api.h"
+
+#include <dlfcn.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <cstring>
+#include <stdexcept>
+#include <string_view>
+
+namespace {
+
+constexpr int rows = 128;
+constexpr int ranks = SGLANG_SEQUENCE_CACHE_MAX_RANKS;
+
+void require(bool condition, const char* reason) {
+    if (!condition)
+        throw std::runtime_error(reason);
+}
+
+void check(int status, const SglangErrorV1& error) {
+    require(status == 0, error.message);
+}
+
+SglangStringV1 string(std::string_view value) {
+    return {value.data(), value.size()};
+}
+
+struct Memory {
+    int references = 0;
+    int allocations = 0;
+    int frees = 0;
+
+    static void retain(void* context);
+    static void release(void* context);
+    static int available(void* context, uint64_t* bytes, SglangErrorV1* error);
+    static int allocate(void* context, size_t bytes, void** pointer, SglangErrorV1* error);
+    SglangCacheMemoryV1 api();
+};
+
+void Memory::retain(void* context) {
+    ++static_cast<Memory*>(context)->references;
+}
+
+void Memory::release(void* context) {
+    --static_cast<Memory*>(context)->references;
+}
+
+int Memory::available([[maybe_unused]] void* context, uint64_t* bytes,
+                      [[maybe_unused]] SglangErrorV1* error) {
+    *bytes = uint64_t{1024} * 1024;
+    return 0;
+}
+
+int Memory::allocate(void* context, size_t bytes, void** pointer,
+                     [[maybe_unused]] SglangErrorV1* error) {
+    *pointer = std::calloc(1, bytes);
+    if (*pointer == nullptr)
+        return SGLANG_CACHE_ERROR;
+    ++static_cast<Memory*>(context)->allocations;
+    return 0;
+}
+
+SglangCacheMemoryV1 Memory::api() {
+    return {
+        .owner = {this, retain, release},
+        .available = available,
+        .allocate = allocate,
+        .deallocate =
+            [](auto* context, void* pointer) {
+                ++static_cast<Memory*>(context)->frees;
+                std::free(pointer);
+            },
+        .quarantine = []([[maybe_unused]] void* context) {},
+        .export_allocation =
+            []([[maybe_unused]] auto* context, [[maybe_unused]] const void* pointer,
+               [[maybe_unused]] std::size_t bytes, [[maybe_unused]] SglangCacheExportV1* result,
+               [[maybe_unused]] SglangErrorV1* error) { return SGLANG_CACHE_ERROR; },
+        .copy =
+            []([[maybe_unused]] auto* context, void* to, std::size_t to_pitch, const void* from,
+               std::size_t from_pitch, auto width, std::size_t height,
+               [[maybe_unused]] void* stream, [[maybe_unused]] SglangErrorV1* error) {
+                auto* dest = static_cast<std::byte*>(to);
+                const auto* source = static_cast<const std::byte*>(from);
+                for (std::size_t row = 0; row < height; ++row)
+                    std::memcpy(dest + (row * to_pitch), source + (row * from_pitch), width);
+                return 0;
+            },
+        .record_ready = []([[maybe_unused]] void* context, [[maybe_unused]] auto* device,
+                           [[maybe_unused]] uint8_t* event,
+                           [[maybe_unused]] SglangCacheRefV1* lease,
+                           [[maybe_unused]] SglangErrorV1* error) { return SGLANG_CACHE_ERROR; },
+    };
+}
+
+struct Read {
+    explicit Read(const SglangSequenceCacheV1& api);
+    ~Read();
+    Read(const Read&) = delete;
+    Read& operator=(const Read&) = delete;
+    Read(Read&&) = delete;
+    Read& operator=(Read&&) = delete;
+
+    static void receive(void* context, const SglangCacheResidentV1* result);
+
+    const SglangSequenceCacheV1& api;
+    SglangCachePageV1 page{};
+    std::array<SglangCacheCheckpointV1, ranks> checkpoints{};
+    int gqa = 0;
+    int gdn = 0;
+};
+
+Read::Read(const SglangSequenceCacheV1& api) : api(api) {
+}
+
+Read::~Read() {
+    api.release_lease(page.lease);
+    for (const auto& checkpoint : checkpoints)
+        api.release_lease(checkpoint.lease);
+}
+
+void Read::receive(void* context, const SglangCacheResidentV1* result) {
+    auto& read = *static_cast<Read*>(context);
+    read.gqa = result->gqa_tokens;
+    read.gdn = result->gdn_tokens;
+    if (result->gqa_count == 1) {
+        read.page = result->gqa[0];
+        read.api.retain_lease(read.page.lease);
+    }
+    for (std::size_t rank = 0; rank < read.checkpoints.size(); ++rank) {
+        auto& checkpoint = read.checkpoints[rank];
+        checkpoint = result->gdn[rank];
+        if (checkpoint.lease != nullptr)
+            read.api.retain_lease(checkpoint.lease);
+    }
+}
+
+using Keys = std::array<const SglangCacheKeysV1*, ranks>;
+using PoolRanks = std::array<SglangCachePoolRankV1, ranks>;
+
+Keys keys(const SglangSequenceCacheV1& api, void* provider) {
+    const std::array<int32_t, rows> prompt{};
+    Keys result{};
+    SglangErrorV1 error{};
+    for (int rank = 0; rank < ranks; ++rank) {
+        SglangCacheKeysV1* key = nullptr;
+        const SglangCacheKeysInitV1 input{
+            string("model"), ranks, rank, 1, 1, rows, prompt.data(), nullptr, rows, rows, rows,
+        };
+        check(api.create_keys(provider, &input, &key, &error), error);
+        result[rank] = key;
+    }
+    return result;
+}
+
+void fill(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const Keys& keys) {
+    const SglangCacheResidentV1 empty{};
+    SglangErrorV1 error{};
+    const auto* slab = api.pool_slab(pool, 0);
+    Read page(api);
+    Read checkpoint(api);
+    check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &page, Read::receive, &error), error);
+    check(api.pool_reserve_checkpoint(pool, nullptr, &checkpoint, Read::receive, &error), error);
+    require(page.page.lease != nullptr, "Expected one resident page");
+    const SglangCachePageRangeV1 range{&page.page, 1, 0, rows};
+    for (int rank = 0; rank < ranks; ++rank) {
+        SglangCacheSlabViewV1 view{};
+        check(api.slab_view(slab, rank, 0, &view, &error), error);
+        view.key_payload[0] = static_cast<uint8_t>(rank + 1);
+        auto* data = static_cast<uint8_t*>(checkpoint.checkpoints[rank].data);
+        require(data != nullptr, "Expected resident checkpoint buffer");
+        data[0] = static_cast<uint8_t>(rank + 1);
+    }
+    check(api.pool_publish_pages(pool, keys.data(), keys.size(), nullptr, &range, 0, 0, &error),
+          error);
+    check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), nullptr, rows,
+                                      checkpoint.checkpoints.data(), 0, &error),
+          error);
+}
+
+SglangCachePoolV1* create_pool(const SglangSequenceCacheV1& api, void* provider,
+                               const SglangCachePoolOptionsV1& options) {
+    SglangCachePoolV1* pool = nullptr;
+    SglangErrorV1 error{};
+    check(api.create_pool(provider, &options, &pool, &error), error);
+    return pool;
+}
+
+void verify(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const Keys& keys,
+            Read& read) {
+    SglangErrorV1 error{};
+    check(api.pool_lookup(pool, keys.data(), keys.size(), rows, 0, &read, Read::receive, &error),
+          error);
+    require(read.gqa == rows && read.gdn == rows, "Retained pool lost resident prefix state");
+    const auto* slab = api.pool_slab(pool, 0);
+    for (int rank = 0; rank < ranks; ++rank) {
+        SglangCacheSlabViewV1 view{};
+        check(api.slab_view(slab, rank, 0, &view, &error), error);
+        require(view.key_payload[0] == rank + 1, "Retained pool lost resident attention bytes");
+        const auto* data = static_cast<const uint8_t*>(read.checkpoints[rank].data);
+        require(data != nullptr && data[0] == rank + 1, "Retained pool lost checkpoint bytes");
+    }
+}
+
+void verify_rebuild(const SglangSequenceCacheV1& api, void* provider, const Keys& keys,
+                    const SglangCachePoolOptionsV1& options) {
+    auto* pool = create_pool(api, provider, options);
+    SglangErrorV1 error{};
+    {
+        Read read(api);
+        check(
+            api.pool_lookup(pool, keys.data(), keys.size(), rows, 0, &read, Read::receive, &error),
+            error);
+        require(read.gqa == 0 && read.gdn == 0, "Incompatible pool reused stale prefix state");
+    }
+    fill(api, pool, keys);
+    api.release_pool(pool);
+}
+
+void exercise(const SglangPluginV1& plugin, SglangCapabilityV1 cap, void* provider) {
+    const auto& api = *static_cast<const SglangSequenceCacheV1*>(cap.api);
+    const auto ranked_keys = keys(api, provider);
+    std::array<Memory, ranks> memory{};
+    PoolRanks devices{};
+    for (std::size_t rank = 0; rank < devices.size(); ++rank) {
+        devices[rank] = {memory[rank].api(), {16, 16, 16, 16}, rank + 1, static_cast<int>(rank), 1};
+    }
+    SglangCachePoolOptionsV1 options{
+        {string("weights-v1"), string("layout-v1"), 1},
+        devices.data(),
+        devices.size(),
+        1,
+        0,
+        1,
+        8,
+        2,
+        rows,
+        1,
+    };
+    auto* pool = create_pool(api, provider, options);
+    fill(api, pool, ranked_keys);
+    api.release_pool(pool);
+    pool = create_pool(api, provider, options);
+    SglangErrorV1 error{};
+    {
+        Read read(api);
+        verify(api, pool, ranked_keys, read);
+        for (const auto& rank : memory)
+            require(rank.allocations == 2, "Compatible reattach allocated fresh slabs");
+    }
+    api.release_pool(pool);
+    options.identity.semantics = string("weights-v2");
+    verify_rebuild(api, provider, ranked_keys, options);
+    options.identity.layout = string("layout-v2");
+    verify_rebuild(api, provider, ranked_keys, options);
+    devices.back().storage_owner = 3;
+    verify_rebuild(api, provider, ranked_keys, options);
+    pool = create_pool(api, provider, options);
+    {
+        Read read(api);
+        verify(api, pool, ranked_keys, read);
+        api.release_pool(pool);
+        for (const auto* key : ranked_keys)
+            api.release_keys(key);
+        require(plugin.stop(provider, &error) != 0, "Provider stopped while leases were alive");
+    }
+    check(plugin.stop(provider, &error), error);
+    for (const auto& rank : memory) {
+        require(rank.references == 0, "Provider retained memory owners after stop");
+        require(rank.frees == rank.allocations, "Provider leaked resident cache allocations");
+    }
+}
+
+}
+
+int main(int argc, char* const* argv) try {
+    require(argc == 2, "Pass the sequence-cache package library path");
+    const auto library_path = std::filesystem::canonical(argv[1]);
+    auto* library = dlopen(library_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (library == nullptr)
+        throw std::runtime_error(dlerror());
+    const auto entry =
+        reinterpret_cast<const SglangPluginV1* (*)()>(dlsym(library, "sglang_plugin_v1"));
+    require(entry != nullptr, "Missing sequence-cache plugin entry point");
+    const auto* plugin = entry();
+    SglangErrorV1 error{};
+    void* provider = nullptr;
+    check(plugin->start(nullptr, nullptr, &provider, &error), error);
+    SglangCapabilityV1 capability{};
+    check(plugin->get_capability(provider, SGLANG_SEQUENCE_CACHE_CAPABILITY, &capability, &error),
+          error);
+    exercise(*plugin, capability, provider);
+    require(dlclose(library) == 0, "Could not unload sequence-cache package");
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

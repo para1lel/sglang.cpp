@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tempfile
+from collections import deque
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -64,7 +65,13 @@ TRIVIA = rb"(?:\s|/\*.*?\*/|//[^\n]*\n)*"
 CLASS_START = re.compile(TRIVIA + rb"(?:class|struct|union)\b", re.DOTALL)
 EXTERN_PREFIX = re.compile(rb"(?<!\w)(extern)" + TRIVIA + rb"\Z", re.DOTALL)
 CLASS_SPECIFIERS = {"class_specifier", "struct_specifier", "union_specifier"}
-PACKAGE_INCLUDE = re.compile(r"(?:packages/|\.\./)([a-z0-9-]+)/(include|tests(?:/[^/]+)*)")
+PACKAGE_INCLUDE = re.compile(r"(?:packages/|\.\./)([a-z0-9-]+)/(include|(?:src|tests)(?:/[^/]+)*)")
+LOCAL_TEST_INCLUDE = re.compile(r"(?:src|tests)(?:/[^/]+)*")
+LOCAL_LUA_INCLUDE = """
+    ((function_call name: (identifier) @_name
+      arguments: (arguments (string content: (string_content) @path)))
+     (#eq? @_name "includes"))
+"""
 LUA_STRINGS = "(string content: (string_content) @path)"
 DECLARATOR_OPERATORS = {
     "array_declarator",
@@ -193,28 +200,68 @@ def mask_token(source, node):
     source[node.start_byte:node.end_byte] = b" " * (node.end_byte - node.start_byte)
 
 
+def package_build_files(build: Path) -> list[Path]:
+    package = build.parent
+    files = [build]
+    pending = deque(files)
+    while pending:
+        current = pending.popleft()
+        parser = parser_for(current)
+        source = parser.parse(current.read_bytes())
+        for literal in captures(parser, source.root_node, LOCAL_LUA_INCLUDE).get("path", ()):
+            child = (current.parent / literal.text.decode()).resolve()
+            if (
+                child.is_relative_to(package)
+                and child.suffix == ".lua"
+                and child.is_file()
+                and child not in files
+            ):
+                files.append(child)
+                pending.append(child)
+    return files
+
+
 @lru_cache
 def declared_package_includes(build: Path, *, testing: bool) -> tuple[Path, ...]:
     if not build.is_file():
         return ()
-    parser = parser_for(build)
-    tree = parser.parse(build.read_bytes())
-    literals = sorted(
-        captures(parser, tree.root_node, LUA_STRINGS).get("path", ()),
-        key=lambda node: node.start_byte,
-    )
     package_root = build.parent.parent
     directories = []
-    for literal in literals:
-        declaration = PACKAGE_INCLUDE.fullmatch(literal.text.decode())
-        if not declaration:
-            continue
+    for current in package_build_files(build) if testing else (build,):
+        parser = parser_for(current)
+        tree = parser.parse(current.read_bytes())
+        literals = sorted(
+            captures(parser, tree.root_node, LUA_STRINGS).get("path", ()),
+            key=lambda node: node.start_byte,
+        )
+        for literal in literals:
+            directory = package_include_path(
+                current,
+                package_root,
+                literal.text.decode(),
+                testing=testing,
+            )
+            if directory and directory.is_relative_to(package_root) and directory.is_dir():
+                directories.append(directory)
+    return tuple(dict.fromkeys(directories))
+
+
+def package_include_path(
+    build: Path,
+    package_root: Path,
+    value: str,
+    *,
+    testing: bool,
+) -> Path | None:
+    declaration = PACKAGE_INCLUDE.fullmatch(value)
+    if declaration:
         package, directory = declaration.groups()
         if testing or directory == "include":
-            candidate = (package_root / package / directory).resolve()
-            if candidate.is_relative_to(package_root):
-                directories.append(candidate)
-    return tuple(dict.fromkeys(directories))
+            parent = package_root if value.startswith("packages/") else build.parent.parent
+            return (parent / package / directory).resolve()
+    elif testing and LOCAL_TEST_INCLUDE.fullmatch(value):
+        return (build.parent / value).resolve()
+    return None
 
 
 def project_include_dirs(repository: Path, owner: Path) -> tuple[Path, ...]:

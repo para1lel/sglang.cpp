@@ -8,6 +8,7 @@ target("sglang-http-transport")
     add_deps("sglang_json")
     add_syslinks("pthread")
     add_includedirs("include", "../service-control/include", "../telemetry/include")
+    add_headerfiles("include/(sglang/http_transport.h)")
     add_files("src/http.cpp", "src/http_control.cpp")
 target_end()
 

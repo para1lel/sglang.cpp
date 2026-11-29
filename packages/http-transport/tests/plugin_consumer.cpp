@@ -215,8 +215,9 @@ constexpr SglangPluginV1 plugin{
     start,
     stop,
     get_capability,
+    nullptr,
+    nullptr,
 };
-
 }
 
 const SglangPluginV1* sglang_plugin_v1() {

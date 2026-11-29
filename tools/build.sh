@@ -4,11 +4,11 @@ set -euo pipefail
 usage() {
     echo "Usage: bash tools/build.sh [--build-dir DIRECTORY] [--gpu INDEX] [--nvrtc]"
     echo "                           [--mxfp8-check] [--offline]"
-    echo "The default gate builds sglang-generate, its libraries, and the toolchain probes."
+    echo "The default gate builds sglang-server, its plugins, sglang-generate and toolchain probes."
     echo "Use --build-dir to retain incremental build files for this checkout."
     echo "Use --gpu to run on the physical device listed by nvidia-smi."
     echo "Add --nvrtc to select the runtime compilation probe for the GPU run."
-    echo "Use --mxfp8-check to build the MXFP8 GQA check from tests/mxfp8_gqa_check.cu."
+    echo "Use --mxfp8-check to build the package's MXFP8 GQA check."
     echo "Use --offline to require the installed Pixi environment and a local CUTLASS archive."
 }
 

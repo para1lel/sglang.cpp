@@ -94,6 +94,8 @@ struct SglangPluginV1 {
     int (*stop)(void* instance, SglangErrorV1* error);
     int (*get_capability)(void* instance, const char* name, SglangCapabilityV1* capability,
                           SglangErrorV1* error);
+    int (*validate_args)(const SglangPluginArgsV1* args, SglangErrorV1* error);
+    const char* usage;
 };
 
 #if defined(__GNUC__) || defined(__clang__)

@@ -177,6 +177,8 @@ const SglangPluginV1* sglang_plugin_v1(void) {
         start,
         stop,
         capability,
+        NULL,
+        NULL,
     };
     return &descriptor;
 }

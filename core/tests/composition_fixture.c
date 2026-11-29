@@ -6,16 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+int composition_paths(struct CompositionFixture* fixture, SglangErrorV1* error) {
+    fixture->events = getenv("SGLANG_FIXTURE_EVENTS");
+    fixture->controls = getenv("SGLANG_FIXTURE_CONTROLS");
+    if (fixture->events == NULL || fixture->controls == NULL)
+        return composition_error(error, "Missing fixture paths");
+    return 0;
+}
+
 int composition_configure(struct CompositionFixture* fixture, const SglangPluginArgsV1* args,
                           SglangErrorV1* error) {
     if (args->argc != 5 || args->argv[0][0] == '\0' || args->argv[args->argc] != NULL ||
         strcmp(args->argv[3], "--help") != 0) {
         return composition_error(error, "Unexpected forwarded arguments");
     }
-    fixture->events = getenv("SGLANG_FIXTURE_EVENTS");
-    fixture->controls = getenv("SGLANG_FIXTURE_CONTROLS");
-    if (fixture->events == NULL || fixture->controls == NULL ||
-        strcmp(args->argv[1], fixture->events) != 0 ||
+    if (composition_paths(fixture, error) != 0)
+        return 1;
+    if (strcmp(args->argv[1], fixture->events) != 0 ||
         strcmp(args->argv[2], fixture->controls) != 0) {
         return composition_error(error, "Unexpected fixture paths");
     }

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".agents/checks"))
 from tool_process import run_executable, start_executable
 
 HERE = Path(__file__).resolve().parent
-Selection = dict[str, str]
+Selection = dict[str, str | list[str]]
 
 
 def compile_library(
@@ -167,6 +167,14 @@ def exercise_replacement(
     value, replacement = values
     with Host(server, directory, [first, value]) as host:
         host.expect("start coordinator 1.0.0", "start value 1.0.0", "after coordinator 1.0.0 10 1")
+        help_result = run_executable(
+            [server, "--help", "--plugin-manifest", host.manifest],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert help_result.stdout.count("\n") == 1
+        assert len(host.read_events()) == host.offset
         host.update([first, value], "value")
         host.expect_error("Coordinator must provide sglang.lifecycle 1.0.0: value")
         host.trigger("reject-before")
@@ -301,6 +309,22 @@ def exercise_dependency(
             "start coordinator 1.0.0",
             "after coordinator 1.0.0 20 2",
         )
+        overridden = {
+            **replacement,
+            "args": [str(host.events), str(host.controls), "--help", "--watch-fatal"],
+        }
+        host.update([coordinator, overridden])
+        host.expect(
+            "before coordinator 1.0.0 0 20",
+            "unbind coordinator 20",
+            "stop coordinator 1.0.0",
+            "stop value 1.1.0",
+            "cleanup value 1.1.0",
+            "start value 1.1.0",
+            "bind coordinator 20",
+            "start coordinator 1.0.0",
+            "after coordinator 1.0.0 20 3",
+        )
         host.process.send_signal(signal.SIGTERM)
         host.finish(
             0,
@@ -328,6 +352,108 @@ def exercise_fatal(server: Path, directory: Path, coordinator: Selection) -> Non
         assert "fixture second fatal" not in error
 
 
+def exercise_preflight(
+    server: Path,
+    directory: Path,
+    coordinator: Selection,
+    value: Selection,
+) -> None:
+    with Host(server, directory, [coordinator, value]) as host:
+        log = host.finish(1)
+        assert "Startup failed: value validate_args failed: Invalid private value arguments" in log
+        help_result = run_executable(
+            [server, "--help", "--plugin-manifest", host.manifest],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "Run the value package fixture" in help_result.stdout
+        assert host.read_events() == []
+        missing = directory / "missing.json"
+        missing_help = run_executable(
+            [server, "--help", "--plugin-manifest", missing],
+            capture_output=True,
+            text=True,
+        )
+        assert missing_help.returncode == 1
+        assert "Cannot open plugin manifest" in missing_help.stderr
+
+
+def exercise_private_arguments(
+    server: Path,
+    directory: Path,
+    coordinator: Selection,
+    value: Selection,
+) -> None:
+    empty = {**value, "args": []}
+    changed = {**value, "args": ["--value=20"]}
+    with Host(server, directory, [coordinator, empty]) as host:
+        host.expect("start coordinator 1.0.0", "start value 1.0.0", "after coordinator 1.0.0 10 1")
+        host.update([coordinator, {**value, "args": ["\0"]}])
+        host.expect_error("Expected plugin args strings without null bytes")
+        host.update([coordinator, value])
+        host.expect_error(
+            "Plugin update failed: value validate_args failed: Invalid private value arguments"
+        )
+        host.update([coordinator, changed])
+        host.expect(
+            "before coordinator 1.0.0 0 10",
+            "stop value 1.0.0",
+            "cleanup value 1.0.0",
+            "start value 1.0.0",
+            "after coordinator 1.0.0 20 2",
+        )
+        host.trigger("reject-start")
+        host.update([coordinator, empty])
+        host.expect(
+            "before coordinator 1.0.0 0 20",
+            "stop value 1.0.0",
+            "cleanup value 1.0.0",
+            "start value 1.0.0",
+            "stop value 1.0.0",
+            "cleanup value 1.0.0",
+            "start value 1.0.0",
+            "after coordinator 1.0.0 20 3",
+        )
+        host.trigger("reject-cleanup")
+        host.update([coordinator, empty])
+        host.expect(
+            "before coordinator 1.0.0 0 20", "stop value 1.0.0", "cleanup-reject value 1.0.0"
+        )
+        host.expect_error("value cleanup failed: fixture cleanup rejection")
+        host.update([coordinator, {**value, "args": ["--unknown"]}])
+        host.expect_error("value validate_args failed: Unrecognized private value option")
+        assert len(host.read_events()) == host.offset
+        host.update([coordinator, empty])
+        host.expect(
+            "cleanup value 1.0.0",
+            "start value 1.0.0",
+            "after coordinator 1.0.0 20 4",
+            "before coordinator 1.0.0 0 20",
+            "stop value 1.0.0",
+            "cleanup value 1.0.0",
+            "start value 1.0.0",
+            "after coordinator 1.0.0 10 5",
+        )
+        host.process.send_signal(signal.SIGTERM)
+        host.finish(
+            0,
+            "before coordinator 1.0.0 1 10",
+            "stop value 1.0.0",
+            "cleanup value 1.0.0",
+            "stop coordinator 1.0.0",
+        )
+
+
+def exercise_preflight_cases(server: Path, include_dir: Path, root: Path) -> None:
+    for test in (exercise_preflight, exercise_private_arguments):
+        directory = root / test.__name__
+        directory.mkdir()
+        coordinator = compile_library(directory, include_dir, "coordinator", "1.0.0", [])
+        value = compile_library(directory, include_dir, "value", "1.0.0", ["-DPRIVATE_ARGUMENTS=1"])
+        test(server, directory, coordinator, value)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", type=Path, required=True)
@@ -338,6 +464,7 @@ def main() -> None:
     assert "[--plugin-manifest PATH] [--] [package options]" in help_result.stdout
     with tempfile.TemporaryDirectory(prefix="sglang-composition-") as temporary:
         root = Path(temporary)
+        exercise_preflight_cases(server, args.include_dir, root)
         for label in ("replacement", "recovery", "dependency", "fatal"):
             directory = root / label
             directory.mkdir()
@@ -355,7 +482,15 @@ def main() -> None:
                 exercise_fatal(server, directory, coordinators[0])
                 continue
             values = [
-                compile_library(directory, args.include_dir, "value", version, [f"-DVALUE={value}"])
+                compile_library(
+                    directory,
+                    args.include_dir,
+                    "value",
+                    version,
+                    [f"-DVALUE={value}", "-DCOMPOSITION_LEGACY_DESCRIPTOR"]
+                    if label == "replacement" and version == "1.0.0"
+                    else [f"-DVALUE={value}"],
+                )
                 for version, value in (("1.0.0", 10), ("1.1.0", 20))
             ]
             if label == "dependency":

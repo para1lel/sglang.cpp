@@ -118,7 +118,7 @@ void append_media(std::string& output, const OrderedObject& part, bool image, bo
         throw std::invalid_argument(image ? "System message cannot contain images."
                                           : "System message cannot contain videos.");
     }
-    if (input == ChatInput::http) {
+    if (input != ChatInput::checkpoint_template) {
         for (const auto& [key, value] : part) {
             if (key == "type") {
                 continue;
@@ -162,7 +162,7 @@ std::string_view render_content(std::string& content, const OrderedObject& messa
             throw std::invalid_argument("Expected an object in content parts");
         }
         const auto type = string(*part, "type");
-        if (input == ChatInput::http && !type && (get(*part, "type") != nullptr)) {
+        if (input != ChatInput::checkpoint_template && !type && get(*part, "type") != nullptr) {
             throw std::invalid_argument("Expected a string content part type");
         }
         const bool image = (get(*part, "image") != nullptr) ||
@@ -172,7 +172,7 @@ std::string_view render_content(std::string& content, const OrderedObject& messa
             append_media(content, *part, image, system, vision, count, input);
         } else {
             const auto text = string(*part, "text");
-            if (!text || (input == ChatInput::http && type && type != "text")) {
+            if (!text || (input != ChatInput::checkpoint_template && type && type != "text")) {
                 throw std::invalid_argument("Unexpected item type in content.");
             }
             content += *text;
@@ -267,7 +267,7 @@ void append_arguments(std::string& output, const Value* value, ChatInput input) 
     }
     Value parsed;
     const auto* args = value->ordered_object();
-    if (const auto text = value->string(); input == ChatInput::http && text) {
+    if (const auto text = value->string(); input != ChatInput::checkpoint_template && text) {
         try {
             parsed = parse_chat_arguments(*text, json::ordered);
             args = parsed.ordered_object();
@@ -305,7 +305,8 @@ void append_tool_calls(std::string& output, const OrderedObject& message, bool h
     for (const auto& call : *calls) {
         const auto* function = call.ordered_object();
         if (const auto* type = (function != nullptr) ? get(*function, "type") : nullptr;
-            input == ChatInput::http && (type != nullptr) && type->string() != "function") {
+            input != ChatInput::checkpoint_template && type != nullptr &&
+            type->string() != "function") {
             throw std::invalid_argument("Only function tool-call history is supported");
         }
         if (const auto* wrapper = (function != nullptr) ? get(*function, "function") : nullptr) {
@@ -332,6 +333,38 @@ std::string_view reasoning(const OrderedObject& message) {
         }
     }
     return {};
+}
+
+bool append_replayed_assistant(std::string& output, const OrderedObject& message, bool thinking,
+                               ChatInput input, std::vector<std::size_t>& boundaries) {
+    if (input != ChatInput::openai && input != ChatInput::openai_raw) {
+        return false;
+    }
+    const auto* calls = get(message, "tool_calls");
+    const auto* value = get(message, "content");
+    const auto content =
+        value == nullptr || value->is_null() ? std::optional(""sv) : value->string();
+    if (!content || (calls != nullptr && !calls->is_null() &&
+                     (calls->array() == nullptr || !calls->array()->empty()))) {
+        return false;
+    }
+    if (const auto raw_reasoning = string(message, "reasoning_content")) {
+        output += "<think>\n";
+        boundaries.push_back(output.size());
+        output += *raw_reasoning;
+        output += "</think>";
+    } else if (!thinking && reasoning(message).empty()) {
+        output += "<think>\n\n</think>\n\n";
+        boundaries.push_back(output.size());
+    } else if (input == ChatInput::openai_raw && reasoning(message).empty() &&
+               content->find("</think>") != std::string_view::npos) {
+        output += "<think>\n";
+        boundaries.push_back(output.size());
+    } else {
+        return false;
+    }
+    output += *content;
+    return true;
 }
 
 struct Turn {
@@ -376,7 +409,8 @@ std::size_t last_query(const std::vector<Turn>& turns, VisionCounts& vision, Cha
 }
 
 void append_turns(std::string& output, const std::vector<Turn>& turns, VisionCounts& vision,
-                  bool preserve, std::size_t query, ChatInput input) {
+                  bool thinking, bool preserve, std::size_t query, ChatInput input,
+                  std::vector<std::size_t>& boundaries) {
     std::string scratch;
     for (std::size_t index = 0; index < turns.size(); ++index) {
         const auto& [role, message] = turns[index];
@@ -392,6 +426,11 @@ void append_turns(std::string& output, const std::vector<Turn>& turns, VisionCou
             output += "<|im_end|>\n";
         } else if (role == "assistant") {
             output += "<|im_start|>assistant\n";
+            if (preserve &&
+                append_replayed_assistant(output, *message, thinking, input, boundaries)) {
+                output += "<|im_end|>\n";
+                continue;
+            }
             if (preserve || index > query) {
                 output += "<think>\n";
                 output += reasoning(*message);
@@ -420,8 +459,8 @@ class QwenChatTemplate final : public ChatTemplate {
   public:
     explicit QwenChatTemplate(const std::filesystem::path& checkpoint);
     std::string render(const OrderedObject& chat, ChatInput input) const override;
-    std::string render(const OrderedObject& chat, ChatInput input,
-                       const ChatTools& selection) const override;
+    std::string render(const OrderedObject& chat, ChatInput input, const ChatTools& selection,
+                       std::vector<std::size_t>* boundaries = nullptr) const override;
 
     std::string_view reasoning_instructions(const OrderedObject& chat) const;
     void append_tools(std::string& output, const json::Array& tools) const;
@@ -615,11 +654,13 @@ void QwenChatTemplate::append_tools(std::string& output, const json::Array& tool
 }
 
 std::string QwenChatTemplate::render(const OrderedObject& chat, ChatInput input,
-                                     const ChatTools& selection) const {
+                                     const ChatTools& selection,
+                                     std::vector<std::size_t>* boundaries) const {
     auto turns = read_turns(chat);
     const bool thinking = boolean(chat, "enable_thinking", true);
     const bool preserve = boolean(chat, "preserve_thinking", true);
-    const bool generation = boolean(chat, "add_generation_prompt", input == ChatInput::http);
+    const bool generation =
+        boolean(chat, "add_generation_prompt", input != ChatInput::checkpoint_template);
     VisionCounts vision{0, 0, boolean(chat, "add_vision_id", false)};
     std::string output;
     const auto instructions = thinking ? reasoning_instructions(chat) : std::string_view{};
@@ -646,7 +687,9 @@ std::string QwenChatTemplate::render(const OrderedObject& chat, ChatInput input,
         output += "<|im_end|>\n";
     }
     const auto query = last_query(turns, vision, input);
-    append_turns(output, turns, vision, preserve, query, input);
+    std::vector<std::size_t> unused_boundaries;
+    append_turns(output, turns, vision, thinking, preserve, query, input,
+                 boundaries == nullptr ? unused_boundaries : *boundaries);
     if (generation) {
         output += "<|im_start|>assistant\n<think>\n";
         if (!thinking) {

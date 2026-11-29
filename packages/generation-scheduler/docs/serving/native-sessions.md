@@ -25,3 +25,5 @@ Open a regular session and set `stream: true` on `/generate` for cumulative SSE.
 Send `GET` or `POST /close_session` with `{"session_id":"geo"}`. The server returns an empty HTTP 200, including for unknown IDs. Closing discards stored turns. An active request can finish on its current connection. A cancelled or aborted turn leaves no history. An optional `timeout` in seconds expires the session based on its most recent admission.
 
 The server supports 256 open sessions, 256 turns per session, and a shared budget of 4,194,304 retained token slots. The budget includes allocated output capacity. `capacity_of_str_len` is accepted for protocol compatibility. Session history is held in host memory. [Prefix reuse](../../../sequence-cache/docs/prefix-cache.md) can reuse a matching checkpoint when enabled.
+
+A continuation can restore GDN at a matching prefill checkpoint. Matching attention pages can extend into the parent's generated IDs. The decoder recomputes recurrent state after the checkpoint. [Checkpoint boundaries](../../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries)

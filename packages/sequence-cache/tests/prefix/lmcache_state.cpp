@@ -240,7 +240,7 @@ Generation generate(const DecoderModel& model, Lane& lane, int position, cudaStr
                         accepted += matched;
                         return true;
                     },
-                    stream, {}, nullptr, nullptr),
+                    stream, {}, nullptr),
                 "K4 commit stopped");
         result.accepted.push_back(accepted);
         position += round.consumed;
@@ -334,16 +334,17 @@ void check_key_provenance(const std::vector<int>& prompt) {
 }
 }
 
-extern "C" cudaError_t real_append(
-    Mxfp8KvCache, Mxfp8PageTable, int, int, const Bf16*, const Bf16*, cudaStream_t,
-    GqaGeometry) asm("__real__ZN6sglang15mxfp8_kv_appendENS_12Mxfp8KvCacheENS_14Mxfp8PageTableEii"
-                     "PK13__nv_bfloat16S4_P11CUstream_stNS_11GqaGeometryE");
+extern "C" cudaError_t
+real_append(Mxfp8KvCache, Mxfp8PageTable, int, int, const Bf16*, const Bf16*, cudaStream_t,
+            GqaGeometry) asm("__real__ZN6sglang15mxfp8_kv_appendE28SglangOpsSm100Mxfp8KvCacheV1"
+                             "30SglangOpsSm100Mxfp8PageTableV1iiPK13__nv_bfloat16S4_P11CUstream_st"
+                             "27SglangOpsSm100GqaGeometryV1");
 extern "C" cudaError_t wrap_append(
     Mxfp8KvCache cache, Mxfp8PageTable pages, int position, int rows, const Bf16* keys,
     const Bf16* values, cudaStream_t stream,
-    GqaGeometry
-        geometry) asm("__wrap__ZN6sglang15mxfp8_kv_appendENS_12Mxfp8KvCacheENS_14Mxfp8PageTableEii"
-                      "PK13__nv_bfloat16S4_P11CUstream_stNS_11GqaGeometryE");
+    GqaGeometry geometry) asm("__wrap__ZN6sglang15mxfp8_kv_appendE28SglangOpsSm100Mxfp8KvCacheV1"
+                              "30SglangOpsSm100Mxfp8PageTableV1iiPK13__nv_bfloat16S4_P11CUstream_st"
+                              "27SglangOpsSm100GqaGeometryV1");
 extern "C" cudaError_t wrap_append(Mxfp8KvCache cache, Mxfp8PageTable pages, int position, int rows,
                                    const Bf16* keys, const Bf16* values, cudaStream_t stream,
                                    GqaGeometry geometry) {
@@ -420,12 +421,11 @@ extern "C" cudaError_t wrap_event_record(cudaEvent_t event, cudaStream_t stream)
 
 namespace {
 
-struct GraphCheckpointOracle {
+struct GraphRowOracle {
     const DecoderModel* model = nullptr;
     Allocations* execution = nullptr;
     PrefillWorkspace* workspace = nullptr;
-    const LmCacheClient* cache = nullptr;
-    std::vector<int> history{1000, 1012, 1271, 1137};
+    std::array<int, 4> history{1000, 1012, 1271, 1137};
     static constexpr int prefix = 4;
 
     void prime(Request& request) const {
@@ -435,37 +435,25 @@ struct GraphCheckpointOracle {
         model->prefill_chunk(request, history.data(), prefix, 0, *workspace);
     }
 
-    void check_export(Request& owner, const Workspace& owned_row, const Workspace& shared_row,
-                      const std::array<std::string, 4>& expected, int end, bool verifier) const {
-        auto* const stream = execution->stream();
-        synchronize_cuda(stream, "Complete peer replay before exporting owner state");
+    void check_isolation(Request& owner, const Workspace& owned_row, const Workspace& shared_row,
+                         const std::array<std::string, 4>& expected, bool verifier) const {
+        synchronize_cuda(execution->stream(), "Complete peer replay before checking owner state");
         require(prefix_fixture::recurrent_digest(owner, shared_row) != expected,
                 "Peer replay did not overwrite shared graph state");
         require(prefix_fixture::recurrent_digest(owner, owned_row) == expected,
                 "Peer replay overwrote request-owned graph state");
-        const PrefixCacheKeys keys(
-            history, prefix_fixture::run_salt(verifier ? "pre-export-k1" : "pre-export-k0"));
-        store(*cache, keys, export_prefix_view(owner, 0, 0, end, stream, nullptr, &owned_row));
-        Request restored{model->device};
-        restored.initialize(128, stream);
-        restored.reset(stream);
-        const PrefixCacheRead read{end, end, end, end, 0, {}, {}, 0};
-        require(restore(*cache, keys, restored, read, stream, nullptr) == end,
-                "Graph checkpoint did not restore");
-        require(prefix_fixture::recurrent_digest(restored, restored.work) == expected,
-                "Graph checkpoint restored stale raw operands");
         std::cout << 'K' << static_cast<int>(verifier)
-                  << " shared graph row overwritten before export; owner state exact\n";
+                  << " shared graph row overwritten; owner state exact\n";
     }
 };
 
-void check_replay_before_export(GraphCheckpointOracle oracle, bool verifier) {
+void check_graph_row_isolation(GraphRowOracle oracle, bool verifier) {
     auto* const stream = oracle.execution->stream();
     Request owner{oracle.model->device};
     Request peer{oracle.model->device};
     oracle.prime(owner);
     oracle.prime(peer);
-    const int prefix = GraphCheckpointOracle::prefix;
+    const int prefix = GraphRowOracle::prefix;
     if (!verifier) {
         DecodeGraphs graph;
         const auto replay = [&](Request& request, int token, int position) {
@@ -480,8 +468,7 @@ void check_replay_before_export(GraphCheckpointOracle oracle, bool verifier) {
         const auto expected = prefix_fixture::recurrent_digest(owner, *a.ready[0]);
         const auto b = replay(peer, 1437, prefix + 1);
         require(b.graphed == 1 && a.ready[0] == b.ready[0], "Peer K0 did not share graph row");
-        oracle.history.push_back(1147);
-        oracle.check_export(owner, owner.work, *a.ready[0], expected, prefix + 1, false);
+        oracle.check_isolation(owner, owner.work, *a.ready[0], expected, false);
         return;
     }
 
@@ -505,6 +492,7 @@ void check_replay_before_export(GraphCheckpointOracle oracle, bool verifier) {
     require(replay(a, prefix, {1147, 1299}), "Owner K1 did not replay");
     const auto* shared_row = a.row(0).work;
     a.read();
+    const auto* owned_row = a.checkpoint_row(0);
     a.commit(1);
     synchronize_cuda(stream, "Commit owner K1 raw operands");
     const auto expected = prefix_fixture::recurrent_digest(owner, *shared_row);
@@ -512,8 +500,7 @@ void check_replay_before_export(GraphCheckpointOracle oracle, bool verifier) {
             "Peer K1 did not share graph row");
     b.read();
     b.commit(verification_row_count);
-    oracle.history.push_back(1147);
-    oracle.check_export(owner, *a.checkpoint_row(0), *shared_row, expected, prefix + 1, true);
+    oracle.check_isolation(owner, *owned_row, *shared_row, expected, true);
 }
 
 constexpr std::size_t old_slab_bytes = 1280ULL * 33792;
@@ -543,51 +530,52 @@ void check_detached_growth(Lane& lane, RequestBlockCache const& retired, const L
 }
 
 template <typename Extend>
-void check_terminal_detach(const DecoderModel& model, cudaStream_t stream,
-                           const LmCacheClient& cache, const PrefixCacheKeys& keys,
-                           const PrefixCacheKeys& terminal_keys, const PrefixCacheRead& read,
-                           const Lane& cold, RequestBlockCache& retired, const Extend& extend) {
-    PrefixDeviceTransfer terminal;
+void check_page_detach(const DecoderModel& model, cudaStream_t stream, const LmCacheClient& cache,
+                       const PrefixCacheKeys& keys, const std::vector<int>& prompt,
+                       const PrefixCacheRead& read, const Lane& cold, RequestBlockCache& retired,
+                       const Extend& extend) {
+    const PrefixCacheKeys page_keys(prompt, prefix_fixture::run_salt("oracle-detached-pages"));
+    PrefixDeviceTransfer pages;
     const auto target = prefix_fixture::target_digest(cold.request, prompt_end);
-    const auto gdn = prefix_fixture::recurrent_digest(cold.request, cold.request.work);
     {
         Lane finished(model, stream, capacity, &retired);
         require(restore(cache, keys, finished.request, read, stream, &finished.draft) == checkpoint,
-                "Missing source for terminal checkpoint oracle");
+                "Missing prefill source for detached page oracle");
         extend(finished, false);
         auto& copied = checkpoint_hooks().checkpoint_copy_bytes;
         copied = 0;
-        terminal = export_prefix_view(finished.request, 0, 0, prompt_end, stream, &finished.draft,
-                                      nullptr, true);
-        require(std::exchange(copied, std::nullopt) == 0,
-                "Terminal checkpoint converted an existing native allocation");
-        synchronize_cuda(stream, "Complete direct terminal checkpoint source");
+        pages = export_prefix_view(finished.request, 0, 0, prompt_end, stream, &finished.draft,
+                                   nullptr, true);
+        require(std::exchange(copied, std::nullopt) == 0 && pages.layout.gdn.end == 0,
+                "Page-only store copied bytes or included GDN");
+        synchronize_cuda(stream, "Complete direct page store source");
         finished.request.memory.recycle_after_completion();
         finished.draft.recycle_after_completion();
     }
     retired.clear();
-    std::size_t expected_bytes = 0;
-    for (const auto& allocation : terminal.transfer.allocations)
-        expected_bytes += allocation.bytes;
+    constexpr std::size_t expected_bytes = capacity * (33792ULL + 2112);
     require(retired.unavailable_bytes() == expected_bytes,
-            "Terminal release incorrectly charged detached source allocations");
+            "Page release incorrectly charged detached source allocations");
     Lane successor(model, stream, capacity, &retired);
     synchronize_cuda(stream, "Initialize independent request over retired cache pool");
-    store(cache, terminal_keys, terminal);
-    terminal = {};
-    const auto terminal_read =
-        LmCacheGroup(cache).lookup_prefix({&terminal_keys}, prompt_end, true);
-    require(restore(cache, terminal_keys, successor.request, terminal_read, stream,
-                    &successor.draft) == prompt_end &&
-                terminal_read.usable_draft == prompt_end - 1,
-            "Terminal object retirement lost a stored cache family");
-    require(prefix_fixture::target_digest(successor.request, prompt_end) == target &&
-                prefix_fixture::recurrent_digest(successor.request, successor.request.work) == gdn,
-            "Terminal source was reused before STORE completed");
+    store(cache, page_keys, pages);
+    pages = {};
+    const auto page_read = LmCacheGroup(cache).lookup_prefix({&page_keys}, prompt_end, true);
+    require(page_read.usable_gqa == prompt_end && page_read.matched_draft == prompt_end - 1 &&
+                page_read.usable_gdn == 0 && page_read.matched_gdn_endpoints.empty(),
+            "Detached store lost pages or published GDN");
+    const PrefixRestoreExtent extent{0, prompt_end, 0, prompt_end - 1, 0};
+    const auto view = restore_prefix_view(successor.request, page_read, stream, &successor.draft,
+                                          nullptr, nullptr, &extent);
+    require(cache.retrieve(page_keys, view) == LmCacheStatus::complete &&
+                commit_restored_prefix(successor.request, view, &successor.draft) == 0 &&
+                successor.draft.valid_prefix() == prompt_end - 1 &&
+                prefix_fixture::target_digest(successor.request, prompt_end) == target,
+            "Detached pages did not survive source retirement");
     retired.clear();
-    require(retired.unavailable_bytes() == 0, "Terminal STORE left detached bytes charged");
-    std::cout << "terminal D2D 0 retained " << expected_bytes
-              << " after retirement and successor reuse\n";
+    require(retired.unavailable_bytes() == 0, "Page STORE left detached bytes charged");
+    std::cout << "page STORE D2D 0 retained " << expected_bytes
+              << " bytes after retirement and successor reuse\n";
 }
 
 std::array<const void*, 4> checkpoint_sources(const Request& request) {
@@ -873,10 +861,7 @@ void check_model_state(const DecoderModel& model) {
     extend(warm, true);
     synchronize_cuda(stream, "Complete warm split-family prefill");
     check_continued_prefill(cold, warm, imported_target);
-    check_terminal_detach(
-        model, stream, cache, keys,
-        PrefixCacheKeys(prompt, prefix_fixture::run_salt("oracle-detached-terminal")), read, cold,
-        retired, extend);
+    check_page_detach(model, stream, cache, keys, prompt, read, cold, retired, extend);
     const PrefixCacheKeys delayed_keys(prompt,
                                        prefix_fixture::run_salt("oracle-delayed-checkpoint"));
     check_delayed_checkpoint(model, cache, keys, delayed_keys, stream, read);
@@ -893,8 +878,8 @@ void check_model_state(const DecoderModel& model) {
 
     compare_generation(generate(model, cold, prompt_end, stream),
                        generate(model, warm, prompt_end, stream));
-    check_replay_before_export({&model, &execution, &workspace, &cache}, false);
-    check_replay_before_export({&model, &execution, &workspace, &cache}, true);
+    check_graph_row_isolation({&model, &execution, &workspace}, false);
+    check_graph_row_isolation({&model, &execution, &workspace}, true);
 }
 
 }

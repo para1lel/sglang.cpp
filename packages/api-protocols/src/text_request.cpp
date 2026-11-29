@@ -428,11 +428,11 @@ void validate_prompt(std::string_view prompt) {
 }
 
 void encode_prompt(std::vector<int>& output, int max_new_tokens, std::string_view prompt,
-                   const CompletionTokenizer& tokenizer) {
+                   const CompletionTokenizer& tokenizer, std::span<const std::size_t> boundaries) {
     try {
-        const auto ids =
-            tokenizer.get().encode(prompt, tokenizer.get().context_limit() - max_new_tokens);
-        output.assign(ids.begin(), ids.end());
+        const auto& model = tokenizer.get();
+        const auto limit = model.context_limit() - max_new_tokens;
+        model.append_encoded(output, prompt, limit, boundaries);
     } catch (const std::length_error&) {
         bad_request("Prompt and output budget must fit the 262144-token context");
     }
@@ -470,7 +470,7 @@ std::vector<int> completion_prompt(const json::Value& input, bool text, int max_
     const auto prompt = input.string().value_or("");
     validate_prompt(prompt);
     std::vector<int> ids;
-    encode_prompt(ids, max_new_tokens, prompt, tokenizer);
+    encode_prompt(ids, max_new_tokens, prompt, tokenizer, {});
     return ids;
 }
 
@@ -748,7 +748,7 @@ BatchPrompt generate_prompt(const json::Value& input, bool text, BatchPrompt req
             bad_request("Expected one nonempty text string of up to 1048576 bytes");
         }
         if (!prompt->empty()) {
-            encode_prompt(request.prompt, occupied, *prompt, tokenizer);
+            encode_prompt(request.prompt, occupied, *prompt, tokenizer, {});
         }
     } else {
         request.prompt = token_prompt(
@@ -904,7 +904,8 @@ void set_cache_salt(const json::Object& object, DecoderOptions& options) {
 }
 
 TextRequest parse_chat_request(const json::OrderedObject& chat,
-                               const CompletionTokenizer& tokenizer, bool media_enabled) {
+                               const CompletionTokenizer& tokenizer, bool media_enabled,
+                               ChatProtocol protocol) {
     auto media = parse_chat_media(chat, media_enabled, tokenizer.get().model_name());
     const auto& renderer = tokenizer.chat_template();
     const auto normalized = renderer.normalize(media ? media->chat : chat);
@@ -914,9 +915,14 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
     if (request.choices > 1 && (media || !tools.tools.empty())) {
         bad_request("Multiple chat choices support text without tools");
     }
-    const auto prompt = renderer.render(normalized, ChatInput::http, tools);
+    const auto input =
+        protocol == ChatProtocol::completions && !media && tools.tools.empty()
+            ? renderer.text_chat_input(normalized, request.options.generated_top_logprobs >= 0)
+            : ChatInput::http;
+    std::vector<std::size_t> boundaries;
+    const auto prompt = renderer.render(normalized, input, &tools, &boundaries);
     validate_prompt(prompt);
-    encode_prompt(request.prompt, request.options.max_new_tokens, prompt, tokenizer);
+    encode_prompt(request.prompt, request.options.max_new_tokens, prompt, tokenizer, boundaries);
     if (media) {
         auto& prepared = request.media.emplace();
         prepared.template_ids = std::move(request.prompt);
@@ -942,6 +948,11 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
     auto tool_constraint = renderer.prepare_output(
         normalized, prompt, tools, request.media.has_value(), request.model_constraint != nullptr,
         eos_stops, !request.stop_text.empty(), request.chat_output);
+    if (input != ChatInput::http) {
+        request.replayable_reasoning =
+            input == ChatInput::openai && request.chat_output.prompt_has_open_think;
+        request.chat_output.separate_reasoning = request.replayable_reasoning;
+    }
     if (tool_constraint) {
         request.model_constraint = std::move(tool_constraint);
     }
@@ -950,5 +961,4 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
     }
     return request;
 }
-
 }

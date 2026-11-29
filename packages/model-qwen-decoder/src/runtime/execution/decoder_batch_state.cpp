@@ -333,8 +333,7 @@ int DecoderBatch::State::collect_rounds(const PrefillRows& verification_rows, in
 
 void DecoderBatch::State::commit_verification(MtpRound* rounds, const int* slots,
                                               MtpRound* peer_rounds, int size, Steps& results,
-                                              DecoderBatchStepStats& stats,
-                                              CheckpointRows* checkpoint_rows, cudaStream_t stream,
+                                              DecoderBatchStepStats& stats, cudaStream_t stream,
                                               const MtpRound::Cancel& cancel) {
     std::array<DraftRepairs, draft_projection_rows> repairs{};
     for (int index = 0; index < size; ++index) {
@@ -345,11 +344,9 @@ void DecoderBatch::State::commit_verification(MtpRound* rounds, const int* slots
                            ? repairs[index].data()
                            : nullptr;
         auto& lane = require_lane(storage->slots[slot]);
-        auto* saved =
-            checkpoint_rows != nullptr && lane.checkpoints() ? &(*checkpoint_rows)[slot] : nullptr;
-        lane.finish_round(round, results[slot], stream, output, cancel, repair, saved);
+        lane.finish_round(round, results[slot], stream, output, cancel, repair);
         if (tp_driver) {
-            tp_driver->commit_peer_round(lane, round, saved);
+            tp_driver->commit_peer_round(lane, round);
         }
     }
     if (tp_driver) {

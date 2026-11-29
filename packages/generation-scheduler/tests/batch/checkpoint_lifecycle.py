@@ -34,11 +34,12 @@ class TurnOptions(TypedDict, total=False):
 FIRST_ANCHOR_DISTANCE = 1024
 SESSION_CAPACITY = 24576
 K4_PACKET = (4, 5)
-BRANCH_SUFFIX_ROWS = 4
 MIN_ACCEPTED_ROWS = 3
 MIN_STOP_LENGTH = 2
 BRANCH_TOKEN = 31
 DRAFT_ROWS = "sglang_cpp:lmcache_draft_restored_rows_total"
+GQA_ROWS = "sglang_cpp:lmcache_gqa_restored_tokens_total"
+GQA_READ_ONLY = "sglang_cpp:lmcache_gqa_read_only_tokens_total"
 PREFILL = re.compile(rb"(?m)^batch prefill_rows=([\d,]+) workspace_bytes=")
 PACKET = re.compile(rb"(?m)^batch mtp slot=\d+ drafted=(\d+) accepted=(\d+) verified=(\d+)")
 
@@ -118,7 +119,7 @@ def check_session_branches(
     body = turn(prompt, "session", "session-parent", 128, stream=True)
     parent = generate(args, port, "session-parent", body)
     output, _, _ = http.native_result(parent, prompt, 128, 0)
-    resident = settled(cache, "session-after-done", before + 2)
+    resident = settled(cache, "session-after-done", before + 1)
     trace = snapshot_steps(args, log, "session-parent", start)
     assert b"batch width=1 decode=1 request_bytes=0\n" in trace, trace
     assert any((int(draft), int(rows)) == K4_PACKET for draft, _, rows in PACKET.findall(trace))
@@ -130,15 +131,19 @@ def check_session_branches(
         label = f"session-branch-{branch}"
         body = turn(suffix, "session", label, 8, "session-parent", stream=branch == "a")
         assembled = prompt + output + suffix
-        before_draft = settled(cache, f"before-draft-{branch}")[DRAFT_ROWS]
+        before = settled(cache, f"before-cache-{branch}")
         start = log.stat().st_size
         resumed = generate(args, port, label, body)
-        resumed_ids, _, _ = http.native_result(resumed, assembled, 8, 255)
-        after = settled(cache, f"after-draft-{branch}")
+        resumed_ids, _, _ = http.native_result(resumed, assembled, 8, len(prompt))
+        after = settled(cache, f"after-cache-{branch}", before[GDN_ENTRIES] + 1)
         trace = snapshot_steps(args, log, label, start)
         rows = sum(sum(map(int, group.split(b","))) for group in PREFILL.findall(trace))
-        assert rows == BRANCH_SUFFIX_ROWS
-        assert after[DRAFT_ROWS] == before_draft + 254, after
+        committed = len(prompt) + len(output) - 1
+        matched = committed + (branch == "b")
+        assert rows == len(assembled) - len(prompt), trace
+        assert after[GQA_ROWS] - before[GQA_ROWS] == matched, (before, after)
+        assert after[GQA_READ_ONLY] - before[GQA_READ_ONLY] == matched - len(prompt)
+        assert after[DRAFT_ROWS] - before[DRAFT_ROWS] == committed - 1, (before, after)
         cold = generate(
             args,
             port,
@@ -172,12 +177,12 @@ def sparse_prefill(args: argparse.Namespace, cache: Controls, base: list[int]) -
         parent = generate(args, port, label, turn(prompt, label, label, g))
         output, _, _ = http.native_result(parent, prompt, g, 0)
         anchors = prefill_anchors(p)
-        settled(cache, f"{label}-after", before + len(anchors) + (g > 1))
+        settled(cache, f"{label}-after", before + len(anchors))
         suffix = [branch_token if output[-1] != branch_token else 32]
         child = generate(
             args, port, f"{label}-child", turn(suffix, label, label + "-child", 1, label)
         )
-        http.native_result(child, prompt + output + suffix, 1, p + g - 1)
+        http.native_result(child, prompt + output + suffix, 1, p)
         for cutoff in anchors[1:]:
             off_branch = [*prompt[:cutoff], branch_token if prompt[cutoff] != branch_token else 32]
             branch = generate(
@@ -273,7 +278,7 @@ def mid_packet_stop(
         visible = prefixes[count - 1].split(stop, 1)[0]
         assert final["text"] == visible, final
         assert final["meta_info"]["completion_tokens"] == count, final
-        settled(cache, f"{session}-after", before + 2)
+        before_child = settled(cache, f"{session}-after", before + 1)
         trace = snapshot_steps(args, log, f"{session}-mid-packet", offset)
         (packet,) = PACKET.findall(trace)
         assert tuple(map(int, packet)) == (4, count - 1, 5), trace
@@ -284,8 +289,11 @@ def mid_packet_stop(
         }
         reply = generate(args, port, f"{session}-continuation", child)
         assembled = prompt + ids[:count] + suffix
-        cached = len(prompt) + count - 1
-        resumed, _, _ = http.native_result(reply, assembled, 8, cached)
+        resumed, _, _ = http.native_result(reply, assembled, 8, len(prompt))
+        after_child = settled(cache, f"{session}-after-child", before + 2)
+        committed = len(prompt) + count - 1
+        assert after_child[GQA_ROWS] - before_child[GQA_ROWS] == committed
+        assert after_child[DRAFT_ROWS] - before_child[DRAFT_ROWS] == committed - 1
         cold = generate(
             args,
             port,
@@ -297,7 +305,7 @@ def mid_packet_stop(
 
         rejected = http.native_text(prompt + ids[:6] + [33], 1) | {"cache_salt": session}
         reply = generate(args, port, f"{session}-past-cutoff", rejected)
-        http.native_result(reply, rejected["input_ids"], 1, cached)
+        http.native_result(reply, rejected["input_ids"], 1, len(prompt))
 
 
 def main() -> None:
@@ -321,7 +329,8 @@ def main() -> None:
         parser.error("--lmcache-socket must name a live, dedicated, non-default socket")
     args.evidence.mkdir()
     prompt = load_prompt("checkpoint")
-    prefill = load_prompt("prefill")
+    prefill_fixture = Path(__file__).resolve().parents[1] / "fixtures/prefill_prompt.json"
+    prefill = json.loads(prefill_fixture.read_bytes())
     with http.serve(args, "checkpoint-lifecycle", "--lmcache-socket", str(endpoint)) as (port, log):
         http.server_policy(args, port, "default", enabled=True)
         cache = Controls(port, args.evidence)

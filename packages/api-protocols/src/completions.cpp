@@ -235,7 +235,7 @@ void complete_chat_request(const Socket& connection, const BatchService& service
         anthropic
             ? parse_chat_request(anthropic_messages_chat(json::parse(body, python_request_json),
                                                          tokenizer.chat_parsers()),
-                                 tokenizer, vision != nullptr)
+                                 tokenizer, vision != nullptr, ChatProtocol::translated)
             : parse_chat_request(body, tokenizer, vision != nullptr);
     request.anthropic = anthropic;
     if (anthropic)

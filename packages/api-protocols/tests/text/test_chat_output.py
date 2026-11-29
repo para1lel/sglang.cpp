@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 REASONING = ("--reasoning-parser", "qwen3")
 TOOLS = ("--tool-call-parser", "qwen3_coder")
 BOTH = REASONING + TOOLS
-COMMON = ("--mtp-steps", "0")
+COMMON = ("--mtp-steps", "0", "--prefix-cache-entries", "0")
 
 ExpectedCall = tuple[str, dict[str, object]]
 ChatFrame = dict[str, object] | Literal["[DONE]"]
@@ -399,11 +399,18 @@ def check_default(
     outputs = {name: pair(port, out, name, native_body(body)) for name, body in cases.items()}
     for name, folded in outputs.items():
         assert len(folded["ids"]) > 1, (name, folded)
-        expect(folded, folded["content"])
         receipt = json.loads((out / f"{name}.json").read_text(encoding="utf-8"))
         message = one_choice(receipt["response"])["message"]
-        assert message == {"role": "assistant", "content": folded["content"]}, message
-    assert "</think>" in outputs["reasoning"]["content"]
+        expected = {"role": "assistant", "content": folded["content"]}
+        if name == "reasoning":
+            assert folded["reasoning"], folded
+            assert folded["content"], folded
+            expected["reasoning_content"] = folded["reasoning"]
+            for field in ("content", "reasoning_content"):
+                assert "<think>" not in message[field], message
+                assert "</think>" not in message[field], message
+        expect(folded, folded["content"], reasoning=expected.get("reasoning_content", ""))
+        assert message == expected, message
     assert "<tool_call>" in outputs["tool"]["content"]
     assert outputs["plain"]["content"] == "café 😊", outputs
     assert outputs["raw_constraint"]["content"] == "<think>café</think><tool_call>literal", outputs
@@ -416,14 +423,17 @@ def check_native(
     outputs = {name: pair(port, out, name, native_body(body)) for name, body in cases.items()}
     for name, result in outputs.items():
         keep_ids(result, default[name])
-    internal, answer = default["reasoning"]["content"].split("</think>", 1)
-    expect(outputs["reasoning"], answer, reasoning=internal)
-    expect(outputs["plain"], default["plain"]["content"])
+    assert outputs["reasoning"] == default["reasoning"], outputs["reasoning"]
+    assert outputs["plain"] == default["plain"], outputs["plain"]
     expect(outputs["tool"], "", calls=[("get_weather", {"city": "Paris"})], finish="tool_calls")
     expect(outputs["raw_constraint"], default["raw_constraint"]["content"])
     body = native_body(cases["reasoning"])
     disabled = pair(port, out, "reasoning-raw", body | {"separate_reasoning": False})
-    assert disabled == default["reasoning"], disabled
+    internal, answer = disabled["content"].split("</think>", 1)
+    assert internal == default["reasoning"]["reasoning"], disabled
+    assert answer == default["reasoning"]["content"], disabled
+    expect(disabled, disabled["content"])
+    keep_ids(disabled, default["reasoning"])
     buffered = pair(port, out, "reasoning-buffered", body | {"stream_reasoning": False})
     assert buffered == outputs["reasoning"], buffered
     for name in ("reasoning", "tool"):

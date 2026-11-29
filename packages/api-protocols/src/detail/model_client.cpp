@@ -1,5 +1,6 @@
 #include "model_client_internal.h"
 
+#include <cstddef>
 #include <exception>
 #include <span>
 #include <utility>
@@ -7,11 +8,11 @@
 namespace sglang::server {
 namespace {
 
-int collect_tokens(void* context, SglangModelTokensV1 tokens) noexcept {
+template <typename Token> int collect_tokens(void* context, SglangModelTokensV1 tokens) noexcept {
     try {
-        auto& result = *static_cast<std::vector<TokenId>*>(context);
+        auto& result = *static_cast<std::vector<Token>*>(context);
         for (const int32_t token : std::span(tokens.data, tokens.size)) {
-            result.push_back(static_cast<TokenId>(token));
+            result.push_back(static_cast<Token>(token));
         }
         return 0;
     } catch (...) {
@@ -19,9 +20,30 @@ int collect_tokens(void* context, SglangModelTokensV1 tokens) noexcept {
     }
 }
 
+template <typename Token>
+void append_encoded_chunks(const Tokenizer& tokenizer, std::vector<Token>& output,
+                           std::string_view input, std::size_t limit,
+                           std::span<const std::size_t> boundaries) {
+    const auto encode = [&](std::string_view chunk) {
+        SglangErrorV1 error{};
+        const auto status =
+            tokenizer.api().encode(tokenizer.context(), bytes(chunk), limit - output.size(), 0,
+                                   collect_tokens<Token>, &output, &error);
+        model_status(status, error);
+    };
+    std::size_t start = 0;
+    for (const auto boundary : boundaries) {
+        encode(input.substr(start, boundary - start));
+        start = boundary;
+    }
+    encode(input.substr(start));
+}
+
 const SglangModelProfileV1* validated_profile(SglangCapabilityV1 capability) {
     const auto* api = static_cast<const SglangModelV1*>(capability.api);
-    if (api == nullptr || api->struct_size < sizeof(*api) || api->profile == nullptr ||
+    constexpr auto size =
+        offsetof(SglangModelV1, media_release) + sizeof(SglangModelV1::media_release);
+    if (api == nullptr || api->struct_size < size || api->profile == nullptr ||
         api->generation_config == nullptr || api->encode == nullptr || api->piece == nullptr ||
         api->matching_pieces == nullptr || api->normalize_chat == nullptr ||
         api->is_chat_template_option == nullptr || api->select_chat_tools == nullptr ||
@@ -86,6 +108,16 @@ void* Tokenizer::context() const noexcept {
     return capability_.context;
 }
 
+std::optional<bool> Tokenizer::text_chat_reasoning() const noexcept {
+    const auto& model = api();
+    constexpr auto size =
+        offsetof(SglangModelV1, text_chat_reasoning) + sizeof(SglangModelV1::text_chat_reasoning);
+    if (model.struct_size < size || model.text_chat_reasoning == nullptr) {
+        return std::nullopt;
+    }
+    return model.text_chat_reasoning(context()) != 0;
+}
+
 std::string_view Tokenizer::model_name() const noexcept {
     return view(profile_->served_name);
 }
@@ -108,9 +140,22 @@ std::vector<TokenId> Tokenizer::encode(std::string_view input, std::size_t limit
     SglangErrorV1 error{};
     const int status =
         api().encode(context(), bytes(input), limit, static_cast<int32_t>(split_special),
-                     collect_tokens, &result, &error);
+                     collect_tokens<TokenId>, &result, &error);
     model_status(status, error);
     return result;
+}
+
+std::vector<TokenId> Tokenizer::encode(std::string_view input,
+                                       std::span<const std::size_t> boundaries) const {
+    std::vector<TokenId> result;
+    append_encoded_chunks(*this, result, input, std::numeric_limits<std::size_t>::max(),
+                          boundaries);
+    return result;
+}
+
+void Tokenizer::append_encoded(std::vector<int>& output, std::string_view input, std::size_t limit,
+                               std::span<const std::size_t> boundaries) const {
+    append_encoded_chunks(*this, output, input, limit, boundaries);
 }
 
 std::string_view Tokenizer::piece(TokenId id, bool skip_special) const {
@@ -124,8 +169,9 @@ std::string_view Tokenizer::piece(TokenId id, bool skip_special) const {
 
 void Tokenizer::matching_pieces(std::string_view value, std::vector<TokenId>& output) const {
     SglangErrorV1 error{};
-    model_status(api().matching_pieces(context(), bytes(value), collect_tokens, &output, &error),
-                 error);
+    const int status =
+        api().matching_pieces(context(), bytes(value), collect_tokens<TokenId>, &output, &error);
+    model_status(status, error);
 }
 
 int collect_model_bytes(void* context, SglangStringV1 value) noexcept {

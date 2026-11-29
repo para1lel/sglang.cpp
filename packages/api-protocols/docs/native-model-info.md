@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-HTTP handles [model discovery](#model-discovery) and [server information](#server-information) outside the completion queue. The [startup writer](../src/protocol.cpp#L147)<!-- prefix: "std::string " --> supplies metadata, and the [scheduler snapshot](../../generation-scheduler/src/batch_service.cpp#L807)<!-- prefix: "BatchRuntime" --> supplies live state under its mutex. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-model-info.md#responsibilities-and-sources-of-truth)
+HTTP handles [model discovery](#model-discovery) and [server information](#server-information) outside the completion queue. The [startup writer](../src/protocol.cpp#L149)<!-- prefix: "std::string " --> supplies metadata, and the [scheduler snapshot](../../generation-scheduler/src/batch_service.cpp#L807)<!-- prefix: "BatchRuntime" --> supplies live state under its mutex. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-model-info.md#responsibilities-and-sources-of-truth)
 
 ## Runtime path
 
@@ -17,9 +17,11 @@ Both model-info aliases bypass the queue and return HTTP 200 with identical star
 | `is_generation`, `has_image_understanding`, `has_audio_understanding` | JSON booleans `true`, `true`, and `false`, respectively. See [chat image input](chat-serving.md). |
 | `preferred_sampling_params` | JSON `null`. [Chat sampling defaults](chat-serving.md#sampling-defaults-and-output-budget) still apply. |
 | `weight_version`, `load_format` | Strings `"default"` and `"safetensors"`. |
-| `reasoning_parser`, `tool_call_parser` | JSON `null` by default. When enabled, the fields show `"qwen3"` or `"qwen3_coder"`, respectively. |
+| `reasoning_parser`, `tool_call_parser` | Chat Completions defaults to `"qwen3"` for reasoning and JSON `null` for tools. `--reasoning-parser none` reports `null`. `--tool-call-parser qwen3_coder` reports `"qwen3_coder"`. |
 | `disaggregation_mode` | String `"null"`. The native server runs prefill and decode together. |
 | `model_type`, `architectures` | `"qwen3_5"` and `["Qwen3_5ForConditionalGeneration"]`. |
+
+Anthropic Messages and OpenAI Responses require explicit `--reasoning-parser qwen3` to enable their reasoning parser. See [Chat Completions reasoning](chat-serving.md#qwen-reasoning-and-tool-calls) for request-level controls.
 
 ### Model discovery
 
@@ -39,23 +41,23 @@ Both `GET /server_info` and deprecated `GET /get_server_info` return startup set
 | `max_running_requests`, `max_num_batched_tokens` | Lane limit and aggregate target tokens per step. Defaults are 8 and 32,768. |
 | `mtp_steps`, `prefix_cache_entries` | Integer [server draft depth](../../model-qwen/docs/mtp.md#runtime-path), default 4, and the former slot-count field, always 0. |
 | `lmcache_enabled`, `lmcache_available` | Booleans for [configured reuse and daemon availability](../../sequence-cache/docs/prefix-cache.md#lmcache-daemon). |
-| `gpu_memory_utilization`, `prefix_gqa_pages`, `prefix_gdn_slots` | Number and two integers. Defaults are `0.88`, `0`, and `0`. Zero selects automatic cache sizing. [Pool configuration](../src/protocol.cpp#L240)<!-- prefix: "body += R\"(," --> |
-| `resident_prefix_cache`, `device_memory_pools` | Reuse toggle and one object per rank. Each object contains process-visible `device`, total arena `budget_bytes`, general `capacity_bytes` and `available_bytes`, and `cache_bytes` and `cache_available_bytes`. [Rank fields](../src/protocol.cpp#L178)<!-- prefix: "for (int ran" --> · [Memory pools](../../sequence-cache/docs/serving/request-memory.md) |
-| `enable_multimodal` | Boolean. `true` for [image and video inputs](chat-serving.md#image-and-video-inputs); the vision encoder loads on first use. [Capability field](../src/protocol.cpp#L223)<!-- prefix: "body += R\"(," --> |
-| `mtp_online_gqa` | Boolean. True on B200 with positive server draft depth and capacity for at least two lanes. Each scored draft wave checks its lanes. [Metadata check](../src/protocol.cpp#L250)<!-- prefix: "body += R\"(," --> |
+| `gpu_memory_utilization`, `prefix_gqa_pages`, `prefix_gdn_slots` | Number and two integers. Defaults are `0.88`, `0`, and `0`. Zero selects automatic cache sizing. [Pool configuration](../src/protocol.cpp#L244)<!-- prefix: "body += R\"(," --> |
+| `resident_prefix_cache`, `device_memory_pools` | Reuse toggle and one object per rank. Each object contains process-visible `device`, total arena `budget_bytes`, general `capacity_bytes` and `available_bytes`, and `cache_bytes` and `cache_available_bytes`. [Rank fields](../src/protocol.cpp#L181)<!-- prefix: "for (int ran" --> · [Memory pools](../../sequence-cache/docs/serving/request-memory.md) |
+| `enable_multimodal` | Boolean. `true` for [image and video inputs](chat-serving.md#image-and-video-inputs); the vision encoder loads on first use. [Capability field](../src/protocol.cpp#L227)<!-- prefix: "body += R\"(," --> |
+| `mtp_online_gqa` | Boolean. True on B200 with positive server draft depth and capacity for at least two lanes. Each scored draft wave checks its lanes. [Metadata check](../src/protocol.cpp#L254)<!-- prefix: "body += R\"(," --> |
 | `mtp_int8_head` | Boolean indicating availability of the [INT8 draft head](#int8-draft-head). |
 | `certified_int8_verify_head` | Boolean indicating availability of the [certified Tensor Core head](#certified-tensor-core-target-head). |
-| `fp8_prefill` | String `"tensor-core"` on B200 or `"exact"` otherwise. This reports backend policy; individual grants still apply shape and resource guards. [Backend selection](../src/protocol.cpp#L262)<!-- prefix: "const bool t" --> |
-| `target_gqa` | String `"grouped-split"` on B200, or `"exact"` otherwise. Per-row shape and numerical guards still apply. [Backend selection](../src/protocol.cpp#L265)<!-- prefix: "sglang::json" --> |
-| `paired_prefill` | Boolean configuration gate for eligible Tensor Core [projection groups](../../execution-cuda/docs/native-prefill-workspace.md#projection-pairs-for-mtp). Individual grants and rank workspace availability determine dispatch. [Metadata check](../src/protocol.cpp#L268)<!-- prefix: "const bool p" --> |
-| `mtp_seed_fc` | Null at K0, otherwise the configured [draft seed FC policy](../../model-qwen/docs/mtp.md#runtime-path). This field is exclusive to the server information routes. [Metadata builder](../src/protocol.cpp#L214)<!-- prefix: "std::string " --> |
+| `fp8_prefill` | String `"tensor-core"` on B200 or `"exact"` otherwise. This reports backend policy; individual grants still apply shape and resource guards. [Backend selection](../src/protocol.cpp#L266)<!-- prefix: "const bool t" --> |
+| `target_gqa` | String `"grouped-split"` on B200, or `"exact"` otherwise. Per-row shape and numerical guards still apply. [Backend selection](../src/protocol.cpp#L269)<!-- prefix: "sglang::json" --> |
+| `paired_prefill` | Boolean configuration gate for eligible Tensor Core [projection groups](../../execution-cuda/docs/native-prefill-workspace.md#projection-pairs-for-mtp). Individual grants and rank workspace availability determine dispatch. [Metadata check](../src/protocol.cpp#L272)<!-- prefix: "const bool p" --> |
+| `mtp_seed_fc` | Null at K0, otherwise the configured [draft seed FC policy](../../model-qwen/docs/mtp.md#runtime-path). This field is exclusive to the server information routes. [Metadata builder](../src/protocol.cpp#L217)<!-- prefix: "std::string " --> |
 | `sampling_defaults` | String `"model"` or `"openai"`, according to the serving configuration. |
-| `reasoning_parser`, `tool_call_parser` | JSON `null` when disabled. Enabled values are `"qwen3"` and `"qwen3_coder"`, respectively. |
-| `eager`, `trace_batches`, `batch_cuda_graphs` | Booleans for eager execution, tracing, and [ordinary decode graph policy](../../generation-scheduler/docs/batch-graphs.md). `batch_cuda_graphs` defaults to `true` on TP1 and TP2 and is `false` with `--eager`. It reports configuration. Actual replay depends on each step’s eligibility. [Policy field](../src/protocol.cpp#L232)<!-- prefix: "body += R\"(," --> |
+| `reasoning_parser`, `tool_call_parser` | The same [Chat Completions parser settings](#model-information) reported by the model-information routes. |
+| `eager`, `trace_batches`, `batch_cuda_graphs` | Booleans for eager execution, tracing, and [ordinary decode graph policy](../../generation-scheduler/docs/batch-graphs.md). `batch_cuda_graphs` defaults to `true` on TP1 and TP2 and is `false` with `--eager`. It reports configuration. Actual replay depends on each step’s eligibility. [Policy field](../src/protocol.cpp#L236)<!-- prefix: "body += R\"(," --> |
 | `startup_time` | Object with one numeric field, `server_e2e`. It reports elapsed monotonic seconds for this activation, including option parsing and service initialization. |
 | `internal_states` | Array with one object for the native scheduler rank. |
 
-On B200 with Tensor Core prefill and positive depth, this policy object reports `preferred: "tma_tcgen05_bf16_fp32"`, `fallback: "wmma_bf16_fp32"`, `outside_shape_limits: "simt_bf16_fp32"`, and limits of `min_prompt_tokens: 4096`, `min_rows: 64`, and `max_rows: 128`. Other positive-depth configurations report `preferred: "simt_bf16_fp32"`. See [launch eligibility](../../model-qwen/docs/mtp.md#runtime-path). [Policy attachment](../src/protocol.cpp#L290)<!-- prefix: "return body " -->
+On B200 with Tensor Core prefill and positive depth, this policy object reports `preferred: "tma_tcgen05_bf16_fp32"`, `fallback: "wmma_bf16_fp32"`, `outside_shape_limits: "simt_bf16_fp32"`, and limits of `min_prompt_tokens: 4096`, `min_rows: 64`, and `max_rows: 128`. Other positive-depth configurations report `preferred: "simt_bf16_fp32"`. See [launch eligibility](../../model-qwen/docs/mtp.md#runtime-path). [Policy attachment](../src/protocol.cpp#L295)<!-- prefix: "return body " -->
 
 | Field in `internal_states[0]` | JSON type and meaning |
 | --- | --- |
@@ -65,7 +67,7 @@ On B200 with Tensor Core prefill and positive depth, this policy object reports 
 | `num_running_reqs` | Integer count of admitted user generation items still in scheduler slots. It excludes waiting HTTP work and internal health jobs. |
 | `generation_tokens_total` | Cumulative integer count of published user output IDs, including additional MTP IDs. It advances at scheduler publication, independently of socket delivery and prefix reuse. Health generation contributes zero. |
 
-The command records switches and validated numeric or enumerated operands. Every `--checkpoint` value, including superseded values, becomes `'<redacted>'`. Public path fields identify the selected checkpoint. Environment, executable paths, and HTTP inputs supply no command text. Startup time measures from the model package's recorded startup, or from protocol activation if the model supplies no timestamp, through initialization of the protocol health and model information. [Argument recording](../src/protocol.cpp#L66)<!-- prefix: "Arguments pa" --> · [Model startup](../../model-qwen/src/plugin/model_runtime.cpp#L19)<!-- prefix: "const auto n" --> · [Startup measurement](../src/protocol.cpp#L315-L323)<!-- prefix: "std::chrono:" -->
+The command records switches and validated numeric or enumerated operands. Every `--checkpoint` value, including superseded values, becomes `'<redacted>'`. Public path fields identify the selected checkpoint. Environment, executable paths, and HTTP inputs supply no command text. Startup time measures from the model package's recorded startup, or from protocol activation if the model supplies no timestamp, through initialization of the protocol health and model information. [Argument recording](../src/protocol.cpp#L67)<!-- prefix: "Arguments pa" --> · [Model startup](../../model-qwen/src/plugin/model_runtime.cpp#L19)<!-- prefix: "const auto n" --> · [Startup measurement](../src/protocol.cpp#L320-L328)<!-- prefix: "std::chrono:" -->
 
 Native omits upstream Python settings, `kv_events`, `last_gen_throughput`, and `memory_usage`. [Pinned Python routes](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/http_server.py#L888)<!-- prefix: "@app.get(\"/g" --> · [Resolved fields](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/server_utils.py#L206)<!-- prefix: "def build_se" --> · [Scheduler measurements](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/managers/scheduler_components/internal_state.py#L75)<!-- prefix: "state[\"last_" -->
 

@@ -32,6 +32,7 @@ struct Settings {
     bool use_model_sampling = true;
     bool reasoning = false;
     bool tool_calls = false;
+    bool text_chat_reasoning = true;
 };
 
 struct RuntimeCalls {

@@ -60,7 +60,6 @@ void DecoderBatch::State::score(int slot, Lane& lane, Workspace& work, bool logi
 
 void DecoderBatch::State::submit(const Selection& selected, const PrefillRows& decode,
                                  Steps& results, DecoderBatchStepStats& stats, bool& contains_mtp,
-                                 CheckpointRows* checkpoint_rows,
                                  const WideMtpGroups& wide_groups) {
     StepLanes lanes;
     auto checkpoints = prepare_prefill_checkpoints(stats.prefill_rows);
@@ -74,11 +73,10 @@ void DecoderBatch::State::submit(const Selection& selected, const PrefillRows& d
                                                      checkpoints.blocked_count);
         }
     }
-    collect_step_lanes(selected, decode, stats, results, checkpoint_rows, lanes);
+    collect_step_lanes(selected, decode, stats, results, lanes);
     contains_mtp = lanes.contains_mtp;
     try {
-        dispatch_step_lanes(lanes, max_rows, results, stats, checkpoint_rows, wide_groups,
-                            checkpoints);
+        dispatch_step_lanes(lanes, max_rows, results, stats, wide_groups, checkpoints);
         publish_resident_prefill(stats.prefill_rows, checkpoints);
     } catch (...) {
         if (prefix_pool) {
@@ -95,7 +93,7 @@ void DecoderBatch::State::submit(const Selection& selected, const PrefillRows& d
 
 void DecoderBatch::State::collect_step_lanes(const Selection& selected, const PrefillRows& decode,
                                              const DecoderBatchStepStats& stats, Steps& results,
-                                             CheckpointRows* checkpoint_rows, StepLanes& lanes) {
+                                             StepLanes& lanes) {
     auto& slots = storage->slots;
     lanes.packed_slots.fill(-1);
     for (int slot = 0; slot < options.max_lanes; ++slot) {
@@ -104,14 +102,12 @@ void DecoderBatch::State::collect_step_lanes(const Selection& selected, const Pr
             continue;
         }
         collect_step_lane(*active, slot, {stats.prefill_rows[slot], decode[slot]}, results[slot],
-                          checkpoint_rows, lanes);
+                          lanes);
     }
 }
 
 void DecoderBatch::State::collect_step_lane(Lane& lane, int slot, LaneStepRows rows,
-                                            DecoderBatchStep& result,
-                                            CheckpointRows* checkpoint_rows,
-                                            StepLanes& lanes) const {
+                                            DecoderBatchStep& result, StepLanes& lanes) const {
     auto* const stream = execution.stream();
     if (lane.restored_prompt) {
         lanes.scoring[slot] = lane.request.get();
@@ -142,7 +138,7 @@ void DecoderBatch::State::collect_step_lane(Lane& lane, int slot, LaneStepRows r
     }
     result.mtp_boundary = result.decode && lane.draft != nullptr;
     if (result.decode) {
-        append_step_decode(lane, slot, checkpoint_rows, lanes);
+        append_step_decode(lane, slot, lanes);
     } else if (rows.prefill == 1) {
         lanes.single_prefill[lanes.single_count++] = lane.input();
         if (tp_driver)
@@ -167,8 +163,7 @@ void DecoderBatch::State::prepare_step_prefill(Lane& lane, cudaStream_t stream) 
     }
 }
 
-void DecoderBatch::State::append_step_decode(Lane& lane, int slot, CheckpointRows* checkpoint_rows,
-                                             StepLanes& lanes) const {
+void DecoderBatch::State::append_step_decode(Lane& lane, int slot, StepLanes& lanes) const {
     auto* const stream = execution.stream();
     const int position = lane.progress.position;
     if (lane.checkpoints()) {
@@ -177,11 +172,6 @@ void DecoderBatch::State::append_step_decode(Lane& lane, int slot, CheckpointRow
         lane.record_decode_input(stream);
     }
     lanes.packed_slots[slot] = lanes.count;
-    if (lane.checkpoints()) {
-        (*checkpoint_rows)[slot] = &lane.request->work;
-        if (tp_driver)
-            lane.peer_checkpoint_row = &lane.peer_request->work;
-    }
     lanes.work[lanes.count++] = lane.input();
     if (tp_driver)
         lanes.peer_work[lanes.count - 1] =
@@ -190,7 +180,6 @@ void DecoderBatch::State::append_step_decode(Lane& lane, int slot, CheckpointRow
 
 void DecoderBatch::State::dispatch_step_lanes(StepLanes& lanes, int max_rows, Steps& results,
                                               DecoderBatchStepStats& stats,
-                                              CheckpointRows* checkpoint_rows,
                                               const WideMtpGroups& wide_groups,
                                               const PrefillCheckpointBatch& checkpoints) {
     auto* const stream = execution.stream();
@@ -219,7 +208,7 @@ void DecoderBatch::State::dispatch_step_lanes(StepLanes& lanes, int max_rows, St
     const bool submitted = lanes.count != 0 || max_rows != 0 || scored;
     stats.constraint_workspace_bytes = constraint_workspace.bytes();
     for (int next_slot = 0; lanes.contains_mtp && next_slot < options.max_lanes;) {
-        speculate_group(lanes.speculative, next_slot, results, stats, wide_groups, checkpoint_rows);
+        speculate_group(lanes.speculative, next_slot, results, stats, wide_groups);
     }
     stats.sampling_workspace_bytes = sampling_workspace != nullptr ? sampling_workspace_bytes() : 0;
     if (stats.verification_lanes == 0 && submitted) {
@@ -445,8 +434,7 @@ void DecoderBatch::State::repair_verification_group(const DraftRepairs* repairs,
 
 void DecoderBatch::State::speculate_group(const PrefillRows& verification_rows, int& next_slot,
                                           Steps& results, DecoderBatchStepStats& stats,
-                                          const WideMtpGroups& wide_groups,
-                                          CheckpointRows* checkpoint_rows) {
+                                          const WideMtpGroups& wide_groups) {
     auto* const stream = execution.stream();
     SpeculativeWave wave;
     wave.count = collect_rounds(verification_rows, next_slot, wave.rounds, wave.slots,
@@ -486,7 +474,7 @@ void DecoderBatch::State::speculate_group(const PrefillRows& verification_rows, 
         return;
     }
     wave.joined_sampled = wide_groups.sampled && count > decoder_batch_max_mtp_lanes;
-    verify_speculative_wave(wave, results, stats, checkpoint_rows, cancel);
+    verify_speculative_wave(wave, results, stats, cancel);
 }
 
 int DecoderBatch::State::speculative_commit_width(int width, bool depth_scoring) const {
@@ -530,7 +518,6 @@ bool DecoderBatch::State::verify_wave_packet(SpeculativeWave& wave, int first, i
 
 void DecoderBatch::State::verify_speculative_wave(SpeculativeWave& wave, Steps& results,
                                                   DecoderBatchStepStats& stats,
-                                                  CheckpointRows* checkpoint_rows,
                                                   const MtpRound::Cancel& cancel) {
     auto* const stream = execution.stream();
     constexpr int packet = decoder_batch_max_mtp_lanes;
@@ -543,7 +530,7 @@ void DecoderBatch::State::verify_speculative_wave(SpeculativeWave& wave, Steps& 
     };
     const auto commit = [&](int first, int size) {
         commit_verification(rounds.data() + first, slots.data() + first, peer_rounds.data() + first,
-                            size, results, stats, checkpoint_rows, stream, cancel);
+                            size, results, stats, stream, cancel);
     };
     if (wave.joined_replay || wave.joined_sampled) {
         const bool replayed = verify(0, count);
@@ -591,7 +578,6 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
         DeviceScope device(model.device);
         auto& slots = storage->slots;
         const auto selected = prepare_step_selection(requested);
-        CheckpointRows checkpoint_rows{};
         Steps results{};
         DecoderBatchStepStats current;
         WideMtpCandidates wide;
@@ -605,8 +591,7 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
         current.prefill_rows = plan.prefill;
         const auto live_before = stats != nullptr ? request_bytes(*storage) : 0;
         const auto wide_groups = prepare_wide_groups(plan.decode, wide, contains_mtp);
-        submit(selected, plan.decode, results, current, contains_mtp, &checkpoint_rows,
-               wide_groups);
+        submit(selected, plan.decode, results, current, contains_mtp, wide_groups);
         if (stats != nullptr)
             current.peak_request_bytes =
                 std::max(live_before + current.prefill_workspace_bytes, request_bytes(*storage));
@@ -620,7 +605,7 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
             auto& lane = slots[slot];
             auto& result = results[slot];
             if (selected[slot])
-                finish_lane(lane, result, checkpoint_rows[slot], publishing_prefix);
+                finish_lane(lane, result, publishing_prefix);
         }
         device.restore();
         if (stats != nullptr) {
@@ -678,23 +663,21 @@ void DecoderBatch::State::commit_step_lane(std::optional<Lane>& active, DecoderB
 }
 
 void DecoderBatch::State::finish_lane(std::optional<Lane>& lane, DecoderBatchStep& result,
-                                      const Workspace* row, bool& publishing) {
+                                      bool& publishing) {
     if (!lane)
         return;
     auto& active = *lane;
     if (active.resident_prefix) {
-        if (result.finish_reason && result.finish_reason != DecoderFinishReason::cancelled) {
-            if (active.options.claim_completion && !active.options.claim_completion()) {
-                result.finish_reason = DecoderFinishReason::cancelled;
-            } else {
-                publish_resident_terminal(active, row);
-            }
+        if (result.finish_reason && result.finish_reason != DecoderFinishReason::cancelled &&
+            active.options.claim_completion && !active.options.claim_completion()) {
+            result.finish_reason = DecoderFinishReason::cancelled;
         }
     } else if (active.checkpoints()) {
-        publish_checkpoint(active, result, row, publishing);
+        publish_decode_pages(active, result, publishing);
     }
-    if (result.finish_reason && !result.prefix_pending)
-        retire(lane);
+    if (result.finish_reason && !result.prefix_pending) {
+        retire(lane,
+               active.resident_prefix && result.finish_reason != DecoderFinishReason::cancelled);
+    }
 }
-
 }

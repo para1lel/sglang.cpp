@@ -127,7 +127,7 @@ void check_prefix_fallback(const Decoder& decoder, const std::vector<int>& promp
     require(batch.admit(0, prefix, export_options) == 0, "Unexpected prefix on export");
     const auto stored = advance(batch, Mask{true});
     require(stored.lanes[0].finish_reason && !stored.lanes[0].prefix_pending,
-            "Terminal prefix export blocked completion");
+            "Prefill endpoint export blocked completion");
     stores->wait();
     batch.release_retired_allocations();
     DecoderOptions options;

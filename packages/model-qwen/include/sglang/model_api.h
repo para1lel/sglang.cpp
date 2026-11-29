@@ -121,6 +121,8 @@ typedef int (*SglangModelToolsSinkV1)(void*, const SglangModelToolsV1*);
 
 #define SGLANG_MODEL_CHAT_TEMPLATE INT32_C(0)
 #define SGLANG_MODEL_CHAT_HTTP INT32_C(1)
+#define SGLANG_MODEL_CHAT_OPENAI INT32_C(2)
+#define SGLANG_MODEL_CHAT_OPENAI_RAW INT32_C(3)
 
 struct SglangModelOutputRequestV1 {
     SglangStringV1 chat;
@@ -263,6 +265,7 @@ struct SglangModelV1 {
     void (*media_release)(SglangModelMediaV1*);
     int (*run_generate)(void*, const SglangPluginArgsV1*, SglangErrorV1*);
     const void* (*instance_identity)(const void*);
+    int32_t (*text_chat_reasoning)(const void*);
 };
 
 #endif

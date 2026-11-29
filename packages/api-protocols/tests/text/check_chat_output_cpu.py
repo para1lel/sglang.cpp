@@ -77,6 +77,15 @@ RAW_CALL = (
     "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>"
 )
 PING_CALL = "<tool_call><function=ping></function></tool_call>"
+REPLAY_REASONING = "checking 雪\n"
+REPLAY_CONTENT = "\n\nCafé 🙂"
+REPLAY_TEXT = REPLAY_REASONING + "</think>" + REPLAY_CONTENT
+DEFAULT_SYSTEM = (
+    "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through "
+    "the task, validate key assumptions, consider plausible alternatives, and prioritize "
+    "correctness, consistency, and clarity in the final answer.<|im_end|>\n"
+)
+REASONING_OFF = ("--reasoning-parser", "none")
 HALF_CALL = "<tool_call><function=ping>"
 TRUNCATED = "<tool_call><function=get_weather><parameter=city>unfinished"
 
@@ -327,6 +336,135 @@ def check_both(port: int, out: Path, sequences: Mapping[str, tuple[int, list[int
     assert one_choice(response)["text"] == RAW_CALL, response
 
 
+def reasoning_deltas(frames: list[dict[str, object] | str]) -> list[str]:
+    return [
+        fragment
+        for frame in frames
+        if isinstance(frame, dict) and frame["choices"]
+        if (fragment := one_choice(frame)["delta"].get("reasoning_content")) is not None
+    ]
+
+
+def prompt_ids(port: int, text: str) -> list[int]:
+    request = native_body({"prompt": text, "max_tokens": 0})
+    return one_choice(json_response(port, RAW, request))["prompt_token_ids"]
+
+
+def check_default_replay(
+    port: int, out: Path, name: str, body: dict[str, object], reasoning: str
+) -> list[int]:
+    expected = pair(port, out, name, body)
+    expect(expected, REPLAY_CONTENT, reasoning=reasoning)
+    receipt = json.loads((out / f"{name}.json").read_text(encoding="utf-8"))
+    message = one_choice(receipt["response"])["message"]
+    stream_message = {
+        "role": "assistant",
+        "content": expected["content"],
+        "reasoning_content": expected["reasoning"],
+    }
+    assert message == stream_message, message
+    deltas = reasoning_deltas(receipt["sse"])
+    if reasoning:
+        assert len(deltas) > 1, deltas
+    else:
+        assert deltas == [""], deltas
+    next_user = {"role": "user", "content": "Say it again."}
+    first_turn = (
+        DEFAULT_SYSTEM + "<|im_start|>user\nSay hello.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    )
+    next_turn = "<|im_start|>user\nSay it again.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    suffix = reasoning + "</think>" + REPLAY_CONTENT + "<|im_end|>\n" + next_turn
+    first_ids = prompt_ids(port, first_turn)
+    reference = first_ids + prompt_ids(port, suffix)
+    assert expected["prompt"] == first_ids, expected
+    if reasoning.startswith("\n"):
+        assert prompt_ids(port, first_turn + suffix) != reference, reference
+    for origin, assistant in (("json", message), ("sse", stream_message)):
+        messages = [*cast("list[dict[str, object]]", body["messages"]), assistant, next_user]
+        follow_up = body | {"messages": messages, "max_tokens": 0}
+        replayed = pair(port, out, f"{name}-replay-{origin}", follow_up)
+        expect(replayed, "", finish="length")
+        assert replayed["prompt"] == reference, (origin, replayed, reference)
+        tokenize = {"messages": messages}
+        for route in ("/tokenize", "/v1/tokenize"):
+            encoded = json_response(port, route, tokenize)
+            assert encoded["tokens"] == reference, (origin, route, encoded, reference)
+            assert encoded["count"] == len(reference), encoded
+    return expected["ids"]
+
+
+def check_reasoning_controls(port: int, out: Path, body: dict[str, object]) -> None:
+    expected = pair(port, out, "reasoning-control", body)
+    expect(expected, REPLAY_CONTENT, reasoning=REPLAY_REASONING)
+
+    raw_reply = pair(port, out, "raw-reasoning", body | {"separate_reasoning": False})
+    expect(raw_reply, REPLAY_TEXT)
+    assert raw_reply["ids"] == expected["ids"], raw_reply
+    assert raw_reply["prompt"] == expected["prompt"], raw_reply
+    buffered = pair(port, out, "buffered-reasoning", body | {"stream_reasoning": False})
+    assert buffered == expected, buffered
+    receipt = json.loads((out / "buffered-reasoning.json").read_text(encoding="utf-8"))
+    assert reasoning_deltas(receipt["sse"]) == [REPLAY_REASONING], receipt["sse"]
+
+
+def check_default(port: int, out: Path, sequences: Mapping[str, tuple[int, list[int]]]) -> None:
+    def body(name: str, **options: object) -> dict[str, object]:
+        seed, ids = sequences[name]
+        return native_body(
+            {
+                "messages": [{"role": "user", "content": "Say hello."}],
+                "seed": seed,
+                "max_tokens": len(ids),
+                **options,
+            }
+        )
+
+    replays = (
+        ("structured", REPLAY_REASONING),
+        ("leading-newline", "\n" + REPLAY_REASONING),
+        ("empty-reasoning", ""),
+    )
+    for name, reasoning in replays:
+        ids = check_default_replay(port, out, name, body(name), reasoning)
+        assert ids == sequences[name][1], ids
+    check_reasoning_controls(port, out, body("structured"))
+    for name, text, options, finish, reasoning in (
+        ("empty-generation-suffix", "visible", {"enable_thinking": False}, "stop", False),
+        ("self-open", "<think>hidden 雪</think>visible", {"enable_thinking": False}, "stop", False),
+        ("no-output", "", {}, "stop", True),
+        ("zero", "", {"max_tokens": 0}, "length", True),
+    ):
+        expect(pair(port, out, name, body(name, **options)), text, finish=finish)
+        receipt = json.loads((out / f"{name}.json").read_text(encoding="utf-8"))
+        message = {"role": "assistant", "content": text}
+        if reasoning:
+            message["reasoning_content"] = ""
+        assert one_choice(receipt["response"])["message"] == message
+        assert reasoning_deltas(receipt["sse"]) == ([""] if reasoning else []), receipt["sse"]
+    explicit = pair(
+        port,
+        out,
+        "self-open-explicit",
+        body("self-open", enable_thinking=False, separate_reasoning=True),
+    )
+    expect(explicit, "<think>hidden 雪</think>visible")
+    receipt = json.loads((out / "self-open-explicit.json").read_text(encoding="utf-8"))
+    assert one_choice(receipt["response"])["message"] == {
+        "role": "assistant",
+        "content": "<think>hidden 雪</think>visible",
+    }
+    assert reasoning_deltas(receipt["sse"]) == [], receipt["sse"]
+    partial = pair(port, out, "reasoning-only", body("structured", max_tokens=5))
+    expect(partial, "", reasoning="check", finish="length")
+    stopped = pair(port, out, "stop-before-answer", body("structured", stop=["</think>"]))
+    expect(stopped, "", reasoning=REPLAY_REASONING)
+    stopped = pair(port, out, "reasoning-stop", body("reasoning-stop", stop=["END"]))
+    expect(stopped, REPLAY_CONTENT, reasoning=REPLAY_REASONING)
+    _, ids = sequences["reasoning-stop"]
+    stopped_tokens = len((REPLAY_TEXT + "END").encode("utf-8"))
+    assert stopped["ids"] == ids[:stopped_tokens], stopped
+
+
 def check_independent(
     port: int, out: Path, flags: tuple[str, ...], sequences: Mapping[str, tuple[int, list[int]]]
 ) -> None:
@@ -339,6 +477,11 @@ def check_independent(
         expect(actual, "checking", calls=[("ping", {})], finish="tool_calls")
     else:
         expect(actual, "checking" + PING_CALL)
+
+    if flags == REASONING_OFF:
+        seed, ids = sequences["structured"]
+        body = request_body(seed=seed, max_tokens=len(ids), enable_thinking=True)
+        expect(pair(port, out, "reasoning-off", body), REPLAY_TEXT)
 
 
 def tool_policy_cases() -> dict[str, tuple[str, dict[str, object], str | None, list[ExpectedCall]]]:
@@ -426,6 +569,11 @@ def main() -> None:
     args.evidence.mkdir()
     cases = {
         "parallel": ("before café 😊" + RAW_CALL + " between 雪" + PING_CALL + " and after", True),
+        "structured": (REPLAY_TEXT, True),
+        "leading-newline": ("\n" + REPLAY_TEXT, True),
+        "empty-reasoning": ("</think>" + REPLAY_CONTENT, True),
+        "no-output": ("", True),
+        "reasoning-stop": (REPLAY_TEXT + "END discarded", True),
         "initial-thinking": ("hidden 雪</think>visible", True),
         "empty-generation-suffix": ("visible", True),
         "self-open": ("<think>hidden 雪</think>visible", True),
@@ -459,12 +607,20 @@ def main() -> None:
     launch = LaunchOptions(flags=COMMON + BOTH)
     with server(args.server, args.checkpoint, args.evidence / "both", 1, launch=launch) as port:
         check_both(port, args.evidence / "both", sequences)
-    for name, flags in (("reasoning", REASONING), ("tools", TOOLS), ("off", ())):
+    flags_by_name = (
+        ("default", ()),
+        ("explicit-reasoning", REASONING),
+        ("tools", TOOLS),
+        ("off", REASONING_OFF),
+    )
+    for name, flags in flags_by_name:
         out = args.evidence / name
         with server(
             args.server, args.checkpoint, out, 1, launch=LaunchOptions(flags=COMMON + flags)
         ) as port:
             check_independent(port, out, flags, sequences)
+            if not flags:
+                check_default(port, out, sequences)
     with server(
         args.server, args.checkpoint, args.evidence / "tool-policy", 1, launch=launch
     ) as port:

@@ -64,7 +64,7 @@ The rotating-weight MLP graphs used three nodes per call instead of four. Their 
 
 ### Sixteen-row TP2 draft repair
 
-The current ranked draft repairs each rank’s KV after target commit. With no output callback, TP2 commit can collect up to sixteen lanes before repair for a qualifying wide target group. Each rank binds its own KV pages; narrow and shortened groups preserve the same per-request commit order. [Commit width](../../model-qwen-decoder/src/decoder_batch_step.cpp#L492)<!-- prefix: "int DecoderB" --> · [Ranked repair](../../model-qwen-decoder/src/decoder_tp.cpp#L293)<!-- prefix: "void Decoder" -->
+The current ranked draft repairs each rank’s KV after target commit. With no output callback, TP2 commit can collect up to sixteen lanes before repair for a qualifying wide target group. Each rank binds its own KV pages; narrow and shortened groups preserve the same per-request commit order. [Commit width](../../model-qwen-decoder/src/decoder_batch_step.cpp#L480)<!-- prefix: "int DecoderB" --> · [Ranked repair](../../model-qwen-decoder/src/decoder_tp.cpp#L293)<!-- prefix: "void Decoder" -->
 
 The earlier primary-only wide repair is archived with the [former request-memory contract](https://github.com/para1lel/sglang.cpp/blob/6cf81a27829354551397d463113be002ea025343/docs/serving/request-memory.md#peer-draft-repair).
 

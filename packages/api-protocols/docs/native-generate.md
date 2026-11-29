@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-See [HTTP queue admission](http-server.md#http-admission-and-shutdown), [request preparation](../src/text_request.cpp#L859)<!-- prefix: "std::vector<" --> and the [native completion worker](../src/native_generate.cpp#L336)<!-- prefix: "void complet" -->. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-generate.md#responsibilities-and-sources-of-truth)
+See [HTTP queue admission](http-server.md#http-admission-and-shutdown), [request preparation](../src/text_request.cpp#L859)<!-- prefix: "std::vector\u003c" --> and the [native completion worker](../src/native_generate.cpp#L336)<!-- prefix: "void complet" -->. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-generate.md#responsibilities-and-sources-of-truth)
 
 ## Runtime path
 
@@ -102,7 +102,7 @@ Supply one non-null prompt field. Each array uses one prompt form. Parameter arr
 | `json_schema` | Optional [JSON-encoded schema string](../../model-qwen/docs/output-constraints.md#native-json-schema). |
 | `ebnf` | Optional [finite-choice grammar string](../../model-qwen/docs/output-constraints.md#native-ebnf). |
 
-Null selects sampling defaults except for `max_new_tokens`. Explicit stop IDs are always validated. Put `stop` inside `sampling_params`; nested lists and non-string elements return HTTP 400. An empty stop selected by configured order retains the first generated ID and yields empty text. Zero budget still reports `length`. [Stop parser](../src/text_request.cpp#L88)<!-- prefix: "std::vector<" --> · [Batch options](../src/text_request.cpp#L859)<!-- prefix: "std::vector<" -->
+Null selects sampling defaults except for `max_new_tokens`. Explicit stop IDs are always validated. Put `stop` inside `sampling_params`; nested lists and non-string elements return HTTP 400. An empty stop selected by configured order retains the first generated ID and yields empty text. Zero budget still reports `length`. [Stop parser](../src/text_request.cpp#L88)<!-- prefix: "std::vector<" --> · [Batch options](../src/text_request.cpp#L859)<!-- prefix: "std::vector\u003c" -->
 
 Compatibility fields accept `return_routed_experts: false` or null and `lora_path: null`. Unknown fields, including `model`, `messages` and top-level sampling fields, return HTTP 400.
 

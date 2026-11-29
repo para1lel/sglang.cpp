@@ -212,7 +212,8 @@ void complete_responses(const Socket& connection, const BatchService& service, i
     try {
         const auto envelope =
             responses_detail::parse_responses_request(body, store, tokenizer.get().model_name());
-        auto request = parse_chat_request(envelope.chat, tokenizer, vision != nullptr);
+        auto request = parse_chat_request(envelope.chat, tokenizer, vision != nullptr,
+                                          ChatProtocol::translated);
         if (envelope.top_logprobs >= 0) {
             if (request.options.samples() || request.model_constraint) {
                 throw RequestError(400, "Output logprobs require unconstrained greedy generation",

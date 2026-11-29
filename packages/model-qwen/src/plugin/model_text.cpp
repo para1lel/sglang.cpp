@@ -82,12 +82,29 @@ int select_chat_tools([[maybe_unused]] const void* instance, SglangStringV1 text
 int render_chat(void* instance, SglangStringV1 text, int32_t input, const SglangModelToolsV1* tools,
                 SglangModelByteSinkV1 sink, void* output, SglangErrorV1* error) {
     try {
-        if (input != SGLANG_MODEL_CHAT_HTTP && input != SGLANG_MODEL_CHAT_TEMPLATE) {
+        if (input < SGLANG_MODEL_CHAT_TEMPLATE || input > SGLANG_MODEL_CHAT_OPENAI_RAW) {
             throw std::invalid_argument("Invalid model chat input");
         }
         const auto chat = chat_object(text);
         const auto& format = static_cast<State*>(instance)->chat_template();
         const auto kind = static_cast<ChatInput>(input);
+        if (kind == ChatInput::openai || kind == ChatInput::openai_raw) {
+            std::vector<std::size_t> boundaries;
+            const auto selection =
+                tools == nullptr ? select_qwen_chat_tools(chat) : read_tools(*tools);
+            const auto rendered = format.render(chat, kind, selection, &boundaries);
+            std::string_view pending(rendered);
+            std::size_t offset = 0;
+            for (const std::size_t boundary : boundaries) {
+                const auto chunk = pending.substr(0, boundary - offset);
+                if (sink(output, bytes(chunk)) != 0) {
+                    return delivery(1, error);
+                }
+                pending.remove_prefix(chunk.size());
+                offset = boundary;
+            }
+            return delivery(sink(output, bytes(pending)), error);
+        }
         const auto rendered = tools == nullptr ? format.render(chat, kind)
                                                : format.render(chat, kind, read_tools(*tools));
         return delivery(sink(output, bytes(rendered)), error);
@@ -194,6 +211,9 @@ const SglangModelV1& model_api() noexcept {
                 const void* identity = static_cast<const State*>(instance)->runtime.identity;
                 return identity != nullptr ? identity : instance;
             },
+        .text_chat_reasoning = [](const void* instance) -> int32_t {
+            return static_cast<const State*>(instance)->config.text_chat_reasoning;
+        },
     };
     return api;
 }

@@ -635,10 +635,29 @@ ChatTokenization read_chat_tokenization(const json::OrderedObject& body, const j
     return chat;
 }
 
+bool has_non_text_content(const std::vector<json::OrderedObject>& turns) {
+    return std::ranges::any_of(turns, [](const auto& turn) {
+        const auto* parts = json::get(turn, "content")->array();
+        return parts != nullptr && std::ranges::any_of(*parts, [](const auto& part) {
+                   return json::get_ordered(part, "type")->string() != "text";
+               });
+    });
+}
+
+void apply_text_chat_flags(json::OrderedObject& options, const json::OrderedObject& body) {
+    for (auto& [key, value] : options) {
+        if (key == "enable_thinking" || key == "preserve_thinking") {
+            const auto* override = json::get(body, key);
+            if (override != nullptr && override->boolean().has_value())
+                value = *override;
+        }
+    }
+}
+
 std::vector<TokenId> render_chat_tokens(const Tokenizer& tokenizer, const json::OrderedObject& body,
                                         ChatTokenization& chat, const json::OrderedObject& kwargs,
                                         const std::optional<json::Value>& effort,
-                                        const ChatTools& tools) {
+                                        const ChatTools& tools, bool native = false) {
     constexpr auto empty_conversation =
         "Cannot apply chat template to an empty conversation. Provide at least one message.";
     if (chat.turns.empty())
@@ -669,6 +688,15 @@ std::vector<TokenId> render_chat_tokens(const Tokenizer& tokenizer, const json::
     const bool generation = chat.generation.value_or(true);
     auto options = template_options(kwargs, object_option(body, "thinking"), effort, generation);
     const auto continuation = nested_continuation(chat.turns.back(), kwargs, generation);
+    const ChatTemplate renderer(tokenizer);
+    const auto* logprobs = json::get(body, "logprobs");
+    const auto input =
+        native && generation && !chat.continuation && !continuation && tools.tools.empty() &&
+                !has_non_text_content(chat.turns)
+            ? renderer.text_chat_input(body, logprobs != nullptr && logprobs->boolean() == true)
+            : ChatInput::http;
+    if (input != ChatInput::http)
+        apply_text_chat_flags(options, body);
     json::Array messages;
     for (auto& turn : chat.turns) {
         const auto role = json::get(turn, "role")->string();
@@ -678,10 +706,11 @@ std::vector<TokenId> render_chat_tokens(const Tokenizer& tokenizer, const json::
         messages.emplace_back(std::move(turn));
     }
     options.emplace_back("messages", std::move(messages));
-    auto prompt = ChatTemplate(tokenizer).render(options, ChatInput::http, tools);
+    std::vector<std::size_t> boundaries;
+    auto prompt = renderer.render(options, input, &tools, &boundaries);
     if (continuation)
         finish_continuation(prompt, *continuation);
-    auto ids = tokenizer.encode(prompt);
+    auto ids = tokenizer.encode(prompt, boundaries);
     if (!prefix.empty()) {
         const auto tail = tokenizer.encode(prefix);
         ids.insert(ids.end(), tail.begin(), tail.end());
@@ -715,7 +744,7 @@ std::vector<TokenId> tokenize_chat(const Tokenizer& tokenizer, const json::Order
     if (supplied(body, "input_ids") != nullptr) {
         throw std::invalid_argument("Chat tokenization does not support input_ids.");
     }
-    return render_chat_tokens(tokenizer, body, chat, kwargs, effort, tools);
+    return render_chat_tokens(tokenizer, body, chat, kwargs, effort, tools, true);
 }
 
 int anthropic_count(const TokenizationReply& reply, const Tokenizer& tokenizer,

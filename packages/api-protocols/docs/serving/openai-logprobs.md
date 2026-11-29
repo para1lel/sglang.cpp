@@ -4,7 +4,7 @@ Both `/v1/completions` and `/v1/chat/completions` can return the score of each c
 
 ## Request requirements
 
-Set `temperature: 0` for greedy decoding. `top_k: 1` also stays greedy at positive temperature. Eligible greedy requests use the [configured MTP depth](../../../model-qwen/docs/mtp.md#runtime-path), including decoded-media chat. Active sampling, output constraints, and active chat reasoning or tool output parsers return HTTP 400 before SSE. [Score options](../../src/text_request.cpp#L342)<!-- prefix: "int openai_l" --> · [Batch validation](../../../model-qwen-decoder/src/decoder_batch.cpp#L185)<!-- prefix: "if ((options" -->
+Set `temperature: 0` for greedy decoding. `top_k: 1` also stays greedy at positive temperature. Eligible greedy requests use the [configured MTP depth](../../../model-qwen/docs/mtp.md#runtime-path), including decoded-media chat. Active sampling, output constraints, and active chat reasoning or tool output parsers return HTTP 400 before SSE. [Score options](../../src/text_request.cpp#L342)<!-- prefix: "int openai_l" --> · [Batch validation](../../../model-qwen-decoder/src/decoder_batch.cpp#L186)<!-- prefix: "if ((options" -->
 
 Generated logprobs use the scores after [output penalties](../../../model-qwen/docs/output-penalties.md) and logit bias.
 
@@ -22,13 +22,13 @@ With `echo: true` and `logprobs` from `1` through `20`, prompt scores precede ge
 
 ## Chat completions
 
-Set `logprobs: true` and optionally an integer `top_logprobs` from `0` through `20`. Omit the top count or set it to null for zero alternatives. Omission or `false` for `logprobs` leaves scores absent even with a valid top count. An explicit `logprobs: null` returns HTTP 400.
+Set `logprobs: true` and optionally an integer `top_logprobs` from `0` through `20`. Omit the top count or set it to null for zero alternatives. Omission or `false` for `logprobs` leaves scores absent even with a valid top count. An explicit `logprobs: null` returns HTTP 400. Scored text chat defaults to raw output. Active reasoning separation or tool parsing returns HTTP 400 for generated scores.
 
 The choice's `logprobs.content` contains one object per committed token. Each object has `token`, `bytes`, `logprob`, and a `top_logprobs` array. The `token` string uses replacement characters for invalid UTF-8. The `bytes` array contains the original unsigned bytes. A zero-budget JSON choice has empty `content`. The SSE role choice carries `logprobs: null`. [Chat score writer](../../src/text_completion.cpp#L142)<!-- prefix: "void append_" -->
 
 ## Streaming and stops
 
-SSE delivers each score once. A scored event can have empty visible text while the writer holds incomplete UTF-8 or a possible stop prefix. In a scored stream, choices with no new scores, including terminal choices, carry `logprobs: null`. Usage events carry no choices. A committed token that matches a text stop or stop ID retains its score and contributes to usage. The visible text follows the ordinary stop trimming rules. [Delta projection](../../src/text_completion.cpp#L660)<!-- prefix: "bool TextRes" --> · [Score alignment](../../src/text_completion.cpp#L745)<!-- prefix: "bool consume" -->
+SSE delivers each score once. A scored event can have empty visible text while the writer holds incomplete UTF-8 or a possible stop prefix. In a scored stream, choices with no new scores, including terminal choices, carry `logprobs: null`. Usage events carry no choices. A committed token that matches a text stop or stop ID retains its score and contributes to usage. The visible text follows the ordinary stop trimming rules. [Delta projection](../../src/text_completion.cpp#L662)<!-- prefix: "bool TextRes" --> · [Score alignment](../../src/text_completion.cpp#L751)<!-- prefix: "bool consume" -->
 
 ## Verification
 

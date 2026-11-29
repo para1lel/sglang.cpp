@@ -35,7 +35,7 @@ PYTHONPATH="$PWD" python3 -B packages/sequence-cache/tests/prefix/lmcache_routes
     --tp "$TP"
 ```
 
-Require an empty `failures` object in `summary.json`. The fixture checks resident repeats, suffix forks, cache salt isolation, selective misses across cache families, failed GET recovery, and CPU-backed reuse after the writer exits. TP1 also checks image identity. TP2 checks that the chosen recurrent checkpoint is present on both ranks when their deeper endpoints differ. Keep `relay.json` and the metric scrapes as evidence of the CPU backups and reloads induced by ordinary pool pressure.
+Require an empty `failures` object in `summary.json`. The fixture checks resident repeats, suffix forks, cache salt isolation, selective misses across cache families, failed GET recovery, and CPU-backed reuse after the writer exits. TP1 also checks image identity. TP2 checks that the chosen recurrent checkpoint is present on both ranks when their deeper endpoints differ. The generated-page case checks attention reuse beyond the prefill checkpoint and matches an uninterrupted continuation. [Generated-page case](lmcache_split_routes.py#L144)<!-- prefix: "def generate" --> Keep `relay.json` and the metric scrapes as evidence of the CPU backups and reloads induced by ordinary pool pressure.
 
 The [pool verification procedure](../../docs/prefix-cache.md#verification) covers backup overlap with an active peer, cancellation, reset, and anchor retention. The [archived direct-STORE procedure](https://github.com/para1lel/sglang.cpp/blob/bdaec36dbb985edd57e54b3565315ba321290a23/docs/prefix-cache.md#verification) contains the held IPC, eager publication, aligned terminal STORE order, and wide eager checkpoint cases for that release.
 
@@ -48,13 +48,15 @@ GPU_UUID="$GPU_UUID" LMCACHE_SOCKET="$LMCACHE_SOCKET" \
     bash packages/sequence-cache/tests/prefix/run_lmcache_state.sh "${release_build:?set the Release build directory}" "$checkpoint" "$evidence"
 ```
 
-Require exit zero and `PASS` in `state.log`, `graph.log`, and `release.log`. The runner bounds each binary, including its STORE worker and receipt waits. `LMCACHE_TEST_TIMEOUT` defaults to `5m`. At the deadline GNU `timeout` sends SIGTERM, then SIGKILL if the process survives another five seconds. A timeout fails the run. [Device runner](run_lmcache_state.sh#L57)<!-- prefix: "CUDA_VISIBLE" -->
+Require exit zero and `PASS` in `state.log`, `graph.log`, and `release.log`. The runner bounds each binary, including its STORE worker and receipt waits. `LMCACHE_TEST_TIMEOUT` defaults to `5m`. At the deadline GNU `timeout` sends SIGTERM, then SIGKILL if the process survives another five seconds. A timeout fails the run. [Device runner](run_lmcache_state.sh#L58)<!-- prefix: "CUDA_VISIBLE" -->
 
-The state check compares payloads and scores, counts KV writes with imported GQA, and covers unequal GQA and GDN coverage, a hole in GQA, and K4 continuation. It checks nonterminal views across allocation growth and a failed store. Terminal views retain their source blocks after retirement without copying them. The fixture queues a nonterminal copy before cancelling and replacing its source request, and injects allocation, copy, and event failures. [Nonterminal view](lmcache_state.cpp#L521)<!-- prefix: "void check_d" --> · [Terminal view](lmcache_state.cpp#L546)<!-- prefix: "void check_t" --> · [Delayed copy](lmcache_state.cpp#L602)<!-- prefix: "void check_d" --> · [Copy failure](lmcache_state.cpp#L655)<!-- prefix: "void check_c" -->
+The state check compares payloads and scores and counts KV writes with imported GQA. It covers unequal GQA and GDN coverage, a hole in GQA, and K4 continuation. It checks prefill views across allocation growth and a failed STORE. Detached attention pages retain their source blocks after retirement without copying them. The fixture queues a prefill copy before cancelling and replacing its source request. It also injects allocation, copy, and event failures. [Prefill view](lmcache_state.cpp#L508)<!-- prefix: "void check_d" --> · [Detached pages](lmcache_state.cpp#L533)<!-- prefix: "void check_p" --> · [Delayed copy](lmcache_state.cpp#L590)<!-- prefix: "void check_d" --> · [Copy failure](lmcache_state.cpp#L643)<!-- prefix: "void check_c" -->
+
+The shared fixture checks GQA and draft data, receipt byte counts, and untouched padding across partial page boundaries. [Guarded ranges](prefix_fixture.cpp#L252)<!-- prefix: "void check_g" -->
 
 The state test checks that the STORE worker returns its GDN slice before acknowledging completion. A second case retains an alias until after acknowledgement and checks that the slice becomes available after the alias releases it.
 
-The graph check advances a K0 or K1 peer while a checkpoint transfer is held, then compares native state and continuation scores with the control. For direct K1 generation, it checks a restored hit and a cold restart after an exceptional GET. Both must match cache-off output IDs and produce a deferred terminal STORE receipt. A failed STORE must surface through its receipt and leave the successful-store count at zero.
+The graph check advances a K0 or K1 peer while a page transfer waits for acknowledgement. It compares native state and continuation scores with the control. Direct K1 generation checks a restored hit and a cold restart after an exceptional GET. Both must match cache-off output IDs and produce a deferred attention-only STORE receipt. An injected STORE failure surfaces through its receipt and leaves the successful-store count at zero.
 
 The release check holds a detached arena lease across an idle drain and a competing allocation. It injects event record and query errors and verifies that a block becomes available only after completion is confirmed.
 
@@ -62,7 +64,7 @@ The release probe also holds the pressure worker at IPC export, before transport
 
 ### TP2 release isolation
 
-Reserve two B200 GPUs and set `GPU_UUIDS` to their comma-separated UUIDs in rank order. Set `release_evidence` to a fresh directory path. This mode runs the release checks without an LMCache daemon. [Runner mode](run_lmcache_state.sh#L26)<!-- prefix: "if [[ $mode " -->
+Reserve two B200 GPUs and set `GPU_UUIDS` to their comma-separated UUIDs in rank order. Set `release_evidence` to a fresh directory path. This mode runs the release checks without an LMCache daemon. [Runner mode](run_lmcache_state.sh#L27)<!-- prefix: "if [[ $mode " -->
 
 ```bash
 GPU_UUID="$GPU_UUIDS" bash packages/sequence-cache/tests/prefix/run_lmcache_state.sh \

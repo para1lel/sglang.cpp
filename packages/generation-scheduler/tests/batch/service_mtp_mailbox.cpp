@@ -399,7 +399,7 @@ void check_completion_claim(Claim outcome) {
     const bool abort_first = outcome == Claim::aborted;
     const bool fail_after_claim = outcome == Claim::failed;
     Fixture observed;
-    observed.claim_terminal = true;
+    observed.arbitrate_completion = true;
     observed.fail_after_claim = fail_after_claim;
     auto service = observed.start({.prefix_entries = 1});
     BatchRequestId id("terminal-claim");
@@ -414,7 +414,6 @@ void check_completion_claim(Claim outcome) {
         require(!id.finished(), "Request ID became reusable before terminal publication");
         if (!abort_first)
             require(!id.abort(true), "Abort won after terminal claim");
-        require(observed.terminal_stores == 0, "Terminal store preceded the claim barrier");
         observed.release(observed.after_claim);
     }
     if (fail_after_claim) {
@@ -427,8 +426,6 @@ void check_completion_claim(Claim outcome) {
                 "Losing terminal output was published");
     }
     require(id.finished() && id.aborted() == abort_first, "Request ID did not settle");
-    require(observed.terminal_stores == static_cast<int>(!abort_first && !fail_after_claim),
-            "Only the successful claimed completion may store the terminal endpoint");
 }
 
 std::future<DecoderResult> start_prefill_request(Fixture& observed, BatchService& service, int slot,
@@ -674,8 +671,8 @@ Fixture::Fixture(int lanes) : max_lanes(lanes) {
         return true;
     };
     script.finish = [this](int, const Lane& lane, DecoderBatchStep& step, DecoderBatchStepStats*) {
-        if (step.finish_reason && claim_terminal) {
-            publish_checkpoint(lane.options.claim_completion, step);
+        if (step.finish_reason && arbitrate_completion) {
+            claim_completion(lane.options.claim_completion, step);
         }
     };
     script.cancel = [this](int) {
@@ -713,7 +710,7 @@ TokenSequence Fixture::admit(int slot, const std::vector<int>& prompt, const Lan
     return {prompt.front()};
 }
 
-void Fixture::publish_checkpoint(const std::function<bool()>& claim, DecoderBatchStep& step) {
+void Fixture::claim_completion(const std::function<bool()>& claim, DecoderBatchStep& step) {
     std::unique_lock lock(mutex);
     hold(lock, before_claim);
     lock.unlock();
@@ -724,8 +721,6 @@ void Fixture::publish_checkpoint(const std::function<bool()>& claim, DecoderBatc
         step.finish_reason = Finish::cancelled;
     } else if (fail_after_claim) {
         throw std::runtime_error("fixture step failure");
-    } else {
-        ++terminal_stores;
     }
 }
 }

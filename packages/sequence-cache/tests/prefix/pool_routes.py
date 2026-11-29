@@ -36,7 +36,7 @@ WAITING = cache_metrics.WAITING
 parse_metrics = cache_metrics.parse_metrics
 serving_cache = import_module("serving_cache")
 helpers = import_module("lmcache_route_helpers")
-generated_terminal = import_module("lmcache_split_routes").generated_terminal
+generated_pages = import_module("lmcache_split_routes").generated_pages
 http = import_module("media.http_routes")
 
 PREFIX = serving_cache.PREFIX
@@ -522,8 +522,8 @@ def exercise(
                     else:
                         receipt["pressure"] = pressure(witness, mark, args.tp)
                         receipt["cancel_reset"] = cancel_and_reset(witness, mark)
-                        mark("terminal-reuse")
-                        receipt["terminal"] = generated_terminal(witness, rows(257), args.tp)
+                        mark("generated-page-reuse")
+                        receipt["generated_pages"] = generated_pages(witness, rows(257), args.tp)
                     receipt["drained"] = settle(witness, "drained")
                 finally:
                     mark("shutdown")

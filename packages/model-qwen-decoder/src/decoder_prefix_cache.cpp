@@ -123,9 +123,8 @@ PrefixDeviceTransfer restore_prefix_view(Request& request, const PrefixCacheRead
 PrefixDeviceTransfer export_prefix_view(const Request& request, int gqa_begin, int draft_begin,
                                         int end, cudaStream_t source_ready,
                                         const MtpDraftRequest* draft, const Workspace* row,
-                                        bool terminal, const PrefixCacheLayout* layout,
+                                        bool attention_only, const PrefixCacheLayout* layout,
                                         const std::shared_ptr<PrefixPrefillSnapshot>& snapshot) {
-    (void)terminal;
     if (draft != nullptr && layout != nullptr && !layout->draft_lane) {
         throw std::logic_error("Export a draft decoder prefix from a non-draft lane");
     }
@@ -141,9 +140,9 @@ PrefixDeviceTransfer export_prefix_view(const Request& request, int gqa_begin, i
         payload.draft = view.mxfp8(draft->prefix_cache_view(end - 1, true), 1, draft_begin, end - 1,
                                    prefix_allocation_source(draft->prefix_cache_memory()));
     }
-    if (snapshot) {
+    if (snapshot && !attention_only) {
         payload.gdn = view.gdn(snapshot, end);
-    } else {
+    } else if (!attention_only) {
         const auto& state = request.states.front();
         const auto& final_row = row != nullptr ? *row : request.work;
         payload.gdn = view.gdn(

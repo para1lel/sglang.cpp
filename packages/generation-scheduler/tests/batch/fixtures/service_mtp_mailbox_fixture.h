@@ -57,8 +57,7 @@ struct Fixture {
     int primary_steps = 0;
     int fail_at = 0;
     int cancels = 0;
-    int terminal_stores = 0;
-    bool claim_terminal = false;
+    bool arbitrate_completion = false;
     bool fail_after_claim = false;
     bool permanent = false;
 
@@ -78,7 +77,7 @@ struct Fixture {
     const Decoder decoder{{}, 0, true};
     const int max_lanes;
     test::TokenSequence admit(int slot, const std::vector<int>& prompt, const test::Lanes& lanes);
-    void publish_checkpoint(const std::function<bool()>& claim, DecoderBatchStep& step);
+    void claim_completion(const std::function<bool()>& claim, DecoderBatchStep& step);
 };
 
 }

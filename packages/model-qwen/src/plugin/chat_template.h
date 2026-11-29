@@ -4,7 +4,7 @@
 
 namespace sglang::model_qwen {
 
-enum class ChatInput { checkpoint_template, http };
+enum class ChatInput { checkpoint_template, http, openai, openai_raw };
 
 enum class ChatToolChoice { none, automatic, required, named };
 
@@ -31,7 +31,8 @@ class ChatTemplate {
     ChatTemplate& operator=(ChatTemplate&&) noexcept;
     virtual std::string render(const json::OrderedObject& chat, ChatInput input) const = 0;
     virtual std::string render(const json::OrderedObject& chat, ChatInput input,
-                               const ChatTools& selection) const = 0;
+                               const ChatTools& selection,
+                               std::vector<std::size_t>* boundaries = nullptr) const = 0;
 
   protected:
     ChatTemplate();

@@ -34,7 +34,7 @@ from lmcache_split_routes import (
     check_cpu_restore,
     complementary_ranks,
     failed_get,
-    generated_terminal,
+    generated_pages,
     repeat_resident,
     separate_families,
     worker_restart,
@@ -188,7 +188,7 @@ def exercise(
         cases = [
             ("natural_prefix", natural_prefix, (source, unrelated, args.tp)),
             ("cache_salt", public_salt, (source, unrelated, args.tp)),
-            ("generated_terminal", generated_terminal, (source, args.tp)),
+            ("generated_pages", generated_pages, (source, args.tp)),
             ("separate_families", separate_families, (source, unrelated, args.tp)),
             ("injected_get_error", failed_get, (source, unrelated, args.tp)),
         ]

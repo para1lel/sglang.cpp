@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <iterator>
 #include <utility>
 
@@ -143,7 +144,8 @@ void append_parser(std::string& body, bool enabled, std::string_view parser) {
     }
 }
 
-std::string model_info_json(const SglangModelProfileV1& profile) {
+std::string model_info_json(const Tokenizer& tokenizer) {
+    const auto& profile = tokenizer.profile();
     std::string body = R"({"model_path":)";
     const auto checkpoint = view(profile.checkpoint);
     sglang::json::append_quoted(body, checkpoint);
@@ -157,7 +159,8 @@ std::string model_info_json(const SglangModelProfileV1& profile) {
     body += R"(,"load_format":)";
     sglang::json::append_quoted(body, view(profile.load_format));
     body += R"(,"reasoning_parser":)";
-    append_parser(body, profile.reasoning_enabled != 0, view(profile.reasoning_parser));
+    append_parser(body, tokenizer.text_chat_reasoning().value_or(profile.reasoning_enabled != 0),
+                  view(profile.reasoning_parser));
     body += R"(,"tool_call_parser":)";
     append_parser(body, profile.tool_calls_enabled != 0, view(profile.tool_call_parser));
     body += R"(,"disaggregation_mode":"null","has_image_understanding":)";
@@ -213,7 +216,8 @@ std::string draft_seed_fc_json(int mtp_steps, const SglangModelBackendV1& backen
 
 std::string server_info_json(const Arguments& arguments, double startup_seconds,
                              const BatchService& service, const ModelRuntime& model,
-                             const SglangModelProfileV1& profile) {
+                             const Tokenizer& tokenizer) {
+    const auto& profile = tokenizer.profile();
     const auto state = service.runtime_state();
     const auto& config = service.config();
     const auto backend = model.backend();
@@ -271,7 +275,8 @@ std::string server_info_json(const Arguments& arguments, double startup_seconds,
     body += R"(,"sampling_defaults":)";
     body += (profile.use_model_sampling_defaults != 0) ? "\"model\"" : "\"openai\"";
     body += R"(,"reasoning_parser":)";
-    append_parser(body, profile.reasoning_enabled != 0, view(profile.reasoning_parser));
+    append_parser(body, tokenizer.text_chat_reasoning().value_or(profile.reasoning_enabled != 0),
+                  view(profile.reasoning_parser));
     body += R"(,"tool_call_parser":)";
     append_parser(body, profile.tool_calls_enabled != 0, view(profile.tool_call_parser));
     body += R"(,"eager":)";
@@ -297,7 +302,7 @@ constexpr char protocol_usage[] =
     "                       [--gpu-memory-utilization FRACTION]\n"
     "                       [--prefix-gqa-pages N] [--prefix-gdn-slots N]\n"
     "                       [--lmcache-socket PATH] [--prefix-cache-entries 0]\n"
-    "                       [--reasoning-parser qwen3]\n"
+    "                       [--reasoning-parser qwen3|none]\n"
     "                       [--tool-call-parser qwen3_coder]\n"
     "                       [--enable-response-store]\n"
     "Active requests: 8 by default, range 1-32.\n"
@@ -343,9 +348,11 @@ struct Providers {
 const void* paired_model_instance(const Providers& providers) {
     const auto* model = static_cast<const SglangModelV1*>(providers.model.api);
     const auto* batch = static_cast<const SglangModelBatchV1*>(providers.model_batch.api);
-    if (model == nullptr || model->struct_size < sizeof(*model) ||
-        model->instance_identity == nullptr || batch == nullptr ||
-        batch->struct_size < sizeof(*batch) || batch->instance_identity == nullptr) {
+    constexpr auto size =
+        offsetof(SglangModelV1, instance_identity) + sizeof(SglangModelV1::instance_identity);
+    if (model == nullptr || model->struct_size < size || model->instance_identity == nullptr ||
+        batch == nullptr || batch->struct_size < sizeof(*batch) ||
+        batch->instance_identity == nullptr) {
         throw std::invalid_argument("Missing model instance identity capability");
     }
     const auto* instance = model->instance_identity(providers.model.context);
@@ -364,8 +371,7 @@ class Server {
           tokenization(providers.tokenization, providers.model_instance), vision(tokenizer.get()),
           service(providers.scheduler, providers.model_instance), model(providers.model_batch),
           control(&control_table(providers.control)), control_context(providers.control.context),
-          health(health_json(service.config())),
-          model_info(model_info_json(tokenizer.get().profile())),
+          health(health_json(service.config())), model_info(model_info_json(tokenizer.get())),
           startup(startup_elapsed(model.backend().startup_monotonic_ns, started)),
           native_generate(service, tokenizer), discovery(native_generate, tokenizer.get()),
           response_store(arguments.enable_response_store), connections(make_connections()) {
@@ -393,7 +399,7 @@ class Server {
             },
             [this] {
                 return server_info_json(arguments, startup.count(), service, model,
-                                        tokenizer.get().profile());
+                                        tokenizer.get());
             },
             [this](const Socket& connection, int slot, std::string_view body) {
                 serve_score(connection, service, slot, tokenizer.get(), body);

@@ -2,6 +2,7 @@
 
 #include "sglang/decoder_internal.h"
 #include "sglang/decoder_prefix_cache.h"
+#include "sglang/runtime/backend/device_arena.h"
 #include "sglang/runtime/cache/lmcache_group.h"
 #include "sglang/tokenizer/digest.h"
 
@@ -144,17 +145,17 @@ class GuardedMxfp8 {
             seed ^= seed << 5;
             value = seed >> 24;
         }
-        device = memory.allocate<std::uint8_t>(span);
+        device = memory.allocate_cache<std::uint8_t>(span);
     }
 
-    PrefixDeviceMxfp8 view(int family, int begin, int end) const {
+    PrefixDeviceMxfp8 view(int family, int begin, int end, std::size_t base_offset) const {
         PrefixDeviceMxfp8 result;
         result.begin = begin;
         result.end = end;
         result.layers = layers(family * 4);
         result.page_count = pages_;
         for (int plane = 0; plane < 4; ++plane) {
-            result.planes[plane] = {0, offsets_[(family * 4) + plane]};
+            result.planes[plane] = {0, base_offset + offsets_[(family * 4) + plane]};
         }
         return result;
     }
@@ -259,6 +260,7 @@ void check_guarded_ranges(const sglang::decoder::LmCacheClient& cache,
     GuardedMxfp8 destination(memory, {5, 0x117ca31bU});
     cudaDeviceProp properties{};
     check(cudaGetDeviceProperties(&properties, 0), "Read test CUDA device UUID");
+    const auto arena = DeviceArena::current(0);
     cudaEvent_t done = nullptr;
     check(cudaEventCreateWithFlags(&done, cudaEventInterprocess | cudaEventDisableTiming),
           "Create guarded range ready event");
@@ -268,17 +270,18 @@ void check_guarded_ranges(const sglang::decoder::LmCacheClient& cache,
     const auto transfer = [&](const GuardedMxfp8& buffer, int begin, int end) {
         cudaIpcEventHandle_t ready;
         cudaIpcMemHandle_t address;
+        const auto exported = arena->export_address(buffer.device, buffer.bytes.size());
         check(cudaIpcGetEventHandle(&ready, done), "Export guarded range ready event");
-        check(cudaIpcGetMemHandle(&address, buffer.device), "Export guarded range allocation");
+        check(cudaIpcGetMemHandle(&address, exported.base), "Export guarded range allocation");
         PrefixDeviceTransfer result;
         auto& command = result.transfer;
         std::memcpy(command.device.data(), properties.uuid.bytes, command.device.size());
         std::memcpy(command.ready_event.data(), &ready, command.ready_event.size());
         auto& allocation = command.allocations.emplace_back();
         std::memcpy(allocation.handle.data(), &address, allocation.handle.size());
-        allocation.bytes = buffer.bytes.size();
-        result.layout.gqa = buffer.view(0, begin, end);
-        result.layout.draft = buffer.view(1, begin, end);
+        allocation.bytes = exported.bytes;
+        result.layout.gqa = buffer.view(0, begin, end, exported.offset);
+        result.layout.draft = buffer.view(1, begin, end, exported.offset);
         return result;
     };
 

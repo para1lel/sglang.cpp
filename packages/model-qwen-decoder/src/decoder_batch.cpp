@@ -17,7 +17,7 @@ DecoderBatch::DecoderBatch(const Decoder& decoder) : DecoderBatch(decoder, {}) {
 DecoderBatch::DecoderBatch(const Decoder& decoder, DecoderBatchOptions options)
     : state_(std::make_unique<State>(*decoder.model_, options, decoder.tp_.get())) {
 }
-void DecoderBatch::State::retire(std::optional<Lane>& lane) const {
+void DecoderBatch::State::retire(std::optional<Lane>& lane, bool publish_generated_pages) const {
     if (!lane)
         return;
     lane->prefix.reset();
@@ -27,6 +27,8 @@ void DecoderBatch::State::retire(std::optional<Lane>& lane) const {
     }
     if (tp_driver)
         tp_driver->drain_peer(*lane);
+    if (publish_generated_pages)
+        publish_resident_decode_pages(*lane);
     if (lane->request)
         lane->request->memory.recycle_after_completion();
     if (lane->draft && (lane->resident_bytes[0] != 0 || lane->checkpoints())) {
@@ -162,7 +164,6 @@ void DecoderBatch::State::initialize_prefix(Lane& lane, ResidentPrefixRead& reus
 
 void DecoderBatch::State::finish_restore(Lane& lane, int restored) {
     lane.progress.advance(restored);
-    lane.checkpoint = restored;
     lane.restored_prompt = lane.remaining_prompt() == 0;
     const int gqa = lane.request->cached_gqa_tokens;
     const int draft = lane.draft ? lane.draft->valid_prefix() : 0;

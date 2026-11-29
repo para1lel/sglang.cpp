@@ -6,6 +6,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <span>
 
 namespace sglang::server {
 
@@ -22,7 +23,7 @@ std::string_view trim_chat_text(std::string_view text);
 std::string chat_template_json(const json::Value& value, bool compact = false);
 std::string model_json(const json::Value& value);
 
-enum class ChatInput { checkpoint_template, http };
+enum class ChatInput { checkpoint_template, http, openai, openai_raw };
 enum class ChatToolChoice { none, automatic, required, named };
 
 struct ChatTools {
@@ -74,12 +75,17 @@ class Tokenizer {
     void* context() const noexcept;
     std::string_view model_name() const noexcept;
     std::size_t context_limit() const noexcept;
+    std::optional<bool> text_chat_reasoning() const noexcept;
     TokenId vocab_size() const noexcept;
     TokenId base_vocab_size() const noexcept;
 
     std::vector<TokenId> encode(std::string_view input,
                                 std::size_t limit = std::numeric_limits<std::size_t>::max(),
                                 bool split_special = false) const;
+    std::vector<TokenId> encode(std::string_view input,
+                                std::span<const std::size_t> boundaries) const;
+    void append_encoded(std::vector<int>& output, std::string_view input, std::size_t limit,
+                        std::span<const std::size_t> boundaries) const;
     std::string_view piece(TokenId id, bool skip_special = false) const;
     void matching_pieces(std::string_view value, std::vector<TokenId>& output) const;
     std::string generation_config() const;
@@ -97,9 +103,11 @@ class ChatTemplate {
   public:
     explicit ChatTemplate(const Tokenizer& model);
     std::string render(const json::OrderedObject& chat, ChatInput input,
-                       const ChatTools* tools = nullptr) const;
+                       const ChatTools* tools = nullptr,
+                       std::vector<std::size_t>* boundaries = nullptr) const;
     std::string render(const json::OrderedObject& chat, ChatInput input,
                        const ChatTools& tools) const;
+    ChatInput text_chat_input(const json::OrderedObject& chat, bool logprobs) const;
     json::OrderedObject normalize(const json::OrderedObject& chat) const;
     bool is_option(std::string_view key) const;
     ChatTools select_tools(const json::OrderedObject& chat) const;

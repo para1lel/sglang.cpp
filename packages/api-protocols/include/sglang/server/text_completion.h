@@ -23,6 +23,7 @@ struct TextRequest {
     bool chat = false;
     bool anthropic = false;
     const ResponsesRequest* responses = nullptr;
+    bool replayable_reasoning = false;
     std::vector<std::string> stop_text;
     std::optional<MediaPrompt> media;
     ChatOutputOptions chat_output;
@@ -41,10 +42,13 @@ struct CompletionUsage {
     std::size_t cached;
 };
 
+enum class ChatProtocol { completions, translated };
+
 TextCompletionRequest parse_text_request(const json::Object& body,
                                          const CompletionTokenizer& tokenizer);
 TextRequest parse_chat_request(const json::OrderedObject& chat,
-                               const CompletionTokenizer& tokenizer, bool media_enabled = false);
+                               const CompletionTokenizer& tokenizer, bool media_enabled = false,
+                               ChatProtocol protocol = ChatProtocol::completions);
 TextRequest parse_chat_request(std::string_view body, const CompletionTokenizer& tokenizer,
                                bool media_enabled = false);
 void set_cache_salt(const json::Object& object, DecoderOptions& options);

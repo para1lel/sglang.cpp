@@ -270,7 +270,8 @@ def legacy(
 
 
 def baseline(port: int, case: ChatCase, budget: int) -> Completion:
-    _, ids, text, finish = chat_json(port, chat_body(case, budget), case["ids"])
+    body = chat_body(case, budget) | {"separate_reasoning": False}
+    _, ids, text, finish = chat_json(port, body, case["ids"])
     raw = json_response(port, RAW, raw_body(case, budget))
     choice = one_choice(raw)
     assert choice["prompt_token_ids"] == case["ids"]

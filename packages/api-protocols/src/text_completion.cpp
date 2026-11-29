@@ -435,6 +435,7 @@ class TextResponse {
     std::shared_ptr<const TextStops> stop_patterns_;
     std::optional<TextStopBuffer> stop_buffer_;
     bool text_stopped_ = false;
+    bool sent_reasoning_ = false;
     bool sent_event_ = false;
 };
 
@@ -452,7 +453,7 @@ void TextResponse::append_message(std::string& output, std::string_view text) co
     } else {
         json::append_quoted(output, text);
     }
-    if (!reasoning_.empty()) {
+    if (!reasoning_.empty() || request_.replayable_reasoning) {
         output += R"(,"reasoning_content":)";
         json::append_quoted(output, reasoning_);
     }
@@ -608,6 +609,7 @@ bool TextResponse::accept(const ChatOutputEvent& delta, const int* id) {
         call_id = "call_" + std::to_string(next_call_id.fetch_add(1, std::memory_order_relaxed));
     }
     if (request_.stream) {
+        sent_reasoning_ |= delta.kind == ChatOutputKind::reasoning;
         return write_choice(choice({}, id, (id != nullptr) ? 1 : 0, nullptr, &delta, call_id)) &&
                (call_id.empty() || write_choice(choice({}, nullptr, 0, nullptr, &delta)));
     }
@@ -684,6 +686,10 @@ const char* TextResponse::finish_output(const DecoderResult& result) {
         }
         if (stopped && (parser_->calls() != 0U)) {
             reason = "tool_calls";
+        }
+        if (request_.stream && request_.replayable_reasoning && !sent_reasoning_ &&
+            !accept({ChatOutputKind::reasoning, {}, 0, {}}, nullptr)) {
+            return nullptr;
         }
     }
     return reason;

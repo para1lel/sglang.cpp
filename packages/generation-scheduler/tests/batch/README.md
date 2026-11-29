@@ -226,14 +226,14 @@ drain. It requires zero CPU stores, backup starts, I/O errors, and declined anch
 Batch traces show K4 verification, the one-row decode at a crossed boundary, and
 terminal retirement.
 
-- The session retains the prefill checkpoint at 128 and the terminal checkpoint at 255.
-  Two session branches restore 255 target rows and 254 draft rows and match cold
-  output IDs. Replaying the original prompt hits the 128-token entry and leaves the entry count unchanged.
-- For each prompt length `b`, the sparse cases probe the exact prefill endpoint `b`,
-  each positive `b−2^k` for `k≥10`, and the final committed cursor after generation.
-- Abort and disconnect preserve published prefill checkpoints. The interrupted
-  turns remain ineligible as session parents and publish no terminal checkpoint.
-- Reversing two stop strings selects different endpoints in one K4 packet. Each continuation restores the selected endpoint and matches cold output IDs.
+- The parent retains one GDN checkpoint at its 128-token prompt end.
+  Both session branches restore that checkpoint and match cold output IDs.
+  Replaying the original prompt hits the same entry and keeps the entry count stable.
+- For each prompt length `b`, the sparse cases probe `b` and every positive `b−2^k` for `k≥10`.
+  The checkpoint count depends on the prompt length.
+- Abort and disconnect preserve published prefill checkpoints. Interrupted turns remain ineligible as session parents.
+- Reversing two stop strings changes the committed output within one K4 packet.
+  Both continuations restore the prompt endpoint and match cold output IDs.
 
 The evidence directory contains the server arguments, requests, responses, raw SSE, scheduler traces, and cache metrics.
 

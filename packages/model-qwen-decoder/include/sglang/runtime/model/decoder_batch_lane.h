@@ -13,7 +13,6 @@ struct Lane {
     std::vector<int> prompt;
     DecoderOptions options;
     int prompt_size = static_cast<int>(prompt.size());
-    int checkpoint = 0;
     std::array<int, text_gdn_max_prefill_checkpoints> prefill_endpoints{};
     int prefill_endpoint_count = -1;
     std::array<int, prefix_prefill_retention_limit> prefill_captures{};
@@ -36,14 +35,13 @@ struct Lane {
     std::optional<SamplingParameters> sampling = std::nullopt;
     std::optional<MtpConstraintRound> constraint_round = std::nullopt;
     bool checkpoints() const;
-    const Workspace* peer_checkpoint_row = nullptr;
     bool restored_prompt = false;
     std::shared_ptr<const MultimodalInput> media = nullptr;
     DecoderPromptLogprobs prompt_logprobs;
     MediaPrefill media_prefill{};
     std::array<std::size_t, 2> resident_bytes{};
     std::unique_ptr<PendingBatchPrefix> prefix = nullptr;
-    std::optional<DeferredPrefixStore> prefix_store = std::nullopt;
+    std::optional<std::shared_ptr<void>> prefix_store = std::nullopt;
 
     int remaining_prompt() const;
     int remaining_output() const;
@@ -56,8 +54,7 @@ struct Lane {
     void record_decode_input(cudaStream_t stream);
 
     void finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t stream,
-                      SerialOutput* output, const MtpRound::Cancel& cancel, MtpDraftInput* repair,
-                      const Workspace** committed_row);
+                      SerialOutput* output, const MtpRound::Cancel& cancel, MtpDraftInput* repair);
 };
 
 }

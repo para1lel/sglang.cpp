@@ -5,6 +5,7 @@
 #include "sglang/sequence_cache_api.h"
 #include "sglang/service_control.h"
 
+#include <cstddef>
 #include <string_view>
 
 namespace sglang::server {
@@ -155,9 +156,10 @@ constexpr SglangGenerationSchedulerV1 api{
     quiesce,
 };
 
-template <typename Api> const Api& table(SglangCapabilityV1 binding) {
+template <typename Api>
+const Api& table(SglangCapabilityV1 binding, std::size_t required_size = sizeof(Api)) {
     const auto* api = static_cast<const Api*>(binding.api);
-    if (!api || api->struct_size < sizeof(Api))
+    if (!api || api->struct_size < required_size)
         throw std::invalid_argument("Invalid generation scheduler dependency function table");
     return *api;
 }
@@ -171,7 +173,9 @@ SglangCapabilityV1 resolve(const SglangHostV1& host, const char* name) {
 }
 
 const void* validate_model(SglangCapabilityV1 model, SglangCapabilityV1 batch) {
-    const auto& model_api = table<SglangModelV1>(model);
+    constexpr auto size =
+        offsetof(SglangModelV1, instance_identity) + sizeof(SglangModelV1::instance_identity);
+    const auto& model_api = table<SglangModelV1>(model, size);
     const auto& api = table<SglangModelBatchV1>(batch);
     if (model_api.instance_identity == nullptr || api.instance_identity == nullptr)
         throw std::invalid_argument("Incomplete model instance identity");

@@ -141,7 +141,7 @@ class MtpDraftRequest {
     friend PrefixDeviceTransfer
     export_prefix_view(const Request& request, int gqa_begin, int draft_begin, int end,
                        cudaStream_t source_ready, const MtpDraftRequest* draft,
-                       const Workspace* row, bool terminal, const PrefixCacheLayout* layout,
+                       const Workspace* row, bool attention_only, const PrefixCacheLayout* layout,
                        const std::shared_ptr<PrefixPrefillSnapshot>& snapshot);
     friend int commit_restored_prefix(Request& request, const PrefixDeviceTransfer& view,
                                       MtpDraftRequest* draft, cudaStream_t stream);

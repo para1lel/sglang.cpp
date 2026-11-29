@@ -119,16 +119,16 @@ Capture capture(DecoderBatch& batch, const LmCacheClient& cache, const std::vect
     try {
         const auto [last, last_token] = step(batch, {0, depth}, true, true);
         require(!last.prefix_pending && last.finish_reason && (last.extra_token_count == 0),
-                "Terminal single-input graph checkpoint blocked completion");
+                "Generated page store blocked graph completion");
         if (held) {
-            require(gate->await(), "Daemon checkpoint store did not reach the hold");
+            require(gate->await(), "Generated page store did not reach the hold");
             require(batch.prefix_cache_stats().stores == acknowledged,
                     "Pending transfer was counted as an acknowledged store");
             DecoderOptions successor;
             successor.max_new_tokens = 1;
             successor.ignore_eos = true;
             require(batch.admit(0, prompt, successor) == 0,
-                    "Detached terminal store retained the producer slot");
+                    "Detached page store retained the producer slot");
             const auto reused = step(batch, {0, 0}, false, false);
             require(reused.result.finish_reason.has_value(), "Reused producer did not finish");
             const auto unrelated = step(batch, {1, depth}, true, true, true);
@@ -136,6 +136,7 @@ Capture capture(DecoderBatch& batch, const LmCacheClient& cache, const std::vect
             gate->release();
             std::cout << "K" << depth << " peer graph replay token " << unrelated.token << '\n';
         }
+        require(stores->receipts.size() == 1, "Completion did not submit one page store");
         stores->wait();
         require(batch.prefix_cache_stats().stores == acknowledged + 1,
                 "Direct decoder did not count the acknowledged store exactly once");
@@ -148,16 +149,22 @@ Capture capture(DecoderBatch& batch, const LmCacheClient& cache, const std::vect
     }
 }
 
-auto persisted_state(const LmCacheClient& cache, const std::vector<int>& prompt,
-                     const std::string& salt, cudaStream_t stream) {
-    const int end = static_cast<int>(prompt.size());
+auto persisted_state(const LmCacheClient& cache, const std::vector<int>& history,
+                     const std::string& salt, int prefill, cudaStream_t stream) {
+    const int end = static_cast<int>(history.size());
+    const PrefixCacheKeys keys(history, salt);
+    const auto read = LmCacheGroup(cache).lookup_prefix({&keys}, end, false);
+    require(read.usable_gqa == end && read.usable_gdn == prefill &&
+                read.matched_gdn_endpoints == std::vector{prefill},
+            "Graph completion changed GDN inventory or lost generated pages");
     Request request{0};
     request.initialize(end, stream, end);
     request.reset(stream);
-    const auto read = prefix_fixture::read_checkpoint(cache, prompt, salt, end);
-    const auto view = restore_prefix_view(request, *read, stream);
-    require(cache.retrieve(PrefixCacheKeys(prompt, salt), view) == LmCacheStatus::complete,
+    const auto view = restore_prefix_view(request, read, stream);
+    require(cache.retrieve(keys, view) == LmCacheStatus::complete,
             "Cannot retrieve stored native graph state");
+    require(commit_restored_prefix(request, view, nullptr, stream) == prefill,
+            "Graph state read did not restore the prefill checkpoint");
     return std::make_pair(prefix_fixture::target_digest(request, end),
                           prefix_fixture::recurrent_digest(request, request.work));
 }
@@ -183,13 +190,15 @@ std::vector<Score> generate(DecoderBatch& batch, const LmCacheClient& cache,
     const int endpoint = static_cast<int>(prompt.size());
     std::shared_ptr<prefix_fixture::Stores> stores;
     if (!salt.empty()) {
-        options.prefix_cache_read = prefix_fixture::read_checkpoint(cache, prompt, salt, endpoint);
+        const PrefixCacheKeys keys(prompt, salt);
+        options.prefix_cache_read = std::make_shared<PrefixCacheRead>(
+            LmCacheGroup(cache).lookup_prefix({&keys}, endpoint, false));
         stores = prefix_fixture::attach(options, cache, prompt, salt);
     }
     require(batch.admit(0, prompt, options) == 0, "Unexpected synchronous admission");
     if (!salt.empty()) {
-        require(prefix_fixture::wait(batch, 0).restored == endpoint,
-                "Warm endpoint did not restore");
+        require(prefix_fixture::wait(batch, 0).restored == endpoint - 1,
+                "Warm continuation did not restore the prefill endpoint");
     }
     std::vector<Score> output;
     for (int row = 0; row != count; ++row) {
@@ -250,7 +259,7 @@ void cancelled_boundary(Decoder const& model, const LmCacheClient& cache) {
             if (rows == static_cast<int>(prompt.size())) {
                 require(last.finish_reason == DecoderFinishReason::cancelled &&
                             !last.prefix_pending,
-                        "Lost terminal claim queued a deferred checkpoint");
+                        "Lost completion claim left a deferred store");
             }
         }
         require(claims == 1 && !batch.poll_prefix(0).pending,
@@ -316,13 +325,19 @@ void synchronous_mtp(const Decoder& model, const LmCacheClient& cache,
                 "Synchronous MTP restore or cold restart changed generation");
         const std::size_t expected_stores = fail_restore ? 2 : 1;
         require(reservations == 3 && stores->receipts.size() == expected_stores,
-                "Synchronous MTP lost the deferred terminal or cold restart checkpoint");
+                "Synchronous MTP lost generated pages or the cold prefill checkpoint");
         stores->wait();
         auto history = prompt;
         history.insert(history.end(), result.output_token_ids.begin(),
                        result.output_token_ids.end() - 1);
-        prefix_fixture::read_checkpoint(cache, history, output_salt,
-                                        static_cast<int>(history.size()), true);
+        const auto committed = static_cast<int>(history.size());
+        const PrefixCacheKeys stored_keys(history, output_salt);
+        const auto read = LmCacheGroup(cache).lookup_prefix({&stored_keys}, committed, true);
+        const auto expected_endpoints = fail_restore ? std::vector{end} : std::vector<int>{};
+        require(read.usable_gqa == committed && read.matched_draft == committed - 1 &&
+                    read.usable_gdn == (fail_restore ? end : 0) &&
+                    read.matched_gdn_endpoints == expected_endpoints,
+                "Synchronous completion lost generated pages or published decode GDN");
     }
     DecoderBatch batch(model, {.max_lanes = 1});
     DecoderOptions failed;
@@ -343,7 +358,7 @@ void synchronous_mtp(const Decoder& model, const LmCacheClient& cache,
     }
     require(propagated, "CUDA restore failure did not propagate");
     std::cout << "synchronous K1 hit and exceptional GET restart, exact cold IDs, "
-                 "deferred STORE acknowledged\n";
+                 "generated GQA and draft pages acknowledged\n";
 }
 
 void failed_store_receipt(Decoder const& model, const std::vector<int>& prompt) {
@@ -406,12 +421,14 @@ int main(int argc, char* const* argv) try {
         batch.cancel(1);
         require(baseline.history == overlap.history && baseline.output == overlap.output,
                 "Graph checkpoint token stream changed");
+        const auto prefill = static_cast<int>(prompt.size());
         const auto reference =
-            persisted_state(cache, baseline.history, unheld_salt, memory.stream());
-        const auto actual = persisted_state(cache, overlap.history, held_salt, memory.stream());
-        require(reference == actual, "Held graph export corrupted GQA/GDN or hidden/residual");
+            persisted_state(cache, baseline.history, unheld_salt, prefill, memory.stream());
+        const auto actual =
+            persisted_state(cache, overlap.history, held_salt, prefill, memory.stream());
+        require(reference == actual, "Held STORE corrupted generated GQA or prefill GDN");
         if (depth == 1)
-            synchronous_mtp(model, cache, baseline.history, unheld_salt);
+            synchronous_mtp(model, cache, prompt, unheld_salt);
 
         constexpr int count = 5;
         const auto cold = generate(batch, cache, prompt, count + 1, "", depth == 0);

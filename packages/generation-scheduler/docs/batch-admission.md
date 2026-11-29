@@ -18,11 +18,11 @@ Closing service admission stops new service receipts. Requests already in the pr
 
 Only a successfully admitted slot advances the order. Capacity retries are governed by the scheduler's resident admission rules, which give the oldest rejected request the next allocation attempt. [Resident admission](batch-graphs.md#resident-memory-admission)
 
-Startup requires the serving and batch model bindings to report the same non-null instance token. When an item carries a media or constraint handle, set `SglangSchedulerItemV1.model_instance` to the issuing model's token. Submission rejects a missing token for an opaque handle or a supplied token that differs from the bound instance before using the handles. [Startup validation](../src/scheduler_plugin.cpp#L173-L180)<!-- prefix: "const void* " --> · [Scheduler item ABI](../include/sglang/generation_scheduler_api.h#L55-L67)<!-- prefix: "struct Sglan" --> · [Submission validation](../src/scheduler_request.cpp#L289-L298)<!-- prefix: "void validat" --> · [Model instance contract](../../model-qwen/docs/serving.md#model-capability-identity)
+Startup requires the serving and batch model bindings to report the same non-null instance token. When an item carries a media or constraint handle, set `SglangSchedulerItemV1.model_instance` to the issuing model's token. Submission rejects a missing token for an opaque handle or a supplied token that differs from the bound instance before using the handles. [Startup validation](../src/scheduler_plugin.cpp#L175-L184)<!-- prefix: "const void* " --> · [Scheduler item ABI](../include/sglang/generation_scheduler_api.h#L55-L67)<!-- prefix: "struct Sglan" --> · [Submission validation](../src/scheduler_request.cpp#L289-L298)<!-- prefix: "void validat" --> · [Model instance contract](../../model-qwen/docs/serving.md#model-capability-identity)
 
 ## Verification
 
-The scheduler fixtures cover slot order with active peers, capacity retry and slot reuse. [Admission order assertion](../tests/batch/service_mtp_mailbox.cpp#L572)<!-- prefix: "require(obse" --> · [Scheduler verification](batch-graphs.md#verification)
+The scheduler fixtures cover slot order with active peers, capacity retry and slot reuse. [Admission order assertion](../tests/batch/service_mtp_mailbox.cpp#L566)<!-- prefix: "check_prefil" --> · [Scheduler verification](batch-graphs.md#verification)
 
 `xmake run generation-scheduler-check` verifies stable rotation and an absent slot. The public scheduler header also compiles as C11 with the core and scheduler include directories. [Admission order test](../tests/admission_order.cpp#L34)<!-- prefix: "int main() {" -->
 

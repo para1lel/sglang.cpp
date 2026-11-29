@@ -1,6 +1,7 @@
 #include "sglang/core/plugin_manifest.h"
 #include "sglang/model_api.h"
 
+#include <cstddef>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -45,7 +46,9 @@ void generate(const Launch& launch) {
         throw std::runtime_error("Deployment does not provide model generation");
     }
     const auto* api = static_cast<const SglangModelV1*>(model->api);
-    if (api == nullptr || api->struct_size < sizeof(*api) || api->run_generate == nullptr) {
+    constexpr auto size =
+        offsetof(SglangModelV1, run_generate) + sizeof(SglangModelV1::run_generate);
+    if (api == nullptr || api->struct_size < size || api->run_generate == nullptr) {
         throw std::runtime_error("Deployment does not provide model generation");
     }
     const SglangPluginArgsV1 args{

@@ -2,12 +2,31 @@
 #include "model_state.h"
 #include "sglang/sequence_cache_api.h"
 
+#include <array>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 
 namespace {
 
 int fail(SglangErrorV1* error, const char* message) {
     return sglang::model_qwen::status(error, SGLANG_MODEL_ERROR, message);
+}
+
+const void* fixture_model_api() noexcept {
+    if (std::getenv("SGLANG_TEST_LEGACY_MODEL_ABI") == nullptr) {
+        return &sglang::model_qwen::model_api();
+    }
+    constexpr auto size = offsetof(SglangModelV1, text_chat_reasoning);
+    alignas(SglangModelV1) static const auto legacy = [] {
+        std::array<std::byte, size> storage{};
+        auto api = sglang::model_qwen::model_api();
+        api.struct_size = size;
+        std::memcpy(storage.data(), &api, size);
+        return storage;
+    }();
+    return legacy.data();
 }
 
 sglang::model_qwen::Settings settings(const SglangPluginArgsV1& args) {
@@ -22,6 +41,7 @@ sglang::model_qwen::Settings settings(const SglangPluginArgsV1& args) {
             settings.use_model_sampling = value == "model";
         } else if (flag == "--reasoning-parser") {
             settings.reasoning = value == "qwen3";
+            settings.text_chat_reasoning = value != "none";
         } else if (flag == "--tool-call-parser") {
             settings.tool_calls = value == "qwen3_coder";
         } else {
@@ -66,7 +86,7 @@ int get_capability(void* instance, const char* name, SglangCapabilityV1* capabil
                    SglangErrorV1* error) {
     if (std::string_view(name) == SGLANG_MODEL_CAPABILITY) {
         const auto& fixture = *static_cast<const sglang::test::BatchContext*>(instance);
-        *capability = {&sglang::model_qwen::model_api(), fixture.model.get()};
+        *capability = {fixture_model_api(), fixture.model.get()};
     } else if (std::string_view(name) == SGLANG_MODEL_BATCH_CAPABILITY) {
         *capability = {&sglang::test::batch_api(), instance};
     } else {

@@ -146,13 +146,7 @@ CUDA_VISIBLE_DEVICES='' python3 -B packages/api-protocols/tests/text/check_chat_
     --server "$out/chat-cpu" --checkpoint "$checkpoint" --evidence "$out/cpu"
 ```
 
-The CPU HTTP check runs the server with deterministic checkpoint token IDs.
-It splits markers and UTF-8 scalars across tokens and checks how JSON and SSE
-carry the same output. It checks independent flags, tool selection, typed
-arguments, and replay after a connection reset. Recovery cases distinguish
-closed parameters containing literal wrappers from unclosed parameters
-followed by another call. They cover invalid sibling fields, JSON quotes,
-stray closing tags, the token limit, and explicit stops.
+The CPU HTTP check uses deterministic checkpoint token IDs. It checks default reasoning separation in JSON and SSE, including UTF-8 and markers split across tokens. It replays response messages and compares exact prompt IDs, including empty reasoning and reasoning that starts with whitespace. It checks stop handling, literal output with thinking disabled, reasoning buffering, and raw output opt-out. Tool checks cover selection, typed arguments, and replay after reset. Recovery distinguishes closed parameters containing wrappers from unclosed parameters followed by another call. Further cases cover invalid sibling fields, JSON quotes, stray closing tags, token limits, and explicit stops.
 
 The direct parser probe uses the same tokenizer and JSON libraries. Check whole input, single bytes, tokenizer pieces, every two-way split, seeded chunks, and cancellation.
 
@@ -170,10 +164,7 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved GPU UUID}" \
     --checkpoint "$checkpoint" --evidence "$out/gpu"
 ```
 
-The native check compares parser-off and parser-on generation at width one.
-It repeats the parsed responses with four concurrent requests and checks the
-server trace for overlapping decode lanes. The reasoning and tool examples
-also run without token diagnostics or an SSE usage frame.
+The native check compares the default reasoning parser with explicit Qwen3 reasoning, tool parsing, and per-request raw output. It repeats the parsed responses with four concurrent requests. Check the server trace for overlapping decode lanes. The reasoning and tool examples also run without token diagnostics or an SSE usage frame.
 
 ## Native generate on CPU
 

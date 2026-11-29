@@ -181,8 +181,7 @@ struct MtpRound {
     static void propose_depth(MtpRound* rounds, int count, const DraftDepthScratch& scratch,
                               cudaStream_t stream);
     int text_stop_after(const DecoderOptions& options, const RequestProgress& progress) const;
-    bool commit(const Emit& emit, cudaStream_t stream, const Cancel& cancel, MtpDraftInput* repair,
-                const Workspace** committed_row = nullptr);
+    bool commit(const Emit& emit, cudaStream_t stream, const Cancel& cancel, MtpDraftInput* repair);
 };
 
 class TargetVerification {

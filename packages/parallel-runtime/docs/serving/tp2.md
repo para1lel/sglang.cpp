@@ -1,6 +1,6 @@
 # TP2 serving
 
-`--tp` accepts 1 or 2 and defaults to 1. TP2 enables eligible [ordinary and verification replay](../../../generation-scheduler/docs/batch-graphs.md#runtime-path) by default. `--eager` disables both. Each graph remains subject to rank-local state, topology, and shape eligibility. [TP option](../../../api-protocols/src/protocol.cpp#L293)<!-- prefix: "constexpr ch" --> · [Graph options](../../../api-protocols/src/protocol.cpp#L78)<!-- prefix: "arguments.en" -->
+`--tp` accepts 1 or 2 and defaults to 1. TP2 enables eligible [ordinary and verification replay](../../../generation-scheduler/docs/batch-graphs.md#runtime-path) by default. `--eager` disables both. Each graph remains subject to rank-local state, topology, and shape eligibility. [TP option](../../../api-protocols/src/protocol.cpp#L298)<!-- prefix: "constexpr ch" --> · [Graph options](../../../api-protocols/src/protocol.cpp#L79)<!-- prefix: "arguments.en" -->
 
 TP2 uses one node-local LMCache daemon, socket and namespace across both ranks. Each rank still needs independent device and transfer receipts. [Ranked transport](../../../sequence-cache/docs/serving/lmcache.md#ranked-tp2-transport)
 
@@ -16,7 +16,7 @@ In a six-lane K4 fixture with roughly 68,000 cached tokens, a prototype that spl
 
 Each rank executes draft projections, KV append, attention and its vocabulary shard. Rank 0 selects from the rank-local winners with deterministic ties. Both ranks also seed and repair draft state. Eligible complete greedy groups can use packed M40/M80 target verification. If all selected speculative lanes are sampled and unconstrained, 5–16 lanes can share target forward through unequal proposal depths. That route preserves GQA and scoring packets, and falls back to one eager forward when the graph transport declines. Draft proposal, head scoring and repair follow their existing schedules. See [target-forward replay](../../../generation-scheduler/docs/batch-graphs.md#tp2-target-verification-graph). [Sampled target grouping](../../../model-qwen-decoder/src/text/decoder_batch_plan.cpp#L150)<!-- prefix: "WideMtpGroup" --> · [Proposal](../../../model-qwen-decoder/src/decoder_tp.cpp#L232)<!-- prefix: "bool Decoder" --> · [Ranked draft forward](../../../model-qwen-decoder/src/text/draft_projection.cpp#L404)<!-- prefix: "void MtpDraf" --> · [Winner merge](../../../model-qwen-decoder/src/text/draft_projection.cpp#L613)<!-- prefix: "int MtpDraft" --> · [Repair](../../../model-qwen-decoder/src/decoder_tp.cpp#L293)<!-- prefix: "void Decoder" --> · [Seeding](../../../model-qwen-decoder/src/decoder_tp.cpp#L330)<!-- prefix: "void Decoder" -->
 
-Each rank gathers embeddings and scatters reduced states to row-owned buffers with one launch per stage. [Gather](../../../model-qwen-decoder/src/decoder_verify.cpp#L861)<!-- prefix: "check(gather" --> · [Scatter](../../../model-qwen-decoder/src/runtime/execution/decoder_forward_tp.cpp#L203)<!-- prefix: "check(scatte" -->
+Each rank gathers embeddings and scatters reduced states to row-owned buffers with one launch per stage. [Gather](../../../model-qwen-decoder/src/decoder_verify.cpp#L855)<!-- prefix: "check(gather" --> · [Scatter](../../../model-qwen-decoder/src/runtime/execution/decoder_forward_tp.cpp#L203)<!-- prefix: "check(scatte" -->
 
 ## Prerequisites and command
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 from test_native_text import MODEL, legacy
 
@@ -437,7 +439,7 @@ class Routes(CpuTextContract):
         port: int,
         checkpoint: Path,
         *,
-        reasoning: str | None = None,
+        reasoning: str | None = "qwen3",
         tools: str | None = None,
     ) -> None:
         config = json.loads((checkpoint / "config.json").read_text())
@@ -475,10 +477,11 @@ class Routes(CpuTextContract):
     def test_model_info_parser_flags(self) -> None:
         cases = (
             (("--reasoning-parser", "qwen3"), "qwen3", None),
-            (("--tool-call-parser", "qwen3_coder"), None, "qwen3_coder"),
+            (("--reasoning-parser", "none"), None, None),
+            (("--tool-call-parser", "qwen3_coder"), "qwen3", "qwen3_coder"),
             (
-                ("--reasoning-parser", "qwen3", "--tool-call-parser", "qwen3_coder"),
-                "qwen3",
+                ("--reasoning-parser", "none", "--tool-call-parser", "qwen3_coder"),
+                None,
                 "qwen3_coder",
             ),
         )
@@ -491,6 +494,17 @@ class Routes(CpuTextContract):
                     with server(self.binary, checkpoint, log, *flags) as port:
                         self.check_model_info(port, checkpoint, reasoning=reasoning, tools=tools)
                     self.assertEqual(receipts(log), [])
+
+    def test_legacy_model_table(self) -> None:
+        with (
+            patch.dict(os.environ, SGLANG_TEST_LEGACY_MODEL_ABI="1"),
+            server(self.binary, self.checkpoint, self.output / "legacy-model-table.log") as port,
+        ):
+            self.check_model_info(port, self.checkpoint, reasoning=None)
+            status, result = send(port, CHAT, body(CHAT, max_tokens=0))
+            self.assertEqual(status, HTTPStatus.OK, result)
+            (choice,) = result["choices"]
+            self.assertEqual(choice["message"], {"role": "assistant", "content": ""})
 
     def test_model_info_http_routing(self) -> None:
         for path in MODEL_INFO:

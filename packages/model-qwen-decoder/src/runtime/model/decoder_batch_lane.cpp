@@ -67,8 +67,8 @@ void Lane::record_decode_input(cudaStream_t stream) {
 }
 
 void Lane::finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t stream,
-                        SerialOutput* output, const MtpRound::Cancel& cancel, MtpDraftInput* repair,
-                        const Workspace** committed_row) {
+                        SerialOutput* output, const MtpRound::Cancel& cancel,
+                        MtpDraftInput* repair) {
     result.mtp_drafted_tokens = round.drafted;
     result.mtp_verified_rows = round.rows();
     try {
@@ -96,7 +96,7 @@ void Lane::finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t 
                     result.finish_reason = DecoderFinishReason::stop;
                 return !result.finish_reason;
             },
-            stream, cancel, repair, committed_row);
+            stream, cancel, repair);
         if (!completed) {
             result.finish_reason = DecoderFinishReason::cancelled;
         }
@@ -113,7 +113,7 @@ void Lane::finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t 
         result.extra_token = result.extra_tokens.front();
     }
     progress.advance(round.consumed);
-    if (committed_row != nullptr) {
+    if (checkpoints()) {
         prompt.insert(prompt.end(), round.tokens.begin(), round.tokens.begin() + round.consumed);
     }
 }

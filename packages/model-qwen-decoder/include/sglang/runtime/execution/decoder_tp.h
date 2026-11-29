@@ -57,8 +57,7 @@ struct DecoderBatch::TpDriver {
                 cudaStream_t stream, decoder::ConstraintWorkspace& constraints,
                 std::byte* sampling_workspace, std::byte* logprob_workspace,
                 const decoder::TcVocabScratch* vocabulary, bool capture) const;
-    void commit_peer_round(decoder::Lane& lane, const decoder::MtpRound& round,
-                           const decoder::Workspace* const* saved) const;
+    void commit_peer_round(decoder::Lane& lane, const decoder::MtpRound& round) const;
 
   private:
     const Decoder::Model* model;

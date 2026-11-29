@@ -359,14 +359,11 @@ bool DecoderBatch::TpDriver::verify(decoder::MtpRound* rounds, decoder::MtpRound
         wide ? tp->packed[0] : nullptr, wide ? tp->packed[1] : nullptr, logprob_workspace, capture);
 }
 
-void DecoderBatch::TpDriver::commit_peer_round(decoder::Lane& lane, const decoder::MtpRound& round,
-                                               const decoder::Workspace* const* saved) const {
+void DecoderBatch::TpDriver::commit_peer_round(decoder::Lane& lane,
+                                               const decoder::MtpRound& round) const {
     if (!lane.peer_verification)
         return;
     const decoder::DeviceScope peer(tp->peer_device);
     lane.peer_verification->commit(round.consumed);
-    if (saved != nullptr && *saved != nullptr && *saved != &lane.request->work) {
-        lane.peer_checkpoint_row = lane.peer_verification->checkpoint_row(round.consumed - 1);
-    }
 }
 }

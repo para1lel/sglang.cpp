@@ -134,7 +134,7 @@ DecoderBatchPrefixUpdate DecoderBatch::poll_prefix(int slot) {
     try {
         const DeviceScope device(state_->model.device);
         if (lane->prefix_store) {
-            if (!state_->submit_checkpoint(*lane, *lane->prefix_store))
+            if (!state_->submit_decode_pages(*lane, *lane->prefix_store))
                 return {true, {}};
             state_->retire(lane);
             return {};
@@ -200,9 +200,8 @@ void DecoderBatch::State::complete_prefix_restore(Lane& lane, const PrefixDevice
     finish_restore(lane, restored);
 }
 
-void DecoderBatch::State::publish_checkpoint(Lane& lane, DecoderBatchStep& result,
-                                             const Workspace* row, bool& publishing) {
-    const int end = lane.progress.position;
+void DecoderBatch::State::publish_decode_pages(Lane& lane, DecoderBatchStep& result,
+                                               bool& publishing) {
     if (!lane.request || !result.finish_reason ||
         result.finish_reason == DecoderFinishReason::cancelled)
         return;
@@ -210,21 +209,20 @@ void DecoderBatch::State::publish_checkpoint(Lane& lane, DecoderBatchStep& resul
         result.finish_reason = DecoderFinishReason::cancelled;
         return;
     }
-    if (end <= lane.checkpoint)
+    if (lane.progress.position <= lane.prompt_size)
         return;
-    auto& checkpoint = lane.prefix_store.emplace(DeferredPrefixStore{row, nullptr});
+    auto& reservation = lane.prefix_store.emplace();
     publishing = true;
-    result.prefix_pending = !submit_checkpoint(lane, checkpoint);
+    result.prefix_pending = !submit_decode_pages(lane, reservation);
     publishing = false;
 }
 
-bool DecoderBatch::State::submit_checkpoint(Lane& lane, DeferredPrefixStore& checkpoint) {
+bool DecoderBatch::State::submit_decode_pages(Lane& lane, std::shared_ptr<void>& reservation) {
     const auto& opts = lane.options;
-    if (opts.reserve_prefix_store && !opts.reserve_prefix_store(checkpoint.reservation)) {
+    if (opts.reserve_prefix_store && !opts.reserve_prefix_store(reservation)) {
         return false;
     }
-    store_checkpoint(lane, lane.progress.position, checkpoint.row, true,
-                     std::move(checkpoint.reservation));
+    store_prefix(lane, lane.progress.position, std::move(reservation));
     lane.prefix_store.reset();
     return true;
 }
@@ -248,7 +246,6 @@ void DecoderBatch::State::plan_prefill_checkpoints(Lane& lane) {
                                                        read->draft_ready_gdn_endpoints.end(), end));
         if (resident && draft_ready) {
             ++prefix_stats.prefill_checkpoints_resident;
-            lane.checkpoint = std::max(lane.checkpoint, end);
         } else {
             lane.prefill_endpoints[lane.prefill_endpoint_count++] = end;
         }
@@ -376,54 +373,50 @@ void DecoderBatch::State::publish_prefill_checkpoint_at(Lane& lane,
 
 void DecoderBatch::State::publish_prefill_checkpoint(Lane& lane, const PrefillCheckpoint& local,
                                                      const PrefillCheckpoint* peer) {
-    store_checkpoint(lane, local.end, nullptr, false, {}, &local, peer);
+    store_prefix(lane, local.end, {}, &local, peer);
     lane.prefill_captures[lane.prefill_capture_count++] = local.end;
     ++prefix_stats.prefill_checkpoints_published;
 }
 
-void DecoderBatch::State::store_checkpoint(Lane& lane, int end, const Workspace* row, bool terminal,
-                                           std::shared_ptr<void> reservation,
-                                           const PrefillCheckpoint* local,
-                                           const PrefillCheckpoint* peer) {
-    const auto peer_reservation = reservation;
-    const int generated = std::max(lane.prompt_size, lane.checkpoint);
-    const int count = std::max(0, end - generated);
+void DecoderBatch::State::store_prefix(Lane& lane, int end, std::shared_ptr<void> reservation,
+                                       const PrefillCheckpoint* local,
+                                       const PrefillCheckpoint* peer) {
+    const bool attention_only = local == nullptr;
+    const auto peer_reservation = tp_driver ? reservation : nullptr;
+    const int count = attention_only ? end - lane.prompt_size : 0;
+    const auto* generated = count > 0 ? lane.prompt.data() + lane.prompt_size : nullptr;
     const auto* draft = lane.draft.get();
     if ((local != nullptr || tp_driver) && cacheable_draft_rows(lane, end) != end - 1)
         draft = nullptr;
     const auto* layouts = tp_driver ? decoder::tp2_prefix_layouts() : nullptr;
-    if (terminal && end > lane.prompt_size)
-        lane.request->materialize_gdn(execution.stream());
-    auto view = export_prefix_view(*lane.request, 0, 0, end, execution.stream(), draft, row,
-                                   terminal, tp_driver ? &layouts[0] : nullptr,
+    auto view = export_prefix_view(*lane.request, 0, 0, end, execution.stream(), draft, nullptr,
+                                   attention_only, tp_driver ? &layouts[0] : nullptr,
                                    local != nullptr ? local->snapshot : nullptr);
-    view.retention_endpoints = lane.prefill_captures;
-    view.retention_endpoint_count = lane.prefill_capture_count;
-    view.retention_requires_draft = lane.prefill_capture_count != 0 && lane.draft != nullptr;
+    if (!attention_only) {
+        view.retention_endpoints = lane.prefill_captures;
+        view.retention_endpoint_count = lane.prefill_capture_count;
+        view.retention_requires_draft = lane.prefill_capture_count != 0 && lane.draft != nullptr;
+    }
     if (!acknowledged_stores)
         acknowledged_stores = std::make_shared<std::atomic_uint64_t>(0);
     PrefixDeviceTransfer peer_view;
     if (tp_driver && lane.peer_request) {
         const DeviceScope device(tp->peer_device);
-        if (terminal && end > lane.prompt_size)
-            lane.peer_request->materialize_gdn(tp->peer_stream);
         peer_view = export_prefix_view(*lane.peer_request, 0, 0, end, tp->peer_stream,
-                                       draft != nullptr ? lane.peer_draft.get() : nullptr,
-                                       lane.peer_checkpoint_row, terminal, &layouts[1],
+                                       draft != nullptr ? lane.peer_draft.get() : nullptr, nullptr,
+                                       attention_only, &layouts[1],
                                        peer != nullptr ? peer->snapshot : nullptr);
-        peer_view.retention_endpoints = lane.prefill_captures;
-        peer_view.retention_endpoint_count = lane.prefill_capture_count;
+        peer_view.retention_endpoints = view.retention_endpoints;
+        peer_view.retention_endpoint_count = view.retention_endpoint_count;
         peer_view.retention_requires_draft = view.retention_requires_draft;
     }
-    lane.options.store_prefix(std::move(view), count > 0 ? lane.prompt.data() + generated : nullptr,
-                              count, std::move(reservation), acknowledged_stores);
+    lane.options.store_prefix(std::move(view), generated, count, std::move(reservation),
+                              acknowledged_stores);
     if (tp_driver && lane.peer_request) {
         const DeviceScope device(tp->peer_device);
-        lane.options.store_prefix(std::move(peer_view),
-                                  count > 0 ? lane.prompt.data() + generated : nullptr, count,
-                                  peer_reservation, acknowledged_stores);
+        lane.options.store_prefix(std::move(peer_view), generated, count, peer_reservation,
+                                  acknowledged_stores);
     }
-    lane.checkpoint = std::max(lane.checkpoint, end);
 }
 
 ResidentPrefixRead DecoderBatch::State::prepare_resident_read(const Lane& lane) const {
@@ -723,7 +716,7 @@ void DecoderBatch::State::publish_resident_prefill(const PrefillRows& rows,
     prefix_pool->notify_released();
 }
 
-void DecoderBatch::State::publish_resident_terminal(Lane& lane, const Workspace* row) const {
+void DecoderBatch::State::publish_resident_decode_pages(Lane& lane) const {
     const int end = lane.progress.position;
     if (end <= lane.prompt_size)
         return;
@@ -735,31 +728,5 @@ void DecoderBatch::State::publish_resident_terminal(Lane& lane, const Workspace*
     }
     const int draft = cacheable_draft_rows(lane, end);
     publish_resident_pages(lane, end, draft, true);
-    if (prefix_pool->find_checkpoint(keys, end).front())
-        return;
-    auto snapshots = prefix_pool->reserve_checkpoint();
-    if (!snapshots.front())
-        return;
-    const auto capture = [&](Request& request, const Workspace& work,
-                             const PrefixPrefillSnapshot& snapshot, cudaStream_t stream) {
-        try {
-            request.materialize_gdn(stream);
-            snapshot.capture_state(request.states.front(), stream);
-            snapshot.capture_row(work.hidden, work.residual, stream);
-            synchronize_cuda(stream, "Fence resident terminal checkpoint");
-        } catch (...) {
-            synchronize_cuda(stream, "Drain resident terminal checkpoint");
-            throw;
-        }
-    };
-    const auto& local = row != nullptr ? *row : lane.request->work;
-    capture(*lane.request, local, *snapshots[0], execution.stream());
-    if (lane.peer_request) {
-        const DeviceScope device(tp->peer_device);
-        auto& peer = *lane.peer_request;
-        const auto* saved = lane.peer_checkpoint_row;
-        capture(peer, saved != nullptr ? *saved : peer.work, *snapshots[1], tp->peer_stream);
-    }
-    prefix_pool->publish_checkpoint(keys, lane.options.prefix_cache_backing, end, snapshots);
 }
 }

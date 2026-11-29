@@ -95,6 +95,7 @@ LOW_IDS = [
 ]
 MEDIUM_IDS = USER_IDS + OPEN_ASSISTANT
 ASSISTANT_IDS = [*OPEN_ASSISTANT, 1929, 198, 248069, 271, 97625, 248046, 198]
+REPLAYED_ASSISTANT_IDS = [*OPEN_ASSISTANT, 1929, 248069, 97625, 248046, 198]
 NEXT_IDS = [248045, 846, 198, 31685, 248046, 198]
 TOOL_HISTORY_IDS = [
     *USER_IDS,
@@ -196,7 +197,7 @@ def option_cases() -> Iterator[tuple[str, dict[str, object], list[int]]]:
             **MEDIUM,
             add_generation_prompt=True,
         ),
-        USER_IDS + ASSISTANT_IDS + OPEN_ASSISTANT,
+        USER_IDS + REPLAYED_ASSISTANT_IDS + OPEN_ASSISTANT,
     )
     yield (
         "explicit no generation keeps assistant",

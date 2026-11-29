@@ -29,7 +29,7 @@ restore_prefix_view(Request& request, const PrefixCacheRead& read, cudaStream_t 
 PrefixDeviceTransfer
 export_prefix_view(const Request& request, int gqa_begin, int draft_begin, int end,
                    cudaStream_t source_ready, const MtpDraftRequest* draft = nullptr,
-                   const Workspace* row = nullptr, bool terminal = false,
+                   const Workspace* row = nullptr, bool attention_only = false,
                    const PrefixCacheLayout* layout = nullptr,
                    const std::shared_ptr<PrefixPrefillSnapshot>& snapshot = nullptr);
 int commit_restored_prefix(Request& request, const PrefixDeviceTransfer& view,

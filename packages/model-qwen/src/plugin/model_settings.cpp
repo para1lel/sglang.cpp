@@ -59,10 +59,11 @@ void apply(RuntimeSettings& settings, Option option) {
         }
         settings.serving.use_model_sampling = value == "model";
     } else if (key == "--reasoning-parser") {
-        if (value != qwen_reasoning_parser) {
-            throw std::invalid_argument("Expected --reasoning-parser qwen3");
+        if (value != qwen_reasoning_parser && value != "none") {
+            throw std::invalid_argument("Expected --reasoning-parser qwen3 or none");
         }
-        settings.serving.reasoning = true;
+        settings.serving.reasoning = value == qwen_reasoning_parser;
+        settings.serving.text_chat_reasoning = settings.serving.reasoning;
     } else if (key == "--tool-call-parser") {
         if (value != qwen_tool_call_parser) {
             throw std::invalid_argument("Expected --tool-call-parser qwen3_coder");

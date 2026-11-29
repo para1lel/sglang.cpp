@@ -9,6 +9,24 @@ namespace sglang::server {
 
 namespace {
 
+struct PromptDelivery {
+    std::string text;
+    std::vector<std::size_t>* boundaries;
+};
+
+int deliver_prompt(void* context, SglangStringV1 chunk) noexcept {
+    auto& delivery = *static_cast<PromptDelivery*>(context);
+    try {
+        if (delivery.boundaries != nullptr && !delivery.text.empty()) {
+            delivery.boundaries->push_back(delivery.text.size());
+        }
+        delivery.text.append(view(chunk));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
 SglangModelToolsV1 abi_tools(const ChatTools& tools, std::string& serialized) {
     serialized = model_json(tools.tools);
     return {
@@ -106,17 +124,34 @@ ChatTemplate::ChatTemplate(const Tokenizer& model) : model_(&model) {
 }
 
 std::string ChatTemplate::render(const json::OrderedObject& chat, ChatInput input,
-                                 const ChatTools* tools) const {
+                                 const ChatTools* tools,
+                                 std::vector<std::size_t>* boundaries) const {
     const auto source = model_json(chat);
     std::string selection;
     const auto selected = tools == nullptr ? SglangModelToolsV1{} : abi_tools(*tools, selection);
-    std::string prompt;
+    PromptDelivery prompt{{}, boundaries};
     SglangErrorV1 error{};
     const int status = model_->api().render_chat(
         model_->context(), bytes(source), static_cast<int32_t>(input),
-        tools == nullptr ? nullptr : &selected, collect_model_bytes, &prompt, &error);
+        tools == nullptr ? nullptr : &selected, deliver_prompt, &prompt, &error);
     model_status(status, error);
-    return prompt;
+    return std::move(prompt.text);
+}
+
+ChatInput ChatTemplate::text_chat_input(const json::OrderedObject& chat, bool logprobs) const {
+    const auto parser = model_->text_chat_reasoning();
+    const auto* generation = json::get(chat, "add_generation_prompt");
+    if (!parser || (generation != nullptr && generation->boolean() == false) ||
+        json::get(chat, "regex") != nullptr || json::get(chat, "ebnf") != nullptr ||
+        json::get(chat, "response_format") != nullptr) {
+        return ChatInput::http;
+    }
+    const auto* separate = json::get(chat, "separate_reasoning");
+    if (!*parser || (separate != nullptr && separate->boolean() == false) ||
+        (separate == nullptr && logprobs)) {
+        return ChatInput::openai_raw;
+    }
+    return ChatInput::openai;
 }
 
 std::string ChatTemplate::render(const json::OrderedObject& chat, ChatInput input,

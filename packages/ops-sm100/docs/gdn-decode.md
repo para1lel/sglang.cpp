@@ -18,7 +18,7 @@ Each recurrence warp carries four value channels and interleaves their independe
 
 Tensor Core target verification can project B/A together in one launch for any valid count of 2–160 rows, including unequal packet tails. It requires checkpoint gate dimensions, nonnull outputs, and 16-byte-aligned weights and inputs. Each block assigns one warp per row, and grid Y selects groups of up to 20 rows. Inactive tail warps skip output. Full and rank-local operators preserve the existing FP32 dot-product and reduction order and BF16 rounding. If the full group declines, the runtime tries grouped gates and then separate B/A projections. CUDA errors propagate. [Gate dispatch](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L123)<!-- prefix: "void project" --> · [Kernel and tail](../src/text_decode_bandwidth.cu#L385)<!-- prefix: "const auto c" --> · [Packet launch](../src/text_decode_bandwidth.cu#L563)<!-- prefix: "std::optiona" -->
 
-The replay log stays in the request. Terminal LMCache stores materialize committed GDN into the usual convolution and recurrent spans on each rank. Prefill captures the state at each selected prompt endpoint. [Materialization](../../model-qwen-decoder/src/runtime/model/qwen_request.cpp#L451)<!-- prefix: "void Request" --> · [Checkpoint boundaries](../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries)
+Decode keeps its recurrent state and replay log in the request. Only prefill captures reusable GDN state at selected prompt endpoints. [Checkpoint boundaries](../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries)
 
 ## Constraints and failure behavior
 

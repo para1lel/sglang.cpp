@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NamedTuple
 
-from live_controls import parse_metrics
+from live_controls import GDN_ENTRIES, parse_metrics
 from lmcache_relay import DRAFT, GDN, GQA, PREFIX_DETAIL, RANK_GET, RANK_PUT, require
 from lmcache_route_helpers import (
     Stream,
@@ -141,43 +141,65 @@ def prime_for_pressure(
     return backup_under_pressure(witness, label, unrelated)
 
 
-def generated_terminal(witness: Witness, source: list[int], tp: int) -> Evidence:
+def generated_pages(witness: Witness, source: list[int], tp: int) -> Evidence:
     prompt = source[:257]
     prefix_generation, continuation = 8, 8
     witness.reset()
     oracle = witness.generate(
-        "generated-terminal-uninterrupted", prompt, count=prefix_generation + continuation - 1
+        "generated-pages-uninterrupted", prompt, count=prefix_generation + continuation - 1
     )
     expected, _, _ = http.native_result(oracle, prompt, prefix_generation + continuation - 1, 0)
     witness.reset()
     offset = len(witness.relay.since())
-    prime = witness.generate("generated-terminal-writer", prompt, count=prefix_generation)
+    prime = witness.generate("generated-pages-writer", prompt, count=prefix_generation)
     generated, _, _ = http.native_result(prime, prompt, prefix_generation, 0)
     if not (generated == expected[:prefix_generation]):
         raise AssertionError((generated, expected))
+    entries = parse_metrics(witness.get("/metrics").decode(), (GDN_ENTRIES,))
+    require(entries[GDN_ENTRIES] == 1)
+    end = len(prompt)
+    exact, _ = witness.changes(
+        "generated-pages-prefill-end", prompt, end, {"gdn_computed_tokens": 0}
+    )
+    require(exact[0] == expected[:1])
     committed = [*prompt, *generated[:-1]]
     endpoint = len(committed)
-    require(endpoint > len(prompt))
+    require(endpoint > end)
     resident = (
         "sglang_cpp:prefix_gqa_resident_tokens_total",
         "sglang_cpp:prefix_gdn_resident_tokens_total",
     )
     before = parse_metrics(witness.get("/metrics").decode(), resident)
-    reply = witness.generate("generated-terminal-restore", committed, count=continuation)
-    restored = http.native_result(reply, committed, continuation, endpoint)
+    restored, work = witness.changes(
+        "generated-pages-restore",
+        committed,
+        end,
+        {
+            "gqa_restored_tokens": endpoint,
+            "gqa_read_only_tokens": endpoint - end,
+            "gqa_computed_tokens": 0,
+            "gdn_restored_tokens": end,
+            "gdn_computed_tokens": endpoint - end,
+            "draft_restored_rows": endpoint - 1,
+            "io_errors": 0,
+        },
+        count=continuation,
+    )
     after = parse_metrics(witness.get("/metrics").decode(), resident)
     observed = {name: after[name] - before[name] for name in resident}
-    if not (tuple(observed.values()) == (endpoint, endpoint)):
+    if not (tuple(observed.values()) == (endpoint, end)):
         raise AssertionError(observed)
     if [entry for entry in witness.relay.since(offset) if entry["opcode"] in (RANK_GET, RANK_PUT)]:
         raise AssertionError(witness.relay.since(offset))
     if not (restored[0] == expected[prefix_generation - 1 :]):
         raise AssertionError((restored, expected))
     return {
-        "prompt_rows": len(prompt),
-        "terminal_rows": endpoint,
+        "prefill_rows": end,
+        "committed_rows": endpoint,
+        "checkpoints_after_writer": entries[GDN_ENTRIES],
         "continuation_ids": restored[0],
         "resident_tokens": observed,
+        "work": work,
         "tensor_parallel": tp,
     }
 

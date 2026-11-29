@@ -5,7 +5,7 @@
 | Part | Responsibility | Source |
 | --- | --- | --- |
 | Request options | Validate the wire values and populate `DecoderOptions`. | [HTTP validation](../../api-protocols/src/text_request.cpp#L231)<!-- prefix: "void set_sam" --> · [Native parsing](../../api-protocols/src/text_request.cpp#L683)<!-- prefix: "BatchPrompt " --> · [C++ options](../include/sglang/decoder.h#L81)<!-- prefix: "double frequ" --> |
-| Decoder | Keep each item's history and choose its execution path. | [Batch depth](../../model-qwen-decoder/src/decoder_batch.cpp#L196)<!-- prefix: "if (options." --> · [Direct execution](../../model-qwen-decoder/src/decoder.cpp#L609)<!-- prefix: "return !opti" --> |
+| Decoder | Keep each item's history and choose its execution path. | [Batch depth](../../model-qwen-decoder/src/decoder_batch.cpp#L197)<!-- prefix: "if (options." --> · [Direct execution](../../model-qwen-decoder/src/decoder.cpp#L609)<!-- prefix: "return !opti" --> |
 | CUDA score adjustment | Update history and rank the adjusted scores. | [History update](../../model-qwen-sampling/src/decoder_adjusted_sampling.cu#L129)<!-- prefix: "__device__ f" --> · [Repetition selection](../../model-qwen-sampling/src/decoder_adjusted_sampling.cu#L615)<!-- prefix: "cudaError_t " --> |
 
 ## Runtime path

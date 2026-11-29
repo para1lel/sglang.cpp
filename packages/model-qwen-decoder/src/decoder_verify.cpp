@@ -295,7 +295,7 @@ int MtpRound::text_stop_after(const DecoderOptions& options,
 }
 
 bool MtpRound::commit(const Emit& emit, cudaStream_t stream, const Cancel& cancel,
-                      MtpDraftInput* repair, const Workspace** committed_row) {
+                      MtpDraftInput* repair) {
     if (draft->valid_prefix() > position) {
         draft->rewind(position);
     }
@@ -303,9 +303,6 @@ bool MtpRound::commit(const Emit& emit, cudaStream_t stream, const Cancel& cance
     bool continuing = true;
     for (int index = 0; index < count; ++index) {
         if (cancel && cancel()) {
-            if (consumed > 0 && committed_row != nullptr) {
-                *committed_row = target->checkpoint_row(consumed - 1);
-            }
             target->commit(consumed);
             return false;
         }
@@ -324,9 +321,6 @@ bool MtpRound::commit(const Emit& emit, cudaStream_t stream, const Cancel& cance
         } else {
             repair[index] = input;
         }
-    }
-    if (committed_row != nullptr && !continuing) {
-        *committed_row = target->checkpoint_row(consumed - 1);
     }
     if (continuing) {
         const auto* hidden = target->row(consumed - 1).work->normalized;

@@ -41,7 +41,6 @@ std::size_t request_bytes(const BatchStorage& storage);
 
 using Selection = std::array<bool, decoder_batch_max_lanes>;
 using Steps = std::array<DecoderBatchStep, decoder_batch_max_lanes>;
-using CheckpointRows = std::array<const Workspace*, decoder_batch_max_lanes>;
 static_assert(decoder_batch_max_lanes <= prefill_chunk_rows);
 static_assert(prefill_chunk_rows == mxfp8_page_size);
 
@@ -98,35 +97,28 @@ struct DecoderBatch::State {
                   DecoderBatchStepStats* stats);
     Selection prepare_step_selection(const Selection& requested);
     void submit(const Selection& selected, const PrefillRows& decode, Steps& results,
-                DecoderBatchStepStats& stats, bool& contains_mtp, CheckpointRows* checkpoint_rows,
-                const WideMtpGroups& wide_groups);
+                DecoderBatchStepStats& stats, bool& contains_mtp, const WideMtpGroups& wide_groups);
     void collect_step_lanes(const Selection& selected, const PrefillRows& decode,
-                            const DecoderBatchStepStats& stats, Steps& results,
-                            CheckpointRows* checkpoint_rows, StepLanes& lanes);
+                            const DecoderBatchStepStats& stats, Steps& results, StepLanes& lanes);
     void collect_step_lane(Lane& lane, int slot, LaneStepRows rows, DecoderBatchStep& result,
-                           CheckpointRows* checkpoint_rows, StepLanes& lanes) const;
+                           StepLanes& lanes) const;
     void prepare_step_prefill(Lane& lane, cudaStream_t stream) const;
-    void append_step_decode(Lane& lane, int slot, CheckpointRows* checkpoint_rows,
-                            StepLanes& lanes) const;
+    void append_step_decode(Lane& lane, int slot, StepLanes& lanes) const;
     void dispatch_step_lanes(StepLanes& lanes, int max_rows, Steps& results,
-                             DecoderBatchStepStats& stats, CheckpointRows* checkpoint_rows,
-                             const WideMtpGroups& wide_groups,
+                             DecoderBatchStepStats& stats, const WideMtpGroups& wide_groups,
                              const PrefillCheckpointBatch& checkpoints);
     bool score_step_lanes(const StepLanes& lanes, const DecodeRun& run, const Steps& results,
                           DecoderBatchStepStats& stats);
     void commit_step_lane(std::optional<Lane>& active, DecoderBatchStep& result, int rows);
     void prefill(const PrefillRows& rows, DecoderBatchStepStats& stats,
                  const PrefillCheckpointBatch& checkpoints);
-    void publish_checkpoint(Lane& lane, DecoderBatchStep& result, const Workspace* row,
-                            bool& publishing);
-    void retire(std::optional<Lane>& lane) const;
-    void finish_lane(std::optional<Lane>& lane, DecoderBatchStep& result, const Workspace* row,
-                     bool& publishing);
-    bool submit_checkpoint(Lane& lane, DeferredPrefixStore& checkpoint);
-    void store_checkpoint(Lane& lane, int end, const Workspace* row, bool terminal,
-                          std::shared_ptr<void> reservation,
-                          const PrefillCheckpoint* local = nullptr,
-                          const PrefillCheckpoint* peer = nullptr);
+    void publish_decode_pages(Lane& lane, DecoderBatchStep& result, bool& publishing);
+    void retire(std::optional<Lane>& lane, bool publish_generated_pages = false) const;
+    void finish_lane(std::optional<Lane>& lane, DecoderBatchStep& result, bool& publishing);
+    bool submit_decode_pages(Lane& lane, std::shared_ptr<void>& reservation);
+    void store_prefix(Lane& lane, int end, std::shared_ptr<void> reservation,
+                      const PrefillCheckpoint* local = nullptr,
+                      const PrefillCheckpoint* peer = nullptr);
     void plan_prefill_checkpoints(Lane& lane);
     void publish_prefill_checkpoint(Lane& lane, const PrefillCheckpoint& local,
                                     const PrefillCheckpoint* peer);
@@ -144,7 +136,7 @@ struct DecoderBatch::State {
     void restore_resident_checkpoint(Lane& lane, const PrefixSnapshots& snapshots) const;
     void publish_resident_pages(Lane& lane, int target_rows, int draft_rows, bool include_tail,
                                 const PrefixRestoreExtent* backed = nullptr) const;
-    void publish_resident_terminal(Lane& lane, const Workspace* row) const;
+    void publish_resident_decode_pages(Lane& lane) const;
     void publish_prefill_checkpoint_at(Lane& lane, const PrefillCheckpointBatch& batch, int slot,
                                        int end);
     struct PrefillCheckpointBatch {
@@ -167,17 +159,14 @@ struct DecoderBatch::State {
     void finish_restore(Lane& lane, int restored);
     void score(int slot, Lane& lane, Workspace& work, bool logits_ready, bool decode);
     void speculate_group(const PrefillRows& verification_rows, int& next_slot, Steps& results,
-                         DecoderBatchStepStats& stats, const WideMtpGroups& wide_groups,
-                         CheckpointRows* checkpoint_rows);
+                         DecoderBatchStepStats& stats, const WideMtpGroups& wide_groups);
     int speculative_commit_width(int width, bool depth_scoring) const;
     void verify_speculative_wave(SpeculativeWave& wave, Steps& results,
-                                 DecoderBatchStepStats& stats, CheckpointRows* checkpoint_rows,
-                                 const MtpRound::Cancel& cancel);
+                                 DecoderBatchStepStats& stats, const MtpRound::Cancel& cancel);
     bool verify_wave_packet(SpeculativeWave& wave, int first, int size, std::uint8_t* activation,
                             DecoderBatchStepStats& stats);
     void commit_verification(MtpRound* rounds, const int* slots, MtpRound* peer_rounds, int size,
-                             Steps& results, DecoderBatchStepStats& stats,
-                             CheckpointRows* checkpoint_rows, cudaStream_t stream,
+                             Steps& results, DecoderBatchStepStats& stats, cudaStream_t stream,
                              const MtpRound::Cancel& cancel);
     void repair_verification_group(const DraftRepairs* repairs, int count,
                                    cudaStream_t stream) const;

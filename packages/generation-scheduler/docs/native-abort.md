@@ -69,7 +69,7 @@ One additional CPU worker removes a fully aborted pending request from the compl
 - Send a JSON object. `rid` accepts a string or null. `abort_all` accepts a boolean and defaults to `false` when omitted. A null `abort_all` or invalid field type returns HTTP 400.
 - An empty, missing, null, unknown, or finished `rid` with `abort_all: false` returns HTTP 200 without changing any item. An empty scalar generation ID therefore requires `abort_all` or disconnect for cancellation.
 - The control uses the shared header and body size limits. Send `Content-Length` for the JSON body. The route accepts `Content-Type: application/json` and has no media-type requirement of its own.
-- The control works with prefix reuse enabled or disabled. Abort can abandon a lookup or discard a nonterminal store waiting for capacity. An armed GET holds its destination slot until lease release. A submitted STORE keeps its source allocations through release and can publish after the abort. Ready peers can advance. [Cache lease rules](../../sequence-cache/docs/prefix-cache.md#constraints-and-failure-behavior)
+- The control works with prefix reuse enabled or disabled. Abort can abandon a lookup or stop prefill while it waits for a checkpoint slot. An armed GET holds its destination slot until lease release. A submitted STORE keeps its source allocations through release and can publish after the abort. Ready peers can advance. [Cache lease rules](../../sequence-cache/docs/prefix-cache.md#constraints-and-failure-behavior)
 - Benchmark generation, OpenAI text and chat completions, and tokenization are outside the abort scope. Upstream IPC fields, `abort_message`, and `finished_reason` have no effect on this route.
 
 ### Pinned SGLang reference

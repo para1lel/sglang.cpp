@@ -11,8 +11,8 @@ prompt for the configured Qwen checkpoint.
 | Part | Responsibility | Source |
 | --- | --- | --- |
 | API protocols | Match the routes, validate the media type, enqueue requests on the CPU FIFO, and write the HTTP response. | [Route aliases](../src/http.cpp#L334)<!-- prefix: "Tokenization" --> · [Media type](../src/http.cpp#L119)<!-- prefix: "if ((tokeniz" --> · [Queue admission](../src/prefix_controls.cpp#L711)<!-- prefix: "void Connect" --> |
-| Tokenization worker | Validate inputs and encode or decode with the checkpoint tokenizer. | [Request handler](../../api-tokenization/src/tokenization.cpp#L862)<!-- prefix: "int respond(" --> · [Tokenizer load](../../model-qwen/src/plugin/model_state.cpp#L114)<!-- prefix: "const Tokeni" --> |
-| Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../../api-tokenization/src/tokenization.cpp#L692)<!-- prefix: "std::vector\u003c" --> · [Renderer](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L617)<!-- prefix: "std::string " --> |
+| Tokenization worker | Validate inputs and encode or decode with the checkpoint tokenizer. | [Request handler](../../api-tokenization/src/tokenization.cpp#L891)<!-- prefix: "int respond(" --> · [Tokenizer load](../../model-qwen/src/plugin/model_state.cpp#L114)<!-- prefix: "const Tokeni" --> |
+| Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../../api-tokenization/src/tokenization.cpp#L721)<!-- prefix: "std::vector\u003c" --> · [Renderer](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L656)<!-- prefix: "std::string " --> |
 
 The CPU worker calls the [tokenization capability](../../api-tokenization/docs/README.md) for each request.
 
@@ -31,7 +31,7 @@ Set `prompt` to a UTF-8 string or an array of strings. A string returns flat
 of counts in the same order, including for a singleton. Empty strings and
 arrays are valid. Omit `messages` or set it to `null`. `add_special_tokens`
 defaults to `true`. The [pinned tokenizer](text-serving.md#tokenizer-assets)
-inserts no extra tokens with either flag value. [Encoding and response](../../api-tokenization/src/tokenization.cpp#L752)<!-- prefix: "int tokenize" -->
+inserts no extra tokens with either flag value. [Encoding and response](../../api-tokenization/src/tokenization.cpp#L781)<!-- prefix: "int tokenize" -->
 
 ```bash
 curl --fail-with-body http://127.0.0.1:17384/tokenize \
@@ -70,7 +70,14 @@ For top-level `continue_final_message: true`, send a final assistant string
 after at least one earlier message. The server encodes that string separately.
 It appends the resulting IDs to the open assistant turn. Use
 `add_generation_prompt: true` or the default for this setting.
-[Chat normalization and encoding](../../api-tokenization/src/tokenization.cpp#L692)<!-- prefix: "std::vector\u003c" -->
+[Chat normalization and encoding](../../api-tokenization/src/tokenization.cpp#L721)<!-- prefix: "std::vector\u003c" -->
+
+Both tokenization aliases use the Chat Completions prompt boundaries for
+text chat with an assistant opener, no continuation, and no advertised tools.
+When replaying a complete assistant message, preserve its reasoning and visible
+content exactly as returned. In this mode, top-level `enable_thinking` and
+`preserve_thinking` booleans override the corresponding template options.
+[Shared chat rendering](../../api-tokenization/src/tokenization.cpp#L657)<!-- prefix: "std::vector\u003c" -->
 
 Set `add_generation_prompt: false` to continue a message within the template.
 Set `chat_template_kwargs.continue_final_message` to `true` to end the prompt
@@ -153,13 +160,14 @@ does no media I/O, tool execution, or decoder work. `tool_choice` accepts
 no prompt tokens and cannot be selected. `betas` accepts strings and has no
 prompt effect. In this request, `stream` has no effect.
 [Anthropic conversion](../src/anthropic_count.cpp#L862)<!-- prefix: "AnthropicCou" --> ·
-[Render and count](../../api-tokenization/src/tokenization.cpp#L721)<!-- prefix: "int anthropi" -->
+[Render and count](../../api-tokenization/src/tokenization.cpp#L750)<!-- prefix: "int anthropi" -->
 
 The Qwen template enables thinking by default. With `--reasoning-parser qwen3`,
 the adapter keeps assistant thinking history and accepts explicit `enabled`
-or `adaptive` thinking. The default parser setting drops thinking history and
-rejects those two explicit modes. For the example, `thinking: {"type":"disabled"}`
-returns 20 with `qwen3` and 60 with the default parser setting.
+or `adaptive` thinking. Omitting the parser flag or choosing `none` drops
+thinking history and rejects those two explicit modes. For the example,
+`thinking: {"type":"disabled"}` returns 20 with an explicit `qwen3` and 60
+when the flag is omitted.
 `output_config.effort` can change the count. Redacted assistant thinking and
 tool references forwarded from tool results fail validation for this checkpoint.
 [Thinking options](../src/anthropic_count.cpp#L783)<!-- prefix: "bool thinkin" -->
@@ -199,7 +207,7 @@ In chat tokenization bodies, decimal and exponent numbers can round to signed
 zero. For example, `1e-999` and `-1e-999` produce `0.0` and `-0.0`, as in
 pinned Python. The chat body parser rejects overflow. Raw prompt tokenization,
 detokenization, and legacy chat completions reject both underflow to zero and
-overflow. [Chat body parsing](../../api-tokenization/src/tokenization.cpp#L810)<!-- prefix: "json::Value " --> ·
+overflow. [Chat body parsing](../../api-tokenization/src/tokenization.cpp#L839)<!-- prefix: "json::Value " --> ·
 [Number parsing](../../../core/src/json.cpp#L310)<!-- prefix: "Value Parser" -->
 
 Send at least one user query. If you include a system turn, put it first.
@@ -246,6 +254,11 @@ HTTP 200 and the documented fields and values for each response.
 Repeat the chat request on `/tokenize`. Require the same response. Repeat
 with `add_generation_prompt: false`. Require the first ten IDs and
 `count: 10`. Send the chat request with `prompt: ""`. Require HTTP 400.
+
+Replay an assistant message with separate reasoning and a new user query.
+Request `return_token_ids: true` on Chat Completions. Compare its
+`choices[0].prompt_token_ids` with `tokens` from both tokenization aliases.
+Require the same IDs when the rendering options match.
 
 Send this request body to both tokenization aliases.
 

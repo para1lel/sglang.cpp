@@ -89,6 +89,8 @@ class OpenAILogprobs(unittest.TestCase):
                 self.assertIsNone(chunks[0]["logprobs"])
                 text = "".join(chunk["delta"].get("content") or "" for chunk in chunks)
                 self.assertEqual(text, choice["message"]["content"] or "")
+                self.assertNotIn("reasoning_content", choice["message"])
+                self.assertTrue(all("reasoning_content" not in chunk["delta"] for chunk in chunks))
             else:
                 self.assertEqual("".join(chunk["text"] for chunk in chunks), choice["text"])
         return answer, grouped
@@ -306,6 +308,7 @@ class OpenAILogprobs(unittest.TestCase):
             {"top_logprobs": -1},
             {"top_logprobs": 21},
             {"top_logprobs": 1.5},
+            {"separate_reasoning": True},
         )
         for route, invalid in ((TEXT, invalid_text), (CHAT, invalid_chat)):
             for options in (*invalid, *common):

@@ -20,8 +20,9 @@ if [[ -z $mode ]]; then
 fi
 mkdir "$output"
 
-append=_ZN6sglang15mxfp8_kv_appendENS_12Mxfp8KvCacheENS_14Mxfp8PageTableEii
-append+=PK13__nv_bfloat16S4_P11CUstream_stNS_11GqaGeometryE
+append=_ZN6sglang15mxfp8_kv_appendE28SglangOpsSm100Mxfp8KvCacheV1
+append+=30SglangOpsSm100Mxfp8PageTableV1iiPK13__nv_bfloat16S4_P11CUstream_st
+append+=27SglangOpsSm100GqaGeometryV1
 names=(state graph release)
 if [[ $mode == --serving-release-only ]]; then
     names=(release)

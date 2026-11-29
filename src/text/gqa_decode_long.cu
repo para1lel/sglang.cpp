@@ -650,6 +650,13 @@ std::optional<cudaError_t> encode_maps(const LongRequest* batch, int requests,
     constexpr cuuint32_t payload_box[]{columns, raw_tokens};
     constexpr cuuint32_t scale_box[]{raw_scale_width, mxfp8_group_size, 1};
     constexpr cuuint32_t elements[]{1, 1, 1};
+    const auto encode_operand =
+        [&]<std::size_t Rank>(CUtensorMap& map, void* data, const cuuint64_t(&shape)[Rank],
+                              const cuuint64_t(&strides)[Rank - 1], const cuuint32_t(&box)[Rank]) {
+            return encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, Rank, data, shape, strides, box,
+                          elements, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+                          CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        };
     for (int request = 0; request < requests; ++request) {
         const auto& cache = batch[request].cache;
         const auto pages = static_cast<cuuint64_t>(cache.page_count);
@@ -663,16 +670,11 @@ std::optional<cudaError_t> encode_maps(const LongRequest* batch, int requests,
         void* scale[]{cache.key_scales, cache.value_scales};
         auto& map = maps[request];
         for (int operand = 0; operand < 2; ++operand) {
-            auto result = encode(&map.payload[operand], CU_TENSOR_MAP_DATA_TYPE_UINT8, 2,
-                                 payload[operand], payload_shape, payload_strides, payload_box,
-                                 elements, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                                 CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
-                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            auto result = encode_operand(map.payload[operand], payload[operand], payload_shape,
+                                         payload_strides, payload_box);
             if (result == CUDA_SUCCESS) {
-                result = encode(&map.scale[operand], CU_TENSOR_MAP_DATA_TYPE_UINT8, 3,
-                                scale[operand], scale_shape, scale_strides, scale_box, elements,
-                                CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-                                CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                result = encode_operand(map.scale[operand], scale[operand], scale_shape,
+                                        scale_strides, scale_box);
             }
             if (result == CUDA_ERROR_INVALID_VALUE || result == CUDA_ERROR_NOT_SUPPORTED) {
                 return std::nullopt;

@@ -39,6 +39,52 @@ __device__ DecodePartial* decode_partials(decoder::PagedDecodeBuffers buffers, i
     return static_cast<DecodePartial*>(buffers.scratch) + head * decode_splits;
 }
 
+struct DecodePartition {
+    int first;
+    int count;
+};
+
+__device__ __forceinline__ DecodePartition decode_partition(int position) {
+    const int visible = position + 1;
+    const int pages = (visible + mxfp8_page_size - 1) / mxfp8_page_size;
+    const int first = static_cast<int>(blockIdx.x * pages / decode_splits * mxfp8_page_size);
+    const int end =
+        static_cast<int>(min(visible, (blockIdx.x + 1) * pages / decode_splits * mxfp8_page_size));
+    return {first, end - first};
+}
+
+struct DecodeThread {
+    int thread;
+    int warp;
+    int lane;
+};
+
+__device__ __forceinline__ void
+store_decode_partial(DecodePartial& partial, const float (&values)[split_warps][mxfp8_head_dim],
+                     const float (&masses)[split_warps], const float& maximum, bool invalid,
+                     DecodeThread coordinates) {
+    const auto [thread, warp, lane] = coordinates;
+    if (__syncthreads_or(static_cast<int>(invalid)) != 0) {
+        if (thread == 0) {
+            partial.maximum = CUDART_NAN_F;
+        }
+        return;
+    }
+    float value = 0.0F;
+#pragma unroll
+    for (const auto& row : values) {
+        value += row[thread];
+    }
+    partial.value[thread] = value;
+    if (warp == 0) {
+        const float total = warp_sum(lane < split_warps ? masses[lane] : 0.0F);
+        if (lane == 0) {
+            partial.maximum = maximum;
+            partial.mass = total;
+        }
+    }
+}
+
 template <typename Lane>
 __global__ void split_decode_attention(PagedDecodeBatch<Lane> batch) {
     const auto input = resolve_lane(batch.lanes[blockIdx.z]);
@@ -56,11 +102,7 @@ __global__ void split_decode_attention(PagedDecodeBatch<Lane> batch) {
     const int warp = thread / mxfp8_group_size;
     const int lane = thread % mxfp8_group_size;
     const int kv_head = head / queries_per_kv_head;
-    const int visible = input.position + 1;
-    const int pages = (visible + mxfp8_page_size - 1) / mxfp8_page_size;
-    const int first = blockIdx.x * pages / decode_splits * mxfp8_page_size;
-    const int end = min(visible, (blockIdx.x + 1) * pages / decode_splits * mxfp8_page_size);
-    const int count = end - first;
+    const auto [first, count] = decode_partition(input.position);
     auto& partial = decode_partials(input.buffers, head)[blockIdx.x];
     float query[mxfp8_groups];
     load_query(gqa_query_heads(input.cache.kv_heads), input.buffers.queries, head, lane, query);
@@ -119,25 +161,7 @@ __global__ void split_decode_attention(PagedDecodeBatch<Lane> batch) {
     if (lane == 0) {
         masses[warp] = mass;
     }
-    if (__syncthreads_or(invalid)) {
-        if (thread == 0) {
-            partial.maximum = CUDART_NAN_F;
-        }
-        return;
-    }
-    float value = 0.0f;
-    #pragma unroll
-    for (int index = 0; index < split_warps; ++index) {
-        value += values[index][thread];
-    }
-    partial.value[thread] = value;
-    if (warp == 0) {
-        const float total = warp_sum(lane < split_warps ? masses[lane] : 0.0f);
-        if (lane == 0) {
-            partial.maximum = maximum;
-            partial.mass = total;
-        }
-    }
+    store_decode_partial(partial, values, masses, maximum, invalid, {thread, warp, lane});
 }
 
 template <typename Lane>
@@ -422,29 +446,6 @@ __device__ void paired_decode_values(decoder::PagedDecodeLane input,
     }
 }
 
-__device__ void store_paired_partial(DecodePartial& partial, const PairedSplit& state,
-                                     bool invalid, int thread, int warp, int lane) {
-    if (__syncthreads_or(invalid)) {
-        if (thread == 0) {
-            partial.maximum = CUDART_NAN_F;
-        }
-        return;
-    }
-    float value = 0.0f;
-    #pragma unroll
-    for (int index = 0; index < split_warps; ++index) {
-        value += state.values[index][thread];
-    }
-    partial.value[thread] = value;
-    if (warp == 0) {
-        const float total = warp_sum(lane < split_warps ? state.masses[lane] : 0.0f);
-        if (lane == 0) {
-            partial.maximum = state.maximum;
-            partial.mass = total;
-        }
-    }
-}
-
 template <typename Lane>
 __global__ void split_decode_attention_paired(PagedDecodeBatch<Lane> batch) {
     const auto input = resolve_lane(batch.lanes[blockIdx.z]);
@@ -460,11 +461,7 @@ __global__ void split_decode_attention_paired(PagedDecodeBatch<Lane> batch) {
     const int warp = thread / mxfp8_group_size;
     const int lane = thread % mxfp8_group_size;
     const int kv_head = head / queries_per_kv_head;
-    const int visible = input.position + 1;
-    const int pages = (visible + mxfp8_page_size - 1) / mxfp8_page_size;
-    const int first = blockIdx.x * pages / decode_splits * mxfp8_page_size;
-    const int end = min(visible, (blockIdx.x + 1) * pages / decode_splits * mxfp8_page_size);
-    const int count = end - first;
+    const auto [first, count] = decode_partition(input.position);
     PairedQuery query;
     float local_max[split_query_heads] = {-CUDART_INF_F, -CUDART_INF_F};
     bool invalid[split_query_heads]{};
@@ -508,7 +505,8 @@ __global__ void split_decode_attention_paired(PagedDecodeBatch<Lane> batch) {
     #pragma unroll
     for (int pair = 0; pair < split_query_heads; ++pair) {
         auto& partial = decode_partials(input.buffers, head + pair)[blockIdx.x];
-        store_paired_partial(partial, state[pair], invalid[pair], thread, warp, lane);
+        store_decode_partial(partial, state[pair].values, state[pair].masses, state[pair].maximum,
+                             invalid[pair], {thread, warp, lane});
     }
 }
 
@@ -542,17 +540,21 @@ cudaError_t launch_paged_decode(const Lane* lanes, int count, cudaStream_t strea
     PagedDecodeBatch<Lane> batch{};
     const int query_heads = lane_query_heads(lanes[0]);
     for (int index = 0; index < count; ++index) {
-        const auto buffers = lanes[index].buffers;
+        const auto& lane = lanes[index];
+        const auto buffers = lane.buffers;
         const auto address = reinterpret_cast<std::uintptr_t>(buffers.scratch);
-        bool missing_cache = false;
+        bool valid_cache = false;
         if constexpr (std::is_same_v<Lane, decoder::BoundPagedDecodeLane>) {
-            missing_cache = !lanes[index].cache;
+            valid_cache = lane.cache != nullptr;
+        } else {
+            valid_cache = decoder::paged_decode_position(lane.position) &&
+                          decoder::cache_covers(lane.cache, lane.pages, lane.position + 1);
         }
-        if (!buffers.queries || !buffers.output || !address || address % alignof(DecodePartial)
-            || missing_cache || lane_query_heads(lanes[index]) != query_heads) {
+        if (!buffers.queries || !buffers.output || !address || address % alignof(DecodePartial) ||
+            !valid_cache || lane_query_heads(lane) != query_heads) {
             return cudaErrorInvalidValue;
         }
-        batch.lanes[index] = lanes[index];
+        batch.lanes[index] = lane;
     }
     launch_decode_split(batch, count, stream);
     auto status = cudaGetLastError();
@@ -582,16 +584,6 @@ cudaError_t launch_paged_decode(const Lane* lanes, int count, cudaStream_t strea
 
 cudaError_t decoder::paged_decode_gqa(const PagedDecodeLane* lanes, int count,
                                      cudaStream_t stream) {
-    if (!lanes || count < 1 || count > paged_decode_lanes) {
-        return cudaErrorInvalidValue;
-    }
-    for (int index = 0; index < count; ++index) {
-        const auto& lane = lanes[index];
-        if (!paged_decode_position(lane.position) ||
-            !cache_covers(lane.cache, lane.pages, lane.position + 1)) {
-            return cudaErrorInvalidValue;
-        }
-    }
     return launch_paged_decode(lanes, count, stream);
 }
 

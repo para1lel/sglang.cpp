@@ -476,60 +476,52 @@ __device__ void store_warp(Merge& merge, const Running& run, int warp, int row, 
     }
 }
 
+template <bool CacheWeights, typename State>
+__device__ __forceinline__ void merge_warps(State& merge, void* scratch, int kv_head, int split,
+                                            int head, int channel) {
+    float maximum = -CUDART_INF_F;
+    unsigned flag = 0;
+#pragma unroll
+    for (int warp = 0; warp < warps; ++warp) {
+        maximum = fmaxf(maximum, merge.maximum[warp][head]);
+        flag |= static_cast<unsigned>(merge.flag[warp][head]);
+    }
+    float mass = 0.0F;
+    float value = 0.0F;
+#pragma unroll
+    for (int warp = 0; warp < warps; ++warp) {
+        const float previous = merge.maximum[warp][head];
+        const float delta = previous - maximum;
+        flag |= static_cast<unsigned>(previous != -CUDART_INF_F && delta < -126.0F);
+        const float weight = previous == -CUDART_INF_F ? 0.0F : exp2f(delta);
+        if constexpr (CacheWeights)
+            merge.weight[warp][head] = weight;
+        mass = fmaf(weight, merge.mass[warp][head], mass);
+        if constexpr (!CacheWeights) {
+            value = fmaf(weight, merge.value[warp][head][channel], value);
+        }
+    }
+    auto& out = partials(scratch, (kv_head * group_heads) + head)[split];
+    if constexpr (!CacheWeights)
+        out.value[channel] = value;
+    if (CacheWeights || channel == 0) {
+        out.maximum = flag != 0 ? CUDART_NAN_F : maximum;
+        out.mass = mass;
+    }
+}
+
 __device__ void write_partials(const Merge& merge, void* scratch, int kv_head, int split) {
     for (int item = threadIdx.x; item < group_heads * mxfp8_head_dim; item += threads) {
         const int head = item / mxfp8_head_dim;
         const int channel = item % mxfp8_head_dim;
-        float maximum = -CUDART_INF_F;
-        int flag = 0;
-        #pragma unroll
-        for (int warp = 0; warp < warps; ++warp) {
-            maximum = fmaxf(maximum, merge.maximum[warp][head]);
-            flag |= merge.flag[warp][head];
-        }
-        float mass = 0.0f;
-        float value = 0.0f;
-        #pragma unroll
-        for (int warp = 0; warp < warps; ++warp) {
-            const float previous = merge.maximum[warp][head];
-            const float delta = previous - maximum;
-            flag |= previous != -CUDART_INF_F && delta < -126.0f;
-            const float weight = previous == -CUDART_INF_F ? 0.0f : exp2f(delta);
-            mass = fmaf(weight, merge.mass[warp][head], mass);
-            value = fmaf(weight, merge.value[warp][head][channel], value);
-        }
-        auto& out = partials(scratch, kv_head * group_heads + head)[split];
-        out.value[channel] = value;
-        if (channel == 0) {
-            out.maximum = flag ? CUDART_NAN_F : maximum;
-            out.mass = mass;
-        }
+        merge_warps<false>(merge, scratch, kv_head, split, head, channel);
     }
 }
 
 __device__ void write_weighted_partials(Merge& merge, void* scratch, int kv_head, int split,
                                        int thread = threadIdx.x) {
     if (thread < group_heads) {
-        float maximum = -CUDART_INF_F;
-        int flag = 0;
-        #pragma unroll
-        for (int warp = 0; warp < warps; ++warp) {
-            maximum = fmaxf(maximum, merge.maximum[warp][thread]);
-            flag |= merge.flag[warp][thread];
-        }
-        float mass = 0.0f;
-        #pragma unroll
-        for (int warp = 0; warp < warps; ++warp) {
-            const float previous = merge.maximum[warp][thread];
-            const float delta = previous - maximum;
-            flag |= previous != -CUDART_INF_F && delta < -126.0f;
-            const float weight = previous == -CUDART_INF_F ? 0.0f : exp2f(delta);
-            merge.weight[warp][thread] = weight;
-            mass = fmaf(weight, merge.mass[warp][thread], mass);
-        }
-        auto& out = partials(scratch, kv_head * group_heads + thread)[split];
-        out.maximum = flag ? CUDART_NAN_F : maximum;
-        out.mass = mass;
+        merge_warps<true>(merge, scratch, kv_head, split, thread, 0);
     }
     __syncthreads();
     for (int item = thread; item < group_heads * mxfp8_head_dim; item += threads) {

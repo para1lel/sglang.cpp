@@ -524,3 +524,12 @@ target("sglang_decoder")
     add_deps("sglang_mnnvl_ar")
     add_defines("SGLANG_MNNVL_AR=1")
 target_end()
+
+toolchain("host-pixi")
+    set_toolset("sh", "gxx@" .. host)
+toolchain_end()
+
+set_toolchains("host-pixi")
+includes("core")
+includes("packages/telemetry")
+includes("packages/service-control")

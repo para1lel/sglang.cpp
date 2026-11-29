@@ -76,7 +76,6 @@ public:
     void reset() const;
 
 private:
-  LmCachePrefixDetail lookup_prefix(std::string_view digests, bool draft) const;
   LmCacheConfig config_;
 };
 

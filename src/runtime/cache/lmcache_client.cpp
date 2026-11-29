@@ -328,20 +328,6 @@ void append_gdn(std::string& output, const PrefixCacheKeys& keys, const PrefixDe
     }
 }
 
-std::string prefix_lookup_metadata(const LmCacheConfig& config, std::string_view digests,
-                                   bool draft) {
-    constexpr std::size_t digest_bytes = 64;
-    const auto count = digests.size() / digest_bytes;
-    auto metadata = request_prefix(config);
-    if (digests.size() % digest_bytes != 0 || count > max_native_tokens ||
-        digests.size() > max_metadata - metadata.size() - 5) {
-        throw std::invalid_argument("Invalid LMCache prefix lookup metadata");
-    }
-    append_number(metadata, 4, count);
-    append_number(metadata, 1, draft);
-    metadata += digests;
-    return metadata;
-}
 std::string encode_transfer(const LmCacheConfig& config, const PrefixCacheKeys& keys,
                             const PrefixDeviceTransfer& view) {
     const auto& transfer = view.transfer;
@@ -534,14 +520,24 @@ std::vector<bool> LmCacheClient::lookup(const std::vector<LmCacheKey>& keys) con
     return found;
 }
 
-LmCachePrefixDetail LmCacheClient::lookup_prefix(std::string_view digests, bool draft) const {
-    const auto metadata = prefix_lookup_metadata(config_, digests, draft);
+LmCachePrefixDetail LmCacheClient::lookup_prefix(const PrefixCacheKeys& keys, bool draft) const {
+    const int limit = keys.cacheable_tokens();
+    if (limit <= 0)
+        return {};
+    const auto count = static_cast<std::size_t>(limit);
+    constexpr std::size_t digest_bytes = 64;
+    auto metadata = request_prefix(config_);
+    if (count > max_native_tokens || count > (max_metadata - metadata.size() - 5) / digest_bytes) {
+        throw std::invalid_argument("Invalid LMCache prefix lookup metadata");
+    }
+    append_number(metadata, 4, count);
+    append_number(metadata, 1, static_cast<std::uint64_t>(draft));
+    keys.append_hex_keys(metadata);
     const Connection connection(config_);
     connection.request(Operation::lookup_prefix, metadata);
     const auto [status, size] = connection.response_header();
     constexpr std::size_t lead = 12;
     constexpr std::size_t entry = 5;
-    const auto count = digests.size() / 64;
     if (status != 0 || size < lead || (size - lead) % entry != 0 || (size - lead) / entry > count) {
         transport_error("invalid LMCache prefix coverage inventory frame");
     }

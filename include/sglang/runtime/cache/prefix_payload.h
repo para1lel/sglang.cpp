@@ -96,6 +96,8 @@ public:
     bool same_prefix(const PrefixCacheKeys& other, int end) const;
 
   private:
+    friend class LmCacheClient;
+    void append_hex_keys(std::string& output) const;
     const tokenizer::Sha256Digest& digest(int end) const;
     void append_row(int token, MropePosition position, std::string_view media, int feature_row);
 

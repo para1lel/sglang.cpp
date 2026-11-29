@@ -29,7 +29,7 @@ lmcache_api=()
 if [[ -f "$source/apps/server/batch_cache.cpp" ]]; then
     sources+=("$source/apps/server/batch_cache.cpp"
               "$source/apps/server/detail/batch_service_cache.cpp"
-              "$source"/src/runtime/cache/{lmcache_client,lmcache_prefix}.cpp
+              "$source/src/runtime/cache/lmcache_client.cpp"
               "$source"/src/runtime/cache/{prefix_cache_layout,prefix_payload}.cpp
               "$source/src/runtime/model/qwen_text_model.cpp")
     if [[ -f "$source/src/runtime/cache/lmcache_group.cpp" ]]; then

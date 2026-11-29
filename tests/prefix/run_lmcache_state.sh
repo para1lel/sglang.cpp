@@ -46,7 +46,7 @@ for name in "${names[@]}"; do
     "${CXX:-c++}" -std=c++17 -O3 -pthread -ffunction-sections -fdata-sections \
         -Iinclude -I"$toolkit/include" \
         "tests/prefix/lmcache_$name.cpp" tests/prefix/prefix_fixture.cpp \
-        src/runtime/cache/{lmcache_client,lmcache_group,lmcache_prefix}.cpp "${extra_sources[@]}" \
+        src/runtime/cache/{lmcache_client,lmcache_group}.cpp "${extra_sources[@]}" \
         -L"$build/lib" -L"$toolkit/lib" -L"$toolkit/lib/stubs" -L"$prefix/lib64" -L"$prefix/lib" \
         -Wl,-rpath,"$prefix/lib" -Wl,-rpath,"$toolkit/lib" -Wl,-rpath,"$prefix/lib64" \
         "${wrap[@]}" -Wl,--start-group -lsglang_decoder -lsglang_checkpoint -lsglang_cuda \

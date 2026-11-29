@@ -173,6 +173,26 @@ std::string PrefixCacheKeys::key(int end) const {
     return tokenizer::format_sha256(digest(end));
 }
 
+void PrefixCacheKeys::append_hex_keys(std::string& output) const {
+    constexpr std::string_view hex = "0123456789abcdef";
+    constexpr std::size_t width = 2 * tokenizer::Sha256Digest{}.size();
+    const auto offset = output.size();
+    const auto bytes = static_cast<std::size_t>(cacheable_tokens()) * width;
+    output.resize(offset + bytes);
+    char* out = output.data() + output.size();
+    for (const auto* keys = this; keys != nullptr; keys = keys->prefix_.get()) {
+        const std::size_t first = keys->prefix_ ? 0 : 1;
+        for (std::size_t i = keys->keys_.size(); i > first;) {
+            out -= width;
+            std::size_t column = 0;
+            for (const unsigned char byte : keys->keys_[--i]) {
+                out[column++] = hex[byte >> 4];
+                out[column++] = hex[byte & 0xf];
+            }
+        }
+    }
+}
+
 void PrefixCacheKeys::append(int token) {
     if (tokens_ == cacheable_tokens()) {
         append_row(token, {next_position_, next_position_, next_position_}, {}, -1);

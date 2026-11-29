@@ -14,7 +14,7 @@ service_sources=(
     "$tests/service_decoder.cpp"
     "$source"/apps/server/{batch_service,batch_cache}.cpp
     "$source"/apps/server/detail/{batch_service_cache,batch_state,batch_trace,text_stop}.cpp
-    "$source"/src/runtime/cache/{lmcache_client,lmcache_group,lmcache_prefix}.cpp
+    "$source"/src/runtime/cache/{lmcache_client,lmcache_group}.cpp
     "$source"/src/runtime/cache/{prefix_cache_layout,prefix_payload}.cpp
     "$source"/src/runtime/execution/{batch_admission_order,decoder_options}.cpp
     "$source/src/runtime/model/qwen_text_model.cpp"

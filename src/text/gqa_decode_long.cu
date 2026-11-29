@@ -178,7 +178,7 @@ struct alignas(1024) Shared {
     std::uint16_t value[value_slots][columns / tmem_swizzle][keys][tmem_swizzle];
     alignas(128) std::uint16_t probability[stages][members][keys];
     alignas(128) std::uint16_t residual[stages][members][keys];
-    float transposed[stages][keys][members + 1];
+    alignas(16) float transposed[stages][keys][members];
     RawTile raw[raw_stages];
     std::uint64_t raw_ready[2][raw_stages], raw_released[2][raw_stages];
     std::uint64_t key_ready[stages], value_ready[stages], scores[stages], probabilities[stages];
@@ -421,6 +421,11 @@ __device__ __forceinline__ void store_tensor(unsigned address, const float* valu
     tensor_store(address, bits);
 }
 
+__device__ __forceinline__ unsigned transpose_bank_mask(int token) {
+    const auto row = static_cast<unsigned>(token);
+    return ((row & 3U) << 3U) | (row & 4U);
+}
+
 __device__ void soften_chunk(Shared& shared, int slot, int visible, int member,
                              int phase, Online& state) {
     float values[keys / 4];
@@ -428,7 +433,8 @@ __device__ void soften_chunk(Shared& shared, int slot, int visible, int member,
     #pragma unroll
     for (int index = 0; index < keys / 4; ++index) {
         const int token = index * 4 + phase;
-        const float value = shared.transposed[slot][token][member] * log2_scale;
+        const auto column = static_cast<unsigned>(member) ^ transpose_bank_mask(token);
+        const float value = shared.transposed[slot][token][column] * log2_scale;
         state.bad |= token < visible && !isfinite(value);
         values[index] = token < visible ? value : -CUDART_INF_F;
         maximum = fmaxf(maximum, values[index]);
@@ -505,8 +511,13 @@ __device__ void softmax(Shared& shared, const LongRequest& request, int begin, i
         if (lane < key_rows_per_warp) {
             const int token = warp * key_rows_per_warp + lane;
             #pragma unroll
-            for (int query = 0; query < members; ++query) {
-                shared.transposed[slot][token][query] = row[query];
+            for (int query = 0; query < members; query += 4) {
+                const auto column = static_cast<unsigned>(query) ^ transpose_bank_mask(token);
+                auto* output = shared.transposed[slot][token] + column;
+                asm volatile(
+                    "st.shared.v4.f32 [%0], {%1, %2, %3, %4};" ::"r"(shared_address(output)),
+                    "f"(row[query]), "f"(row[query + 1]), "f"(row[query + 2]), "f"(row[query + 3])
+                    : "memory");
             }
         }
         __syncwarp();

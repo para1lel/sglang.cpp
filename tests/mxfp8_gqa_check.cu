@@ -41,12 +41,6 @@ using Byte = std::uint8_t;
 
 enum class KvKind { key, value };
 
-std::size_t scale_index(int page, int head, int slot, int group) {
-    const auto page_head = row_index(page, head, kv_heads);
-    return ((page_head * group_width + slot % group_width) *
-            (page_tokens / group_width) + slot / group_width) * groups + group;
-}
-
 double positive_e4m3(int code) {
     const int exponent = code / 8;
     const int fraction = code % 8;
@@ -143,6 +137,11 @@ void gqa_test::Graph::replay(cudaStream_t stream) const {
     check_cuda(cudaGraphLaunch(executable_, stream), "Replay attention graph");
 }
 
+gqa_test::Pages::Pages(std::vector<std::int32_t> indices, cudaStream_t stream)
+    : mapping(std::move(indices)) {
+    device.upload(mapping, stream);
+}
+
 sglang::Mxfp8PageTable gqa_test::Pages::view() const {
     return {device.get(), static_cast<int>(mapping.size())};
 }
@@ -151,11 +150,26 @@ std::size_t gqa_test::row_index(int token, int head, int heads) {
     return (static_cast<std::size_t>(token) * heads) + head;
 }
 
+std::size_t gqa_test::scale_index(std::size_t page_head, ScaleSlot slot) {
+    const auto lane = (page_head * group_width) + (slot.token % group_width);
+    const auto row = (lane * (page_tokens / group_width)) + (slot.token / group_width);
+    return (row * groups) + slot.group;
+}
+
+std::vector<std::int32_t> gqa_test::reverse_page_mapping(PageExtent extent) {
+    std::vector<std::int32_t> mapping(extent.capacity, std::numeric_limits<int>::max());
+    for (int page = 0; page < extent.used; ++page) {
+        mapping[page] = extent.capacity - 1 - page;
+    }
+    return mapping;
+}
+
 std::vector<__nv_bfloat16> gqa_test::download_prefill(const DeviceBuffer<__nv_bfloat16>& output,
-                                                      cudaStream_t stream, int guard) {
+                                                      cudaStream_t stream, int guard,
+                                                      const char* message) {
     const auto actual = output.download(stream);
     if (!poisoned(actual, 0, guard) || !poisoned(actual, actual.size() - guard, actual.size())) {
-        throw std::runtime_error("Multirow prefill overwrote an output guard");
+        throw std::runtime_error(message);
     }
     return {actual.begin() + guard, actual.end() - guard};
 }
@@ -249,9 +263,45 @@ std::vector<BFloat> gqa_test::make_queries(int start_token, int count) {
 
 namespace {
 
-std::vector<double> reference_attention(const std::vector<BFloat>& queries,
-                                        const Encoded& keys, const Encoded& values,
-                                        int start_token, int count) {
+template <class Kv>
+void reference_head(const BFloat* queries, ReferenceKv<Kv> cache, int kv_head,
+                    std::vector<double>& scores, int visible, Normalize normalize, double* result) {
+    for (int token = 0; token < visible; ++token) {
+        const auto kv_row = row_index(token, kv_head, kv_heads) * head_width;
+        double score = 0;
+        for (int channel = 0; channel < head_width; ++channel) {
+            score += __bfloat162float(queries[channel]) *
+                     static_cast<double>(cache.keys[kv_row + channel]);
+        }
+        scores[token] = score * softmax_scale;
+    }
+    const double maximum = *std::max_element(scores.begin(), scores.begin() + visible);
+    double denominator = 0;
+    for (int token = 0; token < visible; ++token) {
+        scores[token] = std::exp(scores[token] - maximum);
+        denominator += scores[token];
+    }
+    for (int token = 0; token < visible; ++token) {
+        const auto kv_row = row_index(token, kv_head, kv_heads) * head_width;
+        const double weight =
+            normalize == Normalize::weights ? scores[token] / denominator : scores[token];
+        for (int channel = 0; channel < head_width; ++channel) {
+            result[channel] += weight * cache.values[kv_row + channel];
+        }
+    }
+    if (normalize == Normalize::output) {
+        for (int channel = 0; channel < head_width; ++channel) {
+            result[channel] /= denominator;
+        }
+    }
+}
+
+}
+
+template <class Kv>
+std::vector<double> gqa_test::reference_attention(const std::vector<BFloat>& queries,
+                                                  ReferenceKv<Kv> cache, int start_token, int count,
+                                                  Normalize normalize) {
     std::vector<double> result(queries.size());
     std::vector<double> scores(start_token + count);
     for (int query = 0; query < count; ++query) {
@@ -259,40 +309,31 @@ std::vector<double> reference_attention(const std::vector<BFloat>& queries,
         for (int head = 0; head < query_heads; ++head) {
             const int kv_head = head / (query_heads / kv_heads);
             const auto query_row = row_index(query, head, query_heads) * head_width;
-            for (int token = 0; token < visible; ++token) {
-                const auto kv_row = row_index(token, kv_head, kv_heads) * head_width;
-                double score = 0;
-                for (int channel = 0; channel < head_width; ++channel) {
-                    score += __bfloat162float(queries[query_row + channel]) *
-                             keys.decoded[kv_row + channel];
-                }
-                scores[token] = score * softmax_scale;
-            }
-            const double maximum = *std::max_element(scores.begin(), scores.begin() + visible);
-            double denominator = 0;
-            for (int token = 0; token < visible; ++token) {
-                scores[token] = std::exp(scores[token] - maximum);
-                denominator += scores[token];
-            }
-            for (int token = 0; token < visible; ++token) {
-                const auto kv_row = row_index(token, kv_head, kv_heads) * head_width;
-                const double weight = scores[token] / denominator;
-                for (int channel = 0; channel < head_width; ++channel) {
-                    result[query_row + channel] += weight * values.decoded[kv_row + channel];
-                }
-            }
+            reference_head(queries.data() + query_row, cache, kv_head, scores, visible, normalize,
+                           result.data() + query_row);
         }
     }
     return result;
 }
 
-double output_tolerance(double expected) {
+template std::vector<double> gqa_test::reference_attention(const std::vector<BFloat>&,
+                                                           ReferenceKv<float>, int, int, Normalize);
+
+double gqa_test::output_tolerance(double expected) {
     const double magnitude = std::abs(expected);
     const int exponent = magnitude < std::numeric_limits<float>::min()
                              ? -126 : std::ilogb(magnitude);
     const double half_bfloat_ulp = std::ldexp(1.0, exponent - 8);
     constexpr double fp32_accumulation_allowance = 2e-5;
     return half_bfloat_ulp + fp32_accumulation_allowance * std::max(1.0, magnitude);
+}
+
+namespace {
+
+std::vector<double> reference_attention(const std::vector<BFloat>& queries, const Encoded& keys,
+                                        const Encoded& values, int first, int rows) {
+    const ReferenceKv<double> cache{keys.decoded.data(), values.decoded.data()};
+    return gqa_test::reference_attention(queries, cache, first, rows, Normalize::weights);
 }
 
 void check_reference_codes() {
@@ -372,7 +413,7 @@ public:
                 std::copy_n(encoded.data.begin() + logical_row * head_width, head_width,
                             expected_data_.begin() + physical_row * head_width);
                 for (int group = 0; group < groups; ++group) {
-                    expected_scales_[scale_index(page, head, slot, group)] =
+                    expected_scales_[scale_index(row_index(page, head, kv_heads), {slot, group})] =
                         encoded.scales[logical_row * groups + group];
                 }
             }
@@ -398,13 +439,18 @@ struct TestCache {
     CachePlane keys{"key"};
     CachePlane values{"value"};
 
+    void initialize(cudaStream_t stream) {
+        keys.initialize(stream);
+        values.initialize(stream);
+    }
+
     sglang::Mxfp8KvCache view() const {
         return {keys.data(), values.data(), keys.scales(), values.scales(), physical_pages};
     }
 };
 
 void check_append(const char* phase, TestCache& cache, const Pages& pages, const KvSequence& input,
-                  int first, int count, cudaStream_t stream) {
+                  int first, int count, cudaStream_t stream, bool report = true) {
     const auto offset = first * kv_elements_per_token;
     const auto elements = count * kv_elements_per_token;
     const DeviceBuffer<BFloat> keys(elements);
@@ -417,8 +463,10 @@ void check_append(const char* phase, TestCache& cache, const Pages& pages, const
     cache.values.record_append(input.encoded_values, pages, first, count);
     cache.keys.verify(phase, stream);
     cache.values.verify(phase, stream);
-    std::printf("%s verified interval [%d,%d) across %zu cache bytes\n",
-                phase, first, first + count, 2 * (payload_bytes + scale_bytes));
+    if (report) {
+        std::cout << phase << " verified interval [" << first << ',' << first + count << ") across "
+                  << 2 * (payload_bytes + scale_bytes) << " cache bytes\n";
+    }
 }
 
 void verify_attention(const char* phase, const std::vector<BFloat>& actual,
@@ -500,14 +548,9 @@ void check_score_tail(const DeviceBuffer<float>& scores, int position, cudaStrea
 
 void check_exact_decode(cudaStream_t stream) {
     TestCache cache;
-    cache.keys.initialize(stream);
-    cache.values.initialize(stream);
-    std::vector<std::int32_t> mapping(physical_pages, std::numeric_limits<int>::max());
-    for (int page = 0; page <= long_position / page_tokens; ++page) {
-        mapping[page] = physical_pages - 1 - page;
-    }
-    const Pages pages{std::move(mapping)};
-    pages.device.upload(pages.mapping.data(), stream);
+    cache.initialize(stream);
+    const Pages pages{reverse_page_mapping({physical_pages, (long_position / page_tokens) + 1}),
+                      stream};
     const KvSequence input(long_position + 1, 13);
     check_append("exact decode cache append", cache, pages, input, 0, long_position + 1, stream);
 
@@ -599,11 +642,9 @@ void run_check(const Stream& stream) {
     check_reference_codes();
     check_device();
     TestCache cache;
-    cache.keys.initialize(stream.get());
-    cache.values.initialize(stream.get());
+    cache.initialize(stream.get());
 
-    const Pages pages{{3, 1}};
-    pages.device.upload(pages.mapping.data(), stream.get());
+    const Pages pages{{3, 1}, stream.get()};
     const KvSequence original(decode_end, 0);
     check_append("prefix append", cache, pages, original, 0, prefix_tokens, stream.get());
     check_append("cross-page append", cache, pages, original, prefix_tokens,
@@ -613,8 +654,7 @@ void run_check(const Stream& stream) {
     check_append("decode append", cache, pages, original, prefill_end, 1, stream.get());
     check_attention("decode", cache, pages, original, decode_end, prefill_end, 1, stream.get());
 
-    const Pages reused{{1}};
-    reused.device.upload(reused.mapping.data(), stream.get());
+    const Pages reused{{1}, stream.get()};
     const KvSequence replacement(1, 9);
     check_append("reused page append", cache, reused, replacement, 0, 1, stream.get());
     check_attention("reused page decode", cache, reused, replacement, 1, 0, 1, stream.get());
@@ -631,9 +671,8 @@ void check_bound_cache(cudaStream_t stream) {
     const DeviceBuffer<float> scores(query_heads * score_capacity + 2);
     const sglang::decoder::ExactGqaWorkspace workspace{scores.get() + 1, score_capacity};
     TestCache first, second;
-    const Pages forward{{3, 1}}, reverse{{6, 2}};
-    forward.device.upload(forward.mapping.data(), stream);
-    reverse.device.upload(reverse.mapping.data(), stream);
+    const Pages forward{{3, 1}, stream};
+    const Pages reverse{{6, 2}, stream};
     const auto submit = [&] {
         const auto append = sglang::decoder::decode_kv_append(
             binding.get(), table.get(), position.get(), keys.get(), values.get(), stream);
@@ -651,14 +690,11 @@ void check_bound_cache(cudaStream_t stream) {
         auto& cache = trial % 2 ? second : first;
         const auto& pages = trial % 2 ? reverse : forward;
         auto& inactive = trial % 2 ? first : second;
-        for (auto* storage : {&first, &second}) {
-            storage->keys.initialize(stream);
-            storage->values.initialize(stream);
-        }
+        first.initialize(stream);
+        second.initialize(stream);
         const KvSequence input(last + 1, 17 + trial);
         TestCache oracle;
-        oracle.keys.initialize(stream);
-        oracle.values.initialize(stream);
+        oracle.initialize(stream);
         check_append("bound independent prefix", cache, pages, input, 0, last, stream);
         check_append("bound eager oracle", oracle, pages, input, 0, last + 1, stream);
         const auto cache_view = cache.view();
@@ -709,19 +745,10 @@ std::vector<double> append_finite_range_kv(const FiniteRangeCase& test, TestCach
                 __float2bfloat16_rn(test.key));
     std::fill_n(values.begin() + finite_range_page * page_elements, page_elements,
                 __float2bfloat16_rn(test.value));
-    const auto encoded_keys = encode_rows(keys);
-    const auto encoded_values = encode_rows(values);
-    const DeviceBuffer<BFloat> device_keys(elements);
-    const DeviceBuffer<BFloat> device_values(elements);
-    device_keys.upload(keys.data(), stream);
-    device_values.upload(values.data(), stream);
-    check_cuda(sglang::mxfp8_kv_append(cache.view(), pages.view(), 0, finite_range_tokens,
-                                      device_keys.get(), device_values.get(), stream), test.name);
-    cache.keys.record_append(encoded_keys, pages, 0, finite_range_tokens);
-    cache.values.record_append(encoded_values, pages, 0, finite_range_tokens);
-    cache.keys.verify(test.name, stream);
-    cache.values.verify(test.name, stream);
-    return reference_attention(queries, encoded_keys, encoded_values, finite_range_tokens - 1, 1);
+    const KvSequence input(std::move(keys), std::move(values));
+    check_append(test.name, cache, pages, input, 0, finite_range_tokens, stream, false);
+    return reference_attention(queries, input.encoded_keys, input.encoded_values,
+                               finite_range_tokens - 1, 1);
 }
 
 bool check_finite_output(const char* name, const char* route, const DeviceBuffer<BFloat>& output,
@@ -745,10 +772,9 @@ void check_finite_range_decode(cudaStream_t stream) {
         {"finite local value overflow", 1.0f, -8.0f, 0x1p125f},
     };
     TestCache cache;
-    cache.keys.initialize(stream);
-    cache.values.initialize(stream);
-    const Pages pages{{11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0}};
-    pages.device.upload(pages.mapping.data(), stream);
+    cache.initialize(stream);
+    constexpr int used_pages = finite_range_tokens / page_tokens;
+    const Pages pages{reverse_page_mapping({used_pages, used_pages}), stream};
     const DeviceBuffer<BFloat> queries(query_elements);
     const DeviceBuffer<BFloat> output(query_elements);
     const DeviceBuffer<float> scores(workspace_bytes / sizeof(float));
@@ -818,11 +844,9 @@ void check_ordered_multirow_prefill(cudaStream_t stream) {
     constexpr int causal_rows = changed_token - first;
     constexpr auto changed_offset = (changed_token * kv_heads + changed_head) * head_width
                                     + changed_group * group_width;
-    const Pages pages{{11, 3, 16, 1}};
-    pages.device.upload(pages.mapping.data(), stream);
+    const Pages pages{{11, 3, 16, 1}, stream};
     TestCache cache;
-    cache.keys.initialize(stream);
-    cache.values.initialize(stream);
+    cache.initialize(stream);
     const KvSequence original_kv(tokens, 0);
     auto values = original_kv.values;
     const auto host_queries = make_queries(first, rows);
@@ -873,11 +897,9 @@ void check_ordered_multirow_prefill(cudaStream_t stream) {
 
 void check_ordered_prefill_masked_score_overflow(cudaStream_t stream) {
     constexpr int rows = 65;
-    const Pages pages{{5}};
-    pages.device.upload(pages.mapping.data(), stream);
+    const Pages pages{{5}, stream};
     TestCache cache;
-    cache.keys.initialize(stream);
-    cache.values.initialize(stream);
+    cache.initialize(stream);
     std::vector<BFloat> keys(rows * kv_elements_per_token, __float2bfloat16_rn(0.0f));
     std::vector<BFloat> values(keys.size(), __float2bfloat16_rn(1.0f));
     const auto second_key = keys.begin() + kv_elements_per_token;

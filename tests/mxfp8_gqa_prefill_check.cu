@@ -29,8 +29,6 @@ constexpr int page_tokens = 128;
 constexpr int physical_pages = 18;
 constexpr int query_elements = query_heads * head_width;
 constexpr std::size_t kv_elements_per_token = kv_heads * head_width;
-constexpr std::size_t payload_bytes = physical_pages * sglang::mxfp8_payload_bytes_per_page;
-constexpr std::size_t scale_bytes = physical_pages * sglang::mxfp8_scale_bytes_per_page;
 
 unsigned check_grid(const Graph& graph, int visible, unsigned width) {
     std::size_t count = 0;
@@ -52,13 +50,16 @@ unsigned check_grid(const Graph& graph, int visible, unsigned width) {
 }
 
 struct RawCache {
-    DeviceBuffer<Byte> keys{payload_bytes};
-    DeviceBuffer<Byte> values{payload_bytes};
-    DeviceBuffer<Byte> key_scales{scale_bytes};
-    DeviceBuffer<Byte> value_scales{scale_bytes};
+    const int page_count = physical_pages;
+    const std::size_t payload = page_count * sglang::mxfp8_payload_bytes_per_page;
+    const std::size_t scales = page_count * sglang::mxfp8_scale_bytes_per_page;
+    DeviceBuffer<Byte> keys{payload};
+    DeviceBuffer<Byte> values{payload};
+    DeviceBuffer<Byte> key_scales{scales};
+    DeviceBuffer<Byte> value_scales{scales};
 
     sglang::Mxfp8KvCache view() const {
-        return {keys.get(), values.get(), key_scales.get(), value_scales.get(), physical_pages};
+        return {keys.get(), values.get(), key_scales.get(), value_scales.get(), page_count};
     }
 };
 
@@ -70,7 +71,7 @@ using sglang::decoder::paged_decode_gqa;
 constexpr int paged_lanes = 4;
 constexpr int paged_layers = 2;
 constexpr int paged_pages = 131;
-constexpr int paged_groups = 8;
+constexpr int group_width = sglang::mxfp8_group_size;
 constexpr int score_stride = paged_pages * page_tokens;
 constexpr int split_guard = 16;
 constexpr auto split_bytes = sglang::decoder::paged_decode_scratch_bytes;
@@ -104,22 +105,20 @@ struct PackedRows {
         std::fill(expected_payload.begin(), expected_payload.end(), attention_sentinel);
         std::fill(expected_scales.begin(), expected_scales.end(), attention_sentinel);
         logical.resize((position + 1) * kv_elements_per_token);
-        for (int token = 0; token <= position; ++token) {
+        const auto encode_token = [&](int token, bool appended) {
             const int page = pages[token / page_tokens];
             const int slot = token % page_tokens;
-            const bool appended = token == position;
             for (int head = 0; head < kv_heads; ++head) {
                 const auto logical_row = row_index(token, head, kv_heads) * head_width;
                 const auto payload_row = row_index(page * page_tokens + slot, head, kv_heads)
                                          * head_width;
-                for (int group = 0; group < paged_groups; ++group) {
+                for (int group = 0; group < sglang::mxfp8_groups; ++group) {
                     const auto exponent = static_cast<Byte>(appended ? (values ? 123 : 121) :
                         124 + (token * 7 + head * 3 + group + seed) % 4);
-                    const auto scale = ((((page * kv_heads + head) * 32 + slot % 32) * 4
-                                        + slot / 32) * paged_groups + group);
-                    expected_scales[scale] = exponent;
-                    for (int index = 0; index < 32; ++index) {
-                        const int channel = group * 32 + index;
+                    expected_scales[scale_index(row_index(page, head, kv_heads), {slot, group})] =
+                        exponent;
+                    for (int index = 0; index < group_width; ++index) {
+                        const int channel = (group * group_width) + index;
                         const int sample = (token * 13 + head * 31 + channel * 5
                                             + seed * (index + 1)) % 23;
                         const auto code = static_cast<Byte>(appended ? 0x78 :
@@ -130,22 +129,14 @@ struct PackedRows {
                     }
                 }
             }
+        };
+        for (int token = 0; token < position; ++token) {
+            encode_token(token, false);
         }
-        const auto last_page = pages[position / page_tokens];
-        const auto last_slot = position % page_tokens;
-        const auto last_payload = (last_page * page_tokens + last_slot) * kv_elements_per_token;
-        auto initial_payload = expected_payload;
-        auto initial_scales = expected_scales;
-        std::fill_n(initial_payload.begin() + last_payload, kv_elements_per_token,
-                    attention_sentinel);
-        for (int head = 0; head < kv_heads; ++head) {
-            const auto scale = (((last_page * kv_heads + head) * 32 + last_slot % 32) * 4
-                                + last_slot / 32) * paged_groups;
-            std::fill_n(initial_scales.begin() + scale, paged_groups, attention_sentinel);
-        }
-        payload.upload(initial_payload.data(), stream);
-        scales.upload(initial_scales.data(), stream);
+        payload.upload(expected_payload, stream);
+        scales.upload(expected_scales, stream);
         check_cuda(cudaStreamSynchronize(stream), "Complete paged prefix upload");
+        encode_token(position, true);
     }
 };
 
@@ -194,7 +185,8 @@ struct PagedSlot {
             binding.cache, binding.pages, binding.position, keys.get(), values.get(), stream);
     }
 
-    void prepare(const PagedBank& bank, PagedBinding& binding, cudaStream_t stream) {
+    void prepare(const PagedBank& bank, int position, cudaStream_t stream) const {
+        auto binding = bank.binding(position);
         if (paged_position(binding.position)) {
             binding.scores = {};
         } else if (aliased_scores(binding.position)) {
@@ -250,45 +242,11 @@ struct GdnBuffers {
     }
 };
 
-std::vector<double> paged_reference(const PagedBank& bank, int position) {
-    std::vector<double> expected(query_elements), scores(position + 1);
-    for (int head = 0; head < query_heads; ++head) {
-        const int kv_head = head / (query_heads / kv_heads);
-        const auto query = bank.queries.data() + head * head_width;
-        for (int token = 0; token <= position; ++token) {
-            const auto key = bank.keys.logical.data()
-                             + row_index(token, kv_head, kv_heads) * head_width;
-            double dot = 0;
-            for (int channel = 0; channel < head_width; ++channel) {
-                dot += __bfloat162float(query[channel]) * static_cast<double>(key[channel]);
-            }
-            scores[token] = dot / 16.0;
-        }
-        const double maximum = *std::max_element(scores.begin(), scores.end());
-        double denominator = 0;
-        for (int token = 0; token <= position; ++token) {
-            const auto value = bank.values.logical.data()
-                               + row_index(token, kv_head, kv_heads) * head_width;
-            const double weight = std::exp(scores[token] - maximum);
-            denominator += weight;
-            for (int channel = 0; channel < head_width; ++channel) {
-                expected[head * head_width + channel] += weight * value[channel];
-            }
-        }
-        for (int channel = 0; channel < head_width; ++channel) {
-            expected[head * head_width + channel] /= denominator;
-        }
-    }
-    return expected;
-}
-
 void verify_paged_fp64(const PagedBank& bank, int position, const std::vector<BFloat>& actual) {
-    const auto expected = paged_reference(bank, position);
+    const ReferenceKv<float> cache{bank.keys.logical.data(), bank.values.logical.data()};
+    const auto expected = reference_attention(bank.queries, cache, position, 1, Normalize::output);
     for (int index = 0; index < query_elements; ++index) {
-        const double magnitude = std::abs(expected[index]);
-        const int exponent = magnitude < std::numeric_limits<float>::min()
-                                 ? -126 : std::ilogb(magnitude);
-        const double tolerance = std::ldexp(1.0, exponent - 8) + 2e-5 * std::max(1.0, magnitude);
+        const double tolerance = output_tolerance(expected[index]);
         const double output = __bfloat162float(actual[index]);
         if (!std::isfinite(output) || std::abs(output - expected[index]) > tolerance) {
             std::fprintf(stderr, "Paged FP64 position=%d head=%d channel=%d got %.9g "
@@ -300,11 +258,7 @@ void verify_paged_fp64(const PagedBank& bank, int position, const std::vector<BF
 }
 
 std::vector<BFloat> paged_output(const PagedSlot& slot, cudaStream_t stream) {
-    const auto result = slot.output.download(stream);
-    if (!poisoned(result, 0, 1) || !poisoned(result, result.size() - 1, result.size())) {
-        throw std::runtime_error("Paged decode overwrote an output guard");
-    }
-    return {result.begin() + 1, result.end() - 1};
+    return download_prefill(slot.output, stream, 1, "Paged decode overwrote an output guard");
 }
 
 template <class Element>
@@ -416,13 +370,11 @@ void check_paged_replay(cudaStream_t stream) {
         const auto bank_index = [trial](int index) {
             return (index + trial * 3) % (paged_lanes * paged_layers);
         };
-        std::array<PagedBinding, paged_lanes * paged_layers> bindings{};
         for (int index = 0; index < paged_lanes * paged_layers; ++index) {
             const int position = positions[trial][index % paged_lanes];
             auto& bank = banks[bank_index(index)];
             bank.prepare(position, 9 + index + trial * 19, stream);
-            bindings[index] = bank.binding(position);
-            slots[index].prepare(bank, bindings[index], stream);
+            slots[index].prepare(bank, position, stream);
         }
         graph.replay(stream);
         for (int index = 0; index < paged_lanes * paged_layers; ++index) {
@@ -472,10 +424,7 @@ void check_paged_finite_range(cudaStream_t stream) {
     constexpr int first_hostile = hostile_kv_head * heads_per_kv;
     const PagedBank bank;
     const std::array<PagedSlot, paged_lanes> slots;
-    std::vector<std::int32_t> mapping(paged_pages, std::numeric_limits<int>::max());
-    for (int page = 0; page <= position / page_tokens; ++page) {
-        mapping[page] = paged_pages - 1 - page;
-    }
+    const auto mapping = reverse_page_mapping({paged_pages, (position / page_tokens) + 1});
     bank.page_table.upload(mapping.data(), stream);
     const auto binding = bank.binding(position);
     auto active = binding;
@@ -592,29 +541,20 @@ void check_ordered_prefill_extent(cudaStream_t stream) {
     constexpr int limit = 8192;
     constexpr int page_count = limit / page_tokens + 1;
     constexpr int rows = 64;
-    std::vector<std::int32_t> mapping(page_count);
-    for (int index = 0; index < page_count; ++index) {
-        mapping[index] = page_count - 1 - index;
-    }
-    const Pages pages{std::move(mapping)};
-    pages.device.upload(pages.mapping.data(), stream);
-    constexpr auto payload = page_count * sglang::mxfp8_payload_bytes_per_page;
-    constexpr auto scales = page_count * sglang::mxfp8_scale_bytes_per_page;
-    const DeviceBuffer<Byte> keys(payload), values(payload);
-    const DeviceBuffer<Byte> key_scales(scales), value_scales(scales);
-    keys.fill(0x38, stream);
-    values.fill(0x38, stream);
-    key_scales.fill(127, stream);
-    value_scales.fill(127, stream);
-    const sglang::Mxfp8KvCache cache{keys.get(), values.get(), key_scales.get(), value_scales.get(),
-                                   page_count};
+    const Pages pages{reverse_page_mapping({page_count, page_count}), stream};
+    const RawCache raw{page_count};
+    raw.keys.fill(0x38, stream);
+    raw.values.fill(0x38, stream);
+    raw.key_scales.fill(127, stream);
+    raw.value_scales.fill(127, stream);
+    const auto cache = raw.view();
     constexpr int masked_rows = 135;
     for (const auto [first, count] : {
              std::pair{128, 1}, {31, 63}, {31, 64}, {31, 66}, {31, 127}, {31, 128},
              {31, 129}, {31, 130}, {limit - rows, rows}, {limit - rows + 1, rows},
              {page_tokens - 1, masked_rows}}) {
         if (count == masked_rows) {
-            poison_unused_values(values.get(), page_count, first + count, stream);
+            poison_unused_values(raw.values.get(), page_count, first + count, stream);
         }
         const auto host_queries = make_queries(first, count);
         const DeviceBuffer<BFloat> queries(host_queries.size());
@@ -639,16 +579,14 @@ void check_ordered_prefill_extent(cudaStream_t stream) {
 void check_ordered_prefill_precision(cudaStream_t stream) {
     constexpr int rows = page_tokens;
     constexpr auto elements = rows * query_elements;
-    const Pages pages{{5}};
-    pages.device.upload(pages.mapping.data(), stream);
+    const Pages pages{{5}, stream};
     const RawCache cache;
     const auto view = cache.view();
     const DeviceBuffer<BFloat> queries(elements);
     const DeviceBuffer<BFloat> output(elements + 2 * prefill_guard);
     queries.fill(0, stream);
-    check_cuda(cudaMemsetAsync(view.key_payload, 0, payload_bytes, stream), "Clear boundary keys");
-    check_cuda(cudaMemsetAsync(view.key_scales, 127, scale_bytes, stream),
-               "Set boundary key scales");
+    cache.keys.fill(0, stream);
+    cache.key_scales.fill(127, stream);
     const auto first_payload = view.value_payload
                                + pages.mapping.front() * page_tokens * kv_elements_per_token;
     for (const Byte scale : {0, 48, 127, 160, 252, 255}) {
@@ -656,10 +594,8 @@ void check_ordered_prefill_precision(cudaStream_t stream) {
         const bool rounding = scale == 48 || scale == 127 || scale == 160;
         const Byte background = sparse ? 0 : 0x38;
         const Byte leading = sparse ? 0x01 : rounding ? 0x39 : background;
-        check_cuda(cudaMemsetAsync(view.value_payload, background, payload_bytes, stream),
-                   "Set boundary value payload");
-        check_cuda(cudaMemsetAsync(view.value_scales, scale, scale_bytes, stream),
-                   "Set boundary value scales");
+        cache.values.fill(background, stream);
+        cache.value_scales.fill(scale, stream);
         check_cuda(cudaMemsetAsync(first_payload, leading, kv_elements_per_token, stream),
                    "Set leading token payload");
         output.fill(attention_sentinel, stream);
@@ -695,29 +631,24 @@ void check_ordered_prefill_score_overflow(cudaStream_t stream) {
         std::pair{131072, 2U}, std::pair{131073, 2U},
     };
     constexpr int page_count = (cases.back().first + page_tokens - 1) / page_tokens;
-    constexpr auto payload = page_count * sglang::mxfp8_payload_bytes_per_page;
-    constexpr auto scales = page_count * sglang::mxfp8_scale_bytes_per_page;
-    std::vector<std::int32_t> mapping(page_count);
-    std::generate(mapping.rbegin(), mapping.rend(), [page = 0]() mutable { return page++; });
-    const Pages pages{std::move(mapping)};
-    pages.device.upload(pages.mapping.data(), stream);
-    const DeviceBuffer<Byte> keys(payload), values(payload), unaligned_keys(payload + 1);
-    const DeviceBuffer<Byte> key_scales(scales), value_scales(scales);
-    const sglang::Mxfp8KvCache view{keys.get(), values.get(), key_scales.get(), value_scales.get(),
-                                  page_count};
+    const Pages pages{reverse_page_mapping({page_count, page_count}), stream};
+    const RawCache cache{page_count};
+    const DeviceBuffer<Byte> unaligned_keys(cache.payload + 1);
+    const auto view = cache.view();
     const auto offset = pages.mapping.front() * sglang::mxfp8_payload_bytes_per_page;
-    keys.fill(0, stream);
-    key_scales.fill(127, stream);
-    values.fill(0x38, stream);
-    value_scales.fill(127, stream);
+    cache.keys.fill(0, stream);
+    cache.key_scales.fill(127, stream);
+    cache.values.fill(0x38, stream);
+    cache.value_scales.fill(127, stream);
     check_cuda(cudaMemsetAsync(view.key_payload + offset, 0x58, head_width, stream),
                "Set leading overflow key");
     check_cuda(cudaMemsetAsync(view.value_payload + offset, 0x40, head_width, stream),
                "Set leading overflow value");
     auto control = view;
     control.key_payload = unaligned_keys.get() + 1;
-    check_cuda(cudaMemcpyAsync(control.key_payload, keys.get(), payload,
-                               cudaMemcpyDeviceToDevice, stream), "Copy unaligned overflow keys");
+    check_cuda(cudaMemcpyAsync(control.key_payload, view.key_payload, cache.payload,
+                               cudaMemcpyDeviceToDevice, stream),
+               "Copy unaligned overflow keys");
     std::vector<BFloat> input(rows * query_elements, __float2bfloat16_rn(0.0f));
     for (int row = 0; row < rows; ++row) {
         std::fill_n(&input[row * query_elements], head_width, __float2bfloat16_rn(0x1p126f));

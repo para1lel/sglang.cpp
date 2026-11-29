@@ -57,6 +57,8 @@ class Graph {
 };
 
 struct Pages {
+    Pages(std::vector<std::int32_t> indices, cudaStream_t stream);
+
     const std::vector<std::int32_t> mapping;
     DeviceBuffer<std::int32_t> device{mapping.size()};
 
@@ -73,8 +75,10 @@ void require_same(const std::vector<Element>& actual, const std::vector<Element>
 template <class Element>
 bool poisoned(const std::vector<Element>& data, std::size_t first, std::size_t end);
 
-std::vector<__nv_bfloat16> download_prefill(const DeviceBuffer<__nv_bfloat16>& output,
-                                            cudaStream_t stream, int guard = prefill_guard);
+std::vector<__nv_bfloat16>
+download_prefill(const DeviceBuffer<__nv_bfloat16>& output, cudaStream_t stream,
+                 int guard = prefill_guard,
+                 const char* message = "Multirow prefill overwrote an output guard");
 std::vector<__nv_bfloat16> make_queries(int start_token, int count);
 double decode_value(std::uint8_t code, std::uint8_t scale);
 void check_bound_gdn(cudaStream_t stream);
@@ -85,6 +89,31 @@ void verify_ordered_prefill(const char* phase, sglang::Mxfp8KvCache cache,
                             cudaStream_t stream);
 
 std::size_t row_index(int token, int head, int heads);
+struct ScaleSlot {
+    int token;
+    int group;
+};
+
+struct PageExtent {
+    int capacity;
+    int used;
+};
+
+std::size_t scale_index(std::size_t page_head, ScaleSlot slot);
+std::vector<std::int32_t> reverse_page_mapping(PageExtent extent);
+
+enum class Normalize { weights, output };
+
+template <class Kv> struct ReferenceKv {
+    const Kv* keys;
+    const Kv* values;
+};
+
+template <class Kv>
+std::vector<double> reference_attention(const std::vector<__nv_bfloat16>& queries,
+                                        ReferenceKv<Kv> cache, int start_token, int count,
+                                        Normalize normalize);
+double output_tolerance(double expected);
 
 void check_flash_prefill(cudaStream_t stream, bool repair_only = false);
 void check_mixed_grouped_prefill(cudaStream_t stream);

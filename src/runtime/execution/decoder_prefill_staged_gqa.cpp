@@ -92,6 +92,8 @@ bool prefill_causal_group_gqa(const Chunk& chunk, const GqaLayer& layer, int ban
     constexpr int long_context = staged_prefill_batch_long_max_position + tile_rows;
     const auto& first = grants[0];
     const bool resident = chunk.long_staging.resident && first.media == nullptr &&
+                          first.request->cached_gqa_tokens >= staged_serial_min_position &&
+                          first.position >= staged_serial_min_position &&
                           wants_resident_gqa_staging(first.request->cached_gqa_tokens,
                                                      first.position, count * tile_rows);
     const int rows = count * tile_rows;

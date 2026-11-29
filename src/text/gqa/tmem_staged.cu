@@ -613,7 +613,7 @@ std::optional<cudaError_t> decoder::try_long_serial_staged_paged_prefill(
 std::optional<cudaError_t>
 decoder::try_resident_staged_paged_prefill(const PagedPrefillSequence& sequence,
                                            cudaStream_t stream, PairedPrefillScratch scratch) {
-    if (sequence.position < staged_serial_min_position) {
+    if (sequence.position < staged_resident_min_position) {
         return std::nullopt;
     }
     return launch_staged_requests<1, true, true, true>(&sequence, stream, scratch);

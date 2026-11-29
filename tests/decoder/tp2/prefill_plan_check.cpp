@@ -240,9 +240,35 @@ void check_resident_extents() {
              staging.preferred.resident && staging.fallback.resident,
          "Resident-only partial staging changed its prior extent");
 }
+
+void check_earlier_resident_staging() {
+    const DeviceScope device(0);
+    Request request(0);
+    request.cached_gqa_tokens = 16383;
+    PrefillGrant grant{&request, nullptr, 16384, 384, 1024, 384, nullptr, nullptr};
+    need(plan_prefill_gqa_staging(0, &grant, 1).preferred.visible == 0,
+         "Resident staging requires restored context at the residency floor");
+    request.cached_gqa_tokens = 16384;
+    need(!wants_resident_gqa_staging(16384, 16383, 384) &&
+             !wants_resident_gqa_staging(16384, 16384, 383) &&
+             wants_resident_gqa_staging(16384, 16384, 384),
+         "Resident staging changed its position or row boundary");
+    const auto staging = plan_prefill_gqa_staging(0, &grant, 1);
+    need(staging.preferred.visible == 16768 && staging.preferred.resident &&
+             staging.fallback.visible == 0 && !staging.fallback.resident,
+         "Earlier resident staging must preserve the fallback without staging");
+    request.cached_gqa_tokens = 32767;
+    grant.position = 32767;
+    grant.rows = 1024;
+    const auto legacy = plan_prefill_gqa_staging(33791, &grant, 1);
+    need(legacy.preferred.visible == 33791 && legacy.preferred.resident &&
+             legacy.fallback.visible == 33791 && !legacy.fallback.resident,
+         "Earlier resident staging changed the legacy serial allocation");
+}
 }
 
 void check_tp2_prefill_plan() {
+    check_earlier_resident_staging();
     const std::vector<Input> short_pair{{128, 0, 128}, {128, 13, 129}};
     run(short_pair, {{'S', 0, 0, 256, 2, {}}});
     run(short_pair, {}, min_partial_prefill_rows);

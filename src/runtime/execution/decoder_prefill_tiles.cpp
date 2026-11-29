@@ -331,7 +331,8 @@ void Chunk::gqa_read(Mxfp8KvCache cache, Mxfp8PageTable pages, PairedPrefillScra
         if (long_staging.resident && mrope == nullptr &&
             wants_resident_gqa_staging(cached_gqa_tokens, position, rows)) {
             staged = try_resident_staged_paged_prefill(sequence, stream, long_staging.scratch);
-        } else {
+        }
+        if (!staged) {
             staged = try_long_serial_staged_paged_prefill(sequence, stream, long_staging.scratch);
         }
     }

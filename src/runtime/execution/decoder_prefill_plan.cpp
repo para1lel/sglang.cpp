@@ -151,6 +151,8 @@ struct ProjectionCursor {
         const int start = position(source);
         return resident && tiles >= 3 && has_tile(source) && grant.media == nullptr &&
                grant.request != nullptr && start % batch_prefill_tile_rows == 0 &&
+               grant.request->cached_gqa_tokens >= staged_serial_min_position &&
+               start >= staged_serial_min_position &&
                wants_resident_gqa_staging(grant.request->cached_gqa_tokens, start,
                                           tiles * batch_prefill_tile_rows);
     }
@@ -248,39 +250,46 @@ int long_serial_visible(const PrefillGrant* grants, int count, bool grouped) {
 }
 
 bool wants_resident_gqa_staging(int cached_tokens, int position, int rows) {
-    return cached_tokens >= staged_serial_min_position && position >= staged_serial_min_position &&
-           rows >= staged_resident_min_rows && position <= text_attention_max_tokens - rows;
+    return cached_tokens >= staged_resident_min_position &&
+           position >= staged_resident_min_position && rows >= staged_resident_min_rows &&
+           position <= text_attention_max_tokens - rows;
 }
 
 namespace {
 
-int resident_gqa_extent(int min_rows, const PrefillGrant* grants, int count) {
+int resident_gqa_extent(int min_position, int min_rows, const PrefillGrant* grants, int count) {
     int visible = 0;
     for (int index = 0; index < count; ++index) {
         const auto& grant = grants[index];
-        if (grant.request == nullptr || grant.media != nullptr || grant.tile_rows < min_rows)
+        if (grant.request == nullptr || grant.media != nullptr || grant.tile_rows < min_rows ||
+            grant.request->cached_gqa_tokens < min_position)
             continue;
         const int tail = grant.rows % grant.tile_rows;
         const int rows = tail >= min_rows ? tail : grant.tile_rows;
         const int end = grant.position + grant.rows - (tail < min_rows ? tail : 0);
-        if (end - grant.position >= rows &&
-            wants_resident_gqa_staging(grant.request->cached_gqa_tokens, end - rows, rows)) {
+        if (end - grant.position >= rows && end - rows >= min_position &&
+            end <= text_attention_max_tokens) {
             visible = std::max(visible, end);
         }
     }
     return visible;
 }
-
 }
 
 PrefillStagingPlan plan_prefill_gqa_staging(int serial_visible, const PrefillGrant* grants,
                                             int count) {
-    const int resident = resident_gqa_extent(staged_resident_min_rows, grants, count);
-    const int existing = resident_gqa_extent(staged_serial_min_rows, grants, count);
-    const int original = existing == 0 && serial_visible == 0 ? resident : existing;
+    const int existing =
+        resident_gqa_extent(staged_serial_min_position, staged_resident_min_rows, grants, count);
+    const int existing_full =
+        resident_gqa_extent(staged_serial_min_position, staged_serial_min_rows, grants, count);
+    const int fallback = existing_full == 0 && serial_visible == 0 ? existing : existing_full;
+    const int resident = existing != 0
+                             ? existing
+                             : resident_gqa_extent(staged_resident_min_position,
+                                                   staged_resident_min_rows, grants, count);
     return {
         {std::max(resident, serial_visible), resident != 0},
-        {std::max(original, serial_visible), original != 0},
+        {std::max(fallback, serial_visible), fallback != 0},
     };
 }
 

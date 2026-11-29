@@ -23,6 +23,7 @@ CHECKER = ROOT / ".agents/checks/check_rules.py"
 GATE_POLICY = ".agents/gates.json"
 EXAMPLE_SKILL = "---\nname: example\ndescription: Example.\ndisable-model-invocation: true\n---\n"
 EXPLICIT_SKILL_POLICY = "policy:\n  allow_implicit_invocation: false\n"
+FIXTURE_AUTHOR = ("-c", "user.name=Gate fixture", "-c", "user.email=fixture@example.invalid")
 
 
 def clean_environment(index: Path | None = None) -> dict[str, str]:
@@ -121,9 +122,12 @@ class GateRepository:
     def write(self, name: str | Path, contents: str) -> None:
         write_fixture(self.root, name, contents)
 
-    def stage(self, files: dict[str, str]) -> None:
+    def write_all(self, files: dict[str, str]) -> None:
         for name, contents in files.items():
             self.write(name, contents)
+
+    def stage(self, files: dict[str, str]) -> None:
+        self.write_all(files)
         self.git("add", "--", *files)
 
     def hook(
@@ -159,12 +163,10 @@ class GateRepository:
         self, files: dict[str, str], *, unstaged: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
         self.stage(files)
-        if unstaged is not None:
-            for name, contents in unstaged.items():
-                self.write(name, contents)
+        self.write_all(unstaged or {})
         return self.hook()
 
-    def stage_formatted(self, name: str, source: str) -> None:
+    def formatted_hook(self, name: str, source: str) -> subprocess.CompletedProcess[str]:
         result = run_fixture(
             ["clang-format", f"--assume-filename={name}"], cwd=self.root, source=source
         )
@@ -172,6 +174,7 @@ class GateRepository:
         self.write(name, result.stdout)
         assert_passed(run_fixture(["clang-format", "--dry-run", "--Werror", name], cwd=self.root))
         self.git("add", name)
+        return self.hook()
 
 
 def gate_policy() -> dict[str, Any]:
@@ -207,21 +210,11 @@ def seed_repository(
         if style:
             assert len(policy["checks"]) == 1
     repo.write(GATE_POLICY, json.dumps(policy, indent=2) + "\n")
-    if files is not None:
-        for name, contents in files.items():
-            repo.write(name, contents)
+    repo.write_all(files or {})
     repo.git("add", "--all")
     if commit:
         repo.git(
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "user.name=Gate fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "Seed gate fixture",
+            "-c", "core.hooksPath=/dev/null", *FIXTURE_AUTHOR, "commit", "-qm", "Seed gate fixture"
         )
     return repo
 
@@ -284,21 +277,24 @@ def test_header_rule_rejects_retained_internal_definition(alternate_index: GateR
     assert_header_rejected(alternate_index.hook(), "src/legacy.h")
 
 
-def test_header_rule_ignores_generated_and_unselected_headers(
-    alternate_index: GateRepository,
+@pytest.mark.parametrize(
+    ("staged", "worktree"),
+    [
+        ({}, {"build/generated.hpp": "int generated() { return 7; }\n"}),
+        ({"src/new.cuh": "#pragma once\nint declared();\n"}, {}),
+        ({"tests/probe.ipp": "#pragma once\nint declared();\n"}, {}),
+        ({"tools/probe.tpp": "#pragma once\nint declared();\n"}, {}),
+    ],
+    ids=["generated-header", "cuda-header", "implementation-header", "template-header"],
+)
+def test_header_rule_accepts_selected_declarations(
+    alternate_index: GateRepository, staged: dict[str, str], worktree: dict[str, str]
 ) -> None:
     alternate_index.git("rm", "--cached", "src/legacy.h")
-    alternate_index.write("build/generated.hpp", "int generated() { return 7; }\n")
+    if staged:
+        alternate_index.stage(staged)
+    alternate_index.write_all(worktree)
     assert_passed(alternate_index.hook())
-    assert (alternate_index.root / "src/legacy.h").is_file()
-
-
-@pytest.mark.parametrize("path", ["src/new.cuh", "tests/probe.ipp", "tools/probe.tpp"])
-def test_header_rule_accepts_internal_declarations(
-    alternate_index: GateRepository, path: str
-) -> None:
-    alternate_index.git("rm", "--cached", "src/legacy.h")
-    assert_passed(alternate_index.staged_hook({path: "#pragma once\nint declared();\n"}))
     assert (alternate_index.root / "src/legacy.h").is_file()
 
 
@@ -496,35 +492,26 @@ ROOT_SOURCES = {"root.cpp": "int main() {\n    return 0;\n}\n", "root.py": "valu
 
 
 STYLE_CASES = [
-    (
-        "root.c",
-        "int main(void) {\n    return 0;\n}\n",
-        "int main(void){\n    return 0;\n}\n",
-        "int broken( ;\n",
-    ),
-    (
-        "root.cpp",
-        "int main() {\n    return 0;\n}\n",
-        "int main(){\n    return 0;\n}\n",
-        "int broken( ;\n",
-    ),
+    ("root.c", "int main(void) {\n    return 0;\n}\n", " {", "int broken( ;\n"),
+    ("root.cpp", ROOT_SOURCES["root.cpp"], " {", "int broken( ;\n"),
     (
         "root.cu",
         "[[maybe_unused]] static __global__ void sync_threads() {\n    __syncthreads();\n}\n",
-        "[[maybe_unused]] static __global__ void sync_threads(){\n    __syncthreads();\n}\n",
+        " {",
         "__global__ void broken( ;\n",
     ),
-    ("root.py", "value = 42\n", "value=42\n", "def broken(:\n"),
+    ("root.py", ROOT_SOURCES["root.py"], " = ", "def broken(:\n"),
 ]
 
 
 @pytest.mark.parametrize(
-    ("name", "clean", "dirty", "malformed"), STYLE_CASES, ids=[case[0] for case in STYLE_CASES]
+    ("name", "clean", "separator", "malformed"), STYLE_CASES, ids=[case[0] for case in STYLE_CASES]
 )
 def test_staged_format_and_syntax(
-    style_repository: GateRepository, name: str, clean: str, dirty: str, malformed: str
+    style_repository: GateRepository, name: str, clean: str, separator: str, malformed: str
 ) -> None:
     repo = style_repository.alternate()
+    dirty = clean.replace(separator, separator.strip(), 1)
     assert_passed(repo.staged_hook({name: clean}, unstaged={name: dirty}))
     assert_format_rejected(repo.staged_hook({name: dirty}, unstaged={name: clean}), name)
     output = assert_rejected(repo.staged_hook({name: malformed}, unstaged={name: clean}), name)
@@ -712,57 +699,6 @@ def test_staged_deletion_reports_new_diagnostic_on_untouched_line(
     repo = seed_repository(tmp_path, {name: before}, style=True)
     result = repo.staged_hook({name: before.replace(removed, "")}, unstaged={name: before})
     assert_rejected(result, name, diagnostic)
-
-
-def test_staged_cpp_analyzer_rejects_formatted_null_dereference(tmp_path: Path) -> None:
-    header = (
-        "#pragma once\n#include <filesystem>\n"
-        "bool checkpoint_exists(const std::filesystem::path&);\n"
-    )
-    repo = seed_repository(tmp_path, {"checkpoint_probe.h": header}, style=True)
-    name = "checkpoint_probe.cpp"
-    source = (
-        '#include "checkpoint_probe.h"\n'
-        "#include <system_error>\n\n"
-        "bool checkpoint_exists(const std::filesystem::path& path) {\n"
-        "    std::error_code error;\n"
-        "    return std::filesystem::is_regular_file(path, error) && !error;\n"
-        "}\n"
-    )
-    repo.stage_formatted(name, source)
-    assert_passed(repo.hook())
-
-    source += "\nint invalid_metadata() { int* value = nullptr; return *value; }\n"
-    repo.stage_formatted(name, source)
-    assert_rejected(repo.hook(), name, "clang-analyzer-core.NullDereference")
-
-
-def test_staged_cuda_analyzes_device_branch_with_cuda_13_4(tmp_path: Path) -> None:
-    header = "#pragma once\nvoid launch_lane(int* output);\n"
-    repo = seed_repository(tmp_path, {"src/probe_sm100.h": header}, style=True)
-    name = "src/probe_sm100.cu"
-    guarded_ptx = '    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");\n'
-    source = (
-        '#include "probe_sm100.h"\n'
-        "#include <cuda_fp8.h>\n"
-        "#include <cuda_runtime.h>\n\n"
-        "static_assert(CUDART_VERSION == 13040);\n\n"
-        "static __global__ void store_lane(int* output) {\n"
-        "    unsigned int lane = 0;\n"
-        '    asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane));\n'
-        "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000\n"
-        f"{guarded_ptx}#endif\n"
-        "    const __nv_fp8_e4m3 fp8(static_cast<float>(lane));\n"
-        "    *output = static_cast<int>(static_cast<float>(fp8));\n"
-        "}\n"
-        "void launch_lane(int* output) { store_lane<<<1, 1>>>(output); }\n"
-    )
-    repo.stage_formatted(name, source)
-    assert_passed(repo.hook())
-
-    defect = "    int* pointer = nullptr;\n    *pointer = static_cast<int>(lane);\n"
-    repo.stage_formatted(name, source.replace(guarded_ptx, guarded_ptx + defect))
-    assert_rejected(repo.hook(), name, "clang-analyzer-core.NullDereference")
 
 
 @pytest.mark.parametrize("selection", ["default", "relative"])

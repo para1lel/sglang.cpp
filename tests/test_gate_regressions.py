@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 from test_gate_contract import (
+    FIXTURE_AUTHOR,
     GateRepository,
     assert_header_rejected,
     assert_passed,
@@ -47,17 +48,6 @@ def test_staged_pure_virtual_destructor_is_a_declaration(tmp_path: Path) -> None
     assert_passed(repo.staged_hook({name: declaration}))
     definition = declaration.replace("= 0;", "= default;")
     assert_header_rejected(repo.staged_hook({name: definition}), name)
-
-
-def test_staged_delete_must_be_first_declaration(tmp_path: Path) -> None:
-    repo = seed_repository(tmp_path, style=True)
-    name = "probe.hpp"
-    declaration = "void probe(int) = delete;\n"
-    repo.stage_formatted(name, "void probe(double);\n" + declaration)
-    assert_passed(repo.hook())
-
-    repo.stage_formatted(name, "void probe(int);\n" + declaration)
-    assert_rejected(repo.hook(), name, "deleted definition must be first declaration")
 
 
 @pytest.mark.parametrize(
@@ -152,28 +142,91 @@ def test_staged_header_deletion_checks_macro_include_consumers(tmp_path: Path) -
     assert_rejected(repo.hook(), "probe.cpp:2:", "'probe.hpp' file not found")
 
 
-def test_staged_cuda_dynamic_shared_storage(tmp_path: Path) -> None:
-    repo = seed_repository(tmp_path, style=True)
-    name = "probe.cu"
-    source = (
-        "[[maybe_unused]] static __device__ int read_shared(int index) {\n"
-        "    alignas(1024) extern __shared__ unsigned char storage[];\n"
-        "    return storage[index];\n"
-        "}\n"
-    )
-    repo.stage_formatted(name, source)
-    assert_passed(repo.hook())
+class FormattedNativeCase(NamedTuple):
+    clean: str
+    broken: str
+    diagnostics: tuple[str, ...]
+    headers: dict[str, str] | None = None
+    forbidden: str | None = None
 
-    globals_source = "namespace host {\nint storage;\n}\n__device__ int device_storage;\n\n"
-    repo.stage_formatted(name, globals_source + source)
-    result = repo.hook()
-    assert_rejected(
-        result,
-        "probe.cu:2:5:",
-        "probe.cu:4:16:",
-        "cppcoreguidelines-avoid-non-const-global-variables",
-    )
-    assert "probe.cu:7:" not in result.stdout + result.stderr
+
+CHECKPOINT_SOURCE = (
+    '#include "checkpoint_probe.h"\n'
+    "#include <system_error>\n\n"
+    "bool checkpoint_exists(const std::filesystem::path& path) {\n"
+    "    std::error_code error;\n"
+    "    return std::filesystem::is_regular_file(path, error) && !error;\n"
+    "}\n"
+)
+GUARDED_PTX = '    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");\n'
+CUDA_LANE_SOURCE = (
+    '#include "probe_sm100.h"\n'
+    "#include <cuda_fp8.h>\n"
+    "#include <cuda_runtime.h>\n\n"
+    "static_assert(CUDART_VERSION == 13040);\n\n"
+    "static __global__ void store_lane(int* output) {\n"
+    "    unsigned int lane = 0;\n"
+    '    asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane));\n'
+    "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000\n"
+    f"{GUARDED_PTX}#endif\n"
+    "    const __nv_fp8_e4m3 fp8(static_cast<float>(lane));\n"
+    "    *output = static_cast<int>(static_cast<float>(fp8));\n"
+    "}\n"
+    "void launch_lane(int* output) { store_lane<<<1, 1>>>(output); }\n"
+)
+SHARED_STORAGE = (
+    "[[maybe_unused]] static __device__ int read_shared(int index) {\n"
+    "    alignas(1024) extern __shared__ unsigned char storage[];\n"
+    "    return storage[index];\n"
+    "}\n"
+)
+
+
+FORMATTED_NATIVE_CASES = {
+    "probe.hpp": FormattedNativeCase(
+        "void probe(double);\nvoid probe(int) = delete;\n",
+        "void probe(int);\nvoid probe(int) = delete;\n",
+        ("probe.hpp", "deleted definition must be first declaration"),
+    ),
+    "checkpoint_probe.cpp": FormattedNativeCase(
+        CHECKPOINT_SOURCE,
+        CHECKPOINT_SOURCE + "\nint invalid_metadata() { int* value = nullptr; return *value; }\n",
+        ("checkpoint_probe.cpp", "clang-analyzer-core.NullDereference"),
+        headers={
+            "checkpoint_probe.h": "#pragma once\n#include <filesystem>\n"
+            "bool checkpoint_exists(const std::filesystem::path&);\n",
+        },
+    ),
+    "src/probe_sm100.cu": FormattedNativeCase(
+        CUDA_LANE_SOURCE,
+        CUDA_LANE_SOURCE.replace(
+            GUARDED_PTX,
+            GUARDED_PTX + "    int* pointer = nullptr;\n    *pointer = static_cast<int>(lane);\n",
+        ),
+        ("src/probe_sm100.cu", "clang-analyzer-core.NullDereference"),
+        headers={"src/probe_sm100.h": "#pragma once\nvoid launch_lane(int* output);\n"},
+    ),
+    "probe.cu": FormattedNativeCase(
+        SHARED_STORAGE,
+        "namespace host {\nint storage;\n}\n__device__ int device_storage;\n\n" + SHARED_STORAGE,
+        (
+            "probe.cu:2:5:",
+            "probe.cu:4:16:",
+            "cppcoreguidelines-avoid-non-const-global-variables",
+        ),
+        forbidden="probe.cu:7:",
+    ),
+}
+
+
+@pytest.mark.parametrize("path", FORMATTED_NATIVE_CASES)
+def test_formatted_native_source_controls(tmp_path: Path, path: str) -> None:
+    case = FORMATTED_NATIVE_CASES[path]
+    repo = seed_repository(tmp_path, case.headers, style=True)
+    assert_passed(repo.formatted_hook(path, case.clean))
+    output = assert_rejected(repo.formatted_hook(path, case.broken), *case.diagnostics)
+    if case.forbidden is not None:
+        assert case.forbidden not in output
 
 
 def test_staged_hook_rejects_head_advance_during_change_selection(tmp_path: Path) -> None:
@@ -182,10 +235,7 @@ def test_staged_hook_rejects_head_advance_during_change_selection(tmp_path: Path
     repo.stage({"probe.py": "value = 1\n"})
     tree = repo.git("write-tree").strip()
     advanced = repo.git(
-        "-c",
-        "user.name=Gate fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
+        *FIXTURE_AUTHOR,
         "commit-tree",
         tree,
         "-p",

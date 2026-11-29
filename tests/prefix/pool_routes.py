@@ -296,8 +296,6 @@ def hold_backup(
             assert rank_receipt(old, world)[1] > 0, old
             if world == TP2:
                 assert_partial_rank_ack(witness, start, devices[0], len(prompt), old)
-            held = held_pending(witness)
-            assert delta(before, held, "prefix_backups_started_total") > 0, held
             follower = Stream(
                 witness, "pressure-peer", prompt, PEER_OUTPUT_ROWS, cache_salt="subject"
             )
@@ -305,6 +303,8 @@ def hold_backup(
             assert progress_ns > old["reply_ns"], old
             assert progress_rows > 0
             assert not gate.release.is_set(), old
+            held = held_pending(witness)
+            assert delta(before, held, "prefix_backups_started_total") > 0, held
         finally:
             gate.release.set()
         admission.result()

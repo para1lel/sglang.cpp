@@ -229,7 +229,7 @@ struct Family {
     bool unpinned(const Entry& entry) const;
     const Entry* get(const PrefixRankKeys& keys, int end, bool touch = false);
     const Entry* deepest(const PrefixRankKeys& keys, int maximum);
-    EntryHandle backup_candidate(bool checkpoint) const;
+    EntryHandle backup_candidate(bool checkpoint, const Entry* active = nullptr) const;
     void insert(EntryHandle entry, int key_end);
     void erase(EntryQueue::iterator position);
 };
@@ -260,9 +260,11 @@ const Entry* Family::deepest(const PrefixRankKeys& keys, int maximum) {
     return nullptr;
 }
 
-EntryHandle Family::backup_candidate(bool checkpoint) const {
+EntryHandle Family::backup_candidate(bool checkpoint, const Entry* active) const {
     EntryHandle candidate;
     for (const auto& entry : lru) {
+        if (entry.get() == active)
+            continue;
         const bool eligible = entry->io && !entry->attempted;
         if ((!checkpoint && !eligible) || !unpinned(*entry))
             continue;
@@ -352,6 +354,11 @@ void lookup_pages(Family& family, const PrefixRankKeys& keys, PrefixPages& outpu
             break;
     }
 }
+
+struct PrefixBackup {
+    std::size_t family = families;
+    EntryHandle entry;
+};
 }
 
 struct PrefixResidency::State {
@@ -363,12 +370,15 @@ struct PrefixResidency::State {
     State(State&&) = delete;
     State& operator=(State&&) = delete;
 
-    void run();
-    std::pair<std::size_t, EntryHandle> backup_candidate() const;
+    void run(bool checkpoint_only);
+    void stop_workers();
+    PrefixBackup backup_candidate() const;
+    bool transferring() const;
     bool backup_pending() const;
     bool should_back_up(std::size_t family) const;
     LmCacheStatus backup(std::size_t family, const Entry& entry) const;
-    Reclaim reclaim(std::size_t family);
+    bool schedule_checkpoint(Family& entries);
+    Reclaim reclaim(std::size_t family, bool blocking = false);
     bool evict(Family& family, bool backed);
     int free_slots(std::size_t family) const;
 
@@ -379,14 +389,16 @@ struct PrefixResidency::State {
     const std::shared_ptr<CheckpointSlab> checkpoints;
     mutable std::mutex mutex;
     std::condition_variable changed;
+    std::condition_variable checkpoint_requested;
     std::array<Family, families> resident;
     std::array<bool, families> pressure{};
-    EntryHandle transferring;
-    std::size_t transferring_family = families;
+    PrefixBackup primary;
+    PrefixBackup checkpoint;
     DecoderPrefixCacheStats counters;
     bool stopping = false;
     bool resetting = false;
     std::thread worker;
+    std::thread checkpoint_worker;
 };
 
 PrefixResidency::State::State(const std::vector<int>& selected, bool enabled, bool has_draft,
@@ -401,18 +413,33 @@ PrefixResidency::State::State(const std::vector<int>& selected, bool enabled, bo
                 : nullptr),
       checkpoints(enabled ? std::make_shared<CheckpointSlab>(selected, limits.checkpoints)
                           : nullptr) {
-    if (enabled)
-        worker = std::thread(&State::run, this);
+    if (enabled) {
+        try {
+            worker = std::thread(&State::run, this, false);
+            if (limits.checkpoints > 1)
+                checkpoint_worker = std::thread(&State::run, this, true);
+        } catch (...) {
+            stop_workers();
+            throw;
+        }
+    }
 }
 
 PrefixResidency::State::~State() {
+    stop_workers();
+}
+
+void PrefixResidency::State::stop_workers() {
     {
         const std::scoped_lock lock(mutex);
         stopping = true;
     }
     changed.notify_all();
+    checkpoint_requested.notify_one();
     if (worker.joinable())
         worker.join();
+    if (checkpoint_worker.joinable())
+        checkpoint_worker.join();
 }
 
 int PrefixResidency::State::free_slots(std::size_t family) const {
@@ -432,19 +459,23 @@ bool PrefixResidency::State::should_back_up(std::size_t family) const {
     return pressure[family] || (capacity > 0 && free_slots(family) < std::max(1, capacity / 8));
 }
 
-std::pair<std::size_t, EntryHandle> PrefixResidency::State::backup_candidate() const {
+PrefixBackup PrefixResidency::State::backup_candidate() const {
     if (resetting)
         return {};
     const std::array order = pressure[state_family]
                                  ? std::array{state_family, target_family, draft_family}
                                  : std::array{target_family, state_family, draft_family};
     for (const auto family : order) {
-        if (!should_back_up(family))
+        if ((family == state_family && checkpoint.entry) || !should_back_up(family))
             continue;
         if (auto entry = resident[family].backup_candidate(family == state_family))
             return {family, std::move(entry)};
     }
     return {};
+}
+
+bool PrefixResidency::State::transferring() const {
+    return primary.entry != nullptr || checkpoint.entry != nullptr;
 }
 
 LmCacheStatus PrefixResidency::State::backup(std::size_t family, const Entry& entry) const {
@@ -467,17 +498,19 @@ LmCacheStatus PrefixResidency::State::backup(std::size_t family, const Entry& en
     return entry.io->store(ranked_keys, ranked_views);
 }
 
-void PrefixResidency::State::run() {
+void PrefixResidency::State::run(bool checkpoint_only) {
+    auto& transfer = checkpoint_only ? checkpoint : primary;
+    auto& wake = checkpoint_only ? checkpoint_requested : changed;
     std::unique_lock lock(mutex);
     while (!stopping) {
-        auto [family, entry] =
-            transferring ? std::make_pair(transferring_family, transferring) : backup_candidate();
-        if (!entry) {
-            changed.wait(lock);
-            continue;
-        }
-        transferring = entry;
-        transferring_family = family;
+        wake.wait(lock, [&] {
+            if (!transfer.entry && !checkpoint_only && !stopping)
+                transfer = backup_candidate();
+            return stopping || transfer.entry != nullptr;
+        });
+        if (stopping)
+            return;
+        const auto& [family, entry] = transfer;
         entry->attempted = true;
         ++counters.backups_started;
         lock.unlock();
@@ -493,8 +526,7 @@ void PrefixResidency::State::run() {
             ++counters.backups_completed;
         else
             ++counters.backups_failed;
-        transferring.reset();
-        transferring_family = families;
+        transfer = {};
         changed.notify_all();
     }
 }
@@ -502,7 +534,7 @@ void PrefixResidency::State::run() {
 bool PrefixResidency::State::evict(Family& family, bool backed) {
     for (auto entry = family.lru.begin(); entry != family.lru.end(); ++entry) {
         const auto& victim = **entry;
-        if (*entry == transferring || victim.backed != backed ||
+        if (*entry == primary.entry || *entry == checkpoint.entry || victim.backed != backed ||
             (!backed && victim.io && !victim.attempted) || !family.unpinned(victim)) {
             continue;
         }
@@ -516,20 +548,44 @@ bool PrefixResidency::State::evict(Family& family, bool backed) {
     return false;
 }
 
-Reclaim PrefixResidency::State::reclaim(std::size_t family) {
+bool PrefixResidency::State::schedule_checkpoint(Family& entries) {
+    if (primary.entry && checkpoint.entry)
+        return false;
+    const auto* current =
+        primary.family == state_family ? primary.entry.get() : checkpoint.entry.get();
+    if (current != nullptr && !current->attempted)
+        return false;
+    auto entry = entries.backup_candidate(true, current);
+    if (!entry)
+        return false;
+    if (primary.entry) {
+        checkpoint = {state_family, std::move(entry)};
+        checkpoint_requested.notify_one();
+    } else {
+        primary = {state_family, std::move(entry)};
+    }
+    return true;
+}
+
+Reclaim PrefixResidency::State::reclaim(std::size_t family, bool blocking) {
     auto& entries = resident[family];
     if (evict(entries, true))
         return Reclaim::reclaimed;
     pressure[family] = true;
     changed.notify_all();
-    if (transferring_family == family)
+    const bool state = family == state_family;
+    const bool active = primary.family == family || checkpoint.family == family;
+    if (blocking && state && limits.checkpoints > 1 && transferring()) {
+        if (evict(entries, false))
+            return Reclaim::reclaimed;
+        if (schedule_checkpoint(entries))
+            return Reclaim::backup_pending;
+    }
+    if (active)
         return Reclaim::backup_pending;
-    if (auto candidate = entries.backup_candidate(family == state_family)) {
-        if (!transferring) {
-            transferring = std::move(candidate);
-            transferring_family = family;
-            transferring->attempted = true;
-        }
+    if (auto entry = entries.backup_candidate(state)) {
+        if (!primary.entry)
+            primary = {family, std::move(entry)};
         return Reclaim::backup_pending;
     }
     return evict(entries, false) ? Reclaim::reclaimed : Reclaim::exhausted;
@@ -664,7 +720,7 @@ PrefixSnapshots PrefixResidency::reserve_checkpoint(bool* transfer_pending) {
             state_->pressure[state_family] = false;
             return snapshots;
         }
-        const auto reclaimed = state_->reclaim(state_family);
+        const auto reclaimed = state_->reclaim(state_family, transfer_pending != nullptr);
         if (reclaimed != Reclaim::reclaimed) {
             if (transfer_pending != nullptr)
                 *transfer_pending = reclaimed == Reclaim::backup_pending;
@@ -675,8 +731,11 @@ PrefixSnapshots PrefixResidency::reserve_checkpoint(bool* transfer_pending) {
 
 void PrefixResidency::wait_for_checkpoint() {
     std::unique_lock lock(state_->mutex);
-    state_->changed.wait_for(lock, std::chrono::milliseconds(1),
-                             [&] { return state_->stopping || !state_->transferring; });
+    const auto finished = state_->counters.backups_completed + state_->counters.backups_failed;
+    state_->changed.wait_for(lock, std::chrono::milliseconds(1), [&] {
+        return state_->stopping || !state_->transferring() ||
+               state_->counters.backups_completed + state_->counters.backups_failed != finished;
+    });
 }
 
 void PrefixResidency::publish_pages(const PrefixRankKeys& keys,
@@ -732,7 +791,7 @@ void PrefixResidency::publish_checkpoint(const PrefixRankKeys& keys,
 }
 
 bool PrefixResidency::State::backup_pending() const {
-    return transferring != nullptr || backup_candidate().second != nullptr;
+    return transferring() || backup_candidate().entry != nullptr;
 }
 
 bool PrefixResidency::backup_pending() const {
@@ -773,7 +832,7 @@ void PrefixResidency::stats(DecoderPrefixCacheStats& result) const {
 void PrefixResidency::reset() {
     std::unique_lock lock(state_->mutex);
     state_->resetting = true;
-    state_->changed.wait(lock, [&] { return !state_->transferring; });
+    state_->changed.wait(lock, [&] { return !state_->transferring(); });
     state_->resident = {};
     state_->pressure = {};
     state_->resetting = false;
@@ -793,6 +852,7 @@ void PrefixResidency::quarantine() noexcept {
         }
     }
     state_->changed.notify_all();
+    state_->checkpoint_requested.notify_one();
 }
 
 }

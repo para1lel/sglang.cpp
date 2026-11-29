@@ -328,6 +328,23 @@ class Barrier:
             raise TimeoutError("Expected real LMCache reply did not reach the relay")
         return self.entry
 
+    def matches(self, entry: dict, phase: str) -> bool:
+        return (
+            not self.release.is_set()
+            and not self.entered.is_set()
+            and entry["opcode"] == self.opcode
+            and phase == self.phase
+            and entry["status"] == (4 if phase == "arm" else 0)
+            and (self.device is None or entry.get("device") == self.device)
+            and (
+                self.endpoint is None
+                or any(
+                    record.get("endpoint") == self.endpoint for record in entry.get("records", ())
+                )
+            )
+            and (self.family is None or any(family == self.family for family, _ in entry["keys"]))
+        )
+
 
 class Request(socketserver.BaseRequestHandler):
     def forward_arm(self, remote, entry):
@@ -413,7 +430,7 @@ class Relay(socketserver.ThreadingUnixStreamServer):
         self.guard = threading.Lock()
         self.entries = []
         self.errors = []
-        self.barrier = None
+        self.barriers: list[Barrier] = []
         super().__init__(str(path), Request)
 
     def __enter__(self):
@@ -422,8 +439,8 @@ class Relay(socketserver.ThreadingUnixStreamServer):
         return self
 
     def __exit__(self, *exc):
-        if self.barrier is not None:
-            self.barrier.release.set()
+        for barrier in self.barriers:
+            barrier.release.set()
         self.shutdown()
         self.thread.join()
         self.server_close()
@@ -432,41 +449,24 @@ class Relay(socketserver.ThreadingUnixStreamServer):
         with self.guard:
             if phase == "reply":
                 self.entries.append(entry)
-            barrier = self.barrier
-            if (
-                barrier is None
-                or barrier.release.is_set()
-                or barrier.entered.is_set()
-                or entry["opcode"] != barrier.opcode
-                or phase != barrier.phase
-                or entry["status"] != (4 if phase == "arm" else 0)
-                or (barrier.device is not None and entry.get("device") != barrier.device)
-                or (
-                    barrier.endpoint is not None
-                    and not any(
-                        record.get("endpoint") == barrier.endpoint
-                        for record in entry.get("records", ())
-                    )
-                )
-                or (
-                    barrier.family is not None
-                    and not any(family == barrier.family for family, _ in entry["keys"])
-                )
-            ):
-                return None
-            if barrier.skip:
-                barrier.skip -= 1
-                return None
-            if phase == "arm":
-                self.entries.append(entry)
-            barrier.entry = entry
-            barrier.entered.set()
-            return barrier
+            for barrier in self.barriers:
+                if not barrier.matches(entry, phase):
+                    continue
+                if barrier.skip:
+                    barrier.skip -= 1
+                    return None
+                if phase == "arm":
+                    self.entries.append(entry)
+                barrier.entry = entry
+                barrier.entered.set()
+                return barrier
+        return None
 
     def completed(self, entry):
         with self.guard:
-            if entry is not None and self.barrier is not None and self.barrier.entry is entry:
-                self.barrier.finished.set()
+            for barrier in self.barriers:
+                if entry is not None and barrier.entry is entry:
+                    barrier.finished.set()
 
     def arm(
         self,
@@ -478,15 +478,21 @@ class Relay(socketserver.ThreadingUnixStreamServer):
         **selection: int | None,
     ) -> Barrier:
         with self.guard:
-            previous = self.barrier
-            if (
-                previous
-                and not previous.finished.is_set()
-                and (previous.entered.is_set() or not previous.release.is_set())
+            self.barriers[:] = [
+                barrier
+                for barrier in self.barriers
+                if not barrier.finished.is_set()
+                and (barrier.entered.is_set() or not barrier.release.is_set())
+            ]
+            selected = BarrierSelection(**selection)
+            if any(
+                selected.endpoint is None
+                or barrier.endpoint is None
+                or selected.endpoint == barrier.endpoint
+                for barrier in self.barriers
             ):
                 raise ValueError("LMCache relay already has an outstanding barrier")
-            selected = BarrierSelection(**selection)
-            self.barrier = Barrier(
+            barrier = Barrier(
                 opcode=opcode,
                 phase=phase,
                 drop=drop,
@@ -495,7 +501,8 @@ class Relay(socketserver.ThreadingUnixStreamServer):
                 skip=selected.skip,
                 endpoint=selected.endpoint,
             )
-            return self.barrier
+            self.barriers.append(barrier)
+            return barrier
 
     def since(self, index=0):
         with self.guard:

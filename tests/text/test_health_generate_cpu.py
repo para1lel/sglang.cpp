@@ -1,18 +1,17 @@
 """Check generation health through the production HTTP queue and CPU decoder double."""
 
-from contextlib import closing
 import http.client
-from pathlib import Path
 import select
 import socket
-from tempfile import mkdtemp
 import time
 import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import mkdtemp
 from unittest.mock import patch
 
 from test_native_generate_cpu import ABORTED, abort, batch_frame, generate_client, get, named
-from test_sampling_routes_cpu import post_response, receipts, run_cpu_suite, send, server
-
+from test_sampling_routes_cpu import post_response, receipts, run_cpu_suite, send, server, wire
 
 HEALTH = "/health_generate"
 HEALTH_ADMIT = "cpu health prompt=0"
@@ -268,19 +267,15 @@ class GenerationHealth(unittest.TestCase):
         self.assertEqual(self.log.read_text().count(HEALTH_ADMIT), 1)
         self.assertNotIn(HEALTH_TOKEN, self.log.read_text())
 
-    def test_probe_accepts_only_empty_get(self):
-        for method, payload, status in (
-            ("POST", b"", 405), ("HEAD", b"", 405), ("GET", b"x", 404),
+    def test_probe_accepts_only_empty_get(self) -> None:
+        for method, payload, expected, allow in (
+            ("POST", b"", 405, "GET"),
+            ("HEAD", b"", 405, "GET"),
+            ("GET", b"x", 404, None),
         ):
-            with self.subTest(method=method), closing(http.client.HTTPConnection(
-                "127.0.0.1", self.port, timeout=4,
-            )) as connection:
-                connection.request(method, HEALTH, body=payload)
-                with connection.getresponse() as response:
-                    self.assertEqual(response.status, status)
-                    if status == 405:
-                        self.assertEqual(response.getheader("Allow"), "GET")
-                    response.read()
+            with self.subTest(method=method):
+                status, headers, _ = wire(self.port, method, HEALTH, payload)
+                self.assertEqual((status, headers.get("Allow")), (expected, allow))
         self.assertNotIn(HEALTH_ADMIT, self.log.read_text())
 
 

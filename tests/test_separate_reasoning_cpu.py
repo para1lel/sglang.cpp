@@ -1,15 +1,19 @@
 """Exercise standalone reasoning separation through native sockets."""
 
-import http.client
 import json
-import socket
 import sys
-from contextlib import closing
-from email.parser import BytesHeaderParser
+from http.client import HTTPMessage
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "text"))
-from test_sampling_routes_cpu import CpuTextContract, receipts, run_cpu_suite, send
+from test_sampling_routes_cpu import (
+    CpuTextContract,
+    raw_control,
+    receipts,
+    run_cpu_suite,
+    send,
+    wire,
+)
 
 ROUTE = "/separate_reasoning"
 ENCODED_ROUTE = "/%73eparate_%72easoning"
@@ -28,18 +32,11 @@ class StandaloneReasoning(CpuTextContract):
     def tearDown(self):
         self.assertEqual(receipts(self.log), [])
 
-    def wire(self, method, target, body=b"", media=None):
-        headers = [f"{method} {target} HTTP/1.1", f"Host: 127.0.0.1:{self.port}",
-                   "Connection: close", f"Content-Length: {len(body)}"]
-        if media is not None:
-            headers.append(f"Content-Type: {media}")
-        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as client:
-            client.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body)
-            with client.makefile("rb") as stream:
-                head, boundary, data = stream.read().partition(b"\r\n\r\n")
-        self.assertTrue(boundary)
-        status_line, fields = head.split(b"\r\n", 1)
-        return int(status_line.split()[1]), BytesHeaderParser().parsebytes(fields), data
+    def wire(
+        self, method: str, target: str, body: bytes = b"", media: str | None = None
+    ) -> tuple[int, HTTPMessage, bytes]:
+        headers = None if media is None else {"Content-Type": media}
+        return raw_control(self.port, method, target, body, headers)
 
     def test_decoded_post_and_media_type(self):
         payload = b'{"text":"<think>plan</think>answer","reasoning_parser":"qwen3"}'
@@ -124,12 +121,11 @@ class StandaloneReasoning(CpuTextContract):
                                  {"object": "error", "type": "Bad Request",
                                   "param": None, "code": 400})
                 self.assertIn(diagnostic, body["message"])
-        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
-            conn.request("GET", ROUTE)
-            with conn.getresponse() as response:
-                self.assertEqual(response.status, 405)
-                self.assertEqual(response.getheader("Allow"), "POST")
-                self.assertEqual(json.load(response), {"detail": "Method Not Allowed"})
+        status, headers, body = wire(self.port, "GET", ROUTE)
+        self.assertEqual(
+            (status, headers["Allow"], json.loads(body)),
+            (405, "POST", {"detail": "Method Not Allowed"}),
+        )
 
 
 if __name__ == "__main__":

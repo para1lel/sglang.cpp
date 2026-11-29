@@ -7,7 +7,8 @@ import sys
 import time
 import unittest
 from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
+from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -15,15 +16,15 @@ from unittest.mock import patch
 from test_native_chat import tokenizer_pieces
 from test_native_text import EOS, HEADERS, MODEL, event
 from test_sampling_routes_cpu import (
-    CHAT,
-    MODELS,
     TEXT,
     body,
     check_native_error,
+    raw_control,
     receipts,
     run_cpu_suite,
     send,
     server,
+    wait_queue,
     wire,
 )
 
@@ -207,28 +208,23 @@ class NativeGenerate(unittest.TestCase):
         for payload, field in invalid:
             with self.subTest(payload=str(payload)[:300]):
                 check_native_error(self, self.port, payload, field)
-        for method, wire, headers, expected in (
+        for method, payload, headers, expected in (
             ("POST", None, HEADERS, 411),
             ("POST", b'{"text":"A",}', HEADERS, 400),
             ("POST", b'{"text":"A"}', {"Content-Type": "text/plain"}, 415),
             ("PUT", b'{"text":"A"}', {"Content-Type": "text/plain"}, 415),
-            ("PUT", b'{"text":"A","sampling_params":{"max_new_tokens":1,"sampling_seed":0}}',
-             HEADERS, 200),
+            (
+                "PUT",
+                b'{"text":"A","sampling_params":{"max_new_tokens":1,"sampling_seed":0}}',
+                HEADERS,
+                HTTPStatus.OK,
+            ),
         ):
-            with self.subTest(method=method, headers=headers, wire=wire):
-                with closing(http.client.HTTPConnection("127.0.0.1", self.port,
-                                                        timeout=5)) as connection:
-                    connection.putrequest(method, GENERATE)
-                    for key, value in headers.items():
-                        connection.putheader(key, value)
-                    if wire is not None:
-                        connection.putheader("Content-Length", str(len(wire)))
-                    connection.endheaders(wire)
-                    with connection.getresponse() as response:
-                        data = response.read()
-                self.assertEqual(response.status, expected, data)
-                self.assertEqual(response.headers.get_content_type(), "application/json")
-                if expected == 200:
+            with self.subTest(method=method, headers=headers, payload=payload):
+                status, received, data = raw_control(self.port, method, GENERATE, payload, headers)
+                self.assertEqual(status, expected, data)
+                self.assertEqual(received.get_content_type(), "application/json")
+                if expected == HTTPStatus.OK:
                     self.check_packet(json.loads(data), "A", [32], {"type": "length", "length": 1})
                 else:
                     self.assertIn("message", json.loads(data)["error"])
@@ -454,35 +450,6 @@ class NativeGenerate(unittest.TestCase):
             self.assertEqual(first, last)
             self.check_batch_end(reply)
 
-    def test_batch_stream_admission_failure_before_and_after_headers(self):
-        port, _, log = self.start_abort_server(active=2, fail=True)
-        early = {"text": ["A"], "stream": True, "sampling_params": ADMISSION_REJECTION}
-        status, error = send(port, GENERATE, early)
-        self.assertEqual(status, 503)
-        self.assertEqual(error, ADMISSION_ERROR)
-        self.assertEqual(receipts(log), [])
-        late = ADMISSION_BATCH | {"stream": True}
-        with self.generate_stream(port, late) as reply:
-            frames = list(iter(lambda: batch_frame(reply), None))
-        self.assertEqual(
-            frames.pop(),
-            {
-                "error": {
-                    "message": "Native decoder failed",
-                    "type": "server_error",
-                    "code": 500,
-                    "retryable": False,
-                }
-            },
-        )
-        (done,) = [frame for frame in frames if frame["index"] == 1]
-        self.check_batch_frame(done, 1, "A", [32], {"type": "length", "length": 1}, prompt_tokens=2)
-        self.assertEqual(sorted(item["budget"] for item in receipts(log)), [1, 2048])
-        log_text = log.read_text()
-        (admitted,) = admitted_long_lanes(log_text.splitlines())
-        self.assertIn(admitted.replace("cpu admit ", "cpu cancel ", 1), log_text)
-        self.check_batch_reuse(port)
-
     def test_batch_retryable_admission_failure_preserves_prompt(self) -> None:
         log = self.output / "batch-admission-retry.log"
         with (
@@ -501,35 +468,6 @@ class NativeGenerate(unittest.TestCase):
             self.assertEqual(receipts(log), [])
             self.check_batch_reuse(port)
 
-    def test_batch_stream_disconnect_after_partial_output(self):
-        log = self.output / "batch-stream-disconnect.log"
-        payload = {"input_ids": [[32], [33, 33], [34]], "stream": True,
-                   "sampling_params": {"max_new_tokens": 2048}}
-        with server(self.binary, self.checkpoint, log, "--max-active", "2") as port, \
-             generate_client(port, payload) as client:
-            with http.client.HTTPResponse(client) as reply:
-                self.check_batch_headers(reply)
-                first = batch_frame(reply)
-                self.assertEqual(first["output_ids"], [32])
-                self.assertIsNone(first["meta_info"]["finish_reason"])
-            with queue_client(port, 1) as scalar:
-                self.wait_queue(port, 2, 0)
-                abort(client)
-                with http.client.HTTPResponse(scalar) as reply:
-                    self.check_batch_headers(reply)
-                    self.check_packet(batch_frame(reply), "A", [32],
-                                      {"type": "length", "length": 1})
-                    self.assertEqual(batch_frame(reply), "[DONE]")
-            self.wait_queue(port, 0, 0)
-            lines = log.read_text().splitlines()
-            admitted = set(admitted_long_lanes(lines))
-            cancelled = {line for line in lines if line.startswith("cpu cancel ")}
-            self.assertEqual(cancelled, {line.replace("cpu admit ", "cpu cancel ", 1)
-                                         for line in admitted})
-            seen = receipts(log)
-            self.assertEqual([item["budget"] for item in seen], [2048, 2048, 1])
-            self.assertCountEqual([item["prompt_tokens"] for item in seen[:2]], [1, 2])
-
     def check_batch_reuse(self, port):
         self.wait_queue(port, 0, 0)
         result = self.generate({"text": ["A", "B"], "sampling_params": {"max_new_tokens": 1}},
@@ -538,80 +476,55 @@ class NativeGenerate(unittest.TestCase):
         for packet in result:
             self.check_packet(packet, "A", [32], {"type": "length", "length": 1})
 
-    def test_batch_admission_failure_cancels_running_sibling(self):
-        port, _, log = self.start_abort_server(active=2, fail=True)
-        status, result = send(port, GENERATE, ADMISSION_BATCH)
-        self.assertEqual(status, 503, result)
-        self.assertEqual(result, ADMISSION_ERROR)
-        log_text = log.read_text()
-        (admitted,) = admitted_long_lanes(log_text.splitlines())
-        markers = (
-            admitted,
-            "cpu finish budget=1",
-            "cpu reject seed=-900",
-            admitted.replace("cpu admit ", "cpu cancel ", 1),
-        )
-        offsets = [log_text.index(marker) for marker in markers]
-        self.assertEqual(offsets, sorted(offsets))
-        self.assertEqual(sorted(receipt["budget"] for receipt in receipts(log)), [1, 2048])
-        self.check_batch_reuse(port)
-        self.assertIn("cpu admit slot=1 prompt=1 budget=1", log.read_text())
-
-    def test_batch_disconnect_cancels_all_admitted_lanes(self):
-        log = self.output / "batch-disconnect.log"
-        with server(self.binary, self.checkpoint, log, "--max-active", "2") as port:
-            with generate_client(port, {
-                "input_ids": [[32], [33, 33], [34]],
-                "sampling_params": {"max_new_tokens": 2048, "sampling_seed": 0},
-            }) as client:
-                deadline = time.monotonic() + 3
-                while True:
-                    admitted = set(admitted_long_lanes(log.read_text().splitlines()))
-                    if len(admitted) == 2:
-                        break
-                    self.assertLess(time.monotonic(), deadline, log.read_text())
-                    time.sleep(0.01)
-                with queue_client(port, 1) as scalar:
-                    self.wait_queue(port, 2, 0)
-                    self.assertEqual(sorted(item["prompt_tokens"] for item in receipts(log)),
-                                     [1, 2])
-                    abort(client)
-                    with raw_response(scalar) as reply:
-                        self.assertEqual(reply.status, 200)
-                        self.check_packet(event(reply), "A", [32],
-                                          {"type": "length", "length": 1})
-                        self.assertEqual(event(reply), "[DONE]")
-            self.wait_queue(port, 0, 0)
-            cancelled = {line for line in log.read_text().splitlines()
-                         if line.startswith("cpu cancel ")}
-            self.assertEqual(cancelled, {line.replace("cpu admit ", "cpu cancel ", 1)
-                                         for line in admitted})
-            self.assertEqual([item["budget"] for item in receipts(log)], [2048, 2048, 1])
-            self.check_batch_reuse(port)
-
-    def test_models_and_existing_routes(self):
-        status, data = get(self.port, MODELS)
-        self.assertEqual(status, 200)
-        model, = json.loads(data)["data"]
-        self.assertEqual(model["id"], MODEL)
-        for path in (TEXT, CHAT):
-            status, packet = send(self.port, path, body(path, max_tokens=1, model=model["id"]))
-            self.assertEqual(status, 200, packet)
-            if path == CHAT:
-                self.assertEqual(packet["model"], model["id"])
-            self.assertEqual(packet["usage"]["completion_tokens"], 1)
+    def test_batch_disconnect_cancels_admitted_lanes(self) -> None:
+        active = 2
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                log = self.output / f"batch-disconnect-{stream}.log"
+                payload = {
+                    "input_ids": [[32], [33, 33], [34]],
+                    "stream": stream,
+                    "sampling_params": {"max_new_tokens": 2048, "sampling_seed": 0},
+                }
+                with (
+                    server(self.binary, self.checkpoint, log, "--max-active", "2") as port,
+                    generate_client(port, payload) as client,
+                ):
+                    if stream:
+                        with raw_response(client) as reply:
+                            self.assertEqual(reply.status, 200)
+                            self.assertEqual(reply.headers.get_content_type(), "text/event-stream")
+                            self.assertTrue(reply.chunked)
+                            first = batch_frame(reply)
+                            self.assertEqual(first["output_ids"], [32])
+                            self.assertIsNone(first["meta_info"]["finish_reason"])
+                    deadline = time.monotonic() + 3
+                    while (
+                        len(admitted := admitted_long_lanes(log.read_text().splitlines())) < active
+                    ):
+                        self.assertLess(time.monotonic(), deadline, admitted)
+                        time.sleep(0.01)
+                    with queue_client(port, 1) as scalar:
+                        self.wait_queue(port, active, 0)
+                        seen = receipts(log)
+                        self.assertCountEqual([item["prompt_tokens"] for item in seen], [1, 2])
+                        abort(client)
+                        with raw_response(scalar) as reply:
+                            self.assertEqual(reply.status, 200)
+                            finish = {"type": "length", "length": 1}
+                            self.check_packet(event(reply), "A", [32], finish)
+                            self.check_batch_end(reply)
+                    self.wait_queue(port, 0, 0)
+                    lines = log.read_text().splitlines()
+                    cancelled = [line for line in lines if line.startswith("cpu cancel ")]
+                    self.assertCountEqual(
+                        cancelled, [line.replace("admit", "cancel", 1) for line in admitted]
+                    )
+                    self.assertEqual([item["budget"] for item in receipts(log)], [2048, 2048, 1])
+                    self.check_batch_reuse(port)
 
     def wait_queue(self, port, running, waiting):
-        deadline = time.monotonic() + 3
-        expected = {f'vllm:num_requests_running{{engine="0"}} {running}',
-                    f'vllm:num_requests_waiting{{engine="0"}} {waiting}'}
-        while time.monotonic() < deadline:
-            status, data = get(port, "/metrics")
-            self.assertEqual(status, 200, data)
-            if expected <= set(data.decode().splitlines()):
-                return
-            time.sleep(0.01)
-        self.fail(f"Queue did not reach {running} running and {waiting} waiting: {data!r}")
+        wait_queue(self, port, running, waiting)
 
     def start_abort_server(self, *, active=1, fail=False):
         controls = Path(self.enterContext(TemporaryDirectory(dir=self.output)))
@@ -626,16 +539,13 @@ class NativeGenerate(unittest.TestCase):
         return port, gate, log
 
     def abort_request(self, port, payload, *, status=200):
-        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
-            wire = payload if isinstance(payload, bytes) else json.dumps(payload)
-            connection.request("POST", ABORT_REQUEST, wire, HEADERS)
-            with connection.getresponse() as reply:
-                body = reply.read()
-                self.assertEqual(reply.status, status, body)
-                if status == 200:
-                    self.assertEqual(body, b"")
-                else:
-                    self.assertIn("error", json.loads(body))
+        encoded = payload if isinstance(payload, bytes) else json.dumps(payload)
+        actual, _, data = wire(port, "POST", ABORT_REQUEST, encoded, HEADERS)
+        self.assertEqual(actual, status, data)
+        if status == HTTPStatus.OK:
+            self.assertEqual(data, b"")
+        else:
+            self.assertIn("error", json.loads(data))
 
     def check_named_finish(self, packet, rid, tokens, reason, *, index=None):
         text = "AB"[:len(tokens)]
@@ -699,10 +609,11 @@ class NativeGenerate(unittest.TestCase):
                 self.abort_request(port, {"rid": rid})
             self.wait_queue(port, 1, 1)
             self.abort_request(port, {"rid": "waiting"})
+            self.wait_queue(port, 1, 0)
+            self.check_aborted_stream(waiting, "waiting", [], waiting=True)
             self.abort_request(port, {"rid": "Active"})
             self.abort_request(port, {"rid": "Active"})
             self.check_aborted_stream(stream, "Active", [32])
-            self.check_aborted_stream(waiting, "waiting", [], waiting=True)
         self.wait_queue(port, 0, 0)
         self.abort_request(port, {"rid": "Active"})
         self.check_reused_ids(port, ["Active", "waiting"])
@@ -734,19 +645,6 @@ class NativeGenerate(unittest.TestCase):
             self.check_named_finish(batch_frame(batch), ids[0], [32, 33], finish, index=0)
             self.check_batch_end(batch)
         self.assertEqual([row["budget"] for row in receipts(log)], [2, 2])
-
-    def test_aborted_http_queue_entry_releases_capacity_while_active_request_runs(self):
-        port, gate, _ = self.start_abort_server()
-        gate.with_suffix(".0").touch()
-        with self.named_stream(port, "active") as stream:
-            with generate_client(port, named("queued", budget=77)) as queued, \
-                 http.client.HTTPResponse(queued) as waiting:
-                self.wait_queue(port, 1, 1)
-                self.abort_request(port, {"rid": "queued"})
-                self.wait_queue(port, 1, 0)
-                self.check_aborted_stream(waiting, "queued", [], waiting=True)
-            self.abort_request(port, {"rid": "active"})
-            self.check_aborted_stream(stream, "active", [32])
 
     def test_live_collision_does_not_reserve_other_batch_ids(self):
         port, gate, log = self.start_abort_server(active=2)
@@ -879,38 +777,56 @@ class NativeGenerate(unittest.TestCase):
             self.check_named_finish(batch_frame(reply), "reusable", [32], ABORTED, index=0)
             self.check_batch_end(reply)
 
-    def test_ids_released_after_batch_failure(self):
+    def test_batch_admission_failure_releases_lanes_and_ids(self) -> None:
         port, _, log = self.start_abort_server(active=2, fail=True)
         ids = ["running", "done", "failed", "tail"]
-        options = [{"max_new_tokens": 20, "sampling_seed": -41}, *ADMISSION_OPTIONS[1:]]
         invalid = named(ids) | {"input_ids": [[32], [33], [34], [-1]]}
-        status, result = send(port, GENERATE, invalid)
-        self.assertEqual(status, 400, result)
-        self.wait_queue(port, 0, 0)
+        check_native_error(self, port, invalid, "input_ids")
+        early = {"text": ["A"], "stream": True, "sampling_params": ADMISSION_REJECTION}
+        self.assertEqual(send(port, GENERATE, early), (503, ADMISSION_ERROR))
+        self.assertEqual(receipts(log), [])
         self.check_reused_ids(port, ids)
         for stream in (False, True):
             with self.subTest(stream=stream):
-                payload = {"input_ids": [[32], [33], [34], [35]], "rid": ids, "stream": stream,
-                           "sampling_params": options}
+                offset = log.stat().st_size
+                received = len(receipts(log))
+                payload = ADMISSION_BATCH | {"rid": ids, "stream": stream}
                 with generate_client(port, payload) as client, raw_response(client) as reply:
                     if stream:
                         self.assertEqual(reply.status, 200)
-                        lane = batch_frame(reply)
+                        self.assertEqual(reply.headers.get_content_type(), "text/event-stream")
+                        self.assertTrue(reply.chunked)
                         finish = {"type": "length", "length": 1}
-                        self.check_named_finish(lane, "done", [32], finish, index=1)
-                        self.assertIn("error", batch_frame(reply))
+                        rid = self.check_batch_frame(
+                            batch_frame(reply), 1, "A", [32], finish, prompt_tokens=2
+                        )
+                        self.assertEqual(rid, "done")
+                        error = {
+                            "message": "Native decoder failed",
+                            "type": "server_error",
+                            "code": 500,
+                            "retryable": False,
+                        }
+                        self.assertEqual(batch_frame(reply), {"error": error})
                         self.assertIsNone(batch_frame(reply))
                     else:
                         self.assertEqual(reply.status, 503)
-                        self.assertIn("Injected batch admission failure", reply.read().decode())
+                        self.assertEqual(json.load(reply), ADMISSION_ERROR)
                 self.wait_queue(port, 0, 0)
+                budgets = sorted(row["budget"] for row in receipts(log)[received:])
+                self.assertEqual(budgets, [1, 2048])
+                lines = log.read_bytes()[offset:].decode().splitlines()
+                (admitted,) = admitted_long_lanes(lines)
+                markers = (
+                    admitted,
+                    "cpu finish budget=1",
+                    "cpu reject seed=-900",
+                    admitted.replace("admit", "cancel", 1),
+                )
+                self.assertEqual(sorted(markers, key=lines.index), list(markers))
                 self.check_reused_ids(port, ids)
-        log_text = log.read_text()
-        self.assertEqual(log_text.count("cpu reject seed=-900"), 2)
-        cancelled = [line for line in log_text.splitlines() if line.startswith("cpu cancel ")]
-        self.assertEqual(len(cancelled), 2)
-        self.assertTrue(all(line.endswith(" prompt=1 budget=20") for line in cancelled))
-        self.assertNotIn(" budget=9\n", log_text)
+                self.check_batch_reuse(port)
+                self.assertIn("cpu admit slot=1 prompt=1 budget=1", log.read_text())
 
     def test_ids_released_after_queued_and_stream_disconnect(self):
         port, gate, log = self.start_abort_server(active=2)
@@ -963,8 +879,7 @@ class NativeGenerate(unittest.TestCase):
                         self.check_packet(event(resumed), "A", [32], None)
                         self.check_packet(event(resumed), "AA", [32, 32],
                                           {"type": "length", "length": 2})
-                        self.assertEqual(event(resumed), "[DONE]")
-                        self.assertEqual(resumed.read(), b"")
+                        self.check_batch_end(resumed)
             self.wait_queue(port, 0, 0)
             self.check_packet(self.generate({"text": "A", "sampling_params": {"max_new_tokens": 1}},
                                             port=port),

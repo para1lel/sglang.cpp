@@ -2,7 +2,6 @@
 
 import json
 import select
-import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +9,6 @@ from unittest.mock import patch
 
 from test_native_generate_cpu import abort, raw_post, raw_response
 from test_native_text import (
-    HEADERS,
     MODEL,
     event,
     events,
@@ -20,7 +18,7 @@ from test_native_text import (
     stream_options,
     usage,
 )
-from test_sampling_routes_cpu import control_response, receipts, run_cpu_suite, server, sse_frames
+from test_sampling_routes_cpu import receipts, run_cpu_suite, server, sse_frames, wait_queue
 
 
 class CompletionPrompts(unittest.TestCase):
@@ -163,16 +161,17 @@ class CompletionPrompts(unittest.TestCase):
                     self.assertIn("context", message)
         self.assertEqual(self.log.read_text(), before)
 
-    def test_stop_is_per_choice_and_usage_counts_retained_ids(self):
+    def test_string_stop_is_per_choice(self) -> None:
         prompts = [[32] * 4, [33] * 7]
-        for stops in ({"stop": "A"}, {"stop_token_ids": [32]}):
-            with self.subTest(stops=stops):
-                options = {"ignore_eos": False, **stops}
-                packet = self.plain(prompts, 2, **options)
-                self.check_json(packet, prompts, [[253, 239], [32]], ["length", "stop"])
-                self.assertEqual(packet["choices"][1]["text"], "")
-                frames = events(self.port, raw(prompts, 2, **options, **stream_options()))
-                self.check_stream(frames, packet, include_usage=True)
+        options = {"ignore_eos": False, "stop": "A"}
+        packet = self.plain(prompts, 2, **options)
+        self.check_per_choice_stop(packet, prompts)
+        frames = events(self.port, raw(prompts, 2, **options, **stream_options()))
+        self.check_stream(frames, packet, include_usage=True)
+
+    def check_per_choice_stop(self, packet: dict[str, object], prompts: list[list[int]]) -> None:
+        self.check_json(packet, prompts, [[253, 239], [32]], ["length", "stop"])
+        self.assertEqual(packet["choices"][1]["text"], "")
 
     def gated_server(self, width=2):
         log = self.output / f"{self._testMethodName}.log"
@@ -214,22 +213,13 @@ class CompletionPrompts(unittest.TestCase):
         rest = list(sse_frames(reply))
         self.assertEqual(reply.read(1), b"")
         expected = self.plain(prompts, 2, ignore_eos=False, stop_token_ids=[32])
+        self.check_per_choice_stop(expected, prompts)
         self.check_stream(first + rest, expected, include_usage=True)
         evidence = {"before_second_step": first, "after_second_step": rest + ["[DONE]"]}
         (self.output / "incremental-stream.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
-    def wait_queue(self, port, running, waiting):
-        deadline = time.monotonic() + 5
-        expected = {f'vllm:num_requests_running{{engine="0"}} {running}',
-                    f'vllm:num_requests_waiting{{engine="0"}} {waiting}'}
-        while time.monotonic() < deadline:
-            with control_response(port, "GET", "/metrics", headers=HEADERS) as reply:
-                self.assertEqual(reply.status, 200)
-                metrics = reply.read().decode().splitlines()
-            if expected <= set(metrics):
-                return
-            time.sleep(0.01)
-        self.fail(f"Missing metrics {expected!r} in {metrics!r}")
+    def wait_queue(self, port: int, running: int, waiting: int) -> None:
+        wait_queue(self, port, running, waiting, timeout=5)
 
     def test_active_disconnect_retires_items_and_skips_unsubmitted_tail(self):
         port, gate, log = self.gated_server()

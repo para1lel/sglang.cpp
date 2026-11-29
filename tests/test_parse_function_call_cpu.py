@@ -1,13 +1,11 @@
 """Exercise standalone Qwen tool parsing through the native HTTP listener."""
 
-import http.client
 import json
 import sys
-from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "text"))
-from test_sampling_routes_cpu import CpuTextContract, receipts, run_cpu_suite, send
+from test_sampling_routes_cpu import CpuTextContract, receipts, run_cpu_suite, send, wire
 
 ROUTE = "/parse_function_call"
 TOOLS = [
@@ -135,11 +133,9 @@ class StandaloneToolParsing(CpuTextContract):
                     "message": message,
                 }))
 
-    def test_get_is_rejected(self):
-        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
-            conn.request("GET", ROUTE)
-            with conn.getresponse() as response:
-                self.assertEqual((response.status, response.getheader("Allow")), (405, "POST"))
+    def test_get_is_rejected(self) -> None:
+        status, headers, _ = wire(self.port, "GET", ROUTE)
+        self.assertEqual((status, headers["Allow"]), (405, "POST"))
 
 
 if __name__ == "__main__":

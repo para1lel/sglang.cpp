@@ -1,16 +1,19 @@
 """Exercise native tokenization HTTP routes with the Qwen checkpoint and CPU server."""
 
 import json
-import socket
 import time
-import unittest
-from email.parser import BytesHeaderParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from test_native_generate_cpu import abort, generate_client, get
-from test_sampling_routes_cpu import control_response, run_cpu_suite, server
+from test_sampling_routes_cpu import (
+    CpuTextContract,
+    control_response,
+    raw_control,
+    run_cpu_suite,
+    server,
+)
 
 TOKENIZE = ("/tokenize", "/v1/tokenize")
 DETOKENIZE = ("/detokenize", "/v1/detokenize")
@@ -32,11 +35,8 @@ def post(port, path, body, headers=HEADERS):
         return packet(response)
 
 
-class NativeTokenization(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.log = cls.output / "tokenization.log"
-        cls.port = cls.enterClassContext(server(cls.binary, cls.checkpoint, cls.log))
+class NativeTokenization(CpuTextContract):
+    log_name = "tokenization.log"
 
     def check_error(self, result, status, category, message=None):
         actual_status, payload = result
@@ -102,20 +102,12 @@ class NativeTokenization(unittest.TestCase):
         self.check_error(post(self.port, TOKENIZE[0], {"prompt": "x", "stream": True}),
                          501, "NotImplementedError")
 
-    def test_score_methods_on_wire(self):
+    def test_score_methods_on_wire(self) -> None:
         body = b'{"detail":"Method Not Allowed"}'
         for method in ("GET", "PUT", "OPTIONS", "HEAD"):
             with self.subTest(method=method):
-                request = (f"{method} /v1/score HTTP/1.1\r\n"
-                           f"Host: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n")
-                with socket.create_connection(("127.0.0.1", self.port), timeout=5) as client:
-                    client.sendall(request.encode("ascii"))
-                    with client.makefile("rb") as stream:
-                        head, boundary, data = stream.read().partition(b"\r\n\r\n")
-                self.assertTrue(boundary)
-                status_line, fields = head.split(b"\r\n", 1)
-                headers = BytesHeaderParser().parsebytes(fields)
-                self.assertEqual(int(status_line.split()[1]), 405)
+                status, headers, data = raw_control(self.port, method, "/v1/score")
+                self.assertEqual(status, 405)
                 self.assertEqual(headers.get_all("Allow"), ["POST"])
                 self.assertEqual(headers.get_content_type(), "application/json")
                 self.assertEqual(headers["Content-Length"], str(len(body)))

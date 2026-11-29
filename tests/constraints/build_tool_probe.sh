@@ -27,4 +27,4 @@ sources+=("$qwen"/{qwen_chat_template,qwen_chat_output,qwen_tool_constraints}.cp
     "$source_dir/src/runtime/execution/decoder_options.cpp" \
     "$build_dir/lib/libsglang_media_preprocess.a" "$build_dir/lib/libsglang_tokenizer.a" \
     "$build_dir/lib/libsglang_json.a" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" \
-    -licuuc -licudata -Wl,--gc-sections,--no-undefined -o "$output"
+    -licuuc -licudata -lcrypto -Wl,--gc-sections,--no-undefined -o "$output"

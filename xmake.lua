@@ -226,7 +226,7 @@ target("sglang_tokenizer")
     add_deps("sglang_json")
     add_sysincludedirs(path.join(prefix, "include"))
     add_linkdirs(path.join(prefix, "lib"), {public = true})
-    add_links("icuuc", "icudata", {public = true})
+    add_links("icuuc", "icudata", "crypto", {public = true})
     add_rpathdirs(path.join(prefix, "lib"), {interface = true})
     add_files("src/tokenizer/*.cpp")
 

@@ -37,7 +37,7 @@ compile_arm() {
         -Wl,--start-group "${libraries[@]}" -Wl,--end-group \
         -L"$toolkit/lib" -L"$toolkit/lib/stubs" -Wl,-rpath,"$toolkit/lib" \
         -lcuda -lcudart "$nccl/lib/libnccl.so.2" -Wl,-rpath,"$nccl/lib" \
-        -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata \
+        -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata -lcrypto \
         -lpthread -ldl -o "$output/$name"
     sha256sum --quiet -c "$output/$name-inputs-before.sha256"
 }

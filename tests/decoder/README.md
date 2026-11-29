@@ -12,6 +12,7 @@ toolkit="$CONDA_PREFIX/targets/x86_64-linux"
 nccl=$(python -I -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/nccl")')
 cuda_lib=(-L"$toolkit/lib" -Wl,-rpath,"$toolkit/lib")
 nccl_lib=(-Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2")
+tokenizer_lib=(-L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata -lcrypto)
 operator_archives=(-Wl,--start-group -lsglang_cuda -lsglang_prefill_fp8_sm100 -lsglang_cuda_support -Wl,--end-group)
 operator_lib=(-Wl,--wrap=cudaLaunchKernel "${operator_archives[@]}" -lcudart)
 ```
@@ -25,7 +26,7 @@ Set `out` to the Release build directory containing the decoder archives. Supply
     tests/decoder/gdn_verify_checkpoint.cpp \
     -Wl,--start-group "$out"/lib/libsglang_*.a -Wl,--end-group \
     "${cuda_lib[@]}" -L"$toolkit/lib/stubs" "${nccl_lib[@]}" \
-    -lcudart -lcuda -o "$out/gdn-verify-check"
+    -lcudart -lcuda "${tokenizer_lib[@]}" -o "$out/gdn-verify-check"
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}" \
     "$out/gdn-verify-check" "$checkpoint" lane0.txt lane1.txt lane2.txt lane3.txt
 ```
@@ -61,7 +62,7 @@ xmake build -P "$PWD" sglang-generate
     tests/decoder/decode_graph_check.cpp "${cuda_lib[@]}" -L"$toolkit/lib/stubs" \
     -Wl,--wrap=cudaGraphLaunch -Wl,--wrap=cudaStreamBeginCapture \
     -Wl,--start-group "$out"/lib/libsglang_*.a -Wl,--end-group \
-    "${nccl_lib[@]}" -lcuda -lcudart -pthread -o "$out/decode-graph-check"
+    "${nccl_lib[@]}" -lcuda -lcudart -pthread "${tokenizer_lib[@]}" -o "$out/decode-graph-check"
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}" "$out/decode-bandwidth-check"
 CUDA_VISIBLE_DEVICES="$GPU_UUID" "$out/decode-graph-check" "$checkpoint"
 ```
@@ -83,7 +84,7 @@ sampler=_ZN6sglang7decoder13sample_logitsEPK13__nv_bfloat16iPiNS0_18SamplingPara
     -Wl,--wrap=cudaGraphInstantiate -Wl,--wrap=cudaGraphLaunch \
     -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap="$sampler" \
     -Wl,--start-group "$out"/lib/libsglang_*.a -Wl,--end-group \
-    "${nccl_lib[@]}" -lcuda -lcudart -pthread -o "$out/grouped-head-routes"
+    "${nccl_lib[@]}" -lcuda -lcudart -pthread "${tokenizer_lib[@]}" -o "$out/grouped-head-routes"
 jq -r '.prompt[]' tests/prefix/route-cases.json >"$out/prompt.ids"
 export CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}"
 for mode in eager graph rejected; do

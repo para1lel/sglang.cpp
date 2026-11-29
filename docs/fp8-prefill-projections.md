@@ -73,7 +73,7 @@ Recorded terminal CUDA errors outrank nonterminal launch returns. The wide activ
 
 ## Verification
 
-On a reserved B200, compare complete BF16 projection slices with the 128×128 control for both QKV checkpoint shapes, ragged rows, and 128-column tails. Check gate/up, quantized activations and scales, and down outputs around 1,024 rows. For the paired down checker, build `tests/text/fp8_prefill_tiling_check.cpp` and `tests/cuda_fixture.cpp` against both releases with `-Wl,--wrap=cudaLaunchKernel -Wl,--wrap=cudaFuncGetAttributes`, then run the same checkpoint and fresh reference directory.
+On a reserved B200, compare complete BF16 projection slices with the 128×128 control for both QKV checkpoint shapes, ragged rows, and 128-column tails. Check gate/up, quantized activations and scales, and down outputs around 1,024 rows. For the paired down checker, build `tests/text/fp8_prefill_tiling_check.cpp` and `tests/cuda_fixture.cpp` against both releases with the [standalone decoder archive libraries](../tests/decoder/README.md#batched-target-gdn) and `-Wl,--wrap=cudaLaunchKernel -Wl,--wrap=cudaFuncGetAttributes`, then run the same checkpoint and fresh reference directory.
 
 ```bash
 "$control_check" "$checkpoint" wide-base "$reference_dir"

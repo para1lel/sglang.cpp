@@ -50,7 +50,7 @@ draft_wave=$(nm -P --defined-only "${libraries[@]}" | awk '
     -L"$toolkit/lib" -L"$toolkit/lib/stubs" -Wl,-rpath,"$toolkit/lib" \
     -lcuda -lcudart "$nccl/lib/libnccl.so.2" \
     -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$nccl/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" \
-    -licuuc -licudata -lpthread -ldl \
+    -licuuc -licudata -lcrypto -lpthread -ldl \
     -o "$output/serving-check" >"$output/native-build.log" 2>&1
 sha256sum --quiet -c "$output/native-inputs.sha256"
 sha256sum "$output/serving-check" >"$output/native-binary.sha256"

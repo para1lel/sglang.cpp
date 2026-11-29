@@ -44,6 +44,10 @@ After successful STORE or GET, the daemon refreshes resident transferred keys in
 
 Daemon recency tracks past transfers. Native tracks GPU checkpoint recency separately and refreshes it when resident GDN supplies the committed restore. See the [resident cache policy](../prefix-cache.md#checkpoint-compatibility-and-resume).
 
+### Prefix digest cost
+
+The SHA-256 backend preserves the native prefix digests and existing cached keys. In an isolated warm-branch CPU lookup with the pinned daemon, all 3,690 rank and family digests matched. TP2 median worker time fell from 28.370 to 17.503 ms at 33,024 prompt rows and from 97.776 to 55.621 ms at 131,072 rows. A separate 41-process probe measured median first hash latency of 1.277 µs before the change and 668.870 µs with provider initialization. One 256K TP1 RSS observation rose from 12 to 15 MiB. The worker times cover only CPU lookup. [Prefix digest construction](../../src/runtime/cache/prefix_payload.cpp#L114)<!-- prefix: "std::string " --> · [SHA-256 provider initialization](../../src/tokenizer/digest.cpp#L13)<!-- prefix: "DigestContex" -->
+
 ## Ranked TP2 transport
 
 Both ranks share one absolute socket, the `sglang` namespace, and one CPU L1. Check readiness and reset through the shared connection. Preserve both physical UUIDs in the receipts. [Shared client](../../src/runtime/cache/lmcache_group.cpp#L127)<!-- prefix: "LmCacheGroup" --> · [Single reset](../../src/runtime/cache/lmcache_group.cpp#L332)<!-- prefix: "void LmCache" -->

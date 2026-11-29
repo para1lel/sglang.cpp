@@ -16,6 +16,6 @@ cd "$root"
     -Iinclude -isystem "$toolkit/include" tests/decoder/score_check.cpp apps/server/score.cpp \
     src/text/label_logprobs.cpp src/runtime/execution/decoder_options.cpp \
     -isystem "$prefix/include" src/json.cpp src/utf8.cpp src/tokenizer/*.cpp \
-    -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -licuuc -licudata \
+    -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -licuuc -licudata -lcrypto \
     -Wl,--gc-sections -o "$output/score-check"
 "$output/score-check" "$tokenizer"

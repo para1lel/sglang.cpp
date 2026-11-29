@@ -47,12 +47,12 @@ for name in "${names[@]}"; do
         -Iinclude -I"$toolkit/include" \
         "tests/prefix/lmcache_$name.cpp" tests/prefix/prefix_fixture.cpp \
         src/runtime/cache/{lmcache_client,lmcache_group,lmcache_prefix}.cpp "${extra_sources[@]}" \
-        -L"$build/lib" -L"$toolkit/lib" -L"$toolkit/lib/stubs" -L"$prefix/lib64" \
+        -L"$build/lib" -L"$toolkit/lib" -L"$toolkit/lib/stubs" -L"$prefix/lib64" -L"$prefix/lib" \
         -Wl,-rpath,"$prefix/lib" -Wl,-rpath,"$toolkit/lib" -Wl,-rpath,"$prefix/lib64" \
         "${wrap[@]}" -Wl,--start-group -lsglang_decoder -lsglang_checkpoint -lsglang_cuda \
         -lsglang_prefill_fp8_sm100 -lsglang_tokenizer -lsglang_json -lsglang_mnnvl_ar \
         -lsglang_cuda_support -Wl,--end-group -Wl,--gc-sections \
-        -Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2" \
+        -Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2" -lcrypto \
         -lcuda -lcudart -lcudadevrt -lcudart_static -lrt -ldl -o "$output/lmcache-$name"
     CUDA_VISIBLE_DEVICES="$gpu" timeout --verbose --kill-after=5s "${LMCACHE_TEST_TIMEOUT:-5m}" \
         "$output/lmcache-$name" "${args[@]}" 2>&1 | tee "$output/$name.log"

@@ -4,6 +4,11 @@ tests=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source=$(realpath -- "${1:?Pass the service source directory}")
 output=$(realpath -m -- "${2:?Pass the output executable path}")
 sdk=${CUDA_HOME:-${CONDA_PREFIX:?Use the managed Pixi default environment}}
+crypto=(-lcrypto)
+if [[ -n ${CONDA_PREFIX:-} ]]; then
+    crypto=(-isystem "$CONDA_PREFIX/include" -L"$CONDA_PREFIX/lib"
+            -Wl,-rpath,"$CONDA_PREFIX/lib" -lcrypto)
+fi
 
 service_sources=(
     "$tests/service_decoder.cpp"
@@ -28,6 +33,6 @@ build_service_fixture() {
     shift
     "${CXX:-c++}" -std=c++17 -O2 -pthread -Wall -Wextra -Werror \
         -I"$source/include" -isystem "$sdk/targets/x86_64-linux/include" \
-        "${service_features[@]}" \
-        "$tests/$fixture.cpp" "${service_sources[@]}" "$@" -o "$output"
+        "${service_features[@]}" "$tests/$fixture.cpp" "${service_sources[@]}" "$@" \
+        "${crypto[@]}" -o "$output"
 }

@@ -118,9 +118,9 @@ Text stops match generated output [before commit](native-generate.md#text-stops)
 
 ## Run with bundled libraries
 
-The Linux x86-64 Release test bundles `libcudart.so.13`, `libstdc++.so.6`, `libgcc_s.so.1`,
-`libicuuc.so.78`, and `libicudata.so.78` with server and generator. Copy both ICU libraries
-from the pinned Pixi environment into the same bundle directory. Supply host glibc, a
+The Linux x86-64 Release bundle includes `libcudart.so.13`, `libstdc++.so.6`, `libgcc_s.so.1`,
+`libicuuc.so.78`, `libicudata.so.78`, and `libcrypto.so.3` alongside the server and generator. Copy the ICU and
+OpenSSL libraries from the pinned Pixi environment into the same bundle directory. Supply host glibc, a
 compatible NVIDIA driver, and the checkpoint. Use the host loader to bypass build `DT_RPATH`.
 Both programs must resolve and show help without LLVM or Pixi paths.
 [Loader procedure](https://github.com/para1lel/sglang.cpp/blob/acbf95b0de14108b37c37bdc3dc40daaf2db2099/docs/text-serving.md#run-with-bundled-libraries).

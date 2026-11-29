@@ -59,7 +59,7 @@ else
 fi
 
 prefix=${CONDA_PREFIX:?Run in the managed Pixi environment}
-icu=(-L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -licuuc -licudata)
+libraries+=("-L$prefix/lib" "-Wl,-rpath,$prefix/lib" -licuuc -licudata -lcrypto)
 cuda_runtime=()
 arena="$source/src/runtime/backend/device_arena.cpp"
 if [[ -f "$arena" ]]; then
@@ -94,7 +94,7 @@ fi
     -Wall -Wextra -Wpedantic -Werror -ffunction-sections -fdata-sections \
     -I"$source/include" -isystem "$prefix/targets/x86_64-linux/include" -isystem "$prefix/include" \
     "${media_api[@]}" "${lmcache_api[@]}" "${sources[@]}" "$tests/chat_cpu_decoder.cpp" \
-    "${libraries[@]}" "${icu[@]}" "${cuda_runtime[@]}" \
+    "${libraries[@]}" "${cuda_runtime[@]}" \
     -Wl,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv \
     -Wl,--gc-sections,--print-gc-sections,--no-undefined,-Map,"$output.map" \
     -o "$output"

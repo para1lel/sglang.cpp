@@ -17,12 +17,12 @@ Unicode 15.0. These limits preserve the pinned checkpoint and decision-label
 behavior. The pretokenizer recognizes the Unicode 16.0 simple folds that can
 form its Latin contractions.
 
-In the managed Pixi environment, ICU headers are in `$CONDA_PREFIX/include`
+In the managed Pixi environment, ICU and OpenSSL headers are in `$CONDA_PREFIX/include`
 and libraries are in `$CONDA_PREFIX/lib`. For a direct compile and link of
 the tokenizer sources, add `-isystem "$CONDA_PREFIX/include"` to compilation
-and put `-L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata`
+and put `-L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata -lcrypto`
 after the object files or tokenizer archive on the link command. The xmake
-tokenizer target propagates the link dependency to its consumers.
+tokenizer target propagates the link dependencies to its consumers.
 
 - [ICU 78 release and license](https://github.com/unicode-org/icu/tree/release-78.3)
 - [Unicode Character Database archives](https://www.unicode.org/ucd/)

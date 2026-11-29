@@ -110,7 +110,9 @@ cuda_lib=(-L"$toolkit/lib" -Wl,-rpath,"$toolkit/lib")
     tests/batch/check_wide_lanes.cpp "${cuda_lib[@]}" -L"$toolkit/lib/stubs" \
     -Wl,--wrap="$forward" -Wl,--wrap="$gemm" \
     -Wl,--start-group "$out"/lib/libsglang_*.a -Wl,--end-group \
-    -Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2" -lcuda -lcudart -pthread -o "$out/bin/check-wide-lanes"
+    -Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2" -lcuda -lcudart -pthread \
+    -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata -lcrypto \
+    -o "$out/bin/check-wide-lanes"
 "$CXX" -std=c++17 -O2 -fPIC -shared -I"$toolkit/include" \
     tests/batch/graph_activity.cpp "${cuda_lib[@]}" -lcupti -o "$out/bin/wide-activity.so"
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER=PCI_BUS_ID \

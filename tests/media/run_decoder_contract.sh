@@ -23,6 +23,10 @@ if [[ -z $nccl || ! -f $nccl/lib/libnccl.so.2 ]]; then
     exit 2
 fi
 lib=$build/lib
+crypto=(-licuuc -licudata -lcrypto)
+if [[ -n ${CONDA_PREFIX:-} ]]; then
+    crypto=(-L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata -lcrypto)
+fi
 symbols=$(nm --defined-only "$lib/libsglang_cuda.a")
 wrap=(-Wl,--wrap=_ZN6sglang7decoder11DeviceArena8allocateEm -Wl,--wrap=cudaStreamBeginCapture)
 names=(mrope mrope_model rope append attend attend_tensor decode decode_vector seed_keys seed_norm)
@@ -50,7 +54,7 @@ done
     -Wl,--start-group -lsglang_decoder -lsglang_checkpoint -lsglang_json -lsglang_cuda \
     -lsglang_prefill_fp8_sm100 -lsglang_tokenizer -lsglang_mnnvl_ar \
     -lsglang_cuda_support -Wl,--end-group \
-    -Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2" -lcuda -lcudart -o "$output"
+    -Wl,-rpath,"$nccl/lib" "$nccl/lib/libnccl.so.2" -lcuda -lcudart "${crypto[@]}" -o "$output"
 if [[ ${MEDIA_CONTRACT_BUILD_ONLY:-0} != 1 ]]; then
     "$output" "$checkpoint"
 fi

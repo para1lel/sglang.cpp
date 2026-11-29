@@ -19,7 +19,7 @@ mkdir -p "$out"
     apps/server/qwen/{qwen_chat_output,qwen_tool_output,qwen_tool_syntax,qwen_chat_template}.cpp \
     src/runtime/server/batch_executor.cpp src/runtime/execution/decoder_options.cpp \
     src/tokenizer/*.cpp src/{json,utf8}.cpp \
-    -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata -Wl,--gc-sections \
+    -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata -lcrypto -Wl,--gc-sections \
     -Wl,--wrap=accept4 -o "$out/reader-queue"
 for mode in --cache-off --cache-on --reader-failure --worker-failure --flush; do
     timeout 20s "$out/reader-queue" "$mode"

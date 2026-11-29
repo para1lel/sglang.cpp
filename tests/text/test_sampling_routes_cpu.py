@@ -142,6 +142,18 @@ def server(binary, checkpoint, log, *flags, sampling=True, with_process=False):
                     process.wait(timeout=5)
 
 
+class CpuTextContract(unittest.TestCase):
+    binary: Path
+    checkpoint: Path
+    output: Path
+    log_name: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.log = cls.output / cls.log_name
+        cls.port = cls.enterClassContext(server(cls.binary, cls.checkpoint, cls.log))
+
+
 class Routes(unittest.TestCase):
     def test_default_mtp_and_target_only_launch(self):
         data = self.control(self.port, "/server_info")

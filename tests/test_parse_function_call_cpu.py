@@ -1,16 +1,13 @@
 """Exercise standalone Qwen tool parsing through the native HTTP listener."""
 
-import argparse
-from contextlib import closing
 import http.client
 import json
-from pathlib import Path
 import sys
-import unittest
+from contextlib import closing
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "text"))
-from test_sampling_routes_cpu import receipts, send, server
-
+from test_sampling_routes_cpu import CpuTextContract, receipts, run_cpu_suite, send
 
 ROUTE = "/parse_function_call"
 TOOLS = [
@@ -103,11 +100,8 @@ def selection_error_cases():
     )
 
 
-class StandaloneToolParsing(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.log = cls.output / "standalone.log"
-        cls.port = cls.enterClassContext(server(cls.binary, cls.checkpoint, cls.log))
+class StandaloneToolParsing(CpuTextContract):
+    log_name = "standalone.log"
 
     def tearDown(self):
         self.assertEqual(receipts(self.log), [])
@@ -149,13 +143,4 @@ class StandaloneToolParsing(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    arguments = argparse.ArgumentParser()
-    arguments.add_argument("--binary", type=Path, required=True)
-    arguments.add_argument("--checkpoint", type=Path, required=True)
-    arguments.add_argument("--output", type=Path, required=True)
-    options = arguments.parse_args()
-    options.output.mkdir(parents=True, exist_ok=True)
-    StandaloneToolParsing.binary = options.binary.resolve()
-    StandaloneToolParsing.checkpoint = options.checkpoint.resolve()
-    StandaloneToolParsing.output = options.output.resolve()
-    unittest.main(argv=[__file__], verbosity=2)
+    run_cpu_suite(StandaloneToolParsing, __file__, None)

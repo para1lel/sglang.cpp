@@ -1,16 +1,13 @@
 """Verify pinned SGLang count_tokens behavior with the Qwen3.8 CPU server."""
 
-import argparse
+import sys
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
-import sys
-import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "text"))
 from test_native_tokenization_cpu import post
-from test_sampling_routes_cpu import receipts, server
-
+from test_sampling_routes_cpu import CpuTextContract, receipts, run_cpu_suite, server
 
 ROUTE = "/v1/messages/count_tokens"
 USER = {"role": "user", "content": "Hello, 你好 🌍 café"}
@@ -39,11 +36,8 @@ def request(*messages, **options):
     return {"model": "Qwen3.8-27B-FP8", "messages": list(messages), **options}
 
 
-class AnthropicCount(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.log = cls.output / "anthropic-count.log"
-        cls.port = cls.enterClassContext(server(cls.binary, cls.checkpoint, cls.log))
+class AnthropicCount(CpuTextContract):
+    log_name = "anthropic-count.log"
 
     def assert_count(self, payload, expected, port=None):
         self.assertEqual(post(port or self.port, ROUTE, payload),
@@ -176,13 +170,4 @@ class AnthropicCount(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    AnthropicCount.binary = args.binary.resolve()
-    AnthropicCount.checkpoint = args.checkpoint.resolve()
-    AnthropicCount.output = args.output.resolve()
-    AnthropicCount.output.mkdir(parents=True, exist_ok=True)
-    unittest.main(argv=[__file__], verbosity=2)
+    run_cpu_suite(AnthropicCount, __file__, __doc__)

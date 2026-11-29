@@ -258,6 +258,6 @@ Send the out-of-vocabulary example and require the documented HTTP 400 body.
 Repeat a valid request on the same server. Require HTTP 200 and the same
 result as before the error.
 
-Run the [Anthropic count CPU test](../tests/test_anthropic_count_cpu.py#L42)<!-- prefix: "class Anthro" -->
+Run the [Anthropic count CPU test](../tests/test_anthropic_count_cpu.py#L39)<!-- prefix: "class Anthro" -->
 against the pinned checkpoint. It checks exact counts under the default and
 `qwen3` parser settings, the error envelope, method dispatch, and redirects.

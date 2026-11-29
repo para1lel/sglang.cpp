@@ -1,29 +1,23 @@
 """Exercise standalone reasoning separation through native sockets."""
 
-import argparse
-from contextlib import closing
-from email.parser import BytesHeaderParser
 import http.client
 import json
-from pathlib import Path
 import socket
 import sys
-import unittest
+from contextlib import closing
+from email.parser import BytesHeaderParser
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "text"))
-from test_sampling_routes_cpu import receipts, send, server
-
+from test_sampling_routes_cpu import CpuTextContract, receipts, run_cpu_suite, send
 
 ROUTE = "/separate_reasoning"
 ENCODED_ROUTE = "/%73eparate_%72easoning"
 RAW_QUERY = "?trace=%2f+%252F&trace=%3F?tail"
 
 
-class StandaloneReasoning(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.log = cls.output / "standalone.log"
-        cls.port = cls.enterClassContext(server(cls.binary, cls.checkpoint, cls.log))
+class StandaloneReasoning(CpuTextContract):
+    log_name = "standalone.log"
 
     def check_split(self, source, parser, expected, **fields):
         status, body = send(self.port, ROUTE, {
@@ -139,13 +133,4 @@ class StandaloneReasoning(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    arguments = argparse.ArgumentParser()
-    arguments.add_argument("--binary", type=Path, required=True)
-    arguments.add_argument("--checkpoint", type=Path, required=True)
-    arguments.add_argument("--output", type=Path, required=True)
-    options = arguments.parse_args()
-    options.output.mkdir(parents=True, exist_ok=True)
-    StandaloneReasoning.binary = options.binary.resolve()
-    StandaloneReasoning.checkpoint = options.checkpoint.resolve()
-    StandaloneReasoning.output = options.output.resolve()
-    unittest.main(argv=[__file__], verbosity=2)
+    run_cpu_suite(StandaloneReasoning, __file__, None)

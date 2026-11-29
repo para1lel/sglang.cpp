@@ -514,80 +514,75 @@ Array id_array(const std::vector<int>& ids) {
 }
 
 Value answer(const Request& request, const Question& question, const BatchPrompt& prompt,
-             const DecoderResult& result) {
+             const DecoderResult& result, bool systemone) {
     if (!result.label_logprobs || result.label_logprobs->size() != question.labels.size()) {
-        throw std::logic_error("Missing decision result");
+        throw std::logic_error(systemone ? "Missing System One result" : "Missing decision result");
     }
     const auto& logs = *result.label_logprobs;
     const auto values = probabilities(logs, request.temperature, true);
     long double mass = 0;
-    long double weighted = 0;
-    OrderedObject options;
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        mass += std::exp(logs[index]);
-        weighted += index * values[index];
-        options.emplace_back(question.names[index], values[index]);
+    for (const auto logprob : logs)
+        mass += std::exp(logprob);
+    const auto label_mass = static_cast<double>(mass);
+    if (systemone && question.kind == "yes_no") {
+        return OrderedObject{
+            {"type", "noul"},
+            {"noul", values.front()},
+            {"x_label_mass", label_mass},
+        };
     }
-    OrderedObject output{{"type", question.kind}, {"probabilities", std::move(options)},
-                         {"label_mass", static_cast<double>(mass)}};
-    if (question.kind == "choice") {
-        const auto best = std::max_element(values.begin(), values.end()) - values.begin();
+
+    const auto count = values.size();
+    const bool choice = question.kind == "choice";
+    const bool score = question.kind == "score";
+    const auto best =
+        choice || systemone ? std::max_element(values.begin(), values.end()) - values.begin() : 0;
+    OrderedObject options;
+    options.reserve(count);
+    long double total = 0;
+    long double weighted = 0;
+    long double spread = 0;
+    long double uniform_spread = 0;
+    const auto midpoint = static_cast<double>(count - 1) / 2.0;
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto value = values[index];
+        options.emplace_back(question.names[index], value);
+        if (score)
+            weighted += static_cast<double>(index) * value;
+        if (systemone)
+            total += value;
+        if (systemone && score) {
+            spread += value * std::abs(static_cast<double>(index) - static_cast<double>(best));
+            uniform_spread += std::abs(static_cast<double>(index) - midpoint);
+        }
+    }
+    OrderedObject output{
+        {"type", question.kind},
+        {"probabilities", std::move(options)},
+        {systemone ? "x_label_mass" : "label_mass", label_mass},
+    };
+    if (choice)
         output.emplace_back("choice", question.names[best]);
-    } else if (question.kind == "score") {
+    if (score)
         output.emplace_back("score", static_cast<double>(weighted));
+    if (systemone) {
+        if (score)
+            output.emplace_back("legend", question.legend);
+        double confidence = 1;
+        if (count > 1) {
+            confidence =
+                choice ? std::clamp(static_cast<double>(((count * (values[best] / total)) - 1) /
+                                                        (count - 1)),
+                                    0.0, 1.0)
+                       : std::max(0.0, static_cast<double>(
+                                           1 - ((spread / total) / (uniform_spread / count))));
+        }
+        output.emplace_back("confidence", confidence);
     }
     if (request.return_ids) {
         output.emplace_back("prompt_token_ids", id_array(prompt.prompt));
         output.emplace_back("label_token_ids", id_array(*prompt.options.label_token_ids));
     }
-    return output;
-}
-
-Value systemone_answer(const Question& question, const DecoderResult& result) {
-    if (!result.label_logprobs || result.label_logprobs->size() != question.labels.size()) {
-        throw std::logic_error("Missing System One result");
-    }
-    const auto& logs = *result.label_logprobs;
-    const auto values = probabilities(logs, 1, true);
-    long double mass = 0;
-    for (const auto logprob : logs) mass += std::exp(logprob);
-    if (question.kind == "yes_no") {
-        return OrderedObject{{"type", "noul"}, {"noul", values.front()},
-                             {"x_label_mass", static_cast<double>(mass)}};
-    }
-    const auto best = std::max_element(values.begin(), values.end()) - values.begin();
-    const auto count = values.size();
-    OrderedObject options;
-    long double total = 0;
-    long double score = 0;
-    long double spread = 0;
-    long double uniform_spread = 0;
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto value = values[index];
-        options.emplace_back(question.names[index], value);
-        total += value;
-        score += index * value;
-        spread += value * std::abs(static_cast<double>(index) - best);
-        uniform_spread += std::abs(static_cast<double>(index) - (count - 1) / 2.0);
-    }
-    OrderedObject output{{"type", question.kind}, {"probabilities", std::move(options)},
-                         {"x_label_mass", static_cast<double>(mass)}};
-    double confidence = 1;
-    if (question.kind == "choice") {
-        output.emplace_back("choice", question.names[best]);
-        if (count > 1) {
-            confidence = std::clamp(static_cast<double>(
-                (count * (values[best] / total) - 1) / (count - 1)), 0.0, 1.0);
-        }
-    } else {
-        output.emplace_back("score", static_cast<double>(score));
-        output.emplace_back("legend", question.legend);
-        if (count > 1) {
-            confidence = std::max(0.0, static_cast<double>(
-                1 - (spread / total) / (uniform_spread / count)));
-        }
-    }
-    output.emplace_back("confidence", confidence);
     return output;
 }
 
@@ -602,8 +597,7 @@ std::string response(const Request& request, const std::vector<BatchPrompt>& pro
     for (std::size_t index = 0; index < prompts.size(); ++index) {
         const auto& question = request.questions[index];
         answers.emplace_back(question.id,
-                             systemone ? systemone_answer(question, results[index])
-                                       : answer(request, question, prompts[index], results[index]));
+                             answer(request, question, prompts[index], results[index], systemone));
         tokens += prompts[index].prompt_tokens();
     }
     if (systemone) {

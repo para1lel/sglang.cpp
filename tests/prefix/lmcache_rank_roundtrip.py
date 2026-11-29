@@ -11,7 +11,7 @@ from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
@@ -30,6 +30,7 @@ from lmcache_relay import (
     WIRE_VERSION,
     Relay,
     control,
+    serve_daemon,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/lmcache"))
@@ -86,20 +87,17 @@ class DeviceStartupTest(unittest.TestCase):
 
     def test_ready_checks_visible_uuids(self) -> None:
         copies = gpu_transfer.DeviceCopies()
-        with TemporaryDirectory(prefix="sglang-ready-") as work, ExitStack() as stack:
+        with TemporaryDirectory(prefix="sglang-ready-") as work:
             endpoint = Path(work) / "ready.sock"
             server = lmcache.SocketServer(str(endpoint), "sglang", HostRecords(2), copies)
-            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-            worker.start()
-            stack.callback(worker.join)
-            stack.callback(server.close)
-            success = (0, WIRE_VERSION)
-            first, second = self.uuids
-            for payload in (b"", first, second, first + second, second + first):
-                with self.subTest(payload=payload.hex()):
-                    self.assertEqual(control(endpoint, "sglang", READY, payload), success)
-            self.assertEqual(control(endpoint, "sglang", READY, second + bytes(16)), (3, b""))
-            self.assertEqual(control(endpoint, "sglang", READY, first + b"\x00")[0], 2)
+            with serve_daemon(server):
+                success = (0, WIRE_VERSION)
+                first, second = self.uuids
+                for payload in (b"", first, second, first + second, second + first):
+                    with self.subTest(payload=payload.hex()):
+                        self.assertEqual(control(endpoint, "sglang", READY, payload), success)
+                self.assertEqual(control(endpoint, "sglang", READY, second + bytes(16)), (3, b""))
+                self.assertEqual(control(endpoint, "sglang", READY, first + b"\x00")[0], 2)
 
     def test_rank_mode_validates_before_streams(self) -> None:
         for count in (0, len(self.uuids)):
@@ -544,13 +542,8 @@ def exercise(binary: str, runtime: Path, world: int, baseline: str | None) -> No
     copies = SimpleNamespace(
         devices=dict.fromkeys(reversed(records.devices)), device_for=records.devices.index
     )
-    with ExitStack() as stack:
-        server = lmcache.SocketServer(str(upstream), "sglang", records, copies)
-        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        thread.start()
-        stack.callback(thread.join)
-        stack.callback(server.close)
-        relay = stack.enter_context(Relay(endpoint, upstream))
+    server = lmcache.SocketServer(str(upstream), "sglang", records, copies)
+    with serve_daemon(server), Relay(endpoint, upstream) as relay:
         call("ready")
         (readiness,) = relay.since()
         assert readiness["opcode"] == READY

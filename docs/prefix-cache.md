@@ -121,7 +121,7 @@ PYTHONPATH="$PWD" python3 -B tests/prefix/pool_routes.py \
     --tp "$TP" --device-bytes "${DEVICE_BYTES[@]}" --anchors-only
 ```
 
-Keep `run.json`, `relay.json`, and the metric scrapes. The pressure fixture checks idle reuse, acknowledged backups under pressure, backed eviction, reload, cancellation, reset, and clean shutdown. The anchor fixture checks exact offsets and deeper GQA coverage than the GDN resume boundary. [Pressure fixture](../tests/prefix/pool_routes.py#L344)<!-- prefix: "def pressure" --> · [Anchor fixture](../tests/prefix/pool_routes.py#L459)<!-- prefix: "def anchors(" --> · [GPU pool checks](performance.md#gpu-pool-engineering-checks)
+Keep `run.json`, `relay.json`, and the metric scrapes. The pressure fixture checks idle reuse, acknowledged backups under pressure, backed eviction, reload, cancellation, reset, and clean shutdown. The anchor fixture checks exact offsets and deeper GQA coverage than the GDN resume boundary. [Pressure fixture](../tests/prefix/pool_routes.py#L339)<!-- prefix: "def pressure" --> · [Anchor fixture](../tests/prefix/pool_routes.py#L446)<!-- prefix: "def anchors(" --> · [GPU pool checks](performance.md#gpu-pool-engineering-checks)
 
 Check held IPC leases, worker restart, and terminal STORE reply order with the [device state and graph controls](../tests/prefix/README.md#device-state-and-graph-controls).
 
@@ -135,7 +135,7 @@ For the deferred-restore control, hold a real GDN backup acknowledgement while a
 
 ### Live control regression
 
-Check malformed controls, busy/idle reset, bounded profiles, and peer graph eligibility. After cold reset require zero cached IDs. On replay after acknowledge and drain, require the expected restored length and identical first scores, IDs, finish and usage. [In-process fence installation](../tests/prefix/lmcache_relay.py#L501)<!-- prefix: "def install_" --> · [Terminal send trace](../tests/prefix/lmcache_send_trace.py#L31)<!-- prefix: "def terminal" -->
+Check malformed controls, busy/idle reset, bounded profiles, and peer graph eligibility. After cold reset require zero cached IDs. On replay after acknowledge and drain, require the expected restored length and identical first scores, IDs, finish and usage. [In-process fence installation](../tests/prefix/lmcache_relay.py#L513)<!-- prefix: "def install_" --> · [Terminal send trace](../tests/prefix/lmcache_send_trace.py#L31)<!-- prefix: "def terminal" -->
 
 ### Flush verification
 

@@ -206,7 +206,7 @@ def restore_draft_hole(
             sampling_params=sampled(prompt, SAMPLED_TOKENS),
         )
         assert fallback[:2] == oracle, (fallback, oracle)
-        surviving = pool.transfer(relay.since(start), lmcache.RANK_GET)
+        surviving = pool.helpers.forwarded_transfers(relay.since(start), lmcache.RANK_GET)
         actual = read_receipts(pool, surviving, devices)
         expected = {device: [16896 * len(prompt), 0, 0, 0] for device in devices}
         assert actual == expected, actual
@@ -223,7 +223,7 @@ def restart_restore(
     oracle: SeededResult,
 ) -> dict[str, object]:
     pool = import_module("pool_routes")
-    options = pool.server_options(TP2, relay_path, PAGE_CAPACITY, CHECKPOINT_CAPACITY)
+    options = pool.helpers.server_options(TP2, relay_path, PAGE_CAPACITY, CHECKPOINT_CAPACITY)
     options += ("--eager",)
     prompt = pool.rows(pool.SUBJECT_ROWS)
     devices = pool.get_devices(TP2)
@@ -248,7 +248,7 @@ def restart_restore(
             sampling_params=sampled(prompt, budget),
         )
         assert hit[:2] == oracle, (hit, oracle)
-        restored = pool.transfer(relay.since(start), lmcache.RANK_GET)
+        restored = pool.helpers.forwarded_transfers(relay.since(start), lmcache.RANK_GET)
         actual = read_receipts(pool, restored, devices)
         assert actual == {device: [gqa, gdn, draft, 0] for device in devices}, actual
         report["complete"] = {"rank_read_receipts": actual, "work": work}
@@ -272,7 +272,7 @@ def restart_restore(
             sampling_params=sampled(prompt, budget),
         )
         assert fallback[:2] == oracle, (fallback, oracle)
-        surviving = pool.transfer(relay.since(start), lmcache.RANK_GET)
+        surviving = pool.helpers.forwarded_transfers(relay.since(start), lmcache.RANK_GET)
         actual = read_receipts(pool, surviving, devices)
         assert actual == {device: [0, 0, draft, 0] for device in devices}, actual
         report["target_hole"] = {
@@ -291,7 +291,7 @@ def exercise(args: argparse.Namespace, work: Path, daemon_socket: Path, daemon_p
     pool = import_module("pool_routes")
     relay_path = work / "relay.sock"
     devices = pool.get_devices(TP2)
-    options = pool.server_options(TP2, relay_path, PAGE_CAPACITY, CHECKPOINT_CAPACITY)
+    options = pool.helpers.server_options(TP2, relay_path, PAGE_CAPACITY, CHECKPOINT_CAPACITY)
     options += ("--eager",)
     with lmcache.Relay(relay_path, daemon_socket) as relay:
         try:

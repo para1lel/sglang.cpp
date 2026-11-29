@@ -17,15 +17,16 @@ from lmcache_relay import GDN, RANK_GET, RANK_PUT, READY, WIRE_VERSION, Relay, c
 from lmcache_route_helpers import (
     CACHE_PAGES,
     CHECKPOINT_SLOTS,
+    MTP_STEPS,
     NAMESPACE,
     Witness,
     backup_under_pressure,
     capture_case,
+    server_options,
     transfer_records,
 )
 from lmcache_split_routes import (
     DEEP,
-    MTP_STEPS,
     PROMPT,
     RANK_PAIR,
     SHALLOW,
@@ -169,22 +170,7 @@ def exercise(
     args: argparse.Namespace, relay: Relay, path: Path, source: list[int], unrelated: list[int]
 ) -> Evidence:
     report, failures = {}, {}
-    options = (
-        "--tp",
-        str(args.tp),
-        "--mtp-steps",
-        str(MTP_STEPS),
-        "--max-active",
-        "2",
-        "--max-num-batched-tokens",
-        "4096",
-        "--prefix-gqa-pages",
-        str(CACHE_PAGES),
-        "--prefix-gdn-slots",
-        str(CHECKPOINT_SLOTS),
-        "--lmcache-socket",
-        str(path),
-    )
+    options = server_options(args.tp, path, CACHE_PAGES, CHECKPOINT_SLOTS)
     with http.serve(args, "functional", *options) as (port, _):
         witness = Witness(port, args.evidence, args.daemon, relay)
         info = json.loads(witness.get("/server_info"))

@@ -34,6 +34,8 @@ LOGGER = logging.getLogger(__name__)
 CACHE_PAGES = 16
 CHECKPOINT_SLOTS = 8
 PAGE_ROWS = 128
+MAX_ACTIVE = 2
+MTP_STEPS = 4
 PREFIX_STORES = "sglang_cpp:prefix_cache_stores_total"
 LMCACHE_METRICS = tuple(
     "sglang_cpp:lmcache_" + name + "_total"
@@ -49,6 +51,25 @@ LMCACHE_METRICS = tuple(
         "gdn_computed_tokens",
     )
 )
+
+
+def server_options(world: int, relay_path: Path, pages: int, slots: int) -> tuple[str, ...]:
+    return (
+        "--tp",
+        str(world),
+        "--max-active",
+        str(MAX_ACTIVE),
+        "--mtp-steps",
+        str(MTP_STEPS),
+        "--max-num-batched-tokens",
+        "4096",
+        "--prefix-gqa-pages",
+        str(pages),
+        "--prefix-gdn-slots",
+        str(slots),
+        "--lmcache-socket",
+        str(relay_path),
+    )
 
 
 class Witness:
@@ -145,32 +166,34 @@ def backup_under_pressure(
     offset = len(witness.relay.since())
     pressure_rows = CACHE_PAGES // 2 * PAGE_ROWS - 1
     assert len(pressure_prompt) >= pressure_rows
-    requested = pressure_prompt[:1]
-    for index in range(CHECKPOINT_SLOTS):
-        name = f"{label}-checkpoint-pressure-{index}"
-        result = witness.generate(name, requested, cache_salt=name)
-        http.native_result(result, requested, 1, 0)
-        wait_until(idle, f"{name}: checkpoint pressure did not settle")
-    requested = pressure_prompt[:pressure_rows]
-    for index in range(3):
-        name = f"{label}-page-pressure-{index}"
-        result = witness.generate(name, requested, cache_salt=name)
-        http.native_result(result, requested, 1, 0)
-        wait_until(idle, f"{name}: page pressure did not settle")
+    for family, rows, count in (("checkpoint", 1, CHECKPOINT_SLOTS), ("page", pressure_rows, 3)):
+        requested = pressure_prompt[:rows]
+        for index in range(count):
+            name = f"{label}-{family}-pressure-{index}"
+            result = witness.generate(name, requested, cache_salt=name)
+            http.native_result(result, requested, 1, 0)
+            wait_until(idle, f"{name}: {family} pressure did not settle")
     events = [entry for entry in witness.relay.since(offset) if entry["opcode"] == RANK_PUT]
     assert events, label
     assert all(entry["status"] == 0 and entry["forwarded"] for entry in events), events
     return events
 
 
+def forwarded_transfers(entries: list[dict[str, object]], opcode: int) -> list[dict[str, object]]:
+    return [
+        entry
+        for entry in entries
+        if entry["opcode"] == opcode and entry.get("status") == 0 and entry.get("forwarded")
+    ]
+
+
 def transfer_records(
     entries: list[dict[str, object]], opcode: int, family: int
 ) -> Iterator[tuple[str, Key, dict[str, object]]]:
-    for entry in entries:
-        if entry["opcode"] == opcode and entry["status"] == 0 and entry.get("forwarded"):
-            for key, record in zip(entry["keys"], entry["records"], strict=True):
-                if key[0] == family:
-                    yield entry["device"], key, record
+    for entry in forwarded_transfers(entries, opcode):
+        for key, record in zip(entry["keys"], entry["records"], strict=True):
+            if key[0] == family:
+                yield entry["device"], key, record
 
 
 def tokens(result: NativeResult) -> tuple[list[int], str]:
@@ -237,6 +260,15 @@ class Stream:
             if instant > after and frame["output_ids"] and not frame["meta_info"]["finish_reason"]:
                 return instant, len(frame["output_ids"])
         raise TimeoutError(f"No stream progress from {self.label}")
+
+    def abort(self, *, require_empty: bool = True) -> dict[str, object]:
+        status, _, raw = http.exchange(self.witness.port, "/abort_request", {"rid": self.label})
+        assert status == HTTPStatus.OK, (status, raw)
+        if require_empty:
+            assert not raw, (status, raw)
+        result = self.finish()
+        assert result["meta_info"]["finish_reason"]["type"] == "abort", result
+        return result
 
     def finish(self, terminal_after: int = 0) -> dict[str, object]:
         deadline = monotonic() + 90

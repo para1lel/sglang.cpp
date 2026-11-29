@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, perf_counter_ns, sleep
@@ -22,7 +21,6 @@ from pool_routes import (
     http,
     observe,
     rows,
-    server_options,
     settle,
     terminate,
     tokens,
@@ -67,10 +65,7 @@ def cancel_at_anchor(
     assert delta(warmed, midpoint, PLANNED) == len(ENDPOINTS), midpoint
     assert delta(warmed, midpoint, PUBLISHED) == 0, midpoint
     assert delta(warmed, midpoint, DECLINED) == 0, midpoint
-    status, _, body = http.exchange(witness.port, "/abort_request", {"rid": pending.label})
-    assert status == HTTPStatus.OK, (status, body)
-    cancelled = pending.finish()
-    assert cancelled["meta_info"]["finish_reason"]["type"] == "abort", cancelled
+    cancelled = pending.abort(require_empty=False)
     assert not cancelled["output_ids"], cancelled
     offset = log.stat().st_size
     retry = Stream(witness, "exact-after-cancel", rows(ENDPOINTS[-1]), 1, cache_salt="retry")
@@ -154,7 +149,7 @@ def main() -> None:
             daemon(args, Path(directory), memory_gib=4) as (socket, _),
             Relay(relay_path, socket) as relay,
         ):
-            options = server_options(args.tp, relay_path, 64, 2)
+            options = helpers.server_options(args.tp, relay_path, 64, 2)
             off = (*options, "--prefix-cache-entries", "0")
             with http.server_process(args, "cache-off", *off) as (port, _, process):
                 witness = helpers.Witness(port, evidence, socket, relay)
@@ -164,7 +159,7 @@ def main() -> None:
             for slots in (1, 2):
                 args.evidence = evidence / f"slots-{slots}"
                 args.evidence.mkdir()
-                options = server_options(args.tp, relay_path, 64, slots)
+                options = helpers.server_options(args.tp, relay_path, 64, slots)
                 with http.server_process(args, "pressure", *options) as (port, log, process):
                     witness = helpers.Witness(port, args.evidence, socket, relay)
                     report[slots] = run_case(witness, log, slots, args.tp, expected)

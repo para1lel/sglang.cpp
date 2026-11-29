@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
+    from sglang_lmcache import SocketServer
+
 HEADER = struct.Struct("!4sIQ")
 MAGIC = b"SLC3"
 READY, LOOKUP, RESET, ERASE, LEASE = 1, 2, 5, 6, 8
@@ -75,6 +77,16 @@ def send(sock, namespace, opcode, payload):
     sock.sendall(HEADER.pack(MAGIC, opcode, len(body)) + body)
     _, status, size = header(sock)
     return status, size
+
+
+@contextmanager
+def serve_daemon(server: SocketServer) -> Generator[None, None, None]:
+    worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+    worker.start()
+    with ExitStack() as stack:
+        stack.callback(worker.join)
+        stack.callback(server.close)
+        yield
 
 
 @contextmanager

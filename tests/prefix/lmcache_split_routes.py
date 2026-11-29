@@ -7,7 +7,14 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from live_controls import parse_metrics
 from lmcache_relay import DRAFT, GDN, GQA, PREFIX_DETAIL, RANK_GET, RANK_PUT
-from lmcache_route_helpers import Stream, Witness, backup_under_pressure, tokens, transfer_records
+from lmcache_route_helpers import (
+    Stream,
+    Witness,
+    backup_under_pressure,
+    forwarded_transfers,
+    tokens,
+    transfer_records,
+)
 
 from media import http_routes as http
 
@@ -23,7 +30,6 @@ DRAFT_ROW_BYTES = 2112
 GDN_STATE_BYTES_PER_HALF = 76972032
 GDN_SCORE_ROW_BYTES = 20480
 RANK_PAIR = 2
-MTP_STEPS = 4
 SHALLOW = 256
 MIDDLE = 512
 DEEP = 768
@@ -37,11 +43,7 @@ class Coverage(NamedTuple):
 
 
 def cpu_read_receipts(witness: Witness, offset: int, tp: int) -> list[int]:
-    restored = [
-        entry
-        for entry in witness.relay.since(offset)
-        if entry["opcode"] == RANK_GET and entry["status"] == 0 and entry["forwarded"]
-    ]
+    restored = forwarded_transfers(witness.relay.since(offset), RANK_GET)
     if restored:
         assert len({entry["device"] for entry in restored}) == tp, restored
     for entry in restored:

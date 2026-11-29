@@ -51,7 +51,6 @@ UTILIZATION = 0.88
 SUBJECT_ROWS = 256
 PEER_OUTPUT_ROWS = 8
 TP2 = 2
-MAX_ACTIVE = 2
 
 FAMILIES = (GQA, GDN, DRAFT)
 POOL_COUNTERS = (
@@ -140,12 +139,6 @@ def generate(
     return tokens(http.native_result(reply, prompt, count, cached))
 
 
-def transfer(entries: list[Event], opcode: int) -> list[Event]:
-    return [
-        e for e in entries if e["opcode"] == opcode and e.get("status") == 0 and e.get("forwarded")
-    ]
-
-
 def record_families(entries: list[Event]) -> Counter[tuple[str, int]]:
     return Counter(
         (entry["device"], record["family"]) for entry in entries for record in entry["records"]
@@ -222,10 +215,12 @@ def cold_and_hot(
     before = settle(witness, "before-pressure")
     assert delta(clean, before, "prefix_gqa_resident_tokens_total") >= len(prompt), before
     assert delta(clean, before, "prefix_gdn_resident_tokens_total") >= len(prompt), before
-    assert not transfer(witness.relay.since(offset), RANK_PUT), (
+    assert not helpers.forwarded_transfers(witness.relay.since(offset), RANK_PUT), (
         "Published CPU backup without pressure"
     )
-    assert not transfer(witness.relay.since(offset), RANK_GET), "Resident repeat read from CPU"
+    assert not helpers.forwarded_transfers(witness.relay.since(offset), RANK_GET), (
+        "Resident repeat read from CPU"
+    )
     assert delta(clean, before, "prefix_backups_started_total") == 0, before
     return cold, before
 
@@ -239,7 +234,7 @@ def assert_partial_rank_ack(
 ) -> None:
     deadline = monotonic() + 5
     while monotonic() < deadline:
-        completed = transfer(witness.relay.since(start), RANK_PUT)
+        completed = helpers.forwarded_transfers(witness.relay.since(start), RANK_PUT)
         first_rank = [
             event
             for event in completed
@@ -336,7 +331,7 @@ def mixed_restore(
     mixed_offset = len(witness.relay.since())
     mixed = generate(witness, "cpu-gdn-resident-kv", prompt, len(prompt), cache_salt="subject")
     assert mixed == cold, (mixed, cold)
-    mixed_reads = transfer(witness.relay.since(mixed_offset), RANK_GET)
+    mixed_reads = helpers.forwarded_transfers(witness.relay.since(mixed_offset), RANK_GET)
     assert set(record_families(mixed_reads)) == {(device, GDN) for device in devices}, mixed_reads
     assert all(rank_receipt(event, world)[1] > 0 for event in mixed_reads)
 
@@ -358,7 +353,7 @@ def pressure(witness: Witness, mark: Callable[[str], None], world: int) -> dict[
     assert delta(before, after, "prefix_backups_failed_total") == 0, after
     assert delta(before, after, "prefix_backed_evictions_total") > 0, after
     assert delta(before, after, "prefix_unbacked_evictions_total") == 0, after
-    written = transfer(witness.relay.since(start), RANK_PUT)
+    written = helpers.forwarded_transfers(witness.relay.since(start), RANK_PUT)
     families = record_families(written)
     assert set(families) == {(device, family) for device in devices for family in FAMILIES}, (
         families
@@ -379,7 +374,7 @@ def pressure(witness: Witness, mark: Callable[[str], None], world: int) -> dict[
     restored = generate(witness, "cpu-reload", prompt, len(prompt), cache_salt="subject")
     assert restored == cold, (restored, cold)
     reloaded = settle(witness, "after-reload")
-    restores = transfer(witness.relay.since(start), RANK_GET)
+    restores = helpers.forwarded_transfers(witness.relay.since(start), RANK_GET)
     inventory = record_families(restores)
     assert set(inventory) == set(families), inventory
     read_bytes = Counter()
@@ -415,25 +410,17 @@ def cancel_and_reset(witness: Witness, mark: Callable[[str], None]) -> dict[str,
     deadline = monotonic() + 5
     while monotonic() < deadline:
         admission = observe(witness, "retryable-admission")
-        if admission[RUNNING] == MAX_ACTIVE:
+        if admission[RUNNING] == helpers.MAX_ACTIVE:
             break
         sleep(0.02)
-    assert admission[RUNNING] == MAX_ACTIVE, admission
+    assert admission[RUNNING] == helpers.MAX_ACTIVE, admission
     assert waiting.events.empty(), admission
     assert stream.progress()[1] > 0, "Active request did not advance while pages were pinned"
     status, _, raw = http.exchange(witness.port, "/reset_prefix_cache", {})
     assert status == HTTPStatus.CONFLICT, (status, raw)
-    status, _, raw = http.exchange(witness.port, "/abort_request", {"rid": waiting.label})
-    assert status == HTTPStatus.OK, (status, raw)
-    assert not raw, (status, raw)
-    queued = waiting.finish()
-    assert queued["meta_info"]["finish_reason"]["type"] == "abort", queued
+    queued = waiting.abort()
     assert not queued["output_ids"], queued
-    status, _, raw = http.exchange(witness.port, "/abort_request", {"rid": stream.label})
-    assert status == HTTPStatus.OK, (status, raw)
-    assert not raw, (status, raw)
-    cancelled = stream.finish()
-    assert cancelled["meta_info"]["finish_reason"]["type"] == "abort", cancelled
+    cancelled = stream.abort()
     settle(witness, "after-cancel")
     restarted = generate(witness, "retry-after-active-cancel", rows(384), 0, cache_salt="waiting")
     assert len(restarted[0]) == 1
@@ -483,7 +470,9 @@ def anchors(witness: Witness) -> dict[str, object]:
     gqa = delta(before, after, "prefix_gqa_resident_tokens_total")
     gdn = delta(before, after, "prefix_gdn_resident_tokens_total")
     assert len(split) >= gqa > gdn == len(prompt) - 1024, (gqa, gdn)
-    assert not transfer(witness.relay.since(start), RANK_GET), "Independent resident hits read CPU"
+    assert not helpers.forwarded_transfers(witness.relay.since(start), RANK_GET), (
+        "Independent resident hits read CPU"
+    )
     repeat = generate(witness, "independent-repeat", split, len(split), cache_salt="anchor")
     assert repeat == actual, (repeat, actual)
     return {
@@ -498,25 +487,6 @@ def anchors(witness: Witness) -> dict[str, object]:
 def terminate(process: Popen[bytes]) -> None:
     process.send_signal(signal.SIGTERM)
     assert process.wait(timeout=20) == 0, process.returncode
-
-
-def server_options(world: int, relay_path: Path, pages: int, slots: int) -> tuple[str, ...]:
-    return (
-        "--tp",
-        str(world),
-        "--max-active",
-        str(MAX_ACTIVE),
-        "--mtp-steps",
-        "4",
-        "--max-num-batched-tokens",
-        "4096",
-        "--prefix-gqa-pages",
-        str(pages),
-        "--prefix-gdn-slots",
-        str(slots),
-        "--lmcache-socket",
-        str(relay_path),
-    )
 
 
 def exercise(
@@ -541,7 +511,7 @@ def exercise(
         receipt = {"tp": args.tp, "daemon_pid": daemon_pid, "phases": phases}
         try:
             with http.server_process(
-                args, "pool", *server_options(args.tp, relay_path, pages, slots)
+                args, "pool", *helpers.server_options(args.tp, relay_path, pages, slots)
             ) as (port, _, process):
                 witness = helpers.Witness(port, args.evidence, daemon_path, relay)
                 mark("ready")

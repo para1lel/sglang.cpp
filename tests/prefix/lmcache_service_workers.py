@@ -7,10 +7,10 @@ from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event
 from types import SimpleNamespace
 
-from lmcache_relay import GDN, RECEIPT
+from lmcache_relay import GDN, RECEIPT, serve_daemon
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/lmcache"))
 from sglang_lmcache import GdnEndpoints, SocketServer
@@ -71,14 +71,11 @@ def daemon(
     records = ControlledRecords(mode)
     copies = SimpleNamespace(devices=dict.fromkeys(devices), device_for=devices.index)
     server = SocketServer(str(endpoint), "service", records, copies)
-    worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-    worker.start()
-    try:
-        yield records
-    finally:
-        records.release.set()
-        server.close()
-        worker.join()
+    with serve_daemon(server):
+        try:
+            yield records
+        finally:
+            records.release.set()
 
 
 def exercise(

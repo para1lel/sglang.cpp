@@ -1,5 +1,8 @@
 #include "sglang/decoder_sampling.h"
 
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
+#include <cuda/functional>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
@@ -23,6 +26,8 @@ constexpr int stripe_size = 2048;
 constexpr int max_stripes = 128;
 constexpr int max_sampling_rows = 20;
 constexpr unsigned warp_mask = 0xffffffffU;
+using CountReduce = cub::BlockReduce<int, group_size>;
+using CountScan = cub::BlockScan<int, group_size, cub::BLOCK_SCAN_WARP_SCANS>;
 
 struct Histogram {
     int counts[key_count];
@@ -88,8 +93,8 @@ __device__ double key_score(int key) {
     return __bfloat162float(__ushort_as_bfloat16(bits));
 }
 
-template <typename Value> __device__ Value block_sum(Value value) {
-    __shared__ Value warps[group_size / 32];
+__device__ double block_sum(double value) {
+    __shared__ double warps[group_size / 32];
     const unsigned lane = threadIdx.x % 32;
     const int warp = static_cast<int>(threadIdx.x / 32);
     for (int offset = 16; offset > 0; offset /= 2) {
@@ -100,7 +105,7 @@ template <typename Value> __device__ Value block_sum(Value value) {
     }
     __syncthreads();
     if (warp == 0) {
-        value = lane < group_size / 32 ? warps[lane] : Value{};
+        value = lane < group_size / 32 ? warps[lane] : 0.0;
         for (int offset = 16; offset > 0; offset /= 2) {
             value += __shfl_down_sync(warp_mask, value, offset);
         }
@@ -143,6 +148,7 @@ __global__ void histogram_scores(const __grid_constant__ SamplingRows<Capacity> 
         }
         __syncthreads();
     }
+    __shared__ CountReduce::TempStorage temp;
     int highest = 0;
     for (int start = static_cast<int>(blockIdx.x * blockDim.x); start < vocabulary;
          start += static_cast<int>(gridDim.x * blockDim.x)) {
@@ -172,19 +178,9 @@ __global__ void histogram_scores(const __grid_constant__ SamplingRows<Capacity> 
             }
         }
     }
-    __shared__ int warp_max[group_size / 32];
-    highest = __reduce_max_sync(warp_mask, highest);
-    if (threadIdx.x % 32 == 0) {
-        warp_max[threadIdx.x / 32] = highest;
-    }
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        highest = threadIdx.x < group_size / 32 ? warp_max[threadIdx.x] : 0;
-        highest = __reduce_max_sync(warp_mask, highest);
-        if (threadIdx.x == 0) {
-            atomicMax(&histogram->highest, highest);
-        }
-    }
+    const int peak = CountReduce(temp).Reduce(highest, cuda::maximum<>{});
+    if (threadIdx.x == 0)
+        atomicMax(&histogram->highest, peak);
 }
 
 template <int Capacity>
@@ -200,7 +196,8 @@ __global__ void measure_groups(const __grid_constant__ SamplingRows<Capacity> ro
         count != 0 ? exp((key_score(key) - key_score(highest)) / temperature) : 0.0;
     scratch->weights[key] = weight;
     const double mass = block_sum(count * weight);
-    const int tokens = block_sum(count);
+    __shared__ CountReduce::TempStorage temp;
+    const int tokens = CountReduce(temp).Sum(count);
     if (threadIdx.x == 0)
         scratch->groups[blockIdx.x] = {mass, tokens};
 }
@@ -323,7 +320,8 @@ __global__ void count_stripes(const __grid_constant__ SamplingRows<Capacity> row
          token += static_cast<int>(blockDim.x)) {
         count += score_key(scores[token]) == scratch->key;
     }
-    const int stripe = block_sum(count);
+    __shared__ CountReduce::TempStorage temp;
+    const int stripe = CountReduce(temp).Sum(count);
     if (threadIdx.x == 0)
         scratch->stripe_counts[blockIdx.x] = stripe;
 }
@@ -335,7 +333,7 @@ __global__ void choose_token(const __grid_constant__ SamplingRows<Capacity> rows
     auto* token = row.token;
     __shared__ int begin;
     __shared__ int ordinal;
-    __shared__ int warp_counts[group_size / 32];
+    __shared__ CountScan::TempStorage temp;
     if (threadIdx.x == 0) {
         *token = -1;
         begin = vocabulary;
@@ -353,33 +351,20 @@ __global__ void choose_token(const __grid_constant__ SamplingRows<Capacity> rows
     }
     __syncthreads();
     const int end = min(begin + stripe_size, vocabulary);
-    const unsigned lane = threadIdx.x % 32;
-    const int warp = static_cast<int>(threadIdx.x / 32);
+    const int key = scratch->key;
     int target = begin < end ? ordinal : 0;
     for (int offset = begin; offset < end; offset += static_cast<int>(blockDim.x)) {
         const int index = offset + static_cast<int>(threadIdx.x);
-        const unsigned matches =
-            __ballot_sync(warp_mask, index < end && score_key(row.scores[index]) == scratch->key);
-        if (lane == 0) {
-            warp_counts[warp] = __popc(matches);
-        }
-        __syncthreads();
-        int before = 0;
-        for (int preceding = 0; preceding < warp; ++preceding) {
-            before += warp_counts[preceding];
-        }
-        if ((matches & (1U << lane)) != 0U &&
-            before + __popc(matches & ((1U << lane) - 1)) == target) {
+        const bool matches = index < end && score_key(row.scores[index]) == key;
+        int preceding = 0;
+        int total = 0;
+        CountScan(temp).ExclusiveSum(static_cast<int>(matches), preceding, total);
+        if (matches && preceding == target)
             *token = index;
-        }
-        for (int following = warp; following < group_size / 32; ++following) {
-            before += warp_counts[following];
-        }
-        __syncthreads();
-        target -= before;
-        if (target < 0) {
+        target -= total;
+        if (target < 0)
             return;
-        }
+        __syncthreads();
     }
 }
 

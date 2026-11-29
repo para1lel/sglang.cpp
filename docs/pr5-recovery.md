@@ -58,6 +58,36 @@ Earlier native results are historical. Commit `fad939383840a545e03ae2d2fe17277b5
 
 The four formal arms were restored and rescored from the archive. The scores matched, with only the output path fields changing after relocation.
 
+## 90-second AgentX replay diagnostic
+
+Native commit `7221ec04cf2af3cdd01cc907d06b755ad6d34f11` used Release executable SHA-256 `9d0b9f10c936c20e90cec3b76190e662dd94bd553ff2893a97b5bb5473285ec5`. The four arms replayed AgentX turns with 90 seconds of dispatch and `--unsafe-override`. The harness marked them ineligible for submission. The 1,800-second qualification remains the formal result.
+
+| Arm | P90 output tokens/s/user | Input tokens/s/chip | Output tokens/s/chip | Actual KV hit | Finalized / sent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pr-tp1` | 149.92 | 9,182.63 | 124.75 | 94.03% | 11 / 11 |
+| `vllm-tp1` | 79.28 | 7,782.51 | 111.61 | 85.32% | 10 / 10 |
+| `pr-tp2` | 77.21 | 17,060.65 | 184.96 | 92.32% | 40 / 40 |
+| `vllm-tp2` | 135.33 | 18,515.84 | 200.79 | 92.04% | 41 / 41 |
+
+All finalized turns had profiling, timestamps, trace blocks, token usage, and cache usage. All four arms had zero errors and context-overflow skips.
+
+The TP2 join used 32 unique turns matched by conversation ID, turn index, and agent depth. Completion lengths matched in all 32 pairs. Median prompt length was 92,533 tokens for both engines, and paired cache-hit mass was 93.67% native and 93.70% vLLM. Native median first-token latency was 518.26 ms versus 297.33 ms. Median end-to-end latency was 2,955.12 ms versus 1,700.67 ms.
+
+In the 16-lane synthetic TP2 wave with 67,968 input IDs, native `ac8bdd38` reached 625.69 output IDs/chip-s and fresh pinned vLLM reached 511.50. The fresh vLLM wave had a longer completion tail than its archived counterpart. In the 32 matched AgentX TP2 turns, native took longer to emit the first token and to finish.
+
+The sustained fixture receipts are `sustained/{pr,vllm}-tp2/tail-cells/agents16-checkpoint/hot-summary.json` under `ax/runs/sustained-ac8bdd38-b/ac8bdd38208e3264825d68b4bd5b3f07bcef7247/` in the recovery root.
+
+The replay directory also contains `tp2-turn-join.json`, SHA-256 `cc5a1c72e163627a6d6eb558b2aef4cca19e18d3b06e01f3d8ef3db452ea2d5a`. `ax/pair-replays.py` reproduces the join using the sealed `7221ec0` scorer's finalized-usage filter.
+
+The replay receipts are under `ax/runs/replay90-7221ec0-c/7221ec04cf2af3cdd01cc907d06b755ad6d34f11/prefix/`. Within each arm directory, `score.json` and `client/profile_export_raw.jsonl` have the following SHA-256 digests.
+
+| Arm | Score SHA-256 | Raw export SHA-256 |
+| --- | --- | --- |
+| `pr-tp1` | `960aef97a6bd15dbcf30729edd2bc0a0acb78c50b7936d3d89045b515b9067a5` | `51c584ddc319c3eb1e33af96ff313dce270ad3063f432372eee6665cc24088a7` |
+| `vllm-tp1` | `75b750bdfd59f1fe6327441d6e10d4a2bf80c8356fc382f2572d2211f9a5660f` | `3f0c15df83da46091db631a09b35d936d801bc5a6d7304f9b109142d22cf8209` |
+| `pr-tp2` | `58c254a000e348c7a9007d74482816e3850e4873807a7017f2a799c4cac0fff0` | `5a139975eb538c8c31bef0b8f4bcb72fec454484145fecb67f02f2fe0006ad06` |
+| `vllm-tp2` | `8b1de6e7c132d10d7297daf9592b0c0ba030c49ba3f130282b0648ea510cbee5` | `432f63ec55758c1c61467debe8acfefb92f96b4ca6ff809c247a28cb64b02603` |
+
 ## Hot TP2 evidence and follow-up
 
 The measured native tree was `504d2959d038c2f54b9f820fe88a408a47bfe138`. Its live executable SHA-256 is `2ba902d0c540fbd7a340b6660357349f30968ab73747c4b1d1184af35ed26e32`. Its release seal is `8f5c9847f2a768430e6afe84ac4af39a3653b0e775ffb65eb42d7a459cdfff0b`. The native and pinned vLLM runs paired the same ordered B200 GPUs and CPU placement. They used 16 lanes, 67,968 input IDs, 512 emitted IDs per lane, MTP4, and sampling `1.0/20/0.95`. Both completed an eight-lane, 128-output conditioning wave before the timed wave.

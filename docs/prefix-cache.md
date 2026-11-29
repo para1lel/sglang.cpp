@@ -6,7 +6,7 @@ Native keeps GQA pages and exact GDN checkpoints in separate GPU pools. A backgr
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Server | Configure prefix reuse, validate salts, and report usage. | [Salt validation](../apps/server/text_request.cpp#L627)<!-- prefix: "void set_cac" --> · [Usage writer](../apps/server/text_completion.cpp#L52)<!-- prefix: "void append_" --> |
+| Server | Configure prefix reuse, validate salts, and report usage. | [Salt validation](../apps/server/text_request.cpp#L628)<!-- prefix: "void set_cac" --> · [Usage writer](../apps/server/text_completion.cpp#L52)<!-- prefix: "void append_" --> |
 | HTTP controls | Dispatch cache reset, metrics, and bounded scheduler profiling. | [Control routes](../apps/server/prefix_controls.cpp#L431)<!-- prefix: "void Connect" --> |
 | Native cache | Builds prefix identities, leases GPU pages and checkpoints, and schedules CPU backup. | [Prefix keys](../src/runtime/cache/prefix_payload.cpp#L108)<!-- prefix: "PrefixCacheK" --> · [Pool capacity](../src/runtime/cache/prefix_residency.cpp#L144)<!-- prefix: "PoolLimits p" --> |
 | LMCache | Resolves coverage, executes transfers, and retains CPU L1 records across native workers. | [Lookup](../tools/lmcache/sglang_lmcache.py#L165)<!-- prefix: "def coverage" --> · [Storage](../tools/lmcache/sglang_lmcache.py#L469)<!-- prefix: "class Record" --> |

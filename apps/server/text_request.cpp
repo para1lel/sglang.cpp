@@ -22,11 +22,17 @@ namespace {
     throw HttpError("400 Bad Request", message);
 }
 
-bool read_bool(const json::Object& object, std::string_view key, bool fallback = false) {
+const json::Value* request_field(const json::Object& object, std::string_view key,
+                                 bool ignore_null) {
     const auto* value = json::get(object, key);
-    if (!value) {
+    return value != nullptr && !(ignore_null && value->is_null()) ? value : nullptr;
+}
+
+bool read_bool(const json::Object& object, std::string_view key, bool fallback = false,
+               bool ignore_null = false) {
+    const auto* value = request_field(object, key, ignore_null);
+    if (value == nullptr)
         return fallback;
-    }
     const auto result = value->boolean();
     if (!result) {
         throw std::invalid_argument("Expected boolean " + std::string(key));
@@ -46,13 +52,13 @@ int text_budget(const json::Value& value,
     return static_cast<int>(*budget);
 }
 
-void set_stops(const json::Object& object, DecoderOptions& options) {
-    options.ignore_eos = read_bool(object, "ignore_eos");
+void set_stops(const json::Object& object, DecoderOptions& options, bool ignore_null = false) {
+    options.ignore_eos = read_bool(object, "ignore_eos", false, ignore_null);
     const bool keep_ids = !options.ignore_eos || options.min_new_tokens > 0;
     if (keep_ids) {
         options.additional_stop_token_ids = {end_of_text, end_of_message};
     }
-    if (const auto* value = json::get(object, "stop_token_ids")) {
+    if (const auto* value = request_field(object, "stop_token_ids", ignore_null)) {
         const auto* stops = value->array();
         if (!stops || stops->size() > model_vocab_size) {
             bad_request("Expected an array of stop token IDs");
@@ -171,59 +177,56 @@ void set_logit_bias(const json::Object& object, DecoderOptions& options) {
     }
 }
 
-double sampling_penalty(const json::Object& object, std::string_view key) {
-    const auto* value = json::get(object, key);
-    if (!value) {
-        return 0.0;
-    }
-    const auto penalty = sampling_number(*value);
-    if (!penalty || !std::isfinite(*penalty) || *penalty < -2 || *penalty > 2) {
-        const auto message = std::string(key) + " must be a finite number in [-2, 2]";
-        bad_request(message.c_str());
-    }
-    return *penalty;
+struct SamplingNumber {
+    std::string_view key;
+    decltype(&DecoderOptions::temperature) member;
+    double minimum;
+    double maximum;
+    const char* error;
+    bool exclusive_minimum = false;
+    bool read_wide = true;
+};
+
+constexpr SamplingNumber sampling_numbers[] = {
+    SamplingNumber("frequency_penalty", &DecoderOptions::frequency_penalty, -2, 2,
+                   "frequency_penalty must be a finite number in [-2, 2]"),
+    SamplingNumber("presence_penalty", &DecoderOptions::presence_penalty, -2, 2,
+                   "presence_penalty must be a finite number in [-2, 2]"),
+    SamplingNumber("repetition_penalty", &DecoderOptions::repetition_penalty, 0, 2,
+                   "repetition_penalty must be a finite number in (0, 2]", true),
+    SamplingNumber("temperature", &DecoderOptions::temperature, 0,
+                   std::numeric_limits<double>::max(),
+                   "temperature must be finite and nonnegative"),
+    SamplingNumber("top_p", &DecoderOptions::top_p, 0, 1, "top_p must be in (0, 1]", true, false),
+    SamplingNumber("min_p", &DecoderOptions::min_p, 0, 1, "min_p must be in [0, 1]", false, false),
+};
+
+bool is_sampling_option(std::string_view key) {
+    return key == "top_k" || std::ranges::any_of(sampling_numbers, [key](const auto& field) {
+               return field.key == key;
+           });
 }
 
-double repetition_penalty(const json::Object& object, double fallback, bool allow_null) {
-    const auto* value = json::get(object, "repetition_penalty");
-    if (!value || (allow_null && value->is_null())) {
-        return fallback;
-    }
-    const auto penalty = sampling_number(*value);
-    if (!penalty || !(*penalty > 0 && *penalty <= 2)) {
-        bad_request("repetition_penalty must be a finite number in (0, 2]");
-    }
-    return *penalty;
-}
+enum class SamplingInput { defaults, text, native };
 
 void set_sampling(const json::Object& object, DecoderOptions& options,
-                  std::string_view seed_key = "seed", bool allow_null_repetition = true) {
-    options.frequency_penalty = sampling_penalty(object, "frequency_penalty");
-    options.presence_penalty = sampling_penalty(object, "presence_penalty");
-    options.repetition_penalty =
-        repetition_penalty(object, options.repetition_penalty, allow_null_repetition);
-    if (const auto* value = json::get(object, "temperature")) {
-        const auto temperature = sampling_number(*value);
-        if (!temperature || !std::isfinite(*temperature) || *temperature < 0) {
-            bad_request("temperature must be finite and nonnegative");
+                  SamplingInput input = SamplingInput::defaults) {
+    const bool native = input == SamplingInput::native;
+    options.frequency_penalty = options.presence_penalty = 0;
+    for (const auto& field : sampling_numbers) {
+        const bool ignore_null = native || (input == SamplingInput::defaults &&
+                                            field.member == &DecoderOptions::repetition_penalty);
+        const auto* value = request_field(object, field.key, ignore_null);
+        if (value == nullptr)
+            continue;
+        const auto number = field.read_wide ? sampling_number(*value) : value->number();
+        if (!number || !std::isfinite(*number) || *number < field.minimum ||
+            *number > field.maximum || (field.exclusive_minimum && *number == field.minimum)) {
+            bad_request(field.error);
         }
-        options.temperature = *temperature;
+        options.*field.member = *number;
     }
-    if (const auto* value = json::get(object, "top_p")) {
-        const auto top_p = value->number();
-        if (!top_p || !(*top_p > 0 && *top_p <= 1)) {
-            bad_request("top_p must be in (0, 1]");
-        }
-        options.top_p = *top_p;
-    }
-    if (const auto* value = json::get(object, "min_p")) {
-        const auto min_p = value->number();
-        if (!min_p || !(*min_p >= 0 && *min_p <= 1)) {
-            bad_request("min_p must be in [0, 1]");
-        }
-        options.min_p = *min_p;
-    }
-    if (const auto* value = json::get(object, "top_k")) {
+    if (const auto* value = request_field(object, "top_k", native)) {
         const auto positive = value->unsigned_integer();
         const auto* wide = value->wide_integer();
         if (value->signed_integer() == -1) {
@@ -236,15 +239,16 @@ void set_sampling(const json::Object& object, DecoderOptions& options,
             bad_request("top_k must be -1 or a positive integer");
         }
     }
-    if (const auto* value = json::get(object, seed_key); value && !value->is_null()) {
-        const auto positive = value->unsigned_integer();
+    const auto* const seed_key = native ? "sampling_seed" : "seed";
+    if (const auto* value = request_field(object, seed_key, true)) {
         options.seed = value->signed_integer();
-        if (positive && *positive <= std::numeric_limits<std::int64_t>::max()) {
+        if (const auto positive = value->unsigned_integer();
+            positive && *positive <= std::numeric_limits<std::int64_t>::max()) {
             options.seed = static_cast<std::int64_t>(*positive);
         }
         if (!options.seed) {
-            const auto message = std::string(seed_key) + " must be a signed 64-bit integer";
-            bad_request(message.c_str());
+            bad_request(native ? "sampling_seed must be a signed 64-bit integer"
+                               : "seed must be a signed 64-bit integer");
         }
     }
 }
@@ -367,7 +371,7 @@ TextRequest text_options(const json::Object& object, const CompletionTokenizer& 
     }
     set_stops(object, request.options);
     request.stop_text = stop_text(object);
-    set_sampling(object, request.options, "seed", chat);
+    set_sampling(object, request.options, chat ? SamplingInput::defaults : SamplingInput::text);
     set_logit_bias(object, request.options);
     set_cache_salt(object, request.options);
     request.options.generated_top_logprobs = openai_logprob_count(object, chat);
@@ -450,14 +454,11 @@ std::vector<int> completion_prompt(const json::Value& input, bool text, int max_
 }
 
 bool is_text_option(std::string_view key) {
-    return key == "model" || key == "max_tokens" || key == "min_tokens" ||
-        key == "stream" || key == "stream_options" ||
-        key == "ignore_eos" || key == "stop_token_ids" || key == "stop" ||
-        key == "return_token_ids" || key == "logprobs" ||
-        key == "temperature" || key == "top_p" || key == "top_k" || key == "seed" ||
-        key == "min_p" || key == "logit_bias" || key == "ebnf" || key == "regex" ||
-        key == "frequency_penalty" || key == "presence_penalty" ||
-        key == "repetition_penalty" || key == "response_format" || key == "cache_salt";
+    return key == "model" || key == "max_tokens" || key == "min_tokens" || key == "stream" ||
+           key == "stream_options" || key == "ignore_eos" || key == "stop_token_ids" ||
+           key == "stop" || key == "return_token_ids" || key == "logprobs" || key == "seed" ||
+           key == "logit_bias" || key == "ebnf" || key == "regex" || key == "response_format" ||
+           key == "cache_salt" || is_sampling_option(key);
 }
 
 TextCompletionRequest parse_text(const json::Object& object,
@@ -653,44 +654,35 @@ BatchPrompt generate_options(const json::Value* params, const CompletionTokenize
     auto& options = request.options;
     options.max_new_tokens = 128;
     options.temperature = 1.0;
-    json::Object sampling;
-    if (params && !params->is_null()) {
-        const auto* object = params->object();
-        if (!object) {
-            bad_request("Expected one sampling_params object");
-        }
-        for (const auto& [key, parameter] : *object) {
-            if (key == "max_new_tokens") {
-                options.max_new_tokens = text_budget(parameter,
-                    "Expected a finite nonnegative integer sampling_params.max_new_tokens");
-            } else if (key == "min_new_tokens") {
-                if (!parameter.is_null()) {
-                    options.min_new_tokens = text_budget(parameter,
-                        "Expected a nonnegative integer sampling_params.min_new_tokens");
-                }
-            } else if (key == "n" || key == "stop") {
-                continue;
-            } else if (key == "temperature" || key == "top_p" || key == "top_k" ||
-                       key == "min_p" || key == "sampling_seed" || key == "ignore_eos" ||
-                       key == "stop_token_ids" || key == "logit_bias" ||
-                       key == "frequency_penalty" || key == "presence_penalty" ||
-                       key == "repetition_penalty" || key == "regex" || key == "json_schema" ||
-                       key == "ebnf" || key == "no_stop_trim" || key == "skip_special_tokens") {
-                if (!parameter.is_null()) {
-                    sampling.emplace(key, parameter);
-                }
-            } else {
-                throw std::invalid_argument("Unsupported /generate sampling parameter: " + key);
+    const auto* object = params != nullptr ? params->object() : nullptr;
+    if (object == nullptr && params != nullptr && !params->is_null()) {
+        bad_request("Expected one sampling_params object");
+    }
+    const json::Object empty;
+    const auto& sampling = object != nullptr ? *object : empty;
+    for (const auto& [key, parameter] : sampling) {
+        if (key == "max_new_tokens") {
+            options.max_new_tokens = text_budget(
+                parameter, "Expected a finite nonnegative integer sampling_params.max_new_tokens");
+        } else if (key == "min_new_tokens") {
+            if (!parameter.is_null()) {
+                options.min_new_tokens = text_budget(
+                    parameter, "Expected a nonnegative integer sampling_params.min_new_tokens");
             }
+        } else if (key != "n" && key != "stop" && key != "sampling_seed" && key != "ignore_eos" &&
+                   key != "stop_token_ids" && key != "logit_bias" && key != "regex" &&
+                   key != "json_schema" && key != "ebnf" && key != "no_stop_trim" &&
+                   key != "skip_special_tokens" && !is_sampling_option(key)) {
+            throw std::invalid_argument("Unsupported /generate sampling parameter: " + key);
         }
     }
     validate_minimum(options, "sampling_params.min_new_tokens must not exceed max_new_tokens");
-    set_sampling(sampling, options, "sampling_seed");
+    set_sampling(sampling, options, SamplingInput::native);
     set_logit_bias(sampling, options);
-    set_stops(sampling, options);
+    set_stops(sampling, options, true);
     set_generate_constraint(sampling, tokenizer.get(), options);
-    request.no_stop_trim = read_bool(sampling, "no_stop_trim");
-    request.skip_special_tokens = read_bool(sampling, "skip_special_tokens", true);
+    request.no_stop_trim = read_bool(sampling, "no_stop_trim", false, true);
+    request.skip_special_tokens = read_bool(sampling, "skip_special_tokens", true, true);
     return request;
 }
 

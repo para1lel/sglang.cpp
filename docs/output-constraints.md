@@ -5,7 +5,7 @@ Native text and text-only chat accept [finite-choice EBNF](text-serving.md#finit
 
 ## Responsibilities and sources of truth
 
-HTTP compiles constraints with the checkpoint tokenizer. The decoder filters each score row and advances the cursor on committed IDs. [Request validation](../apps/server/text_request.cpp#L286)<!-- prefix: "void set_con" --> · [Tokenizer compiler](../src/tokenizer/regex_constraint.cpp#L151)<!-- prefix: "std::shared_" --> · [Schema compiler](../src/tokenizer/json_schema.cpp#L423)<!-- prefix: "std::shared_" --> · [Tool grammar cache](../apps/server/qwen/qwen_tool_constraints.cpp#L69)<!-- prefix: "std::shared_" --> · [Trigger compiler](../src/tokenizer/regex_constraint.cpp#L164)<!-- prefix: "std::shared_" --> · [Selection](../src/decoder_constraint.cpp#L28)<!-- prefix: "void select_" --> · [Cursor update](../src/tokenizer/constraint.cpp#L162)<!-- prefix: "bool Constra" -->
+HTTP compiles constraints with the checkpoint tokenizer. The decoder filters each score row and advances the cursor on committed IDs. [Request validation](../apps/server/text_request.cpp#L290)<!-- prefix: "void set_con" --> · [Tokenizer compiler](../src/tokenizer/regex_constraint.cpp#L151)<!-- prefix: "std::shared_" --> · [Schema compiler](../src/tokenizer/json_schema.cpp#L423)<!-- prefix: "std::shared_" --> · [Tool grammar cache](../apps/server/qwen/qwen_tool_constraints.cpp#L69)<!-- prefix: "std::shared_" --> · [Trigger compiler](../src/tokenizer/regex_constraint.cpp#L164)<!-- prefix: "std::shared_" --> · [Selection](../src/decoder_constraint.cpp#L28)<!-- prefix: "void select_" --> · [Cursor update](../src/tokenizer/constraint.cpp#L162)<!-- prefix: "bool Constra" -->
 
 ## Runtime path
 
@@ -71,7 +71,7 @@ Send `response_format` with `POST /v1/chat/completions`. For `POST /v1/completio
 }
 ```
 
-`response_format` contains exactly `type` and `json_schema`. The descriptor requires `schema`. It accepts optional `strict: true`, a nonempty `name` of at most 64 bytes, and `description` of at most 256 bytes. A supplied `strict: false` is invalid. HTTP rejects `json_object`, `text`, and other format types. [Envelope validation](../apps/server/text_request.cpp#L252)<!-- prefix: "const json::" -->
+`response_format` contains exactly `type` and `json_schema`. The descriptor requires `schema`. It accepts optional `strict: true`, a nonempty `name` of at most 64 bytes, and `description` of at most 256 bytes. A supplied `strict: false` is invalid. HTTP rejects `json_object`, `text`, and other format types. [Envelope validation](../apps/server/text_request.cpp#L256)<!-- prefix: "const json::" -->
 
 | Schema | Supported output |
 | --- | --- |

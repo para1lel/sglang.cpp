@@ -672,7 +672,7 @@ void set_generate_constraint(const json::Object& sampling, const Tokenizer& toke
     std::string_view source;
     for (const std::string_view field : {"regex", "json_schema", "ebnf"}) {
         const auto* value = json::get(sampling, field);
-        if (!value) {
+        if (value == nullptr || value->is_null()) {
             continue;
         }
         const auto text = value->string();
@@ -694,7 +694,8 @@ void set_generate_constraint(const json::Object& sampling, const Tokenizer& toke
         return;
     }
     const auto name = kind == "json_schema" ? "JSON Schema" : kind;
-    if (options.ignore_eos || json::get(sampling, "stop_token_ids")) {
+    const auto* stops = json::get(sampling, "stop_token_ids");
+    if (options.ignore_eos || (stops != nullptr && !stops->is_null())) {
         throw std::invalid_argument(std::string(name) +
                                     " requires model EOS stops without stop_token_ids overrides");
     }

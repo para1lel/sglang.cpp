@@ -4,7 +4,7 @@
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Request options | Validate the wire values and populate `DecoderOptions`. | [HTTP validation](../apps/server/text_request.cpp#L174)<!-- prefix: "double sampl" --> · [Native defaults](../apps/server/text_request.cpp#L658)<!-- prefix: "const auto* " --> · [C++ options](../include/sglang/decoder.h#L82)<!-- prefix: "double frequ" --> |
+| Request options | Validate the wire values and populate `DecoderOptions`. | [HTTP validation](../apps/server/text_request.cpp#L212)<!-- prefix: "void set_sam" --> · [Native parsing](../apps/server/text_request.cpp#L652)<!-- prefix: "BatchPrompt " --> · [C++ options](../include/sglang/decoder.h#L82)<!-- prefix: "double frequ" --> |
 | Decoder | Keep each item's history and choose its execution path. | [Batch depth](../src/decoder_batch.cpp#L194)<!-- prefix: "if (options." --> · [Direct execution](../src/decoder.cpp#L738)<!-- prefix: "return !opti" --> |
 | CUDA score adjustment | Update history and rank the adjusted scores. | [History update](../src/decoder_adjusted_sampling.cu#L130)<!-- prefix: "__device__ f" --> · [Repetition selection](../src/decoder_adjusted_sampling.cu#L616)<!-- prefix: "cudaError_t " --> |
 

@@ -143,6 +143,31 @@ In the matched hot agent phases, emitted IDs differ from the native parent in 18
 
 The TP2 hot greedy wave repeated one synthetic 1,792-ID prompt across all 16 lanes. Every normal timed lane first diverged at output token five, from ID 2 to ID 510 after `[220, 197, 1, 198]`. A separate profiled wave reproduced those output histories. Rank-symmetric width-weighted allreduce counts and the graph masks accounted for every decode visit, with no prefill. Accepted drafts fell from 336/592 (56.8%) to 224/1,024 (21.9%), and target work rose from 752 to 1,296 rows, including 16 ordinary boundary rows in the latter. The median profiled step with all 16 verifier slots fell from 32.53 to 19.06 ms. More verifier work per emitted token explains how the shorter full-width steps could coexist with slower wire throughput. The wire timing above comes from the unprofiled wave. See `artifacts/generalization/mini-compare/short-gqa-release-cc0c3b99/` and `artifacts/generalization/mini-compare/short_gqa_greedy_ledger.py`.
 
+### Matched 30K–256K synthetic tail
+
+One sampled TP1 W8 or TP2 W16 barrier followed four cold parents. Inputs, seeds and output lengths matched per width. Cells show native/pinned vLLM (`81a8cb06`). P90 components share interpolation weights. Per-chip rates use barrier-to-last-`[DONE]` wall.
+
+| TP | Hot wall s | P90 ms/ID (TTFT + after-first) | Out/chip-s | Hot hit IDs |
+|---:|---:|---|---:|---:|
+| 1 | 9.091/11.175 | 41.10/40.97 (23.05+18.06 / 24.41+16.57) | 332.65/270.61 | 951,808/938,496 |
+| 2 | 10.214/8.157 | 45.19/43.66 (22.67+22.52 / 21.00+22.66) | 296.06/370.74 | 1,903,616/1,876,992 |
+
+Native reached both literal hit ceilings. Native CPU-read bytes and vLLM external hits were zero. TP2 median lower-prefix (29,952/63,232) TTFT was 3,838/2,709 ms. Higher-prefix (126,464/256,256) after-first was 5,389/4,032 ms.
+
+| TP | Cold TTFT s at 29,952 | 63,232 | 126,464 | 256,256 |
+|---:|---:|---:|---:|---:|
+| 1 | 5.007/1.708 | 13.481/4.925 | 29.275/32.629 | 56.517/26.681 |
+| 2 | 3.321/0.853 | 8.372/2.600 | 17.392/17.843 | 31.476/14.425 |
+
+Separate solo TP2 profiles on B200s 6→7 matched submitted IDs and retained natural cache hits. Times are milliseconds.
+
+| Submitted IDs | Uncached IDs | TTFT | Offer-to-device | Device active | GQA |
+|---:|---:|---:|---:|---:|---:|
+| 33,024 | 3,072/4,736 | 256.08/145.43 | 32.68/6.81 | 220.82/128.70 | 104.20/18.53 |
+| 131,072 | 4,608/6,272 | 360.70/312.96 | 116.98/21.07 | 239.38/251.66 | 121.36/98.49 |
+
+GQA explains 85.67 of the smaller solo fork’s 92.12 ms device excess. Larger native lookup took 106.98 ms with zero external restores. A cold 29,952-ID solo control spent 406.37/12.26 ms before device work. Solo timings describe individual forks. Timing used tree `332829d7d7ee661a247e409de65d19eef7a302a3` and server SHA-256 `f5c342f897baac2cf8cdc7af7735a03f800547b68ce97763144078b9675c7f70`. The separate formatter bridge to `ef64ffc0` matched 102 linked SM100 functions and the host wrapper.
+
 ### Packed route drift evidence
 
 Historical packed runs diverged above width one. Fixed-input probes implicated FP8 projection reduction order and BF16 softmax-weight rounding. [Frozen drift details](https://github.com/para1lel/sglang.cpp/blob/6debe50edccdeda34ff307235ed38e74b6b8f2ee/docs/long-paged-decode.md#packed-route-drift-evidence)

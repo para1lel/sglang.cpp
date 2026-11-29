@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/text/gdn_local.h"
+#include "sglang/text/gdn/gdn_prefill_kernels.cuh"
 
 namespace sglang::gdn_chunk {
 
@@ -29,19 +30,24 @@ struct Segments {
     Segment values[decoder::max_gdn_prefill_segments];
 };
 
-enum class Recurrence { unstaged, staged, two_frames, three_frames };
+using gdn_prefill::SegmentCheckpoints;
+
+struct Launch {
+    const void* prepare;
+    const void* recurrent;
+    int shared_heads;
+    int value_tiles;
+    int threads;
+    int shared_bytes;
+};
 
 template <typename S = GdnFull>
 bool eligible(int count, const void* scratch, std::size_t bytes);
 
-template <typename S = GdnFull>
-cudaError_t configure(bool& enabled, bool grouped = false, Recurrence* recurrence = nullptr);
+template <typename S>
+cudaError_t configure(Launch& launch, bool grouped, bool stage_values, bool checkpoints);
 
-template <typename S = GdnFull>
-cudaError_t launch(int count, const Bf16* convolved, const float2* gates, void* scratch,
-                   float* recurrent, Bf16* observable, cudaStream_t stream, Recurrence recurrence);
-
-template <typename S = GdnFull>
-cudaError_t launch_segments(Segments segments, int count, int max_rows, cudaStream_t stream);
-
+template <typename S>
+cudaError_t launch(Segments& segments, gdn_prefill::SegmentExtent extent, const Launch& kernels,
+                   cudaStream_t stream, SegmentCheckpoints* checkpoints);
 }

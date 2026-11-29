@@ -1,29 +1,27 @@
 """Exercise standalone reasoning separation through native sockets."""
 
-import argparse
-from contextlib import closing
-from email.parser import BytesHeaderParser
-import http.client
 import json
-from pathlib import Path
-import socket
 import sys
-import unittest
+from http.client import HTTPMessage
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "text"))
-from test_sampling_routes_cpu import receipts, send, server
-
+from test_sampling_routes_cpu import (
+    CpuTextContract,
+    raw_control,
+    receipts,
+    run_cpu_suite,
+    send,
+    wire,
+)
 
 ROUTE = "/separate_reasoning"
 ENCODED_ROUTE = "/%73eparate_%72easoning"
 RAW_QUERY = "?trace=%2f+%252F&trace=%3F?tail"
 
 
-class StandaloneReasoning(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.log = cls.output / "standalone.log"
-        cls.port = cls.enterClassContext(server(cls.binary, cls.checkpoint, cls.log))
+class StandaloneReasoning(CpuTextContract):
+    log_name = "standalone.log"
 
     def check_split(self, source, parser, expected, **fields):
         status, body = send(self.port, ROUTE, {
@@ -34,18 +32,11 @@ class StandaloneReasoning(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(receipts(self.log), [])
 
-    def wire(self, method, target, body=b"", media=None):
-        headers = [f"{method} {target} HTTP/1.1", f"Host: 127.0.0.1:{self.port}",
-                   "Connection: close", f"Content-Length: {len(body)}"]
-        if media is not None:
-            headers.append(f"Content-Type: {media}")
-        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as client:
-            client.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body)
-            with client.makefile("rb") as stream:
-                head, boundary, data = stream.read().partition(b"\r\n\r\n")
-        self.assertTrue(boundary)
-        status_line, fields = head.split(b"\r\n", 1)
-        return int(status_line.split()[1]), BytesHeaderParser().parsebytes(fields), data
+    def wire(
+        self, method: str, target: str, body: bytes = b"", media: str | None = None
+    ) -> tuple[int, HTTPMessage, bytes]:
+        headers = None if media is None else {"Content-Type": media}
+        return raw_control(self.port, method, target, body, headers)
 
     def test_decoded_post_and_media_type(self):
         payload = b'{"text":"<think>plan</think>answer","reasoning_parser":"qwen3"}'
@@ -130,22 +121,12 @@ class StandaloneReasoning(unittest.TestCase):
                                  {"object": "error", "type": "Bad Request",
                                   "param": None, "code": 400})
                 self.assertIn(diagnostic, body["message"])
-        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
-            conn.request("GET", ROUTE)
-            with conn.getresponse() as response:
-                self.assertEqual(response.status, 405)
-                self.assertEqual(response.getheader("Allow"), "POST")
-                self.assertEqual(json.load(response), {"detail": "Method Not Allowed"})
+        status, headers, body = wire(self.port, "GET", ROUTE)
+        self.assertEqual(
+            (status, headers["Allow"], json.loads(body)),
+            (405, "POST", {"detail": "Method Not Allowed"}),
+        )
 
 
 if __name__ == "__main__":
-    arguments = argparse.ArgumentParser()
-    arguments.add_argument("--binary", type=Path, required=True)
-    arguments.add_argument("--checkpoint", type=Path, required=True)
-    arguments.add_argument("--output", type=Path, required=True)
-    options = arguments.parse_args()
-    options.output.mkdir(parents=True, exist_ok=True)
-    StandaloneReasoning.binary = options.binary.resolve()
-    StandaloneReasoning.checkpoint = options.checkpoint.resolve()
-    StandaloneReasoning.output = options.output.resolve()
-    unittest.main(argv=[__file__], verbosity=2)
+    run_cpu_suite(StandaloneReasoning, __file__, None)

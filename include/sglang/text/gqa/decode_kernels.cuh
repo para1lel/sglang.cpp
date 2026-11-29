@@ -44,6 +44,10 @@ __device__ void exact_scores(Mxfp8KvCache cache, const std::int32_t* pages, int 
                               const __nv_bfloat16* queries,
                               decoder::ExactGqaWorkspace workspace);
 
+template <int Heads>
+__device__ void exact_scores(Mxfp8KvCache cache, const std::int32_t* pages, int last,
+                             const __nv_bfloat16* queries, decoder::ExactGqaWorkspace workspace);
+
 __device__ bool replay_values_aligned(Mxfp8KvCache cache);
 
 __device__ void load_replay_values(
@@ -56,9 +60,19 @@ __device__ float replay_vector_channel(
                                         const float2* weights, int count, int lane,
                                         float weighted);
 
+__device__ bool replay_tile_weights(float score, float2* weights, int count, int lane,
+                                    float& maximum);
+
+__device__ float replay_tile_mass(float mass, const float2* weights, int count);
+
 __device__ __noinline__ void vector_replay_body(Mxfp8KvCache cache, const std::int32_t* pages,
                                                 int last, decoder::ExactGqaWorkspace workspace,
                                                 __nv_bfloat16* output, int head, int group);
+
+template <int Heads>
+__device__ void vector_replay_body(Mxfp8KvCache cache, const std::int32_t* pages, int last,
+                                   decoder::ExactGqaWorkspace workspace, __nv_bfloat16* output,
+                                   int head, int group);
 
 template <bool RecomputeScores>
 __device__ __noinline__ void ordered_replay(

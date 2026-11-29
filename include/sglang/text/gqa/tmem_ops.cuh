@@ -78,7 +78,6 @@ inline constexpr int tmem_threads = flash_queries + tmem_producers;
 inline constexpr int pair_threads = tmem_threads + 32;
 
 static_assert(tmem_scores + 2 * flash_keys <= tmem_cols);
-inline constexpr int tmem_parts = 3;
 
 struct alignas(1024) TmemFlashTile {
     std::uint16_t query[channels / tmem_swizzle][flash_queries][tmem_swizzle];
@@ -284,6 +283,8 @@ __device__ int tmem_swizzled(int row, int channel);
 
 __device__ void tmem_decode(std::uint16_t* destination, uint4 payload,
                                              int scale, bool& bad);
+
+__device__ void tmem_decode_scaled(std::uint16_t* destination, uint4 payload, int scale, bool& bad);
 
 template <bool Key>
 __device__ void pair_decode_tail(

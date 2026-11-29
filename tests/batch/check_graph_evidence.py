@@ -65,10 +65,15 @@ def lane_trace(
             return
         width = decoded.bit_count()
         if graph or (require_replays and not prefill and width in replayed_widths):
-            assert (graph, prefill) == (decoded, int(step == mixed_replay_step)), (
+            assert graph == decoded, (
                 path,
                 step,
                 f"replayed mask {graph}, expected decode mask {decoded}",
+            )
+            assert expected_replay_steps is None or prefill == int(step == mixed_replay_step), (
+                path,
+                step,
+                prefill,
             )
             masks.append(graph)
             replay_steps.append(step)
@@ -88,6 +93,7 @@ def lane_trace(
             assert step is not None and 0 <= slot < BATCH_MAX_SLOTS and decode in (0, 1), (
                 path, row)
             slot_bit = 1 << slot
+            assert rows >= 0, (path, row)
             assert selected & slot_bit and not lanes & slot_bit, (path, row)
             lanes |= slot_bit
             prefill += rows
@@ -163,22 +169,40 @@ def compare_scores(actual, expected, steps):
     assert not mismatched, (actual, f"{mismatched}/{len(labels)} BF16 rows differ", first)
 
 
-def verify_singleton_binding(device, runtime, masks):
-    widths = [mask.bit_count() for _, mask in zip(device, masks, strict=True)]
-    assert widths and set(widths) == {1} and len(set(device)) == 1, (device, masks)
-    assert all(count(runtime, api) == 1 for api in LIFECYCLE), runtime
+def verify_binding(
+    device: list[int],
+    runtime: list[str],
+    masks: list[int],
+    required: set[int],
+    *,
+    one_id_per_width: bool = False,
+) -> None:
+    ids = {}
+    for graph_id, mask in zip(device, masks, strict=True):
+        ids.setdefault(mask.bit_count(), set()).add(graph_id)
+    assert required <= ids.keys(), (device, masks, required)
+    assert sum(map(len, ids.values())) == len(set(device)), (device, masks, required)
+    if one_id_per_width:
+        assert all(len(values) == 1 for values in ids.values()), ids
+    assert all(count(runtime, api) == len(set(device)) for api in LIFECYCLE), (ids, runtime)
+
+
+def eager_lanes(stem: Path) -> tuple[list[tuple[str, ...]], list[int]]:
+    steps, masks, tokens = lane_trace(stem.with_suffix(".lanes"))
+    assert not masks
+    assert trace(stem.with_suffix(".cupti.tsv")) == ([], [])
+    return steps, tokens
 
 
 def verify_lanes(evidence, policy):
     eager = evidence / f"{policy}-eager"
     graph = evidence / f"{policy}-graph"
-    baseline, masks, tokens = lane_trace(eager.with_suffix(".lanes"))
-    assert not masks and trace(eager.with_suffix(".cupti.tsv")) == ([], [])
+    baseline, tokens = eager_lanes(eager)
     steps, masks, observed = lane_trace(graph.with_suffix(".lanes"), require_replays=True)
     assert tokens and observed
     assert [row for row in steps if row[0] == "step"][-1][-2] == "0"
     device, runtime = trace(graph.with_suffix(".cupti.tsv"))
-    verify_singleton_binding(device, runtime, masks)
+    verify_binding(device, runtime, masks, {1, 2, 3, 4}, one_id_per_width=True)
     verify_scores(graph.with_suffix(".scores"), observed)
     compare_scores(graph.with_suffix(".scores"), eager.with_suffix(".scores"), steps)
     assert baseline == steps and tokens == observed
@@ -209,12 +233,13 @@ def verify_faults(evidence, baseline, expected_tokens, expected_scores):
 
 def verify_singleton(evidence):
     eager = evidence / "singleton-eager"
-    baseline, masks, tokens = lane_trace(eager.with_suffix(".lanes"))
-    assert not masks and trace(eager.with_suffix(".cupti.tsv")) == ([], [])
+    baseline, tokens = eager_lanes(eager)
     scores = eager.with_suffix(".scores").read_bytes()
     far_mask = 1 << (BATCH_MAX_SLOTS - 1)
-    expected = {"graph": [3, 4, 5, 7, 8, 9, 13], "launch": [3]}
-    for role, replay_steps in expected.items():
+    split_steps = [8, 9, 13, 14]
+    pair_step = 11
+    for role, direct_steps in (("graph", [3, 4, 5]), ("launch", [3])):
+        replay_steps = sorted([*direct_steps, *split_steps, pair_step])
         stem = evidence / f"singleton-{role}"
         steps, masks, observed = lane_trace(
             stem.with_suffix(".lanes"),
@@ -222,14 +247,19 @@ def verify_singleton(evidence):
             expected_replay_steps=replay_steps,
         )
         assert steps == baseline and observed == tokens and tokens
-        assert masks == [far_mask] * len(replay_steps), (stem, masks)
+        assert masks == [far_mask | int(step == pair_step) for step in replay_steps], (
+            stem,
+            masks,
+        )
         verify_scores(stem.with_suffix(".scores"), tokens)
         assert stem.with_suffix(".scores").read_bytes() == scores
         device, runtime = trace(stem.with_suffix(".cupti.tsv"))
-        singleton_ids = {graph_id for graph_id, mask in zip(device, masks, strict=True)
-                         if mask == far_mask}
-        assert len(singleton_ids) == 1
-        assert all(count(runtime, api) == 1 for api in LIFECYCLE)
+        verify_binding(device, runtime, masks, {1, 2})
+        by_step = dict(zip(replay_steps, device, strict=True))
+        first_steps = (direct_steps[0], split_steps[0], pair_step)
+        assert len({by_step[step] for step in first_steps}) == len(first_steps), (stem, by_step)
+        for group in (direct_steps, split_steps):
+            assert len({by_step[step] for step in group}) == 1, (stem, by_step)
         output = stem.with_suffix(".log").read_text()
         assert output.count("inject: launch") == (role == "launch")
         assert ("at width 1:" in output) == (role == "launch"), output
@@ -239,33 +269,49 @@ def verify_singleton(evidence):
 def verify_k1(evidence):
     def records(role):
         stem = evidence / f"k1-{role}"
-        lines = stem.with_suffix(".lanes").read_text().splitlines()
-        masks = [tuple(map(int, line.split()[3:])) for line in lines
-                 if line.startswith("verify graphs ")]
+        steps, masks, depth_masks = [], [], []
+        for line in stem.with_suffix(".lanes").read_text().splitlines():
+            if line.startswith("verify graphs "):
+                masks.append(tuple(map(int, line.split()[3:])))
+            elif line.startswith("verify depth-graph "):
+                depth_masks.append(int(line.split()[-1]))
+            else:
+                steps.append(line)
         device, _ = trace(stem.with_suffix(".cupti.tsv"))
-        log = stem.with_suffix(".log").read_text()
-        return [line for line in lines if not line.startswith("verify graphs ")], masks, device, log
+        return steps, masks, device, stem.with_suffix(".log").read_text(), depth_masks
 
-    eager, masks, device, _ = records("eager")
+    eager, masks, device, _, depth_masks = records("eager")
+    depth_replays = 3
     assert masks and not any(k0 or k1 for k0, k1 in masks) and not device
+    assert depth_masks == [0] * 6
     closed = {"launch": 1, "submitted": 2, "hard": 1, "hard-drain": 1,
               "cleanup": 0, "exec-cleanup": 1}
     recovered = {"upload": 2}
     fallbacks = ("prepare", "begin", "instantiate")
     for role in ("graph", *fallbacks, *closed, *recovered):
-        steps, masks, device, log = records(role)
+        steps, masks, device, log, depth_masks = records(role)
         if role in closed or role in recovered:
             terminal = "verify failed-closed" if role in closed else "verify recovered"
             assert steps[-1] == terminal
             assert steps[:-1] == eager[:len(steps) - 1]
             assert len(device) == (closed | recovered)[role] and len(set(device)) <= 1
             assert "using eager K1 target verification" not in log
+            assert not depth_masks
         else:
             assert steps == eager
+            assert depth_masks == [0, 2] * depth_replays
             submitted = [(k0, k1) for k0, k1 in masks if k0 or k1]
-            identities = {depth: {graph_id for (k0, k1), graph_id
-                                  in zip(submitted, device, strict=True)
-                                  if (k0, k1)[depth]} for depth in (0, 1)}
+            main_device, depth_device = device[: len(submitted)], device[len(submitted) :]
+            assert len(depth_device) == len(set(depth_device)) == depth_replays
+            assert set(depth_device).isdisjoint(main_device)
+            identities = {
+                depth: {
+                    graph_id
+                    for (k0, k1), graph_id in zip(submitted, main_device, strict=True)
+                    if (k0, k1)[depth]
+                }
+                for depth in (0, 1)
+            }
             assert len(identities[0]) == 1 and identities[0].isdisjoint(identities[1])
             assert len(identities[1]) == (role == "graph")
             assert all(not (k0 and k1) for k0, k1 in submitted)
@@ -296,7 +342,7 @@ def verify_http(evidence, policy):
     device, runtime = trace(graph / "cupti.tsv")
     log = (graph / "server.log").read_text()
     masks = [int(mask) for mask in re.findall(r"^batch graph_slots=(\d+)$", log, re.M)]
-    verify_singleton_binding(device, runtime, masks)
+    verify_binding(device, runtime, masks, {1, 2})
 
 
 def churn_responses(data):
@@ -310,8 +356,8 @@ def verify_operators(evidence):
     assert not failure.exists(), failure.read_text()
     output = (evidence / "operators.log").read_text()
     assert "Rebound cache, page table and position on four device graph replays" in output
-    assert "Rebound GDN history and recurrent banks on six device graph replays" in output
-    overflow_cases = ((65, 33), (32768, 17), (32769, 17), (131072, 17), (131073, 65))
+    assert "Rebound ReplaySSM cursors and materialized banks on six device graph replays" in output
+    overflow_cases = ((65, 33), (32768, 17), (32769, 2), (131072, 2), (131073, 2))
     for visible, width in overflow_cases:
         receipt = f"Prefill overflow visible={visible} grid={width}"
         assert f"{receipt} matched unaligned and FP64 reference" in output
@@ -322,7 +368,7 @@ def verify_operators(evidence):
     runs = (
         ("exact decode", 8),
         ("cache rebinding", 4),
-        ("GDN rebinding", 6),
+        ("ReplaySSM rebinding", 6),
         ("prefill causal boundary", 1),
         *((f"prefill overflow at {visible} visible tokens", 1) for visible, _ in overflow_cases),
         ("paged decode rebinding", 3),
@@ -339,52 +385,84 @@ def verify_operators(evidence):
     assert len(graph_ids) == len(names), (names, Counter(device))
     labels = dict(zip(graph_ids, names, strict=True))
     assert [labels[graph] for graph in previous] == expected, (runs, labels, device)
-    flash_labels = re.findall(r"^MXFP8 prefill (.+) launch \S+ grid=", output, re.M)
+    flash_launches = re.findall(r"^MXFP8 prefill (.+) launch (\S+) grid=", output, re.MULTILINE)
+    flash_labels = [name for name, _ in flash_launches]
     flash_repeat = re.findall(r"^MXFP8 prefill (.+) repeated graph matched ", output, re.M)
     required = {
         "TMEM first aligned start", "early tile capture with scratch",
         "staged tile capture with scratch", "paired scratch raw reference",
         "aligned causal tail", "aligned exact", "131072 visible", "131073 visible",
     }
-    assert (
-        len(flash_labels) == len(set(flash_labels)) and required <= set(flash_labels)
-    ), flash_labels
-    assert set(flash_repeat) <= set(flash_labels), flash_repeat
+    tail_controls = {"final row score overflow", "final row nonfinite inputs"}
+    tail_kernels = ("tmem_pair_attention", "flash_prefill_attention")
+    for name in tail_controls:
+        kernels = [kernel for label, kernel in flash_launches if label == name]
+        assert len(kernels) == len(tail_kernels), (name, kernels)
+        for expected_kernel, kernel in zip(tail_kernels, kernels, strict=True):
+            assert expected_kernel in kernel, (name, expected_kernel, kernel)
+    unique_labels = set(flash_labels)
+    assert len(flash_labels) == len(unique_labels) + len(tail_controls), flash_labels
+    assert required <= unique_labels, required - unique_labels
+    assert set(flash_repeat) <= unique_labels - tail_controls, flash_repeat
     flash_ids = list(dict.fromkeys(flash))
     assert len(flash_ids) == len(flash_labels) and set(flash_ids).isdisjoint(graph_ids)
     expected_flash = [graph for graph, name in zip(flash_ids, flash_labels, strict=True)
                       for _ in range(1 + flash_repeat.count(name))]
     assert flash == expected_flash, (flash, expected_flash)
     executable_count = len(names) + len(flash_labels)
+    invalid_prefills = {
+        "empty input": "cudaSuccess",
+        "negative position": "cudaErrorInvalidValue",
+        "negative row count": "cudaErrorInvalidValue",
+        "visible length overflow": "cudaErrorInvalidValue",
+        "first overflowing visible length": "cudaErrorInvalidValue",
+        "paired missing cache and page table": "cudaErrorInvalidValue",
+    }
+    for name, status in invalid_prefills.items():
+        assert f"MXFP8 prefill {name} status={status} launches=0" in output, name
+    capture_controls = {
+        "MXFP8 paired tail rejects short physical cache and logical page table": 2,
+        "MXFP8 raw grouped prefill rejects mixed heads and per-request fallback matches": 8,
+    }
+    for receipt in capture_controls:
+        assert receipt in output, receipt
+    captured_count = executable_count + 1 + sum(capture_controls.values())
     for api in LIFECYCLE:
-        expected_count = executable_count + int(api not in
-                                               ("cudaGraphInstantiate", "cudaGraphExecDestroy"))
-        assert count(runtime, api) == expected_count, (api, expected_count)
+        expected_count = (
+            executable_count
+            if api in ("cudaGraphInstantiate", "cudaGraphExecDestroy")
+            else captured_count
+        )
+        observed_count = count(runtime, api)
+        assert observed_count == expected_count, (api, observed_count, expected_count)
 
 
 def check_slot_mask():
     with tempfile.TemporaryDirectory() as directory:
         lanes = Path(directory) / "lanes"
-        target = ("admit 0 1 5 8 100\nadmit 2 3 5 8 200\n"
-                  "step 0 5 5 200 0\nlane 0 1 0 1 21 -1\nlane 2 3 0 1 22 -1\n"
-                  "cancel 2 3 200 100\nadmit 3 4 5 8 200\nadmit 1 5 5 0 300\n"
-                  "step 2 11 {mask} 0 0\nlane 0 1 0 1 23 -1\n"
-                  "lane 1 5 0 0 -1 0\nlane 3 4 0 1 25 -1\n"
-                  "admit 1 6 5 8 300\n"
-                  "step 3 9 9 0 0\nlane 0 1 0 1 27 -1\nlane 3 4 0 1 29 -1\n"
-                  "cancel 1 6 300 200\n")
-        lanes.write_text(target.format(mask=9))
+        target = (
+            "admit 0 1 5 8 100\nadmit 2 3 5 8 200\n"
+            "step 0 5 5 200 0\nlane 0 1 0 1 21 -1\nlane 2 3 0 1 22 -1\n"
+            "cancel 2 3 200 100\nadmit 3 4 5 8 200\nadmit 1 5 5 0 300\n"
+            "step 2 11 {mask} 0 0\nlane 0 1 0 1 23 -1\n"
+            "lane 1 5 7 0 -1 0\nlane 3 4 0 1 25 -1\n"
+            "admit 1 6 5 8 300\n"
+            "step 3 9 {next_mask} 0 0\nlane 0 1 0 1 27 -1\nlane 3 4 0 1 29 -1\n"
+            "cancel 1 6 300 200\n"
+        )
+        masks_by_step = {"mask": 9, "next_mask": 9}
+        lanes.write_text(target.format(**masks_by_step))
         _, masks, tokens = lane_trace(lanes, require_replays=True)
         assert masks == [5, 9, 9] and tokens == [21, 22, 23, 25, 27, 29]
-        for bad_mask in (3, 0):
-            lanes.write_text(target.format(mask=bad_mask))
+        for field, bad_mask in (("mask", 3), ("mask", 11), ("next_mask", 0)):
+            lanes.write_text(target.format(**(masks_by_step | {field: bad_mask})))
             try:
                 lane_trace(lanes, require_replays=True)
             except AssertionError as error:
                 assert f"replayed mask {bad_mask}, expected decode mask 9" in str(error)
             else:
                 raise AssertionError(f"Invalid replay mask accepted: {bad_mask}")
-    print("Graph slot mask check accepted interleaved metadata and mask 9, rejected 3 and 0")
+    print("Graph slot mask check accepted disjoint prefill with mask 9, rejected 3, 11 and 0")
 
 
 def main():
@@ -420,7 +498,7 @@ def main():
             print(f"PASS {label}")
 
     def default_faults(evidence):
-        eager = evidence / "default-eager"
+        eager = evidence / "fault-eager"
         baseline, _, tokens = lane_trace(eager.with_suffix(".lanes"))
         verify_faults(evidence, baseline, tokens, eager.with_suffix(".scores"))
 

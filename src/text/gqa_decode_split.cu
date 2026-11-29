@@ -4,11 +4,16 @@
 #include <cuda_bf16.h>
 #include <math_constants.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
 namespace sglang::gqa_decode {
 namespace {
+
+__device__ __forceinline__ __nv_bfloat16 probability_residual(float weight, __nv_bfloat16 rounded) {
+    return __float2bfloat16_rn(weight - __bfloat162float(rounded));
+}
 
 constexpr int group_heads = mxfp8_query_heads / mxfp8_kv_heads;
 constexpr int warps = 4;
@@ -120,11 +125,6 @@ __device__ __forceinline__ void expand(unsigned int bytes, unsigned int& low, un
     asm("{\n.reg .b16 l, h;\nmov.b32 {l, h}, %2;\n"
         "cvt.rn.bf16x2.e4m3x2 %0, l;\ncvt.rn.bf16x2.e4m3x2 %1, h;\n}"
         : "=r"(low), "=r"(high) : "r"(bytes));
-}
-
-__device__ __forceinline__ unsigned int pack(float low, float high) {
-    const auto pair = __floats2bfloat162_rn(low, high);
-    return *reinterpret_cast<const unsigned int*>(&pair);
 }
 
 __device__ __forceinline__ int byte_of(unsigned int word, int index) {
@@ -370,7 +370,7 @@ __device__ void update(Running& run, const float (&score)[4], float min_delta,
     }
 }
 
-template <bool SharedTail = false>
+template <bool SharedTail = false, bool Compensated = false>
 __device__ void accumulate(const Stage& stage, const WarpScales& scales, const float (&weight)[4],
                            int warp, int row, int quad, Running& run, int last = 0) {
     const int token = warp * tile_tokens + 2 * quad;
@@ -379,8 +379,14 @@ __device__ void accumulate(const Stage& stage, const WarpScales& scales, const f
     for (int group = 0; group < mxfp8_groups; ++group) {
         const auto low = *reinterpret_cast<const float2*>(&scales.value[group][2 * quad]);
         const auto high = *reinterpret_cast<const float2*>(&scales.value[group][8 + 2 * quad]);
-        const auto b0 = pack(weight[0] * low.x, weight[1] * low.y);
-        const auto b1 = pack(weight[2] * high.x, weight[3] * high.y);
+        const float a = weight[0] * low.x;
+        const float b = weight[1] * low.y;
+        const float c = weight[2] * high.x;
+        const float d = weight[3] * high.y;
+        const auto rounded_ab = __floats2bfloat162_rn(a, b);
+        const auto rounded_cd = __floats2bfloat162_rn(c, d);
+        const auto b0 = *reinterpret_cast<const unsigned int*>(&rounded_ab);
+        const auto b1 = *reinterpret_cast<const unsigned int*>(&rounded_cd);
         const auto* column = base + group * mxfp8_group_size;
         const auto wa = SharedTail && token > last ? 0u :
             *reinterpret_cast<const unsigned int*>(column);
@@ -397,10 +403,23 @@ __device__ void accumulate(const Stage& stage, const WarpScales& scales, const f
         expand(__byte_perm(wc, wd, 0x7362u), cd[2], cd[3]);
         mma(run.out[2 * group], ab[0], ab[1], cd[0], cd[1], b0, b1);
         mma(run.out[2 * group + 1], ab[2], ab[3], cd[2], cd[3], b0, b1);
+        if constexpr (Compensated) {
+            const auto residual_ab =
+                __halves2bfloat162(probability_residual(a, __low2bfloat16(rounded_ab)),
+                                   probability_residual(b, __high2bfloat16(rounded_ab)));
+            const auto residual_cd =
+                __halves2bfloat162(probability_residual(c, __low2bfloat16(rounded_cd)),
+                                   probability_residual(d, __high2bfloat16(rounded_cd)));
+            const auto r0 = *reinterpret_cast<const unsigned int*>(&residual_ab);
+            const auto r1 = *reinterpret_cast<const unsigned int*>(&residual_cd);
+            const auto output = 2 * static_cast<std::ptrdiff_t>(group);
+            mma(run.out[output], ab[0], ab[1], cd[0], cd[1], r0, r1);
+            mma(run.out[output + 1], ab[2], ab[3], cd[2], cd[3], r0, r1);
+        }
     }
 }
 
-template <bool SharedTail = false, bool Transposed = false>
+template <bool SharedTail = false, bool Transposed = false, bool Compensated = false>
 __device__ void process_tile(const Stage& stage, WarpScales& scales, const Query& query,
                              Running& run, int chunk, int position, int warp, int lane) {
     const int first = chunk * chunk_tokens;
@@ -426,7 +445,8 @@ __device__ void process_tile(const Stage& stage, WarpScales& scales, const Query
     }
     float weight[4];
     update(run, score, min_delta, valid, quad, weight);
-    accumulate<SharedTail>(stage, scales, weight, warp, row, quad, run, position - first);
+    accumulate<SharedTail, Compensated>(stage, scales, weight, warp, row, quad, run,
+                                        position - first);
 }
 
 __device__ void store_warp(Merge& merge, const Running& run, int warp, int row, int quad) {
@@ -456,60 +476,52 @@ __device__ void store_warp(Merge& merge, const Running& run, int warp, int row, 
     }
 }
 
+template <bool CacheWeights, typename State>
+__device__ __forceinline__ void merge_warps(State& merge, void* scratch, int kv_head, int split,
+                                            int head, int channel) {
+    float maximum = -CUDART_INF_F;
+    unsigned flag = 0;
+#pragma unroll
+    for (int warp = 0; warp < warps; ++warp) {
+        maximum = fmaxf(maximum, merge.maximum[warp][head]);
+        flag |= static_cast<unsigned>(merge.flag[warp][head]);
+    }
+    float mass = 0.0F;
+    float value = 0.0F;
+#pragma unroll
+    for (int warp = 0; warp < warps; ++warp) {
+        const float previous = merge.maximum[warp][head];
+        const float delta = previous - maximum;
+        flag |= static_cast<unsigned>(previous != -CUDART_INF_F && delta < -126.0F);
+        const float weight = previous == -CUDART_INF_F ? 0.0F : exp2f(delta);
+        if constexpr (CacheWeights)
+            merge.weight[warp][head] = weight;
+        mass = fmaf(weight, merge.mass[warp][head], mass);
+        if constexpr (!CacheWeights) {
+            value = fmaf(weight, merge.value[warp][head][channel], value);
+        }
+    }
+    auto& out = partials(scratch, (kv_head * group_heads) + head)[split];
+    if constexpr (!CacheWeights)
+        out.value[channel] = value;
+    if (CacheWeights || channel == 0) {
+        out.maximum = flag != 0 ? CUDART_NAN_F : maximum;
+        out.mass = mass;
+    }
+}
+
 __device__ void write_partials(const Merge& merge, void* scratch, int kv_head, int split) {
     for (int item = threadIdx.x; item < group_heads * mxfp8_head_dim; item += threads) {
         const int head = item / mxfp8_head_dim;
         const int channel = item % mxfp8_head_dim;
-        float maximum = -CUDART_INF_F;
-        int flag = 0;
-        #pragma unroll
-        for (int warp = 0; warp < warps; ++warp) {
-            maximum = fmaxf(maximum, merge.maximum[warp][head]);
-            flag |= merge.flag[warp][head];
-        }
-        float mass = 0.0f;
-        float value = 0.0f;
-        #pragma unroll
-        for (int warp = 0; warp < warps; ++warp) {
-            const float previous = merge.maximum[warp][head];
-            const float delta = previous - maximum;
-            flag |= previous != -CUDART_INF_F && delta < -126.0f;
-            const float weight = previous == -CUDART_INF_F ? 0.0f : exp2f(delta);
-            mass = fmaf(weight, merge.mass[warp][head], mass);
-            value = fmaf(weight, merge.value[warp][head][channel], value);
-        }
-        auto& out = partials(scratch, kv_head * group_heads + head)[split];
-        out.value[channel] = value;
-        if (channel == 0) {
-            out.maximum = flag ? CUDART_NAN_F : maximum;
-            out.mass = mass;
-        }
+        merge_warps<false>(merge, scratch, kv_head, split, head, channel);
     }
 }
 
 __device__ void write_weighted_partials(Merge& merge, void* scratch, int kv_head, int split,
                                        int thread = threadIdx.x) {
     if (thread < group_heads) {
-        float maximum = -CUDART_INF_F;
-        int flag = 0;
-        #pragma unroll
-        for (int warp = 0; warp < warps; ++warp) {
-            maximum = fmaxf(maximum, merge.maximum[warp][thread]);
-            flag |= merge.flag[warp][thread];
-        }
-        float mass = 0.0f;
-        #pragma unroll
-        for (int warp = 0; warp < warps; ++warp) {
-            const float previous = merge.maximum[warp][thread];
-            const float delta = previous - maximum;
-            flag |= previous != -CUDART_INF_F && delta < -126.0f;
-            const float weight = previous == -CUDART_INF_F ? 0.0f : exp2f(delta);
-            merge.weight[warp][thread] = weight;
-            mass = fmaf(weight, merge.mass[warp][thread], mass);
-        }
-        auto& out = partials(scratch, kv_head * group_heads + thread)[split];
-        out.maximum = flag ? CUDART_NAN_F : maximum;
-        out.mass = mass;
+        merge_warps<true>(merge, scratch, kv_head, split, thread, 0);
     }
     __syncthreads();
     for (int item = thread; item < group_heads * mxfp8_head_dim; item += threads) {
@@ -524,13 +536,13 @@ __device__ void write_weighted_partials(Merge& merge, void* scratch, int kv_head
     }
 }
 
-template <typename Input, bool SingleStage = false>
+template <typename Input, bool SingleStage = false, bool AllowShort = false>
 __global__ void __launch_bounds__(threads, SingleStage ? 3 : 2)
-split_kernel(const __grid_constant__ Input input) {
+    split_kernel(const __grid_constant__ Input input) {
     alignas(16) extern __shared__ unsigned char shared_raw[];
     constexpr int stage_count = SingleStage ? 1 : stages;
     auto& shared = *reinterpret_cast<Shared<stage_count>*>(shared_raw);
-    const auto lane = resolve_input(input);
+    const auto lane = AllowShort ? resolve(input) : resolve_input(input);
     if (!readable(lane) || !tensor_aligned(lane)) {
         return;
     }
@@ -567,8 +579,9 @@ split_kernel(const __grid_constant__ Input input) {
             commit();
             wait_pending<0>();
             __syncwarp();
-            process_tile<false, true>(shared.stage[0], shared.scales[warp], shared.query,
-                                     run, chunk, lane.position, warp, lane_id);
+            process_tile<false, true, AllowShort>(shared.stage[0], shared.scales[warp],
+                                                  shared.query, run, chunk, lane.position, warp,
+                                                  lane_id);
             __syncwarp();
         }
     } else {
@@ -589,8 +602,9 @@ split_kernel(const __grid_constant__ Input input) {
                                 next, first_page, warp, lane_id);
             }
             commit();
-            process_tile(shared.stage[(chunk - first) % stages], shared.scales[warp], shared.query,
-                         run, chunk, lane.position, warp, lane_id);
+            process_tile<false, false, AllowShort>(shared.stage[(chunk - first) % stages],
+                                                   shared.scales[warp], shared.query, run, chunk,
+                                                   lane.position, warp, lane_id);
         }
         wait_pending<0>();
     }
@@ -609,25 +623,28 @@ int input_kv_heads(const TargetLane& lane) {
     return lane.bound.position ? mxfp8_kv_heads : lane.eager.cache.kv_heads;
 }
 
-int input_kv_heads(const TargetBatch&) {
-    return mxfp8_kv_heads;
+int input_kv_heads(const TargetBatch& batch) {
+    return batch.kv_heads;
 }
 
 int input_kv_heads(const EagerTargetBatch& batch) {
     return batch.lanes[0].cache.kv_heads;
 }
 
-template <bool SingleStage = false, typename Input>
+template <bool SingleStage = false, bool AllowShort = false, typename Input>
 cudaError_t launch_split(const Input& input, int count, cudaStream_t stream) {
     constexpr std::size_t shared_bytes = sizeof(Shared<SingleStage ? 1 : stages>);
-    const auto status = cudaFuncSetAttribute(split_kernel<Input, SingleStage>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(shared_bytes));
+    const auto status = cudaFuncSetAttribute(split_kernel<Input, SingleStage, AllowShort>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             static_cast<int>(shared_bytes));
     if (status != cudaSuccess) {
         return status;
     }
-    split_kernel<Input, SingleStage>
-        <<<dim3(max_splits, input_kv_heads(input), count), threads, shared_bytes, stream>>>(input);
+    const int blocks =
+        AllowShort ? split_count(decoder::target_split_first_position + split_chunk_tokens - 1)
+                   : max_splits;
+    split_kernel<Input, SingleStage, AllowShort>
+        <<<dim3(blocks, input_kv_heads(input), count), threads, shared_bytes, stream>>>(input);
     return cudaGetLastError();
 }
 
@@ -636,8 +653,8 @@ constexpr int reuse_requests = decoder::target_split_eager_max_rows / reuse_rows
 constexpr int reuse_threads = reuse_rows * threads;
 static_assert(reuse_rows == 5 && reuse_requests == 4);
 
-struct ReusePacket {
-    decoder::PagedDecodeLane rows[reuse_requests][reuse_rows];
+template <typename Lane> struct ReusePacket {
+    Lane rows[reuse_requests][reuse_rows];
 };
 
 struct ReuseStorage {
@@ -650,14 +667,25 @@ struct ReuseStorage {
     Query queries[reuse_rows];
 };
 
-__global__ __launch_bounds__(reuse_threads, 1)
-void reuse_split_kernel(const __grid_constant__ ReusePacket input) {
+__device__ decoder::PagedDecodeLane reuse_lane(decoder::PagedDecodeLane lane) {
+    return lane;
+}
+
+__device__ decoder::PagedDecodeLane reuse_lane(decoder::BoundPagedDecodeLane lane) {
+    const decoder::PagedDecodeLane eager{};
+    return resolve(TargetLane{eager, lane, text_attention_max_tokens});
+}
+
+template <typename Lane>
+__global__
+__launch_bounds__(reuse_threads,
+                  1) void reuse_split_kernel(const __grid_constant__ ReusePacket<Lane> input) {
     alignas(16) extern __shared__ unsigned char shared_raw[];
     auto& shared = *reinterpret_cast<ReuseStorage*>(shared_raw);
     const auto& group = input.rows[blockIdx.z];
-    const auto& newest = group[reuse_rows - 1];
+    const auto newest = reuse_lane(group[reuse_rows - 1]);
     const int query_index = threadIdx.x / threads;
-    const auto& lane = group[query_index];
+    const auto lane = reuse_lane(group[query_index]);
     const int position = lane.position;
     const int split = blockIdx.x;
     const int kv_head = blockIdx.y;
@@ -725,7 +753,8 @@ bool same_cache(const decoder::PagedDecodeLane& a, const decoder::PagedDecodeLan
            a.cache.page_count == b.cache.page_count;
 }
 
-bool make_reuse_packet(const EagerTargetBatch& batch, int count, ReusePacket& packet) {
+bool make_reuse_packet(const EagerTargetBatch& batch, int count,
+                       ReusePacket<decoder::PagedDecodeLane>& packet) {
     if (count != reuse_requests * reuse_rows || batch.end != text_attention_max_tokens) {
         return false;
     }
@@ -778,24 +807,21 @@ std::optional<cudaError_t> reuse_failure(cudaError_t status, bool can_fall_back)
     return std::nullopt;
 }
 
-std::optional<cudaError_t> launch_reuse(const EagerTargetBatch& batch, int count,
-                                       cudaStream_t stream) {
-    ReusePacket packet;
-    if (!make_reuse_packet(batch, count, packet)) {
-        return std::nullopt;
-    }
+template <typename Lane>
+std::optional<cudaError_t> launch_reuse(const ReusePacket<Lane>& packet, int kv_heads,
+                                        cudaStream_t stream) {
     if (const auto pending = cudaPeekAtLastError(); pending != cudaSuccess) {
         return pending;
     }
-    const auto kernel = reuse_split_kernel;
+    const auto kernel = reuse_split_kernel<Lane>;
     auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        sizeof(ReuseStorage));
     if (status != cudaSuccess) {
         return reuse_failure(status, status == cudaErrorInvalidValue ||
                                          reuse_kernel_unavailable(status));
     }
-    void* arguments[] = {&packet};
-    const dim3 blocks(max_splits, packet.rows[0][0].cache.kv_heads, reuse_requests);
+    void* arguments[] = {const_cast<ReusePacket<Lane>*>(&packet)};
+    const dim3 blocks(max_splits, kv_heads, reuse_requests);
     status = cudaLaunchKernel(kernel, blocks, reuse_threads, arguments, sizeof(ReuseStorage),
                               stream);
     if (status != cudaSuccess) {
@@ -805,12 +831,51 @@ std::optional<cudaError_t> launch_reuse(const EagerTargetBatch& batch, int count
     }
     return cudaSuccess;
 }
-
 }
 
 std::optional<cudaError_t> try_launch_reuse(const EagerTargetBatch& batch, int count,
                                            cudaStream_t stream) {
-    return launch_reuse(batch, count, stream);
+    ReusePacket<decoder::PagedDecodeLane> packet;
+    if (!make_reuse_packet(batch, count, packet))
+        return std::nullopt;
+    return launch_reuse(packet, packet.rows[0][0].cache.kv_heads, stream);
+}
+
+std::optional<cudaError_t> try_launch_reuse(const TargetBatch& batch, int kv_heads,
+                                            cudaStream_t stream) {
+    ReusePacket<decoder::BoundPagedDecodeLane> packet{};
+    for (int lane = 0; lane < reuse_requests; ++lane) {
+        for (int row = 0; row < reuse_rows; ++row)
+            packet.rows[lane][row] = batch.lanes[(row * reuse_requests) + lane];
+    }
+    return launch_reuse(packet, kv_heads, stream);
+}
+
+SplitVariant split_variant(const decoder::PagedDecodeLane* lanes, int count, int end,
+                           bool allow_reuse) {
+    if (end != text_attention_max_tokens || count < 2 * text_gdn_max_verify_rows)
+        return SplitVariant::multi_stage;
+    if (allow_reuse && count == decoder::target_split_eager_max_rows) {
+        EagerTargetBatch batch{{}, end};
+        std::copy_n(lanes, count, batch.lanes);
+        ReusePacket<decoder::PagedDecodeLane> reuse;
+        if (make_reuse_packet(batch, count, reuse))
+            return SplitVariant::reuse;
+    }
+    const bool wide = std::all_of(lanes, lanes + count, [](const auto& lane) {
+        return tensor_aligned(lane) && supports_eager_wide_split(lane.position);
+    });
+    return wide ? SplitVariant::single_stage : SplitVariant::multi_stage;
+}
+
+cudaError_t launch_short(const TargetBatch& batch, int count, cudaStream_t stream) {
+    return batch.single_stage ? launch_split<true, true>(batch, count, stream)
+                              : launch_split<false, true>(batch, count, stream);
+}
+
+cudaError_t launch_short(const EagerTargetBatch& batch, int count, cudaStream_t stream) {
+    return count >= 2 * text_gdn_max_verify_rows ? launch_split<true, true>(batch, count, stream)
+                                                 : launch_split<false, true>(batch, count, stream);
 }
 
 cudaError_t launch(TargetLane lane, cudaStream_t stream) {
@@ -818,6 +883,8 @@ cudaError_t launch(TargetLane lane, cudaStream_t stream) {
 }
 
 cudaError_t launch(const TargetBatch& batch, int count, cudaStream_t stream) {
+    if (batch.single_stage)
+        return launch_split<true>(batch, count, stream);
     return launch_split(batch, count, stream);
 }
 

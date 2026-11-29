@@ -2,12 +2,13 @@
 
 #include "sglang/server/chat_template.h"
 
+#include "qwen_tool_syntax.h"
+
 #include "sglang/tokenizer/digest.h"
 #include "sglang/utf8.h"
 
-#include <charconv>
-#include <cmath>
 #include <fstream>
+#include <cmath>
 #include <set>
 
 namespace sglang::server {
@@ -140,20 +141,20 @@ void append_media(std::string& output, const OrderedObject& part, bool image, bo
                     : "<|vision_start|><|video_pad|><|vision_end|>";
 }
 
-std::string render_content(const OrderedObject& message, VisionCounts& vision,
-                           bool count, bool system, ChatInput input) {
+std::string_view render_content(std::string& content, const OrderedObject& message,
+                                VisionCounts& vision, bool count, bool system, ChatInput input) {
     const auto* value = get(message, "content");
     if (!value || value->is_null()) {
         return {};
     }
     if (const auto text = value->string()) {
-        return std::string(trim(*text));
+        return trim(*text);
     }
     const auto* parts = value->array();
     if (!parts) {
         throw std::invalid_argument("Unexpected content type.");
     }
-    std::string content;
+    content.clear();
     for (const auto& value : *parts) {
         const auto* part = value.ordered_object();
         if (!part) {
@@ -175,56 +176,15 @@ std::string render_content(const OrderedObject& message, VisionCounts& vision,
             content += *text;
         }
     }
-    return std::string(trim(content));
+    return trim(content);
 }
 
-void append_float(std::string& output, double number) {
-    if (std::isinf(number)) {
-        output += number < 0 ? "-Infinity" : "Infinity";
+void append_float(std::string& output, double value) {
+    if (std::isnan(value)) {
+        output += std::signbit(value) ? "-n.n" : "n.n";
         return;
     }
-    char buffer[32];
-    const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), number,
-                                         std::chars_format::scientific);
-    if (converted.ec != std::errc{}) {
-        throw std::logic_error("Could not format a JSON number");
-    }
-    std::string_view scientific(buffer, converted.ptr - buffer);
-    const auto exponent_at = scientific.find('e');
-    const auto exponent_digits = scientific.substr(exponent_at + 2);
-    int exponent = 0;
-    std::from_chars(exponent_digits.data(), scientific.data() + scientific.size(), exponent);
-    if (scientific[exponent_at + 1] == '-') {
-        exponent = -exponent;
-    }
-    if (exponent < -4 || exponent >= 16) {
-        output += scientific;
-        return;
-    }
-    auto mantissa = scientific.substr(0, exponent_at);
-    if (mantissa.front() == '-') {
-        output += '-';
-        mantissa.remove_prefix(1);
-    }
-    std::string digits(mantissa);
-    if (digits.size() > 1) {
-        digits.erase(1, 1);
-    }
-    if (exponent < 0) {
-        output += "0.";
-        output.append(-exponent - 1, '0');
-        output += digits;
-        return;
-    }
-    const auto whole = static_cast<std::size_t>(exponent + 1);
-    output += digits.substr(0, whole);
-    if (digits.size() > whole) {
-        output += '.';
-        output += digits.substr(whole);
-    } else {
-        output.append(whole - digits.size(), '0');
-        output += ".0";
-    }
+    qwen_tool_syntax::append_float(output, value);
 }
 
 void append_template_json(std::string& output, const Value& value, bool compact = false) {
@@ -285,7 +245,9 @@ void append_arguments(std::string& output, const Value* value, ChatInput input) 
         throw std::invalid_argument("Tool-call arguments must be an object");
     }
     for (const auto& [name, argument] : *args) {
-        output += "<parameter=" + name + ">\n";
+        output += "<parameter=";
+        output += name;
+        output += ">\n";
         if (const auto text = argument.string()) {
             output += *text;
         } else {
@@ -364,14 +326,14 @@ std::vector<Turn> read_turns(const OrderedObject& chat) {
 }
 
 std::size_t last_query(const std::vector<Turn>& turns, VisionCounts& vision, ChatInput input) {
+    std::string scratch;
     for (auto index = turns.size(); index-- > 0;) {
         if (turns[index].role == "user") {
-            const auto content = render_content(turns[index].message, vision, false, false, input);
+            const auto content =
+                render_content(scratch, turns[index].message, vision, false, false, input);
             constexpr auto open = "<tool_response>"sv;
             constexpr auto close = "</tool_response>"sv;
-            if (content.compare(0, open.size(), open) != 0 ||
-                content.size() < close.size() ||
-                content.compare(content.size() - close.size(), close.size(), close) != 0) {
+            if (!content.starts_with(open) || !content.ends_with(close)) {
                 return index;
             }
         }
@@ -381,15 +343,19 @@ std::size_t last_query(const std::vector<Turn>& turns, VisionCounts& vision, Cha
 
 void append_turns(std::string& output, const std::vector<Turn>& turns, VisionCounts& vision,
                   bool preserve, std::size_t query, ChatInput input) {
+    std::string scratch;
     for (std::size_t index = 0; index < turns.size(); ++index) {
         const auto& [role, message] = turns[index];
-        const auto content = render_content(message, vision, true, role == "system", input);
+        const auto content =
+            render_content(scratch, message, vision, true, role == "system", input);
         if (role == "system") {
             if (index != 0) {
                 throw std::invalid_argument("System message must be at the beginning.");
             }
         } else if (role == "user") {
-            output += "<|im_start|>user\n" + content + "<|im_end|>\n";
+            output += "<|im_start|>user\n";
+            output += content;
+            output += "<|im_end|>\n";
         } else if (role == "assistant") {
             output += "<|im_start|>assistant\n";
             if (preserve || index > query) {
@@ -404,7 +370,9 @@ void append_turns(std::string& output, const std::vector<Turn>& turns, VisionCou
             if (index && turns[index - 1].role != "tool") {
                 output += "<|im_start|>user";
             }
-            output += "\n<tool_response>\n" + content + "\n</tool_response>";
+            output += "\n<tool_response>\n";
+            output += content;
+            output += "\n</tool_response>";
             if (index + 1 == turns.size() || turns[index + 1].role != "tool") {
                 output += "<|im_end|>\n";
             }
@@ -443,25 +411,21 @@ QwenChatTemplate::QwenChatTemplate(const std::filesystem::path& checkpoint) {
 
 namespace {
 
-const Value* field(const Value& value, std::string_view key) {
-    const auto* object = value.ordered_object();
-    return object ? get(*object, key) : nullptr;
-}
-
-void collect_tools(json::Array& output, const Value* value) {
+void collect_tools(std::vector<const Value*>& output, const Value* value) {
     if (!value || value->is_null()) return;
     const auto* tools = value->array();
     if (!tools) throw std::invalid_argument("Expected an array of tool schemas");
-    output.insert(output.end(), tools->begin(), tools->end());
+    for (const auto& tool : *tools)
+        output.push_back(&tool);
 }
 
-void collect_message_tools(json::Array& output, const OrderedObject& chat) {
+void collect_message_tools(std::vector<const Value*>& output, const OrderedObject& chat) {
     const auto* list = get(chat, "messages");
     if (!list || !list->array()) return;
     for (const auto& message : *list->array()) {
-        const auto* tools = field(message, "tools");
+        const auto* tools = get_ordered(message, "tools");
         if (!tools || tools->is_null()) continue;
-        const auto* role = field(message, "role");
+        const auto* role = get_ordered(message, "role");
         if (role && (role->string() == "system" || role->string() == "developer" ||
                      role->string() == "root")) {
             collect_tools(output, tools);
@@ -477,9 +441,9 @@ ChatToolChoice read_tool_choice(const Value* selector, std::string_view& selecte
     }
     if (selector->string() == "none") return ChatToolChoice::none;
     if (selector->string() == "required") return ChatToolChoice::required;
-    const auto* type = field(*selector, "type");
-    const auto* function = field(*selector, "function");
-    const auto* name = function ? field(*function, "name") : nullptr;
+    const auto* type = get_ordered(*selector, "type");
+    const auto* function = get_ordered(*selector, "function");
+    const auto* name = function != nullptr ? get_ordered(*function, "name") : nullptr;
     if (!type || type->string() != "function" || !name || !name->string() ||
         name->string()->empty()) {
         throw std::invalid_argument("Unsupported tool_choice. Expected auto, none, required, "
@@ -509,6 +473,10 @@ std::string_view trim_chat_text(std::string_view text) {
     return trim(text);
 }
 
+void qwen_tool_syntax::append_json(std::string& output, const Value& value) {
+    append_template_json(output, value);
+}
+
 std::string chat_template_json(const json::Value& value, bool compact) {
     std::string serialized;
     append_template_json(serialized, value, compact);
@@ -525,27 +493,27 @@ ChatTools select_qwen_chat_tools(const OrderedObject& chat) {
         }
         output.parallel = *parallel->boolean();
     }
-    json::Array effective;
+    std::vector<const Value*> effective;
     collect_tools(effective, get(chat, "tools"));
     collect_message_tools(effective, chat);
     if (output.choice == ChatToolChoice::none) return output;
-    std::set<std::string> names;
-    for (auto& tool : effective) {
-        const auto* type = field(tool, "type");
-        const auto* function = field(tool, "function");
-        const auto* value = function ? field(*function, "name") : nullptr;
+    std::set<std::string_view> names;
+    for (const auto* tool : effective) {
+        const auto* type = get_ordered(*tool, "type");
+        const auto* function = get_ordered(*tool, "function");
+        const auto* value = function != nullptr ? get_ordered(*function, "name") : nullptr;
         const auto name = value ? value->string().value_or("") : ""sv;
         if (!type || type->string() != "function" || name.empty() || name.size() > 64 ||
             name.find_first_of("<>\r\n") != name.npos || !names.emplace(name).second) {
             throw std::invalid_argument("Expected unique function tools with valid names");
         }
         if (output.choice == ChatToolChoice::named && name != selected) continue;
-        const auto* strict = field(*function, "strict");
+        const auto* strict = get_ordered(*function, "strict");
         if (strict && !strict->is_null()) {
             if (!strict->boolean()) throw std::invalid_argument("Expected boolean function.strict");
             output.strict |= *strict->boolean();
         }
-        output.tools.push_back(std::move(tool));
+        output.tools.push_back(*tool);
     }
     if (output.forced() && output.tools.empty()) {
         throw std::invalid_argument("Required or named tool_choice needs an advertised function");
@@ -579,8 +547,11 @@ std::string QwenChatTemplate::render(const OrderedObject& chat, ChatInput input,
         }
     }
     const auto& tools = selection.tools;
-    const auto system = turns.front().role == "system"
-        ? render_content(turns.front().message, vision, false, true, input) : std::string();
+    std::string scratch;
+    const auto system =
+        turns.front().role == "system"
+            ? render_content(scratch, turns.front().message, vision, false, true, input)
+            : std::string_view{};
     const bool has_tools = !tools.empty();
     if (!instructions.empty() || has_tools || !system.empty()) {
         output += "<|im_start|>system\n";
@@ -603,7 +574,8 @@ std::string QwenChatTemplate::render(const OrderedObject& chat, ChatInput input,
                 output += "\n\n";
             }
         }
-        output += system + "<|im_end|>\n";
+        output += system;
+        output += "<|im_end|>\n";
     }
     const auto query = last_query(turns, vision, input);
     append_turns(output, turns, vision, preserve, query, input);

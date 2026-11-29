@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/text_attention.h"
 
 #include <algorithm>
@@ -25,55 +26,10 @@ constexpr int history_width = 3;
 constexpr std::size_t state_size = value_width * head_dim;
 constexpr double epsilon = 1e-6;
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
-    }
-}
+using cuda_fixture::check;
 
-template <typename Value>
-class Device {
-public:
-    explicit Device(std::size_t count) : count_(count) {
-        check(cudaMalloc(&data_, count_ * sizeof(Value)));
-    }
-    ~Device() { cudaFree(data_); }
-    Device(const Device&) = delete;
-    Device& operator=(const Device&) = delete;
-
-    Value* data() const { return data_; }
-
-    void upload(const std::vector<Value>& values) const {
-        if (values.size() > count_) {
-            throw std::length_error("Fixture exceeds device allocation");
-        }
-        check(cudaMemcpy(data_, values.data(), values.size() * sizeof(Value),
-                         cudaMemcpyHostToDevice));
-    }
-
-    std::vector<Value> download(std::size_t count) const {
-        if (count > count_) {
-            throw std::length_error("Readback exceeds device allocation");
-        }
-        std::vector<Value> result(count);
-        check(cudaMemcpy(result.data(), data_, count * sizeof(Value), cudaMemcpyDeviceToHost));
-        return result;
-    }
-
-private:
-    Value* data_ = nullptr;
-    std::size_t count_;
-};
-
-class Stream {
-public:
-    Stream() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
-    ~Stream() { cudaStreamDestroy(stream); }
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-
-    cudaStream_t stream = nullptr;
-};
+template <typename Value> using Device = cuda_fixture::DeviceBuffer<Value>;
+using cuda_fixture::Stream;
 
 double sigmoid(double value) {
     return 1 / (1 + std::exp(-value));
@@ -247,16 +203,20 @@ void verify_transition(GpuCase& gpu, Reference& ref, const Weights& weights,
                                          as_bf16(std::numeric_limits<double>::quiet_NaN())));
     const auto mode = prefill ? sglang::TextGdnMode::prefill : sglang::TextGdnMode::decode;
     const sglang::TextGdnWeights device_weights{
-        gpu.convolution.data(), gpu.a_log.data(), gpu.dt_bias.data(), gpu.norm.data()};
-    const sglang::TextGdnState device_state{gpu.history.data(), gpu.recurrent.data()};
+        gpu.convolution.data,
+        gpu.a_log.data,
+        gpu.dt_bias.data,
+        gpu.norm.data,
+    };
+    const sglang::TextGdnState device_state{gpu.history.data, gpu.recurrent.data};
     const auto bytes = 2 * sizeof(BFloat) * (qkv_width + value_width);
-    check(sglang::text_gdn_forward(rows.count, mode, gpu.qkv.data(), gpu.z.data(), gpu.beta.data(),
-                                  gpu.decay.data(), device_weights, device_state,
-                                  gpu.scratch.data(), bytes, gpu.output.data(), gpu.stream.stream));
-    check(cudaStreamSynchronize(gpu.stream.stream));
-    const auto actual = gpu.output.download(expected.size());
-    const auto recurrent = gpu.recurrent.download(state_size);
-    const auto history = gpu.history.download(ref.history.size());
+    check(sglang::text_gdn_forward(rows.count, mode, gpu.qkv.data, gpu.z.data, gpu.beta.data,
+                                   gpu.decay.data, device_weights, device_state, gpu.scratch.data,
+                                   bytes, gpu.output.data, gpu.stream.get()));
+    check(cudaStreamSynchronize(gpu.stream.get()));
+    const auto actual = gpu.output.read(expected.size());
+    const auto recurrent = gpu.recurrent.read(state_size);
+    const auto history = gpu.history.read(ref.history.size());
     double max_output_delta = 0;
     double max_state_delta = 0;
     for (std::size_t index = 0; index < history.size(); ++index) {
@@ -338,18 +298,22 @@ struct PrefillCase {
         z.upload(rows.z);
         beta.upload(rows.beta);
         decay.upload(rows.decay);
-        check(cudaMemsetAsync(output.data(), 0xff, rows.count * value_width * sizeof(BFloat),
-                              stream.stream));
+        const auto bytes = static_cast<std::size_t>(rows.count) * value_width * sizeof(BFloat);
+        check(cudaMemsetAsync(output.data, 0xff, bytes, stream.get()));
     }
 
     template<typename... ChunkScratch>
     void launch(int rows, int offset, ChunkScratch... chunk) const {
-        const sglang::TextGdnWeights weights{convolution.data(), a_log.data(), dt_bias.data(),
-                                             norm.data()};
-        const sglang::TextGdnState state{history.data(), recurrent.data()};
+        const sglang::TextGdnWeights weights{
+            convolution.data,
+            a_log.data,
+            dt_bias.data,
+            norm.data,
+        };
+        const sglang::TextGdnState state{history.data, recurrent.data};
         check(sglang::decoder::tensor_core_prefill_gdn(
-            rows, qkv.data(), z.data(), beta.data(), decay.data(), weights, state,
-            scratch.data() + offset, gates.data(), output.data(), stream.stream, chunk...));
+            rows, qkv.data, z.data, beta.data, decay.data, weights, state, scratch.data + offset,
+            gates.data, output.data, stream.get(), chunk...));
     }
 };
 
@@ -389,14 +353,14 @@ void compare_prefill(PrefillCase& aligned, PrefillCase& offset, Reference& refer
     if (recurrent_launches.size() != 2) {
         throw std::runtime_error("Unexpected recurrence launch count");
     }
-    check(cudaStreamSynchronize(aligned.stream.stream));
-    check(cudaStreamSynchronize(offset.stream.stream));
-    const auto output = aligned.output.download(expected.size());
-    const auto state = aligned.recurrent.download(state_size);
-    const auto history = aligned.history.download(reference.history.size());
-    verify_exact(output, offset.output.download(expected.size()), "Gated output", capture);
-    verify_exact(state, offset.recurrent.download(state_size), "Recurrent carry", capture);
-    verify_exact(history, offset.history.download(history.size()), "Convolution carry", capture);
+    check(cudaStreamSynchronize(aligned.stream.get()));
+    check(cudaStreamSynchronize(offset.stream.get()));
+    const auto output = aligned.output.read(expected.size());
+    const auto state = aligned.recurrent.read(state_size);
+    const auto history = aligned.history.read(reference.history.size());
+    verify_exact(output, offset.output.read(expected.size()), "Gated output", capture);
+    verify_exact(state, offset.recurrent.read(state_size), "Recurrent carry", capture);
+    verify_exact(history, offset.history.read(history.size()), "Convolution carry", capture);
     double output_delta = 0;
     double state_delta = 0;
     for (std::size_t index = 0; index < output.size(); ++index) {
@@ -483,9 +447,12 @@ ChunkResult launch_chunk(const PrefillCase& gpu, const Rows& rows, unsigned char
             throw std::runtime_error("Expected only the paired ordered recurrence");
         }
     }
-    check(cudaStreamSynchronize(gpu.stream.stream));
-    return {gpu.output.download(rows.count * value_width), gpu.recurrent.download(state_size),
-            gpu.history.download(qkv_width * history_width)};
+    check(cudaStreamSynchronize(gpu.stream.get()));
+    return {
+        gpu.output.read(static_cast<std::size_t>(rows.count) * value_width),
+        gpu.recurrent.read(state_size),
+        gpu.history.read(static_cast<std::size_t>(qkv_width) * history_width),
+    };
 }
 
 template<typename Value>
@@ -539,7 +506,7 @@ void verify_chunk(const ChunkResult& result, const std::vector<BFloat>& expected
 
 void verify_chunk_workspace(const Device<unsigned char>& buffer, std::size_t size,
                             std::size_t bytes) {
-    const auto after = buffer.download(size);
+    const auto after = buffer.read(size);
     const auto payload = after.begin() + guard_bytes;
     if (!std::all_of(after.begin(), payload, [](auto byte) { return byte == poison; }) ||
         !std::all_of(payload + bytes, after.end(), [](auto byte) { return byte == poison; }) ||
@@ -563,7 +530,7 @@ void check_chunked() {
     PrefillCase perturbed_boundary(capacity, weights, reference);
     const auto size = chunk_bytes(capacity) + 2 * guard_bytes;
     Device<unsigned char> buffer(size);
-    auto* scratch = buffer.data() + guard_bytes;
+    auto* scratch = buffer.data + guard_bytes;
     const std::vector<unsigned char> initial(size, poison);
 
     for (const int count : {127, 128, 129, 193}) {
@@ -584,7 +551,7 @@ void check_chunked() {
             same_bits(legal.state, baseline.state, state_size, "Fallback state differs");
             same_bits(legal.history, baseline.history, reference.history.size(),
                       "Fallback history differs");
-            if (buffer.download(size) != initial) {
+            if (buffer.read(size) != initial) {
                 throw std::runtime_error("Ordered fallback wrote chunk workspace");
             }
         } else {
@@ -603,7 +570,7 @@ void check_chunked() {
             same_bits(shortfall.state, baseline.state, state_size, "Shortfall state differs");
             same_bits(shortfall.history, baseline.history, reference.history.size(),
                       "Shortfall history differs");
-            if (buffer.download(size) != initial) {
+            if (buffer.read(size) != initial) {
                 throw std::runtime_error("Shortfall wrote chunk workspace");
             }
             const auto boundary = launch_chunk(exact_boundary, rows, scratch, bytes, true);
@@ -622,10 +589,10 @@ void check_chunked() {
             verify_chunk(distinct, changed_expected, changed_reference, count, "perturbed", true);
             verify_chunk_workspace(buffer, size, bytes);
             const auto& unperturbed = count == 128 ? exact_boundary : chunked;
-            const auto original = unperturbed.output.download(expected.size());
+            const auto original = unperturbed.output.read(expected.size());
             const auto prefix = change * value_width;
             same_bits(distinct.output, original, prefix, "A future input changed a causal output");
-            same_bits(distinct.history, unperturbed.history.download(reference.history.size()),
+            same_bits(distinct.history, unperturbed.history.read(reference.history.size()),
                       reference.history.size(), "An earlier perturbation changed the raw tail");
             const auto boundary = 2 * chunk_rows * value_width;
             if (!std::memcmp(distinct.output.data() + prefix, original.data() + prefix,
@@ -664,11 +631,11 @@ void time_prefill(int iterations) {
         for (int warmup = 0; warmup < 15; ++warmup) {
             gpu.launch(rows, 0);
         }
-        check(cudaStreamSynchronize(gpu.stream.stream));
+        check(cudaStreamSynchronize(gpu.stream.get()));
         for (int index = 0; index < iterations; ++index) {
-            check(cudaEventRecord(start.event, gpu.stream.stream));
+            check(cudaEventRecord(start.event, gpu.stream.get()));
             gpu.launch(rows, 0);
-            check(cudaEventRecord(stop.event, gpu.stream.stream));
+            check(cudaEventRecord(stop.event, gpu.stream.get()));
             const auto total_us = elapsed(start, stop);
             recurrence_start = kernel_start.event;
             recurrence_stop = kernel_stop.event;
@@ -678,7 +645,7 @@ void time_prefill(int iterations) {
             const auto recurrence_us = elapsed(kernel_start, kernel_stop);
             std::cout << rows << ',' << index << ',' << total_us << ',' << recurrence_us << '\n';
         }
-        check(cudaStreamSynchronize(gpu.stream.stream));
+        check(cudaStreamSynchronize(gpu.stream.get()));
     }
 }
 
@@ -701,8 +668,11 @@ extern "C" cudaError_t __wrap_cudaLaunchKernel(const void* function, dim3 grid, 
 #endif
         if (kernel.find("gdn_prefill_recur") != std::string_view::npos) {
             if (trace_launches) {
-                recurrent_launches.emplace_back(
-                    kernel.find("gdn_prefill_recur_paired") != std::string_view::npos, block.x);
+                const bool paired = kernel.contains("EEELb1ELb");
+                if (!paired && !kernel.contains("EEELb0ELb")) {
+                    throw std::runtime_error("Unrecognized GDN recurrence specialization");
+                }
+                recurrent_launches.emplace_back(paired, block.x);
             }
             if (recurrence_start) {
                 check(cudaEventRecord(recurrence_start, stream));

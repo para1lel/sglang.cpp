@@ -5,6 +5,10 @@
 #include <string_view>
 #include <system_error>
 
+namespace sglang::json {
+class Value;
+}
+
 namespace sglang::server::qwen_tool_syntax {
 
 inline constexpr std::string_view tool_open = "<tool_call>";
@@ -21,5 +25,6 @@ bool append_integer(std::string& output, std::string_view text,
                     std::size_t max_digits = std::string_view::npos);
 std::errc parse_float(std::string_view& text, double& value);
 void append_float_spelling(std::string& output, std::string_view spelling);
-
+void append_float(std::string& output, double value);
+void append_json(std::string& output, const json::Value& value);
 }

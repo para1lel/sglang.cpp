@@ -60,7 +60,6 @@ struct ScoreRows {
     float* maxima{};
     Stats* stats{};
     int* scores{};
-    float* lower{};
     float* threshold{};
     int* count{};
     int* ids{};
@@ -73,7 +72,6 @@ template <int Rows> struct WideScoreStorage {
     float maxima[Rows];
     Stats stats[Rows];
     int scores[Rows * vocabulary];
-    float lower[rows * tiles];
     float threshold[rows];
     int count[rows];
     int ids[rows * slots];
@@ -97,7 +95,6 @@ struct ScoreScratch {
         buffers.maxima = memory.allocate<float>(capacity);
         buffers.stats = static_cast<Stats*>(memory.allocate_elements(capacity, sizeof(Stats)));
         buffers.scores = memory.allocate<int>(capacity * vocabulary);
-        buffers.lower = memory.allocate<float>(capacity * tiles);
         buffers.threshold = memory.allocate<float>(capacity);
         buffers.count = memory.allocate<int>(capacity);
         buffers.ids = memory.allocate<int>(capacity * slots);
@@ -272,8 +269,9 @@ bool prepare_wide_scratch(const TcVocabScratch& scratch, WideScores& scores,
             return false;
         }
         buffers = {
-            storage->packed, storage->quantized, storage->maxima, storage->stats, storage->scores,
-            storage->lower,  storage->threshold, storage->count,  storage->ids,   storage->partial,
+            storage->packed, storage->quantized, storage->maxima,
+            storage->stats,  storage->scores,    storage->threshold,
+            storage->count,  storage->ids,       storage->partial,
         };
     }
     const auto status =
@@ -305,10 +303,12 @@ void certify(const TcVocabWeights& weights, const ScoreRows& scratch, const TcVo
         inputs.rows[row] = batch[row].input;
         outputs.rows[row] = batch[row].winner;
     }
-    check(launch_lower_bounds(count, scratch.scores, weights.stats, scratch.stats, scratch.lower,
-                              stream), "Bound shared INT8 verification scores");
-    check(launch_thresholds(count, scratch.lower, scratch.threshold, stream),
-          "Reduce shared INT8 verification bounds");
+    check(launch_lower_bounds(count, scratch.scores, weights.stats, scratch.stats, scratch.partial,
+                              stream),
+          "Bound shared INT8 verification scores");
+    check(launch_thresholds(count, scratch.partial, weights.original, inputs, scratch.threshold,
+                            stream),
+          "Rescore the best verification vocabulary lower bound");
     check_direct_status(cudaMemsetAsync(scratch.count, 0, count * sizeof(int), stream),
                         "Clear verification vocabulary candidate counts");
     check(launch_candidates(count, scratch.scores, scratch.threshold, scratch.count, scratch.ids,

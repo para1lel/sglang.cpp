@@ -1,12 +1,17 @@
 #include "sglang/server/chat_media.h"
 
+#include "sglang/runtime/model/qwen_tokenizer.h"
 #include "sglang/server/media_codec.h"
 #include "sglang/tokenizer/tokenizer.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+
+#include <openssl/evp.h>
 
 namespace sglang::server {
 namespace {
@@ -15,6 +20,11 @@ using json::get;
 using json::OrderedObject;
 using json::Value;
 
+using model::image_pad;
+using model::video_pad;
+using model::vision_end;
+using model::vision_start;
+
 constexpr std::string_view rgb_url = "data:application/x-sglang-rgb8;base64,";
 constexpr std::size_t max_media = 4;
 constexpr int max_source_frames = 1'000'000'000;
@@ -22,10 +32,6 @@ constexpr int max_grid_patches = 16384;
 constexpr int max_frame_patches = 4096;
 constexpr int resize_alignment = 32;
 constexpr int patch_edge = 16;
-constexpr int vision_start = 248053;
-constexpr int vision_end = 248054;
-constexpr int image_pad = 248056;
-constexpr int video_pad = 248057;
 
 const OrderedObject* object(const OrderedObject& parent, std::string_view key) {
     const auto* value = get(parent, key);
@@ -108,43 +114,50 @@ int bound_grid(const MediaPart& part) {
     return frame_patches * static_cast<int>((frames + 1) / 2);
 }
 
-int base64_digit(char character) {
-    if (character >= 'A' && character <= 'Z') {
-        return character - 'A';
+constexpr auto base64_digits = [] {
+    constexpr std::string_view alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::array<std::int8_t, 256> digits{};
+    digits.fill(-1);
+    for (std::size_t index = 0; index < alphabet.size(); ++index) {
+        digits[static_cast<unsigned char>(alphabet[index])] = static_cast<std::int8_t>(index);
     }
-    if (character >= 'a' && character <= 'z') {
-        return character - 'a' + 26;
-    }
-    if (character >= '0' && character <= '9') {
-        return character - '0' + 52;
-    }
-    return character == '+' ? 62 : character == '/' ? 63 : -1;
+    return digits;
+}();
+
+bool has_base64_alphabet(std::string_view encoded) {
+    return std::all_of(encoded.begin(), encoded.end(),
+                       [](unsigned char digit) { return base64_digits[digit] >= 0; });
 }
 
 void validate_base64(std::string_view encoded, std::size_t bytes) {
     if (encoded.size() != bytes / 3 * 4) {
         throw std::invalid_argument("Decoded RGB8 byte count disagrees with media dimensions");
     }
-    if (!std::all_of(encoded.begin(), encoded.end(), [](char digit) {
-            return base64_digit(digit) >= 0;
-        })) {
+    if (!has_base64_alphabet(encoded)) {
         throw std::invalid_argument("Expected canonical base64 RGB8");
     }
 }
 
-std::vector<std::uint8_t> decode_rgb(const MediaPart& part) {
-    std::vector<std::uint8_t> rgb;
-    rgb.reserve(rgb_bytes(part));
-    for (std::size_t offset = 0; offset < part.encoded.size(); offset += 4) {
-        const auto group = part.encoded.substr(offset, 4);
-        const auto first = base64_digit(group[0]);
-        const auto second = base64_digit(group[1]);
-        const auto third = base64_digit(group[2]);
-        rgb.push_back(std::uint8_t((first << 2) | (second >> 4)));
-        rgb.push_back(std::uint8_t((second << 4) | (third >> 2)));
-        rgb.push_back(std::uint8_t((third << 6) | base64_digit(group[3])));
+std::vector<std::uint8_t> decode_base64(std::string_view encoded, const char* error) {
+    if (encoded.empty()) {
+        return {};
     }
-    return rgb;
+    if (encoded.size() > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument(error);
+    }
+    std::vector<std::uint8_t> bytes(encoded.size() / 4 * 3);
+    const int decoded =
+        EVP_DecodeBlock(bytes.data(), reinterpret_cast<const unsigned char*>(encoded.data()),
+                        static_cast<int>(encoded.size()));
+    if (decoded < 0 || static_cast<std::size_t>(decoded) != bytes.size()) {
+        throw std::invalid_argument(error);
+    }
+    return bytes;
+}
+
+std::vector<std::uint8_t> decode_rgb(const MediaPart& part) {
+    return decode_base64(part.encoded, "Expected canonical base64 RGB8");
 }
 
 #ifdef SGLANG_MEDIA_CODECS
@@ -156,28 +169,19 @@ std::vector<std::uint8_t> decode_compressed_base64(std::string_view encoded) {
     if (encoded.empty() || encoded.size() > max_base64_bytes || encoded.size() % 4) {
         throw std::invalid_argument("Invalid compressed media base64 length");
     }
-    const auto padding = encoded.back() == '=' ? 1 + (encoded[encoded.size() - 2] == '=') : 0;
-    std::vector<std::uint8_t> bytes;
-    bytes.reserve(encoded.size() / 4 * 3 - padding);
-    for (std::size_t offset = 0; offset < encoded.size(); offset += 4) {
-        const auto group = encoded.substr(offset, 4);
-        const auto final = offset + 4 == encoded.size();
-        const auto first = base64_digit(group[0]);
-        const auto second = base64_digit(group[1]);
-        const auto third = final && padding == 2 ? 0 : base64_digit(group[2]);
-        const auto fourth = final && padding ? 0 : base64_digit(group[3]);
-        if (first < 0 || second < 0 || third < 0 || fourth < 0 ||
-            (final && ((padding == 2 && (second & 15)) || (padding == 1 && (third & 3))))) {
-            throw std::invalid_argument("Expected canonical base64 compressed media");
-        }
-        bytes.push_back(static_cast<std::uint8_t>((first << 2) | (second >> 4)));
-        if (!final || padding < 2) {
-            bytes.push_back(static_cast<std::uint8_t>((second << 4) | (third >> 2)));
-        }
-        if (!final || padding == 0) {
-            bytes.push_back(static_cast<std::uint8_t>((third << 6) | fourth));
-        }
+    constexpr const char* error = "Expected canonical base64 compressed media";
+    const std::size_t padding =
+        encoded.back() == '=' ? 1 + static_cast<std::size_t>(encoded[encoded.size() - 2] == '=')
+                              : 0;
+    const auto payload = encoded.substr(0, encoded.size() - padding);
+    const auto tail = static_cast<unsigned char>(payload.back());
+    if ((padding != 0 &&
+         (static_cast<unsigned>(base64_digits[tail]) & (padding == 2 ? 15U : 3U)) != 0) ||
+        !has_base64_alphabet(payload)) {
+        throw std::invalid_argument(error);
     }
+    auto bytes = decode_base64(encoded, error);
+    bytes.resize(bytes.size() - padding);
     return bytes;
 }
 

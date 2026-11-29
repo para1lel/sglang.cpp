@@ -13,15 +13,16 @@ constexpr int width_quantum = 64;
 constexpr int pack_bytes = 16;
 constexpr int pack_width = pack_bytes / int(sizeof(__nv_bfloat16));
 
-struct RowInputs {
-    const __nv_bfloat16* input[max_rows];
+template <int Capacity> struct RowInputs {
+    const __nv_bfloat16* input[Capacity];
 };
 
 struct RowOutputs {
     __nv_bfloat16* output[max_rows];
 };
 
-__global__ void pack_bf16_rows(RowInputs sources, __nv_bfloat16* packed, int in_width) {
+template <int Capacity>
+__global__ void pack_bf16_rows(RowInputs<Capacity> sources, __nv_bfloat16* packed, int in_width) {
     const int row = blockIdx.y;
     const int base = blockIdx.x * blockDim.x * pack_width;
     const auto* source = sources.input[row] + base;
@@ -51,6 +52,23 @@ int block_count(int width, int threads) {
     return (width + threads * pack_width - 1) / (threads * pack_width);
 }
 
+template <int Capacity>
+cudaError_t pack_head_rows(const Bf16HeadRow* rows, int count, __nv_bfloat16* packed, int in_width,
+                           __nv_bfloat16** outputs, cudaStream_t stream) {
+    if (rows == nullptr)
+        return cudaErrorInvalidValue;
+    RowInputs<Capacity> inputs{};
+    for (int row = 0; row < count; ++row) {
+        if (rows[row].input == nullptr || rows[row].output == nullptr)
+            return cudaErrorInvalidValue;
+        inputs.input[row] = rows[row].input;
+        outputs[row] = rows[row].output;
+    }
+    constexpr int threads = 128;
+    pack_bf16_rows<<<dim3(block_count(in_width, threads), count), threads, 0, stream>>>(
+        inputs, packed, in_width);
+    return cudaGetLastError();
+}
 }   
 
 std::optional<cudaError_t> project_bf16_head(const __nv_bfloat16* weight, int out_width,
@@ -70,34 +88,39 @@ std::optional<cudaError_t> project_bf16_head(const __nv_bfloat16* weight, int ou
         !decode_proj::aligned16(packed_logits) || in_width % width_quantum != 0) {
         return std::nullopt;
     }
-    if (!rows) {
-        return cudaErrorInvalidValue;
-    }
-    for (int r = 0; r < count; ++r) {
-        if (!rows[r].input || !rows[r].output) {
-            return cudaErrorInvalidValue;
-        }
-    }
-    RowInputs inputs{};
     RowOutputs outputs{};
-    for (int r = 0; r < count; ++r) {
-        inputs.input[r] = rows[r].input;
-        outputs.output[r] = rows[r].output;
-    }
-    constexpr int threads = 128;
-    const dim3 pack_grid(block_count(in_width, threads), count);
-    pack_bf16_rows<<<pack_grid, threads, 0, stream>>>(inputs, packed, in_width);
-    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+    const auto status =
+        pack_head_rows<max_rows>(rows, count, packed, in_width, outputs.output, stream);
+    if (status != cudaSuccess)
         return status;
-    }
     auto projected = try_text_bf16_decode_sm100(weight, packed, out_width, in_width, count,
                                                 packed_logits, stream);
     if (!projected || *projected != cudaSuccess) {
         return projected;
     }
+    constexpr int threads = 128;
     const dim3 scatter_grid(block_count(out_width, threads), count);
     scatter_bf16_logits<<<scatter_grid, threads, 0, stream>>>(packed_logits, out_width, outputs);
     return cudaGetLastError();
 }
 
+std::optional<cudaError_t> project_bf16_head_wide(const __nv_bfloat16* weight, int out_width,
+                                                  int in_width, const Bf16HeadRow* rows, int count,
+                                                  __nv_bfloat16* packed, cudaStream_t stream) {
+    if (count < 2 || count > bf16_head_wide_rows)
+        return std::nullopt;
+    if (in_width <= 0 || out_width <= 0 || in_width > width_limit || out_width > width_limit ||
+        weight == nullptr || packed == nullptr || rows == nullptr)
+        return cudaErrorInvalidValue;
+    if (!decode_proj::aligned16(weight) || !decode_proj::aligned16(packed) ||
+        in_width % width_quantum != 0)
+        return std::nullopt;
+    __nv_bfloat16* outputs[bf16_head_wide_rows];
+    const auto status =
+        pack_head_rows<bf16_head_wide_rows>(rows, count, packed, in_width, outputs, stream);
+    if (status != cudaSuccess)
+        return status;
+    return decode_proj::scatter_bf16_head(weight, packed, out_width, in_width, count, outputs,
+                                          stream);
+}
 }   

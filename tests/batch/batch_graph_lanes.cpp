@@ -24,6 +24,24 @@ Mask mask(unsigned value) {
     return selected;
 }
 
+struct Prompt {
+    int length;
+    int offset;
+};
+
+std::vector<int> make_prompt(Prompt input) {
+    constexpr std::array pool{
+        13,   198, 279,  826,   760, 6511, 314, 9338, 369,
+        1570, 315, 4950, 31784, 303, 806,  352, 952,  969,
+    };
+    std::vector<int> prompt;
+    prompt.reserve(input.length);
+    for (int index = 0; index < input.length; ++index) {
+        prompt.push_back(pool[(index + input.offset) % pool.size()]);
+    }
+    return prompt;
+}
+
 struct Instance {
     DecoderBatch batch;
     std::array<int, decoder_batch_max_lanes> jobs{};
@@ -35,17 +53,11 @@ struct Instance {
         batch(decoder, {graphs, width}) {}
 
     void admit(int slot, int length, int budget, std::optional<int> stop = std::nullopt) {
-        constexpr std::array pool{13, 198, 279, 826, 760, 6511, 314, 9338, 369, 1570,
-                                  315, 4950, 31784, 303, 806, 352, 952, 969};
         ++next;
-        std::vector<int> prompt;
-        for (int index = 0; index < length; ++index) {
-            prompt.push_back(pool[(index + next * 3) % pool.size()]);
-        }
         DecoderOptions options;
         options.max_new_tokens = budget;
         options.stop_token_id = stop;
-        batch.admit(slot, std::move(prompt), options);
+        batch.admit(slot, make_prompt({.length = length, .offset = next * 3}), options);
         jobs[slot] = next;
         std::cout << "admit " << slot << ' ' << next << ' ' << length << ' ' << budget << ' '
                   << batch.request_device_allocation_bytes() << '\n';
@@ -86,8 +98,8 @@ struct Instance {
                 jobs[slot] = 0;
             }
         }
-        require(stats.graph_slots == 0 || stats.graph_slots == decode_slots,
-                "Graph mask differs from the slots that decoded");
+        require((stats.graph_slots & ~decode_slots) == 0,
+                "Graph mask includes a slot that did not decode");
         graph_slots = stats.graph_slots;
         std::cout << std::flush;
         return result;
@@ -108,11 +120,15 @@ struct Instance {
         throw std::runtime_error("Boundary prefill did not complete");
     }
 
-    void check_step(unsigned bits, unsigned graph, std::size_t increase = 0) {
-        const auto before = batch.request_device_allocation_bytes();
+    void expect_step_graph(unsigned bits, const char* failure, unsigned graph) {
         step(bits);
-        require(graph_slots == graph, "Unexpected boundary replay mask");
-        require(batch.request_device_allocation_bytes() == before + increase,
+        require(graph_slots == graph, failure);
+    }
+
+    void check_idle_step(unsigned bits) {
+        const auto before = batch.request_device_allocation_bytes();
+        expect_step_graph(bits, "Unexpected boundary replay mask", 0);
+        require(batch.request_device_allocation_bytes() == before,
                 "Unexpected boundary request bytes");
     }
 
@@ -142,19 +158,21 @@ void setup(Instance& run) {
     run.repeat(15, 2);
 }
 
-void scenario(const Decoder& decoder, bool graphs, bool hard) {
+void fault(const Decoder& decoder, bool graphs, bool hard) {
+    constexpr unsigned lane = 8U;
     Instance run(decoder, graphs);
-    setup(run);
+    run.admit(3, 127, 12);
+    run.prefill(lane, 3);
     if (hard) {
         try {
-            run.repeat(1, 6);
+            run.repeat(lane, 6);
             throw std::logic_error("Expected a post-launch failure");
         } catch (const std::runtime_error& error) {
             require(std::string_view(error.what()).find("Complete decoder batch step") !=
                     std::string_view::npos, "Unexpected post-launch failure");
         }
         try {
-            run.step(15);
+            run.step(lane);
             throw std::logic_error("Expected an unavailable batch after a post-launch failure");
         } catch (const std::runtime_error& error) {
             require(std::string_view(error.what()) == "Decoder batch is unavailable",
@@ -163,6 +181,12 @@ void scenario(const Decoder& decoder, bool graphs, bool hard) {
         std::cout << "failed-closed\n";
         return;
     }
+    run.drain();
+}
+
+void scenario(const Decoder& decoder, bool graphs) {
+    Instance run(decoder, graphs);
+    setup(run);
     run.repeat(15, 5);
     run.repeat(10, 3);
     run.repeat(5, 2);
@@ -180,7 +204,7 @@ void scenario(const Decoder& decoder, bool graphs, bool hard) {
     require(run.steps > 20, "Insufficient replay steps");
 }
 
-void wide_eager(const Decoder& decoder) {
+void grouped(const Decoder& decoder) {
     constexpr unsigned all_slots = ~0u;
     constexpr int slots = decoder_batch_max_lanes;
     static_assert(slots == 32);
@@ -188,15 +212,17 @@ void wide_eager(const Decoder& decoder) {
     for (int slot = 0; slot < slots; ++slot) {
         run.admit(slot, 5 + slot % 4, 96);
     }
-    for (int tick = 0; tick < 4; ++tick) {
-        run.step(all_slots);
-    }
+    run.repeat(all_slots, 4);
     for (int width = 2; width <= slots; ++width) {
         const unsigned low = all_slots >> (slots - width);
         const unsigned high = all_slots << (slots - width);
+        int steps = 0;
         for (const auto bits : {low, high, low}) {
+            ++steps;
             const auto result = run.step(bits);
-            require(run.graph_slots == 0, "Wide B200 decode used a graph");
+            if (width <= decoder_batch_max_graph_lanes && steps > 1) {
+                require(run.graph_slots == bits, "Eligible group lost a bound decode lane");
+            }
             for (int slot = 0; slot < slots; ++slot) {
                 if (bits & (1u << slot)) {
                     require(result[slot].decode && !result[slot].finish_reason,
@@ -208,7 +234,7 @@ void wide_eager(const Decoder& decoder) {
     for (int slot = 0; slot < slots; ++slot) {
         run.cancel(slot);
     }
-    run.check_step(all_slots, 0);
+    run.check_idle_step(all_slots);
 }
 
 void singleton(const Decoder& decoder, std::string_view role) {
@@ -216,50 +242,45 @@ void singleton(const Decoder& decoder, std::string_view role) {
     constexpr unsigned far_mask = 1u << far_slot;
     constexpr unsigned pair = far_mask | 1u;
     const bool graphs = role != "eager";
-    const bool rejected = role == "launch";
-    const auto singleton_mask = graphs && !rejected ? far_mask : 0u;
+    const auto direct_mask = graphs && role != "launch" ? far_mask : 0U;
+    const auto split_mask = graphs ? far_mask : 0U;
     Instance run(decoder, graphs, decoder_batch_max_lanes);
 
     run.admit(far_slot, 1534, 6);
     run.prefill(far_mask, far_slot);
-    run.step(far_mask);
-    require(run.graph_slots == 0, "First singleton decode did not warm eagerly");
-    run.step(far_mask);
-    require(run.graph_slots == (graphs ? far_mask : 0u),
-            "Expected singleton replay at 1536 visible tokens");
+    run.expect_step_graph(far_mask, "First singleton decode did not warm eagerly", 0);
+    run.expect_step_graph(far_mask, "Expected singleton replay at 1536 visible tokens",
+                          graphs ? far_mask : 0U);
     run.admit(0, 1, 6);
     const auto mixed = run.step(pair);
-    require(run.graph_slots == singleton_mask && mixed[far_slot].decode && mixed[0].token &&
+    require(run.graph_slots == direct_mask && mixed[far_slot].decode && mixed[0].token &&
                 !mixed[0].decode,
             "Mixed step lost prefill or singleton replay");
     run.admit(2, 1, 0);
     const auto zero = run.step(far_mask | 4u);
-    require(run.graph_slots == singleton_mask && zero[far_slot].decode &&
-            !zero[2].token && zero[2].finish_reason == DecoderFinishReason::length,
+    require(run.graph_slots == direct_mask && zero[far_slot].decode && !zero[2].token &&
+                zero[2].finish_reason == DecoderFinishReason::length,
             "Unexpected singleton mask or zero-budget retirement");
     run.cancel(far_slot);
 
     run.admit(far_slot, 2558, 6);
     run.prefill(far_mask, far_slot);
-    for (int index = 0; index < 3; ++index) {
-        run.step(far_mask);
-        require(run.graph_slots == singleton_mask, "Unexpected replay mask on recycled slot");
+    run.expect_step_graph(far_mask, "First split singleton decode did not warm eagerly", 0);
+    for (int index = 0; index < 2; ++index) {
+        run.expect_step_graph(far_mask, "Unexpected split replay mask on recycled slot",
+                              split_mask);
     }
-    run.step(pair);
-    require(run.graph_slots == 0, "First pair decode did not warm eagerly");
-    run.step(pair);
-    require(run.graph_slots == 0, "B200 pair unexpectedly used a decode graph");
+    run.expect_step_graph(pair, "First pair decode did not warm eagerly", 0);
+    run.expect_step_graph(pair, "Warmed pair did not replay independently", graphs ? pair : 0);
     require(!run.jobs[far_slot], "Recycled slot did not finish");
     run.cancel(0);
 
     run.admit(far_slot, 5119, 3);
     run.prefill(far_mask, far_slot);
-    run.step(far_mask);
-    require(run.graph_slots == singleton_mask, "Last inline score position did not replay");
-    run.step(far_mask);
-    require(run.graph_slots == 0, "Singleton beyond inline score capacity used a graph");
+    run.expect_step_graph(far_mask, "Singleton did not replay at 5120 visible rows", split_mask);
+    run.expect_step_graph(far_mask, "Long singleton did not retain graph replay", split_mask);
     run.drain();
-    run.check_step(pair, 0);
+    run.check_idle_step(pair);
 }
 
 void expect_verification_error(DecoderBatch& batch, unsigned selected, std::string_view message) {
@@ -325,17 +346,11 @@ void verify_recovery(const Decoder& decoder, DecoderBatch& batch, int slot,
 }
 
 void admit_verifier(DecoderBatch& batch, int slot, int depth, int budget, int length, int offset) {
-    constexpr std::array pool{13, 198, 279, 826, 760, 6511, 314, 9338, 369, 1570,
-                              315, 4950, 31784, 303, 806, 352, 952, 969};
-    std::vector<int> prompt;
-    for (int index = 0; index < length; ++index) {
-        prompt.push_back(pool[(index + offset) % pool.size()]);
-    }
     DecoderOptions options;
     options.mtp_steps = depth;
     options.max_new_tokens = budget;
     options.incremental_kv = true;
-    batch.admit(slot, std::move(prompt), options);
+    batch.admit(slot, make_prompt({.length = length, .offset = offset}), options);
     std::cout << "verify admit " << slot << ' ' << depth << ' ' << budget << ' '
               << length << ' ' << offset << '\n';
 }
@@ -363,9 +378,10 @@ void verify_exclusions(const Decoder& decoder, bool graphs) {
         for (int round = 0; round < 2; ++round) {
             const auto result = wider.advance_chunked(mask(2), &stats)[1];
             require(result.token && result.mtp_drafted_tokens == depth &&
-                    result.mtp_verified_rows == depth + 1 &&
-                    stats.graph_slots == 0 && stats.verification_graph_slots == 0,
-                    "Higher-depth verification changed shape or used the K1 graph");
+                        result.mtp_verified_rows == depth + 1 && stats.graph_slots == 0 &&
+                        stats.verification_graph_slots == (graphs && round == 1 ? 2U : 0U),
+                    "Higher-depth verification lost its shape or replay");
+            std::cout << "verify depth-graph " << stats.verification_graph_slots << '\n';
             std::cout << "verify depth " << depth << ' ' << *result.token;
             for (int extra = 0; extra < result.extra_token_count; ++extra) {
                 std::cout << ' ' << result.extra_tokens[extra];
@@ -393,8 +409,9 @@ void verify_graph(const Decoder& decoder, std::string_view role) {
                 "Unexpected K1 verification shape");
         require(stats.graph_slots == k0, "K1 step changed the K0 graph mask");
         require(stats.verification_graph_slots == k1, "Unexpected K1 target graph mask");
-        std::cout << "verify step " << ++steps << ' ' << selected << ' '
-                  << stats.target_rows << ' ' << lanes << ' ' << rows << '\n'
+        ++steps;
+        std::cout << "verify step " << steps << ' ' << selected << ' ' << stats.target_rows << ' '
+                  << lanes << ' ' << rows << '\n'
                   << "verify graphs " << steps << ' ' << k0 << ' ' << k1 << '\n';
         for (const int slot : {first, second}) {
             const auto& lane = result[slot];
@@ -441,7 +458,7 @@ void verify_graph(const Decoder& decoder, std::string_view role) {
     const bool replays = role == "graph" || role == "upload" || launch_fault;
     step(second_mask, 1, 2, 0, replays ? second_mask : 0);
     if (role == "upload") {
-        verify_recovery(decoder, batch, second, "Upload K1 verifier graph bindings");
+        verify_recovery(decoder, batch, second, "Upload verifier graph token IDs");
         return;
     }
     admit_verifier(batch, first, 0, 16, 4, 2);
@@ -541,9 +558,10 @@ void verify_wide(const Decoder& decoder) {
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 3 || argc == 4, "Expected CHECKPOINT ROLE [wide|singleton|verify]");
+        require(argc == 3 || argc == 4, "Expected CHECKPOINT ROLE [fault|wide|singleton|verify]");
         const std::string_view test = argc == 4 ? argv[3] : "";
-        require(test.empty() || test == "wide" || test == "singleton" || test == "verify",
+        require(test.empty() || test == "fault" || test == "wide" || test == "singleton" ||
+                    test == "verify",
                 "Unexpected graph test scenario");
         const std::string_view role = argv[2];
         const bool wide = test.empty() && role == "verify-wide";
@@ -558,13 +576,15 @@ int main(int argc, char** argv) {
         if (wide) {
             verify_wide(decoder);
         } else if (test == "wide") {
-            wide_eager(decoder);
+            grouped(decoder);
         } else if (test == "singleton") {
             singleton(decoder, role);
         } else if (test == "verify") {
             verify_graph(decoder, role);
+        } else if (test == "fault") {
+            fault(decoder, role != "eager", role == "hard");
         } else {
-            scenario(decoder, role != "eager", role == "hard");
+            scenario(decoder, role != "eager");
         }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

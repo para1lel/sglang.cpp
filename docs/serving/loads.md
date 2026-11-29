@@ -2,7 +2,7 @@
 
 `GET /v1/loads` reports the local HTTP scheduler load on one native worker.
 It works with prefix reuse off or on. The HTTP reader serves the request
-without claiming a completion slot or querying CUDA. [Dispatch](../../apps/server/prefix_controls.cpp#L652)<!-- prefix: "if (path == " --> · [Pinned Python route](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/v1_loads.py#L96)<!-- prefix: "@router.get(" -->
+without claiming a completion slot or querying CUDA. [Dispatch](../../apps/server/prefix_controls.cpp#L602)<!-- prefix: "if (path == " --> · [Pinned Python route](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/v1_loads.py#L96)<!-- prefix: "@router.get(" -->
 
 ## Filters and formats
 
@@ -24,7 +24,7 @@ text response when a rank is selected, unless the list includes `all`.
 JSON is the default. Only the exact value `format=prometheus` selects
 `text/plain; version=0.0.4; charset=utf-8`. The text format emits numeric
 fields as `sglang_` gauges with the label `dp_rank="0"`. Queue fields use the
-`sglang_queues_` prefix. [Filter and response writer](../../apps/server/loads.cpp#L177)<!-- prefix: "void write_l" -->
+`sglang_queues_` prefix. [Filter and response writer](../../apps/server/loads.cpp#L172)<!-- prefix: "void write_l" -->
 
 ## Native counters
 
@@ -46,4 +46,4 @@ for readiness. Native omits upstream token-pool, throughput, utilization,
 cache-hit-rate, memory, speculation, adapter, and disaggregation measures
 that this endpoint cannot derive with the same definitions. Prefix cache
 metrics remain available separately through [`/metrics`](../prefix-cache.md#native-http-controls).
-[Queue snapshot](../../apps/server/prefix_controls.cpp#L655)<!-- prefix: "const LoadSn" --> · [CUDA device properties](../../src/runtime/backend/cuda_backend_policy.cpp#L39)<!-- prefix: "check(cudaGe" -->
+[Queue snapshot](../../apps/server/prefix_controls.cpp#L605)<!-- prefix: "const LoadSn" --> · [CUDA device properties](../../src/runtime/backend/cuda_backend_policy.cpp#L39)<!-- prefix: "check(cudaGe" -->

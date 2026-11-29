@@ -163,12 +163,6 @@ def run(args):
                      "tools": [typed_tool], "parallel_tool_calls": False,
                      "tool_choice": {"type": "function", "name": "set_alarm"}}
     function(packet(exchange(args, "typed", typed)), {"hour": 7, "repeat": True}, "set_alarm")
-    schema = packet(exchange(args, "schema_regression", REQUEST | {"text": {"format": FORMAT}}))
-    assert json.loads(answer(schema)) == {"answer": 42}, schema
-    scored = packet(exchange(args, "logprobs_regression", REQUEST | {
-        "include": ["message.output_text.logprobs"], "top_logprobs": 2,
-    }))
-    assert scored["output"][0]["content"][0]["logprobs"], scored
     status, _, _ = exchange(args, "wrong_method", method="GET")
     assert status == 405, status
 

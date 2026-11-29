@@ -12,12 +12,26 @@ __device__ __inline_hint__ int tmem_swizzled(int row, int channel) {
     return channel ^ ((row & 7) * 8);
 }
 
-__device__ __forceinline__ Word tmem_fp8_pair(Word packed, Word scale) {
+namespace {
+
+struct TmemGain {
+    Word bits;
+};
+
+template <bool Scaled> __device__ __forceinline__ Word tmem_fp8_pair(Word packed, TmemGain scale) {
     Word result;
-    asm("{ .reg .b32 pair;\n"
-        "cvt.rn.bf16x2.e4m3x2 pair, %1;\n"
-        "mul.rn.bf16x2 %0, pair, %2; }"
-        : "=r"(result) : "h"(static_cast<short>(packed)), "r"(scale));
+    if constexpr (Scaled) {
+        asm("cvt.rn.scaled::n2::ue8m0.bf16x2.e4m3x2 %0, %1, %2;"
+            : "=r"(result)
+            : "h"(static_cast<unsigned short>(packed)),
+              "h"(static_cast<unsigned short>(scale.bits)));
+    } else {
+        asm("{ .reg .b32 pair;\n"
+            "cvt.rn.bf16x2.e4m3x2 pair, %1;\n"
+            "mul.rn.bf16x2 %0, pair, %2; }"
+            : "=r"(result)
+            : "h"(static_cast<short>(packed)), "r"(scale.bits));
+    }
     return result;
 }
 
@@ -25,20 +39,35 @@ __device__ __forceinline__ Word tmem_fp8_nan(Word packed) {
     return ((packed & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u;
 }
 
-__device__ __inline_hint__ void tmem_decode(std::uint16_t* destination, uint4 payload,
-                                             int scale, bool& bad) {
-    const Word nan = tmem_fp8_nan(payload.x) | tmem_fp8_nan(payload.y) |
-                     tmem_fp8_nan(payload.z) | tmem_fp8_nan(payload.w);
+template <bool Scaled>
+__device__ __forceinline__ void tmem_decode_vector(std::uint16_t* destination, uint4 payload,
+                                                   int scale, bool& bad) {
+    const Word nan = tmem_fp8_nan(payload.x) | tmem_fp8_nan(payload.y) | tmem_fp8_nan(payload.z) |
+                     tmem_fp8_nan(payload.w);
     if (scale < 15 || scale > 148 || nan) {
         flash_store_vector<false>(destination, payload, scale, bad);
         return;
     }
-    const Word gain = static_cast<Word>(scale) * 0x00800080u;
+    const TmemGain gain{static_cast<Word>(scale) * (Scaled ? 0x0101U : 0x00800080U)};
     auto* output = reinterpret_cast<uint4*>(destination);
-    output[0] = make_uint4(tmem_fp8_pair(payload.x, gain), tmem_fp8_pair(payload.x >> 16, gain),
-                           tmem_fp8_pair(payload.y, gain), tmem_fp8_pair(payload.y >> 16, gain));
-    output[1] = make_uint4(tmem_fp8_pair(payload.z, gain), tmem_fp8_pair(payload.z >> 16, gain),
-                           tmem_fp8_pair(payload.w, gain), tmem_fp8_pair(payload.w >> 16, gain));
+    output[0] = make_uint4(
+        tmem_fp8_pair<Scaled>(payload.x, gain), tmem_fp8_pair<Scaled>(payload.x >> 16, gain),
+        tmem_fp8_pair<Scaled>(payload.y, gain), tmem_fp8_pair<Scaled>(payload.y >> 16, gain));
+    output[1] = make_uint4(
+        tmem_fp8_pair<Scaled>(payload.z, gain), tmem_fp8_pair<Scaled>(payload.z >> 16, gain),
+        tmem_fp8_pair<Scaled>(payload.w, gain), tmem_fp8_pair<Scaled>(payload.w >> 16, gain));
+}
+
+}
+
+__device__ __inline_hint__ void tmem_decode(std::uint16_t* destination, uint4 payload, int scale,
+                                            bool& bad) {
+    tmem_decode_vector<false>(destination, payload, scale, bad);
+}
+
+__device__ __inline_hint__ void tmem_decode_scaled(std::uint16_t* destination, uint4 payload,
+                                                   int scale, bool& bad) {
+    tmem_decode_vector<true>(destination, payload, scale, bad);
 }
 
 template <bool Key>
@@ -518,8 +547,6 @@ template __device__ float tmem_probabilities<true, true, true>(
 template __device__ float tmem_probabilities<false, true, true>(
     Word&, Word, int, int, FlashSoftmax&, Word, Word);
 template __device__ float tmem_softmax_chunk<true>(
-    FlashProbability&, Word, int, int, FlashSoftmax&, Word, int);
-template __device__ float tmem_softmax_chunk<false>(
     FlashProbability&, Word, int, int, FlashSoftmax&, Word, int);
 template __device__ float tmem_softmax_chunk<true>(
     PipelineProbability&, Word, int, int, FlashSoftmax&, Word, int);

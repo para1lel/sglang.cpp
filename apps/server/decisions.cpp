@@ -68,16 +68,11 @@ const Array& list(const Value* value, std::string_view name, std::size_t min, st
     invalid(std::string(name) + " has an invalid number of items or is not an array");
 }
 
-bool whitespace(char32_t point) {
-    return (point >= 9 && point <= 13) || (point >= 0x1c && point <= 0x20) ||
-        point == 0x85 || point == 0xa0 || point == 0x1680 ||
-        (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
-        point == 0x202f || point == 0x205f || point == 0x3000;
-}
-
 std::u32string_view stripped(std::u32string_view value) {
-    while (!value.empty() && whitespace(value.front())) value.remove_prefix(1);
-    while (!value.empty() && whitespace(value.back())) value.remove_suffix(1);
+    while (!value.empty() && python_whitespace(value.front()))
+        value.remove_prefix(1);
+    while (!value.empty() && python_whitespace(value.back()))
+        value.remove_suffix(1);
     return value;
 }
 
@@ -519,27 +514,70 @@ Array id_array(const std::vector<int>& ids) {
 }
 
 Value answer(const Request& request, const Question& question, const BatchPrompt& prompt,
-             const DecoderResult& result) {
+             const DecoderResult& result, bool systemone) {
     if (!result.label_logprobs || result.label_logprobs->size() != question.labels.size()) {
-        throw std::logic_error("Missing decision result");
+        throw std::logic_error(systemone ? "Missing System One result" : "Missing decision result");
     }
     const auto& logs = *result.label_logprobs;
     const auto values = probabilities(logs, request.temperature, true);
     long double mass = 0;
-    long double weighted = 0;
-    OrderedObject options;
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        mass += std::exp(logs[index]);
-        weighted += index * values[index];
-        options.emplace_back(question.names[index], values[index]);
+    for (const auto logprob : logs)
+        mass += std::exp(logprob);
+    const auto label_mass = static_cast<double>(mass);
+    if (systemone && question.kind == "yes_no") {
+        return OrderedObject{
+            {"type", "noul"},
+            {"noul", values.front()},
+            {"x_label_mass", label_mass},
+        };
     }
-    OrderedObject output{{"type", question.kind}, {"probabilities", std::move(options)},
-                         {"label_mass", static_cast<double>(mass)}};
-    if (question.kind == "choice") {
-        const auto best = std::max_element(values.begin(), values.end()) - values.begin();
+
+    const auto count = values.size();
+    const bool choice = question.kind == "choice";
+    const bool score = question.kind == "score";
+    const auto best =
+        choice || systemone ? std::max_element(values.begin(), values.end()) - values.begin() : 0;
+    OrderedObject options;
+    options.reserve(count);
+    long double total = 0;
+    long double weighted = 0;
+    long double spread = 0;
+    long double uniform_spread = 0;
+    const auto midpoint = static_cast<double>(count - 1) / 2.0;
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto value = values[index];
+        options.emplace_back(question.names[index], value);
+        if (score)
+            weighted += static_cast<double>(index) * value;
+        if (systemone)
+            total += value;
+        if (systemone && score) {
+            spread += value * std::abs(static_cast<double>(index) - static_cast<double>(best));
+            uniform_spread += std::abs(static_cast<double>(index) - midpoint);
+        }
+    }
+    OrderedObject output{
+        {"type", question.kind},
+        {"probabilities", std::move(options)},
+        {systemone ? "x_label_mass" : "label_mass", label_mass},
+    };
+    if (choice)
         output.emplace_back("choice", question.names[best]);
-    } else if (question.kind == "score") {
+    if (score)
         output.emplace_back("score", static_cast<double>(weighted));
+    if (systemone) {
+        if (score)
+            output.emplace_back("legend", question.legend);
+        double confidence = 1;
+        if (count > 1) {
+            confidence =
+                choice ? std::clamp(static_cast<double>(((count * (values[best] / total)) - 1) /
+                                                        (count - 1)),
+                                    0.0, 1.0)
+                       : std::max(0.0, static_cast<double>(
+                                           1 - ((spread / total) / (uniform_spread / count))));
+        }
+        output.emplace_back("confidence", confidence);
     }
     if (request.return_ids) {
         output.emplace_back("prompt_token_ids", id_array(prompt.prompt));
@@ -549,84 +587,43 @@ Value answer(const Request& request, const Question& question, const BatchPrompt
 }
 
 std::string response(const Request& request, const std::vector<BatchPrompt>& prompts,
-                     const std::vector<DecoderResult>& results) {
-    if (results.size() != prompts.size()) throw std::logic_error("Incomplete decision batch");
+                     const std::vector<DecoderResult>& results, bool systemone) {
+    if (results.size() != prompts.size()) {
+        throw std::logic_error(systemone ? "Incomplete System One batch"
+                                         : "Incomplete decision batch");
+    }
     OrderedObject answers;
     std::uint64_t tokens = 0;
     for (std::size_t index = 0; index < prompts.size(); ++index) {
         const auto& question = request.questions[index];
         answers.emplace_back(question.id,
-                             answer(request, question, prompts[index], results[index]));
+                             answer(request, question, prompts[index], results[index], systemone));
         tokens += prompts[index].prompt_tokens();
     }
-    OrderedObject usage{{"prompt_tokens", tokens}, {"total_tokens", tokens},
-                        {"completion_tokens", 0}, {"reasoning_tokens", 0}};
-    return chat_template_json(OrderedObject{{"object", "decisions"}, {"model", request.model},
-        {"prompt_format_version", version}, {"answers", std::move(answers)},
-        {"usage", std::move(usage)}}, true);
-}
-
-Value systemone_answer(const Question& question, const DecoderResult& result) {
-    if (!result.label_logprobs || result.label_logprobs->size() != question.labels.size()) {
-        throw std::logic_error("Missing System One result");
+    if (systemone) {
+        return chat_template_json(
+            OrderedObject{
+                {"model", request.model},
+                {"answers", std::move(answers)},
+                {"usage", OrderedObject{{"input_tokens", tokens}, {"output_tokens", 0}}},
+            },
+            true);
     }
-    const auto& logs = *result.label_logprobs;
-    const auto values = probabilities(logs, 1, true);
-    long double mass = 0;
-    for (const auto logprob : logs) mass += std::exp(logprob);
-    if (question.kind == "yes_no") {
-        return OrderedObject{{"type", "noul"}, {"noul", values.front()},
-                             {"x_label_mass", static_cast<double>(mass)}};
-    }
-    const auto best = std::max_element(values.begin(), values.end()) - values.begin();
-    const auto count = values.size();
-    OrderedObject options;
-    long double total = 0;
-    long double score = 0;
-    long double spread = 0;
-    long double uniform_spread = 0;
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto value = values[index];
-        options.emplace_back(question.names[index], value);
-        total += value;
-        score += index * value;
-        spread += value * std::abs(static_cast<double>(index) - best);
-        uniform_spread += std::abs(static_cast<double>(index) - (count - 1) / 2.0);
-    }
-    OrderedObject output{{"type", question.kind}, {"probabilities", std::move(options)},
-                         {"x_label_mass", static_cast<double>(mass)}};
-    double confidence = 1;
-    if (question.kind == "choice") {
-        output.emplace_back("choice", question.names[best]);
-        if (count > 1) {
-            confidence = std::clamp(static_cast<double>(
-                (count * (values[best] / total) - 1) / (count - 1)), 0.0, 1.0);
-        }
-    } else {
-        output.emplace_back("score", static_cast<double>(score));
-        output.emplace_back("legend", question.legend);
-        if (count > 1) {
-            confidence = std::max(0.0, static_cast<double>(
-                1 - (spread / total) / (uniform_spread / count)));
-        }
-    }
-    output.emplace_back("confidence", confidence);
-    return output;
-}
-
-std::string systemone_response(const Request& request, const std::vector<BatchPrompt>& prompts,
-                               const std::vector<DecoderResult>& results) {
-    if (results.size() != prompts.size()) throw std::logic_error("Incomplete System One batch");
-    OrderedObject answers;
-    std::uint64_t tokens = 0;
-    for (std::size_t index = 0; index < prompts.size(); ++index) {
-        const auto& question = request.questions[index];
-        answers.emplace_back(question.id, systemone_answer(question, results[index]));
-        tokens += prompts[index].prompt_tokens();
-    }
-    return chat_template_json(OrderedObject{
-        {"model", request.model}, {"answers", std::move(answers)},
-        {"usage", OrderedObject{{"input_tokens", tokens}, {"output_tokens", 0}}}}, true);
+    OrderedObject usage{
+        {"prompt_tokens", tokens},
+        {"total_tokens", tokens},
+        {"completion_tokens", 0},
+        {"reasoning_tokens", 0},
+    };
+    return chat_template_json(
+        OrderedObject{
+            {"object", "decisions"},
+            {"model", request.model},
+            {"prompt_format_version", version},
+            {"answers", std::move(answers)},
+            {"usage", std::move(usage)},
+        },
+        true);
 }
 
 void schema_error(const Socket& connection, bool systemone, std::string_view message) {
@@ -651,8 +648,8 @@ void serve(const Socket& connection, BatchService& service, int slot,
         if (prompts.empty()) return;
         const auto results = service.generate_batch(slot, prompts, callbacks);
         if (results) {
-            write_json(connection, "200 OK", model ? systemone_response(request, prompts, *results)
-                                                   : response(request, prompts, *results));
+            write_json(connection, "200 OK",
+                       response(request, prompts, *results, model.has_value()));
         }
     } catch (const ScoreValidationError& error) {
         schema_error(connection, model.has_value(), error.what());

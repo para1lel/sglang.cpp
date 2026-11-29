@@ -1,5 +1,7 @@
 #include "sglang/text/decode_proj_sm100.cuh"
 
+#include <cuda/ptx>
+
 namespace sglang::decode_proj {
 
 __device__ __inline_hint__ unsigned shared_address(const void* pointer) {
@@ -51,26 +53,32 @@ __device__ __inline_hint__ std::uint64_t matrix_desc(unsigned start) {
 }
 
 __device__ __inline_hint__ void fence_after_sync() {
-    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    cuda::ptx::tcgen05_fence_after_thread_sync();
 }
 
 __device__ __inline_hint__ void fence_before_sync() {
-    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    cuda::ptx::tcgen05_fence_before_thread_sync();
+}
+
+__device__ __inline_hint__ void allocate_tmem(unsigned* address, int columns) {
+    cuda::ptx::tcgen05_alloc(cuda::ptx::cta_group_1, address, columns);
+    cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
+}
+
+__device__ __inline_hint__ void free_tmem(const unsigned* address, int columns) {
+    cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, *address, columns);
 }
 
 template <int Columns, int Accumulators, int Slots>
 __device__ __inline_hint__ void allocate_tmem(DecodePipeline<Slots>& pipe) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
-                 :: "r"(shared_address(&pipe.tmem)),
-                    "r"(tmem_columns<Columns, Accumulators ? Accumulators : Slots>) : "memory");
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
+    constexpr int count = Accumulators ? Accumulators : Slots;
+    allocate_tmem(&pipe.tmem, tmem_columns<Columns, count>);
 }
 
 template <int Columns, int Accumulators, int Slots>
 __device__ __inline_hint__ void free_tmem(const DecodePipeline<Slots>& pipe) {
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
-                 :: "r"(pipe.tmem),
-                    "r"(tmem_columns<Columns, Accumulators ? Accumulators : Slots>) : "memory");
+    constexpr int count = Accumulators ? Accumulators : Slots;
+    free_tmem(&pipe.tmem, tmem_columns<Columns, count>);
 }
 
 template <bool PerStage, int Slots>
@@ -85,7 +93,7 @@ __device__ __inline_hint__ void init_pipeline(DecodePipeline<Slots>& pipe) {
         init_barrier(&pipe.accum_ready[slot], 1);
         init_barrier(&pipe.accum_empty[slot], consumer_warps);
     }
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    cuda::ptx::fence_mbarrier_init(cuda::ptx::sem_release, cuda::ptx::scope_cluster);
 }
 
 __device__ __inline_hint__ void load_tmem16(unsigned source, unsigned* out) {
@@ -201,8 +209,9 @@ __device__ void multiply(DecodePipeline<Slots>& pipe, unsigned shared, int count
     }
 }
 
-template <int Columns>
-__device__ void collect_bf16(Pipeline& pipe, int active, float (&result)[Columns]) {
+template <int Columns, int Slots>
+static __device__ void collect_bf16(DecodePipeline<Slots>& pipe, int active,
+                                    float (&result)[Columns]) {
     const int warp = threadIdx.x / warp_size;
     const unsigned lane_base = pipe.tmem + (static_cast<unsigned>(warp * warp_size) << 16);
     wait_barrier(&pipe.accum_ready[0], 0);
@@ -226,14 +235,16 @@ __device__ void collect_bf16(Pipeline& pipe, int active, float (&result)[Columns
     fence_before_sync();
 }
 
-template <int Columns>
-__device__ __inline_hint__ void bf16_tile(Pipeline& pipe, unsigned char* tiles,
-                                        const CUtensorMap* weight, const CUtensorMap* input,
-                                        int token, int row, int first, int count, int active,
-                                        float (&result)[Columns]) {
+template <int Columns, int Slots>
+static __device__ __forceinline__ void
+bf16_tile_impl(DecodePipeline<Slots>& pipe, unsigned char* tiles, const CUtensorMap* weight,
+               const CUtensorMap* input, int token, int row, int first, int count,
+               float (&result)[Columns], int active) {
     const int warp = threadIdx.x / warp_size;
     if (threadIdx.x == 0) init_pipeline(pipe);
-    if (warp == mma_warp) allocate_tmem<Columns>(pipe);
+    constexpr int accumulators = Slots == stages ? 0 : 1;
+    if (warp == mma_warp)
+        allocate_tmem<Columns, accumulators>(pipe);
     __syncthreads();
     const unsigned shared = shared_address(tiles);
     if (warp < consumer_warps) {
@@ -246,7 +257,23 @@ __device__ __inline_hint__ void bf16_tile(Pipeline& pipe, unsigned char* tiles,
     }
     wait_dependencies();
     __syncthreads();
-    if (warp == mma_warp) free_tmem<Columns>(pipe);
+    if (warp == mma_warp)
+        free_tmem<Columns, accumulators>(pipe);
+}
+
+template <int Columns>
+__device__ __inline_hint__ void
+bf16_tile(Pipeline& pipe, unsigned char* tiles, const CUtensorMap* weight, const CUtensorMap* input,
+          int token, int row, int first, int count, int active, float (&result)[Columns]) {
+    bf16_tile_impl(pipe, tiles, weight, input, token, row, first, count, result, active);
+}
+
+template <int Columns, int Slots>
+__device__ __inline_hint__ void bf16_tile_scatter(DecodePipeline<Slots>& pipe, unsigned char* tiles,
+                                                  const CUtensorMap* weight,
+                                                  const CUtensorMap* input, int row_base, int count,
+                                                  int active_rows, float (&result)[Columns]) {
+    bf16_tile_impl(pipe, tiles, weight, input, row_base, 0, 0, count, result, active_rows);
 }
 __device__ __inline_hint__ void cluster_sync() {
     asm volatile("barrier.cluster.arrive.release.aligned;\n"
@@ -363,32 +390,8 @@ template __device__ void init_pipeline<true, 3>(DecodePipeline<3>&);
 template __device__ void init_pipeline<true, 4>(DecodePipeline<4>&);
 template __device__ void init_pipeline<true, 8>(DecodePipeline<8>&);
 
-template __device__ void allocate_tmem<8, 0, 8>(DecodePipeline<8>&);
-template __device__ void allocate_tmem<16, 0, 8>(DecodePipeline<8>&);
-template __device__ void allocate_tmem<32, 0, 8>(DecodePipeline<8>&);
-template __device__ void allocate_tmem<64, 0, 8>(DecodePipeline<8>&);
-template __device__ void allocate_tmem<16, 0, 4>(DecodePipeline<4>&);
-template __device__ void allocate_tmem<32, 0, 4>(DecodePipeline<4>&);
-template __device__ void allocate_tmem<48, 0, 4>(DecodePipeline<4>&);
-template __device__ void allocate_tmem<64, 0, 4>(DecodePipeline<4>&);
-template __device__ void allocate_tmem<80, 0, 4>(DecodePipeline<4>&);
-template __device__ void allocate_tmem<160, 0, 3>(DecodePipeline<3>&);
 template __device__ void allocate_tmem<16, 1, 4>(DecodePipeline<4>&);
-template __device__ void allocate_tmem<32, 1, 3>(DecodePipeline<3>&);
-
-template __device__ void free_tmem<8, 0, 8>(const DecodePipeline<8>&);
-template __device__ void free_tmem<16, 0, 8>(const DecodePipeline<8>&);
-template __device__ void free_tmem<32, 0, 8>(const DecodePipeline<8>&);
-template __device__ void free_tmem<64, 0, 8>(const DecodePipeline<8>&);
-template __device__ void free_tmem<16, 0, 4>(const DecodePipeline<4>&);
-template __device__ void free_tmem<32, 0, 4>(const DecodePipeline<4>&);
-template __device__ void free_tmem<48, 0, 4>(const DecodePipeline<4>&);
-template __device__ void free_tmem<64, 0, 4>(const DecodePipeline<4>&);
-template __device__ void free_tmem<80, 0, 4>(const DecodePipeline<4>&);
-template __device__ void free_tmem<160, 0, 3>(const DecodePipeline<3>&);
 template __device__ void free_tmem<16, 1, 4>(const DecodePipeline<4>&);
-template __device__ void free_tmem<32, 1, 3>(const DecodePipeline<3>&);
-
 template __device__ void produce<128, 8, true, 8>(DecodePipeline<8>&, unsigned,
     const CUtensorMap*, const CUtensorMap*, int, int, int, int);
 template __device__ void produce<128, 16, true, 8>(DecodePipeline<8>&, unsigned,
@@ -454,6 +457,15 @@ template __device__ void bf16_tile<32>(Pipeline&, unsigned char*, const CUtensor
     const CUtensorMap*, int, int, int, int, int, float (&)[32]);
 template __device__ void bf16_tile<64>(Pipeline&, unsigned char*, const CUtensorMap*,
     const CUtensorMap*, int, int, int, int, int, float (&)[64]);
+template __device__ void bf16_tile_scatter<32>(DecodePipeline<4>&, unsigned char*,
+                                               const CUtensorMap*, const CUtensorMap*, int, int,
+                                               int, float (&)[32]);
+template __device__ void bf16_tile_scatter<64>(DecodePipeline<4>&, unsigned char*,
+                                               const CUtensorMap*, const CUtensorMap*, int, int,
+                                               int, float (&)[64]);
+template __device__ void bf16_tile_scatter<80>(DecodePipeline<4>&, unsigned char*,
+                                               const CUtensorMap*, const CUtensorMap*, int, int,
+                                               int, float (&)[80]);
 
 template __device__ void store_result<8>(const float (&)[8], float*, int, int, int, int,
     __nv_bfloat16* const*);

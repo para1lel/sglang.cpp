@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/prefill_fp8.h"
 
 #include <algorithm>
@@ -21,11 +22,7 @@ constexpr int groups = width / group_width;
 constexpr int guard = 16;
 constexpr std::uint16_t poison = 0x7fc1;
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
-    }
-}
+using cuda_fixture::check;
 
 void expect(std::optional<cudaError_t> actual, std::optional<cudaError_t> expected,
             const char* name) {
@@ -35,40 +32,7 @@ void expect(std::optional<cudaError_t> actual, std::optional<cudaError_t> expect
     }
 }
 
-template <typename Value>
-class DeviceBuffer {
-public:
-    explicit DeviceBuffer(std::size_t count) {
-        void* allocation = nullptr;
-        check(cudaMalloc(&allocation, count * sizeof(Value)));
-        data = static_cast<Value*>(allocation);
-    }
-    DeviceBuffer(const DeviceBuffer&) = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    ~DeviceBuffer() { cudaFree(data); }
-
-    void upload(const std::vector<Value>& values) const {
-        check(cudaMemcpy(data, values.data(), values.size() * sizeof(Value),
-                         cudaMemcpyHostToDevice));
-    }
-
-    void download(std::vector<Value>& values) const {
-        check(cudaMemcpy(values.data(), data, values.size() * sizeof(Value),
-                         cudaMemcpyDeviceToHost));
-    }
-
-    Value* data = nullptr;
-};
-
-class Stream {
-public:
-    Stream() { check(cudaStreamCreateWithFlags(&handle, cudaStreamNonBlocking)); }
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-    ~Stream() { cudaStreamDestroy(handle); }
-
-    cudaStream_t handle = nullptr;
-};
+using cuda_fixture::DeviceBuffer;
 
 double decode_fp8(std::uint8_t bits) {
     const int exponent = (bits >> 3) & 15;
@@ -181,7 +145,7 @@ void run() {
     DeviceBuffer<std::uint8_t> device_weight(weight.size());
     DeviceBuffer<std::uint16_t> device_weight_scales(weight_scales.size());
     DeviceBuffer<std::uint16_t> device_output(observed.size());
-    Stream stream;
+    const cuda_fixture::Stream stream;
     device_activation.upload(activation);
     device_activation_scales.upload(activation_scales);
     device_weight.upload(weight);
@@ -194,7 +158,7 @@ void run() {
     const auto launch = [&](const std::uint8_t* weights, sglang::TextFp8ActivationView activations,
                             int rows, int input_width) {
         return sglang::try_text_fp8_gemm_sm100(weights, scales, activations, rows, columns,
-                                              input_width, output, stream.handle);
+                                               input_width, output, stream.get());
     };
     for (int rows : {2, 3, 127, 128, 129}) {
         std::fill(observed.begin(), observed.end(), poison);
@@ -205,9 +169,9 @@ void run() {
                "row dispatch");
         if (!use_tensor_core) {
             check(sglang::text_fp8_gemv_rows(device_weight.data, scales, input, columns, width,
-                                             rows, output, stream.handle));
+                                             rows, output, stream.get()));
         }
-        check(cudaStreamSynchronize(stream.handle));
+        check(cudaStreamSynchronize(stream.get()));
         device_output.download(observed);
         for (std::size_t index = 0; index < observed.size(); ++index) {
             const bool interior = index >= guard && index < std::size_t(guard + rows * columns);
@@ -234,11 +198,11 @@ void run() {
     expect(launch(device_weight.data + 1, input, 3, width), std::nullopt, "offset weight");
     expect(launch(device_weight.data, {input.values + 1, input.scales}, 3, width),
            std::nullopt, "offset input");
-    expect(sglang::try_text_fp8_gemm_sm100(
-               device_weight.data, scales, input, 3, columns, width,
-               reinterpret_cast<__nv_bfloat16*>(device_activation.data), stream.handle),
+    expect(sglang::try_text_fp8_gemm_sm100(device_weight.data, scales, input, 3, columns, width,
+                                           reinterpret_cast<__nv_bfloat16*>(device_activation.data),
+                                           stream.get()),
            cudaErrorInvalidValue, "aliased output");
-    check(cudaStreamSynchronize(stream.handle));
+    check(cudaStreamSynchronize(stream.get()));
     const auto saved = observed;
     device_output.download(observed);
     if (observed != saved) {

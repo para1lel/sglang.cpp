@@ -74,6 +74,9 @@ inline constexpr unsigned fp8_instruction =
 template <int Columns>
 inline constexpr unsigned bf16_instruction = fp8_instruction<Columns> | (1u << 10) | (1u << 7);
 
+__device__ void allocate_tmem(unsigned* address, int columns);
+__device__ void free_tmem(const unsigned* address, int columns);
+
 template <int Columns, int Accumulators = 0, int Slots>
 __device__ void allocate_tmem(DecodePipeline<Slots>& pipe);
 
@@ -108,6 +111,11 @@ __device__ void bf16_tile(Pipeline& pipe, unsigned char* tiles,
                           const CUtensorMap* weight, const CUtensorMap* input,
                           int token, int row, int first, int count, int active,
                           float (&result)[Columns]);
+
+template <int Columns, int Slots>
+__device__ void bf16_tile_scatter(DecodePipeline<Slots>& pipe, unsigned char* tiles,
+                                  const CUtensorMap* weight, const CUtensorMap* input, int row_base,
+                                  int count, int active_rows, float (&result)[Columns]);
 
 __device__ void cluster_sync();
 

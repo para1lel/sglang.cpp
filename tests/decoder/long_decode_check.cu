@@ -1,3 +1,4 @@
+#include "../cuda_fixture.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/text/gqa_decode_split.cuh"
@@ -50,17 +51,10 @@ void check(bool condition, const char* message) {
 }
 
 void cuda_check(cudaError_t status) {
-    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    cuda_fixture::check(status);
 }
 
-template <typename Value>
-struct Buffer {
-    explicit Buffer(std::size_t count) { cuda_check(cudaMalloc(&data, count * sizeof(Value))); }
-    ~Buffer() { cudaFree(data); }
-    Buffer(const Buffer&) = delete;
-    Buffer& operator=(const Buffer&) = delete;
-    Value* data = nullptr;
-};
+template <typename Value> using Buffer = cuda_fixture::DeviceBuffer<Value>;
 
 int page_map(int lane, int logical, int physical_pages) {
     return (logical * 197 + lane * 37 + 11) % physical_pages;
@@ -249,8 +243,7 @@ void check_ordered(const PagedDecodeLane& input, const unsigned char* output,
     cuda_check(mxfp8_gqa_attention(input.cache, input.pages, input.position + 1,
                                   input.position, 1, input.buffers.queries, ordered.data, stream));
     std::vector<Bf16> decoded(row_size);
-    cuda_check(cudaMemcpyAsync(decoded.data(), ordered.data, row_size * sizeof(Bf16),
-                               cudaMemcpyDeviceToHost, stream));
+    ordered.download_async(decoded.data(), decoded.size(), stream);
     cuda_check(cudaStreamSynchronize(stream));
     std::vector<Bf16> grouped(row_size);
     std::memcpy(grouped.data(), output, row_size * sizeof(Bf16));
@@ -410,8 +403,8 @@ void run(Mode mode) {
     Buffer<unsigned char> output(count * output_stride);
     Buffer<unsigned char> scratch(count * scratch_stride);
     Mxfp8KvCache cache{keys.data, values.data, ks.data, vs.data, physical_pages};
-    cudaStream_t stream = nullptr;
-    cuda_check(cudaStreamCreate(&stream));
+    cuda_fixture::Stream owner(cudaStreamDefault);
+    auto* const stream = owner.get();
     std::vector<int> page_host(count * pages);
     std::vector<Bf16> query_host(count * row_size, __float2bfloat16(0.0f));
     std::vector<PagedDecodeLane> inputs;
@@ -434,10 +427,8 @@ void run(Mode mode) {
         query_host[row_size + 12 * dim] =
             __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
     }
-    cuda_check(cudaMemcpyAsync(page_device.data, page_host.data(), page_host.size() * sizeof(int),
-                               cudaMemcpyHostToDevice, stream));
-    cuda_check(cudaMemcpyAsync(queries.data, query_host.data(), query_host.size() * sizeof(Bf16),
-                               cudaMemcpyHostToDevice, stream));
+    page_device.upload_async(page_host.data(), page_host.size(), stream);
+    queries.upload_async(query_host.data(), query_host.size(), stream);
     const auto slots = static_cast<std::size_t>(physical_pages) * mxfp8_payload_bytes_per_page;
     fill_cache<<<(slots + 255) / 256, 256, 0, stream>>>(cache, physical_pages, marker);
     cuda_check(cudaGetLastError());
@@ -464,7 +455,7 @@ void run(Mode mode) {
     if (recovery) check_recovery(host_scratch, count, marker, physical_pages);
     check_outputs(inputs, host_output, marker, physical_pages);
     if (full) check_narrow(inputs, physical_pages, output.data, scratch.data, stream);
-    cuda_check(cudaStreamDestroy(stream));
+    owner.close();
 }
 
 void check_serial() {
@@ -482,12 +473,10 @@ void check_serial() {
     std::array<Bf16, row_size> queries{}, expected{}, actual{};
     for (int row = 0; row < physical; ++row) mapping[row] = page_map(0, row, physical);
     for (int head = 0; head < heads; ++head) queries[head * dim] = Bf16(query_value(0, head));
-    cudaStream_t stream{};
-    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    cuda_check(cudaMemcpyAsync(map.data, mapping.data(), sizeof(mapping), cudaMemcpyHostToDevice,
-                               stream));
-    cuda_check(cudaMemcpyAsync(query.data, queries.data(), sizeof(queries), cudaMemcpyHostToDevice,
-                               stream));
+    cuda_fixture::Stream owner;
+    auto* const stream = owner.get();
+    map.upload_async(mapping.data(), mapping.size(), stream);
+    query.upload_async(queries.data(), queries.size(), stream);
     fill_cache<<<physical * mxfp8_payload_bytes_per_page / 256, 256, 0, stream>>>(cache, physical,
                                                                               -1);
     cuda_check(cudaGetLastError());
@@ -507,8 +496,7 @@ void check_serial() {
     cudaGraphExec_t exec{};
     cuda_check(cudaGraphInstantiate(&exec, graph, 0));
     for (int last : positions) {
-        cuda_check(cudaMemcpyAsync(position.data, &last, sizeof(last), cudaMemcpyHostToDevice,
-                                   stream));
+        position.upload_async(&last, 1, stream);
         observed = 0;
         watching = true;
         cuda_check(mxfp8_gqa_attention(cache, table, last + 1, last, 1, query.data, direct.data,
@@ -519,10 +507,8 @@ void check_serial() {
         if (ordered) expect_launch(launches[0], Kind::ordered, dim3(1, heads / 2), dim);
         ordered_direct &= ordered;
         cuda_check(cudaGraphLaunch(exec, stream));
-        cuda_check(cudaMemcpyAsync(expected.data(), direct.data, sizeof(expected),
-                                   cudaMemcpyDeviceToHost, stream));
-        cuda_check(cudaMemcpyAsync(actual.data(), replay.data, sizeof(actual),
-                                   cudaMemcpyDeviceToHost, stream));
+        direct.download_async(expected.data(), expected.size(), stream);
+        replay.download_async(actual.data(), actual.size(), stream);
         cuda_check(cudaStreamSynchronize(stream));
         check(std::memcmp(expected.data(), actual.data(), sizeof(actual)) == 0,
               "Graph did not use the current device position");
@@ -534,7 +520,7 @@ void check_serial() {
     }
     cuda_check(cudaGraphExecDestroy(exec));
     cuda_check(cudaGraphDestroy(graph));
-    cuda_check(cudaStreamDestroy(stream));
+    owner.close();
     if (!ordered_graph) std::cerr << "Wrong reader for bound graph position\n";
     if (!ordered_direct) std::cerr << "Wrong reader for scratch-free host position\n";
     check(ordered_graph && ordered_direct, "Serial GQA did not use the scratch-free tiled reader");

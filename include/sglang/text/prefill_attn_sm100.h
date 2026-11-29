@@ -26,6 +26,9 @@ struct PagedPrefillSequence {
     __nv_bfloat16* output;
 };
 
+std::optional<cudaError_t> try_pair_raw_paged_prefill(const PagedPrefillSequence* sequences,
+                                                      cudaStream_t stream);
+
 std::optional<cudaError_t> try_batched_paged_prefill(
     const PagedPrefillSequence* sequences, int count, cudaStream_t stream);
 
@@ -39,11 +42,17 @@ inline constexpr int staged_prefill_batch_long_max_position = 130048;
 inline constexpr int staged_serial_min_position = 32768;
 inline constexpr int staged_serial_max_tokens = 131072;
 inline constexpr int staged_serial_min_rows = 1024 - mxfp8_group_size;
+inline constexpr int staged_resident_min_position = 16384;
+inline constexpr int staged_resident_min_rows = 128;
 
 bool wants_long_serial_staging(int position, int rows);
 
 std::optional<cudaError_t> try_long_serial_staged_paged_prefill(
     const PagedPrefillSequence& sequence, cudaStream_t stream, PairedPrefillScratch scratch);
+
+std::optional<cudaError_t> try_resident_staged_paged_prefill(const PagedPrefillSequence& sequence,
+                                                             cudaStream_t stream,
+                                                             PairedPrefillScratch scratch);
 
 std::optional<cudaError_t> try_batched_staged_paged_prefill(
     const PagedPrefillSequence* sequences, int count, cudaStream_t stream,
@@ -57,11 +66,6 @@ cudaError_t tensor_core_multirow_prefill_gqa(
     Mxfp8KvCache cache, Mxfp8PageTable pages, int position, int rows,
     const __nv_bfloat16* queries, __nv_bfloat16* output, cudaStream_t stream,
     PairedPrefillScratch scratch);
-
-cudaError_t tensor_core_model_prefill_gqa(
-    Mxfp8KvCache cache, Mxfp8PageTable pages, int position, int rows,
-    const __nv_bfloat16* queries, __nv_bfloat16* output, cudaStream_t stream,
-    PairedPrefillScratch scratch = PairedPrefillScratch{});
 
 }
 

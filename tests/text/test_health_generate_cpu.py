@@ -1,18 +1,17 @@
 """Check generation health through the production HTTP queue and CPU decoder double."""
 
-from contextlib import closing
 import http.client
-from pathlib import Path
 import select
 import socket
-from tempfile import mkdtemp
 import time
 import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import mkdtemp
 from unittest.mock import patch
 
 from test_native_generate_cpu import ABORTED, abort, batch_frame, generate_client, get, named
-from test_sampling_routes_cpu import post_response, receipts, run_cpu_suite, send, server
-
+from test_sampling_routes_cpu import post_response, receipts, run_cpu_suite, send, server, wire
 
 HEALTH = "/health_generate"
 HEALTH_ADMIT = "cpu health prompt=0"
@@ -114,14 +113,13 @@ class GenerationHealth(unittest.TestCase):
     def test_idle_terminal_without_token_is_unhealthy(self):
         self.mark("finish-empty")
         self.mark("release")
-        self.check_probe(self.connection(), 503)
-        self.wait_receipt(HEALTH_ADMIT)
-        self.assertNotIn(HEALTH_TOKEN, self.log.read_text())
-        self.check_controls()
-        self.check_reuse()
+        self.check_failed_idle_probe()
 
     def test_admission_failure_is_unhealthy_and_recoverable(self):
         self.mark("reject")
+        self.check_failed_idle_probe()
+
+    def check_failed_idle_probe(self) -> None:
         self.check_probe(self.connection(), 503)
         self.wait_receipt(HEALTH_ADMIT)
         self.assertNotIn(HEALTH_TOKEN, self.log.read_text())
@@ -202,11 +200,15 @@ class GenerationHealth(unittest.TestCase):
         self.check_idle_reset()
         self.check_reuse()
 
-    def test_failed_worker_rejects_new_and_waiting_probes(self):
+    def active_and_waiting_probes(self) -> tuple[socket.socket, socket.socket]:
         active = self.connection()
         self.wait_receipt(HEALTH_ADMIT)
         waiting = self.connection()
         self.expect_pending(waiting)
+        return active, waiting
+
+    def test_failed_worker_rejects_new_and_waiting_probes(self) -> None:
+        active, waiting = self.active_and_waiting_probes()
         self.mark("fail")
         self.mark("release")
         self.check_probe(active, 503)
@@ -240,10 +242,7 @@ class GenerationHealth(unittest.TestCase):
         self.assertEqual(self.log.read_text().count(HEALTH_TOKEN), 1)
 
     def test_concurrent_probe_disconnect_and_queue_reuse(self):
-        active = self.connection()
-        self.wait_receipt(HEALTH_ADMIT)
-        waiting = self.connection()
-        self.expect_pending(waiting)
+        active, waiting = self.active_and_waiting_probes()
         self.check_probe(self.connection(), 503)
         abort(waiting)
         replacement = self.connection()
@@ -259,10 +258,7 @@ class GenerationHealth(unittest.TestCase):
         self.check_reuse()
 
     def test_shutdown_releases_active_and_queued_probes(self):
-        active = self.connection()
-        self.wait_receipt(HEALTH_ADMIT)
-        waiting = self.connection()
-        self.expect_pending(waiting)
+        active, waiting = self.active_and_waiting_probes()
         self.check_probe(self.connection(), 503)
         self.process.terminate()
         self.check_probe(active, 503)
@@ -271,19 +267,15 @@ class GenerationHealth(unittest.TestCase):
         self.assertEqual(self.log.read_text().count(HEALTH_ADMIT), 1)
         self.assertNotIn(HEALTH_TOKEN, self.log.read_text())
 
-    def test_probe_accepts_only_empty_get(self):
-        for method, payload, status in (
-            ("POST", b"", 405), ("HEAD", b"", 405), ("GET", b"x", 404),
+    def test_probe_accepts_only_empty_get(self) -> None:
+        for method, payload, expected, allow in (
+            ("POST", b"", 405, "GET"),
+            ("HEAD", b"", 405, "GET"),
+            ("GET", b"x", 404, None),
         ):
-            with self.subTest(method=method), closing(http.client.HTTPConnection(
-                "127.0.0.1", self.port, timeout=4,
-            )) as connection:
-                connection.request(method, HEALTH, body=payload)
-                with connection.getresponse() as response:
-                    self.assertEqual(response.status, status)
-                    if status == 405:
-                        self.assertEqual(response.getheader("Allow"), "GET")
-                    response.read()
+            with self.subTest(method=method):
+                status, headers, _ = wire(self.port, method, HEALTH, payload)
+                self.assertEqual((status, headers.get("Allow")), (expected, allow))
         self.assertNotIn(HEALTH_ADMIT, self.log.read_text())
 
 

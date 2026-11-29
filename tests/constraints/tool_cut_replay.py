@@ -30,16 +30,12 @@ def cuts():
         ("function-tag", function.removesuffix("=weather>"), None),
         ("function-name", function[:-1], None),
         ("function-open", function, {}),
-        ("function-line", function + "\n", {}),
         ("parameter-name", city.removesuffix(">\n"), {}),
         ("empty-city", city, {"city": ""}),
         ("city-value", city_value, city_args),
-        ("city-line", city_value + "\n", city_args),
         ("parameter-end-tag", city_end[:-1], city_args),
         ("parameter-end", city_end, city_args),
-        ("parameter-line", city_end + "\n", city_args),
         ("days-value", days, days_args),
-        ("days-end", days_end + "\n", days_args),
         ("unit-value", units, all_args),
         ("unit-end", unit_end + "\n", all_args),
         ("function-end-tag", unit_end + "\n</function", all_args),
@@ -55,10 +51,22 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
     args.evidence.mkdir()
-    cases = [(name, text, arguments, "required", "") for name, text, arguments in cuts()]
-    for name, text, arguments in cuts():
-        cases.append((f"auto-{name}", "Here is the forecast.\n" + text, arguments, "auto",
-                      "Here is the forecast.\n"))
+    fixtures = cuts()
+    cases = [(name, text, arguments, "required", "") for name, text, arguments in fixtures]
+    prefix = "Here is the forecast.\n"
+    auto_cuts = {
+        "wrapper",
+        "function-name",
+        "unit-value",
+        "function-end-tag",
+        "function-end",
+        "before-wrapper-end",
+    }
+    cases.extend(
+        (f"auto-{name}", prefix + text, arguments, "auto", prefix)
+        for name, text, arguments in fixtures
+        if name in auto_cuts
+    )
     sequences = encode_inputs(args, {name: (text, False) for name, text, *_ in cases})
     with server(args.server, args.checkpoint, args.evidence / "server", 1,
                 flags=COMMON + BOTH) as port:

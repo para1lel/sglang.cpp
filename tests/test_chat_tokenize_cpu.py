@@ -1,16 +1,13 @@
 """Check Qwen chat tokenization through both native HTTP aliases on CPU."""
 
-import argparse
-from hashlib import sha256
 import json
-from pathlib import Path
 import sys
-import unittest
+from hashlib import sha256
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "text"))
 from test_native_tokenization_cpu import CONTEXT, TOKENIZE, post
-from test_sampling_routes_cpu import server
-
+from test_sampling_routes_cpu import CpuTextContract, run_cpu_suite
 
 USER = {"role": "user", "content": "你好 🌍 café"}
 ASSISTANT = {"role": "assistant", "content": "继续", "reasoning_content": "private"}
@@ -191,11 +188,8 @@ def error_cases():
            400, "BadRequestError", None)
 
 
-class ChatTokenization(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.log = cls.output / "chat-tokenization.log"
-        cls.port = cls.enterClassContext(server(cls.binary, cls.checkpoint, cls.log))
+class ChatTokenization(CpuTextContract):
+    log_name = "chat-tokenization.log"
 
     def tearDown(self):
         self.assertNotIn("cpu admit", self.log.read_text())
@@ -269,13 +263,4 @@ class ChatTokenization(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    ChatTokenization.binary = args.binary.resolve()
-    ChatTokenization.checkpoint = args.checkpoint.resolve()
-    ChatTokenization.output = args.output.resolve()
-    ChatTokenization.output.mkdir(parents=True, exist_ok=True)
-    unittest.main(argv=[__file__], verbosity=2)
+    run_cpu_suite(ChatTokenization, __file__, __doc__)

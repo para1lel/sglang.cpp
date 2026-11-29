@@ -19,10 +19,11 @@ sources=(
     src/runtime/model/{qwen_checkpoint,qwen_text_model,qwen_weight_shard}.cpp
     src/runtime/model/{qwen_weight_upload,decoder_weights}.cpp
     src/runtime/backend/{cuda_resources,cuda_error,cuda_backend_policy,retired_request_blocks}.cpp
+    src/runtime/backend/device_arena.cpp
     src/runtime/execution/decoder_execution_policy.cpp
     src/text/text_dimensions.cpp
 )
-"${CXX:?Missing Pixi C++ compiler}" -std=c++17 -O2 -ffunction-sections -fdata-sections \
+"${CXX:?Missing Pixi C++ compiler}" -std=c++23 -O2 -ffunction-sections -fdata-sections \
     -Iinclude -isystem "$kit/include" "${sources[@]}" -Wl,--gc-sections \
     -L"$kit/lib" -Wl,-rpath,"$kit/lib" -lcudart -pthread -o "$out/weight-readback-check"
 sha256sum "${sources[@]}" include/sglang/runtime/model/qwen_{weight_shard,weight_upload,layers}.h \

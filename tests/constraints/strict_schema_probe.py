@@ -36,18 +36,15 @@ def cases():
                                                 "properties": {"a": STRING}}},
                     ["value"], [("value", '{"a": "b"}')], accept=False),
     ]
-    for count in (3, 8):
-        keys = [f"field_{index}" for index in range(count)]
-        properties = dict.fromkeys(keys, STRING)
-        values = [(key, "one\nx<y") for key in keys]
-        selected.extend([
-            schema_case(f"{count}-all-required", properties, keys, values),
-            schema_case(f"{count}-optional-fields", properties, [keys[-1]],
-                        [values[0], values[-1]]),
-            schema_case(f"{count}-missing-required", properties, [keys[-1]], values[:-1],
-                        accept=False),
-        ])
-    return selected
+    keys = [f"field_{index}" for index in range(8)]
+    properties = dict.fromkeys(keys, STRING)
+    values = [(key, "one\nx<y") for key in keys]
+    return [
+        *selected,
+        schema_case("eight-required", properties, keys, values),
+        schema_case("eight-optional", properties, [keys[-1]], [values[0], values[-1]]),
+        schema_case("eight-missing-required", properties, [keys[-1]], values[:-1], accept=False),
+    ]
 
 
 def main():

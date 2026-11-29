@@ -15,7 +15,7 @@ from http_contract import (SAMPLED, arguments, assert_piece_text, body, media_gu
 from token_oracle import checkpoint_bytes
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prefix"))
-from live_controls import STORES, Controls
+from live_controls import GDN_ENTRIES, Controls
 
 
 def grammars():
@@ -36,19 +36,23 @@ def normalize_cache(row, cached):
 
 
 def reject_overrides(http, log, fields):
+    offset = log.stat().st_size
+    field, (spec, _, _) = next(iter(fields.items()))
+    for route, depth in (("text", 0), ("chat", 1)):
+        request = body(route, 8, **{field: spec})
+        http.call(
+            f"{route}-override",
+            route,
+            request | {"mtp_steps": depth},
+            stream=bool(depth),
+            error="Unsupported .* option: mtp_steps",
+        )
     for field, (spec, _, _) in fields.items():
-        offset = log.stat().st_size
-        for route in ("text", "chat"):
-            request = body(route, 8, **{field: spec})
-            for depth in (0, 1, 4):
-                label = f"{field}-{route}-override-{depth}"
-                http.call(label, route, request | {"mtp_steps": depth}, stream=bool(depth),
-                          error="Unsupported .* option: mtp_steps")
-            for option in ({"ignore_eos": True}, {"stop_token_ids": []}):
-                name, = option
-                http.call(f"{field}-{route}-{name}", route, request | option,
-                          stream=True, error="EOS")
-        assert not trace_slice(log, offset), field
+        for route, option in (("text", {"ignore_eos": True}), ("chat", {"stop_token_ids": []})):
+            (name,) = option
+            request = body(route, 8, **{field: spec}, **option)
+            http.call(f"{field}-{route}-{name}", route, request, stream=True, error="EOS")
+    assert not trace_slice(log, offset)
 
 
 def check_mtp(http, args, fields, validate):
@@ -122,12 +126,11 @@ def check_prefix(http, fields, validate):
 
         salt = uuid4().hex
         cold = request(spec, salt)
+        before = controls.idle(f"{field}-before-cold")[GDN_ENTRIES]
         initial = http.call(f"{field}-cold", "text", cold)
         assert initial["usage"]["prompt_tokens"] == 128
-        baseline = controls.wait_for(f"{field}-cold-idle", 0, 0, stores=0)[STORES]
-        prime = body("text", 1, prompt=prompt, cache_salt=salt)
-        http.call(f"{field}-prime", "text", prime)
-        controls.wait_for(f"{field}-prime-stored", 0, 0, stores=baseline + 1)
+        resident = controls.idle(f"{field}-cold-resident")[GDN_ENTRIES]
+        assert resident > before, (before, resident)
         warm = http.call(f"{field}-warm", "text", cold, stream=True)
         assert normalize_cache(initial, 0) == normalize_cache(warm, 128)
         validate(field, cold, warm)

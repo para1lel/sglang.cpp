@@ -1,23 +1,25 @@
 """Exercise public text and chat sampling routes with the CPU decoder double."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
-from functools import partial
 import http.client
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
-from tempfile import TemporaryDirectory
-from threading import Barrier
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from email.parser import BytesHeaderParser
+from functools import partial
+from http import HTTPStatus
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from unittest.mock import patch
 
 from test_native_chat import request
 from test_native_text import MODEL, event, legacy
-
 
 TEXT = "/v1/completions"
 CHAT = "/v1/chat/completions"
@@ -59,6 +61,46 @@ def wire(port, method, path, payload=None, headers=None):
         return response.status, response.headers, response.read()
 
 
+def raw_control(
+    port: int,
+    method: str,
+    path: str,
+    payload: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, http.client.HTTPMessage, bytes]:
+    """Read the actual wire body, including any unexpected bytes on HEAD."""
+    fields = {"Host": f"127.0.0.1:{port}", "Connection": "close", **(headers or {})}
+    if payload is not None:
+        fields["Content-Length"] = str(len(payload))
+    head = [f"{method} {path} HTTP/1.1", *(f"{key}: {value}" for key, value in fields.items())]
+    request = "\r\n".join(head).encode("ascii") + b"\r\n\r\n" + (payload or b"")
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+        client.sendall(request)
+        with client.makefile("rb") as stream:
+            response, boundary, data = stream.read().partition(b"\r\n\r\n")
+    assert boundary, response
+    status_line, header_block = response.split(b"\r\n", 1)
+    received = BytesHeaderParser(http.client.HTTPMessage).parsebytes(header_block)
+    return int(status_line.split()[1]), received, data
+
+
+def wait_queue(
+    test: unittest.TestCase, port: int, running: int, waiting: int, *, timeout: float = 3
+) -> None:
+    expected = {
+        f'vllm:num_requests_running{{engine="0"}} {running}',
+        f'vllm:num_requests_waiting{{engine="0"}} {waiting}',
+    }
+    deadline = time.monotonic() + timeout
+    while True:
+        status, _, data = wire(port, "GET", "/metrics")
+        test.assertEqual(status, HTTPStatus.OK, data)
+        if expected.issubset(data.decode().splitlines()):
+            return
+        test.assertLess(time.monotonic(), deadline, (expected, data))
+        time.sleep(0.01)
+
+
 def sse_frames(response):
     return iter(lambda: event(response), "[DONE]")
 
@@ -87,6 +129,12 @@ def send(port, route, payload):
             assert response.read() == b""
             return response.status, events
         return response.status, json.load(response)
+
+
+def check_native_error(test: unittest.TestCase, port: int, payload: object, message: str) -> None:
+    status, result = send(port, "/generate", payload)
+    test.assertEqual(status, HTTPStatus.BAD_REQUEST, result)
+    test.assertIn(message, result["error"]["message"])
 
 
 def receipts(log):
@@ -135,6 +183,18 @@ def server(binary, checkpoint, log, *flags, sampling=True, with_process=False):
                     process.wait(timeout=5)
 
 
+class CpuTextContract(unittest.TestCase):
+    binary: Path
+    checkpoint: Path
+    output: Path
+    log_name: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.log = cls.output / cls.log_name
+        cls.port = cls.enterClassContext(server(cls.binary, cls.checkpoint, cls.log))
+
+
 class Routes(unittest.TestCase):
     def test_default_mtp_and_target_only_launch(self):
         data = self.control(self.port, "/server_info")
@@ -154,18 +214,12 @@ class Routes(unittest.TestCase):
             )
             self.completion(response, receipt, 1, "length")
 
-    def test_scheduler_budget_default_and_override(self):
-        for flag, budget in (((), 32768), (("--max-num-batched-tokens", "8192"), 8192)):
-            with self.subTest(budget=budget):
-                log = self.output / f"scheduler-budget-{budget}.log"
-                with server(self.binary, self.checkpoint, log, *flag) as port:
-                    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
-                        conn.request("GET", "/health")
-                        with conn.getresponse() as response:
-                            self.assertEqual(response.status, 200)
-                            self.assertEqual(json.load(response), {
-                                "max_active": 8, "max_num_batched_tokens": budget,
-                            })
+    def test_scheduler_budget_override_keeps_default_width(self) -> None:
+        log = self.output / "scheduler-budget.log"
+        with server(self.binary, self.checkpoint, log, "--max-num-batched-tokens", "8192") as port:
+            self.assertEqual(
+                self.control(port, "/health"), {"max_active": 8, "max_num_batched_tokens": 8192}
+            )
 
     @classmethod
     def setUpClass(cls):
@@ -207,20 +261,18 @@ class Routes(unittest.TestCase):
             payload = partial(greedy_payload, route, budget=1)
 
             with self.subTest(route=route):
-                for fields in ({}, {"logit_bias": None}, {"logit_bias": {}},
-                               {"logit_bias": {"32": 4, "032": -0.0}}):
+                last_token = self.vocab - 1
+                mixed = {"95": -2.25, "32": 1, " +0032 ": 0.125, str(last_token): 2**70}
+                for fields, expected in (
+                    ({}, []),
+                    ({"logit_bias": None}, []),
+                    ({"logit_bias": {}}, []),
+                    ({"logit_bias": {"32": 4, "032": -0.0}}, []),
+                    ({"logit_bias": mixed}, [[32, 0.125], [95, -2.25], [last_token, 2**70]]),
+                    ({"logit_bias": {" +0032 ": 0.125, "32": 1}}, [[32, 1]]),
+                ):
                     _, seen = self.exchange(route, payload(fields))
-                    self.assertEqual(seen["logit_bias"], [])
-                _, seen = self.exchange(route, payload({"logit_bias": {
-                    "95": -2.25, "32": 1, " +0032 ": 0.125, str(self.vocab - 1): 2**70,
-                }}))
-                self.assertEqual(seen["logit_bias"], [
-                    [32, 0.125], [95, -2.25], [self.vocab - 1, 2**70],
-                ])
-                _, seen = self.exchange(route, payload({"logit_bias": {
-                    " +0032 ": 0.125, "32": 1,
-                }}))
-                self.assertEqual(seen["logit_bias"], [[32, 1]])
+                    self.assertEqual(seen["logit_bias"], expected)
                 for invalid in ([], 1, {"": 1}, {"32x": 1}, {"+-0": 1}, {"-1": 1},
                                 {str(self.vocab): 1}, {"32": True}, {"32": "1"},
                                 {"32": None}, {"32": 1e31}, {"32": -1e31}):
@@ -258,9 +310,7 @@ class Routes(unittest.TestCase):
                 with self.subTest(params=params, fields=fields, stream=stream):
                     payload = {"input_ids": [32], "sampling_params": params,
                                "stream": stream, **fields}
-                    status, result = send(self.port, "/generate", payload)
-                    self.assertEqual(status, 400, result)
-                    self.assertIn(message, result["error"]["message"])
+                    check_native_error(self, self.port, payload, message)
         self.assertEqual(len(receipts(self.log)), first)
 
     def test_native_schema_null_and_empty_use_plain_sampling(self):
@@ -396,6 +446,8 @@ class Routes(unittest.TestCase):
                 payload = body(route, model=card["id"], max_tokens=1)
                 packet, seen = self.exchange(route, payload, port=port, log=log)
                 self.completion(packet, seen, 1, "length")
+                if route == CHAT:
+                    self.assertEqual(packet["model"], card["id"])
         for method, payload in (("POST", None), ("GET", b"{}")):
             error = self.control(port, MODELS, method=method, payload=payload, status=404)
             self.assertIn("error", error)
@@ -463,32 +515,29 @@ class Routes(unittest.TestCase):
                         self.check_model_info(port, checkpoint, reasoning=reasoning, tools=tools)
                     self.assertEqual(receipts(log), [])
 
-    def test_model_info_http_routing(self):
+    def test_model_info_http_routing(self) -> None:
         for path in MODEL_INFO:
             with self.subTest(path=path):
                 self.assert_redirect("GET", path + "/?x=1", path + "?x=1")
                 self.assertEqual(self.control(self.port, path + "?x=1"),
                                  self.control(self.port, path))
                 self.assertIn("error", self.control(self.port, path + "_extra", status=404))
-            self.assertIn("error", self.control(self.port, path, payload=b"{}", status=404))
+                self.assertIn("error", self.control(self.port, path, payload=b"{}", status=404))
             for method in ("POST", "PUT", "HEAD", "OPTIONS", "GE(T"):
                 with self.subTest(path=path, method=method):
-                    with socket.create_connection(("127.0.0.1", self.port), timeout=5) as client:
-                        client.sendall(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                                       .encode("ascii"))
-                        with client.makefile("rb") as response:
-                            status, _, data = response.read().partition(b"\r\n\r\n")
+                    status, headers, data = raw_control(self.port, method, path)
                     if method == "GE(T":
-                        self.assertTrue(status.startswith(b"HTTP/1.1 400 "))
+                        self.assertEqual(status, HTTPStatus.BAD_REQUEST, data)
                         self.assertIn("error", json.loads(data))
+                        continue
+                    self.assertEqual(
+                        (status, headers["Allow"], headers["Content-Type"]),
+                        (405, "GET", "application/json"),
+                    )
+                    if method == "HEAD":
+                        self.assertEqual(data, b"")
                     else:
-                        self.assertTrue(status.startswith(b"HTTP/1.1 405 "))
-                        self.assertIn(b"\r\nAllow: GET\r\n", status)
-                        self.assertIn(b"\r\nContent-Type: application/json\r\n", status)
-                        if method == "HEAD":
-                            self.assertEqual(data, b"")
-                        else:
-                            self.assertEqual(json.loads(data), {"detail": "Method Not Allowed"})
+                        self.assertEqual(json.loads(data), {"detail": "Method Not Allowed"})
 
     def assert_redirect(self, method, target, location):
         status, headers, body = wire(self.port, method, target)
@@ -764,27 +813,18 @@ class Routes(unittest.TestCase):
                     _, seen = self.exchange(route, body(route, max_tokens=1, **options))
                     self.assertIs(seen["sampled"], expected)
 
-    def test_seed_transport_positive(self):
+    def test_seed_transport(self) -> None:
+        seeds = ({}, {"seed": None}, {"seed": 0}, {"seed": -(2**63)}, {"seed": 2**63 - 1})
         for route in (TEXT, CHAT):
-            for options, expected in (({}, None), ({"seed": 0}, 0),
-                                      ({"seed": -(2**63)}, -(2**63)),
-                                      ({"seed": 2**63 - 1}, 2**63 - 1)):
-                with self.subTest(route=route, seed=options):
+            for options in seeds:
+                with self.subTest(route=route, **options):
                     _, seen = self.exchange(route, body(route, max_tokens=1, temperature=0.75,
                                                         top_k=7, **options))
                     self.assertIs(seen["sampled"], True)
-                    self.assertEqual(seen["seed"], expected)
+                    self.assertEqual(seen["seed"], options.get("seed"))
             for out_of_range in (-(2**63) - 1, 2**63):
                 with self.subTest(route=route, out_of_range=out_of_range):
                     self.exchange(route, body(route, seed=out_of_range), status=400)
-
-    def test_wire_null_seed_is_unspecified(self):
-        for route in (TEXT, CHAT):
-            with self.subTest(route=route):
-                _, seen = self.exchange(route, body(route, max_tokens=1, temperature=0.75,
-                                                    top_k=7, seed=None))
-                self.assertIs(seen["sampled"], True)
-                self.assertIsNone(seen["seed"])
 
     def test_explicit_budgets_positive(self):
         for route, field in ((TEXT, "max_tokens"), (CHAT, "max_tokens"),
@@ -803,28 +843,22 @@ class Routes(unittest.TestCase):
                 self.assertEqual(seen["budget"], expected)
                 self.completion(packet, seen, expected, "length")
 
-    def test_eos_and_explicit_stop_at_budget_positive(self):
+    def test_eos_and_explicit_stop_at_budget(self) -> None:
         for route in (TEXT, CHAT):
-            for count, options, stops in ((2, {}, self.eos),
-                                          (1, {"stop_token_ids": [SCRIPT[0]]},
-                                           [SCRIPT[0], *self.eos]),
-                                          (4, {"ignore_eos": True}, [])):
+            for count, options, stops in (
+                (2, {}, self.eos),
+                (1, {"stop_token_ids": [SCRIPT[0]]}, [SCRIPT[0], *self.eos]),
+                (4, {"ignore_eos": True, "stop_token_ids": [SCRIPT[0]]}, []),
+                (4, {"ignore_eos": True}, []),
+            ):
                 with self.subTest(route=route, options=options):
                     packet, seen = self.exchange(route, body(route, max_tokens=count, **options))
                     self.assertEqual(seen["stops"], stops)
                     self.completion(packet, seen, count, "stop" if stops else "length")
-                    if options.get("stop_token_ids"):
+                    if options.get("stop_token_ids") and stops:
                         choice, = packet["choices"]
                         text = choice["text"] if route == TEXT else choice["message"]["content"]
                         self.assertEqual(text, "")
-
-    def test_ignore_eos_also_bypasses_explicit_stops(self):
-        for route in (TEXT, CHAT):
-            with self.subTest(route=route):
-                packet, seen = self.exchange(route, body(route, max_tokens=4, ignore_eos=True,
-                                                        stop_token_ids=[SCRIPT[0]]))
-                self.assertEqual(seen["stops"], [])
-                self.completion(packet, seen, 4, "length")
 
     def test_sse_stop_and_usage_positive(self):
         for route in (TEXT, CHAT):
@@ -848,6 +882,71 @@ class Routes(unittest.TestCase):
         self.assertEqual(seen["budget"], 1)
         self.assertEqual(packets[-1]["usage"]["completion_tokens"], 1)
         self.exchange(TEXT, payload | {"seed": 1}, status=400)
+
+    def test_default_completion_burst_reserves_idle_workers(self) -> None:
+        self.check_completion_burst((), active=8, row_budget=32768, assert_overload=True)
+
+    def test_explicit_sixteen_completion_workers(self) -> None:
+        self.check_completion_burst(
+            ("--max-active", "16", "--max-num-batched-tokens", "8192"),
+            active=16,
+            row_budget=8192,
+            assert_overload=False,
+        )
+
+    def check_completion_burst(
+        self, flags: tuple[str, ...], *, active: int, row_budget: int, assert_overload: bool
+    ) -> None:
+        width = 16
+        barrier = Barrier(width)
+        payload = body(TEXT, prompt=[32], max_tokens=1, temperature=0, seed=-41, ignore_eos=True)
+        log = self.output / f"burst-{active}.log"
+        with TemporaryDirectory(dir=self.output) as directory:
+            gate = Path(directory) / "step"
+            with (
+                patch.dict(os.environ, SGLANG_TEST_BATCH_STEP_GATE=str(gate)),
+                server(self.binary, self.checkpoint, log, *flags) as port,
+            ):
+                self.assertEqual(
+                    self.control(port, "/health"),
+                    {"max_active": active, "max_num_batched_tokens": row_budget},
+                )
+
+                def launch() -> tuple[int, dict[str, object]]:
+                    barrier.wait(timeout=5)
+                    return send(port, TEXT, payload)
+
+                expected = {
+                    f'vllm:num_requests_running{{engine="0"}} {active}',
+                    f'vllm:num_requests_waiting{{engine="0"}} {width - active}',
+                }
+                with ThreadPoolExecutor(max_workers=width) as clients:
+                    requests = [clients.submit(launch) for _ in range(width)]
+                    try:
+                        deadline = time.monotonic() + 3
+                        while True:
+                            metrics = self.control(port, "/metrics", content_type="text/plain")
+                            if expected <= set(metrics.decode().splitlines()):
+                                break
+                            finished = [client.result() for client in requests if client.done()]
+                            self.assertEqual(
+                                finished, [], "A burst client completed before release"
+                            )
+                            self.assertLess(time.monotonic(), deadline, metrics)
+                            time.sleep(0.01)
+                        if assert_overload:
+                            status, error = send(port, TEXT, payload)
+                            self.assertEqual(status, 503)
+                            self.assertEqual(
+                                error["error"]["message"], "Native completion queue is full"
+                            )
+                    finally:
+                        gate.with_suffix(".0").touch()
+                    for client in requests:
+                        status, result = client.result()
+                        self.assertEqual(status, 200, result)
+                        self.assertEqual(result["usage"]["completion_tokens"], 1)
+                self.assertEqual(len(receipts(log)), width)
 
     def test_mixed_batch_preserves_request_options_positive(self):
         log = self.output / "mixed.log"

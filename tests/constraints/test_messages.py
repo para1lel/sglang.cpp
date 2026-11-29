@@ -2,26 +2,26 @@
 
 import argparse
 import base64
-from contextlib import closing
 import http.client
 import json
 import os
-from pathlib import Path
 import re
 import socket
 import struct
 import sys
+import zlib
+from contextlib import closing
+from http import HTTPStatus
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
-import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "text"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prefix"))
 
-from live_controls import STORES, Controls
+from live_controls import GDN_ENTRIES, Controls
 from run_chat_layer1 import server
 from test_native_chat import CHAT, CHECKPOINT, MODEL, json_response, request
-
 
 ROUTE = "/v1/messages"
 COUNT = ROUTE + "/count_tokens"
@@ -129,12 +129,6 @@ def normalize(payload):
 
 def paired(port, messages, chat):
     reference = json_response(port, CHAT, chat)
-    connection, reply = request(port, CHAT, chat | {
-        "stream": True, "stream_options": {"include_usage": True},
-    })
-    with closing(connection), reply:
-        assert reply.status == 200, (reply.status, reply.read())
-        chat_stream = reply.read().decode()
     message = json_response(port, ROUTE, messages)
     events = stream(port, messages)
     folded = replay(events)
@@ -158,7 +152,7 @@ def paired(port, messages, chat):
          "input": json.loads(call["function"]["arguments"])}
         for call in first.get("tool_calls", [])
     ]
-    return {"response": message, "events": events, "chat": reference, "chat_stream": chat_stream}
+    return {"response": message, "events": events, "chat": reference}
 
 
 def invalid_cases():
@@ -283,6 +277,12 @@ def exercise(port, mode):
         }}], "tool_choice": {"type": "function", "function": {"name": "lookup"}}}
         result["tool"] = paired(port, forced, chat)
         assert result["tool"]["response"]["stop_reason"] == "tool_use"
+        connection, reply = request(
+            port, CHAT, chat | {"stream": True, "stream_options": {"include_usage": True}}
+        )
+        with closing(connection), reply:
+            assert reply.status == HTTPStatus.OK, (reply.status, reply.read())
+            result["tool"]["chat_stream"] = reply.read().decode()
         result["image"] = paired(port, *visual_case())
         result["schema"] = paired(port, *schema_case())
         text = result["schema"]["response"]["content"][0]["text"]
@@ -296,10 +296,10 @@ def cache(port, out):
     payload = body(max_tokens=2, cache_salt=uuid4().hex, messages=[{
         "role": "user", "content": "blue green orange pink " * 45 + "Say one color.",
     }])
+    before = controls.idle("messages-before-cold")[GDN_ENTRIES]
     cold = json_response(port, ROUTE, payload)["usage"]
-    baseline = controls.wait_for("messages-cold-idle", 0, 0, stores=0)[STORES]
-    json_response(port, ROUTE, payload | {"max_tokens": 1})
-    controls.wait_for("messages-prime-stored", 0, 0, stores=baseline + 1)
+    resident = controls.idle("messages-cold-resident")[GDN_ENTRIES]
+    assert resident > before, (before, resident)
     hot = stream(port, payload)[0]["message"]["usage"]
     different = json_response(port, ROUTE, payload | {"cache_salt": uuid4().hex})["usage"]
     assert hot["cache_read_input_tokens"] > 0 and hot["output_tokens"] == 0

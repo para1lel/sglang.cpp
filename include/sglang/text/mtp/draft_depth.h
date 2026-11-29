@@ -28,10 +28,12 @@ struct DraftDepthScratch {
 };
 
 std::optional<cudaError_t> prepare_draft_depth(DraftDepthScratch& scratch,
-                                             const std::uint8_t* weights, bool tensor_parallel,
-                                             cudaStream_t stream);
+                                               const std::uint8_t* weights, bool tensor_parallel,
+                                               cudaStream_t stream,
+                                               int vocabulary_rows = vocab_size);
 cudaError_t project_draft_depth(const DraftDepthScratch& scratch, const float* maxima,
-                                DraftDepthRows rows, int count, cudaStream_t stream);
+                                DraftDepthRows rows, int count, cudaStream_t stream,
+                                int vocabulary_rows = vocab_size);
 cudaError_t score_draft_depth16(const DraftDepthScratch& scratch, const float* maxima,
                                  DraftDepthRows rows, TextLogitCandidate* const* winners,
                                  cudaStream_t stream);

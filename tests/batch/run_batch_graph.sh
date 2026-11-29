@@ -32,6 +32,12 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-$gpu}" CUDA_DEVICE_ORDER=PC
 nvidia-smi -i "$gpu" --query-gpu=uuid,name,driver_version,memory.free --format=csv \
     >"$out/device-before.csv"
 
+finish_device() {
+    test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)"
+    nvidia-smi -i "$gpu" --query-gpu=uuid,name,driver_version,memory.free --format=csv \
+        >"$out/device-after.csv"
+}
+
 if [[ "$mode" == all ]]; then
     "$build/bin/batch-graph-lanes" "$checkpoint" verify-wide >"$out/wide-verify.log" 2>&1
     "$build/bin/batch-graph-lanes" "$checkpoint" graph wide >"$out/wide-eager.log" 2>&1
@@ -41,16 +47,14 @@ if [[ "$mode" == all || "$mode" == admission ]]; then
         --checkpoint "$checkpoint" --evidence "$out/admission"
 fi
 if [[ "$mode" == admission ]]; then
-    test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)"
-    nvidia-smi -i "$gpu" --query-gpu=uuid,name,driver_version,memory.free --format=csv \
-        >"$out/device-after.csv"
+    finish_device
     exit
 fi
 
 compile_observer() {
     local source=$1
     shift
-    "$cxx" -std=c++17 -O2 -fPIC -shared -Iinclude -I"$toolkit/include" \
+    "$cxx" -std=c++23 -O2 -fPIC -shared -Iinclude -I"$toolkit/include" \
         "$tests/graph_$source.cpp" "$@" -o "$out/$source.so"
 }
 
@@ -87,29 +91,17 @@ run_k1() {
         --checkpoint "$checkpoint" --evidence "$out/k1-http" --activity "$out/activity.so"
 }
 
-finish_device() {
-    test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)"
-    nvidia-smi -i "$gpu" --query-gpu=uuid,name,driver_version,memory.free --format=csv \
-        >"$out/device-after.csv"
-}
-
-if [[ "$mode" == singleton ]]; then
+if [[ "$mode" != all ]]; then
     compile_observer failure -ldl
-    run_singleton
+    case "$mode" in
+        singleton) run_singleton ;;
+        k1) run_k1 ;;
+    esac
     finish_device
-    python3 -IB "$tests/check_graph_evidence.py" "$out" --singleton-only
+    python3 -IB "$tests/check_graph_evidence.py" "$out" "--$mode-only"
     exit
 fi
 
-if [[ "$mode" == k1 ]]; then
-    compile_observer failure -ldl
-    run_k1
-    finish_device
-    python3 -IB "$tests/check_graph_evidence.py" "$out" --k1-only
-    exit
-fi
-
-compile_observer oom -ldl
 compile_observer failure -ldl
 LD_PRELOAD="$out/activity.so" BATCH_GRAPH_ACTIVITY="$out/operators.cupti.tsv" \
     "$build/bin/mxfp8-gqa-check" >"$out/operators.log" 2>&1 ||
@@ -118,14 +110,15 @@ LD_PRELOAD="$out/activity.so" BATCH_GRAPH_ACTIVITY="$out/operators.cupti.tsv" \
 for route in eager graph; do
     run_lanes "default-$route" "$route"
 done
+run_lanes fault-eager eager '' '' fault
 for fault in begin instantiate launch scratch-oom instantiate-oom hard; do
     route=graph
     observer=failure
     case "$fault" in
         hard) route=hard ;;
-        *-oom) observer=oom ;;
+        scratch-oom) observer='' ;;
     esac
-    run_lanes "fault-$fault" "$route" "$fault" "$observer"
+    run_lanes "fault-$fault" "$route" "$fault" "$observer" fault
 done
 
 for route in eager graph; do

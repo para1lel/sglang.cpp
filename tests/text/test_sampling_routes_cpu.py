@@ -781,9 +781,8 @@ class Routes(unittest.TestCase):
 
     def test_seed_transport_positive(self):
         for route in (TEXT, CHAT):
-            for options, expected in (({}, None), ({"seed": 0}, 0),
-                                      ({"seed": -(2**63)}, -(2**63)),
-                                      ({"seed": 2**63 - 1}, 2**63 - 1)):
+            for expected in (None, 0, -(2**63), 2**63 - 1):
+                options = {} if expected is None else {"seed": expected}
                 with self.subTest(route=route, seed=options):
                     _, seen = self.exchange(route, body(route, max_tokens=1, temperature=0.75,
                                                         top_k=7, **options))

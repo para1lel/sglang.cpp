@@ -114,14 +114,13 @@ class GenerationHealth(unittest.TestCase):
     def test_idle_terminal_without_token_is_unhealthy(self):
         self.mark("finish-empty")
         self.mark("release")
-        self.check_probe(self.connection(), 503)
-        self.wait_receipt(HEALTH_ADMIT)
-        self.assertNotIn(HEALTH_TOKEN, self.log.read_text())
-        self.check_controls()
-        self.check_reuse()
+        self.check_failed_idle_probe()
 
     def test_admission_failure_is_unhealthy_and_recoverable(self):
         self.mark("reject")
+        self.check_failed_idle_probe()
+
+    def check_failed_idle_probe(self) -> None:
         self.check_probe(self.connection(), 503)
         self.wait_receipt(HEALTH_ADMIT)
         self.assertNotIn(HEALTH_TOKEN, self.log.read_text())
@@ -202,11 +201,15 @@ class GenerationHealth(unittest.TestCase):
         self.check_idle_reset()
         self.check_reuse()
 
-    def test_failed_worker_rejects_new_and_waiting_probes(self):
+    def active_and_waiting_probes(self) -> tuple[socket.socket, socket.socket]:
         active = self.connection()
         self.wait_receipt(HEALTH_ADMIT)
         waiting = self.connection()
         self.expect_pending(waiting)
+        return active, waiting
+
+    def test_failed_worker_rejects_new_and_waiting_probes(self) -> None:
+        active, waiting = self.active_and_waiting_probes()
         self.mark("fail")
         self.mark("release")
         self.check_probe(active, 503)
@@ -240,10 +243,7 @@ class GenerationHealth(unittest.TestCase):
         self.assertEqual(self.log.read_text().count(HEALTH_TOKEN), 1)
 
     def test_concurrent_probe_disconnect_and_queue_reuse(self):
-        active = self.connection()
-        self.wait_receipt(HEALTH_ADMIT)
-        waiting = self.connection()
-        self.expect_pending(waiting)
+        active, waiting = self.active_and_waiting_probes()
         self.check_probe(self.connection(), 503)
         abort(waiting)
         replacement = self.connection()
@@ -259,10 +259,7 @@ class GenerationHealth(unittest.TestCase):
         self.check_reuse()
 
     def test_shutdown_releases_active_and_queued_probes(self):
-        active = self.connection()
-        self.wait_receipt(HEALTH_ADMIT)
-        waiting = self.connection()
-        self.expect_pending(waiting)
+        active, waiting = self.active_and_waiting_probes()
         self.check_probe(self.connection(), 503)
         self.process.terminate()
         self.check_probe(active, 503)

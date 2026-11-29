@@ -6,7 +6,8 @@ import select
 import sys
 import time
 import unittest
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -346,6 +347,22 @@ class NativeGenerate(unittest.TestCase):
         self.assertEqual(reply.headers.get_content_type(), "text/event-stream")
         self.assertTrue(reply.chunked)
 
+    @contextmanager
+    def generate_stream(
+        self, port: int, payload: dict[str, object]
+    ) -> Generator[http.client.HTTPResponse, None, None]:
+        with generate_client(port, payload) as client, http.client.HTTPResponse(client) as reply:
+            self.check_batch_headers(reply)
+            yield reply
+
+    @contextmanager
+    def named_stream(
+        self, port: int, rid: str, *, budget: int = 2
+    ) -> Generator[http.client.HTTPResponse, None, None]:
+        with self.generate_stream(port, named(rid, budget=budget)) as reply:
+            self.check_named_finish(batch_frame(reply), rid, [32], None)
+            yield reply
+
     def check_batch_frame(self, packet, index, text, ids, finish, *, prompt_tokens):
         self.assertEqual(packet.pop("index"), index)
         cached = packet["meta_info"]["cached_tokens"]
@@ -365,9 +382,7 @@ class NativeGenerate(unittest.TestCase):
         }
         with server(self.binary, self.checkpoint, log, "--max-active", "2") as port:
             plain = self.generate(payload, port=port)
-            with generate_client(port, payload | {"stream": True}) as client, \
-                 http.client.HTTPResponse(client) as reply:
-                self.check_batch_headers(reply)
+            with self.generate_stream(port, payload | {"stream": True}) as reply:
                 frames = list(iter(lambda: batch_frame(reply), None))
 
         self.assertEqual(frames.pop(), "[DONE]")
@@ -447,8 +462,7 @@ class NativeGenerate(unittest.TestCase):
         self.assertEqual(error, ADMISSION_ERROR)
         self.assertEqual(receipts(log), [])
         late = ADMISSION_BATCH | {"stream": True}
-        with generate_client(port, late) as client, http.client.HTTPResponse(client) as reply:
-            self.check_batch_headers(reply)
+        with self.generate_stream(port, late) as reply:
             frames = list(iter(lambda: batch_frame(reply), None))
         self.assertEqual(
             frames.pop(),
@@ -673,23 +687,22 @@ class NativeGenerate(unittest.TestCase):
     def test_named_abort_bypasses_full_queue_and_keeps_partial_sse(self):
         port, gate, log = self.start_abort_server()
         gate.with_suffix(".0").touch()
-        with generate_client(port, named("Active")) as active, \
-             http.client.HTTPResponse(active) as stream:
-            self.check_batch_headers(stream)
-            self.check_named_finish(batch_frame(stream), "Active", [32], None)
-            with generate_client(port, named("waiting", budget=77)) as queued, \
-                 http.client.HTTPResponse(queued) as waiting:
-                self.wait_queue(port, 1, 1)
-                status, error = send(port, GENERATE, named("overflow", budget=0, stream=False))
-                self.assertEqual(status, 503, error)
-                for rid in ("unknown", "active", ""):
-                    self.abort_request(port, {"rid": rid})
-                self.wait_queue(port, 1, 1)
-                self.abort_request(port, {"rid": "waiting"})
-                self.abort_request(port, {"rid": "Active"})
-                self.abort_request(port, {"rid": "Active"})
-                self.check_aborted_stream(stream, "Active", [32])
-                self.check_aborted_stream(waiting, "waiting", [], waiting=True)
+        with (
+            self.named_stream(port, "Active") as stream,
+            generate_client(port, named("waiting", budget=77)) as queued,
+            http.client.HTTPResponse(queued) as waiting,
+        ):
+            self.wait_queue(port, 1, 1)
+            status, error = send(port, GENERATE, named("overflow", budget=0, stream=False))
+            self.assertEqual(status, 503, error)
+            for rid in ("unknown", "active", ""):
+                self.abort_request(port, {"rid": rid})
+            self.wait_queue(port, 1, 1)
+            self.abort_request(port, {"rid": "waiting"})
+            self.abort_request(port, {"rid": "Active"})
+            self.abort_request(port, {"rid": "Active"})
+            self.check_aborted_stream(stream, "Active", [32])
+            self.check_aborted_stream(waiting, "waiting", [], waiting=True)
         self.wait_queue(port, 0, 0)
         self.abort_request(port, {"rid": "Active"})
         self.check_reused_ids(port, ["Active", "waiting"])
@@ -701,35 +714,31 @@ class NativeGenerate(unittest.TestCase):
         gate.with_suffix(".0").touch()
         ids = ["live", "queued-item"]
         payload = named(ids) | {"input_ids": [[32], [33]]}
-        with generate_client(port, named("active")) as active, \
-             http.client.HTTPResponse(active) as stream:
-            self.check_batch_headers(stream)
-            self.check_named_finish(batch_frame(stream), "active", [32], None)
-            with generate_client(port, payload) as queued, \
-                 http.client.HTTPResponse(queued) as batch:
-                self.wait_queue(port, 1, 1)
-                self.abort_request(port, {"rid": ids[1]})
-                self.wait_queue(port, 1, 1)
-                self.abort_request(port, {"rid": "active"})
-                self.check_aborted_stream(stream, "active", [32])
-                self.check_batch_headers(batch)
-                first = [batch_frame(batch), batch_frame(batch)]
-                for index, packet in enumerate(sorted(first, key=lambda item: item["index"])):
-                    tokens, reason = ([32], None) if index == 0 else ([], ABORTED_WAITING)
-                    self.check_named_finish(packet, ids[index], tokens, reason, index=index)
-                gate.with_suffix(".1").touch()
-                finish = {"type": "length", "length": 2}
-                self.check_named_finish(batch_frame(batch), ids[0], [32, 33], finish, index=0)
-                self.check_batch_end(batch)
+        with (
+            self.named_stream(port, "active") as stream,
+            generate_client(port, payload) as queued,
+            http.client.HTTPResponse(queued) as batch,
+        ):
+            self.wait_queue(port, 1, 1)
+            self.abort_request(port, {"rid": ids[1]})
+            self.wait_queue(port, 1, 1)
+            self.abort_request(port, {"rid": "active"})
+            self.check_aborted_stream(stream, "active", [32])
+            self.check_batch_headers(batch)
+            first = [batch_frame(batch), batch_frame(batch)]
+            for index, packet in enumerate(sorted(first, key=lambda item: item["index"])):
+                tokens, reason = ([32], None) if index == 0 else ([], ABORTED_WAITING)
+                self.check_named_finish(packet, ids[index], tokens, reason, index=index)
+            gate.with_suffix(".1").touch()
+            finish = {"type": "length", "length": 2}
+            self.check_named_finish(batch_frame(batch), ids[0], [32, 33], finish, index=0)
+            self.check_batch_end(batch)
         self.assertEqual([row["budget"] for row in receipts(log)], [2, 2])
 
     def test_aborted_http_queue_entry_releases_capacity_while_active_request_runs(self):
         port, gate, _ = self.start_abort_server()
         gate.with_suffix(".0").touch()
-        with generate_client(port, named("active")) as active, \
-             http.client.HTTPResponse(active) as stream:
-            self.check_batch_headers(stream)
-            self.check_named_finish(batch_frame(stream), "active", [32], None)
+        with self.named_stream(port, "active") as stream:
             with generate_client(port, named("queued", budget=77)) as queued, \
                  http.client.HTTPResponse(queued) as waiting:
                 self.wait_queue(port, 1, 1)
@@ -743,10 +752,7 @@ class NativeGenerate(unittest.TestCase):
         port, gate, log = self.start_abort_server(active=2)
         gate.with_suffix(".0").touch()
         held = "gen-1"
-        with generate_client(port, named(held)) as client, \
-             http.client.HTTPResponse(client) as reply:
-            self.check_batch_headers(reply)
-            self.check_named_finish(batch_frame(reply), held, [32], None)
+        with self.named_stream(port, held) as reply:
             for colliding in (held, ["new", held], [held, "new"]):
                 prompts = [[32], [33]] if isinstance(colliding, list) else [32]
                 status, result = send(port, GENERATE, named(colliding) | {"input_ids": prompts})
@@ -766,9 +772,7 @@ class NativeGenerate(unittest.TestCase):
         port, gate, _ = self.start_abort_server(active=2)
         gate.with_suffix(".0").touch()
         request_body = named("batch") | {"input_ids": [[32], [33], [34]]}
-        with generate_client(port, request_body) as client, \
-             http.client.HTTPResponse(client) as stream:
-            self.check_batch_headers(stream)
+        with self.generate_stream(port, request_body) as stream:
             first = [batch_frame(stream), batch_frame(stream)]
             for index, packet in enumerate(sorted(first, key=lambda item: item["index"])):
                 self.check_named_finish(packet, f"batch_{index}", [32], None, index=index)
@@ -789,8 +793,7 @@ class NativeGenerate(unittest.TestCase):
         gate.with_suffix(".0").touch()
         ids = ["prefix", "prefix-running", "prefix-waiting"]
         payload = named(ids) | {"input_ids": [[32], [33], [34]]}
-        with generate_client(port, payload) as client, http.client.HTTPResponse(client) as reply:
-            self.check_batch_headers(reply)
+        with self.generate_stream(port, payload) as reply:
             first = [batch_frame(reply), batch_frame(reply)]
             self.assertCountEqual([packet["meta_info"]["id"] for packet in first], ids[:2])
             self.abort_request(port, {"rid": "pre"})
@@ -823,14 +826,10 @@ class NativeGenerate(unittest.TestCase):
                                 for rid in old_ids],
         }
         first_step.touch()
-        with generate_client(port, named("parked", budget=3)) as parked, \
-             http.client.HTTPResponse(parked) as parked_reply:
-            self.check_batch_headers(parked_reply)
-            self.check_named_finish(batch_frame(parked_reply), "parked", [32], None)
+        with self.named_stream(port, "parked", budget=3) as parked_reply:
             first_step.unlink()
             log_offset = len(log.read_bytes())
-            with generate_client(port, payload) as old, http.client.HTTPResponse(old) as stream:
-                self.check_batch_headers(stream)
+            with self.generate_stream(port, payload) as stream:
                 self.wait_queue(port, 2, 0)
                 self.abort_request(port, {"rid": "parked"})
                 self.check_named_finish(batch_frame(parked_reply), "parked", [32], ABORTED)
@@ -863,8 +862,7 @@ class NativeGenerate(unittest.TestCase):
         duplicate = named(["reusable", "duplicate-probe"], budget=0, stream=False) | {
             "input_ids": [[32], [32]],
         }
-        with generate_client(port, payload) as new, http.client.HTTPResponse(new) as reply:
-            self.check_batch_headers(reply)
+        with self.generate_stream(port, payload) as reply:
             self.check_named_finish(batch_frame(reply), "reusable", [32], None, index=0)
             self.wait_queue(port, 2, 0)
             self.abort_request(port, {"rid": "old-sibling"})

@@ -339,6 +339,7 @@ def main(args):
                 cancel_and_replace(
                     args, port, log, content, (*expected, prompt), fragment=True, cached=len(prompt)
                 )
+                ordinary(args, port, "cached-plain", "Say hello.", resident=True)
     print("Decoded media HTTP route contract passed.")
 
 

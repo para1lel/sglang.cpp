@@ -34,6 +34,8 @@ struct Memory {
     int references = 0;
     int allocations = 0;
     int frees = 0;
+    std::size_t budget = std::size_t{1024} * 1024;
+    std::size_t allocated_bytes = 0;
 
     static void retain(void* context);
     static void release(void* context);
@@ -50,9 +52,8 @@ void Memory::release(void* context) {
     --static_cast<Memory*>(context)->references;
 }
 
-int Memory::available([[maybe_unused]] void* context, uint64_t* bytes,
-                      [[maybe_unused]] SglangErrorV1* error) {
-    *bytes = uint64_t{1024} * 1024;
+int Memory::available(void* context, uint64_t* bytes, [[maybe_unused]] SglangErrorV1* error) {
+    *bytes = static_cast<Memory*>(context)->budget;
     return 0;
 }
 
@@ -61,7 +62,9 @@ int Memory::allocate(void* context, size_t bytes, void** pointer,
     *pointer = std::calloc(1, bytes);
     if (*pointer == nullptr)
         return SGLANG_CACHE_ERROR;
-    ++static_cast<Memory*>(context)->allocations;
+    auto& memory = *static_cast<Memory*>(context);
+    ++memory.allocations;
+    memory.allocated_bytes += bytes;
     return 0;
 }
 
@@ -190,6 +193,69 @@ SglangCachePoolV1* create_pool(const SglangSequenceCacheV1& api, void* provider,
     return pool;
 }
 
+struct CapacityCase {
+    std::size_t rank_count;
+    int expected_pages;
+    int max_pages = 0;
+    bool draft = true;
+};
+
+void verify_capacity(const SglangSequenceCacheV1& api, void* provider, const CapacityCase& test) {
+    const auto [rank_count, expected_pages, max_pages, draft] = test;
+    constexpr std::size_t page = std::size_t{2} * 128 * (256 + 8);
+    constexpr int checkpoint_slots = 2;
+    constexpr auto checkpoint_bytes = std::size_t{256} * checkpoint_slots;
+    const int slab_count = 1 + static_cast<int>(draft);
+    std::array<Memory, ranks> memory{};
+    PoolRanks devices{};
+    for (std::size_t rank = 0; rank < rank_count; ++rank) {
+        const int heads = static_cast<int>(rank) + 1;
+        const int fit = rank == 0 && rank_count > 1 ? expected_pages + 4 : expected_pages;
+        memory[rank].budget = (slab_count * page * heads * fit) + checkpoint_bytes;
+        if (max_pages > 0)
+            memory[rank].budget += slab_count * page * heads;
+        devices[rank] = {memory[rank].api(), {16, 16, 16, 16}, 0, static_cast<int>(rank), heads};
+    }
+    const SglangCachePoolOptionsV1 options{
+        .identity = {string("capacity"), string("layout"), 1},
+        .ranks = devices.data(),
+        .rank_count = rank_count,
+        .enabled = 1,
+        .draft = static_cast<int>(draft),
+        .lanes = 1,
+        .max_pages = max_pages,
+        .max_checkpoints = checkpoint_slots,
+        .max_tokens = rows,
+        .target_layers = 1,
+    };
+    auto* pool = create_pool(api, provider, options);
+    const auto* target_slab = api.pool_slab(pool, 0);
+    const auto* draft_slab = api.pool_slab(pool, 1);
+    require(target_slab != nullptr, "Missing target KV slab");
+    require((draft_slab != nullptr) == draft, "Incorrect draft KV slab availability");
+    SglangErrorV1 error{};
+    for (std::size_t rank = 0; rank < rank_count; ++rank) {
+        SglangCacheSlabViewV1 view{};
+        check(api.slab_view(target_slab, static_cast<int>(rank), 0, &view, &error), error);
+        require(view.page_count == expected_pages, "Wrong target KV slab page capacity");
+        if (draft) {
+            check(api.slab_view(draft_slab, static_cast<int>(rank), 0, &view, &error), error);
+            require(view.page_count == expected_pages, "Wrong draft KV slab page capacity");
+        }
+    }
+    SglangCachePoolStatsV1 stats{};
+    api.pool_stats(pool, &stats);
+    api.release_pool(pool);
+    require(stats.gqa_page_capacity == expected_pages, "Wrong logical GQA page capacity");
+    require(stats.gdn_slot_capacity == checkpoint_slots, "Incorrect GDN slot reservation");
+    for (std::size_t rank = 0; rank < rank_count; ++rank) {
+        const auto bytes = (slab_count * page * (rank + 1) * expected_pages) + checkpoint_bytes;
+        require(memory[rank].allocated_bytes == bytes, "Wrong per-rank resident allocation size");
+        require(memory[rank].references == 0 && memory[rank].allocations == memory[rank].frees,
+                "Capacity check leaked resident cache storage");
+    }
+}
+
 void verify(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const Keys& keys,
             Read& read) {
     SglangErrorV1 error{};
@@ -223,6 +289,13 @@ void verify_rebuild(const SglangSequenceCacheV1& api, void* provider, const Keys
 
 void exercise(const SglangPluginV1& plugin, SglangCapabilityV1 cap, void* provider) {
     const auto& api = *static_cast<const SglangSequenceCacheV1*>(cap.api);
+    verify_capacity(api, provider, {.rank_count = 1, .expected_pages = 4});
+    verify_capacity(api, provider, {.rank_count = 2, .expected_pages = 3});
+    verify_capacity(api, provider, {.rank_count = 1, .expected_pages = 1});
+    verify_capacity(api, provider, {.rank_count = 2, .expected_pages = 2, .max_pages = 2});
+    verify_capacity(api, provider, {.rank_count = 1, .expected_pages = 4, .draft = false});
+    verify_capacity(api, provider,
+                    {.rank_count = 2, .expected_pages = 2, .max_pages = 2, .draft = false});
     const auto ranked_keys = keys(api, provider);
     std::array<Memory, ranks> memory{};
     PoolRanks devices{};
@@ -274,7 +347,6 @@ void exercise(const SglangPluginV1& plugin, SglangCapabilityV1 cap, void* provid
         require(rank.frees == rank.allocations, "Provider leaked resident cache allocations");
     }
 }
-
 }
 
 int main(int argc, char* const* argv) try {

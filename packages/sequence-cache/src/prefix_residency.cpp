@@ -22,6 +22,7 @@ constexpr int families = 3;
 constexpr auto target_family = std::size_t{0};
 constexpr auto state_family = std::size_t{1};
 constexpr auto draft_family = std::size_t{2};
+constexpr int default_pages_per_rank = 16384;
 constexpr int default_checkpoints = 128;
 
 int pages_for(int rows) {
@@ -143,8 +144,8 @@ PoolLimits pool_limits(const std::vector<PoolRank>& devices, const SglangCachePo
     }
     if (opts.enabled == 0)
         checkpoints = 0;
-    const auto token_pages = opts.max_tokens / mxfp8_page_size;
-    int pages = opts.max_pages > 0 ? opts.max_pages : token_pages * opts.lanes;
+    const auto capacity = default_pages_per_rank * static_cast<int>(devices.size());
+    int pages = opts.max_pages > 0 ? opts.max_pages : capacity;
     for (std::size_t rank = 0; rank < devices.size(); ++rank) {
         const auto available = bytes[rank] - (checkpoint[rank] * checkpoints);
         pages = static_cast<int>(std::min<std::size_t>(pages, available / page_cost[rank]));

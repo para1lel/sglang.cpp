@@ -151,7 +151,7 @@ Run the [prefill checks](../../generation-scheduler/tests/prefill/README.md). Co
 
 ## Native streaming server
 
-Use `--max-active` for the 1–32 HTTP lane limit and `--max-num-batched-tokens` for the 1–32,768 aggregate step budget. `--gpu-memory-utilization` sets the arena’s startup HBM fraction and defaults to `0.88`. `--prefix-gqa-pages` and `--prefix-gdn-slots` default to automatic sizing. Verify caps at `/health` and resolved settings at `/server_info`. [HTTP application](../../api-protocols/docs/http-server.md) · [Server information](../../api-protocols/docs/native-model-info.md#server-information)
+Use `--max-active` for the 1–32 HTTP lane limit and `--max-num-batched-tokens` for the 1–32,768 aggregate step budget. `--gpu-memory-utilization` sets the arena’s startup HBM fraction and defaults to `0.88`. `--prefix-gqa-pages` and `--prefix-gdn-slots` default to [automatic sizing](../../sequence-cache/docs/prefix-cache.md#runtime-path). Verify lane and token caps at `/health`, configuration at `/server_info`, and pool capacity at `/metrics`. [HTTP application](../../api-protocols/docs/http-server.md) · [Server information](../../api-protocols/docs/native-model-info.md#server-information)
 
 The protocol application binds the Qwen profile and generation scheduler at startup. The scheduler worker owns the batch session and waits for the first cache snapshot before accepting work. On shutdown it closes the queue and wakes the worker before joining. [Application bindings](../../api-protocols/src/protocol.cpp#L368)<!-- prefix: "Server(Argum" --> · [Startup handshake](../../generation-scheduler/src/batch_service.cpp#L50)<!-- prefix: "void BatchSe" -->
 

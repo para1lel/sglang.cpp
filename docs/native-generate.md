@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-See [HTTP queue admission](http-server.md#http-admission-and-shutdown), [request preparation](../apps/server/text_request.cpp#L830)<!-- prefix: "std::vector\u003c" --> and the [native completion worker](../apps/server/native_generate.cpp#L357)<!-- prefix: "void complet" -->. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-generate.md#responsibilities-and-sources-of-truth)
+See [HTTP queue admission](http-server.md#http-admission-and-shutdown), [request preparation](../apps/server/text_request.cpp#L830)<!-- prefix: "std::vector\u003c" --> and the [native completion worker](../apps/server/native_generate.cpp#L330)<!-- prefix: "void complet" -->. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-generate.md#responsibilities-and-sources-of-truth)
 
 ## Runtime path
 
@@ -49,7 +49,7 @@ Text stops inspect generated pieces including specials, regardless of `skip_spec
 
 The final finish is `{"type":"stop","matched":"…"}`. Rendered text trims at its first occurrence by default, or through it with `no_stop_trim: true`. If hiding specials removed the match, keep rendered text through the matching token. `skip_special_tokens: false` exposes those pieces. `no_stop_trim: true` also retains a matched ID’s text if its piece is visible. Prompt IDs never enter matching. Token logprob text decodes independently. Partial UTF-8 waits for its last byte, and invalid or flushed incomplete pieces become U+FFFD. Hold partial stop prefixes until safe so cumulative text never retracts, then release them at an unmatched finish. [UTF-8 assembly](../src/utf8.cpp#L89)<!-- prefix: "std::string " --> · [UTF-8 flush](../src/utf8.cpp#L122)<!-- prefix: "std::string " --> · [Text release](../apps/server/detail/text_stop.cpp#L102)<!-- prefix: "std::string " -->
 
-Unscored, unconstrained scalar `n: 1` without text stops uses per-token callbacks. Indexed requests or scalar text stops, scores, and constraints use steps, which can emit multiple MTP IDs. See [output buffering and K0 exceptions](http-server.md#bounded-decode-output). [Dispatch](../apps/server/native_generate.cpp#L370)<!-- prefix: "} else if (!" -->
+Unscored, unconstrained scalar `n: 1` without text stops uses per-token callbacks. Indexed requests or scalar text stops, scores, and constraints use steps, which can emit multiple MTP IDs. See [output buffering and K0 exceptions](http-server.md#bounded-decode-output). [Dispatch](../apps/server/native_generate.cpp#L347)<!-- prefix: "if (!input.i" -->
 
 ### Token logprobs
 
@@ -81,7 +81,7 @@ Send one object under [shared JSON validation](text-serving.md#send-a-request). 
 | `sampling_params` | One object or one object per prompt for indexed requests. Omission or top-level null uses the defaults below. |
 | `cache_salt` | One string or one string per prompt for indexed requests. Each is at most 256 UTF-8 bytes. Omission or null uses the empty salt. See [prefix reuse](prefix-cache.md#runtime-path). |
 
-Supply one non-null prompt field. Each array uses one prompt form. Parameter arrays have one entry per original prompt. A prompt array or `n > 1` makes a request indexed. Before admission, the server requires at most 32 expanded items and at most 262,144 total output tokens after multiplication by `n`. [Batch form](../apps/server/text_request.cpp#L813)<!-- prefix: "input.batch " --> · [Parameter arrays](../apps/server/native_generate.cpp#L738)<!-- prefix: "const json::" --> · [Batch budget](../apps/server/text_request.cpp#L845)<!-- prefix: "int remainin" -->
+Supply one non-null prompt field. Each array uses one prompt form. Parameter arrays have one entry per original prompt. A prompt array or `n > 1` makes a request indexed. Before admission, the server requires at most 32 expanded items and at most 262,144 total output tokens after multiplication by `n`. [Batch form](../apps/server/text_request.cpp#L813)<!-- prefix: "input.batch " --> · [Parameter arrays](../apps/server/native_generate.cpp#L719)<!-- prefix: "const json::" --> · [Batch budget](../apps/server/text_request.cpp#L845)<!-- prefix: "int remainin" -->
 
 | Sampling field | Accepted values and default |
 | --- | --- |
@@ -106,7 +106,7 @@ Null selects sampling defaults except for `max_new_tokens`. Explicit stop IDs ar
 
 Compatibility fields accept `return_routed_experts: false` or null and `lora_path: null`. Unknown fields, including `model`, `messages` and top-level sampling fields, return HTTP 400.
 
-Use the [shared status and SSE rules](http-server.md#completion-streams). A pre-header failure substitutes JSON with `error.message` for the entire result. A tokenizer load failure returns 500. A post-header failure attempts one stream-wide error with no index, `error.message: "Native decoder failed"`, `error.type: "server_error"`, `error.code: 500`, and `error.retryable: false`. Already sent events remain visible. Generation failure, disconnect, or write failure drops unsubmitted items and cancels owned jobs through retirement. Acknowledged cache checkpoints can survive. The [reset exclusion](prefix-cache.md#native-http-controls) covers the complete HTTP claim. [Batch cancellation](../apps/server/batch_service.cpp#L435)<!-- prefix: "void BatchSe" --> · [HTTP error mapping](../apps/server/prefix_controls.cpp#L70)<!-- prefix: "void handle_" --> · [SSE error writer](../apps/server/native_generate.cpp#L219)<!-- prefix: "void write_s" -->
+Use the [shared status and SSE rules](http-server.md#completion-streams). A pre-header failure substitutes JSON with `error.message` for the entire result. A tokenizer load failure returns 500. A post-header failure attempts one stream-wide error with no index, `error.message: "Native decoder failed"`, `error.type: "server_error"`, `error.code: 500`, and `error.retryable: false`. Already sent events remain visible. Generation failure, disconnect, or write failure drops unsubmitted items and cancels owned jobs through retirement. Acknowledged cache checkpoints can survive. The [reset exclusion](prefix-cache.md#native-http-controls) covers the complete HTTP claim. [Batch cancellation](../apps/server/batch_service.cpp#L435)<!-- prefix: "void BatchSe" --> · [HTTP error mapping](../apps/server/prefix_controls.cpp#L70)<!-- prefix: "void handle_" --> · [SSE error writer](../apps/server/native_generate.cpp#L356)<!-- prefix: "completion_f" -->
 
 The route matches the decoded `/generate` path and ignores its query. `/generate/` follows the [shared redirect rules](http-server.md#request-targets-and-redirects). After HTTP parsing, methods other than `POST` and `PUT` return HTTP 405 with `Allow: POST, PUT` and `{"detail":"Method Not Allowed"}`. For `HEAD`, the server sends only the headers. [Native route matcher](../apps/server/http.cpp#L411)<!-- prefix: "GenerateRout" --> · [Method response](../apps/server/http.cpp#L585)<!-- prefix: "void write_m" -->
 

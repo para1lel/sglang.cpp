@@ -216,54 +216,34 @@ std::string GenerateResponse::frame(std::optional<std::size_t> index,
     return output;
 }
 
-void write_stream_error(EventStream& stream, const std::exception& error) {
-    std::cerr << "/generate failed: " << error.what() << '\n';
-    if (stream.write(R"({"error":{"message":"Native decoder failed",)"
-                     R"("type":"server_error","code":500,"retryable":false}})")) {
-        stream.end();
-    }
-}
-
 using RecordTurn = std::function<void(const DecoderResult&)>;
 
-void complete_single(const Socket& connection, BatchService& service, int slot,
+void complete_single(const Socket& connection, EventStream& stream, BatchService& service, int slot,
                      const CompletionTokenizer& tokenizer, const BatchPrompt& request,
                      bool streaming, const RecordTurn& record) {
     GenerateResponse response(request, tokenizer.get());
-    EventStream stream(connection);
-    const DecoderCallbacks callbacks{
-        [&](int token) {
-            if (streaming) {
-                return response.stream_token(stream, token);
-            }
-            response.token(token);
-            return true;
-        },
-        [&] { return disconnected(connection); },
-        [&] { return !streaming || stream.start(); },
-        [&] { return stream.poll(); },
-        streaming,
+    auto callbacks = completion_callbacks<DecoderCallbacks>(connection, stream, streaming);
+    callbacks.on_token = [&](int token) {
+        if (streaming) {
+            return response.stream_token(stream, token);
+        }
+        response.token(token);
+        return true;
     };
-    try {
-        const auto result = service.generate(slot, request.prompt, request.options, callbacks,
-                                             {}, 0, request.request_id);
-        if (result.finish_reason == DecoderFinishReason::cancelled || disconnected(connection)) {
-            return;
-        }
-        const auto output = response.finish(result);
-        if (record) {
-            record(result);
-        }
-        if (!streaming) {
-            write_json(connection, "200 OK", output);
-        } else if (stream.start() && stream.write(output)) {
-            finish_completion_stream(stream);
-        }
-    } catch (const std::exception& error) {
-        if (!stream.started()) {
-            throw;
-        }
-        write_stream_error(stream, error);
+    callbacks.buffer_decode_output = streaming;
+    const auto result = service.generate(slot, request.prompt, request.options, callbacks, {}, 0,
+                                         request.request_id);
+    if (result.finish_reason == DecoderFinishReason::cancelled || disconnected(connection)) {
+        return;
+    }
+    const auto output = response.finish(result);
+    if (record) {
+        record(result);
+    }
+    if (!streaming) {
+        write_json(connection, "200 OK", output);
+    } else if (stream.start() && stream.write(output)) {
+        finish_completion_stream(stream);
     }
 }
 
@@ -284,18 +264,17 @@ void write_batch(const Socket& connection, const Tokenizer& tokenizer,
     write_json(connection, "200 OK", output);
 }
 
-void complete_batch(const Socket& connection, BatchService& service, int slot,
+void complete_batch(const Socket& connection, EventStream& stream, BatchService& service, int slot,
                     const Tokenizer& tokenizer, const std::vector<BatchPrompt>& items, bool indexed,
                     bool streaming, const RecordTurn& record) {
-    EventStream stream(connection);
     std::vector<GenerateResponse> responses;
-    BatchCallbacks callbacks{[&] { return disconnected(connection); }, {}, {}, {}};
+    auto callbacks = streaming
+                         ? completion_callbacks<BatchCallbacks>(connection, stream)
+                         : BatchCallbacks{[&] { return disconnected(connection); }, {}, {}, {}};
     if (streaming) {
         responses.reserve(items.size());
         for (const auto& item : items)
             responses.emplace_back(item, tokenizer);
-        callbacks.on_admitted = [&] { return stream.start(); };
-        callbacks.on_stream_poll = [&] { return stream.poll(); };
         callbacks.on_output = [&](std::size_t index, const DecoderResult& result, bool terminal) {
             const auto frame_index = indexed ? std::optional{index} : std::nullopt;
             const auto output = responses[index].frame(frame_index, result, terminal);
@@ -305,25 +284,19 @@ void complete_batch(const Socket& connection, BatchService& service, int slot,
         };
         callbacks.buffer_decode_output = !indexed;
     }
-    try {
-        const auto results = service.generate_batch(slot, items, callbacks);
-        if (!results)
-            return;
-        if (streaming) {
-            finish_completion_stream(stream);
-        } else if (indexed) {
-            write_batch(connection, tokenizer, items, *results);
-        } else if (!disconnected(connection)) {
-            GenerateResponse response(items.front(), tokenizer);
-            const auto output = response.frame(std::nullopt, results->front(), true);
-            if (record)
-                record(results->front());
-            write_json(connection, "200 OK", output);
-        }
-    } catch (const std::exception& error) {
-        if (!stream.started())
-            throw;
-        write_stream_error(stream, error);
+    const auto results = service.generate_batch(slot, items, callbacks);
+    if (!results)
+        return;
+    if (streaming) {
+        finish_completion_stream(stream);
+    } else if (indexed) {
+        write_batch(connection, tokenizer, items, *results);
+    } else if (!disconnected(connection)) {
+        GenerateResponse response(items.front(), tokenizer);
+        const auto output = response.frame(std::nullopt, results->front(), true);
+        if (record)
+            record(results->front());
+        write_json(connection, "200 OK", output);
     }
 }
 
@@ -367,12 +340,20 @@ void complete_generate(const Socket& connection, BatchService& service, std::opt
     }
     if (!slot) {
         complete_aborted(connection, tokenizer.get(), input, items);
-    } else if (!input.indexed() && !items.front().text_stops && !scored &&
-               !items.front().options.constraint) {
-        complete_single(connection, service, *slot, tokenizer, items.front(), input.stream, record);
-    } else {
-        complete_batch(connection, service, *slot, tokenizer.get(), items, input.indexed(),
-                       input.stream, record);
+        return;
+    }
+    EventStream stream(connection);
+    try {
+        if (!input.indexed() && !items.front().text_stops && !scored &&
+            !items.front().options.constraint) {
+            complete_single(connection, stream, service, *slot, tokenizer, items.front(),
+                            input.stream, record);
+        } else {
+            complete_batch(connection, stream, service, *slot, tokenizer.get(), items,
+                           input.indexed(), input.stream, record);
+        }
+    } catch (const std::exception& error) {
+        completion_failure(stream, error, CompletionErrorFormat::native_generate);
     }
 }
 

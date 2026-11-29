@@ -205,12 +205,18 @@ void append_score(std::string& output, float value) {
     output.append(number, formatted.ptr);
 }
 
-void completion_failure(EventStream& stream, const std::exception& error) {
+void completion_failure(EventStream& stream, const std::exception& error,
+                        CompletionErrorFormat format) {
     if (!stream.started()) {
         throw;
     }
-    std::cerr << "Completion failed: " << error.what() << '\n';
-    if (stream.write(R"({"error":{"message":"Native decoder failed"}})")) {
+    const bool native = format == CompletionErrorFormat::native_generate;
+    std::cerr << (native ? "/generate" : "Completion") << " failed: " << error.what() << '\n';
+    constexpr auto* native_body = R"({"error":{"message":"Native decoder failed",)"
+                                  R"("type":"server_error","code":500,"retryable":false}})";
+
+    const auto* body = native ? native_body : R"({"error":{"message":"Native decoder failed"}})";
+    if (stream.write(body)) {
         stream.end();
     }
 }
@@ -873,16 +879,12 @@ void complete_openai(const Socket& connection, TextCompletionRequest completion,
             usage.prompt += prompt.prompt.size();
     }
     std::size_t last_choice = 0;
-    const BatchCallbacks callbacks{
-        [&] { return disconnected(connection); },
-        [&] { return !request.stream || stream.start(); },
-        [&] { return !request.stream || stream.poll(); },
-        [&](std::size_t index, const DecoderResult& result, bool terminal) {
-            auto& choice = choices[index];
-            return choice.consume(result) &&
-                   (!terminal || single ||
-                    emit_batch_choice(choice, request, result, index, usage, last_choice));
-        },
+    auto callbacks = completion_callbacks<BatchCallbacks>(connection, stream, request.stream);
+    callbacks.on_output = [&](std::size_t index, const DecoderResult& result, bool terminal) {
+        auto& choice = choices[index];
+        return choice.consume(result) &&
+               (!terminal || single ||
+                emit_batch_choice(choice, request, result, index, usage, last_choice));
     };
     try {
         const auto results = service.generate_batch(slot, completion.batch, callbacks);
@@ -938,4 +940,16 @@ void complete_chat_request(const Socket& connection, BatchService& service, int 
         complete_openai(connection, {std::move(request), {}, {}}, tokenizer, service, slot, vision);
     }
 }
+
+template <class Callbacks>
+Callbacks completion_callbacks(const Socket& connection, EventStream& stream, bool streaming) {
+    Callbacks callbacks{};
+    callbacks.is_cancelled = [&connection] { return disconnected(connection); };
+    callbacks.on_admitted = [&stream, streaming] { return !streaming || stream.start(); };
+    callbacks.on_stream_poll = [&stream, streaming] { return !streaming || stream.poll(); };
+    return callbacks;
+}
+
+template DecoderCallbacks completion_callbacks(const Socket&, EventStream&, bool);
+template BatchCallbacks completion_callbacks(const Socket&, EventStream&, bool);
 }

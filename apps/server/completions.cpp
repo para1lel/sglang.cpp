@@ -118,16 +118,12 @@ void stream_completion(const Socket& connection, BatchService& service, int slot
                        const CompletionRequest& request) {
     EventStream stream(connection);
     bool first_token = true;
-    const DecoderCallbacks callbacks{
-        [&](int token) {
-            const auto* prompt = std::exchange(first_token, false) ? &request.prompt : nullptr;
-            return stream.start() && stream.write(choice_event(token, prompt, nullptr));
-        },
-        [&] { return disconnected(connection); },
-        [&] { return stream.start(); },
-        [&] { return stream.poll(); },
-        true,
+    auto callbacks = completion_callbacks<DecoderCallbacks>(connection, stream);
+    callbacks.on_token = [&](int token) {
+        const auto* prompt = std::exchange(first_token, false) ? &request.prompt : nullptr;
+        return stream.start() && stream.write(choice_event(token, prompt, nullptr));
     };
+    callbacks.buffer_decode_output = true;
 
     try {
         const auto result = service.generate(slot, request.prompt, request.options, callbacks);

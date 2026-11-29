@@ -63,7 +63,13 @@ bool write_completion_event(EventStream& stream, std::string_view type, json::Or
                             int* sequence = nullptr);
 const char* completion_reason(const DecoderOptions& options, const DecoderResult& result,
                               bool matched_text_stop, bool constraint_budget_is_length = false);
-void completion_failure(EventStream& stream, const std::exception& error);
+enum class CompletionErrorFormat { openai, native_generate };
+void completion_failure(EventStream& stream, const std::exception& error,
+                        CompletionErrorFormat format = CompletionErrorFormat::openai);
+
+template <class Callbacks>
+Callbacks completion_callbacks(const Socket& connection, EventStream& stream,
+                               bool streaming = true);
 void finish_completion_stream(EventStream& stream, std::string_view prefix = "{",
                               std::optional<CompletionUsage> usage = std::nullopt,
                               bool include_total = true);

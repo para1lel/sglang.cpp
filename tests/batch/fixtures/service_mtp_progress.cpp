@@ -1,8 +1,5 @@
 #include "service_mtp_mailbox_fixture.h"
 
-#include "sglang/runtime/server/single_device_batch_executor.h"
-#include "sglang/server/batch_service.h"
-
 #include <chrono>
 #include <future>
 #include <iostream>
@@ -11,6 +8,7 @@ namespace sglang::server::mailbox_fixture {
 namespace {
 using namespace std::chrono_literals;
 using Finish = DecoderFinishReason;
+using test::make_service;
 
 enum class CapacityOutcome { admitted, aborted, exhausted };
 
@@ -18,11 +16,7 @@ void check_mixed_mailboxes(int lanes, bool sampled_writer) {
     Fixture observed;
     observed.max_lanes = lanes;
     const Decoder decoder({}, 0, true);
-    BatchService service(
-        std::make_unique<SingleDeviceBatchExecutor>(
-            decoder,
-            BatchExecutor::Options{true, lanes, 0, decoder_default_max_num_batched_tokens}),
-        false, 4);
+    auto service = make_mailbox_service(decoder, lanes);
     const auto start = [&](int slot, bool sampled) {
         return std::async(std::launch::async, [&, slot, sampled] {
             const int base = 100 + (100 * slot);
@@ -57,10 +51,7 @@ void check_mixed_mailboxes(int lanes, bool sampled_writer) {
         });
     };
     auto slow = start(0, sampled_writer);
-    {
-        std::unique_lock lock(observed.mutex);
-        observed.await(lock, [&] { return observed.writer.entered; });
-    }
+    observed.wait_for(observed.writer);
     std::vector<std::future<void>> peers;
     for (int slot = 1; slot < lanes; ++slot)
         peers.push_back(start(slot, slot % 2 != 0));
@@ -126,8 +117,7 @@ void check_capacity_order(CapacityOutcome outcome) {
     const Decoder decoder({}, 0, true);
     BatchExecutor::Options executor_options{true, 4, 0, decoder_default_max_num_batched_tokens};
     executor_options.resident_prefix_cache = true;
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder, executor_options),
-                         false, 0);
+    auto service = make_service(decoder, executor_options);
     DecoderOptions options;
     options.max_new_tokens = 2;
     DecoderCallbacks holder_callbacks;

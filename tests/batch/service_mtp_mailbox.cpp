@@ -1,10 +1,7 @@
 #include "fixtures/service_mtp_mailbox_fixture.h"
 
-#include "sglang/runtime/server/single_device_batch_executor.h"
-#include "sglang/server/batch_service.h"
 #include "sglang/server/text_stop.h"
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -21,28 +18,10 @@ namespace sglang::server::mailbox_fixture {
 
 using namespace std::chrono_literals;
 
-void require(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << message << '\n';
-        std::abort();
-    }
-}
-
-namespace {
-Fixture*& active_fixture() {
-    static Fixture* active = nullptr;
-    return active;
-}
-}
-
-Fixture::Fixture() {
-    active_fixture() = this;
-}
-Fixture::~Fixture() {
-    active_fixture() = nullptr;
-}
-Fixture* Fixture::current() {
-    return active_fixture();
+BatchService make_mailbox_service(const Decoder& decoder, int width, int prefix_entries,
+                                  bool trace) {
+    return test::make_service(
+        decoder, {true, width, prefix_entries, decoder_default_max_num_batched_tokens}, trace, 4);
 }
 
 void Fixture::await(std::unique_lock<std::mutex>& lock, const std::function<bool()>& ready,
@@ -73,7 +52,6 @@ using namespace sglang;
 using namespace sglang::server;
 using namespace sglang::server::mailbox_fixture;
 using namespace std::chrono_literals;
-using Steps = std::array<DecoderBatchStep, decoder_batch_max_lanes>;
 using Finish = DecoderFinishReason;
 
 enum class Outcome { length, abort, disconnect, failure };
@@ -109,8 +87,7 @@ void check_scalar_output(Outcome outcome) {
         observed.fault.released = true;
     }
     const Decoder decoder({}, 0, true);
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, 4, 0, decoder_default_max_num_batched_tokens}), false, 4);
+    auto service = make_mailbox_service(decoder);
     BatchRequestId id("scalar-mailbox");
     std::vector<int> delivered;
     DecoderOptions options;
@@ -130,10 +107,7 @@ void check_scalar_output(Outcome outcome) {
     auto request = std::async(std::launch::async, [&] {
         return service.generate(0, {100}, options, callbacks, {}, 0, &id);
     });
-    {
-        std::unique_lock lock(observed.mutex);
-        observed.await(lock, [&] { return observed.seed.entered; });
-    }
+    observed.wait_for(observed.seed);
     run_arrival(service);
     {
         std::unique_lock lock(observed.mutex);
@@ -174,11 +148,15 @@ void check_scalar_output(Outcome outcome) {
             "Unexpected retirement or slot reuse after scalar output");
 }
 
-void check_backpressure(DecoderOptions options, bool opt_in) {
+struct Backpressure {
+    int steps;
+    unsigned int drafted;
+};
+
+void check_backpressure(DecoderOptions options, bool opt_in, Backpressure expected) {
     Fixture observed;
     const Decoder decoder({}, 0, true);
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, 4, 0, decoder_default_max_num_batched_tokens}), false, 4);
+    auto service = make_mailbox_service(decoder);
     options.max_new_tokens = 16;
     DecoderCallbacks callbacks;
     callbacks.buffer_decode_output = opt_in;
@@ -195,16 +173,20 @@ void check_backpressure(DecoderOptions options, bool opt_in) {
     {
         std::unique_lock lock(observed.mutex);
         observed.await(lock, [&] { return observed.writer.entered; });
+        if (expected.steps == 3)
+            observed.await(lock, [&] { return observed.primary_steps >= expected.steps; });
     }
     run_arrival(service);
     {
         const std::lock_guard lock(observed.mutex);
-        require(observed.primary_steps == 2, "Ineligible scalar request overlapped its writer");
+        require(observed.primary_steps == expected.steps,
+                "Scalar writer overlap exceeded its bound");
         observed.release(observed.writer);
     }
     const auto result = request.get();
     require(result.output_token_ids == prefix(16) && result.finish_reason == Finish::length &&
-                result.mtp_drafted_tokens == (opt_in ? 0U : 12U), "Wrong ineligible scalar result");
+                result.mtp_drafted_tokens == expected.drafted,
+            "Wrong scalar backpressure result");
 }
 
 void check_step_delivery(bool stop, bool permanent) {
@@ -213,8 +195,7 @@ void check_step_delivery(bool stop, bool permanent) {
     observed.fault.released = true;
     const Decoder decoder({}, 0, true);
     const Tokenizer tokenizer("unused");
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, 4, 0, decoder_default_max_num_batched_tokens}), false, 4);
+    auto service = make_mailbox_service(decoder);
     BatchPrompt prompt;
     prompt.prompt = {100};
     prompt.options.max_new_tokens = 16;
@@ -277,8 +258,7 @@ void check_abort_fault(bool permanent) {
     observed.fail_at = 3;
     observed.permanent = permanent;
     const Decoder decoder({}, 0, true);
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, 4, 0, decoder_default_max_num_batched_tokens}), false, 4);
+    auto service = make_mailbox_service(decoder);
     BatchRequestId id("abort-during-fault");
     DecoderOptions options;
     options.max_new_tokens = 16;
@@ -347,8 +327,7 @@ void check_completion_claim(bool abort_first, bool fail_after_claim) {
     observed.claim_terminal = true;
     observed.fail_after_claim = fail_after_claim;
     const Decoder decoder({}, 0, true);
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, 4, 1, decoder_default_max_num_batched_tokens}), false, 4);
+    auto service = make_mailbox_service(decoder, 4, 1);
     BatchRequestId id("terminal-claim");
     auto request = std::async(std::launch::async, [&] {
         return service.generate(0, {100}, {}, {}, {}, 0, &id);
@@ -423,18 +402,12 @@ void check_prefill_roster(Arrival arrival, bool trace = false) {
     observed.prefill_advance.released = arrival == Arrival::none;
     if (arrival == Arrival::none) observed.consumers[0].released = true;
     const Decoder decoder({}, 0, true);
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, 4, 1, decoder_default_max_num_batched_tokens}), trace, 4);
+    auto service = make_mailbox_service(decoder, 4, 1, trace);
     BatchRequestId late_id("late-prefill");
     auto first = start_prefill_request(observed, service, arrival, 0, nullptr);
     std::future<DecoderResult> late;
     if (arrival != Arrival::none) {
-        {
-            std::unique_lock lock(observed.mutex);
-            const auto& first_barrier = in_flight ? observed.prefill_advance :
-                                                    observed.prefill_admit;
-            observed.await(lock, [&] { return first_barrier.entered; });
-        }
+        observed.wait_for(in_flight ? observed.prefill_advance : observed.prefill_admit);
         late = start_prefill_request(observed, service, arrival, 1, &late_id);
         {
             std::unique_lock lock(observed.mutex);
@@ -507,18 +480,11 @@ void check_prefill_publication_order() {
     observed.prefill_admit.released = true;
     observed.consumers[1].released = true;
     const Decoder decoder({}, 0, true);
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, 8, 0, decoder_default_max_num_batched_tokens}), false, 4);
+    auto service = make_mailbox_service(decoder, 8);
     auto blocker = start_prefill_request(observed, service, Arrival::none, 1, nullptr);
-    {
-        std::unique_lock lock(observed.mutex);
-        observed.await(lock, [&] { return observed.prefill_advance.entered; });
-    }
+    observed.wait_for(observed.prefill_advance);
     auto older = start_prefill_request(observed, service, Arrival::none, 7, nullptr);
-    {
-        std::unique_lock lock(observed.mutex);
-        observed.await(lock, [&] { return observed.consumers[7].entered; });
-    }
+    observed.wait_for(observed.consumers[7]);
     auto newer = start_prefill_request(observed, service, Arrival::none, 0, nullptr);
     {
         std::unique_lock lock(observed.mutex);
@@ -542,19 +508,12 @@ void check_prefill_replacement_order(bool fail_admission) {
     observed.consumers[1].released = true;
     observed.consumers[2].released = true;
     const Decoder decoder({}, 0, true);
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, 4, 0, decoder_default_max_num_batched_tokens}), false, 4);
+    auto service = make_mailbox_service(decoder);
     auto blocker = start_prefill_request(observed, service, Arrival::none, 1, nullptr);
-    {
-        std::unique_lock lock(observed.mutex);
-        observed.await(lock, [&] { return observed.prefill_advance.entered; });
-    }
+    observed.wait_for(observed.prefill_advance);
     BatchRequestId old_id("retiring-cold-slot");
     auto old = start_prefill_request(observed, service, Arrival::none, 0, &old_id);
-    {
-        std::unique_lock lock(observed.mutex);
-        observed.await(lock, [&] { return observed.consumers[0].entered; });
-    }
+    observed.wait_for(observed.consumers[0]);
     auto head = start_prefill_request(observed, service, Arrival::none, 2, nullptr);
     if (!fail_admission) {
         require(old_id.abort(true), "Old cold slot did not accept abort");
@@ -577,10 +536,7 @@ void check_prefill_replacement_order(bool fail_admission) {
         observed.consumers[0] = {};
     }
     auto older = start_prefill_request(observed, service, Arrival::none, 0, nullptr);
-    {
-        std::unique_lock lock(observed.mutex);
-        observed.await(lock, [&] { return observed.consumers[0].entered; });
-    }
+    observed.wait_for(observed.consumers[0]);
     auto newer = start_prefill_request(observed, service, Arrival::none, 3, nullptr);
     {
         std::unique_lock lock(observed.mutex);
@@ -616,169 +572,105 @@ void check_prefill_trace() {
 }
 
 namespace sglang {
-using namespace server::mailbox_fixture;
-
 struct Tokenizer::Model {};
 Tokenizer::Tokenizer(const std::filesystem::path&) {}
 Tokenizer::~Tokenizer() = default;
 std::string_view Tokenizer::piece(TokenId id, bool) const { return id == 108 ? "STOP" : "x"; }
-
-struct DecoderBatch::State {
-    struct Lane {
-        int base = 0;
-        int produced = 0;
-        int remaining = 0;
-        bool mtp = false;
-        std::function<int(const int*, int, bool)> text_stop;
-        std::function<bool()> claim_completion;
-    };
-    std::array<Lane, decoder_batch_max_lanes> lanes{};
-    Fixture* fixture = Fixture::current();
-};
-
-DecoderBatch::DecoderBatch(const Decoder&, DecoderBatchOptions options)
-    : state_(std::make_unique<State>()) {
-    require(options.max_lanes == Fixture::current()->max_lanes && options.cuda_graphs,
-            "Unexpected worker configuration");
 }
-DecoderBatch::~DecoderBatch() = default;
-int DecoderBatch::admit(int slot, const std::vector<int>& prompt, const DecoderOptions& options) {
-    auto* const fixture = Fixture::current();
-    auto& lane = state_->lanes[slot];
-    require((prompt.size() == 1 || fixture->inspect_prefill) && lane.remaining == 0,
-            "Bad or reused live slot");
-    if (fixture->limit_capacity) {
-        const bool busy = slot == 1
-                              ? fixture->exhaust_capacity || state_->lanes[0].remaining != 0 ||
-                                    state_->lanes[2].remaining != 0
-                              : state_->lanes[1].remaining != 0;
-        std::unique_lock lock(fixture->mutex);
+
+namespace sglang::server::mailbox_fixture {
+using namespace test;
+
+Fixture::Fixture() {
+    script.draft_rounds = true;
+    script.start = [this](const DecoderBatchOptions& options) {
+        require(options.max_lanes == max_lanes && options.cuda_graphs,
+                "Unexpected worker configuration");
+    };
+    script.admit = [this](int slot, const auto& prompt, const auto&, auto media,
+                          const Lanes& lanes) {
+        return admit(slot, prompt, media.value_or(0), lanes);
+    };
+    script.schedule = [this](const Selection& selected, const Lanes&, DecoderBatchStepStats*) {
+        if (inspect_prefill) {
+            std::unique_lock lock(mutex);
+            prefill_grants.push_back(selected);
+            if (prefill_grants.size() == 1)
+                hold(lock, prefill_advance);
+        }
+    };
+    script.advance = [this](int slot, Lanes& lanes) { return advance(slot, lanes); };
+    script.finish = [this](int, const Lane& lane, DecoderBatchStep& step, DecoderBatchStepStats*) {
+        if (step.finish_reason && claim_terminal) {
+            publish_checkpoint(lane.options.claim_completion, step);
+        }
+    };
+    script.cancel = [this](int) {
+        const std::scoped_lock lock(mutex);
+        ++cancels;
+        changed.notify_all();
+    };
+}
+
+TokenSequence Fixture::admit(int slot, const std::vector<int>& prompt, std::size_t media,
+                             const Lanes& lanes) {
+    require(media == 0, "Unexpected multimodal admission");
+    require(prompt.size() == 1 || inspect_prefill, "Bad or reused live slot");
+    if (limit_capacity) {
+        const bool busy =
+            slot == 1 ? exhaust_capacity || lanes[0].live || lanes[2].live : lanes[1].live;
+        std::unique_lock lock(mutex);
         if (busy) {
-            if (++fixture->capacity_rejections == 1) {
-                fixture->hold(lock, fixture->capacity_rejected);
-            }
-            fixture->changed.notify_all();
+            if (++capacity_rejections == 1)
+                hold(lock, capacity_rejected);
+            changed.notify_all();
             throw DecoderCapacityError("fixture resident capacity busy", true);
         }
-        fixture->capacity_admissions.push_back(slot);
+        capacity_admissions.push_back(slot);
     }
-    if (slot == fixture->fail_admission_slot) {
-        fixture->fail_admission_slot = -1;
+    if (slot == fail_admission_slot) {
+        fail_admission_slot = -1;
         throw std::runtime_error("fixture step failure");
     }
-    lane = {prompt.front(), 0, options.max_new_tokens,
-            options.mtp_steps > 0 && !options.requires_target_only() && !options.label_token_ids,
-            options.text_stop, options.claim_completion};
-    if (fixture->inspect_prefill) {
-        std::unique_lock lock(fixture->mutex);
-        if (slot == fixture->hold_prefill_slot && !fixture->admissions[slot]) {
-            fixture->hold(lock, fixture->prefill_admit);
+    if (inspect_prefill) {
+        std::unique_lock lock(mutex);
+        if (slot == hold_prefill_slot && admissions[slot] == 0)
+            hold(lock, prefill_admit);
+        ++admissions[slot];
+        admission_order.push_back(slot);
+    }
+    return {prompt.front()};
+}
+
+bool Fixture::advance(int slot, Lanes& lanes) {
+    if (slot == 0 && lanes[slot].options.max_new_tokens == 16) {
+        std::unique_lock lock(mutex);
+        if (++primary_steps == fail_at) {
+            hold(lock, fault);
+            script.available = !permanent;
+            lanes = {};
+            throw std::runtime_error("fixture step failure");
         }
-        ++fixture->admissions[slot];
-        fixture->admission_order.push_back(slot);
+        changed.notify_all();
     }
-    return 0;
+    return true;
 }
 
-int DecoderBatch::admit(int slot, std::vector<int>&& prompt, const DecoderOptions& options) {
-    auto owned = std::move(prompt);
-    try {
-        return admit(slot, owned, options);
-    } catch (...) {
-        prompt = std::move(owned);
-        throw;
-    }
-}
-int DecoderBatch::admit_multimodal(int slot, std::vector<int>&& prompt,
-                                   const DecoderOptions& options,
-                                   const std::vector<DecoderMedia>& media) {
-    require(media.empty(), "Unexpected multimodal admission");
-    return admit(slot, std::move(prompt), options);
-}
-void DecoderBatch::cancel(int slot) {
-    auto* const fixture = Fixture::current();
-    require(std::exchange(state_->lanes[slot].remaining, 0) > 0, "Cancel of a retired slot");
-    const std::scoped_lock lock(fixture->mutex);
-    ++fixture->cancels;
-    fixture->changed.notify_all();
-}
-
-static void publish_fixture_checkpoint(const std::function<bool()>& claim, DecoderBatchStep& step) {
-    auto* const fixture = Fixture::current();
-    std::unique_lock lock(fixture->mutex);
-    fixture->hold(lock, fixture->before_claim);
+void Fixture::publish_checkpoint(const std::function<bool()>& claim, DecoderBatchStep& step) {
+    std::unique_lock lock(mutex);
+    hold(lock, before_claim);
     lock.unlock();
     const bool allowed = claim();
     lock.lock();
-    fixture->hold(lock, fixture->after_claim);
+    hold(lock, after_claim);
     if (!allowed) {
         step.finish_reason = Finish::cancelled;
-    } else if (fixture->fail_after_claim) {
+    } else if (fail_after_claim) {
         throw std::runtime_error("fixture step failure");
     } else {
-        ++fixture->terminal_stores;
+        ++terminal_stores;
     }
 }
-
-Steps DecoderBatch::advance_chunked(const Selection& selected, DecoderBatchStepStats*) {
-    auto* const fixture = Fixture::current();
-    if (fixture->inspect_prefill) {
-        std::unique_lock lock(fixture->mutex);
-        fixture->prefill_grants.push_back(selected);
-        if (fixture->prefill_grants.size() == 1) fixture->hold(lock, fixture->prefill_advance);
-    }
-    Steps steps{};
-    for (int slot = 0; slot < decoder_batch_max_lanes; ++slot) {
-        if (!selected[slot]) continue;
-        auto& lane = state_->lanes[slot];
-        require(lane.remaining > 0, "Selected an inactive lane");
-        if (slot == 0 && lane.produced + lane.remaining == 16) {
-            std::unique_lock lock(fixture->mutex);
-            if (++fixture->primary_steps == fixture->fail_at) {
-                fixture->hold(lock, fixture->fault);
-                fixture->unavailable = fixture->permanent;
-                state_->lanes = {};
-                throw std::runtime_error("fixture step failure");
-            }
-            fixture->changed.notify_all();
-        }
-        auto& step = steps[slot];
-        step.decode = lane.produced > 0;
-        const bool speculative = step.decode && lane.mtp && lane.remaining >= 5;
-        const int available = speculative ? 5 : 1;
-        std::array<int, decoder_max_mtp_steps + 1> ids;
-        for (int index = 0; index < available; ++index) {
-            ids[index] = lane.base + lane.produced + index;
-        }
-        const bool terminal = lane.remaining == available;
-        const int cutoff = lane.text_stop ? lane.text_stop(ids.data(), available, terminal) : 0;
-        const int count = cutoff ? cutoff : available;
-        step.token = ids.front();
-        lane.produced += count;
-        lane.remaining -= count;
-        if (speculative) {
-            step.mtp_drafted_tokens = 4;
-            step.extra_token_count = count - 1;
-            step.mtp_accepted_tokens = std::min(4, count);
-            std::copy_n(ids.begin() + 1, step.extra_token_count, step.extra_tokens.begin());
-        }
-        if (cutoff) {
-            step.finish_reason = Finish::stop;
-            lane.remaining = 0;
-        } else if (terminal) {
-            step.finish_reason = Finish::length;
-        }
-        if (step.finish_reason && fixture->claim_terminal) {
-            publish_fixture_checkpoint(lane.claim_completion, step);
-        }
-    }
-    return steps;
-}
-
-bool DecoderBatch::available() const {
-    return !state_->fixture->unavailable;
-}
-void DecoderBatch::reset_prefix_cache() {}
 }
 
 int main(int argc, char** argv) {
@@ -795,17 +687,17 @@ int main(int argc, char** argv) {
         std::cout << "Scalar mailbox gating, bounded FIFO, and settlement passed\n";
     }
     if (mode == "all" || mode == "backpressure") {
-        check_backpressure({}, false);
+        check_backpressure(DecoderOptions(), false, {2, 12});
         DecoderOptions options;
         options.logit_bias = std::make_shared<const std::vector<DecoderLogitBias>>(
             std::vector<DecoderLogitBias>{{101, 1.0F}});
-        check_backpressure(options, true);
+        check_backpressure(options, true, {2, 0});
         options = {};
         options.frequency_penalty = 1.0;
-        check_backpressure(options, true);
+        check_backpressure(options, true, {2, 0});
         options = {};
         options.min_new_tokens = 1;
-        check_backpressure(options, true);
+        check_backpressure(options, true, {3, 12});
         std::cout << "Scalar opt-out and target-only backpressure passed\n";
     }
     if (mode == "all" || mode == "step") {

@@ -1,5 +1,4 @@
-#include "sglang/runtime/server/single_device_batch_executor.h"
-#include "sglang/server/batch_service.h"
+#include "fixtures/service_script.h"
 
 #include <array>
 #include <chrono>
@@ -13,20 +12,12 @@ namespace {
 
 using namespace sglang;
 using namespace sglang::server;
+using namespace sglang::server::test;
 constexpr int width = decoder_batch_max_lanes;
 constexpr int held_token = 3;
 constexpr int queued_token = held_token + 1;
-using Selection = std::array<bool, width>;
-using Steps = std::array<DecoderBatchStep, width>;
 
 enum class Outcome { abort, stop, length };
-
-void require(bool condition, const char* description) {
-    if (!condition) {
-        std::cerr << description << '\n';
-        std::abort();
-    }
-}
 
 struct Scenario {
     std::mutex mutex;
@@ -60,8 +51,6 @@ struct Scenario {
     }
 };
 
-Scenario* scenario;
-
 void check_scores(const DecoderResult& result) {
     require(result.generated_logprobs.size() == result.output_token_ids.size(),
             "Score count differs from retained token count");
@@ -76,12 +65,42 @@ void check_scores(const DecoderResult& result) {
     }
 }
 
+void script_terminal(Script& script, Scenario& events) {
+    script.start = [](const DecoderBatchOptions& options) {
+        require(options.cuda_graphs && options.max_lanes == width, "Wrong worker options");
+    };
+    script.admit = [](int slot, const auto& prompt, const auto&, auto media, const Lanes&) {
+        require(media.value_or(0) == 0 && prompt.size() == decoder_batch_max_step_tokens &&
+                    prompt.front() == slot,
+                "Unexpected decoder admission");
+        return TokenSequence{(1000 * slot) + 1};
+    };
+    script.round_mutex = &events.mutex;
+    script.schedule = [&](const Selection& selected, const Lanes&, DecoderBatchStepStats*) {
+        if (events.target_produced == queued_token && !selected[0]) {
+            events.publication_observed = true;
+        }
+    };
+    script.finish = [&](int slot, const Lane& lane, DecoderBatchStep&, DecoderBatchStepStats*) {
+        if (slot == 0) {
+            events.target_produced = lane.produced;
+        }
+    };
+    script.after_round = [&](const Selection&) { events.changed.notify_all(); };
+    script.cancel = [&](int slot) {
+        require(slot == 0, "Unexpected decoder cancellation");
+        const std::scoped_lock lock(events.mutex);
+        ++events.target_cancels;
+        events.changed.notify_all();
+    };
+}
+
 void check_terminal(Outcome outcome, bool scored) {
     Scenario events;
-    scenario = &events;
+    Script script;
+    script_terminal(script, events);
     const Decoder decoder({}, 0, false);
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{true, width, 0, decoder_batch_max_step_tokens}), false);
+    auto service = make_service(decoder, {true, width, 0, decoder_batch_max_step_tokens});
     BatchRequestId id("terminal-race");
     std::array<DecoderResult, width> results;
     std::array<int, width> received{};
@@ -166,91 +185,6 @@ void check_terminal(Outcome outcome, bool scored) {
     require(service.reset_prefix_cache(), "The worker did not release all slots");
     std::cout << "Buffered terminal " << static_cast<int>(outcome)
               << (scored ? " scored passed\n" : " unscored passed\n");
-}
-
-}
-
-namespace sglang {
-
-struct DecoderBatch::State {
-    std::array<DecoderOptions, width> options{};
-    std::array<int, width> produced{};
-    Selection live{};
-};
-
-DecoderBatch::DecoderBatch(const Decoder&, DecoderBatchOptions options)
-    : state_(std::make_unique<State>()) {
-    require(options.cuda_graphs && options.max_lanes == width, "Wrong worker options");
-}
-
-DecoderBatch::~DecoderBatch() = default;
-
-int DecoderBatch::admit(int slot, const std::vector<int>& prompt, const DecoderOptions& options) {
-    require(!state_->live[slot] && prompt.size() == decoder_batch_max_step_tokens &&
-                prompt.front() == slot, "Unexpected decoder admission");
-    state_->live[slot] = true;
-    state_->options[slot] = options;
-    return 0;
-}
-
-int DecoderBatch::admit(int slot, std::vector<int>&& prompt, const DecoderOptions& options) {
-    const auto owned = std::move(prompt);
-    return admit(slot, owned, options);
-}
-
-int DecoderBatch::admit_multimodal(int slot, std::vector<int>&& prompt,
-                                   const DecoderOptions& options,
-                                   const std::vector<DecoderMedia>& media) {
-    require(media.empty(), "Unexpected multimodal admission");
-    return admit(slot, std::move(prompt), options);
-}
-
-void DecoderBatch::cancel(int slot) {
-    require(slot == 0 && state_->live[slot], "Unexpected decoder cancellation");
-    state_->live[slot] = false;
-    std::lock_guard lock(scenario->mutex);
-    ++scenario->target_cancels;
-    scenario->changed.notify_all();
-}
-
-bool DecoderBatch::available() const { return true; }
-void DecoderBatch::reset_prefix_cache() {}
-
-Steps DecoderBatch::advance_chunked(const Selection& selected, DecoderBatchStepStats*) {
-    Steps steps{};
-    std::lock_guard lock(scenario->mutex);
-    if (scenario->target_produced == queued_token && !selected[0]) {
-        scenario->publication_observed = true;
-    }
-    for (int slot = 0; slot < width; ++slot) {
-        if (!selected[slot]) {
-            continue;
-        }
-        require(state_->live[slot], "Selected a retired decoder slot");
-        const int ordinal = ++state_->produced[slot];
-        auto& step = steps[slot];
-        step.decode = ordinal > 1;
-        step.token = 1000 * slot + ordinal;
-        const auto& options = state_->options[slot];
-        if (options.generated_top_logprobs == 1) {
-            const DecoderLogprob score{*step.token, -0.25f * *step.token};
-            step.generated_logprobs =
-                std::make_shared<const DecoderTokenLogprobs>(DecoderTokenLogprobs{score, {score}});
-        }
-        if (options.stops_at(*step.token)) {
-            step.finish_reason = DecoderFinishReason::stop;
-        } else if (ordinal == options.max_new_tokens) {
-            step.finish_reason = DecoderFinishReason::length;
-        }
-        if (step.finish_reason) {
-            state_->live[slot] = false;
-        }
-        if (slot == 0) {
-            scenario->target_produced = ordinal;
-        }
-    }
-    scenario->changed.notify_all();
-    return steps;
 }
 
 }

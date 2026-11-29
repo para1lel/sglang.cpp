@@ -1,6 +1,4 @@
-#include "sglang/decoder_batch.h"
-#include "sglang/runtime/server/single_device_batch_executor.h"
-#include "sglang/server/batch_service.h"
+#include "fixtures/service_script.h"
 
 #include <iostream>
 #include <sstream>
@@ -10,7 +8,12 @@
 namespace {
 
 using Finish = sglang::DecoderFinishReason;
-using Service = sglang::server::BatchService;
+using sglang::server::test::Lane;
+using sglang::server::test::Lanes;
+using sglang::server::test::make_service;
+using sglang::server::test::Script;
+using sglang::server::test::Selection;
+using sglang::server::test::TokenSequence;
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -71,10 +74,8 @@ bool check(const Scenario& scenario) {
     sglang::DecoderResult result;
     try {
         const sglang::Decoder decoder("unused");
-        auto executor = std::make_unique<sglang::server::SingleDeviceBatchExecutor>(decoder,
-            sglang::server::BatchExecutor::Options{
-                false, 4, 0, sglang::decoder_default_max_num_batched_tokens});
-        Service service(std::move(executor), true, 4);
+        auto service = make_service(
+            decoder, {false, 4, 0, sglang::decoder_default_max_num_batched_tokens}, true, 4);
         result = service.generate(3, {7}, options, callbacks);
     } catch (...) {
         std::cerr.rdbuf(original);
@@ -114,10 +115,8 @@ bool check(const Scenario& scenario) {
 
 void check_media_callbacks() {
     const sglang::Decoder decoder("unused");
-    auto executor = std::make_unique<sglang::server::SingleDeviceBatchExecutor>(decoder,
-        sglang::server::BatchExecutor::Options{
-            false, 4, 0, sglang::decoder_default_max_num_batched_tokens});
-    Service service(std::move(executor), true, 4);
+    auto service = make_service(
+        decoder, {false, 4, 0, sglang::decoder_default_max_num_batched_tokens}, true, 4);
     sglang::DecoderOptions options;
     options.max_new_tokens = 1;
     const std::vector<sglang::DecoderMedia> media(1);
@@ -155,110 +154,47 @@ void check_media_callbacks() {
 
 }
 
-namespace sglang {
-
-struct DecoderBatch::State {
-    int budget = 0;
-    bool seeded = false;
-    bool scored = false;
-};
-
-DecoderBatch::DecoderBatch(const Decoder&, DecoderBatchOptions options)
-    : state_(std::make_unique<State>()) {
-    require(!options.cuda_graphs && options.max_lanes == 4 &&
-                options.prefix_cache_entries == 0 && options.max_num_batched_tokens == 32768,
-            "Unexpected service scheduler configuration");
-}
-DecoderBatch::~DecoderBatch() = default;
-
-int DecoderBatch::admit(int slot, const std::vector<int>& prompt, const DecoderOptions& options) {
-    require(slot == 3 && prompt == std::vector<int>{7} && options.mtp_steps == 4 &&
-                (options.max_new_tokens == 1 || options.max_new_tokens == 6),
-            "Unexpected admission");
-    require(state_->budget == 0, "Overlapping admission");
-    state_->budget = options.max_new_tokens;
-    state_->seeded = false;
-    state_->scored = options.generated_top_logprobs == 1;
-    return 0;
-}
-
-int DecoderBatch::admit(int slot, std::vector<int>&& prompt, const DecoderOptions& options) {
-    const auto owned = std::move(prompt);
-    return admit(slot, owned, options);
-}
-
-int DecoderBatch::admit_multimodal(int slot, const std::vector<int>& prompt,
-                                   const DecoderOptions& options,
-                                   const std::vector<DecoderMedia>& media) {
-    require(media.size() == 1, "Unexpected media count");
-    return admit(slot, prompt, options);
-}
-
-int DecoderBatch::admit_multimodal(int slot, std::vector<int>&& prompt,
-                                   const DecoderOptions& options,
-                                   const std::vector<DecoderMedia>& media) {
-    require(media.size() == 1, "Unexpected media count");
-    return admit(slot, std::move(prompt), options);
-}
-
-void DecoderBatch::cancel(int slot) {
-    require(slot == 3 && std::exchange(state_->budget, 0) != 0, "Cancelled a retired slot");
-}
-
-std::array<DecoderBatchStep, decoder_batch_max_lanes>
-DecoderBatch::advance_chunked(const std::array<bool, decoder_batch_max_lanes>& selected,
-                              DecoderBatchStepStats* stats) {
-    constexpr std::array<bool, decoder_batch_max_lanes> expected{false, false, false, true};
-    require(selected == expected && state_->budget != 0 && stats,
-            "Unexpected scheduler selection");
-    std::array<DecoderBatchStep, decoder_batch_max_lanes> steps{};
-    auto& step = steps[3];
-    const auto score = [](int token) {
-        const DecoderLogprob value{token, -0.25f * token};
-        return std::make_shared<const DecoderTokenLogprobs>(DecoderTokenLogprobs{value, {value}});
+namespace {
+void script_mtp(Script& script) {
+    script.check = require;
+    script.draft_rounds = true;
+    script.start = [](const sglang::DecoderBatchOptions& options) {
+        require(!options.cuda_graphs && options.max_lanes == 4 &&
+                    options.prefix_cache_entries == 0 && options.max_num_batched_tokens == 32768,
+                "Unexpected service scheduler configuration");
     };
-    if (!std::exchange(state_->seeded, true)) {
-        step.token = 100;
-        if (state_->scored) step.generated_logprobs = score(*step.token);
-        stats->prefill_rows[3] = 1;
-        stats->target_rows = 1;
-        if (state_->budget == 1) {
-            step.finish_reason = Finish::length;
-            state_->budget = 0;
+    script.admit = [](int slot, const auto& prompt, const auto& options, auto media, const Lanes&) {
+        require(!media || *media == 1, "Unexpected media count");
+        require(slot == 3 && prompt == std::vector<int>{7} && options.mtp_steps == 4 &&
+                    (options.max_new_tokens == 1 || options.max_new_tokens == 6),
+                "Unexpected admission");
+        return TokenSequence{100};
+    };
+    script.schedule = [](const Selection& selected, const Lanes& lanes, auto* stats) {
+        require(selected == Selection{false, false, false, true} && lanes[3].live && stats,
+                "Unexpected scheduler selection");
+    };
+    script.finish = [](int slot, const Lane&, sglang::DecoderBatchStep& step, auto* stats) {
+        if (!step.decode) {
+            stats->prefill_rows[slot] = 1;
+            stats->target_rows = 1;
+        } else {
+            step.extra_token = 102;
+            step.mtp_verified_rows = 5;
+            stats->verification_lanes = 1;
+            stats->verification_rows = 5;
+            stats->target_rows = 5;
         }
-        return steps;
-    }
-    state_->budget = 0;
-    step.token = 101;
-    step.finish_reason = Finish::length;
-    step.decode = true;
-    step.extra_token = 102;
-    step.extra_tokens = {102, 103, 104, 105};
-    step.extra_token_count = 4;
-    if (state_->scored) {
-        step.generated_logprobs = score(*step.token);
-        for (int index = 0; index < step.extra_token_count; ++index) {
-            step.extra_generated_logprobs[index] = score(step.extra_tokens[index]);
-        }
-    }
-    step.mtp_accepted_tokens = 4;
-    step.mtp_drafted_tokens = 4;
-    step.mtp_verified_rows = 5;
-    stats->verification_lanes = 1;
-    stats->verification_rows = 5;
-    stats->target_rows = 5;
-    return steps;
+    };
+    script.cancel = [](int slot) { require(slot == 3, "Cancelled a retired slot"); };
+    script.reset = [] { throw std::logic_error("Unexpected prefix cache reset"); };
 }
-
-void DecoderBatch::reset_prefix_cache() {
-    throw std::logic_error("Unexpected prefix cache reset");
-}
-bool DecoderBatch::available() const { return true; }
-
 }
 
 int main() {
     try {
+        Script script;
+        script_mtp(script);
         require(sglang::DecoderOptions{}.max_num_batched_tokens == 32768,
                 "Unexpected standalone decoder budget default");
         require(sglang::DecoderBatchOptions{}.max_num_batched_tokens == 32768,

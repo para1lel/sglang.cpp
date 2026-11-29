@@ -1,5 +1,5 @@
-#include "sglang/runtime/server/single_device_batch_executor.h"
-#include "sglang/server/batch_service.h"
+#include "fixtures/service_script.h"
+
 #include "sglang/tokenizer/tokenizer.h"
 
 #include <array>
@@ -19,8 +19,7 @@ namespace {
 
 using namespace sglang;
 using Mask = std::uint32_t;
-using Steps = std::array<DecoderBatchStep, decoder_batch_max_lanes>;
-using Selection = std::array<bool, decoder_batch_max_lanes>;
+using namespace sglang::server::test;
 using Steady = std::chrono::steady_clock;
 using System = std::chrono::system_clock;
 
@@ -28,13 +27,6 @@ constexpr int width = decoder_batch_max_lanes;
 constexpr Mask all = ~Mask{0};
 constexpr Mask first25 = (Mask{1} << 25) - 1;
 static_assert(width == 32);
-
-void require(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << message << '\n';
-        std::abort();
-    }
-}
 
 struct Fixture {
     std::mutex mutex;
@@ -215,79 +207,48 @@ extern "C" int __wrap_pthread_cond_timedwait(pthread_cond_t* condition, pthread_
 }
 
 namespace sglang {
-
-struct DecoderBatch::State {
-    std::array<int, width> emitted{};
-};
-
-DecoderBatch::DecoderBatch(const Decoder&, DecoderBatchOptions options)
-    : state_(std::make_unique<State>()) {
-    require(options.cuda_graphs && options.max_lanes == width, "Wrong fixture configuration");
-    decoder_worker = true;
-}
-
-DecoderBatch::~DecoderBatch() = default;
-
 std::string_view Tokenizer::piece(TokenId, bool) const { std::abort(); }
-
-int DecoderBatch::admit(int slot, const std::vector<int>& prompt, const DecoderOptions& options) {
-    require(state_ != nullptr && prompt == std::vector{slot} && options.max_new_tokens == 2 &&
-                options.mtp_steps == 0,
-            "Unexpected native admission");
-    return 0;
 }
 
-int DecoderBatch::admit(int slot, std::vector<int>&& prompt, const DecoderOptions& options) {
-    const auto owned = std::move(prompt);
-    return admit(slot, owned, options);
-}
-
-int DecoderBatch::admit_multimodal(int slot, std::vector<int>&& prompt,
-                                   const DecoderOptions& options,
-                                   const std::vector<DecoderMedia>& media) {
-    require(media.empty(), "Unexpected multimodal admission");
-    return admit(slot, std::move(prompt), options);
-}
-
-void DecoderBatch::cancel(int) { std::abort(); }
-bool DecoderBatch::available() const { return true; }
-void DecoderBatch::reset_prefix_cache() {
-    std::lock_guard lock(fixture.mutex);
-    ++fixture.resets;
-}
-
-Steps DecoderBatch::advance_chunked(const Selection& selected, DecoderBatchStepStats*) {
-    Mask selection = 0;
-    Steps steps{};
-    for (int slot = 0; slot < width; ++slot) {
-        if (selected[slot]) {
-            selection |= Mask{1} << slot;
-            auto& emitted = state_->emitted[slot];
-            require(emitted < 2, "Finished lane was selected again");
-            auto& step = steps[slot];
-            step.decode = emitted != 0;
-            step.token = 100 + 2 * slot + emitted++;
-            if (emitted == 2) {
-                step.finish_reason = DecoderFinishReason::length;
-            }
+namespace {
+void script_grace(Script& script) {
+    script.start = [](const DecoderBatchOptions& options) {
+        require(options.cuda_graphs && options.max_lanes == width, "Wrong fixture configuration");
+        decoder_worker = true;
+    };
+    script.admit = [](int slot, const auto& prompt, const auto& options, auto media, const Lanes&) {
+        require(media.value_or(0) == 0, "Unexpected multimodal admission");
+        require(prompt == std::vector{slot} && options.max_new_tokens == 2 &&
+                    options.mtp_steps == 0,
+                "Unexpected native admission");
+        return TokenSequence{100 + (2 * slot)};
+    };
+    script.after_round = [](const Selection& selected) {
+        Mask selection = 0;
+        for (int slot = 0; slot < width; ++slot) {
+            if (selected[slot])
+                selection |= Mask{1} << static_cast<unsigned int>(slot);
         }
-    }
-    std::lock_guard lock(fixture.mutex);
-    fixture.advances.push_back(selection);
-    fixture.changed.notify_all();
-    return steps;
+        const std::scoped_lock lock(fixture.mutex);
+        fixture.advances.push_back(selection);
+        fixture.changed.notify_all();
+    };
+    script.cancel = [](int) { std::abort(); };
+    script.reset = [] {
+        const std::scoped_lock lock(fixture.mutex);
+        ++fixture.resets;
+    };
 }
-
 }
 
 int main() {
+    Script script;
+    script_grace(script);
     bool passed;
     {
         const Decoder decoder({}, 0, false);
-        using namespace sglang::server;
-        auto executor = std::make_unique<SingleDeviceBatchExecutor>(decoder,
-            BatchExecutor::Options{true, width, 0, sglang::decoder_default_max_num_batched_tokens});
-        BatchService service(std::move(executor), false);
+        auto service =
+            make_service(decoder, {true, width, 0, sglang::decoder_default_max_num_batched_tokens});
         require(service.ready(), "Batch worker did not start");
         fixture.await([] { return fixture.blocking_waits > 0; });
         require(service.reset_prefix_cache(), "Idle reset before streaming failed");

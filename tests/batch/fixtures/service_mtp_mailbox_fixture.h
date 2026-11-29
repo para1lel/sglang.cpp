@@ -1,18 +1,18 @@
 #pragma once
 
-#include "sglang/decoder_batch.h"
+#include "service_script.h"
 
-#include <array>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
-#include <vector>
 
 namespace sglang::server::mailbox_fixture {
 
-using Selection = std::array<bool, decoder_batch_max_lanes>;
+using test::require;
+using test::Selection;
 
-void require(bool condition, const char* message);
+BatchService make_mailbox_service(const Decoder& decoder, int width = 4, int prefix_entries = 0,
+                                  bool trace = false);
 void check_progress();
 
 struct Barrier {
@@ -21,6 +21,7 @@ struct Barrier {
 };
 
 struct Fixture {
+    test::Script script;
     std::mutex mutex;
     std::condition_variable changed;
     Barrier seed;
@@ -51,21 +52,20 @@ struct Fixture {
     bool claim_terminal = false;
     bool fail_after_claim = false;
     bool permanent = false;
-    bool unavailable = false;
 
     Fixture();
-    ~Fixture();
-    Fixture(const Fixture&) = delete;
-    Fixture& operator=(const Fixture&) = delete;
-    Fixture(Fixture&&) = delete;
-    Fixture& operator=(Fixture&&) = delete;
-    static Fixture* current();
 
     void await(std::unique_lock<std::mutex>& lock, const std::function<bool()>& ready,
                const char* message = "Timed out at a decoder or writer barrier");
     void wait_for(const Barrier& barrier);
     void hold(std::unique_lock<std::mutex>& lock, Barrier& barrier);
     void release(Barrier& barrier);
+
+  private:
+    test::TokenSequence admit(int slot, const std::vector<int>& prompt, std::size_t media,
+                              const test::Lanes& lanes);
+    bool advance(int slot, test::Lanes& lanes);
+    void publish_checkpoint(const std::function<bool()>& claim, DecoderBatchStep& step);
 };
 
 }

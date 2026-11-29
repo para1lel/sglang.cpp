@@ -1,5 +1,6 @@
+#include "fixtures/service_script.h"
+
 #include "sglang/runtime/server/single_device_batch_executor.h"
-#include "sglang/server/batch_service.h"
 #include "sglang/server/indexed_admission.h"
 #include "sglang/tokenizer/tokenizer.h"
 
@@ -17,13 +18,7 @@ namespace {
 using namespace std::chrono_literals;
 using namespace sglang;
 using namespace sglang::server;
-
-void require(bool passed, const char* message) {
-    if (!passed) {
-        std::cerr << message << '\n';
-        std::abort();
-    }
-}
+using namespace sglang::server::test;
 
 struct Gate {
     bool hold() {
@@ -114,16 +109,19 @@ void check_tickets() {
     require(admission.can_claim(0, 1, now), "A retired request retained its admission claim");
 }
 
-void check_two_owners(const Decoder& decoder) {
-    admissions.clear();
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{false, 4, 0, decoder_default_max_num_batched_tokens}), false);
-    Gate gate;
-    auto left = std::async(std::launch::async, [&] {
+auto start_group(BatchService& service, Gate& gate, int owner, int count) {
+    return std::async(std::launch::async, [&service, &gate, owner, count] {
         BatchCallbacks callbacks;
         callbacks.on_admitted = [&] { return gate.hold(); };
-        return service.generate_batch(2, prompts(10, 2), callbacks);
+        return service.generate_batch(owner, prompts(10, count), callbacks);
     });
+}
+
+void check_two_owners(const Decoder& decoder) {
+    admissions.clear();
+    auto service = make_service(decoder, {false, 4, 0, decoder_default_max_num_batched_tokens});
+    Gate gate;
+    auto left = start_group(service, gate, 2, 2);
     gate.wait();
     require(!service.reset_prefix_cache(), "An indexed request must prevent prefix reset");
     require(admissions.wait(2) == (std::vector<std::pair<int, int>>{{10, 0}, {11, 1}}),
@@ -149,14 +147,9 @@ void check_two_owners(const Decoder& decoder) {
 
 void check_refill(const Decoder& decoder) {
     admissions.clear();
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{false, 2, 0, decoder_default_max_num_batched_tokens}), false);
+    auto service = make_service(decoder, {false, 2, 0, decoder_default_max_num_batched_tokens});
     Gate gate;
-    auto left = std::async(std::launch::async, [&] {
-        BatchCallbacks callbacks;
-        callbacks.on_admitted = [&] { return gate.hold(); };
-        return service.generate_batch(1, prompts(10, 8), callbacks);
-    });
+    auto left = start_group(service, gate, 1, 8);
     gate.wait();
     admissions.wait(2);
     std::promise<void> waiting;
@@ -183,14 +176,9 @@ void check_refill(const Decoder& decoder) {
 
 void check_paused_cancellation(const Decoder& decoder) {
     admissions.clear();
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{false, 2, 0, decoder_default_max_num_batched_tokens}), false);
+    auto service = make_service(decoder, {false, 2, 0, decoder_default_max_num_batched_tokens});
     Gate incumbent_gate;
-    auto incumbent = std::async(std::launch::async, [&] {
-        BatchCallbacks callbacks;
-        callbacks.on_admitted = [&] { return incumbent_gate.hold(); };
-        return service.generate_batch(0, prompts(10, 2), callbacks);
-    });
+    auto incumbent = start_group(service, incumbent_gate, 0, 2);
     incumbent_gate.wait();
     admissions.wait(2);
 
@@ -227,14 +215,9 @@ void check_paused_cancellation(const Decoder& decoder) {
 
 void check_scalar_reservation(const Decoder& decoder) {
     admissions.clear();
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{false, 2, 0, decoder_default_max_num_batched_tokens}), false);
+    auto service = make_service(decoder, {false, 2, 0, decoder_default_max_num_batched_tokens});
     Gate gate;
-    auto group = std::async(std::launch::async, [&] {
-        BatchCallbacks callbacks;
-        callbacks.on_admitted = [&] { return gate.hold(); };
-        return service.generate_batch(1, prompts(10, 4), callbacks);
-    });
+    auto group = start_group(service, gate, 1, 4);
     gate.wait();
     admissions.wait(2);
     std::promise<void> reserved;
@@ -266,8 +249,7 @@ void check_scalar_reservation(const Decoder& decoder) {
 void check_singleton_owner(const Decoder& decoder) {
     admissions.clear();
     hold_first_lane = true;
-    BatchService service(std::make_unique<SingleDeviceBatchExecutor>(decoder,
-        BatchExecutor::Options{false, 2, 0, decoder_default_max_num_batched_tokens}), false);
+    auto service = make_service(decoder, {false, 2, 0, decoder_default_max_num_batched_tokens});
     std::promise<void> peer_finished;
     auto peer_finished_signal = peer_finished.get_future();
     auto group = std::async(std::launch::async, [&] {
@@ -310,68 +292,27 @@ void check_singleton_owner(const Decoder& decoder) {
 }
 
 namespace sglang {
-
 std::string_view Tokenizer::piece(TokenId, bool) const { std::abort(); }
-
-struct DecoderBatch::State {
-    std::array<int, decoder_batch_max_lanes> tokens{};
-    std::array<int, decoder_batch_max_lanes> generated{};
-};
-
-DecoderBatch::DecoderBatch(const Decoder&, DecoderBatchOptions)
-    : state_(std::make_unique<State>()) {}
-DecoderBatch::~DecoderBatch() = default;
-
-int DecoderBatch::admit(int slot, const std::vector<int>& prompt, const DecoderOptions& options) {
-    require(prompt.size() == 1 && options.max_new_tokens == 2, "Unexpected decoder admission");
-    state_->tokens[slot] = prompt.front();
-    state_->generated[slot] = 0;
-    admissions.add(prompt.front(), slot);
-    return 0;
 }
 
-int DecoderBatch::admit(int slot, std::vector<int>&& prompt, const DecoderOptions& options) {
-    const auto owned = std::move(prompt);
-    return admit(slot, owned, options);
+namespace {
+void script_indexed(Script& script) {
+    script.admit = [](int slot, const auto& prompt, const auto& options, auto media, const Lanes&) {
+        require(media.value_or(0) == 0, "Unexpected multimodal admission");
+        require(prompt.size() == 1 && options.max_new_tokens == 2, "Unexpected decoder admission");
+        admissions.add(prompt.front(), slot);
+        return TokenSequence{prompt.front(), 1000};
+    };
+    script.advance = [](int slot, Lanes& lanes) {
+        const auto& lane = lanes[slot];
+        return slot != 0 || lane.tokens.first != 10 || lane.produced != 1 || !hold_first_lane;
+    };
 }
-
-int DecoderBatch::admit_multimodal(int slot, std::vector<int>&& prompt,
-                                   const DecoderOptions& options,
-                                   const std::vector<DecoderMedia>& media) {
-    require(media.empty(), "Unexpected multimodal admission");
-    return admit(slot, std::move(prompt), options);
-}
-
-void DecoderBatch::cancel(int) {}
-bool DecoderBatch::available() const { return true; }
-void DecoderBatch::reset_prefix_cache() {}
-
-std::array<DecoderBatchStep, decoder_batch_max_lanes>
-DecoderBatch::advance_chunked(const std::array<bool, decoder_batch_max_lanes>& selected,
-                              DecoderBatchStepStats*) {
-    std::array<DecoderBatchStep, decoder_batch_max_lanes> steps{};
-    for (int slot = 0; slot < decoder_batch_max_lanes; ++slot) {
-        if (!selected[slot]) {
-            continue;
-        }
-        if (slot == 0 && state_->tokens[slot] == 10 && state_->generated[slot] == 1 &&
-            hold_first_lane) {
-            continue;
-        }
-        const int count = state_->generated[slot]++;
-        require(count < 2, "Retired lane was advanced");
-        steps[slot].token = state_->tokens[slot] + 1000 * count;
-        steps[slot].decode = count != 0;
-        if (count == 1) {
-            steps[slot].finish_reason = DecoderFinishReason::length;
-        }
-    }
-    return steps;
-}
-
 }
 
 int main(int argc, char** argv) {
+    Script script;
+    script_indexed(script);
     const Decoder decoder({}, 0, false);
     if (argc == 2) {
         std::vector<std::array<std::uint8_t, 16>> devices(2);

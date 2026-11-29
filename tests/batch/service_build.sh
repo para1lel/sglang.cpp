@@ -12,6 +12,7 @@ fi
 
 service_sources=(
     "$tests/service_decoder.cpp"
+    "$tests/fixtures/service_script.cpp"
     "$source"/apps/server/{batch_service,batch_cache}.cpp
     "$source"/apps/server/detail/{batch_service_cache,batch_state,batch_trace,text_stop}.cpp
     "$source"/src/runtime/cache/{lmcache_client,lmcache_group}.cpp

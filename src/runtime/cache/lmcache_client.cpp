@@ -11,11 +11,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <poll.h>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 
@@ -36,6 +38,7 @@ constexpr std::size_t max_namespace = 128;
 constexpr std::uint64_t error_status = 2;
 constexpr std::uint64_t active_status = 4;
 constexpr std::size_t receipt_size = 28;
+constexpr std::size_t admission_size = 36;
 constexpr std::size_t header_size = 16;
 #if defined(SYS_pidfd_open)
 constexpr long pidfd_open_syscall = SYS_pidfd_open;
@@ -95,57 +98,68 @@ void append_key(std::string& output, const LmCacheKey& key) {
     output += key.identity;
 }
 
+class FileDescriptor {
+  public:
+    FileDescriptor(int value, std::string_view operation) : value_(value) {
+        if (value_ < 0)
+            socket_error(operation);
+    }
+    ~FileDescriptor() {
+        close(value_);
+    }
+    FileDescriptor(const FileDescriptor&) = delete;
+    FileDescriptor& operator=(const FileDescriptor&) = delete;
+    FileDescriptor(FileDescriptor&&) = delete;
+    FileDescriptor& operator=(FileDescriptor&&) = delete;
+    int get() const {
+        return value_;
+    }
+
+  private:
+    int value_;
+};
+
 class Connection {
-public:
+  public:
     explicit Connection(const LmCacheConfig& config, int stop_fd = -1)
         : deadline_(Clock::now() + std::chrono::milliseconds(config.timeout_ms)),
+          fd_(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), "socket"),
           stop_fd_(stop_fd) {
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
         std::memcpy(address.sun_path, config.endpoint.c_str(), config.endpoint.size() + 1);
-        fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd_ < 0) socket_error("socket");
-        try {
-            connect_to(address);
-            struct ucred credentials {};
-            socklen_t size = sizeof(credentials);
-            if (getsockopt(fd_, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0) {
-                socket_error("peer credentials");
-            }
-            if (size != sizeof(credentials) || credentials.uid != geteuid()) {
-                transport_error("unexpected daemon user");
-            }
-        } catch (...) {
-            close(fd_);
-            throw;
-        }
+        connect_to(address);
+        struct ucred credentials{};
+        socklen_t size = sizeof(credentials);
+        if (getsockopt(fd_.get(), SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0)
+            socket_error("peer credentials");
+        if (size != sizeof(credentials) || credentials.uid != geteuid())
+            transport_error("unexpected daemon user");
     }
 
-    ~Connection() { close(fd_); }
-    Connection(const Connection&) = delete;
-    Connection& operator=(const Connection&) = delete;
-
-    void disconnect() const noexcept { shutdown(fd_, SHUT_RDWR); }
+    void disconnect() const noexcept {
+        shutdown(fd_.get(), SHUT_RDWR);
+    }
 
     void request(Operation op, std::string_view metadata) const {
         std::array<char, header_size> header{};
         std::copy(magic.begin(), magic.end(), header.begin());
         encode_number(header.data() + 4, 4, static_cast<unsigned>(op));
         encode_number(header.data() + 8, 8, metadata.size());
-        send_all(header.data(), header.size());
-        send_all(metadata.data(), metadata.size());
+        send_all({header.data(), header.size()});
+        send_all(metadata);
     }
 
     std::pair<std::uint64_t, std::uint64_t> response_header() const {
         std::array<char, header_size> header{};
-        read_all(header.data(), header.size());
+        read_all(header);
         const std::string_view frame(header.data(), header.size());
         if (frame.substr(0, 4) != magic) transport_error("invalid daemon frame");
         const auto status = decode_number(frame.substr(4, 4));
         const auto size = decode_number(frame.substr(8, 8));
         if (status == error_status && size <= max_error) {
             std::string detail(size, '\0');
-            read_all(detail.data(), detail.size());
+            read_all(detail);
             transport_error(std::move(detail));
         }
         return {status, size};
@@ -156,35 +170,30 @@ public:
         if (status != 0 || size != expected) transport_error("invalid daemon response");
     }
 
-    LmCacheStatus transfer_response() const {
+    LmCacheStatus transfer_response(LmCacheReceipt* receipt) const {
         const auto [status, size] = response_header();
         if (status == 1 && size == 0) return LmCacheStatus::miss;
         if (status == 3 && size == 0) return LmCacheStatus::declined;
         if (status != 0 || size != receipt_size) transport_error("invalid GPU transfer response");
+        std::array<char, receipt_size> raw{};
+        read_all(raw);
+        if (receipt != nullptr) {
+            const std::string_view frame(raw.data(), raw.size());
+            for (std::size_t family = 0; family < receipt->bytes.size(); ++family)
+                receipt->bytes[family] = decode_number(frame.substr(8 * family, 8));
+            receipt->gqa_written_tokens =
+                static_cast<std::uint32_t>(decode_number(frame.substr(24)));
+        }
         return LmCacheStatus::complete;
     }
 
-    void read_all(void* data, std::size_t bytes) const {
-        auto* next = static_cast<char*>(data);
-        while (bytes != 0) {
-            check_deadline();
-            const ssize_t count = recv(fd_, next, bytes, 0);
-            if (count == 0) transport_error("daemon closed connection");
-            if (count < 0) {
-                if (errno == EINTR) continue;
-                if (errno != EAGAIN && errno != EWOULDBLOCK) socket_error("receive");
-                wait_for(POLLIN);
-                continue;
-            }
-            next += count;
-            bytes -= static_cast<std::size_t>(count);
-        }
+    void read_all(std::span<char> bytes) const {
+        transfer_all(bytes);
     }
 
     void arm_transfer(int process_fd) {
         if (stop_fd_ >= 0) wait_for(POLLOUT);
-        const char armed = 1;
-        send_all(&armed, 1);
+        send_all({"\1", 1});
         deadline_ = Clock::time_point::max();
         process_fd_ = process_fd;
     }
@@ -193,15 +202,15 @@ private:
     void connect_to(const sockaddr_un& address) const {
         for (;;) {
             check_deadline();
-            if (connect(fd_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+            if (connect(fd_.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) ==
+                0)
                 return;
-            }
             if (errno == EINTR) continue;
             if (errno != EINPROGRESS && errno != EALREADY) socket_error("connect");
             wait_for(POLLOUT);
             int error = 0;
             socklen_t size = sizeof(error);
-            if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
+            if (getsockopt(fd_.get(), SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
                 socket_error("connect status");
             }
             if (error == 0) return;
@@ -210,20 +219,34 @@ private:
         }
     }
 
-    void send_all(const void* data, std::size_t bytes) const {
-        auto* next = static_cast<const char*>(data);
-        while (bytes != 0) {
+    void send_all(std::string_view bytes) const {
+        transfer_all(std::span(bytes.data(), bytes.size()));
+    }
+
+    template <typename Byte> void transfer_all(std::span<Byte> bytes) const {
+        constexpr bool writing = std::is_const_v<Byte>;
+        constexpr auto closed = writing ? "daemon stopped receiving" : "daemon closed connection";
+        constexpr auto operation = writing ? "send" : "receive";
+        constexpr short events = writing ? POLLOUT : POLLIN;
+        const auto transfer = [&](std::span<Byte> remaining) {
+            if constexpr (writing)
+                return send(fd_.get(), remaining.data(), remaining.size(), MSG_NOSIGNAL);
+            else
+                return recv(fd_.get(), remaining.data(), remaining.size(), 0);
+        };
+        while (!bytes.empty()) {
             check_deadline();
-            const ssize_t count = send(fd_, next, bytes, MSG_NOSIGNAL);
-            if (count == 0) transport_error("daemon stopped receiving");
+            const auto count = transfer(bytes);
+            if (count == 0)
+                transport_error(closed);
             if (count < 0) {
                 if (errno == EINTR) continue;
-                if (errno != EAGAIN && errno != EWOULDBLOCK) socket_error("send");
-                wait_for(POLLOUT);
+                if (errno != EAGAIN && errno != EWOULDBLOCK)
+                    socket_error(operation);
+                wait_for(events);
                 continue;
             }
-            next += count;
-            bytes -= static_cast<std::size_t>(count);
+            bytes = bytes.subspan(static_cast<std::size_t>(count));
         }
     }
 
@@ -232,8 +255,11 @@ private:
     }
 
     void wait_for(short events) const {
-        std::array<pollfd, 3> wake{{{fd_, events, 0}, {process_fd_, POLLIN, 0},
-                                    {stop_fd_, POLLIN, 0}}};
+        std::array wake{
+            pollfd{fd_.get(), events, 0},
+            pollfd{process_fd_, POLLIN, 0},
+            pollfd{stop_fd_, POLLIN, 0},
+        };
         for (;;) {
             const auto now = Clock::now();
             check_deadline(now);
@@ -251,7 +277,7 @@ private:
     }
 
     Clock::time_point deadline_;
-    int fd_;
+    FileDescriptor fd_;
     int process_fd_ = -1;
     int stop_fd_;
 };
@@ -386,7 +412,7 @@ void append_retention(std::string& output, const PrefixCacheKeys& keys,
 class GpuLease {
 public:
     explicit GpuLease(const Connection& connection) {
-        connection.read_all(admission_.data(), admission_.size());
+        connection.read_all(admission_);
         const auto pid = decode_number(std::string_view(admission_.data() + 32, 4));
         if (pid == 0 || pid > 0x7fffffff) transport_error("invalid daemon process ID");
         pidfd_ = static_cast<int>(syscall(pidfd_open_syscall, static_cast<pid_t>(pid), 0));
@@ -417,38 +443,25 @@ public:
     }
 
 private:
-    std::array<char, 36> admission_{};
-    int pidfd_ = -1;
+  std::array<char, admission_size> admission_{};
+  int pidfd_ = -1;
 };
 
 LmCacheStatus transfer_records(const LmCacheConfig& config, Operation operation,
                                std::string_view metadata, LmCacheReceipt* receipt,
                                int stop_fd = -1) {
     if (receipt) *receipt = {};
-    constexpr std::size_t admission_bytes = 36;
     Connection connection(config, stop_fd);
     connection.request(operation, metadata);
     const auto [admission, size] = connection.response_header();
     if (admission == 3 && size == 0) return LmCacheStatus::declined;
-    if (admission != active_status || size != admission_bytes) {
+    if (admission != active_status || size != admission_size) {
         transport_error("GPU transfer admission rejected");
     }
     const GpuLease lease(connection);
     connection.arm_transfer(lease.process_fd());
     try {
-        const auto status = connection.transfer_response();
-        if (status != LmCacheStatus::complete) return status;
-        std::array<char, receipt_size> raw{};
-        connection.read_all(raw.data(), raw.size());
-        if (receipt) {
-            const std::string_view frame(raw.data(), raw.size());
-            for (std::size_t family = 0; family < receipt->bytes.size(); ++family) {
-                receipt->bytes[family] = decode_number(frame.substr(8 * family, 8));
-            }
-            receipt->gqa_written_tokens =
-                static_cast<std::uint32_t>(decode_number(frame.substr(24)));
-        }
-        return status;
+        return connection.transfer_response(receipt);
     } catch (...) {
         connection.disconnect();
         lease.wait_for_release(config);
@@ -494,9 +507,10 @@ bool LmCacheClient::ready(const std::vector<std::array<std::uint8_t, 16>>& devic
     if (!devices.empty() && status == 3 && size == 0)
         return false;
     if (status != 0 || size != daemon_version.size()) transport_error("unsupported daemon version");
-    std::string version(daemon_version.size(), '\0');
-    connection.read_all(version.data(), version.size());
-    if (version != daemon_version) transport_error("unsupported daemon version");
+    std::array<char, daemon_version.size()> version{};
+    connection.read_all(version);
+    if (std::string_view(version.data(), version.size()) != daemon_version)
+        transport_error("unsupported daemon version");
     return true;
 }
 
@@ -509,12 +523,13 @@ std::vector<bool> LmCacheClient::lookup(const std::vector<LmCacheKey>& keys) con
     const Connection connection(config_);
     connection.request(Operation::lookup, metadata);
     connection.response(keys.size());
-    std::vector<unsigned char> raw(keys.size());
-    connection.read_all(raw.data(), raw.size());
+    std::vector<char> raw(keys.size());
+    connection.read_all(raw);
     std::vector<bool> found;
     found.reserve(keys.size());
     for (const auto byte : raw) {
-        if (byte > 1) transport_error("invalid lookup result");
+        if (byte != '\0' && byte != '\1')
+            transport_error("invalid lookup result");
         found.push_back(byte != 0);
     }
     return found;
@@ -542,7 +557,7 @@ LmCachePrefixDetail LmCacheClient::lookup_prefix(const PrefixCacheKeys& keys, bo
         transport_error("invalid LMCache prefix coverage inventory frame");
     }
     std::string raw(size, '\0');
-    connection.read_all(raw.data(), raw.size());
+    connection.read_all(raw);
     const std::string_view frame(raw.data(), raw.size());
     const auto gqa = decode_number(frame.substr(0, 4));
     const auto draft_rows = decode_number(frame.substr(4, 4));
@@ -598,10 +613,6 @@ void LmCacheClient::reset() const {
     connection.request(Operation::reset, request_prefix(config_));
     connection.response(0);
 }
-
-}   
-
-namespace sglang::decoder {
 
 const LmCacheConfig& LmCacheClient::config() const { return config_; }
 

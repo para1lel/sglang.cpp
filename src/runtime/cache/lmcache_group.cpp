@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <ranges>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -14,15 +15,10 @@ namespace {
 
 int common_kv(const LmCacheClient& client, const std::vector<const PrefixCacheKeys*>& keys,
               const std::vector<LmCachePrefixDetail>& details, bool draft) {
-    const auto coverage = [draft](const LmCachePrefixDetail& detail) {
-        return draft ? detail.draft : detail.gqa;
-    };
-    const auto [lowest, highest] = std::minmax_element(
-        details.begin(), details.end(),
-        [&](const auto& left, const auto& right) { return coverage(left) < coverage(right); });
-    const int limit = coverage(*lowest);
+    const auto coverage = draft ? &LmCachePrefixDetail::draft : &LmCachePrefixDetail::gqa;
+    const auto [limit, maximum] = std::ranges::minmax(details | std::views::transform(coverage));
     const int tail = limit % prefix_gqa_chunk_tokens;
-    if (tail == 0 || limit == coverage(*highest))
+    if (tail == 0 || limit == maximum)
         return limit;
 
     const int base = limit - tail;
@@ -86,11 +82,9 @@ std::vector<RankTransferResult> run_ranks(std::size_t world, const Run& run) {
         }
     }
     run_rank(0);
-    for (std::size_t rank = 1; rank < world; ++rank) {
-        if (workers[rank - 1].joinable()) {
-            workers[rank - 1].join();
-        }
-    }
+    for (auto& worker : workers)
+        if (worker.joinable())
+            worker.join();
     for (const auto& result : results) {
         if (result.error != nullptr)
             std::rethrow_exception(result.error);
@@ -124,12 +118,10 @@ LmCacheStatus finish_ranks(const std::vector<RankTransferResult>& results, LmCac
 LmCacheGroup::LmCacheGroup(LmCacheClient client) : client_(std::move(client)), rank_stores_(1) {
 }
 
-LmCacheGroup::LmCacheGroup(LmCacheConfig config, int world_size)
-    : client_(std::move(config)), world_size_(world_size) {
-    if (world_size_ <= 0) {
+LmCacheGroup::LmCacheGroup(LmCacheConfig config, int world_size) : client_(std::move(config)) {
+    if (world_size <= 0)
         throw std::invalid_argument("Invalid LMCache world size");
-    }
-    rank_stores_ = std::vector<RankStoreCounters>(static_cast<std::size_t>(world_size_));
+    rank_stores_ = std::vector<RankStoreCounters>(static_cast<std::size_t>(world_size));
 }
 
 bool LmCacheGroup::ready() const {
@@ -146,18 +138,16 @@ PrefixCacheRead LmCacheGroup::lookup_prefix(const std::vector<const PrefixCacheK
     if (keys.size() != world) {
         throw std::invalid_argument("LMCache rank key count mismatch");
     }
-    for (int rank = 0; rank < world_size_; ++rank) {
-        if (keys[rank] == nullptr) {
+    for (int rank = 0; rank < world_size(); ++rank) {
+        if (keys[rank] == nullptr)
             throw std::invalid_argument("Missing LMCache rank keys");
-        }
-        if (!keys[rank]->matches_rank(world_size_, rank)) {
+        if (!keys[rank]->matches_rank(world_size(), rank))
             return {};
-        }
     }
-    std::vector<LmCachePrefixDetail> details(world);
-    for (std::size_t rank = 0; rank < world; ++rank) {
-        details[rank] = client_.lookup_prefix(*keys[rank], draft);
-    }
+    std::vector<LmCachePrefixDetail> details;
+    details.reserve(world);
+    for (const auto* rank : keys)
+        details.push_back(client_.lookup_prefix(*rank, draft));
     PrefixCacheRead read;
     read.matched_gqa = common_kv(client_, keys, details, false);
     if (draft)
@@ -190,8 +180,8 @@ PrefixCacheRead LmCacheGroup::lookup_prefix(const std::vector<const PrefixCacheK
 
 std::string LmCacheGroup::prepare_store(int rank, const PrefixCacheKeys& keys,
                                         const PrefixDeviceTransfer& transfer) const {
-    if (rank < 0 || rank >= world_size_ || !keys.matches_rank(world_size_, rank) ||
-        !valid_draft_geometry(transfer.layout, world_size_, rank)) {
+    if (rank < 0 || rank >= world_size() || !keys.matches_rank(world_size(), rank) ||
+        !valid_draft_geometry(transfer.layout, world_size(), rank)) {
         throw std::invalid_argument("Invalid LMCache rank store");
     }
     return client_.prepare_store(keys, transfer);
@@ -286,19 +276,29 @@ LmCacheGroup::transfer_ranked(const std::vector<const PrefixCacheKeys*>& keys,
     if (per_rank != nullptr)
         per_rank->assign(world, LmCacheReceipt{});
     const auto incompatible = store ? LmCacheStatus::declined : LmCacheStatus::miss;
-    for (int rank = 0; rank < world_size_; ++rank) {
+    for (int rank = 0; rank < world_size(); ++rank) {
         if (keys[rank] == nullptr)
             throw std::invalid_argument("Missing LMCache rank keys");
-        if (!keys[rank]->matches_rank(world_size_, rank)) {
+        if (!keys[rank]->matches_rank(world_size(), rank)) {
             return incompatible;
         }
         if (transfers[rank] == nullptr || !same_rank_extent(transfers[rank]->layout, layout) ||
-            !valid_draft_geometry(transfers[rank]->layout, world_size_, rank)) {
+            !valid_draft_geometry(transfers[rank]->layout, world_size(), rank)) {
             throw std::invalid_argument("LMCache transfer extent or draft geometry mismatch");
         }
     }
     const auto transfer_rank = [&](std::size_t rank, LmCacheReceipt* sink) {
-        return transfer_one(rank, *keys[rank], *transfers[rank], *sink, stop_fd, store);
+        if (!store)
+            return client_.retrieve(*keys[rank], *transfers[rank], sink, stop_fd);
+        const auto metadata = client_.prepare_store(*keys[rank], *transfers[rank]);
+        const auto status = client_.store_prepared(metadata, sink, stop_fd);
+        if (status == LmCacheStatus::complete) {
+            auto& totals = rank_stores_[rank];
+            ++totals.stores;
+            for (std::size_t family = 0; family < totals.bytes.size(); ++family)
+                totals.bytes[family] += sink->bytes[family];
+        }
+        return status;
     };
     if (world == 1) {
         LmCacheReceipt local;
@@ -312,28 +312,11 @@ LmCacheGroup::transfer_ranked(const std::vector<const PrefixCacheKeys*>& keys,
     return finish_ranks(run_ranks(world, transfer_rank), receipt, per_rank);
 }
 
-LmCacheStatus LmCacheGroup::transfer_one(std::size_t rank, const PrefixCacheKeys& keys,
-                                         const PrefixDeviceTransfer& transfer,
-                                         LmCacheReceipt& receipt, int stop_fd, bool store) const {
-    if (!store)
-        return client_.retrieve(keys, transfer, &receipt, stop_fd);
-    const auto status =
-        client_.store_prepared(client_.prepare_store(keys, transfer), &receipt, stop_fd);
-    if (status == LmCacheStatus::complete) {
-        auto& totals = rank_stores_[rank];
-        ++totals.stores;
-        for (std::size_t family = 0; family < totals.bytes.size(); ++family) {
-            totals.bytes[family] += receipt.bytes[family];
-        }
-    }
-    return status;
-}
-
 void LmCacheGroup::reset() const {
     client_.reset();
 }
 
 int LmCacheGroup::world_size() const {
-    return world_size_;
+    return static_cast<int>(rank_stores_.size());
 }
 }

@@ -533,3 +533,8 @@ set_toolchains("host-pixi")
 includes("core")
 includes("packages/telemetry")
 includes("packages/service-control")
+includes("packages/http-transport")
+
+target("sglang_json")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+target_end()

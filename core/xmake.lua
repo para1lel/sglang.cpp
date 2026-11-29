@@ -30,3 +30,43 @@ target("sglang_runtime")
     add_syslinks("dl", "pthread", {public = true})
     add_files("src/plugin_*.cpp", "src/semver.cpp")
 target_end()
+
+rule("sglang.composition")
+    after_build(function (target)
+        import("core.base.json")
+
+        local directory = target:targetdir()
+        local plugins = {}
+        for _, dependency in ipairs(target:orderdeps()) do
+            local name = dependency:values("sglang.plugin.name")
+            if name then
+                table.insert(plugins, {name = name, version = dependency:version(),
+                                       path = path.relative(dependency:targetfile(), directory)})
+            end
+        end
+        table.sort(plugins, function (left, right) return left.name < right.name end)
+        local coordinator = target:values("sglang.composition.coordinator")
+        local manifest = json.encode({coordinator = coordinator, plugins = plugins})
+        local filename = target:values("sglang.composition.manifest")
+                         or path.filename(target:targetfile()) .. ".runtime.json"
+        io.writefile(path.join(directory, filename), manifest .. "\n")
+    end)
+    on_install(function (target)
+        local bindir = target:bindir()
+        os.mkdir(bindir)
+        os.cp(target:targetfile(), bindir)
+        for _, dependency in ipairs(target:orderdeps()) do
+            local name = dependency:values("sglang.plugin.name")
+            if name then
+                local relative = path.relative(dependency:targetdir(), target:targetdir())
+                local directory = path.join(bindir, relative)
+                os.mkdir(directory)
+                os.cp(dependency:targetfile(), directory)
+            end
+        end
+        local filename = target:values("sglang.composition.manifest")
+                         or path.filename(target:targetfile()) .. ".runtime.json"
+        os.cp(path.join(target:targetdir(), filename), bindir)
+    end)
+rule_end()
+

@@ -12,7 +12,7 @@ prompt for the configured Qwen checkpoint.
 | --- | --- | --- |
 | HTTP transport | Match the routes, validate the media type, and enqueue requests on the CPU FIFO. | [Route aliases](../apps/server/http.cpp#L419)<!-- prefix: "Tokenization" --> · [Media type](../apps/server/http.cpp#L208)<!-- prefix: "if ((tokeniz" --> · [Queue admission](../apps/server/prefix_controls.cpp#L724)<!-- prefix: "void Connect" --> |
 | Tokenization worker | Validate inputs and encode or decode with the checkpoint tokenizer. | [Request handler](../apps/server/tokenization.cpp#L858)<!-- prefix: "void serve_t" --> · [Tokenizer load](../apps/server/text_completion.cpp#L22)<!-- prefix: "const Tokeni" --> |
-| Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../apps/server/tokenization.cpp#L593)<!-- prefix: "std::vector\u003c" --> · [Renderer](../apps/server/qwen/qwen_chat_template.cpp#L555)<!-- prefix: "std::string " --> |
+| Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../apps/server/tokenization.cpp#L593)<!-- prefix: "std::vector\u003c" --> · [Renderer](../apps/server/qwen/qwen_chat_template.cpp#L528)<!-- prefix: "std::string " --> |
 
 ## Runtime path
 

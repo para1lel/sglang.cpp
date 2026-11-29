@@ -8,7 +8,7 @@ Send `POST /separate_reasoning` with text that already contains model output. Th
 | --- | --- | --- |
 | HTTP reader | Match the path, check the media type, and enqueue the request on the CPU FIFO. | [Path match](../../apps/server/prefix_controls.cpp#L610)<!-- prefix: "if (path == " --> · [Media types](../../apps/server/http.cpp#L224)<!-- prefix: "const auto p" --> · [Dispatch](../../apps/server/prefix_controls.cpp#L612)<!-- prefix: "enqueue_auxi" --> |
 | Request and response | Validate the input, select the parser, and serialize the result. | [Request validation](../../apps/server/parse_function_call.cpp#L144)<!-- prefix: "void separat" --> · [Response writer](../../apps/server/parse_function_call.cpp#L68)<!-- prefix: "void write_s" --> |
-| Qwen3 parser | Split the supplied text at literal reasoning and tool markers. | [Text split](../../apps/server/qwen/qwen_chat_output.cpp#L704)<!-- prefix: "std::optiona" --> · [Pinned SGLang Qwen3 detector](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/parser/reasoning_parser.py#L447)<!-- prefix: "class Qwen3D" --> |
+| Qwen3 parser | Split the supplied text at literal reasoning and tool markers. | [Text split](../../apps/server/qwen/qwen_chat_output.cpp#L700)<!-- prefix: "std::optiona" --> · [Pinned SGLang Qwen3 detector](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/parser/reasoning_parser.py#L447)<!-- prefix: "class Qwen3D" --> |
 
 ## Runtime path
 

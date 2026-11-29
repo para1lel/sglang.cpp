@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 
 namespace sglang::server::qwen_tool_syntax {
 
@@ -62,4 +63,21 @@ void append_float_spelling(std::string& output, std::string_view spelling) {
     }
 }
 
+void append_float(std::string& output, double value) {
+    if (std::isnan(value)) {
+        output += "NaN";
+        return;
+    }
+    if (std::isinf(value)) {
+        output += value < 0 ? "-Infinity" : "Infinity";
+        return;
+    }
+    const auto magnitude = std::abs(value);
+    const auto format = magnitude == 0 || (magnitude >= 1e-4 && magnitude < 1e16)
+                            ? std::chars_format::fixed
+                            : std::chars_format::scientific;
+    char buffer[64];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, format);
+    append_float_spelling(output, {buffer, static_cast<std::size_t>(result.ptr - buffer)});
+}
 }

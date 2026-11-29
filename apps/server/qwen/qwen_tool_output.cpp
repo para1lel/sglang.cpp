@@ -27,10 +27,6 @@ std::string_view string_or(const json::Value* value, std::string_view fallback) 
     return value ? value->string().value_or(fallback) : fallback;
 }
 
-bool starts_with(std::string_view text, std::string_view prefix) {
-    return text.substr(0, prefix.size()) == prefix;
-}
-
 std::string lowercase(std::string_view text) {
     std::string lower(text);
     for (auto& character : lower) {
@@ -213,15 +209,15 @@ Conversion conversion_for(const json::Value& schema) {
     if (type == "boolean" || type == "bool" || type == "binary") {
         return Conversion::boolean;
     }
-    if (starts_with(type, "int") || starts_with(type, "uint") || starts_with(type, "long") ||
-        starts_with(type, "short") || starts_with(type, "unsigned")) {
+    if (type.starts_with("int") || type.starts_with("uint") || type.starts_with("long") ||
+        type.starts_with("short") || type.starts_with("unsigned")) {
         return Conversion::integer;
     }
-    if (starts_with(type, "num") || starts_with(type, "float")) {
+    if (type.starts_with("num") || type.starts_with("float")) {
         return Conversion::number;
     }
-    if (type == "object" || type == "array" || type == "arr" ||
-        starts_with(type, "dict") || starts_with(type, "list")) {
+    if (type == "object" || type == "array" || type == "arr" || type.starts_with("dict") ||
+        type.starts_with("list")) {
         return Conversion::structured;
     }
     if ((type == "string" || type == "str" || type == "text" || type == "varchar" ||
@@ -230,58 +226,6 @@ Conversion conversion_for(const json::Value& schema) {
         return Conversion::structured_union;
     }
     return Conversion::string;
-}
-
-void append_float(std::string& output, double value) {
-    if (std::isnan(value)) {
-        output += "NaN";
-        return;
-    }
-    if (std::isinf(value)) {
-        output += value < 0 ? "-Infinity" : "Infinity";
-        return;
-    }
-    const auto magnitude = std::abs(value);
-    const auto format = magnitude == 0 || (magnitude >= 1e-4 && magnitude < 1e16)
-                            ? std::chars_format::fixed
-                            : std::chars_format::scientific;
-    char buffer[64];
-    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, format);
-    append_float_spelling(output, {buffer, static_cast<std::size_t>(result.ptr - buffer)});
-}
-
-void append_json(std::string& output, const json::Value& value) {
-    if (const auto text = value.string()) {
-        json::append_quoted(output, *text, true);
-    } else if (const auto boolean = value.boolean()) {
-        output += *boolean ? "true" : "false";
-    } else if (const auto integer = value.signed_integer()) {
-        output += std::to_string(*integer);
-    } else if (const auto integer = value.unsigned_integer()) {
-        output += std::to_string(*integer);
-    } else if (const auto* integer = value.wide_integer()) {
-        output += integer->digits;
-    } else if (const auto number = value.number()) {
-        append_float(output, *number);
-    } else if (const auto* array = value.array()) {
-        output += '[';
-        for (const auto& element : *array) {
-            if (&element != &array->front()) output += ", ";
-            append_json(output, element);
-        }
-        output += ']';
-    } else if (const auto* object = value.ordered_object()) {
-        output += '{';
-        for (const auto& entry : *object) {
-            if (&entry != &object->front()) output += ", ";
-            json::append_quoted(output, entry.first, true);
-            output += ": ";
-            append_json(output, entry.second);
-        }
-        output += '}';
-    } else {
-        output += "null";
-    }
 }
 
 bool digit(char character) {
@@ -405,11 +349,12 @@ std::string format_parameters(std::string_view text, Properties* properties) {
         if (start == text.npos) break;
         text.remove_prefix(start + parameter_open.size());
         auto end = text.find('<');
-        while (end != text.npos && !starts_with(text.substr(end), parameter_close) &&
-               !starts_with(text.substr(end), parameter_open)) {
+        while (end != std::string_view::npos && !text.substr(end).starts_with(parameter_close) &&
+               !text.substr(end).starts_with(parameter_open)) {
             end = text.find('<', end + 1);
         }
-        const bool closed = end != text.npos && starts_with(text.substr(end), parameter_close);
+        const bool closed =
+            end != std::string_view::npos && text.substr(end).starts_with(parameter_close);
         if (end == std::string_view::npos && !text.empty() && text.back() == '\n') {
             text.remove_suffix(1);
         }
@@ -440,7 +385,8 @@ std::string format_parameters(std::string_view text, Properties* properties) {
         }
         append_parameter(result, value, parameter);
     }
-    return result + '}';
+    result += '}';
+    return result;
 }
 
 void append_calls(std::string& output, std::size_t& index, std::string_view text,
@@ -489,7 +435,8 @@ std::string parse_text(std::string_view text, bool has_tools, ToolSchemas& schem
         }
         if (!closed) append_calls(response, index, text, schemas);
     }
-    return response + "]}";
+    response += "]}";
+    return response;
 }
 
 }

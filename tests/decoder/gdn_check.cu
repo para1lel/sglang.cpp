@@ -691,8 +691,11 @@ extern "C" cudaError_t __wrap_cudaLaunchKernel(const void* function, dim3 grid, 
 #endif
         if (kernel.find("gdn_prefill_recur") != std::string_view::npos) {
             if (trace_launches) {
-                recurrent_launches.emplace_back(
-                    kernel.find("gdn_prefill_recur_paired") != std::string_view::npos, block.x);
+                const bool paired = kernel.contains("EEELb1ELb");
+                if (!paired && !kernel.contains("EEELb0ELb")) {
+                    throw std::runtime_error("Unrecognized GDN recurrence specialization");
+                }
+                recurrent_launches.emplace_back(paired, block.x);
             }
             if (recurrence_start) {
                 check(cudaEventRecord(recurrence_start, stream));

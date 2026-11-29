@@ -32,20 +32,22 @@ struct Segments {
 
 using gdn_prefill::SegmentCheckpoints;
 
-enum class Recurrence { unstaged, staged, two_frames, three_frames };
+struct Launch {
+    const void* prepare;
+    const void* recurrent;
+    int shared_heads;
+    int value_tiles;
+    int threads;
+    int shared_bytes;
+};
 
 template <typename S = GdnFull>
 bool eligible(int count, const void* scratch, std::size_t bytes);
 
-template <typename S = GdnFull>
-cudaError_t configure(bool& enabled, bool grouped = false, Recurrence* recurrence = nullptr,
-                      bool checkpoints = false);
+template <typename S>
+cudaError_t configure(Launch& launch, bool grouped, bool stage_values, bool checkpoints);
 
-template <typename S = GdnFull>
-cudaError_t launch(Segment segment, cudaStream_t stream, Recurrence recurrence,
-                   gdn_prefill::Checkpoints* checkpoints = nullptr);
-
-template <typename S = GdnFull>
-cudaError_t launch_segments(Segments segments, int count, int max_rows, cudaStream_t stream,
-                            SegmentCheckpoints* checkpoints = nullptr);
+template <typename S>
+cudaError_t launch(Segments& segments, gdn_prefill::SegmentExtent extent, const Launch& kernels,
+                   cudaStream_t stream, SegmentCheckpoints* checkpoints);
 }

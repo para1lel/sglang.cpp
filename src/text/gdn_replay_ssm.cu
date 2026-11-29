@@ -233,38 +233,34 @@ __global__ void convolve(const __grid_constant__ Jobs jobs, int max_rows,
     }
 }
 
+template <int Width>
+__device__ void load_history_plane(Cursor cursor, int count, const float* input, int stride,
+                                   float (*output)[Width]) {
+    const auto elements = static_cast<unsigned int>(count * Width);
+    for (auto index = threadIdx.x; index < elements; index += blockDim.x) {
+        const int row = static_cast<int>(index / Width);
+        const int column = static_cast<int>(index % Width);
+        output[row][column] = input[(slot(cursor, row) * stride) + column];
+    }
+}
+
+struct HistoryColumns {
+    int head;
+    int feature;
+};
+
 template <typename S>
-__device__ void load_history_weights(State state, Cursor cursor, int head, HistoryTile& history,
-                                     int count) {
+__device__ void load_history(State state, Cursor cursor, HistoryColumns columns, int count,
+                             HistoryTile& history) {
     const auto row = threadIdx.x;
     if (row < static_cast<unsigned int>(count)) {
-        const int append = slot(cursor, static_cast<int>(row));
-        history.decay[row] = state.decay[append * S::value_heads + head];
+        const int stored_row = slot(cursor, static_cast<int>(row)) * S::value_heads;
+        history.decay[row] = state.decay[stored_row + columns.head];
     }
-}
-
-template <typename S>
-__device__ void load_history_keys(State state, Cursor cursor, int head, HistoryTile& history,
-                                  int count) {
-    const int key_group = head / S::heads_per_qk * head_dim;
-    const auto elements = static_cast<unsigned int>(count * head_dim);
-    for (auto index = threadIdx.x; index < elements; index += blockDim.x) {
-        const int row = static_cast<int>(index / head_dim);
-        const int key = static_cast<int>(index % head_dim);
-        history.keys[row][key] = state.keys[slot(cursor, row) * S::qk_width + key_group + key];
-    }
-}
-
-template <typename S>
-__device__ void load_history_updates(State state, Cursor cursor, int feature, HistoryTile& history,
-                                     int count) {
-    const auto elements = static_cast<unsigned int>(count * tile_values);
-    for (auto index = threadIdx.x; index < elements; index += blockDim.x) {
-        const int row = static_cast<int>(index / tile_values);
-        const int val = static_cast<int>(index % tile_values);
-        history.updates[row][val] =
-            state.updates[slot(cursor, row) * S::value_width + feature + val];
-    }
+    const int key_group = columns.head / S::heads_per_qk * head_dim;
+    load_history_plane(cursor, count, state.keys + key_group, S::qk_width, history.keys);
+    load_history_plane(cursor, count, state.updates + columns.feature, S::value_width,
+                       history.updates);
 }
 
 __device__ void read_held(float (&held)[values_per_warp][key_parts], const float* anchor,
@@ -429,9 +425,7 @@ __global__ void recurrent(const __grid_constant__ Jobs jobs, int max_rows, TextG
     __shared__ HistoryTile history;
     __shared__ DraftTile<Rows> draft;
     float held[values_per_warp][key_parts];
-    load_history_weights<S>(state, cursor, head, history, cursor.committed);
-    load_history_keys<S>(state, cursor, head, history, cursor.committed);
-    load_history_updates<S>(state, cursor, feature, history, cursor.committed);
+    load_history<S>(state, cursor, {head, feature}, cursor.committed, history);
     load_draft_gates<S>(job, cursor, weights, draft, head, tile == 0);
     load_draft_qk<S>(job, cursor, head / S::heads_per_qk * head_dim, draft);
     read_held(held, anchor, lane);
@@ -548,10 +542,8 @@ __global__ void materialize_recurrent(State state, TextGdnState destination, int
     const int offset = (feature + value) * head_dim;
     __shared__ HistoryTile history;
     float held[values_per_warp][key_parts];
-    load_history_weights<S>(state, cursor, head, history, count);
-    load_history_keys<S>(state, cursor, head, history, count);
+    load_history<S>(state, cursor, {head, feature}, count, history);
     read_held(held, state.checkpoint.recurrent + offset, lane);
-    load_history_updates<S>(state, cursor, feature, history, count);
     __syncthreads();
     replay_committed(held, value, history, 0, count);
     write_held(held, destination.recurrent + offset, lane);

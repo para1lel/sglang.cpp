@@ -51,9 +51,6 @@ struct RowChannel {
 };
 
 template <typename S>
-__device__ __nv_bfloat16 convolve(RawInput input, const __nv_bfloat16* weights, RowChannel point);
-
-template <typename S>
 __device__ void finish_history(int token_count, RawInput input, __nv_bfloat16* final_history,
                                int feature);
 
@@ -95,23 +92,14 @@ bool pack_checkpoints(int rows, TextGdnState active, TextGdnPrefillCheckpoints i
                       Checkpoints& result);
 
 template <typename S>
-cudaError_t launch_prepare(int rows, const __nv_bfloat16* qkv, const __nv_bfloat16* history,
-                           TextGdnWeights weights, const __nv_bfloat16* a, const __nv_bfloat16* b,
-                           __nv_bfloat16* workspace, float2* gates, cudaStream_t stream);
+cudaError_t launch_prepare(Segments& segments, SegmentExtent extent, TextGdnWeights weights,
+                           bool normalize, cudaStream_t stream);
 
 template <typename S>
-cudaError_t launch_prepare_segments(Segments& segments, SegmentExtent extent,
-                                    TextGdnWeights weights, cudaStream_t stream);
+cudaError_t launch_history(Segments& segments, int count, SegmentCheckpoints& checkpoints,
+                           cudaStream_t stream);
 
 template <typename S>
-cudaError_t launch_history(const __nv_bfloat16* qkv, const __nv_bfloat16* history,
-                           Checkpoints& checkpoints, cudaStream_t stream);
-
-template <typename S>
-cudaError_t launch_history_segments(Segments& segments, int count, SegmentCheckpoints& checkpoints,
-                                    cudaStream_t stream);
-
-template <typename S>
-cudaError_t launch_recur(int rows, __nv_bfloat16* workspace, float2* gates, float* recurrent,
+cudaError_t launch_recur(Segment& segment, TextGdnMode mode, TextGdnWeights weights,
                          __nv_bfloat16* observable, cudaStream_t stream, Checkpoints* checkpoints);
 }

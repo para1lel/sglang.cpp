@@ -189,7 +189,6 @@ namespace warp_mma {
 constexpr int columns = 8;
 constexpr int block_warps = 8;
 constexpr int block_threads = block_warps * 32;
-constexpr int warp_value_tiles = dimension / (columns * block_warps);
 constexpr int matrix_stride = rows + vector_elements;
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -750,56 +749,42 @@ bool eligible(int count, const void* scratch, std::size_t bytes) {
            reinterpret_cast<std::uintptr_t>(scratch) % alignof(Matrices) == 0;
 }
 
-template <typename S>
-constexpr int recurrence_warps = std::is_same_v<S, GdnLocal> ? 4 : warp_mma::block_warps;
-
-template <typename S, bool StageValues = false, int PipelineSlots = 0>
-static const void* recurrence_kernel(bool checkpoints) {
-    constexpr int warps = recurrence_warps<S>;
+template <typename S, bool Grouped, bool StageValues = false, int PipelineSlots = 0>
+static Launch recurrence_launch(bool checkpoints) {
     constexpr bool local = std::is_same_v<S, GdnLocal>;
-    return checkpoints
-               ? reinterpret_cast<const void*>(
-                     warp_mma::recur_warp_checkpoints<S, warps, local, StageValues, PipelineSlots>)
-               : reinterpret_cast<const void*>(
-                     warp_mma::recur_warp<S, warps, local, StageValues, PipelineSlots>);
-}
-
-template <typename S, bool StageValues = false, int PipelineSlots = 0>
-static cudaError_t configure_kernel(bool checkpoints, int bytes) {
-    return cudaFuncSetAttribute(recurrence_kernel<S, StageValues, PipelineSlots>(checkpoints),
-                                cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-}
-
-static cudaError_t configure_local(bool& enabled, int device, Recurrence& recurrence,
-                                   bool checkpoints) {
-    int shared_limit = 0;
-    const auto status =
-        cudaDeviceGetAttribute(&shared_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    if (status != cudaSuccess) {
-        return status;
+    constexpr int warps = Grouped || !local ? warp_mma::block_warps : 4;
+    constexpr int heads = Grouped || StageValues ? S::heads_per_qk : 1;
+    constexpr int frame_bytes[] = {0, 0, warp_mma::two_frame_bytes, warp_mma::three_frame_bytes};
+    constexpr int ordinary_bytes =
+        StageValues ? warp_mma::value_dynamic_bytes : warp_mma::dynamic_bytes;
+    const void* prepare_kernel = nullptr;
+    const void* recurrent = nullptr;
+    if constexpr (Grouped) {
+        prepare_kernel = reinterpret_cast<const void*>(prepare_segments<S>);
+        recurrent = checkpoints
+                        ? reinterpret_cast<const void*>(warp_mma::recur_segment_checkpoints<S>)
+                        : reinterpret_cast<const void*>(warp_mma::recur_segments<S>);
+    } else {
+        prepare_kernel = reinterpret_cast<const void*>(prepare<S, heads>);
+        recurrent =
+            checkpoints
+                ? reinterpret_cast<const void*>(
+                      warp_mma::recur_warp_checkpoints<S, warps, local, StageValues, PipelineSlots>)
+                : reinterpret_cast<const void*>(
+                      warp_mma::recur_warp<S, warps, local, StageValues, PipelineSlots>);
     }
-    if (shared_limit < warp_mma::local_shared_bytes) {
-        enabled = false;
-        return cudaSuccess;
-    }
-    if (recurrence == Recurrence::unstaged || shared_limit < warp_mma::value_shared_bytes) {
-        recurrence = Recurrence::unstaged;
-        return configure_kernel<GdnLocal>(checkpoints, warp_mma::dynamic_bytes);
-    }
-    if (shared_limit >= warp_mma::three_frame_shared_bytes) {
-        recurrence = Recurrence::three_frames;
-        return configure_kernel<GdnLocal, true, 3>(checkpoints, warp_mma::three_frame_bytes);
-    }
-    if (shared_limit >= warp_mma::two_frame_shared_bytes) {
-        recurrence = Recurrence::two_frames;
-        return configure_kernel<GdnLocal, true, 2>(checkpoints, warp_mma::two_frame_bytes);
-    }
-    recurrence = Recurrence::staged;
-    return configure_kernel<GdnLocal, true>(checkpoints, warp_mma::value_dynamic_bytes);
+    return {
+        prepare_kernel,
+        recurrent,
+        heads,
+        dimension / (warp_mma::columns * warps),
+        warps * (PipelineSlots != 0 ? 64 : 32),
+        PipelineSlots != 0 ? frame_bytes[PipelineSlots] : ordinary_bytes,
+    };
 }
 
 template <typename S>
-cudaError_t configure(bool& enabled, bool grouped, Recurrence* recurrence, bool checkpoints) {
+cudaError_t configure(Launch& launch, bool grouped, bool stage_values, bool checkpoints) {
     int device = 0, major = 0, minor = 0;
     auto status = cudaGetDevice(&device);
     if (status == cudaSuccess) {
@@ -808,64 +793,66 @@ cudaError_t configure(bool& enabled, bool grouped, Recurrence* recurrence, bool 
     if (status == cudaSuccess) {
         status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
     }
-    if (status != cudaSuccess) {
+    if (status != cudaSuccess || major != 10 || minor != 0) {
         return status;
     }
-    enabled = major == 10 && minor == 0;
-    if (!enabled) {
-        return cudaSuccess;
-    }
-    if (grouped) {
-        const void* kernel =
-            checkpoints ? reinterpret_cast<const void*>(warp_mma::recur_segment_checkpoints<S>)
-                        : reinterpret_cast<const void*>(warp_mma::recur_segments<S>);
-        return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    warp_mma::dynamic_bytes);
-    }
+    launch = grouped ? recurrence_launch<S, true>(checkpoints)
+                     : recurrence_launch<S, false>(checkpoints);
     if constexpr (std::is_same_v<S, GdnLocal>) {
-        if (recurrence) {
-            return configure_local(enabled, device, *recurrence, checkpoints);
+        if (!grouped) {
+            int limit = 0;
+            status =
+                cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+            if (status != cudaSuccess || limit < warp_mma::local_shared_bytes) {
+                launch = {};
+                return status;
+            }
+            if (stage_values && limit >= warp_mma::three_frame_shared_bytes) {
+                launch = recurrence_launch<S, false, true, 3>(checkpoints);
+            } else if (stage_values && limit >= warp_mma::two_frame_shared_bytes) {
+                launch = recurrence_launch<S, false, true, 2>(checkpoints);
+            } else if (stage_values && limit >= warp_mma::value_shared_bytes) {
+                launch = recurrence_launch<S, false, true>(checkpoints);
+            }
         }
     }
-    return configure_kernel<S>(checkpoints, warp_mma::dynamic_bytes);
+    return cudaFuncSetAttribute(launch.recurrent, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                launch.shared_bytes);
 }
 
-template <typename S, bool StageValues, int PipelineSlots = 0>
-static cudaError_t enqueue_chunk(Segment& segment, cudaStream_t stream,
-                                 gdn_prefill::Checkpoints* points) {
+template <typename S>
+static cudaError_t enqueue_chunk(Segments& segments, gdn_prefill::SegmentExtent extent,
+                                 const Launch& kernels, cudaStream_t stream,
+                                 SegmentCheckpoints* points, bool grouped) {
+    auto& segment = segments.values[0];
+    auto* convolved = static_cast<void*>(&segment.convolved);
+    auto* matrices = static_cast<void*>(&segment.matrices);
     void* prepare_args[] = {
         &segment.count,
-        static_cast<void*>(&segment.convolved),
+        convolved,
         static_cast<void*>(&segment.gates),
-        static_cast<void*>(&segment.matrices),
+        matrices,
     };
-    constexpr int shared_heads = StageValues ? S::heads_per_qk : 1;
-    const auto status =
-        cudaLaunchKernel(prepare<S, shared_heads>,
-                         dim3(S::value_heads / shared_heads, (segment.count + rows - 1) / rows),
-                         dim3(threads * shared_heads), prepare_args, 0, stream);
+    void* recur_args[] = {
+        &segment.count,
+        convolved,
+        matrices,
+        static_cast<void*>(&segment.recurrent),
+        static_cast<void*>(&segment.observable),
+        points ? &points->values[0] : nullptr,
+    };
+    void* batch_args[] = {&segments, points};
+    const auto chunks = (extent.max_rows + rows - 1) / rows;
+    const auto status = cudaLaunchKernel(
+        kernels.prepare, dim3(S::value_heads / kernels.shared_heads, chunks, extent.count),
+        dim3(threads * kernels.shared_heads), grouped ? batch_args : prepare_args, 0, stream);
     if (status != cudaSuccess) {
         return status;
     }
-    constexpr int recurrence_threads = recurrence_warps<S> * (PipelineSlots != 0 ? 64 : 32);
-    constexpr int frame_bytes[] = {0, 0, warp_mma::two_frame_bytes, warp_mma::three_frame_bytes};
-    constexpr int ordinary_bytes =
-        StageValues ? warp_mma::value_dynamic_bytes : warp_mma::dynamic_bytes;
-    constexpr int shared = PipelineSlots != 0 ? frame_bytes[PipelineSlots] : ordinary_bytes;
-    void* recur_args[] = {
-        &segment.count,
-        static_cast<void*>(&segment.convolved),
-        static_cast<void*>(&segment.matrices),
-        static_cast<void*>(&segment.recurrent),
-        static_cast<void*>(&segment.observable),
-        points,
-    };
     return cudaLaunchKernel(
-        recurrence_kernel<S, StageValues, PipelineSlots>(points != nullptr),
-        dim3(S::value_heads, dimension / (warp_mma::columns * recurrence_warps<S>)),
-        dim3(recurrence_threads), recur_args, shared, stream);
+        kernels.recurrent, dim3(S::value_heads, kernels.value_tiles, extent.count),
+        dim3(kernels.threads), grouped ? batch_args : recur_args, kernels.shared_bytes, stream);
 }
-
 template <typename S>
 static Segment interior_prefix(const Segment& segment, TextGdnPrefillCheckpoint point) {
     if (point.rows >= segment.count || point.rows % rows == 0) {
@@ -882,86 +869,31 @@ static Segment interior_prefix(const Segment& segment, TextGdnPrefillCheckpoint 
     };
 }
 
-template <typename S, bool StageValues, int PipelineSlots = 0>
-static cudaError_t launch_chunk(Segment segment, cudaStream_t stream,
-                                gdn_prefill::Checkpoints* points) {
-    auto status = enqueue_chunk<S, StageValues, PipelineSlots>(segment, stream, points);
-    if (status != cudaSuccess || !points) {
-        return status;
-    }
-    gdn_prefill::Checkpoints empty{};
-    for (int index = 0; index < points->count; ++index) {
-        auto prefix = interior_prefix<S>(segment, points->values[index]);
-        if (prefix.count != 0) {
-            status = enqueue_chunk<S, StageValues, PipelineSlots>(prefix, stream, &empty);
-            if (status != cudaSuccess) {
-                return status;
-            }
-        }
-    }
-    return cudaSuccess;
-}
-
 template <typename S>
-cudaError_t launch(Segment segment, cudaStream_t stream, Recurrence recurrence,
-                   gdn_prefill::Checkpoints* checkpoints) {
-    if constexpr (std::is_same_v<S, GdnLocal>) {
-        if (recurrence == Recurrence::three_frames) {
-            return launch_chunk<S, true, 3>(segment, stream, checkpoints);
-        }
-        if (recurrence == Recurrence::two_frames) {
-            return launch_chunk<S, true, 2>(segment, stream, checkpoints);
-        }
-        if (recurrence == Recurrence::staged) {
-            return launch_chunk<S, true>(segment, stream, checkpoints);
-        }
-    }
-    return launch_chunk<S, false>(segment, stream, checkpoints);
-}
-
-template <typename S>
-static cudaError_t enqueue_segments(Segments& segments, gdn_prefill::SegmentExtent extent,
-                                    cudaStream_t stream, SegmentCheckpoints* points) {
-    void* args[] = {&segments, points};
-    const auto chunks = (extent.max_rows + rows - 1) / rows;
-    const auto status =
-        cudaLaunchKernel(prepare_segments<S>, dim3(S::qk_heads, chunks, extent.count),
-                         dim3(threads * S::heads_per_qk), args, 0, stream);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    const void* kernel = points != nullptr
-                             ? reinterpret_cast<const void*>(warp_mma::recur_segment_checkpoints<S>)
-                             : reinterpret_cast<const void*>(warp_mma::recur_segments<S>);
-    return cudaLaunchKernel(kernel, dim3(S::value_heads, warp_mma::warp_value_tiles, extent.count),
-                            dim3(warp_mma::block_threads), args, warp_mma::dynamic_bytes, stream);
-}
-
-template <typename S>
-cudaError_t launch_segments(Segments segments, int count, int max_rows, cudaStream_t stream,
-                            SegmentCheckpoints* checkpoints) {
-    auto status = enqueue_segments<S>(segments, {count, max_rows}, stream, checkpoints);
+cudaError_t launch(Segments& segments, gdn_prefill::SegmentExtent extent, const Launch& kernels,
+                   cudaStream_t stream, SegmentCheckpoints* checkpoints) {
+    const bool grouped = extent.count > 1;
+    auto status = enqueue_chunk<S>(segments, extent, kernels, stream, checkpoints, grouped);
     if (status != cudaSuccess || !checkpoints) {
         return status;
     }
     SegmentCheckpoints empty{};
-    for (int index = 0; index < text_gdn_max_prefill_checkpoints; ++index) {
+    const int count = grouped ? text_gdn_max_prefill_checkpoints : checkpoints->values[0].count;
+    for (int index = 0; index < count; ++index) {
         Segments prefixes{};
-        int pending = 0;
-        int longest = 0;
-        for (int lane = 0; lane < count; ++lane) {
+        gdn_prefill::SegmentExtent pending{};
+        for (int lane = 0; lane < extent.count; ++lane) {
             const auto& points = checkpoints->values[lane];
-            if (index >= points.count) {
-                continue;
-            }
-            const auto prefix = interior_prefix<S>(segments.values[lane], points.values[index]);
-            if (prefix.count != 0) {
-                prefixes.values[pending++] = prefix;
-                longest = std::max(longest, prefix.count);
+            if (index < points.count) {
+                const auto prefix = interior_prefix<S>(segments.values[lane], points.values[index]);
+                if (prefix.count != 0) {
+                    prefixes.values[pending.count++] = prefix;
+                    pending.max_rows = std::max(pending.max_rows, prefix.count);
+                }
             }
         }
-        if (pending != 0) {
-            status = enqueue_segments<S>(prefixes, {pending, longest}, stream, &empty);
+        if (pending.count != 0) {
+            status = enqueue_chunk<S>(prefixes, pending, kernels, stream, &empty, grouped);
             if (status != cudaSuccess) {
                 return status;
             }
@@ -972,14 +904,12 @@ cudaError_t launch_segments(Segments segments, int count, int max_rows, cudaStre
 
 template bool eligible<GdnFull>(int, const void*, std::size_t);
 template bool eligible<GdnLocal>(int, const void*, std::size_t);
-template cudaError_t configure<GdnFull>(bool&, bool, Recurrence*, bool);
-template cudaError_t configure<GdnLocal>(bool&, bool, Recurrence*, bool);
-template cudaError_t launch<GdnFull>(Segment, cudaStream_t, Recurrence, gdn_prefill::Checkpoints*);
-template cudaError_t launch<GdnLocal>(Segment, cudaStream_t, Recurrence, gdn_prefill::Checkpoints*);
-template cudaError_t launch_segments<GdnFull>(Segments, int, int, cudaStream_t,
-                                              SegmentCheckpoints*);
-template cudaError_t launch_segments<GdnLocal>(Segments, int, int, cudaStream_t,
-                                               SegmentCheckpoints*);
+template cudaError_t configure<GdnFull>(Launch&, bool, bool, bool);
+template cudaError_t configure<GdnLocal>(Launch&, bool, bool, bool);
+template cudaError_t launch<GdnFull>(Segments&, gdn_prefill::SegmentExtent, const Launch&,
+                                     cudaStream_t, SegmentCheckpoints*);
+template cudaError_t launch<GdnLocal>(Segments&, gdn_prefill::SegmentExtent, const Launch&,
+                                      cudaStream_t, SegmentCheckpoints*);
 }
 
 std::size_t sglang::text_gdn_local_chunk_scratch_bytes(int rows) {

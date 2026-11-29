@@ -3,6 +3,7 @@
 #include "sglang/text/gdn_local.h"
 
 #include <algorithm>
+#include <type_traits>
 
 namespace sglang::gdn_prefill {
 __device__ __inline_hint__ float warp_sum(float value) {
@@ -114,19 +115,11 @@ static __device__ __forceinline__ void convolve_rows(RawInput input, const __nv_
     }
 }
 
-template <typename S>
-__device__ __nv_bfloat16 convolve(RawInput input, const __nv_bfloat16* weights, RowChannel point) {
-    __nv_bfloat16 mixed[1];
-    convolve_rows<S>(input, weights, point, mixed);
-    return mixed[0];
-}
-
-template <typename S, int Rows>
-static __device__ __forceinline__ void prepare_rows(RawInput input, TextGdnWeights weights,
-                                                    const __nv_bfloat16* a, const __nv_bfloat16* b,
-                                                    __nv_bfloat16* convolved, float2* gates) {
+template <typename S, int Rows, bool Normalize>
+static __device__ __forceinline__ void prepare_rows(const Segment& segment,
+                                                    TextGdnWeights weights) {
     constexpr int conv_blocks_per_token = S::qkv_width / conv_threads;
-    constexpr int blocks_per_group = conv_blocks_per_token + 1;
+    constexpr int blocks_per_group = conv_blocks_per_token + Normalize;
     constexpr int warps = conv_threads / warp_size;
     const int first = (blockIdx.x / blocks_per_group) * Rows;
     const int block = blockIdx.x % blocks_per_group;
@@ -138,7 +131,8 @@ static __device__ __forceinline__ void prepare_rows(RawInput input, TextGdnWeigh
 #pragma unroll
             for (int row = 0; row < Rows; ++row) {
                 const int index = (first + row) * S::value_heads + feature;
-                gates[index] = gated_decay({negative_a, dt_bias}, {a[index], b[index]});
+                segment.gates[index] =
+                    gated_decay({negative_a, dt_bias}, {segment.a[index], segment.b[index]});
             }
         }
         return;
@@ -146,8 +140,9 @@ static __device__ __forceinline__ void prepare_rows(RawInput input, TextGdnWeigh
 
     const int channel = (block * conv_threads) + feature;
     __nv_bfloat16 mixed[Rows];
-    convolve_rows<S>(input, weights.convolution, {first, channel}, mixed);
-    if (channel < 2 * S::qk_width) {
+    convolve_rows<S>({segment.qkv, segment.state.history}, weights.convolution, {first, channel},
+                     mixed);
+    if (Normalize && channel < 2 * S::qk_width) {
         __shared__ float warp_squares[Rows][warps];
 #pragma unroll
         for (int row = 0; row < Rows; ++row) {
@@ -171,15 +166,9 @@ static __device__ __forceinline__ void prepare_rows(RawInput input, TextGdnWeigh
     }
 #pragma unroll
     for (int row = 0; row < Rows; ++row) {
-        convolved[static_cast<std::size_t>(first + row) * S::qkv_width + channel] = mixed[row];
+        segment.workspace[static_cast<std::size_t>(first + row) * S::qkv_width + channel] =
+            mixed[row];
     }
-}
-
-template <typename S, int Rows>
-static __global__ void gdn_prefill_prepare(RawInput input, TextGdnWeights weights,
-                                           const __nv_bfloat16* a, const __nv_bfloat16* b,
-                                           __nv_bfloat16* convolved, float2* gates) {
-    prepare_rows<S, Rows>(input, weights, a, b, convolved, gates);
 }
 
 template <typename S>
@@ -193,47 +182,92 @@ __device__ void finish_history(int token_count, RawInput input, __nv_bfloat16* f
 }
 
 namespace {
-template <typename S>
-__global__ void gdn_prepare_segments(const __grid_constant__ Segments segments,
-                                     TextGdnWeights weights) {
-    constexpr int conv_blocks_per_token = S::qkv_width / conv_threads;
-    const auto& segment = segments.values[blockIdx.z];
-    constexpr int blocks_per_row_group = conv_blocks_per_token + 1;
-    if (static_cast<int>(blockIdx.x) <
-        (segment.rows / prefill_rows_per_block) * blocks_per_row_group) {
-        prepare_rows<S, prefill_rows_per_block>({segment.qkv, segment.state.history}, weights,
-                                                segment.a, segment.b, segment.workspace,
-                                                segment.gates);
+template <bool Grouped> using LaunchSegments = std::conditional_t<Grouped, Segments, Segment>;
+
+template <typename S, int Rows, bool Grouped, bool Normalize = true>
+__global__ void gdn_prefill_prepare(const __grid_constant__ LaunchSegments<Grouped> segments,
+                                    TextGdnWeights weights) {
+    if constexpr (Grouped) {
+        const auto& segment = segments.values[blockIdx.z];
+        constexpr int blocks = S::qkv_width / conv_threads + Normalize;
+        if (static_cast<int>(blockIdx.x) < segment.rows / Rows * blocks) {
+            prepare_rows<S, Rows, Normalize>(segment, weights);
+        }
+    } else {
+        prepare_rows<S, Rows, Normalize>(segments, weights);
     }
 }
 
-template <typename S>
-__global__ void gdn_checkpoint_history(RawInput input,
-                                       const __grid_constant__ Checkpoints checkpoints) {
-    const auto& point = checkpoints.values[blockIdx.y];
-    finish_history<S>(point.rows, input, point.state.history,
+template <bool Grouped>
+using LaunchCheckpoints = std::conditional_t<Grouped, SegmentCheckpoints, Checkpoints>;
+
+template <typename S, bool Grouped>
+__global__ void gdn_checkpoint_history(const __grid_constant__ LaunchSegments<Grouped> segments,
+                                       const __grid_constant__ LaunchCheckpoints<Grouped> checks) {
+    const Segment* segment = nullptr;
+    const Checkpoints* points = nullptr;
+    if constexpr (Grouped) {
+        segment = &segments.values[blockIdx.z];
+        points = &checks.values[blockIdx.z];
+        if (static_cast<int>(blockIdx.y) >= points->count) {
+            return;
+        }
+    } else {
+        segment = &segments;
+        points = &checks;
+    }
+    const auto& point = points->values[blockIdx.y];
+    finish_history<S>(point.rows, {segment->qkv, segment->state.history}, point.state.history,
                       (static_cast<int>(blockIdx.x) * conv_threads) +
                           static_cast<int>(threadIdx.x));
 }
 
-template <typename S>
-__global__ void
-gdn_checkpoint_segment_history(const __grid_constant__ Segments segments,
-                               const __grid_constant__ SegmentCheckpoints checkpoints) {
-    const auto& points = checkpoints.values[blockIdx.z];
-    if (static_cast<int>(blockIdx.y) < points.count) {
-        const auto& segment = segments.values[blockIdx.z];
-        const auto& point = points.values[blockIdx.y];
-        finish_history<S>(point.rows, {segment.qkv, segment.state.history}, point.state.history,
-                          (static_cast<int>(blockIdx.x) * conv_threads) +
-                              static_cast<int>(threadIdx.x));
+struct NoCheckpoints {};
+
+constexpr float query_scale = 0.08838834764831845F;
+
+template <typename S, bool Round>
+__device__ __forceinline__ OrderedQK normalize_ordered_qk(const __nv_bfloat16* mixed, int qk_head,
+                                                          GateParameters gate_weights,
+                                                          const Segment& segment, int gate_index,
+                                                          float2& gate) {
+    __shared__ float qk[2][text_gdn_head_dim];
+    __shared__ float warp_squares[recurrent_threads / warp_size];
+    __shared__ float2 shared_gate;
+    const int thread = static_cast<int>(threadIdx.x);
+    const int lane = thread % warp_size;
+    const int plane = thread / text_gdn_head_dim;
+    const int channel = thread % text_gdn_head_dim;
+    const int first_warp = plane * (text_gdn_head_dim / warp_size);
+    const int offset = (plane * S::qk_width) + (qk_head * text_gdn_head_dim);
+    const float component = __bfloat162float(mixed[offset + channel]);
+    const float partial = warp_sum(component * component);
+    if (lane == 0) {
+        warp_squares[thread / warp_size] = partial;
     }
+    if (thread == 0) {
+        shared_gate = gated_decay(gate_weights, {segment.a[gate_index], segment.b[gate_index]});
+    }
+    __syncthreads();
+    float squares = 0.0F;
+#pragma unroll
+    for (int part = 0; part < keys_per_lane; ++part) {
+        squares += warp_squares[first_warp + part];
+    }
+    float normalized = component * rsqrtf(squares + norm_epsilon);
+    if constexpr (Round) {
+        normalized = __bfloat162float(__float2bfloat16(normalized));
+    }
+    qk[plane][channel] = plane == 0 ? normalized * query_scale : normalized;
+    __syncthreads();
+    gate = shared_gate;
+    return {&qk[1][lane], &qk[0][lane], warp_size};
 }
 
-template <typename S, bool Snapshot>
-__device__ __forceinline__ void
-recur_ordered(int rows, const __nv_bfloat16* convolved, const float2* gates, float* recurrent,
-              __nv_bfloat16* observable, const Checkpoints* checkpoints) {
+template <typename S, bool Snapshot, bool Prepared = true, bool Round = true>
+__device__ __forceinline__ void recur_ordered(const Segment& segment, TextGdnWeights weights,
+                                              __nv_bfloat16* observable,
+                                              const Checkpoints* checkpoints) {
     const int head = blockIdx.x / value_blocks_per_head;
     const int qk_head = head / S::heads_per_qk;
     const int lane = threadIdx.x % warp_size;
@@ -242,35 +276,52 @@ recur_ordered(int rows, const __nv_bfloat16* convolved, const float2* gates, flo
         (static_cast<int>(threadIdx.x) / warp_size);
     const int feature = head * text_gdn_head_dim + value;
     const int q_offset = qk_head * text_gdn_head_dim + lane;
-    const int k_offset = q_offset + S::qk_width;
     const int state_offset = (feature * text_gdn_head_dim) + lane;
-    auto* state = recurrent + state_offset;
+    auto* state = segment.state.recurrent + state_offset;
+    GateParameters gate_weights{};
+    if constexpr (!Prepared) {
+        gate_weights = {
+            -expf(__bfloat162float(weights.a_log[head])),
+            __bfloat162float(weights.dt_bias[head]),
+        };
+    }
     float state_keys[keys_per_lane];
     int next_checkpoint = 0;
 #pragma unroll
     for (int part = 0; part < keys_per_lane; ++part) {
         state_keys[part] = state[part * warp_size];
     }
-    for (int row = 0; row < rows; ++row) {
-        const auto* mixed = convolved + static_cast<std::size_t>(row) * S::qkv_width;
-        const auto gate = gates[row * S::value_heads + head];
-        const float target = __bfloat162float(mixed[2 * S::qk_width + feature]);
+    for (int row = 0; row < segment.rows; ++row) {
+        const auto* mixed = segment.workspace + static_cast<std::size_t>(row) * S::qkv_width;
+        const int gate_index = row * S::value_heads + head;
         float keys[keys_per_lane];
         float queries[keys_per_lane];
+        OrderedQK inputs{};
+        float2 gate;
+        if constexpr (Prepared) {
+            gate = segment.gates[gate_index];
 #pragma unroll
-        for (int part = 0; part < keys_per_lane; ++part) {
-            const int key = part * warp_size;
-            constexpr float query_scale = 0.08838834764831845f;
-            keys[part] = __bfloat162float(mixed[k_offset + key]);
-            queries[part] = __bfloat162float(mixed[q_offset + key]) * query_scale;
+            for (int part = 0; part < keys_per_lane; ++part) {
+                const int key = q_offset + (part * warp_size);
+                keys[part] = __bfloat162float(mixed[S::qk_width + key]);
+                queries[part] = __bfloat162float(mixed[key]) * query_scale;
+            }
+            inputs = {keys, queries, 1};
+        } else {
+            inputs = normalize_ordered_qk<S, Round>(mixed, qk_head, gate_weights, segment,
+                                                    gate_index, gate);
         }
-        const float sum = ordered_row(state_keys, {keys, queries, 1}, gate, target);
+        const float target = __bfloat162float(mixed[2 * S::qk_width + feature]);
+        const float sum = ordered_row(state_keys, inputs, gate, target);
         if (lane == 0) {
             observable[static_cast<std::size_t>(row) * S::value_width + feature] =
                 __float2bfloat16(sum);
         }
         if constexpr (Snapshot) {
             store_checkpoint(*checkpoints, next_checkpoint, {row + 1, state_offset}, state_keys);
+        }
+        if constexpr (!Prepared) {
+            __syncthreads();
         }
     }
 #pragma unroll
@@ -279,18 +330,15 @@ recur_ordered(int rows, const __nv_bfloat16* convolved, const float2* gates, flo
     }
 }
 
-template <typename S>
-__global__ void gdn_prefill_recur(int rows, const __nv_bfloat16* convolved, const float2* gates,
-                                  float* recurrent, __nv_bfloat16* observable) {
-    recur_ordered<S, false>(rows, convolved, gates, recurrent, observable, nullptr);
-}
-
-template <typename S>
-__global__ void gdn_prefill_recur_checkpoints(int rows, const __nv_bfloat16* convolved,
-                                              const float2* gates, float* recurrent,
-                                              __nv_bfloat16* observable,
-                                              const __grid_constant__ Checkpoints checkpoints) {
-    recur_ordered<S, true>(rows, convolved, gates, recurrent, observable, &checkpoints);
+template <typename S, bool Round, bool Snapshot>
+__global__ void gdn_recur(
+    const __grid_constant__ Segment segment, TextGdnWeights weights, __nv_bfloat16* observable,
+    const __grid_constant__ std::conditional_t<Snapshot, Checkpoints, NoCheckpoints> checkpoints) {
+    if constexpr (Snapshot) {
+        recur_ordered<S, true, false, Round>(segment, weights, observable, &checkpoints);
+    } else {
+        recur_ordered<S, false, false, Round>(segment, weights, observable, nullptr);
+    }
 }
 
 constexpr int paired_recurrent_threads = recurrent_threads / 2;
@@ -475,21 +523,21 @@ recur_ordered_paired(int rows, const __nv_bfloat16* convolved, const float2* gat
     store_paired_carry(first_state, second_state, state_keys);
 }
 
-template <typename S>
-__global__ void gdn_prefill_recur_paired(int rows, const __nv_bfloat16* convolved,
-                                         const float2* gates, float* recurrent,
-                                         __nv_bfloat16* observable) {
-    recur_ordered_paired<S, false>(rows, convolved, gates, recurrent, observable, nullptr);
+template <typename S, bool Paired, bool Snapshot>
+__global__ void gdn_prefill_recur(
+    const __grid_constant__ Segment segment, __nv_bfloat16* observable,
+    const __grid_constant__ std::conditional_t<Snapshot, Checkpoints, NoCheckpoints> points) {
+    const Checkpoints* checkpoints = nullptr;
+    if constexpr (Snapshot) {
+        checkpoints = &points;
+    }
+    if constexpr (Paired) {
+        recur_ordered_paired<S, Snapshot>(segment.rows, segment.workspace, segment.gates,
+                                          segment.state.recurrent, observable, checkpoints);
+    } else {
+        recur_ordered<S, Snapshot>(segment, {}, observable, checkpoints);
+    }
 }
-
-template <typename S>
-__global__ void
-gdn_prefill_recur_paired_checkpoints(int rows, const __nv_bfloat16* convolved, const float2* gates,
-                                     float* recurrent, __nv_bfloat16* observable,
-                                     const __grid_constant__ Checkpoints checkpoints) {
-    recur_ordered_paired<S, true>(rows, convolved, gates, recurrent, observable, &checkpoints);
-}
-
 }
 
 bool pack_checkpoints(int rows, TextGdnState active, TextGdnPrefillCheckpoints input,
@@ -521,112 +569,87 @@ bool pack_checkpoints(int rows, TextGdnState active, TextGdnPrefillCheckpoints i
 }
 
 template <typename S>
-cudaError_t launch_prepare(int rows, const __nv_bfloat16* qkv, const __nv_bfloat16* history,
-                           TextGdnWeights weights, const __nv_bfloat16* a, const __nv_bfloat16* b,
-                           __nv_bfloat16* workspace, float2* gates, cudaStream_t stream) {
-    constexpr int conv_blocks_per_token = S::qkv_width / conv_threads;
-    RawInput input{qkv, history};
-    void* args[] = {
-        &input,
-        &weights,
-        static_cast<void*>(&a),
-        static_cast<void*>(&b),
-        static_cast<void*>(&workspace),
-        static_cast<void*>(&gates),
-    };
-    const bool grouped = rows >= gdn_chunk::min_count && rows % prefill_rows_per_block == 0;
-    const auto prepare =
-        grouped ? gdn_prefill_prepare<S, prefill_rows_per_block> : gdn_prefill_prepare<S, 1>;
-    const int groups = grouped ? rows / prefill_rows_per_block : rows;
-    return cudaLaunchKernel(prepare, dim3(groups * (conv_blocks_per_token + 1)), dim3(conv_threads),
-                            args, 0, stream);
+cudaError_t launch_prepare(Segments& segments, SegmentExtent extent, TextGdnWeights weights,
+                           bool normalize, cudaStream_t stream) {
+    const bool grouped = extent.count > 1;
+    const bool four = normalize && extent.max_rows >= gdn_chunk::min_count &&
+                      extent.max_rows % prefill_rows_per_block == 0;
+    const void* kernel = reinterpret_cast<const void*>(gdn_prefill_prepare<S, 1, false>);
+    if (!normalize) {
+        kernel = reinterpret_cast<const void*>(gdn_prefill_prepare<S, 1, false, false>);
+    } else if (grouped) {
+        kernel =
+            reinterpret_cast<const void*>(gdn_prefill_prepare<S, prefill_rows_per_block, true>);
+    } else if (four) {
+        kernel =
+            reinterpret_cast<const void*>(gdn_prefill_prepare<S, prefill_rows_per_block, false>);
+    }
+    const int groups = four ? extent.max_rows / prefill_rows_per_block : extent.max_rows;
+    void* args[] = {grouped ? static_cast<void*>(&segments) : &segments.values[0], &weights};
+    const int blocks = groups * (S::qkv_width / conv_threads + normalize);
+    return cudaLaunchKernel(kernel, dim3(blocks, 1, extent.count), dim3(conv_threads), args, 0,
+                            stream);
 }
 
 template <typename S>
-cudaError_t launch_prepare_segments(Segments& segments, SegmentExtent extent,
-                                    TextGdnWeights weights, cudaStream_t stream) {
-    void* args[] = {&segments, &weights};
-    const int blocks =
-        (extent.max_rows / prefill_rows_per_block) * (S::qkv_width / conv_threads + 1);
-    return cudaLaunchKernel(gdn_prepare_segments<S>, dim3(blocks, 1, extent.count),
-                            dim3(conv_threads), args, 0, stream);
-}
-
-template <typename S>
-cudaError_t launch_history(const __nv_bfloat16* qkv, const __nv_bfloat16* history,
-                           Checkpoints& checkpoints, cudaStream_t stream) {
-    RawInput input{qkv, history};
-    void* args[] = {&input, &checkpoints};
-    return cudaLaunchKernel(gdn_checkpoint_history<S>,
-                            dim3(S::qkv_width / conv_threads, checkpoints.count),
-                            dim3(conv_threads), args, 0, stream);
-}
-
-template <typename S>
-cudaError_t launch_history_segments(Segments& segments, int count, SegmentCheckpoints& checkpoints,
-                                    cudaStream_t stream) {
+cudaError_t launch_history(Segments& segments, int count, SegmentCheckpoints& checkpoints,
+                           cudaStream_t stream) {
     int points = 0;
     for (int lane = 0; lane < count; ++lane) {
         points = std::max(points, checkpoints.values[lane].count);
     }
-    void* args[] = {&segments, &checkpoints};
-    return cudaLaunchKernel(gdn_checkpoint_segment_history<S>,
-                            dim3(S::qkv_width / conv_threads, points, count), dim3(conv_threads),
-                            args, 0, stream);
+    const bool grouped = count > 1;
+    void* args[] = {
+        grouped ? static_cast<void*>(&segments) : &segments.values[0],
+        grouped ? static_cast<void*>(&checkpoints) : &checkpoints.values[0],
+    };
+    const void* kernel = grouped ? reinterpret_cast<const void*>(gdn_checkpoint_history<S, true>)
+                                 : reinterpret_cast<const void*>(gdn_checkpoint_history<S, false>);
+    return cudaLaunchKernel(kernel, dim3(S::qkv_width / conv_threads, points, count),
+                            dim3(conv_threads), args, 0, stream);
 }
 
 template <typename S>
-cudaError_t launch_recur(int rows, __nv_bfloat16* workspace, float2* gates, float* recurrent,
+cudaError_t launch_recur(Segment& segment, TextGdnMode mode, TextGdnWeights weights,
                          __nv_bfloat16* observable, cudaStream_t stream, Checkpoints* checkpoints) {
-    void* arguments[] = {
-        &rows,
-        static_cast<void*>(&workspace),
-        static_cast<void*>(&gates),
-        static_cast<void*>(&recurrent),
-        static_cast<void*>(&observable),
-        checkpoints,
-    };
-    const bool paired = rows >= paired_recurrent_min_rows &&
-                        reinterpret_cast<std::uintptr_t>(workspace) % alignof(uint4) == 0;
-    const void* recur = nullptr;
-    if (checkpoints) {
-        recur = reinterpret_cast<const void*>(paired ? gdn_prefill_recur_paired_checkpoints<S>
-                                                     : gdn_prefill_recur_checkpoints<S>);
+    NoCheckpoints empty{};
+    auto* points = checkpoints ? static_cast<void*>(checkpoints) : &empty;
+    const bool paired = segment.gates && segment.rows >= paired_recurrent_min_rows &&
+                        reinterpret_cast<std::uintptr_t>(segment.workspace) % alignof(uint4) == 0;
+    const void* kernel = nullptr;
+    auto* output = static_cast<void*>(&observable);
+    void* arguments[] = {&segment, output, points};
+    void* raw_arguments[] = {&segment, &weights, output, points};
+    if (!segment.gates) {
+        if (checkpoints) {
+            kernel = reinterpret_cast<const void*>(gdn_recur<S, true, true>);
+        } else {
+            kernel = mode == TextGdnMode::prefill
+                         ? reinterpret_cast<const void*>(gdn_recur<S, true, false>)
+                         : reinterpret_cast<const void*>(gdn_recur<S, false, false>);
+        }
+    } else if (paired) {
+        kernel = checkpoints ? reinterpret_cast<const void*>(gdn_prefill_recur<S, true, true>)
+                             : reinterpret_cast<const void*>(gdn_prefill_recur<S, true, false>);
     } else {
-        recur = reinterpret_cast<const void*>(paired ? gdn_prefill_recur_paired<S>
-                                                     : gdn_prefill_recur<S>);
+        kernel = checkpoints ? reinterpret_cast<const void*>(gdn_prefill_recur<S, false, true>)
+                             : reinterpret_cast<const void*>(gdn_prefill_recur<S, false, false>);
     }
     const int threads = paired ? paired_recurrent_threads : recurrent_threads;
-    return cudaLaunchKernel(recur, dim3(S::value_heads * value_blocks_per_head), dim3(threads),
-                            arguments, 0, stream);
+    return cudaLaunchKernel(kernel, dim3(S::value_heads * value_blocks_per_head), dim3(threads),
+                            segment.gates ? arguments : raw_arguments, 0, stream);
 }
 
-template __device__ __nv_bfloat16 convolve<GdnFull>(RawInput, const __nv_bfloat16*, RowChannel);
-template __device__ __nv_bfloat16 convolve<GdnLocal>(RawInput, const __nv_bfloat16*, RowChannel);
 template __device__ void finish_history<GdnFull>(int, RawInput, __nv_bfloat16*, int);
 template __device__ void finish_history<GdnLocal>(int, RawInput, __nv_bfloat16*, int);
-template cudaError_t launch_prepare<GdnFull>(int, const __nv_bfloat16*, const __nv_bfloat16*,
-                                             TextGdnWeights, const __nv_bfloat16*,
-                                             const __nv_bfloat16*, __nv_bfloat16*, float2*,
+template cudaError_t launch_prepare<GdnFull>(Segments&, SegmentExtent, TextGdnWeights, bool,
                                              cudaStream_t);
-template cudaError_t launch_prepare<GdnLocal>(int, const __nv_bfloat16*, const __nv_bfloat16*,
-                                              TextGdnWeights, const __nv_bfloat16*,
-                                              const __nv_bfloat16*, __nv_bfloat16*, float2*,
+template cudaError_t launch_prepare<GdnLocal>(Segments&, SegmentExtent, TextGdnWeights, bool,
                                               cudaStream_t);
-template cudaError_t launch_prepare_segments<GdnFull>(Segments&, SegmentExtent, TextGdnWeights,
-                                                      cudaStream_t);
-template cudaError_t launch_prepare_segments<GdnLocal>(Segments&, SegmentExtent, TextGdnWeights,
-                                                       cudaStream_t);
-template cudaError_t launch_history<GdnFull>(const __nv_bfloat16*, const __nv_bfloat16*,
-                                             Checkpoints&, cudaStream_t);
-template cudaError_t launch_history<GdnLocal>(const __nv_bfloat16*, const __nv_bfloat16*,
-                                              Checkpoints&, cudaStream_t);
-template cudaError_t launch_history_segments<GdnFull>(Segments&, int, SegmentCheckpoints&,
-                                                      cudaStream_t);
-template cudaError_t launch_history_segments<GdnLocal>(Segments&, int, SegmentCheckpoints&,
-                                                       cudaStream_t);
-template cudaError_t launch_recur<GdnFull>(int, __nv_bfloat16*, float2*, float*, __nv_bfloat16*,
+template cudaError_t launch_history<GdnFull>(Segments&, int, SegmentCheckpoints&, cudaStream_t);
+template cudaError_t launch_history<GdnLocal>(Segments&, int, SegmentCheckpoints&, cudaStream_t);
+template cudaError_t launch_recur<GdnFull>(Segment&, TextGdnMode, TextGdnWeights, __nv_bfloat16*,
                                            cudaStream_t, Checkpoints*);
-template cudaError_t launch_recur<GdnLocal>(int, __nv_bfloat16*, float2*, float*, __nv_bfloat16*,
+template cudaError_t launch_recur<GdnLocal>(Segment&, TextGdnMode, TextGdnWeights, __nv_bfloat16*,
                                             cudaStream_t, Checkpoints*);
 }

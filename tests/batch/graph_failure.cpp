@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -12,6 +13,11 @@ bool failed = false;
 bool pending = false;
 bool fail_drain = false;
 int launches = 0;
+
+const std::byte*& verifier_host_binding() {
+    static const std::byte* binding = nullptr;
+    return binding;
+}
 
 bool enabled(std::string_view boundary) {
     const auto* mode = std::getenv("BATCH_GRAPH_FAILURE");
@@ -32,18 +38,36 @@ bool inject(std::string_view boundary) {
 extern "C" cudaError_t cudaMallocHost(void** address, std::size_t bytes) {
     using Function = cudaError_t (*)(void**, std::size_t);
     static const auto real = reinterpret_cast<Function>(dlsym(RTLD_NEXT, "cudaMallocHost"));
-    if (bytes == sizeof(sglang::decoder::VerificationGraphBinding) && inject("prepare")) {
+    const bool verifier = bytes == sizeof(sglang::decoder::VerificationGraphBinding);
+    if (verifier && inject("prepare")) {
         return cudaErrorMemoryAllocation;
     }
-    return real(address, bytes);
+    const auto status = real(address, bytes);
+    if (verifier && status == cudaSuccess && enabled("upload")) {
+        verifier_host_binding() = static_cast<const std::byte*>(*address);
+    }
+    return status;
+}
+
+extern "C" cudaError_t cudaFreeHost(void* address) {
+    static const auto real =
+        reinterpret_cast<decltype(&cudaFreeHost)>(dlsym(RTLD_NEXT, "cudaFreeHost"));
+    const auto status = real(address);
+    if (address == verifier_host_binding() && status == cudaSuccess) {
+        verifier_host_binding() = nullptr;
+    }
+    return status;
 }
 
 extern "C" cudaError_t cudaMemcpyAsync(void* destination, const void* source, std::size_t bytes,
                                        cudaMemcpyKind kind, cudaStream_t stream) {
     using Function = cudaError_t (*)(void*, const void*, std::size_t, cudaMemcpyKind, cudaStream_t);
     static const auto real = reinterpret_cast<Function>(dlsym(RTLD_NEXT, "cudaMemcpyAsync"));
-    if (launches == 1 && kind == cudaMemcpyHostToDevice &&
-        bytes == sizeof(sglang::decoder::VerificationGraphBinding) && inject("upload")) {
+    constexpr auto token_offset = offsetof(sglang::decoder::VerificationGraphBinding, tokens);
+    constexpr std::size_t k1_token_bytes = 2 * sizeof(int);
+    const auto* binding = verifier_host_binding();
+    if (launches == 1 && binding != nullptr && kind == cudaMemcpyHostToDevice &&
+        source == binding + token_offset && bytes == k1_token_bytes && inject("upload")) {
         return cudaErrorInvalidValue;
     }
     return real(destination, source, bytes, kind, stream);
@@ -64,6 +88,9 @@ extern "C" cudaError_t cudaGraphInstantiate(cudaGraphExec_t* executable,
     static const auto real = reinterpret_cast<Function>(dlsym(RTLD_NEXT, "cudaGraphInstantiate"));
     if (inject("instantiate")) {
         return cudaErrorNotSupported;
+    }
+    if (inject("instantiate-oom")) {
+        return cudaErrorMemoryAllocation;
     }
     return real(executable, graph, flags);
 }

@@ -65,10 +65,15 @@ def lane_trace(
             return
         width = decoded.bit_count()
         if graph or (require_replays and not prefill and width in replayed_widths):
-            assert (graph, prefill) == (decoded, int(step == mixed_replay_step)), (
+            assert graph == decoded, (
                 path,
                 step,
                 f"replayed mask {graph}, expected decode mask {decoded}",
+            )
+            assert expected_replay_steps is None or prefill == int(step == mixed_replay_step), (
+                path,
+                step,
+                prefill,
             )
             masks.append(graph)
             replay_steps.append(step)
@@ -88,6 +93,7 @@ def lane_trace(
             assert step is not None and 0 <= slot < BATCH_MAX_SLOTS and decode in (0, 1), (
                 path, row)
             slot_bit = 1 << slot
+            assert rows >= 0, (path, row)
             assert selected & slot_bit and not lanes & slot_bit, (path, row)
             lanes |= slot_bit
             prefill += rows
@@ -434,26 +440,29 @@ def verify_operators(evidence):
 def check_slot_mask():
     with tempfile.TemporaryDirectory() as directory:
         lanes = Path(directory) / "lanes"
-        target = ("admit 0 1 5 8 100\nadmit 2 3 5 8 200\n"
-                  "step 0 5 5 200 0\nlane 0 1 0 1 21 -1\nlane 2 3 0 1 22 -1\n"
-                  "cancel 2 3 200 100\nadmit 3 4 5 8 200\nadmit 1 5 5 0 300\n"
-                  "step 2 11 {mask} 0 0\nlane 0 1 0 1 23 -1\n"
-                  "lane 1 5 0 0 -1 0\nlane 3 4 0 1 25 -1\n"
-                  "admit 1 6 5 8 300\n"
-                  "step 3 9 9 0 0\nlane 0 1 0 1 27 -1\nlane 3 4 0 1 29 -1\n"
-                  "cancel 1 6 300 200\n")
-        lanes.write_text(target.format(mask=9))
+        target = (
+            "admit 0 1 5 8 100\nadmit 2 3 5 8 200\n"
+            "step 0 5 5 200 0\nlane 0 1 0 1 21 -1\nlane 2 3 0 1 22 -1\n"
+            "cancel 2 3 200 100\nadmit 3 4 5 8 200\nadmit 1 5 5 0 300\n"
+            "step 2 11 {mask} 0 0\nlane 0 1 0 1 23 -1\n"
+            "lane 1 5 7 0 -1 0\nlane 3 4 0 1 25 -1\n"
+            "admit 1 6 5 8 300\n"
+            "step 3 9 {next_mask} 0 0\nlane 0 1 0 1 27 -1\nlane 3 4 0 1 29 -1\n"
+            "cancel 1 6 300 200\n"
+        )
+        masks_by_step = {"mask": 9, "next_mask": 9}
+        lanes.write_text(target.format(**masks_by_step))
         _, masks, tokens = lane_trace(lanes, require_replays=True)
         assert masks == [5, 9, 9] and tokens == [21, 22, 23, 25, 27, 29]
-        for bad_mask in (3, 0):
-            lanes.write_text(target.format(mask=bad_mask))
+        for field, bad_mask in (("mask", 3), ("mask", 11), ("next_mask", 0)):
+            lanes.write_text(target.format(**(masks_by_step | {field: bad_mask})))
             try:
                 lane_trace(lanes, require_replays=True)
             except AssertionError as error:
                 assert f"replayed mask {bad_mask}, expected decode mask 9" in str(error)
             else:
                 raise AssertionError(f"Invalid replay mask accepted: {bad_mask}")
-    print("Graph slot mask check accepted interleaved metadata and mask 9, rejected 3 and 0")
+    print("Graph slot mask check accepted disjoint prefill with mask 9, rejected 3, 11 and 0")
 
 
 def main():

@@ -458,7 +458,7 @@ void verify_graph(const Decoder& decoder, std::string_view role) {
     const bool replays = role == "graph" || role == "upload" || launch_fault;
     step(second_mask, 1, 2, 0, replays ? second_mask : 0);
     if (role == "upload") {
-        verify_recovery(decoder, batch, second, "Upload K1 verifier graph bindings");
+        verify_recovery(decoder, batch, second, "Upload verifier graph token IDs");
         return;
     }
     admit_verifier(batch, first, 0, 16, 4, 2);

@@ -104,7 +104,7 @@ build_dir="$PWD/build/media-preprocess"
 
 Expect sample indices `0 2 4 7`. To build only the library, select the target `sglang_media_preprocess`.
 The CPU targets link the C++ runtime. The project uses the provisioned Pixi environment for XMake configuration.
-[Check target](../xmake.lua#L418)<!-- prefix: "name = \"medi" --> · [Check driver](../tests/media/preprocess_check.cpp#L98)<!-- prefix: "void check(i" -->
+[Check target](../xmake.lua#L420)<!-- prefix: "name = \"medi" --> · [Check driver](../tests/media/preprocess_check.cpp#L98)<!-- prefix: "void check(i" -->
 
 For the numerical oracle, set `ORACLE_PYTHON` to an absolute interpreter path.
 Use a reference environment with CPU-capable PyTorch, torchvision, NumPy, and Transformers 5.19.0.

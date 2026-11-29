@@ -102,7 +102,6 @@ if [[ "$mode" != all ]]; then
     exit
 fi
 
-compile_observer oom -ldl
 compile_observer failure -ldl
 LD_PRELOAD="$out/activity.so" BATCH_GRAPH_ACTIVITY="$out/operators.cupti.tsv" \
     "$build/bin/mxfp8-gqa-check" >"$out/operators.log" 2>&1 ||
@@ -117,7 +116,7 @@ for fault in begin instantiate launch scratch-oom instantiate-oom hard; do
     observer=failure
     case "$fault" in
         hard) route=hard ;;
-        *-oom) observer=oom ;;
+        scratch-oom) observer='' ;;
     esac
     run_lanes "fault-$fault" "$route" "$fault" "$observer" fault
 done

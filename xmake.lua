@@ -400,7 +400,9 @@ local checks = {
     },
     {
         name = "batch-graph-lanes", deps = {"sglang_decoder"}, decoder_rpaths = true,
-        sources = {"tests/batch/batch_graph_lanes.cpp"},
+        sources = {"tests/batch/batch_graph_lanes.cpp", "tests/batch/graph_oom.cpp"},
+        ldflags = {"-Wl,--wrap=_ZN6sglang7decoder11DeviceArena8allocateEm",
+                   "-Wl,--wrap=_ZN6sglang7decoder11DeviceArena7releaseEPv"},
     },
     {
         name = "decoder-batch-plan-check", includes = {"include"},

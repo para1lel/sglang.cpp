@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -77,10 +79,7 @@ double e4m3(std::uint8_t byte) {
 }
 
 double bf16(std::uint16_t word) {
-    const auto bits = static_cast<std::uint32_t>(word) << 16U;
-    float value{};
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
+    return std::bit_cast<float>(static_cast<std::uint32_t>(word) << 16U);
 }
 
 int ceil_div(int value, int divisor) {
@@ -151,21 +150,21 @@ void load_weights(const Checkpoint& checkpoint, const Case& shape,
 }
 
 void check_or_save_bf16(const std::filesystem::path& directory, const std::string& key,
-                        const std::uint16_t* result, std::size_t words, bool compare) {
+                        std::span<const std::uint16_t> result, bool compare) {
     const auto binary = directory / (key + ".bf16");
-    const auto bytes = static_cast<std::streamsize>(words * sizeof(*result));
+    const auto bytes = static_cast<std::streamsize>(result.size_bytes());
     if (compare) {
         std::ifstream control(binary, std::ios::binary | std::ios::ate);
         require(control.tellg() == bytes, key + " wrong baseline byte count");
         control.seekg(0);
-        std::vector<std::uint16_t> expected(words);
+        std::vector<std::uint16_t> expected(result.size());
         control.read(reinterpret_cast<char*>(expected.data()), bytes);
-        require(static_cast<bool>(control) && std::equal(expected.begin(), expected.end(), result),
+        require(static_cast<bool>(control) && std::ranges::equal(expected, result),
                 key + " BF16 differs");
         return;
     }
     std::ofstream control(binary, std::ios::binary);
-    control.write(reinterpret_cast<const char*>(result), bytes);
+    control.write(reinterpret_cast<const char*>(result.data()), bytes);
     require(static_cast<bool>(control), key + " failed to preserve baseline");
 }
 
@@ -200,7 +199,7 @@ void verify_paired_fallback(const std::uint8_t* weights, const Bf16* scales,
 void verify_row_limits(const Case& shape, const std::uint8_t* weights, const Bf16* scales,
                        TextFp8ActivationView input, Bf16* output, cudaStream_t stream) {
     auto& state = launches();
-    for (const auto [rows, allow_large] : {std::pair{2, true}, {129, false}, {2049, true}}) {
+    for (const auto& [rows, allow_large] : {std::pair{2, true}, {129, false}, {2049, true}}) {
         state.count = 0;
         const auto status = try_text_fp8_gemm_sm100(weights, scales, input, rows, shape.outputs,
                                                    shape.inputs, output, stream, allow_large);
@@ -210,16 +209,18 @@ void verify_row_limits(const Case& shape, const std::uint8_t* weights, const Bf1
     }
 }
 
-void verify_output(const std::uint16_t* active, std::size_t words, const std::string& key) {
-    const auto* const result = active + guard;
+std::span<const std::uint16_t> verified_output(std::span<const std::uint16_t> active,
+                                               const std::string& key) {
     const auto is_poison = [](auto word) { return word == poison; };
-    require(std::all_of(active, active + guard, is_poison) &&
-                std::all_of(result + words, result + words + guard, is_poison),
+    require(std::ranges::all_of(active.first(guard), is_poison) &&
+                std::ranges::all_of(active.last(guard), is_poison),
             key + " overwrote guard words");
+    const auto result = active.subspan(guard, active.size() - (2 * guard));
     require(
-        std::none_of(result, result + words,
-                     [](auto word) { return (static_cast<unsigned>(word) & 0x7F80U) == 0x7F80U; }),
+        std::ranges::none_of(
+            result, [](auto word) { return (static_cast<unsigned>(word) & 0x7F80U) == 0x7F80U; }),
         key + " left poison or produced nonfinite outputs");
+    return result;
 }
 
 std::array<int, 2> verify_geometry(const Launch& observed, bool paired, int rows, const Case& shape,
@@ -283,12 +284,9 @@ void projection(const Checkpoint& checkpoint, const Case& shape, bool verify_fal
         const std::string key = std::to_string(rows) + "-" + std::to_string(outputs) +
                                 "-" + std::to_string(inputs);
         const auto words = static_cast<std::size_t>(rows) * outputs;
-        const auto active_words = words + (2 * guard);
-        const auto active_bytes = active_words * sizeof(std::uint16_t);
-        auto* const active = host_output.data();
-        const auto* const result = active + guard;
-        std::fill_n(active, active_words, poison);
-        check(cudaMemcpy(output.data, active, active_bytes, cudaMemcpyHostToDevice));
+        const auto active = std::span(host_output).first(words + (2 * guard));
+        std::ranges::fill(active, poison);
+        check(cudaMemcpy(output.data, active.data(), active.size_bytes(), cudaMemcpyHostToDevice));
         state.count = 0;
         const bool paired_down = rows == 1024 && outputs == 5120 && inputs == 17408;
         const bool paired_shape =
@@ -299,8 +297,8 @@ void projection(const Checkpoint& checkpoint, const Case& shape, bool verify_fal
         const auto [tile_rows, tile_columns] =
             verify_geometry(state.observed, paired_shape, rows, shape, key);
         check(cudaStreamSynchronize(stream));
-        check(cudaMemcpy(active, output.data, active_bytes, cudaMemcpyDeviceToHost));
-        verify_output(active, words, key);
+        check(cudaMemcpy(active.data(), output.data, active.size_bytes(), cudaMemcpyDeviceToHost));
+        const auto result = verified_output(active, key);
         double max_error = 0;
         for (const int row : {0, rows / 2, rows - 2, rows - 1}) {
             for (const int column : {0, 127, 128, outputs / 2, outputs - 2, outputs - 1}) {
@@ -315,11 +313,11 @@ void projection(const Checkpoint& checkpoint, const Case& shape, bool verify_fal
                         std::to_string(column));
             }
         }
-        check_or_save_bf16(baseline, key, result, words, compare);
-        const auto* bytes = reinterpret_cast<const char*>(result);
+        check_or_save_bf16(baseline, key, result, compare);
+        const auto* bytes = reinterpret_cast<const char*>(result.data());
         std::cout << key << '\t' << tile_rows << 'x' << tile_columns << '\t' << words << '\t'
                   << std::setprecision(8) << max_error << '\t'
-                  << tokenizer::sha256({bytes, words * sizeof(*result)}) << '\n';
+                  << tokenizer::sha256({bytes, result.size_bytes()}) << '\n';
         if (verify_fallback && paired_down) {
             verify_paired_fallback(weights.data, weight_scales.data, activation_view,
                                    output.data + guard, stream);

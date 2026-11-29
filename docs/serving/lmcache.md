@@ -81,6 +81,6 @@ CUDA_VISIBLE_DEVICES="$GPU_UUIDS" "$LMCACHE_PYTHON" -B \
     tests/prefix/lmcache_wire_cuda.py "$LMCACHE_SOCKET" "$LMCACHE_PID"
 ```
 
-The fixture stores and restores mapped GQA and draft pages and exact GDN state on both ranks. It checks transfer bytes, untouched guards, short final pages, invalid maps, allocation bounds, and lease acknowledgement. [Round trip](../../tests/prefix/lmcache_wire_cuda.py#L308)<!-- prefix: "def roundtri" --> · [Rank control](../../tests/prefix/lmcache_wire_cuda.py#L348)<!-- prefix: "def main() -" --> · [Serving pool verification](../prefix-cache.md#verification)
+The fixture stores and restores mapped GQA and draft pages and exact GDN state on both ranks. It checks transfer bytes, untouched guards, short final pages, invalid maps, allocation bounds, and lease acknowledgement. [Round trip](../../tests/prefix/lmcache_wire_cuda.py#L302)<!-- prefix: "def roundtri" --> · [Rank control](../../tests/prefix/lmcache_wire_cuda.py#L342)<!-- prefix: "def main() -" --> · [Serving pool verification](../prefix-cache.md#verification)
 
 The earlier standalone proof used separate GPU allocations. It compared 459 GQA rows across 16 layers, 458 draft rows, and one GDN span crossing a 64 MiB pinning boundary. It compared transferred data and untouched guards byte for byte.

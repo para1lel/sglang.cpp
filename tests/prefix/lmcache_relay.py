@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import select
 import socket
 import socketserver
 import struct
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from ctypes import addressof, create_string_buffer, string_at
-from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module
 from io import BytesIO
@@ -20,7 +20,7 @@ from time import monotonic, perf_counter_ns, sleep, time_ns
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
 HEADER = struct.Struct("!4sIQ")
 MAGIC = b"SLC3"
@@ -56,6 +56,11 @@ def header(sock):
     return raw, code, size
 
 
+def _reply(sock: socket.socket) -> tuple[bytes, int, bytes]:
+    raw, status, size = header(sock)
+    return raw, status, receive(sock, size)
+
+
 def field(value):
     return struct.pack("!H", len(value)) + value
 
@@ -72,10 +77,23 @@ def send(sock, namespace, opcode, payload):
     return status, size
 
 
-def control(path, namespace, opcode, payload=b""):
+@contextmanager
+def open_daemon(path: Path | str) -> Generator[socket.socket, None, None]:
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(TIMEOUT)
         sock.connect(str(path))
+        yield sock
+
+
+def admit(sock: socket.socket, namespace: str, opcode: int, payload: bytes) -> bytes:
+    assert send(sock, namespace, opcode, payload) == (4, ADMISSION.size)
+    return receive(sock, ADMISSION.size)
+
+
+def control(
+    path: Path | str, namespace: str, opcode: int, payload: bytes = b""
+) -> tuple[int, bytes]:
+    with open_daemon(path) as sock:
         status, size = send(sock, namespace, opcode, payload)
         if size > 4096:
             raise ValueError("Unexpected LMCache control reply size")
@@ -83,11 +101,8 @@ def control(path, namespace, opcode, payload=b""):
 
 
 def _receive_gdn(path: Path, namespace: str, payload: bytes, size: int) -> None:
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(TIMEOUT)
-        sock.connect(str(path))
-        assert send(sock, namespace, RANK_GET, payload) == (4, ADMISSION.size)
-        admission = receive(sock, ADMISSION.size)
+    with open_daemon(path) as sock:
+        admission = admit(sock, namespace, RANK_GET, payload)
         _, _, pid = ADMISSION.unpack(admission)
         pidfd = os.pidfd_open(pid)
         try:
@@ -166,16 +181,12 @@ def _prior_inventory(read: Callable[[int], bytes], records: list[dict[str, int]]
         if record["tokens"] == BLOCK_TOKENS
     }
     prerequisites = [
-        (GQA, end, read(64))
-        for end in range(BLOCK_TOKENS, highest, BLOCK_TOKENS)
-        if (GQA, end) not in complete
+        (family, end, read(64))
+        for family, first in ((GQA, BLOCK_TOKENS), (DRAFT, BLOCK_TOKENS + 1))
+        if family != DRAFT or draft_required
+        for end in range(first, highest, BLOCK_TOKENS)
+        if (family, end) not in complete
     ]
-    if draft_required:
-        prerequisites.extend(
-            (DRAFT, end, read(64))
-            for end in range(BLOCK_TOKENS + 1, highest, BLOCK_TOKENS)
-            if (DRAFT, end) not in complete
-        )
     return {
         "prior_gdn": {"draft_required": bool(draft_required), "anchors": anchors},
         "prior_prerequisites": prerequisites,
@@ -280,33 +291,25 @@ def frame_metadata(opcode: int, payload: bytes) -> dict:
     return entry
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class BarrierSelection:
     skip: int = 0
     endpoint: int | None = None
 
 
+@dataclasses.dataclass(eq=False, kw_only=True)
 class Barrier:
-    def __init__(
-        self,
-        opcode: int,
-        target: int | str | None,
-        *,
-        phase: str,
-        drop: bool,
-        selection: BarrierSelection,
-    ) -> None:
-        self.opcode = opcode
-        self.family = target if isinstance(target, int) else None
-        self.phase = phase
-        self.drop = drop
-        self.skip = selection.skip
-        self.endpoint = selection.endpoint
-        self.device = target if isinstance(target, str) else None
-        self.entered = threading.Event()
-        self.release = threading.Event()
-        self.finished = threading.Event()
-        self.entry = None
+    opcode: int
+    phase: str
+    drop: bool
+    family: int | None
+    device: str | None
+    skip: int
+    endpoint: int | None
+    entered: threading.Event = dataclasses.field(default_factory=threading.Event, init=False)
+    release: threading.Event = dataclasses.field(default_factory=threading.Event, init=False)
+    finished: threading.Event = dataclasses.field(default_factory=threading.Event, init=False)
+    entry: dict | None = dataclasses.field(default=None, init=False)
 
     def wait(self):
         if not self.entered.wait(TIMEOUT):
@@ -316,8 +319,7 @@ class Barrier:
 
 class Request(socketserver.BaseRequestHandler):
     def forward_arm(self, remote, entry):
-        raw, status, size = header(remote)
-        body = receive(remote, size)
+        raw, status, body = _reply(remote)
         if status != 4:
             return raw, status, body
         incarnation, token, pid = ADMISSION.unpack(body)
@@ -340,8 +342,7 @@ class Request(socketserver.BaseRequestHandler):
         )
         if not self.deliver(entry, "arm"):
             return None
-        raw, status, size = header(remote)
-        return raw, status, receive(remote, size)
+        return _reply(remote)
 
     def deliver(self, entry, phase):
         barrier = self.server.observe(entry, phase)
@@ -366,9 +367,7 @@ class Request(socketserver.BaseRequestHandler):
             phase = f"opcode {opcode} metadata ({size} bytes)"
             entry = frame_metadata(opcode, payload)
             phase = f"opcode {opcode} daemon request"
-            with socket.socket(socket.AF_UNIX) as remote:
-                remote.settimeout(TIMEOUT)
-                remote.connect(str(self.server.upstream))
+            with open_daemon(self.server.upstream) as remote:
                 remote.sendall(raw + payload)
                 phase = f"opcode {opcode} daemon reply"
                 if opcode in TRANSFERS:
@@ -379,8 +378,7 @@ class Request(socketserver.BaseRequestHandler):
                     if status == 0:
                         entry["receipt"] = RECEIPT.unpack(body)
                 else:
-                    reply, status, length = header(remote)
-                    body = receive(remote, length)
+                    reply, status, body = _reply(remote)
                     if opcode == PREFIX_DETAIL and status == 0:
                         entry["coverage"] = _prefix_inventory(body)
                 entry.update(status=status, response_bytes=len(body), reply_ns=perf_counter_ns())
@@ -475,8 +473,15 @@ class Relay(socketserver.ThreadingUnixStreamServer):
                 and (previous.entered.is_set() or not previous.release.is_set())
             ):
                 raise ValueError("LMCache relay already has an outstanding barrier")
+            selected = BarrierSelection(**selection)
             self.barrier = Barrier(
-                opcode, target, phase=phase, drop=drop, selection=BarrierSelection(**selection)
+                opcode=opcode,
+                phase=phase,
+                drop=drop,
+                family=target if isinstance(target, int) else None,
+                device=target if isinstance(target, str) else None,
+                skip=selected.skip,
+                endpoint=selected.endpoint,
             )
             return self.barrier
 

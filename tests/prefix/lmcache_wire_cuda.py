@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import socket
 import struct
 import sys
 from contextlib import ExitStack
@@ -32,10 +31,11 @@ from lmcache_relay import (
     TIMEOUT,
     WIRE_VERSION,
     Relay,
+    admit,
     control,
     header,
+    open_daemon,
     receive,
-    send,
 )
 
 if TYPE_CHECKING:
@@ -219,11 +219,8 @@ class Wire:
         )
 
     def transfer(self, path: Path, opcode: int, body: bytes) -> tuple[int, bytes]:
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(TIMEOUT)
-            sock.connect(str(path))
-            assert send(sock, NAMESPACE, opcode, body) == (ARMED, ADMISSION.size)
-            admission = receive(sock, ADMISSION.size)
+        with open_daemon(path) as sock:
+            admission = admit(sock, NAMESPACE, opcode, body)
             _, _, pid = ADMISSION.unpack(admission)
             assert pid == self.pid
             assert control(self.upstream, NAMESPACE, LEASE, admission[:32]) == (ARMED, b"")
@@ -234,11 +231,8 @@ class Wire:
             return status, response
 
     def cancel_unarmed(self, body: bytes) -> None:
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(TIMEOUT)
-            sock.connect(str(self.upstream))
-            assert send(sock, NAMESPACE, RANK_GET, body) == (ARMED, ADMISSION.size)
-            admission = receive(sock, ADMISSION.size)
+        with open_daemon(self.upstream) as sock:
+            admission = admit(sock, NAMESPACE, RANK_GET, body)
             assert control(self.upstream, NAMESPACE, LEASE, admission[:32]) == (ARMED, b"")
         deadline = monotonic() + TIMEOUT
         while monotonic() < deadline:

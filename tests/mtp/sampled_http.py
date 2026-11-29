@@ -260,7 +260,11 @@ def check_minimum(args: argparse.Namespace) -> None:
                     f"Unexpected minimum-output verification activity for {name}: {drafts}",
                 )
             scored = requests["minimum-greedy"] | {"logprobs": 3}
+            offset = log.stat().st_size
             wire["minimum-greedy-logprobs"] = post(port, TEXT, scored, stream=False)
+            rounds = COUNTERS.findall(log.read_bytes()[offset:])
+            depth_seen = max((int(drafted) for drafted, *_ in rounds), default=0)
+            require(depth_seen == (0 if args.minimum_baseline else depth), (depth, rounds))
             (choice,) = wire["minimum-greedy-logprobs"]["choices"]
             require(choice["token_ids"] == observed["minimum-greedy"]["tokens"], choice)
             logprobs = choice["logprobs"]

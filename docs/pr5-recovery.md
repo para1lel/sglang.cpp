@@ -4,7 +4,7 @@
 
 ## Source and continuation
 
-The PR5 milestone is fewer than 100,000 maintained physical lines, using the [framework code inventory](development.md#framework-code-size). The long-term framework cap remains 30,000 lines. Run the formal 1,800-second AgentX replay at TP1 and TP2 on the tree that meets the PR5 size milestone.
+The long-term framework cap remains 30,000 maintained physical lines. Use the [framework code inventory](development.md#framework-code-size) for the census. Run the formal 1,800-second AgentX replay at TP1 and TP2 on the final PR5 source tree.
 
 | Source | Git identity | Source and support lines | Embedded code lines | Total | Above 30,000 |
 | --- | --- | ---: | ---: | ---: | ---: |

@@ -8,7 +8,7 @@ with the native CUDA targets.
 ```bash
 xmake f -m release --sampling-check=y
 xmake build sglang-generate sampling-check
-source packages/model-qwen/tests/fixtures/native_build.sh
+source packages/model-qwen-decoder/tests/fixtures/native_build.sh
 native_provider_environment "$PWD/build"
 xmake run sampling-check /data0/shared/Qwen3.8-27B-FP8
 ```
@@ -30,7 +30,7 @@ xmake f -m release --constraint-check=y
 xmake build constraint-check
 xmake build sglang-server
 checkpoint=/data0/shared/Qwen3.8-27B-FP8
-source packages/model-qwen/tests/fixtures/native_build.sh
+source packages/model-qwen-decoder/tests/fixtures/native_build.sh
 native_provider_environment "$PWD/build"
 xmake run constraint-check "$checkpoint"
 python3 -B packages/api-protocols/tests/text/test_native_constraint.py \
@@ -114,7 +114,7 @@ CUDA_VISIBLE_DEVICES='' python3 -B packages/api-protocols/tests/text/run_chat_la
 
 The candidate helper assembles the production HTTP host, scheduler, and protocol plugins with a deterministic model provider. The Unit 18 helper links its own CPU fixture. The reset case checks an incomplete UTF-8 scalar, cancellation before same-slot reuse, and three peers with unchanged streams.
 
-For GPU, hold the shared UUID lock on an idle B200. Set `observer` to the CUPTI observer built from `packages/model-qwen/tests/batch/graph_activity.cpp`. [Observer build](../../../generation-scheduler/tests/batch/README.md#wide-k0-serving)
+For GPU, hold the shared UUID lock on an idle B200. Set `observer` to the CUPTI observer built from `packages/model-qwen-decoder/tests/batch/graph_activity.cpp`. [Observer build](../../../generation-scheduler/tests/batch/README.md#wide-k0-serving)
 
 ```bash
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved GPU UUID}" \
@@ -216,7 +216,7 @@ mkdir -p "$out"
 bash packages/api-protocols/tests/text/build_chat_cpu.sh "$PWD" "$build" "$out/server"
 CUDA_VISIBLE_DEVICES='' python3 -B packages/api-protocols/tests/text/test_sampling_routes_cpu.py \
     --server "$out/server" --checkpoint "$checkpoint" --output "$out/cpu"
-bash packages/model-qwen/tests/text/run_logit_bias_check.sh "$build" "$checkpoint" \
+bash packages/model-qwen-sampling/tests/text/run_logit_bias_check.sh "$build" "$checkpoint" \
     "${GPU_UUID:?Set the reserved B200 UUID}" "$out/gpu"
 ```
 

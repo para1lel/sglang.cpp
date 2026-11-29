@@ -4,20 +4,20 @@
 
 ## Source and continuation
 
-The long-term framework cap remains 30,000 maintained physical lines. Use the [framework code inventory](../../../docs/development.md#framework-code-size) for the census.
+These historical censuses predate the plugin layout. The last column measures the excess under the former repository-wide cap. [Current plugin limit](../../../docs/development.md#plugin-code-size)
 
-| Source | Git identity | Source and support lines | Embedded code lines | Total | Above 30,000 |
+| Source | Git identity | Source and support lines | Embedded code lines | Total | Above former 30,000-line cap |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Published baseline before recovery | Commit `d24ce1408eec8b17391224010f758449fdcfc8e0`, tree `abc83213fc5e1da444fde62b6820e88bc68eda86` | 127,316 | 562 | 127,878 | 97,878 |
 | Frozen PR5 measurement source | Commit `081d990bc1b170e69c16616f5c5d322ee14f6b8a`, tree `4990ee11d41dc6f357c48534429f3d71bd0c5f16` | 126,697 | 564 | 127,261 | 97,261 |
 | Checkpoint transfer census | Commit `d249ca4681a9b0e7bc57bedaa24297594f99b8da`, tree `33261847ca49718931f15fdd5813801293928511` | 126,857 | 562 | 127,419 | 97,419 |
 | Unadopted structural donor | Tree `a69bb3564e248158b94fe951631d97fc6f91831f` | 126,354 | 564 | 126,918 | 96,918 |
 
-The [maintained code inventory](../../../docs/development.md#framework-code-size) at `d249ca46` records 459 fewer lines than the published baseline. Production fell from 73,519 to 73,209 and fixtures from 47,585 to 47,436. Embedded code stayed at 562 lines, gate code at 2,948, and tooling at 3,264. The source and support path count rose from 503 to 507. The census is `qualification/census/d249ca46.tsv`, SHA-256 `25179fe2f1d2b69b7ab124a89de0d9b5f9ebe65333b3d5cc55c1f5553e194024`.
+The checkpoint transfer census at `d249ca46` records 459 fewer lines than the published baseline. Production fell from 73,519 to 73,209 and fixtures from 47,585 to 47,436. Embedded code stayed at 562 lines, gate code at 2,948, and tooling at 3,264. The source and support path count rose from 503 to 507. The census is `qualification/census/d249ca46.tsv`, SHA-256 `25179fe2f1d2b69b7ab124a89de0d9b5f9ebe65333b3d5cc55c1f5553e194024`.
 
 The frozen source has 617 fewer maintained physical lines than the takeover baseline. It contains 73,050 production, 47,433 fixture, 2,948 gate, and 3,266 tooling lines. The census is `qualification/census/progress-081d990b.tsv`, SHA-256 `ccfa2285fc9798ec0be0eb42a95df5cc0aa1a343cb7927ba036d37247dc2adb1`.
 
-The donor ledger records 72,754 production, 47,388 fixture, 2,948 gate, and 3,264 tooling lines. Its total is 960 lines below the published tree. The ledger uses the [maintained code inventory](../../../docs/development.md#framework-code-size).
+The donor ledger records 72,754 production, 47,388 fixture, 2,948 gate, and 3,264 tooling lines. Its total is 960 lines below the published tree.
 
 The independent donor pre-commit gate failed with 273 diagnostics, including invalid declaration-only header definitions and broken documentation anchors. The offline Release build failed at `src/mxfp8_gqa.cu:227` because `CUDART_INF_F` expanded to undeclared `__int_as_float`. The donor remains a source of changes for porting.
 

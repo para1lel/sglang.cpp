@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/core/plugin_api.h"
+#include "sglang/qwen_logit_records.h"
 
 #include <atomic>
 #include <cstddef>
@@ -53,16 +54,11 @@ struct TpRuntimeInfo {
 }
 
 inline constexpr int decoder_max_mtp_steps = 4;
-inline constexpr int decoder_max_generated_top_logprobs = 20;
+inline constexpr int decoder_max_generated_top_logprobs = SGLANG_QWEN_MAX_TOP_LOGPROBS;
 inline constexpr std::size_t decoder_prefix_max_salt_bytes = 256;
 inline constexpr int decoder_default_max_num_batched_tokens = 32768;
 
 class TokenConstraint;
-
-struct DecoderLogitBias {
-    int token_id;
-    float bias;
-};
 
 struct DecoderOptions {
     int max_new_tokens = 1;
@@ -156,16 +152,6 @@ struct DecoderCallbacks {
     bool buffer_decode_output = false;
     std::function<bool(std::size_t)> on_prompt_admitted;
     std::function<bool(int, const std::shared_ptr<const DecoderTokenLogprobs>&)> on_scored_token;
-};
-
-struct DecoderLogit {
-    int token_id;
-    float logit;
-};
-
-struct DecoderLogprob {
-    int token_id;
-    float value;
 };
 
 struct DecoderTokenLogprobs {

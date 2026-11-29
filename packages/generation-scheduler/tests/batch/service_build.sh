@@ -5,6 +5,7 @@ source=$(realpath -- "${1:?Pass the service source directory}")
 core="$source/core"
 packages="$source/packages"
 model="$packages/model-qwen"
+decoder="$packages/model-qwen-decoder"
 scheduler="$packages/generation-scheduler"
 cache="$packages/sequence-cache"
 protocol="$packages/api-protocols"
@@ -17,7 +18,8 @@ if [[ -n ${CONDA_PREFIX:-} ]]; then
 fi
 
 service_includes=(
-    -I"$model/include" -I"$scheduler/include" -I"$cache/include" -I"$protocol/include"
+    -I"$model/include" -I"$decoder/include" -I"$scheduler/include" -I"$cache/include"
+    -I"$protocol/include"
     -I"$packages/parallel-runtime/include" -I"$packages/http-transport/include" -I"$core/include"
     -I"$packages/ops-sm100/include"
     -isystem "$sdk/targets/x86_64-linux/include"
@@ -29,8 +31,9 @@ service_sources=(
     "$scheduler"/src/{batch_cache,batch_executor,batch_restore_join,batch_admission_order}.cpp
     "$scheduler"/src/{batch_request,batch_text_stop}.cpp
     "$protocol"/src/detail/{model_client,text_stop}.cpp
-    "$cache"/src/*.cpp "$cache"/src/client/*.cpp
-    "$model"/src/runtime/model/{qwen_text_model,cache_identity}.cpp
+    "$cache"/src/*.cpp "$cache"/src/client/lmcache_*.cpp
+    "$cache"/src/client/{binding,keys,prefix_cache_layout,prefix_payload,transfer}.cpp
+    "$model/src/runtime/model/qwen_text_model.cpp" "$decoder/src/runtime/model/cache_identity.cpp"
     "$model/src/runtime/execution/decoder_options.cpp"
     "$model/src/media/decoder_media_identity.cpp"
     "$model/src/media/multimodal_prompt.cpp" "$core"/src/{json,utf8}.cpp

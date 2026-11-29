@@ -3,6 +3,8 @@
 #include "sglang/json.h"
 #include "sglang/utf8.h"
 
+#include <cstring>
+#include <span>
 #include <algorithm>
 #include <map>
 #include <stdexcept>
@@ -85,24 +87,72 @@ std::vector<std::string> choices(std::string_view text) {
 
 }
 
-TokenConstraint::TokenConstraint() = default;
+TokenConstraint::TokenConstraint() : nodes_(1) {
+}
+
+TokenConstraint::TokenConstraint(const SglangQwenConstraintV1& view) : view_(view) {
+    view_.retain(view_.context);
+}
+
+TokenConstraint::~TokenConstraint() {
+    if (view_.release != nullptr) {
+        view_.release(view_.context);
+    }
+}
+
+SglangQwenConstraintNodeV1 TokenConstraint::node(int index) const noexcept {
+    if (view_.node != nullptr) {
+        return view_.node(view_.context, index);
+    }
+    const auto& entry = nodes_[index];
+    return {
+        entry.edges.data(), entry.edges.size(), static_cast<int32_t>(entry.accepting),
+        entry.minimum,      entry.fallback,
+    };
+}
+
+const unsigned char* TokenConstraint::minimums() const noexcept {
+    const auto storage = std::as_bytes(std::span(nodes_));
+    const auto* start = reinterpret_cast<const unsigned char*>(storage.data());
+    return start + offsetof(Node, minimum);
+}
+
+size_t TokenConstraint::minimum_stride() noexcept {
+    return sizeof(Node);
+}
+
+int TokenConstraint::node_minimum(int index) const noexcept {
+    if (view_.minimums == nullptr) {
+        return nodes_[index].minimum;
+    }
+    int32_t result{};
+    const size_t offset = static_cast<size_t>(index) * view_.minimum_stride;
+    std::memcpy(&result, view_.minimums + offset, sizeof(result));
+    return result;
+}
 
 int TokenConstraint::minimum_tokens() const {
+    if (view_.node != nullptr) {
+        return view_.minimum_tokens;
+    }
     const int minimum = nodes_.front().minimum;
     return is_triggered() && minimum != std::numeric_limits<int>::max() ? 0 : minimum;
 }
 
 bool TokenConstraint::is_triggered() const {
-    return kind_ == Kind::triggered;
+    return view_.node != nullptr ? view_.triggered != 0 : kind_ == Kind::triggered;
 }
 bool TokenConstraint::uses_wide_mask() const {
-    return uses_wide_mask_;
+    return view_.node != nullptr ? view_.wide_mask != 0 : uses_wide_mask_;
 }
 bool TokenConstraint::is_regex() const {
-    return kind_ == Kind::regex;
+    return view_.node != nullptr ? view_.regex != 0 : kind_ == Kind::regex;
 }
 
 const char* TokenConstraint::budget_error() const {
+    if (view_.node != nullptr) {
+        return view_.budget_error;
+    }
     switch (kind_) {
     case Kind::regex:
         return "max_tokens is too small to complete the regex";
@@ -116,12 +166,14 @@ const char* TokenConstraint::budget_error() const {
     throw std::logic_error("Unknown output constraint");
 }
 
-int TokenConstraint::target(const Node& node, int token) {
-    const auto edge = std::lower_bound(
-        node.edges.begin(), node.edges.end(), token,
-        [](const auto& entry, int id) { return static_cast<int>(entry.token) < id; });
-    return edge != node.edges.end() && static_cast<int>(edge->token) == token ? edge->next
-                                                                              : node.fallback;
+int TokenConstraint::target(const SglangQwenConstraintNodeV1& node, int token) {
+    const std::span edges(node.edges, node.edge_count);
+    const auto edge =
+        std::lower_bound(edges.begin(), edges.end(), token, [](const auto& entry, int id) {
+            return static_cast<int>(entry.token) < id;
+        });
+    return edge != edges.end() && static_cast<int>(edge->token) == token ? edge->next
+                                                                         : node.fallback;
 }
 
 bool constraint_eos(int token) {
@@ -131,22 +183,23 @@ bool constraint_eos(int token) {
 void ConstraintCursor::candidates(const TokenConstraint& constraint, int remaining,
                                   bool force_mask) {
     candidates_.clear();
-    const auto& node = constraint.nodes_[node_];
+    const auto node = constraint.node(node_);
+    const std::span edges(node.edges, node.edge_count);
     const int limit = constraint.is_triggered() ? std::numeric_limits<int>::max() : remaining;
     const auto allowed = [&](int next) {
-        return next >= 0 && constraint.nodes_[next].minimum < limit;
+        return next >= 0 && constraint.node_minimum(next) < limit;
     };
     if (node.fallback < 0) {
-        for (const auto& edge : node.edges) {
+        for (const auto& edge : edges) {
             if (allowed(edge.next)) {
                 candidates_.push_back(static_cast<int>(edge.token));
             }
         }
     } else {
-        auto edge = node.edges.begin();
+        auto edge = edges.begin();
         for (int token = 0; token < static_cast<int>(model_vocab_size); ++token) {
             int next = node.fallback;
-            if (edge != node.edges.end() && static_cast<int>(edge->token) == token) {
+            if (edge != edges.end() && static_cast<int>(edge->token) == token) {
                 next = (edge++)->next;
             }
             if (allowed(next)) {
@@ -154,7 +207,7 @@ void ConstraintCursor::candidates(const TokenConstraint& constraint, int remaini
             }
         }
     }
-    if (node.accepting) {
+    if (node.accepting != 0) {
         candidates_.insert(std::lower_bound(candidates_.begin(), candidates_.end(), end_of_text),
                            end_of_text);
         candidates_.insert(std::lower_bound(candidates_.begin(), candidates_.end(), end_of_message),
@@ -182,20 +235,20 @@ void ConstraintCursor::reset_to(const ConstraintCursor& other) {
 }
 
 bool ConstraintCursor::commit(int token, const TokenConstraint& constraint, int remaining) {
-    const auto& node = constraint.nodes_[node_];
-    if (constraint_eos(token) && node.accepting) {
+    const auto node = constraint.node(node_);
+    if (constraint_eos(token) && node.accepting != 0) {
         return true;
     }
     const int target = TokenConstraint::target(node, token);
     if (target < 0 ||
-        constraint.nodes_[target].minimum >
+        constraint.node_minimum(target) >
             (constraint.is_triggered() ? std::numeric_limits<int>::max() - 1 : remaining)) {
         throw std::logic_error("Selected token violates the output constraint");
     }
     node_ = target;
-    const auto& next = constraint.nodes_[node_];
-    return !constraint.is_triggered() && next.accepting &&
-           (remaining == 0 || (next.edges.empty() && next.fallback < 0));
+    const auto next = constraint.node(node_);
+    return !constraint.is_triggered() && next.accepting != 0 &&
+           (remaining == 0 || (next.edge_count == 0 && next.fallback < 0));
 }
 
 void TokenConstraint::finalize_choice(Node& node) {

@@ -17,6 +17,20 @@ local function add_execution_sources()
     add_files("src/cuda_execution.cpp", "src/arena.cpp", "src/arena_api.cpp", "src/row_copy.cu")
 end
 
+target("sglang_cuda_support")
+    set_kind("static")
+    set_targetdir("$(builddir)/lib")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    add_includedirs(path.join(os.projectdir(), "core/include"), "include",
+                    path.join(toolkit, "include"), {public = true})
+    add_includedirs(path.join(os.projectdir(), "packages/sequence-cache/include"))
+    add_linkdirs(path.join(toolkit, "lib"), {public = true})
+    add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"), {interface = true})
+    add_syslinks("cudart", "cuda", {public = true})
+    add_files("src/cuda_error.cpp", "src/cuda_resources.cpp", "src/device_arena.cpp",
+              "src/retired_request_blocks.cpp")
+target_end()
+
 target("sglang-execution-cuda")
     set_kind("shared")
     set_version("1.0.0")

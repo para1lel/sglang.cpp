@@ -1,13 +1,19 @@
+from __future__ import annotations
+
 import argparse
 import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 
 def git(root, arguments, environment, required=True, input_data=None):
@@ -101,6 +107,15 @@ def read_blob(reader, destination, size, expected):
         raise ValueError("The staged blob does not match its recorded object identity.")
 
 
+def validate_plugin_entries(entries: dict[str, tuple[bytes, bytes, bytes]]) -> None:
+    for name, (mode, _, _) in entries.items():
+        if mode in {b"120000", b"160000"} and (name == "packages" or name.startswith("packages/")):
+            raise ValueError(
+                f"{name}: Stage plugin content as regular files. "
+                "Symlinks and gitlinks are unsupported."
+            )
+
+
 def materialize(root, snapshot, entries, environment):
     with subprocess.Popen(
         ["git", "--no-replace-objects", "-C", str(root), "cat-file", "--batch"],
@@ -160,13 +175,13 @@ def shared_change(name):
     )
 
 
-def selected_helpers(root, snapshot):
-    source = Path(__file__).resolve().with_name("gate_config.py")
+def selected_helper(root: Path, snapshot: Path, name: str) -> ModuleType:
+    source = Path(__file__).resolve().with_name(f"{name}.py")
     if source.is_relative_to(root):
         source = snapshot / source.relative_to(root)
     if not source.is_file():
-        raise ValueError("Stage the gate's helper before using the repository gate.")
-    specification = importlib.util.spec_from_file_location("snapshot_gate_config", source)
+        raise ValueError(f"Stage {name}.py before using the repository gate.")
+    specification = importlib.util.spec_from_file_location(f"snapshot_{name}", source)
     module = importlib.util.module_from_spec(specification)
     specification.loader.exec_module(module)
     return module
@@ -212,16 +227,63 @@ def prepare_checker(root: Path, snapshot: Path, temporary: Path) -> Path:
     return directory / "check_rules.py"
 
 
-def run(root):
+def check_plugin_lines(
+    root: Path,
+    snapshot: Path,
+    entries: dict[str, tuple[bytes, bytes, bytes]],
+    *,
+    report: bool,
+) -> int:
+    plugin_lines = selected_helper(root, snapshot, "plugin_lines")
+    packages = plugin_lines.inventory(snapshot, entries)
+    if report:
+        print(
+            json.dumps(
+                {"limit": plugin_lines.LIMIT, "packages": packages}, indent=2, sort_keys=True
+            )
+        )
+    over_limit = False
+    for name, totals in packages.items():
+        lines = totals["physical_lines"]
+        if lines > plugin_lines.LIMIT:
+            over_limit = True
+            print(
+                f"{name}: {lines} physical code lines exceed the {plugin_lines.LIMIT}-line limit.",
+                file=sys.stderr,
+            )
+    return int(over_limit)
+
+
+def verify_selection(
+    root: Path,
+    index: Path,
+    original: bytes | None,
+    head: str,
+    environment: dict[str, str],
+) -> None:
+    current = index.read_bytes() if index.exists() else None
+    if current != original:
+        raise ValueError("The caller's index changed during verification.")
+    current_head = git(root, ["rev-parse", "--verify", "HEAD"], environment, required=False)
+    if current_head.strip().decode("ascii") != head:
+        raise ValueError("HEAD changed during verification.")
+
+
+def run(root: Path, *, report: bool = False) -> int:
     with tempfile.TemporaryDirectory(prefix="meta-harness-staged-") as directory:
         temporary = Path(directory).resolve()
         if not temporary.is_relative_to(Path(tempfile.gettempdir()).resolve()):
             raise ValueError("The temporary snapshot leaves its selected directory.")
         entries, changed, environment, index, original, head = freeze(root, temporary)
+        validate_plugin_entries(entries)
         snapshot = temporary / "source"
         snapshot.mkdir()
         materialize(root, snapshot, entries, environment)
-        gate_config = selected_helpers(root, snapshot)
+        status = check_plugin_lines(root, snapshot, entries, report=report)
+        if status or report:
+            verify_selection(root, index, original, head, environment)
+            return status
+        gate_config = selected_helper(root, snapshot, "gate_config")
         configuration = gate_config.load(snapshot)
         if head:
             previous = git(
@@ -261,21 +323,17 @@ def run(root):
             )
         if result.returncode == 0:
             gate_config.run_checks(snapshot, configuration, changed, full)
-        current = index.read_bytes() if index.exists() else None
-        if current != original:
-            raise ValueError("The caller's index changed during verification.")
-        current_head = git(root, ["rev-parse", "--verify", "HEAD"], environment, required=False)
-        if current_head.strip().decode("ascii") != head:
-            raise ValueError("HEAD changed during verification.")
+        verify_selection(root, index, original, head, environment)
         return result.returncode
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="Examine a fixed, selected Git index.")
     parser.add_argument("root", nargs="?", default=".")
+    parser.add_argument("--plugin-lines", action="store_true", help="Report staged plugin sizes.")
     arguments = parser.parse_args()
     try:
-        return run(Path(arguments.root).resolve())
+        return run(Path(arguments.root).resolve(), report=arguments.plugin_lines)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 2

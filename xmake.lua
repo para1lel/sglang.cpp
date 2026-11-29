@@ -58,13 +58,16 @@ if has_config("qwen") then
     end
     set_config("cuda", prefix, {force = true})
     includes("tools/xmake.lua")
-    table.join2(packages, {"ops-sm100", "execution-cuda", "parallel-runtime", "sequence-cache",
-                          "model-qwen", "generation-scheduler", "api-protocols"})
+    table.join2(packages, {"ops-sm100-attention", "ops-sm100", "execution-cuda", "parallel-runtime",
+                          "sequence-cache", "model-qwen", "model-qwen-decoder",
+                          "model-qwen-vision", "model-qwen-sampling", "generation-scheduler",
+                          "api-tokenization", "api-protocols"})
 elseif has_config("chat-cpu-clock") then
     if not prefix then
         raise("The CPU protocol fixtures require the managed Pixi environment.")
     end
-    table.join2(packages, {"sequence-cache", "model-qwen", "generation-scheduler", "api-protocols"})
+    table.join2(packages, {"sequence-cache", "model-qwen", "generation-scheduler",
+                          "api-tokenization", "api-protocols"})
 end
 
 local providers = {}

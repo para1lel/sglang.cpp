@@ -8,10 +8,6 @@
 #include <list>
 #include <mutex>
 
-struct SglangModelConstraintV1 {
-    std::shared_ptr<const sglang::TokenConstraint> constraint;
-};
-
 struct SglangModelParserV1 {
     explicit SglangModelParserV1(sglang::model_qwen::ChatOutputOptions settings);
     sglang::model_qwen::ChatOutputOptions options;
@@ -19,6 +15,9 @@ struct SglangModelParserV1 {
 };
 
 namespace sglang::model_qwen {
+
+SglangModelConstraintV1* make_constraint(std::shared_ptr<const TokenConstraint> constraint);
+void release_constraint(const SglangModelConstraintV1* constraint) noexcept;
 
 inline constexpr json::ParseOptions python_request_json{
     .ordered = true,
@@ -40,6 +39,7 @@ struct RuntimeCalls {
     int (*encode_media)(void*, const SglangModelMediaPartV1*, size_t, int (*)(void*), void*,
                         SglangModelMediaV1**, SglangErrorV1*) = nullptr;
     int (*run_generate)(const void*, const SglangPluginArgsV1*, SglangErrorV1*) = nullptr;
+    const void* identity = nullptr;
 };
 
 class QwenToolConstraints {

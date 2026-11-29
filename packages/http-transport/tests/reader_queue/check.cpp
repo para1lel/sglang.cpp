@@ -1,5 +1,6 @@
 #include "fixture.h"
 #include "../../../model-qwen/src/plugin/model_state.h"
+#include "tokenization.h"
 #include "transport.h"
 
 #include "sglang/server/batch_client.h"
@@ -311,7 +312,8 @@ class Server {
                     } else if (body == shutdown_tokenization) {
                         fixture().gates.enter(cpu_shutdown_);
                     }
-                    serve_tokenization(socket, route, tokenizer_, body);
+                    const TokenizationClient tokenization(tokenizer_api, &tokenizer_.get());
+                    tokenization.serve(socket, route, body);
                 },
                 {},
                 [&](const Socket& socket, std::string_view body) { native_.abort(socket, body); },

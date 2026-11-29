@@ -16,7 +16,7 @@ The [request parser](../src/text_request.cpp#L906)<!-- prefix: "TextRequest " --
 
 Chat shares [text JSON validation and tokenization](text-serving.md#send-a-request). The pinned template renders ordered messages and tools without adding tokenizer special tokens. Chat can share decoder groups with text and benchmark IDs. Rendering, tokenization, and writing stay outside CUDA graphs.
 
-CPU patch preparation expands prompt IDs before submission to the [multimodal decoder](../../model-qwen/docs/multimodal-decoder.md). A cancelled or zero-budget request skips vision encoding, which stays outside the step cap.
+CPU patch preparation expands prompt IDs before submission to the [multimodal decoder](../../model-qwen-decoder/docs/multimodal-decoder.md). A cancelled or zero-budget request skips vision encoding, which stays outside the step cap.
 
 ### Read JSON and SSE
 
@@ -92,7 +92,7 @@ Use shared [resident admission](../../generation-scheduler/docs/batch-graphs.md#
 
 The server defaults to `--sampling-defaults model`. On first use chat reads `generation_config.json` from the selected checkpoint. For Qwen3.8-27B-FP8 this gives `temperature: 1`, `top_p: 0.95`, `top_k: 20`, and `min_p: 0`. Use `--sampling-defaults openai` for the [raw-text values](text-serving.md#sampling). Model mode also uses those values for missing assets or fields. Omission or null inherits the selected values. The request supplies the seed.
 
-If both budgets are absent or null, the limit is 262,142 minus the final prompt length. This requires fewer than 262,138 positions, including media expansion. [Resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) can lower the implicit budget. An explicit budget must fit in full. [Server option](../src/protocol.cpp#L271)<!-- prefix: "body += R\"(," --> · [Defaults loader](../src/text_request.cpp#L619)<!-- prefix: "const Decode" --> · [Request overrides](../src/text_request.cpp#L560)<!-- prefix: "} else if ((" --> · [Budget calculation](../src/text_request.cpp#L404)<!-- prefix: "void finish_" --> · [Media expansion](../src/text_request.cpp#L920)<!-- prefix: "if (media) {" --> · [Resident limit](../../model-qwen/src/runtime/model/qwen_request.cpp#L130)<!-- prefix: "int limit_re" -->
+If both budgets are absent or null, the limit is 262,142 minus the final prompt length. This requires fewer than 262,138 positions, including media expansion. [Resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) can lower the implicit budget. An explicit budget must fit in full. [Server option](../src/protocol.cpp#L271)<!-- prefix: "body += R\"(," --> · [Defaults loader](../src/text_request.cpp#L619)<!-- prefix: "const Decode" --> · [Request overrides](../src/text_request.cpp#L560)<!-- prefix: "} else if ((" --> · [Budget calculation](../src/text_request.cpp#L404)<!-- prefix: "void finish_" --> · [Media expansion](../src/text_request.cpp#L920)<!-- prefix: "if (media) {" --> · [Resident limit](../../model-qwen-decoder/src/runtime/model/qwen_request.cpp#L131)<!-- prefix: "int limit_re" -->
 
 ### Image and video inputs
 

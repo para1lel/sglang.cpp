@@ -5,7 +5,8 @@ Run from the repository root in managed Pixi. Set `build` to the matching [Relea
 ```bash
 tests=packages/api-protocols/tests/constraints
 model_tests=packages/model-qwen/tests/constraints
-source packages/model-qwen/tests/fixtures/native_build.sh
+decoder_tests=packages/model-qwen-decoder/tests/constraints
+source packages/model-qwen-decoder/tests/fixtures/native_build.sh
 native_build_flags "$PWD" "$build" ''
 mkdir -p "$evidence"
 
@@ -20,7 +21,7 @@ build_cpu_probes() {
     "${CXX:-c++}" "${host_flags[@]}" "$@" -Ipackages/model-qwen/include -Icore/include \
         "$model_tests/token_probe.cpp" "${tokenizer_links[@]}" -o "$evidence/token-probe$suffix"
     "${CXX:-c++}" "${host_flags[@]}" "$@" "${native_includes[@]}" \
-        "$model_tests/mtp_guard.cpp" "${native_links[@]}" -o "$evidence/mtp-guard$suffix"
+        "$decoder_tests/mtp_guard.cpp" "${native_links[@]}" -o "$evidence/mtp-guard$suffix"
 }
 build_cpu_probes ''
 "$evidence/mtp-guard" "$checkpoint/tokenizer.json"
@@ -35,7 +36,7 @@ Reserve a B200 and expose its UUID via `CUDA_VISIBLE_DEVICES` for the native dec
 ```bash
 native_provider_environment "$build"
 "${CXX:-c++}" "${host_flags[@]}" "${native_includes[@]}" \
-    "$model_tests/mtp_native.cpp" "${native_sources[@]}" "${native_links[@]}" \
+    "$decoder_tests/mtp_native.cpp" "${native_sources[@]}" "${native_links[@]}" \
     -o "$evidence/mtp-native"
 "$evidence/mtp-native" "$checkpoint"
 ```

@@ -8,7 +8,7 @@ if (( $# < 5 )); then
 fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd -P)
 tests="$root/packages/generation-scheduler/tests/batch"
-model_tests="$root/packages/model-qwen/tests/batch"
+model_tests="$root/packages/model-qwen-decoder/tests/batch"
 release=$(realpath -- "$1")
 candidate_source=$(realpath -- "$2")
 candidate_build=$(realpath -- "$3")
@@ -28,17 +28,30 @@ cd -- "$root"
 compile_arm() {
     local name=$1 source=$2 build=$3
     local core=$source model=$source
+    local decoder_header=$source/include/sglang/decoder.h
     local native_sources=() native_inputs=() native_includes=() native_libraries=() native_links=()
     if [[ -d $source/packages/model-qwen ]]; then
         model="$source/packages/model-qwen"
+        decoder_header="$model/include/sglang/decoder.h"
+        if [[ -d $source/packages/model-qwen-decoder ]]; then
+            model="$source/packages/model-qwen-decoder"
+        fi
         source "$model/tests/fixtures/native_build.sh"
+        unset SGLANG_TEST_OPS_SM100_ATTENTION_PLUGIN SGLANG_TEST_QWEN_SAMPLING_PLUGIN
         native_build_flags "$source" "$build" execution
         native_provider_environment "$build"
         native_inputs+=("$SGLANG_TEST_OPS_SM100_PLUGIN" "$SGLANG_TEST_SEQUENCE_CACHE_PLUGIN"
                        "$SGLANG_TEST_PARALLEL_PLUGIN" "$SGLANG_TEST_TELEMETRY_PLUGIN"
                        "$SGLANG_TEST_SERVICE_CONTROL_PLUGIN")
+        if [[ -n ${SGLANG_TEST_OPS_SM100_ATTENTION_PLUGIN:-} ]]; then
+            native_inputs+=("$SGLANG_TEST_OPS_SM100_ATTENTION_PLUGIN")
+        fi
+        if [[ -n ${SGLANG_TEST_QWEN_SAMPLING_PLUGIN:-} ]]; then
+            native_inputs+=("$SGLANG_TEST_QWEN_SAMPLING_PLUGIN")
+        fi
     else
         if [[ -d $source/packages/qwen ]]; then model="$source/packages/qwen"; fi
+        decoder_header="$model/include/sglang/decoder.h"
         if [[ -d $core/core/include ]]; then core="$core/core"; fi
         native_libraries=("$build"/lib/libsglang*.a)
         native_includes=(-I"$model/include" -I"$core/include" -isystem "$toolkit/include"
@@ -49,7 +62,7 @@ compile_arm() {
                       -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -licuuc -licudata
                       -lcrypto -lpthread -ldl)
     fi
-    sha256sum "${native_libraries[@]}" "${native_inputs[@]}" "$model/include/sglang/decoder.h" \
+    sha256sum "${native_libraries[@]}" "${native_inputs[@]}" "$decoder_header" \
         "$model/include/sglang/decoder_batch.h" >"$output/$name-inputs-before.sha256"
     "$cxx" -std=c++23 -O2 -Wall -Wextra -Werror "${native_includes[@]}" \
         "$model_tests/fixtures/graph_generalization.cpp" -Wl,--wrap=cudaIpcGetMemHandle \

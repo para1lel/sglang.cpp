@@ -7,7 +7,7 @@ in the test environment.
 
 For the cache case, set `LMCACHE_SOCKET` to the absolute socket path of an isolated, ready
 [LMCache daemon on the same B200](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon).
-The [B200 backend](../../../model-qwen/src/runtime/backend/cuda_backend_policy.cpp#L25)<!-- prefix: "backend.tens" -->
+The [B200 backend](../../../model-qwen-decoder/src/runtime/backend/cuda_backend_policy.cpp#L25)<!-- prefix: "backend.tens" -->
 selects Tensor Core prefill automatically.
 
 ```bash

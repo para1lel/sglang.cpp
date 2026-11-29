@@ -20,7 +20,7 @@ curl --fail-with-body http://127.0.0.1:17384/generate \
 
 For SSE, set `stream: true` and use `-N` with curl. Use `input_ids: [220]` instead of `text` for a token-ID prompt. Indexed requests accept `text: ["A", "B"]` or `input_ids: [[220], [32, 220]]`; broadcast `sampling_params` or supply one per prompt, with optional per-prompt `cache_salt` and `rid`. [Copyable batch JSON and SSE examples](https://github.com/para1lel/sglang.cpp/blob/6debe50edccdeda34ff307235ed38e74b6b8f2ee/docs/native-generate.md#runtime-path)
 
-The worker validates and encodes every item before decoder admission. Multi-item batches submit in input order from lane zero, waiting at `--max-active`. The [shared scheduler](http-server.md#http-admission-and-shutdown) handles request IDs and lane selection. A lone decoding item can use [score-backed attention](../../ops-sm100/docs/singleton-gqa-decode.md). [Lane selection](../../generation-scheduler/src/batch_service.cpp#L509)<!-- prefix: "void BatchSe" -->
+The worker validates and encodes every item before decoder admission. Multi-item batches submit in input order from lane zero, waiting at `--max-active`. The [shared scheduler](http-server.md#http-admission-and-shutdown) handles request IDs and lane selection. A lone decoding item can use [score-backed attention](../../ops-sm100-attention/docs/singleton-gqa-decode.md). [Lane selection](../../generation-scheduler/src/batch_service.cpp#L509)<!-- prefix: "void BatchSe" -->
 
 ### Parallel sampling
 
@@ -66,7 +66,7 @@ Set top-level `return_logprob: true` and `sampling_params.temperature: 0`. Scori
 
 The first three fields accept a broadcast scalar or, for prompt arrays at `n: 1`, one value per prompt. With `n > 1`, these fields accept only scalars. Output scores are `meta_info.output_token_logprobs` triples `[logprob, token_id, text]` with `output_token_logprobs_length`. Text is null unless requested, then decodes pieces independently with specials and UTF-8 replacement. `meta_info.input_token_logprobs` triples begin at the offset with a null score (empty at prompt length). Positive top counts add `input_top_logprobs` and `output_top_logprobs`, with null for the first input entry and ascending IDs on ties. SSE repeats input and accumulates output scores. At `max_new_tokens: 0`, output score arrays are empty. With `return_logprob: true` and `logprob_start_len: 0`, the response still includes prompt scores. An abort before scoring leaves the score arrays empty. Unscored items omit score fields.
 
-Input scores use raw target distributions and can restore a [matching checkpoint](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume) through the score offset. Output scoring runs FP32 log-softmax outside replay over BF16 row logits or FP32 scores adjusted by penalties or logit bias. Selected records and alternatives use pinned readback allocated at first scored admission. [Serialization](../src/native_generate.cpp#L71)<!-- prefix: "void append_" --> · [Frame](../src/native_generate.cpp#L163)<!-- prefix: "if ((result " --> · [Readback](../../model-qwen/src/text/decoder_logprobs.cu#L212)<!-- prefix: "cudaError_t " -->
+Input scores use raw target distributions and can restore a [matching checkpoint](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume) through the score offset. Output scoring runs FP32 log-softmax outside replay over BF16 row logits or FP32 scores adjusted by penalties or logit bias. Selected records and alternatives use pinned readback allocated at first scored admission. [Serialization](../src/native_generate.cpp#L71)<!-- prefix: "void append_" --> · [Frame](../src/native_generate.cpp#L163)<!-- prefix: "if ((result " --> · [Readback](../../model-qwen-sampling/src/decoder_logprobs.cu#L212)<!-- prefix: "cudaError_t " -->
 
 ## Constraints and failure behavior
 
@@ -116,13 +116,15 @@ Cancel queued or active work with a disconnect or [`POST /abort_request`](../../
 
 On a reserved B200, verify POST and PUT with JSON/SSE at one and two lanes. Check indexed and singleton shape, stable IDs, cumulative fields, matching text, finishes and usage, one terminal per item, and one successful `[DONE]`. Include zero budget, first-ID stop, malformed JSON, both prompt fields, wrong option array length and invalid later items before headers. Check PUT 411/415 and HEAD 405 with `Allow: POST, PUT`. Apply the [stream end and failure checks](http-server.md#verification).
 
-Compare scores at K0 and positive MTP for top zero/three, both text settings, prompt offsets, mixed lanes, empty output and stop IDs. Reject invalid offsets, requested-ID scoring, and active sampling. Run the full-vocabulary oracle in managed Pixi.
+Compare scores at K0 and positive MTP for top zero/three, both text settings, prompt offsets, mixed lanes, empty output and stop IDs. Reject invalid offsets, requested-ID scoring, and active sampling. Run the full-vocabulary oracle in managed Pixi on the reserved B200. Start the [LMCache daemon](../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) on that GPU and set `LMCACHE_SOCKET` to its socket for the checkpoint check.
 
 ```bash
 checkpoint=/data0/shared/Qwen3.8-27B-FP8
 xmake f -P . -o build -p linux -a x86_64 -m release --generated-logprobs-check=y
 xmake build -P . generated-logprobs-check
-./build/bin/generated-logprobs-check "$checkpoint"
+CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}" \
+    LMCACHE_SOCKET="${LMCACHE_SOCKET:?set the daemon socket}" \
+    ./build/bin/generated-logprobs-check "$checkpoint"
 ```
 
 Build the [CPU fixture](../tests/text/README.md#native-generate-on-cpu), then run both suites in the same environment from the repository root. Require zero exit status for all three checks.

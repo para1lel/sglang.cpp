@@ -46,4 +46,4 @@ for readiness. Native omits upstream token-pool, throughput, utilization,
 cache-hit-rate, memory, speculation, adapter, and disaggregation measures
 that this endpoint cannot derive with the same definitions. Prefix cache
 metrics remain available separately through [`/metrics`](../../../sequence-cache/docs/prefix-cache.md#native-http-controls).
-[Queue snapshot](../../../api-protocols/src/prefix_controls.cpp#L567)<!-- prefix: "const LoadSn" --> · [CUDA device properties](../../../model-qwen/src/runtime/backend/cuda_backend_policy.cpp#L39)<!-- prefix: "check(cudaGe" -->
+[Queue snapshot](../../../api-protocols/src/prefix_controls.cpp#L567)<!-- prefix: "const LoadSn" --> · [CUDA device properties](../../../model-qwen-decoder/src/runtime/backend/cuda_backend_policy.cpp#L39)<!-- prefix: "check(cudaGe" -->

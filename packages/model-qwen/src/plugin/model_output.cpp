@@ -79,7 +79,8 @@ int prepare_output(void* instance, const SglangModelOutputRequestV1* request,
         check_tool_constraint(*request, tools, state.config.tool_calls);
         SglangModelOutputOptionsV1 options{};
         std::string storage;
-        std::unique_ptr<SglangModelConstraintV1> compiled;
+        std::unique_ptr<SglangModelConstraintV1, decltype(&release_constraint)> compiled(
+            nullptr, release_constraint);
         if ((request->has_media == 0) && (request->has_constraint == 0)) {
             constexpr std::string_view open_suffix = "<|im_start|>assistant\n<think>\n";
             options.separate_reasoning = static_cast<int32_t>(state.config.reasoning && separate);
@@ -91,10 +92,8 @@ int prepare_output(void* instance, const SglangModelOutputRequestV1* request,
                 read_chat_tools(schemas, tools.tools);
                 options.tools = tool_view(tools, storage);
                 if (tool_constraint_applies(tools)) {
-                    compiled = std::make_unique<SglangModelConstraintV1>(SglangModelConstraintV1{
-                        state.tool_constraints.compile(state.tokenizer(), tools,
-                                                       options.prompt_has_open_think != 0),
-                    });
+                    compiled.reset(make_constraint(state.tool_constraints.compile(
+                        state.tokenizer(), tools, options.prompt_has_open_think != 0)));
                     options.complete_truncated_calls = 1;
                 }
             }

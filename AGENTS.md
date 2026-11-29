@@ -69,7 +69,8 @@ private headers and `.ipp` and `.tpp` files. Put function bodies, lambdas, and `
 definitions in compiled `.cpp` or `.cu` files. The sole exception is a deleted function
 written `= delete` on its first declaration.
 
-Keep maintained framework code within the [30,000-line project-wide cap](docs/development.md#framework-code-size).
+Keep each plugin within the [30,000-line code cap](docs/development.md#plugin-code-size).
+Pre-commit counts all staged code under each plugin's directory in `packages/`.
 
 Run tests only when concrete evidence strongly supports the expected outcome.
 Prioritize operator and framework tuning and focused local measurements.

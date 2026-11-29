@@ -81,8 +81,9 @@ unset NVCC_PREPEND_FLAGS
 "$prefix/bin/nvcc" --version
 sha256sum "$base/pixi.toml" "$base/pixi.lock"
 check=${SGLANG_MXFP8_CHECK:-n}
-if [[ "$check" == y && ! -f packages/ops-sm100/tests/mxfp8_gqa_check.cu ]]; then
-    echo "The optional MXFP8 check requires packages/ops-sm100/tests/mxfp8_gqa_check.cu." >&2
+check_source=packages/ops-sm100-attention/tests/mxfp8_gqa_check.cu
+if [[ "$check" == y && ! -f "$check_source" ]]; then
+    echo "The optional MXFP8 check requires $check_source." >&2
     exit 1
 fi
 if [[ "$offline" == y || -z ${SGLANG_CUTLASS_ARCHIVE:-} ]]; then

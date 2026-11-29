@@ -7,15 +7,22 @@ A plugin package supplies headers, implementation, tests, documentation and a sh
 | Package | Role | Package contract |
 | --- | --- | --- |
 | `api-protocols` | Maps model-serving routes and protocols to model and scheduler capabilities. | [Protocol ABI](../packages/api-protocols/docs/README.md) · [API guide](../packages/api-protocols/docs/http-server.md) |
+| `api-tokenization` | Runs native tokenize and detokenize requests and Anthropic prompt token counts. | [Tokenization capability](../packages/api-tokenization/docs/README.md) · [Route contract](../packages/api-protocols/docs/native-tokenization.md) |
 | `execution-cuda` | Owns CUDA execution resources used by model orchestration. | [CUDA row-copy ABI and lifetimes](../packages/execution-cuda/docs/cuda-row-copy.md) · [Prefill workspace](../packages/execution-cuda/docs/native-prefill-workspace.md) |
 | `generation-scheduler` | Admits requests, batches work and publishes results. | [Scheduler ABI and admission](../packages/generation-scheduler/docs/batch-admission.md) · [Batch graphs](../packages/generation-scheduler/docs/batch-graphs.md) |
 | `http-transport` | Listens on loopback and handles HTTP framing, controls and receipts. | [HTTP operations](../packages/http-transport/docs/http-server.md) |
-| `model-qwen` | Owns the Qwen checkpoint, decoder orchestration, tokenizer and model state. | [Model ABI and instance identity](../packages/model-qwen/docs/serving.md#model-capability-identity) |
-| `ops-sm100` | Implements the CUDA operators called from model execution. | [Launch descriptor and GPU lifetimes](../packages/ops-sm100/docs/fp8-prefill-projections.md#responsibilities-and-sources-of-truth) · [Prefill operators](../packages/ops-sm100/docs/flash-prefill.md) |
+| `model-qwen` | Exposes the serving and batch model capabilities, checkpoint metadata, tokenizer and prompt preparation. | [Model ABI and instance identity](../packages/model-qwen/docs/serving.md#model-capability-identity) |
+| `model-qwen-decoder` | Owns CUDA prefill, decode, decoder state and media orchestration. | [Decoder capability](../packages/model-qwen-decoder/docs/README.md) |
+| `model-qwen-sampling` | Owns CUDA sampling, constraints and log-probability operators. | [Sampling capability](../packages/model-qwen-sampling/docs/README.md) |
+| `model-qwen-vision` | Owns CUDA vision encoder weights, workspace and inference. | [Vision capability](../packages/model-qwen-vision/docs/vision-encoder.md) |
+| `ops-sm100` | Implements SM100 projections, GDN, and other model operators. | [Launch descriptors and GPU lifetimes](../packages/ops-sm100/docs/fp8-prefill-projections.md#responsibilities-and-sources-of-truth) |
+| `ops-sm100-attention` | Implements SM100 grouped-query attention for prefill and decode. | [Attention capability and prefill operators](../packages/ops-sm100-attention/docs/flash-prefill.md) |
 | `parallel-runtime` | Owns TP2 collective transport and rank-local collective resources. | [Collective ABI](../packages/parallel-runtime/docs/capability.md) · [TP2 serving](../packages/parallel-runtime/docs/serving/tp2.md) |
 | `sequence-cache` | Owns prefix storage and LMCache transfers. | [Prefix cache](../packages/sequence-cache/docs/prefix-cache.md) |
 | `service-control` | Coordinates service admission and drain around graph changes. | [Service-control contract](../packages/service-control/docs/README.md) |
 | `telemetry` | Records request outcomes and timing per installed generation. | [Telemetry contract](../packages/telemetry/docs/README.md) |
+
+Keep every package within the [30,000-line per-plugin limit](development.md#plugin-code-size).
 
 ## Runtime path
 

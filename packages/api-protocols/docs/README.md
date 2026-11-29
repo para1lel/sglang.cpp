@@ -7,14 +7,18 @@ in the service manifest as `api-protocols` version `1.0.0`.
 
 The package provides `sglang.http` version `1.0.0` through
 [`SglangHttpV1`](../../http-transport/include/sglang/http_transport.h#L36-L46)<!-- prefix: "struct Sglan" -->. It requires `sglang.model`,
-`sglang.model.batch`, `sglang.generation-scheduler`, and `sglang.service-control` with major version
-1. The model supplies tokenization, rendering, parsing, output constraints, and media preparation.
+`sglang.model.batch`, `sglang.generation-scheduler`, `sglang.service-control`, and
+`sglang.api-tokenization` with major version 1. The model supplies tokenization, rendering,
+parsing, output constraints, and media preparation. The tokenization provider handles standalone
+encoding, decoding, and Anthropic prompt token counts. Include `api-tokenization` in explicit
+serving manifests. [Tokenization capability](../../api-tokenization/docs/README.md)
 The scheduler accepts generation requests and returns typed token, scoring, and completion events.
 The protocol package converts scheduler events into the response format for each route.
 
 During startup, the protocol requires both model tables to expose `instance_identity` and return
 the same non-null token. It sends that token with scheduler items so opaque constraints and media
-stay with their issuing model. [Startup validation](../src/protocol.cpp#L342-L355)<!-- prefix: "const void* " --> · [Model instance contract](../../model-qwen/docs/serving.md#model-capability-identity)
+stay with their issuing model. [Startup validation](../src/protocol.cpp#L343-L356)<!-- prefix: "const void* " --> · [Model instance contract](../../model-qwen/docs/serving.md#model-capability-identity)
+The tokenization provider must also report the same model instance. [Tokenization capability](../../api-tokenization/docs/README.md)
 
 Request spans supplied by transport are valid during the HTTP callback. The protocol copies data
 retained by its queues and holds the HTTP receipt through the last socket operation. During a live

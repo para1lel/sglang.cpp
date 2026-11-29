@@ -28,7 +28,7 @@ host xmake build -P . -y sglang-generate
 Use `host ./build/bin/sglang-generate --help` for token-ID generation and
 `host ./build/bin/sglang-server --help` for serving options.
 
-`sglang-server` builds the launcher and its ten default packages. XMake writes
+`sglang-server` builds the launcher and the [packages in its serving composition](docs/plugins.md#responsibilities-and-sources-of-truth). XMake writes
 `build/bin/runtime.json` with the package versions and shared library paths
 under `build/packages/`. `sglang-generate` writes its own manifest beside the
 generator. Run `sglang-server --plugin-manifest PATH` to select a local

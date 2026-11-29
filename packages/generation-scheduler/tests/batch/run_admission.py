@@ -49,7 +49,7 @@ MIN_SMALL_TOKENS = 8
 SMALL_TOKEN_CONTROL = 128
 HTTP_SERVER_ERROR_LIMIT = 600
 LINK_RECEIPT_PREFIX = "sglang-fault-link:"
-FAULT_MODEL = "model-qwen"
+FAULT_MODEL = "model-qwen-decoder"
 FAULT_EXECUTION = "execution-cuda"
 FAULT_STATE_LIBRARY = "libsglang-admission-fault-state.so"
 ALLOCATION_WRAPS = (
@@ -653,7 +653,7 @@ def build_fault_probe(args: argparse.Namespace) -> tuple[Path, list[str]]:
         )
         for name in (FAULT_MODEL, FAULT_EXECUTION)
     )
-    wrapper_dir = source / "packages/model-qwen/tests/faults"
+    wrapper_dir = source / "packages/model-qwen-decoder/tests/faults"
     allocations, sync, state = (
         wrapper_dir / f"kv_admission_{suffix}.cpp"
         for suffix in ("fault", "sync_fault", "fault_state")
@@ -665,6 +665,7 @@ def build_fault_probe(args: argparse.Namespace) -> tuple[Path, list[str]]:
         source / path
         for path in (
             "packages/model-qwen/include",
+            "packages/model-qwen-decoder/include",
             "packages/execution-cuda/include",
             "packages/sequence-cache/include",
             "packages/ops-sm100/include",

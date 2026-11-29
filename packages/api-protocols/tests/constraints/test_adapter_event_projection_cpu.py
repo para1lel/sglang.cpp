@@ -1,4 +1,4 @@
-"""Check dialect-specific event order, cancellation, abort and media dispatch."""
+"""Check adapter events, cancellation, media, Ollama context and native score routing."""
 
 import base64
 import json
@@ -12,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "text"))
 
-from cpu_text_support import SuiteOptions, post_response, run_cpu_suite, server, wire
+from cpu_text_support import SuiteOptions, post_response, raw_control, run_cpu_suite, server, wire
 from test_messages import CHAT, MODEL, ROUTE, frames, visual_case
 
 RESPONSES = "/v1/responses"
@@ -166,6 +166,46 @@ class AdapterEvents(unittest.TestCase):
         with post_response(port, RESPONSES, responses) as reply:
             self.assertEqual(reply.status, 400)
             self.assertEqual(json.load(reply)["error"]["param"], "input")
+
+    def test_ollama_context_integer_text(self) -> None:
+        port = self.start()
+        payload = {"model": MODEL, "prompt": "", "stream": False}
+        for value in ("0_1", "\u00a0-0_0.00\u202f", "1" * 4301):
+            with post_response(port, OLLAMA, {**payload, "context": [value]}) as reply:
+                self.assertEqual(reply.headers.get_content_type(), "application/json")
+                result = json.load(reply)
+                self.assertEqual(
+                    (reply.status, result["response"], result["done"]), (200, "", True)
+                )
+        for value in ("0__1", "_1", "1_", "1.0_0", "\x1c1"):
+            with post_response(port, OLLAMA, {**payload, "context": [value]}) as reply:
+                self.assertEqual(reply.status, 400)
+                self.assertEqual(reply.headers.get_content_type(), "application/json")
+                self.assertEqual(
+                    json.load(reply),
+                    {
+                        "object": "error",
+                        "type": "Bad Request",
+                        "code": 400,
+                        "param": None,
+                        "message": "context: Input should be a list of integers",
+                    },
+                )
+
+    def test_score_methods_on_wire(self) -> None:
+        port = self.start()
+        body = b'{"detail":"Method Not Allowed"}'
+        for method in ("GET", "PUT", "OPTIONS", "HEAD"):
+            with self.subTest(method=method):
+                status, headers, data = raw_control(port, method, "/v1/score")
+                self.assertEqual(status, 405)
+                self.assertEqual(headers.get_all("Allow"), ["POST"])
+                self.assertEqual(headers.get_content_type(), "application/json")
+                self.assertEqual(headers["Content-Length"], str(len(body)))
+                self.assertEqual(data, b"" if method == "HEAD" else body)
+        with post_response(port, "/v1/score", {"items": [], "label_token_ids": [32]}) as reply:
+            self.assertEqual(reply.headers.get_content_type(), "application/json")
+            self.assertEqual((reply.status, json.load(reply)["scores"]), (200, []))
 
 
 if __name__ == "__main__":

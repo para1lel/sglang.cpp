@@ -24,46 +24,19 @@ int32_t submit_text_gdn_forward([[maybe_unused]] const SglangOpsSm100ContextV1* 
                             static_cast<cudaStream_t>(stream), *checkpoints);
 }
 
-int32_t submit_text_gqa_preprocess([[maybe_unused]] const SglangOpsSm100ContextV1* context,
-                                   int32_t first_position, int32_t token_count,
-                                   const SglangOpsSm100Bf16* q_gate, const SglangOpsSm100Bf16* keys,
-                                   const SglangOpsSm100Bf16* q_norm,
-                                   const SglangOpsSm100Bf16* k_norm,
-                                   SglangOpsSm100Bf16* rope_queries, SglangOpsSm100Bf16* rope_keys,
-                                   void* stream) {
-    return text_gqa_preprocess(first_position, token_count, q_gate, keys, q_norm, k_norm,
-                               rope_queries, rope_keys, static_cast<cudaStream_t>(stream));
-}
-
-int32_t submit_text_gqa_preprocess_keys([[maybe_unused]] const SglangOpsSm100ContextV1* context,
-                                        int32_t first_position, int32_t token_count,
-                                        const SglangOpsSm100Bf16* keys,
-                                        const SglangOpsSm100Bf16* k_norm,
-                                        SglangOpsSm100Bf16* rope_keys, void* stream) {
-    return text_gqa_preprocess_keys(first_position, token_count, keys, k_norm, rope_keys,
-                                    static_cast<cudaStream_t>(stream));
-}
-
-int32_t submit_text_gqa_postgate([[maybe_unused]] const SglangOpsSm100ContextV1* context,
-                                 int32_t token_count, const SglangOpsSm100Bf16* q_gate,
-                                 const SglangOpsSm100Bf16* attention, SglangOpsSm100Bf16* output,
-                                 void* stream) {
-    return text_gqa_postgate(token_count, q_gate, attention, output,
-                             static_cast<cudaStream_t>(stream));
-}
-
 }
 }
 
 namespace sglang::ops_sm100 {
 
-constinit const SglangOpsSm100AttentionV1 attention_table{
-    .struct_size = sizeof(SglangOpsSm100AttentionV1),
-    .text_gdn_workspace_bytes = sglang::submit_text_gdn_workspace_bytes,
-    .text_gdn_forward = sglang::submit_text_gdn_forward,
-    .text_gqa_preprocess = sglang::submit_text_gqa_preprocess,
-    .text_gqa_preprocess_keys = sglang::submit_text_gqa_preprocess_keys,
-    .text_gqa_postgate = sglang::submit_text_gqa_postgate,
-};
-
+SglangOpsSm100AttentionV1 compose_attention_table(const SglangOpsSm100AttentionTextV1& attention) {
+    return {
+        .struct_size = sizeof(SglangOpsSm100AttentionV1),
+        .text_gdn_workspace_bytes = sglang::submit_text_gdn_workspace_bytes,
+        .text_gdn_forward = sglang::submit_text_gdn_forward,
+        .text_gqa_preprocess = attention.text_gqa_preprocess,
+        .text_gqa_preprocess_keys = attention.text_gqa_preprocess_keys,
+        .text_gqa_postgate = attention.text_gqa_postgate,
+    };
+}
 }

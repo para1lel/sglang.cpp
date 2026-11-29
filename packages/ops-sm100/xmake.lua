@@ -1,6 +1,7 @@
 local prefix = os.getenv("CONDA_PREFIX")
 local toolkit = path.join(prefix, "targets/x86_64-linux")
-local package_dir = path.join(os.projectdir(), "packages/ops-sm100")
+local project = os.projectdir()
+local attention_dir = path.join(project, "packages/ops-sm100-attention")
 local core_headers = path.join(os.projectdir(), "core/include")
 local cache_headers = path.join(os.projectdir(), "packages/sequence-cache/include")
 local operator_version = get_config("ops-sm100-version") or "1.0.0"
@@ -26,6 +27,28 @@ package_end()
 add_requires("sglang-cutlass-headers 4.9.0dev", {system = false})
 
 rule("sglang.cuda.device-lto")
+    on_load(function (target)
+        local shared_sources = target:values("sglang.cuda.lto_shared_sources")
+        if shared_sources == nil then
+            return
+        end
+        local arch = target:values("sglang.cuda.lto_arch")
+        local flags = table.join({"-rdc=true", "-gencode=arch=compute_" .. arch .. ",code=lto_" ..
+                                  arch}, table.wrap(target:values("sglang.cuda.lto_shared_flags")))
+        local directory = path.absolute(path.join(target:autogendir(), "cuda-link"),
+                                        os.projectdir())
+        os.mkdir(directory)
+        for _, source in ipairs(table.wrap(shared_sources)) do
+            local alias = path.join(directory, target:name() .. "_" .. path.filename(source))
+            if os.islink(alias) and os.readlink(alias) ~= source then
+                os.rm(alias)
+            end
+            if not os.islink(alias) then
+                os.ln(source, alias)
+            end
+            target:add("files", alias, {force = {cuflags = flags}})
+        end
+    end)
     before_link(function (target, opt)
         import("core.base.option")
         import("core.project.depend")
@@ -63,38 +86,14 @@ rule("sglang.cuda.device-lto")
     end)
 rule_end()
 
-local function add_cuda_device_lto(arch, sources, shared_sources, shared_flags)
+local function add_cuda_device_lto(arch, sources)
     add_rules("sglang.cuda.device-lto")
     set_values("sglang.cuda.lto_arch", arch)
     local flags = {"-rdc=true", "-gencode=arch=compute_" .. arch .. ",code=lto_" .. arch}
     for _, source in ipairs(sources) do
         add_files(source, {force = {cuflags = flags}})
     end
-
-    local alias_flags = table.join(flags, shared_flags)
-    on_load(function (target)
-        local directory = path.join(target:autogendir(), "cuda-link")
-        directory = path.absolute(directory, os.projectdir())
-        os.mkdir(directory)
-        for _, file in ipairs(shared_sources) do
-            local source = path.join(package_dir, file)
-            local alias = path.join(directory, target:name() .. "_" .. path.filename(file))
-            if os.islink(alias) and os.readlink(alias) ~= source then
-                os.rm(alias)
-            end
-            if not os.islink(alias) then
-                os.ln(source, alias)
-            end
-            target:add("files", alias, {force = {cuflags = alias_flags}})
-        end
-    end)
 end
-
-local gqa_device_sources = {
-    "src/text/gqa/device_geometry.cu",
-    "src/text/gqa/decode_layout.cu",
-    "src/text/gqa/prefill_common.cu",
-}
 
 local function cuda_headers()
     add_includedirs("include", path.join(toolkit, "include"), cache_headers, {public = true})
@@ -114,45 +113,47 @@ local function cuda_kernels(arch)
     cuda_headers()
 end
 
+target("sglang_ops_sm100_cuda_support")
+    set_kind("static")
+    set_targetdir("$(builddir)/lib")
+    add_defines("sglang=sglang_sm100_kernels")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    cuda_headers()
+    add_files("src/cuda_status.cpp", "src/text/text_cuda_host.cpp")
+target_end()
+
 target("sglang_ops_sm100_arch")
     cuda_kernels("100a")
-    add_files("src/text/gqa/geometry.cpp")
+    set_values("sglang.cuda.lto_shared_sources", path.join(project,
+               "packages/ops-sm100/src/text/text_cuda_primitives.cu"))
+    set_values("sglang.cuda.lto_shared_flags", "-DSGLANG_TEXT_DEVICE_ONLY")
     add_files("src/text/decode_proj_host.cu")
     add_packages("sglang-cutlass-headers")
     add_files("src/text/prefill_down_sm100.cu", {cuflags = "--expt-relaxed-constexpr"})
-    add_cuda_device_lto("100a", table.join(gqa_device_sources, {
+    add_cuda_device_lto("100a", {
         "src/prefill_fp8_sm100.cu",
         "src/text/decode_proj_sm100.cu",
         "src/text/decode_proj_fp8.cu",
         "src/text/decode_proj_bf16.cu",
         "src/text/draft_depth.cu",
         "src/text/draft_seed_fc_sm100.cu",
-        "src/text/gqa_decode_long.cu",
-        "src/text/gqa_decode_split.cu",
-        "src/text/mxfp8_gqa_prefill_tmem.cu",
         "src/text/prefill_gdn_gates_sm100.cu",
         "src/text/tc_vocab.cu",
-        "src/text/gqa/tmem_ops.cu",
-        "src/text/gqa/tmem_staged.cu",
-        "src/text/gqa/tmem_staged_kernels.cu",
-    }), {"src/text/text_cuda_primitives.cu"}, {"-DSGLANG_TEXT_DEVICE_ONLY"})
+    })
 target_end()
 
 target("sglang_ops_sm100_kernels")
     cuda_kernels("100")
-    add_deps("sglang_ops_sm100_arch")
+    add_deps("sglang_ops_sm100_arch", "sglang_ops_sm100_cuda_support")
     add_defines("SGLANG_OPS_SM100_PAIRED_EMBEDDING=" ..
                 (embedding_implementation == "paired" and "1" or "0"))
     add_files("src/embedding.cu", "src/vision/ops.cu", "src/vision/attention.cu")
-    add_files("src/text/text_cuda_host.cpp", "src/text/text_dimensions.cpp", "src/cuda_status.cpp")
+    add_files("src/text/text_dimensions.cpp")
     add_files("src/text/draft_seed_fc.cu", "src/text/bf16_head_projection.cu",
               "src/text/target_fp8.cu")
     add_files("src/text/gdn_chunk.cu", "src/text/gdn_replay_ssm.cu")
     add_cuda_device_lto("100", {
-        "src/mxfp8_gqa.cu",
-        "src/mxfp8_gqa_prefill.cu",
         "src/text_attention_gdn.cu",
-        "src/text_attention_gqa.cu",
         "src/text_normalization.cu",
         "src/text_decode_bandwidth.cu",
         "src/text_ops.cu",
@@ -161,16 +162,11 @@ target("sglang_ops_sm100_kernels")
         "src/text/gdn_prefill.cu",
         "src/text/rms_quantize.cu",
         "src/text/text_cuda_primitives.cu",
-        "src/text/gqa/draft_attention.cu",
-        "src/text/gqa/kv_append.cu",
-        "src/text/gqa/ordered_prefill.cu",
-        "src/text/gqa/paged_decode.cu",
-        "src/text/gqa/target_split.cu",
-    }, gqa_device_sources, {"-DSGLANG_GQA_DEVICE_ONLY"})
+    })
 target_end()
 
 local function add_provider_sources()
-    add_includedirs(core_headers)
+    add_includedirs(core_headers, "../ops-sm100-attention/include")
     add_defines("sglang=sglang_sm100_kernels")
     add_defines("SGLANG_OPS_SM100_VERSION_TEXT=\"" .. operator_version .. "\"")
     add_defines("SGLANG_OPS_SM100_IMPLEMENTATION=\"embedding." .. embedding_implementation .. "\"")
@@ -183,6 +179,7 @@ target("sglang-ops-sm100")
     set_values("sglang.plugin.name", "ops-sm100")
     set_targetdir("$(builddir)/packages/ops-sm100")
     add_rules("sglang.plugin")
+    add_deps("sglang-ops-sm100-attention", {inherit = false})
     add_deps("sglang_ops_sm100_kernels")
     add_provider_sources()
     add_headerfiles("include/(sglang/ops/sm100.h)", "include/(sglang/ops/sm100/*.h)")
@@ -204,11 +201,13 @@ target("sglang_ops_sm100_client")
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     add_includedirs(core_headers, "include", path.join(toolkit, "include"), cache_headers,
                     {public = true})
+    add_includedirs("../ops-sm100-attention/include")
     set_values("cuda.rdc", false)
     add_cugencodes("sm_100")
     add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
     add_files("src/client/*.cpp")
-    add_files("src/text/gqa/device_geometry.cu", "src/text/gqa/decode_layout.cu",
+    add_files(path.join(attention_dir, "src/text/gqa/device_geometry.cu"),
+              path.join(attention_dir, "src/text/gqa/decode_layout.cu"),
               {force = {cuflags = {"-DSGLANG_GQA_HOST_ONLY"}}})
 target_end()
 
@@ -221,17 +220,13 @@ target("sglang_ops_sm100_test_fixture")
 target_end()
 
 local checks = {
-    {name = "mxfp8-gqa-check", cuda = true, sources = {"tests/mxfp8_gqa_check.cu",
-        "tests/mxfp8_gqa_prefill_check.cu", "tests/mxfp8_gqa_flash_check.cu",
-        "tests/mxfp8_gqa_short_prefill_check.cu"}},
     {name = "gdn-check", cuda = true, wrap = true, sources = {"tests/decoder/gdn_check.cu"},
         defines = {"SGLANG_TEST_GDN_TILED", "SGLANG_TEST_GDN_CHUNK"}},
-    {name = "gqa-split-fp64-check", option = "long-decode-check",
-        sources = {"tests/decoder/gqa_split_fp64_check.cpp"}},
     {name = "tensor-core-check", sources = {"tests/prefill/tensor_core_check.cpp"}},
     {name = "decode-fp8-alias-check", wrap = true,
         sources = {"tests/decoder/decode_fp8_alias_check.cpp"}},
-    {name = "tp2-local-attention-check", sources = {"tests/decoder/tp2/local_attention_check.cpp"}},
+    {name = "decode-bandwidth-check", wrap = true,
+        sources = {"tests/decoder/decode_bandwidth_check.cpp"}},
     {name = "ops-sm100-embedding-check", plugin = true, sources = {"tests/embedding_check.cpp"}},
 }
 
@@ -243,7 +238,7 @@ for _, check in ipairs(checks) do
             set_targetdir("$(builddir)/bin")
             add_deps("sglang_ops_sm100_test_fixture")
             if check.plugin then
-                add_deps("sglang-ops-sm100", {inherit = false})
+                add_deps("sglang-ops-sm100", "sglang-ops-sm100-attention", {inherit = false})
                 add_deps("sglang_runtime")
                 cuda_headers()
             else

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/tokenizer/tokenizer.h"
+#include "sglang/qwen_model_handles.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -41,16 +42,22 @@ class TokenConstraint {
     bool uses_wide_mask() const;
     bool is_regex() const;
     const char* budget_error() const;
+    SglangQwenConstraintNodeV1 node(int index) const noexcept;
+    const unsigned char* minimums() const noexcept;
+    static size_t minimum_stride() noexcept;
+    explicit TokenConstraint(const SglangQwenConstraintV1& view);
+    ~TokenConstraint();
+    TokenConstraint(const TokenConstraint&) = delete;
+    TokenConstraint& operator=(const TokenConstraint&) = delete;
+    TokenConstraint(TokenConstraint&&) = delete;
+    TokenConstraint& operator=(TokenConstraint&&) = delete;
 
   private:
     friend class ConstraintCursor;
 
     enum class Kind { ebnf, regex, json_schema, triggered };
 
-    struct Edge {
-        TokenId token;
-        int next;
-    };
+    using Edge = SglangQwenConstraintEdgeV1;
     struct Node {
         std::vector<Edge> edges;
         bool accepting = false;
@@ -59,6 +66,7 @@ class TokenConstraint {
     };
 
     TokenConstraint();
+    int node_minimum(int index) const noexcept;
     static std::shared_ptr<const TokenConstraint>
     compile_regular(const Tokenizer& tokenizer, std::string_view pattern, Kind kind);
     static std::shared_ptr<const TokenConstraint>
@@ -66,8 +74,9 @@ class TokenConstraint {
                    Kind kind);
     void finalize_choice(Node& node);
     void prune_regex_node(std::size_t index, const std::vector<int>& minimum);
-    static int target(const Node& node, int token);
-    std::vector<Node> nodes_{1};
+    static int target(const SglangQwenConstraintNodeV1& node, int token);
+    std::vector<Node> nodes_;
+    SglangQwenConstraintV1 view_{};
     bool uses_wide_mask_ = false;
     Kind kind_ = Kind::ebnf;
 };

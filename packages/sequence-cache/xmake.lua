@@ -65,10 +65,19 @@ target("sglang_sequence_cache_qwen")
     set_default(false)
     set_targetdir("$(builddir)/lib")
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    add_deps("sglang_model_qwen_media_identity")
     add_includedirs("include", "../model-qwen/include", path.join(project, "core/include"),
                     {public = true})
     add_includedirs("../ops-sm100/include")
     add_files("src/client/prefix_cache_layout.cpp", "src/client/prefix_payload.cpp")
+    if has_config("qwen") then
+        add_deps("sglang_cuda_support", "sglang_sequence_cache_client")
+        add_includedirs("../execution-cuda/include")
+        add_sysincludedirs(path.join(prefix, "targets/x86_64-linux/include"))
+        add_files("src/client/kv_residency_policy.cpp", "src/client/prefix_residency.cpp",
+                  "src/client/prefix_snapshot.cpp", "src/client/prefix_device_transfer.cpp",
+                  "src/client/prefix_cuda.cpp")
+    end
     cache_crypto()
 target_end()
 
@@ -81,3 +90,7 @@ target("sequence-cache-residency-check")
     add_files("tests/prefix/residency_plugin.cpp")
     add_syslinks("dl")
 target_end()
+
+if has_config("qwen") then
+    includes("qwen-checks.lua")
+end

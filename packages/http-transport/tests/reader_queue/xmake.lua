@@ -31,8 +31,11 @@ target("reader-queue")
              "sglang-telemetry", {inherit = false})
     add_includedirs("../../include", path.join(root, "packages/model-qwen/src/plugin"),
                     path.join(root, "packages/api-protocols/include"),
+                    path.join(root, "packages/api-tokenization/include"),
+                    path.join(root, "packages/api-tokenization/src"),
                     path.join(root, "packages/generation-scheduler/include"),
                     path.join(root, "packages/model-qwen/include"),
+                    path.join(root, "packages/model-qwen-decoder/include"),
                     path.join(root, "packages/ops-sm100/include"),
                     path.join(root, "packages/parallel-runtime/include"))
     add_cxxflags("-ffunction-sections", "-fdata-sections", {force = true})
@@ -53,7 +56,9 @@ target("reader-queue")
               protocols .. "parse_function_call.cpp", protocols .. "native_sessions.cpp",
               protocols .. "responses*.cpp", protocols .. "native_generate.cpp",
               protocols .. "ollama_generate.cpp", protocols .. "text_request.cpp",
-              protocols .. "text_completion.cpp", protocols .. "tokenization.cpp",
+              protocols .. "text_completion.cpp",
+              "../../../api-tokenization/src/tokenization.cpp",
+              "../../../api-tokenization/src/detokenize.cpp",
               protocols .. "tokenization_validation.cpp", protocols .. "anthropic_count.cpp",
               protocols .. "detail/*.cpp")
     local scheduler = "../../../generation-scheduler/src/"

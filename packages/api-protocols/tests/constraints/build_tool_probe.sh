@@ -12,7 +12,7 @@ protocol="$root/packages/api-protocols"
     -ffunction-sections -fdata-sections -I"$protocol/include" \
     -I"$model/include" -I"$model/src/plugin" -I"$root/core/include" \
     -I"$root/packages/generation-scheduler/include" -I"$root/packages/http-transport/include" \
-    -I"$root/packages/parallel-runtime/include" \
+    -I"$root/packages/model-qwen-decoder/include" -I"$root/packages/parallel-runtime/include" \
     -isystem "$prefix/targets/x86_64-linux/include" -isystem "$prefix/include" \
     "$protocol/tests/constraints/tool_probe.cpp" \
     "$protocol"/src/{text_request,text_completion}.cpp \

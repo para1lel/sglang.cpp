@@ -9,9 +9,8 @@ option("ops-sm100-embedding")
     set_showmenu(true)
 option_end()
 
-for _, name in ipairs({"mxfp8-gqa-check", "gdn-check", "long-decode-check", "tensor-core-check",
-                       "decode-fp8-alias-check",
-                       "tp2-local-attention-check", "ops-sm100-embedding-check"}) do
+for _, name in ipairs({"gdn-check", "tensor-core-check", "decode-fp8-alias-check",
+                       "decode-bandwidth-check", "ops-sm100-embedding-check"}) do
     option(name)
         set_default(false)
         set_showmenu(true)

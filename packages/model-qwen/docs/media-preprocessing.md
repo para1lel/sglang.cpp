@@ -4,7 +4,7 @@ Link the C++23 static target `sglang_media_preprocess` and include `sglang/media
 To submit media bytes to the server, use the [chat attachment contract](../../api-protocols/docs/chat-serving.md#image-and-video-inputs).
 The library converts decoded RGB8 frames into normalized patches for the Qwen3.8-27B-FP8 vision encoder.
 It uses the standard C++ runtime and runs on the CPU without loading checkpoint assets.
-Pass the patches to the [standalone vision encoder](vision-encoder.md) to produce BF16 features.
+Pass the patches to the [standalone vision encoder](../../model-qwen-vision/docs/vision-encoder.md) to produce BF16 features.
 
 ## Responsibilities and sources of truth
 
@@ -104,7 +104,7 @@ build_dir="$PWD/build/media-preprocess"
 
 Expect sample indices `0 2 4 7`. To build only the library, select the target `sglang_media_preprocess`.
 The CPU targets link the C++ runtime. The project uses the provisioned Pixi environment for XMake configuration.
-[Check target](../xmake.lua#L63)<!-- prefix: "target(\"medi" --> · [Check driver](../tests/media/preprocess_check.cpp#L103)<!-- prefix: "void check(i" -->
+[Check target](../xmake.lua#L68)<!-- prefix: "target(\"medi" --> · [Check driver](../tests/media/preprocess_check.cpp#L103)<!-- prefix: "void check(i" -->
 
 For the numerical oracle, set `ORACLE_PYTHON` to an absolute interpreter path.
 Use a reference environment with CPU-capable PyTorch, torchvision, NumPy, and Transformers 5.19.0.

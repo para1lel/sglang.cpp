@@ -49,13 +49,13 @@ Record peak HBM and [logical workspace and request bytes](../../execution-cuda/d
 
 ### FP8 tensor-core prefill
 
-Use `--mtp-steps 0` for the native control. Compare reordered arithmetic with an independent reference and require bitwise parity for exact projections and arithmetic-preserving fusions. Cover chunks, tails, mixed steps, unsupported dispatch, raw MXFP8 exponents 0 and 255, page crossings, and eager and graph decode. For changed fusions, verify staged values and committed state, including positive MTP depth. [Projection checks](../../ops-sm100/docs/fp8-prefill-projections.md#verification) · [GQA checks](../../ops-sm100/docs/flash-prefill.md#verification)
+Use `--mtp-steps 0` for the native control. Compare reordered arithmetic with an independent reference and require bitwise parity for exact projections and arithmetic-preserving fusions. Cover chunks, tails, mixed steps, unsupported dispatch, raw MXFP8 exponents 0 and 255, page crossings, and eager and graph decode. For changed fusions, verify staged values and committed state, including positive MTP depth. [Projection checks](../../ops-sm100/docs/fp8-prefill-projections.md#verification) · [GQA checks](../../ops-sm100-attention/docs/flash-prefill.md#verification)
 
 For cross-policy diagnostics, compare logits on identical token histories and prefill boundaries. After greedy divergence, use shared teacher-forced tokens. Report logit error, ranks, winner margins, labeled-token NLL, and first divergence. Run [serial tile checks](../../api-protocols/docs/text-serving.md#serial-prefill-verification) before timing.
 
 ### Native concurrent workloads
 
-Verify offered and observed concurrency, streamed output, decode width, and graph replay under the fixed scheduler. Use [streaming checks](development.md#streaming-verification) and [wide decode checks](../../ops-sm100/docs/long-paged-decode.md#verification).
+Verify offered and observed concurrency, streamed output, decode width, and graph replay under the fixed scheduler. Use [streaming checks](development.md#streaming-verification) and [wide decode checks](../../ops-sm100-attention/docs/long-paged-decode.md#verification).
 
 ### Native MTP
 
@@ -67,7 +67,7 @@ In separate `--trace-batches` runs, require `accepted ≤ compared ≤ drafted` 
 
 ## Correctness, memory, and diagnosis
 
-Run [native correctness checks](development.md#verification) separately from timed runs when instrumentation affects latency. Record HBM after load and peak, capacity and headroom, initial cache state, evictions, replay, and reclamation. [Sampling](../../api-protocols/docs/text-serving.md#verification) · [Constraints](../../api-protocols/docs/text-serving.md#finite-choice-verification) · [Multimodal](multimodal-decoder.md#verification)
+Run [native correctness checks](development.md#verification) separately from timed runs when instrumentation affects latency. Record HBM after load and peak, capacity and headroom, initial cache state, evictions, replay, and reclamation. [Sampling](../../api-protocols/docs/text-serving.md#verification) · [Constraints](../../api-protocols/docs/text-serving.md#finite-choice-verification) · [Multimodal](../../model-qwen-decoder/docs/multimodal-decoder.md#verification)
 
 Collect kernel, scheduler, queue, and utilization diagnostics separately. Record the collection method and link each change to its measured bottleneck. [Native scheduler samples](../../sequence-cache/docs/prefix-cache.md#native-http-controls)
 

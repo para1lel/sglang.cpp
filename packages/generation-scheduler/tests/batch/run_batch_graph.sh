@@ -5,6 +5,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd -P)
 cd "$root"
 tests="$root/packages/generation-scheduler/tests/batch"
 model="$root/packages/model-qwen"
+decoder="$root/packages/model-qwen-decoder"
 build=$(realpath -- "${1:?Pass the Release build directory}")
 checkpoint=$(realpath -- "${2:?Pass the checkpoint directory}")
 out=$(realpath -m -- "${3:?Pass a fresh evidence directory}")
@@ -25,7 +26,7 @@ case "$mode" in
 esac
 if [[ "$mode" != admission ]]; then
     test -x "$build/bin/batch-graph-lanes"
-    source "$model/tests/fixtures/native_build.sh"
+    source "$decoder/tests/fixtures/native_build.sh"
     native_build_flags "$root" "$build" ""
     native_provider_environment "$build"
 fi
@@ -59,7 +60,7 @@ compile_observer() {
     local source=$1
     shift
     "$cxx" -std=c++23 -O2 -fPIC -shared "${native_includes[@]}" \
-        "$model/tests/batch/graph_$source.cpp" "$@" -o "$out/$source.so"
+        "$decoder/tests/batch/graph_$source.cpp" "$@" -o "$out/$source.so"
 }
 
 compile_observer activity -L"$toolkit/lib" -Wl,-rpath,"$toolkit/lib" -lcupti

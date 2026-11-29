@@ -1,0 +1,47 @@
+local prefix = os.getenv("CONDA_PREFIX")
+local toolkit = path.join(prefix, "targets/x86_64-linux")
+local core_headers = path.join(os.projectdir(), "core/include")
+
+target("sglang_vision")
+    set_kind("static")
+    set_targetdir("$(builddir)/lib")
+    set_values("cuda.rdc", false)
+    set_values("cuda.build.devlink", false)
+    add_cugencodes("sm_100")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
+    add_includedirs("include", core_headers, path.join(toolkit, "include"), {public = true})
+    add_includedirs("../model-qwen/include", "../execution-cuda/include", "../ops-sm100/include")
+    add_linkdirs(path.join(toolkit, "lib"), {public = true})
+    add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"), {interface = true})
+    add_syslinks("cudart", "cuda", {public = true})
+    add_deps("sglang_checkpoint", "sglang_cuda_support", "sglang_ops_sm100_client")
+    add_files("src/vision/*.cu")
+target_end()
+
+target("sglang-model-qwen-vision")
+    set_kind("shared")
+    set_version("1.0.0")
+    set_values("sglang.plugin.name", "model-qwen-vision")
+    set_targetdir("$(builddir)/packages/model-qwen-vision")
+    add_rules("sglang.plugin")
+    add_deps("sglang_vision")
+    add_deps("sglang-execution-cuda", "sglang-ops-sm100", {inherit = false})
+    add_files("src/plugin.cpp")
+    add_headerfiles("include/(sglang/qwen_vision_api.h)")
+target_end()
+
+if has_config("vision-encoder-check") then
+    target("vision-encoder-check")
+        set_kind("binary")
+        set_targetdir("$(builddir)/bin")
+        add_deps("sglang_vision", "sglang_model_qwen_cuda_fixture",
+                 "sglang_execution_cuda_test_fixture", "sglang_ops_sm100_test_provider",
+                 "sglang_ops_sm100_attention_test_provider")
+        add_includedirs("../model-qwen-decoder/tests/fixtures", "../execution-cuda/tests",
+                        "../ops-sm100-attention/include")
+        add_includedirs("../model-qwen-decoder/include")
+        add_syslinks("dl", "pthread")
+        add_files("tests/vision/encoder_lifetime.cpp")
+    target_end()
+end

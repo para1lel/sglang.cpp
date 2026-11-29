@@ -1,6 +1,7 @@
 #include "model_runtime.h"
 
 #include "qwen_serving_profile.h"
+#include "sglang/decoder.h"
 
 #include <charconv>
 #include <cmath>

@@ -62,9 +62,11 @@ function composition(target)
     local installed = {}
     install_file(target:targetfile(), path.join(bindir, target:filename()), "0755")
     for _, dependency in ipairs(target:orderdeps()) do
-        if dependency:values("sglang.plugin.name") then
+        if dependency:is_shared() then
             local relative = path.relative(dependency:targetfile(), target:targetdir())
             install_file(dependency:targetfile(), path.join(bindir, relative), "0755")
+        end
+        if dependency:values("sglang.plugin.name") then
             local sources, destinations = dependency:installfiles(target:installdir())
             install_data(sources, destinations, installed)
         end

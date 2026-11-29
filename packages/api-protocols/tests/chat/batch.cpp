@@ -75,7 +75,9 @@ DecoderOptions options_for(const SglangModelRequestV1& request) {
         options.seed = source.seed;
     }
     if (source.constraint != nullptr) {
-        options.constraint = source.constraint->constraint;
+        SglangQwenConstraintV1 constraint{};
+        source.constraint->borrow(source.constraint, &constraint);
+        options.constraint = std::make_shared<const TokenConstraint>(constraint);
     }
     if (source.prefix_cache_salt.size != 0) {
         options.prefix_cache_salt.assign(source.prefix_cache_salt.data,

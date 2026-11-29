@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
+import sys
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
@@ -262,3 +263,115 @@ def test_staged_hook_rejects_head_advance_during_change_selection(tmp_path: Path
 
     assert_rejected(repo.hook(host_root=host), "HEAD changed during verification")
     assert repo.git("rev-parse", "HEAD").strip() == advanced
+
+
+def plugin_at_line_limit(name: str) -> dict[str, str]:
+    package = f"packages/{name}"
+    sources = {
+        f"{package}/{directory}/module_{index}.py": "value = 1\n" + "\n" * 999
+        for directory, count in (("src", 15), ("tests", 14))
+        for index in range(count)
+    }
+    return {
+        **sources,
+        f"{package}/xmake.lua": f'target("sglang-{name}")\n',
+        f"{package}/tools/maintain.py": "# Existing source\n" + "\n" * 997 + "value = 1",
+    }
+
+
+def test_plugin_line_limit_uses_selected_index(tmp_path: Path) -> None:
+    repo = seed_repository(
+        tmp_path, {**plugin_at_line_limit("alpha"), **plugin_at_line_limit("beta")}
+    ).alternate(relative=True)
+    path = "packages/alpha/tools/overflow.py"
+    repo.stage({".gitignore": "packages/alpha/tools/maintain.py\n", "root.py": "value = 1\n"})
+    repo.write(path, "value = 2")
+    assert_passed(repo.hook())
+
+    repo.git("add", "--", path)
+    repo.write(path, "")
+    output = assert_rejected(repo.hook(), "packages/alpha:", "30001", "30000")
+    assert "packages/beta:" not in output
+
+
+def test_plugin_line_limit_transfers_renamed_code_and_drops_deleted_code(tmp_path: Path) -> None:
+    repo = seed_repository(
+        tmp_path, {**plugin_at_line_limit("alpha"), **plugin_at_line_limit("beta")}
+    )
+    added = "packages/beta/src/renamed.py"
+    deleted = "packages/beta/src/module_0.py"
+    repo.git("mv", "packages/alpha/src/module_0.py", added)
+    assert_rejected(repo.hook(), "packages/beta:", "31000", "30000")
+
+    repo.git("rm", "--cached", deleted)
+    assert (repo.root / deleted).is_file()
+    assert_passed(repo.hook())
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "target"),
+    [
+        ("packages/alpha/src/linked.py", "../../../shared/source.py"),
+        ("packages/alpha/src", "../../shared"),
+        ("packages/alpha", "../shared"),
+        ("packages", "shared"),
+    ],
+)
+def test_plugin_line_limit_rejects_staged_symlinks(
+    tmp_path: Path, relative_path: str, target: str
+) -> None:
+    repo = seed_repository(tmp_path, {"shared/source.py": "value = 1\n"})
+    link = repo.root / relative_path
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    assert link.exists()
+    repo.git("add", "--", relative_path)
+    link.unlink()
+    repo.write(relative_path, "value = 2\n")
+    assert_rejected(repo.hook(), f"{relative_path}:", "Symlinks and gitlinks are unsupported")
+
+
+def test_plugin_line_limit_rejects_staged_gitlink(tmp_path: Path) -> None:
+    repo = seed_repository(tmp_path)
+    path = "packages/alpha"
+    commit = repo.git("rev-parse", "HEAD").strip()
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{commit},{path}")
+    assert_rejected(repo.hook(), f"{path}:", "Symlinks and gitlinks are unsupported")
+
+
+def test_plugin_census_classifies_programs_and_data(tmp_path: Path) -> None:
+    prefix = "packages/example/"
+    executable = "tools/run"
+    repo = seed_repository(
+        tmp_path,
+        {
+            prefix + name: text
+            for name, text in {
+                "xmake.lua": 'target("sglang-example")\n',
+                "Makefile": "check:\n\ttrue\n",
+                "Taskfile.yml": "tasks:\n  check:\n    cmds: [true]\n",
+                ".github/workflows/check.yaml": "jobs:\n  check:\n    steps:\n      - run: true\n",
+                "tests/setup": "#!/bin/sh\r\n\r\ntrue",
+                executable: "true\n",
+                "tools/license.py": "print('license checker')\n",
+                "tests/inputs.json.fixture": '{"values": [1, 2]}\n',
+                "tests/image.http-body": '{"model": "benchmark", "messages": []}\n',
+                "tests/settings.yaml": "value: 1\n",
+                "tools/requirements.txt": "pytest==8.4.2\n",
+                "docs/guide.md": (
+                    "# Fixture guide\n\n```python\nexample = 1\n```\n\n"
+                    "```python sglang-code\nvalue = 1\n\n```\n"
+                ),
+            }.items()
+        },
+    )
+    repo.git("update-index", "--chmod=+x", prefix + executable)
+    binary = prefix + "tests/input.bin"
+    (repo.root / binary).write_bytes(b"\0\xff\n")
+    repo.git("add", "--", binary)
+    command = [sys.executable, "-IB", ".agents/checks/staged_check.py", "--plugin-lines"]
+    census = json.loads(assert_passed(repo.hook(command=command)))
+    assert census == {
+        "limit": 30_000,
+        "packages": {"packages/example": {"code_files": 8, "physical_lines": 17}},
+    }

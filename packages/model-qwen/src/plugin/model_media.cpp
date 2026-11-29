@@ -107,15 +107,17 @@ int expand_media([[maybe_unused]] const void* instance, SglangModelTokensV1 prom
 }
 
 size_t media_count(const SglangModelMediaV1* media) {
-    return media->info.size();
+    return media->count(media);
 }
 
 const SglangModelMediaInfoV1* media_info(const SglangModelMediaV1* media, size_t index) {
-    return index < media->info.size() ? &media->info[index] : nullptr;
+    return media->info(media, index);
 }
 
 void media_release(SglangModelMediaV1* media) {
-    const std::unique_ptr<SglangModelMediaV1> owned(media);
+    if (media != nullptr) {
+        media->release(media);
+    }
 }
 
 }

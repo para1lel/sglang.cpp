@@ -29,7 +29,8 @@ if has_config("chat-cpu-clock") then
         add_rules("sglang.plugin")
         add_deps("sglang_model_qwen_text", "sglang-chat-clock")
         add_includedirs("../model-qwen/include", "../model-qwen/src/plugin",
-                        "../parallel-runtime/include", "../sequence-cache/include")
+                        "../model-qwen-decoder/include", "../parallel-runtime/include",
+                        "../sequence-cache/include")
         if prefix then
             add_sysincludedirs(path.join(prefix, "targets/x86_64-linux/include"))
         end
@@ -43,14 +44,27 @@ if has_config("chat-cpu-clock") then
         set_targetdir("$(builddir)/bin")
         add_deps("sglang_model_qwen_text", "sglang_json")
         add_includedirs("include", "../model-qwen/include", "../model-qwen/src/plugin",
-                        "../generation-scheduler/include", "../parallel-runtime/include")
+                        "../generation-scheduler/include", "../model-qwen-decoder/include",
+                        "../parallel-runtime/include")
         if prefix then
             add_sysincludedirs(path.join(prefix, "targets/x86_64-linux/include"))
         end
         add_files("tests/decoder/score_check.cpp", "src/score.cpp", "src/detail/model_client.cpp",
-                  "../model-qwen/src/text/label_logprobs.cpp")
+                  "../model-qwen-decoder/src/text/label_logprobs.cpp")
     target_end()
 end
+
+target("sglang_protocol_model_client")
+    set_kind("static")
+    set_default(false)
+    set_targetdir("$(builddir)/lib")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    add_deps("sglang_json")
+    add_includedirs("include", "../model-qwen/include", {public = true})
+    add_files("src/anthropic_count.cpp", "src/tokenization_validation.cpp",
+              "src/detail/model_client.cpp", "src/detail/chat_model.cpp",
+              "src/detail/wire_json.cpp")
+target_end()
 
 target("sglang-api-protocols")
     set_kind("shared")
@@ -58,12 +72,14 @@ target("sglang-api-protocols")
     set_values("sglang.plugin.name", "api-protocols")
     set_targetdir("$(builddir)/packages/api-protocols")
     add_rules("sglang.plugin")
-    add_deps("sglang_json", "sglang_scheduler_client")
+    add_deps("sglang_protocol_model_client", "sglang_scheduler_client")
     add_includedirs("include", "../http-transport/include", "../service-control/include",
-                    "../model-qwen/include", "../generation-scheduler/include",
-                    "../parallel-runtime/include")
+                    "../api-tokenization/include", "../generation-scheduler/include",
+                    "../model-qwen-decoder/include", "../parallel-runtime/include")
     add_headerfiles("../http-transport/include/(sglang/http_transport.h)")
-    add_files("src/*.cpp|media_png.cpp|media_mp4.cpp", "src/detail/*.cpp")
+    add_files("src/*.cpp|media_png.cpp|media_mp4.cpp|" ..
+              "anthropic_count.cpp|tokenization_validation.cpp",
+              "src/detail/*.cpp|model_client.cpp|chat_model.cpp|wire_json.cpp")
     add_links("crypto", "icuuc")
     add_syslinks("pthread")
     if prefix then

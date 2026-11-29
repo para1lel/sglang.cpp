@@ -3,6 +3,7 @@
 #include "qwen_serving_profile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -11,6 +12,53 @@
 
 namespace sglang::model_qwen {
 namespace {
+
+struct OwnedConstraint {
+    explicit OwnedConstraint(std::shared_ptr<const TokenConstraint> value);
+    SglangModelConstraintV1 handle;
+    mutable std::atomic_size_t references{1};
+    std::shared_ptr<const TokenConstraint> constraint;
+};
+
+static_assert(std::is_standard_layout_v<OwnedConstraint>);
+
+void retain(const void* context) {
+    const auto& owner = *static_cast<const OwnedConstraint*>(context);
+    owner.references.fetch_add(1, std::memory_order_relaxed);
+}
+
+void release(const void* context) {
+    const auto* owner = static_cast<const OwnedConstraint*>(context);
+    if (owner->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete owner;
+    }
+}
+
+SglangQwenConstraintNodeV1 node(const void* context, int32_t index) {
+    return static_cast<const OwnedConstraint*>(context)->constraint->node(index);
+}
+
+void borrow(const SglangModelConstraintV1* handle, SglangQwenConstraintV1* view) {
+    const auto* owner = reinterpret_cast<const OwnedConstraint*>(handle);
+    const auto& constraint = *owner->constraint;
+    *view = {
+        .context = owner,
+        .retain = retain,
+        .minimums = constraint.minimums(),
+        .minimum_stride = TokenConstraint::minimum_stride(),
+        .release = release,
+        .node = node,
+        .budget_error = constraint.budget_error(),
+        .minimum_tokens = constraint.minimum_tokens(),
+        .triggered = static_cast<int32_t>(constraint.is_triggered()),
+        .wide_mask = static_cast<int32_t>(constraint.uses_wide_mask()),
+        .regex = static_cast<int32_t>(constraint.is_regex()),
+    };
+}
+
+OwnedConstraint::OwnedConstraint(std::shared_ptr<const TokenConstraint> value)
+    : handle{borrow}, constraint(std::move(value)) {
+}
 
 constexpr int32_t eos_tokens[] = {end_of_text, end_of_message};
 
@@ -42,6 +90,17 @@ SglangModelProfileV1 profile_for(const Settings& config) {
     };
 }
 
+}
+
+SglangModelConstraintV1* make_constraint(std::shared_ptr<const TokenConstraint> constraint) {
+    auto* owner = new OwnedConstraint(std::move(constraint));
+    return &owner->handle;
+}
+
+void release_constraint(const SglangModelConstraintV1* constraint) noexcept {
+    if (constraint != nullptr) {
+        release(reinterpret_cast<const OwnedConstraint*>(constraint));
+    }
 }
 
 State::State(Settings settings, RuntimeCalls calls)

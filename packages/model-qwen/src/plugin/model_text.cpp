@@ -115,7 +115,7 @@ int compile_constraint(void* instance, int32_t kind, SglangStringV1 source,
         default:
             throw std::invalid_argument("Invalid model constraint kind");
         }
-        *output = new SglangModelConstraintV1{std::move(constraint)};
+        *output = make_constraint(std::move(constraint));
         return SGLANG_MODEL_OK;
     } catch (...) {
         return current_exception(error);
@@ -123,15 +123,19 @@ int compile_constraint(void* instance, int32_t kind, SglangStringV1 source,
 }
 
 int32_t constraint_minimum_tokens(const SglangModelConstraintV1* constraint) {
-    return constraint->constraint->minimum_tokens();
+    SglangQwenConstraintV1 info{};
+    constraint->borrow(constraint, &info);
+    return info.minimum_tokens;
 }
 
 SglangStringV1 constraint_budget_error(const SglangModelConstraintV1* constraint) {
-    return bytes(constraint->constraint->budget_error());
+    SglangQwenConstraintV1 info{};
+    constraint->borrow(constraint, &info);
+    return bytes(info.budget_error);
 }
 
 void constraint_release(SglangModelConstraintV1* constraint) {
-    const std::unique_ptr<SglangModelConstraintV1> owned(constraint);
+    release_constraint(constraint);
 }
 
 int encode_media(void* instance, const SglangModelMediaPartV1* media, size_t count,
@@ -185,7 +189,11 @@ const SglangModelV1& model_api() noexcept {
         .media_info = media_info,
         .media_release = media_release,
         .run_generate = run_generate,
-        .instance_identity = [](const void* instance) { return instance; },
+        .instance_identity =
+            [](const void* instance) {
+                const void* identity = static_cast<const State*>(instance)->runtime.identity;
+                return identity != nullptr ? identity : instance;
+            },
     };
     return api;
 }

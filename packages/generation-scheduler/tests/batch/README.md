@@ -102,18 +102,18 @@ Link the lane probe and CUPTI observer against the same Release build. The first
 
 ```bash
 toolkit="${CONDA_PREFIX:?Activate the managed Pixi default environment}/targets/x86_64-linux"
-source packages/model-qwen/tests/fixtures/native_build.sh
+source packages/model-qwen-decoder/tests/fixtures/native_build.sh
 native_build_flags "$PWD" "$out" ''
 native_provider_environment "$out"
 forward=_ZNK6sglang7Decoder5Model7forwardEPKNS_7decoder11ForwardLaneEiP11CUstream_st
 gemm=_ZN6sglang13text_fp8_gemmEPKhPK13__nv_bfloat16iiPKNS_17TextFp8ProjectionEiP11CUstream_st
 cuda_lib=(-L"$toolkit/lib" -Wl,-rpath,"$toolkit/lib")
 "${CXX:-c++}" -std=c++23 -O2 -Wall -Wextra -Werror -pthread \
-    "${native_includes[@]}" packages/model-qwen/tests/batch/check_wide_lanes.cpp \
+    "${native_includes[@]}" packages/model-qwen-decoder/tests/batch/check_wide_lanes.cpp \
     "${native_sources[@]}" -Wl,--wrap="$forward" -Wl,--wrap="$gemm" \
     "${native_links[@]}" -o "$out/bin/check-wide-lanes"
 "${CXX:-c++}" -std=c++23 -O2 -fPIC -shared -I"$toolkit/include" \
-    packages/model-qwen/tests/batch/graph_activity.cpp "${cuda_lib[@]}" -lcupti -o "$out/bin/wide-activity.so"
+    packages/model-qwen-decoder/tests/batch/graph_activity.cpp "${cuda_lib[@]}" -lcupti -o "$out/bin/wide-activity.so"
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER=PCI_BUS_ID \
     python3 -IB packages/generation-scheduler/tests/batch/run_wide.py --binary "$out/bin/sglang-server" \
     --checkpoint "$checkpoint" --lanes "$out/bin/check-wide-lanes" \
@@ -128,12 +128,12 @@ Use the Release model archives in managed Pixi. CUDA stays hidden. Build `sglang
 
 ```bash
 build="${out:?Set out to the Release build directory}"
-source packages/model-qwen/tests/fixtures/native_build.sh
+source packages/model-qwen-decoder/tests/fixtures/native_build.sh
 native_build_flags "$PWD" "$build" execution
 score_check="$build/bin/check-score-slab"
 "${CXX:-c++}" -std=c++23 -O2 -Wall -Wextra -Werror -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    "${native_includes[@]}" packages/model-qwen/tests/batch/check_score_slab.cpp \
+    "${native_includes[@]}" packages/model-qwen-decoder/tests/batch/check_score_slab.cpp \
     "${native_links[@]}" -o "$score_check"
 CUDA_VISIBLE_DEVICES='' "$score_check"
 ```
@@ -191,7 +191,7 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER
     --checkpoint "$checkpoint" --evidence "$out/kv-admission-fault"
 ```
 
-The runner replays the recorded XMake object and flag order to produce byte-identical baselines for `model-qwen` and `execution-cuda`. The fault build wraps arena leases and returns in the model and stream synchronization in both packages. A test-only shared library holds the fault state used by both wrappers. The host loads the instrumented libraries through a test manifest and uses its default limits with cache disabled. [Fault manifest and link verification](run_admission.py#L644-L702)<!-- prefix: "def build_fa" -->
+The runner replays the recorded XMake object and flag order to produce byte-identical baselines for `model-qwen-decoder` and `execution-cuda`. The fault build wraps arena leases and returns in the decoder and stream synchronization in both packages. A test-only shared library holds the fault state used by both wrappers. The host loads the instrumented libraries through a test manifest and uses its default limits with cache disabled. [Fault manifest and link verification](run_admission.py#L644-L704)<!-- prefix: "def build_fa" -->
 
 A four-token prompt and a 1,149-token output budget require nine KV pages.
 The probe allows the 36-byte page table lease for the shared GQA pages, then

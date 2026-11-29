@@ -8,7 +8,7 @@ The [merge guard](../../generation-scheduler/docs/batch-graphs.md#page-parallel-
 
 ## L006 · FP16 operand loss in split GQA
 
-FP16 narrowing lost small Q channels before multiplying large K values and lost the weighted V operand in a second case. Keep BF16 Q and decoded KV, FP32 accumulation, and per-head FP64 replay on unsafe range. Use the reserved B200 regression from the repository root. [Query load](../src/text/gqa_decode_split.cu#L177)<!-- prefix: "__device__ v" --> · [Regression cases](../tests/decoder/gqa_split_fp64_check.cpp#L159)<!-- prefix: "int main() t" --> · [Frozen range probes and results](https://github.com/para1lel/sglang.cpp/blob/6debe50edccdeda34ff307235ed38e74b6b8f2ee/docs/lessons.md#l006--fp16-operand-loss-in-split-gqa)
+FP16 narrowing lost small Q channels before multiplying large K values and lost the weighted V operand in a second case. Keep BF16 Q and decoded KV, FP32 accumulation, and per-head FP64 replay on unsafe range. Use the reserved B200 regression from the repository root. [Query load](../../ops-sm100-attention/src/text/gqa_decode_split.cu#L177)<!-- prefix: "__device__ v" --> · [Regression cases](../../ops-sm100-attention/tests/decoder/gqa_split_fp64_check.cpp#L159)<!-- prefix: "int main() t" --> · [Frozen range probes and results](https://github.com/para1lel/sglang.cpp/blob/6debe50edccdeda34ff307235ed38e74b6b8f2ee/docs/lessons.md#l006--fp16-operand-loss-in-split-gqa)
 
 ```bash
 out="$PWD/build/long-decode"
@@ -18,7 +18,7 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" \
     "$out/bin/gqa-split-fp64-check"
 ```
 
-Compare well-conditioned, query-range, and weighted-value cases with FP64. The former eager/replay packed probe and its receipts are in the archive. See the [packed drift evidence](long-paged-decode.md#packed-route-drift-evidence) for residual drift.
+Compare well-conditioned, query-range, and weighted-value cases with FP64. The former eager/replay packed probe and its receipts are in the archive. See the [packed drift evidence](../../ops-sm100-attention/docs/long-paged-decode.md#packed-route-drift-evidence) for residual drift.
 
 ## L012 · Manual CUDA launch arguments drifted from the kernel signature
 

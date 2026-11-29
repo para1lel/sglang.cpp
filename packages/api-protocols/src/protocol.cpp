@@ -332,10 +332,11 @@ const SglangServiceControlV1& control_table(SglangCapabilityV1 capability) {
 }
 
 struct Providers {
-    SglangCapabilityV1 model;
-    SglangCapabilityV1 model_batch;
-    SglangCapabilityV1 scheduler;
-    SglangCapabilityV1 control;
+    SglangCapabilityV1 model{};
+    SglangCapabilityV1 model_batch{};
+    SglangCapabilityV1 scheduler{};
+    SglangCapabilityV1 control{};
+    SglangCapabilityV1 tokenization{};
     const void* model_instance = nullptr;
 };
 
@@ -359,7 +360,8 @@ class Server {
   public:
     Server(Arguments options, const Providers& providers,
            std::chrono::steady_clock::time_point started)
-        : arguments(std::move(options)), tokenizer(providers.model), vision(tokenizer.get()),
+        : arguments(std::move(options)), tokenizer(providers.model),
+          tokenization(providers.tokenization, providers.model_instance), vision(tokenizer.get()),
           service(providers.scheduler, providers.model_instance), model(providers.model_batch),
           control(&control_table(providers.control)), control_context(providers.control.context),
           health(health_json(service.config())),
@@ -383,7 +385,7 @@ class Server {
             health, service.config().lmcache_enabled != 0,
             [this](std::string_view body) { return native_generate.prepare(body); },
             [this](const Socket& connection, TokenizationRoute route, std::string_view body) {
-                serve_tokenization(connection, route, tokenizer, body);
+                tokenization.serve(connection, route, body);
             },
             model_info,
             [this](const Socket& connection, std::string_view body) {
@@ -418,6 +420,7 @@ class Server {
 
     const Arguments arguments;
     const CompletionTokenizer tokenizer;
+    TokenizationClient tokenization;
     VisionCompletion vision;
     BatchService service;
     const ModelRuntime model;
@@ -536,7 +539,8 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
         if (!resolve(SGLANG_MODEL_CAPABILITY, providers.model) ||
             !resolve(SGLANG_MODEL_BATCH_CAPABILITY, providers.model_batch) ||
             !resolve(SGLANG_GENERATION_SCHEDULER_CAPABILITY, providers.scheduler) ||
-            !resolve(SGLANG_SERVICE_CONTROL_CAPABILITY, providers.control)) {
+            !resolve(SGLANG_SERVICE_CONTROL_CAPABILITY, providers.control) ||
+            !resolve(SGLANG_API_TOKENIZATION_CAPABILITY, providers.tokenization)) {
             return 1;
         }
         providers.model_instance = paired_model_instance(providers);
@@ -597,6 +601,7 @@ constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_MODEL_BATCH_CAPABILITY, "^1.0.0"},
     {SGLANG_GENERATION_SCHEDULER_CAPABILITY, "^1.0.0"},
     {SGLANG_SERVICE_CONTROL_CAPABILITY, "^1.0.0"},
+    {SGLANG_API_TOKENIZATION_CAPABILITY, "^1.0.0"},
 };
 constexpr SglangPluginV1 plugin{
     SGLANG_PLUGIN_ABI_V1,    sizeof(SglangPluginV1), "api-protocols",         "1.0.0", capabilities,

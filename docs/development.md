@@ -14,11 +14,28 @@ Keep a package's headers, implementation, docs and tests with the package. Verif
 
 ## Constraints and failure behavior
 
-### Framework code size
+<a id="framework-code-size"></a>
 
-All maintained framework code must fit within **30,000 physical lines**. Count production code, headers, tests, benchmarks, tools, hooks, build code and configurations that define executable steps. Include maintained generated and vendored code and any maintained program embedded in a document or fixture. Count blank lines, comments and a final line without a newline. Exclude prose, licenses, fixtures consumed only as data, scalar tool settings and unmodified dependencies outside the tree. Preserve supported behavior, numerical semantics, resource ownership, failure behavior and AgentX performance. [Implementation standards](../.agents/skills/coding-mode/references/code-standards.md#maintained-size-limits) · [AgentX performance standard](performance.md#agentx-performance-standard)
+### Plugin code size
 
-The fixed source baseline contains **133,369 physical lines across 547 code files**. Meeting the cap requires a net reduction of at least **103,369 lines** from that baseline. [Baseline source](https://github.com/para1lel/sglang.cpp/tree/adf795a5966574e4f38a8b8abe0babe5ac5afd26)
+Each plugin may contain at most **30,000 physical lines of code**. Apply the limit to every `packages/<name>/` directory and its descendants.
+Pre-commit checks each plugin against this limit using file contents and modes from the selected Git index. Exactly 30,000 lines pass.
+
+Count implementation, headers, tests, benchmarks, tools, standalone examples, build scripts and configuration that defines executable steps.
+Count maintained generated and vendored source. The check identifies whole code files by source suffix, executable build or configuration path, shebang, or extensionless executable mode. A `package.json` with scripts also counts. [File classifier](../.agents/checks/plugin_lines.py#L189-L205)<!-- prefix: "def count_fi" -->
+
+Include blank lines, comments and a final line without a newline. LF, CRLF and CR each end one physical line. Recognized source must be UTF-8 without NUL bytes. Exclude binary data, licenses, prose, illustrative code, data-only fixtures and scalar tool settings.
+
+Stage plugin content as regular files. Pre-commit and the size report reject symbolic links and Git submodules at `packages/`, at `packages/<name>/`, or anywhere inside a plugin.
+
+Mark a maintained program embedded in a document or fixture with `sglang-code` in its Markdown fence info string, such as `python sglang-code`. The check counts the fence body.
+
+Keep plugin-owned code in its package. When dividing responsibilities between plugins, define the capability and dependency at the C ABI boundary.
+Preserve supported behavior, numerical semantics, ownership, failure behavior and AgentX performance. [Plugin contract](plugins.md) · [Implementation standards](../.agents/skills/coding-mode/references/code-standards.md#maintained-size-limits) · [AgentX performance standard](performance.md#agentx-performance-standard)
+
+### Historical framework code census
+
+The pre-plugin revision recorded **133,369 physical lines across 547 code files** under the former repository-wide counting rule. [Historical source](https://github.com/para1lel/sglang.cpp/tree/adf795a5966574e4f38a8b8abe0babe5ac5afd26)
 
 | Baseline paths | Physical lines |
 | --- | ---: |
@@ -33,7 +50,7 @@ The fixed source baseline contains **133,369 physical lines across 547 code file
 | `xmake.lua` | 619 |
 | Total | 133,369 |
 
-The baseline covers the repository before packages moved and the current inventory includes their relocated code. Audit each candidate for added or relocated code, including new languages, extensionless programs, executable configuration and code embedded in documents or fixtures. Report the candidate inventory against its exact commit or tree. When a dependency takes over a responsibility, record its pin, license, purpose, local integration or adaptation and execution or deployment cost.
+The command below reproduces the file census for that revision. Use the per-plugin pre-commit check to assess current sources.
 
 ```sh
 revision=adf795a5966574e4f38a8b8abe0babe5ac5afd26
@@ -41,6 +58,16 @@ git grep -a -c -e '^' "$revision" -- \
   '*.cpp' '*.cu' '*.cuh' '*.h' '*.py' '*.sh' '*.lua' .githooks .agents/gates.json |
   awk -F: '{ files++; lines += $NF } END { print files, lines }'
 ```
+
+### Report staged plugin code size
+
+Use the default Pixi Python from the repository root. The report lists each plugin's code file count and physical line count.
+
+```bash
+python -IB .agents/checks/staged_check.py --plugin-lines
+```
+
+Exit status `1` identifies all plugin directories above the limit. Exit status `2` means the checker could not read, classify, or validate the selected index.
 
 ## Verification
 

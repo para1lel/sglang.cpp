@@ -103,7 +103,9 @@ void probe(const server::CompletionTokenizer& tokenizer, std::string_view input)
     json::append_quoted(quoted, prompt);
     std::cout << "prompt " << quoted << '\n';
     if (const auto& constraint = request.model_constraint) {
-        walk(*constraint->constraint, encoded, request.options.max_new_tokens);
+        SglangQwenConstraintV1 view{};
+        constraint->borrow(constraint.get(), &view);
+        walk(TokenConstraint(view), encoded, request.options.max_new_tokens);
     } else {
         std::cout << "unconstrained\n";
     }

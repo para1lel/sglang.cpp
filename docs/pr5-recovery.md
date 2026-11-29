@@ -6,24 +6,44 @@
 
 | Source | Git identity | Source and support lines | Embedded code lines | Total | Above 30,000 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Published benchmark branch | Commit `d24ce1408eec8b17391224010f758449fdcfc8e0`, tree `abc83213fc5e1da444fde62b6820e88bc68eda86` | 127,316 | 562 | 127,878 | 97,878 |
+| Published baseline before recovery | Commit `d24ce1408eec8b17391224010f758449fdcfc8e0`, tree `abc83213fc5e1da444fde62b6820e88bc68eda86` | 127,316 | 562 | 127,878 | 97,878 |
+| Checkpoint transfer census | Commit `d249ca4681a9b0e7bc57bedaa24297594f99b8da`, tree `33261847ca49718931f15fdd5813801293928511` | 126,857 | 562 | 127,419 | 97,419 |
 | Unadopted structural donor | Tree `a69bb3564e248158b94fe951631d97fc6f91831f` | 126,354 | 564 | 126,918 | 96,918 |
+
+The [maintained code inventory](development.md#framework-code-size) at `d249ca46` records 459 fewer lines than the published baseline. Production fell from 73,519 to 73,209 and fixtures from 47,585 to 47,436. Embedded code stayed at 562 lines, gate code at 2,948, and tooling at 3,264. The source and support path count rose from 503 to 507. The census is `qualification/census/d249ca46.tsv`, SHA-256 `25179fe2f1d2b69b7ab124a89de0d9b5f9ebe65333b3d5cc55c1f5553e194024`.
 
 The donor ledger records 72,754 production, 47,388 fixture, 2,948 gate, and 3,264 tooling lines. Its total is 960 lines below the published tree. The ledger uses the [maintained code inventory](development.md#framework-code-size).
 
-The independent donor pre-commit gate failed with 273 diagnostics, including invalid declaration-only header definitions and broken documentation anchors. The offline Release build failed at `src/mxfp8_gqa.cu:227` because `CUDART_INF_F` expanded to undeclared `__int_as_float`. The donor remains a source of changes for porting. The formal and hot results below apply to their measured images.
+The independent donor pre-commit gate failed with 273 diagnostics, including invalid declaration-only header definitions and broken documentation anchors. The offline Release build failed at `src/mxfp8_gqa.cu:227` because `CUDART_INF_F` expanded to undeclared `__int_as_float`. The donor remains a source of changes for porting.
 
 The recovery root retains `qualification/precommit.log` and `qualification/offline-build.log`. The build log SHA-256 is `ececbcda0fae7c8bef7e0c66bac10029c57da9701ad3a3cdf50eb10ea19950e4`.
 
-The full donor patch changes 217 paths with 6,919 additions and 7,845 deletions. Its SHA-256 is `21f3c88681dea4ca448615c680ce0b1187d87aac6ec87267eaec15753d0597e3`. It applies from the published commit in the table and reproduces the donor tree. The patch digest matches `git diff --binary --no-color` between those identities.
+The full donor patch changes 217 paths with 6,919 additions and 7,845 deletions. Its SHA-256 is `21f3c88681dea4ca448615c680ce0b1187d87aac6ec87267eaec15753d0597e3`. It applies from `d24ce1408eec8b17391224010f758449fdcfc8e0` and reproduces the donor tree. The patch digest matches `git diff --binary --no-color` between those identities.
 
 In the archive, find the patch and its `-ledger.tsv` under `artifacts/generalization/structural-d24ce.8UMbZWOW/`. The patch filename is `selected-suggestions-cuda-daemon-predicate-service-guides-graph-shapes-scheduler-fixtures-kv-identity-guides.patch`. The ledger SHA-256 is `7290f6e0568e6d7d18fa5fa4ab3dc6f466301a8e31012371056d2cb6344f2f40`. The corresponding `.rebased.patch` covers the final seven guide paths from tree `844a6e27625db5e6d212cdab936b9a32c61521bd`. Its SHA-256 is `4d71dcaf3ea5d624decb1a3549ac2ba5098d7af5640d56859e823d5e3edb0e77`. A loose copy of the full patch is in `preservation/donor/` beside `evidence/`.
 
-For continuation, apply a selected change on a clean branch at the published commit. Run the affected build and behavioral gates against the resulting tree. Record that tree with a new inventory. For a new performance claim, measure its sealed Release image.
+### Inherited changes shipped in PR5
+
+The original index and worktree layers affected 202 unique paths. The index modified 150 paths. The worktree layer had 196 modifications, two deletions, and four untracked paths. Of the 150 index paths, 134 matched superseded commit `839930dc09a5d3cc1af5f3a2b61554ba6abd00e5`. The other 16 had their intent in the published lineage. At 86 paths the worktree restored the published bytes.
+
+The PR selected independent changes and retained the published implementations where inherited variants were superseded, regressive, or weakened assertions. The recovery root keeps `preservation/layer-lineage.tsv` and `preservation/layer-lineage-hunks.tsv` for path and hunk dispositions. The runtime selections are in `preservation/runtime-layer-dispositions.tsv`.
+
+| Shipped effect | Commit |
+| --- | --- |
+| Reuse prefill tile counts and simplify graph selection | `469e19db2a4c817d4d052b86b6250d18e53f3560` |
+| Consolidate completion lifecycle callbacks and report TP startup | `ac8bdd38208e3264825d68b4bd5b3f07bcef7247`, `0726266009234b9132a55011d1213f172fbfaca8` |
+| Share GDN recurrence and prefill kernels, and transpose long GQA scores in shared memory | `a12b3a22671cb802512821176a40948d70ae536c`, `7221ec04cf2af3cdd01cc907d06b755ad6d34f11` |
+| Transfer checkpoint data by rank | `d249ca4681a9b0e7bc57bedaa24297594f99b8da` |
+| Match Anthropic keys without temporary strings and decode inline media through OpenSSL | `c05b8de63d1b956d184fb3a16869996569a9898a`, `d6bc382eedd9886a42ebee35bb9aec9ebd610ede` |
+| Consolidate ranked prefix and pool fixture checks and fix device arena readback | `5134bbba71f206220e44be181a28cfe647d77d72`, `a74e33ba242388cad270df2a3770fccd919d13cf` |
+
+For continuation, port a selected change onto the current PR branch. Run the affected build and behavioral gates against the resulting tree. Record a new inventory and use the resulting sealed Release image for a performance claim.
 
 ## Formal AgentX 256k results
 
 The formal native image is commit `b0596c25eab50dfbe4b5a340da3a06f84f89b339`, tree `b250c6c96860e860ca4983d78c9b2bac02e6e06f`. Its executable SHA-256 is `59748dd6424d97019d49360fe42d87ea9d6aaaf5472ed98cdfc19b41a3a806d8`. The vLLM reference is `81a8cb063e6247fe254d7caf7e98a6691d71022a`.
+
+The restored receipts remain the formal TP1 and TP2 results. The recovered source changes have no new formal AgentX result.
 
 | TP | Engine | P90 output tokens/s/user | Input tokens/s/chip | Output tokens/s/chip | Actual KV hit | Theoretical KV hit | Finalized / sent |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -38,7 +58,7 @@ Earlier native results are historical. Commit `fad939383840a545e03ae2d2fe17277b5
 
 The four formal arms were restored and rescored from the archive. The scores matched, with only the output path fields changing after relocation.
 
-## Hot TP2 and the next check
+## Hot TP2 evidence and follow-up
 
 The measured native tree was `504d2959d038c2f54b9f820fe88a408a47bfe138`. Its live executable SHA-256 is `2ba902d0c540fbd7a340b6660357349f30968ab73747c4b1d1184af35ed26e32`. Its release seal is `8f5c9847f2a768430e6afe84ac4af39a3653b0e775ffb65eb42d7a459cdfff0b`. The native and pinned vLLM runs paired the same ordered B200 GPUs and CPU placement. They used 16 lanes, 67,968 input IDs, 512 emitted IDs per lane, MTP4, and sampling `1.0/20/0.95`. Both completed an eight-lane, 128-output conditioning wave before the timed wave.
 
@@ -62,7 +82,11 @@ Two older matched 80-row packet comparisons put long target GQA first for invest
 | CTA grid reordering | Equal-length W16 improved 1.34–1.66%. Heterogeneous W16 case 2 regressed 15.29–16.09%. | Keep the existing order. |
 | FP16 value-product substitution | All 165,888 held-out outputs exceeded the FP64 envelope. Representative relative error was about 24.8%. | Reject on numerical error. |
 
-The hot decision record links the operator receipts. Reuse the frozen raw-ID plan SHA-256 `dbdda1061af39ebbf3f5390915bbc787a89efba2e9403104d3552d36106a72f7` on the next sealed Release image.
+The shared-memory score transpose shipped in `7221ec04cf2af3cdd01cc907d06b755ad6d34f11`. Paired B200 operator checks covered uniform and mixed lengths, with zero FP64 tolerance failures in the exact-KV control. Their receipt manifest is `qualification/layer-runtime-tp2/transpose-evidence.sha256`.
+
+A separate graph-enabled TP2 hot qualification completed on the same commit. Its `hot.passed` and `release-receipt.txt` are under `ax/runs/nsys45-7221ec0/`, in the commit's `hot/pr-tp2/` directory.
+
+The historical decision record links the original raw-ID receipts. For a fresh paired native and pinned vLLM packet comparison, reuse plan SHA-256 `dbdda1061af39ebbf3f5390915bbc787a89efba2e9403104d3552d36106a72f7`.
 
 1. Match the hot fixture, conditioning, rank order, affinity, sampler, admission limits, and cache-hit controls.
 2. Save the ordinary untraced timing and its release receipt.
@@ -82,7 +106,9 @@ The archive path is `artifacts/reviews/agentx-generalization-batch-1/`. The `rep
 
 ## Recover archived evidence
 
-Use the `evidence/` directory in the external PR5 recovery root. Its archives retain the original `artifacts/` paths. Raw logs, weights, and private replay inputs are outside Git.
+The recovery root is `/data1/shared/dongwu.chen/cache/sglang-pr5-recovery.zm21jPzR` on the recovery host. Follow `evidence/RESTORE.txt` there. The archives retain the original `artifacts/` paths. Raw logs, weights, and private replay inputs are outside Git.
+
+The verified `evidence/SHA256SUMS` manifest covers 12 archives. Its SHA-256 is `085d5aea6fcb651106c50ad6f2415e61353494ec2d117860013e47fdd4329911`. Verification covered all archive streams, 47 tracked refs, 157 private indexes, and 11 linked worktrees.
 
 | Evidence | Archive in `evidence/` |
 | --- | --- |
@@ -91,15 +117,17 @@ Use the `evidence/` directory in the external PR5 recovery root. Its archives re
 | Historical native evidence, including the KV repair report | `agentx-256k-selective.tar.zst` |
 | Hot receipts, operator traces, and structural donor patch and ledger | `generalization-selective.tar.zst` |
 | Measured hot executable and seal | `pr5-measured-release.tar.zst` |
+| Supplemental measured Release manifest members | `pr5-measured-manifest-members.tar.zst` |
 | Inherited source patches and adoption snapshot | `pr5-adoption.tar.zst` |
 | Ordered review records | `reviews-replay.tar.zst` |
 
 The native formal archive SHA-256 is `aeb24045dfbd1d28b70f617c6f7732fe62742c50e15da4f514b1e8385961c236`. The primary-runs archive SHA-256 is `a868aec132ced2465ae1a321c9ace818e67c71aa67dac7509ccf1a8a2caf51a4`.
 
-1. Verify the selected archive against `evidence/SHA256SUMS`.
-2. List the member paths with `tar --zstd -tf ARCHIVE`.
-3. Extract required members into an empty directory outside the repository.
-4. Check the restored receipt against the SHA-256 recorded here or in the benchmark report.
+1. Check the SHA-256 of `evidence/SHA256SUMS` against the manifest digest above.
+2. From `evidence/`, run `sha256sum --strict -c SHA256SUMS`.
+3. List the member paths with `tar --zstd -tf ARCHIVE`.
+4. Extract required members into an empty directory outside the repository.
+5. Check the restored receipt against the SHA-256 recorded here or in the benchmark report.
 
 Use `tar --zstd -xf ARCHIVE -C DESTINATION MEMBER...` for selective extraction. If a digest differs, stop using that copy and locate the matching archive.
 

@@ -2,15 +2,11 @@
 
 #include "sglang/utf8.h"
 
+#include <charconv>
+#include <cstdint>
+
 namespace sglang::server {
 namespace {
-
-int hex_digit(char character) {
-    if (character >= '0' && character <= '9') return character - '0';
-    if (character >= 'a' && character <= 'f') return character - 'a' + 10;
-    if (character >= 'A' && character <= 'F') return character - 'A' + 10;
-    return -1;
-}
 
 bool decimal_digit(char character) {
     return character >= '0' && character <= '9';
@@ -141,11 +137,12 @@ bool Literal::string() {
 
 bool Literal::unicode(std::string& decoded, unsigned count) {
     if (text_.size() < count) return false;
-    char32_t scalar = 0;
-    for (char character : text_.substr(0, count)) {
-        const auto digit = hex_digit(character);
-        if (digit < 0) return false;
-        scalar = scalar * 16 + static_cast<unsigned>(digit);
+    std::uint32_t scalar = 0;
+    const auto* begin = text_.data();
+    const auto* end = begin + count;
+    const auto parsed = std::from_chars(begin, end, scalar, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        return false;
     }
     if (scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff)) return false;
     text_.remove_prefix(count);

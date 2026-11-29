@@ -243,16 +243,12 @@ char32_t Parser::hex_quad() {
     if (input_.size() < 4) {
         fail("Incomplete JSON Unicode escape");
     }
-    char32_t scalar = 0;
-    for (const char character : input_.substr(0, 4)) {
-        const auto lower = character | 0x20;
-        if (digit(character)) {
-            scalar = scalar * 16 + (character - '0');
-        } else if (lower >= 'a' && lower <= 'f') {
-            scalar = scalar * 16 + (lower - 'a' + 10);
-        } else {
-            fail("Invalid hex digit in JSON Unicode escape");
-        }
+    std::uint32_t scalar = 0;
+    const auto* begin = input_.data();
+    const auto* end = begin + 4;
+    const auto parsed = std::from_chars(begin, end, scalar, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        fail("Invalid hex digit in JSON Unicode escape");
     }
     input_.remove_prefix(4);
     return scalar;

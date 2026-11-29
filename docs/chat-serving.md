@@ -109,13 +109,13 @@ Each attachment has two members. Set `type` to `"image_url"` or `"video_url"` an
 | PNG | With codecs enabled, supply only `url` with `data:image/png;base64,`. |
 | MP4 | With codecs enabled, supply only `url` with `data:video/mp4;base64,`. |
 
-Each dimension is 16–1024 pixels. RGB8 bytes are tightly packed in frame, row, column, channel order. An image carries one frame. A decoded video carries 2–32 frames in the order of `frame_indices`. Supply nondecreasing zero-based indices within `source_frame_count`, which can be 2–1,000,000,000. Use finite `source_fps` from 0.001 through 1,000,000. [Decoded video metadata](../apps/server/chat_media.cpp#L57)<!-- prefix: "VideoMetadat" -->
+Each dimension is 16–1024 pixels. RGB8 bytes are tightly packed in frame, row, column, channel order. An image carries one frame. A decoded video carries 2–32 frames in the order of `frame_indices`. Supply nondecreasing zero-based indices within `source_frame_count`, which can be 2–1,000,000,000. Use finite `source_fps` from 0.001 through 1,000,000. [Decoded video metadata](../apps/server/chat_media.cpp#L61)<!-- prefix: "VideoMetadat" -->
 
 PNG decoding preserves RGB and drops alpha. MP4 requires one unrotated MPEG-4 Part 2 `mp4v` video track. Use constant frame spacing, fixed dimensions, and YUV420P or YUVJ420P frames. MP4 limits include 2–256 source frames, 0.001–1,000 FPS, 4,096 packets, and 16 MiB of selected RGB8.
 
-MP4 selects up to four evenly spaced source ordinals by default. The selection includes both endpoints and rounds fractional ordinals down. To change the count, set `media_io_kwargs` to an object with just `video`. In `video`, set `video_backend` and `backend` to `"opencv"` and `num_frames` to an integer from 2 through 32. The selection cannot exceed the source frame count. The only accepted `mm_processor_kwargs` is `{"do_sample_frames":false}`. FFmpeg handles decoding. [MP4 limits](../apps/server/media_mp4.cpp#L21)<!-- prefix: "constexpr in" --> · [Frame options](../apps/server/chat_media.cpp#L186)<!-- prefix: "int selected" -->
+MP4 selects up to four evenly spaced source ordinals by default. The selection includes both endpoints and rounds fractional ordinals down. To change the count, set `media_io_kwargs` to an object with just `video`. In `video`, set `video_backend` and `backend` to `"opencv"` and `num_frames` to an integer from 2 through 32. The selection cannot exceed the source frame count. The only accepted `mm_processor_kwargs` is `{"do_sample_frames":false}`. FFmpeg handles decoding. [MP4 limits](../apps/server/media_mp4.cpp#L21)<!-- prefix: "constexpr in" --> · [Frame options](../apps/server/chat_media.cpp#L188)<!-- prefix: "int selected" -->
 
-The server caps patch grids at 4,096 patches per frame and 16,384 per request. Malformed media, disabled codecs, and media-limit violations return 400. The [body limit](http-server.md#http-admission-and-shutdown) still applies. [Grid bounds](../apps/server/chat_media.cpp#L90)<!-- prefix: "int bound_gr" -->
+The server caps patch grids at 4,096 patches per frame and 16,384 per request. Malformed media, disabled codecs, and media-limit violations return 400. The [body limit](http-server.md#http-admission-and-shutdown) still applies. [Grid bounds](../apps/server/chat_media.cpp#L94)<!-- prefix: "int bound_gr" -->
 
 ## Verification
 

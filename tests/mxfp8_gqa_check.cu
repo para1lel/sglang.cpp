@@ -1,3 +1,4 @@
+#include "cuda_fixture.h"
 #include "mxfp8_gqa_checks.h"
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/mxfp8_gqa.h"
@@ -349,22 +350,6 @@ void check_reference_codes() {
     }
 }
 
-class Stream {
-public:
-    Stream() {
-        check_cuda(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking),
-                   "Create test stream");
-    }
-    ~Stream() { cudaStreamDestroy(stream_); }
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-
-    cudaStream_t get() const { return stream_; }
-
-private:
-    cudaStream_t stream_ = nullptr;
-};
-
 struct KvSequence {
     KvSequence(int tokens, int generation)
         : KvSequence(make_kv(KvKind::key, tokens, generation),
@@ -638,7 +623,7 @@ void check_device() {
                 properties.major, properties.minor);
 }
 
-void run_check(const Stream& stream) {
+void run_check(const cuda_fixture::Stream& stream) {
     check_reference_codes();
     check_device();
     TestCache cache;
@@ -938,7 +923,7 @@ void check_ordered_prefill_masked_score_overflow(cudaStream_t stream) {
 }
 }
 int main(int argc, char** argv) try {
-    const Stream stream;
+    const cuda_fixture::Stream stream(cudaStreamNonBlocking, "Create test stream");
     if (argc == 2 && std::strcmp(argv[1], "--tmem-repair") == 0) {
         gqa_test::check_flash_prefill(stream.get(), true);
         return 0;

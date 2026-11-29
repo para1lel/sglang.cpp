@@ -1,3 +1,4 @@
+#include "../../cuda_fixture.h"
 #include "sglang/runtime/execution/verification_row_copy.h"
 #include "sglang/runtime/model/qwen_text_model.h"
 
@@ -6,7 +7,6 @@
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace {
@@ -27,55 +27,31 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void check(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
-    }
-}
+using cuda_fixture::check;
 
-class Stream {
-public:
-    Stream() { check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking), "Create stream"); }
-    ~Stream() { cudaStreamDestroy(value); }
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-
-    cudaStream_t value;
-};
-
-class DeviceBuffer {
-public:
-    explicit DeviceBuffer(std::size_t elements) : elements_(elements) {
-        check(cudaMalloc(reinterpret_cast<void**>(&data), elements_ * sizeof(Bits)),
-              "Allocate CUDA buffer");
-    }
-    ~DeviceBuffer() { cudaFree(data); }
-    DeviceBuffer(const DeviceBuffer&) = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-
-    void upload(const std::vector<Bits>& host, cudaStream_t stream) {
-        require(host.size() == elements_, "Incorrect upload size");
-        check(cudaMemcpyAsync(data, host.data(), elements_ * sizeof(Bits), cudaMemcpyHostToDevice,
-                              stream), "Upload input bits");
+class DeviceBuffer : public cuda_fixture::DeviceBuffer<DeviceElement> {
+  public:
+    explicit DeviceBuffer(std::size_t elements)
+        : cuda_fixture::DeviceBuffer<DeviceElement>(elements, "Allocate CUDA buffer") {
     }
 
-    void clear(cudaStream_t stream) {
-        check(cudaMemsetAsync(data, canary & 255, elements_ * sizeof(Bits), stream),
-              "Set guard bytes");
+    void upload(const std::vector<Bits>& host, cudaStream_t stream) const {
+        require(host.size() == count, "Incorrect upload size");
+        upload_async(reinterpret_cast<const DeviceElement*>(host.data()), count, stream,
+                     "Upload input bits");
+    }
+
+    void clear(cudaStream_t stream) const {
+        check(cudaMemsetAsync(data, canary & 255, count * sizeof(Bits), stream), "Set guard bytes");
     }
 
     std::vector<Bits> download(cudaStream_t stream) const {
-        std::vector<Bits> host(elements_);
-        check(cudaMemcpyAsync(host.data(), data, elements_ * sizeof(Bits), cudaMemcpyDeviceToHost,
-                              stream), "Read output bits");
+        std::vector<Bits> host(count);
+        download_async(reinterpret_cast<DeviceElement*>(host.data()), count, stream,
+                       "Read output bits");
         check(cudaStreamSynchronize(stream), "Finish copy check");
         return host;
     }
-
-    DeviceElement* data;
-
-private:
-    std::size_t elements_;
 };
 
 std::vector<Bits> source_data(int rows, unsigned salt) {
@@ -207,7 +183,8 @@ void check_checkpoint(DeviceBuffer& slab, DeviceBuffer& output, const std::vecto
 }
 
 int main() try {
-    Stream stream;
+    const cuda_fixture::Stream owner(cudaStreamNonBlocking, "Create stream");
+    auto* const stream = owner.get();
     DeviceBuffer slab(capacity * width);
     DeviceBuffer weights(vocabulary * width);
     DeviceBuffer output(capacity * stride);
@@ -215,20 +192,20 @@ int main() try {
     const auto weight_input = source_data(vocabulary, 0x9341);
     const auto tokens = embedding_tokens();
     const auto rows = destinations(output);
-    slab.upload(slab_input, stream.value);
-    weights.upload(weight_input, stream.value);
+    slab.upload(slab_input, stream);
+    weights.upload(weight_input, stream);
     for (int count : {1, 5, 10, 40, 80, capacity}) {
-        check_scatter(slab, output, slab_input, rows, count, stream.value);
-        check_gather(weights, output, weight_input, rows, tokens, count, stream.value);
+        check_scatter(slab, output, slab_input, rows, count, stream);
+        check_gather(weights, output, weight_input, rows, tokens, count, stream);
     }
-    output.clear(stream.value);
-    check_rejected(slab, weights, rows, tokens, stream.value);
-    const auto cleared = output.download(stream.value);
+    output.clear(stream);
+    check_rejected(slab, weights, rows, tokens, stream);
+    const auto cleared = output.download(stream);
     require(std::all_of(cleared.begin(), cleared.end(), [](Bits bits) { return bits == canary; }),
             "A rejected copy modified a destination");
-    require(slab.download(stream.value) == slab_input, "Scatter modified its input");
-    require(weights.download(stream.value) == weight_input, "Gather modified its input");
-    check_checkpoint(slab, output, slab_input, rows, stream.value);
+    require(slab.download(stream) == slab_input, "Scatter modified its input");
+    require(weights.download(stream) == weight_input, "Gather modified its input");
+    check_checkpoint(slab, output, slab_input, rows, stream);
     std::cout << "TP2 verification row copy checks passed\n";
     return 0;
 } catch (const std::exception& error) {

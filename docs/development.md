@@ -102,11 +102,11 @@ checker="${BUILD_WORK_DIR:?set the printed build directory}/build/bin/mxfp8-gqa-
 
 Expect `compute_capability=10.0`, `MXFP8 GQA check passed`, and exit zero. The
 [Flash checks](flash-prefill.md#verification) cover automatic dispatch,
-regular Flash, split graph nodes, and ordered replay. The [verifier](../tests/mxfp8_gqa_check.cu#L641)<!-- prefix: "void run_che" --> covers append, attention, and page reuse with packed KV and BF16.
+regular Flash, split graph nodes, and ordered replay. The [verifier](../tests/mxfp8_gqa_check.cu#L626)<!-- prefix: "void run_che" --> covers append, attention, and page reuse with packed KV and BF16.
 
-The [ordered decode check](../tests/mxfp8_gqa_check.cu#L549)<!-- prefix: "void check_e" --> covers BF16 parity, tile and page boundaries, graph and eager execution, input preservation, and validation.
+The [ordered decode check](../tests/mxfp8_gqa_check.cu#L534)<!-- prefix: "void check_e" --> covers BF16 parity, tile and page boundaries, graph and eager execution, input preservation, and validation.
 
-Check [exponents 0 and 255](../tests/mxfp8_gqa_prefill_check.cu#L579)<!-- prefix: "void check_o" -->, [remaps and graphs](../tests/mxfp8_gqa_check.cu#L837)<!-- prefix: "void check_o" -->, [chunk edges and tails](../tests/mxfp8_gqa_prefill_check.cu#L540)<!-- prefix: "void check_o" -->, [rounding](../tests/mxfp8_gqa_prefill_check.cu#L579)<!-- prefix: "void check_o" -->, and [masked-score recovery](../tests/mxfp8_gqa_check.cu#L898)<!-- prefix: "void check_o" -->.
+Check [exponents 0 and 255](../tests/mxfp8_gqa_prefill_check.cu#L579)<!-- prefix: "void check_o" -->, [remaps and graphs](../tests/mxfp8_gqa_check.cu#L822)<!-- prefix: "void check_o" -->, [chunk edges and tails](../tests/mxfp8_gqa_prefill_check.cu#L540)<!-- prefix: "void check_o" -->, [rounding](../tests/mxfp8_gqa_prefill_check.cu#L579)<!-- prefix: "void check_o" -->, and [masked-score recovery](../tests/mxfp8_gqa_check.cu#L883)<!-- prefix: "void check_o" -->.
 
 Use the [ordered prefill replay checks](ordered-gqa-prefill.md#verification) for staged tails and overflow controls.
 
@@ -145,7 +145,7 @@ Compare layer outputs and state on model shapes with frozen independent inputs a
 
 Use the [operator qualification procedure](performance.md#operator-qualification) when changing arithmetic or dispatch.
 
-Use the [P2 verifier](#p2-gqa-verification) for MXFP8 encoding, causal attention, and page reuse. Check KV positions and ownership through append and decode. Check BF16 convolution history and FP32 recurrent state. Compare supported cache restores and continuations with fresh native execution under the same precision policy. [Independent GDN check](../tests/decoder/gdn_check.cu#L229)<!-- prefix: "void verify_" -->
+Use the [P2 verifier](#p2-gqa-verification) for MXFP8 encoding, causal attention, and page reuse. Check KV positions and ownership through append and decode. Check BF16 convolution history and FP32 recurrent state. Compare supported cache restores and continuations with fresh native execution under the same precision policy. [Independent GDN check](../tests/decoder/gdn_check.cu#L195)<!-- prefix: "void verify_" -->
 
 Build the [host generator](../README.md#build-on-the-project-host). Set `SGLANG_GENERATE` to its path and `GPU_UUID` to the reserved B200 UUID. CUDA exposes it as ordinal 0. The default checkpoint is `/data0/shared/Qwen3.8-27B-FP8`. [Generator build](../tools/build-probe.sh#L119)<!-- prefix: "\"$xmake\" bui" -->
 

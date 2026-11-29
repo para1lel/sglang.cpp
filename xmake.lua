@@ -381,7 +381,7 @@ local checks = {
     },
     {
         name = "mxfp8-gqa-check", deps = {"sglang_cuda"}, cuda = true, syslinks = {"cudart"},
-        sources = {"tests/mxfp8_gqa_check.cu", "tests/mxfp8_gqa_prefill_check.cu",
+        sources = {cuda_fixture, "tests/mxfp8_gqa_check.cu", "tests/mxfp8_gqa_prefill_check.cu",
                    "tests/mxfp8_gqa_flash_check.cu", "tests/mxfp8_gqa_short_prefill_check.cu"},
     },
     {
@@ -450,7 +450,7 @@ local checks = {
     },
     {
         name = "tp2-verification-row-copy-check", deps = {"sglang_cuda"},
-        sources = {"tests/decoder/tp2/verification_row_copy_check.cpp"},
+        sources = {"tests/decoder/tp2/verification_row_copy_check.cpp", cuda_fixture},
     },
 }
 

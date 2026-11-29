@@ -18,14 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_native as native
 
 
+save = native.write_json
 FIXTURES = native.load_fixtures()
 TEXT_CASES = Path(__file__).resolve().parents[1] / "text/cases.json"
 TEXT = json.loads(TEXT_CASES.read_text())["cases"]["chatml"]
 DIRECT = ("held-out", "facts", "colors", "page-boundary")
-
-
-def save(path, value):
-    path.write_text(json.dumps(value, indent=2) + "\n")
 
 
 def raw_body():
@@ -205,6 +202,7 @@ def scheduler(path, offset):
 def check(port, out, maximum_width, graph_enabled):
     log = out / "server.log"
     result = {}
+
     for width in range(1, maximum_width + 1):
         cases = [FIXTURES[name] for name in DIRECT[:width]]
         offset = log.stat().st_size
@@ -266,6 +264,7 @@ def server(args):
     command = [str(args.binary.resolve()), "--checkpoint", str(args.checkpoint.resolve()),
                "--device", "0", "--port", str(port), "--max-active", str(args.width),
                "--mtp-steps", "0", "--trace-batches"]
+    command.extend(("--prefix-cache-entries", "0"))
     if getattr(args, "max_num_batched_tokens", None) is not None:
         command += ["--max-num-batched-tokens", str(args.max_num_batched_tokens)]
     if args.route == "eager":

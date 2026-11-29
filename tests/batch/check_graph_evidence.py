@@ -181,11 +181,17 @@ def verify_binding(
     assert all(count(runtime, api) == len(set(device)) for api in LIFECYCLE), (ids, runtime)
 
 
+def eager_lanes(stem: Path) -> tuple[list[tuple[str, ...]], list[int]]:
+    steps, masks, tokens = lane_trace(stem.with_suffix(".lanes"))
+    assert not masks
+    assert trace(stem.with_suffix(".cupti.tsv")) == ([], [])
+    return steps, tokens
+
+
 def verify_lanes(evidence, policy):
     eager = evidence / f"{policy}-eager"
     graph = evidence / f"{policy}-graph"
-    baseline, masks, tokens = lane_trace(eager.with_suffix(".lanes"))
-    assert not masks and trace(eager.with_suffix(".cupti.tsv")) == ([], [])
+    baseline, tokens = eager_lanes(eager)
     steps, masks, observed = lane_trace(graph.with_suffix(".lanes"), require_replays=True)
     assert tokens and observed
     assert [row for row in steps if row[0] == "step"][-1][-2] == "0"
@@ -221,13 +227,13 @@ def verify_faults(evidence, baseline, expected_tokens, expected_scores):
 
 def verify_singleton(evidence):
     eager = evidence / "singleton-eager"
-    baseline, masks, tokens = lane_trace(eager.with_suffix(".lanes"))
-    assert not masks and trace(eager.with_suffix(".cupti.tsv")) == ([], [])
+    baseline, tokens = eager_lanes(eager)
     scores = eager.with_suffix(".scores").read_bytes()
     far_mask = 1 << (BATCH_MAX_SLOTS - 1)
-    mixed_mask_step = 11
-    expected = {"graph": [3, 4, 5, 7, 8, 9, 11, 13, 14], "launch": [3, 11]}
-    for role, replay_steps in expected.items():
+    split_steps = [8, 9, 13, 14]
+    pair_step = 11
+    for role, direct_steps in (("graph", [3, 4, 5]), ("launch", [3])):
+        replay_steps = sorted([*direct_steps, *split_steps, pair_step])
         stem = evidence / f"singleton-{role}"
         steps, masks, observed = lane_trace(
             stem.with_suffix(".lanes"),
@@ -235,14 +241,19 @@ def verify_singleton(evidence):
             expected_replay_steps=replay_steps,
         )
         assert steps == baseline and observed == tokens and tokens
-        assert masks == [far_mask | int(step == mixed_mask_step) for step in replay_steps], (
+        assert masks == [far_mask | int(step == pair_step) for step in replay_steps], (
             stem,
             masks,
         )
         verify_scores(stem.with_suffix(".scores"), tokens)
         assert stem.with_suffix(".scores").read_bytes() == scores
         device, runtime = trace(stem.with_suffix(".cupti.tsv"))
-        verify_binding(device, runtime, masks, {1, 2}, one_id_per_width=True)
+        verify_binding(device, runtime, masks, {1, 2})
+        by_step = dict(zip(replay_steps, device, strict=True))
+        first_steps = (direct_steps[0], split_steps[0], pair_step)
+        assert len({by_step[step] for step in first_steps}) == len(first_steps), (stem, by_step)
+        for group in (direct_steps, split_steps):
+            assert len({by_step[step] for step in group}) == 1, (stem, by_step)
         output = stem.with_suffix(".log").read_text()
         assert output.count("inject: launch") == (role == "launch")
         assert ("at width 1:" in output) == (role == "launch"), output
@@ -252,25 +263,16 @@ def verify_singleton(evidence):
 def verify_k1(evidence):
     def records(role):
         stem = evidence / f"k1-{role}"
-        lines = stem.with_suffix(".lanes").read_text().splitlines()
-        masks = [tuple(map(int, line.split()[3:])) for line in lines
-                 if line.startswith("verify graphs ")]
+        steps, masks, depth_masks = [], [], []
+        for line in stem.with_suffix(".lanes").read_text().splitlines():
+            if line.startswith("verify graphs "):
+                masks.append(tuple(map(int, line.split()[3:])))
+            elif line.startswith("verify depth-graph "):
+                depth_masks.append(int(line.split()[-1]))
+            else:
+                steps.append(line)
         device, _ = trace(stem.with_suffix(".cupti.tsv"))
-        log = stem.with_suffix(".log").read_text()
-        depth_masks = [
-            int(line.split()[-1]) for line in lines if line.startswith("verify depth-graph ")
-        ]
-        return (
-            [
-                line
-                for line in lines
-                if not line.startswith(("verify graphs ", "verify depth-graph "))
-            ],
-            masks,
-            device,
-            log,
-            depth_masks,
-        )
+        return steps, masks, device, stem.with_suffix(".log").read_text(), depth_masks
 
     eager, masks, device, _, depth_masks = records("eager")
     depth_replays = 3
@@ -348,7 +350,7 @@ def verify_operators(evidence):
     assert not failure.exists(), failure.read_text()
     output = (evidence / "operators.log").read_text()
     assert "Rebound cache, page table and position on four device graph replays" in output
-    assert "Rebound GDN history and recurrent banks on six device graph replays" in output
+    assert "Rebound ReplaySSM cursors and materialized banks on six device graph replays" in output
     overflow_cases = ((65, 33), (32768, 17), (32769, 2), (131072, 2), (131073, 2))
     for visible, width in overflow_cases:
         receipt = f"Prefill overflow visible={visible} grid={width}"
@@ -360,7 +362,7 @@ def verify_operators(evidence):
     runs = (
         ("exact decode", 8),
         ("cache rebinding", 4),
-        ("GDN rebinding", 6),
+        ("ReplaySSM rebinding", 6),
         ("prefill causal boundary", 1),
         *((f"prefill overflow at {visible} visible tokens", 1) for visible, _ in overflow_cases),
         ("paged decode rebinding", 3),
@@ -377,27 +379,56 @@ def verify_operators(evidence):
     assert len(graph_ids) == len(names), (names, Counter(device))
     labels = dict(zip(graph_ids, names, strict=True))
     assert [labels[graph] for graph in previous] == expected, (runs, labels, device)
-    flash_labels = re.findall(r"^MXFP8 prefill (.+) launch \S+ grid=", output, re.M)
+    flash_launches = re.findall(r"^MXFP8 prefill (.+) launch (\S+) grid=", output, re.MULTILINE)
+    flash_labels = [name for name, _ in flash_launches]
     flash_repeat = re.findall(r"^MXFP8 prefill (.+) repeated graph matched ", output, re.M)
     required = {
         "TMEM first aligned start", "early tile capture with scratch",
         "staged tile capture with scratch", "paired scratch raw reference",
         "aligned causal tail", "aligned exact", "131072 visible", "131073 visible",
     }
-    assert (
-        len(flash_labels) == len(set(flash_labels)) and required <= set(flash_labels)
-    ), flash_labels
-    assert set(flash_repeat) <= set(flash_labels), flash_repeat
+    tail_controls = {"final row score overflow", "final row nonfinite inputs"}
+    tail_kernels = ("tmem_pair_attention", "flash_prefill_attention")
+    for name in tail_controls:
+        kernels = [kernel for label, kernel in flash_launches if label == name]
+        assert len(kernels) == len(tail_kernels), (name, kernels)
+        for expected_kernel, kernel in zip(tail_kernels, kernels, strict=True):
+            assert expected_kernel in kernel, (name, expected_kernel, kernel)
+    unique_labels = set(flash_labels)
+    assert len(flash_labels) == len(unique_labels) + len(tail_controls), flash_labels
+    assert required <= unique_labels, required - unique_labels
+    assert set(flash_repeat) <= unique_labels - tail_controls, flash_repeat
     flash_ids = list(dict.fromkeys(flash))
     assert len(flash_ids) == len(flash_labels) and set(flash_ids).isdisjoint(graph_ids)
     expected_flash = [graph for graph, name in zip(flash_ids, flash_labels, strict=True)
                       for _ in range(1 + flash_repeat.count(name))]
     assert flash == expected_flash, (flash, expected_flash)
     executable_count = len(names) + len(flash_labels)
+    invalid_prefills = {
+        "empty input": "cudaSuccess",
+        "negative position": "cudaErrorInvalidValue",
+        "negative row count": "cudaErrorInvalidValue",
+        "visible length overflow": "cudaErrorInvalidValue",
+        "first overflowing visible length": "cudaErrorInvalidValue",
+        "paired missing cache and page table": "cudaErrorInvalidValue",
+    }
+    for name, status in invalid_prefills.items():
+        assert f"MXFP8 prefill {name} status={status} launches=0" in output, name
+    capture_controls = {
+        "MXFP8 paired tail rejects short physical cache and logical page table": 2,
+        "MXFP8 raw grouped prefill rejects mixed heads and per-request fallback matches": 8,
+    }
+    for receipt in capture_controls:
+        assert receipt in output, receipt
+    captured_count = executable_count + 1 + sum(capture_controls.values())
     for api in LIFECYCLE:
-        expected_count = executable_count + int(api not in
-                                               ("cudaGraphInstantiate", "cudaGraphExecDestroy"))
-        assert count(runtime, api) == expected_count, (api, expected_count)
+        expected_count = (
+            executable_count
+            if api in ("cudaGraphInstantiate", "cudaGraphExecDestroy")
+            else captured_count
+        )
+        observed_count = count(runtime, api)
+        assert observed_count == expected_count, (api, observed_count, expected_count)
 
 
 def check_slot_mask():

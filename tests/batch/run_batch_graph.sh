@@ -32,6 +32,12 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-$gpu}" CUDA_DEVICE_ORDER=PC
 nvidia-smi -i "$gpu" --query-gpu=uuid,name,driver_version,memory.free --format=csv \
     >"$out/device-before.csv"
 
+finish_device() {
+    test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)"
+    nvidia-smi -i "$gpu" --query-gpu=uuid,name,driver_version,memory.free --format=csv \
+        >"$out/device-after.csv"
+}
+
 if [[ "$mode" == all ]]; then
     "$build/bin/batch-graph-lanes" "$checkpoint" verify-wide >"$out/wide-verify.log" 2>&1
     "$build/bin/batch-graph-lanes" "$checkpoint" graph wide >"$out/wide-eager.log" 2>&1
@@ -41,9 +47,7 @@ if [[ "$mode" == all || "$mode" == admission ]]; then
         --checkpoint "$checkpoint" --evidence "$out/admission"
 fi
 if [[ "$mode" == admission ]]; then
-    test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)"
-    nvidia-smi -i "$gpu" --query-gpu=uuid,name,driver_version,memory.free --format=csv \
-        >"$out/device-after.csv"
+    finish_device
     exit
 fi
 
@@ -87,25 +91,14 @@ run_k1() {
         --checkpoint "$checkpoint" --evidence "$out/k1-http" --activity "$out/activity.so"
 }
 
-finish_device() {
-    test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)"
-    nvidia-smi -i "$gpu" --query-gpu=uuid,name,driver_version,memory.free --format=csv \
-        >"$out/device-after.csv"
-}
-
-if [[ "$mode" == singleton ]]; then
+if [[ "$mode" != all ]]; then
     compile_observer failure -ldl
-    run_singleton
+    case "$mode" in
+        singleton) run_singleton ;;
+        k1) run_k1 ;;
+    esac
     finish_device
-    python3 -IB "$tests/check_graph_evidence.py" "$out" --singleton-only
-    exit
-fi
-
-if [[ "$mode" == k1 ]]; then
-    compile_observer failure -ldl
-    run_k1
-    finish_device
-    python3 -IB "$tests/check_graph_evidence.py" "$out" --k1-only
+    python3 -IB "$tests/check_graph_evidence.py" "$out" "--$mode-only"
     exit
 fi
 

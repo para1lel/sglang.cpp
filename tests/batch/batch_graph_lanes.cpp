@@ -24,6 +24,24 @@ Mask mask(unsigned value) {
     return selected;
 }
 
+struct Prompt {
+    int length;
+    int offset;
+};
+
+std::vector<int> make_prompt(Prompt input) {
+    constexpr std::array pool{
+        13,   198, 279,  826,   760, 6511, 314, 9338, 369,
+        1570, 315, 4950, 31784, 303, 806,  352, 952,  969,
+    };
+    std::vector<int> prompt;
+    prompt.reserve(input.length);
+    for (int index = 0; index < input.length; ++index) {
+        prompt.push_back(pool[(index + input.offset) % pool.size()]);
+    }
+    return prompt;
+}
+
 struct Instance {
     DecoderBatch batch;
     std::array<int, decoder_batch_max_lanes> jobs{};
@@ -35,17 +53,11 @@ struct Instance {
         batch(decoder, {graphs, width}) {}
 
     void admit(int slot, int length, int budget, std::optional<int> stop = std::nullopt) {
-        constexpr std::array pool{13, 198, 279, 826, 760, 6511, 314, 9338, 369, 1570,
-                                  315, 4950, 31784, 303, 806, 352, 952, 969};
         ++next;
-        std::vector<int> prompt;
-        for (int index = 0; index < length; ++index) {
-            prompt.push_back(pool[(index + next * 3) % pool.size()]);
-        }
         DecoderOptions options;
         options.max_new_tokens = budget;
         options.stop_token_id = stop;
-        batch.admit(slot, std::move(prompt), options);
+        batch.admit(slot, make_prompt({.length = length, .offset = next * 3}), options);
         jobs[slot] = next;
         std::cout << "admit " << slot << ' ' << next << ' ' << length << ' ' << budget << ' '
                   << batch.request_device_allocation_bytes() << '\n';
@@ -108,11 +120,15 @@ struct Instance {
         throw std::runtime_error("Boundary prefill did not complete");
     }
 
-    void check_step(unsigned bits, unsigned graph, std::size_t increase = 0) {
-        const auto before = batch.request_device_allocation_bytes();
+    void expect_step_graph(unsigned bits, const char* failure, unsigned graph) {
         step(bits);
-        require(graph_slots == graph, "Unexpected boundary replay mask");
-        require(batch.request_device_allocation_bytes() == before + increase,
+        require(graph_slots == graph, failure);
+    }
+
+    void check_idle_step(unsigned bits) {
+        const auto before = batch.request_device_allocation_bytes();
+        expect_step_graph(bits, "Unexpected boundary replay mask", 0);
+        require(batch.request_device_allocation_bytes() == before,
                 "Unexpected boundary request bytes");
     }
 
@@ -196,9 +212,7 @@ void grouped(const Decoder& decoder) {
     for (int slot = 0; slot < slots; ++slot) {
         run.admit(slot, 5 + slot % 4, 96);
     }
-    for (int tick = 0; tick < 4; ++tick) {
-        run.step(all_slots);
-    }
+    run.repeat(all_slots, 4);
     for (int width = 2; width <= slots; ++width) {
         const unsigned low = all_slots >> (slots - width);
         const unsigned high = all_slots << (slots - width);
@@ -220,7 +234,7 @@ void grouped(const Decoder& decoder) {
     for (int slot = 0; slot < slots; ++slot) {
         run.cancel(slot);
     }
-    run.check_step(all_slots, 0);
+    run.check_idle_step(all_slots);
 }
 
 void singleton(const Decoder& decoder, std::string_view role) {
@@ -228,50 +242,45 @@ void singleton(const Decoder& decoder, std::string_view role) {
     constexpr unsigned far_mask = 1u << far_slot;
     constexpr unsigned pair = far_mask | 1u;
     const bool graphs = role != "eager";
-    const bool rejected = role == "launch";
-    const auto singleton_mask = graphs && !rejected ? far_mask : 0u;
+    const auto direct_mask = graphs && role != "launch" ? far_mask : 0U;
+    const auto split_mask = graphs ? far_mask : 0U;
     Instance run(decoder, graphs, decoder_batch_max_lanes);
 
     run.admit(far_slot, 1534, 6);
     run.prefill(far_mask, far_slot);
-    run.step(far_mask);
-    require(run.graph_slots == 0, "First singleton decode did not warm eagerly");
-    run.step(far_mask);
-    require(run.graph_slots == (graphs ? far_mask : 0u),
-            "Expected singleton replay at 1536 visible tokens");
+    run.expect_step_graph(far_mask, "First singleton decode did not warm eagerly", 0);
+    run.expect_step_graph(far_mask, "Expected singleton replay at 1536 visible tokens",
+                          graphs ? far_mask : 0U);
     run.admit(0, 1, 6);
     const auto mixed = run.step(pair);
-    require(run.graph_slots == singleton_mask && mixed[far_slot].decode && mixed[0].token &&
+    require(run.graph_slots == direct_mask && mixed[far_slot].decode && mixed[0].token &&
                 !mixed[0].decode,
             "Mixed step lost prefill or singleton replay");
     run.admit(2, 1, 0);
     const auto zero = run.step(far_mask | 4u);
-    require(run.graph_slots == singleton_mask && zero[far_slot].decode &&
-            !zero[2].token && zero[2].finish_reason == DecoderFinishReason::length,
+    require(run.graph_slots == direct_mask && zero[far_slot].decode && !zero[2].token &&
+                zero[2].finish_reason == DecoderFinishReason::length,
             "Unexpected singleton mask or zero-budget retirement");
     run.cancel(far_slot);
 
     run.admit(far_slot, 2558, 6);
     run.prefill(far_mask, far_slot);
-    for (int index = 0; index < 3; ++index) {
-        run.step(far_mask);
-        require(run.graph_slots == singleton_mask, "Unexpected replay mask on recycled slot");
+    run.expect_step_graph(far_mask, "First split singleton decode did not warm eagerly", 0);
+    for (int index = 0; index < 2; ++index) {
+        run.expect_step_graph(far_mask, "Unexpected split replay mask on recycled slot",
+                              split_mask);
     }
-    run.step(pair);
-    require(run.graph_slots == 0, "First pair decode did not warm eagerly");
-    run.step(pair);
-    require(run.graph_slots == (graphs ? pair : 0), "Warmed pair did not replay independently");
+    run.expect_step_graph(pair, "First pair decode did not warm eagerly", 0);
+    run.expect_step_graph(pair, "Warmed pair did not replay independently", graphs ? pair : 0);
     require(!run.jobs[far_slot], "Recycled slot did not finish");
     run.cancel(0);
 
     run.admit(far_slot, 5119, 3);
     run.prefill(far_mask, far_slot);
-    run.step(far_mask);
-    require(run.graph_slots == singleton_mask, "Singleton did not replay at 5120 visible rows");
-    run.step(far_mask);
-    require(run.graph_slots == singleton_mask, "Long singleton did not retain graph replay");
+    run.expect_step_graph(far_mask, "Singleton did not replay at 5120 visible rows", split_mask);
+    run.expect_step_graph(far_mask, "Long singleton did not retain graph replay", split_mask);
     run.drain();
-    run.check_step(pair, 0);
+    run.check_idle_step(pair);
 }
 
 void expect_verification_error(DecoderBatch& batch, unsigned selected, std::string_view message) {
@@ -337,17 +346,11 @@ void verify_recovery(const Decoder& decoder, DecoderBatch& batch, int slot,
 }
 
 void admit_verifier(DecoderBatch& batch, int slot, int depth, int budget, int length, int offset) {
-    constexpr std::array pool{13, 198, 279, 826, 760, 6511, 314, 9338, 369, 1570,
-                              315, 4950, 31784, 303, 806, 352, 952, 969};
-    std::vector<int> prompt;
-    for (int index = 0; index < length; ++index) {
-        prompt.push_back(pool[(index + offset) % pool.size()]);
-    }
     DecoderOptions options;
     options.mtp_steps = depth;
     options.max_new_tokens = budget;
     options.incremental_kv = true;
-    batch.admit(slot, std::move(prompt), options);
+    batch.admit(slot, make_prompt({.length = length, .offset = offset}), options);
     std::cout << "verify admit " << slot << ' ' << depth << ' ' << budget << ' '
               << length << ' ' << offset << '\n';
 }

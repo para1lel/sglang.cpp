@@ -221,13 +221,14 @@ def project_include_dirs(repository: Path, owner: Path) -> tuple[Path, ...]:
     absolute = owner if owner.is_absolute() else owner.resolve()
     parts = absolute.relative_to(repository).parts if absolute.is_relative_to(repository) else ()
     core = repository / "core/include"
+    legacy = repository / "include"
     if parts and parts[0] == "core":
-        return (core,)
+        return (core, legacy) if legacy.is_dir() else (core,)
     if len(parts) >= PACKAGE_FILE_DEPTH and parts[0] == "packages":
         package = repository / "packages" / parts[1]
         dependencies = declared_package_includes(package / "xmake.lua", testing=parts[2] == "tests")
         return (package / "include", core, *dependencies)
-    return (repository / "include",)
+    return (legacy,)
 
 
 def included_header(include, owner, repository):

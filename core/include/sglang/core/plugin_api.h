@@ -5,8 +5,12 @@
 #include <stdint.h>
 
 #define SGLANG_PLUGIN_ABI_V1 UINT32_C(1)
-#define SGLANG_HTTP_CAPABILITY "sglang.http"
-#define SGLANG_HTTP_VERSION "1.0.0"
+#define SGLANG_LIFECYCLE_CAPABILITY "sglang.lifecycle"
+#define SGLANG_LIFECYCLE_VERSION "1.0.0"
+
+#define SGLANG_RESOLVE_FOUND INT32_C(0)
+#define SGLANG_RESOLVE_NOT_FOUND INT32_C(1)
+#define SGLANG_RESOLVE_ERROR (-INT32_C(1))
 
 #if defined(__GNUC__) || defined(__clang__)
     #define SGLANG_PLUGIN_EXPORT __attribute__((visibility("default")))
@@ -23,9 +27,9 @@ typedef struct SglangDependencyV1 SglangDependencyV1;
 typedef struct SglangCapabilityV1 SglangCapabilityV1;
 typedef struct SglangHostV1 SglangHostV1;
 typedef struct SglangPluginV1 SglangPluginV1;
-typedef struct SglangHttpReceiptV1 SglangHttpReceiptV1;
-typedef struct SglangHttpRequestV1 SglangHttpRequestV1;
-typedef struct SglangHttpV1 SglangHttpV1;
+typedef struct SglangPackageVersionV1 SglangPackageVersionV1;
+typedef struct SglangCompositionV1 SglangCompositionV1;
+typedef struct SglangLifecycleV1 SglangLifecycleV1;
 #endif
 
 struct SglangErrorV1 {
@@ -73,6 +77,7 @@ struct SglangHostV1 {
                    SglangErrorV1* error);
     int (*track_cleanup)(void* context, SglangCleanupV1 cleanup, void* cleanup_context,
                          SglangErrorV1* error);
+    void (*report_fatal)(void* context, const char* message);
 };
 
 struct SglangPluginV1 {
@@ -107,37 +112,25 @@ const SglangPluginV1* sglang_plugin_v1(void);
     #pragma GCC visibility pop
 #endif
 
-struct SglangHttpReceiptV1 {
+struct SglangPackageVersionV1 {
+    const char* name;
+    const char* version;
+};
+
+struct SglangCompositionV1 {
+    uint64_t generation;
+    const SglangPackageVersionV1* packages;
+    size_t package_count;
     void* context;
-    void (*retain)(void* context);
-    void (*release)(void* context);
-    void (*record_response)(void* context, int status, int failed);
+    int (*resolve)(void* context, const char* name, const char* version_range,
+                   SglangCapabilityV1* capability, SglangErrorV1* error);
 };
 
-struct SglangHttpRequestV1 {
-    SglangStringV1 method;
-    SglangStringV1 path;
-    SglangStringV1 body;
-    SglangStringV1 host;
-    SglangStringV1 query;
-    SglangStringV1 content_type;
-    size_t content_length;
-    int content_type_present;
-    int content_length_present;
-    int socket_fd;
-    SglangHttpReceiptV1 receipt;
-};
-
-struct SglangHttpV1 {
+struct SglangLifecycleV1 {
     uint32_t struct_size;
-    int (*validate_headers)(void* context, const SglangHttpRequestV1* request);
-    void (*dispatch)(void* context, const SglangHttpRequestV1* request);
-    int (*ready)(void* context);
-    int (*reader_capacity)(void* context);
-    void (*shutdown)(void* context);
-    void (*usage)(void* context);
-    void (*write_framing_error)(void* context, const SglangHttpRequestV1* request,
-                                const char* status, const char* message);
+    int (*before_change)(void* context, int shutting_down, SglangErrorV1* error);
+    int (*after_change)(void* context, const SglangCompositionV1* composition,
+                        SglangErrorV1* error);
 };
 
 #endif

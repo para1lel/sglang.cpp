@@ -4,13 +4,13 @@
 import argparse
 import json
 import math
-from pathlib import Path
 import re
 import struct
 import subprocess
 import tempfile
 import unittest
-
+from collections.abc import Iterable
+from pathlib import Path
 
 INDEX_NAME = "model.safetensors.index.json"
 SHARD_NAME = "fixture.safetensors"
@@ -25,10 +25,16 @@ def unique_object(pairs):
     return result
 
 
-def run_probe(probe, directory, names=()):
+def run_probe(
+    probe: Path, directory: Path, names: Iterable[str] = (), *, sample_bytes: bool = False
+) -> subprocess.CompletedProcess[bytes]:
+    command = [probe, directory, "--sample-bytes"] if sample_bytes else [probe, directory]
     return subprocess.run(
-        [probe, directory], input=b"".join(name.encode() + b"\0" for name in names),
-        capture_output=True, check=False, timeout=30,
+        command,
+        input=b"".join(name.encode() + b"\0" for name in names),
+        capture_output=True,
+        check=False,
+        timeout=30,
     )
 
 
@@ -151,6 +157,30 @@ class CheckpointMetadataTest(unittest.TestCase):
         self.assertGreater(expected["tail"][2], 1 << 32)
         self.assertEqual(expected["empty"][5:], (MAX_U64, 0))
 
+    def test_typed_tensor_bytes(self) -> None:
+        header = (
+            b'{"sample.bf16":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},'
+            b'"sample.fp8":{"dtype":"F8_E4M3","shape":[2],"data_offsets":[4,6]}}'
+        )
+        index = json.dumps(
+            {"weight_map": dict.fromkeys(("sample.bf16", "sample.fp8"), SHARD_NAME)}
+        ).encode()
+        payload = bytes.fromhex("80 3f 00 40 38 c0")
+        path = self.fixture("typed-bytes", header=header, size=len(payload), index=index)
+        with (path / SHARD_NAME).open("r+b") as stream:
+            stream.seek(8 + len(header))
+            stream.write(payload)
+        result = run_probe(self.probe, path, sample_bytes=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, payload)
+        malformed = header.replace(
+            b'"shape":[2],"data_offsets":[4,6]', b'"shape":[3],"data_offsets":[4,7]'
+        )
+        self.reject(
+            self.fixture("out-of-bounds", header=malformed, size=len(payload), index=index),
+            "data_offsets out of bounds",
+        )
+
     def test_header_depth_boundary(self):
         extra = BASE_HEADER.replace(b'"dtype"', b'"extra":EXTRA,"dtype"')
         for depth in (32, 33):
@@ -183,7 +213,10 @@ class CheckpointMetadataTest(unittest.TestCase):
             ("mismatch", b'{"weight_map":{"other":"fixture.safetensors"}}'),
         ):
             with self.subTest(case=label):
-                self.reject(self.fixture(label, index=index))
+                self.reject(
+                    self.fixture(label, index=index),
+                    "duplicate JSON object key" if label == "duplicate" else None,
+                )
 
     def test_config_comparison(self):
         equivalent = json.loads(self.config)

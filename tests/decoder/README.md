@@ -115,17 +115,15 @@ Check matrix and recurrence launches, FP64 output and state parity within tolera
 
 ## Checkpoint metadata
 
-Both checks run on the host. Compare `/proc/self/maps` offsets with an independent read of the index and shard headers. Fixtures cover sparse offsets above 4 GiB, historical JSON number spellings, and invalid or truncated metadata.
+Compare `/proc/self/maps` offsets with an independent read of the index and shard headers. Fixtures cover typed BF16 and FP8 byte readback, sparse offsets above 4 GiB, historical JSON number spellings, and invalid or truncated metadata.
 
 ```bash
 out="$PWD/build/checkpoint-metadata"
 xmake f -P "$PWD" -o "$out" "${release[@]}"
 xmake build -P "$PWD" sglang_checkpoint
-for check in checkpoint_check checkpoint_metadata_probe; do
-    "$CXX" -std=c++23 -O3 -Wall -Wextra -Werror -Iinclude \
-        "tests/decoder/$check.cpp" -L"$out/lib" -lsglang_checkpoint -lsglang_json -o "$out/$check"
-done
-"$out/checkpoint_check" "$checkpoint/config.json" "$out/checkpoint-fixtures"
+"$CXX" -std=c++23 -O3 -Wall -Wextra -Werror -Iinclude \
+    tests/decoder/checkpoint_metadata_probe.cpp -L"$out/lib" \
+    -lsglang_checkpoint -lsglang_json -o "$out/checkpoint_metadata_probe"
 python3 -B tests/decoder/test_checkpoint_metadata.py \
     "$out/checkpoint_metadata_probe" "$checkpoint" --fixtures "$out"
 ```

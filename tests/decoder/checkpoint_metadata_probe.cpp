@@ -68,15 +68,33 @@ void print_tensor(const sglang::HostTensorView& tensor, const Mappings& mappings
     std::cout << '\n';
 }
 
+void print_sample_bytes(const sglang::Checkpoint& checkpoint) {
+    using sglang::TensorDtype;
+    const auto& bf16 = checkpoint.tensor("sample.bf16", TensorDtype::BF16, {2});
+    const auto& fp8 = checkpoint.tensor("sample.fp8", TensorDtype::F8_E4M3, {2});
+    if (bf16.size_bytes != 4 || fp8.size_bytes != 2) {
+        throw std::runtime_error("Wrong tensor byte extent");
+    }
+    for (const auto* sample : {&bf16, &fp8}) {
+        std::cout.write(reinterpret_cast<const char*>(sample->data),
+                        static_cast<std::streamsize>(sample->size_bytes));
+    }
+}
 }
 
 int main(int argc, const char** argv) {
     try {
-        if (argc != 2) {
-            throw std::runtime_error("Usage: checkpoint-metadata-probe CHECKPOINT_DIRECTORY");
+        const bool sample = argc == 3 && std::string_view(argv[2]) == "--sample-bytes";
+        if (argc != 2 && !sample) {
+            throw std::runtime_error(
+                "Usage: checkpoint-metadata-probe CHECKPOINT [--sample-bytes]");
         }
         const auto start = std::chrono::steady_clock::now();
         const sglang::Checkpoint checkpoint(argv[1]);
+        if (sample) {
+            print_sample_bytes(checkpoint);
+            return 0;
+        }
         const auto elapsed = std::chrono::steady_clock::now() - start;
         std::cerr << "load_ns=" << std::chrono::nanoseconds(elapsed).count() << '\n';
         const auto mappings = read_mappings();

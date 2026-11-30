@@ -1,7 +1,6 @@
 #include "sglang/model_qwen_decoder/detail/plugin/model_batch.h"
 
 #include "sglang/decoder_constraint.h"
-#include "sglang/runtime/cache/lmcache_group.h"
 #include "sglang/runtime/cache/prefix_payload.h"
 
 #include <span>
@@ -9,96 +8,11 @@
 namespace sglang::model_qwen {
 namespace {
 
-using Restore = decltype(SglangModelRequestV1::restore_prefix);
-
-class RestoreCompletion {
-  public:
-    RestoreCompletion(Restore restore, const void* context,
-                      const decoder::PrefixDeviceTransfer& source)
-        : attention_only_(source.attention_only_restore) {
-        const decoder::SequenceCacheTransfer transfer(source);
-        SglangErrorV1 error{};
-        const int result = restore(context, &transfer.view(), &receipt_, &error);
-        if (result != 0 || (receipt_.release == nullptr) || (receipt_.poll == nullptr)) {
-            release();
-            throw std::runtime_error(error.message[0] == '\0' ? "Invalid prefix restore receipt"
-                                                              : error.message);
-        }
-    }
-
-    ~RestoreCompletion() {
-        release();
-    }
-
-    RestoreCompletion(const RestoreCompletion&) = delete;
-    RestoreCompletion& operator=(const RestoreCompletion&) = delete;
-    RestoreCompletion(RestoreCompletion&&) = delete;
-    RestoreCompletion& operator=(RestoreCompletion&&) = delete;
-
-    std::optional<bool> poll() const {
-        SglangErrorV1 error{};
-        SglangModelPrefixResultV1 result{};
-        if (receipt_.poll(receipt_.context, &result, &error) != 0) {
-            throw std::runtime_error(error.message);
-        }
-        if (result.ready == 0) {
-            return std::nullopt;
-        }
-        if (attention_only_ && (result.attention_only != 0)) {
-            *attention_only_ = true;
-        }
-        return result.restored != 0;
-    }
-
-  private:
-    void release() const noexcept {
-        if (receipt_.release != nullptr) {
-            receipt_.release(receipt_.context);
-        }
-    }
-
-    SglangModelPrefixCompletionV1 receipt_{};
-    std::shared_ptr<bool> attention_only_;
-};
-
-std::shared_ptr<const decoder::PrefixCacheRead> cache_read(const SglangCacheReadV1* read) {
-    if (read == nullptr) {
-        return {};
-    }
-    auto result = std::make_shared<decoder::PrefixCacheRead>();
-    result->matched_gqa = read->matched_gqa;
-    result->matched_gdn = read->matched_gdn;
-    result->usable_gqa = read->usable_gqa;
-    result->usable_gdn = read->usable_gdn;
-    result->usable_draft = read->usable_draft;
-    result->matched_draft = read->matched_draft;
-    result->matched_gdn_endpoints.reserve(read->endpoint_count);
-    for (const auto& endpoint : std::span(read->endpoints, read->endpoint_count)) {
-        result->matched_gdn_endpoints.push_back(endpoint.end);
-        if (endpoint.draft != 0) {
-            result->draft_ready_gdn_endpoints.push_back(endpoint.end);
-        }
-    }
-    return result;
-}
-
 void cache_options(DecoderOptions& options, const SglangModelRequestV1& request,
                    const SglangCapabilityV1& cache) {
-    options.prefix_cache_read = cache_read(request.prefix_read);
     options.prefix_cache_keys.reserve(request.cache_key_count);
     for (const auto* key : std::span(request.cache_keys, request.cache_key_count)) {
         options.prefix_cache_keys.push_back(std::make_shared<decoder::PrefixCacheKeys>(key, cache));
-    }
-    if (request.cache_group != nullptr) {
-        options.prefix_cache_backing =
-            std::make_shared<decoder::LmCacheGroup>(request.cache_group, cache);
-    }
-    if (request.restore_prefix != nullptr) {
-        options.pollable_restore_prefix = [restore = request.restore_prefix,
-                                           context = request.callback_context](const auto& source) {
-            const auto completion = std::make_shared<RestoreCompletion>(restore, context, source);
-            return [completion] { return completion->poll(); };
-        };
     }
 }
 

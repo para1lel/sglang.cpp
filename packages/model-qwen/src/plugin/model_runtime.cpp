@@ -94,14 +94,14 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 
 constexpr SglangDependencyV1 dependencies[]{
-    {SGLANG_QWEN_DECODER_CAPABILITY, "^1.0.0"},
+    {SGLANG_QWEN_DECODER_CAPABILITY, "^2.0.0"},
 };
 
 const SglangPluginV1 plugin{
     SGLANG_PLUGIN_ABI_V1,
     sizeof(SglangPluginV1),
     "model-qwen",
-    "1.0.0",
+    SGLANG_MODEL_BATCH_VERSION,
     capabilities,
     std::size(capabilities),
     dependencies,
@@ -112,7 +112,6 @@ const SglangPluginV1 plugin{
     nullptr,
     nullptr,
 };
-
 }
 }
 

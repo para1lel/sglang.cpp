@@ -54,7 +54,6 @@ int ready(void* context) {
 void shutdown(void* context) {
     const auto& endpoint = *static_cast<Endpoint*>(context);
     endpoint.queue.get().shutdown();
-    endpoint.service.get().stop_cache_restores();
 }
 
 void framing_error(void* context, const SglangHttpRequestV1* request, const char* status,

@@ -22,14 +22,6 @@ Saved counts and medians hid differences in device, inputs, and draft policy. An
 
 ## L013 · Shared HTTP cache fixture changes missed public runners
 
-The LMCache migration updated constraints, batch admission, and sampled MTP in `f38f03a`.
-The next fix updated the media runner in `7e349bb`. The batch lifecycle runner still passed
-the former resident entry count `4` to `server_policy`. Its Boolean identity check rejected
-even a healthy daemon before the first request. Later assertions still expected resident
-store events on individual scheduler steps. [First migration](https://github.com/para1lel/sglang.cpp/commit/f38f03af03450904c1fd4a8499687ee69d214cb4) · [Lifecycle call at the reviewed revision](https://github.com/para1lel/sglang.cpp/blob/7e349bb224fbb5715a2c5ff937d513d860fe6d01/tests/batch/checkpoint_lifecycle.py#L246)<!-- prefix: "http.server_" --> · [Review finding](https://github.com/para1lel/sglang.cpp/pull/1#discussion_r4694496532)
+A shared HTTP fixture changed `server_policy` from an entry count to a Boolean. The batch lifecycle runner still passed the former entry count `4`. The Boolean identity check rejected that value before the first request. Later assertions also used the former per-step store events. [Lifecycle call at the reviewed revision](https://github.com/para1lel/sglang.cpp/blob/7e349bb224fbb5715a2c5ff937d513d860fe6d01/tests/batch/checkpoint_lifecycle.py#L246)<!-- prefix: "http.server_" --> · [Review finding](https://github.com/para1lel/sglang.cpp/pull/1#discussion_r4694496532)
 
-When the shared fixture changes, trace its imports and calls across test directories. Exercise
-each affected public entry point in its documented cache mode. For this change, the media
-runner checks both daemon-enabled and explicit cache-off workers. The batch runner requires a
-dedicated daemon and proves that restoring the stored endpoint recovers the exact rows and produces
-the same continuation IDs as a cold request. [Media controls](../packages/api-protocols/tests/media/http-contract.md) · [Lifecycle reproducer](../packages/generation-scheduler/tests/batch/README.md#checkpoint-lifecycle)
+When a shared fixture changes, trace its imports and calls across test directories. Exercise each affected public entry point in its documented cache mode. Compare recovered continuation IDs with cold output when a runner depends on prefix reuse. [Cache verification](../packages/sequence-cache/docs/prefix-cache.md#verification)

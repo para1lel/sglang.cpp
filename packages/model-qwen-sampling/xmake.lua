@@ -44,7 +44,6 @@ for _, check in ipairs(checks) do
             add_files(check.source)
             if check.name == "generated-logprobs-check" then
                 add_includedirs("../sequence-cache/include")
-                add_files("../sequence-cache/tests/prefix/prefix_fixture.cpp")
             end
             if check.cuda_fixture then
                 add_deps("sglang_ops_sm100_test_fixture")

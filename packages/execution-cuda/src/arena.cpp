@@ -920,24 +920,6 @@ std::size_t Arena::cache_available_bytes() {
     return state_->cache.available;
 }
 
-SglangCudaArenaAddressV1 Arena::export_address(const void* pointer, std::size_t bytes) const {
-    const std::scoped_lock lock(state_->mutex);
-    if (bytes == 0 || !state_->cache.contains(pointer)) {
-        throw std::invalid_argument("CUDA IPC address is outside the cache backing");
-    }
-    const auto offset = state_->cache.offset(pointer);
-    auto block = state_->cache.occupied.upper_bound(offset);
-    if (block == state_->cache.occupied.begin()) {
-        throw std::invalid_argument("CUDA IPC address has no cache lease");
-    }
-    --block;
-    const auto inside = offset - block->first;
-    if (inside >= block->second || bytes > block->second - inside) {
-        throw std::invalid_argument("CUDA IPC span exceeds its cache lease");
-    }
-    return {state_->cache.backing.get(), state_->cache.bytes, offset};
-}
-
 int Arena::device() const noexcept {
     return state_->device;
 }

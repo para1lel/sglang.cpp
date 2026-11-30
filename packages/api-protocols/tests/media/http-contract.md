@@ -2,15 +2,13 @@
 
 From the repository root, build the [Release server](../../../../README.md#build-on-the-project-host)
 in the project Pixi environment. Reserve a B200 and export its UUID as `CUDA_VISIBLE_DEVICES`.
-For the default and `--feature-complete` runs, start a dedicated
-[LMCache daemon](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) on that GPU
-with namespace `sglang`. Set `LMCACHE_SOCKET` to its absolute socket path. Both runs
-reset the daemon store. Give each run a new evidence directory under an existing parent.
+Give each run a new evidence directory under an existing parent. The default and
+`--feature-complete` runs clear the server's GPU-resident prefix cache before checking reuse.
 
 ```bash
 checkpoint=/data0/shared/Qwen3.8-27B-FP8
-python packages/api-protocols/tests/media/http_routes.py build/bin/sglang-server "$checkpoint" /tmp/media-http \
-    --lmcache-socket "$LMCACHE_SOCKET"
+python packages/api-protocols/tests/media/http_routes.py build/bin/sglang-server \
+    "$checkpoint" /tmp/media-http
 ```
 
 The test creates small RGB8 frames in memory. It sends a mixed image, video and text request
@@ -24,20 +22,19 @@ and a pending connection, then checks that the surviving request returns identic
 chat and text completions remain usable.
 
 Use `--mixed-service` with a fresh evidence directory to compare image, video, text,
-and pointwise label results between isolated and concurrent requests. It runs cache-off
-and needs no daemon.
+and pointwise label results between isolated and concurrent requests with prefix reuse disabled.
 
-Run `--feature-complete` against the dedicated daemon with a fresh evidence directory.
+Run `--feature-complete` with a fresh evidence directory.
 
 ```bash
-python packages/api-protocols/tests/media/http_routes.py build/bin/sglang-server "$checkpoint" /tmp/media-feature \
-    --lmcache-socket "$LMCACHE_SOCKET" --feature-complete
+python packages/api-protocols/tests/media/http_routes.py build/bin/sglang-server \
+    "$checkpoint" /tmp/media-feature --feature-complete
 ```
 
-In the saved `/server_info` responses, require `prefix_cache_entries` to equal zero in
-both modes. `lmcache_enabled` and `lmcache_available` must both be true for the daemon
-worker and false for the explicit cache-off control. The test verifies K4, the
-32,768-row budget, cold text, and checkpoint hits. Ordered label scores and
+The saved `/server_info` responses report `prefix_cache_entries` as zero in both modes.
+`resident_prefix_cache` is true for the default worker and false for the cache-off control.
+The test verifies the 0.92 GPU memory utilization default, K4, the 32,768-row budget,
+cold text, and checkpoint hits. Ordered label scores and
 aligned prompt and output logprobs are compared with cache-off workers using
 matched prefill grants. The unaligned score replay checks JSON and SSE against
 the same resident GQA schedule with zero usable GDN rows.

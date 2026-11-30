@@ -24,7 +24,6 @@ class BatchService {
     bool uses_mtp() const noexcept;
     BatchTopology topology() const noexcept;
     void notify_abort() const;
-    void stop_cache_restores() const noexcept;
     void quiesce() const;
     void rethrow_failure() const;
     BatchRuntimeState runtime_state() const;

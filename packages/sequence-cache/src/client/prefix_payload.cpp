@@ -1,7 +1,6 @@
 #include "sglang/runtime/cache/prefix_payload.h"
 
 #include "sglang/decoder_media.h"
-#include "sglang/runtime/cache/mxfp8_cache_geometry.h"
 #include "sglang/runtime/cache/prefix_cache_layout.h"
 #include "sglang/tokenizer/digest.h"
 
@@ -59,35 +58,6 @@ std::string prefix_cache_domain(const PrefixCacheLayout& layout) {
     domain += std::to_string(layout.draft_lane ? layout.kv_heads : 0);
     domain += '/';
     return domain;
-}
-
-std::size_t prefix_payload_bytes(PrefixPayloadKind kind, int begin, int end) {
-    return prefix_payload_bytes(kind, begin, end, tp1_prefix_cache_layout);
-}
-
-std::size_t prefix_payload_bytes(PrefixPayloadKind kind, int begin, int end,
-                                 const PrefixCacheLayout& layout) {
-    if (begin < 0 || end <= begin || end > model_rows)
-        return 0;
-    const bool kv_chunk =
-        begin % prefix_gqa_chunk_tokens == 0 && end - begin <= prefix_gqa_chunk_tokens;
-    const auto row =
-        2 * static_cast<std::size_t>(layout.kv_heads) * (mxfp8_head_dim + mxfp8_groups);
-    switch (kind) {
-    case PrefixPayloadKind::gqa:
-        return kv_chunk ? static_cast<std::size_t>(end - begin) * row * target_layers : 0;
-    case PrefixPayloadKind::gdn: {
-        if (begin != 0)
-            return 0;
-        std::size_t total = 0;
-        for (const auto bytes : prefix_gdn_state_bytes(layout))
-            total += bytes;
-        return total;
-    }
-    case PrefixPayloadKind::draft:
-        return kv_chunk && layout.draft_lane ? static_cast<std::size_t>(end - begin) * row : 0;
-    }
-    return 0;
 }
 
 PrefixCacheKeys::PrefixCacheKeys(const std::vector<int>& prompt, std::string_view salt,

@@ -1,6 +1,6 @@
 # AgentX 256K native HBM-only TP1 results
 
-Both 30-minute AgentX replays used the native server with Qwen3.8-27B-FP8 on B200 GPU 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`). The runs used TP1, eight concurrent requests, a 262,144-token context window, and a 32,768-token batch limit. Both enabled CUDA Graphs and MTP4 with checkpoint sampling. The HBM-only prefix cache had 16,384 GQA pages and 93 GDN slots. LMCache was disabled. Each arm dispatched for 1,800 seconds after warm-up. The score spans the first profiling request start through the last finalized response, including the drain. [AgentX protocol](../../../docs/performance.md) · [Workload and other runs](agentx-256k.md)
+Both 30-minute AgentX replays used the native server with Qwen3.8-27B-FP8 on B200 GPU 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`). The runs used TP1, eight concurrent requests, a 262,144-token context window, and a 32,768-token batch limit. Both enabled CUDA Graphs and MTP4 with checkpoint sampling. The HBM-only prefix cache had 16,384 GQA pages and 93 GDN slots. Each arm dispatched for 1,800 seconds after warm-up. The score spans the first profiling request start through the last finalized response, including the drain. [AgentX protocol](../../../docs/performance.md) · [Workload and other runs](agentx-256k.md)
 
 ## Scores
 

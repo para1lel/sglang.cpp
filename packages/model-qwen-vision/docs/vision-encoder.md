@@ -8,7 +8,7 @@ Pass features to the [multimodal decoder](../../model-qwen-decoder/docs/multimod
 
 ## Runtime path
 
-The decoder uses `sglang.model.qwen-vision` `1.0.0` for media encoding. Include `model-qwen-vision` with the decoder, CUDA execution, and SM100 operators in an explicit CUDA manifest. The vision provider owns each encoder and its weights. The caller supplies the device spans and stream and destroys the encoder before the provider stops. [Vision function table](../include/sglang/qwen_vision_api.h#L35-L44)<!-- prefix: "struct Sglan" --> · [Provider dependencies](../src/plugin.cpp#L135-L138)<!-- prefix: "constexpr Sg" -->
+The decoder uses `sglang.model.qwen-vision` version `1.0.0` for media encoding. Include `model-qwen-vision` version `2.0.0` with the decoder, CUDA execution, and SM100 operators in an explicit CUDA manifest. The vision provider owns each encoder and its weights. The caller supplies the device spans and stream and destroys the encoder before the provider stops. [Vision function table](../include/sglang/qwen_vision_api.h#L35-L44)<!-- prefix: "struct Sglan" --> · [Provider dependencies](../src/plugin.cpp#L139-L143)<!-- prefix: "constexpr Sg" -->
 
 ## Load the encoder
 

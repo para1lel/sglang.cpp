@@ -1,6 +1,6 @@
 #include "sglang/testing/model_execution_fixture.h"
 #include "sglang/ops/sm100_test_provider.h"
-#include "sglang/sequence_cache/testing/prefix_fixture.h"
+#include "sglang/runtime/cache/prefix_payload.h"
 #include "sglang/decoder_internal.h"
 #include "sglang/runtime/backend/device_arena.h"
 #include "sglang/text_ops.h"
@@ -688,8 +688,7 @@ void serial_prefill(RoutePaths paths) {
     constexpr int prefix = seed_rows - 1024;
     const Decoder decoder(checkpoint, 0, false);
     check(decoder.uses_b200_operators(), "Serial prefill route check requires a B200");
-    DecoderBatch batch(decoder, {.max_lanes = 1});
-    const auto cache = prefix_fixture::client();
+    DecoderBatch batch(decoder, {.max_lanes = 1, .resident_prefix_cache = true});
     constexpr auto salt = "serial-prefill";
     const auto tokens = read_prompt(fixture);
     check(tokens.size() >= seed_rows, "Expected at least 9216 prompt IDs");
@@ -699,12 +698,12 @@ void serial_prefill(RoutePaths paths) {
     options.ignore_eos = true;
     options.publish_prefix_checkpoints = false;
     const auto selected = select({0});
-    DecoderOptions export_options;
-    export_options.max_new_tokens = 1;
-    export_options.ignore_eos = true;
+    DecoderOptions seed;
+    seed.max_new_tokens = 1;
+    seed.ignore_eos = true;
     const std::vector<int> cached(tokens.begin(), tokens.begin() + seed_rows);
-    const auto stores = prefix_fixture::attach(export_options, cache, cached, salt);
-    check(batch.admit(0, cached, export_options) == 0, "Unexpected initial prefix hit");
+    seed.prefix_cache_keys = {std::make_shared<decoder::PrefixCacheKeys>(cached, salt)};
+    check(batch.admit(0, cached, seed) == 0, "Unexpected initial prefix hit");
     for (int remaining = seed_rows; remaining > 0;) {
         DecoderBatchStepStats stats;
         const auto step = batch.advance_chunked(selected, &stats)[0];
@@ -712,20 +711,16 @@ void serial_prefill(RoutePaths paths) {
         check(rows > 0 && rows <= remaining, "Seed prefill did not advance to its endpoint");
         remaining -= rows;
         const bool finished = step.finish_reason == DecoderFinishReason::length;
-        check(finished == (remaining == 0) && !step.prefix_pending,
-              "Unexpected completion or deferred store during seed prefill");
+        check(finished == (remaining == 0), "Unexpected completion during seed prefill");
     }
-    stores->wait();
-    prefix_fixture::read_checkpoint(cache, cached, salt, seed_rows);
+    check(batch.prefix_cache_stats().prefill_checkpoints_published > 1,
+          "Seed prefill did not publish an interior checkpoint");
     batch.release_retired_allocations();
     const auto tail = [&](int rows, bool without_arena, SerialRoutes* launches) {
         const std::vector<int> prompt(tokens.begin(), tokens.begin() + prefix + rows);
         auto restore = options;
-        restore.prefix_cache_read = prefix_fixture::read_checkpoint(cache, prompt, salt, prefix);
-        prefix_fixture::attach(restore, cache, prompt, salt);
-        check(batch.admit(0, prompt, restore) == 0, "Restore should complete asynchronously");
-        const auto restored = prefix_fixture::wait(batch, 0).restored;
-        check(restored == prefix, "Missing restored interior prefix");
+        restore.prefix_cache_keys = {std::make_shared<decoder::PrefixCacheKeys>(prompt, salt)};
+        check(batch.admit(0, prompt, restore) == prefix, "Missing resident interior prefix");
         const auto arena = decoder::DeviceArena::current(0);
         decoder::Allocations held(0);
         if (without_arena) {

@@ -79,7 +79,7 @@ bool check(const Scenario& scenario) {
     try {
         const sglang::Decoder decoder("unused");
         auto service = make_service(
-            decoder, {false, 4, 0, sglang::decoder_default_max_num_batched_tokens}, true, 4);
+            decoder, {false, 4, sglang::decoder_default_max_num_batched_tokens}, true, 4);
         result = service.generate(3, {7}, options, callbacks);
     } catch (...) {
         std::cerr.rdbuf(original);
@@ -119,8 +119,8 @@ bool check(const Scenario& scenario) {
 
 void check_media_callbacks() {
     const sglang::Decoder decoder("unused");
-    auto service = make_service(
-        decoder, {false, 4, 0, sglang::decoder_default_max_num_batched_tokens}, true, 4);
+    auto service =
+        make_service(decoder, {false, 4, sglang::decoder_default_max_num_batched_tokens}, true, 4);
     sglang::DecoderOptions options;
     options.max_new_tokens = 1;
     const std::vector<sglang::DecoderMedia> media(1);
@@ -156,7 +156,7 @@ void check_media_callbacks() {
                 results->front().cached_prompt_tokens == 0 &&
                 results->front().output_token_ids == std::vector{100},
             "Uncached media admission or indexed output was lost");
-    std::cout << "Media admission and indexed output passed with LMCache disabled\n";
+    std::cout << "Uncached media admission and indexed output passed\n";
 }
 
 }
@@ -166,8 +166,8 @@ void script_mtp(Script& script) {
     script.check = require;
     script.draft_rounds = true;
     script.start = [](const sglang::DecoderBatchOptions& options) {
-        require(!options.cuda_graphs && options.max_lanes == 4 &&
-                    options.prefix_cache_entries == 0 && options.max_num_batched_tokens == 32768,
+        require(!options.cuda_graphs && options.max_lanes == 4 && !options.resident_prefix_cache &&
+                    options.max_num_batched_tokens == 32768,
                 "Unexpected service scheduler configuration");
     };
     script.admit = [](int slot, const auto& prompt, const auto& options, auto media, const Lanes&) {

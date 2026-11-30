@@ -210,7 +210,6 @@ void finish_prefill_group(const DecoderModel& model, const Chunk& chunk, const P
         capture_prefill_scores(model, grant, &buffers, offset, stream);
         stage_prefill_row(*grant.request, buffers, offset + grant.rows - 1, stream);
         capture_prefill_checkpoints(grant, &buffers, offset, stream);
-        publish_prefill_checkpoints(grant);
         offset += grant.rows;
     }
 }
@@ -340,7 +339,6 @@ void finish_prefill_group_tp(const DecoderModel& model, const DecoderModel& peer
                               peer_chunk.stream);
             capture_prefill_checkpoints(peer_grant, &peer_chunk.work, offset, peer_chunk.stream);
         });
-        publish_prefill_checkpoints(grant);
         offset += grant.rows;
     }
 }
@@ -464,7 +462,6 @@ void capture_scalar_checkpoint(const PrefillGrant& grant, int token_position,
     current.rows = 1;
     current.checkpoints = {checkpoints.data, 1};
     capture_prefill_checkpoints(current, nullptr, 0, stream);
-    publish_prefill_checkpoints(current);
     ++checkpoints.data;
     --checkpoints.size;
 }
@@ -545,10 +542,8 @@ void Decoder::Model::prefill_chunk(Request& request, const int* tokens, int rows
     const int capacity = logical_capacity != 0 ? logical_capacity : workspace.capacity();
     PrefillGrant grant{&request, tokens, position, rows, rows, prompt_remaining, draft, media};
     grant.scores = scores;
-    if (checkpoint_grant != nullptr) {
+    if (checkpoint_grant != nullptr)
         grant.checkpoints = checkpoint_grant->checkpoints;
-        grant.checkpoint = checkpoint_grant->checkpoint;
-    }
     validate_prefill_tile(grant, workspace, capacity);
     if (rows == 1 || workspace.data() == nullptr) {
         prefill_scalar(*this, grant, stream);
@@ -572,7 +567,6 @@ void enqueue_native_prefill_grants(const DecoderModel& model, const PrefillGrant
             }
             capture_prefill_scores(model, grant, nullptr, 0, stream);
             capture_prefill_checkpoints(grant, nullptr, 0, stream);
-            publish_prefill_checkpoints(grant);
         } else {
             for (int offset = index == 0 ? first_offset : 0; offset < grant.rows;) {
                 const int rows = std::min({grant.tile_rows, capacity, grant.rows - offset});
@@ -606,7 +600,6 @@ void enqueue_native_prefill_grants_tp(const DecoderModel& model, const DecoderMo
                     capture_prefill_checkpoints(peer_grant, nullptr, 0, peer_stream);
                 });
             }
-            publish_prefill_checkpoints(grant);
         } else {
             for (int offset = index == 0 ? first_offset : 0; offset < grant.rows;) {
                 const int rows = std::min({grant.tile_rows, capacity, grant.rows - offset});

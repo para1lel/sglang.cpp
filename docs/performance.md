@@ -24,7 +24,7 @@ cp benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock} "$CLIENT_DIR/"
 
 In the copy, replace `--benchmark-duration 1800` with the same shorter duration for every arm. Below 900 seconds, add `--unsafe-override` to the copied AgentX command. With that override, dispatches below the pinned client's duration floor carry `submission_valid=false`. Keep the other replay options fixed. [Wrapper duration](../benchmarks/agentx/run-agentx.sh#L42)<!-- prefix: "--benchmark-" --> · [Harness pin](../benchmarks/agentx/pixi.toml#L10)<!-- prefix: "agentx-harne" -->
 
-Start each arm with empty resident prefix pools. After cache-populating probes, send `POST /reset_prefix_cache` with `{}` after readiness and while idle. Require HTTP 200 with `{"success":true}`. Verify GPU prefix reuse is enabled and LMCache is disabled. [Idle reset](../packages/api-protocols/src/prefix_controls.cpp#L284)<!-- prefix: "void Connect" --> · [Server information](../packages/api-protocols/docs/native-model-info.md#server-information)
+Start each arm with empty resident prefix pools. After cache-populating probes, send `POST /reset_prefix_cache` with `{}` after readiness and while idle. Require HTTP 200 with `{"success":true}`. Verify GPU prefix reuse is enabled. [Idle reset](../packages/api-protocols/src/prefix_controls.cpp#L284)<!-- prefix: "void Connect" --> · [Server information](../packages/api-protocols/docs/native-model-info.md#server-information)
 
 Keep the pinned trace, tokenizer, seed, warmup and drain settings. Sample cache counters at phase boundaries. Compare counter deltas across arms. Use the same client CPU set and a new `RUN_DIR` for each arm. [Execution and prerequisites](../packages/model-qwen/docs/agentx-256k.md#execution)
 

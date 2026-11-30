@@ -6,7 +6,7 @@
 #include "sglang/decoder_mtp.h"
 #include "sglang/decoder_prefill.h"
 #include "sglang/runtime/cache/prefix_cache_layout.h"
-#include "sglang/runtime/model/decoder_batch_checkpoint.h"
+#include "sglang/runtime/cache/prefix_residency.h"
 #include "sglang/runtime/model/decoder_batch_lane.h"
 
 #include <atomic>
@@ -31,10 +31,6 @@ struct DecoderBatch::TpDriver {
     void grow_peer_kv(decoder::Lane& lane, int positions, int written) const;
     bool sync_peer_stream() const noexcept;
     void drain_peer(const decoder::Lane& lane) const;
-    void reset_peer_cold(decoder::Lane& lane) const;
-
-    void finish_peer_restore(decoder::Lane& lane) const;
-
     static decoder::ForwardLane mirror_lane(decoder::ForwardLane lane,
                                             decoder::Request* peer_request);
     void forward_decode(decoder::ForwardLane* work, decoder::ForwardLane* peer_work, int count,

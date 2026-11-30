@@ -747,7 +747,6 @@ void check_shutdown(Server& server, bool reader_failure) {
     require(read_closed(queued).empty(), "Shutdown delivered a queued response");
     require(read_closed(queued_cpu).empty(), "Shutdown delivered a queued CPU response");
     require(read_closed(partial).empty(), "Shutdown did not close the incomplete request");
-    fixture().gates.wait_released(fixture().restore_stop);
     require(!server.returned(), "Serving returned while completion gates were held");
     fixture().gates.release(server.gate(last_first));
     fixture().gates.release(server.gate(last_second));

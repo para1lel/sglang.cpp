@@ -18,7 +18,7 @@ A plugin package supplies headers, implementation, tests, documentation and a sh
 | `ops-sm100` | Implements SM100 projections, GDN, and other model operators. | [Launch descriptors and GPU lifetimes](../packages/ops-sm100/docs/fp8-prefill-projections.md#responsibilities-and-sources-of-truth) |
 | `ops-sm100-attention` | Implements SM100 grouped-query attention for prefill and decode. | [Attention capability and prefill operators](../packages/ops-sm100-attention/docs/flash-prefill.md) |
 | `parallel-runtime` | Owns TP2 collective transport and rank-local collective resources. | [Collective ABI](../packages/parallel-runtime/docs/capability.md) · [TP2 serving](../packages/parallel-runtime/docs/serving/tp2.md) |
-| `sequence-cache` | Owns prefix storage and LMCache transfers. | [Prefix cache](../packages/sequence-cache/docs/prefix-cache.md) |
+| `sequence-cache` | Owns GPU-resident prefix storage and request memory accounting. | [Prefix cache](../packages/sequence-cache/docs/prefix-cache.md) |
 | `service-control` | Coordinates service admission and drain around graph changes. | [Service-control contract](../packages/service-control/docs/README.md) |
 | `telemetry` | Records request outcomes and timing per installed generation. | [Telemetry contract](../packages/telemetry/docs/README.md) |
 

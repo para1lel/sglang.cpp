@@ -101,7 +101,7 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 
 constexpr SglangDependencyV1 requirements[]{
-    {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^1.0.0"},
+    {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^2.0.0"},
 };
 
 constexpr SglangPluginV1 plugin{

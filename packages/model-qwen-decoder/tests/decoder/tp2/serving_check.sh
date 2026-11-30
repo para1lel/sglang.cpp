@@ -3,7 +3,7 @@ set -euo pipefail
 
 if (( $# < 5 || $# > 6 )); then
     printf '%s\n' 'Usage: serving_check.sh BUILD CHECKPOINT UUID0 UUID1 OUTPUT' \
-        '  [all|build|static|tp1|tp2-mixed|tp2-fused|cache|store|restart]' >&2
+        '  [all|build|static|tp1|tp2-mixed|tp2-fused|cache]' >&2
     exit 2
 fi
 build=$(realpath -- "$1")
@@ -12,8 +12,7 @@ first=$3 second=$4
 output=$(realpath -m -- "$5")
 phase=${6:-all}
 [[ $phase == all || $phase == build || $phase == static || $phase == tp1 ||
-   $phase == tp2-mixed || $phase == tp2-fused || $phase == cache ||
-   $phase == store || $phase == restart ]]
+   $phase == tp2-mixed || $phase == tp2-fused || $phase == cache ]]
 devices=("$first")
 if [[ $phase != tp1 ]]; then
     [[ $first != "$second" ]]
@@ -23,7 +22,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../../.." && pwd -P)
 source=$(realpath -- "${SGLANG_TEST_SOURCE:-$root}")
 model="$source/packages/model-qwen-decoder"
 tests="$root/packages/model-qwen-decoder/tests/decoder/tp2"
-cache_tests="$root/packages/sequence-cache/tests/prefix"
+cache_tests="$root/packages/sequence-cache/tests"
+media_tests="$root/packages/api-protocols/tests/media"
 golden="$root/packages/api-protocols/tests/fixtures/short_fp8.json"
 shared=${SGLANG_HOST_ROOT:-/data1/shared/dongwu.chen}
 mkdir -p -- "$output"
@@ -60,10 +60,10 @@ fi
 if [[ $phase == build ]]; then
     exit 0
 fi
-if [[ $phase == all || $phase == cache || $phase == store || $phase == restart ]]; then
+if [[ $phase == all || $phase == cache ]]; then
     sha256sum "$build/bin/sglang-server" "$checkpoint"/{config.json,model.safetensors.index.json} \
-        "$cache_tests"/{serving_cache,pool_routes,lmcache_relay}.py \
-        >"$output/cache-inputs.sha256"
+        "$cache_tests/hbm_routes.py" "$cache_tests/prefix/live_controls.py" \
+        "$media_tests/http_routes.py" >"$output/cache-inputs.sha256"
 fi
 
 mapfile -t ordered < <(printf '%s\n' "${devices[@]}" | LC_ALL=C sort)
@@ -157,12 +157,9 @@ PY
 sha256sum --quiet -c "$output/native-inputs.sha256"
 sha256sum --quiet -c "$output/native-binary.sha256"
 fi
-if [[ $phase == all || $phase == cache || $phase == store || $phase == restart ]]; then
-options=()
-if [[ $phase == store ]]; then options+=(--store-only); fi
-if [[ $phase == restart ]]; then options+=(--restart-only); fi
-timeout -k 35s 200s python -B "$cache_tests/serving_cache.py" "$build/bin/sglang-server" \
-    "$checkpoint" "$output/cache" "${options[@]}" >"$output/cache.log" 2>&1 || failed=1
+if [[ $phase == all || $phase == cache ]]; then
+timeout -k 35s 200s python -B "$cache_tests/hbm_routes.py" "$build/bin/sglang-server" \
+    "$checkpoint" "$output/cache" --case tp2 --case disabled >"$output/cache.log" 2>&1 || failed=1
 sha256sum --quiet -c "$output/cache-inputs.sha256"
 fi
 exit "$failed"

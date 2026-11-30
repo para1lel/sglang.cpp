@@ -20,7 +20,7 @@ curl --fail-with-body http://127.0.0.1:17384/generate \
 
 For SSE, set `stream: true` and use `-N` with curl. Use `input_ids: [220]` instead of `text` for a token-ID prompt. Indexed requests accept `text: ["A", "B"]` or `input_ids: [[220], [32, 220]]`; broadcast `sampling_params` or supply one per prompt, with optional per-prompt `cache_salt` and `rid`. [Copyable batch JSON and SSE examples](https://github.com/para1lel/sglang.cpp/blob/6debe50edccdeda34ff307235ed38e74b6b8f2ee/docs/native-generate.md#runtime-path)
 
-The worker validates and encodes every item before decoder admission. Multi-item batches submit in input order from lane zero, waiting at `--max-active`. The [shared scheduler](http-server.md#http-admission-and-shutdown) handles request IDs and lane selection. A lone decoding item can use [score-backed attention](../../ops-sm100-attention/docs/singleton-gqa-decode.md). [Lane selection](../../generation-scheduler/src/batch_service.cpp#L509)<!-- prefix: "void BatchSe" -->
+The worker validates and encodes every item before decoder admission. Multi-item batches submit in input order from lane zero, waiting at `--max-active`. The [shared scheduler](http-server.md#http-admission-and-shutdown) handles request IDs and lane selection. A lone decoding item can use [score-backed attention](../../ops-sm100-attention/docs/singleton-gqa-decode.md). [Lane selection](../../generation-scheduler/src/batch_service.cpp#L457)<!-- prefix: "void BatchSe" -->
 
 ### Parallel sampling
 
@@ -28,7 +28,7 @@ The worker validates and encodes every item before decoder admission. Multi-item
 
 ### JSON and SSE
 
-JSON 200 returns an object for scalar `n: 1` and an ordered array for every indexed request. [SSE admission](http-server.md#completion-streams) opens a chunked HTTP 200. Indexed events can interleave and carry zero-based result positions; scalar `n: 1` omits `index`. [Indexed result](../src/native_generate.cpp#L213)<!-- prefix: "std::string " --> · [Batch admission and polling](../../generation-scheduler/src/batch_service.cpp#L632)<!-- prefix: "bool BatchSe" -->
+JSON 200 returns an object for scalar `n: 1` and an ordered array for every indexed request. [SSE admission](http-server.md#completion-streams) opens a chunked HTTP 200. Indexed events can interleave and carry zero-based result positions; scalar `n: 1` omits `index`. [Indexed result](../src/native_generate.cpp#L213)<!-- prefix: "std::string " --> · [Batch admission and polling](../../generation-scheduler/src/batch_service.cpp#L579)<!-- prefix: "bool BatchSe" -->
 
 | Field | Meaning |
 | --- | --- |
@@ -41,7 +41,7 @@ JSON 200 returns an object for scalar `n: 1` and an ordered array for every inde
 | `meta_info.finish_reason` | `null` on intermediate events. The final value records `length`, `stop` with a string or integer `matched`, or an [abort result](../../generation-scheduler/docs/native-abort.md#runtime-path). |
 | `meta_info.cached_tokens` | Number of prompt IDs covered by the [coherently restored prefix](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume). Present on every batch result event and in every final object. Single-prompt intermediate events omit it. |
 
-Replace each item's text and IDs on every event. Text can stay fixed as IDs grow, and cumulative frames can use quadratic bytes. Each item has one terminal object. Budget finish is `{"type":"length","length":N}`, including zero. A token-ID stop returns `{"type":"stop","matched":ID}`, counts that ID, and hides its text by default. Use the shared [end marker, keepalive and TTFT rules](http-server.md#completion-streams). The writer runs outside the scheduler mutex. [Batch result delivery](../../generation-scheduler/src/batch_service.cpp#L588)<!-- prefix: "bool BatchSe" -->
+Replace each item's text and IDs on every event. Text can stay fixed as IDs grow, and cumulative frames can use quadratic bytes. Each item has one terminal object. Budget finish is `{"type":"length","length":N}`, including zero. A token-ID stop returns `{"type":"stop","matched":ID}`, counts that ID, and hides its text by default. Use the shared [end marker, keepalive and TTFT rules](http-server.md#completion-streams). The writer runs outside the scheduler mutex. [Batch result delivery](../../generation-scheduler/src/batch_service.cpp#L535)<!-- prefix: "bool BatchSe" -->
 
 ### Text stops
 
@@ -106,7 +106,7 @@ Null selects sampling defaults except for `max_new_tokens`. Explicit stop IDs ar
 
 Compatibility fields accept `return_routed_experts: false` or null and `lora_path: null`. Unknown fields, including `model`, `messages` and top-level sampling fields, return HTTP 400.
 
-Use the [shared status and SSE rules](http-server.md#completion-streams). A pre-header failure substitutes JSON with `error.message` for the entire result. A tokenizer load failure returns 500. A post-header failure attempts one stream-wide error with no index, `error.message: "Native decoder failed"`, `error.type: "server_error"`, `error.code: 500`, and `error.retryable: false`. Already sent events remain visible. Generation failure, disconnect, or write failure drops unsubmitted items and cancels owned jobs through retirement. Acknowledged cache checkpoints can survive. The [reset exclusion](../../sequence-cache/docs/prefix-cache.md#native-http-controls) covers the complete HTTP claim. [Batch cancellation](../../generation-scheduler/src/batch_service.cpp#L486)<!-- prefix: "void BatchSe" --> · [HTTP error mapping](../src/prefix_controls.cpp#L64)<!-- prefix: "template <ty" --> · [SSE error writer](../src/native_generate.cpp#L362)<!-- prefix: "completion_f" -->
+Use the [shared status and SSE rules](http-server.md#completion-streams). A pre-header failure substitutes JSON with `error.message` for the entire result. A tokenizer load failure returns 500. A post-header failure attempts one stream-wide error with no index, `error.message: "Native decoder failed"`, `error.type: "server_error"`, `error.code: 500`, and `error.retryable: false`. Already sent events remain visible. Generation failure, disconnect, or write failure drops unsubmitted items and cancels owned jobs through retirement. Acknowledged cache checkpoints can survive. The [reset exclusion](../../sequence-cache/docs/prefix-cache.md#native-http-controls) covers the complete HTTP claim. [Batch cancellation](../../generation-scheduler/src/batch_service.cpp#L438)<!-- prefix: "void BatchSe" --> · [HTTP error mapping](../src/prefix_controls.cpp#L64)<!-- prefix: "template <ty" --> · [SSE error writer](../src/native_generate.cpp#L362)<!-- prefix: "completion_f" -->
 
 The route matches the decoded `/generate` path and ignores its query. `/generate/` follows the [shared redirect rules](http-server.md#request-targets-and-redirects). After HTTP parsing, methods other than `POST` and `PUT` return HTTP 405 with `Allow: POST, PUT` and `{"detail":"Method Not Allowed"}`. For `HEAD`, the server sends only the headers. [Native route matcher](../src/http.cpp#L325)<!-- prefix: "GenerateRout" --> · [Method response](../src/http.cpp#L394)<!-- prefix: "void write_m" -->
 
@@ -116,14 +116,13 @@ Cancel queued or active work with a disconnect or [`POST /abort_request`](../../
 
 On a reserved B200, verify POST and PUT with JSON/SSE at one and two lanes. Check indexed and singleton shape, stable IDs, cumulative fields, matching text, finishes and usage, one terminal per item, and one successful `[DONE]`. Include zero budget, first-ID stop, malformed JSON, both prompt fields, wrong option array length and invalid later items before headers. Check PUT 411/415 and HEAD 405 with `Allow: POST, PUT`. Apply the [stream end and failure checks](http-server.md#verification).
 
-Compare scores at K0 and positive MTP for top zero/three, both text settings, prompt offsets, mixed lanes, empty output and stop IDs. Reject invalid offsets, requested-ID scoring, and active sampling. Run the full-vocabulary oracle in managed Pixi on the reserved B200. Start the [LMCache daemon](../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) on that GPU and set `LMCACHE_SOCKET` to its socket for the checkpoint check.
+Compare scores at K0 and positive MTP for top zero/three, both text settings, prompt offsets, mixed lanes, empty output and stop IDs. Reject invalid offsets, requested-ID scoring, and active sampling. Run the full-vocabulary oracle and GPU-resident checkpoint check in managed Pixi on the reserved B200.
 
 ```bash
 checkpoint=/data0/shared/Qwen3.8-27B-FP8
 xmake f -P . -o build -p linux -a x86_64 -m release --generated-logprobs-check=y
 xmake build -P . generated-logprobs-check
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}" \
-    LMCACHE_SOCKET="${LMCACHE_SOCKET:?set the daemon socket}" \
     ./build/bin/generated-logprobs-check "$checkpoint"
 ```
 

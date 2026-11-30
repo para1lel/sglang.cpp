@@ -190,16 +190,10 @@ int prefix_cache_stats(const SglangModelBatchSessionV1* session, SglangModelCach
             stats.gqa_page_capacity,
             stats.gdn_slot_capacity,
             stats.draft_pages,
-            stats.pending_backups,
             stats.gqa_resident_hits,
             stats.gqa_resident_tokens,
             stats.gdn_resident_hits,
             stats.gdn_resident_tokens,
-            stats.backups_started,
-            stats.backups_completed,
-            stats.backups_failed,
-            stats.backed_evictions,
-            stats.unbacked_evictions,
         };
         return SGLANG_MODEL_OK;
     } catch (...) {

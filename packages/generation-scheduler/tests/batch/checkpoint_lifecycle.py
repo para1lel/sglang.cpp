@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import socket
 import struct
@@ -19,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "model-qwen/tests")
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "api-protocols/tests"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sequence-cache/tests/prefix"))
 from checkpoint_prompts import load_prompt
-from live_controls import GDN_ENTRIES, STORES, Controls
+from live_controls import GDN_ENTRIES, Controls
 from media import http_routes as http
 
 if TYPE_CHECKING:
@@ -37,9 +36,9 @@ K4_PACKET = (4, 5)
 MIN_ACCEPTED_ROWS = 3
 MIN_STOP_LENGTH = 2
 BRANCH_TOKEN = 31
-DRAFT_ROWS = "sglang_cpp:lmcache_draft_restored_rows_total"
-GQA_ROWS = "sglang_cpp:lmcache_gqa_restored_tokens_total"
-GQA_READ_ONLY = "sglang_cpp:lmcache_gqa_read_only_tokens_total"
+GQA_ROWS = "sglang_cpp:prefix_gqa_resident_tokens_total"
+DRAFT_ROWS = "sglang_cpp:prefix_cache_draft_cached_rows_total"
+DECLINED = "sglang_cpp:prefix_prefill_checkpoints_declined_total"
 PREFILL = re.compile(rb"(?m)^batch prefill_rows=([\d,]+) workspace_bytes=")
 PACKET = re.compile(rb"(?m)^batch mtp slot=\d+ drafted=(\d+) accepted=(\d+) verified=(\d+)")
 
@@ -48,16 +47,14 @@ def settled(cache: Controls, label: str, expected: float | None = None) -> dict[
     metrics = cache.idle(label)
     if expected is not None:
         assert metrics[GDN_ENTRIES] == expected, (label, expected, metrics)
-    assert metrics[STORES] == 0, (label, metrics)
-    assert metrics["sglang_cpp:prefix_backups_started_total"] == 0, (label, metrics)
-    assert metrics["sglang_cpp:lmcache_io_errors_total"] == 0, (label, metrics)
-    assert metrics["sglang_cpp:lmcache_prefill_checkpoints_declined_total"] == 0, (label, metrics)
+    assert metrics[DECLINED] == 0, (label, metrics)
     return metrics
 
 
 def reset(cache: Controls, label: str) -> None:
     settled(cache, f"{label}-before-reset")
     cache.reset(f"{label}-reset")
+    settled(cache, f"{label}-after-reset", 0)
 
 
 def generate(
@@ -138,11 +135,9 @@ def check_session_branches(
         after = settled(cache, f"after-cache-{branch}", before[GDN_ENTRIES] + 1)
         trace = snapshot_steps(args, log, label, start)
         rows = sum(sum(map(int, group.split(b","))) for group in PREFILL.findall(trace))
-        committed = len(prompt) + len(output) - 1
-        matched = committed + (branch == "b")
         assert rows == len(assembled) - len(prompt), trace
-        assert after[GQA_ROWS] - before[GQA_ROWS] == matched, (before, after)
-        assert after[GQA_READ_ONLY] - before[GQA_READ_ONLY] == matched - len(prompt)
+        committed = len(prompt) + len(output) - 1
+        assert after[GQA_ROWS] - before[GQA_ROWS] == committed + (branch == "b"), (before, after)
         assert after[DRAFT_ROWS] - before[DRAFT_ROWS] == committed - 1, (before, after)
         cold = generate(
             args,
@@ -236,6 +231,18 @@ def abort_turn(
     http.native_result(reply, probe["input_ids"], 1, http.gdn_checkpoint_rows(len(prompt)))
 
 
+def stop_matches(prefixes: list[str]) -> dict[int, str]:
+    matches = {}
+    for count in (3, 4):
+        text, previous = prefixes[count - 1], prefixes[count - 2]
+        stop = text[-12:]
+        assert len(stop) >= MIN_STOP_LENGTH, prefixes
+        assert stop not in previous, prefixes
+        assert text.startswith(previous), prefixes
+        matches[count] = stop
+    return matches
+
+
 def mid_packet_stop(
     args: argparse.Namespace, cache: Controls, log: Path, prompt: list[int]
 ) -> None:
@@ -255,14 +262,7 @@ def mid_packet_stop(
         "/detokenize",
         {"tokens": [ids[:n] for n in range(1, 5)], "skip_special_tokens": False},
     )["text"]
-    matches = {}
-    for count in (3, 4):
-        text, previous = prefixes[count - 1], prefixes[count - 2]
-        stop = text[-12:]
-        assert len(stop) >= MIN_STOP_LENGTH, prefixes
-        assert stop not in previous, prefixes
-        assert text.startswith(previous), prefixes
-        matches[count] = stop
+    matches = stop_matches(prefixes)
 
     for count, other in ((4, 3), (3, 4)):
         session = f"stop-{count}"
@@ -288,13 +288,17 @@ def mid_packet_stop(
         child = turn(suffix, session, f"{session}-child", 8, f"{session}-parent", stream=True) | {
             "cache_salt": session
         }
+        offset = log.stat().st_size
         reply = generate(args, port, f"{session}-continuation", child)
         assembled = prompt + ids[:count] + suffix
         resumed, _, _ = http.native_result(reply, assembled, 8, len(prompt))
         after_child = settled(cache, f"{session}-after-child", before + 2)
+        trace = snapshot_steps(args, log, f"{session}-continuation", offset)
+        rows = sum(sum(map(int, group.split(b","))) for group in PREFILL.findall(trace))
+        assert rows == len(assembled) - len(prompt), trace
         committed = len(prompt) + count - 1
-        assert after_child[GQA_ROWS] - before_child[GQA_ROWS] == committed
-        assert after_child[DRAFT_ROWS] - before_child[DRAFT_ROWS] == committed - 1
+        assert after_child[GQA_ROWS] - before_child[GQA_ROWS] == committed, after_child
+        assert after_child[DRAFT_ROWS] - before_child[DRAFT_ROWS] == committed - 1, after_child
         cold = generate(
             args,
             port,
@@ -314,25 +318,12 @@ def main() -> None:
     parser.add_argument("server", type=Path)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("evidence", type=Path)
-    parser.add_argument(
-        "--lmcache-socket",
-        type=Path,
-        required=True,
-        help="socket of a dedicated LMCache daemon whose namespace may be reset",
-    )
     args = parser.parse_args()
-    endpoint = args.lmcache_socket.resolve()
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
-    defaults = [Path("/", "tmp", f"sglang-lmcache-{os.geteuid()}.sock")]
-    if runtime.is_absolute():
-        defaults.append(runtime / "sglang-lmcache.sock")
-    if not endpoint.is_socket() or any(p.exists() and endpoint.samefile(p) for p in defaults):
-        parser.error("--lmcache-socket must name a live, dedicated, non-default socket")
     args.evidence.mkdir()
     prompt = load_prompt("checkpoint")
     prefill_fixture = Path(__file__).resolve().parents[1] / "fixtures/prefill_prompt.json"
     prefill = json.loads(prefill_fixture.read_bytes())
-    with http.serve(args, "checkpoint-lifecycle", "--lmcache-socket", str(endpoint)) as (port, log):
+    with http.serve(args, "checkpoint-lifecycle") as (port, log):
         http.server_policy(args, port, "default", enabled=True)
         cache = Controls(port, args.evidence)
         check_session_branches(args, cache, log, prompt)

@@ -98,7 +98,6 @@ int deliver_step(const DecoderBatchStep& step, int slot, SglangModelStepSinkV1 s
         .prompt_logprob_count = prompt.views.size(),
         .label_logprobs = label_values,
         .label_logprob_count = (labels != nullptr) ? labels->size() : 0,
-        .prefix_pending = static_cast<int32_t>(step.prefix_pending),
     };
     return sink(output, slot, &result);
 }

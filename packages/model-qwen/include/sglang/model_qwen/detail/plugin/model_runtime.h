@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/model_qwen/detail/plugin/model_state.h"
+#include "sglang/decoder.h"
 
 #include "sglang/qwen_decoder_api.h"
 
@@ -11,7 +12,7 @@ struct RuntimeSettings {
     int device = 0;
     int ranks = 1;
     int mtp_steps = 4;
-    double utilization = 0.88;
+    double utilization = decoder_default_gpu_memory_utilization;
     bool help = false;
 };
 

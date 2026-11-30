@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -25,10 +24,7 @@ class MediaDecoderCheck;
 namespace decoder {
 struct CudaBackendPolicy;
 class TensorParallel;
-struct PrefixCacheRead;
-struct PrefixDeviceTransfer;
 class PrefixCacheKeys;
-class LmCacheGroup;
 struct TpRuntimeInfo;
 struct TpArCounters;
 
@@ -57,6 +53,7 @@ inline constexpr int decoder_max_mtp_steps = 4;
 inline constexpr int decoder_max_generated_top_logprobs = SGLANG_QWEN_MAX_TOP_LOGPROBS;
 inline constexpr std::size_t decoder_prefix_max_salt_bytes = 256;
 inline constexpr int decoder_default_max_num_batched_tokens = 32768;
+inline constexpr double decoder_default_gpu_memory_utilization = 0.92;
 
 class TokenConstraint;
 
@@ -88,24 +85,14 @@ struct DecoderOptions {
     std::shared_ptr<const std::vector<int>> label_token_ids = nullptr;
     std::function<int(const int*, int, bool)> text_stop;
     std::function<bool()> claim_completion;
-    std::shared_ptr<const decoder::PrefixCacheRead> prefix_cache_read = nullptr;
-    std::function<std::function<std::optional<bool>()>(const decoder::PrefixDeviceTransfer&)>
-        pollable_restore_prefix;
-    std::function<std::shared_future<bool>(const decoder::PrefixDeviceTransfer&)> restore_prefix;
-    std::function<bool(std::shared_ptr<void>&)> reserve_prefix_store;
-    std::function<void(decoder::PrefixDeviceTransfer&&, const int*, int, std::shared_ptr<void>,
-                       std::shared_ptr<std::atomic_uint64_t>)>
-        store_prefix;
     bool publish_prefix_checkpoints = true;
     int prompt_retention_end = 0;
     std::vector<std::shared_ptr<decoder::PrefixCacheKeys>> prefix_cache_keys;
-    std::shared_ptr<const decoder::LmCacheGroup> prefix_cache_backing;
 
     bool samples() const;
     bool has_output_penalties() const;
     bool adjusts_logits(int generated) const;
     bool requires_target_only() const;
-    bool has_prefix_restore() const;
     bool stops_at(int token) const;
 };
 
@@ -178,7 +165,7 @@ struct DecoderResult {
 };
 
 struct DecoderMemoryOptions {
-    double gpu_memory_utilization = 0.88;
+    double gpu_memory_utilization = decoder_default_gpu_memory_utilization;
     SglangCapabilityV1 parallel{};
 };
 

@@ -64,22 +64,11 @@ void DecoderBatch::State::submit(const Selection& selected, const PrefillRows& d
     StepLanes lanes;
     auto checkpoints = prepare_prefill_checkpoints(stats.prefill_rows);
     const int max_rows = *std::max_element(stats.prefill_rows.begin(), stats.prefill_rows.end());
-    if (max_rows == 0 && (checkpoints.blocked_resident || checkpoints.blocked_pool != nullptr) &&
-        std::none_of(decode.begin(), decode.end(), [](int rows) { return rows != 0; })) {
-        if (checkpoints.blocked_resident) {
-            prefix_pool->wait_for_checkpoint();
-        } else {
-            checkpoints.blocked_pool->wait_available(checkpoints.blocked_capacity,
-                                                     checkpoints.blocked_count);
-        }
-    }
     collect_step_lanes(selected, decode, stats, results, lanes);
     contains_mtp = lanes.contains_mtp;
     try {
         dispatch_step_lanes(lanes, max_rows, results, stats, wide_groups, checkpoints);
         publish_resident_prefill(stats.prefill_rows, checkpoints);
-        if (max_rows != 0)
-            publish_prefill_tails(stats.prefill_rows);
     } catch (...) {
         if (prefix_pool) {
             if (tp_driver && !tp_driver->sync_peer_stream()) {
@@ -168,7 +157,7 @@ void DecoderBatch::State::prepare_step_prefill(Lane& lane, cudaStream_t stream) 
 void DecoderBatch::State::append_step_decode(Lane& lane, int slot, StepLanes& lanes) const {
     auto* const stream = execution.stream();
     const int position = lane.progress.position;
-    if (lane.checkpoints()) {
+    if (lane.resident_prefix) {
         if (tp_driver && lane.draft && position > lane.draft->valid_prefix())
             tp_driver->seed_draft(lane, position - 1, lane.progress.last_token, stream);
         lane.record_decode_input(stream);
@@ -251,7 +240,6 @@ void DecoderBatch::State::prefill(const PrefillRows& rows, DecoderBatchStepStats
     std::array<PrefillGrant, decoder_batch_max_lanes> grants;
     std::array<PrefillGrant, decoder_batch_max_lanes> peer_grants;
     std::array<PromptLogprobCapture, decoder_batch_max_lanes> captures{};
-    std::array<std::function<void(int)>, decoder_batch_max_lanes> publish;
     int count = 0;
     for (int slot = 0; slot < decoder_batch_max_lanes; ++slot) {
         if (rows[slot] == 0)
@@ -282,12 +270,6 @@ void DecoderBatch::State::prefill(const PrefillRows& rows, DecoderBatchStepStats
         };
         if (const int endpoints = checkpoints.counts[slot]) {
             grants[count].checkpoints = {checkpoints.local[slot].data(), endpoints};
-            if (!lane.resident_prefix) {
-                publish[count] = [this, &lane, &checkpoints, slot](int end) {
-                    publish_prefill_checkpoint_at(lane, checkpoints, slot, end);
-                };
-                grants[count].checkpoint = &publish[count];
-            }
         }
         if (tp_driver) {
             peer_grants[count] = {
@@ -562,9 +544,7 @@ Selection DecoderBatch::State::prepare_step_selection(const Selection& requested
     auto selected = requested;
     for (int slot = 0; slot < options.max_lanes; ++slot) {
         auto& lane = storage->slots[slot];
-        if (lane && (lane->prefix || lane->prefix_store || lane->waiting_for_restore_slot))
-            selected[slot] = false;
-        if (selected[slot] && lane && lane->remaining_prompt() != 0 && lane->checkpoints() &&
+        if (selected[slot] && lane && lane->remaining_prompt() != 0 && lane->resident_prefix &&
             lane->prefill_endpoint_count < 0)
             plan_prefill_checkpoints(*lane);
     }
@@ -575,7 +555,6 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
                                    bool chunked, DecoderBatchStepStats* stats) {
     require_ready();
     bool contains_mtp = false;
-    bool publishing_prefix = false;
     try {
         DeviceScope device(model.device);
         auto& slots = storage->slots;
@@ -607,7 +586,7 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
             auto& lane = slots[slot];
             auto& result = results[slot];
             if (selected[slot])
-                finish_lane(lane, result, publishing_prefix);
+                finish_lane(lane, result);
         }
         device.restore();
         if (stats != nullptr) {
@@ -624,10 +603,10 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
         disable();
         throw;
     } catch (const CudaError& error) {
-        fail_step(!CudaError::terminal(error.status) && (contains_mtp || publishing_prefix));
+        fail_step(!CudaError::terminal(error.status) && contains_mtp);
         throw;
     } catch (...) {
-        fail_step(contains_mtp && !publishing_prefix);
+        fail_step(contains_mtp);
         throw;
     }
 }
@@ -667,22 +646,13 @@ void DecoderBatch::State::commit_step_lane(std::optional<Lane>& active, DecoderB
     }
 }
 
-void DecoderBatch::State::finish_lane(std::optional<Lane>& lane, DecoderBatchStep& result,
-                                      bool& publishing) {
-    if (!lane)
+void DecoderBatch::State::finish_lane(std::optional<Lane>& lane, DecoderBatchStep& result) const {
+    if (!lane || !result.finish_reason)
         return;
-    auto& active = *lane;
-    if (active.resident_prefix) {
-        if (result.finish_reason && result.finish_reason != DecoderFinishReason::cancelled &&
-            active.options.claim_completion && !active.options.claim_completion()) {
-            result.finish_reason = DecoderFinishReason::cancelled;
-        }
-    } else if (active.checkpoints()) {
-        publish_decode_pages(active, result, publishing);
+    if (lane->resident_prefix && result.finish_reason != DecoderFinishReason::cancelled &&
+        lane->options.claim_completion && !lane->options.claim_completion()) {
+        result.finish_reason = DecoderFinishReason::cancelled;
     }
-    if (result.finish_reason && !result.prefix_pending) {
-        retire(lane,
-               active.resident_prefix && result.finish_reason != DecoderFinishReason::cancelled);
-    }
+    retire(lane, lane->resident_prefix && result.finish_reason != DecoderFinishReason::cancelled);
 }
 }

@@ -2,7 +2,6 @@
 
 #include "sglang/decoder_internal.h"
 #include "sglang/decoder_mtp.h"
-#include "sglang/decoder_prefix_cache.h"
 #include "sglang/mxfp8_gqa.h"
 #include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/parallel/client.h"
@@ -49,7 +48,7 @@ void DecoderBatch::TpDriver::initialize_peer(decoder::Lane& lane, int request_ca
                                       lane.request->shared_prefix_pages,
                                       &reuse,
                                   });
-    lane.peer_request->prefix_checkpoint_outputs = lane.checkpoints();
+    lane.peer_request->prefix_checkpoint_outputs = lane.resident_prefix;
     lane.peer_request->reset(tp->peer_stream);
     if (lane.draft) {
         lane.peer_draft = std::make_unique<decoder::MtpDraftRequest>(
@@ -86,30 +85,8 @@ void DecoderBatch::TpDriver::drain_peer(const decoder::Lane& lane) const {
     const decoder::DeviceScope peer(tp->peer_device);
     decoder::check(cudaStreamSynchronize(tp->peer_stream), "Drain peer decoder lane");
     lane.peer_request->memory.recycle_after_completion();
-    if (lane.peer_draft && (lane.resident_bytes[1] != 0 || lane.checkpoints()))
+    if (lane.peer_draft && (lane.resident_bytes[1] != 0 || lane.resident_prefix))
         lane.peer_draft->recycle_after_completion();
-}
-
-void DecoderBatch::TpDriver::reset_peer_cold(decoder::Lane& lane) const {
-    if (!lane.peer_request)
-        return;
-    const decoder::DeviceScope peer(tp->peer_device);
-    lane.peer_request->reset(tp->peer_stream);
-    if (lane.peer_draft)
-        lane.peer_draft->commit_restored_prefix(0);
-    decoder::check(cudaStreamSynchronize(tp->peer_stream),
-                   "Reset peer decoder after failed prefix restore");
-}
-
-void DecoderBatch::TpDriver::finish_peer_restore(decoder::Lane& lane) const {
-    if (!lane.peer_prefix)
-        return;
-    const decoder::DeviceScope peer(tp->peer_device);
-    if (lane.peer_prefix->command.attention_only_restore &&
-        *lane.peer_prefix->command.attention_only_restore)
-        lane.peer_request->reset(tp->peer_stream);
-    decoder::commit_restored_prefix(*lane.peer_request, lane.peer_prefix->command,
-                                    lane.peer_draft.get(), tp->peer_stream);
 }
 
 decoder::ForwardLane DecoderBatch::TpDriver::mirror_lane(decoder::ForwardLane lane,

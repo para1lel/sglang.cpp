@@ -3,8 +3,6 @@
 #include "sglang/parallel/counters.h"
 #include "sglang/generation_scheduler/testing/batch/fixtures/service_script.h"
 
-#include <cstdlib>
-
 namespace sglang {
 
 struct Decoder::Model {};
@@ -41,18 +39,6 @@ DecoderPrefixCacheStats DecoderBatch::prefix_cache_stats() const {
     server::test::require(state_ != nullptr, "Missing scripted decoder batch");
     return {};
 }
-bool DecoderBatch::prefix_backup_pending() const {
-    return prefix_cache_stats().pending_backups != 0;
-}
-DecoderBatchPrefixUpdate DecoderBatch::poll_prefix([[maybe_unused]] int slot) {
-    server::test::require(state_ != nullptr, "Missing scripted decoder batch");
-    std::abort();
-}
-#ifdef SGLANG_TEST_PREFIX_RESTORE_WAITING
-bool DecoderBatch::prefix_restore_waiting([[maybe_unused]] int slot) const {
-    return false;
-}
-#endif
 void DecoderBatch::release_retired_allocations() {
 }
 

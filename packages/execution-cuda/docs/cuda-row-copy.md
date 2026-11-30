@@ -1,6 +1,6 @@
 # CUDA row-copy capability
 
-The [execution CUDA API](../include/sglang/execution/cuda_api.h#L103-L114)<!-- prefix: "struct Sglan" --> exposes `SglangCudaRowsV1` through `SglangCudaExecutionV1::rows`. Each operation queues work on the supplied borrowed native CUDA stream. Valid device pointers must be accessible to the stream's device. Input and output row ranges must be 16-byte aligned and may not overlap if one range is writable. The row count is 1 through `SGLANG_CUDA_ROW_CAPACITY`.
+The [execution CUDA API](../include/sglang/execution/cuda_api.h#L93-L104)<!-- prefix: "struct Sglan" --> exposes `SglangCudaRowsV1` through `SglangCudaExecutionV1::rows`. Each operation queues work on the supplied borrowed native CUDA stream. Valid device pointers must be accessible to the stream's device. Input and output row ranges must be 16-byte aligned and may not overlap if one range is writable. The row count is 1 through `SGLANG_CUDA_ROW_CAPACITY`.
 
 | Operation | Input | Output |
 | --- | --- | --- |

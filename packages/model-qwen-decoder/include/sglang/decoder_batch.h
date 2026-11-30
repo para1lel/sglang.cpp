@@ -22,11 +22,6 @@ inline constexpr int decoder_batch_max_mtp_steps = decoder_max_mtp_steps;
 inline constexpr int decoder_batch_prefix_max_tokens =
     decoder::QwenTextModel::max_position_embeddings;
 
-struct DecoderBatchPrefixUpdate {
-    bool pending = false;
-    std::optional<int> restored;
-};
-
 struct DecoderBatchStep {
     std::optional<int> token;
     std::optional<DecoderFinishReason> finish_reason;
@@ -46,7 +41,6 @@ struct DecoderBatchStep {
         extra_generated_logprobs{};
     std::shared_ptr<const DecoderPromptLogprobs> prompt_logprobs = nullptr;
     std::shared_ptr<const std::vector<double>> label_logprobs = nullptr;
-    bool prefix_pending = false;
 };
 
 struct DecoderBatchStepStats {
@@ -67,7 +61,6 @@ struct DecoderBatchStepStats {
 struct DecoderBatchOptions {
     bool cuda_graphs = false;
     int max_lanes = decoder_default_max_running_requests;
-    int prefix_cache_entries = 0;
     int max_num_batched_tokens = decoder_default_max_num_batched_tokens;
     std::optional<std::size_t> resident_memory_limit = std::nullopt;
     bool tp_verification_graphs = false;
@@ -104,16 +97,10 @@ struct DecoderPrefixCacheStats {
     int gqa_page_capacity = 0;
     int gdn_slot_capacity = 0;
     int draft_pages = 0;
-    int pending_backups = 0;
     std::uint64_t gqa_resident_hits = 0;
     std::uint64_t gqa_resident_tokens = 0;
     std::uint64_t gdn_resident_hits = 0;
     std::uint64_t gdn_resident_tokens = 0;
-    std::uint64_t backups_started = 0;
-    std::uint64_t backups_completed = 0;
-    std::uint64_t backups_failed = 0;
-    std::uint64_t backed_evictions = 0;
-    std::uint64_t unbacked_evictions = 0;
 };
 
 class DecoderBatch {
@@ -133,8 +120,6 @@ class DecoderBatch {
     int admit_multimodal(int slot, std::vector<int>&& prompt, const DecoderOptions& options,
                          const std::vector<DecoderMedia>& media);
     void cancel(int slot);
-    DecoderBatchPrefixUpdate poll_prefix(int slot);
-    bool prefix_restore_waiting(int slot) const;
 
     std::array<DecoderBatchStep, decoder_batch_max_lanes>
     advance(const std::array<bool, decoder_batch_max_lanes>& selected);
@@ -150,7 +135,6 @@ class DecoderBatch {
     std::size_t request_device_allocation_bytes() const;
     void release_retired_allocations();
     DecoderPrefixCacheStats prefix_cache_stats() const;
-    bool prefix_backup_pending() const;
     void reset_prefix_cache();
     bool available() const;
 

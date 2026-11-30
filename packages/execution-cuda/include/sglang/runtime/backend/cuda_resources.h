@@ -67,13 +67,9 @@ class DeviceScope {
     bool changed_;
 };
 
-struct ExportedDeviceBlock;
-struct DetachedDeviceBytes;
-
 struct DeviceBlock {
     void* pointer;
     std::size_t bytes;
-    std::shared_ptr<ExportedDeviceBlock> export_owner;
     bool cache_storage = false;
 };
 
@@ -107,7 +103,6 @@ class Allocations {
     void launch_graph(cudaStream_t stream) const;
     void discard_graph();
     void free_block(void* pointer, std::size_t bytes);
-    std::shared_ptr<const void> retain_block(const void* pointer) const;
     static constexpr int batch_graph_slots = 16;
     bool replay_batch_graph(int width, const std::function<void()>& prepare,
                             const std::function<void()>& capture, const std::function<bool()>& bind,
@@ -154,8 +149,7 @@ void reclaim_deferred_after_quiesce(std::span<const int> devices);
 
 class RequestBlockCache {
   public:
-    explicit RequestBlockCache(int device, bool resident = false,
-                               bool detached_reclamation = false);
+    explicit RequestBlockCache(int device, bool resident = false);
     ~RequestBlockCache();
     RequestBlockCache(const RequestBlockCache&) = delete;
     RequestBlockCache& operator=(const RequestBlockCache&) = delete;
@@ -166,7 +160,6 @@ class RequestBlockCache {
     std::size_t unavailable_bytes() const;
     std::size_t pending_bytes() const;
     std::size_t failed_release_bytes() const;
-    void enable_detached_reclamation();
     void check_releases() const;
     void clear();
 
@@ -178,17 +171,10 @@ class RequestBlockCache {
     void quarantine(Allocations::State& state);
 
     void release_blocks(Allocations::State& state, bool keep);
-    std::size_t resident_bytes_limit() const;
-    std::size_t resident_blocks_limit() const;
-    static constexpr std::size_t max_bytes = std::size_t{768} * 1024 * 1024;
-    static constexpr std::size_t max_blocks = 384;
     std::unique_ptr<Allocations::State> state_;
-    std::shared_ptr<RetiredBlockReclaimer> reclaimer_;
-    std::shared_ptr<DetachedDeviceBytes> detached_bytes_;
+    std::unique_ptr<RetiredBlockReclaimer> reclaimer_;
     std::size_t quarantined_bytes_ = 0;
-    const bool resident_;
     bool reusable_;
-    bool reclamation_enabled_ = false;
 };
 
 class RetiredBlockReclaimer {

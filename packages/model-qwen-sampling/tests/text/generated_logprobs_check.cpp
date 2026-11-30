@@ -1,6 +1,6 @@
 #include "sglang/decoder_batch.h"
 #include "sglang/testing/model_execution_fixture.h"
-#include "sglang/sequence_cache/testing/prefix_fixture.h"
+#include "sglang/runtime/cache/prefix_payload.h"
 #include "sglang/text/decoder_logprobs.h"
 
 #include <algorithm>
@@ -205,23 +205,9 @@ void consume(Lane& lane, const DecoderBatchStep& step) {
     }
 }
 
-std::shared_ptr<prefix_fixture::Stores> configure_cache(DecoderOptions& options,
-                                                        const LmCacheClient& cache,
-                                                        const std::vector<int>& prompt,
-                                                        const std::string& key, int cached) {
-    auto receipt = prefix_fixture::attach(options, cache, prompt, key);
-    if (cached == 0) {
-        return receipt;
-    }
-    options.prefix_cache_read = prefix_fixture::read_checkpoint(cache, prompt, key, cached);
-    options.store_prefix = nullptr;
-    return nullptr;
-}
-
-void drain(DecoderBatch& batch, std::vector<Lane>& lanes, const LmCacheClient& cache,
-           const std::string& salt, int cached, bool graphs) {
+void drain(DecoderBatch& batch, std::vector<Lane>& lanes, const std::string& salt, int cached,
+           bool graphs) {
     std::array<bool, decoder_batch_max_lanes> selected{};
-    std::vector<std::shared_ptr<prefix_fixture::Stores>> stores;
     for (const auto& lane : lanes) {
         DecoderOptions options;
         options.generated_top_logprobs = lane.top;
@@ -232,13 +218,10 @@ void drain(DecoderBatch& batch, std::vector<Lane>& lanes, const LmCacheClient& c
         const auto prompt = make_prompt(lane.phrase);
         if (lane.budget != 0 && !salt.empty()) {
             const auto key = salt + '.' + std::to_string(lane.phrase);
-            if (auto receipt = configure_cache(options, cache, prompt, key, cached)) {
-                stores.push_back(std::move(receipt));
-            }
+            options.prefix_cache_keys = {std::make_shared<PrefixCacheKeys>(prompt, key)};
         }
-        require(batch.admit(lane.slot, prompt, options) == 0, "Unexpected synchronous restore");
-        const int restored = prefix_fixture::wait(batch, lane.slot).restored.value_or(0);
-        require(restored == ((lane.budget != 0) ? cached : 0), "Unexpected prefix restore");
+        require(batch.admit(lane.slot, prompt, options) == (lane.budget != 0 ? cached : 0),
+                "Unexpected resident prefix hit");
         selected[lane.slot] = true;
     }
     std::uint32_t graph_slots = 0;
@@ -260,10 +243,6 @@ void drain(DecoderBatch& batch, std::vector<Lane>& lanes, const LmCacheClient& c
             }
         }
     }
-    for (const auto& receipt : stores) {
-        require(!receipt->receipts.empty(), "Cold lane did not publish a prefix checkpoint");
-        receipt->wait();
-    }
     const auto graph_lane = std::uint32_t{1} << static_cast<unsigned int>(lanes.front().slot);
     require(graphs ? (graph_slots & graph_lane) != 0 : graph_slots == 0,
             "Expected scored graph replay or eager route was not observed");
@@ -273,29 +252,33 @@ void drain(DecoderBatch& batch, std::vector<Lane>& lanes, const LmCacheClient& c
 
 void check_checkpoint(const char* checkpoint) {
     Decoder const decoder(checkpoint);
-    const auto cache = prefix_fixture::client();
     for (const bool graphs : {false, true}) {
-        DecoderBatch batch(decoder, {.cuda_graphs = graphs, .max_lanes = 4});
-        const auto reference_salt =
-            prefix_fixture::run_salt(graphs ? "graph-scores" : "eager-scores");
+        DecoderBatch batch(decoder, {
+                                        .cuda_graphs = graphs,
+                                        .max_lanes = 4,
+                                        .resident_prefix_cache = true,
+                                    });
+        const std::string reference_salt = "generated-logprobs";
         std::vector<Lane> reference{
             {0, 0, -1, 8, -1, {}, {}},
             {1, 1, -1, 8, -1, {}, {}},
             {3, 2, -1, 8, -1, {}, {}},
         };
-        drain(batch, reference, cache, reference_salt, 0, graphs);
+        drain(batch, reference, reference_salt, 0, graphs);
+        require(batch.prefix_cache_stats().prefill_checkpoints_published >= reference.size(),
+                "Cold lanes did not publish their prefix checkpoints");
         std::vector<Lane> replay{
             {0, 0, top_limit, 8, -1, {}, {}},
             {1, 1, -1, 8, -1, {}, {}},
             {3, 2, 0, 8, -1, {}, {}},
         };
-        drain(batch, replay, cache, reference_salt, 128, graphs);
+        drain(batch, replay, reference_salt, 128, graphs);
         std::vector<Lane> fresh{
             {0, 0, top_limit, 8, -1, {}, {}},
             {1, 1, -1, 8, -1, {}, {}},
             {3, 2, 0, 8, -1, {}, {}},
         };
-        drain(batch, fresh, cache, {}, 0, graphs);
+        drain(batch, fresh, {}, 0, graphs);
         for (std::size_t index = 0; index < replay.size(); ++index) {
             require(reference[index].output == replay[index].output &&
                         reference[index].output == fresh[index].output &&
@@ -307,7 +290,7 @@ void check_checkpoint(const char* checkpoint) {
             {2, 2, 1, 8, replay.back().output.front(), {}, {}},
             {0, 0, 20, 0, -1, {}, {}},
         };
-        drain(batch, boundary, cache, reference_salt, 128, false);
+        drain(batch, boundary, reference_salt, 128, false);
         require(boundary[0].output.size() == 1 && boundary[0].finish == DecoderFinishReason::stop &&
                     boundary[1].output.empty() && boundary[1].finish == DecoderFinishReason::length,
                 "Stop or empty budget returned unexpected output");

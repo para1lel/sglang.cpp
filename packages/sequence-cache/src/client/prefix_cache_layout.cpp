@@ -15,14 +15,6 @@ PrefixCacheLayout tp2_prefix_cache_layout(int rank) {
     };
 }
 
-std::size_t prefix_kv_payload_bytes_per_page(const PrefixCacheLayout& layout) {
-    return static_cast<std::size_t>(mxfp8_page_size) * layout.kv_heads * mxfp8_head_dim;
-}
-
-std::size_t prefix_kv_scale_bytes_per_page(const PrefixCacheLayout& layout) {
-    return static_cast<std::size_t>(mxfp8_page_size) * layout.kv_heads * mxfp8_groups;
-}
-
 std::array<std::size_t, 4> prefix_gdn_state_bytes(const PrefixCacheLayout& layout) {
     constexpr auto layers = qwen_text_model.layer_count -
                             (qwen_text_model.layer_count / qwen_text_model.full_attention_interval);

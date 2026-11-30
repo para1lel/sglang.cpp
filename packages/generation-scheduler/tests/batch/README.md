@@ -168,12 +168,10 @@ slots ready on different iterations. The full batch runner also selects all
 rows, compares each lane's IDs with target-only decoding, and checks that
 cancellation releases all request bytes.
 
-The row-accounting cases use explicit cache-off controls. For the separate eager K4
-case, pass `--case eager-cache --lmcache-socket "$LMCACHE_SOCKET"` to `run_admission.py`
-with an isolated, ready [daemon on the same GPU](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon).
-Separate salts distinguish the cold and primed requests. The runner checks resident
-checkpoint publication, an 8,192-token hit, deterministic output, draft activity, and
-zero graph replays.
+The row-accounting cases explicitly disable prefix caching. For the separate eager K4 case,
+pass `--case eager-cache` to `run_admission.py`. Separate salts distinguish the cold and primed
+requests. The runner checks resident checkpoint publication, an 8,192-token hit, deterministic
+output, draft activity, and zero graph replays.
 
 Run `run_admission.py --case pressure` separately for 32 requests with
 32,769 prompt IDs in total. The trace records actual work per iteration, which
@@ -191,7 +189,7 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER
     --checkpoint "$checkpoint" --evidence "$out/kv-admission-fault"
 ```
 
-The runner replays the recorded XMake object and flag order to produce byte-identical baselines for `model-qwen-decoder` and `execution-cuda`. The fault build wraps arena leases and returns in the decoder and stream synchronization in both packages. A test-only shared library holds the fault state used by both wrappers. The host loads the instrumented libraries through a test manifest and uses its default limits with cache disabled. [Fault manifest and link verification](run_admission.py#L644-L705)<!-- prefix: "def build_fa" -->
+The runner replays the recorded XMake object and flag order to produce byte-identical baselines for `model-qwen-decoder` and `execution-cuda`. The fault build wraps arena leases and returns in the decoder and stream synchronization in both packages. A test-only shared library holds the fault state used by both wrappers. The host loads the instrumented libraries through a test manifest and uses its default limits with cache disabled. [Fault manifest and link verification](run_admission.py#L628-L689)<!-- prefix: "def build_fa" -->
 
 A four-token prompt and a 1,149-token output budget require nine KV pages.
 The probe allows the 36-byte page table lease for the shared GQA pages, then
@@ -208,21 +206,16 @@ error for the active peer.
 
 ## Checkpoint lifecycle
 
-Start a dedicated [LMCache 0.5.8 daemon](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) on the reserved B200.
-Use a private absolute path for `LMCACHE_SOCKET` and wait for the daemon to be ready.
-The runner rejects the standard daemon sockets. It drains requests and pending stores,
-then clears the daemon store before the session replay and between independent cases. This removes other
-workers' records too. Keep the daemon exclusive to this run and use a fresh evidence directory.
+Use the Release server, the pinned checkpoint, a reserved B200, and a fresh evidence directory.
 
 ```bash
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER=PCI_BUS_ID \
     python3 -IB packages/generation-scheduler/tests/batch/checkpoint_lifecycle.py "$out/bin/sglang-server" \
-    "$checkpoint" "$out/checkpoint-lifecycle" --lmcache-socket "${LMCACHE_SOCKET:?}"
+    "$checkpoint" "$out/checkpoint-lifecycle"
 ```
 
-The runner checks LMCache availability, K4, and the default 32,768-row budget.
-The runner checks exact resident GDN counts after active requests and pending backups
-drain. It requires zero CPU stores, backup starts, I/O errors, and declined anchors.
+The runner checks resident caching, K4, the default 32,768-row budget, and exact resident GDN
+checkpoint counts after requests retire.
 Batch traces show K4 verification, the one-row decode at a crossed boundary, and
 terminal retirement.
 

@@ -24,7 +24,6 @@ struct Barrier {
 };
 
 struct ServiceOptions {
-    int prefix_entries = 0;
     int mtp_steps = 4;
     bool trace = false;
     bool resident_prefix = false;

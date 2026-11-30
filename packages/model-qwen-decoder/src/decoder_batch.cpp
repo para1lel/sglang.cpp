@@ -7,8 +7,6 @@
 #include "sglang/runtime/execution/tp_verify_graph.h"
 #include "sglang/text/decoder_logprobs.h"
 #include <algorithm>
-#include <chrono>
-#include <thread>
 #include <utility>
 namespace sglang {
 
@@ -20,8 +18,6 @@ DecoderBatch::DecoderBatch(const Decoder& decoder, DecoderBatchOptions options)
 void DecoderBatch::State::retire(std::optional<Lane>& lane, bool publish_generated_pages) const {
     if (!lane)
         return;
-    lane->prefix.reset();
-    lane->peer_prefix.reset();
     if (prefix_pool && lane->request) {
         synchronize_cuda(execution.stream(), "Fence resident decoder lane retirement");
     }
@@ -31,12 +27,10 @@ void DecoderBatch::State::retire(std::optional<Lane>& lane, bool publish_generat
         publish_resident_decode_pages(*lane);
     if (lane->request)
         lane->request->memory.recycle_after_completion();
-    if (lane->draft && (lane->resident_bytes[0] != 0 || lane->checkpoints())) {
+    if (lane->draft && (lane->resident_bytes[0] != 0 || lane->resident_prefix)) {
         lane->draft->recycle_after_completion();
     }
     lane.reset();
-    if (prefix_pool)
-        prefix_pool->notify_released();
 }
 
 DecoderBatch::~DecoderBatch() {
@@ -87,7 +81,7 @@ void DecoderBatch::State::initialize(Lane& lane, int slot, ResidentPrefixRead& r
         }
     }
     if (opts.mtp_steps != 0) {
-        auto* cache = request_cache(opts);
+        auto* cache = request_cache();
         const auto* draft_slab = prefix_pool ? prefix_pool->draft().get() : nullptr;
         lane.draft = std::make_unique<MtpDraftRequest>(
             model.mtp_weights, lane.capacity(), cache,
@@ -104,18 +98,18 @@ void DecoderBatch::State::initialize(Lane& lane, int slot, ResidentPrefixRead& r
     if (lane.media) {
         lane.media_prefill = upload_media_positions(*lane.request, *lane.media, stream);
     }
-    lane.request->prefix_checkpoint_outputs = lane.checkpoints();
+    lane.request->prefix_checkpoint_outputs = lane.resident_prefix;
     lane.request->reset(stream);
     if (tp_driver) {
         tp_driver->initialize_peer(lane, request_capacity, resident_limit, slab, reuse,
                                    prefix_pool ? prefix_pool->draft().get() : nullptr,
                                    peer_request_cache(lane));
     }
-    lane.prefill_lookup = std::exchange(lane.options.prefix_cache_read, {});
     if (lane.resident_bytes[0] != 0)
         initialize_request_workspace(lane, slot);
     check(cudaStreamSynchronize(stream), "Initialize decoder batch slot");
-    initialize_prefix(lane, reuse);
+    if (lane.resident_prefix)
+        apply_resident_read(lane, reuse);
 }
 
 void DecoderBatch::State::initialize_request_workspace(Lane& lane, int slot) {
@@ -139,29 +133,6 @@ void DecoderBatch::State::initialize_request_workspace(Lane& lane, int slot) {
     }
 }
 
-void DecoderBatch::State::initialize_prefix(Lane& lane, ResidentPrefixRead& reuse) {
-    const auto& opts = lane.options;
-    auto read = lane.prefill_lookup;
-    if (lane.resident_prefix) {
-        lane.restore_fallback = std::move(reuse);
-        initialize_resident_prefix(lane);
-        return;
-    }
-    if (read && read->usable_gqa > 0 && opts.has_prefix_restore()) {
-        PrefixSnapshots snapshots;
-        if (prefix_pool && read->usable_gdn > 0) {
-            snapshots = prefix_pool->reserve_checkpoint();
-            if (!snapshots.front()) {
-                auto attention = std::make_shared<PrefixCacheRead>(*read);
-                attention->usable_gdn = 0;
-                attention->usable_draft = 0;
-                read = std::move(attention);
-            }
-        }
-        register_prefix_restore(lane, *read, snapshots);
-    }
-}
-
 void DecoderBatch::State::finish_restore(Lane& lane, int restored) {
     lane.progress.advance(restored);
     lane.restored_prompt = lane.remaining_prompt() == 0;
@@ -173,39 +144,6 @@ void DecoderBatch::State::finish_restore(Lane& lane, int restored) {
     prefix_stats.gqa_read_only_tokens += gqa - restored;
     prefix_stats.draft_cached_rows += draft;
     prefix_stats.draft_misses += static_cast<std::uint64_t>(lane.draft && restored == 0);
-}
-
-static void align_prefix_cache_read(DecoderOptions& options) {
-    const auto& read = options.prefix_cache_read;
-    const auto unaligned = [](int end) {
-        return end <= 0 || end % prefix_gdn_checkpoint_tokens != 0;
-    };
-    if (!read || ((read->matched_gdn == 0 || !unaligned(read->matched_gdn)) &&
-                  (read->usable_gdn == 0 || !unaligned(read->usable_gdn)) &&
-                  std::ranges::none_of(read->matched_gdn_endpoints, unaligned) &&
-                  std::ranges::none_of(read->draft_ready_gdn_endpoints, unaligned))) {
-        return;
-    }
-    auto aligned = std::make_shared<PrefixCacheRead>(*read);
-    std::erase_if(aligned->matched_gdn_endpoints, unaligned);
-    std::erase_if(aligned->draft_ready_gdn_endpoints, unaligned);
-    if (unaligned(aligned->usable_gdn)) {
-        aligned->usable_gdn = 0;
-        const int maximum = std::min(read->usable_gqa, read->usable_gdn);
-        const auto& candidates = options.mtp_steps != 0 ? aligned->draft_ready_gdn_endpoints
-                                                        : aligned->matched_gdn_endpoints;
-        for (const int end : candidates) {
-            if (end <= maximum)
-                aligned->usable_gdn = std::max(aligned->usable_gdn, end);
-        }
-        aligned->usable_draft = options.mtp_steps != 0 ? std::max(0, aligned->usable_gdn - 1) : 0;
-    }
-    if (unaligned(aligned->matched_gdn)) {
-        aligned->matched_gdn = aligned->usable_gdn;
-        for (const int end : aligned->matched_gdn_endpoints)
-            aligned->matched_gdn = std::max(aligned->matched_gdn, end);
-    }
-    options.prefix_cache_read = std::move(aligned);
 }
 
 static void validate_admission_scores(const DecoderOptions& options, bool serial_output) {
@@ -230,7 +168,6 @@ void DecoderBatch::State::validate_admission(DecoderOptions& options,
     validate_request(prompt, options, true);
     if (options.requires_target_only() || options.label_token_ids)
         options.mtp_steps = 0;
-    align_prefix_cache_read(options);
     validate_admission_scores(options, output != nullptr);
     if (options.prefix_cache_salt.size() > decoder_prefix_max_salt_bytes) {
         throw std::invalid_argument("Prefix cache salt exceeds 256 bytes");
@@ -323,7 +260,7 @@ int DecoderBatch::admit_impl(int slot, std::vector<int>&& original, const Decode
             validate_request(prompt, options, true);
         }
         auto request =
-            std::make_unique<Request>(state_->model.device, false, state_->request_cache(options));
+            std::make_unique<Request>(state_->model.device, false, state_->request_cache());
         lane.emplace(Lane{
             .request = std::move(request),
             .prompt = std::move(prompt),
@@ -379,28 +316,11 @@ void DecoderBatch::generate_mtp(const std::vector<int>& prompt, const DecoderOpt
                                 SerialOutput& output, DecoderResult& result,
                                 const std::vector<DecoderMedia>* media) {
     state_->output = &output;
-    if (media != nullptr) {
-        admit_multimodal(0, prompt, options, *media);
-    } else {
-        admit(0, prompt, options);
-    }
+    result.cached_prompt_tokens =
+        media != nullptr ? admit_multimodal(0, prompt, options, *media) : admit(0, prompt, options);
     result.output_token_ids.reserve(options.max_new_tokens);
     const auto model_bytes = result.peak_device_allocation_bytes;
-    const auto& lane = state_->storage->slots[0];
-    bool prefix_pending = lane && (lane->prefix || lane->waiting_for_restore_slot);
-    bool completion_claimed = false;
-    while (completion_claimed || !state_->cancelled()) {
-        if (prefix_pending) {
-            const auto update = poll_prefix(0);
-            if (update.pending) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                continue;
-            }
-            if (update.restored)
-                result.cached_prompt_tokens = *update.restored;
-            if (!lane)
-                return;
-        }
+    while (!state_->cancelled()) {
         DecoderBatchStepStats stats;
         const auto step = advance_chunked({true}, &stats).front();
         if (step.sampling_failed)
@@ -414,13 +334,10 @@ void DecoderBatch::generate_mtp(const std::vector<int>& prompt, const DecoderOpt
         result.mtp_rounds += static_cast<std::size_t>(step.mtp_drafted_tokens > 0);
         result.mtp_accepted_tokens += step.mtp_accepted_tokens;
         result.mtp_drafted_tokens += step.mtp_drafted_tokens;
-        prefix_pending = step.prefix_pending;
         if (!step.finish_reason)
             continue;
         result.finish_reason = *step.finish_reason;
-        if (!prefix_pending)
-            return;
-        completion_claimed = static_cast<bool>(options.claim_completion);
+        return;
     }
     cancel(0);
     result.finish_reason = DecoderFinishReason::cancelled;

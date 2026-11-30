@@ -1,5 +1,4 @@
 #include "sglang/decoder_batch.h"
-#include "sglang/runtime/cache/prefix_payload.h"
 
 #define SGLANG_TEST_PLUGIN_FIXTURE "sglang/testing/model_execution_fixture.h"
 #if __has_include(SGLANG_TEST_PLUGIN_FIXTURE)
@@ -13,12 +12,11 @@ extern "C" const SglangPluginV1* sglang_cuda_execution_test_plugin_v1();
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstring>
-#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sglang::decoder {
@@ -32,10 +30,6 @@ using namespace sglang::decoder;
 using Clock = std::chrono::steady_clock;
 using Selection = std::array<bool, decoder_batch_max_lanes>;
 
-struct Export {
-    cudaIpcMemHandle_t handle;
-    void* base;
-};
 struct ReplayCounts {
     int submissions = 0;
     int rows = 0;
@@ -44,8 +38,6 @@ struct ReplayCounts {
 };
 
 struct GraphProbe {
-    std::vector<Export> exports;
-    bool record_exports = false;
     ReplayCounts counts;
 };
 
@@ -77,83 +69,6 @@ void cuda_check(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
     }
-}
-
-unsigned char* plane_address(const PrefixDeviceTransfer& view, PrefixDeviceAddress span,
-                             std::size_t bytes) {
-    const auto& allocation = view.transfer.allocations.at(span.allocation);
-    require(span.offset <= allocation.bytes && bytes <= allocation.bytes - span.offset,
-            "Synthetic restore exceeds its exported allocation");
-    const auto& exports = graph_probe().exports;
-    const auto address = std::find_if(exports.begin(), exports.end(), [&](const Export& item) {
-        return std::memcmp(&item.handle, allocation.handle.data(), sizeof(item.handle)) == 0;
-    });
-    require(address != exports.end(), "Synthetic restore did not export this allocation");
-    return static_cast<unsigned char*>(address->base) + span.offset;
-}
-
-void fill_kv(const PrefixDeviceTransfer& view, const PrefixDeviceMxfp8& kv, int slot, int rank,
-             bool draft) {
-    if (kv.end == 0)
-        return;
-    require(kv.begin == 0 && kv.physical_pages.empty(), "Unexpected synthetic prefix page map");
-    const auto pages = static_cast<std::size_t>(kv.layers) * kv.page_count;
-    const auto page_elements = static_cast<std::size_t>(kv.kv_heads) * mxfp8_page_size;
-    const auto payload = page_elements * mxfp8_head_dim;
-    const auto scales = page_elements * mxfp8_groups;
-    const int variation = (slot + (draft ? 0 : rank)) % 4;
-    for (int plane = 0; plane < 2; ++plane) {
-        auto* data = plane_address(view, kv.planes[plane], pages * payload);
-        auto* scale = plane_address(view, kv.planes[plane + 2], pages * scales);
-        const auto value = 0x18U + (static_cast<unsigned>(variation + plane) % 4U);
-        cuda_check(cudaMemset(data, static_cast<int>(value), pages * payload),
-                   "Fill synthetic KV pages");
-        if (pages > 1) {
-            cuda_check(cudaMemset2D(data + payload, 2 * payload, static_cast<int>(value | 0x80U),
-                                    payload, pages / 2),
-                       "Distinguish alternating physical KV pages");
-        }
-        cuda_check(cudaMemset(scale, 0x7f, pages * scales), "Fill synthetic KV scales");
-    }
-    std::cout << "plane\t" << slot << '\t' << (draft ? "draft" : "target") << '\t' << rank << '\t'
-              << pages << '\t' << payload << '\t' << scales << '\n';
-}
-
-int checkpoint_end(int target_end) {
-    constexpr int alignment = 64;
-    return target_end / alignment * alignment;
-}
-
-std::shared_future<bool> restore(const PrefixDeviceTransfer& view, int slot,
-                                 const ReplayCase& config, int end) {
-    int caller = -1;
-    cuda_check(cudaGetDevice(&caller), "Identify synthetic restore caller");
-    for (int rank = 0; rank < config.world; ++rank) {
-        cudaDeviceProp properties{};
-        cuda_check(cudaGetDeviceProperties(&properties, rank), "Identify synthetic restore rank");
-        if (std::memcmp(view.transfer.device.data(), properties.uuid.bytes, 16) != 0)
-            continue;
-        require(view.layout.gqa.end == end && view.layout.gdn.end == checkpoint_end(end),
-                "Synthetic restore lost its target checkpoint");
-        cuda_check(cudaSetDevice(rank), "Select synthetic restore rank");
-        cuda_check(cudaEventSynchronize(static_cast<cudaEvent_t>(view.ready.get())),
-                   "Wait for synthetic prefix storage");
-        fill_kv(view, view.layout.gqa, slot, rank, false);
-        fill_kv(view, view.layout.draft, slot, rank, true);
-        for (const auto& span : view.layout.gdn.planes) {
-            cuda_check(cudaMemset(plane_address(view, span.address, span.bytes), 0, span.bytes),
-                       "Fill synthetic recurrent snapshot");
-        }
-        cuda_check(cudaDeviceSynchronize(), "Commit synthetic prefix storage");
-        cuda_check(cudaSetDevice(caller), "Restore synthetic caller device");
-        std::cout << "restore\t" << slot << '\t' << rank << '\t' << end << '\t'
-                  << view.layout.gqa.kv_heads << '\t' << view.layout.draft.end << '\t'
-                  << view.layout.draft.kv_heads << '\n';
-        std::promise<bool> result;
-        result.set_value(true);
-        return result.get_future().share();
-    }
-    throw std::runtime_error("Synthetic restore was requested on an unknown rank");
 }
 
 std::uint64_t device_clock() {
@@ -239,36 +154,65 @@ void admit(DecoderBatch& runner, Admission admission, const ReplayCase& config) 
     options.max_new_tokens = output_budget;
     options.mtp_steps = config.depth;
     options.ignore_eos = true;
-    options.publish_prefix_checkpoints = false;
     if (config.sample) {
         options.temperature = 0.8;
         options.top_k = 12;
         options.seed = 7103 + slot;
     }
-    const int end = length - 2;
-    const int checkpoint = checkpoint_end(end);
-    auto read = std::make_shared<PrefixCacheRead>();
-    read->matched_gqa = read->usable_gqa = end;
-    read->matched_gdn = read->usable_gdn = checkpoint;
-    read->matched_gdn_endpoints.push_back(checkpoint);
-    if (config.depth != 0) {
-        read->matched_draft = end - 1;
-        read->usable_draft = checkpoint - 1;
-        read->draft_ready_gdn_endpoints.push_back(checkpoint);
-    }
-    options.prefix_cache_read = std::move(read);
-    options.restore_prefix = [slot, config, end](const PrefixDeviceTransfer& view) {
-        return restore(view, slot, config, end);
-    };
-    auto& probe = graph_probe();
-    probe.exports.clear();
-    probe.record_exports = true;
-    runner.admit(slot, std::move(tokens), options);
-    probe.record_exports = false;
-    const auto update = runner.poll_prefix(slot);
-    require(!update.pending && update.restored == checkpoint,
-            "Synthetic checkpoint was not restored");
+    require(runner.admit(slot, std::move(tokens), options) == 0,
+            "Cold graph fixture admission reused a prefix");
     std::cout << "admit\t" << slot << '\t' << length << '\t' << output_budget << '\n';
+}
+
+struct Prefill {
+    std::array<DecoderBatchStep, decoder_batch_max_lanes> output;
+    DecoderBatchStepStats stats;
+};
+
+Prefill prefill(DecoderBatch& runner, Selection pending,
+                const std::array<int, decoder_batch_max_lanes>& lengths) {
+    Prefill result{};
+    while (bits(pending) != 0) {
+        DecoderBatchStepStats stats;
+        auto rows = runner.advance_chunked(pending, &stats);
+        result.stats.target_rows += stats.target_rows;
+        result.stats.peak_request_bytes =
+            std::max(result.stats.peak_request_bytes, stats.peak_request_bytes);
+        result.stats.prefill_workspace_bytes =
+            std::max(result.stats.prefill_workspace_bytes, stats.prefill_workspace_bytes);
+        require(stats.graph_slots == 0 && stats.verification_graph_slots == 0 &&
+                    stats.verification_lanes == 0 && stats.verification_rows == 0,
+                "Prompt prefill entered a decode or verification graph");
+        bool advanced = false;
+        for (int slot = 0; slot < decoder_batch_max_lanes; ++slot) {
+            auto& row = rows[slot];
+            if (!pending[slot]) {
+                require(stats.prefill_rows[slot] == 0 && !row.token && !row.decode &&
+                            !row.finish_reason,
+                        "Inactive slot advanced during prefill");
+                continue;
+            }
+            require(!row.decode && !row.finish_reason && !row.sampling_failed &&
+                        !row.constraint_failed,
+                    "Prompt prefill did not complete normally");
+            result.stats.prefill_rows[slot] += stats.prefill_rows[slot];
+            const int covered = result.stats.prefill_rows[slot];
+            require(covered <= lengths[slot] && row.token.has_value() == (covered == lengths[slot]),
+                    "First token did not follow complete prompt prefill");
+            advanced |= stats.prefill_rows[slot] > 0;
+            if (row.token) {
+                pending[slot] = false;
+                result.output[slot] = std::move(row);
+            }
+        }
+        require(advanced, "Prompt prefill did not advance any lane");
+    }
+    for (int slot = 0; slot < decoder_batch_max_lanes; ++slot) {
+        if (lengths[slot] > 0) {
+            std::cout << "prefill\t" << slot << '\t' << result.stats.prefill_rows[slot] << '\n';
+        }
+    }
+    return result;
 }
 
 void exercise(const Decoder& decoder, const ReplayCase& config) {
@@ -291,14 +235,19 @@ void exercise(const Decoder& decoder, const ReplayCase& config) {
     memory("admitted", -1, config, runner.request_device_allocation_bytes());
     for (int step = 0; std::any_of(active.begin(), active.end(), [](bool live) { return live; });
          ++step) {
-        require(step <= output_budget, "Synthetic requests did not make progress");
-        const auto begin = device_clock();
+        require(step <= output_budget, "Graph fixture requests did not make progress");
+        const auto begin = step == 0 ? 0 : device_clock();
         const auto start = Clock::now();
         const auto before = counts;
-        DecoderBatchStepStats stats;
-        const auto result = runner.advance_chunked(active, &stats);
+        Prefill current{};
+        if (step == 0) {
+            current = prefill(runner, active, lengths);
+        } else {
+            current.output = runner.advance_chunked(active, &current.stats);
+        }
         const auto elapsed = std::chrono::duration<double, std::micro>(Clock::now() - start);
-        const auto end = device_clock();
+        const auto end = step == 0 ? 0 : device_clock();
+        const auto& stats = current.stats;
         const auto selected = bits(active);
         std::cout << "step\t" << step << '\t' << selected << '\t' << stats.graph_slots << '\t'
                   << stats.verification_graph_slots << '\t' << stats.target_rows << '\t'
@@ -312,21 +261,19 @@ void exercise(const Decoder& decoder, const ReplayCase& config) {
         require(((stats.graph_slots | stats.verification_graph_slots) & ~selected) == 0,
                 "Graph replay included an inactive slot");
         for (int slot = 0; slot < decoder_batch_max_lanes; ++slot) {
-            const auto& output = result[slot];
-            require(!output.sampling_failed && !output.constraint_failed && !output.prefix_pending,
-                    "Synthetic request failed");
+            const auto& output = current.output[slot];
+            require(!output.sampling_failed && !output.constraint_failed, "Graph request failed");
             if (!active[slot]) {
                 require(!output.token && !output.decode && !output.finish_reason,
-                        "Inactive synthetic request advanced");
+                        "Inactive graph request advanced");
                 continue;
             }
             require(output.token.has_value() && output.decode == (step != 0),
-                    "Unexpected synthetic step output");
-            const int replay = lengths[slot] - checkpoint_end(lengths[slot] - 2);
-            require(stats.prefill_rows[slot] == (step == 0 ? replay : 0),
-                    "Synthetic fixture unexpectedly recomputed prefix history");
+                    "Unexpected graph step output");
+            require(stats.prefill_rows[slot] == (step == 0 ? lengths[slot] : 0),
+                    "Prompt prefill overlapped decode");
             require(output.extra_token_count >= 0 && output.extra_token_count <= config.depth,
-                    "Invalid synthetic speculative output width");
+                    "Invalid speculative output width");
             const int input_position = lengths[slot] + emitted[slot] - 1;
             std::cout << "lane\t" << step << '\t' << slot << '\t' << input_position << '\t'
                       << output.mtp_drafted_tokens << '\t' << output.mtp_accepted_tokens << '\t'
@@ -353,18 +300,6 @@ void exercise(const Decoder& decoder, const ReplayCase& config) {
     memory("retired", -1, config, runner.request_device_allocation_bytes());
 }
 
-}
-
-extern "C" cudaError_t real_ipc_handle(cudaIpcMemHandle_t*,
-                                       void*) asm("__real_cudaIpcGetMemHandle");
-extern "C" cudaError_t wrap_ipc_handle(cudaIpcMemHandle_t* handle,
-                                       void* base) asm("__wrap_cudaIpcGetMemHandle");
-extern "C" cudaError_t wrap_ipc_handle(cudaIpcMemHandle_t* handle, void* base) {
-    const auto status = real_ipc_handle(handle, base);
-    auto& probe = graph_probe();
-    if (probe.record_exports && status == cudaSuccess)
-        probe.exports.push_back({*handle, base});
-    return status;
 }
 
 extern "C" void real_replay(TensorParallel* group) asm(
@@ -419,7 +354,7 @@ int main(int argc, const char* const* argv) try {
                 (mode == "sample" || mode == "greedy") &&
                 (shape == "short" || shape == "split" || shape == "edge" || shape == "max" ||
                  shape == "mixed" || shape == "mixed-max"),
-            "Invalid synthetic replay case");
+            "Invalid graph replay case");
     std::cout << std::unitbuf;
     std::cout << "case\t" << world << '\t' << width << '\t' << depth << '\t' << path << '\t' << mode
               << '\t' << shape << '\n';
@@ -439,7 +374,6 @@ int main(int argc, const char* const* argv) try {
     exercise(decoder, config);
     memory("released", -1, config, 0);
 } catch (const std::exception& error) {
-    graph_probe().record_exports = false;
     std::cerr << "graph-generalization: " << error.what() << '\n';
     return 1;
 }

@@ -29,7 +29,6 @@ class Gates {
     void enter(Gate& gate, int slot = -1);
     int wait_entered(const Gate& gate);
     void release(Gate& gate);
-    void wait_released(const Gate& gate);
     void record(Gate& gate, bool sent);
     bool finished(const Gate& gate);
     void expect_write(const Gate& gate, bool sent);
@@ -54,7 +53,6 @@ struct Fixture {
     std::atomic<bool> abort_notified{false};
     Gates gates;
     Gate reset_ack;
-    Gate restore_stop;
     std::atomic<int> listener{-1};
     std::atomic<bool> delay_reset{false};
     std::atomic<int> cache_resets{0};

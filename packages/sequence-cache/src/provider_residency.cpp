@@ -32,14 +32,6 @@ PrefixRankKeys rank_keys(const SglangCachePoolV1& pool, const SglangCacheKeysV1*
     return result;
 }
 
-std::shared_ptr<const LmCacheGroup> cache_io(const SglangCachePoolV1& pool,
-                                             const SglangLmCacheV1* cache) {
-    if (cache == nullptr)
-        return {};
-    require(&cache->provider == &pool.provider, "Resident LMCache belongs to a different provider");
-    return cache->cache;
-}
-
 std::vector<SglangCachePageV1> export_pages(const SglangCachePoolV1& pool, const PrefixPages& pages,
                                             std::vector<Lease>& leases) {
     std::vector<SglangCachePageV1> result;
@@ -204,16 +196,12 @@ int pool_reserve_pages(const SglangCachePoolV1* pool, const SglangCacheResidentV
     return current_failure(error);
 }
 
-int pool_reserve_checkpoint(const SglangCachePoolV1* pool, int32_t* pending, void* result,
+int pool_reserve_checkpoint(const SglangCachePoolV1* pool, void* result,
                             SglangCacheResidentResultV1 receive, SglangErrorV1* error) try {
     if (pool == nullptr)
         throw std::invalid_argument("Missing resident prefix pool");
     ResidentPrefixRead native;
-    bool transfer_pending = false;
-    native.gdn = pool->storage->residency.reserve_checkpoint(pending != nullptr ? &transfer_pending
-                                                                                : nullptr);
-    if (pending != nullptr)
-        *pending = static_cast<int32_t>(transfer_pending);
+    native.gdn = pool->storage->residency.reserve_checkpoint();
     receive_read(*pool, native, result, receive);
     return 0;
 } catch (...) {
@@ -221,8 +209,7 @@ int pool_reserve_checkpoint(const SglangCachePoolV1* pool, int32_t* pending, voi
 }
 
 int pool_publish_pages(const SglangCachePoolV1* pool, const SglangCacheKeysV1* const* keys,
-                       size_t count, const SglangLmCacheV1* cache,
-                       const SglangCachePageRangeV1* range, int32_t draft, int32_t backed,
+                       size_t count, const SglangCachePageRangeV1* range, int32_t draft,
                        SglangErrorV1* error) try {
     if (pool == nullptr || range == nullptr || range->begin < 0 || range->end <= range->begin ||
         range->end > std::numeric_limits<int>::max() - mxfp8_page_size)
@@ -231,23 +218,20 @@ int pool_publish_pages(const SglangCachePoolV1* pool, const SglangCacheKeysV1* c
     require(static_cast<std::size_t>(page_count) == range->page_count,
             "Wrong resident prefix page range size");
     auto pages = import_pages(*pool, range->pages, page_count);
-    pool->storage->residency.publish_pages(rank_keys(*pool, keys, count), cache_io(*pool, cache),
-                                           {pages.data(), range->begin, range->end}, draft != 0,
-                                           backed != 0);
+    pool->storage->residency.publish_pages(rank_keys(*pool, keys, count),
+                                           {pages.data(), range->begin, range->end}, draft != 0);
     return 0;
 } catch (...) {
     return current_failure(error);
 }
 
 int pool_publish_checkpoint(const SglangCachePoolV1* pool, const SglangCacheKeysV1* const* keys,
-                            size_t count, const SglangLmCacheV1* cache, int32_t end,
-                            const SglangCacheCheckpointV1* checkpoints, int32_t backed,
+                            size_t count, int32_t end, const SglangCacheCheckpointV1* checkpoints,
                             SglangErrorV1* error) try {
     if (pool == nullptr)
         throw std::invalid_argument("Missing resident prefix pool");
-    pool->storage->residency.publish_checkpoint(rank_keys(*pool, keys, count),
-                                                cache_io(*pool, cache), end,
-                                                import_snapshots(*pool, checkpoints), backed != 0);
+    pool->storage->residency.publish_checkpoint(rank_keys(*pool, keys, count), end,
+                                                import_snapshots(*pool, checkpoints));
     return 0;
 } catch (...) {
     return current_failure(error);

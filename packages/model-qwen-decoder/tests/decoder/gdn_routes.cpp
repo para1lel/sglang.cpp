@@ -1,6 +1,7 @@
+#include "sglang/decoder_batch.h"
 #include "sglang/testing/model_execution_fixture.h"
 #include "sglang/ops/sm100_test_provider.h"
-#include "sglang/sequence_cache/testing/prefix_fixture.h"
+#include "sglang/runtime/cache/prefix_payload.h"
 
 #include <cuda_runtime.h>
 
@@ -10,6 +11,7 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -116,19 +118,22 @@ int token(const Step& step, int slot, bool decode, bool finished) {
 }
 
 void check_prefix_fallback(const Decoder& decoder, const std::vector<int>& prompt) {
-    DecoderBatch batch(decoder, {.cuda_graphs = true, .max_lanes = 2});
-    const auto cache = prefix_fixture::client();
+    DecoderBatch batch(decoder, {
+                                    .cuda_graphs = true,
+                                    .max_lanes = 2,
+                                    .resident_prefix_cache = true,
+                                });
     constexpr auto salt = "gdn-routes";
     const std::vector<int> prefix(prompt.begin(), prompt.begin() + page);
-    DecoderOptions export_options;
-    export_options.max_new_tokens = 1;
-    export_options.ignore_eos = true;
-    const auto stores = prefix_fixture::attach(export_options, cache, prefix, salt);
-    require(batch.admit(0, prefix, export_options) == 0, "Unexpected prefix on export");
+    DecoderOptions seed;
+    seed.max_new_tokens = 1;
+    seed.ignore_eos = true;
+    seed.prefix_cache_keys = {std::make_shared<decoder::PrefixCacheKeys>(prefix, salt)};
+    require(batch.admit(0, prefix, seed) == 0, "Unexpected prefix on cold admission");
     const auto stored = advance(batch, Mask{true});
-    require(stored.lanes[0].finish_reason && !stored.lanes[0].prefix_pending,
-            "Prefill endpoint export blocked completion");
-    stores->wait();
+    require(stored.lanes[0].finish_reason == DecoderFinishReason::length &&
+                batch.prefix_cache_stats().prefill_checkpoints_published > 0,
+            "Cold prefill failed to publish its endpoint");
     batch.release_retired_allocations();
     DecoderOptions options;
     options.max_new_tokens = 4;
@@ -142,10 +147,8 @@ void check_prefix_fallback(const Decoder& decoder, const std::vector<int>& promp
     token(prime, 0, false, false);
 
     options.max_new_tokens = 5;
-    options.prefix_cache_read = prefix_fixture::read_checkpoint(cache, prompt, salt, page);
-    const auto restored_stores = prefix_fixture::attach(options, cache, prompt, salt);
-    require(batch.admit(1, prompt, options) == 0, "Restore should complete asynchronously");
-    require(prefix_fixture::wait(batch, 1).restored == page, "Incorrect restored prefix position");
+    options.prefix_cache_keys = {std::make_shared<decoder::PrefixCacheKeys>(prompt, salt)};
+    require(batch.admit(1, prompt, options) == page, "Incorrect resident prefix position");
     const auto live = batch.request_device_allocation_bytes();
     const auto mixed = advance(batch, Mask{true, true});
     expect_tile(false, "restored tile with decode peer");
@@ -180,11 +183,8 @@ void check_prefix_fallback(const Decoder& decoder, const std::vector<int>& promp
     require(retire.stats.graph_slots == (1U << 1) && retire.stats.prefill_workspace_bytes == 0,
             "Retiring prefix lane missed singleton replay or used prefill scratch");
     restored[4] = token(retire, 1, true, true);
-    restored_stores->wait();
     require(batch.request_device_allocation_bytes() == 0, "Retired lanes kept request storage");
-    options.prefix_cache_read.reset();
-    options.restore_prefix = nullptr;
-    options.store_prefix = nullptr;
+    options.prefix_cache_keys.clear();
     require(batch.admit(1, prompt, options) == 0, "Fresh lane unexpectedly restored");
     const auto fresh = advance(batch, Mask{false, true});
     expect_tile(true, "reused lane cold prefill");

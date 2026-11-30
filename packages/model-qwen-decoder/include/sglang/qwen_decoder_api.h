@@ -4,7 +4,7 @@
 #include "sglang/model_batch_api.h"
 
 #define SGLANG_QWEN_DECODER_CAPABILITY "sglang.model.qwen-decoder"
-#define SGLANG_QWEN_DECODER_VERSION "1.0.0"
+#define SGLANG_QWEN_DECODER_VERSION "2.0.0"
 
 #ifndef __cplusplus
 typedef struct SglangQwenDecoderConfigV1 SglangQwenDecoderConfigV1;

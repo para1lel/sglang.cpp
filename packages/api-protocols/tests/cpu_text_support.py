@@ -253,24 +253,20 @@ def check_metrics(test: unittest.TestCase, port: int) -> bytes:
     return data
 
 
-def check_cache_launch(test: CpuTextContract, lmcache_socket: tuple[str, str]) -> None:
+def check_cache_launch(test: CpuTextContract) -> None:
     graph = ("--batch-cuda-graphs",)
     eager = ("--eager",)
     no_prefix = ("--prefix-cache-entries", "0")
     cases = (
-        ("default", (), True, True, False),
-        ("legacy", graph, True, True, False),
-        ("eager", eager, False, True, False),
-        ("legacy-then-eager", (*graph, *eager), False, True, False),
-        ("eager-then-legacy", (*eager, *graph), False, True, False),
-        ("lmcache-socket", lmcache_socket, True, True, True),
-        ("eager-lmcache-socket", (*eager, *lmcache_socket), False, True, True),
-        ("no-prefix", no_prefix, True, False, False),
-        ("eager-no-prefix", (*eager, *no_prefix), False, False, False),
-        ("socket-then-no-prefix", (*lmcache_socket, *no_prefix), True, False, False),
-        ("no-prefix-then-socket", (*no_prefix, *lmcache_socket), True, False, False),
+        ("default", (), True, True),
+        ("legacy", graph, True, True),
+        ("eager", eager, False, True),
+        ("legacy-then-eager", (*graph, *eager), False, True),
+        ("eager-then-legacy", (*eager, *graph), False, True),
+        ("no-prefix", no_prefix, True, False),
+        ("eager-no-prefix", (*eager, *no_prefix), False, False),
     )
-    for name, flags, graphs, resident, lmcache_enabled in cases:
+    for name, flags, graphs, resident in cases:
         with test.subTest(name=name):
             log = test.output / f"graphs-launch-{name}.log"
             with server(test.binary, test.checkpoint, log, *flags) as port:
@@ -280,9 +276,8 @@ def check_cache_launch(test: CpuTextContract, lmcache_socket: tuple[str, str]) -
                 test.assertIs(info["batch_cuda_graphs"], graphs)
                 test.assertIs(info["eager"], not graphs)
                 test.assertIs(info["resident_prefix_cache"], resident)
-                test.assertIs(info["lmcache_enabled"], lmcache_enabled)
-                test.assertIs(info["lmcache_available"], expr2=False)
                 test.assertEqual(info["prefix_cache_entries"], 0)
+                test.assertEqual(info["gpu_memory_utilization"], 0.92)
                 test.assertIs(info["enable_multimodal"], expr2=True)
                 expected_receipt = f"cpu batch cuda_graphs={int(graphs)}"
                 test.assertIn(expected_receipt, log.read_text().splitlines())

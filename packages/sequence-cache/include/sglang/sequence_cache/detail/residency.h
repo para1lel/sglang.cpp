@@ -1,6 +1,7 @@
 #pragma once
 
-#include "sglang/sequence_cache/detail/wire_types.h"
+#include "sglang/runtime/cache/mxfp8_cache_geometry.h"
+#include "sglang/sequence_cache/detail/prefix_keys.h"
 
 #include <array>
 #include <memory>
@@ -9,7 +10,6 @@
 
 namespace sglang::cache {
 
-class LmCacheGroup;
 using PrefixRankKeys = std::vector<std::shared_ptr<const PrefixCacheKeys>>;
 using PrefixPage = std::shared_ptr<const int>;
 using PrefixPages = std::vector<PrefixPage>;
@@ -60,10 +60,8 @@ class Memory {
     void* allocate(std::size_t bytes) const;
     void deallocate(void* pointer) const noexcept;
     void quarantine() const noexcept;
-    SglangCacheExportV1 export_allocation(const void* pointer, std::size_t bytes) const;
     void copy(void* to, const void* from, std::size_t pitch, std::size_t width, std::size_t height,
               void* stream) const;
-    std::shared_ptr<void> record_ready(PrefixDeviceTransfer& transfer) const;
 
   private:
     SglangCacheMemoryV1 api_;
@@ -97,8 +95,6 @@ class PrefixSlab {
     PrefixSlab(PrefixSlab&&) = delete;
     PrefixSlab& operator=(PrefixSlab&&) = delete;
     int capacity() const;
-    int available() const;
-    int layers() const;
     int devices() const;
     std::size_t bytes_per_page(int rank) const;
     SglangCacheSlabViewV1 cache(CacheLocation location) const;
@@ -130,17 +126,11 @@ class PrefixResidency {
                                 const SglangCacheLoanRestoreRankV1* ranks);
     void commit_lookup(const ResidentPrefixRead& result, const PrefixRankKeys& keys,
                        int resident_gdn);
-    void notify_released();
-    PrefixSnapshots reserve_checkpoint(bool* transfer_pending = nullptr);
-    void wait_for_checkpoint();
-    void publish_pages(const PrefixRankKeys& keys, const std::shared_ptr<const LmCacheGroup>& io,
-                       ResidentPrefixPageRange range, bool draft, bool backed = false);
-    void publish_checkpoint(const PrefixRankKeys& keys,
-                            const std::shared_ptr<const LmCacheGroup>& io, int end,
-                            const PrefixSnapshots& snapshots, bool backed = false);
+    PrefixSnapshots reserve_checkpoint();
+    void publish_pages(const PrefixRankKeys& keys, ResidentPrefixPageRange range, bool draft);
+    void publish_checkpoint(const PrefixRankKeys& keys, int end, const PrefixSnapshots& snapshots);
     void stats(SglangCachePoolStatsV1& result) const;
-    bool pause();
-    void resume();
+    bool park();
     void reset();
     void quarantine() noexcept;
 
@@ -148,16 +138,5 @@ class PrefixResidency {
     struct State;
     std::unique_ptr<State> state_;
 };
-
-struct TransferStorage {
-    PrefixDeviceTransfer view{};
-    std::array<SglangCacheAllocationV1, 4> allocations{};
-    std::array<int, prefix_gqa_chunk_tokens / mxfp8_page_size> page_map{};
-    std::shared_ptr<void> ready;
-};
-
-void pooled_prefix_view(TransferStorage& transfer, const Memory& memory, const PrefixSlab* slab,
-                        int rank, ResidentPrefixPageRange range, bool draft,
-                        const std::shared_ptr<Checkpoint>& snapshot, int endpoint);
 
 }

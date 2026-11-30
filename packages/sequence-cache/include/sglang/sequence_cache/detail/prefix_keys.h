@@ -12,26 +12,6 @@ namespace sglang::cache {
 
 inline constexpr int prefix_gqa_chunk_tokens = 256;
 inline constexpr int prefix_gdn_checkpoint_tokens = SGLANG_SEQUENCE_CACHE_GDN_CHECKPOINT_TOKENS;
-inline constexpr int mxfp8_page_size = 128;
-inline constexpr int mxfp8_head_dim = 256;
-inline constexpr int mxfp8_group_size = 32;
-inline constexpr int mxfp8_groups = mxfp8_head_dim / mxfp8_group_size;
-inline constexpr std::size_t prefix_prefill_retention_limit = SGLANG_SEQUENCE_CACHE_RETENTION_LIMIT;
-using PrefixDeviceTransfer = SglangCacheTransferV1;
-using PrefixDeviceMxfp8 = SglangCacheMxfp8V1;
-using PrefixDeviceGdn = SglangCacheGdnV1;
-using PrefixDeviceAddress = SglangCacheAddressV1;
-
-struct PrefixCacheRead {
-    int matched_gqa = 0;
-    int matched_gdn = 0;
-    int usable_gqa = 0;
-    int usable_gdn = 0;
-    int usable_draft = 0;
-    std::vector<int> matched_gdn_endpoints;
-    std::vector<int> draft_ready_gdn_endpoints;
-    int matched_draft = 0;
-};
 
 struct TextPosition {
     int temporal;
@@ -47,14 +27,10 @@ class PrefixCacheKeys {
     explicit PrefixCacheKeys(std::shared_ptr<const PrefixCacheKeys> prefix);
     int tokens() const;
     int cacheable_tokens() const;
-    int max_tokens() const;
-    int target_layers() const;
-    int kv_heads() const;
     std::string key(int end) const;
     void append(int token);
     bool matches_rank(int world_size, int rank) const;
     bool same_prefix(const PrefixCacheKeys& other, int end) const;
-    void append_hex_keys(std::string& output) const;
 
   private:
     class DigestContext;

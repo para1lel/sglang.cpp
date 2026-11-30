@@ -13,7 +13,7 @@ end
 
 local function cache_provider()
     add_includedirs("include", path.join(project, "core/include"), {public = true})
-    add_files("src/*.cpp", "src/lmcache_pidfd.c")
+    add_files("src/*.cpp")
     cache_crypto()
 end
 
@@ -23,13 +23,12 @@ local function cache_client()
     set_targetdir("$(builddir)/lib")
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     add_includedirs("include", path.join(project, "core/include"), {public = true})
-    add_files("src/client/binding.cpp", "src/client/keys.cpp", "src/client/lmcache_*.cpp",
-              "src/client/transfer.cpp")
+    add_files("src/client/binding.cpp", "src/client/keys.cpp")
 end
 
 target("sglang-sequence-cache")
     set_kind("shared")
-    set_version("1.0.1")
+    set_version("2.0.0")
     set_values("sglang.plugin.name", "sequence-cache")
     set_targetdir("$(builddir)/packages/sequence-cache")
     add_rules("sglang.plugin")
@@ -44,7 +43,6 @@ target("sglang_sequence_cache_builtin")
     set_kind("static")
     set_default(false)
     set_targetdir("$(builddir)/lib")
-    add_cflags("-fPIC", {force = true})
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     add_defines("SGLANG_SEQUENCE_CACHE_BUILTIN")
     cache_provider()
@@ -75,8 +73,7 @@ target("sglang_sequence_cache_qwen")
         add_includedirs("../execution-cuda/include")
         add_sysincludedirs(path.join(prefix, "targets/x86_64-linux/include"))
         add_files("src/client/kv_residency_policy.cpp", "src/client/prefix_residency.cpp",
-                  "src/client/prefix_snapshot.cpp", "src/client/prefix_device_transfer.cpp",
-                  "src/client/prefix_cuda.cpp")
+                  "src/client/prefix_snapshot.cpp")
     end
     cache_crypto()
 target_end()
@@ -92,5 +89,12 @@ target("sequence-cache-residency-check")
 target_end()
 
 if has_config("qwen") then
-    includes("qwen-checks.lua")
+    target("cache-identity-check")
+        set_kind("binary")
+        set_default(false)
+        set_targetdir("$(builddir)/bin")
+        add_deps("sglang_decoder", "sglang_tokenizer")
+        add_includedirs("../model-qwen-decoder/include")
+        add_files("tests/prefix/cache_identity_test.cpp")
+    target_end()
 end

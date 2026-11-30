@@ -62,7 +62,7 @@ per-request depth. The runner saves requests, transcripts, effective caps, start
 Each invocation checks startup options with CUDA hidden. Select the live checks as follows.
 
 - The example above runs the depth-comparison matrix with prefix reuse disabled.
-- Add `--lmcache-socket "$LMCACHE_SOCKET"` to run that matrix and both cache checks. Use an isolated, ready [daemon on the same GPU](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon).
-- Add both `--lmcache-socket "$LMCACHE_SOCKET"` and `--eager-cache-only` to run just the eager K4 live check.
+- Add `--resident-cache` to run the matrix and both GPU-resident prefix checks.
+- Use `--eager-cache-only` to run just the eager K4 cache check.
 
 The width-two K0 cache check covers active and queued cancellation, HTTP 409 on busy reset, and seeded output after idle reset. The eager K4 check requires an 8,192-token warm hit, identical seeded output, draft activity on both arms, and zero graph replays.

@@ -141,6 +141,7 @@ int backend(void* model, SglangModelBackendV1* backend, SglangErrorV1* error) {
     backend->tp_size = 1;
     backend->dp_size = 1;
     backend->pp_size = 1;
+    backend->gpu_memory_utilization = DecoderMemoryOptions{}.gpu_memory_utilization;
     backend->paired_prefill_threshold = 256;
     return SGLANG_MODEL_OK;
 }
@@ -197,7 +198,7 @@ int cache_keys(void* model, SglangModelTokensV1 prompt, SglangStringV1 domain,
     };
     const auto& cache = *static_cast<const SglangSequenceCacheV1*>(fixture.cache.api);
     SglangCacheKeysV1* keys = nullptr;
-    if (cache.create_keys(fixture.cache.context, &init, &keys, error) != SGLANG_CACHE_COMPLETE) {
+    if (cache.create_keys(fixture.cache.context, &init, &keys, error) != 0) {
         return SGLANG_MODEL_ERROR;
     }
     *result = keys;
@@ -231,18 +232,6 @@ int admit(SglangModelBatchSessionV1* session, int32_t slot, const SglangModelReq
 
 int cancel(SglangModelBatchSessionV1* session, int32_t slot, SglangErrorV1* error) {
     return run(error, [&] { session->batch.cancel(slot); });
-}
-
-int poll_prefix(SglangModelBatchSessionV1* session, int32_t slot, SglangModelPrefixUpdateV1* result,
-                SglangErrorV1* error) {
-    return run(error, [&] {
-        const auto update = session->batch.poll_prefix(slot);
-        *result = {static_cast<int32_t>(update.pending), update.restored.value_or(-1)};
-    });
-}
-
-int prefix_restore_waiting(const SglangModelBatchSessionV1* session, int32_t slot) {
-    return static_cast<int>(session->batch.prefix_restore_waiting(slot));
 }
 
 struct LogprobRow {
@@ -329,7 +318,6 @@ bool send_step(const DecoderBatchStep& step, int32_t slot, SglangModelStepSinkV1
         .prompt_logprob_count = prompt_rows.size(),
         .label_logprobs = labels.data(),
         .label_logprob_count = labels.size(),
-        .prefix_pending = static_cast<int32_t>(step.prefix_pending),
     };
     return sink(context, slot, &output) == 0;
 }
@@ -402,22 +390,12 @@ int cache_stats(const SglangModelBatchSessionV1* session, SglangModelCacheStatsV
         cache.gqa_page_capacity,
         cache.gdn_slot_capacity,
         cache.draft_pages,
-        cache.pending_backups,
         cache.gqa_resident_hits,
         cache.gqa_resident_tokens,
         cache.gdn_resident_hits,
         cache.gdn_resident_tokens,
-        cache.backups_started,
-        cache.backups_completed,
-        cache.backups_failed,
-        cache.backed_evictions,
-        cache.unbacked_evictions,
     };
     return SGLANG_MODEL_OK;
-}
-
-int backup_pending(const SglangModelBatchSessionV1* session) {
-    return static_cast<int>(session->batch.prefix_backup_pending());
 }
 
 int reset_cache(SglangModelBatchSessionV1* session, SglangErrorV1* error) {
@@ -442,13 +420,10 @@ const SglangModelBatchV1& batch_api() {
         .session_release = session_release,
         .admit = admit,
         .cancel = cancel,
-        .poll_prefix = poll_prefix,
-        .prefix_restore_waiting = prefix_restore_waiting,
         .advance = advance,
         .request_device_allocation_bytes = request_device_bytes,
         .release_retired_allocations = release_retired,
         .prefix_cache_stats = cache_stats,
-        .prefix_backup_pending = backup_pending,
         .reset_prefix_cache = reset_cache,
         .available = available,
         .instance_identity = instance_identity,

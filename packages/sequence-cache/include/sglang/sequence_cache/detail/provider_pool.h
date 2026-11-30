@@ -29,7 +29,6 @@ struct PoolStorage {
     PoolStorage(PoolIdentity identity, const SglangCachePoolOptionsV1& options);
     const PoolIdentity identity;
     PrefixResidency residency;
-    bool quarantined = false;
 };
 
 }

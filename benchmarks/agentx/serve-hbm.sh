@@ -56,7 +56,7 @@ check_native_manifest() {
                 and same_number("--device"; 0; 0)
                 and same_number("--tp"; 1; $tp)
                 and same_number("--mtp-steps"; 4; 4)
-                and same_number("--gpu-memory-utilization"; 0.88; 0.88)
+                and same_number("--gpu-memory-utilization"; 0.92; 0.92)
             elif $name == "generation-scheduler" then
                 same_number("--max-active"; 8; $lanes)
                 and same_number("--max-num-batched-tokens"; 32768; 32768)
@@ -70,7 +70,7 @@ check_native_manifest() {
                   | index($name) != null)
          | .args | select(
              ($name == "generation-scheduler"
-              and any(.[]; test("^--(lmcache-socket|prefix-cache-entries|eager)(=|$)")))
+              and any(.[]; test("^--(prefix-cache-entries|eager)(=|$)")))
              or ($name == "model-qwen" and any(.[]; . == "--help" or . == "-h"))
              or (values($name) | compatible($name) | not))] | length == 0
     ' "$1" >/dev/null

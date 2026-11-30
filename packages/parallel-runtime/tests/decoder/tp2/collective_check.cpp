@@ -53,11 +53,13 @@ void check_caller(int caller, const char* operation) {
 
 struct PluginIdentity {
     const char* package;
+    const char* release;
     const char* capability;
 };
 
 struct Plugin {
     const char* package;
+    const char* release;
     const char* capability;
     void* library = nullptr;
     const SglangPluginV1* descriptor = nullptr;
@@ -74,7 +76,7 @@ struct Plugin {
 };
 
 Plugin::Plugin(PluginIdentity identity)
-    : package(identity.package), capability(identity.capability) {
+    : package(identity.package), release(identity.release), capability(identity.capability) {
 }
 
 Plugin::~Plugin() {
@@ -86,10 +88,8 @@ Plugin::~Plugin() {
 }
 
 void Plugin::start(const std::filesystem::path& directory, const SglangHostV1& host) {
-    const auto* version =
-        std::string_view(package) == "parallel-runtime" ? SGLANG_PARALLEL_VERSION : "1.0.0";
     const auto library_path =
-        directory / package / (std::string("libsglang-") + package + ".so." + version);
+        directory / package / (std::string("libsglang-") + package + ".so." + release);
     library = dlopen(library_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (library == nullptr)
         throw std::runtime_error(dlerror());
@@ -478,10 +478,10 @@ int main(int argc, char* const* argv) try {
     require(argc == 1 || require_mnnvl || require_nccl, "invalid collective check arguments");
     const int caller = require_mnnvl ? 0 : 1;
     Plugins plugins{
-        Plugin({"telemetry", SGLANG_TELEMETRY_CAPABILITY}),
-        Plugin({"service-control", SGLANG_SERVICE_CONTROL_CAPABILITY}),
-        Plugin({"execution-cuda", SGLANG_CUDA_EXECUTION_CAPABILITY}),
-        Plugin({"parallel-runtime", SGLANG_PARALLEL_CAPABILITY}),
+        Plugin({"telemetry", "1.0.0", SGLANG_TELEMETRY_CAPABILITY}),
+        Plugin({"service-control", "1.0.0", SGLANG_SERVICE_CONTROL_CAPABILITY}),
+        Plugin({"execution-cuda", "2.0.0", SGLANG_CUDA_EXECUTION_CAPABILITY}),
+        Plugin({"parallel-runtime", "2.0.0", SGLANG_PARALLEL_CAPABILITY}),
     };
     start_plugins(plugins);
     const auto& capability = plugins.back().binding;

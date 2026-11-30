@@ -92,23 +92,6 @@ int cancel(SglangModelBatchSessionV1* session, int32_t slot, SglangErrorV1* erro
     }
 }
 
-int poll_prefix(SglangModelBatchSessionV1* session, int32_t slot, SglangModelPrefixUpdateV1* update,
-                SglangErrorV1* error) {
-    try {
-        const decoder::CudaExecutionScope execution(session->owner.providers.execution);
-        const auto result = session->batch.poll_prefix(slot);
-        *update = {static_cast<int32_t>(result.pending), result.restored.value_or(-1)};
-        return SGLANG_MODEL_OK;
-    } catch (...) {
-        return runtime_exception(error);
-    }
-}
-
-int prefix_restore_waiting(const SglangModelBatchSessionV1* session, int32_t slot) {
-    return static_cast<int>(0 <= slot && slot < session->lanes &&
-                            session->batch.prefix_restore_waiting(slot));
-}
-
 int request_device_allocation_bytes(const SglangModelBatchSessionV1* session, size_t* bytes_out,
                                     SglangErrorV1* error) {
     try {
@@ -127,10 +110,6 @@ int release_retired_allocations(SglangModelBatchSessionV1* session, SglangErrorV
     } catch (...) {
         return runtime_exception(error);
     }
-}
-
-int prefix_backup_pending(const SglangModelBatchSessionV1* session) {
-    return static_cast<int>(session->batch.prefix_backup_pending());
 }
 
 int reset_prefix_cache(SglangModelBatchSessionV1* session, SglangErrorV1* error) {
@@ -161,13 +140,10 @@ const SglangModelBatchV1& batch_api() noexcept {
         .session_release = release,
         .admit = admit,
         .cancel = cancel,
-        .poll_prefix = poll_prefix,
-        .prefix_restore_waiting = prefix_restore_waiting,
         .advance = advance,
         .request_device_allocation_bytes = request_device_allocation_bytes,
         .release_retired_allocations = release_retired_allocations,
         .prefix_cache_stats = prefix_cache_stats,
-        .prefix_backup_pending = prefix_backup_pending,
         .reset_prefix_cache = reset_prefix_cache,
         .available = available,
         .instance_identity = [](const void* instance) -> const void* {

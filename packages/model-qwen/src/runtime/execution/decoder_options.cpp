@@ -24,10 +24,6 @@ bool DecoderOptions::stops_at(int token) const {
     return !ignore_eos && (stop_token_id == token || additional_stop_token_ids.count(token) != 0);
 }
 
-bool DecoderOptions::has_prefix_restore() const {
-    return static_cast<bool>(restore_prefix) || static_cast<bool>(pollable_restore_prefix);
-}
-
 DecoderSamplingError::DecoderSamplingError()
     : std::runtime_error("Sampled logits must contain a finite score and no NaN or +inf") {
 }

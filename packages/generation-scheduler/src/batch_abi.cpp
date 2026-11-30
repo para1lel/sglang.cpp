@@ -48,16 +48,10 @@ template <typename Output, typename Input> Output cache_stats(const Input& value
         value.gqa_page_capacity,
         value.gdn_slot_capacity,
         value.draft_pages,
-        value.pending_backups,
         value.gqa_resident_hits,
         value.gqa_resident_tokens,
         value.gdn_resident_hits,
         value.gdn_resident_tokens,
-        value.backups_started,
-        value.backups_completed,
-        value.backups_failed,
-        value.backed_evictions,
-        value.unbacked_evictions,
     };
 }
 

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "sglang/runtime/server/batch_cache.h"
 #include "sglang/server/batch_service.h"
 #include "sglang/server/detail/output_mailbox.h"
 #include "sglang/runtime/execution/batch_admission_order.h"
@@ -9,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 
 namespace sglang::server::batch_service_detail {
@@ -37,17 +37,7 @@ struct Job {
     bool output_overlapped = false;
     bool output_grace_expired = false;
     bool health_check = false;
-    bool cache_reading = false;
-    bool prefix_pending = false;
-    bool retiring_prefix = false;
-    BatchCache::Cancel cache_cancel;
-    std::shared_ptr<BatchCacheRead> cache_read;
-    std::vector<std::shared_ptr<decoder::PrefixCacheKeys>> cache_keys;
-    std::shared_ptr<BatchRestoreJoin> restore_join;
-    std::shared_future<bool> prefix_operation;
-    std::optional<DecoderFinishReason> deferred_finish;
     std::chrono::steady_clock::time_point admission_retry_at;
-    std::chrono::steady_clock::time_point prefix_restore_retry_at;
 
     Job();
     Job(const Job&) = delete;
@@ -58,7 +48,6 @@ struct Job {
     void set_text_stop(const TextStopFactory& factory);
 
     bool aborted() const;
-    bool discard_deferred_store() const;
     bool has_output() const;
     bool awaiting_capacity() const;
     bool can_overlap_mtp_output() const;
@@ -87,17 +76,11 @@ struct BatchJob {
 };
 using BatchJobs = std::array<BatchJob, decoder_batch_max_lanes>;
 inline constexpr auto disconnect_poll = std::chrono::milliseconds(10);
-inline constexpr auto prefix_restore_retry = std::chrono::milliseconds(1);
 inline constexpr auto mailbox_grace = std::chrono::milliseconds(1);
 inline constexpr int mailbox_min_lanes = 16;
 inline constexpr int wide_decode_min_ready = 25;
 struct BatchService::State {
-    State(std::unique_ptr<BatchExecutor> owner, bool trace, int mtp_steps,
-          std::unique_ptr<decoder::LmCacheClient> client, std::string identity,
-          SglangCapabilityV1 cache_binding);
-    State(std::unique_ptr<BatchExecutor> owner, bool trace, int mtp_steps,
-          const decoder::LmCacheConfig& cache, std::vector<std::array<std::uint8_t, 16>> devices,
-          std::string identity, SglangCapabilityV1 cache_binding);
+    State(std::unique_ptr<BatchExecutor> owner, bool trace, int mtp_steps, std::string identity);
     State(const State&) = delete;
     State& operator=(const State&) = delete;
     State(State&&) = delete;
@@ -120,14 +103,9 @@ struct BatchService::State {
     bool prepare(BatchSession& batch, int slot, const std::shared_ptr<Job>& job, bool buffered,
                  bool capacity_blocked);
     bool admit(BatchSession& batch, int slot, Job& job);
-    bool defer_capacity_retry(BatchSession& batch, Job& job, std::exception_ptr error);
+    bool defer_capacity_retry(Job& job, std::exception_ptr error);
     bool publish(int slot, Job& job, const DecoderBatchStep& step);
     void publish_steps(const Jobs& snapshot, const Selection& selected, Steps& steps);
-    void begin_cache_read(int slot, const std::shared_ptr<Job>& job);
-    void cancel_cache_read(Job& job) const;
-    void configure_checkpoint(Job& job);
-    bool prefix_ready(const Job& job) const;
-    bool poll_prefix(BatchSession& batch, int slot, const std::shared_ptr<Job>& job);
     void fail_jobs(const std::exception_ptr& error, bool permanent);
     void cancel(std::unique_lock<std::mutex>& lock, int slot, Job& job);
     DecoderResult consume(std::unique_lock<std::mutex>& lock, int slot, Job& job,
@@ -160,11 +138,9 @@ struct BatchService::State {
     const bool cuda_graphs;
     const int mtp_steps;
     const int max_active;
-    const int prefix_cache_entries;
     const int max_num_batched_tokens;
     const bool resident_prefix_cache;
     const std::string cache_identity;
-    const SglangCapabilityV1 cache_binding;
     std::mutex mutex;
     std::condition_variable changed;
     Jobs jobs;
@@ -176,7 +152,6 @@ struct BatchService::State {
     Clock::time_point last_generation = Clock::time_point::min();
     std::optional<HealthProbe> health_probe;
     BatchMetrics counters;
-    BatchSession* session = nullptr;
     std::optional<BatchProfile> profile;
     std::uint64_t profile_epoch = 0;
     std::size_t profile_limit = 0;
@@ -185,7 +160,6 @@ struct BatchService::State {
     std::exception_ptr failure;
     std::atomic_bool failed{false};
     std::unique_ptr<BatchExecutor> executor;
-    std::unique_ptr<BatchCache> lmcache;
 };
 
 }

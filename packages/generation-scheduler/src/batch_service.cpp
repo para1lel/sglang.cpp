@@ -19,32 +19,16 @@ std::uint32_t slot_mask(int slot) {
 }
 
 BatchService::State::State(std::unique_ptr<BatchExecutor> owner, bool trace, int mtp_steps,
-                           std::unique_ptr<decoder::LmCacheClient> client, std::string identity,
-                           SglangCapabilityV1 binding)
+                           std::string identity)
     : trace(trace), cuda_graphs(owner->options().cuda_graphs), mtp_steps(mtp_steps),
       max_active(owner->options().max_active),
-      prefix_cache_entries(owner->options().prefix_cache_entries),
       max_num_batched_tokens(owner->options().max_num_batched_tokens),
-      resident_prefix_cache(owner->options().resident_prefix_cache), cache_identity(identity),
-      cache_binding(binding), admission(max_active), step_order(max_active),
+      resident_prefix_cache(owner->options().resident_prefix_cache),
+      cache_identity(std::move(identity)), admission(max_active), step_order(max_active),
       executor(std::move(owner)) {
     if (max_active < 1 || max_active > decoder_batch_max_lanes) {
         throw std::invalid_argument("Invalid decoder batch service capacity");
     }
-    counters.cache_capacity = prefix_cache_entries;
-    if (client)
-        lmcache = std::make_unique<BatchCache>(std::move(client), std::move(identity), max_active);
-}
-
-BatchService::State::State(std::unique_ptr<BatchExecutor> owner, bool trace, int mtp_steps,
-                           const decoder::LmCacheConfig& cache,
-                           std::vector<std::array<std::uint8_t, 16>> devices, std::string identity,
-                           SglangCapabilityV1 binding)
-    : State(std::move(owner), trace, mtp_steps, {}, identity, binding) {
-    if (devices.size() == 1)
-        throw std::invalid_argument("Ranked LMCache requires at least two rank devices");
-    lmcache = std::make_unique<BatchCache>(cache, std::move(devices), std::move(identity),
-                                           max_active, binding);
 }
 
 void BatchService::State::start() {
@@ -52,7 +36,6 @@ void BatchService::State::start() {
         [this](BatchSession& batch) {
             const std::scoped_lock lock(mutex);
             counters.cache = batch.prefix_cache_stats();
-            session = &batch;
         },
         [this](BatchSession& batch) {
             try {
@@ -60,17 +43,12 @@ void BatchService::State::start() {
             } catch (...) {
                 fail_jobs(std::current_exception(), true);
             }
-            if (lmcache) {
-                lmcache->stop_restores();
-                lmcache->drain_transfers();
-            }
             try {
                 batch.release_retired_allocations();
             } catch (...) {
                 fail_jobs(std::current_exception(), true);
             }
             const std::scoped_lock lock(mutex);
-            session = nullptr;
             counters.cache = batch.prefix_cache_stats();
         });
 }
@@ -84,15 +62,9 @@ BatchService::State::~State() {
                 std::make_exception_ptr(CacheResetUnavailable("Prefix cache service is closing")));
             reset_pending.reset();
         }
-        for (const auto& job : jobs)
-            if (job)
-                cancel_cache_read(*job);
     }
-    if (lmcache)
-        lmcache->stop_restores();
     changed.notify_all();
     executor->join();
-    lmcache.reset();
 }
 
 void BatchService::State::fail_jobs(const std::exception_ptr& error, bool permanent) {
@@ -106,9 +78,7 @@ void BatchService::State::fail_jobs(const std::exception_ptr& error, bool perman
         }
     }
     for (auto& job : jobs) {
-        if (job && (!job->retiring_prefix || permanent)) {
-            cancel_cache_read(*job);
-            job->deferred_finish.reset();
+        if (job) {
             if ((job->request_id != nullptr) && !job->request_id->finish() && !job->cancelled &&
                 job->can_overlap_mtp_output()) {
                 job->request_id->finish_abort();
@@ -116,13 +86,7 @@ void BatchService::State::fail_jobs(const std::exception_ptr& error, bool perman
             } else {
                 job->error = error;
             }
-            if (!permanent && job->prefix_operation.valid()) {
-                job->prefix_pending = true;
-                job->retiring_prefix = true;
-                job->request_id = nullptr;
-            } else {
-                job.reset();
-            }
+            job.reset();
         }
     }
     changed.notify_all();
@@ -143,10 +107,8 @@ bool BatchService::State::has_runnable_job(Clock::time_point& retry_at) const {
         const auto& job = jobs[slot];
         if (!job)
             continue;
-        if (prefix_ready(*job) || job->ready(false, capacity_blocked))
+        if (job->ready(false, capacity_blocked))
             return true;
-        if (job->prefix_restore_retry_at != Clock::time_point{})
-            retry_at = std::min(retry_at, job->prefix_restore_retry_at);
         if (!capacity_blocked && job->awaiting_capacity()) {
             capacity_blocked = true;
             retry_at = std::min(retry_at, job->admission_retry_at);
@@ -161,7 +123,6 @@ std::optional<Work> BatchService::State::wait_for_jobs(BatchSession& batch) {
     Clock::time_point retry_at;
     const auto ready = [&] {
         return closing || reset_pending || decode_cohort_ready(true) || idle_for_health() ||
-               (trace && lmcache && batch.prefix_cache_stats().stores != counters.cache.stores) ||
                has_runnable_job(retry_at);
     };
     if (std::none_of(jobs.cbegin(), end, [](const auto& job) { return bool(job); }) &&
@@ -231,7 +192,7 @@ std::uint32_t BatchService::State::refresh_prefill_roster(Work& work, int capaci
             break;
         const auto& job = jobs[slot];
         if (job && job != work.jobs[slot] && !job->health_check && !job->admitted &&
-            !job->cache_reading && !job->cancelled && !job->aborted()) {
+            !job->cancelled && !job->aborted()) {
             work.jobs[slot] = job;
             added |= slot_mask(slot);
             --capacity;
@@ -255,7 +216,6 @@ bool BatchService::State::prepare(BatchSession& batch, int slot, const std::shar
             batch.cancel(slot);
         }
         const std::scoped_lock lock(mutex);
-        cancel_cache_read(*job);
         job->admission_retry_at = {};
         publish(slot, *job, {std::nullopt, DecoderFinishReason::cancelled});
         changed.notify_all();
@@ -307,10 +267,6 @@ void BatchService::State::publish_steps(const Jobs& snapshot, const Selection& s
             continue;
         auto& job = *snapshot[slot];
         auto& step = steps[slot];
-        job.prefix_pending = step.prefix_pending;
-        if (job.prefix_pending) {
-            job.deferred_finish = std::exchange(step.finish_reason, {});
-        }
         if (publish(slot, job, step)) {
             generated = true;
         }
@@ -335,8 +291,6 @@ int BatchService::State::select_work(BatchSession& batch, Work& work, Selection&
             continue;
         }
         cold &= !job->admitted;
-        if (job->prefix_pending && !poll_prefix(batch, slot, job))
-            continue;
         selected[slot] = prepare(batch, slot, job, work.buffered, capacity_blocked);
         capacity_blocked |= job->admission_retry_at != Clock::time_point{};
         starts_long_prefill |= cold && selected[slot] && !job->health_check &&
@@ -373,8 +327,7 @@ Steps BatchService::State::advance_work(BatchSession& batch, const Selection& se
 }
 
 void BatchService::State::process(BatchSession& batch) {
-    const bool cache_enabled = lmcache || resident_prefix_cache || prefix_cache_entries != 0;
-    BatchTrace trace_state(trace && cache_enabled, batch.prefix_cache_stats());
+    BatchTrace trace_state(trace && resident_prefix_cache, batch.prefix_cache_stats());
     while (auto snapshot = wait_for_jobs(batch)) {
         const auto iteration = begin_iteration(batch);
         if (!iteration)
@@ -400,7 +353,8 @@ void BatchService::State::process(BatchSession& batch) {
             trace_state.step(width, steps, stats, batch.request_device_allocation_bytes(),
                              {max_active, max_num_batched_tokens, mtp_steps});
         }
-        const auto cache = cache_enabled ? batch.prefix_cache_stats() : DecoderPrefixCacheStats{};
+        const auto cache =
+            resident_prefix_cache ? batch.prefix_cache_stats() : DecoderPrefixCacheStats{};
         trace_state.cache(cache, steps);
         {
             const std::scoped_lock lock(mutex);
@@ -416,12 +370,10 @@ void BatchService::State::process(BatchSession& batch) {
 }
 
 void BatchService::State::cancel(std::unique_lock<std::mutex>& lock, int slot, Job& job) {
-    if (jobs[slot].get() != &job || job.retiring_prefix) {
+    if (jobs[slot].get() != &job) {
         return;
     }
     job.cancelled = !job.completion_claimed;
-    if (job.cancelled)
-        cancel_cache_read(job);
     changed.notify_all();
     changed.wait(lock, [&] { return jobs[slot].get() != &job; });
 }
@@ -485,14 +437,10 @@ DecoderResult BatchService::State::consume(std::unique_lock<std::mutex>& lock, i
 
 void BatchService::State::cancel_batch(std::unique_lock<std::mutex>& lock,
                                        const BatchJobs& active) {
-    const auto owned = [&](int slot) {
-        return active[slot].job && jobs[slot] == active[slot].job && !jobs[slot]->retiring_prefix;
-    };
+    const auto owned = [&](int slot) { return active[slot].job && jobs[slot] == active[slot].job; };
     for (int slot = 0; slot < max_active; ++slot) {
         if (owned(slot)) {
             jobs[slot]->cancelled = !jobs[slot]->completion_claimed;
-            if (jobs[slot]->cancelled)
-                cancel_cache_read(*jobs[slot]);
         }
     }
     changed.notify_all();
@@ -536,7 +484,6 @@ void BatchService::State::enqueue_batch(int owner, const std::vector<BatchPrompt
         active[slot] = {job, next++};
         admission.admitted(slot);
         jobs[slot] = std::move(job);
-        begin_cache_read(slot, jobs[slot]);
         if (indexed) {
             indexed_admission.claimed(owner, lane);
         }
@@ -675,37 +622,16 @@ void BatchService::State::wait_for_indexed_slots(int owner, const BatchJobs& act
     indexed_admission.wait(owner, IndexedAdmission::SlotMask{slots});
 }
 
-BatchService::BatchService(std::unique_ptr<BatchExecutor> executor, bool trace, int mtp_steps)
-    : BatchService(std::move(executor), trace, mtp_steps, {}, {}) {
-}
-
 BatchService::BatchService(std::unique_ptr<BatchExecutor> executor, bool trace, int mtp_steps,
-                           std::unique_ptr<decoder::LmCacheClient> cache, std::string identity,
-                           SglangCapabilityV1 cache_binding) {
+                           std::string cache_identity) {
     if (!executor)
         throw std::invalid_argument("Missing decoder batch executor");
-    state_ = std::make_unique<State>(std::move(executor), trace, mtp_steps, std::move(cache),
-                                     std::move(identity), cache_binding);
-    state_->start();
-}
-
-BatchService::BatchService(std::unique_ptr<BatchExecutor> executor, bool trace, int mtp_steps,
-                           const decoder::LmCacheConfig& cache,
-                           std::vector<std::array<std::uint8_t, 16>> rank_devices,
-                           std::string identity, SglangCapabilityV1 cache_binding) {
-    if (!executor)
-        throw std::invalid_argument("Missing decoder batch executor");
-    state_ = std::make_unique<State>(std::move(executor), trace, mtp_steps, cache,
-                                     std::move(rank_devices), std::move(identity), cache_binding);
+    state_ =
+        std::make_unique<State>(std::move(executor), trace, mtp_steps, std::move(cache_identity));
     state_->start();
 }
 
 BatchService::~BatchService() = default;
-
-void BatchService::stop_cache_restores() noexcept {
-    if (state_->lmcache)
-        state_->lmcache->stop_restores();
-}
 
 void BatchService::quiesce() {
     auto& state = *state_;
@@ -717,9 +643,6 @@ void BatchService::quiesce() {
                                  std::none_of(state.jobs.begin(), state.jobs.end(),
                                               [](const auto& job) { return job != nullptr; }));
     });
-    lock.unlock();
-    if (state.lmcache)
-        state.lmcache->drain_transfers();
 }
 
 bool BatchService::ready() const {
@@ -784,17 +707,6 @@ BatchMetrics BatchService::metrics() const {
         if (!job || job->admitted || job->cancelled || job->aborted())
             continue;
         metrics.admission_waiting_for_capacity += static_cast<int>(job->awaiting_capacity());
-        metrics.admission_waiting_for_lookup += static_cast<int>(job->cache_reading);
-        metrics.admission_waiting_for_restore +=
-            static_cast<int>(job->prefix_pending && !job->retiring_prefix);
-    }
-    if (const auto* cache = state_->lmcache.get()) {
-        const auto* session = state_->session;
-        const bool backup_pending = session != nullptr && session->prefix_backup_pending();
-        metrics.lmcache = cache->metrics();
-        if (backup_pending && metrics.lmcache.pending_stores == 0)
-            metrics.lmcache.pending_stores = 1;
-        metrics.cache.stores = metrics.lmcache.stores;
     }
     metrics.tp_ar_present = state_->executor->tp_ar_counters(metrics.tp_ar);
     return metrics;
@@ -915,7 +827,6 @@ DecoderResult BatchService::generate(int slot, const std::vector<int>& prompt,
         }
         state_->admission.admitted(slot);
         queue = job;
-        state_->begin_cache_read(slot, job);
         state_->changed.notify_all();
         auto result = state_->consume(lock, slot, *job, callbacks);
         result.cached_prompt_tokens = job->cached_tokens;

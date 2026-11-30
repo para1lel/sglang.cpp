@@ -9,9 +9,7 @@ namespace sglang::server {
 
 class SchedulerService {
   public:
-    SchedulerService(SglangSchedulerConfigV1 config,
-                     const std::optional<decoder::LmCacheConfig>& lmcache,
-                     SchedulerProviders providers);
+    SchedulerService(SglangSchedulerConfigV1 config, SchedulerProviders providers);
     void begin(int slot);
     void complete(int slot) noexcept;
     void open();

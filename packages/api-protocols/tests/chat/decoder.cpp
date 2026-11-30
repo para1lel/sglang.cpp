@@ -145,7 +145,6 @@ struct Lane {
     std::shared_ptr<const DecoderPromptLogprobs> prompt_scores = nullptr;
     std::vector<int> resident_prompt;
 
-    bool prefix_restore_pending = false;
     DecoderBatchStep step() {
         if (tokens == options.max_new_tokens) {
             return {std::nullopt, DecoderFinishReason::length, false};
@@ -617,36 +616,11 @@ DecoderPrefixCacheStats DecoderBatch::prefix_cache_stats() const {
     return state_->prefix_cache.stats();
 }
 
-bool DecoderBatch::prefix_backup_pending() const {
-    const auto stats = prefix_cache_stats();
-    return stats.backups_started > stats.backups_completed + stats.backups_failed;
-}
-
 void DecoderBatch::reset_prefix_cache() {
     if (request_device_allocation_bytes() != 0) {
         throw std::logic_error("Cannot reset prefix cache with active CPU lanes");
     }
     state_->prefix_cache.reset();
-}
-
-bool DecoderBatch::prefix_restore_waiting(int slot) const {
-    if (slot < 0 || std::cmp_greater_equal(slot, state_->lanes.size())) {
-        return false;
-    }
-    const auto& lane = state_->lanes[slot];
-    return lane && lane->prefix_restore_pending;
-}
-
-DecoderBatchPrefixUpdate DecoderBatch::poll_prefix(int slot) {
-    if (slot < 0 || std::cmp_greater_equal(slot, state_->lanes.size())) {
-        throw std::logic_error("Unexpected CPU prefix transfer");
-    }
-    auto& requested = state_->lanes[slot];
-    if (!requested || !requested->prefix_restore_pending) {
-        throw std::logic_error("Unexpected CPU prefix transfer");
-    }
-    requested->prefix_restore_pending = false;
-    return {.pending = false, .restored = std::nullopt};
 }
 
 void DecoderBatch::release_retired_allocations() {

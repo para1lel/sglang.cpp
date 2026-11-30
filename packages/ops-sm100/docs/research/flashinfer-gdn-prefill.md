@@ -1,6 +1,6 @@
 # FlashInfer chunk-64 GDN prefill on SM100
 
-The vLLM benchmark pins FlashInfer Python 0.7.4. Its installed build metadata and the upstream release commit resolve to `77039051b0be921788dc2784ec41423b558878ec`. Use this revision for the algorithm, the C++ instruction reference, and parity comparisons. KernelWiki leads to FlashInfer PR #3001, the original CuTe DSL implementation at `7c562d502513343c40281d15f4f846af38ecebe1`. That PR's B200 benchmarks cover its own configurations and baseline. [Benchmark constraints](../../../../benchmarks/vllm/constraints.txt#L41) · [Release commit](https://github.com/flashinfer-ai/flashinfer/commit/77039051b0be921788dc2784ec41423b558878ec) · [Original FlashInfer PR](https://github.com/flashinfer-ai/flashinfer/pull/3001)
+The vLLM benchmark pins FlashInfer Python 0.7.4. Its installed build metadata and the upstream release commit resolve to `77039051b0be921788dc2784ec41423b558878ec`. Use this revision for the algorithm, the C++ instruction reference, and parity comparisons. KernelWiki leads to FlashInfer PR #3001, the original CuTe DSL implementation at `7c562d502513343c40281d15f4f846af38ecebe1`. That PR's B200 benchmarks cover its own configurations and baseline. [Benchmark constraints](../../../../benchmarks/vllm/constraints.txt#L41)<!-- prefix: "flashinfer-p" --> · [Release commit](https://github.com/flashinfer-ai/flashinfer/commit/77039051b0be921788dc2784ec41423b558878ec) · [Original FlashInfer PR](https://github.com/flashinfer-ai/flashinfer/pull/3001)
 
 ## Sources and attribution
 

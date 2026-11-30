@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <charconv>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace sglang::server {
@@ -31,7 +33,7 @@ constexpr IntegerOption integers[]{
     {"--mtp-k", &SglangSchedulerConfigV1::mtp_steps, 0, decoder_max_mtp_steps},
     {"--prefix-gqa-pages", &SglangSchedulerConfigV1::prefix_gqa_pages, 0, dimension_limit},
     {"--prefix-gdn-slots", &SglangSchedulerConfigV1::prefix_gdn_slots, 0, dimension_limit},
-    {"--prefix-cache-entries", &SglangSchedulerConfigV1::lmcache_enabled, 0, 0},
+    {"--prefix-cache-entries", &SglangSchedulerConfigV1::prefix_cache_enabled, 0, 0},
 };
 
 int read_integer(std::string_view argument, const IntegerOption& option) {
@@ -62,28 +64,23 @@ void read_switch(SglangSchedulerConfigV1& config, std::string_view option) {
         config.eager = 1;
 }
 
-void read_option(SchedulerOptions& result, std::string_view option, const char* value) {
-    if (option == "--lmcache-socket") {
-        result.lmcache = decoder::LmCacheConfig{.endpoint = value};
-        return;
-    }
+void read_option(SglangSchedulerConfigV1& config, std::string_view option, const char* value) {
     const auto* integer = std::ranges::find(integers, option, &IntegerOption::name);
     if (integer != std::end(integers))
-        result.config.*integer->member = read_integer(value, *integer);
+        config.*integer->member = read_integer(value, *integer);
+}
 }
 
-}
-
-SchedulerOptions parse_scheduler_options(const SglangPluginArgsV1& arguments) {
-    SchedulerOptions options{};
-    options.config.max_active = decoder_default_max_running_requests;
-    options.config.max_num_batched_tokens = decoder_default_max_num_batched_tokens;
-    options.config.mtp_steps = decoder_max_mtp_steps;
-    options.config.lmcache_enabled = 1;
+SglangSchedulerConfigV1 parse_scheduler_options(const SglangPluginArgsV1& arguments) {
+    SglangSchedulerConfigV1 options{};
+    options.max_active = decoder_default_max_running_requests;
+    options.max_num_batched_tokens = decoder_default_max_num_batched_tokens;
+    options.mtp_steps = decoder_max_mtp_steps;
+    options.prefix_cache_enabled = 1;
     for (int index = 1; index < arguments.argc; ++index) {
         const std::string_view option(arguments.argv[index]);
         if (!takes_value(option)) {
-            read_switch(options.config, option);
+            read_switch(options, option);
             continue;
         }
         if (++index == arguments.argc)
@@ -92,5 +89,4 @@ SchedulerOptions parse_scheduler_options(const SglangPluginArgsV1& arguments) {
     }
     return options;
 }
-
 }

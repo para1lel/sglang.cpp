@@ -91,8 +91,7 @@ void batch(const Decoder& decoder, const Prompts& prompts, bool sample, bool gra
             if (!selected[slot])
                 continue;
             const auto& row = rows[slot];
-            need(!row.sampling_failed && !row.constraint_failed && !row.prefix_pending,
-                 "Unexpected lane failure or pending prefix");
+            need(!row.sampling_failed && !row.constraint_failed, "Unexpected lane failure");
             if (row.token)
                 tokens[slot].push_back(*row.token);
             need(row.extra_token_count >= 0 && row.extra_token_count <= 4,

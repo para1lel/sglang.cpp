@@ -86,7 +86,7 @@ Arguments parse_arguments(const SglangPluginArgsV1& args, bool record_launch_com
         const bool visible = visible_option(option);
         if (option == "--port") {
             arguments.port = parse_port(value);
-        } else if (!visible && option != "--checkpoint" && option != "--lmcache-socket") {
+        } else if (!visible && option != "--checkpoint") {
             throw std::invalid_argument("Invalid argument " + std::string(option));
         }
         if (record_launch_command) {
@@ -244,7 +244,7 @@ std::string server_info_json(const Arguments& arguments, double startup_seconds,
     body += R"(,"prefix_gqa_pages":)" + std::to_string(config.prefix_gqa_pages);
     body += R"(,"prefix_gdn_slots":)" + std::to_string(config.prefix_gdn_slots);
     body += R"(,"resident_prefix_cache":)";
-    body += (config.lmcache_enabled != 0) ? "true" : "false";
+    body += (config.prefix_cache_enabled != 0) ? "true" : "false";
     append_memory_pools(body, model, backend.tp_size);
     body += R"(,"max_running_requests":)" + std::to_string(config.max_active);
     body += R"(,"max_num_batched_tokens":)" + std::to_string(config.max_num_batched_tokens);
@@ -257,11 +257,7 @@ std::string server_info_json(const Arguments& arguments, double startup_seconds,
                 : "false";
     body += R"(,"certified_int8_verify_head":)";
     body += (backend.has_certified_vocab != 0) ? "true" : "false";
-    const auto lmcache = service.metrics().lmcache;
-    body += R"(,"prefix_cache_entries":0,"lmcache_enabled":)";
-    body += lmcache.enabled ? "true" : "false";
-    body += R"(,"lmcache_available":)";
-    body += lmcache.available ? "true" : "false";
+    body += R"(,"prefix_cache_entries":0)";
     body += R"(,"fp8_prefill":)";
     const bool tc_prefill = backend.tensor_core_prefill != 0;
     sglang::json::append_quoted(body, tc_prefill ? "tensor-core" : "exact");
@@ -301,7 +297,7 @@ constexpr char protocol_usage[] =
     "                       [--max-num-batched-tokens N] [--trace-batches]\n"
     "                       [--gpu-memory-utilization FRACTION]\n"
     "                       [--prefix-gqa-pages N] [--prefix-gdn-slots N]\n"
-    "                       [--lmcache-socket PATH] [--prefix-cache-entries 0]\n"
+    "                       [--prefix-cache-entries 0]\n"
     "                       [--reasoning-parser qwen3|none]\n"
     "                       [--tool-call-parser qwen3_coder]\n"
     "                       [--enable-response-store]\n"
@@ -314,10 +310,9 @@ constexpr char protocol_usage[] =
     "Eligible greedy output logprobs use the configured MTP depth.\n"
     "Batch graphs: enabled by default for eligible decode steps.\n"
     "Eager decode: disable graph replay.\n"
-    "GPU memory fraction defaults to 0.88. Prefix capacities of zero are automatic.\n"
+    "GPU memory fraction defaults to 0.92. Prefix capacities of zero are automatic.\n"
     "Resident GPU prefix reuse is enabled by default.\n"
-    "Use --lmcache-socket PATH to opt in to LMCache.\n"
-    "Set --prefix-cache-entries 0 to disable resident prefix reuse and LMCache.\n";
+    "Set --prefix-cache-entries 0 to disable resident prefix reuse.\n";
 
 std::chrono::duration<double>
 startup_elapsed(std::uint64_t model_started,
@@ -390,7 +385,7 @@ class Server {
                     complete(connection, service, slot, tokenizer, body);
                 }
             },
-            health, service.config().lmcache_enabled != 0,
+            health, service.config().prefix_cache_enabled != 0,
             [this](std::string_view body) { return native_generate.prepare(body); },
             [this](const Socket& connection, TokenizationRoute route, std::string_view body) {
                 tokenization.serve(connection, route, body);
@@ -477,7 +472,6 @@ void shutdown(void* context) noexcept {
     try {
         auto& server = *static_cast<Server*>(context);
         server.connections->shutdown();
-        server.service.stop_cache_restores();
     } catch (...) {
         std::terminate();
     }
@@ -606,17 +600,16 @@ int get_capability(void* instance, const char* name, SglangCapabilityV1* capabil
 constexpr SglangCapabilitySpecV1 capabilities[]{{SGLANG_HTTP_CAPABILITY, SGLANG_HTTP_VERSION}};
 constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_MODEL_CAPABILITY, "^1.0.0"},
-    {SGLANG_MODEL_BATCH_CAPABILITY, "^1.0.0"},
-    {SGLANG_GENERATION_SCHEDULER_CAPABILITY, "^1.0.0"},
+    {SGLANG_MODEL_BATCH_CAPABILITY, "^2.0.0"},
+    {SGLANG_GENERATION_SCHEDULER_CAPABILITY, "^2.0.0"},
     {SGLANG_SERVICE_CONTROL_CAPABILITY, "^1.0.0"},
     {SGLANG_API_TOKENIZATION_CAPABILITY, "^1.0.0"},
 };
 constexpr SglangPluginV1 plugin{
-    SGLANG_PLUGIN_ABI_V1,    sizeof(SglangPluginV1), "api-protocols",         "1.0.0", capabilities,
+    SGLANG_PLUGIN_ABI_V1,    sizeof(SglangPluginV1), "api-protocols",         "2.0.0", capabilities,
     std::size(capabilities), dependencies,           std::size(dependencies), start,   stop,
     get_capability,          validate_args,          protocol_usage,
 };
-
 }
 }
 

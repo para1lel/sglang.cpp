@@ -1,7 +1,6 @@
 #pragma once
 
 #include "sglang/server/batch_request.h"
-#include "sglang/runtime/cache/lmcache_client.h"
 #include "sglang/decoder_media.h"
 #include "sglang/runtime/server/batch_executor.h"
 
@@ -11,14 +10,8 @@ namespace sglang::server::batch_service_detail {
 
 class BatchService {
   public:
-    BatchService(std::unique_ptr<BatchExecutor> executor, bool trace, int mtp_steps = 0);
-    BatchService(std::unique_ptr<BatchExecutor> executor, bool trace, int mtp_steps,
-                 std::unique_ptr<decoder::LmCacheClient> cache, std::string cache_identity,
-                 SglangCapabilityV1 cache_binding = SglangCapabilityV1());
-    BatchService(std::unique_ptr<BatchExecutor> executor, bool trace, int mtp_steps,
-                 const decoder::LmCacheConfig& cache,
-                 std::vector<std::array<std::uint8_t, 16>> rank_devices, std::string cache_identity,
-                 SglangCapabilityV1 cache_binding = SglangCapabilityV1());
+    BatchService(std::unique_ptr<BatchExecutor> executor, bool trace, int mtp_steps = 0,
+                 std::string cache_identity = std::string());
     ~BatchService();
     BatchService(const BatchService&) = delete;
     BatchService& operator=(const BatchService&) = delete;
@@ -33,7 +26,6 @@ class BatchService {
     generate_batch(int slot, const std::vector<BatchPrompt>& prompts,
                    const BatchCallbacks& callbacks);
     void notify_abort();
-    void stop_cache_restores() noexcept;
     void quiesce();
     bool ready() const;
     bool wait_for_generation(std::chrono::steady_clock::time_point started,

@@ -9,11 +9,6 @@ namespace sglang::decoder {
 struct DraftOperatorCapabilities;
 struct DraftDepthScratch;
 struct PrefillProjections;
-struct PrefixCacheRead;
-struct PrefixCacheLayout;
-class PrefixPrefillSnapshot;
-struct PrefixDeviceTransfer;
-struct PrefixRestoreExtent;
 
 inline constexpr int draft_projection_rows = 16;
 
@@ -122,7 +117,6 @@ class MtpDraftRequest {
     std::size_t device_allocation_bytes() const;
     void recycle_after_completion();
     const PrefixPages& resident_prefix_pages() const;
-    const std::vector<std::int32_t>& prefix_physical_pages() const;
     void commit_restored_prefix(int rows);
 
   private:
@@ -133,21 +127,6 @@ class MtpDraftRequest {
     static void enqueue_wave_impl(MtpDraftInput* rows, int count, bool score, cudaStream_t stream,
                                   bool defer_score, Bf16* packed = nullptr, bool exact = false);
     static void enqueue_compact_wave(std::span<MtpDraftInput> rows, cudaStream_t stream);
-    friend PrefixDeviceTransfer
-    restore_prefix_view(Request& request, const PrefixCacheRead& read, cudaStream_t initialized,
-                        const MtpDraftRequest* draft, const PrefixCacheLayout* layout,
-                        const std::shared_ptr<PrefixPrefillSnapshot>& snapshot,
-                        const PrefixRestoreExtent* extent);
-    friend PrefixDeviceTransfer
-    export_prefix_view(const Request& request, int gqa_begin, int draft_begin, int end,
-                       cudaStream_t source_ready, const MtpDraftRequest* draft,
-                       const Workspace* row, bool attention_only, const PrefixCacheLayout* layout,
-                       const std::shared_ptr<PrefixPrefillSnapshot>& snapshot);
-    friend int commit_restored_prefix(Request& request, const PrefixDeviceTransfer& view,
-                                      MtpDraftRequest* draft, cudaStream_t stream);
-    Mxfp8KvCache prefix_cache_view(int rows, bool storing) const;
-    const Allocations& prefix_cache_memory() const;
-
     struct State;
     static void score_tp(State* const* const (&states)[2], int count,
                          const cudaStream_t (&streams)[2], std::uint8_t* const (&packed)[2],

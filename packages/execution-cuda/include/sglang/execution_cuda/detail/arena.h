@@ -101,7 +101,6 @@ class Arena {
     std::size_t available_bytes();
     std::size_t cache_capacity() const;
     std::size_t cache_available_bytes();
-    SglangCudaArenaAddressV1 export_address(const void* pointer, std::size_t bytes) const;
     int device() const noexcept;
     void report_cleanup_error(cudaError_t status) const noexcept;
 

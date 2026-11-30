@@ -65,7 +65,7 @@ compile_arm() {
     sha256sum "${native_libraries[@]}" "${native_inputs[@]}" "$decoder_header" \
         "$model/include/sglang/decoder_batch.h" >"$output/$name-inputs-before.sha256"
     "$cxx" -std=c++23 -O2 -Wall -Wextra -Werror "${native_includes[@]}" \
-        "$model_tests/fixtures/graph_generalization.cpp" -Wl,--wrap=cudaIpcGetMemHandle \
+        "$model_tests/fixtures/graph_generalization.cpp" \
         "${native_sources[@]}" \
         -Wl,--wrap=_ZN6sglang7decoder14TensorParallel25record_fused_graph_replayEv \
         -Wl,--wrap=_ZN6sglang7decoder14TensorParallel25record_fused_graph_replayEii \

@@ -14,7 +14,8 @@ local function add_execution_sources()
     add_linkdirs(path.join(toolkit, "lib"), {public = true})
     add_rpathdirs(path.join(toolkit, "lib"), {public = true})
     add_syslinks("cudart", {public = true})
-    add_files("src/cuda_execution.cpp", "src/arena.cpp", "src/arena_api.cpp", "src/row_copy.cu")
+    add_files("src/cuda_execution.cpp", "src/arena.cpp", "src/arena_api.cpp",
+              "src/arena_stream.cpp", "src/row_copy.cu")
 end
 
 target("sglang_cuda_support")
@@ -33,7 +34,7 @@ target_end()
 
 target("sglang-execution-cuda")
     set_kind("shared")
-    set_version("1.0.0")
+    set_version("1.0.1")
     set_values("sglang.plugin.name", "execution-cuda")
     set_targetdir("$(builddir)/packages/execution-cuda")
     add_rules("sglang.plugin")

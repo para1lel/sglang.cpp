@@ -1,14 +1,17 @@
 #include "sglang/execution_cuda/detail/arena.h"
+#include "sglang/sequence_cache_api.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <ranges>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -42,43 +45,6 @@ std::size_t align_up(std::size_t bytes, std::size_t alignment) {
 std::size_t align_down(std::size_t bytes, std::size_t alignment) {
     return bytes / alignment * alignment;
 }
-
-void report(cudaError_t status, const char* operation) noexcept {
-    if (status != cudaSuccess) {
-        static_cast<void>(std::fputs(operation, stderr));
-        static_cast<void>(std::fputs(": ", stderr));
-        static_cast<void>(std::fputs(cudaGetErrorString(status), stderr));
-        static_cast<void>(std::fputc('\n', stderr));
-    }
-}
-
-class ArenaDevice {
-  public:
-    explicit ArenaDevice(int device) noexcept {
-        status = cudaGetDevice(&previous_);
-        if (status == cudaSuccess && previous_ != device) {
-            status = cudaSetDevice(device);
-            switched_ = status == cudaSuccess;
-        }
-    }
-
-    ArenaDevice(const ArenaDevice&) = delete;
-    ArenaDevice& operator=(const ArenaDevice&) = delete;
-    ArenaDevice(ArenaDevice&&) = delete;
-    ArenaDevice& operator=(ArenaDevice&&) = delete;
-
-    ~ArenaDevice() {
-        if (switched_) {
-            report(cudaSetDevice(previous_), "Restore device after CUDA arena operation");
-        }
-    }
-
-    cudaError_t status;
-
-  private:
-    int previous_ = 0;
-    bool switched_ = false;
-};
 
 struct ReleaseBacking {
     ArenaRegistry* registry = nullptr;
@@ -136,6 +102,13 @@ struct Regions {
         return static_cast<std::byte*>(backing.get()) + start;
     }
 
+    std::size_t largest_free() const noexcept {
+        std::size_t largest = 0;
+        for (const auto& [start, size] : free)
+            largest = std::max(largest, size);
+        return largest;
+    }
+
     void give(void* pointer) noexcept {
         auto block = occupied.extract(offset(pointer));
         if (block.empty())
@@ -160,6 +133,8 @@ struct Regions {
 }
 
 struct Arena::State {
+    struct Access;
+
     struct Deferred {
         void* pointer;
         cudaEvent_t event;
@@ -316,18 +291,386 @@ struct Arena::State {
     const double utilization;
     ArenaRegistry& registry;
     mutable std::mutex mutex;
+    std::weak_ptr<ArenaLoanGroup> loans;
+    std::size_t loan_rank = 0;
+    bool loan_fault = false;
     std::size_t budget = 0;
     std::size_t charged = 0;
     std::size_t external_reserved = 0;
     std::size_t external_in_use = 0;
     bool committed = false;
     bool unsafe_release = false;
+    void check_loan_fault() const {
+        if (loan_fault)
+            throw ArenaError(cudaErrorUnknown,
+                             "Use CUDA arena after an incomplete checkpoint copy");
+    }
+
     std::vector<int> peer_readers;
     Regions general;
     Regions cache;
     std::vector<Regions> startup;
     std::vector<Deferred> deferred;
 };
+
+struct ArenaLoanGroup {
+    using State = Arena::State;
+
+    struct Loan {
+        std::size_t bytes;
+        std::size_t pair;
+    };
+
+    struct Rank {
+        std::shared_ptr<Arena> arena;
+        std::map<std::size_t, Loan> loans;
+        std::size_t start = 0;
+        std::size_t count = 0;
+        std::size_t live = 0;
+        std::size_t peak = 0;
+        std::size_t ordinary_peak = 0;
+    };
+
+    struct Registration {
+        explicit Registration(const std::shared_ptr<ArenaLoanGroup>& owner) : group(owner) {
+        }
+        ~Registration() {
+            group->detach();
+        }
+        Registration(const Registration&) = delete;
+        Registration& operator=(const Registration&) = delete;
+        Registration(Registration&&) = delete;
+        Registration& operator=(Registration&&) = delete;
+
+        static void retain_owner(void* context) noexcept {
+            static_cast<Registration*>(context)->references.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        static void release_owner(void* context) noexcept {
+            auto* owner = static_cast<Registration*>(context);
+            if (owner->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                delete owner;
+        }
+
+        static void set_reclaimer(void* context, void* cache_context,
+                                  SglangCacheLoanEvictV1 callback) noexcept {
+            get(context).set_reclaimer(cache_context, callback);
+        }
+
+        static int try_allocate(void* context, const size_t* bytes, void** pointers,
+                                SglangErrorV1* error) {
+            try {
+                if (bytes == nullptr || pointers == nullptr)
+                    throw std::invalid_argument(
+                        "CUDA checkpoint loan sizes and output are required");
+                return static_cast<int>(get(context).try_allocate(bytes, pointers));
+            } catch (const std::exception& failure) {
+                set_error(error, failure.what(), "");
+                return -1;
+            }
+        }
+
+        static int copy_and_wait(void* context, const SglangCacheLoanCopyRankV1* copies,
+                                 int32_t* complete, SglangErrorV1* error) {
+            const auto status = copies != nullptr && complete != nullptr
+                                    ? get(context).copy_and_wait(copies, *complete)
+                                    : cudaErrorInvalidValue;
+            if (status == cudaSuccess)
+                return 0;
+            set_error(error, "Copy CUDA checkpoint loan: ", cudaGetErrorString(status));
+            return -1;
+        }
+
+        static void set_error(SglangErrorV1* error, std::string_view message,
+                              std::string_view detail) noexcept {
+            if (error == nullptr)
+                return;
+            const auto capacity = sizeof(error->message) - 1;
+            const auto size = message.copy(error->message, capacity);
+            const auto extra = detail.copy(error->message + size, capacity - size);
+            error->message[size + extra] = '\0';
+        }
+
+        static ArenaLoanGroup& get(void* context) {
+            return *static_cast<Registration*>(context)->group;
+        }
+
+        std::shared_ptr<ArenaLoanGroup> group;
+        std::atomic_size_t references{1};
+    };
+
+    explicit ArenaLoanGroup(std::span<const std::shared_ptr<Arena>> arenas)
+        : ranks(rank_storage.data(), arenas.size()) {
+        for (std::size_t i = 0; i < arenas.size(); ++i) {
+            ranks[i].arena = arenas[i];
+            streams[i].arena = arenas[i].get();
+        }
+    }
+
+    bool attach(const std::shared_ptr<ArenaLoanGroup>& group) {
+        auto& registry = ranks.front().arena->state_->registry;
+        const std::scoped_lock registry_lock(registry.mutex);
+        std::array<std::unique_lock<std::mutex>, SGLANG_SEQUENCE_CACHE_MAX_RANKS> locks;
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            const auto& rank = ranks[i];
+            auto& state = *rank.arena->state_;
+            if (&state.registry != &registry ||
+                std::any_of(locks.begin(), locks.end(),
+                            [&state](const auto& lock) { return lock.mutex() == &state.mutex; }))
+                return false;
+            locks[i] = std::unique_lock(state.mutex);
+            if (!state.committed || !state.loans.expired() || state.loan_fault)
+                return false;
+        }
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            auto& state = *ranks[i].arena->state_;
+            state.loans = group;
+            state.loan_rank = i;
+            ranks[i].ordinary_peak = state.general.bytes - state.general.available;
+        }
+        attached = true;
+        return true;
+    }
+
+    void detach() noexcept {
+        const std::scoped_lock lock(mutex);
+        if (!attached)
+            return;
+        set_reclaimer(nullptr, nullptr);
+        for (const auto& rank : ranks) {
+            auto& state = *rank.arena->state_;
+            const std::scoped_lock arena_lock(state.mutex);
+            state.loans.reset();
+        }
+        attached = false;
+    }
+
+    void set_reclaimer(void* owner, SglangCacheLoanEvictV1 callback) noexcept {
+        if (evict != nullptr && (owner != cache || callback != evict) && ranks.front().live != 0)
+            fail_closed();
+        cache = owner;
+        evict = callback;
+    }
+
+    void fail_closed() noexcept {
+        for (const auto& rank : ranks) {
+            auto& state = *rank.arena->state_;
+            const std::scoped_lock lock(state.mutex);
+            state.unsafe_release = true;
+            state.loan_fault = true;
+        }
+    }
+
+    static bool intersects(const Rank& rank, std::size_t start, std::size_t count) {
+        if (rank.loans.empty() || start + count <= rank.loans.begin()->first)
+            return false;
+        auto next = rank.loans.lower_bound(start);
+        if (next != rank.loans.end() && next->first < start + count)
+            return true;
+        if (next == rank.loans.begin())
+            return false;
+        --next;
+        return next->first + next->second.bytes > start;
+    }
+
+    void* allocate(State& state, std::size_t bytes,
+                   std::unique_lock<std::mutex>& arena_lock) const {
+        state.reclaim();
+        const auto count = align_up(bytes, block_alignment);
+        auto* pointer = state.general.take(count);
+        if (pointer == nullptr) {
+            if (auto* startup = state.take_startup(count))
+                return startup;
+            throw ArenaError(cudaErrorMemoryAllocation, "Lease CUDA arena storage");
+        }
+        const auto start = state.general.offset(pointer);
+        const auto& rank = ranks[state.loan_rank];
+        if (intersects(rank, start, count)) {
+            try {
+                arena_lock.unlock();
+                evict(cache, state.loan_rank, pointer, count);
+                arena_lock.lock();
+                state.check_loan_fault();
+                if (intersects(rank, start, count)) {
+                    throw ArenaError(cudaErrorUnknown,
+                                     "Checkpoint cache did not release CUDA arena loan blockers");
+                }
+            } catch (...) {
+                if (!arena_lock.owns_lock())
+                    arena_lock.lock();
+                state.general.give(pointer);
+                throw;
+            }
+        }
+        auto& peak = ranks[state.loan_rank].ordinary_peak;
+        peak = std::max(peak, state.general.bytes - state.general.available);
+        return pointer;
+    }
+
+    static bool find_high(const Regions& general, Rank& rank) {
+        for (const auto& [start, bytes] : general.free | std::views::reverse) {
+            auto end = start + bytes;
+            auto loan = rank.loans.lower_bound(end);
+            while (loan != rank.loans.begin()) {
+                --loan;
+                if (loan->first < start)
+                    break;
+                if (end - loan->first - loan->second.bytes >= rank.count) {
+                    rank.start = end - rank.count;
+                    return true;
+                }
+                end = loan->first;
+            }
+            if (end - start >= rank.count) {
+                rank.start = end - rank.count;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool try_allocate(const std::size_t* bytes, void** pointers) {
+        std::fill_n(pointers, ranks.size(), nullptr);
+        if (evict == nullptr)
+            return false;
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            auto& rank = ranks[i];
+            if (bytes[i] == 0)
+                throw std::invalid_argument("Lease empty CUDA checkpoint loan");
+            rank.count = align_up(bytes[i], block_alignment);
+            auto& state = *rank.arena->state_;
+            const std::scoped_lock lock(state.mutex);
+            state.check_loan_fault();
+            if (!find_high(state.general, rank))
+                return false;
+        }
+
+        const auto pair = ranks.front().start;
+        std::size_t claimed = 0;
+        try {
+            for (auto& rank : ranks) {
+                rank.loans.emplace(rank.start, Loan{rank.count, pair});
+                ++claimed;
+            }
+        } catch (...) {
+            for (std::size_t i = 0; i < claimed; ++i)
+                ranks[i].loans.erase(ranks[i].start);
+            throw;
+        }
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            auto& rank = ranks[i];
+            rank.live += rank.count;
+            rank.peak = std::max(rank.peak, rank.live);
+            pointers[i] =
+                static_cast<std::byte*>(rank.arena->state_->general.backing.get()) + rank.start;
+        }
+        return true;
+    }
+
+    void release(void* const* pointers) const noexcept {
+        const auto pair = ranks.front().arena->state_->general.offset(pointers[0]);
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            const auto& rank = ranks[i];
+            const auto offset = rank.arena->state_->general.offset(pointers[i]);
+            const auto loan = rank.loans.find(offset);
+            if (loan == rank.loans.end() || loan->second.pair != pair)
+                return;
+        }
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            auto& rank = ranks[i];
+            const auto offset = rank.arena->state_->general.offset(pointers[i]);
+            rank.live -= rank.loans.extract(offset).mapped().bytes;
+        }
+    }
+
+    static std::size_t largest_physical(const Regions& general, const Rank& rank) {
+        std::size_t largest = 0;
+        auto loan = rank.loans.begin();
+        for (const auto& [start, bytes] : general.free) {
+            auto next = start;
+            while (loan != rank.loans.end() && loan->first < start + bytes) {
+                largest = std::max(largest, loan->first - next);
+                next = loan->first + loan->second.bytes;
+                ++loan;
+            }
+            largest = std::max(largest, start + bytes - next);
+        }
+        return largest;
+    }
+
+    cudaError_t copy_and_wait(const SglangCacheLoanCopyRankV1* copies, int32_t& complete) {
+        return copy_checkpoint_ranks(std::span(streams).first(ranks.size()), copies, complete);
+    }
+
+    std::mutex mutex;
+    std::array<Rank, SGLANG_SEQUENCE_CACHE_MAX_RANKS> rank_storage;
+    std::span<Rank> ranks;
+    std::array<ArenaLoanStream, SGLANG_SEQUENCE_CACHE_MAX_RANKS> streams;
+    void* cache = nullptr;
+    SglangCacheLoanEvictV1 evict = nullptr;
+    bool attached = false;
+};
+
+struct Arena::State::Access {
+    explicit Access(State& state) : arena(state.mutex) {
+        while ((group = state.loans.lock())) {
+            arena.unlock();
+            coordination = std::unique_lock(group->mutex);
+            arena.lock();
+            if (state.loans.lock() == group)
+                break;
+            arena.unlock();
+            coordination.unlock();
+            group.reset();
+            arena.lock();
+        }
+    }
+
+    std::shared_ptr<ArenaLoanGroup> group;
+    std::unique_lock<std::mutex> coordination;
+    std::unique_lock<std::mutex> arena;
+};
+
+bool Arena::checkpoint_loan_memory(std::span<const std::shared_ptr<Arena>> arenas,
+                                   SglangCacheLoanMemoryV1& memory) {
+    memory = {};
+    if (arenas.empty() || arenas.size() > SGLANG_SEQUENCE_CACHE_MAX_RANKS)
+        return false;
+    const auto group = std::make_shared<ArenaLoanGroup>(arenas);
+    using Registration = ArenaLoanGroup::Registration;
+    auto registration = std::make_unique<Registration>(group);
+    if (!group->attach(group))
+        return false;
+    memory = {
+        sizeof(SglangCacheLoanMemoryV1),
+        {
+            registration.get(),
+            Registration::retain_owner,
+            Registration::release_owner,
+        },
+        [](void* context) { Registration::get(context).mutex.lock(); },
+        [](void* context) { Registration::get(context).mutex.unlock(); },
+        Registration::set_reclaimer,
+        Registration::try_allocate,
+        [](void* context, void* const* pointers) {
+            if (pointers != nullptr)
+                Registration::get(context).release(pointers);
+        },
+        Registration::copy_and_wait,
+        [](void* context, void* const* pointers) {
+            auto& group = Registration::get(context);
+            group.fail_closed();
+            if (pointers != nullptr)
+                group.release(pointers);
+        },
+        {},
+        arenas.size(),
+    };
+    for (std::size_t i = 0; i < arenas.size(); ++i)
+        memory.storage_owners[i] = reinterpret_cast<std::uintptr_t>(arenas[i].get());
+    std::ignore = registration.release();
+    return true;
+}
 
 std::shared_ptr<Arena> Arena::start(ArenaRegistry& entries, int device, double utilization) {
     const std::scoped_lock lock(entries.mutex);
@@ -454,7 +797,10 @@ std::size_t Arena::budget_bytes() const {
 void* Arena::allocate(std::size_t bytes) {
     if (bytes == 0)
         throw ArenaError(cudaErrorInvalidValue, "Lease empty CUDA arena storage");
-    const std::scoped_lock lock(state_->mutex);
+    State::Access access(*state_);
+    state_->check_loan_fault();
+    if (access.group)
+        return access.group->allocate(*state_, bytes, access.arena);
     if (state_->committed)
         return state_->allocate(state_->general, bytes);
     const ArenaDevice selected(state_->device);
@@ -466,6 +812,7 @@ void* Arena::allocate_cache(std::size_t bytes) {
     if (bytes == 0)
         throw ArenaError(cudaErrorInvalidValue, "Lease empty CUDA cache storage");
     const std::scoped_lock lock(state_->mutex);
+    state_->check_loan_fault();
     if (!state_->committed)
         throw std::logic_error("CUDA arena cache backing is not initialized");
     return state_->allocate(state_->cache, bytes);
@@ -524,12 +871,41 @@ std::size_t Arena::capacity() const {
 }
 
 std::size_t Arena::available_bytes() {
-    const std::scoped_lock lock(state_->mutex);
+    const State::Access access(*state_);
+    state_->check_loan_fault();
     state_->reclaim();
     auto available = state_->general.available;
     for (const auto& region : state_->startup)
         available += region.available;
     return available;
+}
+
+SglangCudaArenaLoanStatsV1 Arena::loan_stats() {
+    const State::Access access(*state_);
+    state_->check_loan_fault();
+    state_->reclaim();
+    const auto& general = state_->general;
+    const auto used = general.bytes - general.available;
+    const auto largest = general.largest_free();
+    SglangCudaArenaLoanStatsV1 stats{
+        general.available, largest, general.available, largest, 0, 0, used, used,
+    };
+    if (access.group) {
+        const auto& rank = access.group->ranks[state_->loan_rank];
+        stats.physical_available_bytes -= rank.live;
+        stats.largest_physical_free_bytes = ArenaLoanGroup::largest_physical(general, rank);
+        stats.loan_bytes = rank.live;
+        stats.peak_loan_bytes = rank.peak;
+        stats.peak_ordinary_general_bytes = rank.ordinary_peak;
+    }
+    for (const auto& region : state_->startup) {
+        const auto free = region.largest_free();
+        stats.available_bytes += region.available;
+        stats.physical_available_bytes += region.available;
+        stats.largest_free_bytes = std::max(stats.largest_free_bytes, free);
+        stats.largest_physical_free_bytes = std::max(stats.largest_physical_free_bytes, free);
+    }
+    return stats;
 }
 
 std::size_t Arena::cache_capacity() const {
@@ -539,6 +915,7 @@ std::size_t Arena::cache_capacity() const {
 
 std::size_t Arena::cache_available_bytes() {
     const std::scoped_lock lock(state_->mutex);
+    state_->check_loan_fault();
     state_->reclaim();
     return state_->cache.available;
 }

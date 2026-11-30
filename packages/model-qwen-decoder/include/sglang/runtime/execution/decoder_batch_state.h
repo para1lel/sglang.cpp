@@ -122,6 +122,7 @@ struct DecoderBatch::State {
     void plan_prefill_checkpoints(Lane& lane);
     void publish_prefill_checkpoint(Lane& lane, const PrefillCheckpoint& local,
                                     const PrefillCheckpoint* peer);
+    void configure_checkpoint_loans(const Lane& lane);
     ResidentPrefixRead prepare_resident_read(const Lane& lane) const;
     void register_prefix_restore(Lane& lane, const PrefixCacheRead& read,
                                  const PrefixSnapshots& snapshots,
@@ -197,13 +198,14 @@ struct DecoderBatch::State {
 
     void require_ready();
 
-    void disable() noexcept;
+    void disable(bool retain_unfenced_slots = false) noexcept;
 
     const Decoder::Model& model;
     const DecoderBatchOptions options;
     KvResidencyPolicy residency;
     std::optional<KvResidencyPolicy> peer_residency;
     std::unique_ptr<PrefixResidency> prefix_pool;
+    std::optional<bool> checkpoint_loans;
     std::shared_ptr<BatchStorage> storage;
     Allocations execution;
     Decoder::TpRuntime* tp = nullptr;

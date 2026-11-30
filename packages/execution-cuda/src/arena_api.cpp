@@ -2,6 +2,7 @@
 #include "sglang/sequence_cache_api.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <new>
 #include <string_view>
@@ -239,6 +240,33 @@ int32_t export_address(SglangCudaArenaV1* arena, const void* pointer, size_t byt
     return invoke(error, [&] { *address = arena->arena->export_address(pointer, bytes); });
 }
 
+int32_t checkpoint_loan_memory(SglangCudaArenaV1* const* arenas, size_t count,
+                               SglangCacheLoanMemoryV1* out, SglangErrorV1* error) noexcept {
+    return invoke(error, [&] {
+        if (out == nullptr)
+            throw std::invalid_argument("CUDA checkpoint loan output is required");
+        *out = {};
+        if (arenas == nullptr || count == 0 || count > SGLANG_SEQUENCE_CACHE_MAX_RANKS)
+            return;
+        std::array<std::shared_ptr<Arena>, SGLANG_SEQUENCE_CACHE_MAX_RANKS> owners;
+        for (size_t rank = 0; rank < count; ++rank) {
+            if (arenas[rank] == nullptr)
+                return;
+            owners[rank] = arenas[rank]->arena;
+        }
+        Arena::checkpoint_loan_memory(std::span(owners).first(count), *out);
+    });
+}
+
+int32_t loan_stats(SglangCudaArenaV1* arena, SglangCudaArenaLoanStatsV1* stats,
+                   SglangErrorV1* error) noexcept {
+    return invoke(error, [&] {
+        if (arena == nullptr || stats == nullptr)
+            throw std::invalid_argument("CUDA checkpoint loan arena and stats are required");
+        *stats = arena->arena->loan_stats();
+    });
+}
+
 constexpr SglangCudaArenaApiV1 api{
     sizeof(SglangCudaArenaApiV1),
     start,
@@ -268,8 +296,9 @@ constexpr SglangCudaArenaApiV1 api{
     invoke_query<&Arena::cache_available_bytes>,
     export_address,
     cache_memory,
+    checkpoint_loan_memory,
+    loan_stats,
 };
-
 }
 
 const SglangCudaArenaApiV1& arena_api() noexcept {

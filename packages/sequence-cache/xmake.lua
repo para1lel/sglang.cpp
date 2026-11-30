@@ -29,7 +29,7 @@ end
 
 target("sglang-sequence-cache")
     set_kind("shared")
-    set_version("1.0.0")
+    set_version("1.0.1")
     set_values("sglang.plugin.name", "sequence-cache")
     set_targetdir("$(builddir)/packages/sequence-cache")
     add_rules("sglang.plugin")

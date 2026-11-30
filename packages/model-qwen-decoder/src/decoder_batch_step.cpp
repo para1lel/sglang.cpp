@@ -618,6 +618,9 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
             *stats = current;
         }
         return results;
+    } catch (const CheckpointLoanError&) {
+        disable();
+        throw;
     } catch (const CudaError& error) {
         fail_step(!CudaError::terminal(error.status) && (contains_mtp || publishing_prefix));
         throw;

@@ -245,7 +245,7 @@ void DecoderBatch::State::require_ready() {
     }
 }
 
-void DecoderBatch::State::disable() noexcept {
+void DecoderBatch::State::disable(bool retain_unfenced_slots) noexcept {
     if (failed)
         return;
     failed = true;
@@ -260,6 +260,8 @@ void DecoderBatch::State::disable() noexcept {
             prefix_pool->quarantine();
         return;
     }
+    if (retain_unfenced_slots && !peer_fenced)
+        return;
     storage->slots = {};
     storage->decode_graphs = {};
     storage->verification_graph.reset();

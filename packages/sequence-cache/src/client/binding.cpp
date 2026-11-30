@@ -54,7 +54,8 @@ std::string_view sequence_cache_semantics() noexcept {
 
 const SglangSequenceCacheV1& sequence_cache_api(SglangCapabilityV1 binding) {
     const auto* api = static_cast<const SglangSequenceCacheV1*>(binding.api);
-    if (api == nullptr || api->struct_size < sizeof(SglangSequenceCacheV1))
+    if (api == nullptr ||
+        api->struct_size < offsetof(SglangSequenceCacheV1, pool_set_checkpoint_loans))
         throw std::invalid_argument("Missing sequence-cache v1 capability");
     return *api;
 }

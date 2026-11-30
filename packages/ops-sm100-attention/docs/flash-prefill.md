@@ -70,7 +70,7 @@ Clean raw paired or partial TMEM decline tries regular Flash when eligible. Vali
 
 A clean 32-query setup decline returns to ordinary dispatch for 144–255 rows and can try stock 64-query TMEM for existing ragged shapes. A tensor-map decline returns to ordinary dispatch. Pending and unexpected CUDA discovery, setup and launch errors propagate. After pipeline submission, a recorded terminal error wins over a nonterminal launch failure. On launch success return the recorded status. [Setup fallback](../src/text/mxfp8_gqa_prefill_tmem.cu#L810)<!-- prefix: "if (pipeline" --> · [Submission status](../src/text/gqa/tmem_staged.cu#L17)<!-- prefix: "cudaError_t " -->
 
-Out-of-range Q or visible KV triggers protected repair for affected rows and head pairs. Ordered TMEM repairs after release. Invalid KV affects only rows that can see it. Protected attention retains selective FP64 recovery. [Single-CTA ordered repair](../src/text/gqa/tmem_ops.cu#L518)<!-- prefix: "__device__ _" -->
+Out-of-range Q or visible KV triggers protected repair for affected rows and head pairs. Ordered TMEM repairs after release. Invalid KV affects only rows that can see it. Protected attention retains selective FP64 recovery. [Single-CTA ordered repair](../src/text/gqa/tmem_ops.cu#L592)<!-- prefix: "__device__ _" -->
 
 ### Reference implementations
 

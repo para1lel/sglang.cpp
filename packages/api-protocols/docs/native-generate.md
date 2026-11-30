@@ -39,7 +39,7 @@ JSON 200 returns an object for scalar `n: 1` and an ordered array for every inde
 | `meta_info.prompt_tokens` | Number of prompt IDs. |
 | `meta_info.completion_tokens` | Number of IDs in `output_ids`. |
 | `meta_info.finish_reason` | `null` on intermediate events. The final value records `length`, `stop` with a string or integer `matched`, or an [abort result](../../generation-scheduler/docs/native-abort.md#runtime-path). |
-| `meta_info.cached_tokens` | Number of reused prompt IDs. Present on every batch result event and in every final object. Single-prompt intermediate events omit it. |
+| `meta_info.cached_tokens` | Number of prompt IDs covered by the [coherently restored prefix](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume). Present on every batch result event and in every final object. Single-prompt intermediate events omit it. |
 
 Replace each item's text and IDs on every event. Text can stay fixed as IDs grow, and cumulative frames can use quadratic bytes. Each item has one terminal object. Budget finish is `{"type":"length","length":N}`, including zero. A token-ID stop returns `{"type":"stop","matched":ID}`, counts that ID, and hides its text by default. Use the shared [end marker, keepalive and TTFT rules](http-server.md#completion-streams). The writer runs outside the scheduler mutex. [Batch result delivery](../../generation-scheduler/src/batch_service.cpp#L588)<!-- prefix: "bool BatchSe" -->
 

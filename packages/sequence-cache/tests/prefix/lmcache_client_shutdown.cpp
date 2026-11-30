@@ -10,10 +10,11 @@ int main(int argc, char* const* argv) {
     if (argc != 3)
         return 1;
     const LmCacheClient client({argv[1], "shutdown", 1000});
-    const PrefixCacheKeys keys({1}, "shutdown");
+    constexpr int checkpoint = 64;
+    const PrefixCacheKeys keys(std::vector<int>(checkpoint, 1), "shutdown");
     PrefixDeviceTransfer view{};
     view.transfer.allocations.push_back({{}, 4});
-    view.layout.gdn.end = 1;
+    view.layout.gdn.end = checkpoint;
     for (std::size_t i = 0; i < view.layout.gdn.planes.size(); ++i) {
         view.layout.gdn.planes[i] = {{0, i}, 1};
     }

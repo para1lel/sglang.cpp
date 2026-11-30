@@ -282,7 +282,13 @@ def hold_backup(
 
     def admissions() -> None:
         for index in range(12):
-            generate(witness, f"pressure-{index}", rows(1), 0, cache_salt=f"pressure-{index}")
+            generate(
+                witness,
+                f"pressure-{index}",
+                rows(http.GDN_CHECKPOINT_TOKENS),
+                0,
+                cache_salt=f"pressure-{index}",
+            )
             if gate.entered.wait(0.05):
                 break
 
@@ -323,7 +329,11 @@ def mixed_restore(
     world = len(devices)
     for index in range(4):
         generate(
-            witness, f"checkpoint-reuse-{index}", rows(1), 0, cache_salt=f"checkpoint-reuse-{index}"
+            witness,
+            f"checkpoint-reuse-{index}",
+            rows(http.GDN_CHECKPOINT_TOKENS),
+            0,
+            cache_salt=f"checkpoint-reuse-{index}",
         )
     settle(witness, "before-mixed-restore")
     mark("mixed-restore")
@@ -434,7 +444,8 @@ def cancel_and_reset(witness: Witness, mark: Callable[[str], None]) -> dict[str,
         cache_salt="cancel-subject",
         evidence_label="after-reset-reused-rid",
     )
-    assert tokens(http.native_result(replacement.finish(), prompt, 1, 127)) == reference
+    checkpoint = http.gdn_checkpoint_rows(len(prompt))
+    assert tokens(http.native_result(replacement.finish(), prompt, 1, checkpoint)) == reference
     return {
         "cancelled_output_ids": cancelled["output_ids"],
         "queued_output_ids": queued["output_ids"],
@@ -457,22 +468,29 @@ def anchors(witness: Witness) -> dict[str, object]:
         )
     }
     assert list(deltas.values()) == [3, 3, 0, 0], deltas
-    assert generate(witness, "anchor-exact", prompt, len(prompt), cache_salt="anchor") == expected
-    endpoints = [len(prompt) - 2048, len(prompt) - 1024, len(prompt)]
+    checkpoint = http.gdn_checkpoint_rows(len(prompt))
+    assert generate(witness, "anchor-tail", prompt, checkpoint, cache_salt="anchor") == expected
+    endpoints = [checkpoint - 2048, checkpoint - 1024, checkpoint]
     for end in endpoints[:-1]:
         generate(witness, f"anchor-{end}", prompt[:end], end, cache_salt="anchor")
     start = len(witness.relay.since())
     before = observe(witness, "before-independent")
     split = prompt[:-512]
-    actual = generate(witness, "gqa-deeper", split, len(prompt) - 1024, cache_salt="anchor")
+    actual = generate(witness, "gqa-deeper", split, endpoints[1], cache_salt="anchor")
     after = settle(witness, "after-independent")
     gqa = delta(before, after, "prefix_gqa_resident_tokens_total")
     gdn = delta(before, after, "prefix_gdn_resident_tokens_total")
-    assert len(split) >= gqa > gdn == len(prompt) - 1024, (gqa, gdn)
+    assert len(split) >= gqa > gdn == endpoints[1], (gqa, gdn)
     assert not helpers.forwarded_transfers(witness.relay.since(start), RANK_GET), (
         "Independent resident hits read CPU"
     )
-    repeat = generate(witness, "independent-repeat", split, len(split), cache_salt="anchor")
+    repeat = generate(
+        witness,
+        "independent-repeat",
+        split,
+        http.gdn_checkpoint_rows(len(split)),
+        cache_salt="anchor",
+    )
     assert repeat == actual, (repeat, actual)
     return {
         "planned": deltas,

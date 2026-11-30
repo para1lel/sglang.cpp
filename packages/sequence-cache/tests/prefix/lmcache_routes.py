@@ -53,14 +53,15 @@ def natural_prefix(witness: Witness, source: list[int], unrelated: list[int], tp
     witness.reset()
     cold, _ = check_cpu_restore(witness, "fork-cold", prompt, tp, Coverage())
     witness.reset()
-    for end, cached in ((DEEP, 0), (DEEP + 1, DEEP)):
+    sibling_end = DEEP + http.GDN_CHECKPOINT_TOKENS
+    for end, cached in ((DEEP, 0), (sibling_end, DEEP)):
         result = witness.generate(f"fork-prime-{end}", source[:end])
         http.native_result(result, source[:end], 1, cached)
     backed = backup_under_pressure(witness, "fork", unrelated)
     siblings = {
         key
         for _, key, record in transfer_records(backed, RANK_PUT, GDN)
-        if record["endpoint"] == DEEP + 1
+        if record["endpoint"] == sibling_end
     }
     if not (len(siblings) == tp):
         raise AssertionError(siblings)
@@ -124,7 +125,7 @@ def media_identity(witness: Witness) -> Evidence:
     different["image_url"]["url"] = (
         http.RGB8 + base64.b64encode(bytes((195, 30, 80)) * (32 * 64)).decode()
     )
-    message = {"type": "text", "text": "Describe what is in this image."}
+    message = {"type": "text", "text": "Describe what is in this image. " * 16}
     bodies = [http.chat([part, message], 1) for part in (image, different)]
 
     def generate(label: str, body: dict[str, object]) -> dict[str, object]:
@@ -140,23 +141,25 @@ def media_identity(witness: Witness) -> Evidence:
     original = generate("media-original-cold", bodies[0])
     original_ids, original_usage = http.received(original, 1, 0)
     prompt_tokens = original_usage["prompt_tokens"]
+    checkpoint = http.gdn_checkpoint_rows(prompt_tokens)
+    require(checkpoint > 0)
     require(changed_usage["prompt_tokens"] == prompt_tokens)
     require(original["prompt_token_ids"] == changed_cold["prompt_token_ids"])
     same = generate("media-original-repeat", bodies[0])
-    require(http.received(same, 1, prompt_tokens)[0] == original_ids)
+    require(http.received(same, 1, checkpoint)[0] == original_ids)
     changed = generate("media-changed-probe", bodies[1])
     cached = changed["usage"]["prompt_tokens_details"]["cached_tokens"]
-    if not (0 <= cached < prompt_tokens):
+    if not (0 <= cached < checkpoint):
         raise AssertionError(changed)
     require(http.received(changed, 1, cached)[0] == changed_ids)
     repeated = generate("media-changed-repeat", bodies[1])
-    require(http.received(repeated, 1, prompt_tokens)[0] == changed_ids)
+    require(http.received(repeated, 1, checkpoint)[0] == changed_ids)
     require(
         not any(entry["opcode"] in (RANK_GET, RANK_PUT) for entry in witness.relay.since(offset))
     )
     return {
         "prompt_tokens": prompt_tokens,
-        "same_media_cached_tokens": prompt_tokens,
+        "same_media_cached_tokens": checkpoint,
         "changed_media_cached_tokens": cached,
         "same_wire_prompt_tokens": True,
     }

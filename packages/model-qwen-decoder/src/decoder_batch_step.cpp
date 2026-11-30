@@ -78,6 +78,8 @@ void DecoderBatch::State::submit(const Selection& selected, const PrefillRows& d
     try {
         dispatch_step_lanes(lanes, max_rows, results, stats, wide_groups, checkpoints);
         publish_resident_prefill(stats.prefill_rows, checkpoints);
+        if (max_rows != 0)
+            publish_prefill_tails(stats.prefill_rows);
     } catch (...) {
         if (prefix_pool) {
             if (tp_driver && !tp_driver->sync_peer_stream()) {

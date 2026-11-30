@@ -63,12 +63,17 @@ MODEL = "Qwen3.8-27B-FP8"
 HEADERS = {"Content-Type": "application/json", "Connection": "close"}
 RGB8 = "data:application/x-sglang-rgb8;base64,"
 CACHE_PAGE_TOKENS = 128
+GDN_CHECKPOINT_TOKENS = 64
 FIRST_ANCHOR_DISTANCE = 1024
 VIDEO_FRAMES = 2
 MEDIA_BUDGET = 4
 TOP_LOGPROBS = 5
 MIXED_TEXT_BUDGET = 32
 LABEL_ITEMS = 2
+
+
+def gdn_checkpoint_rows(rows: int) -> int:
+    return rows // GDN_CHECKPOINT_TOKENS * GDN_CHECKPOINT_TOKENS
 
 
 def exchange(
@@ -282,7 +287,7 @@ def ordinary(
     prompt = reply.get("prompt_token_ids")
     raw = capture(args, f"{label}-sse", port, CHAT, chat(content, stream=True))
     assert isinstance(raw, bytes)
-    cached_rows = expected[1]["prompt_tokens"] if resident else 0
+    cached_rows = gdn_checkpoint_rows(expected[1]["prompt_tokens"]) if resident else 0
     ids, stats, streamed_prompt = stream_result(raw, 4, cached_rows)
     assert (ids, without_cached_tokens(stats)) == (expected[0], without_cached_tokens(expected[1]))
     assert streamed_prompt == prompt
@@ -472,7 +477,13 @@ def main(args: argparse.Namespace) -> None:
             )
             if label == "cached":
                 cancel_and_replace(
-                    args, port, log, content, (*expected, prompt), fragment=True, cached=len(prompt)
+                    args,
+                    port,
+                    log,
+                    content,
+                    (*expected, prompt),
+                    fragment=True,
+                    cached=gdn_checkpoint_rows(len(prompt)),
                 )
                 ordinary(args, port, "cached-plain", "Say hello.", resident=True)
     print("Decoded media HTTP route contract passed.")
@@ -615,7 +626,7 @@ def feature_media(
     port = cache.port
     for name in ("image", "video"):
         output, prompt = controls[name]
-        anchor = len(prompt) - FIRST_ANCHOR_DISTANCE
+        anchor = gdn_checkpoint_rows(len(prompt)) - FIRST_ANCHOR_DISTANCE
         assert anchor > 0, prompt
         before = cache.idle(f"before-{name}")[GDN_ENTRIES]
         assert image_or_video(port, f"default-cold-{name}", media[name], 0) == (output, prompt)
@@ -624,7 +635,7 @@ def feature_media(
         branch_prompt = controls[branch][1]
         assert branch_prompt != prompt
         assert branch_prompt[:anchor] == prompt[:anchor]
-        for stream, hit in ((True, anchor), (False, len(branch_prompt))):
+        for stream, hit in ((True, anchor), (False, gdn_checkpoint_rows(len(branch_prompt)))):
             assert (
                 image_or_video(
                     port, f"default-{branch}-{stream}", media[branch], hit, stream=stream
@@ -658,7 +669,11 @@ def feature_media(
     replacement = media["short"] | {"cache_salt": "cancelled"}
     assert (
         image_or_video(
-            port, "default-after-cancel", replacement, len(controls["short"][1]), stream=True
+            port,
+            "default-after-cancel",
+            replacement,
+            gdn_checkpoint_rows(len(controls["short"][1])),
+            stream=True,
         )
         == controls["short"]
     )
@@ -821,7 +836,8 @@ def feature_requests(
 
 def feature_complete(args: argparse.Namespace) -> None:
     args.evidence.mkdir()
-    ids = load_prompt("prefill")
+    fixtures = Path(__file__).resolve().parents[3] / "generation-scheduler/tests/fixtures"
+    ids = json.loads((fixtures / "prefill_prompt.json").read_bytes())
     prefix = ids * 4
     extension = prefix + ids[:1024]
     scoring = ids[:132]
@@ -878,10 +894,11 @@ def feature_complete(args: argparse.Namespace) -> None:
         server_policy(args, port, "default", enabled=True)
         cache = Controls(port, args.evidence)
         cache.reset("feature-reset")
+        checkpoint = gdn_checkpoint_rows(len(prefix))
         for name, prompt, hits in (
             ("cold", prefix, 0),
-            ("exact", prefix, len(prefix)),
-            ("partial", extension, len(prefix)),
+            ("exact", prefix, checkpoint),
+            ("partial", extension, checkpoint),
         ):
             assert (
                 text(port, f"default-text-{name}", prompt, hits, stream=name != "cold")

@@ -14,7 +14,7 @@ using namespace sglang::decoder;
 
 namespace {
 
-constexpr int prompt_rows = 257;
+constexpr int prompt_rows = 385;
 
 enum class Parts { all, gdn, draft };
 
@@ -44,6 +44,8 @@ PrefixDeviceTransfer transfer(const PrefixCacheLayout& layout, int end, bool dra
         plane.kv_heads = heads;
         if (rows > 128)
             plane.physical_pages = {2, 0};
+        if (rows > 256)
+            plane.physical_pages.push_back(1);
         const auto slots = static_cast<std::size_t>(layers) * pages * 128 * heads;
         const auto payload = slots * 256;
         const auto scales = slots * 8;
@@ -194,7 +196,7 @@ int run(int argc, const char* const* argv) {
                op == "store-retaining") {
         auto view = transfer(lane.layout, end, draft, store_parts(op));
         if (op == "store-retaining") {
-            view.retention_endpoints = {65, 193};
+            view.retention_endpoints = {128, 256};
             view.retention_endpoint_count = 2;
             view.retention_requires_draft = draft;
         }

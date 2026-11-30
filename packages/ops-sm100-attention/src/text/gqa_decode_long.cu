@@ -264,22 +264,19 @@ __device__ void initialize(Shared& shared) {
 }
 
 __device__ void load_queries(Shared& shared, const LongRequest& request, int kv_head) {
-    const int thread = static_cast<int>(threadIdx.x);
-    for (int index = thread; index < members; index += threads) {
-        shared.bad_query[index] = 0;
-    }
-    __syncthreads();
-    for (int vector = thread; vector < members * columns / 8; vector += threads) {
-        const int member = vector / (columns / 8);
-        const int channel = (vector % (columns / 8)) * 8;
+    static_assert(columns == 32 * 8);
+    const int lane = static_cast<int>(threadIdx.x % 32);
+    const int channel = lane * 8;
+    for (int member = static_cast<int>(threadIdx.x / 32); member < members;
+         member += threads / 32) {
         uint4 bits{};
+        bool bad = false;
         if (member < request.count * group_heads) {
             const auto* query = request.rows[member / group_heads].queries +
                                 static_cast<std::ptrdiff_t>(
                                     ((kv_head * group_heads) + (member % group_heads)) * columns);
             bits = *reinterpret_cast<const uint4*>(query + channel);
             const unsigned words[] = {bits.x, bits.y, bits.z, bits.w};
-            bool bad = false;
 #pragma unroll
             for (const unsigned word : words) {
                 const unsigned low = word & 0x7fffU;
@@ -287,9 +284,10 @@ __device__ void load_queries(Shared& shared, const LongRequest& request, int kv_
                 bad |= low >= 0x4e80U || high >= 0x4e80U;
                 bad |= ((low != 0U) && low < 0x0d80U) || ((high != 0U) && high < 0x0d80U);
             }
-            if (bad)
-                atomicExch(&shared.bad_query[member], 1);
         }
+        const int bad_query = __any_sync(full, static_cast<int>(bad));
+        if (lane == 0)
+            shared.bad_query[member] = bad_query;
         auto* target = shared.query[channel / tmem_swizzle][member];
         *reinterpret_cast<uint4*>(target + tmem_swizzled(member, channel % tmem_swizzle)) = bits;
     }
@@ -522,7 +520,8 @@ __device__ __forceinline__ unsigned transpose_bank_mask(int token) {
     return ((row & 3U) << 3U) | (row & 4U);
 }
 
-__device__ void soften_chunk(Shared& shared, SoftmaxTile tile, Online& state) {
+template <bool Tail>
+__device__ __forceinline__ void soften_chunk(Shared& shared, SoftmaxTile tile, Online& state) {
     const auto [slot, visible, member, phase] = tile;
     float values[keys / 4];
     float maximum = state.maximum;
@@ -531,8 +530,9 @@ __device__ void soften_chunk(Shared& shared, SoftmaxTile tile, Online& state) {
         const int token = (index * 4) + phase;
         const auto column = static_cast<unsigned>(member) ^ transpose_bank_mask(token);
         const float value = shared.transposed[slot][token][column] * log2_scale;
-        state.bad |= token < visible && !isfinite(value);
-        values[index] = token < visible ? value : -CUDART_INF_F;
+        const bool live = !Tail || token < visible;
+        state.bad |= live && !isfinite(value);
+        values[index] = live ? value : -CUDART_INF_F;
         maximum = fmaxf(maximum, values[index]);
     }
     maximum = fmaxf(maximum, __shfl_xor_sync(full, maximum, 8));
@@ -549,7 +549,7 @@ __device__ void soften_chunk(Shared& shared, SoftmaxTile tile, Online& state) {
         const int token = (index * 4) + phase;
         const float relative = values[index] - base;
         const float weight = exp2f(relative);
-        state.bad |= token < visible && relative < -126.0F;
+        state.bad |= (!Tail || token < visible) && relative < -126.0F;
         sum += weight;
         const auto high = __float2bfloat16_rn(weight);
         const auto low = __float2bfloat16_rn(weight - __bfloat162float(high));
@@ -557,12 +557,9 @@ __device__ void soften_chunk(Shared& shared, SoftmaxTile tile, Online& state) {
         shared.probability[slot][member][col] = __bfloat16_as_ushort(high);
         shared.residual[slot][member][col] = __bfloat16_as_ushort(low);
     }
-    const int query = member % 8;
-    const float sum0 = __shfl_sync(full, sum, query);
-    const float sum1 = __shfl_sync(full, sum, query + 8);
-    const float sum2 = __shfl_sync(full, sum, query + 16);
-    const float sum3 = __shfl_sync(full, sum, query + 24);
-    state.mass = fmaf(state.mass, history, (sum0 + sum2) + (sum1 + sum3));
+    const float paired = sum + __shfl_xor_sync(full, sum, 16);
+    const float combined = paired + __shfl_xor_sync(full, paired, 8);
+    state.mass = fmaf(state.mass, history, combined);
     state.maximum = maximum;
 }
 
@@ -628,8 +625,11 @@ __device__ void softmax(Shared& shared, const LongRequest& request, SplitWork wo
         if (!lane)
             arrive(&shared.score_read[slot]);
         wait(&shared.score_read[slot], epoch);
-        soften_chunk(shared, {slot, position + 1 - ((begin + chunk) * keys), member, lane / 8},
-                     state);
+        const int first_token = (begin + chunk) * keys;
+        if (first_token + keys <= request.first + 1)
+            soften_chunk<false>(shared, {slot, keys, member, lane / 8}, state);
+        else
+            soften_chunk<true>(shared, {slot, position + 1 - first_token, member, lane / 8}, state);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
         if (!lane)
@@ -660,8 +660,10 @@ __device__ void softmax(Shared& shared, const LongRequest& request, SplitWork wo
         tensor_load(tensor_row + (part * members), values);
         tensor_load_wait();
         const int channel = (part * stripe) + (warp * 32) + lane;
-#pragma unroll 1
-        for (int query = 0; query < request.count * group_heads; ++query) {
+#pragma unroll
+        for (int query = 0; query < long_rows * group_heads; ++query) {
+            if (query >= request.count * group_heads)
+                break;
             auto& out = partials<Splits>(request.rows[query / group_heads].scratch,
                                          (kv_head * group_heads) + (query % group_heads))[split];
             out.value[channel] = values[query];

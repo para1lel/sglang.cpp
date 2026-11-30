@@ -15,12 +15,17 @@ using namespace decoder::batch_detail;
 namespace {
 
 constexpr int first_prefill_checkpoint_distance = 1 << 10;
+static_assert(first_prefill_checkpoint_distance % prefix_gdn_checkpoint_tokens == 0);
 
-int retention_checkpoint(const Lane& lane, int grant_end) {
-    const auto retained = lane.options.prompt_retention_end;
-    const auto ordinary = lane.prompt_size - first_prefill_checkpoint_distance;
-    if (retained <= 0 || lane.media || !lane.options.publish_prefix_checkpoints ||
-        retained <= ordinary || retained >= lane.prompt_size || retained > grant_end) {
+int aligned_checkpoint(int end) {
+    return end / prefix_gdn_checkpoint_tokens * prefix_gdn_checkpoint_tokens;
+}
+
+int retention_checkpoint(const Lane& lane, int primary) {
+    const int retained = aligned_checkpoint(lane.options.prompt_retention_end);
+    const int ordinary = primary - first_prefill_checkpoint_distance;
+    if (retained <= ordinary || retained <= 0 || retained >= primary || lane.media ||
+        !lane.resident_prefix || !lane.options.publish_prefix_checkpoints) {
         return 0;
     }
     const auto& keys = lane.options.prefix_cache_keys;
@@ -267,10 +272,15 @@ void DecoderBatch::State::plan_prefill_checkpoints(Lane& lane) {
     static_assert(text_gdn_max_prefill_checkpoints == prefix_prefill_retention_limit);
     lane.prefill_endpoint_count = 0;
     const auto read = std::exchange(lane.prefill_lookup, {});
-    const int remaining = lane.prompt_size - lane.progress.position;
-    for (int distance = 0; distance < remaining;
+    const int primary = aligned_checkpoint(lane.prompt_size);
+    const int retention = retention_checkpoint(lane, primary);
+    for (int distance = 0;;
          distance = distance == 0 ? first_prefill_checkpoint_distance : distance * 2) {
-        const int end = lane.prompt_size - distance;
+        const int end = distance == first_prefill_checkpoint_distance && retention != 0
+                            ? retention
+                            : primary - distance;
+        if (end <= lane.progress.position)
+            break;
         ++prefix_stats.prefill_checkpoints_planned;
         const bool resident = !lane.resident_prefix && read && read->usable_gqa >= end &&
                               (end % prefix_gqa_chunk_tokens == 0 || read->usable_gqa == end) &&
@@ -327,8 +337,6 @@ bool DecoderBatch::State::prepare_lane_checkpoints(const Lane& lane, int slot,
     if (first == last)
         return true;
     if (lane.resident_prefix) {
-        const auto retention = retention_checkpoint(lane, end);
-        const auto replaceable = lane.prompt_size - first_prefill_checkpoint_distance;
         for (const auto* endpoint = first; endpoint != last; ++endpoint) {
             auto existing = prefix_pool->find_checkpoint(lane.options.prefix_cache_keys, *endpoint);
             if (existing.front()) {
@@ -354,24 +362,24 @@ bool DecoderBatch::State::prepare_lane_checkpoints(const Lane& lane, int slot,
                 ++prefix_stats.prefill_checkpoints_declined;
                 continue;
             }
-            const auto capture_end =
-                retention != 0 && *endpoint == replaceable ? retention : *endpoint;
             const int index = batch.counts[slot]++;
-            batch.local[slot][index] = {capture_end, std::move(snapshots[0])};
-            batch.peer[slot][index] = {capture_end, std::move(snapshots[1])};
+            batch.local[slot][index] = {*endpoint, std::move(snapshots[0])};
+            batch.peer[slot][index] = {*endpoint, std::move(snapshots[1])};
         }
         return true;
     }
     const auto required = static_cast<std::size_t>(last - first);
-    const auto before_exact = *std::prev(last) == lane.prompt_size ? required - 1 : required;
+    const int primary = aligned_checkpoint(lane.prompt_size);
+    const auto before_primary = *std::prev(last) == primary ? required - 1 : required;
     const auto fits = [&](const PrefixPrefillPool& pool) {
-        return batch.require(pool, limit, before_exact) && batch.require(pool, capacity, required);
+        return batch.require(pool, limit, before_primary) &&
+               batch.require(pool, capacity, required);
     };
     if (!fits(prefill_checkpoints) || (tp != nullptr && !fits(peer_prefill_checkpoints))) {
         return false;
     }
     for (const auto* endpoint = first; endpoint != last; ++endpoint) {
-        const auto bound = *endpoint == lane.prompt_size ? capacity : limit;
+        const auto bound = *endpoint == primary ? capacity : limit;
         acquire_prefill_checkpoint(batch, slot, *endpoint, bound);
     }
     return true;
@@ -394,6 +402,19 @@ void DecoderBatch::State::acquire_prefill_checkpoint(PrefillCheckpointBatch& bat
     ++prefix_stats.prefill_checkpoints_resident;
     batch.local[slot][at] = {end, std::move(local)};
     batch.peer[slot][at] = {end, std::move(peer)};
+}
+
+void DecoderBatch::State::publish_prefill_tails(const PrefillRows& rows) {
+    for (int slot = 0; slot < options.max_lanes; ++slot) {
+        auto& slot_lane = storage->slots[slot];
+        if (rows[slot] == 0 || !slot_lane)
+            continue;
+        auto& lane = *slot_lane;
+        if (!lane.resident_prefix && lane.checkpoints() && rows[slot] == lane.remaining_prompt() &&
+            lane.prompt_size % prefix_gdn_checkpoint_tokens != 0) {
+            store_prefix(lane, lane.prompt_size, {});
+        }
+    }
 }
 
 void DecoderBatch::State::publish_prefill_checkpoint_at(Lane& lane,
@@ -425,7 +446,7 @@ void DecoderBatch::State::store_prefix(Lane& lane, int end, std::shared_ptr<void
     const int count = attention_only ? end - lane.prompt_size : 0;
     const auto* generated = count > 0 ? lane.prompt.data() + lane.prompt_size : nullptr;
     const auto* draft = lane.draft.get();
-    if ((local != nullptr || tp_driver) && cacheable_draft_rows(lane, end) != end - 1)
+    if ((count == 0 || tp_driver) && cacheable_draft_rows(lane, end) != end - 1)
         draft = nullptr;
     const auto* layouts = tp_driver ? decoder::tp2_prefix_layouts() : nullptr;
     auto view = export_prefix_view(*lane.request, 0, 0, end, execution.stream(), draft, nullptr,

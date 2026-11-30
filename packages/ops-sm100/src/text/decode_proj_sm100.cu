@@ -434,6 +434,8 @@ template __device__ void produce<128, 32, true, 8>(DecodePipeline<8>&, unsigned,
                                                    TileWork);
 template __device__ void produce<128, 64, true, 8>(DecodePipeline<8>&, unsigned, TileOperands,
                                                    TileWork);
+template __device__ void produce<128, 8, true, 4>(DecodePipeline<4>&, unsigned, TileOperands,
+                                                  TileWork);
 template __device__ void produce<128, 16, true, 4>(DecodePipeline<4>&, unsigned, TileOperands,
                                                    TileWork);
 template __device__ void produce<128, 32, true, 4>(DecodePipeline<4>&, unsigned, TileOperands,
@@ -469,6 +471,8 @@ template __device__ void multiply<fp8_instruction<32>, true, 32, 8>(unsigned, De
                                                                     int);
 template __device__ void multiply<fp8_instruction<64>, true, 64, 8>(unsigned, DecodePipeline<8>&,
                                                                     int);
+template __device__ void multiply<fp8_instruction<8>, true, 8, 4>(unsigned, DecodePipeline<4>&,
+                                                                  int);
 template __device__ void multiply<fp8_instruction<16>, true, 16, 4>(unsigned, DecodePipeline<4>&,
                                                                     int);
 template __device__ void multiply<fp8_instruction<32>, true, 32, 4>(unsigned, DecodePipeline<4>&,

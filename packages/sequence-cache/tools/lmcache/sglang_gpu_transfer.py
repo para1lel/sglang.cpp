@@ -41,6 +41,7 @@ MAX_KV_HEADS = 128
 PAYLOAD_PLANES = 2
 MAPPED_PAGES_FLAG = 1 << 31
 PREFIX_CHUNK = 256
+GDN_CHECKPOINT_TOKENS = 64
 DIGEST_BYTES = 64
 DRAFT_FAMILY = 3
 RETENTION_LIMIT = 12
@@ -103,7 +104,7 @@ class GdnRecord:
         endpoint = request.number(4)
         if not endpoint:
             return None
-        if endpoint > MAX_TOKENS:
+        if endpoint > MAX_TOKENS or endpoint % GDN_CHECKPOINT_TOKENS:
             raise ValueError("invalid native GDN endpoint")
         record_key = key(2, request.read(DIGEST_BYTES), endpoint)
         size = 0
@@ -294,7 +295,7 @@ class Retention:
         last = 0
         for _ in range(count):
             end = request.number(4)
-            if not last < end < gdn.prefix_end:
+            if not last < end < gdn.prefix_end or end % GDN_CHECKPOINT_TOKENS:
                 raise ValueError("invalid native retention endpoint")
             identity = retention_digest(request)
             target = key(1, identity, 0)

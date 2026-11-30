@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 
 namespace sglang::decoder {
@@ -82,11 +83,19 @@ void DraftProjectionBatch<State, Work>::prepare_fc(const MtpDraftInput* input,
     const auto fc = weights.projection;
     if (output != nullptr)
         dense_residual_ = output;
-    if (packed_ != nullptr) {
+    const bool grouped =
+        packed_ != nullptr ||
+        (states_[0]->work.staged_embedding == nullptr &&
+         std::all_of(input, input + count_, [](const auto& row) {
+             return reinterpret_cast<std::uintptr_t>(row.hidden) % alignof(uint4) == 0;
+         }));
+    if (grouped) {
         DraftRmsRows embeddings{};
         DraftRmsRows hidden{};
         for (int lane = 0; lane < count_; ++lane) {
-            auto* concatenated = packed_ + (static_cast<std::ptrdiff_t>(lane) * 2 * hidden_size);
+            const auto offset = static_cast<std::ptrdiff_t>(lane) * 2 * hidden_size;
+            auto* concatenated =
+                packed_ != nullptr ? packed_ + offset : states_[lane]->work.concatenated;
             const auto token = static_cast<std::size_t>(input[lane].token);
             embeddings.rows[lane] = {
                 weights.embedding + (token * hidden_size),
@@ -100,7 +109,7 @@ void DraftProjectionBatch<State, Work>::prepare_fc(const MtpDraftInput* input,
                                                       weights.embedding_norm, weights.hidden_norm,
                                                       count_, stream_),
                                "Normalize grouped MTP FC inputs");
-        if (!exact_) {
+        if (packed_ != nullptr && !exact_) {
             auto* result = output != nullptr ? output : packed_ + draft_fc_input_values;
             if (const auto status = try_text_bf16_decode_sm100(
                     fc.values, packed_, fc.rows, fc.columns, count_, result, stream_)) {
@@ -114,7 +123,7 @@ void DraftProjectionBatch<State, Work>::prepare_fc(const MtpDraftInput* input,
     std::array<TextBf16Projection, draft_projection_rows> projections{};
     for (int lane = 0; lane < count_; ++lane) {
         auto& state = *states_[lane];
-        if (packed_ == nullptr)
+        if (!grouped)
             state.embed(input[lane].token, input[lane].hidden, stream_);
         const auto* concatenated =
             packed_ != nullptr ? packed_ + (static_cast<std::ptrdiff_t>(lane) * 2 * hidden_size)

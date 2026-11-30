@@ -50,8 +50,9 @@ void validate_restore_extent(const Request& request, const PrefixCacheRead& read
                              PrefixRestoreExtent rows, const MtpDraftRequest* draft,
                              const PrefixCacheLayout* layout, bool has_extent) {
     const bool draft_count_binding = draft != nullptr || layout == nullptr || layout->draft_lane;
+    const bool aligned_gdn = rows.gdn_end % prefix_gdn_checkpoint_tokens == 0;
     if (rows.gqa_begin < 0 || rows.gqa_begin > rows.gqa_end || rows.gqa_end > capacity(request) ||
-        rows.gdn_end < 0 || rows.draft_begin < 0 ||
+        rows.gdn_end < 0 || !aligned_gdn || rows.draft_begin < 0 ||
         (draft != nullptr && rows.draft_begin > rows.draft_end) ||
         (!has_extent && (rows.gqa_end > read.matched_gqa || rows.gdn_end > rows.gqa_end ||
                          rows.gdn_end > read.matched_gdn ||
@@ -128,7 +129,8 @@ PrefixDeviceTransfer export_prefix_view(const Request& request, int gqa_begin, i
     if (draft != nullptr && layout != nullptr && !layout->draft_lane) {
         throw std::logic_error("Export a draft decoder prefix from a non-draft lane");
     }
-    if (end <= 0 || end > capacity(request) || gqa_begin < 0 || gqa_begin > end ||
+    const bool valid_gdn = attention_only || end % prefix_gdn_checkpoint_tokens == 0;
+    if (end <= 0 || end > capacity(request) || gqa_begin < 0 || gqa_begin > end || !valid_gdn ||
         draft_begin < 0 || draft_begin > (draft != nullptr ? end - 1 : 0)) {
         throw std::logic_error("Invalid decoder prefix checkpoint extent");
     }

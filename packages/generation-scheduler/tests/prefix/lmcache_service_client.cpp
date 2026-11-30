@@ -16,6 +16,7 @@ namespace {
 
 using Keys = std::vector<std::shared_ptr<PrefixCacheKeys>>;
 using Device = std::array<std::uint8_t, 16>;
+constexpr int checkpoint = 64;
 
 void require(bool ok, const char* why) {
     if (!ok)
@@ -26,7 +27,7 @@ PrefixDeviceTransfer view(int rank) {
     PrefixDeviceTransfer transfer{};
     transfer.transfer.device[0] = static_cast<uint8_t>(rank + 1);
     transfer.transfer.allocations.push_back({{}, 4});
-    transfer.layout.gdn.end = 1;
+    transfer.layout.gdn.end = checkpoint;
     for (unsigned i = 0; i < 4; ++i)
         transfer.layout.gdn.planes[i] = {{0, i}, 1};
     return transfer;
@@ -41,7 +42,7 @@ void synchronize_delayed_daemon() {
 BatchCacheRead lookup(BatchCache& cache, const Keys& keys) {
     const auto done = std::make_shared<std::promise<BatchCacheRead>>();
     auto result = done->get_future();
-    cache.lookup([keys](std::string_view) { return keys; }, 1, false,
+    cache.lookup([keys](std::string_view) { return keys; }, checkpoint, false,
                  std::make_shared<std::atomic_bool>(false),
                  [done](BatchCacheRead read) { done->set_value(std::move(read)); });
     require(result.wait_for(1s) == std::future_status::ready, "prefix lookup stuck");
@@ -219,8 +220,8 @@ int main(int argc, char* const* argv) try {
     Keys keys;
     for (int r = 0; r < 2; ++r) {
         const auto layout = tp2_prefix_cache_layout(r);
-        keys.push_back(
-            std::make_shared<PrefixCacheKeys>(std::vector<int>{52}, "test", nullptr, &layout));
+        keys.push_back(std::make_shared<PrefixCacheKeys>(std::vector<int>(checkpoint, 52), "test",
+                                                         nullptr, &layout));
     }
     const std::string action = argv[2];
     if (action == "readiness") {

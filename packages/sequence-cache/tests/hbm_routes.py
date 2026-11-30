@@ -149,6 +149,36 @@ def subject(args: argparse.Namespace, port: int, log: Path, *, mtp: bool) -> dic
     }
 
 
+def replay_boundaries(args: argparse.Namespace, port: int, log: Path) -> list[dict[str, int]]:
+    results = []
+    for end, checkpoint in ((63, 0), (130, 128)):
+        for mode in ("target", "mtp"):
+            label = f"{mode}-{end}"
+            body = http.native_text(rows(end), 1)
+            body["cache_salt"] = label
+            if mode == "target":
+                body["sampling_params"]["presence_penalty"] = 0.125
+            begin = log.stat().st_size
+            cold = generate(args, port, f"{label}-cold", body, 0)
+            before = settle(args, port, f"{label}-cold")
+            assert trace_rows(log, begin)[0] == end, label
+            begin = log.stat().st_size
+            warm = generate(args, port, f"{label}-warm", body, checkpoint)
+            after = settle(args, port, f"{label}-warm")
+            assert warm == cold, (label, cold, warm)
+            prefill, _ = trace_rows(log, begin)
+            assert prefill == end - checkpoint, (label, prefill)
+            for family, restored in (("gqa", end), ("gdn", checkpoint)):
+                name = f"prefix_{family}_resident_tokens_total"
+                assert after[name] - before[name] == restored, (label, name, before, after)
+            draft = "prefix_cache_draft_cached_rows_total"
+            assert after[draft] - before[draft] == (end - 1 if mode == "mtp" else 0), label
+            results.append(
+                {"prompt_rows": end, "cached_tokens": checkpoint, "prefill_rows": prefill}
+            )
+    return results
+
+
 def media(args: argparse.Namespace, port: int) -> dict[str, object]:
     info = http.cache_info(args, port, "hbm-media", enabled=False)
     assert info["tp_size"] == 1, info
@@ -165,14 +195,15 @@ def media(args: argparse.Namespace, port: int) -> dict[str, object]:
     cold = image(port, "media-cold", subject, 0)
     prompt_rows = len(cold[1])
     assert prompt_rows >= PAGE_ROWS, cold
-    assert image(port, "media-warm", subject, prompt_rows) == cold
+    checkpoint = http.gdn_checkpoint_rows(prompt_rows)
+    assert image(port, "media-warm", subject, checkpoint) == cold
     _, changed_prompt = image(port, "media-changed-pixels", commands["changed-pixels"], 0)
     assert changed_prompt == cold[1], (changed_prompt, cold[1])
     settle(args, port, "media-before-reset")
     Controls(port, args.evidence).reset("hbm-reset")
     assert image(port, "media-after-reset", subject, 0) == cold
     settle(args, port, "media-after-reset")
-    return {"cached_tokens": [0, prompt_rows, 0, 0], "output_ids": cold[0]}
+    return {"cached_tokens": [0, checkpoint, 0, 0], "output_ids": cold[0]}
 
 
 def disabled(args: argparse.Namespace) -> None:
@@ -220,6 +251,7 @@ def main() -> None:
         result = {
             "mtp": subject(args, port, log, mtp=True),
             "target_only": subject(args, port, log, mtp=False),
+            "replay_boundaries": replay_boundaries(args, port, log),
         }
     with http.serve(args, "hbm-default-media", "--max-active", "2") as (port, _):
         result["media"] = media(args, port)

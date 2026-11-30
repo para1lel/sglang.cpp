@@ -40,7 +40,7 @@ TP2 = 2
 PAGE_CAPACITY = 16
 CHECKPOINT_CAPACITY = 4
 SAMPLED_TOKENS = 8
-DRAFT_HOLE_ROWS = 251
+DRAFT_HOLE_ROWS = 256
 DRAFT_HOLE_SALT = "rank-draft-hole"
 SeededResult = tuple[list[int], str]
 

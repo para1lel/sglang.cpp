@@ -49,7 +49,7 @@ A matched one-request greedy MTP4 check restored 29,952 rows and computed 3,072 
 
 ## Multi-request text prefill
 
-The [batch planner](../../generation-scheduler/docs/batch-graphs.md#runtime-path) sends generation and scoring to one prefill executor, separate from decode. Compatible work groups into tiles of at most 1,024 rows. Order, KV, recurrence, rotary positions, media, scores and outputs stay request-local. On [Cache restore](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume), fully covered GQA tiles project only queries and gates. Others append only uncovered KV. [Attention dispatch](../../ops-sm100-attention/docs/flash-prefill.md#runtime-path) · [Step dispatch](../../model-qwen-decoder/src/decoder_batch_step.cpp#L205)<!-- prefix: "if (max_rows" --> · [Grant assembly](../../model-qwen-decoder/src/decoder_batch_step.cpp#L245)<!-- prefix: "void Decoder" --> · [Cached GQA append](../../model-qwen-decoder/src/runtime/execution/decoder_prefill_tiles.cpp#L282)<!-- prefix: "void Chunk::" -->
+The [batch planner](../../generation-scheduler/docs/batch-graphs.md#runtime-path) sends generation and scoring to one prefill executor, separate from decode. Compatible work groups into tiles of at most 1,024 rows. Order, KV, recurrence, rotary positions, media, scores and outputs stay request-local. On [Cache restore](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume), fully covered GQA tiles project only queries and gates. Others append only uncovered KV. [Attention dispatch](../../ops-sm100-attention/docs/flash-prefill.md#runtime-path) · [Step dispatch](../../model-qwen-decoder/src/decoder_batch_step.cpp#L207)<!-- prefix: "if (max_rows" --> · [Grant assembly](../../model-qwen-decoder/src/decoder_batch_step.cpp#L247)<!-- prefix: "void Decoder" --> · [Cached GQA append](../../model-qwen-decoder/src/runtime/execution/decoder_prefill_tiles.cpp#L282)<!-- prefix: "void Chunk::" -->
 
 ### Projection pairs for MTP
 
@@ -71,7 +71,7 @@ B200 TP2 can group the first two 1,024-row tiles from each of two distinct cold 
 
 ### Seed scratch
 
-TP2 seed projects and appends the rank-local KV shard on each rank and validates equal starting draft prefixes. Draft rows use the shifted prompt tokens and matched rank-local seed buffers. Verify both ranks’ seeds at the prefill/first-target boundary. [Ranked draft seed](../../model-qwen-decoder/src/text/draft_projection.cpp#L741)<!-- prefix: "void MtpDraf" -->
+TP2 seed projects and appends the rank-local KV shard on each rank and validates equal starting draft prefixes. Draft rows use the shifted prompt tokens and matched rank-local seed buffers. Verify both ranks’ seeds at the prefill/first-target boundary. [Ranked draft seed](../../model-qwen-decoder/src/text/draft_projection.cpp#L750)<!-- prefix: "void MtpDraf" -->
 
 ### Partial-grant projection groups
 

@@ -355,7 +355,8 @@ void append_mxfp8(std::string& output, const PrefixCacheKeys& keys, const Prefix
 }
 
 void append_gdn(std::string& output, const PrefixCacheKeys& keys, const PrefixDeviceGdn& view) {
-    if (view.end < 0 || view.end > keys.cacheable_tokens()) {
+    if (view.end < 0 || view.end % prefix_gdn_checkpoint_tokens != 0 ||
+        view.end > keys.cacheable_tokens()) {
         throw std::invalid_argument("Invalid native GDN endpoint");
     }
     append_number(output, 4, view.end);
@@ -406,7 +407,8 @@ void append_retention(std::string& output, const PrefixCacheKeys& keys,
     int last = 0;
     for (std::size_t index = 0; index < count; ++index) {
         const int end = transfer.retention_endpoints[index];
-        if (end <= last || end >= transfer.gdn.end || end > keys.cacheable_tokens()) {
+        if (end <= last || end >= transfer.gdn.end || end > keys.cacheable_tokens() ||
+            end % prefix_gdn_checkpoint_tokens != 0) {
             throw std::invalid_argument("Invalid native LMCache retention endpoint");
         }
         append_number(output, 4, end);
@@ -593,7 +595,7 @@ LmCachePrefixDetail LmCacheClient::lookup_prefix(const PrefixCacheKeys& keys, bo
         transport_error("invalid prefix coverage inventory");
     }
     LmCachePrefixDetail detail{static_cast<int>(gqa), {}, static_cast<int>(draft_rows)};
-    detail.endpoints.reserve(listed);
+    detail.endpoints.reserve(std::min<std::size_t>(listed, count / prefix_gdn_checkpoint_tokens));
     auto previous = count + 1;
     for (std::size_t index = 0; index < listed; ++index) {
         const auto offset = lead + (index * entry);
@@ -604,7 +606,8 @@ LmCachePrefixDetail LmCacheClient::lookup_prefix(const PrefixCacheKeys& keys, bo
             transport_error("invalid prefix coverage inventory");
         }
         previous = end;
-        detail.endpoints.push_back({static_cast<int>(end), draft_ok != 0});
+        if (end % prefix_gdn_checkpoint_tokens == 0)
+            detail.endpoints.push_back({static_cast<int>(end), draft_ok != 0});
     }
     return detail;
 }

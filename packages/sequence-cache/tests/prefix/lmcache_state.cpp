@@ -34,9 +34,9 @@ using namespace sglang;
 using namespace sglang::decoder;
 
 namespace {
-constexpr int checkpoint = 1279;
+constexpr int checkpoint = 1280;
 constexpr int imported = 1391;
-constexpr int prompt_end = 1429;
+constexpr int prompt_end = 1408;
 constexpr int capacity = 1536;
 
 void require(bool predicate, const char* message) {
@@ -298,15 +298,14 @@ void compare_generation(const Generation& cold, const Generation& warm) {
 void check_history_gap(const LmCacheClient& cache, const std::vector<int>& prompt,
                        const DecoderModel& model, cudaStream_t stream, Lane const& cold) {
     const PrefixCacheKeys keys(prompt, prefix_fixture::run_salt("oracle-gap"));
-    auto first = export_prefix_view(cold.request, 0, 0, 512, stream);
-    first.layout.gdn = {};
+    const auto first = export_prefix_view(cold.request, 0, 0, 512, stream, nullptr, nullptr, true);
     store(cache, keys, first);
-    auto const later = export_prefix_view(cold.request, 768, 0, imported, stream, &cold.draft);
+    auto const later = export_prefix_view(cold.request, 768, 0, prompt_end, stream, &cold.draft);
     store(cache, keys, later);
     const auto read = LmCacheGroup(cache).lookup_prefix({&keys}, prompt_end, true);
-    require(read.usable_gqa == 512 && read.matched_gdn == imported &&
-                read.matched_gdn_endpoints == std::vector<int>{imported} && read.usable_gdn == 0 &&
-                read.usable_draft == 0,
+    require(read.usable_gqa == 512 && read.matched_gdn == prompt_end &&
+                read.matched_gdn_endpoints == std::vector<int>{prompt_end} &&
+                read.usable_gdn == 0 && read.usable_draft == 0,
             "Daemon crossed a GQA history gap");
     Lane gap(model, stream, imported);
     require(restore(cache, keys, gap.request, read, stream, &gap.draft) == 0 &&
@@ -769,6 +768,8 @@ auto allocate_score_readbacks() {
 template <typename Tile>
 void continue_prefill(const DecoderModel& model, Lane& lane, int seed_token, cudaStream_t stream,
                       const Tile& tile, bool warm) {
+    constexpr int crossing = checkpoint + 37;
+    constexpr int final_row = prompt_end - 1;
     model.seed_draft(lane.request.work, lane.draft, checkpoint - 1, seed_token, stream);
     require(lane.draft.valid_prefix() == checkpoint, "Wrong predecessor seam after reseed");
     auto& hooks = checkpoint_hooks();
@@ -776,15 +777,15 @@ void continue_prefill(const DecoderModel& model, Lane& lane, int seed_token, cud
     tile(lane, checkpoint, 1, prompt_end, checkpoint);
     if (warm)
         expect_appends("cached_scalar", 0, 0);
-    tile(lane, checkpoint + 1, 36, prompt_end, 1313);
+    tile(lane, checkpoint + 1, 36, prompt_end, crossing - 3);
     if (warm)
         expect_appends("cached_tile", 0, 0);
-    tile(lane, 1316, 112, prompt_end, 1417);
+    tile(lane, crossing, final_row - crossing, prompt_end, prompt_end - 12);
     if (warm)
-        expect_appends("crossing_tile", imported, 1428 - imported);
-    tile(lane, 1428, 1, prompt_end);
+        expect_appends("crossing_tile", imported, final_row - imported);
+    tile(lane, final_row, 1, prompt_end);
     if (warm)
-        expect_appends("uncovered_scalar", 1428, 1);
+        expect_appends("uncovered_scalar", final_row, 1);
     hooks.measured_pages = nullptr;
     require(lane.draft.valid_prefix() == prompt_end - 1, "Wrong continuation shifted extent");
 }
@@ -838,9 +839,8 @@ void check_model_state(const DecoderModel& model) {
     require(retired.unavailable_bytes() == 0, "Acknowledged STORE left detached bytes charged");
     std::cout << "prefill D2D 153964544 target retained " << old_slab_bytes
               << " across two views and failed STORE\n";
-    auto available =
-        export_prefix_view(cold.request, 0, imported - 1, imported, stream, &cold.draft);
-    available.layout.gdn = {};
+    const auto available = export_prefix_view(cold.request, 0, imported - 1, imported, stream,
+                                              &cold.draft, nullptr, true);
     store(cache, keys, available);
     const auto read = LmCacheGroup(cache).lookup_prefix({&keys}, prompt_end, true);
     require(read.usable_gqa == imported && read.matched_gdn == checkpoint &&

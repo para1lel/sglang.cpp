@@ -16,6 +16,7 @@ constexpr int group_size = text_fp8_group_size;
 constexpr int max_targets = text_decode_max_targets;
 constexpr int mlp_slots = 4;
 constexpr int hidden_width = 5120;
+constexpr int output_projection_input_width = 6144;
 constexpr int intermediate_width = 17408;
 constexpr int local_intermediate_width = intermediate_width / 2;
 constexpr int single_tile_rows = text_target_fp8_single_tile_rows;
@@ -24,6 +25,7 @@ constexpr int m40_rows = text_target_fp8_m40_rows;
 constexpr int m40_columns = 48;
 constexpr int m10_columns = 16;
 constexpr int gate_cluster = 2;
+constexpr int compact_three_splits = 3;
 constexpr int m80_rows = text_target_fp8_m80_rows;
 constexpr int split_consumer_warps = 2 * consumer_warps;
 constexpr int split_consumer_threads = (split_consumer_warps + 2) * warp_size;
@@ -242,14 +244,17 @@ __device__ __forceinline__ float4 load_cluster4(const float* local, unsigned ran
     return value;
 }
 
-template <int Columns, typename Output, int Workers = threads>
+template <int Columns, typename Output, int Workers = threads, bool FixedReduction = false>
 __device__ __noinline__ void reduce_compact(const float* partials, int splits, int row_base,
                                             int active, int out_width, const Output* output) {
+    if constexpr (FixedReduction) {
+        splits = compact_three_splits;
+    }
     if (out_width % 4 != 0) {
         reduce_store(partials, splits, active, row_base, out_width, output->output);
         return;
     }
-    constexpr int vectors = Columns * tile_rows / 4;
+    const int vectors = (FixedReduction ? active : Columns) * tile_rows / 4;
     const int first = blockIdx.x * vectors / splits;
     const int last = (blockIdx.x + 1) * vectors / splits;
     for (int vector = first + threadIdx.x; vector < last; vector += Workers) {
@@ -259,12 +264,20 @@ __device__ __noinline__ void reduce_compact(const float* partials, int splits, i
             continue;
         const auto* values = partials + index;
         auto sum = load_cluster4(values, 0);
-        for (int source = 1; source < splits; ++source) {
+        const auto add_rank = [&](int source) {
             const auto other = load_cluster4(values, source);
             sum.x += other.x;
             sum.y += other.y;
             sum.z += other.z;
             sum.w += other.w;
+        };
+        if constexpr (FixedReduction) {
+            add_rank(1);
+            add_rank(2);
+        } else {
+            for (int source = 1; source < splits; ++source) {
+                add_rank(source);
+            }
         }
         auto* out = (*output)(index / tile_rows) + row;
         uint2 packed;
@@ -312,7 +325,7 @@ __device__ void store_halves(const float (&result)[Half], float* partials, int s
     }
 }
 
-template <int Columns, typename Output>
+template <bool FixedReduction = false, int Columns, typename Output>
 __device__ __forceinline__ void store_compact(const float (&result)[Columns], float* partials,
                                               int splits, int row_base, int active, int out_width,
                                               const Output& output) {
@@ -327,7 +340,8 @@ __device__ __forceinline__ void store_compact(const float (&result)[Columns], fl
         }
     }
     cluster_sync();
-    reduce_compact<Columns>(partials, splits, row_base, active, out_width, &output);
+    reduce_compact<Columns, Output, threads, FixedReduction>(partials, splits, row_base, active,
+                                                             out_width, &output);
     cluster_sync();
 }
 
@@ -425,12 +439,10 @@ __device__ void begin_decode(DecodePipeline<Slots>& pipe, bool allocate) {
     __syncthreads();
 }
 
-template <int Columns, int Slots = stages, typename Job = Fp8Job>
-__global__ __launch_bounds__((split_consumers<Job> ? split_consumer_threads : threads),
-                             1) void fp8_decode(const __grid_constant__ Job job) {
+template <int Columns, int Slots, bool FixedReduction, typename Job>
+__device__ __forceinline__ void decode_rows(const Job& job, unsigned char* tiles,
+                                            DecodePipeline<Slots>& pipe) {
     constexpr unsigned instruction = fp8_instruction<Columns>;
-    alignas(1024) extern __shared__ unsigned char tiles[];
-    __shared__ DecodePipeline<Slots> pipe;
     constexpr bool gate_up = std::is_same_v<Job, Fp8GateUpJob>;
     constexpr bool packed_m10 = std::is_same_v<Job, Fp8RowJob<m10_rows>>;
     constexpr bool packed_m40 = Columns == m40_columns && std::is_same_v<Job, Fp8RowJob<m40_rows>>;
@@ -481,9 +493,9 @@ __global__ __launch_bounds__((split_consumers<Job> ? split_consumer_threads : th
                      job.out_width[target], job.lanes[target]);
     } else if constexpr (gate_up) {
         store_gate_up(result, reinterpret_cast<__nv_bfloat16*>(tiles), projection, warp, job);
-    } else if constexpr (compact || packed_m10 || packed_m40) {
-        store_compact(result, reinterpret_cast<float*>(tiles), splits, row_base, active,
-                      job.out_width[target], job.lanes[target]);
+    } else if constexpr (compact || packed_m10 || packed_m40 || FixedReduction) {
+        store_compact<FixedReduction>(result, reinterpret_cast<float*>(tiles), splits, row_base,
+                                      active, job.out_width[target], job.lanes[target]);
     } else if constexpr (!std::is_same_v<Job, Fp8Job>) {
         store_result(result, reinterpret_cast<float*>(tiles), splits, active, row_base,
                      job.out_width[target], job.lanes[target].output);
@@ -491,6 +503,22 @@ __global__ __launch_bounds__((split_consumers<Job> ? split_consumer_threads : th
         store_result(result, reinterpret_cast<float*>(tiles), splits, active, row_base,
                      job.out_width[target], act_row, job.output[target]);
     }
+}
+
+template <int Columns, int Slots = stages, typename Job = Fp8Job>
+__global__ __launch_bounds__((split_consumers<Job> ? split_consumer_threads : threads),
+                             1) void fp8_decode(const __grid_constant__ Job job) {
+    alignas(1024) extern __shared__ unsigned char tiles[];
+    __shared__ DecodePipeline<Slots> pipe;
+    decode_rows<Columns, Slots, false>(job, tiles, pipe);
+}
+
+template <int Columns, typename Job>
+__global__ __launch_bounds__(threads,
+                             1) void fp8_decode_three_splits(const __grid_constant__ Job job) {
+    alignas(1024) extern __shared__ unsigned char split_tiles[];
+    __shared__ DecodePipeline<stages> pipe;
+    decode_rows<Columns, stages, true>(job, split_tiles, pipe);
 }
 
 std::optional<cudaError_t> encode_job(const LaunchTarget& target,
@@ -584,6 +612,16 @@ launch_rows(const LaunchTarget& target, const TextFp8DecodeTarget* projections, 
         return std::nullopt;
     }
     const auto* kernel = reinterpret_cast<const void*>(fp8_decode<Columns, Slots, Job>);
+    if constexpr (Slots == stages && Columns == m10_columns &&
+                  (Capacity == m10_rows || Capacity == 16) &&
+                  std::is_same_v<Job, Fp8RowJob<Capacity>>) {
+        constexpr int compact_rows = Capacity == m10_rows ? m10_rows : 15;
+        if (count == compact_rows && plan.splits == compact_three_splits && target_count == 1 &&
+            projections[0].out_width == hidden_width &&
+            (in_width == output_projection_input_width || in_width == intermediate_width)) {
+            kernel = reinterpret_cast<const void*>(fp8_decode_three_splits<Columns, Job>);
+        }
+    }
     int limit = 0;
     status = configure(kernel, target.device, limit);
     if (status != cudaSuccess) {
@@ -672,6 +710,26 @@ try_text_fp8_decode_sm100_rows(const TextFp8DecodeTarget* projections, int targe
     if (count > text_target_fp8_max_rows) {
         return launch_wide_rows(target, projections, target_count, input, in_width, rows, count,
                                 stream);
+    }
+    if (target_count == 2 && in_width == hidden_width &&
+        projections[0].out_width == intermediate_width &&
+        projections[1].out_width == intermediate_width) {
+        if (count == text_fp8_max_batch) {
+            if (auto packed = launch_rows<single_tile_rows, mlp_slots, text_fp8_max_batch>(
+                    target, projections, target_count, input, in_width, rows, count, stream)) {
+                return packed;
+            }
+        } else if (count == m10_rows) {
+            if (auto packed = launch_rows<m10_columns, mlp_slots, m10_rows>(
+                    target, projections, target_count, input, in_width, rows, count, stream)) {
+                return packed;
+            }
+        } else if (count == 15) {
+            if (auto packed = launch_rows<16, mlp_slots, 16>(
+                    target, projections, target_count, input, in_width, rows, count, stream)) {
+                return packed;
+            }
+        }
     }
     if (count <= text_fp8_max_batch) {
         return launch_rows<single_tile_rows, stages, text_fp8_max_batch>(

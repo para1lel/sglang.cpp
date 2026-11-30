@@ -68,7 +68,7 @@ def serve_lease(
     identity, token = os.urandom(16), os.urandom(16)
     get, entry = accept_request(listener, RANK_GET)
     with get:
-        expected = {"bytes": 4, "tokens": 0, "family": GDN, "endpoint": 1, "widths": [1] * 4}
+        expected = {"bytes": 4, "tokens": 0, "family": GDN, "endpoint": 64, "widths": [1] * 4}
         if entry["records"] != [expected]:
             raise AssertionError(f"Expected one GDN destination, got {entry['records']}")
         admission = ADMISSION.pack(identity, token, os.getpid())

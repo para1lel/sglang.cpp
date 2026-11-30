@@ -214,7 +214,7 @@ class Wire:
             + b"".join(struct.pack("!64sQ", *handle) for handle in handles)
             + views[0].wire(self.identity)
             + views[1].wire(self.identity if draft_identity is None else draft_identity)
-            + struct.pack("!I64s", 321, digest(self.identity, GDN, 321))
+            + struct.pack("!I64s", 320, digest(self.identity, GDN, 320))
             + b"".join(struct.pack("!IQQ", *plane) for plane in gdn)
             + (bytes(2) if store else b"")
         )

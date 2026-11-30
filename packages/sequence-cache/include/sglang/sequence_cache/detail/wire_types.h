@@ -11,6 +11,7 @@
 namespace sglang::cache {
 
 inline constexpr int prefix_gqa_chunk_tokens = 256;
+inline constexpr int prefix_gdn_checkpoint_tokens = SGLANG_SEQUENCE_CACHE_GDN_CHECKPOINT_TOKENS;
 inline constexpr int mxfp8_page_size = 128;
 inline constexpr int mxfp8_head_dim = 256;
 inline constexpr int mxfp8_group_size = 32;

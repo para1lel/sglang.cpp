@@ -40,7 +40,7 @@ struct SingleLane {
     const State* device_state;
 };
 
-struct HistoryTile {
+struct alignas(16) HistoryTile {
     float keys[max_committed][head_dim];
     float updates[max_committed][tile_values];
     float decay[max_committed];
@@ -258,23 +258,50 @@ __device__ void load_history_plane(Cursor cursor, int count, const float* input,
     }
 }
 
+template <int Width>
+__device__ void prefetch_history_plane(Cursor cursor, int count, const float* input, int stride,
+                                       float (*output)[Width]) {
+    constexpr int values_per_copy = 4;
+    static_assert(Width % values_per_copy == 0);
+    const auto elements = static_cast<unsigned int>(count * (Width / values_per_copy));
+    for (auto index = threadIdx.x; index < elements; index += blockDim.x) {
+        const int row = static_cast<int>(index / (Width / values_per_copy));
+        const int column = static_cast<int>(index % (Width / values_per_copy)) * values_per_copy;
+        const int offset = (slot(cursor, row) * stride) + column;
+        const float* from = input + offset;
+        const auto to = static_cast<unsigned>(__cvta_generic_to_shared(output[row] + column));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(to), "l"(from) : "memory");
+    }
+}
+
 struct HistoryColumns {
     int head;
     int feature;
 };
 
-template <typename S>
+template <typename S, bool Async = false>
 __device__ void load_history(State state, Cursor cursor, HistoryColumns columns, int count,
-                             HistoryTile& history) {
+                             HistoryTile& history, bool asynchronous = false) {
+    const int key_group = columns.head / S::heads_per_qk * head_dim;
+    if constexpr (Async) {
+        if (asynchronous) {
+            prefetch_history_plane(cursor, count, state.keys + key_group, S::qk_width,
+                                   history.keys);
+            prefetch_history_plane(cursor, count, state.updates + columns.feature, S::value_width,
+                                   history.updates);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+    }
     const auto row = threadIdx.x;
     if (row < static_cast<unsigned int>(count)) {
         const int stored_row = slot(cursor, static_cast<int>(row)) * S::value_heads;
         history.decay[row] = state.decay[stored_row + columns.head];
     }
-    const int key_group = columns.head / S::heads_per_qk * head_dim;
-    load_history_plane(cursor, count, state.keys + key_group, S::qk_width, history.keys);
-    load_history_plane(cursor, count, state.updates + columns.feature, S::value_width,
-                       history.updates);
+    if (!asynchronous) {
+        load_history_plane(cursor, count, state.keys + key_group, S::qk_width, history.keys);
+        load_history_plane(cursor, count, state.updates + columns.feature, S::value_width,
+                           history.updates);
+    }
 }
 
 __device__ void read_held(float (&held)[values_per_warp][key_parts], const float* anchor,
@@ -478,7 +505,7 @@ __device__ void solve_drafts(int rows, DraftTile<Rows>& draft, int value,
     }
 }
 
-template <typename S, int Rows, typename Jobs>
+template <typename S, int Rows, bool Async = false, typename Jobs>
 __global__ void recurrent(const __grid_constant__ Jobs jobs, int max_rows, TextGdnWeights weights) {
     const auto& job = get_lane(jobs);
     const auto state = job.state;
@@ -496,11 +523,21 @@ __global__ void recurrent(const __grid_constant__ Jobs jobs, int max_rows, TextG
     __shared__ HistoryTile history;
     __shared__ DraftTile<Rows> draft;
     float held[values_per_warp][key_parts];
-    load_history<S>(state, cursor, {head, feature}, cursor.committed, history);
+    bool asynchronous = false;
+    if constexpr (Async) {
+        asynchronous = ((reinterpret_cast<std::uintptr_t>(state.keys) |
+                         reinterpret_cast<std::uintptr_t>(state.updates)) &
+                        15U) == 0;
+    }
+    load_history<S, Async>(state, cursor, {head, feature}, cursor.committed, history, asynchronous);
     load_draft_gates<S>(job, cursor, weights, draft, head, tile == 0);
     load_draft_qk<S>(job, cursor, head / S::heads_per_qk * head_dim, draft);
     load_draft_values<S>(job, feature, draft);
     read_held(held, anchor, lane);
+    if constexpr (Async) {
+        if (asynchronous)
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+    }
     __syncthreads();
     int first = 0;
     if (cursor.committed >= window) {
@@ -656,9 +693,20 @@ cudaError_t launch_kernels(Jobs jobs, int count, int max_rows, TextGdnWeights we
     auto status = cudaPeekAtLastError();
     if (status != cudaSuccess)
         return status;
-    recurrent<S, Rows>
-        <<<dim3(S::value_heads * tiles, 1, count), value_warps * warp_size, 0, stream>>>(
-            jobs, max_rows, weights);
+    const dim3 recurrence_grid(S::value_heads * tiles, 1, count);
+    if constexpr (std::is_same_v<S, GdnFull> && Rows == drafts &&
+                  std::is_same_v<Jobs, const Lane*>) {
+        if (count <= 3 && max_rows == drafts) {
+            recurrent<S, Rows, true>
+                <<<recurrence_grid, value_warps * warp_size, 0, stream>>>(jobs, max_rows, weights);
+        } else {
+            recurrent<S, Rows>
+                <<<recurrence_grid, value_warps * warp_size, 0, stream>>>(jobs, max_rows, weights);
+        }
+    } else {
+        recurrent<S, Rows>
+            <<<recurrence_grid, value_warps * warp_size, 0, stream>>>(jobs, max_rows, weights);
+    }
     status = cudaPeekAtLastError();
     if (status != cudaSuccess)
         return status;

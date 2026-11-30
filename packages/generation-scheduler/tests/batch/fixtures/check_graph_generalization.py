@@ -198,8 +198,9 @@ def check_restoration(
             restores,
         )
         if depth:
+            checkpoint = (target // 64) * 64
             need(
-                (draft == target - 1 and draft_heads in (SHARDED_DRAFT_HEADS, 4))
+                (draft == checkpoint - 1 and draft_heads in (SHARDED_DRAFT_HEADS, 4))
                 or (world == TWO_RANKS and rank == 1 and draft == 0),
                 "Invalid draft coverage",
                 restores,

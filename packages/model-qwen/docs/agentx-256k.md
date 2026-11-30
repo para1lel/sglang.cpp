@@ -78,7 +78,7 @@ Under `artifacts/agentx-256k/`, seal commands, effective settings, binary and de
 
 ## Timed AgentX results
 
-Closed-loop runs can finalize different turns. Each score uses its own cohort and observation span.
+Closed-loop runs can finalize different turns. Each score uses its own cohort and observation span. [Native HBM-only TP1 results](agentx-256k-tp1.md)
 
 ### Native HBM-only TP2
 

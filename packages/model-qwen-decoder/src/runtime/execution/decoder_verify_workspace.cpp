@@ -96,8 +96,9 @@ gqa_decode::SplitVariant packet_split_shape(VerificationGraphShape& shape,
     return gqa_decode::split_variant(split.data(), split_count, split_end);
 }
 
-VerificationGraphShape graph_shape(const VerificationRow* rows, int total, bool packed,
-                                   int split_end, bool short_split) {
+VerificationGraphShape graph_shape(const VerificationRow* rows, int total, int sequences,
+                                   bool packed, bool wide_forward, int split_end,
+                                   bool short_split) {
     VerificationGraphShape shape{};
     shape.packed = packed;
     for (int first = 0; first < total;) {
@@ -132,6 +133,13 @@ VerificationGraphShape graph_shape(const VerificationRow* rows, int total, bool 
         shape.split[packet] = packet_split_shape(
             shape, rows + first, std::span{history}.subspan(first, width), split_end, short_split);
         first += width;
+    }
+    if (!packed && wide_forward && sequences == wide_mtp_lanes && total == wide_mtp_rows &&
+        shape.long_decode[0].splits == gqa_decode::max_splits &&
+        shape.long_decode[1] == shape.long_decode[0] &&
+        std::all_of(history.begin(), history.begin() + total,
+                    [](bool selected) { return selected; })) {
+        shape.long_decode[1] = {};
     }
     return shape;
 }
@@ -192,7 +200,9 @@ VerificationRow bind_verification_row(VerificationRow row, const VerificationGra
     }
     const int packet = row.binding_lane / decoder_batch_max_mtp_lanes;
     row.graph_split = shape.split[packet];
-    row.graph_long_group = shape.packed ? 0 : packet;
+    const bool shared_long_group = row.graph_attention == VerificationAttention::long_context &&
+                                   shape.long_decode[packet].splits == 0;
+    row.graph_long_group = shape.packed || shared_long_group ? 0 : packet;
     row.graph_long_shape = shape.long_decode[row.graph_long_group];
     return row;
 }
@@ -250,7 +260,8 @@ bool VerificationGraphScratch::upload(const VerificationSequence* sequences, int
         const auto& row = rows[index];
         const auto& sequence = sequences[row.binding_lane];
         const auto& request = *row.request;
-        const auto& work = active_workspace(workspaces[row.binding_lane]).work[row.binding_row];
+        const auto& workspace = active_workspace(workspaces[row.binding_lane]);
+        const auto& work = workspace.work[row.binding_row];
         host.tokens[index] = sequence.tokens[row.binding_row];
         host.scores[index] = work.gqa_scores(request.pages.page_count * mxfp8_page_size);
         host.rotary[index] = row.rotary_position;
@@ -294,10 +305,10 @@ bool VerificationGraph::replay(const DecoderModel& model, const VerificationSequ
         }))
         return false;
 
-    const auto shape =
-        graph_shape(rows, total, packed, split_end, model.backend.vector_decode_attention);
     const bool wide_forward =
         packed || (count > decoder_batch_max_mtp_lanes && model.backend.tensor_core_decode);
+    const auto shape = graph_shape(rows, total, count, packed, wide_forward, split_end,
+                                   model.backend.vector_decode_attention);
     auto* slot = std::find_if(slots.begin(), slots.end(),
                               [&](const Slot& item) { return item.used && item.shape == shape; });
     if (slot == slots.end()) {

@@ -79,10 +79,216 @@ __device__ void draft_range_replay(Mxfp8KvCache cache, const std::int32_t* pages
     }
 }
 
-__global__ void draft_range_replay_kernel(Mxfp8KvCache cache, const std::int32_t* pages, int count,
-                                          const float* scores, float* state, bool initial,
-                                          bool last_range, __nv_bfloat16* output) {
-    draft_range_replay(cache, pages, count, scores, state, initial, last_range, output);
+constexpr int wide_warps = vector_replay_threads / mxfp8_group_size;
+constexpr int wide_value_tiles = wide_warps / 2;
+constexpr int wide_tokens = wide_value_tiles * replay_tile;
+constexpr int wide_tiles = draft_score_chunk / replay_tile;
+
+struct ReplayValues {
+    int first;
+    int count;
+    int head;
+    int group;
+    bool aligned;
+};
+
+using ReplayValueTiles = float[wide_value_tiles][replay_tile][vector_replay_channels];
+
+template <bool Full>
+__device__ __forceinline__ void load_wide_values(Mxfp8KvCache cache, const std::int32_t* pages,
+                                                 ReplayValues span, ReplayValueTiles& output) {
+    constexpr int vectors = vector_replay_channels / 4;
+    constexpr int scale_stride = (mxfp8_page_size / mxfp8_group_size) * mxfp8_groups;
+    const int thread = static_cast<int>(threadIdx.x);
+    const int vector = thread % vectors;
+    const int page = pages[span.first / mxfp8_page_size];
+    const int in_page = span.first % mxfp8_page_size;
+    const auto payload =
+        payload_offset(cache.kv_heads, page, in_page, span.head) +
+        static_cast<std::size_t>((span.group * vector_replay_channels) + (vector * 4));
+    const auto scale = scale_offset(cache.kv_heads, {page, in_page, span.head, span.group});
+    const int payload_stride = cache.kv_heads * mxfp8_head_dim;
+    for (int item = thread / vectors; item < wide_tokens; item += vector_replay_threads / vectors) {
+        if (Full || item < span.count) {
+            const auto* src =
+                cache.value_payload + payload + static_cast<std::ptrdiff_t>(item * payload_stride);
+            const auto raw = span.aligned ? *reinterpret_cast<const std::uint32_t*>(src)
+                                          : static_cast<std::uint32_t>(src[0]) |
+                                                (static_cast<std::uint32_t>(src[1]) << 8) |
+                                                (static_cast<std::uint32_t>(src[2]) << 16) |
+                                                (static_cast<std::uint32_t>(src[3]) << 24);
+            const auto exponent =
+                cache.value_scales[scale + static_cast<std::size_t>(
+                                               ((item % mxfp8_group_size) * scale_stride) +
+                                               ((item / mxfp8_group_size) * mxfp8_groups))];
+            const auto column = static_cast<std::ptrdiff_t>(vector) * 4;
+            *reinterpret_cast<float4*>(&output[item / replay_tile][item % replay_tile][column]) =
+                make_float4(decode_e8m0(raw, exponent), decode_e8m0(raw >> 8, exponent),
+                            decode_e8m0(raw >> 16, exponent), decode_e8m0(raw >> 24, exponent));
+        }
+    }
+}
+
+template <bool Unit>
+__device__ float replay_wide_channel(const float (&values)[replay_tile][vector_replay_channels],
+                                     const float2* weights, int lane, float sum) {
+#pragma unroll
+    for (int item = 0; item < replay_tile; ++item) {
+        const auto factor = weights[item];
+        sum = fmaf(factor.y, values[item][lane], Unit ? sum : factor.x * sum);
+    }
+    return sum;
+}
+
+struct ReplayFactors {
+    float2 factors[draft_score_chunk];
+    float maxima[wide_tiles + 1];
+    bool unordered_tile[wide_tiles];
+    bool unit_tile[wide_tiles];
+};
+
+struct ReplayThread {
+    int warp;
+    int lane;
+};
+
+__device__ __forceinline__ void summarize_tiles(const float* scores, int count, ReplayThread id,
+                                                ReplayFactors& coefficients) {
+    const int tiles = (count + replay_tile - 1) / replay_tile;
+    for (int tile = id.warp; tile < tiles; tile += wide_warps) {
+        const int position = (tile * replay_tile) + id.lane;
+        float maximum = position < count ? scores[position] : -CUDART_INF_F;
+        const bool unordered = __any_sync(warp_mask, int{isnan(maximum)}) != 0;
+#pragma unroll
+        for (int distance = 16; distance > 0; distance /= 2)
+            maximum = fmaxf(maximum, __shfl_xor_sync(warp_mask, maximum, distance));
+        if (id.lane == 0) {
+            coefficients.maxima[tile + 1] = maximum;
+            coefficients.unordered_tile[tile] = unordered;
+        }
+    }
+}
+
+__device__ __forceinline__ void prefix_maxima(ReplayFactors& coefficients, int tiles) {
+    float maximum = coefficients.maxima[0];
+    for (int tile = 1; tile <= tiles; ++tile) {
+        const float current = coefficients.maxima[tile];
+        if (!isfinite(maximum) || coefficients.unordered_tile[tile - 1] || current > maximum) {
+            maximum = fmaxf(maximum, current);
+        }
+        coefficients.maxima[tile] = maximum;
+    }
+}
+
+__device__ __forceinline__ void init_factors(const float* scores, int count, ReplayThread id,
+                                             ReplayFactors& coefficients) {
+    const int tiles = (count + replay_tile - 1) / replay_tile;
+    for (int tile = id.warp; tile < tiles; tile += wide_warps) {
+        const int first = tile * replay_tile;
+        const int available = min(replay_tile, count - first);
+        const float score = id.lane < available ? scores[first + id.lane] : -CUDART_INF_F;
+        float maximum = coefficients.maxima[tile];
+        const bool unit =
+            replay_tile_weights(score, coefficients.factors + first, available, id.lane, maximum);
+        if (id.lane == 0)
+            coefficients.unit_tile[tile] = unit;
+    }
+}
+
+__device__ __forceinline__ float apply_factors(const ReplayValueTiles& values,
+                                               const ReplayFactors& coefficients,
+                                               ReplayChannel channel, int first, float weighted) {
+#pragma unroll
+    for (int tile = 0; tile < wide_value_tiles; ++tile) {
+        const int offset = tile * replay_tile;
+        const int available = channel.count - offset;
+        if (available <= 0)
+            break;
+        const auto* weights = coefficients.factors + first + offset;
+        const bool unit = coefficients.unit_tile[(first / replay_tile) + tile];
+        if (available >= replay_tile) {
+            weighted =
+                unit ? replay_wide_channel<true>(values[tile], weights, channel.lane, weighted)
+                     : replay_wide_channel<false>(values[tile], weights, channel.lane, weighted);
+        } else {
+            const ReplayChannel tail{available, channel.lane};
+            weighted = unit ? replay_vector_channel<true>(values[tile], weights, tail, weighted)
+                            : replay_vector_channel<false>(values[tile], weights, tail, weighted);
+        }
+    }
+    return weighted;
+}
+
+__device__ __forceinline__ float apply_mass(float mass, const float2* factors, int available) {
+    if (available != wide_tokens)
+        return replay_tile_mass(mass, factors, available);
+#pragma unroll
+    for (int i = 0; i < wide_tokens; ++i) {
+        const auto factor = factors[i];
+        mass = fmaf(factor.x, mass, factor.y);
+    }
+    return mass;
+}
+
+__global__ void draft_range_replay_wide(Mxfp8KvCache cache, const std::int32_t* pages, int count,
+                                        const float* scores, float* state, bool initial,
+                                        bool last_range, __nv_bfloat16* output) {
+    static_assert(mxfp8_page_size % wide_tokens == 0);
+    __shared__ alignas(16) ReplayValueTiles value_tiles;
+    __shared__ ReplayFactors coefficients;
+    __shared__ float denominator;
+    const int head = static_cast<int>(blockIdx.x);
+    const int group = static_cast<int>(blockIdx.y);
+    const int kv_head = head / queries_per_kv_head;
+    const int thread = static_cast<int>(threadIdx.x);
+    const ReplayThread id{thread / mxfp8_group_size, thread % mxfp8_group_size};
+    const int tiles = (count + replay_tile - 1) / replay_tile;
+    auto* carry = state + static_cast<std::ptrdiff_t>(((head * draft_replay_groups) + group) *
+                                                      draft_carry_stride);
+    scores += static_cast<std::ptrdiff_t>(head * draft_score_chunk);
+    if (thread == 0)
+        coefficients.maxima[0] = initial ? -CUDART_INF_F : carry[vector_replay_channels];
+    summarize_tiles(scores, count, id, coefficients);
+    __syncthreads();
+    if (thread == 0)
+        prefix_maxima(coefficients, tiles);
+    __syncthreads();
+    init_factors(scores, count, id, coefficients);
+    __syncthreads();
+    float mass = initial ? 0.0F : carry[vector_replay_channels + 1];
+    float weighted = id.warp == 0 && !initial ? carry[id.lane] : 0.0F;
+    const bool aligned = replay_values_aligned(cache);
+    for (int first = 0; first < count; first += wide_tokens) {
+        const int n = min(wide_tokens, count - first);
+        const ReplayValues span{first, n, kv_head, group, aligned};
+        if (n == wide_tokens)
+            load_wide_values<true>(cache, pages, span, value_tiles);
+        else
+            load_wide_values<false>(cache, pages, span, value_tiles);
+        __syncthreads();
+        if (id.warp == 0) {
+            weighted = apply_factors(value_tiles, coefficients, {n, id.lane}, first, weighted);
+        }
+        if (thread == vector_replay_channels)
+            mass = apply_mass(mass, coefficients.factors + first, n);
+        __syncthreads();
+    }
+    if (thread == vector_replay_channels)
+        denominator = mass;
+    __syncthreads();
+    if (id.warp == 0) {
+        if (last_range) {
+            const int column = (group * vector_replay_channels) + id.lane;
+            output[row_offset(0, gqa_query_heads(cache.kv_heads), head) + column] =
+                __float2bfloat16_rn(weighted / denominator);
+        } else {
+            carry[id.lane] = weighted;
+            if (id.lane == 0) {
+                carry[vector_replay_channels] = coefficients.maxima[tiles];
+                carry[vector_replay_channels + 1] = denominator;
+            }
+        }
+    }
 }
 
 struct DraftAttentionBatch {
@@ -160,7 +366,7 @@ cudaError_t launch_chunked_ordered_attention(Mxfp8KvCache cache, const std::int3
             return status;
         }
         status = launch_gqa_kernel(
-            draft_range_replay_kernel, dim3(gqa_query_heads(cache.kv_heads), draft_replay_groups),
+            draft_range_replay_wide, dim3(gqa_query_heads(cache.kv_heads), draft_replay_groups),
             vector_replay_threads, stream, cache, range_pages, count, workspace.scores, carry,
             first == 0, count == visible - first, output);
         if (status != cudaSuccess) {

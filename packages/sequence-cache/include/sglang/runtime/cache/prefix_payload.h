@@ -21,6 +21,7 @@ namespace sglang::decoder {
 struct PrefixCacheLayout;
 class PrefixPrefillSnapshot;
 inline constexpr int prefix_gqa_chunk_tokens = 256;
+inline constexpr int prefix_gdn_checkpoint_tokens = SGLANG_SEQUENCE_CACHE_GDN_CHECKPOINT_TOKENS;
 inline constexpr int prefix_prefill_retention_limit = 12;
 enum class PrefixPayloadKind { gqa, gdn, draft };
 

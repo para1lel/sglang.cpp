@@ -8,11 +8,13 @@ inline constexpr char SGLANG_SEQUENCE_CACHE_CAPABILITY[] = "sglang.sequence-cach
 inline constexpr char SGLANG_SEQUENCE_CACHE_VERSION[] = "1.0.0";
 inline constexpr int SGLANG_SEQUENCE_CACHE_MAX_RANKS = 2;
 inline constexpr int SGLANG_SEQUENCE_CACHE_RETENTION_LIMIT = 12;
+inline constexpr int SGLANG_SEQUENCE_CACHE_GDN_CHECKPOINT_TOKENS = 64;
 #else
     #define SGLANG_SEQUENCE_CACHE_CAPABILITY "sglang.sequence-cache"
     #define SGLANG_SEQUENCE_CACHE_VERSION "1.0.0"
     #define SGLANG_SEQUENCE_CACHE_MAX_RANKS 2
     #define SGLANG_SEQUENCE_CACHE_RETENTION_LIMIT 12
+    #define SGLANG_SEQUENCE_CACHE_GDN_CHECKPOINT_TOKENS 64
 #endif
 
 struct SglangCacheKeysV1;

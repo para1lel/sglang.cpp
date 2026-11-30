@@ -29,7 +29,7 @@ COMPLETIONS = "/v1/completions"
 WARM_SECONDS = 4
 HELD_TOKENS = 192
 CHECK_TOKENS = 8
-CACHE_TOKENS = 1025
+CACHE_TOKENS = 1024
 PRE_UPDATE_REQUESTS = 4
 PREFILL_TOKENS = "vllm:request_prefill_kv_computed_tokens_sum"
 Json = dict[str, Any]
@@ -249,9 +249,11 @@ def verify_reuse(
 ) -> Json:
     retained = cache_counters(port)
     held_cached = cached_tokens(held)
+    assert held_cached == 0, held
     for name, count in before.items():
         if name != PREFILL_TOKENS:
-            assert retained[name] == count + held_cached, (name, before, held_cached, retained)
+            expected = held["usage"]["prompt_tokens"] if "gqa" in name else held_cached
+            assert retained[name] == count + expected, (name, before, expected, retained)
 
     reused = complete(port, prompt, evidence / "completion.cache-after.json")
     new_cached = cached_tokens(reused)

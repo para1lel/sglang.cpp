@@ -26,6 +26,7 @@ from lmcache.v1.multiprocess.engine_module import DiscoverableModule
 from sglang_gpu_transfer import (
     DIGEST_BYTES,
     DRAFT_FAMILY,
+    GDN_CHECKPOINT_TOKENS,
     GDN_END,
     MAX_TOKENS,
     PREFIX_CHUNK,
@@ -102,7 +103,12 @@ class GdnEndpoints(L1ManagerListener):
         with self.lock:
             for key in keys:
                 end = cast("int | None", key.extra_attributes.get(GDN_END))
-                if end is not None and 0 < end <= MAX_TOKENS and key not in self.by_key:
+                if (
+                    end is not None
+                    and 0 < end <= MAX_TOKENS
+                    and end % GDN_CHECKPOINT_TOKENS == 0
+                    and key not in self.by_key
+                ):
                     self.by_key[key] = end
                     self.counts[end] += 1
 

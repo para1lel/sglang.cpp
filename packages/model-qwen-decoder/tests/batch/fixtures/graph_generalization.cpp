@@ -119,6 +119,11 @@ void fill_kv(const PrefixDeviceTransfer& view, const PrefixDeviceMxfp8& kv, int 
               << pages << '\t' << payload << '\t' << scales << '\n';
 }
 
+int checkpoint_end(int target_end) {
+    constexpr int alignment = 64;
+    return target_end / alignment * alignment;
+}
+
 std::shared_future<bool> restore(const PrefixDeviceTransfer& view, int slot,
                                  const ReplayCase& config, int end) {
     int caller = -1;
@@ -128,7 +133,7 @@ std::shared_future<bool> restore(const PrefixDeviceTransfer& view, int slot,
         cuda_check(cudaGetDeviceProperties(&properties, rank), "Identify synthetic restore rank");
         if (std::memcmp(view.transfer.device.data(), properties.uuid.bytes, 16) != 0)
             continue;
-        require(view.layout.gqa.end == end && view.layout.gdn.end == end,
+        require(view.layout.gqa.end == end && view.layout.gdn.end == checkpoint_end(end),
                 "Synthetic restore lost its target checkpoint");
         cuda_check(cudaSetDevice(rank), "Select synthetic restore rank");
         cuda_check(cudaEventSynchronize(static_cast<cudaEvent_t>(view.ready.get())),
@@ -241,12 +246,15 @@ void admit(DecoderBatch& runner, Admission admission, const ReplayCase& config) 
         options.seed = 7103 + slot;
     }
     const int end = length - 2;
+    const int checkpoint = checkpoint_end(end);
     auto read = std::make_shared<PrefixCacheRead>();
-    read->matched_gqa = read->matched_gdn = read->usable_gqa = read->usable_gdn = end;
-    read->matched_gdn_endpoints.push_back(end);
+    read->matched_gqa = read->usable_gqa = end;
+    read->matched_gdn = read->usable_gdn = checkpoint;
+    read->matched_gdn_endpoints.push_back(checkpoint);
     if (config.depth != 0) {
-        read->usable_draft = read->matched_draft = end - 1;
-        read->draft_ready_gdn_endpoints.push_back(end);
+        read->matched_draft = end - 1;
+        read->usable_draft = checkpoint - 1;
+        read->draft_ready_gdn_endpoints.push_back(checkpoint);
     }
     options.prefix_cache_read = std::move(read);
     options.restore_prefix = [slot, config, end](const PrefixDeviceTransfer& view) {
@@ -258,7 +266,8 @@ void admit(DecoderBatch& runner, Admission admission, const ReplayCase& config) 
     runner.admit(slot, std::move(tokens), options);
     probe.record_exports = false;
     const auto update = runner.poll_prefix(slot);
-    require(!update.pending && update.restored == end, "Synthetic checkpoint was not restored");
+    require(!update.pending && update.restored == checkpoint,
+            "Synthetic checkpoint was not restored");
     std::cout << "admit\t" << slot << '\t' << length << '\t' << output_budget << '\n';
 }
 
@@ -313,7 +322,8 @@ void exercise(const Decoder& decoder, const ReplayCase& config) {
             }
             require(output.token.has_value() && output.decode == (step != 0),
                     "Unexpected synthetic step output");
-            require(stats.prefill_rows[slot] == (step == 0 ? 2 : 0),
+            const int replay = lengths[slot] - checkpoint_end(lengths[slot] - 2);
+            require(stats.prefill_rows[slot] == (step == 0 ? replay : 0),
                     "Synthetic fixture unexpectedly recomputed prefix history");
             require(output.extra_token_count >= 0 && output.extra_token_count <= config.depth,
                     "Invalid synthetic speculative output width");

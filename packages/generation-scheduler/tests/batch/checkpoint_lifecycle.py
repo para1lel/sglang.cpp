@@ -155,8 +155,9 @@ def check_session_branches(
 
 
 def prefill_anchors(rows: int) -> list[int]:
-    distances = (1 << k for k in range(10, rows.bit_length()))
-    return [rows, *(rows - distance for distance in distances if distance < rows)]
+    end = http.gdn_checkpoint_rows(rows)
+    distances = (1 << k for k in range(10, end.bit_length()))
+    return [end, *(end - distance for distance in distances if distance < end)] if end else []
 
 
 def sparse_prefill(args: argparse.Namespace, cache: Controls, base: list[int]) -> None:
@@ -182,7 +183,7 @@ def sparse_prefill(args: argparse.Namespace, cache: Controls, base: list[int]) -
         child = generate(
             args, port, f"{label}-child", turn(suffix, label, label + "-child", 1, label)
         )
-        http.native_result(child, prompt + output + suffix, 1, p)
+        http.native_result(child, prompt + output + suffix, 1, anchors[0])
         for cutoff in anchors[1:]:
             off_branch = [*prompt[:cutoff], branch_token if prompt[cutoff] != branch_token else 32]
             branch = generate(
@@ -232,7 +233,7 @@ def abort_turn(
     assert "Invalid request session id" in error["error"]["message"], error
     probe = http.native_text(prompt + frame["output_ids"] + [31], 1) | {"cache_salt": key}
     reply = generate(args, port, f"{key}-unusable-checkpoint", probe)
-    http.native_result(reply, probe["input_ids"], 1, len(prompt))
+    http.native_result(reply, probe["input_ids"], 1, http.gdn_checkpoint_rows(len(prompt)))
 
 
 def mid_packet_stop(

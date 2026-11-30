@@ -112,9 +112,9 @@ def _check_records(
         if records.digests:
             raise AssertionError(records.digests)
     elif action in ("lookup", "readiness"):
-        if len(records.digests) != len(RANK_DEVICES):
-            raise AssertionError(records.digests)
-        if len(set(records.digests)) != len(RANK_DEVICES):
+        rows = 64 if action == "readiness" else 1
+        count = rows * len(RANK_DEVICES)
+        if len(records.digests) != count or len(set(records.digests)) != count:
             raise AssertionError(records.digests)
 
 

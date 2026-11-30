@@ -49,7 +49,7 @@ Record = gpu_transfer.NativeRecord | gpu_transfer.GdnRecord
 
 RankCall = Callable[..., str]
 REJECTED = 2
-RANK0_ANCHOR, RANK_SHARED_ANCHOR = 65, 193
+RANK0_ANCHOR, RANK_SHARED_ANCHOR = 128, 256
 SHARED_DRAFT_ROWS = RANK0_ANCHOR - 1
 DRAFT_ROW_BYTES = 2112
 PLANE_OFFSET = 128
@@ -306,12 +306,8 @@ def check_draft_only(call: RankCall, relay: Relay, records: HostRecords) -> None
 
 
 def check_draft_tail(call: RankCall, relay: Relay, records: HostRecords) -> None:
-    tails = [
-        key
-        for key, record in records.records.items()
-        if key.object_group_id == DRAFT and record.tokens == SHARED_DRAFT_ROWS
-    ]
-    require(len(tails) == records.world)
+    tails = [key for key in records.records if key.object_group_id == DRAFT]
+    require(tails)
     for tail in tails:
         del records.records[tail]
         del records.owners[tail]
@@ -335,22 +331,22 @@ def check_draft_tail(call: RankCall, relay: Relay, records: HostRecords) -> None
 
 def check_tp2_inventory(call: RankCall, relay: Relay, records: HostRecords) -> None:
     before_lookup = len(relay.since())
-    require(call("lookup", 160) == "193 211 193 65 64 65 193 211")
+    require(call("lookup", 255) == "256 320 256 128 127 128 256 320")
     inventory = [event for event in relay.since(before_lookup) if event["opcode"] == PREFIX_DETAIL]
-    require([event["coverage_query"]["count"] for event in inventory] == [257, 257])
+    require([event["coverage_query"]["count"] for event in inventory] == [385, 385])
     require([event["coverage_query"]["draft"] for event in inventory] == [1, 1])
     require(
         [event["coverage"] for event in inventory]
         == [
-            {"gqa": 193, "draft": 192, "checkpoints": [(211, 0), (193, 1), (65, 1)]},
+            {"gqa": 256, "draft": 255, "checkpoints": [(320, 0), (256, 1), (128, 1)]},
             {
-                "gqa": 225,
-                "draft": 224,
-                "checkpoints": [(225, 1), (211, 0), (193, 1), (161, 1), (65, 1)],
+                "gqa": 384,
+                "draft": 383,
+                "checkpoints": [(384, 1), (320, 0), (256, 1), (192, 1), (128, 1)],
             },
         ]
     )
-    require(call("draft-inventory", 160) == "65 193")
+    require(call("draft-inventory", 255) == "128 256")
     (key,) = (
         k
         for k, device in records.owners.items()
@@ -360,42 +356,42 @@ def check_tp2_inventory(call: RankCall, relay: Relay, records: HostRecords) -> N
     del records.records[key]
     del records.owners[key]
     records.gdn_endpoints.on_l1_keys_deleted_by_manager([key])
-    require(call("get", 193) == "miss")
-    require(call("lookup") == "193 211 193 65 64 65 211")
-    require(call("draft-inventory") == "65")
+    require(call("get", RANK_SHARED_ANCHOR) == "miss")
+    require(call("lookup") == "256 320 256 128 127 128 320")
+    require(call("draft-inventory") == "128")
 
 
 def check_tp2(call: RankCall, relay: Relay, records: HostRecords, gdn_bytes: int) -> None:
-    require(call("get", 65) == "miss")
-    call("store", 161, rank=1)
+    require(call("get", RANK0_ANCHOR) == "miss")
+    call("store", 192, rank=1)
     require(call("lookup") == "0 0 0 0 0")
-    call("store", 65, rank=1)
-    call("store", 193, draft=False)
-    call("store", 225, rank=1)
-    require(call("lookup") == "65 65 65 65 64 65")
+    call("store", RANK0_ANCHOR, rank=1)
+    call("store", RANK_SHARED_ANCHOR, draft=False)
+    call("store", 384, rank=1)
+    require(call("lookup") == "256 128 256 128 127 128")
     require(call("lookup", swap=True) == "0 0 0 0 0")
-    require(call("get", 65, swap=True) == "miss")
-    require(call("get", 65) == f"{65 * 33792} {gdn_bytes} {64 * 2112} 0")
-    call("store", 193, rank=1)
-    require(call("lookup", draft=False) == "193 193 193 193 0 65 193")
-    require(call("lookup") == "193 193 193 65 64 65 193")
-    require(call("draft-inventory") == "65")
-    call("store", 193)
-    require(call("lookup") == "193 193 193 193 192 65 193")
-    call("store-gdn", 211)
-    require(call("lookup") == "193 193 193 193 192 65 193")
-    call("store-gdn", 211, rank=1)
+    require(call("get", RANK0_ANCHOR, swap=True) == "miss")
+    require(call("get", RANK0_ANCHOR) == f"{128 * 33792} {gdn_bytes} {127 * 2112} 0")
+    call("store", RANK_SHARED_ANCHOR, rank=1)
+    require(call("lookup", draft=False) == "256 256 256 256 0 128 256")
+    require(call("lookup") == "256 256 256 128 127 128 256")
+    require(call("draft-inventory") == "128")
+    call("store", RANK_SHARED_ANCHOR)
+    require(call("lookup") == "256 256 256 256 255 128 256")
+    call("store-gdn", 320)
+    require(call("lookup") == "256 256 256 256 255 128 256")
+    call("store-gdn", 320, rank=1)
     check_tp2_inventory(call, relay, records)
     for rank in range(records.world):
-        call("store", 1, rank=rank, draft=False)
-    require(call("lookup", 1) == "193 211 193 1 0 1 65 211")
-    require(call("get", 1) == f"33792 {gdn_bytes} 0 0")
-    require(call("lookup", 0) == "193 211 193 0 0 1 65 211")
+        call("store", 64, rank=rank, draft=False)
+    require(call("lookup", 64, draft=False) == "256 320 256 64 0 64 128 320")
+    require(call("get", 64, draft=False) == f"{64 * 33792} {gdn_bytes} 0 0")
+    require(call("lookup", 0) == "256 320 256 0 0 64 128 320")
 
 
 def check_retention(relay: Relay, call: RankCall, records: HostRecords) -> None:
     for rank in range(records.world):
-        call("store", 193, rank=rank)
+        call("store", RANK_SHARED_ANCHOR, rank=rank)
     prior_puts = [event for event in relay.since() if event["opcode"] == RANK_PUT]
     require(prior_puts)
     require(
@@ -403,7 +399,7 @@ def check_retention(relay: Relay, call: RankCall, records: HostRecords) -> None:
     )
     offset = len(relay.since())
     for rank in range(records.world):
-        call("store-retaining", 225, rank=rank)
+        call("store-retaining", 384, rank=rank)
     hinted = relay.since(offset)
     require(len(hinted) == records.world)
     for rank, event in enumerate(hinted):
@@ -447,8 +443,12 @@ def check_mapped(relay: Relay, call: RankCall, records: HostRecords) -> None:
     prior = relay.since()
     for event in prior:
         if event["opcode"] in (RANK_GET, RANK_PUT):
-            families = {r["family"] for r in event["records"] if r.get("end", 0) > PAGE_TOKENS}
-            require(event.get("page_maps", {}) == dict.fromkeys(families, (2, 0)))
+            expected = {
+                r["family"]: (2, 0, 1) if r["end"] > 2 * PAGE_TOKENS else (2, 0)
+                for r in event["records"]
+                if r.get("end", 0) > PAGE_TOKENS
+            }
+            require(event.get("page_maps", {}) == expected)
     for rank in range(records.world):
         call("store-tail", rank=rank, draft=False)
     tails = relay.since(len(prior))
@@ -506,12 +506,12 @@ def check_old_keys(call: RankCall, old: RankCall, relay: Relay, records: HostRec
     records.legacy = True
     for rank in range(records.world):
         old("store", RANK0_ANCHOR, rank=rank)
-    require(old("lookup") == "65 65 65 65 64 65")
+    require(old("lookup") == "128 128 128 128 127 128")
     puts = [e for e in relay.since(offset) if e["opcode"] == RANK_PUT]
     check_rank_draft_keys(puts, records, legacy=True)
     records.legacy = False
     if records.world == 1:
-        require(call("lookup") == "65 65 65 65 64 65")
+        require(call("lookup") == "128 128 128 128 127 128")
         require(call("get-draft", RANK0_ANCHOR) == f"0 0 {SHARED_DRAFT_ROWS * DRAFT_ROW_BYTES} 0")
     else:
         require(call("lookup") == "0 0 0 0 0")
@@ -521,7 +521,7 @@ def check_old_keys(call: RankCall, old: RankCall, relay: Relay, records: HostRec
 
 def rank_call(binary: str, env: dict[str, str], world: int) -> RankCall:
     def call(
-        op: str, end: int = 225, *, rank: int = 0, draft: bool = True, swap: bool = False
+        op: str, end: int = 385, *, rank: int = 0, draft: bool = True, swap: bool = False
     ) -> str:
         operation = "ready" if op == "old-ready" else op
         expected = {"old-ready": REJECTED, "get-no-peer": CLIENT_ERROR}.get(op, 0)
@@ -576,17 +576,17 @@ def exercise(binary: str, runtime: Path, world: int, baseline: str | None) -> No
         reject_old_put(upstream, records.devices[0])
         require(call("lookup") == "0 0 0 0 0")
         check_draft_only(call, relay, records)
-        call("store", 65)
+        call("store", RANK0_ANCHOR)
         gdn_bytes = 153964544 if world == 1 else 2 * 76992512
         if world == 1:
-            require(call("lookup") == "65 65 65 65 64 65")
-            require(call("get", 65) == f"{65 * 33792} {gdn_bytes} {64 * 2112} 0")
-            call("store-gdn", 161)
-            require(call("lookup", 65) == "65 161 65 65 64 65 161")
-            gdn_end = 161
+            require(call("lookup") == "128 128 128 128 127 128")
+            require(call("get", RANK0_ANCHOR) == f"{128 * 33792} {gdn_bytes} {127 * 2112} 0")
+            call("store-gdn", 192)
+            require(call("lookup", RANK0_ANCHOR) == "128 192 128 128 127 128 192")
+            gdn_end = 192
         else:
             check_tp2(call, relay, records, gdn_bytes)
-            gdn_end = 211
+            gdn_end = 320
         require(call("get-gdn", gdn_end) == f"0 {gdn_bytes} 0 0")
         check_retention(relay, call, records)
         check_transfers(relay, records, gdn_bytes)

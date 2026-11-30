@@ -120,7 +120,8 @@ def repeat_resident(
 ) -> None:
     offset = len(witness.relay.since())
     result = witness.generate(label, prompt, **options)
-    require(tokens(http.native_result(result, prompt, 1, len(prompt))) == expected)
+    checkpoint = http.gdn_checkpoint_rows(len(prompt))
+    require(tokens(http.native_result(result, prompt, 1, checkpoint)) == expected)
     require(
         not any(entry["opcode"] in (RANK_GET, RANK_PUT) for entry in witness.relay.since(offset))
     )
@@ -158,10 +159,11 @@ def generated_pages(witness: Witness, source: list[int], tp: int) -> Evidence:
     entries = parse_metrics(witness.get("/metrics").decode(), (GDN_ENTRIES,))
     require(entries[GDN_ENTRIES] == 1)
     end = len(prompt)
-    exact, _ = witness.changes(
-        "generated-pages-prefill-end", prompt, end, {"gdn_computed_tokens": 0}
+    checkpoint = http.gdn_checkpoint_rows(end)
+    tail, _ = witness.changes(
+        "generated-pages-prefill-end", prompt, checkpoint, {"gdn_computed_tokens": end - checkpoint}
     )
-    require(exact[0] == expected[:1])
+    require(tail[0] == expected[:1])
     committed = [*prompt, *generated[:-1]]
     endpoint = len(committed)
     require(endpoint > end)
@@ -173,13 +175,13 @@ def generated_pages(witness: Witness, source: list[int], tp: int) -> Evidence:
     restored, work = witness.changes(
         "generated-pages-restore",
         committed,
-        end,
+        checkpoint,
         {
             "gqa_restored_tokens": endpoint,
-            "gqa_read_only_tokens": endpoint - end,
+            "gqa_read_only_tokens": endpoint - checkpoint,
             "gqa_computed_tokens": 0,
-            "gdn_restored_tokens": end,
-            "gdn_computed_tokens": endpoint - end,
+            "gdn_restored_tokens": checkpoint,
+            "gdn_computed_tokens": endpoint - checkpoint,
             "draft_restored_rows": endpoint - 1,
             "io_errors": 0,
         },
@@ -187,7 +189,7 @@ def generated_pages(witness: Witness, source: list[int], tp: int) -> Evidence:
     )
     after = parse_metrics(witness.get("/metrics").decode(), resident)
     observed = {name: after[name] - before[name] for name in resident}
-    if not (tuple(observed.values()) == (endpoint, end)):
+    if not (tuple(observed.values()) == (endpoint, checkpoint)):
         raise AssertionError(observed)
     if [entry for entry in witness.relay.since(offset) if entry["opcode"] in (RANK_GET, RANK_PUT)]:
         raise AssertionError(witness.relay.since(offset))

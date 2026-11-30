@@ -19,6 +19,7 @@ using namespace sglang;
 using namespace sglang::decoder;
 using namespace std::chrono_literals;
 using Selection = std::array<bool, decoder_batch_max_lanes>;
+constexpr int checkpoint_rows = 64;
 
 class StoreGate {
   public:
@@ -101,10 +102,12 @@ Capture capture(DecoderBatch& batch, const LmCacheClient& cache, const std::vect
                 const std::string& salt, int depth, bool held) {
     DecoderOptions options;
     options.max_new_tokens = (depth != 0) ? 16 : 2;
-    options.ignore_eos = depth == 0;
+    options.ignore_eos = true;
     options.mtp_steps = depth;
-    if (depth != 0)
-        options.additional_stop_token_ids.insert(198);
+    int stop_checks = 0;
+    if (depth != 0) {
+        options.text_stop = [&](const int*, int, bool) { return ++stop_checks == 1 ? 0 : 1; };
+    }
     const auto gate = std::make_shared<StoreGate>();
     const auto stores =
         prefix_fixture::attach(options, cache, prompt, salt, [gate] { gate->hold(); });
@@ -169,6 +172,129 @@ auto persisted_state(const LmCacheClient& cache, const std::vector<int>& history
                           prefix_fixture::recurrent_digest(request, request.work));
 }
 
+struct PrefillResult {
+    int token;
+    int rows;
+};
+
+PrefillResult finish_prefill(DecoderBatch& batch) {
+    Selection selected{};
+    selected[0] = true;
+    int rows = 0;
+    for (;;) {
+        DecoderBatchStepStats stats;
+        const auto result = batch.advance_chunked(selected, &stats)[0];
+        rows += stats.prefill_rows[0];
+        if (result.token) {
+            require(result.finish_reason == DecoderFinishReason::length && !result.prefix_pending,
+                    "Boundary prefill did not finish the one-token request");
+            return {*result.token, rows};
+        }
+        require(stats.prefill_rows[0] > 0, "Boundary prefill stalled");
+    }
+}
+
+void restore_boundary(DecoderBatch& batch, const std::vector<int>& prompt, DecoderOptions options,
+                      const PrefixCacheRead& read, int checkpoint, int cold_token) {
+    options.publish_prefix_checkpoints = false;
+    options.prefix_cache_read = std::make_shared<PrefixCacheRead>(read);
+    const auto restore = options.restore_prefix;
+    const int end = static_cast<int>(prompt.size());
+    int restores = 0;
+    options.restore_prefix = [&](const PrefixDeviceTransfer& view) {
+        require(view.layout.gqa.end == end && view.layout.gdn.end == checkpoint,
+                "Callback restore selected an incorrect target or GDN endpoint");
+        ++restores;
+        return restore(view);
+    };
+    require(batch.admit(0, prompt, options) == 0, "Boundary callback admission was synchronous");
+    require(prefix_fixture::wait(batch, 0).restored == checkpoint && restores == 1,
+            "Boundary callback did not resume at the expected checkpoint");
+    const auto warm = finish_prefill(batch);
+    require(warm.rows == end - checkpoint && warm.token == cold_token,
+            "Callback restore changed replay rows or the first token");
+}
+
+void restore_legacy_boundary(DecoderBatch& batch, const std::vector<int>& prompt,
+                             const DecoderOptions& options, PrefixCacheRead legacy, int checkpoint,
+                             int cold_token) {
+    const int end = static_cast<int>(prompt.size());
+    legacy.matched_gdn = end;
+    legacy.usable_gdn = end;
+    legacy.matched_gdn_endpoints.push_back(end);
+    if (options.mtp_steps != 0) {
+        legacy.usable_draft = end - 1;
+        legacy.draft_ready_gdn_endpoints.push_back(end);
+    }
+    restore_boundary(batch, prompt, options, legacy, checkpoint, cold_token);
+    legacy.matched_gdn_endpoints = {end};
+    if (options.mtp_steps != 0)
+        legacy.draft_ready_gdn_endpoints = {end};
+    restore_boundary(batch, prompt, options, legacy, 0, cold_token);
+}
+
+void aligned_boundary(const Decoder& model, const LmCacheClient& cache,
+                      const std::vector<int>& seed, cudaStream_t stream, int depth) {
+    DecoderBatch batch(model, {.max_lanes = 1});
+    constexpr int alignment = 2 * checkpoint_rows;
+    std::vector<int> aligned(alignment - seed.size(), 198);
+    aligned.insert(aligned.end(), seed.begin(), seed.end());
+    std::string aligned_salt;
+    for (const int end : {checkpoint_rows - 1, alignment, alignment + 2}) {
+        auto prompt = aligned;
+        prompt.resize(end, 198);
+        const int checkpoint = end / checkpoint_rows * checkpoint_rows;
+        const bool draft = depth != 0;
+        const auto salt = prefix_fixture::run_salt("boundary-" + std::to_string(depth) + "-" +
+                                                   std::to_string(end));
+        DecoderOptions options;
+        options.max_new_tokens = 1;
+        options.ignore_eos = true;
+        options.mtp_steps = depth;
+        const auto stores = prefix_fixture::attach(options, cache, prompt, salt);
+        auto store = options.store_prefix;
+        std::vector<std::array<int, 3>> captured;
+        options.store_prefix = [&](PrefixDeviceTransfer&& view, const int* generated, int count,
+                                   const std::shared_ptr<void>& reservation,
+                                   std::shared_ptr<std::atomic_uint64_t> acknowledgements) {
+            require(count == 0, "Prefill callback received generated rows");
+            captured.push_back({view.layout.gqa.end, view.layout.gdn.end, view.layout.draft.end});
+            store(std::move(view), generated, count, reservation, std::move(acknowledgements));
+        };
+        require(batch.admit(0, prompt, options) == 0, "Boundary prefill was not cold");
+        const auto cold = finish_prefill(batch);
+        require(cold.rows == end, "Cold boundary prefill did not execute the full prompt");
+        std::vector<std::array<int, 3>> expected;
+        if (checkpoint != 0)
+            expected.push_back({checkpoint, checkpoint, draft ? checkpoint - 1 : 0});
+        if (end != checkpoint)
+            expected.push_back({end, 0, draft ? end - 1 : 0});
+        require(captured == expected, "Unexpected GQA, GDN or shifted draft STORE endpoints");
+        stores->wait();
+
+        const PrefixCacheKeys keys(prompt, salt);
+        const auto read = LmCacheGroup(cache).lookup_prefix({&keys}, end, draft);
+        const auto checkpoints = checkpoint != 0 ? std::vector{checkpoint} : std::vector<int>{};
+        require(read.usable_gqa == end && read.usable_gdn == checkpoint &&
+                    read.matched_gdn_endpoints == checkpoints &&
+                    read.matched_draft == (draft ? end - 1 : 0),
+                "Attention coverage and aligned checkpoint inventory diverged");
+        if (end == alignment)
+            aligned_salt = salt;
+        if (end > alignment) {
+            const auto reference = persisted_state(cache, aligned, aligned_salt, alignment, stream);
+            const auto actual = persisted_state(cache, prompt, salt, alignment, stream);
+            require(reference.second == actual.second,
+                    "Interior checkpoint differs from convolution, recurrent, hidden or residual "
+                    "state at the aligned prompt boundary");
+        }
+
+        restore_boundary(batch, prompt, options, read, checkpoint, cold.token);
+        if (end > alignment)
+            restore_legacy_boundary(batch, prompt, options, read, checkpoint, cold.token);
+    }
+}
+
 struct Score {
     int token = 0;
     float selected = 0.0F;
@@ -224,7 +350,8 @@ std::vector<Score> generate(DecoderBatch& batch, const LmCacheClient& cache,
 
 void cancelled_boundary(Decoder const& model, const LmCacheClient& cache) {
     DecoderBatch batch(model, {.max_lanes = 1, .max_num_batched_tokens = 256});
-    constexpr int end = 2305;
+    constexpr int checkpoint = 2304;
+    constexpr int end = checkpoint + 1;
     const std::vector<int> prompt(end, 198);
     Selection selected{};
     selected[0] = true;
@@ -264,11 +391,11 @@ void cancelled_boundary(Decoder const& model, const LmCacheClient& cache) {
         }
         require(claims == 1 && !batch.poll_prefix(0).pending,
                 "Cancelled boundary retained a pending store or claimed completion twice");
-        require(stores->receipts.size() == 3, "Incorrect sparse prefill store count");
+        require(stores->receipts.size() == 4, "Incorrect sparse prefill and tail store count");
         stores->wait();
         const PrefixCacheKeys keys(prompt, salt);
         const auto match = LmCacheGroup(cache).lookup_prefix({&keys}, end, false);
-        const std::vector<int> endpoints{end - 2048, end - 1024, end};
+        const std::vector<int> endpoints{checkpoint - 2048, checkpoint - 1024, checkpoint};
         require(match.matched_gqa == end && match.matched_gdn_endpoints == endpoints,
                 "Cancelled completion changed the published prefill endpoints");
         std::cout << salt << " rows " << rows << " claims " << claims << " prefill stores ";
@@ -391,10 +518,12 @@ void failed_store_receipt(Decoder const& model, const std::vector<int>& prompt) 
 int main(int argc, char* const* argv) try {
     require(argc == 2, "Pass the model checkpoint path");
     const testing::ModelExecutionFixture execution;
-    const std::vector<int> prompt{
+    const std::vector<int> suffix{
         151644, 872, 198, 1988, 1475, 311,    420, 2317,   25,    220,
         16,     488, 16,  284,  30,   151645, 198, 151644, 77091, 198,
     };
+    std::vector<int> prompt(checkpoint_rows - suffix.size(), 198);
+    prompt.insert(prompt.end(), suffix.begin(), suffix.end());
     const std::vector<int> peer{
         151644, 872, 198, 3119, 220, 20, 3805, 389, 279, 3675, 13, 151645, 198, 151644, 77091, 198,
     };
@@ -405,6 +534,7 @@ int main(int argc, char* const* argv) try {
     cancelled_boundary(model, cache);
     failed_store_receipt(model, prompt);
     for (const int depth : {0, 1}) {
+        aligned_boundary(model, cache, prompt, memory.stream(), depth);
         DecoderBatch batch(model, {.cuda_graphs = true, .max_lanes = 2});
         DecoderOptions peer_options;
         peer_options.max_new_tokens = 16;

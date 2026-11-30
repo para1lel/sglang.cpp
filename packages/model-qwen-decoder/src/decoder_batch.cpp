@@ -174,6 +174,40 @@ void DecoderBatch::State::finish_restore(Lane& lane, int restored) {
     prefix_stats.draft_cached_rows += draft;
     prefix_stats.draft_misses += static_cast<std::uint64_t>(lane.draft && restored == 0);
 }
+
+static void align_prefix_cache_read(DecoderOptions& options) {
+    const auto& read = options.prefix_cache_read;
+    const auto unaligned = [](int end) {
+        return end <= 0 || end % prefix_gdn_checkpoint_tokens != 0;
+    };
+    if (!read || ((read->matched_gdn == 0 || !unaligned(read->matched_gdn)) &&
+                  (read->usable_gdn == 0 || !unaligned(read->usable_gdn)) &&
+                  std::ranges::none_of(read->matched_gdn_endpoints, unaligned) &&
+                  std::ranges::none_of(read->draft_ready_gdn_endpoints, unaligned))) {
+        return;
+    }
+    auto aligned = std::make_shared<PrefixCacheRead>(*read);
+    std::erase_if(aligned->matched_gdn_endpoints, unaligned);
+    std::erase_if(aligned->draft_ready_gdn_endpoints, unaligned);
+    if (unaligned(aligned->usable_gdn)) {
+        aligned->usable_gdn = 0;
+        const int maximum = std::min(read->usable_gqa, read->usable_gdn);
+        const auto& candidates = options.mtp_steps != 0 ? aligned->draft_ready_gdn_endpoints
+                                                        : aligned->matched_gdn_endpoints;
+        for (const int end : candidates) {
+            if (end <= maximum)
+                aligned->usable_gdn = std::max(aligned->usable_gdn, end);
+        }
+        aligned->usable_draft = options.mtp_steps != 0 ? std::max(0, aligned->usable_gdn - 1) : 0;
+    }
+    if (unaligned(aligned->matched_gdn)) {
+        aligned->matched_gdn = aligned->usable_gdn;
+        for (const int end : aligned->matched_gdn_endpoints)
+            aligned->matched_gdn = std::max(aligned->matched_gdn, end);
+    }
+    options.prefix_cache_read = std::move(aligned);
+}
+
 static void validate_admission_scores(const DecoderOptions& options, bool serial_output) {
     const int top = options.generated_top_logprobs;
     if (const auto& labels = options.label_token_ids;
@@ -196,6 +230,7 @@ void DecoderBatch::State::validate_admission(DecoderOptions& options,
     validate_request(prompt, options, true);
     if (options.requires_target_only() || options.label_token_ids)
         options.mtp_steps = 0;
+    align_prefix_cache_read(options);
     validate_admission_scores(options, output != nullptr);
     if (options.prefix_cache_salt.size() > decoder_prefix_max_salt_bytes) {
         throw std::invalid_argument("Prefix cache salt exceeds 256 bytes");

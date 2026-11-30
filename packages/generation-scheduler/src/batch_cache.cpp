@@ -538,7 +538,9 @@ void BatchCache::lookup(Keys keys, int score_start, bool draft, const Cancel& ca
                         rank_keys.push_back(rank.get());
                     }
                     if (!result.keys.empty() && state->ready_for_lookup()) {
-                        result.match = state->group->lookup_prefix(rank_keys, score_start, draft);
+                        const int maximum = score_start / prefix_gdn_checkpoint_tokens *
+                                            prefix_gdn_checkpoint_tokens;
+                        result.match = state->group->lookup_prefix(rank_keys, maximum, draft);
                         if (state->devices.empty())
                             state->available = true;
                         state->misses += !*cancelled && result.keys.front()->cacheable_tokens() &&

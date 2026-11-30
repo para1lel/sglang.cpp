@@ -37,8 +37,9 @@ if TYPE_CHECKING:
     from lmcache_route_helpers import Witness
     from pool_routes import Output
 
-ENDPOINTS = (1089, 2113, 3137)
-WARM = 127
+ENDPOINTS = (1088, 2112, 3136)
+WARM = 128
+OTHER_WARM = 192
 PREFILL = re.compile(rb"^batch prefill_rows=([0-9,]+) workspace_bytes=", re.MULTILINE)
 PUBLISHED = "lmcache_prefill_checkpoints_published_total"
 PLANNED = "lmcache_prefill_checkpoints_planned_total"
@@ -93,7 +94,7 @@ def run_case(
     try:
         warm = generate(witness, "held-warm", rows(WARM), 0, cache_salt="held")
         if slots > 1:
-            generate(witness, "other-warm", rows(WARM + 4), 0, cache_salt="other")
+            generate(witness, "other-warm", rows(OTHER_WARM), 0, cache_salt="other")
         held = gate.wait()
         assert held["status"] == 0, held
         assert not held.get("forwarded"), held
@@ -201,7 +202,7 @@ def drain_reset(witness: Witness, gates: tuple[Barrier, Barrier], crashed: int |
 
 def reset_case(witness: Witness, log: Path, world: int, daemon_pid: int, *, crash: bool) -> None:
     side = get_devices(world)[-1]
-    endpoints = WARM, WARM + 4
+    endpoints = WARM, OTHER_WARM
     gates = (
         witness.relay.arm(RANK_PUT, side, endpoint=endpoints[0], drop=crash),
         witness.relay.arm(RANK_PUT, side, endpoint=endpoints[1], drop=crash),

@@ -44,7 +44,7 @@ Append the returned assistant message to `messages` before adding the next user 
 
 Text chat without advertised tools can replay prior reasoning and the visible answer with the default `preserve_thinking: true`. The server tokenizes the standard assistant opener separately from the saved generated text. This preserves the prior prompt boundary even when reasoning starts with a newline. `enable_thinking: false` closes the thinking section in the prompt. Ordinary output from that closed section keeps a literal leading `<think>` in `content`. Set `preserve_thinking: false` to omit reasoning on assistant turns before the last user query. [Assistant replay rendering](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L338)<!-- prefix: "bool append_" -->
 
-A follow-up can restore GDN at the prior prompt end when the token prefix matches. Re-encoding sampled text can still yield different generated IDs. Matching attention pages can extend beyond the GDN checkpoint. See [checkpoint boundaries](../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries) for what prefill recomputes.
+A follow-up can restore GDN at a matching checkpoint from the prior prompt. The latest eligible boundary rounds the prior prompt length down to a multiple of 64. A follow-up can use an earlier checkpoint when matching coverage or checkpoint availability is limited. Re-encoding sampled text can still yield different generated IDs. Matching attention pages can extend beyond the GDN checkpoint. See [checkpoint boundaries](../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries) for what prefill recomputes.
 
 ## Constraints and failure behavior
 
@@ -146,7 +146,9 @@ python3 tools/chat_prefix_smoke.py --url http://127.0.0.1:17384 \
 
 `--url` accepts the server root or the complete `/v1/chat/completions` URL. Omit `--model` to use the only ID returned by `/v1/models`. The client saves that discovery response as `models.response.json`. `--timeout` sets the per-request timeout in seconds and defaults to 180.
 
-The client submits ten fixed Chinese questions and replays each complete assistant message. Each turn allows up to 1,536 completion tokens and uses the server's sampling settings. It saves `turn-NN.request.json`, `turn-NN.response.json`, `turns.json`, `aggregate.json`, and `report.txt`. Compare each follow-up's cached prompt tokens with the previous prompt length. A coherent hit at the prior prompt checkpoint equals that length. Review the full visible answers in `report.txt` for accuracy, relevance, and repetition. HTTP, response format, and usage errors fail the run. The report flags answer quality for manual review. [Smoke client](../../../tools/chat_prefix_smoke.py#L70)<!-- prefix: "def parse_ar" -->
+The client submits ten fixed Chinese questions and replays each complete assistant message. Each turn allows up to 1,536 completion tokens and uses the server's sampling settings. It saves `turn-NN.request.json`, `turn-NN.response.json`, `turns.json`, `aggregate.json`, and `report.txt`. HTTP, response format, and usage errors fail the run. The report flags answer quality for manual review. Review the full visible answers in `report.txt` for accuracy, relevance, and repetition. [Smoke client](../../../tools/chat_prefix_smoke.py#L70)<!-- prefix: "def parse_ar" -->
+
+Compare each follow-up's cached prompt token count with the previous prompt length rounded down to a multiple of 64. Expect that count when the aligned prefix matches and its checkpoint remains available with compatible attention coverage. For a lower count, set `return_token_ids: true` on diagnostic requests to compare their rendered `prompt_token_ids`, then check for an earlier coherent checkpoint or a miss.
 
 ### Media checks
 

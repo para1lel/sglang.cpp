@@ -584,7 +584,8 @@ PrefixSnapshots PrefixResidency::lookup_checkpoint(const PrefixRankKeys& keys, i
 }
 
 PrefixSnapshots PrefixResidency::find_checkpoint(const PrefixRankKeys& keys, int end) {
-    if (end <= 0 || end > ranked_key_tokens(keys, static_cast<int>(state_->devices.size())))
+    if (end <= 0 || end % prefix_gdn_checkpoint_tokens != 0 ||
+        end > ranked_key_tokens(keys, static_cast<int>(state_->devices.size())))
         return {};
     const std::scoped_lock lock(state_->mutex);
     if (state_->loan.owner.context != nullptr && state_->stopping)
@@ -598,7 +599,7 @@ PrefixSnapshots PrefixResidency::find_checkpoint(const PrefixRankKeys& keys, int
 void PrefixResidency::commit_lookup(const ResidentPrefixRead& result, const PrefixRankKeys& keys,
                                     int resident_gdn) {
     const std::scoped_lock lock(state_->mutex);
-    if (resident_gdn > 0 &&
+    if (resident_gdn > 0 && resident_gdn % prefix_gdn_checkpoint_tokens == 0 &&
         resident_gdn <= ranked_key_tokens(keys, static_cast<int>(state_->devices.size()))) {
         state_->resident[state_family].get(keys, resident_gdn, true);
     }
@@ -711,7 +712,8 @@ void PrefixResidency::publish_checkpoint(const PrefixRankKeys& keys,
                                          const std::shared_ptr<const LmCacheGroup>& io, int end,
                                          const PrefixSnapshots& snapshots, bool backed) {
     const auto world = state_->devices.size();
-    if (end <= 0 || end > ranked_key_tokens(keys, static_cast<int>(world)) ||
+    if (end <= 0 || end % prefix_gdn_checkpoint_tokens != 0 ||
+        end > ranked_key_tokens(keys, static_cast<int>(world)) ||
         std::any_of(snapshots.begin(), snapshots.begin() + world,
                     [](const auto& snapshot) { return !snapshot; }))
         return;

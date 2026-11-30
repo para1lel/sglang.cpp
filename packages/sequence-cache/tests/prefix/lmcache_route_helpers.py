@@ -177,7 +177,11 @@ def backup_under_pressure(
     offset = len(witness.relay.since())
     pressure_rows = CACHE_PAGES // 2 * PAGE_ROWS - 1
     require(len(pressure_prompt) >= pressure_rows)
-    for family, rows, count in (("checkpoint", 1, CHECKPOINT_SLOTS), ("page", pressure_rows, 3)):
+    checkpoint_rows = http.GDN_CHECKPOINT_TOKENS
+    for family, rows, count in (
+        ("checkpoint", checkpoint_rows, CHECKPOINT_SLOTS),
+        ("page", pressure_rows, 3),
+    ):
         requested = pressure_prompt[:rows]
         for index in range(count):
             name = f"{label}-{family}-pressure-{index}"

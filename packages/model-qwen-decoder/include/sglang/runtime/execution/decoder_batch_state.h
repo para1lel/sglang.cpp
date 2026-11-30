@@ -120,6 +120,7 @@ struct DecoderBatch::State {
                       const PrefillCheckpoint* local = nullptr,
                       const PrefillCheckpoint* peer = nullptr);
     void plan_prefill_checkpoints(Lane& lane);
+    void publish_prefill_tails(const PrefillRows& rows);
     void publish_prefill_checkpoint(Lane& lane, const PrefillCheckpoint& local,
                                     const PrefillCheckpoint* peer);
     void configure_checkpoint_loans(const Lane& lane);

@@ -278,6 +278,15 @@ void fill(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const
     }
     check(api.pool_publish_pages(pool, keys.data(), keys.size(), nullptr, &range, 0, 0, &error),
           error);
+    check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), nullptr, rows - 1,
+                                      checkpoint.checkpoints.data(), 0, &error),
+          error);
+    Read attention_only(api);
+    check(api.pool_lookup(pool, keys.data(), keys.size(), rows, 0, &attention_only, Read::receive,
+                          &error),
+          error);
+    require(attention_only.gqa == rows && attention_only.gdn == 0,
+            "Unaligned checkpoint must not hide resident attention or become reusable");
     check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), nullptr, rows,
                                       checkpoint.checkpoints.data(), 0, &error),
           error);

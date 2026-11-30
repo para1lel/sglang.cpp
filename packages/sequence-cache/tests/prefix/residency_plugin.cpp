@@ -92,10 +92,6 @@ SglangCacheMemoryV1 Memory::api() {
                 std::free(pointer);
             },
         .quarantine = []([[maybe_unused]] void* context) {},
-        .export_allocation =
-            []([[maybe_unused]] auto* context, [[maybe_unused]] const void* pointer,
-               [[maybe_unused]] std::size_t bytes, [[maybe_unused]] SglangCacheExportV1* result,
-               [[maybe_unused]] SglangErrorV1* error) { return SGLANG_CACHE_ERROR; },
         .copy =
             []([[maybe_unused]] auto* context, void* to, std::size_t to_pitch, const void* from,
                std::size_t from_pitch, auto width, std::size_t height,
@@ -106,10 +102,6 @@ SglangCacheMemoryV1 Memory::api() {
                     std::memcpy(dest + (row * to_pitch), source + (row * from_pitch), width);
                 return 0;
             },
-        .record_ready = []([[maybe_unused]] void* context, [[maybe_unused]] auto* device,
-                           [[maybe_unused]] uint8_t* event,
-                           [[maybe_unused]] SglangCacheRefV1* lease,
-                           [[maybe_unused]] SglangErrorV1* error) { return SGLANG_CACHE_ERROR; },
     };
 }
 
@@ -265,7 +257,7 @@ void fill(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const
     Read page(api);
     Read checkpoint(api);
     check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &page, Read::receive, &error), error);
-    check(api.pool_reserve_checkpoint(pool, nullptr, &checkpoint, Read::receive, &error), error);
+    check(api.pool_reserve_checkpoint(pool, &checkpoint, Read::receive, &error), error);
     require(page.page.lease != nullptr, "Expected one resident page");
     const SglangCachePageRangeV1 range{&page.page, 1, 0, rows};
     for (int rank = 0; rank < ranks; ++rank) {
@@ -276,10 +268,9 @@ void fill(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const
         require(data != nullptr, "Expected resident checkpoint buffer");
         data[0] = static_cast<uint8_t>(rank + 1);
     }
-    check(api.pool_publish_pages(pool, keys.data(), keys.size(), nullptr, &range, 0, 0, &error),
-          error);
-    check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), nullptr, rows - 1,
-                                      checkpoint.checkpoints.data(), 0, &error),
+    check(api.pool_publish_pages(pool, keys.data(), keys.size(), &range, 0, &error), error);
+    check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), rows - 1,
+                                      checkpoint.checkpoints.data(), &error),
           error);
     Read attention_only(api);
     check(api.pool_lookup(pool, keys.data(), keys.size(), rows, 0, &attention_only, Read::receive,
@@ -287,8 +278,8 @@ void fill(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const
           error);
     require(attention_only.gqa == rows && attention_only.gdn == 0,
             "Unaligned checkpoint must not hide resident attention or become reusable");
-    check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), nullptr, rows,
-                                      checkpoint.checkpoints.data(), 0, &error),
+    check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), rows,
+                                      checkpoint.checkpoints.data(), &error),
           error);
 }
 
@@ -308,39 +299,26 @@ void verify_reclaim(const SglangSequenceCacheV1& api, void* provider,
     const auto newest = keys(api, provider, 1);
     const SglangCacheResidentV1 empty{};
     SglangErrorV1 error{};
-    const auto publish = [&](const Keys& ranked, bool backed) {
+    const auto publish = [&](const Keys& ranked) {
         Read page(api);
         check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &page, Read::receive, &error), error);
         require(page.page.id != nullptr, "Missing resident page");
         const SglangCachePageRangeV1 range{&page.page, 1, 0, rows};
-        check(api.pool_publish_pages(pool, ranked.data(), ranked.size(), nullptr, &range, 0, 0,
-                                     &error),
-              error);
-        if (backed) {
-            for (int i = 0; i < 2; ++i) {
-                check(api.pool_publish_pages(pool, ranked.data(), ranked.size(), nullptr, &range, 0,
-                                             1, &error),
-                      error);
-            }
-        }
+        check(api.pool_publish_pages(pool, ranked.data(), ranked.size(), &range, 0, &error), error);
         return *page.page.id;
     };
-    for (const bool backed : {true, false}) {
-        const int first = publish(oldest, false);
-        const int second = publish(newest, backed);
-        {
-            Read victim(api);
-            check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &victim, Read::receive, &error),
-                  error);
-            require(victim.page.id != nullptr && *victim.page.id == (backed ? second : first),
-                    "Changed backed priority or resident LRU ordering");
-        }
-        SglangCachePoolStatsV1 stats{};
-        api.pool_stats(pool, &stats);
-        require(stats.backed_evictions == 1 && stats.unbacked_evictions == (backed ? 0U : 1U),
-                "Incorrect reclaim accounting after publication or reset");
-        check(api.pool_reset(pool, &error), error);
+    const int first = publish(oldest);
+    publish(newest);
+    {
+        Read victim(api);
+        check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &victim, Read::receive, &error),
+              error);
+        require(victim.page.id != nullptr && *victim.page.id == first,
+                "Changed resident page LRU ordering");
     }
+    SglangCachePoolStatsV1 stats{};
+    api.pool_stats(pool, &stats);
+    require(stats.evictions == 1, "Incorrect resident reclaim accounting");
     for (const auto* key : oldest)
         api.release_keys(key);
     for (const auto* key : newest)
@@ -584,8 +562,8 @@ void verify_duplicate_loan(const SglangSequenceCacheV1& api, const SglangCachePo
         Read snapshot(api);
         check(api.pool_lookup_checkpoint(pool, recent, &snapshot, Read::receive, &error), error);
         require(snapshot.checkpoints[0].data != nullptr, "Newer primary is absent");
-        check(api.pool_publish_checkpoint(pool, oldest.data(), oldest.size(), nullptr, rows,
-                                          snapshot.checkpoints.data(), 0, &error),
+        check(api.pool_publish_checkpoint(pool, oldest.data(), oldest.size(), rows,
+                                          snapshot.checkpoints.data(), &error),
               error);
     }
     require(loans.copies == copies, "Duplicate publication copied an existing loan");
@@ -626,7 +604,7 @@ void verify_loan_fault(const SglangSequenceCacheV1& api, SglangCachePoolV1* pool
             "Unfenced paired copy did not quarantine");
     {
         Read refused(api);
-        require(api.pool_reserve_checkpoint(pool, nullptr, &refused, Read::receive, &error) ==
+        require(api.pool_reserve_checkpoint(pool, &refused, Read::receive, &error) ==
                         SGLANG_CACHE_LOAN_ERROR &&
                     refused.checkpoints[0].data == nullptr,
                 "Poisoned primary storage was reissued");
@@ -676,13 +654,13 @@ void verify_loans(const SglangSequenceCacheV1& api, void* provider,
     const auto recent = keys(api, provider, 2);
     const auto publish = [&](const Keys& keys, unsigned char seed) {
         Read capture(api);
-        check(api.pool_reserve_checkpoint(pool, nullptr, &capture, Read::receive, &error), error);
+        check(api.pool_reserve_checkpoint(pool, &capture, Read::receive, &error), error);
         for (int rank = 0; rank < ranks; ++rank) {
             require(capture.checkpoints[rank].data != nullptr, "Absent primary");
             std::memset(capture.checkpoints[rank].data, seed + (3 * rank), stride);
         }
-        check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), nullptr, rows,
-                                          capture.checkpoints.data(), 0, &error),
+        check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), rows,
+                                          capture.checkpoints.data(), &error),
               error);
     };
     publish(old, 19);
@@ -692,7 +670,7 @@ void verify_loans(const SglangSequenceCacheV1& api, void* provider,
                                          Read::receive, &error),
               error);
         Read empty(api);
-        check(api.pool_reserve_checkpoint(pool, nullptr, &empty, Read::receive, &error), error);
+        check(api.pool_reserve_checkpoint(pool, &empty, Read::receive, &error), error);
         require(pinned.checkpoints[0].data != nullptr && empty.checkpoints[0].data == nullptr &&
                     !loans.allocated,
                 "Pinned primary was migrated or overwritten");
@@ -707,7 +685,7 @@ void verify_loans(const SglangSequenceCacheV1& api, void* provider,
     require(!loans.allocated && loans.releases == 1, "Rank 1 collision did not release pair");
     SglangCachePoolStatsV1 stats{};
     api.pool_stats(pool, &stats);
-    require(stats.unbacked_evictions == 2 && stats.entries == 0,
+    require(stats.evictions == 2 && stats.entries == 0,
             "Ordinary pressure did not use shared LRU order");
     publish(old, 19);
     publish(recent, 31);

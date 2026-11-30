@@ -24,7 +24,6 @@ BatchService Fixture::start(ServiceOptions options) const {
                               {
                                   true,
                                   max_lanes,
-                                  options.prefix_entries,
                                   decoder_default_max_num_batched_tokens,
                                   false,
                                   options.resident_prefix,
@@ -401,7 +400,7 @@ void check_completion_claim(Claim outcome) {
     Fixture observed;
     observed.arbitrate_completion = true;
     observed.fail_after_claim = fail_after_claim;
-    auto service = observed.start({.prefix_entries = 1});
+    auto service = observed.start({.resident_prefix = true});
     BatchRequestId id("terminal-claim");
     auto request = start_request(service, 0, {100}, DecoderOptions(), DecoderCallbacks(), &id);
     {
@@ -493,7 +492,7 @@ void check_prefill_roster(Arrival arrival, bool trace = false) {
     observed.prefill_advance.released = arrival == Arrival::none;
     if (arrival == Arrival::none)
         observed.consumers[0].released = true;
-    auto service = observed.start({.prefix_entries = 1, .trace = trace});
+    auto service = observed.start({.trace = trace, .resident_prefix = true});
     BatchRequestId late_id("late-prefill");
     auto first = start_prefill_request(observed, service, 0);
     std::future<DecoderResult> late;

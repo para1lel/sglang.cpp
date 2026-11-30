@@ -5,8 +5,6 @@ function and `build`, `checkpoint`, `model_tests`, `tests`, `server`, and `evide
 The Python `jsonschema` package supplies the Draft 2020-12 oracle. Version 4.26.0 is required
 in the test environment.
 
-For the cache case, set `LMCACHE_SOCKET` to the absolute socket path of an isolated, ready
-[LMCache daemon on the same B200](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon).
 The [B200 backend](../../../model-qwen-decoder/src/runtime/backend/cuda_backend_policy.cpp#L25)<!-- prefix: "backend.tens" -->
 selects Tensor Core prefill automatically.
 
@@ -24,7 +22,7 @@ python "$tests/schema_integration.py" "$server" "$checkpoint" "$evidence/schema-
 python "$tests/schema_integration.py" "$server" "$checkpoint" "$evidence/schema-depth-mixed" \
     --width 4 --graph --mtp 1
 python "$tests/schema_integration.py" "$server" "$checkpoint" "$evidence/schema-tensor-prefix" \
-    --width 4 --graph --lmcache-socket "$LMCACHE_SOCKET"
+    --width 4 --graph --resident-cache
 ```
 
 The checks validate values with the independent evaluator and verify compact

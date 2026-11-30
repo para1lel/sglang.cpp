@@ -85,7 +85,6 @@ int create_pool(void* context, const SglangCachePoolOptionsV1* options, SglangCa
     auto& parked = provider.parked;
     if (parked && parked.use_count() == 1 && parked->identity.compatible(identity)) {
         auto pool = std::make_unique<SglangCachePoolV1>(provider, parked);
-        parked->residency.resume();
         parked.reset();
         *result = pool.release();
         return 0;
@@ -104,8 +103,7 @@ void release_pool(SglangCachePoolV1* pool) {
     const std::unique_ptr<SglangCachePoolV1> owner(pool);
     const std::scoped_lock lock(owner->provider.mutex);
     auto& storage = owner->storage;
-    if (storage->residency.pause() && !storage->quarantined &&
-        storage->identity.compatible(storage->identity))
+    if (storage->residency.park() && storage->identity.compatible(storage->identity))
         owner->provider.parked = std::move(storage);
 }
 
@@ -122,14 +120,6 @@ const SglangCacheSlabV1* pool_slab(const SglangCachePoolV1* pool, int32_t draft)
         (draft != 0 ? residency.draft() : residency.target()).get());
 }
 
-void pool_notify(const SglangCachePoolV1* pool) {
-    pool->storage->residency.notify_released();
-}
-
-void pool_wait_checkpoint(const SglangCachePoolV1* pool) {
-    pool->storage->residency.wait_for_checkpoint();
-}
-
 void pool_stats(const SglangCachePoolV1* pool, SglangCachePoolStatsV1* result) {
     pool->storage->residency.stats(*result);
 }
@@ -143,7 +133,6 @@ int pool_reset(const SglangCachePoolV1* pool, SglangErrorV1* error) try {
 
 void pool_quarantine(const SglangCachePoolV1* pool) {
     pool->storage->residency.quarantine();
-    pool->storage->quarantined = true;
 }
 
 int slab_view(const SglangCacheSlabV1* slab, int32_t rank, int32_t layer,

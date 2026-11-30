@@ -272,7 +272,7 @@ int main() try {
     {
         const Decoder decoder({}, 0, false);
         auto service =
-            make_service(decoder, {true, width, 0, sglang::decoder_default_max_num_batched_tokens});
+            make_service(decoder, {true, width, sglang::decoder_default_max_num_batched_tokens});
         require(service.ready(), "Batch worker did not start");
         fixture.await([&] { return fixture.blocking_waits > 0; });
         require(service.reset_prefix_cache(), "Idle reset before streaming failed");

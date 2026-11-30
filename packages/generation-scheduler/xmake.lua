@@ -24,7 +24,7 @@ target_end()
 
 target("sglang-generation-scheduler")
     set_kind("shared")
-    set_version("1.0.0")
+    set_version("2.0.0")
     set_values("sglang.plugin.name", "generation-scheduler")
     set_targetdir("$(builddir)/packages/generation-scheduler")
     add_rules("sglang.plugin")
@@ -35,8 +35,8 @@ target("sglang-generation-scheduler")
     add_includedirs("include", "../model-qwen/include", "../model-qwen-decoder/include",
                     "../parallel-runtime/include", "../sequence-cache/include",
                     "../service-control/include", "../ops-sm100/include", "../../core/include")
-    add_files("src/batch_abi.cpp", "src/batch_cache.cpp", "src/batch_executor.cpp",
-              "src/batch_output.cpp", "src/batch_request.cpp", "src/batch_restore_join.cpp",
+    add_files("src/batch_abi.cpp", "src/batch_executor.cpp",
+              "src/batch_output.cpp", "src/batch_request.cpp",
               "src/batch_service.cpp", "src/batch_service_cache.cpp", "src/batch_state.cpp",
               "src/batch_trace.cpp", "src/model_executor.cpp", "src/scheduler_config.cpp",
               "src/scheduler_metrics.cpp", "src/scheduler_output.cpp", "src/scheduler_plugin.cpp",

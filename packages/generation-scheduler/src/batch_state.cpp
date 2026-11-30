@@ -104,10 +104,7 @@ namespace batch_service_detail {
 
 Job::Job() = default;
 
-Job::~Job() {
-    if (restore_join)
-        restore_join->fail();
-}
+Job::~Job() = default;
 
 void Job::set_text_stop(const TextStopFactory& factory) {
     if (!factory)
@@ -120,10 +117,6 @@ void Job::set_text_stop(const TextStopFactory& factory) {
 
 bool Job::aborted() const {
     return (request_id != nullptr) && request_id->aborted();
-}
-
-bool Job::discard_deferred_store() const {
-    return admitted && prefix_pending && !prefix_operation.valid() && (cancelled || aborted());
 }
 
 bool Job::has_output() const {
@@ -139,11 +132,10 @@ bool Job::can_overlap_mtp_output() const {
 }
 
 bool Job::ready(bool buffered, bool capacity_blocked) const {
-    return !prefix_pending &&
-           (cancelled || aborted() ||
-            ((!capacity_blocked || admitted) && !cache_reading &&
-             (admission_retry_at == Clock::time_point{} || Clock::now() >= admission_retry_at) &&
-             (buffered || can_overlap_mtp_output() ? !pending.full() : pending.empty())));
+    return cancelled || aborted() ||
+           ((!capacity_blocked || admitted) &&
+            (admission_retry_at == Clock::time_point{} || Clock::now() >= admission_retry_at) &&
+            (buffered || can_overlap_mtp_output() ? !pending.full() : pending.empty()));
 }
 
 bool Job::can_buffer(bool per_token) const {
@@ -173,18 +165,6 @@ bool BatchService::State::decode_cohort_ready(bool buffered, bool require_all) c
     if (live == decoder_batch_max_lanes)
         return ready >= wide_decode_min_ready;
     return buffered && live >= mailbox_min_lanes && ready >= (require_all ? live : 1);
-}
-
-bool BatchService::State::prefix_ready(const Job& job) const {
-    if (!job.prefix_pending)
-        return false;
-    if (job.prefix_restore_retry_at != Clock::time_point{}) {
-        return job.cancelled || job.aborted() || Clock::now() >= job.prefix_restore_retry_at;
-    }
-    if (!job.prefix_operation.valid()) {
-        return job.discard_deferred_store() || (lmcache && lmcache->store_capacity());
-    }
-    return job.prefix_operation.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 }
 
 bool BatchService::State::poll_batch_connection(std::unique_lock<std::mutex>& lock, int owner,

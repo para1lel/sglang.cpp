@@ -43,7 +43,7 @@ native_provider_environment "$build"
 
 The native probe matches serial and batched IDs with depth zero. Counters cover full, partial, and zero acceptance, replay, terminal drafts, and mixed-depth lanes.
 
-The HTTP suite saves JSON and SSE. Set `LMCACHE_SOCKET` to the absolute socket path of an isolated, ready [daemon on that GPU](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) for the cache case.
+The HTTP suite saves JSON and SSE. The prefix case exercises GPU-resident reuse.
 
 ```bash
 server="$build/bin/sglang-server"
@@ -58,7 +58,7 @@ for width in 1 4; do
     done
 done
 python "$tests/integration.py" "$server" "$checkpoint" "$evidence/prefix" \
-    --width 4 --graph --lmcache-socket "$LMCACHE_SOCKET"
+    --width 4 --graph --resident-cache
 ```
 
 HTTP requires `jsonschema` 4.26.0. `http_contract.py --width 4 --graph --mtp 1` checks JSON, SSE, and verifier activity on one service. Each cache-off positive-depth `schema_integration.py` run matches token IDs and finish reasons with a depth-zero server. The schema runs check draft and verifier activity on both routes for finite-choice EBNF, regex, and JSON Schema. At width four, they also check joint verification and retirement after mixed requests.

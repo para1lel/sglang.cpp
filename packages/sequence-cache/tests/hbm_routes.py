@@ -1,4 +1,4 @@
-"""Verify default TP2 prefix reuse and capacity eviction without LMCache."""
+"""Verify device-resident prefix reuse, eviction, and reset through the HTTP server."""
 
 from __future__ import annotations
 
@@ -17,36 +17,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "prefix"))
 from live_controls import RUNNING, WAITING, Controls, parse_metrics
 
 http = import_module("media.http_routes")
-PREFIX = import_module("serving_cache").PREFIX
+PREFIX = [760, 6511, 314, 9338, 369, 220, 17, 478, 220, 17, 283, 13, 198]
 
 PAGE_ROWS = 128
 PAGES = 16
 SLOTS = 4
 SUBJECT_ROWS = 256
 OUTPUT_ROWS = 8
-UNBACKED_EVICTIONS = "prefix_unbacked_evictions_total"
-REMOTE_ZERO = (
-    "lmcache_enabled",
-    "lmcache_available",
-    "lmcache_lookup_misses_total",
-    "lmcache_io_errors_total",
-    "lmcache_stores_total",
-    "lmcache_pending_stores",
-    "lmcache_lookup_nanoseconds_total",
-    "lmcache_write_nanoseconds_total",
-    "lmcache_restore_nanoseconds_total",
-    "prefix_backups_started_total",
-    "prefix_backups_completed_total",
-    "prefix_backups_failed_total",
-    "prefix_backed_evictions_total",
-    *(
-        f"lmcache_{family}_{direction}_bytes_total"
-        for family in ("gqa", "gdn", "draft")
-        for direction in ("read", "written")
-    ),
-)
+DEFAULT_GPU_MEMORY_UTILIZATION = 0.92
+EVICTIONS = "prefix_cache_evictions_total"
 HBM_METRICS = (
-    UNBACKED_EVICTIONS,
+    EVICTIONS,
     "prefix_gqa_page_capacity",
     "prefix_gdn_slot_capacity",
     "prefix_gqa_resident_tokens_total",
@@ -55,12 +36,11 @@ HBM_METRICS = (
 )
 PREFILL_ROWS = re.compile(r"^batch prefill_rows=([\d,]+) ", re.MULTILINE)
 VERIFIED_ROWS = re.compile(r"^batch mtp .* verified=(\d+) ", re.MULTILINE)
-RANK_REMOTE = re.compile(r"^sglang_cpp:lmcache_rank\d+_\w+\{[^}]*\} (\d+)$", re.MULTILINE)
 
 
 def settle(args: argparse.Namespace, port: int, label: str) -> dict[str, int]:
     deadline = monotonic() + 10
-    names = tuple("sglang_cpp:" + name for name in (*REMOTE_ZERO, *HBM_METRICS))
+    names = tuple("sglang_cpp:" + name for name in HBM_METRICS)
     while monotonic() < deadline:
         status, _, raw = http.exchange(port, "/metrics")
         assert status == HTTPStatus.OK, (status, raw)
@@ -72,10 +52,7 @@ def settle(args: argparse.Namespace, port: int, label: str) -> dict[str, int]:
     else:
         raise AssertionError(f"Requests did not retire after {label}")
     (args.evidence / f"{label}.prom").write_bytes(raw)
-    result = {name.removeprefix("sglang_cpp:"): values[name] for name in names}
-    assert not any(result[name] for name in REMOTE_ZERO), (label, result)
-    assert all(int(value) == 0 for value in RANK_REMOTE.findall(text)), (label, text)
-    return result
+    return {name.removeprefix("sglang_cpp:"): values[name] for name in names}
 
 
 def rows(count: int) -> list[int]:
@@ -131,7 +108,7 @@ def subject(args: argparse.Namespace, port: int, log: Path, *, mtp: bool) -> dic
     pressure["cache_salt"] = f"{label}-pressure"
     generate(args, port, f"{label}-pressure", pressure, 0)
     after_pressure = settle(args, port, f"{label}-pressure")
-    assert after_pressure[UNBACKED_EVICTIONS] > after_warm[UNBACKED_EVICTIONS], after_pressure
+    assert after_pressure[EVICTIONS] > after_warm[EVICTIONS], after_pressure
     begin = log.stat().st_size
     recomputed = generate(args, port, f"{label}-recomputed", body, 0)
     after_recompute = settle(args, port, f"{label}-recomputed")
@@ -143,7 +120,7 @@ def subject(args: argparse.Namespace, port: int, log: Path, *, mtp: bool) -> dic
         "verified_rows": verified_rows,
         "cached_tokens": [0, SUBJECT_ROWS, 0],
         "recomputed_prefill_rows": prefill_rows,
-        "pressure_evictions": after_pressure[UNBACKED_EVICTIONS] - after_warm[UNBACKED_EVICTIONS],
+        "pressure_evictions": after_pressure[EVICTIONS] - after_warm[EVICTIONS],
         "output_ids": cold[0],
         "metrics": [before, after_cold, after_warm, after_pressure, after_recompute],
     }
@@ -168,9 +145,9 @@ def replay_boundaries(args: argparse.Namespace, port: int, log: Path) -> list[di
             assert warm == cold, (label, cold, warm)
             prefill, _ = trace_rows(log, begin)
             assert prefill == end - checkpoint, (label, prefill)
-            for family, restored in (("gqa", end), ("gdn", checkpoint)):
+            for family, cached in (("gqa", end), ("gdn", checkpoint)):
                 name = f"prefix_{family}_resident_tokens_total"
-                assert after[name] - before[name] == restored, (label, name, before, after)
+                assert after[name] - before[name] == cached, (label, name, before, after)
             draft = "prefix_cache_draft_cached_rows_total"
             assert after[draft] - before[draft] == (end - 1 if mode == "mtp" else 0), label
             results.append(
@@ -180,10 +157,9 @@ def replay_boundaries(args: argparse.Namespace, port: int, log: Path) -> list[di
 
 
 def media(args: argparse.Namespace, port: int) -> dict[str, object]:
-    info = http.cache_info(args, port, "hbm-media", enabled=False)
+    info = http.cache_info(args, port, "hbm-media", enabled=True)
     assert info["tp_size"] == 1, info
     assert info["enable_multimodal"] is True, info
-    assert info["resident_prefix_cache"] is True, info
     fixtures = http.checkpoint_media_fixtures()
     stem = {"type": "text", "text": "Describe the visible content. " * 64}
     commands = {
@@ -211,8 +187,7 @@ def disabled(args: argparse.Namespace) -> None:
         port,
         _,
     ):
-        info = http.cache_info(args, port, "hbm-disabled", enabled=False)
-        assert info["resident_prefix_cache"] is False, info
+        http.cache_info(args, port, "hbm-disabled", enabled=False)
         body = http.native_text(rows(SUBJECT_ROWS), OUTPUT_ROWS)
         first = generate(args, port, "disabled-cold", body, 0)
         assert generate(args, port, "disabled-repeat", body, 0) == first
@@ -221,13 +196,7 @@ def disabled(args: argparse.Namespace) -> None:
         Controls(port, args.evidence).reset("disabled-reset", HTTPStatus.NOT_FOUND)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("server", type=Path)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("evidence", type=Path)
-    args = parser.parse_args()
-    args.evidence.mkdir(parents=True)
+def tp2(args: argparse.Namespace) -> dict[str, object]:
     with http.serve(
         args,
         "hbm-default-tp2",
@@ -240,22 +209,38 @@ def main() -> None:
         "--prefix-gdn-slots",
         str(SLOTS),
     ) as (port, log):
-        info = http.cache_info(args, port, "hbm-default", enabled=False)
-        assert info["resident_prefix_cache"] is True, info
+        info = http.cache_info(args, port, "hbm-default", enabled=True)
+        assert info["gpu_memory_utilization"] == DEFAULT_GPU_MEMORY_UTILIZATION, info
         assert (info["tp_size"], info["mtp_steps"]) == (2, 4), info
         ready = settle(args, port, "ready")
         assert (ready["prefix_gqa_page_capacity"], ready["prefix_gdn_slot_capacity"]) == (
             PAGES,
             SLOTS,
         ), ready
-        result = {
+        return {
             "mtp": subject(args, port, log, mtp=True),
             "target_only": subject(args, port, log, mtp=False),
             "replay_boundaries": replay_boundaries(args, port, log),
         }
-    with http.serve(args, "hbm-default-media", "--max-active", "2") as (port, _):
-        result["media"] = media(args, port)
-    disabled(args)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server", type=Path)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("evidence", type=Path)
+    parser.add_argument("--case", choices=("tp2", "media", "disabled"), action="append")
+    args = parser.parse_args()
+    args.evidence.mkdir(parents=True)
+    cases = args.case or ("tp2", "media", "disabled")
+    result = {}
+    if "tp2" in cases:
+        result.update(tp2(args))
+    if "media" in cases:
+        with http.serve(args, "hbm-default-media", "--max-active", "2") as (port, _):
+            result["media"] = media(args, port)
+    if "disabled" in cases:
+        disabled(args)
     (args.evidence / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
 
 

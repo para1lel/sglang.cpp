@@ -589,7 +589,7 @@ def checkpoint_prompt() -> list[int]:
 
 def check_queue_and_reset(args: argparse.Namespace) -> None:
     output = args.evidence / "prefix-queue"
-    flags = ("--batch-cuda-graphs", "--lmcache-socket", str(args.lmcache_socket))
+    flags = ("--batch-cuda-graphs",)
     with server(args, output, 2, 0, flags=flags, token_budget=CACHE_BOUNDARY) as (port, _):
         controls = Controls(port, output)
         body = LONG | {"prompt": checkpoint_prompt(), "cache_salt": uuid4().hex}
@@ -640,7 +640,7 @@ def check_queue_and_reset(args: argparse.Namespace) -> None:
 
 def check_eager_cache(args: argparse.Namespace) -> None:
     output = args.evidence / "eager-prefix"
-    flags = ("--eager", "--lmcache-socket", str(args.lmcache_socket))
+    flags = ("--eager",)
     prompt = checkpoint_prompt()
     body = LONG | {"prompt": [*prompt, 31], "cache_salt": uuid4().hex}
     prime = body | {"prompt": prompt, "max_tokens": 1}
@@ -686,10 +686,8 @@ def main() -> None:
     parser.add_argument("--minimum-only", action="store_true")
     parser.add_argument("--minimum-tp", type=int, choices=(1, 2), default=1)
     parser.add_argument("--minimum-baseline", action="store_true")
-    parser.add_argument("--lmcache-socket", type=Path)
+    parser.add_argument("--resident-cache", action="store_true")
     args = parser.parse_args()
-    if args.eager_cache_only and not args.lmcache_socket:
-        parser.error("--lmcache-socket is required for --eager-cache-only")
     args.evidence.mkdir(parents=True)
     if args.minimum_only:
         check_minimum(args)
@@ -708,7 +706,7 @@ def main() -> None:
     eager = check_configuration(args, 4, "eager", depths, eager_flag)
     for depth in depths:
         require(graph[depth] == eager[depth], f"Default graph/eager K{depth} differs")
-    if args.lmcache_socket:
+    if args.resident_cache:
         check_queue_and_reset(args)
         check_eager_cache(args)
 

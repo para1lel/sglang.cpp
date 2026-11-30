@@ -3,10 +3,10 @@ local toolkit = path.join(prefix, "targets/x86_64-linux")
 local core_headers = path.join(os.projectdir(), "core/include")
 local wrap_launch = "-Wl,--wrap=cudaLaunchKernel"
 local checks = {
-    {name = "gdn-routes", option = "gdn-check", operators = true, prefix_fixture = true,
+    {name = "gdn-routes", option = "gdn-check", operators = true,
         sources = {"tests/decoder/gdn_routes.cpp"}, wraps = {wrap_launch}},
     {name = "long-decode-routes", option = "long-decode-check", operators = true,
-        prefix_fixture = true, sources = {"tests/decoder/long_decode_routes.cpp"},
+        sources = {"tests/decoder/long_decode_routes.cpp"},
         wraps = {wrap_launch,
                  "-Wl,--wrap=_ZN6sglang7decoder15RequestProgress6selectERNS0_7RequestERNS0_" ..
                  "9WorkspaceERKNS_14DecoderOptionsERKNS0_19ConstraintWorkspaceEPK" ..
@@ -50,9 +50,6 @@ for _, check in ipairs(checks) do
             end
             if check.cuda_fixture then
                 add_deps("sglang_ops_sm100_test_fixture")
-            end
-            if check.prefix_fixture then
-                add_files("../sequence-cache/tests/prefix/prefix_fixture.cpp")
             end
             if check.wraps then
                 add_ldflags(check.wraps, {force = true})

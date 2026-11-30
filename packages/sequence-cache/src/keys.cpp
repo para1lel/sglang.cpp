@@ -1,4 +1,4 @@
-#include "sglang/sequence_cache/detail/wire_types.h"
+#include "sglang/sequence_cache/detail/prefix_keys.h"
 
 #include <openssl/evp.h>
 
@@ -135,19 +135,6 @@ std::string PrefixCacheKeys::key(int end) const {
     return value;
 }
 
-void PrefixCacheKeys::append_hex_keys(std::string& output) const {
-    constexpr std::size_t width = 2 * Digest{}.size();
-    output.resize(output.size() + (static_cast<std::size_t>(cacheable_tokens()) * width));
-    char* out = output.data() + output.size();
-    for (const auto* keys = this; keys != nullptr; keys = keys->prefix_.get()) {
-        const std::size_t first = keys->prefix_ ? 0 : 1;
-        for (std::size_t i = keys->keys_.size(); i > first;) {
-            out -= width;
-            hex_digest(out, keys->keys_[--i]);
-        }
-    }
-}
-
 void PrefixCacheKeys::append(int token) {
     if (tokens_ >= max_tokens_ || next_position_ == INT_MAX)
         throw std::length_error("Prefix keys exceed token capacity");
@@ -181,18 +168,6 @@ int PrefixCacheKeys::tokens() const {
 
 int PrefixCacheKeys::cacheable_tokens() const {
     return prefix_size_ + static_cast<int>(keys_.size()) - 1;
-}
-
-int PrefixCacheKeys::max_tokens() const {
-    return max_tokens_;
-}
-
-int PrefixCacheKeys::target_layers() const {
-    return target_layers_;
-}
-
-int PrefixCacheKeys::kv_heads() const {
-    return kv_heads_;
 }
 
 }

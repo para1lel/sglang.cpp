@@ -68,7 +68,7 @@ class BatchLimits(NamedTuple):
 class ServerOptions(TypedDict, total=False):
     binary: Path
     environment: dict[str, str]
-    lmcache_socket: Path
+    resident_cache: bool
 
 
 class LinkRecord(TypedDict):
@@ -93,12 +93,7 @@ def server(
     output = args.evidence / label
     output.mkdir()
     port = native.choose_port()
-    lmcache_socket = options.get("lmcache_socket")
-    cache_flags = (
-        ["--lmcache-socket", str(lmcache_socket)]
-        if lmcache_socket
-        else ["--prefix-cache-entries", "0"]
-    )
+    cache_flags = [] if options.get("resident_cache") else ["--prefix-cache-entries", "0"]
     command = [
         str(options.get("binary") or args.binary),
         "--checkpoint",
@@ -411,21 +406,10 @@ def check_eager_cache(args: argparse.Namespace) -> None:
         "cache_salt": uuid4().hex,
     }
     prime = body | {"prompt": case["prompt"][:-1], "max_tokens": 1}
-    with server(args, "eager-cache", flags, lmcache_socket=args.lmcache_socket) as (
-        port,
-        log,
-        out,
-        health,
-    ):
+    with server(args, "eager-cache", flags, resident_cache=True) as (port, log, out, health):
         check_caps(health, BOUNDED_ACTIVE, DEFAULT_TOKENS)
         evidence = argparse.Namespace(evidence=out)
-        info_status, _, raw = media.exchange(port, "/server_info")
-        info = json.loads(raw)
-        native.write_json(out / "server-info.json", info)
-        assert info_status == HTTPStatus.OK, info
-        assert info["lmcache_enabled"], info
-        assert info["lmcache_available"], info
-        assert info["prefix_cache_entries"] == 0, info
+        info = media.cache_info(evidence, port, "eager-cache", enabled=True)
         assert info["eager"], info
         assert not info["batch_cuda_graphs"], info
         assert info["mtp_steps"] == EAGER_MTP_STEPS, info
@@ -830,7 +814,6 @@ def main() -> None:
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--source", type=Path, help="Matching XMake project for the KV fault cases")
     parser.add_argument("--small-tokens", type=int, default=SMALL_TOKENS)
-    parser.add_argument("--lmcache-socket", type=Path)
     checks = {
         "cli": check_cli,
         "default": check_default,
@@ -850,15 +833,7 @@ def main() -> None:
     args.binary = args.binary.resolve()
     args.checkpoint = args.checkpoint.resolve()
     args.evidence = args.evidence.resolve()
-    if args.lmcache_socket:
-        args.lmcache_socket = args.lmcache_socket.resolve()
-    selected = args.case or [
-        name
-        for name in checks
-        if name != "pressure" and (name != "eager-cache" or args.lmcache_socket)
-    ]
-    if "eager-cache" in selected and not args.lmcache_socket:
-        parser.error("--lmcache-socket is required for the eager-cache case")
+    selected = args.case or [name for name in checks if name not in ("pressure", "eager-cache")]
     has_fault = any(name in faults for name in selected)
     if has_fault and not args.source:
         parser.error("--source is required for the KV fault cases")

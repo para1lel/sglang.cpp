@@ -47,11 +47,10 @@ bool valid_cuda_execution(const SglangCapabilityV1& binding) noexcept {
            api->arena->quarantine != nullptr && api->arena->reclaim != nullptr &&
            api->arena->capacity != nullptr && api->arena->budget != nullptr &&
            api->arena->available != nullptr && api->arena->cache_capacity != nullptr &&
-           api->arena->cache_available != nullptr && api->arena->export_address != nullptr &&
-           api->arena->cache_memory != nullptr && api->rows != nullptr &&
-           api->rows->struct_size >= sizeof(SglangCudaRowsV1) && api->rows->gather != nullptr &&
-           api->rows->gather_device != nullptr && api->rows->scatter != nullptr &&
-           api->rows->copy_paired_device != nullptr;
+           api->arena->cache_available != nullptr && api->arena->cache_memory != nullptr &&
+           api->rows != nullptr && api->rows->struct_size >= sizeof(SglangCudaRowsV1) &&
+           api->rows->gather != nullptr && api->rows->gather_device != nullptr &&
+           api->rows->scatter != nullptr && api->rows->copy_paired_device != nullptr;
 }
 
 const SglangCudaExecutionV1& cuda_execution_api(const SglangCapabilityV1& binding) {

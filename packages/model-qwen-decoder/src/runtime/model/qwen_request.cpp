@@ -89,9 +89,6 @@ void validate_batch_options(const DecoderBatchOptions& options) {
     if (options.max_lanes < 1 || options.max_lanes > decoder_batch_max_lanes) {
         throw std::invalid_argument("Invalid decoder batch capacity");
     }
-    if (options.prefix_cache_entries != 0) {
-        throw std::invalid_argument("Local prefix cache capacity is unsupported with LMCache");
-    }
     if (options.prefix_gqa_pages < 0 || options.prefix_gdn_slots < 0) {
         throw std::invalid_argument("Invalid resident prefix pool capacity");
     }

@@ -4,7 +4,7 @@
 #include "sglang/core/plugin_api.h"
 
 #define SGLANG_GENERATION_SCHEDULER_CAPABILITY "sglang.generation-scheduler"
-#define SGLANG_GENERATION_SCHEDULER_VERSION "1.0.0"
+#define SGLANG_GENERATION_SCHEDULER_VERSION "2.0.0"
 
 #ifndef __cplusplus
 typedef struct SglangSchedulerConfigV1 SglangSchedulerConfigV1;
@@ -14,7 +14,6 @@ typedef struct SglangSchedulerLogprobsV1 SglangSchedulerLogprobsV1;
 typedef struct SglangSchedulerOutputV1 SglangSchedulerOutputV1;
 typedef struct SglangSchedulerEventV1 SglangSchedulerEventV1;
 typedef struct SglangSchedulerRuntimeV1 SglangSchedulerRuntimeV1;
-typedef struct SglangSchedulerLmCacheV1 SglangSchedulerLmCacheV1;
 typedef struct SglangSchedulerMetricsV1 SglangSchedulerMetricsV1;
 typedef struct SglangSchedulerProfileStepV1 SglangSchedulerProfileStepV1;
 typedef struct SglangGenerationSchedulerV1 SglangGenerationSchedulerV1;
@@ -39,7 +38,7 @@ struct SglangSchedulerConfigV1 {
     int32_t eager;
     int32_t prefix_gqa_pages;
     int32_t prefix_gdn_slots;
-    int32_t lmcache_enabled;
+    int32_t prefix_cache_enabled;
     int32_t dp_size;
     int32_t tp_size;
     int32_t pp_size;
@@ -138,47 +137,15 @@ struct SglangSchedulerRuntimeV1 {
     uint64_t generation_tokens;
 };
 
-struct SglangSchedulerLmCacheV1 {
-    int32_t enabled;
-    int32_t available;
-    int32_t world_size;
-    size_t rank_count;
-    uint64_t lookup_misses;
-    uint64_t io_errors;
-    uint64_t stores;
-    uint64_t prefill_checkpoint_stores;
-    uint64_t prefill_checkpoint_failures;
-    uint64_t declined_stores;
-    uint64_t pending_stores;
-    uint64_t gqa_written_tokens;
-    uint64_t gqa_read_bytes;
-    uint64_t gdn_read_bytes;
-    uint64_t draft_read_bytes;
-    uint64_t gqa_written_bytes;
-    uint64_t gdn_written_bytes;
-    uint64_t draft_written_bytes;
-    uint64_t lookup_ns;
-    uint64_t write_ns;
-    uint64_t restore_ns;
-    const uint64_t* rank_stores;
-    const uint64_t* rank_restores;
-    const uint64_t (*rank_read_bytes)[3];
-    const uint64_t (*rank_written_bytes)[3];
-};
-
 struct SglangSchedulerMetricsV1 {
     const SglangModelCacheStatsV1* cache;
     const SglangModelArV1* tp_ar;
-    const SglangSchedulerLmCacheV1* lmcache;
-    int32_t cache_capacity;
     uint64_t prompt_tokens;
     uint64_t generation_tokens;
     uint64_t prefill_requests;
     uint64_t resident_admission_retries;
     uint64_t mailbox_grace_timeouts;
     int32_t admission_waiting_for_capacity;
-    int32_t admission_waiting_for_lookup;
-    int32_t admission_waiting_for_restore;
 };
 
 struct SglangSchedulerProfileStepV1 {
@@ -216,7 +183,6 @@ struct SglangGenerationSchedulerV1 {
                                int (*cancelled)(void*), void*, int*, SglangErrorV1*);
     int (*metrics)(void*, SglangSchedulerMetricsSinkV1, void*, SglangErrorV1*);
     int (*reset_prefix_cache)(void*, int*, SglangErrorV1*);
-    void (*stop_cache_restores)(void*);
     int (*start_profile)(void*, SglangStringV1, size_t, int*, SglangErrorV1*);
     int (*stop_profile)(void*, SglangSchedulerProfileSinkV1, void*, int*, SglangErrorV1*);
     int (*quiesce)(void*, SglangErrorV1*);

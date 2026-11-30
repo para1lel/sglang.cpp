@@ -1,15 +1,8 @@
 #include "sglang/runtime/model/decoder_batch_lane.h"
 #include "sglang/decoder_mtp.h"
 #include <algorithm>
-#include <thread>
-#include <utility>
 
 namespace sglang::decoder {
-
-bool Lane::checkpoints() const {
-    return resident_prefix ||
-           (options.publish_prefix_checkpoints && options.store_prefix != nullptr);
-}
 
 int Lane::remaining_prompt() const {
     return progress.remaining_prompt(prompt_size);
@@ -24,7 +17,7 @@ int Lane::capacity() const {
 }
 
 int Lane::prefill_rows() const {
-    if (!checkpoints())
+    if (!resident_prefix)
         return remaining_prompt();
     constexpr int grant_rows = 8192;
     return std::min(remaining_prompt(), grant_rows - (progress.position % grant_rows));
@@ -113,57 +106,8 @@ void Lane::finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t 
         result.extra_token = result.extra_tokens.front();
     }
     progress.advance(round.consumed);
-    if (checkpoints()) {
+    if (resident_prefix) {
         prompt.insert(prompt.end(), round.tokens.begin(), round.tokens.begin() + round.consumed);
     }
 }
-
-PendingBatchPrefix::PendingBatchPrefix(PrefixDeviceTransfer&& view) : command(std::move(view)) {
-}
-
-PendingBatchPrefix::~PendingBatchPrefix() {
-    if (completion.valid()) {
-        completion.wait();
-    }
-    while (poll_ && !ready()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-}
-
-void PendingBatchPrefix::begin(const DecoderOptions& options) {
-    if (options.pollable_restore_prefix) {
-        poll_ = options.pollable_restore_prefix(command);
-    } else {
-        completion = options.restore_prefix(command);
-    }
-}
-
-bool PendingBatchPrefix::active() const {
-    return completion.valid() || static_cast<bool>(poll_) || restored_.has_value() || failure_;
-}
-
-bool PendingBatchPrefix::ready() {
-    if (!poll_) {
-        return !completion.valid() ||
-               completion.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    }
-    try {
-        restored_ = poll_();
-        if (!restored_) {
-            return false;
-        }
-    } catch (...) {
-        failure_ = std::current_exception();
-    }
-    poll_ = {};
-    return true;
-}
-
-bool PendingBatchPrefix::restored() const {
-    if (failure_) {
-        std::rethrow_exception(failure_);
-    }
-    return completion.valid() ? completion.get() : restored_.value_or(false);
-}
-
 }

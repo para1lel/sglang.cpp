@@ -1,4 +1,4 @@
-"""Metrics and reset controls shared by the sampled HTTP regression."""
+"""Metrics and reset controls for resident prefix regressions."""
 
 from __future__ import annotations
 
@@ -21,21 +21,7 @@ RUNNING = "vllm:num_requests_running"
 WAITING = "vllm:num_requests_waiting"
 GENERATED = "vllm:generation_tokens_total"
 GDN_ENTRIES = "sglang_cpp:prefix_cache_entries"
-STORES = "sglang_cpp:lmcache_stores_total"
-PENDING_STORES = "sglang_cpp:lmcache_pending_stores"
-PREFIX_HITS = "vllm:prefix_cache_hits_total"
 METRIC = re.compile(r"([\w:]+)(?:\{.*\})?\s+(\S+)")
-PREFILL_CHECKPOINTS = tuple(
-    "sglang_cpp:lmcache_" + name + "_total"
-    for name in (
-        "prefill_checkpoints_planned",
-        "prefill_checkpoints_resident",
-        "prefill_checkpoints_published",
-        "prefill_checkpoints_declined",
-        "prefill_checkpoint_stores",
-        "prefill_checkpoint_failures",
-    )
-)
 
 
 def parse_metrics(text: str, names: Collection[str]) -> dict[str, int]:
@@ -103,8 +89,6 @@ class Controls:
         running: int,
         waiting: int,
         generated: int = 0,
-        *,
-        drain_backups: bool = False,
     ) -> dict[str, float]:
         deadline = time.monotonic() + 15
         while True:
@@ -112,7 +96,6 @@ class Controls:
             if (
                 (metrics[RUNNING], metrics[WAITING]) == (running, waiting)
                 and metrics[GENERATED] >= generated
-                and (not drain_backups or metrics[PENDING_STORES] == 0)
             ):
                 return metrics
             if time.monotonic() >= deadline:
@@ -120,7 +103,7 @@ class Controls:
             time.sleep(0.02)
 
     def idle(self, name: str) -> dict[str, float]:
-        return self.wait_for(name, 0, 0, drain_backups=True)
+        return self.wait_for(name, 0, 0)
 
     def reset(self, name: str, status: int = HTTPStatus.OK) -> None:
         result = self.control(name, "/reset_prefix_cache", b"{}", status)

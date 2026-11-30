@@ -468,14 +468,12 @@ def main() -> None:
     parser.add_argument("out", type=Path)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--mtp", action="store_true")
-    parser.add_argument("--lmcache-socket", type=Path)
+    parser.add_argument("--resident-cache", action="store_true")
     args = parser.parse_args()
+    if args.resident_cache and not args.live:
+        parser.error("--resident-cache requires --live")
     args.out.mkdir(parents=True, exist_ok=True)
-    cache_flags = (
-        ("--lmcache-socket", str(args.lmcache_socket))
-        if args.lmcache_socket
-        else ("--prefix-cache-entries", "0")
-    )
+    cache_flags = () if args.resident_cache else ("--prefix-cache-entries", "0")
     with server(
         args.binary,
         CHECKPOINT,
@@ -483,17 +481,13 @@ def main() -> None:
         1,
         launch=LaunchOptions(flags=PARSERS + cache_flags, mtp=args.mtp, graph=args.live),
     ) as port:
-        result = (
-            {"cache": cache(port, args.out)}
-            if args.lmcache_socket
-            else exercise(
-                port,
-                "live" if args.live else "cpu",
-            )
-        )
-    if not args.live and not args.lmcache_socket:
+        if args.resident_cache:
+            result = {"cache": cache(port, args.out)}
+        else:
+            result = exercise(port, "live" if args.live else "cpu")
+    if not args.live:
         result["runtime-errors"] = runtime_errors(args.binary, args.out)
-    if not args.lmcache_socket:
+    if not args.resident_cache:
         result["ollama-collision"] = ollama_collision(
             args.binary, args.out / "ollama-collision", graph=args.live, mtp=args.mtp
         )

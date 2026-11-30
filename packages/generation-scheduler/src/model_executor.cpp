@@ -1,7 +1,6 @@
 #include "sglang/generation_scheduler/detail/model_executor.h"
 
 #include "sglang/generation_scheduler/detail/batch_abi.h"
-#include "sglang/runtime/cache/lmcache_group.h"
 #include "sglang/runtime/cache/prefix_payload.h"
 #include "sglang/sequence_cache_api.h"
 
@@ -9,69 +8,24 @@
 #include <bitset>
 #include <future>
 #include <span>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
 namespace sglang::server {
 namespace {
 
-struct RestoreReceipt {
-    std::shared_future<bool> ready;
-    std::shared_ptr<const bool> attention_only;
-};
-
-int poll_restore_receipt(const void* context, SglangModelPrefixResultV1* result,
-                         SglangErrorV1* error) noexcept {
-    try {
-        const auto& receipt = *static_cast<const RestoreReceipt*>(context);
-        result->ready = static_cast<int32_t>(receipt.ready.wait_for(std::chrono::seconds(0)) ==
-                                             std::future_status::ready);
-        if (result->ready != 0) {
-            result->restored = static_cast<int32_t>(receipt.ready.get());
-            result->attention_only =
-                static_cast<int32_t>(receipt.attention_only && *receipt.attention_only);
-        }
-        return SGLANG_MODEL_OK;
-    } catch (const std::exception& failure) {
-        set_batch_error(error, failure.what());
-        return SGLANG_MODEL_ERROR;
-    }
-}
-
 struct ModelRequestCallbacks {
     const DecoderOptions* options = nullptr;
     const void* model_instance = nullptr;
 };
 
-void release_restore(void* context) noexcept {
-    delete static_cast<RestoreReceipt*>(context);
-}
-
-int restore_model_prefix(const void* context, const SglangCacheTransferV1* transfer,
-                         SglangModelPrefixCompletionV1* completion, SglangErrorV1* error) noexcept {
-    try {
-        const auto& options = *static_cast<const ModelRequestCallbacks*>(context)->options;
-        const auto view = decoder::import_sequence_cache_transfer(*transfer);
-        auto receipt = std::make_unique<RestoreReceipt>();
-        receipt->attention_only = view.attention_only_restore;
-        receipt->ready = options.restore_prefix(view);
-        *completion = {receipt.release(), poll_restore_receipt, release_restore};
-        return SGLANG_MODEL_OK;
-    } catch (const std::exception& failure) {
-        set_batch_error(error, failure.what());
-        return SGLANG_MODEL_ERROR;
-    }
-}
-
 struct ModelRequestView {
     ModelRequestView(const std::vector<int>& prompt, const SglangModelConstraintV1* constraint,
                      const SglangModelMediaV1* media, const ModelRequestCallbacks& callbacks);
-    void set_cache(const DecoderOptions& options);
 
     ModelOptionView options;
     std::vector<const SglangCacheKeysV1*> cache_keys;
-    std::vector<SglangCacheEndpointV1> endpoints;
-    SglangCacheReadV1 cache_read{};
     SglangModelRequestV1 value{};
 };
 
@@ -105,33 +59,12 @@ ModelRequestView::ModelRequestView(const std::vector<int>& prompt,
     value.callback_context = &callbacks;
     value.text_stop = options_in.text_stop ? text_stop : nullptr;
     value.claim_completion = options_in.claim_completion ? claim_completion : nullptr;
-    value.restore_prefix = options_in.restore_prefix ? restore_model_prefix : nullptr;
     value.model_instance = callbacks.model_instance;
-    set_cache(options_in);
-}
-
-void ModelRequestView::set_cache(const DecoderOptions& options_in) {
     cache_keys.reserve(options_in.prefix_cache_keys.size());
     for (const auto& key : options_in.prefix_cache_keys)
         cache_keys.push_back(key->handle());
     value.cache_keys = cache_keys.data();
     value.cache_key_count = cache_keys.size();
-    if (options_in.prefix_cache_backing)
-        value.cache_group = options_in.prefix_cache_backing->handle();
-    if (!options_in.prefix_cache_read)
-        return;
-    const auto& read = *options_in.prefix_cache_read;
-    endpoints.reserve(read.matched_gdn_endpoints.size());
-    for (const int endpoint : read.matched_gdn_endpoints) {
-        const auto& ready = read.draft_ready_gdn_endpoints;
-        endpoints.push_back(
-            {endpoint, static_cast<int32_t>(std::ranges::find(ready, endpoint) != ready.end())});
-    }
-    cache_read = {
-        read.matched_gqa,  read.matched_gdn,   read.usable_gqa,  read.usable_gdn,
-        read.usable_draft, read.matched_draft, endpoints.data(), endpoints.size(),
-    };
-    value.prefix_read = &cache_read;
 }
 
 void read_step_scores(const SglangModelStepV1& input, DecoderBatchStep& output) {
@@ -177,7 +110,6 @@ int read_step(void* context, int32_t slot, const SglangModelStepV1* input) noexc
         output.sampling_failed = input->sampling_failed != 0;
         output.constraint_failed = input->constraint_failed != 0;
         output.mtp_verified_rows = input->mtp_verified_rows;
-        output.prefix_pending = input->prefix_pending != 0;
         read_step_scores(*input, output);
         return SGLANG_MODEL_OK;
     } catch (...) {
@@ -209,16 +141,13 @@ class ModelSession final : public BatchSession {
                     const SglangModelConstraintV1* constraint,
                     const SglangModelMediaV1* media) override;
     void cancel(int slot) override;
-    DecoderBatchPrefixUpdate poll_prefix(int slot) override;
     Steps advance_chunked(const Selection& selected, std::span<const int> order,
                           DecoderBatchStepStats* stats) override;
     bool available() const override;
     DecoderPrefixCacheStats prefix_cache_stats() const override;
-    bool prefix_backup_pending() const override;
     void reset_prefix_cache() override;
     std::size_t request_device_allocation_bytes() const override;
     void release_retired_allocations() override;
-    bool prefix_restore_waiting(int slot) const override;
 
   private:
     int admit_request(int slot, std::vector<int>&& prompt, const DecoderOptions& options,
@@ -286,16 +215,6 @@ void ModelSession::cancel(int slot) {
     check_model_status(api_.cancel(session_.get(), slot, &error), error);
 }
 
-DecoderBatchPrefixUpdate ModelSession::poll_prefix(int slot) {
-    SglangModelPrefixUpdateV1 update{};
-    SglangErrorV1 error{};
-    check_model_status(api_.poll_prefix(session_.get(), slot, &update, &error), error);
-    return {
-        update.pending != 0,
-        update.restored >= 0 ? std::optional(update.restored) : std::nullopt,
-    };
-}
-
 BatchSession::Steps ModelSession::advance_chunked(const Selection& selected,
                                                   std::span<const int> order,
                                                   DecoderBatchStepStats* stats) {
@@ -329,10 +248,6 @@ DecoderPrefixCacheStats ModelSession::prefix_cache_stats() const {
     return read_model_cache_stats(stats);
 }
 
-bool ModelSession::prefix_backup_pending() const {
-    return api_.prefix_backup_pending(session_.get()) != 0;
-}
-
 void ModelSession::reset_prefix_cache() {
     SglangErrorV1 error{};
     check_model_status(api_.reset_prefix_cache(session_.get(), &error), error);
@@ -348,10 +263,6 @@ std::size_t ModelSession::request_device_allocation_bytes() const {
 void ModelSession::release_retired_allocations() {
     SglangErrorV1 error{};
     check_model_status(api_.release_retired_allocations(session_.get(), &error), error);
-}
-
-bool ModelSession::prefix_restore_waiting(int slot) const {
-    return api_.prefix_restore_waiting(session_.get(), slot) != 0;
 }
 
 int read_ar(void* context, const SglangModelArV1* counters) noexcept {
@@ -433,27 +344,10 @@ int read_identity(void* context, SglangStringV1 identity) noexcept {
     }
 }
 
-std::vector<std::array<std::uint8_t, 16>> model_devices(SglangCapabilityV1 model, int ranks) {
-    const auto& api = *static_cast<const SglangModelBatchV1*>(model.api);
-    std::vector<std::array<std::uint8_t, 16>> result(static_cast<std::size_t>(ranks));
-    if (ranks == 1) {
-        result.clear();
-        return result;
-    }
-    for (int rank = 0; rank < ranks; ++rank) {
-        SglangModelDeviceV1 device{};
-        SglangErrorV1 error{};
-        check_model_status(api.device(model.context, rank, &device, &error), error);
-        std::ranges::copy(device.uuid, result[rank].begin());
-    }
-    return result;
 }
 
-}
-
-std::unique_ptr<BatchService>
-make_model_batch_service(SchedulerProviders providers, SglangSchedulerConfigV1& config,
-                         const std::optional<decoder::LmCacheConfig>& lmcache) {
+std::unique_ptr<BatchService> make_model_batch_service(SchedulerProviders providers,
+                                                       SglangSchedulerConfigV1& config) {
     const auto model = providers.model;
     const auto& api = *static_cast<const SglangModelBatchV1*>(model.api);
     SglangModelBackendV1 backend{};
@@ -463,11 +357,10 @@ make_model_batch_service(SchedulerProviders providers, SglangSchedulerConfigV1& 
     config.tp_size = backend.tp_size;
     config.pp_size = backend.pp_size;
     const BatchTopology topology{backend.dp_size, backend.tp_size, backend.pp_size};
-    const bool caching = config.lmcache_enabled != 0;
+    const bool caching = config.prefix_cache_enabled != 0;
     const BatchExecutor::Options options{
         config.eager == 0,
         config.max_active,
-        0,
         config.max_num_batched_tokens,
         config.eager == 0,
         caching,
@@ -478,17 +371,12 @@ make_model_batch_service(SchedulerProviders providers, SglangSchedulerConfigV1& 
     const bool trace = config.trace_batches != 0;
     if (!caching)
         return std::make_unique<BatchService>(std::move(executor), trace, config.mtp_steps);
-    if ((api.cache_keys == nullptr) || (api.cache_identity == nullptr) || (api.device == nullptr))
+    if ((api.cache_keys == nullptr) || (api.cache_identity == nullptr))
         throw std::invalid_argument("Model batch provider does not export prefix cache support");
     std::string identity;
     check_model_status(api.cache_identity(model.context, read_identity, &identity, &error), error);
-    if (!lmcache) {
-        return std::make_unique<BatchService>(std::move(executor), trace, config.mtp_steps, nullptr,
-                                              std::move(identity), providers.cache);
-    }
-    auto devices = model_devices(model, topology.tp_size);
-    return std::make_unique<BatchService>(std::move(executor), trace, config.mtp_steps, *lmcache,
-                                          std::move(devices), std::move(identity), providers.cache);
+    return std::make_unique<BatchService>(std::move(executor), trace, config.mtp_steps,
+                                          std::move(identity));
 }
 
 ModelCacheKeys make_model_cache_keys(SchedulerProviders providers,

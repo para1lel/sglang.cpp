@@ -16,26 +16,6 @@ int32_t tokens(const SglangCacheKeysV1* keys, int32_t cacheable);
 int key(const SglangCacheKeysV1* keys, int32_t end, char output[64], SglangErrorV1* error);
 int32_t matches_rank(const SglangCacheKeysV1* keys, int32_t world_size, int32_t rank);
 int32_t same_prefix(const SglangCacheKeysV1* first, const SglangCacheKeysV1* second, int32_t end);
-int create_lmcache(void* context, const SglangLmCacheConfigV1* config, SglangLmCacheV1** result,
-                   SglangErrorV1* error);
-void retain_lmcache(const SglangLmCacheV1* cache);
-void release_lmcache(const SglangLmCacheV1* cache);
-int lmcache_ready(const SglangLmCacheV1* cache, const SglangCacheDeviceV1* devices, size_t count,
-                  int32_t* ready, SglangErrorV1* error);
-int lmcache_lookup(const SglangLmCacheV1* cache, const SglangLmCacheKeyV1* keys, size_t count,
-                   uint8_t* found, SglangErrorV1* error);
-int lmcache_lookup_prefix(const SglangLmCacheV1* cache, SglangCacheLookupV1 query, void* result,
-                          SglangCacheReadResultV1 receive, SglangErrorV1* error);
-int lmcache_prepare(const SglangLmCacheV1* cache, SglangCacheRankV1 rank, int32_t rank_index,
-                    void* result, SglangCacheBytesV1 receive, SglangErrorV1* error);
-int lmcache_store_prepared(const SglangLmCacheV1* cache, SglangStringV1 metadata, int stop_fd,
-                           SglangCacheStatusV1* status, SglangCacheReceiptV1* receipt,
-                           SglangErrorV1* error);
-int lmcache_transfer(const SglangLmCacheV1* cache, SglangCacheRankedTransferV1 request,
-                     SglangCacheTransferResultV1 result, SglangErrorV1* error);
-void lmcache_metrics(const SglangLmCacheV1* cache, SglangLmCacheMetricsV1* metrics);
-int lmcache_reset(const SglangLmCacheV1* cache, SglangErrorV1* error);
-int32_t lmcache_world_size(const SglangLmCacheV1* cache);
 int create_pool(void* context, const SglangCachePoolOptionsV1* options, SglangCachePoolV1** result,
                 SglangErrorV1* error);
 void release_pool(SglangCachePoolV1* pool);
@@ -51,17 +31,13 @@ int pool_commit_lookup(const SglangCachePoolV1* pool, const SglangCacheKeysV1* c
 int pool_reserve_pages(const SglangCachePoolV1* pool, const SglangCacheResidentV1* hit,
                        SglangCachePageRequestV1 request, void* result,
                        SglangCacheResidentResultV1 receive, SglangErrorV1* error);
-int pool_reserve_checkpoint(const SglangCachePoolV1* pool, int32_t* pending, void* result,
+int pool_reserve_checkpoint(const SglangCachePoolV1* pool, void* result,
                             SglangCacheResidentResultV1 receive, SglangErrorV1* error);
-void pool_notify(const SglangCachePoolV1* pool);
-void pool_wait_checkpoint(const SglangCachePoolV1* pool);
 int pool_publish_pages(const SglangCachePoolV1* pool, const SglangCacheKeysV1* const* keys,
-                       size_t count, const SglangLmCacheV1* cache,
-                       const SglangCachePageRangeV1* range, int32_t draft, int32_t backed,
+                       size_t count, const SglangCachePageRangeV1* range, int32_t draft,
                        SglangErrorV1* error);
 int pool_publish_checkpoint(const SglangCachePoolV1* pool, const SglangCacheKeysV1* const* keys,
-                            size_t count, const SglangLmCacheV1* cache, int32_t end,
-                            const SglangCacheCheckpointV1* checkpoints, int32_t backed,
+                            size_t count, int32_t end, const SglangCacheCheckpointV1* checkpoints,
                             SglangErrorV1* error);
 void pool_stats(const SglangCachePoolV1* pool, SglangCachePoolStatsV1* result);
 int pool_reset(const SglangCachePoolV1* pool, SglangErrorV1* error);

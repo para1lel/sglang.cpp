@@ -12,7 +12,6 @@ class BatchExecutor {
     struct Options {
         bool cuda_graphs;
         int max_active;
-        int prefix_cache_entries;
         int max_num_batched_tokens;
         bool tp_verification_graphs = false;
         bool resident_prefix_cache = false;

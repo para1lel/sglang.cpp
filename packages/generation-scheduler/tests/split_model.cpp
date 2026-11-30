@@ -7,17 +7,28 @@
 
 namespace {
 
-constexpr std::array package_names{
-    "scheduler-test-model", "scheduler-test-model-batch",
-    "generation-scheduler", "sequence-cache",
-    "service-control",      "telemetry",
+struct PackageIdentity {
+    const char* name;
+    const char* version;
+};
+
+constexpr std::array<PackageIdentity, 6> packages{
+    {
+        {"scheduler-test-model", "1.0.0"},
+        {"scheduler-test-model-batch", "1.0.0"},
+        {"generation-scheduler", "2.0.0"},
+        {"sequence-cache", "2.0.0"},
+        {"service-control", "1.0.0"},
+        {"telemetry", "1.0.0"},
+    },
 };
 
 int reject_split_model(std::span<char* const> libraries) {
     std::vector<sglang::core::PluginSelection> plugins;
-    plugins.reserve(package_names.size());
-    for (std::size_t index = 0; index < package_names.size(); ++index) {
-        plugins.emplace_back(libraries[index], package_names[index], "1.0.0");
+    plugins.reserve(packages.size());
+    for (std::size_t index = 0; index < packages.size(); ++index) {
+        const auto& [name, version] = packages[index];
+        plugins.emplace_back(libraries[index], name, version);
     }
     sglang::core::PluginRuntime runtime;
     const auto result =
@@ -33,9 +44,9 @@ int reject_split_model(std::span<char* const> libraries) {
 }
 
 int main(int argc, char** argv) {
-    if (!std::cmp_equal(argc, package_names.size() + 1U)) {
+    if (!std::cmp_equal(argc, packages.size() + 1U)) {
         std::cerr << "Expected paths to two model fixtures and four runtime DSOs\n";
         return 1;
     }
-    return reject_split_model(std::span(argv + 1, package_names.size()));
+    return reject_split_model(std::span(argv + 1, packages.size()));
 }

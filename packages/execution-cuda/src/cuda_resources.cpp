@@ -59,57 +59,6 @@ void finish_retired_cleanup(CleanupError error) {
 
 }
 
-struct DetachedDeviceBytes {
-    std::mutex mutex;
-    std::size_t value = 0;
-};
-
-struct ExportedDeviceBlock {
-    ExportedDeviceBlock(std::shared_ptr<DeviceArena> arena,
-                        std::shared_ptr<DetachedDeviceBytes> bytes)
-        : arena(std::move(arena)), bytes(std::move(bytes)) {
-    }
-    ExportedDeviceBlock(const ExportedDeviceBlock&) = delete;
-    ExportedDeviceBlock& operator=(const ExportedDeviceBlock&) = delete;
-    ExportedDeviceBlock(ExportedDeviceBlock&&) = delete;
-    ExportedDeviceBlock& operator=(ExportedDeviceBlock&&) = delete;
-
-    ~ExportedDeviceBlock() {
-        if (block.pointer == nullptr)
-            return;
-        arena->release(block.pointer);
-        if (bytes) {
-            const std::scoped_lock lock(bytes->mutex);
-            bytes->value -= block.bytes;
-        }
-    }
-
-    void detach(void* pointer, std::size_t size) {
-        block = {pointer, size, {}, false};
-        if (bytes) {
-            const std::scoped_lock lock(bytes->mutex);
-            bytes->value += size;
-        }
-    }
-
-    std::shared_ptr<DeviceArena> arena;
-    std::shared_ptr<DetachedDeviceBytes> bytes;
-    DeviceBlock block{};
-};
-
-namespace {
-
-bool detach_exported_block(DeviceBlock& block) {
-    if (block.export_owner.use_count() <= 1) {
-        block.export_owner.reset();
-        return false;
-    }
-    block.export_owner->detach(block.pointer, block.bytes);
-    return true;
-}
-
-}
-
 struct Allocations::GraphReplay {
     int index;
     int width;
@@ -431,9 +380,8 @@ CleanupError Allocations::State::release_selected(std::shared_ptr<const void>& d
     if (terminal)
         return terminal;
     while (!blocks.empty()) {
-        auto& block = blocks.back();
-        if (!detach_exported_block(block))
-            arena->release(block.pointer);
+        const auto& block = blocks.back();
+        arena->release(block.pointer);
         bytes -= block.bytes;
         blocks.pop_back();
     }
@@ -498,14 +446,12 @@ void DeviceScope::restore() {
     }
 }
 
-RequestBlockCache::RequestBlockCache(int device, bool resident, bool detached_reclamation)
-    : state_(std::make_unique<Allocations::State>(device, nullptr, true)),
-      detached_bytes_(std::make_shared<DetachedDeviceBytes>()), resident_(resident),
-      reusable_(resident) {
-    if (resident || detached_reclamation)
-        enable_detached_reclamation();
-    if (resident)
-        state_->blocks.reserve(resident_blocks_limit());
+RequestBlockCache::RequestBlockCache(int device, bool resident)
+    : state_(std::make_unique<Allocations::State>(device, nullptr, true)), reusable_(resident) {
+    if (resident) {
+        reclaimer_ = RetiredBlockReclaimer::create(device);
+        state_->blocks.reserve(RetiredBlockReclaimer::block_limit);
+    }
 }
 
 RequestBlockCache::~RequestBlockCache() {
@@ -532,9 +478,7 @@ std::size_t RequestBlockCache::bytes() const {
 }
 
 std::size_t RequestBlockCache::unavailable_bytes() const {
-    const std::scoped_lock lock(detached_bytes_->mutex);
-    return quarantined_bytes_ + (state_->bytes - bytes()) + detached_bytes_->value +
-           pending_bytes();
+    return quarantined_bytes_ + (state_->bytes - bytes()) + pending_bytes();
 }
 
 std::size_t RequestBlockCache::pending_bytes() const {
@@ -543,13 +487,6 @@ std::size_t RequestBlockCache::pending_bytes() const {
 
 std::size_t RequestBlockCache::failed_release_bytes() const {
     return quarantined_bytes_;
-}
-
-void RequestBlockCache::enable_detached_reclamation() {
-    if (!reclamation_enabled_) {
-        reclaimer_ = RetiredBlockReclaimer::create(state_->device);
-        reclamation_enabled_ = true;
-    }
 }
 
 void RequestBlockCache::check_releases() const {
@@ -575,8 +512,8 @@ void* RequestBlockCache::take(std::size_t bytes, bool cache_storage) {
 bool RequestBlockCache::retain(const DeviceBlock& block) {
     auto& state = *state_;
     if ((block.pointer == nullptr) || !reusable_ ||
-        state.blocks.size() == resident_blocks_limit() ||
-        block.bytes > resident_bytes_limit() - state.bytes) {
+        state.blocks.size() == RetiredBlockReclaimer::block_limit ||
+        block.bytes > RetiredBlockReclaimer::byte_limit - state.bytes) {
         return false;
     }
     state.blocks.push_back(block);
@@ -584,19 +521,10 @@ bool RequestBlockCache::retain(const DeviceBlock& block) {
     return true;
 }
 
-std::size_t RequestBlockCache::resident_bytes_limit() const {
-    return reclaimer_ ? RetiredBlockReclaimer::byte_limit : max_bytes;
-}
-
-std::size_t RequestBlockCache::resident_blocks_limit() const {
-    return reclaimer_ ? RetiredBlockReclaimer::block_limit : max_blocks;
-}
-
 void RequestBlockCache::release_blocks(Allocations::State& state, bool keep) {
     for (std::size_t count = state.blocks.size(); count > 0; --count) {
         auto& block = state.blocks[count - 1];
-        if (detach_exported_block(block) || (keep && retain(block)) ||
-            (resident_ && reclaimer_ && reclaimer_->submit(block))) {
+        if ((keep && retain(block)) || (reclaimer_ && reclaimer_->submit(block))) {
             const auto bytes = block.bytes;
             if (count != state.blocks.size())
                 block = std::move(state.blocks.back());
@@ -859,21 +787,6 @@ void Allocations::discard_graph() {
     state_->destroy_graph(state_->graph).raise();
 }
 
-std::shared_ptr<const void> Allocations::retain_block(const void* pointer) const {
-    auto& blocks = state_->blocks;
-    const auto block =
-        std::find_if(blocks.begin(), blocks.end(),
-                     [pointer](const DeviceBlock& item) { return item.pointer == pointer; });
-    if (block == blocks.end())
-        throw std::logic_error("Unknown decoder export allocation");
-    if (!block->export_owner) {
-        const auto* cache = state_->cache;
-        block->export_owner = std::make_shared<ExportedDeviceBlock>(
-            state_->arena, cache != nullptr ? cache->detached_bytes_ : nullptr);
-    }
-    return block->export_owner;
-}
-
 void Allocations::free_block(void* pointer, std::size_t bytes) {
     auto& blocks = state_->blocks;
     const auto block =
@@ -882,8 +795,7 @@ void Allocations::free_block(void* pointer, std::size_t bytes) {
     if (block == blocks.end() || block->bytes != bytes) {
         throw std::logic_error("Unknown decoder allocation");
     }
-    if (!detach_exported_block(*block))
-        state_->arena->release(pointer);
+    state_->arena->release(pointer);
     blocks.erase(block);
     state_->bytes -= bytes;
 }
@@ -895,7 +807,7 @@ void* Allocations::allocate_bytes(std::size_t bytes, bool cache_storage) {
         throw std::overflow_error("CUDA allocation total overflow");
     }
     auto& blocks = state_->blocks;
-    blocks.push_back({nullptr, bytes, {}, cache_storage});
+    blocks.push_back({nullptr, bytes, cache_storage});
     auto& pointer = blocks.back().pointer;
     auto* cache = state_->cache;
     if (cache != nullptr)

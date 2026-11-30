@@ -38,10 +38,10 @@ struct Dispatch {
     bool operator==(const Dispatch&) const = default;
 };
 
-void check_tile(const PrefillGrant& tile, const PrefillGrant& owner, int offset, int rows) {
+void check_tile(const PrefillGrant& tile, const PrefillGrant& owner, int offset, int rows,
+                std::vector<int>& endpoints) {
     need(tile.request == owner.request && tile.draft == owner.draft && tile.media == owner.media &&
-             tile.scores == owner.scores && tile.checkpoint == owner.checkpoint &&
-             tile.checkpoints.data == owner.checkpoints.data &&
+             tile.scores == owner.scores && tile.checkpoints.data == owner.checkpoints.data &&
              tile.checkpoints.size == owner.checkpoints.size,
          "Tile lost its request metadata");
     need(tile.tokens == owner.tokens + offset && tile.position == owner.position + offset &&
@@ -60,14 +60,17 @@ void check_tile(const PrefillGrant& tile, const PrefillGrant& owner, int offset,
     for (int index = 0; index < checkpoints.size; ++index) {
         const int end = checkpoints.data[index].end;
         need(end > tile.position && end <= tile.position + rows, "Unowned prefill checkpoint");
+        endpoints.push_back(end);
     }
-    publish_prefill_checkpoints(tile);
 }
+
+using RankedEndpoints = std::array<std::vector<std::vector<int>>, 2>;
 
 struct ScheduleState {
     const std::array<std::vector<PrefillGrant>, 2>* rank_grants;
     std::vector<Dispatch>* observed;
     std::vector<int>* consumed;
+    RankedEndpoints* checkpoints;
 };
 
 char dispatch_kind(PrefillAttentionMode mode) {
@@ -98,9 +101,10 @@ void check_group(const ScheduleState& state, const PrefillSegment* segments,
         need(begin == consumed.at(owner), "Discontinuous prefill segment");
         const auto& grant = grants[0].at(owner);
         const int rows = std::min(grant.tile_rows, grant.rows - begin);
-        check_tile(tiles[i], grant, begin, rows);
-        const auto peer = prefill_tile(grants[1].at(owner), {.offset = begin, .rows = rows});
-        check_tile(peer, grants[1].at(owner), begin, rows);
+        check_tile(tiles[i], grant, begin, rows, state.checkpoints->at(0).at(owner));
+        const auto& peer = grants[1].at(owner);
+        check_tile(prefill_tile(peer, {.offset = begin, .rows = rows}), peer, begin, rows,
+                   state.checkpoints->at(1).at(owner));
         consumed[owner] += rows;
         total += rows;
         dispatch.segments.emplace_back(owner, begin);
@@ -114,7 +118,11 @@ void check_tail(const ScheduleState& state, int source, const PrefillGrant* gran
     need(offset == state.consumed->at(source), "Discontinuous prefill tail");
     for (int begin = offset; begin < grant->rows;) {
         const int rows = std::min(grant->tile_rows, grant->rows - begin);
-        check_tile(prefill_tile(*grant, {.offset = begin, .rows = rows}), *grant, begin, rows);
+        for (std::size_t rank = 0; rank < state.rank_grants->size(); ++rank) {
+            const auto& owner = state.rank_grants->at(rank).at(source);
+            check_tile(prefill_tile(owner, {.offset = begin, .rows = rows}), owner, begin, rows,
+                       state.checkpoints->at(rank).at(source));
+        }
         begin += rows;
     }
     state.consumed->at(source) = grant->rows;
@@ -122,14 +130,17 @@ void check_tail(const ScheduleState& state, int source, const PrefillGrant* gran
 }
 
 void check_coverage(const std::vector<Input>& inputs, const std::vector<int>& consumed,
-                    const std::vector<std::vector<int>>& published) {
+                    const RankedEndpoints& checkpoints) {
     for (std::size_t source = 0; source < inputs.size(); ++source) {
         need(consumed[source] == inputs[source].rows, "Incomplete prefill coverage");
         const auto& input = inputs[source];
-        const auto& ends = published[source];
-        need(ends.size() == static_cast<std::size_t>(input.rows > 1 ? 2 : 1) &&
-                 ends.front() == input.position + 1 && ends.back() == input.position + input.rows,
-             "Missing or duplicate prefill checkpoint publication");
+        for (const auto& rank : checkpoints) {
+            const auto& ends = rank[source];
+            need(ends.size() == static_cast<std::size_t>(input.rows > 1 ? 2 : 1) &&
+                     ends.front() == input.position + 1 &&
+                     ends.back() == input.position + input.rows,
+                 "Missing or duplicate prefill checkpoint");
+        }
     }
 }
 
@@ -138,8 +149,10 @@ void run(const std::vector<Input>& inputs, const std::vector<Dispatch>& expected
     std::vector<std::unique_ptr<Request>> requests;
     std::vector<std::vector<int>> tokens;
     std::array<std::vector<PrefillGrant>, 2> grants;
-    std::vector<std::vector<int>> published(inputs.size());
-    std::vector<std::function<void(int)>> publish(inputs.size());
+    RankedEndpoints endpoints{
+        std::vector<std::vector<int>>(inputs.size()),
+        std::vector<std::vector<int>>(inputs.size()),
+    };
     std::array<std::vector<std::array<PrefillCheckpoint, 2>>, 2> checkpoints{
         std::vector<std::array<PrefillCheckpoint, 2>>(inputs.size()),
         std::vector<std::array<PrefillCheckpoint, 2>>(inputs.size()),
@@ -171,10 +184,6 @@ void run(const std::vector<Input>& inputs, const std::vector<Dispatch>& expected
             points[0].end = input.position + 1;
             points[1].end = input.position + input.rows;
             grant.checkpoints = {points.data(), input.rows > 1 ? 2 : 1};
-            if (rank == 0) {
-                publish[source] = [&, source](int end) { published[source].push_back(end); };
-                grant.checkpoint = &publish[source];
-            }
         }
     }
     const DeviceScope device(0);
@@ -183,7 +192,7 @@ void run(const std::vector<Input>& inputs, const std::vector<Dispatch>& expected
     DecoderBatchStepStats stats{};
     std::vector<Dispatch> observed;
     std::vector<int> consumed(inputs.size());
-    const ScheduleState state{&grants, &observed, &consumed};
+    const ScheduleState state{&grants, &observed, &consumed, &endpoints};
     const PartialProjectionSchedule schedule{
         &state,
         [](const void* context, const PrefillSegment* segments, const PrefillGrant* tiles,
@@ -206,7 +215,7 @@ void run(const std::vector<Input>& inputs, const std::vector<Dispatch>& expected
         need(observed[step] == expected[step], "Unexpected dispatch sequence");
     }
     if (scheduled)
-        check_coverage(inputs, consumed, published);
+        check_coverage(inputs, consumed, endpoints);
     int rows = 0;
     int groups = 0;
     for (const auto& step : expected) {

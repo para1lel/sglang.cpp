@@ -402,13 +402,13 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_SERVICE_CONTROL_CAPABILITY, "^1.0.0"},
-    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^1.0.0"},
+    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
 };
 constexpr SglangPluginV1 plugin{
     SGLANG_PLUGIN_ABI_V1,
     sizeof(SglangPluginV1),
     "parallel-runtime",
-    SGLANG_PARALLEL_VERSION,
+    "2.0.0",
     capabilities,
     std::size(capabilities),
     dependencies,
@@ -419,7 +419,6 @@ constexpr SglangPluginV1 plugin{
     nullptr,
     nullptr,
 };
-
 }
 
 extern "C" const SglangPluginV1* sglang_plugin_v1() {

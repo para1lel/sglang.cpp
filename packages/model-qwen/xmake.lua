@@ -83,7 +83,7 @@ end
 
 target("sglang-model-qwen")
     set_kind("shared")
-    set_version("1.0.0")
+    set_version("2.0.0")
     set_values("sglang.plugin.name", "model-qwen")
     set_targetdir("$(builddir)/packages/model-qwen")
     add_rules("sglang.plugin")

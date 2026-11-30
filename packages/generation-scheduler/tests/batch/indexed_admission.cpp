@@ -1,6 +1,5 @@
 #include "sglang/generation_scheduler/testing/batch/fixtures/service_script.h"
 
-#include "sglang/runtime/server/single_device_batch_executor.h"
 #include "sglang/server/indexed_admission.h"
 #include "sglang/tokenizer/tokenizer.h"
 
@@ -122,7 +121,7 @@ auto start_group(BatchService& service, Gate& gate, int owner, int count) {
 
 void check_two_owners(const Decoder& decoder, Admissions& admissions) {
     admissions.clear();
-    auto service = make_service(decoder, {false, 4, 0, decoder_default_max_num_batched_tokens});
+    auto service = make_service(decoder, {false, 4, decoder_default_max_num_batched_tokens});
     Gate gate;
     auto left = start_group(service, gate, 2, 2);
     gate.wait();
@@ -149,7 +148,7 @@ void check_two_owners(const Decoder& decoder, Admissions& admissions) {
 
 void check_refill(const Decoder& decoder, Admissions& admissions) {
     admissions.clear();
-    auto service = make_service(decoder, {false, 2, 0, decoder_default_max_num_batched_tokens});
+    auto service = make_service(decoder, {false, 2, decoder_default_max_num_batched_tokens});
     Gate gate;
     auto left = start_group(service, gate, 1, 8);
     gate.wait();
@@ -178,7 +177,7 @@ void check_refill(const Decoder& decoder, Admissions& admissions) {
 
 void check_paused_cancellation(const Decoder& decoder, Admissions& admissions) {
     admissions.clear();
-    auto service = make_service(decoder, {false, 2, 0, decoder_default_max_num_batched_tokens});
+    auto service = make_service(decoder, {false, 2, decoder_default_max_num_batched_tokens});
     Gate incumbent_gate;
     auto incumbent = start_group(service, incumbent_gate, 0, 2);
     incumbent_gate.wait();
@@ -216,7 +215,7 @@ void check_paused_cancellation(const Decoder& decoder, Admissions& admissions) {
 
 void check_scalar_reservation(const Decoder& decoder, Admissions& admissions) {
     admissions.clear();
-    auto service = make_service(decoder, {false, 2, 0, decoder_default_max_num_batched_tokens});
+    auto service = make_service(decoder, {false, 2, decoder_default_max_num_batched_tokens});
     Gate gate;
     auto group = start_group(service, gate, 1, 4);
     gate.wait();
@@ -249,7 +248,7 @@ void check_scalar_reservation(const Decoder& decoder, Admissions& admissions) {
 void check_singleton_owner(const Decoder& decoder, Admissions& admissions) {
     admissions.clear();
     admissions.hold_first_lane = true;
-    auto service = make_service(decoder, {false, 2, 0, decoder_default_max_num_batched_tokens});
+    auto service = make_service(decoder, {false, 2, decoder_default_max_num_batched_tokens});
     std::promise<void> peer_finished;
     auto const peer_finished_signal = peer_finished.get_future();
     auto group = std::async(std::launch::async, [&] {
@@ -316,23 +315,11 @@ void script_indexed(Script& script, Admissions& admissions) {
 }
 }
 
-int main(int argc, char* const* argv) try {
+int main() try {
     Admissions admissions;
     Script script;
     script_indexed(script, admissions);
     const Decoder decoder({}, 0, false);
-    if (argc == 2) {
-        std::vector<std::array<std::uint8_t, 16>> devices(2);
-        devices[0][0] = 1;
-        devices[1][0] = 2;
-        BatchService service(
-            std::make_unique<SingleDeviceBatchExecutor>(
-                decoder,
-                BatchExecutor::Options{false, 2, 0, decoder_default_max_num_batched_tokens}),
-            false, 0, decoder::LmCacheConfig{argv[1], "service", 2000}, devices, "service");
-        check_results(service.generate_batch(0, prompts(90, 1), {}), 90, 1);
-        return 0;
-    }
     check_tickets();
     check_two_owners(decoder, admissions);
     check_refill(decoder, admissions);

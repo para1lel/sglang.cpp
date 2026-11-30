@@ -37,12 +37,6 @@ void Gates::release(Gate& gate) {
     changed_.notify_all();
 }
 
-void Gates::wait_released(const Gate& gate) {
-    std::unique_lock lock(mutex_);
-    require(changed_.wait_for(lock, timeout, [&] { return gate.released; }),
-            "Shutdown did not stop restores before joining completion workers");
-}
-
 void Gates::record(Gate& gate, bool sent) {
     const std::scoped_lock lock(mutex_);
     gate.sent = sent;
@@ -92,7 +86,7 @@ const SglangSchedulerConfigV1* config() {
         .eager = 0,
         .prefix_gqa_pages = 0,
         .prefix_gdn_slots = 0,
-        .lmcache_enabled = 0,
+        .prefix_cache_enabled = 0,
         .dp_size = 1,
         .tp_size = 1,
         .pp_size = 1,
@@ -144,11 +138,6 @@ int reset_prefix_cache(void* context, int* reset, SglangErrorV1* error) {
     return SGLANG_SCHEDULER_OK;
 }
 
-void stop_cache_restores(void* context) {
-    auto& state = *static_cast<Fixture*>(context);
-    state.gates.release(state.restore_stop);
-}
-
 int unavailable(int* result, SglangErrorV1* error) {
     *result = 0;
     *error = {};
@@ -187,7 +176,6 @@ SglangCapabilityV1 scheduler_capability() {
                 return sink(sink_context, &metrics);
             },
         .reset_prefix_cache = reset_prefix_cache,
-        .stop_cache_restores = stop_cache_restores,
         .start_profile = [](void*, SglangStringV1, std::size_t, int* started,
                             SglangErrorV1* error) { return unavailable(started, error); },
         .stop_profile = [](void*, SglangSchedulerProfileSinkV1, void*, int* stopped,

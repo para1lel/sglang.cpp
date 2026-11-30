@@ -568,14 +568,6 @@ void capture_prefill_checkpoints(const PrefillGrant& grant, const TileBuffers* w
     }
 }
 
-void publish_prefill_checkpoints(const PrefillGrant& grant) {
-    if (grant.checkpoint == nullptr)
-        return;
-    const auto points = prefill_checkpoints(grant);
-    for (int index = 0; index < points.size; ++index)
-        (*grant.checkpoint)(points.data[index].end);
-}
-
 void capture_prefill_scores(const DecoderModel& model, const PrefillGrant& grant,
                             const TileBuffers* buffers, int offset, cudaStream_t stream) {
     if (grant.scores == nullptr)

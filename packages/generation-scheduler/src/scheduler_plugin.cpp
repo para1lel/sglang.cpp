@@ -12,16 +12,16 @@ namespace sglang::server {
 namespace {
 
 struct PluginState {
-    PluginState(const SchedulerOptions& options, SchedulerProviders providers,
+    PluginState(SglangSchedulerConfigV1 config, SchedulerProviders providers,
                 SglangCapabilityV1 service_control);
     SchedulerService scheduler;
     SglangCapabilityV1 control;
     std::uint64_t registration = 0;
 };
 
-PluginState::PluginState(const SchedulerOptions& options, SchedulerProviders providers,
+PluginState::PluginState(SglangSchedulerConfigV1 config, SchedulerProviders providers,
                          SglangCapabilityV1 service_control)
-    : scheduler(options.config, options.lmcache, providers), control(service_control) {
+    : scheduler(config, providers), control(service_control) {
 }
 
 SchedulerService& scheduler(void* context) noexcept {
@@ -81,10 +81,6 @@ int metrics(void* context, SglangSchedulerMetricsSinkV1 sink, void* output,
 
 int reset_prefix_cache(void* context, int* output, SglangErrorV1* error) noexcept {
     return invoke(error, [&] { *output = engine(context).reset_prefix_cache(); });
-}
-
-void stop_cache_restores(void* context) noexcept {
-    engine(context).stop_cache_restores();
 }
 
 int start_profile(void* context, SglangStringV1 name, std::size_t iterations, int* output,
@@ -150,7 +146,6 @@ constexpr SglangGenerationSchedulerV1 api{
     wait_for_generation,
     metrics,
     reset_prefix_cache,
-    stop_cache_restores,
     start_profile,
     stop_profile,
     quiesce,
@@ -184,11 +179,9 @@ const void* validate_model(SglangCapabilityV1 model, SglangCapabilityV1 batch) {
         throw std::invalid_argument("Model and model batch capabilities must share one instance");
     if ((api.backend == nullptr) || (api.session_create == nullptr) ||
         (api.session_release == nullptr) || (api.admit == nullptr) || (api.cancel == nullptr) ||
-        (api.poll_prefix == nullptr) || (api.prefix_restore_waiting == nullptr) ||
         (api.advance == nullptr) || (api.request_device_allocation_bytes == nullptr) ||
         (api.release_retired_allocations == nullptr) || (api.prefix_cache_stats == nullptr) ||
-        (api.prefix_backup_pending == nullptr) || (api.reset_prefix_cache == nullptr) ||
-        (api.available == nullptr)) {
+        (api.reset_prefix_cache == nullptr) || (api.available == nullptr)) {
         throw std::invalid_argument("Incomplete model batch capability");
     }
     return instance;
@@ -225,7 +218,6 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
 int stop(void* instance, SglangErrorV1* error) noexcept {
     auto* state = static_cast<PluginState*>(instance);
     const auto& control = *static_cast<const SglangServiceControlV1*>(state->control.api);
-    state->scheduler.engine().stop_cache_restores();
     const auto status = quiesce(&state->scheduler, error);
     if (status != SGLANG_SCHEDULER_OK)
         return status;
@@ -250,8 +242,8 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_MODEL_CAPABILITY, "^1.0.0"},
-    {SGLANG_MODEL_BATCH_CAPABILITY, "^1.0.0"},
-    {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^1.0.0"},
+    {SGLANG_MODEL_BATCH_CAPABILITY, "^2.0.0"},
+    {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^2.0.0"},
     {SGLANG_SERVICE_CONTROL_CAPABILITY, "^1.0.0"},
 };
 constexpr SglangPluginV1 plugin{

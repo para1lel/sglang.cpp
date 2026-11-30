@@ -12,10 +12,7 @@
 
 namespace sglang::decoder {
 
-struct PrefixCacheLayout;
-class LmCacheGroup;
 class PrefixPrefillSnapshot;
-class PrefixSlab;
 
 using PrefixRankKeys = std::vector<std::shared_ptr<PrefixCacheKeys>>;
 using PrefixPage = std::shared_ptr<const int>;
@@ -112,16 +109,10 @@ class PrefixResidency {
         const std::array<CacheLoanRestoreRank, SGLANG_SEQUENCE_CACHE_MAX_RANKS>& ranks);
     void commit_lookup(const ResidentPrefixRead& result, const PrefixRankKeys& keys,
                        int resident_gdn);
-    void notify_released();
-    PrefixSnapshots reserve_checkpoint(bool* transfer_pending = nullptr);
-    void wait_for_checkpoint();
-    void publish_pages(const PrefixRankKeys& keys, const std::shared_ptr<const LmCacheGroup>& io,
-                       ResidentPrefixPageRange range, bool draft, bool backed = false);
-    void publish_checkpoint(const PrefixRankKeys& keys,
-                            const std::shared_ptr<const LmCacheGroup>& io, int end,
-                            const PrefixSnapshots& snapshots, bool backed = false);
+    PrefixSnapshots reserve_checkpoint();
+    void publish_pages(const PrefixRankKeys& keys, ResidentPrefixPageRange range, bool draft);
+    void publish_checkpoint(const PrefixRankKeys& keys, int end, const PrefixSnapshots& snapshots);
     SglangCachePoolStatsV1 stats() const;
-    bool backup_pending() const;
     void reset();
     void quarantine() noexcept;
 

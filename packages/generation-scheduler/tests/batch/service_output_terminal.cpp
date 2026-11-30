@@ -173,7 +173,7 @@ void check_terminal(Outcome outcome, bool scored) {
     Script script;
     script_terminal(script, events);
     const Decoder decoder({}, 0, false);
-    auto service = make_service(decoder, {true, width, 0, decoder_batch_max_step_tokens});
+    auto service = make_service(decoder, {true, width, decoder_batch_max_step_tokens});
     TerminalStreams observed;
     std::array<std::thread, width> streams;
     for (int slot = 0; slot < width; ++slot) {

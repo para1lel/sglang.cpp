@@ -257,11 +257,8 @@ def serve(args: argparse.Namespace, pieces: TokenPieces) -> Generator[HTTP]:
         command.append("--batch-cuda-graphs")
     if args.eager:
         command.append("--eager")
-    command += (
-        ["--lmcache-socket", str(args.lmcache_socket)]
-        if args.lmcache_socket
-        else ["--prefix-cache-entries", "0"]
-    )
+    if not args.resident_cache:
+        command += ["--prefix-cache-entries", "0"]
     (args.output / "command.json").write_text(json.dumps(command))
     with (args.output / "server.log").open("wb") as log:
         process = start_executable(command, stdout=log, stderr=log)
@@ -416,7 +413,7 @@ def run(
         (args.output / "summary.json").write_text(json.dumps(http.summary, ensure_ascii=True))
 
 
-def arguments() -> argparse.Namespace:
+def arguments(*, allow_resident_cache: bool = False) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path)
     parser.add_argument("checkpoint", type=Path)
@@ -427,7 +424,10 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--eager", action="store_true")
     parser.add_argument("--standin", action="store_true")
     parser.add_argument("--integrated", action="store_true")
-    parser.add_argument("--lmcache-socket", type=Path)
+    if allow_resident_cache:
+        parser.add_argument("--resident-cache", action="store_true")
+    else:
+        parser.set_defaults(resident_cache=False)
     parser.add_argument("--media-body", type=Path)
     parser.add_argument("--media-sha256")
     return parser.parse_args()

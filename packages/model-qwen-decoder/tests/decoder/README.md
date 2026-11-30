@@ -90,7 +90,8 @@ Run the probe linked against the original decoder and operator libraries with `b
 
 ## GDN prefill
 
-The opt-in operator probe uses synthetic input. For the route probe, start an isolated [LMCache daemon](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) on the reserved GPU with namespace `sglang`. Set `LMCACHE_SOCKET` to its socket.
+The opt-in operator probe uses synthetic input. The checkpoint route probe uses GPU-resident
+prefix reuse on the reserved GPU.
 
 ```bash
 out="$root/build/gdn-checks"
@@ -102,8 +103,7 @@ export CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}"
 "$out/bin/gdn-check"
 "$out/bin/gdn-check" short paired "$out/ordered.bin"
 "$out/bin/gdn-check" chunked
-LMCACHE_SOCKET="${LMCACHE_SOCKET:?set the daemon socket}" \
-    "$out/bin/gdn-routes" "$checkpoint" "$out/prompt.ids"
+"$out/bin/gdn-routes" "$checkpoint" "$out/prompt.ids"
 ```
 
 Check matrix and recurrence launches, FP64 output and state parity within tolerances, causality, and workspace guards. The checkpoint probe covers the first absolute tile, prefix restore, mixed prefill/decode, retired lane reuse, and cold versus restored continuation.

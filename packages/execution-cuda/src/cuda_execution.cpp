@@ -263,7 +263,7 @@ constexpr SglangPluginV1 plugin{
     SGLANG_PLUGIN_ABI_V1,
     sizeof(SglangPluginV1),
     "execution-cuda",
-    "1.0.1",
+    SGLANG_CUDA_EXECUTION_VERSION,
     capabilities,
     1,
     nullptr,

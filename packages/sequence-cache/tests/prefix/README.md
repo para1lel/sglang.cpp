@@ -25,58 +25,32 @@ cleanup.
 The flush mode holds a completion at its final response. It checks ordered timeout budgets,
 busy replies, reader responsiveness, and separate reset acknowledgements after the lane is idle.
 
-## LMCache route checks
+## Resident pool checks
 
-Use a Release server and a private LMCache 0.5.8 daemon with at least 4 GiB on the same GPUs. The runner reads its fixed prompts from the test tree. Set `TP` to `1` or `2` and pass a fresh evidence directory. Add `--alternate-checkpoint` with a compatible checkpoint containing different weights to check weight isolation.
+Build `sequence-cache-residency-check` in the managed Pixi default environment and pass
+the built `sglang-sequence-cache` library path as its argument. The probe uses host-backed
+device allocations and exercises TP rank capacity, resident page leases, eviction order,
+reset, and checkpoint loans without a GPU or model weights.
 
-```bash
-PYTHONPATH="$PWD" python3 -B packages/sequence-cache/tests/prefix/lmcache_routes.py \
-    "$SGLANG_SERVER" "$CHECKPOINT" "$LMCACHE_SOCKET" "$EVIDENCE" \
-    --tp "$TP"
-```
+## HTTP cache routes
 
-Require an empty `failures` object in `summary.json`. The fixture checks resident repeats, suffix forks, cache salt isolation, selective misses across cache families, failed GET recovery, and CPU-backed reuse after the writer exits. TP1 also checks image identity. TP2 checks that the chosen recurrent checkpoint is present on both ranks when their deeper endpoints differ. The generated-page case checks attention reuse beyond the prefill checkpoint and matches an uninterrupted continuation. [Generated-page case](lmcache_split_routes.py#L145)<!-- prefix: "def generate" --> Keep `relay.json` and the metric scrapes as evidence of the CPU backups and reloads induced by ordinary pool pressure.
-
-The [pool verification procedure](../../docs/prefix-cache.md#verification) covers backup overlap with an active peer, cancellation, reset, and anchor retention. The [archived direct-STORE procedure](https://github.com/para1lel/sglang.cpp/blob/bdaec36dbb985edd57e54b3565315ba321290a23/docs/prefix-cache.md#verification) contains the held IPC, eager publication, aligned terminal STORE order, and wide eager checkpoint cases for that release.
-
-## Device state and graph controls
-
-Use the managed Pixi default environment, pinned checkpoint, and a reserved B200. Set `release_build` to the Release build directory containing the native archives under `lib/`. Start the [LMCache daemon](../../docs/serving/lmcache.md#start-the-daemon) on the same GPU with namespace `sglang`. Pass its socket and a fresh evidence directory.
+Use a Release server, the pinned checkpoint, two reserved B200s, and a fresh evidence directory.
+Expose both reserved GPUs for the TP2 cases. The media case uses a single rank.
 
 ```bash
-GPU_UUID="$GPU_UUID" LMCACHE_SOCKET="$LMCACHE_SOCKET" \
-    bash packages/sequence-cache/tests/prefix/run_lmcache_state.sh "${release_build:?set the Release build directory}" "$checkpoint" "$evidence"
+CUDA_VISIBLE_DEVICES="${GPU_UUIDS:?Set the reserved B200 UUIDs in rank order}" CUDA_DEVICE_ORDER=PCI_BUS_ID \
+    python3 -IB packages/sequence-cache/tests/hbm_routes.py "$SGLANG_SERVER" "$CHECKPOINT" "$EVIDENCE"
 ```
 
-Require exit zero and `PASS` in `state.log`, `graph.log`, and `release.log`. The runner bounds each binary, including its STORE worker and receipt waits. `LMCACHE_TEST_TIMEOUT` defaults to `5m`. At the deadline GNU `timeout` sends SIGTERM, then SIGKILL if the process survives another five seconds. A timeout fails the run. [Device runner](run_lmcache_state.sh#L57)<!-- prefix: "CUDA_VISIBLE" -->
-
-The state check compares payloads and scores and counts KV writes with imported GQA. It covers unequal GQA and GDN coverage, a hole in GQA, and K4 continuation. It checks prefill views across allocation growth and a failed STORE. Detached attention pages retain their source blocks after retirement without copying them. The fixture queues a prefill copy before cancelling and replacing its source request. It also injects allocation, copy, and event failures. [Prefill view](lmcache_state.cpp#L507)<!-- prefix: "void check_d" --> · [Detached pages](lmcache_state.cpp#L532)<!-- prefix: "void check_p" --> · [Delayed copy](lmcache_state.cpp#L589)<!-- prefix: "void check_d" --> · [Copy failure](lmcache_state.cpp#L642)<!-- prefix: "void check_c" -->
-
-The shared fixture checks GQA and draft data, receipt byte counts, and untouched padding across partial page boundaries. [Guarded ranges](prefix_fixture.cpp#L252)<!-- prefix: "void check_g" -->
-
-The state test checks that the STORE worker returns its GDN slice before acknowledging completion. A second case retains an alias until after acknowledgement and checks that the slice becomes available after the alias releases it.
-
-The graph check advances a K0 or K1 peer while a page transfer waits for acknowledgement. It compares native state and continuation scores with the control. Direct K1 generation checks a restored hit and a cold restart after an exceptional GET. Both must match cache-off output IDs and produce a deferred attention-only STORE receipt. An injected STORE failure surfaces through its receipt and leaves the successful-store count at zero.
-
-The release check holds a detached arena lease across an idle drain and a competing allocation. It injects event record and query errors and verifies that a block becomes available only after completion is confirmed.
-
-The release probe also holds the pressure worker at IPC export, before transport counts the STORE. It checks that the residency manager reports pending during the hold and clears it after the injected export failure and reset.
-
-### TP2 release isolation
-
-Reserve two B200 GPUs and set `GPU_UUIDS` to their comma-separated UUIDs in rank order. Set `release_evidence` to a fresh directory path. This mode runs the release checks without an LMCache daemon. [Runner mode](run_lmcache_state.sh#L27)<!-- prefix: "if [[ $mode " -->
-
-```bash
-GPU_UUID="$GPU_UUIDS" bash packages/sequence-cache/tests/prefix/run_lmcache_state.sh \
-    "${release_build:?set the Release build directory}" "$checkpoint" "$release_evidence" \
-    --serving-release-only
-```
-
-Require exit zero and `PASS` in `release.log`. The fixture holds simultaneous detached leases on both ranks and verifies that releasing rank 1 leaves rank 0 charged. Each rank also exercises the event failure checks.
+Use `--case tp2`, `--case media`, or `--case disabled` to select cases. The TP2 case checks the
+default 0.92 GPU memory utilization, target and K4 hits, eviction under resident pool pressure,
+and recomputation with identical output IDs. The media case checks image identity and reset.
+The disabled case checks cold repeats and reset returning HTTP 404. The evidence
+directory contains `summary.json`, request responses, metric scrapes, and server traces.
 
 ## Historical resident-cache checks
 
-Use the following procedures with the source, build, and runners from their linked revisions. The fixtures exercise the former GPU-resident implementation.
+Use the source, build, and runners from the linked revisions.
 
 - [CUDA state, remapped pages, and grammar routes](https://github.com/para1lel/sglang.cpp/blob/a7583f7b6346b5eb91aba2cba4748a6461e60fb4/tests/prefix/README.md#cuda-state-and-routes)
 - [Committed target state and periodic checkpoints](https://github.com/para1lel/sglang.cpp/blob/a7583f7b6346b5eb91aba2cba4748a6461e60fb4/tests/prefix/README.md#committed-target-state)

@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-The backend picks B200 split-KV or generic SM100. The batch executor owns replay and scratch. Target attention owns KV append, causal reads, and output gating. [Device policy](../../model-qwen-decoder/src/runtime/backend/cuda_backend_policy.cpp#L17)<!-- prefix: "const bool b" --> · [Batch selection](../../model-qwen-decoder/src/decoder_batch_step.cpp#L201)<!-- prefix: "run = run_de" --> · [Graph dispatch](../../model-qwen-decoder/src/text/decoder_graph.cpp#L187)<!-- prefix: "DecodeRun ru" --> · [Score allocation](../../model-qwen-decoder/src/text/decoder_graph.cpp#L10)<!-- prefix: "ExactGqaWork" --> · [Eager attention](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L655)<!-- prefix: "if (batch.ta" --> · [Bound singleton](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L404)<!-- prefix: "for (int ind" --> · [Bound verification](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L510)<!-- prefix: "void attend_" -->
+The backend picks B200 split-KV or generic SM100. The batch executor owns replay and scratch. Target attention owns KV append, causal reads, and output gating. [Device policy](../../model-qwen-decoder/src/runtime/backend/cuda_backend_policy.cpp#L17)<!-- prefix: "const bool b" --> · [Batch selection](../../model-qwen-decoder/src/decoder_batch_step.cpp#L190)<!-- prefix: "run = run_de" --> · [Graph dispatch](../../model-qwen-decoder/src/text/decoder_graph.cpp#L187)<!-- prefix: "DecodeRun ru" --> · [Score allocation](../../model-qwen-decoder/src/text/decoder_graph.cpp#L10)<!-- prefix: "ExactGqaWork" --> · [Eager attention](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L655)<!-- prefix: "if (batch.ta" --> · [Bound singleton](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L404)<!-- prefix: "for (int ind" --> · [Bound verification](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L510)<!-- prefix: "void attend_" -->
 
 ## Runtime path
 
@@ -13,7 +13,7 @@ B200 batch replay binds live singleton state after eager warmup. In vector atten
 | Generic one-lane route | Guard and workspace | Sources |
 | --- | --- | --- |
 | Page-parallel narrow | 1,536–2,560 visible tokens with sufficient workspace. | [Narrow selection](../../model-qwen-decoder/src/text/decoder_graph.cpp#L195)<!-- prefix: "first.narrow" --> · [Narrow window](../src/mxfp8_gqa.cu#L468)<!-- prefix: "constexpr in" --> |
-| Ordered scores and replay | Other rows with inline scores. Beyond that capacity, eager uses the scratch-free reader unless shared scores qualify. | [Inline scores](../../model-qwen-decoder/src/runtime/model/qwen_request.cpp#L285)<!-- prefix: "ExactGqaWork" --> · [Direct reader](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L288)<!-- prefix: "return mxfp8" --> |
+| Ordered scores and replay | Other rows with inline scores. Beyond that capacity, eager uses the scratch-free reader unless shared scores qualify. | [Inline scores](../../model-qwen-decoder/src/runtime/model/qwen_request.cpp#L282)<!-- prefix: "ExactGqaWork" --> · [Direct reader](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L288)<!-- prefix: "return mxfp8" --> |
 | Shared scores, eager or replay | 32,768–36,864 visible tokens. Every GQA cache and page table must cover live rows. First use allocates 3,538,944 bytes (24 FP32 scores per position); each bind rounds stride to 128 tokens. Layers and requests reuse it in stream order. | [Eligibility and stride](../../model-qwen-decoder/src/text/decoder_graph.cpp#L35)<!-- prefix: "ExactGqaWork" --> · [Replay binding](../../model-qwen-decoder/src/text/decoder_graph.cpp#L95)<!-- prefix: "if (lane.sin" --> · [Score and replay](../src/mxfp8_gqa.cu#L814)<!-- prefix: "cudaError_t " --> |
 
 <a id="scratch-free-ordered-attention"></a>
@@ -30,7 +30,7 @@ Scored draft singletons use the batch entry. Unscored seed skips attention. On B
 
 ### Grouped long draft reads
 
-On B200, a scored draft wave with exactly 16 rows can launch one grouped online split read and combine per rank outside CUDA capture. Public TP2 submits the same wave to both draft shards. Each rank uses its two local KV heads, while an unsharded draft uses four. Every row must have a zero-based position of at least 32,768, a visible length of at most 262,144, readable pages, aligned buffers, and enough existing scratch. Rows in a group must agree on KV width. Shorter waves, capture, and clean declines use four-row packets or smaller tails. CUDA errors propagate. [Ranked proposal wave](../../model-qwen-decoder/src/decoder_tp.cpp#L275)<!-- prefix: "MtpDraftRequ" --> · [Per-rank draft read](../../model-qwen-decoder/src/text/draft_projection.cpp#L464)<!-- prefix: "work.read_at" --> · [Draft dispatch](../../model-qwen-decoder/src/text/draft_projection.cpp#L285)<!-- prefix: "void DraftPr" --> · [Grouped eligibility](../src/text/gqa/draft_attention.cu#L414)<!-- prefix: "std::optiona" --> · [Multistage split](../src/text/gqa_decode_split.cu#L980)<!-- prefix: "cudaError_t " -->
+On B200, a scored draft wave with exactly 16 rows can launch one grouped online split read and combine per rank outside CUDA capture. Public TP2 submits the same wave to both draft shards. Each rank uses its two local KV heads, while an unsharded draft uses four. Every row must have a zero-based position of at least 32,768, a visible length of at most 262,144, readable pages, aligned buffers, and enough existing scratch. Rows in a group must agree on KV width. Shorter waves, capture, and clean declines use four-row packets or smaller tails. CUDA errors propagate. [Ranked proposal wave](../../model-qwen-decoder/src/decoder_tp.cpp#L252)<!-- prefix: "MtpDraftRequ" --> · [Per-rank draft read](../../model-qwen-decoder/src/text/draft_projection.cpp#L464)<!-- prefix: "work.read_at" --> · [Draft dispatch](../../model-qwen-decoder/src/text/draft_projection.cpp#L285)<!-- prefix: "void DraftPr" --> · [Grouped eligibility](../src/text/gqa/draft_attention.cu#L414)<!-- prefix: "std::optiona" --> · [Multistage split](../src/text/gqa_decode_split.cu#L980)<!-- prefix: "cudaError_t " -->
 
 The scoped TP2 width-16 probe exercises ranked drafting with mixed prompt lengths from 127 to 32,771 tokens, including three lanes at or above 32,768. The direct short-prefill fixture exercises scalar draft attention. To verify the grouped long route, compare proposals, committed IDs, and restored state against four-row execution on 16 eligible long B200 TP2 lanes and confirm one grouped read on each rank. Also cover partial waves and clean decline. [Scalar draft fixture](../tests/mxfp8_gqa_short_prefill_check.cu#L83)<!-- prefix: "check(decode" -->
 
@@ -70,20 +70,6 @@ Supplemental legacy fixtures matched 835,584 BF16 output bytes and exposed two n
 
 Canonical receipts are under `artifacts/generalization/mini-profile/compact-842267cb.XcmaAudS`.
 
-
-### Compensated short reader on the public wire
-
-Hot raw-token SSE phases on B200 measured the following parent / compensated / pinned vLLM results.
-
-| Native width and sampler | P90 score, output tok/s/user | Output tok/s/chip |
-| --- | ---: | ---: |
-| TP1 × 8 sampled | 28.299 / 35.012 / 43.392 | 291.200 / 397.812 / 372.307 |
-| TP1 × 8 greedy | 51.895 / 51.499 / 45.572 | 442.545 / 503.262 / 434.759 |
-| TP2 × 16 sampled | 37.003 / 42.369 / 87.752 | 277.220 / 327.592 / 678.027 |
-| TP2 × 16 greedy | 53.832 / 49.034 / 149.551 | 420.977 / 384.747 / 1194.920 |
-
-The sampled phases improved against the native parent. TP2 greedy lost score and throughput despite earlier first tokens. [Builds, threshold regressions, cache state and token differences](long-paged-decode.md#compensated-short-target-gqa-wire-controls)
-
 ### Shared KV reads for long K4 packets
 
 Under the full-context policy, a 20-row eager packet can share reads across four distinct caches and page tables, with five consecutive positions in one 64-token chunk per request. Every zero-based position is 32,768–40,959, with readable KV, alignment and valid scratch. Each request/KV-head/split CTA shares staged K/V and scales across five rows, with independent masks and partials. Other packets use ordinary split. [Packet dispatch](../src/text/gqa/target_split.cu#L228)<!-- prefix: "if (count ==" --> · [Eligibility](../src/text/gqa_decode_split.cu#L838)<!-- prefix: "bool make_re" --> · [Causal operands](../src/text/gqa_decode_split.cu#L811)<!-- prefix: "if (chunk < " -->
@@ -114,7 +100,7 @@ Complete tiles skip visibility checks. Tails mask later keys per row. At fixed s
 | Failure | Result |
 | --- | --- |
 | Clean shared-score OOM | Remember the failure. Long singleton steps use direct eager attention, and short replay stays eligible. Other allocation errors reach recovery. [Allocation fallback](../../model-qwen-decoder/src/text/decoder_graph.cpp#L10)<!-- prefix: "ExactGqaWork" --> |
-| Recoverable graph rejection | Drain, destroy graph handles, and disable replay for the rejected shape. Eager may use the retained scores. Teardown drains and destroys graphs before freeing the buffer. [Graph recovery](../../execution-cuda/src/cuda_resources.cpp#L728)<!-- prefix: "bool Allocat" --> · [Teardown](../../execution-cuda/src/cuda_resources.cpp#L424)<!-- prefix: "CleanupError" --> |
+| Recoverable graph rejection | Drain, destroy graph handles, and disable replay for the rejected shape. Eager may use the retained scores. Teardown drains and destroys graphs before freeing the buffer. [Graph recovery](../../execution-cuda/src/cuda_resources.cpp#L656)<!-- prefix: "bool Allocat" --> · [Teardown](../../execution-cuda/src/cuda_resources.cpp#L373)<!-- prefix: "CleanupError" --> |
 | 20-row shared reader decline | Clean decline or recognized optional setup/launch rejection falls back for this packet. Later packets may retry. A pending or distinct recorded CUDA error blocks fallback and stays recorded. Clear only a matching recorded status. The returned status wins on hard failure. [Rejection handling](../src/text/gqa_decode_split.cu#L878)<!-- prefix: "std::optiona" --> |
 | Eager long-reader decline | Clean device, shared-memory or tensor-map setup decline uses packet split on already appended KV, before gating. Pending errors and failed setup, reader or combine calls propagate without retry. A recorded terminal status wins over a nonterminal returned status. [Long setup](../src/text/gqa_decode_long.cu#L893)<!-- prefix: "std::optiona" --> · [Fallback after append](../../model-qwen-decoder/src/text/gqa/verify_batch.cpp#L301)<!-- prefix: "if (const au" --> · [Status precedence](../src/text/gqa_decode_long.cu#L815)<!-- prefix: "cudaError_t " --> |
 
@@ -136,7 +122,7 @@ The ranked narrow and wide route checks passed. The production reader and combin
 
 ### TP2 16×5 nine-split operator probe
 
-On a B200, check launch order and geometry at the first-position bounds for 16×5. Require 16 splits for 79 rows and for sequences outside either bound, plus one ordinary row below the band. Cover nonconsecutive positions, graph bindings and constraints, and rerun the 8×5 coverage. Compare 9 and 18 splits against FP64 with guarded scratch. At first position 34,768, isolated reader plus combine took 263.0933 µs at 18 splits and 239.9573 µs at 9. The split count changes rounding. [Wide route cases](../../model-qwen-decoder/tests/decoder/long_decode_routes.cpp#L358)<!-- prefix: "void check_m" --> · [Launch checks](../../model-qwen-decoder/tests/decoder/long_decode_routes.cpp#L817)<!-- prefix: "static void " -->
+On a B200, check launch order and geometry at the first-position bounds for 16×5. Require 16 splits for 79 rows and for sequences outside either bound, plus one ordinary row below the band. Cover nonconsecutive positions, graph bindings and constraints, and rerun the 8×5 coverage. Compare 9 and 18 splits against FP64 with guarded scratch. At first position 34,768, isolated reader plus combine took 263.0933 µs at 18 splits and 239.9573 µs at 9. The split count changes rounding. [Wide route cases](../../model-qwen-decoder/tests/decoder/long_decode_routes.cpp#L358)<!-- prefix: "void check_m" --> · [Launch checks](../../model-qwen-decoder/tests/decoder/long_decode_routes.cpp#L812)<!-- prefix: "static void " -->
 
 ### K/V producer remap probe
 
@@ -144,11 +130,11 @@ On two B200s, compare winners, acceptance, both rank states, and scoring-rank ca
 
 ### Ordered single-row attention checks
 
-Build both binaries with the [long decode runbook](../../model-qwen-decoder/tests/decoder/README.md#wide-long-context-decode). Set `serial_ids` to a whitespace-delimited file of at least 9,216 valid checkpoint token IDs. Keep the reserved B200 and the `out` and `checkpoint` settings from that runbook. For the checkpoint fixture, start an isolated [LMCache daemon](../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) on the same GPU with namespace `sglang`.
+Build both binaries with the [long decode runbook](../../model-qwen-decoder/tests/decoder/README.md#wide-long-context-decode). Set `serial_ids` to a whitespace-delimited file of at least 9,216 valid checkpoint token IDs. Keep the reserved B200 and the `out` and `checkpoint` settings from that runbook.
 
 ```bash
 CUDA_VISIBLE_DEVICES="$GPU_UUID" "$out/bin/long-decode-check" serial
-CUDA_VISIBLE_DEVICES="$GPU_UUID" LMCACHE_SOCKET="$LMCACHE_SOCKET" \
+CUDA_VISIBLE_DEVICES="$GPU_UUID" \
     "$out/bin/long-decode-routes" "$checkpoint" --serial-prefill "$serial_ids"
 ```
 

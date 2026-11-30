@@ -3,7 +3,7 @@
 #include "sglang/sequence_cache/detail/provider_methods.h"
 
 #include <cstring>
-#include <algorithm>
+#include <iterator>
 #include <stdexcept>
 
 namespace sglang::cache {
@@ -61,18 +61,6 @@ constinit const SglangSequenceCacheV1 api{
     .key = key,
     .matches_rank = matches_rank,
     .same_prefix = same_prefix,
-    .create_lmcache = create_lmcache,
-    .retain_lmcache = retain_lmcache,
-    .release_lmcache = release_lmcache,
-    .lmcache_ready = lmcache_ready,
-    .lmcache_lookup = lmcache_lookup,
-    .lmcache_lookup_prefix = lmcache_lookup_prefix,
-    .lmcache_prepare = lmcache_prepare,
-    .lmcache_store_prepared = lmcache_store_prepared,
-    .lmcache_transfer = lmcache_transfer,
-    .lmcache_metrics = lmcache_metrics,
-    .lmcache_reset = lmcache_reset,
-    .lmcache_world_size = lmcache_world_size,
     .create_pool = create_pool,
     .release_pool = release_pool,
     .pool_identity = pool_identity,
@@ -82,8 +70,6 @@ constinit const SglangSequenceCacheV1 api{
     .pool_commit_lookup = pool_commit_lookup,
     .pool_reserve_pages = pool_reserve_pages,
     .pool_reserve_checkpoint = pool_reserve_checkpoint,
-    .pool_notify = pool_notify,
-    .pool_wait_checkpoint = pool_wait_checkpoint,
     .pool_publish_pages = pool_publish_pages,
     .pool_publish_checkpoint = pool_publish_checkpoint,
     .pool_stats = pool_stats,
@@ -137,7 +123,7 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 
     #ifdef SGLANG_SEQUENCE_CACHE_CUDA
-constexpr SglangDependencyV1 cuda_dependencies[]{{"sglang.execution.cuda", "^1.0.0"}};
+constexpr SglangDependencyV1 cuda_dependencies[]{{"sglang.execution.cuda", "^2.0.0"}};
 constexpr const SglangDependencyV1* dependencies = cuda_dependencies;
 constexpr std::size_t dependency_count = std::size(cuda_dependencies);
     #else
@@ -149,7 +135,7 @@ constexpr SglangPluginV1 descriptor{
     .abi_version = SGLANG_PLUGIN_ABI_V1,
     .struct_size = sizeof(SglangPluginV1),
     .name = "sequence-cache",
-    .version = "1.0.1",
+    .version = "2.0.0",
     .capabilities = capabilities,
     .capability_count = 1,
     .dependencies = dependencies,

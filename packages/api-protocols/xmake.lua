@@ -69,7 +69,7 @@ target_end()
 
 target("sglang-api-protocols")
     set_kind("shared")
-    set_version("1.0.0")
+    set_version("2.0.0")
     set_values("sglang.plugin.name", "api-protocols")
     set_targetdir("$(builddir)/packages/api-protocols")
     add_rules("sglang.plugin")

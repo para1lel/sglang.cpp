@@ -18,7 +18,7 @@ def main() -> None:
     fields = grammars() | {
         "response_format": (response_format(schema), response_format({"type": "null"}), "null"),
     }
-    run(arguments(), fields, validate)
+    run(arguments(allow_resident_cache=True), fields, validate)
 
 
 if __name__ == "__main__":

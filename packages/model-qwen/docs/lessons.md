@@ -40,9 +40,9 @@ The TP2 constructor loaded sharded target layers on both devices and assigned MT
 
 Validation checked the target communicator and rank identity. Output agreement and target collectives could therefore pass with draft state and proposal work confined to one rank.
 
-For a sharded draft policy, prove which weights each rank loads and which useful draft work each rank executes. Check proposal, acceptance and rejection repair, and committed KV on both ranks. Check cold seeding and restoration of the same endpoint from LMCache. Use controls that expose missing peer draft work and stale peer state. Report draft topology separately from target topology and measure its memory and latency costs. [Optimized route verification rules](../../../.agents/skills/coding-mode/SKILL.md#prepare-the-candidate)
+For a sharded draft policy, prove which weights each rank loads and which useful draft work each rank executes. Check proposal, acceptance and rejection repair, and committed KV on both ranks. Compare cold seeding with a restore of the same GPU-resident endpoint. Use controls that expose missing peer draft work and stale peer state. Report draft topology separately from target topology and measure its memory and latency costs. [Optimized route verification rules](../../../.agents/skills/coding-mode/SKILL.md#prepare-the-candidate)
 
-**Correction verified in scoped checks.** The TP2 draft runs shard-local proposals and repairs on both ranks. Mixed greedy and sampled fixtures recorded useful proposal and repair rows on rank 1, including rank-1 vocabulary winners. A restart control restored both ranks’ draft state. Missing-rank controls exercised draft-only and target-GQA-only reuse, with matching seeded continuation. [Ranked draft contract](../../parallel-runtime/docs/serving/tp2.md#two-rank-wide-verification) · [Restart checks](../../sequence-cache/docs/prefix-cache.md#verification)
+**Correction verified in scoped checks.** The TP2 draft runs shard-local proposals and repairs on both ranks. Mixed greedy and sampled fixtures recorded useful proposal and repair rows on rank 1, including rank-1 vocabulary winners. [Ranked draft contract](../../parallel-runtime/docs/serving/tp2.md#two-rank-wide-verification) · [Resident reuse checks](../../sequence-cache/docs/prefix-cache.md#verification)
 
 ## L016 · A sampled packet tail needed scalar scratch
 

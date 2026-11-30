@@ -67,10 +67,6 @@ void BatchService::notify_abort() const {
     api_->notify_abort(capability_.context);
 }
 
-void BatchService::stop_cache_restores() const noexcept {
-    api_->stop_cache_restores(capability_.context);
-}
-
 void BatchService::quiesce() const {
     SglangErrorV1 error{};
     check_scheduler_status(api_->quiesce(capability_.context, &error), error);

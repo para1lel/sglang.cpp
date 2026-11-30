@@ -29,7 +29,6 @@ CASE_FIELD_COUNT = 7
 MAX_DRAFT_DEPTH = 4
 BASELINE_GROUP_CAP = 4
 TWO_RANKS = 2
-SHARDED_DRAFT_HEADS = 2
 MIN_REPLAYS = 2
 MIN_VERIFY_ROWS = 2
 TIMING_REPETITIONS = 3
@@ -39,11 +38,10 @@ Step = tuple[int, int, int, int, int, int, int, int, float, int, int, int, int, 
 Lane = tuple[int, int, int, int, int, int, int, list[int]]
 Steps = dict[int, Step]
 Lanes = dict[int, dict[int, Lane]]
-Restores = dict[tuple[int, int], tuple[int, ...]]
+Prefill = dict[int, int]
 Memory = dict[tuple[str, int, int], tuple[int, int, int]]
 Budgets = dict[int, tuple[int, int]]
-Planes = dict[tuple[int, str, int], tuple[int, int, int]]
-Run = tuple[Case, Steps, Lanes, Restores, Memory, dict[int, list[int]], dict[int, int]]
+Run = tuple[Case, Steps, Lanes, Prefill, Memory, dict[int, list[int]], dict[int, int]]
 Api = tuple[str, int, int, int, int]
 Grid = tuple[int, int, int]
 Node = tuple[int, int, int, int, int, int, str, Grid]
@@ -80,11 +78,52 @@ def need(condition: object, message: str, *details: object) -> None:
         raise ValueError((message, *details))
 
 
+def parse_step(fields: list[str], expected_step: int, line: str) -> tuple[int, Step]:
+    step, selected, k0, verify, rows, vl, vr, begin, end = map(int, fields[1:10])
+    usec = float(fields[10])
+    request, workspace, fused, fused_rows, fused_collectives, two_shot = map(int, fields[11:17])
+    need(
+        step == expected_step and selected and not (k0 & verify or (k0 | verify) & ~selected),
+        "Invalid replay mask or step sequence",
+        line,
+    )
+    need(
+        math.isfinite(usec)
+        and usec >= 0
+        and (end > begin or end == begin == 0)
+        and (step == 0 or usec > 0),
+        "Invalid step timestamps",
+        line,
+    )
+    if step == 0:
+        need(
+            not any((begin, end, k0, verify, fused, fused_rows, fused_collectives, two_shot)),
+            "Prompt prefill reported decode trace activity",
+            line,
+        )
+    return step, (
+        selected,
+        k0,
+        verify,
+        rows,
+        vl,
+        vr,
+        begin,
+        end,
+        usec,
+        request,
+        workspace,
+        fused,
+        fused_rows,
+        fused_collectives,
+        two_shot,
+    )
+
+
 def read_run(path: Path) -> Run:
     case = None
-    steps, lanes, restores, memory, budgets = {}, defaultdict(dict), {}, {}, {}
+    steps, lanes, prefill, memory, budgets = {}, defaultdict(dict), {}, {}, {}
     devices = {}
-    planes = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         fields = line.split("\t")
         kind = fields[0]
@@ -92,38 +131,8 @@ def read_run(path: Path) -> Run:
             need(case is None and len(fields) == CASE_FIELD_COUNT, "Invalid run identity", line)
             case = (*map(int, fields[1:4]), *fields[4:])
         elif kind == "step":
-            step, selected, k0, verify, rows, vl, vr, begin, end = map(int, fields[1:10])
-            usec = float(fields[10])
-            request, workspace, fused, fused_rows, fused_collectives, two_shot = map(
-                int, fields[11:17]
-            )
-            need(
-                step == len(steps) and selected and not (k0 & verify or (k0 | verify) & ~selected),
-                "Invalid replay mask or step sequence",
-                line,
-            )
-            need(
-                math.isfinite(usec) and usec > 0 and (end > begin or end == begin == 0),
-                "Invalid step timestamps",
-                line,
-            )
-            steps[step] = (
-                selected,
-                k0,
-                verify,
-                rows,
-                vl,
-                vr,
-                begin,
-                end,
-                usec,
-                request,
-                workspace,
-                fused,
-                fused_rows,
-                fused_collectives,
-                two_shot,
-            )
+            step, stats = parse_step(fields, len(steps), line)
+            steps[step] = stats
         elif kind == "lane":
             step, slot, position, drafted, accepted, verified, repair, boundary, finished, *ids = (
                 map(int, fields[1:])
@@ -143,18 +152,13 @@ def read_run(path: Path) -> Run:
                 finished,
                 ids,
             )
-        elif kind == "restore":
-            slot, rank, *layout = map(int, fields[1:])
-            need((slot, rank) not in restores, "Duplicate synthetic restore", line)
-            restores[slot, rank] = tuple(layout)
-        elif kind == "plane":
-            _, slot, family, rank, pages, payload, scale_bytes = fields
-            key = (int(slot), family, int(rank))
-            need(key not in planes, "Duplicate physical restore plane", line)
-            planes[key] = (int(pages), int(payload), int(scale_bytes))
+        elif kind == "prefill":
+            slot, rows = map(int, fields[1:])
+            need(not steps and slot == len(prefill) and rows > 0, "Invalid prompt prefill", line)
+            prefill[slot] = rows
         elif kind == "admit":
             slot, length, budget = map(int, fields[1:])
-            need(slot not in budgets, "Duplicate synthetic admission", line)
+            need(slot not in budgets, "Duplicate admission", line)
             budgets[slot] = (length, budget)
         elif kind == "device":
             rank, device = map(int, fields[1:])
@@ -174,55 +178,11 @@ def read_run(path: Path) -> Run:
             )
             memory[key] = (int(request), int(available), int(total))
     need(case and steps and len(budgets) == case[1], "Incomplete inference process", str(path))
-    check_restoration(path, case, budgets, restores, planes)
+    expected_prefill = {slot: length for slot, (length, _) in budgets.items()}
+    need(prefill == expected_prefill, "Prefill rows differ from admissions", str(path), prefill)
     check_memory(path, case[0], memory, steps)
     output = check_output(path, case, steps, lanes, budgets)
-    return case, steps, lanes, restores, memory, output, devices
-
-
-def check_restoration(
-    path: Path,
-    case: Case,
-    budgets: Budgets,
-    restores: Restores,
-    planes: Planes,
-) -> None:
-    world, _, depth, _, _, _ = case
-    expected_ranks = {(slot, rank) for slot in budgets for rank in range(world)}
-    need(set(restores) == expected_ranks, "Restore omitted a rank or lane", str(path))
-    expected_planes = set()
-    for (slot, rank), (target, heads, draft, draft_heads) in restores.items():
-        need(
-            target == budgets[slot][0] - 2 and heads == 4 // world,
-            "Unexpected target restore coverage",
-            restores,
-        )
-        if depth:
-            checkpoint = (target // 64) * 64
-            need(
-                (draft == checkpoint - 1 and draft_heads in (SHARDED_DRAFT_HEADS, 4))
-                or (world == TWO_RANKS and rank == 1 and draft == 0),
-                "Invalid draft coverage",
-                restores,
-            )
-        else:
-            need(draft == 0, "Target-only request received draft state", restores)
-        for family, rows, kv_heads in (("target", target, heads), ("draft", draft, draft_heads)):
-            if rows:
-                key = (slot, family, rank)
-                expected_planes.add(key)
-                pages, payload, scale_bytes = planes.get(key, (0, 0, 0))
-                need(
-                    pages * 128 >= rows
-                    and payload == kv_heads * 128 * 256
-                    and scale_bytes == kv_heads * 128 * 8,
-                    "Invalid physical restore geometry",
-                    str(path),
-                    key,
-                    rows,
-                    planes.get(key),
-                )
-    need(set(planes) == expected_planes, "Unexpected physical restore plane", str(path))
+    return case, steps, lanes, prefill, memory, output, devices
 
 
 def check_memory(path: Path, world: int, memory: Memory, steps: Steps) -> None:
@@ -355,6 +315,8 @@ def replay_receipt(run: Run, trace: Trace, *, candidate: bool = False) -> Replay
     routes: dict[int, Execution] = {}
     for index, stats in steps.items():
         selected, k0, verify, _, _, vr, start, end, _, _, _, fused, fr, fc, two_shot = stats
+        if index == 0:
+            continue
         need(start and end > start, "Trace clocks were absent", case, index)
         api = [call for call in apis if start <= call[3] <= end]
         launch = {corr for name, corr, code, _, _ in api if code == 0 and LAUNCH.match(name)}
@@ -378,10 +340,8 @@ def replay_receipt(run: Run, trace: Trace, *, candidate: bool = False) -> Replay
             )
         if capture:
             capture_steps.append(index)
-        if (
-            index > 0
-            and replay_mask != selected
-            and any(not node[0] and WARM_TARGET.search(node[6]) for node in current)
+        if replay_mask != selected and any(
+            not node[0] and WARM_TARGET.search(node[6]) for node in current
         ):
             warm_steps.append(index)
         if reported:
@@ -393,7 +353,7 @@ def replay_receipt(run: Run, trace: Trace, *, candidate: bool = False) -> Replay
                 dict(Counter(node[3] for node in completed)),
             )
             need(
-                index > 0 and (world == 1 or not depth or fused > 0),
+                world == 1 or not depth or fused > 0,
                 "Replay receipt does not identify the verifier submission",
                 case,
                 index,
@@ -444,19 +404,9 @@ def replay_receipt(run: Run, trace: Trace, *, candidate: bool = False) -> Replay
 
 
 def check_reuse(run: Run, receipt: Replay, graph_ids: Counter[int], *, candidate: bool) -> None:
-    case, _, _, restores, _, _, _ = run
-    world, width, depth, route, _, _ = case
+    case, _, _, _, _, _, _ = run
+    world, width, _, route, _, _ = case
     full_steps = receipt["full_steps"]
-    if candidate and depth and world == TWO_RANKS:
-        need(
-            all(
-                draft == target - 1 and draft_heads == SHARDED_DRAFT_HEADS
-                for target, _, draft, draft_heads in restores.values()
-            ),
-            "TP2 synthetic restore did not bind both physical draft shards",
-            case,
-            restores,
-        )
     if candidate and route == "graph":
         capture = receipt["capture_steps"]
         need(
@@ -608,6 +558,7 @@ def validate(directory: Path, *, trace_only: bool = False) -> dict[str, object]:
                     need(
                         run[0] == observed[0]
                         and run[2] == observed[2]
+                        and run[3] == observed[3]
                         and run[5] == observed[5]
                         and list(run[1]) == list(observed[1])
                         and all(
@@ -627,19 +578,19 @@ def validate(directory: Path, *, trace_only: bool = False) -> dict[str, object]:
             dict(graph[5]),
         )
         need(
-            dict(eager[2]) == dict(graph[2]),
-            "Replay changed lane transitions",
+            eager[2] == graph[2] and eager[3] == graph[3],
+            "Replay changed prompt prefill or lane transitions",
             version,
-            dict(eager[2]),
-            dict(graph[2]),
+            eager[2:4],
+            graph[2:4],
         )
     baseline = evidence["baseline"]["eager"][0]
     candidate = evidence["candidate"]["eager"][0]
     need(
-        baseline[0] == candidate[0] and baseline[5] == candidate[5],
-        "Candidate changed baseline output or case identity",
-        dict(baseline[5]),
-        dict(candidate[5]),
+        baseline[0] == candidate[0] and baseline[3] == candidate[3] and baseline[5] == candidate[5],
+        "Candidate changed baseline output, prompt prefill, or case identity",
+        (baseline[0], baseline[3], baseline[5]),
+        (candidate[0], candidate[3], candidate[5]),
     )
     if trace_only:
         return {
@@ -680,7 +631,7 @@ def validate(directory: Path, *, trace_only: bool = False) -> dict[str, object]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Check frozen synthetic graph evidence")
+    parser = argparse.ArgumentParser(description="Check graph generalization evidence")
     parser.add_argument("directory", type=Path)
     parser.add_argument("--trace-only", action="store_true")
     args = parser.parse_args()

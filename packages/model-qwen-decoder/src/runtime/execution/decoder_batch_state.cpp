@@ -175,22 +175,16 @@ DecoderBatch::State::~State() {
         disable();
 }
 
-RequestBlockCache* DecoderBatch::State::request_cache(const DecoderOptions& request) {
-    if (prefix_pool)
-        return residency.resident() ? &storage->retired : nullptr;
-    if (request.publish_prefix_checkpoints && request.store_prefix) {
-        storage->retired.enable_detached_reclamation();
-        return &storage->retired;
-    }
+RequestBlockCache* DecoderBatch::State::request_cache() {
     return residency.resident() ? &storage->retired : nullptr;
 }
 
 RequestBlockCache* DecoderBatch::State::peer_request_cache(const Lane& lane) {
-    if (!lane.checkpoints())
+    if (!lane.resident_prefix)
         return nullptr;
     auto& retired = storage->peer_retired;
     if (!retired)
-        retired.emplace(tp->peer_device, false, true);
+        retired.emplace(tp->peer_device);
     return &*retired;
 }
 
@@ -214,15 +208,8 @@ void DecoderBatch::State::fail_step(bool recoverable) {
         return;
     }
     drain("Drain failed decoder batch step");
-    for (auto& lane : storage->slots) {
-        if (lane && lane->prefix && lane->prefix->active()) {
-            lane->prefix->discard = true;
-        } else {
-            retire(lane);
-        }
-    }
-    if (prefix_pool)
-        prefix_pool->notify_released();
+    for (auto& lane : storage->slots)
+        retire(lane);
 }
 
 std::optional<Lane>& DecoderBatch::State::slot_at(int slot) {

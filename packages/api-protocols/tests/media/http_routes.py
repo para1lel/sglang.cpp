@@ -465,7 +465,7 @@ def main(args: argparse.Namespace) -> None:
         assert ordinary(args, port, "media-k1", content) == (expected, prompt)
     for label, options in (
         ("continuous", ["--max-active", "2", "--prefix-cache-entries", "0"]),
-        ("cached", ["--max-active", "1", "--lmcache-socket", str(args.lmcache_socket)]),
+        ("cached", ["--max-active", "1"]),
     ):
         with serve(args, label, *options) as (port, log):
             if label == "cached":
@@ -592,8 +592,7 @@ def cache_info(args: argparse.Namespace, port: int, label: str, *, enabled: bool
     info = json.loads(raw)
     assert status == HTTPStatus.OK, info
     assert info["prefix_cache_entries"] == 0, info
-    assert info["lmcache_enabled"] is enabled, info
-    assert info["lmcache_available"] is enabled, info
+    assert info["resident_prefix_cache"] is enabled, info
     return info
 
 
@@ -606,6 +605,7 @@ def server_policy(args: argparse.Namespace, port: int, label: str, *, enabled: b
         "mtp_steps": 4,
         "max_running_requests": 8,
         "max_num_batched_tokens": 32768,
+        "gpu_memory_utilization": 0.92,
         "enable_multimodal": True,
         "fp8_prefill": "tensor-core",
         "paired_prefill": True,
@@ -887,10 +887,7 @@ def feature_complete(args: argparse.Namespace) -> None:
             assert isinstance(reply, dict)
             label_controls.append(reply)
 
-    with serve(args, "feature-default", "--lmcache-socket", str(args.lmcache_socket)) as (
-        port,
-        log,
-    ):
+    with serve(args, "feature-default") as (port, log):
         server_policy(args, port, "default", enabled=True)
         cache = Controls(port, args.evidence)
         cache.reset("feature-reset")
@@ -922,17 +919,10 @@ if __name__ == "__main__":
     parser.add_argument("server", type=Path)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("evidence", type=Path)
-    parser.add_argument(
-        "--lmcache-socket",
-        type=lambda value: Path(value).absolute(),
-        help="Dedicated LMCache daemon socket",
-    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--mixed-service", action="store_true")
     modes.add_argument("--feature-complete", action="store_true")
     args = parser.parse_args()
-    if not args.mixed_service and not args.lmcache_socket:
-        parser.error("--lmcache-socket is required for the default and --feature-complete modes")
     if args.feature_complete:
         feature_complete(args)
     elif args.mixed_service:

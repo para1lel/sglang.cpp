@@ -1,15 +1,10 @@
 #include "sglang/runtime/server/batch_session.h"
 #include "sglang/runtime/server/batch_executor.h"
 
+#include <stdexcept>
+#include <utility>
+
 namespace sglang::server {
-
-DecoderBatchPrefixUpdate BatchSession::poll_prefix([[maybe_unused]] int slot) {
-    return {};
-}
-
-bool BatchSession::prefix_restore_waiting([[maybe_unused]] int slot) const {
-    return false;
-}
 
 int BatchSession::admit_model(int slot, std::vector<int>&& prompt, const DecoderOptions& options,
                               const SglangModelConstraintV1* constraint,

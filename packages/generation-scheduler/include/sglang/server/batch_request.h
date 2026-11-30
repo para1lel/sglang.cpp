@@ -19,18 +19,14 @@ TextStopFactory make_native_text_stop(std::shared_ptr<const NativeTextStops> sto
 
 struct BatchMetrics {
     DecoderPrefixCacheStats cache;
-    int cache_capacity = 0;
     std::uint64_t prompt_tokens = 0;
     std::uint64_t generation_tokens = 0;
     std::uint64_t prefill_requests = 0;
-    LmCacheMetrics lmcache;
     decoder::TpArCounters tp_ar;
     bool tp_ar_present = false;
     std::uint64_t resident_admission_retries = 0;
     std::uint64_t mailbox_grace_timeouts = 0;
     int admission_waiting_for_capacity = 0;
-    int admission_waiting_for_lookup = 0;
-    int admission_waiting_for_restore = 0;
 };
 
 struct BatchRuntimeState {

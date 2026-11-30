@@ -26,10 +26,6 @@ class SingleDeviceBatchSession final : public BatchSession {
     void cancel(int slot) override {
         batch_.cancel(slot);
     }
-    DecoderBatchPrefixUpdate poll_prefix(int slot) override {
-        return batch_.poll_prefix(slot);
-    }
-
     Steps advance_chunked(const Selection& selected, [[maybe_unused]] std::span<const int> order,
                           DecoderBatchStepStats* stats) override {
         return batch_.advance_chunked(selected, stats);
@@ -41,9 +37,6 @@ class SingleDeviceBatchSession final : public BatchSession {
     DecoderPrefixCacheStats prefix_cache_stats() const override {
         return batch_.prefix_cache_stats();
     }
-    bool prefix_backup_pending() const override {
-        return batch_.prefix_backup_pending();
-    }
     void reset_prefix_cache() override {
         batch_.reset_prefix_cache();
     }
@@ -54,9 +47,6 @@ class SingleDeviceBatchSession final : public BatchSession {
 
     void release_retired_allocations() override {
         batch_.release_retired_allocations();
-    }
-    bool prefix_restore_waiting(int slot) const override {
-        return batch_.prefix_restore_waiting(slot);
     }
 
   private:
@@ -82,17 +72,17 @@ void SingleDeviceBatchExecutor::start(Ready ready, Process process) {
             std::optional<SingleDeviceBatchSession> session;
             try {
                 const auto& config = options();
-                session.emplace(*decoder_, DecoderBatchOptions{
-                                               config.cuda_graphs,
-                                               config.max_active,
-                                               config.prefix_cache_entries,
-                                               config.max_num_batched_tokens,
-                                               std::numeric_limits<std::size_t>::max(),
-                                               config.tp_verification_graphs,
-                                               config.resident_prefix_cache,
-                                               config.prefix_gqa_pages,
-                                               config.prefix_gdn_slots,
-                                           });
+                const DecoderBatchOptions batch_config{
+                    .cuda_graphs = config.cuda_graphs,
+                    .max_lanes = config.max_active,
+                    .max_num_batched_tokens = config.max_num_batched_tokens,
+                    .resident_memory_limit = std::numeric_limits<std::size_t>::max(),
+                    .tp_verification_graphs = config.tp_verification_graphs,
+                    .resident_prefix_cache = config.resident_prefix_cache,
+                    .prefix_gqa_pages = config.prefix_gqa_pages,
+                    .prefix_gdn_slots = config.prefix_gdn_slots,
+                };
+                session.emplace(*decoder_, batch_config);
                 ready(*session);
             } catch (...) {
                 launched.set_exception(std::current_exception());

@@ -9,7 +9,7 @@
 #include "sglang/decoder_verify.h"
 #include "sglang/decoder_prefill.h"
 #include "sglang/runtime/model/decoder_batch_lane.h"
-#include "sglang/runtime/model/decoder_batch_checkpoint.h"
+#include "sglang/runtime/cache/prefix_residency.h"
 #include "sglang/text/mtp/draft_depth.h"
 #include "sglang/text/mtp/tc_vocab.h"
 #include "sglang/mxfp8_gqa.h"
@@ -112,52 +112,26 @@ struct DecoderBatch::State {
     void commit_step_lane(std::optional<Lane>& active, DecoderBatchStep& result, int rows);
     void prefill(const PrefillRows& rows, DecoderBatchStepStats& stats,
                  const PrefillCheckpointBatch& checkpoints);
-    void publish_decode_pages(Lane& lane, DecoderBatchStep& result, bool& publishing);
     void retire(std::optional<Lane>& lane, bool publish_generated_pages = false) const;
-    void finish_lane(std::optional<Lane>& lane, DecoderBatchStep& result, bool& publishing);
-    bool submit_decode_pages(Lane& lane, std::shared_ptr<void>& reservation);
-    void store_prefix(Lane& lane, int end, std::shared_ptr<void> reservation,
-                      const PrefillCheckpoint* local = nullptr,
-                      const PrefillCheckpoint* peer = nullptr);
+    void finish_lane(std::optional<Lane>& lane, DecoderBatchStep& result) const;
     void plan_prefill_checkpoints(Lane& lane);
-    void publish_prefill_tails(const PrefillRows& rows);
-    void publish_prefill_checkpoint(Lane& lane, const PrefillCheckpoint& local,
-                                    const PrefillCheckpoint* peer);
     void configure_checkpoint_loans(const Lane& lane);
     ResidentPrefixRead prepare_resident_read(const Lane& lane) const;
-    void register_prefix_restore(Lane& lane, const PrefixCacheRead& read,
-                                 const PrefixSnapshots& snapshots,
-                                 const PrefixRestoreExtent* extent = nullptr) const;
     void apply_resident_read(Lane& lane, const ResidentPrefixRead& hit);
-    void initialize_resident_prefix(Lane& lane);
-    bool stage_resident_restore(Lane& lane) const;
-    void complete_prefix_restore(Lane& lane, const PrefixDeviceTransfer& command, bool transferred);
-    void finish_resident_restore(Lane& lane, bool transferred);
-    void repair_resident_restore(Lane& lane, const PrefixDeviceLayout& layout,
-                                 bool target_transferred, bool draft_transferred) const;
     void restore_resident_checkpoint(Lane& lane, const PrefixSnapshots& snapshots) const;
-    void publish_resident_pages(Lane& lane, int target_rows, int draft_rows, bool include_tail,
-                                const PrefixRestoreExtent* backed = nullptr) const;
+    void publish_resident_pages(Lane& lane, int target_rows, int draft_rows,
+                                bool include_tail) const;
     void publish_resident_decode_pages(Lane& lane) const;
-    void publish_prefill_checkpoint_at(Lane& lane, const PrefillCheckpointBatch& batch, int slot,
-                                       int end);
     struct PrefillCheckpointBatch {
         std::array<PrefillCheckpointList, decoder_batch_max_lanes> local;
         std::array<PrefillCheckpointList, decoder_batch_max_lanes> peer;
         std::array<int, decoder_batch_max_lanes> counts{};
         std::array<int, decoder_batch_max_lanes> retained{};
-        const PrefixPrefillPool* blocked_pool = nullptr;
-        std::size_t blocked_capacity = 0;
-        std::size_t blocked_count = 0;
-        bool blocked_resident = false;
-        bool require(const PrefixPrefillPool& pool, std::size_t capacity, std::size_t count);
     };
     void publish_resident_prefill(const PrefillRows& rows, PrefillCheckpointBatch& entries);
     PrefillCheckpointBatch prepare_prefill_checkpoints(PrefillRows& rows);
-    bool prepare_lane_checkpoints(const Lane& lane, int slot, PrefillCheckpointBatch& batch,
+    void prepare_lane_checkpoints(const Lane& lane, int slot, PrefillCheckpointBatch& batch,
                                   int& rows);
-    void acquire_prefill_checkpoint(PrefillCheckpointBatch& batch, int slot, int end,
-                                    std::size_t capacity);
     void finish_restore(Lane& lane, int restored);
     void score(int slot, Lane& lane, Workspace& work, bool logits_ready, bool decode);
     void speculate_group(const PrefillRows& verification_rows, int& next_slot, Steps& results,
@@ -184,7 +158,7 @@ struct DecoderBatch::State {
                         Steps& results);
     std::array<std::size_t, 2> reserve(int prompt, DecoderOptions& request,
                                        std::size_t extra_bytes) const;
-    RequestBlockCache* request_cache(const DecoderOptions& request);
+    RequestBlockCache* request_cache();
     RequestBlockCache* peer_request_cache(const Lane& lane);
     void validate_admission(DecoderOptions& options, const std::vector<int>& prompt,
                             bool multimodal) const;
@@ -192,7 +166,6 @@ struct DecoderBatch::State {
     [[noreturn]] void fail_admission(const CudaError& error, std::optional<Lane>& lane);
     void initialize(Lane& lane, int slot, ResidentPrefixRead& reuse);
     void initialize_request_workspace(Lane& lane, int slot);
-    void initialize_prefix(Lane& lane, ResidentPrefixRead& reuse);
     void drain(const char* operation, std::optional<Lane>* lane = nullptr);
     void fail_step(bool recoverable);
     std::optional<Lane>& slot_at(int slot);
@@ -211,12 +184,9 @@ struct DecoderBatch::State {
     Allocations execution;
     Decoder::TpRuntime* tp = nullptr;
     std::unique_ptr<TpDriver> tp_driver;
-    PrefixPrefillPool prefill_checkpoints;
-    PrefixPrefillPool peer_prefill_checkpoints;
     std::uint8_t* wide_mtp_activation = nullptr;
     DraftDepthScratch draft_depth;
     DecoderPrefixCacheStats prefix_stats;
-    std::shared_ptr<std::atomic_uint64_t> acknowledged_stores;
     int wide_mtp_capacity = 0;
     int wide_mtp_limit = 0;
     std::byte* sampling_workspace = nullptr;

@@ -4,11 +4,9 @@
 
 namespace sglang::server {
 
-SchedulerService::SchedulerService(SglangSchedulerConfigV1 config,
-                                   const std::optional<decoder::LmCacheConfig>& lmcache,
-                                   SchedulerProviders providers)
+SchedulerService::SchedulerService(SglangSchedulerConfigV1 config, SchedulerProviders providers)
     : config_(config), providers_(providers),
-      engine_(make_model_batch_service(providers, config_, lmcache)) {
+      engine_(make_model_batch_service(providers, config_)) {
 }
 
 void SchedulerService::begin(int slot) {
@@ -52,8 +50,8 @@ const void* SchedulerService::model_instance() const noexcept {
 }
 
 ModelCacheKeys SchedulerService::cache_keys(const SglangModelMediaV1* media) const {
-    return config_.lmcache_enabled != 0 ? make_model_cache_keys(providers_, media)
-                                        : ModelCacheKeys{};
+    return config_.prefix_cache_enabled != 0 ? make_model_cache_keys(providers_, media)
+                                             : ModelCacheKeys{};
 }
 
 BatchService& SchedulerService::engine() const noexcept {

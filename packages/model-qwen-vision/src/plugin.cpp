@@ -137,7 +137,7 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 
 constexpr SglangDependencyV1 dependencies[]{
-    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^1.0.0"},
+    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
     {SGLANG_OPS_SM100_CAPABILITY, "^1.0.0"},
 };
 
@@ -145,7 +145,7 @@ const SglangPluginV1 plugin{
     SGLANG_PLUGIN_ABI_V1,
     sizeof(SglangPluginV1),
     "model-qwen-vision",
-    SGLANG_QWEN_VISION_VERSION,
+    "2.0.0",
     capabilities,
     std::size(capabilities),
     dependencies,
@@ -156,7 +156,6 @@ const SglangPluginV1 plugin{
     nullptr,
     nullptr,
 };
-
 }
 
 extern "C" [[gnu::visibility("default")]] const SglangPluginV1* sglang_plugin_v1() {

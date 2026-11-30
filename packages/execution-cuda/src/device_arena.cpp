@@ -174,14 +174,6 @@ std::size_t DeviceArena::cache_available_bytes() {
     return query(owner_, api_.cache_available, "Measure available CUDA arena cache bytes");
 }
 
-ArenaAddress DeviceArena::export_address(const void* pointer, std::size_t bytes) const {
-    ArenaAddress address{};
-    SglangErrorV1 error{};
-    check_arena(api_.export_address(owner_, pointer, bytes, &address, &error), error,
-                "Export CUDA arena address");
-    return address;
-}
-
 SglangCacheMemoryV1 DeviceArena::cache_memory() const {
     SglangCacheMemoryV1 memory{};
     api_.cache_memory(owner_, &memory, nullptr);

@@ -23,9 +23,9 @@ Apply the shared [streaming diagnostics](../../../docs/performance.md#streaming-
 
 ### GPU pool engineering checks
 
-Use the [prefix cache fixtures](../../sequence-cache/docs/prefix-cache.md#verification) at TP1 and TP2. Check cold prefill, HBM-only reuse, mixed-tier restore, and CPU reload on the same token history. Hold one TP2 STORE reply to verify that the backup stays pending until both ranks acknowledge it.
+Use the [prefix cache fixtures](../../sequence-cache/docs/prefix-cache.md#verification) at TP1 and TP2. Compare cold prefill, resident reuse, and prefill after eviction on the same token history.
 
-Check physical device allocations and frees in the server and daemon from readiness to shutdown start. Count IPC maps and module-static symbols separately. Retain the route receipts and exported trace.
+Check physical device allocations and frees from readiness to shutdown start. Count module-static symbols separately. Retain the route receipts and exported trace.
 
 ### Operator qualification
 
@@ -72,5 +72,3 @@ Run [native correctness checks](development.md#verification) separately from tim
 Collect kernel, scheduler, queue, and utilization diagnostics separately. Record the collection method and link each change to its measured bottleneck. [Native scheduler samples](../../sequence-cache/docs/prefix-cache.md#native-http-controls)
 
 Retain the run manifest, commands, environment, fixture hashes, raw samples, and failures in ignored `artifacts/` storage. A missing counter is unavailable. A missing baseline, failed correctness check, or changed workload leaves that performance claim open.
-
-The campaign directory `artifacts/pool-w6/campaign/official-b0596c25eab5-59748dd6424d/` contains the saved streams, clock receipts, and placements. The independent replay record is `artifacts/pool-w6/verification/audit-formal-digest-b0596c25eab5.json`.

@@ -18,23 +18,6 @@ struct SglangCudaArenaV1 {
 namespace sglang::execution {
 namespace {
 
-struct ReadyEvent {
-    ReadyEvent() = default;
-    ReadyEvent(const ReadyEvent&) = delete;
-    ReadyEvent& operator=(const ReadyEvent&) = delete;
-    ReadyEvent(ReadyEvent&&) = delete;
-    ReadyEvent& operator=(ReadyEvent&&) = delete;
-
-    ~ReadyEvent() {
-        if (event != nullptr)
-            arena->report_cleanup_error(cudaEventDestroy(event));
-    }
-
-    std::shared_ptr<Arena> arena;
-    cudaEvent_t event = nullptr;
-    std::atomic_size_t references{1};
-};
-
 template <typename Handle> void retain(void* context) noexcept {
     static_cast<Handle*>(context)->references.fetch_add(1, std::memory_order_relaxed);
 }
@@ -112,23 +95,6 @@ void cache_quarantine(void* context) noexcept {
     static_cast<SglangCudaArenaV1*>(context)->arena->quarantine();
 }
 
-int cache_export(void* const context, const void* pointer, size_t bytes,
-                 SglangCacheExportV1* result, SglangErrorV1* error) noexcept {
-    return invoke(error, [&] {
-        const auto& arena = *static_cast<SglangCudaArenaV1*>(context)->arena;
-        const auto address = arena.export_address(pointer, bytes);
-        cudaIpcMemHandle_t handle{};
-        on_device(arena.device(), [&] {
-            check(cudaIpcGetMemHandle(&handle, address.base), "Export CUDA arena backing");
-        });
-        static_assert(sizeof(handle) == sizeof(result->allocation.handle));
-        std::memcpy(result->allocation.handle, &handle, sizeof(handle));
-        result->allocation.bytes = address.bytes;
-        result->offset = address.offset;
-        result->base = reinterpret_cast<uintptr_t>(address.base);
-    });
-}
-
 int cache_copy(void* const context, void* to, size_t to_pitch, const void* from, size_t from_pitch,
                size_t width, size_t height, void* stream, SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
@@ -141,29 +107,6 @@ int cache_copy(void* const context, void* to, size_t to_pitch, const void* from,
     });
 }
 
-int cache_ready(void* context, uint8_t* device, uint8_t* event, SglangCacheRefV1* ready,
-                SglangErrorV1* error) noexcept {
-    return invoke(error, [&] {
-        auto receipt = std::make_unique<ReadyEvent>();
-        receipt->arena = static_cast<SglangCudaArenaV1*>(context)->arena;
-        const int id = receipt->arena->device();
-        cudaDeviceProp properties{};
-        cudaIpcEventHandle_t handle{};
-        on_device(id, [&] {
-            check(cudaGetDeviceProperties(&properties, id), "Read CUDA cache device UUID");
-            check(cudaEventCreateWithFlags(&receipt->event,
-                                           cudaEventInterprocess | cudaEventDisableTiming),
-                  "Create CUDA cache readiness event");
-            check(cudaEventRecord(receipt->event, cudaStreamPerThread),
-                  "Record CUDA cache readiness event");
-            check(cudaIpcGetEventHandle(&handle, receipt->event), "Export CUDA cache event");
-        });
-        std::memcpy(device, &properties.uuid, sizeof(properties.uuid));
-        std::memcpy(event, &handle, sizeof(handle));
-        *ready = {receipt.release(), retain<ReadyEvent>, release<ReadyEvent>};
-    });
-}
-
 void cache_memory(SglangCudaArenaV1* arena, SglangCacheMemoryV1* memory,
                   uint64_t* identity) noexcept {
     if (memory != nullptr) {
@@ -173,9 +116,7 @@ void cache_memory(SglangCudaArenaV1* arena, SglangCacheMemoryV1* memory,
             cache_allocate,
             cache_deallocate,
             cache_quarantine,
-            cache_export,
             cache_copy,
-            cache_ready,
         };
     }
     if (identity != nullptr)
@@ -235,11 +176,6 @@ int32_t invoke_query(SglangCudaArenaV1* arena, size_t* output, SglangErrorV1* er
     return invoke(error, [&] { *output = ((*arena->arena).*query)(); });
 }
 
-int32_t export_address(SglangCudaArenaV1* arena, const void* pointer, size_t bytes,
-                       SglangCudaArenaAddressV1* address, SglangErrorV1* error) noexcept {
-    return invoke(error, [&] { *address = arena->arena->export_address(pointer, bytes); });
-}
-
 int32_t checkpoint_loan_memory(SglangCudaArenaV1* const* arenas, size_t count,
                                SglangCacheLoanMemoryV1* out, SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
@@ -294,7 +230,6 @@ constexpr SglangCudaArenaApiV1 api{
     invoke_query<&Arena::available_bytes>,
     [](SglangCudaArenaV1* arena) { return arena->arena->cache_capacity(); },
     invoke_query<&Arena::cache_available_bytes>,
-    export_address,
     cache_memory,
     checkpoint_loan_memory,
     loan_stats,

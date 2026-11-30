@@ -4,7 +4,6 @@
 #include "sglang/text/prefill_attn_sm100.h"
 
 #include <array>
-#include <functional>
 #include <memory>
 
 namespace sglang::decoder {
@@ -57,7 +56,6 @@ struct PrefillGrant {
     MtpDraftRequest* draft = nullptr;
     const MediaPrefill* media = nullptr;
     const PromptLogprobCapture* scores = nullptr;
-    const std::function<void(int)>* checkpoint = nullptr;
     PrefillCheckpoints checkpoints{};
 };
 

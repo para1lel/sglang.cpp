@@ -83,8 +83,8 @@ To serve on two reserved B200s, set `GPU_UUIDS` to their comma-separated UUIDs i
 rank order and run `CUDA_VISIBLE_DEVICES="$GPU_UUIDS" host ./build/bin/sglang-server --tp 2`.
 Use `GET /server_info` to verify the effective configuration. [Server information](packages/api-protocols/docs/native-model-info.md#server-information)
 
-Native serves with GPU-resident prefix reuse by default. Pass an absolute
-`--lmcache-socket` to opt into CPU offload. [Native prefix cache](packages/sequence-cache/docs/prefix-cache.md) · [LMCache setup](packages/sequence-cache/docs/serving/lmcache.md)
+The server reuses GPU-resident prefixes by default. The GPU memory fraction defaults to `0.92`.
+Use `--gpu-memory-utilization` to set a different fraction. [Native prefix cache](packages/sequence-cache/docs/prefix-cache.md)
 
 ## API and performance
 

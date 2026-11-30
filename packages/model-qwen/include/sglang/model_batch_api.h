@@ -4,25 +4,19 @@
 #include "sglang/model_api.h"
 
 #define SGLANG_MODEL_BATCH_CAPABILITY "sglang.model.batch"
-#define SGLANG_MODEL_BATCH_VERSION "1.0.0"
+#define SGLANG_MODEL_BATCH_VERSION "2.0.0"
 
 #ifdef __cplusplus
 using SglangModelFinishV1 = int32_t;
 #else
 typedef struct SglangModelBatchSessionV1 SglangModelBatchSessionV1;
 typedef struct SglangCacheKeysV1 SglangCacheKeysV1;
-typedef struct SglangLmCacheV1 SglangLmCacheV1;
-typedef struct SglangCacheTransferV1 SglangCacheTransferV1;
-typedef struct SglangCacheReadV1 SglangCacheReadV1;
 typedef struct SglangModelLogprobV1 SglangModelLogprobV1;
 typedef struct SglangModelTokenLogprobsV1 SglangModelTokenLogprobsV1;
 typedef struct SglangModelLogitBiasV1 SglangModelLogitBiasV1;
 typedef struct SglangModelOptionsV1 SglangModelOptionsV1;
-typedef struct SglangModelPrefixResultV1 SglangModelPrefixResultV1;
-typedef struct SglangModelPrefixCompletionV1 SglangModelPrefixCompletionV1;
 typedef struct SglangModelRequestV1 SglangModelRequestV1;
 typedef struct SglangModelBatchOptionsV1 SglangModelBatchOptionsV1;
-typedef struct SglangModelPrefixUpdateV1 SglangModelPrefixUpdateV1;
 typedef struct SglangModelStepV1 SglangModelStepV1;
 typedef struct SglangModelStepStatsV1 SglangModelStepStatsV1;
 typedef struct SglangModelCacheStatsV1 SglangModelCacheStatsV1;
@@ -37,9 +31,6 @@ typedef int32_t SglangModelFinishV1;
 
 struct SglangModelBatchSessionV1;
 struct SglangCacheKeysV1;
-struct SglangLmCacheV1;
-struct SglangCacheTransferV1;
-struct SglangCacheReadV1;
 
 #define SGLANG_MODEL_FINISH_NONE INT32_C(0)
 #define SGLANG_MODEL_FINISH_LENGTH INT32_C(1)
@@ -100,18 +91,6 @@ inline constexpr uint32_t SGLANG_MODEL_PREFIX_RETENTION_TAG = 0x43200000;
 inline constexpr uint32_t SGLANG_MODEL_PREFIX_RETENTION_MASK = 0x0007ffff;
 #endif
 
-struct SglangModelPrefixResultV1 {
-    int32_t ready;
-    int32_t restored;
-    int32_t attention_only;
-};
-
-struct SglangModelPrefixCompletionV1 {
-    void* context;
-    int (*poll)(const void*, SglangModelPrefixResultV1*, SglangErrorV1*);
-    void (*release)(void*);
-};
-
 struct SglangModelRequestV1 {
     SglangModelTokensV1 prompt;
     SglangModelOptionsV1 options;
@@ -119,12 +98,8 @@ struct SglangModelRequestV1 {
     const void* callback_context;
     int32_t (*text_stop)(const void*, SglangModelTokensV1, int32_t);
     int32_t (*claim_completion)(const void*);
-    const SglangCacheReadV1* prefix_read;
     const SglangCacheKeysV1* const* cache_keys;
     size_t cache_key_count;
-    const SglangLmCacheV1* cache_group;
-    int (*restore_prefix)(const void*, const SglangCacheTransferV1*, SglangModelPrefixCompletionV1*,
-                          SglangErrorV1*);
     const void* model_instance;
 };
 
@@ -136,11 +111,6 @@ struct SglangModelBatchOptionsV1 {
     int32_t resident_prefix_cache;
     int32_t prefix_gqa_pages;
     int32_t prefix_gdn_slots;
-};
-
-struct SglangModelPrefixUpdateV1 {
-    int32_t pending;
-    int32_t restored;
 };
 
 struct SglangModelStepV1 {
@@ -161,7 +131,6 @@ struct SglangModelStepV1 {
     size_t prompt_logprob_count;
     const double* label_logprobs;
     size_t label_logprob_count;
-    int32_t prefix_pending;
 };
 
 #ifdef __cplusplus
@@ -213,16 +182,10 @@ struct SglangModelCacheStatsV1 {
     int32_t gqa_page_capacity;
     int32_t gdn_slot_capacity;
     int32_t draft_pages;
-    int32_t pending_backups;
     uint64_t gqa_resident_hits;
     uint64_t gqa_resident_tokens;
     uint64_t gdn_resident_hits;
     uint64_t gdn_resident_tokens;
-    uint64_t backups_started;
-    uint64_t backups_completed;
-    uint64_t backups_failed;
-    uint64_t backed_evictions;
-    uint64_t unbacked_evictions;
 };
 
 struct SglangModelDeviceV1 {
@@ -308,9 +271,6 @@ struct SglangModelBatchV1 {
     int (*admit)(SglangModelBatchSessionV1*, int32_t, const SglangModelRequestV1*, int32_t*,
                  SglangErrorV1*);
     int (*cancel)(SglangModelBatchSessionV1*, int32_t, SglangErrorV1*);
-    int (*poll_prefix)(SglangModelBatchSessionV1*, int32_t, SglangModelPrefixUpdateV1*,
-                       SglangErrorV1*);
-    int (*prefix_restore_waiting)(const SglangModelBatchSessionV1*, int32_t);
     int (*advance)(SglangModelBatchSessionV1*, uint64_t, const int32_t*, size_t,
                    SglangModelStepSinkV1, void*, SglangModelStepStatsV1*, SglangErrorV1*);
     int (*request_device_allocation_bytes)(const SglangModelBatchSessionV1*, size_t*,
@@ -318,7 +278,6 @@ struct SglangModelBatchV1 {
     int (*release_retired_allocations)(SglangModelBatchSessionV1*, SglangErrorV1*);
     int (*prefix_cache_stats)(const SglangModelBatchSessionV1*, SglangModelCacheStatsV1*,
                               SglangErrorV1*);
-    int (*prefix_backup_pending)(const SglangModelBatchSessionV1*);
     int (*reset_prefix_cache)(SglangModelBatchSessionV1*, SglangErrorV1*);
     int (*available)(const SglangModelBatchSessionV1*);
     const void* (*instance_identity)(const void*);

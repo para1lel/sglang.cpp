@@ -102,15 +102,6 @@ int PrefixSlab::capacity() const {
     return state_->slots;
 }
 
-int PrefixSlab::available() const {
-    const std::scoped_lock lock(state_->mutex);
-    return static_cast<int>(state_->free.size());
-}
-
-int PrefixSlab::layers() const {
-    return state_->layers;
-}
-
 int PrefixSlab::devices() const {
     return static_cast<int>(state_->ranks.size());
 }

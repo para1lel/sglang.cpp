@@ -4,7 +4,7 @@
 #include "sglang/core/plugin_api.h"
 
 #define SGLANG_CUDA_EXECUTION_CAPABILITY "sglang.execution.cuda"
-#define SGLANG_CUDA_EXECUTION_VERSION "1.0.0"
+#define SGLANG_CUDA_EXECUTION_VERSION "2.0.0"
 
 struct SglangCudaExecutionV1;
 struct SglangCudaStreamV1;
@@ -13,7 +13,6 @@ struct SglangCudaGraphV1;
 struct SglangCudaGraphExecV1;
 struct SglangCudaArenaV1;
 struct SglangCacheMemoryV1;
-struct SglangCudaArenaAddressV1;
 struct SglangCudaArenaApiV1;
 struct SglangCacheLoanMemoryV1;
 struct SglangCudaArenaLoanStatsV1;
@@ -29,19 +28,12 @@ typedef struct SglangCudaGraphV1 SglangCudaGraphV1;
 typedef struct SglangCudaGraphExecV1 SglangCudaGraphExecV1;
 typedef struct SglangCudaArenaV1 SglangCudaArenaV1;
 typedef struct SglangCacheMemoryV1 SglangCacheMemoryV1;
-typedef struct SglangCudaArenaAddressV1 SglangCudaArenaAddressV1;
 typedef struct SglangCudaArenaApiV1 SglangCudaArenaApiV1;
 typedef struct SglangCacheLoanMemoryV1 SglangCacheLoanMemoryV1;
 typedef struct SglangCudaArenaLoanStatsV1 SglangCudaArenaLoanStatsV1;
 typedef struct SglangCudaRowsV1 SglangCudaRowsV1;
 typedef struct SglangCudaRowPairV1 SglangCudaRowPairV1;
 #endif
-
-struct SglangCudaArenaAddressV1 {
-    void* base;
-    size_t bytes;
-    size_t offset;
-};
 
 struct SglangCudaArenaLoanStatsV1 {
     size_t available_bytes;
@@ -80,8 +72,6 @@ struct SglangCudaArenaApiV1 {
     int32_t (*available)(SglangCudaArenaV1* arena, size_t* bytes, SglangErrorV1* error);
     size_t (*cache_capacity)(SglangCudaArenaV1* arena);
     int32_t (*cache_available)(SglangCudaArenaV1* arena, size_t* bytes, SglangErrorV1* error);
-    int32_t (*export_address)(SglangCudaArenaV1* arena, const void* pointer, size_t bytes,
-                              SglangCudaArenaAddressV1* address, SglangErrorV1* error);
     void (*cache_memory)(SglangCudaArenaV1* arena, SglangCacheMemoryV1* memory, uint64_t* identity);
     int32_t (*checkpoint_loan_memory)(SglangCudaArenaV1* const* arenas, size_t count,
                                       SglangCacheLoanMemoryV1* out, SglangErrorV1* error);

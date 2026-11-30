@@ -51,7 +51,8 @@ void usage(std::ostream& output) {
            << "                       [--min-p P] [--seed INTEGER]\n"
            << "                       [--warmup N] [--repeats N] [--checkpoint DIR] [--device N]\n"
            << "                       [--tp N] (1 or 2; default 1)\n"
-           << "                       [--gpu-memory-utilization FRACTION] (default 0.88)\n"
+           << "                       [--gpu-memory-utilization FRACTION] (default "
+           << sglang::decoder::default_gpu_memory_utilization << ")\n"
            << "The checkpoint defaults to /data0/shared/Qwen3.8-27B-FP8. "
               "Device is a CUDA ordinal.\n"
            << "Prompt IDs may be separated by commas or whitespace. Results are written as JSON.\n";

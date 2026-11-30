@@ -129,8 +129,8 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 
 constexpr SglangDependencyV1 dependencies[]{
-    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^1.0.0"}, {SGLANG_PARALLEL_CAPABILITY, "^1.0.0"},
-    {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^1.0.0"}, {SGLANG_QWEN_VISION_CAPABILITY, "^1.0.0"},
+    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"}, {SGLANG_PARALLEL_CAPABILITY, "^1.0.0"},
+    {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^2.0.0"}, {SGLANG_QWEN_VISION_CAPABILITY, "^1.0.0"},
     {SGLANG_QWEN_SAMPLING_CAPABILITY, "^1.0.0"},  {SGLANG_OPS_SM100_CAPABILITY, "^1.0.0"},
 };
 
@@ -138,7 +138,7 @@ const SglangPluginV1 plugin{
     SGLANG_PLUGIN_ABI_V1,
     sizeof(SglangPluginV1),
     "model-qwen-decoder",
-    "1.0.0",
+    SGLANG_QWEN_DECODER_VERSION,
     capabilities,
     std::size(capabilities),
     dependencies,
@@ -149,7 +149,6 @@ const SglangPluginV1 plugin{
     nullptr,
     nullptr,
 };
-
 }
 
 Runtime::Runtime(RuntimeSettings settings, const Providers& bindings, uint64_t startup_ns)

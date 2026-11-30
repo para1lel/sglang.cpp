@@ -1,5 +1,6 @@
 #include "sglang/runtime/cache/prefix_payload.h"
 
+#include <array>
 #include <stdexcept>
 
 namespace sglang::decoder {

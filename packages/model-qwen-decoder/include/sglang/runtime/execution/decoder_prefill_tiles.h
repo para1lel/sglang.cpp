@@ -155,7 +155,6 @@ struct GdnPrefillCheckpoints {
 PrefillCheckpoints prefill_checkpoints(const PrefillGrant& grant);
 void capture_prefill_checkpoints(const PrefillGrant& grant, const TileBuffers* work, int offset,
                                  cudaStream_t stream);
-void publish_prefill_checkpoints(const PrefillGrant& grant);
 
 void capture_prefill_scores(const DecoderModel& model, const PrefillGrant& grant,
                             const TileBuffers* buffers, int offset, cudaStream_t stream);

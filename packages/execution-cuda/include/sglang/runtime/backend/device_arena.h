@@ -10,9 +10,7 @@
 
 namespace sglang::decoder {
 
-inline constexpr double default_gpu_memory_utilization = 0.88;
-
-using ArenaAddress = SglangCudaArenaAddressV1;
+inline constexpr double default_gpu_memory_utilization = 0.92;
 
 class DeviceArena {
   public:
@@ -47,7 +45,6 @@ class DeviceArena {
     std::size_t available_bytes();
     std::size_t cache_capacity() const;
     std::size_t cache_available_bytes();
-    ArenaAddress export_address(const void* pointer, std::size_t bytes = 1) const;
     SglangCacheMemoryV1 cache_memory() const;
     uint64_t identity() const;
     bool loan_stats(SglangCudaArenaLoanStatsV1& stats);

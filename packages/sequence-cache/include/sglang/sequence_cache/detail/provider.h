@@ -1,6 +1,5 @@
 #pragma once
 
-#include "sglang/sequence_cache/detail/lmcache_group.h"
 #include "sglang/sequence_cache/detail/residency.h"
 
 #include <atomic>
@@ -45,10 +44,4 @@ struct SglangCacheKeysV1 : sglang::cache::ProviderRef {
     SglangCacheKeysV1(sglang::cache::Provider& provider,
                       std::shared_ptr<sglang::cache::PrefixCacheKeys> keys);
     std::shared_ptr<sglang::cache::PrefixCacheKeys> keys;
-};
-
-struct SglangLmCacheV1 : sglang::cache::ProviderRef {
-    SglangLmCacheV1(sglang::cache::Provider& provider,
-                    std::shared_ptr<sglang::cache::LmCacheGroup> cache);
-    std::shared_ptr<sglang::cache::LmCacheGroup> cache;
 };

@@ -872,22 +872,6 @@ const PrefixPages& MtpDraftRequest::resident_prefix_pages() const {
     return state_->resident_pages;
 }
 
-const std::vector<std::int32_t>& MtpDraftRequest::prefix_physical_pages() const {
-    return state_->memory.transfers().logical_pages;
-}
-
-Mxfp8KvCache MtpDraftRequest::prefix_cache_view(int rows, bool storing) const {
-    if (state_->failed || rows < 0 || rows >= state_->capacity ||
-        (storing ? rows > state_->prefix : state_->prefix != 0)) {
-        throw std::logic_error("Invalid MTP prefix view extent");
-    }
-    return state_->cache;
-}
-
-const Allocations& MtpDraftRequest::prefix_cache_memory() const {
-    return state_->memory;
-}
-
 void MtpDraftRequest::commit_restored_prefix(int rows) {
     state_->prefix = rows;
 }

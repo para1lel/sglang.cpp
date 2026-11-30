@@ -1,7 +1,6 @@
 #include "sglang/runtime/cache/prefix_residency.h"
 
 #include "sglang/runtime/backend/device_arena.h"
-#include "sglang/runtime/cache/lmcache_group.h"
 #include "sglang/runtime/cache/prefix_cache_layout.h"
 #include "sglang/runtime/cache/prefix_snapshot.h"
 
@@ -284,10 +283,7 @@ bool PrefixResidency::enable_checkpoint_loans(std::span<const int> devices) {
     auto& state = *state_;
     if (state.loans_enabled)
         return true;
-    if (devices.empty() || devices.size() > SGLANG_SEQUENCE_CACHE_MAX_RANKS ||
-        state.api->struct_size < sizeof(SglangSequenceCacheV1) ||
-        state.api->pool_set_checkpoint_loans == nullptr ||
-        state.api->pool_restore_checkpoint_loan == nullptr)
+    if (devices.empty() || devices.size() > SGLANG_SEQUENCE_CACHE_MAX_RANKS)
         return false;
     std::array<std::shared_ptr<DeviceArena>, SGLANG_SEQUENCE_CACHE_MAX_RANKS> arenas;
     for (std::size_t rank = 0; rank < devices.size(); ++rank) {
@@ -346,32 +342,19 @@ void PrefixResidency::commit_lookup(const ResidentPrefixRead& result, const Pref
                        error);
 }
 
-void PrefixResidency::notify_released() {
-    state_->api->pool_notify(state_->pool.get());
-}
-
-PrefixSnapshots PrefixResidency::reserve_checkpoint(bool* transfer_pending) {
+PrefixSnapshots PrefixResidency::reserve_checkpoint() {
     ResidentResult result{state_->api, {}};
-    int32_t pending = 0;
     SglangErrorV1 error{};
-    const auto status = state_->api->pool_reserve_checkpoint(
-        state_->pool.get(), transfer_pending != nullptr ? &pending : nullptr, &result,
-        ResidentResult::receive, &error);
+    const auto status = state_->api->pool_reserve_checkpoint(state_->pool.get(), &result,
+                                                             ResidentResult::receive, &error);
     if (status == SGLANG_CACHE_LOAN_ERROR)
         throw CheckpointLoanError(error.message);
     check_cache_status(status, error);
-    if (transfer_pending != nullptr)
-        *transfer_pending = pending != 0;
     return std::move(result.read.gdn);
 }
 
-void PrefixResidency::wait_for_checkpoint() {
-    state_->api->pool_wait_checkpoint(state_->pool.get());
-}
-
-void PrefixResidency::publish_pages(const PrefixRankKeys& keys,
-                                    const std::shared_ptr<const LmCacheGroup>& io,
-                                    ResidentPrefixPageRange range, bool draft, bool backed) {
+void PrefixResidency::publish_pages(const PrefixRankKeys& keys, ResidentPrefixPageRange range,
+                                    bool draft) {
     if (range.pages == nullptr || range.end <= range.begin)
         return;
     const auto count = ((range.end - 1) / mxfp8_page_size) + 1 - (range.begin / mxfp8_page_size);
@@ -380,15 +363,13 @@ void PrefixResidency::publish_pages(const PrefixRankKeys& keys,
     const SglangCachePageRangeV1 input{pages.data(), pages.size(), range.begin, range.end};
     SglangErrorV1 error{};
     check_cache_status(state_->api->pool_publish_pages(state_->pool.get(), handles.data(),
-                                                       keys.size(), io ? io->handle() : nullptr,
-                                                       &input, static_cast<int32_t>(draft),
-                                                       static_cast<int32_t>(backed), &error),
+                                                       keys.size(), &input,
+                                                       static_cast<int32_t>(draft), &error),
                        error);
 }
 
-void PrefixResidency::publish_checkpoint(const PrefixRankKeys& keys,
-                                         const std::shared_ptr<const LmCacheGroup>& io, int end,
-                                         const PrefixSnapshots& snapshots, bool backed) {
+void PrefixResidency::publish_checkpoint(const PrefixRankKeys& keys, int end,
+                                         const PrefixSnapshots& snapshots) {
     if (!snapshots.front())
         return;
     const auto handles = cache_keys(keys);
@@ -403,21 +384,15 @@ void PrefixResidency::publish_checkpoint(const PrefixRankKeys& keys,
         std::ranges::copy(snapshot->sizes(), slot.bytes);
     }
     SglangErrorV1 error{};
-    check_cache_status(
-        state_->api->pool_publish_checkpoint(state_->pool.get(), handles.data(), keys.size(),
-                                             io ? io->handle() : nullptr, end, slots.data(),
-                                             static_cast<int32_t>(backed), &error),
-        error);
+    check_cache_status(state_->api->pool_publish_checkpoint(state_->pool.get(), handles.data(),
+                                                            keys.size(), end, slots.data(), &error),
+                       error);
 }
 
 SglangCachePoolStatsV1 PrefixResidency::stats() const {
     SglangCachePoolStatsV1 values{};
     state_->api->pool_stats(state_->pool.get(), &values);
     return values;
-}
-
-bool PrefixResidency::backup_pending() const {
-    return stats().pending_backups != 0;
 }
 
 void PrefixResidency::reset() {

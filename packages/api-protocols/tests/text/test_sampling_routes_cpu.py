@@ -624,18 +624,13 @@ class Routes(CpuTextContract):
                 status, headers, data = wire(self.port, "HEAD", encoded)
                 self.assertEqual((status, headers["Allow"], data), (405, "GET", b""))
 
-    def unavailable_lmcache_flags(self) -> tuple[str, str]:
-        runtime = Path(self.enterContext(TemporaryDirectory(prefix="sglang-socket-", dir="/tmp")))
-        return "--lmcache-socket", str(runtime / "missing.sock")
-
     def test_cuda_graph_launch_defaults_and_eager_override(self) -> None:
-        check_cache_launch(self, self.unavailable_lmcache_flags())
+        check_cache_launch(self)
 
-    def test_mtp_launch_depth_with_lmcache(self) -> None:
-        socket_flag = self.unavailable_lmcache_flags()
+    def test_mtp_launch_depth_with_resident_prefix_cache(self) -> None:
         cases = (
-            ("lmcache", socket_flag, 4),
-            ("lmcache-target-only", (*socket_flag, "--mtp-k", "0"), 0),
+            ("default", (), 4),
+            ("target-only", ("--mtp-k", "0"), 0),
         )
         for name, flags, depth in cases:
             with self.subTest(name=name):
@@ -644,8 +639,6 @@ class Routes(CpuTextContract):
                     info = self.control(port, "/server_info")
                     self.assertEqual(info["mtp_steps"], depth)
                     self.assertIs(info["resident_prefix_cache"], expr2=True)
-                    self.assertIs(info["lmcache_enabled"], expr2=True)
-                    self.assertIs(info["lmcache_available"], expr2=False)
 
     def test_flush_cache_methods_and_timeout(self) -> None:
         flushed = (
@@ -669,16 +662,6 @@ class Routes(CpuTextContract):
                 self.assertIsNone(headers["Content-Type"])
         status, _, data = wire(self.port, "GET", "/flush_cache")
         self.assertEqual((status, data), (200, flushed))
-        with server(
-            self.binary,
-            self.checkpoint,
-            self.output / "flush-lmcache-unavailable.log",
-            *self.unavailable_lmcache_flags(),
-        ) as unavailable:
-            error = self.control(unavailable, "/flush_cache", status=503)
-            self.assertEqual(
-                error["error"]["message"], "LMCache namespace reset was not acknowledged"
-            )
         self.assert_redirect("POST", "/flush_cache%2F?timeout=%FF", "/flush_cache?timeout=%FF")
         status, headers, data = wire(self.port, "HEAD", "/flush_cache")
         self.assertEqual(

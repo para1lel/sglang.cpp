@@ -210,7 +210,7 @@ def run(
     pieces, _ = checkpoint_bytes(args.checkpoint / "tokenizer.json")
     validate = partial(validate_constraint, pieces, schema_validator)
     with serve(args, pieces) as http:
-        if args.lmcache_socket:
+        if args.resident_cache:
             assert args.width > 1
             assert args.graph
             check_prefix(http, fields, validate)
@@ -218,7 +218,7 @@ def run(
             check_mtp(http, args, fields, validate)
         (args.output / "summary.json").write_text(json.dumps(http.summary, ensure_ascii=True))
         candidate = http.summary
-    if not args.lmcache_socket and args.mtp:
+    if not args.resident_cache and args.mtp:
         control = Namespace(**(vars(args) | {"mtp": 0, "output": args.output / "k0"}))
         run(control, fields, schema_validator)
         expected = json.loads((control.output / "summary.json").read_text())
@@ -228,7 +228,7 @@ def run(
 
 
 def main() -> None:
-    run(arguments(), grammars())
+    run(arguments(allow_resident_cache=True), grammars())
 
 
 if __name__ == "__main__":

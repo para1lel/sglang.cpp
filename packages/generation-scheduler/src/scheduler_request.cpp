@@ -2,11 +2,9 @@
 
 #include "sglang/generation_scheduler/detail/scheduler_output.h"
 
-#include <algorithm>
 #include <limits>
 #include <span>
 #include <thread>
-#include <shared_mutex>
 #include <utility>
 
 namespace sglang::server {
@@ -17,28 +15,8 @@ constexpr std::uint32_t request_flags = SGLANG_SCHEDULER_INDEXED | SGLANG_SCHEDU
                                         SGLANG_SCHEDULER_ADMISSION_EVENT;
 constexpr auto no_match = std::numeric_limits<std::size_t>::max();
 
-struct BorrowedMedia {
-    std::shared_mutex mutex;
-    bool released = false;
-};
-
-ModelCacheKeys frame_cache_keys(const SchedulerService& service, const SglangModelMediaV1* media,
-                                const std::shared_ptr<BorrowedMedia>& borrow) {
-    auto keys = service.cache_keys(media);
-    if (!keys || media == nullptr)
-        return keys;
-    return [keys = std::move(keys), borrow](const std::vector<int>& tokens, std::string_view domain,
-                                            int world, int rank) {
-        const std::shared_lock lock(borrow->mutex);
-        if (borrow->released)
-            return std::shared_ptr<decoder::PrefixCacheKeys>{};
-        return keys(tokens, domain, world, rank);
-    };
-}
-
 struct RequestItem {
-    RequestItem(const SglangSchedulerItemV1& source, const SchedulerService& service,
-                const std::shared_ptr<BorrowedMedia>& borrow);
+    RequestItem(const SglangSchedulerItemV1& source, const SchedulerService& service);
 
     BatchPrompt prompt;
     std::unique_ptr<BatchRequestId> control;
@@ -59,8 +37,7 @@ TextStopFactory text_stop_factory(const SglangSchedulerItemV1& source) {
     };
 }
 
-RequestItem::RequestItem(const SglangSchedulerItemV1& source, const SchedulerService& service,
-                         const std::shared_ptr<BorrowedMedia>& borrow) {
+RequestItem::RequestItem(const SglangSchedulerItemV1& source, const SchedulerService& service) {
     if (source.options == nullptr || source.tokens == nullptr || source.token_count == 0)
         throw std::invalid_argument("Expected model options and prompt tokens");
     const std::span tokens(source.tokens, source.token_count);
@@ -74,7 +51,7 @@ RequestItem::RequestItem(const SglangSchedulerItemV1& source, const SchedulerSer
     prompt.model_media = {std::shared_ptr<void>{}, source.media};
     prompt.expanded_tokens = source.expanded_tokens;
     prompt.native_text_stop = text_stop_factory(source);
-    prompt.model_cache_keys = frame_cache_keys(service, source.media, borrow);
+    prompt.model_cache_keys = service.cache_keys(source.media);
 }
 
 bool has_flag(std::uint32_t flags, std::uint32_t flag) {
@@ -191,7 +168,6 @@ struct SglangSchedulerRequestV1 {
     int slot;
     std::uint32_t flags;
     std::vector<sglang::server::BatchPrompt> prompts;
-    std::shared_ptr<sglang::server::BorrowedMedia> media_borrow;
     std::vector<std::unique_ptr<sglang::server::BatchRequestId>> controls;
     sglang::server::RequestEvents events;
     std::jthread worker;
@@ -207,12 +183,8 @@ SglangSchedulerRequestV1::SglangSchedulerRequestV1(SchedulerService& owner,
 void SglangSchedulerRequestV1::start(std::span<const SglangSchedulerItemV1> items) {
     prompts.reserve(items.size());
     controls.reserve(items.size());
-    if (owner.config().lmcache_enabled != 0 &&
-        std::ranges::any_of(items, [](const auto& item) { return item.media != nullptr; })) {
-        media_borrow = std::make_shared<BorrowedMedia>();
-    }
     for (const auto& input : items) {
-        RequestItem item(input, owner, media_borrow);
+        RequestItem item(input, owner);
         prompts.push_back(std::move(item.prompt));
         controls.push_back(std::move(item.control));
     }
@@ -229,10 +201,6 @@ void SglangSchedulerRequestV1::run() noexcept {
         }
     } catch (...) {
         status = batch_exception(std::current_exception(), &error);
-    }
-    if (media_borrow) {
-        const std::scoped_lock lock(media_borrow->mutex);
-        media_borrow->released = true;
     }
     owner.complete(slot);
     events.finish(status, error);

@@ -281,4 +281,9 @@ struct SglangOpsSm100DecodeV1 {
                                   const SglangOpsSm100DecodeFp8ProjectionV1* gate,
                                   const SglangOpsSm100DecodeFp8ProjectionV1* up, int32_t width,
                                   void* stream);
+    int32_t (*prefill_peer_rms_quantize_rows)(const SglangOpsSm100ContextV1* context,
+                                              const SglangOpsSm100PrefillPeerNormRowV1* row,
+                                              const SglangOpsSm100Bf16* peer, int32_t rank,
+                                              int32_t rows, int32_t vector, int32_t launch,
+                                              void* stream);
 };

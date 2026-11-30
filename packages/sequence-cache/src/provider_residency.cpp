@@ -253,4 +253,38 @@ int pool_publish_checkpoint(const SglangCachePoolV1* pool, const SglangCacheKeys
     return current_failure(error);
 }
 
+int pool_set_checkpoint_loans(const SglangCachePoolV1* pool, const SglangCacheLoanMemoryV1* memory,
+                              SglangErrorV1* error) try {
+    if (pool == nullptr)
+        throw std::invalid_argument("Missing resident prefix pool");
+    if (memory != nullptr) {
+        const auto& ranks = pool->storage->identity.ranks;
+        if (memory->struct_size < sizeof(SglangCacheLoanMemoryV1) ||
+            memory->rank_count != ranks.size())
+            return SGLANG_CACHE_DECLINED;
+        for (std::size_t rank = 0; rank < ranks.size(); ++rank) {
+            if (ranks[rank].storage_owner == 0 ||
+                memory->storage_owners[rank] != ranks[rank].storage_owner)
+                return SGLANG_CACHE_DECLINED;
+        }
+    }
+    return pool->storage->residency.set_checkpoint_loans(memory) ? 0 : SGLANG_CACHE_DECLINED;
+} catch (...) {
+    return current_failure(error);
+}
+
+int pool_restore_checkpoint_loan(const SglangCachePoolV1* pool, SglangCacheCheckpointQueryV1 query,
+                                 int32_t minimum, const SglangCacheLoanRestoreRankV1* ranks,
+                                 int32_t* end, SglangErrorV1* error) try {
+    if (end == nullptr)
+        throw std::invalid_argument("Missing checkpoint loan endpoint output");
+    *end = 0;
+    if (pool == nullptr || ranks == nullptr || minimum < 0 || query.exact != 0)
+        throw std::invalid_argument("Invalid checkpoint loan restore arguments");
+    *end = pool->storage->residency.restore_checkpoint_loan(
+        rank_keys(*pool, query.keys, query.count), query.maximum, minimum, ranks);
+    return 0;
+} catch (...) {
+    return current_failure(error);
+}
 }

@@ -143,6 +143,7 @@ struct PrefixResidency::State {
     std::shared_ptr<SglangCachePoolV1> pool;
     std::shared_ptr<PrefixSlab> target;
     std::shared_ptr<PrefixSlab> draft;
+    bool loans_enabled = false;
 };
 
 PrefixResidency::State::State(SglangCapabilityV1 binding)
@@ -279,6 +280,62 @@ PrefixSnapshots PrefixResidency::find_checkpoint(const PrefixRankKeys& keys, int
     return std::move(result.read.gdn);
 }
 
+bool PrefixResidency::enable_checkpoint_loans(std::span<const int> devices) {
+    auto& state = *state_;
+    if (state.loans_enabled)
+        return true;
+    if (devices.empty() || devices.size() > SGLANG_SEQUENCE_CACHE_MAX_RANKS ||
+        state.api->struct_size < sizeof(SglangSequenceCacheV1) ||
+        state.api->pool_set_checkpoint_loans == nullptr ||
+        state.api->pool_restore_checkpoint_loan == nullptr)
+        return false;
+    std::array<std::shared_ptr<DeviceArena>, SGLANG_SEQUENCE_CACHE_MAX_RANKS> arenas;
+    for (std::size_t rank = 0; rank < devices.size(); ++rank) {
+        if (!DeviceArena::active(devices[rank]))
+            return false;
+        arenas[rank] = DeviceArena::current(devices[rank]);
+    }
+    SglangCacheLoanMemoryV1 memory{};
+    if (!DeviceArena::checkpoint_loan_memory({arenas.data(), devices.size()}, memory))
+        return false;
+    const std::unique_ptr<void, void (*)(void*)> owner(memory.owner.context, memory.owner.release);
+    SglangErrorV1 error{};
+    const auto status = state.api->pool_set_checkpoint_loans(state.pool.get(), &memory, &error);
+    if (status == SGLANG_CACHE_DECLINED)
+        return false;
+    check_cache_status(status, error);
+    state.loans_enabled = true;
+    return true;
+}
+
+void PrefixResidency::disable_checkpoint_loans() {
+    auto& state = *state_;
+    if (!state.loans_enabled)
+        return;
+    SglangErrorV1 error{};
+    check_cache_status(state.api->pool_set_checkpoint_loans(state.pool.get(), nullptr, &error),
+                       error);
+    state.loans_enabled = false;
+}
+
+int PrefixResidency::restore_checkpoint(
+    const PrefixRankKeys& keys, int maximum, int minimum,
+    const std::array<CacheLoanRestoreRank, SGLANG_SEQUENCE_CACHE_MAX_RANKS>& ranks) {
+    const auto& state = *state_;
+    if (!state.loans_enabled || maximum <= minimum)
+        return 0;
+    const auto handles = cache_keys(keys);
+    int32_t end = 0;
+    SglangErrorV1 error{};
+    const auto status = state.api->pool_restore_checkpoint_loan(
+        state.pool.get(), {handles.data(), keys.size(), maximum, 0}, minimum, ranks.data(), &end,
+        &error);
+    if (status == SGLANG_CACHE_LOAN_ERROR)
+        throw CheckpointLoanError(error.message);
+    check_cache_status(status, error);
+    return end;
+}
+
 void PrefixResidency::commit_lookup(const ResidentPrefixRead& result, const PrefixRankKeys& keys,
                                     int resident_gdn) {
     const auto handles = cache_keys(keys);
@@ -297,10 +354,12 @@ PrefixSnapshots PrefixResidency::reserve_checkpoint(bool* transfer_pending) {
     ResidentResult result{state_->api, {}};
     int32_t pending = 0;
     SglangErrorV1 error{};
-    check_cache_status(state_->api->pool_reserve_checkpoint(
-                           state_->pool.get(), transfer_pending != nullptr ? &pending : nullptr,
-                           &result, ResidentResult::receive, &error),
-                       error);
+    const auto status = state_->api->pool_reserve_checkpoint(
+        state_->pool.get(), transfer_pending != nullptr ? &pending : nullptr, &result,
+        ResidentResult::receive, &error);
+    if (status == SGLANG_CACHE_LOAN_ERROR)
+        throw CheckpointLoanError(error.message);
+    check_cache_status(status, error);
     if (transfer_pending != nullptr)
         *transfer_pending = pending != 0;
     return std::move(result.read.gdn);

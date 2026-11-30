@@ -15,6 +15,8 @@ struct SglangCudaArenaV1;
 struct SglangCacheMemoryV1;
 struct SglangCudaArenaAddressV1;
 struct SglangCudaArenaApiV1;
+struct SglangCacheLoanMemoryV1;
+struct SglangCudaArenaLoanStatsV1;
 struct SglangCudaRowsV1;
 struct SglangCudaRowPairV1;
 
@@ -29,6 +31,8 @@ typedef struct SglangCudaArenaV1 SglangCudaArenaV1;
 typedef struct SglangCacheMemoryV1 SglangCacheMemoryV1;
 typedef struct SglangCudaArenaAddressV1 SglangCudaArenaAddressV1;
 typedef struct SglangCudaArenaApiV1 SglangCudaArenaApiV1;
+typedef struct SglangCacheLoanMemoryV1 SglangCacheLoanMemoryV1;
+typedef struct SglangCudaArenaLoanStatsV1 SglangCudaArenaLoanStatsV1;
 typedef struct SglangCudaRowsV1 SglangCudaRowsV1;
 typedef struct SglangCudaRowPairV1 SglangCudaRowPairV1;
 #endif
@@ -37,6 +41,17 @@ struct SglangCudaArenaAddressV1 {
     void* base;
     size_t bytes;
     size_t offset;
+};
+
+struct SglangCudaArenaLoanStatsV1 {
+    size_t available_bytes;
+    size_t largest_free_bytes;
+    size_t physical_available_bytes;
+    size_t largest_physical_free_bytes;
+    size_t loan_bytes;
+    size_t peak_loan_bytes;
+    size_t ordinary_general_bytes;
+    size_t peak_ordinary_general_bytes;
 };
 
 struct SglangCudaArenaApiV1 {
@@ -68,6 +83,10 @@ struct SglangCudaArenaApiV1 {
     int32_t (*export_address)(SglangCudaArenaV1* arena, const void* pointer, size_t bytes,
                               SglangCudaArenaAddressV1* address, SglangErrorV1* error);
     void (*cache_memory)(SglangCudaArenaV1* arena, SglangCacheMemoryV1* memory, uint64_t* identity);
+    int32_t (*checkpoint_loan_memory)(SglangCudaArenaV1* const* arenas, size_t count,
+                                      SglangCacheLoanMemoryV1* out, SglangErrorV1* error);
+    int32_t (*loan_stats)(SglangCudaArenaV1* arena, SglangCudaArenaLoanStatsV1* stats,
+                          SglangErrorV1* error);
 };
 
 #ifdef __cplusplus

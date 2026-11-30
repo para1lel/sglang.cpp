@@ -1,5 +1,6 @@
 #include "sglang/runtime/backend/cuda_resources.h"
 
+#include <cstddef>
 #include <string>
 
 namespace sglang::decoder {
@@ -34,7 +35,8 @@ bool valid_cuda_execution(const SglangCapabilityV1& binding) noexcept {
            api->end_capture != nullptr && api->instantiate_graph != nullptr &&
            api->launch_graph != nullptr && api->destroy_graph != nullptr &&
            api->destroy_graph_exec != nullptr && api->quiesce_device != nullptr &&
-           api->arena != nullptr && api->arena->struct_size >= sizeof(SglangCudaArenaApiV1) &&
+           api->arena != nullptr &&
+           api->arena->struct_size >= offsetof(SglangCudaArenaApiV1, checkpoint_loan_memory) &&
            api->arena->start != nullptr && api->arena->current != nullptr &&
            api->arena->active != nullptr && api->arena->release_owner != nullptr &&
            api->arena->charge_startup != nullptr && api->arena->refund_startup != nullptr &&

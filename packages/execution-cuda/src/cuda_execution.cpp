@@ -263,7 +263,7 @@ constexpr SglangPluginV1 plugin{
     SGLANG_PLUGIN_ABI_V1,
     sizeof(SglangPluginV1),
     "execution-cuda",
-    "1.0.0",
+    "1.0.1",
     capabilities,
     1,
     nullptr,
@@ -274,7 +274,6 @@ constexpr SglangPluginV1 plugin{
     nullptr,
     nullptr,
 };
-
 }
 
 extern "C" [[gnu::visibility("default")]] const SglangPluginV1* sglang_plugin_v1() {

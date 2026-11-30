@@ -86,8 +86,10 @@ Plugin::~Plugin() {
 }
 
 void Plugin::start(const std::filesystem::path& directory, const SglangHostV1& host) {
+    const auto* version =
+        std::string_view(package) == "parallel-runtime" ? SGLANG_PARALLEL_VERSION : "1.0.0";
     const auto library_path =
-        directory / package / (std::string("libsglang-") + package + ".so.1.0.0");
+        directory / package / (std::string("libsglang-") + package + ".so." + version);
     library = dlopen(library_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (library == nullptr)
         throw std::runtime_error(dlerror());
@@ -321,14 +323,25 @@ struct Fixture {
         }
     }
 
-    void capture_joined(TensorParallel& group, int count) {
+    void capture_joined(TensorParallel& group, int count, bool owned_two_shot) {
         check(cudaSetDevice(devices[0]), "select capture root");
         check(cudaStreamBeginCapture(streams[0], cudaStreamCaptureModeThreadLocal),
               "begin joined capture");
         check(cudaEventRecord(fork, streams[0]), "record capture fork");
         check(cudaSetDevice(devices[1]), "select capture peer");
         check(cudaStreamWaitEvent(streams[1], fork), "join peer to capture");
-        require(!reduce(group, {count}), "captured joined submission certified eager two-shot");
+        if (owned_two_shot) {
+            check(cudaSetDevice(devices[0]), "select owned capture caller");
+            const auto record = [](cudaStream_t, bool two_shot) {
+                require(two_shot, "owned capture recorded the wrong transport");
+            };
+            require(group.allreduce_bf16(buffers, streams, count, count / row, record) ==
+                        sglang::decoder::TpAllReduceRoute::mnnvl_two_shot,
+                    "owned capture declined two-shot");
+            check_caller(devices[0], "owned capture changed caller device");
+        } else {
+            require(!reduce(group, {count}), "captured joined submission certified eager two-shot");
+        }
         check(cudaSetDevice(devices[1]), "select capture peer after reduce");
         check(cudaEventRecord(join, streams[1]), "record capture join");
         check(cudaSetDevice(devices[0]), "select capture root after reduce");
@@ -396,10 +409,10 @@ void check_eager(TensorParallel& group, bool vendor, RankCounter unavailable) {
         {
             {row, 0, one_shot, nullptr},
             {51 * row, 0, one_shot, nullptr},
-            {52 * row, 0, nccl, oversize},
+            {52 * row, 0, two_shot, nullptr},
             {wide, 0, two_shot, nullptr},
-            {wide, 0, two_shot, nullptr},
-            {79 * row, 0, nccl, oversize},
+            {53 * row, 8, two_shot, nullptr},
+            {79 * row, 0, two_shot, nullptr},
             {81 * row, 0, nccl, oversize},
             {wide - 1, 0, nccl, oversize},
             {wide, 1, nccl, &TpArRankCounters::ar_fallback_unaligned_total},
@@ -425,13 +438,16 @@ void check_eager(TensorParallel& group, bool vendor, RankCounter unavailable) {
 
 void check_capture(TensorParallel& group, bool joined, int count, RouteCounters route) {
     Fixture fixture(group);
+    const bool owned_two_shot = joined && route.transport == two_shot;
     const auto before = snapshot(group);
     if (joined)
-        fixture.capture_joined(group, count);
+        fixture.capture_joined(group, count, owned_two_shot);
     else
         fixture.capture(group, count);
-    expect_route(group, before, route);
+    if (!owned_two_shot)
+        expect_route(group, before, route);
     for (int generation = 1; generation <= 4; ++generation) {
+        const auto before_replay = snapshot(group);
         fixture.upload(generation);
         if (joined) {
             for (int r = 0; r < ranks; ++r) {
@@ -443,9 +459,14 @@ void check_capture(TensorParallel& group, bool joined, int count, RouteCounters 
         if (joined) {
             check(cudaStreamSynchronize(fixture.streams[0]), "finish joined replay");
         }
+        if (owned_two_shot) {
+            group.record_fused_graph_replay(count / row, 1, 1);
+            expect_route(group, before_replay, route);
+        }
         fixture.verify(generation, {count}, route.transport);
     }
-    expect_route(group, before, route);
+    if (!owned_two_shot)
+        expect_route(group, before, route);
 }
 
 }
@@ -502,6 +523,10 @@ int main(int argc, char* const* argv) try {
     check_capture(*group, true, 40 * row,
                   {vendor ? one_shot : nccl, vendor ? nullptr : unavailable});
     check_capture(*group, true, wide, {nccl, vendor ? oversize : unavailable});
+    if (vendor) {
+        check_capture(*group, true, 53 * row, {two_shot, nullptr});
+        check_capture(*group, true, 60 * row, {two_shot, nullptr});
+    }
     std::puts("capture: joined and independent routes, four fresh-input replays each");
     check_quiescence(*group, caller, &plugins);
     std::puts("quiescence: direct TP1 and service lifecycle TP2 CUDA events");

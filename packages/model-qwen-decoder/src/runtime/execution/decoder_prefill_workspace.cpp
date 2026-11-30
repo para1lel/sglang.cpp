@@ -121,7 +121,12 @@ PrefillWorkspace::PrefillWorkspace(cudaStream_t stream, int capacity, GqaGeometr
         return true;
     };
     const auto preferred = page_heads_for(staging.preferred.visible);
-    if (allocate(preferred, staging.preferred.resident) || preferred == 0)
+    const auto ranked_tail = page_heads_for(staging.ranked_tail_visible);
+    if (ranked_tail > preferred && allocate(ranked_tail, true))
+        return;
+    const bool preferred_resident =
+        staging.preferred.resident || (ranked_tail != 0 && ranked_tail <= preferred);
+    if (allocate(preferred, preferred_resident) || preferred == 0)
         return;
     const auto fallback = page_heads_for(staging.fallback.visible);
     if (fallback != 0 && fallback < preferred && allocate(fallback, staging.fallback.resident))
@@ -193,8 +198,11 @@ void PrefillPeerNorm::prepare(PrefillWorkspace& root, PrefillWorkspace& peer, in
     ready_ = true;
 }
 
-bool PrefillPeerNorm::enqueue(const std::array<PrefillPeerNormRow, 2>& rows) const {
-    if (!ready_ || !aligned_prefill_peer_norm(rows[0]) || !aligned_prefill_peer_norm(rows[1])) {
+bool PrefillPeerNorm::enqueue(const std::array<PrefillPeerNormRow, 2>& norms, int rows, bool vector,
+                              bool full_causal, RmsQuantizeLaunch launch) const {
+    if (!ready_ || rows <= 0 || rows > grouped_prefill_max_rows ||
+        (!full_causal && !supports_prefill_peer_rms_quantize_rows()) ||
+        !aligned_prefill_peer_norm(norms[0]) || !aligned_prefill_peer_norm(norms[1])) {
         return false;
     }
     try {
@@ -209,8 +217,12 @@ bool PrefillPeerNorm::enqueue(const std::array<PrefillPeerNormRow, 2>& rows) con
             const DeviceScope scope(rank.device);
             check_prefill_peer_submission(cudaStreamWaitEvent(rank.stream, peer.produced, 0),
                                           "Wait for peer projection");
-            check(prefill_peer_rms_quantize(rows[i], rows[1 - i].branch, rank.stream),
-                  "Reduce, normalize and quantize paired prefill projection");
+            const auto* source = norms[1 - i].branch;
+            const auto status =
+                full_causal ? prefill_peer_rms_quantize(norms[i], source, rank.stream)
+                            : prefill_peer_rms_quantize_rows(norms[i], source, static_cast<int>(i),
+                                                             rows, vector, launch, rank.stream);
+            check(status, "Reduce, normalize and quantize paired prefill projection");
             check_prefill_peer_submission(cudaEventRecord(rank.consumed, rank.stream),
                                           "Publish prefill peer read end");
         }

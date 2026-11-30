@@ -155,7 +155,7 @@ constexpr int stripe = 128;
 constexpr int group_heads = mxfp8_query_heads / mxfp8_kv_heads;
 constexpr int keys = split_chunk_tokens;
 constexpr int stages = 2;
-constexpr int key_slots = 1;
+constexpr int key_stripes = 2;
 constexpr int value_slots = stages;
 constexpr int raw_tokens = keys;
 constexpr int raw_stages = 2;
@@ -187,14 +187,15 @@ struct BatchMaps {
 
 struct alignas(1024) Shared {
     std::uint16_t query[columns / tmem_swizzle][members][tmem_swizzle];
-    std::uint16_t key[key_slots][columns / tmem_swizzle][keys][tmem_swizzle];
+    std::uint16_t key[columns / tmem_swizzle][keys][tmem_swizzle];
     std::uint16_t value[value_slots][columns / tmem_swizzle][keys][tmem_swizzle];
     alignas(128) std::uint16_t probability[stages][members][keys];
     alignas(128) std::uint16_t residual[stages][members][keys];
     alignas(16) float transposed[stages][keys][members];
     RawTile raw[raw_stages];
     std::uint64_t raw_ready[2][raw_stages], raw_released[2][raw_stages];
-    std::uint64_t key_ready[stages], value_ready[stages], scores[stages], probabilities[stages];
+    std::uint64_t key_ready[key_stripes], key_released[key_stripes];
+    std::uint64_t value_ready[stages], scores[stages], probabilities[stages];
     std::uint64_t score_read[stages], corrected[stages], outputs[stages];
     unsigned tensor;
     int pages[1 + (text_attention_max_tokens / max_splits / mxfp8_page_size)];
@@ -243,8 +244,11 @@ __device__ void initialize(Shared& shared) {
                 init(&shared.raw_released[operand][slot], copy_warps);
             }
         }
+        for (int plane = 0; plane < key_stripes; ++plane) {
+            init(&shared.key_ready[plane], copy_warps / key_stripes);
+            init(&shared.key_released[plane], 1);
+        }
         for (int slot = 0; slot < stages; ++slot) {
-            init(&shared.key_ready[slot], copy_warps);
             init(&shared.value_ready[slot], copy_warps);
             init(&shared.scores[slot], 1);
             init(&shared.score_read[slot], 4);
@@ -292,16 +296,51 @@ __device__ void load_queries(Shared& shared, const LongRequest& request, int kv_
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
+__device__ __forceinline__ Bits reserved_bytes(Bits packed) {
+    return ((packed & 0x7f7f7f7fU) + 0x01010101U) & 0x80808080U;
+}
+
+struct ScalePair {
+    unsigned short bits;
+};
+
+__device__ __forceinline__ Bits scaled_pair(Bits packed, ScalePair scale_pair) {
+    Bits result = 0;
+    asm("cvt.rn.scaled::n2::ue8m0.bf16x2.e4m3x2 %0, %1, %2;"
+        : "=r"(result)
+        : "h"(static_cast<unsigned short>(packed)), "h"(scale_pair.bits));
+    return result;
+}
+
+__device__ __noinline__ bool expand_exceptional(uint4* first, uint4* second, uint4 payload,
+                                                int scale) {
+    alignas(16) uint4 decoded[2];
+    bool bad = false;
+    tmem_decode_scaled(reinterpret_cast<std::uint16_t*>(decoded), payload, scale, bad);
+    *first = decoded[0];
+    *second = decoded[1];
+    return bad;
+}
+
+template <bool Tail>
 __device__ __forceinline__ bool expand(std::uint16_t* target, int swizzled, uint4 payload,
                                        unsigned scale, bool live) {
-    alignas(16) uint4 decoded[2]{};
-    bool bad = false;
-    if (live)
-        tmem_decode_scaled(reinterpret_cast<std::uint16_t*>(decoded), payload,
-                           static_cast<int>(scale), bad);
-    *reinterpret_cast<uint4*>(target + swizzled) = decoded[0];
-    *reinterpret_cast<uint4*>(target + (static_cast<unsigned>(swizzled) ^ 8U)) = decoded[1];
-    return bad;
+    auto* first = reinterpret_cast<uint4*>(target + swizzled);
+    auto* second = reinterpret_cast<uint4*>(target + (static_cast<unsigned>(swizzled) ^ 8U));
+    if (Tail && !live) {
+        *first = *second = uint4{};
+        return false;
+    }
+    const auto reserved = reserved_bytes(payload.x) | reserved_bytes(payload.y) |
+                          reserved_bytes(payload.z) | reserved_bytes(payload.w);
+    if (scale < 15U || scale > 148U || reserved != 0U)
+        return expand_exceptional(first, second, payload, static_cast<int>(scale));
+    const ScalePair gain{static_cast<unsigned short>(scale * 0x0101U)};
+    *first = make_uint4(scaled_pair(payload.x, gain), scaled_pair(payload.x >> 16, gain),
+                        scaled_pair(payload.y, gain), scaled_pair(payload.y >> 16, gain));
+    *second = make_uint4(scaled_pair(payload.z, gain), scaled_pair(payload.z >> 16, gain),
+                         scaled_pair(payload.w, gain), scaled_pair(payload.w >> 16, gain));
+    return false;
 }
 
 template <int Operand>
@@ -337,30 +376,34 @@ __device__ void issue_raw(Shared& shared, const LongTensorMaps& maps, int kv_hea
     }
 }
 
-template <int Operand, typename Decoded>
+template <int Operand, bool Tail, typename Decoded>
 __device__ __forceinline__ void decode_operand(Shared& shared, Decoded& decoded, int slot,
                                                int first, int end, int producer) {
     constexpr int vector_width = 16;
-    constexpr int vectors = columns / vector_width;
-    const int vector = producer % vectors;
+    constexpr int partitions = Operand == 0 ? key_stripes : 1;
+    constexpr int vectors = columns / (partitions * vector_width);
+    constexpr int producer_threads = copy_warps * 32 / partitions;
+    const int partition = producer / producer_threads;
+    const int local = producer % producer_threads;
+    const int vector = (partition * vectors) + (local % vectors);
     const int channel = vector * vector_width;
     const int group = channel / tmem_swizzle;
     const int column = channel % tmem_swizzle;
     const auto& raw = shared.raw[slot];
     int first_invalid = text_attention_max_tokens;
-    const auto row = static_cast<unsigned>(producer / vectors);
+    const auto row = static_cast<unsigned>(local / vectors);
     const int first_row = static_cast<int>(row ^ (static_cast<unsigned>(group) & 1U));
 #pragma unroll 2
-    for (int index = first_row; index < keys; index += copy_warps * 32 / vectors) {
-        const int raw_index = (first % raw_tokens) + index;
+    for (int index = first_row; index < keys; index += producer_threads / vectors) {
+        const int raw_index = index;
         const int scale_row = raw_index % mxfp8_group_size;
         const int scale_column =
             (raw_index / mxfp8_group_size * mxfp8_groups) + (channel / mxfp8_group_size);
         const int swizzled = tmem_swizzled(index, column);
         const auto scale = raw.scale[Operand][scale_row][scale_column];
-        const bool visible = first + index < end;
-        const bool invalid = expand(decoded[group][index], swizzled,
-                                    raw.payload[Operand][raw_index][vector], scale, visible);
+        const bool visible = !Tail || first + index < end;
+        const bool invalid = expand<Tail>(decoded[group][index], swizzled,
+                                          raw.payload[Operand][raw_index][vector], scale, visible);
         if (invalid || (Operand == 1 && visible && scale > 129)) {
             first_invalid = min(first_invalid, first + index);
         }
@@ -380,6 +423,7 @@ template <int Operand>
 __device__ void load_operands(Shared& shared, const LongRequest& request, int begin, int chunks) {
     constexpr int producer_warp = Operand == 0 ? key_warp : value_warp;
     const int producer = static_cast<int>(threadIdx.x) - (producer_warp * 32);
+    const int plane = producer / (copy_warps * 32 / key_stripes);
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk % stages;
         const int raw_slot = chunk % raw_stages;
@@ -387,21 +431,24 @@ __device__ void load_operands(Shared& shared, const LongRequest& request, int be
         const int first = (begin + chunk) * keys;
         const int end = request.first + request.count;
         wait(&shared.raw_ready[Operand][raw_slot], raw_epoch);
-        constexpr int decoded_slots = Operand == 0 ? key_slots : value_slots;
-        const int previous = chunk - decoded_slots;
-        if (previous >= 0) {
-            auto* consumed = Operand == 0 ? shared.scores : shared.outputs;
-            wait(&consumed[previous % stages], stage_epoch<stages>(previous));
-        }
         if constexpr (Operand == 0) {
-            decode_operand<0>(shared, shared.key[chunk % decoded_slots], raw_slot, first, end,
-                              producer);
-        } else {
-            decode_operand<1>(shared, shared.value[chunk % decoded_slots], raw_slot, first, end,
-                              producer);
+            if (chunk != 0)
+                wait(&shared.key_released[plane], stage_epoch<1>(chunk - 1));
+        } else if (chunk >= value_slots) {
+            wait(&shared.outputs[slot], stage_epoch<stages>(chunk - value_slots));
         }
+        auto& decoded = [&] -> auto& {
+            if constexpr (Operand == 0)
+                return shared.key;
+            else
+                return shared.value[slot];
+        }();
+        if (first + keys <= end)
+            decode_operand<Operand, false>(shared, decoded, raw_slot, first, end, producer);
+        else
+            decode_operand<Operand, true>(shared, decoded, raw_slot, first, end, producer);
         if (!(producer % 32)) {
-            arrive(Operand == 0 ? &shared.key_ready[slot] : &shared.value_ready[slot]);
+            arrive(Operand == 0 ? &shared.key_ready[plane] : &shared.value_ready[slot]);
             arrive(&shared.raw_released[Operand][raw_slot]);
         }
     }
@@ -414,15 +461,20 @@ __device__ __forceinline__ std::uint64_t descriptor(const void* pointer) {
 
 __device__ __forceinline__ void issue_scores(Shared& shared, int chunk) {
     const int slot = chunk % stages;
-    wait(&shared.key_ready[slot], stage_epoch<stages>(chunk));
     const auto score = shared.tensor + score_columns + (slot * members);
 #pragma unroll
-    for (int dim = 0; dim < columns; dim += 16) {
-        const int group = dim / tmem_swizzle;
-        const int column = dim % tmem_swizzle;
-        mma(score, descriptor(&shared.key[chunk % key_slots][group][0][column]),
-            descriptor(&shared.query[group][0][column]), mma_instruction<members, false, keys>(),
-            dim != 0);
+    for (int plane = 0; plane < key_stripes; ++plane) {
+        wait(&shared.key_ready[plane], stage_epoch<1>(chunk));
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+#pragma unroll
+        for (int dim = plane * stripe; dim < (plane + 1) * stripe; dim += 16) {
+            const int group = dim / tmem_swizzle;
+            const int column = dim % tmem_swizzle;
+            mma(score, descriptor(&shared.key[group][0][column]),
+                descriptor(&shared.query[group][0][column]),
+                mma_instruction<members, false, keys>(), dim != 0);
+        }
+        commit(&shared.key_released[plane]);
     }
     commit(&shared.scores[slot]);
 }

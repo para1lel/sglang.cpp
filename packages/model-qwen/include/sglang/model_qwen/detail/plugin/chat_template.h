@@ -32,7 +32,8 @@ class ChatTemplate {
     virtual std::string render(const json::OrderedObject& chat, ChatInput input) const = 0;
     virtual std::string render(const json::OrderedObject& chat, ChatInput input,
                                const ChatTools& selection,
-                               std::vector<std::size_t>* boundaries = nullptr) const = 0;
+                               std::vector<std::size_t>* boundaries = nullptr,
+                               std::size_t* retention_boundary = nullptr) const = 0;
 
   protected:
     ChatTemplate();

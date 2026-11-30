@@ -4,7 +4,7 @@
 #include "sglang/core/plugin_api.h"
 
 #define SGLANG_PARALLEL_CAPABILITY "sglang.parallel"
-#define SGLANG_PARALLEL_VERSION "1.0.0"
+#define SGLANG_PARALLEL_VERSION "1.0.1"
 
 #ifdef __cplusplus
 using SglangParallelStreamV1 = struct CUstream_st*;

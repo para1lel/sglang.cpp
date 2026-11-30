@@ -47,6 +47,9 @@ typedef struct SglangCacheDeviceV1 SglangCacheDeviceV1;
 typedef struct SglangCacheRankV1 SglangCacheRankV1;
 typedef struct SglangCacheExportV1 SglangCacheExportV1;
 typedef struct SglangCacheMemoryV1 SglangCacheMemoryV1;
+typedef struct SglangCacheLoanMemoryV1 SglangCacheLoanMemoryV1;
+typedef struct SglangCacheLoanCopyRankV1 SglangCacheLoanCopyRankV1;
+typedef struct SglangCacheLoanRestoreRankV1 SglangCacheLoanRestoreRankV1;
 typedef struct SglangCachePoolRankV1 SglangCachePoolRankV1;
 typedef struct SglangCachePoolOptionsV1 SglangCachePoolOptionsV1;
 typedef struct SglangCachePageV1 SglangCachePageV1;
@@ -62,11 +65,13 @@ typedef struct SglangSequenceCacheV1 SglangSequenceCacheV1;
 inline constexpr int SGLANG_CACHE_ERROR = -1;
 inline constexpr int SGLANG_CACHE_CAPACITY = -2;
 inline constexpr int SGLANG_CACHE_BUSY = -3;
+inline constexpr int SGLANG_CACHE_LOAN_ERROR = -4;
 #else
 enum {
     SGLANG_CACHE_ERROR = -1,
     SGLANG_CACHE_CAPACITY = -2,
     SGLANG_CACHE_BUSY = -3,
+    SGLANG_CACHE_LOAN_ERROR = -4,
 };
 #endif
 
@@ -254,6 +259,40 @@ struct SglangCacheMemoryV1 {
                 size_t width, size_t height, void* stream, SglangErrorV1* error);
     int (*record_ready)(void* context, uint8_t* device, uint8_t* event, SglangCacheRefV1* ready,
                         SglangErrorV1* error);
+};
+
+#ifdef __cplusplus
+using SglangCacheLoanEvictV1 = void (*)(void* cache, size_t rank, const void* address,
+                                        size_t bytes);
+#else
+typedef void (*SglangCacheLoanEvictV1)(void* cache, size_t rank, const void* address, size_t bytes);
+#endif
+
+struct SglangCacheLoanCopyRankV1 {
+    void* destinations[4];
+    const void* sources[4];
+    size_t bytes[4];
+    void* stream;
+};
+
+struct SglangCacheLoanMemoryV1 {
+    uint32_t struct_size;
+    SglangCacheRefV1 owner;
+    void (*enter)(void* context);
+    void (*leave)(void* context);
+    void (*set_reclaimer)(void* context, void* cache, SglangCacheLoanEvictV1 evict);
+    int (*try_allocate)(void* context, const size_t* bytes, void** pointers, SglangErrorV1* error);
+    void (*release)(void* context, void* const* pointers);
+    int (*copy_and_wait)(void* context, const SglangCacheLoanCopyRankV1* ranks, int32_t* complete,
+                         SglangErrorV1* error);
+    void (*quarantine)(void* context, void* const* pointers);
+    uint64_t storage_owners[SGLANG_SEQUENCE_CACHE_MAX_RANKS];
+    size_t rank_count;
+};
+
+struct SglangCacheLoanRestoreRankV1 {
+    void* planes[4];
+    void* stream;
 };
 
 struct SglangCachePoolRankV1 {
@@ -467,6 +506,12 @@ struct SglangSequenceCacheV1 {
                           int32_t source, int32_t rows, void* stream, SglangErrorV1* error);
     void (*retain_lease)(SglangCacheLeaseV1* lease);
     void (*release_lease)(SglangCacheLeaseV1* lease);
+    int (*pool_set_checkpoint_loans)(const SglangCachePoolV1* pool,
+                                     const SglangCacheLoanMemoryV1* memory, SglangErrorV1* error);
+    int (*pool_restore_checkpoint_loan)(const SglangCachePoolV1* pool,
+                                        SglangCacheCheckpointQueryV1 query, int32_t minimum,
+                                        const SglangCacheLoanRestoreRankV1* ranks, int32_t* end,
+                                        SglangErrorV1* error);
 };
 
 #endif

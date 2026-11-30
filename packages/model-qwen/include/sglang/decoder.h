@@ -97,6 +97,7 @@ struct DecoderOptions {
                        std::shared_ptr<std::atomic_uint64_t>)>
         store_prefix;
     bool publish_prefix_checkpoints = true;
+    int prompt_retention_end = 0;
     std::vector<std::shared_ptr<decoder::PrefixCacheKeys>> prefix_cache_keys;
     std::shared_ptr<const decoder::LmCacheGroup> prefix_cache_backing;
 

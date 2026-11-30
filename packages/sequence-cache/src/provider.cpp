@@ -31,6 +31,8 @@ int current_failure(SglangErrorV1* error) noexcept {
     } catch (const CapacityError& exception) {
         return failure(error, exception.what(),
                        exception.retryable ? SGLANG_CACHE_BUSY : SGLANG_CACHE_CAPACITY);
+    } catch (const CheckpointLoanError& exception) {
+        return failure(error, exception.what(), SGLANG_CACHE_LOAN_ERROR);
     } catch (const std::exception& exception) {
         return failure(error, exception.what());
     } catch (...) {
@@ -91,6 +93,8 @@ constinit const SglangSequenceCacheV1 api{
     .slab_copy_tail = slab_copy_tail,
     .retain_lease = retain_lease,
     .release_lease = release_lease,
+    .pool_set_checkpoint_loans = pool_set_checkpoint_loans,
+    .pool_restore_checkpoint_loan = pool_restore_checkpoint_loan,
 };
 
 #ifdef SGLANG_SEQUENCE_CACHE_BUILTIN
@@ -145,7 +149,7 @@ constexpr SglangPluginV1 descriptor{
     .abi_version = SGLANG_PLUGIN_ABI_V1,
     .struct_size = sizeof(SglangPluginV1),
     .name = "sequence-cache",
-    .version = SGLANG_SEQUENCE_CACHE_VERSION,
+    .version = "1.0.1",
     .capabilities = capabilities,
     .capability_count = 1,
     .dependencies = dependencies,
@@ -156,7 +160,6 @@ constexpr SglangPluginV1 descriptor{
     .validate_args = nullptr,
     .usage = nullptr,
 };
-
 }
 #endif
 

@@ -210,6 +210,7 @@ void DecoderBatch::State::validate_admission(DecoderOptions& options,
 }
 void DecoderBatch::State::prepare_admission(Lane& lane, int slot) {
     lane.resident_prefix = options.resident_prefix_cache && !lane.options.prefix_cache_keys.empty();
+    configure_checkpoint_loans(lane);
     auto reuse = prepare_resident_read(lane);
     if (tp_driver)
         tp_driver->create_peer_request(lane, peer_request_cache(lane));
@@ -302,6 +303,11 @@ int DecoderBatch::admit_impl(int slot, std::vector<int>&& original, const Decode
         if (media != nullptr)
             original.clear();
         return lane->progress.position;
+    } catch (const CheckpointLoanError&) {
+        if (lane && media == nullptr)
+            original = std::move(lane->prompt);
+        state_->disable(true);
+        throw;
     } catch (const CudaError& error) {
         if (lane && media == nullptr)
             original = std::move(lane->prompt);

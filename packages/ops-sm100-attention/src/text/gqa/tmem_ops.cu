@@ -239,6 +239,71 @@ static __device__ __forceinline__ uint4 tmem_probability_bits(const float* score
         tmem_pack({probability[4], probability[5]}), tmem_pack({probability[6], probability[7]}));
 }
 
+template <char Op> static __device__ __forceinline__ float2 tmem_pair_math(float2 a, float2 b) {
+    float2 result;
+    if constexpr (Op == '*') {
+        asm("{ .reg .b64 x,y,z; mov.b64 x,{%2,%3}; mov.b64 y,{%4,%5}; "
+            "mul.f32x2 z,x,y; mov.b64 {%0,%1},z; }"
+            : "=f"(result.x), "=f"(result.y)
+            : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y));
+    } else if constexpr (Op == '-') {
+        asm("{ .reg .b64 x,y,z; mov.b64 x,{%2,%3}; mov.b64 y,{%4,%5}; "
+            "sub.f32x2 z,x,y; mov.b64 {%0,%1},z; }"
+            : "=f"(result.x), "=f"(result.y)
+            : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y));
+    } else {
+        asm("{ .reg .b64 x,y,z; mov.b64 x,{%2,%3}; mov.b64 y,{%4,%5}; "
+            "add.f32x2 z,x,y; mov.b64 {%0,%1},z; }"
+            : "=f"(result.x), "=f"(result.y)
+            : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y));
+    }
+    return result;
+}
+
+static __device__ __forceinline__ uint4 packed_historical_probability(const float* scores,
+                                                                      float maximum,
+                                                                      float (&mass)[4]) {
+    float2 weight[4];
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const auto first = 2 * static_cast<std::size_t>(pair);
+        const auto delta =
+            tmem_pair_math<'-'>({scores[first], scores[first + 1]}, {maximum, maximum});
+        weight[pair] = {__expf(delta.x), __expf(delta.y)};
+    }
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const auto first = 2 * static_cast<std::size_t>(pair);
+        const auto left = weight[first];
+        const auto right = weight[first + 1];
+        auto sum = tmem_pair_math<'+'>({mass[first], mass[first + 1]}, {left.x, right.x});
+        sum = tmem_pair_math<'+'>(sum, {left.y, right.y});
+        mass[first] = sum.x;
+        mass[first + 1] = sum.y;
+    }
+    return make_uint4(tmem_pack(weight[0]), tmem_pack(weight[1]), tmem_pack(weight[2]),
+                      tmem_pack(weight[3]));
+}
+
+static __device__ __forceinline__ float packed_historical_maximum(float (&scores)[2][32],
+                                                                  float previous) {
+    float maxima[4]{previous, previous, previous, previous};
+#pragma unroll
+    for (auto& half : scores) {
+#pragma unroll
+        for (int column = 0; column < 32; column += 2) {
+            const auto scaled = tmem_pair_math<'*'>({half[column], half[column + 1]},
+                                                    {softmax_scale, softmax_scale});
+            half[column] = scaled.x;
+            half[column + 1] = scaled.y;
+            const int chain = column % 4;
+            maxima[chain] = fmaxf(maxima[chain], scaled.x);
+            maxima[chain + 1] = fmaxf(maxima[chain + 1], scaled.y);
+        }
+    }
+    return fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
+}
+
 template <bool Historical, bool Ordered, bool TmemProbability, typename Probability>
 __device__ __inline_hint__ float tmem_probabilities(Probability& probability_tile, TmemScore input,
                                                     FlashSoftmax& state) {
@@ -249,14 +314,18 @@ __device__ __inline_hint__ float tmem_probabilities(Probability& probability_til
         return 1.0F;
     }
     float maximum = state.maximum;
+    if constexpr (Historical && Ordered && TmemProbability) {
+        maximum = packed_historical_maximum(scores, maximum);
+    } else {
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
+        for (int half = 0; half < 2; ++half) {
 #pragma unroll
-        for (int column = 0; column < 32; ++column) {
-            auto& score = scores[half][column];
-            score = Historical || (half * 32) + column < input.visible ? score * softmax_scale
-                                                                       : -CUDART_INF_F;
-            maximum = fmaxf(maximum, score);
+            for (int column = 0; column < 32; ++column) {
+                auto& score = scores[half][column];
+                score = Historical || (half * 32) + column < input.visible ? score * softmax_scale
+                                                                           : -CUDART_INF_F;
+                maximum = fmaxf(maximum, score);
+            }
         }
     }
     const float history = state.maximum == maximum ? 1.0F : __expf(state.maximum - maximum);
@@ -266,7 +335,12 @@ __device__ __inline_hint__ float tmem_probabilities(Probability& probability_til
         Word packed[16];
 #pragma unroll
         for (int vector = 0; vector < 32; vector += 8) {
-            const auto bits = tmem_probability_bits<Ordered>(&scores[half][vector], maximum, mass);
+            const auto bits = [&] {
+                if constexpr (Historical && Ordered && TmemProbability)
+                    return packed_historical_probability(&scores[half][vector], maximum, mass);
+                else
+                    return tmem_probability_bits<Ordered>(&scores[half][vector], maximum, mass);
+            }();
             if constexpr (TmemProbability) {
                 packed[vector / 2] = bits.x;
                 packed[(vector / 2) + 1] = bits.y;

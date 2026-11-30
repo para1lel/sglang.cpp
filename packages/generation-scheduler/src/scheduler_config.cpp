@@ -64,7 +64,7 @@ void read_switch(SglangSchedulerConfigV1& config, std::string_view option) {
 
 void read_option(SchedulerOptions& result, std::string_view option, const char* value) {
     if (option == "--lmcache-socket") {
-        result.lmcache.endpoint = value;
+        result.lmcache = decoder::LmCacheConfig{.endpoint = value};
         return;
     }
     const auto* integer = std::ranges::find(integers, option, &IntegerOption::name);

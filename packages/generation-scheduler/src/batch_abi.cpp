@@ -7,6 +7,15 @@
 namespace sglang::server {
 namespace {
 
+constexpr int32_t prefix_publication(bool enabled, int32_t endpoint) {
+    if (!enabled)
+        return 0;
+    return endpoint > 0 && endpoint <= static_cast<int32_t>(SGLANG_MODEL_PREFIX_RETENTION_MASK)
+               ? static_cast<int32_t>(SGLANG_MODEL_PREFIX_RETENTION_TAG |
+                                      static_cast<uint32_t>(endpoint))
+               : 1;
+}
+
 template <typename Range> SglangModelTokensV1 token_view(const Range& range) {
     return {range.data(), range.size()};
 }
@@ -91,7 +100,7 @@ ModelOptionView::ModelOptionView(const DecoderOptions& options,
         static_cast<int32_t>(options.score_prompt),
         options.prompt_logprob_start,
         options.label_token_ids ? token_view(*options.label_token_ids) : SglangModelTokensV1{},
-        static_cast<int32_t>(options.publish_prefix_checkpoints),
+        prefix_publication(options.publish_prefix_checkpoints, options.prompt_retention_end),
     };
 }
 
@@ -147,7 +156,12 @@ DecoderOptions read_model_options(const SglangModelOptionsV1& input) {
         options.label_token_ids =
             std::make_shared<const std::vector<int>>(first, first + input.label_token_ids.size);
     }
-    options.publish_prefix_checkpoints = input.publish_prefix_checkpoints != 0;
+    const auto publication = static_cast<uint32_t>(input.publish_prefix_checkpoints);
+    options.publish_prefix_checkpoints = publication != 0;
+    options.prompt_retention_end =
+        (publication & ~SGLANG_MODEL_PREFIX_RETENTION_MASK) == SGLANG_MODEL_PREFIX_RETENTION_TAG
+            ? static_cast<int32_t>(publication & SGLANG_MODEL_PREFIX_RETENTION_MASK)
+            : 0;
     return options;
 }
 

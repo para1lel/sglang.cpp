@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -36,6 +38,9 @@ struct Memory {
     int frees = 0;
     std::size_t budget = std::size_t{1024} * 1024;
     std::size_t allocated_bytes = 0;
+    std::vector<void*> live;
+
+    ~Memory();
 
     static void retain(void* context);
     static void release(void* context);
@@ -43,6 +48,11 @@ struct Memory {
     static int allocate(void* context, size_t bytes, void** pointer, SglangErrorV1* error);
     SglangCacheMemoryV1 api();
 };
+
+Memory::~Memory() {
+    for (auto* pointer : live)
+        std::free(pointer);
+}
 
 void Memory::retain(void* context) {
     ++static_cast<Memory*>(context)->references;
@@ -63,6 +73,7 @@ int Memory::allocate(void* context, size_t bytes, void** pointer,
     if (*pointer == nullptr)
         return SGLANG_CACHE_ERROR;
     auto& memory = *static_cast<Memory*>(context);
+    memory.live.push_back(*pointer);
     ++memory.allocations;
     memory.allocated_bytes += bytes;
     return 0;
@@ -75,7 +86,9 @@ SglangCacheMemoryV1 Memory::api() {
         .allocate = allocate,
         .deallocate =
             [](auto* context, void* pointer) {
-                ++static_cast<Memory*>(context)->frees;
+                auto& memory = *static_cast<Memory*>(context);
+                require(std::erase(memory.live, pointer) == 1, "Unexpected fixture deallocation");
+                ++memory.frees;
                 std::free(pointer);
             },
         .quarantine = []([[maybe_unused]] void* context) {},
@@ -145,8 +158,8 @@ void Read::receive(void* context, const SglangCacheResidentV1* result) {
 using Keys = std::array<const SglangCacheKeysV1*, ranks>;
 using PoolRanks = std::array<SglangCachePoolRankV1, ranks>;
 
-Keys keys(const SglangSequenceCacheV1& api, void* provider) {
-    const std::array<int32_t, rows> prompt{};
+Keys keys(const SglangSequenceCacheV1& api, void* provider, int32_t first = 0) {
+    const std::array<int32_t, rows> prompt{first};
     Keys result{};
     SglangErrorV1 error{};
     for (int rank = 0; rank < ranks; ++rank) {
@@ -158,6 +171,91 @@ Keys keys(const SglangSequenceCacheV1& api, void* provider) {
         result[rank] = key;
     }
     return result;
+}
+
+void verify_key(const SglangSequenceCacheV1& api, const SglangCacheKeysV1* keys, int end,
+                std::string_view expected) {
+    std::array<char, 64> digest{};
+    SglangErrorV1 error{};
+    check(api.key(keys, end, digest.data(), &error), error);
+    require(std::string_view(digest.data(), digest.size()) == expected, "Prefix digest changed");
+}
+
+void verify_text_keys(const SglangSequenceCacheV1& api, void* provider) {
+    constexpr int count = 3;
+    constexpr std::array<int32_t, count> prompt{7, -4, 13};
+    const SglangCacheKeysInitV1 init{
+        string(std::string_view("rank0\0model", 11)),
+        ranks,
+        0,
+        1,
+        1,
+        5,
+        prompt.data(),
+        nullptr,
+        prompt.size(),
+        count,
+        count,
+    };
+    SglangErrorV1 error{};
+    SglangCacheKeysV1* keys = nullptr;
+    check(api.create_keys(provider, &init, &keys, &error), error);
+    require(api.matches_rank(keys, ranks, 0) != 0 && api.matches_rank(keys, ranks, 1) == 0,
+            "Prefix key rank changed");
+    verify_key(api, keys, 0, "ba180ec17634bd7b8ac035c59b30180a65af3d98388b7c96e3b700eb24d22825");
+    verify_key(api, keys, 1, "a30aa85d99abb34cbfe7c08b22a810e83a0bfa1828352fe9bf0f584dd462af05");
+    verify_key(api, keys, 3, "412ab249043bba428a961600607fd02f1b4b7646ea5d06891a81530682479591");
+
+    SglangCacheKeysV1* first = nullptr;
+    SglangCacheKeysV1* second = nullptr;
+    check(api.fork_keys(keys, &first, &error), error);
+    check(api.fork_keys(keys, &second, &error), error);
+    api.release_keys(keys);
+    check(api.append_key(first, 91, &error), error);
+    check(api.append_key(first, 19, &error), error);
+    check(api.append_key(second, -91, &error), error);
+    require(api.same_prefix(first, second, count) != 0 &&
+                api.same_prefix(first, second, count + 1) == 0,
+            "Forked keys did not preserve and then diverge from the original prefix");
+    verify_key(api, first, 4, "8e2b76b5bbb1a5c1575a6d8c49cd2c0134500d6771cd7f1d58fc2ad0eceba7f1");
+    verify_key(api, first, 5, "f6563be1825fad333697fb758075eed438e466647fb68e49464ca6d3632457e9");
+    verify_key(api, second, 4, "78e8a732b063b7f99ea9b7b4e9470f4eca7f8838d1062538b69c2d471dbe0a70");
+    require(api.append_key(first, 31, &error) != 0 && api.tokens(first, 1) == 5,
+            "Append over capacity changed the prefix");
+    api.release_keys(second);
+    api.release_keys(first);
+}
+
+void verify_media_keys(const SglangSequenceCacheV1& api, void* provider) {
+    std::array<char, 64> media{};
+    for (std::size_t i = 0; i < media.size(); ++i)
+        media[i] = static_cast<char>(i);
+    const std::array<SglangCacheKeyRowV1, 3> prompt{
+        SglangCacheKeyRowV1{7, {2, 3, 5}, -1, {}},
+        SglangCacheKeyRowV1{-4, {7, 9, 11}, 42, {media.data(), media.size()}},
+        SglangCacheKeyRowV1{13, {19, 23, 29}, -1, {}},
+    };
+    const SglangCacheKeysInitV1 init{
+        string(std::string_view("rank1\0model", 11)),
+        ranks,
+        1,
+        1,
+        1,
+        5,
+        nullptr,
+        prompt.data(),
+        prompt.size(),
+        3,
+        31,
+    };
+    SglangErrorV1 error{};
+    SglangCacheKeysV1* keys = nullptr;
+    check(api.create_keys(provider, &init, &keys, &error), error);
+    verify_key(api, keys, 2, "62da372d6263cfeaa19cef7ed8f90439023de87d801080ad76f08d4096875a2b");
+    verify_key(api, keys, 3, "6f1b417340eb44736f45cb3afeb228a493ca4afbab8a2e5e17bebc719b46e034");
+    check(api.append_key(keys, 91, &error), error);
+    verify_key(api, keys, 4, "efcb423dd827a232d3a3da73b95ac51b93916c8c17eefcf876122b2c5dd28191");
+    api.release_keys(keys);
 }
 
 void fill(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const Keys& keys) {
@@ -191,6 +289,54 @@ SglangCachePoolV1* create_pool(const SglangSequenceCacheV1& api, void* provider,
     SglangErrorV1 error{};
     check(api.create_pool(provider, &options, &pool, &error), error);
     return pool;
+}
+
+void verify_reclaim(const SglangSequenceCacheV1& api, void* provider,
+                    SglangCachePoolOptionsV1 options) {
+    options.max_pages = 2;
+    auto* pool = create_pool(api, provider, options);
+    const auto oldest = keys(api, provider);
+    const auto newest = keys(api, provider, 1);
+    const SglangCacheResidentV1 empty{};
+    SglangErrorV1 error{};
+    const auto publish = [&](const Keys& ranked, bool backed) {
+        Read page(api);
+        check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &page, Read::receive, &error), error);
+        require(page.page.id != nullptr, "Missing resident page");
+        const SglangCachePageRangeV1 range{&page.page, 1, 0, rows};
+        check(api.pool_publish_pages(pool, ranked.data(), ranked.size(), nullptr, &range, 0, 0,
+                                     &error),
+              error);
+        if (backed) {
+            for (int i = 0; i < 2; ++i) {
+                check(api.pool_publish_pages(pool, ranked.data(), ranked.size(), nullptr, &range, 0,
+                                             1, &error),
+                      error);
+            }
+        }
+        return *page.page.id;
+    };
+    for (const bool backed : {true, false}) {
+        const int first = publish(oldest, false);
+        const int second = publish(newest, backed);
+        {
+            Read victim(api);
+            check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &victim, Read::receive, &error),
+                  error);
+            require(victim.page.id != nullptr && *victim.page.id == (backed ? second : first),
+                    "Changed backed priority or resident LRU ordering");
+        }
+        SglangCachePoolStatsV1 stats{};
+        api.pool_stats(pool, &stats);
+        require(stats.backed_evictions == 1 && stats.unbacked_evictions == (backed ? 0U : 1U),
+                "Incorrect reclaim accounting after publication or reset");
+        check(api.pool_reset(pool, &error), error);
+    }
+    for (const auto* key : oldest)
+        api.release_keys(key);
+    for (const auto* key : newest)
+        api.release_keys(key);
+    api.release_pool(pool);
 }
 
 struct CapacityCase {
@@ -287,8 +433,303 @@ void verify_rebuild(const SglangSequenceCacheV1& api, void* provider, const Keys
     api.release_pool(pool);
 }
 
+constexpr std::size_t stride = 6144;
+constexpr std::array<std::size_t, 4> planes{3072, 1536, 768, 768};
+using Pair = std::array<std::array<unsigned char, stride>, ranks>;
+
+struct Loans {
+    Pair bank{};
+    SglangCacheLoanEvictV1 reclaim = nullptr;
+    void* cache = nullptr;
+    int owners = 0;
+    int depth = 0;
+    int copies = 0;
+    int releases = 0;
+    int quarantines = 0;
+    bool allocated = false;
+    bool fail = false;
+    bool unfenced = false;
+
+    static void set_reclaimer(void* context, void* cache_context, SglangCacheLoanEvictV1 callback) {
+        static_cast<Loans*>(context)->bind(cache_context, callback);
+    }
+
+    void bind(void* cache_context, SglangCacheLoanEvictV1 callback) {
+        require(depth == 1 && (!allocated || callback != nullptr), "Unsafe detach");
+        cache = cache_context;
+        reclaim = callback;
+    }
+
+    SglangCacheLoanMemoryV1 table() {
+        return {
+            sizeof(SglangCacheLoanMemoryV1),
+            {
+                this,
+                [](void* p) { ++static_cast<Loans*>(p)->owners; },
+                [](void* p) { --static_cast<Loans*>(p)->owners; },
+            },
+            [](void* p) { require(++static_cast<Loans*>(p)->depth == 1, "Nested coordinator"); },
+            [](void* p) {
+                require(--static_cast<Loans*>(p)->depth == 0, "Unbalanced coordinator");
+            },
+            set_reclaimer,
+            [](void* p, const size_t* bytes, void** pointers, SglangErrorV1*) {
+                auto& self = *static_cast<Loans*>(p);
+                require(self.depth == 1, "Uncoordinated placement");
+                if (self.allocated)
+                    return 0;
+                for (int rank = 0; rank < ranks; ++rank) {
+                    require(bytes[rank] == stride, "Wrong rank stride");
+                    pointers[rank] = self.bank[rank].data();
+                }
+                self.allocated = true;
+                return 1;
+            },
+            [](void* p, void* const* pointers) {
+                auto& self = *static_cast<Loans*>(p);
+                require(self.depth == 1 && self.allocated, "Uncoordinated release");
+                for (int rank = 0; rank < ranks; ++rank)
+                    require(pointers[rank] == self.bank[rank].data(), "Partial pair retirement");
+                self.allocated = false;
+                ++self.releases;
+            },
+            [](void* p, const SglangCacheLoanCopyRankV1* copy, int32_t* complete,
+               SglangErrorV1* error) {
+                auto& self = *static_cast<Loans*>(p);
+                require(self.depth == 1 && self.allocated, "Unprotected copy");
+                ++self.copies;
+                for (int rank = 0; rank < ranks; ++rank) {
+                    if (rank == 1 && self.fail) {
+                        std::strcpy(error->message, "Injected rank 1 copy failure");
+                        *complete = !self.unfenced;
+                        return -1;
+                    }
+                    for (std::size_t plane = 0; plane < planes.size(); ++plane) {
+                        require(copy[rank].bytes[plane] == planes[plane],
+                                "Wrong ranked plane size");
+                        std::memcpy(copy[rank].destinations[plane], copy[rank].sources[plane],
+                                    planes[plane]);
+                    }
+                }
+                *complete = 1;
+                return 0;
+            },
+            [](void* p, void* const*) {
+                auto& self = *static_cast<Loans*>(p);
+                require(self.depth == 1 && self.allocated, "Uncoordinated quarantine");
+                self.allocated = false;
+                ++self.quarantines;
+            },
+            {1, 2},
+            ranks,
+        };
+    }
+};
+
+using LoanDestinations = std::array<SglangCacheLoanRestoreRankV1, ranks>;
+
+LoanDestinations loan_destinations(Pair& result) {
+    LoanDestinations restore{};
+    for (int rank = 0; rank < ranks; ++rank) {
+        std::size_t offset = 0;
+        for (std::size_t plane = 0; plane < planes.size(); ++plane) {
+            restore[rank].planes[plane] = result[rank].data() + offset;
+            offset += planes[plane];
+        }
+        restore[rank].stream = &result[rank];
+    }
+    return restore;
+}
+
+void verify_ranked_restore(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool,
+                           Loans& loans, const SglangCacheCheckpointQueryV1& query) {
+    Pair result{};
+    const auto restore = loan_destinations(result);
+    SglangErrorV1 error{};
+    Read legacy(api);
+    check(api.pool_lookup_checkpoint(pool, query, &legacy, Read::receive, &error), error);
+    require(legacy.checkpoints[0].lease == nullptr, "Loan escaped as a retained pointer");
+    int32_t end = -1;
+    check(api.pool_restore_checkpoint_loan(pool, query, rows, restore.data(), &end, &error), error);
+    require(end == 0 && loans.copies == 1, "Ineligible restore wrote state");
+    loans.fail = true;
+    require(api.pool_restore_checkpoint_loan(pool, query, 0, restore.data(), &end, &error) ==
+                    SGLANG_CACHE_LOAN_ERROR &&
+                end == 0 && loans.quarantines == 0 && loans.allocated,
+            "Fenced partial-copy failure exposed or discarded state");
+    loans.fail = false;
+    check(api.pool_restore_checkpoint_loan(pool, query, 0, restore.data(), &end, &error), error);
+    require(end == rows, "Ranked restore missed");
+    for (int rank = 0; rank < ranks; ++rank)
+        require(std::ranges::all_of(
+                    result[rank], [rank](unsigned char value) { return value == 19 + (3 * rank); }),
+                "Ranked restore changed checkpoint bytes");
+}
+
+void verify_duplicate_loan(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool,
+                           Loans& loans, const Keys& oldest, const Keys& newest) {
+    SglangErrorV1 error{};
+    const SglangCacheCheckpointQueryV1 recent{newest.data(), newest.size(), rows, 1};
+    const auto copies = loans.copies;
+    {
+        Read snapshot(api);
+        check(api.pool_lookup_checkpoint(pool, recent, &snapshot, Read::receive, &error), error);
+        require(snapshot.checkpoints[0].data != nullptr, "Newer primary is absent");
+        check(api.pool_publish_checkpoint(pool, oldest.data(), oldest.size(), nullptr, rows,
+                                          snapshot.checkpoints.data(), 0, &error),
+              error);
+    }
+    require(loans.copies == copies, "Duplicate publication copied an existing loan");
+    ++loans.depth;
+    loans.reclaim(loans.cache, 1, loans.bank[1].data(), stride);
+    --loans.depth;
+    Read snapshot(api);
+    check(api.pool_lookup_checkpoint(pool, recent, &snapshot, Read::receive, &error), error);
+    require(snapshot.checkpoints[0].data != nullptr && !loans.allocated,
+            "Duplicate publication changed checkpoint eviction order");
+}
+
+void attach_loans(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool,
+                  const SglangCacheLoanMemoryV1& table) {
+    SglangErrorV1 error{};
+    auto wrong = table;
+    wrong.storage_owners[1] = 3;
+    require(api.pool_set_checkpoint_loans(pool, &wrong, &error) == SGLANG_CACHE_DECLINED,
+            "Accepted a wrong storage owner");
+    wrong = table;
+    --wrong.struct_size;
+    require(api.pool_set_checkpoint_loans(pool, &wrong, &error) == SGLANG_CACHE_DECLINED,
+            "Accepted a truncated owner table");
+    check(api.pool_set_checkpoint_loans(pool, &table, &error), error);
+}
+
+void verify_loan_fault(const SglangSequenceCacheV1& api, SglangCachePoolV1* pool, Loans& loans,
+                       const SglangCacheCheckpointQueryV1& query) {
+    SglangErrorV1 error{};
+    loans.fail = true;
+    loans.unfenced = true;
+    Pair result{};
+    const auto restore = loan_destinations(result);
+    int32_t end = -1;
+    require(api.pool_restore_checkpoint_loan(pool, query, 0, restore.data(), &end, &error) ==
+                    SGLANG_CACHE_LOAN_ERROR &&
+                end == 0 && loans.quarantines == 1 && !loans.allocated,
+            "Unfenced paired copy did not quarantine");
+    {
+        Read refused(api);
+        require(api.pool_reserve_checkpoint(pool, nullptr, &refused, Read::receive, &error) ==
+                        SGLANG_CACHE_LOAN_ERROR &&
+                    refused.checkpoints[0].data == nullptr,
+                "Poisoned primary storage was reissued");
+    }
+    api.release_pool(pool);
+    require(loans.owners == 0 && loans.reclaim == nullptr,
+            "Poisoned pool retained registered callback");
+}
+
+void verify_loans(const SglangSequenceCacheV1& api, void* provider,
+                  std::array<Memory, ranks>& memory) {
+    require(api.struct_size == sizeof(api), "Missing optional API tail");
+    PoolRanks devices{};
+    for (int rank = 0; rank < ranks; ++rank) {
+        memory[rank].budget = stride * 12;
+        devices[rank] = {
+            memory[rank].api(),
+            {planes[0], planes[1], planes[2], planes[3]},
+            static_cast<uint64_t>(rank + 1),
+            rank,
+            1,
+        };
+    }
+    SglangCachePoolOptionsV1 options{
+        {string("loans"), string("layout"), 7},
+        devices.data(),
+        devices.size(),
+        1,
+        0,
+        1,
+        1,
+        1,
+        rows,
+        1,
+    };
+    SglangErrorV1 error{};
+    Loans loans;
+    const auto table = loans.table();
+    auto* pool = create_pool(api, provider, options);
+    require(api.pool_set_checkpoint_loans(pool, &table, &error) == SGLANG_CACHE_DECLINED,
+            "Explicit checkpoint cap extended");
+    api.release_pool(pool);
+    options.max_checkpoints = 0;
+    pool = create_pool(api, provider, options);
+    attach_loans(api, pool, table);
+    const auto old = keys(api, provider, 1);
+    const auto recent = keys(api, provider, 2);
+    const auto publish = [&](const Keys& keys, unsigned char seed) {
+        Read capture(api);
+        check(api.pool_reserve_checkpoint(pool, nullptr, &capture, Read::receive, &error), error);
+        for (int rank = 0; rank < ranks; ++rank) {
+            require(capture.checkpoints[rank].data != nullptr, "Absent primary");
+            std::memset(capture.checkpoints[rank].data, seed + (3 * rank), stride);
+        }
+        check(api.pool_publish_checkpoint(pool, keys.data(), keys.size(), nullptr, rows,
+                                          capture.checkpoints.data(), 0, &error),
+              error);
+    };
+    publish(old, 19);
+    {
+        Read pinned(api);
+        check(api.pool_lookup_checkpoint(pool, {old.data(), old.size(), rows, 1}, &pinned,
+                                         Read::receive, &error),
+              error);
+        Read empty(api);
+        check(api.pool_reserve_checkpoint(pool, nullptr, &empty, Read::receive, &error), error);
+        require(pinned.checkpoints[0].data != nullptr && empty.checkpoints[0].data == nullptr &&
+                    !loans.allocated,
+                "Pinned primary was migrated or overwritten");
+    }
+    publish(recent, 31);
+    require(loans.allocated && loans.copies == 1, "Missing ranked primary migration");
+    const SglangCacheCheckpointQueryV1 query{old.data(), old.size(), rows, 0};
+    verify_ranked_restore(api, pool, loans, query);
+    ++loans.depth;
+    loans.reclaim(loans.cache, 1, loans.bank[1].data() + stride - 8, 8);
+    --loans.depth;
+    require(!loans.allocated && loans.releases == 1, "Rank 1 collision did not release pair");
+    SglangCachePoolStatsV1 stats{};
+    api.pool_stats(pool, &stats);
+    require(stats.unbacked_evictions == 2 && stats.entries == 0,
+            "Ordinary pressure did not use shared LRU order");
+    publish(old, 19);
+    publish(recent, 31);
+    verify_duplicate_loan(api, pool, loans, old, recent);
+    publish(old, 19);
+    check(api.pool_reset(pool, &error), error);
+    require(!loans.allocated && loans.releases == 3 && loans.owners == 1,
+            "Reset leaked a loan or lost the coordinator");
+    check(api.pool_set_checkpoint_loans(pool, nullptr, &error), error);
+    require(loans.owners == 0 && loans.reclaim == nullptr,
+            "Detach left callback or reference alive");
+
+    check(api.pool_set_checkpoint_loans(pool, &table, &error), error);
+    publish(old, 19);
+    publish(recent, 31);
+    verify_loan_fault(api, pool, loans, query);
+    pool = create_pool(api, provider, options);
+    api.pool_stats(pool, &stats);
+    require(stats.entries == 0 && memory[0].allocations == 6 && memory[1].allocations == 6,
+            "Poisoned pool was reused during compatible reattachment");
+    for (const auto* value : old)
+        api.release_keys(value);
+    for (const auto* value : recent)
+        api.release_keys(value);
+    api.release_pool(pool);
+}
+
 void exercise(const SglangPluginV1& plugin, SglangCapabilityV1 cap, void* provider) {
     const auto& api = *static_cast<const SglangSequenceCacheV1*>(cap.api);
+    verify_text_keys(api, provider);
+    verify_media_keys(api, provider);
     verify_capacity(api, provider, {.rank_count = 1, .expected_pages = 4});
     verify_capacity(api, provider, {.rank_count = 2, .expected_pages = 3});
     verify_capacity(api, provider, {.rank_count = 1, .expected_pages = 1});
@@ -341,10 +782,18 @@ void exercise(const SglangPluginV1& plugin, SglangCapabilityV1 cap, void* provid
             api.release_keys(key);
         require(plugin.stop(provider, &error) != 0, "Provider stopped while leases were alive");
     }
+    verify_reclaim(api, provider, options);
+    std::array<Memory, ranks> loan_memory{};
+    verify_loans(api, provider, loan_memory);
     check(plugin.stop(provider, &error), error);
     for (const auto& rank : memory) {
         require(rank.references == 0, "Provider retained memory owners after stop");
         require(rank.frees == rank.allocations, "Provider leaked resident cache allocations");
+    }
+    for (const auto& rank : loan_memory) {
+        require(rank.references == 0, "Provider retained loan memory owners after stop");
+        require(rank.live.size() == 2 && rank.frees + 2 == rank.allocations,
+                "Provider released quarantined slabs or retained healthy slabs");
     }
 }
 }

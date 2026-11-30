@@ -104,8 +104,8 @@ void release_pool(SglangCachePoolV1* pool) {
     const std::unique_ptr<SglangCachePoolV1> owner(pool);
     const std::scoped_lock lock(owner->provider.mutex);
     auto& storage = owner->storage;
-    storage->residency.pause();
-    if (!storage->quarantined && storage->identity.compatible(storage->identity))
+    if (storage->residency.pause() && !storage->quarantined &&
+        storage->identity.compatible(storage->identity))
         owner->provider.parked = std::move(storage);
 }
 

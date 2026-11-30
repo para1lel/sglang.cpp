@@ -72,5 +72,9 @@ int slab_copy_tail(const SglangCacheSlabV1* slab, int32_t rank, int32_t destinat
                    int32_t rows, void* stream, SglangErrorV1* error);
 void retain_lease(SglangCacheLeaseV1* lease);
 void release_lease(SglangCacheLeaseV1* lease);
-
+int pool_set_checkpoint_loans(const SglangCachePoolV1* pool, const SglangCacheLoanMemoryV1* memory,
+                              SglangErrorV1* error);
+int pool_restore_checkpoint_loan(const SglangCachePoolV1* pool, SglangCacheCheckpointQueryV1 query,
+                                 int32_t minimum, const SglangCacheLoanRestoreRankV1* ranks,
+                                 int32_t* end, SglangErrorV1* error);
 }

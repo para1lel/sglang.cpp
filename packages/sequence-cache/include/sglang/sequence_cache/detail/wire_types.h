@@ -56,8 +56,11 @@ class PrefixCacheKeys {
     void append_hex_keys(std::string& output) const;
 
   private:
+    class DigestContext;
+
     const Digest& digest(int end) const;
-    void append_row(int token, TextPosition position, std::string_view media, int feature_row);
+    void append_row(int token, TextPosition position, std::string_view media, int feature_row,
+                    const DigestContext* context = nullptr);
     std::shared_ptr<const PrefixCacheKeys> prefix_;
     int prefix_size_ = 0;
     std::vector<Digest> keys_;

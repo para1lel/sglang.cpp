@@ -25,9 +25,8 @@ constexpr int m40_columns = 48;
 constexpr int m10_columns = 16;
 constexpr int gate_cluster = 2;
 constexpr int m80_rows = text_target_fp8_m80_rows;
-constexpr int m80_half = m80_rows / 2;
-constexpr int m80_consumers = 2 * consumer_warps;
-constexpr int m80_threads = (m80_consumers + 2) * warp_size;
+constexpr int split_consumer_warps = 2 * consumer_warps;
+constexpr int split_consumer_threads = (split_consumer_warps + 2) * warp_size;
 
 template <int Columns> constexpr int scale_bytes = (Columns + 1) * static_cast<int>(sizeof(float));
 
@@ -57,7 +56,10 @@ template <int Capacity> struct Fp8RowJob : Fp8Job {
     const float* scales[Capacity];
 };
 
-struct Fp8M80Job : Fp8RowJob<m80_rows> {};
+template <int Capacity> struct Fp8SplitConsumerJob : Fp8RowJob<Capacity> {};
+
+template <typename Job> constexpr bool split_consumers = false;
+template <int Capacity> constexpr bool split_consumers<Fp8SplitConsumerJob<Capacity>> = true;
 
 struct Fp8GateUpJob : Fp8Job {
     const float* scales[m10_rows];
@@ -199,7 +201,7 @@ __device__ __forceinline__ void consume(DecodePipeline<Slots>& pipe, int count, 
     }
     constexpr int ordinary_fragment = Columns == 8 ? 8 : 16;
     constexpr int fragment = packed_m10 ? m10_rows : ordinary_fragment;
-    constexpr bool tail = packed_m40 || Halves;
+    constexpr bool tail = packed_m40 || (Halves && ResultRows % 16 == 8);
     constexpr int last_full_fragment = tail ? ResultRows - 8 : ResultRows;
     for (int index = 0; index < count; ++index) {
         const int slot = index % Slots;
@@ -279,31 +281,33 @@ __device__ __noinline__ void reduce_compact(const float* partials, int splits, i
     }
 }
 
-__device__ void store_m80_halves(const float (&result)[m80_half], float* partials, int splits,
-                                 int row_base, int out_width,
-                                 const Fp8RowPointers<m80_rows>& output) {
+template <int Columns, int Half>
+__device__ void store_halves(const float (&result)[Half], float* partials, int splits, int row_base,
+                             int active, int out_width, const Fp8RowPointers<Columns>& output) {
     const int thread = static_cast<int>(threadIdx.x);
     const int row = thread % tile_rows;
-    const int half = (thread / tile_rows) * m80_half;
-    if (thread < m80_consumers * warp_size) {
+    const int half = (thread / tile_rows) * Half;
+    if (thread < split_consumer_warps * warp_size) {
         if (splits == 1) {
             if (row_base + row < out_width) {
 #pragma unroll
-                for (int col = 0; col < m80_half; ++col) {
-                    output(half + col)[row_base + row] = __float2bfloat16_rn(result[col]);
+                for (int col = 0; col < Half; ++col) {
+                    if (half + col < active) {
+                        output(half + col)[row_base + row] = __float2bfloat16_rn(result[col]);
+                    }
                 }
             }
         } else {
 #pragma unroll
-            for (int col = 0; col < m80_half; ++col) {
+            for (int col = 0; col < Half; ++col) {
                 partials[((half + col) * tile_rows) + row] = result[col];
             }
         }
     }
     if (splits > 1) {
         cluster_sync();
-        reduce_compact<m80_rows, Fp8RowPointers<m80_rows>, m80_threads>(
-            partials, splits, row_base, m80_rows, out_width, &output);
+        reduce_compact<Columns, Fp8RowPointers<Columns>, split_consumer_threads>(
+            partials, splits, row_base, active, out_width, &output);
         cluster_sync();
     }
 }
@@ -382,11 +386,11 @@ __device__ void store_gate_up(const float (&result)[m10_columns], __nv_bfloat16*
     cluster_sync();
 }
 
-template <int Slots> __device__ void init_m80_pipeline(DecodePipeline<Slots>& pipe) {
+template <int Slots> __device__ void init_split_consumer_pipeline(DecodePipeline<Slots>& pipe) {
     for (int slot = 0; slot < Slots; ++slot) {
         init_barrier(&pipe.copy_ready[slot], 1);
         init_barrier(&pipe.accum_ready[slot], 1);
-        init_barrier(&pipe.accum_empty[slot], m80_consumers);
+        init_barrier(&pipe.accum_empty[slot], split_consumer_warps);
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 }
@@ -410,7 +414,7 @@ template <int Columns, bool Halves, int Slots>
 __device__ void begin_decode(DecodePipeline<Slots>& pipe, bool allocate) {
     if (threadIdx.x == 0) {
         if constexpr (Halves) {
-            init_m80_pipeline(pipe);
+            init_split_consumer_pipeline(pipe);
         } else {
             init_pipeline<true>(pipe);
         }
@@ -422,7 +426,7 @@ __device__ void begin_decode(DecodePipeline<Slots>& pipe, bool allocate) {
 }
 
 template <int Columns, int Slots = stages, typename Job = Fp8Job>
-__global__ __launch_bounds__((std::is_same_v<Job, Fp8M80Job> ? m80_threads : threads),
+__global__ __launch_bounds__((split_consumers<Job> ? split_consumer_threads : threads),
                              1) void fp8_decode(const __grid_constant__ Job job) {
     constexpr unsigned instruction = fp8_instruction<Columns>;
     alignas(1024) extern __shared__ unsigned char tiles[];
@@ -438,8 +442,8 @@ __global__ __launch_bounds__((std::is_same_v<Job, Fp8M80Job> ? m80_threads : thr
     constexpr bool compact = Columns == 80 || Columns == 160;
     const int active = gate_up ? m10_rows : min(Columns, job.rows - act_row);
     const int warp = static_cast<int>(threadIdx.x) / warp_size;
-    constexpr bool halves = std::is_same_v<Job, Fp8M80Job>;
-    constexpr int mma = halves ? m80_consumers : mma_warp;
+    constexpr bool halves = split_consumers<Job>;
+    constexpr int mma = halves ? split_consumer_warps : mma_warp;
     constexpr int copy = mma + 1;
     constexpr int scale_workers = mma * warp_size;
     const auto projection = projection_tile(job);
@@ -451,7 +455,7 @@ __global__ __launch_bounds__((std::is_same_v<Job, Fp8M80Job> ? m80_threads : thr
     const unsigned shared = shared_address(tiles);
     constexpr int full_result_rows = packed_m40 ? m40_rows : Columns;
     constexpr int packed_result_rows = packed_m10 ? m10_rows : full_result_rows;
-    float result[halves ? m80_half : packed_result_rows] = {};
+    float result[halves ? Columns / 2 : packed_result_rows] = {};
     if (warp < mma) {
         const auto* source =
             job.weight_scales[target] + static_cast<std::size_t>(row_block) * job.groups;
@@ -473,8 +477,8 @@ __global__ __launch_bounds__((std::is_same_v<Job, Fp8M80Job> ? m80_threads : thr
         free_tmem(&pipe.tmem, tmem_columns<Columns, Slots>);
     }
     if constexpr (halves) {
-        store_m80_halves(result, reinterpret_cast<float*>(tiles), splits, row_base,
-                         job.out_width[target], job.lanes[target]);
+        store_halves(result, reinterpret_cast<float*>(tiles), splits, row_base, active,
+                     job.out_width[target], job.lanes[target]);
     } else if constexpr (gate_up) {
         store_gate_up(result, reinterpret_cast<__nv_bfloat16*>(tiles), projection, warp, job);
     } else if constexpr (compact || packed_m10 || packed_m40) {
@@ -545,25 +549,6 @@ bool use_mlp_pipeline(const TextFp8DecodeTarget* targets, int target_count, int 
             targets[0].out_width == intermediate_width);
 }
 
-bool tp2_m80_shape(const TextFp8DecodeTarget* targets, int count, int in_width) {
-    constexpr int attention_width = 3072;
-    constexpr int gdn_qkv_width = 5120;
-    constexpr int gqa_query_gate_width = 6144;
-    constexpr int gqa_kv_width = 512;
-    if (count == 1) {
-        return targets[0].out_width == hidden_width &&
-               (in_width == attention_width || in_width == local_intermediate_width);
-    }
-    if (in_width != hidden_width)
-        return false;
-    if (count == 2) {
-        return tp2_gate_up_shape(targets, count, in_width) ||
-               (targets[0].out_width == gdn_qkv_width && targets[1].out_width == attention_width);
-    }
-    return count == 3 && targets[0].out_width == gqa_query_gate_width &&
-           targets[1].out_width == gqa_kv_width && targets[2].out_width == gqa_kv_width;
-}
-
 cudaError_t plan_fp8_splits(const LaunchTarget& target, int blocks, int groups, SplitPlan& plan) {
     return plan_splits(reinterpret_cast<const void*>(fp8_decode<tile_cols>), target, blocks, groups,
                        stages * stage_bytes<tile_cols>, scale_bytes<tile_cols>, plan);
@@ -614,8 +599,8 @@ launch_rows(const LaunchTarget& target, const TextFp8DecodeTarget* projections, 
     }
     const dim3 grid(plan.splits, blocks, 1);
     void* args[] = {&job};
-    if constexpr (std::is_same_v<Job, Fp8M80Job>) {
-        return launch_split(kernel, grid, shared, args, stream, grid.x, m80_threads);
+    if constexpr (split_consumers<Job>) {
+        return launch_split(kernel, grid, shared, args, stream, grid.x, split_consumer_threads);
     }
     return launch_split(kernel, grid, shared, args, stream, grid.x);
 }
@@ -633,18 +618,12 @@ std::optional<cudaError_t> launch_wide_rows(const LaunchTarget& target,
                                             int in_width, const TextFp8Projection* rows, int count,
                                             cudaStream_t stream) {
     if (count > text_target_fp8_m80_rows) {
-        return compact_status(launch_rows<text_target_fp8_m160_rows, 3, text_target_fp8_m160_rows>(
+        return compact_status(launch_rows<text_target_fp8_m160_rows, 3, text_target_fp8_m160_rows,
+                                          Fp8SplitConsumerJob<text_target_fp8_m160_rows>>(
             target, projections, target_count, input, in_width, rows, count, stream));
     }
     if (count > text_target_fp8_m40_rows) {
-        if (count == text_target_fp8_m80_rows &&
-            tp2_m80_shape(projections, target_count, in_width)) {
-            if (auto packed = compact_status(launch_rows<m80_rows, 4, m80_rows, Fp8M80Job>(
-                    target, projections, target_count, input, in_width, rows, count, stream))) {
-                return packed;
-            }
-        }
-        return compact_status(launch_rows<text_target_fp8_m80_rows, 4, text_target_fp8_m80_rows>(
+        return compact_status(launch_rows<m80_rows, 4, m80_rows, Fp8SplitConsumerJob<m80_rows>>(
             target, projections, target_count, input, in_width, rows, count, stream));
     }
     if (in_width == hidden_width && target_count == 2 &&

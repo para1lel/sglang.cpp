@@ -315,6 +315,8 @@ constexpr char protocol_usage[] =
     "Batch graphs: enabled by default for eligible decode steps.\n"
     "Eager decode: disable graph replay.\n"
     "GPU memory fraction defaults to 0.88. Prefix capacities of zero are automatic.\n"
+    "Resident GPU prefix reuse is enabled by default.\n"
+    "Use --lmcache-socket PATH to opt in to LMCache.\n"
     "Set --prefix-cache-entries 0 to disable resident prefix reuse and LMCache.\n";
 
 std::chrono::duration<double>

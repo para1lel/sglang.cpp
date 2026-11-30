@@ -3,6 +3,7 @@
 #include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/sequence_cache_api.h"
 
+#include <array>
 #include <tuple>
 
 namespace sglang::decoder {
@@ -65,6 +66,30 @@ std::shared_ptr<DeviceArena> DeviceArena::current(int device) {
     auto facade = std::unique_ptr<DeviceArena>(new DeviceArena(api, owner));
     std::ignore = guard.release();
     return {std::move(facade)};
+}
+
+bool DeviceArena::checkpoint_loan_memory(std::span<const std::shared_ptr<DeviceArena>> arenas,
+                                         SglangCacheLoanMemoryV1& memory) {
+    memory = {};
+    if (arenas.empty() || arenas.size() > SGLANG_SEQUENCE_CACHE_MAX_RANKS || !arenas.front())
+        return false;
+    const auto& api = arenas.front()->api_;
+    if (api.struct_size < offsetof(SglangCudaArenaApiV1, checkpoint_loan_memory) +
+                              sizeof(api.checkpoint_loan_memory) ||
+        api.checkpoint_loan_memory == nullptr)
+        return false;
+
+    std::array<SglangCudaArenaV1*, SGLANG_SEQUENCE_CACHE_MAX_RANKS> owners{};
+    for (std::size_t rank = 0; rank < arenas.size(); ++rank) {
+        const auto& arena = arenas[rank];
+        if (!arena || &arena->api_ != &api)
+            return false;
+        owners[rank] = arena->owner_;
+    }
+    SglangErrorV1 error{};
+    check_arena(api.checkpoint_loan_memory(owners.data(), arenas.size(), &memory, &error), error,
+                "Register CUDA checkpoint loan arenas");
+    return memory.owner.context != nullptr;
 }
 
 bool DeviceArena::active(int device) {
@@ -169,4 +194,13 @@ uint64_t DeviceArena::identity() const {
     return identity;
 }
 
+bool DeviceArena::loan_stats(SglangCudaArenaLoanStatsV1& stats) {
+    stats = {};
+    if (api_.struct_size < offsetof(SglangCudaArenaApiV1, loan_stats) + sizeof(api_.loan_stats) ||
+        api_.loan_stats == nullptr)
+        return false;
+    SglangErrorV1 error{};
+    check_arena(api_.loan_stats(owner_, &stats, &error), error, "Measure CUDA checkpoint loans");
+    return true;
+}
 }

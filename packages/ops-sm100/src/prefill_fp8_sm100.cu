@@ -640,15 +640,22 @@ bool packed_grouped_wide(GemmShape shape, const PackedSlices& packed, bool wide_
 std::optional<cudaError_t> launch_packed_tma(const PrefillFp8Projection& first,
                                              TextFp8ActivationView input, GemmShape shape,
                                              const PackedSlices& packed, TmaLaunch launch,
-                                             bool grouped_projection) {
+                                             bool grouped_projection, int sm_count) {
     const auto [rows, total_width, in_width] = shape;
     const auto& [output, count, packed_width, wide_slices] = packed;
     const auto device = launch.device;
     const bool packed_mlp_chunk = packed_mlp_slices(output, count, 17408);
     const bool packed_wide_mlp = packed_mlp_chunk || total_width == 16384 || total_width == 14336;
-    if (grouped_projection && packed_grouped_wide(shape, packed, packed_wide_mlp)) {
-        const auto wide = launch_tma<Tile<128, packed_wide_tile_cols, 4, 1, 1>>(
-            first.weight, first.scales, input, shape, output, {launch.stream, device, rows / 128});
+    using WideTile = Tile<128, packed_wide_tile_cols, 4, 1, 1>;
+    const int row_tiles = rows / WideTile::rows;
+    bool prefer_wide = grouped_projection && packed_grouped_wide(shape, packed, packed_wide_mlp);
+    if (!prefer_wide && sm_count > 0 && wide_slices && rows % WideTile::rows == 0) {
+        const auto blocks = static_cast<std::int64_t>(row_tiles) * (total_width / WideTile::cols);
+        prefer_wide = blocks * 2 >= static_cast<std::int64_t>(sm_count) * 3;
+    }
+    if (prefer_wide) {
+        const auto wide = launch_tma<WideTile>(first.weight, first.scales, input, shape, output,
+                                               {launch.stream, device, row_tiles});
         if (wide) {
             return wide;
         }
@@ -684,7 +691,6 @@ std::optional<cudaError_t> launch_packed_tma(const PrefillFp8Projection& first,
     return launch_tma<Tile<128, 128, 6, 2, 1>>(first.weight, first.scales, input, shape, output,
                                                launch);
 }
-
 }
 
 std::optional<cudaError_t> try_text_fp8_gemm_sm100(const std::uint8_t* weight,
@@ -749,11 +755,19 @@ std::optional<cudaError_t> try_prefill_fp8_packed_sm100(TextFp8ActivationView in
     if (!valid_packed_slices(first, input, shape, packed)) {
         return cudaErrorInvalidValue;
     }
-    int device = 0;
-    if (const auto status = tma_device(stream, device); status != cudaSuccess) {
-        return status;
+    decode_proj::LaunchTarget target{};
+    const auto prepared = decode_proj::prepare_launch(stream, target);
+    if (prepared && *prepared != cudaSuccess) {
+        return prepared;
     }
-    return launch_packed_tma(first, input, shape, packed, {stream, device}, grouped_projection);
+    if (!prepared) {
+        if (const auto status = tma_device(stream, target.device); status != cudaSuccess) {
+            return status;
+        }
+        target.sm_count = 0;
+    }
+    return launch_packed_tma(first, input, shape, packed, {stream, target.device},
+                             grouped_projection, target.sm_count);
 }
 
 std::optional<cudaError_t>

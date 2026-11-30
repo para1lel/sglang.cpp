@@ -48,6 +48,11 @@ class CapacityError : public std::runtime_error {
     bool retryable;
 };
 
+class CheckpointLoanError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+
 class Memory {
   public:
     explicit Memory(const SglangCacheMemoryV1& api);
@@ -120,6 +125,9 @@ class PrefixResidency {
     PrefixPages reserve_pages(const ResidentPrefixRead& read, int capacity, bool draft);
     PrefixSnapshots lookup_checkpoint(const PrefixRankKeys& keys, int maximum, int& end);
     PrefixSnapshots find_checkpoint(const PrefixRankKeys& keys, int end);
+    bool set_checkpoint_loans(const SglangCacheLoanMemoryV1* memory);
+    int restore_checkpoint_loan(const PrefixRankKeys& keys, int maximum, int minimum,
+                                const SglangCacheLoanRestoreRankV1* ranks);
     void commit_lookup(const ResidentPrefixRead& result, const PrefixRankKeys& keys,
                        int resident_gdn);
     void notify_released();
@@ -131,7 +139,7 @@ class PrefixResidency {
                             const std::shared_ptr<const LmCacheGroup>& io, int end,
                             const PrefixSnapshots& snapshots, bool backed = false);
     void stats(SglangCachePoolStatsV1& result) const;
-    void pause();
+    bool pause();
     void resume();
     void reset();
     void quarantine() noexcept;

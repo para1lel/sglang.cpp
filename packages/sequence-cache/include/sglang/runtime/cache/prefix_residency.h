@@ -6,6 +6,7 @@
 #include <cuda_runtime_api.h>
 #include <array>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -20,6 +21,7 @@ using PrefixRankKeys = std::vector<std::shared_ptr<PrefixCacheKeys>>;
 using PrefixPage = std::shared_ptr<const int>;
 using PrefixPages = std::vector<PrefixPage>;
 using PrefixSnapshots = std::array<std::shared_ptr<PrefixPrefillSnapshot>, 2>;
+using CacheLoanRestoreRank = SglangCacheLoanRestoreRankV1;
 
 struct ResidentPrefixRead {
     PrefixPages gqa;
@@ -82,6 +84,11 @@ class PrefixCapacityError : public std::runtime_error {
     bool retryable;
 };
 
+class CheckpointLoanError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+
 class PrefixResidency {
   public:
     PrefixResidency(const std::vector<int>& devices, bool enabled, bool draft,
@@ -98,6 +105,11 @@ class PrefixResidency {
     PrefixPages reserve_pages(const ResidentPrefixRead& read, int capacity, bool draft);
     PrefixSnapshots lookup_checkpoint(const PrefixRankKeys& keys, int maximum, int& end);
     PrefixSnapshots find_checkpoint(const PrefixRankKeys& keys, int end);
+    bool enable_checkpoint_loans(std::span<const int> devices);
+    void disable_checkpoint_loans();
+    int restore_checkpoint(
+        const PrefixRankKeys& keys, int maximum, int minimum,
+        const std::array<CacheLoanRestoreRank, SGLANG_SEQUENCE_CACHE_MAX_RANKS>& ranks);
     void commit_lookup(const ResidentPrefixRead& result, const PrefixRankKeys& keys,
                        int resident_gdn);
     void notify_released();

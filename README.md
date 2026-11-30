@@ -83,8 +83,8 @@ To serve on two reserved B200s, set `GPU_UUIDS` to their comma-separated UUIDs i
 rank order and run `CUDA_VISIBLE_DEVICES="$GPU_UUIDS" host ./build/bin/sglang-server --tp 2`.
 Use `GET /server_info` to verify the effective configuration. [Server information](packages/api-protocols/docs/native-model-info.md#server-information)
 
-LMCache prefix reuse is enabled by default. Start one node-local daemon with
-visibility of every GPU serving the model. [LMCache setup](packages/sequence-cache/docs/serving/lmcache.md)
+Native serves with GPU-resident prefix reuse by default. Pass an absolute
+`--lmcache-socket` to opt into CPU offload. [Native prefix cache](packages/sequence-cache/docs/prefix-cache.md) · [LMCache setup](packages/sequence-cache/docs/serving/lmcache.md)
 
 ## API and performance
 
@@ -94,7 +94,7 @@ visibility of every GPU serving the model. [LMCache setup](packages/sequence-cac
   [Text API](packages/api-protocols/docs/text-serving.md) · [Token-ID wire contract](packages/api-protocols/docs/text-serving.md#token-id-streaming-alias)
 - See the HTTP guides for host lifecycle, discovery, readiness, and admission.
   [HTTP transport](packages/http-transport/docs/http-server.md) · [Qwen HTTP API](packages/api-protocols/docs/http-server.md)
-- AgentX 256k is the performance standard for comparing native LMCache and pinned
-  vLLM on TP1 and TP2. [Benchmark procedure](docs/performance.md#agentx-performance-standard) · [Measured AgentX results](packages/model-qwen/docs/agentx-256k.md#timed-agentx-results)
+- AgentX 256k compares native and pinned vLLM with GPU-resident prefix reuse
+  on matching TP1 and TP2 devices. [Benchmark procedure](docs/performance.md#agentx-performance-standard) · [Archived results](packages/model-qwen/docs/agentx-256k.md#timed-agentx-results)
 - Find development commands in the [project guide](docs/development.md) and
   [Qwen package guide](packages/model-qwen/docs/development.md).

@@ -460,7 +460,8 @@ class QwenChatTemplate final : public ChatTemplate {
     explicit QwenChatTemplate(const std::filesystem::path& checkpoint);
     std::string render(const OrderedObject& chat, ChatInput input) const override;
     std::string render(const OrderedObject& chat, ChatInput input, const ChatTools& selection,
-                       std::vector<std::size_t>* boundaries = nullptr) const override;
+                       std::vector<std::size_t>* boundaries = nullptr,
+                       std::size_t* retention_boundary = nullptr) const override;
 
     std::string_view reasoning_instructions(const OrderedObject& chat) const;
     void append_tools(std::string& output, const json::Array& tools) const;
@@ -655,7 +656,8 @@ void QwenChatTemplate::append_tools(std::string& output, const json::Array& tool
 
 std::string QwenChatTemplate::render(const OrderedObject& chat, ChatInput input,
                                      const ChatTools& selection,
-                                     std::vector<std::size_t>* boundaries) const {
+                                     std::vector<std::size_t>* boundaries,
+                                     std::size_t* retention_boundary) const {
     auto turns = read_turns(chat);
     const bool thinking = boolean(chat, "enable_thinking", true);
     const bool preserve = boolean(chat, "preserve_thinking", true);
@@ -690,6 +692,10 @@ std::string QwenChatTemplate::render(const OrderedObject& chat, ChatInput input,
     std::vector<std::size_t> unused_boundaries;
     append_turns(output, turns, vision, thinking, preserve, query, input,
                  boundaries == nullptr ? unused_boundaries : *boundaries);
+    if (retention_boundary != nullptr) {
+        const auto role = turns.back().role;
+        *retention_boundary = generation && (role == "user" || role == "tool") ? output.size() : 0;
+    }
     if (generation) {
         output += "<|im_start|>assistant\n<think>\n";
         if (!thinking) {

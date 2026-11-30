@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 
 namespace sglang::decoder {
 
@@ -18,6 +19,8 @@ class DeviceArena {
     static std::shared_ptr<DeviceArena> start(int device, double utilization);
     static std::shared_ptr<DeviceArena> current(int device);
     static bool active(int device);
+    static bool checkpoint_loan_memory(std::span<const std::shared_ptr<DeviceArena>> arenas,
+                                       SglangCacheLoanMemoryV1& memory);
 
     ~DeviceArena();
     DeviceArena(const DeviceArena&) = delete;
@@ -47,6 +50,7 @@ class DeviceArena {
     ArenaAddress export_address(const void* pointer, std::size_t bytes = 1) const;
     SglangCacheMemoryV1 cache_memory() const;
     uint64_t identity() const;
+    bool loan_stats(SglangCudaArenaLoanStatsV1& stats);
 
   private:
     DeviceArena(const SglangCudaArenaApiV1& api, SglangCudaArenaV1* owner);

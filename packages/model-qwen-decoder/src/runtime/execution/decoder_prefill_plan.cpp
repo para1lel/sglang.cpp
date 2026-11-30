@@ -272,10 +272,12 @@ int long_serial_visible(const PrefillGrant* grants, int count, bool grouped) {
     return visible;
 }
 
-bool wants_resident_gqa_staging(int cached_tokens, int position, int rows) {
-    return cached_tokens >= staged_resident_min_position &&
-           position >= staged_resident_min_position && rows >= staged_resident_min_rows &&
-           position <= text_attention_max_tokens - rows;
+bool wants_resident_gqa_staging(int cached_tokens, int position, int rows, bool allow_short_tail) {
+    if (cached_tokens < staged_resident_min_position || position < staged_resident_min_position ||
+        rows < 1 || position > text_attention_max_tokens - rows)
+        return false;
+    return rows >= staged_resident_min_rows ||
+           (allow_short_tail && position + rows > staged_serial_min_position);
 }
 
 namespace {
@@ -297,10 +299,27 @@ int resident_gqa_extent(int min_position, int min_rows, const PrefillGrant* gran
     }
     return visible;
 }
+
+int ranked_tail_extent(const PrefillGrant* grants, int count) {
+    int visible = 0;
+    for (int index = 0; index < count; ++index) {
+        const auto& grant = grants[index];
+        if (grant.request == nullptr || grant.media != nullptr || grant.rows <= 1 ||
+            grant.tile_rows <= 1 || grant.position < 0 ||
+            grant.position > text_attention_max_tokens - grant.rows)
+            continue;
+        const int rows = ((grant.rows - 1) % grant.tile_rows) + 1;
+        const int end = grant.position + grant.rows;
+        if (rows < staged_resident_min_rows &&
+            wants_resident_gqa_staging(grant.request->cached_gqa_tokens, end - rows, rows, true))
+            visible = std::max(visible, end);
+    }
+    return visible;
+}
 }
 
 PrefillStagingPlan plan_prefill_gqa_staging(int serial_visible, const PrefillGrant* grants,
-                                            int count) {
+                                            int count, bool ranked) {
     const int existing =
         resident_gqa_extent(staged_serial_min_position, staged_resident_min_rows, grants, count);
     const int existing_full =
@@ -313,6 +332,7 @@ PrefillStagingPlan plan_prefill_gqa_staging(int serial_visible, const PrefillGra
     return {
         {std::max(resident, serial_visible), resident != 0},
         {std::max(fallback, serial_visible), fallback != 0},
+        ranked ? ranked_tail_extent(grants, count) : 0,
     };
 }
 

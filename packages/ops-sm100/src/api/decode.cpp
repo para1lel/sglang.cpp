@@ -238,6 +238,18 @@ int32_t submit_prefill_peer_rms_quantize([[maybe_unused]] const SglangOpsSm100Co
     return prefill_peer_rms_quantize(*row, peer, static_cast<cudaStream_t>(stream));
 }
 
+int32_t
+submit_prefill_peer_rms_quantize_rows([[maybe_unused]] const SglangOpsSm100ContextV1* context,
+                                      const SglangOpsSm100PrefillPeerNormRowV1* row,
+                                      const __nv_bfloat16* peer, int32_t rank, int32_t rows,
+                                      int32_t vector, int32_t launch, void* stream) {
+    if (row == nullptr)
+        return cudaErrorInvalidValue;
+    return prefill_peer_rms_quantize_rows(*row, peer, rank, rows, vector != 0,
+                                          static_cast<RmsQuantizeLaunch>(launch),
+                                          static_cast<cudaStream_t>(stream));
+}
+
 int32_t submit_tensor_core_decode_rms_project(
     [[maybe_unused]] const SglangOpsSm100ContextV1* context, const __nv_bfloat16* branch,
     __nv_bfloat16* residual, const __nv_bfloat16* weight, int32_t width, int32_t rows,
@@ -363,6 +375,7 @@ SglangOpsSm100DecodeV1 compose_decode_table(const SglangOpsSm100AttentionDecodeV
         .decode_fp8_project = sglang::decoder::submit_decode_fp8_project,
         .decode_fp8_qkv = sglang::decoder::submit_decode_fp8_qkv,
         .decode_fp8_gate_up = sglang::decoder::submit_decode_fp8_gate_up,
+        .prefill_peer_rms_quantize_rows = sglang::decoder::submit_prefill_peer_rms_quantize_rows,
     };
 }
 }

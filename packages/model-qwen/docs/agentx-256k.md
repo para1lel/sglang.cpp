@@ -9,7 +9,7 @@ Formal AgentX profiles use the local Qwen checkpoint and 30 minutes of dispatch 
 | Archived native source | `b0596c25eab50dfbe4b5a340da3a06f84f89b339`, tree `b250c6c96860e860ca4983d78c9b2bac02e6e06f`, Release binary SHA-256 `59748dd6424d97019d49360fe42d87ea9d6aaaf5472ed98cdfc19b41a3a806d8`. Release manifest `artifacts/pool-w6/release/b0596c25eab50dfbe4b5a340da3a06f84f89b339/official-release.sha256`, SHA-256 `9f40fb17faec4914bfb845584bc1afacc13c30f744b89f2d062d0fd7639671e3`. |
 | Takeover native seal | `d24ce1408eec8b17391224010f758449fdcfc8e0`, tree `abc83213fc5e1da444fde62b6820e88bc68eda86`, Release binary SHA-256 `e3347fc834fbbbc8ddd0f1ff4f07b57790703d0b979075e175d126036f1dea75`. |
 | Final PR5 native seal | `081d990bc1b170e69c16616f5c5d322ee14f6b8a`, tree `4990ee11d41dc6f357c48534429f3d71bd0c5f16`, Release binary SHA-256 `27d51c1224a5ec3e47f7c11842310cd8d7f463bed5679df5f4c0c281623b8fa9`. |
-| Native LMCache | Wheel `0.5.8`, SHA-256 `4ec775bda3a8c5f1f5b1ef0bbc441b666db86b57c3c2a7bcba47a4f6550b07cd`. Each width used one private daemon. [Daemon setup](../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) |
+| Archived native LMCache | Wheel `0.5.8`, SHA-256 `4ec775bda3a8c5f1f5b1ef0bbc441b666db86b57c3c2a7bcba47a4f6550b07cd`. Each width used one private daemon. [Daemon setup](../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) |
 | vLLM source | `vllm-project/vllm` at `81a8cb063e6247fe254d7caf7e98a6691d71022a`. Use `/data1/shared/dongwu.chen/environments/vllm-81a8cb063e62`. Both runs use `0.34.0rc1.dev787+g81a8cb063`, wheel SHA-256 `25358fa092260117176d78f4efeabfd06a0e49731d29bbcffd717dfedc498ad9`. [Pinned vLLM environment](../../../benchmarks/vllm/README.md) |
 | Model and tokenizer | `/data0/shared/Qwen3.8-27B-FP8` for both engines and the replay tokenizer. The checkpoint matches Qwen revision `c3a462cc3d38cf351f3b26cbd763469eeb74ef81` and supports 262,144 tokens. [Checkpoint record](research/checkpoint.md) |
 | Trace | `semianalysisai/cc-traces-weka-062126-256k`, revision `8fecd2fc56694469f758f0afbbb6335ad3043740`, file `traces.jsonl`. SHA-256 `e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef`. The corpus has 393 trajectories and 68,266 recorded requests. The largest recorded request has 255,999 combined input and output tokens. [Pinned trace][trace] · [Corpus description][corpus] |
@@ -19,27 +19,34 @@ The takeover and final PR5 seals are under `agentx-qualification-82dfde5b/sealed
 
 ## Run matrix
 
-Each historical engine comparison used matching GPU UUIDs and rank order. Native widths can overlap across separate NUMA nodes.
+Use local GPU prefix reuse for both engines. The archived comparisons used CPU offload at 64 GiB per GPU. Match GPU UUIDs and rank order across each pair. Native widths can overlap across separate NUMA nodes.
 
-| TP | Engine | CPU cache capacity | Physical GPUs in rank order | Live agent clients | Profile |
-| ---: | --- | ---: | --- | ---: | ---: |
-| 1 | Native + LMCache 0.5.8 | 64 GiB | B200 6 | 8 | 1,800 s |
-| 1 | vLLM + Simple KV Offload | 64 GiB | B200 6 | 8 | 1,800 s |
-| 2 | Native + LMCache 0.5.8 | 128 GiB | B200 1, 2 | 16 | 1,800 s |
-| 2 | vLLM + Simple KV Offload | 128 GiB | B200 1, 2 | 16 | 1,800 s |
+| TP | Engines | Physical GPUs in rank order | Live agent clients | Dispatch |
+| ---: | --- | --- | ---: | ---: |
+| 1 | Native and pinned vLLM | B200 6 | 8 | 1,800 s |
+| 2 | Native and pinned vLLM | B200 1, 2 | 16 | 1,800 s |
 
-TP1 uses B200 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`) on NUMA node 1. Pin its server to CPUs `72-81` and its client to `82-83`. TP2 uses NUMA node 0. Its rank 0 is B200 1 (`GPU-9a94015a-6a0d-1ae1-82db-b6736b77562e`). Its rank 1 is B200 2 (`GPU-7e25f95a-29b7-9f94-ce9a-2a2871cf7c0c`). Pin the TP2 server to CPUs `12-21,24-33` and its client to `22-23,34-35`. Pin the LMCache daemon to the client CPUs. Confirm UUIDs, rank placement, and availability at startup.
+TP1 uses B200 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`) on NUMA node 1. Pin its server to CPUs `72-81` and its client to `82-83`. TP2 uses NUMA node 0. Its rank 0 is B200 1 (`GPU-9a94015a-6a0d-1ae1-82db-b6736b77562e`). Its rank 1 is B200 2 (`GPU-7e25f95a-29b7-9f94-ce9a-2a2871cf7c0c`). Pin the TP2 server to CPUs `12-21,24-33` and its client to `22-23,34-35`. Confirm UUIDs, rank placement, and availability at startup.
 
 ## Execution
 
-1. Freeze commands and record effective settings. Verify 262,144-token context. Record scheduler, sampling, KV format and draft depth. This checkpoint has no published golden SPEED-Bench acceptance calibration. For the current native profile, use eight default slots at TP1 and set 16 slots at TP2. Use defaults for other runtime options. Historical native runs explicitly pinned those slots, 32,768 batch tokens, MTP4 and GPU utilization `.88`.
-2. Start a fresh engine per arm. Start a private [LMCache daemon](../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) at the matrix capacity. Pass its socket with `--lmcache-socket`. Share the daemon and ordered UUIDs across both [TP2 ranks](../../parallel-runtime/docs/serving/tp2.md#prerequisites-and-command).
-3. For the historical control, configure vLLM with the matrix TP size, 8/16 sequences, and `--max-model-len 262144`. Set `--max-num-batched-tokens 32768`. Set `VLLM_USE_SIMPLE_KV_OFFLOAD=1` and `--kv-offloading-backend native`. Set `--kv-offloading-size` to the matrix total. Enable prefix caching and `--enable-prompt-tokens-details`. Verify `SimpleCPUOffloadConnector`. [Pinned environment](../../../benchmarks/vllm/README.md) · [Connector selection][offload] · [Capacity option][capacity]
+1. Freeze commands and record effective settings. Verify 262,144-token context, eight active slots at TP1 and 16 at TP2. Record batch limit, sampling, KV format and draft depth. This checkpoint has no published golden SPEED-Bench acceptance calibration.
+2. Start a fresh unprofiled engine per arm. Use the same ordered GPU UUIDs and server CPU set. Verify native reports `resident_prefix_cache=true`, `lmcache_enabled=false`, and `lmcache_available=false` in `/server_info`. [Native server information](../../api-protocols/docs/native-model-info.md#server-information)
+3. Verify vLLM APC is enabled and CPU KV offload is disabled. Preserve the effective engine settings. [Pinned environment](../../../benchmarks/vllm/README.md)
 4. Verify streaming `/v1/chat/completions`, tokenizer, context and terminal prompt, completion, and cached token counts. Preserve the readiness receipt. Start fresh after cache-populating probes.
 5. Verify the trace digest, seed `42`, 25–75% trajectory start range, and `first_turn_prefix` cache busting. Warm up ten requests per lane with whole trajectories. Replay trace timing and subagent dependencies across eight lanes per GPU. Fan-out can exceed the lane count.
 6. Dispatch for 1,800 seconds after warmup. Give outstanding requests 30 seconds to drain. Score valid profiling responses, including those from drain. Record phase boundaries. [Replay methodology][methodology]
 
-Put Pixi on `PATH` and stage the trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl`. Fetch dependencies and the trace through `http://127.0.0.1:7890`. The wrapper verifies the trace and uses the locked client offline. Run from the repository root with matrix client affinity and a new `RUN_DIR`. [Replay command](../../../benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
+Start the native or vLLM engine from the repository root. Set `GPU_UUIDS` in rank order and `SERVER_CPUS` from the run matrix. Use a native Release manifest whose arguments preserve the benchmark settings. [Native manifest checks](../../../benchmarks/agentx/serve-hbm.sh#L31)<!-- prefix: "check_native" -->
+
+```bash
+CUDA_VISIBLE_DEVICES="$GPU_UUIDS" taskset --cpu-list "$SERVER_CPUS" \
+  bash benchmarks/agentx/serve-hbm.sh native "$TP" "$PORT" "$SERVER_BIN" "$RUNTIME_MANIFEST"
+CUDA_VISIBLE_DEVICES="$GPU_UUIDS" taskset --cpu-list "$SERVER_CPUS" \
+  bash benchmarks/agentx/serve-hbm.sh vllm "$TP" "$PORT"
+```
+
+Put Pixi on `PATH` and stage the trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl`. Fetch dependencies and the trace through `http://127.0.0.1:7890`. The wrapper verifies the trace and uses the locked client offline. Run from the repository root with matrix client affinity and a new `RUN_DIR`. Set `SERVED_MODEL` to `Qwen3.8-27B-FP8` for native or `benchmark` for pinned vLLM. [Replay command](../../../benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
 
 ```bash
 taskset --cpu-list "$CLIENT_CPUS" bash benchmarks/agentx/run-agentx.sh \
@@ -73,11 +80,11 @@ Keep evidence under `artifacts/agentx-256k/`. Seal commands, resolved configs, b
 
 Closed-loop dependencies can change the mix of finalized requests. Metrics use each run’s own finalized cohort and observation span.
 
-### Current native results
+### Archived native LMCache results
 
-The current campaign used Release `c7a6ab2114b8859b91c7fd66bd24aa6c6aa3815e` with the formal replay and B200 placement above. Each run started a fresh private LMCache 0.5.8 daemon with 64 GiB per GPU. The installed Release receipt is `artifacts/gpu-scaled-prefix-pool/RoundtripQA/installed-release.sha256`, SHA-256 `4e22df3e730b4438887e4f0a6b60b2f6c700b1ce3ebbf4aef96305e9cc52f0e9`.
+This campaign used Release `c7a6ab2114b8859b91c7fd66bd24aa6c6aa3815e` with the formal replay and B200 placement above. Each run started a fresh private LMCache 0.5.8 daemon with 64 GiB per GPU. The installed Release receipt is `artifacts/gpu-scaled-prefix-pool/RoundtripQA/installed-release.sha256`, SHA-256 `4e22df3e730b4438887e4f0a6b60b2f6c700b1ce3ebbf4aef96305e9cc52f0e9`.
 
-TP1 used the default eight active requests. TP2 set `--max-active 16` to serve the 16 replay lanes and match the archived formal admission setting. Both used defaults for the 32,768-token batch limit, MTP4, `.88` GPU memory utilization and automatic prefix pools. Checkpoint sampling was `temperature=1.0`, `top_k=20`, `top_p=0.95`. Final PR5 explicitly set the same admission, batch and MTP limits and memory utilization. Both current runs reported the `qwen3` reasoning parser. Final PR5 reported no reasoning parser. [Scheduler defaults](../../generation-scheduler/src/scheduler_config.cpp#L79)<!-- prefix: "options.conf" -->
+TP1 used the default eight active requests. TP2 set `--max-active 16` to serve the 16 replay lanes and match the archived formal admission setting. Both used defaults for the 32,768-token batch limit, MTP4, `.88` GPU memory utilization and automatic prefix pools. Checkpoint sampling was `temperature=1.0`, `top_k=20`, `top_p=0.95`. Final PR5 explicitly set the same admission, batch and MTP limits and memory utilization. The two `c7a6ab2` runs reported the `qwen3` reasoning parser. Final PR5 reported no reasoning parser.
 
 The automatic pools reported 16,384 and 32,768 GQA pages and 93 and 293 GDN slots at TP1 and TP2, respectively. TP2 sharded the MTP draft across both ranks.
 
@@ -159,7 +166,7 @@ Native TP1 engine counters matched finalized warmup and profiling SSE exactly. N
 
 Native used 8/16 running-request slots, a 32,768-token batch limit, 262,144 context, and four-token MTP with model sampling defaults. Target GQA used `grouped-split`. At `--gpu-memory-utilization 0.88`, the automatic HBM prefix pools reported 16,384 GQA pages and 49 GDN checkpoint slots at TP1. TP2 reported 32,768 pages and 107 slots. The native GQA and draft caches used MXFP8. LMCache 0.5.8 reported `0.5.8+native-v5` over SLC3. [Native prefix cache](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume)
 
-The sampled resident target GQA high-water was 16,384 of 16,384 pages at TP1 and 32,672 of 32,768 pages at TP2. The gauge counts resident prefix pages. Active requests and transfers can also hold page leases. See each native arm's `client/server_metrics_export.json` in the [run receipts](#run-receipts). [Resident page accounting](../../sequence-cache/src/prefix_residency.cpp#L785)<!-- prefix: "void PrefixR" -->
+The sampled resident target GQA high-water was 16,384 of 16,384 pages at TP1 and 32,672 of 32,768 pages at TP2. The gauge counts resident prefix pages. Active requests and transfers can also hold page leases. See each native arm's `client/server_metrics_export.json` in the [run receipts](#run-receipts). [Resident page accounting](../../sequence-cache/src/prefix_residency.cpp#L740)<!-- prefix: "void PrefixR" -->
 
 The archived replay payloads omitted temperature, top-k, and top-p. Native used checkpoint defaults (`temperature=1.0`, `top_k=20`, `top_p=0.95`). Both vLLM arms used `--generation-config vllm`, which selected vLLM defaults (`temperature=1.0`, `top_k=0`, `top_p=1.0`). The measurements compare those effective policies. [Run receipts](#run-receipts) · [vLLM default resolution](https://github.com/vllm-project/vllm/blob/81a8cb063e6247fe254d7caf7e98a6691d71022a/vllm/config/model.py#L1978)
 

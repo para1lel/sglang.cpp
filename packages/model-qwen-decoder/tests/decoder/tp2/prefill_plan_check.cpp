@@ -271,10 +271,35 @@ void check_earlier_resident_staging() {
              legacy.fallback.visible == 33791 && !legacy.fallback.resident,
          "Earlier resident staging changed the legacy serial allocation");
 }
+
+void check_ranked_short_tail_staging() {
+    const DeviceScope device(0);
+    Request request(0);
+    request.cached_gqa_tokens = 194559;
+    PrefillGrant grant{&request, nullptr, 194559, 9217, 1024, 9217, nullptr, nullptr};
+    const auto original = plan_prefill_gqa_staging(0, &grant, 1);
+    const auto ranked = plan_prefill_gqa_staging(0, &grant, 1, true);
+    need(original.ranked_tail_visible == 0 && ranked.ranked_tail_visible == 203776 &&
+             ranked.preferred.visible == original.preferred.visible &&
+             ranked.fallback.visible == original.fallback.visible &&
+             ranked.preferred.resident == original.preferred.resident &&
+             ranked.fallback.resident == original.fallback.resident,
+         "Ranked short tails must preserve prior allocation tiers");
+    need(!wants_resident_gqa_staging(16383, 32768, 1, true) &&
+             !wants_resident_gqa_staging(16384, 32767, 1, true) &&
+             wants_resident_gqa_staging(16384, 32767, 2, true) &&
+             wants_resident_gqa_staging(16384, 262143, 1, true) &&
+             !wants_resident_gqa_staging(16384, 262143, 2, true),
+         "Ranked short tails must match the long raw arithmetic range");
+    grant.rows = 1;
+    need(plan_prefill_gqa_staging(0, &grant, 1, true).ranked_tail_visible == 0,
+         "Scalar grants must retain their original workspace");
+}
 }
 
 void check_tp2_prefill_plan() {
     check_earlier_resident_staging();
+    check_ranked_short_tail_staging();
     const std::vector<Input> short_pair{{128, 0, 128}, {128, 13, 129}};
     run(short_pair, {{'S', 0, 0, 256, 2, {}}});
     run(short_pair, {}, min_partial_prefill_rows);

@@ -438,6 +438,28 @@ void encode_prompt(std::vector<int>& output, int max_new_tokens, std::string_vie
     }
 }
 
+int prompt_retention_end(const Tokenizer& model, std::string_view prompt,
+                         std::span<const int> tokens, std::size_t boundary) {
+    if (boundary == 0 || boundary >= prompt.size() || tokens.empty())
+        return 0;
+    const auto opener = prompt.substr(boundary);
+    std::vector<int> opening_tokens;
+    try {
+        model.append_encoded(opening_tokens, opener, tokens.size(), {});
+    } catch (const std::length_error&) {
+        return 0;
+    }
+    if (opening_tokens.empty() || opening_tokens.size() >= tokens.size() ||
+        !std::ranges::equal(tokens.last(opening_tokens.size()), opening_tokens)) {
+        return 0;
+    }
+    const auto first = opening_tokens.front();
+    const auto marker = model.piece(first, false);
+    if (marker.empty() || !opener.starts_with(marker) || !model.piece(first, true).empty())
+        return 0;
+    return static_cast<int>(tokens.size() - opening_tokens.size());
+}
+
 std::vector<int> token_prompt(const Tokenizer& tokenizer, const json::Value& input,
                               int max_new_tokens, const char* shape_error, const char* token_error,
                               bool allow_empty = false) {
@@ -920,9 +942,13 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
             ? renderer.text_chat_input(normalized, request.options.generated_top_logprobs >= 0)
             : ChatInput::http;
     std::vector<std::size_t> boundaries;
-    const auto prompt = renderer.render(normalized, input, &tools, &boundaries);
+    std::size_t retention_boundary = 0;
+    const auto prompt = renderer.render(normalized, input, &tools, &boundaries,
+                                        media ? nullptr : &retention_boundary);
     validate_prompt(prompt);
     encode_prompt(request.prompt, request.options.max_new_tokens, prompt, tokenizer, boundaries);
+    request.options.prompt_retention_end =
+        prompt_retention_end(tokenizer.get(), prompt, request.prompt, retention_boundary);
     if (media) {
         auto& prepared = request.media.emplace();
         prepared.template_ids = std::move(request.prompt);

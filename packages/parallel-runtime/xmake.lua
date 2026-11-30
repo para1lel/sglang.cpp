@@ -57,7 +57,7 @@ target_end()
 
 target("sglang-parallel-runtime")
     set_kind("shared")
-    set_version("1.0.0")
+    set_version("1.0.1")
     set_targetdir("$(builddir)/packages/parallel-runtime")
     set_values("sglang.plugin.name", "parallel-runtime")
     add_rules("sglang.plugin")
@@ -101,5 +101,20 @@ if has_config("tp2-collective-check") then
         add_rpathdirs(path.join(toolkit, "lib"))
         add_syslinks("cudart", "dl")
         add_files("tests/decoder/tp2/collective_check.cpp")
+    target_end()
+
+    target("tp2-prefill-peer-parity")
+        set_kind("binary")
+        set_default(false)
+        set_targetdir("$(builddir)/bin")
+        add_includedirs(path.join(project, "core/include"),
+                        path.join(project, "packages/ops-sm100/include"),
+                        path.join(project, "packages/ops-sm100-attention/include"),
+                        path.join(toolkit, "include"), path.join(nccl, "include"))
+        add_linkdirs(path.join(toolkit, "lib"), path.join(nccl, "lib"))
+        add_rpathdirs(path.join(toolkit, "lib"), path.join(nccl, "lib"))
+        add_links(":libnccl.so.2")
+        add_syslinks("cudart", "dl")
+        add_files("tests/decoder/tp2/prefill_peer_parity.cpp")
     target_end()
 end

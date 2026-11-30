@@ -138,20 +138,40 @@ __global__ __launch_bounds__(block_threads) void vector_rms(const Bf16* branch, 
     __shared__ alignas(16) Bf16 staged_branch[rms_hidden_width];
     __shared__ alignas(16) Bf16 staged_residual[Residual ? rms_hidden_width : 1];
     const auto thread = static_cast<int>(threadIdx.x);
-    for (int col = thread * vector_width; col < rms_hidden_width;
-         col += block_threads * vector_width) {
-        if constexpr (Peer) {
-            const auto local = reinterpret_cast<const uint4*>(branch + col)[0];
-            const auto peer = reinterpret_cast<const uint4*>(remote + col)[0];
-            reinterpret_cast<uint4*>(staged_branch + col)[0] = prefill_bf16_sum(local, peer);
-        } else {
-            stage_rms_vector_async(branch + col, staged_branch + col);
+    if constexpr (Peer) {
+        constexpr int columns_per_step = block_threads * vector_width;
+        constexpr int steps = (rms_hidden_width + columns_per_step - 1) / columns_per_step;
+        uint4 local[steps];
+#pragma unroll
+        for (int step = 0; step < steps; ++step) {
+            const int col = (thread * vector_width) + (step * columns_per_step);
+            if (col < rms_hidden_width) {
+                stage_rms_vector_async(remote + col, staged_branch + col);
+                if constexpr (Residual)
+                    stage_rms_vector_async(residual + col, staged_residual + col);
+                local[step] = reinterpret_cast<const uint4*>(branch + col)[0];
+            }
         }
-        if constexpr (Residual)
-            stage_rms_vector_async(residual + col, staged_residual + col);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+#pragma unroll
+        for (int step = 0; step < steps; ++step) {
+            const int col = (thread * vector_width) + (step * columns_per_step);
+            if (col < rms_hidden_width) {
+                auto& packed = reinterpret_cast<uint4*>(staged_branch + col)[0];
+                packed = prefill_bf16_sum(local[step], packed);
+            }
+        }
+    } else {
+        for (int col = thread * vector_width; col < rms_hidden_width;
+             col += block_threads * vector_width) {
+            stage_rms_vector_async(branch + col, staged_branch + col);
+            if constexpr (Residual)
+                stage_rms_vector_async(residual + col, staged_residual + col);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     float squares = 0.0F;
 #pragma unroll
@@ -375,24 +395,32 @@ __global__ void packed_vocab_rms_kernel(const __grid_constant__ decoder::TcVocab
 }
 
 template <bool HasResidual, bool PackedGroups = false, bool LaunchDependents = false,
-          bool AsyncStage = PackedGroups>
+          bool AsyncStage = PackedGroups, bool Peer = false>
 __device__ __forceinline__ void rms_quantize(const __nv_bfloat16* branch, __nv_bfloat16* residual,
                                              const __nv_bfloat16* weight, __nv_bfloat16* normalized,
-                                             TextFp8Activation activation) {
+                                             TextFp8Activation activation,
+                                             const __nv_bfloat16* remote = nullptr) {
     constexpr int vector_width = sizeof(uint4) / sizeof(__nv_bfloat16);
     __shared__ alignas(16) __nv_bfloat16 branch_values[rms_hidden_width];
     __shared__ alignas(16) __nv_bfloat16 residual_values[HasResidual ? rms_hidden_width : 1];
     __shared__ alignas(16) __nv_bfloat16 gains[rms_hidden_width];
     for (int col = static_cast<int>(threadIdx.x) * vector_width; col < rms_hidden_width;
          col += block_threads * vector_width) {
+        if constexpr (Peer) {
+            const auto first = reinterpret_cast<const uint4*>(branch + col)[0];
+            const auto second = reinterpret_cast<const uint4*>(remote + col)[0];
+            reinterpret_cast<uint4*>(branch_values + col)[0] = prefill_bf16_sum(first, second);
+        }
         if constexpr (AsyncStage) {
-            stage_rms_vector_async(branch + col, branch_values + col);
+            if constexpr (!Peer)
+                stage_rms_vector_async(branch + col, branch_values + col);
             if constexpr (HasResidual) {
                 stage_rms_vector_async(residual + col, residual_values + col);
             }
             stage_rms_vector_async(weight + col, gains + col);
         } else {
-            stage_rms_vector(branch + col, {branch_values + col});
+            if constexpr (!Peer)
+                stage_rms_vector(branch + col, {branch_values + col});
             if constexpr (HasResidual) {
                 stage_rms_vector(residual + col, {residual_values + col});
             }
@@ -422,6 +450,17 @@ __global__ void prefill_rms_quantize(const __nv_bfloat16* branch, __nv_bfloat16*
     rms_quantize<HasResidual, PackedGroups, LaunchDependents, AsyncStage>(
         branch + offset, HasResidual ? residual + offset : nullptr, weight, normalized + offset,
         activation);
+}
+
+template <bool PackedGroups, bool LaunchDependents, bool AsyncStage>
+__global__ void prefill_peer_rms_kernel(const Bf16* first, const Bf16* second, Bf16* residual,
+                                        const Bf16* gain, Bf16* normalized,
+                                        TextFp8Activation activation) {
+    const auto offset = static_cast<std::size_t>(blockIdx.x) * rms_hidden_width;
+    activation.values += offset;
+    activation.scales += offset / text_fp8_group_size;
+    rms_quantize<true, PackedGroups, LaunchDependents, AsyncStage, true>(
+        first + offset, residual + offset, gain, normalized + offset, activation, second + offset);
 }
 
 template <bool HasResidual, typename Rows>
@@ -594,6 +633,41 @@ bool decoder::aligned_prefill_peer_norm(const PrefillPeerNormRow& row) {
 cudaError_t decoder::prefill_peer_rms_quantize(PrefillPeerNormRow row, const __nv_bfloat16* peer,
                                                cudaStream_t stream) {
     return launch_prefill_norm_vector<true>(row, peer, stream);
+}
+
+cudaError_t decoder::prefill_peer_rms_quantize_rows(PrefillPeerNormRow row, const Bf16* peer,
+                                                    int rank, int rows, bool vector,
+                                                    RmsQuantizeLaunch launch, cudaStream_t stream) {
+    if (rows <= 0 || rows > grouped_prefill_max_rows || rank < 0 || rank > 1 ||
+        !aligned_prefill_peer_norm(row) || peer == nullptr || !aligned(peer, alignof(uint4)) ||
+        (!vector && row.normalized == nullptr) || (vector && rows != grouped_prefill_max_rows)) {
+        return cudaErrorInvalidValue;
+    }
+    if (rank == 1)
+        std::swap(row.branch, peer);
+    if (vector)
+        return launch_prefill_norm_vector<true>(row, peer, stream);
+    using Launch = RmsQuantizeLaunch;
+    const bool prefetch = launch == Launch::prefetch_decode_weights;
+    void* args[]{
+        static_cast<void*>(&row.branch),     static_cast<void*>(&peer),
+        static_cast<void*>(&row.residual),   static_cast<void*>(&row.gain),
+        static_cast<void*>(&row.normalized), &row.activation,
+    };
+    const auto kernel = [&] {
+        if (launch == Launch::full_group_prefill && rows == grouped_prefill_max_rows)
+            return prefill_peer_rms_kernel<true, false, false>;
+        if (rows >= 2 && rows <= 32) {
+            if (prefetch || (launch == Launch::packed_gate_up && rows == 32))
+                return prefill_peer_rms_kernel<true, true, true>;
+            return prefill_peer_rms_kernel<true, false, true>;
+        }
+        if (prefetch)
+            return prefill_peer_rms_kernel<false, true, false>;
+        return prefill_peer_rms_kernel<false, false, false>;
+    }();
+    return wide_verify_launch_status(
+        cudaLaunchKernel(kernel, rows, block_threads, args, 0, stream));
 }
 
 std::optional<cudaError_t>

@@ -46,6 +46,34 @@ std::string_view string_view(SglangStringV1 string) {
     return {string.data, string.size};
 }
 
+class PrefixCacheKeys::DigestContext {
+  public:
+    DigestContext() : context_(EVP_MD_CTX_new(), EVP_MD_CTX_free) {
+        const std::unique_ptr<EVP_MD, decltype(&EVP_MD_free)> algorithm(
+            EVP_MD_fetch(nullptr, "SHA256", nullptr), EVP_MD_free);
+        if (!algorithm || !context_ ||
+            EVP_DigestInit_ex2(context_.get(), algorithm.get(), nullptr) != 1) {
+            throw std::runtime_error("Cannot initialize prefix SHA-256 digest");
+        }
+    }
+
+    Digest hash(std::string_view bytes) const {
+        Digest digest;
+        unsigned int length = 0;
+        if (EVP_DigestInit_ex2(context_.get(), nullptr, nullptr) != 1 ||
+            EVP_DigestUpdate(context_.get(), bytes.data(), bytes.size()) != 1 ||
+            EVP_DigestFinal_ex(context_.get(), reinterpret_cast<unsigned char*>(digest.data()),
+                               &length) != 1 ||
+            length != digest.size()) {
+            throw std::runtime_error("Cannot compute prefix SHA-256 digest");
+        }
+        return digest;
+    }
+
+  private:
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context_;
+};
+
 PrefixCacheKeys::PrefixCacheKeys(const SglangCacheKeysInitV1& init)
     : world_size_(init.world_size), rank_(init.rank), kv_heads_(init.kv_heads),
       target_layers_(init.target_layers), max_tokens_(init.max_tokens) {
@@ -58,14 +86,17 @@ PrefixCacheKeys::PrefixCacheKeys(const SglangCacheKeysInitV1& init)
         throw std::invalid_argument("Invalid prefix key geometry");
     }
     keys_.reserve(init.row_count + 1);
-    keys_.push_back(sha256(string_view(init.domain)));
+    const auto domain = string_view(init.domain);
+    const DigestContext context;
+    keys_.push_back(context.hash(domain));
     for (std::size_t index = 0; index < init.row_count; ++index) {
         if (init.rows == nullptr) {
-            append(init.tokens[index]);
+            const auto position = static_cast<int>(index);
+            append_row(init.tokens[index], {position, position, position}, {}, -1, &context);
         } else {
             const auto& row = init.rows[index];
             append_row(row.token, {row.position[0], row.position[1], row.position[2]},
-                       string_view(row.media_identity), row.feature_row);
+                       string_view(row.media_identity), row.feature_row, &context);
         }
     }
     tokens_ = init.token_count;
@@ -127,7 +158,7 @@ void PrefixCacheKeys::append(int token) {
 }
 
 void PrefixCacheKeys::append_row(int token, TextPosition position, std::string_view media,
-                                 int feature_row) {
+                                 int feature_row, const DigestContext* context) {
     constexpr std::size_t fixed = Digest{}.size() + (std::size_t{5} * 4);
     std::array<char, fixed + 64> input{};
     if (media.size() > input.size() - fixed)
@@ -140,7 +171,8 @@ void PrefixCacheKeys::append_row(int token, TextPosition position, std::string_v
     encode_integer(out, position.width);
     encode_integer(out, feature_row);
     std::copy(media.begin(), media.end(), out);
-    keys_.push_back(sha256({input.data(), fixed + media.size()}));
+    const std::string_view encoded(input.data(), fixed + media.size());
+    keys_.push_back(context != nullptr ? context->hash(encoded) : sha256(encoded));
 }
 
 int PrefixCacheKeys::tokens() const {

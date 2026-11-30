@@ -169,7 +169,12 @@ DecoderOptions request_options(const SglangModelRequestV1& request,
         result.label_token_ids =
             std::make_shared<const std::vector<int>>(labels.begin(), labels.end());
     }
-    result.publish_prefix_checkpoints = input.publish_prefix_checkpoints != 0;
+    const auto publication = static_cast<uint32_t>(input.publish_prefix_checkpoints);
+    result.publish_prefix_checkpoints = publication != 0;
+    result.prompt_retention_end =
+        (publication & ~SGLANG_MODEL_PREFIX_RETENTION_MASK) == SGLANG_MODEL_PREFIX_RETENTION_TAG
+            ? static_cast<int32_t>(publication & SGLANG_MODEL_PREFIX_RETENTION_MASK)
+            : 0;
     callbacks(result, request);
     cache_options(result, request, cache);
     return result;

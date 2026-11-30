@@ -512,11 +512,17 @@ template <bool Partial, bool CausalGroup, bool LongPage>
 bool valid_staged_rows(const decoder::PagedPrefillSequence& sequence, int position) {
     const int rows = sequence.rows;
     if constexpr (Partial) {
-        constexpr int min_rows = LongPage ? decoder::staged_resident_min_rows : 256;
         constexpr int max_visible = LongPage ? text_attention_max_tokens : 32768;
         constexpr int max_rows = CausalGroup ? staged_causal_group_rows : flash_chunk;
-        return rows >= min_rows && rows <= max_rows && sequence.position >= 0 &&
-               sequence.position <= max_visible - rows;
+        if (rows < 1 || rows > max_rows || sequence.position < 0 ||
+            sequence.position > max_visible - rows)
+            return false;
+        if constexpr (LongPage) {
+            return rows >= decoder::staged_resident_min_rows ||
+                   (sequence.cache.kv_heads == gqa_rank_geometry.kv_heads &&
+                    sequence.position + rows > decoder::staged_serial_min_position);
+        }
+        return rows >= 256;
     }
     if constexpr (CausalGroup) {
         constexpr int context = LongPage

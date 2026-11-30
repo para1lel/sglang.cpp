@@ -1,27 +1,16 @@
-#include "sglang/sequence_cache/detail/residency.h"
+#include "include/prefix_residency_state.h"
 
 #include "sglang/sequence_cache/detail/lmcache_group.h"
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <limits>
-#include <list>
-#include <map>
-#include <mutex>
 #include <numeric>
-#include <thread>
-#include <unordered_map>
 #include <utility>
 
 namespace sglang::cache {
-namespace {
+namespace residency {
 
-constexpr int ranks_max = 2;
-constexpr int families = 3;
-constexpr auto target_family = std::size_t{0};
-constexpr auto state_family = std::size_t{1};
-constexpr auto draft_family = std::size_t{2};
 constexpr int default_pages_per_rank = 16384;
 constexpr int default_checkpoints = 128;
 
@@ -34,26 +23,6 @@ std::size_t checkpoint_stride(const PoolRank& rank) {
         std::accumulate(rank.checkpoint_bytes.begin(), rank.checkpoint_bytes.end(), std::size_t{0});
     return (bytes + 255) / 256 * 256;
 }
-
-struct CheckpointSlab {
-    struct Rank {
-        const PoolRank* arena = nullptr;
-        std::byte* base = nullptr;
-        std::size_t stride = 0;
-    };
-    CheckpointSlab(std::vector<PoolRank> devices, int count);
-    ~CheckpointSlab();
-    CheckpointSlab(const CheckpointSlab&) = delete;
-    CheckpointSlab& operator=(const CheckpointSlab&) = delete;
-    CheckpointSlab(CheckpointSlab&&) = delete;
-    CheckpointSlab& operator=(CheckpointSlab&&) = delete;
-    std::mutex mutex;
-    std::array<Rank, ranks_max> ranks;
-    std::vector<int> free;
-    std::vector<PoolRank> devices;
-    int world;
-    bool quarantined = false;
-};
 
 CheckpointSlab::CheckpointSlab(std::vector<PoolRank> devices, int count)
     : free(count), devices(std::move(devices)), world(static_cast<int>(this->devices.size())) {
@@ -121,12 +90,6 @@ PrefixSnapshots take_checkpoint(const std::shared_ptr<CheckpointSlab>& slab) {
     return result;
 }
 
-struct PoolLimits {
-    int target = 0;
-    int draft = 0;
-    int checkpoints = 0;
-};
-
 PoolLimits pool_limits(const std::vector<PoolRank>& devices, const SglangCachePoolOptionsV1& opts) {
     std::array<std::size_t, ranks_max> bytes{};
     std::array<std::size_t, ranks_max> checkpoint{};
@@ -176,23 +139,6 @@ int ranked_key_tokens(const PrefixRankKeys& keys, int world) {
     return tokens;
 }
 
-struct Entry {
-    std::string key;
-    PrefixRankKeys keys;
-    std::shared_ptr<const LmCacheGroup> io;
-    PrefixPages pages;
-    PrefixSnapshots snapshots;
-    int begin = 0;
-    int end = 0;
-    bool backed = false;
-    bool attempted = false;
-};
-
-using EntryHandle = std::shared_ptr<Entry>;
-using EntryQueue = std::list<EntryHandle>;
-
-enum class Reclaim { reclaimed, backup_pending, exhausted };
-
 bool matches_peers(const Entry& entry, const PrefixRankKeys& keys, int end) {
     for (std::size_t rank = 1; rank < keys.size(); ++rank) {
         if (!keys[rank]->same_prefix(*entry.keys[rank], end))
@@ -200,19 +146,6 @@ bool matches_peers(const Entry& entry, const PrefixRankKeys& keys, int end) {
     }
     return true;
 }
-
-struct Family {
-    EntryQueue lru;
-    std::unordered_map<std::string, EntryQueue::iterator> index;
-    std::map<int, int, std::greater<>> endpoints;
-    std::unordered_map<int, int> page_references;
-    bool unpinned(const Entry& entry) const;
-    const Entry* get(const PrefixRankKeys& keys, int end, bool touch = false);
-    const Entry* deepest(const PrefixRankKeys& keys, int maximum);
-    EntryHandle backup_candidate(bool checkpoint, const Entry* active = nullptr) const;
-    void insert(EntryHandle entry, int key_end);
-    void erase(EntryQueue::iterator position);
-};
 
 bool Family::unpinned(const Entry& entry) const {
     return std::all_of(entry.pages.begin(), entry.pages.end(),
@@ -232,15 +165,21 @@ const Entry* Family::get(const PrefixRankKeys& keys, int end, bool touch) {
     return found->second->get();
 }
 
-const Entry* Family::deepest(const PrefixRankKeys& keys, int maximum) {
+const Entry* Family::deepest(const PrefixRankKeys& keys, int maximum, CheckpointStorage storage) {
     for (auto at = endpoints.lower_bound(maximum); at != endpoints.end(); ++at) {
-        if (const auto* entry = get(keys, at->first); entry != nullptr)
+        const auto* entry = get(keys, at->first);
+        if (entry == nullptr)
+            continue;
+        if (storage == CheckpointStorage::any ||
+            (entry->loan.front() != nullptr) == (storage == CheckpointStorage::loan))
             return entry;
     }
     return nullptr;
 }
 
 EntryHandle Family::backup_candidate(bool checkpoint, const Entry* active) const {
+    if (transport_entries == 0)
+        return {};
     EntryHandle candidate;
     for (const auto& entry : lru) {
         if (entry.get() == active)
@@ -264,7 +203,8 @@ void Family::insert(EntryHandle entry, int key_end) {
         auto& previous = **duplicate->second;
         if (!matches_peers(previous, entry->keys, key_end))
             return;
-        previous.backed |= entry->backed;
+        if (entry->backed)
+            mark_backed(previous);
         previous.attempted |= entry->backed;
         if (!entry->pages.empty())
             lru.splice(lru.end(), lru, duplicate->second);
@@ -297,6 +237,15 @@ void Family::insert(EntryHandle entry, int key_end) {
         lru.erase(inserted);
         throw;
     }
+    backed_entries += static_cast<std::size_t>(item.backed);
+    transport_entries += static_cast<std::size_t>(item.io != nullptr);
+}
+
+void Family::mark_backed(Entry& entry) {
+    if (!entry.backed) {
+        entry.backed = true;
+        ++backed_entries;
+    }
 }
 
 void Family::erase(EntryQueue::iterator position) {
@@ -308,6 +257,8 @@ void Family::erase(EntryQueue::iterator position) {
             page_references.erase(ref);
         }
     }
+    backed_entries -= static_cast<std::size_t>((*position)->backed);
+    transport_entries -= static_cast<std::size_t>((*position)->io != nullptr);
     lru.erase(position);
 }
 
@@ -335,50 +286,25 @@ void lookup_pages(Family& family, const PrefixRankKeys& keys, PrefixPages& outpu
     }
 }
 
-struct PrefixBackup {
-    std::size_t family = families;
-    EntryHandle entry;
-};
 }
 
-struct PrefixResidency::State {
-    explicit State(const SglangCachePoolOptionsV1& options);
-    ~State();
-    State(const State&) = delete;
-    State& operator=(const State&) = delete;
-    State(State&&) = delete;
-    State& operator=(State&&) = delete;
-
-    void run(bool checkpoint_only);
-    void stop_workers();
-    PrefixBackup backup_candidate() const;
-    bool transferring() const;
-    bool backup_pending() const;
-    bool should_back_up(std::size_t family) const;
-    LmCacheStatus backup(std::size_t family, const Entry& entry) const;
-    bool schedule_checkpoint(Family& entries);
-    Reclaim reclaim(std::size_t family, bool blocking = false);
-    bool evict(Family& family, bool backed);
-    int free_slots(std::size_t family) const;
-
-    const std::vector<PoolRank> devices;
-    const PoolLimits limits;
-    const std::shared_ptr<PrefixSlab> target;
-    const std::shared_ptr<PrefixSlab> draft;
-    const std::shared_ptr<CheckpointSlab> checkpoints;
-    mutable std::mutex mutex;
-    std::condition_variable changed;
-    std::condition_variable checkpoint_requested;
-    std::array<Family, families> resident;
-    std::array<bool, families> pressure{};
-    PrefixBackup primary;
-    PrefixBackup checkpoint;
-    SglangCachePoolStatsV1 counters{};
-    bool stopping = false;
-    bool resetting = false;
-    std::thread worker;
-    std::thread checkpoint_worker;
-};
+using residency::CheckpointSlab;
+using residency::CheckpointStorage;
+using residency::draft_family;
+using residency::Entry;
+using residency::families;
+using residency::Family;
+using residency::LoanLock;
+using residency::lookup_pages;
+using residency::pages_for;
+using residency::pool_limits;
+using residency::PrefixBackup;
+using residency::ranked_key_tokens;
+using residency::ranks_max;
+using residency::Reclaim;
+using residency::state_family;
+using residency::take_checkpoint;
+using residency::target_family;
 
 namespace {
 std::vector<PoolRank> make_ranks(const SglangCachePoolOptionsV1& options) {
@@ -399,6 +325,7 @@ std::vector<PoolRank> make_ranks(const SglangCachePoolOptionsV1& options) {
 
 PrefixResidency::State::State(const SglangCachePoolOptionsV1& options)
     : devices(make_ranks(options)), limits(pool_limits(devices, options)),
+      automatic_checkpoints(options.max_checkpoints == 0),
       target(std::make_shared<PrefixSlab>(devices, limits.target, options.target_layers)),
       draft(options.draft != 0 ? std::make_shared<PrefixSlab>(devices, limits.draft, 1) : nullptr),
       checkpoints(options.enabled != 0
@@ -418,6 +345,7 @@ PrefixResidency::State::State(const SglangCachePoolOptionsV1& options)
 
 PrefixResidency::State::~State() {
     stop_workers();
+    detach_loans();
 }
 
 void PrefixResidency::State::stop_workers() {
@@ -510,17 +438,24 @@ void PrefixResidency::State::run(bool checkpoint_only) {
             complete = false;
         }
         lock.lock();
-        entry->backed |= complete;
-        if (complete)
+        if (complete) {
+            auto& entries = resident[family];
+            const auto live = stopping ? entries.index.find(entry->key) : entries.index.end();
+            const bool present = live != entries.index.end() && live->second->get() == entry.get();
+            if (!stopping || present)
+                entries.mark_backed(*entry);
             ++counters.backups_completed;
-        else
+        } else {
             ++counters.backups_failed;
+        }
         transfer = {};
         changed.notify_all();
     }
 }
 
 bool PrefixResidency::State::evict(Family& family, bool backed) {
+    if (backed && family.backed_entries == 0)
+        return false;
     for (auto entry = family.lru.begin(); entry != family.lru.end(); ++entry) {
         const auto& victim = **entry;
         if (*entry == primary.entry || *entry == checkpoint.entry || victim.backed != backed ||
@@ -602,6 +537,8 @@ ResidentPrefixRead PrefixResidency::lookup(const PrefixRankKeys& keys, int max_r
         return result;
     const int max_checkpoint = std::min(maximum, max_restore);
     const std::scoped_lock lock(state_->mutex);
+    if (state_->loan.owner.context != nullptr && state_->stopping)
+        return result;
     auto& resident = state_->resident;
     lookup_pages(resident[target_family], keys, result.gqa, maximum, false, result.gqa_tokens);
     if (draft_wanted && maximum > 1) {
@@ -617,7 +554,9 @@ ResidentPrefixRead PrefixResidency::lookup(const PrefixRankKeys& keys, int max_r
     const auto* matched = checkpoints.deepest(keys, max_checkpoint);
     if (matched != nullptr) {
         result.matched_gdn = matched->end;
-        const auto* hit = matched->end <= usable ? matched : checkpoints.deepest(keys, usable);
+        const auto* hit = matched->end <= usable && matched->loan.front() == nullptr
+                              ? matched
+                              : checkpoints.deepest(keys, usable, CheckpointStorage::primary);
         if (hit != nullptr) {
             result.gdn = hit->snapshots;
             result.gdn_tokens = hit->end;
@@ -633,7 +572,10 @@ PrefixSnapshots PrefixResidency::lookup_checkpoint(const PrefixRankKeys& keys, i
     if (maximum <= 0)
         return {};
     const std::scoped_lock lock(state_->mutex);
-    const auto* entry = state_->resident[state_family].deepest(keys, maximum);
+    if (state_->loan.owner.context != nullptr && state_->stopping)
+        return {};
+    const auto* entry =
+        state_->resident[state_family].deepest(keys, maximum, CheckpointStorage::primary);
     if (entry != nullptr) {
         end = entry->end;
         return entry->snapshots;
@@ -645,7 +587,10 @@ PrefixSnapshots PrefixResidency::find_checkpoint(const PrefixRankKeys& keys, int
     if (end <= 0 || end > ranked_key_tokens(keys, static_cast<int>(state_->devices.size())))
         return {};
     const std::scoped_lock lock(state_->mutex);
-    if (const auto* entry = state_->resident[state_family].get(keys, end); entry != nullptr)
+    if (state_->loan.owner.context != nullptr && state_->stopping)
+        return {};
+    if (const auto* entry = state_->resident[state_family].get(keys, end);
+        entry != nullptr && entry->loan.front() == nullptr)
         return entry->snapshots;
     return {};
 }
@@ -701,14 +646,20 @@ PrefixSnapshots PrefixResidency::reserve_checkpoint(bool* transfer_pending) {
         *transfer_pending = false;
     if (!state_->checkpoints)
         return {};
+    const std::scoped_lock operation(state_->loan_operations);
+    const LoanLock coordinator(state_->loan);
     const std::scoped_lock lock(state_->mutex);
+    if (state_->loan.owner.context != nullptr && state_->stopping)
+        throw CheckpointLoanError("Resident checkpoint storage is unavailable");
     for (;;) {
         auto snapshots = take_checkpoint(state_->checkpoints);
         if (snapshots.front()) {
             state_->pressure[state_family] = false;
             return snapshots;
         }
-        const auto reclaimed = state_->reclaim(state_family, transfer_pending != nullptr);
+        const auto reclaimed = state_->loan.owner.context != nullptr
+                                   ? state_->reclaim_checkpoint()
+                                   : state_->reclaim(state_family, transfer_pending != nullptr);
         if (reclaimed != Reclaim::reclaimed) {
             if (transfer_pending != nullptr)
                 *transfer_pending = reclaimed == Reclaim::backup_pending;
@@ -749,6 +700,8 @@ void PrefixResidency::publish_pages(const PrefixRankKeys& keys,
     entry->attempted = backed;
     {
         const std::scoped_lock lock(state_->mutex);
+        if (state_->loan.owner.context != nullptr && (io || backed))
+            throw std::invalid_argument("External cache is incompatible with checkpoint loans");
         state_->resident[family].insert(std::move(entry), key_end);
     }
     state_->changed.notify_one();
@@ -773,6 +726,8 @@ void PrefixResidency::publish_checkpoint(const PrefixRankKeys& keys,
     entry->attempted = backed;
     {
         const std::scoped_lock lock(state_->mutex);
+        if (state_->loan.owner.context != nullptr && (io || backed))
+            throw std::invalid_argument("External cache is incompatible with checkpoint loans");
         state_->resident[state_family].insert(std::move(entry), end);
     }
     state_->changed.notify_one();
@@ -814,15 +769,17 @@ void PrefixResidency::stats(SglangCachePoolStatsV1& result) const {
     result.unbacked_evictions = stats.unbacked_evictions;
 }
 
-void PrefixResidency::pause() {
+bool PrefixResidency::pause() {
+    state_->detach_loans();
     std::unique_lock lock(state_->mutex);
     state_->resetting = true;
     if (state_->stopping) {
         lock.unlock();
         state_->stop_workers();
-        return;
+        return false;
     }
     state_->changed.wait(lock, [&] { return !state_->transferring(); });
+    return true;
 }
 
 void PrefixResidency::resume() {
@@ -832,9 +789,13 @@ void PrefixResidency::resume() {
 }
 
 void PrefixResidency::reset() {
+    const std::scoped_lock operation(state_->loan_operations);
+    const LoanLock coordinator(state_->loan);
     std::unique_lock lock(state_->mutex);
     state_->resetting = true;
     state_->changed.wait(lock, [&] { return !state_->transferring() || state_->stopping; });
+    if (state_->loan.owner.context != nullptr)
+        state_->clear_loans(state_->resident[state_family]);
     state_->resident = {};
     state_->pressure = {};
     state_->resetting = false;
@@ -842,19 +803,22 @@ void PrefixResidency::reset() {
 
 void PrefixResidency::quarantine() noexcept {
     const std::scoped_lock lock(state_->mutex);
-    state_->stopping = true;
-    state_->target->quarantine();
-    if (state_->draft)
-        state_->draft->quarantine();
-    if (const auto& checkpoints = state_->checkpoints) {
+    state_->quarantine_storage();
+}
+
+void PrefixResidency::State::quarantine_storage() noexcept {
+    stopping = true;
+    target->quarantine();
+    if (draft)
+        draft->quarantine();
+    if (checkpoints) {
         checkpoints->quarantined = true;
         for (const auto& rank : checkpoints->ranks) {
             if (rank.arena != nullptr)
                 rank.arena->memory.quarantine();
         }
     }
-    state_->changed.notify_all();
-    state_->checkpoint_requested.notify_one();
+    changed.notify_all();
+    checkpoint_requested.notify_one();
 }
-
 }

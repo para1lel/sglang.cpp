@@ -126,14 +126,29 @@ ChatTemplate::ChatTemplate(const Tokenizer& model) : model_(&model) {
 std::string ChatTemplate::render(const json::OrderedObject& chat, ChatInput input,
                                  const ChatTools* tools,
                                  std::vector<std::size_t>* boundaries) const {
+    return render(chat, input, tools, boundaries, nullptr);
+}
+
+std::string ChatTemplate::render(const json::OrderedObject& chat, ChatInput input,
+                                 const ChatTools* tools, std::vector<std::size_t>* boundaries,
+                                 std::size_t* retention_boundary) const {
     const auto source = model_json(chat);
     std::string selection;
     const auto selected = tools == nullptr ? SglangModelToolsV1{} : abi_tools(*tools, selection);
     PromptDelivery prompt{{}, boundaries};
     SglangErrorV1 error{};
-    const int status = model_->api().render_chat(
-        model_->context(), bytes(source), static_cast<int32_t>(input),
-        tools == nullptr ? nullptr : &selected, deliver_prompt, &prompt, &error);
+    const auto& api = model_->api();
+    const auto* selection_view = tools == nullptr ? nullptr : &selected;
+    constexpr auto retention_size = offsetof(SglangModelV1, render_chat_with_retention) +
+                                    sizeof(SglangModelV1::render_chat_with_retention);
+    const auto kind = static_cast<int32_t>(input);
+    const auto status =
+        retention_boundary != nullptr && api.struct_size >= retention_size &&
+                api.render_chat_with_retention != nullptr
+            ? api.render_chat_with_retention(model_->context(), bytes(source), kind, selection_view,
+                                             deliver_prompt, &prompt, retention_boundary, &error)
+            : api.render_chat(model_->context(), bytes(source), kind, selection_view,
+                              deliver_prompt, &prompt, &error);
     model_status(status, error);
     return std::move(prompt.text);
 }

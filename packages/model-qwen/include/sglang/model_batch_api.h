@@ -95,6 +95,11 @@ struct SglangModelOptionsV1 {
     int32_t publish_prefix_checkpoints;
 };
 
+#ifdef __cplusplus
+inline constexpr uint32_t SGLANG_MODEL_PREFIX_RETENTION_TAG = 0x43200000;
+inline constexpr uint32_t SGLANG_MODEL_PREFIX_RETENTION_MASK = 0x0007ffff;
+#endif
+
 struct SglangModelPrefixResultV1 {
     int32_t ready;
     int32_t restored;

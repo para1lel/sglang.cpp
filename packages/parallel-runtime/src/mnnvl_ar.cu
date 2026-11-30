@@ -213,7 +213,9 @@ __global__ __launch_bounds__(kTwoshotThreads) void twoshot_allreduce(AllReduceAr
     while (!poll_pack(flags.current(args.local, 1) + packed, result)) {
     }
     args.values[packed] = result.packed;
-    flags.rotate(kTwoshotGrid, {kTwoshotRows * kRowBytes, kTwoshotRows * kRowBytes});
+    const auto rows = gridDim.x;
+    const unsigned scatter_rows = rows + (rows % kRanks);
+    flags.rotate(rows * gridDim.y, {scatter_rows * kRowBytes, rows * kRowBytes});
 }
 
 bool twoshot_grid_fits(int multiprocessors) {
@@ -248,9 +250,9 @@ cudaError_t launch_oneshot(AllReduceArgs args, RankGrid grid, int rows, cudaStre
                           : cudaLaunchKernelEx(&config, oneshot_allreduce<1>, args);
 }
 
-cudaError_t launch_twoshot(AllReduceArgs args, int rank, cudaStream_t stream) {
+cudaError_t launch_twoshot(AllReduceArgs args, int rank, cudaStream_t stream, int rows) {
     cudaLaunchConfig_t config{};
-    config.gridDim = dim3(kTwoshotRows, kTwoshotBlocksPerRow);
+    config.gridDim = dim3(rows, kTwoshotBlocksPerRow);
     config.blockDim = dim3(kTwoshotThreads);
     config.stream = stream;
     return cudaLaunchKernelEx(&config, twoshot_allreduce, args, rank);
@@ -444,7 +446,8 @@ std::size_t MnnvlAllReduce::max_count() const noexcept {
 }
 
 bool MnnvlAllReduce::supports_twoshot(std::size_t count) const noexcept {
-    return count == kTwoshotCount && state_->twoshot_supported;
+    return state_->twoshot_supported && count > max_count() && count <= kTwoshotCount &&
+           count % kTokenDim == 0;
 }
 
 bool MnnvlAllReduce::healthy() const noexcept {
@@ -599,7 +602,7 @@ void MnnvlAllReduce::allreduce_bf16(__nv_bfloat16* const buffers[], const cudaSt
                 reinterpret_cast<void*>(state_->mc_va),
                 state_->flags[r],
             };
-            status = two_shot ? launch_twoshot(args, r, streams[r])
+            status = two_shot ? launch_twoshot(args, r, streams[r], tokens)
                               : launch_oneshot(args, {r, state_->multiprocessors[r]}, tokens,
                                                streams[r]);
         }

@@ -1,6 +1,6 @@
 # Tensor-parallel runtime capability
 
-`parallel-runtime` version `1.0.0` publishes `sglang.parallel` through `sglang_plugin_v1`. It depends on `sglang.execution.cuda` and `sglang.service-control`, both with range `^1.0.0`. Consumers use the `SglangParallelV1` C table from the resolved capability binding. The package also supplies a C++ adapter for CUDA tensor consumers. [ABI](../include/sglang/parallel/api.h#L115)<!-- prefix: "struct Sglan" --> · [Adapter](../include/sglang/parallel/client.h#L40)<!-- prefix: "class Tensor" -->
+`parallel-runtime` version `1.0.1` publishes `sglang.parallel` through `sglang_plugin_v1`. It depends on `sglang.execution.cuda` and `sglang.service-control`, both with range `^1.0.0`. Consumers use the `SglangParallelV1` C table from the resolved capability binding. The package also supplies a C++ adapter for CUDA tensor consumers. [ABI](../include/sglang/parallel/api.h#L115)<!-- prefix: "struct Sglan" --> · [Adapter](../include/sglang/parallel/client.h#L40)<!-- prefix: "class Tensor" -->
 
 `place` maps a primary visible CUDA ordinal to one or two consecutive rank devices. `create` accepts an ordered list of distinct visible devices and returns a provider-owned group and its rank metadata. The optional workspace limit array has one entry per rank and applies to MNNVL storage. A successful create must be paired with `destroy` through the same binding. The caller keeps its CUDA device across placement, submission, quiescence, and destruction. Callers stop submitting work before destroying a group.
 

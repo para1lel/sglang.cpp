@@ -628,7 +628,7 @@ bool try_prefill_projection_groups_tp(const DecoderModel& model, const DecoderMo
         return false;
     const auto [grants, peer_grants] = ranks;
     const int legacy_visible = long_serial_visible(grants, count, true);
-    const auto staging = plan_prefill_gqa_staging(legacy_visible, grants, count);
+    const auto staging = plan_prefill_gqa_staging(legacy_visible, grants, count, true);
     std::optional<PrefillWorkspace> peer_workspace;
     const auto scheduled = schedule_projection_groups(
         grants, count, stream, stats,
@@ -717,7 +717,7 @@ void Decoder::Model::prefill_grants_tp(const Model& peer, const PrefillGrant* gr
     }
     const bool tensor_core = backend.tensor_core_prefill && peer.backend.tensor_core_prefill;
     const int legacy_visible = tensor_core ? long_serial_visible(grants, count, false) : 0;
-    const auto staging = tensor_core ? plan_prefill_gqa_staging(legacy_visible, grants, count)
+    const auto staging = tensor_core ? plan_prefill_gqa_staging(legacy_visible, grants, count, true)
                                      : PrefillStagingPlan{};
     std::optional<PrefillWorkspace> workspace;
     std::optional<PrefillWorkspace> peer_workspace;

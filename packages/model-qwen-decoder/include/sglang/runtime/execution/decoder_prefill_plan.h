@@ -22,9 +22,10 @@ struct PrefillSegment {
 };
 
 int long_serial_visible(const PrefillGrant* grants, int count, bool grouped);
-bool wants_resident_gqa_staging(int cached_tokens, int position, int rows);
+bool wants_resident_gqa_staging(int cached_tokens, int position, int rows,
+                                bool allow_short_tail = false);
 PrefillStagingPlan plan_prefill_gqa_staging(int serial_visible, const PrefillGrant* grants,
-                                            int count);
+                                            int count, bool ranked = false);
 
 void validate_prefill_tile(const PrefillGrant& grant, const PrefillWorkspace& workspace,
                            int capacity);

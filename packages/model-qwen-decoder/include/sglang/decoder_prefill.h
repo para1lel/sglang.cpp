@@ -83,6 +83,7 @@ struct PrefillStagingExtent {
 struct PrefillStagingPlan {
     PrefillStagingExtent preferred;
     PrefillStagingExtent fallback;
+    int ranked_tail_visible = 0;
 };
 
 class PrefillWorkspace {

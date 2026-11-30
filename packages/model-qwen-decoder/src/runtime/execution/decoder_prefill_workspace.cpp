@@ -121,7 +121,12 @@ PrefillWorkspace::PrefillWorkspace(cudaStream_t stream, int capacity, GqaGeometr
         return true;
     };
     const auto preferred = page_heads_for(staging.preferred.visible);
-    if (allocate(preferred, staging.preferred.resident) || preferred == 0)
+    const auto ranked_tail = page_heads_for(staging.ranked_tail_visible);
+    if (ranked_tail > preferred && allocate(ranked_tail, true))
+        return;
+    const bool preferred_resident =
+        staging.preferred.resident || (ranked_tail != 0 && ranked_tail <= preferred);
+    if (allocate(preferred, preferred_resident) || preferred == 0)
         return;
     const auto fallback = page_heads_for(staging.fallback.visible);
     if (fallback != 0 && fallback < preferred && allocate(fallback, staging.fallback.resident))

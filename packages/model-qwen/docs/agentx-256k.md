@@ -26,18 +26,18 @@ Use local GPU prefix reuse for both engines. The archived comparisons used CPU o
 | 1 | Native and pinned vLLM | B200 6 | 8 | 1,800 s |
 | 2 | Native and pinned vLLM | B200 1, 2 | 16 | 1,800 s |
 
-TP1 uses B200 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`) on NUMA node 1. Pin its server to CPUs `72-81` and its client to `82-83`. TP2 uses NUMA node 0. Its rank 0 is B200 1 (`GPU-9a94015a-6a0d-1ae1-82db-b6736b77562e`). Its rank 1 is B200 2 (`GPU-7e25f95a-29b7-9f94-ce9a-2a2871cf7c0c`). Pin the TP2 server to CPUs `12-21,24-33` and its client to `22-23,34-35`. Confirm UUIDs, rank placement, and availability at startup.
+TP1 uses B200 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`), NUMA 1, server CPUs `72-81`, and client CPUs `82-83`. TP2 uses NUMA 0, server CPUs `12-21,24-33`, and client CPUs `22-23,34-35`. Rank 0 is B200 1 (`GPU-9a94015a-6a0d-1ae1-82db-b6736b77562e`). Rank 1 is B200 2 (`GPU-7e25f95a-29b7-9f94-ce9a-2a2871cf7c0c`). At startup, confirm UUIDs, rank order, and availability.
 
 ## Execution
 
-1. Freeze commands and record effective settings. Verify 262,144-token context, eight active slots at TP1 and 16 at TP2. Record batch limit, sampling, KV format and draft depth. This checkpoint has no published golden SPEED-Bench acceptance calibration.
-2. Start a fresh unprofiled engine per arm. Use the same ordered GPU UUIDs and server CPU set. Verify native reports `resident_prefix_cache=true`, `lmcache_enabled=false`, and `lmcache_available=false` in `/server_info`. [Native server information](../../api-protocols/docs/native-model-info.md#server-information)
+1. Freeze commands. Verify 262,144 context tokens and 8/16 active slots at TP1/TP2. Record batch limit, sampling, KV format, and draft depth. This checkpoint has no published SPEED-Bench acceptance calibration.
+2. Start fresh unprofiled engines with matched GPU order and server affinity. Check native `/server_info` for `resident_prefix_cache=true`, `lmcache_enabled=false`, and `lmcache_available=false`. [Native server information](../../api-protocols/docs/native-model-info.md#server-information)
 3. Verify vLLM APC is enabled and CPU KV offload is disabled. Preserve the effective engine settings. [Pinned environment](../../../benchmarks/vllm/README.md)
-4. Verify streaming `/v1/chat/completions`, tokenizer, context and terminal prompt, completion, and cached token counts. Preserve the readiness receipt. Start fresh after cache-populating probes.
-5. Verify the trace digest, seed `42`, 25–75% trajectory start range, and `first_turn_prefix` cache busting. Warm up ten requests per lane with whole trajectories. Replay trace timing and subagent dependencies across eight lanes per GPU. Fan-out can exceed the lane count.
-6. Dispatch for 1,800 seconds after warmup. Give outstanding requests 30 seconds to drain. Score valid profiling responses, including those from drain. Record phase boundaries. [Replay methodology][methodology]
+4. Verify streaming `/v1/chat/completions`, tokenizer, context, and terminal prompt, completion, and cache counts. Save the readiness receipt. Start fresh after cache-populating probes.
+5. Verify trace digest, seed `42`, 25–75% trajectory start range, and `first_turn_prefix` cache busting. Warm up ten requests per lane with whole trajectories. Replay timing and subagent dependencies on eight lanes per GPU. Fan-out can exceed lane count.
+6. Dispatch for 1,800 seconds after warmup. Allow 30 seconds for drain. Score valid profiling responses through drain. Record phase boundaries. [Replay methodology][methodology]
 
-Start the native or vLLM engine from the repository root. Set `GPU_UUIDS` in rank order and `SERVER_CPUS` from the run matrix. Use a native Release manifest whose arguments preserve the benchmark settings. [Native manifest checks](../../../benchmarks/agentx/serve-hbm.sh#L31)<!-- prefix: "check_native" -->
+From the repository root, set `GPU_UUIDS` and `SERVER_CPUS` from the run matrix. Use a native Release manifest that preserves benchmark settings. [Native manifest checks](../../../benchmarks/agentx/serve-hbm.sh#L31)<!-- prefix: "check_native" -->
 
 ```bash
 CUDA_VISIBLE_DEVICES="$GPU_UUIDS" taskset --cpu-list "$SERVER_CPUS" \
@@ -46,7 +46,7 @@ CUDA_VISIBLE_DEVICES="$GPU_UUIDS" taskset --cpu-list "$SERVER_CPUS" \
   bash benchmarks/agentx/serve-hbm.sh vllm "$TP" "$PORT"
 ```
 
-Put Pixi on `PATH` and stage the trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl`. Fetch dependencies and the trace through `http://127.0.0.1:7890`. The wrapper verifies the trace and uses the locked client offline. Run from the repository root with matrix client affinity and a new `RUN_DIR`. Set `SERVED_MODEL` to `Qwen3.8-27B-FP8` for native or `benchmark` for pinned vLLM. [Replay command](../../../benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
+Put Pixi on `PATH`. Fetch dependencies and trace through `http://127.0.0.1:7890`. Stage the trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl`. The wrapper verifies it and uses the offline client lock. From the repository root, use matrix client affinity and a new `RUN_DIR`. Set `SERVED_MODEL` to `Qwen3.8-27B-FP8` (native) or `benchmark` (vLLM). [Replay command](../../../benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
 
 ```bash
 taskset --cpu-list "$CLIENT_CPUS" bash benchmarks/agentx/run-agentx.sh \
@@ -55,7 +55,7 @@ taskset --cpu-list "$CLIENT_CPUS" bash benchmarks/agentx/run-agentx.sh \
 
 ## Scoring and evidence
 
-Score profiling turns that have successful transport, a finish choice, and `[DONE]`. Read token counts from the final usage chunk. Report failures, timeouts, cancellations, context-overflow skips, and usage coverage. Measure the observation span from the earliest retained request start to the latest retained response end.
+Score profiling turns with successful transport, a finish choice, and `[DONE]`. Use final usage counts. Report failures, timeouts, cancellations, context-overflow skips, and usage coverage. Measure from the first retained request start to the last retained response end.
 
 Score the wrapper's raw export with the captured dataset manifest. [AgentX scorer](../../../benchmarks/agentx/score.py#L302)<!-- prefix: "def main() -" -->
 
@@ -72,13 +72,26 @@ python3 benchmarks/agentx/score.py "$RUN_DIR" --chips "$TP" \
 | Actual KV cache hit rate | % | Divide the sum of server-reported `usage.prompt_tokens_details.cached_tokens` by the sum of `usage.prompt_tokens` over the same turns. Count logical tokens once at TP2. Report usage coverage and use engine counters to corroborate reuse. [Native final stream usage](../../api-protocols/src/text_completion.cpp#L201)<!-- prefix: "void finish_" --> |
 | Theoretical KV cache hit rate | % | Divide the replay's hit blocks by its total 64-token blocks over the same finalized turns. Keep the harness aggregate `theoretical_prefix_cache_hit` as a cross-check. Report any difference in the scoring cohorts. [InferenceX metric][scorer] |
 
-The theoretical hit rate describes the finalized replay cohort. Closed-loop runs can finalize different turns. To compare cache reuse directly, use actual hit counts on matched turns. [Pinned scorer][scorer]
+Theoretical KV hit rate depends on the finalized cohort. Compare actual cache reuse on matched turns. [Pinned scorer][scorer]
 
-Keep evidence under `artifacts/agentx-256k/`. Seal commands, resolved configs, binary and dependency digests, and workload identities. Preserve topology, clocks, competing-process snapshots, and CPU and memory placement. Retain the plan, phase timestamps, raw SSE, metric exports, and dataset manifest. Save engine counters at warmup, dispatch, and drain boundaries. Keep score numerators, denominators, and exclusions. [Archived manifest digests](#run-receipts)
+Under `artifacts/agentx-256k/`, seal commands, effective settings, binary and dependency digests, and workload identities. Preserve topology, clocks, competing-process snapshots, CPU and memory placement, replay plan, phase timestamps, raw SSE, metric exports, and dataset manifest. Save engine counters at warmup, dispatch, and drain boundaries. Retain score numerators, denominators, and exclusions. [Archived manifest digests](#run-receipts)
 
 ## Timed AgentX results
 
-Closed-loop dependencies can change the mix of finalized requests. Metrics use each run’s own finalized cohort and observation span.
+Closed-loop runs can finalize different turns. Each score uses its own cohort and observation span.
+
+### Native HBM-only TP2
+
+Both runs used [B200 1 and 2](#run-matrix), 16 lanes, 176 warmup completions, and 1,800 seconds of dispatch. Profiling had full coverage and zero errors, cancellations, or overflow skips.
+
+| Release | Finalized / sent | P90 tok/s/user | Input tok/s/chip | Output tok/s/chip | Actual / theoretical KV | Output tokens | Observation (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 1,171 / 1,171 | 36.03 | 34,297.77 | 306.95 | 91.54% / 96.42% | 1,118,592 | 1,822.078251660 |
+| Merged | 1,231 / 1,231 | 43.92 | 35,450.51 | 322.61 | 94.13% / 96.38% | 1,178,284 | 1,826.156370056 |
+
+Merged commit `7e226d04e3b70643d4e3fa985a6c0cdea699b24e`. Manifest SHA-256 `0b3d912634ebb171e24d3f4e8dee565bbf96c09b591d9d7872f449ca75f2c828`. Scorer SHA-256 `ac8b134bf255fa94e361611d6559a2f613f683cda10410e9e46e775c3edbbfd8`.
+
+Under `artifacts/agentx-256k/`, `tp2-hardware-final-integration/formal-loan-1800.receipts/` has `frozen-evidence.sha256` digest `061ddab0d1d125db96db0df6dbcaa53f07f6ede946f983c32b1b259a78f59b67`. The digest for `tp2-hardware-merged-final/merged-main-1800.receipts/` is `688c910dfcfe25688048691f618567d3ba2e93477cf36c2ead59635ba02baae4`. Handoff `tp2-hardware-merged-final/receipts/merged-controller.WXM6gqju/final-handoff.sha256` has SHA-256 `4cc68cfc6948ff48afa972f20bfeedc4033b530948a0beba77d48d248475412e`.
 
 ### Archived native LMCache results
 

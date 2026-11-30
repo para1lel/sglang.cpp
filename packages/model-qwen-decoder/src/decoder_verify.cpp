@@ -498,8 +498,7 @@ void select_verification_winners(const VerificationRow* rows, int count, cudaStr
 }
 
 bool score_wide_bf16_target_rows(const DecoderModel& model, const VerificationRow* rows, int count,
-                                 cudaStream_t stream, bool packetized,
-                                 const MtpRound* rounds = nullptr) {
+                                 cudaStream_t stream, bool packetized, const MtpRound* rounds) {
     static_assert(bf16_head_wide_rows * hidden_size <=
                   verification_packet_rows * (hidden_size + vocab_size));
     if (count < 2 || count > (packetized ? bf16_head_wide_rows : verification_packet_rows))
@@ -577,7 +576,7 @@ bool project_bf16_verification_packet(Bf16Weight head, const VerificationRow* ro
 
 void score_verification_packet(const DecoderModel& model, const VerificationRow* rows, int size,
                                const TcVocabScratch* vocabulary, cudaStream_t stream,
-                               bool short_packet = false, const MtpRound* rounds = nullptr) {
+                               bool short_packet, const MtpRound* rounds) {
     for (int index = 0; index < size; ++index)
         model.normalize_final(*rows[index].work, stream);
     const bool short_rows = short_packet && size == tc_vocab_short_rows;
@@ -589,10 +588,6 @@ void score_verification_packet(const DecoderModel& model, const VerificationRow*
         project_verification_bf16(model.lm_head, rows, size, &Workspace::logits, stream);
     select_verification_winners(rows, size, stream, rounds);
 }
-
-void score_target_rows(const DecoderModel& model, const VerificationRow* rows, int total,
-                       const TcVocabScratch* vocabulary, cudaStream_t stream, bool packed,
-                       const MtpRound* rounds = nullptr);
 
 void read_round_results(const MtpRound* rounds, int count, void* sampling_scratch,
                         const ConstraintWorkspace& scratch, void* logprob_workspace,
@@ -715,8 +710,8 @@ bool Decoder::Model::verify_mtp(MtpRound* rounds, int count, const ConstraintWor
     if (packed_activation != nullptr && vocabulary == nullptr) {
         throw std::invalid_argument("Wide MTP requires full greedy verification rows");
     }
-    const bool replayed =
-        forward_verify(sequences.data(), count, stream, graph, vocabulary, packed_activation);
+    const bool replayed = forward_verify_impl(sequences.data(), count, stream, graph, vocabulary,
+                                              packed_activation, rounds);
     if (joined && !replayed)
         return false;
     read_round_results(rounds, count, sampling_scratch, scratch, logprob_workspace,
@@ -780,10 +775,11 @@ void score_target_rows(const DecoderModel& model, const VerificationRow* rows, i
 
 void score_joined_target_rows(const DecoderModel& model, const VerificationRow* rows, int total,
                               const VerificationSequence* sequences, int count,
-                              const TcVocabScratch* vocabulary, cudaStream_t stream) {
+                              const TcVocabScratch* vocabulary, cudaStream_t stream,
+                              const MtpRound* rounds) {
     const auto exact_head = [](const auto& sequence) { return sequence.exact_head; };
     if ((vocabulary == nullptr || std::all_of(sequences, sequences + count, exact_head)) &&
-        score_wide_bf16_target_rows(model, rows, total, stream, true))
+        score_wide_bf16_target_rows(model, rows, total, stream, true, rounds))
         return;
     for (int first = 0; first < total;) {
         const auto* packet = &rows[first];
@@ -791,7 +787,8 @@ void score_joined_target_rows(const DecoderModel& model, const VerificationRow* 
         bool exact = false;
         for (int index = 0; index < size; ++index)
             exact |= sequences[packet[index].binding_lane].exact_head;
-        score_verification_packet(model, packet, size, exact ? nullptr : vocabulary, stream);
+        score_verification_packet(model, packet, size, exact ? nullptr : vocabulary, stream, false,
+                                  rounds);
         first += size;
     }
 }
@@ -815,9 +812,7 @@ bool Decoder::Model::verify_mtp_tp(
         throw std::invalid_argument("Wide tensor-parallel MTP requires packed activation staging");
     }
     const bool sampled_wide = count > decoder_batch_max_mtp_lanes &&
-                              std::all_of(rounds, rounds + count, [](const MtpRound& round) {
-                                  return round.sampling != nullptr && round.constraint == nullptr;
-                              });
+                              std::all_of(rounds, rounds + count, samples_target_logits);
     int total = 0;
     int longest = 0;
     for (int index = 0; index < count; ++index) {
@@ -902,6 +897,15 @@ bool Decoder::Model::forward_verify(const VerificationSequence* sequences, int c
                                     cudaStream_t stream, VerificationGraph* graph,
                                     const TcVocabScratch* vocabulary,
                                     std::uint8_t* packed_activation) const {
+    return forward_verify_impl(sequences, count, stream, graph, vocabulary, packed_activation,
+                               nullptr);
+}
+
+bool Decoder::Model::forward_verify_impl(const VerificationSequence* sequences, int count,
+                                         cudaStream_t stream, VerificationGraph* graph,
+                                         const TcVocabScratch* vocabulary,
+                                         std::uint8_t* packed_activation,
+                                         const MtpRound* rounds) const {
     const bool wide = packed_activation != nullptr;
     const bool joined = count > decoder_batch_max_mtp_lanes && !wide;
     if (sequences == nullptr || count < 1 || count > max_wide_mtp_lanes ||
@@ -937,9 +941,9 @@ bool Decoder::Model::forward_verify(const VerificationSequence* sequences, int c
         graph->replay(*this, sequences, count, rows.data(), total, wide, stream)) {
         if (joined) {
             score_joined_target_rows(*this, rows.data(), total, sequences, count, vocabulary,
-                                     stream);
+                                     stream, rounds);
         } else {
-            score_target_rows(*this, rows.data(), total, vocabulary, stream, wide);
+            score_target_rows(*this, rows.data(), total, vocabulary, stream, wide, rounds);
         }
         return true;
     }
@@ -956,7 +960,7 @@ bool Decoder::Model::forward_verify(const VerificationSequence* sequences, int c
               "Look up verification input");
     }
     forward_verification_layers(rows.data(), total, stream, packed_activation);
-    score_target_rows(*this, rows.data(), total, vocabulary, stream, wide);
+    score_target_rows(*this, rows.data(), total, vocabulary, stream, wide, rounds);
     return false;
 }
 }

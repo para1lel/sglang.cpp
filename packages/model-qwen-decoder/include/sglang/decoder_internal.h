@@ -337,6 +337,13 @@ struct Decoder::Model {
     const TpRuntime* tp = nullptr;
     mutable std::atomic_flag request_in_use = ATOMIC_FLAG_INIT;
     mutable std::unique_ptr<decoder::Request> decode_request;
+
+  private:
+    bool forward_verify_impl(const decoder::VerificationSequence* sequences, int count,
+                             cudaStream_t stream, decoder::VerificationGraph* graph,
+                             const decoder::TcVocabScratch* vocabulary,
+                             std::uint8_t* packed_activation,
+                             const decoder::MtpRound* rounds) const;
 };
 
 struct Decoder::TpRuntime {

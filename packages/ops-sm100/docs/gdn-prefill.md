@@ -27,7 +27,7 @@ Rank-local GDN prefill uses the native BF16 or FP8 path. [Frozen former opt-in a
 
 ## Grouped target verification
 
-Grouped target verification projects GDN inputs for each lane, then hands ordered rows to [ReplaySSM decode](gdn-decode.md#packed-eager-and-captured-verification). That path owns tentative history and commits each lane separately. Prefill captures recurrent state at the selected [persistent checkpoint boundaries](../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries). [Forward](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L882)<!-- prefix: "void run_gdn" --> · [Capture](../../model-qwen-decoder/src/runtime/execution/decoder_prefill_tiles.cpp#L555)<!-- prefix: "void capture" -->
+Grouped target verification projects GDN inputs for each lane, then hands ordered rows to [ReplaySSM decode](gdn-decode.md#packed-eager-and-captured-verification). That path owns tentative history and commits each lane separately. Prefill captures recurrent state at the selected [persistent checkpoint boundaries](../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries). [Forward](../../model-qwen-decoder/src/runtime/execution/decoder_forward_attention.cpp#L922)<!-- prefix: "void run_gdn" --> · [Capture](../../model-qwen-decoder/src/runtime/execution/decoder_prefill_tiles.cpp#L555)<!-- prefix: "void capture" -->
 
 Use the [batched target GDN check](../../model-qwen-decoder/tests/decoder/README.md#batched-target-gdn) against scalar decode for zero through five consumed rows and a replacement. Compare compact against four-lane controls on identical verification inputs. Match BF16 scores, normalized output and raw history, FP32 carry and scales, and FP8 bytes. Check decline, error propagation, and reuse.
 

@@ -8,7 +8,6 @@
 #include <utility>
 
 namespace sglang::decoder::tp_verify_graph {
-
 bool short_split_readable(const DeviceBinding& staging, const std::array<int, max_rows>& rows,
                           int count) {
     for (int index = 0; index < count; ++index) {
@@ -106,13 +105,10 @@ void attend_gqa(HostBinding& live, const GqaLayer& layer, const VerificationRow*
     check(gqa_verify_postgate(gate, live.rows, live.stream, geometry),
           "Capture bound attention gate");
 }
-
 }
 
 namespace sglang::decoder::forward_detail {
-
 namespace {
-
 template <typename Lane, typename Function>
 void each_lane(const LayerBatch<Lane>& batch, Function function) {
     for (int index = 0; index < batch.count; ++index) {
@@ -167,6 +163,55 @@ void project_gdn_gates(const GdnLayer& layer, const LayerBatch<VerificationRow>&
         }
         first += rows;
     }
+}
+
+bool full_gdn_graph_packet(const LayerBatch<VerificationRow>& batch) {
+    if (batch.tensor_parallel || !batch.target_tc || batch.count < target_verify_max_rows ||
+        batch.count >= verification_packet_rows || batch.count % target_verify_max_rows != 0 ||
+        batch.lanes[0].binding == nullptr) {
+        return false;
+    }
+    const auto* binding = batch.lanes[0].binding;
+    const int first_lane = batch.lanes[0].binding_lane;
+    const int lanes = batch.count / target_verify_max_rows;
+    for (int index = 0; index < batch.count; ++index) {
+        const auto& row = batch.lanes[index];
+        const int depth = index / lanes;
+        if (row.binding != binding || row.binding_row != depth || row.first != (depth == 0) ||
+            row.binding_lane != first_lane + (index % lanes)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+cudaGraphNode_t gdn_capture_tail(cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaGraphNode_t* nodes = nullptr;
+    const cudaGraphEdgeData* edges = nullptr;
+    std::size_t count = 0;
+    check(cudaStreamGetCaptureInfo(stream, &status, nullptr, nullptr, &nodes, &edges, &count),
+          "Query verification graph dependencies");
+    return status == cudaStreamCaptureStatusActive && count == 1 ? nodes[0] : nullptr;
+}
+
+void project_gdn_inputs(const GdnLayer& layer, const LayerBatch<VerificationRow>& batch) {
+    auto* const normalized =
+        full_gdn_graph_packet(batch) ? gdn_capture_tail(batch.stream) : nullptr;
+    batch.project_group({{layer.qkv, &Workspace::gdn_qkv}, {layer.z, &Workspace::gdn_z}});
+    auto* qkv = normalized != nullptr ? gdn_capture_tail(batch.stream) : nullptr;
+    if (qkv == nullptr || qkv == normalized) {
+        project_gdn_gates(layer, batch);
+        return;
+    }
+    auto* ready = normalized;
+    check(cudaStreamUpdateCaptureDependencies(batch.stream, &ready, nullptr, 1,
+                                              cudaStreamSetCaptureDependencies),
+          "Fork verification GDN input projections");
+    project_gdn_gates(layer, batch);
+    check(cudaStreamUpdateCaptureDependencies(batch.stream, &qkv, nullptr, 1,
+                                              cudaStreamAddCaptureDependencies),
+          "Join verification GDN input projections");
 }
 
 void run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRow>& batch,
@@ -226,7 +271,6 @@ cudaError_t read_gqa(Workspace& work, Mxfp8PageTable pages, Mxfp8KvCache cache, 
                      bool vector, cudaStream_t stream) {
     const int capacity = pages.page_count * mxfp8_page_size;
     const auto scores = work.gqa_scores(capacity);
-
     const GqaGeometry geometry{gqa_query_heads(cache.kv_heads), cache.kv_heads};
     if constexpr (std::is_same_v<Position, int>) {
         if (singleton_scores.scores) {
@@ -394,7 +438,6 @@ void attend_bound_gqa(const GqaLayer& layer, const LayerBatch<BatchGraphLane>& b
 }
 
 using ShortVerifyRows = std::bitset<verification_packet_rows>;
-
 ShortVerifyRows shared_short_rows(const VerificationRow* rows, int count, bool bound,
                                   int split_end = 0) {
     const auto eligible = [bound, split_end](const VerificationRow& row) {
@@ -485,7 +528,6 @@ void attend_verify_gqa(const GqaLayer& layer, const LayerBatch<VerificationRow>&
           "Normalize and rotate bound verification Q/K");
     check(gqa_verify_append_bound(append, live, batch.count, geometry.kv_heads, batch.stream),
           "Append bound verification MXFP8 KV");
-
     std::array<int, max_wide_mtp_lanes> long_lanes{};
     const bool share_short = !batch.tensor_parallel && batch.ordered_attention &&
                              batch.vector_attention &&
@@ -642,7 +684,6 @@ template <int Capacity> struct EagerGqaReads {
     std::array<PagedDecodeLane, Capacity> reads{};
     std::array<Workspace*, Capacity> pending{};
     int count = 0;
-
     bool enqueue(const PagedDecodeLane& read, Workspace& work) {
         reads[count] = read;
         pending[count++] = &work;
@@ -816,7 +857,6 @@ void attend_eager_verification(const GqaLayer& layer, const LayerBatch<Verificat
         first += packet.count;
     }
 }
-
 }
 
 template <typename Lane>
@@ -883,8 +923,7 @@ void run_gdn(const GdnLayer& layer, const LayerBatch<VerificationRow>& batch, in
     if (!batch.fuse_verify_activation() && !batch.fuse_wide_verify_norm()) {
         batch.quantize(&Workspace::normalized, hidden_size);
     }
-    batch.project_group({{layer.qkv, &Workspace::gdn_qkv}, {layer.z, &Workspace::gdn_z}});
-    project_gdn_gates(layer, batch);
+    project_gdn_inputs(layer, batch);
     run_gdn_verification(layer, batch, state_index);
     batch.quantize(&Workspace::attention, batch.gdn_attention_width());
     batch.project(layer.output, &Workspace::projected_attention);
@@ -945,5 +984,4 @@ template void run_gdn(const GdnLayer&, const LayerBatch<GraphLane>&, int);
 template void run_gqa(const GqaLayer&, const LayerBatch<VerificationRow>&, int);
 template void run_gqa(const GqaLayer&, const LayerBatch<BatchGraphLane>&, int);
 template void run_gdn(const GdnLayer&, const LayerBatch<BatchGraphLane>&, int);
-
 }

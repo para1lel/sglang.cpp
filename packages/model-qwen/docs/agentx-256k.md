@@ -74,6 +74,20 @@ Under `artifacts/agentx-256k/`, seal commands, effective settings, binary and de
 
 Closed-loop runs can finalize different turns. Each score uses its own cohort and observation span. [Native HBM-only TP1 results](agentx-256k-tp1.md)
 
+### Native TP2 on B200 2 and 3
+
+The native Release at `4c6ca420574f5336bdce32fa78033832ae30fe9a` ran on B200 2 (`GPU-7e25f95a-29b7-9f94-ce9a-2a2871cf7c0c`) and B200 3 (`GPU-ceeff2f7-3f39-50b4-8d29-576159781b9d`), in that rank order. GPU 1 was occupied, and other GPUs on the host ran concurrent jobs. The selected pair used NV18 on NUMA 0, with server CPUs `12-21,24-33` and client CPUs `22-23,34-35`. The run used 16 lanes, 176 warmup completions, and 1,800 seconds of dispatch. Resident prefix reuse was enabled at `gpu_memory_utilization=0.92`.
+
+| Release | Finalized / sent | P90 tok/s/user | Input tok/s/chip | Output tok/s/chip | Actual / theoretical KV | Output tokens | Observation (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `4c6ca420` | 1,267 / 1,267 | 53.81 | 36,507.87 | 330.23 | 95.03% / 96.35% | 1,197,746 | 1,813.509118803 |
+
+The harness accepted the submission. All 1,267 requests had complete stream, timing, usage, and trace block records. Eight finished during drain. There were zero errors, cancellations, context-overflow skips, or scoring exclusions. The score counted 132,414,696 input tokens, 125,839,232 cached input tokens, and 1,987,723 hit blocks out of 2,063,064. The server counter increase matched the cached input token total.
+
+The Release inventory SHA-256 is `722fce44ca3719261c398c202021315cb17ba574fe1af14cbe5a222bf55409f3`. In `artifacts/agentx-256k/pr10-4c6ca420-tp2/`, `native/formal/score.json` has SHA-256 `e22be2ab9e2d8105c82639af83c85bc15e737d96a900504dc048d120414cd91f`. The dataset manifest SHA-256 is `b6605c6ebae6c731079e5edf7d441f290a794d239ef01092a114e4f4e939b703`.
+
+The verified 91-file evidence inventory in the same directory is `native-receipt.sha256`, SHA-256 `a2fb4180691f2ca41207bf3ff710d8e4b3fb17b0f47fe0d12266f8eecd51aedf`.
+
 ### Native HBM-only TP2
 
 Both runs used [B200 1 and 2](#run-matrix), 16 lanes, 176 warmup completions, and 1,800 seconds of dispatch. Profiling had full coverage and zero errors, cancellations, or overflow skips.

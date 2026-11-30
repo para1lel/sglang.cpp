@@ -1,8 +1,30 @@
 # AgentX 256K native HBM-only TP1 results
 
-Both 30-minute AgentX replays used the native server with Qwen3.8-27B-FP8 on B200 GPU 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`). The runs used TP1, eight concurrent requests, a 262,144-token context window, and a 32,768-token batch limit. Both enabled CUDA Graphs and MTP4 with checkpoint sampling. The HBM-only prefix cache had 16,384 GQA pages and 93 GDN slots. Each arm dispatched for 1,800 seconds after warm-up. The score spans the first profiling request start through the last finalized response, including the drain. [AgentX protocol](../../../docs/performance.md) · [Workload and other runs](agentx-256k.md)
+The native TP1 AgentX replays used Qwen3.8-27B-FP8 on B200 GPU 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`). Each run used eight lanes, a 262,144-token context window, a 32,768-token batch limit, and 1,800 seconds of dispatch after warmup. The score spans the first profiling request start through the last finalized response, including the drain. [AgentX protocol](../../../docs/performance.md) · [Workload and other runs](agentx-256k.md)
 
 ## Scores
+
+### Native release `4c6ca420`
+
+This run used native Release `4c6ca420574f5336bdce32fa78033832ae30fe9a`, NUMA 1, server CPUs `72-81`, and client CPUs `82-83`. Resident prefix reuse was enabled at `gpu_memory_utilization=0.92`, with 16,384 GQA pages and 126 GDN slots. Warmup completed all 87 requests.
+
+| Run | Finalized / sent | P90 E2E interactivity (output tok/s/user) | Input tok/s/chip | Output tok/s/chip | Actual KV hit | Theoretical KV hit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `4c6ca420` | 839 / 839 | 50.21 | 40,542.38 | 367.658 | 92.58% | 95.96% |
+
+The harness accepted the submission. All 839 requests had complete stream, timing, usage, and trace block records. Three finished during drain. There were zero errors, cancellations, context-overflow skips, or scoring exclusions. The server counter increase matched the cached input token total.
+
+| Run | Observation (s) | Input tokens | Cached input tokens | Output tokens | Hit / total trace blocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `4c6ca420` | 1801.200162434 | 73,024,934 | 67,608,896 | 662,226 | 1,090,913 / 1,136,793 |
+
+The Release inventory SHA-256 is `722fce44ca3719261c398c202021315cb17ba574fe1af14cbe5a222bf55409f3`. In `artifacts/agentx-256k/pr10-4c6ca420-tp1/`, `native/score.json` has SHA-256 `e2d4c3c9b66549a1093ee60774661a7e844c5a7295b470b623275d1493dbfc9d`. The dataset manifest SHA-256 is `b6605c6ebae6c731079e5edf7d441f290a794d239ef01092a114e4f4e939b703`.
+
+The verified 93-file evidence inventory in the same directory is `native-evidence.sha256`, SHA-256 `0f350b15a967a0f26d904b3f5a9e9e6c5427bebfdfe536d599c171f4739179e1`.
+
+### Historical runs
+
+Both historical runs enabled CUDA Graphs and MTP4 with checkpoint sampling. Their HBM-only prefix caches had 16,384 GQA pages and 93 GDN slots.
 
 | Run | Finalized / sent | P90 E2E interactivity (output tok/s/user) | Input tok/s/chip | Output tok/s/chip | Actual KV hit | Theoretical KV hit |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

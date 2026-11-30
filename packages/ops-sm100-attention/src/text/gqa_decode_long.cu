@@ -292,11 +292,12 @@ __device__ void load_queries(Shared& shared, const LongRequest& request, int kv_
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
+template <bool Tail>
 __device__ __forceinline__ bool expand(std::uint16_t* target, int swizzled, uint4 payload,
                                        unsigned scale, bool live) {
     alignas(16) uint4 decoded[2]{};
     bool bad = false;
-    if (live)
+    if (!Tail || live)
         tmem_decode_scaled(reinterpret_cast<std::uint16_t*>(decoded), payload,
                            static_cast<int>(scale), bad);
     *reinterpret_cast<uint4*>(target + swizzled) = decoded[0];
@@ -337,7 +338,7 @@ __device__ void issue_raw(Shared& shared, const LongTensorMaps& maps, int kv_hea
     }
 }
 
-template <int Operand, typename Decoded>
+template <int Operand, bool Tail, typename Decoded>
 __device__ __forceinline__ void decode_operand(Shared& shared, Decoded& decoded, int slot,
                                                int first, int end, int producer) {
     constexpr int vector_width = 16;
@@ -352,15 +353,15 @@ __device__ __forceinline__ void decode_operand(Shared& shared, Decoded& decoded,
     const int first_row = static_cast<int>(row ^ (static_cast<unsigned>(group) & 1U));
 #pragma unroll 2
     for (int index = first_row; index < keys; index += copy_warps * 32 / vectors) {
-        const int raw_index = (first % raw_tokens) + index;
+        const int raw_index = index;
         const int scale_row = raw_index % mxfp8_group_size;
         const int scale_column =
             (raw_index / mxfp8_group_size * mxfp8_groups) + (channel / mxfp8_group_size);
         const int swizzled = tmem_swizzled(index, column);
         const auto scale = raw.scale[Operand][scale_row][scale_column];
-        const bool visible = first + index < end;
-        const bool invalid = expand(decoded[group][index], swizzled,
-                                    raw.payload[Operand][raw_index][vector], scale, visible);
+        const bool visible = !Tail || first + index < end;
+        const bool invalid = expand<Tail>(decoded[group][index], swizzled,
+                                          raw.payload[Operand][raw_index][vector], scale, visible);
         if (invalid || (Operand == 1 && visible && scale > 129)) {
             first_invalid = min(first_invalid, first + index);
         }
@@ -393,13 +394,16 @@ __device__ void load_operands(Shared& shared, const LongRequest& request, int be
             auto* consumed = Operand == 0 ? shared.scores : shared.outputs;
             wait(&consumed[previous % stages], stage_epoch<stages>(previous));
         }
-        if constexpr (Operand == 0) {
-            decode_operand<0>(shared, shared.key[chunk % decoded_slots], raw_slot, first, end,
-                              producer);
-        } else {
-            decode_operand<1>(shared, shared.value[chunk % decoded_slots], raw_slot, first, end,
-                              producer);
-        }
+        auto& decoded = [&] -> auto& {
+            if constexpr (Operand == 0)
+                return shared.key[chunk % decoded_slots];
+            else
+                return shared.value[chunk % decoded_slots];
+        }();
+        if (first + keys <= end)
+            decode_operand<Operand, false>(shared, decoded, raw_slot, first, end, producer);
+        else
+            decode_operand<Operand, true>(shared, decoded, raw_slot, first, end, producer);
         if (!(producer % 32)) {
             arrive(Operand == 0 ? &shared.key_ready[slot] : &shared.value_ready[slot]);
             arrive(&shared.raw_released[Operand][raw_slot]);

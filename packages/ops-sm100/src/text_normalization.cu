@@ -138,20 +138,40 @@ __global__ __launch_bounds__(block_threads) void vector_rms(const Bf16* branch, 
     __shared__ alignas(16) Bf16 staged_branch[rms_hidden_width];
     __shared__ alignas(16) Bf16 staged_residual[Residual ? rms_hidden_width : 1];
     const auto thread = static_cast<int>(threadIdx.x);
-    for (int col = thread * vector_width; col < rms_hidden_width;
-         col += block_threads * vector_width) {
-        if constexpr (Peer) {
-            const auto local = reinterpret_cast<const uint4*>(branch + col)[0];
-            const auto peer = reinterpret_cast<const uint4*>(remote + col)[0];
-            reinterpret_cast<uint4*>(staged_branch + col)[0] = prefill_bf16_sum(local, peer);
-        } else {
-            stage_rms_vector_async(branch + col, staged_branch + col);
+    if constexpr (Peer) {
+        constexpr int columns_per_step = block_threads * vector_width;
+        constexpr int steps = (rms_hidden_width + columns_per_step - 1) / columns_per_step;
+        uint4 local[steps];
+#pragma unroll
+        for (int step = 0; step < steps; ++step) {
+            const int col = (thread * vector_width) + (step * columns_per_step);
+            if (col < rms_hidden_width) {
+                stage_rms_vector_async(remote + col, staged_branch + col);
+                if constexpr (Residual)
+                    stage_rms_vector_async(residual + col, staged_residual + col);
+                local[step] = reinterpret_cast<const uint4*>(branch + col)[0];
+            }
         }
-        if constexpr (Residual)
-            stage_rms_vector_async(residual + col, staged_residual + col);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+#pragma unroll
+        for (int step = 0; step < steps; ++step) {
+            const int col = (thread * vector_width) + (step * columns_per_step);
+            if (col < rms_hidden_width) {
+                auto& packed = reinterpret_cast<uint4*>(staged_branch + col)[0];
+                packed = prefill_bf16_sum(local[step], packed);
+            }
+        }
+    } else {
+        for (int col = thread * vector_width; col < rms_hidden_width;
+             col += block_threads * vector_width) {
+            stage_rms_vector_async(branch + col, staged_branch + col);
+            if constexpr (Residual)
+                stage_rms_vector_async(residual + col, staged_residual + col);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     float squares = 0.0F;
 #pragma unroll

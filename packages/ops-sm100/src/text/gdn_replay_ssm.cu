@@ -25,6 +25,7 @@ constexpr int finish_warps = 4;
 constexpr float epsilon = 1.0e-6F;
 constexpr float query_scale = 0.08838834764831845F;
 static_assert(head_dim == 128 && drafts == 5 && max_committed + drafts == capacity);
+static_assert(values_per_warp % 2 == 0 && drafts * tile_values <= value_warps * warp_size);
 static_assert(sizeof(Cursor) == 12 && alignof(Cursor) == 4);
 static_assert(sizeof(State) == 56 && alignof(State) == 8 && offsetof(State, cursor) == 48);
 static_assert(sizeof(Lane) == 120 && alignof(Lane) == 8);
@@ -48,6 +49,9 @@ struct HistoryTile {
 template <int Rows> struct DraftTile {
     float2 gates[Rows];
     float qk[Rows][2][head_dim];
+    __nv_bfloat16 targets[Rows][tile_values];
+    float updates[Rows][tile_values];
+    __nv_bfloat16 observables[Rows][tile_values];
 };
 
 template <int Count> __device__ void warp_sum_values(float (&values)[Count]) {
@@ -295,18 +299,46 @@ __device__ void write_held(const float (&held)[values_per_warp][key_parts], floa
     }
 }
 
+__device__ float2 multiply_pair(float2 value, float factor) {
+    asm("{ .reg .b64 pair, factors;\n"
+        "mov.b64 pair, {%0,%1};\n"
+        "mov.b64 factors, {%2,%2};\n"
+        "mul.rn.f32x2 pair, pair, factors;\n"
+        "mov.b64 {%0,%1}, pair; }"
+        : "+f"(value.x), "+f"(value.y)
+        : "f"(factor));
+    return value;
+}
+
+__device__ float2 multiply_add_pair(float2 value, float factor, float2 sum) {
+    asm("{ .reg .b64 pair, factors, sum;\n"
+        "mov.b64 sum, {%0,%1};\n"
+        "mov.b64 pair, {%2,%3};\n"
+        "mov.b64 factors, {%4,%4};\n"
+        "fma.rn.f32x2 sum, pair, factors, sum;\n"
+        "mov.b64 {%0,%1}, sum; }"
+        : "+f"(sum.x), "+f"(sum.y)
+        : "f"(value.x), "f"(value.y), "f"(factor));
+    return sum;
+}
+
 __device__ void replay_committed(float (&held)[values_per_warp][key_parts], int val,
                                  const HistoryTile& history, int first, int count) {
     const int lane = static_cast<int>(threadIdx.x % warp_size);
     for (int row = first; row < count; ++row) {
         const float decay = history.decay[row];
 #pragma unroll
-        for (int pair = 0; pair < values_per_warp; ++pair) {
-            const float correction = history.updates[row][val + (pair * value_warps)];
+        for (int part = 0; part < key_parts; ++part) {
+            const float key = history.keys[row][(part * warp_size) + lane];
 #pragma unroll
-            for (int part = 0; part < key_parts; ++part) {
-                const float key = history.keys[row][(part * warp_size) + lane];
-                held[pair][part] = fmaf(correction, key, held[pair][part] * decay);
+            for (int pair = 0; pair < values_per_warp; pair += 2) {
+                const float first = history.updates[row][val + (pair * value_warps)];
+                const float second = history.updates[row][val + ((pair + 1) * value_warps)];
+                const float2 decayed =
+                    multiply_pair({held[pair][part], held[pair + 1][part]}, decay);
+                const float2 updated = multiply_add_pair({first, second}, key, decayed);
+                held[pair][part] = updated.x;
+                held[pair + 1][part] = updated.y;
             }
         }
     }
@@ -349,6 +381,26 @@ __device__ void load_draft_qk(const Lane& job, Cursor cursor, int qk, DraftTile<
     }
 }
 
+template <typename S, int Rows>
+__device__ void load_draft_values(const Lane& job, int feature, DraftTile<Rows>& draft) {
+    const int row = static_cast<int>(threadIdx.x / tile_values);
+    const int column = static_cast<int>(threadIdx.x % tile_values);
+    if (row < job.rows)
+        draft.targets[row][column] = value_row<S>(job, row)[feature + column];
+}
+
+template <typename S, int Rows>
+__device__ void store_draft_values(const Lane& job, Cursor cursor, int feature,
+                                   const DraftTile<Rows>& draft) {
+    const int row = static_cast<int>(threadIdx.x / tile_values);
+    const int column = static_cast<int>(threadIdx.x % tile_values);
+    if (row < job.rows) {
+        const int append = slot(cursor, cursor.committed + row);
+        job.state.updates[append * S::value_width + feature + column] = draft.updates[row][column];
+        job.observable[row * S::value_width + feature + column] = draft.observables[row][column];
+    }
+}
+
 struct DraftResult {
     float update[values_per_warp];
     float observable[values_per_warp];
@@ -364,9 +416,14 @@ __device__ DraftResult solve_row(float (&held)[values_per_warp][key_parts],
         const int channel = (part * warp_size) + lane;
         const float key = qk[1][channel];
 #pragma unroll
-        for (int pair = 0; pair < values_per_warp; ++pair) {
-            held[pair][part] *= gates.x;
-            prediction[pair] = fmaf(held[pair][part], key, prediction[pair]);
+        for (int pair = 0; pair < values_per_warp; pair += 2) {
+            const float2 decayed = multiply_pair({held[pair][part], held[pair + 1][part]}, gates.x);
+            held[pair][part] = decayed.x;
+            held[pair + 1][part] = decayed.y;
+            const float2 sum =
+                multiply_add_pair(decayed, key, {prediction[pair], prediction[pair + 1]});
+            prediction[pair] = sum.x;
+            prediction[pair + 1] = sum.y;
         }
     }
     warp_sum_values(prediction);
@@ -380,38 +437,42 @@ __device__ DraftResult solve_row(float (&held)[values_per_warp][key_parts],
         const float key = qk[1][channel];
         const float query = qk[0][channel];
 #pragma unroll
-        for (int pair = 0; pair < values_per_warp; ++pair) {
-            held[pair][part] = fmaf(result.update[pair], key, held[pair][part]);
-            result.observable[pair] = fmaf(held[pair][part], query, result.observable[pair]);
+        for (int pair = 0; pair < values_per_warp; pair += 2) {
+            const float2 updated = multiply_add_pair({result.update[pair], result.update[pair + 1]},
+                                                     key, {held[pair][part], held[pair + 1][part]});
+            held[pair][part] = updated.x;
+            held[pair + 1][part] = updated.y;
+            const float2 sum = multiply_add_pair(
+                updated, query, {result.observable[pair], result.observable[pair + 1]});
+            result.observable[pair] = sum.x;
+            result.observable[pair + 1] = sum.y;
         }
     }
     warp_sum_values(result.observable);
     return result;
 }
 
-template <typename S, int Rows>
-__device__ void solve_drafts(const Lane& job, Cursor cursor, const DraftTile<Rows>& draft,
-                             int feature, float (&held)[values_per_warp][key_parts]) {
+template <int Rows>
+__device__ void solve_drafts(int rows, DraftTile<Rows>& draft, int value,
+                             float (&held)[values_per_warp][key_parts]) {
     const int lane = static_cast<int>(threadIdx.x % warp_size);
 #pragma unroll
     for (int row = 0; row < Rows; ++row) {
-        if (row >= job.rows)
+        if (row >= rows)
             break;
-        const int append = slot(cursor, cursor.committed + row);
         float target[values_per_warp];
 #pragma unroll
         for (int pair = 0; pair < values_per_warp; ++pair) {
-            const int val = feature + (pair * value_warps);
-            target[pair] = __bfloat162float(value_row<S>(job, row)[val]);
+            const int column = value + (pair * value_warps);
+            target[pair] = __bfloat162float(draft.targets[row][column]);
         }
         const auto result = solve_row(held, draft.qk[row], lane, draft.gates[row], target);
         if (lane == 0) {
 #pragma unroll
             for (int pair = 0; pair < values_per_warp; ++pair) {
-                const int val = feature + (pair * value_warps);
-                job.state.updates[append * S::value_width + val] = result.update[pair];
-                job.observable[row * S::value_width + val] =
-                    __float2bfloat16(result.observable[pair]);
+                const int column = value + (pair * value_warps);
+                draft.updates[row][column] = result.update[pair];
+                draft.observables[row][column] = __float2bfloat16(result.observable[pair]);
             }
         }
     }
@@ -438,6 +499,7 @@ __global__ void recurrent(const __grid_constant__ Jobs jobs, int max_rows, TextG
     load_history<S>(state, cursor, {head, feature}, cursor.committed, history);
     load_draft_gates<S>(job, cursor, weights, draft, head, tile == 0);
     load_draft_qk<S>(job, cursor, head / S::heads_per_qk * head_dim, draft);
+    load_draft_values<S>(job, feature, draft);
     read_held(held, anchor, lane);
     __syncthreads();
     int first = 0;
@@ -447,7 +509,9 @@ __global__ void recurrent(const __grid_constant__ Jobs jobs, int max_rows, TextG
         first = window;
     }
     replay_committed(held, value, history, first, cursor.committed);
-    solve_drafts<S, Rows>(job, cursor, draft, feature + value, held);
+    solve_drafts(job.rows, draft, value, held);
+    __syncthreads();
+    store_draft_values<S>(job, cursor, feature, draft);
 }
 
 template <typename S, typename Jobs>

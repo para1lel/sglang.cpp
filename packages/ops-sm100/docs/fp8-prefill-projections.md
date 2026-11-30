@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-The decoder selects precision and buffers. Fused RMSNorm and attention quantizers provide packed activations and scales. The SM100 operator selects and runs the BF16-output tile. [Packed call](../../model-qwen-decoder/include/sglang/runtime/execution/decoder_prefill_tiles.h#L95)<!-- prefix: "bool project" --> · [Launcher](../src/text_normalization.cu#L669)<!-- prefix: "cudaError_t" --> · [Row launcher](../src/text_ops.cu#L457)<!-- prefix: "cudaError_t " --> · [Separate dispatch](../src/prefill_fp8_sm100.cu#L554)<!-- prefix: "if (rows > 1" --> · [Packed dispatch](../src/prefill_fp8_sm100.cu#L673)<!-- prefix: "if (rows < 1" -->
+The decoder selects precision and buffers. Fused RMSNorm and attention quantizers provide packed activations and scales. The SM100 operator selects and runs the BF16-output tile. [Packed call](../../model-qwen-decoder/include/sglang/runtime/execution/decoder_prefill_tiles.h#L95)<!-- prefix: "bool project" --> · [Launcher](../src/text_normalization.cu#L669)<!-- prefix: "cudaError_t" --> · [Row launcher](../src/text_ops.cu#L457)<!-- prefix: "cudaError_t " --> · [Separate dispatch](../src/prefill_fp8_sm100.cu#L554)<!-- prefix: "if (rows > 1" --> · [Packed dispatch](../src/prefill_fp8_sm100.cu#L651)<!-- prefix: "bool prefer_" -->
 
 SM100 launch calls borrow ordinary host descriptors and the optional FP8 projection producer callback and context for the duration of the call. The producer runs synchronously on the host and can enqueue work on the stream. A projection launch target's opaque tensor encoder is borrowed from the active operator provider until it stops. Device buffers and the stream must stay valid through GPU completion. Keep graph-bound cache, page-table and workspace storage at the recorded device addresses through all replays that use it. [Projection descriptors and callback](../include/sglang/ops/sm100/projection.h#L19-L58)<!-- prefix: "struct Sglan" --> · [GQA device records](../include/sglang/ops/sm100/gqa_records.h#L23-L55)<!-- prefix: "struct Sglan" --> · [CUDA row-copy lifetimes](../../execution-cuda/docs/cuda-row-copy.md)
 
@@ -35,13 +35,13 @@ Stream-owned scratch is 87,040 B/lane (up to 2,785,280 B). Eight TP2 lanes reser
 
 ### Large prefill tiles
 
-Separate K0 Tensor Core projections need at least three rows, input width divisible by 128, and 16-byte-aligned contiguous FP8. At 129–1,023 rows, output width ≥8,192 or input width ≥6,144 selects paired 128×128 TMA. Packed projections need contiguous weights and scales and slices divisible by 128. [Eligibility](../src/prefill_fp8_sm100.cu#L710)<!-- prefix: "const int pr" --> · [Separate projection tiles](../src/prefill_fp8_sm100.cu#L554)<!-- prefix: "if (rows > 1" -->
+Separate K0 Tensor Core projections need at least three rows, input width divisible by 128, and 16-byte-aligned contiguous FP8. At 129–1,023 rows, output width ≥8,192 or input width ≥6,144 selects paired 128×128 TMA. Packed projections need contiguous weights and scales and slices divisible by 128. [Eligibility](../src/prefill_fp8_sm100.cu#L716)<!-- prefix: "const int pr" --> · [Separate projection tiles](../src/prefill_fp8_sm100.cu#L554)<!-- prefix: "if (rows > 1" -->
 
 | Packed shape | First eligible tile |
 | --- | --- |
-| 1,024×5,120 GDN QKV/Z (16,384 columns), GQA QKV (14,336), or MLP gate/up (2×17,408) | 128×256 when slices are multiples of 256. MLP groups eight row tiles per column tile. |
-| 768×5,120 MLP gate/up | 128×128 compact. Other 256–1,023-row packs try paired 128×256 or 128×128 by slice width. |
-| Grouped 2,048 or 4,096×5,120 | 128×256 groups all row tiles per column tile. TP2 gate/up requires 4,096 rows and two 8,704-column slices. At 4,096 rows TP2 GDN uses 5,120/3,072-column slices and GQA uses 6,144/512/512, with copy batch one. |
+| Complete 128-row tiles and 256-column slices with at least 1.5 CTAs per device SM | 128×256 with copy batch one. The grid groups all row tiles for each column tile. |
+| Preferred grouped shapes at 2,048 or 4,096 rows with 5,120 input channels | 128×256 with copy batch one. At 4,096 rows this includes TP2 GDN, GQA, and gate/up. |
+| Other packed shapes | The shape selects the compact, paired, or narrow tile. |
 | Grouped 4,096-row GDN/GQA output to 5,120 channels | 128×256 with three stages at 3,072 input channels and four at 6,144. Clean decline uses narrow TMA. |
 
 Grouped routes allow 4,096 rows and ordinary calls 2,048. [Whole-tile MTP pairs](../../execution-cuda/docs/native-prefill-workspace.md#projection-pairs-for-mtp) and [partial-grant projection groups](../../execution-cuda/docs/native-prefill-workspace.md#partial-grant-projection-groups) share this guard. The SM100 CUTLASS/CuTe collective writes 5,120 BF16 channels for grouped GQA/GDN output at 6,144 inputs and MLP down at 1,024 or grouped 4,096 rows (17,408 inputs TP1, 8,704 TP2). It transposes FP32 activation scales and widens BF16 weight scales in idle gate/up storage on the workspace stream. Clean decline uses existing dispatch, including paired 128×128 down at 1,024 rows when large-row prefill is enabled. Setup and submission errors propagate. [Group guard](../../model-qwen-decoder/src/decoder_prefill.cpp#L423)<!-- prefix: "const bool s" --> · [Shape guard](../src/text/prefill_down_sm100.cu#L179)<!-- prefix: "const bool d" --> · [Tile layout and pipeline details](https://github.com/para1lel/sglang.cpp/blob/6debe50edccdeda34ff307235ed38e74b6b8f2ee/docs/fp8-prefill-projections.md#large-prefill-tiles)
@@ -65,7 +65,7 @@ The specialization preserves FP32 RMS accumulation and BF16 residuals. It quanti
 
 ## Constraints and failure behavior
 
-The `sm_100a` TMA, TMEM, and `tcgen05` path requires capability 10.0, a matching image, sufficient opt-in shared memory, and tensor maps. Output slices must be disjoint from inputs and each other. Clean separate and packed declines try the ordinary shape-selected tile and 128×128 tile, respectively. If packing declines, the decoder projects slices separately. Ineligible Tensor Core calls use SIMT. CUDA errors propagate. [Build](../xmake.lua#L125)<!-- prefix: "target(\"sgla" --> · [Narrow packed launch](../src/prefill_fp8_sm100.cu#L684)<!-- prefix: "return launc" --> · [Separate projection](../../model-qwen-decoder/src/runtime/execution/decoder_prefill_tiles.cpp#L629)<!-- prefix: "void Prefill" -->
+The `sm_100a` TMA, TMEM, and `tcgen05` path requires capability 10.0, a matching image, sufficient opt-in shared memory, and tensor maps. Output slices must be disjoint from inputs and each other. A clean decline from cached launch preparation uses the original device check and shape-selected route. Clean tile declines try the remaining eligible tiles. If packing declines, the decoder projects slices separately. Ineligible Tensor Core calls use SIMT. CUDA errors propagate. [Build](../xmake.lua#L125)<!-- prefix: "target(\"sgla" --> · [Narrow packed launch](../src/prefill_fp8_sm100.cu#L691)<!-- prefix: "return launc" --> · [Cached preparation](../src/prefill_fp8_sm100.cu#L759)<!-- prefix: "const auto p" --> · [Separate projection](../../model-qwen-decoder/src/runtime/execution/decoder_prefill_tiles.cpp#L629)<!-- prefix: "void Prefill" -->
 
 Attention output quantization requires an FP32 scale buffer with ordinary float alignment. Partial groups or valid operands without 4 B packing use the scalar kernel. The row launcher rejects null pointers, nonpositive widths, and row counts outside 1 through 65,535. The selected launch returns its CUDA status. [Row launcher](../src/text_ops.cu#L457)<!-- prefix: "cudaError_t " -->
 
@@ -83,6 +83,8 @@ On a reserved B200, compare complete BF16 projection slices with the 128×128 co
 ```
 
 Require bitwise BF16 parity and a 320×1 grid, then exercise ineligibility, unavailable kernel, and hard launch errors. Check the collective at fixed grants and readers for four full tiles, unequal 4,096-row groups, and ordinary down. Match normalized and committed target and draft state and continuation. Distinguish clean decline from setup, descriptor, and GEMM errors.
+
+For complete packed tiles, check CTA counts immediately below and at the device threshold. Compare all BF16 slices in eager execution and graph replay. Check gaps between output slices, mixed output alignment, rejection of overlapping views, and launch preparation error propagation.
 
 For ranked ragged verification, compare raw BF16 logits, output and acceptance records, and terminal checkpoints on both ranks against the same decode schedule. Force the compact launch to decline and compare the sequence of subsequent FP8 calls. The isolated B200 normal and forced-decline checks matched 127,636,480 BF16 logits, 237 lane records, and 32 rank-local terminal checkpoints. See `artifacts/generalization/DraftParallel/tp2-fp8.CaInLX37/final.NaOxaC4C/result.sha256`.
 

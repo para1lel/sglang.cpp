@@ -266,6 +266,8 @@ struct SglangModelV1 {
     int (*run_generate)(void*, const SglangPluginArgsV1*, SglangErrorV1*);
     const void* (*instance_identity)(const void*);
     int32_t (*text_chat_reasoning)(const void*);
+    int (*render_chat_with_retention)(void*, SglangStringV1, int32_t, const SglangModelToolsV1*,
+                                      SglangModelByteSinkV1, void*, size_t*, SglangErrorV1*);
 };
 
 #endif

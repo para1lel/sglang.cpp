@@ -19,7 +19,7 @@ curl --fail-with-body http://127.0.0.1:17384/v1/completions \
 | `["Hello", "World"]` | Two UTF-8 strings |
 | `[[220, 16], [220, 17]]` | Two sequences of token IDs |
 
-Each string must contain 1 to 1,048,576 UTF-8 bytes. Each ID sequence must be nonempty and contain integers in `[0, 248320)`. IDs go directly to the decoder. Each prompt and its output budget must fit 262,144 tokens. A batch contains 1 to 32 prompts of one form and shares request options across all items. The sum of output budgets must be at most 262,144 tokens. Invalid prompts and options return HTTP 400 before decoder admission. [Prompt parsing](../src/text_request.cpp#L642)<!-- prefix: "TextCompleti" --> · [Resident memory admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission)
+Each string must contain 1 to 1,048,576 UTF-8 bytes. Each ID sequence must be nonempty and contain integers in `[0, 248320)`. IDs go directly to the decoder. Each prompt and its output budget must fit 262,144 tokens. A batch contains 1 to 32 prompts of one form and shares request options across all items. The sum of output budgets must be at most 262,144 tokens. Invalid prompts and options return HTTP 400 before decoder admission. [Prompt parsing](../src/text_request.cpp#L664)<!-- prefix: "TextCompleti" --> · [Resident memory admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission)
 
 The [HTTP reader](http-server.md#http-admission-and-shutdown) limits headers and bodies. Text and chat reject malformed JSON, duplicate decoded keys, more than 32 nested containers, and floating-point range errors. Oversized integer `top_k` is validated before clamping. The [token-ID alias](#token-id-streaming-alias) accepts signed-zero underflow for `temperature`. [Numeric dispatch](../src/completions.cpp#L155)<!-- prefix: "json::Value " -->
 
@@ -44,7 +44,7 @@ The [HTTP reader](http-server.md#http-admission-and-shutdown) limits headers and
 
 Echo copies string prompts and decodes ID prompts with special tokens hidden. Each SSE index echoes once, in its first choice. Stops apply to generated output. With `max_tokens: 0`, echo returns the prompt with zero completion tokens.
 
-The text route accepts [output penalties](../../model-qwen/docs/output-penalties.md), including `repetition_penalty`, and rejects `max_completion_tokens` and unknown options. [Request options](../src/text_request.cpp#L477)<!-- prefix: "bool is_text" -->
+The text route accepts [output penalties](../../model-qwen/docs/output-penalties.md), including `repetition_penalty`, and rejects `max_completion_tokens` and unknown options. [Request options](../src/text_request.cpp#L499)<!-- prefix: "bool is_text" -->
 
 Text, chat, and `/generate` share the immutable tokenizer. The server verifies checkpoint `tokenizer.json` size and SHA-256 on first use. Missing, unreadable, or mismatched assets return 500 before output. Later requests retry. Benchmark IDs need no tokenizer.
 

@@ -12,7 +12,7 @@ prompt for the configured Qwen checkpoint.
 | --- | --- | --- |
 | API protocols | Match the routes, validate the media type, enqueue requests on the CPU FIFO, and write the HTTP response. | [Route aliases](../src/http.cpp#L334)<!-- prefix: "Tokenization" --> · [Media type](../src/http.cpp#L119)<!-- prefix: "if ((tokeniz" --> · [Queue admission](../src/prefix_controls.cpp#L711)<!-- prefix: "void Connect" --> |
 | Tokenization worker | Validate inputs and encode or decode with the checkpoint tokenizer. | [Request handler](../../api-tokenization/src/tokenization.cpp#L891)<!-- prefix: "int respond(" --> · [Tokenizer load](../../model-qwen/src/plugin/model_state.cpp#L114)<!-- prefix: "const Tokeni" --> |
-| Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../../api-tokenization/src/tokenization.cpp#L721)<!-- prefix: "std::vector\u003c" --> · [Renderer](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L656)<!-- prefix: "std::string " --> |
+| Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../../api-tokenization/src/tokenization.cpp#L721)<!-- prefix: "std::vector\u003c" --> · [Renderer](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L657)<!-- prefix: "std::string " --> |
 
 The CPU worker calls the [tokenization capability](../../api-tokenization/docs/README.md) for each request.
 

@@ -14,6 +14,21 @@ using namespace decoder::batch_detail;
 
 namespace {
 
+constexpr int first_prefill_checkpoint_distance = 1 << 10;
+
+int retention_checkpoint(const Lane& lane, int grant_end) {
+    const auto retained = lane.options.prompt_retention_end;
+    const auto ordinary = lane.prompt_size - first_prefill_checkpoint_distance;
+    if (retained <= 0 || lane.media || !lane.options.publish_prefix_checkpoints ||
+        retained <= ordinary || retained >= lane.prompt_size || retained > grant_end) {
+        return 0;
+    }
+    const auto& keys = lane.options.prefix_cache_keys;
+    const auto covered = std::ranges::all_of(
+        keys, [&](const auto& key) { return key && key->cacheable_tokens() >= retained; });
+    return !keys.empty() && covered ? retained : 0;
+}
+
 int maximum_resident_restore(const Lane& lane) {
     return lane.options.score_prompt
                ? std::min(lane.options.prompt_logprob_start, lane.prompt_size - 1)
@@ -252,10 +267,9 @@ void DecoderBatch::State::plan_prefill_checkpoints(Lane& lane) {
     static_assert(text_gdn_max_prefill_checkpoints == prefix_prefill_retention_limit);
     lane.prefill_endpoint_count = 0;
     const auto read = std::exchange(lane.prefill_lookup, {});
-    constexpr int first_distance = 1 << 10;
     const int remaining = lane.prompt_size - lane.progress.position;
     for (int distance = 0; distance < remaining;
-         distance = distance == 0 ? first_distance : distance * 2) {
+         distance = distance == 0 ? first_prefill_checkpoint_distance : distance * 2) {
         const int end = lane.prompt_size - distance;
         ++prefix_stats.prefill_checkpoints_planned;
         const bool resident = !lane.resident_prefix && read && read->usable_gqa >= end &&
@@ -313,6 +327,8 @@ bool DecoderBatch::State::prepare_lane_checkpoints(const Lane& lane, int slot,
     if (first == last)
         return true;
     if (lane.resident_prefix) {
+        const auto retention = retention_checkpoint(lane, end);
+        const auto replaceable = lane.prompt_size - first_prefill_checkpoint_distance;
         for (const auto* endpoint = first; endpoint != last; ++endpoint) {
             auto existing = prefix_pool->find_checkpoint(lane.options.prefix_cache_keys, *endpoint);
             if (existing.front()) {
@@ -338,9 +354,11 @@ bool DecoderBatch::State::prepare_lane_checkpoints(const Lane& lane, int slot,
                 ++prefix_stats.prefill_checkpoints_declined;
                 continue;
             }
+            const auto capture_end =
+                retention != 0 && *endpoint == replaceable ? retention : *endpoint;
             const int index = batch.counts[slot]++;
-            batch.local[slot][index] = {*endpoint, std::move(snapshots[0])};
-            batch.peer[slot][index] = {*endpoint, std::move(snapshots[1])};
+            batch.local[slot][index] = {capture_end, std::move(snapshots[0])};
+            batch.peer[slot][index] = {capture_end, std::move(snapshots[1])};
         }
         return true;
     }

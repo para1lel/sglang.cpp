@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-See [HTTP queue admission](http-server.md#http-admission-and-shutdown), [request preparation](../src/text_request.cpp#L859)<!-- prefix: "std::vector\u003c" --> and the [native completion worker](../src/native_generate.cpp#L336)<!-- prefix: "void complet" -->. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-generate.md#responsibilities-and-sources-of-truth)
+See [HTTP queue admission](http-server.md#http-admission-and-shutdown), [request preparation](../src/text_request.cpp#L881)<!-- prefix: "std::vector\u003c" --> and the [native completion worker](../src/native_generate.cpp#L336)<!-- prefix: "void complet" -->. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-generate.md#responsibilities-and-sources-of-truth)
 
 ## Runtime path
 
@@ -54,7 +54,7 @@ Unscored, unconstrained scalar `n: 1` without text stops uses per-token callback
 ### Token logprobs
 
 Set top-level `return_logprob: true` and `sampling_params.temperature: 0`. Scoring uses unconstrained greedy decoding. Batches can mix scored and unscored items. See the [server MTP policy](../../model-qwen/docs/mtp.md#runtime-path) for scored items.
-[Validation](../src/text_request.cpp#L779)<!-- prefix: "void generat" -->
+[Validation](../src/text_request.cpp#L801)<!-- prefix: "void generat" -->
 
 | Top-level field | Accepted values |
 | --- | --- |
@@ -81,7 +81,7 @@ Send one object under [shared JSON validation](text-serving.md#send-a-request). 
 | `sampling_params` | One object or one object per prompt for indexed requests. Omission or top-level null uses the defaults below. |
 | `cache_salt` | One string or one string per prompt for indexed requests. Each is at most 256 UTF-8 bytes. Omission or null uses the empty salt. See [prefix reuse](../../sequence-cache/docs/prefix-cache.md#runtime-path). |
 
-Supply one non-null prompt field. Each array uses one prompt form. Parameter arrays have one entry per original prompt. A prompt array or `n > 1` makes a request indexed. Before admission, the server requires at most 32 expanded items and at most 262,144 total output tokens after multiplication by `n`. [Batch form](../src/text_request.cpp#L842)<!-- prefix: "(list != nul" --> · [Parameter arrays](../src/native_generate.cpp#L760)<!-- prefix: "const json::" --> · [Batch budget](../src/text_request.cpp#L876)<!-- prefix: "int remainin" -->
+Supply one non-null prompt field. Each array uses one prompt form. Parameter arrays have one entry per original prompt. A prompt array or `n > 1` makes a request indexed. Before admission, the server requires at most 32 expanded items and at most 262,144 total output tokens after multiplication by `n`. [Batch form](../src/text_request.cpp#L864)<!-- prefix: "(list != nul" --> · [Parameter arrays](../src/native_generate.cpp#L760)<!-- prefix: "const json::" --> · [Batch budget](../src/text_request.cpp#L898)<!-- prefix: "int remainin" -->
 
 | Sampling field | Accepted values and default |
 | --- | --- |
@@ -102,7 +102,7 @@ Supply one non-null prompt field. Each array uses one prompt form. Parameter arr
 | `json_schema` | Optional [JSON-encoded schema string](../../model-qwen/docs/output-constraints.md#native-json-schema). |
 | `ebnf` | Optional [finite-choice grammar string](../../model-qwen/docs/output-constraints.md#native-ebnf). |
 
-Null selects sampling defaults except for `max_new_tokens`. Explicit stop IDs are always validated. Put `stop` inside `sampling_params`; nested lists and non-string elements return HTTP 400. An empty stop selected by configured order retains the first generated ID and yields empty text. Zero budget still reports `length`. [Stop parser](../src/text_request.cpp#L88)<!-- prefix: "std::vector<" --> · [Batch options](../src/text_request.cpp#L859)<!-- prefix: "std::vector\u003c" -->
+Null selects sampling defaults except for `max_new_tokens`. Explicit stop IDs are always validated. Put `stop` inside `sampling_params`; nested lists and non-string elements return HTTP 400. An empty stop selected by configured order retains the first generated ID and yields empty text. Zero budget still reports `length`. [Stop parser](../src/text_request.cpp#L88)<!-- prefix: "std::vector<" --> · [Batch options](../src/text_request.cpp#L881)<!-- prefix: "std::vector\u003c" -->
 
 Compatibility fields accept `return_routed_experts: false` or null and `lora_path: null`. Unknown fields, including `model`, `messages` and top-level sampling fields, return HTTP 400.
 

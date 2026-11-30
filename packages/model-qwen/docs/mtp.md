@@ -7,7 +7,7 @@ target model. It supports greedy decoding and sampling.
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Generator and server | Set the proposal limit and pass request options to the decoder. | [Generator options](../../model-qwen-decoder/apps/generate_model.cpp#L45)<!-- prefix: "void usage(s" --> · [Server batch service](../../api-protocols/src/protocol.cpp#L368)<!-- prefix: "Server(Argum" --> |
+| Generator and server | Set the proposal limit and pass request options to the decoder. | [Generator options](../../model-qwen-decoder/apps/generate_model.cpp#L45)<!-- prefix: "void usage(s" --> · [Server batch service](../../api-protocols/src/protocol.cpp#L370)<!-- prefix: "Server(Argum" --> |
 | MTP round | Draft proposals and commit target outputs in order. | [Proposals](../../model-qwen-decoder/src/decoder_verify.cpp#L184)<!-- prefix: "bool MtpRoun" --> · [Commit](../../model-qwen-decoder/src/decoder_verify.cpp#L297)<!-- prefix: "bool MtpRoun" --> |
 | Target verifier | Process causal rows by layer and commit each request's consumed prefix. | [Forward](../../model-qwen-decoder/src/decoder_verify.cpp#L884)<!-- prefix: "bool Decoder" --> · [State commit](../../model-qwen-decoder/src/runtime/execution/decoder_verify_workspace.cpp#L374)<!-- prefix: "void TargetV" --> |
 

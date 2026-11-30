@@ -2,11 +2,11 @@
 
 ## AgentX performance standard
 
-AgentX 256k is the repository’s formal performance benchmark. The current comparison uses Qwen3.8-27B-FP8 with LMCache and pinned vLLM with Simple KV Offload at TP1 and TP2 on matching B200 devices. Use the same checkpoint, tokenizer and pinned replay inputs. [Frozen inputs](../packages/model-qwen/docs/agentx-256k.md#frozen-inputs) · [Run matrix](../packages/model-qwen/docs/agentx-256k.md#run-matrix)
+AgentX 256k is the repository’s formal performance benchmark. Use Qwen3.8-27B-FP8 and GPU-resident prefix reuse on both native and pinned vLLM. Match checkpoint, tokenizer, B200 devices and pinned replay inputs. [Frozen inputs](../packages/model-qwen/docs/agentx-256k.md#frozen-inputs) · [Run matrix](../packages/model-qwen/docs/agentx-256k.md#run-matrix)
 
 Build the native Release server and run the reference in its separate environment. Record the exact revisions, effective configurations, artifact hashes, GPU UUIDs and CPU sets. Include the active plugin versions and the manifest used for the native arm. Complete the affected correctness checks before measuring. [Host build](../README.md#build-on-the-project-host) · [Development workflow](../packages/model-qwen/docs/development.md#development-workflow)
 
-Use the pinned AgentX client for the 1,800-second closed-loop replay at eight live agent clients per GPU. Follow the documented setup, warmup, dispatch and drain boundaries. Report P90 normalized interactivity, input and output tokens per second per chip, actual and theoretical KV hit rates and request coverage. [Execution](../packages/model-qwen/docs/agentx-256k.md#execution) · [Scoring and evidence](../packages/model-qwen/docs/agentx-256k.md#scoring-and-evidence) · [Timed results](../packages/model-qwen/docs/agentx-256k.md#timed-agentx-results)
+Use the pinned AgentX client for the 1,800-second closed-loop replay at eight live agent clients per GPU. Follow the documented setup, warmup, dispatch and drain boundaries. Report P90 normalized interactivity, input and output tokens per second per chip, actual and theoretical KV hit rates and request coverage. [Execution](../packages/model-qwen/docs/agentx-256k.md#execution) · [Scoring and evidence](../packages/model-qwen/docs/agentx-256k.md#scoring-and-evidence) · [Archived results](../packages/model-qwen/docs/agentx-256k.md#timed-agentx-results)
 
 ## Short AgentX plugin comparisons
 
@@ -24,7 +24,7 @@ cp benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock} "$CLIENT_DIR/"
 
 In the copy, replace `--benchmark-duration 1800` with the same shorter duration for every arm. Below 900 seconds, add `--unsafe-override` to the copied AgentX command. With that override, dispatches below the pinned client's duration floor carry `submission_valid=false`. Keep the other replay options fixed. [Wrapper duration](../benchmarks/agentx/run-agentx.sh#L42)<!-- prefix: "--benchmark-" --> · [Harness pin](../benchmarks/agentx/pixi.toml#L10)<!-- prefix: "agentx-harne" -->
 
-Use a fresh private LMCache daemon for each arm, or reset the cache before every arm that shares a daemon. After cache-populating probes, reset the cache before warmup. To reset, send `POST /reset_prefix_cache` with `{}` after readiness and while idle. Require HTTP 200 with `{"success":true}`. [Idle reset](../packages/api-protocols/src/prefix_controls.cpp#L284)<!-- prefix: "void Connect" -->
+Start each arm with empty resident prefix pools. After cache-populating probes, send `POST /reset_prefix_cache` with `{}` after readiness and while idle. Require HTTP 200 with `{"success":true}`. Verify GPU prefix reuse is enabled and LMCache is disabled. [Idle reset](../packages/api-protocols/src/prefix_controls.cpp#L284)<!-- prefix: "void Connect" --> · [Server information](../packages/api-protocols/docs/native-model-info.md#server-information)
 
 Keep the pinned trace, tokenizer, seed, warmup and drain settings. Sample cache counters at phase boundaries. Compare counter deltas across arms. Use the same client CPU set and a new `RUN_DIR` for each arm. [Execution and prerequisites](../packages/model-qwen/docs/agentx-256k.md#execution)
 

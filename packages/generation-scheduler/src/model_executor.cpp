@@ -451,9 +451,9 @@ std::vector<std::array<std::uint8_t, 16>> model_devices(SglangCapabilityV1 model
 
 }
 
-std::unique_ptr<BatchService> make_model_batch_service(SchedulerProviders providers,
-                                                       SglangSchedulerConfigV1& config,
-                                                       const decoder::LmCacheConfig& lmcache) {
+std::unique_ptr<BatchService>
+make_model_batch_service(SchedulerProviders providers, SglangSchedulerConfigV1& config,
+                         const std::optional<decoder::LmCacheConfig>& lmcache) {
     const auto model = providers.model;
     const auto& api = *static_cast<const SglangModelBatchV1*>(model.api);
     SglangModelBackendV1 backend{};
@@ -482,8 +482,12 @@ std::unique_ptr<BatchService> make_model_batch_service(SchedulerProviders provid
         throw std::invalid_argument("Model batch provider does not export prefix cache support");
     std::string identity;
     check_model_status(api.cache_identity(model.context, read_identity, &identity, &error), error);
+    if (!lmcache) {
+        return std::make_unique<BatchService>(std::move(executor), trace, config.mtp_steps, nullptr,
+                                              std::move(identity), providers.cache);
+    }
     auto devices = model_devices(model, topology.tp_size);
-    return std::make_unique<BatchService>(std::move(executor), trace, config.mtp_steps, lmcache,
+    return std::make_unique<BatchService>(std::move(executor), trace, config.mtp_steps, *lmcache,
                                           std::move(devices), std::move(identity), providers.cache);
 }
 

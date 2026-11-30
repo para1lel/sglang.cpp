@@ -2,7 +2,7 @@
 
 `--tp` accepts 1 or 2 and defaults to 1. TP2 enables eligible [ordinary and verification replay](../../../generation-scheduler/docs/batch-graphs.md#runtime-path) by default. `--eager` disables both. Each graph remains subject to rank-local state, topology, and shape eligibility. [TP option](../../../api-protocols/src/protocol.cpp#L298)<!-- prefix: "constexpr ch" --> · [Graph options](../../../api-protocols/src/protocol.cpp#L79)<!-- prefix: "arguments.en" -->
 
-TP2 uses one node-local LMCache daemon, socket and namespace across both ranks. Each rank still needs independent device and transfer receipts. [Ranked transport](../../../sequence-cache/docs/serving/lmcache.md#ranked-tp2-transport)
+TP2 keeps prefix state in the two rank-local GPU pools by default. [Native prefix cache](../../../sequence-cache/docs/prefix-cache.md#runtime-path)
 
 Both ranks own target workers and store 16,896 target KV bytes per token per rank. Each rank loads its draft weight shard and maintains rank-local draft KV. Restore requires matching ranked coverage and a common GDN endpoint. See [ranked cache checks](../../../sequence-cache/docs/serving/lmcache.md#standalone-verification). [Primary draft weights](../../../model-qwen-decoder/src/runtime/model/decoder_lifecycle.cpp#L83)<!-- prefix: "model_->mtp_" --> · [Peer draft weights](../../../model-qwen-decoder/src/runtime/model/decoder_lifecycle.cpp#L89)<!-- prefix: "peer.mtp_wei" -->
 
@@ -20,14 +20,16 @@ Each rank gathers embeddings and scatters reduced states to row-owned buffers wi
 
 ## Prerequisites and command
 
-Use a sharded-checkpoint build and start [LMCache 0.5.8](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) with both GPU UUIDs, omitting `--rank`. In the server shell expose the same GPUs in rank order. Use the daemon socket in the server command:
+Use a sharded-checkpoint build. Set `CUDA_VISIBLE_DEVICES` to both GPU UUIDs in rank order.
 
 ```sh
 sglang-server --checkpoint MODEL --device 0 --port PORT --tp 2 \
-  --mtp-steps 4 --lmcache-socket SOCKET
+  --mtp-steps 4
 ```
 
 Add `--eager` to run the same policy without target graph replay.
+
+For optional CPU offload, start one [LMCache daemon](../../../sequence-cache/docs/serving/lmcache.md#start-the-daemon) with both GPU UUIDs. Pass its absolute socket with `--lmcache-socket`. Capture independent rank transfer receipts when inspecting offload.
 
 ## Two-rank allreduce transport
 

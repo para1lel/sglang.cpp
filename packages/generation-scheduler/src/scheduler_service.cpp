@@ -5,7 +5,7 @@
 namespace sglang::server {
 
 SchedulerService::SchedulerService(SglangSchedulerConfigV1 config,
-                                   const decoder::LmCacheConfig& lmcache,
+                                   const std::optional<decoder::LmCacheConfig>& lmcache,
                                    SchedulerProviders providers)
     : config_(config), providers_(providers),
       engine_(make_model_batch_service(providers, config_, lmcache)) {

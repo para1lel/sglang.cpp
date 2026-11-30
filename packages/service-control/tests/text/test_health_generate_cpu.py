@@ -122,11 +122,7 @@ class GenerationHealth(unittest.TestCase):
         self.assertEqual(len(response["output_ids"]), 1)
 
     def check_idle_reset(self) -> None:
-        status, response = send(self.port, "/reset_prefix_cache", {})
-        self.assertEqual(status, 503, response)
-        self.assertEqual(
-            response["error"]["message"], "LMCache namespace reset was not acknowledged"
-        )
+        self.assertEqual(send(self.port, "/reset_prefix_cache", {}), (200, {"success": True}))
 
     def test_idle_probe_executes_one_greedy_token(self) -> None:
         probe = self.connection()

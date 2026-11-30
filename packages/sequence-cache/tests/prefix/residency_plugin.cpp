@@ -160,6 +160,91 @@ Keys keys(const SglangSequenceCacheV1& api, void* provider) {
     return result;
 }
 
+void verify_key(const SglangSequenceCacheV1& api, const SglangCacheKeysV1* keys, int end,
+                std::string_view expected) {
+    std::array<char, 64> digest{};
+    SglangErrorV1 error{};
+    check(api.key(keys, end, digest.data(), &error), error);
+    require(std::string_view(digest.data(), digest.size()) == expected, "Prefix digest changed");
+}
+
+void verify_text_keys(const SglangSequenceCacheV1& api, void* provider) {
+    constexpr int count = 3;
+    constexpr std::array<int32_t, count> prompt{7, -4, 13};
+    const SglangCacheKeysInitV1 init{
+        string(std::string_view("rank0\0model", 11)),
+        ranks,
+        0,
+        1,
+        1,
+        5,
+        prompt.data(),
+        nullptr,
+        prompt.size(),
+        count,
+        count,
+    };
+    SglangErrorV1 error{};
+    SglangCacheKeysV1* keys = nullptr;
+    check(api.create_keys(provider, &init, &keys, &error), error);
+    require(api.matches_rank(keys, ranks, 0) != 0 && api.matches_rank(keys, ranks, 1) == 0,
+            "Prefix key rank changed");
+    verify_key(api, keys, 0, "ba180ec17634bd7b8ac035c59b30180a65af3d98388b7c96e3b700eb24d22825");
+    verify_key(api, keys, 1, "a30aa85d99abb34cbfe7c08b22a810e83a0bfa1828352fe9bf0f584dd462af05");
+    verify_key(api, keys, 3, "412ab249043bba428a961600607fd02f1b4b7646ea5d06891a81530682479591");
+
+    SglangCacheKeysV1* first = nullptr;
+    SglangCacheKeysV1* second = nullptr;
+    check(api.fork_keys(keys, &first, &error), error);
+    check(api.fork_keys(keys, &second, &error), error);
+    api.release_keys(keys);
+    check(api.append_key(first, 91, &error), error);
+    check(api.append_key(first, 19, &error), error);
+    check(api.append_key(second, -91, &error), error);
+    require(api.same_prefix(first, second, count) != 0 &&
+                api.same_prefix(first, second, count + 1) == 0,
+            "Forked keys did not preserve and then diverge from the original prefix");
+    verify_key(api, first, 4, "8e2b76b5bbb1a5c1575a6d8c49cd2c0134500d6771cd7f1d58fc2ad0eceba7f1");
+    verify_key(api, first, 5, "f6563be1825fad333697fb758075eed438e466647fb68e49464ca6d3632457e9");
+    verify_key(api, second, 4, "78e8a732b063b7f99ea9b7b4e9470f4eca7f8838d1062538b69c2d471dbe0a70");
+    require(api.append_key(first, 31, &error) != 0 && api.tokens(first, 1) == 5,
+            "Append over capacity changed the prefix");
+    api.release_keys(second);
+    api.release_keys(first);
+}
+
+void verify_media_keys(const SglangSequenceCacheV1& api, void* provider) {
+    std::array<char, 64> media{};
+    for (std::size_t i = 0; i < media.size(); ++i)
+        media[i] = static_cast<char>(i);
+    const std::array<SglangCacheKeyRowV1, 3> prompt{
+        SglangCacheKeyRowV1{7, {2, 3, 5}, -1, {}},
+        SglangCacheKeyRowV1{-4, {7, 9, 11}, 42, {media.data(), media.size()}},
+        SglangCacheKeyRowV1{13, {19, 23, 29}, -1, {}},
+    };
+    const SglangCacheKeysInitV1 init{
+        string(std::string_view("rank1\0model", 11)),
+        ranks,
+        1,
+        1,
+        1,
+        5,
+        nullptr,
+        prompt.data(),
+        prompt.size(),
+        3,
+        31,
+    };
+    SglangErrorV1 error{};
+    SglangCacheKeysV1* keys = nullptr;
+    check(api.create_keys(provider, &init, &keys, &error), error);
+    verify_key(api, keys, 2, "62da372d6263cfeaa19cef7ed8f90439023de87d801080ad76f08d4096875a2b");
+    verify_key(api, keys, 3, "6f1b417340eb44736f45cb3afeb228a493ca4afbab8a2e5e17bebc719b46e034");
+    check(api.append_key(keys, 91, &error), error);
+    verify_key(api, keys, 4, "efcb423dd827a232d3a3da73b95ac51b93916c8c17eefcf876122b2c5dd28191");
+    api.release_keys(keys);
+}
+
 void fill(const SglangSequenceCacheV1& api, const SglangCachePoolV1* pool, const Keys& keys) {
     const SglangCacheResidentV1 empty{};
     SglangErrorV1 error{};
@@ -289,6 +374,8 @@ void verify_rebuild(const SglangSequenceCacheV1& api, void* provider, const Keys
 
 void exercise(const SglangPluginV1& plugin, SglangCapabilityV1 cap, void* provider) {
     const auto& api = *static_cast<const SglangSequenceCacheV1*>(cap.api);
+    verify_text_keys(api, provider);
+    verify_media_keys(api, provider);
     verify_capacity(api, provider, {.rank_count = 1, .expected_pages = 4});
     verify_capacity(api, provider, {.rank_count = 2, .expected_pages = 3});
     verify_capacity(api, provider, {.rank_count = 1, .expected_pages = 1});

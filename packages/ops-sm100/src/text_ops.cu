@@ -92,6 +92,64 @@ __global__ void bf16_gemv_kernel(Bf16GemvInputs inputs, Bf16MatrixShape shape,
     }
 }
 
+constexpr int bf16_seed_width = decoder::sm100_hidden_width;
+constexpr int bf16_seed_inner = 2 * bf16_seed_width;
+constexpr int bf16_seed_rows_per_group = 4;
+static_assert(bf16_seed_width % block_warps == 0);
+
+struct Bf16SeedThread {
+    int row;
+    int lane;
+};
+
+template <int Rows>
+__device__ void bf16_seed_packed_dot(Bf16GemvInputs inputs, __nv_bfloat16* output,
+                                     Bf16SeedThread thread) {
+    constexpr int pack = 8;
+    const auto* row_weight =
+        inputs.weight + static_cast<std::ptrdiff_t>(thread.row * bf16_seed_inner);
+    float sums[Rows]{};
+    float second_sums[Rows]{};
+    for (int col = thread.lane * pack; col < bf16_seed_inner; col += warp_width * pack) {
+        const uint4 lhs = load_128(row_weight + col);
+#pragma unroll
+        for (int index = 0; index < Rows; ++index) {
+            const auto offset = static_cast<std::ptrdiff_t>(index * bf16_seed_inner) + col;
+            const uint4 rhs = load_128(inputs.input + offset);
+            sums[index] = bf16x2_dot(lhs.x, rhs.x, sums[index]);
+            second_sums[index] = bf16x2_dot(lhs.y, rhs.y, second_sums[index]);
+            sums[index] = bf16x2_dot(lhs.z, rhs.z, sums[index]);
+            second_sums[index] = bf16x2_dot(lhs.w, rhs.w, second_sums[index]);
+        }
+    }
+#pragma unroll
+    for (int index = 0; index < Rows; ++index) {
+        const float sum = warp_sum(sums[index] + second_sums[index]);
+        if (thread.lane == 0) {
+            output[(index * bf16_seed_width) + thread.row] = __float2bfloat16_rn(sum);
+        }
+    }
+}
+
+__global__ void bf16_seed_grouped_gemv_kernel(Bf16GemvInputs inputs, int groups,
+                                              __nv_bfloat16* output) {
+    const auto group = static_cast<int>(blockIdx.y);
+    const bool full = group < groups;
+    const int first = full ? group * bf16_seed_rows_per_group
+                           : (groups * bf16_seed_rows_per_group) + (group - groups);
+    const Bf16SeedThread thread{
+        .row = static_cast<int>((blockIdx.x * block_warps) + (threadIdx.x / warp_width)),
+        .lane = static_cast<int>(threadIdx.x % warp_width),
+    };
+    inputs.input += static_cast<std::ptrdiff_t>(first * bf16_seed_inner);
+    output += static_cast<std::ptrdiff_t>(first * bf16_seed_width);
+    if (full) {
+        bf16_seed_packed_dot<bf16_seed_rows_per_group>(inputs, output, thread);
+    } else {
+        bf16_seed_packed_dot<1>(inputs, output, thread);
+    }
+}
+
 template <int Count> struct Bf16Projections {
     TextBf16Projection entries[Count];
 };
@@ -367,6 +425,20 @@ cudaError_t text_bf16_gemv_rows(const __nv_bfloat16* weight, const __nv_bfloat16
     }
     const bool packed = in_width % 8 == 0 && aligned(weight, 16) && aligned(input, 16);
     Bf16GemvInputs inputs{.weight = weight, .input = input};
+    if (packed && out_width == bf16_seed_width && in_width == bf16_seed_inner && rows >= 32 &&
+        rows <= 128) {
+        const int groups = rows / bf16_seed_rows_per_group;
+        const int blocks = groups + (rows % bf16_seed_rows_per_group);
+        const cudaLaunchConfig_t config{
+            .gridDim = dim3(bf16_seed_width / block_warps, blocks),
+            .blockDim = block_threads,
+            .dynamicSmemBytes = 0,
+            .stream = stream,
+            .attrs = nullptr,
+            .numAttrs = 0,
+        };
+        return cudaLaunchKernelEx(&config, bf16_seed_grouped_gemv_kernel, inputs, groups, output);
+    }
     Bf16MatrixShape shape{.out_width = out_width, .in_width = in_width};
     void* args[] = {&inputs, &shape, static_cast<void*>(&output)};
     const auto kernel = packed ? bf16_gemv_kernel<true, true> : bf16_gemv_kernel<false, true>;

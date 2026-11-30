@@ -22,6 +22,8 @@ Eligible packed GDN verification fuses BF16 B/A with separate-path arithmetic. S
 
 Verification preserves BF16 rounding, E4M3 activations and FP32 scales. Compact GDN may fuse output quantization.
 
+Packed TP1 gate/up with 5,120 input channels and two 17,408-wide outputs can use four pipeline stages for 5, 10, or 15 live rows. The MMA tiles hold 8, 16, or 16 rows, respectively. K-group accumulation and BF16 rounding follow the existing dispatch. A clean no-launch result falls through to that dispatch. [Low-row dispatch](../src/text/decode_proj_fp8.cu#L676)<!-- prefix: "if (target_c" --> · [Pipeline depth](../src/text/decode_proj_fp8.cu#L17)<!-- prefix: "constexpr in" --> · [Eight-row producer](../src/text/decode_proj_sm100.cu#L437)<!-- prefix: "template __d" --> · [Eight-row multiply](../src/text/decode_proj_sm100.cu#L474)<!-- prefix: "template __d" -->
+
 | Route | Activations and B200 MMA geometry |
 | --- | --- |
 | Four-lane packets | Pack 6–20 rows. Through 20 rows use 8/16/32 MMA columns. |

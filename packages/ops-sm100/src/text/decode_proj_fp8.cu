@@ -673,6 +673,26 @@ try_text_fp8_decode_sm100_rows(const TextFp8DecodeTarget* projections, int targe
         return launch_wide_rows(target, projections, target_count, input, in_width, rows, count,
                                 stream);
     }
+    if (target_count == 2 && in_width == hidden_width &&
+        projections[0].out_width == intermediate_width &&
+        projections[1].out_width == intermediate_width) {
+        if (count == text_fp8_max_batch) {
+            if (auto packed = launch_rows<single_tile_rows, mlp_slots, text_fp8_max_batch>(
+                    target, projections, target_count, input, in_width, rows, count, stream)) {
+                return packed;
+            }
+        } else if (count == m10_rows) {
+            if (auto packed = launch_rows<m10_columns, mlp_slots, m10_rows>(
+                    target, projections, target_count, input, in_width, rows, count, stream)) {
+                return packed;
+            }
+        } else if (count == 15) {
+            if (auto packed = launch_rows<16, mlp_slots, 16>(
+                    target, projections, target_count, input, in_width, rows, count, stream)) {
+                return packed;
+            }
+        }
+    }
     if (count <= text_fp8_max_batch) {
         return launch_rows<single_tile_rows, stages, text_fp8_max_batch>(
             target, projections, target_count, input, in_width, rows, count, stream);

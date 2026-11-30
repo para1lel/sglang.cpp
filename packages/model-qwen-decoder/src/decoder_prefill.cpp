@@ -251,21 +251,24 @@ struct PrefillGroupTp {
         const auto [branch, residual] = residuals(chunk->work);
         const auto peer_state = residuals(peer_chunk->work);
         if (residual != nullptr) {
+            const bool vector = !plan->native && group.rows == grouped_prefill_max_rows;
+            const bool save = !vector || save_normalized;
             const PrefillPeerNormRow root{
                 branch,
                 residual,
                 weight,
-                save_normalized ? chunk->work.normalized : nullptr,
+                save ? chunk->work.normalized : nullptr,
                 chunk->activation,
             };
             const PrefillPeerNormRow mirror{
                 peer_state.branch,
                 peer_state.residual,
                 peer_weight,
-                save_normalized ? peer_chunk->work.normalized : nullptr,
+                save ? peer_chunk->work.normalized : nullptr,
                 peer_chunk->activation,
             };
-            if (peer_norm->enqueue({root, mirror}))
+            if (peer_norm->enqueue({root, mirror}, group.rows, vector, plan->full_causal,
+                                   plan->rms_launch))
                 return;
             reduce(branch, peer_state.branch);
         }
@@ -357,8 +360,12 @@ void prefill_layerwise_tp(const DecoderModel& model, const DecoderModel& peer,
     const Chunk peer_chunk(projections, peer_buffers, 0, nullptr, 0,
                            select_gqa_staging(peer_workspace, &workspace));
     PrefillPeerNorm peer_norm;
-    if (plan.full_causal && chunk.tensor_core_fp8 && comm.rank_count() == 2 &&
-        comm.device(0) == model.device && comm.device(1) == peer.device) {
+    const auto reduction_elements = static_cast<std::size_t>(group.rows) * hidden_size;
+    if (chunk.tensor_core_fp8 && group.rows <= grouped_prefill_max_rows &&
+        (plan.full_causal || (supports_prefill_peer_rms_quantize_rows() &&
+                              !comm.supports_mnnvl_oneshot(reduction_elements) &&
+                              !comm.supports_mnnvl_twoshot(reduction_elements))) &&
+        comm.rank_count() == 2 && comm.device(0) == model.device && comm.device(1) == peer.device) {
         peer_norm.prepare(workspace, peer_workspace, model.device, peer.device);
     }
     const PrefillGroupTp run{

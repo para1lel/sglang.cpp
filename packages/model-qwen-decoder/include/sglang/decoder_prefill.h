@@ -131,7 +131,8 @@ class PrefillPeerNorm {
     PrefillPeerNorm& operator=(PrefillPeerNorm&&) = delete;
 
     void prepare(PrefillWorkspace& root, PrefillWorkspace& peer, int root_device, int peer_device);
-    bool enqueue(const std::array<PrefillPeerNormRow, 2>& rows) const;
+    bool enqueue(const std::array<PrefillPeerNormRow, 2>& norms, int rows, bool vector,
+                 bool full_causal, RmsQuantizeLaunch launch) const;
 
   private:
     struct Rank {

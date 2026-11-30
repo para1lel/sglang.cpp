@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-Model prefill appends uncovered KV and selects the attention path. The native dispatcher picks Flash, staged or direct ordered tiles, or protected single-row attention. Ordered attention owns causal FP32 scoring and token-ordered accumulation. [Caller](../../model-qwen-decoder/src/runtime/execution/decoder_prefill_tiles.cpp#L371)<!-- prefix: "void Chunk::" --> · [Policy](../../model-qwen-decoder/src/decoder_prefill.cpp#L681)<!-- prefix: "void Decoder" --> · [Dispatch](../src/text/gqa/ordered_prefill.cu#L400)<!-- prefix: "if (stage_pa" --> · [Score](../src/text/gqa/ordered_prefill.cu#L46)<!-- prefix: "__device__ v" --> · [Tile loop](../src/text/gqa/ordered_prefill.cu#L237)<!-- prefix: "for (int fir" -->
+Model prefill appends uncovered KV and selects the attention path. The native dispatcher picks Flash, staged or direct ordered tiles, or protected single-row attention. Ordered attention owns causal FP32 scoring and token-ordered accumulation. [Caller](../../model-qwen-decoder/src/runtime/execution/decoder_prefill_tiles.cpp#L371)<!-- prefix: "void Chunk::" --> · [Policy](../../model-qwen-decoder/src/decoder_prefill.cpp#L688)<!-- prefix: "void Decoder" --> · [Dispatch](../src/text/gqa/ordered_prefill.cu#L400)<!-- prefix: "if (stage_pa" --> · [Score](../src/text/gqa/ordered_prefill.cu#L46)<!-- prefix: "__device__ v" --> · [Tile loop](../src/text/gqa/ordered_prefill.cu#L237)<!-- prefix: "for (int fir" -->
 
 ## Runtime path
 

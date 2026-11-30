@@ -151,6 +151,10 @@ using PrefillPeerNormRow = SglangOpsSm100PrefillPeerNormRowV1;
 bool aligned_prefill_peer_norm(const PrefillPeerNormRow& row);
 cudaError_t prefill_peer_rms_quantize(PrefillPeerNormRow row, const __nv_bfloat16* peer,
                                       cudaStream_t stream);
+bool supports_prefill_peer_rms_quantize_rows();
+cudaError_t prefill_peer_rms_quantize_rows(PrefillPeerNormRow row, const __nv_bfloat16* peer,
+                                           int rank, int rows, bool vector,
+                                           RmsQuantizeLaunch launch, cudaStream_t stream);
 cudaError_t tensor_core_decode_rms_project(const __nv_bfloat16* branch, __nv_bfloat16* residual,
                                            const __nv_bfloat16* weight, int width, int rows,
                                            __nv_bfloat16* normalized, TextFp8Activation activation,

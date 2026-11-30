@@ -2,6 +2,7 @@
 
 #include "sglang/decoder_cuda.cuh"
 
+#include <cstddef>
 #include <exception>
 
 namespace sglang::decoder {
@@ -387,6 +388,22 @@ cudaError_t prefill_peer_rms_quantize(PrefillPeerNormRow row, const __nv_bfloat1
         api->decode->prefill_peer_rms_quantize(ops_sm100::context(), &row, peer, stream));
 }
 
+bool supports_prefill_peer_rms_quantize_rows() {
+    const auto* api = ops_sm100::api();
+    return api != nullptr && api->decode->struct_size >= sizeof(SglangOpsSm100DecodeV1) &&
+           api->decode->prefill_peer_rms_quantize_rows != nullptr;
+}
+
+cudaError_t prefill_peer_rms_quantize_rows(PrefillPeerNormRow row, const __nv_bfloat16* peer,
+                                           int rank, int rows, bool vector,
+                                           RmsQuantizeLaunch launch, cudaStream_t stream) {
+    if (!supports_prefill_peer_rms_quantize_rows())
+        return cudaErrorNotSupported;
+    return static_cast<cudaError_t>(ops_sm100::api()->decode->prefill_peer_rms_quantize_rows(
+        ops_sm100::context(), &row, peer, rank, rows, static_cast<int32_t>(vector),
+        static_cast<int>(launch), stream));
+}
+
 cudaError_t tensor_core_decode_rms_project(const __nv_bfloat16* branch, __nv_bfloat16* residual,
                                            const __nv_bfloat16* weight, int width, int rows,
                                            __nv_bfloat16* normalized, TextFp8Activation activation,
@@ -708,7 +725,8 @@ cudaError_t decode_fp8_gate_up(TextFp8ActivationView input, DecodeFp8Projection 
 namespace sglang::ops_sm100 {
 
 bool valid_decode(const SglangOpsSm100DecodeV1* table) {
-    return table != nullptr && table->struct_size >= sizeof(*table) &&
+    return table != nullptr &&
+           table->struct_size >= offsetof(SglangOpsSm100DecodeV1, prefill_peer_rms_quantize_rows) &&
            table->set_decode_position != nullptr && table->advance_decode_position != nullptr &&
            table->decode_bf16_gdn_gates != nullptr &&
            table->decode_bf16_gdn_gates_local != nullptr &&

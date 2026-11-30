@@ -206,11 +206,14 @@ struct Family {
     std::unordered_map<std::string, EntryQueue::iterator> index;
     std::map<int, int, std::greater<>> endpoints;
     std::unordered_map<int, int> page_references;
+    std::size_t backed_entries = 0;
+    std::size_t transport_entries = 0;
     bool unpinned(const Entry& entry) const;
     const Entry* get(const PrefixRankKeys& keys, int end, bool touch = false);
     const Entry* deepest(const PrefixRankKeys& keys, int maximum);
     EntryHandle backup_candidate(bool checkpoint, const Entry* active = nullptr) const;
     void insert(EntryHandle entry, int key_end);
+    void mark_backed(Entry& entry);
     void erase(EntryQueue::iterator position);
 };
 
@@ -241,6 +244,8 @@ const Entry* Family::deepest(const PrefixRankKeys& keys, int maximum) {
 }
 
 EntryHandle Family::backup_candidate(bool checkpoint, const Entry* active) const {
+    if (transport_entries == 0)
+        return {};
     EntryHandle candidate;
     for (const auto& entry : lru) {
         if (entry.get() == active)
@@ -264,7 +269,8 @@ void Family::insert(EntryHandle entry, int key_end) {
         auto& previous = **duplicate->second;
         if (!matches_peers(previous, entry->keys, key_end))
             return;
-        previous.backed |= entry->backed;
+        if (entry->backed)
+            mark_backed(previous);
         previous.attempted |= entry->backed;
         if (!entry->pages.empty())
             lru.splice(lru.end(), lru, duplicate->second);
@@ -297,6 +303,15 @@ void Family::insert(EntryHandle entry, int key_end) {
         lru.erase(inserted);
         throw;
     }
+    backed_entries += static_cast<std::size_t>(item.backed);
+    transport_entries += static_cast<std::size_t>(item.io != nullptr);
+}
+
+void Family::mark_backed(Entry& entry) {
+    if (!entry.backed) {
+        entry.backed = true;
+        ++backed_entries;
+    }
 }
 
 void Family::erase(EntryQueue::iterator position) {
@@ -308,6 +323,8 @@ void Family::erase(EntryQueue::iterator position) {
             page_references.erase(ref);
         }
     }
+    backed_entries -= static_cast<std::size_t>((*position)->backed);
+    transport_entries -= static_cast<std::size_t>((*position)->io != nullptr);
     lru.erase(position);
 }
 
@@ -510,17 +527,24 @@ void PrefixResidency::State::run(bool checkpoint_only) {
             complete = false;
         }
         lock.lock();
-        entry->backed |= complete;
-        if (complete)
+        if (complete) {
+            auto& entries = resident[family];
+            const auto live = stopping ? entries.index.find(entry->key) : entries.index.end();
+            const bool present = live != entries.index.end() && live->second->get() == entry.get();
+            if (!stopping || present)
+                entries.mark_backed(*entry);
             ++counters.backups_completed;
-        else
+        } else {
             ++counters.backups_failed;
+        }
         transfer = {};
         changed.notify_all();
     }
 }
 
 bool PrefixResidency::State::evict(Family& family, bool backed) {
+    if (backed && family.backed_entries == 0)
+        return false;
     for (auto entry = family.lru.begin(); entry != family.lru.end(); ++entry) {
         const auto& victim = **entry;
         if (*entry == primary.entry || *entry == checkpoint.entry || victim.backed != backed ||

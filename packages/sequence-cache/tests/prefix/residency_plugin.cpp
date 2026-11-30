@@ -145,8 +145,8 @@ void Read::receive(void* context, const SglangCacheResidentV1* result) {
 using Keys = std::array<const SglangCacheKeysV1*, ranks>;
 using PoolRanks = std::array<SglangCachePoolRankV1, ranks>;
 
-Keys keys(const SglangSequenceCacheV1& api, void* provider) {
-    const std::array<int32_t, rows> prompt{};
+Keys keys(const SglangSequenceCacheV1& api, void* provider, int32_t first = 0) {
+    const std::array<int32_t, rows> prompt{first};
     Keys result{};
     SglangErrorV1 error{};
     for (int rank = 0; rank < ranks; ++rank) {
@@ -276,6 +276,54 @@ SglangCachePoolV1* create_pool(const SglangSequenceCacheV1& api, void* provider,
     SglangErrorV1 error{};
     check(api.create_pool(provider, &options, &pool, &error), error);
     return pool;
+}
+
+void verify_reclaim(const SglangSequenceCacheV1& api, void* provider,
+                    SglangCachePoolOptionsV1 options) {
+    options.max_pages = 2;
+    auto* pool = create_pool(api, provider, options);
+    const auto oldest = keys(api, provider);
+    const auto newest = keys(api, provider, 1);
+    const SglangCacheResidentV1 empty{};
+    SglangErrorV1 error{};
+    const auto publish = [&](const Keys& ranked, bool backed) {
+        Read page(api);
+        check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &page, Read::receive, &error), error);
+        require(page.page.id != nullptr, "Missing resident page");
+        const SglangCachePageRangeV1 range{&page.page, 1, 0, rows};
+        check(api.pool_publish_pages(pool, ranked.data(), ranked.size(), nullptr, &range, 0, 0,
+                                     &error),
+              error);
+        if (backed) {
+            for (int i = 0; i < 2; ++i) {
+                check(api.pool_publish_pages(pool, ranked.data(), ranked.size(), nullptr, &range, 0,
+                                             1, &error),
+                      error);
+            }
+        }
+        return *page.page.id;
+    };
+    for (const bool backed : {true, false}) {
+        const int first = publish(oldest, false);
+        const int second = publish(newest, backed);
+        {
+            Read victim(api);
+            check(api.pool_reserve_pages(pool, &empty, {rows, 0}, &victim, Read::receive, &error),
+                  error);
+            require(victim.page.id != nullptr && *victim.page.id == (backed ? second : first),
+                    "Changed backed priority or resident LRU ordering");
+        }
+        SglangCachePoolStatsV1 stats{};
+        api.pool_stats(pool, &stats);
+        require(stats.backed_evictions == 1 && stats.unbacked_evictions == (backed ? 0U : 1U),
+                "Incorrect reclaim accounting after publication or reset");
+        check(api.pool_reset(pool, &error), error);
+    }
+    for (const auto* key : oldest)
+        api.release_keys(key);
+    for (const auto* key : newest)
+        api.release_keys(key);
+    api.release_pool(pool);
 }
 
 struct CapacityCase {
@@ -428,6 +476,7 @@ void exercise(const SglangPluginV1& plugin, SglangCapabilityV1 cap, void* provid
             api.release_keys(key);
         require(plugin.stop(provider, &error) != 0, "Provider stopped while leases were alive");
     }
+    verify_reclaim(api, provider, options);
     check(plugin.stop(provider, &error), error);
     for (const auto& rank : memory) {
         require(rank.references == 0, "Provider retained memory owners after stop");

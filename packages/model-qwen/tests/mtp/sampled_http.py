@@ -303,13 +303,39 @@ def check_minimum_logprobs(actual: CompletionLogprobs, expected: CompletionLogpr
         require(all(abs(row[token] - target[token]) <= tolerance for token in row), (row, target))
 
 
+def check_mixed_verification(port: int, log: Path, sampled: Json, masked_stop: Json) -> Json:
+    requests = [sampled, masked_stop, MASKED | {"prompt": sampled["prompt"]}]
+    expected = [transcript(post(port, TEXT, body)) for body in requests]
+    offset = log.stat().st_size
+    frames = cohort(port, [(TEXT, body) for body in requests])
+    require([transcript(row) for row in frames] == expected, "Mixed verifier changed a lane")
+    trace = log.read_bytes()[offset:]
+    steps = trace.split(b"\nbatch width=")
+    require(
+        any(
+            (lanes := LANES.search(step)) is not None
+            and int(lanes[1]) == len(requests)
+            and sum(
+                int(drafted) > 0 and int(verified) > 0
+                for drafted, _, verified, _ in COUNTERS.findall(step)
+            )
+            == len(requests)
+            for step in steps
+        ),
+        "Ordinary sampling, minimum-token masking and grammar did not share a verifier step",
+    )
+    return {"requests": requests, "wire": frames}
+
+
 def check_minimum(args: argparse.Namespace) -> None:
     budget = 8
     control = None
+    mixed = args.minimum_tp > 1 and not args.minimum_baseline
     for depth in (0, 4):
         output = args.evidence / f"minimum-k{depth}"
         flags = ("--prefix-cache-entries", "0", "--tp", str(args.minimum_tp))
-        with server(args, output, 1, depth, flags=flags) as (port, log):
+        width = COHORT_WIDTH if mixed else 1
+        with server(args, output, width, depth, flags=flags) as (port, log):
             base = MAIN | {
                 "max_tokens": budget,
                 "temperature": 1,
@@ -353,6 +379,11 @@ def check_minimum(args: argparse.Namespace) -> None:
             require(choice["token_ids"] == observed["minimum-greedy"]["tokens"], choice)
             logprobs = choice["logprobs"]
             require(len(logprobs["token_logprobs"]) == budget, choice)
+            if mixed and depth:
+                write_json(
+                    output / "mixed.json",
+                    check_mixed_verification(port, log, base, requests["minimum-equals-maximum"]),
+                )
         write_json(output / "minimum.json", {"requests": requests, "wire": wire})
         if control is None:
             control = observed, logprobs

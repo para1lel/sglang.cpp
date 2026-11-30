@@ -6,6 +6,7 @@
 #include "sglang/utf8.h"
 
 #include <array>
+#include <bit>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -35,6 +36,12 @@ std::uint64_t pair_key(TokenId left, TokenId right) {
     return (static_cast<std::uint64_t>(left) << 32) | right;
 }
 
+std::uint64_t mix_pair(std::uint64_t key) {
+    key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    key = (key ^ (key >> 27)) * 0x94d049bb133111ebULL;
+    return key ^ (key >> 31);
+}
+
 template <typename Value> Value required(std::optional<Value> value) {
     if (!value.has_value())
         throw std::bad_optional_access();
@@ -55,18 +62,20 @@ std::array<unsigned char, 324> inverse_alphabet() {
 
 struct Tokenizer::Model {
     struct Merge {
-        std::uint32_t rank;
-        TokenId result;
+        std::uint64_t key = UINT64_MAX;
+        std::uint32_t rank{};
+        TokenId result{};
     };
 
     explicit Model(const json::Object& root);
+    std::size_t merge_slot(std::uint64_t key) const;
     void bpe(std::string_view bytes, std::vector<TokenId>& output, std::size_t limit) const;
 
     std::vector<std::string> pieces{mapped_vocab_size};
     std::array<bool, mapped_vocab_size - checkpoint_base_vocab_size> special{};
     std::array<TokenId, 256> byte_ids{};
     std::vector<TokenId> added;
-    std::unordered_map<std::uint64_t, Merge> merges;
+    std::vector<Merge> merges;
     mutable std::once_flag piece_index_ready;
     mutable std::unordered_multimap<std::string_view, TokenId> piece_index;
 };
@@ -96,7 +105,7 @@ Tokenizer::Model::Model(const json::Object& root) {
         added.push_back(id);
     }
     const auto& rules = *model.at("merges").array();
-    merges.reserve(rules.size());
+    merges.resize(std::bit_ceil(rules.size() * 2));
     for (std::uint32_t rank = 0; rank < rules.size(); ++rank) {
         const auto rule = required(rules[rank].string());
         const auto divider = rule.find(' ');
@@ -106,8 +115,20 @@ Tokenizer::Model::Model(const json::Object& root) {
         auto combined = std::string(left);
         combined += right;
         const auto result = ids.at(combined);
-        merges.emplace(key, Merge{rank, result});
+        auto& merge = merges[merge_slot(key)];
+        if (merge.key == UINT64_MAX) {
+            merge = {key, rank, result};
+        }
     }
+}
+
+std::size_t Tokenizer::Model::merge_slot(std::uint64_t key) const {
+    const auto mask = merges.size() - 1;
+    auto slot = mix_pair(key) & mask;
+    while (merges[slot].key != UINT64_MAX && merges[slot].key != key) {
+        slot = (slot + 1) & mask;
+    }
+    return slot;
 }
 
 void Tokenizer::Model::bpe(std::string_view bytes, std::vector<TokenId>& output,
@@ -147,9 +168,9 @@ void Tokenizer::Model::bpe(std::string_view bytes, std::vector<TokenId>& output,
         const auto next = nodes[index].next;
         const auto left = nodes[index].id;
         const auto right = nodes[next].id;
-        const auto merge = merges.find(pair_key(left, right));
-        if (merge != merges.end()) {
-            pending.emplace(merge->second.rank, index, next, left, right, merge->second.result);
+        const auto& merge = merges[merge_slot(pair_key(left, right))];
+        if (merge.key != UINT64_MAX) {
+            pending.emplace(merge.rank, index, next, left, right, merge.result);
         }
     };
     for (std::size_t index = 0; index < end; ++index) {

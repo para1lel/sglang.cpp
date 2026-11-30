@@ -42,11 +42,12 @@ struct DraftWorkspace {
     static constexpr int score_storage_count = vocab_size * sizeof(Bf16) / sizeof(float);
     static_assert(score_storage_count * sizeof(float) == vocab_size * sizeof(Bf16));
 
-    DraftWorkspace(Allocations& memory, WeightSharding shard, int vocab_rows);
+    DraftWorkspace(Allocations& memory, WeightSharding shard, int vocab_rows,
+                   const Bf16* target_embedding);
 
     ExactGqaWorkspace attention_scores(GqaGeometry geometry) const;
 
-    Bf16* embedding;
+    Bf16* staged_embedding;
     Bf16* concatenated;
     Bf16* residual;
     Bf16* normalized;
@@ -74,15 +75,12 @@ struct MtpDraftRequest::State {
                              int count);
     void embed(int shifted_token, const Bf16* hidden, cudaStream_t stream,
                const Bf16* feature = nullptr);
-    void prepare_attention(cudaStream_t stream);
     void append(int position, bool score, const MropePosition* mrope, int rotary_position,
                 cudaStream_t stream);
     void append_prefill(int first, int count, const MtpPrefillBuffers& buffers, cudaStream_t stream,
                         const MediaPrefill* media);
     DraftAttentionRow attention_row(int position);
     void gate_attention(cudaStream_t stream);
-    void prepare_mlp(cudaStream_t stream);
-    void activate_mlp(cudaStream_t stream);
     void normalize_output(cudaStream_t stream);
     void score(cudaStream_t stream, const ConstraintWorkspace* scratch,
                const ConstraintCandidates* allowed);

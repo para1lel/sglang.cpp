@@ -11,8 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
-#include <functional>
 #include <numeric>
 #include <span>
 #include <string>
@@ -20,8 +20,11 @@
 
 namespace sglang::decoder {
 
-DraftWorkspace::DraftWorkspace(Allocations& memory, WeightSharding shard, int vocab_rows)
-    : embedding(memory.allocate<Bf16>(hidden_size)),
+DraftWorkspace::DraftWorkspace(Allocations& memory, WeightSharding shard, int vocab_rows,
+                               const Bf16* target_embedding)
+    : staged_embedding(reinterpret_cast<std::uintptr_t>(target_embedding) % alignof(uint4) != 0
+                           ? memory.allocate<Bf16>(hidden_size)
+                           : nullptr),
       concatenated(memory.allocate<Bf16>(std::size_t{2} * hidden_size)),
       residual(memory.allocate<Bf16>(hidden_size)), normalized(memory.allocate<Bf16>(hidden_size)),
       branch(memory.allocate<Bf16>(hidden_size)),
@@ -171,7 +174,8 @@ MtpDraftRequest::State::State(std::shared_ptr<const MtpDraftWeights> weights, in
                               RequestBlockCache* block_cache, PrefixStorage storage)
     : weights(std::move(weights)), resident_pages(std::move(storage.pages)),
       memory(this->weights->state_->device, block_cache),
-      work(memory, this->weights->state_->shard, this->weights->state_->lm_head.rows),
+      work(memory, this->weights->state_->shard, this->weights->state_->lm_head.rows,
+           this->weights->state_->embedding),
       capacity(capacity), pages{} {
     const int page_count = (capacity + mxfp8_page_size - 1) / mxfp8_page_size;
     auto* table = memory.allocate<std::int32_t>(page_count);
@@ -223,25 +227,24 @@ void MtpDraftRequest::State::validate(int position, int token, const Bf16* hidde
 void MtpDraftRequest::State::embed(int shifted_token, const Bf16* hidden, cudaStream_t stream,
                                    const Bf16* feature) {
     const auto& model = *weights->state_;
-    if (feature == nullptr) {
-        check(text_embedding(model.embedding, vocab_size, hidden_size, shifted_token,
-                             work.embedding, stream),
-              "Look up shifted MTP token");
+    const auto* embedding = feature;
+    if (embedding == nullptr) {
+        if (work.staged_embedding != nullptr) {
+            check(text_embedding(model.embedding, vocab_size, hidden_size, shifted_token,
+                                 work.staged_embedding, stream),
+                  "Look up shifted MTP token");
+            embedding = work.staged_embedding;
+        } else {
+            const auto offset = static_cast<std::size_t>(shifted_token) * hidden_size;
+            embedding = model.embedding + offset;
+        }
     }
-    check(text_rms_norm(feature != nullptr ? feature : work.embedding, nullptr,
-                        model.embedding_norm, hidden_size, work.concatenated, nullptr, stream),
+    check(text_rms_norm(embedding, nullptr, model.embedding_norm, hidden_size, work.concatenated,
+                        nullptr, stream),
           "Normalize MTP embedding");
     check(text_rms_norm(hidden, nullptr, model.hidden_norm, hidden_size,
                         work.concatenated + hidden_size, nullptr, stream),
           "Normalize MTP hidden");
-}
-
-void MtpDraftRequest::State::prepare_attention(cudaStream_t stream) {
-    const auto& model = *weights->state_;
-    check(text_rms_norm(work.residual, nullptr, model.input_norm, hidden_size, work.normalized,
-                        nullptr, stream),
-          "Normalize MTP layer input");
-    quantize(work.normalized, hidden_size, work, stream);
 }
 
 void MtpDraftRequest::State::gate_attention(cudaStream_t stream) {
@@ -249,20 +252,6 @@ void MtpDraftRequest::State::gate_attention(cudaStream_t stream) {
     check(text_gqa_postgate(1, work.q_gate, work.attention, work.attention, stream, geometry),
           "Gate MTP attention");
     quantize(work.attention, geometry.query_heads * mxfp8_head_dim, work, stream);
-}
-
-void MtpDraftRequest::State::prepare_mlp(cudaStream_t stream) {
-    const auto& model = *weights->state_;
-    check(text_rms_norm(work.branch, work.residual, model.attention_norm, hidden_size,
-                        work.normalized, work.residual, stream),
-          "Normalize MTP post-attention residual");
-    quantize(work.normalized, hidden_size, work, stream);
-}
-
-void MtpDraftRequest::State::activate_mlp(cudaStream_t stream) {
-    const int width = weights->state_->shard.local_intermediate_size();
-    check(text_swiglu(work.gate, work.up, width, work.gate, stream), "Apply MTP SwiGLU");
-    quantize(work.gate, width, work, stream);
 }
 
 void MtpDraftRequest::State::normalize_output(cudaStream_t stream) {
@@ -512,6 +501,9 @@ const Bf16* MtpDraftRequest::enqueue_impl(int position, int shifted_token, const
     const auto& gqa = model.gqa;
     try {
         const bool streaming = use_streaming_projection(model.streaming_projection, stream);
+        State* const states[] = {&request};
+        const DraftProjectionBatch<State, DraftWorkspace> batch(states, 1, nullptr, stream, false,
+                                                                streaming);
         request.embed(shifted_token, hidden, stream, feature);
         if (streaming) {
             const TextBf16Projection row{work.concatenated, work.residual};
@@ -522,7 +514,7 @@ const Bf16* MtpDraftRequest::enqueue_impl(int position, int shifted_token, const
                                  model.fc.columns, work.residual, stream),
                   "Run BF16 MTP FC");
         }
-        request.prepare_attention(stream);
+        batch.rms_activation(&DraftWorkspace::residual, model.input_norm, false);
         if (score) {
             project(gqa.q_gate, work, work.q_gate, stream);
         }
@@ -545,10 +537,11 @@ const Bf16* MtpDraftRequest::enqueue_impl(int position, int shifted_token, const
                 "Read MTP MXFP8 attention");
             request.gate_attention(stream);
             project(gqa.output, work, work.branch, stream);
-            request.prepare_mlp(stream);
+            batch.rms_activation(&DraftWorkspace::branch, model.attention_norm, true);
             project(model.mlp_gate, work, work.gate, stream);
             project(model.mlp_up, work, work.up, stream);
-            request.activate_mlp(stream);
+            batch.quantize_activation(&DraftWorkspace::gate, &DraftWorkspace::up,
+                                      model.shard.local_intermediate_size());
             project(model.mlp_down, work, work.branch, stream);
             request.normalize_output(stream);
             if (!defer_score)
@@ -571,34 +564,19 @@ namespace {
 
 template <typename State>
 void run_draft_wave_output(DraftProjectionBatch<State, DraftWorkspace>& batch, const auto& model,
-                           const MtpDraftInput* rows, bool packed, const auto& apply) {
+                           const MtpDraftInput* rows) {
     batch.read_attention(rows, model.capabilities.online_attention);
-    if (packed)
-        batch.gate_attention();
-    else
-        apply(&State::gate_attention);
+    batch.gate_attention();
     batch.project({{model.gqa.output, &DraftWorkspace::branch}});
-    if (packed) {
-        batch.rms_activation(&DraftWorkspace::branch, model.attention_norm, true);
-    } else {
-        apply(&State::prepare_mlp);
-    }
+    batch.rms_activation(&DraftWorkspace::branch, model.attention_norm, true);
     batch.project({
         {model.mlp_gate, &DraftWorkspace::gate},
         {model.mlp_up, &DraftWorkspace::up},
     });
-    if (packed) {
-        batch.quantize_activation(&DraftWorkspace::gate, &DraftWorkspace::up, intermediate_size);
-    } else {
-        apply(&State::activate_mlp);
-    }
+    batch.quantize_activation(&DraftWorkspace::gate, &DraftWorkspace::up, intermediate_size);
     batch.project({{model.mlp_down, &DraftWorkspace::branch}});
-    if (packed)
-        batch.normalize_output(model.final_norm);
-    else
-        apply(&State::normalize_output);
+    batch.normalize_output(model.final_norm);
 }
-
 }
 
 void MtpDraftRequest::enqueue_wave_impl(MtpDraftInput* rows, int count, bool score,
@@ -631,12 +609,7 @@ void MtpDraftRequest::enqueue_wave_impl(MtpDraftInput* rows, int count, bool sco
         states[index] = &request;
     }
     const auto& model = *weights->state_;
-    const auto apply = [&](void (State::*function)(cudaStream_t)) {
-        for (int index = 0; index < count; ++index) {
-            std::invoke(function, states[index], stream);
-        }
-    };
-    const bool grouped_rope = packed != nullptr && can_group_draft_rope(rows, count);
+    const bool grouped_rope = can_group_draft_rope(rows, count);
     try {
         const bool streaming = use_streaming_projection(
             count == 2 && packed == nullptr && model.streaming_projection, stream);
@@ -644,14 +617,10 @@ void MtpDraftRequest::enqueue_wave_impl(MtpDraftInput* rows, int count, bool sco
                                                           exact, streaming);
         batch.prepare_fc(rows,
                          {model.embedding, model.embedding_norm, model.hidden_norm, model.fc});
-        if (packed != nullptr) {
-            batch.rms_activation(&DraftWorkspace::residual, model.input_norm, false);
-        } else {
-            apply(&State::prepare_attention);
-        }
+        batch.rms_activation(&DraftWorkspace::residual, model.input_norm, false);
         batch.prepare_attention(rows, count, model.gqa, score, gqa_full_geometry, grouped_rope);
         if (score) {
-            run_draft_wave_output(batch, model, rows, packed != nullptr, apply);
+            run_draft_wave_output(batch, model, rows);
             if (!defer_score)
                 State::score_wave(states.data(), count, stream);
         }

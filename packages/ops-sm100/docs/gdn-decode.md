@@ -6,7 +6,7 @@ Each target request keeps one FP32 recurrent checkpoint and a bounded replay log
 
 ## Runtime path
 
-Decode reads the checkpoint and committed log, then advances with the current row. Verification adds tentative rows to the same log. A full or partial commit advances the cursor by the consumed prefix and discards the rest. A zero-row commit preserves the committed length. Once the log holds at least 16 committed rows, the next launch folds the oldest 16 into the checkpoint. K4 reserves 25 ring slots for the window, rollover and tentative rows. [Window](../include/sglang/text/gdn/replay_ssm.h#L8)<!-- prefix: "inline const" --> · [Cursor advance](../src/text/gdn_replay_ssm.cu#L555)<!-- prefix: "__global__ v" --> · [Target commit](../../model-qwen-decoder/src/runtime/execution/decoder_verify_workspace.cpp#L385)<!-- prefix: "void TargetV" -->
+Decode reads the checkpoint and committed log, then advances with the current row. Verification adds tentative rows to the same log. A full or partial commit advances the cursor by the consumed prefix and discards the rest. A zero-row commit preserves the committed length. Once the log holds at least 16 committed rows, the next launch folds the oldest 16 into the checkpoint. K4 reserves 25 ring slots for the window, rollover and tentative rows. [Window](../include/sglang/text/gdn/replay_ssm.h#L8)<!-- prefix: "inline const" --> · [Cursor advance](../src/text/gdn_replay_ssm.cu#L555)<!-- prefix: "__global__ v" --> · [Target commit](../../model-qwen-decoder/src/runtime/execution/decoder_verify_workspace.cpp#L416)<!-- prefix: "void TargetV" -->
 
 [Frozen packed K0 runtime and reference comparison](https://github.com/para1lel/sglang.cpp/blob/a5974ba4eb99bd8e8f890c2e7262a27dbc3aace1/docs/gdn-decode.md#runtime-path)
 

@@ -1,0 +1,188 @@
+#include "sglang/model_deepseek_v41/detail/attention/state.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace sglang::deepseek_v41 {
+
+namespace {
+
+static_assert(max_positions <= index_score_elements);
+static_assert(attention_tile_rows * max_candidate_blocks * candidate_block_width <=
+              index_score_elements);
+
+struct IndexScoreTile {
+    int32_t rows;
+    int32_t stride;
+};
+
+IndexScoreTile index_score_tile(std::span<const QuerySpan> spans) {
+    IndexScoreTile tile{0, 1};
+    for (const auto& span : spans) {
+        const int32_t stride = std::max(tile.stride, span.global_visible);
+        if (stride > index_score_elements / (tile.rows + 1))
+            break;
+        ++tile.rows;
+        tile.stride = stride;
+    }
+    return tile;
+}
+
+}
+
+void TargetAttentionState::select(const AttentionLayer& attention, const AttentionTile& batch,
+                                  cudaStream_t stream) {
+    const auto [layer, owner_id, top_k] = attention;
+    const auto row = batch.row;
+    const auto count = batch.count;
+    const auto& weights = layers[layer];
+    const auto& owner = owners[owner_id];
+    const auto ratio = cache_ratio(owner_id);
+    const auto* coefficients = frequencies(owner_id);
+    const auto* positions = plan.positions.data() + row;
+    void* query = work.index_vectors.data();
+    void* head_weights = work.index_weights.data();
+    auto* queries = static_cast<uint8_t*>(work.index_queries.data());
+    check_cuda(linear(work.query_a.data(), weights.index_query, query, count, Scalar::bf16,
+                      Scalar::bf16, stream),
+               "Project target index queries");
+    check_cuda(rope(query, coefficients, positions, count, index_heads, index_width, rotary_width,
+                    false, stream),
+               "Rotate target index queries");
+    check_cuda(pack(query, nullptr, queries, count * index_heads, CacheFormat::index_mxfp4, stream),
+               "Pack target index queries");
+    check_cuda(linear(batch.input, weights.index_weights, head_weights, count, Scalar::bf16,
+                      Scalar::bf16, stream),
+               "Project target index head weights");
+    const bool uses_candidates = layer >= candidate_layer;
+    const bool reindex = layer > candidate_layer;
+    const auto& spans = plan.spans[ratio - 1];
+    const std::span<const QuerySpan> host_spans(spans.host.data() + row, count);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(index_width * index_heads));
+    auto* selected = static_cast<int32_t*>(work.selected.data());
+    auto* candidate = static_cast<int32_t*>(work.candidates.data());
+    auto range = uses_candidates ? std::ranges::upper_bound(plan.candidate_ranges, row, {},
+                                                            &CandidateRange::end)
+                                 : plan.candidate_ranges.end();
+    for (int32_t start = 0; start < count;) {
+        const auto base = row + start;
+        const int32_t candidate_count = uses_candidates ? range->width : 0;
+        const int32_t limit =
+            uses_candidates ? std::min(count - start, range->end - base) : count - start;
+        const auto tile = reindex ? IndexScoreTile{limit, candidate_count * candidate_block_width}
+                                  : index_score_tile(host_spans.subspan(start, limit));
+        int32_t* blocks = nullptr;
+        if (uses_candidates) {
+            const auto remaining = static_cast<size_t>(range->end - base) * candidate_count;
+            blocks = candidate + (range->end_offset - remaining);
+        }
+        const IndexPlan index{
+            static_cast<const uint8_t*>(owner.keys.data()),
+            plan.pages.data(),
+            spans.data() + base,
+            reindex ? blocks : nullptr,
+            layer == candidate_layer ? blocks : nullptr,
+            selected + (static_cast<size_t>(base) * top_k),
+            static_cast<float*>(work.scores.data()),
+            owner.page_rows,
+            tile.rows,
+            index_heads,
+            top_k,
+            candidate_count,
+            tile.stride,
+            work.selection_scratch.data(),
+        };
+        const auto offset = static_cast<size_t>(start) * index_heads;
+        check_cuda(index_select(queries + (offset * index_row_bytes),
+                                static_cast<const uint8_t*>(head_weights) + (offset * bf16_bytes),
+                                index, scale, stream),
+                   "Select target sparse attention records");
+        start += tile.rows;
+        if (uses_candidates && row + start == range->end)
+            ++range;
+    }
+}
+
+void TargetAttentionState::attend(const AttentionLayer& attention, const AttentionTile& batch,
+                                  cudaStream_t stream) {
+    const auto [layer, owner_id, top_k] = attention;
+    const auto [input, output, row, count] = batch;
+    const auto& weights = layers[layer];
+    const auto* positions = plan.positions.data() + row;
+    const auto* coefficients = frequencies(owner_id);
+    void* qr = work.query_a.data();
+    void* query = work.query_b.data();
+    void* attended = work.attended.data();
+    void* projected = work.output_a.data();
+    check_cuda(linear(input, weights.query_a, qr, count, Scalar::bf16, Scalar::bf16, stream),
+               "Project target query rank");
+    check_cuda(rms_norm(qr, weights.query_norm, qr, count, query_rank, rms_epsilon, stream),
+               "Normalize target query rank");
+    if (top_k != 0 && indexes_at(layer))
+        select(attention, batch, stream);
+    check_cuda(linear(qr, weights.query_b, query, count, Scalar::bf16, Scalar::bf16, stream),
+               "Project target queries");
+    check_cuda(rope(query, coefficients, positions, count, query_heads, head_width, rotary_width,
+                    false, stream),
+               "Rotate target queries");
+    CacheView cache{
+        ring_at(layer), static_cast<const uint8_t*>(work.window.data()), nullptr, nullptr, 0,
+    };
+    const int32_t* selected = nullptr;
+    int32_t ratio = 1;
+    if (top_k != 0) {
+        const auto& owner = owners[owner_id];
+        ratio = cache_ratio(owner_id);
+        cache.global = static_cast<const uint8_t*>(owner.global.data());
+        cache.pages = plan.pages.data();
+        cache.page_rows = owner.page_rows;
+        selected =
+            static_cast<const int32_t*>(work.selected.data()) + (static_cast<size_t>(row) * top_k);
+    }
+    const float scale = 1.0F / std::sqrt(static_cast<float>(head_width));
+    check_cuda(sparse_attention(query, weights.sink, plan.spans[ratio - 1].data() + row, cache,
+                                selected, attended, count, query_heads, top_k, scale, stream),
+               "Attend over target sliding-window and sparse KV");
+    check_cuda(rope(attended, coefficients, positions, count, query_heads, head_width, rotary_width,
+                    true, stream),
+               "Invert target attention rotation");
+    if (weights.output_a.format == WeightFormat::bf16) {
+        check_cuda(quantize_mxfp8(attended, count, query_heads * head_width, stream),
+                   "Quantize target grouped output input");
+    }
+    check_cuda(grouped_linear(attended, weights.output_a, projected, count, output_groups, stream),
+               "Project grouped target attention output");
+    check_cuda(
+        linear(projected, weights.output_b, output, count, Scalar::bf16, Scalar::bf16, stream),
+        "Project target attention output");
+}
+
+void TargetAttentionState::forward(int32_t layer, const void* input, void* output,
+                                   cudaStream_t stream) {
+    const auto rows = plan.rows();
+    if (rows == 0)
+        return;
+    if (layer < 0 || layer >= target_layers)
+        throw std::invalid_argument("Invalid target attention layer");
+    const DeviceGuard guard(device);
+    const auto owner = cache_owner(layer);
+    const int32_t top_k =
+        owner < 0 ? 0 : std::min(max_index_topk, plan.max_visible[cache_ratio(owner) - 1]);
+    build_window(layer, input, stream);
+    if (owner >= 0 && layer == kv_owner_layers[owner])
+        append_cache(owner, input, stream);
+    for (int32_t row = 0; row < rows; row += attention_tile_rows) {
+        const auto offset = static_cast<size_t>(row) * hidden_width * bf16_bytes;
+        const auto count = std::min(attention_tile_rows, rows - row);
+        const AttentionTile tile{
+            static_cast<const uint8_t*>(input) + offset,
+            static_cast<uint8_t*>(output) + offset,
+            row,
+            count,
+        };
+        attend({layer, owner, top_k}, tile, stream);
+    }
+}
+
+}

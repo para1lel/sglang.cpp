@@ -11,16 +11,19 @@ A plugin package supplies headers, implementation, tests, documentation and a sh
 | `execution-cuda` | Owns CUDA execution resources used by model orchestration. | [CUDA row-copy ABI and lifetimes](../packages/execution-cuda/docs/cuda-row-copy.md) · [Prefill workspace](../packages/execution-cuda/docs/native-prefill-workspace.md) |
 | `generation-scheduler` | Admits requests, batches work and publishes results. | [Scheduler ABI and admission](../packages/generation-scheduler/docs/batch-admission.md) · [Batch graphs](../packages/generation-scheduler/docs/batch-graphs.md) |
 | `http-transport` | Listens on loopback and handles HTTP framing, controls and receipts. | [HTTP operations](../packages/http-transport/docs/http-server.md) |
+| `model-deepseek-v41` | Owns DeepSeek V4.1 checkpoint loading, request preparation, and the DEP4 model and batch capabilities. | [DeepSeek serving composition](../packages/model-deepseek-v41/docs/README.md) |
 | `model-qwen` | Exposes the serving and batch model capabilities, checkpoint metadata, tokenizer and prompt preparation. | [Model ABI and instance identity](../packages/model-qwen/docs/serving.md#model-capability-identity) |
 | `model-qwen-decoder` | Owns CUDA prefill, decode, decoder state and media orchestration. | [Decoder capability](../packages/model-qwen-decoder/docs/README.md) |
 | `model-qwen-sampling` | Owns CUDA sampling, constraints and log-probability operators. | [Sampling capability](../packages/model-qwen-sampling/docs/README.md) |
 | `model-qwen-vision` | Owns CUDA vision encoder weights, workspace and inference. | [Vision capability](../packages/model-qwen-vision/docs/vision-encoder.md) |
 | `ops-sm100` | Implements SM100 projections, GDN, and other model operators. | [Launch descriptors and GPU lifetimes](../packages/ops-sm100/docs/fp8-prefill-projections.md#responsibilities-and-sources-of-truth) |
 | `ops-sm100-attention` | Implements SM100 grouped-query attention for prefill and decode. | [Attention capability and prefill operators](../packages/ops-sm100-attention/docs/flash-prefill.md) |
-| `parallel-runtime` | Owns TP2 collective transport and rank-local collective resources. | [Collective ABI](../packages/parallel-runtime/docs/capability.md) · [TP2 serving](../packages/parallel-runtime/docs/serving/tp2.md) |
+| `parallel-runtime` | Owns TP2 collective transport and four-rank DEP placement and exchange. | [TP2 collective ABI](../packages/parallel-runtime/docs/capability.md) · [TP2 serving](../packages/parallel-runtime/docs/serving/tp2.md) · [DEP transport ABI](../packages/parallel-runtime/include/sglang/parallel/dep_api.h#L6-L7)<!-- prefix: "#define SGLA" --> |
 | `sequence-cache` | Owns GPU-resident prefix storage and request memory accounting. | [Prefix cache](../packages/sequence-cache/docs/prefix-cache.md) |
 | `service-control` | Coordinates service admission and drain around graph changes. | [Service-control contract](../packages/service-control/docs/README.md) |
 | `telemetry` | Records request outcomes and timing per installed generation. | [Telemetry contract](../packages/telemetry/docs/README.md) |
+
+Qwen is the default model provider. The DeepSeek build uses `--qwen=n --deepseek-v41=y`. The `ops-deepseek-v41` package supplies a static CUDA operator library to the model plugin. The serving manifest loads `model-deepseek-v41` and the shared serving packages. [DeepSeek build and launch](../README.md#build-and-serve-deepseek-v41-flash) · [CUDA operator target](../packages/ops-deepseek-v41/xmake.lua#L3)<!-- prefix: "target(\"sgla" -->
 
 Keep every package within the [30,000-line per-plugin limit](development.md#plugin-code-size).
 

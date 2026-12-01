@@ -10,6 +10,12 @@ option("qwen")
     set_description("Build the CUDA inference composition and token-ID generator")
 option_end()
 
+option("deepseek-v41")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the native DeepSeek-V4.1-Flash DEP4 serving composition")
+option_end()
+
 option("chat-cpu-clock")
     set_default(false)
     set_showmenu(true)
@@ -18,7 +24,9 @@ option_end()
 
 includes("packages/*/options.lua")
 
-local mixed_clock_configuration = has_config("qwen") and has_config("chat-cpu-clock")
+local qwen = has_config("qwen")
+local deepseek = has_config("deepseek-v41")
+local clock = has_config("chat-cpu-clock")
 
 local cc = os.getenv("CC")
 local cxx = os.getenv("CXX")
@@ -52,7 +60,16 @@ target_end()
 includes("core")
 
 local packages = {"telemetry", "service-control", "http-transport"}
-if has_config("qwen") then
+if qwen and deepseek then
+    raise("--deepseek-v41=y requires --qwen=n")
+end
+if clock and (qwen or deepseek) then
+    raise("--chat-cpu-clock=y requires --qwen=n --deepseek-v41=n")
+end
+if qwen or deepseek then
+    includes("core/cuda_rules.lua")
+end
+if qwen then
     if not prefix then
         raise("CUDA inference requires the managed Pixi environment. Configure --qwen=n for CPU.")
     end
@@ -62,7 +79,18 @@ if has_config("qwen") then
                           "sequence-cache", "model-qwen", "model-qwen-decoder",
                           "model-qwen-vision", "model-qwen-sampling", "generation-scheduler",
                           "api-tokenization", "api-protocols"})
-elseif has_config("chat-cpu-clock") then
+elseif deepseek then
+    if not prefix then
+        raise("DeepSeek-V4.1-Flash requires the managed Pixi CUDA environment.")
+    end
+    set_config("cuda", prefix, {force = true})
+    includes("tools/xmake.lua")
+    includes("packages/model-qwen")
+    includes("packages/ops-deepseek-v41")
+    table.join2(packages, {"execution-cuda", "parallel-runtime", "sequence-cache",
+                          "generation-scheduler", "api-tokenization", "api-protocols",
+                          "model-deepseek-v41"})
+elseif clock then
     if not prefix then
         raise("The CPU protocol fixtures require the managed Pixi environment.")
     end
@@ -75,7 +103,7 @@ for _, package in ipairs(packages) do
     includes(path.join("packages", package))
     table.insert(providers, "sglang-" .. package)
 end
-if not has_config("qwen") and has_config("chat-cpu-clock") then
+if clock then
     for index, provider in ipairs(providers) do
         if provider == "sglang-model-qwen" then
             providers[index] = "sglang-chat-model-fixture"
@@ -92,11 +120,6 @@ target("sglang-server")
     set_values("sglang.composition.manifest", "runtime.json")
     set_values("sglang.composition.coordinator", "service-control")
     add_files("core/src/main.cpp")
-    on_load(function ()
-        if mixed_clock_configuration then
-            raise("--chat-cpu-clock=y requires --qwen=n")
-        end
-    end)
 target_end()
 
 target("composition-lifecycle-check")

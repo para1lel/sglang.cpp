@@ -1,0 +1,272 @@
+#include "sglang/model_deepseek_v41/detail/attention/state.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace sglang::deepseek_v41 {
+
+template <typename T> const T* AttentionMetadata<T>::data() const noexcept {
+    return static_cast<const T*>(device.data());
+}
+
+template <typename T> void AttentionMetadata<T>::upload(int rank_device, cudaStream_t stream) {
+    if (host.empty())
+        return;
+    const size_t bytes = host.size() * sizeof(T);
+    device.reserve(rank_device, bytes);
+    check_cuda(cudaMemcpyAsync(device.data(), host.data(), bytes, cudaMemcpyHostToDevice, stream),
+               "Upload target attention metadata");
+}
+
+template struct AttentionMetadata<int32_t>;
+template struct AttentionMetadata<int64_t>;
+template struct AttentionMetadata<QuerySpan>;
+template struct AttentionMetadata<PairEmission>;
+
+int32_t AttentionPlan::rows() const noexcept {
+    return static_cast<int32_t>(positions.host.size());
+}
+
+namespace {
+
+int32_t candidate_width(int32_t visible) {
+    return std::min(max_candidate_blocks,
+                    (visible + candidate_block_width - 1) / candidate_block_width);
+}
+
+}
+
+void AttentionPlan::append_candidates(const AttentionLane& lane) {
+    const auto width = candidate_width(lane.end);
+    const auto end = rows();
+    candidate_elements += static_cast<size_t>(lane.end - lane.begin) * width;
+    if (!candidate_ranges.empty() && candidate_ranges.back().width == width)
+        candidate_ranges.back() = {end, width, candidate_elements};
+    else
+        candidate_ranges.push_back({end, width, candidate_elements});
+}
+
+int32_t AttentionPlan::max_candidate_width() const noexcept {
+    return candidate_width(max_visible[0]);
+}
+
+void AttentionPlan::reset() {
+    lanes.clear();
+    fresh.clear();
+    candidate_ranges.clear();
+    positions.host.clear();
+    pages.host.clear();
+    for (auto& span : spans)
+        span.host.clear();
+    for (auto& emission : emissions) {
+        emission.slots.host.clear();
+        emission.positions.host.clear();
+    }
+    pairs.host.clear();
+    window_sources.host.clear();
+    tail_sources.host.clear();
+    max_visible = {};
+    fresh_rows = 0;
+    candidate_elements = 0;
+}
+
+void AttentionPlan::upload(int device, cudaStream_t stream) {
+    positions.upload(device, stream);
+    pages.upload(device, stream);
+    for (auto& span : spans)
+        span.upload(device, stream);
+    for (auto& emission : emissions) {
+        emission.slots.upload(device, stream);
+        emission.positions.upload(device, stream);
+    }
+    pairs.upload(device, stream);
+    window_sources.upload(device, stream);
+    tail_sources.upload(device, stream);
+}
+
+size_t AttentionPlan::device_bytes() const noexcept {
+    auto bytes = positions.device.size() + pages.device.size() + pairs.device.size() +
+                 window_sources.device.size() + tail_sources.device.size() +
+                 window_commit_sources.device.size() + window_commit_slots.device.size() +
+                 tail_commit_sources.device.size() + tail_commit_slots.device.size();
+    for (size_t i = 0; i < spans.size(); ++i)
+        bytes += spans[i].device.size() + emissions[i].slots.device.size() +
+                 emissions[i].positions.device.size();
+    return bytes;
+}
+
+void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream) {
+    const DeviceGuard guard(device);
+    plan.reset();
+    for (auto lane : lanes) {
+        if (lane.earliest_commit < 0)
+            lane.earliest_commit = lane.begin;
+        append(lane);
+    }
+    reserve();
+    plan.upload(device, stream);
+}
+
+void TargetAttentionState::append(const AttentionLane& lane) {
+    if (lane.slot < 0 || static_cast<size_t>(lane.slot) >= cursors.size() || lane.swa_floor < 0 ||
+        lane.begin < lane.swa_floor || lane.end <= lane.begin || lane.end > max_positions ||
+        lane.prefix_hit < 0 || lane.prefix_hit % page_tokens != 0 ||
+        (lane.prefix_hit != 0 ? lane.swa_floor > lane.prefix_hit : lane.swa_floor != 0) ||
+        lane.earliest_commit < lane.begin || lane.earliest_commit > lane.end)
+        throw std::invalid_argument("Invalid target attention lane");
+    const auto& cursor = cursors[lane.slot];
+    if (lane.begin != lane.swa_floor &&
+        (lane.begin != cursor.end || lane.swa_floor != cursor.floor ||
+         lane.prefix_hit != cursor.prefix_hit))
+        throw std::invalid_argument("Noncontiguous target attention lane");
+    if (std::any_of(plan.lanes.begin(), plan.lanes.end(), [&](const AttentionBatchLane& current) {
+            return current.request.slot == lane.slot;
+        }))
+        throw std::invalid_argument("Repeated target attention lane");
+    const int32_t page_count = ((lane.end - 1) / page_tokens) + 1;
+    if (lane.pages.size() < static_cast<size_t>(page_count))
+        throw std::invalid_argument("Missing target attention cache page");
+    const auto pages = lane.pages.first(page_count);
+    if (std::any_of(pages.begin(), pages.end(),
+                    [&](int32_t page) { return page < 0 || page >= page_capacity; }))
+        throw std::invalid_argument("Invalid target attention cache page");
+    const auto row_base = plan.rows();
+    const auto page_offset = static_cast<int32_t>(plan.pages.host.size());
+    plan.pages.host.insert(plan.pages.host.end(), pages.begin(), pages.end());
+    append_rows(lane, row_base, page_offset);
+    plan.append_candidates(lane);
+    append_emissions(lane, row_base);
+    stage_lane(lane, row_base);
+}
+
+void TargetAttentionState::append_rows(const AttentionLane& lane, int32_t row_base,
+                                       int32_t page_offset) {
+    const int64_t ring_base = static_cast<int64_t>(lane.slot) * attention_window;
+    for (int32_t position = lane.begin; position < lane.end; ++position) {
+        const int32_t first = std::max(lane.swa_floor, position + 1 - attention_window);
+        plan.positions.host.push_back(position);
+        for (int32_t ratio = 1; ratio <= 2; ++ratio) {
+            plan.spans[ratio - 1].host.push_back({
+                ring_base,
+                row_base,
+                attention_window,
+                first,
+                position + 1,
+                lane.begin,
+                page_offset,
+                (position + 1) / ratio,
+            });
+        }
+    }
+    for (int32_t ratio = 1; ratio <= 2; ++ratio)
+        plan.max_visible[ratio - 1] = std::max(plan.max_visible[ratio - 1], lane.end / ratio);
+}
+
+void TargetAttentionState::append_emissions(const AttentionLane& lane, int32_t row_base) {
+    const auto first = std::max(lane.begin, lane.prefix_hit);
+    if (first >= lane.end)
+        return;
+    const auto input_row = row_base + first - lane.begin;
+    const auto count = lane.end - first;
+    if (!plan.fresh.empty() && plan.fresh.back().input_row + plan.fresh.back().count == input_row)
+        plan.fresh.back().count += count;
+    else
+        plan.fresh.push_back({input_row, plan.fresh_rows, count});
+    for (int32_t position = first; position < lane.end; ++position) {
+        const auto page = static_cast<int64_t>(lane.pages[position / page_tokens]);
+        const int32_t offset = position % page_tokens;
+        plan.emissions[0].slots.host.push_back((page * page_tokens) + offset);
+        plan.emissions[0].positions.host.push_back(position);
+        if (position % 2 != 0) {
+            const auto right = plan.fresh_rows + position - first;
+            const auto left = position == first ? -lane.slot - 1 : right - 1;
+            plan.pairs.host.push_back({left, right});
+            plan.emissions[1].slots.host.push_back((page * (page_tokens / 2)) + (offset / 2));
+            plan.emissions[1].positions.host.push_back(position - 1);
+        }
+    }
+    plan.fresh_rows += count;
+}
+
+void TargetAttentionState::stage_lane(const AttentionLane& lane, int32_t row_base) {
+    const auto window_first = std::max(lane.begin, lane.earliest_commit - attention_window);
+    const auto tail_start = std::max({lane.begin, lane.prefix_hit, lane.earliest_commit - 1});
+    const auto tail_first = tail_start + (tail_start % 2);
+    const auto window_base = static_cast<int32_t>(plan.window_sources.host.size());
+    const auto tail_base = static_cast<int32_t>(plan.tail_sources.host.size());
+    auto request = lane;
+    request.pages = {};
+    plan.lanes.push_back({request, window_first, window_base, tail_first, tail_base});
+    for (int32_t position = window_first; position < lane.end; ++position)
+        plan.window_sources.host.push_back(row_base + position - lane.begin);
+    for (int32_t position = tail_first; position < lane.end; position += 2)
+        plan.tail_sources.host.push_back(plan.fresh_rows - (lane.end - position));
+}
+
+void TargetAttentionState::plan_commit(std::span<const int32_t> ends) {
+    if (ends.size() != plan.lanes.size())
+        throw std::invalid_argument("Invalid target attention commit size");
+    plan.window_commit_sources.host.clear();
+    plan.window_commit_slots.host.clear();
+    plan.tail_commit_sources.host.clear();
+    plan.tail_commit_slots.host.clear();
+    for (size_t i = 0; i < ends.size(); ++i) {
+        const auto& lane = plan.lanes[i];
+        const auto end = ends[i];
+        if (end < lane.request.earliest_commit || end > lane.request.end)
+            throw std::invalid_argument("Invalid target attention commit position");
+        const int64_t ring_base = static_cast<int64_t>(lane.request.slot) * attention_window;
+        const auto begin = std::max(lane.request.begin, end - attention_window);
+        for (int32_t position = begin; position < end; ++position) {
+            plan.window_commit_sources.host.push_back(lane.window_base + position -
+                                                      lane.window_first);
+            plan.window_commit_slots.host.push_back(ring_base + (position % attention_window));
+        }
+        if (end % 2 != 0 && end - 1 >= lane.tail_first) {
+            const auto tail = (end - 1 - lane.tail_first) / 2;
+            plan.tail_commit_sources.host.push_back(lane.tail_base + tail);
+            plan.tail_commit_slots.host.push_back(lane.request.slot);
+        }
+    }
+}
+
+void TargetAttentionState::commit(std::span<const int32_t> ends, cudaStream_t stream) {
+    const DeviceGuard guard(device);
+    plan_commit(ends);
+    auto& windows = plan.window_commit_sources;
+    auto& window_slots = plan.window_commit_slots;
+    auto& tails = plan.tail_commit_sources;
+    auto& tail_slots = plan.tail_commit_slots;
+    windows.upload(device, stream);
+    window_slots.upload(device, stream);
+    tails.upload(device, stream);
+    tail_slots.upload(device, stream);
+    if (!windows.host.empty()) {
+        const auto count = static_cast<int32_t>(windows.host.size());
+        for (int32_t layer = 0; layer < target_layers; ++layer) {
+            check_cuda(copy_cache_rows(staged_window_at(layer), windows.data(), window_slots.data(),
+                                       ring_at(layer), count, swa_row_bytes, stream),
+                       "Commit target sliding window");
+        }
+    }
+    if (!tails.host.empty()) {
+        const auto count = static_cast<int32_t>(tails.host.size());
+        for (int32_t owner = 0; owner < static_cast<int32_t>(owners.size()) - 1; ++owner) {
+            const auto& cache = owners[owner];
+            check_cuda(copy_cache_rows(cache.tail.data(), tails.data(), tail_slots.data(),
+                                       cache.saved.data(), count, head_width * sizeof(float),
+                                       stream),
+                       "Commit target compressor values");
+            check_cuda(copy_cache_rows(cache.tail_gates.data(), tails.data(), tail_slots.data(),
+                                       cache.saved_gates.data(), count, head_width * sizeof(float),
+                                       stream),
+                       "Commit target compressor gates");
+        }
+    }
+    for (size_t i = 0; i < ends.size(); ++i) {
+        const auto& lane = plan.lanes[i].request;
+        cursors[lane.slot] = {ends[i], lane.swa_floor, lane.prefix_hit};
+    }
+}
+
+}

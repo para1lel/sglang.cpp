@@ -25,7 +25,7 @@ Eligible B200 prefill uses the native Flash dispatcher. The full-tile path check
 
 ### Long-tile TMEM pipeline
 
-TMEM needs `sm_100a` and regular Flash uses `sm_100`. TMEM uses TMA, FP32 value accumulators and BF16 probabilities. [TMEM build target](../../ops-sm100/xmake.lua#L125)<!-- prefix: "target(\"sgla" -->
+TMEM needs `sm_100a` and regular Flash uses `sm_100`. TMEM uses TMA, FP32 value accumulators and BF16 probabilities. [TMEM build target](../xmake.lua#L36)<!-- prefix: "target(\"sgla" -->
 
 | TMEM reader | Geometry and selection |
 | --- | --- |

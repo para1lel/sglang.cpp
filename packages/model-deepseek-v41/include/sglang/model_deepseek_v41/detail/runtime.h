@@ -1,0 +1,61 @@
+#pragma once
+
+#include "sglang/decoder_constraint.h"
+#include "sglang/model_dep_batch_api.h"
+#include "sglang/model_deepseek_v41/checkpoint.h"
+#include "sglang/parallel/dep_api.h"
+
+#include <array>
+#include <filesystem>
+#include <string>
+#include <string_view>
+
+namespace sglang::deepseek_v41 {
+
+inline constexpr int32_t eos_id = 1;
+inline constexpr int32_t padding_id = 2;
+inline constexpr int32_t row_limit = 32768;
+inline constexpr int32_t lane_limit = 24;
+
+struct Settings {
+    std::filesystem::path checkpoint = "/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash";
+    int32_t device = 0;
+    int32_t draft_steps = 5;
+    double utilization = 1.0;
+    bool model_sampling = true;
+    bool trace_batches = false;
+};
+
+struct Runtime {
+    Runtime(Settings config, SglangCapabilityV1 transport, uint64_t startup_time);
+
+    Settings settings;
+    const SglangDepV1& dep;
+    void* dep_context;
+    std::array<int, dep_ranks> devices;
+    Tokenizer tokenizer;
+    Checkpoint checkpoint;
+    std::string checkpoint_path;
+    std::string generation_defaults;
+    SglangModelProfileV1 profile{};
+    uint64_t startup;
+};
+
+struct NativeConstraint {
+    explicit NativeConstraint(std::shared_ptr<const TokenConstraint> constraint);
+    SglangModelConstraintV1 handle{};
+    std::shared_ptr<const TokenConstraint> value;
+};
+
+const NativeConstraint& native_constraint(const SglangModelConstraintV1* handle) noexcept;
+Settings read_settings(const SglangPluginArgsV1& args);
+SglangStringV1 bytes(std::string_view value) noexcept;
+std::string_view view(SglangStringV1 value) noexcept;
+int set_model_error(SglangErrorV1* error, int result, std::string_view message) noexcept;
+int exception_status(SglangErrorV1* error) noexcept;
+int deliver(int result, SglangErrorV1* error) noexcept;
+const void* identity(const void* instance) noexcept;
+const SglangModelV1& serving_api() noexcept;
+const SglangModelDepBatchV1& batch_api() noexcept;
+
+}

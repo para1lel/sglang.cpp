@@ -329,19 +329,21 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_width));
 
     const auto& wave = queries(layer);
+    auto* output_base = static_cast<uint8_t*>(batch.output) -
+                        (static_cast<size_t>(batch.row) * hidden_width * bf16_bytes);
     const auto output_tile = attention_output_tile_rows(static_cast<size_t>(wave.rows()));
-    const auto first = batch.row % output_tile;
     const auto& mode_ranges = wave.mode_ranges;
     auto range = std::ranges::upper_bound(mode_ranges, batch.row, {}, &AttentionModeRange::end);
-    for (int32_t start = 0; start < count; ++range) {
+    for (int32_t start = 0; start < count;) {
         const auto row = batch.row + start;
-        const auto run_rows = std::min(count - start, range->end - row);
+        const auto bank_row = row % output_tile;
+        const auto run_rows = std::min({count - start, range->end - row, output_tile - bank_row});
         const auto [cache, spans, selected] = records(attention, row);
         const auto offset = static_cast<size_t>(start) * width;
         const auto rope_offset = static_cast<size_t>(row) * rotary_width;
         const FlashMlaPackedActivation packed{
-            attended + (static_cast<size_t>(first + start) * width),
-            scales + (static_cast<size_t>(first + start) * scale_width),
+            attended + (static_cast<size_t>(bank_row) * width),
+            scales + (static_cast<size_t>(bank_row) * scale_width),
         };
         const FlashMlaAttention launch{cache, page_capacity, run_rows, top_k, scale};
         const auto* run_query = query + (offset * bf16_bytes);
@@ -362,23 +364,26 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
                        "Run fused target sparse attention");
         }
         start += run_rows;
+        const auto end = row + run_rows;
+        if (end == range->end)
+            ++range;
+        const auto output_rows = bank_row + run_rows;
+        if (output_rows != output_tile && end != wave.rows())
+            continue;
+        auto* output =
+            output_base + (static_cast<size_t>(row - bank_row) * hidden_width * bf16_bytes);
+        if (wide_projection.enabled(wave.rows()) && output_rows >= wide_projection_min_rows) {
+            wide_projection.project_output(wide_weights[layer], scales,
+                                           {attended, output, output_rows, stream});
+        } else {
+            check_cuda(grouped_linear_mxfp8(attended, scales, weights.output_a, projected,
+                                            projected_scales, output_rows, output_groups, stream),
+                       "Project grouped packed target attention output");
+            check_cuda(linear_mxfp8(projected, projected_scales, weights.output_b, output,
+                                    output_rows, stream),
+                       "Project packed target attention output");
+        }
     }
-    const auto output_rows = first + count;
-    if (output_rows < output_tile && batch.row + count < wave.rows())
-        return;
-    auto* output = static_cast<uint8_t*>(batch.output) -
-                   (static_cast<size_t>(first) * hidden_width * bf16_bytes);
-    if (wide_projection.enabled(wave.rows()) && output_rows >= wide_projection_min_rows) {
-        wide_projection.project_output(wide_weights[layer], scales,
-                                       {attended, output, output_rows, stream});
-        return;
-    }
-    check_cuda(grouped_linear_mxfp8(attended, scales, weights.output_a, projected, projected_scales,
-                                    output_rows, output_groups, stream),
-               "Project grouped packed target attention output");
-    check_cuda(
-        linear_mxfp8(projected, projected_scales, weights.output_b, output, output_rows, stream),
-        "Project packed target attention output");
 }
 #endif
 

@@ -149,6 +149,26 @@ Score profiling turns with successful transport, a finish choice, `[DONE]`, and 
 
 Retain commands, executable and dependency hashes, plugin manifest and libraries, and checkpoint, tokenizer, and corpus identities. Preserve GPU topology, clocks, other processes, CPU placement, logs, and effective engine settings. Keep phase timestamps, raw SSE, `profile_export_aiperf.json`, `profile_export.jsonl`, and `dataset-manifest.json`. Capture engine metrics before warmup and after drain. Sample `/metrics` through warmup and profiling to retain counters at the phase boundary. Keep score numerators, denominators, timing coverage, and exclusions with the verdict. Compare cache reuse on matched turns. [Scoring details](research/deepseek-v41-agentx.md#valid-scoring-and-reuse)
 
+## Measured native context generation and prefix reuse
+
+The C11 Release used fused FlashMLA and `--deepseek_v41_paged_index=y` on B200s `1,4,5,7` in that rank order. It ran eagerly with TP1/DP4/EP4 and five configured DSpark steps. It enabled prefix caching with 56,552 pages per rank and a 140-token rewind. The target budget was 32,768 rows per rank per wave. The probe sent one streaming `/generate` request at a time to rank 0 with temperature zero, a four-token output limit, and EOS ignored.
+
+| Request | Prompt tokens | Cached tokens | Replayed rows | Fresh rows | Output token IDs |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Cold prefix seed | 131,068 | 0 | 0 | 131,068 | `9575, 14, 12240, 38318` |
+| Warm extension | 262,140 | 130,816 | 140 | 131,324 | `4181, 603, 671, 41273` |
+| Cold full context | 1,048,572 | 0 | 0 | 1,048,572 | `80901, 101694, 347, 201` |
+
+The cold full-context request used a separate cache salt. Its first token arrived in 53.109 seconds and the stream completed in 53.165 seconds. Terminal usage reported 1,048,572 prompt tokens and four completion tokens, for 1,048,576 tokens total. It finished at the four-token length limit. The active rank ran 31 prefill waves of 32,768 rows and one of 32,764 rows. Each of the three idle ranks participated in all 35 target waves.
+
+The warm extension reused the seed's cache salt. Its terminal usage confirmed 130,816 cached tokens. Scheduler counters recorded 140 replay rows within that cached prefix and 131,324 fresh rows.
+
+The three requests reported zero DSpark rounds.
+
+The launch candidate SHA-256 is `936d4a8c03b408f4ee166b846ad433fac325194150ed5e848c80b12dc331f271`. Its `combined-11-context/source.json` has SHA-256 `c1031359faf32058236ca1da0a440e0ee1db42c03ed1000d791182ba52be70ce`. The native launch receipt and the three request bodies, SSE streams, and counter snapshots are under `artifacts/deepseek-v41-serving/receipt-15-c11/`. The wire audit is `artifacts/deepseek-v41-numerics/c11-context-ladder-audit.json`, SHA-256 `f7c1e383a27be12072743c18363c8807f102299bd8fc32a0e23d29fe70441ce0`.
+
+These single-request observations qualify native context generation and prefix reuse. Native C64 throughput and interactivity require the formal AgentX replay in this runbook.
+
 ## Measured vLLM reference baseline
 
 The 2026-12-01 formal replay used the pinned vLLM engine and router on B200s `1,4,5,7` in that rank order. It ran TP1/DP4/EP4 with 64 lanes, 3,600 seconds of dispatch, and a 30-second drain. The client exited successfully. The strict scorer accepted all 11,120 profiling requests with zero errors, cancellations, context-overflow skips, or excluded rows. The scoring span was 3,625.836 seconds.

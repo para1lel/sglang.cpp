@@ -229,14 +229,27 @@ cudaError_t TargetAttentionState::project_mxfp8(const void* input, Matrix weight
     return linear(input, weight, output, count, Scalar::bf16, Scalar::bf16, stream);
 }
 
+void TargetAttentionState::project_prefill(Matrix ordinary, const WideProjectionBatch& batch,
+                                           Matrix packed) const {
+    if (wide_projection.enabled(plan.rows()) && batch.rows >= wide_projection_min_rows) {
+        wide_projection.project(packed, batch);
+    } else {
+        check_cuda(project_mxfp8(batch.input, ordinary, batch.output, batch.rows, batch.stream),
+                   "Project target prefill activation");
+    }
+}
+
 void TargetAttentionState::attend(const AttentionLayer& attention, const AttentionTile& batch,
                                   cudaStream_t stream) {
     const auto& weights = layers[attention.layer];
     const auto count = batch.count;
     if (attention.top_k != 0 && indexes_at(attention.layer))
         select(attention, batch, stream);
-    check_cuda(project_mxfp8(batch.query_rank, weights.query_b, work.query_b.data(), count, stream),
-               "Project target queries");
+    if (batch.projected_query == nullptr) {
+        check_cuda(
+            project_mxfp8(batch.query_rank, weights.query_b, work.query_b.data(), count, stream),
+            "Project target queries");
+    }
     project_output(attention, batch, stream);
 }
 
@@ -304,7 +317,9 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
     const auto& weights = layers[layer];
     const auto count = batch.count;
     const auto* rotary = static_cast<const float*>(work.rotary_rows[owner_id >= 0 ? 1 : 0].data());
-    const auto* query = static_cast<const uint8_t*>(work.query_b.data());
+    const auto* query = batch.projected_query != nullptr
+                            ? batch.projected_query
+                            : static_cast<const uint8_t*>(work.query_b.data());
     auto* attended = static_cast<uint8_t*>(work.attended.data());
     auto* scales = static_cast<uint8_t*>(work.attended_scales.data());
     auto* projected = static_cast<uint8_t*>(work.output_a.data());
@@ -353,6 +368,11 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         return;
     auto* output = static_cast<uint8_t*>(batch.output) -
                    (static_cast<size_t>(first) * hidden_width * bf16_bytes);
+    if (wide_projection.enabled(wave.rows()) && output_rows >= wide_projection_min_rows) {
+        wide_projection.project_output(wide_weights[layer], scales,
+                                       {attended, output, output_rows, stream});
+        return;
+    }
     check_cuda(grouped_linear_mxfp8(attended, scales, weights.output_a, projected, projected_scales,
                                     output_rows, output_groups, stream),
                "Project grouped packed target attention output");
@@ -408,6 +428,8 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
     const auto projection_tile =
         compact ? attention_tile_rows : attention_projection_tile_rows(rows);
     const auto& weights = layers[layer];
+    const auto& packed_weights = wide_weights[layer];
+    auto* query = static_cast<uint8_t*>(work.query_b.data());
     auto* normalized = static_cast<uint8_t*>(work.query_a.data());
     const auto* source = static_cast<const uint8_t*>(input);
     auto* destination = static_cast<uint8_t*>(output);
@@ -434,12 +456,17 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
             projected_rows -= tail;
         }
         const auto offset = static_cast<size_t>(first) * hidden_width * bf16_bytes;
-        check_cuda(
-            project_mxfp8(source + offset, weights.query_a, normalized, projected_rows, stream),
-            "Project target query rank");
+        project_prefill(weights.query_a, {source + offset, normalized, projected_rows, stream},
+                        packed_weights.query_a);
         check_cuda(rms_norm(normalized, weights.query_norm, normalized, projected_rows, query_rank,
                             rms_epsilon, stream),
                    "Normalize target query rank");
+        const bool wide_query =
+            wide_projection.enabled(rows) && projected_rows >= wide_projection_min_rows;
+        if (wide_query) {
+            wide_projection.project(packed_weights.query_b,
+                                    {normalized, query, projected_rows, stream});
+        }
         for (int32_t at = 0; at < projected_rows; at += attention_tile_rows) {
             const auto row_offset = static_cast<size_t>(at) * bf16_bytes;
             const auto count = std::min(attention_tile_rows, projected_rows - at);
@@ -449,6 +476,7 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
                 first + at,
                 count,
                 normalized + (row_offset * query_rank),
+                wide_query ? query + (row_offset * query_heads * head_width) : nullptr,
             };
             attend({layer, owner, top_k}, tile, stream);
         }

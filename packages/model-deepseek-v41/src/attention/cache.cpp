@@ -28,9 +28,13 @@ void TargetAttentionState::build_window(int32_t layer, const AttentionPlan& batc
         const auto rows =
             remaining <= tile ? remaining : std::min(tile, remaining - minimum_tail_rows);
         const auto offset = static_cast<size_t>(row) * bf16_bytes;
-        check_cuda(project_mxfp8(source + (offset * hidden_width), weights.window_kv,
-                                 kv + (offset * head_width), rows, stream),
-                   "Project target sliding-window KV");
+        const WideProjectionBatch projection{
+            source + (offset * hidden_width),
+            kv + (offset * head_width),
+            rows,
+            stream,
+        };
+        project_prefill(weights.window_kv, projection, wide_weights[layer].window_kv);
         row += rows;
     }
     check_cuda(rms_norm(kv, weights.window_norm, kv, count, head_width, rms_epsilon, stream),

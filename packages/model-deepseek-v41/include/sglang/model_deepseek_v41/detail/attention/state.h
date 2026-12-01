@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/model_deepseek_v41/attention/target_attention.h"
+#include "sglang/model_deepseek_v41/detail/attention/wide_projection.h"
 #include "sglang/model_deepseek_v41/device.h"
 
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
@@ -208,6 +209,7 @@ struct AttentionTile {
     int32_t row;
     int32_t count;
     const void* query_rank{};
+    const uint8_t* projected_query{};
 };
 
 struct TargetAttentionState {
@@ -234,6 +236,7 @@ struct TargetAttentionState {
                     int32_t count, cudaStream_t stream);
     cudaError_t project_mxfp8(const void* input, Matrix weight, void* output, int32_t count,
                               cudaStream_t stream) const;
+    void project_prefill(Matrix ordinary, const WideProjectionBatch& batch, Matrix packed) const;
     void select(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);
     void attend(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);
     AttentionRecords records(const AttentionLayer& attention, int32_t row) const noexcept;
@@ -261,6 +264,8 @@ struct TargetAttentionState {
     cublasContext* projection_handle;
     std::vector<AttentionCursor> cursors;
     std::array<AttentionWeights, target_layers> layers{};
+    std::array<WideAttentionWeights, target_layers> wide_weights{};
+    WideAttentionProjection wide_projection;
     std::array<AttentionOwner, kv_owner_layers.size()> owners;
     DeviceBuffer rope_frequencies;
     AttentionPlan plan;

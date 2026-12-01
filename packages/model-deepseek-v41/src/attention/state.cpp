@@ -88,13 +88,18 @@ int32_t attention_projection_tile_rows(int32_t rows) noexcept {
 TargetAttentionState::TargetAttentionState(const RankWeights& weights, int32_t active_slots,
                                            int32_t tokens, int32_t capacity, cublasContext* handle)
     : device(weights.device()), page_tokens(tokens), page_capacity(capacity),
-      projection_handle(handle) {
+      projection_handle(handle), wide_projection(device) {
     if (active_slots <= 0 || tokens <= 0 || tokens % 2 != 0 || capacity <= 0)
         throw std::invalid_argument("Invalid target attention cache geometry");
     const DeviceGuard guard(device);
     cursors.resize(active_slots);
-    for (int32_t layer = 0; layer < target_layers; ++layer)
-        layers[layer] = load_attention(weights, layer);
+    for (int32_t layer = 0; layer < target_layers; ++layer) {
+        auto& loaded = layers[layer];
+        loaded = load_attention(weights, layer);
+        wide_weights[layer] = {
+            loaded.query_a, loaded.query_b, loaded.window_kv, loaded.output_a, loaded.output_b,
+        };
+    }
     for (int32_t owner = 0; owner < static_cast<int32_t>(owners.size()); ++owner) {
         auto& cache = owners[owner];
         cache.page_rows = page_tokens / cache_ratio(owner);
@@ -128,7 +133,8 @@ void TargetAttentionState::reserve() {
     work.staged_window.reserve(device,
                                plan.window_sources.host.size() * target_layers * swa_row_bytes);
     work.query_a.reserve(device, projection_tile * query_rank * bf16_bytes);
-    work.query_b.reserve(device, tile * query_heads * head_width * bf16_bytes);
+    const auto query_tile = wide_projection.enabled(plan.rows()) ? projection_tile : tile;
+    work.query_b.reserve(device, query_tile * query_heads * head_width * bf16_bytes);
     work.projection_packed.reserve(device, projection_tile * hidden_width);
     work.projection_scales.reserve(device, projection_tile * (hidden_width / 32));
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
@@ -251,7 +257,7 @@ AttentionMemory TargetAttentionState::memory() const noexcept {
 
 size_t TargetAttentionState::device_bytes() const noexcept {
     auto bytes = rope_frequencies.size() + work.device_bytes() + plan.device_bytes() +
-                 upper.device_bytes() + cut_spans.device.size();
+                 upper.device_bytes() + cut_spans.device.size() + wide_projection.device_bytes();
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     bytes += gather.pages.device.size() + gather.page_slots.device.size() +
              gather.ring_rows.device.size();

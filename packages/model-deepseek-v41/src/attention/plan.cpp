@@ -147,6 +147,10 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
 #endif
     upper.append_retained(plan, cut_spans);
     reserve();
+    if (wide_projection.enabled(plan.rows())) {
+        wide_projection.reserve();
+        wide_projection.prepare(wide_weights, stream);
+    }
     plan.upload(device, stream);
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     prepare_rotary(plan, stream);

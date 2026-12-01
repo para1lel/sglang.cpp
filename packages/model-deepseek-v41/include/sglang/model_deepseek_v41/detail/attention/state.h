@@ -23,12 +23,15 @@ inline constexpr int32_t output_rank = 1024;
 inline constexpr int32_t index_heads = 32;
 inline constexpr int32_t rotary_width = 64;
 inline constexpr int32_t attention_tile_rows = 256;
+inline constexpr int32_t attention_projection_prefill_rows = 4096;
+inline constexpr int32_t attention_projection_wide_rows = 1024;
 inline constexpr int32_t prefill_projection_min_rows = 17;
 inline constexpr int32_t index_score_elements = 4 * 1024 * 1024;
 inline constexpr size_t bf16_bytes = 2;
 inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
 inline constexpr int32_t candidate_layer = kv_owner_layers.back();
 
+int32_t attention_projection_tile_rows(int32_t rows) noexcept;
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
 int32_t attention_output_tile_rows(size_t rows) noexcept;
 #endif
@@ -198,6 +201,7 @@ struct AttentionTile {
     void* output;
     int32_t row;
     int32_t count;
+    const void* query_rank{};
 };
 
 struct TargetAttentionState {

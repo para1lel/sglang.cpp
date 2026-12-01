@@ -80,6 +80,11 @@ bool indexes_at(int32_t layer) {
            (layer > candidate_layer && layer % 4 == 0);
 }
 
+int32_t attention_projection_tile_rows(int32_t rows) noexcept {
+    return rows >= attention_projection_prefill_rows ? attention_projection_wide_rows
+                                                     : attention_tile_rows;
+}
+
 TargetAttentionState::TargetAttentionState(const RankWeights& weights, int32_t active_slots,
                                            int32_t tokens, int32_t capacity, cublasContext* handle)
     : device(weights.device()), page_tokens(tokens), page_capacity(capacity),
@@ -113,6 +118,8 @@ TargetAttentionState::TargetAttentionState(const RankWeights& weights, int32_t a
 void TargetAttentionState::reserve() {
     const auto rows = static_cast<size_t>(plan.rows());
     const auto tile = std::min(rows, static_cast<size_t>(attention_tile_rows));
+    const auto projection_tile =
+        std::min(rows, static_cast<size_t>(attention_projection_tile_rows(plan.rows())));
     const auto fresh_rows = static_cast<size_t>(plan.fresh_rows);
     const auto pair_rows =
         plan.pairs.host.empty() && plan.tail_sources.host.empty() ? size_t{0} : fresh_rows;
@@ -120,11 +127,11 @@ void TargetAttentionState::reserve() {
     work.window.reserve(device, rows * swa_row_bytes);
     work.staged_window.reserve(device,
                                plan.window_sources.host.size() * target_layers * swa_row_bytes);
-    work.query_a.reserve(device, tile * query_rank * bf16_bytes);
+    work.query_a.reserve(device, projection_tile * query_rank * bf16_bytes);
     work.query_b.reserve(device, tile * query_heads * head_width * bf16_bytes);
     if (tile >= prefill_projection_min_rows) {
-        work.projection_packed.reserve(device, tile * hidden_width);
-        work.projection_scales.reserve(device, tile * (hidden_width / 32));
+        work.projection_packed.reserve(device, projection_tile * hidden_width);
+        work.projection_scales.reserve(device, projection_tile * (hidden_width / 32));
     }
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     reserve_fused(rows, tile);

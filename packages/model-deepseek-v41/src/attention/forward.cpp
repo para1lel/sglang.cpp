@@ -110,8 +110,8 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
     auto* queries = static_cast<uint8_t*>(work.index_queries.data());
     const auto query_status =
         plan.rows() >= 2 * attention_tile_rows
-            ? project_mxfp8(work.query_a.data(), weights.index_query, query, count, stream)
-            : linear(work.query_a.data(), weights.index_query, query, count, Scalar::bf16,
+            ? project_mxfp8(batch.query_rank, weights.index_query, query, count, stream)
+            : linear(batch.query_rank, weights.index_query, query, count, Scalar::bf16,
                      Scalar::bf16, stream);
     check_cuda(query_status, "Project target index queries");
     check_cuda(rope(query, coefficients, positions, count, index_heads, index_width, rotary_width,
@@ -215,6 +215,11 @@ AttentionRecords TargetAttentionState::records(const AttentionLayer& attention,
 
 cudaError_t TargetAttentionState::project_mxfp8(const void* input, Matrix weight, void* output,
                                                 int32_t count, cudaStream_t stream) const {
+    if (count > attention_tile_rows && weight.format == WeightFormat::mxfp8) {
+        return linear_prefill_mxfp8_wide(
+            input, weight, output, count, static_cast<uint8_t*>(work.projection_packed.data()),
+            static_cast<uint8_t*>(work.projection_scales.data()), stream);
+    }
     if (count >= prefill_projection_min_rows && weight.format == WeightFormat::mxfp8) {
         return linear_prefill_mxfp8(input, weight, output, count,
                                     static_cast<uint8_t*>(work.projection_packed.data()),
@@ -227,14 +232,9 @@ void TargetAttentionState::attend(const AttentionLayer& attention, const Attenti
                                   cudaStream_t stream) {
     const auto& weights = layers[attention.layer];
     const auto count = batch.count;
-    void* qr = work.query_a.data();
-    check_cuda(project_mxfp8(batch.input, weights.query_a, qr, count, stream),
-               "Project target query rank");
-    check_cuda(rms_norm(qr, weights.query_norm, qr, count, query_rank, rms_epsilon, stream),
-               "Normalize target query rank");
     if (attention.top_k != 0 && indexes_at(attention.layer))
         select(attention, batch, stream);
-    check_cuda(project_mxfp8(qr, weights.query_b, work.query_b.data(), count, stream),
+    check_cuda(project_mxfp8(batch.query_rank, weights.query_b, work.query_b.data(), count, stream),
                "Project target queries");
     project_output(attention, batch, stream);
 }
@@ -363,32 +363,54 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
             append_cache(owner, input, stream);
     }
     const bool compact = !batch.retained_rows.empty();
+    const auto projection_tile =
+        compact ? attention_tile_rows : attention_projection_tile_rows(rows);
+    const auto& weights = layers[layer];
+    auto* normalized = static_cast<uint8_t*>(work.query_a.data());
+    const auto* source = static_cast<const uint8_t*>(input);
+    auto* destination = static_cast<uint8_t*>(output);
+    const auto tail = plan.rows() % attention_tile_rows;
     int32_t packed_rows = 0;
     if (compact) {
         packed_rows = rows;
-        const auto tail = plan.rows() % attention_tile_rows;
         if (tail > 0 && tail < prefill_projection_min_rows) {
             const auto retained = std::ranges::lower_bound(batch.retained_rows, plan.rows() - tail);
             packed_rows = static_cast<int32_t>(retained - batch.retained_rows.begin());
         }
     }
-    for (int32_t row = 0; row < rows;) {
-        const auto offset = static_cast<size_t>(row) * hidden_width * bf16_bytes;
-        auto count = std::min(attention_tile_rows, rows - row);
-        const auto remaining = packed_rows - row;
-        if (remaining > 0) {
-            count = remaining <= attention_tile_rows
-                        ? remaining
-                        : std::min(attention_tile_rows, remaining - prefill_projection_min_rows);
+    for (int32_t first = 0; first < rows;) {
+        const auto remaining = rows - first;
+        auto projected_rows = std::min(projection_tile, remaining);
+        const auto packed = packed_rows - first;
+        if (packed > 0) {
+            projected_rows =
+                packed <= attention_tile_rows
+                    ? packed
+                    : std::min(attention_tile_rows, packed - prefill_projection_min_rows);
+        } else if (!compact && projected_rows == remaining && remaining > attention_tile_rows &&
+                   tail > 0 && tail < prefill_projection_min_rows) {
+            projected_rows -= tail;
         }
-        const AttentionTile tile{
-            static_cast<const uint8_t*>(input) + offset,
-            static_cast<uint8_t*>(output) + offset,
-            row,
-            count,
-        };
-        attend({layer, owner, top_k}, tile, stream);
-        row += count;
+        const auto offset = static_cast<size_t>(first) * hidden_width * bf16_bytes;
+        check_cuda(
+            project_mxfp8(source + offset, weights.query_a, normalized, projected_rows, stream),
+            "Project target query rank");
+        check_cuda(rms_norm(normalized, weights.query_norm, normalized, projected_rows, query_rank,
+                            rms_epsilon, stream),
+                   "Normalize target query rank");
+        for (int32_t at = 0; at < projected_rows; at += attention_tile_rows) {
+            const auto row_offset = static_cast<size_t>(at) * bf16_bytes;
+            const auto count = std::min(attention_tile_rows, projected_rows - at);
+            const AttentionTile tile{
+                source + offset + (row_offset * hidden_width),
+                destination + offset + (row_offset * hidden_width),
+                first + at,
+                count,
+                normalized + (row_offset * query_rank),
+            };
+            attend({layer, owner, top_k}, tile, stream);
+        }
+        first += projected_rows;
     }
 }
 

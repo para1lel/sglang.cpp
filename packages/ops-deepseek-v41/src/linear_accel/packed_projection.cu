@@ -405,11 +405,13 @@ extern std::optional<cudaError_t> prefill(const void* input, Matrix weight, void
 
 namespace sglang::deepseek_v41 {
 
-cudaError_t linear_prefill_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
-                                 uint8_t* packed, uint8_t* scales, cudaStream_t stream) {
+namespace {
+
+cudaError_t prefill_projection(const void* input, Matrix weight, void* output, int32_t rows,
+                               uint8_t* packed, uint8_t* scales, cudaStream_t stream,
+                               int32_t maximum_rows) {
     constexpr int tile = 128;
     constexpr int minimum_rows = 17;
-    constexpr int maximum_rows = 256;
     if (rows >= minimum_rows && rows <= maximum_rows && weight.rows > 0 && weight.cols >= tile &&
         weight.cols % tile == 0 && weight.format == WeightFormat::mxfp8 && input != nullptr &&
         output != nullptr && packed != nullptr && scales != nullptr && weight.data != nullptr &&
@@ -424,4 +426,17 @@ cudaError_t linear_prefill_mxfp8(const void* input, Matrix weight, void* output,
     return linear(input, weight, output, rows, Scalar::bf16, Scalar::bf16, stream);
 }
 
+}
+
+cudaError_t linear_prefill_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
+                                 uint8_t* packed, uint8_t* scales, cudaStream_t stream) {
+    constexpr int32_t maximum_rows = 256;
+    return prefill_projection(input, weight, output, rows, packed, scales, stream, maximum_rows);
+}
+
+cudaError_t linear_prefill_mxfp8_wide(const void* input, Matrix weight, void* output, int32_t rows,
+                                      uint8_t* packed, uint8_t* scales, cudaStream_t stream) {
+    constexpr int32_t maximum_rows = 1024;
+    return prefill_projection(input, weight, output, rows, packed, scales, stream, maximum_rows);
+}
 }

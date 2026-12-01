@@ -14,6 +14,8 @@ using SglangModelEventKindV1 = int32_t;
 using SglangModelParserEndV1 = int32_t;
 using SglangModelConstraintKindV1 = int32_t;
 using SglangModelMediaKindV1 = int32_t;
+using SglangModelPromptSinkV1 = int (*)(void*, SglangStringV1, const struct SglangModelLiteralV1*,
+                                        size_t);
 #else
 typedef struct SglangModelConstraintV1 SglangModelConstraintV1;
 typedef struct SglangModelParserV1 SglangModelParserV1;
@@ -29,6 +31,8 @@ typedef struct SglangModelRgbV1 SglangModelRgbV1;
 typedef struct SglangModelMediaPartV1 SglangModelMediaPartV1;
 typedef struct SglangModelMediaInfoV1 SglangModelMediaInfoV1;
 typedef struct SglangModelToolParseV1 SglangModelToolParseV1;
+typedef struct SglangModelLiteralV1 SglangModelLiteralV1;
+typedef int (*SglangModelPromptSinkV1)(void*, SglangStringV1, const SglangModelLiteralV1*, size_t);
 typedef struct SglangModelV1 SglangModelV1;
 typedef int32_t SglangModelStatusV1;
 typedef int32_t SglangModelToolChoiceV1;
@@ -220,6 +224,11 @@ struct SglangModelToolParseV1 {
     SglangStringV1 parser;
 };
 
+struct SglangModelLiteralV1 {
+    size_t begin;
+    size_t end;
+};
+
 struct SglangModelV1 {
     uint32_t struct_size;
     const SglangModelProfileV1* (*profile)(void*);
@@ -268,6 +277,10 @@ struct SglangModelV1 {
     int32_t (*text_chat_reasoning)(const void*);
     int (*render_chat_with_retention)(void*, SglangStringV1, int32_t, const SglangModelToolsV1*,
                                       SglangModelByteSinkV1, void*, size_t*, SglangErrorV1*);
+    int (*render_chat_with_literals)(void*, SglangStringV1, int32_t, const SglangModelToolsV1*,
+                                     SglangModelPromptSinkV1, void*, size_t*, SglangErrorV1*);
+    int (*encode_excluding)(void*, SglangStringV1, size_t, const SglangModelLiteralV1*, size_t,
+                            SglangModelTokenSinkV1, void*, SglangErrorV1*);
 };
 
 #endif

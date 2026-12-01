@@ -23,7 +23,16 @@ template <typename Token> int collect_tokens(void* context, SglangModelTokensV1 
 template <typename Token>
 void append_encoded_chunks(const Tokenizer& tokenizer, std::vector<Token>& output,
                            std::string_view input, std::size_t limit,
-                           std::span<const std::size_t> boundaries) {
+                           std::span<const std::size_t> boundaries,
+                           std::span<const SglangModelLiteralV1> literals) {
+    if (!literals.empty()) {
+        SglangErrorV1 error{};
+        const int status = tokenizer.api().encode_excluding(
+            tokenizer.context(), bytes(input), limit - output.size(), literals.data(),
+            literals.size(), collect_tokens<Token>, &output, &error);
+        model_status(status, error);
+        return;
+    }
     const auto encode = [&](std::string_view chunk) {
         SglangErrorV1 error{};
         const auto status =
@@ -146,16 +155,18 @@ std::vector<TokenId> Tokenizer::encode(std::string_view input, std::size_t limit
 }
 
 std::vector<TokenId> Tokenizer::encode(std::string_view input,
-                                       std::span<const std::size_t> boundaries) const {
+                                       std::span<const std::size_t> boundaries,
+                                       std::span<const SglangModelLiteralV1> literals) const {
     std::vector<TokenId> result;
-    append_encoded_chunks(*this, result, input, std::numeric_limits<std::size_t>::max(),
-                          boundaries);
+    append_encoded_chunks(*this, result, input, std::numeric_limits<std::size_t>::max(), boundaries,
+                          literals);
     return result;
 }
 
 void Tokenizer::append_encoded(std::vector<int>& output, std::string_view input, std::size_t limit,
-                               std::span<const std::size_t> boundaries) const {
-    append_encoded_chunks(*this, output, input, limit, boundaries);
+                               std::span<const std::size_t> boundaries,
+                               std::span<const SglangModelLiteralV1> literals) const {
+    append_encoded_chunks(*this, output, input, limit, boundaries, literals);
 }
 
 std::string_view Tokenizer::piece(TokenId id, bool skip_special) const {

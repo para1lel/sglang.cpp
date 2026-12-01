@@ -777,7 +777,9 @@ void prepare_choice_prompts(TextCompletionRequest& completion, std::size_t conte
     }
     const auto tokens = request.prompt.size() + request.options.max_new_tokens;
     if (tokens > context_limit / request.choices) {
-        throw HttpError("400 Bad Request", "Choice budgets must total at most 262144 tokens");
+        const auto message =
+            "Choice budgets must total at most " + std::to_string(context_limit) + " tokens";
+        throw HttpError("400 Bad Request", message.c_str());
     }
     completion.batch.reserve(request.choices);
     for (std::size_t index = 0; index < request.choices; ++index) {
@@ -785,6 +787,7 @@ void prepare_choice_prompts(TextCompletionRequest& completion, std::size_t conte
         prompt.prompt = request.prompt;
         prompt.options = request.options;
         prompt.model_constraint = request.model_constraint;
+        prompt.data_parallel_rank = request.data_parallel_rank;
         auto& seed = prompt.options.seed;
         if (prompt.options.samples() && seed && (index != 0U)) {
             constexpr std::uint64_t stride = 0x1d1b54a32d192ed0ULL;
@@ -880,6 +883,9 @@ void complete_text(const Socket& connection, const TextRequest& request,
     if (disconnected(connection)) {
         return;
     }
+    if (request.data_parallel_rank >= service.config().dp_size) {
+        throw HttpError("400 Bad Request", "data_parallel_rank must identify a configured rank");
+    }
     EventStream stream(connection);
     TextResponse response(connection, stream, tokenizer, request, request.prompt);
     const bool background = (request.responses != nullptr) && request.responses->background;
@@ -894,11 +900,12 @@ void complete_text(const Socket& connection, const TextRequest& request,
             options->text_stop = response.text_stop();
         }
         const auto& effective = options ? *options : request.options;
-        const auto result = request.media
-                                ? vision->generate(service, slot, *request.media, effective,
-                                                   callbacks, request.model_constraint)
-                                : service.generate(slot, request.prompt, effective, callbacks, {},
-                                                   0, nullptr, request.model_constraint);
+        const auto result =
+            request.media
+                ? vision->generate(service, slot, *request.media, effective, callbacks,
+                                   request.model_constraint)
+                : service.generate(slot, request.prompt, effective, callbacks, {}, 0, nullptr,
+                                   request.model_constraint, {}, request.data_parallel_rank);
         if (result.finish_reason != DecoderFinishReason::cancelled && !response.cancelled()) {
             response.finish(result, result.output_token_ids.size());
         }
@@ -911,6 +918,9 @@ void complete_openai(const Socket& connection, TextCompletionRequest completion,
                      const CompletionTokenizer& tokenizer, const BatchService& service, int slot,
                      VisionCompletion* vision) {
     const auto& request = completion.request;
+    if (request.data_parallel_rank >= service.config().dp_size) {
+        throw HttpError("400 Bad Request", "data_parallel_rank must identify a configured rank");
+    }
     const bool single = completion.batch.empty() && request.choices == 1;
     if (single && (request.chat || request.options.generated_top_logprobs < 0)) {
         complete_text(connection, request, tokenizer, service, slot, vision);
@@ -922,6 +932,7 @@ void complete_openai(const Socket& connection, TextCompletionRequest completion,
         auto& prompt = completion.batch.emplace_back();
         prompt.prompt = request.prompt;
         prompt.options = request.options;
+        prompt.data_parallel_rank = request.data_parallel_rank;
     } else {
         prepare_choice_prompts(completion, tokenizer.get().context_limit());
     }
@@ -962,20 +973,6 @@ void complete_openai(const Socket& connection, TextCompletionRequest completion,
     } catch (const std::exception& error) {
         completion_failure(stream, error);
     }
-}
-
-TextRequest parse_chat_request(std::string_view body, const CompletionTokenizer& tokenizer,
-                               bool media_enabled) {
-    json::Value parsed;
-    try {
-        parsed = json::parse(body, json::ordered);
-    } catch (const json::ParseError&) {
-        throw HttpError("400 Bad Request", "Invalid JSON request body");
-    }
-    if (parsed.ordered_object() == nullptr) {
-        throw HttpError("400 Bad Request", "Expected a JSON object for a chat request");
-    }
-    return parse_chat_request(*parsed.ordered_object(), tokenizer, media_enabled);
 }
 
 template <class Callbacks>

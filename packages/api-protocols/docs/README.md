@@ -18,7 +18,7 @@ The protocol package converts scheduler events into the response format for each
 
 During startup, the protocol requires both model tables to expose `instance_identity` and return
 the same non-null token. It sends that token with scheduler items so opaque constraints and media
-stay with their issuing model. [Startup validation](../src/protocol.cpp#L345-L360)<!-- prefix: "const void* " --> · [Model instance contract](../../model-qwen/docs/serving.md#model-capability-identity)
+stay with their issuing model. [Startup validation](../src/protocol.cpp#L398-L413)<!-- prefix: "const void* " --> · [Model instance contract](../../model-qwen/docs/serving.md#model-capability-identity)
 The tokenization provider must also report the same model instance. [Tokenization capability](../../api-tokenization/docs/README.md)
 
 Request spans supplied by transport are valid during the HTTP callback. The protocol copies data

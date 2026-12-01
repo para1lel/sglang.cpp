@@ -1,6 +1,7 @@
 #include "sglang/generation_scheduler/detail/model_executor.h"
 
 #include "sglang/generation_scheduler/detail/batch_abi.h"
+#include "sglang/generation_scheduler/detail/dep_model.h"
 #include "sglang/runtime/cache/prefix_payload.h"
 #include "sglang/sequence_cache_api.h"
 
@@ -88,29 +89,32 @@ void read_step_scores(const SglangModelStepV1& input, DecoderBatchStep& output) 
     }
 }
 
+void read_model_step(const SglangModelStepV1& input, DecoderBatchStep& output) {
+    if (input.extra_tokens.size > decoder_batch_max_mtp_steps)
+        throw std::runtime_error("Model returned too many output tokens");
+    if (input.token >= 0)
+        output.token = input.token;
+    output.finish_reason = read_model_finish(input.finish_reason);
+    output.decode = input.decode != 0;
+    output.mtp_drafted_tokens = input.mtp_drafted_tokens;
+    output.mtp_accepted_tokens = input.mtp_accepted_tokens;
+    output.mtp_replayed_rows = input.mtp_replayed_rows;
+    output.mtp_boundary = input.mtp_boundary != 0;
+    output.extra_token_count = static_cast<int>(input.extra_tokens.size);
+    if (input.extra_tokens.size != 0) {
+        std::ranges::copy(std::span(input.extra_tokens.data, input.extra_tokens.size),
+                          output.extra_tokens.begin());
+        output.extra_token = output.extra_tokens.front();
+    }
+    output.sampling_failed = input.sampling_failed != 0;
+    output.constraint_failed = input.constraint_failed != 0;
+    output.mtp_verified_rows = input.mtp_verified_rows;
+    read_step_scores(input, output);
+}
+
 int read_step(void* context, int32_t slot, const SglangModelStepV1* input) noexcept {
     try {
-        if (input->extra_tokens.size > decoder_batch_max_mtp_steps)
-            return SGLANG_MODEL_ERROR;
-        auto& output = static_cast<BatchSession::Steps*>(context)->at(slot);
-        if (input->token >= 0)
-            output.token = input->token;
-        output.finish_reason = read_model_finish(input->finish_reason);
-        output.decode = input->decode != 0;
-        output.mtp_drafted_tokens = input->mtp_drafted_tokens;
-        output.mtp_accepted_tokens = input->mtp_accepted_tokens;
-        output.mtp_replayed_rows = input->mtp_replayed_rows;
-        output.mtp_boundary = input->mtp_boundary != 0;
-        output.extra_token_count = static_cast<int>(input->extra_tokens.size);
-        if (input->extra_tokens.size != 0) {
-            std::ranges::copy(std::span(input->extra_tokens.data, input->extra_tokens.size),
-                              output.extra_tokens.begin());
-            output.extra_token = output.extra_tokens.front();
-        }
-        output.sampling_failed = input->sampling_failed != 0;
-        output.constraint_failed = input->constraint_failed != 0;
-        output.mtp_verified_rows = input->mtp_verified_rows;
-        read_step_scores(*input, output);
+        read_model_step(*input, static_cast<BatchSession::Steps*>(context)->at(slot));
         return SGLANG_MODEL_OK;
     } catch (...) {
         return SGLANG_MODEL_ERROR;
@@ -344,6 +348,100 @@ int read_identity(void* context, SglangStringV1 identity) noexcept {
     }
 }
 
+}
+
+struct DepModel::State {
+    State(SchedulerProviders providers, const SglangModelDepOptionsV1& options);
+
+    const SglangModelDepBatchV1* api;
+    const void* model_instance;
+    std::array<std::array<ModelRequestCallbacks, decoder_batch_max_lanes>, SGLANG_MODEL_DEP_RANKS>
+        callbacks{};
+    std::unique_ptr<SglangModelBatchSessionV1, void (*)(SglangModelBatchSessionV1*)> session;
+};
+
+DepModel::State::State(SchedulerProviders providers, const SglangModelDepOptionsV1& options)
+    : api(static_cast<const SglangModelDepBatchV1*>(providers.model.api)),
+      model_instance(providers.model_instance), session(nullptr, api->base.session_release) {
+    SglangModelBatchSessionV1* handle = nullptr;
+    SglangErrorV1 error{};
+    check_model_status(api->session_create_dep(providers.model.context, &options, &handle, &error),
+                       error);
+    if (handle == nullptr)
+        throw std::runtime_error("Model DEP batch provider returned no session");
+    session.reset(handle);
+}
+
+DepModel::DepModel(SchedulerProviders providers, const SglangModelDepOptionsV1& options)
+    : state_(std::make_unique<State>(providers, options)) {
+}
+
+DepModel::~DepModel() = default;
+
+void DepModel::admit(int rank, int lane, const BatchPrompt& prompt, int hit, int replay_begin) {
+    auto& callbacks = state_->callbacks[rank][lane];
+    callbacks = {&prompt.options, state_->model_instance};
+    const ModelRequestView input(prompt.prompt, prompt.model_constraint.get(),
+                                 prompt.model_media.get(), callbacks);
+    SglangErrorV1 error{};
+    check_model_status(state_->api->admit_rank(state_->session.get(), rank, lane, &input.value, hit,
+                                               replay_begin, &error),
+                       error);
+}
+
+void DepModel::retire(int rank, int lane) {
+    SglangErrorV1 error{};
+    check_model_status(state_->api->cancel_rank(state_->session.get(), rank, lane, &error), error);
+    state_->callbacks[rank][lane] = {};
+}
+
+namespace {
+
+void read_dep_output(const SglangModelStepV1& input, DepStep& result) {
+    if (input.extra_tokens.size <= decoder_batch_max_mtp_steps) {
+        read_model_step(input, result.output);
+        return;
+    }
+    if (input.extra_tokens.size != decoder_batch_max_mtp_steps + 1 || input.token < 0)
+        throw std::runtime_error("Model DEP provider returned too many output tokens");
+    auto first = input;
+    first.extra_tokens.size = decoder_batch_max_mtp_steps;
+    first.finish_reason = SGLANG_MODEL_FINISH_NONE;
+    first.mtp_accepted_tokens =
+        std::min(input.mtp_accepted_tokens, decoder_batch_max_mtp_steps + 1);
+    read_model_step(first, result.output);
+    auto& tail = result.overflow;
+    tail.token = input.extra_tokens.data[decoder_batch_max_mtp_steps];
+    tail.finish_reason = read_model_finish(input.finish_reason);
+    tail.mtp_accepted_tokens = input.mtp_accepted_tokens - first.mtp_accepted_tokens;
+    if (input.extra_generated_logprobs != nullptr)
+        tail.generated_logprobs =
+            read_model_logprobs(input.extra_generated_logprobs[decoder_batch_max_mtp_steps]);
+}
+
+int receive_dep_step(void* context, int32_t rank, int32_t lane,
+                     const SglangModelDepStepV1* input) noexcept {
+    try {
+        auto& result = static_cast<DepSteps*>(context)->at(rank).at(lane);
+        if (input == nullptr || result.committed_end != -1 || input->committed_end < 0)
+            return SGLANG_MODEL_ERROR;
+        result.committed_end = input->committed_end;
+        result.draft_rows = input->draft_rows;
+        if (input->output != nullptr)
+            read_dep_output(*input->output, result);
+        return SGLANG_MODEL_OK;
+    } catch (...) {
+        return SGLANG_MODEL_ERROR;
+    }
+}
+
+}
+
+void DepModel::advance(std::uint64_t sequence, const DepPlans& plans, DepSteps& steps) {
+    SglangErrorV1 error{};
+    check_model_status(state_->api->advance_wave(state_->session.get(), sequence, plans.data(),
+                                                 plans.size(), receive_dep_step, &steps, &error),
+                       error);
 }
 
 std::unique_ptr<BatchService> make_model_batch_service(SchedulerProviders providers,

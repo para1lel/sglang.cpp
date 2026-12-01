@@ -28,7 +28,7 @@ if has_config("chat-cpu-clock") then
         set_values("sglang.plugin.name", "chat-model-fixture")
         set_targetdir("$(builddir)/packages/api-protocols")
         add_rules("sglang.plugin")
-        add_deps("sglang_model_qwen_text", "sglang-chat-clock")
+        add_deps("sglang_model_qwen_text", "sglang-chat-clock", "sglang_deepseek_v41_protocol")
         add_includedirs("include", "../model-qwen/include",
                         "../model-qwen-decoder/include", "../parallel-runtime/include",
                         "../sequence-cache/include")
@@ -37,6 +37,23 @@ if has_config("chat-cpu-clock") then
         end
         add_rpathdirs("$ORIGIN")
         add_files("tests/chat/plugin.cpp", "tests/chat/batch.cpp", "tests/chat/decoder.cpp")
+    target_end()
+
+    target("deepseek-v41-api-check")
+        set_kind("phony")
+        set_default(false)
+        add_deps("sglang-server")
+        on_run(function (target)
+            local root = os.projectdir()
+            local server = target:dep("sglang-server")
+            local host = os.getenv("SGLANG_HOST_ROOT") or "/data1/shared/dongwu.chen"
+            local checkpoint = os.getenv("SGLANG_DEEPSEEK_V41_CHECKPOINT") or
+                               path.join(host, "DeepSeek-V4.1-Flash")
+            local script = path.join(root, "packages/api-tokenization/tests",
+                                     "test_deepseek_v41_api.py")
+            local binary = path.absolute(server:targetfile(), root)
+            os.vrunv("python3", {"-B", script, "--binary", binary, "--checkpoint", checkpoint})
+        end)
     target_end()
 
     target("score-check")

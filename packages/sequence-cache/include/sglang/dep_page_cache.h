@@ -1,0 +1,94 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace sglang::cache {
+
+inline constexpr int dep_page_tokens = 256;
+inline constexpr int dep_kv_row_bytes = 288;
+inline constexpr int dep_index_row_bytes = 68;
+inline constexpr int dep_page_bytes =
+    ((3 * (dep_page_tokens / 2)) + dep_page_tokens) * (dep_kv_row_bytes + dep_index_row_bytes);
+
+struct DepPrefix {
+    int tail = -1;
+    int pages = 0;
+    int unpinned = 0;
+};
+
+struct DepPageRequest {
+    int hit_limit;
+    int page_count;
+};
+
+struct DepPageLease {
+    std::vector<int32_t> pages;
+    std::vector<int32_t> canonical_pages;
+    int published = 0;
+};
+
+struct DepCacheStats {
+    int capacity = 0;
+    int resident_pages = 0;
+    int pinned_pages = 0;
+    uint64_t stores = 0;
+    uint64_t evictions = 0;
+    uint64_t epoch = 0;
+};
+
+class DepPageCache {
+  public:
+    explicit DepPageCache(int capacity);
+    DepPrefix probe(std::span<const int> tokens, std::string_view salt, int limit) const;
+    bool acquire(std::span<const int> tokens, std::string_view salt, DepPageRequest request,
+                 DepPageLease& lease, int& hit);
+    bool reserve(DepPageLease& lease, int page_count);
+    void trim(DepPageLease& lease, int page_count);
+    void publish(DepPageLease& lease, std::span<const int> prompt, std::span<const int> output,
+                 std::string_view salt, int end);
+    void release(DepPageLease& lease);
+    void reset();
+    DepCacheStats stats() const noexcept;
+
+  private:
+    struct Record {
+        uint64_t key = 0;
+        int parent = -1;
+        std::string salt;
+        std::array<int, dep_page_tokens> tokens{};
+    };
+
+    struct Page {
+        std::unique_ptr<Record> record;
+        uint64_t used = 0;
+        int pins = 0;
+        int children = 0;
+    };
+
+    uint64_t key(int parent, std::span<const int> block, std::string_view salt) const;
+    int lookup(int parent, std::span<const int> block, std::string_view salt, uint64_t hash) const;
+    void pin(int id);
+    void unpin(int id);
+    void remove_leaf(int id);
+    void insert_leaf(int id);
+    void evict();
+    int insert(int id, int parent, std::span<const int> block, std::string_view salt,
+               uint64_t hash);
+
+    std::vector<Page> pages_;
+    std::vector<int> free_;
+    std::unordered_multimap<uint64_t, int> index_;
+    std::set<std::pair<uint64_t, int>> lru_;
+    DepCacheStats stats_;
+    uint64_t clock_ = 0;
+};
+
+}

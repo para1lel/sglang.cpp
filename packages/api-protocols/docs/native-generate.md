@@ -2,7 +2,7 @@
 
 ## Responsibilities and sources of truth
 
-See [HTTP queue admission](http-server.md#http-admission-and-shutdown), [request preparation](../src/text_request.cpp#L881)<!-- prefix: "std::vector\u003c" --> and the [native completion worker](../src/native_generate.cpp#L336)<!-- prefix: "void complet" -->. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-generate.md#responsibilities-and-sources-of-truth)
+See [HTTP queue admission](http-server.md#http-admission-and-shutdown), [request preparation](../src/text_request.cpp#L845)<!-- prefix: "std::vector\u003c" --> and the [native completion worker](../src/native_generate.cpp#L360)<!-- prefix: "void complet" -->. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-generate.md#responsibilities-and-sources-of-truth)
 
 ## Runtime path
 
@@ -28,7 +28,7 @@ The worker validates and encodes every item before decoder admission. Multi-item
 
 ### JSON and SSE
 
-JSON 200 returns an object for scalar `n: 1` and an ordered array for every indexed request. [SSE admission](http-server.md#completion-streams) opens a chunked HTTP 200. Indexed events can interleave and carry zero-based result positions; scalar `n: 1` omits `index`. [Indexed result](../src/native_generate.cpp#L213)<!-- prefix: "std::string " --> · [Batch admission and polling](../../generation-scheduler/src/batch_service.cpp#L579)<!-- prefix: "bool BatchSe" -->
+JSON 200 returns an object for scalar `n: 1` and an ordered array for every indexed request. [SSE admission](http-server.md#completion-streams) opens a chunked HTTP 200. Indexed events can interleave and carry zero-based result positions; scalar `n: 1` omits `index`. [Indexed result](../src/native_generate.cpp#L236)<!-- prefix: "std::string " --> · [Batch admission and polling](../../generation-scheduler/src/batch_service.cpp#L579)<!-- prefix: "bool BatchSe" -->
 
 | Field | Meaning |
 | --- | --- |
@@ -49,12 +49,12 @@ Text stops inspect generated pieces including specials, regardless of `skip_spec
 
 The final finish is `{"type":"stop","matched":"…"}`. Rendered text trims at its first occurrence by default, or through it with `no_stop_trim: true`. If hiding specials removed the match, keep rendered text through the matching token. `skip_special_tokens: false` exposes those pieces. `no_stop_trim: true` also retains a matched ID’s text if its piece is visible. Prompt IDs never enter matching. Token logprob text decodes independently. Partial UTF-8 waits for its last byte, and invalid or flushed incomplete pieces become U+FFFD. Hold partial stop prefixes until safe so cumulative text never retracts, then release them at an unmatched finish. [UTF-8 assembly](../../../core/src/utf8.cpp#L91)<!-- prefix: "std::string " --> · [UTF-8 flush](../../../core/src/utf8.cpp#L124)<!-- prefix: "std::string " --> · [Text release](../src/detail/text_stop.cpp#L112)<!-- prefix: "std::string " -->
 
-Unscored, unconstrained scalar `n: 1` without text stops uses per-token callbacks. Indexed requests or scalar text stops, scores, and constraints use steps, which can emit multiple MTP IDs. See [output buffering and K0 exceptions](http-server.md#bounded-decode-output). [Dispatch](../src/native_generate.cpp#L353)<!-- prefix: "if (!input.i" -->
+Unscored, unconstrained scalar `n: 1` without text stops uses per-token callbacks. Indexed requests or scalar text stops, scores, and constraints use steps, which can emit multiple MTP IDs. See [output buffering and K0 exceptions](http-server.md#bounded-decode-output). [Dispatch](../src/native_generate.cpp#L377)<!-- prefix: "if (!input.i" -->
 
 ### Token logprobs
 
 Set top-level `return_logprob: true` and `sampling_params.temperature: 0`. Scoring uses unconstrained greedy decoding. Batches can mix scored and unscored items. See the [server MTP policy](../../model-qwen/docs/mtp.md#runtime-path) for scored items.
-[Validation](../src/text_request.cpp#L801)<!-- prefix: "void generat" -->
+[Validation](../src/text_request.cpp#L809)<!-- prefix: "void generat" -->
 
 | Top-level field | Accepted values |
 | --- | --- |
@@ -66,7 +66,7 @@ Set top-level `return_logprob: true` and `sampling_params.temperature: 0`. Scori
 
 The first three fields accept a broadcast scalar or, for prompt arrays at `n: 1`, one value per prompt. With `n > 1`, these fields accept only scalars. Output scores are `meta_info.output_token_logprobs` triples `[logprob, token_id, text]` with `output_token_logprobs_length`. Text is null unless requested, then decodes pieces independently with specials and UTF-8 replacement. `meta_info.input_token_logprobs` triples begin at the offset with a null score (empty at prompt length). Positive top counts add `input_top_logprobs` and `output_top_logprobs`, with null for the first input entry and ascending IDs on ties. SSE repeats input and accumulates output scores. At `max_new_tokens: 0`, output score arrays are empty. With `return_logprob: true` and `logprob_start_len: 0`, the response still includes prompt scores. An abort before scoring leaves the score arrays empty. Unscored items omit score fields.
 
-Input scores use raw target distributions and can restore a [matching checkpoint](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume) through the score offset. Output scoring runs FP32 log-softmax outside replay over BF16 row logits or FP32 scores adjusted by penalties or logit bias. Selected records and alternatives use pinned readback allocated at first scored admission. [Serialization](../src/native_generate.cpp#L71)<!-- prefix: "void append_" --> · [Frame](../src/native_generate.cpp#L163)<!-- prefix: "if ((result " --> · [Readback](../../model-qwen-sampling/src/decoder_logprobs.cu#L212)<!-- prefix: "cudaError_t " -->
+Input scores use raw target distributions and can restore a [matching checkpoint](../../sequence-cache/docs/prefix-cache.md#checkpoint-compatibility-and-resume) through the score offset. Output scoring runs FP32 log-softmax outside replay over BF16 row logits or FP32 scores adjusted by penalties or logit bias. Selected records and alternatives use pinned readback allocated at first scored admission. [Serialization](../src/native_generate.cpp#L89)<!-- prefix: "void append_" --> · [Frame](../src/native_generate.cpp#L186)<!-- prefix: "if ((result " --> · [Readback](../../model-qwen-sampling/src/decoder_logprobs.cu#L212)<!-- prefix: "cudaError_t " -->
 
 ## Constraints and failure behavior
 
@@ -81,7 +81,7 @@ Send one object under [shared JSON validation](text-serving.md#send-a-request). 
 | `sampling_params` | One object or one object per prompt for indexed requests. Omission or top-level null uses the defaults below. |
 | `cache_salt` | One string or one string per prompt for indexed requests. Each is at most 256 UTF-8 bytes. Omission or null uses the empty salt. See [prefix reuse](../../sequence-cache/docs/prefix-cache.md#runtime-path). |
 
-Supply one non-null prompt field. Each array uses one prompt form. Parameter arrays have one entry per original prompt. A prompt array or `n > 1` makes a request indexed. Before admission, the server requires at most 32 expanded items and at most 262,144 total output tokens after multiplication by `n`. [Batch form](../src/text_request.cpp#L864)<!-- prefix: "(list != nul" --> · [Parameter arrays](../src/native_generate.cpp#L760)<!-- prefix: "const json::" --> · [Batch budget](../src/text_request.cpp#L898)<!-- prefix: "int remainin" -->
+Supply one non-null prompt field. Each array uses one prompt form. Parameter arrays have one entry per original prompt. A prompt array or `n > 1` makes a request indexed. Before admission, the server requires at most 32 expanded items and at most 262,144 total output tokens after multiplication by `n`. [Batch form](../src/native_generate.cpp#L831)<!-- prefix: "(list != nul" --> · [Parameter arrays](../src/native_generate.cpp#L860)<!-- prefix: "const json::" --> · [Batch budget](../src/text_request.cpp#L866)<!-- prefix: "int remainin" -->
 
 | Sampling field | Accepted values and default |
 | --- | --- |
@@ -102,11 +102,11 @@ Supply one non-null prompt field. Each array uses one prompt form. Parameter arr
 | `json_schema` | Optional [JSON-encoded schema string](../../model-qwen/docs/output-constraints.md#native-json-schema). |
 | `ebnf` | Optional [finite-choice grammar string](../../model-qwen/docs/output-constraints.md#native-ebnf). |
 
-Null selects sampling defaults except for `max_new_tokens`. Explicit stop IDs are always validated. Put `stop` inside `sampling_params`; nested lists and non-string elements return HTTP 400. An empty stop selected by configured order retains the first generated ID and yields empty text. Zero budget still reports `length`. [Stop parser](../src/text_request.cpp#L88)<!-- prefix: "std::vector<" --> · [Batch options](../src/text_request.cpp#L881)<!-- prefix: "std::vector\u003c" -->
+Null selects sampling defaults except for `max_new_tokens`. Explicit stop IDs are always validated. Put `stop` inside `sampling_params`; nested lists and non-string elements return HTTP 400. An empty stop selected by configured order retains the first generated ID and yields empty text. Zero budget still reports `length`. [Stop parser](../src/text_request.cpp#L103)<!-- prefix: "std::vector<" --> · [Batch options](../src/text_request.cpp#L845)<!-- prefix: "std::vector\u003c" -->
 
 Compatibility fields accept `return_routed_experts: false` or null and `lora_path: null`. Unknown fields, including `model`, `messages` and top-level sampling fields, return HTTP 400.
 
-Use the [shared status and SSE rules](http-server.md#completion-streams). A pre-header failure substitutes JSON with `error.message` for the entire result. A tokenizer load failure returns 500. A post-header failure attempts one stream-wide error with no index, `error.message: "Native decoder failed"`, `error.type: "server_error"`, `error.code: 500`, and `error.retryable: false`. Already sent events remain visible. Generation failure, disconnect, or write failure drops unsubmitted items and cancels owned jobs through retirement. Acknowledged cache checkpoints can survive. The [reset exclusion](../../sequence-cache/docs/prefix-cache.md#native-http-controls) covers the complete HTTP claim. [Batch cancellation](../../generation-scheduler/src/batch_service.cpp#L438)<!-- prefix: "void BatchSe" --> · [HTTP error mapping](../src/prefix_controls.cpp#L64)<!-- prefix: "template <ty" --> · [SSE error writer](../src/native_generate.cpp#L362)<!-- prefix: "completion_f" -->
+Use the [shared status and SSE rules](http-server.md#completion-streams). A pre-header failure substitutes JSON with `error.message` for the entire result. A tokenizer load failure returns 500. A post-header failure attempts one stream-wide error with no index, `error.message: "Native decoder failed"`, `error.type: "server_error"`, `error.code: 500`, and `error.retryable: false`. Already sent events remain visible. Generation failure, disconnect, or write failure drops unsubmitted items and cancels owned jobs through retirement. Acknowledged cache checkpoints can survive. The [reset exclusion](../../sequence-cache/docs/prefix-cache.md#native-http-controls) covers the complete HTTP claim. [Batch cancellation](../../generation-scheduler/src/batch_service.cpp#L438)<!-- prefix: "void BatchSe" --> · [HTTP error mapping](../src/prefix_controls.cpp#L64)<!-- prefix: "template <ty" --> · [SSE error writer](../src/native_generate.cpp#L386)<!-- prefix: "completion_f" -->
 
 The route matches the decoded `/generate` path and ignores its query. `/generate/` follows the [shared redirect rules](http-server.md#request-targets-and-redirects). After HTTP parsing, methods other than `POST` and `PUT` return HTTP 405 with `Allow: POST, PUT` and `{"detail":"Method Not Allowed"}`. For `HEAD`, the server sends only the headers. [Native route matcher](../src/http.cpp#L325)<!-- prefix: "GenerateRout" --> · [Method response](../src/http.cpp#L394)<!-- prefix: "void write_m" -->
 

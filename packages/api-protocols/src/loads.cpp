@@ -8,6 +8,8 @@
 #include <array>
 #include <chrono>
 #include <ctime>
+#include <span>
+#include <type_traits>
 
 namespace sglang::server {
 namespace {
@@ -47,21 +49,24 @@ LoadFilters read_filters(std::string_view query) {
     return filters;
 }
 
-std::optional<bool> selects_rank_zero(std::string_view input) {
+std::optional<int> read_rank(std::string_view input, int ranks) {
     input = trim(input);
+    const bool negative = input.starts_with('-');
     if (!input.empty() && (input.front() == '+' || input.front() == '-'))
         input.remove_prefix(1);
     if (input.empty() || input.front() < '0' || input.front() > '9')
         return std::nullopt;
 
-    bool zero = true;
+    int rank = 0;
     bool fractional = false;
     bool needs_digit = false;
     for (const char symbol : input) {
         if (symbol >= '0' && symbol <= '9') {
             if (fractional && symbol != '0')
                 return std::nullopt;
-            zero &= symbol == '0';
+            if (!fractional) {
+                rank = std::min((rank * 10) + (symbol - '0'), ranks);
+            }
             needs_digit = false;
         } else if (symbol == '_' && !needs_digit && !fractional) {
             needs_digit = true;
@@ -72,7 +77,7 @@ std::optional<bool> selects_rank_zero(std::string_view input) {
             return std::nullopt;
         }
     }
-    return needs_digit ? std::nullopt : std::optional<bool>{zero};
+    return needs_digit ? std::nullopt : std::optional<int>{negative ? -rank : rank};
 }
 
 std::optional<bool> includes_queues(std::string_view include) {
@@ -109,40 +114,52 @@ void append_metric(std::string& body, const LoadMetric& metric) {
     body.append(",\"").append(metric.name).append("\":").append(metric.value);
 }
 
-void append_gauge(std::string& body, const LoadMetric& metric,
+void append_gauge(std::string& body, const LoadMetric& metric, std::size_t rank, bool first,
                   std::string_view section = std::string_view{}) {
-    body.append("# TYPE sglang_").append(section).append(metric.name);
-    body.append(" gauge\nsglang_").append(section).append(metric.name);
-    body.append("{dp_rank=\"0\"} ").append(metric.value).push_back('\n');
+    if (first) {
+        body.append("# TYPE sglang_").append(section).append(metric.name).append(" gauge\n");
+    }
+    body.append("sglang_").append(section).append(metric.name).append("{dp_rank=\"");
+    body.append(std::to_string(rank)).append("\"} ").append(metric.value).push_back('\n');
 }
 
-void write_snapshot(const Socket& connection, LoadSnapshot snapshot, bool present, bool queues,
-                    bool prometheus) {
-    const auto now = std::chrono::system_clock::now();
-    const std::chrono::duration<double> epoch = now.time_since_epoch();
-    const std::array<LoadMetric, 4> core{
-        {
-            {"timestamp", std::to_string(epoch.count())},
-            {"num_running_reqs", std::to_string(snapshot.running)},
-            {"num_waiting_reqs", std::to_string(snapshot.waiting)},
-            {"max_running_requests", std::to_string(snapshot.capacity)},
-        },
-    };
-    const LoadMetric waiting{"waiting", std::to_string(snapshot.waiting)};
-    if (prometheus) {
-        std::string body;
-        if (present) {
-            for (const auto& metric : core)
-                append_gauge(body, metric);
-            if (queues)
-                append_gauge(body, waiting, "queues_");
-        } else {
-            body = '\n';
-        }
-        write_raw_response(connection, "200 OK", body, "text/plain; version=0.0.4; charset=utf-8");
-        return;
-    }
+using RankMetrics = std::array<LoadMetric, 4>;
 
+RankMetrics rank_metrics(LoadSnapshot snapshot, const SglangSchedulerDepRankV1* state,
+                         double epoch) {
+    const auto running = state != nullptr ? state->active : snapshot.running;
+    const auto waiting = state != nullptr ? state->waiting : snapshot.waiting;
+    return {
+        LoadMetric{"timestamp", std::to_string(epoch)},
+        LoadMetric{"num_running_reqs", std::to_string(running)},
+        LoadMetric{"num_waiting_reqs", std::to_string(waiting)},
+        LoadMetric{"max_running_requests", std::to_string(snapshot.capacity)},
+    };
+}
+
+void write_load_prometheus(const Socket& connection, std::span<const RankMetrics> ranks,
+                           std::size_t first, bool queues) {
+    std::string body;
+    if (ranks.empty()) {
+        body = '\n';
+    } else {
+        for (std::size_t index = 0; index < ranks.front().size(); ++index) {
+            for (std::size_t i = 0; i < ranks.size(); ++i) {
+                append_gauge(body, ranks[i][index], first + i, i == 0);
+            }
+        }
+        if (queues) {
+            for (std::size_t i = 0; i < ranks.size(); ++i) {
+                append_gauge(body, {"waiting", ranks[i][2].value}, first + i, i == 0, "queues_");
+            }
+        }
+    }
+    write_raw_response(connection, "200 OK", body, "text/plain; version=0.0.4; charset=utf-8");
+}
+
+void write_load_json(const Socket& connection, LoadSnapshot snapshot,
+                     std::span<const RankMetrics> ranks, std::size_t first, bool queues,
+                     int accelerators, std::chrono::system_clock::time_point now) {
     const auto seconds = std::chrono::system_clock::to_time_t(now);
     std::tm utc{};
     std::array<char, 26> timestamp{};
@@ -158,30 +175,61 @@ void write_snapshot(const Socket& connection, LoadSnapshot snapshot, bool presen
     } else {
         json::append_quoted(body, snapshot.accelerator);
     }
-    body += R"(,"num_accelerators":1,"loads":[)";
-    if (present) {
-        body += R"({"dp_rank":0)";
-        for (const auto& metric : core)
+    body += R"(,"num_accelerators":)" + std::to_string(accelerators) + R"(,"loads":[)";
+    for (std::size_t i = 0; i < ranks.size(); ++i) {
+        if (i != 0) {
+            body += ',';
+        }
+        body += R"({"dp_rank":)" + std::to_string(first + i);
+        const auto& core = ranks[i];
+        for (const auto& metric : core) {
             append_metric(body, metric);
-        if (queues)
-            body.append(R"(,"queues":{"waiting":)").append(waiting.value).push_back('}');
+        }
+        if (queues) {
+            body.append(R"(,"queues":{"waiting":)").append(core[2].value).push_back('}');
+        }
         body += '}';
     }
     body += "]}";
     write_json(connection, "200 OK", body);
 }
 
+void write_snapshot(const Socket& connection, LoadSnapshot snapshot, std::size_t first,
+                    std::size_t count, bool queues, bool prometheus,
+                    const SglangSchedulerDepMetricsV1* dep) {
+    const auto now = std::chrono::system_clock::now();
+    const std::chrono::duration<double> epoch = now.time_since_epoch();
+    constexpr auto rank_capacity = std::extent_v<decltype(SglangSchedulerDepMetricsV1::ranks)>;
+    std::array<RankMetrics, rank_capacity> metrics;
+    const auto selected = std::span(metrics).first(count);
+    if (dep != nullptr) {
+        snapshot.capacity = dep->max_active_per_rank;
+        const auto states = std::span(dep->ranks).subspan(first, count);
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            selected[i] = rank_metrics(snapshot, &states[i], epoch.count());
+        }
+    } else if (count != 0) {
+        selected.front() = rank_metrics(snapshot, nullptr, epoch.count());
+    }
+    if (prometheus) {
+        write_load_prometheus(connection, selected, first, queues);
+    } else {
+        write_load_json(connection, snapshot, selected, first, queues,
+                        dep != nullptr ? dep->rank_count : 1, now);
+    }
+}
 }
 
-void write_loads(const Socket& connection, const HttpRequest& request, LoadSnapshot snapshot) {
+void write_loads(const Socket& connection, const HttpRequest& request, LoadSnapshot snapshot,
+                 const SglangSchedulerDepMetricsV1* dep) {
     if (request.method != "GET") {
         write_get_only(connection, request.method == "HEAD");
         return;
     }
     const auto filters = read_filters(request.query);
-    const auto present =
-        filters.rank ? selects_rank_zero(*filters.rank) : std::optional<bool>{true};
-    if (!present) {
+    const int ranks = dep != nullptr ? dep->rank_count : 1;
+    const auto rank = filters.rank ? read_rank(*filters.rank, ranks) : std::optional<int>{0};
+    if (!rank) {
         std::string message =
             "query.dp_rank: Input should be a valid integer, unable to parse string as an integer"
             " (input: ";
@@ -190,13 +238,17 @@ void write_loads(const Socket& connection, const HttpRequest& request, LoadSnaps
         write_tokenization_error(connection, {"400 Bad Request", "Bad Request", message});
         return;
     }
-    const auto queues = *present ? includes_queues(filters.include) : std::optional<bool>{false};
+    const bool present = *rank >= 0 && *rank < ranks;
+    const auto queues = present ? includes_queues(filters.include) : std::optional<bool>{false};
     if (!queues) {
         write_raw_response(connection, "500 Internal Server Error", "Internal Server Error",
                            "text/plain; charset=utf-8");
         return;
     }
-    write_snapshot(connection, snapshot, *present, *queues, filters.prometheus);
+    const auto first = present ? static_cast<std::size_t>(*rank) : 0;
+    const int requested = filters.rank ? 1 : ranks;
+    const auto count = present ? static_cast<std::size_t>(requested) : 0;
+    write_snapshot(connection, snapshot, first, count, *queues, filters.prometheus, dep);
 }
 
 namespace {
@@ -275,6 +327,61 @@ void emit_resident_prefix_metrics(const DecoderPrefixCacheStats& cache, const Em
     emit("sglang_cpp:prefix_gdn_resident_hits_total", cache.gdn_resident_hits);
     emit("sglang_cpp:prefix_gdn_resident_tokens_total", cache.gdn_resident_tokens);
 }
+
+void append_dep_metrics(std::string& text, const SglangSchedulerDepMetricsV1& dep) {
+    const auto emit = [&text](std::string_view name, auto value) {
+        text += "sglang_cpp:dep_";
+        text += name;
+        text += ' ';
+        text += std::to_string(value);
+        text += '\n';
+    };
+    emit("rank_count", dep.rank_count);
+    emit("max_active_per_rank", dep.max_active_per_rank);
+    emit("max_target_rows_per_rank", dep.max_target_rows_per_rank);
+    emit("max_waiting_per_rank", dep.max_waiting_per_rank);
+    emit("prefix_rewind_rows", dep.rewind_rows);
+    emit("page_tokens", dep.page_tokens);
+    emit("page_bytes", dep.page_bytes);
+    emit("page_capacity_per_rank", dep.page_capacity_per_rank);
+    emit("cache_epoch", dep.cache_epoch);
+    emit("waves_total", dep.waves);
+    for (int rank = 0; rank < dep.rank_count; ++rank) {
+        const auto& values = dep.ranks[rank];
+        const auto rank_label = "{dp_rank=\"" + std::to_string(rank) + "\"} ";
+        const auto emit_rank = [&](std::string_view name, auto value) {
+            text += "sglang_cpp:dep_";
+            text += name;
+            text += rank_label;
+            text += std::to_string(value);
+            text += '\n';
+        };
+        emit_rank("routed_total", values.routed);
+        emit_rank("admitted_total", values.admitted);
+        emit_rank("queue_wait_ns_total", values.queue_wait_ns);
+        emit_rank("cache_hits_total", values.cache_hits);
+        emit_rank("cache_misses_total", values.cache_misses);
+        emit_rank("matched_rows_total", values.matched_rows);
+        emit_rank("replay_rows_total", values.replay_rows);
+        emit_rank("fresh_rows_total", values.fresh_rows);
+        emit_rank("verify_rows_total", values.verify_rows);
+        emit_rank("draft_rows_total", values.draft_rows);
+        emit_rank("accepted_draft_rows_total", values.accepted_draft_rows);
+        emit_rank("evictions_total", values.evictions);
+        emit_rank("dummy_waves_total", values.dummy_waves);
+        emit_rank("dummy_wave_ns_total", values.dummy_wave_ns);
+        emit_rank("cancelled_waiters_total", values.cancelled_waiters);
+        emit_rank("cancelled_active_total", values.cancelled_active);
+        emit_rank("queue_rejections_total", values.queue_rejections);
+        emit_rank("capacity_rejections_total", values.capacity_rejections);
+        emit_rank("active", values.active);
+        emit_rank("waiting", values.waiting);
+        emit_rank("resident_pages", values.resident_pages);
+        emit_rank("pinned_pages", values.pinned_pages);
+        emit_rank("max_active_observed", values.max_active_observed);
+        emit_rank("max_target_rows_observed", values.max_target_rows_observed);
+    }
+}
 }
 
 std::string format_metrics(const BatchMetrics& metrics, LoadSnapshot snapshot) {
@@ -314,6 +421,9 @@ std::string format_metrics(const BatchMetrics& metrics, LoadSnapshot snapshot) {
     emit("sglang_cpp:prefix_gqa_computed_tokens_total", metrics.cache.gqa_computed_tokens);
     if (metrics.tp_ar_present) {
         append_tp_ar_metrics(text, metrics.tp_ar);
+    }
+    if (metrics.dep) {
+        append_dep_metrics(text, *metrics.dep);
     }
     return text;
 }

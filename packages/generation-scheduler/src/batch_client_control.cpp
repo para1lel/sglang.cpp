@@ -89,6 +89,12 @@ BatchMetrics BatchService::metrics() const {
     SglangErrorV1 error{};
     check_scheduler_status(api_->metrics(capability_.context, read_metrics, &metrics, &error),
                            error);
+    if (api_->struct_size >= sizeof(*api_) && api_->dep_metrics != nullptr) {
+        SglangSchedulerDepMetricsV1 dep{};
+        check_scheduler_status(api_->dep_metrics(capability_.context, &dep, &error), error);
+        if (dep.rank_count != 0)
+            metrics.dep = dep;
+    }
     return metrics;
 }
 

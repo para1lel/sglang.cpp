@@ -4,7 +4,7 @@
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Server and scheduler | The HTTP application uses the scheduler capability for admission and generation. The scheduler calls the model's batch capability to run decode and prefill steps. | [Application bindings](../../api-protocols/src/protocol.cpp#L365)<!-- prefix: "Server(Argum" --> · [Scheduler ABI](../include/sglang/generation_scheduler_api.h#L6)<!-- prefix: "#define SGLA" --> · [Trace](../src/batch_trace.cpp#L69)<!-- prefix: "void trace_b" --> |
+| Server and scheduler | The HTTP application uses the scheduler capability for admission and generation. The scheduler calls the model's batch capability to run decode and prefill steps. | [Application bindings](../../api-protocols/src/protocol.cpp#L418)<!-- prefix: "Server(Argum" --> · [Scheduler ABI](../include/sglang/generation_scheduler_api.h#L6)<!-- prefix: "#define SGLA" --> · [Trace](../src/batch_trace.cpp#L69)<!-- prefix: "void trace_b" --> |
 | Decoder batch | Select eligible decode steps, bind lane state, and return winners by slot. | [Batch options](../../model-qwen-decoder/include/sglang/decoder_batch.h#L61)<!-- prefix: "struct Decod" --> · [Dispatch](../../model-qwen-decoder/src/decoder_batch_step.cpp#L190)<!-- prefix: "run = run_de" --> · [Readback](../../model-qwen-decoder/src/decoder_batch_step.cpp#L300)<!-- prefix: "void Decoder" --> |
 | CUDA resources | Recover from eligible pre-submission failures and retain resources while completion is uncertain. | [Fallback](../../execution-cuda/src/cuda_resources.cpp#L627)<!-- prefix: "bool Allocat" --> · [Cleanup](../../execution-cuda/src/cuda_resources.cpp#L373)<!-- prefix: "CleanupError" --> |
 

@@ -24,7 +24,6 @@ namespace sglang::http_transport {
 namespace {
 
 constexpr std::size_t max_header_bytes = 8192;
-constexpr std::size_t max_body_bytes = 2 * std::size_t{1024} * 1024;
 constexpr auto io_timeout = std::chrono::seconds(5);
 constexpr auto reader_idle_grace = std::chrono::milliseconds(250);
 constexpr unsigned terminal_events = POLLHUP | POLLERR | POLLNVAL;
@@ -293,9 +292,6 @@ void parse_headers(std::string_view headers, Request& request) {
     if (request.host.empty()) {
         throw FramingError({"400 Bad Request", "Missing Host header"});
     }
-    if (request.content_length.value_or(0) > max_body_bytes) {
-        throw FramingError({"413 Content Too Large", "Request body exceeds 2 MiB"});
-    }
 }
 
 class IncomingRequest {
@@ -404,6 +400,14 @@ bool IncomingRequest::read_headers(Transport& transport) {
     auto& request = *request_;
     parse_headers(fields, request);
     const auto length = request.content_length.value_or(0);
+    if (length > transport.max_body_bytes()) {
+        const auto maximum = transport.max_body_bytes();
+        const auto reason = maximum == 2 * std::size_t{1024} * 1024
+                                ? std::string("Request body exceeds 2 MiB")
+                                : "Request body exceeds " + std::to_string(maximum) + " bytes";
+        framing_error(FramingError({"413 Content Too Large", reason.c_str()}));
+        return false;
+    }
     if (is_probe(request.method, length, route_path(request.path))) {
         admission_.discard();
     } else {

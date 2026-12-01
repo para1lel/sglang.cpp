@@ -1,12 +1,36 @@
 #include "sglang/generation_scheduler/detail/scheduler_service.h"
 
+#include "sglang/generation_scheduler/detail/batch_abi.h"
+
 #include <algorithm>
+#include <stdexcept>
 
 namespace sglang::server {
 
-SchedulerService::SchedulerService(SglangSchedulerConfigV1 config, SchedulerProviders providers)
-    : config_(config), providers_(providers),
-      engine_(make_model_batch_service(providers, config_)) {
+SchedulerService::SchedulerService(const SchedulerOptions& options, SchedulerProviders providers)
+    : config_(options.config), providers_(providers) {
+    const auto model = providers.model;
+    const auto& api = *static_cast<const SglangModelBatchV1*>(model.api);
+    if (api.struct_size < sizeof(SglangModelDepBatchV1)) {
+        if (config_.max_active > decoder_batch_max_lanes ||
+            config_.mtp_steps > decoder_max_mtp_steps)
+            throw std::invalid_argument("Invalid model batch scheduler limits");
+        engine_ = make_model_batch_service(providers, config_);
+        return;
+    }
+    SglangModelBackendV1 backend{};
+    SglangErrorV1 error{};
+    check_model_status(api.backend(model.context, &backend, &error), error);
+    if (backend.dp_size != SGLANG_MODEL_DEP_RANKS || backend.tp_size != 1 || backend.pp_size != 1)
+        throw std::invalid_argument("DEP requires TP1, DP4 and PP1");
+    config_.dp_size = backend.dp_size;
+    config_.tp_size = backend.tp_size;
+    config_.pp_size = backend.pp_size;
+    config_.max_active = options.frontend_explicit ? config_.max_active : 64;
+    config_.max_num_batched_tokens = options.dep.max_target_rows;
+    config_.eager = 1;
+    config_.mtp_steps = options.dep.mtp_steps;
+    dep_ = std::make_unique<DepService>(providers, options);
 }
 
 void SchedulerService::begin(int slot) {
@@ -28,7 +52,10 @@ void SchedulerService::complete(int slot) noexcept {
 
 void SchedulerService::open() {
     const std::scoped_lock lock(mutex_);
-    engine_->rethrow_failure();
+    if (dep_)
+        dep_->rethrow_failure();
+    else
+        engine_->rethrow_failure();
     accepting_ = true;
 }
 
@@ -38,7 +65,10 @@ void SchedulerService::quiesce() {
         accepting_ = false;
         changed_.wait(lock, [this] { return std::ranges::none_of(active_, std::identity{}); });
     }
-    engine_->quiesce();
+    if (dep_)
+        dep_->quiesce();
+    else
+        engine_->quiesce();
 }
 
 const SglangSchedulerConfigV1& SchedulerService::config() const noexcept {
@@ -50,12 +80,15 @@ const void* SchedulerService::model_instance() const noexcept {
 }
 
 ModelCacheKeys SchedulerService::cache_keys(const SglangModelMediaV1* media) const {
-    return config_.prefix_cache_enabled != 0 ? make_model_cache_keys(providers_, media)
-                                             : ModelCacheKeys{};
+    return !dep_ && config_.prefix_cache_enabled != 0 ? make_model_cache_keys(providers_, media)
+                                                      : ModelCacheKeys{};
 }
 
 BatchService& SchedulerService::engine() const noexcept {
     return *engine_;
 }
 
+DepService* SchedulerService::dep() const noexcept {
+    return dep_.get();
+}
 }

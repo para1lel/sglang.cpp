@@ -98,7 +98,7 @@ The response echoes the descriptor in `text.format` and returns the generated JS
 `output_text` string in the assistant message. The schema constrains output from the first
 generated token. Reasoning items, summaries and reasoning SSE events are unavailable with this
 format, including when `reasoning.effort` is omitted or set to `medium`.
-[Reasoning parser setup](../../src/text_request.cpp#L974)<!-- prefix: "auto tool_co" -->
+[Reasoning parser setup](../../src/text_request.cpp#L950)<!-- prefix: "auto tool_co" -->
 
 For streaming, join the `response.output_text.delta` strings and parse the JSON after
 `response.completed`.

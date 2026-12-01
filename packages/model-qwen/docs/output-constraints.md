@@ -5,7 +5,7 @@ Native text and text-only chat accept [finite-choice EBNF](../../api-protocols/d
 
 ## Responsibilities and sources of truth
 
-HTTP compiles constraints with the checkpoint tokenizer. The decoder filters each score row and advances the cursor on committed IDs. [Request validation](../../api-protocols/src/text_request.cpp#L299)<!-- prefix: "ModelConstra" --> · [Tokenizer compiler](../src/tokenizer/regex_constraint.cpp#L151)<!-- prefix: "std::shared_" --> · [Schema compiler](../src/tokenizer/json_schema.cpp#L571)<!-- prefix: "std::shared_" --> · [Tool grammar cache](../apps/server/qwen/qwen_tool_constraints.cpp#L70)<!-- prefix: "std::shared_" --> · [Trigger compiler](../src/tokenizer/regex_constraint.cpp#L164)<!-- prefix: "std::shared_" --> · [Selection](../../model-qwen-decoder/src/decoder_constraint.cpp#L29)<!-- prefix: "void select_" --> · [Cursor update](../src/tokenizer/constraint.cpp#L242)<!-- prefix: "bool Constra" -->
+HTTP compiles constraints with the checkpoint tokenizer. The decoder filters each score row and advances the cursor on committed IDs. [Request validation](../../api-protocols/src/text_request.cpp#L314)<!-- prefix: "ModelConstra" --> · [Tokenizer compiler](../src/tokenizer/regex_constraint.cpp#L151)<!-- prefix: "std::shared_" --> · [Schema compiler](../src/tokenizer/json_schema.cpp#L571)<!-- prefix: "std::shared_" --> · [Tool grammar cache](../apps/server/qwen/qwen_tool_constraints.cpp#L70)<!-- prefix: "std::shared_" --> · [Trigger compiler](../src/tokenizer/regex_constraint.cpp#L164)<!-- prefix: "std::shared_" --> · [Selection](../../model-qwen-decoder/src/decoder_constraint.cpp#L29)<!-- prefix: "void select_" --> · [Cursor update](../src/tokenizer/constraint.cpp#L242)<!-- prefix: "bool Constra" -->
 
 ## Runtime path
 
@@ -40,7 +40,7 @@ Compilation allows up to 4,096 nondeterministic states, 256 deterministic states
 
 ### Native generate
 
-Set `sampling_params.regex` in `POST /generate`. Each item can activate one of `regex`, `json_schema` and `ebnf`; omit a field or use null or `""` to disable it. Each item owns its cursor and budget. Broadcast one sampling object to share compilation, or pass an array to mix constraints or constrained and unconstrained items. [Native validation](../../api-protocols/src/native_generate.cpp#L712)<!-- prefix: "ModelConstra" --> · [Batch example](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/output-constraints.md#native-generate)
+Set `sampling_params.regex` in `POST /generate`. Each item can activate one of `regex`, `json_schema` and `ebnf`; omit a field or use null or `""` to disable it. Each item owns its cursor and budget. Broadcast one sampling object to share compilation, or pass an array to mix constraints or constrained and unconstrained items. [Native validation](../../api-protocols/src/native_generate.cpp#L743)<!-- prefix: "ModelConstra" --> · [Batch example](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/output-constraints.md#native-generate)
 
 An accepting state with no continuation finishes immediately, including below `min_new_tokens`. An early grammar finish reports `stop` with the last generated ID as `matched` and includes its text. A match at the token budget reports `length` unless a text stop or model EOS wins that step. While a match can continue, `min_new_tokens` masks model EOS until the minimum is reached. An explicit text stop can finish earlier and trim the displayed match.
 
@@ -71,7 +71,7 @@ Send `response_format` with `POST /v1/chat/completions`. For `POST /v1/completio
 }
 ```
 
-`response_format` contains exactly `type` and `json_schema`. The descriptor requires `schema`. It accepts optional `strict: true`, a nonempty `name` of at most 64 bytes, and `description` of at most 256 bytes. A supplied `strict: false` is invalid. HTTP rejects `json_object`, `text`, and other format types. [Envelope validation](../../api-protocols/src/text_request.cpp#L265)<!-- prefix: "const json::" -->
+`response_format` contains exactly `type` and `json_schema`. The descriptor requires `schema`. It accepts optional `strict: true`, a nonempty `name` of at most 64 bytes, and `description` of at most 256 bytes. A supplied `strict: false` is invalid. HTTP rejects `json_object`, `text`, and other format types. [Envelope validation](../../api-protocols/src/text_request.cpp#L280)<!-- prefix: "const json::" -->
 
 | Schema | Supported output |
 | --- | --- |

@@ -7,14 +7,14 @@
 | Part | Responsibility | Source |
 | --- | --- | --- |
 | HTTP reader | Require the `application/json` media type for score `POST` requests. | [Media type](../../src/http.cpp#L119)<!-- prefix: "if ((tokeniz" --> |
-| Route dispatcher | Require `POST` before queue admission. | [Method](../../src/prefix_controls.cpp#L587)<!-- prefix: "const bool s" --> |
+| Route dispatcher | Require `POST` before queue admission. | [Method](../../src/prefix_controls.cpp#L590)<!-- prefix: "const bool s" --> |
 | Score worker | Parse the request, build prompts, submit the batch, and write the response. | [Worker](../../src/detail/serve_score.cpp#L7)<!-- prefix: "void serve_s" --> · [Parser](../../src/score.cpp#L321)<!-- prefix: "ScoreRequest" --> · [Response](../../src/score.cpp#L390)<!-- prefix: "std::string " --> |
 | Decoder | Project the last prompt row and calculate label log probabilities over the model vocabulary. | [Readback](../../../model-qwen-decoder/src/decoder.cpp#L821)<!-- prefix: "void Decoder" --> · [Normalization](../../../model-qwen-decoder/src/text/label_logprobs.cpp#L11)<!-- prefix: "std::vector<" --> |
 | Reference | Define causal pointwise scoring with upstream `--enable-mis` off. | [Pinned schema](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/openai/protocol.py#L1619)<!-- prefix: "class Scorin" --> · [Label validation](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/managers/tokenizer_manager_score_mixin.py#L920)<!-- prefix: "is_generatio" --> · [Pointwise prefill](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/managers/tokenizer_manager_score_mixin.py#L1173)<!-- prefix: "batch_reques" --> |
 
 ## Runtime path
 
-One HTTP request enters the [shared admission queue](../http-server.md#http-admission-and-shutdown). The worker submits one zero-output decoder job per item. If the client disconnects, the worker cancels unfinished work. A request with zero items returns without decoder work. [Dispatch](../../src/prefix_controls.cpp#L765)<!-- prefix: "} else if (s" --> · [Worker](../../src/detail/serve_score.cpp#L7)<!-- prefix: "void serve_s" -->
+One HTTP request enters the [shared admission queue](../http-server.md#http-admission-and-shutdown). The worker submits one zero-output decoder job per item. If the client disconnects, the worker cancels unfinished work. A request with zero items returns without decoder work. [Dispatch](../../src/prefix_controls.cpp#L768)<!-- prefix: "} else if (s" --> · [Worker](../../src/detail/serve_score.cpp#L7)<!-- prefix: "void serve_s" -->
 
 Score lanes use K0 and share target prefill grants with generation. Compatible lanes can share dense projections. A full prefix hit restores the terminal hidden and residual rows for next-token scoring. When the prompt completes, the decoder queues its full BF16 vocabulary row for host readback. The response preserves label order. [MTP depth](../../../model-qwen-decoder/src/decoder_batch.cpp#L169)<!-- prefix: "if (options." --> · [Full-hit dispatch](../../../model-qwen-decoder/src/decoder_batch_step.cpp#L100)<!-- prefix: "void Decoder" --> · [Label logits](../../../model-qwen-decoder/src/decoder_batch_step.cpp#L300)<!-- prefix: "void Decoder" -->
 
@@ -34,7 +34,7 @@ Send a JSON object with `Content-Type: application/json`. The route works with n
 
 The worker concatenates text before tokenization and uses no chat template. With a text query and token-ID items, it renders each row as bracketed text such as `[12, 34]` before concatenation. An ID query requires ID rows when items are nonempty. Direct prompt IDs must be in `[0, 248320)`. A request with zero items still requires the label field. The parser checks its type but skips label-row count, length, range, and uniqueness checks. [Prompt construction](../../src/score.cpp#L235)<!-- prefix: "std::vector<" --> · [Empty items](../../src/score.cpp#L345)<!-- prefix: "if (items.si" -->
 
-The HTTP reader limits the request body to 2 MiB. The score parser applies these additional limits to each request with nonempty items. [Body limit](../../../http-transport/src/http.cpp#L27)<!-- prefix: "constexpr st" --> · [Score limits](../../include/sglang/server/score.h#L15)<!-- prefix: "inline const" -->
+The HTTP reader limits the request body to 2 MiB. The score parser applies these additional limits to each request with nonempty items. [Body limit](../../../http-transport/src/http.cpp#L403)<!-- prefix: "if (length >" --> · [Score limits](../../include/sglang/server/score.h#L15)<!-- prefix: "inline const" -->
 
 | Resource | Maximum | Counting rule |
 | --- | ---: | --- |

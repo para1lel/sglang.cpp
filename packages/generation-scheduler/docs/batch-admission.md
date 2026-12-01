@@ -10,15 +10,23 @@ Both orders start with slot indices ascending. The scheduler rotates its row-bud
 
 The protocol package submits work to the active scheduler. On replacement, the runtime restarts consumers that bind the changed scheduler package so that new requests use its new API table and context. [Package update](../../../docs/plugins.md#load-drain-and-update)
 
-The scheduler resolves `sglang.model`, `sglang.model.batch`, `sglang.sequence-cache` and `sglang.service-control` from the manifest. Generation submits one scalar prompt or a group of indexed prompts and receives an opaque receipt. Poll each receipt from one consumer. An output contains the tokens and scores added since the previous output for its item. Its pointers remain valid until the next poll or release. Keep model handles and callback contexts available through receipt release. [Scheduler API](../include/sglang/generation_scheduler_api.h#L170-L188)<!-- prefix: "struct Sglan" -->
+The scheduler resolves `sglang.model`, `sglang.model.batch`, `sglang.sequence-cache` and `sglang.service-control` from the manifest. Generation submits one scalar prompt or a group of indexed prompts and receives an opaque receipt. Poll each receipt from one consumer. An output contains the tokens and scores added since the previous output for its item. Its pointers remain valid until the next poll or release. Keep model handles and callback contexts available through receipt release. [Scheduler API](../include/sglang/generation_scheduler_api.h#L220-L242)<!-- prefix: "struct Sglan" -->
 
-Closing service admission stops new service receipts. Requests already in the protocol queue may still submit work and poll their output. Quiescence then closes scheduler submission and waits for active receipts to finish. Cancelling a receipt wakes a blocked output producer and stops that request. Release waits until the request has stopped using caller-owned data. [Service quiescence](../src/scheduler_service.cpp#L35)<!-- prefix: "void Schedul" -->
+Closing service admission stops new service receipts. Requests already in the protocol queue may still submit work and poll their output. Quiescence then closes scheduler submission and waits for active receipts to finish. Cancelling a receipt wakes a blocked output producer and stops that request. Release waits until the request has stopped using caller-owned data. [Service quiescence](../src/scheduler_service.cpp#L62)<!-- prefix: "void Schedul" -->
+
+### DeepSeek DEP4 admission
+
+The scheduler assigns each request to one of four ranks. Each rank has a waiting queue and its own GPU-resident prefix cache. The default limits are 24 active requests, 64 waiters, and 32,768 target rows per rank per step. The separate HTTP active-request limit defaults to 64. [Scheduler defaults](../src/scheduler_config.cpp#L94)<!-- prefix: "SchedulerOpt" --> · [HTTP limit](../src/scheduler_service.cpp#L29)<!-- prefix: "config_.max_" -->
+
+The persistent cache stores packed KV and index data at 890 bytes per token. Each 256-token page uses 227,840 bytes. The default page count rounds 12 GiB down to 56,552 whole pages per rank. Request-local state uses separate allocations. [Page ABI](../include/sglang/model_dep_batch_api.h#L15-L16)<!-- prefix: "#define SGLA" --> · [Packed layout](../../sequence-cache/include/sglang/dep_page_cache.h#L15-L19)<!-- prefix: "inline const" --> · [DeepSeek replay settings](../../../docs/deepseek-v41-agentx.md#runtime-path)
+
+For an aligned hit of `H` tokens, replay starts at `H - min(H, N)`, where `N` is `--dep-prefix-rewind`. The default is 140. Replayed rows count against the rank's target-row budget. A request retains its assigned rank through completion. [Replay start](../src/dep_routing.cpp#L238)<!-- prefix: "job->replay_" --> · [Routing and cache contract](../../../docs/research/deepseek-v41-routing-cache.md#rank-selection-and-admission)
 
 ## Constraints and failure behavior
 
 Only a successfully admitted slot advances the order. Capacity retries are governed by the scheduler's resident admission rules, which give the oldest rejected request the next allocation attempt. [Resident admission](batch-graphs.md#resident-memory-admission)
 
-Startup requires the serving and batch model bindings to report the same non-null instance token. When an item carries a media or constraint handle, set `SglangSchedulerItemV1.model_instance` to the issuing model's token. Submission rejects a missing token for an opaque handle or a supplied token that differs from the bound instance before using the handles. [Startup validation](../src/scheduler_plugin.cpp#L170-L179)<!-- prefix: "const void* " --> · [Scheduler item ABI](../include/sglang/generation_scheduler_api.h#L54-L66)<!-- prefix: "struct Sglan" --> · [Submission validation](../src/scheduler_request.cpp#L257-L267)<!-- prefix: "void validat" --> · [Model instance contract](../../model-qwen/docs/serving.md#model-capability-identity)
+Startup requires the serving and batch model bindings to report the same non-null instance token. When an item carries a media or constraint handle, set `SglangSchedulerItemV1.model_instance` to the issuing model's token. Submission rejects a missing token for an opaque handle or a supplied token that differs from the bound instance before using the handles. [Startup validation](../src/scheduler_plugin.cpp#L194-L203)<!-- prefix: "const void* " --> · [Scheduler item ABI](../include/sglang/generation_scheduler_api.h#L57-L69)<!-- prefix: "struct Sglan" --> · [Submission validation](../src/scheduler_request.cpp#L306-L316)<!-- prefix: "void validat" --> · [Model instance contract](../../model-qwen/docs/serving.md#model-capability-identity)
 
 ## Verification
 
@@ -26,4 +34,6 @@ The scheduler fixtures cover slot order with active peers, capacity retry and sl
 
 `xmake run generation-scheduler-check` verifies stable rotation and an absent slot. The public scheduler header also compiles as C11 with the core and scheduler include directories. [Admission order test](../tests/admission_order.cpp#L34)<!-- prefix: "int main() {" -->
 
-`xmake run generation-scheduler-split-model-check` verifies that composition rejects separate model and batch instances during scheduler activation. [Split-model fixture target](../xmake.lua#L83-L100)<!-- prefix: "target(\"gene" -->
+`xmake run generation-scheduler-split-model-check` verifies that composition rejects separate model and batch instances during scheduler activation. [Split-model fixture target](../xmake.lua#L85-L102)<!-- prefix: "target(\"gene" -->
+
+In the managed Pixi DeepSeek configuration, build `xmake build generation-scheduler-dep4-check`. Then run `xmake run generation-scheduler-dep4-check`. The CPU fixture exercises rank-local scheduling through the DEP capability. [DEP4 fixture target](../xmake.lua#L116)<!-- prefix: "target(\"gene" -->

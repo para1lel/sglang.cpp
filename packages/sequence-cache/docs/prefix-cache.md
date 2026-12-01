@@ -6,7 +6,7 @@ Native keeps target GQA pages, shifted draft pages, and exact GDN checkpoints in
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Server | Configure prefix reuse, validate salts, and report usage. | [Salt validation](../../api-protocols/src/text_request.cpp#L680)<!-- prefix: "void set_cac" --> · [Usage writer](../../api-protocols/src/text_completion.cpp#L47)<!-- prefix: "void append_" --> |
+| Server | Configure prefix reuse, validate salts, and report usage. | [Salt validation](../../api-protocols/src/text_request.cpp#L702)<!-- prefix: "void set_cac" --> · [Usage writer](../../api-protocols/src/text_completion.cpp#L47)<!-- prefix: "void append_" --> |
 | HTTP controls | Dispatch cache reset, metrics, and bounded scheduler profiling. | [Control routes](../../api-protocols/src/prefix_controls.cpp#L394)<!-- prefix: "void Connect" --> |
 | Native cache | Build prefix identities, lease GPU state, and reclaim resident records. | [Prefix keys](../src/client/prefix_payload.cpp#L63)<!-- prefix: "PrefixCacheK" --> · [Pool capacity](../src/prefix_residency.cpp#L90)<!-- prefix: "PoolLimits p" --> |
 
@@ -76,7 +76,7 @@ Metrics, reset, and profile routes are available with local prefix reuse. The [H
 
 Reset and [flush](#cache-flush) clear resident GPU records across both TP2 ranks. Pool capacity and cumulative counters persist. Successful controls return 200 and malformed POST controls return 400. Queued generations wait through the reset response write. [Scheduler reset](../../generation-scheduler/src/batch_service_cache.cpp#L38)<!-- prefix: "std::optiona" --> · [Pool reset](../src/prefix_residency.cpp#L521)<!-- prefix: "void PrefixR" -->
 
-`vllm:prefix_cache_hits_total` counts coherently restored prompt IDs. `vllm:generation_tokens_total` counts published IDs. `sglang_cpp:prefix_` metrics track pool capacity, occupancy, resident reuse, and eviction. Prefill counters distinguish planned, resident, published, and declined checkpoints. [Pool counters](../../api-protocols/src/loads.cpp#L260)<!-- prefix: "void emit_re" --> · [Prefill counters](../../api-protocols/src/loads.cpp#L304)<!-- prefix: "emit(\"sglang" -->
+`vllm:prefix_cache_hits_total` counts coherently restored prompt IDs. `vllm:generation_tokens_total` counts published IDs. `sglang_cpp:prefix_` metrics track pool capacity, occupancy, resident reuse, and eviction. Prefill counters distinguish planned, resident, published, and declined checkpoints. [Pool counters](../../api-protocols/src/loads.cpp#L312)<!-- prefix: "void emit_re" --> · [Prefill counters](../../api-protocols/src/loads.cpp#L411)<!-- prefix: "emit(\"sglang" -->
 
 A profile samples completed nonempty `advance_chunked` iterations started after capture opened. Each sample has host `elapsed_ns`, `width`, `prefill_rows`, `decode_lanes`, `graph_slots` for ordinary decode replay, and `verification_graph_slots` for MTP target verification replay. Both masks include only logical lanes that replayed and are present even when zero. Both are zero with `--eager`. At the sample cap the capture stays open. [Sample fields](../../generation-scheduler/src/batch_trace.cpp#L124)<!-- prefix: "return {elap" --> · [JSON field](../../api-protocols/src/detail/connection_controls.cpp#L89)<!-- prefix: "R\"(,\"verific" -->
 

@@ -10,8 +10,8 @@ prompt for the configured Qwen checkpoint.
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| API protocols | Match the routes, validate the media type, enqueue requests on the CPU FIFO, and write the HTTP response. | [Route aliases](../src/http.cpp#L334)<!-- prefix: "Tokenization" --> · [Media type](../src/http.cpp#L119)<!-- prefix: "if ((tokeniz" --> · [Queue admission](../src/prefix_controls.cpp#L711)<!-- prefix: "void Connect" --> |
-| Tokenization worker | Validate inputs and encode or decode with the checkpoint tokenizer. | [Request handler](../../api-tokenization/src/tokenization.cpp#L891)<!-- prefix: "int respond(" --> · [Tokenizer load](../../model-qwen/src/plugin/model_state.cpp#L114)<!-- prefix: "const Tokeni" --> |
+| API protocols | Match the routes, validate the media type, enqueue requests on the CPU FIFO, and write the HTTP response. | [Route aliases](../src/http.cpp#L334)<!-- prefix: "Tokenization" --> · [Media type](../src/http.cpp#L119)<!-- prefix: "if ((tokeniz" --> · [Queue admission](../src/prefix_controls.cpp#L714)<!-- prefix: "void Connect" --> |
+| Tokenization worker | Validate inputs and encode or decode with the checkpoint tokenizer. | [Request handler](../../api-tokenization/src/tokenization.cpp#L911)<!-- prefix: "int respond(" --> · [Tokenizer load](../../model-qwen/src/plugin/model_state.cpp#L114)<!-- prefix: "const Tokeni" --> |
 | Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../../api-tokenization/src/tokenization.cpp#L721)<!-- prefix: "std::vector\u003c" --> · [Renderer](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L657)<!-- prefix: "std::string " --> |
 
 The CPU worker calls the [tokenization capability](../../api-tokenization/docs/README.md) for each request.
@@ -20,7 +20,7 @@ The CPU worker calls the [tokenization capability](../../api-tokenization/docs/R
 
 Send a JSON object with `Content-Type: application/json`. If you include
 `model` on the encode or decode routes, use a string.
-Tokenization shares a [bounded CPU FIFO](http-server.md#http-admission-and-shutdown) with Anthropic token counting and the standalone parser routes. One CPU worker performs the conversion without a decoder slot. Cache flush can proceed while tokenization waits or runs. [CPU worker](../src/prefix_controls.cpp#L781)<!-- prefix: "void Connect" --> · [Cache reset guard](../src/prefix_controls.cpp#L270)<!-- prefix: "bool Connect" -->
+Tokenization shares a [bounded CPU FIFO](http-server.md#http-admission-and-shutdown) with Anthropic token counting and the standalone parser routes. One CPU worker performs the conversion without a decoder slot. Cache flush can proceed while tokenization waits or runs. [CPU worker](../src/prefix_controls.cpp#L784)<!-- prefix: "void Connect" --> · [Cache reset guard](../src/prefix_controls.cpp#L270)<!-- prefix: "bool Connect" -->
 Each route returns one JSON response with HTTP 200 on success.
 
 ### Encode text
@@ -31,7 +31,7 @@ Set `prompt` to a UTF-8 string or an array of strings. A string returns flat
 of counts in the same order, including for a singleton. Empty strings and
 arrays are valid. Omit `messages` or set it to `null`. `add_special_tokens`
 defaults to `true`. The [pinned tokenizer](text-serving.md#tokenizer-assets)
-inserts no extra tokens with either flag value. [Encoding and response](../../api-tokenization/src/tokenization.cpp#L781)<!-- prefix: "int tokenize" -->
+inserts no extra tokens with either flag value. [Encoding and response](../../api-tokenization/src/tokenization.cpp#L797)<!-- prefix: "int tokenize" -->
 
 ```bash
 curl --fail-with-body http://127.0.0.1:17384/tokenize \
@@ -160,7 +160,7 @@ does no media I/O, tool execution, or decoder work. `tool_choice` accepts
 no prompt tokens and cannot be selected. `betas` accepts strings and has no
 prompt effect. In this request, `stream` has no effect.
 [Anthropic conversion](../src/anthropic_count.cpp#L862)<!-- prefix: "AnthropicCou" --> ·
-[Render and count](../../api-tokenization/src/tokenization.cpp#L750)<!-- prefix: "int anthropi" -->
+[Render and count](../../api-tokenization/src/tokenization.cpp#L766)<!-- prefix: "int anthropi" -->
 
 The Qwen template enables thinking by default. With `--reasoning-parser qwen3`,
 the adapter keeps assistant thinking history and accepts explicit `enabled`
@@ -177,7 +177,7 @@ the trailing-slash form receives HTTP 307. Other methods on the canonical
 path receive HTTP 405 with `Allow: POST`. Malformed content or invalid fields
 receive HTTP 400 with an `invalid_request_error`. For example, omit `model`
 to receive this body.
-[Method check](../src/prefix_controls.cpp#L595)<!-- prefix: "if ((count |" --> ·
+[Method check](../src/prefix_controls.cpp#L598)<!-- prefix: "if ((count |" --> ·
 [Anthropic error body](../src/http.cpp#L493)<!-- prefix: "void write_a" -->
 
 ```json
@@ -207,7 +207,7 @@ In chat tokenization bodies, decimal and exponent numbers can round to signed
 zero. For example, `1e-999` and `-1e-999` produce `0.0` and `-0.0`, as in
 pinned Python. The chat body parser rejects overflow. Raw prompt tokenization,
 detokenization, and legacy chat completions reject both underflow to zero and
-overflow. [Chat body parsing](../../api-tokenization/src/tokenization.cpp#L839)<!-- prefix: "json::Value " --> ·
+overflow. [Chat body parsing](../../api-tokenization/src/tokenization.cpp#L859)<!-- prefix: "json::Value " --> ·
 [Number parsing](../../../core/src/json.cpp#L310)<!-- prefix: "Value Parser" -->
 
 Send at least one user query. If you include a system turn, put it first.

@@ -21,6 +21,7 @@ struct GenerateInput {
     json::Object fields;
     std::size_t count = 1;
     std::size_t samples = 1;
+    int data_parallel_rank = -1;
     bool stream = false;
     bool batch = false;
     bool text = false;
@@ -29,6 +30,7 @@ struct GenerateInput {
     bool indexed() const;
 };
 
+int parse_data_parallel_rank(const json::Object& object);
 GenerateInput parse_generate_input(std::string_view body);
 const json::Array* generate_parameter_list(const json::Value* value, std::size_t count,
                                            bool strings);

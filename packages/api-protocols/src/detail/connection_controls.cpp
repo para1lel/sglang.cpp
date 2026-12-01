@@ -121,7 +121,7 @@ static bool native_get_route(std::string_view path, const NativeRouteOptions& op
            path == "/v1/models" || path == loads_route || model_retrieval_route(path) ||
            (options.server_info && (path == "/server_info" || path == "/get_server_info")) ||
            (options.model_info && (path == "/model_info" || path == "/get_model_info")) ||
-           (options.prefix_controls && path == "/metrics");
+           (options.metrics && path == "/metrics");
 }
 
 static bool native_post_route(std::string_view path, const NativeRouteOptions& options) {

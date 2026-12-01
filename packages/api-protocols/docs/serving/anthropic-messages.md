@@ -4,7 +4,7 @@ Send `POST /v1/messages` with `Content-Type: application/json` and the served mo
 `Qwen3.8-27B-FP8`. Include `messages` and a positive `max_tokens`. The adapter renders the
 checkpoint's chat template and submits the result through the native chat generation queue.
 Use [`/v1/messages/count_tokens`](../native-tokenization.md#count-anthropic-prompt-tokens) for
-prompt token counts. [Dispatch](../../src/prefix_controls.cpp#L614)<!-- prefix: "void Connect" --> ·
+prompt token counts. [Dispatch](../../src/prefix_controls.cpp#L617)<!-- prefix: "void Connect" --> ·
 [Request adapter](../../src/anthropic_count.cpp#L962)<!-- prefix: "OrderedObjec" --> ·
 [Chat generation](../../src/completions.cpp#L250)<!-- prefix: "void complet" -->
 

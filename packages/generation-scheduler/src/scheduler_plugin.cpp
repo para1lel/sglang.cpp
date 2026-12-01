@@ -7,29 +7,33 @@
 
 #include <cstddef>
 #include <string_view>
+#include <utility>
 
 namespace sglang::server {
 namespace {
 
 struct PluginState {
-    PluginState(SglangSchedulerConfigV1 config, SchedulerProviders providers,
+    PluginState(const SchedulerOptions& options, SchedulerProviders providers,
                 SglangCapabilityV1 service_control);
     SchedulerService scheduler;
     SglangCapabilityV1 control;
     std::uint64_t registration = 0;
 };
 
-PluginState::PluginState(SglangSchedulerConfigV1 config, SchedulerProviders providers,
+PluginState::PluginState(const SchedulerOptions& options, SchedulerProviders providers,
                          SglangCapabilityV1 service_control)
-    : scheduler(config, providers), control(service_control) {
+    : scheduler(options, providers), control(service_control) {
 }
 
 SchedulerService& scheduler(void* context) noexcept {
     return *static_cast<SchedulerService*>(context);
 }
 
-batch_service_detail::BatchService& engine(void* context) noexcept {
-    return scheduler(context).engine();
+template <typename Operation> decltype(auto) with_engine(void* context, Operation&& operation) {
+    const auto& service = scheduler(context);
+    if (auto* dep = service.dep())
+        return std::forward<Operation>(operation)(*dep);
+    return std::forward<Operation>(operation)(service.engine());
 }
 
 template <typename Operation> int invoke(SglangErrorV1* error, Operation operation) noexcept {
@@ -46,54 +50,72 @@ const SglangSchedulerConfigV1* config(void* context) noexcept {
 }
 
 void notify_abort(void* context) noexcept {
-    engine(context).notify_abort();
+    with_engine(context, [](auto& engine) { engine.notify_abort(); });
 }
 
 int runtime_state(void* context, SglangSchedulerRuntimeV1* output, SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
-        const auto state = engine(context).runtime_state();
+        const auto state =
+            with_engine(context, [](auto& engine) { return engine.runtime_state(); });
         *output = {state.ready, state.running_requests, state.generation_tokens};
     });
 }
 
 int failure(void* context, SglangErrorV1* error) noexcept {
-    return invoke(error, [&] { engine(context).rethrow_failure(); });
+    return invoke(error,
+                  [&] { with_engine(context, [](auto& engine) { engine.rethrow_failure(); }); });
 }
 
 int wait_for_generation(void* context, std::uint64_t since, std::uint64_t deadline,
                         int (*cancelled)(void*), void* cancel_context, int* output,
                         SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
-        *output =
-            engine(context).wait_for_generation(time_from_ns(since), time_from_ns(deadline), [&] {
+        *output = with_engine(context, [&](auto& engine) {
+            return engine.wait_for_generation(time_from_ns(since), time_from_ns(deadline), [&] {
                 return cancelled && cancelled(cancel_context);
             });
+        });
     });
 }
 
 int metrics(void* context, SglangSchedulerMetricsSinkV1 sink, void* output,
             SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
-        if (!sink || !write_scheduler_metrics(engine(context).metrics(), sink, output))
+        const auto stats = with_engine(context, [](auto& engine) { return engine.metrics(); });
+        if (!sink || !write_scheduler_metrics(stats, sink, output))
             throw std::runtime_error("Generation scheduler metrics receiver failed");
     });
 }
 
+int dep_metrics(void* context, SglangSchedulerDepMetricsV1* output, SglangErrorV1* error) noexcept {
+    return invoke(error, [&] {
+        if (output == nullptr)
+            throw std::invalid_argument("Missing DEP metrics output");
+        const auto* dep = scheduler(context).dep();
+        *output = dep ? *dep->metrics().dep : SglangSchedulerDepMetricsV1{};
+    });
+}
+
 int reset_prefix_cache(void* context, int* output, SglangErrorV1* error) noexcept {
-    return invoke(error, [&] { *output = engine(context).reset_prefix_cache(); });
+    return invoke(error, [&] {
+        *output = with_engine(context, [](auto& engine) { return engine.reset_prefix_cache(); });
+    });
 }
 
 int start_profile(void* context, SglangStringV1 name, std::size_t iterations, int* output,
                   SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
-        *output = engine(context).start_profile(std::string(name.data, name.size), iterations);
+        *output = with_engine(context, [&](auto& engine) {
+            return engine.start_profile(std::string(name.data, name.size), iterations);
+        });
     });
 }
 
 int stop_profile(void* context, SglangSchedulerProfileSinkV1 sink, void* output, int* present,
                  SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
-        const auto profile = engine(context).stop_profile();
+        const auto profile =
+            with_engine(context, [](auto& engine) { return engine.stop_profile(); });
         *present = profile.has_value();
         if (!profile)
             return;
@@ -126,7 +148,7 @@ int service_open(void* context, [[maybe_unused]] const SglangCompositionV1* comp
 }
 
 int service_ready(void* context) noexcept {
-    return static_cast<int>(engine(context).ready());
+    return with_engine(context, [](auto& engine) { return static_cast<int>(engine.ready()); });
 }
 
 constexpr SglangServiceHooksV1 hooks{
@@ -149,6 +171,8 @@ constexpr SglangGenerationSchedulerV1 api{
     start_profile,
     stop_profile,
     quiesce,
+    submit_routed_scheduler_request,
+    dep_metrics,
 };
 
 template <typename Api>
@@ -177,6 +201,14 @@ const void* validate_model(SglangCapabilityV1 model, SglangCapabilityV1 batch) {
     const void* instance = model_api.instance_identity(model.context);
     if (instance == nullptr || instance != api.instance_identity(batch.context))
         throw std::invalid_argument("Model and model batch capabilities must share one instance");
+    if (api.struct_size >= sizeof(SglangModelDepBatchV1)) {
+        const auto& dep = *static_cast<const SglangModelDepBatchV1*>(batch.api);
+        if (api.backend == nullptr || api.session_release == nullptr ||
+            dep.session_create_dep == nullptr || dep.admit_rank == nullptr ||
+            dep.cancel_rank == nullptr || dep.advance_wave == nullptr)
+            throw std::invalid_argument("Incomplete model DEP batch capability");
+        return instance;
+    }
     if ((api.backend == nullptr) || (api.session_create == nullptr) ||
         (api.session_release == nullptr) || (api.admit == nullptr) || (api.cancel == nullptr) ||
         (api.advance == nullptr) || (api.request_device_allocation_bytes == nullptr) ||

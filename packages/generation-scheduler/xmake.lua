@@ -38,7 +38,9 @@ target("sglang-generation-scheduler")
     add_files("src/batch_abi.cpp", "src/batch_executor.cpp",
               "src/batch_output.cpp", "src/batch_request.cpp",
               "src/batch_service.cpp", "src/batch_service_cache.cpp", "src/batch_state.cpp",
-              "src/batch_trace.cpp", "src/model_executor.cpp", "src/scheduler_config.cpp",
+              "src/batch_trace.cpp", "src/dep_output.cpp", "src/dep_routing.cpp",
+              "src/dep_service.cpp", "src/dep_wave.cpp", "src/model_executor.cpp",
+              "src/scheduler_config.cpp",
               "src/scheduler_metrics.cpp", "src/scheduler_output.cpp", "src/scheduler_plugin.cpp",
               "src/scheduler_request.cpp", "src/scheduler_service.cpp")
     add_syslinks("pthread")
@@ -90,6 +92,37 @@ target("generation-scheduler-split-model-check")
                        "sglang-service-control", "sglang-telemetry"}
     add_deps(libraries, {inherit = false})
     add_files("tests/split_model.cpp")
+    on_run(function (target)
+        local arguments = {}
+        for _, library in ipairs(libraries) do
+            table.insert(arguments, path.absolute(target:dep(library):targetfile()))
+        end
+        os.vrunv(target:targetfile(), arguments)
+    end)
+target_end()
+
+target("sglang-scheduler-test-dep4-model")
+    set_kind("shared")
+    set_default(false)
+    set_version("1.0.0")
+    set_targetdir("$(builddir)/tests/generation-scheduler")
+    add_rules("sglang.plugin")
+    add_includedirs("include", "../model-qwen/include", "../../core/include")
+    add_defines("SGLANG_TEST_DEP4_PROVIDER")
+    add_files("tests/dep4/scheduler.cpp")
+    add_syslinks("pthread")
+target_end()
+
+target("generation-scheduler-dep4-check")
+    set_kind("binary")
+    set_default(false)
+    set_targetdir("$(builddir)/bin")
+    add_deps("sglang_runtime")
+    local libraries = {"sglang-scheduler-test-dep4-model", "sglang-generation-scheduler",
+                       "sglang-sequence-cache", "sglang-service-control", "sglang-telemetry"}
+    add_deps(libraries, {inherit = false})
+    add_includedirs("include", "../model-qwen/include")
+    add_files("tests/dep4/scheduler.cpp")
     on_run(function (target)
         local arguments = {}
         for _, library in ipairs(libraries) do

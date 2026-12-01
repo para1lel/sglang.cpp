@@ -19,7 +19,7 @@ local function add_parallel_sources()
     add_links(":libnccl.so.2", {public = true})
     add_syslinks("cudart", "cuda", {public = true})
     add_files("src/plugin.cpp", "src/rank_group.cpp", "src/mnnvl_workspace.cpp",
-              "src/cuda_error.cpp")
+              "src/cuda_error.cpp", "src/dep_group.cpp")
 end
 
 target("sglang_parallel_mnnvl_cuda")
@@ -62,7 +62,7 @@ target("sglang-parallel-runtime")
     set_values("sglang.plugin.name", "parallel-runtime")
     add_rules("sglang.plugin")
     add_parallel_sources()
-    add_headerfiles("include/(sglang/parallel/api.h)")
+    add_headerfiles("include/(sglang/parallel/api.h)", "include/(sglang/parallel/dep_api.h)")
     add_installfiles("src/mnnvl_ar.LICENSE", {prefixdir = "share/licenses/sglang-parallel-runtime"})
 target_end()
 
@@ -116,5 +116,32 @@ if has_config("tp2-collective-check") then
         add_links(":libnccl.so.2")
         add_syslinks("cudart", "dl")
         add_files("tests/decoder/tp2/prefill_peer_parity.cpp")
+    target_end()
+end
+
+if has_config("dep4-transport-check") then
+    local plugins = {"sglang-execution-cuda", "sglang-service-control", "sglang-telemetry",
+                     "sglang-parallel-runtime"}
+    target("dep4-transport-check")
+        set_kind("binary")
+        set_default(false)
+        set_targetdir("$(builddir)/bin")
+        add_deps("sglang_runtime")
+        add_deps(plugins, {inherit = false})
+        add_includedirs("include", path.join(toolkit, "include"))
+        add_linkdirs(path.join(toolkit, "lib"))
+        add_rpathdirs(path.join(toolkit, "lib"))
+        add_syslinks("cudart")
+        add_files("tests/dep4/transport.cpp")
+        on_run(function (target)
+            import("core.base.option")
+
+            local arguments = {}
+            for _, name in ipairs(plugins) do
+                table.insert(arguments, path.absolute(target:dep(name):targetfile()))
+            end
+            table.join2(arguments, table.wrap(option.get("arguments")))
+            os.vrunv(path.absolute(target:targetfile()), arguments)
+        end)
     target_end()
 end

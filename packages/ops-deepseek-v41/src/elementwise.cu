@@ -27,19 +27,20 @@ __global__ void gather_kernel(const __nv_bfloat16* input, const int32_t* ids, __
     }
 }
 
-struct RmsInput {
-    const __nv_bfloat16* values;
+template <typename T> struct RmsInput {
+    const T* values;
     const __nv_bfloat16* weight;
 };
 
-__global__ void rms_kernel(RmsInput input, __nv_bfloat16* output, int32_t width, float epsilon) {
+template <typename T>
+__global__ void rms_kernel(RmsInput<T> input, __nv_bfloat16* output, int32_t width, float epsilon) {
     __shared__ float sums[threads / 32];
     const int64_t base = static_cast<int64_t>(blockIdx.x) * width;
     const int32_t lane = static_cast<int32_t>(threadIdx.x) % 32;
     const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32;
     float sum = 0.0F;
     for (auto i = static_cast<int32_t>(threadIdx.x); i < width; i += threads) {
-        const float v = __bfloat162float(input.values[base + i]);
+        const auto v = static_cast<float>(input.values[base + i]);
         sum = fmaf(v, v, sum);
     }
     for (int32_t delta = 16; delta > 0; delta /= 2) {
@@ -61,7 +62,8 @@ __global__ void rms_kernel(RmsInput input, __nv_bfloat16* output, int32_t width,
     __syncthreads();
     for (auto i = static_cast<int32_t>(threadIdx.x); i < width; i += threads) {
         const float w = input.weight == nullptr ? 1.0F : __bfloat162float(input.weight[i]);
-        output[base + i] = __float2bfloat16(__bfloat162float(input.values[base + i]) * sums[0] * w);
+        output[base + i] =
+            __float2bfloat16(static_cast<float>(input.values[base + i]) * sums[0] * w);
     }
 }
 
@@ -161,8 +163,9 @@ cudaError_t gather_rows(const void* input, const int32_t* indices, void* output,
     return embedding(input, INT32_MAX, width, indices, output, rows, stream);
 }
 
-cudaError_t rms_norm(const void* input, const void* weight, void* output, int32_t rows,
-                     int32_t width, float epsilon, cudaStream_t stream) {
+template <typename T>
+static cudaError_t normalize_rows(const T* input, const void* weight, void* output, int32_t rows,
+                                  int32_t width, float epsilon, cudaStream_t stream) {
     if (rows == 0) {
         return cudaSuccess;
     }
@@ -171,11 +174,22 @@ cudaError_t rms_norm(const void* input, const void* weight, void* output, int32_
     }
     rms_kernel<<<rows, threads, 0, stream>>>(
         RmsInput{
-            .values = static_cast<const __nv_bfloat16*>(input),
+            .values = input,
             .weight = static_cast<const __nv_bfloat16*>(weight),
         },
         static_cast<__nv_bfloat16*>(output), width, epsilon);
     return cudaGetLastError();
+}
+
+cudaError_t rms_norm(const void* input, const void* weight, void* output, int32_t rows,
+                     int32_t width, float epsilon, cudaStream_t stream) {
+    return normalize_rows(static_cast<const __nv_bfloat16*>(input), weight, output, rows, width,
+                          epsilon, stream);
+}
+
+cudaError_t rms_norm_fp32(const float* input, const void* weight, void* output, int32_t rows,
+                          int32_t width, float epsilon, cudaStream_t stream) {
+    return normalize_rows(input, weight, output, rows, width, epsilon, stream);
 }
 
 cudaError_t rope(void* input, const float* frequencies, const int32_t* positions, int32_t rows,

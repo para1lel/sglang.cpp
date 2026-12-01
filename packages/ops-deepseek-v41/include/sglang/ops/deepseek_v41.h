@@ -97,6 +97,8 @@ cudaError_t embedding(const void* table, int32_t vocabulary, int32_t width, cons
                       void* output, int32_t rows, cudaStream_t stream);
 cudaError_t rms_norm(const void* input, const void* weight, void* output, int32_t rows,
                      int32_t width, float epsilon, cudaStream_t stream);
+cudaError_t rms_norm_fp32(const float* input, const void* weight, void* output, int32_t rows,
+                          int32_t width, float epsilon, cudaStream_t stream);
 cudaError_t rope(void* input, const float* frequencies, const int32_t* positions, int32_t rows,
                  int32_t heads, int32_t width, int32_t rotary_width, bool inverse,
                  cudaStream_t stream);
@@ -107,6 +109,9 @@ cudaError_t gather_rows(const void* input, const int32_t* indices, void* output,
 
 cudaError_t pack(const void* input, const int64_t* slots, uint8_t* output, int32_t rows,
                  CacheFormat format, cudaStream_t stream);
+cudaError_t pack_global_nvfp4(const void* normalized, const float* frequencies,
+                              const int32_t* positions, const int64_t* slots, uint8_t* output,
+                              int32_t rows, cudaStream_t stream);
 cudaError_t commit_swa(const uint8_t* chunk, const int32_t* chunk_rows, const int64_t* ring_slots,
                        uint8_t* ring, int32_t rows, cudaStream_t stream);
 cudaError_t copy_cache_rows(const void* source, const int32_t* source_rows,

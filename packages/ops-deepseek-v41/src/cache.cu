@@ -22,21 +22,12 @@ __device__ float decode_e4m3(uint8_t bits) {
 }
 
 template <CacheFormat format>
-__global__ void pack_kernel(const __nv_bfloat16* input, const int64_t* slots, uint8_t* output) {
+__device__ void pack_value(uint8_t* record, int32_t column, float value) {
     constexpr bool fp8 = format == CacheFormat::swa_mxfp8;
     constexpr bool nvfp4 = format == CacheFormat::global_nvfp4;
     constexpr int32_t width = format == CacheFormat::index_mxfp4 ? index_width : head_width;
     constexpr int32_t values_bytes = fp8 ? width : width / 2;
     constexpr int32_t group = nvfp4 ? 16 : 32;
-    constexpr int32_t bytes = values_bytes + (width / group);
-    const int64_t row = blockIdx.x;
-    const int64_t slot = slots != nullptr ? slots[row] : row;
-    if (slot < 0) {
-        return;
-    }
-    const auto c = static_cast<int32_t>(threadIdx.x);
-    auto* record = output + (slot * bytes);
-    const float value = __bfloat162float(input[(row * width) + c]);
     float maximum = fabsf(value);
     for (int32_t offset = group / 2; offset > 0; offset /= 2) {
         maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffU, maximum, offset));
@@ -44,7 +35,8 @@ __global__ void pack_kernel(const __nv_bfloat16* input, const int64_t* slots, ui
     uint8_t scale_bits = 0;
     float scale = NAN;
     if constexpr (nvfp4) {
-        scale_bits = __nv_fp8_e4m3(fmaxf(maximum, 6.0F * 0x1p-9F) / 6.0F).__x;
+        const float bounded = fminf(fmaxf(maximum * (1.0F / 6.0F), 0x1p-9F), 448.0F);
+        scale_bits = __nv_fp8_e4m3(bounded).__x;
         scale = decode_e4m3(scale_bits);
     } else {
         constexpr float floor = fp8 ? 1.e-4F : 6.0F * 0x1p-126F;
@@ -52,18 +44,63 @@ __global__ void pack_kernel(const __nv_bfloat16* input, const int64_t* slots, ui
         scale_bits = rounded_e8m0(fmaxf(maximum, floor) * inverse_maximum);
         scale = __uint_as_float(static_cast<uint32_t>(scale_bits) << 23);
     }
-    if (c % group == 0) {
-        record[values_bytes + (c / group)] = scale_bits;
+    if (column % group == 0) {
+        record[values_bytes + (column / group)] = scale_bits;
     }
     if constexpr (fp8) {
-        record[c] = __nv_fp8_e4m3(value / scale).__x;
+        record[column] = __nv_fp8_e4m3(value / scale).__x;
     } else {
-        const uint8_t code = __nv_cvt_float_to_fp4(value / scale, __NV_E2M1, cudaRoundNearest);
+        const float scaled = nvfp4 ? __fdiv_rn(value, scale) : value / scale;
+        const uint8_t code = __nv_cvt_float_to_fp4(scaled, __NV_E2M1, cudaRoundNearest);
         const uint32_t other = __shfl_xor_sync(0xffffffffU, static_cast<uint32_t>(code), 1);
-        if (c % 2 == 0) {
-            record[c / 2] = code | (other << 4);
+        if (column % 2 == 0) {
+            record[column / 2] = code | (other << 4);
         }
     }
+}
+
+template <CacheFormat format>
+__global__ void pack_kernel(const __nv_bfloat16* input, const int64_t* slots, uint8_t* output) {
+    constexpr int32_t width = format == CacheFormat::index_mxfp4 ? index_width : head_width;
+    constexpr int32_t group = format == CacheFormat::global_nvfp4 ? 16 : 32;
+    constexpr int32_t values_bytes = format == CacheFormat::swa_mxfp8 ? width : width / 2;
+    constexpr int32_t bytes = values_bytes + (width / group);
+    const int64_t row = blockIdx.x;
+    const int64_t slot = slots != nullptr ? slots[row] : row;
+    if (slot >= 0) {
+        const auto column = static_cast<int32_t>(threadIdx.x);
+        const float value = __bfloat162float(input[(row * width) + column]);
+        pack_value<format>(output + (slot * bytes), column, value);
+    }
+}
+
+struct GlobalCacheInput {
+    const __nv_bfloat16* normalized;
+    const float* frequencies;
+    const int32_t* positions;
+    const int64_t* slots;
+};
+
+__global__ void pack_global_kernel(GlobalCacheInput input, uint8_t* output) {
+    constexpr int32_t rotary_first = head_width - 64;
+    const int64_t row = blockIdx.x;
+    const int64_t slot = input.slots != nullptr ? input.slots[row] : row;
+    if (slot < 0) {
+        return;
+    }
+    const auto column = static_cast<int32_t>(threadIdx.x);
+    const float value = __bfloat162float(input.normalized[(row * head_width) + column]);
+    float rotated = value;
+    if (column >= rotary_first) {
+        const int32_t pair = (column - rotary_first) / 2;
+        const float angle = static_cast<float>(input.positions[row]) * input.frequencies[pair];
+        const float other = __shfl_xor_sync(0xffffffffU, value, 1);
+        float sine = NAN;
+        float cosine = NAN;
+        sincosf(angle, &sine, &cosine);
+        rotated = (value * cosine) + (other * (column % 2 == 0 ? -sine : sine));
+    }
+    pack_value<CacheFormat::global_nvfp4>(output + (slot * global_row_bytes), column, rotated);
 }
 
 __global__ void copy_rows_kernel(const uint32_t* source, const int32_t* source_rows,
@@ -108,11 +145,12 @@ __global__ void compress_kernel(CompressorInput input, const PairEmission* emiss
     for (int32_t i = 0; i < head_width / threads; ++i) {
         const int32_t c = (i * threads) + static_cast<int32_t>(threadIdx.x);
         const float maximum = fmaxf(left_gates[c], right_gates[c]);
-        const float a = expf(left_gates[c] - maximum);
-        const float b = expf(right_gates[c] - maximum);
-        const float value = ((a * left[c]) + (b * right[c])) / (a + b);
-        pooled[i] = __bfloat162float(__float2bfloat16(value));
-        sum = fmaf(pooled[i], pooled[i], sum);
+        const float a = __expf(left_gates[c] - maximum);
+        const float b = __expf(right_gates[c] - maximum);
+        const float reciprocal = __fdividef(1.0F, a + b);
+        pooled[i] =
+            __fadd_rn(__fmul_rn(a * reciprocal, left[c]), __fmul_rn(b * reciprocal, right[c]));
+        sum = __fadd_rn(sum, __fmul_rn(pooled[i], pooled[i]));
     }
     const int32_t lane = static_cast<int32_t>(threadIdx.x) % 32;
     const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32;
@@ -167,6 +205,27 @@ cudaError_t pack(const void* input, const int64_t* slots, uint8_t* output, int32
     default:
         return cudaErrorInvalidValue;
     }
+    return cudaGetLastError();
+}
+
+cudaError_t pack_global_nvfp4(const void* normalized, const float* frequencies,
+                              const int32_t* positions, const int64_t* slots, uint8_t* output,
+                              int32_t rows, cudaStream_t stream) {
+    if (rows == 0) {
+        return cudaSuccess;
+    }
+    if (rows < 0 || normalized == nullptr || frequencies == nullptr || positions == nullptr ||
+        output == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    pack_global_kernel<<<rows, head_width, 0, stream>>>(
+        GlobalCacheInput{
+            .normalized = static_cast<const __nv_bfloat16*>(normalized),
+            .frequencies = frequencies,
+            .positions = positions,
+            .slots = slots,
+        },
+        output);
     return cudaGetLastError();
 }
 

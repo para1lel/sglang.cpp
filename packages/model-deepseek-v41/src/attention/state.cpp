@@ -128,7 +128,7 @@ void TargetAttentionState::reserve() {
     work.output_a.reserve(device, tile * output_groups * output_rank * bf16_bytes);
 #endif
     work.latent.reserve(device, fresh_rows * head_width * bf16_bytes);
-    work.pair_values.reserve(device, pair_rows * head_width * sizeof(float));
+    work.compressor_values.reserve(device, fresh_rows * head_width * sizeof(float));
     work.pair_gates.reserve(device, pair_rows * head_width * sizeof(float));
     for (int32_t owner = 0; owner < static_cast<int32_t>(owners.size()) - 1; ++owner) {
         owners[owner].tail.reserve(device, tail_bytes);
@@ -194,7 +194,7 @@ uint8_t* TargetAttentionState::staged_window_at(int32_t layer) const noexcept {
 size_t AttentionWorkspace::device_bytes() const noexcept {
     const auto bytes = ring.size() + window.size() + staged_window.size() + query_a.size() +
                        query_b.size() + attended.size() + output_a.size() + latent.size() +
-                       pair_values.size() + pair_gates.size() + index_vectors.size() +
+                       compressor_values.size() + pair_gates.size() + index_vectors.size() +
                        index_queries.size() + index_weights.size() + scores.size() +
                        selection_scratch.size() + selected.size() + candidates.size();
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION

@@ -23,27 +23,24 @@ void TargetAttentionState::build_window(int32_t layer, const void* input, cudaSt
                "Stage target sliding-window KV");
 }
 
-void TargetAttentionState::project_fresh(const void* input, Matrix weight, void* output,
-                                         Scalar type, cudaStream_t stream) {
+void TargetAttentionState::project_fresh(const void* input, Matrix weight, float* output,
+                                         cudaStream_t stream) {
     const auto* source = static_cast<const uint8_t*>(input);
-    auto* destination = static_cast<uint8_t*>(output);
-    const auto bytes =
-        static_cast<size_t>(weight.rows) * (type == Scalar::bf16 ? bf16_bytes : sizeof(float));
     for (const auto& range : plan.fresh) {
         const auto input_offset = static_cast<size_t>(range.input_row) * hidden_width * bf16_bytes;
-        const auto output_offset = static_cast<size_t>(range.output_row) * bytes;
-        check_cuda(linear(source + input_offset, weight, destination + output_offset, range.count,
-                          Scalar::bf16, type, stream),
+        const auto output_offset = static_cast<size_t>(range.output_row) * weight.rows;
+        check_cuda(linear(source + input_offset, weight, output + output_offset, range.count,
+                          Scalar::bf16, Scalar::fp32, stream),
                    "Project fresh target compressor rows");
     }
 }
 
 void TargetAttentionState::pool_pairs(const AttentionWeights& weights, AttentionOwner& owner,
                                       const void* input, int32_t count, cudaStream_t stream) {
-    project_fresh(input, weights.compressor, work.pair_values.data(), Scalar::fp32, stream);
-    project_fresh(input, weights.gate, work.pair_gates.data(), Scalar::fp32, stream);
-    const auto* values = static_cast<const float*>(work.pair_values.data());
-    const auto* gates = static_cast<const float*>(work.pair_gates.data());
+    auto* values = static_cast<float*>(work.compressor_values.data());
+    auto* gates = static_cast<float*>(work.pair_gates.data());
+    project_fresh(input, weights.compressor, values, stream);
+    project_fresh(input, weights.gate, gates, stream);
     check_cuda(compress_pairs(values, gates, static_cast<const float*>(owner.saved.data()),
                               static_cast<const float*>(owner.saved_gates.data()),
                               plan.pairs.data(), weights.compressor_norm, work.latent.data(), count,
@@ -69,9 +66,10 @@ void TargetAttentionState::append_cache(int32_t owner_id, const void* input, cud
         if (count != 0 || !plan.tail_sources.host.empty())
             pool_pairs(weights, owner, input, count, stream);
     } else if (count != 0) {
-        project_fresh(input, weights.compressor, latent, Scalar::bf16, stream);
-        check_cuda(rms_norm(latent, weights.compressor_norm, latent, count, head_width, rms_epsilon,
-                            stream),
+        auto* values = static_cast<float*>(work.compressor_values.data());
+        project_fresh(input, weights.compressor, values, stream);
+        check_cuda(rms_norm_fp32(values, weights.compressor_norm, latent, count, head_width,
+                                 rms_epsilon, stream),
                    "Normalize target compressed latent");
     }
     if (count == 0)
@@ -88,11 +86,9 @@ void TargetAttentionState::append_cache(int32_t owner_id, const void* input, cud
     check_cuda(pack(key, emissions.slots.data(), static_cast<uint8_t*>(owner.keys.data()), count,
                     CacheFormat::index_mxfp4, stream),
                "Pack target index keys");
-    check_cuda(rope(latent, coefficients, emissions.positions.data(), count, 1, head_width,
-                    rotary_width, false, stream),
-               "Rotate target compressed latent");
-    check_cuda(pack(latent, emissions.slots.data(), static_cast<uint8_t*>(owner.global.data()),
-                    count, CacheFormat::global_nvfp4, stream),
+    check_cuda(pack_global_nvfp4(latent, coefficients, emissions.positions.data(),
+                                 emissions.slots.data(), static_cast<uint8_t*>(owner.global.data()),
+                                 count, stream),
                "Pack target global KV");
 }
 

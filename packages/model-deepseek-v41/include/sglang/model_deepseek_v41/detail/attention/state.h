@@ -145,7 +145,7 @@ struct AttentionWorkspace {
     DeviceBuffer attended;
     DeviceBuffer output_a;
     DeviceBuffer latent;
-    DeviceBuffer pair_values;
+    DeviceBuffer compressor_values;
     DeviceBuffer pair_gates;
     DeviceBuffer index_vectors;
     DeviceBuffer index_queries;
@@ -196,8 +196,7 @@ struct TargetAttentionState {
     void forward(int32_t layer, const void* input, void* output, cudaStream_t stream);
     void build_window(int32_t layer, const void* input, cudaStream_t stream);
     void append_cache(int32_t owner, const void* input, cudaStream_t stream);
-    void project_fresh(const void* input, Matrix weight, void* output, Scalar type,
-                       cudaStream_t stream);
+    void project_fresh(const void* input, Matrix weight, float* output, cudaStream_t stream);
     void pool_pairs(const AttentionWeights& weights, AttentionOwner& owner, const void* input,
                     int32_t count, cudaStream_t stream);
     void select(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);

@@ -167,15 +167,20 @@ void compressor() {
             const double ga = row == 0 ? saved_gates[width + c] : gates[c];
             const double gb = gates[((row == 0 ? 2 : 1) * width) + c];
             const double p = 1.0 / (1.0 + std::exp(gb - ga));
-            pooled[c] = decode(encode(std::lerp(b, a, p)));
+            pooled[c] = std::lerp(b, a, p);
         }
         const double square_sum =
             std::inner_product(pooled.begin(), pooled.end(), pooled.begin(), 0.0);
         const double rms = std::sqrt((square_sum / width) + eps);
+        size_t rounded_mismatches = 0;
         for (size_t c = 0; c < width; ++c) {
             const size_t index = (row * width) + c;
-            check_bf16("compress latent", index, actual, pooled[c] / rms * decode(norm[c]));
+            const double expected = pooled[c] / rms * decode(norm[c]);
+            check_bf16("compress latent", index, actual, expected);
+            rounded_mismatches += static_cast<size_t>(actual[index] != encode(expected));
         }
+        near("compress rounded mismatches", row, static_cast<double>(rounded_mismatches), 0.0,
+             static_cast<double>(width) / 16.0);
     }
     for (size_t i = width; i < 2 * width; ++i) {
         near("non-emitting pair", i, actual[i], sentinel[i], 0);

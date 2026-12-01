@@ -46,6 +46,16 @@ void AttentionPlan::append_candidates(const AttentionLane& lane) {
         candidate_ranges.push_back({end, width, candidate_elements});
 }
 
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+void AttentionPlan::append_mode(const AttentionLane& lane) {
+    const auto mode = lane.prefill ? FlashMlaMode::prefill : FlashMlaMode::decode;
+    if (!mode_ranges.empty() && mode_ranges.back().mode == mode)
+        mode_ranges.back().end = rows();
+    else
+        mode_ranges.push_back({rows(), mode});
+}
+#endif
+
 int32_t AttentionPlan::max_candidate_width() const noexcept {
     return candidate_width(max_visible[0]);
 }
@@ -54,6 +64,9 @@ void AttentionPlan::reset() {
     lanes.clear();
     fresh.clear();
     candidate_ranges.clear();
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    mode_ranges.clear();
+#endif
     positions.host.clear();
     pages.host.clear();
     for (auto& span : spans)
@@ -105,6 +118,18 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
     }
     reserve();
     plan.upload(device, stream);
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    if (plan.rows() != 0) {
+        check_cuda(flashmla_rotary_rows(plan.positions.data(), frequencies(-1),
+                                        static_cast<float*>(work.rotary_rows[0].data()),
+                                        plan.rows(), stream),
+                   "Prepare uncompressed target rotary rows");
+        check_cuda(flashmla_rotary_rows(plan.positions.data(), frequencies(0),
+                                        static_cast<float*>(work.rotary_rows[1].data()),
+                                        plan.rows(), stream),
+                   "Prepare compressed target rotary rows");
+    }
+#endif
 }
 
 void TargetAttentionState::append(const AttentionLane& lane) {
@@ -135,6 +160,9 @@ void TargetAttentionState::append(const AttentionLane& lane) {
     plan.pages.host.insert(plan.pages.host.end(), pages.begin(), pages.end());
     append_rows(lane, row_base, page_offset);
     plan.append_candidates(lane);
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    plan.append_mode(lane);
+#endif
     append_emissions(lane, row_base);
     stage_lane(lane, row_base);
 }

@@ -1,0 +1,519 @@
+#include "sglang/ops/deepseek_v41_flashmla.h"
+
+#include "cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/kernel.h"
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cuda_fp4.h>
+#include <cuda_runtime.h>
+#include <limits>
+#include <math_constants.h>
+
+namespace sglang::deepseek_v41 {
+namespace {
+
+namespace fused = sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn;
+constexpr int heads = 64;
+constexpr int window = 128;
+constexpr int vendor_tile = 64;
+constexpr int threads = 256;
+constexpr int segments = swa_row_bytes / sizeof(uint4);
+
+int padded_top(int top) {
+    return ((top + vendor_tile - 1) / vendor_tile) * vendor_tile;
+}
+
+struct OutputBank {
+    uint4* swa_data;
+    int32_t* swa_ids;
+    int32_t* global_ids;
+    int32_t* swa_lengths;
+    int32_t* global_lengths;
+    float* lse;
+};
+
+OutputBank bank_at(void* workspace, int rows, int top) {
+    auto* swa_data = static_cast<uint4*>(workspace);
+    auto* swa_ids =
+        reinterpret_cast<int32_t*>(swa_data + (static_cast<size_t>(rows) * window * segments));
+    auto* global_ids = swa_ids + (static_cast<int64_t>(rows) * window);
+    auto* swa_lengths = global_ids + (static_cast<int64_t>(rows) * top);
+    auto* global_lengths = swa_lengths + rows;
+    auto* lse = reinterpret_cast<float*>(global_lengths + rows);
+    return {swa_data, swa_ids, global_ids, swa_lengths, global_lengths, lse};
+}
+
+__device__ int32_t physical_id(FlashMlaAttention plan, QuerySpan span, int32_t logical) {
+    if (logical < 0 || logical >= span.global_visible)
+        return -1;
+    const auto& cache = plan.cache;
+    const int page =
+        cache.pages[static_cast<int64_t>(span.page_offset) + (logical / cache.page_rows)];
+    return page >= 0 && page < plan.physical_pages
+               ? (page * cache.page_rows) + (logical % cache.page_rows)
+               : -1;
+}
+
+__device__ const uint8_t* swa_record(CacheView cache, QuerySpan span, int32_t position) {
+    if (position >= span.swa_chunk_first) {
+        const int64_t row = span.swa_chunk_base + position - span.swa_chunk_first;
+        return cache.swa_chunk + (row * swa_row_bytes);
+    }
+    const int64_t row = span.swa_ring_base + (position % span.swa_ring_rows);
+    return cache.swa_ring + (row * swa_row_bytes);
+}
+
+__global__ void page_stream(FlashMlaAttention plan, const QuerySpan* spans, const int32_t* selected,
+                            OutputBank bank, int extra_top) {
+    __shared__ int32_t last_live;
+    const int row = static_cast<int>(blockIdx.x);
+    const int thread = static_cast<int>(threadIdx.x);
+    const QuerySpan span = spans[row];
+    const int count = span.swa_end - span.swa_first;
+    if (thread == 0) {
+        bank.swa_lengths[row] = count;
+        last_live = 0;
+    }
+    if (thread < window)
+        bank.swa_ids[(row * window) + thread] = thread < count ? (row * window) + thread : -1;
+    __syncthreads();
+    int live = 0;
+    for (int i = thread; i < extra_top; i += threads) {
+        const int index =
+            i < plan.top_k ? selected[(static_cast<int64_t>(row) * plan.top_k) + i] : -1;
+        const int physical = physical_id(plan, span, index);
+        bank.global_ids[(static_cast<int64_t>(row) * extra_top) + i] = physical;
+        if (physical >= 0)
+            live = i + 1;
+    }
+    for (int delta = 16; delta > 0; delta /= 2)
+        live = max(live, __shfl_down_sync(0xffffffffU, live, delta));
+    if (thread % 32 == 0 && live > 0)
+        atomicMax(&last_live, live);
+    for (int i = thread; i < count * segments; i += threads) {
+        const int pos = span.swa_first + (i / segments);
+        const auto* record = reinterpret_cast<const uint4*>(swa_record(plan.cache, span, pos));
+        bank.swa_data[(static_cast<int64_t>(row) * window * segments) + i] = record[i % segments];
+    }
+    __syncthreads();
+    if (thread == 0)
+        bank.global_lengths[row] = last_live;
+}
+
+template <typename T, typename U> T* vendor_address(const U* input) {
+    const auto address = reinterpret_cast<CUdeviceptr>(input);
+    return reinterpret_cast<T*>(address);
+}
+
+SparseAttnDecodeParams parameterize(uint4* query, const float* sink, FlashMlaAttention plan,
+                                    OutputBank bank, int extra_top, cudaStream_t stream) {
+    SparseAttnDecodeParams params{};
+    params.b = plan.rows;
+    params.s_q = 1;
+    params.h_q = heads;
+    params.h_kv = 1;
+    params.d_qk = params.d_v = head_width;
+    params.sm_scale = plan.softmax_scale;
+    params.sm_scale_div_log2 = plan.softmax_scale * CUDART_L2E_F;
+    params.num_blocks = plan.rows;
+    params.page_block_size = window;
+    params.topk = window;
+    params.model_type = ModelType::V41;
+    params.extra_model_type = (extra_top != 0) ? ModelType::V41_FP4 : ModelType::V41;
+    params.q = reinterpret_cast<bf16*>(query);
+    params.kv = reinterpret_cast<bf16*>(bank.swa_data);
+    params.indices = bank.swa_ids;
+    params.topk_length = bank.swa_lengths;
+    params.attn_sink = vendor_address<float>(sink);
+    params.lse = bank.lse;
+    params.stride_q_b = params.stride_q_s_q = params.stride_o_b = params.stride_o_s_q =
+        heads * head_width;
+    params.stride_q_h_q = params.stride_o_h_q = head_width;
+    params.stride_kv_block = window * swa_row_bytes;
+    params.stride_kv_row = swa_row_bytes;
+    params.stride_indices_b = params.stride_indices_s_q = window;
+    params.stride_lse_b = params.stride_lse_s_q = heads;
+    if (extra_top != 0) {
+        params.extra_num_blocks = plan.physical_pages;
+        params.extra_page_block_size = plan.cache.page_rows;
+        params.extra_topk = extra_top;
+        params.extra_kv = vendor_address<bf16>(plan.cache.global);
+        params.extra_indices = bank.global_ids;
+        params.extra_topk_length = bank.global_lengths;
+        params.stride_extra_kv_block = plan.cache.page_rows * global_row_bytes;
+        params.stride_extra_kv_row = global_row_bytes;
+        params.stride_extra_indices_b = params.stride_extra_indices_s_q = extra_top;
+    }
+    params.stream = stream;
+    return params;
+}
+
+bool aligned(const void* data) {
+    return reinterpret_cast<uintptr_t>(data) % 16 == 0;
+}
+
+bool valid_cache(FlashMlaAttention plan) {
+    const auto& cache = plan.cache;
+    if ((cache.swa_ring == nullptr) && (cache.swa_chunk == nullptr))
+        return false;
+    if (!aligned(cache.swa_ring) || !aligned(cache.swa_chunk))
+        return false;
+    return plan.top_k == 0 ||
+           ((cache.global != nullptr) && aligned(cache.global) && (cache.pages != nullptr) &&
+            plan.physical_pages > 0 && cache.page_rows > 0 &&
+            cache.page_rows <= std::numeric_limits<int32_t>::max() / global_row_bytes &&
+            static_cast<int64_t>(plan.physical_pages) * cache.page_rows <=
+                std::numeric_limits<int32_t>::max());
+}
+
+constexpr int group_heads = 8;
+constexpr int rope_width = 64;
+constexpr int quant_group = 32;
+constexpr int q_chunk = 16;
+constexpr int head_elements = heads * head_width;
+constexpr int head_scales = head_elements / quant_group;
+constexpr size_t scale_words_per_row = head_scales / sizeof(uint32_t);
+
+struct PrefillBank {
+    bf16* kv;
+    int32_t* indices;
+    int32_t* lengths;
+    float* lse;
+    float* max_logits;
+    int32_t width;
+};
+
+struct FusedBank {
+    uint4* query;
+    int64_t* positions;
+    uint8_t* values;
+    uint32_t* scales;
+    void* cache;
+    int32_t scale_stride;
+};
+
+int32_t prefill_width(int32_t top_k) {
+    return ((window + top_k + window - 1) / window) * window;
+}
+
+size_t prefill_workspace(int32_t rows, int32_t width) {
+    return static_cast<size_t>(rows) *
+           ((static_cast<size_t>(width) * ((head_width * sizeof(bf16)) + sizeof(int32_t))) +
+            sizeof(int32_t) + (2ULL * heads * sizeof(float)));
+}
+
+PrefillBank prefill_at(void* scratch, int32_t rows, int32_t width) {
+    auto* kv = static_cast<bf16*>(scratch);
+    auto* indices =
+        reinterpret_cast<int32_t*>(kv + (static_cast<size_t>(rows) * width * head_width));
+    auto* lengths = indices + (static_cast<int64_t>(rows) * width);
+    auto* lse = reinterpret_cast<float*>(lengths + rows);
+    return {kv, indices, lengths, lse, lse + (static_cast<int64_t>(rows) * heads), width};
+}
+
+size_t aligned_bytes(size_t bytes) {
+    return (bytes + 255) & ~size_t{255};
+}
+
+int32_t scale_rows(int32_t rows) {
+    return ((rows + 3) / 4) * 4;
+}
+
+__global__ void rotary_rows(const int32_t* positions, const float* inv_freq, float* cos_sin,
+                            int32_t rows) {
+    constexpr int32_t pairs = rope_width / 2;
+    const int64_t position = (static_cast<int64_t>(blockIdx.x) * threads) + threadIdx.x;
+    const int64_t row = position / pairs;
+    if (row >= rows)
+        return;
+    const auto pair = static_cast<int32_t>(position % pairs);
+    const float angle = static_cast<float>(positions[row]) * inv_freq[pair];
+    sincosf(angle, cos_sin + (row * rope_width) + pairs + pair,
+            cos_sin + (row * rope_width) + pair);
+}
+
+FusedBank fused_at(void* scratch, int32_t rows) {
+    auto* query = static_cast<uint4*>(scratch);
+    auto* positions =
+        reinterpret_cast<int64_t*>(query + (static_cast<size_t>(rows) * head_elements / 8));
+    auto* values = reinterpret_cast<uint8_t*>(positions) +
+                   aligned_bytes(static_cast<size_t>(rows) * sizeof(int64_t));
+    auto* scales =
+        reinterpret_cast<uint32_t*>(values + (static_cast<size_t>(rows) * head_elements));
+    return {
+        query,
+        positions,
+        values,
+        scales,
+        scales + (static_cast<size_t>(scale_rows(rows)) * scale_words_per_row),
+        scale_rows(rows),
+    };
+}
+
+__global__ void permute_query(const uint4* query, const int32_t* positions, FusedBank bank) {
+    constexpr int chunks_per_head = head_width / q_chunk;
+    constexpr int vectors_per_chunk = q_chunk * sizeof(bf16) / sizeof(uint4);
+    const auto row = static_cast<int32_t>(blockIdx.x);
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    constexpr int vectors_per_row = head_elements * sizeof(bf16) / sizeof(uint4);
+    const auto* source = query + (static_cast<int64_t>(row) * vectors_per_row);
+    auto* destination = bank.query + (static_cast<int64_t>(row) * vectors_per_row);
+    if (thread == 0)
+        bank.positions[row] = (positions != nullptr) ? positions[row] : row;
+    for (int32_t v = thread; v < vectors_per_row; v += threads) {
+        const int32_t h = v / (chunks_per_head * vectors_per_chunk);
+        const int32_t chunk = (v / vectors_per_chunk) % chunks_per_head;
+        const int32_t basis = ((chunk * heads) + h) * vectors_per_chunk;
+        destination[basis + (v % vectors_per_chunk)] = source[v];
+    }
+}
+
+__global__ void restore_projection_layout(FusedBank bank, FlashMlaPackedActivation output) {
+    const auto row = static_cast<int32_t>(blockIdx.x);
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    const auto* source = reinterpret_cast<const uint4*>(bank.values) +
+                         (static_cast<int64_t>(row) * head_elements / 16);
+    auto* destination =
+        reinterpret_cast<uint4*>(output.values) + (static_cast<int64_t>(row) * head_elements / 16);
+    auto* scales = output.scales + (static_cast<int64_t>(row) * head_scales);
+    constexpr int32_t group_chunks = group_heads * head_width / quant_group;
+    for (int32_t block = thread; block < head_scales; block += threads) {
+        const int32_t group = block / group_chunks;
+        const int32_t h = (block / (head_width / quant_group)) % group_heads;
+        const int32_t d = block % (head_width / quant_group);
+        const int32_t permuted = (group * group_chunks) + (d * group_heads) + h;
+        const auto source_pair = static_cast<int64_t>(permuted) * 2;
+        const auto destination_pair = static_cast<int64_t>(block) * 2;
+        destination[destination_pair] = source[source_pair];
+        destination[destination_pair + 1] = source[source_pair + 1];
+        const int64_t index = (static_cast<int64_t>(permuted / 4) * bank.scale_stride) + row;
+        scales[block] = reinterpret_cast<const uint8_t*>(bank.scales + index)[permuted % 4];
+    }
+}
+
+__device__ float fp8(uint8_t data) {
+    const __half value = __nv_cvt_fp8_to_halfraw(data, __NV_E4M3);
+    return __half2float(value);
+}
+
+__device__ __nv_bfloat162 prefill_pair(const uint8_t* record, int32_t d, bool global) {
+    if (global) {
+        const __half2 values = __nv_cvt_fp4x2_to_halfraw2(record[d / 2], __NV_E2M1);
+        const auto f = __half22float2(values);
+        const auto scale = fp8(record[(head_width / 2) + (d / 16)]);
+        return __floats2bfloat162_rn(f.x * scale, f.y * scale);
+    }
+    const auto bits = *reinterpret_cast<const uint16_t*>(record + d);
+    const __half2 values = __nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3);
+    const auto f = __half22float2(values);
+    const auto scale = __uint_as_float(static_cast<uint32_t>(record[head_width + (d / 32)]) << 23U);
+    return __floats2bfloat162_rn(f.x * scale, f.y * scale);
+}
+
+__global__ void gather_prefill(FlashMlaAttention plan, const QuerySpan* spans,
+                               const int32_t* selected, PrefillBank bank) {
+    const auto row = static_cast<int32_t>(blockIdx.x);
+    const auto column = static_cast<int32_t>(blockIdx.y);
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    const auto span = spans[row];
+    const int32_t top = min(span.global_visible, plan.top_k);
+    const int32_t length = top + span.swa_end - span.swa_first;
+    const int32_t slot = (row * bank.width) + column;
+    if (thread == 0 && column == 0)
+        bank.lengths[row] = length;
+    const uint8_t* record = nullptr;
+    const bool global = column < top;
+    if (global) {
+        const auto physical =
+            physical_id(plan, span, selected[(static_cast<int64_t>(row) * plan.top_k) + column]);
+        if (physical >= 0)
+            record = plan.cache.global + (static_cast<int64_t>(physical) * global_row_bytes);
+    } else if (column < length) {
+        record = swa_record(plan.cache, span, span.swa_first + column - top);
+    }
+    if (thread == 0)
+        bank.indices[slot] = (record != nullptr) ? slot : -1;
+    if (record != nullptr) {
+        auto* output =
+            reinterpret_cast<__nv_bfloat162*>(bank.kv) + (static_cast<int64_t>(slot) * threads);
+        output[thread] = prefill_pair(record, thread * 2, global);
+    }
+}
+
+using DecodeParams = fused::ParamT<SparseAttnFwdMode::Decode>;
+using PrefillParams = fused::ParamT<SparseAttnFwdMode::Prefill>;
+
+template <typename Params>
+void setup_fused(Params& params, FusedBank bank, const float* cos_sin, int32_t num_sm) {
+    params.q = reinterpret_cast<bf16*>(bank.query);
+    params.num_sm = num_sm;
+    params.token_positions = bank.positions;
+    params.rope_dim = rope_width;
+    params.cos_sin_cache = vendor_address<float>(cos_sin);
+    params.n_wv_group = heads / group_heads;
+    params.wv_group_size = group_heads;
+    params.num_per_channels = quant_group;
+    params.use_tma_aligned_col_major_sf = true;
+    params.round_sf = true;
+    params.use_packed_ue8m0 = true;
+    params.out_fp8 = reinterpret_cast<fp8_e4m3*>(bank.values);
+    params.out_sf = bank.scales;
+    params.stride_out_sf_wv_group =
+        (group_heads * head_width / quant_group / 4) * bank.scale_stride;
+    params.stride_out_sf_head_dim = bank.scale_stride;
+}
+
+void fused_decode(const float* sink, FlashMlaAttention plan, FusedBank bank, OutputBank kv,
+                  const float* cos_sin, int32_t num_sm, cudaStream_t stream) {
+    const int32_t extra = padded_top(plan.top_k);
+    DecodeParams params{};
+    static_cast<SparseAttnDecodeParams&>(params) =
+        parameterize(bank.query, sink, plan, kv, extra, stream);
+    params.b = 1;
+    params.s_q = plan.rows;
+    params.stride_indices_b = params.stride_extra_indices_b = 0;
+    params.stride_q_b = params.stride_o_b = params.stride_lse_b = 0;
+    setup_fused(params, bank, cos_sin, num_sm);
+    if (extra != 0) {
+        fused::run_fused_norm_rope_attn_rope_cast_fwd_kernel<fused::Config{
+            SparseAttnFwdMode::Decode,
+            ModelType::V41,
+            ModelType::V41_FP4,
+            heads,
+            false,
+        }>(params);
+    } else {
+        fused::run_fused_norm_rope_attn_rope_cast_fwd_kernel<fused::Config{
+            SparseAttnFwdMode::Decode,
+            ModelType::V41,
+            ModelType::V41,
+            heads,
+            false,
+        }>(params);
+    }
+}
+
+void fused_prefill(const float* sink, FlashMlaAttention plan, FusedBank bank, PrefillBank kv,
+                   const float* cos_sin, int32_t num_sm, cudaStream_t stream) {
+    PrefillParams params{};
+    params.s_q = plan.rows;
+    params.s_kv = plan.rows * kv.width;
+    params.h_q = heads;
+    params.h_kv = 1;
+    params.d_qk = params.d_v = head_width;
+    params.topk = kv.width;
+    params.sm_scale = plan.softmax_scale;
+    params.sm_scale_div_log2 = plan.softmax_scale * CUDART_L2E_F;
+    params.kv = kv.kv;
+    params.indices = kv.indices;
+    params.attn_sink = vendor_address<float>(sink);
+    params.topk_length = kv.lengths;
+    params.stride_q_s_q = head_elements;
+    params.stride_q_h_q = head_width;
+    params.stride_kv_s_kv = params.stride_kv_h_kv = head_width;
+    params.stride_indices_s_q = params.stride_indices_h_kv = kv.width;
+    params.lse = kv.lse;
+    params.max_logits = kv.max_logits;
+    params.mode = SparseAttnFwdMode::Prefill;
+    params.stream = stream;
+    setup_fused(params, bank, cos_sin, num_sm);
+    fused::run_fused_norm_rope_attn_rope_cast_fwd_kernel<fused::Config{
+        SparseAttnFwdMode::Prefill,
+        ModelType::V41,
+        ModelType::V41,
+        heads,
+        false,
+    }>(params);
+}
+
+cudaError_t multiprocessors(int32_t* count) {
+    int device = -1;
+    if (auto status = cudaGetDevice(&device); status != cudaSuccess)
+        return status;
+    return cudaDeviceGetAttribute(count, cudaDevAttrMultiProcessorCount, device);
+}
+
+size_t decode_workspace(int32_t rows, int32_t top_k) {
+    if (rows <= 0 || rows > std::numeric_limits<int32_t>::max() / window || top_k < 0 ||
+        top_k > max_index_topk)
+        return 0;
+    const auto indices = static_cast<size_t>(window + padded_top(top_k) + 2) * sizeof(int32_t);
+    return static_cast<size_t>(rows) *
+           ((static_cast<size_t>(window) * swa_row_bytes) + indices + (heads * sizeof(float)));
+}
+
+}
+
+size_t flashmla_fused_workspace(int32_t rows, int32_t top_k, FlashMlaMode mode) {
+    if (mode != FlashMlaMode::decode && mode != FlashMlaMode::prefill)
+        return 0;
+    const size_t decode = decode_workspace(rows, top_k);
+    if (decode == 0)
+        return 0;
+    const int32_t width = prefill_width(top_k);
+    if (rows > std::numeric_limits<int32_t>::max() / width)
+        return 0;
+    const size_t cache = mode == FlashMlaMode::decode ? decode : prefill_workspace(rows, width);
+    const size_t tensors =
+        (static_cast<size_t>(rows) * head_elements * (sizeof(bf16) + sizeof(uint8_t))) +
+        aligned_bytes(static_cast<size_t>(rows) * sizeof(int64_t)) +
+        (static_cast<size_t>(scale_rows(rows)) * head_scales);
+    return tensors + cache;
+}
+
+cudaError_t flashmla_rotary_rows(const int32_t* absolute_positions, const float* inv_freq,
+                                 float* cos_sin, int32_t rows, cudaStream_t stream) {
+    if (rows == 0)
+        return cudaSuccess;
+    if (rows < 0 || (absolute_positions == nullptr) || (inv_freq == nullptr) ||
+        (cos_sin == nullptr))
+        return cudaErrorInvalidValue;
+    constexpr int32_t rows_per_block = threads / (rope_width / 2);
+    rotary_rows<<<((rows - 1) / rows_per_block) + 1, threads, 0, stream>>>(absolute_positions,
+                                                                           inv_freq, cos_sin, rows);
+    return cudaPeekAtLastError();
+}
+
+cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const QuerySpan* spans,
+                           FlashMlaIndices indices, const float* cos_sin,
+                           FlashMlaPackedActivation output, FlashMlaAttention plan,
+                           FlashMlaMode mode, void* workspace, cudaStream_t stream) {
+    if (plan.rows == 0)
+        return cudaSuccess;
+    if (flashmla_fused_workspace(plan.rows, plan.top_k, mode) == 0 || !(plan.softmax_scale > 0) ||
+        (unrotated_query == nullptr) || (sink == nullptr) || (spans == nullptr) ||
+        (cos_sin == nullptr) || (output.values == nullptr) || (output.scales == nullptr) ||
+        (workspace == nullptr) || !valid_cache(plan) || !aligned(unrotated_query) ||
+        !aligned(output.values) || !aligned(workspace) ||
+        ((plan.top_k != 0) && (indices.selected == nullptr))) {
+        return cudaErrorInvalidValue;
+    }
+    int32_t num_sm = 0;
+    if (auto status = multiprocessors(&num_sm); status != cudaSuccess)
+        return status;
+    const auto bank = fused_at(workspace, plan.rows);
+    permute_query<<<plan.rows, threads, 0, stream>>>(static_cast<const uint4*>(unrotated_query),
+                                                     indices.positions, bank);
+    if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
+        return status;
+    if (mode == FlashMlaMode::decode) {
+        const int32_t extra = padded_top(plan.top_k);
+        const auto kv = bank_at(bank.cache, plan.rows, extra);
+        page_stream<<<plan.rows, threads, 0, stream>>>(plan, spans, indices.selected, kv, extra);
+        if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
+            return status;
+        fused_decode(sink, plan, bank, kv, cos_sin, num_sm, stream);
+    } else {
+        const auto kv = prefill_at(bank.cache, plan.rows, prefill_width(plan.top_k));
+        const dim3 grid(plan.rows, kv.width);
+        gather_prefill<<<grid, threads, 0, stream>>>(plan, spans, indices.selected, kv);
+        if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
+            return status;
+        fused_prefill(sink, plan, bank, kv, cos_sin, num_sm, stream);
+    }
+    if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
+        return status;
+    restore_projection_layout<<<plan.rows, threads, 0, stream>>>(bank, output);
+    return cudaPeekAtLastError();
+}
+
+}

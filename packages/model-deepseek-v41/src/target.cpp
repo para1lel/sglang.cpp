@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/target.h"
 
+#include "sglang/model_deepseek_v41/detail/score.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/dspark/model.h"
 #include "sglang/model_deepseek_v41/engram/engram.h"
@@ -38,7 +39,7 @@ struct ScoreHead {
     ScoreHead& operator=(const ScoreHead&) = delete;
     ScoreHead(ScoreHead&&) = delete;
     ScoreHead& operator=(ScoreHead&&) = delete;
-    void project(const void* input, float* output, int32_t rows) const;
+    void project(const void* input, void* output, int32_t rows) const;
 
     int device;
     Matrix weight;
@@ -71,13 +72,13 @@ ScoreHead::~ScoreHead() {
     }
 }
 
-void ScoreHead::project(const void* input, float* output, int32_t rows) const {
+void ScoreHead::project(const void* input, void* output, int32_t rows) const {
     const float alpha = 1.0F;
     const float beta = 0.0F;
     check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, vocabulary, rows, hidden_width,
                             &alpha, weight.data, CUDA_R_16BF, hidden_width, input, CUDA_R_16BF,
-                            hidden_width, &beta, output, CUDA_R_32F, vocabulary, CUBLAS_COMPUTE_32F,
-                            CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            hidden_width, &beta, output, CUDA_R_16BF, vocabulary,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "Project DeepSeek target logits");
 }
 
@@ -126,6 +127,7 @@ struct RankState {
     DeviceBuffer score_hidden;
     DeviceBuffer score_mix;
     DeviceBuffer score_residual;
+    DeviceBuffer score_bf16;
     DeviceBuffer score_logits;
     std::unique_ptr<void, PinnedRelease> host_scores;
     bool scores_pending = false;
@@ -231,7 +233,9 @@ float* RankState::launch_logits(std::span<const int32_t> selected,
     score_residual.reserve(device, count * row_bytes * hc_streams);
     score_hidden.reserve(device, count * row_bytes);
     score_mix.reserve(device, static_cast<size_t>(count) * hc_coefficients * sizeof(float));
-    score_logits.reserve(device, selected.size() * vocabulary * sizeof(float));
+    const size_t score_elements = selected.size() * vocabulary;
+    score_bf16.reserve(device, score_elements * sizeof(uint16_t));
+    score_logits.reserve(device, score_elements * sizeof(float));
     check_cuda(cudaMemcpyAsync(score_rows.data(), staging, selected.size_bytes(),
                                cudaMemcpyHostToDevice, active),
                "Upload target output rows");
@@ -249,7 +253,9 @@ float* RankState::launch_logits(std::span<const int32_t> selected,
                         rms_epsilon, active),
                "Normalize target outputs");
     auto* const logits = static_cast<float*>(score_logits.data());
-    head.project(score_hidden.data(), logits, count);
+    head.project(score_hidden.data(), score_bf16.data(), count);
+    check_cuda(widen_target_scores(score_bf16.data(), logits, count, active),
+               "Widen DeepSeek target logits for sampling");
     auto* destination = reinterpret_cast<float*>(staging + indices_bytes);
     for (const auto& range : host_ranges) {
         const size_t elements = range.count * vocabulary;
@@ -290,7 +296,7 @@ size_t RankState::device_bytes() const noexcept {
     size_t bytes = attention.device_bytes() + ids.size() + history.size() + residual.size() +
                    input.size() + output.size() + previous.size() + current.size() +
                    score_rows.size() + score_residual.size() + score_hidden.size() +
-                   score_mix.size() + score_logits.size() + ffn.device_bytes() +
+                   score_mix.size() + score_bf16.size() + score_logits.size() + ffn.device_bytes() +
                    head.workspace.size();
     for (const auto& tap : taps)
         bytes += tap.size();
@@ -421,6 +427,10 @@ std::array<DraftModel*, dep_ranks> TargetModel::draft() const noexcept {
     for (size_t rank = 0; rank < result.size(); ++rank)
         result[rank] = state_->ranks[rank]->draft.get();
     return result;
+}
+
+AttentionMemory TargetModel::attention_memory(int32_t rank) const noexcept {
+    return state_->ranks[rank]->attention.memory();
 }
 
 size_t TargetModel::device_bytes() const noexcept {

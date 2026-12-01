@@ -54,6 +54,7 @@ class TargetModel {
     void commit(int32_t rank, std::span<const int32_t> ends,
                 std::span<const TargetContext> contexts);
     std::array<DraftModel*, dep_ranks> draft() const noexcept;
+    AttentionMemory attention_memory(int32_t rank) const noexcept;
     size_t device_bytes() const noexcept;
     void synchronize() const;
 

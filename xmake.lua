@@ -16,6 +16,12 @@ option("deepseek-v41")
     set_description("Build the native DeepSeek-V4.1-Flash DEP4 serving composition")
 option_end()
 
+option("deepseek_v41_fused_attention")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Use the AOT FlashMLA and packed projections for DeepSeek-V4.1-Flash")
+option_end()
+
 option("chat-cpu-clock")
     set_default(false)
     set_showmenu(true)

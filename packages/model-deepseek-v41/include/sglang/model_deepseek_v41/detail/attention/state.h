@@ -3,6 +3,10 @@
 #include "sglang/model_deepseek_v41/attention/target_attention.h"
 #include "sglang/model_deepseek_v41/device.h"
 
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    #include "sglang/ops/deepseek_v41_flashmla.h"
+#endif
+
 #include <array>
 #include <vector>
 
@@ -92,10 +96,20 @@ struct AttentionEmission {
     AttentionMetadata<int32_t> positions;
 };
 
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+struct AttentionModeRange {
+    int32_t end;
+    FlashMlaMode mode;
+};
+#endif
+
 struct AttentionPlan {
     std::vector<AttentionBatchLane> lanes;
     std::vector<FreshRange> fresh;
     std::vector<CandidateRange> candidate_ranges;
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    std::vector<AttentionModeRange> mode_ranges;
+#endif
     AttentionMetadata<int32_t> positions;
     AttentionMetadata<int32_t> pages;
     std::array<AttentionMetadata<QuerySpan>, 2> spans;
@@ -113,6 +127,9 @@ struct AttentionPlan {
 
     int32_t rows() const noexcept;
     void append_candidates(const AttentionLane& lane);
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    void append_mode(const AttentionLane& lane);
+#endif
     int32_t max_candidate_width() const noexcept;
     void reset();
     void upload(int device, cudaStream_t stream);
@@ -137,6 +154,12 @@ struct AttentionWorkspace {
     DeviceBuffer selection_scratch;
     DeviceBuffer selected;
     DeviceBuffer candidates;
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    std::array<DeviceBuffer, 2> rotary_rows;
+    DeviceBuffer fused_scratch;
+    DeviceBuffer attended_scales;
+    DeviceBuffer output_a_scales;
+#endif
 
     size_t device_bytes() const noexcept;
 };
@@ -145,6 +168,12 @@ struct AttentionLayer {
     int32_t layer;
     int32_t owner;
     int32_t top_k;
+};
+
+struct AttentionRecords {
+    CacheView cache;
+    const QuerySpan* spans;
+    const int32_t* selected;
 };
 
 struct AttentionTile {
@@ -173,9 +202,16 @@ struct TargetAttentionState {
                     int32_t count, cudaStream_t stream);
     void select(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);
     void attend(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);
+    AttentionRecords records(const AttentionLayer& attention, int32_t row) const noexcept;
+    void project_output(const AttentionLayer& attention, const AttentionTile& batch,
+                        cudaStream_t stream);
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    void reserve_fused(size_t rows, size_t tile);
+#endif
     void commit(std::span<const int32_t> ends, cudaStream_t stream);
     void plan_commit(std::span<const int32_t> ends);
     size_t device_bytes() const noexcept;
+    AttentionMemory memory() const noexcept;
 
     uint8_t* ring_at(int32_t layer) const noexcept;
     uint8_t* staged_window_at(int32_t layer) const noexcept;

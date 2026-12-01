@@ -121,8 +121,12 @@ void TargetAttentionState::reserve() {
                                plan.window_sources.host.size() * target_layers * swa_row_bytes);
     work.query_a.reserve(device, tile * query_rank * bf16_bytes);
     work.query_b.reserve(device, tile * query_heads * head_width * bf16_bytes);
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    reserve_fused(rows, tile);
+#else
     work.attended.reserve(device, std::max(rows, tile * query_heads) * head_width * bf16_bytes);
     work.output_a.reserve(device, tile * output_groups * output_rank * bf16_bytes);
+#endif
     work.latent.reserve(device, fresh_rows * head_width * bf16_bytes);
     work.pair_values.reserve(device, pair_rows * head_width * sizeof(float));
     work.pair_gates.reserve(device, pair_rows * head_width * sizeof(float));
@@ -150,6 +154,29 @@ void TargetAttentionState::reserve() {
     work.candidates.reserve(device, plan.candidate_elements * sizeof(int32_t));
 }
 
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+void TargetAttentionState::reserve_fused(size_t rows, size_t tile) {
+    const auto attended_width = query_heads * head_width;
+    const auto projected_width = output_groups * output_rank;
+    constexpr int32_t block_width = 32;
+    work.attended.reserve(device, std::max(rows * head_width * bf16_bytes, tile * attended_width));
+    work.attended_scales.reserve(device, tile * (attended_width / block_width));
+    work.output_a.reserve(device, tile * projected_width);
+    work.output_a_scales.reserve(device, tile * (projected_width / block_width));
+    for (auto& buffer : work.rotary_rows)
+        buffer.reserve(device, rows * rotary_width * sizeof(float));
+    const auto top_k = std::min(max_index_topk, plan.max_visible[0]);
+    size_t scratch_bytes = 0;
+    int32_t start = 0;
+    for (const auto& range : plan.mode_ranges) {
+        const auto count = std::min(static_cast<int32_t>(tile), range.end - start);
+        scratch_bytes = std::max(scratch_bytes, flashmla_fused_workspace(count, top_k, range.mode));
+        start = range.end;
+    }
+    work.fused_scratch.reserve(device, scratch_bytes);
+}
+#endif
+
 const float* TargetAttentionState::frequencies(int32_t owner) const noexcept {
     return static_cast<const float*>(rope_frequencies.data()) + (owner >= 0 ? rotary_width / 2 : 0);
 }
@@ -165,10 +192,24 @@ uint8_t* TargetAttentionState::staged_window_at(int32_t layer) const noexcept {
 }
 
 size_t AttentionWorkspace::device_bytes() const noexcept {
-    return ring.size() + window.size() + staged_window.size() + query_a.size() + query_b.size() +
-           attended.size() + output_a.size() + latent.size() + pair_values.size() +
-           pair_gates.size() + index_vectors.size() + index_queries.size() + index_weights.size() +
-           scores.size() + selection_scratch.size() + selected.size() + candidates.size();
+    const auto bytes = ring.size() + window.size() + staged_window.size() + query_a.size() +
+                       query_b.size() + attended.size() + output_a.size() + latent.size() +
+                       pair_values.size() + pair_gates.size() + index_vectors.size() +
+                       index_queries.size() + index_weights.size() + scores.size() +
+                       selection_scratch.size() + selected.size() + candidates.size();
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    return bytes + rotary_rows[0].size() + rotary_rows[1].size() + fused_scratch.size() +
+           attended_scales.size() + output_a_scales.size();
+#else
+    return bytes;
+#endif
+}
+
+AttentionMemory TargetAttentionState::memory() const noexcept {
+    size_t pages = 0;
+    for (const auto& owner : owners)
+        pages += owner.global.size() + owner.keys.size();
+    return {work.ring.size(), work.window.size(), work.staged_window.size(), pages};
 }
 
 size_t TargetAttentionState::device_bytes() const noexcept {
@@ -208,4 +249,7 @@ size_t TargetAttention::device_bytes() const noexcept {
     return state_->device_bytes();
 }
 
+AttentionMemory TargetAttention::memory() const noexcept {
+    return state_->memory();
+}
 }

@@ -104,45 +104,64 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
     }
 }
 
-void TargetAttentionState::attend(const AttentionLayer& attention, const AttentionTile& batch,
-                                  cudaStream_t stream) {
-    const auto [layer, owner_id, top_k] = attention;
-    const auto [input, output, row, count] = batch;
-    const auto& weights = layers[layer];
-    const auto* positions = plan.positions.data() + row;
-    const auto* coefficients = frequencies(owner_id);
-    void* qr = work.query_a.data();
-    void* query = work.query_b.data();
-    void* attended = work.attended.data();
-    void* projected = work.output_a.data();
-    check_cuda(linear(input, weights.query_a, qr, count, Scalar::bf16, Scalar::bf16, stream),
-               "Project target query rank");
-    check_cuda(rms_norm(qr, weights.query_norm, qr, count, query_rank, rms_epsilon, stream),
-               "Normalize target query rank");
-    if (top_k != 0 && indexes_at(layer))
-        select(attention, batch, stream);
-    check_cuda(linear(qr, weights.query_b, query, count, Scalar::bf16, Scalar::bf16, stream),
-               "Project target queries");
-    check_cuda(rope(query, coefficients, positions, count, query_heads, head_width, rotary_width,
-                    false, stream),
-               "Rotate target queries");
+AttentionRecords TargetAttentionState::records(const AttentionLayer& attention,
+                                               int32_t row) const noexcept {
     CacheView cache{
-        ring_at(layer), static_cast<const uint8_t*>(work.window.data()), nullptr, nullptr, 0,
+        ring_at(attention.layer),
+        static_cast<const uint8_t*>(work.window.data()),
+        nullptr,
+        nullptr,
+        0,
     };
     const int32_t* selected = nullptr;
     int32_t ratio = 1;
-    if (top_k != 0) {
-        const auto& owner = owners[owner_id];
-        ratio = cache_ratio(owner_id);
+    if (attention.top_k != 0) {
+        const auto& owner = owners[attention.owner];
+        ratio = cache_ratio(attention.owner);
         cache.global = static_cast<const uint8_t*>(owner.global.data());
         cache.pages = plan.pages.data();
         cache.page_rows = owner.page_rows;
-        selected =
-            static_cast<const int32_t*>(work.selected.data()) + (static_cast<size_t>(row) * top_k);
+        selected = static_cast<const int32_t*>(work.selected.data()) +
+                   (static_cast<size_t>(row) * attention.top_k);
     }
+    return {cache, plan.spans[ratio - 1].data() + row, selected};
+}
+
+void TargetAttentionState::attend(const AttentionLayer& attention, const AttentionTile& batch,
+                                  cudaStream_t stream) {
+    const auto& weights = layers[attention.layer];
+    const auto count = batch.count;
+    void* qr = work.query_a.data();
+    check_cuda(linear(batch.input, weights.query_a, qr, count, Scalar::bf16, Scalar::bf16, stream),
+               "Project target query rank");
+    check_cuda(rms_norm(qr, weights.query_norm, qr, count, query_rank, rms_epsilon, stream),
+               "Normalize target query rank");
+    if (attention.top_k != 0 && indexes_at(attention.layer))
+        select(attention, batch, stream);
+    check_cuda(
+        linear(qr, weights.query_b, work.query_b.data(), count, Scalar::bf16, Scalar::bf16, stream),
+        "Project target queries");
+    project_output(attention, batch, stream);
+}
+
+#ifndef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+void TargetAttentionState::project_output(const AttentionLayer& attention,
+                                          const AttentionTile& batch, cudaStream_t stream) {
+    const auto [layer, owner_id, top_k] = attention;
+    const auto& weights = layers[layer];
+    const auto count = batch.count;
+    const auto* positions = plan.positions.data() + batch.row;
+    const auto* coefficients = frequencies(owner_id);
+    void* query = work.query_b.data();
+    void* attended = work.attended.data();
+    void* projected = work.output_a.data();
+    check_cuda(rope(query, coefficients, positions, count, query_heads, head_width, rotary_width,
+                    false, stream),
+               "Rotate target queries");
+    const auto [cache, spans, selected] = records(attention, batch.row);
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_width));
-    check_cuda(sparse_attention(query, weights.sink, plan.spans[ratio - 1].data() + row, cache,
-                                selected, attended, count, query_heads, top_k, scale, stream),
+    check_cuda(sparse_attention(query, weights.sink, spans, cache, selected, attended, count,
+                                query_heads, top_k, scale, stream),
                "Attend over target sliding-window and sparse KV");
     check_cuda(rope(attended, coefficients, positions, count, query_heads, head_width, rotary_width,
                     true, stream),
@@ -153,10 +172,53 @@ void TargetAttentionState::attend(const AttentionLayer& attention, const Attenti
     }
     check_cuda(grouped_linear(attended, weights.output_a, projected, count, output_groups, stream),
                "Project grouped target attention output");
-    check_cuda(
-        linear(projected, weights.output_b, output, count, Scalar::bf16, Scalar::bf16, stream),
-        "Project target attention output");
+    check_cuda(linear(projected, weights.output_b, batch.output, count, Scalar::bf16, Scalar::bf16,
+                      stream),
+               "Project target attention output");
 }
+#else
+void TargetAttentionState::project_output(const AttentionLayer& attention,
+                                          const AttentionTile& batch, cudaStream_t stream) {
+    const auto [layer, owner_id, top_k] = attention;
+    const auto& weights = layers[layer];
+    const auto count = batch.count;
+    const auto* rotary = static_cast<const float*>(work.rotary_rows[owner_id >= 0 ? 1 : 0].data());
+    const auto* query = static_cast<const uint8_t*>(work.query_b.data());
+    auto* attended = static_cast<uint8_t*>(work.attended.data());
+    auto* scales = static_cast<uint8_t*>(work.attended_scales.data());
+    auto* projected = static_cast<uint8_t*>(work.output_a.data());
+    auto* projected_scales = static_cast<uint8_t*>(work.output_a_scales.data());
+    constexpr int32_t width = query_heads * head_width;
+    constexpr int32_t scale_width = width / 32;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(head_width));
+
+    auto range =
+        std::ranges::upper_bound(plan.mode_ranges, batch.row, {}, &AttentionModeRange::end);
+    for (int32_t start = 0; start < count; ++range) {
+        const auto row = batch.row + start;
+        const auto run_rows = std::min(count - start, range->end - row);
+        const auto [cache, spans, selected] = records(attention, row);
+        const auto offset = static_cast<size_t>(start) * width;
+        const auto rope_offset = static_cast<size_t>(row) * rotary_width;
+        const FlashMlaPackedActivation packed{
+            attended + offset,
+            scales + (static_cast<size_t>(start) * scale_width),
+        };
+        check_cuda(flashmla_fused(query + (offset * bf16_bytes), weights.sink, spans,
+                                  {selected, nullptr}, rotary + rope_offset, packed,
+                                  {cache, page_capacity, run_rows, top_k, scale}, range->mode,
+                                  work.fused_scratch.data(), stream),
+                   "Run fused target sparse attention");
+        start += run_rows;
+    }
+    check_cuda(grouped_linear_mxfp8(attended, scales, weights.output_a, projected, projected_scales,
+                                    count, output_groups, stream),
+               "Project grouped packed target attention output");
+    check_cuda(
+        linear_mxfp8(projected, projected_scales, weights.output_b, batch.output, count, stream),
+        "Project packed target attention output");
+}
+#endif
 
 void TargetAttentionState::forward(int32_t layer, const void* input, void* output,
                                    cudaStream_t stream) {

@@ -109,6 +109,7 @@ class Session {
     TargetModel model_;
     std::array<std::vector<std::optional<Request>>, dep_ranks> requests_;
     std::array<RankWave, dep_ranks> waves_;
+    std::array<bool, dep_ranks> first_wave_reported_{};
     std::array<bool, dep_ranks> full_width_reported_{};
     Sampler sampler_;
     std::vector<float> target_probabilities_;

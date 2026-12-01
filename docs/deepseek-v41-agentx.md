@@ -76,20 +76,9 @@ Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launch
 
 ### Start the native arm
 
-Build in the locked managed Pixi environment. Use an isolated build output for the native Release. [Host build prerequisites](../README.md#build-on-the-project-host)
+Build the native Release in the locked managed Pixi environment using the [DeepSeek build instructions](../packages/model-deepseek-v41/docs/README.md#build-and-install). Use `build/deepseek-v41` and the default fused FlashMLA build option. Retain the pinned vendor identities and the FlashMLA archive checksum receipt with the native build evidence.
 
-```bash
-host() {
-    pixi run --locked --manifest-path /data1/shared/dongwu.chen/pixi.toml \
-        --environment default "$@"
-}
-bash tools/toolchain-xmake.sh --install
-host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build/deepseek-v41 \
-    --qwen=n --deepseek-v41=y --cuda="$CONDA_PREFIX"'
-host xmake build -P . -y sglang-server
-```
-
-Use the server and manifest from that build. Keep shared command-line arguments enabled in the generated manifest. Execute the launcher in one terminal. Save its command receipt and output.
+Use the server and manifest from that build. Keep shared command-line arguments enabled in the generated manifest. Use four B200s that meet the [MegaMoE device and peer-atomic requirements](../packages/model-deepseek-v41/docs/README.md#runtime-path). Execute the launcher in one terminal. Save its command receipt and output.
 
 ```bash
 bash benchmarks/agentx/serve-hbm.sh native-deepseek-v41 17384 \
@@ -105,6 +94,8 @@ Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check th
 | Rank state | Four `internal_states` entries. Each has `effective_max_running_requests_per_dp=24`. |
 
 Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" -->
+
+The default packed cache holds 56,552 pages per rank at 256 tokens and 227,840 bytes per page, or 890 bytes per token for global KV and index data. Keep the startup and full-width model memory diagnostics with the run. They record the persistent cache and sliding-window allocations separately. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
 
 ### Preflight and replay
 

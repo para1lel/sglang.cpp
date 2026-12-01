@@ -52,6 +52,7 @@ exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
     SGLANG_HOST_ROOT="$base" SGLANG_BUILD_DIR="$output_dir" SGLANG_GPU_INDEX="$gpu_index" \
     SGLANG_GPU_PROBE="$gpu_probe" SGLANG_MXFP8_CHECK="$mxfp8_check" \
     SGLANG_CUTLASS_ARCHIVE="${SGLANG_CUTLASS_ARCHIVE:-}" \
+    SGLANG_FLASHMLA_BUILD_DIR="${SGLANG_FLASHMLA_BUILD_DIR:-}" \
     "$base/bin/pixi" run --manifest-path "$base/pixi.toml" \
     --environment default "${pixi_flags[@]}" \
     /bin/bash "$tools/build-probe.sh"

@@ -34,7 +34,7 @@ void trace_verification(uint64_t wave_id, int32_t rank, const RankWave& wave) {
 }
 
 void report_memory(const Runtime& runtime, int rank, const char* phase, size_t rows,
-                   const SglangModelDepOptionsV1& options) {
+                   const SglangModelDepOptionsV1& options, const AttentionMemory& attention) {
     const DeviceGuard guard(runtime.devices[rank]);
     size_t free = 0;
     size_t capacity = 0;
@@ -44,6 +44,10 @@ void report_memory(const Runtime& runtime, int rank, const char* phase, size_t r
                   " target_rows=" + std::to_string(rows) +
                   " max_rows=" + std::to_string(options.max_target_rows) + " max_lanes=" +
                   std::to_string(options.max_lanes) + " cache_bytes=" + std::to_string(cache) +
+                  " global_index_pages_bytes=" + std::to_string(attention.global_index_pages) +
+                  " swa_ring_bytes=" + std::to_string(attention.swa_ring) +
+                  " swa_chunk_bytes=" + std::to_string(attention.swa_chunk) +
+                  " swa_staged_bytes=" + std::to_string(attention.swa_staged) +
                   " hbm_used_bytes=" + std::to_string(capacity - free) +
                   " hbm_free_bytes=" + std::to_string(free) + '\n');
 }
@@ -151,7 +155,7 @@ Session::Session(Runtime& runtime, const SglangModelDepOptionsV1& options)
     for (auto& rank : requests_)
         rank.resize(options_.max_lanes);
     for (int rank = 0; rank < dep_ranks; ++rank)
-        report_memory(runtime_, rank, "ready", 0, options_);
+        report_memory(runtime_, rank, "ready", 0, options_, model_.attention_memory(rank));
 }
 
 Session::~Session() {
@@ -246,6 +250,7 @@ void Session::build_rows(RankWave& wave) {
             plan.replay_begin,
             {plan.pages, plan.page_count},
             plan.phase == SGLANG_MODEL_DEP_PREFILL ? lane.end : first + 1,
+            plan.phase == SGLANG_MODEL_DEP_PREFILL,
         });
         for (auto position = first; position < lane.end; ++position) {
             const int32_t current = token(position);
@@ -455,8 +460,14 @@ void Session::finish_wave() {
     bytes_.store(model_.device_bytes());
     for (int rank = 0; rank < dep_ranks; ++rank) {
         const size_t rows = waves_[rank].tokens.size();
+        if (!first_wave_reported_[rank] && rows != 0) {
+            report_memory(runtime_, rank, "first-wave", rows, options_,
+                          model_.attention_memory(rank));
+            first_wave_reported_[rank] = true;
+        }
         if (!full_width_reported_[rank] && rows == static_cast<size_t>(options_.max_target_rows)) {
-            report_memory(runtime_, rank, "full-width", rows, options_);
+            report_memory(runtime_, rank, "full-width", rows, options_,
+                          model_.attention_memory(rank));
             full_width_reported_[rank] = true;
         }
     }

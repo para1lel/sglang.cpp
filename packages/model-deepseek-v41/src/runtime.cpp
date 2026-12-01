@@ -244,7 +244,7 @@ Runtime::Runtime(Settings config, SglangCapabilityV1 transport, uint64_t startup
     : settings(std::move(config)), dep(transport_api(transport)), dep_context(transport.context),
       devices(placement(dep, dep_context, settings.device)),
       tokenizer(settings.checkpoint / "tokenizer.json", TokenizerProfile::deepseek_v41),
-      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0),
+      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, true),
       checkpoint_path(settings.checkpoint.native()),
       generation_defaults(read_generation_defaults(settings.checkpoint)), startup(startup_time) {
     profile = {

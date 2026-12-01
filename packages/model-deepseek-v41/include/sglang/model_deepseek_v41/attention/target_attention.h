@@ -19,6 +19,14 @@ struct AttentionLane {
     int32_t swa_floor;
     std::span<const int32_t> pages;
     int32_t earliest_commit = -1;
+    bool prefill = false;
+};
+
+struct AttentionMemory {
+    size_t swa_ring;
+    size_t swa_chunk;
+    size_t swa_staged;
+    size_t global_index_pages;
 };
 
 struct TargetAttentionState;
@@ -38,6 +46,7 @@ class TargetAttention {
     void forward_layer(int32_t layer, const void* input, void* output, cudaStream_t stream);
     void commit(std::span<const int32_t> committed_ends, cudaStream_t stream);
     size_t device_bytes() const noexcept;
+    AttentionMemory memory() const noexcept;
 
   private:
     std::unique_ptr<TargetAttentionState> state_;

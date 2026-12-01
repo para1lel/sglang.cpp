@@ -23,9 +23,11 @@ struct FfnWeights {
     int local_experts;
     ExpertWeights shared;
     int top_k;
+    const MegaMoeWeights* mega = nullptr;
 };
 
 class FfnStaging;
+class MegaMoeWorkspace;
 
 struct FfnWorkspace {
     FfnWorkspace();
@@ -47,6 +49,7 @@ struct FfnWorkspace {
     DeviceBuffer gate;
     DeviceBuffer up;
     std::unique_ptr<FfnStaging> staging;
+    std::unique_ptr<MegaMoeWorkspace> mega;
 };
 
 struct FfnRank {

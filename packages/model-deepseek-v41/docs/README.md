@@ -4,20 +4,49 @@
 
 `model-deepseek-v41` loads the text checkpoint and exports `sglang.model` and `sglang.model.batch` from one runtime instance. It links the DeepSeek CUDA operators and uses `sglang.parallel.dep` for placement and exchange. The shared protocol and scheduler packages own HTTP requests and rank admission. [Plugin composition](../../../docs/plugins.md#responsibilities-and-sources-of-truth) · [Checkpoint and layouts](../../../docs/research/deepseek-v41-model.md#checkpoint-and-memory)
 
-## Runtime path
+## Build and install
 
-Follow the [host build and streaming request](../../../README.md#build-and-serve-deepseek-v41-flash). The build uses `--qwen=n --deepseek-v41=y` and generates a `runtime.json` beside `sglang-server`.
+Follow the [project-host setup](../../../README.md#build-on-the-project-host) to define `host` and install XMake. From the checkout root, use a dedicated Release build directory.
 
-From that configuration, use the same `host` helper to install the server. Set `install_prefix` to a writable installation directory.
+```bash
+host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build/deepseek-v41 \
+    --qwen=n --deepseek-v41=y --cuda="$CONDA_PREFIX"'
+host xmake build -P . -y sglang-server
+```
+
+The managed CUDA toolchain compiles the pinned FlashMLA H64 kernels and DeepGEMM MegaMoE ahead of time for B200 (`sm_100a`). The build fetches and checks the pinned source archives. FlashMLA and MegaMoE use different CUTLASS revisions. The native server runs without Python or PyTorch. [FlashMLA build and digests](../../ops-deepseek-v41/flashmla/build.sh#L8-L13)<!-- prefix: "flash_rev=b1" --> · [MegaMoE source pins](../xmake.lua#L6-L28)<!-- prefix: "local archiv" --> · [MegaMoE build flags](../xmake.lua#L48-L52)<!-- prefix: "set_values(\"" -->
+
+For an offline vendor build, supply absolute paths to the matching source tarballs in the managed environment before configure and build. The same SHA-256 checks apply.
+
+| Environment variable | Archive |
+| --- | --- |
+| `SGLANG_FLASHMLA_ARCHIVE` | Pinned FlashMLA source |
+| `SGLANG_FLASHMLA_CUTLASS_ARCHIVE` | CUTLASS for FlashMLA |
+| `SGLANG_DEEPGEMM_ARCHIVE` | Pinned DeepGEMM source |
+| `SGLANG_DEEPGEMM_CUTLASS_ARCHIVE` | CUTLASS for DeepGEMM |
+
+The default build writes the FlashMLA archive and its checksum receipt to `build/deepseek-v41/external/flashmla/`. To reuse a build from the same checkout and toolchain, set `SGLANG_FLASHMLA_BUILD_DIR` to its absolute path. XMake checks its `SHA256SUMS` before linking. [Archive target](../../ops-deepseek-v41/xmake.lua#L18-L43)<!-- prefix: "if has_confi" -->
+
+Set `install_prefix` to a writable installation directory and run the installed launcher's help.
 
 ```bash
 host xmake install -P . -o "$install_prefix" sglang-server
 host "$install_prefix/bin/sglang-server" --help
 ```
 
-The installed launcher reads the adjacent manifest and lists the DeepSeek options. Use the installed executable in the same launch command. Omit `--plugin-manifest` to use the adjacent manifest. [Manifest selection](../../../docs/plugins.md#load-drain-and-update)
+The install puts the vendor licenses in `share/licenses/sglang-model-deepseek-v41` under the prefix. The launcher reads the `runtime.json` beside it and lists the DeepSeek options. [FlashMLA and CUTLASS license install](../xmake.lua#L64-L69)<!-- prefix: "if has_confi" --> · [DeepGEMM and CUTLASS license install](../xmake.lua#L86)<!-- prefix: "add_installf" -->
 
-The deployment uses tensor parallelism 1, data parallelism 4, and expert parallelism 4. Use `--dep-mtp-steps 5` for DSpark or `--dep-mtp-steps 0` to load the target alone. The DEP scheduler runs eagerly without CUDA graph capture. [Supported model arguments](../src/runtime.cpp#L68)<!-- prefix: "void apply(S" --> · [Eager scheduler setup](../../generation-scheduler/src/scheduler_service.cpp#L31)<!-- prefix: "config_.eage" --> · [Scheduler and replay limits](../../generation-scheduler/docs/batch-admission.md#deepseek-dep4-admission)
+## Runtime path
+
+Use the built or installed executable in the [host launch and streaming request](../../../README.md#build-and-serve-deepseek-v41-flash). The launcher uses the adjacent manifest when `--plugin-manifest` is omitted. [Manifest selection](../../../docs/plugins.md#load-drain-and-update)
+
+The deployment uses tensor parallelism 1, data parallelism 4, and expert parallelism 4. DSpark defaults to five draft steps. Set `--dep-mtp-steps 0` to load the target alone. The DEP scheduler runs eagerly without CUDA graph capture. Each rank defaults to 24 active requests, 64 waiters, 32,768 target rows per step, and a prefix rewind of up to 140 tokens. The HTTP service has a separate 64-request active limit. [Supported model arguments](../src/runtime.cpp#L68)<!-- prefix: "void apply(S" --> · [Eager scheduler setup](../../generation-scheduler/src/scheduler_service.cpp#L31)<!-- prefix: "config_.eage" --> · [Scheduler and replay limits](../../generation-scheduler/docs/batch-admission.md#deepseek-dep4-admission)
+
+The default B200 path uses FlashMLA H64 target attention with packed projections. Scheduler phases select prefill, including prefix replay, or decode. The model processes one phase at a time within tiles of at most 256 rows. Attention reads a 128-position sliding window plus up to 512 global KV rows selected by the native index in layers with global attention. Configure with `--deepseek_v41_fused_attention=n` to use native unfused attention. [Build option](../../../xmake.lua#L20-L22)<!-- prefix: "set_default(" --> · [Attention phases](../src/session.cpp#L245-L254)<!-- prefix: "wave.attenti" --> · [Attention tiles](../include/sglang/model_deepseek_v41/detail/attention/state.h#L15-L26)<!-- prefix: "inline const" --> · [Fused dispatch](../src/attention/forward.cpp#L195-L213)<!-- prefix: "auto range =" -->
+
+The runtime selects DeepGEMM MegaMoE when all four devices have compute capability 10.0 and 148 SMs, and every directed pair supports native peer atomics. It loads the experts into one packed weight bank and processes the expert work in synchronized chunks of up to 1,920 rows per rank. All four ranks participate, including ranks with an empty chunk. If the topology fails the check, the runtime uses eager NCCL dispatch with the checkpoint expert layout. [Device and peer checks](../src/ffn/megamoe.cu#L365-L382)<!-- prefix: "bool enable_" --> · [Checkpoint selection](../src/checkpoint.cpp#L436-L437)<!-- prefix: "if (enable_n" --> · [Chunk dispatch](../src/ffn/megamoe.cu#L532-L552)<!-- prefix: "for (int sta" --> · [Eager dispatch](../src/ffn/forward.cu#L393-L410)<!-- prefix: "if (ranks.fr" -->
+
+The persistent cache packs global KV and index data at 890 bytes per token. Each 256-token page uses 227,840 bytes. The default 12 GiB budget holds 56,552 pages on each rank. Sliding-window rings, current chunks, and staging use separate device memory. The per-rank memory logs report those allocations alongside the persistent cache and device totals. [Packed page layout](../../sequence-cache/include/sglang/dep_page_cache.h#L15-L19)<!-- prefix: "inline const" --> · [Memory diagnostics](../src/session.cpp#L36-L52)<!-- prefix: "void report_" -->
 
 ## Constraints and failure behavior
 
@@ -35,4 +64,4 @@ host xmake build -P . generation-scheduler-dep4-check
 host xmake run -P . generation-scheduler-dep4-check
 ```
 
-The CPU checks cover checkpoint identity and rank scheduling. Native four-GPU serving qualification is pending. The [AgentX runbook](../../../docs/deepseek-v41-agentx.md) specifies the matched reference and native performance procedures.
+The managed build and install checks cover the launcher, its adjacent manifest, and the vendor license files. The CPU checks cover checkpoint identity and rank scheduling. B200 attention checks exercise prefill and decode at 2 and 34 rows and sparse attention with up to 512 selected global rows. Native four-GPU serving qualification is pending. The [AgentX runbook](../../../docs/deepseek-v41-agentx.md) specifies the matched reference and native performance procedures.

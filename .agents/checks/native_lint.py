@@ -84,6 +84,141 @@ NVCC_HINT_WARNING = (
 MUTABLE_GLOBAL = "cppcoreguidelines-avoid-non-const-global-variables"
 GLOBAL_NAME = re.compile(r"variable '([A-Za-z_]\w*)' is non-const and globally accessible,")
 
+FLASHMLA_SOURCE = "packages/ops-deepseek-v41/flashmla/flashmla_attention.cu"
+FLASHMLA_RECIPE = "packages/ops-deepseek-v41/flashmla/build.sh"
+DEEPGEMM_SOURCE = "packages/model-deepseek-v41/src/ffn/megamoe.cu"
+DEEPGEMM_RECIPE = "packages/model-deepseek-v41/xmake.lua"
+
+
+@dataclass(frozen=True)
+class PinnedHeaders:
+    repository: str
+    revision: str
+    checksum: str
+    archive_variable: str
+    directories: tuple[str, ...]
+
+    def includes(self, root: Path, prefix: Path, temporary: Path) -> list[Path]:
+        target = temporary / self.checksum
+        if not target.is_dir():
+            self.extract(root, self.archive(prefix), target)
+        return [target / directory for directory in self.directories]
+
+    def archive(self, prefix: Path) -> Path | None:
+        if configured := os.environ.get(self.archive_variable):
+            return Path(configured).resolve()
+        name = self.repository.rsplit("/", 1)[-1].lower()
+        archive = host_cache(prefix) / name / self.checksum / f"{name}-{self.revision}.tar.gz"
+        return archive if archive.is_file() else None
+
+    def extract(self, root: Path, archive: Path | None, target: Path) -> None:
+        if archive is None:
+            archive = target.with_suffix(".tar.gz")
+            url = f"https://codeload.github.com/{self.repository}/tar.gz/{self.revision}"
+            result = invoke_tool(
+                [
+                    "curl",
+                    "--fail",
+                    "--location",
+                    "--silent",
+                    "--show-error",
+                    "--max-time",
+                    "180",
+                    "--retry",
+                    "1",
+                    "--output",
+                    str(archive),
+                    url,
+                ],
+                root,
+                timeout=380,
+            )
+            if result.returncode:
+                output = result.stderr.decode(errors="replace").rstrip()
+                raise RuntimeError(f"Could not fetch {self.repository} headers:\n{output}")
+        with archive.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            if digest != self.checksum:
+                raise ValueError(f"{archive} SHA-256 mismatch (expected {self.checksum}).")
+            handle.seek(0)
+            with tarfile.open(fileobj=handle, mode="r|gz") as source:
+                for member in source:
+                    _, _, relative = member.name.partition("/")
+                    if member.isfile() and relative.startswith(self.directories):
+                        member.name = relative
+                        source.extract(member, target, filter="data")
+        if missing := [
+            directory for directory in self.directories if not (target / directory).is_dir()
+        ]:
+            raise ValueError(f"Missing {self.repository} directories: {', '.join(missing)}")
+
+
+def shell_pin(recipe: str, variable: str, length: int) -> str:
+    match = re.search(rf"^{variable}=([0-9a-f]{{{length}}})$", recipe, re.MULTILINE)
+    if not match:
+        raise ValueError(f"Could not read {variable} from the native dependency recipe.")
+    return match[1]
+
+
+def flashmla_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
+    recipe = (root / FLASHMLA_RECIPE).read_text(encoding="utf-8")
+    flashmla = PinnedHeaders(
+        "vllm-project/FlashMLA",
+        shell_pin(recipe, "flash_rev", 40),
+        shell_pin(recipe, "flash_sha", 64),
+        "SGLANG_FLASHMLA_ARCHIVE",
+        ("csrc/",),
+    )
+    cutlass = PinnedHeaders(
+        "NVIDIA/cutlass",
+        shell_pin(recipe, "cutlass_rev", 40),
+        shell_pin(recipe, "cutlass_sha", 64),
+        "SGLANG_FLASHMLA_CUTLASS_ARCHIVE",
+        ("include/",),
+    )
+    (csrc,) = flashmla.includes(root, prefix, temporary)
+    return system_includes(
+        [
+            csrc,
+            csrc / "cuda_kernels",
+            csrc / "3rdparty/kerutils/include",
+            *cutlass.includes(root, prefix, temporary),
+        ]
+    )
+
+
+def xmake_headers(
+    recipe: str, package: str, repository: str, variable: str, directories: tuple[str, ...]
+) -> PinnedHeaders:
+    stanza = recipe.partition(f'package("{package}")')[2].partition("package_end()")[0]
+    pin = re.search(r'tar\.gz/"\s*\.\.\s*"([0-9a-f]{40})"', stanza)
+    digest = re.search(r'add_versions\("[^"\n]+", "([0-9a-f]{64})"\)', stanza)
+    if pin is None or digest is None:
+        raise ValueError(f"Could not read {package} from the native dependency recipe.")
+    return PinnedHeaders(repository, pin[1], digest[1], variable, directories)
+
+
+def deepgemm_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
+    recipe = (root / DEEPGEMM_RECIPE).read_text(encoding="utf-8")
+    deepgemm = xmake_headers(
+        recipe,
+        "sglang-deepgemm-headers",
+        "deepseek-ai/DeepGEMM",
+        "SGLANG_DEEPGEMM_ARCHIVE",
+        ("deep_gemm/include/",),
+    )
+    cutlass = xmake_headers(
+        recipe,
+        "sglang-deepgemm-cutlass-headers",
+        "NVIDIA/cutlass",
+        "SGLANG_DEEPGEMM_CUTLASS_ARCHIVE",
+        ("include/",),
+    )
+    return system_includes(
+        deepgemm.includes(root, prefix, temporary) + cutlass.includes(root, prefix, temporary)
+    )
+
+
 LineSelection = dict[str, list[tuple[int, int]] | None]
 IncludeParents = defaultdict[str, set[str]]
 FindingKey = tuple[str, int | None, int, str, str]
@@ -187,6 +322,14 @@ def system_includes(includes: list[Path]) -> list[str]:
     ]
 
 
+def host_cache(prefix: Path) -> Path:
+    manifest = os.environ.get("PIXI_PROJECT_MANIFEST")
+    pixi = prefix.parent.parent
+    default_root = pixi.parent if pixi.name == ".pixi" else prefix
+    host_root = Path(manifest).parent if manifest else default_root
+    return Path(os.environ.get("SGLANG_HOST_ROOT", host_root)) / "cache"
+
+
 def cutlass_archive(root: Path, prefix: Path) -> tuple[Path, str]:
     spec = cutlass_spec(root)
     if spec is None:
@@ -194,12 +337,7 @@ def cutlass_archive(root: Path, prefix: Path) -> tuple[Path, str]:
     version, checksum = spec.groups()
     if archive := os.environ.get("SGLANG_CUTLASS_ARCHIVE"):
         return Path(archive).resolve(), checksum
-    manifest = os.environ.get("PIXI_PROJECT_MANIFEST")
-    pixi = prefix.parent.parent
-    default_root = pixi.parent if pixi.name == ".pixi" else prefix
-    host_root = Path(manifest).parent if manifest else default_root
-    host_root = Path(os.environ.get("SGLANG_HOST_ROOT", host_root))
-    return host_root / "cache/cutlass" / checksum / f"cutlass-{version}.tar.gz", checksum
+    return host_cache(prefix) / "cutlass" / checksum / f"cutlass-{version}.tar.gz", checksum
 
 
 def extract_cutlass(archive: Path, checksum: str, destination: Path) -> list[Path]:
@@ -237,8 +375,9 @@ def cutlass_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
     return system_includes(extract_cutlass(archive, checksum, temporary))
 
 
-def cuda_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
-    arch = "sm_100a" if name in SM100A_SOURCES or name.lower().endswith(".cuh") else "sm_100"
+def cuda_flags(name: str, prefix: Path, *, sm100a: bool = False) -> tuple[list[str], ...]:
+    advanced = sm100a or name in SM100A_SOURCES or name.lower().endswith(".cuh")
+    arch = "sm_100a" if advanced else "sm_100"
     flags = [
         "-std=c++23",
         "-x",
@@ -269,7 +408,9 @@ def cuda_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
 def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
     suffix = Path(name).suffix.lower()
     if suffix in CUDA_SUFFIXES:
-        return cuda_flags(package_source(name), prefix)
+        return cuda_flags(
+            package_source(name), prefix, sm100a=name in {FLASHMLA_SOURCE, DEEPGEMM_SOURCE}
+        )
     if suffix == ".c":
         return (["-std=c11", "-x", "c"],)
     flags = ["-std=c++23", "-x", "c++"]
@@ -423,6 +564,20 @@ class ClangTidy:
         included = set()
         includes = [f"-I{directory}" for directory in project_include_dirs(root, root / name)]
         options = ["-Wall", "-Wextra", *includes, *self.flags]
+        if name == FLASHMLA_SOURCE:
+            options.extend(flashmla_includes(root, self.prefix, self.wrapper.parent))
+            options.append("-DFLASH_MLA_IS_BUILD_ON_CUDA")
+        elif name == DEEPGEMM_SOURCE:
+            options.extend(deepgemm_includes(root, self.prefix, self.wrapper.parent))
+            options.extend(
+                (
+                    "-D__CUDACC_VER_MAJOR__=13",
+                    "-D__CUDACC_VER_MINOR__=4",
+                    "-D__CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__",
+                    "-include",
+                    "crt/sm_100_rt.h",
+                )
+            )
         if trace:
             options.append("-H")
         for variant in source_flags(name, self.prefix):

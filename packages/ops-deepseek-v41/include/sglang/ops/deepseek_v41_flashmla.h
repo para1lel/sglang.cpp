@@ -1,0 +1,40 @@
+#pragma once
+
+#include "sglang/ops/deepseek_v41.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace sglang::deepseek_v41 {
+
+struct FlashMlaAttention {
+    CacheView cache;
+    int32_t physical_pages;
+    int32_t rows;
+    int32_t top_k;
+    float softmax_scale;
+};
+
+enum class FlashMlaMode { decode, prefill };
+
+struct FlashMlaPackedActivation {
+    uint8_t* values;
+    uint8_t* scales;
+};
+
+struct FlashMlaIndices {
+    const int32_t* selected;
+    const int32_t* positions;
+};
+
+size_t flashmla_fused_workspace(int32_t rows, int32_t top_k, FlashMlaMode mode);
+
+cudaError_t flashmla_rotary_rows(const int32_t* absolute_positions, const float* inv_freq,
+                                 float* cos_sin, int32_t rows, cudaStream_t stream);
+
+cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const QuerySpan* spans,
+                           FlashMlaIndices indices, const float* cos_sin,
+                           FlashMlaPackedActivation output, FlashMlaAttention plan,
+                           FlashMlaMode mode, void* workspace, cudaStream_t stream);
+
+}

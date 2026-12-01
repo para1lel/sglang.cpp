@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/ffn/forward.h"
 
+#include "sglang/model_deepseek_v41/ffn/megamoe.h"
 #include "sglang/model_deepseek_v41/ffn/routing.h"
 
 #include <cuda_bf16.h>
@@ -102,7 +103,8 @@ FfnWorkspace& FfnWorkspace::operator=(FfnWorkspace&&) noexcept = default;
 
 size_t FfnWorkspace::device_bytes() const noexcept {
     return logits.size() + routing.size() + indices.size() + outgoing.size() + incoming.size() +
-           expert_input.size() + expert_weights.size() + gate.size() + up.size();
+           expert_input.size() + expert_weights.size() + gate.size() + up.size() +
+           (mega == nullptr ? 0 : mega->bytes());
 }
 
 namespace {
@@ -387,6 +389,10 @@ void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,
         if (rank.rows < 0 || rank.rows > std::numeric_limits<int>::max() / dep_ranks / top_k ||
             rank.weights->top_k != top_k || rank.weights->local_experts != local_experts)
             throw std::invalid_argument("Incompatible DeepSeek FFN rank geometry");
+    }
+    if (ranks.front().weights->mega != nullptr) {
+        forward_megamoe(ranks);
+        return;
     }
     for (const auto& rank : ranks)
         select_routes(rank);

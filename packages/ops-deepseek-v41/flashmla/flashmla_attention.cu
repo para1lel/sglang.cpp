@@ -291,6 +291,18 @@ __global__ void restore_projection_layout(FusedBank bank, FlashMlaPackedActivati
     }
 }
 
+__global__ void transpose_fused_scales(FusedBank bank, uint8_t* scales) {
+    const auto row = static_cast<int32_t>(blockIdx.x);
+    const auto word = static_cast<int32_t>(threadIdx.x);
+    const auto* source = bank.scales + row;
+    auto* destination = scales + (static_cast<int64_t>(row) * head_scales);
+    const auto index = static_cast<int64_t>(word) * bank.scale_stride;
+    const uint32_t packed = source[index];
+    for (uint32_t byte = 0; byte < sizeof(packed); ++byte) {
+        destination[(word * sizeof(packed)) + byte] = static_cast<uint8_t>(packed >> (8U * byte));
+    }
+}
+
 __device__ float fp8(uint8_t data) {
     const __half value = __nv_cvt_fp8_to_halfraw(data, __NV_E4M3);
     return __half2float(value);
@@ -534,20 +546,35 @@ cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const
                            FlashMlaIndices indices, const float* cos_sin,
                            FlashMlaPackedActivation output, FlashMlaAttention plan,
                            FlashMlaMode mode, void* workspace, cudaStream_t stream) {
+    return flashmla_fused(unrotated_query, sink, spans, indices, cos_sin, output, plan, mode,
+                          workspace, stream, FlashMlaOutputOrder::head_major);
+}
+
+cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const QuerySpan* spans,
+                           FlashMlaIndices indices, const float* cos_sin,
+                           FlashMlaPackedActivation output, FlashMlaAttention plan,
+                           FlashMlaMode mode, void* workspace, cudaStream_t stream,
+                           FlashMlaOutputOrder order) {
     if (plan.rows == 0)
         return cudaSuccess;
+    const bool fused = order == FlashMlaOutputOrder::fused;
+    constexpr uintptr_t vendor_store_alignment = 32;
     if (flashmla_fused_workspace(plan.rows, plan.top_k, mode) == 0 || !(plan.softmax_scale > 0) ||
         (unrotated_query == nullptr) || (sink == nullptr) || (spans == nullptr) ||
         (cos_sin == nullptr) || (output.values == nullptr) || (output.scales == nullptr) ||
         (workspace == nullptr) || !valid_cache(plan) || !aligned(unrotated_query) ||
         !aligned(output.values) || !aligned(workspace) ||
+        (fused && (reinterpret_cast<uintptr_t>(output.values) % vendor_store_alignment != 0)) ||
+        (!fused && order != FlashMlaOutputOrder::head_major) ||
         ((plan.top_k != 0) && (indices.selected == nullptr))) {
         return cudaErrorInvalidValue;
     }
     int32_t num_sm = 0;
     if (auto status = multiprocessors(&num_sm); status != cudaSuccess)
         return status;
-    const auto bank = fused_at(workspace, plan.rows);
+    auto bank = fused_at(workspace, plan.rows);
+    if (fused)
+        bank.values = output.values;
     permute_query<<<plan.rows, threads, 0, stream>>>(static_cast<const uint4*>(unrotated_query),
                                                      indices.positions, bank);
     if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
@@ -571,8 +598,11 @@ cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const
     }
     if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
         return status;
-    restore_projection_layout<<<plan.rows, threads, 0, stream>>>(bank, output);
+    if (fused) {
+        transpose_fused_scales<<<plan.rows, scale_words_per_row, 0, stream>>>(bank, output.scales);
+    } else {
+        restore_projection_layout<<<plan.rows, threads, 0, stream>>>(bank, output);
+    }
     return cudaPeekAtLastError();
 }
-
 }

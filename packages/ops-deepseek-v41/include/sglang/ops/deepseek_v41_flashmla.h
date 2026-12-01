@@ -17,6 +17,8 @@ struct FlashMlaAttention {
 
 enum class FlashMlaMode { decode, prefill };
 
+enum class FlashMlaOutputOrder { head_major, fused };
+
 struct FlashMlaPackedActivation {
     uint8_t* values;
     uint8_t* scales;
@@ -37,4 +39,9 @@ cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const
                            FlashMlaPackedActivation output, FlashMlaAttention plan,
                            FlashMlaMode mode, void* workspace, cudaStream_t stream);
 
+cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const QuerySpan* spans,
+                           FlashMlaIndices indices, const float* cos_sin,
+                           FlashMlaPackedActivation output, FlashMlaAttention plan,
+                           FlashMlaMode mode, void* workspace, cudaStream_t stream,
+                           FlashMlaOutputOrder order);
 }

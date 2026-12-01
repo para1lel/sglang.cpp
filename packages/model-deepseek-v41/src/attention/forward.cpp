@@ -216,7 +216,7 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         check_cuda(flashmla_fused(query + (offset * bf16_bytes), weights.sink, spans,
                                   {selected, nullptr}, rotary + rope_offset, packed,
                                   {cache, page_capacity, run_rows, top_k, scale}, range->mode,
-                                  work.fused_scratch.data(), stream),
+                                  work.fused_scratch.data(), stream, FlashMlaOutputOrder::fused),
                    "Run fused target sparse attention");
         start += run_rows;
     }

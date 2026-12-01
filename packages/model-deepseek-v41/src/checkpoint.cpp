@@ -16,6 +16,7 @@
 #include <charconv>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -259,6 +260,9 @@ struct Transfer {
 struct ShardTransfer {
     std::array<Transfer, dep_ranks> ranks;
     std::vector<std::vector<float>> mixer_weights;
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    std::vector<std::unique_ptr<char[]>> output_weights;
+#endif
 };
 
 float round_tf32(float value) {
@@ -328,6 +332,40 @@ Tensor read_scales(const json::Object& header, const std::string& name, std::str
     return scales;
 }
 
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+template <size_t tile_bytes> void transpose_output_tiles(std::string_view input, char* output) {
+    constexpr size_t groups = 8;
+    constexpr size_t group_tiles = 16;
+    constexpr size_t row_bytes = groups * group_tiles * tile_bytes;
+    for (size_t row = 0; row < input.size(); row += row_bytes) {
+        for (size_t tile = 0; tile < groups * group_tiles; ++tile) {
+            const size_t source = (tile % groups) * group_tiles + tile / groups;
+            std::memcpy(output + row + tile * tile_bytes, input.data() + row + source * tile_bytes,
+                        tile_bytes);
+        }
+    }
+}
+
+std::pair<std::string_view, std::string_view>
+reorder_output_tiles(ShardTransfer& transfer, const std::string& name, Tensor weight,
+                     WeightFormat format, std::string_view data, std::string_view scales) {
+    if (!name.starts_with("layers.") || !name.ends_with(".attn.wo_a.weight"))
+        return {data, scales};
+
+    constexpr int32_t rows = 8192;
+    constexpr int32_t columns = 4096;
+    if (format != WeightFormat::mxfp8 || weight.rows != rows || weight.cols != columns)
+        throw std::invalid_argument("Invalid fused target WO-A tensor: " + name);
+
+    auto buffer = std::make_unique_for_overwrite<char[]>(data.size() + scales.size());
+    auto* packed_scales = buffer.get() + data.size();
+    transpose_output_tiles<32>(data, buffer.get());
+    transpose_output_tiles<1>(scales, packed_scales);
+    transfer.output_weights.push_back(std::move(buffer));
+    return {{transfer.output_weights.back().get(), data.size()}, {packed_scales, scales.size()}};
+}
+#endif
+
 void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std::string& name,
                  std::string_view payload, bool native_ffn) {
     if (name.ends_with(".scale") && header.contains(name.substr(0, name.size() - 6) + ".weight"))
@@ -336,6 +374,13 @@ void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std:
     const auto format = weight_format(weight.dtype, name);
     const Tensor scale = read_scales(header, name, payload, weight, format);
     const auto prepared = prepare_mixer(transfer, name, weight);
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    const auto [prepared_data, prepared_scales] =
+        reorder_output_tiles(transfer, name, weight, format, prepared, scale.data);
+#else
+    const auto prepared_data = prepared;
+    const auto prepared_scales = scale.data;
+#endif
     const auto expert = expert_tensor(name);
     const bool packed = native_ffn && !expert.layer.empty();
     const int cols = format == WeightFormat::mxfp4 ? weight.cols * 2 : weight.cols;
@@ -344,8 +389,8 @@ void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std:
             continue;
         size_t begin = 0;
         size_t end = weight.rows;
-        auto data = prepared;
-        auto scales = scale.data;
+        auto data = prepared_data;
+        auto scales = prepared_scales;
         if (engram_table(name)) {
             begin = size_t{static_cast<uint32_t>(weight.rows)} * rank / dep_ranks;
             end = size_t{static_cast<uint32_t>(weight.rows)} * (rank + 1) / dep_ranks;

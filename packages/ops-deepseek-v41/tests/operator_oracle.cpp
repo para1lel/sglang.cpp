@@ -743,6 +743,53 @@ void linear_projection(const ProjectionCase& spec) {
     }
 }
 
+double router_activation(size_t row, size_t group, size_t lane) {
+    return (static_cast<int32_t>(((row * 3) + group + (lane * 7)) % 17) - 8) * 0.25;
+}
+
+double router_weight(size_t channel, size_t group, size_t lane) {
+    return (static_cast<int32_t>(((channel * 5) + (group * 3) + lane) % 19) - 9) * 0.125;
+}
+
+void router_projection(int32_t rows, int32_t channels) {
+    constexpr int32_t width = 5120;
+    constexpr size_t groups = width / scale_width;
+    std::vector<Bf16> activations(static_cast<size_t>(rows) * width);
+    std::vector<Bf16> weights(static_cast<size_t>(channels) * width);
+    for (size_t group = 0; group < groups; ++group) {
+        for (const size_t lane : linear_positions) {
+            const size_t col = (group * scale_width) + lane;
+            for (int32_t row = 0; row < rows; ++row) {
+                const size_t offset = (static_cast<size_t>(row) * width) + col;
+                activations[offset] = encode(router_activation(row, group, lane));
+            }
+            for (int32_t channel = 0; channel < channels; ++channel) {
+                const size_t offset = (static_cast<size_t>(channel) * width) + col;
+                weights[offset] = encode(router_weight(channel, group, lane));
+            }
+        }
+    }
+    const Device<Bf16> input(activations);
+    const Device<Bf16> weight(weights);
+    const Device<float> output(static_cast<size_t>(rows) * channels);
+    const op::Matrix matrix{weight.get(), nullptr, channels, width, op::WeightFormat::bf16};
+    cuda_check(op::linear(input.get(), matrix, output.get(), rows, op::Scalar::bf16,
+                          op::Scalar::fp32, nullptr));
+    const auto actual = output.read();
+    for (int32_t row = 0; row < rows; ++row) {
+        for (int32_t channel = 0; channel < channels; ++channel) {
+            double expected = 0;
+            for (size_t group = 0; group < groups; ++group) {
+                for (const size_t lane : linear_positions) {
+                    expected +=
+                        router_activation(row, group, lane) * router_weight(channel, group, lane);
+                }
+            }
+            const size_t i = (static_cast<size_t>(row) * channels) + channel;
+            near("router projection FP32", i, actual[i], expected, 0);
+        }
+    }
+}
 }
 
 int main() {
@@ -761,11 +808,20 @@ int main() {
             }
             linear_projection({format, 129, 512, 257, false});
         }
+        for (const int32_t rows : {24, 96}) {
+            router_projection(rows, 384);
+            router_projection(rows, 128);
+        }
+        for (const int32_t rows : {4, 8, 24}) {
+            linear_projection({op::WeightFormat::mxfp8, rows, 5120, 2304});
+            linear_projection({op::WeightFormat::mxfp8, rows, 2304, 5120});
+        }
         linear_projection({op::WeightFormat::mxfp4, 7, 5120, 257, true, true});
         linear_projection({op::WeightFormat::mxfp4, 65536, 64, 33, true});
         std::cout
             << "DeepSeek V4.1 operators passed: route 384/6 and 128/3, compressor, sparse MLA,\n"
-               "mHC, cache packing, index selection, DSpark Markov and MXFP8/MXFP4 projection\n";
+               "mHC, cache packing, index selection, DSpark Markov, MXFP8/MXFP4 projection,\n"
+               "and production-shape router and shared projections\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

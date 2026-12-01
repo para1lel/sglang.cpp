@@ -92,6 +92,8 @@ cudaError_t linear_bf16(const void* input, Matrix weight, void* output, int32_t 
                         Scalar output_type, cudaStream_t stream);
 cudaError_t grouped_linear(const void* input, Matrix weight, void* output, int32_t rows,
                            int32_t groups, cudaStream_t stream);
+cudaError_t grouped_linear_compact(const void* input, Matrix weight, void* output, int32_t rows,
+                                   int32_t groups, cudaStream_t stream);
 cudaError_t grouped_linear_mxfp8(const uint8_t* input, const uint8_t* input_scales, Matrix weight,
                                  uint8_t* output, uint8_t* output_scales, int32_t rows,
                                  int32_t groups, cudaStream_t stream);

@@ -484,8 +484,8 @@ void DraftModelState::attend(int32_t layer) {
     check_cuda(rope(wave.attended.data(), frequency, position, rows, heads, head_width,
                     rotary_width, true, stream),
                "undo rotary transform on DSpark attention");
-    check_cuda(grouped_linear(wave.attended.data(), stage.wo_a, wave.grouped_output.data(), rows,
-                              output_groups, stream),
+    check_cuda(grouped_linear_compact(wave.attended.data(), stage.wo_a, wave.grouped_output.data(),
+                                      rows, output_groups, stream),
                "project DSpark attention groups");
     project(wave.grouped_output.data(), stage.wo_b, wave.output.data(), rows, stream);
     finish_mhc(wave.output.data(), wave.residual.data(), as<float>(wave.mix), rows, stream);

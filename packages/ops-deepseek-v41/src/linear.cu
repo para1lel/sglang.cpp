@@ -142,7 +142,6 @@ __device__ float quantize_activation(float value, float scale) {
 }
 
 namespace mxfp {
-
 constexpr int warp_size = 32;
 constexpr int tile_rows = 128;
 constexpr int tile_k = 128;
@@ -153,19 +152,16 @@ constexpr int expert_rows = expert_tile_rows;
 constexpr int bf16_stage_k = tile_k / sizeof(__nv_bfloat16);
 
 template <bool Fp4> constexpr int stage_k = Fp4 ? tile_k : bf16_stage_k;
-
 template <int Rows> struct alignas(1024) OperandTiles {
     uint8_t activation[Rows][tile_k];
     uint8_t weight[tile_rows][tile_k];
     unsigned activation_scales[warp_size][scale_columns];
     unsigned weight_scales[warp_size][scale_columns];
 };
-
 struct TilePipeline {
     unsigned long long barrier;
     unsigned tmem;
 };
-
 struct TileCoordinates {
     int row;
     int end_row;
@@ -174,7 +170,6 @@ struct TileCoordinates {
     int group;
     int groups;
 };
-
 __device__ uint64_t operand_descriptor(const void* address) {
     constexpr uint64_t swizzle = uint64_t{2} << 61;
     constexpr uint64_t version = uint64_t{1} << 46;
@@ -182,7 +177,6 @@ __device__ uint64_t operand_descriptor(const void* address) {
     constexpr uint64_t leading = uint64_t{1} << 16;
     return swizzle | version | stride | leading | (__cvta_generic_to_shared(address) >> 4);
 }
-
 __device__ void copy_scales(unsigned destination, const void* source) {
     constexpr uint64_t version = uint64_t{1} << 46;
     constexpr uint64_t stride = uint64_t{8} << 32;
@@ -191,7 +185,6 @@ __device__ void copy_scales(unsigned destination, const void* source) {
                  "l"(descriptor)
                  : "memory");
 }
-
 __device__ void wait_for_stage(unsigned shared_barrier, bool phase) {
     asm volatile("{ .reg .pred ready;\n"
                  "WAIT: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 ready, [%0], %1;\n"
@@ -199,31 +192,25 @@ __device__ void wait_for_stage(unsigned shared_barrier, bool phase) {
                  "r"(static_cast<unsigned>(phase))
                  : "memory");
 }
-
 __device__ float bf16_to_float(unsigned value) {
     return __uint_as_float(value << 16);
 }
-
 __device__ int swizzled_column(int row, int column) {
     return static_cast<int>(static_cast<unsigned>(column) ^ (static_cast<unsigned>(row % 8) * 16U));
 }
-
 struct Bf16ScalePair {
     unsigned bits;
 };
-
 __device__ unsigned unpack_mxfp8_pair(uint16_t codes) {
     unsigned result = 0;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(codes));
     return result;
 }
-
 __device__ unsigned dequantize_fp8_pair(uint16_t codes, Bf16ScalePair scale) {
     unsigned result = unpack_mxfp8_pair(codes);
     asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(result) : "r"(scale.bits));
     return result;
 }
-
 template <bool Fp4, int Rows>
 __device__ void stage_activation(OperandTiles<Rows>& tiles, const __nv_bfloat16* input,
                                  TileCoordinates coordinates, int k, Matrix weight) {
@@ -330,27 +317,29 @@ __device__ void stage_weight(OperandTiles<Rows>& tiles, Matrix weight, TileCoord
         }
     }
 }
-
 __host__ __device__ bool supports_mxfp4(const void* input, Matrix weight) {
     return weight.format == WeightFormat::mxfp4 && weight.cols >= 512 &&
            weight.cols % tile_k == 0 && reinterpret_cast<uintptr_t>(input) % 8 == 0 &&
            reinterpret_cast<uintptr_t>(weight.data) % 8 == 0 &&
            reinterpret_cast<uintptr_t>(weight.scales) % 4 == 0;
 }
-
 bool supports_mxfp8(const void* input, Matrix weight) {
     return weight.format == WeightFormat::mxfp8 && weight.cols >= 512 &&
            weight.cols % bf16_stage_k == 0 && reinterpret_cast<uintptr_t>(input) % 8 == 0 &&
            reinterpret_cast<uintptr_t>(weight.data) % 4 == 0;
 }
-
-__device__ void multiply_bf16(OperandTiles<tile_rows>& tiles, unsigned tmem, bool accumulate) {
-    constexpr unsigned size = (tile_rows / 16U << 24) | (tile_rows / 8U << 17);
+template <bool Transposed>
+__device__ void multiply_bf16(OperandTiles<Transposed ? expert_rows : tile_rows>& tiles,
+                              unsigned tmem, bool accumulate) {
+    constexpr int columns = Transposed ? expert_rows : tile_rows;
+    constexpr unsigned size = (tile_rows / 16U << 24) | (columns / 8U << 17);
     constexpr unsigned bf16 = (1U << 4) | (1U << 7) | (1U << 10);
 #pragma unroll
     for (unsigned offset = 0; offset < tile_k; offset += 32) {
-        const auto a = operand_descriptor(tiles.activation[0] + offset);
-        const auto b = operand_descriptor(tiles.weight[0] + offset);
+        const auto activation = operand_descriptor(tiles.activation[0] + offset);
+        const auto weight = operand_descriptor(tiles.weight[0] + offset);
+        const auto a = Transposed ? weight : activation;
+        const auto b = Transposed ? activation : weight;
         asm volatile(
             "{ .reg .pred accumulate;\n"
             "setp.ne.u32 accumulate, %4, 0;\n"
@@ -359,7 +348,6 @@ __device__ void multiply_bf16(OperandTiles<tile_rows>& tiles, unsigned tmem, boo
             : "memory");
     }
 }
-
 template <bool Transposed, bool Packed>
 __device__ void multiply_block_scaled(OperandTiles<Transposed ? expert_rows : tile_rows>& tiles,
                                       unsigned tmem, bool accumulate) {
@@ -506,7 +494,7 @@ __device__ void project_tile(const __nv_bfloat16* input, Matrix weight, __nv_bfl
             if constexpr (Fp4 || Packed) {
                 multiply_block_scaled<Transposed, Packed>(tiles, pipeline.tmem, k != 0);
             } else {
-                multiply_bf16(tiles, pipeline.tmem, k != 0);
+                multiply_bf16<Transposed>(tiles, pipeline.tmem, k != 0);
             }
             asm volatile(
                 "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(shared_barrier)
@@ -525,12 +513,11 @@ __device__ void project_tile(const __nv_bfloat16* input, Matrix weight, __nv_bfl
         cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, pipeline.tmem, tmem_columns);
     }
 }
-
-template <bool Fp4, bool Packed = false>
+template <bool Fp4, bool Packed = false, bool Transposed = Packed>
 __global__ __launch_bounds__(threads) void mxfp_linear_kernel(const __nv_bfloat16* input,
                                                               Matrix weight, __nv_bfloat16* output,
                                                               int rows, PackedOperands operands) {
-    constexpr int rows_per_tile = Packed ? expert_rows : tile_rows;
+    constexpr int rows_per_tile = Transposed ? expert_rows : tile_rows;
     __shared__ OperandTiles<rows_per_tile> tiles;
     __shared__ TilePipeline pipeline;
     const auto groups = static_cast<int>(gridDim.z);
@@ -540,18 +527,21 @@ __global__ __launch_bounds__(threads) void mxfp_linear_kernel(const __nv_bfloat1
     const int column_base = (group * columns) + (static_cast<int>(blockIdx.x) * tile_rows);
     const int end_column = (group + 1) * columns;
     const TileCoordinates coordinates{row_base, rows, column_base, end_column, group, groups};
-    project_tile<Fp4, Packed, Packed>(input, weight, output, coordinates, tiles, pipeline,
-                                      operands);
+    project_tile<Fp4, Transposed, Packed>(input, weight, output, coordinates, tiles, pipeline,
+                                          operands);
 }
-
 cudaError_t mxfp_linear(const void* input, Matrix weight, void* output, int32_t rows,
                         int32_t groups, cudaStream_t stream) {
     const int columns = weight.rows / groups;
-    const dim3 grid(((columns - 1) / tile_rows) + 1, ((rows - 1) / tile_rows) + 1, groups);
+    const auto tile = rows < tile_rows ? expert_rows : tile_rows;
+    const dim3 grid(((columns - 1) / tile_rows) + 1, ((rows - 1) / tile) + 1, groups);
     const auto* activation = static_cast<const __nv_bfloat16*>(input);
     auto* destination = static_cast<__nv_bfloat16*>(output);
     if (weight.format == WeightFormat::mxfp4) {
         mxfp_linear_kernel<true>
+            <<<grid, threads, 0, stream>>>(activation, weight, destination, rows, {});
+    } else if (rows < tile_rows) {
+        mxfp_linear_kernel<false, false, true>
             <<<grid, threads, 0, stream>>>(activation, weight, destination, rows, {});
     } else {
         mxfp_linear_kernel<false>
@@ -559,7 +549,6 @@ cudaError_t mxfp_linear(const void* input, Matrix weight, void* output, int32_t 
     }
     return cudaGetLastError();
 }
-
 cudaError_t packed_linear(PackedOperands operands, Matrix weight, void* output, int rows,
                           int groups, cudaStream_t stream) {
     if (rows == 0) {
@@ -874,7 +863,7 @@ bool supports_packed_mxfp8_vector(Matrix weight) {
 
 cudaError_t launch_linear(const void* input, Matrix weight, void* output, int32_t rows,
                           int32_t groups, Scalar input_type, Scalar output_type,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, bool compact_grouped = false) {
     if (rows == 0) {
         return cudaSuccess;
     }
@@ -887,6 +876,10 @@ cudaError_t launch_linear(const void* input, Matrix weight, void* output, int32_
         return cudaErrorInvalidValue;
     }
     const int32_t columns = weight.rows / groups;
+    if (compact_grouped && rows >= expert_tensor_min_rows && rows < mxfp::tile_rows &&
+        columns >= mxfp::tile_rows && mxfp::supports_mxfp8(input, weight)) {
+        return mxfp::mxfp_linear(input, weight, output, rows, groups, stream);
+    }
     if (rows >= 128 && rows <= 65535 * mxfp::tile_rows && columns >= 256 &&
         input_type == Scalar::bf16 && output_type == Scalar::bf16 &&
         (mxfp::supports_mxfp4(input, weight) || mxfp::supports_mxfp8(input, weight))) {
@@ -929,7 +922,6 @@ cudaError_t launch_linear(const void* input, Matrix weight, void* output, int32_
     }
     return cudaGetLastError();
 }
-
 }
 
 cudaError_t linear(const void* input, Matrix weight, void* output, int32_t rows, Scalar input_type,
@@ -940,6 +932,12 @@ cudaError_t linear(const void* input, Matrix weight, void* output, int32_t rows,
 cudaError_t grouped_linear(const void* input, Matrix weight, void* output, int32_t rows,
                            int32_t groups, cudaStream_t stream) {
     return launch_linear(input, weight, output, rows, groups, Scalar::bf16, Scalar::bf16, stream);
+}
+
+cudaError_t grouped_linear_compact(const void* input, Matrix weight, void* output, int32_t rows,
+                                   int32_t groups, cudaStream_t stream) {
+    return launch_linear(input, weight, output, rows, groups, Scalar::bf16, Scalar::bf16, stream,
+                         true);
 }
 
 cudaError_t grouped_linear_mxfp8(const uint8_t* input, const uint8_t* input_scales, Matrix weight,

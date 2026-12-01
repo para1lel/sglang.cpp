@@ -284,6 +284,8 @@ std::string_view prepare_mixer(ShardTransfer& transfer, const std::string& name,
     if (!name.starts_with("layers.") ||
         (!name.ends_with(".hc_attn_fn") && !name.ends_with(".hc_ffn_fn")))
         return tensor.data;
+    if (name == "layers.1.hc_attn_fn" || name == "layers.14.hc_attn_fn")
+        return tensor.data;
     constexpr size_t entries = static_cast<size_t>(hc_coefficients) * hc_streams * hidden_width;
     if (tensor.dtype != "F32" || tensor.rows != hc_coefficients ||
         tensor.cols != hc_streams * hidden_width)

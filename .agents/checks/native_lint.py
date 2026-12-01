@@ -88,7 +88,7 @@ FLASHMLA_SOURCE = "packages/ops-deepseek-v41/flashmla/flashmla_attention.cu"
 FLASHMLA_RECIPE = "packages/ops-deepseek-v41/flashmla/build.sh"
 DEEPGEMM_SOURCES = {
     "packages/model-deepseek-v41/src/ffn/megamoe.cu",
-    "packages/model-deepseek-v41/src/initial_mhc.cu",
+    "packages/model-deepseek-v41/src/mhc_prenorm.cu",
 }
 DEEPGEMM_RECIPE = "packages/model-deepseek-v41/xmake.lua"
 

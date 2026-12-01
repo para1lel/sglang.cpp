@@ -1,6 +1,7 @@
-#include "sglang/model_deepseek_v41/detail/initial_mhc.h"
+#include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 
 #include <cuda.h>
+#include <cuda_bf16.h>
 #include <deep_gemm/impls/sm100_tf32_hc_prenorm_gemm.cuh>
 
 #include <algorithm>
@@ -25,6 +26,11 @@ constexpr int barrier_bytes = barrier_count * 8;
 constexpr int gemm_shared_bytes = staged_bytes + store_bytes + barrier_bytes + 4;
 constexpr float mix_epsilon = 1e-6F;
 constexpr int sinkhorn_iterations = 20;
+constexpr int residual_width = hc_streams * hidden_width;
+constexpr int collapse_threads = 64;
+constexpr int collapse_vector = 8;
+constexpr int collapse_half_tile = collapse_threads * collapse_vector;
+constexpr int collapse_tile = 2 * collapse_half_tile;
 
 struct TensorMapLayout {
     cuuint64_t width = 0;
@@ -48,8 +54,7 @@ CUtensorMap tensor_map(const void* pointer, CUtensorMapDataType type,
         box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
         CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (result != CUDA_SUCCESS)
-        throw std::runtime_error("Encode DeepSeek initial mHC tensor map: " +
-                                 std::to_string(result));
+        throw std::runtime_error("Encode DeepSeek mHC tensor map: " + std::to_string(result));
     return map;
 }
 
@@ -65,7 +70,8 @@ struct PrenormPartials {
     int splits;
 };
 
-__global__ void initial_coefficients(PrenormPartials partials, MhcWeights weights,
+template <int width>
+__global__ void prenorm_coefficients(PrenormPartials partials, MhcWeights weights,
                                      float* coefficients) {
     const int row = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
@@ -77,7 +83,7 @@ __global__ void initial_coefficients(PrenormPartials partials, MhcWeights weight
         dot += partials.dots[(entry * hc_coefficients) + coefficient];
         sumsq += partials.squares[entry];
     }
-    const float normalized = dot * rsqrtf((sumsq / hidden_width) + rms_epsilon);
+    const float normalized = dot * rsqrtf((sumsq / width) + rms_epsilon);
     auto* output = coefficients + (static_cast<size_t>(row) * hc_coefficients);
     if (lane < 8) {
         const int group = lane / hc_streams;
@@ -101,42 +107,99 @@ __global__ void initial_coefficients(PrenormPartials partials, MhcWeights weight
         output[index] = logit;
 }
 
-template <int splits>
-constexpr auto prenorm_kernel = deep_gemm::sm100_tf32_hc_prenorm_gemm_impl<
-    hc_coefficients, hidden_width, tile_rows, tile_coefficients, tile_k, splits,
-    tensor_swizzle_bytes, pipeline_stages, warp_group, warp_group>;
+template <int width, int splits>
+constexpr auto prenorm_kernel =
+    deep_gemm::sm100_tf32_hc_prenorm_gemm_impl<hc_coefficients, width, tile_rows, tile_coefficients,
+                                               tile_k, splits, tensor_swizzle_bytes,
+                                               pipeline_stages, warp_group, warp_group>;
 
-template <int splits> void configure_prenorm() {
-    check_cuda(cudaFuncSetAttribute(prenorm_kernel<splits>,
+template <int width, int splits> void configure_prenorm() {
+    check_cuda(cudaFuncSetAttribute(prenorm_kernel<width, splits>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, gemm_shared_bytes),
-               "Set DeepSeek initial mHC shared memory");
+               "Set DeepSeek mHC prenorm shared memory");
 }
 
-template <int splits>
+template <int width, int splits>
 void launch_prenorm(int rows, CUtensorMap input, CUtensorMap weight, CUtensorMap dots,
                     float* squares, cudaStream_t stream) {
-    const auto kernel = prenorm_kernel<splits>;
+    const auto kernel = prenorm_kernel<width, splits>;
     const int tiles = (rows + tile_rows - 1) / tile_rows;
     kernel<<<splits * tiles, 2 * warp_group, gemm_shared_bytes, stream>>>(rows, input, weight, dots,
                                                                           squares);
-    check_cuda(cudaGetLastError(), "Project DeepSeek initial mHC coefficients");
+    check_cuda(cudaGetLastError(), "Project DeepSeek mHC coefficients");
+}
+
+__device__ float reduce_collapse(float sum, float* workspace, int lane) {
+    workspace[lane] = sum;
+    __syncthreads();
+    sum += workspace[static_cast<unsigned>(lane) ^ 32U];
+    for (int offset = 16; offset > 0; offset /= 2)
+        sum += __shfl_xor_sync(0xffffffffU, sum, offset);
+    return sum;
+}
+
+__global__ void delayed_input(MhcPrenormBatch batch, const __nv_bfloat16* norm) {
+    __shared__ __nv_bfloat16 collapsed[hidden_width];
+    __shared__ float workspace[collapse_threads];
+    const auto row = static_cast<size_t>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const auto* residual =
+        static_cast<const __nv_bfloat16*>(batch.residual) + (row * residual_width);
+    const auto* pre = batch.previous + (row * hc_coefficients);
+    auto* input = static_cast<__nv_bfloat16*>(batch.input) + (row * hidden_width);
+    float partials[2][collapse_vector]{};
+    for (int start = 0; start < hidden_width; start += collapse_tile) {
+        for (int half = 0; half < 2; ++half) {
+            for (int item = 0; item < collapse_vector; ++item) {
+                const int column =
+                    start + (half * collapse_half_tile) + (lane * collapse_vector) + item;
+                float value = 0.0F;
+                for (int stream = 0; stream < hc_streams; ++stream)
+                    value =
+                        fmaf(pre[stream],
+                             __bfloat162float(residual[(stream * hidden_width) + column]), value);
+                collapsed[column] = __float2bfloat16_rn(value);
+                const float rounded = __bfloat162float(collapsed[column]);
+                partials[half][item] = fmaf(rounded, rounded, partials[half][item]);
+            }
+        }
+    }
+    float sum = 0.0F;
+    for (int item = 0; item < collapse_vector; ++item) {
+        sum += partials[0][item];
+        sum += partials[1][item];
+    }
+    const float inverse =
+        rsqrtf((reduce_collapse(sum, workspace, lane) / hidden_width) + rms_epsilon);
+    for (int start = 0; start < hidden_width; start += collapse_half_tile) {
+        for (int item = 0; item < collapse_vector; ++item) {
+            const int column = start + (lane * collapse_vector) + item;
+            input[column] = __float2bfloat16_rn(__bfloat162float(collapsed[column]) * inverse *
+                                                __bfloat162float(norm[column]));
+        }
+    }
 }
 
 }
 
-InitialMhc::InitialMhc(int device) : device_(device) {
+TargetMhcPrenorm::TargetMhcPrenorm(int device) : device_(device) {
     const DeviceGuard guard(device_);
-    configure_prenorm<1>();
-    configure_prenorm<4>();
-    configure_prenorm<16>();
+    configure_prenorm<hidden_width, 1>();
+    configure_prenorm<hidden_width, 4>();
+    configure_prenorm<hidden_width, 16>();
+    configure_prenorm<residual_width, 1>();
+    configure_prenorm<residual_width, 4>();
+    configure_prenorm<residual_width, 16>();
     check_cuda(cudaDeviceGetAttribute(&sms_, cudaDevAttrMultiProcessorCount, device_),
-               "Query DeepSeek initial mHC device");
+               "Query DeepSeek mHC prenorm device");
 }
 
-void InitialMhc::forward(const MhcWeights& weights, void* input, float* coefficients, int rows,
-                         cudaStream_t stream) {
+template <int width>
+void TargetMhcPrenorm::project(const MhcWeights& weights, const MhcPrenormBatch& batch) {
+    const auto rows = batch.rows;
+    auto* const stream = batch.stream;
     const int tiles = (rows + tile_rows - 1) / tile_rows;
-    const int split_limit = std::min(sms_ / tiles, hidden_width / (4 * tile_k));
+    const int split_limit = std::min(sms_ / tiles, width / (4 * tile_k));
     int splits = split_limit > 1 ? 4 : 1;
     if (split_limit > 4)
         splits = 16;
@@ -145,12 +208,11 @@ void InitialMhc::forward(const MhcWeights& weights, void* input, float* coeffici
     auto* dots = static_cast<float*>(partials_.data());
     auto* squares = dots + (cells * hc_coefficients);
     const auto row_count = static_cast<cuuint64_t>(rows);
-    const auto a =
-        tensor_map(input, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-                   {hidden_width, row_count, cuuint64_t{hidden_width} * 2, tile_k, tile_rows});
+    const auto a = tensor_map(batch.residual, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+                              {width, row_count, cuuint64_t{width} * 2, tile_k, tile_rows});
     const auto b = tensor_map(weights.projection, CU_TENSOR_MAP_DATA_TYPE_TFLOAT32,
                               {
-                                  hidden_width,
+                                  width,
                                   hc_coefficients,
                                   cuuint64_t{hc_streams} * hidden_width * sizeof(float),
                                   tensor_swizzle_bytes / sizeof(float),
@@ -167,23 +229,35 @@ void InitialMhc::forward(const MhcWeights& weights, void* input, float* coeffici
                               });
     switch (splits) {
     case 16:
-        launch_prenorm<16>(rows, a, b, d, squares, stream);
+        launch_prenorm<width, 16>(rows, a, b, d, squares, stream);
         break;
     case 4:
-        launch_prenorm<4>(rows, a, b, d, squares, stream);
+        launch_prenorm<width, 4>(rows, a, b, d, squares, stream);
         break;
     default:
-        launch_prenorm<1>(rows, a, b, d, squares, stream);
+        launch_prenorm<width, 1>(rows, a, b, d, squares, stream);
         break;
     }
-    initial_coefficients<<<rows, 32, 0, stream>>>({dots, squares, rows, splits}, weights,
-                                                  coefficients);
-    check_cuda(cudaGetLastError(), "Normalize DeepSeek initial mHC coefficients");
+    prenorm_coefficients<width>
+        <<<rows, 32, 0, stream>>>({dots, squares, rows, splits}, weights, batch.current);
+    check_cuda(cudaGetLastError(), "Normalize DeepSeek mHC coefficients");
+}
+
+void TargetMhcPrenorm::initial(const MhcWeights& weights, void* input, float* coefficients,
+                               int rows, cudaStream_t stream) {
+    project<hidden_width>(weights, {input, nullptr, coefficients, input, rows, stream});
     check_cuda(rms_norm(input, weights.norm, input, rows, hidden_width, rms_epsilon, stream),
                "Normalize DeepSeek initial attention input");
 }
 
-size_t InitialMhc::device_bytes() const noexcept {
+void TargetMhcPrenorm::delayed(const MhcWeights& weights, const MhcPrenormBatch& batch) {
+    project<residual_width>(weights, batch);
+    delayed_input<<<batch.rows, collapse_threads, 0, batch.stream>>>(
+        batch, static_cast<const __nv_bfloat16*>(weights.norm));
+    check_cuda(cudaGetLastError(), "Normalize DeepSeek delayed attention input");
+}
+
+size_t TargetMhcPrenorm::device_bytes() const noexcept {
     return partials_.size();
 }
 

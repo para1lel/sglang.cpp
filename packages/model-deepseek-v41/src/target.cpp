@@ -1,6 +1,6 @@
 #include "sglang/model_deepseek_v41/target.h"
 
-#include "sglang/model_deepseek_v41/detail/initial_mhc.h"
+#include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
 #include "sglang/model_deepseek_v41/detail/shifted_mhc.h"
 #include "sglang/model_deepseek_v41/device.h"
@@ -102,6 +102,7 @@ struct RankState {
               bool use_draft);
     void prepare(const TargetRankBatch& batch);
     void input_mhc(const MhcWeights& weights) const;
+    void delayed_mhc(const MhcWeights& weights);
     void shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments);
     bool shift_attention(int32_t layer) const;
     void prepare_host_scores(size_t indices_bytes);
@@ -119,7 +120,7 @@ struct RankState {
     const Matrix& norm;
     DeviceStream stream;
     ScoreHead head;
-    InitialMhc initial_mhc;
+    TargetMhcPrenorm prenorm;
     ShiftedMhc shifted_mhc;
     TargetAttention attention;
     FfnWorkspace ffn;
@@ -148,7 +149,7 @@ struct RankState {
 RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_tokens,
                      int page_capacity, bool use_draft)
     : device(weights.device()), embed(weights.at("embed.weight")), norm(weights.at("norm.weight")),
-      stream(device), head(device, stream.get(), weights.at("head.weight")), initial_mhc(device),
+      stream(device), head(device, stream.get(), weights.at("head.weight")), prenorm(device),
       shifted_mhc(device), attention(weights, lanes, page_tokens, page_capacity) {
     layers.reserve(target_layers);
     for (int layer = 0; layer < target_layers; ++layer) {
@@ -198,14 +199,25 @@ void RankState::prepare(const TargetRankBatch& batch) {
     check_cuda(mhc_expand(input.data(), residual.data(), static_cast<float*>(previous.data()), rows,
                           hidden_width, stream.get()),
                "Expand target residual");
-    initial_mhc.forward(layers.front().attention, input.data(), static_cast<float*>(current.data()),
-                        rows, stream.get());
+    prenorm.initial(layers.front().attention, input.data(), static_cast<float*>(current.data()),
+                    rows, stream.get());
 }
 
 void RankState::input_mhc(const MhcWeights& weights) const {
     const DeviceGuard guard(device);
     begin_mhc(weights, residual.data(), static_cast<const float*>(previous.data()),
               static_cast<float*>(current.data()), input.data(), rows, stream.get());
+}
+
+void RankState::delayed_mhc(const MhcWeights& weights) {
+    prenorm.delayed(weights, {
+                                 residual.data(),
+                                 static_cast<const float*>(previous.data()),
+                                 static_cast<float*>(current.data()),
+                                 input.data(),
+                                 rows,
+                                 stream.get(),
+                             });
 }
 
 void RankState::shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments) {
@@ -344,7 +356,7 @@ size_t RankState::device_bytes() const noexcept {
                    input.size() + output.size() + previous.size() + current.size() +
                    score_rows.size() + score_residual.size() + score_hidden.size() +
                    score_mix.size() + score_bf16.size() + score_logits.size() + ffn.device_bytes() +
-                   head.workspace.size() + initial_mhc.device_bytes() + shifted_mhc.device_bytes();
+                   head.workspace.size() + prenorm.device_bytes() + shifted_mhc.device_bytes();
     for (const auto& tap : taps)
         bytes += tap.size();
     for (const auto& layer : layers)
@@ -395,7 +407,8 @@ TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenize
 }
 
 void TargetState::layer(int32_t index) {
-    if (index == 1 || index == 14) {
+    const bool inject_engram = index == 1 || index == 14;
+    if (inject_engram) {
         std::array<EngramRankBatch, dep_ranks> batches{};
         for (size_t i = 0; i < ranks.size(); ++i) {
             const auto& rank = *ranks[i];
@@ -418,7 +431,9 @@ void TargetState::layer(int32_t index) {
                 rank.shift_mhc(layer.attention, layer.attention_fragments);
             } else {
                 rank.tap(index);
-                if (index > 0)
+                if (inject_engram)
+                    rank.delayed_mhc(layer.attention);
+                else if (index > 0)
                     rank.input_mhc(layer.attention);
             }
             rank.attention.forward_layer(index, rank.input.data(), rank.output.data(),

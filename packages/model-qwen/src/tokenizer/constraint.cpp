@@ -3,15 +3,17 @@
 #include "sglang/json.h"
 #include "sglang/utf8.h"
 
-#include <cstring>
-#include <span>
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <string>
 
 namespace sglang {
 namespace {
+constexpr std::array qwen_eos{end_of_text, end_of_message};
 
 constexpr int max_choices = 32;
 constexpr int max_literal_bytes = 256;
@@ -87,10 +89,12 @@ std::vector<std::string> choices(std::string_view text) {
 
 }
 
-TokenConstraint::TokenConstraint() : nodes_(1) {
+TokenConstraint::TokenConstraint(const Tokenizer& tokenizer)
+    : nodes_(1), vocab_size_(tokenizer.vocab_size()), eos_ids_(tokenizer.eos_ids()) {
 }
 
-TokenConstraint::TokenConstraint(const SglangQwenConstraintV1& view) : view_(view) {
+TokenConstraint::TokenConstraint(const SglangQwenConstraintV1& view)
+    : view_(view), eos_ids_(qwen_eos) {
     view_.retain(view_.context);
 }
 
@@ -177,7 +181,7 @@ int TokenConstraint::target(const SglangQwenConstraintNodeV1& node, int token) {
 }
 
 bool constraint_eos(int token) {
-    return token == end_of_text || token == end_of_message;
+    return std::ranges::find(qwen_eos, static_cast<TokenId>(token)) != qwen_eos.end();
 }
 
 void ConstraintCursor::candidates(const TokenConstraint& constraint, int remaining,
@@ -197,7 +201,7 @@ void ConstraintCursor::candidates(const TokenConstraint& constraint, int remaini
         }
     } else {
         auto edge = edges.begin();
-        for (int token = 0; token < static_cast<int>(model_vocab_size); ++token) {
+        for (int token = 0; token < static_cast<int>(constraint.vocab_size_); ++token) {
             int next = node.fallback;
             if (edge != edges.end() && static_cast<int>(edge->token) == token) {
                 next = (edge++)->next;
@@ -208,14 +212,15 @@ void ConstraintCursor::candidates(const TokenConstraint& constraint, int remaini
         }
     }
     if (node.accepting != 0) {
-        candidates_.insert(std::lower_bound(candidates_.begin(), candidates_.end(), end_of_text),
-                           end_of_text);
-        candidates_.insert(std::lower_bound(candidates_.begin(), candidates_.end(), end_of_message),
-                           end_of_message);
+        for (const auto id : constraint.eos_ids_) {
+            const auto token = static_cast<int>(id);
+            candidates_.insert(std::lower_bound(candidates_.begin(), candidates_.end(), token),
+                               token);
+        }
     }
     mask_.clear();
     if (force_mask || candidates_.size() > constraint_max_candidates) {
-        mask_.assign(constraint_mask_words, 0);
+        mask_.assign((constraint.vocab_size_ + 31) / 32, 0);
         for (const int id : candidates_) {
             const auto token = static_cast<unsigned>(id);
             mask_[token / 32] |= std::uint32_t{1} << (token % 32);
@@ -236,7 +241,8 @@ void ConstraintCursor::reset_to(const ConstraintCursor& other) {
 
 bool ConstraintCursor::commit(int token, const TokenConstraint& constraint, int remaining) {
     const auto node = constraint.node(node_);
-    if (constraint_eos(token) && node.accepting != 0) {
+    if (node.accepting != 0 &&
+        std::ranges::contains(constraint.eos_ids_, static_cast<TokenId>(token))) {
         return true;
     }
     const int target = TokenConstraint::target(node, token);
@@ -259,7 +265,7 @@ void TokenConstraint::finalize_choice(Node& node) {
         std::unique(edges.begin(), edges.end(),
                     [](const Edge& left, const Edge& right) { return left.token == right.token; }),
         edges.end());
-    if (edges.size() > constraint_max_candidates - 2)
+    if (edges.size() > constraint_max_candidates - eos_ids_.size())
         throw std::invalid_argument("ebnf has too many next-token choices");
     if (node.accepting) {
         node.minimum = 0;
@@ -275,7 +281,7 @@ void TokenConstraint::finalize_choice(Node& node) {
 std::shared_ptr<const TokenConstraint> TokenConstraint::compile(const Tokenizer& tokenizer,
                                                                 std::string_view ebnf) {
     const auto values = choices(ebnf);
-    auto result = std::shared_ptr<TokenConstraint>(new TokenConstraint);
+    auto result = std::shared_ptr<TokenConstraint>(new TokenConstraint(tokenizer));
     std::vector<std::map<char, int>> trie(1);
     std::vector<TokenId> tokens;
     const auto add_choice = [&](const std::string& value) {

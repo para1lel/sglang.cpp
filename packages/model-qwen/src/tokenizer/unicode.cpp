@@ -7,10 +7,12 @@
 #include <unicode/uchar.h>
 #include <unicode/uniset.h>
 #include <unicode/ustring.h>
+#include <unicode/utf8.h>
 
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -21,6 +23,8 @@ constexpr unsigned letter = 1;
 constexpr unsigned mark = 2;
 constexpr unsigned number = 4;
 constexpr unsigned space = 8;
+constexpr unsigned punctuation = 16;
+constexpr unsigned cjk = 32;
 constexpr unsigned word = letter | mark;
 
 static_assert(U_ICU_VERSION_MAJOR_NUM == 78 && U_ICU_VERSION_MINOR_NUM == 3);
@@ -66,7 +70,7 @@ bool ascii(std::string_view bytes) {
     return std::all_of(bytes.begin(), bytes.end(), [](unsigned char byte) { return byte < 128; });
 }
 
-unsigned properties(char32_t scalar) {
+template <bool IncludePunctuation = false> unsigned properties(char32_t scalar) {
     if (scalar < 128) {
         if ((scalar | 32) >= U'a' && (scalar | 32) <= U'z') {
             return letter;
@@ -74,7 +78,10 @@ unsigned properties(char32_t scalar) {
         if (scalar >= U'0' && scalar <= U'9') {
             return number;
         }
-        return scalar == U' ' || (scalar >= 9 && scalar <= 13) ? space : 0;
+        if (scalar == U' ' || (scalar >= 9 && scalar <= 13)) {
+            return space;
+        }
+        return IncludePunctuation && scalar >= 33 && scalar <= 126 ? punctuation : 0;
     }
     const auto point = static_cast<UChar32>(scalar);
     const auto category = U_GET_GC_MASK(point);
@@ -85,6 +92,8 @@ unsigned properties(char32_t scalar) {
         flags = mark;
     } else if ((category & U_GC_N_MASK) != 0) {
         flags = number;
+    } else if (IncludePunctuation && (category & (U_GC_P_MASK | U_GC_S_MASK)) != 0) {
+        flags = punctuation;
     } else if (u_isUWhiteSpace(point) != 0) {
         flags = space;
     }
@@ -277,6 +286,77 @@ std::size_t piece_end(std::u32string_view text, const std::vector<unsigned char>
     return end == size ? end : std::max(start + 1, end - 1);
 }
 
+unsigned deepseek_properties(char32_t scalar) {
+    const auto east_asian =
+        (scalar >= U'一' && scalar <= U'龥') || (scalar >= 0x3040 && scalar <= 0x30ff);
+    return properties<true>(scalar) | (east_asian ? cjk : 0);
+}
+
+std::size_t deepseek_space_end(std::u32string_view text, std::span<const unsigned char> flags,
+                               std::size_t start) {
+    auto end = start;
+    auto line_end = start;
+    while (end < text.size() && (flags[end] & space) != 0) {
+        if (newline(text[end])) {
+            line_end = end + 1;
+        }
+        ++end;
+    }
+    if (line_end != start) {
+        return line_end;
+    }
+    return end == text.size() || end <= start + 1 ? end : end - 1;
+}
+
+std::size_t deepseek_piece_end(std::u32string_view text, std::span<const unsigned char> flags,
+                               std::size_t start) {
+    const auto size = text.size();
+    const auto has = [&](std::size_t at, unsigned wanted) { return (flags[at] & wanted) != 0; };
+    const auto ascii_letter = [&](std::size_t at) { return text[at] < 128 && has(at, letter); };
+    auto end = start + 1;
+    if (text[start] < 128 && has(start, punctuation) && end < size && ascii_letter(end)) {
+        while (end < size && ascii_letter(end)) {
+            ++end;
+        }
+        return end;
+    }
+    if (has(start, word) ||
+        (!newline(text[start]) && !has(start, punctuation) && end < size && has(end, word))) {
+        while (end < size && has(end, word)) {
+            ++end;
+        }
+        return end;
+    }
+    end = start + static_cast<unsigned>(text[start] == U' ');
+    if (end < size && has(end, punctuation)) {
+        while (end < size && has(end, punctuation)) {
+            ++end;
+        }
+        while (end < size && newline(text[end])) {
+            ++end;
+        }
+        return end;
+    }
+    return deepseek_space_end(text, flags, start);
+}
+
+template <typename Emit>
+void split_deepseek_words(std::u32string_view text, std::span<const unsigned char> flags,
+                          std::size_t start, std::size_t end, const Emit& emit) {
+    text = text.substr(start, end - start);
+    flags = flags.subspan(start, end - start);
+    for (std::size_t cursor = 0; cursor < text.size();) {
+        const auto match_end = deepseek_piece_end(text, flags, cursor);
+        if (match_end == cursor) {
+            ++cursor;
+            continue;
+        }
+        emit(start + cursor);
+        emit(start + match_end);
+        cursor = match_end;
+    }
+    emit(end);
+}
 }
 
 std::string normalize_nfc(std::string_view bytes) {
@@ -321,4 +401,39 @@ void split_pieces(std::string_view bytes, const std::function<void(std::string_v
     }
 }
 
+void split_deepseek_v41_pieces(std::string_view bytes,
+                               const std::function<void(std::string_view)>& consume) {
+    const auto text = read_utf8(bytes);
+    std::vector<unsigned char> flags;
+    flags.reserve(text.size());
+    for (const auto point : text) {
+        flags.push_back(static_cast<unsigned char>(deepseek_properties(point)));
+    }
+    std::size_t cursor = 0;
+    const auto emit = [&](std::size_t end) {
+        auto length = std::size_t{0};
+        while (cursor < end) {
+            const auto point = text[cursor++];
+            length += 1U + (point >= 0x80) + (point >= 0x800) + (point >= 0x10000);
+        }
+        if (length != 0) {
+            consume(bytes.substr(0, length));
+            bytes.remove_prefix(length);
+        }
+    };
+    for (std::size_t start = 0; start < text.size();) {
+        const auto kind = flags[start] & (number | cjk);
+        const auto limit = kind == number ? std::min(start + 3, text.size()) : text.size();
+        auto end = start + 1;
+        while (end < limit && (flags[end] & (number | cjk)) == kind) {
+            ++end;
+        }
+        if (kind == number) {
+            emit(end);
+        } else {
+            split_deepseek_words(text, flags, start, end, emit);
+        }
+        start = end;
+    }
+}
 }

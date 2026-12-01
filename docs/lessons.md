@@ -25,3 +25,22 @@ Saved counts and medians hid differences in device, inputs, and draft policy. An
 A shared HTTP fixture changed `server_policy` from an entry count to a Boolean. The batch lifecycle runner still passed the former entry count `4`. The Boolean identity check rejected that value before the first request. Later assertions also used the former per-step store events. [Lifecycle call at the reviewed revision](https://github.com/para1lel/sglang.cpp/blob/7e349bb224fbb5715a2c5ff937d513d860fe6d01/tests/batch/checkpoint_lifecycle.py#L246)<!-- prefix: "http.server_" --> · [Review finding](https://github.com/para1lel/sglang.cpp/pull/1#discussion_r4694496532)
 
 When a shared fixture changes, trace its imports and calls across test directories. Exercise each affected public entry point in its documented cache mode. Compare recovered continuation IDs with cold output when a runner depends on prefix reuse. [Cache verification](../packages/sequence-cache/docs/prefix-cache.md#verification)
+
+## L017 · Golden generation missed held-out score failures
+
+The C15 DeepSeek composition passed the pinned vLLM golden comparison and the 34-row work check. It failed all four held-out cases. The arithmetic case matched all 24 generated token IDs. Its logprob errors exceeded tolerance at 18 steps. Independent changes had corrected global cache packing and Engram gate reductions. [Cache packing correction](https://github.com/para1lel/sglang.cpp/commit/268581c639c737a5a9acf55a4c2ab7f008b220cb) · [Engram reduction correction](https://github.com/para1lel/sglang.cpp/commit/8a72b8ac4baafb446029db33d9f0f60aa302d014)
+
+When a kernel replacement can change quantization bins or routing decisions, pin independent expected values at the affected tensor or route boundary. Check the shapes on each side of a changed dispatch threshold. Keep public generation cases separate from kernel tuning inputs. Compare greedy token IDs and per-step logprobs against the pinned reference. Set score and overlap tolerances for the case and route being compared. [Score comparison](https://github.com/para1lel/sglang.cpp/blob/f499ae2ae3812a86c96bc2a302a8de9334134caf/packages/model-deepseek-v41/tests/production_oracle.py#L415-L451)<!-- prefix: "def compare(" -->
+
+The tracked target-only comparison uses the fixture's checkpoint, vLLM revision, and four cold inputs. It reads 24 greedy output IDs and the top 20 raw logprobs per step. The reference comparison requires at least 12 shared tokens per step, with peak error at most 0.5 and mean absolute error at most 0.25. Set both URL variables to running servers and the launch variables to their JSON receipts. Set `evidence` to a new output directory. Launch the reference without speculative decoding and pass `--logprobs-mode raw_logprobs`, `--enable-prefix-caching`, and `--enable-prompt-tokens-details`. Use `--dep-mtp-steps 0` on native. [Frozen token IDs and tolerances](https://github.com/para1lel/sglang.cpp/blob/f499ae2ae3812a86c96bc2a302a8de9334134caf/packages/model-deepseek-v41/tests/production_fixtures.json#L20-L34)<!-- prefix: "\"tolerances\"" --> · [Native score tap](https://github.com/para1lel/sglang.cpp/blob/f499ae2ae3812a86c96bc2a302a8de9334134caf/packages/model-deepseek-v41/tests/production_oracle.py#L145-L172)<!-- prefix: "def native_r" --> · [Launch checks](https://github.com/para1lel/sglang.cpp/blob/f499ae2ae3812a86c96bc2a302a8de9334134caf/packages/model-deepseek-v41/tests/production_oracle.py#L376-L398)<!-- prefix: "def load_lau" -->
+
+```bash
+mkdir "$evidence"
+oracle=packages/model-deepseek-v41/tests/production_oracle.py
+python3 -IB "$oracle" reference --url "$reference_url" --launch "$reference_launch" \
+    --namespace lesson-017 --out "$evidence/reference.json"
+python3 -IB "$oracle" target --url "$native_url" --launch "$native_launch" \
+    --namespace lesson-017 --reference "$evidence/reference.json" --out "$evidence/target.json"
+```
+
+The historical C15 failure used a live server with five draft steps and source receipt SHA-256 `d600b9ae821e56fba2c56aa942997bd228930228e873360394f66b88318f3d31`. The review record preserves its launch and the raw comparisons.

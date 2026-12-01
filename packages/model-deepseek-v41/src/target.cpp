@@ -19,7 +19,8 @@ namespace sglang::deepseek_v41 {
 namespace {
 
 constexpr int score_lanes = 24;
-constexpr int score_batch_size = score_lanes * 6;
+constexpr int score_decode_width = 6;
+constexpr int score_batch_size = score_lanes * score_decode_width;
 constexpr size_t blas_workspace_bytes = size_t{4} * 1024 * 1024;
 constexpr size_t row_bytes = size_t{hidden_width} * 2;
 constexpr int first_tap = target_layers - 3;
@@ -95,6 +96,37 @@ void PinnedRelease::operator()(void* data) const noexcept {
     static_cast<void>(cudaFreeHost(data));
 }
 
+struct TargetScoreBuffers {
+    TargetScoreBuffers(int device, size_t lanes, bool use_draft);
+    void reserve(int device, size_t capacity);
+    size_t bytes() const noexcept;
+
+    DeviceBuffer indices;
+    DeviceBuffer residual;
+    DeviceBuffer hidden;
+    DeviceBuffer mix;
+    DeviceBuffer bf16;
+    DeviceBuffer logits;
+};
+
+TargetScoreBuffers::TargetScoreBuffers(int device, size_t lanes, bool use_draft) {
+    reserve(device, lanes * (use_draft ? score_decode_width : 1));
+}
+
+void TargetScoreBuffers::reserve(int device, size_t capacity) {
+    indices.reserve(device, capacity * sizeof(int32_t));
+    residual.reserve(device, capacity * row_bytes * hc_streams);
+    hidden.reserve(device, capacity * row_bytes);
+    mix.reserve(device, capacity * hc_coefficients * sizeof(float));
+    const size_t elements = capacity * vocabulary;
+    bf16.reserve(device, elements * sizeof(uint16_t));
+    logits.reserve(device, elements * sizeof(float));
+}
+
+size_t TargetScoreBuffers::bytes() const noexcept {
+    return indices.size() + residual.size() + hidden.size() + mix.size() + bf16.size() +
+           logits.size();
+}
 }
 
 struct RankState {
@@ -134,12 +166,7 @@ struct RankState {
     DeviceBuffer previous;
     DeviceBuffer current;
     std::array<DeviceBuffer, 3> taps;
-    DeviceBuffer score_rows;
-    DeviceBuffer score_hidden;
-    DeviceBuffer score_mix;
-    DeviceBuffer score_residual;
-    DeviceBuffer score_bf16;
-    DeviceBuffer score_logits;
+    TargetScoreBuffers scores;
     std::unique_ptr<void, PinnedRelease> host_scores;
     bool scores_pending = false;
     size_t host_capacity = 0;
@@ -150,7 +177,8 @@ RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_t
                      int page_capacity, bool use_draft)
     : device(weights.device()), embed(weights.at("embed.weight")), norm(weights.at("norm.weight")),
       stream(device), head(device, stream.get(), weights.at("head.weight")), prenorm(device),
-      shifted_mhc(device), attention(weights, lanes, page_tokens, page_capacity) {
+      shifted_mhc(device), attention(weights, lanes, page_tokens, page_capacity),
+      scores(device, static_cast<size_t>(lanes), use_draft) {
     layers.reserve(target_layers);
     for (int layer = 0; layer < target_layers; ++layer) {
         const auto prefix = "layers." + std::to_string(layer);
@@ -288,32 +316,26 @@ float* RankState::launch_logits(std::span<const int32_t> selected,
     prepare_host_scores(indices_bytes);
     auto* staging = static_cast<uint8_t*>(host_scores.get());
     std::ranges::copy(selected, reinterpret_cast<int32_t*>(staging));
-    score_rows.reserve(device, selected.size_bytes());
-    score_residual.reserve(device, count * row_bytes * hc_streams);
-    score_hidden.reserve(device, count * row_bytes);
-    score_mix.reserve(device, static_cast<size_t>(count) * hc_coefficients * sizeof(float));
-    const size_t score_elements = selected.size() * vocabulary;
-    score_bf16.reserve(device, score_elements * sizeof(uint16_t));
-    score_logits.reserve(device, score_elements * sizeof(float));
-    check_cuda(cudaMemcpyAsync(score_rows.data(), staging, selected.size_bytes(),
+    scores.reserve(device, selected.size());
+    check_cuda(cudaMemcpyAsync(scores.indices.data(), staging, selected.size_bytes(),
                                cudaMemcpyHostToDevice, active),
                "Upload target output rows");
-    const auto* indices = static_cast<const int32_t*>(score_rows.data());
-    check_cuda(gather_rows(residual.data(), indices, score_residual.data(), count,
+    const auto* indices = static_cast<const int32_t*>(scores.indices.data());
+    check_cuda(gather_rows(residual.data(), indices, scores.residual.data(), count,
                            hc_streams * hidden_width, active),
                "Select target residual rows");
-    check_cuda(
-        gather_rows(previous.data(), indices, score_mix.data(), count, 2 * hc_coefficients, active),
-        "Select target mHC mix rows");
-    check_cuda(mhc_pre(score_residual.data(), static_cast<const float*>(score_mix.data()),
-                       score_hidden.data(), count, hidden_width, active),
+    check_cuda(gather_rows(previous.data(), indices, scores.mix.data(), count, 2 * hc_coefficients,
+                           active),
+               "Select target mHC mix rows");
+    check_cuda(mhc_pre(scores.residual.data(), static_cast<const float*>(scores.mix.data()),
+                       scores.hidden.data(), count, hidden_width, active),
                "Collapse target rows");
-    check_cuda(rms_norm(score_hidden.data(), norm.data, score_hidden.data(), count, hidden_width,
+    check_cuda(rms_norm(scores.hidden.data(), norm.data, scores.hidden.data(), count, hidden_width,
                         rms_epsilon, active),
                "Normalize target outputs");
-    auto* const logits = static_cast<float*>(score_logits.data());
-    head.project(score_hidden.data(), score_bf16.data(), count);
-    check_cuda(widen_target_scores(score_bf16.data(), logits, count, active),
+    auto* const logits = static_cast<float*>(scores.logits.data());
+    head.project(scores.hidden.data(), scores.bf16.data(), count);
+    check_cuda(widen_target_scores(scores.bf16.data(), logits, count, active),
                "Widen DeepSeek target logits for sampling");
     auto* destination = reinterpret_cast<float*>(staging + indices_bytes);
     for (const auto& range : host_ranges) {
@@ -354,9 +376,8 @@ void RankState::commit(std::span<const int32_t> ends, std::span<const TargetCont
 size_t RankState::device_bytes() const noexcept {
     size_t bytes = attention.device_bytes() + ids.size() + history.size() + residual.size() +
                    input.size() + output.size() + previous.size() + current.size() +
-                   score_rows.size() + score_residual.size() + score_hidden.size() +
-                   score_mix.size() + score_bf16.size() + score_logits.size() + ffn.device_bytes() +
-                   head.workspace.size() + prenorm.device_bytes() + shifted_mhc.device_bytes();
+                   scores.bytes() + ffn.device_bytes() + head.workspace.size() +
+                   prenorm.device_bytes() + shifted_mhc.device_bytes();
     for (const auto& tap : taps)
         bytes += tap.size();
     for (const auto& layer : layers)

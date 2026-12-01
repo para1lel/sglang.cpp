@@ -279,13 +279,14 @@ def deepseek_coverage(
         for value in timings.values()
     ):
         issues.append("The harness is missing profiling p90 TTFT or ITL")
+    phase = duration_coverage(metadata, issues)
     if not has_denominators:
         issues.append("Required cache hit or interactivity metrics have no denominator")
     return timings, {
         "submission_valid": metadata.get("submission_valid"),
         "submission_invalid_reasons": metadata.get("submission_invalid_reasons", []),
         "failure_fraction": failures,
-        "metric_duration_coverage": duration_coverage(metadata, issues),
+        "metric_duration_coverage": phase,
     }
 
 

@@ -273,6 +273,31 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
                "Project target attention output");
 }
 #else
+FlashMlaGatheredCache TargetAttentionState::gather_view(int32_t layer,
+                                                        int32_t owner) const noexcept {
+    const auto& wave = layer == candidate_layer ? plan : queries(layer);
+    const auto global_rows =
+        static_cast<int32_t>(gather.pages.host.size()) * owners[owner].page_rows;
+    return {work.fused_scratch.data(), gather.page_slots.data(), global_rows,
+            static_cast<int32_t>(gather.ring_rows.host.size()), wave.rows()};
+}
+
+void TargetAttentionState::gather_cache(const AttentionLayer& attention, cudaStream_t stream) {
+    const auto [layer, owner, top_k] = attention;
+    if (owner < 0 || top_k == 0 || gather.pages.host.empty())
+        return;
+    const auto view = gather_view(layer, owner);
+    const auto cache = records(attention, 0).cache;
+    if (layer == kv_owner_layers[owner]) {
+        check_cuda(flashmla_gather_owner_pages(cache, gather.pages.data(),
+                                               static_cast<int32_t>(gather.pages.host.size()),
+                                               cache_ratio(owner), view.bank, stream),
+                   "Gather target owner cache");
+    }
+    check_cuda(flashmla_gather_swa_rows(cache, gather.ring_rows.data(), view, stream),
+               "Gather target sliding window");
+}
+
 void TargetAttentionState::project_output(const AttentionLayer& attention,
                                           const AttentionTile& batch, cudaStream_t stream) {
     const auto [layer, owner_id, top_k] = attention;
@@ -303,11 +328,24 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
             attended + (static_cast<size_t>(first + start) * width),
             scales + (static_cast<size_t>(first + start) * scale_width),
         };
-        check_cuda(flashmla_fused(query + (offset * bf16_bytes), weights.sink, spans,
-                                  {selected, nullptr}, rotary + rope_offset, packed,
-                                  {cache, page_capacity, run_rows, top_k, scale}, range->mode,
-                                  work.fused_scratch.data(), stream, FlashMlaOutputOrder::fused),
-                   "Run fused target sparse attention");
+        const FlashMlaAttention launch{cache, page_capacity, run_rows, top_k, scale};
+        const auto* run_query = query + (offset * bf16_bytes);
+        if (attention.owner >= 0 && top_k != 0 && !gather.pages.host.empty()) {
+            const auto view = gather_view(layer, attention.owner);
+            const auto bank_rows = view.global_rows + view.ring_rows + view.chunk_rows;
+            auto* scratch = static_cast<uint8_t*>(view.bank) +
+                            (static_cast<size_t>(bank_rows) * head_width * bf16_bytes);
+            check_cuda(flashmla_gathered(run_query, weights.sink, spans, {selected, nullptr},
+                                         rotary + rope_offset, packed, launch, view, scratch,
+                                         stream),
+                       "Run gathered target sparse attention");
+        } else {
+            check_cuda(flashmla_fused(run_query, weights.sink, spans, {selected, nullptr},
+                                      rotary + rope_offset, packed, launch, range->mode,
+                                      work.fused_scratch.data(), stream,
+                                      FlashMlaOutputOrder::fused),
+                       "Run fused target sparse attention");
+        }
         start += run_rows;
     }
     const auto output_rows = first + count;
@@ -363,6 +401,9 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
         if (owner >= 0 && layer == kv_owner_layers[owner])
             append_cache(owner, input, stream);
     }
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    gather_cache({layer, owner, top_k}, stream);
+#endif
     const bool compact = !batch.retained_rows.empty();
     const auto projection_tile =
         compact ? attention_tile_rows : attention_projection_tile_rows(rows);

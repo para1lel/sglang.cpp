@@ -112,6 +112,12 @@ struct AttentionModeRange {
     int32_t end;
     FlashMlaMode mode;
 };
+
+struct AttentionOwnerGather {
+    AttentionMetadata<FlashMlaGatherPage> pages;
+    AttentionMetadata<int32_t> page_slots;
+    AttentionMetadata<int32_t> ring_rows;
+};
 #endif
 
 struct AttentionPlan {
@@ -236,6 +242,9 @@ struct TargetAttentionState {
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     void prepare_rotary(const AttentionPlan& batch, cudaStream_t stream);
     void reserve_fused(size_t rows, size_t tile);
+    void plan_owner_gather(cudaStream_t stream);
+    FlashMlaGatheredCache gather_view(int32_t layer, int32_t owner) const noexcept;
+    void gather_cache(const AttentionLayer& attention, cudaStream_t stream);
 #endif
     void commit(std::span<const int32_t> ends, cudaStream_t stream);
     void plan_commit(std::span<const int32_t> ends);
@@ -258,6 +267,9 @@ struct TargetAttentionState {
     AttentionPlan upper;
     AttentionMetadata<QuerySpan> cut_spans;
     AttentionWorkspace work;
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    AttentionOwnerGather gather;
+#endif
 };
 
 }

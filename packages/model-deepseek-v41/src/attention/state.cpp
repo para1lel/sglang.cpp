@@ -188,6 +188,16 @@ void TargetAttentionState::reserve_fused(size_t rows, size_t tile) {
         buffer.reserve(device, rows * rotary_width * sizeof(float));
     const auto top_k = std::min(max_index_topk, plan.max_visible[0]);
     size_t scratch_bytes = 0;
+    if (!gather.pages.host.empty()) {
+        const auto count = static_cast<int32_t>(tile);
+        const auto bank_rows =
+            gather.pages.host.size() * page_tokens + gather.ring_rows.host.size() + rows;
+        const auto bank_bytes = bank_rows * head_width * bf16_bytes;
+        work.fused_scratch.reserve(
+            device, std::max(bank_bytes + flashmla_gathered_workspace(count, top_k),
+                             flashmla_fused_workspace(count, 0, FlashMlaMode::prefill)));
+        return;
+    }
     int32_t start = 0;
     for (const auto& range : plan.mode_ranges) {
         const auto count = std::min(static_cast<int32_t>(tile), range.end - start);
@@ -242,6 +252,10 @@ AttentionMemory TargetAttentionState::memory() const noexcept {
 size_t TargetAttentionState::device_bytes() const noexcept {
     auto bytes = rope_frequencies.size() + work.device_bytes() + plan.device_bytes() +
                  upper.device_bytes() + cut_spans.device.size();
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    bytes += gather.pages.device.size() + gather.page_slots.device.size() +
+             gather.ring_rows.device.size();
+#endif
     for (const auto& owner : owners)
         bytes += owner.global.size() + owner.keys.size() + owner.saved.size() +
                  owner.saved_gates.size() + owner.tail.size() + owner.tail_gates.size();

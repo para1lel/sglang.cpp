@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <stdexcept>
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    #include <unordered_map>
+#endif
 
 namespace sglang::deepseek_v41 {
 
@@ -22,6 +25,9 @@ template struct AttentionMetadata<int32_t>;
 template struct AttentionMetadata<int64_t>;
 template struct AttentionMetadata<QuerySpan>;
 template struct AttentionMetadata<PairEmission>;
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+template struct AttentionMetadata<FlashMlaGatherPage>;
+#endif
 
 int32_t AttentionPlan::rows() const noexcept {
     return static_cast<int32_t>(positions.host.size());
@@ -136,6 +142,9 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
             lane.earliest_commit = lane.begin;
         append(lane);
     }
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    plan_owner_gather(stream);
+#endif
     upper.append_retained(plan, cut_spans);
     reserve();
     plan.upload(device, stream);
@@ -197,6 +206,66 @@ int32_t AttentionPlan::retained_row(int32_t row) const {
 }
 
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+void TargetAttentionState::plan_owner_gather(cudaStream_t stream) {
+    constexpr int32_t minimum_rows = 128;
+    constexpr int32_t max_slots = 131072;
+    gather.pages.host.clear();
+    gather.page_slots.host.clear();
+    gather.ring_rows.host.clear();
+    if (plan.rows() < minimum_rows || plan.mode_ranges.size() != 1 ||
+        plan.mode_ranges.front().mode != FlashMlaMode::prefill || plan.max_visible[0] > max_slots ||
+        page_tokens > max_slots)
+        return;
+
+    const auto max_pages = static_cast<size_t>(max_slots / page_tokens);
+    std::unordered_map<int32_t, int32_t> page_slots;
+    page_slots.reserve(std::min(max_pages, plan.pages.host.size()));
+    size_t page_offset = 0;
+    for (const auto& lane : plan.lanes) {
+        for (int32_t first = 0; first < lane.request.end; first += page_tokens) {
+            const auto physical = plan.pages.host[page_offset++];
+            const auto tokens = std::min(page_tokens, lane.request.end - first);
+            const auto [slot, inserted] =
+                page_slots.try_emplace(physical, static_cast<int32_t>(gather.pages.host.size()));
+            if (inserted) {
+                if (gather.pages.host.size() == max_pages) {
+                    gather.pages.host.clear();
+                    gather.page_slots.host.clear();
+                    return;
+                }
+                gather.pages.host.push_back({physical, tokens});
+            } else {
+                auto& page = gather.pages.host[slot->second];
+                page.tokens = std::max(page.tokens, tokens);
+            }
+            gather.page_slots.host.push_back(slot->second);
+        }
+    }
+    const auto bank_rows = static_cast<int32_t>(gather.pages.host.size()) * page_tokens +
+                           plan.rows() + static_cast<int32_t>(cursors.size()) * attention_window;
+    const auto tile = std::min(plan.rows(), attention_tile_rows);
+    const auto top_k = std::min(max_index_topk, plan.max_visible[0]);
+    const auto gathered_bytes = static_cast<size_t>(bank_rows) * head_width * bf16_bytes +
+                                flashmla_gathered_workspace(tile, top_k);
+    if (gathered_bytes >= flashmla_fused_workspace(tile, top_k, FlashMlaMode::prefill)) {
+        gather.pages.host.clear();
+        gather.page_slots.host.clear();
+        return;
+    }
+    gather.ring_rows.host.resize(cursors.size() * attention_window, -1);
+    for (const auto& lane : plan.lanes) {
+        const auto& request = lane.request;
+        const auto first = std::max(request.swa_floor, request.begin + 1 - attention_window);
+        for (int32_t position = first; position < request.begin; ++position) {
+            const auto row = request.slot * attention_window + position % attention_window;
+            gather.ring_rows.host[row] = row;
+        }
+    }
+    gather.pages.upload(device, stream);
+    gather.page_slots.upload(device, stream);
+    gather.ring_rows.upload(device, stream);
+}
+
 void TargetAttentionState::prepare_rotary(const AttentionPlan& batch, cudaStream_t stream) {
     if (batch.rows() == 0)
         return;

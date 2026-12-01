@@ -202,10 +202,11 @@ size_t prefill_workspace(int32_t rows, int32_t width) {
             sizeof(int32_t) + (2ULL * heads * sizeof(float)));
 }
 
-PrefillBank prefill_at(void* scratch, int32_t rows, int32_t width) {
-    auto* kv = static_cast<bf16*>(scratch);
-    auto* indices =
-        reinterpret_cast<int32_t*>(kv + (static_cast<size_t>(rows) * width * head_width));
+PrefillBank prefill_at(void* scratch, int32_t rows, int32_t width, bf16* gathered = nullptr) {
+    auto* kv = gathered == nullptr ? static_cast<bf16*>(scratch) : gathered;
+    auto* indices = static_cast<int32_t*>(scratch);
+    if (gathered == nullptr)
+        indices = reinterpret_cast<int32_t*>(kv + (static_cast<size_t>(rows) * width * head_width));
     auto* lengths = indices + (static_cast<int64_t>(rows) * width);
     auto* lse = reinterpret_cast<float*>(lengths + rows);
     return {kv, indices, lengths, lse, lse + (static_cast<int64_t>(rows) * heads), width};
@@ -462,10 +463,10 @@ void fused_decode(const float* sink, FlashMlaAttention plan, FusedBank bank, Out
 }
 
 void fused_prefill(const float* sink, FlashMlaAttention plan, FusedBank bank, PrefillBank kv,
-                   const float* cos_sin, int32_t num_sm, cudaStream_t stream) {
+                   const float* cos_sin, int32_t num_sm, cudaStream_t stream, int32_t kv_rows) {
     PrefillParams params{};
     params.s_q = plan.rows;
-    params.s_kv = plan.rows * kv.width;
+    params.s_kv = kv_rows;
     params.h_q = heads;
     params.h_kv = 1;
     params.d_qk = params.d_v = head_width;
@@ -492,6 +493,78 @@ void fused_prefill(const float* sink, FlashMlaAttention plan, FusedBank bank, Pr
         heads,
         false,
     }>(params);
+}
+
+constexpr int32_t unpack_warps = 8;
+
+__device__ void unpack_record(const uint8_t* source, uint4* destination, bool global) {
+    const auto lane = static_cast<int32_t>(threadIdx.x % warp_threads);
+    for (int32_t i = lane; i < vectors_per_record; i += warp_threads)
+        destination[i] = global ? prefill_nvfp4(source, i) : prefill_mxfp8(source, i);
+}
+
+__global__ void unpack_owner_pages(CacheView cache, const FlashMlaGatherPage* pages, int32_t ratio,
+                                   uint4* bank) {
+    const auto row =
+        static_cast<int32_t>((blockIdx.x * unpack_warps) + (threadIdx.x / warp_threads));
+    const FlashMlaGatherPage page = pages[blockIdx.y];
+    if (row < page.tokens / ratio) {
+        const auto physical = (static_cast<int64_t>(page.physical) * cache.page_rows) + row;
+        const auto slot = (static_cast<int64_t>(blockIdx.y) * cache.page_rows) + row;
+        unpack_record(cache.global + (physical * global_row_bytes),
+                      bank + (slot * vectors_per_record), true);
+    }
+}
+
+__global__ void unpack_swa_rows(CacheView cache, const int32_t* ring,
+                                FlashMlaGatheredCache gathered) {
+    const auto row =
+        static_cast<int32_t>((blockIdx.x * unpack_warps) + (threadIdx.x / warp_threads));
+    const auto ring_count = gathered.ring_rows;
+    if (row >= ring_count + gathered.chunk_rows)
+        return;
+    const int32_t physical = row < ring_count ? ring[row] : row - ring_count;
+    if (physical < 0)
+        return;
+    const auto* records = row < ring_count ? cache.swa_ring : cache.swa_chunk;
+    auto* bank = static_cast<uint4*>(gathered.bank);
+    const auto slot = static_cast<int64_t>(gathered.global_rows) + row;
+    unpack_record(records + (static_cast<int64_t>(physical) * swa_row_bytes),
+                  bank + (slot * vectors_per_record), false);
+}
+
+__device__ int32_t remap_swa(QuerySpan span, FlashMlaGatheredCache gathered, int32_t position) {
+    if (position < span.swa_chunk_first)
+        return static_cast<int32_t>(gathered.global_rows + span.swa_ring_base +
+                                    (position % span.swa_ring_rows));
+    return static_cast<int32_t>(gathered.global_rows + gathered.ring_rows + span.swa_chunk_base +
+                                position - span.swa_chunk_first);
+}
+
+__global__ void remap_prefill_rows(FlashMlaAttention plan, const QuerySpan* spans,
+                                   const int32_t* selected, PrefillBank kv,
+                                   FlashMlaGatheredCache gathered) {
+    const auto row = static_cast<int32_t>(blockIdx.x);
+    const auto span = spans[row];
+    const auto top = min(span.global_visible, plan.top_k);
+    const auto length = top + span.swa_end - span.swa_first;
+    if (threadIdx.x == 0)
+        kv.lengths[row] = length;
+    for (auto column = static_cast<int32_t>(threadIdx.x); column < kv.width;
+         column += static_cast<int32_t>(blockDim.x)) {
+        int32_t id = -1;
+        if (column < top) {
+            const auto logical = selected[(static_cast<int64_t>(row) * plan.top_k) + column];
+            if (logical >= 0 && logical < span.global_visible) {
+                const auto page =
+                    gathered.page_slots[span.page_offset + (logical / plan.cache.page_rows)];
+                id = (page * plan.cache.page_rows) + (logical % plan.cache.page_rows);
+            }
+        } else if (column < length) {
+            id = remap_swa(span, gathered, span.swa_first + column - top);
+        }
+        kv.indices[(static_cast<int64_t>(row) * kv.width) + column] = id;
+    }
 }
 
 cudaError_t multiprocessors(int32_t* count) {
@@ -594,7 +667,7 @@ cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const
                                                                          indices.selected, kv);
         if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
             return status;
-        fused_prefill(sink, plan, bank, kv, cos_sin, num_sm, stream);
+        fused_prefill(sink, plan, bank, kv, cos_sin, num_sm, stream, plan.rows * kv.width);
     }
     if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
         return status;
@@ -603,6 +676,69 @@ cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const
     } else {
         restore_projection_layout<<<plan.rows, threads, 0, stream>>>(bank, output);
     }
+    return cudaPeekAtLastError();
+}
+
+size_t flashmla_gathered_workspace(int32_t rows, int32_t top_k) {
+    const auto bytes = flashmla_fused_workspace(rows, top_k, FlashMlaMode::prefill);
+    const auto bank_bytes =
+        static_cast<size_t>(rows) * prefill_width(top_k) * head_width * sizeof(bf16);
+    return bytes == 0 ? 0 : bytes - bank_bytes;
+}
+
+cudaError_t flashmla_gather_owner_pages(CacheView cache, const FlashMlaGatherPage* pages,
+                                        int32_t count, int32_t ratio, void* bank,
+                                        cudaStream_t stream) {
+    if (count == 0)
+        return cudaSuccess;
+    if (count < 0 || count > 65535 || ratio <= 0 || cache.page_rows <= 0 || pages == nullptr ||
+        cache.global == nullptr || bank == nullptr)
+        return cudaErrorInvalidValue;
+    const dim3 grid((cache.page_rows + unpack_warps - 1) / unpack_warps, count);
+    unpack_owner_pages<<<grid, unpack_warps * warp_threads, 0, stream>>>(cache, pages, ratio,
+                                                                         static_cast<uint4*>(bank));
+    return cudaPeekAtLastError();
+}
+
+cudaError_t flashmla_gather_swa_rows(CacheView cache, const int32_t* ring_rows,
+                                     FlashMlaGatheredCache gathered, cudaStream_t stream) {
+    const int32_t count = gathered.ring_rows + gathered.chunk_rows;
+    if (count <= 0 || (gathered.ring_rows != 0 && ring_rows == nullptr))
+        return cudaErrorInvalidValue;
+    unpack_swa_rows<<<(count + unpack_warps - 1) / unpack_warps, unpack_warps * warp_threads, 0,
+                      stream>>>(cache, ring_rows, gathered);
+    return cudaPeekAtLastError();
+}
+
+cudaError_t flashmla_gathered(const void* query, const float* sink, const QuerySpan* spans,
+                              FlashMlaIndices indices, const float* rotary,
+                              FlashMlaPackedActivation output, FlashMlaAttention plan,
+                              FlashMlaGatheredCache gathered, void* workspace,
+                              cudaStream_t stream) {
+    if (plan.rows == 0)
+        return cudaSuccess;
+    if (flashmla_gathered_workspace(plan.rows, plan.top_k) == 0 ||
+        plan.rows > gather_rows_per_grid || gathered.bank == nullptr || spans == nullptr ||
+        workspace == nullptr)
+        return cudaErrorInvalidValue;
+    int32_t num_sm = 0;
+    if (auto status = multiprocessors(&num_sm); status != cudaSuccess)
+        return status;
+    auto bank = fused_at(workspace, plan.rows);
+    bank.values = output.values;
+    const int32_t width = prefill_width(plan.top_k);
+    const auto kv = prefill_at(bank.cache, plan.rows, width, static_cast<bf16*>(gathered.bank));
+    permute_query<<<plan.rows, threads, 0, stream>>>(static_cast<const uint4*>(query),
+                                                     indices.positions, bank);
+    const int32_t kv_rows = gathered.global_rows + gathered.ring_rows + gathered.chunk_rows;
+    remap_prefill_rows<<<plan.rows, threads, 0, stream>>>(plan, spans, indices.selected, kv,
+                                                          gathered);
+    if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
+        return status;
+    fused_prefill(sink, plan, bank, kv, rotary, num_sm, stream, kv_rows);
+    if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
+        return status;
+    transpose_fused_scales<<<plan.rows, scale_words_per_row, 0, stream>>>(bank, output.scales);
     return cudaPeekAtLastError();
 }
 }

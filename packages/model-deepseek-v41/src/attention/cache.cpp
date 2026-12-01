@@ -9,6 +9,7 @@ namespace sglang::deepseek_v41 {
 
 namespace {
 
+constexpr int32_t compressor_blas_small_rows = 32;
 constexpr int32_t compressor_blas_min_rows = 512;
 constexpr int32_t compressor_blas_max_rows = 32768;
 }
@@ -57,8 +58,10 @@ void TargetAttentionState::project_fresh(const void* input, Matrix weight, float
     for (const auto& range : plan.fresh) {
         const auto input_offset = static_cast<size_t>(range.input_row) * hidden_width * bf16_bytes;
         const auto output_offset = static_cast<size_t>(range.output_row) * weight.rows;
-        if (range.count >= compressor_blas_min_rows && range.count <= compressor_blas_max_rows &&
-            weight.format == WeightFormat::bf16) {
+        const bool use_blas =
+            range.count <= compressor_blas_small_rows ||
+            (range.count >= compressor_blas_min_rows && range.count <= compressor_blas_max_rows);
+        if (use_blas && weight.format == WeightFormat::bf16) {
             constexpr float alpha = 1.0F;
             constexpr float beta = 0.0F;
             const auto status = cublasGemmEx(

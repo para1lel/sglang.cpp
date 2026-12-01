@@ -1,6 +1,7 @@
 #include "sglang/generation_scheduler/detail/dep_state.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace sglang::server {
@@ -117,12 +118,20 @@ void DepService::State::plan_ready(int rank_id, DepWave& wave) {
         lane.page_count = job.lease.pages.size();
         wave.rows[rank_id] += draft;
     }
-    for (int i = 0; i < count && wave.rows[rank_id] < budget; ++i) {
-        const auto& job = rank.lanes[(rank.next_lane + i) % count];
-        if (!job || job->pending || job->position >= job->prompt_end)
-            continue;
-        const int end = std::min(job->prompt_end, job->position + budget - wave.rows[rank_id]);
-        wave.append(rank_id, *job, SGLANG_MODEL_DEP_PREFILL, end);
+    if (wave.rows[rank_id] == budget)
+        return;
+    std::array<const Job*, decoder_batch_max_lanes> prefills{};
+    auto* end = prefills.begin();
+    for (const auto& job : rank.lanes) {
+        if (job && !job->pending && job->position < job->prompt_end)
+            *end++ = job.get();
+    }
+    std::sort(prefills.begin(), end,
+              [](const Job* left, const Job* right) { return left->sequence < right->sequence; });
+    for (const auto* next = prefills.cbegin(); next != end && wave.rows[rank_id] < budget; ++next) {
+        const auto& job = **next;
+        const int stop = std::min(job.prompt_end, job.position + budget - wave.rows[rank_id]);
+        wave.append(rank_id, job, SGLANG_MODEL_DEP_PREFILL, stop);
     }
 }
 

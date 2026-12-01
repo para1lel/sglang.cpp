@@ -31,6 +31,7 @@ struct Admission {
     int rank;
     int hit;
     int replay_begin;
+    int slot;
 };
 
 struct Lane {
@@ -113,7 +114,7 @@ int admit(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane,
              hit,
              replay_begin};
     const std::scoped_lock lock(session->observer.mutex);
-    session->observer.admissions.push_back({marker, rank, hit, replay_begin});
+    session->observer.admissions.push_back({marker, rank, hit, replay_begin, lane});
     return SGLANG_MODEL_OK;
 }
 
@@ -122,7 +123,8 @@ int retire(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane, Sglan
     if (state.marker == -1)
         return SGLANG_MODEL_INVALID;
     const std::scoped_lock lock(session->observer.mutex);
-    session->observer.retirements.push_back({state.marker, rank, state.hit, state.replay_begin});
+    session->observer.retirements.push_back(
+        {state.marker, rank, state.hit, state.replay_begin, lane});
     state = {};
     return SGLANG_MODEL_OK;
 }
@@ -433,8 +435,15 @@ struct Gate {
 
     void await() const {
         std::unique_lock lock(trace->mutex);
-        require(trace->changed.wait_for(lock, 2s, [&] { return trace->blocked; }),
-                "next model wave never reached the observation gate");
+        wait(lock);
+    }
+
+    void advance() const {
+        std::unique_lock lock(trace->mutex);
+        trace->block_next = true;
+        trace->blocked = false;
+        trace->changed.notify_all();
+        wait(lock);
     }
 
     void release() const {
@@ -442,6 +451,11 @@ struct Gate {
         trace->block_next = false;
         trace->blocked = false;
         trace->changed.notify_all();
+    }
+
+    void wait(std::unique_lock<std::mutex>& lock) const {
+        require(trace->changed.wait_for(lock, 2s, [&] { return trace->blocked; }),
+                "next model wave never reached the observation gate");
     }
 
     Observer* trace;
@@ -684,6 +698,106 @@ void check_mixed_budget(Runtime& runtime) {
     require(mixed_at_cap, "the saturated wave did not charge verification and replay together");
 }
 
+struct RowInterval {
+    int marker;
+    int phase;
+    int begin;
+    int end;
+};
+
+void require_rank_zero_wave(const Runtime& runtime, std::initializer_list<RowInterval> expected,
+                            int active_ranks, std::string_view message) {
+    auto& trace = runtime.observer();
+    const std::scoped_lock lock(trace.mutex);
+    const auto& wave = trace.waves.back();
+    const auto& lanes = wave.lanes[0];
+    require(std::ranges::count_if(wave.lanes, [](const auto& rank) { return !rank.empty(); }) ==
+                active_ranks,
+            "FCFS fixture wave had the wrong active rank count");
+    require(lanes.size() == expected.size(), message);
+    auto actual = lanes.begin();
+    for (const auto& next : expected) {
+        if (actual->marker != next.marker || actual->phase != next.phase ||
+            actual->begin != next.begin || actual->end != next.end) {
+            throw std::runtime_error(
+                std::string(message) + ": expected marker " + std::to_string(next.marker) + " [" +
+                std::to_string(next.begin) + "," + std::to_string(next.end) + "), planned marker " +
+                std::to_string(actual->marker) + " [" + std::to_string(actual->begin) + "," +
+                std::to_string(actual->end) + ")");
+        }
+        ++actual;
+    }
+}
+
+void check_prefill_fcfs(char** paths) {
+    constexpr int prefill = SGLANG_MODEL_DEP_PREFILL;
+    constexpr int decode = SGLANG_MODEL_DEP_DECODE;
+    constexpr int rows = target_budget;
+    constexpr int two_chunks = 2 * rows;
+    Runtime runtime(paths);
+    const auto before = runtime.metrics();
+    const auto before_all_active = runtime.all_ranks_active_waves();
+    std::vector<Request> requests;
+    const Gate gate(runtime.observer());
+    requests.push_back(runtime.submit(mixed_decode_marker, {.rank = 0}));
+    gate.await();
+    require_rank_zero_wave(runtime, {{mixed_decode_marker, prefill, 0, 1}}, 1,
+                           "decode fixture did not reach its prefill boundary");
+    requests.push_back(
+        runtime.submit(prompt({3 * static_cast<std::size_t>(rows), 501, 51}), {.rank = 0}));
+    requests.push_back(runtime.submit(prompt({two_chunks + 1, 502, 52}), {.rank = 0}));
+    wait_load(runtime, 0, 2, 1);
+    gate.advance();
+    require_rank_zero_wave(runtime,
+                           {{mixed_decode_marker, decode, 1, 2}, {501, prefill, 0, rows - 1}}, 1,
+                           "oldest prefill did not receive the saturated wave budget after decode");
+    gate.advance();
+    require_rank_zero_wave(runtime, {{501, prefill, rows - 1, two_chunks - 1}}, 1,
+                           "younger prefill displaced the oldest unfinished request");
+    runtime.cancel(requests[1]);
+    requests.push_back(runtime.submit(prompt({two_chunks + 3, 503, 53}), {.rank = 0}));
+    for (int rank = 1; rank < ranks; ++rank)
+        requests.push_back(runtime.submit(503 + rank, {.rank = rank}));
+    gate.advance();
+    require_rank_zero_wave(runtime, {{502, prefill, 0, rows}}, ranks,
+                           "cancellation did not pass the budget to the next oldest request");
+    const auto oldest = admission(runtime, 501);
+    const auto next = admission(runtime, 502);
+    const auto reused = admission(runtime, 503);
+    require(reused.slot == admission(runtime, mixed_decode_marker).slot &&
+                reused.slot < next.slot && oldest.slot != next.slot,
+            "younger request did not reuse a lower physical slot beside its older peer");
+    gate.advance();
+    require_rank_zero_wave(runtime, {{502, prefill, rows, two_chunks}}, 1,
+                           "physical lane reuse displaced the older prefill's second chunk");
+    gate.advance();
+    require_rank_zero_wave(
+        runtime, {{502, prefill, two_chunks, two_chunks + 1}, {503, prefill, 0, rows - 1}}, 1,
+        "younger prefill did not take only the oldest request's residual budget");
+    gate.release();
+    finish(runtime, requests[0]);
+    done(runtime, requests[1], SGLANG_SCHEDULER_CANCELLED);
+    for (std::size_t i = 2; i < requests.size(); ++i)
+        finish(runtime, requests[i]);
+    require(runtime.all_ranks_active_waves() - before_all_active == 1,
+            "FCFS workload changed DEP4 all-rank participation");
+    const auto after = runtime.metrics();
+    require(after.waves - before.waves == 8 && after.ranks[0].max_target_rows_observed == rows,
+            "FCFS workload did not preserve the rank row budget");
+    for (int rank = 1; rank < ranks; ++rank)
+        require(after.ranks[rank].dummy_waves - before.ranks[rank].dummy_waves == 7,
+                "FCFS workload changed idle rank participation");
+    auto& trace = runtime.observer();
+    const std::scoped_lock lock(trace.mutex);
+    std::vector<int> order;
+    for (const auto& entry : trace.admissions) {
+        if (entry.rank == 0)
+            order.push_back(entry.marker);
+    }
+    const std::vector<int> expected{mixed_decode_marker, 501, 502, 503};
+    require(order == expected, "FCFS prefill fixture did not admit rank-zero requests in order");
+}
+
 void check_default(char** paths) {
     Runtime runtime(paths);
     const auto start = runtime.metrics();
@@ -752,11 +866,13 @@ void check_rewind(char** paths, int rewind, std::initializer_list<std::string> o
 
 int main(int argc, char** argv) try {
     require(argc == 6, "expected model fixture, scheduler, cache, control and telemetry DSOs");
+    check_prefill_fcfs(argv);
     check_default(argv);
     check_rewind(argv, 139, {"--dep-prefix-rewind", "139", "--dep-max-target-rows", "96"});
     check_rewind(argv, 141, {"--dep-prefix-rewind", "141"});
     check_rewind(argv, 257, {"--dep-prefix-rewind", "257"});
     check_capacity(argv);
+    std::cout << "DEP4 prefill preserved FCFS across chunks, cancellation and lane reuse.\n";
     std::cout << "DEP4 kept rank-local cache ownership and FCFS, enforced 24 lanes and 32768 rows, "
                  "and ran 1048576 rows in 32 waves with all ranks. Observed 256-row aligned hits "
                  "with 139/140/141 replay rows and 227840 bytes per persistent page.\n";

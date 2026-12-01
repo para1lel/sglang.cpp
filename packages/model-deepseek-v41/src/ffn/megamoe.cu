@@ -2,6 +2,7 @@
 
 #include "sglang/model_deepseek_v41/ffn/forward.h"
 #include "sglang/model_deepseek_v41/detail/mega_gate.h"
+#include "sglang/model_deepseek_v41/detail/small_target_gate.h"
 
 #include <cuda.h>
 #include <cuda_fp8.h>
@@ -324,11 +325,21 @@ RouteSource prepare_routes(const FfnRank& rank, RankBuffer& buffer) {
         launch_mega_gate(input, {ids, weights}, ws.logits, buffer.gate_barriers);
         return {nullptr, ids, weights};
     }
-    ws.logits.reserve(rank.device, static_cast<size_t>(rank.rows) * router.rows * sizeof(float));
+    const bool small_target = router.rows == target_experts;
+    const size_t scratch = small_target
+                               ? small_target_gate::scratch_bytes(rank.rows)
+                               : static_cast<size_t>(rank.rows) * router.rows * sizeof(float);
+    ws.logits.reserve(rank.device, scratch);
     ws.routing.reserve(rank.device, slots * (sizeof(int32_t) + sizeof(float)));
     auto* logits = static_cast<float*>(ws.logits.data());
     auto* ids = static_cast<int32_t*>(ws.routing.data());
     auto* weights = reinterpret_cast<float*>(ids + slots);
+    if (small_target) {
+        check_cuda(small_target_gate::launch({rank.input, router.data}, rank.weights->bias, logits,
+                                             ids, weights, rank.rows, route_scale, rank.stream),
+                   "Select small-wave DeepSeek target experts");
+        return {ids, nullptr, weights};
+    }
     check_cuda(linear_bf16(rank.input, router, logits, rank.rows, Scalar::fp32, rank.stream),
                "Project DeepSeek MegaMoE routing logits");
     check_cuda(route(logits, rank.weights->bias, ids, weights, rank.rows, router.rows, top_k, 1.F,

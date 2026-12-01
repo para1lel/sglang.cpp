@@ -87,6 +87,7 @@ GLOBAL_NAME = re.compile(r"variable '([A-Za-z_]\w*)' is non-const and globally a
 FLASHMLA_SOURCE = "packages/ops-deepseek-v41/flashmla/flashmla_attention.cu"
 FLASHMLA_RECIPE = "packages/ops-deepseek-v41/flashmla/build.sh"
 DEEPGEMM_SOURCES = {
+    "packages/model-deepseek-v41/src/ffn/mega_gate.cu",
     "packages/model-deepseek-v41/src/ffn/megamoe.cu",
     "packages/model-deepseek-v41/src/mhc_prenorm.cu",
 }

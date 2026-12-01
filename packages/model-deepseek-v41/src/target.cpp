@@ -195,7 +195,7 @@ RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_t
                      int page_capacity, bool use_draft)
     : device(weights.device()), embed(weights.at("embed.weight")), norm(weights.at("norm.weight")),
       stream(device), head(device, stream.get(), weights.at("head.weight")), prenorm(device),
-      shifted_mhc(device), attention(weights, lanes, page_tokens, page_capacity),
+      shifted_mhc(device), attention(weights, lanes, page_tokens, page_capacity, head.handle),
       scores(device, static_cast<size_t>(lanes), use_draft) {
     layers.reserve(target_layers);
     for (int layer = 0; layer < target_layers; ++layer) {

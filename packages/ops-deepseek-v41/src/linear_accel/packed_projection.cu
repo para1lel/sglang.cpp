@@ -399,7 +399,7 @@ namespace sglang::deepseek_v41 {
 cudaError_t linear_prefill_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
                                  uint8_t* packed, uint8_t* scales, cudaStream_t stream) {
     constexpr int tile = 128;
-    constexpr int minimum_rows = 64;
+    constexpr int minimum_rows = 17;
     constexpr int maximum_rows = 256;
     if (rows >= minimum_rows && rows <= maximum_rows && weight.rows > 0 && weight.cols >= tile &&
         weight.cols % tile == 0 && weight.format == WeightFormat::mxfp8 && input != nullptr &&

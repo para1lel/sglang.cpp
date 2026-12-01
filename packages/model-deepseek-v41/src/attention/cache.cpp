@@ -1,11 +1,22 @@
 #include "sglang/model_deepseek_v41/detail/attention/state.h"
 
 #include <algorithm>
+#include <cublas_v2.h>
+#include <stdexcept>
+#include <string>
 
 namespace sglang::deepseek_v41 {
 
+namespace {
+
+constexpr int32_t compressor_blas_min_rows = 512;
+constexpr int32_t compressor_blas_max_rows = 4096;
+
+}
+
 void TargetAttentionState::build_window(int32_t layer, const AttentionPlan& batch,
                                         const void* input, cudaStream_t stream) {
+    constexpr int32_t minimum_tail_rows = 64;
     const auto& weights = layers[layer];
     const auto count = batch.rows();
     auto* kv = static_cast<uint8_t*>(work.attended.data());
@@ -13,10 +24,9 @@ void TargetAttentionState::build_window(int32_t layer, const AttentionPlan& batc
     const auto* source = static_cast<const uint8_t*>(input);
     for (int32_t row = 0; row < count;) {
         const auto remaining = count - row;
-        const auto rows =
-            remaining <= attention_tile_rows
-                ? remaining
-                : std::min(attention_tile_rows, remaining - prefill_projection_min_rows);
+        const auto rows = remaining <= attention_tile_rows
+                              ? remaining
+                              : std::min(attention_tile_rows, remaining - minimum_tail_rows);
         const auto offset = static_cast<size_t>(row) * bf16_bytes;
         check_cuda(project_mxfp8(source + (offset * hidden_width), weights.window_kv,
                                  kv + (offset * head_width), rows, stream),
@@ -43,6 +53,21 @@ void TargetAttentionState::project_fresh(const void* input, Matrix weight, float
     for (const auto& range : plan.fresh) {
         const auto input_offset = static_cast<size_t>(range.input_row) * hidden_width * bf16_bytes;
         const auto output_offset = static_cast<size_t>(range.output_row) * weight.rows;
+        if (range.count >= compressor_blas_min_rows && range.count <= compressor_blas_max_rows &&
+            weight.format == WeightFormat::bf16) {
+            constexpr float alpha = 1.0F;
+            constexpr float beta = 0.0F;
+            const auto status = cublasGemmEx(
+                projection_handle, CUBLAS_OP_T, CUBLAS_OP_N, weight.rows, range.count, weight.cols,
+                &alpha, weight.data, CUDA_R_16BF, weight.cols, source + input_offset, CUDA_R_16BF,
+                weight.cols, &beta, output + output_offset, CUDA_R_32F, weight.rows,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (status != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error(std::string("Project fresh target compressor rows: ") +
+                                         cublasGetStatusString(status));
+            }
+            continue;
+        }
         check_cuda(linear(source + input_offset, weight, output + output_offset, range.count,
                           Scalar::bf16, Scalar::fp32, stream),
                    "Project fresh target compressor rows");

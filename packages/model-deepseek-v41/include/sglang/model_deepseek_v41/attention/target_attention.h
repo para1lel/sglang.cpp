@@ -9,6 +9,8 @@
 #include <memory>
 #include <span>
 
+struct cublasContext;
+
 namespace sglang::deepseek_v41 {
 
 struct AttentionLane {
@@ -39,7 +41,7 @@ struct TargetAttentionState;
 class TargetAttention {
   public:
     TargetAttention(const RankWeights& weights, int32_t active_slots, int32_t page_tokens,
-                    int32_t page_capacity);
+                    int32_t page_capacity, cublasContext* projection_handle);
     ~TargetAttention();
     TargetAttention(const TargetAttention&) = delete;
     TargetAttention& operator=(const TargetAttention&) = delete;

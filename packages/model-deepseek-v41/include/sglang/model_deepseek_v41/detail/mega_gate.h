@@ -1,0 +1,30 @@
+#ifndef SGLANG_MODEL_DEEPSEEK_V41_FFN_MEGA_GATE_H
+#define SGLANG_MODEL_DEEPSEEK_V41_FFN_MEGA_GATE_H
+
+#include "sglang/model_deepseek_v41/device.h"
+
+#include <cstdint>
+
+namespace sglang::deepseek_v41 {
+
+struct MegaGateInput {
+    const void* activations;
+    const void* weight;
+    const float* bias;
+    int rows;
+    int experts;
+    int device;
+    cudaStream_t stream;
+};
+
+struct MegaGateOutput {
+    int64_t* ids;
+    float* weights;
+};
+
+void launch_mega_gate(const MegaGateInput& input, MegaGateOutput output, DeviceBuffer& scores,
+                      DeviceBuffer& barriers);
+
+}
+
+#endif

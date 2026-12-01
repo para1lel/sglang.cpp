@@ -44,9 +44,12 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
     void* query = work.index_vectors.data();
     void* head_weights = work.index_weights.data();
     auto* queries = static_cast<uint8_t*>(work.index_queries.data());
-    check_cuda(linear(work.query_a.data(), weights.index_query, query, count, Scalar::bf16,
-                      Scalar::bf16, stream),
-               "Project target index queries");
+    const auto query_status =
+        query_batch.rows() >= 2 * attention_tile_rows
+            ? project_mxfp8(work.query_a.data(), weights.index_query, query, count, stream)
+            : linear(work.query_a.data(), weights.index_query, query, count, Scalar::bf16,
+                     Scalar::bf16, stream);
+    check_cuda(query_status, "Project target index queries");
     check_cuda(rope(query, coefficients, positions, count, index_heads, index_width, rotary_width,
                     false, stream),
                "Rotate target index queries");

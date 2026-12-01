@@ -20,7 +20,7 @@ inline constexpr int32_t output_rank = 1024;
 inline constexpr int32_t index_heads = 32;
 inline constexpr int32_t rotary_width = 64;
 inline constexpr int32_t attention_tile_rows = 256;
-inline constexpr int32_t prefill_projection_min_rows = 64;
+inline constexpr int32_t prefill_projection_min_rows = 17;
 inline constexpr int32_t index_score_elements = 4 * 1024 * 1024;
 inline constexpr size_t bf16_bytes = 2;
 inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
@@ -192,7 +192,7 @@ struct AttentionTile {
 
 struct TargetAttentionState {
     TargetAttentionState(const RankWeights& weights, int32_t active_slots, int32_t page_tokens,
-                         int32_t page_capacity);
+                         int32_t page_capacity, cublasContext* projection_handle);
 
     void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream);
     void append(const AttentionLane& lane);
@@ -232,6 +232,7 @@ struct TargetAttentionState {
     int device;
     int32_t page_tokens;
     int32_t page_capacity;
+    cublasContext* projection_handle;
     std::vector<AttentionCursor> cursors;
     std::array<AttentionWeights, target_layers> layers{};
     std::array<AttentionOwner, kv_owner_layers.size()> owners;

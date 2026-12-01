@@ -14,7 +14,7 @@ namespace {
 
 constexpr int projection_width = (hc_streams + 1) * hidden_width;
 constexpr int projection_tile_rows = 2048;
-constexpr int packed_projection_min_rows = 64;
+constexpr int packed_projection_min_rows = 17;
 constexpr int packed_projection_max_rows = 256;
 constexpr int projection_scale_columns = engram_columns * engram_scale_width;
 constexpr size_t bf16_bytes = sizeof(uint16_t);

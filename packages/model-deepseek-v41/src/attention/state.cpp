@@ -81,8 +81,9 @@ bool indexes_at(int32_t layer) {
 }
 
 TargetAttentionState::TargetAttentionState(const RankWeights& weights, int32_t active_slots,
-                                           int32_t tokens, int32_t capacity)
-    : device(weights.device()), page_tokens(tokens), page_capacity(capacity) {
+                                           int32_t tokens, int32_t capacity, cublasContext* handle)
+    : device(weights.device()), page_tokens(tokens), page_capacity(capacity),
+      projection_handle(handle) {
     if (active_slots <= 0 || tokens <= 0 || tokens % 2 != 0 || capacity <= 0)
         throw std::invalid_argument("Invalid target attention cache geometry");
     const DeviceGuard guard(device);
@@ -227,9 +228,10 @@ size_t TargetAttentionState::device_bytes() const noexcept {
 }
 
 TargetAttention::TargetAttention(const RankWeights& weights, int32_t active_slots,
-                                 int32_t page_tokens, int32_t page_capacity)
+                                 int32_t page_tokens, int32_t page_capacity,
+                                 cublasContext* projection_handle)
     : state_(std::make_unique<TargetAttentionState>(weights, active_slots, page_tokens,
-                                                    page_capacity)) {
+                                                    page_capacity, projection_handle)) {
 }
 
 TargetAttention::~TargetAttention() = default;

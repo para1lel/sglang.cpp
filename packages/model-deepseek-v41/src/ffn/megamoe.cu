@@ -1,6 +1,7 @@
 #include "sglang/model_deepseek_v41/ffn/megamoe.h"
 
 #include "sglang/model_deepseek_v41/ffn/forward.h"
+#include "sglang/model_deepseek_v41/detail/mega_gate.h"
 
 #include <cuda.h>
 #include <cuda_fp8.h>
@@ -178,8 +179,14 @@ struct TokenSlice {
     int block;
 };
 
-__global__ void stage_tokens(const __nv_bfloat16* input, const int32_t* ids, const float* weights,
-                             StageOutput output, int top_k, TokenSlice slice) {
+struct RouteSource {
+    const int32_t* legacy_ids;
+    const int64_t* fused_ids;
+    const float* weights;
+};
+
+__global__ void stage_tokens(const __nv_bfloat16* input, RouteSource source, StageOutput output,
+                             int top_k, TokenSlice slice) {
     const int row = static_cast<int>(blockIdx.x);
     const int col = static_cast<int>((blockIdx.y * 128) + threadIdx.x);
     const int index = (row * hidden_width) + col;
@@ -205,14 +212,16 @@ __global__ void stage_tokens(const __nv_bfloat16* input, const int32_t* ids, con
     }
     if (blockIdx.y == 0 && threadIdx.x < static_cast<unsigned>(top_k)) {
         const int slot = (row * top_k) + static_cast<int>(threadIdx.x);
-        output.ids[slot] = ids[slot];
-        output.weights[slot] = weights[slot];
+        output.ids[slot] =
+            source.fused_ids != nullptr ? source.fused_ids[slot] : source.legacy_ids[slot];
+        output.weights[slot] = source.weights[slot];
     }
 }
 
 struct RankBuffer {
     DeviceBuffer data;
     DeviceBuffer domains;
+    DeviceBuffer gate_barriers;
     int shared_bytes = 0;
 };
 
@@ -299,20 +308,46 @@ void launch(const FfnRank& rank, const RankBuffer& buffer, const std::array<CUte
                "Launch DeepSeek MegaMoE");
 }
 
-void stage(const FfnRank& rank, const dg::layout::MegaMoEBuffer& layout, TokenSlice slice) {
-    const auto* input = static_cast<const __nv_bfloat16*>(rank.input) +
-                        (static_cast<size_t>(slice.start) * hidden_width);
-    const auto& ws = *rank.workspace;
-    auto* logits = static_cast<float*>(ws.logits.data());
-    auto* ids = static_cast<int32_t*>(ws.routing.data());
-    auto* weights = reinterpret_cast<float*>(ids + (size_t{capacity} * rank.weights->top_k));
+RouteSource prepare_routes(const FfnRank& rank, RankBuffer& buffer) {
+    auto& ws = *rank.workspace;
     const auto& router = rank.weights->router;
     const int top_k = rank.weights->top_k;
-    check_cuda(linear_bf16(input, router, logits, slice.rows, Scalar::fp32, rank.stream),
+    const size_t slots = static_cast<size_t>(rank.rows) * top_k;
+    if (rank.rows > (router.rows == draft_experts ? 1 : 16)) {
+        ws.routing.reserve(rank.device, slots * (sizeof(int64_t) + sizeof(float)));
+        auto* ids = static_cast<int64_t*>(ws.routing.data());
+        auto* weights = reinterpret_cast<float*>(ids + slots);
+        const MegaGateInput input{
+            rank.input,  router.data, rank.weights->bias, rank.rows,
+            router.rows, rank.device, rank.stream,
+        };
+        launch_mega_gate(input, {ids, weights}, ws.logits, buffer.gate_barriers);
+        return {nullptr, ids, weights};
+    }
+    ws.logits.reserve(rank.device, static_cast<size_t>(rank.rows) * router.rows * sizeof(float));
+    ws.routing.reserve(rank.device, slots * (sizeof(int32_t) + sizeof(float)));
+    auto* logits = static_cast<float*>(ws.logits.data());
+    auto* ids = static_cast<int32_t*>(ws.routing.data());
+    auto* weights = reinterpret_cast<float*>(ids + slots);
+    check_cuda(linear_bf16(rank.input, router, logits, rank.rows, Scalar::fp32, rank.stream),
                "Project DeepSeek MegaMoE routing logits");
-    check_cuda(route(logits, rank.weights->bias, ids, weights, slice.rows, router.rows, top_k, 1.F,
+    check_cuda(route(logits, rank.weights->bias, ids, weights, rank.rows, router.rows, top_k, 1.F,
                      route_scale, rank.stream),
                "Select DeepSeek MegaMoE experts");
+    return {ids, nullptr, weights};
+}
+
+void stage(const FfnRank& rank, const dg::layout::MegaMoEBuffer& layout, TokenSlice slice,
+           RouteSource source) {
+    const auto* input = static_cast<const __nv_bfloat16*>(rank.input) +
+                        (static_cast<size_t>(slice.start) * hidden_width);
+    const int top_k = rank.weights->top_k;
+    const size_t offset = static_cast<size_t>(slice.start) * top_k;
+    if (source.fused_ids != nullptr)
+        source.fused_ids += offset;
+    else
+        source.legacy_ids += offset;
+    source.weights += offset;
     const StageOutput output{
         static_cast<uint8_t*>(layout.input_token_buffer.base),
         static_cast<uint32_t*>(layout.input_sf_buffer.base),
@@ -321,7 +356,7 @@ void stage(const FfnRank& rank, const dg::layout::MegaMoEBuffer& layout, TokenSl
         static_cast<float*>(layout.input_topk_weights_buffer.base),
     };
     stage_tokens<<<dim3(slice.rows, hidden_width / 128), 128, 0, rank.stream>>>(
-        input, ids, weights, output, top_k, slice);
+        input, source, output, top_k, slice);
     check_cuda(cudaGetLastError(), "Stage DeepSeek MegaMoE tokens");
 }
 
@@ -492,7 +527,7 @@ MegaMoeWorkspace::~MegaMoeWorkspace() = default;
 size_t MegaMoeWorkspace::bytes() const noexcept {
     size_t result = 0;
     for (const auto& buffer : state_->buffers)
-        result += buffer.data.size() + buffer.domains.size();
+        result += buffer.data.size() + buffer.domains.size() + buffer.gate_barriers.size();
     return result;
 }
 
@@ -509,6 +544,7 @@ void forward_megamoe(const std::array<FfnRank, dep_ranks>& ranks) {
     const auto lock = group.acquire();
     group.wait(ranks);
     std::array<RankBuffer*, dep_ranks> buffers{};
+    std::array<RouteSource, dep_ranks> routing{};
     std::array<int64_t, dep_ranks> pointers{};
     const auto bytes = layout(nullptr, experts).get_num_bytes();
     for (int i = 0; i < dep_ranks; ++i) {
@@ -521,11 +557,8 @@ void forward_megamoe(const std::array<FfnRank, dep_ranks>& ranks) {
         prepare_buffer(rank, buffer, bytes);
         buffers[i] = &buffer;
         pointers[i] = reinterpret_cast<int64_t>(buffer.data.data());
-        if (rank.rows != 0) {
-            ws.logits.reserve(rank.device, size_t{capacity} * experts * sizeof(float));
-            ws.routing.reserve(rank.device,
-                               size_t{capacity} * top_k * (sizeof(int32_t) + sizeof(float)));
-        }
+        if (rank.rows != 0)
+            routing[i] = prepare_routes(rank, buffer);
     }
     int previous_block = 0;
     std::array<std::array<CUtensorMap, 18>, dep_ranks> descriptors{};
@@ -542,7 +575,7 @@ void forward_megamoe(const std::array<FfnRank, dep_ranks>& ranks) {
             if (previous_block != block)
                 descriptors[i] = maps(rank, buffer, block / 2);
             if (rows[i] != 0)
-                stage(rank, buffer, {start, rows[i], block});
+                stage(rank, buffer, {start, rows[i], block}, routing[i]);
         }
         previous_block = block;
         for (int i = 0; i < dep_ranks; ++i) {

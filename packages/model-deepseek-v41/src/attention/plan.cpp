@@ -57,13 +57,21 @@ int32_t candidate_width(int32_t visible) {
                     (visible + candidate_block_width - 1) / candidate_block_width);
 }
 
+size_t align_candidate_range(size_t elements) noexcept {
+    constexpr size_t alignment = 32 / sizeof(int32_t);
+    static_assert(max_candidate_blocks % alignment == 0);
+    return (elements + alignment - 1) & ~(alignment - 1);
+}
 }
 
 void AttentionPlan::append_candidates(const AttentionLane& lane) {
     const auto width = candidate_width(lane.end);
     const auto end = rows();
+    const bool extends = !candidate_ranges.empty() && candidate_ranges.back().width == width;
+    if (!extends)
+        candidate_elements = align_candidate_range(candidate_elements);
     candidate_elements += static_cast<size_t>(lane.end - lane.begin) * width;
-    if (!candidate_ranges.empty() && candidate_ranges.back().width == width)
+    if (extends)
         candidate_ranges.back() = {end, width, candidate_elements};
     else
         candidate_ranges.push_back({end, width, candidate_elements});

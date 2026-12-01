@@ -219,6 +219,76 @@ void all_scored_replay() {
                 "A scored hit wave must preserve every original score row");
     }
 }
+
+struct CandidateSlice {
+    int32_t end_row;
+    int32_t ids_per_row;
+    size_t first_id;
+    size_t end_id;
+};
+
+void require_candidate_slices(const model::AttentionPlan& plan,
+                              const std::array<CandidateSlice, 5>& expected) {
+    require(plan.candidate_ranges.size() == expected.size(),
+            "Adjacent lanes of equal width must share one candidate range");
+    int32_t first_row = 0;
+    for (size_t index = 0; index < expected.size(); ++index) {
+        const auto& range = plan.candidate_ranges.at(index);
+        const auto& slice = expected.at(index);
+        require(range.end == slice.end_row && range.width == slice.ids_per_row,
+                "Candidate padding must preserve logical rows and IDs per row");
+        const auto range_ids =
+            static_cast<size_t>(range.end - first_row) * static_cast<size_t>(range.width);
+        const auto first_id = range.end_offset - range_ids;
+        if (slice.ids_per_row == model::max_candidate_blocks) {
+            require((first_id * sizeof(int32_t)) % 32 == 0,
+                    "Paged candidate IDs must start at a 32-byte aligned offset");
+        }
+        require(first_id == slice.first_id && range.end_offset == slice.end_id,
+                "Each candidate range must preserve its exact logical ID slice");
+        first_row = range.end;
+    }
+    require(plan.rows() == first_row && plan.candidate_elements == expected.back().end_id,
+            "Candidate allocation must cover the last logical ID after internal padding");
+}
+
+void mixed_candidate_ranges() {
+    const std::array lanes{
+        model::AttentionLane{0, 5, 6, 0, 0, {}, 5, false, false},
+        model::AttentionLane{1, 6, 8, 0, 0, {}, 6, false, false},
+        model::AttentionLane{2, 65536, 66305, 0, 0, {}, 66305, true, true},
+        model::AttentionLane{3, 8, 11, 0, 0, {}, 8, false, false},
+        model::AttentionLane{4, 70000, 70005, 0, 0, {}, 70000, false, false},
+        model::AttentionLane{5, 7, 8, 0, 0, {}, 7, false, false},
+    };
+    model::AttentionPlan full;
+    int32_t page_offset = 0;
+    for (const auto& lane : lanes) {
+        const auto first = std::max(lane.begin, lane.earliest_commit - window);
+        full.lanes.push_back({.request = lane, .window_first = first});
+        full.append_rows(page_offset++, lane, 2);
+        full.append_candidates(lane);
+    }
+    model::AttentionPlan retained;
+    model::AttentionMetadata<model::QuerySpan> cut;
+    retained.append_retained(full, cut);
+    constexpr std::array full_slices{
+        CandidateSlice{3, 1, 0, 3},
+        CandidateSlice{772, 2048, 8, 1'574'920},
+        CandidateSlice{775, 2, 1'574'920, 1'574'926},
+        CandidateSlice{780, 2048, 1'574'928, 1'585'168},
+        CandidateSlice{781, 1, 1'585'168, 1'585'169},
+    };
+    constexpr std::array retained_slices{
+        CandidateSlice{3, 1, 0, 3},
+        CandidateSlice{131, 2048, 8, 262'152},
+        CandidateSlice{134, 2, 262'152, 262'158},
+        CandidateSlice{139, 2048, 262'160, 272'400},
+        CandidateSlice{140, 1, 272'400, 272'401},
+    };
+    require_candidate_slices(full, full_slices);
+    require_candidate_slices(retained, retained_slices);
+}
 }
 
 int main() {
@@ -230,10 +300,11 @@ int main() {
         for (const auto replay : {139, 140, 141})
             cooperative_replay(replay);
         all_scored_replay();
+        mixed_candidate_ranges();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
     }
-    std::cout << "Upper prefill selection and mixed-wave row translation passed\n";
+    std::cout << "Upper prefill selection, row translation, and candidate layout passed\n";
     return 0;
 }

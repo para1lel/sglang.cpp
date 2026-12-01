@@ -22,7 +22,6 @@ constexpr int32_t heads = 64;
 constexpr int32_t rotary_width = 64;
 constexpr int32_t output_groups = 8;
 constexpr int32_t grouped_output_width = 8 * 1024;
-constexpr int32_t markov_rank = 256;
 constexpr size_t bf16_bytes = sizeof(uint16_t);
 constexpr float softmax_scale = 0.0441941738F;
 
@@ -342,12 +341,19 @@ void DraftModelState::record_block(std::span<const DraftContext> contexts, size_
         project(work.joined.data(), main_projection, work.projected.data(), rows, stream);
     }
     normalize(work.projected.data(), main_norm, work.projected.data(), rows, hidden_width, stream);
+    const bool batch_kv = batch && contexts.size() > 1;
+    if (batch_kv) {
+        check_cuda(
+            draft_quantize_context(work.projected.data(), as<float>(work.quantized), rows, stream),
+            "quantize DSpark context keys");
+    }
     for (const auto& stage : stages) {
-        offset = 0;
-        for (const auto& item : contexts) {
-            project(as<uint16_t>(work.projected) + (offset * hidden_width), stage.wkv,
-                    as<uint16_t>(work.kv) + (offset * head_width), item.count, stream);
-            offset += item.count;
+        if (batch_kv) {
+            check_cuda(draft_project_context_kv(as<float>(work.quantized), stage.wkv,
+                                                work.kv.data(), rows, stream),
+                       "project batched DSpark context keys");
+        } else {
+            project(work.projected.data(), stage.wkv, work.kv.data(), rows, stream);
         }
         normalize(work.kv.data(), stage.kv_norm, work.kv.data(), rows, head_width, stream);
         check_cuda(rope(work.kv.data(), as<float>(frequencies), as<int32_t>(work.positions), rows,
@@ -512,16 +518,19 @@ void DraftModelState::submit_markov() {
     check_cuda(gather_rows(wave.output.data(), as<int32_t>(wave.head_order), wave.input.data(),
                            rows, hidden_width, stream),
                "order DSpark logits by Markov step");
-    project(wave.input.data(), head, wave.probabilities.data(), rows, stream, Scalar::fp32);
+    check_cuda(
+        draft_project_head(wave.input.data(), head, as<float>(wave.probabilities), rows, stream),
+        "project DSpark vocabulary");
     const auto* previous = as<int32_t>(wave.anchors);
     for (int32_t step = 0; step < draft_block_size; ++step) {
         const size_t offset = static_cast<size_t>(step) * count;
         auto* output = as<float>(wave.probabilities) + (offset * vocabulary);
         auto* tokens = as<int32_t>(wave.proposals) + offset;
-        check_cuda(dspark_markov(output, previous, markov_embed.data, markov_head.data, output,
-                                 count, vocabulary, markov_rank, stream),
-                   "apply DSpark Markov bias");
-        check_cuda(draft_sample(output, as<DraftDraws>(wave.draws), tokens, count, step, stream),
+        check_cuda(
+            draft_markov(output, previous, {markov_embed.data, markov_head.data}, count, stream),
+            "apply DSpark Markov bias");
+        check_cuda(draft_sample(output, as<DraftDraws>(wave.draws), tokens, wave.output.data(),
+                                count, step, stream),
                    "sample DSpark proposal");
         previous = tokens;
     }

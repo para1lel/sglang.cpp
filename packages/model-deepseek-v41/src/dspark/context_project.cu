@@ -13,6 +13,8 @@ constexpr int width = 3 * hidden_width;
 constexpr int warp = 32;
 constexpr int threads = 256;
 constexpr unsigned lanes = 0xffffffffU;
+constexpr int kv_reduction_lanes = 16;
+constexpr int kv_projection_rows = 4;
 
 __global__ void quantize_context(const __nv_bfloat16* input, float* quantized) {
     const auto offset = static_cast<int>((blockIdx.x * threads) + threadIdx.x);
@@ -86,6 +88,61 @@ void project(const float* input, Matrix weight, __nv_bfloat16* output, int rows,
         input, {static_cast<const uint8_t*>(weight.data), weight.scales}, output, rows);
 }
 
+struct ContextKeyWeights {
+    const uint16_t* codes;
+    const uint8_t* scales;
+};
+
+__device__ unsigned decode_pair(uint16_t codes) {
+    unsigned result = 0;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(codes));
+    return result;
+}
+
+__global__ void project_context_kv(const float* input, ContextKeyWeights weights,
+                                   __nv_bfloat16* output, int row_count) {
+    const auto thread = static_cast<int>(threadIdx.x);
+    const auto column = (static_cast<int>(blockIdx.x) * (threads / kv_reduction_lanes)) +
+                        (thread / kv_reduction_lanes);
+    const auto lane = thread % kv_reduction_lanes;
+    const auto row = static_cast<int>(blockIdx.y) * kv_projection_rows;
+    const auto* codes =
+        weights.codes + (static_cast<ptrdiff_t>(column) * (hidden_width / 2)) + lane;
+    const auto* scales =
+        weights.scales + (static_cast<ptrdiff_t>(column / warp) * (hidden_width / warp));
+    const auto* values =
+        input + (static_cast<ptrdiff_t>(row) * hidden_width) + (static_cast<ptrdiff_t>(lane) * 2);
+    const int available = row_count - row;
+    float even[kv_projection_rows]{};
+    float odd[kv_projection_rows]{};
+#pragma unroll 4
+    for (int group = 0; group < hidden_width / warp; ++group) {
+        const auto pair = decode_pair(codes[static_cast<ptrdiff_t>(group) * kv_reduction_lanes]);
+        const float scale = weight_scale(scales[group]);
+        const float first = __uint_as_float(pair << 16) * scale;
+        const float second = __uint_as_float(pair & 0xffff0000U) * scale;
+#pragma unroll
+        for (int i = 0; i < kv_projection_rows; ++i) {
+            if (i < available) {
+                const auto offset = (i * hidden_width) + (group * warp);
+                even[i] = fmaf(values[offset], first, even[i]);
+                odd[i] = fmaf(values[offset + 1], second, odd[i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kv_projection_rows; ++i) {
+        if (i < available) {
+            for (int delta = 8; delta > 0; delta /= 2) {
+                even[i] += __shfl_down_sync(lanes, even[i], delta, kv_reduction_lanes);
+                odd[i] += __shfl_down_sync(lanes, odd[i], delta, kv_reduction_lanes);
+            }
+            if (lane == 0) {
+                output[((row + i) * head_width) + column] = __float2bfloat16(even[i] + odd[i]);
+            }
+        }
+    }
+}
 }
 
 cudaError_t draft_project_context(const void* input, Matrix weight, void* output, float* quantized,
@@ -107,4 +164,20 @@ cudaError_t draft_project_context(const void* input, Matrix weight, void* output
     return cudaGetLastError();
 }
 
+cudaError_t draft_quantize_context(const void* input, float* quantized, int32_t rows,
+                                   cudaStream_t stream) {
+    quantize_context<<<rows*(hidden_width / threads), threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input), quantized);
+    return cudaGetLastError();
+}
+
+cudaError_t draft_project_context_kv(const float* input, Matrix weight, void* output, int32_t rows,
+                                     cudaStream_t stream) {
+    const dim3 grid(head_width / (threads / kv_reduction_lanes),
+                    (rows + kv_projection_rows - 1) / kv_projection_rows);
+    project_context_kv<<<grid, threads, 0, stream>>>(
+        input, {static_cast<const uint16_t*>(weight.data), weight.scales},
+        static_cast<__nv_bfloat16*>(output), rows);
+    return cudaGetLastError();
+}
 }

@@ -17,12 +17,24 @@ struct DraftDraws {
     double uniform[draft_block_size];
 };
 
+struct DraftMarkovWeights {
+    const void* embed;
+    const void* head;
+};
+
 cudaError_t draft_context_inputs(const void* tap0, const void* tap1, const void* tap2,
                                  void* context, int32_t* positions, int64_t* slots, int32_t lane,
                                  int32_t first, int32_t rows, cudaStream_t stream);
 cudaError_t draft_project_context(const void* input, Matrix weight, void* output, float* quantized,
                                   int32_t rows, cudaStream_t stream);
-cudaError_t draft_sample(float* logits, const DraftDraws* draws, int32_t* tokens, int32_t rows,
-                         int32_t step, cudaStream_t stream);
-
+cudaError_t draft_quantize_context(const void* input, float* quantized, int32_t rows,
+                                   cudaStream_t stream);
+cudaError_t draft_project_context_kv(const float* input, Matrix weight, void* output, int32_t rows,
+                                     cudaStream_t stream);
+cudaError_t draft_project_head(const void* input, Matrix head, float* output, int32_t rows,
+                               cudaStream_t stream);
+cudaError_t draft_markov(float* logits, const int32_t* previous, DraftMarkovWeights weights,
+                         int32_t rows, cudaStream_t stream);
+cudaError_t draft_sample(float* logits, const DraftDraws* draws, int32_t* tokens, void* scratch,
+                         int32_t rows, int32_t step, cudaStream_t stream);
 }

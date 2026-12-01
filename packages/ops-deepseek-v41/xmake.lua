@@ -1,0 +1,25 @@
+local toolkit = path.join(os.getenv("CONDA_PREFIX"), "targets/x86_64-linux")
+
+target("sglang_ops_deepseek_v41")
+    set_kind("static")
+    set_targetdir("$(builddir)/lib")
+    add_includedirs("include", path.join(toolkit, "include"), {public = true})
+    add_headerfiles("include/(sglang/ops/deepseek_v41.h)")
+    add_linkdirs(path.join(toolkit, "lib"), {public = true})
+    add_rpathdirs(path.join(toolkit, "lib"), {interface = true})
+    add_syslinks("cudart", {public = true})
+    add_cugencodes("sm_100a")
+    set_values("cuda.rdc", false)
+    add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
+    add_files("src/*.cu")
+target_end()
+
+if os.isfile(path.join(os.scriptdir(), "tests/operator_oracle.cpp")) then
+    target("deepseek-v41-ops-oracle")
+        set_kind("binary")
+        set_default(false)
+        set_targetdir("$(builddir)/bin")
+        add_deps("sglang_ops_deepseek_v41")
+        add_files("tests/operator_oracle.cpp")
+    target_end()
+end

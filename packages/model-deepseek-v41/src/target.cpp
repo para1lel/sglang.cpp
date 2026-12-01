@@ -2,6 +2,7 @@
 
 #include "sglang/model_deepseek_v41/detail/initial_mhc.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
+#include "sglang/model_deepseek_v41/detail/shifted_mhc.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/dspark/model.h"
 #include "sglang/model_deepseek_v41/engram/engram.h"
@@ -17,7 +18,8 @@
 namespace sglang::deepseek_v41 {
 namespace {
 
-constexpr int score_batch_size = 24 * 6;
+constexpr int score_lanes = 24;
+constexpr int score_batch_size = score_lanes * 6;
 constexpr size_t blas_workspace_bytes = size_t{4} * 1024 * 1024;
 constexpr size_t row_bytes = size_t{hidden_width} * 2;
 constexpr int first_tap = target_layers - 3;
@@ -26,6 +28,8 @@ struct Layer {
     MhcWeights attention;
     MhcWeights ffn;
     FfnWeights weights;
+    DeviceBuffer attention_fragments;
+    DeviceBuffer ffn_fragments;
 };
 
 void check_blas(cublasStatus_t result, const char* operation) {
@@ -98,6 +102,9 @@ struct RankState {
               bool use_draft);
     void prepare(const TargetRankBatch& batch);
     void input_mhc(const MhcWeights& weights) const;
+    void shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments);
+    bool shift_attention(int32_t layer) const;
+    void prepare_host_scores(size_t indices_bytes);
     void finish_mhc();
     void tap(int32_t layer);
     float* launch_logits(std::span<const int32_t> selected,
@@ -113,6 +120,7 @@ struct RankState {
     DeviceStream stream;
     ScoreHead head;
     InitialMhc initial_mhc;
+    ShiftedMhc shifted_mhc;
     TargetAttention attention;
     FfnWorkspace ffn;
     std::unique_ptr<DraftModel> draft;
@@ -141,7 +149,7 @@ RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_t
                      int page_capacity, bool use_draft)
     : device(weights.device()), embed(weights.at("embed.weight")), norm(weights.at("norm.weight")),
       stream(device), head(device, stream.get(), weights.at("head.weight")), initial_mhc(device),
-      attention(weights, lanes, page_tokens, page_capacity) {
+      shifted_mhc(device), attention(weights, lanes, page_tokens, page_capacity) {
     layers.reserve(target_layers);
     for (int layer = 0; layer < target_layers; ++layer) {
         const auto prefix = "layers." + std::to_string(layer);
@@ -149,7 +157,13 @@ RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_t
             load_mhc(weights, prefix, MhcBranch::attention),
             load_mhc(weights, prefix, MhcBranch::ffn),
             load_ffn(weights, prefix, rank),
+            {},
+            {},
         });
+        auto& loaded = layers.back();
+        if (layer > 0 && layer != 1 && layer != 14 && (!use_draft || layer < first_tap))
+            loaded.attention_fragments = shifted_mhc.pack(loaded.attention, stream.get());
+        loaded.ffn_fragments = shifted_mhc.pack(loaded.ffn, stream.get());
     }
     if (use_draft)
         draft = std::make_unique<DraftModel>(weights, rank, device, lanes, stream.get(), ffn);
@@ -163,7 +177,7 @@ void RankState::prepare(const TargetRankBatch& batch) {
         return;
     ids.reserve(device, batch.tokens.size_bytes());
     history.reserve(device, batch.history.size_bytes());
-    residual.reserve(device, rows * row_bytes * hc_streams);
+    shifted_mhc.reserve_residual(residual, rows * row_bytes * hc_streams);
     input.reserve(device, rows * row_bytes);
     output.reserve(device, rows * row_bytes);
     previous.reserve(device, static_cast<size_t>(rows) * hc_coefficients * sizeof(float));
@@ -194,6 +208,24 @@ void RankState::input_mhc(const MhcWeights& weights) const {
               static_cast<float*>(current.data()), input.data(), rows, stream.get());
 }
 
+void RankState::shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments) {
+    std::swap(previous, current);
+    shifted_mhc.forward(weights, fragments, residual,
+                        {
+                            output.data(),
+                            static_cast<const float*>(previous.data()),
+                            static_cast<float*>(current.data()),
+                            input.data(),
+                            rows,
+                            stream.get(),
+                        });
+}
+
+bool RankState::shift_attention(int32_t layer) const {
+    return rows <= shifted_mhc_max_rows && layer < target_layers &&
+           layers[layer].attention_fragments.data() != nullptr;
+}
+
 void RankState::finish_mhc() {
     const DeviceGuard guard(device);
     deepseek_v41::finish_mhc(output.data(), residual.data(),
@@ -210,6 +242,23 @@ void RankState::tap(int32_t layer) {
                "Read target DSpark context");
 }
 
+void RankState::prepare_host_scores(size_t indices_bytes) {
+    const size_t requested_rows = score_count / vocabulary;
+    if (host_scores && requested_rows <= host_capacity)
+        return;
+    const size_t rows_to_keep =
+        requested_rows == 0
+            ? 0
+            : std::max(requested_rows,
+                       std::min(static_cast<size_t>(score_batch_size),
+                                std::max(static_cast<size_t>(score_lanes), 2 * host_capacity)));
+    const size_t host_bytes = indices_bytes + (rows_to_keep * vocabulary * sizeof(float));
+    void* staging = nullptr;
+    check_cuda(cudaMallocHost(&staging, host_bytes), "Allocate pinned DeepSeek scores");
+    host_scores.reset(staging);
+    host_capacity = rows_to_keep;
+}
+
 float* RankState::launch_logits(std::span<const int32_t> selected,
                                 std::span<const TargetScoreRange> host_ranges) {
     if (selected.size() > score_batch_size)
@@ -224,13 +273,7 @@ float* RankState::launch_logits(std::span<const int32_t> selected,
     const auto count = static_cast<int32_t>(selected.size());
     auto* const active = stream.get();
     const size_t indices_bytes = score_batch_size * sizeof(int32_t);
-    const size_t host_bytes = indices_bytes + (score_count * sizeof(float));
-    if (host_bytes > host_capacity) {
-        void* staging = nullptr;
-        check_cuda(cudaMallocHost(&staging, host_bytes), "Allocate pinned DeepSeek scores");
-        host_scores.reset(staging);
-        host_capacity = host_bytes;
-    }
+    prepare_host_scores(indices_bytes);
     auto* staging = static_cast<uint8_t*>(host_scores.get());
     std::ranges::copy(selected, reinterpret_cast<int32_t*>(staging));
     score_rows.reserve(device, selected.size_bytes());
@@ -301,11 +344,12 @@ size_t RankState::device_bytes() const noexcept {
                    input.size() + output.size() + previous.size() + current.size() +
                    score_rows.size() + score_residual.size() + score_hidden.size() +
                    score_mix.size() + score_bf16.size() + score_logits.size() + ffn.device_bytes() +
-                   head.workspace.size() + initial_mhc.device_bytes();
+                   head.workspace.size() + initial_mhc.device_bytes() + shifted_mhc.device_bytes();
     for (const auto& tap : taps)
         bytes += tap.size();
     for (const auto& layer : layers)
-        bytes += layer.weights.routed.size();
+        bytes += layer.weights.routed.size() + layer.attention_fragments.size() +
+                 layer.ffn_fragments.size();
     if (draft)
         bytes += draft->device_bytes();
     return bytes;
@@ -370,13 +414,21 @@ void TargetState::layer(int32_t index) {
         const auto& layer = rank.layers[index];
         if (rank.rows != 0) {
             const DeviceGuard guard(rank.device);
-            rank.tap(index);
-            if (index > 0)
-                rank.input_mhc(layer.attention);
+            if (rank.shift_attention(index)) {
+                rank.shift_mhc(layer.attention, layer.attention_fragments);
+            } else {
+                rank.tap(index);
+                if (index > 0)
+                    rank.input_mhc(layer.attention);
+            }
             rank.attention.forward_layer(index, rank.input.data(), rank.output.data(),
                                          rank.stream.get());
-            rank.finish_mhc();
-            rank.input_mhc(layer.ffn);
+            if (rank.rows <= shifted_mhc_max_rows) {
+                rank.shift_mhc(layer.ffn, layer.ffn_fragments);
+            } else {
+                rank.finish_mhc();
+                rank.input_mhc(layer.ffn);
+            }
         }
         ffn[i] = {
             &layer.weights, &rank.ffn,         rank.device,        rank.stream.get(),
@@ -385,7 +437,7 @@ void TargetState::layer(int32_t index) {
     }
     forward_ffn(*dep, group, ffn);
     for (const auto& rank : ranks) {
-        if (rank->rows != 0)
+        if (rank->rows != 0 && !rank->shift_attention(index + 1))
             rank->finish_mhc();
     }
 }

@@ -14,9 +14,11 @@ host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build/deepseek-v4
 host xmake build -P . -y sglang-server
 ```
 
-The managed CUDA toolchain compiles the pinned FlashMLA H64 kernels and DeepGEMM MegaMoE ahead of time for B200 (`sm_100a`). The build fetches and checks the pinned source archives. FlashMLA and MegaMoE use different CUTLASS revisions. The native server runs without Python or PyTorch. [FlashMLA build and digests](../../ops-deepseek-v41/flashmla/build.sh#L8-L13)<!-- prefix: "flash_rev=b1" --> · [MegaMoE source pins](../xmake.lua#L6-L28)<!-- prefix: "local archiv" --> · [MegaMoE build flags](../xmake.lua#L48-L52)<!-- prefix: "set_values(\"" -->
+The managed build compiles the pinned FlashMLA H64, DeepGEMM MegaMoE, and shifted mHC kernels for B200 (`sm_100a`). FlashMLA and MegaMoE use different CUTLASS revisions. [FlashMLA build and digests](../../ops-deepseek-v41/flashmla/build.sh#L8-L13)<!-- prefix: "flash_rev=b1" --> · [MegaMoE source pins](../xmake.lua#L6-L28)<!-- prefix: "local archiv" --> · [MegaMoE build flags](../xmake.lua#L48-L52)<!-- prefix: "set_values(\"" -->
 
-For an offline vendor build, supply absolute paths to the matching source tarballs in the managed environment before configure and build. The same SHA-256 checks apply.
+The shifted mHC build uses `uv` from the managed environment to create a Python 3.12 virtual environment. It installs the hash-pinned CuTe DSL dependencies and checks the three pinned vLLM source inputs. On a clean machine, the build needs access to the wheels, Python 3.12, and the vLLM sources. The native server loads the compiled CUDA images without Python, PyTorch, or runtime kernel compilation. [Image build](../xmake.lua#L55-L83)<!-- prefix: "target(\"sgla" --> · [Wheel lock](../shifted_mhc/requirements.txt#L1-L8)<!-- prefix: "nvidia-cutla" --> · [vLLM source pins](../shifted_mhc/build.py#L14-L21)<!-- prefix: "REVISION = \"" -->
+
+To use local vendor sources, set the variables below before configure and build. Use absolute paths and the pinned file contents.
 
 | Environment variable | Archive |
 | --- | --- |
@@ -24,6 +26,9 @@ For an offline vendor build, supply absolute paths to the matching source tarbal
 | `SGLANG_FLASHMLA_CUTLASS_ARCHIVE` | CUTLASS for FlashMLA |
 | `SGLANG_DEEPGEMM_ARCHIVE` | Pinned DeepGEMM source |
 | `SGLANG_DEEPGEMM_CUTLASS_ARCHIVE` | CUTLASS for DeepGEMM |
+| `SGLANG_VLLM_SHIFTED_MHC_DIR` | Directory containing `LICENSE`, `cvt.py`, and `mhc_boundary.py` from the pinned vLLM revision |
+
+The vLLM directory replaces the GitHub source fetch. Keep Python 3.12 and the pinned wheels available to `uv` for a build without network access. [Local vLLM sources](../shifted_mhc/build.py#L24-L41)<!-- prefix: "def load_sou" -->
 
 The default build writes the FlashMLA archive and its checksum receipt to `build/deepseek-v41/external/flashmla/`. To reuse a build from the same checkout and toolchain, set `SGLANG_FLASHMLA_BUILD_DIR` to its absolute path. XMake checks its `SHA256SUMS` before linking. [Archive target](../../ops-deepseek-v41/xmake.lua#L19-L44)<!-- prefix: "if has_confi" -->
 
@@ -34,7 +39,7 @@ host xmake install -P . -o "$install_prefix" sglang-server
 host "$install_prefix/bin/sglang-server" --help
 ```
 
-The install puts the vendor licenses in `share/licenses/sglang-model-deepseek-v41` under the prefix. The launcher reads the `runtime.json` beside it and lists the DeepSeek options. [FlashMLA and CUTLASS license install](../xmake.lua#L64-L69)<!-- prefix: "if has_confi" --> · [DeepGEMM and CUTLASS license install](../xmake.lua#L86)<!-- prefix: "add_installf" -->
+The install puts the vendor licenses in `share/licenses/sglang-model-deepseek-v41`. It includes `vLLM.LICENSE` and `shifted_mhc.json`, which records the source and CUDA image digests. The launcher reads the `runtime.json` beside it and lists the DeepSeek options. [FlashMLA and CUTLASS licenses](../xmake.lua#L99-L104)<!-- prefix: "if has_confi" --> · [MegaMoE and shifted mHC install](../xmake.lua#L121-L125)<!-- prefix: "add_installf" -->
 
 ## Runtime path
 

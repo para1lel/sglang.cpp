@@ -52,6 +52,36 @@ target("sglang_deepseek_v41_megamoe")
     add_files("src/ffn/megamoe.cu", "src/initial_mhc.cu")
 target_end()
 
+target("sglang_deepseek_v41_shifted_mhc_images")
+    set_kind("phony")
+    set_default(false)
+    set_targetdir("$(builddir)/external/shifted-mhc")
+    set_values("shifted_mhc.source", path.join(os.scriptdir(), "shifted_mhc"))
+    on_build(function (target)
+        import("core.project.depend")
+
+        local source = target:values("shifted_mhc.source")
+        local directory = path.absolute(target:targetdir())
+        local object = path.join(directory, "shifted_mhc_images.o")
+        local script = path.join(source, "build.py")
+        local lock = path.join(source, "requirements.txt")
+        local include = path.join(path.directory(source), "include")
+        local header = path.join(include, "sglang/model_deepseek_v41/detail/shifted_mhc_images.h")
+        depend.on_changed(function ()
+            os.mkdir(directory)
+            local environment = path.join(directory, "venv")
+            local python = path.join(environment, "bin/python")
+            os.vrunv("uv", {"venv", "--allow-existing", "--python", "3.12", environment})
+            os.vrunv("uv", {"pip", "install", "--python", python, "--only-binary", ":all:",
+                            "--require-hashes", "--requirements", lock})
+            os.vrunv(python, {"-IB", script, directory})
+            os.vrunv("c++", {"-std=c++20", "-fPIC", "-I" .. include, "-c",
+                             path.join(directory, "shifted_mhc_images.cpp"), "-o", object})
+        end, {dependfile = target:dependfile(object), lastmtime = os.mtime(object),
+              files = {script, lock, header}})
+    end)
+target_end()
+
 target("sglang-model-deepseek-v41")
     set_kind("shared")
     set_version("1.0.0")
@@ -61,6 +91,11 @@ target("sglang-model-deepseek-v41")
     set_values("cuda.rdc", false)
     add_deps("sglang_json", "sglang_tokenizer", "sglang_ops_deepseek_v41",
              "sglang_deepseek_v41_protocol", "sglang_deepseek_v41_megamoe")
+    add_deps("sglang_deepseek_v41_shifted_mhc_images", {inherit = false})
+    before_link(function (target)
+        local images = target:dep("sglang_deepseek_v41_shifted_mhc_images"):targetdir()
+        table.insert(target:objectfiles(), path.absolute(path.join(images, "shifted_mhc_images.o")))
+    end)
     if has_config("deepseek_v41_fused_attention") then
         add_deps("sglang_ops_deepseek_v41_flashmla")
         add_defines("SGLANG_DEEPSEEK_V41_FUSED_ATTENTION=1")
@@ -78,12 +113,16 @@ target("sglang-model-deepseek-v41")
                 {force = true})
     add_syslinks("cudart", "cublas")
     add_links("icuuc", "icudata", "crypto")
-    add_files("src/*.cpp", "src/score.cu", "src/attention/*.cpp",
+    add_files("src/*.cpp", "src/score.cu", "src/shifted_mhc.cu", "src/attention/*.cpp",
               "src/engram/*.cpp", "src/engram/*.cu", "src/ffn/*.cpp", "src/ffn/forward.cu",
               "src/dspark/*.cpp", "src/dspark/*.cu")
     add_headerfiles("../model-qwen/include/(sglang/model_api.h)",
                     "../model-qwen/include/(sglang/model_batch_api.h)")
     add_installfiles("licenses/*.LICENSE", {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
+    add_installfiles("$(builddir)/external/shifted-mhc/vLLM.LICENSE",
+                     {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
+    add_installfiles("$(builddir)/external/shifted-mhc/shifted_mhc.json",
+                     {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
 target_end()
 
 target("deepseek-v41-production-oracle")

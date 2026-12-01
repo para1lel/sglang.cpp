@@ -76,7 +76,7 @@ Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launch
 
 ### Start the native arm
 
-Build the native Release in the locked managed Pixi environment using the [DeepSeek build instructions](../packages/model-deepseek-v41/docs/README.md#build-and-install). Use `build/deepseek-v41` and the default fused FlashMLA build option. Retain the pinned vendor identities and the FlashMLA archive checksum receipt with the native build evidence.
+Build the native Release in the locked managed Pixi environment using the [DeepSeek build instructions](../packages/model-deepseek-v41/docs/README.md#build-and-install). Use `build/deepseek-v41` and the default fused FlashMLA build option. Retain the vendor source identities, the FlashMLA archive checksum receipt, and `build/deepseek-v41/external/shifted-mhc/shifted_mhc.json` with the native build evidence.
 
 Use the server and manifest from that build. Keep shared command-line arguments enabled in the generated manifest. Use four B200s that meet the [MegaMoE device and peer-atomic requirements](../packages/model-deepseek-v41/docs/README.md#runtime-path). Execute the launcher in one terminal. Save its command receipt and output.
 
@@ -95,7 +95,7 @@ Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check th
 
 Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" -->
 
-The default packed cache holds 56,552 pages per rank at 256 tokens and 227,840 bytes per page, or 890 bytes per token for global KV and index data. Keep the startup and full-width model memory diagnostics with the run. They record the persistent cache and sliding-window allocations separately. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
+The default packed cache holds 56,552 pages per rank. Each page holds 256 tokens and uses 227,840 bytes, or 890 bytes per token for global KV and index data. Keep the startup and full-width model memory diagnostics with the run. They record the persistent cache and sliding-window allocations separately. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
 
 ### Preflight and replay
 
@@ -124,6 +124,8 @@ python3 benchmarks/agentx/score.py "$out" --chips 4 \
 ```
 
 Keep the wrapper exit status and harness verdict. Require a unique captured manifest for the replay. Inspect `score.json` for request coverage and omissions. Report P90 TTFT and ITL with the scored metrics.
+
+If the replay remains in primers or warmup, compare the client phase timestamps with `/metrics` samples. On native, use `sglang_cpp:dep_fresh_rows_total` per rank to track fresh prefill rows. Use `vllm:request_prefill_kv_computed_tokens_count` and `vllm:generation_tokens_total` to check completed prefills and generated tokens. Retain the first-token timestamps and prefill progress with startup diagnostics. Formal scoring begins with the profiling phase. [Native prefill rows](../packages/api-protocols/src/loads.cpp#L364-L366)<!-- prefix: "emit_rank(\"m" --> · [Completion counters](../packages/api-protocols/src/loads.cpp#L402-L406)<!-- prefix: "emit(\"vllm:p" -->
 
 ### Score and retain evidence
 

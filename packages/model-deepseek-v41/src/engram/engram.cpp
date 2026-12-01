@@ -14,6 +14,9 @@ namespace {
 
 constexpr int projection_width = (hc_streams + 1) * hidden_width;
 constexpr int projection_tile_rows = 2048;
+constexpr int packed_projection_min_rows = 64;
+constexpr int packed_projection_max_rows = 256;
+constexpr int projection_scale_columns = engram_columns * engram_scale_width;
 constexpr size_t bf16_bytes = sizeof(uint16_t);
 
 using RankCounts = std::array<uint32_t, SGLANG_DEP_RANKS>;
@@ -38,6 +41,7 @@ struct RankScratch {
     DeviceBuffer outgoing_rows;
     DeviceBuffer incoming_rows;
     DeviceBuffer gathered;
+    DeviceBuffer projection_packed;
     DeviceBuffer projected;
     std::array<LayerWeights, engram_layers.size()> layers;
 };
@@ -80,6 +84,11 @@ void allocate_scratch(RankScratch& scratch, int device, const std::vector<uint32
     scratch.routes.reserve(device, max_ids * sizeof(uint32_t));
     scratch.requests.reserve(device, SGLANG_DEP_RANKS * max_ids * sizeof(uint32_t));
     scratch.gathered.reserve(device, tile_rows * engram_input_width * bf16_bytes);
+    if (tile_rows >= packed_projection_min_rows) {
+        const auto packed_rows = std::min(tile_rows, size_t{packed_projection_max_rows});
+        scratch.projection_packed.reserve(
+            device, packed_rows * (engram_input_width + projection_scale_columns));
+    }
     scratch.projected.reserve(device, tile_rows * projection_width * bf16_bytes);
     const DeviceGuard guard(device);
     check_cuda(cudaMemcpy(scratch.token_map.data(), map.data(), scratch.token_map.size(),
@@ -179,6 +188,18 @@ void pack_responses(const RankScratch& scratch, Matrix shard, int count, cudaStr
                "gather DeepSeek V4.1 Engram packed shard rows");
 }
 
+cudaError_t project_engram(const RankScratch& scratch, Matrix projection, int rows,
+                           cudaStream_t stream) {
+    if (rows >= packed_projection_min_rows && rows <= packed_projection_max_rows) {
+        auto* packed = static_cast<uint8_t*>(scratch.projection_packed.data());
+        auto* scales = packed + (static_cast<size_t>(rows) * engram_input_width);
+        return linear_prefill_mxfp8(scratch.gathered.data(), projection, scratch.projected.data(),
+                                    rows, packed, scales, stream);
+    }
+    return linear(scratch.gathered.data(), projection, scratch.projected.data(), rows, Scalar::bf16,
+                  Scalar::bf16, stream);
+}
+
 void apply_rank(const RankScratch& scratch, const EngramRankBatch& batch,
                 const LayerWeights& weights, EngramOffsets offsets, int tile_rows) {
     const DeviceGuard guard(scratch.device);
@@ -192,8 +213,7 @@ void apply_rank(const RankScratch& scratch, const EngramRankBatch& batch,
                                  weights.table, incoming, scratch.gathered.data(), rows,
                                  batch.stream),
                    "unpack DeepSeek V4.1 Engram rows in hash-column order");
-        check_cuda(linear(scratch.gathered.data(), weights.projection, scratch.projected.data(),
-                          rows, Scalar::bf16, Scalar::bf16, batch.stream),
+        check_cuda(project_engram(scratch, weights.projection, rows, batch.stream),
                    "project DeepSeek V4.1 Engram keys and value");
         const auto first_residual = static_cast<size_t>(first) * hc_streams * hidden_width;
         check_cuda(engram_gate(residual + first_residual, scratch.projected.data(),
@@ -303,7 +323,8 @@ size_t Engram::device_bytes() const noexcept {
     for (const auto& rank : storage_->scratch) {
         bytes += rank.token_map.size() + rank.counts.size() + rank.routes.size() +
                  rank.requests.size() + rank.incoming_ids.size() + rank.outgoing_rows.size() +
-                 rank.incoming_rows.size() + rank.gathered.size() + rank.projected.size();
+                 rank.incoming_rows.size() + rank.gathered.size() + rank.projection_packed.size() +
+                 rank.projected.size();
     }
     return bytes;
 }

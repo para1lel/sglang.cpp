@@ -15,6 +15,8 @@ static_assert(attention_tile_rows * max_candidate_blocks * candidate_block_width
 struct IndexScoreTile {
     int32_t rows;
     int32_t stride;
+    int32_t page_offset = -1;
+    int32_t max_visible = 0;
 };
 
 IndexScoreTile index_score_tile(std::span<const QuerySpan> spans) {
@@ -29,7 +31,69 @@ IndexScoreTile index_score_tile(std::span<const QuerySpan> spans) {
     return tile;
 }
 
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+constexpr int32_t paged_index_min_rows = 4;
+constexpr int32_t paged_index_min_visible = 65536;
+
+IndexScoreTile paged_score_tile(std::span<const QuerySpan> spans) {
+    const auto size = static_cast<int32_t>(spans.size());
+    for (int32_t first = 0; first < size;) {
+        const int32_t page_offset = spans[first].page_offset;
+        int32_t end = first + 1;
+        while (end < size && spans[end].page_offset == page_offset)
+            ++end;
+        const int32_t visible = spans[end - 1].global_visible;
+        if (end - first >= paged_index_min_rows && visible >= paged_index_min_visible) {
+            if (first == 0)
+                return {end, 1, page_offset, visible};
+            return {first, 1};
+        }
+        first = end;
+    }
+    return {size, 1};
 }
+#endif
+
+IndexScoreTile select_score_tile(std::span<const QuerySpan> spans, int32_t candidates, bool reindex,
+                                 [[maybe_unused]] bool paged) {
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+    if (paged && (candidates == 0 || candidates == max_candidate_blocks)) {
+        const auto tile = paged_score_tile(spans);
+        if (tile.page_offset >= 0)
+            return tile;
+        spans = spans.first(tile.rows);
+    }
+#endif
+    if (reindex)
+        return {static_cast<int32_t>(spans.size()), candidates * candidate_block_width};
+    return index_score_tile(spans);
+}
+
+}
+
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+void TargetAttentionState::reserve_paged_index() {
+    if (page_tokens % index_subpage_rows != 0 || plan.max_visible[0] < paged_index_min_visible)
+        return;
+    int32_t rows = 0;
+    int32_t visible = 0;
+    for (const auto& entry : plan.lanes) {
+        const auto& lane = entry.request;
+        const int32_t count = lane.end - lane.begin;
+        if (count >= paged_index_min_rows && lane.end >= paged_index_min_visible) {
+            rows = std::max(rows, std::min(attention_tile_rows, count));
+            visible = std::max(visible, lane.end);
+        }
+    }
+    if (rows == 0)
+        return;
+    const size_t bytes = std::max(paged_index_workspace_bound(rows, visible, false),
+                                  paged_index_workspace_bound(rows, visible, true));
+    if (work.paged_index_scratch.size() == 0)
+        check_cuda(paged_index_initialize(), "Initialize target paged index attention");
+    work.paged_index_scratch.reserve(device, bytes);
+}
+#endif
 
 void TargetAttentionState::select(const AttentionLayer& attention, const AttentionTile& batch,
                                   cudaStream_t stream) {
@@ -68,13 +132,21 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
     auto range = uses_candidates ? std::ranges::upper_bound(query_batch.candidate_ranges, row, {},
                                                             &CandidateRange::end)
                                  : query_batch.candidate_ranges.end();
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+    const bool paged_keys = owner.page_rows % index_subpage_rows == 0;
+    const bool paged =
+        paged_keys && work.paged_index_scratch.size() != 0 && top_k == max_index_topk;
+#else
+    constexpr bool paged_keys = false;
+    constexpr bool paged = false;
+#endif
     for (int32_t start = 0; start < count;) {
         const auto base = row + start;
         const int32_t candidate_count = uses_candidates ? range->width : 0;
         const int32_t limit =
             uses_candidates ? std::min(count - start, range->end - base) : count - start;
-        const auto tile = reindex ? IndexScoreTile{limit, candidate_count * candidate_block_width}
-                                  : index_score_tile(host_spans.subspan(start, limit));
+        const auto tile =
+            select_score_tile(host_spans.subspan(start, limit), candidate_count, reindex, paged);
         int32_t* blocks = nullptr;
         if (uses_candidates) {
             const auto remaining = static_cast<size_t>(range->end - base) * candidate_count;
@@ -95,12 +167,23 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
             candidate_count,
             tile.stride,
             work.selection_scratch.data(),
+            paged_keys,
+            page_capacity,
+            tile.page_offset,
+            tile.max_visible,
         };
         const auto offset = static_cast<size_t>(start) * index_heads;
-        check_cuda(index_select(queries + (offset * index_row_bytes),
-                                static_cast<const uint8_t*>(head_weights) + (offset * bf16_bytes),
-                                index, scale, stream),
-                   "Select target sparse attention records");
+        const auto* packed = queries + (offset * index_row_bytes);
+        const auto* weighted = static_cast<const uint8_t*>(head_weights) + (offset * bf16_bytes);
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+        const auto status = tile.page_offset >= 0
+                                ? paged_index_select(packed, weighted, index, scale,
+                                                     work.paged_index_scratch.data(), stream)
+                                : index_select(packed, weighted, index, scale, stream);
+#else
+        const auto status = index_select(packed, weighted, index, scale, stream);
+#endif
+        check_cuda(status, "Select target sparse attention records");
         start += tile.rows;
         if (uses_candidates && row + start == range->end)
             ++range;

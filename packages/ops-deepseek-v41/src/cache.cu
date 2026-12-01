@@ -22,11 +22,9 @@ __device__ float decode_e4m3(uint8_t bits) {
 }
 
 template <CacheFormat format>
-__device__ void pack_value(uint8_t* record, int32_t column, float value) {
+__device__ void pack_value(uint8_t* values, int32_t column, uint8_t* scales, float value) {
     constexpr bool fp8 = format == CacheFormat::swa_mxfp8;
     constexpr bool nvfp4 = format == CacheFormat::global_nvfp4;
-    constexpr int32_t width = format == CacheFormat::index_mxfp4 ? index_width : head_width;
-    constexpr int32_t values_bytes = fp8 ? width : width / 2;
     constexpr int32_t group = nvfp4 ? 16 : 32;
     float maximum = fabsf(value);
     for (int32_t offset = group / 2; offset > 0; offset /= 2) {
@@ -45,21 +43,21 @@ __device__ void pack_value(uint8_t* record, int32_t column, float value) {
         scale = __uint_as_float(static_cast<uint32_t>(scale_bits) << 23);
     }
     if (column % group == 0) {
-        record[values_bytes + (column / group)] = scale_bits;
+        scales[column / group] = scale_bits;
     }
     if constexpr (fp8) {
-        record[column] = __nv_fp8_e4m3(value / scale).__x;
+        values[column] = __nv_fp8_e4m3(value / scale).__x;
     } else {
         const float scaled = nvfp4 ? __fdiv_rn(value, scale) : value / scale;
         const uint8_t code = __nv_cvt_float_to_fp4(scaled, __NV_E2M1, cudaRoundNearest);
         const uint32_t other = __shfl_xor_sync(0xffffffffU, static_cast<uint32_t>(code), 1);
         if (column % 2 == 0) {
-            record[column / 2] = code | (other << 4);
+            values[column / 2] = code | (other << 4);
         }
     }
 }
 
-template <CacheFormat format>
+template <CacheFormat format, bool paged = false>
 __global__ void pack_kernel(const __nv_bfloat16* input, const int64_t* slots, uint8_t* output) {
     constexpr int32_t width = format == CacheFormat::index_mxfp4 ? index_width : head_width;
     constexpr int32_t group = format == CacheFormat::global_nvfp4 ? 16 : 32;
@@ -70,7 +68,17 @@ __global__ void pack_kernel(const __nv_bfloat16* input, const int64_t* slots, ui
     if (slot >= 0) {
         const auto column = static_cast<int32_t>(threadIdx.x);
         const float value = __bfloat162float(input[(row * width) + column]);
-        pack_value<format>(output + (slot * bytes), column, value);
+        auto* values = output + (slot * bytes);
+        auto* scales = values + values_bytes;
+        if constexpr (paged) {
+            static_assert(format == CacheFormat::index_mxfp4);
+            const auto relative = slot % index_subpage_rows;
+            auto* subpage = output + ((slot - relative) * bytes);
+            values = subpage + (relative * values_bytes);
+            constexpr int64_t subpage_values_bytes = index_subpage_rows * int64_t{values_bytes};
+            scales = subpage + subpage_values_bytes + (relative * (width / group));
+        }
+        pack_value<format>(values, column, scales, value);
     }
 }
 
@@ -100,7 +108,8 @@ __global__ void pack_global_kernel(GlobalCacheInput input, uint8_t* output) {
         sincosf(angle, &sine, &cosine);
         rotated = (value * cosine) + (other * (column % 2 == 0 ? -sine : sine));
     }
-    pack_value<CacheFormat::global_nvfp4>(output + (slot * global_row_bytes), column, rotated);
+    auto* record = output + (slot * global_row_bytes);
+    pack_value<CacheFormat::global_nvfp4>(record, column, record + (head_width / 2), rotated);
 }
 
 __global__ void copy_rows_kernel(const uint32_t* source, const int32_t* source_rows,
@@ -200,6 +209,10 @@ cudaError_t pack(const void* input, const int64_t* slots, uint8_t* output, int32
         break;
     case CacheFormat::index_mxfp4:
         pack_kernel<CacheFormat::index_mxfp4>
+            <<<rows, index_width, 0, stream>>>(values, slots, output);
+        break;
+    case CacheFormat::index_mxfp4_page64:
+        pack_kernel<CacheFormat::index_mxfp4, true>
             <<<rows, index_width, 0, stream>>>(values, slots, output);
         break;
     default:

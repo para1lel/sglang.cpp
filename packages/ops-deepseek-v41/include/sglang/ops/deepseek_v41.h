@@ -10,13 +10,14 @@ namespace sglang::deepseek_v41 {
 
 enum class Scalar : uint8_t { bf16, fp32 };
 enum class WeightFormat : uint8_t { bf16, fp32, mxfp8, mxfp4 };
-enum class CacheFormat : uint8_t { swa_mxfp8, global_nvfp4, index_mxfp4 };
+enum class CacheFormat : uint8_t { swa_mxfp8, global_nvfp4, index_mxfp4, index_mxfp4_page64 };
 
 inline constexpr int32_t head_width = 512;
 inline constexpr int32_t index_width = 128;
 inline constexpr int32_t swa_row_bytes = 528;
 inline constexpr int32_t global_row_bytes = 288;
 inline constexpr int32_t index_row_bytes = 68;
+inline constexpr int32_t index_subpage_rows = 64;
 inline constexpr int32_t hc_streams = 4;
 inline constexpr int32_t hc_coefficients = 24;
 inline constexpr int32_t max_index_topk = 512;
@@ -79,6 +80,10 @@ struct IndexPlan {
     int32_t candidate_count = 0;
     int32_t score_stride = 0;
     void* selection_scratch = nullptr;
+    bool paged64_keys = false;
+    int32_t physical_page_count = 0;
+    int32_t physical_map_offset = -1;
+    int32_t max_visible = 0;
 };
 
 cudaError_t linear(const void* input, Matrix weight, void* output, int32_t rows, Scalar input_type,

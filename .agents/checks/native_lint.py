@@ -93,6 +93,11 @@ DEEPGEMM_SOURCES = {
     "packages/model-deepseek-v41/src/wide_mhc.cu",
 }
 DEEPGEMM_RECIPE = "packages/model-deepseek-v41/xmake.lua"
+PAGED_INDEX_DIR = "packages/ops-deepseek-v41/paged_index"
+PAGED_INDEX_RECIPE = f"{PAGED_INDEX_DIR}/build.sh"
+PAGED_INDEX_GEMM = f"{PAGED_INDEX_DIR}/vendor_launch.cu"
+PAGED_INDEX_SELECT = f"{PAGED_INDEX_DIR}/deepselect_launch.cu"
+PAGED_INDEX_SOURCES = {PAGED_INDEX_GEMM, PAGED_INDEX_SELECT, f"{PAGED_INDEX_DIR}/index_adapter.cu"}
 
 
 @dataclass(frozen=True)
@@ -222,6 +227,59 @@ def deepgemm_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
     return system_includes(
         deepgemm.includes(root, prefix, temporary) + cutlass.includes(root, prefix, temporary)
     )
+
+
+def patched_headers(
+    root: Path, prefix: Path, temporary: Path, dependency: PinnedHeaders, patch: Path
+) -> list[Path]:
+    variant = temporary / hashlib.sha256(patch.read_bytes()).hexdigest()
+    target = variant / dependency.checksum
+    if target.is_dir():
+        return dependency.includes(root, prefix, variant)
+    variant.mkdir(exist_ok=True)
+    directories = dependency.includes(root, prefix, variant)
+    result = invoke_tool(
+        ["patch", "--batch", "-p1", "-d", str(target), "-i", str(patch)],
+        root,
+        timeout=30,
+    )
+    if result.returncode:
+        output = (result.stdout + result.stderr).decode(errors="replace").rstrip()
+        raise RuntimeError(f"Could not patch {dependency.repository} headers:\n{output}")
+    return directories
+
+
+def paged_index_includes(root: Path, prefix: Path, temporary: Path, name: str) -> list[str]:
+    recipe = (root / PAGED_INDEX_RECIPE).read_text(encoding="utf-8")
+    cutlass = PinnedHeaders(
+        "NVIDIA/cutlass",
+        shell_pin(recipe, "cutlass_rev", 40),
+        shell_pin(recipe, "cutlass_sha", 64),
+        "SGLANG_DEEPGEMM_CUTLASS_ARCHIVE",
+        ("include/",),
+    )
+    if name == PAGED_INDEX_GEMM:
+        dependency = PinnedHeaders(
+            "deepseek-ai/DeepGEMM",
+            shell_pin(recipe, "gemm_rev", 40),
+            shell_pin(recipe, "gemm_sha", 64),
+            "SGLANG_DEEPGEMM_ARCHIVE",
+            ("deep_gemm/include/",),
+        )
+        patch = root / PAGED_INDEX_DIR / "shared-page-table.patch"
+        directories = patched_headers(root, prefix, temporary, dependency, patch)
+    else:
+        dependency = PinnedHeaders(
+            "vllm-project/DeepSelect",
+            shell_pin(recipe, "select_rev", 40),
+            shell_pin(recipe, "select_sha", 64),
+            "SGLANG_DEEPSELECT_ARCHIVE",
+            ("csrc/",),
+        )
+        patch = root / PAGED_INDEX_DIR / "deepselect-const-asm.patch"
+        (csrc,) = patched_headers(root, prefix, temporary, dependency, patch)
+        directories = [csrc, csrc / "3rdparty/kerutils/include"]
+    return system_includes(directories + cutlass.includes(root, prefix, temporary))
 
 
 LineSelection = dict[str, list[tuple[int, int]] | None]
@@ -414,7 +472,11 @@ def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
     suffix = Path(name).suffix.lower()
     if suffix in CUDA_SUFFIXES:
         return cuda_flags(
-            package_source(name), prefix, sm100a=name in DEEPGEMM_SOURCES or name == FLASHMLA_SOURCE
+            package_source(name),
+            prefix,
+            sm100a=name in DEEPGEMM_SOURCES
+            or name in PAGED_INDEX_SOURCES
+            or name == FLASHMLA_SOURCE,
         )
     if suffix == ".c":
         return (["-std=c11", "-x", "c"],)
@@ -549,6 +611,30 @@ class ClangTidy:
             print(output.rstrip())
         return status == 0
 
+    def vendor_options(self, root: Path, name: str) -> list[str]:
+        prefix, temporary = self.prefix, self.wrapper.parent
+        if name == FLASHMLA_SOURCE:
+            return [*flashmla_includes(root, prefix, temporary), "-DFLASH_MLA_IS_BUILD_ON_CUDA"]
+        if name == PAGED_INDEX_SELECT:
+            return [
+                *paged_index_includes(root, prefix, temporary, name),
+                "-DFLASH_MLA_IS_BUILD_ON_CUDA",
+            ]
+        if name == PAGED_INDEX_GEMM:
+            includes = paged_index_includes(root, prefix, temporary, name)
+        elif name in DEEPGEMM_SOURCES:
+            includes = deepgemm_includes(root, prefix, temporary)
+        else:
+            return []
+        return [
+            *includes,
+            "-D__CUDACC_VER_MAJOR__=13",
+            "-D__CUDACC_VER_MINOR__=4",
+            "-D__CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__",
+            "-include",
+            "crt/sm_100_rt.h",
+        ]
+
     def analyze(
         self, root: Path, name: str, *, trace: bool = False
     ) -> tuple[list[Finding], set[str]]:
@@ -568,21 +654,7 @@ class ClangTidy:
         diagnostics = []
         included = set()
         includes = [f"-I{directory}" for directory in project_include_dirs(root, root / name)]
-        options = ["-Wall", "-Wextra", *includes, *self.flags]
-        if name == FLASHMLA_SOURCE:
-            options.extend(flashmla_includes(root, self.prefix, self.wrapper.parent))
-            options.append("-DFLASH_MLA_IS_BUILD_ON_CUDA")
-        elif name in DEEPGEMM_SOURCES:
-            options.extend(deepgemm_includes(root, self.prefix, self.wrapper.parent))
-            options.extend(
-                (
-                    "-D__CUDACC_VER_MAJOR__=13",
-                    "-D__CUDACC_VER_MINOR__=4",
-                    "-D__CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__",
-                    "-include",
-                    "crt/sm_100_rt.h",
-                )
-            )
+        options = ["-Wall", "-Wextra", *includes, *self.flags, *self.vendor_options(root, name)]
         if trace:
             options.append("-H")
         for variant in source_flags(name, self.prefix):

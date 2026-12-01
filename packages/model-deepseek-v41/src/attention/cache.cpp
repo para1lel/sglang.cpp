@@ -121,8 +121,14 @@ void TargetAttentionState::append_cache(int32_t owner_id, const void* input, cud
     check_cuda(rope(key, coefficients, emissions.positions.data(), count, 1, index_width,
                     rotary_width, false, stream),
                "Rotate target index keys");
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+    const auto format = owner.page_rows % index_subpage_rows == 0 ? CacheFormat::index_mxfp4_page64
+                                                                  : CacheFormat::index_mxfp4;
+#else
+    constexpr auto format = CacheFormat::index_mxfp4;
+#endif
     check_cuda(pack(key, emissions.slots.data(), static_cast<uint8_t*>(owner.keys.data()), count,
-                    CacheFormat::index_mxfp4, stream),
+                    format, stream),
                "Pack target index keys");
     check_cuda(pack_global_nvfp4(latent, coefficients, emissions.positions.data(),
                                  emissions.slots.data(), static_cast<uint8_t*>(owner.global.data()),

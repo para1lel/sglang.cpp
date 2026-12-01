@@ -6,6 +6,9 @@
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     #include "sglang/ops/deepseek_v41_flashmla.h"
 #endif
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+    #include "sglang/ops/deepseek_v41_paged_index.h"
+#endif
 
 #include <array>
 #include <vector>
@@ -161,6 +164,9 @@ struct AttentionWorkspace {
     DeviceBuffer selection_scratch;
     DeviceBuffer selected;
     DeviceBuffer candidates;
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+    DeviceBuffer paged_index_scratch;
+#endif
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     std::array<DeviceBuffer, 2> rotary_rows;
     DeviceBuffer fused_scratch;
@@ -199,6 +205,9 @@ struct TargetAttentionState {
     void append_emissions(const AttentionLane& lane, int32_t row_base);
     void stage_lane(const AttentionLane& lane, int32_t row_base);
     void reserve();
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+    void reserve_paged_index();
+#endif
     void write_upper_prefill_cache(const void* input, cudaStream_t stream);
     const AttentionPlan& queries(int32_t layer) const noexcept;
     const AttentionMetadata<QuerySpan>& query_spans(int32_t layer, int32_t ratio) const noexcept;

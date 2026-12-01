@@ -157,6 +157,9 @@ void TargetAttentionState::reserve() {
                                       std::min(max_visible, static_cast<size_t>(max_index_topk)) *
                                       sizeof(int32_t));
     work.candidates.reserve(device, queries(candidate_layer).candidate_elements * sizeof(int32_t));
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+    reserve_paged_index();
+#endif
 }
 
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
@@ -203,11 +206,16 @@ size_t AttentionWorkspace::device_bytes() const noexcept {
                        compressor_values.size() + pair_gates.size() + index_vectors.size() +
                        index_queries.size() + index_weights.size() + scores.size() +
                        selection_scratch.size() + selected.size() + candidates.size();
+#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
+    const auto index_bytes = bytes + paged_index_scratch.size();
+#else
+    const auto index_bytes = bytes;
+#endif
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    return bytes + rotary_rows[0].size() + rotary_rows[1].size() + fused_scratch.size() +
+    return index_bytes + rotary_rows[0].size() + rotary_rows[1].size() + fused_scratch.size() +
            attended_scales.size() + output_a_scales.size();
 #else
-    return bytes;
+    return index_bytes;
 #endif
 }
 

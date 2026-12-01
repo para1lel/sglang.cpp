@@ -16,6 +16,8 @@ host xmake build -P . -y sglang-server
 
 The managed build compiles the pinned FlashMLA H64, DeepGEMM MegaMoE, and shifted mHC kernels for B200 (`sm_100a`). FlashMLA and MegaMoE use different CUTLASS revisions. [FlashMLA build and digests](../../ops-deepseek-v41/flashmla/build.sh#L8-L13)<!-- prefix: "flash_rev=b1" --> · [MegaMoE source pins](../xmake.lua#L6-L28)<!-- prefix: "local archiv" --> · [MegaMoE build flags](../xmake.lua#L48-L52)<!-- prefix: "set_values(\"" -->
 
+The command above keeps `--deepseek_v41_paged_index` at its default `n` and uses the portable index. The [native AgentX build](../../../docs/deepseek-v41-agentx.md#start-the-native-arm) sets `--deepseek_v41_paged_index=y` with fused FlashMLA. That build compiles the paged index for `sm_100a` from pinned DeepGEMM, DeepSelect, and CUTLASS sources. [Paged index option](../../../xmake.lua#L25-L28)<!-- prefix: "option(\"deep" --> · [Paged source revisions and hashes](../../ops-deepseek-v41/paged_index/build.sh#L8-L13)<!-- prefix: "gemm_rev=44c" -->
+
 The shifted mHC build uses `uv` from the managed environment to create a Python 3.12 virtual environment. It installs the hash-pinned CuTe DSL dependencies and checks the three pinned vLLM source inputs. On a clean machine, the build needs access to the wheels, Python 3.12, and the vLLM sources. The native server loads the compiled CUDA images without Python, PyTorch, or runtime kernel compilation. [Image build](../xmake.lua#L58-L86)<!-- prefix: "target(\"sgla" --> · [Wheel lock](../shifted_mhc/requirements.txt#L1-L8)<!-- prefix: "nvidia-cutla" --> · [vLLM source pins](../shifted_mhc/build.py#L14-L21)<!-- prefix: "REVISION = \"" -->
 
 To use local vendor sources, set the variables below before configure and build. Use absolute paths and the pinned file contents.
@@ -26,6 +28,7 @@ To use local vendor sources, set the variables below before configure and build.
 | `SGLANG_FLASHMLA_CUTLASS_ARCHIVE` | CUTLASS source tarball for FlashMLA |
 | `SGLANG_DEEPGEMM_ARCHIVE` | Pinned DeepGEMM source |
 | `SGLANG_DEEPGEMM_CUTLASS_ARCHIVE` | CUTLASS for DeepGEMM |
+| `SGLANG_DEEPSELECT_ARCHIVE` | DeepSelect source tarball for the paged index |
 | `SGLANG_VLLM_SHIFTED_MHC_DIR` | Directory containing `LICENSE`, `cvt.py`, and `mhc_boundary.py` from the pinned vLLM revision |
 
 The vLLM directory replaces the GitHub source fetch. Keep Python 3.12 and the pinned wheels available to `uv` for a build without network access. [Local vLLM sources](../shifted_mhc/build.py#L24-L41)<!-- prefix: "def load_sou" -->
@@ -36,6 +39,8 @@ The build compiles the tracked adapter with the pinned sources for `sm_100a`. XM
 
 In `build/deepseek-v41/external/flashmla/`, `source.sha256` records the adapter, headers, and build script. `SHA256SUMS` records the compiled archive, source manifest, and licenses. `nvcc-version.txt` records the CUDA compiler version. [Build receipts](../../ops-deepseek-v41/flashmla/build.sh#L78-L89)<!-- prefix: "(cd \"$source" -->
 
+For an offline paged-index build, supply `SGLANG_DEEPGEMM_ARCHIVE`, `SGLANG_DEEPGEMM_CUTLASS_ARCHIVE`, and `SGLANG_DEEPSELECT_ARCHIVE`. The build verifies all three archives and their licenses. Keep `source.sha256` and `SHA256SUMS` from `build/deepseek-v41/external/paged-index/`. They identify the adapter sources and the compiled archive. [Archives and licenses](../../ops-deepseek-v41/paged_index/build.sh#L47-L56)<!-- prefix: "fetch deepge" --> · [Archive output path](../../ops-deepseek-v41/xmake.lua#L81-L85)<!-- prefix: "if has_confi" --> · [Archive receipts](../../ops-deepseek-v41/paged_index/build.sh#L82-L86)<!-- prefix: "(cd \"$ops_di" -->
+
 Set `install_prefix` to a writable installation directory and run the installed launcher's help.
 
 ```bash
@@ -43,7 +48,7 @@ host xmake install -P . -o "$install_prefix" sglang-server
 host "$install_prefix/bin/sglang-server" --help
 ```
 
-The install puts the vendor licenses in `share/licenses/sglang-model-deepseek-v41`. It includes `vLLM.LICENSE` and `shifted_mhc.json`, which records the source and CUDA image digests. The launcher reads the `runtime.json` beside it and lists the DeepSeek options. [FlashMLA and CUTLASS licenses](../xmake.lua#L106-L111)<!-- prefix: "if has_confi" --> · [MegaMoE and shifted mHC install](../xmake.lua#L129-L133)<!-- prefix: "add_installf" -->
+The install puts the vendor licenses in `share/licenses/sglang-model-deepseek-v41`. It includes `vLLM.LICENSE` and `shifted_mhc.json`, which records the source and CUDA image digests. The paged build also installs `DeepGEMM-LICENSE`, `DeepSelect-LICENSE`, and `CUTLASS-LICENSE`. The launcher reads the `runtime.json` beside it and lists the DeepSeek options. [FlashMLA and CUTLASS licenses](../xmake.lua#L110-L115)<!-- prefix: "if has_confi" --> · [Paged index licenses](../xmake.lua#L116-L121)<!-- prefix: "if has_confi" --> · [MegaMoE and shifted mHC install](../xmake.lua#L139-L143)<!-- prefix: "add_installf" -->
 
 ## Runtime path
 
@@ -51,7 +56,9 @@ Use the built or installed executable in the [host launch and streaming request]
 
 The deployment uses tensor parallelism 1, data parallelism 4, and expert parallelism 4. DSpark defaults to five draft steps. Set `--dep-mtp-steps 0` to load the target alone. The DEP scheduler runs eagerly without CUDA graph capture. Each rank defaults to 24 active requests, 64 waiters, 32,768 target rows per step, and a prefix rewind of up to 140 tokens. The HTTP service has a separate 64-request active limit. [Supported model arguments](../src/runtime.cpp#L69)<!-- prefix: "void apply(S" --> · [Eager scheduler setup](../../generation-scheduler/src/scheduler_service.cpp#L31)<!-- prefix: "config_.eage" --> · [Scheduler and replay limits](../../generation-scheduler/docs/batch-admission.md#deepseek-dep4-admission)
 
-The default B200 path uses FlashMLA H64 target attention with packed projections. Scheduler phases select prefill, including prefix replay, or decode. The model processes one phase at a time within tiles of at most 256 rows. Attention reads a 128-position sliding window plus up to 512 global KV rows selected by the native index in layers with global attention. Configure with `--deepseek_v41_fused_attention=n` to use native unfused attention. [Build option](../../../xmake.lua#L20-L22)<!-- prefix: "set_default(" --> · [Attention phases](../src/session.cpp#L252-L262)<!-- prefix: "wave.attenti" --> · [Attention tiles](../include/sglang/model_deepseek_v41/detail/attention/state.h#L15-L27)<!-- prefix: "inline const" --> · [Fused dispatch](../src/attention/forward.cpp#L208-L225)<!-- prefix: "auto range =" -->
+The default B200 path uses FlashMLA H64 target attention with packed projections. Scheduler phases select prefill, including prefix replay, or decode. The model processes one phase at a time within tiles of at most 256 rows. Attention reads a 128-position sliding window plus up to 512 global KV rows selected by the native index in layers with global attention. Configure with `--deepseek_v41_fused_attention=n` to use native unfused attention. [Build option](../../../xmake.lua#L20-L22)<!-- prefix: "set_default(" --> · [Attention phases](../src/session.cpp#L252-L262)<!-- prefix: "wave.attenti" --> · [Attention tiles](../include/sglang/model_deepseek_v41/detail/attention/state.h#L18-L30)<!-- prefix: "inline const" --> · [Fused dispatch](../src/attention/forward.cpp#L291-L308)<!-- prefix: "auto range =" -->
+
+The paged build selects sparse KV rows through the paged index for eligible target-attention tiles. Other tiles use the portable selector. [Tile selection](../src/attention/forward.cpp#L57-L69)<!-- prefix: "IndexScoreTi" --> · [Index dispatch](../src/attention/forward.cpp#L178-L186)<!-- prefix: "#ifdef SGLAN" -->
 
 For fused target attention, the checkpoint loader reorders the MXFP8 `wo_a.weight` tiles and their scales before copying them to the GPU. This matches the packed attention output order. The loader keeps the reordered buffers only through the shard upload. Unfused target attention and DSpark use the checkpoint order. [WO-A tile order](../src/checkpoint.cpp#L338-L354)<!-- prefix: "reorder_outp" --> · [Upload planning](../src/checkpoint.cpp#L357-L395)<!-- prefix: "void plan_te" -->
 

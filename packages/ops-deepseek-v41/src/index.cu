@@ -1,4 +1,4 @@
-#include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops/deepseek_v41_paged_index.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -33,10 +33,15 @@ struct ParallelSelection {
     int32_t segments;
 };
 
-__device__ float decode_mxfp4(const uint8_t* record, int32_t column) {
+struct IndexKey {
+    const uint8_t* values;
+    const uint8_t* scales;
+};
+
+__device__ float decode_mxfp4(IndexKey record, int32_t column) {
     constexpr float levels[] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
-    const auto code = static_cast<uint32_t>(record[column / 2]) >> (4U * (column % 2U));
-    const uint32_t scale = record[(index_width / 2) + (column / 32)];
+    const auto code = static_cast<uint32_t>(record.values[column / 2]) >> (4U * (column % 2U));
+    const uint32_t scale = record.scales[column / 32];
     const float value = levels[code & 7U] * __uint_as_float(scale << 23);
     return (code & 8U) == 0 ? value : -value;
 }
@@ -50,17 +55,30 @@ __device__ int32_t index_for(IndexPlan plan, int32_t row, int32_t offset) {
     return block < 0 ? -1 : (block * candidate_block_width) + (offset % candidate_block_width);
 }
 
-__device__ const uint8_t* key_at(IndexPlan plan, QuerySpan span, int32_t index) {
+__device__ IndexKey key_at(IndexPlan plan, QuerySpan span, int32_t index) {
     if (index < 0 || index >= span.global_visible) {
-        return nullptr;
+        return {};
     }
-    const int32_t page =
-        plan.pages[static_cast<int64_t>(span.page_offset) + (index / plan.page_rows)];
-    return page < 0
-               ? nullptr
-               : plan.keys +
-                     (((static_cast<int64_t>(page) * plan.page_rows) + (index % plan.page_rows)) *
-                      index_row_bytes);
+    constexpr int32_t value_bytes = index_width / 2;
+    constexpr int32_t scale_bytes = index_row_bytes - value_bytes;
+    const auto page_offset = static_cast<int64_t>(span.page_offset) + (index / plan.page_rows);
+    const int32_t page = plan.pages[page_offset];
+    if (page < 0) {
+        return {};
+    }
+    const int64_t slot = (static_cast<int64_t>(page) * plan.page_rows) + (index % plan.page_rows);
+    if (!plan.paged64_keys) {
+        const auto* record = plan.keys + (slot * index_row_bytes);
+        return {record, record + value_bytes};
+    }
+    const auto block_offset = (slot / index_subpage_rows) * index_subpage_rows * index_row_bytes;
+    const auto* block = plan.keys + block_offset;
+    const auto local = slot % index_subpage_rows;
+    constexpr int64_t subpage_values_bytes = index_subpage_rows * int64_t{value_bytes};
+    return {
+        block + (local * value_bytes),
+        block + subpage_values_bytes + (local * scale_bytes),
+    };
 }
 
 __device__ void stage_fallback_queries(__nv_bfloat16 (&q)[score_tile][index_width],
@@ -70,7 +88,8 @@ __device__ void stage_fallback_queries(__nv_bfloat16 (&q)[score_tile][index_widt
         const int32_t h = i / index_width;
         const int32_t column = i % index_width;
         const auto* record = records + (static_cast<int64_t>(h) * index_row_bytes);
-        q[h][column] = __float2bfloat16(h < heads ? decode_mxfp4(record, column) : 0.0F);
+        const IndexKey packed{record, record + (index_width / 2)};
+        q[h][column] = __float2bfloat16(h < heads ? decode_mxfp4(packed, column) : 0.0F);
     }
 }
 
@@ -80,7 +99,7 @@ __global__ void score_kernel(const uint8_t* queries, const __nv_bfloat16* weight
     alignas(32) __shared__ __nv_bfloat16 keys[score_tile][index_width];
     alignas(32) __shared__ __nv_bfloat16 q[score_tile][index_width];
     alignas(32) __shared__ float partials[score_tile][score_tile];
-    __shared__ const uint8_t* records[score_tile];
+    __shared__ IndexKey records[score_tile];
     const auto row = static_cast<int32_t>(blockIdx.y);
     const QuerySpan span = plan.spans[row];
     const auto t = static_cast<int32_t>(threadIdx.x);
@@ -93,15 +112,15 @@ __global__ void score_kernel(const uint8_t* queries, const __nv_bfloat16* weight
     }
     if (t < score_tile) {
         records[t] =
-            first + t < width ? key_at(plan, span, index_for(plan, row, first + t)) : nullptr;
+            first + t < width ? key_at(plan, span, index_for(plan, row, first + t)) : IndexKey{};
     }
     __syncthreads();
     for (int32_t i = t; i < score_tile * index_width; i += score_threads) {
         const int32_t key = i / index_width;
         const int32_t column = i % index_width;
-        const auto* record = records[key];
+        const auto record = records[key];
         keys[key][column] =
-            __float2bfloat16(record != nullptr ? decode_mxfp4(record, column) : 0.0F);
+            __float2bfloat16(record.values != nullptr ? decode_mxfp4(record, column) : 0.0F);
     }
     const auto* row_queries = queries + (static_cast<int64_t>(row) * plan.heads * index_row_bytes);
     const auto* row_weights = weights + (static_cast<int64_t>(row) * plan.heads);
@@ -129,7 +148,7 @@ __global__ void score_kernel(const uint8_t* queries, const __nv_bfloat16* weight
         wmma::store_matrix_sync(&partials[warp_head][warp_key], dots, score_tile,
                                 wmma::mem_row_major);
         __syncthreads();
-        if (t < score_tile && records[t] != nullptr) {
+        if (t < score_tile && records[t].values != nullptr) {
             for (int32_t h = 0; h < heads; ++h) {
                 score = fmaf(fmaxf(partials[h][t], 0.0F), __bfloat162float(row_weights[head + h]),
                              score);
@@ -139,7 +158,7 @@ __global__ void score_kernel(const uint8_t* queries, const __nv_bfloat16* weight
     }
     if (t < score_tile && first + t < width) {
         plan.scores[(static_cast<int64_t>(row) * plan.score_stride) + first + t] =
-            records[t] != nullptr ? score * weight_scale : -CUDART_INF_F;
+            records[t].values != nullptr ? score * weight_scale : -CUDART_INF_F;
     }
 }
 
@@ -494,6 +513,11 @@ void launch_selection(IndexPlan plan, bool blocks, cudaStream_t stream) {
     }
 }
 
+}
+
+cudaError_t detail::select_paged_index_scores(IndexPlan plan, cudaStream_t stream) {
+    launch_selection(plan, false, stream);
+    return cudaGetLastError();
 }
 
 size_t index_selection_scratch_bytes(int32_t max_rows, int32_t max_score_elements) {

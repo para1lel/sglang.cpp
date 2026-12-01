@@ -102,11 +102,21 @@ target("sglang-model-deepseek-v41")
         if flashmla then
             table.insert(target:data("linkdepfiles"), flashmla:data("flashmla.archive"))
         end
+        local paged_index = target:dep("sglang_ops_deepseek_v41_paged_index")
+        if paged_index then
+            table.insert(target:data("linkdepfiles"), paged_index:data("paged_index.archive"))
+        end
     end)
     if has_config("deepseek_v41_fused_attention") then
         add_deps("sglang_ops_deepseek_v41_flashmla")
         add_defines("SGLANG_DEEPSEEK_V41_FUSED_ATTENTION=1")
         add_installfiles("../ops-deepseek-v41/flashmla/licenses/*.LICENSE",
+                         {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
+    end
+    if has_config("deepseek_v41_paged_index") then
+        add_deps("sglang_ops_deepseek_v41_paged_index")
+        add_defines("SGLANG_DEEPSEEK_V41_PAGED_INDEX=1")
+        add_installfiles("../ops-deepseek-v41/paged_index/licenses/*-LICENSE",
                          {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
     end
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
@@ -150,6 +160,9 @@ target("deepseek-v41-upper-prefill-oracle")
     set_targetdir("$(builddir)/bin")
     if has_config("deepseek_v41_fused_attention") then
         add_defines("SGLANG_DEEPSEEK_V41_FUSED_ATTENTION")
+    end
+    if has_config("deepseek_v41_paged_index") then
+        add_defines("SGLANG_DEEPSEEK_V41_PAGED_INDEX=1")
     end
     add_includedirs("include", "../parallel-runtime/include", "../sequence-cache/include",
                     "../ops-deepseek-v41/include", "../../core/include")

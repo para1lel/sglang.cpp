@@ -78,6 +78,65 @@ if has_config("deepseek-v41") and has_config("deepseek_v41_fused_attention") the
     target_end()
 end
 
+if has_config("deepseek-v41") and has_config("deepseek_v41_paged_index") then
+    target("sglang_ops_deepseek_v41_paged_index_archive")
+        set_kind("phony")
+        set_default(false)
+        set_targetdir("$(builddir)/external/paged-index")
+        set_values("paged_index.source", os.scriptdir())
+        on_build(function (target)
+            import("core.project.depend")
+            local source = target:values("paged_index.source")
+            local directory = path.absolute(target:targetdir())
+            local archive = path.join(directory, "libsglang_paged_index.a")
+            local script = path.join(source, "paged_index/build.sh")
+            local nvcc = path.join(os.getenv("CONDA_PREFIX"), "bin/nvcc")
+            local files = {nvcc, script, path.join(source, "paged_index/shared-page-table.patch"),
+                           path.join(source, "paged_index/deepselect-const-asm.patch"),
+                           path.join(source, "paged_index/index_adapter.cu"),
+                           path.join(source, "paged_index/vendor_launch.cu"),
+                           path.join(source, "paged_index/deepselect_launch.cu"),
+                           path.join(source, "include/sglang/ops/deepseek_v41.h"),
+                           path.join(source, "include/sglang/ops/detail/paged_index_launch.h"),
+                           path.join(source, "include/sglang/ops/deepseek_v41_paged_index.h")}
+            for _, file in ipairs({"DeepGEMM", "DeepSelect", "CUTLASS"}) do
+                table.insert(files, path.join(source, "paged_index/licenses", file .. "-LICENSE"))
+            end
+            for _, name in ipairs({"SGLANG_DEEPGEMM_ARCHIVE", "SGLANG_DEEPSELECT_ARCHIVE",
+                                   "SGLANG_DEEPGEMM_CUTLASS_ARCHIVE"}) do
+                local override = os.getenv(name)
+                if override and override ~= "" then
+                    table.insert(files, override)
+                end
+            end
+            local fingerprints = {}
+            for _, file in ipairs(files) do
+                table.insert(fingerprints, hash.sha256(file))
+            end
+            depend.on_changed(function ()
+                os.vrunv("bash", {script, directory}, {envs = {NVCC = nvcc}})
+            end, {dependfile = target:dependfile(archive), lastmtime = os.mtime(archive),
+                  files = files, values = fingerprints})
+        end)
+    target_end()
+
+    target("sglang_ops_deepseek_v41_paged_index")
+        set_kind("headeronly")
+        add_deps("sglang_ops_deepseek_v41_paged_index_archive", {inherit = false})
+        add_includedirs("include", path.join(toolkit, "include"), {interface = true})
+        add_headerfiles("include/(sglang/ops/deepseek_v41_paged_index.h)")
+        add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"), {interface = true})
+        add_links("sglang_paged_index", {interface = true})
+        add_syslinks("cuda", "cudart", {interface = true})
+        after_load(function (target)
+            local archive = target:dep("sglang_ops_deepseek_v41_paged_index_archive")
+            local directory = path.absolute(archive:targetdir())
+            target:add("linkdirs", directory, {interface = true})
+            target:data_set("paged_index.archive", path.join(directory, "libsglang_paged_index.a"))
+        end)
+    target_end()
+end
+
 if os.isfile(path.join(os.scriptdir(), "tests/operator_oracle.cpp")) then
     target("deepseek-v41-ops-oracle")
         set_kind("binary")

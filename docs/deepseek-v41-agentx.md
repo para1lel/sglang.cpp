@@ -76,7 +76,16 @@ Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launch
 
 ### Start the native arm
 
-Build the native Release in the locked managed Pixi environment using the [DeepSeek build instructions](../packages/model-deepseek-v41/docs/README.md#build-and-install). Use a fresh `build/deepseek-v41` directory and the default fused FlashMLA build option. For an offline build, use the pinned FlashMLA and CUTLASS source tarballs. Retain `SHA256SUMS`, `source.sha256`, and `nvcc-version.txt` from `build/deepseek-v41/external/flashmla/`. Retain `build/deepseek-v41/external/shifted-mhc/shifted_mhc.json` with those receipts.
+Build the native Release in the locked managed Pixi environment. Use a fresh `build/deepseek-v41` directory and enable both fused FlashMLA and the paged index. [DeepSeek build and offline inputs](../packages/model-deepseek-v41/docs/README.md#build-and-install)
+
+```bash
+host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build/deepseek-v41 \
+    --qwen=n --deepseek-v41=y --deepseek_v41_fused_attention=y \
+    --deepseek_v41_paged_index=y --cuda="$CONDA_PREFIX"'
+host xmake build -P . -y sglang-server
+```
+
+Retain `SHA256SUMS`, `source.sha256`, and `nvcc-version.txt` from `build/deepseek-v41/external/flashmla/`. Retain `SHA256SUMS` and `source.sha256` from `build/deepseek-v41/external/paged-index/` and `build/deepseek-v41/external/shifted-mhc/shifted_mhc.json`.
 
 Use the server and manifest from that build. Keep shared command-line arguments enabled in the generated manifest. Use four B200s that meet the [MegaMoE device and peer-atomic requirements](../packages/model-deepseek-v41/docs/README.md#runtime-path). Execute the launcher in one terminal. Save its command receipt and output.
 

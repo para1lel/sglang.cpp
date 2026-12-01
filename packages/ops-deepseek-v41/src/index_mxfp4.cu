@@ -48,33 +48,45 @@ __device__ int32_t logical_key(IndexPlan plan, int32_t query, int32_t key) {
     return block < 0 ? -1 : (block * candidate_block_width) + (key % candidate_block_width);
 }
 
-__device__ const unsigned* packed_key(IndexPlan plan, QuerySpan span, int32_t key) {
+struct PackedKey {
+    const unsigned* values;
+    unsigned scale;
+};
+
+__device__ PackedKey packed_key(IndexPlan plan, QuerySpan span, int32_t key) {
     if (key < 0 || key >= span.global_visible) {
-        return nullptr;
+        return {nullptr, 0x7f7f7f7fU};
     }
-    const int32_t page =
-        plan.pages[static_cast<int64_t>(span.page_offset) + (key / plan.page_rows)];
+    const auto page_offset = static_cast<int64_t>(span.page_offset) + (key / plan.page_rows);
+    const int32_t page = plan.pages[page_offset];
     if (page < 0) {
-        return nullptr;
+        return {nullptr, 0x7f7f7f7fU};
     }
-    return reinterpret_cast<const unsigned*>(
-        plan.keys + (((static_cast<int64_t>(page) * plan.page_rows) + (key % plan.page_rows)) *
-                     index_row_bytes));
+    const int64_t slot = (static_cast<int64_t>(page) * plan.page_rows) + (key % plan.page_rows);
+    if (!plan.paged64_keys) {
+        const auto* record =
+            reinterpret_cast<const unsigned*>(plan.keys + (slot * index_row_bytes));
+        return {record, record[packed_words]};
+    }
+    const auto block_offset = (slot / index_subpage_rows) * index_subpage_rows * index_row_bytes;
+    const auto* block = reinterpret_cast<const unsigned*>(plan.keys + block_offset);
+    const auto local = slot % index_subpage_rows;
+    constexpr int64_t subpage_words = index_subpage_rows * int64_t{packed_words};
+    return {block + (local * packed_words), block[subpage_words + local]};
 }
 
 __device__ void stage_keys(IndexOperands& tiles, IndexPlan plan, QuerySpan span, ScoreTile tile) {
     const auto t = static_cast<int32_t>(threadIdx.x);
     const int32_t key = tile.first_key + t;
-    const unsigned* record = key < tile.width
-                                 ? packed_key(plan, span, logical_key(plan, tile.first_query, key))
-                                 : nullptr;
-    tiles.records[t] = record;
-    tiles.key_scales[t % rows_per_warp][t / rows_per_warp] =
-        record == nullptr ? 0x7f7f7f7fU : record[packed_words];
+    const auto packed = key < tile.width
+                            ? packed_key(plan, span, logical_key(plan, tile.first_query, key))
+                            : PackedKey{nullptr, 0x7f7f7f7fU};
+    tiles.records[t] = packed.values;
+    tiles.key_scales[t % rows_per_warp][t / rows_per_warp] = packed.scale;
     __syncthreads();
     for (int32_t row = t / packed_words; row < tile_keys; row += tile_keys / packed_words) {
         const int32_t word = t % packed_words;
-        record = tiles.records[row];
+        const auto* record = tiles.records[row];
         tiles.keys[row][swizzled_word(static_cast<uint32_t>(row), static_cast<uint32_t>(word))] =
             record == nullptr ? 0 : record[word];
     }

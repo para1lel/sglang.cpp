@@ -22,6 +22,12 @@ option("deepseek_v41_fused_attention")
     set_description("Use the AOT FlashMLA and packed projections for DeepSeek-V4.1-Flash")
 option_end()
 
+option("deepseek_v41_paged_index")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Use the AOT paged index for DeepSeek-V4.1-Flash")
+option_end()
+
 option("chat-cpu-clock")
     set_default(false)
     set_showmenu(true)

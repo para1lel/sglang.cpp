@@ -10,8 +10,7 @@ namespace sglang::deepseek_v41 {
 namespace {
 
 constexpr int32_t compressor_blas_min_rows = 512;
-constexpr int32_t compressor_blas_max_rows = 4096;
-
+constexpr int32_t compressor_blas_max_rows = 32768;
 }
 
 void TargetAttentionState::build_window(int32_t layer, const AttentionPlan& batch,

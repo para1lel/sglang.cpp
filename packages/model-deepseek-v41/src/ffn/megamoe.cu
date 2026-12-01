@@ -308,7 +308,7 @@ void stage(const FfnRank& rank, const dg::layout::MegaMoEBuffer& layout, TokenSl
     auto* weights = reinterpret_cast<float*>(ids + (size_t{capacity} * rank.weights->top_k));
     const auto& router = rank.weights->router;
     const int top_k = rank.weights->top_k;
-    check_cuda(linear(input, router, logits, slice.rows, Scalar::bf16, Scalar::fp32, rank.stream),
+    check_cuda(linear_bf16(input, router, logits, slice.rows, Scalar::fp32, rank.stream),
                "Project DeepSeek MegaMoE routing logits");
     check_cuda(route(logits, rank.weights->bias, ids, weights, slice.rows, router.rows, top_k, 1.F,
                      route_scale, rank.stream),

@@ -20,6 +20,7 @@ inline constexpr int32_t output_rank = 1024;
 inline constexpr int32_t index_heads = 32;
 inline constexpr int32_t rotary_width = 64;
 inline constexpr int32_t attention_tile_rows = 256;
+inline constexpr int32_t prefill_projection_min_rows = 64;
 inline constexpr int32_t index_score_elements = 4 * 1024 * 1024;
 inline constexpr size_t bf16_bytes = 2;
 inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
@@ -142,6 +143,8 @@ struct AttentionWorkspace {
     DeviceBuffer staged_window;
     DeviceBuffer query_a;
     DeviceBuffer query_b;
+    DeviceBuffer projection_packed;
+    DeviceBuffer projection_scales;
     DeviceBuffer attended;
     DeviceBuffer output_a;
     DeviceBuffer latent;
@@ -199,6 +202,8 @@ struct TargetAttentionState {
     void project_fresh(const void* input, Matrix weight, float* output, cudaStream_t stream);
     void pool_pairs(const AttentionWeights& weights, AttentionOwner& owner, const void* input,
                     int32_t count, cudaStream_t stream);
+    cudaError_t project_mxfp8(const void* input, Matrix weight, void* output, int32_t count,
+                              cudaStream_t stream) const;
     void select(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);
     void attend(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);
     AttentionRecords records(const AttentionLayer& attention, int32_t row) const noexcept;

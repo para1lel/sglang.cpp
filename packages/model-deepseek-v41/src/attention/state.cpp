@@ -121,6 +121,10 @@ void TargetAttentionState::reserve() {
                                plan.window_sources.host.size() * target_layers * swa_row_bytes);
     work.query_a.reserve(device, tile * query_rank * bf16_bytes);
     work.query_b.reserve(device, tile * query_heads * head_width * bf16_bytes);
+    if (tile >= prefill_projection_min_rows) {
+        work.projection_packed.reserve(device, tile * hidden_width);
+        work.projection_scales.reserve(device, tile * (hidden_width / 32));
+    }
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     reserve_fused(rows, tile);
 #else
@@ -193,7 +197,8 @@ uint8_t* TargetAttentionState::staged_window_at(int32_t layer) const noexcept {
 
 size_t AttentionWorkspace::device_bytes() const noexcept {
     const auto bytes = ring.size() + window.size() + staged_window.size() + query_a.size() +
-                       query_b.size() + attended.size() + output_a.size() + latent.size() +
+                       query_b.size() + projection_packed.size() + projection_scales.size() +
+                       attended.size() + output_a.size() + latent.size() +
                        compressor_values.size() + pair_gates.size() + index_vectors.size() +
                        index_queries.size() + index_weights.size() + scores.size() +
                        selection_scratch.size() + selected.size() + candidates.size();

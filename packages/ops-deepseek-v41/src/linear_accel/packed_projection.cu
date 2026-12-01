@@ -19,7 +19,7 @@ constexpr int depth = 128;
 constexpr int scale_group = 32;
 constexpr int scale_columns = columns / scale_group;
 constexpr int threads = 128;
-constexpr int stages = 4;
+constexpr int prefill_rows = 128;
 
 struct Operands {
     const uint8_t* values;
@@ -111,7 +111,7 @@ __device__ void stage_scales(Stage<Rows>& stage, Operands operands, Matrix weigh
     if (row < Rows) {
         const auto group_row = (static_cast<int64_t>(tile.row + row) * tile.groups) + tile.group;
         const auto offset = (group_row * stride) + (k / scale_group);
-        stage.activation_scales[row][0] =
+        stage.activation_scales[row % warp_size][row / warp_size] =
             tile.row + row < tile.end_row
                 ? *reinterpret_cast<const unsigned*>(operands.scales + offset)
                 : 0x7f7f7f7fU;
@@ -141,6 +141,15 @@ __device__ void multiply(Stage<Rows>& stage, unsigned tmem, int slot, bool accum
     }
 }
 
+__device__ unsigned scale_exponent(float maximum) {
+    const auto bits = __float_as_uint(fmaxf(maximum, 1.e-4F) * (1.0F / 448.0F));
+    return ((bits + 0x007fffffU) & 0x7f800000U) >> 23;
+}
+
+__device__ float reciprocal_scale(unsigned exponent) {
+    return exponent == 255 ? 0.0F : __uint_as_float((254U - exponent) << 23);
+}
+
 __device__ void quantize(Operands operands, int64_t offset, __nv_bfloat16 rounded, bool present) {
     const float value = __bfloat162float(rounded);
     float maximum = fabsf(value);
@@ -149,9 +158,8 @@ __device__ void quantize(Operands operands, int64_t offset, __nv_bfloat16 rounde
         maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffU, maximum, delta));
     }
     if (present) {
-        const auto bits = __float_as_uint(fmaxf(maximum, 1.e-4F) * (1.0F / 448.0F));
-        const auto exponent = ((bits + 0x007fffffU) & 0x7f800000U) >> 23;
-        const float inverse = exponent == 255 ? 0.0F : __uint_as_float((254U - exponent) << 23);
+        const auto exponent = scale_exponent(maximum);
+        const float inverse = reciprocal_scale(exponent);
         operands.output[offset] = __nv_fp8_e4m3(value * inverse).__x;
         if (threadIdx.x % warp_size == 0) {
             operands.output_scales[offset / scale_group] = static_cast<uint8_t>(exponent);
@@ -187,6 +195,7 @@ __device__ void store(Operands operands, Matrix weight, Tile tile, unsigned tmem
 template <int Rows, bool Quantize>
 __global__ __launch_bounds__(threads) void project(const __grid_constant__ TensorMaps maps,
                                                    Operands operands, Matrix weight, int rows) {
+    constexpr int stages = Rows == prefill_rows ? 3 : 4;
     __shared__ Stage<Rows> buffers[stages];
     __shared__ Pipeline pipeline;
     const auto groups = static_cast<int>(gridDim.z);
@@ -195,7 +204,7 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
     const int row = static_cast<int>(blockIdx.y) * Rows;
     const int column = (group * group_columns) + (static_cast<int>(blockIdx.x) * columns);
     const Tile tile{row, rows, column, (group + 1) * group_columns, group, groups};
-    constexpr int tmem_columns = 64;
+    constexpr int tmem_columns = Rows == prefill_rows ? 256 : 64;
     const unsigned barrier = __cvta_generic_to_shared(&pipeline.barrier);
     const unsigned ready = __cvta_generic_to_shared(&pipeline.ready);
     if (threadIdx.x == 0) {
@@ -266,9 +275,44 @@ struct Shape {
     int groups;
 };
 
+struct PrefillInput {
+    const __nv_bfloat16* input;
+    uint8_t* packed;
+    uint8_t* scales;
+};
+
+__global__ void quantize_prefill(PrefillInput prefill, int64_t groups) {
+    const auto i = (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    constexpr int lanes_per_group = 8;
+    const auto group = i / lanes_per_group;
+    if (group >= groups) {
+        return;
+    }
+    const uint2 value = reinterpret_cast<const uint2*>(prefill.input)[i];
+    const float a = __uint_as_float(value.x << 16);
+    const float b = __uint_as_float(value.x & 0xffff0000U);
+    const float c = __uint_as_float(value.y << 16);
+    const float d = __uint_as_float(value.y & 0xffff0000U);
+    auto maximum = fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d)));
+    const unsigned mask = 0xffU << (threadIdx.x & 24U);
+    for (int delta = 4; delta > 0; delta /= 2) {
+        maximum = fmaxf(maximum, __shfl_xor_sync(mask, maximum, delta));
+    }
+    const auto exponent = scale_exponent(maximum);
+    const float inverse = reciprocal_scale(exponent);
+    const unsigned lo =
+        __nv_cvt_float2_to_fp8x2({a * inverse, b * inverse}, __NV_SATFINITE, __NV_E4M3);
+    const unsigned hi =
+        __nv_cvt_float2_to_fp8x2({c * inverse, d * inverse}, __NV_SATFINITE, __NV_E4M3);
+    reinterpret_cast<unsigned*>(prefill.packed)[i] = lo | (hi << 16);
+    if (i % lanes_per_group == 0) {
+        prefill.scales[group] = static_cast<uint8_t>(exponent);
+    }
+}
+
 template <int Rows>
 std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
-                                       cudaStream_t stream) {
+                                       cudaStream_t stream, PrefillInput prefill = PrefillInput{}) {
     static const auto encode = get_encoder();
     if (encode == nullptr) {
         return std::nullopt;
@@ -304,14 +348,24 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
     }
     const auto columns_per_group = weight.rows / groups;
     const dim3 grid(((columns_per_group - 1) / columns) + 1, ((rows - 1) / Rows) + 1, groups);
-    if (operands.bf16 == nullptr) {
+    if constexpr (Rows == prefill_rows) {
+        constexpr int quantize_threads = 256;
+        constexpr int64_t values_per_block = static_cast<int64_t>(quantize_threads) * 4;
+        const auto values = static_cast<int64_t>(rows) * weight.cols;
+        const auto quantize_blocks = ((values - 1) / values_per_block) + 1;
+        quantize_prefill<<<quantize_blocks, quantize_threads, 0, stream>>>(prefill,
+                                                                           values / scale_group);
+        if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+            return status;
+        }
+        project<Rows, false><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
+    } else if (operands.bf16 == nullptr) {
         project<Rows, true><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     } else {
         project<Rows, false><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     }
     return cudaGetLastError();
 }
-
 }
 
 extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* input_scales,
@@ -328,6 +382,37 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
         return launch_tile<16>(operands, weight, shape, stream);
     }
     return launch_tile<32>(operands, weight, shape, stream);
+}
+
+extern std::optional<cudaError_t> prefill(const void* input, Matrix weight, void* output,
+                                          int32_t rows, uint8_t* packed, uint8_t* scales,
+                                          cudaStream_t stream) {
+    const Operands operands{packed, scales, nullptr, nullptr, static_cast<__nv_bfloat16*>(output)};
+    const PrefillInput source{static_cast<const __nv_bfloat16*>(input), packed, scales};
+    return launch_tile<prefill_rows>(operands, weight, Shape{rows, 1}, stream, source);
+}
+
+}
+
+namespace sglang::deepseek_v41 {
+
+cudaError_t linear_prefill_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
+                                 uint8_t* packed, uint8_t* scales, cudaStream_t stream) {
+    constexpr int tile = 128;
+    constexpr int minimum_rows = 64;
+    constexpr int maximum_rows = 256;
+    if (rows >= minimum_rows && rows <= maximum_rows && weight.rows > 0 && weight.cols >= tile &&
+        weight.cols % tile == 0 && weight.format == WeightFormat::mxfp8 && input != nullptr &&
+        output != nullptr && packed != nullptr && scales != nullptr && weight.data != nullptr &&
+        weight.scales != nullptr && reinterpret_cast<uintptr_t>(input) % sizeof(uint2) == 0 &&
+        reinterpret_cast<uintptr_t>(scales) % sizeof(unsigned) == 0 &&
+        reinterpret_cast<uintptr_t>(weight.scales) % sizeof(unsigned) == 0) {
+        if (const auto status =
+                packed_pipeline::prefill(input, weight, output, rows, packed, scales, stream)) {
+            return *status;
+        }
+    }
+    return linear(input, weight, output, rows, Scalar::bf16, Scalar::bf16, stream);
 }
 
 }

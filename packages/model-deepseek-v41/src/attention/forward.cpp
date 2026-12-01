@@ -52,9 +52,9 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
                "Rotate target index queries");
     check_cuda(pack(query, nullptr, queries, count * index_heads, CacheFormat::index_mxfp4, stream),
                "Pack target index queries");
-    check_cuda(linear(batch.input, weights.index_weights, head_weights, count, Scalar::bf16,
-                      Scalar::bf16, stream),
-               "Project target index head weights");
+    check_cuda(
+        linear_bf16(batch.input, weights.index_weights, head_weights, count, Scalar::bf16, stream),
+        "Project target index head weights");
     const bool uses_candidates = layer >= candidate_layer;
     const bool reindex = layer > candidate_layer;
     const auto& spans = plan.spans[ratio - 1];
@@ -127,20 +127,29 @@ AttentionRecords TargetAttentionState::records(const AttentionLayer& attention,
     return {cache, plan.spans[ratio - 1].data() + row, selected};
 }
 
+cudaError_t TargetAttentionState::project_mxfp8(const void* input, Matrix weight, void* output,
+                                                int32_t count, cudaStream_t stream) const {
+    if (count >= prefill_projection_min_rows && weight.format == WeightFormat::mxfp8) {
+        return linear_prefill_mxfp8(input, weight, output, count,
+                                    static_cast<uint8_t*>(work.projection_packed.data()),
+                                    static_cast<uint8_t*>(work.projection_scales.data()), stream);
+    }
+    return linear(input, weight, output, count, Scalar::bf16, Scalar::bf16, stream);
+}
+
 void TargetAttentionState::attend(const AttentionLayer& attention, const AttentionTile& batch,
                                   cudaStream_t stream) {
     const auto& weights = layers[attention.layer];
     const auto count = batch.count;
     void* qr = work.query_a.data();
-    check_cuda(linear(batch.input, weights.query_a, qr, count, Scalar::bf16, Scalar::bf16, stream),
+    check_cuda(project_mxfp8(batch.input, weights.query_a, qr, count, stream),
                "Project target query rank");
     check_cuda(rms_norm(qr, weights.query_norm, qr, count, query_rank, rms_epsilon, stream),
                "Normalize target query rank");
     if (attention.top_k != 0 && indexes_at(attention.layer))
         select(attention, batch, stream);
-    check_cuda(
-        linear(qr, weights.query_b, work.query_b.data(), count, Scalar::bf16, Scalar::bf16, stream),
-        "Project target queries");
+    check_cuda(project_mxfp8(qr, weights.query_b, work.query_b.data(), count, stream),
+               "Project target queries");
     project_output(attention, batch, stream);
 }
 

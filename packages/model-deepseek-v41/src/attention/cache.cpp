@@ -1,14 +1,27 @@
 #include "sglang/model_deepseek_v41/detail/attention/state.h"
 
+#include <algorithm>
+
 namespace sglang::deepseek_v41 {
 
 void TargetAttentionState::build_window(int32_t layer, const void* input, cudaStream_t stream) {
     const auto& weights = layers[layer];
     const auto count = plan.rows();
-    void* kv = work.attended.data();
+    auto* kv = static_cast<uint8_t*>(work.attended.data());
     const auto* rope = frequencies(cache_owner(layer));
-    check_cuda(linear(input, weights.window_kv, kv, count, Scalar::bf16, Scalar::bf16, stream),
-               "Project target sliding-window KV");
+    const auto* source = static_cast<const uint8_t*>(input);
+    for (int32_t row = 0; row < count;) {
+        const auto remaining = count - row;
+        const auto rows =
+            remaining <= attention_tile_rows
+                ? remaining
+                : std::min(attention_tile_rows, remaining - prefill_projection_min_rows);
+        const auto offset = static_cast<size_t>(row) * bf16_bytes;
+        check_cuda(project_mxfp8(source + (offset * hidden_width), weights.window_kv,
+                                 kv + (offset * head_width), rows, stream),
+                   "Project target sliding-window KV");
+        row += rows;
+    }
     check_cuda(rms_norm(kv, weights.window_norm, kv, count, head_width, rms_epsilon, stream),
                "Normalize target sliding-window KV");
     check_cuda(deepseek_v41::rope(kv, rope, plan.positions.data(), count, 1, head_width,

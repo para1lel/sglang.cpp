@@ -83,6 +83,8 @@ struct IndexPlan {
 
 cudaError_t linear(const void* input, Matrix weight, void* output, int32_t rows, Scalar input_type,
                    Scalar output_type, cudaStream_t stream);
+cudaError_t linear_bf16(const void* input, Matrix weight, void* output, int32_t rows,
+                        Scalar output_type, cudaStream_t stream);
 cudaError_t grouped_linear(const void* input, Matrix weight, void* output, int32_t rows,
                            int32_t groups, cudaStream_t stream);
 cudaError_t grouped_linear_mxfp8(const uint8_t* input, const uint8_t* input_scales, Matrix weight,
@@ -90,6 +92,8 @@ cudaError_t grouped_linear_mxfp8(const uint8_t* input, const uint8_t* input_scal
                                  int32_t groups, cudaStream_t stream);
 cudaError_t linear_mxfp8(const uint8_t* input, const uint8_t* input_scales, Matrix weight,
                          void* output, int32_t rows, cudaStream_t stream);
+cudaError_t linear_prefill_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
+                                 uint8_t* packed, uint8_t* scales, cudaStream_t stream);
 cudaError_t linear_experts(const void* input, const Matrix* weights, void* output,
                            const ExpertTile* jobs, int32_t job_count, int32_t columns, bool tensor,
                            cudaStream_t stream);

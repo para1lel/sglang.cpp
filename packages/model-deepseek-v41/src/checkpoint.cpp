@@ -273,8 +273,8 @@ void sum_mixer_streams(std::span<float> weights) {
         const auto values = weights.subspan(row * stride, stride);
         for (size_t column = 0; column < width; ++column) {
             const float first = values[column] + values[width + column];
-            const float last = values[(2 * width) + column] + values[(3 * width) + column];
-            values[column] = first + last;
+            const float third = first + values[(2 * width) + column];
+            values[column] = third + values[(3 * width) + column];
         }
         std::fill(values.begin() + hidden_width, values.end(), 0.0F);
     }
@@ -292,7 +292,8 @@ std::string_view prepare_mixer(ShardTransfer& transfer, const std::string& name,
     std::memcpy(weights.data(), tensor.data.data(), tensor.data.size());
     if (name == "layers.0.hc_attn_fn")
         sum_mixer_streams(weights);
-    std::transform(weights.begin(), weights.end(), weights.begin(), round_tf32);
+    else
+        std::transform(weights.begin(), weights.end(), weights.begin(), round_tf32);
     return {reinterpret_cast<const char*>(weights.data()), tensor.data.size()};
 }
 

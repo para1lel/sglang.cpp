@@ -86,7 +86,10 @@ GLOBAL_NAME = re.compile(r"variable '([A-Za-z_]\w*)' is non-const and globally a
 
 FLASHMLA_SOURCE = "packages/ops-deepseek-v41/flashmla/flashmla_attention.cu"
 FLASHMLA_RECIPE = "packages/ops-deepseek-v41/flashmla/build.sh"
-DEEPGEMM_SOURCE = "packages/model-deepseek-v41/src/ffn/megamoe.cu"
+DEEPGEMM_SOURCES = {
+    "packages/model-deepseek-v41/src/ffn/megamoe.cu",
+    "packages/model-deepseek-v41/src/initial_mhc.cu",
+}
 DEEPGEMM_RECIPE = "packages/model-deepseek-v41/xmake.lua"
 
 
@@ -409,7 +412,7 @@ def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
     suffix = Path(name).suffix.lower()
     if suffix in CUDA_SUFFIXES:
         return cuda_flags(
-            package_source(name), prefix, sm100a=name in {FLASHMLA_SOURCE, DEEPGEMM_SOURCE}
+            package_source(name), prefix, sm100a=name in DEEPGEMM_SOURCES or name == FLASHMLA_SOURCE
         )
     if suffix == ".c":
         return (["-std=c11", "-x", "c"],)
@@ -567,7 +570,7 @@ class ClangTidy:
         if name == FLASHMLA_SOURCE:
             options.extend(flashmla_includes(root, self.prefix, self.wrapper.parent))
             options.append("-DFLASH_MLA_IS_BUILD_ON_CUDA")
-        elif name == DEEPGEMM_SOURCE:
+        elif name in DEEPGEMM_SOURCES:
             options.extend(deepgemm_includes(root, self.prefix, self.wrapper.parent))
             options.extend(
                 (

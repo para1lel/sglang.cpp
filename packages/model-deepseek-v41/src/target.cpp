@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/target.h"
 
+#include "sglang/model_deepseek_v41/detail/initial_mhc.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/dspark/model.h"
@@ -111,6 +112,7 @@ struct RankState {
     const Matrix& norm;
     DeviceStream stream;
     ScoreHead head;
+    InitialMhc initial_mhc;
     TargetAttention attention;
     FfnWorkspace ffn;
     std::unique_ptr<DraftModel> draft;
@@ -138,7 +140,7 @@ struct RankState {
 RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_tokens,
                      int page_capacity, bool use_draft)
     : device(weights.device()), embed(weights.at("embed.weight")), norm(weights.at("norm.weight")),
-      stream(device), head(device, stream.get(), weights.at("head.weight")),
+      stream(device), head(device, stream.get(), weights.at("head.weight")), initial_mhc(device),
       attention(weights, lanes, page_tokens, page_capacity) {
     layers.reserve(target_layers);
     for (int layer = 0; layer < target_layers; ++layer) {
@@ -182,6 +184,8 @@ void RankState::prepare(const TargetRankBatch& batch) {
     check_cuda(mhc_expand(input.data(), residual.data(), static_cast<float*>(previous.data()), rows,
                           hidden_width, stream.get()),
                "Expand target residual");
+    initial_mhc.forward(layers.front().attention, input.data(), static_cast<float*>(current.data()),
+                        rows, stream.get());
 }
 
 void RankState::input_mhc(const MhcWeights& weights) const {
@@ -297,7 +301,7 @@ size_t RankState::device_bytes() const noexcept {
                    input.size() + output.size() + previous.size() + current.size() +
                    score_rows.size() + score_residual.size() + score_hidden.size() +
                    score_mix.size() + score_bf16.size() + score_logits.size() + ffn.device_bytes() +
-                   head.workspace.size();
+                   head.workspace.size() + initial_mhc.device_bytes();
     for (const auto& tap : taps)
         bytes += tap.size();
     for (const auto& layer : layers)
@@ -367,7 +371,8 @@ void TargetState::layer(int32_t index) {
         if (rank.rows != 0) {
             const DeviceGuard guard(rank.device);
             rank.tap(index);
-            rank.input_mhc(layer.attention);
+            if (index > 0)
+                rank.input_mhc(layer.attention);
             rank.attention.forward_layer(index, rank.input.data(), rank.output.data(),
                                          rank.stream.get());
             rank.finish_mhc();

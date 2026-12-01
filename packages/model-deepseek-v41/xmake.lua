@@ -49,7 +49,7 @@ target("sglang_deepseek_v41_megamoe")
     add_cugencodes("sm_100a")
     add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
                 "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
-    add_files("src/ffn/megamoe.cu")
+    add_files("src/ffn/megamoe.cu", "src/initial_mhc.cu")
 target_end()
 
 target("sglang-model-deepseek-v41")

@@ -1,6 +1,7 @@
 #include "sglang/ops/deepseek_v41_flashmla.h"
 
 #include "cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/kernel.h"
+#include <algorithm>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
@@ -295,47 +296,103 @@ __device__ float fp8(uint8_t data) {
     return __half2float(value);
 }
 
-__device__ __nv_bfloat162 prefill_pair(const uint8_t* record, int32_t d, bool global) {
-    if (global) {
-        const __half2 values = __nv_cvt_fp4x2_to_halfraw2(record[d / 2], __NV_E2M1);
-        const auto f = __half22float2(values);
-        const auto scale = fp8(record[(head_width / 2) + (d / 16)]);
-        return __floats2bfloat162_rn(f.x * scale, f.y * scale);
-    }
-    const auto bits = *reinterpret_cast<const uint16_t*>(record + d);
-    const __half2 values = __nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3);
+__device__ uint32_t prefill_pair(const __half2& values, float scale) {
     const auto f = __half22float2(values);
-    const auto scale = __uint_as_float(static_cast<uint32_t>(record[head_width + (d / 32)]) << 23U);
-    return __floats2bfloat162_rn(f.x * scale, f.y * scale);
+    const auto bits =
+        static_cast<__nv_bfloat162_raw>(__floats2bfloat162_rn(f.x * scale, f.y * scale));
+    return static_cast<uint32_t>(bits.x) | (static_cast<uint32_t>(bits.y) << 16U);
+}
+
+__device__ uint4 prefill_nvfp4(const uint8_t* record, int32_t group) {
+    const auto packed = reinterpret_cast<const uint32_t*>(record)[group];
+    const auto scale = fp8(record[(head_width / 2) + (group / 2)]);
+    return {
+        prefill_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(packed), __NV_E2M1), scale),
+        prefill_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(packed >> 8U), __NV_E2M1),
+                     scale),
+        prefill_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(packed >> 16U), __NV_E2M1),
+                     scale),
+        prefill_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(packed >> 24U), __NV_E2M1),
+                     scale),
+    };
+}
+
+__device__ uint4 prefill_mxfp8(const uint8_t* record, int32_t group) {
+    const auto packed = reinterpret_cast<const uint2*>(record)[group];
+    const auto exponent = static_cast<uint32_t>(record[head_width + (group / 4)]);
+    const auto scale = __uint_as_float(exponent << 23U);
+    return {
+        prefill_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(packed.x), __NV_E4M3), scale),
+        prefill_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(packed.x >> 16U), __NV_E4M3),
+                     scale),
+        prefill_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(packed.y), __NV_E4M3), scale),
+        prefill_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(packed.y >> 16U), __NV_E4M3),
+                     scale),
+    };
+}
+
+constexpr int32_t warp_threads = 32;
+constexpr int32_t gather_warps = 4;
+constexpr int32_t vectors_per_record = head_width * sizeof(bf16) / sizeof(uint4);
+constexpr int32_t gather_rows_per_grid = 65535;
+
+__device__ int32_t swa_prefill_slot(FlashMlaAttention plan, int32_t width, const QuerySpan* spans,
+                                    int32_t row, const uint8_t* record, int32_t position) {
+    constexpr int32_t sharing_rows = 16;
+    const int32_t group_first = (row / sharing_rows) * sharing_rows;
+    if (group_first == row)
+        return -1;
+    const auto first = spans[group_first];
+    if (position < first.swa_first || position >= first.swa_end ||
+        swa_record(plan.cache, first, position) != record)
+        return -1;
+    const auto top = min(first.global_visible, plan.top_k);
+    return (group_first * width) + top + position - first.swa_first;
 }
 
 __global__ void gather_prefill(FlashMlaAttention plan, const QuerySpan* spans,
                                const int32_t* selected, PrefillBank bank) {
-    const auto row = static_cast<int32_t>(blockIdx.x);
-    const auto column = static_cast<int32_t>(blockIdx.y);
+    const auto row = static_cast<int32_t>(blockIdx.y + (blockIdx.z * gather_rows_per_grid));
+    if (row >= plan.rows)
+        return;
     const auto thread = static_cast<int32_t>(threadIdx.x);
-    const auto span = spans[row];
-    const int32_t top = min(span.global_visible, plan.top_k);
-    const int32_t length = top + span.swa_end - span.swa_first;
-    const int32_t slot = (row * bank.width) + column;
-    if (thread == 0 && column == 0)
-        bank.lengths[row] = length;
-    const uint8_t* record = nullptr;
-    const bool global = column < top;
-    if (global) {
-        const auto physical =
-            physical_id(plan, span, selected[(static_cast<int64_t>(row) * plan.top_k) + column]);
-        if (physical >= 0)
-            record = plan.cache.global + (static_cast<int64_t>(physical) * global_row_bytes);
-    } else if (column < length) {
-        record = swa_record(plan.cache, span, span.swa_first + column - top);
+    const auto column = (static_cast<int32_t>(blockIdx.x) * gather_warps) + (thread / warp_threads);
+    const auto lane = thread % warp_threads;
+    const auto slot = (row * bank.width) + column;
+    uintptr_t address = 0;
+    bool global = false;
+    if (lane == 0) {
+        const auto span = spans[row];
+        const auto top = min(span.global_visible, plan.top_k);
+        const auto length = top + span.swa_end - span.swa_first;
+        if (column == 0)
+            bank.lengths[row] = length;
+        int32_t reference = slot;
+        global = column < top;
+        if (global) {
+            const auto logical = selected[(static_cast<int64_t>(row) * plan.top_k) + column];
+            const auto physical = physical_id(plan, span, logical);
+            if (physical >= 0)
+                address = reinterpret_cast<uintptr_t>(plan.cache.global) +
+                          (static_cast<int64_t>(physical) * global_row_bytes);
+        } else if (column < length) {
+            const auto position = span.swa_first + column - top;
+            const auto* record = swa_record(plan.cache, span, position);
+            const auto first = swa_prefill_slot(plan, bank.width, spans, row, record, position);
+            reference = first >= 0 ? first : slot;
+            address = first >= 0 ? 0 : reinterpret_cast<uintptr_t>(record);
+        }
+        bank.indices[slot] = address != 0 || reference != slot ? reference : -1;
     }
-    if (thread == 0)
-        bank.indices[slot] = (record != nullptr) ? slot : -1;
-    if (record != nullptr) {
+    address = __shfl_sync(0xffffffffU, address, 0);
+    global = __shfl_sync(0xffffffffU, static_cast<int32_t>(global), 0) != 0;
+    if (address != 0) {
+        const auto* record = reinterpret_cast<const uint8_t*>(address);
         auto* output =
-            reinterpret_cast<__nv_bfloat162*>(bank.kv) + (static_cast<int64_t>(slot) * threads);
-        output[thread] = prefill_pair(record, thread * 2, global);
+            reinterpret_cast<uint4*>(bank.kv) + (static_cast<int64_t>(slot) * vectors_per_record);
+        for (int32_t i = lane; i < vectors_per_record; i += warp_threads) {
+            output[i] = global ? prefill_nvfp4(record, i) : prefill_mxfp8(record, i);
+        }
     }
 }
 
@@ -504,8 +561,10 @@ cudaError_t flashmla_fused(const void* unrotated_query, const float* sink, const
         fused_decode(sink, plan, bank, kv, cos_sin, num_sm, stream);
     } else {
         const auto kv = prefill_at(bank.cache, plan.rows, prefill_width(plan.top_k));
-        const dim3 grid(plan.rows, kv.width);
-        gather_prefill<<<grid, threads, 0, stream>>>(plan, spans, indices.selected, kv);
+        const dim3 grid(kv.width / gather_warps, std::min(plan.rows, gather_rows_per_grid),
+                        ((plan.rows - 1) / gather_rows_per_grid) + 1);
+        gather_prefill<<<grid, gather_warps * warp_threads, 0, stream>>>(plan, spans,
+                                                                         indices.selected, kv);
         if (auto status = cudaPeekAtLastError(); status != cudaSuccess)
             return status;
         fused_prefill(sink, plan, bank, kv, cos_sin, num_sm, stream);

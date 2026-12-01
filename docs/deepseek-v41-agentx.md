@@ -146,3 +146,29 @@ Score profiling turns with successful transport, a finish choice, `[DONE]`, and 
 | Theoretical KV hit rate | Divide summed hit blocks by total 64-token blocks on the same turns. Cross-check the harness aggregate with its own coverage. |
 
 Retain commands, executable and dependency hashes, plugin manifest and libraries, and checkpoint, tokenizer, and corpus identities. Preserve GPU topology, clocks, other processes, CPU placement, logs, and effective engine settings. Keep phase timestamps, raw SSE, `profile_export_aiperf.json`, `profile_export.jsonl`, and `dataset-manifest.json`. Capture engine metrics before warmup and after drain. Sample `/metrics` through warmup and profiling to retain counters at the phase boundary. Keep score numerators, denominators, timing coverage, and exclusions with the verdict. Compare cache reuse on matched turns. [Scoring details](research/deepseek-v41-agentx.md#valid-scoring-and-reuse)
+
+## Measured vLLM reference baseline
+
+The 2026-12-01 formal replay used the pinned vLLM engine and router on B200s `1,4,5,7` in that rank order. It ran TP1/DP4/EP4 with 64 lanes, 3,600 seconds of dispatch, and a 30-second drain. The client exited successfully. The strict scorer accepted all 11,120 profiling requests with zero errors, cancellations, context-overflow skips, or excluded rows. The scoring span was 3,625.836 seconds.
+
+| Metric | vLLM reference |
+| --- | ---: |
+| P90 normalized interactivity (output tokens/s/user) | 46.415365 |
+| Input tokens/s/B200, including cached tokens | 111,318.754341 |
+| Output tokens/s/B200 | 776.985228 |
+| P90 time to first token (ms) | 3,548.88 |
+| P90 inter-token latency (ms) | 7.223 |
+| Actual KV hit rate | 96.81919% |
+| Theoretical KV hit rate | 97.33903% |
+
+The configured context limit was 1,048,576 tokens. The largest observed prompt was 853,121 tokens, and the largest prompt plus completion was 855,049 tokens. API usage covered all 11,120 scored requests.
+
+The run evidence is under `artifacts/deepseek-v41-reference/formal-01/`. The strict scorer exited zero and reproduced `score.json` byte for byte.
+
+| Receipt | SHA-256 |
+| --- | --- |
+| `score.json` and `strict-score.json` | `baf72c4f0aa870c3b7699ff8ed5827786632d9d4b4cf6d004adc7b4184973190` |
+| `metrics-summary.json` | `17970a791800ec49469f507128c0cee79513bd5092ae59a04d3ccc80423103bf` |
+| `replay/dataset-manifest.json` | `7f1dc2c70b2fa7759701e034a861003c6a52368cd9ba225aab7fe83de5421b62` |
+| `results.sha256` | `1d225abd7de1d30c1b00661c15525f09a6290f98d383dbde62809f16014228c1` |
+

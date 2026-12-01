@@ -17,7 +17,8 @@ struct MhcWeights {
 
 MhcWeights load_mhc(const RankWeights& weights, std::string_view layer_prefix, MhcBranch branch);
 void begin_mhc(const MhcWeights& weights, const void* residual, const float* previous,
-               float* current, void* input, int rows, cudaStream_t stream);
+               float* current, void* input, int rows, cudaStream_t stream,
+               MhcPrecision precision = MhcPrecision::fp32);
 void finish_mhc(const void* output, void* residual, const float* current, int rows,
                 cudaStream_t stream);
 

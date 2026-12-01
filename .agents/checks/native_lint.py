@@ -90,6 +90,7 @@ DEEPGEMM_SOURCES = {
     "packages/model-deepseek-v41/src/ffn/mega_gate.cu",
     "packages/model-deepseek-v41/src/ffn/megamoe.cu",
     "packages/model-deepseek-v41/src/mhc_prenorm.cu",
+    "packages/model-deepseek-v41/src/wide_mhc.cu",
 }
 DEEPGEMM_RECIPE = "packages/model-deepseek-v41/xmake.lua"
 

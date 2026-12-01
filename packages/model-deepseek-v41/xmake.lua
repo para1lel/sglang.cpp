@@ -50,6 +50,7 @@ target("sglang_deepseek_v41_megamoe")
     add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
                 "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
     add_files("src/ffn/megamoe.cu", "src/mhc_prenorm.cu")
+    add_files("src/wide_mhc.cu", {force = {cuflags = "--use_fast_math"}})
     add_files("src/ffn/mega_gate.cu",
               {force = {cuflags = "--ptxas-options=--register-usage-level=10"}})
 target_end()

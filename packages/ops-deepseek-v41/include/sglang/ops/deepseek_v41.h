@@ -137,11 +137,14 @@ void launch_index_mxfp4(const uint8_t* queries, const void* weights, IndexPlan p
                         cudaStream_t stream);
 }
 
+enum class MhcPrecision { fp32, tf32 };
+
 cudaError_t mhc_expand(const void* input, void* residual, float* initial_pre, int32_t rows,
                        int32_t width, cudaStream_t stream);
 cudaError_t mhc_mix(const void* residual, const float* projection, const float* scale,
                     const float* base, float* coefficients, int32_t rows, int32_t width,
-                    float norm_epsilon, float mix_epsilon, int32_t iterations, cudaStream_t stream);
+                    float norm_epsilon, float mix_epsilon, int32_t iterations, cudaStream_t stream,
+                    MhcPrecision precision = MhcPrecision::fp32);
 cudaError_t mhc_pre(const void* residual, const float* coefficients, void* output, int32_t rows,
                     int32_t width, cudaStream_t stream);
 cudaError_t mhc_post(const void* input, const void* residual, const float* coefficients,

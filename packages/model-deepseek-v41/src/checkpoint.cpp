@@ -12,7 +12,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <bit>
 #include <charconv>
 #include <cstring>
 #include <limits>
@@ -265,11 +264,6 @@ struct ShardTransfer {
 #endif
 };
 
-float round_tf32(float value) {
-    const auto bits = std::bit_cast<uint32_t>(value);
-    return std::bit_cast<float>((bits + 0x1000U) & 0xffffe000U);
-}
-
 void sum_mixer_streams(std::span<float> weights) {
     constexpr auto width = static_cast<size_t>(hidden_width);
     constexpr size_t stride = hc_streams * width;
@@ -285,10 +279,7 @@ void sum_mixer_streams(std::span<float> weights) {
 }
 
 std::string_view prepare_mixer(ShardTransfer& transfer, const std::string& name, Tensor tensor) {
-    if (!name.starts_with("layers.") ||
-        (!name.ends_with(".hc_attn_fn") && !name.ends_with(".hc_ffn_fn")))
-        return tensor.data;
-    if (name == "layers.1.hc_attn_fn" || name == "layers.14.hc_attn_fn")
+    if (name != "layers.0.hc_attn_fn")
         return tensor.data;
     constexpr size_t entries = static_cast<size_t>(hc_coefficients) * hc_streams * hidden_width;
     if (tensor.dtype != "F32" || tensor.rows != hc_coefficients ||
@@ -296,10 +287,7 @@ std::string_view prepare_mixer(ShardTransfer& transfer, const std::string& name,
         throw std::invalid_argument("Invalid checkpoint mHC mixer: " + name);
     auto& weights = transfer.mixer_weights.emplace_back(entries);
     std::memcpy(weights.data(), tensor.data.data(), tensor.data.size());
-    if (name == "layers.0.hc_attn_fn")
-        sum_mixer_streams(weights);
-    else
-        std::transform(weights.begin(), weights.end(), weights.begin(), round_tf32);
+    sum_mixer_streams(weights);
     return {reinterpret_cast<const char*>(weights.data()), tensor.data.size()};
 }
 

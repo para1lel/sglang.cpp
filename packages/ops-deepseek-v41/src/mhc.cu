@@ -90,6 +90,13 @@ struct MixProjection {
     SinkhornSettings sinkhorn;
 };
 
+template <bool tf32> __device__ float projection_value(float value) {
+    if constexpr (tf32)
+        return __uint_as_float((__float_as_uint(value) + 0x1000U) & 0xffffe000U);
+    return value;
+}
+
+template <bool tf32>
 __global__ void mix_kernel(const __nv_bfloat16* residual, MixProjection projection,
                            float* coefficients) {
     __shared__ float parts[mix_warps];
@@ -118,7 +125,7 @@ __global__ void mix_kernel(const __nv_bfloat16* residual, MixProjection projecti
         float dot = 0.0F;
         const float* row = projection.weight + (static_cast<int64_t>(mix) * size);
         for (int32_t col = lane; col < size; col += warp_width) {
-            dot = fmaf(__bfloat162float(input[col]), row[col], dot);
+            dot = fmaf(__bfloat162float(input[col]), projection_value<tf32>(row[col]), dot);
         }
         dot = reduce_sum(dot);
         if (lane == 0) {
@@ -135,7 +142,7 @@ __global__ void mix_kernel(const __nv_bfloat16* residual, MixProjection projecti
 constexpr int32_t model_width = 5120;
 constexpr int32_t model_size = hc_streams * model_width;
 
-template <int32_t tokens_per_block>
+template <int32_t tokens_per_block, bool tf32>
 __global__ void project_mix_kernel(const __nv_bfloat16* residual, const float* weight,
                                    float* coefficients, int32_t rows) {
     const int32_t token = (static_cast<int32_t>(blockIdx.x) * tokens_per_block) +
@@ -149,7 +156,7 @@ __global__ void project_mix_kernel(const __nv_bfloat16* residual, const float* w
     float dot = 0.0F;
 #pragma unroll 16
     for (int32_t col = lane; col < model_size; col += warp_width) {
-        dot = fmaf(__bfloat162float(input[col]), projection[col], dot);
+        dot = fmaf(__bfloat162float(input[col]), projection_value<tf32>(projection[col]), dot);
     }
     dot = reduce_sum(dot);
     if (lane == 0) {
@@ -235,17 +242,29 @@ __global__ void finalize_mix_kernel(const __nv_bfloat16* residual, MixProjection
     }
 }
 
-template <int32_t tokens_per_block>
+template <int32_t tokens_per_block, bool tf32>
 cudaError_t project_mix(const __nv_bfloat16* input, MixProjection projection, float* coefficients,
                         int32_t rows, cudaStream_t stream) {
     const dim3 grid(((rows - 1) / tokens_per_block) + 1, hc_coefficients);
-    project_mix_kernel<tokens_per_block><<<grid, tokens_per_block * warp_width, 0, stream>>>(
+    project_mix_kernel<tokens_per_block, tf32><<<grid, tokens_per_block * warp_width, 0, stream>>>(
         input, projection.weight, coefficients, rows);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) {
         return status;
     }
     finalize_mix_kernel<<<rows, threads, 0, stream>>>(input, projection, coefficients);
+    return cudaGetLastError();
+}
+
+template <bool tf32>
+cudaError_t launch_mix(const __nv_bfloat16* input, MixProjection config, float* coefficients,
+                       int32_t rows, cudaStream_t stream) {
+    if (config.width == model_width) {
+        if (rows <= 6)
+            return project_mix<1, tf32>(input, config, coefficients, rows, stream);
+        return project_mix<8, tf32>(input, config, coefficients, rows, stream);
+    }
+    mix_kernel<tf32><<<rows, threads, 0, stream>>>(input, config, coefficients);
     return cudaGetLastError();
 }
 
@@ -368,8 +387,8 @@ cudaError_t mhc_expand(const void* input, void* residual, float* initial_pre, in
 
 cudaError_t mhc_mix(const void* residual, const float* projection, const float* scale,
                     const float* base, float* coefficients, int32_t rows, int32_t width,
-                    float norm_epsilon, float mix_epsilon, int32_t iterations,
-                    cudaStream_t stream) {
+                    float norm_epsilon, float mix_epsilon, int32_t iterations, cudaStream_t stream,
+                    MhcPrecision precision) {
     if (rows == 0) {
         return cudaSuccess;
     }
@@ -387,14 +406,9 @@ cudaError_t mhc_mix(const void* residual, const float* projection, const float* 
         .norm_epsilon = norm_epsilon,
         .sinkhorn = {.epsilon = mix_epsilon, .iterations = iterations},
     };
-    if (width == model_width) {
-        if (rows <= 6) {
-            return project_mix<1>(input, config, coefficients, rows, stream);
-        }
-        return project_mix<8>(input, config, coefficients, rows, stream);
-    }
-    mix_kernel<<<rows, threads, 0, stream>>>(input, config, coefficients);
-    return cudaGetLastError();
+    if (precision == MhcPrecision::tf32)
+        return launch_mix<true>(input, config, coefficients, rows, stream);
+    return launch_mix<false>(input, config, coefficients, rows, stream);
 }
 
 cudaError_t mhc_pre(const void* residual, const float* coefficients, void* output, int32_t rows,

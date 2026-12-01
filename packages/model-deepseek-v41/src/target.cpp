@@ -4,6 +4,7 @@
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
 #include "sglang/model_deepseek_v41/detail/shifted_mhc.h"
+#include "sglang/model_deepseek_v41/detail/wide_mhc.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/dspark/model.h"
 #include "sglang/model_deepseek_v41/engram/engram.h"
@@ -144,6 +145,7 @@ struct RankState {
     void input_mhc(const MhcWeights& weights) const;
     void delayed_mhc(const MhcWeights& weights);
     void shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments);
+    bool can_shift_mhc() const noexcept;
     bool shift_attention(int32_t layer) const;
     void prepare_host_scores(size_t indices_bytes);
     void finish_mhc();
@@ -166,6 +168,7 @@ struct RankState {
     ScoreHead head;
     TargetMhcPrenorm prenorm;
     ShiftedMhc shifted_mhc;
+    WideMhc wide_mhc;
     TargetAttention attention;
     FfnWorkspace ffn;
     std::unique_ptr<DraftModel> draft;
@@ -195,7 +198,8 @@ RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_t
                      int page_capacity, bool use_draft)
     : device(weights.device()), embed(weights.at("embed.weight")), norm(weights.at("norm.weight")),
       stream(device), head(device, stream.get(), weights.at("head.weight")), prenorm(device),
-      shifted_mhc(device), attention(weights, lanes, page_tokens, page_capacity, head.handle),
+      shifted_mhc(device), wide_mhc(device),
+      attention(weights, lanes, page_tokens, page_capacity, head.handle),
       scores(device, static_cast<size_t>(lanes), use_draft) {
     layers.reserve(target_layers);
     for (int layer = 0; layer < target_layers; ++layer) {
@@ -222,6 +226,8 @@ void RankState::prepare(const TargetRankBatch& batch) {
     attention.prepare(batch.lanes, stream.get());
     if (rows == 0)
         return;
+    if (rows > shifted_mhc_max_rows && wide_mhc.available())
+        wide_mhc.reserve(stream.get());
     ids.reserve(device, batch.tokens.size_bytes());
     history.reserve(device, batch.history.size_bytes());
     shifted_mhc.reserve_residual(residual, rows * row_bytes * hc_streams);
@@ -289,7 +295,8 @@ void RankState::compact_upper_rows() {
 void RankState::input_mhc(const MhcWeights& weights) const {
     const DeviceGuard guard(device);
     begin_mhc(weights, residual.data(), static_cast<const float*>(previous.data()),
-              static_cast<float*>(current.data()), input.data(), rows, stream.get());
+              static_cast<float*>(current.data()), input.data(), rows, stream.get(),
+              MhcPrecision::tf32);
 }
 
 void RankState::delayed_mhc(const MhcWeights& weights) {
@@ -305,19 +312,26 @@ void RankState::delayed_mhc(const MhcWeights& weights) {
 
 void RankState::shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments) {
     std::swap(previous, current);
-    shifted_mhc.forward(weights, fragments, residual,
-                        {
-                            output.data(),
-                            static_cast<const float*>(previous.data()),
-                            static_cast<float*>(current.data()),
-                            input.data(),
-                            rows,
-                            stream.get(),
-                        });
+    const ShiftedMhcBatch batch{
+        output.data(),
+        static_cast<const float*>(previous.data()),
+        static_cast<float*>(current.data()),
+        input.data(),
+        rows,
+        stream.get(),
+    };
+    if (rows <= shifted_mhc_max_rows)
+        shifted_mhc.forward(weights, fragments, residual, batch);
+    else
+        wide_mhc.forward(weights, residual, batch);
+}
+
+bool RankState::can_shift_mhc() const noexcept {
+    return rows <= shifted_mhc_max_rows || wide_mhc.available();
 }
 
 bool RankState::shift_attention(int32_t layer) const {
-    return rows <= shifted_mhc_max_rows && layer < target_layers &&
+    return can_shift_mhc() && layer < target_layers &&
            layers[layer].attention_fragments.data() != nullptr;
 }
 
@@ -498,8 +512,8 @@ size_t RankState::device_bytes() const noexcept {
     size_t bytes = attention.device_bytes() + ids.size() + history.size() + residual.size() +
                    input.size() + output.size() + previous.size() + current.size() +
                    scores.bytes() + ffn.device_bytes() + head.workspace.size() +
-                   prenorm.device_bytes() + shifted_mhc.device_bytes() + sample_inputs.size() +
-                   sample_tokens.size() + sample_tiles.size();
+                   prenorm.device_bytes() + shifted_mhc.device_bytes() + wide_mhc.device_bytes() +
+                   sample_inputs.size() + sample_tokens.size() + sample_tiles.size();
     for (const auto& tap : taps)
         bytes += tap.size();
     for (const auto& layer : layers)
@@ -583,7 +597,7 @@ void TargetState::layer(int32_t index) {
                 rank.compact_upper_rows();
             rank.attention.forward_layer(index, rank.input.data(), rank.output.data(),
                                          rank.stream.get());
-            if (rank.rows <= shifted_mhc_max_rows) {
+            if (rank.can_shift_mhc()) {
                 rank.shift_mhc(layer.ffn, layer.ffn_fragments);
             } else {
                 rank.finish_mhc();

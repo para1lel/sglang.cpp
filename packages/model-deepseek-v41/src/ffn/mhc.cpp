@@ -37,9 +37,10 @@ MhcWeights load_mhc(const RankWeights& weights, std::string_view layer_prefix, M
 }
 
 void begin_mhc(const MhcWeights& weights, const void* residual, const float* previous,
-               float* current, void* input, int rows, cudaStream_t stream) {
+               float* current, void* input, int rows, cudaStream_t stream, MhcPrecision precision) {
     check_cuda(mhc_mix(residual, weights.projection, weights.scale, weights.base, current, rows,
-                       hidden_width, rms_epsilon, mix_epsilon, sinkhorn_iterations, stream),
+                       hidden_width, rms_epsilon, mix_epsilon, sinkhorn_iterations, stream,
+                       precision),
                "Compute DeepSeek mHC coefficients");
     check_cuda(mhc_pre(residual, previous, input, rows, hidden_width, stream),
                "Contract DeepSeek mHC residual");

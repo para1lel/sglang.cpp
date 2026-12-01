@@ -39,7 +39,7 @@ void DepService::State::fail(const std::exception_ptr& error) {
             if (job->input.request_id != nullptr && !job->input.request_id->finish())
                 job->input.request_id->finish_abort();
             job->error = error;
-            job->pending.reset();
+            job->clear_pending();
             rank.cache.release(job->lease);
             job->lane = -1;
             job.reset();

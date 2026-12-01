@@ -75,6 +75,10 @@ struct SglangModelBatchSessionV1 {
         int position = 0;
         int hit = 0;
         int replay_begin = 0;
+        bool score = false;
+        const void* callbacks = nullptr;
+        decltype(SglangModelRequestV1::text_stop) text_stop = nullptr;
+        decltype(SglangModelRequestV1::claim_completion) claim_completion = nullptr;
     };
 
     Observer& observer;
@@ -112,7 +116,11 @@ int admit(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane,
              request->options.max_new_tokens,
              replay_begin,
              hit,
-             replay_begin};
+             replay_begin,
+             request->options.score_prompt != 0,
+             request->callback_context,
+             request->text_stop,
+             request->claim_completion};
     const std::scoped_lock lock(session->observer.mutex);
     session->observer.admissions.push_back({marker, rank, hit, replay_begin, lane});
     return SGLANG_MODEL_OK;
@@ -179,6 +187,24 @@ int advance(SglangModelBatchSessionV1* session, uint64_t, const SglangModelDepRa
                 state.remaining == 0 ? SGLANG_MODEL_FINISH_LENGTH : SGLANG_MODEL_FINISH_NONE;
             output.decode = decode;
             output.mtp_verified_rows = decode ? next.end - next.begin : 0;
+            const SglangModelLogprobV1 alternative{42, -2.0F};
+            const SglangModelTokenLogprobsV1 generated{
+                {17 + state.remaining, -0.5F}, &alternative, 1};
+            const SglangModelTokenLogprobsV1 prompt_score{{state.marker, -0.25F}, nullptr, 0};
+            const std::array<const SglangModelTokenLogprobsV1*, 2> prompt_scores{nullptr,
+                                                                                 &prompt_score};
+            if (state.score && emits) {
+                output.token = generated.selected.token_id;
+                output.generated_logprobs = &generated;
+            }
+            if (state.score && sample_prefill && !decode) {
+                output.prompt_logprobs = prompt_scores.data();
+                output.prompt_logprob_count = prompt_scores.size();
+            }
+            if (emits && state.text_stop != nullptr &&
+                state.text_stop(state.callbacks, {&output.token, 1}, 0) == 1 &&
+                state.claim_completion(state.callbacks) != 0)
+                output.finish_reason = SGLANG_MODEL_FINISH_STOP;
             const auto presented = decode || next.end == state.prompt_end;
             const SglangModelDepStepV1 step{state.position, 0, presented ? &output : nullptr};
             const auto status = sink(context, rank, next.lane, &step);
@@ -303,6 +329,9 @@ struct Route {
     int max_new = 1;
     const char* salt = nullptr;
     int expected_status = SGLANG_SCHEDULER_OK;
+    uint32_t flags = 0;
+    bool score = false;
+    bool stop = false;
 };
 
 struct Runtime {
@@ -376,18 +405,29 @@ Request Runtime::submit(std::span<const int32_t> prompt, Route routing) {
     options.top_p = 1;
     options.repetition_penalty = 1;
     options.publish_prefix_checkpoints = 1;
+    options.score_prompt = routing.score ? 1 : 0;
+    options.generated_top_logprobs = routing.score ? 1 : -1;
     SglangSchedulerItemV1 item{};
     item.tokens = prompt.data();
     item.token_count = prompt.size();
     item.options = &options;
     item.expanded_tokens = prompt.size();
+    if (routing.stop) {
+        item.text_stop = [](void*, const int32_t* tokens, int32_t count, int32_t, size_t* match) {
+            if (count != 1 || tokens[0] != 18)
+                return 0;
+            *match = 7;
+            return 1;
+        };
+    }
     SglangSchedulerRouteV1 route{};
     route.data_parallel_rank = routing.rank;
     const std::string_view salt = routing.salt == nullptr ? std::string_view{} : routing.salt;
     route.cache_salt = {salt.data(), salt.size()};
     SglangSchedulerRequestV1* receipt = nullptr;
     SglangErrorV1 error{};
-    const auto status = api->submit_routed(context, slot++, &item, 1, 0, &route, &receipt, &error);
+    const auto status =
+        api->submit_routed(context, slot++, &item, 1, routing.flags, &route, &receipt, &error);
     Request result(receipt, api->release);
     require(status == routing.expected_status &&
                 (receipt != nullptr) == (status == SGLANG_SCHEDULER_OK),
@@ -814,7 +854,85 @@ void check_default(char** paths) {
     check_chunks(runtime);
     runtime.close();
 }
-
+void check_scored_mailbox_output(const Runtime& runtime, const Request& ticket, int marker,
+                                 bool stop) {
+    require(runtime.poll(ticket).kind == SGLANG_SCHEDULER_ADMITTED, "missing admission event");
+    const int token_count = stop ? 2 : 3;
+    int tokens = 0;
+    int generated = 0;
+    int prompt = 0;
+    for (;;) {
+        const auto event = runtime.poll(ticket);
+        require(event.kind == SGLANG_SCHEDULER_OUTPUT && event.output != nullptr &&
+                    event.output->index == 0,
+                "mailbox reported premature DONE or delivered the wrong output");
+        const auto& output = *event.output;
+        for (const int token : std::span(output.tokens, output.token_count))
+            require(token == 19 - tokens++, "mailbox reordered or corrupted committed tokens");
+        for (const auto& score :
+             std::span(output.generated_logprobs, output.generated_logprob_count))
+            require(score.present != 0 && score.selected.token_id == 19 - generated++ &&
+                        score.selected.value == -0.5F && score.alternative_count == 1 &&
+                        score.alternatives[0].token_id == 42 &&
+                        score.alternatives[0].value == -2.0F,
+                    "mailbox reordered or corrupted generated scores");
+        if (output.prompt_logprob_count != 0) {
+            const auto* scores = output.prompt_logprobs;
+            require(output.prompt_logprob_count == 2 && prompt++ == 0 && scores[0].present == 0 &&
+                        scores[1].present != 0 && scores[1].selected.token_id == marker &&
+                        scores[1].selected.value == -0.25F,
+                    "mailbox duplicated or corrupted prompt scores");
+        }
+        if (output.final == 0)
+            continue;
+        require(tokens == token_count && generated == token_count && prompt == 1 &&
+                    output.finish_reason ==
+                        (stop ? SGLANG_SCHEDULER_STOP : SGLANG_SCHEDULER_LENGTH) &&
+                    (!stop || output.matched_text_stop == 7),
+                "mailbox terminal frame overtook output or lost its finish reason");
+        break;
+    }
+    done(runtime, ticket);
+}
+void check_mailbox(char** paths) {
+    Runtime runtime(paths, {"--dep-mtp-steps", "0"});
+    const auto all_active = runtime.all_ranks_active_waves();
+    std::vector<Request> tickets;
+    Request blocker(nullptr, runtime.api->release);
+    const Gate gate(runtime.observer());
+    blocker = runtime.submit(510, {.rank = 0});
+    gate.await();
+    for (int rank = 0; rank < ranks; ++rank) {
+        const uint32_t flags = SGLANG_SCHEDULER_STREAM | SGLANG_SCHEDULER_ADMISSION_EVENT |
+                               (rank % 2 == 0 ? 0 : SGLANG_SCHEDULER_INDEXED);
+        const std::array<int32_t, 2> tokens{509, 511 + rank};
+        tickets.push_back(runtime.submit(
+            tokens,
+            {.rank = rank, .max_new = 3, .flags = flags, .score = true, .stop = rank == 1}));
+    }
+    gate.advance();
+    gate.advance();
+    gate.release();
+    finish(runtime, blocker);
+    finish(runtime, runtime.submit(515, {.rank = 1}));
+    require(runtime.all_ranks_active_waves() - all_active == 2,
+            "stalled receipts did not run exactly two all-rank waves before backpressure");
+    for (const auto& rank : runtime.metrics().ranks)
+        require(rank.verify_rows == 1, "mailbox lookahead exceeded one stalled decode step");
+    runtime.cancel(tickets[3]);
+    done(runtime, tickets[3], SGLANG_SCHEDULER_CANCELLED);
+    tickets[2].reset();
+    const auto drained = runtime.metrics();
+    for (int rank = 2; rank < ranks; ++rank)
+        require(drained.ranks[rank].cancelled_active == 1 && drained.ranks[rank].pinned_pages == 0,
+                "cancelled or released full mailbox retained its active lease");
+    finish(runtime, runtime.submit(516, {.rank = 2}));
+    require(admission(runtime, 515).slot == admission(runtime, 512).slot &&
+                admission(runtime, 516).slot == admission(runtime, 513).slot,
+            "STOP and disconnect fixtures did not reuse their retired physical lanes");
+    check_scored_mailbox_output(runtime, tickets[0], 511, false);
+    check_scored_mailbox_output(runtime, tickets[1], 512, true);
+}
 void check_capacity(char** paths) {
     Runtime runtime(paths, {"--dep-cache-pages", "2", "--dep-max-waiting", "2"});
     runtime.submit(prompt({513, 401}), {.rank = 1, .expected_status = SGLANG_SCHEDULER_CAPACITY});
@@ -866,20 +984,17 @@ void check_rewind(char** paths, int rewind, std::initializer_list<std::string> o
 
 int main(int argc, char** argv) try {
     require(argc == 6, "expected model fixture, scheduler, cache, control and telemetry DSOs");
+    check_mailbox(argv);
     check_prefill_fcfs(argv);
     check_default(argv);
     check_rewind(argv, 139, {"--dep-prefix-rewind", "139", "--dep-max-target-rows", "96"});
     check_rewind(argv, 141, {"--dep-prefix-rewind", "141"});
     check_rewind(argv, 257, {"--dep-prefix-rewind", "257"});
     check_capacity(argv);
-    std::cout << "DEP4 prefill preserved FCFS across chunks, cancellation and lane reuse.\n";
-    std::cout << "DEP4 kept rank-local cache ownership and FCFS, enforced 24 lanes and 32768 rows, "
-                 "and ran 1048576 rows in 32 waves with all ranks. Observed 256-row aligned hits "
-                 "with 139/140/141 replay rows and 227840 bytes per persistent page.\n";
+    std::cout << "DEP4 routing, FCFS prefill, replay, admission and mailbox checks passed.\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
 }
-
 #endif

@@ -37,6 +37,34 @@ int DepService::Job::initial_pages() const {
     return dep_pages_for(prompt_end + static_cast<int>(input.options.max_new_tokens > 0));
 }
 
+bool DepService::Job::output_full() const {
+    return pending_count == pending.size();
+}
+
+bool DepService::Job::has_pending() const {
+    return pending_count != 0;
+}
+
+void DepService::Job::push_pending(DepStep&& step) {
+    pending[(pending_head + pending_count) % pending.size()] = std::move(step);
+    ++pending_count;
+}
+
+std::optional<DepStep> DepService::Job::take_pending() {
+    if (!has_pending())
+        return std::nullopt;
+    auto step = std::move(pending[pending_head]);
+    pending_head = (pending_head + 1) % pending.size();
+    --pending_count;
+    return step;
+}
+
+void DepService::Job::clear_pending() {
+    pending = {};
+    pending_head = 0;
+    pending_count = 0;
+}
+
 DepRank::DepRank(int page_capacity) : cache(page_capacity) {
 }
 
@@ -195,7 +223,7 @@ void DepService::State::retire_cancelled(DepModel& model) {
             const bool aborted = job->aborted();
             if (aborted)
                 job->input.request_id->finish_abort();
-            job->pending.reset();
+            job->clear_pending();
             job->finish = aborted ? DecoderFinishReason::aborted : DecoderFinishReason::cancelled;
             ++rank.counters.cancelled_active;
             retire(model, rank, *job);

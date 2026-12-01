@@ -15,6 +15,11 @@ struct DepService::Job {
     bool aborted() const;
     int hit_limit() const;
     int initial_pages() const;
+    bool output_full() const;
+    bool has_pending() const;
+    void push_pending(DepStep&& step);
+    std::optional<DepStep> take_pending();
+    void clear_pending();
 
     BatchPrompt input;
     int prompt_end;
@@ -25,7 +30,9 @@ struct DepService::Job {
     TextStopMatch text_stop;
     std::vector<int> output_history;
     std::optional<std::size_t> matched_stop;
-    std::optional<DepStep> pending;
+    std::array<DepStep, 2> pending{};
+    std::size_t pending_head = 0;
+    std::size_t pending_count = 0;
     std::optional<DecoderFinishReason> finish;
     std::exception_ptr error;
     int rank = -1;

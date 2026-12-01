@@ -94,7 +94,7 @@ void DepService::State::plan_ready(int rank_id, DepWave& wave) {
     }
     for (int i = 0; i < count && wave.rows[rank_id] < budget; ++i) {
         const auto& job = rank.lanes[(rank.next_lane + i) % count];
-        if (!job || job->pending || job->position < job->prompt_end)
+        if (!job || job->output_full() || job->position < job->prompt_end)
             continue;
         const int end = job->position + 1;
         if (!rank.cache.reserve(job->lease, dep_pages_for(end))) {
@@ -123,7 +123,7 @@ void DepService::State::plan_ready(int rank_id, DepWave& wave) {
     std::array<const Job*, decoder_batch_max_lanes> prefills{};
     auto* end = prefills.begin();
     for (const auto& job : rank.lanes) {
-        if (job && !job->pending && job->position < job->prompt_end)
+        if (job && !job->output_full() && job->position < job->prompt_end)
             *end++ = job.get();
     }
     std::sort(prefills.begin(), end,
@@ -194,7 +194,7 @@ void DepService::State::commit(DepModel& model, int rank_id, const SglangModelDe
             counters.generation_tokens += emitted;
     }
     if (has_output(result))
-        job->pending = std::move(result);
+        job->push_pending(std::move(result));
     if (finish) {
         if (input.request_id != nullptr)
             input.request_id->finish();

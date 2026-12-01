@@ -3,7 +3,6 @@
 #include "sglang/server/detail/output_mailbox.h"
 
 #include <algorithm>
-#include <utility>
 
 namespace sglang::server {
 namespace {
@@ -33,12 +32,12 @@ Delivery deliver(DepService::Job& job, DecoderResult& result, bool delivered, st
                  std::condition_variable& changed) {
     if (job.error)
         std::rethrow_exception(job.error);
-    const auto finish = job.finish;
-    if (finish == DecoderFinishReason::cancelled)
+    if (job.finish == DecoderFinishReason::cancelled)
         return Delivery::cancelled;
-    if (delivered || (!job.pending && !finish))
+    if (delivered || (!job.has_pending() && !job.finish))
         return Delivery::waiting;
-    auto step = std::exchange(job.pending, std::nullopt);
+    auto step = job.take_pending();
+    const auto finish = job.has_pending() ? std::nullopt : job.finish;
     result.cached_prompt_tokens = job.hit;
     if (finish)
         complete_output(job, *finish, result);
@@ -80,12 +79,10 @@ DecoderResult DepService::consume(const Ticket& ticket, const DecoderCallbacks& 
             std::rethrow_exception(job.error);
         if (!announced && job.admitted)
             continue;
-        if (job.pending) {
-            const auto step = std::move(*job.pending);
-            job.pending.reset();
+        if (const auto step = job.take_pending()) {
             state.changed.notify_all();
             lock.unlock();
-            if (!collect_step(step, callbacks, result)) {
+            if (!collect_step(*step, callbacks, result)) {
                 result.finish_reason = DecoderFinishReason::cancelled;
                 return result;
             }

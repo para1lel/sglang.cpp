@@ -20,17 +20,21 @@ The shifted mHC build uses `uv` from the managed environment to create a Python 
 
 To use local vendor sources, set the variables below before configure and build. Use absolute paths and the pinned file contents.
 
-| Environment variable | Archive |
+| Environment variable | Pinned source input |
 | --- | --- |
-| `SGLANG_FLASHMLA_ARCHIVE` | Pinned FlashMLA source |
-| `SGLANG_FLASHMLA_CUTLASS_ARCHIVE` | CUTLASS for FlashMLA |
+| `SGLANG_FLASHMLA_ARCHIVE` | FlashMLA source tarball |
+| `SGLANG_FLASHMLA_CUTLASS_ARCHIVE` | CUTLASS source tarball for FlashMLA |
 | `SGLANG_DEEPGEMM_ARCHIVE` | Pinned DeepGEMM source |
 | `SGLANG_DEEPGEMM_CUTLASS_ARCHIVE` | CUTLASS for DeepGEMM |
 | `SGLANG_VLLM_SHIFTED_MHC_DIR` | Directory containing `LICENSE`, `cvt.py`, and `mhc_boundary.py` from the pinned vLLM revision |
 
 The vLLM directory replaces the GitHub source fetch. Keep Python 3.12 and the pinned wheels available to `uv` for a build without network access. [Local vLLM sources](../shifted_mhc/build.py#L24-L41)<!-- prefix: "def load_sou" -->
 
-The default build writes the FlashMLA archive and its checksum receipt to `build/deepseek-v41/external/flashmla/`. To reuse a build from the same checkout and toolchain, set `SGLANG_FLASHMLA_BUILD_DIR` to its absolute path. XMake checks its `SHA256SUMS` before linking. [Archive target](../../ops-deepseek-v41/xmake.lua#L19-L44)<!-- prefix: "if has_confi" -->
+For an offline FlashMLA build, use a fresh build directory. Set `SGLANG_FLASHMLA_ARCHIVE` and `SGLANG_FLASHMLA_CUTLASS_ARCHIVE` to the pinned source tarballs. Unset `SGLANG_FLASHMLA_BUILD_DIR`. The build rejects that prebuilt archive setting and verifies the source tarball digests. [Source archive verification](../../ops-deepseek-v41/flashmla/build.sh#L26-L53)<!-- prefix: "fetch() {" --> · [Prebuilt archive rejection](../../ops-deepseek-v41/xmake.lua#L35-L37)<!-- prefix: "local legacy" -->
+
+The build compiles the tracked adapter with the pinned sources for `sm_100a`. XMake tracks `nvcc` and hashes the adapter, both public headers, the build script, and supplied source tarballs. A change to a tracked input rebuilds the FlashMLA archive. The model plugin relinks when the archive changes. [Adapter compile](../../ops-deepseek-v41/flashmla/build.sh#L55-L74)<!-- prefix: "flags=(-genc" --> · [Build dependencies](../../ops-deepseek-v41/xmake.lua#L19-L58)<!-- prefix: "local flashm" --> · [Model link dependency](../xmake.lua#L98-L101)<!-- prefix: "local flashm" -->
+
+In `build/deepseek-v41/external/flashmla/`, `source.sha256` records the adapter, headers, and build script. `SHA256SUMS` records the compiled archive, source manifest, and licenses. `nvcc-version.txt` records the CUDA compiler version. [Build receipts](../../ops-deepseek-v41/flashmla/build.sh#L78-L89)<!-- prefix: "(cd \"$source" -->
 
 Set `install_prefix` to a writable installation directory and run the installed launcher's help.
 
@@ -39,7 +43,7 @@ host xmake install -P . -o "$install_prefix" sglang-server
 host "$install_prefix/bin/sglang-server" --help
 ```
 
-The install puts the vendor licenses in `share/licenses/sglang-model-deepseek-v41`. It includes `vLLM.LICENSE` and `shifted_mhc.json`, which records the source and CUDA image digests. The launcher reads the `runtime.json` beside it and lists the DeepSeek options. [FlashMLA and CUTLASS licenses](../xmake.lua#L99-L104)<!-- prefix: "if has_confi" --> · [MegaMoE and shifted mHC install](../xmake.lua#L121-L125)<!-- prefix: "add_installf" -->
+The install puts the vendor licenses in `share/licenses/sglang-model-deepseek-v41`. It includes `vLLM.LICENSE` and `shifted_mhc.json`, which records the source and CUDA image digests. The launcher reads the `runtime.json` beside it and lists the DeepSeek options. [FlashMLA and CUTLASS licenses](../xmake.lua#L103-L108)<!-- prefix: "if has_confi" --> · [MegaMoE and shifted mHC install](../xmake.lua#L125-L129)<!-- prefix: "add_installf" -->
 
 ## Runtime path
 

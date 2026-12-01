@@ -61,6 +61,9 @@ fused="$flash/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_c
 objects=(flashmla_attention.o)
 pids=()
 cd "$stage"
+sources=(flashmla/build.sh flashmla/flashmla_attention.cu
+    include/sglang/ops/deepseek_v41.h include/sglang/ops/deepseek_v41_flashmla.h)
+(cd "$source_dir/.." && sha256sum "${sources[@]}") > source.sha256
 for kernel in v41_h64_decode_nonorm v41fp4_h64_decode_nonorm v41_h64_prefill_nonorm; do
     objects+=("$kernel.o")
     "$nvcc" "${flags[@]}" -c "$fused/core_attn/instantiations/$kernel.cu" -o "$kernel.o" &
@@ -72,13 +75,15 @@ pids+=("$!")
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 (( failed == 0 ))
+(cd "$source_dir/.." && sha256sum --check "$stage/source.sha256")
 
 ar rcsD libsglang_flashmla_attention.a "${objects[@]}"
 mkdir -p licenses
 cp "$flash/LICENSE" licenses/FlashMLA-MIT.txt
 cp "$cutlass/LICENSE.txt" licenses/CUTLASS-BSD-3-Clause.txt
-sha256sum libsglang_flashmla_attention.a licenses/*.txt > SHA256SUMS
+sha256sum libsglang_flashmla_attention.a source.sha256 licenses/*.txt > SHA256SUMS
 "$nvcc" --version > nvcc-version.txt
 mkdir -p "$build_dir/licenses"
 mv licenses/*.txt "$build_dir/licenses/"
-mv SHA256SUMS nvcc-version.txt libsglang_flashmla_attention.a "$build_dir/"
+mv source.sha256 nvcc-version.txt libsglang_flashmla_attention.a "$build_dir/"
+mv SHA256SUMS "$build_dir/"

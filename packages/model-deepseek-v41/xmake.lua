@@ -95,6 +95,10 @@ target("sglang-model-deepseek-v41")
     before_link(function (target)
         local images = target:dep("sglang_deepseek_v41_shifted_mhc_images"):targetdir()
         table.insert(target:objectfiles(), path.absolute(path.join(images, "shifted_mhc_images.o")))
+        local flashmla = target:dep("sglang_ops_deepseek_v41_flashmla")
+        if flashmla then
+            table.insert(target:data("linkdepfiles"), flashmla:data("flashmla.archive"))
+        end
     end)
     if has_config("deepseek_v41_fused_attention") then
         add_deps("sglang_ops_deepseek_v41_flashmla")

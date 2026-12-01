@@ -16,32 +16,46 @@ target("sglang_ops_deepseek_v41")
     add_files("src/linear_accel/packed_projection.cu")
 target_end()
 
+local flashmla_sources = {"flashmla/build.sh", "flashmla/flashmla_attention.cu",
+                          "include/sglang/ops/deepseek_v41.h",
+                          "include/sglang/ops/deepseek_v41_flashmla.h"}
+
 if has_config("deepseek-v41") and has_config("deepseek_v41_fused_attention") then
     target("sglang_ops_deepseek_v41_flashmla_archive")
         set_kind("phony")
         set_default(false)
         set_targetdir("$(builddir)/external/flashmla")
         set_values("flashmla.source", os.scriptdir())
+        set_values("flashmla.sources", table.unpack(flashmla_sources))
         on_build(function (target)
             import("core.project.depend")
 
-            local override = os.getenv("SGLANG_FLASHMLA_BUILD_DIR")
-            if override and override ~= "" then
-                os.vrunv("sha256sum", {"--check", "SHA256SUMS"}, {curdir = override})
-                return
-            end
             local source = target:values("flashmla.source")
+            local inputs = target:values("flashmla.sources")
+            local legacy = os.getenv("SGLANG_FLASHMLA_BUILD_DIR")
+            assert(not legacy or legacy == "", "Unset SGLANG_FLASHMLA_BUILD_DIR and use " ..
+                   "SGLANG_FLASHMLA_ARCHIVE and SGLANG_FLASHMLA_CUTLASS_ARCHIVE for pinned sources")
             local directory = path.absolute(target:targetdir())
             local archive = path.join(directory, "libsglang_flashmla_attention.a")
-            local script = path.join(source, "flashmla/build.sh")
-            local public = path.join(source, "include/sglang/ops")
             local nvcc = path.join(os.getenv("CONDA_PREFIX"), "bin/nvcc")
+            local offline = {os.getenv("SGLANG_FLASHMLA_ARCHIVE") or "",
+                             os.getenv("SGLANG_FLASHMLA_CUTLASS_ARCHIVE") or ""}
+            local files = {nvcc}
+            local fingerprints = table.copy(offline)
+            for _, input in ipairs(inputs) do
+                table.insert(files, path.join(source, input))
+                table.insert(fingerprints, hash.sha256(files[#files]))
+            end
+            for _, archive_source in ipairs(offline) do
+                if archive_source ~= "" then
+                    table.insert(files, archive_source)
+                    table.insert(fingerprints, hash.sha256(archive_source))
+                end
+            end
             depend.on_changed(function ()
-                os.vrunv("bash", {script, directory}, {envs = {NVCC = nvcc}})
+                os.vrunv("bash", {path.join(source, inputs[1]), directory}, {envs = {NVCC = nvcc}})
             end, {dependfile = target:dependfile(archive), lastmtime = os.mtime(archive),
-                  files = {script, path.join(source, "flashmla/flashmla_attention.cu"),
-                           path.join(public, "deepseek_v41.h"),
-                           path.join(public, "deepseek_v41_flashmla.h"), nvcc}})
+                  files = files, values = fingerprints})
         end)
     target_end()
 
@@ -56,16 +70,10 @@ if has_config("deepseek-v41") and has_config("deepseek_v41_fused_attention") the
         add_links("sglang_flashmla_attention", {interface = true})
         add_syslinks("cuda", "cudart", {interface = true})
         after_load(function (target)
-            local build = os.getenv("SGLANG_FLASHMLA_BUILD_DIR")
-            if build and build ~= "" then
-                assert(path.is_absolute(build), "SGLANG_FLASHMLA_BUILD_DIR must be absolute")
-                assert(os.isfile(path.join(build, "libsglang_flashmla_attention.a")),
-                       "Build FlashMLA using packages/ops-deepseek-v41/flashmla/build.sh")
-            else
-                build = path.absolute(target:dep("sglang_ops_deepseek_v41_flashmla_archive")
-                                      :targetdir())
-            end
+            local build = path.absolute(target:dep("sglang_ops_deepseek_v41_flashmla_archive")
+                                        :targetdir())
             target:add("linkdirs", build, {interface = true})
+            target:data_set("flashmla.archive", path.join(build, "libsglang_flashmla_attention.a"))
         end)
     target_end()
 end

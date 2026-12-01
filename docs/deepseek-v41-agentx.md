@@ -76,7 +76,7 @@ Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launch
 
 ### Start the native arm
 
-Build the native Release in the locked managed Pixi environment using the [DeepSeek build instructions](../packages/model-deepseek-v41/docs/README.md#build-and-install). Use `build/deepseek-v41` and the default fused FlashMLA build option. Retain the vendor source identities, the FlashMLA archive checksum receipt, and `build/deepseek-v41/external/shifted-mhc/shifted_mhc.json` with the native build evidence.
+Build the native Release in the locked managed Pixi environment using the [DeepSeek build instructions](../packages/model-deepseek-v41/docs/README.md#build-and-install). Use a fresh `build/deepseek-v41` directory and the default fused FlashMLA build option. For an offline build, use the pinned FlashMLA and CUTLASS source tarballs. Retain `SHA256SUMS`, `source.sha256`, and `nvcc-version.txt` from `build/deepseek-v41/external/flashmla/`. Retain `build/deepseek-v41/external/shifted-mhc/shifted_mhc.json` with those receipts.
 
 Use the server and manifest from that build. Keep shared command-line arguments enabled in the generated manifest. Use four B200s that meet the [MegaMoE device and peer-atomic requirements](../packages/model-deepseek-v41/docs/README.md#runtime-path). Execute the launcher in one terminal. Save its command receipt and output.
 

@@ -26,9 +26,14 @@ constexpr int draft_experts = 128;
 constexpr float route_scale = 1.5F;
 constexpr float swiglu_limit = 10.F;
 constexpr int shared_scales = dg::layout::get_num_max_shared_sf_tokens(capacity);
+constexpr int full_block = 128;
 constexpr size_t up_elements = size_t{2} * intermediate * hidden_width;
 constexpr size_t down_elements = size_t{intermediate} * hidden_width;
 constexpr size_t all_scales = (up_elements + down_elements) / 32;
+
+constexpr int store_rows(int block) {
+    return block == full_block ? 32 : block / 2;
+}
 
 template <int Experts, int TopK> constexpr int ring_tokens() {
     int result = 0;
@@ -227,7 +232,9 @@ struct RankBuffer {
 };
 
 std::array<CUtensorMap, 18> maps(const FfnRank& rank, const dg::layout::MegaMoEBuffer& buffer,
-                                 uint32_t tile) {
+                                 int block) {
+    const auto load = static_cast<uint32_t>(block / 2);
+    const auto store = static_cast<uint32_t>(store_rows(block));
     const auto experts = static_cast<uint32_t>(rank.weights->local_experts);
     const auto& weights = *rank.weights->mega;
     const auto routed = packed_weights(weights.data(false), rank.weights->local_experts, 4);
@@ -235,21 +242,21 @@ std::array<CUtensorMap, 18> maps(const FfnRank& rank, const dg::layout::MegaMoEB
     const uint32_t ring_rows = buffer.l1_token_buffer.num_max_tokens_per_rank;
     const uint32_t ring_scales = buffer.l1_sf_buffer.num_max_tokens_per_rank;
     return {
-        activation_map(buffer.l1_token_buffer.base, hidden_width, ring_rows, tile),
+        activation_map(buffer.l1_token_buffer.base, hidden_width, ring_rows, load),
         scale_map(buffer.l1_sf_buffer.base, ring_scales, hidden_width, 1),
         weight_map(routed.up, 2 * intermediate, hidden_width, experts, true),
         scale_map(routed.up_scales, 2 * intermediate, hidden_width, experts),
-        activation_map(buffer.l2_token_buffer.base, intermediate, ring_rows, tile, true),
-        activation_map(buffer.l2_token_buffer.base, intermediate, ring_rows, tile),
+        activation_map(buffer.l2_token_buffer.base, intermediate, ring_rows, store, true),
+        activation_map(buffer.l2_token_buffer.base, intermediate, ring_rows, load),
         scale_map(buffer.l2_sf_buffer.base, ring_scales, intermediate, 1),
         weight_map(routed.down, hidden_width, intermediate, experts, true),
         scale_map(routed.down_scales, hidden_width, intermediate, experts),
-        activation_map(buffer.shared_l1_token_buffer.base, hidden_width, capacity, tile),
+        activation_map(buffer.shared_l1_token_buffer.base, hidden_width, capacity, load),
         scale_map(buffer.shared_l1_sf_buffer.base, shared_scales, hidden_width, 1),
         weight_map(shared.up, 2 * intermediate, hidden_width, 1, false),
         scale_map(shared.up_scales, 2 * intermediate, hidden_width, 1),
-        activation_map(buffer.shared_l2_token_buffer.base, intermediate, capacity, tile, true),
-        activation_map(buffer.shared_l2_token_buffer.base, intermediate, capacity, tile),
+        activation_map(buffer.shared_l2_token_buffer.base, intermediate, capacity, store, true),
+        activation_map(buffer.shared_l2_token_buffer.base, intermediate, capacity, load),
         scale_map(buffer.shared_l2_sf_buffer.base, shared_scales, intermediate, 1),
         weight_map(shared.down, hidden_width, intermediate, 1, false),
         scale_map(shared.down_scales, hidden_width, intermediate, 1),
@@ -258,8 +265,8 @@ std::array<CUtensorMap, 18> maps(const FfnRank& rank, const dg::layout::MegaMoEB
 
 template <int Experts, int TopK, int Block> constexpr auto mega_kernel() {
     constexpr int ring = ring_tokens<Experts, TopK>();
-    constexpr int tile = Block / 2;
-    constexpr int stages = Block == 16 ? 11 : 10;
+    constexpr int tile = store_rows(Block);
+    constexpr int stages = (Block == full_block) ? 7 : 10 + static_cast<int>(Block == 16);
     return dg::sm100_fp8_fp4_mega_moe_impl<
         capacity, hidden_width, intermediate, Experts, 1, TopK, Block, 128, 128, tile, tile, 128,
         128, ring, scale_ring_tokens(ring), stages, hidden_width, 128, 128, 256, sm_count,
@@ -271,6 +278,9 @@ void set_shared_bytes(int bytes) {
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, bytes),
                "Configure DeepSeek MegaMoE target kernel");
     check_cuda(cudaFuncSetAttribute(mega_kernel<target_experts, 6, 32>(),
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes),
+               "Configure DeepSeek MegaMoE target kernel");
+    check_cuda(cudaFuncSetAttribute(mega_kernel<target_experts, 6, full_block>(),
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, bytes),
                "Configure DeepSeek MegaMoE target kernel");
     check_cuda(cudaFuncSetAttribute(mega_kernel<draft_experts, 3, 16>(),
@@ -288,6 +298,9 @@ void launch(const FfnRank& rank, const RankBuffer& buffer, const std::array<CUte
         draft ? mega_kernel<draft_experts, 3, 16>() : mega_kernel<target_experts, 6, 16>();
     const auto big =
         draft ? mega_kernel<draft_experts, 3, 32>() : mega_kernel<target_experts, 6, 32>();
+    auto kernel = slice.block == 32 ? big : small;
+    if (slice.block == full_block)
+        kernel = mega_kernel<target_experts, 6, full_block>();
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeClusterDimension;
     attr.val.clusterDim = {2, 1, 1};
@@ -301,11 +314,11 @@ void launch(const FfnRank& rank, const RankBuffer& buffer, const std::array<CUte
     auto* output = static_cast<__nv_bfloat16*>(rank.output);
     if (slice.rows != 0)
         output += static_cast<size_t>(slice.start) * hidden_width;
-    check_cuda(cudaLaunchKernelEx(&config, slice.block == 32 ? big : small,
-                                  static_cast<void*>(output), static_cast<int*>(nullptr),
-                                  slice.rows, peers, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
-                                  m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15], m[16],
-                                  m[17], static_cast<const uint8_t*>(buffer.domains.data())),
+    check_cuda(cudaLaunchKernelEx(&config, kernel, static_cast<void*>(output),
+                                  static_cast<int*>(nullptr), slice.rows, peers, m[0], m[1], m[2],
+                                  m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
+                                  m[13], m[14], m[15], m[16], m[17],
+                                  static_cast<const uint8_t*>(buffer.domains.data())),
                "Launch DeepSeek MegaMoE");
 }
 
@@ -576,7 +589,9 @@ void forward_megamoe(const std::array<FfnRank, dep_ranks>& ranks) {
     for (int start = 0; start < total; start += capacity) {
         const int largest = std::min(total - start, capacity);
         const bool wide = largest * dep_ranks * top_k > 10 * experts;
-        const int block = wide ? 32 : 16;
+        int block = wide ? 32 : 16;
+        if (experts == target_experts && largest == capacity)
+            block = full_block;
         std::array<int, dep_ranks> rows{};
         for (int i = 0; i < dep_ranks; ++i) {
             const auto& rank = ranks[i];
@@ -584,7 +599,7 @@ void forward_megamoe(const std::array<FfnRank, dep_ranks>& ranks) {
             const auto buffer = layout(buffers[i]->data.data(), experts);
             rows[i] = std::clamp(rank.rows - start, 0, capacity);
             if (previous_block != block)
-                descriptors[i] = maps(rank, buffer, block / 2);
+                descriptors[i] = maps(rank, buffer, block);
             if (rows[i] != 0)
                 stage(rank, buffer, {start, rows[i], block}, routing[i]);
         }

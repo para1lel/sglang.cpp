@@ -84,11 +84,9 @@ void allocate_scratch(RankScratch& scratch, int device, const std::vector<uint32
     scratch.routes.reserve(device, max_ids * sizeof(uint32_t));
     scratch.requests.reserve(device, SGLANG_DEP_RANKS * max_ids * sizeof(uint32_t));
     scratch.gathered.reserve(device, tile_rows * engram_input_width * bf16_bytes);
-    if (tile_rows >= packed_projection_min_rows) {
-        const auto packed_rows = std::min(tile_rows, size_t{packed_projection_max_rows});
-        scratch.projection_packed.reserve(
-            device, packed_rows * (engram_input_width + projection_scale_columns));
-    }
+    const auto packed_rows = std::min(tile_rows, size_t{packed_projection_max_rows});
+    const size_t packed_bytes = packed_rows * (engram_input_width + projection_scale_columns);
+    scratch.projection_packed.reserve(device, packed_bytes);
     scratch.projected.reserve(device, tile_rows * projection_width * bf16_bytes);
     const DeviceGuard guard(device);
     check_cuda(cudaMemcpy(scratch.token_map.data(), map.data(), scratch.token_map.size(),
@@ -192,9 +190,6 @@ cudaError_t project_engram(const RankScratch& scratch, Matrix projection, int ro
                            cudaStream_t stream) {
     const auto* input = static_cast<const uint16_t*>(scratch.gathered.data());
     auto* output = static_cast<uint16_t*>(scratch.projected.data());
-    if (rows < packed_projection_min_rows) {
-        return linear(input, projection, output, rows, Scalar::bf16, Scalar::bf16, stream);
-    }
     auto* packed = static_cast<uint8_t*>(scratch.projection_packed.data());
     for (int first = 0; first < rows;) {
         const int remaining = rows - first;

@@ -26,7 +26,7 @@ Run `sglang-server --help` to list launch options for the packages selected by t
 
 ### Request targets and framing
 
-Send an HTTP/1.1 origin-form request with one nonempty `Host` header. The reader splits the target at the first literal `?`, keeps the original query and decodes the path once, preserving `+`. It accepts up to 8 KiB of headers and a 2 MiB body with a valid `Content-Length`. It rejects `Transfer-Encoding`, `Content-Encoding` and `Expect`. The read deadline is five seconds. At capacity a new connection can replace a reader idle for at least 250 ms. The provider supplies the incomplete-reader limit and route-specific header checks. [Request parsing](../src/http.cpp#L222-L289)<!-- prefix: "Request pars" --> · [Reader limits](../src/http.cpp#L26-L29)<!-- prefix: "constexpr st" -->
+Send an HTTP/1.1 origin-form request with one nonempty `Host` header. The reader splits the target at the first literal `?`, keeps the original query and decodes the path once, preserving `+`. It accepts up to 8 KiB of headers and a 2 MiB body with a valid `Content-Length`. It rejects `Transfer-Encoding`, `Content-Encoding` and `Expect`. The read deadline is five seconds. At capacity a new connection can replace a reader idle for at least 250 ms. The provider supplies the incomplete-reader limit and route-specific header checks. The TCP listen backlog uses that reader limit with a minimum of 16. [Request parsing](../src/http.cpp#L222-L289)<!-- prefix: "Request pars" --> · [Reader limits](../src/http.cpp#L26-L29)<!-- prefix: "constexpr st" --> · [Listener backlog](../src/http_control.cpp#L359-L394)<!-- prefix: "int Transpor" -->
 
 The reader can hold admission for a socket before its headers are complete, so an incomplete read can pin the old application until its normal deadline. During drain, one extra reader serves only readiness and runtime probes. Recognized probes release any admission they acquired without counting as application traffic. [Saturated-reader verification](#verification)
 
@@ -34,7 +34,7 @@ The application receives borrowed byte spans and a socket descriptor owned by th
 
 ### Readiness
 
-Send `GET /ready` with an empty body. HTTP 200 with `{"ready":true}` indicates an active application with either no readiness callback or a successful one. HTTP 503 includes `{"ready":false,"reason":"..."}`. The reason is `offline`, `draining` or `stopping` when service control has closed admission, `http_unavailable` when there is no usable application, or `worker_failed` when the application reports it is unready. [Readiness handler](../src/http_control.cpp#L521-L545)<!-- prefix: "void Transpo" --> · [Qwen health and generation probes](../../api-protocols/docs/http-server.md#health-and-readiness)
+Send `GET /ready` with an empty body. HTTP 200 with `{"ready":true}` indicates an active application with either no readiness callback or a successful one. HTTP 503 includes `{"ready":false,"reason":"..."}`. The reason is `offline`, `draining` or `stopping` when service control has closed admission, `http_unavailable` when there is no usable application, or `worker_failed` when the application reports it is unready. [Readiness handler](../src/http_control.cpp#L527-L551)<!-- prefix: "void Transpo" --> · [Qwen health and generation probes](../../api-protocols/docs/http-server.md#health-and-readiness)
 
 ### Load, drain and replace
 
@@ -67,7 +67,7 @@ curl -i http://127.0.0.1:17384/ready
 
 ### Real-traffic feedback
 
-Send `GET /_runtime` with an empty body. The response includes `state` (`offline`, `active`, `draining` or `stopping`), `epoch` (an integer or `null`), installed package identities and `active_requests` for the current epoch. The `epochs` array retains observations across updates while the telemetry package stays running. Replacing telemetry starts a new history. Reload errors go to standard error. [Runtime response](../src/http_control.cpp#L547-L585)<!-- prefix: "void Transpo" --> · [Telemetry contract](../../telemetry/docs/README.md)
+Send `GET /_runtime` with an empty body. The response includes `state` (`offline`, `active`, `draining` or `stopping`), `epoch` (an integer or `null`), installed package identities and `active_requests` for the current epoch. The `epochs` array retains observations across updates while the telemetry package stays running. Replacing telemetry starts a new history. Reload errors go to standard error. [Runtime response](../src/http_control.cpp#L553-L591)<!-- prefix: "void Transpo" --> · [Telemetry contract](../../telemetry/docs/README.md)
 
 | Field per epoch | Meaning |
 | --- | --- |

@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -377,6 +378,11 @@ int Transport::open(const SglangCompositionV1& composition, SglangErrorV1* error
         const std::scoped_lock lock(mutex_);
         if (failed_.load()) {
             return fail(error, "HTTP listener has failed");
+        }
+        const auto backlog = std::max(capacity, minimum_listen_backlog);
+        if (backlog != std::max(reader_capacity_.load(), minimum_listen_backlog) &&
+            listen(listener_.get(), backlog) < 0) {
+            return fail(error, "Cannot set HTTP listener backlog");
         }
         endpoint_ = endpoint;
         reader_capacity_.store(capacity);

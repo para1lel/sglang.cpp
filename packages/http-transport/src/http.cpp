@@ -590,7 +590,7 @@ FileDescriptor listen_http(int port) {
     address.sin_port = htons(static_cast<std::uint16_t>(port));
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
-        listen(listener.get(), 16) < 0) {
+        listen(listener.get(), minimum_listen_backlog) < 0) {
         socket_error("Listen on 127.0.0.1");
     }
     return listener;

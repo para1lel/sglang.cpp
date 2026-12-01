@@ -14,6 +14,7 @@
 namespace sglang::http_transport {
 
 using HttpClock = std::chrono::steady_clock;
+inline constexpr int minimum_listen_backlog = 16;
 
 class FileDescriptor {
   public:

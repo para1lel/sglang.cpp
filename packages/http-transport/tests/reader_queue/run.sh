@@ -32,7 +32,7 @@ cat > "$out/reader-queue.runtime.json" <<'EOF'
 }
 EOF
 if [[ $# -eq 0 ]]; then
-    set -- --cache-off --cache-on --reader-failure --worker-failure --flush
+    set -- --cache-off --cache-on --reader-failure --worker-failure --flush --listen-backlog
 fi
 for mode; do
     timeout 20s "$out/reader-queue" "$mode"

@@ -129,7 +129,9 @@ cudaError_t linear_bf16(const void* input, Matrix weight, void* output, int32_t 
     const auto pointers = reinterpret_cast<uintptr_t>(input) |
                           reinterpret_cast<uintptr_t>(weight.data) |
                           reinterpret_cast<uintptr_t>(output);
-    if (rows < 128 || rows > 65535 * 16 || weight.format != WeightFormat::bf16 ||
+    const auto min_rows =
+        weight.rows == columns && output_type == Scalar::bf16 ? expert_tensor_min_rows : 128;
+    if (rows < min_rows || rows > 65535 * 16 || weight.format != WeightFormat::bf16 ||
         weight.cols != 5120 || weight.rows <= 0 || weight.rows % columns != 0 ||
         (pointers & 31U) != 0 || input == nullptr || weight.data == nullptr || output == nullptr) {
         return linear(input, weight, output, rows, Scalar::bf16, output_type, stream);

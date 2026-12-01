@@ -103,6 +103,17 @@ cudaError_t linear_prefill_mxfp8(const void* input, Matrix weight, void* output,
                                  uint8_t* packed, uint8_t* scales, cudaStream_t stream);
 cudaError_t linear_prefill_mxfp8_wide(const void* input, Matrix weight, void* output, int32_t rows,
                                       uint8_t* packed, uint8_t* scales, cudaStream_t stream);
+
+inline constexpr int32_t compact_projection_pair_rows = 32;
+
+struct Bf16Projection {
+    Matrix weight;
+    void* output;
+};
+
+cudaError_t linear_pair_mxfp8(const void* input, Bf16Projection first, Bf16Projection second,
+                              int32_t rows, uint8_t* packed, uint8_t* scales, cudaStream_t stream);
+
 cudaError_t linear_experts(const void* input, const Matrix* weights, void* output,
                            const ExpertTile* jobs, int32_t job_count, int32_t columns, bool tensor,
                            cudaStream_t stream);

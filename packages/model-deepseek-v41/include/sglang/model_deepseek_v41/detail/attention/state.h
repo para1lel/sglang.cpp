@@ -229,7 +229,7 @@ struct TargetAttentionState {
     const AttentionMetadata<QuerySpan>& query_spans(int32_t layer, int32_t ratio) const noexcept;
     void forward(int32_t layer, const void* input, void* output, cudaStream_t stream);
     void build_window(int32_t layer, const AttentionPlan& batch, const void* input,
-                      cudaStream_t stream);
+                      cudaStream_t stream, void* query = nullptr);
     void append_cache(int32_t owner, const void* input, cudaStream_t stream);
     void project_fresh(const void* input, Matrix weight, float* output, cudaStream_t stream);
     void pool_pairs(const AttentionWeights& weights, AttentionOwner& owner, const void* input,

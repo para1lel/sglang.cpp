@@ -15,7 +15,7 @@ constexpr int32_t compressor_blas_max_rows = 32768;
 }
 
 void TargetAttentionState::build_window(int32_t layer, const AttentionPlan& batch,
-                                        const void* input, cudaStream_t stream) {
+                                        const void* input, cudaStream_t stream, void* query) {
     constexpr int32_t minimum_tail_rows = 64;
     const auto& weights = layers[layer];
     const auto count = batch.rows();
@@ -23,20 +23,27 @@ void TargetAttentionState::build_window(int32_t layer, const AttentionPlan& batc
         batch.retained_rows.empty() ? attention_projection_tile_rows(count) : attention_tile_rows;
     auto* kv = static_cast<uint8_t*>(work.attended.data());
     const auto* rope = frequencies(cache_owner(layer));
-    const auto* source = static_cast<const uint8_t*>(input);
-    for (int32_t row = 0; row < count;) {
-        const auto remaining = count - row;
-        const auto rows =
-            remaining <= tile ? remaining : std::min(tile, remaining - minimum_tail_rows);
-        const auto offset = static_cast<size_t>(row) * bf16_bytes;
-        const WideProjectionBatch projection{
-            source + (offset * hidden_width),
-            kv + (offset * head_width),
-            rows,
-            stream,
-        };
-        project_prefill(weights.window_kv, projection, wide_weights[layer].window_kv);
-        row += rows;
+    if (query != nullptr) {
+        check_cuda(linear_pair_mxfp8(input, {weights.query_a, query}, {weights.window_kv, kv},
+                                     count, static_cast<uint8_t*>(work.projection_packed.data()),
+                                     static_cast<uint8_t*>(work.projection_scales.data()), stream),
+                   "Project target query rank and sliding-window KV");
+    } else {
+        const auto* source = static_cast<const uint8_t*>(input);
+        for (int32_t row = 0; row < count;) {
+            const auto remaining = count - row;
+            const auto rows =
+                remaining <= tile ? remaining : std::min(tile, remaining - minimum_tail_rows);
+            const auto offset = static_cast<size_t>(row) * bf16_bytes;
+            const WideProjectionBatch projection{
+                source + (offset * hidden_width),
+                kv + (offset * head_width),
+                rows,
+                stream,
+            };
+            project_prefill(weights.window_kv, projection, wide_weights[layer].window_kv);
+            row += rows;
+        }
     }
     check_cuda(rms_norm(kv, weights.window_norm, kv, count, head_width, rms_epsilon, stream),
                "Normalize target sliding-window KV");

@@ -22,6 +22,11 @@ constexpr int scale_columns = columns / scale_group;
 constexpr int threads = 128;
 constexpr int prefill_rows = 128;
 
+template <int Rows> constexpr int standard_stage_count = Rows == prefill_rows ? 3 : 4;
+
+template <int Rows, bool CompactOutput = false>
+constexpr int stage_count = CompactOutput ? 8 : standard_stage_count<Rows>;
+
 struct Operands {
     const uint8_t* values;
     const uint8_t* scales;
@@ -82,18 +87,23 @@ struct TensorMaps {
     CUtensorMap weights;
 };
 
+struct OperandMaps {
+    const CUtensorMap* activations;
+    const CUtensorMap* weights;
+};
+
 template <int Rows>
-__device__ void stage_operands(Stage<Rows>& stage, const TensorMaps& maps, unsigned barrier,
-                               Tile tile, int k) {
+__device__ void stage_operands(Stage<Rows>& stage, OperandMaps maps, unsigned barrier, Tile tile,
+                               int k) {
     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2, %3, %4}], [%5];" ::"r"(
                      static_cast<unsigned>(__cvta_generic_to_shared(stage.activation))),
-                 "l"(&maps.activations), "r"(k), "r"(tile.group), "r"(tile.row), "r"(barrier)
+                 "l"(maps.activations), "r"(k), "r"(tile.group), "r"(tile.row), "r"(barrier)
                  : "memory");
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2, %3}], [%4];" ::"r"(
                      static_cast<unsigned>(__cvta_generic_to_shared(stage.weight))),
-                 "l"(&maps.weights), "r"(k), "r"(tile.column), "r"(barrier)
+                 "l"(maps.weights), "r"(k), "r"(tile.column), "r"(barrier)
                  : "memory");
 }
 
@@ -228,19 +238,10 @@ __device__ void store_split(unsigned tmem, Operands operands, Matrix weight, Til
 }
 
 template <int Rows, bool Quantize, bool CompactOutput = false, int Slices = 1>
-__global__ __launch_bounds__(threads) void project(const __grid_constant__ TensorMaps maps,
-                                                   Operands operands, Matrix weight, int rows) {
-    constexpr int standard_stages = Rows == prefill_rows ? 3 : 4;
-    constexpr int stages = CompactOutput ? 8 : standard_stages;
-    __shared__ Stage<Rows> buffers[stages];
-    __shared__ Pipeline pipeline;
-    const auto groups = static_cast<int>(gridDim.z);
-    const auto group = static_cast<int>(blockIdx.z);
-    const int group_columns = weight.rows / groups;
-    const int row = static_cast<int>(blockIdx.y) * Rows;
-    const auto slice = static_cast<int>(blockIdx.x) % Slices;
-    const int column = (group * group_columns) + (static_cast<int>(blockIdx.x) / Slices * columns);
-    const Tile tile{row, rows, column, (group + 1) * group_columns, group, groups};
+__device__ void project_tile(OperandMaps maps, Operands operands, Matrix weight, Tile tile,
+                             Stage<Rows> (&buffers)[stage_count<Rows, CompactOutput>],
+                             Pipeline& pipeline, int slice = 0) {
+    constexpr int stages = stage_count<Rows, CompactOutput>;
     constexpr int compact_columns = CompactOutput ? 128 : 64;
     constexpr int tmem_columns = Rows == prefill_rows ? 256 : compact_columns;
     const unsigned barrier = __cvta_generic_to_shared(&pipeline.barrier);
@@ -307,6 +308,44 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
     }
 }
 
+template <int Rows, bool Quantize, bool CompactOutput = false, int Slices = 1>
+__global__ __launch_bounds__(threads) void project(const __grid_constant__ TensorMaps maps,
+                                                   Operands operands, Matrix weight, int rows) {
+    __shared__ Stage<Rows> buffers[stage_count<Rows, CompactOutput>];
+    __shared__ Pipeline pipeline;
+    const auto groups = static_cast<int>(gridDim.z);
+    const auto group = static_cast<int>(blockIdx.z);
+    const int group_columns = weight.rows / groups;
+    const int row = static_cast<int>(blockIdx.y) * Rows;
+    const auto slice = static_cast<int>(blockIdx.x) % Slices;
+    const int column = (group * group_columns) + (static_cast<int>(blockIdx.x) / Slices * columns);
+    const Tile tile{row, rows, column, (group + 1) * group_columns, group, groups};
+    project_tile<Rows, Quantize, CompactOutput, Slices>(
+        {&maps.activations, &maps.weights}, operands, weight, tile, buffers, pipeline, slice);
+}
+
+struct JoinedWeights {
+    CUtensorMap second_map;
+    Bf16Projection first;
+    Bf16Projection second;
+};
+
+template <int Rows>
+__global__ __launch_bounds__(threads) void project_pair(const __grid_constant__ TensorMaps maps,
+                                                        const __grid_constant__ JoinedWeights pair,
+                                                        Operands operands, int rows) {
+    __shared__ Stage<Rows> buffers[stage_count<Rows>];
+    __shared__ Pipeline pipeline;
+    const auto column = static_cast<int>(blockIdx.x) * columns;
+    const bool first = column < pair.first.weight.rows;
+    const auto projection = first ? pair.first : pair.second;
+    const auto offset = first ? column : column - pair.first.weight.rows;
+    const Tile tile{0, rows, offset, projection.weight.rows, 0, 1};
+    const OperandMaps operands_maps{&maps.activations, first ? &maps.weights : &pair.second_map};
+    operands.bf16 = static_cast<__nv_bfloat16*>(projection.output);
+    project_tile<Rows, false>(operands_maps, operands, projection.weight, tile, buffers, pipeline);
+}
+
 PFN_cuTensorMapEncodeTiled_v12000 get_encoder() {
     void* symbol = nullptr;
     const auto status = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &symbol, 12000,
@@ -355,16 +394,11 @@ __global__ void quantize_prefill(PrefillInput prefill, int64_t groups) {
     }
 }
 
-template <int Rows, bool CompactOutput = false, int Slices = 1>
-std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
-                                       cudaStream_t stream, PrefillInput prefill = PrefillInput{}) {
-    static const auto encode = get_encoder();
-    if (encode == nullptr) {
-        return std::nullopt;
-    }
+template <int Rows>
+bool encode_activations(PFN_cuTensorMapEncodeTiled_v12000 encode, CUtensorMap& map, uint8_t* values,
+                        Shape shape, int32_t reduction) {
     const auto [rows, groups] = shape;
-    const auto width = static_cast<cuuint64_t>(weight.cols);
-    TensorMaps maps{};
+    const auto width = static_cast<cuuint64_t>(reduction);
     const cuuint64_t a_shape[]{
         width,
         static_cast<cuuint64_t>(groups),
@@ -373,33 +407,52 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
     const cuuint64_t a_stride[]{width, width * static_cast<cuuint64_t>(groups)};
     const cuuint32_t a_tile[]{depth, 1, Rows};
     const cuuint32_t strides[]{1, 1, 1};
-    const auto activation_address = reinterpret_cast<CUdeviceptr>(operands.values);
-    if (encode(&maps.activations, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3,
-               reinterpret_cast<void*>(activation_address), a_shape, a_stride, a_tile, strides,
-               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-               CU_TENSOR_MAP_L2_PROMOTION_NONE,
-               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+    return encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, values, a_shape, a_stride, a_tile,
+                  strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                  CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+bool encode_weight(PFN_cuTensorMapEncodeTiled_v12000 encode, CUtensorMap& map, Matrix weight) {
+    const auto width = static_cast<cuuint64_t>(weight.cols);
+    const cuuint64_t shape[]{width, static_cast<cuuint64_t>(weight.rows)};
+    const cuuint64_t stride[]{width};
+    const cuuint32_t tile[]{depth, columns};
+    const cuuint32_t strides[]{1, 1};
+    const auto address = reinterpret_cast<CUdeviceptr>(weight.data);
+    return encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, reinterpret_cast<void*>(address), shape,
+                  stride, tile, strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+cudaError_t pack_activation(PrefillInput prefill, int64_t values, cudaStream_t stream) {
+    constexpr int quantize_threads = 256;
+    constexpr int64_t values_per_block = static_cast<int64_t>(quantize_threads) * 4;
+    const auto blocks = ((values - 1) / values_per_block) + 1;
+    quantize_prefill<<<blocks, quantize_threads, 0, stream>>>(prefill, values / scale_group);
+    return cudaGetLastError();
+}
+
+template <int Rows, bool CompactOutput = false, int Slices = 1>
+std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
+                                       cudaStream_t stream, PrefillInput prefill = PrefillInput{}) {
+    static const auto encode = get_encoder();
+    TensorMaps maps{};
+    const auto address = reinterpret_cast<CUdeviceptr>(operands.values);
+    if (encode == nullptr ||
+        !encode_activations<Rows>(encode, maps.activations, reinterpret_cast<uint8_t*>(address),
+                                  shape, weight.cols) ||
+        !encode_weight(encode, maps.weights, weight)) {
         return std::nullopt;
     }
-    const cuuint64_t w_shape[]{width, static_cast<cuuint64_t>(weight.rows)};
-    const cuuint32_t w_tile[]{depth, columns};
-    const auto weight_address = reinterpret_cast<CUdeviceptr>(weight.data);
-    if (encode(&maps.weights, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2,
-               reinterpret_cast<void*>(weight_address), w_shape, a_stride, w_tile, strides,
-               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-               CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-        return std::nullopt;
-    }
+    const auto [rows, groups] = shape;
     const auto columns_per_group = weight.rows / groups;
     const dim3 grid(((columns_per_group - 1) / columns) + 1, ((rows - 1) / Rows) + 1, groups);
     if (prefill.input != nullptr) {
-        constexpr int quantize_threads = 256;
-        constexpr int64_t values_per_block = static_cast<int64_t>(quantize_threads) * 4;
-        const auto values = static_cast<int64_t>(rows) * weight.cols;
-        const auto blocks = ((values - 1) / values_per_block) + 1;
-        quantize_prefill<<<blocks, quantize_threads, 0, stream>>>(prefill, values / scale_group);
-        if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+        if (const auto status =
+                pack_activation(prefill, static_cast<int64_t>(rows) * weight.cols, stream);
+            status != cudaSuccess) {
             return status;
         }
     }
@@ -420,6 +473,43 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
             <<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     }
     return cudaGetLastError();
+}
+
+template <int Rows>
+std::optional<cudaError_t> launch_pair(PrefillInput source, Bf16Projection first,
+                                       Bf16Projection second, int rows, cudaStream_t stream) {
+    static const auto encode = get_encoder();
+    TensorMaps maps{};
+    JoinedWeights pair{{}, first, second};
+    if (encode == nullptr ||
+        !encode_activations<Rows>(encode, maps.activations, source.packed, {rows, 1},
+                                  first.weight.cols) ||
+        !encode_weight(encode, maps.weights, first.weight) ||
+        !encode_weight(encode, pair.second_map, second.weight)) {
+        return std::nullopt;
+    }
+    if (const auto status =
+            pack_activation(source, static_cast<int64_t>(rows) * first.weight.cols, stream);
+        status != cudaSuccess) {
+        return status;
+    }
+    const auto blocks = (first.weight.rows / columns) + (second.weight.rows / columns);
+    const Operands operands{source.packed, source.scales, nullptr, nullptr, nullptr};
+    project_pair<Rows><<<blocks, threads, 0, stream>>>(maps, pair, operands, rows);
+    return cudaGetLastError();
+}
+
+std::optional<cudaError_t> joined(const void* input, Bf16Projection first, Bf16Projection second,
+                                  int32_t rows, uint8_t* packed, uint8_t* scales,
+                                  cudaStream_t stream) {
+    const PrefillInput source{static_cast<const __nv_bfloat16*>(input), packed, scales};
+    if (rows <= 8) {
+        return launch_pair<8>(source, first, second, rows, stream);
+    }
+    if (rows <= 16) {
+        return launch_pair<16>(source, first, second, rows, stream);
+    }
+    return launch_pair<32>(source, first, second, rows, stream);
 }
 }
 
@@ -478,7 +568,6 @@ extern std::optional<cudaError_t> prefill(const void* input, Matrix weight, void
     }
     return launch_tile<prefill_rows>(operands, weight, shape, stream, source);
 }
-
 }
 
 namespace sglang::deepseek_v41 {
@@ -509,6 +598,34 @@ cudaError_t linear_prefill_mxfp8(const void* input, Matrix weight, void* output,
                                  uint8_t* packed, uint8_t* scales, cudaStream_t stream) {
     constexpr int32_t maximum_rows = 256;
     return prefill_projection(input, weight, output, rows, packed, scales, stream, maximum_rows);
+}
+
+cudaError_t linear_pair_mxfp8(const void* input, Bf16Projection first, Bf16Projection second,
+                              int32_t rows, uint8_t* packed, uint8_t* scales, cudaStream_t stream) {
+    constexpr int32_t tile = 128;
+    const auto can_join = [](Bf16Projection projection) {
+        const auto& weight = projection.weight;
+        return weight.rows > 0 && weight.rows % tile == 0 && weight.cols >= tile &&
+               weight.cols % tile == 0 && weight.format == WeightFormat::mxfp8 &&
+               projection.output != nullptr && weight.data != nullptr && weight.scales != nullptr &&
+               reinterpret_cast<uintptr_t>(weight.scales) % sizeof(unsigned) == 0;
+    };
+    if (rows > 0 && rows <= compact_projection_pair_rows &&
+        first.weight.cols == second.weight.cols && input != nullptr && packed != nullptr &&
+        scales != nullptr && reinterpret_cast<uintptr_t>(input) % sizeof(uint2) == 0 &&
+        reinterpret_cast<uintptr_t>(scales) % sizeof(unsigned) == 0 && can_join(first) &&
+        can_join(second)) {
+        if (const auto status =
+                packed_pipeline::joined(input, first, second, rows, packed, scales, stream)) {
+            return *status;
+        }
+    }
+    if (const auto status =
+            linear_prefill_mxfp8(input, first.weight, first.output, rows, packed, scales, stream);
+        status != cudaSuccess) {
+        return status;
+    }
+    return linear_prefill_mxfp8(input, second.weight, second.output, rows, packed, scales, stream);
 }
 
 cudaError_t linear_prefill_mxfp8_wide(const void* input, Matrix weight, void* output, int32_t rows,

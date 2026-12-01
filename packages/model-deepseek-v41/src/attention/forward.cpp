@@ -418,24 +418,30 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
     if (layer < 0 || layer >= target_layers)
         throw std::invalid_argument("Invalid target attention layer");
     const DeviceGuard guard(device);
+    const auto& weights = layers[layer];
+    auto* normalized = static_cast<uint8_t*>(work.query_a.data());
+    const bool compact = !batch.retained_rows.empty();
     const auto owner = cache_owner(layer);
     const int32_t top_k =
         owner < 0 ? 0 : std::min(max_index_topk, batch.max_visible[cache_ratio(owner) - 1]);
-    if (layer != candidate_layer || upper.rows() == 0) {
-        build_window(layer, batch, input, stream);
+    const bool write_window = layer != candidate_layer || upper.rows() == 0;
+    const bool joined =
+        write_window && !compact && rows <= compact_projection_pair_rows &&
+        (rows >= prefill_projection_min_rows || plan.rows() < prefill_projection_min_rows) &&
+        weights.query_a.format == WeightFormat::mxfp8 &&
+        weights.window_kv.format == WeightFormat::mxfp8;
+    if (write_window) {
+        build_window(layer, batch, input, stream, joined ? normalized : nullptr);
         if (owner >= 0 && layer == kv_owner_layers[owner])
             append_cache(owner, input, stream);
     }
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     gather_cache({layer, owner, top_k}, stream);
 #endif
-    const bool compact = !batch.retained_rows.empty();
     const auto projection_tile =
         compact ? attention_tile_rows : attention_projection_tile_rows(rows);
-    const auto& weights = layers[layer];
     const auto& packed_weights = wide_weights[layer];
     auto* query = static_cast<uint8_t*>(work.query_b.data());
-    auto* normalized = static_cast<uint8_t*>(work.query_a.data());
     const auto* source = static_cast<const uint8_t*>(input);
     auto* destination = static_cast<uint8_t*>(output);
     const auto tail = plan.rows() % attention_tile_rows;
@@ -461,8 +467,15 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
             projected_rows -= tail;
         }
         const auto offset = static_cast<size_t>(first) * hidden_width * bf16_bytes;
-        project_prefill(weights.query_a, {source + offset, normalized, projected_rows, stream},
-                        packed_weights.query_a);
+        if (!joined) {
+            const WideProjectionBatch projection{
+                source + offset,
+                normalized,
+                projected_rows,
+                stream,
+            };
+            project_prefill(weights.query_a, projection, packed_weights.query_a);
+        }
         check_cuda(rms_norm(normalized, weights.query_norm, normalized, projected_rows, query_rank,
                             rms_epsilon, stream),
                    "Normalize target query rank");

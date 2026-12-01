@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from http import HTTPStatus
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -157,6 +158,43 @@ DSML_IDS = [
 ]
 REASONING_IDS = [*DSML_IDS[:7], 1]
 ANSWER_IDS = [3287, 1]
+SCORE_PROMPT = [
+    41174,
+    270,
+    8205,
+    28,
+    223,
+    19,
+    14,
+    223,
+    20,
+    14,
+    223,
+    21,
+    14,
+    223,
+    22,
+    14,
+    223,
+    23,
+    14,
+    223,
+    24,
+    14,
+    223,
+    25,
+    14,
+    223,
+    26,
+    14,
+    223,
+    27,
+    14,
+    223,
+    553,
+    14,
+]
+SCORE_OUTPUT_IDS = [20, 21, 22, 23, 24, 25, 26]
 TOOL = {
     "type": "function",
     "function": {
@@ -354,6 +392,74 @@ def check_scripted_chat(port: int) -> None:
         assert cached(usage) == final["usage"]["prompt_tokens"] // CACHE_PAGE * CACHE_PAGE, usage
 
 
+def check_score_frame(frame: dict, prompt: list[int], top: int | None) -> None:
+    meta = frame["meta_info"]
+    output_ids = frame["output_ids"]
+    assert meta["completion_tokens"] == len(output_ids), frame
+    if top is None:
+        assert not any("logprob" in name for name in meta), frame
+        return
+    assert meta["output_token_logprobs_length"] == len(output_ids), frame
+    for side, ids in (("input", prompt), ("output", output_ids)):
+        scores = meta[f"{side}_token_logprobs"]
+        assert [token for _, token, _ in scores] == ids, (side, scores, ids)
+        synthetic = int(side == "input" and bool(ids))
+        if synthetic:
+            assert scores[0] == [None, ids[0], None], scores
+        assert all(isfinite(value) and text is None for value, _, text in scores[synthetic:]), (
+            side,
+            scores,
+        )
+        top_key = f"{side}_top_logprobs"
+        if top == 0:
+            assert top_key not in meta, meta
+            continue
+        alternatives = meta[top_key]
+        assert len(alternatives) == len(ids), alternatives
+        if synthetic:
+            assert alternatives[0] is None, alternatives
+        for row in alternatives[synthetic:]:
+            assert len(row) == top, row
+            assert all(isfinite(value) and text is None for value, _, text in row), row
+
+
+def check_native_logprobs(port: int, *, scripted: bool) -> None:
+    cases = (
+        (SCORE_PROMPT, 0, 1, 7),
+        (SCORE_PROMPT, 31, 2, 0),
+        (SCORE_PROMPT, 33, 1, 0),
+        (SCORE_PROMPT, 34, 1, 1),
+        (SCORE_PROMPT, -1, 0, 1),
+        (SCORE_PROMPT, 0, None, 1),
+        (SCORE_PROMPT * 4, 0, 0, 0),
+    )
+    for ids, start, top, budget in cases:
+        params = {"max_new_tokens": budget, "temperature": 0, "ignore_eos": True}
+        if scripted:
+            params["sampling_seed"] = 33
+        body = {
+            "input_ids": ids,
+            "sampling_params": params,
+            "logprob_start_len": start,
+            "return_logprob": top is not None,
+            "top_logprobs_num": top,
+        }
+        prompt = ids[start:] if start >= 0 else []
+        status, final = send(port, "/generate", body)
+        assert status == HTTPStatus.OK, (start, top, final)
+        assert final["meta_info"]["prompt_tokens"] == len(ids), final
+        assert len(final["output_ids"]) == budget, final
+        assert final["meta_info"]["finish_reason"] == {"type": "length", "length": budget}
+        check_score_frame(final, prompt, top)
+        if start in (31, 33):
+            status, frames = send(port, "/generate", body | {"stream": True})
+            assert status == HTTPStatus.OK, (start, top, frames)
+            (terminal,) = frames
+            check_score_frame(terminal, prompt, top)
+            assert terminal["output_ids"] == [], terminal
+            assert terminal["meta_info"]["finish_reason"] == final["meta_info"]["finish_reason"]
+
+
 def check_payload_cap(port: int) -> None:
     payload = (
         f'{{"model":"{MODEL}","max_tokens":1,"prompt":['.encode()
@@ -386,6 +492,7 @@ def run(port: int, checkpoint: Path, *, scripted: bool) -> None:
     if scripted:
         check_scripted_chat(port)
     check_completions(port, scripted=scripted)
+    check_native_logprobs(port, scripted=scripted)
     check_payload_cap(port)
     print("DeepSeek-V4.1 checkpoint and ordinary HTTP API checks passed", flush=True)
 
@@ -405,7 +512,7 @@ def main() -> None:
         output = args.output_dir or Path(temporary)
         output.mkdir(parents=True, exist_ok=True)
         script = output / "generated-ids.txt"
-        scripts = {0: ANSWER_IDS, 31: REASONING_IDS, 32: DSML_IDS}
+        scripts = {0: ANSWER_IDS, 31: REASONING_IDS, 32: DSML_IDS, 33: SCORE_OUTPUT_IDS}
         script.write_text(
             "".join(" ".join(map(str, [seed, *ids])) + "\n" for seed, ids in scripts.items()),
             encoding="utf-8",

@@ -2,6 +2,7 @@
 
 #include "sglang/model_deepseek_v41/detail/dspark/device_verifier.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
+#include "sglang/model_deepseek_v41/detail/runtime.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/ffn/forward.h"
 #include "sglang/model_deepseek_v41/ffn/mhc.h"
@@ -89,17 +90,19 @@ struct ContextRange {
 };
 
 struct ContextScratch {
-    void reserve(int32_t device) {
-        constexpr auto rows = static_cast<size_t>(draft_window);
+    void reserve(int32_t device, size_t rows, bool batch) {
         joined.reserve(device, rows * draft_layers * hidden_width * bf16_bytes);
         projected.reserve(device, rows * hidden_width * bf16_bytes);
         kv.reserve(device, rows * head_width * bf16_bytes);
-        positions.reserve(device, draft_window * sizeof(int32_t));
-        slots.reserve(device, draft_window * sizeof(int64_t));
+        positions.reserve(device, rows * sizeof(int32_t));
+        slots.reserve(device, rows * sizeof(int64_t));
+        if (batch)
+            quantized.reserve(device, rows * draft_layers * hidden_width * sizeof(float));
     }
 
     size_t device_bytes() const noexcept {
-        return joined.size() + projected.size() + kv.size() + positions.size() + slots.size();
+        return joined.size() + projected.size() + kv.size() + positions.size() + slots.size() +
+               quantized.size();
     }
 
     DeviceBuffer joined;
@@ -107,6 +110,7 @@ struct ContextScratch {
     DeviceBuffer kv;
     DeviceBuffer positions;
     DeviceBuffer slots;
+    DeviceBuffer quantized;
 };
 
 struct WaveScratch {
@@ -247,7 +251,8 @@ struct DraftModelState {
             "upload DSpark rotary frequencies");
     }
 
-    void record(int32_t lane, int32_t first, std::array<const void*, 3> taps, int32_t count);
+    void record(std::span<const DraftContext> contexts);
+    void record_block(std::span<const DraftContext> contexts, size_t total, bool batch);
     void prepare(std::span<const DraftRequest> requests);
     void submit_inputs();
     void attend(int32_t layer);
@@ -289,43 +294,75 @@ struct DraftModelState {
     int32_t rows = 0;
 };
 
-void DraftModelState::record(int32_t lane, int32_t first, std::array<const void*, 3> taps,
-                             int32_t count) {
-    if (count == 0) {
-        return;
+void DraftModelState::record(std::span<const DraftContext> contexts) {
+    constexpr int small_limit = 8;
+    std::array<DraftContext, lane_limit> pending{};
+    size_t count = 0;
+    size_t total = 0;
+    for (const auto& item : contexts) {
+        if (item.count == 0)
+            continue;
+        const auto& recorded = context.at(item.lane);
+        if (item.count < 0 || item.count > draft_window || item.first < 0 ||
+            item.first > max_positions - item.count ||
+            (recorded.end >= 0 && recorded.end != item.first && item.count < draft_window)) {
+            throw std::invalid_argument("invalid DSpark committed context range");
+        }
+        if (item.count >= small_limit) {
+            record_block({&item, 1}, item.count, false);
+        } else {
+            pending[count++] = item;
+            total += item.count;
+        }
     }
-    auto& recorded = context.at(lane);
-    if (first < 0 || count < 0 || first > max_positions - count ||
-        (recorded.end >= 0 && recorded.end != first && count < draft_window)) {
-        throw std::invalid_argument("invalid DSpark committed context range");
-    }
-    const int32_t end = first + count;
-    const int32_t skip = std::max(count - draft_window, 0);
-    first += skip;
-    count -= skip;
-    for (auto& tap : taps) {
-        tap = static_cast<const uint16_t*>(tap) + (static_cast<size_t>(skip) * hidden_width);
-    }
-    context_work.reserve(device);
+    if (count != 0)
+        record_block({pending.data(), count}, total, true);
+}
+
+void DraftModelState::record_block(std::span<const DraftContext> contexts, size_t total,
+                                   bool batch) {
+    context_work.reserve(device, std::max(static_cast<size_t>(draft_window), total), batch);
     const auto& work = context_work;
-    check_cuda(draft_context_inputs(taps[0], taps[1], taps[2], work.joined.data(),
-                                    as<int32_t>(work.positions), as<int64_t>(work.slots), lane,
-                                    first, count, stream),
-               "assemble DSpark context taps");
-    project(work.joined.data(), main_projection, work.projected.data(), count, stream);
-    normalize(work.projected.data(), main_norm, work.projected.data(), count, hidden_width, stream);
+    size_t offset = 0;
+    for (const auto& [taps, lane, first, count] : contexts) {
+        check_cuda(
+            draft_context_inputs(taps[0], taps[1], taps[2],
+                                 as<uint16_t>(work.joined) + (offset * draft_layers * hidden_width),
+                                 as<int32_t>(work.positions) + offset,
+                                 as<int64_t>(work.slots) + offset, lane, first, count, stream),
+            "assemble DSpark context taps");
+        offset += count;
+    }
+    const auto rows = static_cast<int32_t>(total);
+    if (batch) {
+        check_cuda(draft_project_context(work.joined.data(), main_projection, work.projected.data(),
+                                         as<float>(work.quantized), rows, stream),
+                   "project batched DSpark context taps");
+    } else {
+        project(work.joined.data(), main_projection, work.projected.data(), rows, stream);
+    }
+    normalize(work.projected.data(), main_norm, work.projected.data(), rows, hidden_width, stream);
     for (const auto& stage : stages) {
-        project(work.projected.data(), stage.wkv, work.kv.data(), count, stream);
-        normalize(work.kv.data(), stage.kv_norm, work.kv.data(), count, head_width, stream);
-        check_cuda(rope(work.kv.data(), as<float>(frequencies), as<int32_t>(work.positions), count,
+        offset = 0;
+        for (const auto& item : contexts) {
+            project(as<uint16_t>(work.projected) + (offset * hidden_width), stage.wkv,
+                    as<uint16_t>(work.kv) + (offset * head_width), item.count, stream);
+            offset += item.count;
+        }
+        normalize(work.kv.data(), stage.kv_norm, work.kv.data(), rows, head_width, stream);
+        check_cuda(rope(work.kv.data(), as<float>(frequencies), as<int32_t>(work.positions), rows,
                         1, head_width, rotary_width, false, stream),
                    "rotate DSpark context keys");
-        check_cuda(pack(work.kv.data(), as<int64_t>(work.slots), as<uint8_t>(stage.ring), count,
+        check_cuda(pack(work.kv.data(), as<int64_t>(work.slots), as<uint8_t>(stage.ring), rows,
                         CacheFormat::swa_mxfp8, stream),
                    "store DSpark committed context keys");
     }
-    const int32_t earliest = recorded.end == first ? recorded.first : first;
-    recorded = {std::max(earliest, end - draft_window), end};
+    for (const auto& item : contexts) {
+        auto& recorded = context[item.lane];
+        const int32_t end = item.first + item.count;
+        const int32_t earliest = recorded.end == item.first ? recorded.first : item.first;
+        recorded = {std::max(earliest, end - draft_window), end};
+    }
 }
 
 void DraftModelState::prepare(std::span<const DraftRequest> requests) {
@@ -548,10 +585,9 @@ bool DraftModel::ready(int32_t lane, int32_t anchor_position) const {
     return state_->context.at(lane).ready(anchor_position);
 }
 
-void DraftModel::record_context(int32_t lane, int32_t first_position,
-                                std::array<const void*, 3> taps, int32_t rows) {
+void DraftModel::record_context(std::span<const DraftContext> contexts) {
     const DeviceGuard guard(state_->device);
-    state_->record(lane, first_position, taps, rows);
+    state_->record(contexts);
 }
 
 size_t DraftModel::device_bytes() const noexcept {

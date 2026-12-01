@@ -2,6 +2,7 @@
 
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
+#include "sglang/model_deepseek_v41/detail/runtime.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
 #include "sglang/model_deepseek_v41/detail/shifted_mhc.h"
 #include "sglang/model_deepseek_v41/detail/wide_mhc.h"
@@ -501,6 +502,8 @@ void RankState::commit(std::span<const int32_t> ends, std::span<const TargetCont
     attention.commit(ends, stream.get());
     if (!draft)
         return;
+    std::array<DraftContext, lane_limit> pending{};
+    size_t count = 0;
     for (const auto& context : contexts) {
         if (context.count == 0)
             continue;
@@ -509,9 +512,14 @@ void RankState::commit(std::span<const int32_t> ends, std::span<const TargetCont
         std::array<const void*, 3> views{};
         for (size_t tap = 0; tap < views.size(); ++tap)
             views[tap] = static_cast<const uint8_t*>(taps[tap].data()) + (retained * row_bytes);
-        draft->record_context(context.lane, context.position + skipped, views,
-                              context.count - skipped);
+        pending[count++] = {
+            views,
+            context.lane,
+            context.position + skipped,
+            context.count - skipped,
+        };
     }
+    draft->record_context({pending.data(), count});
 }
 
 size_t RankState::device_bytes() const noexcept {

@@ -11,6 +11,13 @@ namespace sglang::deepseek_v41 {
 struct FfnWorkspace;
 struct DraftModelState;
 
+struct DraftContext {
+    std::array<const void*, 3> taps;
+    int32_t lane;
+    int32_t first;
+    int32_t count;
+};
+
 struct DraftRequest {
     int32_t lane = 0;
     int32_t anchor = 0;
@@ -47,8 +54,7 @@ class DraftModel {
 
     void reset(int32_t lane);
     bool ready(int32_t lane, int32_t anchor_position) const;
-    void record_context(int32_t lane, int32_t first_position, std::array<const void*, 3> taps,
-                        int32_t rows);
+    void record_context(std::span<const DraftContext> contexts);
     static std::array<std::vector<DraftTokens>, dep_ranks>
     propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
                  const std::array<DraftModel*, dep_ranks>& ranks,

@@ -96,6 +96,18 @@ int dep_metrics(void* context, SglangSchedulerDepMetricsV1* output, SglangErrorV
     });
 }
 
+int dep_metrics_with_waves(void* context, SglangSchedulerDepMetricsV1* output,
+                           std::uint64_t* all_ranks_active_waves, SglangErrorV1* error) noexcept {
+    return invoke(error, [&] {
+        if (output == nullptr || all_ranks_active_waves == nullptr)
+            throw std::invalid_argument("Missing DEP metrics output");
+        const auto* dep = scheduler(context).dep();
+        const auto stats = dep != nullptr ? dep->metrics() : BatchMetrics{};
+        *output = stats.dep.value_or(SglangSchedulerDepMetricsV1{});
+        *all_ranks_active_waves = stats.dep_all_ranks_active_waves.value_or(0);
+    });
+}
+
 int reset_prefix_cache(void* context, int* output, SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
         *output = with_engine(context, [](auto& engine) { return engine.reset_prefix_cache(); });
@@ -173,6 +185,7 @@ constexpr SglangGenerationSchedulerV1 api{
     quiesce,
     submit_routed_scheduler_request,
     dep_metrics,
+    dep_metrics_with_waves,
 };
 
 template <typename Api>

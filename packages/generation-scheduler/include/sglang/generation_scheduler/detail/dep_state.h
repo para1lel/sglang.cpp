@@ -107,6 +107,7 @@ struct DepService::State {
     bool resetting = false;
     bool started = false;
     std::uint64_t waves = 0;
+    std::uint64_t all_ranks_active_waves = 0;
     std::uint64_t cache_epoch = 0;
     BatchMetrics counters;
     Clock::time_point last_generation;

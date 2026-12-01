@@ -222,6 +222,8 @@ void DepService::State::run_wave(std::unique_lock<std::mutex>& lock, DepModel& m
         }
         metrics.max_target_rows_observed = std::max(metrics.max_target_rows_observed, rows);
     }
+    if (std::ranges::all_of(wave.rows, [](int rows) { return rows > 0; }))
+        ++all_ranks_active_waves;
     changed.notify_all();
 }
 

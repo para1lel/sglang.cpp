@@ -239,6 +239,7 @@ struct SglangGenerationSchedulerV1 {
     int (*submit_routed)(void*, int32_t slot, const SglangSchedulerItemV1*, size_t, uint32_t flags,
                          const SglangSchedulerRouteV1*, SglangSchedulerRequestV1**, SglangErrorV1*);
     int (*dep_metrics)(void*, SglangSchedulerDepMetricsV1*, SglangErrorV1*);
+    int (*dep_metrics_with_waves)(void*, SglangSchedulerDepMetricsV1*, uint64_t*, SglangErrorV1*);
 };
 
 #endif

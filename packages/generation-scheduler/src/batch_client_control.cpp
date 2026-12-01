@@ -89,7 +89,17 @@ BatchMetrics BatchService::metrics() const {
     SglangErrorV1 error{};
     check_scheduler_status(api_->metrics(capability_.context, read_metrics, &metrics, &error),
                            error);
-    if (api_->struct_size >= sizeof(*api_) && api_->dep_metrics != nullptr) {
+    if (api_->struct_size >= sizeof(*api_) && api_->dep_metrics_with_waves != nullptr) {
+        SglangSchedulerDepMetricsV1 dep{};
+        std::uint64_t full_waves = 0;
+        check_scheduler_status(
+            api_->dep_metrics_with_waves(capability_.context, &dep, &full_waves, &error), error);
+        if (dep.rank_count != 0) {
+            metrics.dep = dep;
+            metrics.dep_all_ranks_active_waves = full_waves;
+        }
+    } else if (api_->struct_size >= offsetof(SglangGenerationSchedulerV1, dep_metrics_with_waves) &&
+               api_->dep_metrics != nullptr) {
         SglangSchedulerDepMetricsV1 dep{};
         check_scheduler_status(api_->dep_metrics(capability_.context, &dep, &error), error);
         if (dep.rank_count != 0)

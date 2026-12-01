@@ -223,6 +223,7 @@ BatchMetrics DepService::metrics() const {
     const std::scoped_lock lock(state_->mutex);
     auto metrics = state_->counters;
     metrics.dep = state_->dep_stats();
+    metrics.dep_all_ranks_active_waves = state_->all_ranks_active_waves;
     for (const auto& rank : state_->ranks) {
         const auto pages = rank.cache.stats();
         metrics.cache.device_bytes +=

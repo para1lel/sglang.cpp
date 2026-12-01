@@ -425,6 +425,11 @@ std::string format_metrics(const BatchMetrics& metrics, LoadSnapshot snapshot) {
     if (metrics.dep) {
         append_dep_metrics(text, *metrics.dep);
     }
+    if (metrics.dep_all_ranks_active_waves) {
+        text += "sglang_dep_all_ranks_active_waves_total ";
+        text += std::to_string(*metrics.dep_all_ranks_active_waves);
+        text += '\n';
+    }
     return text;
 }
 

@@ -308,6 +308,7 @@ struct Runtime {
                                        std::initializer_list<std::string>());
     Observer& observer() const;
     SglangSchedulerDepMetricsV1 metrics() const;
+    uint64_t all_ranks_active_waves() const;
     Request submit(std::span<const int32_t> prompt, Route routing);
     Request submit(int marker, Route route = Route());
     SglangSchedulerEventV1 poll(const Request& request) const;
@@ -342,7 +343,7 @@ Runtime::Runtime(char** paths, std::initializer_list<std::string> overrides) {
     context = binding->context;
     trace = static_cast<Observer*>(observed->context);
     require(api->struct_size >= sizeof(Api) && api->submit_routed != nullptr &&
-                api->dep_metrics != nullptr,
+                api->dep_metrics != nullptr && api->dep_metrics_with_waves != nullptr,
             "scheduler 2.0.0 did not export its DEP serving entry");
 }
 
@@ -355,6 +356,15 @@ SglangSchedulerDepMetricsV1 Runtime::metrics() const {
     SglangErrorV1 error{};
     require(api->dep_metrics(context, &value, &error) == SGLANG_SCHEDULER_OK, error.message);
     return value;
+}
+
+uint64_t Runtime::all_ranks_active_waves() const {
+    SglangSchedulerDepMetricsV1 value{};
+    uint64_t waves = 0;
+    SglangErrorV1 error{};
+    require(api->dep_metrics_with_waves(context, &value, &waves, &error) == SGLANG_SCHEDULER_OK,
+            error.message);
+    return waves;
 }
 
 Request Runtime::submit(std::span<const int32_t> prompt, Route routing) {
@@ -525,6 +535,7 @@ void check_replay_chunks(const Runtime& runtime) {
 
 void check_chunks(Runtime& runtime) {
     const auto before = runtime.metrics();
+    const auto before_all_active = runtime.all_ranks_active_waves();
     finish(runtime, runtime.submit(prompt({million, 110, 29}), {.rank = 0, .max_new = 0}), 0, 0);
     const auto after = runtime.metrics();
     const auto resident = after.ranks[0].resident_pages - before.ranks[0].resident_pages;
@@ -534,6 +545,8 @@ void check_chunks(Runtime& runtime) {
     require(after.ranks[0].pinned_pages == 0 && after.ranks[0].max_target_rows_observed == 32768,
             "1M request left a live lease or exceeded the target budget");
     require(after.waves - before.waves == 32, "1M prompt did not execute exactly 32 waves");
+    require(runtime.all_ranks_active_waves() == before_all_active,
+            "one-rank 1M prompt counted as an all-ranks-active wave");
     for (int rank = 1; rank < ranks; ++rank)
         require(after.ranks[rank].dummy_waves - before.ranks[rank].dummy_waves == 32,
                 "another rank failed to participate as idle during a 1M sample");
@@ -567,6 +580,7 @@ void wait_load(const Runtime& runtime, int rank, int waiting, int active = -1) {
 }
 
 void check_load(Runtime& runtime) {
+    const auto before_all_active = runtime.all_ranks_active_waves();
     std::vector<Request> tickets;
     const Gate gate(runtime.observer());
     tickets.push_back(runtime.submit(120, {.rank = 0}));
@@ -584,6 +598,8 @@ void check_load(Runtime& runtime) {
     for (const auto& ticket : tickets)
         finish(runtime, ticket);
     require(admission(runtime, 127).rank == 3, "cold route ignored distinct rank loads");
+    require(runtime.all_ranks_active_waves() - before_all_active == 1,
+            "gated submissions did not count exactly one all-ranks-active wave");
 }
 
 void check_admission(Runtime& runtime) {

@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 
 FIXTURES = Path(__file__).with_name("production_fixtures.json")
 METRIC = re.compile(r'^sglang_cpp:dep_(\w+)(?:\{dp_rank="([0-3])"\})? (\d+)$')
+ALL_RANKS_WAVES_METRIC = "all_ranks_active_waves_total"
+ALL_RANKS_WAVES_PROMETHEUS = f"sglang_dep_{ALL_RANKS_WAVES_METRIC} "
 TOKEN_LABEL = re.compile(r"^token_id:(\d+)$")
 RANKS = range(4)
 REPLAY_CASES = (("primer", "replay", 1536), ("primer_256", "replay_256", 256))
@@ -114,6 +116,10 @@ def read_metrics(url: str, timeout: float) -> Json:
             name, rank, value = matched.groups()
             dest = metrics["global"] if rank is None else metrics["ranks"][int(rank)]
             dest[name] = int(value)
+        elif line.startswith(ALL_RANKS_WAVES_PROMETHEUS):
+            metrics["global"][ALL_RANKS_WAVES_METRIC] = int(
+                line.removeprefix(ALL_RANKS_WAVES_PROMETHEUS)
+            )
     need(metrics["global"].get("rank_count") == len(RANKS), f"Expected four DEP ranks: {metrics}")
     return metrics
 
@@ -506,11 +512,6 @@ def measure_target(
         (Case(f"replay-r{rank}", base.ids, base.output, rank, f"load-{rank}"), 0) for rank in RANKS
     ]
     load = run_native(args, data, report, "rank4-load", load_cases)
-    before = report["observations"]["rank4-load"]["before"]
-    after = report["observations"]["rank4-load"]["after"]
-    waves = after["global"]["waves_total"] - before["global"]["waves_total"]
-    active_waves = sum(waves - delta(before, after, rank, "dummy_waves_total") for rank in RANKS)
-    need(active_waves > (len(RANKS) - 1) * waves, "No shared wave exercised all four ranks")
     for name, measured in load.items():
         compare(
             report, f"native-load-{name}", replay["replay"], measured, data["tolerances"]["native"]
@@ -520,6 +521,36 @@ def measure_target(
             compare(report, f"reference-{name}", reference[name], measured, ref_tolerance)
         for name, measured in load.items():
             compare(report, f"reference-load-{name}", reference["replay"], measured, ref_tolerance)
+    check_rank4_overlap(report)
+
+
+def check_rank4_overlap(report: Json) -> None:
+    observation = report["observations"]["rank4-load"]
+    before, after = observation["before"], observation["after"]
+    waves = after["global"]["waves_total"] - before["global"]["waves_total"]
+    active = [waves - delta(before, after, rank, "dummy_waves_total") for rank in RANKS]
+    lower = max(0, sum(active) - (len(RANKS) - 1) * waves)
+    upper = min(active)
+    overlap = {
+        "waves": waves,
+        "active_rank_waves": active,
+        "lower_bound": lower,
+        "upper_bound": upper,
+    }
+    report["rank4_load_overlap"] = overlap
+    metric = ALL_RANKS_WAVES_METRIC
+    if metric in before["global"] and metric in after["global"]:
+        exact = after["global"][metric] - before["global"][metric]
+        overlap["observed"] = exact
+        need(lower <= exact <= upper, "Four-rank wave counter is inconsistent with rank metrics")
+        lower = exact
+    if lower > 0:
+        return
+    if upper == 0 or "observed" in overlap:
+        reason = "No all-four target wave observed"
+    else:
+        reason = "All-four target wave overlap is unproven by aggregate metrics"
+    report.setdefault("qualification_errors", []).append(reason)
 
 
 def measure_hit(
@@ -647,7 +678,11 @@ def main() -> None:
                 for name, row in report.get("comparisons", {}).items()
                 if row["errors"]
             }
-            need(not errors, f"Differential mismatches {errors}")
+            qualification = report.get("qualification_errors", [])
+            need(
+                not errors and not qualification,
+                f"Differential mismatches {errors}, qualification errors {qualification}",
+            )
             external_pending = (
                 args.mode == "target" or (args.mode == "hit" and args.rewind == REFERENCE_REWIND)
             ) and not args.reference

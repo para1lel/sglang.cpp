@@ -28,6 +28,7 @@ struct BatchMetrics {
     std::uint64_t mailbox_grace_timeouts = 0;
     int admission_waiting_for_capacity = 0;
     std::optional<SglangSchedulerDepMetricsV1> dep;
+    std::optional<std::uint64_t> dep_all_ranks_active_waves;
 };
 
 struct BatchRuntimeState {

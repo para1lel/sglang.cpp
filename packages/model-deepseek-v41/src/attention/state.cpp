@@ -163,14 +163,22 @@ void TargetAttentionState::reserve() {
 }
 
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+int32_t attention_output_tile_rows(size_t rows) noexcept {
+    constexpr size_t minimum_prefill_rows = 4096;
+    constexpr int32_t prefill_output_tile_rows = 1024;
+    return rows >= minimum_prefill_rows ? prefill_output_tile_rows : attention_tile_rows;
+}
+
 void TargetAttentionState::reserve_fused(size_t rows, size_t tile) {
     const auto attended_width = query_heads * head_width;
     const auto projected_width = output_groups * output_rank;
     constexpr int32_t block_width = 32;
-    work.attended.reserve(device, std::max(rows * head_width * bf16_bytes, tile * attended_width));
-    work.attended_scales.reserve(device, tile * (attended_width / block_width));
-    work.output_a.reserve(device, tile * projected_width);
-    work.output_a_scales.reserve(device, tile * (projected_width / block_width));
+    const auto output_tile = std::min(rows, static_cast<size_t>(attention_output_tile_rows(rows)));
+    work.attended.reserve(device,
+                          std::max(rows * head_width * bf16_bytes, output_tile * attended_width));
+    work.attended_scales.reserve(device, output_tile * (attended_width / block_width));
+    work.output_a.reserve(device, output_tile * projected_width);
+    work.output_a_scales.reserve(device, output_tile * (projected_width / block_width));
     for (auto& buffer : work.rotary_rows)
         buffer.reserve(device, rows * rotary_width * sizeof(float));
     const auto top_k = std::min(max_index_topk, plan.max_visible[0]);

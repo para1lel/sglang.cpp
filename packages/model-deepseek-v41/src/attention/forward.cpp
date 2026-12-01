@@ -287,7 +287,10 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
     constexpr int32_t scale_width = width / 32;
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_width));
 
-    const auto& mode_ranges = queries(layer).mode_ranges;
+    const auto& wave = queries(layer);
+    const auto output_tile = attention_output_tile_rows(static_cast<size_t>(wave.rows()));
+    const auto first = batch.row % output_tile;
+    const auto& mode_ranges = wave.mode_ranges;
     auto range = std::ranges::upper_bound(mode_ranges, batch.row, {}, &AttentionModeRange::end);
     for (int32_t start = 0; start < count; ++range) {
         const auto row = batch.row + start;
@@ -296,8 +299,8 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         const auto offset = static_cast<size_t>(start) * width;
         const auto rope_offset = static_cast<size_t>(row) * rotary_width;
         const FlashMlaPackedActivation packed{
-            attended + offset,
-            scales + (static_cast<size_t>(start) * scale_width),
+            attended + (static_cast<size_t>(first + start) * width),
+            scales + (static_cast<size_t>(first + start) * scale_width),
         };
         check_cuda(flashmla_fused(query + (offset * bf16_bytes), weights.sink, spans,
                                   {selected, nullptr}, rotary + rope_offset, packed,
@@ -306,11 +309,16 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
                    "Run fused target sparse attention");
         start += run_rows;
     }
+    const auto output_rows = first + count;
+    if (output_rows < output_tile && batch.row + count < wave.rows())
+        return;
+    auto* output = static_cast<uint8_t*>(batch.output) -
+                   (static_cast<size_t>(first) * hidden_width * bf16_bytes);
     check_cuda(grouped_linear_mxfp8(attended, scales, weights.output_a, projected, projected_scales,
-                                    count, output_groups, stream),
+                                    output_rows, output_groups, stream),
                "Project grouped packed target attention output");
     check_cuda(
-        linear_mxfp8(projected, projected_scales, weights.output_b, batch.output, count, stream),
+        linear_mxfp8(projected, projected_scales, weights.output_b, output, output_rows, stream),
         "Project packed target attention output");
 }
 #endif

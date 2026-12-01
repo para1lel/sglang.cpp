@@ -349,17 +349,19 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
     const auto columns_per_group = weight.rows / groups;
     const dim3 grid(((columns_per_group - 1) / columns) + 1, ((rows - 1) / Rows) + 1, groups);
     if constexpr (Rows == prefill_rows) {
-        constexpr int quantize_threads = 256;
-        constexpr int64_t values_per_block = static_cast<int64_t>(quantize_threads) * 4;
-        const auto values = static_cast<int64_t>(rows) * weight.cols;
-        const auto quantize_blocks = ((values - 1) / values_per_block) + 1;
-        quantize_prefill<<<quantize_blocks, quantize_threads, 0, stream>>>(prefill,
-                                                                           values / scale_group);
-        if (const auto status = cudaGetLastError(); status != cudaSuccess) {
-            return status;
+        if (prefill.input != nullptr) {
+            constexpr int quantize_threads = 256;
+            constexpr int64_t values_per_block = static_cast<int64_t>(quantize_threads) * 4;
+            const auto values = static_cast<int64_t>(rows) * weight.cols;
+            const auto quantize_blocks = ((values - 1) / values_per_block) + 1;
+            quantize_prefill<<<quantize_blocks, quantize_threads, 0, stream>>>(
+                prefill, values / scale_group);
+            if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+                return status;
+            }
         }
-        project<Rows, false><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
-    } else if (operands.bf16 == nullptr) {
+    }
+    if (operands.bf16 == nullptr) {
         project<Rows, true><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     } else {
         project<Rows, false><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
@@ -375,6 +377,13 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
         input, input_scales, output, output_scales, static_cast<__nv_bfloat16*>(bf16),
     };
     const Shape shape{rows, groups};
+    constexpr int minimum_packed_prefill_rows = 512;
+    constexpr int maximum_packed_prefill_rows = 1024;
+    if (rows >= minimum_packed_prefill_rows && rows <= maximum_packed_prefill_rows) {
+        if (const auto status = launch_tile<prefill_rows>(operands, weight, shape, stream)) {
+            return status;
+        }
+    }
     if (rows <= 8) {
         return launch_tile<8>(operands, weight, shape, stream);
     }

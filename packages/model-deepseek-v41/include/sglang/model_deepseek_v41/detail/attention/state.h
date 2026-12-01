@@ -29,6 +29,10 @@ inline constexpr size_t bf16_bytes = 2;
 inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
 inline constexpr int32_t candidate_layer = kv_owner_layers.back();
 
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+int32_t attention_output_tile_rows(size_t rows) noexcept;
+#endif
+
 int32_t cache_owner(int32_t layer);
 int32_t cache_ratio(int32_t owner);
 bool indexes_at(int32_t layer);

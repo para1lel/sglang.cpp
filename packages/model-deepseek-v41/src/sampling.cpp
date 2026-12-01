@@ -1,3 +1,4 @@
+#include "sglang/model_deepseek_v41/detail/ordinary_sampling.h"
 #include "sglang/model_deepseek_v41/detail/sampling.h"
 
 #include <algorithm>
@@ -276,6 +277,15 @@ int32_t Sampler::sample(Request& request, std::span<const float> logits) {
         last = token;
     }
     return last;
+}
+
+int32_t finish_ordinary_sample(Sampler& sampler, Request& request, const OrdinarySample& sample,
+                               int32_t token, std::span<const float> fallback_logits) {
+    if (token == ordinary_sample_host)
+        return sampler.sample(request, fallback_logits);
+    if (token >= 0 && !sample.greedy)
+        ++request.random.counter;
+    return token;
 }
 
 std::unique_ptr<TokenScore> logprob(std::span<const float> logits, LogprobSelection selection) {

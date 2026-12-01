@@ -118,6 +118,7 @@ target("sglang-model-deepseek-v41")
     add_syslinks("cudart", "cublas")
     add_links("icuuc", "icudata", "crypto")
     add_files("src/*.cpp", "src/score.cu", "src/shifted_mhc.cu", "src/attention/*.cpp",
+              "src/ordinary_sampling.cu",
               "src/engram/*.cpp", "src/engram/*.cu", "src/ffn/*.cpp", "src/ffn/forward.cu",
               "src/dspark/*.cpp", "src/dspark/*.cu")
     add_headerfiles("../model-qwen/include/(sglang/model_api.h)",
@@ -156,4 +157,26 @@ target("deepseek-v41-upper-prefill-oracle")
     add_ldflags("-Wl,--gc-sections", {force = true})
     add_syslinks("cudart")
     add_files("tests/upper_prefill_oracle.cpp", "src/attention/plan.cpp", "src/device.cpp")
+target_end()
+
+target("deepseek-v41-ordinary-sampling-oracle")
+    set_kind("binary")
+    set_default(false)
+    set_targetdir("$(builddir)/bin")
+    set_values("cuda.rdc", false)
+    add_deps("sglang_tokenizer")
+    add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
+                    "../parallel-runtime/include", "../sequence-cache/include",
+                    "../ops-deepseek-v41/include", "../api-tokenization/include")
+    add_sysincludedirs(path.join(prefix, "include"), path.join(toolkit, "include"))
+    add_linkdirs(path.join(toolkit, "lib"))
+    add_rpathdirs(path.join(toolkit, "lib"))
+    add_cugencodes("sm_100a")
+    add_cuflags("--dependency-target-name=", {force = true})
+    add_cxxflags("-ffunction-sections", "-fdata-sections", {force = true})
+    add_ldflags("-Wl,--gc-sections", {force = true})
+    add_syslinks("cudart")
+    add_files("tests/ordinary_sampling_oracle.cpp", "src/ordinary_sampling.cu",
+              "src/device.cpp", "src/dspark/verifier.cpp", "src/runtime.cpp",
+              "src/sampling.cpp", "src/serving.cpp", "src/session.cpp")
 target_end()

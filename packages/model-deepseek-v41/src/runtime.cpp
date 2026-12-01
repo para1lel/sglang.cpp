@@ -6,6 +6,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -225,6 +226,8 @@ const SglangPluginV1 plugin{
 
 Settings read_settings(const SglangPluginArgsV1& args) {
     Settings settings;
+    if (const auto* value = std::getenv("SGLANG_DEEPSEEK_V41_FORCE_HOST_SAMPLING"))
+        settings.force_host_sampling = std::string_view(value) == "1";
     for (int index = 1; index < args.argc; ++index) {
         const std::string_view key(args.argv[index]);
         if (key == "--trace-batches") {

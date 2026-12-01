@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/model_deepseek_v41/attention/target_attention.h"
+#include "sglang/model_deepseek_v41/detail/ordinary_sampling.h"
 #include "sglang/parallel/dep_api.h"
 
 #include <array>
@@ -48,9 +49,14 @@ class TargetModel {
 
     void forward(const std::array<TargetRankBatch, dep_ranks>& batches);
     std::span<const float> logits(int32_t rank, std::span<const int32_t> rows);
-    float* launch_logits(int32_t rank, std::span<const int32_t> rows,
-                         std::span<const TargetScoreRange> host_ranges);
+    float*
+    launch_logits(int32_t rank, std::span<const int32_t> rows,
+                  std::span<const TargetScoreRange> host_ranges,
+                  std::span<const OrdinarySample> ordinary = std::span<const OrdinarySample>{},
+                  bool verify = false);
     std::span<const float> read_logits(int32_t rank);
+    std::span<const int32_t> read_samples(int32_t rank) const;
+    std::span<const float> read_sample_logits(int32_t rank, int32_t offset);
     void commit(int32_t rank, std::span<const int32_t> ends,
                 std::span<const TargetContext> contexts);
     std::array<DraftModel*, dep_ranks> draft() const noexcept;

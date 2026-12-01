@@ -24,6 +24,7 @@ struct Settings {
     double utilization = 1.0;
     bool model_sampling = true;
     bool trace_batches = false;
+    bool force_host_sampling = false;
 };
 
 struct Runtime {

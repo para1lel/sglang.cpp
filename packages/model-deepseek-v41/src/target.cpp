@@ -97,6 +97,11 @@ void PinnedRelease::operator()(void* data) const noexcept {
     static_cast<void>(cudaFreeHost(data));
 }
 
+struct PinnedSamples {
+    std::array<OrdinarySample, score_lanes> inputs;
+    std::array<int32_t, score_lanes> tokens;
+};
+
 struct TargetScoreBuffers {
     TargetScoreBuffers(int device, size_t lanes, bool use_draft);
     void reserve(int device, size_t capacity);
@@ -144,7 +149,11 @@ struct RankState {
     void finish_mhc();
     void tap(int32_t layer);
     float* launch_logits(std::span<const int32_t> selected,
-                         std::span<const TargetScoreRange> host_ranges);
+                         std::span<const TargetScoreRange> host_ranges,
+                         std::span<const OrdinarySample> ordinary, bool verify);
+    void launch_samples(std::span<const OrdinarySample> ordinary);
+    std::span<const int32_t> read_samples() const;
+    std::span<const float> read_sample_logits(int32_t offset);
     std::span<const float> read_logits() const;
     void commit(std::span<const int32_t> ends, std::span<const TargetContext> contexts);
     size_t device_bytes() const noexcept;
@@ -170,10 +179,16 @@ struct RankState {
     DeviceBuffer current;
     std::array<DeviceBuffer, 3> taps;
     TargetScoreBuffers scores;
+    DeviceBuffer sample_inputs;
+    DeviceBuffer sample_tokens;
+    DeviceBuffer sample_tiles;
     std::unique_ptr<void, PinnedRelease> host_scores;
+    std::unique_ptr<PinnedSamples, PinnedRelease> host_samples;
+    std::unique_ptr<void, PinnedRelease> fallback_scores;
     bool scores_pending = false;
     size_t host_capacity = 0;
     size_t score_count = 0;
+    size_t sample_count = 0;
 };
 
 RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_tokens,
@@ -340,10 +355,12 @@ void RankState::prepare_host_scores(size_t indices_bytes) {
 }
 
 float* RankState::launch_logits(std::span<const int32_t> selected,
-                                std::span<const TargetScoreRange> host_ranges) {
+                                std::span<const TargetScoreRange> host_ranges,
+                                std::span<const OrdinarySample> ordinary, bool verify) {
     if (selected.size() > score_batch_size)
         throw std::invalid_argument("Too many target score rows");
     score_count = 0;
+    sample_count = ordinary.size();
     scores_pending = !selected.empty();
     if (!scores_pending)
         return nullptr;
@@ -374,8 +391,12 @@ float* RankState::launch_logits(std::span<const int32_t> selected,
     check_cuda(rms_norm(scores.hidden.data(), norm.data, scores.hidden.data(), count, hidden_width,
                         rms_epsilon, active),
                "Normalize target outputs");
-    auto* const logits = static_cast<float*>(scores.logits.data());
     head.project(scores.hidden.data(), scores.bf16.data(), count);
+    if (!ordinary.empty())
+        launch_samples(ordinary);
+    if (score_count == 0 && !verify)
+        return nullptr;
+    auto* const logits = static_cast<float*>(scores.logits.data());
     check_cuda(widen_target_scores(scores.bf16.data(), logits, count, active),
                "Widen DeepSeek target logits for sampling");
     auto* destination = reinterpret_cast<float*>(staging + indices_bytes);
@@ -387,6 +408,62 @@ float* RankState::launch_logits(std::span<const int32_t> selected,
         destination += elements;
     }
     return logits;
+}
+
+void RankState::launch_samples(std::span<const OrdinarySample> ordinary) {
+    if (!host_samples) {
+        void* staging = nullptr;
+        check_cuda(cudaMallocHost(&staging, sizeof(PinnedSamples)), "Allocate sampler staging");
+        host_samples.reset(static_cast<PinnedSamples*>(staging));
+        sample_inputs.reserve(device, sizeof(host_samples->inputs));
+        sample_tokens.reserve(device, sizeof(host_samples->tokens));
+        sample_tiles.reserve(device, ordinary_sampling_tile_bytes(score_lanes));
+    }
+    const bool stochastic =
+        std::ranges::any_of(ordinary, [](const auto& item) { return !item.greedy; });
+    std::ranges::copy(ordinary, host_samples->inputs.begin());
+    auto* active = stream.get();
+    check_cuda(cudaMemcpyAsync(sample_inputs.data(), host_samples->inputs.data(),
+                               ordinary.size_bytes(), cudaMemcpyHostToDevice, active),
+               "Upload ordinary sampling inputs");
+    const OrdinarySampling batch{
+        static_cast<const uint16_t*>(scores.bf16.data()),
+        static_cast<const OrdinarySample*>(sample_inputs.data()),
+        static_cast<int32_t*>(sample_tokens.data()),
+        sample_tiles.data(),
+        stochastic ? static_cast<float*>(scores.logits.data()) : nullptr,
+    };
+    check_cuda(sample_ordinary(batch, static_cast<int32_t>(ordinary.size()), active),
+               "Sample ordinary DeepSeek tokens");
+    check_cuda(cudaMemcpyAsync(host_samples->tokens.data(), sample_tokens.data(),
+                               ordinary.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, active),
+               "Read ordinary DeepSeek tokens");
+}
+
+std::span<const int32_t> RankState::read_samples() const {
+    if (sample_count == 0)
+        return {};
+    return {host_samples->tokens.data(), sample_count};
+}
+
+std::span<const float> RankState::read_sample_logits(int32_t offset) {
+    constexpr size_t bytes = size_t{vocabulary} * sizeof(float);
+    const DeviceGuard guard(device);
+    if (!fallback_scores) {
+        void* staging = nullptr;
+        check_cuda(cudaMallocHost(&staging, bytes), "Allocate ordinary fallback scores");
+        fallback_scores.reset(staging);
+    }
+    auto* active = stream.get();
+    const size_t row = static_cast<size_t>(offset) * vocabulary;
+    const auto* bf16 = static_cast<const uint16_t*>(scores.bf16.data()) + row;
+    check_cuda(widen_target_scores(bf16, static_cast<float*>(scores.logits.data()), 1, active),
+               "Widen ordinary fallback scores");
+    check_cuda(cudaMemcpyAsync(fallback_scores.get(), scores.logits.data(), bytes,
+                               cudaMemcpyDeviceToHost, active),
+               "Read ordinary fallback scores");
+    stream.synchronize();
+    return {static_cast<const float*>(fallback_scores.get()), vocabulary};
 }
 
 std::span<const float> RankState::read_logits() const {
@@ -421,7 +498,8 @@ size_t RankState::device_bytes() const noexcept {
     size_t bytes = attention.device_bytes() + ids.size() + history.size() + residual.size() +
                    input.size() + output.size() + previous.size() + current.size() +
                    scores.bytes() + ffn.device_bytes() + head.workspace.size() +
-                   prenorm.device_bytes() + shifted_mhc.device_bytes();
+                   prenorm.device_bytes() + shifted_mhc.device_bytes() + sample_inputs.size() +
+                   sample_tokens.size() + sample_tiles.size();
     for (const auto& tap : taps)
         bytes += tap.size();
     for (const auto& layer : layers)
@@ -548,12 +626,21 @@ std::span<const float> TargetModel::logits(int32_t rank, std::span<const int32_t
 }
 
 float* TargetModel::launch_logits(int32_t rank, std::span<const int32_t> rows,
-                                  std::span<const TargetScoreRange> host_ranges) {
-    return state_->ranks[rank]->launch_logits(rows, host_ranges);
+                                  std::span<const TargetScoreRange> host_ranges,
+                                  std::span<const OrdinarySample> ordinary, bool verify) {
+    return state_->ranks[rank]->launch_logits(rows, host_ranges, ordinary, verify);
 }
 
 std::span<const float> TargetModel::read_logits(int32_t rank) {
     return state_->ranks[rank]->read_logits();
+}
+
+std::span<const int32_t> TargetModel::read_samples(int32_t rank) const {
+    return state_->ranks[rank]->read_samples();
+}
+
+std::span<const float> TargetModel::read_sample_logits(int32_t rank, int32_t offset) {
+    return state_->ranks[rank]->read_sample_logits(offset);
 }
 
 void TargetModel::commit(int32_t rank, std::span<const int32_t> ends,

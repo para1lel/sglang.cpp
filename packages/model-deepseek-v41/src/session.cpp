@@ -36,6 +36,7 @@ void trace_verification(uint64_t wave_id, int32_t rank, const RankWave& wave) {
                   std::to_string(rank) + " device_verify_lanes=" + std::to_string(device) +
                   " cpu_verify_lanes=" + std::to_string(cpu) +
                   " ordinary_lanes=" + std::to_string(ordinary) +
+                  " device_ordinary_lanes=" + std::to_string(wave.samples.size()) +
                   " host_logit_rows=" + std::to_string(wave.host_score_rows) + '\n');
 }
 
@@ -211,7 +212,7 @@ void Session::prepare_rank(RankWave& wave, const SglangModelDepRankPlanV1& plan,
         occupied[lane.lane] = true;
         auto& request = *entry;
         validate_lane(lane, request, options_);
-        WaveLane assigned{&lane, &request, total, lane.end, std::nullopt, std::nullopt};
+        WaveLane assigned{&lane, &request, total, lane.end, {}, {}, {}};
         if (lane.phase == SGLANG_MODEL_DEP_DECODE) {
             if (draft != nullptr && request.allows_draft() &&
                 lane.end - lane.begin == verifier_rows && draft->ready(lane.lane, lane.begin)) {
@@ -290,18 +291,33 @@ void RankWave::begin_scores() {
     score_indices.clear();
     host_ranges.clear();
     verifications.clear();
+    samples.clear();
     host_score_rows = 0;
 }
 
-void RankWave::route_scores(WaveLane& lane, size_t offset) {
+void RankWave::route_scores(WaveLane& lane, size_t offset, bool device_sampling) {
     lane.score_count = score_indices.size() - offset;
+    lane.verification.reset();
+    lane.ordinary.reset();
     if (lane.proposal && drafts[*lane.proposal].device_verify) {
         lane.verification = verifications.size();
         verifications.push_back(
             {static_cast<int32_t>(*lane.proposal), static_cast<int32_t>(offset)});
         return;
     }
-    lane.verification.reset();
+    const auto& request = *lane.request;
+    const auto& options = request.options;
+    if (device_sampling && lane.score_count == 1 && !lane.proposal && !request.constraint &&
+        !request.has_penalties() && request.biases.empty() && request.labels.empty() &&
+        request.generated.size() >= static_cast<size_t>(options.min_new_tokens) &&
+        options.generated_top_logprobs == -1 &&
+        (options.temperature == 0 || allows_device_verification(request))) {
+        const bool greedy = options.temperature == 0;
+        auto random = request.random;
+        lane.ordinary = samples.size();
+        samples.push_back({greedy ? 0.0 : random.uniform(), static_cast<int32_t>(offset), greedy});
+        return;
+    }
     lane.host_score_offset = host_score_rows;
     host_score_rows += lane.score_count;
     if (lane.score_count == 0)
@@ -328,9 +344,10 @@ void Session::launch_scores(uint64_t wave_id, int32_t rank, RankWave& wave, Draf
                 (request.remaining() != 0 || !request.labels.empty()))
                 indices.push_back(lane.start_row + lane.end - plan.begin - 1);
         }
-        wave.route_scores(lane, offset);
+        wave.route_scores(lane, offset, !runtime_.settings.force_host_sampling);
     }
-    auto* const logits = model_.launch_logits(rank, indices, wave.host_ranges);
+    auto* const logits = model_.launch_logits(rank, indices, wave.host_ranges, wave.samples,
+                                              !wave.verifications.empty());
     if (!wave.verifications.empty())
         draft->launch_verification(logits, wave.verifications);
     if (runtime_.settings.trace_batches)
@@ -352,7 +369,8 @@ void Session::collect_output(Output& output, Request& request, int32_t token,
     output.finish = request.append(token);
 }
 
-Output Session::prefill(const WaveLane& lane, std::span<const float> logits) {
+Output Session::prefill(const WaveLane& lane, std::span<const float> logits,
+                        std::optional<int32_t> sampled) {
     auto& request = *lane.request;
     Output output;
     output.committed = lane.end;
@@ -370,7 +388,8 @@ Output Session::prefill(const WaveLane& lane, std::span<const float> logits) {
         output.labels = label_logprobs(logits, request.labels);
         output.finish = SGLANG_MODEL_FINISH_LENGTH;
     } else {
-        collect_output(output, request, sampler_.sample(request, logits), logits);
+        collect_output(output, request, sampled ? *sampled : sampler_.sample(request, logits),
+                       logits);
     }
     return output;
 }
@@ -389,14 +408,16 @@ DraftCommit Session::verify_on_host(size_t proposal, Request& request, DraftMode
 
 Output Session::decode(const WaveLane& lane, const RankWave& wave, DraftModel* draft,
                        std::span<const float> logits,
-                       std::span<const DraftVerificationResult> results) {
+                       std::span<const DraftVerificationResult> results,
+                       std::optional<int32_t> sampled) {
     auto& request = *lane.request;
     Output output;
     output.committed = lane.plan->begin + 1;
     output.decode = true;
     output.present = true;
     if (!lane.proposal) {
-        collect_output(output, request, sampler_.sample(request, logits), logits);
+        collect_output(output, request, sampled ? *sampled : sampler_.sample(request, logits),
+                       logits);
         return output;
     }
     const auto proposal = *lane.proposal;
@@ -443,20 +464,35 @@ void Session::commit(int32_t rank, const RankWave& wave, std::span<const Output>
     model_.commit(rank, {ends.data(), outputs.size()}, {contexts.data(), outputs.size()});
 }
 
+int32_t Session::consume_sample(int32_t rank, int32_t token, const OrdinarySample& sample,
+                                Request& request) {
+    const auto logits = token == ordinary_sample_host
+                            ? model_.read_sample_logits(rank, sample.score_offset)
+                            : std::span<const float>{};
+    return finish_ordinary_sample(sampler_, request, sample, token, logits);
+}
+
 std::vector<Output> Session::consume_rank(int32_t rank, const RankWave& wave, DraftModel* draft) {
     const auto scores = model_.read_logits(rank);
+    const auto samples = model_.read_samples(rank);
     const auto verifications = wave.verifications.empty()
                                    ? std::span<const DraftVerificationResult>{}
                                    : draft->verification_results();
     std::vector<Output> outputs;
     outputs.reserve(wave.lanes.size());
     for (const auto& lane : wave.lanes) {
-        const auto logits = lane.verification ? std::span<const float>{}
-                                              : scores.subspan(lane.host_score_offset * vocabulary,
-                                                               lane.score_count * vocabulary);
+        std::span<const float> logits;
+        std::optional<int32_t> sampled;
+        if (lane.ordinary) {
+            const auto index = *lane.ordinary;
+            sampled = consume_sample(rank, samples[index], wave.samples[index], *lane.request);
+        } else if (!lane.verification) {
+            logits =
+                scores.subspan(lane.host_score_offset * vocabulary, lane.score_count * vocabulary);
+        }
         outputs.push_back(lane.plan->phase == SGLANG_MODEL_DEP_DECODE
-                              ? decode(lane, wave, draft, logits, verifications)
-                              : prefill(lane, logits));
+                              ? decode(lane, wave, draft, logits, verifications, sampled)
+                              : prefill(lane, logits, sampled));
     }
     commit(rank, wave, outputs);
     return outputs;

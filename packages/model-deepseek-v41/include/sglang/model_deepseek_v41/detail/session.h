@@ -33,13 +33,14 @@ struct WaveLane {
     int32_t end = 0;
     std::optional<size_t> proposal;
     std::optional<size_t> verification;
+    std::optional<size_t> ordinary;
     size_t host_score_offset = 0;
     size_t score_count = 0;
 };
 
 struct RankWave {
     void begin_scores();
-    void route_scores(WaveLane& lane, size_t offset);
+    void route_scores(WaveLane& lane, size_t offset, bool device_sampling);
 
     std::vector<WaveLane> lanes;
     std::vector<DraftRequest> drafts;
@@ -50,6 +51,7 @@ struct RankWave {
     std::vector<int32_t> score_indices;
     std::vector<TargetScoreRange> host_ranges;
     std::vector<DraftVerification> verifications;
+    std::vector<OrdinarySample> samples;
     size_t host_score_rows = 0;
 };
 
@@ -94,9 +96,13 @@ class Session {
     void launch_scores(uint64_t wave_id, int32_t rank, RankWave& wave, DraftModel* draft);
     std::vector<Output> consume_rank(int32_t rank, const RankWave& wave, DraftModel* draft);
     void finish_wave();
-    Output prefill(const WaveLane& lane, std::span<const float> logits);
+    Output prefill(const WaveLane& lane, std::span<const float> logits,
+                   std::optional<int32_t> sampled);
     Output decode(const WaveLane& lane, const RankWave& wave, DraftModel* draft,
-                  std::span<const float> logits, std::span<const DraftVerificationResult> results);
+                  std::span<const float> logits, std::span<const DraftVerificationResult> results,
+                  std::optional<int32_t> sampled);
+    int32_t consume_sample(int32_t rank, int32_t token, const OrdinarySample& sample,
+                           Request& request);
     DraftCommit verify_on_host(size_t proposal, Request& request, DraftModel& draft,
                                std::span<const float> logits);
     void commit(int32_t rank, const RankWave& wave, std::span<const Output> outputs);

@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/detail/attention/state.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,9 @@ void lane_thresholds() {
         Trial{{0, 65536, 65691, 0, 0, {}, 65691, true, true}, 65563},
         Trial{{0, 65536, 65663, 0, 0, {}, 65663, true, true}, 65536},
         Trial{{0, 117, 273, 256, 117, {}, 273, true, true}, 117},
+        Trial{{0, 116, 383, 256, 116, {}, 383, true, true}, 116},
+        Trial{{0, 116, 384, 256, 116, {}, 384, true, true}, 116},
+        Trial{{0, 116, 385, 256, 116, {}, 385, true, true}, 257},
         Trial{{0, 0, 769, 0, 0, {}, 768, true, true}, 0},
         Trial{{0, 0, 769, 0, 0, {}, 769, true, false}, 0},
         Trial{{0, 0, 769, 0, 0, {}, 769, false, true}, 0},
@@ -155,6 +159,66 @@ void odd_remainder() {
     require_span(upper.spans[0].host.back(), 0, 0, 65563, 65691, 65563, 15, 65691);
 }
 
+void cooperative_replay(int32_t replay) {
+    constexpr int32_t hit = 130816;
+    constexpr int32_t wave_rows = 32768;
+    constexpr int32_t page_offset = 19;
+    const auto begin = hit - replay;
+    const auto end = begin + wave_rows;
+    const auto suffix = end - window;
+    const model::AttentionLane lane{
+        0, begin, end, hit, begin, {}, end, true, model::upper_prefill_enabled(wave_rows),
+    };
+    model::AttentionPlan lower;
+    lower.lanes.push_back({.request = lane, .window_first = suffix});
+    lower.append_rows(page_offset, lane, 2);
+    model::AttentionPlan upper;
+    model::AttentionMetadata<model::QuerySpan> cut;
+    upper.append_retained(lower, cut);
+    require(lower.rows() == wave_rows && upper.rows() == replay + window,
+            "The first hit wave must keep all replay rows and the terminal suffix");
+    for (int32_t row = 0; row < upper.rows(); ++row) {
+        const bool replay_row = row < replay;
+        const auto position = replay_row ? begin + row : suffix + row - replay;
+        const auto original = position - begin;
+        const auto original_floor = std::max(begin, position + 1 - window);
+        require(upper.positions.host.at(row) == position && upper.retained_row(original) == row,
+                "A retained cooperative row must keep its causal position");
+        require_span(cut.host.at(row), 0, 0, original_floor, position + 1, begin, page_offset,
+                     position + 1);
+        if (replay_row) {
+            require_span(upper.spans[0].host.at(row), 0, 0, original_floor, position + 1, begin,
+                         page_offset, position + 1);
+        } else {
+            require_span(upper.spans[0].host.at(row), 0, replay, suffix, position + 1, suffix,
+                         page_offset, position + 1);
+            require(upper.window_sources.host.at(row - replay) == row,
+                    "SWAs and DSpark must commit the contiguous terminal suffix");
+        }
+    }
+    const auto expected_blocks = static_cast<size_t>(upper.rows()) * model::max_candidate_blocks;
+    require(upper.candidate_elements == expected_blocks && upper.candidate_ranges.size() == 1,
+            "The separated bands must use the original lane's candidate width");
+}
+
+void all_scored_replay() {
+    constexpr int32_t hit = 130816;
+    constexpr int32_t begin = hit - 140;
+    constexpr int32_t end = begin + 32768;
+    const model::AttentionLane scored{0, begin, end, hit, begin, {}, end, true, false};
+    model::AttentionPlan lower;
+    lower.lanes.push_back({.request = scored, .window_first = end - window});
+    lower.append_rows(0, scored, 2);
+    model::AttentionPlan upper;
+    model::AttentionMetadata<model::QuerySpan> cut;
+    upper.append_retained(lower, cut);
+    require(upper.rows() == 0 && cut.host.empty() && lower.rows() == end - begin,
+            "A scored hit wave must retain the full-width path");
+    for (int32_t row = 0; row < lower.rows(); ++row) {
+        require(upper.retained_row(row) == row && lower.positions.host.at(row) == begin + row,
+                "A scored hit wave must preserve every original score row");
+    }
+}
 }
 
 int main() {
@@ -163,6 +227,9 @@ int main() {
         lane_thresholds();
         mixed_wave();
         odd_remainder();
+        for (const auto replay : {139, 140, 141})
+            cooperative_replay(replay);
+        all_scored_replay();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -35,9 +35,7 @@ bool upper_prefill_enabled(int32_t rank_rows) noexcept {
 int32_t upper_prefill_begin(const AttentionLane& lane) noexcept {
     const auto begin = lane.end - attention_window;
     if (!lane.allow_upper_trim || !lane.prefill || lane.earliest_commit != lane.end ||
-        begin <= lane.begin)
-        return lane.begin;
-    if (std::max(lane.begin, lane.swa_floor) < std::min(begin, lane.prefix_hit))
+        begin <= std::max(lane.begin, lane.prefix_hit))
         return lane.begin;
     return begin;
 }
@@ -154,25 +152,38 @@ void AttentionPlan::append_retained(const AttentionPlan& full,
         return;
     int32_t lower_row = 0;
     for (const auto& lower : full.lanes) {
-        auto lane = lower.request;
-        lane.begin = upper_prefill_begin(lane);
-        if (lane.begin != lower.request.begin)
-            lane.swa_floor = lane.begin;
-        const int32_t upper_row = rows();
-        const auto first_kept = lower_row + lane.begin - lower.request.begin;
-        const auto end = lower_row + lower.request.end - lower.request.begin;
+        const auto& original = lower.request;
+        const auto suffix = upper_prefill_begin(original);
         const auto first = full.spans[0].host.begin();
-        append_rows(first[lower_row].page_offset, lane, 1);
-        cut_spans.host.insert(cut_spans.host.end(), first + first_kept, first + end);
-        for (int32_t row = first_kept; row < end; ++row)
-            retained_rows.push_back(row);
+        const auto page_offset = first[lower_row].page_offset;
+        const auto append_span = [&](const AttentionLane& span) {
+            append_rows(page_offset, span, 1);
+            const auto begin = lower_row + span.begin - original.begin;
+            const auto end = lower_row + span.end - original.begin;
+            cut_spans.host.insert(cut_spans.host.end(), first + begin, first + end);
+            for (int32_t row = begin; row < end; ++row)
+                retained_rows.push_back(row);
+        };
+        const auto lane_base = rows();
+        auto lane = original;
+        if (suffix != original.begin && original.prefix_hit > original.begin) {
+            lane.end = original.prefix_hit;
+            append_span(lane);
+        }
+        lane = original;
+        lane.begin = suffix;
+        if (suffix != original.begin)
+            lane.swa_floor = suffix;
+        const auto suffix_base = rows();
+        append_span(lane);
+        for (int32_t position = lower.window_first; position < original.end; ++position)
+            window_sources.host.push_back(suffix_base + position - suffix);
+        lane.begin = lane.end - (rows() - lane_base);
         append_candidates(lane);
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-        append_mode(lane);
+        append_mode(original);
 #endif
-        for (int32_t position = lower.window_first; position < lane.end; ++position)
-            window_sources.host.push_back(upper_row + position - lane.begin);
-        lower_row = end;
+        lower_row += original.end - original.begin;
     }
 }
 

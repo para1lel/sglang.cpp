@@ -109,7 +109,7 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
     void* head_weights = work.index_weights.data();
     auto* queries = static_cast<uint8_t*>(work.index_queries.data());
     const auto query_status =
-        query_batch.rows() >= 2 * attention_tile_rows
+        plan.rows() >= 2 * attention_tile_rows
             ? project_mxfp8(work.query_a.data(), weights.index_query, query, count, stream)
             : linear(work.query_a.data(), weights.index_query, query, count, Scalar::bf16,
                      Scalar::bf16, stream);
@@ -354,9 +354,25 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
         if (owner >= 0 && layer == kv_owner_layers[owner])
             append_cache(owner, input, stream);
     }
-    for (int32_t row = 0; row < rows; row += attention_tile_rows) {
+    const bool compact = !batch.retained_rows.empty();
+    int32_t packed_rows = 0;
+    if (compact) {
+        packed_rows = rows;
+        const auto tail = plan.rows() % attention_tile_rows;
+        if (tail > 0 && tail < prefill_projection_min_rows) {
+            const auto retained = std::ranges::lower_bound(batch.retained_rows, plan.rows() - tail);
+            packed_rows = static_cast<int32_t>(retained - batch.retained_rows.begin());
+        }
+    }
+    for (int32_t row = 0; row < rows;) {
         const auto offset = static_cast<size_t>(row) * hidden_width * bf16_bytes;
-        const auto count = std::min(attention_tile_rows, rows - row);
+        auto count = std::min(attention_tile_rows, rows - row);
+        const auto remaining = packed_rows - row;
+        if (remaining > 0) {
+            count = remaining <= attention_tile_rows
+                        ? remaining
+                        : std::min(attention_tile_rows, remaining - prefill_projection_min_rows);
+        }
         const AttentionTile tile{
             static_cast<const uint8_t*>(input) + offset,
             static_cast<uint8_t*>(output) + offset,
@@ -364,6 +380,7 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
             count,
         };
         attend({layer, owner, top_k}, tile, stream);
+        row += count;
     }
 }
 

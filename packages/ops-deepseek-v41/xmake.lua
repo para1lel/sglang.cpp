@@ -13,6 +13,7 @@ target("sglang_ops_deepseek_v41")
     add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
     add_files("src/*.cu")
     add_files("src/linear_accel/warp_projection.cu")
+    add_files("src/linear_accel/packed_projection.cu")
 target_end()
 
 if has_config("deepseek-v41") and has_config("deepseek_v41_fused_attention") then

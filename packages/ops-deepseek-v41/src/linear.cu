@@ -6,9 +6,16 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <mma.h>
+#include <optional>
 #include <type_traits>
 
 namespace sglang::deepseek_v41 {
+
+namespace packed_pipeline {
+std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* input_scales, Matrix weight,
+                                  uint8_t* output, uint8_t* output_scales, void* bf16, int rows,
+                                  int groups, cudaStream_t stream);
+}
 
 namespace warp_projection {
 
@@ -573,6 +580,11 @@ cudaError_t packed_linear(PackedOperands operands, Matrix weight, void* output, 
     if (output == nullptr && (operands.output.values == nullptr ||
                               operands.output.scales == nullptr || columns % scale_group != 0)) {
         return cudaErrorInvalidValue;
+    }
+    if (const auto accelerated = packed_pipeline::launch(
+            operands.input.values, operands.input.scales, weight, operands.output.values,
+            operands.output.scales, output, rows, groups, stream)) {
+        return *accelerated;
     }
     const dim3 grid(((columns - 1) / tile_rows) + 1, ((rows - 1) / expert_rows) + 1, groups);
     mxfp_linear_kernel<false, true><<<grid, threads, 0, stream>>>(

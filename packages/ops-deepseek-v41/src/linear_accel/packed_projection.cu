@@ -1,0 +1,333 @@
+#include "sglang/ops/deepseek_v41.h"
+
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cudaTypedefs.h>
+#include <cuda_fp8.h>
+#include <cuda/ptx>
+
+#include <optional>
+
+#include <cstdint>
+
+namespace sglang::deepseek_v41::packed_pipeline {
+namespace {
+
+constexpr int warp_size = 32;
+constexpr int columns = 128;
+constexpr int depth = 128;
+constexpr int scale_group = 32;
+constexpr int scale_columns = columns / scale_group;
+constexpr int threads = 128;
+constexpr int stages = 4;
+
+struct Operands {
+    const uint8_t* values;
+    const uint8_t* scales;
+    uint8_t* output;
+    uint8_t* output_scales;
+    __nv_bfloat16* bf16;
+};
+
+struct Tile {
+    int row;
+    int end_row;
+    int column;
+    int end_column;
+    int group;
+    int groups;
+};
+
+template <int Rows> struct alignas(1024) Stage {
+    uint8_t activation[Rows][depth];
+    uint8_t weight[columns][depth];
+    unsigned activation_scales[warp_size][scale_columns];
+    unsigned weight_scales[warp_size][scale_columns];
+};
+
+struct Pipeline {
+    unsigned long long barrier;
+    unsigned long long ready;
+    unsigned tmem;
+};
+
+__device__ uint64_t operand_descriptor(const void* address) {
+    constexpr uint64_t swizzle = uint64_t{2} << 61;
+    constexpr uint64_t version = uint64_t{1} << 46;
+    constexpr uint64_t stride = uint64_t{8 * depth / 16} << 32;
+    constexpr uint64_t leading = uint64_t{1} << 16;
+    return swizzle | version | stride | leading | (__cvta_generic_to_shared(address) >> 4);
+}
+
+__device__ void copy_scales(unsigned destination, const void* source) {
+    constexpr uint64_t version = uint64_t{1} << 46;
+    constexpr uint64_t stride = uint64_t{8} << 32;
+    const uint64_t descriptor = version | stride | (__cvta_generic_to_shared(source) >> 4);
+    asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" ::"r"(destination),
+                 "l"(descriptor)
+                 : "memory");
+}
+
+__device__ void wait_for_stage(unsigned barrier, bool phase) {
+    asm volatile("{ .reg .pred ready;\n"
+                 "WAIT: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 ready, [%0], %1;\n"
+                 "@!ready bra.uni WAIT; }" ::"r"(barrier),
+                 "r"(static_cast<unsigned>(phase))
+                 : "memory");
+}
+
+struct TensorMaps {
+    CUtensorMap activations;
+    CUtensorMap weights;
+};
+
+template <int Rows>
+__device__ void stage_operands(Stage<Rows>& stage, const TensorMaps& maps, unsigned barrier,
+                               Tile tile, int k) {
+    asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2, %3, %4}], [%5];" ::"r"(
+                     static_cast<unsigned>(__cvta_generic_to_shared(stage.activation))),
+                 "l"(&maps.activations), "r"(k), "r"(tile.group), "r"(tile.row), "r"(barrier)
+                 : "memory");
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2, %3}], [%4];" ::"r"(
+                     static_cast<unsigned>(__cvta_generic_to_shared(stage.weight))),
+                 "l"(&maps.weights), "r"(k), "r"(tile.column), "r"(barrier)
+                 : "memory");
+}
+
+template <int Rows>
+__device__ void stage_scales(Stage<Rows>& stage, Operands operands, Matrix weight, Tile tile,
+                             int k) {
+    const auto row = static_cast<int>(threadIdx.x);
+    const int weight_row = tile.column + row;
+    const auto stride = weight.cols / scale_group;
+    const auto scale_offset =
+        (static_cast<int64_t>(weight_row / scale_group) * stride) + (k / scale_group);
+    stage.weight_scales[row % warp_size][row / warp_size] =
+        weight_row < tile.end_column
+            ? *reinterpret_cast<const unsigned*>(weight.scales + scale_offset)
+            : 0x7f7f7f7fU;
+    if (row < Rows) {
+        const auto group_row = (static_cast<int64_t>(tile.row + row) * tile.groups) + tile.group;
+        const auto offset = (group_row * stride) + (k / scale_group);
+        stage.activation_scales[row][0] =
+            tile.row + row < tile.end_row
+                ? *reinterpret_cast<const unsigned*>(operands.scales + offset)
+                : 0x7f7f7f7fU;
+    }
+}
+
+template <int Rows>
+__device__ void multiply(Stage<Rows>& stage, unsigned tmem, int slot, bool accumulate) {
+    constexpr unsigned instruction = (columns / 16U << 24) | (Rows / 8U << 17) | (1U << 23);
+    const auto scale_a = tmem + Rows + (static_cast<unsigned>(slot) * (2 * scale_columns));
+    const auto scale_b = scale_a + scale_columns;
+    copy_scales(scale_a, stage.weight_scales);
+    copy_scales(scale_b, stage.activation_scales);
+#pragma unroll
+    for (unsigned chunk = 0; chunk < depth / scale_group; ++chunk) {
+        const auto a = operand_descriptor(stage.weight[0] + chunk * scale_group);
+        const auto b = operand_descriptor(stage.activation[0] + chunk * scale_group);
+        const auto descriptor = instruction | (chunk << 29) | (chunk << 4);
+        asm volatile("{ .reg .pred accumulate;\n"
+                     "setp.ne.u32 accumulate, %4, 0;\n"
+                     "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale "
+                     "[%0], %1, %2, %3, [%5], [%6], accumulate; }" ::"r"(tmem),
+                     "l"(a), "l"(b), "r"(descriptor),
+                     "r"(static_cast<unsigned>(accumulate || chunk != 0)), "r"(scale_a),
+                     "r"(scale_b)
+                     : "memory");
+    }
+}
+
+__device__ void quantize(Operands operands, int64_t offset, __nv_bfloat16 rounded, bool present) {
+    const float value = __bfloat162float(rounded);
+    float maximum = fabsf(value);
+#pragma unroll
+    for (int delta = warp_size / 2; delta > 0; delta /= 2) {
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffU, maximum, delta));
+    }
+    if (present) {
+        const auto bits = __float_as_uint(fmaxf(maximum, 1.e-4F) * (1.0F / 448.0F));
+        const auto exponent = ((bits + 0x007fffffU) & 0x7f800000U) >> 23;
+        const float inverse = exponent == 255 ? 0.0F : __uint_as_float((254U - exponent) << 23);
+        operands.output[offset] = __nv_fp8_e4m3(value * inverse).__x;
+        if (threadIdx.x % warp_size == 0) {
+            operands.output_scales[offset / scale_group] = static_cast<uint8_t>(exponent);
+        }
+    }
+}
+
+template <int Rows, bool Quantize>
+__device__ void store(Operands operands, Matrix weight, Tile tile, unsigned tmem) {
+    constexpr int fragment = 8;
+    const unsigned address = tmem + ((threadIdx.x / warp_size) << 21);
+#pragma unroll
+    for (int base = 0; base < Rows; base += fragment) {
+        unsigned values[fragment];
+        cuda::ptx::tcgen05_ld_32x32b(values, address + base);
+        cuda::ptx::tcgen05_wait_ld();
+#pragma unroll
+        for (int i = 0; i < fragment; ++i) {
+            const int row = tile.row + base + i;
+            const int column = tile.column + static_cast<int>(threadIdx.x);
+            const auto offset = (static_cast<int64_t>(row) * weight.rows) + column;
+            const bool present = row < tile.end_row && column < tile.end_column;
+            const auto rounded = __float2bfloat16(__uint_as_float(values[i]));
+            if constexpr (Quantize) {
+                quantize(operands, offset, rounded, present);
+            } else if (present) {
+                operands.bf16[offset] = rounded;
+            }
+        }
+    }
+}
+
+template <int Rows, bool Quantize>
+__global__ __launch_bounds__(threads) void project(const __grid_constant__ TensorMaps maps,
+                                                   Operands operands, Matrix weight, int rows) {
+    __shared__ Stage<Rows> buffers[stages];
+    __shared__ Pipeline pipeline;
+    const auto groups = static_cast<int>(gridDim.z);
+    const auto group = static_cast<int>(blockIdx.z);
+    const int group_columns = weight.rows / groups;
+    const int row = static_cast<int>(blockIdx.y) * Rows;
+    const int column = (group * group_columns) + (static_cast<int>(blockIdx.x) * columns);
+    const Tile tile{row, rows, column, (group + 1) * group_columns, group, groups};
+    constexpr int tmem_columns = 64;
+    const unsigned barrier = __cvta_generic_to_shared(&pipeline.barrier);
+    const unsigned ready = __cvta_generic_to_shared(&pipeline.ready);
+    if (threadIdx.x == 0) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
+                     "mbarrier.init.shared::cta.b64 [%1], 1;\n"
+                     "fence.proxy.async.shared::cta;" ::"r"(barrier),
+                     "r"(ready)
+                     : "memory");
+    }
+    if (threadIdx.x < warp_size) {
+        cuda::ptx::tcgen05_alloc(cuda::ptx::cta_group_1, &pipeline.tmem, tmem_columns);
+        cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
+    }
+    bool phase = false;
+    constexpr int step = stages * depth;
+    for (int k = 0; k < weight.cols; k += step) {
+        const int active_stages = min(stages, (weight.cols - k) / depth);
+        if (threadIdx.x == 0) {
+            const unsigned bytes = active_stages * depth * (Rows + columns);
+            asm volatile(
+                "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;" ::"r"(ready),
+                "r"(bytes)
+                : "memory");
+#pragma unroll
+            for (int i = 0; i < active_stages; ++i) {
+                stage_operands(buffers[i], maps, ready, tile, k + (i * depth));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < active_stages; ++i) {
+            stage_scales(buffers[i], operands, weight, tile, k + (i * depth));
+        }
+        wait_for_stage(ready, phase);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        cuda::ptx::tcgen05_fence_before_thread_sync();
+        __syncthreads();
+        cuda::ptx::tcgen05_fence_after_thread_sync();
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int i = 0; i < active_stages; ++i) {
+                multiply(buffers[i], pipeline.tmem, i, k != 0 || i != 0);
+            }
+            asm volatile(
+                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(barrier)
+                : "memory");
+        }
+        wait_for_stage(barrier, phase);
+        phase = !phase;
+        cuda::ptx::tcgen05_fence_after_thread_sync();
+    }
+    store<Rows, Quantize>(operands, weight, tile, pipeline.tmem);
+    __syncthreads();
+    if (threadIdx.x < warp_size) {
+        cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, pipeline.tmem, tmem_columns);
+    }
+}
+
+PFN_cuTensorMapEncodeTiled_v12000 get_encoder() {
+    void* symbol = nullptr;
+    const auto status = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &symbol, 12000,
+                                                         cudaEnableDefault, nullptr);
+    return status == cudaSuccess ? reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(symbol)
+                                 : nullptr;
+}
+
+struct Shape {
+    int rows;
+    int groups;
+};
+
+template <int Rows>
+std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
+                                       cudaStream_t stream) {
+    static const auto encode = get_encoder();
+    if (encode == nullptr) {
+        return std::nullopt;
+    }
+    const auto [rows, groups] = shape;
+    const auto width = static_cast<cuuint64_t>(weight.cols);
+    TensorMaps maps{};
+    const cuuint64_t a_shape[]{
+        width,
+        static_cast<cuuint64_t>(groups),
+        static_cast<cuuint64_t>(rows),
+    };
+    const cuuint64_t a_stride[]{width, width * static_cast<cuuint64_t>(groups)};
+    const cuuint32_t a_tile[]{depth, 1, Rows};
+    const cuuint32_t strides[]{1, 1, 1};
+    const auto activation_address = reinterpret_cast<CUdeviceptr>(operands.values);
+    if (encode(&maps.activations, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3,
+               reinterpret_cast<void*>(activation_address), a_shape, a_stride, a_tile, strides,
+               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+               CU_TENSOR_MAP_L2_PROMOTION_NONE,
+               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+        return std::nullopt;
+    }
+    const cuuint64_t w_shape[]{width, static_cast<cuuint64_t>(weight.rows)};
+    const cuuint32_t w_tile[]{depth, columns};
+    const auto weight_address = reinterpret_cast<CUdeviceptr>(weight.data);
+    if (encode(&maps.weights, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2,
+               reinterpret_cast<void*>(weight_address), w_shape, a_stride, w_tile, strides,
+               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+               CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+        return std::nullopt;
+    }
+    const auto columns_per_group = weight.rows / groups;
+    const dim3 grid(((columns_per_group - 1) / columns) + 1, ((rows - 1) / Rows) + 1, groups);
+    if (operands.bf16 == nullptr) {
+        project<Rows, true><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
+    } else {
+        project<Rows, false><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
+    }
+    return cudaGetLastError();
+}
+
+}
+
+extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* input_scales,
+                                         Matrix weight, uint8_t* output, uint8_t* output_scales,
+                                         void* bf16, int rows, int groups, cudaStream_t stream) {
+    const Operands operands{
+        input, input_scales, output, output_scales, static_cast<__nv_bfloat16*>(bf16),
+    };
+    const Shape shape{rows, groups};
+    if (rows <= 8) {
+        return launch_tile<8>(operands, weight, shape, stream);
+    }
+    if (rows <= 16) {
+        return launch_tile<16>(operands, weight, shape, stream);
+    }
+    return launch_tile<32>(operands, weight, shape, stream);
+}
+
+}

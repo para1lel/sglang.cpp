@@ -25,7 +25,7 @@ For an offline vendor build, supply absolute paths to the matching source tarbal
 | `SGLANG_DEEPGEMM_ARCHIVE` | Pinned DeepGEMM source |
 | `SGLANG_DEEPGEMM_CUTLASS_ARCHIVE` | CUTLASS for DeepGEMM |
 
-The default build writes the FlashMLA archive and its checksum receipt to `build/deepseek-v41/external/flashmla/`. To reuse a build from the same checkout and toolchain, set `SGLANG_FLASHMLA_BUILD_DIR` to its absolute path. XMake checks its `SHA256SUMS` before linking. [Archive target](../../ops-deepseek-v41/xmake.lua#L18-L43)<!-- prefix: "if has_confi" -->
+The default build writes the FlashMLA archive and its checksum receipt to `build/deepseek-v41/external/flashmla/`. To reuse a build from the same checkout and toolchain, set `SGLANG_FLASHMLA_BUILD_DIR` to its absolute path. XMake checks its `SHA256SUMS` before linking. [Archive target](../../ops-deepseek-v41/xmake.lua#L19-L44)<!-- prefix: "if has_confi" -->
 
 Set `install_prefix` to a writable installation directory and run the installed launcher's help.
 

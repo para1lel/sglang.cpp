@@ -220,7 +220,8 @@ cudaError_t TargetAttentionState::project_mxfp8(const void* input, Matrix weight
             input, weight, output, count, static_cast<uint8_t*>(work.projection_packed.data()),
             static_cast<uint8_t*>(work.projection_scales.data()), stream);
     }
-    if (count >= prefill_projection_min_rows && weight.format == WeightFormat::mxfp8) {
+    if (weight.format == WeightFormat::mxfp8 &&
+        (count >= prefill_projection_min_rows || plan.rows() < prefill_projection_min_rows)) {
         return linear_prefill_mxfp8(input, weight, output, count,
                                     static_cast<uint8_t*>(work.projection_packed.data()),
                                     static_cast<uint8_t*>(work.projection_scales.data()), stream);

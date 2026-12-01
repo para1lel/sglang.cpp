@@ -348,17 +348,14 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
     }
     const auto columns_per_group = weight.rows / groups;
     const dim3 grid(((columns_per_group - 1) / columns) + 1, ((rows - 1) / Rows) + 1, groups);
-    if constexpr (Rows == prefill_rows) {
-        if (prefill.input != nullptr) {
-            constexpr int quantize_threads = 256;
-            constexpr int64_t values_per_block = static_cast<int64_t>(quantize_threads) * 4;
-            const auto values = static_cast<int64_t>(rows) * weight.cols;
-            const auto quantize_blocks = ((values - 1) / values_per_block) + 1;
-            quantize_prefill<<<quantize_blocks, quantize_threads, 0, stream>>>(
-                prefill, values / scale_group);
-            if (const auto status = cudaGetLastError(); status != cudaSuccess) {
-                return status;
-            }
+    if (prefill.input != nullptr) {
+        constexpr int quantize_threads = 256;
+        constexpr int64_t values_per_block = static_cast<int64_t>(quantize_threads) * 4;
+        const auto values = static_cast<int64_t>(rows) * weight.cols;
+        const auto blocks = ((values - 1) / values_per_block) + 1;
+        quantize_prefill<<<blocks, quantize_threads, 0, stream>>>(prefill, values / scale_group);
+        if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+            return status;
         }
     }
     if (operands.bf16 == nullptr) {
@@ -398,7 +395,14 @@ extern std::optional<cudaError_t> prefill(const void* input, Matrix weight, void
                                           cudaStream_t stream) {
     const Operands operands{packed, scales, nullptr, nullptr, static_cast<__nv_bfloat16*>(output)};
     const PrefillInput source{static_cast<const __nv_bfloat16*>(input), packed, scales};
-    return launch_tile<prefill_rows>(operands, weight, Shape{rows, 1}, stream, source);
+    const Shape shape{rows, 1};
+    if (rows <= 8) {
+        return launch_tile<8>(operands, weight, shape, stream, source);
+    }
+    if (rows <= 16) {
+        return launch_tile<16>(operands, weight, shape, stream, source);
+    }
+    return launch_tile<prefill_rows>(operands, weight, shape, stream, source);
 }
 
 }
@@ -411,8 +415,7 @@ cudaError_t prefill_projection(const void* input, Matrix weight, void* output, i
                                uint8_t* packed, uint8_t* scales, cudaStream_t stream,
                                int32_t maximum_rows) {
     constexpr int tile = 128;
-    constexpr int minimum_rows = 17;
-    if (rows >= minimum_rows && rows <= maximum_rows && weight.rows > 0 && weight.cols >= tile &&
+    if (rows > 0 && rows <= maximum_rows && weight.rows > 0 && weight.cols >= tile &&
         weight.cols % tile == 0 && weight.format == WeightFormat::mxfp8 && input != nullptr &&
         output != nullptr && packed != nullptr && scales != nullptr && weight.data != nullptr &&
         weight.scales != nullptr && reinterpret_cast<uintptr_t>(input) % sizeof(uint2) == 0 &&

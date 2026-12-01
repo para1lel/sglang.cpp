@@ -129,10 +129,8 @@ void TargetAttentionState::reserve() {
                                plan.window_sources.host.size() * target_layers * swa_row_bytes);
     work.query_a.reserve(device, projection_tile * query_rank * bf16_bytes);
     work.query_b.reserve(device, tile * query_heads * head_width * bf16_bytes);
-    if (tile >= prefill_projection_min_rows) {
-        work.projection_packed.reserve(device, projection_tile * hidden_width);
-        work.projection_scales.reserve(device, projection_tile * (hidden_width / 32));
-    }
+    work.projection_packed.reserve(device, projection_tile * hidden_width);
+    work.projection_scales.reserve(device, projection_tile * (hidden_width / 32));
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     reserve_fused(rows, tile);
 #else

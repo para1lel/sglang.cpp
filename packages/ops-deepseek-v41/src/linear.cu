@@ -6,8 +6,16 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <mma.h>
+#include <type_traits>
 
 namespace sglang::deepseek_v41 {
+
+namespace warp_projection {
+
+bool supports(const void* input, Matrix weight, const void* output, Scalar output_type);
+cudaError_t launch(const void* input, Matrix weight, void* output, int rows, cudaStream_t stream);
+
+}
 
 namespace {
 
@@ -197,9 +205,14 @@ struct Bf16ScalePair {
     unsigned bits;
 };
 
-__device__ unsigned dequantize_fp8_pair(unsigned short codes, Bf16ScalePair scale) {
+__device__ unsigned unpack_mxfp8_pair(uint16_t codes) {
     unsigned result = 0;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(codes));
+    return result;
+}
+
+__device__ unsigned dequantize_fp8_pair(uint16_t codes, Bf16ScalePair scale) {
+    unsigned result = unpack_mxfp8_pair(codes);
     asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(result) : "r"(scale.bits));
     return result;
 }
@@ -645,9 +658,12 @@ __host__ __device__ bool supports_packed_vector(Matrix weight) {
     return weight.format == WeightFormat::mxfp4 && weight.cols <= packed_vector_max_width;
 }
 
+template <bool Fp4> constexpr int vector_threads = Fp4 ? packed_vector_threads : threads;
+
+template <bool Fp4>
 __device__ void cache_vector_activations(const __nv_bfloat16* input, int width,
                                          float* activations) {
-    for (int k = static_cast<int>(threadIdx.x); k < width; k += packed_vector_threads) {
+    for (int k = static_cast<int>(threadIdx.x); k < width; k += vector_threads<Fp4>) {
         const float value = __bfloat162float(input[k]);
         float maximum = fabsf(value);
         for (int delta = 16; delta > 0; delta /= 2) {
@@ -666,6 +682,7 @@ __device__ uint32_t unpack_mxfp4_pair(uint16_t codes) {
     return converted;
 }
 
+template <bool Fp4>
 __device__ void packed_vector_project(const __nv_bfloat16* input, __nv_bfloat16* output,
                                       const ProjectionTile& layout, float* activations) {
     const auto [weight, row, end_row, first_column, columns, group, groups] = layout;
@@ -674,7 +691,7 @@ __device__ void packed_vector_project(const __nv_bfloat16* input, __nv_bfloat16*
     }
     const int width = weight.cols;
     const int64_t input_offset = ((static_cast<int64_t>(row) * groups) + group) * width;
-    cache_vector_activations(input + input_offset, width, activations);
+    cache_vector_activations<Fp4>(input + input_offset, width, activations);
 
     const int column = first_column + (static_cast<int>(threadIdx.x) / packed_vector_lanes);
     const auto active = __ballot_sync(0xffffffffU, static_cast<int>(column < columns));
@@ -683,8 +700,10 @@ __device__ void packed_vector_project(const __nv_bfloat16* input, __nv_bfloat16*
     }
     const auto lane = static_cast<int>(threadIdx.x) % packed_vector_lanes;
     const int64_t weight_row = (static_cast<int64_t>(group) * columns) + column;
-    const auto* packed = static_cast<const uint8_t*>(weight.data) + (weight_row * (width / 2));
-    const auto* scales = weight.scales + (weight_row * (width / 32));
+    using Packed = std::conditional_t<Fp4, uint8_t, uint16_t>;
+    const auto* packed = static_cast<const Packed*>(weight.data) + (weight_row * (width / 2));
+    const auto scale_row = Fp4 ? weight_row : weight_row / tile;
+    const auto* scales = weight.scales + (scale_row * (width / tile));
     float even = 0.0F;
     float odd = 0.0F;
 #pragma unroll 4
@@ -692,7 +711,8 @@ __device__ void packed_vector_project(const __nv_bfloat16* input, __nv_bfloat16*
         const int k = (block * 32) + (lane * 2);
         const float a = activations[k];
         const float b = activations[k + 1];
-        const auto pair = unpack_mxfp4_pair(packed[(block * 16) + lane]);
+        const auto codes = packed[(block * packed_vector_lanes) + lane];
+        const unsigned pair = Fp4 ? unpack_mxfp4_pair(codes) : mxfp::unpack_mxfp8_pair(codes);
         const float scale = static_scale(scales[block]);
         const float w0 = __uint_as_float(pair << 16) * scale;
         const float w1 = __uint_as_float(pair & 0xffff0000U) * scale;
@@ -709,14 +729,15 @@ __device__ void packed_vector_project(const __nv_bfloat16* input, __nv_bfloat16*
     }
 }
 
-template <bool Experts = false>
+template <bool Experts = false, bool Fp4 = true>
 __global__ void packed_vector_linear_kernel(const __nv_bfloat16* input, Matrix weight,
                                             __nv_bfloat16* output, int32_t rows,
                                             int32_t column_tiles, const Matrix* weights,
                                             const ExpertTile* jobs) {
     __shared__ float activations[packed_vector_max_width];
-    auto layout = projection_tile<Experts>(weight, rows, 1, packed_vector_columns, column_tiles,
-                                           weights, jobs);
+    constexpr int cta_columns = vector_threads<Fp4> / packed_vector_lanes;
+    auto layout =
+        projection_tile<Experts>(weight, rows, 1, cta_columns, column_tiles, weights, jobs);
     if constexpr (Experts) {
         if (!supports_packed_vector(layout.weight)) {
             const bool quantized = is_quantized(layout.weight.format);
@@ -727,7 +748,24 @@ __global__ void packed_vector_linear_kernel(const __nv_bfloat16* input, Matrix w
             return;
         }
     }
-    packed_vector_project(input, output, layout, activations);
+    packed_vector_project<Fp4>(input, output, layout, activations);
+}
+
+template <bool Fp4>
+cudaError_t launch_packed_vector(const void* input, Matrix weight, void* output, int rows,
+                                 int groups, cudaStream_t stream) {
+    constexpr int cta_columns = vector_threads<Fp4> / packed_vector_lanes;
+    const int columns = weight.rows / groups;
+    const dim3 grid(((columns - 1) / cta_columns) + 1, rows, groups);
+    packed_vector_linear_kernel<false, Fp4><<<grid, vector_threads<Fp4>, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input), weight, static_cast<__nv_bfloat16*>(output), rows,
+        0, nullptr, nullptr);
+    return cudaGetLastError();
+}
+
+bool supports_packed_mxfp8_vector(Matrix weight) {
+    return weight.format == WeightFormat::mxfp8 && weight.cols <= packed_vector_max_width &&
+           reinterpret_cast<uintptr_t>(weight.data) % 2 == 0;
 }
 
 cudaError_t launch_linear(const void* input, Matrix weight, void* output, int32_t rows,
@@ -750,13 +788,19 @@ cudaError_t launch_linear(const void* input, Matrix weight, void* output, int32_
         (mxfp::supports_mxfp4(input, weight) || mxfp::supports_mxfp8(input, weight))) {
         return mxfp::mxfp_linear(input, weight, output, rows, groups, stream);
     }
+    if (groups == 1 && rows >= expert_tensor_min_rows && rows < mxfp::tile_rows &&
+        input_type == Scalar::bf16 &&
+        warp_projection::supports(input, weight, output, output_type)) {
+        return warp_projection::launch(input, weight, output, rows, stream);
+    }
     if (rows < expert_tensor_min_rows && columns >= 256 && input_type == Scalar::bf16 &&
-        output_type == Scalar::bf16 && supports_packed_vector(weight)) {
-        const dim3 grid(((columns - 1) / packed_vector_columns) + 1, rows, groups);
-        packed_vector_linear_kernel<<<grid, packed_vector_threads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(input), weight, static_cast<__nv_bfloat16*>(output),
-            rows, 0, nullptr, nullptr);
-        return cudaGetLastError();
+        output_type == Scalar::bf16) {
+        if (supports_packed_vector(weight)) {
+            return launch_packed_vector<true>(input, weight, output, rows, groups, stream);
+        }
+        if (supports_packed_mxfp8_vector(weight)) {
+            return launch_packed_vector<false>(input, weight, output, rows, groups, stream);
+        }
     }
     if (rows < expert_tensor_min_rows || weight.format == WeightFormat::fp32 ||
         input_type == Scalar::fp32) {

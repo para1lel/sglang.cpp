@@ -1,0 +1,206 @@
+#include "sglang/ops/deepseek_v41.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+
+namespace sglang::deepseek_v41::warp_projection {
+
+namespace {
+
+constexpr int tile = 32;
+constexpr int row_count = 16;
+constexpr int column_count = 8;
+constexpr int warp_size = 32;
+
+__device__ unsigned activation_exponent(float maximum) {
+    const auto scaled = __float_as_uint(fmaxf(maximum, 1.e-4F) * (1.0F / 448.0F));
+    return ((scaled + 0x007fffffU) & 0x7f800000U) >> 23;
+}
+
+__device__ unsigned weight_scale_bits(uint8_t exponent) {
+    if (exponent == 255) {
+        return __float_as_uint(CUDART_NAN_F) >> 16;
+    }
+    return exponent == 0 ? 0x40U : static_cast<unsigned>(exponent) << 7;
+}
+
+__device__ float bf16_to_float(unsigned value) {
+    return __uint_as_float(value << 16);
+}
+
+struct Bf16ScalePair {
+    unsigned bits;
+};
+
+__device__ unsigned dequantize_fp8_pair(uint16_t codes, Bf16ScalePair scale) {
+    unsigned result = 0;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(codes));
+    asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(result) : "r"(scale.bits));
+    return result;
+}
+
+__device__ unsigned load_bf16_pair(const __nv_bfloat16* address) {
+    return *reinterpret_cast<const unsigned*>(address);
+}
+
+struct Fragments {
+    unsigned pair[4];
+};
+
+template <bool Quantized>
+__device__ Fragments load_activation(const __nv_bfloat16* address, bool present) {
+    Fragments result{};
+    float maximum = 0.0F;
+#pragma unroll
+    for (int segment = 0; segment < 4; ++segment) {
+        const unsigned bits =
+            present ? load_bf16_pair(address + (static_cast<int64_t>(segment) * 8)) : 0U;
+        result.pair[segment] = bits;
+        if constexpr (Quantized) {
+            maximum = fmaxf(maximum, fmaxf(fabsf(bf16_to_float(bits)),
+                                           fabsf(__uint_as_float(bits & 0xffff0000U))));
+        }
+    }
+    if constexpr (Quantized) {
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffU, maximum, 2, 4));
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffU, maximum, 1, 4));
+        const unsigned exponent = activation_exponent(maximum);
+        const float inverse = exponent == 255 ? 0.0F : __uint_as_float((254U - exponent) << 23);
+        const Bf16ScalePair scale{(exponent << 7) * 0x10001U};
+#pragma unroll
+        for (auto& bits : result.pair) {
+            const float2 scaled{
+                bf16_to_float(bits) * inverse,
+                __uint_as_float(bits & 0xffff0000U) * inverse,
+            };
+            const uint16_t codes = __nv_cvt_float2_to_fp8x2(scaled, __NV_SATFINITE, __NV_E4M3);
+            bits = dequantize_fp8_pair(codes, scale);
+        }
+    }
+    return result;
+}
+
+template <bool Quantized> __device__ Fragments load_weights(Matrix weight, int column, int k) {
+    Fragments result{};
+    const int64_t offset = (static_cast<int64_t>(column) * weight.cols) + k;
+    if constexpr (Quantized) {
+        const auto* data = static_cast<const uint8_t*>(weight.data) + offset;
+        const auto scale_row = static_cast<int64_t>(column / tile) * (weight.cols / tile);
+        const uint8_t exponent = weight.scales[scale_row + (k / tile)];
+        const Bf16ScalePair scale{weight_scale_bits(exponent) * 0x10001U};
+#pragma unroll
+        for (int segment = 0; segment < 4; ++segment) {
+            const auto codes =
+                *reinterpret_cast<const uint16_t*>(data + (static_cast<int64_t>(segment) * 8));
+            result.pair[segment] = dequantize_fp8_pair(codes, scale);
+        }
+    } else {
+        const auto* data = static_cast<const __nv_bfloat16*>(weight.data) + offset;
+#pragma unroll
+        for (int segment = 0; segment < 4; ++segment) {
+            result.pair[segment] = load_bf16_pair(data + (static_cast<int64_t>(segment) * 8));
+        }
+    }
+    return result;
+}
+
+__device__ void multiply(float (&acc)[4], const Fragments& top, const Fragments& bottom,
+                         const Fragments& weight) {
+#pragma unroll
+    for (int segment = 0; segment < 4; segment += 2) {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+            : "r"(top.pair[segment]), "r"(bottom.pair[segment]), "r"(top.pair[segment + 1]),
+              "r"(bottom.pair[segment + 1]), "r"(weight.pair[segment]),
+              "r"(weight.pair[segment + 1]));
+    }
+}
+
+template <bool Quantized>
+__device__ void store_pair(void* output, int64_t index, const float* accumulator) {
+    if constexpr (Quantized) {
+        reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(output) + index)[0] =
+            __floats2bfloat162_rn(accumulator[0], accumulator[1]);
+    } else {
+        reinterpret_cast<float2*>(static_cast<float*>(output) + index)[0] = {
+            accumulator[0],
+            accumulator[1],
+        };
+    }
+}
+
+template <bool Quantized, int Warps>
+__global__ void project(const __nv_bfloat16* input, Matrix weight, void* output, int rows) {
+    const auto lane = static_cast<int>(threadIdx.x % warp_size);
+    const auto warp = static_cast<int>(threadIdx.x / warp_size);
+    const int row0 = (static_cast<int>(blockIdx.y) * row_count) + (lane / 4);
+    const int row1 = row0 + (row_count / 2);
+    const int column = ((static_cast<int>(blockIdx.x) * Warps) + warp) * column_count;
+    if (column >= weight.rows) {
+        return;
+    }
+    const int channel = (lane % 4) * 2;
+    const bool first_row = row0 < rows;
+    const bool second_row = row1 < rows;
+    const auto* a0 = input + (static_cast<int64_t>(first_row ? row0 : 0) * weight.cols) + channel;
+    const auto* a1 = input + (static_cast<int64_t>(second_row ? row1 : 0) * weight.cols) + channel;
+    float accumulator[4]{};
+#pragma unroll 4
+    for (int k = 0; k < weight.cols; k += tile) {
+        const auto top = load_activation<Quantized>(a0 + k, first_row);
+        const auto bottom = load_activation<Quantized>(a1 + k, second_row);
+        const auto right = load_weights<Quantized>(weight, column + (lane / 4), k + channel);
+        multiply(accumulator, top, bottom, right);
+    }
+    if (first_row) {
+        store_pair<Quantized>(output, (static_cast<int64_t>(row0) * weight.rows) + column + channel,
+                              accumulator);
+    }
+    if (second_row) {
+        store_pair<Quantized>(output, (static_cast<int64_t>(row1) * weight.rows) + column + channel,
+                              accumulator + 2);
+    }
+}
+
+template <int Warps>
+cudaError_t launch_tiles(const void* input, Matrix weight, void* output, int rows,
+                         cudaStream_t stream) {
+    constexpr int columns = Warps * column_count;
+    const dim3 grid(((weight.rows - 1) / columns) + 1, ((rows - 1) / row_count) + 1);
+    const auto* activations = static_cast<const __nv_bfloat16*>(input);
+    if (weight.format == WeightFormat::mxfp8) {
+        project<true, Warps>
+            <<<grid, Warps * warp_size, 0, stream>>>(activations, weight, output, rows);
+    } else {
+        project<false, Warps>
+            <<<grid, Warps * warp_size, 0, stream>>>(activations, weight, output, rows);
+    }
+    return cudaGetLastError();
+}
+
+}
+
+extern bool supports(const void* input, Matrix weight, const void* output, Scalar output_type) {
+    if (weight.rows < 128 || weight.rows % column_count != 0 || weight.cols < 512 ||
+        weight.cols % tile != 0 || reinterpret_cast<uintptr_t>(input) % 4 != 0) {
+        return false;
+    }
+    if (weight.format == WeightFormat::mxfp8 && output_type == Scalar::bf16) {
+        return reinterpret_cast<uintptr_t>(weight.data) % 2 == 0 &&
+               reinterpret_cast<uintptr_t>(output) % 4 == 0;
+    }
+    return weight.format == WeightFormat::bf16 && output_type == Scalar::fp32 &&
+           reinterpret_cast<uintptr_t>(weight.data) % 4 == 0 &&
+           reinterpret_cast<uintptr_t>(output) % 8 == 0;
+}
+
+extern cudaError_t launch(const void* input, Matrix weight, void* output, int rows,
+                          cudaStream_t stream) {
+    return rows < 64 ? launch_tiles<1>(input, weight, output, rows, stream)
+                     : launch_tiles<2>(input, weight, output, rows, stream);
+}
+
+}

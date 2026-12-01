@@ -12,6 +12,7 @@ target("sglang_ops_deepseek_v41")
     set_values("cuda.rdc", false)
     add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
     add_files("src/*.cu")
+    add_files("src/linear_accel/warp_projection.cu")
 target_end()
 
 if os.isfile(path.join(os.scriptdir(), "tests/operator_oracle.cpp")) then

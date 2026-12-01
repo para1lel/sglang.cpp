@@ -38,9 +38,9 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
     const auto count = batch.count;
     const auto& weights = layers[layer];
     const auto& owner = owners[owner_id];
-    const auto ratio = cache_ratio(owner_id);
+    const auto& query_batch = queries(layer);
     const auto* coefficients = frequencies(owner_id);
-    const auto* positions = plan.positions.data() + row;
+    const auto* positions = query_batch.positions.data() + row;
     void* query = work.index_vectors.data();
     void* head_weights = work.index_weights.data();
     auto* queries = static_cast<uint8_t*>(work.index_queries.data());
@@ -57,14 +57,14 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
         "Project target index head weights");
     const bool uses_candidates = layer >= candidate_layer;
     const bool reindex = layer > candidate_layer;
-    const auto& spans = plan.spans[ratio - 1];
+    const auto& spans = query_spans(layer, cache_ratio(owner_id));
     const std::span<const QuerySpan> host_spans(spans.host.data() + row, count);
     const float scale = 1.0F / std::sqrt(static_cast<float>(index_width * index_heads));
     auto* selected = static_cast<int32_t*>(work.selected.data());
     auto* candidate = static_cast<int32_t*>(work.candidates.data());
-    auto range = uses_candidates ? std::ranges::upper_bound(plan.candidate_ranges, row, {},
+    auto range = uses_candidates ? std::ranges::upper_bound(query_batch.candidate_ranges, row, {},
                                                             &CandidateRange::end)
-                                 : plan.candidate_ranges.end();
+                                 : query_batch.candidate_ranges.end();
     for (int32_t start = 0; start < count;) {
         const auto base = row + start;
         const int32_t candidate_count = uses_candidates ? range->width : 0;
@@ -124,7 +124,7 @@ AttentionRecords TargetAttentionState::records(const AttentionLayer& attention,
         selected = static_cast<const int32_t*>(work.selected.data()) +
                    (static_cast<size_t>(row) * attention.top_k);
     }
-    return {cache, plan.spans[ratio - 1].data() + row, selected};
+    return {cache, query_spans(attention.layer, ratio).data() + row, selected};
 }
 
 cudaError_t TargetAttentionState::project_mxfp8(const void* input, Matrix weight, void* output,
@@ -159,7 +159,7 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
     const auto [layer, owner_id, top_k] = attention;
     const auto& weights = layers[layer];
     const auto count = batch.count;
-    const auto* positions = plan.positions.data() + batch.row;
+    const auto* positions = queries(layer).positions.data() + batch.row;
     const auto* coefficients = frequencies(owner_id);
     void* query = work.query_b.data();
     void* attended = work.attended.data();
@@ -201,8 +201,8 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
     constexpr int32_t scale_width = width / 32;
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_width));
 
-    auto range =
-        std::ranges::upper_bound(plan.mode_ranges, batch.row, {}, &AttentionModeRange::end);
+    const auto& mode_ranges = queries(layer).mode_ranges;
+    auto range = std::ranges::upper_bound(mode_ranges, batch.row, {}, &AttentionModeRange::end);
     for (int32_t start = 0; start < count; ++range) {
         const auto row = batch.row + start;
         const auto run_rows = std::min(count - start, range->end - row);
@@ -229,9 +229,32 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
 }
 #endif
 
+const AttentionPlan& TargetAttentionState::queries(int32_t layer) const noexcept {
+    return layer >= candidate_layer && upper.rows() != 0 ? upper : plan;
+}
+
+const AttentionMetadata<QuerySpan>&
+TargetAttentionState::query_spans(int32_t layer, int32_t ratio) const noexcept {
+    if (layer == candidate_layer && upper.rows() != 0)
+        return cut_spans;
+    return queries(layer).spans[ratio - 1];
+}
+
+void TargetAttentionState::write_upper_prefill_cache(const void* input, cudaStream_t stream) {
+    const DeviceGuard guard(device);
+    build_window(candidate_layer, plan, input, stream);
+    append_cache(cache_owner(candidate_layer), input, stream);
+    upper.upload(device, stream);
+    cut_spans.upload(device, stream);
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    prepare_rotary(upper, stream);
+#endif
+}
+
 void TargetAttentionState::forward(int32_t layer, const void* input, void* output,
                                    cudaStream_t stream) {
-    const auto rows = plan.rows();
+    const auto& batch = queries(layer);
+    const auto rows = batch.rows();
     if (rows == 0)
         return;
     if (layer < 0 || layer >= target_layers)
@@ -239,10 +262,12 @@ void TargetAttentionState::forward(int32_t layer, const void* input, void* outpu
     const DeviceGuard guard(device);
     const auto owner = cache_owner(layer);
     const int32_t top_k =
-        owner < 0 ? 0 : std::min(max_index_topk, plan.max_visible[cache_ratio(owner) - 1]);
-    build_window(layer, input, stream);
-    if (owner >= 0 && layer == kv_owner_layers[owner])
-        append_cache(owner, input, stream);
+        owner < 0 ? 0 : std::min(max_index_topk, batch.max_visible[cache_ratio(owner) - 1]);
+    if (layer != candidate_layer || upper.rows() == 0) {
+        build_window(layer, batch, input, stream);
+        if (owner >= 0 && layer == kv_owner_layers[owner])
+            append_cache(owner, input, stream);
+    }
     for (int32_t row = 0; row < rows; row += attention_tile_rows) {
         const auto offset = static_cast<size_t>(row) * hidden_width * bf16_bytes;
         const auto count = std::min(attention_tile_rows, rows - row);

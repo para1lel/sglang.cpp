@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/target.h"
 
+#include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
 #include "sglang/model_deepseek_v41/detail/shifted_mhc.h"
@@ -133,6 +134,8 @@ struct RankState {
     RankState(const RankWeights& weights, int rank, int lanes, int page_tokens, int page_capacity,
               bool use_draft);
     void prepare(const TargetRankBatch& batch);
+    void compact_upper_rows();
+    void compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count) const;
     void input_mhc(const MhcWeights& weights) const;
     void delayed_mhc(const MhcWeights& weights);
     void shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments);
@@ -212,8 +215,10 @@ void RankState::prepare(const TargetRankBatch& batch) {
     previous.reserve(device, static_cast<size_t>(rows) * hc_coefficients * sizeof(float));
     current.reserve(device, static_cast<size_t>(rows) * hc_coefficients * sizeof(float));
     if (draft) {
+        const auto retained = attention.retained_rows();
+        const auto tap_rows = retained.empty() ? batch.tokens.size() : retained.size();
         for (auto& tap : taps)
-            tap.reserve(device, rows * row_bytes);
+            tap.reserve(device, tap_rows * row_bytes);
     }
     check_cuda(cudaMemcpyAsync(ids.data(), batch.tokens.data(), batch.tokens.size_bytes(),
                                cudaMemcpyHostToDevice, stream.get()),
@@ -229,6 +234,41 @@ void RankState::prepare(const TargetRankBatch& batch) {
                "Expand target residual");
     prenorm.initial(layers.front().attention, input.data(), static_cast<float*>(current.data()),
                     rows, stream.get());
+}
+
+void RankState::compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count) const {
+    const size_t bytes = static_cast<size_t>(width) * sizeof(uint16_t);
+    const auto batch = static_cast<int32_t>(output.size() / bytes);
+    const auto* indices = static_cast<const int32_t*>(ids.data());
+    auto* destination = static_cast<uint8_t*>(buffer.data());
+    for (int32_t first = 0; first < count; first += batch) {
+        const auto kept = std::min(batch, count - first);
+        check_cuda(
+            gather_rows(destination, indices + first, output.data(), kept, width, stream.get()),
+            "Gather retained DeepSeek target rows");
+        check_cuda(cudaMemcpyAsync(destination + (first * bytes), output.data(), kept * bytes,
+                                   cudaMemcpyDeviceToDevice, stream.get()),
+                   "Compact retained DeepSeek target rows");
+    }
+}
+
+void RankState::compact_upper_rows() {
+    const auto retained = attention.retained_rows();
+    if (retained.empty())
+        return;
+    auto* const active = stream.get();
+    attention.write_upper_prefill_cache(input.data(), active);
+    check_cuda(cudaMemcpyAsync(ids.data(), retained.data(), retained.size_bytes(),
+                               cudaMemcpyHostToDevice, active),
+               "Upload retained DeepSeek target row indices");
+    const auto count = static_cast<int32_t>(retained.size());
+    compact_buffer(hc_streams * hidden_width, residual, count);
+    compact_buffer(2 * hc_coefficients, current, count);
+    check_cuda(gather_rows(input.data(), static_cast<const int32_t*>(ids.data()), output.data(),
+                           count, hidden_width, active),
+               "Gather retained DeepSeek attention input");
+    std::swap(input, output);
+    rows = count;
 }
 
 void RankState::input_mhc(const MhcWeights& weights) const {
@@ -315,7 +355,8 @@ float* RankState::launch_logits(std::span<const int32_t> selected,
     const size_t indices_bytes = score_batch_size * sizeof(int32_t);
     prepare_host_scores(indices_bytes);
     auto* staging = static_cast<uint8_t*>(host_scores.get());
-    std::ranges::copy(selected, reinterpret_cast<int32_t*>(staging));
+    std::ranges::transform(selected, reinterpret_cast<int32_t*>(staging),
+                           [&](int32_t row) { return attention.retained_row(row); });
     scores.reserve(device, selected.size());
     check_cuda(cudaMemcpyAsync(scores.indices.data(), staging, selected.size_bytes(),
                                cudaMemcpyHostToDevice, active),
@@ -366,10 +407,13 @@ void RankState::commit(std::span<const int32_t> ends, std::span<const TargetCont
     for (const auto& context : contexts) {
         if (context.count == 0)
             continue;
+        const int32_t skipped = std::max(context.count - draft_window, 0);
+        const auto retained = attention.retained_row(context.row + skipped);
         std::array<const void*, 3> views{};
         for (size_t tap = 0; tap < views.size(); ++tap)
-            views[tap] = static_cast<const uint8_t*>(taps[tap].data()) + (context.row * row_bytes);
-        draft->record_context(context.lane, context.position, views, context.count);
+            views[tap] = static_cast<const uint8_t*>(taps[tap].data()) + (retained * row_bytes);
+        draft->record_context(context.lane, context.position + skipped, views,
+                              context.count - skipped);
     }
 }
 
@@ -457,6 +501,8 @@ void TargetState::layer(int32_t index) {
                 else if (index > 0)
                     rank.input_mhc(layer.attention);
             }
+            if (index == upper_prefill_layer())
+                rank.compact_upper_rows();
             rank.attention.forward_layer(index, rank.input.data(), rank.output.data(),
                                          rank.stream.get());
             if (rank.rows <= shifted_mhc_max_rows) {

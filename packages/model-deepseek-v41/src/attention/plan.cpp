@@ -27,6 +27,25 @@ int32_t AttentionPlan::rows() const noexcept {
     return static_cast<int32_t>(positions.host.size());
 }
 
+bool upper_prefill_enabled(int32_t rank_rows) noexcept {
+    constexpr int32_t min_rows = 768;
+    return rank_rows >= min_rows;
+}
+
+int32_t upper_prefill_begin(const AttentionLane& lane) noexcept {
+    const auto begin = lane.end - attention_window;
+    if (!lane.allow_upper_trim || !lane.prefill || lane.earliest_commit != lane.end ||
+        begin <= lane.begin)
+        return lane.begin;
+    if (std::max(lane.begin, lane.swa_floor) < std::min(begin, lane.prefix_hit))
+        return lane.begin;
+    return begin;
+}
+
+int32_t upper_prefill_layer() noexcept {
+    return candidate_layer;
+}
+
 namespace {
 
 int32_t candidate_width(int32_t visible) {
@@ -64,6 +83,7 @@ void AttentionPlan::reset() {
     lanes.clear();
     fresh.clear();
     candidate_ranges.clear();
+    retained_rows.clear();
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     mode_ranges.clear();
 #endif
@@ -111,26 +131,74 @@ size_t AttentionPlan::device_bytes() const noexcept {
 void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream) {
     const DeviceGuard guard(device);
     plan.reset();
+    upper.reset();
+    cut_spans.host.clear();
     for (auto lane : lanes) {
         if (lane.earliest_commit < 0)
             lane.earliest_commit = lane.begin;
         append(lane);
     }
+    upper.append_retained(plan, cut_spans);
     reserve();
     plan.upload(device, stream);
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    if (plan.rows() != 0) {
-        check_cuda(flashmla_rotary_rows(plan.positions.data(), frequencies(-1),
-                                        static_cast<float*>(work.rotary_rows[0].data()),
-                                        plan.rows(), stream),
-                   "Prepare uncompressed target rotary rows");
-        check_cuda(flashmla_rotary_rows(plan.positions.data(), frequencies(0),
-                                        static_cast<float*>(work.rotary_rows[1].data()),
-                                        plan.rows(), stream),
-                   "Prepare compressed target rotary rows");
-    }
+    prepare_rotary(plan, stream);
 #endif
 }
+
+void AttentionPlan::append_retained(const AttentionPlan& full,
+                                    AttentionMetadata<QuerySpan>& cut_spans) {
+    if (std::ranges::none_of(full.lanes, [](const AttentionBatchLane& lane) {
+            return upper_prefill_begin(lane.request) != lane.request.begin;
+        }))
+        return;
+    int32_t lower_row = 0;
+    for (const auto& lower : full.lanes) {
+        auto lane = lower.request;
+        lane.begin = upper_prefill_begin(lane);
+        if (lane.begin != lower.request.begin)
+            lane.swa_floor = lane.begin;
+        const int32_t upper_row = rows();
+        const auto first_kept = lower_row + lane.begin - lower.request.begin;
+        const auto end = lower_row + lower.request.end - lower.request.begin;
+        const auto first = full.spans[0].host.begin();
+        append_rows(first[lower_row].page_offset, lane, 1);
+        cut_spans.host.insert(cut_spans.host.end(), first + first_kept, first + end);
+        for (int32_t row = first_kept; row < end; ++row)
+            retained_rows.push_back(row);
+        append_candidates(lane);
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+        append_mode(lane);
+#endif
+        for (int32_t position = lower.window_first; position < lane.end; ++position)
+            window_sources.host.push_back(upper_row + position - lane.begin);
+        lower_row = end;
+    }
+}
+
+int32_t AttentionPlan::retained_row(int32_t row) const {
+    if (retained_rows.empty())
+        return row;
+    const auto retained = std::ranges::lower_bound(retained_rows, row);
+    if (retained == retained_rows.end() || *retained != row)
+        throw std::logic_error("Selected an elided DeepSeek prefill row");
+    return static_cast<int32_t>(retained - retained_rows.begin());
+}
+
+#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+void TargetAttentionState::prepare_rotary(const AttentionPlan& batch, cudaStream_t stream) {
+    if (batch.rows() == 0)
+        return;
+    check_cuda(flashmla_rotary_rows(batch.positions.data(), frequencies(-1),
+                                    static_cast<float*>(work.rotary_rows[0].data()), batch.rows(),
+                                    stream),
+               "Prepare uncompressed target rotary rows");
+    check_cuda(flashmla_rotary_rows(batch.positions.data(), frequencies(0),
+                                    static_cast<float*>(work.rotary_rows[1].data()), batch.rows(),
+                                    stream),
+               "Prepare compressed target rotary rows");
+}
+#endif
 
 void TargetAttentionState::append(const AttentionLane& lane) {
     if (lane.slot < 0 || static_cast<size_t>(lane.slot) >= cursors.size() || lane.swa_floor < 0 ||
@@ -158,7 +226,7 @@ void TargetAttentionState::append(const AttentionLane& lane) {
     const auto row_base = plan.rows();
     const auto page_offset = static_cast<int32_t>(plan.pages.host.size());
     plan.pages.host.insert(plan.pages.host.end(), pages.begin(), pages.end());
-    append_rows(lane, row_base, page_offset);
+    plan.append_rows(page_offset, lane, 2);
     plan.append_candidates(lane);
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     plan.append_mode(lane);
@@ -167,14 +235,15 @@ void TargetAttentionState::append(const AttentionLane& lane) {
     stage_lane(lane, row_base);
 }
 
-void TargetAttentionState::append_rows(const AttentionLane& lane, int32_t row_base,
-                                       int32_t page_offset) {
+void AttentionPlan::append_rows(int32_t page_offset, const AttentionLane& lane,
+                                int32_t query_ratios) {
+    const auto row_base = rows();
     const int64_t ring_base = static_cast<int64_t>(lane.slot) * attention_window;
     for (int32_t position = lane.begin; position < lane.end; ++position) {
         const int32_t first = std::max(lane.swa_floor, position + 1 - attention_window);
-        plan.positions.host.push_back(position);
-        for (int32_t ratio = 1; ratio <= 2; ++ratio) {
-            plan.spans[ratio - 1].host.push_back({
+        positions.host.push_back(position);
+        for (int32_t ratio = 1; ratio <= query_ratios; ++ratio) {
+            spans[ratio - 1].host.push_back({
                 ring_base,
                 row_base,
                 attention_window,
@@ -186,8 +255,8 @@ void TargetAttentionState::append_rows(const AttentionLane& lane, int32_t row_ba
             });
         }
     }
-    for (int32_t ratio = 1; ratio <= 2; ++ratio)
-        plan.max_visible[ratio - 1] = std::max(plan.max_visible[ratio - 1], lane.end / ratio);
+    for (int32_t ratio = 1; ratio <= query_ratios; ++ratio)
+        max_visible[ratio - 1] = std::max(max_visible[ratio - 1], lane.end / ratio);
 }
 
 void TargetAttentionState::append_emissions(const AttentionLane& lane, int32_t row_base) {

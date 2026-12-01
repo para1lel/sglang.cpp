@@ -4,9 +4,10 @@
 
 namespace sglang::deepseek_v41 {
 
-void TargetAttentionState::build_window(int32_t layer, const void* input, cudaStream_t stream) {
+void TargetAttentionState::build_window(int32_t layer, const AttentionPlan& batch,
+                                        const void* input, cudaStream_t stream) {
     const auto& weights = layers[layer];
-    const auto count = plan.rows();
+    const auto count = batch.rows();
     auto* kv = static_cast<uint8_t*>(work.attended.data());
     const auto* rope = frequencies(cache_owner(layer));
     const auto* source = static_cast<const uint8_t*>(input);
@@ -24,15 +25,15 @@ void TargetAttentionState::build_window(int32_t layer, const void* input, cudaSt
     }
     check_cuda(rms_norm(kv, weights.window_norm, kv, count, head_width, rms_epsilon, stream),
                "Normalize target sliding-window KV");
-    check_cuda(deepseek_v41::rope(kv, rope, plan.positions.data(), count, 1, head_width,
+    check_cuda(deepseek_v41::rope(kv, rope, batch.positions.data(), count, 1, head_width,
                                   rotary_width, false, stream),
                "Rotate target sliding-window KV");
     auto* packed = static_cast<uint8_t*>(work.window.data());
     check_cuda(pack(kv, nullptr, packed, count, CacheFormat::swa_mxfp8, stream),
                "Pack target sliding-window KV");
-    check_cuda(copy_cache_rows(packed, plan.window_sources.data(), nullptr, staged_window_at(layer),
-                               static_cast<int32_t>(plan.window_sources.host.size()), swa_row_bytes,
-                               stream),
+    check_cuda(copy_cache_rows(
+                   packed, batch.window_sources.data(), nullptr, staged_window_at(layer),
+                   static_cast<int32_t>(batch.window_sources.host.size()), swa_row_bytes, stream),
                "Stage target sliding-window KV");
 }
 

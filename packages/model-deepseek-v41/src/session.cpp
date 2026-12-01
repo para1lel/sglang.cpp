@@ -22,6 +22,12 @@ bool allows_device_verification(const Request& request) {
            request.labels.empty();
 }
 
+bool allows_upper_prefill(const Request& request) {
+    const auto& options = request.options;
+    return options.score_prompt == 0 && options.top_logits == 0 &&
+           options.generated_top_logprobs < 0 && request.labels.empty();
+}
+
 void trace_verification(uint64_t wave_id, int32_t rank, const RankWave& wave) {
     const size_t device = wave.verifications.size();
     const size_t cpu = wave.drafts.size() - device;
@@ -229,7 +235,7 @@ void Session::prepare_rank(RankWave& wave, const SglangModelDepRankPlanV1& plan,
     }
 }
 
-void Session::build_rows(RankWave& wave) {
+void Session::build_rows(RankWave& wave, bool allow_trim) {
     wave.attention.clear();
     wave.tokens.clear();
     wave.history.clear();
@@ -251,6 +257,7 @@ void Session::build_rows(RankWave& wave) {
             {plan.pages, plan.page_count},
             plan.phase == SGLANG_MODEL_DEP_PREFILL ? lane.end : first + 1,
             plan.phase == SGLANG_MODEL_DEP_PREFILL,
+            allow_trim && allows_upper_prefill(request),
         });
         for (auto position = first; position < lane.end; ++position) {
             const int32_t current = token(position);
@@ -496,10 +503,16 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1>
             for (int rank = 0; rank < dep_ranks; ++rank)
                 waves_[rank].proposals = std::move(proposals[rank]);
         }
+        const bool allow_trim = std::ranges::any_of(waves_, [](const auto& wave) {
+            int32_t rows = 0;
+            for (const auto& lane : wave.lanes)
+                rows += lane.end - lane.plan->begin;
+            return upper_prefill_enabled(rows);
+        });
         std::array<TargetRankBatch, dep_ranks> batches{};
         for (int rank = 0; rank < dep_ranks; ++rank) {
             auto& wave = waves_[rank];
-            build_rows(wave);
+            build_rows(wave, allow_trim);
             batches[rank] = {wave.attention, wave.tokens, wave.history};
         }
         model_.forward(batches);

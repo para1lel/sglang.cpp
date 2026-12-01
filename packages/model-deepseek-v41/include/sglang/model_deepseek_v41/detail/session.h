@@ -89,7 +89,7 @@ class Session {
 
   private:
     void prepare_rank(RankWave& wave, const SglangModelDepRankPlanV1& plan, DraftModel* draft);
-    static void build_rows(RankWave& wave);
+    static void build_rows(RankWave& wave, bool allow_trim);
     void score_prompt(int32_t rank, const WaveLane& lane);
     void launch_scores(uint64_t wave_id, int32_t rank, RankWave& wave, DraftModel* draft);
     std::vector<Output> consume_rank(int32_t rank, const RankWave& wave, DraftModel* draft);

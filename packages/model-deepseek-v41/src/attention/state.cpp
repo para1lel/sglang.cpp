@@ -155,7 +155,7 @@ void TargetAttentionState::reserve() {
     work.selected.reserve(device, rows *
                                       std::min(max_visible, static_cast<size_t>(max_index_topk)) *
                                       sizeof(int32_t));
-    work.candidates.reserve(device, plan.candidate_elements * sizeof(int32_t));
+    work.candidates.reserve(device, queries(candidate_layer).candidate_elements * sizeof(int32_t));
 }
 
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
@@ -218,7 +218,8 @@ AttentionMemory TargetAttentionState::memory() const noexcept {
 }
 
 size_t TargetAttentionState::device_bytes() const noexcept {
-    auto bytes = rope_frequencies.size() + work.device_bytes() + plan.device_bytes();
+    auto bytes = rope_frequencies.size() + work.device_bytes() + plan.device_bytes() +
+                 upper.device_bytes() + cut_spans.device.size();
     for (const auto& owner : owners)
         bytes += owner.global.size() + owner.keys.size() + owner.saved.size() +
                  owner.saved_gates.size() + owner.tail.size() + owner.tail_gates.size();
@@ -239,6 +240,18 @@ void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t
 
 const int32_t* TargetAttention::positions() const noexcept {
     return state_->plan.positions.data();
+}
+
+std::span<const int32_t> TargetAttention::retained_rows() const noexcept {
+    return state_->upper.retained_rows;
+}
+
+int32_t TargetAttention::retained_row(int32_t row) const {
+    return state_->upper.retained_row(row);
+}
+
+void TargetAttention::write_upper_prefill_cache(const void* input, cudaStream_t stream) {
+    state_->write_upper_prefill_cache(input, stream);
 }
 
 void TargetAttention::forward_layer(int32_t layer, const void* input, void* output,

@@ -139,3 +139,21 @@ target("deepseek-v41-production-oracle")
         os.vrunv("python3", table.join({"-IB", script}, option.get("arguments") or {}))
     end)
 target_end()
+
+target("deepseek-v41-upper-prefill-oracle")
+    set_kind("binary")
+    set_default(false)
+    set_targetdir("$(builddir)/bin")
+    if has_config("deepseek_v41_fused_attention") then
+        add_defines("SGLANG_DEEPSEEK_V41_FUSED_ATTENTION")
+    end
+    add_includedirs("include", "../parallel-runtime/include", "../sequence-cache/include",
+                    "../ops-deepseek-v41/include", "../../core/include")
+    add_sysincludedirs(path.join(prefix, "include"), path.join(toolkit, "include"))
+    add_linkdirs(path.join(toolkit, "lib"))
+    add_rpathdirs(path.join(toolkit, "lib"))
+    add_cxxflags("-ffunction-sections", "-fdata-sections", {force = true})
+    add_ldflags("-Wl,--gc-sections", {force = true})
+    add_syslinks("cudart")
+    add_files("tests/upper_prefill_oracle.cpp", "src/attention/plan.cpp", "src/device.cpp")
+target_end()

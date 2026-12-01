@@ -108,6 +108,7 @@ struct AttentionPlan {
     std::vector<AttentionBatchLane> lanes;
     std::vector<FreshRange> fresh;
     std::vector<CandidateRange> candidate_ranges;
+    std::vector<int32_t> retained_rows;
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     std::vector<AttentionModeRange> mode_ranges;
 #endif
@@ -127,6 +128,9 @@ struct AttentionPlan {
     size_t candidate_elements = 0;
 
     int32_t rows() const noexcept;
+    int32_t retained_row(int32_t row) const;
+    void append_rows(int32_t page_offset, const AttentionLane& lane, int32_t query_ratios);
+    void append_retained(const AttentionPlan& full, AttentionMetadata<QuerySpan>& cut_spans);
     void append_candidates(const AttentionLane& lane);
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     void append_mode(const AttentionLane& lane);
@@ -192,12 +196,15 @@ struct TargetAttentionState {
 
     void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream);
     void append(const AttentionLane& lane);
-    void append_rows(const AttentionLane& lane, int32_t row_base, int32_t page_offset);
     void append_emissions(const AttentionLane& lane, int32_t row_base);
     void stage_lane(const AttentionLane& lane, int32_t row_base);
     void reserve();
+    void write_upper_prefill_cache(const void* input, cudaStream_t stream);
+    const AttentionPlan& queries(int32_t layer) const noexcept;
+    const AttentionMetadata<QuerySpan>& query_spans(int32_t layer, int32_t ratio) const noexcept;
     void forward(int32_t layer, const void* input, void* output, cudaStream_t stream);
-    void build_window(int32_t layer, const void* input, cudaStream_t stream);
+    void build_window(int32_t layer, const AttentionPlan& batch, const void* input,
+                      cudaStream_t stream);
     void append_cache(int32_t owner, const void* input, cudaStream_t stream);
     void project_fresh(const void* input, Matrix weight, float* output, cudaStream_t stream);
     void pool_pairs(const AttentionWeights& weights, AttentionOwner& owner, const void* input,
@@ -210,6 +217,7 @@ struct TargetAttentionState {
     void project_output(const AttentionLayer& attention, const AttentionTile& batch,
                         cudaStream_t stream);
 #ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
+    void prepare_rotary(const AttentionPlan& batch, cudaStream_t stream);
     void reserve_fused(size_t rows, size_t tile);
 #endif
     void commit(std::span<const int32_t> ends, cudaStream_t stream);
@@ -229,6 +237,8 @@ struct TargetAttentionState {
     std::array<AttentionOwner, kv_owner_layers.size()> owners;
     DeviceBuffer rope_frequencies;
     AttentionPlan plan;
+    AttentionPlan upper;
+    AttentionMetadata<QuerySpan> cut_spans;
     AttentionWorkspace work;
 };
 

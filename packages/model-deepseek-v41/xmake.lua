@@ -62,6 +62,8 @@ target("sglang_deepseek_v41_shifted_mhc_images")
     set_values("shifted_mhc.source", path.join(os.scriptdir(), "shifted_mhc"))
     on_build(function (target)
         import("core.project.depend")
+        import("core.base.json")
+        import("lib.detect.find_program")
 
         local source = target:values("shifted_mhc.source")
         local directory = path.absolute(target:targetdir())
@@ -70,18 +72,70 @@ target("sglang_deepseek_v41_shifted_mhc_images")
         local lock = path.join(source, "requirements.txt")
         local include = path.join(path.directory(source), "include")
         local header = path.join(include, "sglang/model_deepseek_v41/detail/shifted_mhc_images.h")
+        local uv = assert(find_program("uv", {force = true}), "uv is required for shifted mHC")
+        local cxx = assert(find_program("c++", {force = true}), "c++ is required for shifted mHC")
+        local environment = path.join(directory, "venv")
+        local python = path.join(environment, "bin/python")
+        local python_find = {"python", "find", "--no-project", "--resolve-links", "3.12"}
+        local interpreter = try {
+            function () return os.iorunv(uv, python_find) end,
+        }
+        if not interpreter then
+            os.mkdir(directory)
+            os.vrunv(uv, {"venv", "--allow-existing", "--python", "3.12", environment})
+            interpreter = os.iorunv(uv, python_find)
+        end
+        interpreter = interpreter:trim()
+        local localdir = os.getenv("SGLANG_VLLM_SHIFTED_MHC_DIR") or ""
+        local files = {script, lock, header, uv, cxx, interpreter}
+        if localdir ~= "" then
+            localdir = path.absolute(localdir)
+            for _, filename in ipairs({"LICENSE", "cvt.py", "mhc_boundary.py"}) do
+                table.insert(files, path.join(localdir, filename))
+            end
+        end
+        local inputs = {localdir}
+        for _, filename in ipairs(files) do
+            assert(os.isfile(filename), "Missing shifted mHC input: " .. filename)
+            table.insert(inputs, hash.sha256(filename))
+        end
+        for _, filename in ipairs({object, python, path.join(directory, "shifted_mhc_images.cpp"),
+                                  path.join(directory, "shifted_mhc.json"),
+                                  path.join(directory, "vLLM.LICENSE")}) do
+            table.insert(files, filename)
+        end
         depend.on_changed(function ()
             os.mkdir(directory)
-            local environment = path.join(directory, "venv")
-            local python = path.join(environment, "bin/python")
-            os.vrunv("uv", {"venv", "--allow-existing", "--python", "3.12", environment})
-            os.vrunv("uv", {"pip", "install", "--python", python, "--only-binary", ":all:",
-                            "--require-hashes", "--requirements", lock})
-            os.vrunv(python, {"-IB", script, directory})
-            os.vrunv("c++", {"-std=c++20", "-fPIC", "-I" .. include, "-c",
-                             path.join(directory, "shifted_mhc_images.cpp"), "-o", object})
-        end, {dependfile = target:dependfile(object), lastmtime = os.mtime(object),
-              files = {script, lock, header}})
+            os.vrunv(uv, {"venv", "--allow-existing", "--python", interpreter, environment})
+            os.vrunv(uv, {"pip", "install", "--python", python, "--only-binary", ":all:",
+                          "--require-hashes", "--reinstall", "--requirements", lock})
+            local stage = path.join(directory, path.filename(os.tmpfile()))
+            os.mkdir(stage)
+            try {
+                function ()
+                    os.vrunv(python, {"-IB", script, stage, cxx, uv},
+                             {envs = {SGLANG_VLLM_SHIFTED_MHC_DIR = localdir}})
+                    local generated = path.join(stage, "shifted_mhc_images.cpp")
+                    local compiled = path.join(stage, "shifted_mhc_images.o")
+                    os.vrunv(cxx, {"-std=c++20", "-fPIC", "-I", include, "-c", generated,
+                                  "-o", compiled})
+                    local receipt = path.join(stage, "shifted_mhc.json")
+                    local manifest = json.loadfile(receipt)
+                    manifest.object_sha256 = hash.sha256(compiled)
+                    json.savefile(receipt, manifest, {indent = true})
+                    for _, filename in ipairs({generated, receipt, path.join(stage, "vLLM.LICENSE"),
+                                              compiled}) do
+                        os.mv(filename, path.join(directory, path.filename(filename)))
+                    end
+                end,
+                finally {
+                    function (ok, errors)
+                        os.tryrm(stage)
+                        if not ok then raise(errors) end
+                    end,
+                },
+            }
+        end, {dependfile = target:dependfile(object), files = files, values = inputs})
     end)
 target_end()
 
@@ -97,7 +151,9 @@ target("sglang-model-deepseek-v41")
     add_deps("sglang_deepseek_v41_shifted_mhc_images", {inherit = false})
     before_link(function (target)
         local images = target:dep("sglang_deepseek_v41_shifted_mhc_images"):targetdir()
-        table.insert(target:objectfiles(), path.absolute(path.join(images, "shifted_mhc_images.o")))
+        local object = path.absolute(path.join(images, "shifted_mhc_images.o"))
+        table.insert(target:objectfiles(), object)
+        target:data_add("linkdepfiles", object)
         local flashmla = target:dep("sglang_ops_deepseek_v41_flashmla")
         if flashmla then
             table.insert(target:data("linkdepfiles"), flashmla:data("flashmla.archive"))

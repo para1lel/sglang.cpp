@@ -85,7 +85,7 @@ host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build/deepseek-v4
 host xmake build -P . -y sglang-server
 ```
 
-Retain `SHA256SUMS`, `source.sha256`, and `nvcc-version.txt` from `build/deepseek-v41/external/flashmla/`. Retain `SHA256SUMS` and `source.sha256` from `build/deepseek-v41/external/paged-index/` and `build/deepseek-v41/external/shifted-mhc/shifted_mhc.json`.
+Retain `SHA256SUMS`, `source.sha256`, `vendor.sha256`, and `nvcc-version.txt` from `build/deepseek-v41/external/flashmla/`. Retain `SHA256SUMS` and `source.sha256` from `build/deepseek-v41/external/paged-index/` and `build/deepseek-v41/external/shifted-mhc/shifted_mhc.json`.
 
 Use the server and manifest from that build. Keep shared command-line arguments enabled in the generated manifest. Use four B200s that meet the [MegaMoE device and peer-atomic requirements](../packages/model-deepseek-v41/docs/README.md#runtime-path). Execute the launcher in one terminal. Save its command receipt and output.
 

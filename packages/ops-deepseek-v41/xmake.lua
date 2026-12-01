@@ -52,9 +52,15 @@ if has_config("deepseek-v41") and has_config("deepseek_v41_fused_attention") the
                     table.insert(fingerprints, hash.sha256(archive_source))
                 end
             end
+            for _, receipt in ipairs({archive, path.join(directory, "source.sha256"),
+                                        path.join(directory, "vendor.sha256"),
+                                        path.join(directory, "SHA256SUMS"),
+                                        path.join(directory, "nvcc-version.txt")}) do
+                table.insert(files, receipt)
+            end
             depend.on_changed(function ()
                 os.vrunv("bash", {path.join(source, inputs[1]), directory}, {envs = {NVCC = nvcc}})
-            end, {dependfile = target:dependfile(archive), lastmtime = os.mtime(archive),
+            end, {dependfile = target:dependfile(archive),
                   files = files, values = fingerprints})
         end)
     target_end()

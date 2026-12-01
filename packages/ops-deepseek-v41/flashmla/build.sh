@@ -24,7 +24,7 @@ verify() {
 }
 
 fetch() {
-    local archive=$1 repo=$2 revision=$3 digest=$4 root=$5 offline=$6
+    local archive=$1 repo=$2 revision=$3 digest=$4 offline=$5
     if [[ ! -f $archive ]]; then
         if [[ -n $offline ]]; then
             cp "$offline" "$stage/$archive"
@@ -35,19 +35,18 @@ fetch() {
         fi
         verify "$digest" "$stage/$archive"
         mv "$stage/$archive" "$archive"
+    elif [[ -n $offline ]]; then
+        verify "$digest" "$offline"
     fi
     verify "$digest" "$archive"
-    if [[ ! -d $root ]]; then
-        tar -xzf "$archive" -C "$stage"
-        mv "$stage/$root" "$root"
-    fi
+    tar -xzf "$archive" -C "$stage"
 }
 
-flash="$build_dir/FlashMLA-$flash_rev"
-cutlass="$build_dir/cutlass-$cutlass_rev"
-fetch flashmla.tar.gz vllm-project/FlashMLA "$flash_rev" "$flash_sha" "${flash##*/}" \
+flash="$stage/FlashMLA-$flash_rev"
+cutlass="$stage/cutlass-$cutlass_rev"
+fetch flashmla.tar.gz vllm-project/FlashMLA "$flash_rev" "$flash_sha" \
     "${SGLANG_FLASHMLA_ARCHIVE:-}"
-fetch cutlass.tar.gz NVIDIA/cutlass "$cutlass_rev" "$cutlass_sha" "${cutlass##*/}" \
+fetch cutlass.tar.gz NVIDIA/cutlass "$cutlass_rev" "$cutlass_sha" \
     "${SGLANG_FLASHMLA_CUTLASS_ARCHIVE:-}"
 verify "$flash_license" "$flash/LICENSE"
 verify "$cutlass_license" "$cutlass/LICENSE.txt"
@@ -60,11 +59,14 @@ flags=(-gencode arch=compute_100a,code=sm_100a -std=c++20 -O3
 fused="$flash/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd"
 objects=(flashmla_attention.o)
 pids=()
+kernels=(v41_h64_decode_nonorm v41fp4_h64_decode_nonorm v41_h64_prefill_nonorm)
 cd "$stage"
 sources=(flashmla/build.sh flashmla/flashmla_attention.cu
     include/sglang/ops/deepseek_v41.h include/sglang/ops/deepseek_v41_flashmla.h)
 (cd "$source_dir/.." && sha256sum "${sources[@]}") > source.sha256
-for kernel in v41_h64_decode_nonorm v41fp4_h64_decode_nonorm v41_h64_prefill_nonorm; do
+printf '%s  flashmla.tar.gz\n%s  cutlass.tar.gz\n' "$flash_sha" "$cutlass_sha" > vendor.sha256
+for kernel in "${kernels[@]}"; do
+    sha256sum "${fused#"$stage/"}/core_attn/instantiations/$kernel.cu" >> vendor.sha256
     objects+=("$kernel.o")
     "$nvcc" "${flags[@]}" -c "$fused/core_attn/instantiations/$kernel.cu" -o "$kernel.o" &
     pids+=("$!")
@@ -81,9 +83,10 @@ ar rcsD libsglang_flashmla_attention.a "${objects[@]}"
 mkdir -p licenses
 cp "$flash/LICENSE" licenses/FlashMLA-MIT.txt
 cp "$cutlass/LICENSE.txt" licenses/CUTLASS-BSD-3-Clause.txt
-sha256sum libsglang_flashmla_attention.a source.sha256 licenses/*.txt > SHA256SUMS
 "$nvcc" --version > nvcc-version.txt
+sha256sum libsglang_flashmla_attention.a source.sha256 vendor.sha256 nvcc-version.txt \
+    licenses/*.txt > SHA256SUMS
 mkdir -p "$build_dir/licenses"
 mv licenses/*.txt "$build_dir/licenses/"
-mv source.sha256 nvcc-version.txt libsglang_flashmla_attention.a "$build_dir/"
+mv source.sha256 vendor.sha256 nvcc-version.txt libsglang_flashmla_attention.a "$build_dir/"
 mv SHA256SUMS "$build_dir/"

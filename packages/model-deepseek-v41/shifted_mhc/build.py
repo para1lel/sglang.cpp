@@ -98,7 +98,11 @@ def write_images(output: Path, boundary: ModuleType) -> dict[str, str]:
     return manifest
 
 
-def main(output: Path) -> None:
+def identify_tool(tool: Path) -> dict[str, str]:
+    return {"path": str(tool), "sha256": sha256(tool.read_bytes()).hexdigest()}
+
+
+def main(output: Path, compiler: Path, uv: Path) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["CUTE_DSL_ARCH"] = "sm_100a"
     sources = {Path(path).name: load_source(path, digest) for path, digest in SOURCES.items()}
@@ -108,11 +112,24 @@ def main(output: Path) -> None:
         boundary = load_boundary(root, sources)
         source = root / "shifted_mhc_images.cpp"
         manifest = write_images(source, boundary)
-        receipt = {"vllm_revision": REVISION, "source_sha256": SOURCES, "cubin_sha256": manifest}
-        (output / "shifted_mhc.json").write_text(json.dumps(receipt, indent=2) + "\n")
-        (output / "vLLM.LICENSE").write_bytes(sources["LICENSE"])
-        source.replace(output / source.name)
+        receipt = {
+            "vllm_revision": REVISION,
+            "source_sha256": SOURCES,
+            "cubin_sha256": manifest,
+            "tools": {
+                "uv": identify_tool(uv),
+                "c++": identify_tool(compiler),
+                "python": identify_tool(Path(sys.executable).resolve()),
+            },
+        }
+        receipt_path = root / "shifted_mhc.json"
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+        license_path = root / "vLLM.LICENSE"
+        license_path.write_bytes(sources["LICENSE"])
+        for artifact in (source, receipt_path, license_path):
+            artifact.replace(output / artifact.name)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    directory, cxx, uv_executable = map(Path, sys.argv[1:])
+    main(directory.resolve(), cxx, uv_executable)

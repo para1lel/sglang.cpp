@@ -190,14 +190,29 @@ void pack_responses(const RankScratch& scratch, Matrix shard, int count, cudaStr
 
 cudaError_t project_engram(const RankScratch& scratch, Matrix projection, int rows,
                            cudaStream_t stream) {
-    if (rows >= packed_projection_min_rows && rows <= packed_projection_max_rows) {
-        auto* packed = static_cast<uint8_t*>(scratch.projection_packed.data());
-        auto* scales = packed + (static_cast<size_t>(rows) * engram_input_width);
-        return linear_prefill_mxfp8(scratch.gathered.data(), projection, scratch.projected.data(),
-                                    rows, packed, scales, stream);
+    const auto* input = static_cast<const uint16_t*>(scratch.gathered.data());
+    auto* output = static_cast<uint16_t*>(scratch.projected.data());
+    if (rows < packed_projection_min_rows) {
+        return linear(input, projection, output, rows, Scalar::bf16, Scalar::bf16, stream);
     }
-    return linear(scratch.gathered.data(), projection, scratch.projected.data(), rows, Scalar::bf16,
-                  Scalar::bf16, stream);
+    auto* packed = static_cast<uint8_t*>(scratch.projection_packed.data());
+    for (int first = 0; first < rows;) {
+        const int remaining = rows - first;
+        int count = std::min(remaining, packed_projection_max_rows);
+        if (remaining > count && remaining - count < packed_projection_min_rows) {
+            count = remaining - packed_projection_min_rows;
+        }
+        const auto offset = static_cast<size_t>(first);
+        auto* scales = packed + (static_cast<size_t>(count) * engram_input_width);
+        const auto status = linear_prefill_mxfp8(input + (offset * engram_input_width), projection,
+                                                 output + (offset * projection_width), count,
+                                                 packed, scales, stream);
+        if (status != cudaSuccess) {
+            return status;
+        }
+        first += count;
+    }
+    return cudaSuccess;
 }
 
 void apply_rank(const RankScratch& scratch, const EngramRankBatch& batch,

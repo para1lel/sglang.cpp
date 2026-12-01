@@ -154,6 +154,8 @@ cudaError_t mhc_pre(const void* residual, const float* coefficients, void* outpu
                     int32_t width, cudaStream_t stream);
 cudaError_t mhc_post(const void* input, const void* residual, const float* coefficients,
                      void* output, int32_t rows, int32_t width, cudaStream_t stream);
+cudaError_t mhc_post_standalone(const void* input, const void* residual, const float* coefficients,
+                                void* output, int32_t rows, int32_t width, cudaStream_t stream);
 cudaError_t mhc_mean(const void* residual, void* output, int32_t rows, int32_t width,
                      int32_t output_stride, cudaStream_t stream);
 

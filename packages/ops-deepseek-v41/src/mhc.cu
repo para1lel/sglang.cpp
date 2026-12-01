@@ -13,7 +13,7 @@ constexpr int32_t mix_warps = threads / warp_width;
 constexpr int32_t post_base = hc_streams;
 constexpr int32_t combination_base = 2 * hc_streams;
 
-enum class MixOperation { expand, pre, post, mean };
+enum class MixOperation { expand, pre, post, standalone_post, mean };
 
 int32_t blocks_for(int64_t elements) {
     return static_cast<int32_t>(
@@ -277,11 +277,18 @@ struct MixInput {
     int32_t stride;
 };
 
+template <bool standalone>
 __device__ void apply_post(const float (&values)[hc_streams], const float* mix, float value,
                            __nv_bfloat16* output, int32_t width) {
     for (int32_t dest = 0; dest < hc_streams; ++dest) {
-        float sum = mix[post_base + dest] * value;
-        for (int32_t src = 0; src < hc_streams; ++src) {
+        float sum = 0.0F;
+        if constexpr (standalone) {
+            sum = __fmul_rn(mix[combination_base + dest], values[0]);
+            sum = __fmaf_rn(mix[post_base + dest], value, sum);
+        } else {
+            sum = mix[post_base + dest] * value;
+        }
+        for (int32_t src = standalone ? 1 : 0; src < hc_streams; ++src) {
             sum = fmaf(mix[combination_base + (src * hc_streams) + dest], values[src], sum);
         }
         output[static_cast<int64_t>(dest) * width] = __float2bfloat16(sum);
@@ -322,7 +329,8 @@ __global__ void apply_kernel(MixInput input, __nv_bfloat16* output) {
                 output[i] = __float2bfloat16(sum);
             } else {
                 const auto* mix = input.coefficients + (row * hc_coefficients);
-                apply_post(values, mix, __bfloat162float(input.input[i]), output + base, width);
+                apply_post<operation == MixOperation::standalone_post>(
+                    values, mix, __bfloat162float(input.input[i]), output + base, width);
             }
         }
     }
@@ -342,13 +350,13 @@ cudaError_t apply(const void* input, const void* residual, const float* coeffici
     if (rows == 0) {
         return cudaSuccess;
     }
+    constexpr bool post =
+        operation == MixOperation::post || operation == MixOperation::standalone_post;
     if (rows < 0 || width <= 0 || width > INT32_MAX / hc_streams || output == nullptr ||
         (operation != MixOperation::expand && residual == nullptr) ||
         (operation == MixOperation::mean && stride < width) ||
-        ((operation == MixOperation::post || operation == MixOperation::expand) &&
-         input == nullptr) ||
-        ((operation == MixOperation::pre || operation == MixOperation::post) &&
-         coefficients == nullptr)) {
+        ((post || operation == MixOperation::expand) && input == nullptr) ||
+        ((operation == MixOperation::pre || post) && coefficients == nullptr)) {
         return cudaErrorInvalidValue;
     }
     const int64_t elements = static_cast<int64_t>(rows) * width;
@@ -421,6 +429,12 @@ cudaError_t mhc_post(const void* input, const void* residual, const float* coeff
                      void* output, int32_t rows, int32_t width, cudaStream_t stream) {
     return apply<MixOperation::post>(input, residual, coefficients, output, rows, width, width,
                                      stream);
+}
+
+cudaError_t mhc_post_standalone(const void* input, const void* residual, const float* coefficients,
+                                void* output, int32_t rows, int32_t width, cudaStream_t stream) {
+    return apply<MixOperation::standalone_post>(input, residual, coefficients, output, rows, width,
+                                                width, stream);
 }
 
 cudaError_t mhc_mean(const void* residual, void* output, int32_t rows, int32_t width,

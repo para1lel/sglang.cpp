@@ -27,6 +27,10 @@ constexpr size_t blas_workspace_bytes = size_t{4} * 1024 * 1024;
 constexpr size_t row_bytes = size_t{hidden_width} * 2;
 constexpr int first_tap = target_layers - 3;
 
+constexpr bool has_engram(int32_t layer) {
+    return layer == 1 || layer == 14;
+}
+
 struct Layer {
     MhcWeights attention;
     MhcWeights ffn;
@@ -148,7 +152,7 @@ struct RankState {
     bool can_shift_mhc() const noexcept;
     bool shift_attention(int32_t layer) const;
     void prepare_host_scores(size_t indices_bytes);
-    void finish_mhc();
+    void finish_mhc(bool standalone);
     void tap(int32_t layer);
     float* launch_logits(std::span<const int32_t> selected,
                          std::span<const TargetScoreRange> host_ranges,
@@ -212,7 +216,7 @@ RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_t
             {},
         });
         auto& loaded = layers.back();
-        if (layer > 0 && layer != 1 && layer != 14 && (!use_draft || layer < first_tap))
+        if (layer > 0 && !has_engram(layer) && (!use_draft || layer < first_tap))
             loaded.attention_fragments = shifted_mhc.pack(loaded.attention, stream.get());
         loaded.ffn_fragments = shifted_mhc.pack(loaded.ffn, stream.get());
     }
@@ -335,10 +339,12 @@ bool RankState::shift_attention(int32_t layer) const {
            layers[layer].attention_fragments.data() != nullptr;
 }
 
-void RankState::finish_mhc() {
+void RankState::finish_mhc(bool standalone) {
     const DeviceGuard guard(device);
-    deepseek_v41::finish_mhc(output.data(), residual.data(),
-                             static_cast<const float*>(current.data()), rows, stream.get());
+    const auto post = standalone ? mhc_post_standalone : mhc_post;
+    check_cuda(post(output.data(), residual.data(), static_cast<const float*>(current.data()),
+                    residual.data(), rows, hidden_width, stream.get()),
+               "Expand DeepSeek sublayer output");
     std::swap(previous, current);
 }
 
@@ -564,7 +570,7 @@ TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenize
 }
 
 void TargetState::layer(int32_t index) {
-    const bool inject_engram = index == 1 || index == 14;
+    const bool inject_engram = has_engram(index);
     if (inject_engram) {
         std::array<EngramRankBatch, dep_ranks> batches{};
         for (size_t i = 0; i < ranks.size(); ++i) {
@@ -600,7 +606,7 @@ void TargetState::layer(int32_t index) {
             if (rank.can_shift_mhc()) {
                 rank.shift_mhc(layer.ffn, layer.ffn_fragments);
             } else {
-                rank.finish_mhc();
+                rank.finish_mhc(false);
                 rank.input_mhc(layer.ffn);
             }
         }
@@ -610,9 +616,11 @@ void TargetState::layer(int32_t index) {
         };
     }
     forward_ffn(*dep, group, ffn);
+    const int32_t next = index + 1;
+    const bool standalone = has_engram(next) || next == target_layers;
     for (const auto& rank : ranks) {
-        if (rank->rows != 0 && !rank->shift_attention(index + 1))
-            rank->finish_mhc();
+        if (rank->rows != 0 && !rank->shift_attention(next))
+            rank->finish_mhc(standalone);
     }
 }
 

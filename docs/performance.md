@@ -2,15 +2,20 @@
 
 ## AgentX performance standard
 
-AgentX 256k is the repository’s formal performance benchmark. Use Qwen3.8-27B-FP8 and GPU-resident prefix reuse on both native and pinned vLLM. Match checkpoint, tokenizer, B200 devices and pinned replay inputs. [Frozen inputs](../packages/model-qwen/docs/agentx-256k.md#frozen-inputs) · [Run matrix](../packages/model-qwen/docs/agentx-256k.md#run-matrix)
+Use the pinned AgentX workload for the model and placement under evaluation. Match checkpoint, tokenizer, physical GPU UUIDs, rank order, and client placement across native and pinned vLLM. Both arms use GPU-resident prefix reuse.
 
-Build the native Release server and run the reference in its separate environment. Record the exact revisions, effective configurations, artifact hashes, GPU UUIDs and CPU sets. Include the active plugin versions and the manifest used for the native arm. Complete the affected correctness checks before measuring. [Host build](../README.md#build-on-the-project-host) · [Development workflow](../packages/model-qwen/docs/development.md#development-workflow)
+| Model | Formal local comparison | Runbook |
+| --- | --- | --- |
+| DeepSeek-V4.1-Flash | 1,048,576-token context, full WEKA trace, TP1/DP4/EP4 on four B200s, 64 replay lanes, 3,600 seconds of dispatch and 30 seconds of drain | [DeepSeek AgentX contract](deepseek-v41-agentx.md) |
+| Qwen3.8-27B-FP8 | 262,144-token context, 256k WEKA trace, TP1 or TP2 on B200, eight lanes per GPU, 1,800 seconds of dispatch and 30 seconds of drain | [Qwen AgentX 256k runbook and historical results](../packages/model-qwen/docs/agentx-256k.md) |
 
-Use the pinned AgentX client for the 1,800-second closed-loop replay at eight live agent clients per GPU. Follow the documented setup, warmup, dispatch and drain boundaries. Report P90 normalized interactivity, input and output tokens per second per chip, actual and theoretical KV hit rates and request coverage. [Execution](../packages/model-qwen/docs/agentx-256k.md#execution) · [Scoring and evidence](../packages/model-qwen/docs/agentx-256k.md#scoring-and-evidence) · [Archived results](../packages/model-qwen/docs/agentx-256k.md#timed-agentx-results)
+Build the native Release server and run the reference in its separate environment. Complete affected correctness checks before measuring. Record revisions, commands, effective settings, artifact hashes, and hardware and CPU placement. Record the native manifest, active plugin versions, and resolved binaries. [Host build](../README.md#build-on-the-project-host)
+
+Report P90 normalized interactivity, input and output tokens per second per physical chip, and actual and theoretical KV hit rates. Include request coverage and each phase boundary. Use each model’s runbook for eligibility and scoring.
 
 ## Short AgentX plugin comparisons
 
-Use matched short replays to screen plugin candidates. Keep scheduler code and settings fixed. Match model, TP, draft depth, cache capacity, GPU UUIDs, rank order and CPU placement. Retain each candidate's source revision, executable, manifest, resolved plugin libraries and their hashes in immutable run artifacts. Verify effective settings in `/server_info` and cache capacity in `/metrics`. [Server information](../packages/api-protocols/docs/native-model-info.md#server-information) · [Capacity checks](../packages/model-qwen/docs/development.md#development-workflow)
+Use matched short replays to screen Qwen plugin candidates. Keep scheduler code and settings fixed. Match model, TP, draft depth, cache capacity, GPU UUIDs, rank order and CPU placement. Retain each candidate's source revision, executable, manifest, resolved plugin libraries and their hashes in immutable run artifacts. Verify effective settings in `/server_info` and cache capacity in `/metrics`. [Server information](../packages/api-protocols/docs/native-model-info.md#server-information) · [Capacity checks](../packages/model-qwen/docs/development.md#development-workflow)
 
 Launch each candidate with `--plugin-manifest`, or reload its manifest after the previous replay drains and the runtime is idle. Use immutable library paths and distinct versions for replacement plugins in a reload. Wait for `/ready` and an active `/_runtime` epoch with the intended package versions. Require a new epoch after reload. Capture `/_runtime` before and after each replay to verify that it ran in one epoch. [Plugin loading and reload](plugins.md#load-drain-and-update) · [Readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback)
 
@@ -22,7 +27,7 @@ CLIENT_DIR=$(mktemp -d "$PWD/artifacts/agentx-256k/short-client.XXXXXX")
 cp benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock} "$CLIENT_DIR/"
 ```
 
-In the copy, replace `--benchmark-duration 1800` with the same shorter duration for every arm. Below 900 seconds, add `--unsafe-override` to the copied AgentX command. With that override, dispatches below the pinned client's duration floor carry `submission_valid=false`. Keep the other replay options fixed. [Wrapper duration](../benchmarks/agentx/run-agentx.sh#L42)<!-- prefix: "--benchmark-" --> · [Harness pin](../benchmarks/agentx/pixi.toml#L10)<!-- prefix: "agentx-harne" -->
+In the copy, replace the Qwen arm’s `--benchmark-duration 1800` with the same shorter duration for every arm. Below 900 seconds, add `--unsafe-override` to the copied AgentX command. With that override, dispatches below the pinned client's duration floor carry `submission_valid=false`. Keep the other replay options fixed. [Qwen replay command](../packages/model-qwen/docs/agentx-256k.md#execution) · [Harness pin](../benchmarks/agentx/pixi.toml#L10)<!-- prefix: "agentx-harne" -->
 
 Start each arm with empty resident prefix pools. After cache-populating probes, send `POST /reset_prefix_cache` with `{}` after readiness and while idle. Require HTTP 200 with `{"success":true}`. Verify GPU prefix reuse is enabled. [Idle reset](../packages/api-protocols/src/prefix_controls.cpp#L284)<!-- prefix: "void Connect" --> · [Server information](../packages/api-protocols/docs/native-model-info.md#server-information)
 

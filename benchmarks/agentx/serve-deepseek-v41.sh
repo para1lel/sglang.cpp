@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$here/deepseek-v41.sh"
+
+usage() {
+    printf 'Usage: bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest>\n' \
+        "$0" >&2
+    printf '       bash %s vllm-deepseek-v41\n' "$0" >&2
+    exit 2
+}
+
+record_command() {
+    printf '%s=' "$1"
+    shift
+    printf '%q ' "$@"
+    printf '\n'
+}
+
+reserve_devices() {
+    local requested=${CUDA_VISIBLE_DEVICES:-1,4,5,7} lock_dir=/tmp/gpu-coord
+    local device row index uuid name memory lock fd
+    local -a devices uuids=() indexes=()
+    [[ $requested =~ ^[^,[:space:]]+(,[^,[:space:]]+){3}$ ]] || usage
+    IFS=, read -r -a devices <<< "$requested"
+    for device in "${devices[@]}"; do
+        row=$(nvidia-smi --id="$device" --query-gpu=index,uuid,name --format=csv,noheader)
+        IFS=, read -r index uuid name <<< "$row"
+        uuid=${uuid# }
+        if [[ $row == *$'\n'* || $uuid != GPU-* || $name != *B200* ]]; then
+            printf 'Expected one B200 for %s, found %s.\n' "$device" "$row" >&2
+            exit 1
+        fi
+        if [[ " ${uuids[*]} " == *" $uuid "* ]]; then
+            printf 'GPU %s appears more than once in rank order.\n' "$uuid" >&2
+            exit 1
+        fi
+        uuids+=("$uuid")
+        indexes+=("$index")
+    done
+    for uuid in "${uuids[@]}"; do
+        lock=$lock_dir/$uuid.lock
+        exec {fd}<"$lock"
+        flock -n -x "$fd" || { printf 'GPU lease held for %s.\n' "$uuid" >&2; exit 1; }
+    done
+    for index in "${indexes[@]}"; do
+        lock=$lock_dir/$index.lock
+        if [[ -e $lock ]]; then
+            exec {fd}<"$lock"
+            flock -n -x "$fd" || { printf 'GPU lease held for %s.\n' "$index" >&2; exit 1; }
+        fi
+    done
+    for uuid in "${uuids[@]}"; do
+        memory=$(nvidia-smi --id="$uuid" --query-gpu=memory.used --format=csv,noheader,nounits)
+        if [[ $memory != 0 ]]; then
+            printf 'GPU %s is using %s MiB.\n' "$uuid" "$memory" >&2
+            exit 1
+        fi
+    done
+    ordered_uuids=$(IFS=,; printf '%s' "${uuids[*]}")
+    printf 'gpu_ordinals_in_rank_order=%s\ngpu_uuids_in_rank_order=%s\n' \
+        "$(IFS=,; printf '%s' "${indexes[*]}")" "$ordered_uuids"
+}
+
+validate_native_manifest() {
+    jq -e '
+        . as $manifest
+        | all(["model-deepseek-v41", "generation-scheduler", "parallel-runtime",
+               "api-protocols", "http-transport"][];
+              . as $name | any($manifest.plugins[]; .name == $name and (has("args") | not)))
+    ' "$1" >/dev/null
+}
+
+serve_native() {
+    local port=$1 server=$2 manifest=$3 path
+    sha256sum -- "$server" "$manifest"
+    while IFS= read -r path; do
+        if [[ $path != /* ]]; then path=$(dirname -- "$manifest")/$path; fi
+        sha256sum -- "$path"
+    done < <(jq -r '.plugins[].path' "$manifest")
+    local -a command=(taskset --cpu-list "$server_cpus" env
+        CUDA_VISIBLE_DEVICES="$ordered_uuids" CUDA_DEVICE_ORDER=PCI_BUS_ID
+        "$deepseek_host/bin/pixi" run --no-config --manifest-path "$deepseek_host/pixi.toml"
+        --environment default --offline --locked --no-install
+        "$server" --plugin-manifest "$manifest" --checkpoint "$deepseek_checkpoint"
+        --device 0 --port "$port" --tp 1 --dp 4 --ep 4 --dep-mtp-steps 5
+        --max-active 64 --dep-max-active 24 --dep-max-target-rows 32768
+        --dep-prefix-rewind 140 --dep-max-waiting 64 --eager)
+    record_command server "${command[@]}"
+    exec "${command[@]}"
+}
+
+wait_for_url() {
+    local pid=$1 url=$2 seconds=$3 deadline=$((SECONDS + $3))
+    while (( SECONDS < deadline )) && kill -0 "$pid" 2>/dev/null; do
+        if curl -fsS --noproxy '*' --max-time 4 "$url" >/dev/null 2>&1; then return; fi
+        sleep 5
+    done
+    printf 'Server failed to become ready at %s within %s seconds.\n' "$url" "$seconds" >&2
+    return 1
+}
+
+check_reference_packages() {
+    local environment=$1 python=$1/venv/bin/python
+    "$python" -I -c 'from importlib.metadata import version
+for name, expected in (("vllm", "0.34.1rc1.dev457+g08c86d273"), ("vllm-router", "0.1.17")):
+    if version(name) != expected:
+        raise SystemExit(f"Expected {name} {expected}, found {version(name)}")
+    print(f"{name}={expected}")'
+    local vllm_wheel=vllm-0.34.1rc1.dev457+g08c86d273-cp38-abi3-manylinux_2_28_x86_64.whl
+    local router_wheel=vllm_router-0.1.17-cp38-abi3-manylinux_2_28_x86_64.whl
+    printf '%s  %s\n' \
+        ea8ac4b3383fca3d976c624ce957d231f2b01854990d7d08bcd929c01ad0641e \
+        "$environment/wheels/$vllm_wheel" \
+        85c96bea4d573a49b5a8ae4c72ee3dfe733aba26b6f1ff1256e6142f1f42694d \
+        "$environment/wheels/$router_wheel" | sha256sum --check
+}
+
+check_reference_model() {
+    curl -fsS --noproxy '*' --max-time 10 "$1/v1/models" | jq -e \
+        --arg model "$deepseek_model" --argjson context "$deepseek_context" '
+        any(.data[]; .id == $model and (.max_model_len == null or .max_model_len == $context))
+    ' >/dev/null
+}
+
+cleanup_reference() {
+    local pid
+    for pid in "$router_pid" "$engine_pid"; do
+        [[ -z $pid ]] || kill -TERM -- "-$pid" 2>/dev/null || true
+    done
+    wait || true
+}
+
+serve_reference() {
+    local revision=08c86d27333cce0d8ac73c587e562394bf1ae0be
+    local installation=$deepseek_host/environments/vllm-${revision:0:12}
+    local venv=$installation/venv
+    local cache=$deepseek_cache cuda=/usr/local/cuda-13.2
+    local compat=$deepseek_host/software/cuda-compat-13.4/usr/local/cuda-13.4/compat
+    local engine_url=http://127.0.0.1:8100 router_url=http://127.0.0.1:8000
+    local attention='{"backend":"FLASHMLA_MEGA_ATTN_DSV41","indexer_kv_dtype":"mxfp4",'
+    attention+='"indexer_sparse_logits":true,"sparse_mla_prefill_workspace_factor":4}'
+    local kernel='{"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe",'
+    kernel+='"sparse_indexer_topk_backend":"deep_select"}'
+    local graph='{"mode":"VLLM_COMPILE","cudagraph_mode":"FULL_AND_PIECEWISE",'
+    graph+='"cudagraph_capture_sizes":[6,12,18,24,30,36,48,60,72,96,120,144,192,240,288,384,480,'
+    graph+='576,768,1020,1536,2046,3072,4092,6144,8190],'
+    graph+='"decoder_replay_cudagraph_capture_sizes":[6,12,18,24,30,36,48,60,72,96,120,144,192,'
+    graph+='240,288,384,480,576,768,1020,1536,2048,2304,2560,2816,3072,3328,3584,3840,4096]}'
+    local spec='{"method":"dspark","num_speculative_tokens":5,'
+    spec+='"draft_sample_method":"probabilistic","rejection_sample_method":"block",'
+    spec+='"enable_adaptive_verification":false}'
+    if [[ ! -x $venv/bin/vllm || ! -x $venv/bin/vllm-router || ! -x $cuda/bin/nvcc ]]; then
+        printf 'Expected pinned vLLM and vllm-router in %s and CUDA 13.2 in %s.\n' \
+            "$venv" "$cuda" >&2
+        exit 2
+    fi
+    check_reference_packages "$installation"
+    printf 'vllm_revision=%s\n' "$revision"
+    if [[ -n $(ss -H -ltn '( sport = :8000 or sport = :8100 )') ]]; then
+        printf 'A service already listens on port 8000 or 8100.\n' >&2
+        exit 1
+    fi
+    mkdir -p "$cache"/{home,xdg,hub,torch,triton,vllm,flashinfer,cuda,tmp}
+    local -a environment=(PATH="$venv/bin:$cuda/bin:/usr/bin:/bin" LANG=C.UTF-8
+        HOME="$cache/home" TMPDIR="$cache/tmp" XDG_CACHE_HOME="$cache/xdg" HF_HOME="$cache/hub"
+        NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+        HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1)
+    local -a engine=(setsid taskset --cpu-list "$server_cpus" env -i "${environment[@]}"
+        CUDA_VISIBLE_DEVICES="$ordered_uuids" CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_HOME="$cuda"
+        LD_LIBRARY_PATH="$compat" CC=/usr/bin/gcc CXX=/usr/bin/g++ VLLM_NO_USAGE_STATS=1
+        VLLM_CACHE_ROOT="$cache/vllm" TORCHINDUCTOR_CACHE_DIR="$cache/torch"
+        TRITON_CACHE_DIR="$cache/triton" FLASHINFER_WORKSPACE_BASE="$cache/flashinfer"
+        CUDA_CACHE_PATH="$cache/cuda" VLLM_ENGINE_READY_TIMEOUT_S=7200 VLLM_USE_V2_MODEL_RUNNER=1
+        VLLM_RPC_TIMEOUT=600000 VLLM_ALLREDUCE_USE_SYMM_MEM=0 VLLM_RANDOMIZE_DP_DUMMY_INPUTS=1
+        NCCL_CUMEM_ENABLE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+        VLLM_USE_RUST_FRONTEND=1
+        "$venv/bin/vllm" serve "$deepseek_checkpoint" --host 127.0.0.1 --port 8100
+        --served-model-name "$deepseek_model" --max-model-len "$deepseek_context"
+        --tokenizer-mode deepseek_v41 --enable-expert-parallel --data-parallel-size 4
+        --kv-cache-dtype fp8 --kv-cache-memory-bytes 12884901888 --enable-cumem-allocator
+        --enable-ep-weight-filter --attention-config "$attention" --kernel-config "$kernel"
+        --engram-config '{"cpu_offload":false,"embedding_across_dp":true}'
+        --gpu-memory-utilization 0.93 --max-num-seqs 128 --prefill-schedule-interval 96
+        --compilation-config "$graph" --max-cudagraph-capture-size 8190
+        --max-num-batched-tokens 32768 --long-prefill-token-threshold 3072
+        --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 --enable-auto-tool-choice
+        --speculative-config "$spec" --language-model-only --enable-prefix-caching
+        --enable-prompt-tokens-details)
+    local -a router=(setsid taskset --cpu-list "$server_cpus" env -i "${environment[@]}"
+        CUDA_VISIBLE_DEVICES= "$venv/bin/vllm-router" --host 127.0.0.1 --port 8000
+        --policy consistent_hash --intra-node-data-parallel-size 4 --worker-urls "$engine_url"
+        --worker-startup-timeout-secs 1800)
+    record_command engine "${engine[@]}"
+    record_command router "${router[@]}"
+    trap cleanup_reference EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    "${engine[@]}" &
+    engine_pid=$!
+    wait_for_url "$engine_pid" "$engine_url/health" 7200
+    check_reference_model "$engine_url"
+    "${router[@]}" &
+    router_pid=$!
+    wait_for_url "$router_pid" "$router_url/v1/models" 1800
+    check_reference_model "$router_url"
+    printf 'server_ready=%s\n' "$router_url"
+    wait -n "$engine_pid" "$router_pid"
+}
+
+case ${1:-} in
+    native-deepseek-v41)
+        [[ $# == 4 && $2 =~ ^[1-9][0-9]{0,4}$ && $2 -le 65535 && -x $3 && -f $4 ]] || usage
+        server=$(realpath -- "$3")
+        manifest=$(realpath -- "$4")
+        if ! validate_native_manifest "$manifest"; then
+            printf 'Use the generated DeepSeek runtime manifest with shared CLI arguments.\n' >&2
+            exit 2
+        fi
+        ;;
+    vllm-deepseek-v41) [[ $# == 1 ]] || usage ;;
+    *) usage ;;
+esac
+server_cpus=${AGENTX_SERVER_CPUS:-0-17,48-65}
+engine_pid= router_pid=
+verify_deepseek_checkpoint
+printf 'checkpoint=%q\nserver_cpus=%s\n' "$(realpath -- "$deepseek_checkpoint")" "$server_cpus"
+reserve_devices
+case $1 in
+    native-deepseek-v41) serve_native "$2" "$server" "$manifest" ;;
+    vllm-deepseek-v41) serve_reference ;;
+esac

@@ -1,0 +1,148 @@
+# DeepSeek-V4.1-Flash AgentX on four B200s
+
+This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay lanes. It uses the full trace and real five-token DSpark verification. [Project performance standard](performance.md#agentx-performance-standard)
+
+## Responsibilities and sources of truth
+
+| Part | Responsibility | Source |
+| --- | --- | --- |
+| Checkpoint and tokenizer | Supply weights, chat template, and tokenization for both arms and the client. | [Checkpoint evidence](research/deepseek-v41-model.md#checkpoint-and-memory) |
+| Native serving composition | Build the model, transport, scheduler, cache, tokenizer, and HTTP plugins into one Release manifest. | [Native operator and linkage map](research/deepseek-v41-model.md#native-operator-and-linkage-map) |
+| Reference launcher | Start the pinned vLLM engine and its consistent-hash router. | [Reference launch](../benchmarks/agentx/serve-deepseek-v41.sh#L135)<!-- prefix: "serve_refere" --> |
+| Replay client | Stage the pinned corpus, run the closed-loop replay, and capture the replay manifest and raw streams. | [Corpus staging](../benchmarks/agentx/deepseek-v41.sh#L18)<!-- prefix: "fetch_deepse" --> · [Replay invocation](../benchmarks/agentx/run-agentx.sh#L83)<!-- prefix: "command=(" --> |
+| Project scorer | Join finalized profiling streams to request metrics and trace blocks. Compute token rates and cache hit rates. | [Project score](../benchmarks/agentx/score.py#L292)<!-- prefix: "def score(ru" --> |
+
+### Frozen inputs
+
+| Input | Identity |
+| --- | --- |
+| Model and alias | `/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash` and `DeepSeek-V4.1-Flash`. The observed config matches `deepseek-ai/DeepSeek-V4.1-Flash` at `314113f8a7dadb388215396ba5fbee2c610a04d6`. Use the local checkpoint directory as the replay tokenizer. [Checkpoint and tokenizer hashes](research/deepseek-v41-agentx.md#workload-and-tokenizer) |
+| Reference engine | `vllm-project/vllm` at `08c86d27333cce0d8ac73c587e562394bf1ae0be`, wheel `0.34.1rc1.dev457+g08c86d273`, SHA-256 `ea8ac4b3383fca3d976c624ce957d231f2b01854990d7d08bcd929c01ad0641e`. |
+| Reference router | `vllm-router==0.1.17`, Linux x86-64 ABI3 wheel, SHA-256 `85c96bea4d573a49b5a8ae4c72ee3dfe733aba26b6f1ff1256e6142f1f42694d`. |
+| Reference recipe | `b200_agentx_dep` / `dep4_c66`, JSON SHA-256 `d0c188a3a612d9bcc94a45ad32481bb23b9111d2ff95036abac2ffce0725cb36`. The local launcher applies the serving overrides below. [Recipe provenance](research/deepseek-v41-agentx.md#published-point-and-local-reference) |
+| Replay | `agentx-harness==1.0.14`, wheel SHA-256 `43707f5377ef8095d9afec60aab1ecc8782aa878d022e528332a0b793d56ceaf`. The [standalone Pixi lock](../benchmarks/agentx/pixi.lock) has SHA-256 `710a36ec0e441a4a482362524c811ee9db12863d9050f37a7c736f62ebfe6863`. |
+| Trace | `semianalysisai/cc-traces-weka-062126` at `23f152f6f0f9399a85901b89a6458def0ef16729`. `traces.jsonl` has 1,847,151,435 bytes and SHA-256 `29b6a19e751ff5230771519aab755f80a0f43a4ba9cf96b72d3a6a437ec99276`. Use public selector `semianalysis_cc_traces_weka_062126`. [Pinned trace](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126/blob/23f152f6f0f9399a85901b89a6458def0ef16729/traces.jsonl) |
+
+## Runtime path
+
+AgentX sends streaming Chat Completions with `ignore_eos` and `stream_options.include_usage`. Preserve its `X-Correlation-ID` header. Both arms use DeepSeek V4.1 chat rendering with high-effort thinking by default. Return a finish choice and terminal prompt and completion counts. Return `usage.prompt_tokens_details.cached_tokens`, including zero, before `[DONE]`. [Replay and wire semantics](research/deepseek-v41-agentx.md#workload-and-tokenizer)
+
+The reference router listens on `127.0.0.1:8000`. It uses `consistent_hash` routing to the four internal data-parallel ranks through the engine on `127.0.0.1:8100`. The engine uses the recipe’s Rust frontend, Engram embedding across DP, FP8 KV selection, and 32,768 batch-token limit. It uses 128 sequence slots per rank and a 12,884,901,888-byte KV budget per rank. The launcher selects the local checkpoint and served alias. It explicitly enables prefix caching and prompt-token details. It uses the pinned recipe’s `FULL_AND_PIECEWISE` CUDA graph mode. The verifier uses probabilistic drafting, block rejection sampling, and adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
+
+The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The scheduler uses a 12 GiB budget for persistent cache pages per rank. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. The native launcher passes `--eager`. DEP graph mode defaults to off. Record these settings with the run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
+
+The client uses seed `42` and starts trajectories uniformly within 25–75% of their recorded duration. It uses `first_turn_prefix` cache busting, a 300-second trace idle cap, and a 10-second system gap cap. Primers precede ten warmup requests per lane with up to 1,800 seconds of warmup grace. Profiling admits requests for 3,600 seconds and allows 30 seconds for drain. Fan-out can exceed 64 concurrent HTTP requests. [Phase boundaries](research/deepseek-v41-agentx.md#client-command-and-phase-boundaries)
+
+## Constraints and failure behavior
+
+Use a fresh engine for each replay. Match all four physical GPU UUIDs in rank order. Keep topology, CPU placement, context and sampling settings in the run receipt. Use a context limit of 1,048,576 tokens on both the client and server. Measure both arms with GPU-resident prefix reuse and real K=5 verification.
+
+The published InferenceX configuration used 66 lanes, the `-1017` checkpoint, and synthetic rejection sampling with acceptance length 3.51. Cite those results with their publication identities. Use local C64 scores for this contract. [Published and local identities](research/deepseek-v41-agentx.md#published-point-and-local-reference)
+
+A formal run requires a successful client exit, `submission_valid: true`, and a nonzero finalized cohort. Confirm that the loader selects all 393 source traces at the 1,048,576-token context limit. Check the profiling concurrency, dispatch duration, and drain period against this contract. Divide profiling errors by completed attempts. If the completed-attempt count is unavailable or zero, use profiling successes plus errors. Require a failure fraction of at most 10%. Require TTFT and ITL samples through at least 3,420 seconds from profiling start. Record errors, cancellations, and context-overflow skips. Context overflow can occur after chat rendering. Check complete request timing, terminal usage, cache reporting, and manifest joins. The strict scorer exits nonzero on a coverage failure. [Coverage validation](../benchmarks/agentx/score.py#L260)<!-- prefix: "def deepseek" -->
+
+## Verification
+
+### Prepare the project host
+
+Use Bash from the repository root. Reserve four idle B200s with mutual NV18 connectivity. Check `nvidia-smi -L` and `nvidia-smi topo -m` before launch. Use the rank order and CPU sets below on the comparison host. If they change, record the new placement for both arms.
+
+| Rank | GPU index | UUID |
+| ---: | ---: | --- |
+| 0 | 1 | `GPU-9a94015a-6a0d-1ae1-82db-b6736b77562e` |
+| 1 | 4 | `GPU-57c04c1a-9ae4-b231-f31a-5f4367e759a8` |
+| 2 | 5 | `GPU-b79a7675-b3d5-9a92-e2c5-fa4769d6d281` |
+| 3 | 7 | `GPU-3c08cbc3-d8b3-c723-c086-a775f6a17f2a` |
+
+```bash
+export PATH="/data1/shared/dongwu.chen/bin:$PATH"
+export CUDA_VISIBLE_DEVICES=GPU-9a94015a-6a0d-1ae1-82db-b6736b77562e,GPU-57c04c1a-9ae4-b231-f31a-5f4367e759a8,GPU-b79a7675-b3d5-9a92-e2c5-fa4769d6d281,GPU-3c08cbc3-d8b3-c723-c086-a775f6a17f2a
+export AGENTX_SERVER_CPUS=0-17,48-65
+export AGENTX_CLIENT_CPUS=84-95
+bash benchmarks/agentx/run-agentx.sh fetch-deepseek-v41
+```
+
+The fetch command stages the pinned trace and checks its digest. Use the project host proxy to fetch inputs. The profiler uses the public selector from the staged corpus offline. A missing or mismatched trace stops the replay. The launcher acquires the host GPU leases before starting either server. Use the separate locked client environment on both arms. [Host environment](../AGENTS.md#working-on-this-server)
+
+### Start the reference arm
+
+Use the pinned environment at `/data1/shared/dongwu.chen/environments/vllm-08c86d27333c/venv`. It requires CUDA 13.2 at `/usr/local/cuda-13.2` and the project’s CUDA 13.4 compatibility libraries. Keep ports 8000 and 8100 free. Execute the launcher in one terminal. Save its command receipt and output.
+
+```bash
+bash benchmarks/agentx/serve-hbm.sh vllm-deepseek-v41
+```
+
+Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launcher allows 7,200 seconds for engine `/health` and 1,800 seconds for router `/v1/models`. Both endpoints must advertise `DeepSeek-V4.1-Flash` in `/v1/models`. Check the engine’s configured context limit in the startup log. Collect `/metrics` from port 8100. Retain startup logs if a subprocess exits or readiness fails.
+
+### Start the native arm
+
+Build in the locked managed Pixi environment. Use an isolated build output for the native Release. [Host build prerequisites](../README.md#build-on-the-project-host)
+
+```bash
+host() {
+    pixi run --locked --manifest-path /data1/shared/dongwu.chen/pixi.toml \
+        --environment default "$@"
+}
+bash tools/toolchain-xmake.sh --install
+host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build/deepseek-v41 \
+    --qwen=n --deepseek-v41=y --cuda="$CONDA_PREFIX"'
+host xmake build -P . -y sglang-server
+```
+
+Use the server and manifest from that build. Keep shared command-line arguments enabled in the generated manifest. Execute the launcher in one terminal. Save its command receipt and output.
+
+```bash
+bash benchmarks/agentx/serve-hbm.sh native-deepseek-v41 17384 \
+    "$PWD/build/deepseek-v41/bin/sglang-server" "$PWD/build/deepseek-v41/bin/runtime.json"
+```
+
+Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check that `state` is `active` and the intended plugins are loaded. Verify the model alias and context limit in `/v1/models`. Check the following values in `/server_info`.
+
+| Scope | Expected settings |
+| --- | --- |
+| Model and cache | `tensor_parallel=1`, `ep_size=4`, `mtp_steps=5`, `resident_prefix_cache=true`, `dep_prefix_rewind_rows=140` |
+| Admission | `max_running_requests=64`, `dep_max_target_rows_per_rank=32768`, `dep_max_waiting_per_rank=64` |
+| Rank state | Four `internal_states` entries. Each has `effective_max_running_requests_per_dp=24`. |
+
+Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" -->
+
+### Preflight and replay
+
+Set `server_url` to `http://127.0.0.1:8000` for the reference or `http://127.0.0.1:17384` for native. Send a streaming probe to the selected URL before the fresh formal launch.
+
+```bash
+curl --fail-with-body --no-buffer --noproxy '*' --max-time 120 \
+    "$server_url/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -H 'X-Correlation-ID: deepseek-v41-probe' \
+    --data-binary '{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":8,"ignore_eos":true,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+Check the finish choice, terminal token counts, explicit zero cached tokens, and `[DONE]`. Keep the preflight receipt. Complete cache-reuse and DSpark correctness checks before formal measurement. Restart the engine after probes. [Model proof sequence](research/deepseek-v41-model.md#proposed-build-and-proof-sequence) · [Cache acceptance cases](research/deepseek-v41-routing-cache.md#acceptance-cases)
+
+From another terminal, apply the same client CPU placement. Set `arm` to `vllm` or `native`. Use a new output directory for each run.
+
+```bash
+mkdir -p "$PWD/artifacts"
+run=$(mktemp -d "$PWD/artifacts/deepseek-v41-${arm}.XXXXXX")
+out="$run/replay"
+bash benchmarks/agentx/run-agentx.sh deepseek-v41 \
+    "$server_url" DeepSeek-V4.1-Flash "$out" &&
+python3 benchmarks/agentx/score.py "$out" --chips 4 \
+    --manifest "$out/dataset-manifest.json" --require-valid > "$run/score.json"
+```
+
+Keep the wrapper exit status and harness verdict. Require a unique captured manifest for the replay. Inspect `score.json` for request coverage and omissions. Report P90 TTFT and ITL with the scored metrics.
+
+### Score and retain evidence
+
+Score profiling turns with successful transport, a finish choice, `[DONE]`, and matched request counts. Include profiling turns that finalize during drain. Use a common scoring rule across arms. Closed-loop timing can produce different finalized turns.
+
+| Metric | Calculation |
+| --- | --- |
+| P90 normalized interactivity | Reciprocal of the linearly interpolated p90 of end-to-end seconds per output token. Use positive latencies and output lengths. |
+| Input and output tokens/s/B200 | Divide each token sum by four times the observed span. The span begins at the first scored request start and ends at the last scored response. Include cached tokens in the input count. |
+| Actual KV hit rate | Divide summed terminal cached tokens by summed terminal prompt tokens. Count each logical token once. |
+| Theoretical KV hit rate | Divide summed hit blocks by total 64-token blocks on the same turns. Cross-check the harness aggregate with its own coverage. |
+
+Retain commands, executable and dependency hashes, plugin manifest and libraries, and checkpoint, tokenizer, and corpus identities. Preserve GPU topology, clocks, other processes, CPU placement, logs, and effective engine settings. Keep phase timestamps, raw SSE, `profile_export_aiperf.json`, `profile_export.jsonl`, and `dataset-manifest.json`. Capture engine metrics before warmup and after drain. Sample `/metrics` through warmup and profiling to retain counters at the phase boundary. Keep score numerators, denominators, timing coverage, and exclusions with the verdict. Compare cache reuse on matched turns. [Scoring details](research/deepseek-v41-agentx.md#valid-scoring-and-reuse)

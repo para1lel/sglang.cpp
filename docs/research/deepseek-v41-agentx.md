@@ -1,0 +1,102 @@
+# DeepSeek-V4.1-Flash AgentX 1M at 64 clients
+
+Use AgentX 1.0.14 with the full June 21 WEKA trace, 64 live replay lanes, and a one-hour profiling phase. Both local arms use the same DeepSeek checkpoint and its tokenizer. Normalize throughput by four physical B200s. The local vLLM reference uses real DSpark K=5 block verification. Official speculative throughput uses the golden acceptance length of 3.51 with thinking enabled. The published DEP4 point uses 66 clients and a different checkpoint and vLLM revision. Confidence is high in the replay contract. This research includes no measured local throughput or submission result.
+
+Sources and local identities were examined on 2026-12-01 against `sglang.cpp` baseline `c57320482e834b93f389054a2aa5c619523cce78`. This report covers workload and scoring. [Local checkpoint and serving research](deepseek-v41-model.md) · [AgentX methodology](https://inferencex.semianalysis.com/infx/agentx/methodology)
+
+## Workload and tokenizer
+
+| Input | Runner value |
+|---|---|
+| Scenario and harness | `agentx`, `agentx-harness==1.0.14` from the existing locked Pixi manifest. Wheel SHA-256 `43707f5377ef8095d9afec60aab1ecc8782aa878d022e528332a0b793d56ceaf`. |
+| Public selector | `semianalysis_cc_traces_weka_062126`, the full variant for DeepSeek-V4.1. |
+| Corpus | `semianalysisai/cc-traces-weka-062126`, revision `23f152f6f0f9399a85901b89a6458def0ef16729`, `traces.jsonl`, 1,847,151,435 bytes, LFS SHA-256 `29b6a19e751ff5230771519aab755f80a0f43a4ba9cf96b72d3a6a437ec99276`. |
+| Replay capacity | 64 total live client lanes on one server spanning four B200s. Fan-out can create more than 64 simultaneous HTTP requests. |
+| Context | 1,048,576 total model tokens on the server and the same bound for client trace selection. |
+| Local model and client tokenizer | `/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash`, a directory containing shard symlinks into `/data0/shared/yu.cheng/DeepSeek-V4.1-Flash`. Match `--model` to the server alias. The local reference serves `DeepSeek-V4.1-Flash`. |
+
+The pinned full card counts 393 sessions, 56,798 main-agent requests and 42,029 subagent requests, with 1,697 subagent groups. Its 98,827 requests account for 21,635,381,376 recorded input tokens and 106,474,498 recorded output tokens. The card's reconstructed input cutoff is 990,016 tokens. The methodology's 135,282-request figure describes its reconstruction-ratio analysis. Use the pinned file's counts for corpus identity. Treat all these counts as corpus metadata rather than the measured request mix. [Pinned card](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126/blob/23f152f6f0f9399a85901b89a6458def0ef16729/README.md) · [File identity](https://huggingface.co/api/datasets/semianalysisai/cc-traces-weka-062126/tree/23f152f6f0f9399a85901b89a6458def0ef16729) · [InferenceX dataset selection](https://github.com/SemiAnalysisAI/InferenceX/blob/d490919c996b5169a3e9345ae3c64e32ccfba357/inferencex-e2e/infx/bench/agentic/traces.py) · [Harness pin](../../benchmarks/agentx/pixi.toml#L10)<!-- prefix: "agentx-harne" -->
+
+The loader reconstructs deterministic synthetic text from session-scoped chained 64-token blocks. Shared blocks reproduce prefix reuse. The replay graph preserves main turns, subagent branches and joins, detached auxiliary turns, and recorded delays. For normal turns, the installed loader sets `max_tokens` to at least one using the recorded output length. Seeded primers have a budget of one. Streaming and `ignore_eos` are mandatory. The 990,016 proxy-token cutoff describes trace inputs. Check effective model length after tokenization, chat wrappers, and the requested output allowance. Record overflow skips separately because the harness removes them from request metrics. [Methodology](https://inferencex.semianalysis.com/infx/agentx/methodology) · Installed wheel `aiperf/dataset/loader/weka_trace.py:1029,1989` and `aiperf/records/record_processor_service.py:350`.
+
+The client tokenizer builds the synthetic payload. The server renders and tokenizes chat messages using DeepSeek V4.1 rules. At the requested vLLM reference, `deepseek_v41` defaults to thinking on with high effort and encodes the rendered template with `add_special_tokens=False`. Preserve those semantics on both arms. Harness `--apply-chat-template` adjusts local input-length estimation. The run instead uses server-reported token counts. The OpenAI chat endpoint requests `stream_options.include_usage=true`. Return a terminal usage frame with `prompt_tokens`, `completion_tokens`, and `prompt_tokens_details.cached_tokens`, including explicit zero hits. [Reference tokenizer](https://github.com/vllm-project/vllm/blob/08c86d27333cce0d8ac73c587e562394bf1ae0be/vllm/tokenizers/deepseek_v41.py#L284) · Installed wheel `aiperf/endpoints/openai_chat.py:80,151`.
+
+The local reference adds `--enable-prompt-tokens-details` to the recipe arguments. The pinned Rust frontend emits cached-token details with that flag, including zero. Preserve the field through the router so the project scorer can calculate actual KV hits. [Rust stream usage](https://github.com/vllm-project/vllm/blob/08c86d27333cce0d8ac73c587e562394bf1ae0be/rust/src/server/src/routes/openai/chat_completions.rs#L673) · [Usage serialization](https://github.com/vllm-project/vllm/blob/08c86d27333cce0d8ac73c587e562394bf1ae0be/rust/src/server/src/routes/openai/utils/types.rs#L785-L788)
+
+The local checkpoint config matches the base HF revision `314113f8a7dadb388215396ba5fbee2c610a04d6`. Local shard evidence identifies headers and names. For each run, record the resolved path and the following hashes. [Checkpoint evidence](deepseek-v41-model.md#checkpoint-and-memory)
+
+| Local tokenizer input | SHA-256 |
+|---|---|
+| `tokenizer.json` | `c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b` |
+| `tokenizer_config.json` | `6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547` |
+| `chat_template.jinja` | `d959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3` |
+
+## Client command and phase boundaries
+
+The official standalone command uses `agentx profile` and `--endpoint /v1/chat/completions`. The wrapper injects `--scenario agentx` when the caller supplies neither a scenario nor a config. The InferenceX driver uses its Chat Completions defaults. It adds the model, tokenizer, duration, concurrency, public selector, and output directory. It passes `--tokenizer-trust-remote-code` for its trusted model sources. The local runner can express the same endpoint with `--endpoint-type chat` and an explicit scenario. Use the base URL, e.g. `http://127.0.0.1:8000` for the reference router. [Quickstart](https://inferencex.semianalysis.com/infx/agentx/quickstart) · [Pinned replay driver](https://github.com/SemiAnalysisAI/InferenceX/blob/d490919c996b5169a3e9345ae3c64e32ccfba357/inferencex-e2e/infx/bench/agentic/replay.py) · [Baseline CLI pattern](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
+
+The driver maps `AIPERF_MAX_CONTEXT_LENGTH` to client `--max-context-length` when supplied. The local reference sets both the client bound and server limit to 1,048,576 (`artifacts/deepseek-v41-reference/run.sh:75,91`). Preflight kept all 393 trajectories at this bound. The largest recorded input plus output was 996,579 tokens (`artifacts/deepseek-v41-reference/client-corpus-validation.txt:3`). Effective rendered chat lengths require a separate check. The publication also scrapes Prometheus via `--server-metrics` and requires the `vllm:` series prefix. Preserve these settings when reproducing its telemetry and ingestion. [Driver flags](https://github.com/SemiAnalysisAI/InferenceX/blob/d490919c996b5169a3e9345ae3c64e32ccfba357/inferencex-e2e/infx/bench/agentic/replay.py#L141)
+
+Stage the digest-verified file as `semianalysisai/cc-traces-weka-062126/traces.jsonl` below the replay working directory. Run offline from that directory. The wheel's dated selector does not pin an HF revision internally. Preserve the public selector for corpus validation. A bare `--input-file` loses that identity and requires an unsafe override, which marks the submission invalid. Keep the mmap namespace keyed by trace and tokenizer identity. Copy the manifest from the unique mmap key used in that invocation. [Baseline staging pattern](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/run-agentx.sh#L20)<!-- prefix: "work_dir=\"$c" --> · [Baseline manifest capture](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/run-agentx.sh#L64)<!-- prefix: "mmap_event='" --> · Installed wheel `aiperf/plugin/plugins.yaml:2298` and `aiperf/common/scenario/validator.py:462`.
+
+Use `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1` after staging. Use a fresh artifact directory for each invocation.
+
+```bash
+pixi run --no-config --locked --manifest-path "$repo/benchmarks/agentx/pixi.toml" \
+  agentx profile --scenario agentx --endpoint-type chat --url "$url" \
+  --model "$served_model" --tokenizer "$checkpoint" \
+  --public-dataset semianalysis_cc_traces_weka_062126 \
+  --max-context-length 1048576 --concurrency 64 \
+  --benchmark-duration 3600 --benchmark-grace-period 30 \
+  --use-server-token-count --export-level raw --no-export-outputs-json \
+  --ui none --output-artifact-dir "$out"
+```
+
+Use a fresh server for each arm. Seed 42 chooses each start uniformly from 25–75% of recorded session duration. Primers materialize active branch prefixes before 10 warmup requests per lane. Warmup grace is 1,800 s. The client admits profiling work for 3,600 s. The default drain allows another 30 s for completion. A completing profiling request remains in its phase during drain. Exclude primers, warmup and canceled tail requests from the scoring cohort. Preserve the 300 s trace idle cap, 10 s system gap cap, 393 entries, and 1 s slices. Keep first-turn-prefix cache bust for each replay. Closed-loop dependency completion changes the measured cohort with server speed. [Methodology](https://inferencex.semianalysis.com/infx/agentx/methodology) · Installed wheel `aiperf/common/scenario/inferencex_agentx_mvp.py:7-77`.
+
+Preserve the default `X-Correlation-ID` through the router. Both router versions check `X-Session-ID`, `X-User-ID`, `X-Tenant-ID`, then `X-Correlation-ID` for session hashing. AgentX defaults to no `X-Session-Affinity`. Optional `AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID=true` adds an explicit session header. Use `AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true` when the route consumes Dynamo session and parent lineage. [Router v0.1.14 hash key](https://github.com/vllm-project/router/blob/v0.1.14/src/policies/hash_key.rs#L12) · [Router v0.1.17 hash key](https://github.com/vllm-project/router/blob/v0.1.17/src/policies/hash_key.rs#L12) · [AgentX routing headers](https://inferencex.semianalysis.com/infx/agentx/quickstart#optional-routing-headers)
+
+## Published point and local reference
+
+| Identity | Published DEP4 | Local comparison |
+|---|---|---|
+| Clients and placement | 66, TP1/DP4/EP4 on four allocated B200s in an eight-GPU host | 64, four B200s. Baseline worker reported GPU ordinals `1,4,5,7` with mutual NV18, server CPUs `0–17,48–65`, client CPUs `84–95`. |
+| Model | `deepseek-ai/DeepSeek-V4.1-Flash-1017`. Observed HF HEAD `08c8657f02291e11b6f6b63e0e16014f8e748518`. | The specified local base checkpoint for both arms. |
+| vLLM revision | `40941f2c4ba96fba0a7e282a5355e89cd74d9ac5` | `08c86d27333cce0d8ac73c587e562394bf1ae0be`, 2,165 commits ahead and zero behind as observed in the comparison API. |
+| Serving | Rust frontend and `vllm-router` 0.1.14, `consistent_hash` | Rust frontend and `vllm-router` 0.1.17, `consistent_hash`, with explicit prefix caching and prompt-token details. |
+| DSpark K=5 | Synthetic rejection sampling with golden acceptance length 3.51. | Real probabilistic drafting and block verification with adaptive verification disabled. |
+
+The recipe API selects `dep4_c66`. Its response SHA-256 is `d0c188a3a612d9bcc94a45ad32481bb23b9111d2ff95036abac2ffce0725cb36`. Its image is `vllm/vllm-openai:cu134-nightly-40941f2c4ba96fba0a7e282a5355e89cd74d9ac5@sha256:d2a073f6b4da63907c8374313f66407798035649cc4b574287df6d20050753c6`. Read the exact `env`, `argv`, compilation capture lists and companion command from that response. InferenceX published run `41894132869`. The pinned YAML adds the served alias and context limit. It also disables router retries, sets a 14,400 s router timeout, and exposes router metrics on `127.0.0.1:18000`. [Recipe JSON](https://recipes.vllm.ai/deepseek-ai/DeepSeek-V4.1-Flash.json?hardware=b200&strategy=single_node_dep&features=tool_calling%2Creasoning%2Cspec_decoding%2Ctext_only&preset=b200_agentx_dep&frontend=rust) · [Publication PR](https://github.com/SemiAnalysisAI/InferenceX/pull/4786) · [Published YAML](https://github.com/SemiAnalysisAI/InferenceX/blob/0463ed3924e75fb0ae0b3ee9928a4a58823fb261/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsv41flash/vllm/b200-fp4-mtp/agentic.yaml#L88) · [vLLM comparison](https://github.com/vllm-project/vllm/compare/40941f2c4ba96fba0a7e282a5355e89cd74d9ac5...08c86d27333cce0d8ac73c587e562394bf1ae0be)
+
+For the reference, keep Rust enabled via `VLLM_USE_RUST_FRONTEND=1`. The engine uses port 8100, `--data-parallel-size 4 --enable-expert-parallel`, FP8 KV, and `--kv-cache-memory-bytes 12884901888`. Its token budget is 32,768, sequence cap 128, prefill scheduling interval 96, and long prefill threshold 3,072. The recipe uses `FLASHMLA_MEGA_ATTN_DSV41`, MXFP4 indexer KV, and `deep_gemm_mega_moe`. Use `deepseek_v41` for `--tokenizer-mode`, `--tool-call-parser`, and `--reasoning-parser`, with `--enable-auto-tool-choice --language-model-only`. The YAML's `kv-cache-memory` key translates to the bytes CLI. The recipe frontend is:
+
+```bash
+vllm-router --host 0.0.0.0 --port 8000 --policy consistent_hash \
+  --intra-node-data-parallel-size 4 --worker-urls http://localhost:8100 \
+  --worker-startup-timeout-secs 1800
+```
+
+The local reference preserves the recipe's real block verifier (`artifacts/deepseek-v41-reference/run.sh:71`). The publication's throughput driver substitutes the following vLLM payload. Use matching verifier modes for an engine comparison. A real-verifier C64 run measures behavior on the synthetic tokens. An official speculative throughput submission requires golden acceptance. The length includes the target token. For a non-thinking run the measured K=5 value is 4.07. Accuracy evaluation uses real verification. Upstream issue #5091 reports that `--enable-ep-weight-filter` can omit drafter experts at the published revision. Forced acceptance can conceal the effect on real acceptance. Verify drafter loading for real-verifier results. Record the filter setting. [Golden curve](https://github.com/SemiAnalysisAI/InferenceX/blob/d490919c996b5169a3e9345ae3c64e32ccfba357/inferencex-e2e/infx/golden_al_distribution/deepseek-v4.1-flash__dspark__native__probabilistic-block.yaml) · [Driver override](https://github.com/SemiAnalysisAI/InferenceX/blob/d490919c996b5169a3e9345ae3c64e32ccfba357/inferencex-e2e/infx/srt_slurm/synthetic_acceptance.py#L317) · [Filter issue](https://github.com/SemiAnalysisAI/InferenceX/issues/5091)
+
+```bash
+--speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":3.51,"enable_adaptive_verification":false}'
+```
+
+## Valid scoring and reuse
+
+The harness validity floor is 900 s. The official profile is 3,600 s. Require explicit `submission_valid: true` and nonzero completions. Require a profiling failure fraction of at most 10%. The driver divides errors by completed attempts. The fallback denominator is successes plus errors. TTFT and ITL signals must each reach 95% of the profiling window. For this point that means 3,420 s from phase start. Collect overflow, failure and cancellation counts separately. For official runs with host offload, the nonstandard host DRAM cap is 3 TB. Apply the GPU allocation fraction to that cap. [Methodology](https://inferencex.semianalysis.com/infx/agentx/methodology) · [Replay driver](https://github.com/SemiAnalysisAI/InferenceX/blob/d490919c996b5169a3e9345ae3c64e32ccfba357/inferencex-e2e/infx/bench/agentic/replay.py) · Installed wheel `aiperf/records/records_manager.py:1901`.
+
+Keep `profile_export_aiperf.json`, `profile_export.jsonl`, merged raw SSE or all raw shards, and the exact `dataset-manifest.json`. Preserve invocation, environment and client exit status. The baseline scorer joins `profiling` rows by request ID. It excludes transport errors, overflow skips and cancellations. It requires a successful finish choice and final `[DONE]`. Require matching terminal usage and per-request token counts. Require valid timestamps, cache usage, and manifest block joins. A missing field can leave a metric unavailable even when stream termination succeeded. Reconcile counters. Publish coverage issues with any partial output. [Baseline stream parsing](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/score.py#L73)<!-- prefix: "def stream_u" --> · [Baseline manifest join](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/score.py#L102)<!-- prefix: "def trace_bl" --> · [Baseline coverage](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/score.py#L166)<!-- prefix: "def harness_" -->
+
+| Metric | Denominator and cohort |
+|---|---|
+| Input or output tokens/s/B200 | Sum the respective terminal usage counts over finalized profiling streams. Divide by `4 × (max(request_end_ns) − min(request_start_ns)) / 1e9`. |
+| p90 E2E-normalized interactivity | Take the reciprocal of the linearly interpolated p90 of `request_latency_ms / 1000 / completion_tokens` for count-matched requests with positive latency and output. Units are output tokens/s/user. |
+| Actual KV hit % | `100 × sum(cached_tokens) / sum(prompt_tokens)` from terminal usage. |
+| Theoretical KV hit % | `100 × sum(hit_blocks) / sum(total_blocks)` for the same completed turns, joined by `conversation_id` and `turn_index`. Compare sums with harness `theoretical_prefix_cache_hit.sum/count`. |
+
+Report TTFT and ITL with the token rates. Separate the fixed issuer duration from the observed scoring span. The baseline project scorer applies stricter finalized-SSE and usage coverage than the upstream request-metric aggregator. Use the same cohort rules and physical chip count on both arms. Omit lanes, DP replicas and the full host GPU count from throughput normalization. [Baseline project score](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/score.py#L213)<!-- prefix: "def score(ru" --> · [Upstream aggregation](https://github.com/SemiAnalysisAI/InferenceX/blob/d490919c996b5169a3e9345ae3c64e32ccfba357/inferencex-e2e/infx/results/agentic/request_metrics.py)
+
+At the pinned baseline, the shell entry point uses Qwen, the 256k alias, and 1,800 s. It sets eight lanes per TP width and accepts widths 1 and 2. Reuse its staging, logging and manifest capture with the DeepSeek inputs above. The baseline scorer CLI accepts 1 or 2 chips. The active DeepSeek implementation adds `--chips 4`. It checks full-trace validity, duration coverage, and profiling p90 TTFT and ITL (`benchmarks/agentx/score.py`, `main` and `deepseek_coverage`). Invoke `python benchmarks/agentx/score.py "$out" --chips 4 --manifest "$manifest" --require-valid`. Archive the emitted JSON. [Baseline Qwen runner inputs](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/run-agentx.sh#L11)<!-- prefix: "tokenizer=/d" --> · [Baseline scorer CLI](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/score.py#L305)<!-- prefix: "parser.add_a" -->
+
+Baseline lockfile SHA-256 is `710a36ec0e441a4a482362524c811ee9db12863d9050f37a7c736f62ebfe6863`. Baseline scorer SHA-256 is `ac8b134bf255fa94e361611d6559a2f613f683cda10410e9e46e775c3edbbfd8`. Corpus identity comes from the pinned LFS metadata. This research did not download the corpus, launch a server or execute a benchmark.

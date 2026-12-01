@@ -192,10 +192,11 @@ __device__ void store(Operands operands, Matrix weight, Tile tile, unsigned tmem
     }
 }
 
-template <int Rows, bool Quantize>
+template <int Rows, bool Quantize, bool CompactOutput = false>
 __global__ __launch_bounds__(threads) void project(const __grid_constant__ TensorMaps maps,
                                                    Operands operands, Matrix weight, int rows) {
-    constexpr int stages = Rows == prefill_rows ? 3 : 4;
+    constexpr int standard_stages = Rows == prefill_rows ? 3 : 4;
+    constexpr int stages = CompactOutput ? 8 : standard_stages;
     __shared__ Stage<Rows> buffers[stages];
     __shared__ Pipeline pipeline;
     const auto groups = static_cast<int>(gridDim.z);
@@ -204,7 +205,8 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
     const int row = static_cast<int>(blockIdx.y) * Rows;
     const int column = (group * group_columns) + (static_cast<int>(blockIdx.x) * columns);
     const Tile tile{row, rows, column, (group + 1) * group_columns, group, groups};
-    constexpr int tmem_columns = Rows == prefill_rows ? 256 : 64;
+    constexpr int compact_columns = CompactOutput ? 128 : 64;
+    constexpr int tmem_columns = Rows == prefill_rows ? 256 : compact_columns;
     const unsigned barrier = __cvta_generic_to_shared(&pipeline.barrier);
     const unsigned ready = __cvta_generic_to_shared(&pipeline.ready);
     if (threadIdx.x == 0) {
@@ -221,7 +223,7 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
     bool phase = false;
     constexpr int step = stages * depth;
     for (int k = 0; k < weight.cols; k += step) {
-        const int active_stages = min(stages, (weight.cols - k) / depth);
+        const int active_stages = CompactOutput ? stages : min(stages, (weight.cols - k) / depth);
         if (threadIdx.x == 0) {
             const unsigned bytes = active_stages * depth * (Rows + columns);
             asm volatile(
@@ -310,7 +312,7 @@ __global__ void quantize_prefill(PrefillInput prefill, int64_t groups) {
     }
 }
 
-template <int Rows>
+template <int Rows, bool CompactOutput = false>
 std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
                                        cudaStream_t stream, PrefillInput prefill = PrefillInput{}) {
     static const auto encode = get_encoder();
@@ -359,9 +361,11 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
         }
     }
     if (operands.bf16 == nullptr) {
-        project<Rows, true><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
+        project<Rows, true, CompactOutput>
+            <<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     } else {
-        project<Rows, false><<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
+        project<Rows, false, CompactOutput>
+            <<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     }
     return cudaGetLastError();
 }
@@ -380,6 +384,14 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
         if (const auto status = launch_tile<prefill_rows>(operands, weight, shape, stream)) {
             return status;
         }
+    }
+    const bool output_a =
+        groups == 8 && weight.rows == 8192 && weight.cols == 4096 && bf16 == nullptr;
+    const bool output_b =
+        groups == 1 && weight.rows == 5120 && weight.cols == 8192 && bf16 != nullptr;
+    if (rows <= 16 && (output_a || output_b)) {
+        return rows <= 8 ? launch_tile<8, true>(operands, weight, shape, stream)
+                         : launch_tile<16, true>(operands, weight, shape, stream);
     }
     if (rows <= 8) {
         return launch_tile<8>(operands, weight, shape, stream);

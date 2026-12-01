@@ -110,7 +110,7 @@ __global__ void mix_kernel(const __nv_bfloat16* residual, MixProjection projecti
     }
     __syncthreads();
     sum = 0.0F;
-    for (float part : parts) {
+    for (const float part : parts) {
         sum += part;
     }
     const float factor = rsqrtf((sum / static_cast<float>(size)) + projection.norm_epsilon);
@@ -130,6 +130,123 @@ __global__ void mix_kernel(const __nv_bfloat16* residual, MixProjection projecti
         auto* output = coefficients + (static_cast<int64_t>(blockIdx.x) * hc_coefficients);
         sinkhorn(output, logits, projection.scale, projection.base, projection.sinkhorn);
     }
+}
+
+constexpr int32_t model_width = 5120;
+constexpr int32_t model_size = hc_streams * model_width;
+
+template <int32_t tokens_per_block>
+__global__ void project_mix_kernel(const __nv_bfloat16* residual, const float* weight,
+                                   float* coefficients, int32_t rows) {
+    const int32_t token = (static_cast<int32_t>(blockIdx.x) * tokens_per_block) +
+                          (static_cast<int32_t>(threadIdx.x) / warp_width);
+    if (token >= rows) {
+        return;
+    }
+    const int32_t lane = static_cast<int32_t>(threadIdx.x) % warp_width;
+    const auto* input = residual + (static_cast<int64_t>(token) * model_size);
+    const auto* projection = weight + (static_cast<int64_t>(blockIdx.y) * model_size);
+    float dot = 0.0F;
+#pragma unroll 16
+    for (int32_t col = lane; col < model_size; col += warp_width) {
+        dot = fmaf(__bfloat162float(input[col]), projection[col], dot);
+    }
+    dot = reduce_sum(dot);
+    if (lane == 0) {
+        coefficients[(static_cast<int64_t>(token) * hc_coefficients) + blockIdx.y] = dot;
+    }
+}
+
+template <bool columns> __device__ float combination_sum(float value, float seed) {
+    const auto lane = static_cast<int32_t>(threadIdx.x);
+    const int32_t first = columns ? lane % hc_streams : (lane / hc_streams) * hc_streams;
+    constexpr int32_t stride = columns ? hc_streams : 1;
+#pragma unroll
+    for (int32_t i = 0; i < hc_streams; ++i) {
+        seed += __shfl_sync(0xffffffffU, value, first + (i * stride));
+    }
+    return seed;
+}
+
+__device__ float combination_exp(float value) {
+    const auto lane = static_cast<int32_t>(threadIdx.x);
+    const int32_t first = (lane / hc_streams) * hc_streams;
+    float maximum = -CUDART_INF_F;
+#pragma unroll
+    for (int32_t i = 0; i < hc_streams; ++i) {
+        maximum = fmaxf(maximum, __shfl_sync(0xffffffffU, value, first + i));
+    }
+    return expf(value - maximum);
+}
+
+__device__ void solve_mix(float* coefficients, MixProjection projection, float factor) {
+    const auto lane = static_cast<int32_t>(threadIdx.x);
+    constexpr int32_t combination_size = hc_streams * hc_streams;
+    const float epsilon = projection.sinkhorn.epsilon;
+    const int32_t index =
+        lane < combination_size ? lane + combination_base : lane - combination_size;
+    const float logit = lane < hc_coefficients ? coefficients[index] * factor : 0.0F;
+    const float combination_logit =
+        lane < combination_size ? (logit * projection.scale[2]) + projection.base[index] : 0.0F;
+    float value = combination_exp(combination_logit);
+    const float initial_sum = combination_sum<false>(value, 0.0F);
+    value = (value / initial_sum) + epsilon;
+    value /= combination_sum<true>(value, epsilon);
+    for (int32_t iteration = 1; iteration < projection.sinkhorn.iterations; ++iteration) {
+        value /= combination_sum<false>(value, epsilon);
+        value /= combination_sum<true>(value, epsilon);
+    }
+    if (lane < combination_size) {
+        coefficients[index] = value;
+    } else if (lane < hc_coefficients) {
+        coefficients[index] =
+            index < post_base
+                ? sigmoid((logit * projection.scale[0]) + projection.base[index]) + epsilon
+                : 2.0F * sigmoid((logit * projection.scale[1]) + projection.base[index]);
+    }
+}
+
+__global__ void finalize_mix_kernel(const __nv_bfloat16* residual, MixProjection projection,
+                                    float* coefficients) {
+    __shared__ float parts[mix_warps];
+    const auto* input = residual + (static_cast<int64_t>(blockIdx.x) * model_size);
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = thread % warp_width;
+    float sum = 0.0F;
+#pragma unroll 8
+    for (int32_t col = thread; col < model_size; col += threads) {
+        const float value = __bfloat162float(input[col]);
+        sum = fmaf(value, value, sum);
+    }
+    sum = reduce_sum(sum);
+    if (lane == 0) {
+        parts[thread / warp_width] = sum;
+    }
+    __syncthreads();
+    if (thread < warp_width) {
+        sum = 0.0F;
+        for (const float part : parts) {
+            sum += part;
+        }
+        const int32_t size = hc_streams * projection.width;
+        const float factor = rsqrtf((sum / static_cast<float>(size)) + projection.norm_epsilon);
+        solve_mix(coefficients + (static_cast<int64_t>(blockIdx.x) * hc_coefficients), projection,
+                  factor);
+    }
+}
+
+template <int32_t tokens_per_block>
+cudaError_t project_mix(const __nv_bfloat16* input, MixProjection projection, float* coefficients,
+                        int32_t rows, cudaStream_t stream) {
+    const dim3 grid(((rows - 1) / tokens_per_block) + 1, hc_coefficients);
+    project_mix_kernel<tokens_per_block><<<grid, tokens_per_block * warp_width, 0, stream>>>(
+        input, projection.weight, coefficients, rows);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) {
+        return status;
+    }
+    finalize_mix_kernel<<<rows, threads, 0, stream>>>(input, projection, coefficients);
+    return cudaGetLastError();
 }
 
 struct MixInput {
@@ -261,17 +378,22 @@ cudaError_t mhc_mix(const void* residual, const float* projection, const float* 
         !(norm_epsilon > 0.0F) || !(mix_epsilon > 0.0F) || iterations <= 0) {
         return cudaErrorInvalidValue;
     }
-    mix_kernel<<<rows, threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(residual),
-        MixProjection{
-            .weight = projection,
-            .scale = scale,
-            .base = base,
-            .width = width,
-            .norm_epsilon = norm_epsilon,
-            .sinkhorn = {.epsilon = mix_epsilon, .iterations = iterations},
-        },
-        coefficients);
+    const auto* input = static_cast<const __nv_bfloat16*>(residual);
+    const MixProjection config{
+        .weight = projection,
+        .scale = scale,
+        .base = base,
+        .width = width,
+        .norm_epsilon = norm_epsilon,
+        .sinkhorn = {.epsilon = mix_epsilon, .iterations = iterations},
+    };
+    if (width == model_width) {
+        if (rows <= 6) {
+            return project_mix<1>(input, config, coefficients, rows, stream);
+        }
+        return project_mix<8>(input, config, coefficients, rows, stream);
+    }
+    mix_kernel<<<rows, threads, 0, stream>>>(input, config, coefficients);
     return cudaGetLastError();
 }
 

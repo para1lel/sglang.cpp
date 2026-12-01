@@ -1,6 +1,6 @@
 # Development lessons
 
-Record verified failures from [session review](../.agents/skills/main-mode/references/session-review.md#dispatch-the-batch-review). Keep shared lessons here and package-specific lessons with their owners. Merge recurrences under the same identifier. Keep exact inputs, commands, and results in the review record.
+Record verified failures from [session review](../.agents/skills/main-mode/references/session-review.md#dispatch-the-batch-review). Capture a reusable mistake as soon as checks establish its cause and consequence. Keep shared lessons here and package-specific lessons with their owners. Merge recurrences under the same identifier. Keep exact inputs, commands, and results in the review record.
 
 - [API protocols](../packages/api-protocols/docs/lessons.md)
 - [HTTP transport](../packages/http-transport/docs/lessons.md)
@@ -44,3 +44,11 @@ python3 -IB "$oracle" target --url "$native_url" --launch "$native_launch" \
 ```
 
 The historical C15 failure used a live server with five draft steps and source receipt SHA-256 `d600b9ae821e56fba2c56aa942997bd228930228e873360394f66b88318f3d31`. The review record preserves its launch and the raw comparisons.
+
+## L018 · Eager decode tuning preceded graph qualification
+
+DeepSeek DEP4 used `--eager` for correctness checks and debugging. End-to-end decode tuning continued before fixed-size graph buckets were qualified. The reference used `FULL_AND_PIECEWISE`, and the Qwen server already had decode and verifier graph paths. [Historical native launch](https://github.com/para1lel/sglang.cpp/blob/919a51ea04b4322b6762952c8caa6838f8eac11f/benchmarks/agentx/serve-deepseek-v41.sh#L89)<!-- prefix: "--dep-prefix" --> · [Reference graph policy](https://github.com/para1lel/sglang.cpp/blob/919a51ea04b4322b6762952c8caa6838f8eac11f/benchmarks/agentx/serve-deepseek-v41.sh#L146)<!-- prefix: "local graph=" --> · [Qwen graph checks](https://github.com/para1lel/sglang.cpp/blob/919a51ea04b4322b6762952c8caa6838f8eac11f/packages/generation-scheduler/docs/batch-graphs.md#capture-and-replay-diagnostics)
+
+At the start of decode performance work, inspect both execution modes. Keep an eager correctness baseline. To evaluate graphs, start with a small set of capture shapes at initialization. Pad to the smallest fitting shape. Use stable addresses and update live request metadata before replay. Keep inactive rows cheap. Only live rows may update request KV, advance RNG state, or dispatch expert-parallel work. Keep an eager path for each phase that can decline replay.
+
+Compare short runs of the same binary with graphs enabled and with `--eager`, using matched inputs and live row counts. Exclude graph capture and warmup from replay timing. Check for `cudaGraphLaunch` and record launch counts, live rows, padded rows, and padding cost by phase. Give cross-engine performance claims their own matched serving measurements. [AgentX scoring and evidence](deepseek-v41-agentx.md#score-and-retain-evidence)

@@ -1,5 +1,6 @@
 #include "sglang/ops/deepseek_v41.h"
 
+#include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cudaTypedefs.h>
@@ -192,7 +193,41 @@ __device__ void store(Operands operands, Matrix weight, Tile tile, unsigned tmem
     }
 }
 
-template <int Rows, bool Quantize, bool CompactOutput = false>
+template <int Rows>
+__device__ void store_split(unsigned tmem, Operands operands, Matrix weight, Tile tile, int slice) {
+    __shared__ float partial[Rows * columns];
+    constexpr int fragment = 8;
+    const auto lane = static_cast<int>(threadIdx.x);
+    const unsigned address = tmem + ((threadIdx.x / warp_size) << 21);
+#pragma unroll
+    for (int base = 0; base < Rows; base += fragment) {
+        unsigned values[fragment];
+        cuda::ptx::tcgen05_ld_32x32b(values, address + base);
+        cuda::ptx::tcgen05_wait_ld();
+#pragma unroll
+        for (int i = 0; i < fragment; ++i) {
+            partial[((base + i) * columns) + lane] = __uint_as_float(values[i]);
+        }
+    }
+    using Cluster = cooperative_groups::cluster_group;
+    Cluster::sync();
+    if (slice == 0) {
+        const float* peer = Cluster::map_shared_rank(partial, 1);
+        const int column = tile.column + lane;
+#pragma unroll
+        for (int i = 0; i < Rows; ++i) {
+            const int row = tile.row + i;
+            const int index = (i * columns) + lane;
+            if (row < tile.end_row && column < tile.end_column) {
+                const auto offset = (static_cast<int64_t>(row) * weight.rows) + column;
+                operands.bf16[offset] = __float2bfloat16(__fadd_rn(partial[index], peer[index]));
+            }
+        }
+    }
+    Cluster::sync();
+}
+
+template <int Rows, bool Quantize, bool CompactOutput = false, int Slices = 1>
 __global__ __launch_bounds__(threads) void project(const __grid_constant__ TensorMaps maps,
                                                    Operands operands, Matrix weight, int rows) {
     constexpr int standard_stages = Rows == prefill_rows ? 3 : 4;
@@ -203,7 +238,8 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
     const auto group = static_cast<int>(blockIdx.z);
     const int group_columns = weight.rows / groups;
     const int row = static_cast<int>(blockIdx.y) * Rows;
-    const int column = (group * group_columns) + (static_cast<int>(blockIdx.x) * columns);
+    const auto slice = static_cast<int>(blockIdx.x) % Slices;
+    const int column = (group * group_columns) + (static_cast<int>(blockIdx.x) / Slices * columns);
     const Tile tile{row, rows, column, (group + 1) * group_columns, group, groups};
     constexpr int compact_columns = CompactOutput ? 128 : 64;
     constexpr int tmem_columns = Rows == prefill_rows ? 256 : compact_columns;
@@ -222,8 +258,11 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
     }
     bool phase = false;
     constexpr int step = stages * depth;
-    for (int k = 0; k < weight.cols; k += step) {
-        const int active_stages = CompactOutput ? stages : min(stages, (weight.cols - k) / depth);
+    const int slice_width = weight.cols / Slices;
+    const int begin = slice * slice_width;
+    const int end = begin + slice_width;
+    for (int k = begin; k < end; k += step) {
+        const int active_stages = CompactOutput ? stages : min(stages, (end - k) / depth);
         if (threadIdx.x == 0) {
             const unsigned bytes = active_stages * depth * (Rows + columns);
             asm volatile(
@@ -247,7 +286,7 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
         if (threadIdx.x == 0) {
 #pragma unroll
             for (int i = 0; i < active_stages; ++i) {
-                multiply(buffers[i], pipeline.tmem, i, k != 0 || i != 0);
+                multiply(buffers[i], pipeline.tmem, i, k != begin || i != 0);
             }
             asm volatile(
                 "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(barrier)
@@ -257,7 +296,11 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
         phase = !phase;
         cuda::ptx::tcgen05_fence_after_thread_sync();
     }
-    store<Rows, Quantize>(operands, weight, tile, pipeline.tmem);
+    if constexpr (Slices == 2) {
+        store_split<Rows>(pipeline.tmem, operands, weight, tile, slice);
+    } else {
+        store<Rows, Quantize>(operands, weight, tile, pipeline.tmem);
+    }
     __syncthreads();
     if (threadIdx.x < warp_size) {
         cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, pipeline.tmem, tmem_columns);
@@ -312,7 +355,7 @@ __global__ void quantize_prefill(PrefillInput prefill, int64_t groups) {
     }
 }
 
-template <int Rows, bool CompactOutput = false>
+template <int Rows, bool CompactOutput = false, int Slices = 1>
 std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
                                        cudaStream_t stream, PrefillInput prefill = PrefillInput{}) {
     static const auto encode = get_encoder();
@@ -360,7 +403,16 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
             return status;
         }
     }
-    if (operands.bf16 == nullptr) {
+    if constexpr (Slices == 2) {
+        cudaLaunchAttribute attribute{};
+        attribute.id = cudaLaunchAttributeClusterDimension;
+        attribute.val.clusterDim = {Slices, 1, 1};
+        const cudaLaunchConfig_t config{
+            dim3(grid.x * Slices, grid.y, grid.z), dim3(threads), 0, stream, &attribute, 1,
+        };
+        return cudaLaunchKernelEx(&config, project<Rows, false, false, Slices>, maps, operands,
+                                  weight, rows);
+    } else if (operands.bf16 == nullptr) {
         project<Rows, true, CompactOutput>
             <<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     } else {
@@ -378,6 +430,18 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
         input, input_scales, output, output_scales, static_cast<__nv_bfloat16*>(bf16),
     };
     const Shape shape{rows, groups};
+    constexpr int output_width = 5120;
+    constexpr int output_input_width = 8192;
+    if (rows <= 32 && groups == 1 && bf16 != nullptr && weight.rows == output_width &&
+        weight.cols == output_input_width) {
+        if (rows <= 8) {
+            return launch_tile<8, false, 2>(operands, weight, shape, stream);
+        }
+        if (rows <= 16) {
+            return launch_tile<16, false, 2>(operands, weight, shape, stream);
+        }
+        return launch_tile<32, false, 2>(operands, weight, shape, stream);
+    }
     constexpr int minimum_packed_prefill_rows = 512;
     constexpr int maximum_packed_prefill_rows = 1024;
     if (rows >= minimum_packed_prefill_rows && rows <= maximum_packed_prefill_rows) {
@@ -387,9 +451,7 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
     }
     const bool output_a =
         groups == 8 && weight.rows == 8192 && weight.cols == 4096 && bf16 == nullptr;
-    const bool output_b =
-        groups == 1 && weight.rows == 5120 && weight.cols == 8192 && bf16 != nullptr;
-    if (rows <= 16 && (output_a || output_b)) {
+    if (rows <= 16 && output_a) {
         return rows <= 8 ? launch_tile<8, true>(operands, weight, shape, stream)
                          : launch_tile<16, true>(operands, weight, shape, stream);
     }

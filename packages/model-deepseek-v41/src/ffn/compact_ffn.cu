@@ -3,6 +3,7 @@
 
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <cub/block/block_radix_sort.cuh>
 
 #include <algorithm>
 #include <array>
@@ -12,9 +13,12 @@
 namespace sglang::deepseek_v41 {
 namespace {
 
-constexpr int max_rows = 24;
+constexpr int small_rows = 24;
+constexpr int max_rows = 144;
 constexpr int max_top_k = 6;
 constexpr int max_slots = dep_ranks * max_rows * max_top_k;
+constexpr int small_slots = dep_ranks * small_rows * max_top_k;
+constexpr int sender_slots = max_rows * max_top_k;
 constexpr int max_experts = 96;
 constexpr int max_jobs = max_experts + ((max_slots - max_experts) / expert_tile_rows);
 constexpr int scale_width = hidden_width / 32;
@@ -28,13 +32,14 @@ struct Geometry {
     int starts[dep_ranks + 1];
     int experts;
     int top_k;
+    bool wide;
 };
 
 struct Plan {
     int rows;
     int tiles;
     int sources[max_slots];
-    int inverse[max_slots];
+    int inverse[small_slots];
     ExpertTile jobs[max_jobs];
 };
 
@@ -44,7 +49,7 @@ struct PeerBuffer {
     alignas(16) uint8_t values[max_rows * hidden_width];
     alignas(16) uint8_t scales[max_rows * scale_width];
     Plan plan;
-    alignas(16) __nv_bfloat16 output[max_slots * hidden_width];
+    alignas(16) __nv_bfloat16 output[sender_slots * hidden_width];
 };
 
 struct PeerBuffers {
@@ -146,7 +151,7 @@ __device__ int slot_source(const Geometry& geometry, int slot) {
 }
 
 __global__ void plan_routes(PeerBuffers buffers, Geometry geometry, int owner) {
-    __shared__ int ids[max_slots];
+    __shared__ int ids[small_slots];
     __shared__ int expert_start[max_experts];
     __shared__ int tile_start[max_experts];
     const auto lane = static_cast<int>(threadIdx.x);
@@ -187,15 +192,109 @@ __global__ void plan_routes(PeerBuffers buffers, Geometry geometry, int owner) {
     }
     const int first = expert_start[lane];
     const int end = first + count;
-    auto* job = plan.jobs + tile_start[lane];
+    auto* const jobs = plan.jobs + tile_start[lane];
     for (int row = first; row < end; row += expert_tile_rows) {
-        *job++ = {lane, row, end};
+        jobs[(row - first) / expert_tile_rows] = {lane, row, end};
     }
     int row = first;
     for (int slot = 0; slot < total; ++slot) {
         if (ids[slot] == expert) {
             plan.sources[row] = slot;
             plan.inverse[slot] = row++;
+        }
+    }
+}
+
+template <int Items>
+__device__ void mark_expert_ranges(const unsigned (&keys)[Items], const unsigned* sorted,
+                                   int (&begin)[max_experts], int (&end)[max_experts], Plan& plan,
+                                   int lane) {
+    constexpr unsigned slot_bits = 12;
+    constexpr unsigned slot_mask = (1U << slot_bits) - 1U;
+    constexpr int max_keys = threads * Items;
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        const auto row = static_cast<unsigned>((item * threads) + lane);
+        const auto expert = keys[item] >> slot_bits;
+        if (row < max_slots && expert < max_experts) {
+            if (row == 0 || (sorted[row - 1] >> slot_bits) != expert) {
+                begin[expert] = static_cast<int>(row);
+            }
+            if (row + 1 == max_keys || (sorted[row + 1] >> slot_bits) != expert) {
+                end[expert] = static_cast<int>(row + 1);
+            }
+            plan.sources[row] = static_cast<int>(keys[item] & slot_mask);
+        }
+    }
+}
+
+template <int Items>
+__global__ void group_wide_routes(PeerBuffers buffers, Geometry geometry, int owner) {
+    using Sort = cub::BlockRadixSort<unsigned, threads, Items>;
+    constexpr unsigned slot_bits = 12;
+    constexpr int max_keys = threads * Items;
+    constexpr unsigned sentinel = static_cast<unsigned>(max_experts) << slot_bits;
+    static_assert(max_slots <= 1U << slot_bits);
+    __shared__ union {
+        Sort::TempStorage sorter;
+        unsigned keys[max_keys];
+    } shared;
+    __shared__ int begin[max_experts];
+    __shared__ int end[max_experts];
+    __shared__ int tile_start[max_experts];
+    const int lane = static_cast<int>(threadIdx.x);
+    const int total = geometry.starts[dep_ranks];
+    const int base = owner * geometry.experts;
+    for (int source = 0; source < dep_ranks; ++source) {
+        const int first = geometry.starts[source];
+        for (int slot = first + lane; slot < geometry.starts[source + 1]; slot += threads) {
+            const auto expert =
+                static_cast<unsigned>(buffers.ranks[source]->ids[slot - first] - base);
+            shared.keys[slot] = expert < static_cast<unsigned>(geometry.experts)
+                                    ? (expert << slot_bits) | static_cast<unsigned>(slot)
+                                    : sentinel;
+        }
+    }
+    __syncthreads();
+    unsigned keys[Items];
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        const int slot = (lane * Items) + item;
+        keys[item] = slot < total ? shared.keys[slot] : sentinel;
+    }
+    __syncthreads();
+    Sort(shared.sorter).SortBlockedToStriped(keys, slot_bits, slot_bits + 7);
+    __syncthreads();
+    if (lane < max_experts) {
+        begin[lane] = 0;
+        end[lane] = 0;
+    }
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        shared.keys[(item * threads) + lane] = keys[item];
+    }
+    __syncthreads();
+    auto& plan = buffers.ranks[owner]->plan;
+    mark_expert_ranges(keys, shared.keys, begin, end, plan, lane);
+    __syncthreads();
+    if (lane == 0) {
+        int rows = 0;
+        int tiles = 0;
+        for (int expert = 0; expert < geometry.experts; ++expert) {
+            tile_start[expert] = tiles;
+            const int length = end[expert] - begin[expert];
+            rows += length;
+            tiles += (length + expert_tile_rows - 1) / expert_tile_rows;
+        }
+        plan.rows = rows;
+        plan.tiles = tiles;
+    }
+    __syncthreads();
+    if (lane < geometry.experts) {
+        const int first = begin[lane];
+        auto* const jobs = plan.jobs + tile_start[lane];
+        for (int row = first; row < end[lane]; row += expert_tile_rows) {
+            jobs[(row - first) / expert_tile_rows] = {lane, row, end[lane]};
         }
     }
 }
@@ -237,6 +336,23 @@ union ReturnVector {
     __nv_bfloat16 values[return_values];
 };
 
+__global__ void push_returns(PeerBuffers buffers, Geometry geometry, const Plan* plan,
+                             const __nv_bfloat16* output) {
+    const auto row = static_cast<int>(blockIdx.x);
+    if (row >= plan->rows)
+        return;
+    const int slot = plan->sources[row];
+    const int source = slot_source(geometry, slot);
+    const auto local_slot = static_cast<size_t>(slot - geometry.starts[source]);
+    const auto* input =
+        reinterpret_cast<const uint4*>(output + (static_cast<size_t>(row) * hidden_width));
+    auto* remote =
+        reinterpret_cast<uint4*>(buffers.ranks[source]->output + (local_slot * hidden_width));
+    for (unsigned i = threadIdx.x; i < hidden_width / return_values; i += blockDim.x)
+        remote[i] = input[i];
+}
+
+template <bool Wide>
 __global__ void combine_returns(PeerBuffers buffers, Geometry geometry, int source,
                                 __nv_bfloat16* output) {
     const auto row = static_cast<int>(blockIdx.y);
@@ -250,13 +366,17 @@ __global__ void combine_returns(PeerBuffers buffers, Geometry geometry, int sour
         sum[i] = __bfloat162float(result.values[i]);
     }
     const int first = row * geometry.top_k;
-    const int global = geometry.starts[source] + first;
+    const auto& sender = *buffers.ranks[source];
     for (int i = 0; i < geometry.top_k; ++i) {
-        const int owner = buffers.ranks[source]->ids[first + i] / geometry.experts;
-        const auto& peer = *buffers.ranks[owner];
-        const auto returned = static_cast<size_t>(peer.plan.inverse[global + i]);
-        const auto* remote =
-            reinterpret_cast<const uint4*>(peer.output + (returned * hidden_width));
+        const auto* returned = sender.output + (static_cast<size_t>(first + i) * hidden_width);
+        if constexpr (!Wide) {
+            const int owner = sender.ids[first + i] / geometry.experts;
+            const auto& peer = *buffers.ranks[owner];
+            const auto slot =
+                static_cast<size_t>(peer.plan.inverse[geometry.starts[source] + first + i]);
+            returned = peer.output + (slot * hidden_width);
+        }
+        const auto* remote = reinterpret_cast<const uint4*>(returned);
         ReturnVector value{};
         value.bits = remote[column];
 #pragma unroll
@@ -271,7 +391,7 @@ __global__ void combine_returns(PeerBuffers buffers, Geometry geometry, int sour
     vector[column] = result.bits;
 }
 
-void reserve_scratch(const FfnRank& rank, size_t slots) {
+void reserve_scratch(const FfnRank& rank, size_t slots, bool wide) {
     auto& workspace = *rank.workspace;
     const int width = rank.weights->shared.gate.rows;
     workspace.activation.reserve(rank.device, slots * (hidden_width + scale_width));
@@ -280,27 +400,39 @@ void reserve_scratch(const FfnRank& rank, size_t slots) {
     workspace.gate.reserve(rank.device, intermediate);
     workspace.up.reserve(rank.device, intermediate);
     workspace.expert_weights.reserve(rank.device, slots * sizeof(float));
+    if (wide)
+        workspace.expert_output.reserve(rank.device, slots * hidden_width * sizeof(__nv_bfloat16));
 }
 
 void launch_experts(const FfnRank& rank, PeerBuffers buffers, Geometry geometry, int owner) {
     const int rows = geometry.starts[dep_ranks];
     const int one_tile = std::min(rows, geometry.experts);
     const int job_limit = one_tile + ((rows - one_tile) / expert_tile_rows);
-    auto& ws = *rank.workspace;
+    const auto& ws = *rank.workspace;
     auto& buffer = *buffers.ranks[owner];
     auto* values = static_cast<uint8_t*>(ws.activation.data());
     GatherRows gather{
         {values, values + (static_cast<size_t>(rows) * hidden_width)},
         static_cast<float*>(ws.expert_weights.data()),
     };
-    plan_routes<<<1, threads, 0, rank.stream>>>(buffers, geometry, owner);
+    if (!geometry.wide) {
+        plan_routes<<<1, threads, 0, rank.stream>>>(buffers, geometry, owner);
+    } else if (rows <= 16 * threads) {
+        group_wide_routes<16><<<1, threads, 0, rank.stream>>>(buffers, geometry, owner);
+    } else if (rows <= 24 * threads) {
+        group_wide_routes<24><<<1, threads, 0, rank.stream>>>(buffers, geometry, owner);
+    } else {
+        group_wide_routes<32><<<1, threads, 0, rank.stream>>>(buffers, geometry, owner);
+    }
     check_cuda(cudaGetLastError(), "Plan compact DeepSeek expert routes");
     pull_rows<<<rows, pull_threads, 0, rank.stream>>>(buffers, geometry, &buffer.plan, gather);
     check_cuda(cudaGetLastError(), "Pull compact DeepSeek expert inputs");
+    auto* output =
+        geometry.wide ? static_cast<__nv_bfloat16*>(ws.expert_output.data()) : buffer.output;
     const RoutedFfnBatch batch{
         {gather.packed.values, gather.packed.scales, hidden_width},
         gather.weights,
-        buffer.output,
+        output,
         buffer.plan.jobs,
         rows,
         job_limit,
@@ -308,6 +440,11 @@ void launch_experts(const FfnRank& rank, PeerBuffers buffers, Geometry geometry,
         &buffer.plan.tiles,
     };
     run_routed_ffn(rank, batch);
+    if (geometry.wide) {
+        push_returns<<<rows, pull_threads, 0, rank.stream>>>(buffers, geometry, &buffer.plan,
+                                                             output);
+        check_cuda(cudaGetLastError(), "Push DeepSeek expert returns to sender slots");
+    }
 }
 
 void record(cudaEvent_t event, cudaStream_t stream) {
@@ -397,7 +534,11 @@ class CompactFfn {
             if (rank.rows > max_rows || rank.device != devices_[i] || rank.stream != streams_[i]) {
                 return false;
             }
+            if (!rank.ops->supports_bounded_experts()) {
+                return false;
+            }
             geometry.starts[i + 1] = geometry.starts[i] + (rank.rows * geometry.top_k);
+            geometry.wide = geometry.wide || rank.rows > small_rows;
         }
         const int slots = geometry.starts[dep_ranks];
         if (slots == 0) {
@@ -406,7 +547,7 @@ class CompactFfn {
         const bool previous = submitted_;
         submitted_ = true;
         for (int i = 0; i < dep_ranks; ++i) {
-            submit_input(i, ranks[i], static_cast<size_t>(slots), previous);
+            submit_input(ranks[i], geometry, i, previous);
         }
         for (int i = 0; i < dep_ranks; ++i) {
             submit_experts(ranks, geometry, i);
@@ -418,9 +559,9 @@ class CompactFfn {
     }
 
   private:
-    void submit_input(int owner, const FfnRank& rank, size_t slots, bool previous) {
+    void submit_input(const FfnRank& rank, const Geometry& geometry, int owner, bool previous) {
         const DeviceGuard device(rank.device);
-        reserve_scratch(rank, slots);
+        reserve_scratch(rank, static_cast<size_t>(geometry.starts[dep_ranks]), geometry.wide);
         if (previous) {
             for (int peer = 0; peer < dep_ranks; ++peer) {
                 if (owner != peer) {
@@ -460,8 +601,15 @@ class CompactFfn {
                     wait(rank.stream, events_[peer].computed);
                 }
             }
-            combine_returns<<<dim3(return_columns, rank.rows), threads, 0, rank.stream>>>(
-                buffers_, geometry, owner, static_cast<__nv_bfloat16*>(rank.output));
+            const auto grid = dim3(return_columns, rank.rows);
+            auto* output = static_cast<__nv_bfloat16*>(rank.output);
+            if (geometry.wide) {
+                combine_returns<true>
+                    <<<grid, threads, 0, rank.stream>>>(buffers_, geometry, owner, output);
+            } else {
+                combine_returns<false>
+                    <<<grid, threads, 0, rank.stream>>>(buffers_, geometry, owner, output);
+            }
             check_cuda(cudaGetLastError(), "Combine compact DeepSeek expert returns");
         }
         record(events_[owner].complete, rank.stream);

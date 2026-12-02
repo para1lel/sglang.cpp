@@ -15,6 +15,7 @@ constexpr int mma_k = 8;
 constexpr int warp_size = 32;
 constexpr int block_threads = 256;
 constexpr int projection_splits = 16;
+constexpr int direct_parts = hc_coefficients + 1;
 constexpr int wide_projection_splits = 4;
 constexpr float mix_epsilon = 1e-6F;
 constexpr int sinkhorn_iterations = 20;
@@ -57,11 +58,18 @@ __global__ void prenorm_project(const __nv_bfloat16* residual, const float* weig
     const auto block_row = static_cast<int>(blockIdx.x) * tile_rows;
     const auto split = static_cast<int>(blockIdx.y);
     const auto splits = static_cast<int>(gridDim.y);
-    const int first_tile = ((width / tile_k) * split) / splits;
-    const int last_tile = ((width / tile_k) * (split + 1)) / splits;
+    const int tiles = width / tile_k;
+    const int count = tiles / splits;
+    const int remainder = tiles % splits;
+    const int first_tile = (count * split) + min(split, remainder);
+    const int last_tile = first_tile + count + (split < remainder);
     const int thread = static_cast<int>(threadIdx.x);
     const auto tile = projection_tile();
     float accum[4]{};
+    float square_even = 0.F;
+    float square_odd = 0.F;
+    const int square_row = thread / 4;
+    const int square_column = 2 * (thread % 4);
     for (int k_tile = first_tile; k_tile < last_tile; ++k_tile) {
         const int start = k_tile * tile_k;
         for (int item = thread; item < tile_rows * tile_k; item += block_threads) {
@@ -76,9 +84,18 @@ __global__ void prenorm_project(const __nv_bfloat16* residual, const float* weig
         for (int item = thread; item < hc_coefficients * tile_k; item += block_threads) {
             const int row = item / tile_k;
             const int column = item % tile_k;
-            weight[row][column] = tf32(weights[(row * residual_width) + start + column]);
+            const auto bits = __float_as_uint(weights[(row * residual_width) + start + column]);
+            weight[row][column] = (bits + 0xfffU + ((bits >> 13U) & 1U)) & 0xffffe000U;
         }
         __syncthreads();
+        if (square_row < tile_rows) {
+            for (int column = square_column; column < tile_k; column += 8) {
+                const float even = __uint_as_float(input[square_row][column]);
+                const float odd = __uint_as_float(input[square_row][column + 1]);
+                square_even = __fmaf_rn(even, even, square_even);
+                square_odd = __fmaf_rn(odd, odd, square_odd);
+            }
+        }
         if (tile.row < tile_rows) {
             const int a_row = tile.row + tile.lane_group;
             const int b_row = tile.coefficient + tile.lane_group;
@@ -95,18 +112,23 @@ __global__ void prenorm_project(const __nv_bfloat16* residual, const float* weig
         }
         __syncthreads();
     }
+    auto* partial = dots + (static_cast<size_t>(split) * rows * direct_parts);
+    float squares = square_even + square_odd;
+    squares += __shfl_xor_sync(0xffffffffU, squares, 2);
+    squares += __shfl_xor_sync(0xffffffffU, squares, 1);
+    if (square_row < tile_rows && block_row + square_row < rows && square_column == 0)
+        partial[((block_row + square_row) * direct_parts) + hc_coefficients] = squares;
     if (tile.row >= tile_rows)
         return;
     const int row = block_row + tile.row + tile.lane_group;
     const int column = tile.coefficient + (2 * tile.lane_item);
-    auto* partial = dots + (static_cast<size_t>(split) * rows * hc_coefficients);
     if (row < rows) {
-        partial[(row * hc_coefficients) + column] = accum[0];
-        partial[(row * hc_coefficients) + column + 1] = accum[1];
+        partial[(row * direct_parts) + column] = accum[0];
+        partial[(row * direct_parts) + column + 1] = accum[1];
     }
     if (row + 8 < rows) {
-        partial[((row + 8) * hc_coefficients) + column] = accum[2];
-        partial[((row + 8) * hc_coefficients) + column + 1] = accum[3];
+        partial[((row + 8) * direct_parts) + column] = accum[2];
+        partial[((row + 8) * direct_parts) + column + 1] = accum[3];
     }
 }
 
@@ -123,23 +145,16 @@ struct PrenormPartials {
 
 template <int width>
 __global__ void prenorm_coefficients(PrenormPartials partials, MhcWeights weights,
-                                     const __nv_bfloat16* input, float* coefficients) {
+                                     float* coefficients) {
     const int row = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     float dot = 0.0F;
+    float sumsq = 0.F;
     const int coefficient = lane % hc_coefficients;
     for (int split = 0; split < partials.splits; ++split) {
-        const int entry = (split * partials.rows) + row;
-        dot += partials.dots[(entry * hc_coefficients) + coefficient];
-    }
-    const auto* values = input + (static_cast<size_t>(row) * width);
-    float sumsq = 0.0F;
-    for (int column = lane; column < width; column += warp_size) {
-        const float value = __bfloat162float(values[column]);
-        sumsq = fmaf(value, value, sumsq);
-    }
-    for (int offset = warp_size / 2; offset > 0; offset /= 2) {
-        sumsq += __shfl_xor_sync(0xffffffffU, sumsq, offset);
+        const int entry = ((split * partials.rows) + row) * direct_parts;
+        dot += partials.dots[entry + coefficient];
+        sumsq += partials.dots[entry + hc_coefficients];
     }
     const float normalized = dot * rsqrtf((sumsq / width) + rms_epsilon);
     auto* output = coefficients + (static_cast<size_t>(row) * hc_coefficients);
@@ -216,6 +231,273 @@ __global__ void delayed_input(MhcPrenormBatch batch, const __nv_bfloat16* norm) 
     }
 }
 
+constexpr int shifted_slices = 16;
+constexpr int shifted_slice = hidden_width / shifted_slices;
+constexpr int shifted_warps = 10;
+constexpr int shifted_steps = 8;
+constexpr int shifted_tokens = 8;
+constexpr int shifted_parts = hc_coefficients + 2;
+constexpr int shifted_clusters = 14;
+constexpr int shifted_tile = 24;
+constexpr int shifted_max = shifted_clusters * shifted_tile;
+
+__device__ uint32_t packed_pair(const __nv_bfloat16* address) {
+    return *reinterpret_cast<const uint32_t*>(address);
+}
+
+__device__ uint32_t packed_weight(const float* value, bool low) {
+    const float a = __uint_as_float(tf32(value[0]));
+    const float b = __uint_as_float(tf32(value[1]));
+    const auto hi_a = __float2bfloat16_rn(a);
+    const auto hi_b = __float2bfloat16_rn(b);
+    const auto packed_a = low ? __float2bfloat16_rn(a - __bfloat162float(hi_a)) : hi_a;
+    const auto packed_b = low ? __float2bfloat16_rn(b - __bfloat162float(hi_b)) : hi_b;
+    return static_cast<uint32_t>(__bfloat16_as_ushort(packed_a)) |
+           (static_cast<uint32_t>(__bfloat16_as_ushort(packed_b)) << 16U);
+}
+
+__device__ void shifted_mma(const uint32_t (&a)[4], const uint32_t (&b)[2], float (&acc)[4]) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+__device__ bool two_square_chunks(int row, int rows) {
+    const int tile = (rows + shifted_clusters - 1) / shifted_clusters;
+    constexpr unsigned single_tiles = (1U << 9) | (1U << 10) | (1U << 11) | (1U << 12) |
+                                      (1U << 13) | (1U << 14) | (1U << 17) | (1U << 18) |
+                                      (1U << 19) | (1U << 21) | (1U << 23);
+    if (tile <= 8 || ((single_tiles >> static_cast<unsigned>(tile)) & 1U) != 0U)
+        return false;
+    return row % tile < 16 || tile > 24;
+}
+
+struct ChunkSquares {
+    float residual[2]{};
+    float collapsed[2]{};
+};
+
+__device__ void sum_square_chunk(const __nv_bfloat16* slice, const float* pre, __nv_bfloat16* input,
+                                 int offset, ChunkSquares& squares) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float value = 0.F;
+#pragma unroll
+        for (int s = 0; s < hc_streams; ++s) {
+            const float x = __bfloat162float(slice[(s * shifted_slice) + offset + i]);
+            auto& square = squares.residual[i % 2];
+            square = __fmaf_rn(x, x, square);
+            value = __fmaf_rn(pre[s], x, value);
+        }
+        const auto word = __float2bfloat16_rn(value);
+        input[offset + i] = word;
+        const float rounded = __bfloat162float(word);
+        auto& square = squares.collapsed[i % 2];
+        square = __fmaf_rn(rounded, rounded, square);
+    }
+}
+
+__global__ void shifted_project(MhcPrenormBatch batch, const float* weights, float* parts) {
+    __shared__ alignas(16) __nv_bfloat16 tile[shifted_tokens][hc_streams * shifted_slice];
+    __shared__ float sums[shifted_warps][hc_coefficients][shifted_tokens];
+    __shared__ float sq[shifted_tokens][shifted_slice / 8][2];
+    const int t = static_cast<int>(threadIdx.x);
+    const int first = static_cast<int>(blockIdx.x) * shifted_tokens;
+    const int start = static_cast<int>(blockIdx.y) * shifted_slice;
+    const auto* residual = static_cast<const __nv_bfloat16*>(batch.residual);
+    auto* input = static_cast<__nv_bfloat16*>(batch.input);
+    constexpr int loads = shifted_tokens * hc_streams * shifted_slice / 8;
+    for (int i = t; i < loads; i += shifted_warps * warp_size) {
+        const int token = i / (hc_streams * shifted_slice / 8);
+        const int word = i % (hc_streams * shifted_slice / 8) * 8;
+        const int stream = word / shifted_slice;
+        const int column = word % shifted_slice;
+        const int row = min(first + token, batch.rows - 1);
+        const auto* src = residual + static_cast<ptrdiff_t>(row * residual_width) +
+                          static_cast<ptrdiff_t>(stream * hidden_width) + start + column;
+        *reinterpret_cast<uint4*>(tile[token] + word) = *reinterpret_cast<const uint4*>(src);
+    }
+    __syncthreads();
+    const int warp = t / warp_size;
+    const int group = (t % warp_size) / 4;
+    const int pair = t % 4;
+    float acc[3][4]{};
+#pragma unroll
+    for (int step = 0; step < shifted_steps; ++step) {
+        const int pos = (warp * 32) + ((step % 2) * 4) + (pair * 8);
+        const int stream = step / 2;
+        const auto* value = tile[group] + static_cast<ptrdiff_t>(stream * shifted_slice) + pos;
+        const uint32_t b[]{packed_pair(value), packed_pair(value + 2)};
+        const int k = (stream * hidden_width) + start + pos;
+#pragma unroll
+        for (int block = 0; block < 3; ++block) {
+            const int r0 = (block * 16) + group;
+            const int r1 = r0 + 8;
+            const auto* w0 =
+                weights + static_cast<ptrdiff_t>((r0 % hc_coefficients) * residual_width) + k;
+            const auto* w1 =
+                weights + static_cast<ptrdiff_t>((r1 % hc_coefficients) * residual_width) + k;
+            const uint32_t a[]{
+                packed_weight(w0, r0 >= hc_coefficients),
+                packed_weight(w1, r1 >= hc_coefficients),
+                packed_weight(w0 + 2, r0 >= hc_coefficients),
+                packed_weight(w1 + 2, r1 >= hc_coefficients),
+            };
+            shifted_mma(a, b, acc[block]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int token = (pair * 2) + j;
+        sums[warp][group][token] = acc[0][j] + acc[1][j + 2];
+        sums[warp][group + 8][token] = acc[0][j + 2] + acc[2][j];
+        sums[warp][group + 16][token] = acc[1][j] + acc[2][j + 2];
+    }
+    constexpr int chunks = shifted_slice / 8;
+    const int token = t / chunks;
+    const int chunk = t % chunks;
+    const int row = first + token;
+    if (row < batch.rows) {
+        ChunkSquares squares;
+        const bool pair_chunks = two_square_chunks(row, batch.rows);
+        if (!pair_chunks || chunk < chunks / 2) {
+            const auto* pre = batch.previous + static_cast<ptrdiff_t>(row * hc_coefficients);
+            auto* collapsed = input + static_cast<ptrdiff_t>(row * hidden_width) + start;
+            sum_square_chunk(tile[token], pre, collapsed, chunk * 8, squares);
+            if (pair_chunks)
+                sum_square_chunk(tile[token], pre, collapsed, (chunk + (chunks / 2)) * 8, squares);
+        }
+        sq[token][chunk][0] = squares.residual[0] + squares.residual[1];
+        sq[token][chunk][1] = squares.collapsed[0] + squares.collapsed[1];
+    }
+    __syncthreads();
+    const int out_row = first + (t / shifted_parts);
+    const int index = t % shifted_parts;
+    if (t < shifted_tokens * shifted_parts && out_row < batch.rows) {
+        const int r = t / shifted_parts;
+        float value = 0.F;
+        if (index < hc_coefficients) {
+#pragma unroll
+            for (const auto& sum : sums)
+                value += sum[index][r];
+        } else {
+#pragma unroll
+            for (int c = 0; c < chunks; ++c)
+                value += sq[r][c][index - hc_coefficients];
+        }
+        const int slice = (out_row * shifted_slices) + static_cast<int>(blockIdx.y);
+        parts[(slice * shifted_parts) + index] = value;
+    }
+}
+
+struct Exponent {
+    float fraction;
+    float power;
+};
+
+__device__ Exponent shifted_exp(float x) {
+    const float saturated = __saturatef(__fmaf_rn(x, __uint_as_float(0x3bbb989dU), 0.5F));
+    const float encoded = __fmaf_rd(saturated, 252.F, __uint_as_float(0x4b400001U));
+    const float correction = encoded - __uint_as_float(0x4b40007fU);
+    const float first = __fmaf_rn(x, __uint_as_float(0x3fb8aa3bU), -correction);
+    const float second = __fmaf_rn(x, __uint_as_float(0x32a57060U), first);
+    float fraction{};
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(fraction) : "f"(second));
+    return {fraction, __uint_as_float(__float_as_uint(encoded) << 23U)};
+}
+
+__device__ float shifted_rcp(float value) {
+    float approximate{};
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(approximate) : "f"(value));
+    const float error = __fmaf_rn(value, approximate, -1.F);
+    return __fmaf_rn(approximate, -error, approximate);
+}
+
+__device__ void shifted_columns(float (&values)[hc_streams][hc_streams]) {
+#pragma unroll
+    for (int k = 0; k < hc_streams; ++k) {
+        const float inv = shifted_rcp(
+            ((values[0][k] + values[1][k]) + (values[2][k] + values[3][k])) + mix_epsilon);
+#pragma unroll
+        for (auto& value : values)
+            value[k] *= inv;
+    }
+}
+
+__device__ __forceinline__ void shifted_mix(const float* coefficients, float* mix) {
+    float comb[hc_streams][hc_streams];
+#pragma unroll
+    for (int r = 0; r < hc_streams; ++r) {
+        const auto* c = coefficients + (8 + (r * hc_streams));
+        const float maximum = fmaxf(fmaxf(c[0], c[1]), fmaxf(c[2], c[3]));
+#pragma unroll
+        for (int k = 0; k < hc_streams; ++k) {
+            const auto exp = shifted_exp(c[k] - maximum);
+            comb[r][k] = exp.fraction * exp.power;
+        }
+        const float inv = shifted_rcp(((comb[r][0] + comb[r][1]) + comb[r][2]) + comb[r][3]);
+#pragma unroll
+        for (int k = 0; k < hc_streams; ++k)
+            comb[r][k] = __fmaf_rn(comb[r][k], inv, mix_epsilon);
+    }
+    shifted_columns(comb);
+    for (int i = 1; i < sinkhorn_iterations; ++i) {
+#pragma unroll
+        for (auto& values : comb) {
+            const float inv =
+                shifted_rcp((((values[0] + values[1]) + values[2]) + values[3]) + mix_epsilon);
+#pragma unroll
+            for (auto& value : values)
+                value *= inv;
+        }
+        shifted_columns(comb);
+    }
+#pragma unroll
+    for (int r = 0; r < hc_streams; ++r) {
+#pragma unroll
+        for (int k = 0; k < hc_streams; ++k)
+            mix[8 + (r * hc_streams) + k] = comb[r][k];
+    }
+}
+
+__global__ void shifted_finish(MhcPrenormBatch batch, MhcWeights weights, const float* parts) {
+    __shared__ float totals[shifted_parts];
+    __shared__ float coefficients[hc_coefficients];
+    const int row = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const auto* row_parts = parts + static_cast<size_t>(row * shifted_slices * shifted_parts);
+    if (lane < shifted_parts) {
+        float sum = 0.F;
+#pragma unroll
+        for (int s = 0; s < shifted_slices; ++s)
+            sum += row_parts[(s * shifted_parts) + lane];
+        totals[lane] = sum;
+    }
+    __syncthreads();
+    const float factor = rsqrtf((totals[hc_coefficients] / residual_width) + rms_epsilon);
+    if (lane < hc_coefficients) {
+        const int group = min(lane / hc_streams, 2);
+        coefficients[lane] =
+            __fmaf_rn(totals[lane] * factor, weights.scale[group], weights.base[lane]);
+    }
+    __syncthreads();
+    auto* mix = batch.current + static_cast<size_t>(row * hc_coefficients);
+    if (lane < 8) {
+        const auto exp = shifted_exp(-coefficients[lane]);
+        const float sigmoid = shifted_rcp(fminf(__fmaf_rn(exp.fraction, exp.power, 1.F), 0x1p126F));
+        mix[lane] = lane < 4 ? sigmoid + mix_epsilon : sigmoid * 2.F;
+    }
+    if (lane == 8)
+        shifted_mix(coefficients, mix);
+    auto* input =
+        static_cast<__nv_bfloat16*>(batch.input) + static_cast<size_t>(row * hidden_width);
+    const auto* norm = static_cast<const __nv_bfloat16*>(weights.norm);
+    const float inverse = rsqrtf((totals[hc_coefficients + 1] / hidden_width) + rms_epsilon);
+    for (int col = lane; col < hidden_width; col += static_cast<int>(blockDim.x))
+        input[col] = __float2bfloat16_rn((__bfloat162float(input[col]) * inverse) *
+                                         __bfloat162float(norm[col]));
+}
 }
 
 TargetMhcPrenorm::TargetMhcPrenorm(int device) : device_(device) {
@@ -223,8 +505,8 @@ TargetMhcPrenorm::TargetMhcPrenorm(int device) : device_(device) {
 
 void TargetMhcPrenorm::reserve(int rows) {
     const int splits = rows <= 144 ? projection_splits : wide_projection_splits;
-    partials_.reserve(device_,
-                      static_cast<size_t>(rows) * splits * hc_coefficients * sizeof(float));
+    const int parts = rows <= shifted_max ? shifted_slices * shifted_parts : splits * direct_parts;
+    partials_.reserve(device_, static_cast<size_t>(rows) * parts * sizeof(float));
 }
 
 template <int width>
@@ -240,7 +522,7 @@ void TargetMhcPrenorm::project(const MhcWeights& weights, const MhcPrenormBatch&
         <<<grid, block_threads, 0, batch.stream>>>(input, weights.projection, dots, rows);
     check_cuda(cudaGetLastError(), "Project DeepSeek mHC coefficients");
     prenorm_coefficients<width>
-        <<<rows, warp_size, 0, batch.stream>>>({dots, rows, splits}, weights, input, batch.current);
+        <<<rows, warp_size, 0, batch.stream>>>({dots, rows, splits}, weights, batch.current);
     check_cuda(cudaGetLastError(), "Normalize DeepSeek mHC coefficients");
 }
 
@@ -257,6 +539,21 @@ void TargetMhcPrenorm::delayed(const MhcWeights& weights, const MhcPrenormBatch&
     delayed_input<<<batch.rows, collapse_threads, 0, batch.stream>>>(
         batch, static_cast<const __nv_bfloat16*>(weights.norm));
     check_cuda(cudaGetLastError(), "Normalize DeepSeek delayed attention input");
+}
+
+void TargetMhcPrenorm::shifted(const MhcWeights& weights, const MhcPrenormBatch& batch) {
+    if (batch.rows > shifted_max) {
+        delayed(weights, batch);
+        return;
+    }
+    reserve(batch.rows);
+    auto* parts = static_cast<float*>(partials_.data());
+    const auto blocks = static_cast<unsigned>((batch.rows + shifted_tokens - 1) / shifted_tokens);
+    shifted_project<<<dim3(blocks, shifted_slices), shifted_warps * warp_size, 0, batch.stream>>>(
+        batch, weights.projection, parts);
+    check_cuda(cudaGetLastError(), "Project compact shifted DeepSeek mHC");
+    shifted_finish<<<batch.rows, 128, 0, batch.stream>>>(batch, weights, parts);
+    check_cuda(cudaGetLastError(), "Normalize compact shifted DeepSeek mHC");
 }
 
 size_t TargetMhcPrenorm::device_bytes() const noexcept {

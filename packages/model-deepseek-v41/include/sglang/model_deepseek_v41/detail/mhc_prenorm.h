@@ -23,6 +23,7 @@ class TargetMhcPrenorm {
     void initial(const Operators& operators, const MhcWeights& weights, void* input,
                  float* coefficients, int rows, cudaStream_t stream);
     void delayed(const MhcWeights& weights, const MhcPrenormBatch& batch);
+    void shifted(const MhcWeights& weights, const MhcPrenormBatch& batch);
     size_t device_bytes() const noexcept;
 
   private:

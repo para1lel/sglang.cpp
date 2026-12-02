@@ -117,7 +117,7 @@ struct RankState {
     void embed_tokens(int32_t count);
     void compact_upper_rows();
     void compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count) const;
-    void input_mhc(const MhcWeights& weights, bool attention_branch, int32_t count);
+    void input_mhc(const MhcWeights& weights, bool attention_branch, bool shifted, int32_t count);
     void forward_attention(int32_t layer, int32_t count, bool padded);
     void prepare_ffn(int32_t layer, int32_t count);
     void prepare_host_scores(size_t indices_bytes);
@@ -337,23 +337,28 @@ void RankState::compact_upper_rows() {
     rows = count;
 }
 
-void RankState::input_mhc(const MhcWeights& weights, bool attention_branch, int32_t count) {
+void RankState::input_mhc(const MhcWeights& weights, bool attention_branch, bool shifted,
+                          int32_t count) {
     const auto& prior = attention_branch ? ffn_mix : attention_mix;
     const auto& mix = attention_branch ? attention_mix : ffn_mix;
-    prenorm.delayed(weights, {
-                                 residual.data(),
-                                 static_cast<const float*>(prior.data()),
-                                 static_cast<float*>(mix.data()),
-                                 input.data(),
-                                 count,
-                                 stream.get(),
-                             });
+    const MhcPrenormBatch batch{
+        residual.data(),
+        static_cast<const float*>(prior.data()),
+        static_cast<float*>(mix.data()),
+        input.data(),
+        count,
+        stream.get(),
+    };
+    if (shifted)
+        prenorm.shifted(weights, batch);
+    else
+        prenorm.delayed(weights, batch);
 }
 
 void RankState::forward_attention(int32_t layer, int32_t count, bool padded) {
     tap(layer, count);
     if (layer > 0)
-        input_mhc(layers[layer].attention, true, count);
+        input_mhc(layers[layer].attention, true, !has_engram(layer), count);
     if (!padded && layer == upper_prefill_layer())
         compact_upper_rows();
     attention.forward_layer(layer, input.data(), output.data(), stream.get());
@@ -361,7 +366,7 @@ void RankState::forward_attention(int32_t layer, int32_t count, bool padded) {
 
 void RankState::prepare_ffn(int32_t layer, int32_t count) {
     finish_mhc(attention_mix, count, false);
-    input_mhc(layers[layer].ffn, false, count);
+    input_mhc(layers[layer].ffn, false, true, count);
 }
 
 void RankState::finish_mhc(const DeviceBuffer& mix, int32_t count, bool standalone) {

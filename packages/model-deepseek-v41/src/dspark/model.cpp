@@ -5,6 +5,7 @@
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 #include "sglang/model_deepseek_v41/device.h"
+#include "sglang/model_deepseek_v41/dspark/graph.h"
 #include "sglang/model_deepseek_v41/ffn/forward.h"
 #include "sglang/model_deepseek_v41/ffn/mhc.h"
 
@@ -228,6 +229,7 @@ struct VerificationScratch {
 
 struct DraftGraphBucket {
     int32_t lanes = 0;
+    std::array<std::unique_ptr<DraftGraphSwitch>, head_segment + 1> compute;
     std::array<std::unique_ptr<DecodeGraph>, sampling_segment + 1> proposal;
     std::unique_ptr<DecodeGraph> verification;
 };
@@ -626,15 +628,29 @@ void DraftModelState::prepare_graphs() {
     auto verify = verification_batch(nullptr);
     verify.geometry = as<VerificationGeometry>(verification_geometry);
     int32_t lanes = 1;
+    int32_t first = 1;
     const auto saved_rows = rows;
     for (auto& bucket : buckets) {
         bucket.lanes = lanes;
-        rows = lanes * draft_block_size;
-        for (int32_t layer = 0; layer < draft_layers; ++layer) {
-            bucket.proposal[layer] =
-                capture([&] { submit_layer_input(layer); }, stats.proposal_captures);
+        for (int32_t segment = 0; segment <= head_segment; ++segment) {
+            const auto enqueue = [&](int32_t count) {
+                rows = count * draft_block_size;
+                if (segment == head_segment) {
+                    submit_head();
+                } else {
+                    submit_layer_input(segment);
+                }
+            };
+            if (first < lanes) {
+                auto graph = std::make_unique<DraftGraphSwitch>(device, stream);
+                if (graph->capture(as<int32_t>(active_lanes), first, lanes, enqueue)) {
+                    bucket.compute[segment] = std::move(graph);
+                    ++stats.proposal_captures;
+                    continue;
+                }
+            }
+            bucket.proposal[segment] = capture([&] { enqueue(lanes); }, stats.proposal_captures);
         }
-        bucket.proposal[head_segment] = capture([&] { submit_head(); }, stats.proposal_captures);
         bucket.proposal[sampling_segment] = capture(
             [&] {
                 check_cuda(draft_sample_bucket(sample, lanes, stream),
@@ -650,6 +666,7 @@ void DraftModelState::prepare_graphs() {
         if (lanes == capacity) {
             break;
         }
+        first = lanes + 1;
         lanes = std::min(lanes * 2, capacity);
     }
     rows = saved_rows;
@@ -677,14 +694,18 @@ bool DraftModelState::launch_proposal(int32_t segment) {
     }
     const auto count = rows / draft_block_size;
     const auto* bucket = select_bucket(count);
-    if (bucket == nullptr || (segment != sampling_segment && bucket->lanes != count)) {
+    if (bucket == nullptr) {
         return false;
     }
-    const auto& graph = bucket->proposal[segment];
-    if (graph == nullptr) {
-        return false;
+    if (segment < sampling_segment && bucket->compute[segment] != nullptr) {
+        bucket->compute[segment]->launch();
+    } else {
+        const auto& graph = bucket->proposal[segment];
+        if (graph == nullptr || (segment != sampling_segment && bucket->lanes != count)) {
+            return false;
+        }
+        graph->launch();
     }
-    graph->launch();
     ++stats.proposal_replays;
     stats.proposal_bucket = bucket->lanes;
     stats.proposal_segments |= uint32_t{1} << static_cast<uint32_t>(segment);

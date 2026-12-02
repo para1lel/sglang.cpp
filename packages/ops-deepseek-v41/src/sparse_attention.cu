@@ -153,7 +153,10 @@ __device__ void stage_kv(AttentionTile& tile, CacheView cache, QuerySpan span,
     __syncthreads();
 }
 
-template <bool folded = false> __device__ void score_tile(AttentionTile& tile, float scale) {
+enum class ScoreOrder { sequential, contiguous, interleaved };
+
+template <ScoreOrder order = ScoreOrder::sequential>
+__device__ void score_tile(AttentionTile& tile, float scale) {
     const int32_t warp = static_cast<int32_t>(threadIdx.x) / warp_width;
     if (warp >= tile_size / 8) {
         return;
@@ -164,7 +167,7 @@ template <bool folded = false> __device__ void score_tile(AttentionTile& tile, f
     Numerator dot{};
     Numerator first_half{};
     for (int32_t k = 0; k < head_width; k += tile_size) {
-        if constexpr (folded) {
+        if constexpr (order == ScoreOrder::contiguous) {
             if (k == head_width / 2) {
                 first_half = dot;
                 dot = Numerator{};
@@ -172,7 +175,13 @@ template <bool folded = false> __device__ void score_tile(AttentionTile& tile, f
         }
         const auto q = load_a(&tile.query[lane % 16][k + ((lane / 16) * 8)]);
         const auto kv = load_b<false>(&tile.kv[(warp * 8) + (lane % 8)][k + ((lane / 8) % 2 * 8)]);
-        mma(dot, q, kv);
+        if constexpr (order == ScoreOrder::interleaved) {
+            constexpr int32_t score_rail_width = 64;
+            auto& rail = (k / score_rail_width) % 2 == 0 ? first_half : dot;
+            mma(rail, q, kv);
+        } else {
+            mma(dot, q, kv);
+        }
     }
     for (int32_t half = 0; half < 2; ++half) {
         for (int32_t i = 0; i < 2; ++i) {
@@ -314,8 +323,17 @@ __device__ float rotary_value(float a, float b, float cosine, float sine) {
     return fmaf(b, sine, a * cosine);
 }
 
+__device__ float rotary_even(float a, float b, float cosine, float sine) {
+    return fmaf(a, cosine, b * sine);
+}
+
+__device__ bool single_swa_prefill(QuerySpan span) {
+    return span.attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL &&
+           span.swa_end - span.swa_first <= split_width;
+}
+
 __device__ void stage_rotated_query(AttentionTile& tile, const __nv_bfloat16* query,
-                                    const float* trig) {
+                                    const float* trig, bool single_block = false) {
     const auto t = static_cast<int32_t>(threadIdx.x);
     if (t < tile_size) {
         tile.maxima[t] = -CUDART_INF_F;
@@ -339,7 +357,9 @@ __device__ void stage_rotated_query(AttentionTile& tile, const __nv_bfloat16* qu
                 const float b = __bfloat162float(in[column + 1]);
                 const float c = trig[basis + pair];
                 const float s = trig[(rotary_width / 2) + basis + pair];
-                out[column] = __bfloat16_as_ushort(__float2bfloat16(rotary_value(a, b, c, -s)));
+                const float even =
+                    single_block ? rotary_even(a, b, c, -s) : rotary_value(a, b, c, -s);
+                out[column] = __bfloat16_as_ushort(__float2bfloat16(even));
                 out[column + 1] = __bfloat16_as_ushort(__float2bfloat16(rotary_value(b, a, c, s)));
             }
         }
@@ -450,8 +470,10 @@ __device__ void save_split_scores(const AttentionTile& tile,
     }
 }
 
-__device__ void normalize_split(AttentionTile& tile, float (&scores)[tile_size][split_width],
-                                int32_t count) {
+constexpr float log2_e = 1.4426950408889634F;
+
+__device__ void normalize_split(AttentionTile& tile, int32_t count,
+                                float (&scores)[tile_size][split_width], float log2_scale) {
     const auto t = static_cast<int32_t>(threadIdx.x);
     const int32_t head = t / 8;
     const int32_t lane = t % 8;
@@ -463,9 +485,17 @@ __device__ void normalize_split(AttentionTile& tile, float (&scores)[tile_size][
     for (int32_t delta = 4; delta > 0; delta /= 2) {
         maximum = fmaxf(maximum, __shfl_xor_sync(full_warp, maximum, delta, 8));
     }
+    if (log2_scale != 0.0F) {
+        maximum *= log2_scale;
+    }
     float mass = 0.0F;
     for (int32_t i = lane; i < width; i += 8) {
-        const float value = maximum == -CUDART_INF_F ? 0.0F : expf(scores[head][i] - maximum);
+        float value = 0.0F;
+        if (maximum != -CUDART_INF_F) {
+            const float score = scores[head][i];
+            value = log2_scale != 0.0F ? exp2f(fmaf(score, log2_scale, -maximum))
+                                       : expf(score - maximum);
+        }
         scores[head][i] = value;
         mass += value;
     }
@@ -490,6 +520,7 @@ __device__ void use_split_probabilities(AttentionTile& tile,
     }
 }
 
+template <bool mixed>
 __device__ void sparse_packed_part(PackedInputs input, SparseAttentionPlan plan, float* workspace,
                                    AttentionTile& tile, float (&scores)[tile_size][split_width]) {
     const auto part = PackedPart{
@@ -516,16 +547,21 @@ __device__ void sparse_packed_part(PackedInputs input, SparseAttentionPlan plan,
         top == 0 ? nullptr : input.selected + (static_cast<int64_t>(part.row) * plan.top_k);
     const auto* trig = input.rotary + (static_cast<int64_t>(part.row) * rotary_width);
     Numerator accumulator[value_fragments]{};
-    stage_rotated_query(tile, input.query + offset, trig);
+    const bool single_block = !mixed && single_swa_prefill(span);
+    stage_rotated_query(tile, input.query + offset, trig, single_block);
     __syncthreads();
     for (int32_t first = begin; first < end; first += tile_size) {
         stage_packed_kv(tile, plan.cache, span, ids, top, first);
-        score_tile(tile, plan.scale);
+        if (single_block) {
+            score_tile<ScoreOrder::interleaved>(tile, 1.0F);
+        } else {
+            score_tile(tile, plan.scale);
+        }
         __syncthreads();
         save_split_scores(tile, scores, first - begin);
         __syncthreads();
     }
-    normalize_split(tile, scores, end - begin);
+    normalize_split(tile, end - begin, scores, single_block ? plan.scale * log2_e : 0.0F);
     __syncthreads();
     for (int32_t first = begin; first < end; first += tile_size) {
         if (end - begin > tile_size) {
@@ -538,7 +574,6 @@ __device__ void sparse_packed_part(PackedInputs input, SparseAttentionPlan plan,
     store_partial(tile, workspace, part, accumulator);
 }
 
-constexpr float log2_e = 1.4426950408889634F;
 constexpr float initial_origin = -1.0e30F;
 
 struct RetainedWorkspace {
@@ -592,7 +627,7 @@ __device__ void retained_score_part(PackedInputs input, SparseAttentionPlan plan
     __syncthreads();
     for (int32_t first = p.begin; first < p.end; first += tile_size) {
         stage_packed_kv<true>(tile, plan.cache, p.span, p.ids, p.top, first);
-        score_tile<true>(tile, 1.0F);
+        score_tile<ScoreOrder::contiguous>(tile, 1.0F);
         __syncthreads();
         save_split_scores(tile, scores, first - p.begin);
         __syncthreads();
@@ -628,7 +663,7 @@ __global__ void sparse_packed_kernel(PackedInputs input, SparseAttentionPlan pla
             return;
         }
     }
-    sparse_packed_part(input, plan, scratch.values, tile, scores);
+    sparse_packed_part<mixed>(input, plan, scratch.values, tile, scores);
 }
 
 __device__ void retained_origins(AttentionTile& tile, RetainedWorkspace scratch, PackedPart part) {
@@ -768,6 +803,16 @@ __device__ MergedOutput reduce_retained(MergeInputs input, PackedPart part, int3
     return {numerator, __fdividef(1.0F, mass + exp2f(sink - origin))};
 }
 
+__device__ MergedOutput reduce_single_swa(MergeInputs input, PackedPart part, int32_t column) {
+    const auto* data = partial_at(input.workspace, part);
+    const float mass = data[head_width + 1];
+    if (mass == 0.0F) {
+        return {};
+    }
+    const float sink = input.sink[part.head] * log2_e;
+    return {data[column], __fdividef(1.0F, mass + exp2f(sink - data[head_width]))};
+}
+
 template <bool mixed = false>
 __global__ void pack_packed_output(MergeInputs input, SparseAttentionOutput output,
                                    int32_t splits) {
@@ -781,15 +826,23 @@ __global__ void pack_packed_output(MergeInputs input, SparseAttentionOutput outp
     const auto part = PackedPart{row, head, 0, splits};
     const bool retained =
         mixed && input.spans[row].attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
-    auto [number, factor] =
-        retained ? reduce_retained(input, part, column) : reduce_parts(input, part, column);
+    const bool single_block = !mixed && single_swa_prefill(input.spans[row]);
+    MergedOutput merged{};
+    if (single_block) {
+        merged = reduce_single_swa(input, part, column);
+    } else {
+        merged =
+            retained ? reduce_retained(input, part, column) : reduce_parts(input, part, column);
+    }
+    auto [number, factor] = merged;
     if (column >= head_width - rotary_width) {
         const auto* trig = input.rotary + (static_cast<int64_t>(row) * rotary_width);
         const int32_t pair = (column - (head_width - rotary_width)) / 2;
         const float other = __shfl_xor_sync(full_warp, number, 1);
         const float sin =
             lane % 2 == 0 ? trig[(rotary_width / 2) + pair] : -trig[(rotary_width / 2) + pair];
-        number = rotary_value(number, other, trig[pair], sin);
+        number = single_block && lane % 2 == 0 ? rotary_even(number, other, trig[pair], sin)
+                                               : rotary_value(number, other, trig[pair], sin);
     }
     float maximum = fabsf(number);
     for (int32_t delta = warp_width / 2; delta > 0; delta /= 2) {

@@ -461,6 +461,7 @@ void DraftModelState::prepare(std::span<const DraftRequest> requests) {
             item.anchor_position,
             -1,
             0,
+            SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL,
         };
         for (int32_t step = 0; step < draft_block_size; ++step) {
             positions[block + step] = item.anchor_position + step;

@@ -245,6 +245,7 @@ void prepare_attention(const AttentionFixture& fixture) {
         selected[i] = static_cast<int32_t>(i);
     }
     selected[1] = -1;
+    std::copy_n(selected.begin(), top, selected.begin() + top);
     fixture.swa.upload(swa);
     fixture.global.upload(global);
     fixture.selected.upload(selected);
@@ -286,14 +287,17 @@ void attention_replay() {
             .swa_chunk_first = 70,
             .page_offset = 0,
             .global_visible = window == page_rows ? page_rows : 0,
+            .attention_phase = SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL,
         };
+        spans[1] = spans.front();
+        spans[window == page_rows ? 0 : 1].attention_phase = SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
         fixture.spans.upload(spans);
         graph.run();
         std::vector<uint8_t> values(fixture.values.size(), 0);
         std::vector<uint8_t> scales(fixture.scales.size(), 105);
         if (window > 0) {
-            std::fill_n(values.begin(), output_width, uint8_t{0x78});
-            std::fill_n(scales.begin(), output_width / 32,
+            std::fill_n(values.begin(), 2 * output_width, uint8_t{0x78});
+            std::fill_n(scales.begin(), 2 * output_width / 32,
                         window == 1 ? uint8_t{118} : uint8_t{119});
         }
         require(fixture.values.download() == values, "Sparse attention FP8 or padding differs");

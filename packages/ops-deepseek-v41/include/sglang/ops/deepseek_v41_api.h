@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define SGLANG_OPS_DEEPSEEK_V41_CAPABILITY "sglang.ops.cuda.deepseek.v41"
-#define SGLANG_OPS_DEEPSEEK_V41_VERSION "1.0.0"
+#define SGLANG_OPS_DEEPSEEK_V41_VERSION "2.0.0"
 
 #define SGLANG_DEEPSEEK_V41_SCALAR_BF16 UINT8_C(0)
 #define SGLANG_DEEPSEEK_V41_SCALAR_FP32 UINT8_C(1)
@@ -22,6 +22,9 @@
 
 #define SGLANG_DEEPSEEK_V41_MHC_FP32 INT32_C(0)
 #define SGLANG_DEEPSEEK_V41_MHC_TF32 INT32_C(1)
+
+#define SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL INT32_C(0)
+#define SGLANG_DEEPSEEK_V41_ATTENTION_DECODE INT32_C(1)
 
 #ifdef __cplusplus
 enum class SglangDeepSeekV41WeightFormatV1 : uint8_t {
@@ -72,6 +75,7 @@ struct SglangDeepSeekV41QuerySpanV1 {
     int32_t swa_chunk_first;
     int32_t page_offset;
     int32_t global_visible;
+    int32_t attention_phase;
 };
 
 struct SglangDeepSeekV41CacheViewV1 {

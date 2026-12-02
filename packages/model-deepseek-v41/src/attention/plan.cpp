@@ -287,6 +287,8 @@ void AttentionPlan::append_rows(int32_t page_offset, const AttentionLane& lane,
                                 int32_t query_ratios) {
     const auto row_base = rows();
     const int64_t ring_base = static_cast<int64_t>(lane.slot) * attention_window;
+    const auto phase =
+        lane.prefill ? SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL : SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
     for (int32_t position = lane.begin; position < lane.end; ++position) {
         const int32_t first = std::max(lane.swa_floor, position + 1 - attention_window);
         positions.host.push_back(position);
@@ -300,6 +302,7 @@ void AttentionPlan::append_rows(int32_t page_offset, const AttentionLane& lane,
                 lane.begin,
                 page_offset,
                 (position + 1) / ratio,
+                phase,
             });
         }
     }

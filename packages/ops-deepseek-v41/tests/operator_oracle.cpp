@@ -193,7 +193,9 @@ void sparse_attention() {
     constexpr std::array<float, 2> sink{0.25F, -0.5F};
     constexpr std::array<int32_t, 2> pages{-1, 1};
     constexpr std::array<int32_t, 4> selected{2, -1, 0, 4};
-    constexpr std::array<op::QuerySpan, 1> span{{{1, 1, 3, 5, 8, 6, 0, 4}}};
+    constexpr std::array span{
+        op::QuerySpan{1, 1, 3, 5, 8, 6, 0, 4, SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL},
+    };
     constexpr size_t swa_bytes = op::swa_row_bytes;
     constexpr size_t global_bytes = op::global_row_bytes;
     std::array<uint8_t, 4 * swa_bytes> ring{};
@@ -471,7 +473,9 @@ void index_selection() {
     constexpr size_t values_bytes = op::index_width / 2;
     constexpr float scale = 0.5F;
     constexpr std::array<int32_t, 5> pages{0, 2, -1, 0, 1};
-    constexpr std::array<op::QuerySpan, 1> spans{{{0, 0, 0, 0, 0, 0, 1, visible}}};
+    constexpr std::array spans{
+        op::QuerySpan{0, 0, 0, 0, 0, 0, 1, visible, SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL},
+    };
     constexpr std::array<uint8_t, 4> codes{2, 4, 10, 12};
     constexpr std::array<float, 4> levels{1, 2, -1, -2};
     std::array<uint8_t, 3 * index_page_rows * bytes> keys{};

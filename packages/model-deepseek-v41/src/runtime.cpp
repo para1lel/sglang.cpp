@@ -210,7 +210,7 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_DEP_CAPABILITY, "^1.0.0"},
-    {SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, "^1.0.0"},
+    {SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, "^2.0.0"},
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
                          " [--tp 1] [--dp 4] [--ep 4] [--dep-mtp-steps 0|5]\n";

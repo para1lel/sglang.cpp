@@ -104,19 +104,27 @@ void mixed_wave() {
         int32_t original_row;
         int32_t position;
         int32_t count;
+        int32_t phase;
     };
     constexpr std::array segments{
-        Segment{0, 641, 641, 128},
-        Segment{128, 769, 1021, 6},
-        Segment{134, 775, 117, 156},
-        Segment{290, 931, 2320, 56},
+        Segment{0, 641, 641, 128, SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL},
+        Segment{128, 769, 1021, 6, SGLANG_DEEPSEEK_V41_ATTENTION_DECODE},
+        Segment{134, 775, 117, 156, SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL},
+        Segment{290, 931, 2320, 56, SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL},
     };
     for (const Segment& segment : segments) {
         for (int32_t offset = 0; offset < segment.count; ++offset) {
             const auto row = static_cast<size_t>(segment.upper_row) + static_cast<size_t>(offset);
+            const auto original =
+                static_cast<size_t>(segment.original_row) + static_cast<size_t>(offset);
             require(upper.positions.host.at(row) == segment.position + offset &&
                         upper.retained_rows.at(row) == segment.original_row + offset,
                     "The upper row must preserve original causal position and lane order");
+            require(lower.spans[0].host.at(original).attention_phase == segment.phase &&
+                        lower.spans[1].host.at(original).attention_phase == segment.phase &&
+                        cut.host.at(row).attention_phase == segment.phase &&
+                        upper.spans[0].host.at(row).attention_phase == segment.phase,
+                    "Full, cut, and retained spans must preserve the producing lane's phase");
         }
     }
     require_span(cut.host.at(0), 256, 0, 514, 642, 0, 0, 642);
@@ -289,6 +297,22 @@ void mixed_candidate_ranges() {
     require_candidate_slices(full, full_slices);
     require_candidate_slices(retained, retained_slices);
 }
+
+void padded_decode_phase() {
+    const model::AttentionLane lane{0, 1021, 1027, 0, 0, {}, 1022, false, false};
+    model::AttentionPlan plan;
+    plan.append_rows(0, lane, 2);
+    plan.pad_decode(8);
+    for (const auto& spans : plan.spans) {
+        for (size_t row = 0; row < 6; ++row)
+            require(spans.host.at(row).attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_DECODE,
+                    "Graph padding must preserve the phase of every active decode row");
+        for (size_t row = 6; row < 8; ++row)
+            require(spans.host.at(row).attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL &&
+                        spans.host.at(row).swa_end == 0 && spans.host.at(row).global_visible == 0,
+                    "Padded graph rows must have phase zero and no visible cache records");
+    }
+}
 }
 
 int main() {
@@ -301,10 +325,11 @@ int main() {
             cooperative_replay(replay);
         all_scored_replay();
         mixed_candidate_ranges();
+        padded_decode_phase();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
     }
-    std::cout << "Upper prefill selection, row translation, and candidate layout passed\n";
+    std::cout << "Upper prefill selection, row translation, candidate layout, and phase passed\n";
     return 0;
 }

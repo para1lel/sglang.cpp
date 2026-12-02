@@ -307,6 +307,16 @@ void select_routes(const FfnRank& rank) {
                                              static_cast<float*>(ws.logits.data()), ids_out,
                                              weights_out, rank.rows, route_scale, rank.stream),
                    "Select small-wave DeepSeek target experts");
+    } else if (rank.rows == 1) {
+        ws.logits.reserve(rank.device, static_cast<size_t>(weights.router.rows) * sizeof(float));
+        auto* logits = static_cast<float*>(ws.logits.data());
+        check_cuda(rank.ops->linear_bf16(rank.input, weights.router, logits, rank.rows,
+                                         Scalar::fp32, rank.stream),
+                   "Project single-row DSpark routing scores");
+        check_cuda(rank.ops->route(logits, weights.bias, ids_out, weights_out, rank.rows,
+                                   weights.router.rows, weights.top_k, 1.0F, route_scale,
+                                   rank.stream),
+                   "Select single-row DSpark experts");
     } else {
         const MegaGateInput input{
             rank.input,          weights.router.data, weights.bias, rank.rows,

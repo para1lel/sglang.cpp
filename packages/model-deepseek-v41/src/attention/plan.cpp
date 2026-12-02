@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 namespace sglang::deepseek_v41 {
 
@@ -138,7 +139,11 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
     const DeviceGuard guard(device);
     if (graph_rows != 0 && !decode_graph_eligible(lanes, graph_rows))
         throw std::invalid_argument("Invalid target attention decode graph batch");
-    decode_graph = graph_rows != 0;
+    if (decode_graph != (graph_rows != 0)) {
+        std::swap(plan, inactive_plan);
+        std::swap(work, inactive_work);
+        decode_graph = graph_rows != 0;
+    }
     plan.reset();
     upper.reset();
     cut_spans.host.clear();
@@ -402,11 +407,11 @@ void TargetAttentionState::commit(std::span<const int32_t> ends, cudaStream_t st
         const auto count = static_cast<int32_t>(tails.host.size());
         for (int32_t owner = 0; owner < static_cast<int32_t>(owners.size()) - 1; ++owner) {
             const auto& cache = owners[owner];
-            check_cuda(operators.copy_cache_rows(cache.tail.data(), tails.data(), tail_slots.data(),
-                                                 cache.saved.data(), count,
+            check_cuda(operators.copy_cache_rows(work.tails[owner].data(), tails.data(),
+                                                 tail_slots.data(), cache.saved.data(), count,
                                                  head_width * sizeof(float), stream),
                        "Commit target compressor values");
-            check_cuda(operators.copy_cache_rows(cache.tail_gates.data(), tails.data(),
+            check_cuda(operators.copy_cache_rows(work.tail_gates[owner].data(), tails.data(),
                                                  tail_slots.data(), cache.saved_gates.data(), count,
                                                  head_width * sizeof(float), stream),
                        "Commit target compressor gates");

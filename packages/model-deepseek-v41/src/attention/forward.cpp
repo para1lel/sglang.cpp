@@ -122,7 +122,7 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
         const auto* packed = queries + (offset * index_row_bytes);
         const auto* weighted = static_cast<const uint8_t*>(head_weights) + (offset * bf16_bytes);
         check_cuda(operators.index_select_bounded(packed, weighted, index, scale,
-                                                  work.index_scratch.data(), stream),
+                                                  tile_scratch.data(), stream),
                    "Select target sparse attention records");
         start += limit;
         if (uses_candidates && row + start == range->end)
@@ -229,7 +229,7 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         const auto* run_query = query + (offset * bf16_bytes);
         check_cuda(operators.sparse_attention_mxfp8(run_query, weights.sink, spans, selected,
                                                     rotary + rope_offset, packed, launch,
-                                                    work.attention_scratch.data(), stream),
+                                                    tile_scratch.data(), stream),
                    "Run target sparse attention");
         start += run_rows;
         const auto end = row + run_rows;

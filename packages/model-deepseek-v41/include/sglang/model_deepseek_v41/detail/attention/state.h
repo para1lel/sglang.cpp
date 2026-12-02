@@ -55,8 +55,6 @@ struct AttentionOwner {
     DeviceBuffer keys;
     DeviceBuffer saved;
     DeviceBuffer saved_gates;
-    DeviceBuffer tail;
-    DeviceBuffer tail_gates;
     int32_t page_rows = 0;
 };
 
@@ -131,7 +129,8 @@ struct AttentionPlan {
 };
 
 struct AttentionWorkspace {
-    DeviceBuffer ring;
+    std::array<DeviceBuffer, kv_owner_layers.size() - 1> tails;
+    std::array<DeviceBuffer, kv_owner_layers.size() - 1> tail_gates;
     DeviceBuffer window;
     DeviceBuffer staged_window;
     DeviceBuffer query_a;
@@ -146,11 +145,9 @@ struct AttentionWorkspace {
     DeviceBuffer index_vectors;
     DeviceBuffer index_queries;
     DeviceBuffer index_weights;
-    DeviceBuffer index_scratch;
     DeviceBuffer selected;
     DeviceBuffer candidates;
     std::array<DeviceBuffer, 2> rotary_rows;
-    DeviceBuffer attention_scratch;
     DeviceBuffer attended_scales;
     DeviceBuffer output_a_scales;
 
@@ -201,7 +198,7 @@ struct TargetAttentionState {
                       cudaStream_t stream, void* query = nullptr);
     void append_cache(int32_t owner, const void* input, cudaStream_t stream);
     void project_fresh(const void* input, Matrix weight, float* output, cudaStream_t stream);
-    void pool_pairs(const AttentionWeights& weights, AttentionOwner& owner, const void* input,
+    void pool_pairs(const AttentionWeights& weights, int32_t owner, const void* input,
                     int32_t count, cudaStream_t stream);
     cudaError_t project_mxfp8(const void* input, Matrix weight, void* output, int32_t count,
                               cudaStream_t stream) const;
@@ -213,6 +210,7 @@ struct TargetAttentionState {
                         cudaStream_t stream);
     void prepare_rotary(const AttentionPlan& batch, cudaStream_t stream);
     void reserve_attention(size_t rows);
+    void reserve_tile_scratch(int32_t rows, int32_t max_visible);
     void commit(std::span<const int32_t> ends, cudaStream_t stream);
     void plan_commit(std::span<const int32_t> ends);
     size_t device_bytes() const noexcept;
@@ -233,10 +231,14 @@ struct TargetAttentionState {
     WideAttentionProjection wide_projection;
     std::array<AttentionOwner, kv_owner_layers.size()> owners;
     DeviceBuffer rope_frequencies;
+    DeviceBuffer ring;
+    DeviceBuffer tile_scratch;
     AttentionPlan plan;
     AttentionPlan upper;
     AttentionMetadata<QuerySpan> cut_spans;
     AttentionWorkspace work;
+    AttentionPlan inactive_plan;
+    AttentionWorkspace inactive_work;
 };
 
 }

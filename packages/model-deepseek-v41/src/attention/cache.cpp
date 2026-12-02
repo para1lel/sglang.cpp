@@ -63,8 +63,10 @@ void TargetAttentionState::project_fresh(const void* input, Matrix weight, float
     }
 }
 
-void TargetAttentionState::pool_pairs(const AttentionWeights& weights, AttentionOwner& owner,
+void TargetAttentionState::pool_pairs(const AttentionWeights& weights, int32_t owner_id,
                                       const void* input, int32_t count, cudaStream_t stream) {
+    const auto& owner = owners[owner_id];
+    const auto index = static_cast<size_t>(owner_id);
     auto* values = static_cast<float*>(work.compressor_values.data());
     auto* gates = static_cast<float*>(work.pair_gates.data());
     project_fresh(input, weights.compressor, values, stream);
@@ -76,12 +78,12 @@ void TargetAttentionState::pool_pairs(const AttentionWeights& weights, Attention
                "Pool target compressor pairs");
     const auto tails = static_cast<int32_t>(plan.tail_sources.host.size());
     check_cuda(operators.copy_cache_rows(values, plan.tail_sources.data(), nullptr,
-                                         owner.tail.data(), tails, head_width * sizeof(float),
-                                         stream),
+                                         work.tails[index].data(), tails,
+                                         head_width * sizeof(float), stream),
                "Stage target compressor values");
     check_cuda(operators.copy_cache_rows(gates, plan.tail_sources.data(), nullptr,
-                                         owner.tail_gates.data(), tails, head_width * sizeof(float),
-                                         stream),
+                                         work.tail_gates[index].data(), tails,
+                                         head_width * sizeof(float), stream),
                "Stage target compressor gates");
 }
 
@@ -94,7 +96,7 @@ void TargetAttentionState::append_cache(int32_t owner_id, const void* input, cud
     void* latent = work.latent.data();
     if (ratio == 2) {
         if (count != 0 || !plan.tail_sources.host.empty())
-            pool_pairs(weights, owner, input, count, stream);
+            pool_pairs(weights, owner_id, input, count, stream);
     } else if (count != 0) {
         auto* values = static_cast<float*>(work.compressor_values.data());
         project_fresh(input, weights.compressor, values, stream);

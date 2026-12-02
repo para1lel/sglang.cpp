@@ -18,13 +18,11 @@ struct MegaGateInput {
 };
 
 struct MegaGateOutput {
-    int64_t* ids;
+    int32_t* ids;
     float* weights;
 };
 
-void launch_mega_gate(const MegaGateInput& input, MegaGateOutput output, DeviceBuffer& scores,
-                      DeviceBuffer& barriers);
-
+void launch_mega_gate(const MegaGateInput& input, MegaGateOutput output, DeviceBuffer& scores);
 }
 
 #endif

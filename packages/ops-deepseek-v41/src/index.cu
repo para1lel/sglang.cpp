@@ -1,5 +1,6 @@
-#include "sglang/ops/deepseek_v41_paged_index.h"
+#include "sglang/ops/deepseek_v41.h"
 
+#include <algorithm>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -16,6 +17,23 @@ constexpr int32_t score_tile = 32;
 constexpr int32_t mma_tile = 16;
 constexpr int32_t score_threads = 128;
 constexpr int32_t selection_tile = 4096;
+constexpr int32_t max_index_visible = 1048576;
+constexpr int32_t score_budget = 16 * max_index_visible;
+constexpr int32_t restricted_width = max_candidate_blocks * candidate_block_width;
+
+struct IndexScratch {
+    int32_t rows;
+    int32_t stride;
+};
+
+IndexScratch index_scratch(const IndexPlan& plan) {
+    const int32_t stride = plan.candidates == nullptr ? plan.max_visible : restricted_width;
+    auto batch = std::min(plan.rows, score_budget / stride);
+    if (batch < plan.rows && batch >= 4) {
+        batch = (batch / 4) * 4;
+    }
+    return {batch, stride};
+}
 
 struct RadixState {
     uint32_t threshold;
@@ -63,11 +81,11 @@ __device__ IndexKey key_at(IndexPlan plan, QuerySpan span, int32_t index) {
     constexpr int32_t scale_bytes = index_row_bytes - value_bytes;
     const auto page_offset = static_cast<int64_t>(span.page_offset) + (index / plan.page_rows);
     const int32_t page = plan.pages[page_offset];
-    if (page < 0) {
+    if (page < 0 || (plan.physical_page_count > 0 && page >= plan.physical_page_count)) {
         return {};
     }
     const int64_t slot = (static_cast<int64_t>(page) * plan.page_rows) + (index % plan.page_rows);
-    if (!plan.paged64_keys) {
+    if (plan.paged64_keys == 0) {
         const auto* record = plan.keys + (slot * index_row_bytes);
         return {record, record + value_bytes};
     }
@@ -105,8 +123,9 @@ __global__ void score_kernel(const uint8_t* queries, const __nv_bfloat16* weight
     const auto t = static_cast<int32_t>(threadIdx.x);
     const int32_t warp = t / 32;
     const int32_t first = static_cast<int32_t>(blockIdx.x) * score_tile;
-    const int32_t width = plan.candidates != nullptr ? plan.candidate_count * candidate_block_width
-                                                     : span.global_visible;
+    const int32_t width = span.global_visible <= 0 || plan.candidates == nullptr
+                              ? min(span.global_visible, plan.score_stride)
+                              : plan.candidate_count * candidate_block_width;
     if (first >= width) {
         return;
     }
@@ -178,14 +197,12 @@ __device__ float selection_score(SelectionScores scores, int32_t i) {
         return scores.data[i];
     }
     const int32_t first = i * candidate_block_width;
-    if (first + candidate_block_width >= scores.width) {
-        return CUDART_INF_F;
-    }
+    const int32_t end = min(first + candidate_block_width, scores.width);
     float maximum = scores.data[first];
-    for (int32_t j = 1; j < candidate_block_width; ++j) {
-        maximum = fmaxf(maximum, scores.data[first + j]);
+    for (int32_t j = first + 1; j < end; ++j) {
+        maximum = fmaxf(maximum, scores.data[j]);
     }
-    return maximum;
+    return end == scores.width && maximum > -CUDART_INF_F ? CUDART_INF_F : maximum;
 }
 
 __device__ RadixState find_threshold(SelectionScores scores, int32_t keep, int32_t* bins) {
@@ -246,6 +263,13 @@ __device__ void sort_positions(int32_t* positions, int32_t keep, int32_t* output
     }
 }
 
+__device__ int32_t selection_width(IndexPlan plan, int32_t row) {
+    const int32_t visible = plan.spans[row].global_visible;
+    return visible <= 0 || plan.candidates == nullptr
+               ? min(visible, plan.score_stride)
+               : plan.candidate_count * candidate_block_width;
+}
+
 __global__ void select_kernel(IndexPlan plan, bool select_blocks) {
     using Scan = cub::BlockScan<int32_t, threads>;
     __shared__ Scan::TempStorage scan;
@@ -253,9 +277,7 @@ __global__ void select_kernel(IndexPlan plan, bool select_blocks) {
     __shared__ int32_t positions[max_index_topk];
     const auto row = static_cast<int32_t>(blockIdx.x);
     const auto t = static_cast<int32_t>(threadIdx.x);
-    const int32_t visible = plan.spans[row].global_visible;
-    const int32_t width =
-        plan.candidates != nullptr ? plan.candidate_count * candidate_block_width : visible;
+    const int32_t width = selection_width(plan, row);
     const int32_t count =
         select_blocks ? (width + candidate_block_width - 1) / candidate_block_width : width;
     const int32_t keep = select_blocks ? plan.candidate_count : plan.top_k;
@@ -304,11 +326,6 @@ __global__ void select_kernel(IndexPlan plan, bool select_blocks) {
     }
 }
 
-__device__ int32_t selection_width(IndexPlan plan, int32_t row) {
-    return plan.candidates != nullptr ? plan.candidate_count * candidate_block_width
-                                      : plan.spans[row].global_visible;
-}
-
 __host__ __device__ int32_t selection_count(int32_t width, bool blocks) {
     return blocks ? (width + candidate_block_width - 1) / candidate_block_width : width;
 }
@@ -328,6 +345,9 @@ __global__ void radix_histogram(IndexPlan plan, ParallelSelection work, bool blo
     const int32_t begin = segment * selection_tile;
     const int32_t end = min(count, begin + selection_tile);
     const int32_t keep = blocks ? plan.candidate_count : plan.top_k;
+    if (begin >= end || count <= keep) {
+        return;
+    }
     const uint32_t mask = shift == 24 ? 0 : 0xffffffffU << (shift + 8);
     const uint32_t threshold = shift == 24 ? 0 : work.state[row].threshold;
     const auto* scores = plan.scores + (static_cast<int64_t>(row) * plan.score_stride);
@@ -392,6 +412,9 @@ __global__ void count_selection(IndexPlan plan, ParallelSelection work, bool blo
     const int32_t count = selection_count(width, blocks);
     const int32_t begin = segment * selection_tile;
     const int32_t end = min(count, begin + selection_tile);
+    if (begin >= end) {
+        return;
+    }
     const auto* scores = plan.scores + (static_cast<int64_t>(row) * plan.score_stride);
     const auto threshold = work.state[row].threshold;
     int32_t chosen = 0;
@@ -424,7 +447,9 @@ __global__ void prefix_selection(IndexPlan plan, ParallelSelection work, bool bl
     for (int32_t i = segment; i < keep; i += threads) {
         output[i] = -1;
     }
-    auto* histogram = segment < work.segments ? segment_histogram(work, row, segment) : nullptr;
+    const int32_t count = selection_count(selection_width(plan, row), blocks);
+    const int32_t active_segments = (count + selection_tile - 1) / selection_tile;
+    auto* histogram = segment < active_segments ? segment_histogram(work, row, segment) : nullptr;
     const int32_t chosen = histogram == nullptr ? 0 : histogram[0];
     const int32_t ties = histogram == nullptr ? 0 : histogram[1];
     SegmentPrefix prefix{};
@@ -442,10 +467,13 @@ __global__ void emit_selection(IndexPlan plan, ParallelSelection work, bool bloc
     __shared__ Scan::TempStorage storage;
     const auto row = static_cast<int32_t>(blockIdx.y);
     const auto segment = static_cast<int32_t>(blockIdx.x);
-    const auto* histogram = segment_histogram(work, row, segment);
     const int32_t width = selection_width(plan, row);
     const int32_t begin = segment * selection_tile;
     const int32_t end = min(selection_count(width, blocks), begin + selection_tile);
+    if (begin >= end) {
+        return;
+    }
+    const auto* histogram = segment_histogram(work, row, segment);
     const int32_t keep = blocks ? plan.candidate_count : plan.top_k;
     const RadixState state = work.state[row];
     const auto* scores = plan.scores + (static_cast<int64_t>(row) * plan.score_stride);
@@ -478,6 +506,9 @@ __global__ void emit_selection(IndexPlan plan, ParallelSelection work, bool bloc
 __global__ void order_candidate_positions(IndexPlan plan) {
     __shared__ int32_t positions[max_index_topk];
     auto* output = plan.selected + (static_cast<int64_t>(blockIdx.x) * plan.top_k);
+    if (plan.spans[blockIdx.x].global_visible <= 0) {
+        return;
+    }
     for (auto i = static_cast<int32_t>(threadIdx.x); i < max_index_topk; i += threads) {
         const int32_t id = i < plan.top_k ? output[i] : -1;
         positions[i] = id < 0 ? INT32_MAX : id;
@@ -515,11 +546,6 @@ void launch_selection(IndexPlan plan, bool blocks, cudaStream_t stream) {
 
 }
 
-cudaError_t detail::select_paged_index_scores(IndexPlan plan, cudaStream_t stream) {
-    launch_selection(plan, false, stream);
-    return cudaGetLastError();
-}
-
 size_t index_selection_scratch_bytes(int32_t max_rows, int32_t max_score_elements) {
     const auto segments =
         (static_cast<size_t>(max_score_elements) / selection_tile) + static_cast<size_t>(max_rows);
@@ -535,7 +561,7 @@ cudaError_t index_select(const uint8_t* queries, const void* weights, IndexPlan 
     if (plan.rows < 0 || plan.rows > 65535 || plan.heads <= 0 || plan.heads > 128 ||
         plan.top_k <= 0 || plan.top_k > max_index_topk || plan.candidate_count < 0 ||
         plan.candidate_count > max_candidate_blocks || plan.page_rows <= 0 ||
-        plan.score_stride <= 0 || plan.score_stride > 1048576 || !(weight_scale > 0.0F) ||
+        plan.score_stride <= 0 || plan.score_stride > max_index_visible || !(weight_scale > 0.0F) ||
         queries == nullptr || weights == nullptr || plan.spans == nullptr || plan.keys == nullptr ||
         plan.pages == nullptr || plan.scores == nullptr || plan.selected == nullptr ||
         (plan.candidate_output != nullptr &&
@@ -565,4 +591,50 @@ cudaError_t index_select(const uint8_t* queries, const void* weights, IndexPlan 
     return status;
 }
 
+size_t index_workspace(int32_t rows, int32_t max_visible, bool restricted) {
+    if (rows <= 0 || rows > 65535 || max_visible <= 0 || max_visible > max_index_visible) {
+        return 0;
+    }
+    const auto stride = restricted ? restricted_width : max_visible;
+    const auto elements = std::min(static_cast<int64_t>(rows) * stride, int64_t{score_budget});
+    return (static_cast<size_t>(elements) * sizeof(float)) +
+           index_selection_scratch_bytes(rows, static_cast<int32_t>(elements));
+}
+
+cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, IndexPlan plan,
+                                 float weight_scale, void* workspace, cudaStream_t stream) {
+    if (plan.rows == 0) {
+        return cudaSuccess;
+    }
+    const bool restricted = plan.candidates != nullptr;
+    if (index_workspace(plan.rows, plan.max_visible, restricted) == 0 || workspace == nullptr ||
+        queries == nullptr || weights == nullptr || plan.spans == nullptr ||
+        plan.selected == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const auto scratch = index_scratch(plan);
+    plan.score_stride = scratch.stride;
+    plan.scores = static_cast<float*>(workspace);
+    plan.selection_scratch = plan.scores + (static_cast<int64_t>(scratch.rows) * scratch.stride);
+    const auto* head_weights = static_cast<const __nv_bfloat16*>(weights);
+    for (int32_t first = 0; first < plan.rows; first += scratch.rows) {
+        IndexPlan tile = plan;
+        tile.rows = std::min(scratch.rows, plan.rows - first);
+        tile.spans += first;
+        tile.selected += static_cast<int64_t>(first) * plan.top_k;
+        const auto candidate_offset = static_cast<int64_t>(first) * plan.candidate_count;
+        if (restricted) {
+            tile.candidates += candidate_offset;
+        } else if (tile.candidate_output != nullptr) {
+            tile.candidate_output += candidate_offset;
+        }
+        const auto head_offset = static_cast<int64_t>(first) * plan.heads;
+        const auto status = index_select(queries + (head_offset * index_row_bytes),
+                                         head_weights + head_offset, tile, weight_scale, stream);
+        if (status != cudaSuccess) {
+            return status;
+        }
+    }
+    return cudaSuccess;
+}
 }

@@ -1,6 +1,5 @@
 #include "sglang/model_deepseek_v41/ffn/routing.h"
 
-#include <algorithm>
 #include <stdexcept>
 
 namespace sglang::deepseek_v41 {
@@ -33,24 +32,11 @@ void size_buffers(RoutePlan& plan, const RankExpertIds& ids, int local_experts) 
         rank.outgoing_rows = assign_offsets(rank.send);
         rank.incoming_rows = assign_offsets(rank.receive);
         assign_offsets(rank.experts);
-        for (const auto& expert : rank.experts) {
-            if (expert.rows < expert_tensor_min_rows)
-                rank.vector_jobs += expert.rows;
-            else
+        for (const auto& expert : rank.experts)
+            if (expert.rows != 0)
                 rank.tensor_jobs += 1 + ((expert.rows - 1) / expert_tile_rows);
-        }
         const auto outgoing = static_cast<size_t>(rank.outgoing_rows);
         rank.slots.resize((2 * outgoing) + rank.incoming_rows);
-    }
-}
-
-void order_returns(RankRoutePlan& rank, std::span<const int32_t> ids, int top_k) {
-    auto first = rank.slots.begin() + rank.outgoing_rows;
-    const auto last = first + rank.outgoing_rows;
-    for (; first != last; first += top_k) {
-        std::sort(first, first + top_k, [&](int left, int right) {
-            return ids[rank.slots[left]] < ids[rank.slots[right]];
-        });
     }
 }
 
@@ -82,7 +68,6 @@ RoutePlan plan_routes(const RankExpertIds& ids, RouteGeometry geometry) {
             const size_t gather_offset = 2 * static_cast<size_t>(incoming.outgoing_rows);
             incoming.slots[gather_offset + expert_slot] = receive_slot;
         }
-        order_returns(outgoing, ids[source], top_k);
     }
     return plan;
 }

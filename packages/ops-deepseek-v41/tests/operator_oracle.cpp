@@ -534,6 +534,11 @@ void index_selection() {
         k,
         2,
         32,
+        nullptr,
+        0,
+        0,
+        -1,
+        0,
     };
     cuda_check(op::index_select(query_gpu.get(), weight_gpu.get(), plan, scale, nullptr));
     check_index_scores(scores.read(), expected);

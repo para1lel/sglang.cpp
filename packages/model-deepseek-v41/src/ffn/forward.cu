@@ -1,9 +1,12 @@
 #include "sglang/model_deepseek_v41/ffn/forward.h"
 
-#include "sglang/model_deepseek_v41/ffn/megamoe.h"
+#include "sglang/model_deepseek_v41/detail/mega_gate.h"
+#include "sglang/model_deepseek_v41/detail/operators.h"
+#include "sglang/model_deepseek_v41/detail/small_target_gate.h"
 #include "sglang/model_deepseek_v41/ffn/routing.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <cstring>
@@ -103,49 +106,119 @@ FfnWorkspace& FfnWorkspace::operator=(FfnWorkspace&&) noexcept = default;
 
 size_t FfnWorkspace::device_bytes() const noexcept {
     return logits.size() + routing.size() + indices.size() + outgoing.size() + incoming.size() +
-           expert_input.size() + expert_weights.size() + gate.size() + up.size() +
-           (mega == nullptr ? 0 : mega->bytes());
+           expert_weights.size() + gate.size() + up.size() + activation.size() +
+           intermediate.size() + expert_output.size();
 }
 
 namespace {
 
 constexpr int threads = 256;
+constexpr int warp_size = 32;
+constexpr int chunk_rows = 1920;
 constexpr float route_scale = 1.5F;
-constexpr float gate_temperature = 1.0F;
 constexpr float swiglu_limit = 10.0F;
 constexpr size_t row_bytes = hidden_width * sizeof(__nv_bfloat16);
+constexpr int scale_width = hidden_width / warp_size;
 
-struct DispatchRow {
-    __nv_bfloat16 values[hidden_width];
+struct alignas(16) DispatchRow {
+    uint4 values[hidden_width / sizeof(uint4)];
+    uint4 scales[scale_width / sizeof(uint4)];
     float weight;
+    unsigned padding[3];
 };
 
-static_assert(sizeof(DispatchRow) == row_bytes + sizeof(float));
-
-struct ReturnPeers {
-    int ends[dep_ranks];
+struct PackedRows {
+    uint8_t* values;
+    uint8_t* scales;
 };
 
-__global__ void pack_routes(const __nv_bfloat16* input, const float* weights, const int32_t* slots,
-                            int top_k, DispatchRow* outgoing) {
-    const unsigned int packed = blockIdx.x;
-    const int slot = slots[packed];
-    const auto* input_row = input + (static_cast<size_t>(slot / top_k) * hidden_width);
-    for (unsigned int i = threadIdx.x; i < hidden_width; i += threads)
-        outgoing[packed].values[i] = input_row[i];
-    if (threadIdx.x == 0)
-        outgoing[packed].weight = weights[slot];
+struct Activation {
+    const __nv_bfloat16* gate;
+    const __nv_bfloat16* up;
+    const float* weights;
+};
+
+struct RowIndex {
+    int row;
+    int element;
+};
+
+__device__ float swiglu_value(Activation activation, RowIndex index) {
+    const float gate = fminf(__bfloat162float(activation.gate[index.element]), swiglu_limit);
+    const float up =
+        fminf(fmaxf(__bfloat162float(activation.up[index.element]), -swiglu_limit), swiglu_limit);
+    const float denominator = 1.0F + __expf(-gate);
+    float inverse{};
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inverse) : "f"(denominator));
+    const float weight = activation.weights == nullptr ? 1.0F : activation.weights[index.row];
+    return __fmul_rn(__fmul_rn(__fmul_rn(gate, inverse), up), weight);
 }
 
-__global__ void gather_expert(const DispatchRow* incoming, const int32_t* slots,
-                              __nv_bfloat16* input, float* weights) {
-    const unsigned int row = blockIdx.x;
-    const DispatchRow& packet = incoming[slots[row]];
-    auto* input_row = input + (static_cast<size_t>(row) * hidden_width);
-    for (unsigned int i = threadIdx.x; i < hidden_width; i += threads)
-        input_row[i] = packet.values[i];
-    if (threadIdx.x == 0)
+template <bool SwiGlu>
+__global__ void quantize_rows(Activation activation, PackedRows packed, int width) {
+    const auto row = static_cast<int>(blockIdx.x);
+    const auto col = static_cast<int>((blockIdx.y * blockDim.x) + threadIdx.x);
+    const int index = (row * width) + col;
+    const float value =
+        SwiGlu ? swiglu_value(activation, {row, index}) : __bfloat162float(activation.gate[index]);
+    float maximum = fabsf(value);
+    for (int offset = warp_size / 2; offset > 0; offset /= 2) {
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffU, maximum, offset));
+    }
+    unsigned exponent{};
+    if constexpr (SwiGlu) {
+        exponent = max(113U, (__float_as_uint(maximum) + 0x1fffffU) >> 23) - 8U;
+    } else {
+        const unsigned bits = __float_as_uint(__fdiv_rn(fmaxf(maximum, 1.0e-4F), 448.F));
+        const unsigned rounded = (bits >> 23) + static_cast<unsigned>((bits & 0x7fffffU) != 0);
+        exponent = min(254U, max(1U, rounded));
+    }
+    const float inverse = __uint_as_float((254U - exponent) << 23);
+    packed.values[index] = __nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3);
+    if (threadIdx.x % warp_size == 0) {
+        packed.scales[index / warp_size] = static_cast<uint8_t>(exponent);
+    }
+}
+
+__global__ void pack_routes(ExpertFp8Input input, const float* weights, const int32_t* slots,
+                            int top_k, DispatchRow* outgoing) {
+    const unsigned packed = blockIdx.x;
+    const int slot = slots[packed];
+    const int row = slot / top_k;
+    auto& packet = outgoing[packed];
+    const auto* values =
+        reinterpret_cast<const uint4*>(input.values + (static_cast<size_t>(row) * hidden_width));
+    for (unsigned i = threadIdx.x; i < hidden_width / sizeof(uint4); i += blockDim.x) {
+        packet.values[i] = values[i];
+    }
+    if (threadIdx.x < scale_width / sizeof(uint4)) {
+        const auto* scales =
+            reinterpret_cast<const uint4*>(input.scales + (static_cast<size_t>(row) * scale_width));
+        packet.scales[threadIdx.x] = scales[threadIdx.x];
+    }
+    if (threadIdx.x == 0) {
+        packet.weight = weights[slot];
+        packet.padding[0] = packet.padding[1] = packet.padding[2] = 0U;
+    }
+}
+
+__global__ void gather_expert(const DispatchRow* incoming, const int32_t* slots, PackedRows input,
+                              float* weights) {
+    const auto row = static_cast<int>(blockIdx.x);
+    const auto& packet = incoming[slots[row]];
+    auto* values =
+        reinterpret_cast<uint4*>(input.values + (static_cast<size_t>(row) * hidden_width));
+    for (unsigned i = threadIdx.x; i < hidden_width / sizeof(uint4); i += blockDim.x) {
+        values[i] = packet.values[i];
+    }
+    if (threadIdx.x < scale_width / sizeof(uint4)) {
+        auto* scales =
+            reinterpret_cast<uint4*>(input.scales + (static_cast<size_t>(row) * scale_width));
+        scales[threadIdx.x] = packet.scales[threadIdx.x];
+    }
+    if (threadIdx.x == 0) {
         weights[row] = packet.weight;
+    }
 }
 
 __global__ void scatter_expert(const __nv_bfloat16* output, const int32_t* slots,
@@ -158,23 +231,17 @@ __global__ void scatter_expert(const __nv_bfloat16* output, const int32_t* slots
 }
 
 __global__ void combine_experts(const __nv_bfloat16* returns, const int32_t* slots,
-                                __nv_bfloat16* output, int top_k, ReturnPeers peers) {
+                                __nv_bfloat16* output, int top_k) {
     const unsigned int row = blockIdx.x;
     const auto* row_slots = slots + (static_cast<size_t>(row) * top_k);
     auto* out = output + (static_cast<size_t>(row) * hidden_width);
     for (unsigned int i = threadIdx.x; i < hidden_width; i += threads) {
-        float sum = 0.0F;
-        int slot = 0;
-        for (const int end : peers.ends) {
-            float local = 0.0F;
-            while (slot < top_k && row_slots[slot] < end) {
-                const auto offset = static_cast<size_t>(row_slots[slot]) * hidden_width;
-                local += __bfloat162float(returns[offset + i]);
-                ++slot;
-            }
-            sum += local;
+        float sum = __bfloat162float(out[i]);
+        for (int slot = 0; slot < top_k; ++slot) {
+            const auto offset = static_cast<size_t>(row_slots[slot]) * hidden_width;
+            sum += __bfloat162float(returns[offset + i]);
         }
-        out[i] = __float2bfloat16(sum + __bfloat162float(out[i]));
+        out[i] = __float2bfloat16(sum);
     }
 }
 
@@ -190,20 +257,37 @@ ExpertTile* expert_jobs(void* table, const RankRoutePlan& plan) {
 }
 
 void write_expert_jobs(ExpertTile* jobs, const RankRoutePlan& plan) {
-    auto* vector_jobs = jobs;
-    auto* tensor_jobs = jobs + plan.vector_jobs;
     for (int expert = 0; expert < static_cast<int>(plan.experts.size()); ++expert) {
         const auto [first, rows] = plan.experts[expert];
-        const bool tensor = rows >= expert_tensor_min_rows;
-        auto*& job = tensor ? tensor_jobs : vector_jobs;
-        const int tile = tensor ? expert_tile_rows : 1;
-        for (int row = 0; row < rows; row += tile)
-            *job++ = {expert, first + row, first + rows};
+        for (int row = 0; row < rows; row += expert_tile_rows) {
+            *jobs++ = {expert, first + row, first + rows};
+        }
     }
 }
 
 float* routing_weights(FfnWorkspace& workspace, size_t slots) {
     return reinterpret_cast<float*>(static_cast<int32_t*>(workspace.routing.data()) + slots);
+}
+
+size_t packed_bytes(size_t rows, size_t width) {
+    return rows * (width + (width / warp_size));
+}
+
+PackedRows packed_rows(DeviceBuffer& buffer, size_t rows, int width) {
+    auto* base = static_cast<uint8_t*>(buffer.data());
+    return {base, base + (rows * width)};
+}
+
+ExpertFp8Input projection_input(PackedRows rows, int width) {
+    return {rows.values, rows.scales, width};
+}
+
+template <bool SwiGlu = false>
+void quantize(const FfnRank& rank, Activation activation, PackedRows packed, int width, int rows) {
+    constexpr int block = 128;
+    quantize_rows<SwiGlu>
+        <<<dim3(rows, width / block), block, 0, rank.stream>>>(activation, packed, width);
+    check_cuda(cudaGetLastError(), "Quantize DeepSeek expert activations");
 }
 
 void select_routes(const FfnRank& rank) {
@@ -214,16 +298,22 @@ void select_routes(const FfnRank& rank) {
     const auto& weights = *rank.weights;
     const auto rows = static_cast<size_t>(rank.rows);
     const size_t slots = rows * weights.top_k;
-    ws.logits.reserve(rank.device, rows * weights.router.rows * sizeof(float));
     ws.routing.reserve(rank.device, slots * (sizeof(int32_t) + sizeof(float)));
-    check_cuda(linear(rank.input, weights.router, ws.logits.data(), rank.rows, Scalar::bf16,
-                      Scalar::fp32, rank.stream),
-               "Project DeepSeek router logits");
-    check_cuda(route(static_cast<const float*>(ws.logits.data()), weights.bias,
-                     static_cast<int32_t*>(ws.routing.data()), routing_weights(ws, slots),
-                     rank.rows, weights.router.rows, weights.top_k, gate_temperature, route_scale,
-                     rank.stream),
-               "Select DeepSeek routed experts");
+    auto* ids_out = static_cast<int32_t*>(ws.routing.data());
+    auto* weights_out = routing_weights(ws, slots);
+    if (weights.router.rows == 384 && rank.rows <= 16) {
+        ws.logits.reserve(rank.device, small_target_gate::scratch_bytes(rank.rows));
+        check_cuda(small_target_gate::launch({rank.input, weights.router.data}, weights.bias,
+                                             static_cast<float*>(ws.logits.data()), ids_out,
+                                             weights_out, rank.rows, route_scale, rank.stream),
+                   "Select small-wave DeepSeek target experts");
+    } else {
+        const MegaGateInput input{
+            rank.input,          weights.router.data, weights.bias, rank.rows,
+            weights.router.rows, rank.device,         rank.stream,
+        };
+        launch_mega_gate(input, {ids_out, weights_out}, ws.logits);
+    }
     auto& ids = staging(ws).ids;
     const size_t bytes = slots * sizeof(int32_t);
     ids.copy(ids.reserve(bytes), ws.routing.data(), bytes, cudaMemcpyDeviceToHost, rank.stream);
@@ -239,20 +329,22 @@ std::span<const int32_t> read_routes(const FfnRank& rank) {
             static_cast<size_t>(rank.rows) * rank.weights->top_k};
 }
 
-void prepare_packets(const FfnRank& rank, const RankRoutePlan& plan) {
+void prepare_packets(const FfnRank& rank, const RankRoutePlan& plan, const float* weights) {
     DeviceGuard guard(rank.device);
     auto& ws = *rank.workspace;
     const auto outgoing = static_cast<size_t>(plan.outgoing_rows);
     const auto incoming = static_cast<size_t>(plan.incoming_rows);
     const auto max_rows = static_cast<size_t>(std::max(rank.rows, plan.incoming_rows));
-    const size_t intermediate = max_rows * rank.weights->shared.gate.rows * sizeof(__nv_bfloat16);
+    const int width = rank.weights->shared.gate.rows;
+    const size_t intermediate = max_rows * width * sizeof(__nv_bfloat16);
     const size_t index_bytes = plan.slots.size() * sizeof(int32_t);
-    const auto jobs = static_cast<size_t>(plan.vector_jobs) + plan.tensor_jobs;
-    const size_t metadata_bytes = index_bytes + (jobs * sizeof(ExpertTile));
+    const size_t metadata_bytes = index_bytes + (plan.tensor_jobs * sizeof(ExpertTile));
     ws.indices.reserve(rank.device, metadata_bytes);
-    ws.outgoing.reserve(rank.device, outgoing * sizeof(DispatchRow));
-    ws.incoming.reserve(rank.device, incoming * sizeof(DispatchRow));
-    ws.expert_input.reserve(rank.device, incoming * row_bytes);
+    ws.outgoing.reserve(rank.device, outgoing * row_bytes);
+    ws.incoming.reserve(rank.device, incoming * row_bytes);
+    ws.activation.reserve(rank.device, packed_bytes(max_rows, hidden_width));
+    ws.intermediate.reserve(rank.device, packed_bytes(max_rows, width));
+    ws.expert_output.reserve(rank.device, incoming * row_bytes);
     ws.expert_weights.reserve(rank.device, incoming * sizeof(float));
     ws.gate.reserve(rank.device, intermediate);
     ws.up.reserve(rank.device, intermediate);
@@ -264,8 +356,11 @@ void prepare_packets(const FfnRank& rank, const RankRoutePlan& plan) {
         host.copy(ws.indices.data(), table, metadata_bytes, cudaMemcpyHostToDevice, rank.stream);
     }
     if (outgoing != 0) {
+        const auto packed = packed_rows(ws.activation, rank.rows, hidden_width);
+        quantize(rank, {static_cast<const __nv_bfloat16*>(rank.input), nullptr, nullptr}, packed,
+                 hidden_width, rank.rows);
         pack_routes<<<outgoing, threads, 0, rank.stream>>>(
-            static_cast<const __nv_bfloat16*>(rank.input), routing_weights(ws, outgoing),
+            projection_input(packed, hidden_width), weights,
             static_cast<const int32_t*>(ws.indices.data()), rank.weights->top_k,
             static_cast<DispatchRow*>(ws.outgoing.data()));
         check_cuda(cudaGetLastError(), "Pack DeepSeek dispatched rows");
@@ -305,61 +400,74 @@ void exchange_rows(const SglangDepV1& dep, SglangDepGroupV1* group,
             error.message);
 }
 
-void run_expert(const FfnRank& rank, const ExpertWeights& expert, const void* input,
-                const float* weights, void* output, int rows) {
-    auto& ws = *rank.workspace;
-    void* gate = ws.gate.data();
-    void* up = ws.up.data();
-    check_cuda(linear(input, expert.gate, gate, rows, Scalar::bf16, Scalar::bf16, rank.stream),
-               "Project DeepSeek expert gate");
-    check_cuda(linear(input, expert.up, up, rows, Scalar::bf16, Scalar::bf16, rank.stream),
-               "Project DeepSeek expert up");
-    check_cuda(swiglu(gate, up, weights, gate, rows, expert.up.rows, swiglu_limit, rank.stream),
-               "Apply DeepSeek expert SwiGLU");
-    check_cuda(linear(gate, expert.down, output, rows, Scalar::bf16, Scalar::bf16, rank.stream),
-               "Project DeepSeek expert down");
+struct Projection {
+    Matrix matrix;
+    const Matrix* matrices;
+    ExpertFp8Jobs jobs;
+};
+
+void project(const FfnRank& rank, ExpertFp8Input input, const Projection& projection,
+             void* output) {
+    check_cuda(rank.ops->linear_expert_mxfp8(input, projection.matrix, projection.matrices, output,
+                                             projection.jobs, rank.stream),
+               "Project DeepSeek expert activations");
 }
 
-void project_experts(const FfnRank& rank, const RankRoutePlan& plan, const void* input,
-                     const Matrix* weights, void* output, int columns) {
-    const auto* jobs = expert_jobs(rank.workspace->indices.data(), plan);
-    if (plan.vector_jobs != 0)
-        check_cuda(linear_experts(input, weights, output, jobs, plan.vector_jobs, columns, false,
-                                  rank.stream),
-                   "Project DeepSeek expert rows");
-    if (plan.tensor_jobs != 0)
-        check_cuda(linear_experts(input, weights, output, jobs + plan.vector_jobs, plan.tensor_jobs,
-                                  columns, true, rank.stream),
-                   "Project DeepSeek expert tiles");
+void run_expert(const FfnRank& rank, const ExpertWeights& expert, PackedRows input) {
+    auto& ws = *rank.workspace;
+    const int width = expert.gate.rows;
+    const int rows = rank.rows;
+    const auto tokens = projection_input(input, hidden_width);
+    const auto packed = packed_rows(ws.intermediate, rows, width);
+    project(rank, tokens, {expert.gate, nullptr, {nullptr, rows, width}}, ws.gate.data());
+    project(rank, tokens, {expert.up, nullptr, {nullptr, rows, width}}, ws.up.data());
+    const Activation activation{
+        static_cast<const __nv_bfloat16*>(ws.gate.data()),
+        static_cast<const __nv_bfloat16*>(ws.up.data()),
+        nullptr,
+    };
+    quantize<true>(rank, activation, packed, width, rows);
+    project(rank, projection_input(packed, width),
+            {expert.down, nullptr, {nullptr, rows, hidden_width}}, rank.output);
 }
 
 void compute_experts(const FfnRank& rank, const RankRoutePlan& plan) {
     DeviceGuard guard(rank.device);
-    if (rank.rows > 0)
-        run_expert(rank, rank.weights->shared, rank.input, nullptr, rank.output, rank.rows);
-    if (plan.incoming_rows == 0)
-        return;
     auto& ws = *rank.workspace;
+    if (rank.rows > 0) {
+        run_expert(rank, rank.weights->shared, packed_rows(ws.activation, rank.rows, hidden_width));
+    }
+    if (plan.incoming_rows == 0) {
+        return;
+    }
     const auto gather_offset = 2 * static_cast<size_t>(plan.outgoing_rows);
     const auto* slots = static_cast<const int32_t*>(ws.indices.data()) + gather_offset;
-    auto* input = static_cast<__nv_bfloat16*>(ws.expert_input.data());
-    auto* weights = static_cast<float*>(ws.expert_weights.data());
     const int rows = plan.incoming_rows;
+    const int width = rank.weights->shared.gate.rows;
+    const auto input = packed_rows(ws.activation, rows, hidden_width);
+    const auto packed = packed_rows(ws.intermediate, rows, width);
+    auto* weights = static_cast<float*>(ws.expert_weights.data());
     gather_expert<<<rows, threads, 0, rank.stream>>>(
         static_cast<const DispatchRow*>(ws.incoming.data()), slots, input, weights);
     check_cuda(cudaGetLastError(), "Gather DeepSeek expert inputs");
     const auto* matrices = static_cast<const Matrix*>(rank.weights->routed.data());
     const auto local = static_cast<size_t>(rank.weights->local_experts);
-    const int width = rank.weights->shared.gate.rows;
-    void* gate = ws.gate.data();
-    void* up = ws.up.data();
-    project_experts(rank, plan, input, matrices, gate, width);
-    project_experts(rank, plan, input, matrices + local, up, width);
-    check_cuda(swiglu(gate, up, weights, gate, rows, width, swiglu_limit, rank.stream),
-               "Apply DeepSeek routed SwiGLU");
-    project_experts(rank, plan, gate, matrices + (2 * local), input, hidden_width);
+    const auto* jobs = expert_jobs(ws.indices.data(), plan);
+    const ExpertFp8Jobs expand{jobs, plan.tensor_jobs, width};
+    const auto tokens = projection_input(input, hidden_width);
+    project(rank, tokens, {{}, matrices, expand}, ws.gate.data());
+    project(rank, tokens, {{}, matrices + local, expand}, ws.up.data());
+    const Activation activation{
+        static_cast<const __nv_bfloat16*>(ws.gate.data()),
+        static_cast<const __nv_bfloat16*>(ws.up.data()),
+        weights,
+    };
+    quantize<true>(rank, activation, packed, width, rows);
+    auto* output = static_cast<__nv_bfloat16*>(ws.expert_output.data());
+    project(rank, projection_input(packed, width),
+            {{}, matrices + (2 * local), {jobs, plan.tensor_jobs, hidden_width}}, output);
     scatter_expert<<<rows, threads, 0, rank.stream>>>(
-        input, slots, static_cast<__nv_bfloat16*>(ws.incoming.data()));
+        output, slots, static_cast<__nv_bfloat16*>(ws.incoming.data()));
     check_cuda(cudaGetLastError(), "Scatter DeepSeek expert outputs");
 }
 
@@ -369,15 +477,29 @@ void sum_outputs(const FfnRank& rank, const RankRoutePlan& plan) {
     DeviceGuard guard(rank.device);
     auto& ws = *rank.workspace;
     const auto* slots = static_cast<const int32_t*>(ws.indices.data()) + plan.outgoing_rows;
-    ReturnPeers peers{};
-    for (int peer = 0; peer < dep_ranks; ++peer)
-        peers.ends[peer] = plan.send[peer].first + plan.send[peer].rows;
     combine_experts<<<rank.rows, threads, 0, rank.stream>>>(
         static_cast<const __nv_bfloat16*>(ws.outgoing.data()), slots,
-        static_cast<__nv_bfloat16*>(rank.output), rank.weights->top_k, peers);
+        static_cast<__nv_bfloat16*>(rank.output), rank.weights->top_k);
     check_cuda(cudaGetLastError(), "Combine DeepSeek expert outputs");
 }
 
+void forward_chunk(const SglangDepV1& dep, SglangDepGroupV1* group,
+                   const std::array<FfnRank, dep_ranks>& ranks, const RankExpertIds& ids,
+                   const std::array<const float*, dep_ranks>& weights) {
+    const auto& geometry = *ranks.front().weights;
+    const RoutePlan plan = plan_routes(ids, {geometry.local_experts, geometry.top_k});
+    for (int r = 0; r < dep_ranks; ++r) {
+        prepare_packets(ranks[r], plan[r], weights[r]);
+    }
+    exchange_rows(dep, group, ranks, plan, false);
+    for (int r = 0; r < dep_ranks; ++r) {
+        compute_experts(ranks[r], plan[r]);
+    }
+    exchange_rows(dep, group, ranks, plan, true);
+    for (int r = 0; r < dep_ranks; ++r) {
+        sum_outputs(ranks[r], plan[r]);
+    }
+}
 }
 
 void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,
@@ -390,24 +512,33 @@ void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,
             rank.weights->top_k != top_k || rank.weights->local_experts != local_experts)
             throw std::invalid_argument("Incompatible DeepSeek FFN rank geometry");
     }
-    if (ranks.front().weights->mega != nullptr) {
-        forward_megamoe(ranks);
-        return;
-    }
-    for (const auto& rank : ranks)
+    int max_rows = 0;
+    for (const auto& rank : ranks) {
+        max_rows = std::max(max_rows, rank.rows);
         select_routes(rank);
+    }
     RankExpertIds ids;
-    for (int r = 0; r < dep_ranks; ++r)
+    for (int r = 0; r < dep_ranks; ++r) {
         ids[r] = read_routes(ranks[r]);
-    const RoutePlan plan = plan_routes(ids, {local_experts, top_k});
-    for (int r = 0; r < dep_ranks; ++r)
-        prepare_packets(ranks[r], plan[r]);
-    exchange_rows(dep, group, ranks, plan, false);
-    for (int r = 0; r < dep_ranks; ++r)
-        compute_experts(ranks[r], plan[r]);
-    exchange_rows(dep, group, ranks, plan, true);
-    for (int r = 0; r < dep_ranks; ++r)
-        sum_outputs(ranks[r], plan[r]);
+    }
+    for (int begin = 0; begin < max_rows; begin += chunk_rows) {
+        auto chunk = ranks;
+        RankExpertIds slice;
+        std::array<const float*, dep_ranks> weights{};
+        for (int r = 0; r < dep_ranks; ++r) {
+            const int rows = std::clamp(ranks[r].rows - begin, 0, chunk_rows);
+            chunk[r].rows = rows;
+            if (rows != 0) {
+                const auto offset = static_cast<size_t>(begin) * hidden_width;
+                const auto slot = static_cast<size_t>(begin) * top_k;
+                chunk[r].input = static_cast<const __nv_bfloat16*>(ranks[r].input) + offset;
+                chunk[r].output = static_cast<__nv_bfloat16*>(ranks[r].output) + offset;
+                slice[r] = ids[r].subspan(slot, static_cast<size_t>(rows) * top_k);
+                weights[r] = routing_weights(*ranks[r].workspace, ids[r].size()) + slot;
+            }
+        }
+        forward_chunk(dep, group, chunk, slice, weights);
+    }
 }
 
 }

@@ -31,7 +31,7 @@ Add `--eager` to run the same policy without target graph replay.
 
 ## Two-rank allreduce transport
 
-The [parallel runtime capability](../capability.md) provides the rank group and builds MNNVL from the package's CUDA source. NCCL handles devices or calls that decline multicast VMM or kernel eligibility. [Provider build](../../xmake.lua#L58)<!-- prefix: "target(\"sgla" --> · [Dispatch](../../src/rank_group.cpp#L435)<!-- prefix: "TpAllReduceR" -->
+The [parallel runtime capability](../capability.md) provides the rank group and builds MNNVL from the package's CUDA source. NCCL handles devices or calls that decline multicast VMM or kernel eligibility. [Provider build](../../xmake.lua#L88)<!-- prefix: "target(\"sgla" --> · [Dispatch](../../src/rank_group.cpp#L435)<!-- prefix: "TpAllReduceR" -->
 
 Ordinary MNNVL needs 16-byte alignment and whole 5,120-element BF16 rows. One shot supports up to 51 rows (1,048,576-byte cap) in eager execution or joined capture. Two shot supports 52–80 rows in eager execution or a verifier-owned joined capture. Both ranks need two 819,200-byte stages per Lamport slot and capacity for 400 concurrently resident blocks. [Workspace](../../src/mnnvl_ar.cu#L471)<!-- prefix: "state.twosho" --> · [Occupancy](../../src/mnnvl_ar.cu#L221)<!-- prefix: "bool twoshot" -->
 

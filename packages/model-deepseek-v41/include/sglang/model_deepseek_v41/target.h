@@ -15,6 +15,7 @@ class Tokenizer;
 namespace sglang::deepseek_v41 {
 
 class DraftModel;
+class Operators;
 struct RankState;
 struct TargetState;
 
@@ -36,18 +37,29 @@ struct TargetScoreRange {
     size_t count;
 };
 
+struct TargetGraphRun {
+    uint32_t replayed_layers = 0;
+    uint32_t replayed_segments = 0;
+    uint32_t captured_segments = 0;
+    uint32_t bucket_rows = 0;
+    uint32_t resident_segments = 0;
+};
+
 class TargetModel {
   public:
-    TargetModel(const Checkpoint& checkpoint, const Tokenizer& tokenizer, const SglangDepV1& api,
-                SglangDepGroupV1* group, int32_t lanes, int32_t page_tokens, int32_t page_capacity,
-                int32_t max_rows, bool draft);
+    TargetModel(const Checkpoint& checkpoint, const Tokenizer& tokenizer,
+                const Operators& operators, const SglangDepV1& api, SglangDepGroupV1* group,
+                int32_t lanes, int32_t page_tokens, int32_t page_capacity, int32_t max_rows,
+                bool draft);
     ~TargetModel();
     TargetModel(const TargetModel&) = delete;
     TargetModel& operator=(const TargetModel&) = delete;
     TargetModel(TargetModel&&) = delete;
     TargetModel& operator=(TargetModel&&) = delete;
 
-    void forward(const std::array<TargetRankBatch, dep_ranks>& batches);
+    std::array<TargetGraphRun, dep_ranks> prepare_decode_graphs(int32_t max_rows);
+    std::array<TargetGraphRun, dep_ranks>
+    forward(const std::array<TargetRankBatch, dep_ranks>& batches, bool pure_decode_graph = false);
     std::span<const float> logits(int32_t rank, std::span<const int32_t> rows);
     float*
     launch_logits(int32_t rank, std::span<const int32_t> rows,

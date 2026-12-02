@@ -4,21 +4,42 @@ set -euo pipefail
 usage() {
     echo "Usage: bash tools/build.sh [--build-dir DIRECTORY] [--gpu INDEX] [--nvrtc]"
     echo "                           [--mxfp8-check] [--offline]"
+    echo "       bash tools/build.sh --deepseek-v41 [--build-dir DIRECTORY]"
+    echo "                           [--install-dir DIRECTORY] [--cuda DIRECTORY]"
+    echo "                           [--nccl-prefix DIRECTORY]"
+    echo "                           [--cutlass-prefix DIRECTORY] [--offline]"
     echo "The default gate builds sglang-server, its plugins, sglang-generate and toolchain probes."
+    echo "The DeepSeek gate builds and installs with Xmake, standalone CUDA and native NCCL."
     echo "Use --build-dir to retain incremental build files for this checkout."
     echo "Use --gpu to run on the physical device listed by nvidia-smi."
     echo "Add --nvrtc to select the runtime compilation probe for the GPU run."
     echo "Use --mxfp8-check to build the package's MXFP8 GQA check."
-    echo "Use --offline to require the installed Pixi environment and a local CUTLASS archive."
+    echo "Offline DeepSeek builds use --cutlass-prefix or SGLANG_CUTLASS_ARCHIVE."
+    echo "Offline Qwen builds use Pixi and a local CUTLASS archive."
 }
 
 output_dir=''
+install_dir=''
+cuda_dir=''
+nccl_dir=''
+cutlass_dir=''
+deepseek=n
 gpu_index=''
 gpu_probe=toolchain-probe
 mxfp8_check=n
 offline=n
 while (( $# )); do
     case "$1" in
+        --deepseek-v41) deepseek=y; shift ;;
+        --install-dir|--cuda|--nccl-prefix|--cutlass-prefix)
+            [[ -n ${2:-} ]] || { usage >&2; exit 2; }
+            case "$1" in
+                --install-dir) install_dir=$(realpath -m -- "$2") ;;
+                --cuda) cuda_dir=$(realpath -m -- "$2") ;;
+                --nccl-prefix) nccl_dir=$(realpath -m -- "$2") ;;
+                --cutlass-prefix) cutlass_dir=$(realpath -m -- "$2") ;;
+            esac
+            shift 2 ;;
         --build-dir)
             [[ -n ${2:-} ]] || { usage >&2; exit 2; }
             output_dir=$(realpath -m -- "$2")
@@ -37,6 +58,48 @@ done
 
 tools=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 base=${SGLANG_HOST_ROOT:-/data1/shared/dongwu.chen}
+if [[ "$deepseek" == y ]]; then
+    [[ -z "$gpu_index" && "$gpu_probe" == toolchain-probe && "$mxfp8_check" == n ]] || {
+        usage >&2; exit 2;
+    }
+    root=$(cd -- "$tools/.." && pwd -P)
+    work=${output_dir:-$root/build/deepseek-v41-native}
+    install_dir=${install_dir:-$work/install}
+    cuda_dir=${cuda_dir:-/usr/local/cuda}
+    xmake=${SGLANG_XMAKE:-}
+    if [[ -z "$xmake" ]]; then
+        xmake=$(command -v xmake) || xmake="$base/bin/xmake"
+    fi
+    [[ -x "$xmake" && -x "$cuda_dir/bin/nvcc" ]] || {
+        echo "Install Xmake and standalone CUDA, or set SGLANG_XMAKE and pass --cuda." >&2
+        exit 2
+    }
+    if [[ "$offline" == y && -z "$cutlass_dir" && ! -f ${SGLANG_CUTLASS_ARCHIVE:-} ]]; then
+        echo "Offline DeepSeek builds require --cutlass-prefix or SGLANG_CUTLASS_ARCHIVE." >&2
+        exit 2
+    fi
+    if [[ -z "$cutlass_dir" && -n ${SGLANG_CUTLASS_ARCHIVE:-} ]]; then
+        SGLANG_CUTLASS_ARCHIVE=$(realpath -e -- "$SGLANG_CUTLASS_ARCHIVE")
+        export SGLANG_CUTLASS_ARCHIVE
+    fi
+    mkdir -p -- "$work/tmp"
+    export XMAKE_CONFIGDIR="$work/config" XMAKE_GLOBALDIR="$work/global"
+    export XMAKE_TMPDIR="$work/tmp" TMPDIR="$work/tmp" XMAKE_STATS=false
+    export CUDA_VISIBLE_DEVICES=''
+    unset CONDA_PREFIX NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
+    selector=(-P "$root" -F "$root/xmake.lua")
+    native_flags=(--qwen=n --deepseek-v41=y --cuda="$cuda_dir")
+    if [[ -n "$nccl_dir" ]]; then native_flags+=(--nccl-prefix="$nccl_dir"); fi
+    if [[ -n "$cutlass_dir" ]]; then native_flags+=(--cutlass-prefix="$cutlass_dir"); fi
+    "$xmake" f "${selector[@]}" -y -p linux -a x86_64 -m release -o "$work/build" \
+        "${native_flags[@]}"
+    "$xmake" build "${selector[@]}" -y -j "${SGLANG_BUILD_JOBS:-8}" sglang-server
+    "$xmake" install "${selector[@]}" -y -o "$install_dir" sglang-server
+    printf 'server=%s\nmanifest=%s\n' \
+        "$install_dir/bin/sglang-server" "$install_dir/bin/runtime.json"
+    exit
+fi
+[[ -z "$install_dir$cuda_dir$nccl_dir$cutlass_dir" ]] || { usage >&2; exit 2; }
 /bin/bash "$tools/toolchain-xmake.sh"
 pixi_flags=(--as-is)
 network=()
@@ -52,9 +115,6 @@ exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
     SGLANG_HOST_ROOT="$base" SGLANG_BUILD_DIR="$output_dir" SGLANG_GPU_INDEX="$gpu_index" \
     SGLANG_GPU_PROBE="$gpu_probe" SGLANG_MXFP8_CHECK="$mxfp8_check" \
     SGLANG_CUTLASS_ARCHIVE="${SGLANG_CUTLASS_ARCHIVE:-}" \
-    SGLANG_FLASHMLA_ARCHIVE="${SGLANG_FLASHMLA_ARCHIVE:-}" \
-    SGLANG_FLASHMLA_CUTLASS_ARCHIVE="${SGLANG_FLASHMLA_CUTLASS_ARCHIVE:-}" \
-    SGLANG_FLASHMLA_BUILD_DIR="${SGLANG_FLASHMLA_BUILD_DIR:-}" \
     "$base/bin/pixi" run --manifest-path "$base/pixi.toml" \
     --environment default "${pixi_flags[@]}" \
     /bin/bash "$tools/build-probe.sh"

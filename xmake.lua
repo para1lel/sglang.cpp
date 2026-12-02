@@ -16,16 +16,14 @@ option("deepseek-v41")
     set_description("Build the native DeepSeek-V4.1-Flash DEP4 serving composition")
 option_end()
 
-option("deepseek_v41_fused_attention")
-    set_default(true)
+option("nccl-prefix")
     set_showmenu(true)
-    set_description("Use the AOT FlashMLA and packed projections for DeepSeek-V4.1-Flash")
+    set_description("Include and library prefix for a standalone NCCL installation")
 option_end()
 
-option("deepseek_v41_paged_index")
-    set_default(false)
+option("cutlass-prefix")
     set_showmenu(true)
-    set_description("Use the AOT paged index for DeepSeek-V4.1-Flash")
+    set_description("Standalone CUTLASS header SDK prefix for the DeepSeek build")
 option_end()
 
 option("chat-cpu-clock")
@@ -43,22 +41,35 @@ local clock = has_config("chat-cpu-clock")
 local cc = os.getenv("CC")
 local cxx = os.getenv("CXX")
 local prefix = os.getenv("CONDA_PREFIX")
+local cuda = deepseek and (get_config("cuda") or "/usr/local/cuda") or prefix
+if deepseek then
+    cuda = path.absolute(cuda)
+    if not os.isfile(path.join(cuda, "bin/nvcc")) then
+        raise("Pass --cuda with a standalone CUDA toolkit")
+    end
+    local cutlass = get_config("cutlass-prefix")
+    if cutlass and (not os.isfile(path.join(cutlass, "include/cutlass/cutlass.h")) or
+                    not os.isfile(path.join(cutlass, "include/cute/tensor.hpp"))) then
+        raise("CUTLASS prefix must contain include/cutlass and include/cute")
+    end
+    set_config("cuda", cuda, {force = true})
+end
 if cc and cxx then
-    toolchain("host-pixi")
+    toolchain("host-compiler")
         set_kind("standalone")
         set_toolset("cc", "gcc@" .. cc)
         set_toolset("cxx", "gxx@" .. cxx)
         set_toolset("ld", "gxx@" .. cxx)
         set_toolset("sh", "gxx@" .. cxx)
-        if prefix then
-            local nvcc = path.join(prefix, "bin/nvcc")
+        if cuda then
+            local nvcc = path.join(cuda, "bin/nvcc")
             set_toolset("cu", nvcc)
             set_toolset("culd", nvcc)
             set_toolset("cu-ccbin", "gxx@" .. cxx)
         end
     toolchain_end()
 
-    set_toolchains("host-pixi")
+    set_toolchains("host-compiler")
 end
 
 target("sglang_json")
@@ -80,6 +91,7 @@ if clock and (qwen or deepseek) then
 end
 if qwen or deepseek then
     includes("core/cuda_rules.lua")
+    includes("core/cutlass.lua")
 end
 if qwen then
     if not prefix then
@@ -92,16 +104,10 @@ if qwen then
                           "model-qwen-vision", "model-qwen-sampling", "generation-scheduler",
                           "api-tokenization", "api-protocols"})
 elseif deepseek then
-    if not prefix then
-        raise("DeepSeek-V4.1-Flash requires the managed Pixi CUDA environment.")
-    end
-    set_config("cuda", prefix, {force = true})
-    includes("tools/xmake.lua")
     includes("packages/model-qwen")
-    includes("packages/ops-deepseek-v41")
     table.join2(packages, {"execution-cuda", "parallel-runtime", "sequence-cache",
                           "generation-scheduler", "api-tokenization", "api-protocols",
-                          "model-deepseek-v41"})
+                          "ops-deepseek-v41", "model-deepseek-v41"})
 elseif clock then
     if not prefix then
         raise("The CPU protocol fixtures require the managed Pixi environment.")

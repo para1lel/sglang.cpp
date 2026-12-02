@@ -2,9 +2,6 @@
 
 #include <algorithm>
 #include <stdexcept>
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    #include <unordered_map>
-#endif
 
 namespace sglang::deepseek_v41 {
 
@@ -25,9 +22,6 @@ template struct AttentionMetadata<int32_t>;
 template struct AttentionMetadata<int64_t>;
 template struct AttentionMetadata<QuerySpan>;
 template struct AttentionMetadata<PairEmission>;
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-template struct AttentionMetadata<FlashMlaGatherPage>;
-#endif
 
 int32_t AttentionPlan::rows() const noexcept {
     return static_cast<int32_t>(positions.host.size());
@@ -77,28 +71,11 @@ void AttentionPlan::append_candidates(const AttentionLane& lane) {
         candidate_ranges.push_back({end, width, candidate_elements});
 }
 
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-void AttentionPlan::append_mode(const AttentionLane& lane) {
-    const auto mode = lane.prefill ? FlashMlaMode::prefill : FlashMlaMode::decode;
-    if (!mode_ranges.empty() && mode_ranges.back().mode == mode)
-        mode_ranges.back().end = rows();
-    else
-        mode_ranges.push_back({rows(), mode});
-}
-#endif
-
-int32_t AttentionPlan::max_candidate_width() const noexcept {
-    return candidate_width(max_visible[0]);
-}
-
 void AttentionPlan::reset() {
     lanes.clear();
     fresh.clear();
     candidate_ranges.clear();
     retained_rows.clear();
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    mode_ranges.clear();
-#endif
     positions.host.clear();
     pages.host.clear();
     for (auto& span : spans)
@@ -140,8 +117,28 @@ size_t AttentionPlan::device_bytes() const noexcept {
     return bytes;
 }
 
-void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream) {
+bool decode_graph_eligible(std::span<const AttentionLane> lanes, int32_t graph_rows) noexcept {
+    constexpr int32_t max_rows = 144;
+    constexpr int32_t max_lane_rows = 6;
+    if (graph_rows <= 0 || graph_rows > max_rows)
+        return false;
+    auto remaining = graph_rows;
+    for (const auto& lane : lanes) {
+        const int64_t count = static_cast<int64_t>(lane.end) - lane.begin;
+        if (lane.prefill || lane.begin < lane.prefix_hit || count <= 0 || count > max_lane_rows ||
+            count > remaining)
+            return false;
+        remaining -= static_cast<int32_t>(count);
+    }
+    return true;
+}
+
+void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream,
+                                   int32_t graph_rows) {
     const DeviceGuard guard(device);
+    if (graph_rows != 0 && !decode_graph_eligible(lanes, graph_rows))
+        throw std::invalid_argument("Invalid target attention decode graph batch");
+    decode_graph = graph_rows != 0;
     plan.reset();
     upper.reset();
     cut_spans.host.clear();
@@ -150,19 +147,46 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
             lane.earliest_commit = lane.begin;
         append(lane);
     }
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    plan_owner_gather(stream);
-#endif
     upper.append_retained(plan, cut_spans);
+    if (decode_graph) {
+        plan.pad_decode(graph_rows);
+        reserve_decode_metadata(graph_rows);
+    }
     reserve();
     if (wide_projection.enabled(plan.rows())) {
         wide_projection.reserve();
         wide_projection.prepare(wide_weights, stream);
     }
     plan.upload(device, stream);
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     prepare_rotary(plan, stream);
-#endif
+}
+
+void AttentionPlan::pad_decode(int32_t rows) {
+    const auto capacity = static_cast<size_t>(rows);
+    positions.host.resize(capacity);
+    window_sources.host.resize(capacity, -1);
+    tail_sources.host.resize(capacity, -1);
+    pairs.host.resize(capacity, {0, -1});
+    fresh = {{0, 0, rows}};
+    fresh_rows = rows;
+    candidate_elements = capacity * max_candidate_blocks;
+    candidate_ranges = {{rows, max_candidate_blocks, candidate_elements}};
+    for (size_t i = 0; i < spans.size(); ++i) {
+        max_visible[i] = max_positions / (static_cast<int32_t>(i) + 1);
+        spans[i].host.resize(capacity);
+        emissions[i].slots.host.resize(capacity, -1);
+        emissions[i].positions.host.resize(capacity);
+    }
+}
+
+void TargetAttentionState::reserve_decode_metadata(int32_t rows) {
+    const auto capacity = static_cast<size_t>(rows);
+    const size_t pages_per_lane = (static_cast<size_t>(max_positions - 1) / page_tokens) + 1;
+    plan.pages.device.reserve(device, capacity * pages_per_lane * sizeof(int32_t));
+    plan.window_commit_sources.device.reserve(device, capacity * sizeof(int32_t));
+    plan.window_commit_slots.device.reserve(device, capacity * sizeof(int64_t));
+    plan.tail_commit_sources.device.reserve(device, capacity * sizeof(int32_t));
+    plan.tail_commit_slots.device.reserve(device, capacity * sizeof(int64_t));
 }
 
 void AttentionPlan::append_retained(const AttentionPlan& full,
@@ -201,9 +225,6 @@ void AttentionPlan::append_retained(const AttentionPlan& full,
             window_sources.host.push_back(suffix_base + position - suffix);
         lane.begin = lane.end - (rows() - lane_base);
         append_candidates(lane);
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-        append_mode(original);
-#endif
         lower_row += original.end - original.begin;
     }
 }
@@ -217,80 +238,18 @@ int32_t AttentionPlan::retained_row(int32_t row) const {
     return static_cast<int32_t>(retained - retained_rows.begin());
 }
 
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-void TargetAttentionState::plan_owner_gather(cudaStream_t stream) {
-    constexpr int32_t minimum_rows = 128;
-    constexpr int32_t max_slots = 131072;
-    gather.pages.host.clear();
-    gather.page_slots.host.clear();
-    gather.ring_rows.host.clear();
-    if (plan.rows() < minimum_rows || plan.mode_ranges.size() != 1 ||
-        plan.mode_ranges.front().mode != FlashMlaMode::prefill || plan.max_visible[0] > max_slots ||
-        page_tokens > max_slots)
-        return;
-
-    const auto max_pages = static_cast<size_t>(max_slots / page_tokens);
-    std::unordered_map<int32_t, int32_t> page_slots;
-    page_slots.reserve(std::min(max_pages, plan.pages.host.size()));
-    size_t page_offset = 0;
-    for (const auto& lane : plan.lanes) {
-        for (int32_t first = 0; first < lane.request.end; first += page_tokens) {
-            const auto physical = plan.pages.host[page_offset++];
-            const auto tokens = std::min(page_tokens, lane.request.end - first);
-            const auto [slot, inserted] =
-                page_slots.try_emplace(physical, static_cast<int32_t>(gather.pages.host.size()));
-            if (inserted) {
-                if (gather.pages.host.size() == max_pages) {
-                    gather.pages.host.clear();
-                    gather.page_slots.host.clear();
-                    return;
-                }
-                gather.pages.host.push_back({physical, tokens});
-            } else {
-                auto& page = gather.pages.host[slot->second];
-                page.tokens = std::max(page.tokens, tokens);
-            }
-            gather.page_slots.host.push_back(slot->second);
-        }
-    }
-    const auto bank_rows = static_cast<int32_t>(gather.pages.host.size()) * page_tokens +
-                           plan.rows() + static_cast<int32_t>(cursors.size()) * attention_window;
-    const auto tile = std::min(plan.rows(), attention_tile_rows);
-    const auto top_k = std::min(max_index_topk, plan.max_visible[0]);
-    const auto gathered_bytes = static_cast<size_t>(bank_rows) * head_width * bf16_bytes +
-                                flashmla_gathered_workspace(tile, top_k);
-    if (gathered_bytes >= flashmla_fused_workspace(tile, top_k, FlashMlaMode::prefill)) {
-        gather.pages.host.clear();
-        gather.page_slots.host.clear();
-        return;
-    }
-    gather.ring_rows.host.resize(cursors.size() * attention_window, -1);
-    for (const auto& lane : plan.lanes) {
-        const auto& request = lane.request;
-        const auto first = std::max(request.swa_floor, request.begin + 1 - attention_window);
-        for (int32_t position = first; position < request.begin; ++position) {
-            const auto row = request.slot * attention_window + position % attention_window;
-            gather.ring_rows.host[row] = row;
-        }
-    }
-    gather.pages.upload(device, stream);
-    gather.page_slots.upload(device, stream);
-    gather.ring_rows.upload(device, stream);
-}
-
 void TargetAttentionState::prepare_rotary(const AttentionPlan& batch, cudaStream_t stream) {
     if (batch.rows() == 0)
         return;
-    check_cuda(flashmla_rotary_rows(batch.positions.data(), frequencies(-1),
-                                    static_cast<float*>(work.rotary_rows[0].data()), batch.rows(),
-                                    stream),
+    check_cuda(operators.attention_rotary_rows(batch.positions.data(), frequencies(-1),
+                                               static_cast<float*>(work.rotary_rows[0].data()),
+                                               batch.rows(), stream),
                "Prepare uncompressed target rotary rows");
-    check_cuda(flashmla_rotary_rows(batch.positions.data(), frequencies(0),
-                                    static_cast<float*>(work.rotary_rows[1].data()), batch.rows(),
-                                    stream),
+    check_cuda(operators.attention_rotary_rows(batch.positions.data(), frequencies(0),
+                                               static_cast<float*>(work.rotary_rows[1].data()),
+                                               batch.rows(), stream),
                "Prepare compressed target rotary rows");
 }
-#endif
 
 void TargetAttentionState::append(const AttentionLane& lane) {
     if (lane.slot < 0 || static_cast<size_t>(lane.slot) >= cursors.size() || lane.swa_floor < 0 ||
@@ -320,9 +279,6 @@ void TargetAttentionState::append(const AttentionLane& lane) {
     plan.pages.host.insert(plan.pages.host.end(), pages.begin(), pages.end());
     plan.append_rows(page_offset, lane, 2);
     plan.append_candidates(lane);
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    plan.append_mode(lane);
-#endif
     append_emissions(lane, row_base);
     stage_lane(lane, row_base);
 }
@@ -433,8 +389,9 @@ void TargetAttentionState::commit(std::span<const int32_t> ends, cudaStream_t st
     if (!windows.host.empty()) {
         const auto count = static_cast<int32_t>(windows.host.size());
         for (int32_t layer = 0; layer < target_layers; ++layer) {
-            check_cuda(copy_cache_rows(staged_window_at(layer), windows.data(), window_slots.data(),
-                                       ring_at(layer), count, swa_row_bytes, stream),
+            check_cuda(operators.copy_cache_rows(staged_window_at(layer), windows.data(),
+                                                 window_slots.data(), ring_at(layer), count,
+                                                 swa_row_bytes, stream),
                        "Commit target sliding window");
         }
     }
@@ -442,13 +399,13 @@ void TargetAttentionState::commit(std::span<const int32_t> ends, cudaStream_t st
         const auto count = static_cast<int32_t>(tails.host.size());
         for (int32_t owner = 0; owner < static_cast<int32_t>(owners.size()) - 1; ++owner) {
             const auto& cache = owners[owner];
-            check_cuda(copy_cache_rows(cache.tail.data(), tails.data(), tail_slots.data(),
-                                       cache.saved.data(), count, head_width * sizeof(float),
-                                       stream),
+            check_cuda(operators.copy_cache_rows(cache.tail.data(), tails.data(), tail_slots.data(),
+                                                 cache.saved.data(), count,
+                                                 head_width * sizeof(float), stream),
                        "Commit target compressor values");
-            check_cuda(copy_cache_rows(cache.tail_gates.data(), tails.data(), tail_slots.data(),
-                                       cache.saved_gates.data(), count, head_width * sizeof(float),
-                                       stream),
+            check_cuda(operators.copy_cache_rows(cache.tail_gates.data(), tails.data(),
+                                                 tail_slots.data(), cache.saved_gates.data(), count,
+                                                 head_width * sizeof(float), stream),
                        "Commit target compressor gates");
         }
     }

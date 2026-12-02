@@ -1,18 +1,15 @@
 #include "sglang/model_deepseek_v41/target.h"
 
+#include "sglang/model_deepseek_v41/detail/decode_graph.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
-#include "sglang/model_deepseek_v41/detail/shifted_mhc.h"
-#include "sglang/model_deepseek_v41/detail/wide_mhc.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/dspark/model.h"
 #include "sglang/model_deepseek_v41/engram/engram.h"
 #include "sglang/model_deepseek_v41/ffn/forward.h"
 #include "sglang/model_deepseek_v41/ffn/mhc.h"
-
-#include <cublas_v2.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -24,9 +21,9 @@ namespace {
 constexpr int score_lanes = 24;
 constexpr int score_decode_width = 6;
 constexpr int score_batch_size = score_lanes * score_decode_width;
-constexpr size_t blas_workspace_bytes = size_t{4} * 1024 * 1024;
 constexpr size_t row_bytes = size_t{hidden_width} * 2;
 constexpr int first_tap = target_layers - 3;
+constexpr std::array decode_buckets{1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 72, 96, 144};
 
 constexpr bool has_engram(int32_t layer) {
     return layer == 1 || layer == 14;
@@ -36,62 +33,25 @@ struct Layer {
     MhcWeights attention;
     MhcWeights ffn;
     FfnWeights weights;
-    DeviceBuffer attention_fragments;
-    DeviceBuffer ffn_fragments;
 };
-
-void check_blas(cublasStatus_t result, const char* operation) {
-    if (result != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error(std::string(operation) + ": " + cublasGetStatusString(result));
-}
 
 struct ScoreHead {
-    ScoreHead(int ordinal, cudaStream_t stream, Matrix matrix);
-    ~ScoreHead();
-    ScoreHead(const ScoreHead&) = delete;
-    ScoreHead& operator=(const ScoreHead&) = delete;
-    ScoreHead(ScoreHead&&) = delete;
-    ScoreHead& operator=(ScoreHead&&) = delete;
-    void project(const void* input, void* output, int32_t rows) const;
+    explicit ScoreHead(Matrix matrix);
+    void project(const Operators& operators, const void* input, void* output, int32_t rows,
+                 cudaStream_t stream) const;
 
-    int device;
     Matrix weight;
-    DeviceBuffer workspace;
-    cublasHandle_t handle = nullptr;
 };
 
-ScoreHead::ScoreHead(int ordinal, cudaStream_t stream, Matrix matrix)
-    : device(ordinal), weight(matrix), workspace(device, blas_workspace_bytes) {
+ScoreHead::ScoreHead(Matrix matrix) : weight(matrix) {
     if (weight.format != WeightFormat::bf16 || weight.rows != vocabulary ||
         weight.cols != hidden_width)
         throw std::invalid_argument("Invalid DeepSeek target vocabulary weight");
-    const DeviceGuard guard(device);
-    check_blas(cublasCreate(&handle), "Create DeepSeek score handle");
-    try {
-        check_blas(cublasSetStream(handle, stream), "Bind DeepSeek score stream");
-        check_blas(cublasSetWorkspace(handle, workspace.data(), workspace.size()),
-                   "Bind DeepSeek score workspace");
-    } catch (...) {
-        static_cast<void>(cublasDestroy(handle));
-        throw;
-    }
 }
 
-ScoreHead::~ScoreHead() {
-    int previous = -1;
-    if (cudaGetDevice(&previous) == cudaSuccess && cudaSetDevice(device) == cudaSuccess) {
-        static_cast<void>(cublasDestroy(handle));
-        static_cast<void>(cudaSetDevice(previous));
-    }
-}
-
-void ScoreHead::project(const void* input, void* output, int32_t rows) const {
-    const float alpha = 1.0F;
-    const float beta = 0.0F;
-    check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, vocabulary, rows, hidden_width,
-                            &alpha, weight.data, CUDA_R_16BF, hidden_width, input, CUDA_R_16BF,
-                            hidden_width, &beta, output, CUDA_R_16BF, vocabulary,
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+void ScoreHead::project(const Operators& operators, const void* input, void* output, int32_t rows,
+                        cudaStream_t stream) const {
+    check_cuda(operators.linear_bf16(input, weight, output, rows, Scalar::bf16, stream),
                "Project DeepSeek target logits");
 }
 
@@ -139,22 +99,30 @@ size_t TargetScoreBuffers::bytes() const noexcept {
     return indices.size() + residual.size() + hidden.size() + mix.size() + bf16.size() +
            logits.size();
 }
+
+struct DecodeBucket {
+    int32_t rows = 0;
+    std::array<std::unique_ptr<DecodeGraph>, target_layers + 1> segments;
+};
 }
 
 struct RankState {
-    RankState(const RankWeights& weights, int rank, int lanes, int page_tokens, int page_capacity,
-              bool use_draft);
-    void prepare(const TargetRankBatch& batch);
+    RankState(const Operators& ops, const RankWeights& weights, int rank, int lanes,
+              int page_tokens, int page_capacity, bool use_draft);
+    bool prepare(const TargetRankBatch& batch, const DecodeBucket* bucket);
+    TargetGraphRun prepare_graphs(int32_t max_rows);
+    const DecodeBucket* decode_bucket(size_t count) const noexcept;
+    size_t graph_storage_size() const noexcept;
+    void reserve_compute(int32_t capacity, std::span<const int32_t> retained);
+    void embed_tokens(int32_t count);
     void compact_upper_rows();
     void compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count) const;
-    void input_mhc(const MhcWeights& weights) const;
-    void delayed_mhc(const MhcWeights& weights);
-    void shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments);
-    bool can_shift_mhc() const noexcept;
-    bool shift_attention(int32_t layer) const;
+    void input_mhc(const MhcWeights& weights, bool attention_branch, int32_t count);
+    void forward_attention(int32_t layer, int32_t count, bool padded);
+    void prepare_ffn(int32_t layer, int32_t count);
     void prepare_host_scores(size_t indices_bytes);
-    void finish_mhc(bool standalone);
-    void tap(int32_t layer);
+    void finish_mhc(const DeviceBuffer& mix, int32_t count, bool standalone);
+    void tap(int32_t layer, int32_t count);
     float* launch_logits(std::span<const int32_t> selected,
                          std::span<const TargetScoreRange> host_ranges,
                          std::span<const OrdinarySample> ordinary, bool verify);
@@ -165,6 +133,7 @@ struct RankState {
     void commit(std::span<const int32_t> ends, std::span<const TargetContext> contexts);
     size_t device_bytes() const noexcept;
 
+    const Operators& operators;
     int device;
     int rows = 0;
     const Matrix& embed;
@@ -172,8 +141,6 @@ struct RankState {
     DeviceStream stream;
     ScoreHead head;
     TargetMhcPrenorm prenorm;
-    ShiftedMhc shifted_mhc;
-    WideMhc wide_mhc;
     TargetAttention attention;
     FfnWorkspace ffn;
     std::unique_ptr<DraftModel> draft;
@@ -183,8 +150,8 @@ struct RankState {
     DeviceBuffer residual;
     DeviceBuffer input;
     DeviceBuffer output;
-    DeviceBuffer previous;
-    DeviceBuffer current;
+    DeviceBuffer attention_mix;
+    DeviceBuffer ffn_mix;
     std::array<DeviceBuffer, 3> taps;
     TargetScoreBuffers scores;
     DeviceBuffer sample_inputs;
@@ -197,14 +164,16 @@ struct RankState {
     size_t host_capacity = 0;
     size_t score_count = 0;
     size_t sample_count = 0;
+    std::vector<DecodeBucket> graphs;
+    int32_t graph_capacity = 0;
+    size_t graph_storage = 0;
 };
 
-RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_tokens,
-                     int page_capacity, bool use_draft)
-    : device(weights.device()), embed(weights.at("embed.weight")), norm(weights.at("norm.weight")),
-      stream(device), head(device, stream.get(), weights.at("head.weight")), prenorm(device),
-      shifted_mhc(device), wide_mhc(device),
-      attention(weights, lanes, page_tokens, page_capacity, head.handle),
+RankState::RankState(const Operators& ops, const RankWeights& weights, int rank, int lanes,
+                     int page_tokens, int page_capacity, bool use_draft)
+    : operators(ops), device(weights.device()), embed(weights.at("embed.weight")),
+      norm(weights.at("norm.weight")), stream(device), head(weights.at("head.weight")),
+      prenorm(device), attention(weights, operators, lanes, page_tokens, page_capacity),
       scores(device, static_cast<size_t>(lanes), use_draft) {
     layers.reserve(target_layers);
     for (int layer = 0; layer < target_layers; ++layer) {
@@ -213,53 +182,122 @@ RankState::RankState(const RankWeights& weights, int rank, int lanes, int page_t
             load_mhc(weights, prefix, MhcBranch::attention),
             load_mhc(weights, prefix, MhcBranch::ffn),
             load_ffn(weights, prefix, rank),
-            {},
-            {},
         });
-        auto& loaded = layers.back();
-        if (layer > 0 && !has_engram(layer) && (!use_draft || layer < first_tap))
-            loaded.attention_fragments = shifted_mhc.pack(loaded.attention, stream.get());
-        loaded.ffn_fragments = shifted_mhc.pack(loaded.ffn, stream.get());
     }
     if (use_draft)
-        draft = std::make_unique<DraftModel>(weights, rank, device, lanes, stream.get(), ffn);
+        draft = std::make_unique<DraftModel>(operators, weights, rank, device, lanes, stream.get(),
+                                             ffn);
 }
 
-void RankState::prepare(const TargetRankBatch& batch) {
+bool RankState::prepare(const TargetRankBatch& batch, const DecodeBucket* bucket) {
     const DeviceGuard guard(device);
     rows = static_cast<int>(batch.tokens.size());
-    attention.prepare(batch.lanes, stream.get());
+    const int32_t graph_rows = bucket == nullptr ? 0 : bucket->rows;
+    attention.prepare(batch.lanes, stream.get(), graph_rows);
     if (rows == 0)
-        return;
-    if (rows > shifted_mhc_max_rows && wide_mhc.available())
-        wide_mhc.reserve(stream.get());
-    ids.reserve(device, batch.tokens.size_bytes());
+        return false;
+    const auto count = std::max(rows, graph_rows);
+    reserve_compute(count, attention.retained_rows());
     history.reserve(device, batch.history.size_bytes());
-    shifted_mhc.reserve_residual(residual, rows * row_bytes * hc_streams);
-    input.reserve(device, rows * row_bytes);
-    output.reserve(device, rows * row_bytes);
-    previous.reserve(device, static_cast<size_t>(rows) * hc_coefficients * sizeof(float));
-    current.reserve(device, static_cast<size_t>(rows) * hc_coefficients * sizeof(float));
-    if (draft) {
-        const auto retained = attention.retained_rows();
-        const auto tap_rows = retained.empty() ? batch.tokens.size() : retained.size();
-        for (auto& tap : taps)
-            tap.reserve(device, tap_rows * row_bytes);
-    }
     check_cuda(cudaMemcpyAsync(ids.data(), batch.tokens.data(), batch.tokens.size_bytes(),
                                cudaMemcpyHostToDevice, stream.get()),
                "Upload target tokens");
     check_cuda(cudaMemcpyAsync(history.data(), batch.history.data(), batch.history.size_bytes(),
                                cudaMemcpyHostToDevice, stream.get()),
                "Upload Engram history");
-    check_cuda(embedding(embed.data, vocabulary, hidden_width, static_cast<int32_t*>(ids.data()),
-                         input.data(), rows, stream.get()),
+    if (count > rows) {
+        auto* padding = static_cast<int32_t*>(ids.data()) + rows;
+        check_cuda(cudaMemsetAsync(padding, 0, (count - rows) * sizeof(int32_t), stream.get()),
+                   "Pad DeepSeek target tokens");
+    }
+    if (bucket != nullptr && graph_storage == graph_storage_size()) {
+        bucket->segments[0]->launch();
+        return true;
+    }
+    embed_tokens(count);
+    return false;
+}
+
+void RankState::reserve_compute(int32_t capacity, std::span<const int32_t> retained) {
+    const auto count = static_cast<size_t>(capacity);
+    ids.reserve(device, count * sizeof(int32_t));
+    residual.reserve(device, count * row_bytes * hc_streams);
+    input.reserve(device, count * row_bytes);
+    output.reserve(device, count * row_bytes);
+    attention_mix.reserve(device, count * hc_coefficients * sizeof(float));
+    ffn_mix.reserve(device, count * hc_coefficients * sizeof(float));
+    prenorm.reserve(capacity);
+    if (draft) {
+        const auto tap_rows = retained.empty() ? count : retained.size();
+        for (auto& tap : taps)
+            tap.reserve(device, tap_rows * row_bytes);
+    }
+}
+
+size_t RankState::graph_storage_size() const noexcept {
+    size_t bytes = attention.graph_generation() + ids.size() + residual.size() + input.size() +
+                   output.size() + attention_mix.size() + ffn_mix.size() + prenorm.device_bytes();
+    for (const auto& tap : taps)
+        bytes += tap.size();
+    return bytes;
+}
+
+TargetGraphRun RankState::prepare_graphs(int32_t max_rows) {
+    const DeviceGuard guard(device);
+    graph_capacity = max_rows;
+    graphs.clear();
+    if (max_rows == 0)
+        return {};
+    attention.prepare({}, stream.get(), max_rows);
+    reserve_compute(max_rows, {});
+    TargetGraphRun run{};
+    for (const auto limit : decode_buckets) {
+        const int32_t count = std::min(limit, max_rows);
+        attention.prepare({}, stream.get(), count);
+        DecodeBucket bucket{};
+        bucket.rows = count;
+        for (int32_t segment = 0; segment <= target_layers; ++segment) {
+            auto graph = std::make_unique<DecodeGraph>(device, stream.get());
+            if (!graph->capture([&] {
+                    if (segment == 0) {
+                        embed_tokens(count);
+                    } else {
+                        forward_attention(segment - 1, count, true);
+                        prepare_ffn(segment - 1, count);
+                    }
+                })) {
+                break;
+            }
+            bucket.segments[segment] = std::move(graph);
+            ++run.captured_segments;
+        }
+        if (bucket.segments.back())
+            graphs.push_back(std::move(bucket));
+        if (count == max_rows)
+            break;
+    }
+    graph_storage = graph_storage_size();
+    run.resident_segments = static_cast<uint32_t>(graphs.size()) * (target_layers + 1);
+    return run;
+}
+
+const DecodeBucket* RankState::decode_bucket(size_t count) const noexcept {
+    const auto it =
+        std::ranges::lower_bound(graphs, static_cast<int32_t>(count), {}, &DecodeBucket::rows);
+    return it == graphs.end() ? nullptr : &*it;
+}
+
+void RankState::embed_tokens(int32_t count) {
+    check_cuda(operators.embedding(embed.data, vocabulary, hidden_width,
+                                   static_cast<int32_t*>(ids.data()), input.data(), count,
+                                   stream.get()),
                "Embed target tokens");
-    check_cuda(mhc_expand(input.data(), residual.data(), static_cast<float*>(previous.data()), rows,
-                          hidden_width, stream.get()),
+    check_cuda(operators.mhc_expand(input.data(), residual.data(),
+                                    static_cast<float*>(ffn_mix.data()), count, hidden_width,
+                                    stream.get()),
                "Expand target residual");
-    prenorm.initial(layers.front().attention, input.data(), static_cast<float*>(current.data()),
-                    rows, stream.get());
+    prenorm.initial(operators, layers.front().attention, input.data(),
+                    static_cast<float*>(attention_mix.data()), count, stream.get());
 }
 
 void RankState::compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count) const {
@@ -269,9 +307,9 @@ void RankState::compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t coun
     auto* destination = static_cast<uint8_t*>(buffer.data());
     for (int32_t first = 0; first < count; first += batch) {
         const auto kept = std::min(batch, count - first);
-        check_cuda(
-            gather_rows(destination, indices + first, output.data(), kept, width, stream.get()),
-            "Gather retained DeepSeek target rows");
+        check_cuda(operators.gather_rows(destination, indices + first, output.data(), kept, width,
+                                         stream.get()),
+                   "Gather retained DeepSeek target rows");
         check_cuda(cudaMemcpyAsync(destination + (first * bytes), output.data(), kept * bytes,
                                    cudaMemcpyDeviceToDevice, stream.get()),
                    "Compact retained DeepSeek target rows");
@@ -289,72 +327,56 @@ void RankState::compact_upper_rows() {
                "Upload retained DeepSeek target row indices");
     const auto count = static_cast<int32_t>(retained.size());
     compact_buffer(hc_streams * hidden_width, residual, count);
-    compact_buffer(2 * hc_coefficients, current, count);
-    check_cuda(gather_rows(input.data(), static_cast<const int32_t*>(ids.data()), output.data(),
-                           count, hidden_width, active),
+    compact_buffer(2 * hc_coefficients, attention_mix, count);
+    check_cuda(operators.gather_rows(input.data(), static_cast<const int32_t*>(ids.data()),
+                                     output.data(), count, hidden_width, active),
                "Gather retained DeepSeek attention input");
-    std::swap(input, output);
+    check_cuda(cudaMemcpyAsync(input.data(), output.data(), static_cast<size_t>(count) * row_bytes,
+                               cudaMemcpyDeviceToDevice, active),
+               "Compact retained DeepSeek attention input");
     rows = count;
 }
 
-void RankState::input_mhc(const MhcWeights& weights) const {
-    const DeviceGuard guard(device);
-    begin_mhc(weights, residual.data(), static_cast<const float*>(previous.data()),
-              static_cast<float*>(current.data()), input.data(), rows, stream.get(),
-              MhcPrecision::tf32);
-}
-
-void RankState::delayed_mhc(const MhcWeights& weights) {
+void RankState::input_mhc(const MhcWeights& weights, bool attention_branch, int32_t count) {
+    const auto& prior = attention_branch ? ffn_mix : attention_mix;
+    const auto& mix = attention_branch ? attention_mix : ffn_mix;
     prenorm.delayed(weights, {
                                  residual.data(),
-                                 static_cast<const float*>(previous.data()),
-                                 static_cast<float*>(current.data()),
+                                 static_cast<const float*>(prior.data()),
+                                 static_cast<float*>(mix.data()),
                                  input.data(),
-                                 rows,
+                                 count,
                                  stream.get(),
                              });
 }
 
-void RankState::shift_mhc(const MhcWeights& weights, const DeviceBuffer& fragments) {
-    std::swap(previous, current);
-    const ShiftedMhcBatch batch{
-        output.data(),
-        static_cast<const float*>(previous.data()),
-        static_cast<float*>(current.data()),
-        input.data(),
-        rows,
-        stream.get(),
-    };
-    if (rows <= shifted_mhc_max_rows)
-        shifted_mhc.forward(weights, fragments, residual, batch);
-    else
-        wide_mhc.forward(weights, residual, batch);
+void RankState::forward_attention(int32_t layer, int32_t count, bool padded) {
+    tap(layer, count);
+    if (layer > 0)
+        input_mhc(layers[layer].attention, true, count);
+    if (!padded && layer == upper_prefill_layer())
+        compact_upper_rows();
+    attention.forward_layer(layer, input.data(), output.data(), stream.get());
 }
 
-bool RankState::can_shift_mhc() const noexcept {
-    return rows <= shifted_mhc_max_rows || wide_mhc.available();
+void RankState::prepare_ffn(int32_t layer, int32_t count) {
+    finish_mhc(attention_mix, count, false);
+    input_mhc(layers[layer].ffn, false, count);
 }
 
-bool RankState::shift_attention(int32_t layer) const {
-    return can_shift_mhc() && layer < target_layers &&
-           layers[layer].attention_fragments.data() != nullptr;
-}
-
-void RankState::finish_mhc(bool standalone) {
-    const DeviceGuard guard(device);
-    const auto post = standalone ? mhc_post_standalone : mhc_post;
-    check_cuda(post(output.data(), residual.data(), static_cast<const float*>(current.data()),
-                    residual.data(), rows, hidden_width, stream.get()),
+void RankState::finish_mhc(const DeviceBuffer& mix, int32_t count, bool standalone) {
+    const auto post = standalone ? &Operators::mhc_post_standalone : &Operators::mhc_post;
+    check_cuda((operators.*post)(output.data(), residual.data(),
+                                 static_cast<const float*>(mix.data()), residual.data(), count,
+                                 hidden_width, stream.get()),
                "Expand DeepSeek sublayer output");
-    std::swap(previous, current);
 }
 
-void RankState::tap(int32_t layer) {
+void RankState::tap(int32_t layer, int32_t count) {
     if (!draft || layer < first_tap)
         return;
-    const DeviceGuard guard(device);
-    check_cuda(mhc_mean(residual.data(), taps[layer - first_tap].data(), rows, hidden_width,
-                        hidden_width, stream.get()),
+    check_cuda(operators.mhc_mean(residual.data(), taps[layer - first_tap].data(), count,
+                                  hidden_width, hidden_width, stream.get()),
                "Read target DSpark context");
 }
 
@@ -400,19 +422,20 @@ float* RankState::launch_logits(std::span<const int32_t> selected,
                                cudaMemcpyHostToDevice, active),
                "Upload target output rows");
     const auto* indices = static_cast<const int32_t*>(scores.indices.data());
-    check_cuda(gather_rows(residual.data(), indices, scores.residual.data(), count,
-                           hc_streams * hidden_width, active),
+    check_cuda(operators.gather_rows(residual.data(), indices, scores.residual.data(), count,
+                                     hc_streams * hidden_width, active),
                "Select target residual rows");
-    check_cuda(gather_rows(previous.data(), indices, scores.mix.data(), count, 2 * hc_coefficients,
-                           active),
+    check_cuda(operators.gather_rows(ffn_mix.data(), indices, scores.mix.data(), count,
+                                     2 * hc_coefficients, active),
                "Select target mHC mix rows");
-    check_cuda(mhc_pre(scores.residual.data(), static_cast<const float*>(scores.mix.data()),
-                       scores.hidden.data(), count, hidden_width, active),
+    check_cuda(operators.mhc_pre(scores.residual.data(),
+                                 static_cast<const float*>(scores.mix.data()), scores.hidden.data(),
+                                 count, hidden_width, active),
                "Collapse target rows");
-    check_cuda(rms_norm(scores.hidden.data(), norm.data, scores.hidden.data(), count, hidden_width,
-                        rms_epsilon, active),
+    check_cuda(operators.rms_norm(scores.hidden.data(), norm.data, scores.hidden.data(), count,
+                                  hidden_width, rms_epsilon, active),
                "Normalize target outputs");
-    head.project(scores.hidden.data(), scores.bf16.data(), count);
+    head.project(operators, scores.hidden.data(), scores.bf16.data(), count, active);
     if (!ordinary.empty())
         launch_samples(ordinary);
     if (score_count == 0 && !verify)
@@ -524,15 +547,11 @@ void RankState::commit(std::span<const int32_t> ends, std::span<const TargetCont
 
 size_t RankState::device_bytes() const noexcept {
     size_t bytes = attention.device_bytes() + ids.size() + history.size() + residual.size() +
-                   input.size() + output.size() + previous.size() + current.size() +
-                   scores.bytes() + ffn.device_bytes() + head.workspace.size() +
-                   prenorm.device_bytes() + shifted_mhc.device_bytes() + wide_mhc.device_bytes() +
+                   input.size() + output.size() + attention_mix.size() + ffn_mix.size() +
+                   scores.bytes() + ffn.device_bytes() + prenorm.device_bytes() +
                    sample_inputs.size() + sample_tokens.size() + sample_tiles.size();
     for (const auto& tap : taps)
         bytes += tap.size();
-    for (const auto& layer : layers)
-        bytes += layer.weights.routed.size() + layer.attention_fragments.size() +
-                 layer.ffn_fragments.size();
     if (draft)
         bytes += draft->device_bytes();
     return bytes;
@@ -551,9 +570,12 @@ struct TargetLayout {
 }
 
 struct TargetState {
-    TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenizer, const SglangDepV1& api,
-                SglangDepGroupV1* transport, const TargetLayout& layout);
-    void layer(int32_t index);
+    TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenizer,
+                const Operators& operators, const SglangDepV1& api, SglangDepGroupV1* transport,
+                const TargetLayout& layout);
+    void inject_engram(int32_t index);
+    void layer(int32_t index, const std::array<const DecodeBucket*, dep_ranks>& selected,
+               std::array<TargetGraphRun, dep_ranks>& graph_runs);
 
     const SglangDepV1* dep;
     SglangDepGroupV1* group;
@@ -562,8 +584,8 @@ struct TargetState {
 };
 
 TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenizer,
-                         const SglangDepV1& api, SglangDepGroupV1* transport,
-                         const TargetLayout& layout)
+                         const Operators& operators, const SglangDepV1& api,
+                         SglangDepGroupV1* transport, const TargetLayout& layout)
     : dep(&api), group(transport) {
     std::array<const RankWeights*, dep_ranks> weights{};
     std::array<int, dep_ranks> devices{};
@@ -571,82 +593,108 @@ TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenize
         weights[rank] = &checkpoint.rank(rank);
         devices[rank] = weights[rank]->device();
         ranks[rank] =
-            std::make_unique<RankState>(*weights[rank], rank, layout.lanes, layout.page_tokens,
-                                        layout.page_capacity, layout.draft);
+            std::make_unique<RankState>(operators, *weights[rank], rank, layout.lanes,
+                                        layout.page_tokens, layout.page_capacity, layout.draft);
     }
-    engram = std::make_unique<Engram>(tokenizer, weights, devices, layout.max_rows, api, group);
+    engram = std::make_unique<Engram>(operators, tokenizer, weights, devices, layout.max_rows, api,
+                                      group);
 }
 
-void TargetState::layer(int32_t index) {
-    const bool inject_engram = has_engram(index);
-    if (inject_engram) {
-        std::array<EngramRankBatch, dep_ranks> batches{};
-        for (size_t i = 0; i < ranks.size(); ++i) {
-            const auto& rank = *ranks[i];
-            batches[i] = {
-                static_cast<const int32_t*>(rank.history.data()),
-                rank.residual.data(),
-                rank.rows,
-                rank.stream.get(),
-            };
-        }
-        engram->apply(index, batches);
+void TargetState::inject_engram(int32_t index) {
+    std::array<EngramRankBatch, dep_ranks> batches{};
+    for (size_t i = 0; i < ranks.size(); ++i) {
+        const auto& rank = *ranks[i];
+        batches[i] = {
+            static_cast<const int32_t*>(rank.history.data()),
+            rank.residual.data(),
+            rank.rows,
+            rank.stream.get(),
+        };
     }
+    engram->apply(index, batches);
+}
+
+void TargetState::layer(int32_t index, const std::array<const DecodeBucket*, dep_ranks>& selected,
+                        std::array<TargetGraphRun, dep_ranks>& graph_runs) {
+    if (has_engram(index))
+        inject_engram(index);
     std::array<FfnRank, dep_ranks> ffn{};
     for (size_t i = 0; i < ranks.size(); ++i) {
         auto& rank = *ranks[i];
         const auto& layer = rank.layers[index];
-        if (rank.rows != 0) {
+        const auto* bucket = selected[i];
+        if (rank.rows != 0 && bucket != nullptr) {
+            bucket->segments[index + 1]->launch();
+            ++graph_runs[i].replayed_layers;
+            ++graph_runs[i].replayed_segments;
+        } else if (rank.rows != 0) {
             const DeviceGuard guard(rank.device);
-            if (rank.shift_attention(index)) {
-                rank.shift_mhc(layer.attention, layer.attention_fragments);
-            } else {
-                rank.tap(index);
-                if (inject_engram)
-                    rank.delayed_mhc(layer.attention);
-                else if (index > 0)
-                    rank.input_mhc(layer.attention);
-            }
-            if (index == upper_prefill_layer())
-                rank.compact_upper_rows();
-            rank.attention.forward_layer(index, rank.input.data(), rank.output.data(),
-                                         rank.stream.get());
-            if (rank.can_shift_mhc()) {
-                rank.shift_mhc(layer.ffn, layer.ffn_fragments);
-            } else {
-                rank.finish_mhc(false);
-                rank.input_mhc(layer.ffn);
-            }
+            const bool padded = graph_runs[i].bucket_rows != 0;
+            const auto count = padded ? static_cast<int32_t>(graph_runs[i].bucket_rows) : rank.rows;
+            rank.forward_attention(index, count, padded);
+            rank.prepare_ffn(index, padded ? count : rank.rows);
         }
         ffn[i] = {
             &layer.weights, &rank.ffn,         rank.device,        rank.stream.get(),
-            rank.rows,      rank.input.data(), rank.output.data(),
+            rank.rows,      rank.input.data(), rank.output.data(), &rank.operators,
         };
     }
     forward_ffn(*dep, group, ffn);
     const int32_t next = index + 1;
     const bool standalone = has_engram(next) || next == target_layers;
     for (const auto& rank : ranks) {
-        if (rank->rows != 0 && !rank->shift_attention(next))
-            rank->finish_mhc(standalone);
+        if (rank->rows != 0) {
+            const DeviceGuard guard(rank->device);
+            rank->finish_mhc(rank->ffn_mix, rank->rows, standalone);
+        }
     }
 }
 
 TargetModel::TargetModel(const Checkpoint& checkpoint, const Tokenizer& tokenizer,
-                         const SglangDepV1& api, SglangDepGroupV1* group, int32_t lanes,
-                         int32_t page_tokens, int32_t page_capacity, int32_t max_rows, bool draft)
+                         const Operators& operators, const SglangDepV1& api,
+                         SglangDepGroupV1* group, int32_t lanes, int32_t page_tokens,
+                         int32_t page_capacity, int32_t max_rows, bool draft)
     : state_(std::make_unique<TargetState>(
-          checkpoint, tokenizer, api, group,
+          checkpoint, tokenizer, operators, api, group,
           TargetLayout{lanes, page_tokens, page_capacity, max_rows, draft})) {
 }
 
 TargetModel::~TargetModel() = default;
 
-void TargetModel::forward(const std::array<TargetRankBatch, dep_ranks>& batches) {
-    for (size_t rank = 0; rank < batches.size(); ++rank)
-        state_->ranks[rank]->prepare(batches[rank]);
-    for (int layer = 0; layer < target_layers; ++layer)
-        state_->layer(layer);
+std::array<TargetGraphRun, dep_ranks> TargetModel::prepare_decode_graphs(int32_t max_rows) {
+    if (max_rows < 0 || max_rows > decode_buckets.back())
+        throw std::invalid_argument("Invalid DeepSeek target graph capacity");
+    std::array<TargetGraphRun, dep_ranks> runs{};
+    for (size_t rank = 0; rank < runs.size(); ++rank)
+        runs[rank] = state_->ranks[rank]->prepare_graphs(max_rows);
+    return runs;
+}
+
+std::array<TargetGraphRun, dep_ranks>
+TargetModel::forward(const std::array<TargetRankBatch, dep_ranks>& batches,
+                     bool pure_decode_graph) {
+    std::array<TargetGraphRun, dep_ranks> runs{};
+    std::array<const DecodeBucket*, dep_ranks> selected{};
+    for (size_t i = 0; i < batches.size(); ++i) {
+        auto& rank = *state_->ranks[i];
+        const auto& batch = batches[i];
+        if (pure_decode_graph && !batch.tokens.empty() &&
+            decode_graph_eligible(batch.lanes, rank.graph_capacity)) {
+            if (rank.graph_storage != rank.graph_storage_size())
+                runs[i] = rank.prepare_graphs(rank.graph_capacity);
+            selected[i] = rank.decode_bucket(batch.tokens.size());
+        }
+        if (selected[i] != nullptr)
+            runs[i].bucket_rows = static_cast<uint32_t>(selected[i]->rows);
+        runs[i].resident_segments = static_cast<uint32_t>(rank.graphs.size()) * (target_layers + 1);
+        if (rank.prepare(batch, selected[i]))
+            ++runs[i].replayed_segments;
+        else
+            selected[i] = nullptr;
+    }
+    for (int32_t layer = 0; layer < target_layers; ++layer)
+        state_->layer(layer, selected, runs);
+    return runs;
 }
 
 std::span<const float> TargetModel::logits(int32_t rank, std::span<const int32_t> rows) {

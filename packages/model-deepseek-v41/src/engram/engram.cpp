@@ -1,6 +1,7 @@
 #include "sglang/model_deepseek_v41/engram/engram.h"
 
 #include "sglang/model_deepseek_v41/checkpoint.h"
+#include "sglang/model_deepseek_v41/detail/operators.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/engram/kernels.h"
 
@@ -186,8 +187,8 @@ void pack_responses(const RankScratch& scratch, Matrix shard, int count, cudaStr
                "gather DeepSeek V4.1 Engram packed shard rows");
 }
 
-cudaError_t project_engram(const RankScratch& scratch, Matrix projection, int rows,
-                           cudaStream_t stream) {
+cudaError_t project_engram(const Operators& operators, const RankScratch& scratch,
+                           Matrix projection, int rows, cudaStream_t stream) {
     const auto* input = static_cast<const uint16_t*>(scratch.gathered.data());
     auto* output = static_cast<uint16_t*>(scratch.projected.data());
     auto* packed = static_cast<uint8_t*>(scratch.projection_packed.data());
@@ -199,9 +200,9 @@ cudaError_t project_engram(const RankScratch& scratch, Matrix projection, int ro
         }
         const auto offset = static_cast<size_t>(first);
         auto* scales = packed + (static_cast<size_t>(count) * engram_input_width);
-        const auto status = linear_prefill_mxfp8(input + (offset * engram_input_width), projection,
-                                                 output + (offset * projection_width), count,
-                                                 packed, scales, stream);
+        const auto status = operators.linear_prefill_mxfp8(
+            input + (offset * engram_input_width), projection, output + (offset * projection_width),
+            count, packed, scales, stream);
         if (status != cudaSuccess) {
             return status;
         }
@@ -210,8 +211,9 @@ cudaError_t project_engram(const RankScratch& scratch, Matrix projection, int ro
     return cudaSuccess;
 }
 
-void apply_rank(const RankScratch& scratch, const EngramRankBatch& batch,
-                const LayerWeights& weights, EngramOffsets offsets, int tile_rows) {
+void apply_rank(const Operators& operators, const RankScratch& scratch,
+                const EngramRankBatch& batch, const LayerWeights& weights, EngramOffsets offsets,
+                int tile_rows) {
     const DeviceGuard guard(scratch.device);
     const auto* routes = static_cast<const uint32_t*>(scratch.routes.data());
     const auto* incoming = static_cast<const EngramPackedRow*>(scratch.incoming_rows.data());
@@ -223,7 +225,7 @@ void apply_rank(const RankScratch& scratch, const EngramRankBatch& batch,
                                  weights.table, incoming, scratch.gathered.data(), rows,
                                  batch.stream),
                    "unpack DeepSeek V4.1 Engram rows in hash-column order");
-        check_cuda(project_engram(scratch, weights.projection, rows, batch.stream),
+        check_cuda(project_engram(operators, scratch, weights.projection, rows, batch.stream),
                    "project DeepSeek V4.1 Engram keys and value");
         const auto first_residual = static_cast<size_t>(first) * hc_streams * hidden_width;
         check_cuda(engram_gate(residual + first_residual, scratch.projected.data(),
@@ -231,10 +233,10 @@ void apply_rank(const RankScratch& scratch, const EngramRankBatch& batch,
                    "apply DeepSeek V4.1 Engram residual gate");
     }
 }
-
 }
 
 struct Engram::Storage {
+    Operators operators;
     std::array<RankScratch, SGLANG_DEP_RANKS> scratch{};
     std::array<EngramHashLayout, engram_layers.size()> layouts = engram_hash_layouts();
     std::unique_ptr<WaveCounts, decltype(&cudaFreeHost)> counts{nullptr, &cudaFreeHost};
@@ -244,11 +246,11 @@ struct Engram::Storage {
     int tile_rows = 0;
 };
 
-Engram::Engram(const Tokenizer& tokenizer,
+Engram::Engram(const Operators& operators, const Tokenizer& tokenizer,
                const std::array<const RankWeights*, SGLANG_DEP_RANKS>& weights,
                const std::array<int, SGLANG_DEP_RANKS>& devices, int max_rows,
                const SglangDepV1& dep, SglangDepGroupV1* group)
-    : storage_(std::make_unique<Storage>()) {
+    : storage_(new Storage{operators}) {
     if (group == nullptr || dep.exchange == nullptr || max_rows <= 0 ||
         max_rows > std::numeric_limits<int>::max() / SGLANG_DEP_RANKS / engram_columns) {
         throw std::invalid_argument("Invalid DeepSeek V4.1 Engram DEP4 configuration");
@@ -322,8 +324,8 @@ void Engram::apply(int layer, const WaveBatches& batches) {
     for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank) {
         if (batches[rank].rows != 0) {
             const auto& scratch = state.scratch[rank];
-            apply_rank(scratch, batches[rank], scratch.layers[index], layouts[rank].responses,
-                       state.tile_rows);
+            apply_rank(state.operators, scratch, batches[rank], scratch.layers[index],
+                       layouts[rank].responses, state.tile_rows);
         }
     }
 }

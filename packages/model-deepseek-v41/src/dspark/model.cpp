@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/dspark/model.h"
 
+#include "sglang/model_deepseek_v41/detail/decode_graph.h"
 #include "sglang/model_deepseek_v41/detail/dspark/device_verifier.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
@@ -24,16 +25,19 @@ constexpr int32_t output_groups = 8;
 constexpr int32_t grouped_output_width = 8 * 1024;
 constexpr size_t bf16_bytes = sizeof(uint16_t);
 constexpr float softmax_scale = 0.0441941738F;
+constexpr size_t draft_bucket_count = 6;
+constexpr int32_t head_segment = draft_layers;
+constexpr int32_t sampling_segment = head_segment + 1;
 
-void project(const void* input, const Matrix& weight, void* output, int32_t rows,
-             cudaStream_t stream, Scalar output_type = Scalar::bf16) {
-    check_cuda(linear(input, weight, output, rows, Scalar::bf16, output_type, stream),
+void project(const Operators& operators, const void* input, const Matrix& weight, void* output,
+             int32_t rows, cudaStream_t stream, Scalar output_type = Scalar::bf16) {
+    check_cuda(operators.linear(input, weight, output, rows, Scalar::bf16, output_type, stream),
                "project DSpark rows");
 }
 
-void normalize(const void* input, const Matrix& weight, void* output, int32_t rows, int32_t width,
-               cudaStream_t stream) {
-    check_cuda(rms_norm(input, weight.data, output, rows, width, rms_epsilon, stream),
+void normalize(const Operators& operators, const void* input, const Matrix& weight, void* output,
+               int32_t rows, int32_t width, cudaStream_t stream) {
+    check_cuda(operators.rms_norm(input, weight.data, output, rows, width, rms_epsilon, stream),
                "normalize DSpark rows");
 }
 
@@ -222,13 +226,20 @@ struct VerificationScratch {
     PinnedBuffer<DraftVerificationResult> host_results;
 };
 
+struct DraftGraphBucket {
+    int32_t lanes = 0;
+    std::array<std::unique_ptr<DecodeGraph>, sampling_segment + 1> proposal;
+    std::unique_ptr<DecodeGraph> verification;
+};
 }
 
 struct DraftModelState {
-    DraftModelState(const RankWeights& weights, int32_t rank, FfnWorkspace& workspace,
-                    int32_t device_id, cudaStream_t rank_stream, int32_t lanes)
-        : device(device_id), stream(rank_stream), ffn(workspace), embed(weights.at("embed.weight")),
-          head(weights.at("head.weight")), main_projection(weights.at("mtp.0.main_proj.weight")),
+    DraftModelState(const Operators& ops, const RankWeights& weights, int32_t rank,
+                    FfnWorkspace& workspace, int32_t device_id, cudaStream_t rank_stream,
+                    int32_t lanes)
+        : operators(ops), device(device_id), stream(rank_stream), ffn(workspace),
+          embed(weights.at("embed.weight")), head(weights.at("head.weight")),
+          main_projection(weights.at("mtp.0.main_proj.weight")),
           main_norm(weights.at("mtp.0.main_norm.weight")),
           head_norm(weights.at("mtp.2.norm.weight")),
           markov_embed(weights.at("mtp.2.markov_head.embed.weight")),
@@ -254,13 +265,26 @@ struct DraftModelState {
     void record_block(std::span<const DraftContext> contexts, size_t total, bool batch);
     void prepare(std::span<const DraftRequest> requests);
     void submit_inputs();
+    void expand_inputs() const;
     void attend(int32_t layer);
     void prepare_ffn(int32_t layer);
     void finish_ffn() const;
-    void submit_markov();
+    void submit_head() const;
+    void submit_markov() const;
+    void read_proposals() const;
     void finish_proposals();
     void read_proposal_weights() const;
+    void prepare_graphs();
+    void submit_layer_input(int32_t layer);
+    void submit_proposals();
+    bool launch_proposal(int32_t segment);
+    void submit_verification(float* target_logits, int32_t count, bool cuda_graphs);
+    DeviceVerification verification_batch(float* target_logits) const;
+    const DraftGraphBucket* select_bucket(int32_t count) const;
+    std::unique_ptr<DecodeGraph> capture(const std::function<void()>& enqueue,
+                                         uint64_t& count) const;
 
+    const Operators& operators;
     int32_t device;
     cudaStream_t stream;
     FfnWorkspace& ffn;
@@ -291,6 +315,13 @@ struct DraftModelState {
     size_t device_count = 0;
     size_t verification_count = 0;
     int32_t rows = 0;
+    int32_t host_active = 0;
+    VerificationGeometry host_geometry{};
+    DeviceBuffer active_lanes;
+    DeviceBuffer verification_geometry;
+    std::array<DraftGraphBucket, draft_bucket_count> buckets{};
+    DraftGraphStats stats;
+    bool use_graphs = false;
 };
 
 void DraftModelState::record(std::span<const DraftContext> contexts) {
@@ -338,9 +369,11 @@ void DraftModelState::record_block(std::span<const DraftContext> contexts, size_
                                          as<float>(work.quantized), rows, stream),
                    "project batched DSpark context taps");
     } else {
-        project(work.joined.data(), main_projection, work.projected.data(), rows, stream);
+        project(operators, work.joined.data(), main_projection, work.projected.data(), rows,
+                stream);
     }
-    normalize(work.projected.data(), main_norm, work.projected.data(), rows, hidden_width, stream);
+    normalize(operators, work.projected.data(), main_norm, work.projected.data(), rows,
+              hidden_width, stream);
     const bool batch_kv = batch && contexts.size() > 1;
     if (batch_kv) {
         check_cuda(
@@ -353,14 +386,16 @@ void DraftModelState::record_block(std::span<const DraftContext> contexts, size_
                                                 work.kv.data(), rows, stream),
                        "project batched DSpark context keys");
         } else {
-            project(work.projected.data(), stage.wkv, work.kv.data(), rows, stream);
+            project(operators, work.projected.data(), stage.wkv, work.kv.data(), rows, stream);
         }
-        normalize(work.kv.data(), stage.kv_norm, work.kv.data(), rows, head_width, stream);
-        check_cuda(rope(work.kv.data(), as<float>(frequencies), as<int32_t>(work.positions), rows,
-                        1, head_width, rotary_width, false, stream),
+        normalize(operators, work.kv.data(), stage.kv_norm, work.kv.data(), rows, head_width,
+                  stream);
+        check_cuda(operators.rope(work.kv.data(), as<float>(frequencies),
+                                  as<int32_t>(work.positions), rows, 1, head_width, rotary_width,
+                                  false, stream),
                    "rotate DSpark context keys");
-        check_cuda(pack(work.kv.data(), as<int64_t>(work.slots), as<uint8_t>(stage.ring), rows,
-                        CacheFormat::swa_mxfp8, stream),
+        check_cuda(operators.pack(work.kv.data(), as<int64_t>(work.slots), as<uint8_t>(stage.ring),
+                                  rows, CacheFormat::swa_mxfp8, stream),
                    "store DSpark committed context keys");
     }
     for (const auto& item : contexts) {
@@ -443,102 +478,254 @@ void DraftModelState::submit_inputs() {
     if (rows == 0) {
         return;
     }
-    const int32_t count = rows / draft_block_size;
+    if (use_graphs) {
+        host_active = rows / draft_block_size;
+        check_cuda(cudaMemcpyAsync(active_lanes.data(), &host_active, sizeof(host_active),
+                                   cudaMemcpyHostToDevice, stream),
+                   "upload DSpark active lane count");
+    }
     upload(wave.draws, draws, stream);
     upload(wave.anchors, anchors, stream);
     upload(wave.positions, positions, stream);
     upload(wave.spans, spans, stream);
     upload(wave.head_order, head_order, stream);
-    check_cuda(dspark_tokens(as<int32_t>(wave.anchors), draft_noise, as<int32_t>(wave.input_ids),
-                             count, draft_block_size, stream),
+}
+
+void DraftModelState::expand_inputs() const {
+    const int32_t count = rows / draft_block_size;
+    check_cuda(operators.dspark_tokens(as<int32_t>(wave.anchors), draft_noise,
+                                       as<int32_t>(wave.input_ids), count, draft_block_size,
+                                       stream),
                "form DSpark draft block");
-    check_cuda(embedding(embed.data, vocabulary, hidden_width, as<int32_t>(wave.input_ids),
-                         wave.input.data(), rows, stream),
+    check_cuda(operators.embedding(embed.data, vocabulary, hidden_width,
+                                   as<int32_t>(wave.input_ids), wave.input.data(), rows, stream),
                "embed DSpark draft block");
-    check_cuda(mhc_expand(wave.input.data(), wave.residual.data(), as<float>(wave.pre), rows,
-                          hidden_width, stream),
+    check_cuda(operators.mhc_expand(wave.input.data(), wave.residual.data(), as<float>(wave.pre),
+                                    rows, hidden_width, stream),
                "expand DSpark residual streams");
 }
 
 void DraftModelState::attend(int32_t layer) {
     const auto& stage = stages[layer];
-    begin_mhc(stage.attention_mhc, wave.residual.data(), as<float>(wave.pre), as<float>(wave.mix),
-              wave.input.data(), rows, stream);
-    project(wave.input.data(), stage.wq_a, wave.query_latent.data(), rows, stream);
-    normalize(wave.query_latent.data(), stage.q_norm, wave.query_latent.data(), rows, query_rank,
-              stream);
-    project(wave.query_latent.data(), stage.wq_b, wave.query.data(), rows, stream);
-    project(wave.input.data(), stage.wkv, wave.kv.data(), rows, stream);
-    normalize(wave.kv.data(), stage.kv_norm, wave.kv.data(), rows, head_width, stream);
+    begin_mhc(operators, stage.attention_mhc, wave.residual.data(), as<float>(wave.pre),
+              as<float>(wave.mix), wave.input.data(), rows, stream);
+    project(operators, wave.input.data(), stage.wq_a, wave.query_latent.data(), rows, stream);
+    normalize(operators, wave.query_latent.data(), stage.q_norm, wave.query_latent.data(), rows,
+              query_rank, stream);
+    project(operators, wave.query_latent.data(), stage.wq_b, wave.query.data(), rows, stream);
+    project(operators, wave.input.data(), stage.wkv, wave.kv.data(), rows, stream);
+    normalize(operators, wave.kv.data(), stage.kv_norm, wave.kv.data(), rows, head_width, stream);
 
     const auto* frequency = as<float>(frequencies);
     const auto* position = as<int32_t>(wave.positions);
-    check_cuda(rope(wave.query.data(), frequency, position, rows, heads, head_width, rotary_width,
-                    false, stream),
+    check_cuda(operators.rope(wave.query.data(), frequency, position, rows, heads, head_width,
+                              rotary_width, false, stream),
                "rotate DSpark queries");
-    check_cuda(
-        rope(wave.kv.data(), frequency, position, rows, 1, head_width, rotary_width, false, stream),
-        "rotate DSpark draft keys");
-    check_cuda(pack(wave.kv.data(), nullptr, as<uint8_t>(wave.packed), rows, CacheFormat::swa_mxfp8,
-                    stream),
+    check_cuda(operators.rope(wave.kv.data(), frequency, position, rows, 1, head_width,
+                              rotary_width, false, stream),
+               "rotate DSpark draft keys");
+    check_cuda(operators.pack(wave.kv.data(), nullptr, as<uint8_t>(wave.packed), rows,
+                              CacheFormat::swa_mxfp8, stream),
                "pack DSpark draft keys");
     const CacheView cache{as<uint8_t>(stage.ring), as<uint8_t>(wave.packed), nullptr, nullptr, 0};
-    check_cuda(sparse_attention(wave.query.data(), stage.sink, as<QuerySpan>(wave.spans), cache,
-                                nullptr, wave.attended.data(), rows, heads, 0, softmax_scale,
-                                stream),
+    check_cuda(operators.sparse_attention(wave.query.data(), stage.sink, as<QuerySpan>(wave.spans),
+                                          cache, nullptr, wave.attended.data(), rows, heads, 0,
+                                          softmax_scale, stream),
                "attend to DSpark context and draft block");
-    check_cuda(rope(wave.attended.data(), frequency, position, rows, heads, head_width,
-                    rotary_width, true, stream),
+    check_cuda(operators.rope(wave.attended.data(), frequency, position, rows, heads, head_width,
+                              rotary_width, true, stream),
                "undo rotary transform on DSpark attention");
-    check_cuda(grouped_linear_compact(wave.attended.data(), stage.wo_a, wave.grouped_output.data(),
-                                      rows, output_groups, stream),
+    check_cuda(operators.grouped_linear_compact(wave.attended.data(), stage.wo_a,
+                                                wave.grouped_output.data(), rows, output_groups,
+                                                stream),
                "project DSpark attention groups");
-    project(wave.grouped_output.data(), stage.wo_b, wave.output.data(), rows, stream);
-    finish_mhc(wave.output.data(), wave.residual.data(), as<float>(wave.mix), rows, stream);
+    project(operators, wave.grouped_output.data(), stage.wo_b, wave.output.data(), rows, stream);
+    finish_mhc(operators, wave.output.data(), wave.residual.data(), as<float>(wave.mix), rows,
+               stream);
 }
 
 void DraftModelState::prepare_ffn(int32_t layer) {
-    begin_mhc(stages[layer].ffn_mhc, wave.residual.data(), as<float>(wave.mix), as<float>(wave.pre),
-              wave.input.data(), rows, stream);
+    begin_mhc(operators, stages[layer].ffn_mhc, wave.residual.data(), as<float>(wave.mix),
+              as<float>(wave.pre), wave.input.data(), rows, stream);
 }
 
 void DraftModelState::finish_ffn() const {
-    finish_mhc(wave.output.data(), wave.residual.data(), as<float>(wave.pre), rows, stream);
+    finish_mhc(operators, wave.output.data(), wave.residual.data(), as<float>(wave.pre), rows,
+               stream);
 }
 
-void DraftModelState::submit_markov() {
-    if (rows == 0) {
-        return;
-    }
-    const int32_t count = rows / draft_block_size;
-    check_cuda(mhc_pre(wave.residual.data(), as<float>(wave.pre), wave.input.data(), rows,
-                       hidden_width, stream),
+void DraftModelState::submit_head() const {
+    finish_ffn();
+    check_cuda(operators.mhc_pre(wave.residual.data(), as<float>(wave.pre), wave.input.data(), rows,
+                                 hidden_width, stream),
                "collapse DSpark residual streams");
-    normalize(wave.input.data(), head_norm, wave.output.data(), rows, hidden_width, stream);
-    check_cuda(gather_rows(wave.output.data(), as<int32_t>(wave.head_order), wave.input.data(),
-                           rows, hidden_width, stream),
+    normalize(operators, wave.input.data(), head_norm, wave.output.data(), rows, hidden_width,
+              stream);
+    check_cuda(operators.gather_rows(wave.output.data(), as<int32_t>(wave.head_order),
+                                     wave.input.data(), rows, hidden_width, stream),
                "order DSpark logits by Markov step");
-    check_cuda(
-        draft_project_head(wave.input.data(), head, as<float>(wave.probabilities), rows, stream),
-        "project DSpark vocabulary");
+    check_cuda(draft_project_head(operators, wave.input.data(), head, as<float>(wave.probabilities),
+                                  rows, stream),
+               "project DSpark vocabulary");
+}
+
+void DraftModelState::submit_markov() const {
+    const int32_t count = rows / draft_block_size;
     const auto* previous = as<int32_t>(wave.anchors);
     for (int32_t step = 0; step < draft_block_size; ++step) {
         const size_t offset = static_cast<size_t>(step) * count;
         auto* output = as<float>(wave.probabilities) + (offset * vocabulary);
         auto* tokens = as<int32_t>(wave.proposals) + offset;
-        check_cuda(
-            draft_markov(output, previous, {markov_embed.data, markov_head.data}, count, stream),
-            "apply DSpark Markov bias");
+        check_cuda(draft_markov(operators, output, previous, {markov_embed.data, markov_head.data},
+                                count, stream),
+                   "apply DSpark Markov bias");
         check_cuda(draft_sample(output, as<DraftDraws>(wave.draws), tokens, wave.output.data(),
                                 count, step, stream),
                    "sample DSpark proposal");
         previous = tokens;
     }
+}
+
+void DraftModelState::read_proposals() const {
     read_proposal_weights();
     check_cuda(cudaMemcpyAsync(proposed_ids.data(), wave.proposals.data(),
                                static_cast<size_t>(rows) * sizeof(int32_t), cudaMemcpyDeviceToHost,
                                stream),
                "read DSpark proposal tokens");
+}
+
+std::unique_ptr<DecodeGraph> DraftModelState::capture(const std::function<void()>& enqueue,
+                                                      uint64_t& count) const {
+    auto graph = std::make_unique<DecodeGraph>(device, stream);
+    if (!graph->capture(enqueue)) {
+        return nullptr;
+    }
+    ++count;
+    return graph;
+}
+
+void DraftModelState::prepare_graphs() {
+    const auto capacity = static_cast<int32_t>(context.size());
+    if (capacity == 0 || active_lanes.data() != nullptr) {
+        return;
+    }
+    wave.reserve(device, capacity);
+    verification.reserve(device, capacity);
+    active_lanes.reserve(device, sizeof(host_active));
+    verification_geometry.reserve(device, sizeof(host_geometry));
+    const DraftSamplingBatch sample{
+        .logits = as<float>(wave.probabilities),
+        .anchors = as<int32_t>(wave.anchors),
+        .draws = as<DraftDraws>(wave.draws),
+        .tokens = as<int32_t>(wave.proposals),
+        .scratch = wave.output.data(),
+        .active = as<int32_t>(active_lanes),
+        .weights = {markov_embed.data, markov_head.data},
+    };
+    auto verify = verification_batch(nullptr);
+    verify.geometry = as<VerificationGeometry>(verification_geometry);
+    int32_t lanes = 1;
+    const auto saved_rows = rows;
+    for (auto& bucket : buckets) {
+        bucket.lanes = lanes;
+        rows = lanes * draft_block_size;
+        for (int32_t layer = 0; layer < draft_layers; ++layer) {
+            bucket.proposal[layer] =
+                capture([&] { submit_layer_input(layer); }, stats.proposal_captures);
+        }
+        bucket.proposal[head_segment] = capture([&] { submit_head(); }, stats.proposal_captures);
+        bucket.proposal[sampling_segment] = capture(
+            [&] {
+                check_cuda(draft_sample_bucket(sample, lanes, stream),
+                           "capture DSpark Markov sampling");
+            },
+            stats.proposal_captures);
+        bucket.verification = capture(
+            [&] {
+                check_cuda(draft_verify_device(verify, lanes, stream),
+                           "capture DSpark device verification");
+            },
+            stats.verification_captures);
+        if (lanes == capacity) {
+            break;
+        }
+        lanes = std::min(lanes * 2, capacity);
+    }
+    rows = saved_rows;
+}
+
+const DraftGraphBucket* DraftModelState::select_bucket(int32_t count) const {
+    const auto* const found = std::ranges::find_if(
+        buckets, [count](const DraftGraphBucket& bucket) { return bucket.lanes >= count; });
+    return found == buckets.end() ? nullptr : &*found;
+}
+
+void DraftModelState::submit_layer_input(int32_t layer) {
+    if (layer == 0) {
+        expand_inputs();
+    } else {
+        finish_ffn();
+    }
+    attend(layer);
+    prepare_ffn(layer);
+}
+
+bool DraftModelState::launch_proposal(int32_t segment) {
+    if (!use_graphs) {
+        return false;
+    }
+    const auto count = rows / draft_block_size;
+    const auto* bucket = select_bucket(count);
+    if (bucket == nullptr || (segment != sampling_segment && bucket->lanes != count)) {
+        return false;
+    }
+    const auto& graph = bucket->proposal[segment];
+    if (graph == nullptr) {
+        return false;
+    }
+    graph->launch();
+    ++stats.proposal_replays;
+    stats.proposal_bucket = bucket->lanes;
+    stats.proposal_segments |= uint32_t{1} << static_cast<uint32_t>(segment);
+    return true;
+}
+
+void DraftModelState::submit_proposals() {
+    if (!launch_proposal(head_segment)) {
+        submit_head();
+    }
+    if (!launch_proposal(sampling_segment)) {
+        submit_markov();
+    }
+    read_proposals();
+}
+
+DeviceVerification DraftModelState::verification_batch(float* target_logits) const {
+    return {
+        .target_logits = target_logits,
+        .proposal_weights = as<float>(wave.probabilities),
+        .tokens = as<int32_t>(wave.proposals),
+        .items = as<VerificationDraws>(verification.items),
+        .rows = as<VerificationRow>(verification.rows),
+        .results = as<DraftVerificationResult>(verification.results),
+        .proposal_count = rows / draft_block_size,
+    };
+}
+
+void DraftModelState::submit_verification(float* target_logits, int32_t count, bool cuda_graphs) {
+    const auto* bucket = cuda_graphs ? select_bucket(count) : nullptr;
+    if (bucket == nullptr || bucket->verification == nullptr) {
+        check_cuda(draft_verify_device(verification_batch(target_logits), count, stream),
+                   "verify DSpark blocks on device");
+        return;
+    }
+    host_geometry = {target_logits, rows / draft_block_size, count};
+    check_cuda(cudaMemcpyAsync(verification_geometry.data(), &host_geometry, sizeof(host_geometry),
+                               cudaMemcpyHostToDevice, stream),
+               "upload DSpark verification geometry");
+    bucket->verification->launch();
+    ++stats.verification_replays;
+    stats.verification_bucket = bucket->lanes;
 }
 
 void DraftModelState::read_proposal_weights() const {
@@ -578,10 +765,11 @@ void DraftModelState::finish_proposals() {
     }
 }
 
-DraftModel::DraftModel(const RankWeights& weights, int32_t rank, int32_t device, int32_t lanes,
-                       cudaStream_t stream, FfnWorkspace& ffn) {
+DraftModel::DraftModel(const Operators& operators, const RankWeights& weights, int32_t rank,
+                       int32_t device, int32_t lanes, cudaStream_t stream, FfnWorkspace& ffn) {
     const DeviceGuard guard(device);
-    state_ = std::make_unique<DraftModelState>(weights, rank, ffn, device, stream, lanes);
+    state_ =
+        std::make_unique<DraftModelState>(operators, weights, rank, ffn, device, stream, lanes);
 }
 
 DraftModel::~DraftModel() = default;
@@ -599,9 +787,19 @@ void DraftModel::record_context(std::span<const DraftContext> contexts) {
     state_->record(contexts);
 }
 
+void DraftModel::prepare_graphs() {
+    const DeviceGuard guard(state_->device);
+    state_->prepare_graphs();
+}
+
+DraftGraphStats DraftModel::graph_stats() const noexcept {
+    return state_->stats;
+}
+
 size_t DraftModel::device_bytes() const noexcept {
     size_t bytes = state_->frequencies.size() + state_->context_work.device_bytes() +
-                   state_->wave.device_bytes() + state_->verification.device_bytes();
+                   state_->wave.device_bytes() + state_->verification.device_bytes() +
+                   state_->active_lanes.size() + state_->verification_geometry.size();
     for (const auto& stage : state_->stages) {
         bytes += stage.ring.size() + stage.ffn.routed.size();
     }
@@ -611,12 +809,17 @@ size_t DraftModel::device_bytes() const noexcept {
 std::array<std::vector<DraftTokens>, dep_ranks>
 DraftModel::propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
                          const std::array<DraftModel*, dep_ranks>& ranks,
-                         const std::array<std::span<const DraftRequest>, dep_ranks>& requests) {
+                         const std::array<std::span<const DraftRequest>, dep_ranks>& requests,
+                         bool cuda_graphs) {
     bool active = false;
     for (size_t rank = 0; rank < ranks.size(); ++rank) {
         auto& state = *ranks[rank]->state_;
         const DeviceGuard guard(state.device);
         state.prepare(requests[rank]);
+        state.use_graphs = cuda_graphs && state.active_lanes.data() != nullptr;
+        state.stats.proposal_bucket = 0;
+        state.stats.proposal_segments = 0;
+        state.stats.verification_bucket = 0;
         active |= state.rows > 0;
     }
     for (auto* draft : ranks) {
@@ -630,8 +833,9 @@ DraftModel::propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
             auto& state = *ranks[rank]->state_;
             const DeviceGuard guard(state.device);
             if (state.rows > 0) {
-                state.attend(layer);
-                state.prepare_ffn(layer);
+                if (!state.launch_proposal(layer)) {
+                    state.submit_layer_input(layer);
+                }
             }
             submissions[rank] = {
                 &state.stages[layer].ffn,
@@ -641,21 +845,17 @@ DraftModel::propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
                 state.rows,
                 state.wave.input.data(),
                 state.wave.output.data(),
+                &state.operators,
             };
         }
         forward_ffn(dep, group, submissions);
-        for (const auto* draft : ranks) {
-            const auto& state = *draft->state_;
-            const DeviceGuard guard(state.device);
-            if (state.rows > 0) {
-                state.finish_ffn();
-            }
-        }
     }
     for (auto* draft : ranks) {
         auto& state = *draft->state_;
         const DeviceGuard guard(state.device);
-        state.submit_markov();
+        if (state.rows > 0) {
+            state.submit_proposals();
+        }
     }
     std::array<std::vector<DraftTokens>, dep_ranks> results;
     for (size_t rank = 0; rank < ranks.size(); ++rank) {
@@ -687,10 +887,11 @@ DraftCommit DraftModel::verify(size_t proposal_row, std::span<const float> targe
                         random);
 }
 
-void DraftModel::launch_verification(float* target_logits,
-                                     std::span<const DraftVerification> items) {
+void DraftModel::launch_verification(float* target_logits, std::span<const DraftVerification> items,
+                                     bool cuda_graphs) {
     auto& state = *state_;
     state.verification_count = 0;
+    state.stats.verification_bucket = 0;
     if (items.empty()) {
         return;
     }
@@ -717,17 +918,7 @@ void DraftModel::launch_verification(float* target_logits,
                                items.size() * sizeof(VerificationDraws), cudaMemcpyHostToDevice,
                                state.stream),
                "upload DSpark device verification inputs");
-    const DeviceVerification batch{
-        target_logits,
-        as<float>(state.wave.probabilities),
-        as<int32_t>(state.wave.proposals),
-        as<VerificationDraws>(work.items),
-        as<VerificationRow>(work.rows),
-        as<DraftVerificationResult>(work.results),
-        state.rows / draft_block_size,
-    };
-    check_cuda(draft_verify_device(batch, static_cast<int32_t>(items.size()), state.stream),
-               "verify DSpark blocks on device");
+    state.submit_verification(target_logits, static_cast<int32_t>(items.size()), cuda_graphs);
     check_cuda(cudaMemcpyAsync(work.host_results.data(), work.results.data(),
                                items.size() * sizeof(DraftVerificationResult),
                                cudaMemcpyDeviceToHost, state.stream),

@@ -15,6 +15,7 @@ class Tokenizer;
 
 namespace deepseek_v41 {
 
+class Operators;
 class RankWeights;
 
 struct EngramRankBatch {
@@ -26,7 +27,7 @@ struct EngramRankBatch {
 
 class Engram {
   public:
-    Engram(const Tokenizer& tokenizer,
+    Engram(const Operators& operators, const Tokenizer& tokenizer,
            const std::array<const RankWeights*, SGLANG_DEP_RANKS>& weights,
            const std::array<int, SGLANG_DEP_RANKS>& devices, int max_rows, const SglangDepV1& dep,
            SglangDepGroupV1* group);

@@ -158,6 +158,7 @@ void report_checkpoint(const Runtime& runtime) {
 
 int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** instance,
           SglangErrorV1* error) {
+    *instance = nullptr;
     try {
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
         const auto startup = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
@@ -166,7 +167,11 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
         if (host->resolve(host->context, SGLANG_DEP_CAPABILITY, &transport, error) !=
             SGLANG_RESOLVE_FOUND)
             return SGLANG_MODEL_ERROR;
-        *instance = new Runtime(std::move(settings), transport, startup);
+        SglangCapabilityV1 native_ops{};
+        if (host->resolve(host->context, SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, &native_ops, error) !=
+            SGLANG_RESOLVE_FOUND)
+            return SGLANG_MODEL_ERROR;
+        *instance = new Runtime(std::move(settings), transport, Operators(native_ops), startup);
         return SGLANG_MODEL_OK;
     } catch (...) {
         return exception_status(error);
@@ -203,7 +208,10 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
     {SGLANG_MODEL_CAPABILITY, SGLANG_MODEL_VERSION},
     {SGLANG_MODEL_BATCH_CAPABILITY, SGLANG_MODEL_BATCH_VERSION},
 };
-constexpr SglangDependencyV1 dependencies[]{{SGLANG_DEP_CAPABILITY, "^1.0.0"}};
+constexpr SglangDependencyV1 dependencies[]{
+    {SGLANG_DEP_CAPABILITY, "^1.0.0"},
+    {SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, "^1.0.0"},
+};
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
                          " [--tp 1] [--dp 4] [--ep 4] [--dep-mtp-steps 0|5]\n";
 const SglangPluginV1 plugin{
@@ -243,11 +251,12 @@ Settings read_settings(const SglangPluginArgsV1& args) {
     return settings;
 }
 
-Runtime::Runtime(Settings config, SglangCapabilityV1 transport, uint64_t startup_time)
-    : settings(std::move(config)), dep(transport_api(transport)), dep_context(transport.context),
-      devices(placement(dep, dep_context, settings.device)),
+Runtime::Runtime(Settings config, SglangCapabilityV1 transport, Operators native_ops,
+                 uint64_t startup_time)
+    : settings(std::move(config)), operators(native_ops), dep(transport_api(transport)),
+      dep_context(transport.context), devices(placement(dep, dep_context, settings.device)),
       tokenizer(settings.checkpoint / "tokenizer.json", TokenizerProfile::deepseek_v41),
-      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, true),
+      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0),
       checkpoint_path(settings.checkpoint.native()),
       generation_defaults(read_generation_defaults(settings.checkpoint)), startup(startup_time) {
     profile = {

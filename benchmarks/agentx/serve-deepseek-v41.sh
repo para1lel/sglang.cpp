@@ -5,7 +5,7 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$here/deepseek-v41.sh"
 
 usage() {
-    printf 'Usage: bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest>\n' \
+    printf 'Usage: bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest> [--eager]\n' \
         "$0" >&2
     printf '       bash %s vllm-deepseek-v41\n' "$0" >&2
     exit 2
@@ -66,14 +66,15 @@ reserve_devices() {
 validate_native_manifest() {
     jq -e '
         . as $manifest
-        | all(["model-deepseek-v41", "generation-scheduler", "parallel-runtime",
-               "api-protocols", "http-transport"][];
+        | all(["model-deepseek-v41", "ops-deepseek-v41", "generation-scheduler",
+               "parallel-runtime", "api-protocols", "http-transport"][];
               . as $name | any($manifest.plugins[]; .name == $name and (has("args") | not)))
     ' "$1" >/dev/null
 }
 
 serve_native() {
     local port=$1 server=$2 manifest=$3 path
+    shift 3
     sha256sum -- "$server" "$manifest"
     while IFS= read -r path; do
         if [[ $path != /* ]]; then path=$(dirname -- "$manifest")/$path; fi
@@ -81,12 +82,10 @@ serve_native() {
     done < <(jq -r '.plugins[].path' "$manifest")
     local -a command=(taskset --cpu-list "$server_cpus" env
         CUDA_VISIBLE_DEVICES="$ordered_uuids" CUDA_DEVICE_ORDER=PCI_BUS_ID
-        "$deepseek_host/bin/pixi" run --no-config --manifest-path "$deepseek_host/pixi.toml"
-        --environment default --offline --locked --no-install
         "$server" --plugin-manifest "$manifest" --checkpoint "$deepseek_checkpoint"
         --device 0 --port "$port" --tp 1 --dp 4 --ep 4 --dep-mtp-steps 5
         --max-active 64 --dep-max-active 24 --dep-max-target-rows 32768
-        --dep-prefix-rewind 140 --dep-max-waiting 64 --eager)
+        --dep-prefix-rewind 140 --dep-max-waiting 64 "$@")
     record_command server "${command[@]}"
     exec "${command[@]}"
 }
@@ -211,7 +210,8 @@ serve_reference() {
 
 case ${1:-} in
     native-deepseek-v41)
-        [[ $# == 4 && $2 =~ ^[1-9][0-9]{0,4}$ && $2 -le 65535 && -x $3 && -f $4 ]] || usage
+        [[ ( $# == 4 || ( $# == 5 && $5 == --eager ) ) && $2 =~ ^[1-9][0-9]{0,4}$ &&
+           $2 -le 65535 && -x $3 && -f $4 ]] || usage
         server=$(realpath -- "$3")
         manifest=$(realpath -- "$4")
         if ! validate_native_manifest "$manifest"; then
@@ -228,6 +228,6 @@ verify_deepseek_checkpoint
 printf 'checkpoint=%q\nserver_cpus=%s\n' "$(realpath -- "$deepseek_checkpoint")" "$server_cpus"
 reserve_devices
 case $1 in
-    native-deepseek-v41) serve_native "$2" "$server" "$manifest" ;;
+    native-deepseek-v41) serve_native "$2" "$server" "$manifest" "${@:5}" ;;
     vllm-deepseek-v41) serve_reference ;;
 esac

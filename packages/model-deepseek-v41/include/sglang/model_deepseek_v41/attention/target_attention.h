@@ -9,9 +9,9 @@
 #include <memory>
 #include <span>
 
-struct cublasContext;
-
 namespace sglang::deepseek_v41 {
+
+class Operators;
 
 struct AttentionLane {
     int32_t slot;
@@ -28,6 +28,7 @@ struct AttentionLane {
 bool upper_prefill_enabled(int32_t rank_rows) noexcept;
 int32_t upper_prefill_begin(const AttentionLane& lane) noexcept;
 int32_t upper_prefill_layer() noexcept;
+bool decode_graph_eligible(std::span<const AttentionLane> lanes, int32_t graph_rows) noexcept;
 
 struct AttentionMemory {
     size_t swa_ring;
@@ -40,15 +41,16 @@ struct TargetAttentionState;
 
 class TargetAttention {
   public:
-    TargetAttention(const RankWeights& weights, int32_t active_slots, int32_t page_tokens,
-                    int32_t page_capacity, cublasContext* projection_handle);
+    TargetAttention(const RankWeights& weights, const Operators& operators, int32_t active_slots,
+                    int32_t page_tokens, int32_t page_capacity);
     ~TargetAttention();
     TargetAttention(const TargetAttention&) = delete;
     TargetAttention& operator=(const TargetAttention&) = delete;
     TargetAttention(TargetAttention&&) = delete;
     TargetAttention& operator=(TargetAttention&&) = delete;
 
-    void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream);
+    void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream, int32_t graph_rows = 0);
+    uint64_t graph_generation() const noexcept;
     const int32_t* positions() const noexcept;
     std::span<const int32_t> retained_rows() const noexcept;
     int32_t retained_row(int32_t row) const;

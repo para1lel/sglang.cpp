@@ -1,29 +1,21 @@
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 
-#include <cuda.h>
-#include <cuda_bf16.h>
-#include <deep_gemm/impls/sm100_tf32_hc_prenorm_gemm.cuh>
+#include "sglang/model_deepseek_v41/detail/operators.h"
 
-#include <algorithm>
-#include <stdexcept>
-#include <string>
+#include <cuda_bf16.h>
 
 namespace sglang::deepseek_v41 {
 namespace {
 
-constexpr int tile_rows = 64;
+constexpr int tile_rows = 32;
 constexpr int tile_k = 64;
-constexpr int tile_coefficients = 32;
-constexpr int pipeline_stages = 12;
-constexpr int warp_group = 128;
-constexpr int tensor_swizzle_bytes = 128;
-constexpr int activation_stage_bytes = tile_rows * tile_k * 2;
-constexpr int weight_stage_bytes = tile_coefficients * tile_k * static_cast<int>(sizeof(float));
-constexpr int staged_bytes = (activation_stage_bytes + weight_stage_bytes) * pipeline_stages;
-constexpr int store_bytes = tile_rows * tensor_swizzle_bytes;
-constexpr int barrier_count = (pipeline_stages * 4) + 1;
-constexpr int barrier_bytes = barrier_count * 8;
-constexpr int gemm_shared_bytes = staged_bytes + store_bytes + barrier_bytes + 4;
+constexpr int mma_rows = 16;
+constexpr int mma_coefficients = 8;
+constexpr int mma_k = 8;
+constexpr int warp_size = 32;
+constexpr int block_threads = 256;
+constexpr int projection_splits = 16;
+constexpr int wide_projection_splits = 4;
 constexpr float mix_epsilon = 1e-6F;
 constexpr int sinkhorn_iterations = 20;
 constexpr int residual_width = hc_streams * hidden_width;
@@ -32,30 +24,90 @@ constexpr int collapse_vector = 8;
 constexpr int collapse_half_tile = collapse_threads * collapse_vector;
 constexpr int collapse_tile = 2 * collapse_half_tile;
 
-struct TensorMapLayout {
-    cuuint64_t width = 0;
-    cuuint64_t rows = 0;
-    cuuint64_t row_stride = 0;
-    cuuint32_t box_width = 0;
-    cuuint32_t box_rows = 0;
-    int splits = 1;
+__device__ uint32_t tf32(float value) {
+    return (__float_as_uint(value) + 0x1000U) & 0xffffe000U;
+}
+
+__device__ void project_tile(const uint32_t (&a)[4], const uint32_t (&b)[2], float (&value)[4]) {
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(value[0]), "+f"(value[1]), "+f"(value[2]), "+f"(value[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+struct ProjectionTile {
+    int row;
+    int coefficient;
+    int lane_group;
+    int lane_item;
 };
 
-CUtensorMap tensor_map(const void* pointer, CUtensorMapDataType type,
-                       const TensorMapLayout& layout) {
-    CUtensorMap map{};
-    const cuuint64_t shape[]{layout.width, layout.rows, static_cast<cuuint64_t>(layout.splits)};
-    const cuuint64_t strides[]{layout.row_stride, layout.rows * layout.row_stride};
-    const cuuint32_t box[]{layout.box_width, layout.box_rows, 1};
-    const cuuint32_t element_strides[]{1, 1, 1};
-    const auto address = reinterpret_cast<CUdeviceptr>(pointer);
-    const auto result = cuTensorMapEncodeTiled(
-        &map, type, layout.splits == 1 ? 2 : 3, reinterpret_cast<void*>(address), shape, strides,
-        box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    if (result != CUDA_SUCCESS)
-        throw std::runtime_error("Encode DeepSeek mHC tensor map: " + std::to_string(result));
-    return map;
+__device__ ProjectionTile projection_tile() {
+    const auto thread = static_cast<int>(threadIdx.x);
+    const int warp = thread / warp_size;
+    const int lane = thread % warp_size;
+    return {(warp / 3) * mma_rows, (warp % 3) * mma_coefficients, lane / 4, lane % 4};
+}
+
+template <int width>
+__global__ void prenorm_project(const __nv_bfloat16* residual, const float* weights, float* dots,
+                                int rows) {
+    __shared__ uint32_t input[tile_rows][tile_k + 4];
+    __shared__ uint32_t weight[hc_coefficients][tile_k + 4];
+    const auto block_row = static_cast<int>(blockIdx.x) * tile_rows;
+    const auto split = static_cast<int>(blockIdx.y);
+    const auto splits = static_cast<int>(gridDim.y);
+    const int first_tile = ((width / tile_k) * split) / splits;
+    const int last_tile = ((width / tile_k) * (split + 1)) / splits;
+    const int thread = static_cast<int>(threadIdx.x);
+    const auto tile = projection_tile();
+    float accum[4]{};
+    for (int k_tile = first_tile; k_tile < last_tile; ++k_tile) {
+        const int start = k_tile * tile_k;
+        for (int item = thread; item < tile_rows * tile_k; item += block_threads) {
+            const int row = item / tile_k;
+            const int column = item % tile_k;
+            input[row][column] = block_row + row < rows
+                                     ? __float_as_uint(__bfloat162float(
+                                           residual[(static_cast<size_t>(block_row + row) * width) +
+                                                    start + column]))
+                                     : 0U;
+        }
+        for (int item = thread; item < hc_coefficients * tile_k; item += block_threads) {
+            const int row = item / tile_k;
+            const int column = item % tile_k;
+            weight[row][column] = tf32(weights[(row * residual_width) + start + column]);
+        }
+        __syncthreads();
+        if (tile.row < tile_rows) {
+            const int a_row = tile.row + tile.lane_group;
+            const int b_row = tile.coefficient + tile.lane_group;
+            for (int k = tile.lane_item; k < tile_k; k += mma_k) {
+                const uint32_t a[]{
+                    input[a_row][k],
+                    input[a_row + 8][k],
+                    input[a_row][k + 4],
+                    input[a_row + 8][k + 4],
+                };
+                const uint32_t b[]{weight[b_row][k], weight[b_row][k + 4]};
+                project_tile(a, b, accum);
+            }
+        }
+        __syncthreads();
+    }
+    if (tile.row >= tile_rows)
+        return;
+    const int row = block_row + tile.row + tile.lane_group;
+    const int column = tile.coefficient + (2 * tile.lane_item);
+    auto* partial = dots + (static_cast<size_t>(split) * rows * hc_coefficients);
+    if (row < rows) {
+        partial[(row * hc_coefficients) + column] = accum[0];
+        partial[(row * hc_coefficients) + column + 1] = accum[1];
+    }
+    if (row + 8 < rows) {
+        partial[((row + 8) * hc_coefficients) + column] = accum[2];
+        partial[((row + 8) * hc_coefficients) + column + 1] = accum[3];
+    }
 }
 
 template <int stride> __device__ float sinkhorn_sum(float value) {
@@ -65,23 +117,29 @@ template <int stride> __device__ float sinkhorn_sum(float value) {
 
 struct PrenormPartials {
     float* dots;
-    float* squares;
     int rows;
     int splits;
 };
 
 template <int width>
 __global__ void prenorm_coefficients(PrenormPartials partials, MhcWeights weights,
-                                     float* coefficients) {
+                                     const __nv_bfloat16* input, float* coefficients) {
     const int row = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     float dot = 0.0F;
-    float sumsq = 0.0F;
     const int coefficient = lane % hc_coefficients;
     for (int split = 0; split < partials.splits; ++split) {
         const int entry = (split * partials.rows) + row;
         dot += partials.dots[(entry * hc_coefficients) + coefficient];
-        sumsq += partials.squares[entry];
+    }
+    const auto* values = input + (static_cast<size_t>(row) * width);
+    float sumsq = 0.0F;
+    for (int column = lane; column < width; column += warp_size) {
+        const float value = __bfloat162float(values[column]);
+        sumsq = fmaf(value, value, sumsq);
+    }
+    for (int offset = warp_size / 2; offset > 0; offset /= 2) {
+        sumsq += __shfl_xor_sync(0xffffffffU, sumsq, offset);
     }
     const float normalized = dot * rsqrtf((sumsq / width) + rms_epsilon);
     auto* output = coefficients + (static_cast<size_t>(row) * hc_coefficients);
@@ -105,28 +163,6 @@ __global__ void prenorm_coefficients(PrenormPartials partials, MhcWeights weight
     }
     if (lane < 16)
         output[index] = logit;
-}
-
-template <int width, int splits>
-constexpr auto prenorm_kernel =
-    deep_gemm::sm100_tf32_hc_prenorm_gemm_impl<hc_coefficients, width, tile_rows, tile_coefficients,
-                                               tile_k, splits, tensor_swizzle_bytes,
-                                               pipeline_stages, warp_group, warp_group>;
-
-template <int width, int splits> void configure_prenorm() {
-    check_cuda(cudaFuncSetAttribute(prenorm_kernel<width, splits>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, gemm_shared_bytes),
-               "Set DeepSeek mHC prenorm shared memory");
-}
-
-template <int width, int splits>
-void launch_prenorm(int rows, CUtensorMap input, CUtensorMap weight, CUtensorMap dots,
-                    float* squares, cudaStream_t stream) {
-    const auto kernel = prenorm_kernel<width, splits>;
-    const int tiles = (rows + tile_rows - 1) / tile_rows;
-    kernel<<<splits * tiles, 2 * warp_group, gemm_shared_bytes, stream>>>(rows, input, weight, dots,
-                                                                          squares);
-    check_cuda(cudaGetLastError(), "Project DeepSeek mHC coefficients");
 }
 
 __device__ float reduce_collapse(float sum, float* workspace, int lane) {
@@ -183,71 +219,37 @@ __global__ void delayed_input(MhcPrenormBatch batch, const __nv_bfloat16* norm) 
 }
 
 TargetMhcPrenorm::TargetMhcPrenorm(int device) : device_(device) {
-    const DeviceGuard guard(device_);
-    configure_prenorm<hidden_width, 1>();
-    configure_prenorm<hidden_width, 4>();
-    configure_prenorm<hidden_width, 16>();
-    configure_prenorm<residual_width, 1>();
-    configure_prenorm<residual_width, 4>();
-    configure_prenorm<residual_width, 16>();
-    check_cuda(cudaDeviceGetAttribute(&sms_, cudaDevAttrMultiProcessorCount, device_),
-               "Query DeepSeek mHC prenorm device");
+}
+
+void TargetMhcPrenorm::reserve(int rows) {
+    const int splits = rows <= 144 ? projection_splits : wide_projection_splits;
+    partials_.reserve(device_,
+                      static_cast<size_t>(rows) * splits * hc_coefficients * sizeof(float));
 }
 
 template <int width>
 void TargetMhcPrenorm::project(const MhcWeights& weights, const MhcPrenormBatch& batch) {
-    const auto rows = batch.rows;
-    auto* const stream = batch.stream;
-    const int tiles = (rows + tile_rows - 1) / tile_rows;
-    const int split_limit = std::min(sms_ / tiles, width / (4 * tile_k));
-    int splits = split_limit > 1 ? 4 : 1;
-    if (split_limit > 4)
-        splits = 16;
-    const size_t cells = static_cast<size_t>(rows) * splits;
-    partials_.reserve(device_, cells * (hc_coefficients + 1) * sizeof(float));
+    const int rows = batch.rows;
+    const int splits = rows <= 144 ? projection_splits : wide_projection_splits;
+    reserve(rows);
     auto* dots = static_cast<float*>(partials_.data());
-    auto* squares = dots + (cells * hc_coefficients);
-    const auto row_count = static_cast<cuuint64_t>(rows);
-    const auto a = tensor_map(batch.residual, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-                              {width, row_count, cuuint64_t{width} * 2, tile_k, tile_rows});
-    const auto b = tensor_map(weights.projection, CU_TENSOR_MAP_DATA_TYPE_TFLOAT32,
-                              {
-                                  width,
-                                  hc_coefficients,
-                                  cuuint64_t{hc_streams} * hidden_width * sizeof(float),
-                                  tensor_swizzle_bytes / sizeof(float),
-                                  tile_coefficients,
-                              });
-    const auto d = tensor_map(dots, CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
-                              {
-                                  hc_coefficients,
-                                  row_count,
-                                  hc_coefficients * sizeof(float),
-                                  tile_coefficients,
-                                  tile_rows,
-                                  splits,
-                              });
-    switch (splits) {
-    case 16:
-        launch_prenorm<width, 16>(rows, a, b, d, squares, stream);
-        break;
-    case 4:
-        launch_prenorm<width, 4>(rows, a, b, d, squares, stream);
-        break;
-    default:
-        launch_prenorm<width, 1>(rows, a, b, d, squares, stream);
-        break;
-    }
+    const dim3 grid(static_cast<unsigned>((rows + tile_rows - 1) / tile_rows),
+                    static_cast<unsigned>(splits));
+    const auto* input = static_cast<const __nv_bfloat16*>(batch.residual);
+    prenorm_project<width>
+        <<<grid, block_threads, 0, batch.stream>>>(input, weights.projection, dots, rows);
+    check_cuda(cudaGetLastError(), "Project DeepSeek mHC coefficients");
     prenorm_coefficients<width>
-        <<<rows, 32, 0, stream>>>({dots, squares, rows, splits}, weights, batch.current);
+        <<<rows, warp_size, 0, batch.stream>>>({dots, rows, splits}, weights, input, batch.current);
     check_cuda(cudaGetLastError(), "Normalize DeepSeek mHC coefficients");
 }
 
-void TargetMhcPrenorm::initial(const MhcWeights& weights, void* input, float* coefficients,
-                               int rows, cudaStream_t stream) {
+void TargetMhcPrenorm::initial(const Operators& operators, const MhcWeights& weights, void* input,
+                               float* coefficients, int rows, cudaStream_t stream) {
     project<hidden_width>(weights, {input, nullptr, coefficients, input, rows, stream});
-    check_cuda(rms_norm(input, weights.norm, input, rows, hidden_width, rms_epsilon, stream),
-               "Normalize DeepSeek initial attention input");
+    check_cuda(
+        operators.rms_norm(input, weights.norm, input, rows, hidden_width, rms_epsilon, stream),
+        "Normalize DeepSeek initial attention input");
 }
 
 void TargetMhcPrenorm::delayed(const MhcWeights& weights, const MhcPrenormBatch& batch) {

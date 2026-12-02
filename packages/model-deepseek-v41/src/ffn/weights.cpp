@@ -49,23 +49,16 @@ FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, i
         local,
         load_expert(weights, prefix + ".shared_experts", WeightFormat::mxfp8),
         router.rows == target_experts ? 6 : 3,
-        weights.mega_weights(prefix),
     };
-    std::vector<Matrix> routed;
-    if (ffn.mega == nullptr)
-        routed.resize(3 * static_cast<size_t>(local));
+    std::vector<Matrix> routed(3 * static_cast<size_t>(local));
     for (int i = 0; i < local; ++i) {
         const auto expert =
             load_expert(weights, prefix + ".experts." + std::to_string((rank * local) + i),
                         WeightFormat::mxfp4);
-        if (ffn.mega != nullptr)
-            continue;
         routed[i] = expert.gate;
         routed[local + i] = expert.up;
         routed[(2 * local) + i] = expert.down;
     }
-    if (ffn.mega != nullptr)
-        return ffn;
     const DeviceGuard guard(weights.device());
     const size_t bytes = routed.size() * sizeof(Matrix);
     ffn.routed.reserve(weights.device(), bytes);

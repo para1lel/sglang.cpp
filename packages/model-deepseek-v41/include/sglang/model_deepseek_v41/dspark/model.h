@@ -10,6 +10,7 @@ namespace sglang::deepseek_v41 {
 
 struct FfnWorkspace;
 struct DraftModelState;
+class Operators;
 
 struct DraftContext {
     std::array<const void*, 3> taps;
@@ -42,10 +43,20 @@ struct DraftVerificationResult {
     DraftRandom random;
 };
 
+struct DraftGraphStats {
+    uint64_t proposal_captures = 0;
+    uint64_t proposal_replays = 0;
+    uint64_t verification_captures = 0;
+    uint64_t verification_replays = 0;
+    int32_t proposal_bucket = 0;
+    int32_t verification_bucket = 0;
+    uint32_t proposal_segments = 0;
+};
+
 class DraftModel {
   public:
-    DraftModel(const RankWeights& weights, int32_t rank, int32_t device, int32_t lanes,
-               cudaStream_t stream, FfnWorkspace& ffn);
+    DraftModel(const Operators& operators, const RankWeights& weights, int32_t rank, int32_t device,
+               int32_t lanes, cudaStream_t stream, FfnWorkspace& ffn);
     ~DraftModel();
     DraftModel(const DraftModel&) = delete;
     DraftModel& operator=(const DraftModel&) = delete;
@@ -55,13 +66,17 @@ class DraftModel {
     void reset(int32_t lane);
     bool ready(int32_t lane, int32_t anchor_position) const;
     void record_context(std::span<const DraftContext> contexts);
+    void prepare_graphs();
+    DraftGraphStats graph_stats() const noexcept;
     static std::array<std::vector<DraftTokens>, dep_ranks>
     propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
                  const std::array<DraftModel*, dep_ranks>& ranks,
-                 const std::array<std::span<const DraftRequest>, dep_ranks>& requests);
+                 const std::array<std::span<const DraftRequest>, dep_ranks>& requests,
+                 bool cuda_graphs = false);
     DraftCommit verify(size_t proposal_row, std::span<const float> target_probabilities,
                        DraftRandom& random) const;
-    void launch_verification(float* target_logits, std::span<const DraftVerification> items);
+    void launch_verification(float* target_logits, std::span<const DraftVerification> items,
+                             bool cuda_graphs = false);
     std::span<const DraftVerificationResult> verification_results() const;
     size_t device_bytes() const noexcept;
 

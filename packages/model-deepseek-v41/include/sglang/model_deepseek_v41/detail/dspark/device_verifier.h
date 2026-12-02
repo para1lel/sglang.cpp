@@ -17,6 +17,12 @@ struct VerificationRow {
     bool accepted;
 };
 
+struct VerificationGeometry {
+    float* target_logits;
+    int32_t proposal_count;
+    int32_t active;
+};
+
 struct DeviceVerification {
     float* target_logits;
     const float* proposal_weights;
@@ -25,6 +31,7 @@ struct DeviceVerification {
     VerificationRow* rows;
     DraftVerificationResult* results;
     int32_t proposal_count;
+    const VerificationGeometry* geometry = nullptr;
 };
 
 cudaError_t draft_verify_device(const DeviceVerification& wave, int32_t count, cudaStream_t stream);

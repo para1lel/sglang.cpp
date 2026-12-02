@@ -7,8 +7,8 @@ This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay la
 | Part | Responsibility | Source |
 | --- | --- | --- |
 | Checkpoint and tokenizer | Supply weights, chat template, and tokenization for both arms and the client. | [Checkpoint evidence](research/deepseek-v41-model.md#checkpoint-and-memory) |
-| Native serving composition | Build the model, transport, scheduler, cache, tokenizer, and HTTP plugins into one Release manifest. | [Native operator and linkage map](research/deepseek-v41-model.md#native-operator-and-linkage-map) |
-| Reference launcher | Start the pinned vLLM engine and its consistent-hash router. | [Reference launch](../benchmarks/agentx/serve-deepseek-v41.sh#L135)<!-- prefix: "serve_refere" --> |
+| Native serving composition | Build and install the model, CUDA operator, transport, scheduler, cache, tokenizer, and HTTP plugins together. | [Native build and composition](../packages/model-deepseek-v41/docs/README.md#build-and-install) |
+| Reference launcher | Start the pinned vLLM engine and its consistent-hash router. | [Reference launch](../benchmarks/agentx/serve-deepseek-v41.sh#L134)<!-- prefix: "serve_refere" --> |
 | Replay client | Stage the pinned corpus, run the closed-loop replay, and capture the replay manifest and raw streams. | [Corpus staging](../benchmarks/agentx/deepseek-v41.sh#L18)<!-- prefix: "fetch_deepse" --> · [Replay invocation](../benchmarks/agentx/run-agentx.sh#L83)<!-- prefix: "command=(" --> |
 | Project scorer | Join finalized profiling streams to request metrics and trace blocks. Compute token rates and cache hit rates. | [Project score](../benchmarks/agentx/score.py#L293)<!-- prefix: "def score(ru" --> |
 
@@ -29,7 +29,7 @@ AgentX sends streaming Chat Completions with `ignore_eos` and `stream_options.in
 
 The reference router listens on `127.0.0.1:8000`. It uses `consistent_hash` routing to the four internal data-parallel ranks through the engine on `127.0.0.1:8100`. The engine uses the recipe’s Rust frontend, Engram embedding across DP, FP8 KV selection, and 32,768 batch-token limit. It uses 128 sequence slots per rank and a 12,884,901,888-byte KV budget per rank. The launcher selects the local checkpoint and served alias. It explicitly enables prefix caching and prompt-token details. It uses the pinned recipe’s `FULL_AND_PIECEWISE` CUDA graph mode. The verifier uses probabilistic drafting, block rejection sampling, and adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
 
-The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The scheduler uses a 12 GiB budget for persistent cache pages per rank. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. The native launcher passes `--eager`. The native DEP path runs without CUDA graph capture. Record these settings with the run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
+The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The scheduler uses a 12 GiB budget for persistent cache pages per rank. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. Record the native graph policy and observed replay counts with each run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
 
 The client uses seed `42` and starts trajectories uniformly within 25–75% of their recorded duration. It uses `first_turn_prefix` cache busting, a 300-second trace idle cap, and a 10-second system gap cap. Primers precede ten warmup requests per lane with up to 1,800 seconds of warmup grace. Profiling admits requests for 3,600 seconds and allows 30 seconds for drain. Fan-out can exceed 64 concurrent HTTP requests. [Phase boundaries](research/deepseek-v41-agentx.md#client-command-and-phase-boundaries)
 
@@ -76,23 +76,24 @@ Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launch
 
 ### Start the native arm
 
-Build the native Release in the locked managed Pixi environment. Use a fresh `build/deepseek-v41` directory and enable both fused FlashMLA and the paged index. [DeepSeek build and offline inputs](../packages/model-deepseek-v41/docs/README.md#build-and-install)
+Build and install the native Release with standalone CUDA and native NCCL. Use the pinned CUTLASS archive or extracted headers and a fresh build directory. [Native build inputs](../packages/model-deepseek-v41/docs/README.md#build-and-install)
 
 ```bash
-host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build/deepseek-v41 \
-    --qwen=n --deepseek-v41=y --deepseek_v41_fused_attention=y \
-    --deepseek_v41_paged_index=y --cuda="$CONDA_PREFIX"'
-host xmake build -P . -y sglang-server
+build_dir="$PWD/build/deepseek-v41-agentx"
+install_prefix="$build_dir/install"
+export SGLANG_CUTLASS_ARCHIVE=/absolute/path/to/cutlass-4.9.0dev.tar.gz
+bash tools/build.sh --deepseek-v41 --offline --cuda /usr/local/cuda-13.4 \
+    --build-dir "$build_dir" --install-dir "$install_prefix"
 ```
 
-Retain `SHA256SUMS`, `source.sha256`, `vendor.sha256`, and `nvcc-version.txt` from `build/deepseek-v41/external/flashmla/`. Retain `SHA256SUMS` and `source.sha256` from `build/deepseek-v41/external/paged-index/` and `build/deepseek-v41/external/shifted-mhc/shifted_mhc.json`.
-
-Use the server and manifest from that build. Keep shared command-line arguments enabled in the generated manifest. Use four B200s that meet the [MegaMoE device and peer-atomic requirements](../packages/model-deepseek-v41/docs/README.md#runtime-path). Execute the launcher in one terminal. Save its command receipt and output.
+Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Save the server command, binary, manifest and plugin digests printed by the launcher. [Build and install wrapper](../tools/build.sh#L61-L99)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L75-L90)<!-- prefix: "serve_native" -->
 
 ```bash
 bash benchmarks/agentx/serve-hbm.sh native-deepseek-v41 17384 \
-    "$PWD/build/deepseek-v41/bin/sglang-server" "$PWD/build/deepseek-v41/bin/runtime.json"
+    "$install_prefix/bin/sglang-server" "$install_prefix/bin/runtime.json"
 ```
+
+Append `--eager` to measure the same native build with graph replay disabled. Record which mode the command requests.
 
 Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check that `state` is `active` and the intended plugins are loaded. Verify the model alias and context limit in `/v1/models`. Check the following values in `/server_info`.
 
@@ -101,8 +102,11 @@ Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check th
 | Model and cache | `tensor_parallel=1`, `ep_size=4`, `mtp_steps=5`, `resident_prefix_cache=true`, `dep_prefix_rewind_rows=140` |
 | Admission | `max_running_requests=64`, `dep_max_target_rows_per_rank=32768`, `dep_max_waiting_per_rank=64` |
 | Rank state | Four `internal_states` entries. Each has `effective_max_running_requests_per_dp=24`. |
+| Decode mode | For the graph launch, `eager=false` and `batch_cuda_graphs=true`. For `--eager`, `eager=true` and `batch_cuda_graphs=false`. |
 
 Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" -->
+
+For the graph launch, retain the `graph ready` and per-rank `graph memory` records before replay. They report capture time, memory use and counts for target, draft and verifier graphs. Save the first replay's `graph wave` records. They show actual rows, bucket size, padding and replay counts for each rank. To trace every wave in a diagnostic run, add `--trace-batches` to the emitted server command. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L182-L215)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L571-L613)<!-- prefix: "void Session" -->
 
 The default packed cache holds 56,552 pages per rank. Each page holds 256 tokens and uses 227,840 bytes, or 890 bytes per token for global KV and index data. Keep the startup and full-width model memory diagnostics with the run. They record the persistent cache and sliding-window allocations separately. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
 

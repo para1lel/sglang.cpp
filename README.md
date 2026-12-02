@@ -86,22 +86,24 @@ Use `--gpu-memory-utilization` to set a different fraction. [Native prefix cache
 
 ## Build and serve DeepSeek-V4.1-Flash
 
-Use the same `host` function and XMake setup from [Build on the project host](#build-on-the-project-host). Configure a separate build directory for the DeepSeek composition.
+Build with XMake, CUDA 13.4, the standalone NCCL development files and the pinned CUTLASS headers. Set `CUDA_ROOT`, `NCCL_ROOT` and `CUTLASS_ROOT` to their installation prefixes. The offline build installs the server, runtime manifest and native plugins together.
 
 ```bash
-host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build/deepseek-v41 \
-    --qwen=n --deepseek-v41=y --cuda="$CONDA_PREFIX"'
-host xmake build -P . -y sglang-server
+bash tools/build.sh --deepseek-v41 --offline \
+    --cuda "${CUDA_ROOT:?set the CUDA toolkit prefix}" \
+    --nccl-prefix "${NCCL_ROOT:?set the NCCL prefix}" \
+    --cutlass-prefix "${CUTLASS_ROOT:?set the CUTLASS prefix}" \
+    --build-dir build/deepseek-v41 --install-dir build/deepseek-v41/install
 ```
 
 Reserve four locally connected B200s. Set `GPU_UUIDS` to their comma-separated UUIDs in rank order. Start the server with the local DeepSeek checkpoint.
 
 ```bash
 CUDA_VISIBLE_DEVICES="${GPU_UUIDS:?set four reserved B200 UUIDs}" \
-    host ./build/deepseek-v41/bin/sglang-server \
-    --plugin-manifest ./build/deepseek-v41/bin/runtime.json \
+    ./build/deepseek-v41/install/bin/sglang-server \
+    --plugin-manifest ./build/deepseek-v41/install/bin/runtime.json \
     --checkpoint /data1/shared/dongwu.chen/DeepSeek-V4.1-Flash \
-    --tp 1 --dp 4 --ep 4 --eager --dep-mtp-steps 5
+    --tp 1 --dp 4 --ep 4 --dep-mtp-steps 5
 ```
 
 Wait for HTTP 200 from `http://127.0.0.1:17384/ready`. Check `/v1/models` for `DeepSeek-V4.1-Flash`. Send a streaming chat request from another shell.

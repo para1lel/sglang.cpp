@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/model_deepseek_v41/dspark/verifier.h"
+#include "sglang/ops/deepseek_v41.h"
 
 #include <cuda_runtime_api.h>
 
@@ -8,7 +9,7 @@
 
 namespace sglang::deepseek_v41 {
 
-struct Matrix;
+class Operators;
 
 inline constexpr int32_t draft_window = 128;
 
@@ -22,6 +23,16 @@ struct DraftMarkovWeights {
     const void* head;
 };
 
+struct DraftSamplingBatch {
+    float* logits;
+    const int32_t* anchors;
+    const DraftDraws* draws;
+    int32_t* tokens;
+    void* scratch;
+    const int32_t* active;
+    DraftMarkovWeights weights;
+};
+
 cudaError_t draft_context_inputs(const void* tap0, const void* tap1, const void* tap2,
                                  void* context, int32_t* positions, int64_t* slots, int32_t lane,
                                  int32_t first, int32_t rows, cudaStream_t stream);
@@ -31,10 +42,12 @@ cudaError_t draft_quantize_context(const void* input, float* quantized, int32_t 
                                    cudaStream_t stream);
 cudaError_t draft_project_context_kv(const float* input, Matrix weight, void* output, int32_t rows,
                                      cudaStream_t stream);
-cudaError_t draft_project_head(const void* input, Matrix head, float* output, int32_t rows,
-                               cudaStream_t stream);
-cudaError_t draft_markov(float* logits, const int32_t* previous, DraftMarkovWeights weights,
-                         int32_t rows, cudaStream_t stream);
+cudaError_t draft_project_head(const Operators& operators, const void* input, Matrix head,
+                               float* output, int32_t rows, cudaStream_t stream);
+cudaError_t draft_markov(const Operators& operators, float* logits, const int32_t* previous,
+                         DraftMarkovWeights weights, int32_t rows, cudaStream_t stream);
 cudaError_t draft_sample(float* logits, const DraftDraws* draws, int32_t* tokens, void* scratch,
                          int32_t rows, int32_t step, cudaStream_t stream);
+cudaError_t draft_sample_bucket(const DraftSamplingBatch& batch, int32_t bucket,
+                                cudaStream_t stream);
 }

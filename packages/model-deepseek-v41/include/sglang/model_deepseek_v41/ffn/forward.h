@@ -10,6 +10,8 @@
 
 namespace sglang::deepseek_v41 {
 
+class Operators;
+
 struct ExpertWeights {
     Matrix gate;
     Matrix up;
@@ -23,11 +25,9 @@ struct FfnWeights {
     int local_experts;
     ExpertWeights shared;
     int top_k;
-    const MegaMoeWeights* mega = nullptr;
 };
 
 class FfnStaging;
-class MegaMoeWorkspace;
 
 struct FfnWorkspace {
     FfnWorkspace();
@@ -44,12 +44,13 @@ struct FfnWorkspace {
     DeviceBuffer indices;
     DeviceBuffer outgoing;
     DeviceBuffer incoming;
-    DeviceBuffer expert_input;
     DeviceBuffer expert_weights;
     DeviceBuffer gate;
     DeviceBuffer up;
     std::unique_ptr<FfnStaging> staging;
-    std::unique_ptr<MegaMoeWorkspace> mega;
+    DeviceBuffer activation;
+    DeviceBuffer intermediate;
+    DeviceBuffer expert_output;
 };
 
 struct FfnRank {
@@ -60,6 +61,7 @@ struct FfnRank {
     int rows;
     const void* input;
     void* output;
+    const Operators* ops;
 };
 
 FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank);

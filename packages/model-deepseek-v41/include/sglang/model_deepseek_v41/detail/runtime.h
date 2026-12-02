@@ -3,6 +3,7 @@
 #include "sglang/decoder_constraint.h"
 #include "sglang/model_dep_batch_api.h"
 #include "sglang/model_deepseek_v41/checkpoint.h"
+#include "sglang/model_deepseek_v41/detail/operators.h"
 #include "sglang/parallel/dep_api.h"
 
 #include <array>
@@ -28,9 +29,11 @@ struct Settings {
 };
 
 struct Runtime {
-    Runtime(Settings config, SglangCapabilityV1 transport, uint64_t startup_time);
+    Runtime(Settings config, SglangCapabilityV1 transport, Operators native_ops,
+            uint64_t startup_time);
 
     Settings settings;
+    const Operators operators;
     const SglangDepV1& dep;
     void* dep_context;
     std::array<int, dep_ranks> devices;

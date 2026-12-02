@@ -1,5 +1,6 @@
 #include "sglang/ops/deepseek_v41.h"
 
+#include <algorithm>
 #include <cuda/ptx>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -14,6 +15,7 @@ constexpr int queries_per_tile = 4;
 constexpr int packed_words = index_width / 8;
 constexpr int rows_per_warp = 32;
 constexpr int scale_columns = tile_keys / rows_per_warp;
+constexpr int wide_key_workers = 592;
 
 struct alignas(512) IndexOperands {
     unsigned keys[tile_keys][packed_words];
@@ -59,11 +61,11 @@ __device__ PackedKey packed_key(IndexPlan plan, QuerySpan span, int32_t key) {
     }
     const auto page_offset = static_cast<int64_t>(span.page_offset) + (key / plan.page_rows);
     const int32_t page = plan.pages[page_offset];
-    if (page < 0) {
+    if (page < 0 || (plan.physical_page_count > 0 && page >= plan.physical_page_count)) {
         return {nullptr, 0x7f7f7f7fU};
     }
     const int64_t slot = (static_cast<int64_t>(page) * plan.page_rows) + (key % plan.page_rows);
-    if (!plan.paged64_keys) {
+    if (plan.paged64_keys == 0) {
         const auto* record =
             reinterpret_cast<const unsigned*>(plan.keys + (slot * index_row_bytes));
         return {record, record[packed_words]};
@@ -168,8 +170,10 @@ __device__ void store_scores(const IndexOperands& tiles, const __nv_bfloat16* we
     const unsigned lane_base = tmem + ((threadIdx.x / rows_per_warp) << 21);
     for (int32_t q = 0; q < tile.query_count; ++q) {
         const int32_t row = tile.first_query + q;
-        const int32_t width = restricted ? plan.candidate_count * candidate_block_width
-                                         : plan.spans[row].global_visible;
+        const int32_t visible = plan.spans[row].global_visible;
+        const int32_t width = restricted && visible > 0
+                                  ? plan.candidate_count * candidate_block_width
+                                  : min(visible, plan.score_stride);
         unsigned dots[query_heads];
         cuda::ptx::tcgen05_ld_32x32b(dots, lane_base + (q * query_heads));
         cuda::ptx::tcgen05_wait_ld();
@@ -190,6 +194,32 @@ __device__ void store_scores(const IndexOperands& tiles, const __nv_bfloat16* we
     }
 }
 
+struct ScoreOperands {
+    const unsigned* queries;
+    const __nv_bfloat16* weights;
+    IndexPlan plan;
+    float scale;
+};
+
+template <bool Restricted>
+__device__ void score_tile_range(IndexOperands& tiles, const ScoreOperands& input, QuerySpan span,
+                                 ScoreTile tile, unsigned tmem, MultiplyBarrier& barrier) {
+    stage_queries(tiles, input.queries, tile.first_query, tile.query_count);
+    const auto stride = static_cast<int32_t>(gridDim.x) * tile_keys;
+    for (; tile.first_key < tile.width; tile.first_key += stride) {
+        stage_keys(tiles, input.plan, span, tile);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            multiply(tiles, tmem, barrier, tile.query_count);
+        }
+        wait_for_multiply(barrier);
+        store_scores(tiles, input.weights, input.plan, tmem, tile, input.scale, Restricted);
+        __syncthreads();
+        barrier.phase ^= 1U;
+    }
+}
+
 template <bool Restricted>
 __global__ __launch_bounds__(tile_keys) void packed_score_kernel(const unsigned* queries,
                                                                  const __nv_bfloat16* weights,
@@ -202,6 +232,13 @@ __global__ __launch_bounds__(tile_keys) void packed_score_kernel(const unsigned*
     const int32_t begin = static_cast<int32_t>(blockIdx.y) * query_tile;
     const int32_t end = min(plan.rows, begin + query_tile);
     const int32_t first_key = static_cast<int32_t>(blockIdx.x) * tile_keys;
+    int32_t visible = 0;
+    for (int32_t row = begin; row < end; ++row) {
+        visible = max(visible, plan.spans[row].global_visible);
+    }
+    if (visible == 0 || (!Restricted && first_key >= min(visible, plan.score_stride))) {
+        return;
+    }
     const unsigned barrier_address = __cvta_generic_to_shared(&barrier);
     if (threadIdx.x == 0) {
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(barrier_address) : "memory");
@@ -211,7 +248,8 @@ __global__ __launch_bounds__(tile_keys) void packed_score_kernel(const unsigned*
         cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
     }
     __syncthreads();
-    uint32_t phase = 0;
+    MultiplyBarrier completion{.address = barrier_address, .phase = 0};
+    const ScoreOperands input{queries, weights, plan, scale};
     for (int32_t first = begin; first < end;) {
         QuerySpan span = plan.spans[first];
         int32_t next = first + 1;
@@ -220,8 +258,8 @@ __global__ __launch_bounds__(tile_keys) void packed_score_kernel(const unsigned*
                 span.global_visible = max(span.global_visible, plan.spans[next++].global_visible);
             }
         }
-        const int32_t width =
-            Restricted ? plan.candidate_count * candidate_block_width : span.global_visible;
+        const int32_t width = Restricted ? plan.candidate_count * candidate_block_width
+                                         : min(span.global_visible, plan.score_stride);
         if (first_key < width) {
             const ScoreTile tile{
                 .first_query = first,
@@ -229,18 +267,7 @@ __global__ __launch_bounds__(tile_keys) void packed_score_kernel(const unsigned*
                 .first_key = first_key,
                 .width = width,
             };
-            stage_keys(tiles, plan, span, tile);
-            stage_queries(tiles, queries, tile.first_query, tile.query_count);
-            const MultiplyBarrier completion{.address = barrier_address, .phase = phase};
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                multiply(tiles, tmem, completion, tile.query_count);
-            }
-            wait_for_multiply(completion);
-            store_scores(tiles, weights, plan, tmem, tile, scale, Restricted);
-            __syncthreads();
-            phase ^= 1U;
+            score_tile_range<Restricted>(tiles, input, span, tile, tmem, completion);
         }
         first = next;
     }
@@ -261,8 +288,9 @@ void detail::launch_index_mxfp4(const uint8_t* queries, const void* weights, Ind
             <<<dim3(key_tiles, plan.rows), tile_keys, 0, stream>>>(data, head_weights, plan, scale);
     } else {
         const int32_t query_tiles = (plan.rows + queries_per_tile - 1) / queries_per_tile;
-        packed_score_kernel<false><<<dim3(key_tiles, query_tiles), tile_keys, 0, stream>>>(
-            data, head_weights, plan, scale);
+        const int32_t workers = std::min(key_tiles, wide_key_workers);
+        packed_score_kernel<false>
+            <<<dim3(workers, query_tiles), tile_keys, 0, stream>>>(data, head_weights, plan, scale);
     }
 }
 

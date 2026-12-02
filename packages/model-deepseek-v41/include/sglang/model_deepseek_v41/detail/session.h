@@ -90,12 +90,18 @@ class Session {
     void quiesce();
 
   private:
+    void prepare_graphs();
     void prepare_rank(RankWave& wave, const SglangModelDepRankPlanV1& plan, DraftModel* draft);
     static void build_rows(RankWave& wave, bool allow_trim);
     void score_prompt(int32_t rank, const WaveLane& lane);
-    void launch_scores(uint64_t wave_id, int32_t rank, RankWave& wave, DraftModel* draft);
+    void launch_scores(uint64_t wave_id, int32_t rank, RankWave& wave, DraftModel* draft,
+                       bool graph_eligible);
     std::vector<Output> consume_rank(int32_t rank, const RankWave& wave, DraftModel* draft);
     void finish_wave();
+    void trace_graphs(uint64_t wave_id, bool eligible,
+                      const std::array<TargetGraphRun, dep_ranks>& runs,
+                      const std::array<DraftModel*, dep_ranks>& drafts,
+                      const std::array<std::vector<Output>, dep_ranks>& results);
     Output prefill(const WaveLane& lane, std::span<const float> logits,
                    std::optional<int32_t> sampled);
     Output decode(const WaveLane& lane, const RankWave& wave, DraftModel* draft,
@@ -117,6 +123,7 @@ class Session {
     std::array<RankWave, dep_ranks> waves_;
     std::array<bool, dep_ranks> first_wave_reported_{};
     std::array<bool, dep_ranks> full_width_reported_{};
+    bool graph_replay_reported_ = false;
     Sampler sampler_;
     std::vector<float> target_probabilities_;
     uint64_t admissions_ = 0;

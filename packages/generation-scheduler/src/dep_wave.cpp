@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <iostream>
 #include <stdexcept>
+#include <string>
 
 namespace sglang::server {
 namespace {
@@ -217,8 +219,10 @@ void DepService::State::run_wave(std::unique_lock<std::mutex>& lock, DepModel& m
     ++waves;
     if (profile && profile_epoch == take_profile && profile->steps.size() < profile_limit)
         profile->steps.push_back({elapsed, wave.width, wave.prefill_rows, wave.decode_lanes});
+    const bool trace = options.config.trace_batches != 0;
     for (const auto& plan : wave.plans) {
         auto& metrics = ranks[plan.rank].counters;
+        const auto accepted_before = trace ? metrics.accepted_draft_rows : 0;
         if (plan.lane_count == 0) {
             ++metrics.dummy_waves;
             metrics.dummy_wave_ns += elapsed;
@@ -230,6 +234,11 @@ void DepService::State::run_wave(std::unique_lock<std::mutex>& lock, DepModel& m
             rows += elapsed_rows(lane, result);
         }
         metrics.max_target_rows_observed = std::max(metrics.max_target_rows_observed, rows);
+        if (trace) {
+            std::cerr << ("verification result wave=" + std::to_string(waves) +
+                          " rank=" + std::to_string(plan.rank) + " accepted_draft_tokens=" +
+                          std::to_string(metrics.accepted_draft_rows - accepted_before) + '\n');
+        }
     }
     if (std::ranges::all_of(wave.rows, [](int rows) { return rows > 0; }))
         ++all_ranks_active_waves;

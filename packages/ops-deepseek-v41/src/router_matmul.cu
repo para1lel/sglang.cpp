@@ -3,8 +3,14 @@
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
 #include <mma.h>
+#include <optional>
 
 namespace sglang::deepseek_v41 {
+namespace bf16_projection {
+std::optional<cudaError_t> launch(const void* input, Matrix weight, void* output, int32_t rows,
+                                  Scalar output_type, cudaStream_t stream);
+}
+
 namespace {
 
 constexpr int half = 16;
@@ -126,6 +132,12 @@ template <int Rows> void launch(Projection projection, Scalar type, cudaStream_t
 
 cudaError_t linear_bf16(const void* input, Matrix weight, void* output, int32_t rows,
                         Scalar output_type, cudaStream_t stream) {
+    if (weight.rows >= 512) {
+        if (const auto status =
+                bf16_projection::launch(input, weight, output, rows, output_type, stream)) {
+            return *status;
+        }
+    }
     const auto pointers = reinterpret_cast<uintptr_t>(input) |
                           reinterpret_cast<uintptr_t>(weight.data) |
                           reinterpret_cast<uintptr_t>(output);

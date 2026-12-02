@@ -1,6 +1,6 @@
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 
-#include "sglang/ops/deepseek_v41.h"
+#include "sglang/model_deepseek_v41/detail/operators.h"
 
 #include <cuda/std/array>
 #include <cuda_bf16.h>
@@ -108,13 +108,13 @@ template <int Groups> void launch(HeadProjection data, cudaStream_t stream) {
 
 }
 
-cudaError_t draft_project_head(const void* input, Matrix head, float* output, int32_t rows,
-                               cudaStream_t stream) {
+cudaError_t draft_project_head(const Operators& operators, const void* input, Matrix head,
+                               float* output, int32_t rows, cudaStream_t stream) {
     if (rows <= 32 || rows > 120 || head.format != WeightFormat::bf16 || head.cols != width ||
         head.rows != vocab || reinterpret_cast<uintptr_t>(input) % alignof(unsigned) != 0 ||
         reinterpret_cast<uintptr_t>(head.data) % alignof(unsigned) != 0 ||
         reinterpret_cast<uintptr_t>(output) % alignof(float2) != 0) {
-        return linear(input, head, output, rows, Scalar::bf16, Scalar::fp32, stream);
+        return operators.linear(input, head, output, rows, Scalar::bf16, Scalar::fp32, stream);
     }
     const HeadProjection data{
         static_cast<const __nv_bfloat16*>(input),
@@ -133,5 +133,4 @@ cudaError_t draft_project_head(const void* input, Matrix head, float* output, in
     }
     return cudaGetLastError();
 }
-
 }

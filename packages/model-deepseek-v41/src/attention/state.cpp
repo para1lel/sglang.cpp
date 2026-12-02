@@ -85,10 +85,10 @@ int32_t attention_projection_tile_rows(int32_t rows) noexcept {
                                                      : attention_tile_rows;
 }
 
-TargetAttentionState::TargetAttentionState(const RankWeights& weights, int32_t active_slots,
-                                           int32_t tokens, int32_t capacity, cublasContext* handle)
-    : device(weights.device()), page_tokens(tokens), page_capacity(capacity),
-      projection_handle(handle), wide_projection(device) {
+TargetAttentionState::TargetAttentionState(const RankWeights& weights, const Operators& ops,
+                                           int32_t active_slots, int32_t tokens, int32_t capacity)
+    : device(weights.device()), page_tokens(tokens), page_capacity(capacity), operators(ops),
+      wide_projection(device) {
     if (active_slots <= 0 || tokens <= 0 || tokens % 2 != 0 || capacity <= 0)
         throw std::invalid_argument("Invalid target attention cache geometry");
     const DeviceGuard guard(device);
@@ -137,12 +137,7 @@ void TargetAttentionState::reserve() {
     work.query_b.reserve(device, query_tile * query_heads * head_width * bf16_bytes);
     work.projection_packed.reserve(device, projection_tile * hidden_width);
     work.projection_scales.reserve(device, projection_tile * (hidden_width / 32));
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    reserve_fused(rows, tile);
-#else
-    work.attended.reserve(device, std::max(rows, tile * query_heads) * head_width * bf16_bytes);
-    work.output_a.reserve(device, tile * output_groups * output_rank * bf16_bytes);
-#endif
+    reserve_attention(rows);
     work.latent.reserve(device, fresh_rows * head_width * bf16_bytes);
     work.compressor_values.reserve(device, fresh_rows * head_width * sizeof(float));
     work.pair_gates.reserve(device, pair_rows * head_width * sizeof(float));
@@ -154,36 +149,30 @@ void TargetAttentionState::reserve() {
     work.index_vectors.reserve(device, index_rows * index_width * bf16_bytes);
     work.index_queries.reserve(device, tile * index_heads * index_row_bytes);
     work.index_weights.reserve(device, tile * index_heads * bf16_bytes);
-    const auto max_visible = static_cast<size_t>(plan.max_visible[0]);
-    const auto score_stride = std::max(
-        max_visible, static_cast<size_t>(plan.max_candidate_width()) * candidate_block_width);
-    const auto score_elements =
-        std::min(tile * score_stride, static_cast<size_t>(index_score_elements));
-    work.scores.reserve(device, score_elements * sizeof(float));
-    if (score_elements != 0)
-        work.selection_scratch.reserve(
-            device, index_selection_scratch_bytes(static_cast<int32_t>(tile),
-                                                  static_cast<int32_t>(score_elements)));
+    const auto max_visible = plan.max_visible[0];
+    if (max_visible != 0) {
+        const auto count = static_cast<int32_t>(tile);
+        const auto bytes = std::max(operators.index_workspace(count, max_visible, false),
+                                    operators.index_workspace(count, max_visible, true));
+        work.index_scratch.reserve(device, bytes);
+    }
     work.selected.reserve(device, rows *
-                                      std::min(max_visible, static_cast<size_t>(max_index_topk)) *
+                                      static_cast<size_t>(std::min(max_visible, max_index_topk)) *
                                       sizeof(int32_t));
     work.candidates.reserve(device, queries(candidate_layer).candidate_elements * sizeof(int32_t));
-#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
-    reserve_paged_index();
-#endif
 }
 
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
 int32_t attention_output_tile_rows(size_t rows) noexcept {
     constexpr size_t minimum_prefill_rows = 4096;
     constexpr int32_t prefill_output_tile_rows = 1024;
     return rows >= minimum_prefill_rows ? prefill_output_tile_rows : attention_tile_rows;
 }
 
-void TargetAttentionState::reserve_fused(size_t rows, size_t tile) {
+void TargetAttentionState::reserve_attention(size_t rows) {
     const auto attended_width = query_heads * head_width;
     const auto projected_width = output_groups * output_rank;
     constexpr int32_t block_width = 32;
+    const auto tile = std::min(rows, static_cast<size_t>(attention_tile_rows));
     const auto output_tile = std::min(rows, static_cast<size_t>(attention_output_tile_rows(rows)));
     work.attended.reserve(device,
                           std::max(rows * head_width * bf16_bytes, output_tile * attended_width));
@@ -193,26 +182,9 @@ void TargetAttentionState::reserve_fused(size_t rows, size_t tile) {
     for (auto& buffer : work.rotary_rows)
         buffer.reserve(device, rows * rotary_width * sizeof(float));
     const auto top_k = std::min(max_index_topk, plan.max_visible[0]);
-    size_t scratch_bytes = 0;
-    if (!gather.pages.host.empty()) {
-        const auto count = static_cast<int32_t>(tile);
-        const auto bank_rows =
-            gather.pages.host.size() * page_tokens + gather.ring_rows.host.size() + rows;
-        const auto bank_bytes = bank_rows * head_width * bf16_bytes;
-        work.fused_scratch.reserve(
-            device, std::max(bank_bytes + flashmla_gathered_workspace(count, top_k),
-                             flashmla_fused_workspace(count, 0, FlashMlaMode::prefill)));
-        return;
-    }
-    int32_t start = 0;
-    for (const auto& range : plan.mode_ranges) {
-        const auto count = std::min(static_cast<int32_t>(tile), range.end - start);
-        scratch_bytes = std::max(scratch_bytes, flashmla_fused_workspace(count, top_k, range.mode));
-        start = range.end;
-    }
-    work.fused_scratch.reserve(device, scratch_bytes);
+    work.attention_scratch.reserve(
+        device, operators.sparse_attention_workspace(static_cast<int32_t>(tile), top_k));
 }
-#endif
 
 const float* TargetAttentionState::frequencies(int32_t owner) const noexcept {
     return static_cast<const float*>(rope_frequencies.data()) + (owner >= 0 ? rotary_width / 2 : 0);
@@ -229,23 +201,12 @@ uint8_t* TargetAttentionState::staged_window_at(int32_t layer) const noexcept {
 }
 
 size_t AttentionWorkspace::device_bytes() const noexcept {
-    const auto bytes = ring.size() + window.size() + staged_window.size() + query_a.size() +
-                       query_b.size() + projection_packed.size() + projection_scales.size() +
-                       attended.size() + output_a.size() + latent.size() +
-                       compressor_values.size() + pair_gates.size() + index_vectors.size() +
-                       index_queries.size() + index_weights.size() + scores.size() +
-                       selection_scratch.size() + selected.size() + candidates.size();
-#ifdef SGLANG_DEEPSEEK_V41_PAGED_INDEX
-    const auto index_bytes = bytes + paged_index_scratch.size();
-#else
-    const auto index_bytes = bytes;
-#endif
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    return index_bytes + rotary_rows[0].size() + rotary_rows[1].size() + fused_scratch.size() +
-           attended_scales.size() + output_a_scales.size();
-#else
-    return index_bytes;
-#endif
+    return ring.size() + window.size() + staged_window.size() + query_a.size() + query_b.size() +
+           projection_packed.size() + projection_scales.size() + attended.size() + output_a.size() +
+           latent.size() + compressor_values.size() + pair_gates.size() + index_vectors.size() +
+           index_queries.size() + index_weights.size() + index_scratch.size() + selected.size() +
+           candidates.size() + rotary_rows[0].size() + rotary_rows[1].size() +
+           attention_scratch.size() + attended_scales.size() + output_a_scales.size();
 }
 
 AttentionMemory TargetAttentionState::memory() const noexcept {
@@ -258,27 +219,27 @@ AttentionMemory TargetAttentionState::memory() const noexcept {
 size_t TargetAttentionState::device_bytes() const noexcept {
     auto bytes = rope_frequencies.size() + work.device_bytes() + plan.device_bytes() +
                  upper.device_bytes() + cut_spans.device.size() + wide_projection.device_bytes();
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
-    bytes += gather.pages.device.size() + gather.page_slots.device.size() +
-             gather.ring_rows.device.size();
-#endif
     for (const auto& owner : owners)
         bytes += owner.global.size() + owner.keys.size() + owner.saved.size() +
                  owner.saved_gates.size() + owner.tail.size() + owner.tail_gates.size();
     return bytes;
 }
 
-TargetAttention::TargetAttention(const RankWeights& weights, int32_t active_slots,
-                                 int32_t page_tokens, int32_t page_capacity,
-                                 cublasContext* projection_handle)
-    : state_(std::make_unique<TargetAttentionState>(weights, active_slots, page_tokens,
-                                                    page_capacity, projection_handle)) {
+TargetAttention::TargetAttention(const RankWeights& weights, const Operators& operators,
+                                 int32_t active_slots, int32_t page_tokens, int32_t page_capacity)
+    : state_(std::make_unique<TargetAttentionState>(weights, operators, active_slots, page_tokens,
+                                                    page_capacity)) {
 }
 
 TargetAttention::~TargetAttention() = default;
 
-void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream) {
-    state_->prepare(lanes, stream);
+void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream,
+                              int32_t graph_rows) {
+    state_->prepare(lanes, stream, graph_rows);
+}
+
+uint64_t TargetAttention::graph_generation() const noexcept {
+    return state_->device_bytes();
 }
 
 const int32_t* TargetAttention::positions() const noexcept {
@@ -299,7 +260,7 @@ void TargetAttention::write_upper_prefill_cache(const void* input, cudaStream_t 
 
 void TargetAttention::forward_layer(int32_t layer, const void* input, void* output,
                                     cudaStream_t stream) {
-    state_->forward(layer, input, output, stream);
+    state_->forward(layer, {input, output}, stream);
 }
 
 void TargetAttention::commit(std::span<const int32_t> committed_ends, cudaStream_t stream) {

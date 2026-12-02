@@ -1,7 +1,7 @@
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 
 #include "sglang/model_deepseek_v41/checkpoint.h"
-#include "sglang/ops/deepseek_v41.h"
+#include "sglang/model_deepseek_v41/detail/operators.h"
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
@@ -42,9 +42,22 @@ struct SamplingWorkspace {
     int32_t* greedy;
 };
 
+struct SamplingRows {
+    const int32_t* active = nullptr;
+    int32_t step = 0;
+};
+
+__device__ int32_t active_rows(SamplingRows shape, int32_t fallback) {
+    return shape.active == nullptr ? fallback : *shape.active;
+}
+
+__device__ int64_t first_row(SamplingRows shape) {
+    return static_cast<int64_t>(shape.step) * active_rows(shape, 0);
+}
+
 template <int32_t Rows>
 __global__ __launch_bounds__(threads) void markov_tile(float* logits, MarkovInput input,
-                                                       int32_t rows) {
+                                                       int32_t bucket, SamplingRows shape) {
     constexpr int32_t tokens_per_block = threads / warp_width;
     const auto thread = static_cast<int32_t>(threadIdx.x);
     if (thread < 0 || thread >= threads) {
@@ -54,6 +67,14 @@ __global__ __launch_bounds__(threads) void markov_tile(float* logits, MarkovInpu
         (static_cast<int32_t>(blockIdx.x) * tokens_per_block) + (thread / warp_width);
     const auto lane = thread % warp_width;
     const auto first = static_cast<int32_t>(blockIdx.y) * Rows;
+    const int32_t rows = active_rows(shape, bucket);
+    if (first >= rows) {
+        return;
+    }
+    logits += first_row(shape) * vocabulary;
+    if (shape.step > 0) {
+        input.previous += (static_cast<int64_t>(shape.step) - 1) * rows;
+    }
     __shared__ __nv_bfloat16 embeddings[Rows][markov_rank];
     bool valid[Rows]{};
 #pragma unroll
@@ -88,13 +109,16 @@ __global__ __launch_bounds__(threads) void markov_tile(float* logits, MarkovInpu
     }
 }
 
-__global__ void tile_maximum(const float* logits, float* maxima) {
+__global__ void tile_maximum(const float* logits, float* maxima, SamplingRows shape) {
     const auto row = static_cast<int32_t>(blockIdx.y);
+    if (shape.active != nullptr && row >= *shape.active) {
+        return;
+    }
     const auto tile = static_cast<int32_t>(blockIdx.x);
     const auto begin = tile * tokens_per_tile;
     const auto end = min(begin + tokens_per_tile, vocabulary);
     const auto thread = static_cast<int32_t>(threadIdx.x);
-    const auto* values = logits + (static_cast<int64_t>(row) * vocabulary);
+    const auto* values = logits + ((first_row(shape) + row) * vocabulary);
     __shared__ MaxReduce::TempStorage scratch;
     float maximum = -CUDART_INF_F;
     for (int32_t token = begin + thread; token < end; token += threads) {
@@ -115,15 +139,19 @@ __device__ float row_maximum(const float* maxima, int32_t thread) {
 }
 
 __global__ __launch_bounds__(threads) void weight_prefixes(float* logits, const DraftDraws* draws,
-                                                           SamplingWorkspace workspace) {
+                                                           SamplingWorkspace workspace,
+                                                           SamplingRows shape) {
     const auto row = static_cast<int64_t>(blockIdx.y);
+    if (shape.active != nullptr && row >= *shape.active) {
+        return;
+    }
     const auto group = static_cast<int32_t>(blockIdx.x);
     const auto thread = static_cast<int32_t>(threadIdx.x);
     if (thread < 0 || thread >= threads) {
         __builtin_unreachable();
     }
     const auto first = group * stripes_per_tile;
-    auto* weights = logits + (row * vocabulary);
+    auto* weights = logits + ((first_row(shape) + row) * vocabulary);
     const double temperature = draws[row].temperature;
     const float maximum = row_maximum(&workspace.maxima[row * tiles], thread);
     if (!isfinite(maximum)) {
@@ -166,13 +194,18 @@ __global__ __launch_bounds__(threads) void weight_prefixes(float* logits, const 
 __global__ __launch_bounds__(threads) void select_token(const float* logits,
                                                         const DraftDraws* draws,
                                                         SamplingWorkspace workspace,
-                                                        int32_t* tokens, int32_t step) {
+                                                        int32_t* tokens, int32_t step,
+                                                        SamplingRows shape) {
     const auto row = static_cast<int64_t>(blockIdx.x);
+    if (shape.active != nullptr && row >= *shape.active) {
+        return;
+    }
+    tokens += first_row(shape);
     const auto thread = static_cast<int32_t>(threadIdx.x);
     if (thread < 0 || thread >= threads) {
         __builtin_unreachable();
     }
-    const auto* weights = logits + (row * vocabulary);
+    const auto* weights = logits + ((first_row(shape) + row) * vocabulary);
     __shared__ TokenReduce::TempStorage token_scratch;
     __shared__ MassScan::TempStorage mass_scratch;
     __shared__ double stripe_ends[threads];
@@ -225,10 +258,29 @@ __global__ __launch_bounds__(threads) void select_token(const float* logits,
     }
 }
 
+SamplingWorkspace sampling_workspace(void* scratch, int32_t rows) {
+    const auto count = static_cast<int64_t>(rows);
+    auto* cumulative = static_cast<double*>(scratch);
+    auto* maxima = reinterpret_cast<float*>(cumulative + (count * threads * prefixes));
+    return {
+        .cumulative = cumulative,
+        .maxima = maxima,
+        .greedy = reinterpret_cast<int32_t*>(maxima + (count * tiles)),
+    };
 }
 
-cudaError_t draft_markov(float* logits, const int32_t* previous, DraftMarkovWeights weights,
-                         int32_t rows, cudaStream_t stream) {
+void sample_step(float* logits, const DraftDraws* draws, int32_t* tokens,
+                 SamplingWorkspace workspace, int32_t bucket, int32_t step, SamplingRows shape,
+                 cudaStream_t stream) {
+    tile_maximum<<<dim3(tiles, bucket), threads, 0, stream>>>(logits, workspace.maxima, shape);
+    weight_prefixes<<<dim3(threads / stripes_per_tile, bucket), threads, 0, stream>>>(
+        logits, draws, workspace, shape);
+    select_token<<<bucket, threads, 0, stream>>>(logits, draws, workspace, tokens, step, shape);
+}
+}
+
+cudaError_t draft_markov(const Operators& operators, float* logits, const int32_t* previous,
+                         DraftMarkovWeights weights, int32_t rows, cudaStream_t stream) {
     constexpr int32_t tokens_per_block = threads / warp_width;
     constexpr int32_t rows_per_tile = 4;
     static_assert(vocabulary % tokens_per_block == 0);
@@ -238,32 +290,50 @@ cudaError_t draft_markov(float* logits, const int32_t* previous, DraftMarkovWeig
         .previous = previous,
     };
     if (rows == 1) {
-        markov_tile<1><<<vocabulary / tokens_per_block, threads, 0, stream>>>(logits, input, rows);
+        markov_tile<1>
+            <<<vocabulary / tokens_per_block, threads, 0, stream>>>(logits, input, rows, {});
     } else if (rows < rows_per_tile - 1) {
-        return dspark_markov(logits, previous, weights.embed, weights.head, logits, rows,
-                             vocabulary, markov_rank, stream);
+        return operators.dspark_markov(logits, previous, weights.embed, weights.head, logits, rows,
+                                       vocabulary, markov_rank, stream);
     } else {
         const dim3 grid(vocabulary / tokens_per_block, (rows + rows_per_tile - 1) / rows_per_tile);
-        markov_tile<rows_per_tile><<<grid, threads, 0, stream>>>(logits, input, rows);
+        markov_tile<rows_per_tile><<<grid, threads, 0, stream>>>(logits, input, rows, {});
     }
     return cudaGetLastError();
 }
 
 cudaError_t draft_sample(float* logits, const DraftDraws* draws, int32_t* tokens, void* scratch,
                          int32_t rows, int32_t step, cudaStream_t stream) {
-    const auto count = static_cast<int64_t>(rows);
-    auto* cumulative = static_cast<double*>(scratch);
-    auto* maxima = reinterpret_cast<float*>(cumulative + (count * threads * prefixes));
-    const SamplingWorkspace workspace{
-        .cumulative = cumulative,
-        .maxima = maxima,
-        .greedy = reinterpret_cast<int32_t*>(maxima + (count * tiles)),
-    };
-    tile_maximum<<<dim3(tiles, rows), threads, 0, stream>>>(logits, maxima);
-    weight_prefixes<<<dim3(threads / stripes_per_tile, rows), threads, 0, stream>>>(logits, draws,
-                                                                                    workspace);
-    select_token<<<rows, threads, 0, stream>>>(logits, draws, workspace, tokens, step);
+    constexpr SamplingRows shape{};
+    sample_step(logits, draws, tokens, sampling_workspace(scratch, rows), rows, step, shape,
+                stream);
     return cudaGetLastError();
 }
 
+cudaError_t draft_sample_bucket(const DraftSamplingBatch& batch, int32_t bucket,
+                                cudaStream_t stream) {
+    constexpr int32_t tokens_per_block = threads / warp_width;
+    constexpr int32_t rows_per_tile = 4;
+    const auto workspace = sampling_workspace(batch.scratch, bucket);
+    for (int32_t step = 0; step < draft_block_size; ++step) {
+        const MarkovInput input{
+            .embed = static_cast<const __nv_bfloat16*>(batch.weights.embed),
+            .head = static_cast<const __nv_bfloat16*>(batch.weights.head),
+            .previous = step == 0 ? batch.anchors : batch.tokens,
+        };
+        const SamplingRows shape{batch.active, step};
+        if (bucket < rows_per_tile - 1) {
+            const dim3 grid(vocabulary / tokens_per_block, bucket);
+            markov_tile<1><<<grid, threads, 0, stream>>>(batch.logits, input, bucket, shape);
+        } else {
+            const dim3 grid(vocabulary / tokens_per_block,
+                            (bucket + rows_per_tile - 1) / rows_per_tile);
+            markov_tile<rows_per_tile>
+                <<<grid, threads, 0, stream>>>(batch.logits, input, bucket, shape);
+        }
+        sample_step(batch.logits, batch.draws, batch.tokens, workspace, bucket, step, shape,
+                    stream);
+    }
+    return cudaGetLastError();
+}
 }

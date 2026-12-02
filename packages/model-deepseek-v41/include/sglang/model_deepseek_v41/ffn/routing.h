@@ -26,7 +26,6 @@ struct RankRoutePlan {
     std::vector<int32_t> slots;
     int outgoing_rows;
     int incoming_rows;
-    int vector_jobs;
     int tensor_jobs;
 };
 

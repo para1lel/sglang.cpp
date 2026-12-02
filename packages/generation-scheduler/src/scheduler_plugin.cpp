@@ -214,7 +214,7 @@ const void* validate_model(SglangCapabilityV1 model, SglangCapabilityV1 batch) {
     const void* instance = model_api.instance_identity(model.context);
     if (instance == nullptr || instance != api.instance_identity(batch.context))
         throw std::invalid_argument("Model and model batch capabilities must share one instance");
-    if (api.struct_size >= sizeof(SglangModelDepBatchV1)) {
+    if (api.struct_size >= offsetof(SglangModelDepBatchV1, capabilities)) {
         const auto& dep = *static_cast<const SglangModelDepBatchV1*>(batch.api);
         if (api.backend == nullptr || api.session_release == nullptr ||
             dep.session_create_dep == nullptr || dep.admit_rank == nullptr ||

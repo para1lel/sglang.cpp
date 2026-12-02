@@ -3,6 +3,7 @@
 #include "sglang/generation_scheduler/detail/batch_abi.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <stdexcept>
 
 namespace sglang::server {
@@ -11,7 +12,7 @@ SchedulerService::SchedulerService(const SchedulerOptions& options, SchedulerPro
     : config_(options.config), providers_(providers) {
     const auto model = providers.model;
     const auto& api = *static_cast<const SglangModelBatchV1*>(model.api);
-    if (api.struct_size < sizeof(SglangModelDepBatchV1)) {
+    if (api.struct_size < offsetof(SglangModelDepBatchV1, capabilities)) {
         if (config_.max_active > decoder_batch_max_lanes ||
             config_.mtp_steps > decoder_max_mtp_steps)
             throw std::invalid_argument("Invalid model batch scheduler limits");
@@ -28,9 +29,15 @@ SchedulerService::SchedulerService(const SchedulerOptions& options, SchedulerPro
     config_.pp_size = backend.pp_size;
     config_.max_active = options.frontend_explicit ? config_.max_active : 64;
     config_.max_num_batched_tokens = options.dep.max_target_rows;
-    config_.eager = 1;
+    const auto& dep = *static_cast<const SglangModelDepBatchV1*>(model.api);
+    const bool graph_supported =
+        api.struct_size >= sizeof(dep) && (dep.capabilities & SGLANG_MODEL_DEP_DECODE_GRAPHS) != 0;
+    config_.eager = static_cast<int32_t>(config_.eager != 0 || !graph_supported);
     config_.mtp_steps = options.dep.mtp_steps;
-    dep_ = std::make_unique<DepService>(providers, options);
+    auto resolved = options;
+    resolved.config = config_;
+    resolved.dep.cuda_graphs = static_cast<int32_t>(config_.eager == 0);
+    dep_ = std::make_unique<DepService>(providers, resolved);
 }
 
 void SchedulerService::begin(int slot) {

@@ -3,6 +3,7 @@
 #include "sglang/model_deepseek_v41/device.h"
 
 #include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -59,6 +60,16 @@ void report_memory(const Runtime& runtime, int rank, const char* phase, size_t r
                   " hbm_free_bytes=" + std::to_string(free) + '\n');
 }
 
+std::array<size_t, dep_ranks> free_graph_memory(const Runtime& runtime) {
+    std::array<size_t, dep_ranks> free{};
+    for (int rank = 0; rank < dep_ranks; ++rank) {
+        const DeviceGuard guard(runtime.devices[rank]);
+        size_t capacity = 0;
+        check_cuda(cudaMemGetInfo(&free[rank], &capacity), "Read DeepSeek graph memory");
+    }
+    return free;
+}
+
 SglangModelDepOptionsV1 validate_options(const Runtime& runtime,
                                          const SglangModelDepOptionsV1& options) {
     if (options.page_tokens != SGLANG_MODEL_DEP_PAGE_TOKENS || options.page_capacity < 1 ||
@@ -66,8 +77,9 @@ SglangModelDepOptionsV1 validate_options(const Runtime& runtime,
         options.max_lanes > lane_limit || options.max_target_rows < 1 ||
         options.max_target_rows > row_limit ||
         (options.mtp_steps != 0 && options.mtp_steps != draft_block_size) ||
-        options.mtp_steps > runtime.settings.draft_steps || options.cuda_graphs != 0)
-        throw std::invalid_argument("Invalid eager DeepSeek DEP model session options");
+        options.mtp_steps > runtime.settings.draft_steps ||
+        (options.cuda_graphs != 0 && options.cuda_graphs != 1))
+        throw std::invalid_argument("Invalid DeepSeek DEP model session options");
     return options;
 }
 
@@ -155,14 +167,53 @@ void Group::quiesce() const {
 
 Session::Session(Runtime& runtime, const SglangModelDepOptionsV1& options)
     : runtime_(runtime), options_(validate_options(runtime, options)), group_(runtime),
-      model_(runtime.checkpoint, runtime.tokenizer, runtime.dep, group_.get(), options_.max_lanes,
-             options_.page_tokens, options_.page_capacity, options_.max_target_rows,
-             options_.mtp_steps != 0),
+      model_(runtime.checkpoint, runtime.tokenizer, runtime.operators, runtime.dep, group_.get(),
+             options_.max_lanes, options_.page_tokens, options_.page_capacity,
+             options_.max_target_rows, options_.mtp_steps != 0),
       seed_(std::random_device{}()), bytes_(model_.device_bytes()) {
     for (auto& rank : requests_)
         rank.resize(options_.max_lanes);
+    if (options_.cuda_graphs != 0)
+        prepare_graphs();
     for (int rank = 0; rank < dep_ranks; ++rank)
         report_memory(runtime_, rank, "ready", 0, options_, model_.attention_memory(rank));
+}
+
+void Session::prepare_graphs() {
+    const auto free_before = free_graph_memory(runtime_);
+    const size_t bytes_before = model_.device_bytes();
+    const auto start = std::chrono::steady_clock::now();
+    const int32_t rows =
+        std::min(options_.max_target_rows, options_.max_lanes * (options_.mtp_steps + 1));
+    const auto runs = model_.prepare_decode_graphs(rows);
+    const auto drafts = model_.draft();
+    for (auto* draft : drafts) {
+        if (draft != nullptr)
+            draft->prepare_graphs();
+    }
+    model_.synchronize();
+    const auto free_after = free_graph_memory(runtime_);
+    const size_t bytes_after = model_.device_bytes();
+    bytes_.store(bytes_after);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    std::cerr << ("DeepSeek-V4.1-Flash graph ready max_rows=" + std::to_string(rows) +
+                  " capture_us=" + std::to_string(elapsed) +
+                  " device_bytes_before=" + std::to_string(bytes_before) +
+                  " device_bytes_after=" + std::to_string(bytes_after) + '\n');
+    for (int rank = 0; rank < dep_ranks; ++rank) {
+        const auto stats =
+            drafts[rank] != nullptr ? drafts[rank]->graph_stats() : DraftGraphStats{};
+        std::cerr << ("DeepSeek-V4.1-Flash graph memory rank=" + std::to_string(rank) +
+                      " hbm_free_before=" + std::to_string(free_before[rank]) +
+                      " hbm_free_after=" + std::to_string(free_after[rank]) +
+                      " target_captures=" + std::to_string(runs[rank].captured_segments) +
+                      " target_resident=" + std::to_string(runs[rank].resident_segments) +
+                      " draft_captures=" + std::to_string(stats.proposal_captures) +
+                      " verification_captures=" + std::to_string(stats.verification_captures) +
+                      '\n');
+    }
 }
 
 Session::~Session() {
@@ -328,7 +379,8 @@ void RankWave::route_scores(WaveLane& lane, size_t offset, bool device_sampling)
         host_ranges.push_back({offset, lane.score_count});
 }
 
-void Session::launch_scores(uint64_t wave_id, int32_t rank, RankWave& wave, DraftModel* draft) {
+void Session::launch_scores(uint64_t wave_id, int32_t rank, RankWave& wave, DraftModel* draft,
+                            bool graph_eligible) {
     wave.begin_scores();
     auto& indices = wave.score_indices;
     for (auto& lane : wave.lanes) {
@@ -349,7 +401,7 @@ void Session::launch_scores(uint64_t wave_id, int32_t rank, RankWave& wave, Draf
     auto* const logits = model_.launch_logits(rank, indices, wave.host_ranges, wave.samples,
                                               !wave.verifications.empty());
     if (!wave.verifications.empty())
-        draft->launch_verification(logits, wave.verifications);
+        draft->launch_verification(logits, wave.verifications, graph_eligible);
     if (runtime_.settings.trace_batches)
         trace_verification(wave_id, rank, wave);
 }
@@ -516,6 +568,50 @@ void Session::finish_wave() {
     }
 }
 
+void Session::trace_graphs(uint64_t wave_id, bool eligible,
+                           const std::array<TargetGraphRun, dep_ranks>& runs,
+                           const std::array<DraftModel*, dep_ranks>& drafts,
+                           const std::array<std::vector<Output>, dep_ranks>& results) {
+    const bool replayed =
+        std::ranges::any_of(runs, [](const auto& run) { return run.replayed_segments != 0; });
+    if (!runtime_.settings.trace_batches && (!replayed || graph_replay_reported_))
+        return;
+    graph_replay_reported_ |= replayed;
+    for (int rank = 0; rank < dep_ranks; ++rank) {
+        const auto& wave = waves_[rank];
+        const auto& run = runs[rank];
+        const auto stats =
+            drafts[rank] != nullptr ? drafts[rank]->graph_stats() : DraftGraphStats{};
+        uint32_t active_mask = 0;
+        int32_t accepted = 0;
+        for (const auto& lane : wave.lanes)
+            active_mask |= 1U << static_cast<uint32_t>(lane.plan->lane);
+        for (const auto& output : results[rank])
+            accepted += output.accepted;
+        const auto rows = wave.tokens.size();
+        const bool proposed = eligible && !wave.drafts.empty();
+        const auto padded = run.bucket_rows > rows ? run.bucket_rows - rows : 0;
+        std::cerr << ("DeepSeek-V4.1-Flash graph wave=" + std::to_string(wave_id) +
+                      " rank=" + std::to_string(rank) +
+                      " eligible=" + std::to_string(static_cast<int>(eligible)) + " actual_rows=" +
+                      std::to_string(rows) + " active_mask=" + std::to_string(active_mask) +
+                      " accepted=" + std::to_string(accepted) +
+                      " target_bucket_rows=" + std::to_string(run.bucket_rows) +
+                      " target_padding_rows=" + std::to_string(padded) +
+                      " target_replayed_layers=" + std::to_string(run.replayed_layers) +
+                      " target_replayed_segments=" + std::to_string(run.replayed_segments) +
+                      " target_captured_segments=" + std::to_string(run.captured_segments) +
+                      " target_resident_segments=" + std::to_string(run.resident_segments) +
+                      " draft_bucket=" + std::to_string(proposed ? stats.proposal_bucket : 0) +
+                      " draft_segments=" + std::to_string(proposed ? stats.proposal_segments : 0) +
+                      " draft_replays_total=" + std::to_string(stats.proposal_replays) +
+                      " verification_bucket=" +
+                      std::to_string(wave.verifications.empty() ? 0 : stats.verification_bucket) +
+                      " verification_replays_total=" + std::to_string(stats.verification_replays) +
+                      '\n');
+    }
+}
+
 int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1> plans,
                      SglangModelDepStepSinkV1 sink, void* context, SglangErrorV1* error) {
     if (!available())
@@ -525,17 +621,24 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1>
     const auto drafts = model_.draft();
     std::array<std::span<const DraftRequest>, dep_ranks> draft_requests{};
     bool propose = false;
+    bool pure_decode = options_.cuda_graphs != 0;
+    bool has_rows = false;
     for (int rank = 0; rank < dep_ranks; ++rank) {
         if (plans[rank].rank != rank)
             throw std::invalid_argument("DeepSeek wave rank plans must be in rank order");
         prepare_rank(waves_[rank], plans[rank], drafts[rank]);
         draft_requests[rank] = waves_[rank].drafts;
         propose |= !draft_requests[rank].empty();
+        has_rows |= !waves_[rank].lanes.empty();
+        pure_decode &= std::ranges::all_of(waves_[rank].lanes, [](const auto& lane) {
+            return lane.plan->phase == SGLANG_MODEL_DEP_DECODE;
+        });
     }
+    const bool graph_eligible = pure_decode && has_rows;
     try {
         if (propose) {
-            auto proposals =
-                DraftModel::propose_wave(runtime_.dep, group_.get(), drafts, draft_requests);
+            auto proposals = DraftModel::propose_wave(runtime_.dep, group_.get(), drafts,
+                                                      draft_requests, graph_eligible);
             for (int rank = 0; rank < dep_ranks; ++rank)
                 waves_[rank].proposals = std::move(proposals[rank]);
         }
@@ -551,13 +654,14 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1>
             build_rows(wave, allow_trim);
             batches[rank] = {wave.attention, wave.tokens, wave.history};
         }
-        model_.forward(batches);
+        const auto graph_runs = model_.forward(batches, graph_eligible);
         for (int rank = 0; rank < dep_ranks; ++rank)
-            launch_scores(wave_id, rank, waves_[rank], drafts[rank]);
+            launch_scores(wave_id, rank, waves_[rank], drafts[rank], graph_eligible);
         std::array<std::vector<Output>, dep_ranks> results;
         for (int rank = 0; rank < dep_ranks; ++rank)
             results[rank] = consume_rank(rank, waves_[rank], drafts[rank]);
         finish_wave();
+        trace_graphs(wave_id, graph_eligible, graph_runs, drafts, results);
         for (int rank = 0; rank < dep_ranks; ++rank) {
             const auto& lanes = waves_[rank].lanes;
             for (size_t i = 0; i < lanes.size(); ++i) {

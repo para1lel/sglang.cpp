@@ -197,12 +197,10 @@ size_t scale_bytes(Matrix matrix, int groups) {
 }
 
 WideAttentionProjection::WideAttentionProjection(int device) : device_(device) {
-#ifdef SGLANG_DEEPSEEK_V41_FUSED_ATTENTION
     cudaDeviceProp properties{};
     check_cuda(cudaGetDeviceProperties(&properties, device), "Read projection device properties");
     if (properties.major == 10 && properties.minor == 0 && properties.multiProcessorCount == 148)
         sm_count_ = properties.multiProcessorCount;
-#endif
 }
 
 bool WideAttentionProjection::enabled(int32_t rows) const noexcept {

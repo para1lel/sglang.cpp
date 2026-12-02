@@ -164,6 +164,7 @@ const SglangModelDepBatchV1& batch_api() noexcept {
         .admit_rank = admit,
         .cancel_rank = cancel,
         .advance_wave = advance,
+        .capabilities = SGLANG_MODEL_DEP_DECODE_GRAPHS,
     };
     return api;
 }

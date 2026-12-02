@@ -16,6 +16,7 @@ typedef struct SglangModelDepBatchV1 SglangModelDepBatchV1;
 #define SGLANG_MODEL_DEP_PAGE_BYTES INT32_C(227840)
 #define SGLANG_MODEL_DEP_PREFILL INT32_C(0)
 #define SGLANG_MODEL_DEP_DECODE INT32_C(1)
+#define SGLANG_MODEL_DEP_DECODE_GRAPHS UINT64_C(1)
 
 struct SglangModelDepOptionsV1 {
     int32_t page_tokens;
@@ -66,5 +67,6 @@ struct SglangModelDepBatchV1 {
     int (*cancel_rank)(SglangModelBatchSessionV1*, int32_t rank, int32_t lane, SglangErrorV1*);
     int (*advance_wave)(SglangModelBatchSessionV1*, uint64_t, const SglangModelDepRankPlanV1*,
                         size_t, SglangModelDepStepSinkV1, void*, SglangErrorV1*);
+    uint64_t capabilities;
 };
 #endif

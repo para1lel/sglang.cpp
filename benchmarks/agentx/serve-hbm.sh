@@ -10,7 +10,8 @@ esac
 usage() {
     printf 'Usage: bash %s native <1|2> <port> <server-bin> <runtime-manifest>\n' "$0" >&2
     printf '       bash %s vllm <1|2> <port>\n' "$0" >&2
-    printf '       bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest>\n' "$0" >&2
+    printf '       bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest> [--eager]\n' \
+        "$0" >&2
     printf '       bash %s vllm-deepseek-v41\n' "$0" >&2
     exit 2
 }

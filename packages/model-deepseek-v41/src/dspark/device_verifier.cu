@@ -17,18 +17,30 @@ using MassReduce = cub::BlockReduce<double, threads>;
 using TokenReduce = cub::BlockReduce<int32_t, threads>;
 using MassScan = cub::BlockScan<double, threads>;
 
+__device__ int32_t proposal_count(const DeviceVerification& wave) {
+    return wave.geometry == nullptr ? wave.proposal_count : wave.geometry->proposal_count;
+}
+
+__device__ bool is_active(const DeviceVerification& wave, int32_t lane) {
+    return wave.geometry == nullptr || lane < wave.geometry->active;
+}
+
 __device__ const float* proposal_weights(const DeviceVerification& wave, int32_t row,
                                          int32_t step) {
     return wave.proposal_weights +
-           (((static_cast<int64_t>(step) * wave.proposal_count) + row) * vocabulary);
+           (((static_cast<int64_t>(step) * proposal_count(wave)) + row) * vocabulary);
 }
 
 __device__ float* target_weights(const DeviceVerification& wave, int32_t offset, int32_t step) {
-    return wave.target_logits + ((static_cast<int64_t>(offset) + step) * vocabulary);
+    auto* logits = wave.geometry == nullptr ? wave.target_logits : wave.geometry->target_logits;
+    return logits + ((static_cast<int64_t>(offset) + step) * vocabulary);
 }
 
 __global__ void normalize(const DeviceVerification wave) {
     const auto lane = static_cast<int32_t>(blockIdx.x);
+    if (!is_active(wave, lane)) {
+        return;
+    }
     const auto step = static_cast<int32_t>(blockIdx.y);
     const auto thread = static_cast<int32_t>(threadIdx.x);
     const auto& input = wave.items[lane];
@@ -106,6 +118,9 @@ __device__ double residual(const ResidualDistribution& distribution, int32_t tok
 
 __global__ void evaluate_prefix(const DeviceVerification wave) {
     const auto lane = static_cast<int32_t>(blockIdx.x);
+    if (!is_active(wave, lane)) {
+        return;
+    }
     const auto length = static_cast<int32_t>(blockIdx.y) + 1;
     if (length < 1 || length > draft_block_size) {
         __builtin_unreachable();
@@ -120,7 +135,7 @@ __global__ void evaluate_prefix(const DeviceVerification wave) {
     if (thread == 0) {
         double capped = 1.0;
         for (int32_t step = 0; step < length; ++step) {
-            const int32_t token = wave.tokens[(step * wave.proposal_count) + proposal_row];
+            const int32_t token = wave.tokens[(step * proposal_count(wave)) + proposal_row];
             const double q = proposal_weights(wave, proposal_row, step)[token] *
                              rows[step].proposal_inverse_mass;
             const double p =
@@ -201,6 +216,9 @@ __device__ int32_t draw_token(const ResidualDistribution& distribution, double u
 
 __global__ __launch_bounds__(threads) void select_token(const DeviceVerification wave) {
     const auto lane = static_cast<int32_t>(blockIdx.x);
+    if (!is_active(wave, lane)) {
+        return;
+    }
     const auto& input = wave.items[lane];
     const auto* rows = wave.rows + (static_cast<int64_t>(lane) * (draft_block_size + 1));
     if (threadIdx.x == 0) {

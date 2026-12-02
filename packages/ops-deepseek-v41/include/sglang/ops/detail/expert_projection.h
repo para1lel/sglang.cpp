@@ -1,0 +1,17 @@
+#ifndef SGLANG_OPS_DEEPSEEK_V41_DETAIL_EXPERT_PROJECTION_H
+#define SGLANG_OPS_DEEPSEEK_V41_DETAIL_EXPERT_PROJECTION_H
+
+#include "sglang/ops/deepseek_v41.h"
+
+#include <vector_types.h>
+
+namespace sglang::deepseek_v41::packed_pipeline {
+
+cudaError_t launch_fallback(ExpertFp8Input input, Matrix weight, uint8_t* packed, uint8_t* scales,
+                            void* output, dim3 grid, int rows, cudaStream_t stream);
+cudaError_t launch_expert(ExpertFp8Input input, const Matrix* weights, void* output,
+                          ExpertFp8Jobs jobs, int64_t blocks, cudaStream_t stream);
+
+}
+
+#endif

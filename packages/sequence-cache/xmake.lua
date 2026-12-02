@@ -1,5 +1,5 @@
 local project = os.projectdir()
-local prefix = os.getenv("CONDA_PREFIX")
+local prefix = not has_config("deepseek-v41") and os.getenv("CONDA_PREFIX")
 
 local function cache_crypto()
     if prefix then

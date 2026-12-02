@@ -1,4 +1,5 @@
 #include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops/detail/expert_projection.h"
 
 #include <cuda/ptx>
 #include <cuda_bf16.h>
@@ -6,16 +7,9 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <mma.h>
-#include <optional>
 #include <type_traits>
 
 namespace sglang::deepseek_v41 {
-
-namespace packed_pipeline {
-std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* input_scales, Matrix weight,
-                                  uint8_t* output, uint8_t* output_scales, void* bf16, int rows,
-                                  int groups, cudaStream_t stream);
-}
 
 namespace warp_projection {
 
@@ -485,14 +479,14 @@ __device__ void project_tile(const __nv_bfloat16* input, Matrix weight, __nv_bfl
         } else {
             stage_activation<Fp4>(tiles, input, coordinates, k, weight);
         }
-        stage_weight<Fp4, Packed>(tiles, weight, coordinates, k);
+        stage_weight<Fp4, Packed && !Fp4>(tiles, weight, coordinates, k);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         cuda::ptx::tcgen05_fence_before_thread_sync();
         __syncthreads();
         cuda::ptx::tcgen05_fence_after_thread_sync();
         if (threadIdx.x == 0) {
             if constexpr (Fp4 || Packed) {
-                multiply_block_scaled<Transposed, Packed>(tiles, pipeline.tmem, k != 0);
+                multiply_block_scaled<Transposed, Packed && !Fp4>(tiles, pipeline.tmem, k != 0);
             } else {
                 multiply_bf16<Transposed>(tiles, pipeline.tmem, k != 0);
             }
@@ -530,6 +524,26 @@ __global__ __launch_bounds__(threads) void mxfp_linear_kernel(const __nv_bfloat1
     project_tile<Fp4, Transposed, Packed>(input, weight, output, coordinates, tiles, pipeline,
                                           operands);
 }
+
+struct RoutedProjection {
+    PackedInput input;
+    const Matrix* weights;
+    __nv_bfloat16* output;
+    const ExpertTile* jobs;
+    int columns;
+};
+
+__global__ __launch_bounds__(threads) void packed_expert_kernel(RoutedProjection projection) {
+    const int column_tiles = projection.columns / tile_rows;
+    const auto block = static_cast<int>(blockIdx.x);
+    const auto job = projection.jobs[block / column_tiles];
+    const int column = (block % column_tiles) * tile_rows;
+    const TileCoordinates coordinates{job.first_row, job.end_row, column, column + tile_rows, 0, 1};
+    __shared__ OperandTiles<expert_rows> tiles;
+    __shared__ TilePipeline pipeline;
+    project_tile<true, true, true>(nullptr, projection.weights[job.expert], projection.output,
+                                   coordinates, tiles, pipeline, {projection.input, {}});
+}
 cudaError_t mxfp_linear(const void* input, Matrix weight, void* output, int32_t rows,
                         int32_t groups, cudaStream_t stream) {
     const int columns = weight.rows / groups;
@@ -547,37 +561,6 @@ cudaError_t mxfp_linear(const void* input, Matrix weight, void* output, int32_t 
         mxfp_linear_kernel<false>
             <<<grid, threads, 0, stream>>>(activation, weight, destination, rows, {});
     }
-    return cudaGetLastError();
-}
-cudaError_t packed_linear(PackedOperands operands, Matrix weight, void* output, int rows,
-                          int groups, cudaStream_t stream) {
-    if (rows == 0) {
-        return cudaSuccess;
-    }
-    if (rows < 0 || (rows - 1) / expert_rows >= 65535 || groups < 1 || groups > 65535 ||
-        weight.rows < groups || weight.rows % groups != 0 || weight.cols < tile_k ||
-        weight.cols % tile_k != 0 || weight.format != WeightFormat::mxfp8 ||
-        operands.input.values == nullptr || operands.input.scales == nullptr ||
-        weight.data == nullptr || weight.scales == nullptr ||
-        reinterpret_cast<uintptr_t>(operands.input.values) % sizeof(uint4) != 0 ||
-        reinterpret_cast<uintptr_t>(weight.data) % sizeof(uint4) != 0 ||
-        reinterpret_cast<uintptr_t>(operands.input.scales) % sizeof(unsigned) != 0 ||
-        reinterpret_cast<uintptr_t>(weight.scales) % sizeof(unsigned) != 0) {
-        return cudaErrorInvalidValue;
-    }
-    const int columns = weight.rows / groups;
-    if (output == nullptr && (operands.output.values == nullptr ||
-                              operands.output.scales == nullptr || columns % scale_group != 0)) {
-        return cudaErrorInvalidValue;
-    }
-    if (const auto accelerated = packed_pipeline::launch(
-            operands.input.values, operands.input.scales, weight, operands.output.values,
-            operands.output.scales, output, rows, groups, stream)) {
-        return *accelerated;
-    }
-    const dim3 grid(((columns - 1) / tile_rows) + 1, ((rows - 1) / expert_rows) + 1, groups);
-    mxfp_linear_kernel<false, true><<<grid, threads, 0, stream>>>(
-        nullptr, weight, static_cast<__nv_bfloat16*>(output), rows, operands);
     return cudaGetLastError();
 }
 }
@@ -924,6 +907,31 @@ cudaError_t launch_linear(const void* input, Matrix weight, void* output, int32_
 }
 }
 
+namespace packed_pipeline {
+
+cudaError_t launch_fallback(ExpertFp8Input input, Matrix weight, uint8_t* packed, uint8_t* scales,
+                            void* output, dim3 grid, int rows, cudaStream_t stream) {
+    const mxfp::PackedOperands operands{{input.values, input.scales}, {packed, scales}};
+    mxfp::mxfp_linear_kernel<false, true><<<grid, mxfp::threads, 0, stream>>>(
+        nullptr, weight, static_cast<__nv_bfloat16*>(output), rows, operands);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_expert(ExpertFp8Input input, const Matrix* weights, void* output,
+                          ExpertFp8Jobs jobs, int64_t blocks, cudaStream_t stream) {
+    const mxfp::RoutedProjection projection{
+        {input.values, input.scales},
+        weights,
+        static_cast<__nv_bfloat16*>(output),
+        jobs.tiles,
+        jobs.output_width,
+    };
+    mxfp::packed_expert_kernel<<<blocks, mxfp::threads, 0, stream>>>(projection);
+    return cudaGetLastError();
+}
+
+}
+
 cudaError_t linear(const void* input, Matrix weight, void* output, int32_t rows, Scalar input_type,
                    Scalar output_type, cudaStream_t stream) {
     return launch_linear(input, weight, output, rows, 1, input_type, output_type, stream);
@@ -938,18 +946,6 @@ cudaError_t grouped_linear_compact(const void* input, Matrix weight, void* outpu
                                    int32_t groups, cudaStream_t stream) {
     return launch_linear(input, weight, output, rows, groups, Scalar::bf16, Scalar::bf16, stream,
                          true);
-}
-
-cudaError_t grouped_linear_mxfp8(const uint8_t* input, const uint8_t* input_scales, Matrix weight,
-                                 uint8_t* output, uint8_t* output_scales, int32_t rows,
-                                 int32_t groups, cudaStream_t stream) {
-    return mxfp::packed_linear({{input, input_scales}, {output, output_scales}}, weight, nullptr,
-                               rows, groups, stream);
-}
-
-cudaError_t linear_mxfp8(const uint8_t* input, const uint8_t* input_scales, Matrix weight,
-                         void* output, int32_t rows, cudaStream_t stream) {
-    return mxfp::packed_linear({{input, input_scales}, {}}, weight, output, rows, 1, stream);
 }
 
 cudaError_t linear_experts(const void* input, const Matrix* weights, void* output,

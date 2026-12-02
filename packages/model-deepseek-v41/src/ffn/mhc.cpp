@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/ffn/mhc.h"
 
+#include "sglang/model_deepseek_v41/detail/operators.h"
 #include "sglang/model_deepseek_v41/device.h"
 
 #include <stdexcept>
@@ -36,22 +37,23 @@ MhcWeights load_mhc(const RankWeights& weights, std::string_view layer_prefix, M
     return {projection, scale, base, norm};
 }
 
-void begin_mhc(const MhcWeights& weights, const void* residual, const float* previous,
-               float* current, void* input, int rows, cudaStream_t stream, MhcPrecision precision) {
-    check_cuda(mhc_mix(residual, weights.projection, weights.scale, weights.base, current, rows,
-                       hidden_width, rms_epsilon, mix_epsilon, sinkhorn_iterations, stream,
-                       precision),
+void begin_mhc(const Operators& operators, const MhcWeights& weights, const void* residual,
+               const float* previous, float* current, void* input, int rows, cudaStream_t stream,
+               MhcPrecision precision) {
+    check_cuda(operators.mhc_mix(residual, weights.projection, weights.scale, weights.base, current,
+                                 rows, hidden_width, rms_epsilon, mix_epsilon, sinkhorn_iterations,
+                                 stream, precision),
                "Compute DeepSeek mHC coefficients");
-    check_cuda(mhc_pre(residual, previous, input, rows, hidden_width, stream),
+    check_cuda(operators.mhc_pre(residual, previous, input, rows, hidden_width, stream),
                "Contract DeepSeek mHC residual");
-    check_cuda(rms_norm(input, weights.norm, input, rows, hidden_width, rms_epsilon, stream),
-               "Normalize DeepSeek sublayer input");
+    check_cuda(
+        operators.rms_norm(input, weights.norm, input, rows, hidden_width, rms_epsilon, stream),
+        "Normalize DeepSeek sublayer input");
 }
 
-void finish_mhc(const void* output, void* residual, const float* current, int rows,
-                cudaStream_t stream) {
-    check_cuda(mhc_post(output, residual, current, residual, rows, hidden_width, stream),
+void finish_mhc(const Operators& operators, const void* output, void* residual,
+                const float* current, int rows, cudaStream_t stream) {
+    check_cuda(operators.mhc_post(output, residual, current, residual, rows, hidden_width, stream),
                "Expand DeepSeek sublayer output");
 }
-
 }

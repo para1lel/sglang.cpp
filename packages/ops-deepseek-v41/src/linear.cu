@@ -525,25 +525,6 @@ __global__ __launch_bounds__(threads) void mxfp_linear_kernel(const __nv_bfloat1
                                           operands);
 }
 
-struct RoutedProjection {
-    PackedInput input;
-    const Matrix* weights;
-    __nv_bfloat16* output;
-    const ExpertTile* jobs;
-    int columns;
-};
-
-__global__ __launch_bounds__(threads) void packed_expert_kernel(RoutedProjection projection) {
-    const int column_tiles = projection.columns / tile_rows;
-    const auto block = static_cast<int>(blockIdx.x);
-    const auto job = projection.jobs[block / column_tiles];
-    const int column = (block % column_tiles) * tile_rows;
-    const TileCoordinates coordinates{job.first_row, job.end_row, column, column + tile_rows, 0, 1};
-    __shared__ OperandTiles<expert_rows> tiles;
-    __shared__ TilePipeline pipeline;
-    project_tile<true, true, true>(nullptr, projection.weights[job.expert], projection.output,
-                                   coordinates, tiles, pipeline, {projection.input, {}});
-}
 cudaError_t mxfp_linear(const void* input, Matrix weight, void* output, int32_t rows,
                         int32_t groups, cudaStream_t stream) {
     const int columns = weight.rows / groups;
@@ -914,19 +895,6 @@ cudaError_t launch_fallback(ExpertFp8Input input, Matrix weight, uint8_t* packed
     const mxfp::PackedOperands operands{{input.values, input.scales}, {packed, scales}};
     mxfp::mxfp_linear_kernel<false, true><<<grid, mxfp::threads, 0, stream>>>(
         nullptr, weight, static_cast<__nv_bfloat16*>(output), rows, operands);
-    return cudaGetLastError();
-}
-
-cudaError_t launch_expert(ExpertFp8Input input, const Matrix* weights, void* output,
-                          ExpertFp8Jobs jobs, int64_t blocks, cudaStream_t stream) {
-    const mxfp::RoutedProjection projection{
-        {input.values, input.scales},
-        weights,
-        static_cast<__nv_bfloat16*>(output),
-        jobs.tiles,
-        jobs.output_width,
-    };
-    mxfp::packed_expert_kernel<<<blocks, mxfp::threads, 0, stream>>>(projection);
     return cudaGetLastError();
 }
 

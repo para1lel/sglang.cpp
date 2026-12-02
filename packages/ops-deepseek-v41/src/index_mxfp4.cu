@@ -197,6 +197,24 @@ __device__ void wait_for_multiply(MultiplyBarrier barrier) {
     cuda::ptx::tcgen05_fence_after_thread_sync();
 }
 
+__device__ float restricted_score(const unsigned* dots, const __nv_bfloat16* weights, float scale) {
+    __nv_bfloat162 even_pairs{};
+    __nv_bfloat162 odd_pairs{};
+    const auto packed_scale = __float2bfloat162_rn(scale);
+    const auto* weight_pairs = reinterpret_cast<const __nv_bfloat162*>(weights);
+#pragma unroll
+    for (int32_t head = 0; head < query_heads; head += 4) {
+        const auto first = __floats2bfloat162_rn(fmaxf(__uint_as_float(dots[head]), 0.0F),
+                                                 fmaxf(__uint_as_float(dots[head + 1]), 0.0F));
+        const auto second = __floats2bfloat162_rn(fmaxf(__uint_as_float(dots[head + 2]), 0.0F),
+                                                  fmaxf(__uint_as_float(dots[head + 3]), 0.0F));
+        even_pairs = __hfma2(first, __hmul2(weight_pairs[head / 2], packed_scale), even_pairs);
+        odd_pairs = __hfma2(second, __hmul2(weight_pairs[(head / 2) + 1], packed_scale), odd_pairs);
+    }
+    const auto partials = __hadd2_rn(even_pairs, odd_pairs);
+    return __bfloat162float(__hadd_rn(partials.x, partials.y));
+}
+
 __device__ void store_scores(const __nv_bfloat16* weights, IndexPlan plan, unsigned tmem,
                              ScoreTile tile, float scale, bool restricted, bool valid_key) {
     const int32_t key = tile.first_key + static_cast<int32_t>(threadIdx.x);
@@ -213,14 +231,18 @@ __device__ void store_scores(const __nv_bfloat16* weights, IndexPlan plan, unsig
         if (key < width) {
             float score = -CUDART_INF_F;
             if (valid_key) {
-                score = 0.0F;
                 const auto* row_weights = weights + (static_cast<int64_t>(row) * query_heads);
+                if (restricted) {
+                    score = restricted_score(dots, row_weights, scale);
+                } else {
+                    score = 0.0F;
 #pragma unroll
-                for (int32_t head = 0; head < query_heads; ++head) {
-                    score = fmaf(fmaxf(__uint_as_float(dots[head]), 0.0F),
-                                 __bfloat162float(row_weights[head]), score);
+                    for (int32_t head = 0; head < query_heads; ++head) {
+                        score = fmaf(fmaxf(__uint_as_float(dots[head]), 0.0F),
+                                     __bfloat162float(row_weights[head]), score);
+                    }
+                    score *= scale;
                 }
-                score *= scale;
             }
             plan.scores[(static_cast<int64_t>(row) * plan.score_stride) + key] = score;
         }

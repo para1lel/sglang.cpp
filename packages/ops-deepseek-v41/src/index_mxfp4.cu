@@ -94,6 +94,40 @@ __device__ void stage_keys(IndexOperands& tiles, IndexPlan plan, QuerySpan span,
     }
 }
 
+__device__ bool stage_dense_paged_keys(IndexOperands& tiles, IndexPlan plan, QuerySpan span,
+                                       ScoreTile tile) {
+    const auto t = static_cast<int32_t>(threadIdx.x);
+    const int32_t page = plan.pages[span.page_offset + (tile.first_key / plan.page_rows)];
+    const bool page_valid =
+        page >= 0 && (plan.physical_page_count <= 0 || page < plan.physical_page_count);
+    const auto first_slot = (static_cast<int64_t>(page_valid ? page : 0) * plan.page_rows) +
+                            (tile.first_key % plan.page_rows);
+    constexpr auto word_bytes = static_cast<int32_t>(sizeof(unsigned));
+    constexpr int32_t subpage_bytes = index_subpage_rows * index_row_bytes;
+    constexpr int32_t subpage_value_bytes = index_subpage_rows * packed_words * word_bytes;
+    const auto* first = plan.keys + ((first_slot / index_subpage_rows) * subpage_bytes);
+    const auto scale_offset = ((t / index_subpage_rows) * subpage_bytes) + subpage_value_bytes +
+                              ((t % index_subpage_rows) * word_bytes);
+    const bool valid = page_valid && tile.first_key + t < tile.width;
+    tiles.key_scales[t % rows_per_warp][t / rows_per_warp] =
+        valid ? *reinterpret_cast<const unsigned*>(first + scale_offset) : 0x7f7f7f7fU;
+
+    constexpr int32_t vectors_per_row = packed_words / 4;
+    const auto vector = t % vectors_per_row;
+    for (int32_t row = t / vectors_per_row; row < tile_keys; row += tile_keys / vectors_per_row) {
+        auto* dest = tiles.keys[row] + swizzled_word(static_cast<uint32_t>(row), vector * 4U);
+        const auto row_words = ((row % index_subpage_rows) * packed_words) + (vector * 4);
+        const auto offset = ((row / index_subpage_rows) * subpage_bytes) + (row_words * word_bytes);
+        const int32_t bytes = page_valid && tile.first_key + row < tile.width ? 16 : 0;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(
+                         static_cast<unsigned>(__cvta_generic_to_shared(dest))),
+                     "l"(first + offset), "r"(bytes)
+                     : "memory");
+    }
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;" ::: "memory");
+    return valid;
+}
+
 __device__ void stage_queries(IndexOperands& tiles, const unsigned* queries, int32_t first,
                               int32_t count) {
     const auto t = static_cast<int32_t>(threadIdx.x);
@@ -163,9 +197,8 @@ __device__ void wait_for_multiply(MultiplyBarrier barrier) {
     cuda::ptx::tcgen05_fence_after_thread_sync();
 }
 
-__device__ void store_scores(const IndexOperands& tiles, const __nv_bfloat16* weights,
-                             IndexPlan plan, unsigned tmem, ScoreTile tile, float scale,
-                             bool restricted) {
+__device__ void store_scores(const __nv_bfloat16* weights, IndexPlan plan, unsigned tmem,
+                             ScoreTile tile, float scale, bool restricted, bool valid_key) {
     const int32_t key = tile.first_key + static_cast<int32_t>(threadIdx.x);
     const unsigned lane_base = tmem + ((threadIdx.x / rows_per_warp) << 21);
     for (int32_t q = 0; q < tile.query_count; ++q) {
@@ -179,7 +212,7 @@ __device__ void store_scores(const IndexOperands& tiles, const __nv_bfloat16* we
         cuda::ptx::tcgen05_wait_ld();
         if (key < width) {
             float score = -CUDART_INF_F;
-            if (tiles.records[threadIdx.x] != nullptr) {
+            if (valid_key) {
                 score = 0.0F;
                 const auto* row_weights = weights + (static_cast<int64_t>(row) * query_heads);
 #pragma unroll
@@ -207,14 +240,21 @@ __device__ void score_tile_range(IndexOperands& tiles, const ScoreOperands& inpu
     stage_queries(tiles, input.queries, tile.first_query, tile.query_count);
     const auto stride = static_cast<int32_t>(gridDim.x) * tile_keys;
     for (; tile.first_key < tile.width; tile.first_key += stride) {
-        stage_keys(tiles, input.plan, span, tile);
+        bool valid = false;
+        if (!Restricted && input.plan.paged64_keys != 0 &&
+            (input.plan.page_rows == tile_keys || input.plan.page_rows == 2 * tile_keys)) {
+            valid = stage_dense_paged_keys(tiles, input.plan, span, tile);
+        } else {
+            stage_keys(tiles, input.plan, span, tile);
+            valid = tiles.records[threadIdx.x] != nullptr;
+        }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();
         if (threadIdx.x == 0) {
             multiply(tiles, tmem, barrier, tile.query_count);
         }
         wait_for_multiply(barrier);
-        store_scores(tiles, input.weights, input.plan, tmem, tile, input.scale, Restricted);
+        store_scores(input.weights, input.plan, tmem, tile, input.scale, Restricted, valid);
         __syncthreads();
         barrier.phase ^= 1U;
     }

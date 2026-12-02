@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/target.h"
 
+#include "sglang/model_deepseek_v41/detail/compact_ffn.h"
 #include "sglang/model_deepseek_v41/detail/decode_graph.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
@@ -615,6 +616,7 @@ struct TargetState {
     SglangDepGroupV1* group;
     std::array<std::unique_ptr<RankState>, dep_ranks> ranks;
     std::unique_ptr<Engram> engram;
+    CompactFfnOwner compact_ffn;
 };
 
 TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenizer,
@@ -623,15 +625,23 @@ TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenize
     : dep(&api), group(transport) {
     std::array<const RankWeights*, dep_ranks> weights{};
     std::array<int, dep_ranks> devices{};
+    std::array<cudaStream_t, dep_ranks> streams{};
     for (int rank = 0; rank < dep_ranks; ++rank) {
         weights[rank] = &checkpoint.rank(rank);
         devices[rank] = weights[rank]->device();
         ranks[rank] =
             std::make_unique<RankState>(operators, *weights[rank], rank, layout.lanes,
                                         layout.page_tokens, layout.page_capacity, layout.draft);
+        streams[rank] = ranks[rank]->stream.get();
     }
     engram = std::make_unique<Engram>(operators, tokenizer, weights, devices, layout.max_rows, api,
                                       group);
+    if (operators.supports_bounded_experts()) {
+        compact_ffn = create_compact_ffn(devices, streams);
+        for (auto& rank : ranks) {
+            rank->ffn.compact = compact_ffn.get();
+        }
+    }
 }
 
 void TargetState::inject_engram(int32_t index) {
@@ -773,7 +783,7 @@ AttentionMemory TargetModel::attention_memory(int32_t rank) const noexcept {
 }
 
 size_t TargetModel::device_bytes() const noexcept {
-    size_t bytes = state_->engram->device_bytes();
+    size_t bytes = state_->engram->device_bytes() + compact_ffn_bytes(state_->compact_ffn.get());
     for (const auto& rank : state_->ranks)
         bytes += rank->device_bytes();
     return bytes;

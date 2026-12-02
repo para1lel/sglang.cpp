@@ -10,8 +10,8 @@ namespace sglang::deepseek_v41::packed_pipeline {
 cudaError_t launch_fallback(ExpertFp8Input input, Matrix weight, uint8_t* packed, uint8_t* scales,
                             void* output, dim3 grid, int rows, cudaStream_t stream);
 cudaError_t launch_expert(ExpertFp8Input input, const Matrix* weights, void* output,
-                          ExpertFp8Jobs jobs, int64_t blocks, cudaStream_t stream);
-
+                          ExpertFp8Jobs jobs, int64_t blocks, const int32_t* active_jobs,
+                          cudaStream_t stream);
 }
 
 #endif

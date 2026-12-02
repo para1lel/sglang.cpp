@@ -1,12 +1,14 @@
 #include "sglang/model_deepseek_v41/detail/operators.h"
 
+#include <cstddef>
 #include <stdexcept>
 
 namespace sglang::deepseek_v41 {
 namespace {
 
 bool complete(const SglangOpsDeepSeekV41V1* api) noexcept {
-    return api != nullptr && api->struct_size >= sizeof(*api) && api->linear != nullptr &&
+    constexpr auto required = offsetof(SglangOpsDeepSeekV41V1, linear_expert_mxfp8_bounded);
+    return api != nullptr && api->struct_size >= required && api->linear != nullptr &&
            api->linear_bf16 != nullptr && api->grouped_linear != nullptr &&
            api->grouped_linear_compact != nullptr && api->grouped_linear_mxfp8 != nullptr &&
            api->linear_mxfp8 != nullptr && api->linear_prefill_mxfp8 != nullptr &&
@@ -112,6 +114,20 @@ cudaError_t Operators::linear_expert_mxfp8(ExpertFp8Input input, Matrix weight,
                                            cudaStream_t stream) const noexcept {
     return static_cast<cudaError_t>(
         api_->linear_expert_mxfp8(context_, input, weight, weights, output, jobs, stream));
+}
+
+bool Operators::supports_bounded_experts() const noexcept {
+    constexpr auto size = offsetof(SglangOpsDeepSeekV41V1, linear_expert_mxfp8_bounded) +
+                          sizeof(api_->linear_expert_mxfp8_bounded);
+    return api_->struct_size >= size && api_->linear_expert_mxfp8_bounded != nullptr;
+}
+
+cudaError_t Operators::linear_expert_mxfp8_bounded(ExpertFp8Input input, const Matrix* weights,
+                                                   void* output, ExpertFp8Jobs jobs,
+                                                   const int32_t* active_jobs,
+                                                   cudaStream_t stream) const noexcept {
+    return static_cast<cudaError_t>(api_->linear_expert_mxfp8_bounded(
+        context_, input, weights, output, jobs, active_jobs, stream));
 }
 
 cudaError_t Operators::embedding(const void* table, int32_t vocabulary, int32_t width,

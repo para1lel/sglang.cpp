@@ -11,6 +11,7 @@
 namespace sglang::deepseek_v41 {
 
 class Operators;
+class CompactFfn;
 
 struct ExpertWeights {
     Matrix gate;
@@ -51,6 +52,7 @@ struct FfnWorkspace {
     DeviceBuffer activation;
     DeviceBuffer intermediate;
     DeviceBuffer expert_output;
+    CompactFfn* compact{};
 };
 
 struct FfnRank {

@@ -277,6 +277,11 @@ struct SglangOpsDeepSeekV41V1 {
                              const int32_t* previous, const void* embed, const void* head,
                              float* output, int32_t rows, int32_t vocabulary, int32_t rank,
                              void* stream);
+    int32_t (*linear_expert_mxfp8_bounded)(const SglangDeepSeekV41ContextV1* context,
+                                           SglangDeepSeekV41ExpertFp8InputV1 input,
+                                           const SglangDeepSeekV41MatrixV1* weights, void* output,
+                                           SglangDeepSeekV41ExpertFp8JobsV1 jobs,
+                                           const int32_t* active_jobs, void* stream);
 };
 
 #endif

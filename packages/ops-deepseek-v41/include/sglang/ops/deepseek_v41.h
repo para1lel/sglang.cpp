@@ -79,6 +79,9 @@ cudaError_t linear_experts(const void* input, const Matrix* weights, void* outpu
                            cudaStream_t stream);
 cudaError_t linear_expert_mxfp8(ExpertFp8Input input, Matrix weight, const Matrix* weights,
                                 void* output, ExpertFp8Jobs jobs, cudaStream_t stream);
+cudaError_t linear_expert_mxfp8_bounded(ExpertFp8Input input, const Matrix* weights, void* output,
+                                        ExpertFp8Jobs jobs, const int32_t* active_jobs,
+                                        cudaStream_t stream);
 cudaError_t embedding(const void* table, int32_t vocabulary, int32_t width, const int32_t* tokens,
                       void* output, int32_t rows, cudaStream_t stream);
 cudaError_t rms_norm(const void* input, const void* weight, void* output, int32_t rows,

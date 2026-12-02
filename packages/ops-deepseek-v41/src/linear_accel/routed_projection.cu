@@ -34,6 +34,7 @@ struct Projection {
     const Matrix* weights;
     __nv_bfloat16* output;
     ExpertFp8Jobs jobs;
+    const int32_t* active_jobs;
 };
 
 struct Tile {
@@ -237,10 +238,16 @@ __device__ bool supports_async(ExpertFp8Input input, Matrix weight) {
            reinterpret_cast<uintptr_t>(weight.scales) % sizeof(unsigned) == 0;
 }
 
+template <bool Bounded>
 __global__ __launch_bounds__(columns) void packed_expert_kernel(Projection projection) {
     const int column_tiles = projection.jobs.output_width / columns;
     const auto block = static_cast<int>(blockIdx.x);
-    const auto job = projection.jobs.tiles[block / column_tiles];
+    const int index = block / column_tiles;
+    if constexpr (Bounded) {
+        if (index >= *projection.active_jobs)
+            return;
+    }
+    const auto job = projection.jobs.tiles[index];
     const Tile tile{job, (block % column_tiles) * columns, projection.weights[job.expert]};
     __shared__ OperandTile operands[stages];
     __shared__ Pipeline pipeline;
@@ -250,14 +257,19 @@ __global__ __launch_bounds__(columns) void packed_expert_kernel(Projection proje
         project<false>(projection, tile, operands, pipeline);
     }
 }
-
 }
 
 cudaError_t launch_expert(ExpertFp8Input input, const Matrix* weights, void* output,
-                          ExpertFp8Jobs jobs, int64_t blocks, cudaStream_t stream) {
-    const Projection projection{input, weights, static_cast<__nv_bfloat16*>(output), jobs};
-    packed_expert_kernel<<<blocks, columns, 0, stream>>>(projection);
+                          ExpertFp8Jobs jobs, int64_t blocks, const int32_t* active_jobs,
+                          cudaStream_t stream) {
+    const Projection projection{
+        input, weights, static_cast<__nv_bfloat16*>(output), jobs, active_jobs,
+    };
+    if (active_jobs == nullptr) {
+        packed_expert_kernel<false><<<blocks, columns, 0, stream>>>(projection);
+    } else {
+        packed_expert_kernel<true><<<blocks, columns, 0, stream>>>(projection);
+    }
     return cudaGetLastError();
 }
-
 }

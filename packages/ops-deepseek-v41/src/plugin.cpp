@@ -64,6 +64,7 @@ constexpr SglangOpsDeepSeekV41V1 api{
     .swiglu = Operator<swiglu>::call,
     .dspark_tokens = Operator<dspark_tokens>::call,
     .dspark_markov = Operator<dspark_markov>::call,
+    .linear_expert_mxfp8_bounded = Operator<linear_expert_mxfp8_bounded>::call,
 };
 
 int start([[maybe_unused]] const SglangHostV1* host,

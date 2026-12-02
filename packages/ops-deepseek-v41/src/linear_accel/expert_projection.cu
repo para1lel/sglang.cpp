@@ -92,13 +92,23 @@ cudaError_t linear_expert_mxfp8(ExpertFp8Input input, Matrix weight, const Matri
     if (jobs.tiles == nullptr) {
         return linear_mxfp8(input.values, input.scales, weight, output, jobs.count, stream);
     }
+    return linear_expert_mxfp8_bounded(input, weights, output, jobs, nullptr, stream);
+}
+
+cudaError_t linear_expert_mxfp8_bounded(ExpertFp8Input input, const Matrix* weights, void* output,
+                                        ExpertFp8Jobs jobs, const int32_t* active_jobs,
+                                        cudaStream_t stream) {
+    if (jobs.count == 0) {
+        return cudaSuccess;
+    }
     const auto blocks = static_cast<int64_t>(jobs.count) * (jobs.output_width / tile_width);
     if (jobs.count < 0 || jobs.output_width <= 0 || jobs.output_width % tile_width != 0 ||
         blocks > std::numeric_limits<int32_t>::max() || input.values == nullptr ||
-        input.scales == nullptr || weights == nullptr || output == nullptr) {
+        input.scales == nullptr || weights == nullptr || output == nullptr ||
+        jobs.tiles == nullptr) {
         return cudaErrorInvalidValue;
     }
-    return packed_pipeline::launch_expert(input, weights, output, jobs, blocks, stream);
+    return packed_pipeline::launch_expert(input, weights, output, jobs, blocks, active_jobs,
+                                          stream);
 }
-
 }

@@ -205,7 +205,7 @@ RankState::RankState(const Operators& ops, const RankWeights& weights, int rank,
         layers.push_back({
             load_mhc(weights, prefix, MhcBranch::attention),
             load_mhc(weights, prefix, MhcBranch::ffn),
-            load_ffn(weights, prefix, rank),
+            load_ffn(weights, prefix, rank, &ops),
         });
     }
     if (use_draft)
@@ -587,6 +587,9 @@ size_t RankState::device_bytes() const noexcept {
     size_t bytes = attention.device_bytes() + history.size() + work.bytes() +
                    inactive_work.bytes() + scores.bytes() + ffn.device_bytes() +
                    sample_inputs.size() + sample_tokens.size() + sample_tiles.size();
+    for (const auto& layer : layers) {
+        bytes += layer.weights.routed_maps.size();
+    }
     if (draft)
         bytes += draft->device_bytes();
     return bytes;

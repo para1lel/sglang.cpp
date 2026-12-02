@@ -84,6 +84,11 @@ struct CandidateRange {
     size_t end_offset;
 };
 
+struct SparsePrefillRun {
+    int32_t end;
+    bool wide;
+};
+
 template <typename T> struct AttentionMetadata {
     std::vector<T> host;
     DeviceBuffer device;
@@ -101,6 +106,7 @@ struct AttentionPlan {
     std::vector<AttentionBatchLane> lanes;
     std::vector<FreshRange> fresh;
     std::vector<CandidateRange> candidate_ranges;
+    std::vector<SparsePrefillRun> sparse_prefill_runs;
     std::vector<int32_t> retained_rows;
     AttentionMetadata<int32_t> positions;
     AttentionMetadata<int32_t> pages;
@@ -115,6 +121,7 @@ struct AttentionPlan {
     AttentionMetadata<int64_t> tail_commit_slots;
     std::array<int32_t, 2> max_visible = {};
     int32_t fresh_rows = 0;
+    int32_t legacy_sparse_rows = 0;
     size_t candidate_elements = 0;
 
     int32_t rows() const noexcept;
@@ -122,6 +129,7 @@ struct AttentionPlan {
     void append_rows(int32_t page_offset, const AttentionLane& lane, int32_t query_ratios);
     void append_retained(const AttentionPlan& full, AttentionMetadata<QuerySpan>& cut_spans);
     void append_candidates(const AttentionLane& lane);
+    void plan_sparse_prefill();
     void pad_decode(int32_t rows);
     void reset();
     void upload(int device, cudaStream_t stream);
@@ -210,7 +218,12 @@ struct TargetAttentionState {
                         cudaStream_t stream);
     void prepare_rotary(const AttentionPlan& batch, cudaStream_t stream);
     void reserve_attention(size_t rows);
-    void reserve_tile_scratch(int32_t rows, int32_t max_visible);
+    struct TileScratchShape {
+        int32_t rows;
+        int32_t max_visible;
+        int32_t legacy_sparse_rows;
+    };
+    void reserve_tile_scratch(TileScratchShape shape);
     void commit(std::span<const int32_t> ends, cudaStream_t stream);
     void plan_commit(std::span<const int32_t> ends);
     size_t device_bytes() const noexcept;

@@ -101,6 +101,40 @@ __global__ __launch_bounds__(warps* lanes) void head_warps(HeadProjection data) 
     }
 }
 
+template <int RowCount>
+__global__ __launch_bounds__(warps* lanes) void head_vectors(HeadProjection data) {
+    constexpr int unroll = RowCount < 6 ? 8 : 4;
+    const int lane = static_cast<int>(threadIdx.x) % lanes;
+    const int warp = static_cast<int>(threadIdx.x) / lanes;
+    const int column = (static_cast<int>(blockIdx.x) * warps) + warp;
+    const auto* weight = data.weights + (static_cast<int64_t>(column) * width) + lane;
+    const auto* activation = data.input + lane;
+    cuda::std::array<float, RowCount> sums{};
+#pragma unroll unroll
+    for (int k = 0; k < width; k += lanes) {
+        const float value = __bfloat162float(weight[k]);
+#pragma unroll
+        for (int row = 0; row < RowCount; ++row) {
+            if (RowCount == 5 || row < data.rows) {
+                const int offset = (row * width) + k;
+                sums[row] = fmaf(__bfloat162float(activation[offset]), value, sums[row]);
+            }
+        }
+    }
+#pragma unroll
+    for (int row = 0; row < RowCount; ++row) {
+        if (RowCount == 5 || row < data.rows) {
+            float total = sums[row];
+            for (int delta = lanes / 2; delta > 0; delta /= 2) {
+                total += __shfl_down_sync(0xffffffffU, total, delta);
+            }
+            if (lane == 0) {
+                data.output[(row * vocab) + column] = total;
+            }
+        }
+    }
+}
+
 template <int Groups> void launch(HeadProjection data, cudaStream_t stream) {
     const dim3 grid(vocab / (warps * columns), ((data.rows - 1) / (Groups * fragment)) + 1);
     head_warps<Groups><<<grid, warps * lanes, 0, stream>>>(data);
@@ -247,9 +281,8 @@ template <int Groups> void launch_exact(HeadProjection data, cudaStream_t stream
 
 cudaError_t draft_project_head(const Operators& operators, const void* input, Matrix head,
                                float* output, int32_t rows, cudaStream_t stream) {
-    if (rows < expert_tensor_min_rows || rows > 120 || head.format != WeightFormat::bf16 ||
-        head.cols != width || head.rows != vocab ||
-        reinterpret_cast<uintptr_t>(input) % alignof(unsigned) != 0 ||
+    if (rows <= 1 || rows > 120 || head.format != WeightFormat::bf16 || head.cols != width ||
+        head.rows != vocab || reinterpret_cast<uintptr_t>(input) % alignof(unsigned) != 0 ||
         reinterpret_cast<uintptr_t>(head.data) % alignof(unsigned) != 0 ||
         reinterpret_cast<uintptr_t>(output) % alignof(float2) != 0) {
         return operators.linear(input, head, output, rows, Scalar::bf16, Scalar::fp32, stream);
@@ -260,6 +293,16 @@ cudaError_t draft_project_head(const Operators& operators, const void* input, Ma
         output,
         rows,
     };
+    if (rows < expert_tensor_min_rows) {
+        if (rows == 5) {
+            head_vectors<5><<<vocab / warps, warps * lanes, 0, stream>>>(data);
+        } else if (rows <= 4) {
+            head_vectors<4><<<vocab / warps, warps * lanes, 0, stream>>>(data);
+        } else {
+            head_vectors<7><<<vocab / warps, warps * lanes, 0, stream>>>(data);
+        }
+        return cudaGetLastError();
+    }
     if (rows <= 32) {
         const auto aligned =
             reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(head.data);

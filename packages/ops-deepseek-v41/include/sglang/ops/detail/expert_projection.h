@@ -12,6 +12,9 @@ cudaError_t launch_fallback(ExpertFp8Input input, Matrix weight, uint8_t* packed
 cudaError_t launch_expert(ExpertFp8Input input, const Matrix* weights, void* output,
                           ExpertFp8Jobs jobs, int64_t blocks, const int32_t* active_jobs,
                           cudaStream_t stream);
+cudaError_t launch_expert_tma(ExpertFp8Input input, RoutedExpertBank bank, void* output,
+                              ExpertFp8Jobs jobs, int64_t blocks, const int32_t* active_jobs,
+                              cudaStream_t stream);
 }
 
 #endif

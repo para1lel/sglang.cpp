@@ -72,10 +72,27 @@ void AttentionPlan::append_candidates(const AttentionLane& lane) {
         candidate_ranges.push_back({end, width, candidate_elements});
 }
 
+void AttentionPlan::plan_sparse_prefill() {
+    const auto& entries = spans[0].host;
+    for (int32_t begin = 0; begin < rows();) {
+        const auto phase = entries[begin].attention_phase;
+        const auto boundary =
+            std::find_if(entries.begin() + begin + 1, entries.end(),
+                         [phase](const QuerySpan& span) { return span.attention_phase != phase; });
+        const auto end = static_cast<int32_t>(boundary - entries.begin());
+        const bool wide = phase == SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL;
+        sparse_prefill_runs.push_back({end, wide});
+        if (!wide)
+            legacy_sparse_rows = std::max(legacy_sparse_rows, end - begin);
+        begin = end;
+    }
+}
+
 void AttentionPlan::reset() {
     lanes.clear();
     fresh.clear();
     candidate_ranges.clear();
+    sparse_prefill_runs.clear();
     retained_rows.clear();
     positions.host.clear();
     pages.host.clear();
@@ -90,6 +107,7 @@ void AttentionPlan::reset() {
     tail_sources.host.clear();
     max_visible = {};
     fresh_rows = 0;
+    legacy_sparse_rows = 0;
     candidate_elements = 0;
 }
 
@@ -156,6 +174,10 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
     if (decode_graph) {
         plan.pad_decode(graph_rows);
         reserve_decode_metadata(graph_rows);
+    }
+    if (!decode_graph && operators.supports_wide_sparse_prefill()) {
+        plan.plan_sparse_prefill();
+        upper.plan_sparse_prefill();
     }
     reserve();
     if (wide_projection.enabled(plan.rows())) {

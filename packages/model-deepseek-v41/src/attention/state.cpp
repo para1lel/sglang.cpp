@@ -92,6 +92,8 @@ TargetAttentionState::TargetAttentionState(const RankWeights& weights, const Ope
     if (active_slots <= 0 || tokens <= 0 || tokens % 2 != 0 || capacity <= 0)
         throw std::invalid_argument("Invalid target attention cache geometry");
     const DeviceGuard guard(device);
+    if (operators.supports_wide_sparse_prefill())
+        check_cuda(operators.wide_sparse_prefill_initialize(), "Initialize wide sparse prefill");
     cursors.resize(active_slots);
     for (int32_t layer = 0; layer < target_layers; ++layer) {
         auto& loaded = layers[layer];
@@ -151,21 +153,27 @@ void TargetAttentionState::reserve() {
     work.index_weights.reserve(device, tile * index_heads * bf16_bytes);
     const auto max_visible = plan.max_visible[0];
     const int32_t scratch_rows = decode_graph ? attention_tile_rows : static_cast<int32_t>(tile);
-    reserve_tile_scratch(scratch_rows, max_visible);
+    auto legacy_rows = scratch_rows;
+    if (!decode_graph && !plan.sparse_prefill_runs.empty())
+        legacy_rows =
+            std::min(scratch_rows, std::max(plan.legacy_sparse_rows, upper.legacy_sparse_rows));
+    reserve_tile_scratch({scratch_rows, max_visible, legacy_rows});
     work.selected.reserve(device, rows *
                                       static_cast<size_t>(std::min(max_visible, max_index_topk)) *
                                       sizeof(int32_t));
     work.candidates.reserve(device, queries(candidate_layer).candidate_elements * sizeof(int32_t));
 }
 
-void TargetAttentionState::reserve_tile_scratch(int32_t rows, int32_t max_visible) {
-    if (rows == 0)
+void TargetAttentionState::reserve_tile_scratch(TileScratchShape shape) {
+    if (shape.rows == 0)
         return;
-    const auto index_bytes = std::max(operators.index_workspace(rows, max_visible, false),
-                                      operators.index_workspace(rows, max_visible, true));
-    const auto top_k = std::min(max_index_topk, max_visible);
-    const auto sparse_bytes = operators.sparse_attention_workspace(rows, top_k);
-    tile_scratch.reserve(device, std::max(index_bytes, sparse_bytes));
+    const auto index_bytes =
+        std::max(operators.index_workspace(shape.rows, shape.max_visible, false),
+                 operators.index_workspace(shape.rows, shape.max_visible, true));
+    const auto top_k = std::min(max_index_topk, shape.max_visible);
+    const auto sparse_bytes = operators.sparse_attention_workspace(shape.legacy_sparse_rows, top_k);
+    const auto window_bytes = operators.sparse_attention_workspace(shape.rows, 0);
+    tile_scratch.reserve(device, std::max({index_bytes, sparse_bytes, window_bytes}));
 }
 
 int32_t attention_output_tile_rows(size_t rows) noexcept {

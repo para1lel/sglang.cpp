@@ -130,6 +130,25 @@ cudaError_t Operators::linear_expert_mxfp8_bounded(ExpertFp8Input input, const M
         context_, input, weights, output, jobs, active_jobs, stream));
 }
 
+bool Operators::supports_routed_tma() const noexcept {
+    constexpr auto size = offsetof(SglangOpsDeepSeekV41V1, linear_expert_mxfp8_tma) +
+                          sizeof(api_->linear_expert_mxfp8_tma);
+    return api_->struct_size >= size && api_->encode_routed_mxfp4_map != nullptr &&
+           api_->linear_expert_mxfp8_tma != nullptr;
+}
+
+cudaError_t Operators::encode_routed_mxfp4_map(Matrix weight, RoutedTensorMap* map) const noexcept {
+    return static_cast<cudaError_t>(api_->encode_routed_mxfp4_map(context_, weight, map));
+}
+
+cudaError_t Operators::linear_expert_mxfp8_tma(ExpertFp8Input input, RoutedExpertBank bank,
+                                               void* output, ExpertFp8Jobs jobs,
+                                               const int32_t* active_jobs,
+                                               cudaStream_t stream) const noexcept {
+    return static_cast<cudaError_t>(
+        api_->linear_expert_mxfp8_tma(context_, input, bank, output, jobs, active_jobs, stream));
+}
+
 cudaError_t Operators::embedding(const void* table, int32_t vocabulary, int32_t width,
                                  const int32_t* tokens, void* output, int32_t rows,
                                  cudaStream_t stream) const noexcept {
@@ -234,6 +253,26 @@ cudaError_t Operators::sparse_attention_mxfp8(const void* query, const float* si
                                               cudaStream_t stream) const noexcept {
     return static_cast<cudaError_t>(api_->sparse_attention_mxfp8(
         context_, query, sink, spans, selected, rotary, output, plan, workspace, stream));
+}
+
+bool Operators::supports_wide_sparse_prefill() const noexcept {
+    constexpr auto size =
+        offsetof(SglangOpsDeepSeekV41V1, wide_sparse_prefill) + sizeof(api_->wide_sparse_prefill);
+    return api_->struct_size >= size && api_->wide_sparse_prefill != nullptr &&
+           api_->wide_sparse_prefill_initialize != nullptr;
+}
+
+cudaError_t Operators::wide_sparse_prefill_initialize() const noexcept {
+    return static_cast<cudaError_t>(api_->wide_sparse_prefill_initialize(context_));
+}
+
+cudaError_t Operators::wide_sparse_prefill(const void* query, const float* sink,
+                                           const QuerySpan* spans, const int32_t* selected,
+                                           const float* rotary, SparseAttentionOutput output,
+                                           SparseAttentionPlan plan, int32_t physical_pages,
+                                           cudaStream_t stream) const noexcept {
+    return static_cast<cudaError_t>(api_->wide_sparse_prefill(
+        context_, query, sink, spans, selected, rotary, output, plan, physical_pages, stream));
 }
 
 cudaError_t Operators::attention_rotary_rows(const int32_t* positions, const float* inv_freq,

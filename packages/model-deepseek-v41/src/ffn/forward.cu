@@ -533,11 +533,21 @@ void run_routed_ffn(const FfnRank& rank, const RoutedFfnBatch& batch) {
     const int width = rank.weights->shared.gate.rows;
     const auto local = static_cast<size_t>(rank.weights->local_experts);
     const auto* matrices = static_cast<const Matrix*>(rank.weights->routed.data());
+    const auto* maps = static_cast<const RoutedTensorMap*>(rank.weights->routed_maps.data());
+    constexpr int minimum_tma_jobs = 13;
+    constexpr int minimum_bounded_tma_rows = 48;
+    const bool use_tma =
+        maps != nullptr && (batch.active_jobs == nullptr ? batch.max_jobs >= minimum_tma_jobs
+                                                         : rank.rows >= minimum_bounded_tma_rows);
     const auto packed = packed_rows(ws.intermediate, batch.rows, width);
-    const auto project_batch = [&](ExpertFp8Input input, const Matrix* bank, void* output,
-                                   int columns) {
+    const auto project_batch = [&](ExpertFp8Input input, size_t offset, void* output, int columns) {
         const ExpertFp8Jobs jobs{batch.jobs, batch.max_jobs, columns};
-        if (batch.active_jobs == nullptr) {
+        const auto* bank = matrices + offset;
+        if (use_tma) {
+            check_cuda(rank.ops->linear_expert_mxfp8_tma(input, {bank, maps + offset}, output, jobs,
+                                                         batch.active_jobs, rank.stream),
+                       "Project DeepSeek routed expert activations with TMA");
+        } else if (batch.active_jobs == nullptr) {
             project(rank, input, {{}, bank, jobs}, output);
         } else {
             check_cuda(rank.ops->linear_expert_mxfp8_bounded(input, bank, output, jobs,
@@ -545,16 +555,15 @@ void run_routed_ffn(const FfnRank& rank, const RoutedFfnBatch& batch) {
                        "Project compact DeepSeek expert activations");
         }
     };
-    project_batch(batch.input, matrices, ws.gate.data(), width);
-    project_batch(batch.input, matrices + local, ws.up.data(), width);
+    project_batch(batch.input, 0, ws.gate.data(), width);
+    project_batch(batch.input, local, ws.up.data(), width);
     const Activation activation{
         static_cast<const __nv_bfloat16*>(ws.gate.data()),
         static_cast<const __nv_bfloat16*>(ws.up.data()),
         batch.weights,
     };
     quantize<true>(rank, activation, packed, width, batch.rows, batch.active_rows);
-    project_batch(projection_input(packed, width), matrices + (2 * local), batch.output,
-                  hidden_width);
+    project_batch(projection_input(packed, width), 2 * local, batch.output, hidden_width);
 }
 
 void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,

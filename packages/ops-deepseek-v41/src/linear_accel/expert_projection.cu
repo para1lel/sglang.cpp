@@ -84,6 +84,35 @@ cudaError_t linear_mxfp8(const uint8_t* input, const uint8_t* input_scales, Matr
         {{input, input_scales, weight.cols}, weight, {nullptr, nullptr, output}, rows, 1}, stream);
 }
 
+namespace {
+
+cudaError_t project_experts(ExpertFp8Input input, RoutedExpertBank bank, void* output,
+                            ExpertFp8Jobs jobs, const int32_t* active_jobs, cudaStream_t stream) {
+    if (jobs.count == 0)
+        return cudaSuccess;
+
+    const auto blocks = static_cast<int64_t>(jobs.count) * (jobs.output_width / tile_width);
+    if (jobs.count < 0 || jobs.output_width <= 0 || jobs.output_width % tile_width != 0 ||
+        blocks > std::numeric_limits<int32_t>::max() || input.values == nullptr ||
+        input.scales == nullptr || bank.weights == nullptr || output == nullptr ||
+        jobs.tiles == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    constexpr int hidden = 5120;
+    constexpr int intermediate = 2304;
+    const bool checkpoint_shape = (input.width == hidden && jobs.output_width == intermediate) ||
+                                  (input.width == intermediate && jobs.output_width == hidden);
+    if (bank.maps != nullptr && checkpoint_shape &&
+        reinterpret_cast<uintptr_t>(input.values) % sizeof(uint4) == 0 &&
+        reinterpret_cast<uintptr_t>(input.scales) % sizeof(unsigned) == 0) {
+        return packed_pipeline::launch_expert_tma(input, bank, output, jobs, blocks, active_jobs,
+                                                  stream);
+    }
+    return packed_pipeline::launch_expert(input, bank.weights, output, jobs, blocks, active_jobs,
+                                          stream);
+}
+}
+
 cudaError_t linear_expert_mxfp8(ExpertFp8Input input, Matrix weight, const Matrix* weights,
                                 void* output, ExpertFp8Jobs jobs, cudaStream_t stream) {
     if (jobs.count == 0) {
@@ -98,17 +127,12 @@ cudaError_t linear_expert_mxfp8(ExpertFp8Input input, Matrix weight, const Matri
 cudaError_t linear_expert_mxfp8_bounded(ExpertFp8Input input, const Matrix* weights, void* output,
                                         ExpertFp8Jobs jobs, const int32_t* active_jobs,
                                         cudaStream_t stream) {
-    if (jobs.count == 0) {
-        return cudaSuccess;
-    }
-    const auto blocks = static_cast<int64_t>(jobs.count) * (jobs.output_width / tile_width);
-    if (jobs.count < 0 || jobs.output_width <= 0 || jobs.output_width % tile_width != 0 ||
-        blocks > std::numeric_limits<int32_t>::max() || input.values == nullptr ||
-        input.scales == nullptr || weights == nullptr || output == nullptr ||
-        jobs.tiles == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    return packed_pipeline::launch_expert(input, weights, output, jobs, blocks, active_jobs,
-                                          stream);
+    return project_experts(input, {weights, nullptr}, output, jobs, active_jobs, stream);
+}
+
+cudaError_t linear_expert_mxfp8_tma(ExpertFp8Input input, RoutedExpertBank bank, void* output,
+                                    ExpertFp8Jobs jobs, const int32_t* active_jobs,
+                                    cudaStream_t stream) {
+    return project_experts(input, bank, output, jobs, active_jobs, stream);
 }
 }

@@ -65,6 +65,10 @@ constexpr SglangOpsDeepSeekV41V1 api{
     .dspark_tokens = Operator<dspark_tokens>::call,
     .dspark_markov = Operator<dspark_markov>::call,
     .linear_expert_mxfp8_bounded = Operator<linear_expert_mxfp8_bounded>::call,
+    .encode_routed_mxfp4_map = Operator<encode_routed_mxfp4_map>::call,
+    .linear_expert_mxfp8_tma = Operator<linear_expert_mxfp8_tma>::call,
+    .wide_sparse_prefill_initialize = Operator<wide_sparse_prefill_initialize>::call,
+    .wide_sparse_prefill = Operator<wide_sparse_prefill>::call,
 };
 
 int start([[maybe_unused]] const SglangHostV1* host,

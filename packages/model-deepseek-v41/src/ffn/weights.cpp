@@ -1,4 +1,5 @@
 #include "sglang/model_deepseek_v41/ffn/forward.h"
+#include "sglang/model_deepseek_v41/detail/operators.h"
 
 #include <stdexcept>
 #include <string>
@@ -28,9 +29,24 @@ ExpertWeights load_expert(const RankWeights& weights, const std::string& prefix,
     };
 }
 
+void upload_routed_maps(FfnWeights& ffn, const Operators& operators,
+                        const std::vector<Matrix>& routed, int device) {
+    std::vector<RoutedTensorMap> maps(routed.size());
+    for (size_t i = 0; i < maps.size(); ++i) {
+        const auto status = operators.encode_routed_mxfp4_map(routed[i], &maps[i]);
+        if (status == cudaErrorNotSupported)
+            return;
+        check_cuda(status, "Encode DeepSeek routed expert tensor map");
+    }
+    const auto bytes = maps.size() * sizeof(RoutedTensorMap);
+    ffn.routed_maps.reserve(device, bytes);
+    check_cuda(cudaMemcpy(ffn.routed_maps.data(), maps.data(), bytes, cudaMemcpyHostToDevice),
+               "Upload DeepSeek routed expert tensor maps");
+}
 }
 
-FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank) {
+FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank,
+                    const Operators* operators) {
     if (rank < 0 || rank >= dep_ranks)
         throw std::invalid_argument("Invalid DeepSeek expert rank");
     const std::string prefix = std::string(layer_prefix) + ".ffn";
@@ -45,6 +61,7 @@ FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, i
     FfnWeights ffn{
         router,
         static_cast<const float*>(bias.data),
+        {},
         {},
         local,
         load_expert(weights, prefix + ".shared_experts", WeightFormat::mxfp8),
@@ -64,7 +81,9 @@ FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, i
     ffn.routed.reserve(weights.device(), bytes);
     check_cuda(cudaMemcpy(ffn.routed.data(), routed.data(), bytes, cudaMemcpyHostToDevice),
                "Upload DeepSeek routed expert descriptors");
+    if (operators != nullptr && operators->supports_routed_tma()) {
+        upload_routed_maps(ffn, *operators, routed, weights.device());
+    }
     return ffn;
 }
-
 }

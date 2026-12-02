@@ -42,6 +42,8 @@ inline constexpr int32_t expert_tile_rows = 32;
 using ExpertTile = SglangDeepSeekV41ExpertTileV1;
 using ExpertFp8Input = SglangDeepSeekV41ExpertFp8InputV1;
 using ExpertFp8Jobs = SglangDeepSeekV41ExpertFp8JobsV1;
+using RoutedTensorMap = SglangDeepSeekV41RoutedTensorMapV1;
+using RoutedExpertBank = SglangDeepSeekV41RoutedExpertBankV1;
 using QuerySpan = SglangDeepSeekV41QuerySpanV1;
 using CacheView = SglangDeepSeekV41CacheViewV1;
 using SparseAttentionPlan = SglangDeepSeekV41SparseAttentionPlanV1;
@@ -82,6 +84,10 @@ cudaError_t linear_expert_mxfp8(ExpertFp8Input input, Matrix weight, const Matri
 cudaError_t linear_expert_mxfp8_bounded(ExpertFp8Input input, const Matrix* weights, void* output,
                                         ExpertFp8Jobs jobs, const int32_t* active_jobs,
                                         cudaStream_t stream);
+cudaError_t encode_routed_mxfp4_map(Matrix weight, RoutedTensorMap* map);
+cudaError_t linear_expert_mxfp8_tma(ExpertFp8Input input, RoutedExpertBank bank, void* output,
+                                    ExpertFp8Jobs jobs, const int32_t* active_jobs,
+                                    cudaStream_t stream);
 cudaError_t embedding(const void* table, int32_t vocabulary, int32_t width, const int32_t* tokens,
                       void* output, int32_t rows, cudaStream_t stream);
 cudaError_t rms_norm(const void* input, const void* weight, void* output, int32_t rows,
@@ -118,6 +124,11 @@ cudaError_t sparse_attention_mxfp8(const void* query, const float* sink, const Q
                                    const int32_t* selected, const float* rotary,
                                    SparseAttentionOutput output, SparseAttentionPlan plan,
                                    void* workspace, cudaStream_t stream);
+cudaError_t wide_sparse_prefill_initialize();
+cudaError_t wide_sparse_prefill(const void* query, const float* sink, const QuerySpan* spans,
+                                const int32_t* selected, const float* rotary,
+                                SparseAttentionOutput output, SparseAttentionPlan plan,
+                                int32_t physical_pages, cudaStream_t stream);
 cudaError_t attention_rotary_rows(const int32_t* positions, const float* inv_freq, float* rotary,
                                   int32_t rows, cudaStream_t stream);
 size_t index_selection_scratch_bytes(int32_t max_rows, int32_t max_score_elements);

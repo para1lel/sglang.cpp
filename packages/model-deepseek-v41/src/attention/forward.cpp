@@ -214,10 +214,15 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
     auto* output_base = static_cast<uint8_t*>(batch.output) -
                         (static_cast<size_t>(batch.row) * hidden_width * bf16_bytes);
     const auto output_tile = attention_output_tile_rows(static_cast<size_t>(wave.rows()));
+    const auto& runs = wave.sparse_prefill_runs;
+    auto run = top_k == 0 ? runs.end()
+                          : std::ranges::upper_bound(runs, batch.row, {}, &SparsePrefillRun::end);
     for (int32_t start = 0; start < count;) {
         const auto row = batch.row + start;
         const auto bank_row = row % output_tile;
-        const auto run_rows = std::min(count - start, output_tile - bank_row);
+        auto run_rows = std::min(count - start, output_tile - bank_row);
+        if (run != runs.end())
+            run_rows = std::min(run_rows, run->end - row);
         const auto [cache, spans, selected] = records(attention, row);
         const auto offset = static_cast<size_t>(start) * width;
         const auto rope_offset = static_cast<size_t>(row) * rotary_width;
@@ -227,12 +232,22 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         };
         const SparseAttentionPlan launch{cache, run_rows, top_k, scale};
         const auto* run_query = query + (offset * bf16_bytes);
-        check_cuda(operators.sparse_attention_mxfp8(run_query, weights.sink, spans, selected,
-                                                    rotary + rope_offset, packed, launch,
-                                                    tile_scratch.data(), stream),
-                   "Run target sparse attention");
+        const auto* run_rotary = rotary + rope_offset;
+        if (run != runs.end() && run->wide) {
+            check_cuda(operators.wide_sparse_prefill(run_query, weights.sink, spans, selected,
+                                                     run_rotary, packed, launch, page_capacity,
+                                                     stream),
+                       "Run wide target sparse prefill");
+        } else {
+            check_cuda(operators.sparse_attention_mxfp8(run_query, weights.sink, spans, selected,
+                                                        run_rotary, packed, launch,
+                                                        tile_scratch.data(), stream),
+                       "Run target sparse attention");
+        }
         start += run_rows;
         const auto end = row + run_rows;
+        if (run != runs.end() && end == run->end)
+            ++run;
         const auto output_rows = bank_row + run_rows;
         if (output_rows != output_tile && end != wave.rows())
             continue;

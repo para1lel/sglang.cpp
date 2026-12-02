@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define SGLANG_OPS_DEEPSEEK_V41_CAPABILITY "sglang.ops.cuda.deepseek.v41"
-#define SGLANG_OPS_DEEPSEEK_V41_VERSION "2.0.0"
+#define SGLANG_OPS_DEEPSEEK_V41_VERSION "2.1.0"
 
 #define SGLANG_DEEPSEEK_V41_SCALAR_BF16 UINT8_C(0)
 #define SGLANG_DEEPSEEK_V41_SCALAR_FP32 UINT8_C(1)
@@ -47,6 +47,8 @@ typedef struct SglangDeepSeekV41IndexPlanV1 SglangDeepSeekV41IndexPlanV1;
 typedef struct SglangDeepSeekV41Bf16ProjectionV1 SglangDeepSeekV41Bf16ProjectionV1;
 typedef struct SglangDeepSeekV41ExpertFp8InputV1 SglangDeepSeekV41ExpertFp8InputV1;
 typedef struct SglangDeepSeekV41ExpertFp8JobsV1 SglangDeepSeekV41ExpertFp8JobsV1;
+typedef struct SglangDeepSeekV41RoutedTensorMapV1 SglangDeepSeekV41RoutedTensorMapV1;
+typedef struct SglangDeepSeekV41RoutedExpertBankV1 SglangDeepSeekV41RoutedExpertBankV1;
 typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #endif
 
@@ -139,6 +141,15 @@ struct SglangDeepSeekV41ExpertFp8JobsV1 {
     const SglangDeepSeekV41ExpertTileV1* tiles;
     int32_t count;
     int32_t output_width;
+};
+
+struct SglangDeepSeekV41RoutedTensorMapV1 {
+    uint64_t words[16];
+};
+
+struct SglangDeepSeekV41RoutedExpertBankV1 {
+    const SglangDeepSeekV41MatrixV1* weights;
+    const SglangDeepSeekV41RoutedTensorMapV1* maps;
 };
 
 struct SglangOpsDeepSeekV41V1 {
@@ -282,6 +293,21 @@ struct SglangOpsDeepSeekV41V1 {
                                            const SglangDeepSeekV41MatrixV1* weights, void* output,
                                            SglangDeepSeekV41ExpertFp8JobsV1 jobs,
                                            const int32_t* active_jobs, void* stream);
+    int32_t (*encode_routed_mxfp4_map)(const SglangDeepSeekV41ContextV1* context,
+                                       SglangDeepSeekV41MatrixV1 weight,
+                                       SglangDeepSeekV41RoutedTensorMapV1* map);
+    int32_t (*linear_expert_mxfp8_tma)(const SglangDeepSeekV41ContextV1* context,
+                                       SglangDeepSeekV41ExpertFp8InputV1 input,
+                                       SglangDeepSeekV41RoutedExpertBankV1 bank, void* output,
+                                       SglangDeepSeekV41ExpertFp8JobsV1 jobs,
+                                       const int32_t* active_jobs, void* stream);
+    int32_t (*wide_sparse_prefill_initialize)(const SglangDeepSeekV41ContextV1* context);
+    int32_t (*wide_sparse_prefill)(const SglangDeepSeekV41ContextV1* context, const void* query,
+                                   const float* sink, const SglangDeepSeekV41QuerySpanV1* spans,
+                                   const int32_t* selected, const float* rotary,
+                                   SglangDeepSeekV41SparseAttentionOutputV1 output,
+                                   SglangDeepSeekV41SparseAttentionPlanV1 plan,
+                                   int32_t physical_pages, void* stream);
 };
 
 #endif

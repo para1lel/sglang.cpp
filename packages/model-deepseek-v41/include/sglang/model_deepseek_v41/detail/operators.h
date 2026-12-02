@@ -43,6 +43,11 @@ class Operators {
                                             void* output, ExpertFp8Jobs jobs,
                                             const int32_t* active_jobs,
                                             cudaStream_t stream) const noexcept;
+    bool supports_routed_tma() const noexcept;
+    cudaError_t encode_routed_mxfp4_map(Matrix weight, RoutedTensorMap* map) const noexcept;
+    cudaError_t linear_expert_mxfp8_tma(ExpertFp8Input input, RoutedExpertBank bank, void* output,
+                                        ExpertFp8Jobs jobs, const int32_t* active_jobs,
+                                        cudaStream_t stream) const noexcept;
     cudaError_t embedding(const void* table, int32_t vocabulary, int32_t width,
                           const int32_t* tokens, void* output, int32_t rows,
                           cudaStream_t stream) const noexcept;
@@ -83,6 +88,12 @@ class Operators {
                                        const int32_t* selected, const float* rotary,
                                        SparseAttentionOutput output, SparseAttentionPlan plan,
                                        void* workspace, cudaStream_t stream) const noexcept;
+    bool supports_wide_sparse_prefill() const noexcept;
+    cudaError_t wide_sparse_prefill_initialize() const noexcept;
+    cudaError_t wide_sparse_prefill(const void* query, const float* sink, const QuerySpan* spans,
+                                    const int32_t* selected, const float* rotary,
+                                    SparseAttentionOutput output, SparseAttentionPlan plan,
+                                    int32_t physical_pages, cudaStream_t stream) const noexcept;
     cudaError_t attention_rotary_rows(const int32_t* positions, const float* inv_freq,
                                       float* rotary, int32_t rows,
                                       cudaStream_t stream) const noexcept;

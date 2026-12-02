@@ -23,6 +23,7 @@ struct FfnWeights {
     Matrix router;
     const float* bias;
     DeviceBuffer routed;
+    DeviceBuffer routed_maps;
     int local_experts;
     ExpertWeights shared;
     int top_k;
@@ -66,7 +67,8 @@ struct FfnRank {
     const Operators* ops;
 };
 
-FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank);
+FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank,
+                    const Operators* operators = nullptr);
 void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,
                  const std::array<FfnRank, dep_ranks>& ranks);
 

@@ -24,7 +24,7 @@ target_end()
 
 target("sglang-ops-deepseek-v41")
     set_kind("shared")
-    set_version("2.0.0")
+    set_version("2.1.0")
     set_values("sglang.plugin.name", "ops-deepseek-v41")
     set_targetdir("$(builddir)/packages/ops-deepseek-v41")
     add_rules("sglang.plugin")

@@ -130,13 +130,15 @@ __device__ inline Candidate better(Candidate a, Candidate b) {
 enum class RowCount : int {};
 
 template <bool Split>
-__global__ void select(float* logits, const float* bias, int32_t* ids, float* weights,
-                       RowCount row_count, float scale) {
+__global__ void select(float* logits, const float* bias, const float* image_bias,
+                       const uint16_t* image_mask, int32_t* ids, float* weights, RowCount row_count,
+                       float scale) {
     const int rows = static_cast<int>(row_count);
     constexpr int lane_count = 32;
     constexpr int lane_experts = experts / lane_count;
     const int lane = static_cast<int>(threadIdx.x);
     const int row = static_cast<int>(blockIdx.x);
+    const auto* row_bias = image_mask != nullptr && image_mask[row] != 0 ? image_bias : bias;
     const int pitch = rows * experts;
     float raw[lane_experts];
     float scores[lane_experts];
@@ -158,7 +160,7 @@ __global__ void select(float* logits, const float* bias, int32_t* ids, float* we
         asm("ex2.approx.f32 %0, %1;" : "=f"(exponent) : "f"(x * 1.4426950408889634F));
         const float softplus = x > 20.F ? x : logf(1.F + exponent);
         asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(raw[i]) : "f"(softplus));
-        const float biased = raw[i] + bias[expert];
+        const float biased = raw[i] + row_bias[expert];
         scores[i] = isnan(biased) ? -1.0e30F : biased;
     }
     float chosen = 0.F;
@@ -200,15 +202,15 @@ __global__ void select(float* logits, const float* bias, int32_t* ids, float* we
         weights[(row * top_k) + lane] = normalization * chosen;
     }
 }
-
 }
 
 size_t scratch_bytes(int rows) {
     return size_t{experts} * rows * (rows <= 4 ? 1 : split_k) * sizeof(float);
 }
 
-cudaError_t launch(Projection projection, const float* bias, float* scratch, int32_t* ids,
-                   float* weights, int rows, float scale, cudaStream_t stream) {
+cudaError_t launch(Projection projection, const float* bias, const float* image_bias,
+                   const uint16_t* image_mask, float* scratch, int32_t* ids, float* weights,
+                   int rows, float scale, cudaStream_t stream) {
     const auto* x = static_cast<const __nv_bfloat16*>(projection.activation);
     const auto* w = static_cast<const uint16_t*>(projection.weight);
     switch (rows) {
@@ -231,11 +233,12 @@ cudaError_t launch(Projection projection, const float* bias, float* scratch, int
         return status;
     }
     if (rows <= 4) {
-        select<false><<<rows, 32, 0, stream>>>(scratch, bias, ids, weights, RowCount{rows}, scale);
+        select<false><<<rows, 32, 0, stream>>>(scratch, bias, image_bias, image_mask, ids, weights,
+                                               RowCount{rows}, scale);
     } else {
-        select<true><<<rows, 32, 0, stream>>>(scratch, bias, ids, weights, RowCount{rows}, scale);
+        select<true><<<rows, 32, 0, stream>>>(scratch, bias, image_bias, image_mask, ids, weights,
+                                              RowCount{rows}, scale);
     }
     return cudaGetLastError();
 }
-
 }

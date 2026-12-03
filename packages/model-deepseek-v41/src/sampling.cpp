@@ -107,9 +107,9 @@ Request::Request(const SglangModelRequestV1& request, ReplayPrefix prefix, uint6
       prefix_hit(prefix.hit), replay_begin(prefix.begin), callbacks(request.callback_context),
       text_stop(request.text_stop), claim_completion(request.claim_completion) {
     validate_options(options, prompt.size());
-    if (request.media != nullptr || replay_begin < 0 || replay_begin > prefix_hit ||
+    if (replay_begin < 0 || replay_begin > prefix_hit ||
         prefix_hit >= static_cast<int32_t>(prompt.size()))
-        throw std::invalid_argument("Invalid DeepSeek text prefill admission");
+        throw std::invalid_argument("Invalid DeepSeek prefill admission");
     const std::span input_biases(options.logit_bias, options.logit_bias_count);
     for (const auto bias : input_biases) {
         if (!valid_token(bias.token_id) || !std::isfinite(bias.bias))

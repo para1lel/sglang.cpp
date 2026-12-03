@@ -52,15 +52,19 @@ FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, i
     const std::string prefix = std::string(layer_prefix) + ".ffn";
     const Matrix router = weights.at(prefix + ".gate.weight");
     const Matrix bias = weights.at(prefix + ".gate.bias");
+    const Matrix image_bias = weights.at(prefix + ".gate.bias_vl");
     if ((router.rows != target_experts && router.rows != draft_experts) ||
         router.cols != hidden_width || router.format != WeightFormat::bf16 ||
-        bias.rows != router.rows || bias.cols != 1 || bias.format != WeightFormat::fp32)
+        bias.rows != router.rows || bias.cols != 1 || bias.format != WeightFormat::fp32 ||
+        image_bias.rows != router.rows || image_bias.cols != 1 ||
+        image_bias.format != WeightFormat::fp32)
         throw std::invalid_argument("Invalid DeepSeek routing tensors at " + prefix);
 
     const int local = router.rows / dep_ranks;
     FfnWeights ffn{
         router,
         static_cast<const float*>(bias.data),
+        static_cast<const float*>(image_bias.data),
         {},
         {},
         local,

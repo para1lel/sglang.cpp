@@ -31,6 +31,6 @@ cudaError_t engram_unpack(const uint32_t* routes, int stride, EngramOffsets offs
                           const EngramPackedRow* result, void* output, int rows,
                           cudaStream_t stream);
 cudaError_t engram_gate(void* residual, const void* projection, const Matrix& q_weight,
-                        const Matrix& k_weight, int rows, cudaStream_t stream);
-
+                        const Matrix& k_weight, const uint16_t* image_mask, int rows,
+                        cudaStream_t stream);
 }

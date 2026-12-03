@@ -1,5 +1,7 @@
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
+#include "sglang/model_deepseek_v41/detail/media.h"
 #include "sglang/json.h"
 #include "sglang/server/deepseek_v41_protocol.h"
 
@@ -113,33 +115,6 @@ SglangStringV1 budget_error(const SglangModelConstraintV1* constraint) {
 
 void release_constraint(SglangModelConstraintV1* constraint) {
     const std::unique_ptr<NativeConstraint> owner(reinterpret_cast<NativeConstraint*>(constraint));
-}
-
-int media_error(SglangErrorV1* error) {
-    return set_model_error(error, SGLANG_MODEL_INVALID,
-                           "DeepSeek-V4.1-Flash serving accepts text inputs");
-}
-
-int prepare_rgb([[maybe_unused]] auto* instance, [[maybe_unused]] const SglangModelRgbV1* rgb,
-                [[maybe_unused]] SglangModelPreparedMediaSinkV1 sink, [[maybe_unused]] auto* output,
-                SglangErrorV1* error) {
-    return media_error(error);
-}
-
-int expand_media([[maybe_unused]] const void* instance, SglangModelTokensV1 input,
-                 [[maybe_unused]] const SglangModelMediaPartV1* parts, size_t count,
-                 SglangModelTokenSinkV1 sink, void* output, SglangErrorV1* error) {
-    if (count != 0)
-        return media_error(error);
-    return deliver(sink(output, input), error);
-}
-
-int encode_media([[maybe_unused]] auto* instance,
-                 [[maybe_unused]] const SglangModelMediaPartV1* parts, size_t count,
-                 [[maybe_unused]] int (*cancel)(void*), [[maybe_unused]] auto* context,
-                 SglangModelMediaV1** output, SglangErrorV1* error) {
-    *output = nullptr;
-    return count == 0 ? SGLANG_MODEL_OK : media_error(error);
 }
 
 size_t media_count(const SglangModelMediaV1* media) {

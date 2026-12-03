@@ -45,10 +45,13 @@ class Checkpoint {
   public:
     Checkpoint(const std::filesystem::path& directory, const std::array<int, dep_ranks>& devices,
                bool load_draft);
+    static RankWeights load_vision(const std::filesystem::path& directory, int device);
     const RankWeights& rank(size_t rank) const;
     const std::string& identity() const noexcept;
 
   private:
+    Checkpoint(const std::filesystem::path& directory, const std::array<int, dep_ranks>& devices,
+               bool load_draft, bool vision_only);
     std::array<RankWeights, dep_ranks> ranks_;
     std::string identity_;
 };

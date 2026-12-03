@@ -16,7 +16,7 @@ This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay la
 
 | Input | Identity |
 | --- | --- |
-| Model and alias | `/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash` and `DeepSeek-V4.1-Flash`. The observed config matches `deepseek-ai/DeepSeek-V4.1-Flash` at `314113f8a7dadb388215396ba5fbee2c610a04d6`. Use the local checkpoint directory as the replay tokenizer. [Checkpoint and tokenizer hashes](research/deepseek-v41-agentx.md#workload-and-tokenizer) |
+| Model and alias | Both arms use `/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash` and the served alias `DeepSeek-V4.1-Flash`. The local config matches the base checkpoint at `314113f8a7dadb388215396ba5fbee2c610a04d6`. Use the local checkpoint directory as the replay tokenizer. [Checkpoint and tokenizer hashes](research/deepseek-v41-agentx.md#workload-and-tokenizer) |
 | Reference engine | `vllm-project/vllm` at `08c86d27333cce0d8ac73c587e562394bf1ae0be`, wheel `0.34.1rc1.dev457+g08c86d273`, SHA-256 `ea8ac4b3383fca3d976c624ce957d231f2b01854990d7d08bcd929c01ad0641e`. |
 | Reference router | `vllm-router==0.1.17`, Linux x86-64 ABI3 wheel, SHA-256 `85c96bea4d573a49b5a8ae4c72ee3dfe733aba26b6f1ff1256e6142f1f42694d`. |
 | Reference recipe | `b200_agentx_dep` / `dep4_c66`, JSON SHA-256 `d0c188a3a612d9bcc94a45ad32481bb23b9111d2ff95036abac2ffce0725cb36`. The local launcher applies the serving overrides below. [Recipe provenance](research/deepseek-v41-agentx.md#published-point-and-local-reference) |
@@ -27,7 +27,7 @@ This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay la
 
 AgentX sends streaming Chat Completions with `ignore_eos` and `stream_options.include_usage`. Preserve its `X-Correlation-ID` header. Both arms use DeepSeek V4.1 chat rendering with high-effort thinking by default. Return a finish choice and terminal prompt and completion counts. Return `usage.prompt_tokens_details.cached_tokens`, including zero, before `[DONE]`. [Replay and wire semantics](research/deepseek-v41-agentx.md#workload-and-tokenizer)
 
-The reference router listens on `127.0.0.1:8000`. It uses `consistent_hash` routing to the four internal data-parallel ranks through the engine on `127.0.0.1:8100`. The engine uses the recipe’s Rust frontend, Engram embedding across DP, FP8 KV selection, and 32,768 batch-token limit. It uses 128 sequence slots per rank and a 12,884,901,888-byte KV budget per rank. The launcher selects the local checkpoint and served alias. It explicitly enables prefix caching and prompt-token details. It uses the pinned recipe’s `FULL_AND_PIECEWISE` CUDA graph mode. The verifier uses probabilistic drafting, block rejection sampling, and adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
+The reference router listens on `127.0.0.1:8000`. It uses `consistent_hash` routing to the four internal data-parallel ranks through the engine on `127.0.0.1:8100`. The engine uses the recipe’s Rust frontend, Engram embedding across DP, FP8 KV selection, and 32,768 batch-token limit. It uses 128 sequence slots per rank and a 12,884,901,888-byte KV budget per rank. The launcher selects the local checkpoint and served alias. It enables language-model-only mode, prefix caching and prompt-token details. It uses the pinned recipe’s `FULL_AND_PIECEWISE` CUDA graph mode. The verifier uses probabilistic drafting, block rejection sampling, and adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
 
 The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The scheduler uses a 12 GiB budget for persistent cache pages per rank. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. Record the native graph policy and observed replay counts with each run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
 
@@ -37,7 +37,7 @@ The client uses seed `42` and starts trajectories uniformly within 25–75% of t
 
 Use a fresh engine for each replay. Match all four physical GPU UUIDs in rank order. Keep topology, CPU placement, context and sampling settings in the run receipt. Use a context limit of 1,048,576 tokens on both the client and server. Measure both arms with GPU-resident prefix reuse and real K=5 verification.
 
-The published InferenceX configuration used 66 lanes, the `-1017` checkpoint, and synthetic rejection sampling with acceptance length 3.51. Cite those results with their publication identities. Use local C64 scores for this contract. [Published and local identities](research/deepseek-v41-agentx.md#published-point-and-local-reference)
+The published InferenceX configuration used 66 lanes and synthetic rejection sampling with acceptance length 3.51. Its `DeepSeek-V4.1-Flash-1017` checkpoint has different shard hashes from the local base checkpoint. Use local C64 scores for this contract. [Published and local identities](research/deepseek-v41-agentx.md#published-point-and-local-reference)
 
 A formal run requires a successful client exit, `submission_valid: true`, and a nonzero finalized cohort. Confirm that the loader selects all 393 source traces at the 1,048,576-token context limit. Check the profiling concurrency, dispatch duration, and drain period against this contract. Divide profiling errors by completed attempts. If the completed-attempt count is unavailable or zero, use profiling successes plus errors. Require a failure fraction of at most 10%. Require TTFT and ITL samples through at least 3,420 seconds from profiling start. Record errors, cancellations, and context-overflow skips. Context overflow can occur after chat rendering. Check complete request timing, terminal usage, cache reporting, and manifest joins. The strict scorer exits nonzero on a coverage failure. [Coverage validation](../benchmarks/agentx/score.py#L260)<!-- prefix: "def deepseek" -->
 
@@ -76,7 +76,7 @@ Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launch
 
 ### Start the native arm
 
-Build and install the native Release with standalone CUDA and native NCCL. Use the pinned CUTLASS archive or extracted headers and a fresh build directory. [Native build inputs](../packages/model-deepseek-v41/docs/README.md#build-and-install)
+Build and install the native Release with standalone CUDA, native NCCL, libjpeg and libpng. Use the pinned CUTLASS archive or extracted headers and a fresh build directory. Pass `--image-codec-prefix` if the codec SDK is outside the system paths. [Native build inputs](../packages/model-deepseek-v41/docs/README.md#build-and-install)
 
 ```bash
 build_dir="$PWD/build/deepseek-v41-agentx"
@@ -89,7 +89,7 @@ bash tools/build.sh --deepseek-v41 --offline --cuda /usr/local/cuda-13.4 \
 Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Save the server command, binary, manifest and plugin digests printed by the launcher. [Build and install wrapper](../tools/build.sh#L64-L105)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L75-L90)<!-- prefix: "serve_native" -->
 
 ```bash
-bash benchmarks/agentx/serve-hbm.sh native-deepseek-v41 17384 \
+bash benchmarks/agentx/serve-deepseek-v41.sh native-deepseek-v41 17384 \
     "$install_prefix/bin/sglang-server" "$install_prefix/bin/runtime.json"
 ```
 
@@ -99,16 +99,60 @@ Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check th
 
 | Scope | Expected settings |
 | --- | --- |
-| Model and cache | `tensor_parallel=1`, `ep_size=4`, `mtp_steps=5`, `resident_prefix_cache=true`, `dep_prefix_rewind_rows=140` |
+| Model and cache | `tensor_parallel=1`, `ep_size=4`, `mtp_steps=5`, `enable_multimodal=true`, `resident_prefix_cache=true`, `dep_prefix_rewind_rows=140` |
 | Admission | `max_running_requests=64`, `dep_max_target_rows_per_rank=32768`, `dep_max_waiting_per_rank=64` |
 | Rank state | Four `internal_states` entries. Each has `effective_max_running_requests_per_dp=24`. |
 | Decode mode | For the graph launch, `eager=false` and `batch_cuda_graphs=true`. For `--eager`, `eager=true` and `batch_cuda_graphs=false`. |
 
 Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" -->
 
-For the graph launch, retain the `graph ready` and per-rank `graph memory` records before replay. They report capture time, memory use and counts for target, draft and verifier graphs. Save the first replay's `graph wave` records. They show actual rows, bucket size, padding and replay counts for each rank. To trace every wave in a diagnostic run, add `--trace-batches` to the emitted server command. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L182-L215)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L571-L613)<!-- prefix: "void Session" -->
+For the graph launch, retain the `graph ready` and per-rank `graph memory` records before replay. They report capture time, memory use and counts for target, draft and verifier graphs. Save the first replay's `graph wave` records. They show actual rows, bucket size, padding and replay counts for each rank. To trace every wave in a diagnostic run, add `--trace-batches` to the emitted server command. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L183-L218)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L624-L666)<!-- prefix: "void Session" -->
 
 The default packed cache holds 56,552 pages per rank. Each page holds 256 tokens and uses 227,840 bytes, or 890 bytes per token for global KV and index data. Keep the startup and full-width model memory diagnostics with the run. They record the persistent cache and sliding-window allocations separately. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
+
+### Check inline image chat
+
+Use the native Release and wait for `/ready` before sending the probe. Confirm `/model_info` reports `has_image_understanding: true`. Use `corn.jpeg` from the base checkpoint's `inference/examples/images` directory. [Pinned JPEG fixture](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/inference/examples/images/corn.jpeg)
+
+```bash
+image=/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash/inference/examples/images/corn.jpeg
+mime=image/jpeg
+python3 - "$image" "$mime" > deepseek-v41-image-check.json <<'PY'
+import base64
+import json
+import sys
+import urllib.request
+from pathlib import Path
+
+url = f"data:{sys.argv[2]};base64," + base64.b64encode(Path(sys.argv[1]).read_bytes()).decode()
+body = {
+    "model": "DeepSeek-V4.1-Flash",
+    "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Image: "},
+        {"type": "image_url", "image_url": {"url": url}},
+        {"type": "text", "text": "\nName the pictured subject in one word."},
+    ]}],
+    "max_tokens": 1, "temperature": 0, "return_token_ids": True,
+}
+http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+request = urllib.request.Request(
+    "http://127.0.0.1:17384/v1/chat/completions",
+    data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json"},
+)
+with http.open(request, timeout=120) as response:
+    result = json.load(response)
+print(json.dumps(result, indent=2))
+usage = result["usage"]
+assert usage["prompt_tokens"] == 231 and usage["completion_tokens"] == 1
+assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+assert result["prompt_token_ids"].count(129264) == 189
+PY
+```
+
+The default chat template expects 231 prompt tokens, including 189 image tokens. Keep `deepseek-v41-image-check.json` with the launch receipt. To check PNG, use a 450 × 308 PNG file and set `mime=image/png`. The expected token counts stay the same. Restart the engine before formal replay. [Formats and cache identity](../packages/model-deepseek-v41/docs/README.md#inline-image-chat)
+
+The 2026-12-03 installed Release probe returned 231 prompt tokens, 189 image positions, one completion token and zero cached tokens. The default template put its single generated token in `reasoning_content`. The broader image check stopped when a cached PNG repeat changed the greedy token. The request receipt is `artifacts/deepseek-v41-takeover-image-proof/live-final/requests.jsonl`, SHA-256 `9b6e2622325fd7a4f6a1074c1bd8193a2931ab47841d5c7d9e74f2aa3c893d4c`.
 
 ### Preflight and replay
 
@@ -171,7 +215,7 @@ The three requests reported zero DSpark rounds.
 
 The launch candidate SHA-256 is `936d4a8c03b408f4ee166b846ad433fac325194150ed5e848c80b12dc331f271`. Its `combined-11-context/source.json` has SHA-256 `c1031359faf32058236ca1da0a440e0ee1db42c03ed1000d791182ba52be70ce`. The native launch receipt and the three request bodies, SSE streams, and counter snapshots are under `artifacts/deepseek-v41-serving/receipt-15-c11/`. The wire audit is `artifacts/deepseek-v41-numerics/c11-context-ladder-audit.json`, SHA-256 `f7c1e383a27be12072743c18363c8807f102299bd8fc32a0e23d29fe70441ce0`.
 
-These single-request observations qualify native context generation and prefix reuse. Native C64 throughput and interactivity require the formal AgentX replay in this runbook.
+These single-request text observations qualify native context generation and prefix reuse. Native C64 throughput and interactivity require the formal AgentX replay in this runbook.
 
 ## Measured vLLM reference baseline
 

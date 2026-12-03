@@ -139,8 +139,11 @@ __device__ float similarity_gate(GateSums sums) {
     return divide({1.0F, 1.0F + exponent});
 }
 
-__global__ void gate(uint4* residual, const uint4* projection, GateWeights weights) {
+__global__ void gate(uint4* residual, const uint4* projection, GateWeights weights,
+                     const uint16_t* image_mask) {
     const auto row = static_cast<size_t>(blockIdx.x / hc_streams);
+    if (image_mask != nullptr && image_mask[row] != 0)
+        return;
     const auto stream = static_cast<size_t>(blockIdx.x % hc_streams);
     const int thread = static_cast<int>(threadIdx.x);
     const int lane = thread % warp_size;
@@ -205,14 +208,14 @@ __global__ void gate(uint4* residual, const uint4* projection, GateWeights weigh
 }
 
 cudaError_t engram_gate(void* residual, const void* projection, const Matrix& q_weight,
-                        const Matrix& k_weight, int rows, cudaStream_t stream) {
+                        const Matrix& k_weight, const uint16_t* image_mask, int rows,
+                        cudaStream_t stream) {
     const GateWeights weights{
         static_cast<const uint4*>(q_weight.data),
         static_cast<const uint4*>(k_weight.data),
     };
     gate<<<rows * hc_streams, block_threads, 0, stream>>>(
-        static_cast<uint4*>(residual), static_cast<const uint4*>(projection), weights);
+        static_cast<uint4*>(residual), static_cast<const uint4*>(projection), weights, image_mask);
     return cudaGetLastError();
 }
-
 }

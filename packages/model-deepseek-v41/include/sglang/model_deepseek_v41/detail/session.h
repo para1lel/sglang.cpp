@@ -48,6 +48,7 @@ struct RankWave {
     std::vector<AttentionLane> attention;
     std::vector<int32_t> tokens;
     std::vector<std::array<int32_t, 4>> history;
+    std::vector<ImageSlice> images;
     std::vector<int32_t> score_indices;
     std::vector<TargetScoreRange> host_ranges;
     std::vector<DraftVerification> verifications;

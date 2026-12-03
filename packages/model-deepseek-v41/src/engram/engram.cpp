@@ -228,8 +228,9 @@ void apply_rank(const Operators& operators, const RankScratch& scratch,
         check_cuda(project_engram(operators, scratch, weights.projection, rows, batch.stream),
                    "project DeepSeek V4.1 Engram keys and value");
         const auto first_residual = static_cast<size_t>(first) * hc_streams * hidden_width;
+        const auto* mask = batch.image_mask == nullptr ? nullptr : batch.image_mask + first;
         check_cuda(engram_gate(residual + first_residual, scratch.projected.data(),
-                               weights.query_gain, weights.key_gain, rows, batch.stream),
+                               weights.query_gain, weights.key_gain, mask, rows, batch.stream),
                    "apply DeepSeek V4.1 Engram residual gate");
     }
 }

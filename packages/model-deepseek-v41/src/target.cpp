@@ -3,6 +3,7 @@
 #include "sglang/model_deepseek_v41/detail/compact_ffn.h"
 #include "sglang/model_deepseek_v41/detail/decode_graph.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
+#include "sglang/model_deepseek_v41/detail/media.h"
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
@@ -142,9 +143,12 @@ struct RankState {
     size_t graph_storage_size() const noexcept;
     void select_workspace(bool decode) noexcept;
     void reserve_compute(int32_t capacity, std::span<const int32_t> retained);
-    void embed_tokens(int32_t count);
+    void embed_tokens(int32_t count, std::span<const ImageSlice> images);
+    void embed_images(std::span<const ImageSlice> images);
+    const uint16_t* image_mask() const noexcept;
     void compact_upper_rows();
-    void compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count) const;
+    void compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count,
+                        const int32_t* indices) const;
     void input_mhc(const MhcWeights& weights, bool attention_branch, bool shifted, int32_t count);
     void forward_attention(int32_t layer, int32_t count, bool padded);
     void prepare_ffn(int32_t layer, int32_t count);
@@ -164,9 +168,12 @@ struct RankState {
     const Operators& operators;
     int device;
     int rows = 0;
+    bool has_images = false;
     const Matrix& embed;
     const Matrix& norm;
     DeviceStream stream;
+    const RankWeights& rank_weights;
+    std::unique_ptr<VisionEncoder> vision;
     ScoreHead head;
     TargetWorkspace work;
     TargetWorkspace inactive_work;
@@ -176,6 +183,8 @@ struct RankState {
     std::unique_ptr<DraftModel> draft;
     std::vector<Layer> layers;
     DeviceBuffer history;
+    DeviceBuffer image_rows;
+    DeviceBuffer retained_indices;
     TargetScoreBuffers scores;
     DeviceBuffer sample_inputs;
     DeviceBuffer sample_tokens;
@@ -195,8 +204,8 @@ struct RankState {
 RankState::RankState(const Operators& ops, const RankWeights& weights, int rank, int lanes,
                      int page_tokens, int page_capacity, bool use_draft)
     : operators(ops), device(weights.device()), embed(weights.at("embed.weight")),
-      norm(weights.at("norm.weight")), stream(device), head(weights.at("head.weight")),
-      work(device), inactive_work(device),
+      norm(weights.at("norm.weight")), stream(device), rank_weights(weights),
+      head(weights.at("head.weight")), work(device), inactive_work(device),
       attention(weights, operators, lanes, page_tokens, page_capacity),
       scores(device, static_cast<size_t>(lanes), use_draft) {
     layers.reserve(target_layers);
@@ -216,6 +225,7 @@ RankState::RankState(const Operators& ops, const RankWeights& weights, int rank,
 bool RankState::prepare(const TargetRankBatch& batch, const DecodeBucket* bucket) {
     const DeviceGuard guard(device);
     rows = static_cast<int>(batch.tokens.size());
+    has_images = !batch.images.empty();
     const int32_t graph_rows = bucket == nullptr ? 0 : bucket->rows;
     select_workspace(bucket != nullptr);
     attention.prepare(batch.lanes, stream.get(), graph_rows);
@@ -239,7 +249,7 @@ bool RankState::prepare(const TargetRankBatch& batch, const DecodeBucket* bucket
         bucket->segments[0]->launch();
         return true;
     }
-    embed_tokens(count);
+    embed_tokens(count, batch.images);
     return false;
 }
 
@@ -290,7 +300,7 @@ TargetGraphRun RankState::prepare_graphs(int32_t max_rows) {
             auto graph = std::make_unique<DecodeGraph>(device, stream.get());
             if (!graph->capture([&] {
                     if (segment == 0) {
-                        embed_tokens(count);
+                        embed_tokens(count, {});
                     } else {
                         forward_attention(segment - 1, count, true);
                         prepare_ffn(segment - 1, count);
@@ -317,11 +327,44 @@ const DecodeBucket* RankState::decode_bucket(size_t count) const noexcept {
     return it == graphs.end() ? nullptr : &*it;
 }
 
-void RankState::embed_tokens(int32_t count) {
+const uint16_t* RankState::image_mask() const noexcept {
+    return has_images ? static_cast<const uint16_t*>(image_rows.data()) : nullptr;
+}
+
+void RankState::embed_images(std::span<const ImageSlice> images) {
+    if (!vision)
+        vision = std::make_unique<VisionEncoder>(rank_weights);
+    auto* const active = stream.get();
+    const size_t mask_bytes = static_cast<size_t>(rows) * sizeof(uint16_t);
+    image_rows.reserve(device, mask_bytes);
+    auto* mask = static_cast<uint16_t*>(image_rows.data());
+    check_cuda(cudaMemsetAsync(mask, 0, mask_bytes, active), "Clear DeepSeek image row mask");
+    auto* target = static_cast<uint8_t*>(work.input.data());
+    for (const auto& slice : images) {
+        auto& image = *slice.image;
+        if (image.embedding.data() == nullptr) {
+            const auto& input = *image.input;
+            image.embedding.reserve(device, static_cast<size_t>(input.rows) * row_bytes);
+            vision->encode(input.patches, {&input.grid, 1}, image.embedding.data(), active);
+        }
+        const auto* source = static_cast<const uint8_t*>(image.embedding.data());
+        check_cuda(cudaMemcpyAsync(target + (slice.target * row_bytes),
+                                   source + (slice.source * row_bytes), slice.rows * row_bytes,
+                                   cudaMemcpyDeviceToDevice, active),
+                   "Insert DeepSeek image embedding rows");
+        check_cuda(
+            cudaMemsetAsync(mask + slice.target, 0xff, slice.rows * sizeof(uint16_t), active),
+            "Mark DeepSeek image rows");
+    }
+}
+
+void RankState::embed_tokens(int32_t count, std::span<const ImageSlice> images) {
     check_cuda(operators.embedding(embed.data, vocabulary, hidden_width,
                                    static_cast<int32_t*>(work.ids.data()), work.input.data(), count,
                                    stream.get()),
                "Embed target tokens");
+    if (!images.empty())
+        embed_images(images);
     check_cuda(operators.mhc_expand(work.input.data(), work.residual.data(),
                                     static_cast<float*>(work.ffn_mix.data()), count, hidden_width,
                                     stream.get()),
@@ -330,10 +373,10 @@ void RankState::embed_tokens(int32_t count) {
                          static_cast<float*>(work.attention_mix.data()), count, stream.get());
 }
 
-void RankState::compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count) const {
+void RankState::compact_buffer(int32_t width, DeviceBuffer& buffer, int32_t count,
+                               const int32_t* indices) const {
     const size_t bytes = static_cast<size_t>(width) * sizeof(uint16_t);
     const auto batch = static_cast<int32_t>(work.output.size() / bytes);
-    const auto* indices = static_cast<const int32_t*>(work.ids.data());
     auto* destination = static_cast<uint8_t*>(buffer.data());
     for (int32_t first = 0; first < count; first += batch) {
         const auto kept = std::min(batch, count - first);
@@ -352,15 +395,25 @@ void RankState::compact_upper_rows() {
         return;
     auto* const active = stream.get();
     attention.write_upper_prefill_cache(work.input.data(), active);
-    check_cuda(cudaMemcpyAsync(work.ids.data(), retained.data(), retained.size_bytes(),
+    const DeviceBuffer* index_buffer = &work.ids;
+    if (has_images) {
+        retained_indices.reserve(device, retained.size_bytes());
+        index_buffer = &retained_indices;
+    }
+    auto* indices = static_cast<int32_t*>(index_buffer->data());
+    check_cuda(cudaMemcpyAsync(indices, retained.data(), retained.size_bytes(),
                                cudaMemcpyHostToDevice, active),
                "Upload retained DeepSeek target row indices");
     const auto count = static_cast<int32_t>(retained.size());
-    compact_buffer(hc_streams * hidden_width, work.residual, count);
-    compact_buffer(2 * hc_coefficients, work.attention_mix, count);
-    check_cuda(operators.gather_rows(work.input.data(),
-                                     static_cast<const int32_t*>(work.ids.data()),
-                                     work.output.data(), count, hidden_width, active),
+    compact_buffer(hc_streams * hidden_width, work.residual, count, indices);
+    compact_buffer(2 * hc_coefficients, work.attention_mix, count, indices);
+    if (has_images) {
+        compact_buffer(sizeof(int32_t) / sizeof(uint16_t), work.ids, count, indices);
+        compact_buffer(sizeof(std::array<int32_t, 4>) / sizeof(uint16_t), history, count, indices);
+        compact_buffer(1, image_rows, count, indices);
+    }
+    check_cuda(operators.gather_rows(work.input.data(), indices, work.output.data(), count,
+                                     hidden_width, active),
                "Gather retained DeepSeek attention input");
     check_cuda(cudaMemcpyAsync(work.input.data(), work.output.data(),
                                static_cast<size_t>(count) * row_bytes, cudaMemcpyDeviceToDevice,
@@ -587,6 +640,9 @@ size_t RankState::device_bytes() const noexcept {
     size_t bytes = attention.device_bytes() + history.size() + work.bytes() +
                    inactive_work.bytes() + scores.bytes() + ffn.device_bytes() +
                    sample_inputs.size() + sample_tokens.size() + sample_tiles.size();
+    bytes += image_rows.size() + retained_indices.size();
+    if (vision)
+        bytes += vision->device_bytes();
     for (const auto& layer : layers) {
         bytes += layer.weights.routed_maps.size();
     }
@@ -656,6 +712,7 @@ void TargetState::inject_engram(int32_t index) {
             rank.work.residual.data(),
             rank.rows,
             rank.stream.get(),
+            rank.image_mask(),
         };
     }
     engram->apply(index, batches);
@@ -684,7 +741,7 @@ void TargetState::layer(int32_t index, const std::array<const DecodeBucket*, dep
         ffn[i] = {
             &layer.weights,          &rank.ffn,       rank.device,
             rank.stream.get(),       rank.rows,       rank.work.input.data(),
-            rank.work.output.data(), &rank.operators,
+            rank.work.output.data(), &rank.operators, rank.image_mask(),
         };
     }
     forward_ffn(*dep, group, ffn);
@@ -726,7 +783,7 @@ TargetModel::forward(const std::array<TargetRankBatch, dep_ranks>& batches,
     for (size_t i = 0; i < batches.size(); ++i) {
         auto& rank = *state_->ranks[i];
         const auto& batch = batches[i];
-        if (pure_decode_graph && !batch.tokens.empty() &&
+        if (pure_decode_graph && batch.images.empty() && !batch.tokens.empty() &&
             decode_graph_eligible(batch.lanes, rank.graph_capacity)) {
             if (rank.graph_storage != rank.graph_storage_size())
                 runs[i] = rank.prepare_graphs(rank.graph_capacity);

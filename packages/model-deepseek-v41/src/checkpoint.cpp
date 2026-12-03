@@ -2,6 +2,7 @@
 
 #include "sglang/json.h"
 #include "sglang/model_deepseek_v41/device.h"
+#include "sglang/model_deepseek_v41/detail/vision/kernels.h"
 
 #include <openssl/evp.h>
 
@@ -16,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace sglang::deepseek_v41 {
@@ -112,6 +114,7 @@ void validate_config(std::string_view bytes) {
     const auto config = json::parse(bytes);
     const auto& root = object(config);
     const auto& text = object(root.at("text_config"));
+    const auto& vision_config = object(root.at("vision_config"));
     if (json::get_string(root, "model_type") != "deepseek_v41" ||
         number(text.at("hidden_size")) != hidden_width ||
         number(text.at("vocab_size")) != vocabulary ||
@@ -119,22 +122,37 @@ void validate_config(std::string_view bytes) {
         number(text.at("max_position_embeddings")) != max_positions ||
         number(text.at("n_routed_experts")) != 384 ||
         number(text.at("dspark_n_routed_experts")) != 128 ||
-        number(text.at("num_nextn_predict_layers")) != 3 || number(root.at("eos_token_id")) != 1)
+        number(text.at("num_nextn_predict_layers")) != 3 || number(root.at("eos_token_id")) != 1 ||
+        number(vision_config.at("hidden_size")) != vision::model_width ||
+        number(vision_config.at("num_hidden_layers")) != vision::layers ||
+        number(vision_config.at("num_attention_heads")) != vision::heads ||
+        number(vision_config.at("intermediate_size")) != vision::mlp_width ||
+        number(vision_config.at("patch_size")) != vision::patch_edge ||
+        number(vision_config.at("downsample_ratio")) != vision::merge_edge ||
+        number(vision_config.at("rope_theta")) != vision::rope_theta ||
+        number(vision_config.at("max_image_tokens")) != vision::max_image_rows)
         throw std::invalid_argument("Incompatible DeepSeek-V4.1-Flash checkpoint configuration");
 }
 
+bool vision_tensor(std::string_view name) {
+    return name.starts_with("vision.") || name.starts_with("aligner.") || name == "image_start" ||
+           name == "image_newline" || name == "image_end";
+}
+
 bool use_tensor(std::string_view name, bool draft) {
-    return (name == "embed.weight" || name == "norm.weight" || name == "head.weight" ||
-            name.starts_with("layers.") || (draft && name.starts_with("mtp."))) &&
-           !name.ends_with(".bias_vl");
+    return name == "embed.weight" || name == "norm.weight" || name == "head.weight" ||
+           name.starts_with("layers.") || (draft && name.starts_with("mtp.")) ||
+           vision_tensor(name);
 }
 
 using Shards = std::map<std::string, std::vector<std::string>, std::less<>>;
 
-Shards read_index(std::string_view bytes, bool load_draft) {
+Shards read_index(std::string_view bytes, bool load_draft, bool vision_only) {
     const auto index = json::parse(bytes);
     Shards shards;
     for (const auto& [name, shard] : object(object(index).at("weight_map"))) {
+        if (vision_only && !vision_tensor(name))
+            continue;
         const auto file = shard.string().value_or("");
         if (!file.starts_with("model-") || !file.ends_with(".safetensors") ||
             file.find('/') != std::string_view::npos)
@@ -328,7 +346,7 @@ reorder_output_tiles(ShardTransfer& transfer, const std::string& name, Tensor we
 }
 
 void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std::string& name,
-                 std::string_view payload) {
+                 std::string_view payload, int rank_count) {
     if (name.ends_with(".scale") && header.contains(name.substr(0, name.size() - 6) + ".weight"))
         return;
     const Tensor weight = read_tensor(header, name, payload);
@@ -339,7 +357,7 @@ void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std:
         reorder_output_tiles(transfer, name, weight, format, prepared, scale.data);
     const int owner = expert_owner(name);
     const int cols = format == WeightFormat::mxfp4 ? weight.cols * 2 : weight.cols;
-    for (int rank = 0; rank < dep_ranks; ++rank) {
+    for (int rank = 0; rank < rank_count; ++rank) {
         if (owner >= 0 && owner != rank)
             continue;
         size_t begin = 0;
@@ -402,13 +420,25 @@ int RankWeights::device() const noexcept {
 }
 
 Checkpoint::Checkpoint(const std::filesystem::path& directory,
-                       const std::array<int, dep_ranks>& devices, bool load_draft) {
+                       const std::array<int, dep_ranks>& devices, bool load_draft)
+    : Checkpoint(directory, devices, load_draft, false) {
+}
+
+RankWeights Checkpoint::load_vision(const std::filesystem::path& directory, int device) {
+    Checkpoint checkpoint(directory, {device}, false, true);
+    return std::move(checkpoint.ranks_.front());
+}
+
+Checkpoint::Checkpoint(const std::filesystem::path& directory,
+                       const std::array<int, dep_ranks>& devices, bool load_draft,
+                       bool vision_only) {
     const MappedFile config(directory / "config.json");
     const MappedFile index(directory / "model.safetensors.index.json");
     validate_config(config.bytes());
-    const auto shards = read_index(index.bytes(), load_draft);
+    const auto shards = read_index(index.bytes(), load_draft, vision_only);
+    const int rank_count = vision_only ? 1 : dep_ranks;
     Digest digest;
-    for (size_t rank = 0; rank < ranks_.size(); ++rank)
+    for (int rank = 0; rank < rank_count; ++rank)
         ranks_[rank].storage_->device = devices[rank];
     for (const auto& [name, keys] : shards) {
         const MappedFile file(directory / name);
@@ -422,8 +452,8 @@ Checkpoint::Checkpoint(const std::filesystem::path& directory,
         const auto& header = object(data);
         ShardTransfer transfer;
         for (const auto& key : keys)
-            plan_tensor(transfer, header, key, payload);
-        for (size_t rank = 0; rank < ranks_.size(); ++rank) {
+            plan_tensor(transfer, header, key, payload, rank_count);
+        for (int rank = 0; rank < rank_count; ++rank) {
             auto& weights = ranks_[rank];
             auto& storage = *weights.storage_;
             const auto& plan = transfer.ranks[rank];

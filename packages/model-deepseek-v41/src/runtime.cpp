@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/model_deepseek_v41/device.h"
 
 #include <algorithm>
@@ -275,9 +276,9 @@ Runtime::Runtime(Settings config, SglangCapabilityV1 transport, Operators native
         .eos_tokens = {&eos_id, 1},
         .vision_start = -1,
         .vision_end = -1,
-        .image_pad = -1,
+        .image_pad = image_token_id,
         .video_pad = -1,
-        .has_image_understanding = 0,
+        .has_image_understanding = 1,
         .has_audio_understanding = 0,
         .supports_inline_system = 1,
         .use_model_sampling_defaults = static_cast<int32_t>(settings.model_sampling),

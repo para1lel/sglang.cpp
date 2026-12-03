@@ -23,6 +23,7 @@ struct EngramRankBatch {
     void* residual;
     int rows;
     cudaStream_t stream;
+    const uint16_t* image_mask = nullptr;
 };
 
 class Engram {

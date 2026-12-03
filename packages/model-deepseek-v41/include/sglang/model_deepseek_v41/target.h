@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/model_deepseek_v41/attention/target_attention.h"
+#include "sglang/model_deepseek_v41/detail/media.h"
 #include "sglang/model_deepseek_v41/detail/ordinary_sampling.h"
 #include "sglang/parallel/dep_api.h"
 
@@ -23,6 +24,7 @@ struct TargetRankBatch {
     std::span<const AttentionLane> lanes;
     std::span<const int32_t> tokens;
     std::span<const std::array<int32_t, 4>> history;
+    std::span<const ImageSlice> images;
 };
 
 struct TargetContext {

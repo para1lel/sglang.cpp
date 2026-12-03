@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/detail/session.h"
 
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/model_deepseek_v41/device.h"
 
 #include <algorithm>
@@ -232,18 +233,28 @@ void Session::admit(int32_t rank, int32_t lane, const SglangModelRequestV1& requ
         throw std::runtime_error("DeepSeek execution session failed");
     if (request.model_instance != &runtime_ || requests_[rank][lane])
         throw std::invalid_argument("DeepSeek lane is already in use or belongs to another model");
+    const auto seed = request.options.has_seed != 0 ? static_cast<uint64_t>(request.options.seed)
+                                                    : seed_ + ++admissions_;
+    Request admitted(request, ReplayPrefix{hit, replay}, seed);
+    admitted.images = request_images(request.model_instance, request.media, admitted.prompt);
     auto* draft = model_.draft()[rank];
     if (draft != nullptr)
         draft->reset(lane);
-    const auto seed = request.options.has_seed != 0 ? static_cast<uint64_t>(request.options.seed)
-                                                    : seed_ + ++admissions_;
-    requests_[rank][lane].emplace(request, ReplayPrefix{hit, replay}, seed);
+    requests_[rank][lane].emplace(std::move(admitted));
 }
 
 void Session::cancel(int32_t rank, int32_t lane) {
     if (rank < 0 || rank >= dep_ranks || lane < 0 || lane >= options_.max_lanes)
         throw std::invalid_argument("Invalid DeepSeek rank or lane");
-    requests_[rank][lane].reset();
+    auto& entry = requests_[rank][lane];
+    size_t image_bytes = 0;
+    if (entry && available()) {
+        for (const auto& image : entry->images)
+            image_bytes += image.embedding.size();
+    }
+    entry.reset();
+    if (image_bytes != 0)
+        bytes_.fetch_sub(image_bytes);
 }
 
 void Session::prepare_rank(RankWave& wave, const SglangModelDepRankPlanV1& plan,
@@ -291,9 +302,10 @@ void Session::build_rows(RankWave& wave, bool allow_trim) {
     wave.attention.clear();
     wave.tokens.clear();
     wave.history.clear();
+    wave.images.clear();
     for (const auto& lane : wave.lanes) {
         const auto& plan = *lane.plan;
-        const auto& request = *lane.request;
+        auto& request = *lane.request;
         const auto first = plan.begin;
         const auto* draft = lane.proposal ? &wave.proposals[*lane.proposal] : nullptr;
         const auto token = [&](int position) {
@@ -311,11 +323,41 @@ void Session::build_rows(RankWave& wave, bool allow_trim) {
             plan.phase == SGLANG_MODEL_DEP_PREFILL,
             allow_trim && allows_upper_prefill(request),
         });
+        if (plan.phase == SGLANG_MODEL_DEP_PREFILL) {
+            for (auto& image : request.images) {
+                const auto begin = std::max(first, image.offset);
+                const auto end = std::min(lane.end, image.offset + image.input->rows);
+                if (begin < end)
+                    wave.images.push_back({
+                        &image,
+                        begin - image.offset,
+                        lane.start_row + begin - first,
+                        end - begin,
+                    });
+            }
+        }
         for (auto position = first; position < lane.end; ++position) {
             const int32_t current = token(position);
             wave.tokens.push_back(current);
-            wave.history.push_back(
-                {current, token(position - 1), token(position - 2), token(position - 3)});
+            std::array history{
+                current,
+                token(position - 1),
+                token(position - 2),
+                token(position - 3),
+            };
+            const auto prompt_end = static_cast<int32_t>(request.prompt.size());
+            if (!request.images.empty() && position - 3 < prompt_end) {
+                int32_t source = position;
+                bool blocked = false;
+                for (auto& value : history) {
+                    blocked |= source < 0 || (static_cast<size_t>(source) < request.prompt.size() &&
+                                              value == image_token_id);
+                    if (blocked)
+                        value = padding_id;
+                    --source;
+                }
+            }
+            wave.history.push_back(history);
         }
     }
 }
@@ -552,8 +594,18 @@ std::vector<Output> Session::consume_rank(int32_t rank, const RankWave& wave, Dr
 
 void Session::finish_wave() {
     model_.synchronize();
-    bytes_.store(model_.device_bytes());
+    size_t bytes = model_.device_bytes();
     for (int rank = 0; rank < dep_ranks; ++rank) {
+        for (auto& entry : requests_[rank]) {
+            if (!entry)
+                continue;
+            auto& request = *entry;
+            for (auto& image : request.images) {
+                if (request.committed >= image.offset + image.input->rows)
+                    image.embedding = DeviceBuffer{};
+                bytes += image.embedding.size();
+            }
+        }
         const size_t rows = waves_[rank].tokens.size();
         if (!first_wave_reported_[rank] && rows != 0) {
             report_memory(runtime_, rank, "first-wave", rows, options_,
@@ -566,6 +618,7 @@ void Session::finish_wave() {
             full_width_reported_[rank] = true;
         }
     }
+    bytes_.store(bytes);
 }
 
 void Session::trace_graphs(uint64_t wave_id, bool eligible,
@@ -652,7 +705,7 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1>
         for (int rank = 0; rank < dep_ranks; ++rank) {
             auto& wave = waves_[rank];
             build_rows(wave, allow_trim);
-            batches[rank] = {wave.attention, wave.tokens, wave.history};
+            batches[rank] = {wave.attention, wave.tokens, wave.history, wave.images};
         }
         const auto graph_runs = model_.forward(batches, graph_eligible);
         for (int rank = 0; rank < dep_ranks; ++rank)

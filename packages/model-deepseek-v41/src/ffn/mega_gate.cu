@@ -238,6 +238,8 @@ struct Candidate {
 struct SelectionInput {
     const float* scores;
     const float* bias;
+    const float* image_bias;
+    const uint16_t* image_mask;
     int splits;
 };
 
@@ -252,6 +254,8 @@ __global__ void gate_select(SelectionInput input, MegaGateOutput output) {
     const auto row = static_cast<int>(blockIdx.x);
     const auto lane = static_cast<int>(threadIdx.x);
     const auto* source = input.scores + (static_cast<size_t>(row) * Experts * input.splits);
+    const auto* bias =
+        input.image_mask != nullptr && input.image_mask[row] != 0 ? input.image_bias : input.bias;
     float unbiased[per_lane];
     float biased[per_lane];
 #pragma unroll
@@ -262,7 +266,7 @@ __global__ void gate_select(SelectionInput input, MegaGateOutput output) {
             value += source[(split * Experts) + expert];
         }
         unbiased[i] = sqrtf(value > 20.F ? value : log1pf(expf(value)));
-        biased[i] = unbiased[i] + input.bias[expert];
+        biased[i] = unbiased[i] + bias[expert];
     }
     float selected = 0.F;
 #pragma unroll
@@ -341,7 +345,7 @@ void launch_mega_gate(const MegaGateInput& input, MegaGateOutput output, DeviceB
     auto* values = static_cast<float*>(scores.data());
     gate_scores<<<grid, threads, 0, input.stream>>>(maps, values, {input.rows, splits});
     check_cuda(cudaGetLastError(), "Project DeepSeek routing scores");
-    const SelectionInput selection{values, input.bias, splits};
+    const SelectionInput selection{values, input.bias, input.image_bias, input.image_mask, splits};
     if (input.experts == 384) {
         gate_select<384, 6><<<input.rows, warp, 0, input.stream>>>(selection, output);
     } else {

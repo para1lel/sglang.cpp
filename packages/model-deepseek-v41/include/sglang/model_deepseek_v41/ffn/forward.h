@@ -22,6 +22,7 @@ struct ExpertWeights {
 struct FfnWeights {
     Matrix router;
     const float* bias;
+    const float* image_bias;
     DeviceBuffer routed;
     DeviceBuffer routed_maps;
     int local_experts;
@@ -65,6 +66,7 @@ struct FfnRank {
     const void* input;
     void* output;
     const Operators* ops;
+    const uint16_t* image_mask = nullptr;
 };
 
 FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank,

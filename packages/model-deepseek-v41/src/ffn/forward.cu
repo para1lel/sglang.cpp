@@ -502,6 +502,7 @@ void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
     if (weights.router.rows == 384 && rank.rows <= 16) {
         ws.logits.reserve(rank.device, small_target_gate::scratch_bytes(rank.rows));
         check_cuda(small_target_gate::launch({rank.input, weights.router.data}, weights.bias,
+                                             weights.image_bias, rank.image_mask,
                                              static_cast<float*>(ws.logits.data()), routes.ids,
                                              routes.weights, rank.rows, route_scale, rank.stream),
                    "Select small-wave DeepSeek target experts");
@@ -517,8 +518,8 @@ void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
                    "Select single-row DSpark experts");
     } else {
         const MegaGateInput input{
-            rank.input,          weights.router.data, weights.bias, rank.rows,
-            weights.router.rows, rank.device,         rank.stream,
+            rank.input, weights.router.data, weights.bias, weights.image_bias, rank.image_mask,
+            rank.rows,  weights.router.rows, rank.device,  rank.stream,
         };
         launch_mega_gate(input, {routes.ids, routes.weights}, ws.logits);
     }

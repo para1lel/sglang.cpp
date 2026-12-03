@@ -11,6 +11,8 @@ struct MegaGateInput {
     const void* activations;
     const void* weight;
     const float* bias;
+    const float* image_bias;
+    const uint16_t* image_mask;
     int rows;
     int experts;
     int device;

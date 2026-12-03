@@ -165,6 +165,7 @@ const SglangModelDepBatchV1& batch_api() noexcept {
         .cancel_rank = cancel,
         .advance_wave = advance,
         .capabilities = SGLANG_MODEL_DEP_DECODE_GRAPHS,
+        .media_spans = media_spans,
     };
     return api;
 }

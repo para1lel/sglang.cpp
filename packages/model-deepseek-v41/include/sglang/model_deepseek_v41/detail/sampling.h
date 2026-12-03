@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sglang/model_deepseek_v41/detail/media.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 
 #include "sglang/model_deepseek_v41/dspark/verifier.h"
@@ -34,6 +35,7 @@ struct Request {
 
     SglangModelOptionsV1 options;
     std::vector<int32_t> prompt;
+    std::vector<RequestImage> images;
     std::vector<int32_t> generated;
     std::vector<int32_t> stops;
     std::vector<int32_t> labels;

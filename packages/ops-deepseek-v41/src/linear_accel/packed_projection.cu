@@ -9,6 +9,7 @@
 
 #include <optional>
 
+#include <bit>
 #include <cstdint>
 
 namespace sglang::deepseek_v41::packed_pipeline {
@@ -26,6 +27,8 @@ template <int Rows> constexpr int standard_stage_count = Rows == prefill_rows ? 
 
 template <int Rows, bool CompactOutput = false>
 constexpr int stage_count = CompactOutput ? 8 : standard_stage_count<Rows>;
+
+constexpr int packed_bf16_stages = 8;
 
 struct Operands {
     const uint8_t* values;
@@ -107,10 +110,12 @@ __device__ void stage_operands(Stage<Rows>& stage, OperandMaps maps, unsigned ba
                  : "memory");
 }
 
-template <int Rows>
+template <int Rows, bool CoalescedScales>
 __device__ void stage_scales(Stage<Rows>& stage, Operands operands, Matrix weight, Tile tile,
                              int k) {
-    const auto row = static_cast<int>(threadIdx.x);
+    const auto lane = static_cast<int>(threadIdx.x);
+    const auto row =
+        CoalescedScales ? (lane / scale_columns) + ((lane % scale_columns) * warp_size) : lane;
     const int weight_row = tile.column + row;
     const auto stride = weight.cols / scale_group;
     const auto scale_offset =
@@ -237,13 +242,14 @@ __device__ void store_split(unsigned tmem, Operands operands, Matrix weight, Til
     Cluster::sync();
 }
 
-template <int Rows, bool Quantize, bool CompactOutput = false, int Slices = 1>
+template <int Rows, bool Quantize, bool CompactOutput = false, int Slices = 1,
+          int Stages = stage_count<Rows, CompactOutput>>
 __device__ void project_tile(OperandMaps maps, Operands operands, Matrix weight, Tile tile,
-                             Stage<Rows> (&buffers)[stage_count<Rows, CompactOutput>],
-                             Pipeline& pipeline, int slice = 0) {
-    constexpr int stages = stage_count<Rows, CompactOutput>;
-    constexpr int compact_columns = CompactOutput ? 128 : 64;
-    constexpr int tmem_columns = Rows == prefill_rows ? 256 : compact_columns;
+                             Stage<Rows> (&buffers)[Stages], Pipeline& pipeline, int slice = 0) {
+    constexpr int stages = Stages;
+    constexpr unsigned required_columns = Rows + (2 * scale_columns * stages);
+    constexpr int tmem_columns = static_cast<int>(std::bit_ceil(required_columns));
+    constexpr bool coalesced_scales = !CompactOutput && stages != standard_stage_count<Rows>;
     const unsigned barrier = __cvta_generic_to_shared(&pipeline.barrier);
     const unsigned ready = __cvta_generic_to_shared(&pipeline.ready);
     if (threadIdx.x == 0) {
@@ -277,7 +283,8 @@ __device__ void project_tile(OperandMaps maps, Operands operands, Matrix weight,
         }
 #pragma unroll
         for (int i = 0; i < active_stages; ++i) {
-            stage_scales(buffers[i], operands, weight, tile, k + (i * depth));
+            stage_scales<Rows, coalesced_scales>(buffers[i], operands, weight, tile,
+                                                 k + (i * depth));
         }
         wait_for_stage(ready, phase);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -308,10 +315,11 @@ __device__ void project_tile(OperandMaps maps, Operands operands, Matrix weight,
     }
 }
 
-template <int Rows, bool Quantize, bool CompactOutput = false, int Slices = 1>
+template <int Rows, bool Quantize, bool CompactOutput = false, int Slices = 1,
+          int Stages = stage_count<Rows, CompactOutput>>
 __global__ __launch_bounds__(threads) void project(const __grid_constant__ TensorMaps maps,
                                                    Operands operands, Matrix weight, int rows) {
-    __shared__ Stage<Rows> buffers[stage_count<Rows, CompactOutput>];
+    __shared__ Stage<Rows> buffers[Stages];
     __shared__ Pipeline pipeline;
     const auto groups = static_cast<int>(gridDim.z);
     const auto group = static_cast<int>(blockIdx.z);
@@ -434,7 +442,8 @@ cudaError_t pack_activation(PrefillInput prefill, int64_t values, cudaStream_t s
     return cudaGetLastError();
 }
 
-template <int Rows, bool CompactOutput = false, int Slices = 1>
+template <int Rows, bool CompactOutput = false, int Slices = 1,
+          int Stages = stage_count<Rows, CompactOutput>>
 std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
                                        cudaStream_t stream, PrefillInput prefill = PrefillInput{}) {
     static const auto encode = get_encoder();
@@ -469,7 +478,7 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
         project<Rows, true, CompactOutput>
             <<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     } else {
-        project<Rows, false, CompactOutput>
+        project<Rows, false, CompactOutput, Slices, Stages>
             <<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
     }
     return cudaGetLastError();
@@ -531,6 +540,16 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
             return launch_tile<16, false, 2>(operands, weight, shape, stream);
         }
         return launch_tile<32, false, 2>(operands, weight, shape, stream);
+    }
+    constexpr int row_tile = 32;
+    constexpr int max_row_tiles = 3;
+    constexpr int max_blocks = 128;
+    const auto column_tiles = ((weight.rows - 1) / columns) + 1;
+    const auto row_tiles = ((rows - 1) / row_tile) + 1;
+    if (rows > row_tile && row_tiles <= max_row_tiles && groups == 1 && bf16 != nullptr &&
+        weight.cols >= 4 * packed_bf16_stages * depth &&
+        weight.cols % (packed_bf16_stages * depth) == 0 && column_tiles <= max_blocks / row_tiles) {
+        return launch_tile<row_tile, false, 1, packed_bf16_stages>(operands, weight, shape, stream);
     }
     constexpr int minimum_packed_prefill_rows = 512;
     constexpr int maximum_packed_prefill_rows = 1024;

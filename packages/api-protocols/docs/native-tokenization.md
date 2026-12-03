@@ -11,8 +11,8 @@ prompt for the configured Qwen checkpoint.
 | Part | Responsibility | Source |
 | --- | --- | --- |
 | API protocols | Match the routes, validate the media type, enqueue requests on the CPU FIFO, and write the HTTP response. | [Route aliases](../src/http.cpp#L334)<!-- prefix: "Tokenization" --> · [Media type](../src/http.cpp#L119)<!-- prefix: "if ((tokeniz" --> · [Queue admission](../src/prefix_controls.cpp#L714)<!-- prefix: "void Connect" --> |
-| Tokenization worker | Validate inputs and encode or decode with the checkpoint tokenizer. | [Request handler](../../api-tokenization/src/tokenization.cpp#L911)<!-- prefix: "int respond(" --> · [Tokenizer load](../../model-qwen/src/plugin/model_state.cpp#L114)<!-- prefix: "const Tokeni" --> |
-| Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../../api-tokenization/src/tokenization.cpp#L721)<!-- prefix: "std::vector\u003c" --> · [Renderer](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L657)<!-- prefix: "std::string " --> |
+| Tokenization worker | Validate inputs and encode or decode with the checkpoint tokenizer. | [Request handler](../../api-tokenization/src/tokenization.cpp#L924)<!-- prefix: "int respond(" --> · [Tokenizer load](../../model-qwen/src/plugin/model_state.cpp#L114)<!-- prefix: "const Tokeni" --> |
+| Chat renderer | Render the Qwen3.8 checkpoint format before encoding chat. | [Chat tokenization](../../api-tokenization/src/tokenization.cpp#L723)<!-- prefix: "std::vector<" --> · [Renderer](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L657)<!-- prefix: "std::string " --> |
 
 The CPU worker calls the [tokenization capability](../../api-tokenization/docs/README.md) for each request.
 
@@ -31,7 +31,7 @@ Set `prompt` to a UTF-8 string or an array of strings. A string returns flat
 of counts in the same order, including for a singleton. Empty strings and
 arrays are valid. Omit `messages` or set it to `null`. `add_special_tokens`
 defaults to `true`. The [pinned tokenizer](text-serving.md#tokenizer-assets)
-inserts no extra tokens with either flag value. [Encoding and response](../../api-tokenization/src/tokenization.cpp#L797)<!-- prefix: "int tokenize" -->
+inserts no extra tokens with either flag value. [Encoding and response](../../api-tokenization/src/tokenization.cpp#L810)<!-- prefix: "int tokenize" -->
 
 ```bash
 curl --fail-with-body http://127.0.0.1:17384/tokenize \
@@ -50,7 +50,7 @@ curl --fail-with-body http://127.0.0.1:17384/tokenize \
 
 Set `messages` to one nonempty array of message objects. Omit `prompt` or
 set it to `null`. The response has flat `tokens`, an integer `count`, and
-`max_model_len`. [Chat input](../../api-tokenization/src/tokenization.cpp#L611)<!-- prefix: "ChatTokeniza" -->
+`max_model_len`. [Chat input](../../api-tokenization/src/tokenization.cpp#L613)<!-- prefix: "ChatTokeniza" -->
 
 ```bash
 curl --fail-with-body http://127.0.0.1:17384/v1/tokenize \
@@ -70,20 +70,20 @@ For top-level `continue_final_message: true`, send a final assistant string
 after at least one earlier message. The server encodes that string separately.
 It appends the resulting IDs to the open assistant turn. Use
 `add_generation_prompt: true` or the default for this setting.
-[Chat normalization and encoding](../../api-tokenization/src/tokenization.cpp#L721)<!-- prefix: "std::vector\u003c" -->
+[Chat normalization and encoding](../../api-tokenization/src/tokenization.cpp#L723)<!-- prefix: "std::vector<" -->
 
 Both tokenization aliases use the Chat Completions prompt boundaries for
 text chat with an assistant opener, no continuation, and no advertised tools.
 When replaying a complete assistant message, preserve its reasoning and visible
 content exactly as returned. In this mode, top-level `enable_thinking` and
 `preserve_thinking` booleans override the corresponding template options.
-[Shared chat rendering](../../api-tokenization/src/tokenization.cpp#L657)<!-- prefix: "std::vector\u003c" -->
+[Shared chat rendering](../../api-tokenization/src/tokenization.cpp#L659)<!-- prefix: "std::vector<" -->
 
 Set `add_generation_prompt: false` to continue a message within the template.
 Set `chat_template_kwargs.continue_final_message` to `true` to end the prompt
 at the final message's string content or last text part. Set it to
 `"reasoning_content"` to end the prompt at that field when the template renders it.
-[Template continuation](../../api-tokenization/src/tokenization.cpp#L556)<!-- prefix: "std::optiona" -->
+[Template continuation](../../api-tokenization/src/tokenization.cpp#L558)<!-- prefix: "std::optiona" -->
 
 The checkpoint defaults to thinking enabled with `xhigh` effort. With
 thinking enabled, the template uses `xhigh`, `medium`, or `low`. Use
@@ -91,7 +91,7 @@ thinking enabled, the template uses `xhigh`, `medium`, or `low`. Use
 Use `chat_template_kwargs.enable_thinking: false` to close the thinking
 block in the assistant opener. Set `chat_template_kwargs.preserve_thinking`
 to `false` to drop thinking from assistant turns before the last user query.
-[Template options](../../api-tokenization/src/tokenization.cpp#L491)<!-- prefix: "json::Ordere" -->
+[Template options](../../api-tokenization/src/tokenization.cpp#L493)<!-- prefix: "json::Ordere" -->
 
 The renderer accepts text parts, assistant function calls, tool results,
 and request-level function definitions. `tool_choice` can select a named
@@ -101,7 +101,7 @@ In assistant tool history, `function.arguments` can contain an object or a
 string that encodes an object. The request parser keeps integers in objects
 exact. For strings, integers outside both 64-bit integer ranges round to
 binary64 if the result is finite. Floating-point underflow can produce zero.
-[Argument parsing](../../api-tokenization/src/tokenization.cpp#L359)<!-- prefix: "json::Value " --> · [Number parsing](../../../core/src/json.cpp#L310)<!-- prefix: "Value Parser" -->
+[Argument parsing](../../api-tokenization/src/tokenization.cpp#L361)<!-- prefix: "json::Value " --> · [Number parsing](../../../core/src/json.cpp#L310)<!-- prefix: "Value Parser" -->
 
 Image and video parts produce template placeholders. Set
 `chat_template_kwargs.add_vision_id: true` to number them. The HTTP worker
@@ -160,7 +160,7 @@ does no media I/O, tool execution, or decoder work. `tool_choice` accepts
 no prompt tokens and cannot be selected. `betas` accepts strings and has no
 prompt effect. In this request, `stream` has no effect.
 [Anthropic conversion](../src/anthropic_count.cpp#L862)<!-- prefix: "AnthropicCou" --> ·
-[Render and count](../../api-tokenization/src/tokenization.cpp#L766)<!-- prefix: "int anthropi" -->
+[Render and count](../../api-tokenization/src/tokenization.cpp#L779)<!-- prefix: "int anthropi" -->
 
 The Qwen template enables thinking by default. With `--reasoning-parser qwen3`,
 the adapter keeps assistant thinking history and accepts explicit `enabled`
@@ -207,7 +207,7 @@ In chat tokenization bodies, decimal and exponent numbers can round to signed
 zero. For example, `1e-999` and `-1e-999` produce `0.0` and `-0.0`, as in
 pinned Python. The chat body parser rejects overflow. Raw prompt tokenization,
 detokenization, and legacy chat completions reject both underflow to zero and
-overflow. [Chat body parsing](../../api-tokenization/src/tokenization.cpp#L859)<!-- prefix: "json::Value " --> ·
+overflow. [Chat body parsing](../../api-tokenization/src/tokenization.cpp#L872)<!-- prefix: "json::Value " --> ·
 [Number parsing](../../../core/src/json.cpp#L310)<!-- prefix: "Value Parser" -->
 
 Send at least one user query. If you include a system turn, put it first.
@@ -225,7 +225,7 @@ also checks the completion token budget and selected `response_format` schemas.
 It requires `return_meta_info: true` when `return_sampling_mask` is enabled.
 Native supports the template options described in [Encode chat](#encode-chat).
 Validation diagnostics can differ from pinned Python.
-[Chat input](../../api-tokenization/src/tokenization.cpp#L611)<!-- prefix: "ChatTokeniza" --> · [Generation field checks](../src/tokenization_validation.cpp#L458)<!-- prefix: "void validat" -->
+[Chat input](../../api-tokenization/src/tokenization.cpp#L613)<!-- prefix: "ChatTokeniza" --> · [Generation field checks](../src/tokenization_validation.cpp#L458)<!-- prefix: "void validat" -->
 
 Encode and decode route errors return a JSON object with `object: "error"`, `message`, `type`,
 `param: null`, and an integer `code` matching the HTTP status. For example,

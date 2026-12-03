@@ -8,6 +8,7 @@ usage() {
     echo "                           [--install-dir DIRECTORY] [--cuda DIRECTORY]"
     echo "                           [--nccl-prefix DIRECTORY]"
     echo "                           [--cutlass-prefix DIRECTORY] [--offline]"
+    echo "                           [--image-codec-prefix DIRECTORY]"
     echo "The default gate builds sglang-server, its plugins, sglang-generate and toolchain probes."
     echo "The DeepSeek gate builds and installs with Xmake, standalone CUDA and native NCCL."
     echo "Use --build-dir to retain incremental build files for this checkout."
@@ -23,6 +24,7 @@ install_dir=''
 cuda_dir=''
 nccl_dir=''
 cutlass_dir=''
+image_codec_dir=''
 deepseek=n
 gpu_index=''
 gpu_probe=toolchain-probe
@@ -31,13 +33,14 @@ offline=n
 while (( $# )); do
     case "$1" in
         --deepseek-v41) deepseek=y; shift ;;
-        --install-dir|--cuda|--nccl-prefix|--cutlass-prefix)
+        --install-dir|--cuda|--nccl-prefix|--cutlass-prefix|--image-codec-prefix)
             [[ -n ${2:-} ]] || { usage >&2; exit 2; }
             case "$1" in
                 --install-dir) install_dir=$(realpath -m -- "$2") ;;
                 --cuda) cuda_dir=$(realpath -m -- "$2") ;;
                 --nccl-prefix) nccl_dir=$(realpath -m -- "$2") ;;
                 --cutlass-prefix) cutlass_dir=$(realpath -m -- "$2") ;;
+                --image-codec-prefix) image_codec_dir=$(realpath -m -- "$2") ;;
             esac
             shift 2 ;;
         --build-dir)
@@ -91,6 +94,9 @@ if [[ "$deepseek" == y ]]; then
     native_flags=(--qwen=n --deepseek-v41=y --cuda="$cuda_dir")
     if [[ -n "$nccl_dir" ]]; then native_flags+=(--nccl-prefix="$nccl_dir"); fi
     if [[ -n "$cutlass_dir" ]]; then native_flags+=(--cutlass-prefix="$cutlass_dir"); fi
+    if [[ -n "$image_codec_dir" ]]; then
+        native_flags+=(--image-codec-prefix="$image_codec_dir")
+    fi
     "$xmake" f "${selector[@]}" -y -p linux -a x86_64 -m release -o "$work/build" \
         "${native_flags[@]}"
     "$xmake" build "${selector[@]}" -y -j "${SGLANG_BUILD_JOBS:-8}" sglang-server
@@ -99,7 +105,7 @@ if [[ "$deepseek" == y ]]; then
         "$install_dir/bin/sglang-server" "$install_dir/bin/runtime.json"
     exit
 fi
-[[ -z "$install_dir$cuda_dir$nccl_dir$cutlass_dir" ]] || { usage >&2; exit 2; }
+[[ -z "$install_dir$cuda_dir$nccl_dir$cutlass_dir$image_codec_dir" ]] || { usage >&2; exit 2; }
 /bin/bash "$tools/toolchain-xmake.sh"
 pixi_flags=(--as-is)
 network=()

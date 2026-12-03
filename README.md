@@ -86,7 +86,7 @@ Use `--gpu-memory-utilization` to set a different fraction. [Native prefix cache
 
 ## Build and serve DeepSeek-V4.1-Flash
 
-Build with XMake, CUDA 13.4, the standalone NCCL development files and the pinned CUTLASS headers. Set `CUDA_ROOT`, `NCCL_ROOT` and `CUTLASS_ROOT` to their installation prefixes. The offline build installs the server, runtime manifest and native plugins together.
+Build with XMake, CUDA 13.4, standalone NCCL, pinned CUTLASS headers, and the libpng and libjpeg development libraries. The project host can use its existing Pixi packages for libpng and libjpeg. Use `--image-codec-prefix` if both libraries are installed under a custom prefix. Set `CUDA_ROOT`, `NCCL_ROOT` and `CUTLASS_ROOT` to their installation prefixes. The offline build installs the server, runtime manifest and native plugins together.
 
 ```bash
 bash tools/build.sh --deepseek-v41 --offline \
@@ -125,8 +125,7 @@ Check for a finish choice, terminal usage, and `[DONE]`. See the package guide f
 
 ## API and performance
 
-- The default build accepts text and decoded RGB8 images and video. Inline PNG
-  and MP4 require the optional libpng and FFmpeg build. [Chat API](packages/api-protocols/docs/chat-serving.md)
+- The default DeepSeek build accepts inline JPEG and PNG images and decoded RGB8 images through `image_url`. The default Qwen build accepts decoded RGB8 images and video. Qwen inline PNG and MP4 support uses the optional libpng and FFmpeg build. [Chat API](packages/api-protocols/docs/chat-serving.md)
 - Text completions accept UTF-8 prompts and expose the benchmark token-ID API.
   [Text API](packages/api-protocols/docs/text-serving.md) · [Token-ID wire contract](packages/api-protocols/docs/text-serving.md#token-id-streaming-alias)
 - See the HTTP guides for host lifecycle, discovery, readiness, and admission.

@@ -10,7 +10,7 @@ curl --fail-with-body -N http://127.0.0.1:17384/v1/chat/completions \
 
 ## Responsibilities and sources of truth
 
-The [request parser](../src/text_request.cpp#L901)<!-- prefix: "TextRequest " --> validates chat input. The [Qwen template](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L657)<!-- prefix: "std::string " --> renders messages and tools. The [serving profile](../src/detail/model_client.cpp#L51)<!-- prefix: "const Sglang" --> selects parsers, and the shared completion writer owns UTF-8 state. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/chat-serving.md#responsibilities-and-sources-of-truth)
+The [request parser](../src/text_request.cpp#L902)<!-- prefix: "TextRequest " --> validates chat input. The [Qwen template](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L657)<!-- prefix: "std::string " --> renders messages and tools. The [serving profile](../src/detail/model_client.cpp#L51)<!-- prefix: "const Sglang" --> selects parsers, and the shared completion writer owns UTF-8 state. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/chat-serving.md#responsibilities-and-sources-of-truth)
 
 ## Runtime path
 
@@ -100,7 +100,7 @@ Use shared [resident admission](../../generation-scheduler/docs/batch-graphs.md#
 
 The server defaults to `--sampling-defaults model`. On first use chat reads `generation_config.json` from the selected checkpoint. For Qwen3.8-27B-FP8 this gives `temperature: 1`, `top_p: 0.95`, `top_k: 20`, and `min_p: 0`. Use `--sampling-defaults openai` for the [raw-text values](text-serving.md#sampling). Model mode also uses those values for missing assets or fields. Omission or null inherits the selected values. The request supplies the seed.
 
-If both budgets are absent or null, the limit is 262,142 minus the final prompt length. This requires fewer than 262,138 positions, including media expansion. [Resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) can lower the implicit budget. An explicit budget must fit in full. [Server option](../src/protocol.cpp#L314)<!-- prefix: "body += R\"(," --> · [Defaults loader](../src/text_request.cpp#L663)<!-- prefix: "const Decode" --> · [Request overrides](../src/text_request.cpp#L610)<!-- prefix: "} else if ((" --> · [Budget calculation](../src/text_request.cpp#L420)<!-- prefix: "void finish_" --> · [Media expansion](../src/text_request.cpp#L927)<!-- prefix: "if (media) {" --> · [Resident limit](../../model-qwen-decoder/src/runtime/model/qwen_request.cpp#L128)<!-- prefix: "int limit_re" -->
+If both budgets are absent or null, the limit is 262,142 minus the final prompt length. This requires fewer than 262,138 positions, including media expansion. [Resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) can lower the implicit budget. An explicit budget must fit in full. [Server option](../src/protocol.cpp#L314)<!-- prefix: "body += R\"(," --> · [Defaults loader](../src/text_request.cpp#L664)<!-- prefix: "const Decode" --> · [Request overrides](../src/text_request.cpp#L611)<!-- prefix: "} else if ((" --> · [Budget calculation](../src/text_request.cpp#L421)<!-- prefix: "void finish_" --> · [Media expansion](../src/text_request.cpp#L929)<!-- prefix: "if (media) {" --> · [Resident limit](../../model-qwen-decoder/src/runtime/model/qwen_request.cpp#L128)<!-- prefix: "int limit_re" -->
 
 ### Image and video inputs
 
@@ -117,13 +117,13 @@ Each attachment has two members. Set `type` to `"image_url"` or `"video_url"` an
 | PNG | With codecs enabled, supply only `url` with `data:image/png;base64,`. |
 | MP4 | With codecs enabled, supply only `url` with `data:video/mp4;base64,`. |
 
-Each dimension is 16–1024 pixels. RGB8 bytes are tightly packed in frame, row, column, channel order. An image carries one frame. A decoded video carries 2–32 frames in the order of `frame_indices`. Supply nondecreasing zero-based indices within `source_frame_count`, which can be 2–1,000,000,000. Use finite `source_fps` from 0.001 through 1,000,000. [Decoded video metadata](../src/chat_media.cpp#L56)<!-- prefix: "VideoMetadat" -->
+Each dimension is 16–1024 pixels. RGB8 bytes are tightly packed in frame, row, column, channel order. An image carries one frame. A decoded video carries 2–32 frames in the order of `frame_indices`. Supply nondecreasing zero-based indices within `source_frame_count`, which can be 2–1,000,000,000. Use finite `source_fps` from 0.001 through 1,000,000. [Decoded video metadata](../src/chat_media.cpp#L76)<!-- prefix: "VideoMetadat" -->
 
 PNG decoding preserves RGB and drops alpha. MP4 requires one unrotated MPEG-4 Part 2 `mp4v` video track. Use constant frame spacing, fixed dimensions, and YUV420P or YUVJ420P frames. MP4 limits include 2–256 source frames, 0.001–1,000 FPS, 4,096 packets, and 16 MiB of selected RGB8.
 
-MP4 selects up to four evenly spaced source ordinals by default. The selection includes both endpoints and rounds fractional ordinals down. To change the count, set `media_io_kwargs` to an object with just `video`. In `video`, set `video_backend` and `backend` to `"opencv"` and `num_frames` to an integer from 2 through 32. The selection cannot exceed the source frame count. The only accepted `mm_processor_kwargs` is `{"do_sample_frames":false}`. FFmpeg handles decoding. [MP4 limits](../src/media_mp4.cpp#L24)<!-- prefix: "constexpr in" --> · [Frame options](../src/chat_media.cpp#L184)<!-- prefix: "int selected" -->
+MP4 selects up to four evenly spaced source ordinals by default. The selection includes both endpoints and rounds fractional ordinals down. To change the count, set `media_io_kwargs` to an object with just `video`. In `video`, set `video_backend` and `backend` to `"opencv"` and `num_frames` to an integer from 2 through 32. The selection cannot exceed the source frame count. The only accepted `mm_processor_kwargs` is `{"do_sample_frames":false}`. FFmpeg handles decoding. [MP4 limits](../../api-tokenization/src/media/mp4.cpp#L24)<!-- prefix: "constexpr in" --> · [Frame options](../src/chat_media.cpp#L204)<!-- prefix: "int selected" -->
 
-The server caps patch grids at 4,096 patches per frame and 16,384 per request. Malformed media, disabled codecs, and media-limit violations return 400. The [body limit](http-server.md#http-admission-and-shutdown) still applies. [Grid bounds](../src/chat_media.cpp#L89)<!-- prefix: "int bound_gr" -->
+The server caps patch grids at 4,096 patches per frame and 16,384 per request. Malformed media, disabled codecs, and media-limit violations return 400. The [body limit](http-server.md#http-admission-and-shutdown) still applies. [Grid bounds](../src/chat_media.cpp#L109)<!-- prefix: "int bound_gr" -->
 
 ## Verification
 

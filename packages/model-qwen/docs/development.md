@@ -28,7 +28,7 @@ XMake installs CUTLASS/CuTe headers from CUTLASS v4.9.0dev, commit `f8acf1aa78f9
 
 The build wrapper uses private XMake repository mode. It verifies and reuses `$SGLANG_HOST_ROOT/cache/cutlass/<sha256>/cutlass-4.9.0dev.tar.gz` and fetches the pinned archive if the cache is missing or fails verification. The offline hook uses `bash tools/build.sh --offline` with installed tools and a verified archive. Run the default invocation to fill a missing archive cache. [Archive cache](../../../tools/build-probe.sh#L39)<!-- prefix: "cached_cutla" --> · [Private configure](../../../tools/build-probe.sh#L93)<!-- prefix: "\"$xmake\" g -" -->
 
-Set `SGLANG_CUTLASS_ARCHIVE` to an absolute path to use a specific copy of the original archive. XMake verifies its hash. For a direct network-free configure, run `xmake g --network=private` after exporting `XMAKE_GLOBALDIR` and before `xmake f`. Record the archive hash with the build evidence. [Wrapper forwarding](../../../tools/build.sh#L117)<!-- prefix: "SGLANG_CUTLA" --> · [Archive override](../../../core/cutlass.lua#L3)<!-- prefix: "local archiv" -->
+Set `SGLANG_CUTLASS_ARCHIVE` to an absolute path to use a specific copy of the original archive. XMake verifies its hash. For a direct network-free configure, run `xmake g --network=private` after exporting `XMAKE_GLOBALDIR` and before `xmake f`. Record the archive hash with the build evidence. [Wrapper forwarding](../../../tools/build.sh#L123)<!-- prefix: "SGLANG_CUTLA" --> · [Archive override](../../../core/cutlass.lua#L3)<!-- prefix: "local archiv" -->
 
 The [plugin code-size standard](../../../docs/development.md#plugin-code-size) applies to `model-qwen` and `model-qwen-decoder` individually, including their checks and build files.
 

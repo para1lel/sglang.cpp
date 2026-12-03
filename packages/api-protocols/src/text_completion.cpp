@@ -902,8 +902,8 @@ void complete_text(const Socket& connection, const TextRequest& request,
         const auto& effective = options ? *options : request.options;
         const auto result =
             request.media
-                ? vision->generate(service, slot, *request.media, effective, callbacks,
-                                   request.model_constraint)
+                ? vision->generate(service, slot, *request.media, request.prompt, effective,
+                                   callbacks, request.model_constraint, request.data_parallel_rank)
                 : service.generate(slot, request.prompt, effective, callbacks, {}, 0, nullptr,
                                    request.model_constraint, {}, request.data_parallel_rank);
         if (result.finish_reason != DecoderFinishReason::cancelled && !response.cancelled()) {

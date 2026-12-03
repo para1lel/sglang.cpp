@@ -6,7 +6,7 @@ Native keeps target GQA pages, shifted draft pages, and exact GDN checkpoints in
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Server | Configure prefix reuse, validate salts, and report usage. | [Salt validation](../../api-protocols/src/text_request.cpp#L702)<!-- prefix: "void set_cac" --> · [Usage writer](../../api-protocols/src/text_completion.cpp#L47)<!-- prefix: "void append_" --> |
+| Server | Configure prefix reuse, validate salts, and report usage. | [Salt validation](../../api-protocols/src/text_request.cpp#L703)<!-- prefix: "void set_cac" --> · [Usage writer](../../api-protocols/src/text_completion.cpp#L47)<!-- prefix: "void append_" --> |
 | HTTP controls | Dispatch cache reset, metrics, and bounded scheduler profiling. | [Control routes](../../api-protocols/src/prefix_controls.cpp#L394)<!-- prefix: "void Connect" --> |
 | Native cache | Build prefix identities, lease GPU state, and reclaim resident records. | [Prefix keys](../src/client/prefix_payload.cpp#L63)<!-- prefix: "PrefixCacheK" --> · [Pool capacity](../src/prefix_residency.cpp#L90)<!-- prefix: "PoolLimits p" --> |
 

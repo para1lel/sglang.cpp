@@ -4,13 +4,13 @@ Both `/v1/completions` and `/v1/chat/completions` can return the score of each c
 
 ## Request requirements
 
-Set `temperature: 0` for greedy decoding. `top_k: 1` also stays greedy at positive temperature. Eligible greedy requests use the [configured MTP depth](../../../model-qwen/docs/mtp.md#runtime-path), including decoded-media chat. Active sampling, output constraints, and active chat reasoning or tool output parsers return HTTP 400 before SSE. [Score options](../../src/text_request.cpp#L357)<!-- prefix: "int openai_l" --> · [Batch validation](../../../model-qwen-decoder/src/decoder_batch.cpp#L158)<!-- prefix: "if ((options" -->
+Set `temperature: 0` for greedy decoding. `top_k: 1` also stays greedy at positive temperature. Eligible greedy requests use the [configured MTP depth](../../../model-qwen/docs/mtp.md#runtime-path), including decoded-media chat. Active sampling, output constraints, and active chat reasoning or tool output parsers return HTTP 400 before SSE. [Score options](../../src/text_request.cpp#L358)<!-- prefix: "int openai_l" --> · [Batch validation](../../../model-qwen-decoder/src/decoder_batch.cpp#L158)<!-- prefix: "if ((options" -->
 
 Generated logprobs use the scores after [output penalties](../../../model-qwen/docs/output-penalties.md) and logit bias.
 
 ## Logit bias
 
-In OpenAI completions and native `/generate`, `logit_bias` maps decimal token ID strings in `[0, 248320)` to finite offsets in `[-1e30, 1e30]`. When different spellings identify the same token, the last entry supplies its offset. Omission, null, an empty object, and zero offsets leave scores unchanged. Active offsets apply to FP32 scores before greedy or sampled selection and respect output constraints. Active bias uses target-only decoding for that request, including on an MTP server. Generated logprobs use the adjusted scores and follow the request requirements above. [Bias parser](../../src/text_request.cpp#L165)<!-- prefix: "void set_log" -->
+In OpenAI completions and native `/generate`, `logit_bias` maps decimal token ID strings in `[0, 248320)` to finite offsets in `[-1e30, 1e30]`. When different spellings identify the same token, the last entry supplies its offset. Omission, null, an empty object, and zero offsets leave scores unchanged. Active offsets apply to FP32 scores before greedy or sampled selection and respect output constraints. Active bias uses target-only decoding for that request, including on an MTP server. Generated logprobs use the adjusted scores and follow the request requirements above. [Bias parser](../../src/text_request.cpp#L166)<!-- prefix: "void set_log" -->
 
 ## Text completions
 

@@ -1,5 +1,6 @@
 #include "sglang/server/text_completion.h"
 
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/server/model_client.h"
 #include "sglang/json.h"
 #include "sglang/server/http.h"
@@ -901,7 +902,7 @@ void set_cache_salt(const json::Object& object, DecoderOptions& options) {
 TextRequest parse_chat_request(const json::OrderedObject& chat,
                                const CompletionTokenizer& tokenizer, bool media_enabled,
                                ChatProtocol protocol) {
-    auto media = parse_chat_media(chat, media_enabled, tokenizer.get().model_name());
+    auto media = parse_chat_media(chat, media_enabled, tokenizer.get());
     const auto& renderer = tokenizer.chat_template();
     const auto normalized = renderer.normalize(media ? media->chat : chat);
     const auto options = chat_text_options(normalized, media.has_value(), tokenizer);
@@ -911,7 +912,8 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
         bad_request("Multiple chat choices support text without tools");
     }
     const auto input =
-        protocol == ChatProtocol::completions && !media && tools.tools.empty()
+        protocol == ChatProtocol::completions && tools.tools.empty() &&
+                (!media || is_deepseek_v41(tokenizer.get()))
             ? renderer.text_chat_input(normalized, request.options.generated_top_logprobs >= 0)
             : ChatInput::http;
     std::vector<std::size_t> boundaries;
@@ -937,6 +939,9 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
             bad_request("Expanded prompt and output budget must fit the " +
                         std::to_string(tokenizer.get().context_limit()) + "-token context");
         }
+    } else if (is_deepseek_v41(tokenizer.get()) &&
+               std::ranges::contains(request.prompt, deepseek_v41::image_token_id)) {
+        bad_request("Image placeholders require inline image inputs");
     }
     finish_options(request, options, tokenizer);
     const auto eos = tokenizer.get().profile().eos_tokens;

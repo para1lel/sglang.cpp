@@ -6,7 +6,7 @@
 
 ## Build and install
 
-Build from the checkout root with Xmake and a native C++ toolchain. Install standalone CUDA and the NCCL, ICU, and OpenSSL development files. The model and operator plugins compile their CUDA kernels for B200 (`sm_100a`) with pinned CUTLASS and CuTe C++ headers. The production build and installed server have no Python dependency. [Build wrapper](../../../tools/build.sh#L61-L99)<!-- prefix: "if [[ \"$deep" --> · [Operator CUDA target](../../ops-deepseek-v41/xmake.lua#L4-L23)<!-- prefix: "target(\"sgla" --> · [Model targets](../xmake.lua#L4-L50)<!-- prefix: "target(\"sgla" -->
+Build from the checkout root with Xmake and a native C++ toolchain. Install standalone CUDA and the NCCL, ICU, and OpenSSL development files. The model and operator plugins compile their CUDA kernels for B200 (`sm_100a`) with pinned CUTLASS and CuTe C++ headers. The production build and installed server have no Python dependency. [Build wrapper](../../../tools/build.sh#L64-L105)<!-- prefix: "if [[ \"$deep" --> · [Operator CUDA target](../../ops-deepseek-v41/xmake.lua#L4-L23)<!-- prefix: "target(\"sgla" --> · [Model targets](../xmake.lua#L4-L50)<!-- prefix: "target(\"sgla" -->
 
 Choose a fresh build directory and a separate install destination. For an offline build, set `SGLANG_CUTLASS_ARCHIVE` to the pinned 4.9.0dev source archive. Xmake verifies its SHA-256. You can instead pass `--cutlass-prefix` with the extracted pinned headers. Use `--nccl-prefix` if NCCL's header and libraries live outside the system paths. Set `SGLANG_XMAKE` to use an explicit Xmake executable. [CUTLASS pin](../../../core/cutlass.lua#L1-L15)<!-- prefix: "package(\"sgl" --> · [NCCL selection](../../parallel-runtime/xmake.lua#L4-L38)<!-- prefix: "local nccl =" -->
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sglang/server/media_codec.h"
+#include "sglang/api_protocols/detail/media_codec.h"
 #include "sglang/server/model_client.h"
 
 namespace sglang::server {
@@ -45,7 +45,7 @@ struct MediaPrompt {
 };
 
 std::optional<ChatMedia> parse_chat_media(const json::OrderedObject& chat, bool enabled,
-                                          std::string_view model_name);
+                                          const Tokenizer& tokenizer);
 std::vector<PreparedMedia> prepare_chat_media(const std::vector<MediaPart>& parts,
                                               const Tokenizer& tokenizer);
 std::vector<int> expand_prepared_chat_media(const std::vector<int>& template_ids,

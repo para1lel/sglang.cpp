@@ -1,4 +1,5 @@
 #include "sglang/api_protocols/detail/deepseek_v41_chat.h"
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +38,7 @@ struct Block {
     std::string text;
     bool tool = false;
     std::string_view id;
+    bool image = false;
 };
 
 struct Turn {
@@ -94,6 +96,10 @@ void append_blocks(Prompt& prompt, const std::vector<Block>& blocks, bool ground
     for (const auto& block : blocks) {
         if (&block != &blocks.front()) {
             prompt += "\n\n";
+        }
+        if (block.image) {
+            prompt += image_placeholder;
+            continue;
         }
         if (block.tool) {
             prompt += "<tool_result>";
@@ -157,6 +163,8 @@ std::vector<Block> text_blocks(const Value* content, bool tool_results) {
         } else if (kind == "text") {
             const auto text = text_option(part, "text");
             blocks.push_back({std::string(text), false, {}});
+        } else if (kind == "image" && tool_results) {
+            blocks.push_back({{}, false, {}, true});
         } else {
             throw std::invalid_argument("Unsupported DeepSeek-V4.1 content block: " +
                                         std::string(kind));

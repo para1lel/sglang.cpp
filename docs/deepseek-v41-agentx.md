@@ -86,7 +86,7 @@ bash tools/build.sh --deepseek-v41 --offline --cuda /usr/local/cuda-13.4 \
     --build-dir "$build_dir" --install-dir "$install_prefix"
 ```
 
-Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Save the server command, binary, manifest and plugin digests printed by the launcher. [Build and install wrapper](../tools/build.sh#L61-L99)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L75-L90)<!-- prefix: "serve_native" -->
+Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Save the server command, binary, manifest and plugin digests printed by the launcher. [Build and install wrapper](../tools/build.sh#L64-L105)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L75-L90)<!-- prefix: "serve_native" -->
 
 ```bash
 bash benchmarks/agentx/serve-hbm.sh native-deepseek-v41 17384 \

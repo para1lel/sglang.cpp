@@ -11,7 +11,7 @@ struct Size {
     int width;
 };
 
-enum class ResizeFilter { Bilinear, Bicubic };
+enum class ResizeFilter { Bilinear, Bicubic, PillowBicubic };
 
 std::size_t rgb_bytes(Size size);
 
@@ -28,7 +28,8 @@ class Resize {
 
     template <typename Weight>
     static std::vector<Tap<Weight>> make_weights(int input, int output, ResizeFilter filter);
-    static int make_fixed_weights(int input, int output, std::vector<Tap<int>>& axis);
+    static int make_fixed_weights(int input, int output, ResizeFilter filter,
+                                  std::vector<Tap<int>>& axis);
     template <typename Input, typename Output, typename Weight, typename Accumulate>
     static void apply_axis(const Input* input, Size source, Output* output, Size target,
                            const std::vector<Tap<Weight>>& axis, bool horizontal,

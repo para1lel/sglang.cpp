@@ -58,10 +58,12 @@ Resize::Resize(Size input, Size output, ResizeFilter filter, std::size_t byte_li
         }
     } else {
         if (change_width) {
-            horizontal_precision_ = make_fixed_weights(input.width, output.width, horizontal_);
+            horizontal_precision_ =
+                make_fixed_weights(input.width, output.width, filter, horizontal_);
         }
         if (change_height) {
-            vertical_precision_ = make_fixed_weights(input.height, output.height, vertical_);
+            vertical_precision_ =
+                make_fixed_weights(input.height, output.height, filter, vertical_);
         }
         if (change_width && change_height) {
             temporary_.resize(rgb_bytes(middle_));
@@ -103,16 +105,20 @@ std::vector<Resize::Tap<Weight>> Resize::make_weights(int input, int output, Res
     return axis;
 }
 
-int Resize::make_fixed_weights(int input, int output, std::vector<Tap<int>>& axis) {
-    const auto coefficients = make_weights<double>(input, output, ResizeFilter::Bicubic);
-    double max_weight = 0;
-    for (const auto& tap : coefficients) {
-        const auto maximum = std::max_element(tap.weights.begin(), tap.weights.end());
-        max_weight = std::max(max_weight, *maximum);
-    }
-    int precision = 0;
-    while (precision < 22 && std::round(std::ldexp(max_weight, precision + 1)) < 32768) {
-        ++precision;
+int Resize::make_fixed_weights(int input, int output, ResizeFilter filter,
+                               std::vector<Tap<int>>& axis) {
+    const auto coefficients = make_weights<double>(input, output, filter);
+    int precision = 22;
+    if (filter != ResizeFilter::PillowBicubic) {
+        double max_weight = 0;
+        for (const auto& tap : coefficients) {
+            const auto maximum = std::max_element(tap.weights.begin(), tap.weights.end());
+            max_weight = std::max(max_weight, *maximum);
+        }
+        precision = 0;
+        while (precision < 22 && std::round(std::ldexp(max_weight, precision + 1)) < 32768) {
+            ++precision;
+        }
     }
     axis.reserve(output);
     for (const auto& coeff : coefficients) {

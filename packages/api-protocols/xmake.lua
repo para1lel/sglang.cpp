@@ -1,17 +1,5 @@
 local prefix = not has_config("deepseek-v41") and os.getenv("CONDA_PREFIX")
 
-local function add_media_codecs()
-    local codecs = get_config("media-codec-prefix")
-    if codecs and #codecs > 0 then
-        add_defines("SGLANG_MEDIA_CODECS")
-        add_files("src/media_png.cpp", "src/media_mp4.cpp")
-        add_sysincludedirs(path.join(codecs, "include"))
-        add_linkdirs(path.join(codecs, "lib"))
-        add_rpathdirs(path.join(codecs, "lib"))
-        add_links("png16", "avformat", "avcodec", "swscale", "avutil")
-    end
-end
-
 if has_config("chat-cpu-clock") then
     target("sglang-chat-clock")
         set_kind("shared")
@@ -62,6 +50,7 @@ if has_config("chat-cpu-clock") then
         set_targetdir("$(builddir)/bin")
         add_deps("sglang_model_qwen_text", "sglang_json")
         add_includedirs("include", "../model-qwen/include",
+                        "../api-tokenization/include",
                         "../generation-scheduler/include", "../model-qwen-decoder/include",
                         "../parallel-runtime/include")
         if prefix then
@@ -84,19 +73,28 @@ target("sglang_protocol_model_client")
               "src/detail/wire_json.cpp")
 target_end()
 
+target("sglang_protocol_chat_media")
+    set_kind("static")
+    set_default(false)
+    set_targetdir("$(builddir)/lib")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    add_deps("sglang_protocol_model_client", "sglang_media_codecs")
+    add_files("src/chat_media.cpp")
+    add_links("crypto", {public = true})
+target_end()
+
 target("sglang-api-protocols")
     set_kind("shared")
     set_version("2.0.0")
     set_values("sglang.plugin.name", "api-protocols")
     set_targetdir("$(builddir)/packages/api-protocols")
     add_rules("sglang.plugin")
-    add_deps("sglang_protocol_model_client", "sglang_scheduler_client")
+    add_deps("sglang_protocol_chat_media", "sglang_scheduler_client")
     add_includedirs("include", "../http-transport/include", "../service-control/include",
                     "../api-tokenization/include", "../generation-scheduler/include",
                     "../model-qwen-decoder/include", "../parallel-runtime/include")
     add_headerfiles("../http-transport/include/(sglang/http_transport.h)")
-    add_files("src/*.cpp|media_png.cpp|media_mp4.cpp|" ..
-              "anthropic_count.cpp|tokenization_validation.cpp",
+    add_files("src/*.cpp|chat_media.cpp|anthropic_count.cpp|tokenization_validation.cpp",
               "src/detail/*.cpp|model_client.cpp|chat_model.cpp|wire_json.cpp")
     add_links("crypto", "icuuc")
     add_syslinks("pthread")
@@ -111,5 +109,4 @@ target("sglang-api-protocols")
         add_shflags("-Wl,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv", {force = true})
         add_rpathdirs("$ORIGIN")
     end
-    add_media_codecs()
 target_end()

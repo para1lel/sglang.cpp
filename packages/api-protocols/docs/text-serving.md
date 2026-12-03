@@ -19,7 +19,7 @@ curl --fail-with-body http://127.0.0.1:17384/v1/completions \
 | `["Hello", "World"]` | Two UTF-8 strings |
 | `[[220, 16], [220, 17]]` | Two sequences of token IDs |
 
-Each string must contain 1 to 1,048,576 UTF-8 bytes. Each ID sequence must be nonempty and contain integers in `[0, 248320)`. IDs go directly to the decoder. Each prompt and its output budget must fit 262,144 tokens. A batch contains 1 to 32 prompts of one form and shares request options across all items. The sum of output budgets must be at most 262,144 tokens. Invalid prompts and options return HTTP 400 before decoder admission. [Prompt parsing](../src/text_request.cpp#L686)<!-- prefix: "TextCompleti" --> · [Resident memory admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission)
+Each string must contain 1 to 1,048,576 UTF-8 bytes. Each ID sequence must be nonempty and contain integers in `[0, 248320)`. IDs go directly to the decoder. Each prompt and its output budget must fit 262,144 tokens. A batch contains 1 to 32 prompts of one form and shares request options across all items. The sum of output budgets must be at most 262,144 tokens. Invalid prompts and options return HTTP 400 before decoder admission. [Prompt parsing](../src/text_request.cpp#L687)<!-- prefix: "TextCompleti" --> · [Resident memory admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission)
 
 The [HTTP reader](http-server.md#http-admission-and-shutdown) limits headers and bodies. Text and chat reject malformed JSON, duplicate decoded keys, more than 32 nested containers, and floating-point range errors. Oversized integer `top_k` is validated before clamping. The [token-ID alias](#token-id-streaming-alias) accepts signed-zero underflow for `temperature`. [Numeric dispatch](../src/completions.cpp#L155)<!-- prefix: "json::Value " -->
 
@@ -44,7 +44,7 @@ The [HTTP reader](http-server.md#http-admission-and-shutdown) limits headers and
 
 Echo copies string prompts and decodes ID prompts with special tokens hidden. Each SSE index echoes once, in its first choice. Stops apply to generated output. With `max_tokens: 0`, echo returns the prompt with zero completion tokens.
 
-The text route accepts [output penalties](../../model-qwen/docs/output-penalties.md), including `repetition_penalty`, and rejects `max_completion_tokens` and unknown options. [Request options](../src/text_request.cpp#L524)<!-- prefix: "bool is_text" -->
+The text route accepts [output penalties](../../model-qwen/docs/output-penalties.md), including `repetition_penalty`, and rejects `max_completion_tokens` and unknown options. [Request options](../src/text_request.cpp#L525)<!-- prefix: "bool is_text" -->
 
 Text, chat, and `/generate` share the immutable tokenizer. The server verifies checkpoint `tokenizer.json` size and SHA-256 on first use. Missing, unreadable, or mismatched assets return 500 before output. Later requests retry. Benchmark IDs need no tokenizer.
 
@@ -72,7 +72,7 @@ If `is_cancelled` returns true at entry, direct C++ generation finishes with `ca
 
 ## Sampling
 
-Native HTTP uses these controls for JSON and SSE. C++ and the generator use the same controls and default to greedy selection. [HTTP validation](../src/text_request.cpp#L246)<!-- prefix: "void set_sam" --> · [C++ options](../../model-qwen/include/sglang/decoder.h#L60)<!-- prefix: "struct Decod" --> · [C++ validation](../../model-qwen-decoder/src/decoder.cpp#L83)<!-- prefix: "void validat" -->
+Native HTTP uses these controls for JSON and SSE. C++ and the generator use the same controls and default to greedy selection. [HTTP validation](../src/text_request.cpp#L247)<!-- prefix: "void set_sam" --> · [C++ options](../../model-qwen/include/sglang/decoder.h#L60)<!-- prefix: "struct Decod" --> · [C++ validation](../../model-qwen-decoder/src/decoder.cpp#L83)<!-- prefix: "void validat" -->
 
 | Field | Valid values |
 | --- | --- |
@@ -82,7 +82,7 @@ Native HTTP uses these controls for JSON and SSE. C++ and the generator use the 
 | `min_p` | Number in `[0, 1]`. The minimum weight is `min_p` times the maximum weight in the selection row. |
 | `seed` | Signed 64-bit integer. Omission or null leaves the seed unset. |
 
-Raw text defaults to `temperature: 1`, `top_p: 1`, `top_k: -1`, and `min_p: 0`. Null numeric controls except `seed` return 400. Chat selects [server defaults](chat-serving.md#sampling-defaults-and-output-budget). [Route defaults](../src/text_request.cpp#L371)<!-- prefix: "TextRequest " -->
+Raw text defaults to `temperature: 1`, `top_p: 1`, `top_k: -1`, and `min_p: 0`. Null numeric controls except `seed` return 400. Chat selects [server defaults](chat-serving.md#sampling-defaults-and-output-budget). [Route defaults](../src/text_request.cpp#L372)<!-- prefix: "TextRequest " -->
 
 CUDA orders scores descending, breaking ties by lowest token ID. It exponentiates temperature-scaled differences. The nucleus includes the first token whose cumulative weight exceeds `top_p` times total row weight. Draw from the intersection of nucleus, top-k and weights meeting `min_p`. The resolved seed and zero-based output index determine each draw. Identical rows and options preserve draws across slots. Options are validated even for greedy decoding.
 

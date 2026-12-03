@@ -8,8 +8,8 @@ This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay la
 | --- | --- | --- |
 | Checkpoint and tokenizer | Supply weights, chat template, and tokenization for both arms and the client. | [Checkpoint evidence](research/deepseek-v41-model.md#checkpoint-and-memory) |
 | Native serving composition | Build and install the model, CUDA operator, transport, scheduler, cache, tokenizer, and HTTP plugins together. | [Native build and composition](../packages/model-deepseek-v41/docs/README.md#build-and-install) |
-| Reference launcher | Start the pinned vLLM engine and its consistent-hash router. | [Reference launch](../benchmarks/agentx/serve-deepseek-v41.sh#L134)<!-- prefix: "serve_refere" --> |
-| Replay client | Stage the pinned corpus, run the closed-loop replay, and capture the replay manifest and raw streams. | [Corpus staging](../benchmarks/agentx/deepseek-v41.sh#L18)<!-- prefix: "fetch_deepse" --> · [Replay invocation](../benchmarks/agentx/run-agentx.sh#L83)<!-- prefix: "command=(" --> |
+| Reference launcher | Start the pinned vLLM engine and its consistent-hash router. | [Reference launch](../benchmarks/agentx/serve-deepseek-v41.sh#L138)<!-- prefix: "serve_refere" --> |
+| Replay client | Stage the pinned corpus, run the closed-loop replay, and capture the replay manifest and raw streams. | [Corpus staging](../benchmarks/agentx/deepseek-v41.sh#L18)<!-- prefix: "fetch_deepse" --> · [Replay invocation](../benchmarks/agentx/run-agentx.sh#L95)<!-- prefix: "command=(" --> |
 | Project scorer | Join finalized profiling streams to request metrics and trace blocks. Compute token rates and cache hit rates. | [Project score](../benchmarks/agentx/score.py#L293)<!-- prefix: "def score(ru" --> |
 
 ### Frozen inputs
@@ -27,9 +27,9 @@ This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay la
 
 AgentX sends streaming Chat Completions with `ignore_eos` and `stream_options.include_usage`. Preserve its `X-Correlation-ID` header. Both arms use DeepSeek V4.1 chat rendering with high-effort thinking by default. Return a finish choice and terminal prompt and completion counts. Return `usage.prompt_tokens_details.cached_tokens`, including zero, before `[DONE]`. [Replay and wire semantics](research/deepseek-v41-agentx.md#workload-and-tokenizer)
 
-The reference router listens on `127.0.0.1:8000`. It uses `consistent_hash` routing to the four internal data-parallel ranks through the engine on `127.0.0.1:8100`. The engine uses the recipe’s Rust frontend, Engram embedding across DP, FP8 KV selection, and 32,768 batch-token limit. It uses 128 sequence slots per rank and a 12,884,901,888-byte KV budget per rank. The launcher selects the local checkpoint and served alias. It enables language-model-only mode, prefix caching and prompt-token details. It uses the pinned recipe’s `FULL_AND_PIECEWISE` CUDA graph mode. The verifier uses probabilistic drafting, block rejection sampling, and adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
+The reference router listens on `127.0.0.1:8000`. It uses `consistent_hash` routing to the four internal data-parallel ranks through the engine on `127.0.0.1:8100`. The engine uses the recipe’s Rust frontend, Engram embedding across DP, FP8 KV selection, and 32,768 batch-token limit. It uses 128 sequence slots per rank and sizes its KV cache automatically. The launcher selects the local checkpoint and served alias. It enables language-model-only mode, prefix caching and prompt-token details. It uses the pinned recipe’s `FULL_AND_PIECEWISE` CUDA graph mode. The verifier uses probabilistic drafting, block rejection sampling, and adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
 
-The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The scheduler uses a 12 GiB budget for persistent cache pages per rank. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. Record the native graph policy and observed replay counts with each run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
+The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. Record the native graph policy and observed replay counts with each run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
 
 The client uses seed `42` and starts trajectories uniformly within 25–75% of their recorded duration. It uses `first_turn_prefix` cache busting, a 300-second trace idle cap, and a 10-second system gap cap. Primers precede ten warmup requests per lane with up to 1,800 seconds of warmup grace. Profiling admits requests for 3,600 seconds and allows 30 seconds for drain. Fan-out can exceed 64 concurrent HTTP requests. [Phase boundaries](research/deepseek-v41-agentx.md#client-command-and-phase-boundaries)
 
@@ -63,13 +63,16 @@ bash benchmarks/agentx/run-agentx.sh fetch-deepseek-v41
 ```
 
 The fetch command stages the pinned trace and checks its digest. Use the project host proxy to fetch inputs. The profiler uses the public selector from the staged corpus offline. A missing or mismatched trace stops the replay. The launcher acquires the host GPU leases before starting either server. Use the separate locked client environment on both arms. [Host environment](../AGENTS.md#working-on-this-server)
+Both arms default to 0.92 GPU-memory utilization and size their KV caches automatically. Leave `AGENTX_GPU_MEMORY_UTILIZATION` unset for the formal comparison. The launch logs record the utilization and memory policy. [Launcher policy](../benchmarks/agentx/serve-deepseek-v41.sh#L230-L235)<!-- prefix: "memory_utili" -->
 
 ### Start the reference arm
 
-Use the pinned environment at `/data1/shared/dongwu.chen/environments/vllm-08c86d27333c/venv`. It requires CUDA 13.2 at `/usr/local/cuda-13.2` and the project’s CUDA 13.4 compatibility libraries. Keep ports 8000 and 8100 free. Execute the launcher in one terminal. Save its command receipt and output.
+Use the pinned environment at `/data1/shared/dongwu.chen/environments/vllm-08c86d27333c/venv`. It requires CUDA 13.2 at `/usr/local/cuda-13.2` and the project’s CUDA 13.4 compatibility libraries. Keep ports 8000 and 8100 free. Execute the launcher in one terminal. Use a new startup log for each launch and retain it with the run.
 
 ```bash
-bash benchmarks/agentx/serve-hbm.sh vllm-deepseek-v41
+mkdir -p "$PWD/artifacts"
+server_log=$(mktemp "$PWD/artifacts/vllm-deepseek-v41-startup.XXXXXX.log")
+bash benchmarks/agentx/serve-hbm.sh vllm-deepseek-v41 > "$server_log" 2>&1
 ```
 
 Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launcher allows 7,200 seconds for engine `/health` and 1,800 seconds for router `/v1/models`. Both endpoints must advertise `DeepSeek-V4.1-Flash` in `/v1/models`. Check the engine’s configured context limit in the startup log. Collect `/metrics` from port 8100. Retain startup logs if a subprocess exits or readiness fails.
@@ -86,11 +89,13 @@ bash tools/build.sh --deepseek-v41 --offline --cuda /usr/local/cuda-13.4 \
     --build-dir "$build_dir" --install-dir "$install_prefix"
 ```
 
-Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Save the server command, binary, manifest and plugin digests printed by the launcher. [Build and install wrapper](../tools/build.sh#L64-L105)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L75-L90)<!-- prefix: "serve_native" -->
+Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Write both launcher streams to a new startup log for each launch. [Build and install wrapper](../tools/build.sh#L64-L105)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L75-L90)<!-- prefix: "serve_native" -->
 
 ```bash
+mkdir -p "$PWD/artifacts"
+server_log=$(mktemp "$PWD/artifacts/native-deepseek-v41-startup.XXXXXX.log")
 bash benchmarks/agentx/serve-deepseek-v41.sh native-deepseek-v41 17384 \
-    "$install_prefix/bin/sglang-server" "$install_prefix/bin/runtime.json"
+    "$install_prefix/bin/sglang-server" "$install_prefix/bin/runtime.json" > "$server_log" 2>&1
 ```
 
 Append `--eager` to measure the same native build with graph replay disabled. Record which mode the command requests.
@@ -108,7 +113,7 @@ Record the cache capacity reported by the server. Capture `/_runtime` again afte
 
 For the graph launch, retain the `graph ready` and per-rank `graph memory` records before replay. They report capture time, memory use and counts for target, draft and verifier graphs. Save the first replay's `graph wave` records. They show actual rows, bucket size, padding and replay counts for each rank. To trace every wave in a diagnostic run, add `--trace-batches` to the emitted server command. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L286-L321)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L727-L769)<!-- prefix: "void Session" -->
 
-The default packed cache holds 56,552 pages per rank. Each page holds 256 tokens and uses 227,840 bytes, or 890 bytes per token for global KV and index data. Keep the startup and full-width model memory diagnostics with the run. They record the persistent cache and sliding-window allocations separately. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
+The packed cache uses 256-token pages of 227,840 bytes each. From `/server_info`, retain `gpu_memory_utilization`, `dep_cache_pages_per_rank`, `dep_page_tokens`, and `dep_page_bytes`. Keep the model’s startup and full-width memory logs with the run. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
 
 ### Check inline image chat
 
@@ -178,19 +183,19 @@ curl --fail-with-body --no-buffer --noproxy '*' --max-time 120 \
 
 Check the finish choice, terminal token counts, explicit zero cached tokens, and `[DONE]`. Keep the preflight receipt. Complete cache-reuse and DSpark correctness checks before formal measurement. Restart the engine after probes. [Model proof sequence](research/deepseek-v41-model.md#proposed-build-and-proof-sequence) · [Cache acceptance cases](research/deepseek-v41-routing-cache.md#acceptance-cases)
 
-From another terminal, apply the same client CPU placement. Set `arm` to `vllm` or `native`. Use a new output directory for each run.
+From another terminal, apply the same client CPU placement. Set `arm` to `vllm` or `native`. Use a new output directory for each run. Set `server_log` to the absolute path of that launch’s startup log.
 
 ```bash
 mkdir -p "$PWD/artifacts"
 run=$(mktemp -d "$PWD/artifacts/deepseek-v41-${arm}.XXXXXX")
 out="$run/replay"
-bash benchmarks/agentx/run-agentx.sh deepseek-v41 \
+AGENTX_SERVER_LOG="$server_log" bash benchmarks/agentx/run-agentx.sh deepseek-v41 \
     "$server_url" DeepSeek-V4.1-Flash "$out" &&
 python3 benchmarks/agentx/score.py "$out" --chips 4 \
     --manifest "$out/dataset-manifest.json" --require-valid > "$run/score.json"
 ```
 
-Keep the wrapper exit status and harness verdict. Require a unique captured manifest for the replay. Inspect `score.json` for request coverage and omissions. Report P90 TTFT and ITL with the scored metrics.
+Keep the wrapper exit status and harness verdict. Retain the startup log and `server-memory.json`. It records the live cache capacity and rank UUIDs. Require `agentx-c64-auto-092` for the formal comparison. Inspect `score.json` for request coverage and omissions. Report P90 TTFT and ITL. [Memory receipt capture](../benchmarks/agentx/run-agentx.sh#L52-L59)<!-- prefix: "if [[ $1 == " -->
 
 If the replay remains in primers or warmup, compare the client phase timestamps with `/metrics` samples. On native, use `sglang_cpp:dep_fresh_rows_total` per rank to track fresh prefill rows. Use `vllm:request_prefill_kv_computed_tokens_count` and `vllm:generation_tokens_total` to check completed prefills and generated tokens. Retain the first-token timestamps and prefill progress with startup diagnostics. Formal scoring begins with the profiling phase. [Native prefill rows](../packages/api-protocols/src/loads.cpp#L364-L366)<!-- prefix: "emit_rank(\"m" --> · [Completion counters](../packages/api-protocols/src/loads.cpp#L402-L406)<!-- prefix: "emit(\"vllm:p" -->
 
@@ -233,7 +238,7 @@ The official B04 K5 text probe recorded speculative rounds. It compared four tex
 
 ## Measured vLLM reference baseline
 
-The 2026-12-01 formal replay used the pinned vLLM engine and router on B200s `1,4,5,7` in that rank order. It ran TP1/DP4/EP4 with 64 lanes, 3,600 seconds of dispatch, and a 30-second drain. The client exited successfully. The strict scorer accepted all 11,120 profiling requests with zero errors, cancellations, context-overflow skips, or excluded rows. The scoring span was 3,625.836 seconds.
+The 2026-12-01 formal replay used the pinned vLLM engine and router on B200s `1,4,5,7` in that rank order. It ran TP1/DP4/EP4 with 64 lanes, 3,600 seconds of dispatch, and a 30-second drain. The client exited successfully. The strict scorer accepted all 11,120 profiling requests with zero errors, cancellations, context-overflow skips, or excluded rows. The scoring span was 3,625.836 seconds. This historical run predates the automatic memory policy.
 
 | Metric | vLLM reference |
 | --- | ---: |

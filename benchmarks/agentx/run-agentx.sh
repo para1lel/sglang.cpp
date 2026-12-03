@@ -11,6 +11,7 @@ if [[ $# != 4 || ( $1 != 1 && $1 != 2 && $1 != deepseek-v41 ) ||
       $2 != http*://* || -z $3 || -z $4 ]]; then
     printf 'Usage: bash %s <1|2|deepseek-v41> <url> <served-model> <new-output-dir>\n' "$0" >&2
     printf '       bash %s fetch-deepseek-v41\n' "$0" >&2
+    printf 'Set AGENTX_SERVER_LOG to the current DeepSeek launch log for deepseek-v41.\n' >&2
     exit 2
 fi
 
@@ -48,6 +49,14 @@ fi
 url=${2%/}
 model=$3
 output=$(realpath -m -- "$4")
+if [[ $1 == deepseek-v41 ]]; then
+    if [[ -z ${AGENTX_SERVER_LOG:-} ]]; then
+        printf 'Set AGENTX_SERVER_LOG to the current DeepSeek launch log.\n' >&2
+        exit 2
+    fi
+    collector=$client_dir/capture-deepseek-v41-memory.py
+    memory_receipt=$(python3 -B "$collector" "$AGENTX_SERVER_LOG" "$url")
+fi
 
 work_dir="$cache/replay"
 local_dataset="$work_dir/$trace_dataset"
@@ -80,6 +89,9 @@ export CUDA_VISIBLE_DEVICES='' NO_PROXY='*' no_proxy='*'
 
 mkdir -p -- "$(dirname -- "$output")"
 mkdir -- "$output"
+if [[ $1 == deepseek-v41 ]]; then
+    printf '%s\n' "$memory_receipt" > "$output/server-memory.json"
+fi
 command=(
     "${runner[@]}" pixi run --no-config --locked --manifest-path "$client_dir/pixi.toml"
     agentx profile --scenario agentx
@@ -97,6 +109,7 @@ command=(
         printf 'agentx_harness=%s\nagentx_wheel_sha256=%s\n' \
             "$deepseek_client_version" "$deepseek_client_wheel"
         sha256sum "$tokenizer/config.json" "$client_dir/score.py" "$client_dir/run-agentx.sh"
+        sha256sum "$client_dir/capture-deepseek-v41-memory.py" "$output/server-memory.json"
         printf 'mmap_dir=%q\n' "$mmap_dir"
         printf '%s\n' 'HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1'
     fi

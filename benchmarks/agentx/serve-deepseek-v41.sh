@@ -80,12 +80,16 @@ serve_native() {
         if [[ $path != /* ]]; then path=$(dirname -- "$manifest")/$path; fi
         sha256sum -- "$path"
     done < <(jq -r '.plugins[].path' "$manifest")
+    local -a memory_override=()
+    if [[ -n ${AGENTX_GPU_MEMORY_UTILIZATION:-} ]]; then
+        memory_override=(--gpu-memory-utilization "$memory_utilization")
+    fi
     local -a command=(taskset --cpu-list "$server_cpus" env
         CUDA_VISIBLE_DEVICES="$ordered_uuids" CUDA_DEVICE_ORDER=PCI_BUS_ID
         "$server" --plugin-manifest "$manifest" --checkpoint "$deepseek_checkpoint"
         --device 0 --port "$port" --tp 1 --dp 4 --ep 4 --dep-mtp-steps 5
         --max-active 64 --dep-max-active 24 --dep-max-target-rows 32768
-        --dep-prefix-rewind 140 --dep-max-waiting 64 "$@")
+        --dep-prefix-rewind 140 --dep-max-waiting 64 "${memory_override[@]}" "$@")
     record_command server "${command[@]}"
     exec "${command[@]}"
 }
@@ -178,10 +182,11 @@ serve_reference() {
         "$venv/bin/vllm" serve "$deepseek_checkpoint" --host 127.0.0.1 --port 8100
         --served-model-name "$deepseek_model" --max-model-len "$deepseek_context"
         --tokenizer-mode deepseek_v41 --enable-expert-parallel --data-parallel-size 4
-        --kv-cache-dtype fp8 --kv-cache-memory-bytes 12884901888 --enable-cumem-allocator
+        --kv-cache-dtype fp8 --enable-cumem-allocator
         --enable-ep-weight-filter --attention-config "$attention" --kernel-config "$kernel"
         --engram-config '{"cpu_offload":false,"embedding_across_dp":true}'
-        --gpu-memory-utilization 0.93 --max-num-seqs 128 --prefill-schedule-interval 96
+        --gpu-memory-utilization "$memory_utilization" --max-num-seqs 128
+        --prefill-schedule-interval 96
         --compilation-config "$graph" --max-cudagraph-capture-size 8190
         --max-num-batched-tokens 32768 --long-prefill-token-threshold 3072
         --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 --enable-auto-tool-choice
@@ -222,6 +227,12 @@ case ${1:-} in
     vllm-deepseek-v41) [[ $# == 1 ]] || usage ;;
     *) usage ;;
 esac
+memory_utilization=${AGENTX_GPU_MEMORY_UTILIZATION:-0.92}
+if [[ ! $memory_utilization =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]]; then
+    printf 'AGENTX_GPU_MEMORY_UTILIZATION must be in (0, 1].\n' >&2
+    exit 2
+fi
+printf 'gpu_memory_utilization=%s\nkv_cache_memory_policy=automatic\n' "$memory_utilization"
 server_cpus=${AGENTX_SERVER_CPUS:-0-17,48-65}
 engine_pid= router_pid=
 verify_deepseek_checkpoint

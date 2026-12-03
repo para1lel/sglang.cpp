@@ -26,6 +26,7 @@ struct DepService::Job {
     std::uint64_t sequence;
     bool health_check;
     Clock::time_point queued_at;
+    std::vector<cache::DepMediaSpan> media_spans;
     cache::DepPageLease lease;
     TextStopMatch text_stop;
     std::vector<int> output_history;

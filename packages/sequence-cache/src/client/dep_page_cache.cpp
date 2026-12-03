@@ -5,40 +5,77 @@
 #include <stdexcept>
 
 namespace sglang::cache {
+namespace {
+
+std::span<const DepMediaSpan> page_media(std::span<const DepMediaSpan>& media, int begin) {
+    if (media.empty() || media.front().offset >= begin + dep_page_tokens)
+        return {};
+    if (media.back().offset + media.back().length <= begin) {
+        media = {};
+        return {};
+    }
+    if (media.front().offset + media.front().length <= begin) {
+        const auto first = std::ranges::partition_point(media, [begin](const DepMediaSpan& span) {
+            return span.offset + span.length <= begin;
+        });
+        media = media.subspan(first - media.begin());
+    }
+    const auto last = std::ranges::find_if(media, [begin](const DepMediaSpan& span) {
+        return span.offset >= begin + dep_page_tokens;
+    });
+    return media.first(last - media.begin());
+}
+
+}
 
 DepPageCache::DepPageCache(int capacity) : pages_(capacity), free_(capacity) {
     std::iota(free_.rbegin(), free_.rend(), 0);
     stats_.capacity = capacity;
 }
 
-uint64_t DepPageCache::key(int parent, std::span<const int> block, std::string_view salt) const {
+uint64_t DepPageCache::key(int parent, const Block& block) const {
     constexpr uint64_t prime = 1099511628211ULL;
     uint64_t hash = parent == -1 ? 14695981039346656037ULL : pages_[parent].record->key;
-    for (const unsigned char byte : salt)
+    for (const unsigned char byte : block.salt)
         hash = (hash ^ byte) * prime;
-    for (const auto token : block)
+    for (const auto token : block.tokens)
         hash = (hash ^ static_cast<uint32_t>(token)) * prime;
+    if (!block.media.empty()) {
+        hash = (hash ^ block.media.size()) * prime;
+        for (const auto& span : block.media) {
+            hash = (hash ^ static_cast<uint32_t>(span.offset - block.begin)) * prime;
+            for (const auto byte : span.digest)
+                hash = (hash ^ byte) * prime;
+        }
+    }
     return hash;
 }
 
-int DepPageCache::lookup(int parent, std::span<const int> block, std::string_view salt,
-                         uint64_t hash) const {
+int DepPageCache::lookup(int parent, const Block& block, uint64_t hash) const {
     const auto [first, last] = index_.equal_range(hash);
     for (auto i = first; i != last; ++i) {
         const auto& record = *pages_[i->second].record;
-        if (record.parent == parent && record.salt == salt &&
-            std::ranges::equal(record.tokens, block))
+        if (record.parent == parent && record.salt == block.salt &&
+            std::ranges::equal(record.tokens, block.tokens) &&
+            std::ranges::equal(record.media, block.media, [&](const auto& key, const auto& span) {
+                return key.offset == span.offset - block.begin && key.digest == span.digest;
+            }))
             return i->second;
     }
     return -1;
 }
 
-DepPrefix DepPageCache::probe(std::span<const int> tokens, std::string_view salt, int limit) const {
+DepPrefix DepPageCache::probe(std::span<const int> tokens, std::string_view salt, int limit,
+                              std::span<const DepMediaSpan> media) const {
     DepPrefix prefix;
     for (int row = 0; row <= limit - dep_page_tokens; row += dep_page_tokens) {
-        const auto block = tokens.subspan(row, dep_page_tokens);
-        const auto domain = row == 0 ? salt : std::string_view{};
-        const int next = lookup(prefix.tail, block, domain, key(prefix.tail, block, domain));
+        const Block block{
+            tokens.subspan(row, dep_page_tokens),
+            row == 0 ? salt : std::string_view{},
+            page_media(media, row),
+            row,
+        };
+        const int next = lookup(prefix.tail, block, key(prefix.tail, block));
         if (next == -1)
             break;
         prefix.tail = next;
@@ -99,8 +136,9 @@ void DepPageCache::evict() {
 }
 
 bool DepPageCache::acquire(std::span<const int> tokens, std::string_view salt,
-                           DepPageRequest request, DepPageLease& lease, int& hit) {
-    const auto prefix = probe(tokens, salt, request.hit_limit);
+                           DepPageRequest request, DepPageLease& lease, int& hit,
+                           std::span<const DepMediaSpan> media) {
+    const auto prefix = probe(tokens, salt, request.hit_limit, media);
     if (std::max(0, request.page_count - prefix.pages) + prefix.unpinned >
         stats_.capacity - stats_.pinned_pages)
         return false;
@@ -140,13 +178,15 @@ bool DepPageCache::reserve(DepPageLease& lease, int page_count) {
     return true;
 }
 
-int DepPageCache::insert(int id, int parent, std::span<const int> block, std::string_view salt,
-                         uint64_t hash) {
+int DepPageCache::insert(int id, int parent, const Block& block, uint64_t hash) {
     auto record = std::make_unique<Record>();
     record->key = hash;
     record->parent = parent;
-    record->salt = salt;
-    std::ranges::copy(block, record->tokens.begin());
+    record->salt = block.salt;
+    std::ranges::copy(block.tokens, record->tokens.begin());
+    record->media.reserve(block.media.size());
+    for (const auto& span : block.media)
+        record->media.push_back({span.offset - block.begin, span.digest});
     index_.emplace(hash, id);
     if (parent != -1) {
         remove_leaf(parent);
@@ -183,18 +223,24 @@ std::span<const int> token_block(std::span<const int> prompt, std::span<const in
 }
 
 void DepPageCache::publish(DepPageLease& lease, std::span<const int> prompt,
-                           std::span<const int> output, std::string_view salt, int end) {
+                           std::span<const int> output, std::string_view salt, int end,
+                           std::span<const DepMediaSpan> media) {
     const auto count = end / dep_page_tokens;
     lease.canonical_pages.reserve(count);
     int parent = lease.canonical_pages.empty() ? -1 : lease.canonical_pages.back();
     std::array<int, dep_page_tokens> scratch{};
     for (int i = lease.published; i < count; ++i) {
-        const auto block = token_block(prompt, output, i, scratch);
-        const auto domain = i == 0 ? salt : std::string_view{};
-        const auto hash = key(parent, block, domain);
-        int id = lookup(parent, block, domain, hash);
+        const int begin = i * dep_page_tokens;
+        const Block block{
+            token_block(prompt, output, i, scratch),
+            i == 0 ? salt : std::string_view{},
+            page_media(media, begin),
+            begin,
+        };
+        const auto hash = key(parent, block);
+        int id = lookup(parent, block, hash);
         if (id == -1)
-            id = insert(lease.pages[i], parent, block, domain, hash);
+            id = insert(lease.pages[i], parent, block, hash);
         else
             pin(id);
         parent = id;

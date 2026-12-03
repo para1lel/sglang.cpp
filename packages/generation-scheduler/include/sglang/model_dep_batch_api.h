@@ -9,6 +9,7 @@ typedef struct SglangModelDepLanePlanV1 SglangModelDepLanePlanV1;
 typedef struct SglangModelDepRankPlanV1 SglangModelDepRankPlanV1;
 typedef struct SglangModelDepStepV1 SglangModelDepStepV1;
 typedef struct SglangModelDepBatchV1 SglangModelDepBatchV1;
+typedef struct SglangModelDepMediaSpanV1 SglangModelDepMediaSpanV1;
 #endif
 
 #define SGLANG_MODEL_DEP_RANKS INT32_C(4)
@@ -57,6 +58,18 @@ typedef int (*SglangModelDepStepSinkV1)(void*, int32_t rank, int32_t lane,
                                         const SglangModelDepStepV1*);
 #endif
 
+struct SglangModelDepMediaSpanV1 {
+    int32_t offset;
+    int32_t length;
+    uint8_t digest[32];
+};
+
+#ifdef __cplusplus
+using SglangModelDepMediaSpanSinkV1 = int (*)(void*, const SglangModelDepMediaSpanV1*);
+#else
+typedef int (*SglangModelDepMediaSpanSinkV1)(void*, const SglangModelDepMediaSpanV1*);
+#endif
+
 struct SglangModelDepBatchV1 {
     SglangModelBatchV1 base;
     int (*session_create_dep)(void*, const SglangModelDepOptionsV1*, SglangModelBatchSessionV1**,
@@ -68,5 +81,7 @@ struct SglangModelDepBatchV1 {
     int (*advance_wave)(SglangModelBatchSessionV1*, uint64_t, const SglangModelDepRankPlanV1*,
                         size_t, SglangModelDepStepSinkV1, void*, SglangErrorV1*);
     uint64_t capabilities;
+    int (*media_spans)(void*, const SglangModelMediaV1*, SglangModelTokensV1,
+                       SglangModelDepMediaSpanSinkV1, void*, SglangErrorV1*);
 };
 #endif

@@ -18,6 +18,12 @@ inline constexpr int dep_index_row_bytes = 68;
 inline constexpr int dep_page_bytes =
     ((3 * (dep_page_tokens / 2)) + dep_page_tokens) * (dep_kv_row_bytes + dep_index_row_bytes);
 
+struct DepMediaSpan {
+    int offset;
+    int length;
+    std::array<uint8_t, 32> digest;
+};
+
 struct DepPrefix {
     int tail = -1;
     int pages = 0;
@@ -47,23 +53,37 @@ struct DepCacheStats {
 class DepPageCache {
   public:
     explicit DepPageCache(int capacity);
-    DepPrefix probe(std::span<const int> tokens, std::string_view salt, int limit) const;
+    DepPrefix probe(std::span<const int> tokens, std::string_view salt, int limit,
+                    std::span<const DepMediaSpan> media) const;
     bool acquire(std::span<const int> tokens, std::string_view salt, DepPageRequest request,
-                 DepPageLease& lease, int& hit);
+                 DepPageLease& lease, int& hit, std::span<const DepMediaSpan> media);
     bool reserve(DepPageLease& lease, int page_count);
     void trim(DepPageLease& lease, int page_count);
     void publish(DepPageLease& lease, std::span<const int> prompt, std::span<const int> output,
-                 std::string_view salt, int end);
+                 std::string_view salt, int end, std::span<const DepMediaSpan> media);
     void release(DepPageLease& lease);
     void reset();
     DepCacheStats stats() const noexcept;
 
   private:
+    struct Block {
+        std::span<const int> tokens;
+        std::string_view salt;
+        std::span<const DepMediaSpan> media;
+        int begin;
+    };
+
+    struct MediaKey {
+        int offset;
+        std::array<uint8_t, 32> digest;
+    };
+
     struct Record {
         uint64_t key = 0;
         int parent = -1;
         std::string salt;
         std::array<int, dep_page_tokens> tokens{};
+        std::vector<MediaKey> media;
     };
 
     struct Page {
@@ -73,15 +93,14 @@ class DepPageCache {
         int children = 0;
     };
 
-    uint64_t key(int parent, std::span<const int> block, std::string_view salt) const;
-    int lookup(int parent, std::span<const int> block, std::string_view salt, uint64_t hash) const;
+    uint64_t key(int parent, const Block& block) const;
+    int lookup(int parent, const Block& block, uint64_t hash) const;
     void pin(int id);
     void unpin(int id);
     void remove_leaf(int id);
     void insert_leaf(int id);
     void evict();
-    int insert(int id, int parent, std::span<const int> block, std::string_view salt,
-               uint64_t hash);
+    int insert(int id, int parent, const Block& block, uint64_t hash);
 
     std::vector<Page> pages_;
     std::vector<int> free_;

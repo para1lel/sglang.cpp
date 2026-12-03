@@ -1,6 +1,9 @@
 #include "sglang/generation_scheduler/detail/dep_state.h"
 
+#include "sglang/generation_scheduler/detail/batch_abi.h"
+
 #include <algorithm>
+#include <iterator>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -75,10 +78,59 @@ int DepRank::active() const {
 
 namespace {
 
+struct MediaSpans {
+    int prompt_end;
+    std::vector<cache::DepMediaSpan> spans;
+    std::exception_ptr error;
+};
+
+int append_media_span(void* context, const SglangModelDepMediaSpanV1* span) noexcept {
+    auto& input = *static_cast<MediaSpans*>(context);
+    const int end = input.spans.empty() ? 0 : input.spans.back().offset + input.spans.back().length;
+    try {
+        if (span == nullptr || span->offset < end || span->offset >= input.prompt_end ||
+            span->length <= 0 || span->length > input.prompt_end - span->offset)
+            throw std::invalid_argument("Invalid DEP prepared media span");
+        auto& output = input.spans.emplace_back(span->offset, span->length);
+        std::ranges::copy(span->digest, output.digest.begin());
+        return SGLANG_MODEL_OK;
+    } catch (...) {
+        input.error = std::current_exception();
+        return SGLANG_MODEL_ERROR;
+    }
+}
+
+void read_media_spans(SchedulerProviders providers, DepService::Job& job) {
+    const auto& prompt = job.input;
+    if (prompt.legacy_media)
+        throw std::invalid_argument("Expected opaque model media for DEP generation");
+    if (!prompt.model_media)
+        return;
+    const auto& model = providers.model;
+    const auto& api = *static_cast<const SglangModelDepBatchV1*>(model.api);
+    if (api.base.struct_size < sizeof(SglangModelDepBatchV1) || api.media_spans == nullptr)
+        throw std::invalid_argument("Model DEP batch provider does not accept prepared media");
+    const auto& tokens = prompt.prompt;
+    if (prompt.expanded_tokens != 0 && prompt.expanded_tokens != tokens.size())
+        throw std::invalid_argument("Expected expanded DEP prompt tokens with prepared media");
+    SglangErrorV1 error{};
+    MediaSpans output{.prompt_end = job.prompt_end, .spans = {}, .error = {}};
+    const int status =
+        api.media_spans(model.context, prompt.model_media.get(), {tokens.data(), tokens.size()},
+                        append_media_span, &output, &error);
+    if (output.error)
+        std::rethrow_exception(output.error);
+    check_model_status(status, error);
+    if (output.spans.empty())
+        throw std::invalid_argument("Model DEP batch provider returned no prepared media spans");
+    job.media_spans = std::move(output.spans);
+}
+
 cache::DepPrefix prefix_probe(const DepRank& rank, const DepService::Job& job, bool caching) {
     if (!caching)
         return {};
-    return rank.cache.probe(job.input.prompt, job.input.options.prefix_cache_salt, job.hit_limit());
+    return rank.cache.probe(job.input.prompt, job.input.options.prefix_cache_salt, job.hit_limit(),
+                            job.media_spans);
 }
 
 int prefill_rows(const DepService::Job& job, int hit, const SchedulerOptions& options) {
@@ -156,8 +208,7 @@ void DepService::State::enqueue(const std::shared_ptr<Job>& job) {
         throw std::invalid_argument("Invalid DEP data parallel rank");
     if (input.options.max_new_tokens < 0 || job->prompt_end == 0)
         throw std::invalid_argument("Invalid DEP target token count");
-    if (input.model_media || input.legacy_media)
-        throw std::invalid_argument("DeepSeek DEP generation accepts text tokens only");
+    read_media_spans(providers, *job);
     const int rank = choose_rank(*job);
     auto& owner = ranks[rank];
     if (job->prompt_end > dep_context_limit ||
@@ -242,7 +293,7 @@ void DepService::State::admit(DepModel& model, int rank_id) {
         const int limit = caching ? job->hit_limit() : 0;
         if (!rank.cache.acquire(prompt.prompt, prompt.options.prefix_cache_salt,
                                 {.hit_limit = limit, .page_count = job->initial_pages()},
-                                job->lease, job->hit)) {
+                                job->lease, job->hit, job->media_spans)) {
             ++counters.resident_admission_retries;
             break;
         }

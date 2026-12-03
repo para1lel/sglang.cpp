@@ -188,7 +188,7 @@ void DepService::State::commit(DepModel& model, int rank_id, const SglangModelDe
         append_output(job->output_history, result.overflow);
         const int end = std::min(job->position, job->prompt_end + job->emitted);
         rank.cache.publish(job->lease, input.prompt, job->output_history,
-                           input.options.prefix_cache_salt, end);
+                           input.options.prefix_cache_salt, end, job->media_spans);
     }
     if (emitted != 0) {
         last_generation = Clock::now();

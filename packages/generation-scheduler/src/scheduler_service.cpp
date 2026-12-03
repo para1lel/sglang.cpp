@@ -30,8 +30,10 @@ SchedulerService::SchedulerService(const SchedulerOptions& options, SchedulerPro
     config_.max_active = options.frontend_explicit ? config_.max_active : 64;
     config_.max_num_batched_tokens = options.dep.max_target_rows;
     const auto& dep = *static_cast<const SglangModelDepBatchV1*>(model.api);
-    const bool graph_supported =
-        api.struct_size >= sizeof(dep) && (dep.capabilities & SGLANG_MODEL_DEP_DECODE_GRAPHS) != 0;
+    constexpr auto capabilities_end =
+        offsetof(SglangModelDepBatchV1, capabilities) + sizeof(SglangModelDepBatchV1::capabilities);
+    const bool graph_supported = api.struct_size >= capabilities_end &&
+                                 (dep.capabilities & SGLANG_MODEL_DEP_DECODE_GRAPHS) != 0;
     config_.eager = static_cast<int32_t>(config_.eager != 0 || !graph_supported);
     config_.mtp_steps = options.dep.mtp_steps;
     auto resolved = options;

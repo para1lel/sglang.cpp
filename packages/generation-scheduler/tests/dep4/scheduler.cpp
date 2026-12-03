@@ -1,325 +1,31 @@
+#include "sglang/core/plugin_runtime.h"
+#include "sglang/generation_scheduler/testing/dep4_fixture.h"
 #include "sglang/generation_scheduler_api.h"
-#include "sglang/model_dep_batch_api.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <condition_variable>
-#include <cstdint>
-#include <cstdio>
+#include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace {
 
+using namespace sglang::scheduler_test;
 using namespace std::chrono_literals;
-constexpr int ranks = 4;
-constexpr int target_budget = 32768;
-constexpr int million = 1048576;
-constexpr int mixed_decode_marker = 301;
-constexpr auto observer_name = "test.scheduler-dep-observer";
-constexpr auto provider_name = "scheduler-test-dep-model";
-constexpr auto provider_version = "1.0.0";
-
-struct Admission {
-    int marker;
-    int rank;
-    int hit;
-    int replay_begin;
-    int slot;
-};
-
-struct Lane {
-    int marker;
-    int phase;
-    int begin;
-    int end;
-    int hit;
-    int replay_begin;
-    std::size_t pages;
-};
-
-struct Wave {
-    std::array<std::vector<Lane>, ranks> lanes;
-};
-
-struct Observer {
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool block_next = false;
-    bool blocked = false;
-    std::vector<Admission> admissions;
-    std::vector<Wave> waves;
-    std::vector<Admission> retirements;
-};
 
 void require(bool condition, std::string_view message) {
     if (!condition)
         throw std::runtime_error(std::string(message));
 }
-
-}
-
-#ifdef SGLANG_TEST_DEP4_PROVIDER
-
-struct SglangModelBatchSessionV1 {
-    struct State {
-        int marker = -1;
-        int prompt_end = 0;
-        int remaining = 0;
-        int position = 0;
-        int hit = 0;
-        int replay_begin = 0;
-        bool score = false;
-        const void* callbacks = nullptr;
-        decltype(SglangModelRequestV1::text_stop) text_stop = nullptr;
-        decltype(SglangModelRequestV1::claim_completion) claim_completion = nullptr;
-    };
-
-    Observer& observer;
-    std::array<std::array<State, 64>, ranks> lanes{};
-};
-
-namespace {
-
-int backend(void*, SglangModelBackendV1* result, SglangErrorV1*) {
-    *result = {.tp_size = 1, .dp_size = 4, .pp_size = 1};
-    return SGLANG_MODEL_OK;
-}
-
-const SglangModelProfileV1* profile(void*) {
-    static const SglangModelProfileV1 value{.vocab_size = 4096, .context_limit = million};
-    return &value;
-}
-
-int create(void* context, const SglangModelDepOptionsV1* options,
-           SglangModelBatchSessionV1** session, SglangErrorV1*) {
-    if (options->max_lanes > 64)
-        return SGLANG_MODEL_INVALID;
-    *session = new SglangModelBatchSessionV1{*static_cast<Observer*>(context)};
-    return SGLANG_MODEL_OK;
-}
-
-int admit(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane,
-          const SglangModelRequestV1* request, int32_t hit, int32_t replay_begin, SglangErrorV1*) {
-    auto& state = session->lanes[rank][lane];
-    if (state.marker != -1 || request->prompt.size == 0)
-        return SGLANG_MODEL_INVALID;
-    const int marker = request->prompt.data[request->prompt.size - 1];
-    state = {marker,
-             static_cast<int>(request->prompt.size),
-             request->options.max_new_tokens,
-             replay_begin,
-             hit,
-             replay_begin,
-             request->options.score_prompt != 0,
-             request->callback_context,
-             request->text_stop,
-             request->claim_completion};
-    const std::scoped_lock lock(session->observer.mutex);
-    session->observer.admissions.push_back({marker, rank, hit, replay_begin, lane});
-    return SGLANG_MODEL_OK;
-}
-
-int retire(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane, SglangErrorV1*) {
-    auto& state = session->lanes[rank][lane];
-    if (state.marker == -1)
-        return SGLANG_MODEL_INVALID;
-    const std::scoped_lock lock(session->observer.mutex);
-    session->observer.retirements.push_back(
-        {state.marker, rank, state.hit, state.replay_begin, lane});
-    state = {};
-    return SGLANG_MODEL_OK;
-}
-
-void observe(SglangModelBatchSessionV1& session, const SglangModelDepRankPlanV1* plans,
-             std::size_t count) {
-    require(count == ranks, "model wave omitted a DEP rank");
-    Wave wave;
-    for (int rank = 0; rank < ranks; ++rank) {
-        const auto& plan = plans[rank];
-        require(plan.rank == rank, "DEP rank descriptors are out of order");
-        for (std::size_t i = 0; i < plan.lane_count; ++i) {
-            const auto& next = plan.lanes[i];
-            const auto& state = session.lanes[rank].at(next.lane);
-            require(state.marker >= 0 && state.position == next.begin && next.begin < next.end &&
-                        state.hit == next.prefix_hit && state.replay_begin == next.replay_begin,
-                    "lane plan repeated/skipped target rows or changed its prefix boundary");
-            require(next.pages && next.page_count > 0 && next.pages[0] >= 0,
-                    "model wave did not carry a valid cache lease");
-            wave.lanes[rank].push_back({state.marker, next.phase, next.begin, next.end,
-                                        next.prefix_hit, next.replay_begin, next.page_count});
-        }
-    }
-    auto& trace = session.observer;
-    std::unique_lock lock(trace.mutex);
-    trace.waves.push_back(std::move(wave));
-    if (std::exchange(trace.block_next, false)) {
-        trace.blocked = true;
-        trace.changed.notify_all();
-        const bool released = trace.changed.wait_for(lock, 4s, [&] { return !trace.blocked; });
-        require(released, "test did not release the observed model wave");
-    }
-}
-
-int advance(SglangModelBatchSessionV1* session, uint64_t, const SglangModelDepRankPlanV1* plans,
-            std::size_t count, SglangModelDepStepSinkV1 sink, void* context,
-            SglangErrorV1* error) try {
-    observe(*session, plans, count);
-    for (int rank = 0; rank < ranks; ++rank) {
-        for (std::size_t i = 0; i < plans[rank].lane_count; ++i) {
-            const auto& next = plans[rank].lanes[i];
-            auto& state = session->lanes[rank][next.lane];
-            const bool decode = next.phase == SGLANG_MODEL_DEP_DECODE;
-            state.position = decode ? next.begin + 1 : next.end;
-            const bool sample_prefill =
-                next.end == state.prompt_end && state.marker != mixed_decode_marker;
-            const bool emits = (decode || sample_prefill) && state.remaining > 0;
-            state.remaining -= emits;
-            SglangModelStepV1 output{};
-            output.token = emits ? 17 : -1;
-            output.finish_reason =
-                state.remaining == 0 ? SGLANG_MODEL_FINISH_LENGTH : SGLANG_MODEL_FINISH_NONE;
-            output.decode = decode;
-            output.mtp_verified_rows = decode ? next.end - next.begin : 0;
-            const SglangModelLogprobV1 alternative{42, -2.0F};
-            const SglangModelTokenLogprobsV1 generated{
-                {17 + state.remaining, -0.5F}, &alternative, 1};
-            const SglangModelTokenLogprobsV1 prompt_score{{state.marker, -0.25F}, nullptr, 0};
-            const std::array<const SglangModelTokenLogprobsV1*, 2> prompt_scores{nullptr,
-                                                                                 &prompt_score};
-            if (state.score && emits) {
-                output.token = generated.selected.token_id;
-                output.generated_logprobs = &generated;
-            }
-            if (state.score && sample_prefill && !decode) {
-                output.prompt_logprobs = prompt_scores.data();
-                output.prompt_logprob_count = prompt_scores.size();
-            }
-            if (emits && state.text_stop != nullptr &&
-                state.text_stop(state.callbacks, {&output.token, 1}, 0) == 1 &&
-                state.claim_completion(state.callbacks) != 0)
-                output.finish_reason = SGLANG_MODEL_FINISH_STOP;
-            const auto presented = decode || next.end == state.prompt_end;
-            const SglangModelDepStepV1 step{state.position, 0, presented ? &output : nullptr};
-            const auto status = sink(context, rank, next.lane, &step);
-            if (status != SGLANG_MODEL_OK)
-                return status;
-        }
-    }
-    return SGLANG_MODEL_OK;
-} catch (const std::exception& failure) {
-    std::snprintf(error->message, sizeof(error->message), "%s", failure.what());
-    return SGLANG_MODEL_ERROR;
-}
-
-const void* identity(const void* context) {
-    return context;
-}
-
-const SglangModelV1 model{
-    .struct_size = sizeof(SglangModelV1),
-    .profile = profile,
-    .instance_identity = identity,
-};
-
-const SglangModelDepBatchV1 batch{
-    .base = {
-        .struct_size = sizeof(SglangModelDepBatchV1),
-        .backend = backend,
-        .session_create = [](void*, const SglangModelBatchOptionsV1*, SglangModelBatchSessionV1**,
-                             SglangErrorV1*) { return SGLANG_MODEL_INVALID; },
-        .session_release = [](SglangModelBatchSessionV1* session) { delete session; },
-        .admit = [](SglangModelBatchSessionV1*, int32_t, const SglangModelRequestV1*, int32_t*,
-                    SglangErrorV1*) { return SGLANG_MODEL_INVALID; },
-        .cancel = [](SglangModelBatchSessionV1*, int32_t,
-                     SglangErrorV1*) { return SGLANG_MODEL_INVALID; },
-        .advance = [](SglangModelBatchSessionV1*, uint64_t, const int32_t*, std::size_t,
-                      SglangModelStepSinkV1, void*, SglangModelStepStatsV1*,
-                      SglangErrorV1*) { return SGLANG_MODEL_INVALID; },
-        .request_device_allocation_bytes = [](const SglangModelBatchSessionV1*, std::size_t*,
-                                              SglangErrorV1*) { return SGLANG_MODEL_INVALID; },
-        .release_retired_allocations = [](SglangModelBatchSessionV1*,
-                                          SglangErrorV1*) { return SGLANG_MODEL_INVALID; },
-        .prefix_cache_stats = [](const SglangModelBatchSessionV1*, SglangModelCacheStatsV1*,
-                                 SglangErrorV1*) { return SGLANG_MODEL_INVALID; },
-        .reset_prefix_cache = [](SglangModelBatchSessionV1*,
-                                 SglangErrorV1*) { return SGLANG_MODEL_INVALID; },
-        .available = [](const SglangModelBatchSessionV1*) { return 1; },
-        .instance_identity = identity,
-    },
-    .session_create_dep = create,
-    .admit_rank = admit,
-    .cancel_rank = retire,
-    .advance_wave = advance,
-};
-
-int start(const SglangHostV1*, const SglangPluginArgsV1*, void** instance, SglangErrorV1*) {
-    *instance = new Observer;
-    return 0;
-}
-
-int stop(void* instance, SglangErrorV1*) {
-    delete static_cast<Observer*>(instance);
-    return 0;
-}
-
-int resolve(void* instance, const char* name, SglangCapabilityV1* found, SglangErrorV1*) {
-    const std::string_view requested(name);
-    const void* api = &batch;
-    if (requested == SGLANG_MODEL_CAPABILITY)
-        api = &model;
-    else if (requested == observer_name)
-        api = instance;
-    else if (requested != SGLANG_MODEL_BATCH_CAPABILITY)
-        return SGLANG_RESOLVE_NOT_FOUND;
-    *found = {api, instance};
-    return SGLANG_RESOLVE_FOUND;
-}
-
-constexpr SglangCapabilitySpecV1 capabilities[]{
-    {SGLANG_MODEL_CAPABILITY, SGLANG_MODEL_VERSION},
-    {SGLANG_MODEL_BATCH_CAPABILITY, SGLANG_MODEL_BATCH_VERSION},
-    {observer_name, provider_version},
-};
-
-const SglangPluginV1 plugin{
-    SGLANG_PLUGIN_ABI_V1,
-    sizeof(SglangPluginV1),
-    provider_name,
-    provider_version,
-    capabilities,
-    std::size(capabilities),
-    nullptr,
-    0,
-    start,
-    stop,
-    resolve,
-    nullptr,
-    nullptr,
-};
-
-}
-
-extern "C" const SglangPluginV1* sglang_plugin_v1() {
-    return &plugin;
-}
-
-#else
-
-    #include "sglang/core/plugin_runtime.h"
-
-    #include <initializer_list>
-    #include <memory>
-    #include <span>
-    #include <thread>
-
-namespace {
 
 using Api = SglangGenerationSchedulerV1;
 using Request = std::unique_ptr<SglangSchedulerRequestV1, decltype(Api::release)>;
@@ -332,6 +38,7 @@ struct Route {
     uint32_t flags = 0;
     bool score = false;
     bool stop = false;
+    const SglangModelMediaV1* media = nullptr;
 };
 
 struct Runtime {
@@ -409,6 +116,9 @@ Request Runtime::submit(std::span<const int32_t> prompt, Route routing) {
     options.generated_top_logprobs = routing.score ? 1 : -1;
     SglangSchedulerItemV1 item{};
     item.tokens = prompt.data();
+    item.media = routing.media;
+    if (item.media != nullptr)
+        item.model_instance = trace;
     item.token_count = prompt.size();
     item.options = &options;
     item.expanded_tokens = prompt.size();
@@ -980,10 +690,72 @@ void check_rewind(char** paths, int rewind, std::initializer_list<std::string> o
     runtime.close();
 }
 
+struct ImageRange {
+    int offset;
+    int length;
+};
+
+SglangModelDepMediaSpanV1 image_span(ImageRange range, uint8_t identity) {
+    SglangModelDepMediaSpanV1 image{range.offset, range.length, {}};
+    image.digest[31] = identity;
+    return image;
+}
+
+struct MediaRoute {
+    int submit_rank = -1;
+    int admit_rank = -1;
+    int hit = 0;
+    const char* salt = "images";
+};
+
+void check_media_request(Runtime& runtime, int marker, std::vector<SglangModelDepMediaSpanV1> spans,
+                         MediaRoute route) {
+    const auto expanded = prompt({1537, marker});
+    const SglangModelMediaV1 media{expanded, std::move(spans)};
+    const auto request =
+        runtime.submit(expanded, {.rank = route.submit_rank, .salt = route.salt, .media = &media});
+    finish(runtime, request, route.hit);
+    const auto observed = admission(runtime, marker);
+    require(media.admitted && observed.rank == route.admit_rank && observed.hit == route.hit,
+            "prepared image request lost its receipt or chose an incompatible prefix owner");
+}
+
+void check_media(char** paths) {
+    Runtime runtime(paths, {"--dep-max-target-rows", "96"});
+    const auto first = image_span({512, 390}, 1);
+    const auto second = image_span({1024, 256}, 2);
+    const auto different_first = image_span({512, 390}, 3);
+    finish(runtime, runtime.submit(prompt({513, 640}), {.rank = 2, .salt = "images"}));
+    check_media_request(runtime, 641, {first, second}, {2, 2, 512});
+    check_media_request(runtime, 642, {different_first, second}, {1, 1, 0});
+    check_media_request(runtime, 643, {first, second}, {-1, 2, 1536});
+    check_media_request(runtime, 644, {different_first, second}, {2, 2, 512});
+    check_media_request(runtime, 645, {first, image_span({1024, 256}, 4)}, {2, 2, 1024});
+    check_media_request(runtime, 646, {first, image_span({1025, 256}, 2)}, {2, 2, 1024});
+    check_media_request(runtime, 647, {first, image_span({1024, 257}, 2)}, {2, 2, 1280});
+    check_media_request(runtime, 648, {first, second}, {2, 2, 0, "other"});
+    finish(runtime, runtime.submit(prompt({1537, 649}), {.rank = 2, .salt = "images"}), 512);
+    const auto adjacent = image_span({770, 25}, 5);
+    check_media_request(runtime, 651, {adjacent, image_span({795, 60}, 6)}, {3, 3, 0, "adjacent"});
+    check_media_request(runtime, 652, {adjacent, image_span({795, 60}, 7)},
+                        {3, 3, 768, "adjacent"});
+    const auto expanded = prompt({513, 650});
+    const SglangModelMediaV1 invalid{expanded, {image_span({512, 2}, 1)}};
+    runtime.submit(expanded,
+                   {.rank = 2, .expected_status = SGLANG_SCHEDULER_INVALID, .media = &invalid});
+    runtime.close();
+}
 }
 
 int main(int argc, char** argv) try {
-    require(argc == 6, "expected model fixture, scheduler, cache, control and telemetry DSOs");
+    require(argc == 6 || (argc == 7 && std::string_view(argv[6]) == "--media"),
+            "expected model fixture, scheduler, cache, control and telemetry DSOs");
+    check_media(argv);
+    if (argc == 7) {
+        check_rewind(argv, 139, {"--dep-prefix-rewind", "139", "--dep-max-target-rows", "96"});
+        std::cout << "DEP4 prepared media and text prefix routing checks passed.\n";
+        return 0;
+    }
     check_mailbox(argv);
     check_prefill_fcfs(argv);
     check_default(argv);
@@ -997,4 +769,3 @@ int main(int argc, char** argv) try {
     std::cerr << error.what() << '\n';
     return 1;
 }
-#endif

@@ -5,6 +5,7 @@
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 
+#include <bit>
 #include <optional>
 #include <type_traits>
 
@@ -17,6 +18,9 @@ constexpr int warp_size = 32;
 constexpr int depth = 32;
 constexpr int values_per_mma = 16;
 constexpr int shared_alignment = 512;
+constexpr int compact_width = 512;
+constexpr int compact_reduction = 5120;
+constexpr int compact_three_way_depth = 1728;
 
 struct TensorMaps {
     CUtensorMap input;
@@ -109,7 +113,7 @@ __device__ void multiply(Stage<Rows>& stage, unsigned tmem, bool accumulate,
                  : "memory");
 }
 
-template <int Rows, int Stages>
+template <int Rows, int Stages, int Splits>
 __device__ void run_pipeline(Stage<Rows> (&stages)[Stages], StageBarrier (&barriers)[Stages],
                              const TensorMaps& maps, Extent extent, Tile origin, unsigned tmem) {
     const auto count = extent.reduction / depth;
@@ -121,7 +125,16 @@ __device__ void run_pipeline(Stage<Rows> (&stages)[Stages], StageBarrier (&barri
         const int slot = tile % Stages;
         const bool phase = (tile / Stages) % 2 != 0;
         wait_for(&barriers[slot].loaded, phase);
-        multiply(stages[slot], tmem, tile != 0, barriers[slot]);
+        if constexpr (Splits == 1) {
+            multiply(stages[slot], tmem, tile != 0, barriers[slot]);
+        } else {
+            constexpr int split_depth =
+                Splits == 2 ? compact_reduction / 2 : compact_three_way_depth;
+            constexpr int tiles_per_split = split_depth / depth;
+            const auto split = static_cast<unsigned>(tile / tiles_per_split);
+            multiply(stages[slot], tmem + (split * Rows), tile % tiles_per_split != 0,
+                     barriers[slot]);
+        }
         const int following = tile + Stages;
         if (following < count) {
             wait_for(&barriers[slot].consumed, phase);
@@ -135,22 +148,41 @@ __device__ void run_pipeline(Stage<Rows> (&stages)[Stages], StageBarrier (&barri
     }
 }
 
-template <int Rows, typename Output>
+template <int Splits, int Rows, int Fragment>
+__device__ void load_results(float (&results)[Fragment], unsigned address) {
+    unsigned values[Fragment];
+    cuda::ptx::tcgen05_ld_32x32b(values, address);
+    cuda::ptx::tcgen05_wait_ld();
+#pragma unroll
+    for (int i = 0; i < Fragment; ++i) {
+        results[i] = __uint_as_float(values[i]);
+    }
+#pragma unroll
+    for (int split = 1; split < Splits; ++split) {
+        cuda::ptx::tcgen05_ld_32x32b(values, address + static_cast<unsigned>(split * Rows));
+        cuda::ptx::tcgen05_wait_ld();
+#pragma unroll
+        for (int i = 0; i < Fragment; ++i) {
+            results[i] = __fadd_rn(results[i], __uint_as_float(values[i]));
+        }
+    }
+}
+
+template <int Rows, int Splits, typename Output>
 __device__ void store(Output* output, Extent extent, Tile origin, unsigned tmem) {
     constexpr int fragment = 8;
     const auto address = tmem + ((threadIdx.x / warp_size) << 21);
     const int column = origin.column + static_cast<int>(threadIdx.x);
 #pragma unroll
     for (int base = 0; base < Rows; base += fragment) {
-        unsigned values[fragment];
-        cuda::ptx::tcgen05_ld_32x32b(values, address + base);
-        cuda::ptx::tcgen05_wait_ld();
+        float results[fragment];
+        load_results<Splits, Rows>(results, address + base);
 #pragma unroll
         for (int i = 0; i < fragment; ++i) {
             const int row = origin.row + base + i;
             if (row < extent.rows && column < extent.width) {
                 const auto offset = (static_cast<int64_t>(row) * extent.width) + column;
-                const auto value = __uint_as_float(values[i]);
+                const auto value = results[i];
                 if constexpr (std::is_same_v<Output, float>) {
                     output[offset] = value;
                 } else {
@@ -161,11 +193,12 @@ __device__ void store(Output* output, Extent extent, Tile origin, unsigned tmem)
     }
 }
 
-template <int Rows, typename Output>
+template <int Rows, int Splits, typename Output>
 __global__ __launch_bounds__(threads) void project(const __grid_constant__ TensorMaps maps,
                                                    Output* output, Extent extent) {
     constexpr int stages = Rows <= 32 ? 4 : 2;
-    constexpr int tmem_columns = Rows <= 32 ? 32 : Rows;
+    constexpr unsigned tmem_size = Rows * Splits;
+    constexpr int tmem_columns = static_cast<int>(std::bit_ceil(tmem_size < 32U ? 32U : tmem_size));
     __shared__ Stage<Rows> buffers[stages];
     __shared__ StageBarrier barriers[stages];
     __shared__ unsigned tmem;
@@ -186,12 +219,12 @@ __global__ __launch_bounds__(threads) void project(const __grid_constant__ Tenso
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        run_pipeline(buffers, barriers, maps, extent, origin, tmem);
+        run_pipeline<Rows, stages, Splits>(buffers, barriers, maps, extent, origin, tmem);
     }
     cuda::ptx::tcgen05_fence_before_thread_sync();
     __syncthreads();
     cuda::ptx::tcgen05_fence_after_thread_sync();
-    store<Rows>(output, extent, origin, tmem);
+    store<Rows, Splits>(output, extent, origin, tmem);
     __syncthreads();
     if (threadIdx.x < warp_size) {
         cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, tmem, tmem_columns);
@@ -236,7 +269,7 @@ struct Projection {
     int rows;
 };
 
-template <int Rows>
+template <int Rows, int Splits = 1>
 std::optional<cudaError_t> launch_tile(const Projection& operands, cudaStream_t stream) {
     static const auto encoder = get_encoder();
     TensorMaps maps{};
@@ -249,14 +282,33 @@ std::optional<cudaError_t> launch_tile(const Projection& operands, cudaStream_t 
         return std::nullopt;
     }
     const dim3 grid(((extent.width - 1) / columns) + 1, ((extent.rows - 1) / Rows) + 1);
-    if (operands.output_type == Scalar::fp32) {
-        project<Rows>
-            <<<grid, threads, 0, stream>>>(maps, static_cast<float*>(operands.output), extent);
-    } else {
-        project<Rows><<<grid, threads, 0, stream>>>(
-            maps, static_cast<__nv_bfloat16*>(operands.output), extent);
+    if constexpr (Splits == 1) {
+        if (operands.output_type != Scalar::fp32) {
+            project<Rows, Splits><<<grid, threads, 0, stream>>>(
+                maps, static_cast<__nv_bfloat16*>(operands.output), extent);
+            return cudaGetLastError();
+        }
     }
+    project<Rows, Splits>
+        <<<grid, threads, 0, stream>>>(maps, static_cast<float*>(operands.output), extent);
     return cudaGetLastError();
+}
+
+std::optional<cudaError_t> launch_compact(const Projection& operands, cudaStream_t stream) {
+    const int rows = operands.rows;
+    if (rows <= 8) {
+        return launch_tile<8, 3>(operands, stream);
+    }
+    if (rows < 16) {
+        return launch_tile<16, 2>(operands, stream);
+    }
+    if (rows == 16) {
+        return launch_tile<16, 3>(operands, stream);
+    }
+    if (rows <= 24) {
+        return launch_tile<32, 2>(operands, stream);
+    }
+    return launch_tile<32, 3>(operands, stream);
 }
 }
 
@@ -270,6 +322,11 @@ extern std::optional<cudaError_t> launch(const void* input, Matrix weight, void*
         return std::nullopt;
     }
     const Projection operands{input, weight, output, output_type, rows};
+    const bool compact_split = rows <= 24 || rows == 32;
+    if (compact_split && weight.rows == compact_width && weight.cols == compact_reduction &&
+        output_type == Scalar::fp32) {
+        return launch_compact(operands, stream);
+    }
     if (rows <= 8) {
         return launch_tile<8>(operands, stream);
     }

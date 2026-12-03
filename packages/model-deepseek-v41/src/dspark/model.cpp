@@ -1,6 +1,7 @@
 #include "sglang/model_deepseek_v41/dspark/model.h"
 
 #include "sglang/model_deepseek_v41/detail/decode_graph.h"
+#include "sglang/model_deepseek_v41/detail/dspark/attention_project.h"
 #include "sglang/model_deepseek_v41/detail/dspark/device_verifier.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
@@ -22,8 +23,6 @@ constexpr int32_t draft_noise = 128799;
 constexpr int32_t query_rank = 1280;
 constexpr int32_t heads = 64;
 constexpr int32_t rotary_width = 64;
-constexpr int32_t output_groups = 8;
-constexpr int32_t grouped_output_width = 8 * 1024;
 constexpr size_t bf16_bytes = sizeof(uint16_t);
 constexpr float softmax_scale = 0.0441941738F;
 constexpr size_t draft_bucket_count = 6;
@@ -138,8 +137,12 @@ struct WaveScratch {
         attended.reserve(device, rows * heads * head_width * bf16_bytes);
         kv.reserve(device, rows * head_width * bf16_bytes);
         packed.reserve(device, rows * swa_row_bytes);
-        grouped_output.reserve(device, rows * grouped_output_width * bf16_bytes);
+        grouped_output.reserve(device, rows * draft_output_width * bf16_bytes);
         probabilities.reserve(device, rows * vocabulary * sizeof(float));
+        if (rows >= expert_tensor_min_rows) {
+            const size_t elements = size_t{draft_output_width} * draft_output_reduction;
+            grouped_weight.reserve(device, elements * bf16_bytes);
+        }
     }
 
     size_t device_bytes() const noexcept {
@@ -147,7 +150,7 @@ struct WaveScratch {
                head_order.size() + proposals.size() + input.size() + output.size() +
                residual.size() + pre.size() + mix.size() + query_latent.size() + query.size() +
                attended.size() + kv.size() + packed.size() + grouped_output.size() +
-               probabilities.size();
+               probabilities.size() + grouped_weight.size();
     }
 
     DeviceBuffer draws;
@@ -168,6 +171,7 @@ struct WaveScratch {
     DeviceBuffer kv;
     DeviceBuffer packed;
     DeviceBuffer grouped_output;
+    DeviceBuffer grouped_weight;
     DeviceBuffer probabilities;
 };
 
@@ -538,10 +542,18 @@ void DraftModelState::attend(int32_t layer) {
     check_cuda(operators.rope(wave.attended.data(), frequency, position, rows, heads, head_width,
                               rotary_width, true, stream),
                "undo rotary transform on DSpark attention");
-    check_cuda(operators.grouped_linear_compact(wave.attended.data(), stage.wo_a,
-                                                wave.grouped_output.data(), rows, output_groups,
-                                                stream),
-               "project DSpark attention groups");
+    if (rows >= expert_tensor_min_rows && stage.wo_a.format == WeightFormat::mxfp8 &&
+        stage.wo_a.rows == draft_output_width && stage.wo_a.cols == draft_output_reduction) {
+        check_cuda(draft_project_attention_groups(wave.attended.data(), stage.wo_a,
+                                                  {wave.query.data(), wave.grouped_weight.data()},
+                                                  wave.grouped_output.data(), rows, stream),
+                   "project DSpark attention groups");
+    } else {
+        check_cuda(operators.grouped_linear_compact(wave.attended.data(), stage.wo_a,
+                                                    wave.grouped_output.data(), rows,
+                                                    draft_output_groups, stream),
+                   "project DSpark attention groups");
+    }
     project(operators, wave.grouped_output.data(), stage.wo_b, wave.output.data(), rows, stream);
     finish_mhc(operators, wave.output.data(), wave.residual.data(), as<float>(wave.mix), rows,
                stream);

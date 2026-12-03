@@ -20,7 +20,7 @@ record_command() {
 
 reserve_devices() {
     local requested=${CUDA_VISIBLE_DEVICES:-1,4,5,7} lock_dir=/tmp/gpu-coord
-    local device row index uuid name memory lock fd
+    local device row index uuid name lock fd
     local -a devices uuids=() indexes=()
     [[ $requested =~ ^[^,[:space:]]+(,[^,[:space:]]+){3}$ ]] || usage
     IFS=, read -r -a devices <<< "$requested"
@@ -51,13 +51,7 @@ reserve_devices() {
             flock -n -x "$fd" || { printf 'GPU lease held for %s.\n' "$index" >&2; exit 1; }
         fi
     done
-    for uuid in "${uuids[@]}"; do
-        memory=$(nvidia-smi --id="$uuid" --query-gpu=memory.used --format=csv,noheader,nounits)
-        if [[ $memory != 0 ]]; then
-            printf 'GPU %s is using %s MiB.\n' "$uuid" "$memory" >&2
-            exit 1
-        fi
-    done
+    python3 -I "$here/check-gpu-idle.py" "${uuids[@]}"
     ordered_uuids=$(IFS=,; printf '%s' "${uuids[*]}")
     printf 'gpu_ordinals_in_rank_order=%s\ngpu_uuids_in_rank_order=%s\n' \
         "$(IFS=,; printf '%s' "${indexes[*]}")" "$ordered_uuids"

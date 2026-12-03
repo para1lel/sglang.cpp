@@ -8,7 +8,7 @@ This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay la
 | --- | --- | --- |
 | Checkpoint and tokenizer | Supply weights, chat template, and tokenization for both arms and the client. | [Checkpoint evidence](research/deepseek-v41-model.md#checkpoint-and-memory) |
 | Native serving composition | Build and install the model, CUDA operator, transport, scheduler, cache, tokenizer, and HTTP plugins together. | [Native build and composition](../packages/model-deepseek-v41/docs/README.md#build-and-install) |
-| Reference launcher | Start the pinned vLLM engine and its consistent-hash router. | [Reference launch](../benchmarks/agentx/serve-deepseek-v41.sh#L138)<!-- prefix: "serve_refere" --> |
+| Reference launcher | Start the pinned vLLM engine and its consistent-hash router. | [Reference launch](../benchmarks/agentx/serve-deepseek-v41.sh#L132)<!-- prefix: "serve_refere" --> |
 | Replay client | Stage the pinned corpus, run the closed-loop replay, and capture the replay manifest and raw streams. | [Corpus staging](../benchmarks/agentx/deepseek-v41.sh#L18)<!-- prefix: "fetch_deepse" --> · [Replay invocation](../benchmarks/agentx/run-agentx.sh#L104)<!-- prefix: "command=(" --> |
 | Project scorer | Join finalized profiling streams to request metrics and trace blocks. Compute token rates and cache hit rates. | [Project score](../benchmarks/agentx/score.py#L311)<!-- prefix: "def score(ru" --> |
 
@@ -29,7 +29,7 @@ AgentX sends streaming Chat Completions with `ignore_eos` and `stream_options.in
 
 The reference router listens on `127.0.0.1:8000`. It uses `consistent_hash` routing to the four internal data-parallel ranks through the engine on `127.0.0.1:8100`. The engine uses the recipe’s Rust frontend, Engram embedding across DP, FP8 KV selection, and 32,768 batch-token limit. It uses 128 sequence slots per rank and sizes its KV cache automatically. The launcher selects the local checkpoint and served alias. It enables language-model-only mode, prefix caching and prompt-token details. It uses the pinned recipe’s `FULL_AND_PIECEWISE` CUDA graph mode. The verifier uses probabilistic drafting, block rejection sampling, and adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
 
-The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. Record the native graph policy and observed replay counts with each run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
+The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. Record the native graph policy and observed replay counts with each run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L69)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
 
 The client uses seed `42` and starts trajectories uniformly within 25–75% of their recorded duration. It uses `first_turn_prefix` cache busting, a 300-second trace idle cap, and a 10-second system gap cap. Primers precede ten warmup requests per lane with up to 1,800 seconds of warmup grace. Profiling admits requests for 3,600 seconds and allows 30 seconds for drain. Fan-out can exceed 64 concurrent HTTP requests. [Phase boundaries](research/deepseek-v41-agentx.md#client-command-and-phase-boundaries)
 
@@ -63,7 +63,7 @@ bash benchmarks/agentx/run-agentx.sh fetch-deepseek-v41
 ```
 
 The fetch command stages the pinned trace and checks its digest. Use the project host proxy to fetch inputs. The profiler uses the public selector from the staged corpus offline. A missing or mismatched trace stops the replay. The launcher acquires the host GPU leases before starting either server. Use the separate locked client environment on both arms. [Host environment](../AGENTS.md#working-on-this-server)
-Both arms default to 0.92 GPU-memory utilization and size their KV caches automatically. Leave `AGENTX_GPU_MEMORY_UTILIZATION` unset for the formal comparison. The launch logs record the utilization and memory policy. [Launcher policy](../benchmarks/agentx/serve-deepseek-v41.sh#L230-L235)<!-- prefix: "memory_utili" -->
+Both arms default to 0.92 GPU-memory utilization and size their KV caches automatically. Leave `AGENTX_GPU_MEMORY_UTILIZATION` unset for the formal comparison. The launch logs record the utilization and memory policy. [Launcher policy](../benchmarks/agentx/serve-deepseek-v41.sh#L224-L229)<!-- prefix: "memory_utili" -->
 
 ### Start the reference arm
 
@@ -89,7 +89,7 @@ bash tools/build.sh --deepseek-v41 --offline --cuda /usr/local/cuda-13.4 \
     --build-dir "$build_dir" --install-dir "$install_prefix"
 ```
 
-Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Write both launcher streams to a new startup log for each launch. [Build and install wrapper](../tools/build.sh#L64-L105)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L75-L90)<!-- prefix: "serve_native" -->
+Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Write both launcher streams to a new startup log for each launch. [Build and install wrapper](../tools/build.sh#L64-L105)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L69-L84)<!-- prefix: "serve_native" -->
 
 ```bash
 mkdir -p "$PWD/artifacts"
@@ -109,7 +109,7 @@ Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check th
 | Rank state | Four `internal_states` entries. Each has `effective_max_running_requests_per_dp=24`. |
 | Decode mode | For the graph launch, `eager=false` and `batch_cuda_graphs=true`. For `--eager`, `eager=true` and `batch_cuda_graphs=false`. |
 
-Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L75)<!-- prefix: "serve_native" -->
+Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L69)<!-- prefix: "serve_native" -->
 
 For the graph launch, retain the `graph ready` and per-rank `graph memory` records before replay. They report capture time, memory use and counts for target, draft and verifier graphs. Save the first replay's `graph wave` records. They show actual rows, bucket size, padding and replay counts for each rank. To trace every wave in a diagnostic run, add `--trace-batches` to the emitted server command. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L286-L321)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L727-L769)<!-- prefix: "void Session" -->
 

@@ -24,6 +24,7 @@ constexpr int32_t query_rank = 1280;
 constexpr int32_t heads = 64;
 constexpr int32_t rotary_width = 64;
 constexpr size_t bf16_bytes = sizeof(uint16_t);
+static_assert(draft_output_width * sizeof(float) <= bf16_bytes * heads * head_width);
 constexpr float softmax_scale = 0.0441941738F;
 constexpr size_t draft_bucket_count = 6;
 constexpr int32_t head_segment = draft_layers;
@@ -554,7 +555,15 @@ void DraftModelState::attend(int32_t layer) {
                                                     draft_output_groups, stream),
                    "project DSpark attention groups");
     }
-    project(operators, wave.grouped_output.data(), stage.wo_b, wave.output.data(), rows, stream);
+    if (rows == draft_block_size && stage.wo_b.format == WeightFormat::mxfp8 &&
+        stage.wo_b.rows == hidden_width && stage.wo_b.cols == draft_output_width) {
+        check_cuda(draft_project_attention_output(wave.grouped_output.data(), stage.wo_b,
+                                                  wave.query.data(), wave.output.data(), stream),
+                   "project DSpark attention output");
+    } else {
+        project(operators, wave.grouped_output.data(), stage.wo_b, wave.output.data(), rows,
+                stream);
+    }
     finish_mhc(operators, wave.output.data(), wave.residual.data(), as<float>(wave.mix), rows,
                stream);
 }

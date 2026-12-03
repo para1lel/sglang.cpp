@@ -9,8 +9,8 @@ This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay la
 | Checkpoint and tokenizer | Supply weights, chat template, and tokenization for both arms and the client. | [Checkpoint evidence](research/deepseek-v41-model.md#checkpoint-and-memory) |
 | Native serving composition | Build and install the model, CUDA operator, transport, scheduler, cache, tokenizer, and HTTP plugins together. | [Native build and composition](../packages/model-deepseek-v41/docs/README.md#build-and-install) |
 | Reference launcher | Start the pinned vLLM engine and its consistent-hash router. | [Reference launch](../benchmarks/agentx/serve-deepseek-v41.sh#L138)<!-- prefix: "serve_refere" --> |
-| Replay client | Stage the pinned corpus, run the closed-loop replay, and capture the replay manifest and raw streams. | [Corpus staging](../benchmarks/agentx/deepseek-v41.sh#L18)<!-- prefix: "fetch_deepse" --> · [Replay invocation](../benchmarks/agentx/run-agentx.sh#L95)<!-- prefix: "command=(" --> |
-| Project scorer | Join finalized profiling streams to request metrics and trace blocks. Compute token rates and cache hit rates. | [Project score](../benchmarks/agentx/score.py#L293)<!-- prefix: "def score(ru" --> |
+| Replay client | Stage the pinned corpus, run the closed-loop replay, and capture the replay manifest and raw streams. | [Corpus staging](../benchmarks/agentx/deepseek-v41.sh#L18)<!-- prefix: "fetch_deepse" --> · [Replay invocation](../benchmarks/agentx/run-agentx.sh#L104)<!-- prefix: "command=(" --> |
+| Project scorer | Join finalized profiling streams to request metrics and trace blocks. Compute token rates and cache hit rates. | [Project score](../benchmarks/agentx/score.py#L311)<!-- prefix: "def score(ru" --> |
 
 ### Frozen inputs
 
@@ -39,7 +39,7 @@ Use a fresh engine for each replay. Match all four physical GPU UUIDs in rank or
 
 The published InferenceX configuration used 66 lanes and synthetic rejection sampling with acceptance length 3.51. Its `DeepSeek-V4.1-Flash-1017` checkpoint has different shard hashes from the local base checkpoint. Use local C64 scores for this contract. [Published and local identities](research/deepseek-v41-agentx.md#published-point-and-local-reference)
 
-A formal run requires a successful client exit, `submission_valid: true`, and a nonzero finalized cohort. Confirm that the loader selects all 393 source traces at the 1,048,576-token context limit. Check the profiling concurrency, dispatch duration, and drain period against this contract. Divide profiling errors by completed attempts. If the completed-attempt count is unavailable or zero, use profiling successes plus errors. Require a failure fraction of at most 10%. Require TTFT and ITL samples through at least 3,420 seconds from profiling start. Record errors, cancellations, and context-overflow skips. Context overflow can occur after chat rendering. Check complete request timing, terminal usage, cache reporting, and manifest joins. The strict scorer exits nonzero on a coverage failure. [Coverage validation](../benchmarks/agentx/score.py#L260)<!-- prefix: "def deepseek" -->
+A formal run requires a successful client exit, `submission_valid: true`, and a nonzero finalized cohort. Confirm that the loader selects all 393 source traces at the 1,048,576-token context limit. Check the profiling concurrency, dispatch duration, and drain period against this contract. Divide profiling errors by completed attempts. If the completed-attempt count is unavailable or zero, use profiling successes plus errors. Require a failure fraction of at most 10%. Require TTFT and ITL samples through at least 3,420 seconds from profiling start. Record errors, cancellations, and context-overflow skips. Context overflow can occur after chat rendering. Check complete request timing, terminal usage, cache reporting, and manifest joins. The strict scorer exits nonzero on a coverage failure. [Coverage validation](../benchmarks/agentx/score.py#L259)<!-- prefix: "def deepseek" -->
 
 ## Verification
 
@@ -195,9 +195,26 @@ python3 benchmarks/agentx/score.py "$out" --chips 4 \
     --manifest "$out/dataset-manifest.json" --require-valid > "$run/score.json"
 ```
 
-Keep the wrapper exit status and harness verdict. Retain the startup log and `server-memory.json`. It records the live cache capacity and rank UUIDs. Require `agentx-c64-auto-092` for the formal comparison. Inspect `score.json` for request coverage and omissions. Report P90 TTFT and ITL. [Memory receipt capture](../benchmarks/agentx/run-agentx.sh#L52-L59)<!-- prefix: "if [[ $1 == " -->
+Keep the wrapper exit status and harness verdict. Retain the startup log and `server-memory.json`. It records the live cache capacity and rank UUIDs. Require `agentx-c64-auto-092` for the formal comparison. Inspect `score.json` for request coverage and omissions. Report P90 TTFT and ITL. [Memory receipt capture](../benchmarks/agentx/run-agentx.sh#L61-L68)<!-- prefix: "if [[ $mode " -->
 
 If the replay remains in primers or warmup, compare the client phase timestamps with `/metrics` samples. On native, use `sglang_cpp:dep_fresh_rows_total` per rank to track fresh prefill rows. Use `vllm:request_prefill_kv_computed_tokens_count` and `vllm:generation_tokens_total` to check completed prefills and generated tokens. Retain the first-token timestamps and prefill progress with startup diagnostics. Formal scoring begins with the profiling phase. [Native prefill rows](../packages/api-protocols/src/loads.cpp#L364-L366)<!-- prefix: "emit_rank(\"m" --> · [Completion counters](../packages/api-protocols/src/loads.cpp#L402-L406)<!-- prefix: "emit(\"vllm:p" -->
+
+### Screen native performance before the formal replay
+
+Use the native settings above. Set `client_dir` to a frozen copy of `benchmarks/agentx` with its locked Pixi environment. The screen dispatches for 1,200 seconds.
+
+```bash
+run=$(mktemp -d "$PWD/artifacts/deepseek-v41-native-screen.XXXXXX")
+out="$run/replay"
+AGENTX_SERVER_LOG="$server_log" bash "$client_dir/run-agentx.sh" deepseek-v41-screen \
+    "$server_url" DeepSeek-V4.1-Flash "$out" &&
+python3 "$client_dir/score.py" "$out" --chips 4 \
+    --manifest "$out/dataset-manifest.json" --screen > "$run/screen-score.json"
+```
+
+Keep `outputs.json`, raw streams, and the score. The diagnostic score checks coverage and reports profiling metrics. It records the harness verdict separately from project submission validity.
+
+Start a fresh formal replay only if the screen passes coverage and is near enough to the pinned vLLM baseline to have a credible chance of passing.
 
 ### Score and retain evidence
 

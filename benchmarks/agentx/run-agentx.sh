@@ -7,14 +7,17 @@ if [[ $# == 1 && $1 == fetch-deepseek-v41 ]]; then
     exit
 fi
 
-if [[ $# != 4 || ( $1 != 1 && $1 != 2 && $1 != deepseek-v41 ) ||
+if [[ $# != 4 ||
+      ( $1 != 1 && $1 != 2 && $1 != deepseek-v41 && $1 != deepseek-v41-screen ) ||
       $2 != http*://* || -z $3 || -z $4 ]]; then
-    printf 'Usage: bash %s <1|2|deepseek-v41> <url> <served-model> <new-output-dir>\n' "$0" >&2
+    printf 'Usage: bash %s %s <url> <served-model> <new-output-dir>\n' \
+        "$0" '<1|2|deepseek-v41|deepseek-v41-screen>' >&2
     printf '       bash %s fetch-deepseek-v41\n' "$0" >&2
-    printf 'Set AGENTX_SERVER_LOG to the current DeepSeek launch log for deepseek-v41.\n' >&2
+    printf 'Both DeepSeek modes require AGENTX_SERVER_LOG.\n' >&2
     exit 2
 fi
 
+mode=$1
 client_dir=$(realpath "$(dirname "${BASH_SOURCE[0]}")")
 cache=/data1/shared/dongwu.chen/cache/agentx-256k-client
 tokenizer=/data0/shared/Qwen3.8-27B-FP8
@@ -25,7 +28,8 @@ selector=semianalysis_cc_traces_weka_062126_256k
 trace_source="$cache/traces.jsonl"
 runner=()
 replay_options=(--benchmark-duration 1800)
-if [[ $1 == deepseek-v41 ]]; then
+export_outputs=(--no-export-outputs-json)
+if [[ $mode == deepseek-v41* ]]; then
     source "$client_dir/deepseek-v41.sh"
     if [[ $3 != "$deepseek_model" ]]; then
         printf 'Expected served model %s.\n' "$deepseek_model" >&2
@@ -39,7 +43,12 @@ if [[ $1 == deepseek-v41 ]]; then
     trace_source=$deepseek_trace
     selector=semianalysis_cc_traces_weka_062126
     concurrency=64
-    replay_options=(--max-context-length "$deepseek_context" --benchmark-duration 3600
+    duration=3600
+    if [[ $mode == deepseek-v41-screen ]]; then
+        duration=1200
+        export_outputs=(--export-outputs-json)
+    fi
+    replay_options=(--max-context-length "$deepseek_context" --benchmark-duration "$duration"
         --benchmark-grace-period 30)
     runner=(taskset --cpu-list "${AGENTX_CLIENT_CPUS:-84-95}")
     verify_deepseek_checkpoint
@@ -49,7 +58,7 @@ fi
 url=${2%/}
 model=$3
 output=$(realpath -m -- "$4")
-if [[ $1 == deepseek-v41 ]]; then
+if [[ $mode == deepseek-v41* ]]; then
     if [[ -z ${AGENTX_SERVER_LOG:-} ]]; then
         printf 'Set AGENTX_SERVER_LOG to the current DeepSeek launch log.\n' >&2
         exit 2
@@ -76,7 +85,7 @@ export XDG_CACHE_HOME="$cache/xdg" HF_HOME="$cache/huggingface"
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 tokenizer_digest=$(sha256sum "$tokenizer/tokenizer.json")
 mmap_dir="$cache/mmap/$trace_sha256/${tokenizer_digest%% *}"
-if [[ $1 == deepseek-v41 ]]; then
+if [[ $mode == deepseek-v41* ]]; then
     if ! printf '%s  %s\n' "$deepseek_client_lock" "$client_dir/pixi.lock" |
             sha256sum --check --status; then
         printf 'Expected the pinned AgentX client lock at %s/pixi.lock.\n' "$client_dir" >&2
@@ -89,7 +98,7 @@ export CUDA_VISIBLE_DEVICES='' NO_PROXY='*' no_proxy='*'
 
 mkdir -p -- "$(dirname -- "$output")"
 mkdir -- "$output"
-if [[ $1 == deepseek-v41 ]]; then
+if [[ $mode == deepseek-v41* ]]; then
     printf '%s\n' "$memory_receipt" > "$output/server-memory.json"
 fi
 command=(
@@ -98,13 +107,14 @@ command=(
     --endpoint-type chat --url "$url" --model "$model"
     --tokenizer "$tokenizer" --public-dataset "$selector"
     "${replay_options[@]}" --concurrency "$concurrency"
-    --use-server-token-count --export-level raw --no-export-outputs-json
+    --use-server-token-count --export-level raw "${export_outputs[@]}"
     --ui none --output-artifact-dir "$output"
 )
 {
     printf 'trace_dataset=%s\ntrace_revision=%s\ntrace_sha256=%s\n' \
         "$trace_dataset" "$trace_revision" "$trace_sha256"
-    if [[ $1 == deepseek-v41 ]]; then
+    if [[ $mode == deepseek-v41* ]]; then
+        printf 'replay_mode=%s\n' "$mode"
         printf 'resolved_checkpoint=%q\n' "$(realpath -- "$tokenizer")"
         printf 'agentx_harness=%s\nagentx_wheel_sha256=%s\n' \
             "$deepseek_client_version" "$deepseek_client_wheel"
@@ -143,7 +153,7 @@ fi
 if (( status[0] != 0 )); then
     exit "${status[0]}"
 fi
-if [[ $1 == deepseek-v41 && $manifest_captured == false ]]; then
+if [[ $mode == deepseek-v41* && $manifest_captured == false ]]; then
     printf 'Expected one replay mmap key and its manifest, found %d key(s).\n' \
         "${#cache_keys[@]}" >&2
     exit 1

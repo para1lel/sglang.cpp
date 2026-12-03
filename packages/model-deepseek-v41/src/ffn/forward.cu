@@ -330,17 +330,22 @@ void prepare_packets(const FfnRank& rank, const RankRoutePlan& plan, const float
     auto& ws = *rank.workspace;
     const auto outgoing = static_cast<size_t>(plan.outgoing_rows);
     const auto incoming = static_cast<size_t>(plan.incoming_rows);
-    const auto max_rows = static_cast<size_t>(std::max(rank.rows, plan.incoming_rows));
+    constexpr size_t capacity_granularity = 512;
+    const size_t incoming_capacity =
+        incoming > chunk_rows
+            ? ((incoming + capacity_granularity - 1) / capacity_granularity) * capacity_granularity
+            : incoming;
+    const size_t max_rows = std::max(static_cast<size_t>(rank.rows), incoming_capacity);
     const int width = rank.weights->shared.gate.rows;
     const size_t intermediate = max_rows * width * sizeof(__nv_bfloat16);
     const size_t index_bytes = plan.slots.size() * sizeof(int32_t);
     const size_t metadata_bytes = index_bytes + (plan.tensor_jobs * sizeof(ExpertTile));
     ws.indices.reserve(rank.device, metadata_bytes);
     ws.outgoing.reserve(rank.device, outgoing * row_bytes);
-    ws.incoming.reserve(rank.device, incoming * row_bytes);
+    ws.incoming.reserve(rank.device, incoming_capacity * row_bytes);
     ws.activation.reserve(rank.device, packed_bytes(max_rows, hidden_width));
     ws.intermediate.reserve(rank.device, packed_bytes(max_rows, width));
-    ws.expert_output.reserve(rank.device, incoming * row_bytes);
+    ws.expert_output.reserve(rank.device, incoming_capacity * row_bytes);
     ws.expert_weights.reserve(rank.device, incoming * sizeof(float));
     ws.gate.reserve(rank.device, intermediate);
     ws.up.reserve(rank.device, intermediate);

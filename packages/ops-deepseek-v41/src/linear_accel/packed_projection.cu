@@ -444,6 +444,246 @@ cudaError_t pack_activation(PrefillInput prefill, int64_t values, cudaStream_t s
     return cudaGetLastError();
 }
 
+constexpr int narrow_features = 16;
+constexpr int narrow_rows = 8;
+constexpr int narrow_reduction = 5120;
+constexpr int narrow_chunk = 512;
+constexpr int narrow_warps = 4;
+constexpr int narrow_stages = 3;
+
+struct NarrowTile {
+    unsigned weight[narrow_features][depth / sizeof(unsigned)];
+    unsigned activation[narrow_rows][depth / sizeof(unsigned)];
+};
+
+__device__ uint2 unpack_fp8(unsigned packed) {
+    uint2 result;
+    asm("{ .reg .b16 lo, hi; mov.b32 {lo, hi}, %2;"
+        "cvt.rn.f16x2.e4m3x2 %0, lo; cvt.rn.f16x2.e4m3x2 %1, hi; }"
+        : "=r"(result.x), "=r"(result.y)
+        : "r"(packed));
+    return result;
+}
+
+__device__ uint2 load_fp8(const unsigned* row, uint2 position) {
+    const unsigned swizzle = (position.x % 8) * 4;
+    return unpack_fp8(row[position.y ^ swizzle]);
+}
+
+__device__ float4 narrow_dot(uint2 w0, uint2 w1, uint2 w2, uint2 w3, uint2 x0, uint2 x1) {
+    float4 sum;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{0f00000000,0f00000000,0f00000000,0f00000000};"
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%10,%11,%12,%13}, {%14,%15}, {%0,%1,%2,%3};"
+        : "=&f"(sum.x), "=&f"(sum.y), "=&f"(sum.z), "=&f"(sum.w)
+        : "r"(w0.x), "r"(w1.x), "r"(w0.y), "r"(w1.y), "r"(x0.x), "r"(x0.y), "r"(w2.x), "r"(w3.x),
+          "r"(w2.y), "r"(w3.y), "r"(x1.x), "r"(x1.y));
+    return sum;
+}
+
+__device__ float narrow_scale(uint8_t byte) {
+    if (byte == 0) {
+        return __uint_as_float(0x00400000U);
+    }
+    if (byte == 255) {
+        return __uint_as_float(0x7fffffffU);
+    }
+    return __uint_as_float(static_cast<unsigned>(byte) << 23);
+}
+
+__device__ void load_narrow_tile(void* output, const CUtensorMap* map, int2 coord,
+                                 unsigned barrier) {
+    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(output));
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2,%3}], [%4];" ::"r"(shared),
+                 "l"(map), "r"(coord.x), "r"(coord.y), "r"(barrier)
+                 : "memory");
+}
+
+constexpr int narrow_chunks = narrow_reduction / narrow_chunk;
+constexpr int narrow_tiles = narrow_chunk / depth;
+struct NarrowWork {
+    NarrowTile operands[narrow_stages][narrow_tiles];
+    unsigned long long ready[narrow_stages];
+    unsigned long long consumed[narrow_stages];
+};
+
+struct NarrowScales {
+    const uint8_t* weight;
+    const uint8_t* activation0;
+    const uint8_t* activation1;
+};
+
+__device__ __forceinline__ void load_narrow_pair(NarrowWork& work, OperandMaps maps, int2 origin) {
+    constexpr int stage_bytes = narrow_tiles * sizeof(NarrowTile);
+    for (int chunk = 0; chunk < narrow_chunks; ++chunk) {
+        const int stage = chunk % narrow_stages;
+        const bool phase = ((chunk / narrow_stages) % 2) != 0;
+        if (chunk >= narrow_stages) {
+            wait_for_stage(__cvta_generic_to_shared(work.consumed + stage), !phase);
+        }
+        const auto barrier = static_cast<unsigned>(__cvta_generic_to_shared(work.ready + stage));
+        asm volatile(
+            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;" ::"r"(barrier),
+            "r"(stage_bytes)
+            : "memory");
+#pragma unroll
+        for (int tile = 0; tile < narrow_tiles; ++tile) {
+            auto& shared = work.operands[stage][tile];
+            const int k = (chunk * narrow_chunk) + (tile * depth);
+            load_narrow_tile(shared.weight, maps.weights, {k, origin.x}, barrier);
+            load_narrow_tile(shared.activation, maps.activations, {k, origin.y}, barrier);
+        }
+    }
+}
+
+__device__ __forceinline__ float4 accumulate_narrow(NarrowWork& work, NarrowScales scales) {
+    float4 sum{};
+    const auto lane = threadIdx.x % warp_size;
+    const auto warp = threadIdx.x / warp_size;
+    const auto feature_lane = lane / 4;
+    const auto k_lane = lane % 4;
+    for (int chunk = 0; chunk < narrow_chunks; ++chunk) {
+        const int stage = chunk % narrow_stages;
+        const bool phase = ((chunk / narrow_stages) % 2) != 0;
+        wait_for_stage(__cvta_generic_to_shared(work.ready + stage), phase);
+        const auto& shared = work.operands[stage][warp];
+#pragma unroll
+        for (unsigned group = 0; group < depth / scale_group; ++group) {
+            constexpr unsigned word_elements = scale_group / sizeof(unsigned);
+            const auto k = (group * word_elements) + k_lane;
+            const auto scale = (((chunk * narrow_chunk) + (warp * depth)) / scale_group) + group;
+            const auto w0 = load_fp8(shared.weight[feature_lane], {feature_lane, k});
+            const auto w1 = load_fp8(shared.weight[feature_lane + 8], {feature_lane + 8, k});
+            const auto w2 = load_fp8(shared.weight[feature_lane], {feature_lane, k + 4});
+            const auto w3 = load_fp8(shared.weight[feature_lane + 8], {feature_lane + 8, k + 4});
+            const auto x0 = load_fp8(shared.activation[feature_lane], {feature_lane, k});
+            const auto x1 = load_fp8(shared.activation[feature_lane], {feature_lane, k + 4});
+            const float4 dot = narrow_dot(w0, w1, w2, w3, x0, x1);
+            const float weight_scale = narrow_scale(scales.weight[scale]);
+            const float scale0 = __fmul_rn(weight_scale, narrow_scale(scales.activation0[scale]));
+            const float scale1 = __fmul_rn(weight_scale, narrow_scale(scales.activation1[scale]));
+            sum.x = __fmaf_rn(dot.x, scale0, sum.x);
+            sum.y = __fmaf_rn(dot.y, scale1, sum.y);
+            sum.z = __fmaf_rn(dot.z, scale0, sum.z);
+            sum.w = __fmaf_rn(dot.w, scale1, sum.w);
+        }
+        __syncwarp();
+        if (lane == 0) {
+            const auto done =
+                static_cast<unsigned>(__cvta_generic_to_shared(work.consumed + stage));
+            asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(done)
+                         : "memory");
+        }
+    }
+    return sum;
+}
+
+__global__ void project_narrow_pair(const __grid_constant__ TensorMaps maps,
+                                    const __grid_constant__ JoinedWeights pair,
+                                    const uint8_t* activation_scales, int rows) {
+    alignas(1024) __shared__ NarrowWork work;
+    __shared__ float partial[narrow_warps][narrow_rows][narrow_features];
+    const int lane = static_cast<int>(threadIdx.x) % warp_size;
+    const int warp = static_cast<int>(threadIdx.x) / warp_size;
+    const int row = static_cast<int>(blockIdx.y) * narrow_rows;
+    const int feature = static_cast<int>(blockIdx.x) * narrow_features;
+    const bool first = feature < pair.first.weight.rows;
+    const Bf16Projection projection = first ? pair.first : pair.second;
+    const int column = first ? feature : feature - pair.first.weight.rows;
+    if (threadIdx.x < narrow_stages) {
+        const auto fill = static_cast<unsigned>(__cvta_generic_to_shared(work.ready + threadIdx.x));
+        const auto done =
+            static_cast<unsigned>(__cvta_generic_to_shared(work.consumed + threadIdx.x));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
+                     "mbarrier.init.shared::cta.b64 [%1], %2;\n"
+                     "fence.proxy.async.shared::cta;" ::"r"(fill),
+                     "r"(done), "r"(narrow_warps)
+                     : "memory");
+    }
+    __syncthreads();
+    if (warp == narrow_warps) {
+        if (lane == 0) {
+            load_narrow_pair(work, {&maps.activations, first ? &maps.weights : &pair.second_map},
+                             {column, row});
+        }
+        return;
+    }
+    const int feature_lane = lane / 4;
+    const int token = 2 * (lane % 4);
+    constexpr int scales = narrow_reduction / scale_group;
+    const auto weight_group = static_cast<int64_t>(column / scale_group);
+    const int row0 = row + token;
+    const int row1 = row0 + 1;
+    const NarrowScales inputs{
+        projection.weight.scales + (weight_group * scales),
+        activation_scales + (static_cast<int64_t>(row0 < rows ? row0 : 0) * scales),
+        activation_scales + (static_cast<int64_t>(row1 < rows ? row1 : 0) * scales),
+    };
+    const auto sum = accumulate_narrow(work, inputs);
+    partial[warp][token][feature_lane] = sum.x;
+    partial[warp][token + 1][feature_lane] = sum.y;
+    partial[warp][token][feature_lane + 8] = sum.z;
+    partial[warp][token + 1][feature_lane + 8] = sum.w;
+    asm volatile("bar.sync 1, %0;" ::"n"(narrow_warps * warp_size) : "memory");
+#pragma unroll
+    for (int token_row = warp; token_row < narrow_rows; token_row += narrow_warps) {
+        const int output_row = row + token_row;
+        if (output_row >= rows || lane >= narrow_features) {
+            continue;
+        }
+        float result = 0.0F;
+#pragma unroll
+        for (const auto& part : partial) {
+            result = __fadd_rn(result, part[token_row][lane]);
+        }
+        auto* output = static_cast<__nv_bfloat16*>(projection.output);
+        output[(output_row * projection.weight.rows) + column + lane] = __float2bfloat16(result);
+    }
+}
+
+template <unsigned Height>
+bool encode_narrow(PFN_cuTensorMapEncodeTiled_v12000 encode, CUdeviceptr source, CUtensorMap& map,
+                   int rows) {
+    const cuuint64_t shape[]{narrow_reduction, static_cast<cuuint64_t>(rows)};
+    const cuuint64_t stride[]{narrow_reduction};
+    const cuuint32_t tile[]{depth, Height};
+    const cuuint32_t strides[]{1, 1};
+    return encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, reinterpret_cast<void*>(source), shape,
+                  stride, tile, strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+std::optional<cudaError_t> launch_narrow_pair(PrefillInput source, Bf16Projection first,
+                                              Bf16Projection second, int rows,
+                                              cudaStream_t stream) {
+    static const auto encode = get_encoder();
+    TensorMaps maps{};
+    JoinedWeights pair{{}, first, second};
+    if (encode == nullptr ||
+        !encode_narrow<narrow_rows>(encode, reinterpret_cast<CUdeviceptr>(source.packed),
+                                    maps.activations, rows) ||
+        !encode_narrow<narrow_features>(encode, reinterpret_cast<CUdeviceptr>(first.weight.data),
+                                        maps.weights, first.weight.rows) ||
+        !encode_narrow<narrow_features>(encode, reinterpret_cast<CUdeviceptr>(second.weight.data),
+                                        pair.second_map, second.weight.rows)) {
+        return std::nullopt;
+    }
+    if (const auto status =
+            pack_activation(source, static_cast<int64_t>(rows) * narrow_reduction, stream);
+        status != cudaSuccess) {
+        return status;
+    }
+    const auto blocks = (first.weight.rows + second.weight.rows) / narrow_features;
+    const dim3 grid(blocks, ((rows - 1) / narrow_rows) + 1);
+    project_narrow_pair<<<grid, (narrow_warps + 1) * warp_size, 0, stream>>>(maps, pair,
+                                                                             source.scales, rows);
+    return cudaGetLastError();
+}
+
 template <int Rows, bool CompactOutput = false, int Slices = 1,
           int Stages = stage_count<Rows, CompactOutput>>
 std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
@@ -523,14 +763,20 @@ std::optional<cudaError_t> joined(const void* input, Bf16Projection first, Bf16P
                                   int32_t rows, uint8_t* packed, uint8_t* scales,
                                   cudaStream_t stream) {
     const PrefillInput source{static_cast<const __nv_bfloat16*>(input), packed, scales};
+    const bool qkv = first.weight.rows == 1280 && second.weight.rows == 512 &&
+                     first.weight.cols == narrow_reduction;
+    if (rows <= 16 && qkv) {
+        if (const auto status = launch_narrow_pair(source, first, second, rows, stream)) {
+            return status;
+        }
+    }
     if (rows <= 8) {
         return launch_pair<8>(source, first, second, rows, stream);
     }
     if (rows <= 16) {
         return launch_pair<16>(source, first, second, rows, stream);
     }
-    if (rows <= 32 && first.weight.rows == 1280 && second.weight.rows == 512 &&
-        first.weight.cols == 5120) {
+    if (rows <= 32 && qkv) {
         return launch_pair<32, 2>(source, first, second, rows, stream);
     }
     return launch_pair<32>(source, first, second, rows, stream);

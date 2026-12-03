@@ -542,9 +542,12 @@ void run_routed_ffn(const FfnRank& rank, const RoutedFfnBatch& batch) {
     const auto* maps = static_cast<const RoutedTensorMap*>(rank.weights->routed_maps.data());
     constexpr int minimum_tma_jobs = 13;
     constexpr int minimum_bounded_tma_rows = 48;
+    constexpr int maximum_small_target_slots = 144;
+    const bool small_target = local == 96 && batch.rows <= maximum_small_target_slots;
+    const bool bounded_tma = rank.rows >= minimum_bounded_tma_rows || small_target;
     const bool use_tma =
-        maps != nullptr && (batch.active_jobs == nullptr ? batch.max_jobs >= minimum_tma_jobs
-                                                         : rank.rows >= minimum_bounded_tma_rows);
+        maps != nullptr &&
+        (batch.active_jobs == nullptr ? batch.max_jobs >= minimum_tma_jobs : bounded_tma);
     const auto packed = packed_rows(ws.intermediate, batch.rows, width);
     const auto project_batch = [&](ExpertFp8Input input, size_t offset, void* output, int columns) {
         const ExpertFp8Jobs jobs{batch.jobs, batch.max_jobs, columns};

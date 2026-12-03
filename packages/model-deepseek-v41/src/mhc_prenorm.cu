@@ -574,28 +574,56 @@ int mega_splits(int rows) {
 
 constexpr int mega_step = 2 * mma_k;
 constexpr int mega_span = hc_streams * mega_step;
+constexpr int mega_stage_steps = 2;
 
-__device__ void load_wide_shifted_tile(const MhcPrenormBatch& batch, const float* weights,
-                                       int column, uint32_t (&input)[tile_rows][mega_span + 4],
-                                       uint32_t (&weight)[hc_coefficients][mega_span + 4]) {
+struct WideShiftedTile {
+    uint32_t input[tile_rows][mega_span + 4];
+    uint32_t weight[hc_coefficients][mega_span + 4];
+};
+
+__device__ void load_wide_shifted_tiles(const MhcPrenormBatch& batch, const float* weights,
+                                        int column, WideShiftedTile (&tiles)[mega_stage_steps]) {
     const auto thread = static_cast<int>(threadIdx.x);
     const int first_row = static_cast<int>(blockIdx.x) * tile_rows;
     const auto* residual = static_cast<const __nv_bfloat16*>(batch.residual);
-    for (int i = thread; i < tile_rows * mega_span; i += block_threads) {
-        const int row = first_row + (i / mega_span);
-        const int route = (i % mega_span) / mega_step;
-        const int c = i % mega_step;
-        const int source = (row * residual_width) + (route * hidden_width) + column + c;
-        input[i / mega_span][i % mega_span] =
-            row < batch.rows ? __float_as_uint(__bfloat162float(residual[source])) : 0U;
+    constexpr int vector_width = 4;
+    constexpr int step_vectors = mega_span / vector_width;
+    constexpr int stage_vectors = mega_stage_steps * step_vectors;
+    for (int i = thread; i < tile_rows * stage_vectors; i += block_threads) {
+        const int lane = i / stage_vectors;
+        const int row = first_row + lane;
+        const int step = (i % stage_vectors) / step_vectors;
+        const int offset = (i % step_vectors) * vector_width;
+        const int route = offset / mega_step;
+        const int c = offset % mega_step;
+        auto* target = tiles[step].input[lane] + offset;
+        uint2 packed{};
+        if (row < batch.rows) {
+            const auto* source = residual + static_cast<ptrdiff_t>(row * residual_width) +
+                                 static_cast<ptrdiff_t>(route * hidden_width) + column +
+                                 static_cast<ptrdiff_t>(step * mega_step) + c;
+            packed = *reinterpret_cast<const uint2*>(source);
+        }
+        target[0] = packed.x << 16;
+        target[1] = packed.x & 0xffff0000U;
+        target[2] = packed.y << 16;
+        target[3] = packed.y & 0xffff0000U;
     }
-    for (int i = thread; i < hc_coefficients * mega_span; i += block_threads) {
-        const int coeff = i / mega_span;
-        const int route = (i % mega_span) / mega_step;
-        const int c = i % mega_step;
-        const int source = (coeff * residual_width) + (route * hidden_width) + column + c;
-        const auto bits = __float_as_uint(weights[source]);
-        weight[coeff][i % mega_span] = (bits + 0xfffU + ((bits >> 13U) & 1U)) & 0xffffe000U;
+    for (int i = thread; i < hc_coefficients * stage_vectors; i += block_threads) {
+        const int coefficient = i / stage_vectors;
+        const int step = (i % stage_vectors) / step_vectors;
+        const int offset = (i % step_vectors) * vector_width;
+        const int route = offset / mega_step;
+        const int c = offset % mega_step;
+        const auto* source = weights + static_cast<ptrdiff_t>(coefficient * residual_width) +
+                             static_cast<ptrdiff_t>(route * hidden_width) + column +
+                             static_cast<ptrdiff_t>(step * mega_step) + c;
+        const auto packed = *reinterpret_cast<const uint4*>(source);
+        const uint32_t bits[]{packed.x, packed.y, packed.z, packed.w};
+        auto* target = tiles[step].weight[coefficient] + offset;
+#pragma unroll
+        for (int j = 0; j < vector_width; ++j)
+            target[j] = (bits[j] + 0xfffU + ((bits[j] >> 13U) & 1U)) & 0xffffe000U;
     }
 }
 
@@ -625,8 +653,7 @@ __device__ void multiply_wide_tile(const ProjectionTile& tile,
 }
 
 __global__ void wide_shifted_project(MhcPrenormBatch batch, const float* weights, float* parts) {
-    __shared__ uint32_t input[tile_rows][mega_span + 4];
-    __shared__ uint32_t weight[hc_coefficients][mega_span + 4];
+    __shared__ WideShiftedTile tiles[mega_stage_steps];
     __shared__ float row_squares[tile_rows][2];
     __shared__ float norm_squares[tile_rows][2];
     const int first_row = static_cast<int>(blockIdx.x) * tile_rows;
@@ -646,29 +673,42 @@ __global__ void wide_shifted_project(MhcPrenormBatch batch, const float* weights
     float accum[4]{};
     float residual_sq[2]{};
     float input_sq[2]{};
-    for (int column = first; column < end; column += mega_step) {
-        load_wide_shifted_tile(batch, weights, column, input, weight);
+    static_assert(tile_k % (mega_stage_steps * mega_step) == 0);
+    const int input_row = first_row + stat_row;
+    float pre[hc_streams]{};
+    if (input_row < batch.rows) {
+        const auto* previous = batch.previous + (static_cast<size_t>(input_row) * hc_coefficients);
+#pragma unroll
+        for (int route = 0; route < hc_streams; ++route)
+            pre[route] = previous[route];
+    }
+    for (int column = first; column < end; column += mega_stage_steps * mega_step) {
+        load_wide_shifted_tiles(batch, weights, column, tiles);
         __syncthreads();
-        if (first_row + stat_row < batch.rows) {
-            const int row = first_row + stat_row;
-            const auto* pre = batch.previous + (static_cast<size_t>(row) * hc_coefficients);
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int c = (worker * mma_k) + pair + half;
-                float collapsed = 0.F;
+        for (int step = 0; step < mega_stage_steps; ++step) {
+            const auto& stage = tiles[step];
+            if (input_row < batch.rows) {
 #pragma unroll
-                for (int route = 0; route < hc_streams; ++route) {
-                    const float value = __uint_as_float(input[stat_row][(route * mega_step) + c]);
-                    residual_sq[half] = __fmaf_rn(value, value, residual_sq[half]);
-                    collapsed = __fmaf_rn(value, pre[route], collapsed);
+                for (int half = 0; half < 2; ++half) {
+                    const int c = (worker * mma_k) + pair + half;
+                    float collapsed = 0.F;
+#pragma unroll
+                    for (int route = 0; route < hc_streams; ++route) {
+                        const float value =
+                            __uint_as_float(stage.input[stat_row][(route * mega_step) + c]);
+                        residual_sq[half] = __fmaf_rn(value, value, residual_sq[half]);
+                        collapsed = __fmaf_rn(value, pre[route], collapsed);
+                    }
+                    const auto rounded = __float2bfloat16_rn(collapsed);
+                    layer_input[(input_row * hidden_width) + column + (step * mega_step) + c] =
+                        rounded;
+                    const float value = __bfloat162float(rounded);
+                    input_sq[half] = __fmaf_rn(value, value, input_sq[half]);
                 }
-                const auto rounded = __float2bfloat16_rn(collapsed);
-                layer_input[(row * hidden_width) + column + c] = rounded;
-                const float v = __bfloat162float(rounded);
-                input_sq[half] = __fmaf_rn(v, v, input_sq[half]);
             }
+            multiply_wide_tile(tile, stage.input, stage.weight, accum);
         }
-        multiply_wide_tile(tile, input, weight, accum);
         __syncthreads();
     }
     const float residual_sum = sinkhorn_sum<1>(residual_sq[0] + residual_sq[1]);

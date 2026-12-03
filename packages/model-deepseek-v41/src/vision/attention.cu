@@ -150,6 +150,70 @@ __device__ float probabilities(Word address, Mass& mass, int valid) {
     return correction;
 }
 
+__device__ float exp2_polynomial(float value) {
+    constexpr float bias = 12582912.0F;
+    const float bounded = fmaxf(value, -127.0F);
+    const float rounded = __fadd_rd(bounded, bias);
+    const float fraction = __fsub_rn(bounded, __fsub_rn(rounded, bias));
+    const float quadratic =
+        __fmaf_rn(0.077119089663028717041015625F, fraction, 0.227564394474029541015625F);
+    const float linear = __fmaf_rn(quadratic, fraction, 0.695146143436431884765625F);
+    const float polynomial = __fmaf_rn(linear, fraction, 1.0F);
+    return __uint_as_float((__float_as_uint(rounded) << 23U) + __float_as_uint(polynomial));
+}
+
+__device__ float reverse_probabilities(Word address, Mass& mass, int valid, bool first) {
+    Word scores[key_tile];
+    load<cute::SM100::TMEM::LOAD::SM100_TMEM_LOAD_32dp32b128x>(
+        address, scores, std::make_index_sequence<key_tile>{});
+    float probabilities[key_tile];
+    float maximum = mass.max;
+#pragma unroll
+    for (int i = 0; i < key_tile; ++i) {
+        probabilities[i] = i < valid ? __uint_as_float(scores[i]) : -CUDART_INF_F;
+        maximum = fmaxf(maximum, probabilities[i]);
+    }
+    float correction = 0.0F;
+    if (!first) {
+        const float delta = __fmul_rn(__fsub_rn(mass.max, maximum), scale_log2);
+        if (delta >= -8.0F) {
+            maximum = mass.max;
+            correction = 1.0F;
+        } else {
+            correction = exp2_approx(delta);
+        }
+    }
+    const float bias = -__fmul_rn(maximum, scale_log2);
+    Word packed[key_tile / 2];
+#pragma unroll
+    for (int i = 0; i < key_tile; ++i) {
+        const float value = __fmaf_rn(probabilities[i], scale_log2, bias);
+        const bool polynomial = i >= 32 && i < 96 && i % 16 >= 12;
+        probabilities[i] = polynomial ? exp2_polynomial(value) : exp2_approx(value);
+    }
+#pragma unroll
+    for (int i = 0; i < key_tile; i += 2) {
+        packed[i / 2] =
+            static_cast<Word>(__bfloat16_as_ushort(__float2bfloat16(probabilities[i]))) |
+            (static_cast<Word>(__bfloat16_as_ushort(__float2bfloat16(probabilities[i + 1]))) << 16);
+    }
+    probabilities[0] = __fadd_rn(__fmul_rn(mass.sum, correction), probabilities[0]);
+#pragma unroll
+    for (int i = 8; i < key_tile; i += 8) {
+#pragma unroll
+        for (int lane = 0; lane < 8; ++lane)
+            probabilities[lane] = __fadd_rn(probabilities[lane], probabilities[i + lane]);
+    }
+    const float even = __fadd_rn(__fadd_rn(probabilities[0], probabilities[2]),
+                                 __fadd_rn(probabilities[4], probabilities[6]));
+    const float odd = __fadd_rn(__fadd_rn(probabilities[1], probabilities[3]),
+                                __fadd_rn(probabilities[5], probabilities[7]));
+    mass = {maximum, __fadd_rn(even, odd)};
+    store(address, packed, std::make_index_sequence<key_tile / 2>{});
+    return correction;
+}
+
+template <bool Reverse>
 __global__ __launch_bounds__(tile_rows, 2) void attention_kernel(const Bf16* qkv, Bf16* out,
                                                                  int rows) {
     __shared__ Tile tile;
@@ -171,7 +235,9 @@ __global__ __launch_bounds__(tile_rows, 2) void attention_kernel(const Bf16* qkv
     const Word score_address = tile.address + ((static_cast<Word>(thread) / warp_size) << 21);
     const Word output_address = score_address + key_tile;
     Mass mass{-CUDART_INF_F, 0.0F};
-    for (int key = 0; key < rows; key += key_tile) {
+    const int last_key = ((rows - 1) / key_tile) * key_tile;
+    for (int block = 0; block < rows; block += key_tile) {
+        const int key = Reverse ? last_key - block : block;
         const int valid = min(key_tile, rows - key);
         const Bf16* k = qkv + (static_cast<size_t>(key) * qkv_width) + model_width + head;
         stage(k, &tile.kv[0][0], valid);
@@ -182,8 +248,10 @@ __global__ __launch_bounds__(tile_rows, 2) void attention_kernel(const Bf16* qkv
         }
         wait(tile, 0);
         stage(k + model_width, &tile.kv[0][0], valid);
-        const float correction = probabilities(score_address, mass, valid);
-        if (key != 0 && __any_sync(0xffffffffU, static_cast<int>(correction != 1.0F)) != 0) {
+        const bool first = block == 0;
+        const float correction = Reverse ? reverse_probabilities(score_address, mass, valid, first)
+                                         : probabilities(score_address, mass, valid);
+        if (!first && __any_sync(0xffffffffU, static_cast<int>(correction != 1.0F)) != 0) {
             Word values[head_width];
             load<cute::SM100::TMEM::LOAD::SM100_TMEM_LOAD_32dp32b64x>(
                 output_address, values, std::make_index_sequence<head_width>{});
@@ -194,7 +262,7 @@ __global__ __launch_bounds__(tile_rows, 2) void attention_kernel(const Bf16* qkv
         }
         __syncthreads();
         if (thread == 0) {
-            issue_value(tile, key != 0);
+            issue_value(tile, !first);
             commit(tile);
         }
         wait(tile, 1);
@@ -204,11 +272,19 @@ __global__ __launch_bounds__(tile_rows, 2) void attention_kernel(const Bf16* qkv
         output_address, values, std::make_index_sequence<head_width>{});
     if (query + thread < rows) {
         auto* result = out + (static_cast<size_t>(query + thread) * model_width) + head;
+        float reciprocal = 0.0F;
+        if constexpr (Reverse) {
+            asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(reciprocal) : "f"(mass.sum));
+        }
 #pragma unroll
         for (int col = 0; col < head_width; ++col) {
             const float score = __uint_as_float(values[col]);
             float normalized = 0.0F;
-            asm("div.full.f32 %0, %1, %2;" : "=f"(normalized) : "f"(score), "f"(mass.sum));
+            if constexpr (Reverse) {
+                normalized = __fmul_rn(score, reciprocal);
+            } else {
+                asm("div.full.f32 %0, %1, %2;" : "=f"(normalized) : "f"(score), "f"(mass.sum));
+            }
             result[col] = __float2bfloat16(normalized);
         }
     }
@@ -219,12 +295,15 @@ __global__ __launch_bounds__(tile_rows, 2) void attention_kernel(const Bf16* qkv
                      : "memory");
     }
 }
-
 }
 
 void attend(const Bf16* qkv, Bf16* out, int rows, cudaStream_t stream) {
     const dim3 grid((rows + tile_rows - 1) / tile_rows, heads);
-    attention_kernel<<<grid, tile_rows, 0, stream>>>(qkv, out, rows);
+    if (rows > 8 * key_tile) {
+        attention_kernel<true><<<grid, tile_rows, 0, stream>>>(qkv, out, rows);
+    } else {
+        attention_kernel<false><<<grid, tile_rows, 0, stream>>>(qkv, out, rows);
+    }
     check_cuda(cudaGetLastError(), "Attend DeepSeek vision patches");
 }
 

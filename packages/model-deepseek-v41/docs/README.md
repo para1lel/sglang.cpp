@@ -97,7 +97,11 @@ The expanded prompt and requested output share the 1,048,576-token context. `usa
 
 DEP prefix reuse compares the cache salt, token prefix, and each ordered image span's position and SHA-256 digest. The digest covers the patch grid dimensions and normalized patches for the single image frame. Pages before a changed image can still match. The first affected page and all later pages require the matching digest. Reuse stays on the owning rank. Check `usage.prompt_tokens_details.cached_tokens` and the per-rank DEP counters in `/metrics`. [Image digest](../src/media.cpp#L55-L68)<!-- prefix: "void hash_im" --> · [DEP page identity](../../sequence-cache/src/client/dep_page_cache.cpp#L36-L66)<!-- prefix: "uint64_t Dep" -->
 
+The vision tower uses native B200 attention. Above 1,024 vision patch rows, it visits key tiles in reverse order and normalizes them using arithmetic modeled on the pinned vLLM FlashAttention 4 backend. Shorter grids use the original kernel. [Vision attention dispatch](../src/vision/attention.cu#L300-L308)<!-- prefix: "void attend(" -->
+
 ## Verification
+
+In installed DEP4 serving, two cold image requests preserved the pinned vLLM B04 selected tokens. Against B04, the largest logprob difference among shared decoded alternatives fell from 3.24957 to 2.49992 nats for the corn JPEG. For the asymmetric PNG, it fell from 3.39897 to 2.09773 nats. The top-20 score gate remains open. The receipt is `artifacts/deepseek-v41-takeover-vision-attention/public-b04-fa4-02/comparison.json`, SHA-256 `64d2f7c67ec82b2fdf46d64540c1a0b73ec00313421e9cf0bc08424b1d572d82`.
 
 An earlier native text-serving build and install were checked with CUDA 13.4.92, GCC 15.3, Xmake 3.1.2, and NCCL 2.29.2. The installed server printed `--help` with the generated manifest. Startup rejected a manifest without the required `sglang.ops.cuda.deepseek.v41` provider.
 

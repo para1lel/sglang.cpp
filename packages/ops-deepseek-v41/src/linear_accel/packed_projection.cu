@@ -338,20 +338,22 @@ struct JoinedWeights {
     Bf16Projection second;
 };
 
-template <int Rows>
+template <int Rows, int Slices = 1>
 __global__ __launch_bounds__(threads) void project_pair(const __grid_constant__ TensorMaps maps,
                                                         const __grid_constant__ JoinedWeights pair,
                                                         Operands operands, int rows) {
     __shared__ Stage<Rows> buffers[stage_count<Rows>];
     __shared__ Pipeline pipeline;
-    const auto column = static_cast<int>(blockIdx.x) * columns;
+    const auto slice = static_cast<int>(blockIdx.x) % Slices;
+    const auto column = (static_cast<int>(blockIdx.x) / Slices) * columns;
     const bool first = column < pair.first.weight.rows;
     const auto projection = first ? pair.first : pair.second;
     const auto offset = first ? column : column - pair.first.weight.rows;
     const Tile tile{0, rows, offset, projection.weight.rows, 0, 1};
     const OperandMaps operands_maps{&maps.activations, first ? &maps.weights : &pair.second_map};
     operands.bf16 = static_cast<__nv_bfloat16*>(projection.output);
-    project_tile<Rows, false>(operands_maps, operands, projection.weight, tile, buffers, pipeline);
+    project_tile<Rows, false, false, Slices>(operands_maps, operands, projection.weight, tile,
+                                             buffers, pipeline, slice);
 }
 
 PFN_cuTensorMapEncodeTiled_v12000 get_encoder() {
@@ -484,7 +486,7 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
     return cudaGetLastError();
 }
 
-template <int Rows>
+template <int Rows, int Slices = 1>
 std::optional<cudaError_t> launch_pair(PrefillInput source, Bf16Projection first,
                                        Bf16Projection second, int rows, cudaStream_t stream) {
     static const auto encode = get_encoder();
@@ -504,6 +506,15 @@ std::optional<cudaError_t> launch_pair(PrefillInput source, Bf16Projection first
     }
     const auto blocks = (first.weight.rows / columns) + (second.weight.rows / columns);
     const Operands operands{source.packed, source.scales, nullptr, nullptr, nullptr};
+    if constexpr (Slices == 2) {
+        cudaLaunchAttribute attribute{};
+        attribute.id = cudaLaunchAttributeClusterDimension;
+        attribute.val.clusterDim = {Slices, 1, 1};
+        const cudaLaunchConfig_t config{
+            dim3(blocks * Slices), dim3(threads), 0, stream, &attribute, 1,
+        };
+        return cudaLaunchKernelEx(&config, project_pair<Rows, Slices>, maps, pair, operands, rows);
+    }
     project_pair<Rows><<<blocks, threads, 0, stream>>>(maps, pair, operands, rows);
     return cudaGetLastError();
 }
@@ -517,6 +528,10 @@ std::optional<cudaError_t> joined(const void* input, Bf16Projection first, Bf16P
     }
     if (rows <= 16) {
         return launch_pair<16>(source, first, second, rows, stream);
+    }
+    if (rows <= 32 && first.weight.rows == 1280 && second.weight.rows == 512 &&
+        first.weight.cols == 5120) {
+        return launch_pair<32, 2>(source, first, second, rows, stream);
     }
     return launch_pair<32>(source, first, second, rows, stream);
 }

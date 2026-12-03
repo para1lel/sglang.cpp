@@ -43,7 +43,7 @@ bool allows_device_verification(const Request& request) {
 
 bool allows_upper_prefill(const Request& request) {
     const auto& options = request.options;
-    return options.score_prompt == 0 && options.top_logits == 0 &&
+    return request.images.empty() && options.score_prompt == 0 && options.top_logits == 0 &&
            options.generated_top_logprobs < 0 && request.labels.empty();
 }
 

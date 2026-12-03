@@ -462,6 +462,47 @@ __device__ __forceinline__ void shifted_mix(const float* coefficients, float* mi
     }
 }
 
+__device__ __forceinline__ void shifted_mix_parallel(const float* coefficients, float* mix,
+                                                     int lane) {
+    constexpr unsigned active = 0xffffU;
+    const auto index = static_cast<unsigned>(lane);
+    const int row = static_cast<int>(index & ~3U);
+    const int column = static_cast<int>(index & 3U);
+    const auto row_value = [=](float value, int k) { return __shfl_sync(active, value, row + k); };
+    const auto column_value = [=](float value, int r) {
+        return __shfl_sync(active, value, (r * hc_streams) + column);
+    };
+    const float value = coefficients[8 + lane];
+    const float maximum = fmaxf(fmaxf(row_value(value, 0), row_value(value, 1)),
+                                fmaxf(row_value(value, 2), row_value(value, 3)));
+    const auto exp = shifted_exp(value - maximum);
+    const auto row_sum = [&](float x) {
+        return ((row_value(x, 0) + row_value(x, 1)) + row_value(x, 2)) + row_value(x, 3);
+    };
+    const auto column_sum = [&](float x) {
+        return (column_value(x, 0) + column_value(x, 1)) +
+               (column_value(x, 2) + column_value(x, 3));
+    };
+    float normalized = exp.fraction * exp.power;
+    normalized = __fmaf_rn(normalized, shifted_rcp(row_sum(normalized)), mix_epsilon);
+    normalized *= shifted_rcp(column_sum(normalized) + mix_epsilon);
+    for (int i = 1; i < sinkhorn_iterations; ++i) {
+        normalized *= shifted_rcp(row_sum(normalized) + mix_epsilon);
+        normalized *= shifted_rcp(column_sum(normalized) + mix_epsilon);
+    }
+    mix[8 + lane] = normalized;
+}
+
+__device__ __forceinline__ float2 shifted_unpack(uint32_t packed) {
+    const auto low = static_cast<uint16_t>(packed);
+    const auto high = static_cast<uint16_t>(packed >> 16U);
+    float2 result;
+    asm("cvt.f32.bf16 %0, %1;" : "=f"(result.x) : "h"(low));
+    asm("cvt.f32.bf16 %0, %1;" : "=f"(result.y) : "h"(high));
+    return result;
+}
+
+template <bool parallel>
 __global__ void shifted_finish(MhcPrenormBatch batch, MhcWeights weights, const float* parts) {
     __shared__ float totals[shifted_parts];
     __shared__ float coefficients[hc_coefficients];
@@ -489,15 +530,31 @@ __global__ void shifted_finish(MhcPrenormBatch batch, MhcWeights weights, const 
         const float sigmoid = shifted_rcp(fminf(__fmaf_rn(exp.fraction, exp.power, 1.F), 0x1p126F));
         mix[lane] = lane < 4 ? sigmoid + mix_epsilon : sigmoid * 2.F;
     }
-    if (lane == 8)
+    if constexpr (parallel) {
+        if (lane < 16)
+            shifted_mix_parallel(coefficients, mix, lane);
+    } else if (lane == 8) {
         shifted_mix(coefficients, mix);
+    }
     auto* input =
         static_cast<__nv_bfloat16*>(batch.input) + static_cast<size_t>(row * hidden_width);
     const auto* norm = static_cast<const __nv_bfloat16*>(weights.norm);
     const float inverse = rsqrtf((totals[hc_coefficients + 1] / hidden_width) + rms_epsilon);
-    for (int col = lane; col < hidden_width; col += static_cast<int>(blockDim.x))
-        input[col] = __float2bfloat16_rn((__bfloat162float(input[col]) * inverse) *
-                                         __bfloat162float(norm[col]));
+    if constexpr (parallel) {
+        auto* pairs = reinterpret_cast<__nv_bfloat162*>(input);
+        const auto* norm_pairs = reinterpret_cast<const uint32_t*>(norm);
+        for (int col = lane - warp_size; lane >= warp_size && col < hidden_width / 2;
+             col += 128 - warp_size) {
+            const auto value = shifted_unpack(packed_pair(input + static_cast<ptrdiff_t>(2 * col)));
+            const auto weight = shifted_unpack(norm_pairs[col]);
+            pairs[col] = __floats2bfloat162_rn((value.x * inverse) * weight.x,
+                                               (value.y * inverse) * weight.y);
+        }
+    } else {
+        for (int col = lane; col < hidden_width; col += static_cast<int>(blockDim.x))
+            input[col] = __float2bfloat16_rn((__bfloat162float(input[col]) * inverse) *
+                                             __bfloat162float(norm[col]));
+    }
 }
 
 constexpr int mega_parts = hc_coefficients + 2;
@@ -772,7 +829,10 @@ void TargetMhcPrenorm::shifted(const MhcWeights& weights, const MhcPrenormBatch&
     shifted_project<<<dim3(blocks, shifted_slices), shifted_warps * warp_size, 0, batch.stream>>>(
         batch, weights.projection, parts);
     check_cuda(cudaGetLastError(), "Project compact shifted DeepSeek mHC");
-    shifted_finish<<<batch.rows, 128, 0, batch.stream>>>(batch, weights, parts);
+    if (batch.rows == 6 || batch.rows == 12)
+        shifted_finish<true><<<batch.rows, 128, 0, batch.stream>>>(batch, weights, parts);
+    else
+        shifted_finish<false><<<batch.rows, 128, 0, batch.stream>>>(batch, weights, parts);
     check_cuda(cudaGetLastError(), "Normalize compact shifted DeepSeek mHC");
 }
 

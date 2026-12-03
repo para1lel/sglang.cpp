@@ -714,8 +714,8 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
         const cudaLaunchConfig_t config{
             dim3(grid.x * Slices, grid.y, grid.z), dim3(threads), 0, stream, &attribute, 1,
         };
-        return cudaLaunchKernelEx(&config, project<Rows, false, false, Slices>, maps, operands,
-                                  weight, rows);
+        return cudaLaunchKernelEx(&config, project<Rows, false, false, Slices, Stages>, maps,
+                                  operands, weight, rows);
     } else if (operands.bf16 == nullptr) {
         project<Rows, true, CompactOutput>
             <<<grid, threads, 0, stream>>>(maps, operands, weight, rows);
@@ -794,6 +794,14 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
     constexpr int output_input_width = 8192;
     if (rows <= 32 && groups == 1 && bf16 != nullptr && weight.rows == output_width &&
         weight.cols == output_input_width) {
+        constexpr int compact_output_stages = 8;
+        if (rows == 6) {
+            return launch_tile<8, false, 2, compact_output_stages>(operands, weight, shape, stream);
+        }
+        if (rows == 12) {
+            return launch_tile<16, false, 2, compact_output_stages>(operands, weight, shape,
+                                                                    stream);
+        }
         if (rows <= 8) {
             return launch_tile<8, false, 2>(operands, weight, shape, stream);
         }

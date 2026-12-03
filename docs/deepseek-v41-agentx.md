@@ -154,6 +154,16 @@ The default chat template expects 231 prompt tokens, including 189 image tokens.
 
 The 2026-12-03 installed Release probe returned 231 prompt tokens, 189 image positions, one completion token and zero cached tokens. The default template put its single generated token in `reasoning_content`. The broader image check stopped when a cached PNG repeat changed the greedy token. The request receipt is `artifacts/deepseek-v41-takeover-image-proof/live-final/requests.jsonl`, SHA-256 `9b6e2622325fd7a4f6a1074c1bd8193a2931ab47841d5c7d9e74f2aa3c893d4c`.
 
+#### Measured image requests
+
+The pinned vLLM B04 image run enabled vision and configured five DSpark draft steps. It captured top-20 scores on ranks 0 and 1. The scored probe disabled thinking for its one-token requests. The native `208ffe53c699` Release ran TP1/DP4/EP4 with default CUDA graphs and five configured DSpark steps. The comparison pairs the same ranks, images and cache phases. Only eight of the 18 pairs had matching replay geometry. B04 replayed 128 rows on hot hits, and native replayed 140.
+
+The selected token matched in 14 of 18 pairs. None of the pairs passed the score thresholds of 0.5 nats peak error, 0.25 nats mean error and 12 shared alternatives. On both ranks, the carrot JPEG selected token `15684` cold and on repeat. The short corn JPEG selected `77590` on both engines. An independent PNG selected `25002` cold and `10865` on repeat in both engines. The hot-minus-cold change in log odds for `10865` against `25002` was +0.5 nats on B04 and +2.125 nats on native. After JPEG-to-PNG substitution, B04 selected `540` then `10865`. Native selected `1187` then `540`.
+
+Both engines reported 0, 1,024, 256 and 1,024 cached tokens for the cold JPEG, its repeat, the PNG substitution and its repeat. The changed image preserved the text prefix before its span. Native also passed all 48 public Chat Completions and Responses HTTP, usage and cache-counter checks. Ten PNG repeat output-equality controls failed. These checks qualify cache accounting. Image score and repeat-output equivalence remain open.
+
+The native comparison is `artifacts/deepseek-v41-takeover-image-proof/live-208ffe53c699/pinned-phasewise.json`, SHA-256 `8d23906fdae4652c0f36e86e0446b9c8891897d050034dc1c97cfd3fc60758e1`. The same directory contains `public-requests.jsonl`, SHA-256 `3f001c4748ba7833e08e9144b8508c95ee010bcf02856c6cb2d0df78167dca0a`. B04's `pinned-k5-combined-04/launch.json` has SHA-256 `65866a6b5323743282716008dcd5f77f4ae416a1991857eb15dda7e9e4366a69`. Its image receipt is `artifacts/deepseek-v41-takeover-image-proof/pinned-k5-image-02/requests.jsonl`, SHA-256 `ccda09eb9316370351299486d6393e4aa594bc64ed3d6cefd47b804aac8d4e6e`.
+
 ### Preflight and replay
 
 Set `server_url` to `http://127.0.0.1:8000` for the reference or `http://127.0.0.1:17384` for native. Send a streaming probe to the selected URL before the fresh formal launch.
@@ -216,6 +226,10 @@ The three requests reported zero DSpark rounds.
 The launch candidate SHA-256 is `936d4a8c03b408f4ee166b846ad433fac325194150ed5e848c80b12dc331f271`. Its `combined-11-context/source.json` has SHA-256 `c1031359faf32058236ca1da0a440e0ee1db42c03ed1000d791182ba52be70ce`. The native launch receipt and the three request bodies, SSE streams, and counter snapshots are under `artifacts/deepseek-v41-serving/receipt-15-c11/`. The wire audit is `artifacts/deepseek-v41-numerics/c11-context-ladder-audit.json`, SHA-256 `f7c1e383a27be12072743c18363c8807f102299bd8fc32a0e23d29fe70441ce0`.
 
 These single-request text observations qualify native context generation and prefix reuse. Native C64 throughput and interactivity require the formal AgentX replay in this runbook.
+
+### Matched text diagnostics
+
+The official B04 K5 text probe recorded speculative rounds. It compared four text prompts against the pinned K0 non-speculative control. The selected token matched in 43 of 44 same-history positions. The top-20 score maps differed at all 44 positions. Each case stops at its first token divergence. The receipt is `artifacts/deepseek-v41-takeover-model/router-correction/pinned-k5-combined-04/comparison.json`, SHA-256 `662d101fdb0141abac595da73fc52930ce8da430977ab846a2df8a45eed756c0`.
 
 ## Measured vLLM reference baseline
 

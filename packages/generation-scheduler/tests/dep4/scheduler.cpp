@@ -42,8 +42,10 @@ struct Route {
 };
 
 struct Runtime {
-    explicit Runtime(char** paths, std::initializer_list<std::string> overrides =
-                                       std::initializer_list<std::string>());
+    explicit Runtime(
+        char** paths,
+        std::initializer_list<std::string> overrides = std::initializer_list<std::string>(),
+        std::string_view fixture_plan = "", std::string_view startup_error = "");
     Observer& observer() const;
     SglangSchedulerDepMetricsV1 metrics() const;
     uint64_t all_ranks_active_waves() const;
@@ -60,18 +62,27 @@ struct Runtime {
     int slot = 0;
 };
 
-Runtime::Runtime(char** paths, std::initializer_list<std::string> overrides) {
+Runtime::Runtime(char** paths, std::initializer_list<std::string> overrides,
+                 std::string_view fixture_plan, std::string_view startup_error) {
     std::vector<std::string> args{"generation-scheduler-dep4-check", "--service-warm-seconds=0"};
     args.insert(args.end(), overrides.begin(), overrides.end());
+    std::vector<std::string> fixture_args;
+    if (!fixture_plan.empty())
+        fixture_args.emplace_back(fixture_plan);
     const auto opened = runtime.apply(
         {
-            {paths[1], provider_name, provider_version},
+            {paths[1], provider_name, provider_version, std::move(fixture_args)},
             {paths[2], "generation-scheduler", "2.0.0"},
             {paths[3], "sequence-cache", "2.0.0"},
             {paths[4], "service-control", "1.0.0"},
             {paths[5], "telemetry", "1.0.0"},
         },
         std::move(args), "service-control");
+    if (!startup_error.empty()) {
+        require(!opened.applied && opened.error.find(startup_error) != std::string::npos,
+                "expected startup failure " + std::string(startup_error) + ": " + opened.error);
+        return;
+    }
     require(opened.applied, opened.error);
     const auto binding = runtime.resolve(SGLANG_GENERATION_SCHEDULER_CAPABILITY, "2.0.0");
     const auto observed = runtime.resolve(observer_name, provider_version);
@@ -555,7 +566,7 @@ void check_default(char** paths) {
                 start.max_active_per_rank == 24 &&
                 start.max_target_rows_per_rank == target_budget && start.rewind_rows == 140 &&
                 start.page_tokens == 256 && start.page_bytes == 227840 &&
-                start.page_capacity_per_rank == 56552 && start.max_waiting_per_rank == 64,
+                start.page_capacity_per_rank == fixture_pages && start.max_waiting_per_rank == 64,
             "native DEP defaults or 890-byte aligned persistent payload differ");
     check_locality(runtime, 140);
     check_load(runtime);
@@ -745,6 +756,30 @@ void check_media(char** paths) {
                    {.rank = 2, .expected_status = SGLANG_SCHEDULER_INVALID, .media = &invalid});
     runtime.close();
 }
+
+void check_cache_planning(char** paths) {
+    const Runtime missing_legacy(paths, {}, "legacy", "requires --dep-cache-pages");
+    const Runtime empty(paths, {}, "empty", "invalid cache capacity");
+    const Runtime changed(paths, {"--dep-cache-pages", "2"}, "changed", "invalid cache capacity");
+    const Runtime over_budget(paths, {"--dep-cache-pages", "3"}, "small",
+                              "fixture cache budget exceeded");
+
+    const std::initializer_list<std::string> legacy_flags{"--dep-cache-pages", "2"};
+    for (const std::string_view plan : {"small", "legacy"}) {
+        const auto flags = plan == "legacy" ? legacy_flags : std::initializer_list<std::string>();
+        Runtime runtime(paths, flags, plan);
+        require(runtime.metrics().page_capacity_per_rank == 2,
+                "scheduler did not expose the model's usable cache capacity");
+        runtime.submit(prompt({513, 660}),
+                       {.rank = 2, .expected_status = SGLANG_SCHEDULER_CAPACITY});
+        const auto expanded = prompt({257, 661});
+        const SglangModelMediaV1 media{expanded, {image_span({64, 64}, 1)}};
+        finish(runtime, runtime.submit(expanded, {.rank = 2, .media = &media}));
+        require(media.admitted && runtime.metrics().ranks[2].pinned_pages == 0,
+                "two-page media lease was lost on admission or leaked on retirement");
+        runtime.close();
+    }
+}
 }
 
 int main(int argc, char** argv) try {
@@ -763,6 +798,7 @@ int main(int argc, char** argv) try {
     check_rewind(argv, 141, {"--dep-prefix-rewind", "141"});
     check_rewind(argv, 257, {"--dep-prefix-rewind", "257"});
     check_capacity(argv);
+    check_cache_planning(argv);
     std::cout << "DEP4 routing, FCFS prefill, replay, admission and mailbox checks passed.\n";
     return 0;
 } catch (const std::exception& error) {

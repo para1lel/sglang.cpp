@@ -66,6 +66,8 @@ class DraftModel {
     void reset(int32_t lane);
     bool ready(int32_t lane, int32_t anchor_position) const;
     void record_context(std::span<const DraftContext> contexts);
+    void reserve_workspace();
+    size_t window_bytes() const noexcept;
     void prepare_graphs();
     DraftGraphStats graph_stats() const noexcept;
     static std::array<std::vector<DraftTokens>, dep_ranks>

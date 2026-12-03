@@ -59,7 +59,7 @@ constexpr auto profile = [](void*) -> const SglangModelProfileV1* {
 
 constexpr auto create = [](void* context, const SglangModelDepOptionsV1* options,
                            SglangModelBatchSessionV1** session, SglangErrorV1*) -> int {
-    if (options->max_lanes > 64)
+    if (options->max_lanes > 64 || options->page_capacity <= 0)
         return SGLANG_MODEL_INVALID;
     *session = new SglangModelBatchSessionV1{static_cast<Observer*>(context)};
     return SGLANG_MODEL_OK;
@@ -84,6 +84,22 @@ int fixture_error(SglangErrorV1* error, std::string_view message, int status) {
         std::copy_n(message.begin(), message_size, error->message);
         error->message[message_size] = '\0';
     }
+    return status;
+}
+
+int create_planned(void* context, SglangModelDepOptionsV1* options,
+                   SglangModelBatchSessionV1** session, SglangErrorV1* error) {
+    const auto plan = static_cast<const Observer*>(context)->cache_plan;
+    const int available = plan == CachePlan::small ? 2 : fixture_pages;
+    if (options->page_capacity > available)
+        return fixture_error(error, "fixture cache budget exceeded", SGLANG_MODEL_INVALID);
+    if (options->page_capacity == 0)
+        options->page_capacity = available;
+    const int status = create(context, options, session, error);
+    if (plan == CachePlan::empty)
+        options->page_capacity = 0;
+    if (plan == CachePlan::changed)
+        ++options->page_capacity;
     return status;
 }
 
@@ -229,9 +245,10 @@ constexpr SglangModelV1 make_model() noexcept {
     return api;
 }
 
-constexpr SglangModelDepBatchV1 make_batch() noexcept {
+constexpr SglangModelDepBatchV1 make_batch(bool legacy) noexcept {
     SglangModelDepBatchV1 api{};
-    api.base.struct_size = sizeof(api);
+    api.base.struct_size =
+        legacy ? offsetof(SglangModelDepBatchV1, session_create_dep_planned) : sizeof(api);
     api.base.backend = backend;
     api.base.session_create = [](void*, const SglangModelBatchOptionsV1*,
                                  SglangModelBatchSessionV1**,
@@ -264,15 +281,34 @@ constexpr SglangModelDepBatchV1 make_batch() noexcept {
     api.cancel_rank = retire;
     api.advance_wave = advance;
     api.media_spans = media_spans;
+    api.session_create_dep_planned = create_planned;
     return api;
 }
 
 constexpr auto model = make_model();
-constexpr auto batch = make_batch();
+constexpr auto batch = make_batch(false);
+constexpr auto legacy_batch = make_batch(true);
 
-constexpr auto start = [](const SglangHostV1*, const SglangPluginArgsV1*, void** instance,
-                          SglangErrorV1*) -> int {
-    *instance = new Observer;
+constexpr auto start = [](const SglangHostV1*, const SglangPluginArgsV1* args, void** instance,
+                          SglangErrorV1* error) -> int {
+    using Plan = std::pair<std::string_view, CachePlan>;
+    constexpr Plan plans[]{
+        {"small", CachePlan::small},
+        {"legacy", CachePlan::legacy},
+        {"empty", CachePlan::empty},
+        {"changed", CachePlan::changed},
+    };
+    auto plan = CachePlan::normal;
+    if (args->argc > 1) {
+        const auto* const found =
+            std::ranges::find(plans, std::string_view(args->argv[1]), &Plan::first);
+        if (found == std::end(plans))
+            return fixture_error(error, "unrecognized fixture cache plan", SGLANG_MODEL_INVALID);
+        plan = found->second;
+    }
+    auto* observer = new Observer;
+    observer->cache_plan = plan;
+    *instance = observer;
     return 0;
 };
 
@@ -284,7 +320,8 @@ constexpr auto stop = [](void* instance, SglangErrorV1*) -> int {
 constexpr auto resolve = [](void* instance, const char* name, SglangCapabilityV1* found,
                             SglangErrorV1*) -> int {
     const std::string_view requested(name);
-    const void* api = &batch;
+    const auto plan = static_cast<const Observer*>(instance)->cache_plan;
+    const void* api = plan == CachePlan::legacy ? &legacy_batch : &batch;
     if (requested == SGLANG_MODEL_CAPABILITY)
         api = &model;
     else if (requested == observer_name)

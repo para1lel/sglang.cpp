@@ -7,13 +7,7 @@
 namespace sglang::server {
 
 DepService::State::State(SchedulerProviders providers, const SchedulerOptions& options)
-    : providers(providers), options(options),
-      ranks{
-          DepRank(options.dep.page_capacity),
-          DepRank(options.dep.page_capacity),
-          DepRank(options.dep.page_capacity),
-          DepRank(options.dep.page_capacity),
-      },
+    : providers(providers), options(options), ranks{DepRank(0), DepRank(0), DepRank(0), DepRank(0)},
       worker([this] { run(); }) {
 }
 
@@ -61,8 +55,11 @@ void DepService::State::mark_all_cancelled() {
 
 void DepService::State::run() {
     try {
-        DepModel model(providers, options.dep);
+        auto model_options = options.dep;
+        DepModel model(providers, model_options);
         std::unique_lock lock(mutex);
+        const int capacity = model_options.page_capacity;
+        ranks = {DepRank(capacity), DepRank(capacity), DepRank(capacity), DepRank(capacity)};
         started = true;
         changed.notify_all();
         while (true) {
@@ -120,7 +117,7 @@ SglangSchedulerDepMetricsV1 DepService::State::dep_stats() const {
         options.dep_prefix_rewind,
         cache::dep_page_tokens,
         cache::dep_page_bytes,
-        options.dep.page_capacity,
+        ranks.front().cache.stats().capacity,
         options.dep_max_waiting,
         cache_epoch,
         waves,

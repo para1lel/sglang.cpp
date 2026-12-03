@@ -233,6 +233,10 @@ const SglangPluginV1 plugin{
 
 }
 
+size_t memory_budget(size_t capacity, double utilization) noexcept {
+    return static_cast<size_t>(static_cast<double>(capacity) * utilization);
+}
+
 Settings read_settings(const SglangPluginArgsV1& args) {
     Settings settings;
     if (const auto* value = std::getenv("SGLANG_DEEPSEEK_V41_FORCE_HOST_SAMPLING"))

@@ -7,6 +7,7 @@
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
+#include "sglang/model_deepseek_v41/detail/vision/kernels.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/dspark/model.h"
 #include "sglang/model_deepseek_v41/engram/engram.h"
@@ -765,6 +766,68 @@ TargetModel::TargetModel(const Checkpoint& checkpoint, const Tokenizer& tokenize
 }
 
 TargetModel::~TargetModel() = default;
+
+void TargetModel::allocate_pages(int32_t capacity) {
+    for (const auto& rank : state_->ranks)
+        rank->attention.allocate_pages(capacity);
+}
+
+void TargetModel::reserve_workspace(int32_t rows) {
+    for (const auto& rank : state_->ranks) {
+        const DeviceGuard guard(rank->device);
+        rank->select_workspace(false);
+        rank->reserve_compute(rows, {});
+        rank->attention.reserve_workspace(rows, rank->stream.get());
+        rank->scores.reserve(rank->device, target_prompt_score_rows);
+        if (rank->draft)
+            rank->draft->reserve_workspace();
+    }
+}
+
+void TargetModel::prepare_transport() {
+    std::array<SglangDepRankExchangeV1, dep_ranks> transfers{};
+    for (int rank = 0; rank < dep_ranks; ++rank) {
+        const auto& state = *state_->ranks[rank];
+        const DeviceGuard guard(state.device);
+        auto* const stream = state.stream.get();
+        const auto* input = static_cast<const uint8_t*>(state.work.input.data());
+        auto* output = static_cast<uint8_t*>(state.work.output.data());
+        check_cuda(cudaMemsetAsync(state.work.input.data(), 0, 1, stream),
+                   "Initialize DeepSeek DEP transport probe");
+        transfers[rank].stream = stream;
+        for (int peer = 0; peer < dep_ranks; ++peer) {
+            if (peer != rank)
+                transfers[rank].peers[peer] = {input, 1, output + peer, 1};
+        }
+    }
+    SglangErrorV1 error{};
+    if (state_->dep->exchange(state_->group, transfers.data(), &error) != 0 ||
+        state_->dep->quiesce(state_->group, &error) != 0)
+        throw std::runtime_error(error.message);
+}
+
+size_t TargetModel::workspace_reserve(TargetWorkspaceShape shape) const {
+    const auto count = static_cast<size_t>(shape.rows);
+    const auto lane_halo = 2 * static_cast<size_t>(shape.lanes) * (vision::max_image_rows - 1);
+    const auto retained = count + lane_halo;
+    constexpr auto cells = static_cast<size_t>(vision::max_image_rows - 2);
+    constexpr size_t patches = cells * vision::merge_edge * vision::merge_edge;
+    constexpr size_t intermediate =
+        std::max(patches * vision::mlp_width, cells * vision::merge_width);
+    constexpr size_t projection =
+        std::max(patches * (size_t{2} * vision::mlp_width), cells * hidden_width);
+    constexpr size_t vision_vectors = (patches * vision::model_width) + intermediate + projection;
+    constexpr size_t vision_rotary = patches * (vision::head_width / 2) * 2 * sizeof(float);
+    constexpr size_t vision_scratch = ((vision_vectors + 254) * sizeof(uint16_t)) + vision_rotary;
+    const size_t image_metadata = count * (sizeof(uint16_t) + sizeof(int32_t));
+    const size_t media = (retained * row_bytes) + vision_scratch + image_metadata;
+    const size_t history_bytes = count * sizeof(std::array<int32_t, 4>);
+    const size_t sampling = sizeof(PinnedSamples) + ordinary_sampling_tile_bytes(score_lanes);
+    const auto& weights = state_->ranks.front()->layers.front().weights;
+    const auto draft_rows = shape.lanes * draft_block_size;
+    return media + history_bytes + sampling +
+           ffn_workspace_upper_bound(weights, std::max(shape.rows, draft_rows));
+}
 
 std::array<TargetGraphRun, dep_ranks> TargetModel::prepare_decode_graphs(int32_t max_rows) {
     if (max_rows < 0 || max_rows > decode_buckets.back())

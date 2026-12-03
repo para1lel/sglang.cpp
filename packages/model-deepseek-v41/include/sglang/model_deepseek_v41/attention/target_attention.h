@@ -49,6 +49,8 @@ class TargetAttention {
     TargetAttention(TargetAttention&&) = delete;
     TargetAttention& operator=(TargetAttention&&) = delete;
 
+    void allocate_pages(int32_t capacity);
+    void reserve_workspace(int32_t rows, cudaStream_t stream);
     void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream, int32_t graph_rows = 0);
     uint64_t graph_generation() const noexcept;
     const int32_t* positions() const noexcept;

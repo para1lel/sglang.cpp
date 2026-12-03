@@ -77,7 +77,7 @@ void read_option(SchedulerOptions& options, const SglangPluginArgsV1& args, int&
     }
     const auto read = [&](int min, int max) { return read_integer(value(), {name, {}, min, max}); };
     if (name == "--dep-cache-pages")
-        options.dep.page_capacity = read(1, dimension_limit / SGLANG_MODEL_DEP_PAGE_TOKENS);
+        options.dep.page_capacity = read(0, SGLANG_MODEL_DEP_MAX_PAGES);
     if (name == "--dep-max-active")
         options.dep.max_lanes = read(1, 24);
     if (name == "--dep-max-target-rows")
@@ -92,10 +92,9 @@ void read_option(SchedulerOptions& options, const SglangPluginArgsV1& args, int&
 }
 
 SchedulerOptions parse_scheduler_options(const SglangPluginArgsV1& arguments) {
-    constexpr int page_capacity = (12ULL << 30) / SGLANG_MODEL_DEP_PAGE_BYTES;
     SchedulerOptions options{
         .config = {},
-        .dep = {SGLANG_MODEL_DEP_PAGE_TOKENS, page_capacity, 24, 32768, 5, 0},
+        .dep = {SGLANG_MODEL_DEP_PAGE_TOKENS, 0, 24, 32768, 5, 0},
         .dep_prefix_rewind = 140,
         .dep_max_waiting = 64,
         .frontend_explicit = false,

@@ -821,6 +821,23 @@ void DraftModel::record_context(std::span<const DraftContext> contexts) {
     state_->record(contexts);
 }
 
+void DraftModel::reserve_workspace() {
+    const DeviceGuard guard(state_->device);
+    const size_t lanes = state_->context.size();
+    constexpr size_t max_batched_context_rows_per_lane = 7;
+    const auto rows = std::max(size_t{draft_window}, lanes * max_batched_context_rows_per_lane);
+    state_->context_work.reserve(state_->device, rows, true);
+    state_->wave.reserve(state_->device, lanes);
+    state_->verification.reserve(state_->device, lanes);
+}
+
+size_t DraftModel::window_bytes() const noexcept {
+    size_t bytes = 0;
+    for (const auto& stage : state_->stages)
+        bytes += stage.ring.size();
+    return bytes;
+}
+
 void DraftModel::prepare_graphs() {
     const DeviceGuard guard(state_->device);
     state_->prepare_graphs();

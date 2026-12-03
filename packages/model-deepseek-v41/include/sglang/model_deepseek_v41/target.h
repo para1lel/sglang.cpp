@@ -47,6 +47,13 @@ struct TargetGraphRun {
     uint32_t resident_segments = 0;
 };
 
+inline constexpr int32_t target_prompt_score_rows = 128;
+
+struct TargetWorkspaceShape {
+    int32_t rows;
+    int32_t lanes;
+};
+
 class TargetModel {
   public:
     TargetModel(const Checkpoint& checkpoint, const Tokenizer& tokenizer,
@@ -59,6 +66,10 @@ class TargetModel {
     TargetModel(TargetModel&&) = delete;
     TargetModel& operator=(TargetModel&&) = delete;
 
+    void allocate_pages(int32_t capacity);
+    void reserve_workspace(int32_t rows);
+    void prepare_transport();
+    size_t workspace_reserve(TargetWorkspaceShape shape) const;
     std::array<TargetGraphRun, dep_ranks> prepare_decode_graphs(int32_t max_rows);
     std::array<TargetGraphRun, dep_ranks>
     forward(const std::array<TargetRankBatch, dep_ranks>& batches, bool pure_decode_graph = false);

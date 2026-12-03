@@ -496,6 +496,27 @@ void forward_chunk(const SglangDepV1& dep, SglangDepGroupV1* group,
 }
 }
 
+size_t ffn_workspace_upper_bound(const FfnWeights& weights, int32_t rows) {
+    const auto count = static_cast<size_t>(rows);
+    const auto outbound = std::min(count, static_cast<size_t>(chunk_rows)) * weights.top_k;
+    const auto incoming = outbound * dep_ranks;
+    constexpr size_t granularity = 512;
+    const auto storage_rows = ((incoming + granularity - 1) / granularity) * granularity;
+    const auto width = static_cast<size_t>(weights.shared.gate.rows);
+    const auto jobs = (incoming / expert_tile_rows) + weights.local_experts;
+    constexpr size_t max_router_splits = 8;
+    const size_t router = count * weights.router.rows * max_router_splits * sizeof(float);
+    const size_t route = count * weights.top_k * (sizeof(int32_t) + sizeof(float));
+    const size_t indices =
+        (((2 * outbound) + incoming) * sizeof(int32_t)) + (jobs * sizeof(ExpertTile));
+    const size_t packets = (outbound + (2 * storage_rows)) * row_bytes;
+    const size_t row_intermediates = sizeof(float) + (2 * width * sizeof(__nv_bfloat16));
+    const size_t intermediates = storage_rows * row_intermediates;
+    return std::max(router, small_target_gate::scratch_bytes(16)) + route + indices + packets +
+           intermediates + packed_bytes(storage_rows, hidden_width) +
+           packed_bytes(storage_rows, width);
+}
+
 void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
     auto& ws = *rank.workspace;
     const auto& weights = *rank.weights;

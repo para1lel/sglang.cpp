@@ -192,6 +192,8 @@ struct TargetAttentionState {
     TargetAttentionState(const RankWeights& weights, const Operators& ops, int32_t active_slots,
                          int32_t page_tokens, int32_t page_capacity);
 
+    void allocate_pages(int32_t capacity);
+    void reserve_workspace(int32_t rows, cudaStream_t stream);
     void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream, int32_t graph_rows);
     void reserve_decode_metadata(int32_t rows);
     void append(const AttentionLane& lane);

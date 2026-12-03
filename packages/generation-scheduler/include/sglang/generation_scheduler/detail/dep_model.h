@@ -17,7 +17,7 @@ using DepSteps = std::array<std::array<DepStep, decoder_batch_max_lanes>, SGLANG
 
 class DepModel {
   public:
-    DepModel(SchedulerProviders providers, const SglangModelDepOptionsV1& options);
+    DepModel(SchedulerProviders providers, SglangModelDepOptionsV1& options);
     ~DepModel();
     DepModel(const DepModel&) = delete;
     DepModel& operator=(const DepModel&) = delete;

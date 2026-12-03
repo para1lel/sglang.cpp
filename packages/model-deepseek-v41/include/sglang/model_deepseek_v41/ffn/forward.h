@@ -71,6 +71,7 @@ struct FfnRank {
 
 FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank,
                     const Operators* operators = nullptr);
+size_t ffn_workspace_upper_bound(const FfnWeights& weights, int32_t rows);
 void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,
                  const std::array<FfnRank, dep_ranks>& ranks);
 

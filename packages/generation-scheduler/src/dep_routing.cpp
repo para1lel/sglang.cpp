@@ -3,6 +3,7 @@
 #include "sglang/generation_scheduler/detail/batch_abi.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <stdexcept>
 #include <tuple>
@@ -108,7 +109,9 @@ void read_media_spans(SchedulerProviders providers, DepService::Job& job) {
         return;
     const auto& model = providers.model;
     const auto& api = *static_cast<const SglangModelDepBatchV1*>(model.api);
-    if (api.base.struct_size < sizeof(SglangModelDepBatchV1) || api.media_spans == nullptr)
+    constexpr auto media_end =
+        offsetof(SglangModelDepBatchV1, media_spans) + sizeof(SglangModelDepBatchV1::media_spans);
+    if (api.base.struct_size < media_end || api.media_spans == nullptr)
         throw std::invalid_argument("Model DEP batch provider does not accept prepared media");
     const auto& tokens = prompt.prompt;
     if (prompt.expanded_tokens != 0 && prompt.expanded_tokens != tokens.size())

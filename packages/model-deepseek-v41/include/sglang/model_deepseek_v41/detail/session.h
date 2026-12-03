@@ -86,12 +86,16 @@ class Session {
     void cancel(int32_t rank, int32_t lane);
     int advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1> plans,
                 SglangModelDepStepSinkV1 sink, void* context, SglangErrorV1* error);
+    int32_t page_capacity() const noexcept;
+    size_t reserved_workspace() const noexcept;
     size_t device_bytes() const noexcept;
     bool available() const noexcept;
     void quiesce();
 
   private:
     void prepare_graphs();
+    void plan_cache();
+    void fit_cache_pages(size_t workspace, bool automatic);
     void prepare_rank(RankWave& wave, const SglangModelDepRankPlanV1& plan, DraftModel* draft);
     static void build_rows(RankWave& wave, bool allow_trim);
     void score_prompt(int32_t rank, const WaveLane& lane);
@@ -120,6 +124,7 @@ class Session {
     SglangModelDepOptionsV1 options_;
     Group group_;
     TargetModel model_;
+    size_t workspace_reserve_ = 0;
     std::array<std::vector<std::optional<Request>>, dep_ranks> requests_;
     std::array<RankWave, dep_ranks> waves_;
     std::array<bool, dep_ranks> first_wave_reported_{};

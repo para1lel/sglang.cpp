@@ -14,6 +14,7 @@ typedef struct SglangModelDepMediaSpanV1 SglangModelDepMediaSpanV1;
 
 #define SGLANG_MODEL_DEP_RANKS INT32_C(4)
 #define SGLANG_MODEL_DEP_PAGE_TOKENS INT32_C(256)
+#define SGLANG_MODEL_DEP_MAX_PAGES (INT32_MAX / SGLANG_MODEL_DEP_PAGE_TOKENS)
 #define SGLANG_MODEL_DEP_PAGE_BYTES INT32_C(227840)
 #define SGLANG_MODEL_DEP_PREFILL INT32_C(0)
 #define SGLANG_MODEL_DEP_DECODE INT32_C(1)
@@ -83,5 +84,7 @@ struct SglangModelDepBatchV1 {
     uint64_t capabilities;
     int (*media_spans)(void*, const SglangModelMediaV1*, SglangModelTokensV1,
                        SglangModelDepMediaSpanSinkV1, void*, SglangErrorV1*);
+    int (*session_create_dep_planned)(void*, SglangModelDepOptionsV1*, SglangModelBatchSessionV1**,
+                                      SglangErrorV1*);
 };
 #endif

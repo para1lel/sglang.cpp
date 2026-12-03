@@ -105,21 +105,74 @@ TargetAttentionState::TargetAttentionState(const RankWeights& weights, const Ope
     for (int32_t owner = 0; owner < static_cast<int32_t>(owners.size()); ++owner) {
         auto& cache = owners[owner];
         cache.page_rows = page_tokens / cache_ratio(owner);
-        const auto rows = static_cast<size_t>(page_capacity) * cache.page_rows;
-        cache.global.reserve(device, rows * global_row_bytes);
-        cache.keys.reserve(device, rows * index_row_bytes);
         if (cache_ratio(owner) == 2) {
             const auto bytes = cursors.size() * head_width * sizeof(float);
             cache.saved.reserve(device, bytes);
             cache.saved_gates.reserve(device, bytes);
         }
     }
+    allocate_pages(capacity);
     ring.reserve(device, cursors.size() * target_layers * attention_window * swa_row_bytes);
     const auto coefficients = rotary_frequencies();
     rope_frequencies.reserve(device, sizeof(coefficients));
     check_cuda(cudaMemcpy(rope_frequencies.data(), coefficients.data(), sizeof(coefficients),
                           cudaMemcpyHostToDevice),
                "Initialize target rotary frequencies");
+}
+
+void TargetAttentionState::allocate_pages(int32_t capacity) {
+    const DeviceGuard guard(device);
+    if (capacity < page_capacity) {
+        for (auto& cache : owners) {
+            cache.global = {};
+            cache.keys = {};
+        }
+    }
+    for (auto& cache : owners) {
+        const auto rows = static_cast<size_t>(capacity) * cache.page_rows;
+        cache.global.reserve(device, rows * global_row_bytes);
+        cache.keys.reserve(device, rows * index_row_bytes);
+    }
+    page_capacity = capacity;
+}
+
+void TargetAttentionState::reserve_workspace(int32_t rows, cudaStream_t stream) {
+    const DeviceGuard guard(device);
+    const auto capacity = static_cast<size_t>(rows);
+    const size_t lanes = cursors.size();
+    const size_t pages = (static_cast<size_t>(max_positions - 1) / page_tokens) + 1;
+    const auto windows = std::min(capacity, lanes * attention_window);
+    const auto tails = std::min(capacity, lanes * 4);
+    plan.pad_decode(rows);
+    plan.window_sources.host.resize(windows);
+    plan.tail_sources.host.resize(tails);
+    plan.legacy_sparse_rows = rows;
+    reserve();
+    plan.reset();
+
+    plan.positions.device.reserve(device, capacity * sizeof(int32_t));
+    plan.pages.device.reserve(device, lanes * pages * sizeof(int32_t));
+    for (auto& spans : plan.spans)
+        spans.device.reserve(device, capacity * sizeof(QuerySpan));
+    for (auto& emission : plan.emissions) {
+        emission.positions.device.reserve(device, capacity * sizeof(int32_t));
+        emission.slots.device.reserve(device, capacity * sizeof(int64_t));
+    }
+    plan.pairs.device.reserve(device, capacity * sizeof(PairEmission));
+    plan.window_sources.device.reserve(device, windows * sizeof(int32_t));
+    plan.tail_sources.device.reserve(device, tails * sizeof(int32_t));
+    plan.window_commit_sources.device.reserve(device, windows * sizeof(int32_t));
+    plan.window_commit_slots.device.reserve(device, windows * sizeof(int64_t));
+    plan.tail_commit_sources.device.reserve(device, lanes * sizeof(int32_t));
+    plan.tail_commit_slots.device.reserve(device, lanes * sizeof(int64_t));
+    cut_spans.device.reserve(device, capacity * sizeof(QuerySpan));
+    upper.positions.device.reserve(device, capacity * sizeof(int32_t));
+    upper.spans[0].device.reserve(device, capacity * sizeof(QuerySpan));
+    upper.window_sources.device.reserve(device, windows * sizeof(int32_t));
+    if (wide_projection.enabled(rows)) {
+        wide_projection.reserve();
+        wide_projection.prepare(wide_weights, stream);
+    }
 }
 
 void TargetAttentionState::reserve() {
@@ -251,6 +304,14 @@ TargetAttention::TargetAttention(const RankWeights& weights, const Operators& op
 }
 
 TargetAttention::~TargetAttention() = default;
+
+void TargetAttention::allocate_pages(int32_t capacity) {
+    state_->allocate_pages(capacity);
+}
+
+void TargetAttention::reserve_workspace(int32_t rows, cudaStream_t stream) {
+    state_->reserve_workspace(rows, stream);
+}
 
 void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream,
                               int32_t graph_rows) {

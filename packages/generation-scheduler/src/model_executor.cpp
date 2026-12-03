@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <cstddef>
 #include <future>
 #include <span>
 #include <stdexcept>
@@ -351,7 +352,7 @@ int read_identity(void* context, SglangStringV1 identity) noexcept {
 }
 
 struct DepModel::State {
-    State(SchedulerProviders providers, const SglangModelDepOptionsV1& options);
+    State(SchedulerProviders providers, SglangModelDepOptionsV1& options);
 
     const SglangModelDepBatchV1* api;
     const void* model_instance;
@@ -360,19 +361,33 @@ struct DepModel::State {
     std::unique_ptr<SglangModelBatchSessionV1, void (*)(SglangModelBatchSessionV1*)> session;
 };
 
-DepModel::State::State(SchedulerProviders providers, const SglangModelDepOptionsV1& options)
+DepModel::State::State(SchedulerProviders providers, SglangModelDepOptionsV1& options)
     : api(static_cast<const SglangModelDepBatchV1*>(providers.model.api)),
       model_instance(providers.model_instance), session(nullptr, api->base.session_release) {
     SglangModelBatchSessionV1* handle = nullptr;
     SglangErrorV1 error{};
-    check_model_status(api->session_create_dep(providers.model.context, &options, &handle, &error),
-                       error);
+    constexpr auto planned_end = offsetof(SglangModelDepBatchV1, session_create_dep_planned) +
+                                 sizeof(SglangModelDepBatchV1::session_create_dep_planned);
+    auto resolved = options;
+    const bool has_planner =
+        api->base.struct_size >= planned_end && api->session_create_dep_planned != nullptr;
+    if (!has_planner && resolved.page_capacity == 0)
+        throw std::invalid_argument("Model DEP batch provider requires --dep-cache-pages");
+    const int status =
+        has_planner
+            ? api->session_create_dep_planned(providers.model.context, &resolved, &handle, &error)
+            : api->session_create_dep(providers.model.context, &resolved, &handle, &error);
+    session.reset(handle);
+    check_model_status(status, error);
     if (handle == nullptr)
         throw std::runtime_error("Model DEP batch provider returned no session");
-    session.reset(handle);
+    if (resolved.page_capacity <= 0 || resolved.page_capacity > SGLANG_MODEL_DEP_MAX_PAGES ||
+        (options.page_capacity != 0 && resolved.page_capacity != options.page_capacity))
+        throw std::runtime_error("Model DEP batch provider returned an invalid cache capacity");
+    options.page_capacity = resolved.page_capacity;
 }
 
-DepModel::DepModel(SchedulerProviders providers, const SglangModelDepOptionsV1& options)
+DepModel::DepModel(SchedulerProviders providers, SglangModelDepOptionsV1& options)
     : state_(std::make_unique<State>(providers, options)) {
 }
 

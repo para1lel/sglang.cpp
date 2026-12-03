@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sglang/decoder.h"
 #include "sglang/decoder_constraint.h"
 #include "sglang/model_dep_batch_api.h"
 #include "sglang/model_deepseek_v41/checkpoint.h"
@@ -8,6 +9,7 @@
 
 #include <array>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -22,7 +24,7 @@ struct Settings {
     std::filesystem::path checkpoint = "/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash";
     int32_t device = 0;
     int32_t draft_steps = 5;
-    double utilization = 1.0;
+    double utilization = decoder_default_gpu_memory_utilization;
     bool model_sampling = true;
     bool trace_batches = false;
     bool force_host_sampling = false;
@@ -43,6 +45,9 @@ struct Runtime {
     std::string generation_defaults;
     SglangModelProfileV1 profile{};
     uint64_t startup;
+    std::mutex session_mutex;
+    size_t cache_bytes = 0;
+    size_t workspace_reserved = 0;
 };
 
 struct NativeConstraint {
@@ -52,6 +57,7 @@ struct NativeConstraint {
 };
 
 const NativeConstraint& native_constraint(const SglangModelConstraintV1* handle) noexcept;
+size_t memory_budget(size_t capacity, double utilization) noexcept;
 Settings read_settings(const SglangPluginArgsV1& args);
 SglangStringV1 bytes(std::string_view value) noexcept;
 std::string_view view(SglangStringV1 value) noexcept;

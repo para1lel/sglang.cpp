@@ -14,7 +14,24 @@ namespace sglang::deepseek_v41 {
 namespace {
 
 constexpr int verifier_rows = draft_block_size + 1;
-constexpr int score_rows = 128;
+constexpr size_t driver_headroom = size_t{2} * 1024 * 1024 * 1024;
+
+struct DeviceMemory {
+    size_t capacity = 0;
+    size_t free = 0;
+};
+
+DeviceMemory device_memory(int device) {
+    const DeviceGuard guard(device);
+    DeviceMemory memory;
+    check_cuda(cudaMemGetInfo(&memory.free, &memory.capacity), "Read DeepSeek device memory");
+    return memory;
+}
+
+size_t allocation_ceiling(size_t capacity, double utilization) noexcept {
+    return std::min(memory_budget(capacity, utilization),
+                    capacity - std::min(capacity, driver_headroom));
+}
 
 bool allows_device_verification(const Request& request) {
     const auto& options = request.options;
@@ -44,10 +61,7 @@ void trace_verification(uint64_t wave_id, int32_t rank, const RankWave& wave) {
 
 void report_memory(const Runtime& runtime, int rank, const char* phase, size_t rows,
                    const SglangModelDepOptionsV1& options, const AttentionMemory& attention) {
-    const DeviceGuard guard(runtime.devices[rank]);
-    size_t free = 0;
-    size_t capacity = 0;
-    check_cuda(cudaMemGetInfo(&free, &capacity), "Read DeepSeek device memory");
+    const auto [capacity, free] = device_memory(runtime.devices[rank]);
     const size_t cache = size_t{SGLANG_MODEL_DEP_PAGE_BYTES} * options.page_capacity;
     std::cerr << ("DeepSeek-V4.1-Flash rank=" + std::to_string(rank) + " phase=" + phase +
                   " target_rows=" + std::to_string(rows) +
@@ -63,18 +77,15 @@ void report_memory(const Runtime& runtime, int rank, const char* phase, size_t r
 
 std::array<size_t, dep_ranks> free_graph_memory(const Runtime& runtime) {
     std::array<size_t, dep_ranks> free{};
-    for (int rank = 0; rank < dep_ranks; ++rank) {
-        const DeviceGuard guard(runtime.devices[rank]);
-        size_t capacity = 0;
-        check_cuda(cudaMemGetInfo(&free[rank], &capacity), "Read DeepSeek graph memory");
-    }
+    for (int rank = 0; rank < dep_ranks; ++rank)
+        free[rank] = device_memory(runtime.devices[rank]).free;
     return free;
 }
 
 SglangModelDepOptionsV1 validate_options(const Runtime& runtime,
                                          const SglangModelDepOptionsV1& options) {
-    if (options.page_tokens != SGLANG_MODEL_DEP_PAGE_TOKENS || options.page_capacity < 1 ||
-        options.page_capacity > INT32_MAX / options.page_tokens || options.max_lanes < 1 ||
+    if (options.page_tokens != SGLANG_MODEL_DEP_PAGE_TOKENS || options.page_capacity < 0 ||
+        options.page_capacity > SGLANG_MODEL_DEP_MAX_PAGES || options.max_lanes < 1 ||
         options.max_lanes > lane_limit || options.max_target_rows < 1 ||
         options.max_target_rows > row_limit ||
         (options.mtp_steps != 0 && options.mtp_steps != draft_block_size) ||
@@ -169,15 +180,107 @@ void Group::quiesce() const {
 Session::Session(Runtime& runtime, const SglangModelDepOptionsV1& options)
     : runtime_(runtime), options_(validate_options(runtime, options)), group_(runtime),
       model_(runtime.checkpoint, runtime.tokenizer, runtime.operators, runtime.dep, group_.get(),
-             options_.max_lanes, options_.page_tokens, options_.page_capacity,
-             options_.max_target_rows, options_.mtp_steps != 0),
-      seed_(std::random_device{}()), bytes_(model_.device_bytes()) {
+             options_.max_lanes, options_.page_tokens, 1, options_.max_target_rows,
+             options_.mtp_steps != 0),
+      seed_(std::random_device{}()), bytes_(0) {
     for (auto& rank : requests_)
         rank.resize(options_.max_lanes);
-    if (options_.cuda_graphs != 0)
-        prepare_graphs();
+    plan_cache();
     for (int rank = 0; rank < dep_ranks; ++rank)
         report_memory(runtime_, rank, "ready", 0, options_, model_.attention_memory(rank));
+}
+
+void Session::plan_cache() {
+    model_.reserve_workspace(options_.max_target_rows);
+    model_.prepare_transport();
+    workspace_reserve_ = model_.workspace_reserve({options_.max_target_rows, options_.max_lanes});
+    const int32_t graph_rows =
+        std::min(options_.max_target_rows, options_.max_lanes * (options_.mtp_steps + 1));
+    if (options_.cuda_graphs != 0) {
+        model_.prepare_decode_graphs(graph_rows);
+        for (auto* draft : model_.draft()) {
+            if (draft != nullptr)
+                draft->prepare_graphs();
+        }
+    }
+    model_.synchronize();
+
+    const int32_t requested = options_.page_capacity;
+    const size_t page_bytes = SGLANG_MODEL_DEP_PAGE_BYTES;
+    const size_t workspace = workspace_reserve_ + runtime_.workspace_reserved;
+    size_t safe_pages = SGLANG_MODEL_DEP_MAX_PAGES;
+    std::array<size_t, dep_ranks> rank_pages{};
+    for (int rank = 0; rank < dep_ranks; ++rank) {
+        const auto memory = device_memory(runtime_.devices[rank]);
+        const size_t ceiling = allocation_ceiling(memory.capacity, runtime_.settings.utilization);
+        const size_t fixed = memory.capacity - memory.free - page_bytes;
+        const size_t room = ceiling - std::min(ceiling, fixed);
+        rank_pages[rank] = (room - std::min(room, workspace)) / page_bytes;
+        safe_pages = std::min(rank_pages[rank], safe_pages);
+    }
+    if (safe_pages == 0 || static_cast<size_t>(requested) > safe_pages) {
+        throw std::invalid_argument("DeepSeek GPU memory budget allows " +
+                                    std::to_string(safe_pages) + " DEP pages per rank, requested " +
+                                    std::to_string(requested));
+    }
+    options_.page_capacity = requested == 0 ? static_cast<int32_t>(safe_pages) : requested;
+    fit_cache_pages(workspace, requested == 0);
+
+    const auto drafts = model_.draft();
+    for (int rank = 0; rank < dep_ranks; ++rank) {
+        const auto memory = device_memory(runtime_.devices[rank]);
+        const size_t budget = memory_budget(memory.capacity, runtime_.settings.utilization);
+        const size_t ceiling = allocation_ceiling(memory.capacity, runtime_.settings.utilization);
+        const auto attention = model_.attention_memory(rank);
+        const size_t cache = attention.global_index_pages;
+        const size_t used = memory.capacity - memory.free;
+        if (cache != static_cast<size_t>(options_.page_capacity) * page_bytes || used > ceiling ||
+            workspace > ceiling - used)
+            throw std::runtime_error("DeepSeek DEP page allocation exceeds the GPU memory budget");
+        const size_t draft = drafts[rank] == nullptr ? 0 : drafts[rank]->window_bytes();
+        std::cerr << ("DeepSeek-V4.1-Flash rank=" + std::to_string(rank) +
+                      " phase=cache-plan requested_pages=" + std::to_string(requested) +
+                      " page_capacity=" + std::to_string(options_.page_capacity) +
+                      " safe_pages=" + std::to_string(rank_pages[rank]) +
+                      " page_bytes=" + std::to_string(page_bytes) +
+                      " hbm_capacity_bytes=" + std::to_string(memory.capacity) +
+                      " hbm_budget_bytes=" + std::to_string(budget) +
+                      " allocation_ceiling_bytes=" + std::to_string(ceiling) +
+                      " ceiling_residual_bytes=" + std::to_string(ceiling - used - workspace) +
+                      " fixed_bytes=" + std::to_string(used - cache) +
+                      " workspace_reserve_bytes=" + std::to_string(workspace) +
+                      " driver_headroom_bytes=" + std::to_string(driver_headroom) +
+                      " cache_bytes=" + std::to_string(cache) +
+                      " swa_ring_bytes=" + std::to_string(attention.swa_ring) +
+                      " draft_window_bytes=" + std::to_string(draft) +
+                      " hbm_free_bytes=" + std::to_string(memory.free) + '\n');
+    }
+    bytes_.store(model_.device_bytes());
+}
+
+void Session::fit_cache_pages(size_t workspace, bool automatic) {
+    const size_t page_bytes = SGLANG_MODEL_DEP_PAGE_BYTES;
+    for (;;) {
+        if (options_.cuda_graphs != 0)
+            model_.prepare_decode_graphs(0);
+        model_.allocate_pages(options_.page_capacity);
+        if (options_.cuda_graphs != 0)
+            prepare_graphs();
+
+        size_t excess = 0;
+        for (int rank = 0; rank < dep_ranks; ++rank) {
+            const auto memory = device_memory(runtime_.devices[rank]);
+            const auto ceiling = allocation_ceiling(memory.capacity, runtime_.settings.utilization);
+            const auto used = memory.capacity - memory.free + workspace;
+            excess = std::max(excess, used - std::min(ceiling, used));
+        }
+        if (excess == 0)
+            return;
+        const size_t reduce = (excess + page_bytes - 1) / page_bytes;
+        if (!automatic || reduce >= static_cast<size_t>(options_.page_capacity))
+            throw std::invalid_argument("DeepSeek DEP pages exceed the GPU memory budget");
+        options_.page_capacity -= static_cast<int32_t>(reduce);
+    }
 }
 
 void Session::prepare_graphs() {
@@ -368,10 +471,10 @@ void Session::score_prompt(int32_t rank, const WaveLane& lane) {
         return;
     const int32_t begin = lane.plan->begin;
     const int32_t last = std::min(lane.end, static_cast<int32_t>(request.prompt.size()) - 1);
-    std::array<int32_t, score_rows> indices{};
+    std::array<int32_t, target_prompt_score_rows> indices{};
     for (int32_t position = std::max(begin, request.options.prompt_logprob_start);
          position < last;) {
-        const int32_t count = std::min(last - position, score_rows);
+        const int32_t count = std::min(last - position, target_prompt_score_rows);
         std::iota(indices.begin(), indices.begin() + count, lane.start_row + position - begin);
         const auto logits = model_.logits(rank, {indices.data(), static_cast<size_t>(count)});
         for (int i = 0; i < count; ++i)
@@ -733,6 +836,14 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1>
         available_.store(false);
         return exception_status(error);
     }
+}
+
+int32_t Session::page_capacity() const noexcept {
+    return options_.page_capacity;
+}
+
+size_t Session::reserved_workspace() const noexcept {
+    return workspace_reserve_;
 }
 
 size_t Session::device_bytes() const noexcept {

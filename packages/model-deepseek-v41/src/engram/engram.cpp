@@ -102,7 +102,7 @@ void submit_exchange(const SglangDepV1& dep, SglangDepGroupV1* group, const Exch
     }
 }
 
-ExchangeLayout reserve_exchange(RankScratch& scratch, int rank, const WaveCounts& counts) {
+ExchangeLayout exchange_layout(int rank, const WaveCounts& counts) {
     ExchangeLayout layout{};
     int sending = 0;
     for (int peer = 0; peer < SGLANG_DEP_RANKS; ++peer) {
@@ -111,12 +111,33 @@ ExchangeLayout reserve_exchange(RankScratch& scratch, int rank, const WaveCounts
         layout.received_requests += static_cast<int>(counts[peer][rank]);
         sending += static_cast<int>(counts[rank][peer]);
     }
-    const auto receive = static_cast<size_t>(layout.received_requests);
-    scratch.incoming_ids.reserve(scratch.device, receive * sizeof(uint32_t));
-    scratch.outgoing_rows.reserve(scratch.device, receive * sizeof(EngramPackedRow));
-    scratch.incoming_rows.reserve(scratch.device,
-                                  static_cast<size_t>(sending) * sizeof(EngramPackedRow));
     return layout;
+}
+
+void reserve_exchange(int rank, RankScratch& scratch,
+                      const std::array<EngramHashLayout, engram_layers.size()>& layouts,
+                      int max_rows) {
+    size_t incoming_columns = 0;
+    size_t outgoing_columns = 0;
+    for (const auto& layout : layouts) {
+        const uint32_t first = rank == 0 ? 0 : layout.shard_end[rank - 1];
+        const uint32_t last = layout.shard_end[rank];
+        size_t incoming = 0;
+        size_t outgoing = 0;
+        for (const auto& column : layout.columns) {
+            const uint32_t end = column.offset + column.prime;
+            incoming += static_cast<size_t>(column.offset < last && end > first);
+            outgoing += static_cast<size_t>(column.offset < first || end > last);
+        }
+        incoming_columns = std::max(incoming_columns, incoming);
+        outgoing_columns = std::max(outgoing_columns, outgoing);
+    }
+    const auto rows = static_cast<size_t>(max_rows);
+    const size_t received = rows * (SGLANG_DEP_RANKS - 1) * incoming_columns;
+    const size_t sent = rows * outgoing_columns;
+    scratch.incoming_ids.reserve(scratch.device, received * sizeof(uint32_t));
+    scratch.outgoing_rows.reserve(scratch.device, received * sizeof(EngramPackedRow));
+    scratch.incoming_rows.reserve(scratch.device, sent * sizeof(EngramPackedRow));
 }
 
 void set_request_peers(SglangDepRankExchangeV1& exchange, const RankScratch& scratch,
@@ -274,6 +295,7 @@ Engram::Engram(const Operators& operators, const Tokenizer& tokenizer,
             scratch.layers[l] = layer_weights(engram_layers[l], *weights[rank], table_rows);
         }
         allocate_scratch(scratch, devices[rank], map, max_rows);
+        reserve_exchange(rank, scratch, state.layouts, max_rows);
     }
 }
 
@@ -310,7 +332,7 @@ void Engram::apply(int layer, const WaveBatches& batches) {
         auto& scratch = state.scratch[rank];
         const auto& batch = batches[rank];
         auto& transfer = exchanges[rank];
-        layouts[rank] = reserve_exchange(scratch, rank, counts);
+        layouts[rank] = exchange_layout(rank, counts);
         transfer.stream = batch.stream;
         set_request_peers(transfer, scratch, layouts[rank], counts, batch, rank);
     }

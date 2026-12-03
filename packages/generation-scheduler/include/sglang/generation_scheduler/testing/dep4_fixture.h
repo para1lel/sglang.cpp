@@ -15,9 +15,12 @@ constexpr int ranks = 4;
 constexpr int target_budget = 32768;
 constexpr int million = 1048576;
 constexpr int mixed_decode_marker = 301;
+constexpr int fixture_pages = 8192;
 constexpr auto observer_name = "test.scheduler-dep-observer";
 constexpr auto provider_name = "scheduler-test-dep-model";
 constexpr auto provider_version = "1.0.0";
+
+enum class CachePlan { normal, small, legacy, empty, changed };
 
 struct Admission {
     int marker;
@@ -44,6 +47,7 @@ struct Wave {
 struct Observer {
     std::mutex mutex;
     std::condition_variable changed;
+    CachePlan cache_plan = CachePlan::normal;
     bool block_next = false;
     bool blocked = false;
     std::vector<Admission> admissions;

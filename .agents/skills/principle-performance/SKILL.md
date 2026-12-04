@@ -70,6 +70,10 @@ Determine whether the proposed change addresses that limit.
 Distinguish useful work from retries, caches, skipped work, and measurement overhead.
 Make sure that the result persists on the workload covered by the claim.
 
+When a supported shape silently takes a slower operator, trace its producer and consumer on the execution stream.
+Confirm which kernel ran with the full legal inputs. Compare existing operators and padded graph reuse before adding shapes.
+Remove the confirmed slow fallthrough at the dispatch source. Keep measured faster narrow variants and required numerical and feature behavior.
+
 Report absolute measurements with a relative improvement.
 State the measured configuration and the claim's limits.
 When acceptance applies to each workload, keep each correctness and threshold result visible.

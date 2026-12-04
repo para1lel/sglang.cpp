@@ -42,8 +42,8 @@ cudaError_t draft_quantize_context(const void* input, float* quantized, int32_t 
                                    cudaStream_t stream);
 cudaError_t draft_project_context_kv(const float* input, Matrix weight, void* output, int32_t rows,
                                      cudaStream_t stream);
-cudaError_t draft_project_head(const Operators& operators, const void* input, Matrix head,
-                               float* output, int32_t rows, cudaStream_t stream);
+cudaError_t draft_project_head(const void* input, const void* weight, float* output, int32_t rows,
+                               cudaStream_t stream);
 cudaError_t draft_markov(const Operators& operators, float* logits, const int32_t* previous,
                          DraftMarkovWeights weights, int32_t rows, cudaStream_t stream);
 cudaError_t draft_sample(float* logits, const DraftDraws* draws, int32_t* tokens, void* scratch,

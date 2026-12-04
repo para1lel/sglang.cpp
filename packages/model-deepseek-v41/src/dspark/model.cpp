@@ -592,8 +592,8 @@ void DraftModelState::submit_head() const {
     check_cuda(operators.gather_rows(wave.output.data(), as<int32_t>(wave.head_order),
                                      wave.input.data(), rows, hidden_width, stream),
                "order DSpark logits by Markov step");
-    check_cuda(draft_project_head(operators, wave.input.data(), head, as<float>(wave.probabilities),
-                                  rows, stream),
+    check_cuda(draft_project_head(wave.input.data(), head.data, as<float>(wave.probabilities), rows,
+                                  stream),
                "project DSpark vocabulary");
 }
 
@@ -934,7 +934,7 @@ DraftModel::propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
     return results;
 }
 
-DraftCommit DraftModel::verify(size_t proposal_row, std::span<const float> target_probabilities,
+DraftCommit DraftModel::verify(size_t proposal_row, std::span<const float> target_rows,
                                DraftRandom& random) const {
     const auto& token_block = state_->result.at(proposal_row);
     const bool greedy = state_->draws[proposal_row].temperature == 0.0;
@@ -950,8 +950,7 @@ DraftCommit DraftModel::verify(size_t proposal_row, std::span<const float> targe
             proposal_rows[step] = {state_->probabilities.data() + offset, vocabulary};
         }
     }
-    return verify_draft(token_block.tokens, target_probabilities, proposal_rows, vocabulary, greedy,
-                        random);
+    return verify_draft(token_block.tokens, target_rows, proposal_rows, vocabulary, greedy, random);
 }
 
 void DraftModel::launch_verification(float* target_logits, std::span<const DraftVerification> items,

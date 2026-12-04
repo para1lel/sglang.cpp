@@ -187,6 +187,41 @@ void check_sample_and_rng(std::span<const uint16_t> scores) {
     require(device_tokens(scores, greedy).front() == first, "Greedy-only launch changed tie order");
 }
 
+void check_greedy_draft() {
+    constexpr int width = 4;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    const std::array<int32_t, ds::draft_block_size> tokens{1, 1, 1, 1, 1};
+    const std::array<std::span<const float>, ds::draft_block_size> proposals{};
+    constexpr auto steps = static_cast<size_t>(ds::draft_block_size);
+    std::array<float, (steps + 1) * width> logits{};
+    for (size_t step = 0; step <= steps; ++step) {
+        const size_t offset = step * width;
+        logits[offset] = -inf;
+        logits[offset + 1] = 2;
+        logits[offset + 2] = 2;
+        logits[offset + 3] = nan;
+    }
+    ds::DraftRandom random{17, 9};
+    const auto verify = [&] {
+        return ds::verify_draft(tokens, logits, proposals, width, true, random);
+    };
+    const auto bonus = verify();
+    require(bonus.accepted == ds::draft_block_size && bonus.next_token == 1,
+            "Greedy draft did not retain the lowest tied token");
+    logits[width] = 3;
+    const auto correction = verify();
+    require(correction.accepted == 1 && correction.next_token == 0,
+            "Greedy draft did not return the first correction");
+    logits[steps * width] = inf;
+    require(verify().next_token == -1, "Greedy draft accepted a later infinite maximum");
+    logits[steps * width] = nan;
+    const auto invalid = verify();
+    require(invalid.accepted == 0 && invalid.next_token == -1,
+            "Greedy draft accepted a later leading NaN");
+    require(random.counter == 9, "Greedy draft advanced the RNG");
+}
+
 void check_force_host() {
     constexpr char env_var[] = "SGLANG_DEEPSEEK_V41_FORCE_HOST_SAMPLING";
     SglangPluginArgsV1 args{};
@@ -217,6 +252,7 @@ int main() {
         check_cdf(scores);
         check_sample_and_rng(scores);
         check_force_host();
+        check_greedy_draft();
         std::cout << "DeepSeek ordinary sampler oracle passed\n";
         return 0;
     } catch (const std::exception& error) {

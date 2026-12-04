@@ -75,7 +75,7 @@ class DraftModel {
                  const std::array<DraftModel*, dep_ranks>& ranks,
                  const std::array<std::span<const DraftRequest>, dep_ranks>& requests,
                  bool cuda_graphs = false);
-    DraftCommit verify(size_t proposal_row, std::span<const float> target_probabilities,
+    DraftCommit verify(size_t proposal_row, std::span<const float> target_rows,
                        DraftRandom& random) const;
     void launch_verification(float* target_logits, std::span<const DraftVerification> items,
                              bool cuda_graphs = false);

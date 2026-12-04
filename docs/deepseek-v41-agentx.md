@@ -90,7 +90,7 @@ Require `/ready` HTTP 200, the alias and context in `/v1/models`, and identical 
 | Admission | `max_running_requests=64`, `dep_max_target_rows_per_rank=32768`, `dep_max_waiting_per_rank=64`, four `internal_states` with `effective_max_running_requests_per_dp=24` |
 | Decode | `eager=false`, `batch_cuda_graphs=true`. Append `--eager` for `eager=true`, `batch_cuda_graphs=false`. |
 
-Retain `graph ready`, per-rank `graph memory` and first-replay `graph wave` data (time, memory, live/padded rows, buckets and counts). Use `--trace-batches` for all diagnostic waves. Record `gpu_memory_utilization`, `dep_cache_pages_per_rank`, `dep_page_tokens`, `dep_page_bytes` and startup/full-width memory including `media_root_bytes`. [Capture](../packages/model-deepseek-v41/src/session.cpp#L343-L378)<!-- prefix: "void Session" --> · [Waves](../packages/model-deepseek-v41/src/session.cpp#L784-L827)<!-- prefix: "void Session" --> · [Cache planning](../packages/model-deepseek-v41/docs/README.md#cache-planning)
+Retain `graph ready`, per-rank `graph memory` and first-replay `graph wave` data (time, memory, live/padded rows, buckets and counts). Use `--trace-batches` for all diagnostic waves. Record `gpu_memory_utilization`, `dep_cache_pages_per_rank`, `dep_page_tokens`, `dep_page_bytes` and startup/full-width memory including `media_root_bytes`. [Capture](../packages/model-deepseek-v41/src/session.cpp#L343-L378)<!-- prefix: "void Session" --> · [Waves](../packages/model-deepseek-v41/src/session.cpp#L786-L829)<!-- prefix: "void Session" --> · [Cache planning](../packages/model-deepseek-v41/docs/README.md#cache-planning)
 
 ### Check inline image chat
 

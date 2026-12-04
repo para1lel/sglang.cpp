@@ -1,7 +1,5 @@
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 
-#include "sglang/model_deepseek_v41/detail/operators.h"
-
 #include <cuda/std/array>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -23,18 +21,6 @@ struct HeadProjection {
     int rows;
 };
 
-struct Rows {
-    const __nv_bfloat16* lower;
-    const __nv_bfloat16* upper;
-    int row;
-    bool valid_lower;
-    bool valid_upper;
-};
-
-__device__ unsigned pair(const __nv_bfloat16* address) {
-    return *reinterpret_cast<const unsigned*>(address);
-}
-
 using Fragment = cuda::std::array<float, 4>;
 
 __device__ void multiply(Fragment& acc, uint4 activation, uint2 weight) {
@@ -45,99 +31,32 @@ __device__ void multiply(Fragment& acc, uint4 activation, uint2 weight) {
           "r"(weight.y));
 }
 
-template <int Groups>
-__global__ __launch_bounds__(warps* lanes) void head_warps(HeadProjection data) {
-    const int lane = static_cast<int>(threadIdx.x) % lanes;
-    const int warp = static_cast<int>(threadIdx.x) / lanes;
-    const int column = ((static_cast<int>(blockIdx.x) * warps) + warp) * columns;
-    const int first_row = (static_cast<int>(blockIdx.y) * Groups * fragment) + (lane / 4);
-    const int channel = (lane % 4) * 2;
-    const auto weight_offset = static_cast<int64_t>(column + (lane / 4)) * width;
-    const auto* weight = data.weights + weight_offset + channel;
-    Rows sources[Groups]{};
-    Fragment accumulators[Groups]{};
-#pragma unroll
-    for (int i = 0; i < Groups; ++i) {
-        const int row = first_row + (i * fragment);
-        const int upper = row + (fragment / 2);
-        const bool valid_lower = row < data.rows;
-        const bool valid_upper = upper < data.rows;
-        sources[i] = {
-            data.input + (static_cast<int64_t>(valid_lower ? row : 0) * width) + channel,
-            data.input + (static_cast<int64_t>(valid_upper ? upper : 0) * width) + channel,
-            row,
-            valid_lower,
-            valid_upper,
-        };
-    }
-#pragma unroll 2
-    for (int k = 0; k < width; k += fragment) {
-        const unsigned b0 = pair(weight + k);
-        const unsigned b1 = pair(weight + k + (fragment / 2));
-#pragma unroll
-        for (int i = 0; i < Groups; ++i) {
-            const auto& source = sources[i];
-            const unsigned a0 = source.valid_lower ? pair(source.lower + k) : 0U;
-            const unsigned a1 = source.valid_upper ? pair(source.upper + k) : 0U;
-            const unsigned a2 = source.valid_lower ? pair(source.lower + k + (fragment / 2)) : 0U;
-            const unsigned a3 = source.valid_upper ? pair(source.upper + k + (fragment / 2)) : 0U;
-            multiply(accumulators[i], make_uint4(a0, a1, a2, a3), make_uint2(b0, b1));
-        }
-    }
-#pragma unroll
-    for (int i = 0; i < Groups; ++i) {
-        const auto& source = sources[i];
-        const auto& result = accumulators[i];
-        auto* destination = data.output + column + channel;
-        if (source.valid_lower) {
-            reinterpret_cast<float2*>(destination + (static_cast<int64_t>(source.row) * vocab))[0] =
-                make_float2(result[0], result[1]);
-        }
-        if (source.valid_upper) {
-            const int row = source.row + (fragment / 2);
-            reinterpret_cast<float2*>(destination + (static_cast<int64_t>(row) * vocab))[0] =
-                make_float2(result[2], result[3]);
-        }
-    }
-}
-
-template <int RowCount>
 __global__ __launch_bounds__(warps* lanes) void head_vectors(HeadProjection data) {
-    constexpr int unroll = RowCount < 6 ? 8 : 4;
     const int lane = static_cast<int>(threadIdx.x) % lanes;
     const int warp = static_cast<int>(threadIdx.x) / lanes;
     const int column = (static_cast<int>(blockIdx.x) * warps) + warp;
     const auto* weight = data.weights + (static_cast<int64_t>(column) * width) + lane;
     const auto* activation = data.input + lane;
-    cuda::std::array<float, RowCount> sums{};
-#pragma unroll unroll
+    cuda::std::array<float, draft_block_size> sums{};
+#pragma unroll 8
     for (int k = 0; k < width; k += lanes) {
         const float value = __bfloat162float(weight[k]);
 #pragma unroll
-        for (int row = 0; row < RowCount; ++row) {
-            if (RowCount == 5 || row < data.rows) {
-                const int offset = (row * width) + k;
-                sums[row] = fmaf(__bfloat162float(activation[offset]), value, sums[row]);
-            }
+        for (int row = 0; row < draft_block_size; ++row) {
+            const int offset = (row * width) + k;
+            sums[row] = fmaf(__bfloat162float(activation[offset]), value, sums[row]);
         }
     }
 #pragma unroll
-    for (int row = 0; row < RowCount; ++row) {
-        if (RowCount == 5 || row < data.rows) {
-            float total = sums[row];
-            for (int delta = lanes / 2; delta > 0; delta /= 2) {
-                total += __shfl_down_sync(0xffffffffU, total, delta);
-            }
-            if (lane == 0) {
-                data.output[(row * vocab) + column] = total;
-            }
+    for (int row = 0; row < draft_block_size; ++row) {
+        float total = sums[row];
+        for (int delta = lanes / 2; delta > 0; delta /= 2) {
+            total += __shfl_down_sync(0xffffffffU, total, delta);
+        }
+        if (lane == 0) {
+            data.output[(row * vocab) + column] = total;
         }
     }
-}
-
-template <int Groups> void launch(HeadProjection data, cudaStream_t stream) {
-    const dim3 grid(vocab / (warps * columns), ((data.rows - 1) / (Groups * fragment)) + 1);
-    head_warps<Groups><<<grid, warps * lanes, 0, stream>>>(data);
 }
 
 constexpr int tile_k = 64;
@@ -267,63 +186,30 @@ template <int Groups> void pipeline(HeadProjection data, cudaStream_t stream) {
     const dim3 grid(vocab / (warps * columns), ((data.rows - 1) / (Groups * fragment)) + 1);
     head_pipelined<Groups><<<grid, warps * lanes, 0, stream>>>(data);
 }
-
-template <int Groups> void launch_exact(HeadProjection data, cudaStream_t stream) {
-    const auto aligned =
-        reinterpret_cast<uintptr_t>(data.input) | reinterpret_cast<uintptr_t>(data.weights);
-    if (aligned % 16 == 0) {
-        pipeline<Groups>(data, stream);
-    } else {
-        launch<Groups>(data, stream);
-    }
-}
 }
 
-cudaError_t draft_project_head(const Operators& operators, const void* input, Matrix head,
-                               float* output, int32_t rows, cudaStream_t stream) {
-    if (rows <= 1 || rows > 120 || head.format != WeightFormat::bf16 || head.cols != width ||
-        head.rows != vocab || reinterpret_cast<uintptr_t>(input) % alignof(unsigned) != 0 ||
-        reinterpret_cast<uintptr_t>(head.data) % alignof(unsigned) != 0 ||
-        reinterpret_cast<uintptr_t>(output) % alignof(float2) != 0) {
-        return operators.linear(input, head, output, rows, Scalar::bf16, Scalar::fp32, stream);
-    }
+cudaError_t draft_project_head(const void* input, const void* weight, float* output, int32_t rows,
+                               cudaStream_t stream) {
     const HeadProjection data{
         static_cast<const __nv_bfloat16*>(input),
-        static_cast<const __nv_bfloat16*>(head.data),
+        static_cast<const __nv_bfloat16*>(weight),
         output,
         rows,
     };
-    if (rows < expert_tensor_min_rows) {
-        if (rows == 5) {
-            head_vectors<5><<<vocab / warps, warps * lanes, 0, stream>>>(data);
-        } else if (rows <= 4) {
-            head_vectors<4><<<vocab / warps, warps * lanes, 0, stream>>>(data);
-        } else {
-            head_vectors<7><<<vocab / warps, warps * lanes, 0, stream>>>(data);
-        }
-        return cudaGetLastError();
-    }
-    if (rows <= 32) {
-        const auto aligned =
-            reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(head.data);
-        if (aligned % 16 != 0) {
-            return operators.linear(input, head, output, rows, Scalar::bf16, Scalar::fp32, stream);
-        }
-        if (rows <= 16) {
-            pipeline<1>(data, stream);
-        } else {
-            pipeline<2>(data, stream);
-        }
-        return cudaGetLastError();
-    }
-    if (rows <= 48) {
-        launch_exact<3>(data, stream);
+    if (rows == draft_block_size) {
+        head_vectors<<<vocab / warps, warps * lanes, 0, stream>>>(data);
+    } else if (rows <= 16) {
+        pipeline<1>(data, stream);
+    } else if (rows <= 32) {
+        pipeline<2>(data, stream);
+    } else if (rows <= 48) {
+        pipeline<3>(data, stream);
     } else if (rows > 96 || rows <= 64) {
-        launch_exact<4>(data, stream);
+        pipeline<4>(data, stream);
     } else if (rows <= 80) {
-        launch_exact<5>(data, stream);
+        pipeline<5>(data, stream);
     } else {
-        launch_exact<6>(data, stream);
+        pipeline<6>(data, stream);
     }
     return cudaGetLastError();
 }

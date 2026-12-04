@@ -70,15 +70,17 @@ int32_t draw(Weight weight, int32_t size, DraftRandom& random, double mass) {
 
 DraftCommit verify_greedy(const std::array<int32_t, draft_block_size>& tokens,
                           std::span<const float> target, int32_t size) {
+    DraftCommit commit{0, -1};
     for (int32_t step = 0; step <= draft_block_size; ++step) {
         const auto row = target.subspan(static_cast<size_t>(step) * size, size);
-        const auto token = static_cast<int32_t>(
-            std::distance(row.begin(), std::max_element(row.begin(), row.end())));
-        if (step == draft_block_size || token != tokens[step]) {
-            return {step, token};
-        }
+        const auto best = std::max_element(row.begin(), row.end());
+        if (!std::isfinite(*best))
+            return {0, -1};
+        const auto token = static_cast<int32_t>(best - row.begin());
+        if (commit.next_token < 0 && (step == draft_block_size || token != tokens[step]))
+            commit = {step, token};
     }
-    throw std::logic_error("missing DSpark bonus row");
+    return commit;
 }
 
 }

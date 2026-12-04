@@ -650,6 +650,8 @@ Output Session::prefill(const WaveLane& lane, std::span<const float> logits,
 
 DraftCommit Session::verify_on_host(size_t proposal, Request& request, DraftModel& draft,
                                     std::span<const float> logits) {
+    if (request.options.temperature == 0)
+        return draft.verify(proposal, logits, request.random);
     target_probabilities_.resize(size_t{verifier_rows} * vocabulary);
     const std::span probabilities(target_probabilities_);
     for (size_t i = 0; i < verifier_rows; ++i) {

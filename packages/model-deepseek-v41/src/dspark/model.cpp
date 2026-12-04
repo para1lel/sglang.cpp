@@ -550,6 +550,13 @@ void DraftModelState::attend(int32_t layer) {
         check_cuda(draft_project_attention_output(wave.grouped_output.data(), stage.wo_b,
                                                   wave.query.data(), wave.output.data(), stream),
                    "project DSpark attention output");
+    } else if ((rows == 40 || rows == 80) && stage.wo_b.format == WeightFormat::mxfp8 &&
+               stage.wo_b.rows == hidden_width && stage.wo_b.cols == draft_output_width) {
+        auto* packed = as<uint8_t>(wave.query);
+        auto* scales = packed + (static_cast<size_t>(rows) * draft_output_width);
+        check_cuda(operators.linear_prefill_mxfp8(wave.grouped_output.data(), stage.wo_b,
+                                                  wave.output.data(), rows, packed, scales, stream),
+                   "project wide DSpark attention output");
     } else {
         project(operators, wave.grouped_output.data(), stage.wo_b, wave.output.data(), rows,
                 stream);

@@ -202,6 +202,7 @@ struct AttentionRecords {
 struct AttentionBuffers {
     const void* input;
     void* output;
+    bool retained_decode;
 };
 
 struct AttentionTile {
@@ -211,6 +212,7 @@ struct AttentionTile {
     int32_t count{};
     const void* query_rank{};
     const uint8_t* projected_query{};
+    bool retained_decode = false;
 };
 
 struct TargetAttentionState {
@@ -251,6 +253,10 @@ struct TargetAttentionState {
                                    const AttentionLayer& attention) const noexcept;
     void project_output(const AttentionLayer& attention, const AttentionTile& batch,
                         cudaStream_t stream);
+    void launch_fused_attention(SglangDeepSeekV41PrefillBatchV1 batch, bool fast,
+                                cudaStream_t stream) const;
+    void launch_packed_attention(SglangDeepSeekV41RetainedBatchV1 batch, bool retained,
+                                 cudaStream_t stream) const;
     void project_output_tile(int32_t layer, const WideProjectionBatch& batch);
     void prepare_rotary(const AttentionPlan& batch, cudaStream_t stream);
     void reserve_attention(size_t rows);
@@ -277,6 +283,7 @@ struct TargetAttentionState {
     Operators operators;
     bool decode_graph = false;
     bool banked_prefill = false;
+    bool retained_decode = false;
     size_t fast_prefill_tile_bytes = 0;
     int32_t gathered_prefill_owner = -1;
     int32_t gathered_prefill_layer = -1;

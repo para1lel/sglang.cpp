@@ -57,13 +57,18 @@ class TargetAttention {
                             cudaStream_t stream);
     static int32_t media_floor(int32_t replay) noexcept;
     void reserve_workspace(int32_t rows, cudaStream_t stream);
+    void reserve_retained_decode(int32_t graph_rows);
     void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream, int32_t graph_rows = 0);
     uint64_t graph_generation() const noexcept;
     const int32_t* positions() const noexcept;
     std::span<const int32_t> retained_rows() const noexcept;
     int32_t retained_row(int32_t row) const;
     void write_upper_prefill_cache(const void* input, cudaStream_t stream);
-    void forward_layer(int32_t layer, const void* input, void* output, cudaStream_t stream);
+    bool supports_retained_decode(int32_t rows) const noexcept;
+    bool can_replay_retained_decode(int32_t rows,
+                                    std::span<const AttentionLane> lanes) const noexcept;
+    void forward_layer(int32_t layer, const void* input, void* output, cudaStream_t stream,
+                       bool retained_decode);
     void commit(std::span<const int32_t> committed_ends, cudaStream_t stream);
     size_t device_bytes() const noexcept;
     AttentionMemory memory() const noexcept;

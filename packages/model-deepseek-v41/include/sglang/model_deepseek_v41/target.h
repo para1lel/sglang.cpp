@@ -25,6 +25,7 @@ struct TargetRankBatch {
     std::span<const int32_t> tokens;
     std::span<const std::array<int32_t, 4>> history;
     std::span<const ImageSlice> images;
+    bool full_verification = false;
 };
 
 struct TargetContext {
@@ -41,6 +42,7 @@ struct TargetScoreRange {
 
 struct TargetGraphRun {
     uint32_t replayed_layers = 0;
+    uint32_t retained_replayed_layers = 0;
     uint32_t replayed_segments = 0;
     uint32_t captured_segments = 0;
     uint32_t bucket_rows = 0;

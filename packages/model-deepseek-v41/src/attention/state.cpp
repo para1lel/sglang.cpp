@@ -4,12 +4,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 
 namespace sglang::deepseek_v41 {
 namespace {
+
+constexpr std::array retained_decode_widths{48, 96};
+constexpr int32_t retained_page_tokens = 256;
 
 AttentionWeights load_attention(const RankWeights& rank, int32_t layer) {
     const auto prefix = "layers." + std::to_string(layer) + ".attn.";
@@ -96,11 +101,15 @@ TargetAttentionState::TargetAttentionState(const RankWeights& weights, const Ope
     const DeviceGuard guard(device);
     if (operators.supports_wide_sparse_prefill())
         check_cuda(operators.wide_sparse_prefill_initialize(), "Initialize wide sparse prefill");
-    if (operators.supports_fused_sparse_prefill()) {
+    const bool fused_prefill = operators.supports_fused_sparse_prefill();
+    const bool retained = operators.retained_sparse_workspace(retained_decode_widths.front()) != 0;
+    if (fused_prefill || retained) {
         cudaDeviceProp properties{};
-        check_cuda(cudaGetDeviceProperties(&properties, device), "Read fused prefill device");
-        banked_prefill = properties.major == 10 && properties.minor == 0 &&
-                         properties.multiProcessorCount == 148;
+        check_cuda(cudaGetDeviceProperties(&properties, device), "Read target attention device");
+        const bool blackwell = properties.major == 10 && properties.minor == 0 &&
+                               properties.multiProcessorCount == 148;
+        banked_prefill = blackwell && fused_prefill;
+        retained_decode = blackwell && retained && page_tokens == retained_page_tokens;
     }
     cursors.resize(active_slots);
     for (int32_t layer = 0; layer < target_layers; ++layer) {
@@ -371,6 +380,18 @@ void TargetAttention::reserve_workspace(int32_t rows, cudaStream_t stream) {
     state_->reserve_workspace(rows, stream);
 }
 
+void TargetAttention::reserve_retained_decode(int32_t graph_rows) {
+    if (!state_->retained_decode)
+        return;
+    for (const auto rows : retained_decode_widths | std::views::reverse) {
+        if (rows <= graph_rows) {
+            state_->tile_scratch.reserve(state_->device,
+                                         state_->operators.retained_sparse_workspace(rows));
+            break;
+        }
+    }
+}
+
 void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream,
                               int32_t graph_rows) {
     state_->prepare(lanes, stream, graph_rows);
@@ -398,9 +419,29 @@ void TargetAttention::write_upper_prefill_cache(const void* input, cudaStream_t 
     state_->write_upper_prefill_cache(input, stream);
 }
 
+bool TargetAttention::supports_retained_decode(int32_t rows) const noexcept {
+    const auto bytes = state_->operators.retained_sparse_workspace(rows);
+    return state_->retained_decode && state_->page_capacity > 0 &&
+           state_->page_capacity <= std::numeric_limits<int32_t>::max() / retained_page_tokens &&
+           bytes != 0 && bytes <= state_->tile_scratch.size();
+}
+
+bool TargetAttention::can_replay_retained_decode(
+    int32_t rows, std::span<const AttentionLane> lanes) const noexcept {
+    constexpr int32_t verifier_rows = 6;
+    constexpr int32_t retained_window = 128;
+    constexpr int32_t retained_compressed = 512;
+    return supports_retained_decode(rows) &&
+           std::ranges::all_of(lanes, [](const AttentionLane& lane) {
+               return !lane.prefill && lane.end - lane.begin == verifier_rows &&
+                      lane.begin - lane.swa_floor >= retained_window - 1 &&
+                      (lane.begin + 1) / 2 >= retained_compressed;
+           });
+}
+
 void TargetAttention::forward_layer(int32_t layer, const void* input, void* output,
-                                    cudaStream_t stream) {
-    state_->forward(layer, {input, output}, stream);
+                                    cudaStream_t stream, bool retained_decode) {
+    state_->forward(layer, {input, output, retained_decode}, stream);
 }
 
 void TargetAttention::commit(std::span<const int32_t> committed_ends, cudaStream_t stream) {

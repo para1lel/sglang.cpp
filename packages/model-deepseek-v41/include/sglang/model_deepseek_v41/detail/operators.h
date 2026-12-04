@@ -98,6 +98,9 @@ class Operators {
     size_t fast_sparse_prefill_workspace(int32_t rows) const noexcept;
     cudaError_t fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
                                     cudaStream_t stream) const noexcept;
+    size_t retained_sparse_workspace(int32_t rows) const noexcept;
+    cudaError_t retained_sparse_attention(SglangDeepSeekV41RetainedBatchV1 batch,
+                                          cudaStream_t stream) const noexcept;
     cudaError_t attention_rotary_rows(const int32_t* positions, const float* inv_freq,
                                       float* rotary, int32_t rows,
                                       cudaStream_t stream) const noexcept;

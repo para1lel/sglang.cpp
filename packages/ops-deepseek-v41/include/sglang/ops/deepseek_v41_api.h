@@ -42,6 +42,7 @@ typedef struct SglangDeepSeekV41QuerySpanV1 SglangDeepSeekV41QuerySpanV1;
 typedef struct SglangDeepSeekV41CacheViewV1 SglangDeepSeekV41CacheViewV1;
 typedef struct SglangDeepSeekV41SparseAttentionPlanV1 SglangDeepSeekV41SparseAttentionPlanV1;
 typedef struct SglangDeepSeekV41SparseAttentionOutputV1 SglangDeepSeekV41SparseAttentionOutputV1;
+typedef struct SglangDeepSeekV41RetainedBatchV1 SglangDeepSeekV41RetainedBatchV1;
 typedef struct SglangDeepSeekV41PairEmissionV1 SglangDeepSeekV41PairEmissionV1;
 typedef struct SglangDeepSeekV41PrefillCacheV1 SglangDeepSeekV41PrefillCacheV1;
 typedef struct SglangDeepSeekV41PrefillBatchV1 SglangDeepSeekV41PrefillBatchV1;
@@ -100,6 +101,18 @@ struct SglangDeepSeekV41SparseAttentionPlanV1 {
 struct SglangDeepSeekV41SparseAttentionOutputV1 {
     uint8_t* values;
     uint8_t* scales;
+};
+
+struct SglangDeepSeekV41RetainedBatchV1 {
+    const void* query;
+    const float* sink;
+    const SglangDeepSeekV41QuerySpanV1* spans;
+    const int32_t* selected;
+    const float* rotary;
+    SglangDeepSeekV41SparseAttentionOutputV1 output;
+    SglangDeepSeekV41SparseAttentionPlanV1 plan;
+    int32_t physical_pages;
+    void* workspace;
 };
 
 struct SglangDeepSeekV41PrefillCacheV1 {
@@ -349,6 +362,9 @@ struct SglangOpsDeepSeekV41V1 {
     int32_t (*fast_sparse_prefill)(const SglangDeepSeekV41ContextV1* context,
                                    SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
                                    void* stream);
+    uint64_t (*retained_sparse_workspace)(const SglangDeepSeekV41ContextV1* context, int32_t rows);
+    int32_t (*retained_sparse_attention)(const SglangDeepSeekV41ContextV1* context,
+                                         SglangDeepSeekV41RetainedBatchV1 batch, void* stream);
 };
 
 #endif

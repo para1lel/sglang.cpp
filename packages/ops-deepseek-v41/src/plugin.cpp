@@ -1,5 +1,6 @@
 #include "sglang/core/plugin_api.h"
 #include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops/detail/retained_sparse.h"
 #include "sglang/ops/detail/sparse_prefill.h"
 
 #include <cstring>
@@ -75,6 +76,8 @@ constexpr SglangOpsDeepSeekV41V1 api{
     .fused_sparse_prefill_shared_kv_limit = Operator<fused_sparse_prefill_shared_kv_limit>::call,
     .fast_sparse_prefill_workspace = Operator<fast_sparse_prefill_workspace>::call,
     .fast_sparse_prefill = Operator<fast_sparse_prefill>::call,
+    .retained_sparse_workspace = Operator<retained_sparse_workspace>::call,
+    .retained_sparse_attention = Operator<retained_sparse_attention>::call,
 };
 
 int start([[maybe_unused]] const SglangHostV1* host,

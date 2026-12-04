@@ -344,20 +344,20 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
                 page_capacity,
                 scale,
             };
-            const auto status =
-                fast ? operators.fast_sparse_prefill(fused, tile_scratch.data(), stream)
-                     : operators.fused_sparse_prefill(fused, stream);
-            check_cuda(status, "Run banked target sparse prefill");
+            launch_fused_attention(fused, fast, stream);
         } else if (run != runs.end() && run->wide) {
             check_cuda(operators.wide_sparse_prefill(run_query, weights.sink, spans, selected,
                                                      run_rotary, packed, launch, page_capacity,
                                                      stream),
                        "Run wide target sparse prefill");
         } else {
-            check_cuda(operators.sparse_attention_mxfp8(run_query, weights.sink, spans, selected,
-                                                        run_rotary, packed, launch,
-                                                        tile_scratch.data(), stream),
-                       "Run target sparse attention");
+            const bool retained = batch.retained_decode && row == 0 && run_rows == wave.rows() &&
+                                  top_k == max_index_topk;
+            const SglangDeepSeekV41RetainedBatchV1 decode{
+                run_query,     weights.sink,        spans, selected, run_rotary, packed, launch,
+                page_capacity, tile_scratch.data(),
+            };
+            launch_packed_attention(decode, retained, stream);
         }
         start += run_rows;
         const auto end = row + run_rows;
@@ -372,6 +372,26 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
             output_base + (static_cast<size_t>(row - bank_row) * hidden_width * bf16_bytes);
         project_output_tile(layer, {attended, output, output_rows, stream});
     }
+}
+
+void TargetAttentionState::launch_fused_attention(SglangDeepSeekV41PrefillBatchV1 batch, bool fast,
+                                                  cudaStream_t stream) const {
+    const auto status = fast ? operators.fast_sparse_prefill(batch, tile_scratch.data(), stream)
+                             : operators.fused_sparse_prefill(batch, stream);
+    check_cuda(status, "Run banked target sparse prefill");
+}
+
+void TargetAttentionState::launch_packed_attention(SglangDeepSeekV41RetainedBatchV1 batch,
+                                                   bool retained, cudaStream_t stream) const {
+    if (retained) {
+        check_cuda(operators.retained_sparse_attention(batch, stream),
+                   "Run retained target sparse attention");
+        return;
+    }
+    check_cuda(operators.sparse_attention_mxfp8(batch.query, batch.sink, batch.spans,
+                                                batch.selected, batch.rotary, batch.output,
+                                                batch.plan, batch.workspace, stream),
+               "Run target sparse attention");
 }
 
 void TargetAttentionState::project_output_tile(int32_t layer, const WideProjectionBatch& batch) {
@@ -477,6 +497,7 @@ void TargetAttentionState::forward(int32_t layer, AttentionBuffers buffers, cuda
                 count,
                 normalized + (row_offset * query_rank),
                 wide_query ? query + (row_offset * query_heads * head_width) : nullptr,
+                buffers.retained_decode,
             };
             attend(attention, tile, stream);
         }

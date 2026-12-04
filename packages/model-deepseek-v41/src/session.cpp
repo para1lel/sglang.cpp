@@ -47,6 +47,38 @@ bool allows_upper_prefill(const Request& request) {
            options.generated_top_logprobs < 0 && request.labels.empty();
 }
 
+void append_image_slices(RankWave& wave, const WaveLane& lane) {
+    const auto first = lane.plan->begin;
+    for (auto& image : lane.request->images) {
+        const auto begin = std::max(first, image.offset);
+        const auto end = std::min(lane.end, image.offset + image.input->rows);
+        if (begin < end)
+            wave.images.push_back(
+                {&image, begin - image.offset, lane.start_row + begin - first, end - begin});
+    }
+}
+
+void mask_image_history(const Request& request, int32_t position, std::array<int32_t, 4>& history) {
+    const auto prompt_end = static_cast<int32_t>(request.prompt.size());
+    if (request.images.empty() || position - 3 >= prompt_end)
+        return;
+    bool blocked = false;
+    for (auto& value : history) {
+        blocked |= position < 0 || (static_cast<size_t>(position) < request.prompt.size() &&
+                                    value == image_token_id);
+        if (blocked)
+            value = padding_id;
+        --position;
+    }
+}
+
+bool rank_enables_upper_prefill(const RankWave& wave) {
+    int32_t rows = 0;
+    for (const auto& lane : wave.lanes)
+        rows += lane.end - lane.plan->begin;
+    return upper_prefill_enabled(rows);
+}
+
 void trace_verification(uint64_t wave_id, int32_t rank, const RankWave& wave) {
     const size_t device = wave.verifications.size();
     const size_t cpu = wave.drafts.size() - device;
@@ -473,19 +505,8 @@ void Session::build_rows(RankWave& wave, bool allow_trim) {
                 ? std::span<const SglangModelDepMediaCaptureV1>{lane.media->capture}
                 : std::span<const SglangModelDepMediaCaptureV1>{},
         });
-        if (plan.phase == SGLANG_MODEL_DEP_PREFILL) {
-            for (auto& image : request.images) {
-                const auto begin = std::max(first, image.offset);
-                const auto end = std::min(lane.end, image.offset + image.input->rows);
-                if (begin < end)
-                    wave.images.push_back({
-                        &image,
-                        begin - image.offset,
-                        lane.start_row + begin - first,
-                        end - begin,
-                    });
-            }
-        }
+        if (plan.phase == SGLANG_MODEL_DEP_PREFILL)
+            append_image_slices(wave, lane);
         for (auto position = first; position < lane.end; ++position) {
             const int32_t current = token(position);
             wave.tokens.push_back(current);
@@ -495,18 +516,7 @@ void Session::build_rows(RankWave& wave, bool allow_trim) {
                 token(position - 2),
                 token(position - 3),
             };
-            const auto prompt_end = static_cast<int32_t>(request.prompt.size());
-            if (!request.images.empty() && position - 3 < prompt_end) {
-                int32_t source = position;
-                bool blocked = false;
-                for (auto& value : history) {
-                    blocked |= source < 0 || (static_cast<size_t>(source) < request.prompt.size() &&
-                                              value == image_token_id);
-                    if (blocked)
-                        value = padding_id;
-                    --source;
-                }
-            }
+            mask_image_history(request, position, history);
             wave.history.push_back(history);
         }
     }
@@ -802,6 +812,7 @@ void Session::trace_graphs(uint64_t wave_id, bool eligible,
                       " target_bucket_rows=" + std::to_string(run.bucket_rows) +
                       " target_padding_rows=" + std::to_string(padded) +
                       " target_replayed_layers=" + std::to_string(run.replayed_layers) +
+                      " target_retained_layers=" + std::to_string(run.retained_replayed_layers) +
                       " target_replayed_segments=" + std::to_string(run.replayed_segments) +
                       " target_captured_segments=" + std::to_string(run.captured_segments) +
                       " target_resident_segments=" + std::to_string(run.resident_segments) +
@@ -846,17 +857,17 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1>
             for (int rank = 0; rank < dep_ranks; ++rank)
                 waves_[rank].proposals = std::move(proposals[rank]);
         }
-        const bool allow_trim = std::ranges::any_of(waves_, [](const auto& wave) {
-            int32_t rows = 0;
-            for (const auto& lane : wave.lanes)
-                rows += lane.end - lane.plan->begin;
-            return upper_prefill_enabled(rows);
-        });
+        const bool allow_trim = std::ranges::any_of(waves_, rank_enables_upper_prefill);
         std::array<TargetRankBatch, dep_ranks> batches{};
         for (int rank = 0; rank < dep_ranks; ++rank) {
             auto& wave = waves_[rank];
             build_rows(wave, allow_trim);
-            batches[rank] = {wave.attention, wave.tokens, wave.history, wave.images};
+            const bool full_verification = std::ranges::all_of(wave.lanes, [](const auto& lane) {
+                return lane.proposal.has_value() && lane.end - lane.plan->begin == verifier_rows;
+            });
+            batches[rank] = {
+                wave.attention, wave.tokens, wave.history, wave.images, full_verification,
+            };
         }
         const auto graph_runs = model_.forward(batches, graph_eligible);
         for (int rank = 0; rank < dep_ranks; ++rank)

@@ -14,7 +14,7 @@
 namespace sglang::deepseek_v41 {
 namespace {
 
-constexpr std::array retained_decode_widths{48, 96};
+constexpr std::array retained_decode_widths{6, 12, 48, 96};
 constexpr int32_t retained_page_tokens = 256;
 
 AttentionWeights load_attention(const RankWeights& rank, int32_t layer) {
@@ -103,7 +103,9 @@ TargetAttentionState::TargetAttentionState(const RankWeights& weights, const Ope
     if (operators.supports_wide_sparse_prefill())
         check_cuda(operators.wide_sparse_prefill_initialize(), "Initialize wide sparse prefill");
     const bool fused_prefill = operators.supports_fused_sparse_prefill();
-    const bool retained = operators.retained_sparse_workspace(retained_decode_widths.front()) != 0;
+    const bool retained = std::ranges::any_of(retained_decode_widths, [&](int32_t rows) {
+        return operators.retained_sparse_workspace(rows) != 0;
+    });
     if (fused_prefill || retained) {
         cudaDeviceProp properties{};
         check_cuda(cudaGetDeviceProperties(&properties, device), "Read target attention device");
@@ -385,9 +387,10 @@ void TargetAttention::reserve_retained_decode(int32_t graph_rows) {
     if (!state_->retained_decode)
         return;
     for (const auto rows : retained_decode_widths | std::views::reverse) {
-        if (rows <= graph_rows) {
-            state_->tile_scratch.reserve(state_->device,
-                                         state_->operators.retained_sparse_workspace(rows));
+        if (rows > graph_rows)
+            continue;
+        if (const auto bytes = state_->operators.retained_sparse_workspace(rows); bytes != 0) {
+            state_->tile_scratch.reserve(state_->device, bytes);
             break;
         }
     }
@@ -430,10 +433,16 @@ bool TargetAttention::supports_retained_decode(int32_t rows) const noexcept {
 bool TargetAttention::can_replay_retained_decode(
     int32_t rows, size_t active_rows, std::span<const AttentionLane> lanes) const noexcept {
     constexpr int32_t verifier_rows = 6;
-    return std::cmp_less_equal(active_rows, rows) && active_rows == lanes.size() * verifier_rows &&
-           supports_retained_decode(rows) &&
-           std::ranges::all_of(lanes, [](const AttentionLane& lane) {
-               return !lane.prefill && lane.end - lane.begin == verifier_rows && lane.begin > 0;
+    constexpr int32_t retained_window = 128;
+    constexpr int32_t retained_compressed = 512;
+    const bool narrow = rows <= 12;
+    return std::cmp_less_equal(active_rows, rows) &&
+           (!narrow || std::cmp_equal(active_rows, rows)) &&
+           active_rows == lanes.size() * verifier_rows && supports_retained_decode(rows) &&
+           std::ranges::all_of(lanes, [narrow](const AttentionLane& lane) {
+               return !lane.prefill && lane.end - lane.begin == verifier_rows && lane.begin > 0 &&
+                      (!narrow || (lane.begin - lane.swa_floor >= retained_window - 1 &&
+                                   (lane.begin + 1) / 2 >= retained_compressed));
            });
 }
 

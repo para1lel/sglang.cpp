@@ -51,7 +51,7 @@ __device__ __forceinline__ int32_t physical_row(Cache cache, Span span, int32_t 
 }
 
 bool supported(int32_t rows) {
-    return rows == 48 || rows == 96;
+    return rows == 6 || rows == 12 || rows == 48 || rows == 96;
 }
 
 size_t scratch_bytes(int32_t rows) {

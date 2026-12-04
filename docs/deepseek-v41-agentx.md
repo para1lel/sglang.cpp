@@ -27,7 +27,7 @@ This runbook defines the local AgentX comparison at TP1/DP4/EP4 and 64 replay la
 
 AgentX sends streaming Chat Completions with `ignore_eos` and `stream_options.include_usage`. Preserve its `X-Correlation-ID` header. Both arms use DeepSeek V4.1 chat rendering with high-effort thinking by default. Return a finish choice and terminal prompt and completion counts. Return `usage.prompt_tokens_details.cached_tokens`, including zero, before `[DONE]`. [Replay and wire semantics](research/deepseek-v41-agentx.md#workload-and-tokenizer)
 
-The reference router listens on `127.0.0.1:8000`. It uses `consistent_hash` routing to the four internal data-parallel ranks through the engine on `127.0.0.1:8100`. The engine uses the recipe’s Rust frontend, Engram embedding across DP, FP8 KV selection, and 32,768 batch-token limit. It uses 128 sequence slots per rank and sizes its KV cache automatically. The launcher selects the local checkpoint and served alias. It enables language-model-only mode, prefix caching and prompt-token details. It uses the pinned recipe’s `FULL_AND_PIECEWISE` CUDA graph mode. The verifier uses probabilistic drafting, block rejection sampling, and adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
+The reference router uses `consistent_hash` on `127.0.0.1:8000` across four DP ranks through engine port 8100. The engine uses Rust, DP Engram, FP8 KV, 32,768 batch tokens and 128 slots per rank. It enables automatic KV sizing, language-model-only mode, prefix caching, prompt-token details and `FULL_AND_PIECEWISE` graphs. Verification uses probabilistic drafting and block rejection sampling with adaptive verification disabled. [Reference configuration](research/deepseek-v41-agentx.md#published-point-and-local-reference)
 
 The native scheduler owns rank admission and prefix reuse. It allows up to 24 running requests and 32,768 target rows per rank. The HTTP active-request limit is 64. The native replay rewind is at most 140 hit tokens. The reference rewinds at most 128. Record the native graph policy and observed replay counts with each run. [Native launch](../benchmarks/agentx/serve-deepseek-v41.sh#L69)<!-- prefix: "serve_native" --> · [Rank admission](research/deepseek-v41-routing-cache.md#rank-selection-and-admission) · [Prefix replay analysis](research/deepseek-v41-routing-cache.md#prefix-payload-and-replay)
 
@@ -42,6 +42,18 @@ The published InferenceX configuration used 66 lanes and synthetic rejection sam
 A formal run requires a successful client exit, `submission_valid: true`, and a nonzero finalized cohort. Confirm that the loader selects all 393 source traces at the 1,048,576-token context limit. Check the profiling concurrency, dispatch duration, and drain period against this contract. Divide profiling errors by completed attempts. If the completed-attempt count is unavailable or zero, use profiling successes plus errors. Require a failure fraction of at most 10%. Require TTFT and ITL samples through at least 3,420 seconds from profiling start. Record errors, cancellations, and context-overflow skips. Context overflow can occur after chat rendering. Check complete request timing, terminal usage, cache reporting, and manifest joins. The strict scorer exits nonzero on a coverage failure. [Coverage validation](../benchmarks/agentx/score.py#L259)<!-- prefix: "def deepseek" -->
 
 ## Verification
+
+### Numerical acceptance
+
+For changed arithmetic, use the upstream reference and tolerance for the same inputs, dtype, shape and backend. Require exact layouts, masks, causality, KV ownership, cache identities and request isolation. Enforce the specified routing, tie and index rules for identical routing inputs. Require termination and upstream exact checks for equivalent arithmetic.
+
+Compare pre-quantization attention to the FP32 reference. Both sparse tests require absolute error `<8e-4` or relative error `<3.01/128` per output element for normal inputs. The DeepSeek cosine limit is `≤1e-5`. The deployed vLLM fork uses `≤7e-6`. Compare fused E4M3 after dequantization. Normal-input fused output requires absolute error `<1.1e-3` or relative error `<1.01/8` per element, and cosine difference `≤1e-3`. DeepInfer vendors DeepSeek FlashMLA `bfba1fdf`. Deployed vLLM pins its own fork at `b18ed744`. [DeepSeek sparse prefill](https://github.com/deepseek-ai/FlashMLA/blob/bfba1fdfafc28fd9eb9b8e91319033976339940c/tests/test-sparse-prefill.py#L34-L43) · [vLLM sparse prefill](https://github.com/vllm-project/FlashMLA/blob/b18ed7442d7da2fdc38eac11436e28acc04cb1e6/tests/test_flash_mla_sparse_prefill.py#L346-L351) · [Fused prefill](https://github.com/deepseek-ai/FlashMLA/blob/bfba1fdfafc28fd9eb9b8e91319033976339940c/tests/test-fused-norm-rope-attn-rope-cast.py#L294-L330) · [Fused decode](https://github.com/deepseek-ai/FlashMLA/blob/bfba1fdfafc28fd9eb9b8e91319033976339940c/tests/test-fused-norm-rope-attn-rope-cast.py#L412-L436) · [Comparator](https://github.com/deepseek-ai/FlashMLA/blob/bfba1fdfafc28fd9eb9b8e91319033976339940c/tests/kernelkit/compare.py#L75-L104) · [vLLM pin](https://github.com/vllm-project/vllm/blob/08c86d27333cce0d8ac73c587e562394bf1ae0be/cmake/external_projects/flashmla.cmake#L21-L22)
+
+Pinned DeepGEMM requires `calc_diff` below `0.001` for FP8×FP8, `0.01` for mixed FP8×FP4 and `0.02` for FP4×FP4. References multiply original BF16 operands before packing. Respect the reference output dtype and valid grouped rows. [Thresholds](https://github.com/vllm-project/DeepGEMM/blob/44cba7d28066182852005c59052f035ebc18e211/tests/generators.py#L69-L74) · [Dense inputs](https://github.com/vllm-project/DeepGEMM/blob/44cba7d28066182852005c59052f035ebc18e211/tests/generators.py#L374-L398) · [Grouped inputs](https://github.com/vllm-project/DeepGEMM/blob/44cba7d28066182852005c59052f035ebc18e211/tests/generators.py#L402-L438) · [Grouped check](https://github.com/vllm-project/DeepGEMM/blob/44cba7d28066182852005c59052f035ebc18e211/tests/test_fp8_fp4.py#L154-L165)
+
+MegaMoE's SM100 emulated comparison requires aggregate `calc_diff <1e-5`, maximum per-token `<1e-4` and `<2e-3` against the FP64 reference. Require exact outputs for exact-input cases, relaunches and graph replay, and exact receive counts. The optional same-recipe dispatch, GEMM, activation and combine baseline also requires exact outputs and counts. [MegaMoE checks](https://github.com/vllm-project/DeepGEMM/blob/44cba7d28066182852005c59052f035ebc18e211/tests/test_mega_moe.py#L782-L832)
+
+Teacher-force identical token histories on held-out cases. Reuse one reference across matched candidates. Set model-level limits from matched reference variation or official quality criteria. Use first greedy divergence for diagnosis. Keep the four-prompt top-20 limits within that fixture. After operator and quick fixed-history checks pass, run short performance comparisons. The 20-minute screen and one-hour formal gate still apply. [Target-only fixture](lessons.md#l017--golden-generation-missed-held-out-score-failures) · [Formal gate](performance.md#agentx-performance-standard)
 
 ### Prepare the project host
 
@@ -62,12 +74,12 @@ export AGENTX_CLIENT_CPUS=84-95
 bash benchmarks/agentx/run-agentx.sh fetch-deepseek-v41
 ```
 
-The fetch command stages the pinned trace and checks its digest. Use the project host proxy to fetch inputs. The profiler uses the public selector from the staged corpus offline. A missing or mismatched trace stops the replay. The launcher acquires the host GPU leases before starting either server. Use the separate locked client environment on both arms. [Host environment](../AGENTS.md#working-on-this-server)
+Fetch and verify the pinned trace through the host proxy. Replay uses the public selector offline and stops on missing or mismatched data. Use the locked client environment. The launcher acquires GPU leases. [Host environment](../AGENTS.md#working-on-this-server)
 Both arms default to 0.92 GPU-memory utilization and size their KV caches automatically. Leave `AGENTX_GPU_MEMORY_UTILIZATION` unset for the formal comparison. The launch logs record the utilization and memory policy. [Launcher policy](../benchmarks/agentx/serve-deepseek-v41.sh#L224-L229)<!-- prefix: "memory_utili" -->
 
 ### Start the reference arm
 
-Use the pinned environment at `/data1/shared/dongwu.chen/environments/vllm-08c86d27333c/venv`. It requires CUDA 13.2 at `/usr/local/cuda-13.2` and the project’s CUDA 13.4 compatibility libraries. Keep ports 8000 and 8100 free. Execute the launcher in one terminal. Use a new startup log for each launch and retain it with the run.
+Use `/data1/shared/dongwu.chen/environments/vllm-08c86d27333c/venv`, `/usr/local/cuda-13.2` and the host CUDA 13.4 compatibility libraries. Keep ports 8000 and 8100 free. Retain a fresh startup log.
 
 ```bash
 mkdir -p "$PWD/artifacts"
@@ -75,7 +87,7 @@ server_log=$(mktemp "$PWD/artifacts/vllm-deepseek-v41-startup.XXXXXX.log")
 bash benchmarks/agentx/serve-hbm.sh vllm-deepseek-v41 > "$server_log" 2>&1
 ```
 
-Wait for `server_ready=http://127.0.0.1:8000` in the launcher output. The launcher allows 7,200 seconds for engine `/health` and 1,800 seconds for router `/v1/models`. Both endpoints must advertise `DeepSeek-V4.1-Flash` in `/v1/models`. Check the engine’s configured context limit in the startup log. Collect `/metrics` from port 8100. Retain startup logs if a subprocess exits or readiness fails.
+Wait for `server_ready=http://127.0.0.1:8000`. Readiness timeouts are 7,200 seconds for engine `/health` and 1,800 seconds for router `/v1/models`. Verify both model responses and the engine context limit. Collect port 8100 `/metrics`. Retain startup logs on failure.
 
 ### Start the native arm
 
@@ -111,7 +123,7 @@ Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check th
 
 Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L69)<!-- prefix: "serve_native" -->
 
-For the graph launch, retain the `graph ready` and per-rank `graph memory` records before replay. They report capture time, memory use and counts for target, draft and verifier graphs. Save the first replay's `graph wave` records. They show actual rows, bucket size, padding and replay counts for each rank. To trace every wave in a diagnostic run, add `--trace-batches` to the emitted server command. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L286-L321)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L727-L769)<!-- prefix: "void Session" -->
+Retain `graph ready` and per-rank `graph memory` from startup, then first-replay `graph wave` records. They capture time, memory, rows, buckets, padding and graph counts. Use `--trace-batches` for every diagnostic wave. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L286-L321)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L727-L769)<!-- prefix: "void Session" -->
 
 The packed cache uses 256-token pages of 227,840 bytes each. From `/server_info`, retain `gpu_memory_utilization`, `dep_cache_pages_per_rank`, `dep_page_tokens`, and `dep_page_bytes`. Keep the model’s startup and full-width memory logs with the run. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
 
@@ -161,11 +173,11 @@ The 2026-12-03 installed Release probe returned 231 prompt tokens, 189 image pos
 
 #### Measured image requests
 
-The pinned vLLM B04 image run enabled vision and configured five DSpark draft steps. It captured top-20 scores on ranks 0 and 1. The scored probe disabled thinking for its one-token requests. The native `208ffe53c699` Release ran TP1/DP4/EP4 with default CUDA graphs and five configured DSpark steps. The comparison pairs the same ranks, images and cache phases. Only eight of the 18 pairs had matching replay geometry. B04 replayed 128 rows on hot hits, and native replayed 140.
+Pinned vLLM B04 and native `208ffe53c699` ran with five configured draft steps. Native used TP1/DP4/EP4 and default graphs. Both scored one-token, thinking-disabled image requests on ranks 0 and 1 by image and cache phase. Eight of 18 pairs matched replay geometry. B04 rewound 128 rows and native 140.
 
-The selected token matched in 14 of 18 pairs. None of the pairs passed the score thresholds of 0.5 nats peak error, 0.25 nats mean error and 12 shared alternatives. On both ranks, the carrot JPEG selected token `15684` cold and on repeat. The short corn JPEG selected `77590` on both engines. An independent PNG selected `25002` cold and `10865` on repeat in both engines. The hot-minus-cold change in log odds for `10865` against `25002` was +0.5 nats on B04 and +2.125 nats on native. After JPEG-to-PNG substitution, B04 selected `540` then `10865`. Native selected `1187` then `540`.
+Selected tokens matched in 14 of 18 pairs. The historical diagnostic passed zero pairs at 0.5 nats peak, 0.25 nats mean and 12 shared alternatives. Both ranks matched cold and repeated carrot JPEG (`15684`), short corn JPEG (`77590`) and independent PNG (`25002` cold, `10865` repeated). The PNG's `10865` versus `25002` log odds rose by 0.5 nats on B04 and 2.125 nats on native. For PNG substitution and repeat, B04 selected `540`, `10865`. Native selected `1187`, `540`.
 
-Both engines reported 0, 1,024, 256 and 1,024 cached tokens for the cold JPEG, its repeat, the PNG substitution and its repeat. The changed image preserved the text prefix before its span. Native also passed all 48 public Chat Completions and Responses HTTP, usage and cache-counter checks. Ten PNG repeat output-equality controls failed. These checks qualify cache accounting. Image score and repeat-output equivalence remain open.
+Both reported 0/1,024/256/1,024 cached tokens for cold and repeated JPEG, then substituted and repeated PNG. The substitution preserved the preceding text prefix. Native passed all 48 HTTP, usage and cache checks across Chat Completions and Responses. Ten PNG repeat output-equality controls failed.
 
 The native comparison is `artifacts/deepseek-v41-takeover-image-proof/live-208ffe53c699/pinned-phasewise.json`, SHA-256 `8d23906fdae4652c0f36e86e0446b9c8891897d050034dc1c97cfd3fc60758e1`. The same directory contains `public-requests.jsonl`, SHA-256 `3f001c4748ba7833e08e9144b8508c95ee010bcf02856c6cb2d0df78167dca0a`. B04's `pinned-k5-combined-04/launch.json` has SHA-256 `65866a6b5323743282716008dcd5f77f4ae416a1991857eb15dda7e9e4366a69`. Its image receipt is `artifacts/deepseek-v41-takeover-image-proof/pinned-k5-image-02/requests.jsonl`, SHA-256 `ccda09eb9316370351299486d6393e4aa594bc64ed3d6cefd47b804aac8d4e6e`.
 
@@ -197,7 +209,7 @@ python3 benchmarks/agentx/score.py "$out" --chips 4 \
 
 Keep the wrapper exit status and harness verdict. Retain the startup log and `server-memory.json`. It records the live cache capacity and rank UUIDs. Require `agentx-c64-auto-092` for the formal comparison. Inspect `score.json` for request coverage and omissions. Report P90 TTFT and ITL. [Memory receipt capture](../benchmarks/agentx/run-agentx.sh#L61-L68)<!-- prefix: "if [[ $mode " -->
 
-If the replay remains in primers or warmup, compare the client phase timestamps with `/metrics` samples. On native, use `sglang_cpp:dep_fresh_rows_total` per rank to track fresh prefill rows. Use `vllm:request_prefill_kv_computed_tokens_count` and `vllm:generation_tokens_total` to check completed prefills and generated tokens. Retain the first-token timestamps and prefill progress with startup diagnostics. Formal scoring begins with the profiling phase. [Native prefill rows](../packages/api-protocols/src/loads.cpp#L364-L366)<!-- prefix: "emit_rank(\"m" --> · [Completion counters](../packages/api-protocols/src/loads.cpp#L402-L406)<!-- prefix: "emit(\"vllm:p" -->
+If primers or warmup stall, compare phase timestamps, `/metrics` and first-token times. Track `sglang_cpp:dep_fresh_rows_total` per rank on native. On vLLM, track `vllm:request_prefill_kv_computed_tokens_count` and `vllm:generation_tokens_total`. Formal scoring starts with profiling. [Native prefill rows](../packages/api-protocols/src/loads.cpp#L364-L366)<!-- prefix: "emit_rank(\"m" --> · [Completion counters](../packages/api-protocols/src/loads.cpp#L402-L406)<!-- prefix: "emit(\"vllm:p" -->
 
 ### Screen native performance before the formal replay
 
@@ -227,11 +239,11 @@ Score profiling turns with successful transport, a finish choice, `[DONE]`, and 
 | Actual KV hit rate | Divide summed terminal cached tokens by summed terminal prompt tokens. Count each logical token once. |
 | Theoretical KV hit rate | Divide summed hit blocks by total 64-token blocks on the same turns. Cross-check the harness aggregate with its own coverage. |
 
-Retain commands, executable and dependency hashes, plugin manifest and libraries, and checkpoint, tokenizer, and corpus identities. Preserve GPU topology, clocks, other processes, CPU placement, logs, and effective engine settings. Keep phase timestamps, raw SSE, `profile_export_aiperf.json`, `profile_export.jsonl`, and `dataset-manifest.json`. Capture engine metrics before warmup and after drain. Sample `/metrics` through warmup and profiling to retain counters at the phase boundary. Keep score numerators, denominators, timing coverage, and exclusions with the verdict. Compare cache reuse on matched turns. [Scoring details](research/deepseek-v41-agentx.md#valid-scoring-and-reuse)
+Retain commands, executable and dependency hashes, plugin manifests, and checkpoint, tokenizer and corpus identities. Record topology, clocks, other processes, CPU placement and engine settings. Keep logs, phase timestamps, raw SSE, `profile_export_aiperf.json`, `profile_export.jsonl` and `dataset-manifest.json`. Sample `/metrics` before warmup, during warmup and profiling, and after drain. Retain score counts, coverage and exclusions. Compare cache reuse on matched turns. [Scoring details](research/deepseek-v41-agentx.md#valid-scoring-and-reuse)
 
 ## Measured native context generation and prefix reuse
 
-The C11 Release used fused FlashMLA and `--deepseek_v41_paged_index=y` on B200s `1,4,5,7` in that rank order. It ran eagerly with TP1/DP4/EP4 and five configured DSpark steps. It enabled prefix caching with 56,552 pages per rank and a 140-token rewind. The target budget was 32,768 rows per rank per wave. The probe sent one streaming `/generate` request at a time to rank 0 with temperature zero, a four-token output limit, and EOS ignored.
+C11 used fused FlashMLA and `--deepseek_v41_paged_index=y` on B200s `1,4,5,7`. It ran eager TP1/DP4/EP4, with five configured draft steps, 56,552 cache pages per rank, 140 rewind tokens and 32,768 target rows per rank. Rank 0 served serial streaming `/generate` requests at temperature zero, four output tokens and EOS ignored.
 
 | Request | Prompt tokens | Cached tokens | Replayed rows | Fresh rows | Output token IDs |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -239,9 +251,9 @@ The C11 Release used fused FlashMLA and `--deepseek_v41_paged_index=y` on B200s 
 | Warm extension | 262,140 | 130,816 | 140 | 131,324 | `4181, 603, 671, 41273` |
 | Cold full context | 1,048,572 | 0 | 0 | 1,048,572 | `80901, 101694, 347, 201` |
 
-The cold full-context request used a separate cache salt. Its first token arrived in 53.109 seconds and the stream completed in 53.165 seconds. Terminal usage reported 1,048,572 prompt tokens and four completion tokens, for 1,048,576 tokens total. It finished at the four-token length limit. The active rank ran 31 prefill waves of 32,768 rows and one of 32,764 rows. Each of the three idle ranks participated in all 35 target waves.
+The cold full-context request used a separate salt. TTFT was 53.109 seconds and completion took 53.165 seconds. Usage totaled 1,048,572 prompt tokens and four completion tokens, reaching both limits. The active rank ran 31 prefill waves of 32,768 rows and one of 32,764. Idle ranks joined all 35 target waves.
 
-The warm extension reused the seed's cache salt. Its terminal usage confirmed 130,816 cached tokens. Scheduler counters recorded 140 replay rows within that cached prefix and 131,324 fresh rows.
+The warm extension reused the seed salt. Usage confirmed 130,816 cached tokens, with 140 replay rows and 131,324 fresh rows in scheduler counters.
 
 The three requests reported zero DSpark rounds.
 
@@ -255,7 +267,7 @@ The official B04 K5 text probe recorded speculative rounds. It compared four tex
 
 ## Measured vLLM reference baseline
 
-The 2026-12-01 formal replay used the pinned vLLM engine and router on B200s `1,4,5,7` in that rank order. It ran TP1/DP4/EP4 with 64 lanes, 3,600 seconds of dispatch, and a 30-second drain. The client exited successfully. The strict scorer accepted all 11,120 profiling requests with zero errors, cancellations, context-overflow skips, or excluded rows. The scoring span was 3,625.836 seconds. This historical run predates the automatic memory policy.
+The 2026-12-01 vLLM formal replay used B200s `1,4,5,7`, TP1/DP4/EP4 and 64 lanes. It dispatched for 3,600 seconds with 30 seconds of drain. The client succeeded. The scorer accepted 11,120 profiling requests without errors, cancellations, overflow skips or exclusions. The span was 3,625.836 seconds. This run predates automatic memory sizing.
 
 | Metric | vLLM reference |
 | --- | ---: |

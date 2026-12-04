@@ -8,7 +8,7 @@ Select checks for changed contracts rather than every possible parameter combina
 
 Identify operation inputs, output shape, layout, dtype, accumulation policy, and allowed error.
 Use a trusted independent reference for the property tested.
-Use exact comparisons for discrete metadata and required bitwise behavior.
+Use exact comparisons for discrete metadata, copies that preserve bits, and other required bitwise behavior.
 Justify numerical tolerances from the contract and reference precision.
 Control reduced-precision reference behavior, including TF32 when relevant.
 Wider tolerances do not explain a divergence.
@@ -47,6 +47,8 @@ An eager pass or numerical match alone cannot establish graph lifetime safety.
 Preserve the failing input, source identity, applicable seed, expected result, and actual result.
 Minimize the example while preserving the failed invariant.
 Locate the earliest incorrect state or operation.
+When execution histories diverge, replay the operation under review with identical inputs.
+Use the replay to locate the first difference that violates the contract.
 Use synchronization diagnostics to locate asynchronous failures when needed.
 Use backend memory and synchronization tools for illegal access or race questions.
 Check offset overflow, precision, padding reads, stale compilation, and partial-warp observation when relevant.

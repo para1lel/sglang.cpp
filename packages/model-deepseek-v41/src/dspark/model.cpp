@@ -29,7 +29,7 @@ using detail::WaveScratch;
 constexpr int32_t draft_noise = 128799;
 constexpr int32_t heads = WaveScratch::heads;
 constexpr int32_t rotary_width = 64;
-static_assert(draft_output_width * sizeof(float) <= bf16_bytes * heads * head_width);
+static_assert(draft_output_width + (draft_output_width / 32) <= bf16_bytes * heads * head_width);
 constexpr float softmax_scale = 0.0441941738F;
 constexpr size_t draft_bucket_count = 6;
 constexpr int32_t head_segment = draft_layers;
@@ -489,18 +489,14 @@ void DraftModelState::attend(int32_t layer) {
                                                     draft_output_groups, stream),
                    "project DSpark attention groups");
     }
-    if (rows == draft_block_size && stage.wo_b.format == WeightFormat::mxfp8 &&
-        stage.wo_b.rows == hidden_width && stage.wo_b.cols == draft_output_width) {
-        check_cuda(draft_project_attention_output(wave.grouped_output.data(), stage.wo_b,
-                                                  wave.query.data(), wave.output.data(), stream),
-                   "project DSpark attention output");
-    } else if ((rows == 40 || rows == 80) && stage.wo_b.format == WeightFormat::mxfp8 &&
-               stage.wo_b.rows == hidden_width && stage.wo_b.cols == draft_output_width) {
+    if ((rows == draft_block_size || rows == 40 || rows == 80) &&
+        stage.wo_b.format == WeightFormat::mxfp8 && stage.wo_b.rows == hidden_width &&
+        stage.wo_b.cols == draft_output_width) {
         auto* packed = as<uint8_t>(wave.query);
         auto* scales = packed + (static_cast<size_t>(rows) * draft_output_width);
         check_cuda(operators.linear_prefill_mxfp8(wave.grouped_output.data(), stage.wo_b,
                                                   wave.output.data(), rows, packed, scales, stream),
-                   "project wide DSpark attention output");
+                   "project packed DSpark attention output");
     } else {
         project(operators, wave.grouped_output.data(), stage.wo_b, wave.output.data(), rows,
                 stream);

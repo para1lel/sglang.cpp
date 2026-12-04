@@ -38,9 +38,6 @@ cudaError_t draft_project_attention_groups(const void* input, Matrix weight,
                                            DraftAttentionWorkspace scratch, void* output,
                                            int32_t rows, cudaStream_t stream);
 
-cudaError_t draft_project_attention_output(const void* input, Matrix weight, void* scratch,
-                                           void* output, cudaStream_t stream);
-
 cudaError_t draft_project_query_latent_kv(const void* input, Matrix query, Matrix kv, void* latent,
                                           void* keys, void* scratch, cudaStream_t stream);
 

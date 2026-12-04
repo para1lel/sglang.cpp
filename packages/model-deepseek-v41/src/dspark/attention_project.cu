@@ -287,42 +287,6 @@ __global__ void quantize_projection_input(const __nv_bfloat16* input, float* qua
     quantized[index] = static_cast<float>(__nv_fp8_e4m3(value / scale)) * scale;
 }
 
-__global__ void project_attention_output(const float* input, const uint8_t* codes,
-                                         __nv_bfloat16* output, const uint8_t* scales) {
-    constexpr int scale_columns = draft_output_width / warp_size;
-    constexpr int columns_per_block = threads / warp_size;
-    const unsigned lane = threadIdx.x % warp_size;
-    const unsigned column = (blockIdx.x * columns_per_block) + (threadIdx.x / warp_size);
-    const auto* weight_row = codes + static_cast<size_t>(column * draft_output_width);
-    const auto* scale_row = scales + static_cast<size_t>((column / warp_size) * scale_columns);
-    float sums[draft_block_size]{};
-#pragma unroll 4
-    for (int block = 0; block < scale_columns; ++block) {
-        const unsigned k = (block * warp_size) + lane;
-        const unsigned exponent = scale_row[block];
-        const float scale =
-            exponent == 255 ? CUDART_NAN_F
-                            : __uint_as_float(exponent << 23) + (exponent == 0 ? 0x1p-127F : 0.0F);
-        __nv_fp8_e4m3 raw{};
-        raw.__x = weight_row[k];
-        const float weight = static_cast<float>(raw) * scale;
-#pragma unroll
-        for (int row = 0; row < draft_block_size; ++row) {
-            sums[row] = fmaf(input[(row * draft_output_width) + k], weight, sums[row]);
-        }
-    }
-#pragma unroll
-    for (int row = 0; row < draft_block_size; ++row) {
-        float sum = sums[row];
-        for (int delta = warp_size / 2; delta > 0; delta /= 2) {
-            sum += __shfl_down_sync(0xffffffffU, sum, delta);
-        }
-        if (lane == 0) {
-            output[(row * hidden_width) + column] = __float2bfloat16(sum);
-        }
-    }
-}
-
 template <int Width, int FirstRows, int SecondRows = 0>
 __global__ void project_query_kv(const float* input, Matrix first, __nv_bfloat16* first_output,
                                  Matrix second, __nv_bfloat16* second_output) {
@@ -431,21 +395,6 @@ cudaError_t draft_project_attention_groups(const void* input, Matrix weight,
     const dim3 grid(draft_output_width / draft_output_groups / output_columns,
                     (rows + input_rows - 1) / input_rows, draft_output_groups);
     attention_groups<<<grid, threads, 0, stream>>>(maps, static_cast<__nv_bfloat16*>(output), rows);
-    return cudaGetLastError();
-}
-
-cudaError_t draft_project_attention_output(const void* input, Matrix weight, void* scratch,
-                                           void* output, cudaStream_t stream) {
-    constexpr int elements = draft_block_size * draft_output_width;
-    quantize_projection_input<<<elements / element_threads, element_threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(input), static_cast<float*>(scratch));
-    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
-        return status;
-    }
-    constexpr int columns_per_block = threads / warp_size;
-    project_attention_output<<<hidden_width / columns_per_block, threads, 0, stream>>>(
-        static_cast<const float*>(scratch), static_cast<const uint8_t*>(weight.data),
-        static_cast<__nv_bfloat16*>(output), weight.scales);
     return cudaGetLastError();
 }
 

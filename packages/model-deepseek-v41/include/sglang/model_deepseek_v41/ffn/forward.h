@@ -11,7 +11,6 @@
 namespace sglang::deepseek_v41 {
 
 class Operators;
-class CompactFfn;
 
 struct ExpertWeights {
     Matrix gate;
@@ -28,6 +27,7 @@ struct FfnWeights {
     int local_experts;
     ExpertWeights shared;
     int top_k;
+    const MegaMoeWeights* packed{};
 };
 
 class FfnStaging;
@@ -54,7 +54,6 @@ struct FfnWorkspace {
     DeviceBuffer activation;
     DeviceBuffer intermediate;
     DeviceBuffer expert_output;
-    CompactFfn* compact{};
 };
 
 struct FfnRank {
@@ -68,6 +67,14 @@ struct FfnRank {
     const Operators* ops;
     const uint16_t* image_mask = nullptr;
 };
+
+struct FfnRoutes {
+    int32_t* ids;
+    float* weights;
+};
+
+void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes);
+void reserve_target_ffn_gate(const FfnRank& rank);
 
 FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank,
                     const Operators* operators = nullptr);

@@ -38,11 +38,6 @@ class Operators {
     cudaError_t linear_expert_mxfp8(ExpertFp8Input input, Matrix weight, const Matrix* weights,
                                     void* output, ExpertFp8Jobs jobs,
                                     cudaStream_t stream) const noexcept;
-    bool supports_bounded_experts() const noexcept;
-    cudaError_t linear_expert_mxfp8_bounded(ExpertFp8Input input, const Matrix* weights,
-                                            void* output, ExpertFp8Jobs jobs,
-                                            const int32_t* active_jobs,
-                                            cudaStream_t stream) const noexcept;
     bool supports_routed_tma() const noexcept;
     cudaError_t encode_routed_mxfp4_map(Matrix weight, RoutedTensorMap* map) const noexcept;
     cudaError_t linear_expert_mxfp8_tma(ExpertFp8Input input, RoutedExpertBank bank, void* output,

@@ -2,6 +2,7 @@
 
 #include "sglang/json.h"
 #include "sglang/model_deepseek_v41/device.h"
+#include "sglang/model_deepseek_v41/detail/megamoe.h"
 #include "sglang/model_deepseek_v41/detail/vision/kernels.h"
 
 #include <openssl/evp.h>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -206,7 +208,7 @@ bool engram_table(std::string_view name) {
     return name.ends_with(".engram.embed.weight");
 }
 
-int expert_owner(std::string_view name) {
+int expert_index(std::string_view name) {
     constexpr std::string_view routed = ".ffn.experts.";
     const auto at = name.find(routed);
     if (at == std::string_view::npos) {
@@ -220,7 +222,32 @@ int expert_owner(std::string_view name) {
         id >= count * dep_ranks) {
         throw std::invalid_argument("Invalid checkpoint expert: " + std::string(name));
     }
-    return id / count;
+    return id;
+}
+
+struct PackedExpertCopy {
+    std::string_view layer;
+    int local_expert;
+    ExpertProjection projection;
+};
+
+std::optional<PackedExpertCopy> target_expert(std::string_view name, int expert) {
+    if (!name.starts_with("layers.") || !name.ends_with(".weight"))
+        return {};
+    const auto suffix = name.find(".ffn.");
+    if (suffix == std::string_view::npos ||
+        (expert < 0 && !name.substr(suffix).starts_with(".ffn.shared_experts.")))
+        return {};
+    ExpertProjection projection = ExpertProjection::gate;
+    if (name.ends_with(".w1.weight"))
+        projection = ExpertProjection::gate;
+    else if (name.ends_with(".w3.weight"))
+        projection = ExpertProjection::up;
+    else if (name.ends_with(".w2.weight"))
+        projection = ExpertProjection::down;
+    else
+        throw std::invalid_argument("Invalid packed target expert: " + std::string(name));
+    return PackedExpertCopy{name.substr(0, suffix), expert < 0 ? -1 : expert % 96, projection};
 }
 
 WeightFormat weight_format(std::string_view dtype, const std::string& name) {
@@ -244,6 +271,7 @@ struct Copy {
     int32_t rows;
     int32_t cols;
     WeightFormat format;
+    std::optional<PackedExpertCopy> packed;
 };
 
 struct Transfer {
@@ -346,7 +374,7 @@ reorder_output_tiles(ShardTransfer& transfer, const std::string& name, Tensor we
 }
 
 void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std::string& name,
-                 std::string_view payload, int rank_count) {
+                 std::string_view payload, int rank_count, TargetFfn target_ffn) {
     if (name.ends_with(".scale") && header.contains(name.substr(0, name.size() - 6) + ".weight"))
         return;
     const Tensor weight = read_tensor(header, name, payload);
@@ -355,8 +383,20 @@ void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std:
     const auto prepared = prepare_mixer(transfer, name, weight);
     const auto [prepared_data, prepared_scales] =
         reorder_output_tiles(transfer, name, weight, format, prepared, scale.data);
-    const int owner = expert_owner(name);
+    const int expert = expert_index(name);
+    const auto packed =
+        target_ffn == TargetFfn::mega_moe ? target_expert(name, expert) : std::nullopt;
+    const int experts = (name.starts_with("mtp.") ? 128 : 384) / dep_ranks;
+    const int owner = expert < 0 ? -1 : expert / experts;
     const int cols = format == WeightFormat::mxfp4 ? weight.cols * 2 : weight.cols;
+    if (packed) {
+        constexpr int ffn_width = 2304;
+        const bool down = packed->projection == ExpertProjection::down;
+        const auto expected = expert < 0 ? WeightFormat::mxfp8 : WeightFormat::mxfp4;
+        if (format != expected || weight.rows != (down ? hidden_width : ffn_width) ||
+            cols != (down ? ffn_width : hidden_width))
+            throw std::invalid_argument("Invalid DeepSeek expert tensor " + name);
+    }
     for (int rank = 0; rank < rank_count; ++rank) {
         if (owner >= 0 && owner != rank)
             continue;
@@ -371,10 +411,10 @@ void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std:
             scales = slice_rows(scale, begin, end);
         }
         auto& plan = transfer.ranks[rank];
-        const size_t offset = allocate_offset(plan.bytes, data.size());
-        const size_t scale_offset = allocate_offset(plan.bytes, scales.size());
+        const size_t offset = packed ? 0 : allocate_offset(plan.bytes, data.size());
+        const size_t scale_offset = packed ? 0 : allocate_offset(plan.bytes, scales.size());
         plan.tensors.emplace_back(name, data, scales, offset, scale_offset,
-                                  static_cast<int32_t>(end - begin), cols, format);
+                                  static_cast<int32_t>(end - begin), cols, format, packed);
     }
 }
 
@@ -396,6 +436,7 @@ class WeightStorage {
     int device = -1;
     size_t bytes = 0;
     std::vector<DeviceBuffer> slabs;
+    std::map<std::string, MegaMoeWeights, std::less<>> packed;
 };
 
 RankWeights::RankWeights() : storage_(std::make_unique<WeightStorage>()) {
@@ -411,6 +452,11 @@ const Matrix& RankWeights::at(std::string_view name) const {
     throw std::out_of_range("Missing checkpoint tensor: " + std::string(name));
 }
 
+const MegaMoeWeights* RankWeights::packed_ffn(std::string_view layer) const noexcept {
+    const auto found = storage_->packed.find(layer);
+    return found == storage_->packed.end() ? nullptr : &found->second;
+}
+
 size_t RankWeights::bytes() const noexcept {
     return storage_->bytes;
 }
@@ -420,23 +466,26 @@ int RankWeights::device() const noexcept {
 }
 
 Checkpoint::Checkpoint(const std::filesystem::path& directory,
-                       const std::array<int, dep_ranks>& devices, bool load_draft)
-    : Checkpoint(directory, devices, load_draft, false) {
+                       const std::array<int, dep_ranks>& devices, TargetFfn target_ffn,
+                       bool load_draft)
+    : Checkpoint(directory, devices, target_ffn, load_draft, false) {
 }
 
 RankWeights Checkpoint::load_vision(const std::filesystem::path& directory, int device) {
-    Checkpoint checkpoint(directory, {device}, false, true);
+    Checkpoint checkpoint(directory, {device}, TargetFfn::nccl, false, true);
     return std::move(checkpoint.ranks_.front());
 }
 
 Checkpoint::Checkpoint(const std::filesystem::path& directory,
-                       const std::array<int, dep_ranks>& devices, bool load_draft,
-                       bool vision_only) {
+                       const std::array<int, dep_ranks>& devices, TargetFfn target_ffn,
+                       bool load_draft, bool vision_only)
+    : target_ffn_(target_ffn) {
     const MappedFile config(directory / "config.json");
     const MappedFile index(directory / "model.safetensors.index.json");
     validate_config(config.bytes());
     const auto shards = read_index(index.bytes(), load_draft, vision_only);
     const int rank_count = vision_only ? 1 : dep_ranks;
+    std::array<DeviceBuffer, dep_ranks> pack_staging;
     Digest digest;
     for (int rank = 0; rank < rank_count; ++rank)
         ranks_[rank].storage_->device = devices[rank];
@@ -452,7 +501,7 @@ Checkpoint::Checkpoint(const std::filesystem::path& directory,
         const auto& header = object(data);
         ShardTransfer transfer;
         for (const auto& key : keys)
-            plan_tensor(transfer, header, key, payload, rank_count);
+            plan_tensor(transfer, header, key, payload, rank_count, target_ffn_);
         for (int rank = 0; rank < rank_count; ++rank) {
             auto& weights = ranks_[rank];
             auto& storage = *weights.storage_;
@@ -460,9 +509,21 @@ Checkpoint::Checkpoint(const std::filesystem::path& directory,
             if (plan.tensors.empty())
                 continue;
             const DeviceGuard guard(storage.device);
-            auto* base = static_cast<uint8_t*>(
-                storage.slabs.emplace_back(storage.device, plan.bytes).data());
+            uint8_t* base = nullptr;
+            if (plan.bytes != 0)
+                base = static_cast<uint8_t*>(
+                    storage.slabs.emplace_back(storage.device, plan.bytes).data());
             for (const auto& copy : plan.tensors) {
+                if (copy.packed) {
+                    const auto& expert = *copy.packed;
+                    const auto [bank, inserted] =
+                        storage.packed.try_emplace(std::string(expert.layer), storage.device, 96);
+                    if (inserted)
+                        storage.bytes += bank->second.bytes();
+                    bank->second.upload(pack_staging[rank], expert.local_expert, expert.projection,
+                                        copy.data, copy.scales);
+                    continue;
+                }
                 auto* tensor = base + copy.offset;
                 auto* scale = copy.scales.empty() ? nullptr : base + copy.scale_offset;
                 check_cuda(
@@ -483,6 +544,10 @@ Checkpoint::Checkpoint(const std::filesystem::path& directory,
 
 const RankWeights& Checkpoint::rank(size_t rank) const {
     return ranks_.at(rank);
+}
+
+TargetFfn Checkpoint::target_ffn() const noexcept {
+    return target_ffn_;
 }
 
 const std::string& Checkpoint::identity() const noexcept {

@@ -1,6 +1,7 @@
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 
 #include "sglang/api_protocols/detail/deepseek_v41_media.h"
+#include "sglang/model_deepseek_v41/detail/megamoe.h"
 #include "sglang/model_deepseek_v41/device.h"
 
 #include <algorithm>
@@ -130,6 +131,12 @@ const char* storage_dtype(WeightFormat format) {
     return "unknown";
 }
 
+void report_packed_ffn(int rank) {
+    std::cerr << ("DeepSeek-V4.1-Flash rank=" + std::to_string(rank) +
+                  " tensor=layers.0.ffn layout=deep_gemm_mega_moe experts=96 shared_experts=1" +
+                  " routed_dtype=MXFP4 shared_dtype=MXFP8\n");
+}
+
 void report_tensor(int rank, const RankWeights& weights, const std::string& name) {
     const auto& tensor = weights.at(name);
     const int storage_cols = tensor.format == WeightFormat::mxfp4 ? tensor.cols / 2 : tensor.cols;
@@ -149,8 +156,12 @@ void report_checkpoint(const Runtime& runtime) {
                       " cuda_device=" + std::to_string(weights.device()) +
                       " loaded_bytes=" + std::to_string(weights.bytes()) + '\n');
         report_tensor(rank, weights, "layers.0.attn.wq_a.weight");
-        report_tensor(rank, weights,
-                      "layers.0.ffn.experts." + std::to_string(rank * 96) + ".w1.weight");
+        if (runtime.checkpoint.target_ffn() == TargetFfn::mega_moe) {
+            report_packed_ffn(rank);
+        } else {
+            report_tensor(rank, weights,
+                          "layers.0.ffn.experts." + std::to_string(rank * 96) + ".w1.weight");
+        }
         report_tensor(rank, weights, "layers.1.engram.embed.weight");
         if (runtime.settings.draft_steps != 0)
             report_tensor(rank, weights, "mtp.0.main_proj.weight");
@@ -261,7 +272,8 @@ Runtime::Runtime(Settings config, SglangCapabilityV1 transport, Operators native
     : settings(std::move(config)), operators(native_ops), dep(transport_api(transport)),
       dep_context(transport.context), devices(placement(dep, dep_context, settings.device)),
       tokenizer(settings.checkpoint / "tokenizer.json", TokenizerProfile::deepseek_v41),
-      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0),
+      checkpoint(settings.checkpoint, devices, select_target_ffn(devices),
+                 settings.draft_steps != 0),
       checkpoint_path(settings.checkpoint.native()),
       generation_defaults(read_generation_defaults(settings.checkpoint)), startup(startup_time) {
     profile = {

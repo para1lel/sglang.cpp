@@ -1,6 +1,5 @@
 #include "sglang/model_deepseek_v41/ffn/forward.h"
 
-#include "sglang/model_deepseek_v41/detail/compact_ffn.h"
 #include "sglang/model_deepseek_v41/detail/mega_gate.h"
 #include "sglang/model_deepseek_v41/detail/operators.h"
 #include "sglang/model_deepseek_v41/detail/small_target_gate.h"
@@ -128,7 +127,10 @@ struct alignas(16) DispatchRow {
     unsigned padding[3];
 };
 
-using PackedRows = PackedFfnRows;
+struct PackedRows {
+    uint8_t* values;
+    uint8_t* scales;
+};
 
 struct Activation {
     const __nv_bfloat16* gate;
@@ -152,14 +154,9 @@ __device__ float swiglu_value(Activation activation, RowIndex index) {
     return __fmul_rn(__fmul_rn(__fmul_rn(gate, inverse), up), weight);
 }
 
-template <bool SwiGlu, bool Bounded>
-__global__ void quantize_rows(Activation activation, PackedRows packed, int width,
-                              const int32_t* active_rows) {
+template <bool SwiGlu>
+__global__ void quantize_rows(Activation activation, PackedRows packed, int width) {
     const auto row = static_cast<int>(blockIdx.x);
-    if constexpr (Bounded) {
-        if (row >= *active_rows)
-            return;
-    }
     const auto col = static_cast<int>((blockIdx.y * blockDim.x) + threadIdx.x);
     const int index = (row * width) + col;
     const float value =
@@ -286,17 +283,10 @@ ExpertFp8Input projection_input(PackedRows rows, int width) {
 }
 
 template <bool SwiGlu = false>
-void quantize(const FfnRank& rank, Activation activation, PackedRows packed, int width, int rows,
-              const int32_t* active_rows = nullptr) {
+void quantize(const FfnRank& rank, Activation activation, PackedRows packed, int width, int rows) {
     constexpr int block = 128;
     const dim3 grid(rows, width / block);
-    if (active_rows == nullptr) {
-        quantize_rows<SwiGlu, false>
-            <<<grid, block, 0, rank.stream>>>(activation, packed, width, nullptr);
-    } else {
-        quantize_rows<SwiGlu, true>
-            <<<grid, block, 0, rank.stream>>>(activation, packed, width, active_rows);
-    }
+    quantize_rows<SwiGlu><<<grid, block, 0, rank.stream>>>(activation, packed, width);
     check_cuda(cudaGetLastError(), "Quantize DeepSeek expert activations");
 }
 
@@ -431,12 +421,53 @@ void run_expert(const FfnRank& rank, const ExpertWeights& expert, ExpertFp8Input
             {expert.down, nullptr, {nullptr, rows, hidden_width}}, rank.output);
 }
 
+struct RoutedFfnBatch {
+    ExpertFp8Input input;
+    const float* weights;
+    void* output;
+    const ExpertTile* jobs;
+    int rows;
+    int max_jobs;
+};
+
+void run_routed_ffn(const FfnRank& rank, const RoutedFfnBatch& batch) {
+    auto& ws = *rank.workspace;
+    const int width = rank.weights->shared.gate.rows;
+    const auto local = static_cast<size_t>(rank.weights->local_experts);
+    const auto* matrices = static_cast<const Matrix*>(rank.weights->routed.data());
+    const auto* maps = static_cast<const RoutedTensorMap*>(rank.weights->routed_maps.data());
+    constexpr int minimum_tma_jobs = 13;
+    const bool use_tma = maps != nullptr && batch.max_jobs >= minimum_tma_jobs;
+    const auto packed = packed_rows(ws.intermediate, batch.rows, width);
+    const auto project_batch = [&](ExpertFp8Input input, size_t offset, void* output, int columns) {
+        const ExpertFp8Jobs jobs{batch.jobs, batch.max_jobs, columns};
+        const auto* bank = matrices + offset;
+        if (use_tma) {
+            check_cuda(rank.ops->linear_expert_mxfp8_tma(input, {bank, maps + offset}, output, jobs,
+                                                         nullptr, rank.stream),
+                       "Project DeepSeek routed expert activations with TMA");
+        } else {
+            project(rank, input, {{}, bank, jobs}, output);
+        }
+    };
+    project_batch(batch.input, 0, ws.gate.data(), width);
+    project_batch(batch.input, local, ws.up.data(), width);
+    const Activation activation{
+        static_cast<const __nv_bfloat16*>(ws.gate.data()),
+        static_cast<const __nv_bfloat16*>(ws.up.data()),
+        batch.weights,
+    };
+    quantize<true>(rank, activation, packed, width, batch.rows);
+    project_batch(projection_input(packed, width), 2 * local, batch.output, hidden_width);
+}
+
 void compute_experts(const FfnRank& rank, const RankRoutePlan& plan) {
     DeviceGuard guard(rank.device);
     auto& ws = *rank.workspace;
     if (rank.rows > 0) {
-        run_shared_ffn(rank, projection_input(packed_rows(ws.activation, rank.rows, hidden_width),
-                                              hidden_width));
+        run_expert(
+            rank, rank.weights->shared,
+            projection_input(packed_rows(ws.activation, rank.rows, hidden_width), hidden_width));
     }
     if (plan.incoming_rows == 0) {
         return;
@@ -457,8 +488,6 @@ void compute_experts(const FfnRank& rank, const RankRoutePlan& plan) {
                              expert_jobs(ws.indices.data(), plan),
                              rows,
                              plan.tensor_jobs,
-                             nullptr,
-                             nullptr,
                          });
     scatter_expert<<<rows, threads, 0, rank.stream>>>(
         output, slots, static_cast<__nv_bfloat16*>(ws.incoming.data()));
@@ -498,15 +527,15 @@ void forward_chunk(const SglangDepV1& dep, SglangDepGroupV1* group,
 
 size_t ffn_workspace_upper_bound(const FfnWeights& weights, int32_t rows) {
     const auto count = static_cast<size_t>(rows);
+    constexpr size_t max_router_splits = 8;
+    const size_t router = count * weights.router.rows * max_router_splits * sizeof(float);
+    const size_t route = count * weights.top_k * (sizeof(int32_t) + sizeof(float));
     const auto outbound = std::min(count, static_cast<size_t>(chunk_rows)) * weights.top_k;
     const auto incoming = outbound * dep_ranks;
     constexpr size_t granularity = 512;
     const auto storage_rows = ((incoming + granularity - 1) / granularity) * granularity;
     const auto width = static_cast<size_t>(weights.shared.gate.rows);
     const auto jobs = (incoming / expert_tile_rows) + weights.local_experts;
-    constexpr size_t max_router_splits = 8;
-    const size_t router = count * weights.router.rows * max_router_splits * sizeof(float);
-    const size_t route = count * weights.top_k * (sizeof(int32_t) + sizeof(float));
     const size_t indices =
         (((2 * outbound) + incoming) * sizeof(int32_t)) + (jobs * sizeof(ExpertTile));
     const size_t packets = (outbound + (2 * storage_rows)) * row_bytes;
@@ -515,6 +544,12 @@ size_t ffn_workspace_upper_bound(const FfnWeights& weights, int32_t rows) {
     return std::max(router, small_target_gate::scratch_bytes(16)) + route + indices + packets +
            intermediates + packed_bytes(storage_rows, hidden_width) +
            packed_bytes(storage_rows, width);
+}
+
+void reserve_target_ffn_gate(const FfnRank& rank) {
+    const auto scratch = std::max(small_target_gate::scratch_bytes(std::min(16, rank.rows)),
+                                  target_mega_gate_scratch_bytes(rank.rows));
+    rank.workspace->logits.reserve(rank.device, scratch);
 }
 
 void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
@@ -546,56 +581,6 @@ void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
     }
 }
 
-void pack_ffn_input(const FfnRank& rank, PackedRows packed) {
-    const Activation activation{static_cast<const __nv_bfloat16*>(rank.input), nullptr, nullptr};
-    quantize(rank, activation, packed, hidden_width, rank.rows);
-}
-
-void run_shared_ffn(const FfnRank& rank, ExpertFp8Input input) {
-    run_expert(rank, rank.weights->shared, input);
-}
-
-void run_routed_ffn(const FfnRank& rank, const RoutedFfnBatch& batch) {
-    auto& ws = *rank.workspace;
-    const int width = rank.weights->shared.gate.rows;
-    const auto local = static_cast<size_t>(rank.weights->local_experts);
-    const auto* matrices = static_cast<const Matrix*>(rank.weights->routed.data());
-    const auto* maps = static_cast<const RoutedTensorMap*>(rank.weights->routed_maps.data());
-    constexpr int minimum_tma_jobs = 13;
-    constexpr int minimum_bounded_tma_rows = 48;
-    constexpr int maximum_small_target_slots = 144;
-    const bool small_target = local == 96 && batch.rows <= maximum_small_target_slots;
-    const bool bounded_tma = rank.rows >= minimum_bounded_tma_rows || small_target;
-    const bool use_tma =
-        maps != nullptr &&
-        (batch.active_jobs == nullptr ? batch.max_jobs >= minimum_tma_jobs : bounded_tma);
-    const auto packed = packed_rows(ws.intermediate, batch.rows, width);
-    const auto project_batch = [&](ExpertFp8Input input, size_t offset, void* output, int columns) {
-        const ExpertFp8Jobs jobs{batch.jobs, batch.max_jobs, columns};
-        const auto* bank = matrices + offset;
-        if (use_tma) {
-            check_cuda(rank.ops->linear_expert_mxfp8_tma(input, {bank, maps + offset}, output, jobs,
-                                                         batch.active_jobs, rank.stream),
-                       "Project DeepSeek routed expert activations with TMA");
-        } else if (batch.active_jobs == nullptr) {
-            project(rank, input, {{}, bank, jobs}, output);
-        } else {
-            check_cuda(rank.ops->linear_expert_mxfp8_bounded(input, bank, output, jobs,
-                                                             batch.active_jobs, rank.stream),
-                       "Project compact DeepSeek expert activations");
-        }
-    };
-    project_batch(batch.input, 0, ws.gate.data(), width);
-    project_batch(batch.input, local, ws.up.data(), width);
-    const Activation activation{
-        static_cast<const __nv_bfloat16*>(ws.gate.data()),
-        static_cast<const __nv_bfloat16*>(ws.up.data()),
-        batch.weights,
-    };
-    quantize<true>(rank, activation, packed, width, batch.rows, batch.active_rows);
-    project_batch(projection_input(packed, width), 2 * local, batch.output, hidden_width);
-}
-
 void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,
                  const std::array<FfnRank, dep_ranks>& ranks) {
     static_assert(dep_ranks == SGLANG_DEP_RANKS);
@@ -606,8 +591,6 @@ void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,
             rank.weights->top_k != top_k || rank.weights->local_experts != local_experts)
             throw std::invalid_argument("Incompatible DeepSeek FFN rank geometry");
     }
-    if (try_compact_ffn(ranks.front().workspace->compact, ranks))
-        return;
     int max_rows = 0;
     for (const auto& rank : ranks) {
         max_rows = std::max(max_rows, rank.rows);

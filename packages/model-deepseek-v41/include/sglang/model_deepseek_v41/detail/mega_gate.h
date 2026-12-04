@@ -24,6 +24,7 @@ struct MegaGateOutput {
     float* weights;
 };
 
+size_t target_mega_gate_scratch_bytes(int max_rows);
 void launch_mega_gate(const MegaGateInput& input, MegaGateOutput output, DeviceBuffer& scores);
 }
 

@@ -333,6 +333,15 @@ CUtensorMap map(const void* data, TensorTile shape) {
 }
 }
 
+size_t target_mega_gate_scratch_bytes(int max_rows) {
+    MegaGateInput input{};
+    input.experts = 384;
+    int slots = 0;
+    for (input.rows = 17; input.rows <= max_rows; ++input.rows)
+        slots = std::max(slots, input.rows * split_count(input));
+    return static_cast<size_t>(slots) * input.experts * sizeof(float);
+}
+
 void launch_mega_gate(const MegaGateInput& input, MegaGateOutput output, DeviceBuffer& scores) {
     const int splits = split_count(input);
     scores.reserve(input.device,

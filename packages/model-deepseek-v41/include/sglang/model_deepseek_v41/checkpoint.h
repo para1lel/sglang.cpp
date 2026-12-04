@@ -21,6 +21,9 @@ inline constexpr float rms_epsilon = 1e-20F;
 
 class WeightStorage;
 class Checkpoint;
+class MegaMoeWeights;
+
+enum class TargetFfn { nccl, mega_moe };
 
 class RankWeights {
   public:
@@ -32,6 +35,7 @@ class RankWeights {
     RankWeights& operator=(const RankWeights&) = delete;
 
     const Matrix& at(std::string_view name) const;
+    const MegaMoeWeights* packed_ffn(std::string_view layer) const noexcept;
     size_t bytes() const noexcept;
     int device() const noexcept;
 
@@ -44,14 +48,16 @@ class RankWeights {
 class Checkpoint {
   public:
     Checkpoint(const std::filesystem::path& directory, const std::array<int, dep_ranks>& devices,
-               bool load_draft);
+               TargetFfn target_ffn, bool load_draft);
     static RankWeights load_vision(const std::filesystem::path& directory, int device);
     const RankWeights& rank(size_t rank) const;
+    TargetFfn target_ffn() const noexcept;
     const std::string& identity() const noexcept;
 
   private:
     Checkpoint(const std::filesystem::path& directory, const std::array<int, dep_ranks>& devices,
-               bool load_draft, bool vision_only);
+               TargetFfn target_ffn, bool load_draft, bool vision_only);
+    TargetFfn target_ffn_;
     std::array<RankWeights, dep_ranks> ranks_;
     std::string identity_;
 };

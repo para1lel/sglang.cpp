@@ -10,6 +10,7 @@ target("sglang_deepseek_v41_kernels")
     else
         add_packages("sglang-cutlass-headers")
     end
+    add_packages("sglang-deepgemm-index-headers")
     add_includedirs("include", "../parallel-runtime/include", "../ops-deepseek-v41/include",
                     "../../core/include")
     add_sysincludedirs(path.join(toolkit, "include"), path.join(toolkit, "include/cccl"))
@@ -99,4 +100,17 @@ target("deepseek-v41-ordinary-sampling-oracle")
     add_files("tests/ordinary_sampling_oracle.cpp", "src/ordinary_sampling.cu",
               "src/device.cpp", "src/dspark/verifier.cpp", "src/runtime.cpp",
               "src/sampling.cpp", "src/serving.cpp", "src/session.cpp")
+target_end()
+
+target("deepseek-v41-megamoe-topology")
+    set_kind("binary")
+    set_default(false)
+    set_targetdir("$(builddir)/bin")
+    add_includedirs("include", "../parallel-runtime/include", "../ops-deepseek-v41/include",
+                    "../../core/include")
+    add_sysincludedirs(path.join(toolkit, "include"))
+    add_linkdirs(path.join(toolkit, "lib"))
+    add_rpathdirs(path.join(toolkit, "lib"))
+    add_syslinks("cudart")
+    add_files("tests/megamoe_topology.cpp", "src/device.cpp", "src/ffn/megamoe_topology.cpp")
 target_end()

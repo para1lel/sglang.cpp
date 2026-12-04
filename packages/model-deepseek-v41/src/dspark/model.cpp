@@ -844,6 +844,10 @@ void DraftModel::reserve_workspace() {
     state_->verification.reserve(state_->device, lanes);
 }
 
+size_t DraftModel::ffn_workspace_reserve(int32_t rows) const {
+    return ffn_workspace_upper_bound(state_->stages.front().ffn, rows);
+}
+
 size_t DraftModel::window_bytes() const noexcept {
     size_t bytes = 0;
     for (const auto& stage : state_->stages)
@@ -993,5 +997,4 @@ void DraftModel::launch_verification(float* target_logits, std::span<const Draft
 std::span<const DraftVerificationResult> DraftModel::verification_results() const {
     return {state_->verification.host_results.data(), state_->verification_count};
 }
-
 }

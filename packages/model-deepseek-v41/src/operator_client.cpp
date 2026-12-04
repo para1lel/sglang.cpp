@@ -116,20 +116,6 @@ cudaError_t Operators::linear_expert_mxfp8(ExpertFp8Input input, Matrix weight,
         api_->linear_expert_mxfp8(context_, input, weight, weights, output, jobs, stream));
 }
 
-bool Operators::supports_bounded_experts() const noexcept {
-    constexpr auto size = offsetof(SglangOpsDeepSeekV41V1, linear_expert_mxfp8_bounded) +
-                          sizeof(api_->linear_expert_mxfp8_bounded);
-    return api_->struct_size >= size && api_->linear_expert_mxfp8_bounded != nullptr;
-}
-
-cudaError_t Operators::linear_expert_mxfp8_bounded(ExpertFp8Input input, const Matrix* weights,
-                                                   void* output, ExpertFp8Jobs jobs,
-                                                   const int32_t* active_jobs,
-                                                   cudaStream_t stream) const noexcept {
-    return static_cast<cudaError_t>(api_->linear_expert_mxfp8_bounded(
-        context_, input, weights, output, jobs, active_jobs, stream));
-}
-
 bool Operators::supports_routed_tma() const noexcept {
     constexpr auto size = offsetof(SglangOpsDeepSeekV41V1, linear_expert_mxfp8_tma) +
                           sizeof(api_->linear_expert_mxfp8_tma);

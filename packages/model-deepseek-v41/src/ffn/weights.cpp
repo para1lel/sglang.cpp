@@ -61,6 +61,7 @@ FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, i
         throw std::invalid_argument("Invalid DeepSeek routing tensors at " + prefix);
 
     const int local = router.rows / dep_ranks;
+    const auto* packed = weights.packed_ffn(layer_prefix);
     FfnWeights ffn{
         router,
         static_cast<const float*>(bias.data),
@@ -68,9 +69,13 @@ FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, i
         {},
         {},
         local,
-        load_expert(weights, prefix + ".shared_experts", WeightFormat::mxfp8),
+        packed != nullptr ? ExpertWeights{}
+                          : load_expert(weights, prefix + ".shared_experts", WeightFormat::mxfp8),
         router.rows == target_experts ? 6 : 3,
+        packed,
     };
+    if (packed != nullptr)
+        return ffn;
     std::vector<Matrix> routed(3 * static_cast<size_t>(local));
     for (int i = 0; i < local; ++i) {
         const auto expert =

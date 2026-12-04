@@ -1,9 +1,9 @@
 #include "sglang/model_deepseek_v41/target.h"
 
-#include "sglang/model_deepseek_v41/detail/compact_ffn.h"
 #include "sglang/model_deepseek_v41/detail/decode_graph.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/media.h"
+#include "sglang/model_deepseek_v41/detail/megamoe.h"
 #include "sglang/model_deepseek_v41/detail/mhc_prenorm.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 #include "sglang/model_deepseek_v41/detail/score.h"
@@ -676,7 +676,7 @@ struct TargetState {
     SglangDepGroupV1* group;
     std::array<std::unique_ptr<RankState>, dep_ranks> ranks;
     std::unique_ptr<Engram> engram;
-    CompactFfnOwner compact_ffn;
+    std::unique_ptr<MegaMoeWorkspace> mega_ffn;
 };
 
 TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenizer,
@@ -696,10 +696,13 @@ TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenize
     }
     engram = std::make_unique<Engram>(operators, tokenizer, weights, devices, layout.max_rows, api,
                                       group);
-    if (operators.supports_bounded_experts()) {
-        compact_ffn = create_compact_ffn(devices, streams);
-        for (auto& rank : ranks) {
-            rank->ffn.compact = compact_ffn.get();
+    if (checkpoint.target_ffn() == TargetFfn::mega_moe) {
+        mega_ffn = std::make_unique<MegaMoeWorkspace>(devices, streams);
+        for (int layer = 0; layer < target_layers; ++layer) {
+            std::array<const MegaMoeWeights*, dep_ranks> packed{};
+            for (int rank = 0; rank < dep_ranks; ++rank)
+                packed[rank] = ranks[rank]->layers[layer].weights.packed;
+            mega_ffn->bind(layer, packed, devices);
         }
     }
 }
@@ -745,7 +748,10 @@ void TargetState::layer(int32_t index, const std::array<const DecodeBucket*, dep
             rank.work.output.data(), &rank.operators, rank.image_mask(),
         };
     }
-    forward_ffn(*dep, group, ffn);
+    if (mega_ffn != nullptr)
+        mega_ffn->forward(index, ffn);
+    else
+        forward_ffn(*dep, group, ffn);
     const int32_t next = index + 1;
     const bool standalone = has_engram(next) || next == target_layers;
     for (const auto& rank : ranks) {
@@ -779,6 +785,18 @@ void TargetModel::reserve_workspace(int32_t rows) {
         rank->reserve_compute(rows, {});
         rank->attention.reserve_workspace(rows, rank->stream.get());
         rank->scores.reserve(rank->device, target_prompt_score_rows);
+        if (state_->mega_ffn != nullptr) {
+            MegaMoeWorkspace::reserve_routes({
+                &rank->layers.front().weights,
+                &rank->ffn,
+                rank->device,
+                rank->stream.get(),
+                rows,
+                nullptr,
+                nullptr,
+                &rank->operators,
+            });
+        }
         if (rank->draft)
             rank->draft->reserve_workspace();
     }
@@ -823,10 +841,15 @@ size_t TargetModel::workspace_reserve(TargetWorkspaceShape shape) const {
     const size_t media = (retained * row_bytes) + vision_scratch + image_metadata;
     const size_t history_bytes = count * sizeof(std::array<int32_t, 4>);
     const size_t sampling = sizeof(PinnedSamples) + ordinary_sampling_tile_bytes(score_lanes);
-    const auto& weights = state_->ranks.front()->layers.front().weights;
-    const auto draft_rows = shape.lanes * draft_block_size;
-    return media + history_bytes + sampling +
-           ffn_workspace_upper_bound(weights, std::max(shape.rows, draft_rows));
+    if (state_->mega_ffn == nullptr) {
+        const auto& weights = state_->ranks.front()->layers.front().weights;
+        const auto ffn_rows = std::max(shape.rows, shape.lanes * draft_block_size);
+        return media + history_bytes + sampling + ffn_workspace_upper_bound(weights, ffn_rows);
+    }
+    const auto& draft = state_->ranks.front()->draft;
+    const auto draft_workspace =
+        draft ? draft->ffn_workspace_reserve(shape.lanes * draft_block_size) : 0;
+    return media + history_bytes + sampling + draft_workspace;
 }
 
 std::array<TargetGraphRun, dep_ranks> TargetModel::prepare_decode_graphs(int32_t max_rows) {
@@ -906,7 +929,9 @@ AttentionMemory TargetModel::attention_memory(int32_t rank) const noexcept {
 }
 
 size_t TargetModel::device_bytes() const noexcept {
-    size_t bytes = state_->engram->device_bytes() + compact_ffn_bytes(state_->compact_ffn.get());
+    size_t bytes = state_->engram->device_bytes();
+    if (state_->mega_ffn != nullptr)
+        bytes += state_->mega_ffn->bytes();
     for (const auto& rank : state_->ranks)
         bytes += rank->device_bytes();
     return bytes;

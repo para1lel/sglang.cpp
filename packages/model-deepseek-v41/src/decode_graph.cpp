@@ -65,4 +65,23 @@ void DecodeGraph::launch() const {
     check_cuda(cudaGraphLaunch(exec_, stream_), "Launch DeepSeek decode graph");
 }
 
+uint32_t DecodeBucket::capture(int device, cudaStream_t stream, int32_t first_global_layer,
+                               const std::function<void(int32_t, bool)>& enqueue) {
+    uint32_t captured = 0;
+    for (int32_t segment = 0; segment <= target_layers; ++segment) {
+        auto graph = std::make_unique<DecodeGraph>(device, stream);
+        if (!graph->capture([&] { enqueue(segment, false); }))
+            break;
+        segments[segment] = std::move(graph);
+        ++captured;
+        if (retained_decode && segment > first_global_layer) {
+            auto global = std::make_unique<DecodeGraph>(device, stream);
+            if (global->capture([&] { enqueue(segment, true); })) {
+                retained[segment - 1] = std::move(global);
+                ++captured;
+            }
+        }
+    }
+    return captured;
+}
 }

@@ -84,6 +84,21 @@ target("deepseek-v41-upper-prefill-oracle")
               "src/device.cpp", "src/operator_client.cpp")
 target_end()
 
+target("deepseek-v41-retained-dispatch")
+    set_kind("binary")
+    set_default(false)
+    set_targetdir("$(builddir)/bin")
+    add_includedirs("include", "../parallel-runtime/include", "../sequence-cache/include",
+                    "../ops-deepseek-v41/include", "../execution-cuda/include",
+                    "../generation-scheduler/include", "../model-qwen/include",
+                    "../../core/include")
+    add_sysincludedirs(path.join(toolkit, "include"))
+    add_cxxflags("-ffunction-sections", "-fdata-sections", {force = true})
+    add_ldflags("-Wl,--gc-sections", {force = true})
+    add_files("tests/retained_dispatch.cpp", "src/attention/*.cpp", "src/decode_graph.cpp",
+              "src/device.cpp", "src/operator_client.cpp", "src/target.cpp")
+target_end()
+
 target("deepseek-v41-ordinary-sampling-oracle")
     set_kind("binary")
     set_default(false)

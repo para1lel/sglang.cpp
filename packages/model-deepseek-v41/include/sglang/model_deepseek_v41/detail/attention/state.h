@@ -220,7 +220,8 @@ struct TargetAttentionState {
 
     void allocate_pages(int32_t capacity);
     void reserve_workspace(int32_t rows, cudaStream_t stream);
-    void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream, int32_t graph_rows);
+    void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream, int32_t padded_rows,
+                 bool use_graph_workspace);
     void reserve_decode_metadata(int32_t rows);
     void append(const AttentionLane& lane);
     void append_emissions(const AttentionLane& lane, int32_t row_base);
@@ -281,9 +282,11 @@ struct TargetAttentionState {
     int32_t page_tokens;
     int32_t page_capacity;
     Operators operators;
-    bool decode_graph = false;
+    bool graph_workspace = false;
+    bool padded_decode = false;
     bool banked_prefill = false;
     bool retained_decode = false;
+    int32_t retained_workspace_rows = 0;
     size_t fast_prefill_tile_bytes = 0;
     int32_t gathered_prefill_owner = -1;
     int32_t gathered_prefill_layer = -1;

@@ -103,16 +103,13 @@ TargetAttentionState::TargetAttentionState(const RankWeights& weights, const Ope
     if (operators.supports_wide_sparse_prefill())
         check_cuda(operators.wide_sparse_prefill_initialize(), "Initialize wide sparse prefill");
     const bool fused_prefill = operators.supports_fused_sparse_prefill();
-    const bool retained = std::ranges::any_of(retained_decode_widths, [&](int32_t rows) {
-        return operators.retained_sparse_workspace(rows) != 0;
-    });
-    if (fused_prefill || retained) {
+    if (fused_prefill || page_tokens == retained_page_tokens) {
         cudaDeviceProp properties{};
         check_cuda(cudaGetDeviceProperties(&properties, device), "Read target attention device");
         const bool blackwell = properties.major == 10 && properties.minor == 0 &&
                                properties.multiProcessorCount == 148;
         banked_prefill = blackwell && fused_prefill;
-        retained_decode = blackwell && retained && page_tokens == retained_page_tokens;
+        retained_decode = blackwell && page_tokens == retained_page_tokens;
     }
     cursors.resize(active_slots);
     for (int32_t layer = 0; layer < target_layers; ++layer) {
@@ -244,7 +241,7 @@ void TargetAttentionState::reserve() {
 
 TargetAttentionState::TileScratchShape TargetAttentionState::tile_scratch_shape() const noexcept {
     const auto rows =
-        decode_graph ? attention_tile_rows : std::min(plan.rows(), attention_tile_rows);
+        graph_workspace ? attention_tile_rows : std::min(plan.rows(), attention_tile_rows);
     const auto legacy_rows = std::max(plan.legacy_sparse_rows, upper.legacy_sparse_rows);
     const auto legacy = plan.sparse_prefill_runs.empty() ? rows : std::min(rows, legacy_rows);
     return {rows, plan.max_visible[0], legacy};
@@ -390,26 +387,33 @@ void TargetAttention::reserve_workspace(int32_t rows, cudaStream_t stream) {
 }
 
 void TargetAttention::reserve_retained_decode(int32_t graph_rows) {
-    if (!state_->retained_decode)
-        return;
-    for (const auto rows : retained_decode_widths | std::views::reverse) {
+    size_t bytes = 0;
+    for (const auto rows : retained_decode_widths) {
         if (rows > graph_rows)
-            continue;
-        if (const auto bytes = state_->operators.retained_sparse_workspace(rows); bytes != 0) {
-            state_->tile_scratch.reserve(state_->device, bytes);
             break;
-        }
+        if (!supports_retained_decode(rows))
+            continue;
+        const auto required = state_->operators.retained_sparse_workspace(rows);
+        if (required == 0)
+            throw std::runtime_error("DeepSeek CUDA provider returned zero retained sparse "
+                                     "attention workspace for " +
+                                     std::to_string(rows) + " rows");
+        bytes = std::max(bytes, required);
+    }
+    if (bytes != 0) {
+        state_->tile_scratch.reserve(state_->device, bytes);
+        state_->retained_workspace_rows = std::max(state_->retained_workspace_rows, graph_rows);
     }
 }
 
 void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream,
-                              int32_t graph_rows) {
-    state_->prepare(lanes, stream, graph_rows);
+                              int32_t padded_rows, bool use_graph_workspace) {
+    state_->prepare(lanes, stream, padded_rows, use_graph_workspace);
 }
 
 uint64_t TargetAttention::graph_generation() const noexcept {
-    const auto& plan = state_->decode_graph ? state_->plan : state_->inactive_plan;
-    const auto& work = state_->decode_graph ? state_->work : state_->inactive_work;
+    const auto& plan = state_->graph_workspace ? state_->plan : state_->inactive_plan;
+    const auto& work = state_->graph_workspace ? state_->work : state_->inactive_work;
     return state_->tile_scratch.size() + plan.device_bytes() + work.device_bytes();
 }
 
@@ -430,10 +434,9 @@ void TargetAttention::write_upper_prefill_cache(const void* input, cudaStream_t 
 }
 
 bool TargetAttention::supports_retained_decode(int32_t rows) const noexcept {
-    const auto bytes = state_->operators.retained_sparse_workspace(rows);
     return state_->retained_decode && state_->page_capacity > 0 &&
            state_->page_capacity <= std::numeric_limits<int32_t>::max() / retained_page_tokens &&
-           bytes != 0 && bytes <= state_->tile_scratch.size();
+           std::ranges::binary_search(retained_decode_widths, rows);
 }
 
 bool TargetAttention::can_replay_retained_decode(
@@ -442,11 +445,12 @@ bool TargetAttention::can_replay_retained_decode(
     constexpr int32_t narrow_min_window = 58;
     constexpr int32_t narrow_min_visible = 58;
     const bool narrow = rows <= 12;
-    return std::cmp_less_equal(active_rows, rows) &&
+    return active_rows != 0 && std::cmp_less_equal(active_rows, rows) &&
            (!narrow || std::cmp_equal(active_rows, rows)) &&
            active_rows == lanes.size() * verifier_rows && supports_retained_decode(rows) &&
            std::ranges::all_of(lanes, [narrow](const AttentionLane& lane) {
                return !lane.prefill && lane.end - lane.begin == verifier_rows && lane.begin > 0 &&
+                      lane.begin >= lane.prefix_hit &&
                       (!narrow || (lane.begin - lane.swa_floor >= narrow_min_window - 1 &&
                                    (lane.begin + 1) / 2 >= narrow_min_visible));
            });

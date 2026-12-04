@@ -246,8 +246,8 @@ void Session::plan_cache() {
     model_.prepare_transport();
     const int32_t graph_rows =
         std::min(options_.max_target_rows, options_.max_lanes * (options_.mtp_steps + 1));
+    model_.prepare_decode_graphs(graph_rows, options_.cuda_graphs != 0, options_.mtp_steps != 0);
     if (options_.cuda_graphs != 0) {
-        model_.prepare_decode_graphs(graph_rows);
         for (auto* draft : model_.draft()) {
             if (draft != nullptr)
                 draft->prepare_graphs();
@@ -346,7 +346,7 @@ void Session::prepare_graphs() {
     const auto start = std::chrono::steady_clock::now();
     const int32_t rows =
         std::min(options_.max_target_rows, options_.max_lanes * (options_.mtp_steps + 1));
-    const auto runs = model_.prepare_decode_graphs(rows);
+    const auto runs = model_.prepare_decode_graphs(rows, true, options_.mtp_steps != 0);
     const auto drafts = model_.draft();
     for (auto* draft : drafts) {
         if (draft != nullptr)
@@ -789,9 +789,13 @@ void Session::trace_graphs(uint64_t wave_id, bool eligible,
                            const std::array<std::vector<Output>, dep_ranks>& results) {
     const bool replayed =
         std::ranges::any_of(runs, [](const auto& run) { return run.replayed_segments != 0; });
-    if (!runtime_.settings.trace_batches && (!replayed || graph_replay_reported_))
+    const bool retained_eager =
+        std::ranges::any_of(runs, [](const auto& run) { return run.retained_eager_layers != 0; });
+    if (!runtime_.settings.trace_batches && (!replayed || graph_replay_reported_) &&
+        (!retained_eager || retained_eager_reported_))
         return;
     graph_replay_reported_ |= replayed;
+    retained_eager_reported_ |= retained_eager;
     for (int rank = 0; rank < dep_ranks; ++rank) {
         const auto& wave = waves_[rank];
         const auto& run = runs[rank];
@@ -815,6 +819,7 @@ void Session::trace_graphs(uint64_t wave_id, bool eligible,
                       " target_padding_rows=" + std::to_string(padded) +
                       " target_replayed_layers=" + std::to_string(run.replayed_layers) +
                       " target_retained_layers=" + std::to_string(run.retained_replayed_layers) +
+                      " target_retained_eager_layers=" + std::to_string(run.retained_eager_layers) +
                       " target_replayed_segments=" + std::to_string(run.replayed_segments) +
                       " target_captured_segments=" + std::to_string(run.captured_segments) +
                       " target_resident_segments=" + std::to_string(run.resident_segments) +

@@ -29,6 +29,12 @@ bool complete(const SglangOpsDeepSeekV41V1* api) noexcept {
            api->dspark_markov != nullptr;
 }
 
+bool has_retained_sparse_attention(const SglangOpsDeepSeekV41V1* api) noexcept {
+    constexpr auto size = offsetof(SglangOpsDeepSeekV41V1, retained_sparse_attention) +
+                          sizeof(api->retained_sparse_attention);
+    return api->struct_size >= size && api->retained_sparse_workspace != nullptr &&
+           api->retained_sparse_attention != nullptr;
+}
 }
 
 Operators::Operators(SglangCapabilityV1 capability)
@@ -300,17 +306,17 @@ cudaError_t Operators::fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch
     return static_cast<cudaError_t>(api_->fast_sparse_prefill(context_, batch, workspace, stream));
 }
 
-size_t Operators::retained_sparse_workspace(int32_t rows) const noexcept {
-    constexpr auto size = offsetof(SglangOpsDeepSeekV41V1, retained_sparse_attention) +
-                          sizeof(api_->retained_sparse_attention);
-    if (api_->struct_size < size || api_->retained_sparse_workspace == nullptr ||
-        api_->retained_sparse_attention == nullptr)
-        return 0;
+size_t Operators::retained_sparse_workspace(int32_t rows) const {
+    if (!has_retained_sparse_attention(api_))
+        throw std::runtime_error(
+            "DeepSeek CUDA provider is missing retained sparse attention callbacks");
     return api_->retained_sparse_workspace(context_, rows);
 }
 
 cudaError_t Operators::retained_sparse_attention(SglangDeepSeekV41RetainedBatchV1 batch,
                                                  cudaStream_t stream) const noexcept {
+    if (!has_retained_sparse_attention(api_))
+        return cudaErrorNotSupported;
     return static_cast<cudaError_t>(api_->retained_sparse_attention(context_, batch, stream));
 }
 

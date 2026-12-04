@@ -47,6 +47,7 @@ struct TargetGraphRun {
     uint32_t captured_segments = 0;
     uint32_t bucket_rows = 0;
     uint32_t resident_segments = 0;
+    uint32_t retained_eager_layers = 0;
 };
 
 inline constexpr int32_t target_prompt_score_rows = 128;
@@ -73,7 +74,8 @@ class TargetModel {
     void reserve_workspace(int32_t rows);
     void prepare_transport();
     size_t workspace_reserve(TargetWorkspaceShape shape) const;
-    std::array<TargetGraphRun, dep_ranks> prepare_decode_graphs(int32_t max_rows);
+    std::array<TargetGraphRun, dep_ranks>
+    prepare_decode_graphs(int32_t max_rows, bool capture = true, bool retained_verification = true);
     std::array<TargetGraphRun, dep_ranks>
     forward(const std::array<TargetRankBatch, dep_ranks>& batches, bool pure_decode_graph = false);
     std::span<const float> logits(int32_t rank, std::span<const int32_t> rows);

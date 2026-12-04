@@ -192,14 +192,15 @@ bool decode_graph_eligible(std::span<const AttentionLane> lanes, int32_t graph_r
 }
 
 void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStream_t stream,
-                                   int32_t graph_rows) {
+                                   int32_t padded_rows, bool use_graph_workspace) {
     const DeviceGuard guard(device);
-    if (graph_rows != 0 && !decode_graph_eligible(lanes, graph_rows))
-        throw std::invalid_argument("Invalid target attention decode graph batch");
-    if (decode_graph != (graph_rows != 0)) {
+    if (padded_rows != 0 && !decode_graph_eligible(lanes, padded_rows))
+        throw std::invalid_argument("Invalid target attention padded decode batch");
+    padded_decode = padded_rows != 0;
+    if (graph_workspace != use_graph_workspace) {
         std::swap(plan, inactive_plan);
         std::swap(work, inactive_work);
-        decode_graph = graph_rows != 0;
+        graph_workspace = use_graph_workspace;
     }
     plan.reset();
     upper.reset();
@@ -212,16 +213,16 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
         append(lane);
     }
     upper.append_retained(plan, cut_spans);
-    if (decode_graph) {
-        plan.pad_decode(graph_rows);
-        reserve_decode_metadata(graph_rows);
-    }
-    if (!decode_graph && operators.supports_wide_sparse_prefill()) {
+    if (padded_decode)
+        plan.pad_decode(padded_rows);
+    if (graph_workspace)
+        reserve_decode_metadata(padded_rows);
+    if (!padded_decode && operators.supports_wide_sparse_prefill()) {
         plan.plan_sparse_prefill();
         upper.plan_sparse_prefill();
     }
     reserve();
-    if (!decode_graph && fused_kv.data() != nullptr) {
+    if (!padded_decode && fused_kv.data() != nullptr) {
         const auto shape = tile_scratch_shape();
         const auto shared_limit =
             plan.sparse_prefill_runs.empty() ? 0 : operators.fused_sparse_prefill_shared_kv_limit();

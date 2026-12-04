@@ -135,6 +135,7 @@ class Session {
     std::array<bool, dep_ranks> first_wave_reported_{};
     std::array<bool, dep_ranks> full_width_reported_{};
     bool graph_replay_reported_ = false;
+    bool retained_eager_reported_ = false;
     Sampler sampler_;
     std::vector<float> target_probabilities_;
     uint64_t admissions_ = 0;

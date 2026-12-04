@@ -110,7 +110,7 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
                                                             &CandidateRange::end)
                                  : query_batch.candidate_ranges.end();
     const bool paged_keys = owner.page_rows % index_subpage_rows == 0;
-    const bool paged_prefill = !decode_graph && !uses_candidates && paged_keys &&
+    const bool paged_prefill = !padded_decode && !uses_candidates && paged_keys &&
                                (owner.page_rows == 128 || owner.page_rows == 256) &&
                                top_k == max_index_topk && upper_bound >= paged_min_visible;
     for (int32_t start = 0; start < count;) {
@@ -120,7 +120,7 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
             uses_candidates ? std::min(count - start, range->end - base) : count - start;
         auto max_visible = upper_bound;
         int32_t physical_map_offset = -1;
-        if (!decode_graph) {
+        if (!padded_decode) {
             const auto host_spans = std::span(spans.host).subspan(base, limit);
             if (paged_prefill) {
                 const auto run = paged_index_run(host_spans);
@@ -388,13 +388,13 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
                                                      stream),
                        "Run wide target sparse prefill");
         } else {
-            const bool retained = batch.retained_decode && row == 0 && run_rows == wave.rows() &&
-                                  top_k == max_index_topk;
+            if (batch.retained_decode && (row != 0 || run_rows != wave.rows()))
+                throw std::logic_error("Retained target attention requires a single decode tile");
             const SglangDeepSeekV41RetainedBatchV1 decode{
                 run_query,     weights.sink,        spans, selected, run_rotary, packed, launch,
                 page_capacity, tile_scratch.data(),
             };
-            launch_packed_attention(decode, retained, stream);
+            launch_packed_attention(decode, batch.retained_decode, stream);
         }
         start += run_rows;
         const auto end = row + run_rows;
@@ -487,8 +487,11 @@ void TargetAttentionState::forward(int32_t layer, AttentionBuffers buffers, cuda
     const auto owner = cache_owner(layer);
     const int32_t top_k =
         owner < 0 ? 0 : std::min(max_index_topk, batch.max_visible[cache_ratio(owner) - 1]);
+    const bool retained = buffers.retained_decode && owner >= 0;
+    if (retained && (!padded_decode || rows > retained_workspace_rows || top_k != max_index_topk))
+        throw std::logic_error("Invalid retained target attention decode plan or workspace");
     const bool write_window = layer != candidate_layer || upper.rows() == 0;
-    const bool retained_pair = decode_graph && rows >= 48 && rows <= 96;
+    const bool retained_pair = padded_decode && rows >= 48 && rows <= 96;
     const bool joined =
         write_window && !tiles.compact && (rows <= compact_projection_pair_rows || retained_pair) &&
         (rows >= prefill_projection_min_rows || plan.rows() < prefill_projection_min_rows) &&
@@ -538,7 +541,7 @@ void TargetAttentionState::forward(int32_t layer, AttentionBuffers buffers, cuda
                 count,
                 normalized + (row_offset * query_rank),
                 wide_query ? query + (row_offset * query_heads * head_width) : nullptr,
-                buffers.retained_decode,
+                retained,
             };
             attend(attention, tile, stream);
         }

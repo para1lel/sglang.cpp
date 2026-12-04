@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/target.h"
 
+#include "sglang/model_deepseek_v41/detail/attention/state.h"
 #include "sglang/model_deepseek_v41/detail/decode_graph.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/media.h"
@@ -15,6 +16,7 @@
 #include "sglang/model_deepseek_v41/ffn/mhc.h"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -104,12 +106,6 @@ size_t TargetScoreBuffers::bytes() const noexcept {
            logits.size();
 }
 
-struct DecodeBucket {
-    int32_t rows = 0;
-    std::array<std::unique_ptr<DecodeGraph>, target_layers + 1> segments;
-    std::array<std::unique_ptr<DecodeGraph>, target_layers> retained;
-};
-
 struct TargetWorkspace {
     explicit TargetWorkspace(int device);
     size_t bytes() const noexcept;
@@ -139,9 +135,10 @@ size_t TargetWorkspace::bytes() const noexcept {
 struct RankState {
     RankState(const Operators& ops, const RankWeights& weights, int rank, int lanes,
               int page_tokens, int page_capacity, bool use_draft);
-    bool prepare(const TargetRankBatch& batch, const DecodeBucket* bucket);
-    TargetGraphRun prepare_graphs(int32_t max_rows);
-    const DecodeBucket* decode_bucket(size_t count) const noexcept;
+    bool prepare(const TargetRankBatch& batch, int32_t padded_rows, const DecodeBucket* bucket);
+    TargetGraphRun prepare_graphs(int32_t max_rows, bool capture);
+    const DecodeBucket* decode_bucket(const TargetRankBatch& batch, bool replay,
+                                      bool& retained) const;
     size_t graph_storage_size() const noexcept;
     void select_workspace(bool decode) noexcept;
     void reserve_compute(int32_t capacity, std::span<const int32_t> retained);
@@ -201,7 +198,8 @@ struct RankState {
     std::vector<DecodeBucket> graphs;
     int32_t graph_capacity = 0;
     uint32_t graph_resident = 0;
-    size_t graph_storage = 0;
+    std::optional<size_t> graph_storage;
+    bool retained_verification = false;
 };
 
 RankState::RankState(const Operators& ops, const RankWeights& weights, int rank, int lanes,
@@ -225,16 +223,16 @@ RankState::RankState(const Operators& ops, const RankWeights& weights, int rank,
                                              ffn);
 }
 
-bool RankState::prepare(const TargetRankBatch& batch, const DecodeBucket* bucket) {
+bool RankState::prepare(const TargetRankBatch& batch, int32_t padded_rows,
+                        const DecodeBucket* bucket) {
     const DeviceGuard guard(device);
     rows = static_cast<int>(batch.tokens.size());
     has_images = !batch.images.empty();
-    const int32_t graph_rows = bucket == nullptr ? 0 : bucket->rows;
     select_workspace(bucket != nullptr);
-    attention.prepare(batch.lanes, stream.get(), graph_rows);
+    attention.prepare(batch.lanes, stream.get(), padded_rows, bucket != nullptr);
     if (rows == 0)
         return false;
-    const auto count = std::max(rows, graph_rows);
+    const auto count = std::max(rows, padded_rows);
     reserve_compute(count, attention.retained_rows());
     history.reserve(device, batch.history.size_bytes());
     check_cuda(cudaMemcpyAsync(work.ids.data(), batch.tokens.data(), batch.tokens.size_bytes(),
@@ -248,7 +246,7 @@ bool RankState::prepare(const TargetRankBatch& batch, const DecodeBucket* bucket
         check_cuda(cudaMemsetAsync(padding, 0, (count - rows) * sizeof(int32_t), stream.get()),
                    "Pad DeepSeek target tokens");
     }
-    if (bucket != nullptr && graph_storage == graph_storage_size()) {
+    if (bucket != nullptr && bucket->segments[0] && graph_storage == graph_storage_size()) {
         bucket->segments[0]->launch();
         return true;
     }
@@ -284,67 +282,70 @@ size_t RankState::graph_storage_size() const noexcept {
     return attention.graph_generation() + storage.bytes();
 }
 
-TargetGraphRun RankState::prepare_graphs(int32_t max_rows) {
+TargetGraphRun RankState::prepare_graphs(int32_t max_rows, bool capture) {
     const DeviceGuard guard(device);
     graph_capacity = max_rows;
     graphs.clear();
     graph_resident = 0;
-    if (max_rows == 0)
+    graph_storage.reset();
+    if (max_rows == 0 || (!capture && !retained_verification))
         return {};
-    select_workspace(true);
-    attention.prepare({}, stream.get(), max_rows);
-    reserve_compute(max_rows, {});
+    if (capture) {
+        select_workspace(true);
+        attention.prepare({}, stream.get(), max_rows, true);
+        reserve_compute(max_rows, {});
+    }
     TargetGraphRun run{};
     for (const auto limit : decode_buckets) {
         const int32_t count = std::min(limit, max_rows);
-        attention.prepare({}, stream.get(), count);
         DecodeBucket bucket{};
         bucket.rows = count;
-        const bool capture_retained = attention.supports_retained_decode(count);
-        for (int32_t segment = 0; segment <= target_layers; ++segment) {
-            auto graph = std::make_unique<DecodeGraph>(device, stream.get());
-            if (!graph->capture([&] {
+        bucket.retained_decode = retained_verification && attention.supports_retained_decode(count);
+        if (capture) {
+            attention.prepare({}, stream.get(), count, true);
+            const auto captured = bucket.capture(
+                device, stream.get(), kv_owner_layers.front(), [&](int32_t segment, bool retained) {
                     if (segment == 0) {
                         embed_tokens(count, {});
                     } else {
-                        forward_attention(segment - 1, count, true);
+                        forward_attention(segment - 1, count, true, retained);
                         prepare_ffn(segment - 1, count);
                     }
-                })) {
-                break;
-            }
-            bucket.segments[segment] = std::move(graph);
-            ++run.captured_segments;
-            if (capture_retained && segment > 2) {
-                auto retained = std::make_unique<DecodeGraph>(device, stream.get());
-                if (retained->capture([&] {
-                        forward_attention(segment - 1, count, true, true);
-                        prepare_ffn(segment - 1, count);
-                    })) {
-                    bucket.retained[segment - 1] = std::move(retained);
-                    ++run.captured_segments;
-                }
-            }
+                });
+            run.captured_segments += captured;
+            if (bucket.segments.back() || bucket.retained_decode)
+                graph_resident += captured;
+            else
+                bucket.segments = {};
         }
-        if (bucket.segments.back()) {
-            graph_resident +=
-                (target_layers + 1) +
-                static_cast<uint32_t>(std::ranges::count_if(
-                    bucket.retained, [](const auto& graph) { return graph != nullptr; }));
-            graphs.push_back(std::move(bucket));
-        }
+        graphs.push_back(std::move(bucket));
         if (count == max_rows)
             break;
     }
-    graph_storage = graph_storage_size();
+    if (capture)
+        graph_storage = graph_storage_size();
     run.resident_segments = graph_resident;
     return run;
 }
 
-const DecodeBucket* RankState::decode_bucket(size_t count) const noexcept {
-    const auto it =
-        std::ranges::lower_bound(graphs, static_cast<int32_t>(count), {}, &DecodeBucket::rows);
-    return it == graphs.end() ? nullptr : &*it;
+const DecodeBucket* RankState::decode_bucket(const TargetRankBatch& batch, bool replay,
+                                             bool& retained) const {
+    if (batch.tokens.empty() || !batch.images.empty() || (!replay && !batch.full_verification))
+        return nullptr;
+    const auto first = std::ranges::find_if(graphs, [&](const auto& bucket) {
+        return std::cmp_greater_equal(bucket.rows, batch.tokens.size());
+    });
+    if (first == graphs.end())
+        return nullptr;
+    retained = retained_verification && batch.full_verification &&
+               attention.can_replay_retained_decode(first->rows, batch.tokens.size(), batch.lanes);
+    if (retained)
+        return &*first;
+    if (!replay)
+        return nullptr;
+    const auto ordinary = std::find_if(
+        first, graphs.end(), [](const auto& bucket) { return bucket.segments.back() != nullptr; });
+    return ordinary == graphs.end() ? nullptr : &*ordinary;
 }
 
 const uint16_t* RankState::image_mask() const noexcept {
@@ -765,20 +766,22 @@ void TargetState::layer(int32_t index, const std::array<const DecodeBucket*, dep
         auto& rank = *ranks[i];
         const auto& layer = rank.layers[index];
         const auto* bucket = selected[i];
-        if (rank.rows != 0 && bucket != nullptr) {
-            const auto& retained = bucket->retained[index];
-            const bool use_retained = retained_decode[i] && retained != nullptr;
-            const auto& segment = use_retained ? retained : bucket->segments[index + 1];
+        const bool retained = retained_decode[i] && index >= kv_owner_layers.front();
+        const DecodeGraph* segment = nullptr;
+        if (bucket != nullptr)
+            segment = retained ? bucket->retained[index].get() : bucket->segments[index + 1].get();
+        auto& run = graph_runs[i];
+        if (rank.rows != 0 && segment != nullptr) {
             segment->launch();
-            graph_runs[i].retained_replayed_layers += static_cast<uint32_t>(use_retained);
-            ++graph_runs[i].replayed_layers;
-            ++graph_runs[i].replayed_segments;
+            run.retained_replayed_layers += static_cast<uint32_t>(retained);
+            ++run.replayed_layers;
+            ++run.replayed_segments;
         } else if (rank.rows != 0) {
             const DeviceGuard guard(rank.device);
-            const bool padded = graph_runs[i].bucket_rows != 0;
-            const auto count = padded ? static_cast<int32_t>(graph_runs[i].bucket_rows) : rank.rows;
-            rank.forward_attention(index, count, padded);
-            rank.prepare_ffn(index, padded ? count : rank.rows);
+            const auto count = std::max(static_cast<int32_t>(run.bucket_rows), rank.rows);
+            rank.forward_attention(index, count, run.bucket_rows != 0, retained);
+            rank.prepare_ffn(index, count);
+            run.retained_eager_layers += static_cast<uint32_t>(retained);
         }
         ffn[i] = {
             &layer.weights,          &rank.ffn,       rank.device,
@@ -881,14 +884,17 @@ size_t TargetModel::workspace_reserve(TargetWorkspaceShape shape) const {
     return ((count + image_halo) * row_bytes) + (lanes * largest_image);
 }
 
-std::array<TargetGraphRun, dep_ranks> TargetModel::prepare_decode_graphs(int32_t max_rows) {
+std::array<TargetGraphRun, dep_ranks>
+TargetModel::prepare_decode_graphs(int32_t max_rows, bool capture, bool retained_verification) {
     if (max_rows < 0 || max_rows > decode_buckets.back())
         throw std::invalid_argument("Invalid DeepSeek target graph capacity");
     std::array<TargetGraphRun, dep_ranks> runs{};
     for (size_t rank = 0; rank < runs.size(); ++rank) {
         auto& state = *state_->ranks[rank];
-        state.attention.reserve_retained_decode(max_rows);
-        runs[rank] = state.prepare_graphs(max_rows);
+        state.retained_verification = retained_verification;
+        if (retained_verification)
+            state.attention.reserve_retained_decode(max_rows);
+        runs[rank] = state.prepare_graphs(max_rows, capture);
     }
     return runs;
 }
@@ -902,24 +908,19 @@ TargetModel::forward(const std::array<TargetRankBatch, dep_ranks>& batches,
     for (size_t i = 0; i < batches.size(); ++i) {
         auto& rank = *state_->ranks[i];
         const auto& batch = batches[i];
-        if (pure_decode_graph && batch.images.empty() && !batch.tokens.empty() &&
-            decode_graph_eligible(batch.lanes, rank.graph_capacity)) {
-            if (rank.graph_storage != rank.graph_storage_size())
-                runs[i] = rank.prepare_graphs(rank.graph_capacity);
-            selected[i] = rank.decode_bucket(batch.tokens.size());
-        }
-        if (selected[i] != nullptr) {
-            const auto rows = selected[i]->rows;
-            runs[i].bucket_rows = static_cast<uint32_t>(rows);
-            retained_decode[i] =
-                batch.full_verification &&
-                rank.attention.can_replay_retained_decode(rows, batch.tokens.size(), batch.lanes);
-        }
+        const bool replay = pure_decode_graph && rank.graph_storage && batch.images.empty() &&
+                            !batch.tokens.empty() &&
+                            decode_graph_eligible(batch.lanes, rank.graph_capacity);
+        if (replay && rank.graph_storage != rank.graph_storage_size())
+            runs[i] = rank.prepare_graphs(rank.graph_capacity, true);
+        const auto* bucket = rank.decode_bucket(batch, replay, retained_decode[i]);
+        const auto padded_rows = bucket == nullptr ? 0 : bucket->rows;
+        selected[i] = replay ? bucket : nullptr;
+        runs[i].bucket_rows = static_cast<uint32_t>(padded_rows);
         runs[i].resident_segments = rank.graph_resident;
-        if (rank.prepare(batch, selected[i]))
-            ++runs[i].replayed_segments;
-        else
+        if (!rank.prepare(batch, padded_rows, selected[i]))
             selected[i] = nullptr;
+        runs[i].replayed_segments += static_cast<uint32_t>(selected[i] != nullptr);
     }
     for (int32_t layer = 0; layer < target_layers; ++layer)
         state_->layer(layer, selected, retained_decode, runs);

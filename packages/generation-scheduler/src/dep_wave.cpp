@@ -182,8 +182,10 @@ void DepService::State::commit(DepModel& model, int rank_id, const SglangModelDe
         throw std::runtime_error("Model DEP wave made no progress");
     job->position = result.committed_end;
     job->emitted += emitted;
-    if (options.config.prefix_cache_enabled != 0 && input.options.publish_prefix_checkpoints &&
-        !job->health_check) {
+    if (job->rooted_media) {
+        rank.publish_media(*job);
+    } else if (options.config.prefix_cache_enabled != 0 &&
+               input.options.publish_prefix_checkpoints && !job->health_check) {
         append_output(job->output_history, result.output);
         append_output(job->output_history, result.overflow);
         const int end = std::min(job->position, job->prompt_end + job->emitted);

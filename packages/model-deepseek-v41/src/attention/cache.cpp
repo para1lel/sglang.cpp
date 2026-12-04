@@ -45,10 +45,38 @@ void TargetAttentionState::build_window(int32_t layer, const AttentionPlan& batc
     auto* packed = static_cast<uint8_t*>(work.window.data());
     check_cuda(operators.pack(kv, nullptr, packed, count, CacheFormat::swa_mxfp8, stream),
                "Pack target sliding-window KV");
+    if (!batch.media_copies.empty())
+        capture_media_roots(layer, batch, packed, stream);
     check_cuda(operators.copy_cache_rows(
                    packed, batch.window_sources.data(), nullptr, staged_window_at(layer),
                    static_cast<int32_t>(batch.window_sources.host.size()), swa_row_bytes, stream),
                "Stage target sliding-window KV");
+}
+
+void TargetAttentionState::capture_media_roots(int32_t layer, const AttentionPlan& batch,
+                                               const uint8_t* packed, cudaStream_t stream) const {
+    for (const auto& copy : batch.media_copies) {
+        const auto* ring =
+            ring_at(layer) + (static_cast<size_t>(copy.lane) * attention_window * swa_row_bytes);
+        auto* output = media_root_at(copy.slot, layer);
+        for (auto position = copy.begin; position < copy.fresh;) {
+            const auto offset = position % attention_window;
+            const auto count = std::min(copy.fresh - position, attention_window - offset);
+            const auto destination = static_cast<size_t>(position - copy.begin) * swa_row_bytes;
+            const auto source = static_cast<size_t>(offset) * swa_row_bytes;
+            const auto bytes = static_cast<size_t>(count) * swa_row_bytes;
+            check_cuda(cudaMemcpyAsync(output + destination, ring + source, bytes,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "Save retained media prefix sliding window");
+            position += count;
+        }
+        const auto destination = static_cast<size_t>(copy.fresh - copy.begin) * swa_row_bytes;
+        const auto source = static_cast<size_t>(copy.row) * swa_row_bytes;
+        const auto bytes = static_cast<size_t>(copy.end - copy.fresh) * swa_row_bytes;
+        check_cuda(cudaMemcpyAsync(output + destination, packed + source, bytes,
+                                   cudaMemcpyDeviceToDevice, stream),
+                   "Save fresh media prefix sliding window");
+    }
 }
 
 void TargetAttentionState::project_fresh(const void* input, Matrix weight, float* output,

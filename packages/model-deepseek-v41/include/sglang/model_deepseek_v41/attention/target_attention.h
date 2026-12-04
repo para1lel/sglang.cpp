@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sglang/model_deepseek_v41/checkpoint.h"
+#include "sglang/model_dep_batch_api.h"
 
 #include <cuda_runtime_api.h>
 
@@ -23,6 +24,7 @@ struct AttentionLane {
     int32_t earliest_commit = -1;
     bool prefill = false;
     bool allow_upper_trim = false;
+    std::span<const SglangModelDepMediaCaptureV1> media_captures;
 };
 
 bool upper_prefill_enabled(int32_t rank_rows) noexcept;
@@ -35,6 +37,7 @@ struct AttentionMemory {
     size_t swa_chunk;
     size_t swa_staged;
     size_t global_index_pages;
+    size_t media_roots;
 };
 
 struct TargetAttentionState;
@@ -50,6 +53,9 @@ class TargetAttention {
     TargetAttention& operator=(TargetAttention&&) = delete;
 
     void allocate_pages(int32_t capacity);
+    void restore_media_root(int32_t lane, SglangModelDepMediaCaptureV1 root, int32_t hit,
+                            cudaStream_t stream);
+    static int32_t media_floor(int32_t replay) noexcept;
     void reserve_workspace(int32_t rows, cudaStream_t stream);
     void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream, int32_t graph_rows = 0);
     uint64_t graph_generation() const noexcept;

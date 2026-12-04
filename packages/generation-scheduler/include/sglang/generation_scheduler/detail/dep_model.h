@@ -23,7 +23,8 @@ class DepModel {
     DepModel& operator=(const DepModel&) = delete;
     DepModel(DepModel&&) = delete;
     DepModel& operator=(DepModel&&) = delete;
-    void admit(int rank, int lane, const BatchPrompt& prompt, int hit, int replay_begin);
+    void admit(int rank, int lane, const BatchPrompt& prompt, int hit, int replay_begin,
+               const SglangModelDepMediaReplayV1* media);
     void retire(int rank, int lane);
     void advance(std::uint64_t sequence, const DepPlans& plans, DepSteps& steps);
 

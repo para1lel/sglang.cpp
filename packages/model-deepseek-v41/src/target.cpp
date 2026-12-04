@@ -917,6 +917,13 @@ void TargetModel::commit(int32_t rank, std::span<const int32_t> ends,
     state_->ranks[rank]->commit(ends, contexts);
 }
 
+void TargetModel::restore_media_root(int32_t rank, int32_t lane, int32_t slot, int32_t replay,
+                                     int32_t hit) {
+    const auto& state = *state_->ranks[rank];
+    state_->ranks[rank]->attention.restore_media_root(lane, {slot, replay}, hit,
+                                                      state.stream.get());
+}
+
 std::array<DraftModel*, dep_ranks> TargetModel::draft() const noexcept {
     std::array<DraftModel*, dep_ranks> result{};
     for (size_t rank = 0; rank < result.size(); ++rank)

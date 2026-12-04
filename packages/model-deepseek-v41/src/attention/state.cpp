@@ -121,6 +121,8 @@ TargetAttentionState::TargetAttentionState(const RankWeights& weights, const Ope
     }
     allocate_pages(capacity);
     ring.reserve(device, cursors.size() * target_layers * attention_window * swa_row_bytes);
+    media_roots.reserve(device, size_t{SGLANG_MODEL_DEP_MEDIA_ROOTS} * target_layers *
+                                    (attention_window - 1) * swa_row_bytes);
     const auto coefficients = rotary_frequencies();
     rope_frequencies.reserve(device, sizeof(coefficients));
     check_cuda(cudaMemcpy(rope_frequencies.data(), coefficients.data(), sizeof(coefficients),
@@ -275,6 +277,12 @@ uint8_t* TargetAttentionState::ring_at(int32_t layer) const noexcept {
     return static_cast<uint8_t*>(ring.data()) + (static_cast<size_t>(layer) * stride);
 }
 
+uint8_t* TargetAttentionState::media_root_at(int32_t slot, int32_t layer) const noexcept {
+    const auto index = (size_t{target_layers} * static_cast<size_t>(slot)) + layer;
+    return static_cast<uint8_t*>(media_roots.data()) +
+           (index * (attention_window - 1) * swa_row_bytes);
+}
+
 uint8_t* TargetAttentionState::staged_window_at(int32_t layer) const noexcept {
     const auto stride = plan.window_sources.host.size() * swa_row_bytes;
     return static_cast<uint8_t*>(work.staged_window.data()) + (static_cast<size_t>(layer) * stride);
@@ -301,6 +309,7 @@ AttentionMemory TargetAttentionState::memory() const noexcept {
         work.window.size() + inactive_work.window.size(),
         work.staged_window.size() + inactive_work.staged_window.size(),
         pages,
+        media_roots.size(),
     };
 }
 
@@ -309,6 +318,7 @@ size_t TargetAttentionState::device_bytes() const noexcept {
                  work.device_bytes() + inactive_work.device_bytes() + plan.device_bytes() +
                  inactive_plan.device_bytes() + upper.device_bytes() + cut_spans.device.size() +
                  wide_projection.device_bytes();
+    bytes += media_roots.size();
     for (const auto& owner : owners)
         bytes +=
             owner.global.size() + owner.keys.size() + owner.saved.size() + owner.saved_gates.size();
@@ -325,6 +335,34 @@ TargetAttention::~TargetAttention() = default;
 
 void TargetAttention::allocate_pages(int32_t capacity) {
     state_->allocate_pages(capacity);
+}
+
+int32_t TargetAttention::media_floor(int32_t replay) noexcept {
+    return std::max(0, replay - (attention_window - 1));
+}
+
+void TargetAttention::restore_media_root(int32_t lane, SglangModelDepMediaCaptureV1 root,
+                                         int32_t hit, cudaStream_t stream) {
+    const DeviceGuard guard(state_->device);
+    const auto replay = root.replay_begin;
+    const auto first = media_floor(replay);
+    for (int32_t layer = 0; layer < target_layers; ++layer) {
+        auto* ring =
+            state_->ring_at(layer) + (static_cast<size_t>(lane) * attention_window * swa_row_bytes);
+        const auto* saved = state_->media_root_at(root.slot, layer);
+        for (auto position = first; position < replay;) {
+            const auto offset = position % attention_window;
+            const auto count = std::min(replay - position, attention_window - offset);
+            const auto destination = static_cast<size_t>(offset) * swa_row_bytes;
+            const auto source = static_cast<size_t>(position - first) * swa_row_bytes;
+            const auto bytes = static_cast<size_t>(count) * swa_row_bytes;
+            check_cuda(cudaMemcpyAsync(ring + destination, saved + source, bytes,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "Restore media prefix sliding window");
+            position += count;
+        }
+    }
+    state_->cursors[lane] = {replay, first, hit};
 }
 
 void TargetAttention::reserve_workspace(int32_t rows, cudaStream_t stream) {

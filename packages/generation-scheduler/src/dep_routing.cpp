@@ -111,6 +111,8 @@ void read_media_spans(SchedulerProviders providers, DepService::Job& job) {
     const auto& api = *static_cast<const SglangModelDepBatchV1*>(model.api);
     constexpr auto media_end =
         offsetof(SglangModelDepBatchV1, media_spans) + sizeof(SglangModelDepBatchV1::media_spans);
+    constexpr auto root_end = offsetof(SglangModelDepBatchV1, admit_media_rank) +
+                              sizeof(SglangModelDepBatchV1::admit_media_rank);
     if (api.base.struct_size < media_end || api.media_spans == nullptr)
         throw std::invalid_argument("Model DEP batch provider does not accept prepared media");
     const auto& tokens = prompt.prompt;
@@ -127,17 +129,26 @@ void read_media_spans(SchedulerProviders providers, DepService::Job& job) {
     if (output.spans.empty())
         throw std::invalid_argument("Model DEP batch provider returned no prepared media spans");
     job.media_spans = std::move(output.spans);
+    job.rooted_media = api.base.struct_size >= root_end && api.admit_media_rank != nullptr;
 }
 
-cache::DepPrefix prefix_probe(const DepRank& rank, const DepService::Job& job, bool caching) {
+cache::DepMediaMatch prefix_probe(const DepRank& rank, const DepService::Job& job, bool caching) {
     if (!caching)
         return {};
-    return rank.cache.probe(job.input.prompt, job.input.options.prefix_cache_salt, job.hit_limit(),
-                            job.media_spans);
+    const auto& salt = job.input.options.prefix_cache_salt;
+    if (job.rooted_media)
+        return rank.match_media(job, job.hit_limit());
+    return {rank.cache.probe(job.input.prompt, salt, job.hit_limit(), job.media_spans), -1};
+}
+
+int prefix_rewind(const DepService::Job& job, const SchedulerOptions& options) {
+    constexpr int draft_window = 128;
+    return job.rooted_media ? std::max(draft_window, options.dep_prefix_rewind)
+                            : options.dep_prefix_rewind;
 }
 
 int prefill_rows(const DepService::Job& job, int hit, const SchedulerOptions& options) {
-    return job.prompt_end - hit + std::min(hit, options.dep_prefix_rewind);
+    return job.prompt_end - hit + std::min(hit, prefix_rewind(job, options));
 }
 
 int session_owner(const DepRank& rank, std::string_view session_id) {
@@ -170,6 +181,105 @@ std::uint64_t outstanding_rows(const DepRank& rank, const SchedulerOptions& opti
 
 }
 
+cache::DepMediaMatch DepRank::match_media(const DepService::Job& job, int limit) const {
+    return cache.probe_media(job.input.prompt, job.input.options.prefix_cache_salt, limit,
+                             job.media_spans, roots);
+}
+
+void DepRank::use_media(DepService::Job& job, cache::DepMediaMatch match) {
+    if (match.slot < 0)
+        return;
+    touch_media(match.slot, job.sequence);
+    if (match.slot < SGLANG_MODEL_DEP_MEDIA_ROOTS && job.hit <= job.media_spans.front().offset)
+        job.media_replay.restore_slot = match.slot;
+}
+
+void DepRank::touch_media(int slot, std::uint64_t sequence) {
+    root_uses[slot] = std::max(root_uses[slot], sequence);
+}
+
+int DepRank::reserve_media_root(const DepService::Job& job, int end, MediaRootKind kind) {
+    const auto found = match_media(job, end);
+    if (found.prefix.pages * cache::dep_page_tokens == end) {
+        touch_media(found.slot, job.sequence);
+        return -1;
+    }
+    int chosen = -1;
+    const int first = static_cast<int>(kind) * media_root_partition;
+    for (int slot = first; slot < first + media_root_partition; ++slot) {
+        if (root_pending[slot] || slot == job.media_replay.restore_slot)
+            continue;
+        if (!cache.live(roots[slot])) {
+            chosen = slot;
+            break;
+        }
+        if (chosen < 0 || root_uses[slot] < root_uses[chosen])
+            chosen = slot;
+    }
+    if (chosen >= 0) {
+        roots[chosen] = {};
+        root_pending[chosen] = true;
+    }
+    return chosen;
+}
+
+void DepRank::reserve_media(DepService::Job& job, int rewind) {
+    constexpr int page_tokens = cache::dep_page_tokens;
+    constexpr std::array kinds{MediaRootKind::branch, MediaRootKind::tip};
+    const int first_image = job.media_spans.front().offset;
+    const std::array ends{
+        first_image / page_tokens * page_tokens,
+        (job.prompt_end - 1) / page_tokens * page_tokens,
+    };
+    for (int type = 0; type < SGLANG_MODEL_DEP_MEDIA_CAPTURES; ++type) {
+        const int end = ends[type];
+        if (end <= job.hit || (type != 0 && end == ends.front()))
+            continue;
+        const int slot = reserve_media_root(job, end, kinds[type]);
+        if (slot < 0)
+            continue;
+        job.media_ends[type] = end;
+        job.media_replay.capture[type] = {slot, end - std::min(end, rewind)};
+    }
+    const int ancestor = job.media_spans.back().offset / page_tokens * page_tokens;
+    if (ancestor > first_image && ancestor > job.hit && ancestor < ends.back()) {
+        job.media_ancestor_slot = reserve_media_root(job, ancestor, MediaRootKind::ancestor);
+        job.media_ancestor_end = ancestor;
+    }
+}
+
+void DepRank::publish_media_root(DepService::Job& job, int& slot, int end) {
+    if (slot < 0 || job.position < end)
+        return;
+    const auto found = match_media(job, end);
+    const auto pages = end / cache::dep_page_tokens;
+    if (found.prefix.pages == pages) {
+        touch_media(found.slot, job.sequence);
+    } else {
+        cache.publish_media(job.lease, job.input.prompt, job.input.options.prefix_cache_salt, end,
+                            job.media_spans);
+        roots[slot] = cache.media_root(job.lease, pages);
+        root_uses[slot] = job.sequence;
+    }
+    root_pending[slot] = false;
+    slot = -1;
+}
+
+void DepRank::publish_media(DepService::Job& job) {
+    publish_media_root(job, job.media_replay.capture[0].slot, job.media_ends[0]);
+    publish_media_root(job, job.media_ancestor_slot, job.media_ancestor_end);
+    publish_media_root(job, job.media_replay.capture[1].slot, job.media_ends[1]);
+}
+
+void DepRank::release_media(const DepService::Job& job) {
+    if (job.media_ancestor_slot >= 0)
+        root_pending[job.media_ancestor_slot] = false;
+    for (const auto& capture : job.media_replay.capture) {
+        if (capture.slot >= 0)
+            root_pending[capture.slot] = false;
+    }
+}
+
 int DepService::State::choose_rank(const Job& job) {
     const auto& input = job.input;
     if (!input.session_id.empty()) {
@@ -187,7 +297,8 @@ int DepService::State::choose_rank(const Job& job) {
     for (int rank = 0; rank < SGLANG_MODEL_DEP_RANKS; ++rank) {
         const auto& current = ranks[rank];
         const auto pages = current.cache.stats();
-        const auto hit = prefix_probe(current, job, options.config.prefix_cache_enabled != 0);
+        const auto hit =
+            prefix_probe(current, job, options.config.prefix_cache_enabled != 0).prefix;
         const int rows = prefill_rows(job, hit.pages * cache::dep_page_tokens, options);
         const int pressure = options.dep.max_target_rows * current.active() / options.dep.max_lanes;
         const Score score{
@@ -226,7 +337,7 @@ void DepService::State::enqueue(const std::shared_ptr<Job>& job) {
         ++owner.counters.queue_rejections;
         throw DecoderCapacityError("DEP rank admission queue is full", true);
     }
-    const auto hit = prefix_probe(owner, *job, options.config.prefix_cache_enabled != 0);
+    const auto hit = prefix_probe(owner, *job, options.config.prefix_cache_enabled != 0).prefix;
     job->estimated_rows = prefill_rows(*job, hit.pages * cache::dep_page_tokens, options);
     owner.queue.push_back(job);
     owner.queued_rows += job->estimated_rows;
@@ -264,6 +375,7 @@ void DepService::State::cancel_jobs(const Ticket& ticket) {
 
 void DepService::State::retire(DepModel& model, DepRank& rank, Job& job) {
     model.retire(job.rank, job.lane);
+    rank.release_media(job);
     rank.cache.release(job.lease);
     const auto lane = std::exchange(job.lane, -1);
     rank.lanes[lane].reset();
@@ -293,13 +405,12 @@ void DepService::State::admit(DepModel& model, int rank_id) {
         const auto job = rank.queue.front();
         auto& prompt = job->input;
         const bool caching = options.config.prefix_cache_enabled != 0 && !job->health_check;
-        const int limit = caching ? job->hit_limit() : 0;
-        if (!rank.cache.acquire(prompt.prompt, prompt.options.prefix_cache_salt,
-                                {.hit_limit = limit, .page_count = job->initial_pages()},
-                                job->lease, job->hit, job->media_spans)) {
+        const auto match = prefix_probe(rank, *job, caching);
+        if (!rank.cache.acquire(match.prefix, job->initial_pages(), job->lease)) {
             ++counters.resident_admission_retries;
             break;
         }
+        job->hit = match.prefix.pages * cache::dep_page_tokens;
         rank.queued_rows -= job->estimated_rows;
         rank.queue.pop_front();
         if (prompt.request_id != nullptr && !prompt.request_id->dispatch()) {
@@ -317,12 +428,18 @@ void DepService::State::admit(DepModel& model, int rank_id) {
                                           current->input.request_id->claim_completion();
             return current->completion_claimed;
         };
-        job->replay_begin = job->hit - std::min(job->hit, options.dep_prefix_rewind);
+        const int rewind = prefix_rewind(*job, options);
+        job->replay_begin = job->hit - std::min(job->hit, rewind);
         job->position = job->replay_begin;
         job->lane = static_cast<int>(slot - rank.lanes.begin());
+        rank.use_media(*job, match);
+        if (caching && job->rooted_media && prompt.options.publish_prefix_checkpoints)
+            rank.reserve_media(*job, rewind);
         try {
-            model.admit(rank_id, job->lane, prompt, job->hit, job->replay_begin);
+            model.admit(rank_id, job->lane, prompt, job->hit, job->replay_begin,
+                        job->rooted_media ? &job->media_replay : nullptr);
         } catch (...) {
+            rank.release_media(*job);
             rank.cache.release(job->lease);
             job->lane = -1;
             if (prompt.request_id != nullptr && !prompt.request_id->finish()) {

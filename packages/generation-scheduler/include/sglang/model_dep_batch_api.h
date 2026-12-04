@@ -19,6 +19,18 @@ typedef struct SglangModelDepMediaSpanV1 SglangModelDepMediaSpanV1;
 #define SGLANG_MODEL_DEP_PREFILL INT32_C(0)
 #define SGLANG_MODEL_DEP_DECODE INT32_C(1)
 #define SGLANG_MODEL_DEP_DECODE_GRAPHS UINT64_C(1)
+#define SGLANG_MODEL_DEP_MEDIA_ROOTS INT32_C(32)
+#define SGLANG_MODEL_DEP_MEDIA_CAPTURES INT32_C(2)
+
+struct SglangModelDepMediaCaptureV1 {
+    int32_t slot;
+    int32_t replay_begin;
+};
+
+struct SglangModelDepMediaReplayV1 {
+    int32_t restore_slot;
+    struct SglangModelDepMediaCaptureV1 capture[SGLANG_MODEL_DEP_MEDIA_CAPTURES];
+};
 
 struct SglangModelDepOptionsV1 {
     int32_t page_tokens;
@@ -86,5 +98,8 @@ struct SglangModelDepBatchV1 {
                        SglangModelDepMediaSpanSinkV1, void*, SglangErrorV1*);
     int (*session_create_dep_planned)(void*, SglangModelDepOptionsV1*, SglangModelBatchSessionV1**,
                                       SglangErrorV1*);
+    int (*admit_media_rank)(SglangModelBatchSessionV1*, int32_t rank, int32_t lane,
+                            const SglangModelRequestV1*, int32_t hit, int32_t replay_begin,
+                            const struct SglangModelDepMediaReplayV1*, SglangErrorV1*);
 };
 #endif

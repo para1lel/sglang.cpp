@@ -72,6 +72,15 @@ struct AttentionBatchLane {
     int32_t tail_base = 0;
 };
 
+struct AttentionMediaCopy {
+    int32_t slot;
+    int32_t lane;
+    int32_t begin;
+    int32_t end;
+    int32_t fresh;
+    int32_t row;
+};
+
 struct FreshRange {
     int32_t input_row;
     int32_t output_row;
@@ -108,6 +117,7 @@ struct AttentionPlan {
     std::vector<CandidateRange> candidate_ranges;
     std::vector<SparsePrefillRun> sparse_prefill_runs;
     std::vector<int32_t> retained_rows;
+    std::vector<AttentionMediaCopy> media_copies;
     AttentionMetadata<int32_t> positions;
     AttentionMetadata<int32_t> pages;
     std::array<AttentionMetadata<QuerySpan>, 2> spans;
@@ -217,6 +227,8 @@ struct TargetAttentionState {
     void forward(int32_t layer, AttentionBuffers buffers, cudaStream_t stream);
     void build_window(int32_t layer, const AttentionPlan& batch, const void* input,
                       cudaStream_t stream, void* query = nullptr);
+    void capture_media_roots(int32_t layer, const AttentionPlan& batch, const uint8_t* packed,
+                             cudaStream_t stream) const;
     void append_cache(int32_t owner, const void* input, cudaStream_t stream);
     void project_fresh(const void* input, Matrix weight, float* output, cudaStream_t stream);
     void pool_pairs(const AttentionWeights& weights, int32_t owner, const void* input,
@@ -248,6 +260,7 @@ struct TargetAttentionState {
 
     uint8_t* ring_at(int32_t layer) const noexcept;
     uint8_t* staged_window_at(int32_t layer) const noexcept;
+    uint8_t* media_root_at(int32_t slot, int32_t layer) const noexcept;
     const float* frequencies(int32_t owner) const noexcept;
 
     int device;
@@ -264,6 +277,7 @@ struct TargetAttentionState {
     std::array<AttentionOwner, kv_owner_layers.size()> owners;
     DeviceBuffer rope_frequencies;
     DeviceBuffer ring;
+    DeviceBuffer media_roots;
     DeviceBuffer tile_scratch;
     DeviceBuffer fused_kv;
     AttentionPlan plan;

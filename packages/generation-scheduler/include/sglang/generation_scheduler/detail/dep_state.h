@@ -28,6 +28,11 @@ struct DepService::Job {
     Clock::time_point queued_at;
     std::vector<cache::DepMediaSpan> media_spans;
     cache::DepPageLease lease;
+    SglangModelDepMediaReplayV1 media_replay{-1, {{-1, 0}, {-1, 0}}};
+    std::array<int, SGLANG_MODEL_DEP_MEDIA_CAPTURES> media_ends{};
+    int media_ancestor_slot = -1;
+    int media_ancestor_end = 0;
+    bool rooted_media = false;
     TextStopMatch text_stop;
     std::vector<int> output_history;
     std::optional<std::size_t> matched_stop;
@@ -52,10 +57,27 @@ struct DepService::Job {
 struct DepRank {
     explicit DepRank(int page_capacity);
     int active() const;
+    cache::DepMediaMatch match_media(const DepService::Job& job, int limit) const;
+    void use_media(DepService::Job& job, cache::DepMediaMatch match);
+    void touch_media(int slot, std::uint64_t sequence);
+    void reserve_media(DepService::Job& job, int rewind);
+    void publish_media(DepService::Job& job);
+    void release_media(const DepService::Job& job);
+
+    enum class MediaRootKind : int { branch, tip, ancestor };
+    static constexpr int media_root_partition =
+        SGLANG_MODEL_DEP_MEDIA_ROOTS / SGLANG_MODEL_DEP_MEDIA_CAPTURES;
+    static constexpr int media_root_count = SGLANG_MODEL_DEP_MEDIA_ROOTS + media_root_partition;
+
+    int reserve_media_root(const DepService::Job& job, int end, MediaRootKind kind);
+    void publish_media_root(DepService::Job& job, int& slot, int end);
 
     std::list<std::shared_ptr<DepService::Job>> queue;
     std::array<std::shared_ptr<DepService::Job>, decoder_batch_max_lanes> lanes;
     cache::DepPageCache cache;
+    std::array<cache::DepMediaRoot, media_root_count> roots{};
+    std::array<std::uint64_t, media_root_count> root_uses{};
+    std::array<bool, media_root_count> root_pending{};
     SglangSchedulerDepRankV1 counters{};
     std::uint64_t queued_rows = 0;
     int next_lane = 0;

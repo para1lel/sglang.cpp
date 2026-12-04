@@ -252,6 +252,7 @@ void Session::plan_cache() {
                       " driver_headroom_bytes=" + std::to_string(driver_headroom) +
                       " cache_bytes=" + std::to_string(cache) +
                       " swa_ring_bytes=" + std::to_string(attention.swa_ring) +
+                      " media_root_bytes=" + std::to_string(attention.media_roots) +
                       " draft_window_bytes=" + std::to_string(draft) +
                       " hbm_free_bytes=" + std::to_string(memory.free) + '\n');
     }
@@ -329,7 +330,7 @@ Session::~Session() {
 }
 
 void Session::admit(int32_t rank, int32_t lane, const SglangModelRequestV1& request, int32_t hit,
-                    int32_t replay) {
+                    int32_t replay, const SglangModelDepMediaReplayV1* media) {
     if (rank < 0 || rank >= dep_ranks || lane < 0 || lane >= options_.max_lanes)
         throw std::invalid_argument("Invalid DeepSeek rank or lane");
     if (!available())
@@ -340,6 +341,22 @@ void Session::admit(int32_t rank, int32_t lane, const SglangModelRequestV1& requ
                                                     : seed_ + ++admissions_;
     Request admitted(request, ReplayPrefix{hit, replay}, seed);
     admitted.images = request_images(request.model_instance, request.media, admitted.prompt);
+    if (media != nullptr) {
+        if (admitted.images.empty() || media->restore_slot >= SGLANG_MODEL_DEP_MEDIA_ROOTS)
+            throw std::invalid_argument("Invalid DeepSeek media replay root");
+        const auto prompt_size = static_cast<int>(admitted.prompt.size());
+        for (const auto& capture : media->capture) {
+            if (capture.slot >= SGLANG_MODEL_DEP_MEDIA_ROOTS ||
+                (capture.slot >= 0 &&
+                 (capture.replay_begin < replay || capture.replay_begin >= prompt_size)))
+                throw std::invalid_argument("Invalid DeepSeek media replay capture");
+        }
+        if (media->restore_slot >= 0)
+            model_.restore_media_root(rank, lane, media->restore_slot, replay, hit);
+        media_[rank][lane] = *media;
+    } else {
+        media_[rank][lane] = {-1, {{-1, 0}, {-1, 0}}};
+    }
     auto* draft = model_.draft()[rank];
     if (draft != nullptr)
         draft->reset(lane);
@@ -378,6 +395,7 @@ void Session::prepare_rank(RankWave& wave, const SglangModelDepRankPlanV1& plan,
         auto& request = *entry;
         validate_lane(lane, request, options_);
         WaveLane assigned{&lane, &request, total, lane.end, {}, {}, {}};
+        assigned.media = &media_[plan.rank][lane.lane];
         if (lane.phase == SGLANG_MODEL_DEP_DECODE) {
             if (draft != nullptr && request.allows_draft() &&
                 lane.end - lane.begin == verifier_rows && draft->ready(lane.lane, lane.begin)) {
@@ -420,11 +438,15 @@ void Session::build_rows(RankWave& wave, bool allow_trim) {
             first,
             lane.end,
             plan.prefix_hit,
-            plan.replay_begin,
+            lane.media->restore_slot < 0 ? plan.replay_begin
+                                         : TargetAttention::media_floor(plan.replay_begin),
             {plan.pages, plan.page_count},
             plan.phase == SGLANG_MODEL_DEP_PREFILL ? lane.end : first + 1,
             plan.phase == SGLANG_MODEL_DEP_PREFILL,
             allow_trim && allows_upper_prefill(request),
+            plan.phase == SGLANG_MODEL_DEP_PREFILL
+                ? std::span<const SglangModelDepMediaCaptureV1>{lane.media->capture}
+                : std::span<const SglangModelDepMediaCaptureV1>{},
         });
         if (plan.phase == SGLANG_MODEL_DEP_PREFILL) {
             for (auto& image : request.images) {

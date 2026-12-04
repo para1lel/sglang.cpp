@@ -124,9 +124,9 @@ Require `/ready` to return HTTP 200. Capture `/_runtime` before replay. Check th
 
 Record the cache capacity reported by the server. Capture `/_runtime` again after drain and require the same epoch. [Native readiness](../packages/http-transport/docs/http-server.md#readiness) · [Runtime feedback](../packages/http-transport/docs/http-server.md#real-traffic-feedback) · [Native launch settings](../benchmarks/agentx/serve-deepseek-v41.sh#L69)<!-- prefix: "serve_native" -->
 
-Retain `graph ready` and per-rank `graph memory` from startup, then first-replay `graph wave` records. They capture time, memory, rows, buckets, padding and graph counts. Use `--trace-batches` for every diagnostic wave. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L286-L321)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L727-L769)<!-- prefix: "void Session" -->
+Retain `graph ready` and per-rank `graph memory` from startup, then first-replay `graph wave` records. They capture time, memory, rows, buckets, padding and graph counts. Use `--trace-batches` for every diagnostic wave. [Startup capture](../packages/model-deepseek-v41/src/session.cpp#L287-L322)<!-- prefix: "void Session" --> · [Wave diagnostics](../packages/model-deepseek-v41/src/session.cpp#L749-L791)<!-- prefix: "void Session" -->
 
-The packed cache uses 256-token pages of 227,840 bytes each. From `/server_info`, retain `gpu_memory_utilization`, `dep_cache_pages_per_rank`, `dep_page_tokens`, and `dep_page_bytes`. Keep the model’s startup and full-width memory logs with the run. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
+The packed cache uses 256-token pages of 227,840 bytes each. From `/server_info`, retain `gpu_memory_utilization`, `dep_cache_pages_per_rank`, `dep_page_tokens`, and `dep_page_bytes`. Keep startup and full-width memory logs, including `media_root_bytes` from `phase=cache-plan`. [Native layout and diagnostics](../packages/model-deepseek-v41/docs/README.md#runtime-path)
 
 ### Check inline image chat
 

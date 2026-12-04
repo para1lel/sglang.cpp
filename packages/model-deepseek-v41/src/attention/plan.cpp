@@ -138,6 +138,7 @@ void AttentionPlan::reset() {
     candidate_ranges.clear();
     sparse_prefill_runs.clear();
     retained_rows.clear();
+    media_copies.clear();
     positions.host.clear();
     pages.host.clear();
     for (auto& span : spans)
@@ -373,6 +374,15 @@ void TargetAttentionState::append(const AttentionLane& lane) {
 void AttentionPlan::append_rows(int32_t page_offset, const AttentionLane& lane,
                                 int32_t query_ratios) {
     const auto row_base = rows();
+    for (const auto& capture : lane.media_captures) {
+        const auto end = capture.replay_begin;
+        if (capture.slot < 0 || end <= lane.begin || end > lane.end)
+            continue;
+        const auto begin = TargetAttention::media_floor(end);
+        const auto fresh = std::max(begin, lane.begin);
+        media_copies.push_back(
+            {capture.slot, lane.slot, begin, end, fresh, row_base + fresh - lane.begin});
+    }
     const int64_t ring_base = static_cast<int64_t>(lane.slot) * attention_window;
     const auto phase =
         lane.prefill ? SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL : SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;

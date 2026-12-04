@@ -124,6 +124,17 @@ int admit(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane,
     }
 }
 
+int admit_media(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane,
+                const SglangModelRequestV1* request, int32_t hit, int32_t replay,
+                const SglangModelDepMediaReplayV1* media, SglangErrorV1* error) {
+    try {
+        session->session.admit(rank, lane, *request, hit, replay, media);
+        return SGLANG_MODEL_OK;
+    } catch (...) {
+        return exception_status(error);
+    }
+}
+
 int cancel(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane, SglangErrorV1* error) {
     try {
         session->session.cancel(rank, lane);
@@ -193,6 +204,7 @@ const SglangModelDepBatchV1& batch_api() noexcept {
         .capabilities = SGLANG_MODEL_DEP_DECODE_GRAPHS,
         .media_spans = media_spans,
         .session_create_dep_planned = create_planned,
+        .admit_media_rank = admit_media,
     };
     return api;
 }

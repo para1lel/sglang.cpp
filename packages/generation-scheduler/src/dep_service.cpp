@@ -34,6 +34,7 @@ void DepService::State::fail(const std::exception_ptr& error) {
                 job->input.request_id->finish_abort();
             job->error = error;
             job->clear_pending();
+            rank.release_media(*job);
             rank.cache.release(job->lease);
             job->lane = -1;
             job.reset();
@@ -242,8 +243,12 @@ bool DepService::reset_prefix_cache() {
     state_->resetting = false;
     if (state_->failure)
         std::rethrow_exception(state_->failure);
-    for (auto& rank : state_->ranks)
+    for (auto& rank : state_->ranks) {
         rank.cache.reset();
+        rank.roots = {};
+        rank.root_uses = {};
+        rank.root_pending = {};
+    }
     ++state_->cache_epoch;
     state_->changed.notify_all();
     return true;

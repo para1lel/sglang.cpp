@@ -36,6 +36,7 @@ struct WaveLane {
     std::optional<size_t> ordinary;
     size_t host_score_offset = 0;
     size_t score_count = 0;
+    const SglangModelDepMediaReplayV1* media = nullptr;
 };
 
 struct RankWave {
@@ -82,7 +83,7 @@ class Session {
     Session& operator=(Session&&) = delete;
 
     void admit(int32_t rank, int32_t lane, const SglangModelRequestV1& request, int32_t hit,
-               int32_t replay);
+               int32_t replay, const SglangModelDepMediaReplayV1* media = nullptr);
     void cancel(int32_t rank, int32_t lane);
     int advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1> plans,
                 SglangModelDepStepSinkV1 sink, void* context, SglangErrorV1* error);
@@ -126,6 +127,7 @@ class Session {
     TargetModel model_;
     size_t workspace_reserve_ = 0;
     std::array<std::vector<std::optional<Request>>, dep_ranks> requests_;
+    std::array<std::array<SglangModelDepMediaReplayV1, lane_limit>, dep_ranks> media_{};
     std::array<RankWave, dep_ranks> waves_;
     std::array<bool, dep_ranks> first_wave_reported_{};
     std::array<bool, dep_ranks> full_width_reported_{};

@@ -393,15 +393,20 @@ DepModel::DepModel(SchedulerProviders providers, SglangModelDepOptionsV1& option
 
 DepModel::~DepModel() = default;
 
-void DepModel::admit(int rank, int lane, const BatchPrompt& prompt, int hit, int replay_begin) {
+void DepModel::admit(int rank, int lane, const BatchPrompt& prompt, int hit, int replay_begin,
+                     const SglangModelDepMediaReplayV1* media) {
     auto& callbacks = state_->callbacks[rank][lane];
     callbacks = {&prompt.options, state_->model_instance};
     const ModelRequestView input(prompt.prompt, prompt.model_constraint.get(),
                                  prompt.model_media.get(), callbacks);
     SglangErrorV1 error{};
-    check_model_status(state_->api->admit_rank(state_->session.get(), rank, lane, &input.value, hit,
-                                               replay_begin, &error),
-                       error);
+    const auto status =
+        media == nullptr
+            ? state_->api->admit_rank(state_->session.get(), rank, lane, &input.value, hit,
+                                      replay_begin, &error)
+            : state_->api->admit_media_rank(state_->session.get(), rank, lane, &input.value, hit,
+                                            replay_begin, media, &error);
+    check_model_status(status, error);
 }
 
 void DepModel::retire(int rank, int lane) {

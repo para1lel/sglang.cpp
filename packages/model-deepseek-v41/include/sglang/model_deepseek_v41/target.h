@@ -67,6 +67,7 @@ class TargetModel {
     TargetModel& operator=(TargetModel&&) = delete;
 
     void allocate_pages(int32_t capacity);
+    void restore_media_root(int32_t rank, int32_t lane, int32_t slot, int32_t replay, int32_t hit);
     void reserve_workspace(int32_t rows);
     void prepare_transport();
     size_t workspace_reserve(TargetWorkspaceShape shape) const;

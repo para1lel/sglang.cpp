@@ -471,7 +471,18 @@ cudaError_t draft_project_qkv(const Operators& operators, const void* input,
                         matches(weights.wq_a, query_rank, hidden_width) &&
                         matches(weights.wkv, head_width, hidden_width) &&
                         matches(weights.wq_b, query_width, query_rank);
+    const bool packed = rows > compact_projection_pair_rows && rows < 128 &&
+                        work.attended != nullptr &&
+                        matches(weights.wq_a, query_rank, hidden_width) &&
+                        matches(weights.wkv, head_width, hidden_width) &&
+                        matches(weights.wq_b, query_width, query_rank);
     const auto project = [&](const void* source, Matrix weight, void* target) {
+        if (packed) {
+            auto* values = static_cast<uint8_t*>(work.attended);
+            auto* scales = values + (static_cast<std::size_t>(rows) * hidden_width);
+            return operators.linear_prefill_mxfp8(source, weight, target, rows, values, scales,
+                                                  stream);
+        }
         return operators.linear(source, weight, target, rows, Scalar::bf16, Scalar::bf16, stream);
     };
     auto status = narrow

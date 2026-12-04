@@ -2,6 +2,7 @@
 
 #include "sglang/model_deepseek_v41/detail/decode_graph.h"
 #include "sglang/model_deepseek_v41/detail/dspark/attention_project.h"
+#include "sglang/model_deepseek_v41/detail/dspark/context_scratch.h"
 #include "sglang/model_deepseek_v41/detail/dspark/device_verifier.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
@@ -18,12 +19,14 @@
 namespace sglang::deepseek_v41 {
 namespace {
 
-constexpr int32_t draft_layers = 3;
+using detail::bf16_bytes;
+using detail::ContextScratch;
+using detail::draft_layers;
+
 constexpr int32_t draft_noise = 128799;
 constexpr int32_t query_rank = 1280;
 constexpr int32_t heads = 64;
 constexpr int32_t rotary_width = 64;
-constexpr size_t bf16_bytes = sizeof(uint16_t);
 static_assert(draft_output_width * sizeof(float) <= bf16_bytes * heads * head_width);
 constexpr float softmax_scale = 0.0441941738F;
 constexpr size_t draft_bucket_count = 6;
@@ -91,30 +94,6 @@ struct ContextRange {
                ((anchor == 0 && end < 0) ||
                 (end == anchor && first <= std::max(0, anchor - draft_window)));
     }
-};
-
-struct ContextScratch {
-    void reserve(int32_t device, size_t rows, bool batch) {
-        joined.reserve(device, rows * draft_layers * hidden_width * bf16_bytes);
-        projected.reserve(device, rows * hidden_width * bf16_bytes);
-        kv.reserve(device, rows * head_width * bf16_bytes);
-        positions.reserve(device, rows * sizeof(int32_t));
-        slots.reserve(device, rows * sizeof(int64_t));
-        if (batch)
-            quantized.reserve(device, rows * draft_layers * hidden_width * sizeof(float));
-    }
-
-    size_t device_bytes() const noexcept {
-        return joined.size() + projected.size() + kv.size() + positions.size() + slots.size() +
-               quantized.size();
-    }
-
-    DeviceBuffer joined;
-    DeviceBuffer projected;
-    DeviceBuffer kv;
-    DeviceBuffer positions;
-    DeviceBuffer slots;
-    DeviceBuffer quantized;
 };
 
 struct WaveScratch {
@@ -371,7 +350,14 @@ void DraftModelState::record_block(std::span<const DraftContext> contexts, size_
         offset += count;
     }
     const auto rows = static_cast<int32_t>(total);
-    if (batch) {
+    if (batch && rows >= ContextScratch::packed_projection_min_rows) {
+        auto* const packed = as<uint8_t>(work.quantized);
+        auto* const scales = packed + (total * ContextScratch::tap_width);
+        check_cuda(operators.linear_prefill_mxfp8_wide(work.joined.data(), main_projection,
+                                                       work.projected.data(), rows, packed, scales,
+                                                       stream),
+                   "project packed DSpark context taps");
+    } else if (batch) {
         check_cuda(draft_project_context(work.joined.data(), main_projection, work.projected.data(),
                                          as<float>(work.quantized), rows, stream),
                    "project batched DSpark context taps");

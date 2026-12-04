@@ -233,9 +233,18 @@ void TargetAttentionState::attend(const AttentionLayer& attention, const Attenti
         }
     }
     if (batch.projected_query == nullptr) {
-        check_cuda(
-            project_mxfp8(batch.query_rank, weights.query_b, work.query_b.data(), count, stream),
-            "Project target queries");
+        constexpr int32_t wide_query_min_rows = 192;
+        const bool wide_query = count >= wide_query_min_rows && count <= attention_tile_rows &&
+                                queries(attention.layer).rows() < wide_projection_threshold &&
+                                wide_projection.prepared();
+        auto* query = work.query_b.data();
+        if (wide_query) {
+            wide_projection.project(wide_weights[attention.layer].query_b,
+                                    {batch.query_rank, query, count, stream});
+        } else {
+            check_cuda(project_mxfp8(batch.query_rank, weights.query_b, query, count, stream),
+                       "Project target queries");
+        }
     }
     project_output(attention, batch, stream);
 }

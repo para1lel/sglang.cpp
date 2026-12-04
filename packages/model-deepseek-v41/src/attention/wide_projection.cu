@@ -207,10 +207,14 @@ bool WideAttentionProjection::enabled(int32_t rows) const noexcept {
     return sm_count_ != 0 && rows >= wide_projection_threshold;
 }
 
+bool WideAttentionProjection::prepared() const noexcept {
+    return weight_scales_.size() != 0;
+}
+
 void WideAttentionProjection::prepare(std::span<WideAttentionWeights> weights,
                                       cudaStream_t stream) {
     using namespace wide_projection;
-    if (weight_scales_.size() != 0)
+    if (prepared())
         return;
     size_t bytes = 0;
     for (auto& layer : weights) {

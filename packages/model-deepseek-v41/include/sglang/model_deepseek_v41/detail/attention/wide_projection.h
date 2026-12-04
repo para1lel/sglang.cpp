@@ -30,6 +30,7 @@ class WideAttentionProjection {
   public:
     explicit WideAttentionProjection(int device);
     bool enabled(int32_t rows) const noexcept;
+    bool prepared() const noexcept;
     void prepare(std::span<WideAttentionWeights> weights, cudaStream_t stream);
     void reserve();
     void project(Matrix weight, const WideProjectionBatch& batch) const;

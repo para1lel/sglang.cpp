@@ -1,5 +1,6 @@
 #include "sglang/ops/detail/index_restricted.h"
 
+#include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -129,121 +130,190 @@ struct Row {
     int32_t visible;
 };
 
-__device__ int32_t valid_position(Row row, int32_t i) {
-    if (i >= row.count) {
-        return -1;
-    }
-    const int32_t logical = (row.candidates[i / 8] * 8) + (i % 8);
-    return logical < row.visible && __bfloat162float(row.scores[i]) > -CUDART_INF_F ? logical : -1;
-}
-
 struct Cutoff {
     uint32_t key;
     int32_t ties;
 };
-
-__device__ Cutoff find_cutoff(Row row, int32_t* histogram) {
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    uint32_t prefix = 0;
-    int32_t remaining = 512;
-    __shared__ Cutoff result;
-    for (int32_t shift = 8; shift >= 0; shift -= 8) {
-        const auto shift_bits = static_cast<uint32_t>(shift);
-        histogram[t] = 0;
-        __syncthreads();
-        for (int32_t i = t; i < width; i += threads) {
-            uint32_t bin = 256;
-            if (valid_position(row, i) >= 0) {
-                const uint32_t key = score_key(row.scores[i]);
-                if (shift == 8 || (key & 0xff00U) == prefix) {
-                    bin = (key >> shift_bits) & 255U;
-                }
-            }
-            const uint32_t matches = __match_any_sync(0xffffffffU, bin);
-            if (bin < 256 && t % 32 == __ffs(static_cast<int32_t>(matches)) - 1) {
-                atomicAdd(histogram + bin, static_cast<int32_t>(__popc(matches)));
-            }
-        }
-        __syncthreads();
-        if (t == 0) {
-            int32_t bin = 255;
-            while (bin > 0 && histogram[bin] < remaining) {
-                remaining -= histogram[bin--];
-            }
-            result = {prefix | (static_cast<uint32_t>(bin) << shift_bits), remaining};
-        }
-        __syncthreads();
-        prefix = result.key;
-        remaining = result.ties;
-        __syncthreads();
-    }
-    return {prefix, remaining};
-}
 
 struct EmitCounts {
     int32_t greater;
     int32_t ties;
 };
 
-__device__ EmitCounts warp_counts(Row row, Cutoff cutoff, int32_t begin, int32_t lane) {
-    EmitCounts counts{};
-    for (int32_t i = begin + lane; i < begin + (width / 8); i += 32) {
-        const bool valid = valid_position(row, i) >= 0;
-        const uint32_t key = valid ? score_key(row.scores[i]) : 0;
-        counts.greater += __popc(__ballot_sync(0xffffffffU, (valid && key > cutoff.key) ? 1 : 0));
-        counts.ties += __popc(__ballot_sync(0xffffffffU, (valid && key == cutoff.key) ? 1 : 0));
+constexpr int32_t selector_blocks = 4;
+constexpr int32_t selector_warps = threads / 32;
+constexpr int32_t selector_segment = width / selector_blocks;
+constexpr int32_t selector_warp_span = selector_segment / selector_warps;
+constexpr int32_t selector_items = selector_warp_span / 32;
+constexpr int32_t selector_shards = 4;
+constexpr int32_t selector_top = 512;
+constexpr uint32_t selector_full_warp = 0xffffffffU;
+constexpr uint32_t selector_invalid_key = 0;
+constexpr uint32_t selector_unused_bin = 256;
+
+struct SelectorStorage {
+    int32_t shards[selector_shards][256];
+    int32_t histogram[256];
+    Cutoff cutoff;
+    EmitCounts warp_counts[selector_warps];
+    EmitCounts total;
+};
+
+__device__ uint32_t valid_score_key(__nv_bfloat16 value) {
+    const uint32_t bits = __bfloat16_as_ushort(value);
+    const uint32_t magnitude = bits & 0x7fffU;
+    if (magnitude > 0x7f80U || bits == 0xff80U) {
+        return selector_invalid_key;
     }
-    return counts;
+    return score_key(value);
 }
 
-__global__ void select_restricted(IndexPlan plan, Work work) {
-    __shared__ int32_t histogram[threads];
-    __shared__ EmitCounts prefix[8];
-    const auto row_id = static_cast<int64_t>(blockIdx.x);
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    const auto warp = t / 32;
-    const auto lane = t % 32;
+using Cluster = cooperative_groups::cluster_group;
+
+__device__ __forceinline__ Cutoff choose_histogram_cutoff(SelectorStorage& shared, Cutoff cutoff,
+                                                          uint32_t shift) {
+    int32_t bin = 255;
+    int32_t remaining = cutoff.ties;
+    while (bin > 0 && shared.histogram[bin] < remaining) {
+        remaining -= shared.histogram[bin--];
+    }
+    return {cutoff.key | (static_cast<uint32_t>(bin) << shift), remaining};
+}
+
+__device__ Cutoff cluster_cutoff(SelectorStorage& shared, const uint32_t (&keys)[selector_items]) {
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp = thread / 32;
+    const int32_t lane = thread % 32;
+    Cutoff cutoff{0, selector_top};
+    for (int32_t shift = 8; shift >= 0; shift -= 8) {
+        const auto digit_shift = static_cast<uint32_t>(shift);
+        for (auto& shard : shared.shards) {
+            shard[threadIdx.x] = 0;
+        }
+        __syncthreads();
+        const uint32_t mask = shift == 8 ? 0 : 0xff00U;
+        auto* histogram = shared.shards[warp % selector_shards];
+#pragma unroll
+        for (uint32_t key : keys) {
+            const uint32_t bin = key != selector_invalid_key && (key & mask) == cutoff.key
+                                     ? (key >> digit_shift) & 255U
+                                     : selector_unused_bin;
+            const uint32_t matches = __match_any_sync(selector_full_warp, bin);
+            if (bin != selector_unused_bin && lane == __ffs(static_cast<int32_t>(matches)) - 1) {
+                atomicAdd(histogram + bin, __popc(matches));
+            }
+        }
+        __syncthreads();
+        int32_t sum = 0;
+        for (const auto& shard : shared.shards) {
+            sum += shard[threadIdx.x];
+        }
+        shared.histogram[threadIdx.x] = sum;
+        Cluster::sync();
+        if (Cluster::block_rank() == 0) {
+            for (int32_t block = 1; block < selector_blocks; ++block) {
+                sum += *Cluster::map_shared_rank(shared.histogram + threadIdx.x, block);
+            }
+            shared.histogram[threadIdx.x] = sum;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                shared.cutoff = choose_histogram_cutoff(shared, cutoff, digit_shift);
+            }
+        }
+        Cluster::sync();
+        cutoff = *Cluster::map_shared_rank(&shared.cutoff, 0);
+    }
+    return cutoff;
+}
+
+__global__ void __attribute__((cluster_dims(selector_blocks, 1, 1)))
+select_restricted_cluster(IndexPlan plan, Work work) {
+    __shared__ SelectorStorage shared;
+    const auto block = static_cast<int32_t>(Cluster::block_rank());
+    const auto row_id = static_cast<int64_t>(blockIdx.x / selector_blocks);
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp = thread / 32;
+    const int32_t lane = thread % 32;
     const Row row{
         work.scores + (row_id * width),
         plan.candidates + (row_id * candidates),
         static_cast<int32_t>(work.lengths[row_id]),
         plan.spans[row_id].global_visible,
     };
-    auto* out = plan.selected + (row_id * 512);
-    out[t] = -1;
-    out[t + threads] = -1;
-    const Cutoff cutoff = find_cutoff(row, histogram);
-    const int32_t begin = warp * (width / 8);
-    const auto counts = warp_counts(row, cutoff, begin, lane);
+    const int32_t visible_tail = row.visible % candidate_block_width;
+    const int32_t tail_block = row.visible / candidate_block_width;
+    auto* out = plan.selected + (row_id * selector_top);
+    if (row.count <= 0 || row.visible <= 0) {
+        if (block < selector_top / threads) {
+            out[(block * threads) + thread] = -1;
+        }
+        return;
+    }
+    if (block < selector_top / threads) {
+        out[(block * threads) + thread] = -1;
+    }
+    const int32_t first = (block * selector_segment) + (warp * selector_warp_span) + lane;
+    uint32_t keys[selector_items];
+#pragma unroll
+    for (int32_t i = 0; i < selector_items; ++i) {
+        const int32_t position = first + (i * 32);
+        const bool valid = position < row.count &&
+                           (visible_tail == 0 || position % candidate_block_width < visible_tail ||
+                            row.candidates[position / candidate_block_width] < tail_block);
+        keys[i] = valid ? valid_score_key(row.scores[position]) : selector_invalid_key;
+    }
+    const Cutoff cutoff = cluster_cutoff(shared, keys);
+    EmitCounts counts{};
+#pragma unroll
+    for (uint32_t key : keys) {
+        counts.greater +=
+            __popc(__ballot_sync(selector_full_warp, static_cast<int>(key > cutoff.key)));
+        const bool equal = key != selector_invalid_key && key == cutoff.key;
+        counts.ties += __popc(__ballot_sync(selector_full_warp, static_cast<int>(equal)));
+    }
     if (lane == 0) {
-        prefix[warp] = counts;
+        shared.warp_counts[warp] = counts;
     }
     __syncthreads();
-    int32_t ties = 0;
+    if (thread == 0) {
+        EmitCounts total{};
+        for (const auto& part : shared.warp_counts) {
+            total.greater += part.greater;
+            total.ties += part.ties;
+        }
+        shared.total = total;
+    }
+    Cluster::sync();
     int32_t written = 0;
-    for (int32_t i = 0; i < warp; ++i) {
-        written += prefix[i].greater;
-        ties += prefix[i].ties;
+    int32_t ties = 0;
+    for (int32_t previous = 0; previous < block; ++previous) {
+        const EmitCounts part = *Cluster::map_shared_rank(&shared.total, previous);
+        written += part.greater;
+        ties += part.ties;
+    }
+    for (int32_t previous = 0; previous < warp; ++previous) {
+        written += shared.warp_counts[previous].greater;
+        ties += shared.warp_counts[previous].ties;
     }
     written += min(ties, cutoff.ties);
     const uint32_t previous_lanes = (1U << static_cast<uint32_t>(lane)) - 1U;
-    for (int32_t i = begin + lane; i < begin + (width / 8) && written < 512; i += 32) {
-        const int32_t logical = valid_position(row, i);
-        const bool valid = logical >= 0;
-        const uint32_t key = valid ? score_key(row.scores[i]) : 0;
-        const uint32_t equal = __ballot_sync(0xffffffffU, (valid && key == cutoff.key) ? 1 : 0);
-        const bool chosen =
-            valid && (key > cutoff.key ||
-                      (key == cutoff.key && ties + __popc(equal & previous_lanes) < cutoff.ties));
-        const uint32_t selected = __ballot_sync(0xffffffffU, chosen ? 1 : 0);
+    for (int32_t i = 0; i < selector_items && written < selector_top; ++i) {
+        const uint32_t key = keys[i];
+        const bool equal = key != selector_invalid_key && key == cutoff.key;
+        const uint32_t equal_lanes = __ballot_sync(selector_full_warp, static_cast<int>(equal));
+        const bool chosen = key > cutoff.key ||
+                            (equal && ties + __popc(equal_lanes & previous_lanes) < cutoff.ties);
+        const uint32_t selected_lanes = __ballot_sync(selector_full_warp, static_cast<int>(chosen));
         if (chosen) {
-            out[written + __popc(selected & previous_lanes)] = logical;
+            const int32_t position = first + (i * 32);
+            out[written + __popc(selected_lanes & previous_lanes)] =
+                (row.candidates[position / 8] * 8) + (position % 8);
         }
-        ties += __popc(equal);
-        written += __popc(selected);
+        ties += __popc(equal_lanes);
+        written += __popc(selected_lanes);
     }
+    Cluster::sync();
 }
-
 }
 
 size_t restricted_index_workspace(int32_t rows) {
@@ -321,7 +391,7 @@ cudaError_t launch_restricted_index(const uint8_t* queries, const void* weights,
     kernel<<<sms, get_num_threads(5), sizeof(ComputeStorage), stream>>>(
         width, kv_page_bytes, reinterpret_cast<nv_bfloat16*>(work.scores), plan.keys, work.metadata,
         q, scales, gates);
-    select_restricted<<<rows, threads, 0, stream>>>(plan, work);
+    select_restricted_cluster<<<rows * selector_blocks, threads, 0, stream>>>(plan, work);
     return cudaGetLastError();
 }
 

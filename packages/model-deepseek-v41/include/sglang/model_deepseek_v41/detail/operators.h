@@ -94,6 +94,12 @@ class Operators {
                                     const int32_t* selected, const float* rotary,
                                     SparseAttentionOutput output, SparseAttentionPlan plan,
                                     int32_t physical_pages, cudaStream_t stream) const noexcept;
+    bool supports_fused_sparse_prefill() const noexcept;
+    int32_t fused_sparse_prefill_shared_kv_limit() const noexcept;
+    cudaError_t gather_sparse_prefill(SglangDeepSeekV41PrefillCacheV1 cache, void* kv,
+                                      cudaStream_t stream) const noexcept;
+    cudaError_t fused_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch,
+                                     cudaStream_t stream) const noexcept;
     cudaError_t attention_rotary_rows(const int32_t* positions, const float* inv_freq,
                                       float* rotary, int32_t rows,
                                       cudaStream_t stream) const noexcept;

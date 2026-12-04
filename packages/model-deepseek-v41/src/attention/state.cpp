@@ -1,5 +1,7 @@
 #include "sglang/model_deepseek_v41/detail/attention/state.h"
 
+#include "sglang/ops/detail/sparse_prefill.h"
+
 #include <algorithm>
 #include <cmath>
 #include <numbers>
@@ -94,6 +96,12 @@ TargetAttentionState::TargetAttentionState(const RankWeights& weights, const Ope
     const DeviceGuard guard(device);
     if (operators.supports_wide_sparse_prefill())
         check_cuda(operators.wide_sparse_prefill_initialize(), "Initialize wide sparse prefill");
+    if (operators.supports_fused_sparse_prefill()) {
+        cudaDeviceProp properties{};
+        check_cuda(cudaGetDeviceProperties(&properties, device), "Read fused prefill device");
+        banked_prefill = properties.major == 10 && properties.minor == 0 &&
+                         properties.multiProcessorCount == 148;
+    }
     cursors.resize(active_slots);
     for (int32_t layer = 0; layer < target_layers; ++layer) {
         auto& loaded = layers[layer];
@@ -147,6 +155,11 @@ void TargetAttentionState::reserve_workspace(int32_t rows, cudaStream_t stream) 
     plan.window_sources.host.resize(windows);
     plan.tail_sources.host.resize(tails);
     plan.legacy_sparse_rows = rows;
+    if (banked_prefill && rows >= attention_projection_prefill_rows) {
+        const auto gathered_bytes =
+            static_cast<size_t>(fused_sparse_prefill_kv_limit) * head_width * bf16_bytes;
+        fused_kv.reserve(device, gathered_bytes);
+    }
     reserve();
     plan.reset();
 
@@ -204,29 +217,33 @@ void TargetAttentionState::reserve() {
     work.index_vectors.reserve(device, index_rows * index_width * bf16_bytes);
     work.index_queries.reserve(device, tile * index_heads * index_row_bytes);
     work.index_weights.reserve(device, tile * index_heads * bf16_bytes);
+    const auto scratch = tile_scratch_shape();
+    tile_scratch.reserve(device, tile_scratch_bytes(scratch));
     const auto max_visible = plan.max_visible[0];
-    const int32_t scratch_rows = decode_graph ? attention_tile_rows : static_cast<int32_t>(tile);
-    auto legacy_rows = scratch_rows;
-    if (!decode_graph && !plan.sparse_prefill_runs.empty())
-        legacy_rows =
-            std::min(scratch_rows, std::max(plan.legacy_sparse_rows, upper.legacy_sparse_rows));
-    reserve_tile_scratch({scratch_rows, max_visible, legacy_rows});
     work.selected.reserve(device, rows *
                                       static_cast<size_t>(std::min(max_visible, max_index_topk)) *
                                       sizeof(int32_t));
     work.candidates.reserve(device, queries(candidate_layer).candidate_elements * sizeof(int32_t));
 }
 
-void TargetAttentionState::reserve_tile_scratch(TileScratchShape shape) {
+TargetAttentionState::TileScratchShape TargetAttentionState::tile_scratch_shape() const noexcept {
+    const auto rows =
+        decode_graph ? attention_tile_rows : std::min(plan.rows(), attention_tile_rows);
+    const auto legacy_rows = std::max(plan.legacy_sparse_rows, upper.legacy_sparse_rows);
+    const auto legacy = plan.sparse_prefill_runs.empty() ? rows : std::min(rows, legacy_rows);
+    return {rows, plan.max_visible[0], legacy};
+}
+
+size_t TargetAttentionState::tile_scratch_bytes(TileScratchShape shape) const noexcept {
     if (shape.rows == 0)
-        return;
+        return 0;
     const auto index_bytes =
         std::max(operators.index_workspace(shape.rows, shape.max_visible, false),
                  operators.index_workspace(shape.rows, shape.max_visible, true));
     const auto top_k = std::min(max_index_topk, shape.max_visible);
     const auto sparse_bytes = operators.sparse_attention_workspace(shape.legacy_sparse_rows, top_k);
     const auto window_bytes = operators.sparse_attention_workspace(shape.rows, 0);
-    tile_scratch.reserve(device, std::max({index_bytes, sparse_bytes, window_bytes}));
+    return std::max({index_bytes, sparse_bytes, window_bytes});
 }
 
 int32_t attention_output_tile_rows(size_t rows) noexcept {
@@ -288,9 +305,10 @@ AttentionMemory TargetAttentionState::memory() const noexcept {
 }
 
 size_t TargetAttentionState::device_bytes() const noexcept {
-    auto bytes = ring.size() + tile_scratch.size() + rope_frequencies.size() + work.device_bytes() +
-                 inactive_work.device_bytes() + plan.device_bytes() + inactive_plan.device_bytes() +
-                 upper.device_bytes() + cut_spans.device.size() + wide_projection.device_bytes();
+    auto bytes = ring.size() + tile_scratch.size() + fused_kv.size() + rope_frequencies.size() +
+                 work.device_bytes() + inactive_work.device_bytes() + plan.device_bytes() +
+                 inactive_plan.device_bytes() + upper.device_bytes() + cut_spans.device.size() +
+                 wide_projection.device_bytes();
     for (const auto& owner : owners)
         bytes +=
             owner.global.size() + owner.keys.size() + owner.saved.size() + owner.saved_gates.size();

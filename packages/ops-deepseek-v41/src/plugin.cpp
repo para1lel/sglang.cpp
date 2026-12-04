@@ -1,5 +1,6 @@
 #include "sglang/core/plugin_api.h"
 #include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops/detail/sparse_prefill.h"
 
 #include <cstring>
 #include <new>
@@ -69,6 +70,9 @@ constexpr SglangOpsDeepSeekV41V1 api{
     .linear_expert_mxfp8_tma = Operator<linear_expert_mxfp8_tma>::call,
     .wide_sparse_prefill_initialize = Operator<wide_sparse_prefill_initialize>::call,
     .wide_sparse_prefill = Operator<wide_sparse_prefill>::call,
+    .gather_sparse_prefill = Operator<gather_sparse_prefill>::call,
+    .fused_sparse_prefill = Operator<fused_sparse_prefill>::call,
+    .fused_sparse_prefill_shared_kv_limit = Operator<fused_sparse_prefill_shared_kv_limit>::call,
 };
 
 int start([[maybe_unused]] const SglangHostV1* host,

@@ -34,6 +34,7 @@ target("sglang-ops-deepseek-v41")
     add_headerfiles("include/(sglang/ops/*.h)")
     add_installfiles("licenses/DeepGEMM.LICENSE",
                      {prefixdir = "share/licenses/sglang-ops-deepseek-v41"})
+    add_installfiles("LICENSE.CUTLASS", {prefixdir = "share/licenses/sglang-ops-deepseek-v41"})
 target_end()
 
 if os.isfile(path.join(os.scriptdir(), "tests/operator_oracle.cpp")) then

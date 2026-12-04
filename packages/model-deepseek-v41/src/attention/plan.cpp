@@ -1,5 +1,7 @@
 #include "sglang/model_deepseek_v41/detail/attention/state.h"
 
+#include "sglang/ops/detail/sparse_prefill.h"
+
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -88,6 +90,48 @@ void AttentionPlan::plan_sparse_prefill() {
     }
 }
 
+void AttentionPlan::plan_fused_prefill(FusedPrefillScratch scratch) noexcept {
+    constexpr int32_t min_fresh_rows = attention_projection_prefill_rows;
+    if (lanes.empty() || (lanes.size() != 1 && scratch.shared_kv_limit == 0))
+        return;
+    int32_t offset = 0;
+    for (const auto& lane : lanes) {
+        const auto count = lane.request.end - lane.request.begin;
+        if (lane.request.prefill) {
+            const auto fresh_rows =
+                lane.request.end - std::max(lane.request.begin, lane.request.prefix_hit);
+            if (fused_prefill_end != 0 || fresh_rows < min_fresh_rows) {
+                fused_prefill_end = 0;
+                return;
+            }
+            fused_prefill_begin = offset;
+            fused_prefill_end = offset + count;
+        }
+        offset += count;
+    }
+    if (fused_prefill_end == 0)
+        return;
+    constexpr auto row_bytes = static_cast<size_t>(head_width) * bf16_bytes;
+    for (size_t ratio = 0; ratio < spans.size(); ++ratio) {
+        if (ratio == 0 && lanes.size() != 1)
+            continue;
+        const auto& first = spans[ratio].host[fused_prefill_begin];
+        const auto& last = spans[ratio].host[fused_prefill_end - 1];
+        const int32_t total = last.global_visible + last.swa_end - first.swa_first;
+        const auto bytes = static_cast<size_t>(total) * row_bytes;
+        if (bytes <= scratch.dedicated) {
+            fused_kv_rows[ratio] = total;
+        } else if (ratio == 1 && total <= scratch.shared_kv_limit && bytes <= scratch.shared) {
+            constexpr size_t alignment = 256;
+            const auto start = (scratch.shared - bytes) & ~(alignment - 1);
+            if (start >= scratch.live_prefix && start != 0) {
+                fused_scratch_offset = start;
+                fused_kv_rows[ratio] = total;
+            }
+        }
+    }
+}
+
 void AttentionPlan::reset() {
     lanes.clear();
     fresh.clear();
@@ -106,6 +150,10 @@ void AttentionPlan::reset() {
     window_sources.host.clear();
     tail_sources.host.clear();
     max_visible = {};
+    fused_kv_rows = {};
+    fused_prefill_begin = 0;
+    fused_prefill_end = 0;
+    fused_scratch_offset = 0;
     fresh_rows = 0;
     legacy_sparse_rows = 0;
     candidate_elements = 0;
@@ -164,6 +212,7 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
     }
     plan.reset();
     upper.reset();
+    gathered_prefill_owner = -1;
     cut_spans.host.clear();
     for (auto lane : lanes) {
         if (lane.earliest_commit < 0)
@@ -180,6 +229,17 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
         upper.plan_sparse_prefill();
     }
     reserve();
+    if (!decode_graph && fused_kv.data() != nullptr) {
+        const auto shape = tile_scratch_shape();
+        const auto shared_limit =
+            plan.sparse_prefill_runs.empty() ? 0 : operators.fused_sparse_prefill_shared_kv_limit();
+        plan.plan_fused_prefill({
+            fused_kv.size(),
+            tile_scratch.size(),
+            tile_scratch_bytes(shape),
+            shared_limit,
+        });
+    }
     if (wide_projection.enabled(plan.rows())) {
         wide_projection.reserve();
         wide_projection.prepare(wide_weights, stream);

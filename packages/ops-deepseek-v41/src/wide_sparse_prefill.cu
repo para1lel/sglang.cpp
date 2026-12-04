@@ -1,9 +1,15 @@
 #include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops/detail/sparse_prefill.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
+#include <cute/arch/copy_sm100_tma.hpp>
+#include <cutlass/arch/barrier.h>
 #include <math_constants.h>
+
+#include <algorithm>
+#include <cuda.h>
 
 namespace sglang::deepseek_v41 {
 namespace {
@@ -30,7 +36,7 @@ struct Inputs {
     int32_t physical_pages;
 };
 
-struct alignas(128) Tile {
+struct alignas(1024) Tile {
     Bits q[channels / keys][heads][keys];
     Bits k[channels / keys][keys][keys];
     Bits probability[heads][keys];
@@ -38,6 +44,8 @@ struct alignas(128) Tile {
     uint32_t rescale[4];
     uint32_t tmem;
     uint64_t barrier;
+    cutlass::arch::ClusterTransactionBarrier gather;
+    alignas(16) int32_t bank_indices[keys];
 };
 
 __device__ Word smem(const void* ptr) {
@@ -162,11 +170,12 @@ __device__ uintptr_t resolve_swa(CacheView cache, QuerySpan span, int offset) {
                : 0;
 }
 
-__device__ uintptr_t resolve_global(Inputs input, CacheView cache, QuerySpan span, int logical) {
+__device__ uintptr_t resolve_global(CacheView cache, int physical_pages, QuerySpan span,
+                                    int logical) {
     if (logical < 0 || logical >= span.global_visible)
         return 0;
     const int page = cache.pages[span.page_offset + (logical / cache.page_rows)];
-    if (page < 0 || page >= input.physical_pages)
+    if (page < 0 || page >= physical_pages)
         return 0;
     const int row = logical % cache.page_rows;
     const int64_t physical = (static_cast<int64_t>(page) * cache.page_rows) + row;
@@ -395,10 +404,72 @@ __device__ void store_output(Tile& tile, SparseAttentionOutput output, int row) 
     }
 }
 
-__global__ __launch_bounds__(threads, 1) void attention(Inputs input, SparseAttentionPlan plan,
-                                                        SparseAttentionOutput output) {
-    alignas(128) extern __shared__ unsigned char scratch[];
-    auto& tile = *reinterpret_cast<Tile*>(scratch);
+struct GatherBank {
+    const CUtensorMap* map;
+    int32_t global_rows;
+    int32_t window_first;
+    int32_t rows;
+};
+
+__device__ void stage_banked_kv(Tile& tile, const CUtensorMap& map, int first) {
+    const auto thread = static_cast<int>(threadIdx.x);
+    constexpr int rows_per_transaction = 4;
+    constexpr int transactions = keys / rows_per_transaction;
+    if (thread % 32 == 0) {
+        for (int i = thread / 32; i < transactions; i += threads / 32) {
+            const int row = i * rows_per_transaction;
+            const auto indices = *reinterpret_cast<const int4*>(tile.bank_indices + row);
+#pragma unroll
+            for (int plane = 0; plane < channels / keys; ++plane) {
+                constexpr auto hint = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_LAST);
+                auto* barrier = reinterpret_cast<uint64_t*>(&tile.gather);
+                cute::SM100_TMA_LOAD_2D_GATHER4::copy(&map, barrier, hint, &tile.k[plane][row][0],
+                                                      plane * keys, indices.x, indices.y, indices.z,
+                                                      indices.w);
+            }
+        }
+    }
+    if (thread == 0)
+        tile.gather.arrive_and_expect_tx(sizeof(tile.k));
+    tile.gather.wait((first / keys) % 2);
+}
+
+struct KeyBatch {
+    QuerySpan span;
+    int row;
+    int top;
+    int first;
+};
+
+template <bool Banked>
+__device__ void stage_records(Tile& tile, Inputs input, SparseAttentionPlan plan, GatherBank bank,
+                              KeyBatch batch) {
+    const auto thread = static_cast<int>(threadIdx.x);
+    if (thread >= keys)
+        return;
+    const int slot = batch.first + thread;
+    if (slot < batch.top) {
+        const int64_t index = (static_cast<int64_t>(batch.row) * plan.top_k) + slot;
+        const int logical = input.selected[index];
+        const auto record = resolve_global(plan.cache, input.physical_pages, batch.span, logical);
+        tile.records[thread] = record;
+        if constexpr (Banked)
+            tile.bank_indices[thread] = record != 0 && logical < bank.global_rows ? logical : -1;
+        return;
+    }
+    const auto record = resolve_swa(plan.cache, batch.span, slot - batch.top);
+    tile.records[thread] = record;
+    if constexpr (Banked) {
+        const int index =
+            bank.global_rows + batch.span.swa_first - bank.window_first + slot - batch.top;
+        tile.bank_indices[thread] =
+            record != 0 && index >= bank.global_rows && index < bank.rows ? index : -1;
+    }
+}
+
+template <bool Banked>
+__device__ void attend_tile(Tile& tile, Inputs input, SparseAttentionPlan plan,
+                            SparseAttentionOutput output, GatherBank bank) {
     const int thread = static_cast<int>(threadIdx.x);
     const int row = static_cast<int>(blockIdx.x);
     const int lane = thread % 32;
@@ -416,6 +487,10 @@ __global__ __launch_bounds__(threads, 1) void attention(Inputs input, SparseAtte
     if (thread == 0) {
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem(&tile.barrier))
                      : "memory");
+        if constexpr (Banked) {
+            tile.gather.init(1);
+            cutlass::arch::fence_barrier_init();
+        }
     }
     stage_q(tile, input.query + (static_cast<int64_t>(row) * heads * channels), trig);
     __syncthreads();
@@ -423,21 +498,15 @@ __global__ __launch_bounds__(threads, 1) void attention(Inputs input, SparseAtte
     const float gain = plan.scale * log2e;
     Mass mass{};
     for (int first = 0; first < max(count, 1); first += keys) {
-        if (thread < keys) {
-            const int slot = first + thread;
-            auto record = uintptr_t{0};
-            if (slot < top) {
-                const int64_t index = (static_cast<int64_t>(row) * plan.top_k) + slot;
-                record = resolve_global(input, plan.cache, span, input.selected[index]);
-            } else {
-                record = resolve_swa(plan.cache, span, slot - top);
-            }
-            tile.records[thread] = record;
+        stage_records<Banked>(tile, input, plan, bank, {span, row, top, first});
+        __syncthreads();
+        if constexpr (Banked) {
+            stage_banked_kv(tile, *bank.map, first);
+        } else {
+            stage_kv(tile);
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __syncthreads();
         }
-        __syncthreads();
-        stage_kv(tile);
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        __syncthreads();
         if (thread == 0)
             issue_scores(tile);
         wait(smem(&tile.barrier), MmaPhase::score);
@@ -464,10 +533,69 @@ __global__ __launch_bounds__(threads, 1) void attention(Inputs input, SparseAtte
                      : "memory");
     }
 }
+
+__global__ __launch_bounds__(threads, 1) void attention(Inputs input, SparseAttentionPlan plan,
+                                                        SparseAttentionOutput output) {
+    alignas(1024) extern __shared__ unsigned char scratch[];
+    attend_tile<false>(*reinterpret_cast<Tile*>(scratch), input, plan, output, {});
+}
+
+__global__ __launch_bounds__(threads,
+                             1) void banked_attention(Inputs input, SparseAttentionPlan plan,
+                                                      SparseAttentionOutput output,
+                                                      __grid_constant__ const CUtensorMap map,
+                                                      GatherBank bank) {
+    alignas(1024) extern __shared__ unsigned char banked_scratch[];
+    bank.map = &map;
+    attend_tile<true>(*reinterpret_cast<Tile*>(banked_scratch), input, plan, output, bank);
+}
+
+__global__ void gather_prefill(SglangDeepSeekV41PrefillCacheV1 cache, uint4* output, int32_t rows) {
+    constexpr int groups = channels / 8;
+    constexpr int rows_per_block = threads / groups;
+    const auto thread = static_cast<int>(threadIdx.x);
+    const int row = (static_cast<int>(blockIdx.x) * rows_per_block) + (thread / groups);
+    if (row >= rows)
+        return;
+    auto window = cache.first;
+    window.swa_end = cache.window_end;
+    const auto record = row < cache.global_rows
+                            ? resolve_global(cache.source, cache.physical_pages, window, row)
+                            : resolve_swa(cache.source, window, row - cache.global_rows);
+    const int group = thread % groups;
+    output[(row * groups) + group] = load_record({record}, group);
+}
+
+bool valid_prefill_cache(SglangDeepSeekV41PrefillCacheV1 cache) noexcept {
+    const auto& first = cache.first;
+    if (first.swa_first < 0 || cache.window_end < first.swa_first || first.swa_chunk_first < 0 ||
+        cache.global_rows < 0 || cache.global_rows > fused_sparse_prefill_shared_kv_limit())
+        return false;
+    if (cache.global_rows > 0 &&
+        (cache.source.pages == nullptr || cache.source.global == nullptr ||
+         cache.source.page_rows <= 0 || cache.physical_pages <= 0 || first.page_offset < 0 ||
+         first.page_offset >= cache.page_table_rows ||
+         (cache.global_rows - 1) / cache.source.page_rows >=
+             cache.page_table_rows - first.page_offset))
+        return false;
+    const auto ring_end = std::min(first.swa_chunk_first, cache.window_end);
+    if (ring_end > first.swa_first &&
+        (cache.source.swa_ring == nullptr || first.swa_ring_rows <= 0 || first.swa_ring_base < 0 ||
+         first.swa_ring_base > static_cast<int64_t>(cache.ring_rows) - first.swa_ring_rows))
+        return false;
+    return cache.window_end <= first.swa_chunk_first || cache.window_end == first.swa_first ||
+           (cache.source.swa_chunk != nullptr && first.swa_chunk_base >= 0 &&
+            first.swa_chunk_base <= static_cast<int64_t>(cache.chunk_rows) -
+                                        (cache.window_end - first.swa_chunk_first));
+}
 }
 
 cudaError_t wide_sparse_prefill_initialize() {
-    return cudaFuncSetAttribute(attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    const auto status = cudaFuncSetAttribute(attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             static_cast<int>(sizeof(Tile)));
+    if (status != cudaSuccess)
+        return status;
+    return cudaFuncSetAttribute(banked_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 static_cast<int>(sizeof(Tile)));
 }
 
@@ -481,6 +609,62 @@ cudaError_t wide_sparse_prefill(const void* query, const float* sink, const Quer
         static_cast<const __nv_bfloat16*>(query), sink, spans, selected, rotary, physical_pages,
     };
     attention<<<plan.rows, threads, sizeof(Tile), stream>>>(input, plan, output);
+    return cudaGetLastError();
+}
+
+int32_t fused_sparse_prefill_shared_kv_limit() {
+    return 1048576;
+}
+
+cudaError_t gather_sparse_prefill(SglangDeepSeekV41PrefillCacheV1 cache, void* kv,
+                                  cudaStream_t stream) {
+    if (kv == nullptr || !valid_prefill_cache(cache))
+        return cudaErrorInvalidValue;
+    const int window_rows = cache.window_end - cache.first.swa_first;
+    if (window_rows > fused_sparse_prefill_shared_kv_limit() - cache.global_rows)
+        return cudaErrorInvalidValue;
+    const int rows = cache.global_rows + window_rows;
+    if (rows == 0)
+        return cudaErrorInvalidValue;
+    cache.first.global_visible = cache.global_rows;
+    constexpr int rows_per_block = threads / (channels / 8);
+    gather_prefill<<<(rows + rows_per_block - 1) / rows_per_block, threads, 0, stream>>>(
+        cache, static_cast<uint4*>(kv), rows);
+    return cudaGetLastError();
+}
+
+cudaError_t fused_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, cudaStream_t stream) {
+    if (batch.rows <= 0 || batch.rows > fused_sparse_prefill_tile_limit || batch.kv_rows <= 0 ||
+        batch.kv_rows > fused_sparse_prefill_shared_kv_limit() || batch.top_k <= 0 ||
+        batch.top_k > max_index_topk || batch.global_rows < 0 ||
+        batch.global_rows > batch.kv_rows || batch.window_first < 0 || batch.query == nullptr ||
+        batch.sink == nullptr || batch.spans == nullptr || batch.selected == nullptr ||
+        batch.rotary == nullptr || batch.kv == nullptr || batch.output.values == nullptr ||
+        batch.output.scales == nullptr || batch.physical_pages <= 0)
+        return cudaErrorInvalidValue;
+    const uint64_t extent[]{channels, static_cast<uint64_t>(batch.kv_rows)};
+    const uint64_t stride[]{channels * sizeof(Bits)};
+    const uint32_t tile[]{keys, 1};
+    const uint32_t step[]{1, 1};
+    CUtensorMap map{};
+    const auto status = cuTensorMapEncodeTiled(
+        &map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, batch.kv, extent, stride, tile, step,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (status != CUDA_SUCCESS)
+        return cudaErrorInvalidValue;
+    const Inputs input{
+        static_cast<const __nv_bfloat16*>(batch.query),
+        batch.sink,
+        batch.spans,
+        batch.selected,
+        batch.rotary,
+        batch.physical_pages,
+    };
+    const SparseAttentionPlan plan{batch.source, batch.rows, batch.top_k, batch.scale};
+    const GatherBank bank{nullptr, batch.global_rows, batch.window_first, batch.kv_rows};
+    banked_attention<<<batch.rows, threads, sizeof(Tile), stream>>>(input, plan, batch.output, map,
+                                                                    bank);
     return cudaGetLastError();
 }
 }

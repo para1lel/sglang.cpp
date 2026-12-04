@@ -275,6 +275,31 @@ cudaError_t Operators::wide_sparse_prefill(const void* query, const float* sink,
         context_, query, sink, spans, selected, rotary, output, plan, physical_pages, stream));
 }
 
+bool Operators::supports_fused_sparse_prefill() const noexcept {
+    constexpr auto size =
+        offsetof(SglangOpsDeepSeekV41V1, fused_sparse_prefill) + sizeof(api_->fused_sparse_prefill);
+    return api_->struct_size >= size && api_->gather_sparse_prefill != nullptr &&
+           api_->fused_sparse_prefill != nullptr;
+}
+
+int32_t Operators::fused_sparse_prefill_shared_kv_limit() const noexcept {
+    constexpr auto size = offsetof(SglangOpsDeepSeekV41V1, fused_sparse_prefill_shared_kv_limit) +
+                          sizeof(api_->fused_sparse_prefill_shared_kv_limit);
+    if (api_->struct_size < size || api_->fused_sparse_prefill_shared_kv_limit == nullptr)
+        return 0;
+    return api_->fused_sparse_prefill_shared_kv_limit(context_);
+}
+
+cudaError_t Operators::gather_sparse_prefill(SglangDeepSeekV41PrefillCacheV1 cache, void* kv,
+                                             cudaStream_t stream) const noexcept {
+    return static_cast<cudaError_t>(api_->gather_sparse_prefill(context_, cache, kv, stream));
+}
+
+cudaError_t Operators::fused_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch,
+                                            cudaStream_t stream) const noexcept {
+    return static_cast<cudaError_t>(api_->fused_sparse_prefill(context_, batch, stream));
+}
+
 cudaError_t Operators::attention_rotary_rows(const int32_t* positions, const float* inv_freq,
                                              float* rotary, int32_t rows,
                                              cudaStream_t stream) const noexcept {

@@ -43,6 +43,8 @@ typedef struct SglangDeepSeekV41CacheViewV1 SglangDeepSeekV41CacheViewV1;
 typedef struct SglangDeepSeekV41SparseAttentionPlanV1 SglangDeepSeekV41SparseAttentionPlanV1;
 typedef struct SglangDeepSeekV41SparseAttentionOutputV1 SglangDeepSeekV41SparseAttentionOutputV1;
 typedef struct SglangDeepSeekV41PairEmissionV1 SglangDeepSeekV41PairEmissionV1;
+typedef struct SglangDeepSeekV41PrefillCacheV1 SglangDeepSeekV41PrefillCacheV1;
+typedef struct SglangDeepSeekV41PrefillBatchV1 SglangDeepSeekV41PrefillBatchV1;
 typedef struct SglangDeepSeekV41IndexPlanV1 SglangDeepSeekV41IndexPlanV1;
 typedef struct SglangDeepSeekV41Bf16ProjectionV1 SglangDeepSeekV41Bf16ProjectionV1;
 typedef struct SglangDeepSeekV41ExpertFp8InputV1 SglangDeepSeekV41ExpertFp8InputV1;
@@ -98,6 +100,35 @@ struct SglangDeepSeekV41SparseAttentionPlanV1 {
 struct SglangDeepSeekV41SparseAttentionOutputV1 {
     uint8_t* values;
     uint8_t* scales;
+};
+
+struct SglangDeepSeekV41PrefillCacheV1 {
+    SglangDeepSeekV41CacheViewV1 source;
+    SglangDeepSeekV41QuerySpanV1 first;
+    int32_t physical_pages;
+    int32_t global_rows;
+    int32_t window_end;
+    int32_t page_table_rows;
+    int32_t ring_rows;
+    int32_t chunk_rows;
+};
+
+struct SglangDeepSeekV41PrefillBatchV1 {
+    const void* query;
+    const float* sink;
+    const SglangDeepSeekV41QuerySpanV1* spans;
+    const int32_t* selected;
+    const float* rotary;
+    void* kv;
+    SglangDeepSeekV41SparseAttentionOutputV1 output;
+    int32_t rows;
+    int32_t top_k;
+    int32_t global_rows;
+    int32_t window_first;
+    int32_t kv_rows;
+    SglangDeepSeekV41CacheViewV1 source;
+    int32_t physical_pages;
+    float scale;
 };
 
 struct SglangDeepSeekV41PairEmissionV1 {
@@ -308,6 +339,11 @@ struct SglangOpsDeepSeekV41V1 {
                                    SglangDeepSeekV41SparseAttentionOutputV1 output,
                                    SglangDeepSeekV41SparseAttentionPlanV1 plan,
                                    int32_t physical_pages, void* stream);
+    int32_t (*gather_sparse_prefill)(const SglangDeepSeekV41ContextV1* context,
+                                     SglangDeepSeekV41PrefillCacheV1 cache, void* kv, void* stream);
+    int32_t (*fused_sparse_prefill)(const SglangDeepSeekV41ContextV1* context,
+                                    SglangDeepSeekV41PrefillBatchV1 batch, void* stream);
+    int32_t (*fused_sparse_prefill_shared_kv_limit)(const SglangDeepSeekV41ContextV1* context);
 };
 
 #endif

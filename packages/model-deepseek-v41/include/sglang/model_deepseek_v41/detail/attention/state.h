@@ -120,6 +120,10 @@ struct AttentionPlan {
     AttentionMetadata<int32_t> tail_commit_sources;
     AttentionMetadata<int64_t> tail_commit_slots;
     std::array<int32_t, 2> max_visible = {};
+    std::array<int32_t, 2> fused_kv_rows = {};
+    int32_t fused_prefill_begin = 0;
+    int32_t fused_prefill_end = 0;
+    size_t fused_scratch_offset = 0;
     int32_t fresh_rows = 0;
     int32_t legacy_sparse_rows = 0;
     size_t candidate_elements = 0;
@@ -130,6 +134,13 @@ struct AttentionPlan {
     void append_retained(const AttentionPlan& full, AttentionMetadata<QuerySpan>& cut_spans);
     void append_candidates(const AttentionLane& lane);
     void plan_sparse_prefill();
+    struct FusedPrefillScratch {
+        size_t dedicated;
+        size_t shared;
+        size_t live_prefix;
+        int32_t shared_kv_limit;
+    };
+    void plan_fused_prefill(FusedPrefillScratch scratch) noexcept;
     void pad_decode(int32_t rows);
     void reset();
     void upload(int device, cudaStream_t stream);
@@ -216,8 +227,11 @@ struct TargetAttentionState {
     void select(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);
     void attend(const AttentionLayer& attention, const AttentionTile& batch, cudaStream_t stream);
     AttentionRecords records(const AttentionLayer& attention, int32_t row) const noexcept;
+    void gather_fused_prefill(const AttentionLayer& attention, cudaStream_t stream);
+    void* fused_prefill_data(const AttentionPlan& wave, int32_t ratio) const noexcept;
     void project_output(const AttentionLayer& attention, const AttentionTile& batch,
                         cudaStream_t stream);
+    void project_output_tile(int32_t layer, const WideProjectionBatch& batch);
     void prepare_rotary(const AttentionPlan& batch, cudaStream_t stream);
     void reserve_attention(size_t rows);
     struct TileScratchShape {
@@ -225,7 +239,8 @@ struct TargetAttentionState {
         int32_t max_visible;
         int32_t legacy_sparse_rows;
     };
-    void reserve_tile_scratch(TileScratchShape shape);
+    TileScratchShape tile_scratch_shape() const noexcept;
+    size_t tile_scratch_bytes(TileScratchShape shape) const noexcept;
     void commit(std::span<const int32_t> ends, cudaStream_t stream);
     void plan_commit(std::span<const int32_t> ends);
     size_t device_bytes() const noexcept;
@@ -240,6 +255,8 @@ struct TargetAttentionState {
     int32_t page_capacity;
     Operators operators;
     bool decode_graph = false;
+    bool banked_prefill = false;
+    int32_t gathered_prefill_owner = -1;
     std::vector<AttentionCursor> cursors;
     std::array<AttentionWeights, target_layers> layers{};
     std::array<WideAttentionWeights, target_layers> wide_weights{};
@@ -248,6 +265,7 @@ struct TargetAttentionState {
     DeviceBuffer rope_frequencies;
     DeviceBuffer ring;
     DeviceBuffer tile_scratch;
+    DeviceBuffer fused_kv;
     AttentionPlan plan;
     AttentionPlan upper;
     AttentionMetadata<QuerySpan> cut_spans;

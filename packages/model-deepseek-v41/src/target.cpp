@@ -905,9 +905,9 @@ TargetModel::forward(const std::array<TargetRankBatch, dep_ranks>& batches,
         if (selected[i] != nullptr) {
             const auto rows = selected[i]->rows;
             runs[i].bucket_rows = static_cast<uint32_t>(rows);
-            retained_decode[i] = batch.full_verification &&
-                                 std::cmp_equal(rows, batch.tokens.size()) &&
-                                 rank.attention.can_replay_retained_decode(rows, batch.lanes);
+            retained_decode[i] =
+                batch.full_verification &&
+                rank.attention.can_replay_retained_decode(rows, batch.tokens.size(), batch.lanes);
         }
         runs[i].resident_segments = rank.graph_resident;
         if (rank.prepare(batch, selected[i]))

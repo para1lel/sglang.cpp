@@ -73,47 +73,56 @@ Scratch scratch_at(void* workspace, int32_t rows) {
     return {staged_query, staged_window, window_ids, global_ids, rotary_rows, scales};
 }
 
+__device__ __forceinline__ void prepare_query(const uint4* query, const Span* spans,
+                                              const int32_t* selected, Cache cache, int32_t pages,
+                                              Scratch scratch, int32_t thread) {
+    const auto block = static_cast<int32_t>(blockIdx.x);
+    constexpr int32_t vectors_per_head = head_width / 8;
+    constexpr int32_t vectors_per_row = query_elements / 8;
+    const int32_t row = block / query_blocks;
+    const int32_t tile = block % query_blocks;
+    const int32_t dst = (tile * query_block) + thread;
+    const int32_t head = (dst / 2) % heads;
+    const int32_t column = ((dst / (2 * heads)) * 2) + (dst % 2);
+    const auto offset = static_cast<int64_t>(row) * vectors_per_row;
+    const auto span = spans[row];
+    const bool active = span.attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
+    scratch.query[offset + dst] =
+        active ? query[offset + (int64_t{head} * vectors_per_head) + column] : uint4{};
+
+    if (tile >= top / query_block)
+        return;
+    const auto i = (tile * query_block) + thread;
+    const auto id = (static_cast<int64_t>(row) * top) + i;
+    scratch.global_ids[id] = active ? physical_row(cache, span, selected[id], pages) : -1;
+    if (tile == 0 && thread < window) {
+        const int32_t lane = row / lane_rows;
+        const int32_t position = span.swa_first + thread;
+        const int32_t slot = position - spans[int64_t{lane} * lane_rows].swa_first;
+        scratch.window_ids[(static_cast<int64_t>(row) * window) + thread] =
+            active && position < span.swa_end && slot >= 0 && slot < lane_records
+                ? (lane * lane_records) + slot
+                : -1;
+    }
+    if (tile == 0 && thread == 0)
+        scratch.rotary_rows[row] = active ? row : 0;
+}
+
 __global__ void prepare(const uint4* __restrict__ query, const Span* __restrict__ spans,
                         const int32_t* __restrict__ selected, Cache cache, Grid grid,
                         Scratch scratch) {
     const auto block = static_cast<int32_t>(blockIdx.x);
     const auto thread = static_cast<int32_t>(threadIdx.x);
     if (block < grid.rows * query_blocks) {
-        constexpr int32_t vectors_per_head = head_width / 8;
-        constexpr int32_t vectors_per_row = query_elements / 8;
-        const int32_t row = block / query_blocks;
-        const int32_t tile = block % query_blocks;
-        const int32_t dst = (tile * query_block) + thread;
-        const int32_t head = (dst / 2) % heads;
-        const int32_t column = ((dst / (2 * heads)) * 2) + (dst % 2);
-        const auto offset = static_cast<int64_t>(row) * vectors_per_row;
-        scratch.query[offset + dst] = query[offset + (int64_t{head} * vectors_per_head) + column];
-
-        if (tile < top / query_block) {
-            const Span span = spans[row];
-            const auto i = (tile * query_block) + thread;
-            const auto index = selected[(static_cast<int64_t>(row) * top) + i];
-            scratch.global_ids[(static_cast<int64_t>(row) * top) + i] =
-                physical_row(cache, span, index, grid.physical_pages);
-            if (tile == 0 && thread < window) {
-                const int32_t lane = row / lane_rows;
-                const int32_t position = span.swa_first + thread;
-                const int32_t slot = position - spans[int64_t{lane} * lane_rows].swa_first;
-                scratch.window_ids[(static_cast<int64_t>(row) * window) + thread] =
-                    position < span.swa_end && slot >= 0 && slot < lane_records
-                        ? (lane * lane_records) + slot
-                        : -1;
-            }
-            if (tile == 0 && thread == 0) {
-                scratch.rotary_rows[row] = row;
-            }
-        }
+        prepare_query(query, spans, selected, cache, grid.physical_pages, scratch, thread);
         return;
     }
     const int32_t window_block = block - (grid.rows * query_blocks);
     const int32_t lane = window_block / window_blocks;
     const int32_t first_row = lane * lane_rows;
     const auto first = spans[first_row];
+    if (first.attention_phase != SGLANG_DEEPSEEK_V41_ATTENTION_DECODE)
+        return;
     const auto last = spans[first_row + lane_rows - 1];
     constexpr int32_t vectors_per_record = swa_bytes / sizeof(uint4);
     constexpr int32_t vectors_per_tile = vectors_per_record * window_tile;

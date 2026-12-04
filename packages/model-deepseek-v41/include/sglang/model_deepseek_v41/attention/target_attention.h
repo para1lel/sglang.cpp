@@ -65,7 +65,7 @@ class TargetAttention {
     int32_t retained_row(int32_t row) const;
     void write_upper_prefill_cache(const void* input, cudaStream_t stream);
     bool supports_retained_decode(int32_t rows) const noexcept;
-    bool can_replay_retained_decode(int32_t rows,
+    bool can_replay_retained_decode(int32_t rows, size_t active_rows,
                                     std::span<const AttentionLane> lanes) const noexcept;
     void forward_layer(int32_t layer, const void* input, void* output, cudaStream_t stream,
                        bool retained_decode);

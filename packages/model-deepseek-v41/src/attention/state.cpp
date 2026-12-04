@@ -433,16 +433,16 @@ bool TargetAttention::supports_retained_decode(int32_t rows) const noexcept {
 bool TargetAttention::can_replay_retained_decode(
     int32_t rows, size_t active_rows, std::span<const AttentionLane> lanes) const noexcept {
     constexpr int32_t verifier_rows = 6;
-    constexpr int32_t retained_window = 128;
-    constexpr int32_t retained_compressed = 512;
+    constexpr int32_t narrow_min_window = 58;
+    constexpr int32_t narrow_min_visible = 58;
     const bool narrow = rows <= 12;
     return std::cmp_less_equal(active_rows, rows) &&
            (!narrow || std::cmp_equal(active_rows, rows)) &&
            active_rows == lanes.size() * verifier_rows && supports_retained_decode(rows) &&
            std::ranges::all_of(lanes, [narrow](const AttentionLane& lane) {
                return !lane.prefill && lane.end - lane.begin == verifier_rows && lane.begin > 0 &&
-                      (!narrow || (lane.begin - lane.swa_floor >= retained_window - 1 &&
-                                   (lane.begin + 1) / 2 >= retained_compressed));
+                      (!narrow || (lane.begin - lane.swa_floor >= narrow_min_window - 1 &&
+                                   (lane.begin + 1) / 2 >= narrow_min_visible));
            });
 }
 

@@ -40,6 +40,34 @@ int32_t projection_rows(ProjectionTiles tiles, int32_t first, int32_t remaining)
         return width - tiles.tail;
     return width;
 }
+
+constexpr int32_t paged_min_rows = 32;
+constexpr int32_t paged_min_visible = 16384;
+
+struct PagedIndexRun {
+    int32_t rows;
+    int32_t page_offset;
+};
+
+PagedIndexRun paged_index_run(std::span<const QuerySpan> spans) {
+    for (auto first = spans.begin(); spans.end() - first >= paged_min_rows;) {
+        const auto page_offset = first->page_offset;
+        const auto phase = first->attention_phase;
+        const auto last = std::ranges::find_if_not(
+            first + 1, spans.end(), [page_offset, phase](const QuerySpan& span) {
+                return span.page_offset == page_offset && span.attention_phase == phase;
+            });
+        const auto rows = static_cast<int32_t>(last - first);
+        if (phase == SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL && rows >= paged_min_rows &&
+            last[-1].global_visible >= paged_min_visible) {
+            if (first == spans.begin())
+                return {rows, page_offset};
+            return {static_cast<int32_t>(first - spans.begin()), -1};
+        }
+        first = last;
+    }
+    return {static_cast<int32_t>(spans.size()), -1};
+}
 }
 
 void TargetAttentionState::select(const AttentionLayer& attention, const AttentionTile& batch,
@@ -82,25 +110,25 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
                                                             &CandidateRange::end)
                                  : query_batch.candidate_ranges.end();
     const bool paged_keys = owner.page_rows % index_subpage_rows == 0;
+    const bool paged_prefill = !decode_graph && !uses_candidates && paged_keys &&
+                               (owner.page_rows == 128 || owner.page_rows == 256) &&
+                               top_k == max_index_topk && upper_bound >= paged_min_visible;
     for (int32_t start = 0; start < count;) {
         const auto base = row + start;
         const int32_t candidate_count = uses_candidates ? range->width : 0;
-        const int32_t limit =
+        int32_t limit =
             uses_candidates ? std::min(count - start, range->end - base) : count - start;
         auto max_visible = upper_bound;
         int32_t physical_map_offset = -1;
         if (!decode_graph) {
             const auto host_spans = std::span(spans.host).subspan(base, limit);
-            max_visible =
-                std::ranges::max(host_spans, {}, &QuerySpan::global_visible).global_visible;
-            const auto page_offset = host_spans.front().page_offset;
-            if (!uses_candidates && paged_keys && max_visible >= 16384 && limit >= 32 &&
-                std::ranges::all_of(host_spans, [page_offset](const QuerySpan& span) {
-                    return span.page_offset == page_offset &&
-                           span.attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL;
-                })) {
-                physical_map_offset = page_offset;
+            if (paged_prefill) {
+                const auto run = paged_index_run(host_spans);
+                limit = run.rows;
+                physical_map_offset = run.page_offset;
             }
+            max_visible = std::ranges::max(host_spans.first(limit), {}, &QuerySpan::global_visible)
+                              .global_visible;
         }
         int32_t* blocks = nullptr;
         if (uses_candidates) {

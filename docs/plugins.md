@@ -34,7 +34,7 @@ Keep every package within the [30,000-line per-plugin limit](development.md#plug
 
 ### Paged index scoring
 
-On supported B200s, layers 2, 8 and 14 can score MXFP4 index keys from KV pages. All spans must be prefill and share one page map. Tiles require 32–256 rows, 32 heads, top-k 512, width ≥16,384, 128- or 256-row pages and sufficient existing scratch. Scores accumulate in head order with the existing selection. Other plans use the existing scorer. [Model guard](../packages/model-deepseek-v41/src/attention/forward.cpp#L91-L104)<!-- prefix: "int32_t phys" --> · [Scorer dispatch](../packages/ops-deepseek-v41/src/index.cu#L586-L616)<!-- prefix: "const bool p" --> · [Device guard](../packages/ops-deepseek-v41/src/index_paged_score.cu#L178-L200)<!-- prefix: "bool paged_i" -->
+On supported B200s, layers 2, 8 and 14 can score MXFP4 index keys from KV pages. A paged run contains contiguous prefill rows sharing one page map, including within a mixed wave. Tiles require 32–256 rows, 32 heads, top-k 512, width ≥16,384, 128- or 256-row pages and sufficient existing scratch. Scores accumulate in head order and apply the scale after reduction. Other rows use the existing scorer. [Model run planner](../packages/model-deepseek-v41/src/attention/forward.cpp#L52-L70)<!-- prefix: "PagedIndexRu" --> · [Scorer dispatch](../packages/ops-deepseek-v41/src/index.cu#L586-L616)<!-- prefix: "const bool p" --> · [Device guard](../packages/ops-deepseek-v41/src/index_paged_score.cu#L178-L200)<!-- prefix: "bool paged_i" -->
 
 DeepGEMM, CUTLASS and the FlashMLA source used by fused prefill ship notices in `share/licenses/sglang-ops-deepseek-v41`. [License installation](../packages/ops-deepseek-v41/xmake.lua#L42-L45)<!-- prefix: "add_installf" -->
 

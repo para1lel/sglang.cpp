@@ -330,7 +330,6 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
     const int ratio = owner_id >= 0 ? cache_ratio(owner_id) - 1 : 0;
     auto* output_base = static_cast<uint8_t*>(batch.output) -
                         (static_cast<size_t>(batch.row) * hidden_width * bf16_bytes);
-    const auto output_tile = attention_output_tile_rows(static_cast<size_t>(wave.rows()));
     const auto& runs = wave.sparse_prefill_runs;
     auto run = top_k == 0 ? runs.end()
                           : std::ranges::upper_bound(runs, batch.row, {}, &SparsePrefillRun::end);
@@ -340,6 +339,7 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
                     : std::ranges::upper_bound(fused_runs, batch.row, {}, &FusedPrefillRun::end);
     for (int32_t start = 0; start < count;) {
         const auto row = batch.row + start;
+        const auto output_tile = output_projection_tile_rows(wave.rows(), row);
         const auto bank_row = row % output_tile;
         auto run_rows = std::min(count - start, output_tile - bank_row);
         if (run != runs.end())
@@ -434,7 +434,7 @@ void TargetAttentionState::launch_packed_attention(SglangDeepSeekV41RetainedBatc
 void TargetAttentionState::project_output_tile(int32_t layer, const WideProjectionBatch& batch) {
     auto [attended, output, rows, stream] = batch;
     const auto* scales = static_cast<const uint8_t*>(work.attended_scales.data());
-    if (wide_projection.enabled(queries(layer).rows()) && rows >= wide_projection_min_rows) {
+    if (rows >= wide_projection_min_rows && wide_projection.prepared()) {
         wide_projection.project_output(wide_weights[layer], scales, batch);
         return;
     }

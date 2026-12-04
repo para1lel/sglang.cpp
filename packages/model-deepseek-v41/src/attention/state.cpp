@@ -262,17 +262,23 @@ size_t TargetAttentionState::tile_scratch_bytes(TileScratchShape shape) const no
     return std::max({index_bytes, sparse_bytes, window_bytes});
 }
 
-int32_t attention_output_tile_rows(size_t rows) noexcept {
-    constexpr size_t minimum_prefill_rows = 4096;
-    constexpr int32_t prefill_output_tile_rows = 1024;
-    return rows >= minimum_prefill_rows ? prefill_output_tile_rows : attention_tile_rows;
+int32_t TargetAttentionState::output_projection_tile_rows(int32_t rows,
+                                                          int32_t row) const noexcept {
+    if (rows >= wide_projection_threshold)
+        return wide_projection_tile;
+    if (rows < wide_projection_tile || !wide_projection.prepared())
+        return attention_tile_rows;
+    const auto bank_start = row - (row % wide_projection_tile);
+    return rows - bank_start >= wide_projection_min_rows ? wide_projection_tile
+                                                         : attention_tile_rows;
 }
 
 void TargetAttentionState::reserve_attention(size_t rows) {
     const auto attended_width = query_heads * head_width;
     const auto projected_width = output_groups * output_rank;
     constexpr int32_t block_width = 32;
-    const auto output_tile = std::min(rows, static_cast<size_t>(attention_output_tile_rows(rows)));
+    const auto tile = output_projection_tile_rows(static_cast<int32_t>(rows), 0);
+    const auto output_tile = std::min(rows, static_cast<size_t>(tile));
     work.attended.reserve(device,
                           std::max(rows * head_width * bf16_bytes, output_tile * attended_width));
     work.attended_scales.reserve(device, output_tile * (attended_width / block_width));

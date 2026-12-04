@@ -26,7 +26,6 @@ inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
 inline constexpr int32_t candidate_layer = kv_owner_layers.back();
 
 int32_t attention_projection_tile_rows(int32_t rows) noexcept;
-int32_t attention_output_tile_rows(size_t rows) noexcept;
 
 int32_t cache_owner(int32_t layer);
 int32_t cache_ratio(int32_t owner);
@@ -251,6 +250,7 @@ struct TargetAttentionState {
     bool fast_prefill_fits(const FusedPrefillRun& run, int32_t rows) const noexcept;
     int32_t prefill_attention_tile(const AttentionPlan& wave,
                                    const AttentionLayer& attention) const noexcept;
+    int32_t output_projection_tile_rows(int32_t rows, int32_t row) const noexcept;
     void project_output(const AttentionLayer& attention, const AttentionTile& batch,
                         cudaStream_t stream);
     void launch_fused_attention(SglangDeepSeekV41PrefillBatchV1 batch, bool fast,

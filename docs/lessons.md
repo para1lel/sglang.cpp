@@ -76,3 +76,9 @@ Keep the active workload's leases in its parent process. Close unneeded lease de
 Before declaring release, record successful nonblocking reacquisition of every ordinal and UUID lease. Record device occupancy as a separate check. All eight leases were reacquired, and all four GPUs showed 0 MiB and 0% utilization.
 
 The requalification refusal receipt has SHA-256 `fa6e7d84d71fbe6a40c36faa8b8d629f3e43e2398e43f277e7384af39df3b434`. The owner cleanup receipt has SHA-256 `5dd24140d838cd2068e338de157e6173f37212433a14e3b1fb4886549ecd4cf1`.
+
+## L021 · Row pitch limited operator alignment
+
+DeepSeek V4.1 vision patch projection uses 588 BF16 values per row, a 1,176-byte pitch. A 16-byte-aligned base leaves every other row only 8-byte aligned. The frozen projection uses four-element alignment for both operands. A physical pitch of 592 BF16 elements (1,184 bytes) is a candidate for 16-byte alignment. Its benefit remains unmeasured. [Patch width](https://github.com/para1lel/sglang.cpp/blob/0dd84130c28f69c626181b3b127258e4a6d00ee0/packages/model-deepseek-v41/include/sglang/model_deepseek_v41/detail/vision/kernels.h#L12-L13)<!-- prefix: "inline const" --> · [GEMM strides and dispatch](https://github.com/para1lel/sglang.cpp/blob/0dd84130c28f69c626181b3b127258e4a6d00ee0/packages/model-deepseek-v41/src/vision/projection.cu#L30-L53)<!-- prefix: "const typena" -->
+
+Choose producer layout, base offsets and physical row pitch to meet the alignment of the fastest suitable operator. When the producer cannot emit that layout, prepack reusable operands once. Preserve logical dimensions and the serialized format. Zero-fill padding the computation reads and mask padded rows. Compare end-to-end work with identical inputs. Include layout preparation, transfers and peak memory in the comparison.

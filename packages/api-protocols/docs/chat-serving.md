@@ -10,150 +10,115 @@ curl --fail-with-body -N http://127.0.0.1:17384/v1/chat/completions \
 
 ## Responsibilities and sources of truth
 
-The [request parser](../src/text_request.cpp#L902)<!-- prefix: "TextRequest " --> validates chat input. The [Qwen template](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L657)<!-- prefix: "std::string " --> renders messages and tools. The [serving profile](../src/detail/model_client.cpp#L51)<!-- prefix: "const Sglang" --> selects parsers, and the shared completion writer owns UTF-8 state. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/chat-serving.md#responsibilities-and-sources-of-truth)
+[request parser](../src/text_request.cpp#L902)<!-- prefix: "TextRequest " --> · [Qwen template](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L657)<!-- prefix: "std::string " --> · [serving profile](../src/detail/model_client.cpp#L51)<!-- prefix: "const Sglang" --> · [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/chat-serving.md#responsibilities-and-sources-of-truth) describe validation, rendering and parser selection. The shared writer owns UTF-8 state.
 
 ## Runtime path
 
-Chat shares [text JSON validation and tokenization](text-serving.md#send-a-request). The pinned template renders ordered messages and tools without adding tokenizer special tokens. Chat can share decoder groups with text and benchmark IDs. Rendering, tokenization, and writing stay outside CUDA graphs.
-
-CPU patch preparation expands prompt IDs before submission to the [multimodal decoder](../../model-qwen-decoder/docs/multimodal-decoder.md). A cancelled or zero-budget request skips vision encoding, which stays outside the step cap.
+Chat shares [text validation and tokenization](text-serving.md#send-a-request) and decoder groups. CPU media preparation expands IDs before submission. Cancelled and zero-budget requests skip vision encoding. [multimodal decoder](../../model-qwen-decoder/docs/multimodal-decoder.md)
 
 ### Read JSON and SSE
 
-JSON uses `object: "chat.completion"` and puts assistant messages in `choices`. One top-level `chatcmpl-` ID identifies the response. Each choice is identified by its `index` alone. SSE uses `object: "chat.completion.chunk"` and a distinct top-level `chatcmpl-` ID for each index. Both formats include `model` and `created` in Unix seconds. Without parsers, generated reasoning and tool markup stay in `content`, while supplied tools and history still affect the prompt.
+JSON `object: "chat.completion"` has one top-level `chatcmpl-` ID and assistant messages in `choices`. SSE `object: "chat.completion.chunk"` has one ID per index. Both include `model` and Unix seconds `created`. SSE starts each index with `delta.role: "assistant"` and null finish. Join `delta.content` by index. Terminals have `delta: {}`. JSON always includes usage. Media counts expanded prompt IDs. [shared stop, usage, and end marker rules](text-serving.md#read-the-response)
 
-Each SSE index starts with `delta.role: "assistant"` and a null finish reason. Join `delta.content` by index. The terminal choice has `delta: {}`. Follow the [shared stop, usage, and end marker rules](text-serving.md#read-the-response), with a separate `tool_calls` finish. JSON always includes usage. Media usage counts expanded prompt IDs.
-
-With `return_token_ids: true`, committed IDs appear once in `token_ids`, including IDs with empty text. A UTF-8 flush can carry text with zero IDs. Text chat puts `prompt_token_ids` in the JSON choice or first diagnostic SSE choice after the role. Media chat puts expanded IDs at the top level of JSON or the initial assistant SSE chunk.
+With `return_token_ids: true`, committed `token_ids` appear once, including empty text. UTF-8 flush can carry text with zero IDs. Text `prompt_token_ids` appear in the JSON choice or first diagnostic SSE choice after role. Media puts expanded IDs in top-level JSON or the initial assistant chunk.
 
 ### Qwen reasoning and tool calls
 
-The Qwen3 reasoning parser runs by default for unconstrained text chat without advertised tools. Set `--reasoning-parser qwen3` explicitly to parse reasoning on requests that advertise tools. Set `--reasoning-parser none` to turn parsing off. Use `--tool-call-parser qwen3_coder` to enable tool parsing. Media chat and requests with `response_format`, `regex` or `ebnf` keep generated text in `content`. For logprobs requests, omitted `separate_reasoning` keeps raw output. To parse supplied text, use [`POST /parse_function_call`](serving/parse-function-call.md).
+The Qwen3 reasoning parser defaults on for unconstrained text without advertised tools. Explicit `--reasoning-parser qwen3` enables it with tools. `none` disables it. `--tool-call-parser qwen3_coder` enables tool parsing. Media or output constraints keep raw text in `content`, as does disabling separation. With logprobs, omission of `separate_reasoning` keeps raw output. [`POST /parse_function_call`](serving/parse-function-call.md) parses supplied text.
 
-With the reasoning parser active, `separate_reasoning: true` places reasoning in `reasoning_content`. Set it to `false` to keep reasoning in `content`. The parser starts in reasoning when the prompt leaves `<think>` open. It preserves an empty reasoning field or delta when generation closes that section immediately. `</think>` ends the section. So does `<tool_call>` when tool parsing is active and the request advertises functions. Set `stream_reasoning: false` to buffer reasoning until the section ends or the request completes. Both output options default to `true` for requests eligible for default separation.
+Eligible requests default `separate_reasoning` and `stream_reasoning` to true. Separation emits `reasoning_content`, including an empty field or delta when reasoning closes immediately. Reasoning starts with an open prompt `<think>`, and ends at `</think>` or `<tool_call>` with active tool parsing and advertised tools. `stream_reasoning: false` buffers until closure or finish.
 
-With the tool parser active, complete calls for advertised functions become `tool_calls`. In unconstrained output, ordinary text and invalid wrappers stay in `content`. The parser can recover at a later wrapper. Call-shaped text inside a complete string parameter stays part of the argument. [Tool frame scanner](../../model-qwen/apps/server/qwen/qwen_chat_output.cpp#L683)<!-- prefix: "std::size_t " -->
-
-In JSON, read `message.reasoning_content` and `message.tool_calls`. With calls and empty content, `message.content` is `null`. In SSE, join the `delta.reasoning_content` strings. Group the `delta.tool_calls` entries by zero-based `index`. The first delta gives the call's `id`, `type: "function"`, `function.name`, and empty arguments. Append the next delta's `function.arguments`. In both formats, parse the argument string as a JSON object. A stop with a complete call reports `tool_calls`. A token-limit cut without a stop reports `length` and can carry a call with incomplete arguments. Text stops match generated text before parsing.
-
-The [reasoning and weather requests](https://github.com/para1lel/sglang.cpp/blob/acbf95b0de14108b37c37bdc3dc40daaf2db2099/docs/chat-serving.md#qwen-reasoning-and-tool-calls) reproduce `391` separate from reasoning and a `get_weather` call with `{"city":"Paris"}` in JSON and SSE.
+With tool parsing, complete advertised calls become `tool_calls`. Invalid wrappers and prose stay in content. Parsing can recover at later wrappers. Call-shaped strings stay arguments. JSON uses `message.reasoning_content` and `message.tool_calls` and sets empty content to null with calls. SSE joins reasoning deltas and groups tool deltas by index. The first supplies ID, function type/name and empty arguments. Append the next arguments delta and parse the JSON object string. Text stops match before parsing. A stop with a complete call reports `tool_calls`. A budget cut reports `length` and can leave incomplete arguments. [Tool frame scanner](../../model-qwen/apps/server/qwen/qwen_chat_output.cpp#L683)<!-- prefix: "std::size_t " --> · [reasoning and weather requests](https://github.com/para1lel/sglang.cpp/blob/acbf95b0de14108b37c37bdc3dc40daaf2db2099/docs/chat-serving.md#qwen-reasoning-and-tool-calls)
 
 ### Replay assistant history
 
-Append the returned assistant message to `messages` before adding the next user message. Keep `reasoning_content`, `content`, and any `tool_calls` together. Preserve empty strings and whitespace around the reasoning boundary. For SSE, reconstruct the message from its deltas and preserve an empty reasoning delta as an empty string.
-
-Text chat without advertised tools can replay prior reasoning and the visible answer with the default `preserve_thinking: true`. The server tokenizes the standard assistant opener separately from the saved generated text. This preserves the prior prompt boundary even when reasoning starts with a newline. `enable_thinking: false` closes the thinking section in the prompt. Ordinary output from that closed section keeps a literal leading `<think>` in `content`. Set `preserve_thinking: false` to omit reasoning on assistant turns before the last user query. [Assistant replay rendering](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L338)<!-- prefix: "bool append_" -->
-
-A follow-up can restore GDN at a matching checkpoint from the prior prompt. The latest eligible boundary rounds the prior prompt length down to a multiple of 64. A follow-up can use an earlier checkpoint when matching coverage or checkpoint availability is limited. Re-encoding sampled text can still yield different generated IDs. Matching attention pages can extend beyond the GDN checkpoint. See [checkpoint boundaries](../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries) for what prefill recomputes.
+Replay the complete assistant message, preserving reasoning, content, calls, whitespace and empty SSE reasoning deltas. Without advertised tools, default `preserve_thinking: true` keeps reasoning and tokenizes the opener separately to preserve boundaries. Set false to drop thinking before the last query. `enable_thinking: false` closes prompt thinking and preserves a literal generated `<think>` in content. Follow-up reuse can restore GDN at the previous prompt length rounded down to 64, or earlier with limited coverage. Attention can reuse farther. Re-encoding can change sampled IDs. [Assistant replay rendering](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L338)<!-- prefix: "bool append_" --> · [checkpoint boundaries](../../sequence-cache/docs/prefix-cache.md#checkpoint-boundaries)
 
 ## Constraints and failure behavior
 
 ### Messages and tools
 
-- Use `system`, `developer`, `root`, `user`, `assistant`, or `tool` roles. The renderer treats `developer` and `root` as `system`. A system message must be first. Include a user query distinct from tool responses.
-- Use a string or text parts for text content. The renderer also accepts null or omitted content. Empty image and video placeholders can render template tokens outside the system message. Follow the attachment contract for actual media.
-- Supply function schemas in `tools`. The renderer collects top-level tools first, then tools on `system`, `developer`, or `root` messages. Advertised tools need `type: "function"` and unique names of 1–64 UTF-8 bytes. Names exclude angle brackets, carriage return, and line feed. [Tool selection](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L582)<!-- prefix: "ChatTools se" -->
-- Supply earlier assistant `tool_calls` as an array. Put the `name` and `arguments` in a `function` object or directly in the call. If supplied, `type` must be `"function"`. Arguments can be objects or strings that encode JSON objects. A `tool` message supplies a tool response through its `content`.
-- Use `reasoning_content`, `thinking`, or `reasoning` for earlier assistant reasoning. The renderer uses the first non-null field in that order.
+- Roles are `system`, `developer`, `root`, `user`, `assistant`, `tool`. Developer/root render as system. System comes first. Include a user query distinct from tool responses. Content accepts strings, text parts, null or omission. Media placeholders render outside system.
+- Top-level `tools` precede system/developer/root tools. Advertised tools require `type: "function"` and unique names of 1–64 UTF-8 bytes without angle brackets, CR or LF. [Tool selection](../../model-qwen/apps/server/qwen/qwen_chat_template.cpp#L582)<!-- prefix: "ChatTools se" -->
+- Assistant `tool_calls` accepts nested `function` or direct `name` and `arguments`, with optional `type: "function"`. Arguments accept objects or JSON object strings. Tool responses use `content`. Reasoning history uses first non-null `reasoning_content`, `thinking`, then `reasoning`.
 
 ### Tool choice
 
 | `tool_choice` | Behavior |
 | --- | --- |
-| `"auto"`, null, or omitted | Advertise supplied functions. Allow prose and optional calls. An advertised `function.strict: true` activates the tool grammar when parsing is available. |
-| `"none"` | Disable tool advertisement and extraction. Keep earlier assistant calls and tool responses in the prompt. Reasoning separation can still run. |
-| `"required"` | Require a call frame for an advertised function. |
-| `{"type":"function","function":{"name":"get_weather"}}` | Advertise only the selected function and require a single call frame for it. |
+| `"auto"`, null, omitted | Advertise functions and allow optional calls. `function.strict: true` activates grammar when parsing is available. |
+| `"none"` | Disable advertisement and extraction, retaining history and eligible reasoning separation. |
+| `"required"` | Require an advertised call. |
+| `{"type":"function","function":{"name":"get_weather"}}` | Advertise and require one call to that function. |
 
-`parallel_tool_calls` is a boolean and defaults to `true`. With `false`, JSON and SSE expose at most one call. Auto with only non-strict tools leaves later wrappers in `content` after the first accepted call. Named choice always allows one call. Required and named choices need an eligible tool, text-only chat, and the `qwen3_coder` parser. They return HTTP 400 when a prerequisite is missing or `response_format`, `regex`, or `ebnf` is set. Active tool constraints require the model EOS stop set and reject nonempty text stops. [Tool admission](../src/detail/chat_model.cpp#L233)<!-- prefix: "ModelConstra" --> · [Parser dispatch](../../model-qwen/apps/server/qwen/qwen_chat_output.cpp#L847)<!-- prefix: "bool ChatOut" -->
+`parallel_tool_calls` defaults true. False exposes at most one call. Loose auto leaves later wrappers in content. Named always allows one. Required/named need an eligible tool, text-only input, and `qwen3_coder`. Missing prerequisites or `response_format`, `regex` or `ebnf` return 400. Tool constraints require model EOS stops and reject text stops. [Tool admission](../src/detail/chat_model.cpp#L233)<!-- prefix: "ModelConstra" --> · [Parser dispatch](../../model-qwen/apps/server/qwen/qwen_chat_output.cpp#L847)<!-- prefix: "bool ChatOut" -->
 
-The parser accepts an object schema for `function.parameters`, null, or omission. It reads `properties`, `required`, and `additionalProperties`. It removes up to one line feed from each end of a value. It converts scalars and JSON collections. A strict string parameter with the XML value `null` produces the JSON string `"null"`. A strict null parameter produces JSON null. In a loose tool, bare `null` in any letter case produces JSON null, and declared type alternatives are tried in order for other values. Loose tools allow extra keys by default. Validate loose arguments in the application. [Argument conversion](../../model-qwen/apps/server/qwen/qwen_chat_output.cpp#L403)<!-- prefix: "void ToolFra" --> · [Strict schema limits](../../model-qwen/docs/output-constraints.md#tool-call-constraints)
+`function.parameters` accepts object schema, null or omission. Reads `properties`, `required` and `additionalProperties`, trims one LF per value edge, and converts scalars/collections. Strict string `null` stays a string. Strict null and loose case-insensitive bare null become JSON null. Loose tools try declared types in order and allow extra keys by default. [Argument conversion](../../model-qwen/apps/server/qwen/qwen_chat_output.cpp#L403)<!-- prefix: "void ToolFra" --> · [Strict schema limits](../../model-qwen/docs/output-constraints.md#tool-call-constraints)
 
 ### Request options
 
 | Field | Accepted values and effect |
 | --- | --- |
-| `max_tokens`, `max_completion_tokens` | Nonnegative integer or null. A non-null `max_completion_tokens` takes priority in either field order. |
-| `min_tokens` | [Minimum output](../../model-qwen/docs/output-penalties.md#minimum-output), default zero. |
-| `n` | [Multiple choices](serving/openai-choices.md), integer `1`–`4` for text. |
-| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Use the [shared sampling controls](text-serving.md#sampling). A non-null value overrides its default. |
-| `frequency_penalty`, `presence_penalty`, `repetition_penalty` | [Output penalties](../../model-qwen/docs/output-penalties.md). |
-| `ebnf`, `regex`, `response_format` | [Whole-output constraints](../../model-qwen/docs/output-constraints.md). |
-| `cache_salt` | Optional [prefix key](../../sequence-cache/docs/prefix-cache.md#runtime-path) component. |
+| `max_tokens`, `max_completion_tokens` | Nonnegative integers or null. Non-null `max_completion_tokens` wins. |
+| `min_tokens`, `frequency_penalty`, `presence_penalty`, `repetition_penalty` | [Minimum output and penalties](../../model-qwen/docs/output-penalties.md). |
+| `n` | [Choices](serving/openai-choices.md), `1`–`4` for text. |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | [Shared limits](text-serving.md#sampling). See defaults below. |
+| `ebnf`, `regex`, `response_format` | [Constraints](../../model-qwen/docs/output-constraints.md). |
+| `cache_salt` | [Prefix key](../../sequence-cache/docs/prefix-cache.md#runtime-path). |
 | `stream`, `return_token_ids`, `ignore_eos`, `stop_token_ids`, `stop` | [Shared text options](text-serving.md#send-a-request). |
-| `stream_options` | With streaming enabled, accepts one boolean member, `include_usage`. The default omits the usage event. |
-| `logprobs`, `top_logprobs` | Optional [generated-token scores](serving/openai-logprobs.md#chat-completions). |
-| `logit_bias` | Optional [per-token logit offsets](serving/openai-logprobs.md#logit-bias). |
-| `add_generation_prompt`, `add_vision_id` | Booleans. HTTP defaults are `true` and `false`, respectively. |
-| `enable_thinking`, `preserve_thinking` | Booleans that default to `true`. They control rendering of the generation prompt and assistant history. |
-| `separate_reasoning`, `stream_reasoning` | Boolean [reasoning output controls](#qwen-reasoning-and-tool-calls). Both default to `true` for eligible requests. |
-| `tool_choice`, `parallel_tool_calls` | Use the [tool selection controls](#tool-choice). |
-| `reasoning_effort` | With thinking enabled, use `"xhigh"` (default), `"medium"`, or `"low"`. |
+| `stream_options` | When streaming, accepts boolean `include_usage`, default false. |
+| `logprobs`, `top_logprobs`, `logit_bias` | [Scores and offsets](serving/openai-logprobs.md#chat-completions). |
+| `add_generation_prompt`, `add_vision_id` | Booleans default true, false. |
+| `enable_thinking`, `preserve_thinking` | Booleans default true. Affect opener and history. |
+| `separate_reasoning`, `stream_reasoning` | [Output controls](#qwen-reasoning-and-tool-calls). |
+| `tool_choice`, `parallel_tool_calls` | [Tool selection](#tool-choice). |
+| `reasoning_effort` | Thinking uses `"xhigh"` (default), `"medium"`, `"low"`. |
 
-Rendered prompts require 1–1,048,576 UTF-8 bytes. The prompt and budget share 262,144 tokens. Apply [HTTP size limits](http-server.md#http-admission-and-shutdown). Invalid options, messages, or limits return 400.
-
-First render loads the pinned `tokenizer_config.json` and `chat_template.jinja` from the checkpoint. Unreadable, missing, or mismatched assets return 500 before output. Later chat requests retry. [Tokenizer loading](text-serving.md#send-a-request) stays independent.
-
-Use shared [resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission), [graph eligibility](../../generation-scheduler/docs/batch-graphs.md#runtime-path), [MTP policy](../../model-qwen/docs/mtp.md#runtime-path), and [stream failure handling](http-server.md#completion-streams). Failed writes and resets also discard pending UTF-8, buffered reasoning, and incomplete tool calls. [Request lifecycle](../src/text_completion.cpp#L880)<!-- prefix: "void complet" -->
+Rendered prompts require 1–1,048,576 UTF-8 bytes. Prompt plus budget fits 262,144 tokens. Invalid input gets 400. First render verifies pinned `tokenizer_config.json` and `chat_template.jinja`. Asset failure gets 500 before output and retries on later requests. Writes or resets discard buffered output. [HTTP size limits](http-server.md#http-admission-and-shutdown) · [Tokenizer loading](text-serving.md#send-a-request) · [resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) · [graph eligibility](../../generation-scheduler/docs/batch-graphs.md#runtime-path) · [MTP policy](../../model-qwen/docs/mtp.md#runtime-path) · [stream failure handling](http-server.md#completion-streams)
 
 ### Sampling defaults and output budget
 
-The server defaults to `--sampling-defaults model`. On first use chat reads `generation_config.json` from the selected checkpoint. For Qwen3.8-27B-FP8 this gives `temperature: 1`, `top_p: 0.95`, `top_k: 20`, and `min_p: 0`. Use `--sampling-defaults openai` for the [raw-text values](text-serving.md#sampling). Model mode also uses those values for missing assets or fields. Omission or null inherits the selected values. The request supplies the seed.
+Default `--sampling-defaults model` reads `generation_config.json` for temperature 1, top-p 0.95, top-k 20, min-p 0. `--sampling-defaults openai` or missing model values use [raw-text values](text-serving.md#sampling). Null or omitted values inherit defaults. Seed comes from the request.
 
-If both budgets are absent or null, the limit is 262,142 minus the final prompt length. This requires fewer than 262,138 positions, including media expansion. [Resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) can lower the implicit budget. An explicit budget must fit in full. [Server option](../src/protocol.cpp#L314)<!-- prefix: "body += R\"(," --> · [Defaults loader](../src/text_request.cpp#L664)<!-- prefix: "const Decode" --> · [Request overrides](../src/text_request.cpp#L611)<!-- prefix: "} else if ((" --> · [Budget calculation](../src/text_request.cpp#L421)<!-- prefix: "void finish_" --> · [Media expansion](../src/text_request.cpp#L929)<!-- prefix: "if (media) {" --> · [Resident limit](../../model-qwen-decoder/src/runtime/model/qwen_request.cpp#L128)<!-- prefix: "int limit_re" -->
+Absent/null budgets use 262,142 minus final prompt length, which must be below 262,138 including media. [Resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) can lower implicit budgets. Explicit budgets must fit. [Budget calculation](../src/text_request.cpp#L421)<!-- prefix: "void finish_" -->
 
 ### Image and video inputs
 
-Media chat accepts up to four ordered attachments in `user` content and shares text sampling and stops. Use [media-aware prefix reuse](../../sequence-cache/docs/prefix-cache.md#media-identity-and-prefill) for matching checkpoints. [Generated logprobs](serving/openai-logprobs.md#chat-completions) are available for unconstrained greedy requests.
+Up to four ordered `user` attachments share text stops and sampling. Greedy unconstrained media supports logprobs. Omit `add_special_tokens` or set false. `enable_thinking` can be top-level or the only `chat_template_kwargs` member. [media-aware prefix reuse](../../sequence-cache/docs/prefix-cache.md#media-identity-and-prefill) · [Generated logprobs](serving/openai-logprobs.md#chat-completions)
 
-Omit `add_special_tokens` or set it to `false`. Set `enable_thinking` at the top level or as the only member of `chat_template_kwargs`.
+Each attachment has `type` and a same-named object, `image_url` or `video_url`. Supply inline canonical base64 `url`. Network/file URLs get 400.
 
-Each attachment has two members. Set `type` to `"image_url"` or `"video_url"` and use that value as the key for its nested object. Use canonical base64 and an inline data URL. The server rejects network and file URLs.
-
-| Format | Nested object |
+| Format | Nested fields |
 | --- | --- |
-| Decoded RGB8 image | `url` starts with `data:application/x-sglang-rgb8;base64,`. Supply `height` and `width`. |
-| Decoded RGB8 video | Use the same URL prefix and dimensions. Also supply `source_frame_count`, `source_fps`, and `frame_indices`. |
-| PNG | With codecs enabled, supply only `url` with `data:image/png;base64,`. |
-| MP4 | With codecs enabled, supply only `url` with `data:video/mp4;base64,`. |
+| RGB8 image | `data:application/x-sglang-rgb8;base64,`, `height`, `width`. One frame. |
+| RGB8 video | Same URL prefix and dimensions, plus `source_frame_count`, `source_fps`, `frame_indices`. |
+| PNG/MP4 | Codec build only. URL alone, with `data:image/png;base64,` or `data:video/mp4;base64,`. |
 
-Each dimension is 16–1024 pixels. RGB8 bytes are tightly packed in frame, row, column, channel order. An image carries one frame. A decoded video carries 2–32 frames in the order of `frame_indices`. Supply nondecreasing zero-based indices within `source_frame_count`, which can be 2–1,000,000,000. Use finite `source_fps` from 0.001 through 1,000,000. [Decoded video metadata](../src/chat_media.cpp#L76)<!-- prefix: "VideoMetadat" -->
-
-PNG decoding preserves RGB and drops alpha. MP4 requires one unrotated MPEG-4 Part 2 `mp4v` video track. Use constant frame spacing, fixed dimensions, and YUV420P or YUVJ420P frames. MP4 limits include 2–256 source frames, 0.001–1,000 FPS, 4,096 packets, and 16 MiB of selected RGB8.
-
-MP4 selects up to four evenly spaced source ordinals by default. The selection includes both endpoints and rounds fractional ordinals down. To change the count, set `media_io_kwargs` to an object with just `video`. In `video`, set `video_backend` and `backend` to `"opencv"` and `num_frames` to an integer from 2 through 32. The selection cannot exceed the source frame count. The only accepted `mm_processor_kwargs` is `{"do_sample_frames":false}`. FFmpeg handles decoding. [MP4 limits](../../api-tokenization/src/media/mp4.cpp#L24)<!-- prefix: "constexpr in" --> · [Frame options](../src/chat_media.cpp#L204)<!-- prefix: "int selected" -->
-
-The server caps patch grids at 4,096 patches per frame and 16,384 per request. Malformed media, disabled codecs, and media-limit violations return 400. The [body limit](http-server.md#http-admission-and-shutdown) still applies. [Grid bounds](../src/chat_media.cpp#L109)<!-- prefix: "int bound_gr" -->
+Dimensions 16–1024. RGB8 packs frame/row/column/channel order. Video carries 2–32 frames with nondecreasing zero-based indices within 2–1,000,000,000 source frames and finite FPS 0.001–1,000,000. PNG drops alpha. MP4 requires one unrotated `mp4v` track with constant spacing, fixed dimensions and YUV420P/YUVJ420P. Limits are 2–256 source frames, 0.001–1,000 FPS, 4,096 packets and 16 MiB selected RGB8. FFmpeg decodes the video. The server selects up to four evenly spaced frames including endpoints, rounding down. Override with `media_io_kwargs.video` alone, `video_backend` and `backend` both `"opencv"`, and `num_frames` 2–32 within source count. Only `mm_processor_kwargs: {"do_sample_frames":false}` is accepted. Patch limits are 4,096/frame, 16,384/request. Malformed media, disabled codecs and limit violations return 400. [Decoded video metadata](../src/chat_media.cpp#L76)<!-- prefix: "VideoMetadat" --> · [MP4 limits](../../api-tokenization/src/media/mp4.cpp#L24)<!-- prefix: "constexpr in" --> · [Frame options](../src/chat_media.cpp#L204)<!-- prefix: "int selected" --> · [body limit](http-server.md#http-admission-and-shutdown) · [Grid bounds](../src/chat_media.cpp#L109)<!-- prefix: "int bound_gr" -->
 
 ## Verification
 
-On a reserved B200, use a release server with the pinned checkpoint and `--max-active 1 --mtp-steps 0`. Run `python3 -B packages/api-protocols/tests/text/test_native_chat.py --port 17384 -v` with the [chat fixtures](../tests/text/README.md#chat-layer-1). Require exact rendered IDs and usage, JSON/SSE parity, stop IDs without stop text, HTTP rejection and reset recovery. Compare equivalent raw text with a cross-token stop, fixed seed and scores. Cover omitted, null, and explicit sampling in both modes, both alias orders, and default-budget boundaries after rendering and expansion.
-
-Apply [MTP parity checks](../../model-qwen/docs/mtp.md#verification) at singleton and overlapping widths and the [constraint checks](../../model-qwen/docs/mtp.md#constrained-verification). A cohort mixing chat, text and the token-ID alias must match same-policy controls and launch a real multi-lane graph. Match peers and replacements after a chat reset. Run the [text](text-serving.md#verification) and [streaming smoke](../../model-qwen/docs/development.md#streaming-verification) checks separately.
+On reserved B200 with pinned checkpoint and `--max-active 1 --mtp-steps 0`, run `python3 -B packages/api-protocols/tests/text/test_native_chat.py --port 17384 -v`. Check exact rendered IDs, usage, JSON/SSE parity, stop IDs without stop text, errors and resets. Compare raw text with cross-token stops, fixed seed and scores. Check omission, null and explicit sampling in both modes, alias order and expanded budget limits. Follow [chat fixtures](../tests/text/README.md#chat-layer-1) and [MTP parity checks](../../model-qwen/docs/mtp.md#verification) · [constraint checks](../../model-qwen/docs/mtp.md#constrained-verification) · [text](text-serving.md#verification) · [streaming smoke](../../model-qwen/docs/development.md#streaming-verification). Compare mixed text/chat/benchmark cohorts to same-policy controls and require multi-lane graph replay, peer and replacement parity.
 
 ### Qwen output checks
 
-Run the [Qwen chat output checks](../tests/text/README.md#qwen-chat-output) on isolated and overlapping requests. Require parser-off ID parity, JSON/SSE field and finish parity, typed string and null arguments, and pre-SSE 400 for invalid forced choices. Cover auto, none, required, named, prose-only strict auto, loose serial auto with two wrappers, and a strict string enum containing `"null"`. Serial choice exposes at most one call. Check [masked generation and length cuts](../../model-qwen/docs/output-constraints.md#tool-constraint-checks).
+Run [Qwen chat output checks](../tests/text/README.md#qwen-chat-output) for parser-off IDs, JSON/SSE parity, argument types, choice modes, serial wrappers and pre-header 400s. [masked generation and length cuts](../../model-qwen/docs/output-constraints.md#tool-constraint-checks)
 
 ### Ten-turn chat replay
 
-Start a [native server](../../../README.md#serve-token-ids-over-http) with prefix reuse enabled. Run the client from the repository root. Use a new or empty evidence directory for each run.
+Use [native server](../../../README.md#serve-token-ids-over-http) with prefix reuse and a fresh evidence directory.
 
 ```bash
 python3 tools/chat_prefix_smoke.py --url http://127.0.0.1:17384 \
     --output-dir artifacts/chat-prefix-tp1
 ```
 
-`--url` accepts the server root or the complete `/v1/chat/completions` URL. Omit `--model` to use the only ID returned by `/v1/models`. The client saves that discovery response as `models.response.json`. `--timeout` sets the per-request timeout in seconds and defaults to 180.
-
-The client submits ten fixed Chinese questions and replays each complete assistant message. Each turn allows up to 1,536 completion tokens and uses the server's sampling settings. It saves `turn-NN.request.json`, `turn-NN.response.json`, `turns.json`, `aggregate.json`, and `report.txt`. HTTP, response format, and usage errors fail the run. The report flags answer quality for manual review. Review the full visible answers in `report.txt` for accuracy, relevance, and repetition. [Smoke client](../../../tools/chat_prefix_smoke.py#L70)<!-- prefix: "def parse_ar" -->
-
-Compare each follow-up's cached prompt token count with the previous prompt length rounded down to a multiple of 64. Expect that count when the aligned prefix matches and its checkpoint remains available with compatible attention coverage. For a lower count, set `return_token_ids: true` on diagnostic requests to compare their rendered `prompt_token_ids`, then check for an earlier coherent checkpoint or a miss.
+The client discovers the sole model unless `--model` is given. Review `report.txt` answers and compare cached tokens with the prior prompt length rounded down to 64. Inspect prompt IDs/checkpoints on lower hits. [Client options, saved evidence and acceptance](https://github.com/para1lel/sglang.cpp/blob/667633240f097f63823274c735dfcec8f2d21799/packages/api-protocols/docs/chat-serving.md#ten-turn-chat-replay)
 
 ### Media checks
 
-Run the [RGB8 media contract checks](../tests/media/http-contract.md) on a reserved B200. Match prompt and output IDs, usage, finish, and SSE `[DONE]` across JSON and SSE. Check pre-SSE rejection and cancellation. Run the mixed media/text and feature-complete modes for positive depth, cold and warm usage, and changed-media misses.
+Use [RGB8 media contract checks](../tests/media/http-contract.md) on reserved B200 for JSON/SSE ID, usage, finish and `[DONE]` parity, rejection, cancellation and mixed cold/warm MTP.
 
 ### Codec checks
 
-Set an absolute `--media-codec-prefix` with libpng and FFmpeg headers and libraries (`png16`, `avformat`, `avcodec`, `swscale`, `avutil`). Follow the [codec fixture procedure](../tests/media/http-contract.md#optional-codecs). Match expanded IDs, outputs, usage and finishes across JSON/SSE for RGB8 on both builds and compressed requests on the codec build, in default and eager modes. Reject disabled codecs and malformed or over-limit input before SSE.
+Set absolute `--media-codec-prefix` with libpng and FFmpeg headers/libraries (`png16`, `avformat`, `avcodec`, `swscale`, `avutil`). Run [codec fixture procedure](../tests/media/http-contract.md#optional-codecs) for RGB8 on both builds, compressed input on codec builds, default/eager parity, and rejection before SSE.

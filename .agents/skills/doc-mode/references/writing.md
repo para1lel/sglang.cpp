@@ -27,7 +27,7 @@ Keep mechanical results separate from semantic and language judgments.
 
 ## Keep documents small
 
-Limit each document to 3,000 visible words.
+Limit each document to 1,500 visible words.
 Count non-whitespace groups in rendered text.
 Include headings, table cells, list items, link labels, and visible code blocks.
 Exclude hidden comments, link destinations, and undisplayed metadata.

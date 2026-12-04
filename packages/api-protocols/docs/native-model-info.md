@@ -2,81 +2,75 @@
 
 ## Responsibilities and sources of truth
 
-HTTP handles [model discovery](#model-discovery) and [server information](#server-information) outside the completion queue. The [startup writer](../src/protocol.cpp#L149)<!-- prefix: "std::string " --> supplies metadata, and the [scheduler snapshot](../../generation-scheduler/src/batch_service.cpp#L719)<!-- prefix: "BatchRuntime" --> supplies live state under its mutex. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-model-info.md#responsibilities-and-sources-of-truth)
+The reader serves discovery and information outside the completion queue. The [startup writer](../src/protocol.cpp#L149)<!-- prefix: "std::string " --> supplies metadata, and the [scheduler snapshot](../../generation-scheduler/src/batch_service.cpp#L719)<!-- prefix: "BatchRuntime" --> supplies live state. [Implementation map](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-model-info.md#responsibilities-and-sources-of-truth)
 
 ## Runtime path
 
 ### Model information
 
-Both model-info aliases bypass the queue and return HTTP 200 with identical startup JSON after decoder construction, regardless of prefix reuse.
+`GET /model_info` and `GET /get_model_info` return identical startup JSON after decoder construction, regardless of prefix reuse.
 
 | Field | Native value |
 | --- | --- |
-| `model_path`, `tokenizer_path` | The directory supplied to `--checkpoint`. The [tokenizer](native-tokenization.md) loads `tokenizer.json` from this directory on demand. |
-| `served_model_name` | `Qwen3.8-27B-FP8`, also the ID in [model discovery](#model-discovery). |
-| `is_generation`, `has_image_understanding`, `has_audio_understanding` | JSON booleans `true`, `true`, and `false`, respectively. See [chat image input](chat-serving.md). |
-| `preferred_sampling_params` | JSON `null`. [Chat sampling defaults](chat-serving.md#sampling-defaults-and-output-budget) still apply. |
-| `weight_version`, `load_format` | Strings `"default"` and `"safetensors"`. |
-| `reasoning_parser`, `tool_call_parser` | Chat Completions defaults to `"qwen3"` for reasoning and JSON `null` for tools. `--reasoning-parser none` reports `null`. `--tool-call-parser qwen3_coder` reports `"qwen3_coder"`. |
-| `disaggregation_mode` | String `"null"`. The native server runs prefill and decode together. |
-| `model_type`, `architectures` | `"qwen3_5"` and `["Qwen3_5ForConditionalGeneration"]`. |
+| `model_path`, `tokenizer_path` | Effective `--checkpoint` directory. The [tokenizer](native-tokenization.md) loads on demand. |
+| `served_model_name` | `Qwen3.8-27B-FP8`. |
+| `is_generation`, `has_image_understanding`, `has_audio_understanding` | `true`, `true`, `false`. [Media input](chat-serving.md) |
+| `preferred_sampling_params` | JSON `null`. [Chat defaults](chat-serving.md#sampling-defaults-and-output-budget) |
+| `weight_version`, `load_format` | `"default"`, `"safetensors"`. |
+| `reasoning_parser`, `tool_call_parser` | Chat defaults `"qwen3"` and JSON `null`. `--reasoning-parser none` reports `null`. `--tool-call-parser qwen3_coder` reports `"qwen3_coder"`. |
+| `disaggregation_mode` | String `"null"` for colocated prefill/decode. |
+| `model_type`, `architectures` | `"qwen3_5"`, `["Qwen3_5ForConditionalGeneration"]`. |
 
-Anthropic Messages and OpenAI Responses require explicit `--reasoning-parser qwen3` to enable their reasoning parser. See [Chat Completions reasoning](chat-serving.md#qwen-reasoning-and-tool-calls) for request-level controls.
+Anthropic Messages and OpenAI Responses require explicit `--reasoning-parser qwen3`. [Chat Completions reasoning](chat-serving.md#qwen-reasoning-and-tool-calls)
 
 ### Model discovery
 
-`GET /v1/models` returns 200 with `object: "list"` and one card in `data`. `GET /v1/models/Qwen3.8-27B-FP8` returns the card. Its `id` and `root` are that model ID. Other fields are `object: "model"`, `owned_by: "sglang"`, `parent: null`, integer Unix seconds in `created`, and `max_model_len: 262144`. See [resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) and the [token-ID alias](text-serving.md#token-id-streaming-alias).
+`GET /v1/models` returns `object: "list"` with one `data` card. `GET /v1/models/Qwen3.8-27B-FP8` returns that card. Fields are `id` and `root` (the served ID), `object: "model"`, `owned_by: "sglang"`, `parent: null`, integer Unix seconds `created`, and `max_model_len: 262144`. [resident admission](../../generation-scheduler/docs/batch-graphs.md#resident-memory-admission) · [token-ID alias](text-serving.md#token-id-streaming-alias)
 
 ### Server information
 
-Both `GET /server_info` and deprecated `GET /get_server_info` return startup settings and a live scheduler snapshot. Like [model discovery](#model-discovery), they bypass the completion queue regardless of prefix reuse. [Reader dispatch](../src/prefix_controls.cpp#L630)<!-- prefix: "write_json(c" -->
+`GET /server_info` and deprecated `GET /get_server_info` expose startup settings and live scheduler state, regardless of prefix reuse. [Reader dispatch](../src/prefix_controls.cpp#L630)<!-- prefix: "write_json(c" -->
 
 | Top-level field | JSON type and meaning |
 | --- | --- |
-| `frontend`, `version`, `supports_inline_system` | `"cpp"`, `null`, and `false`. A system turn must be first. |
-| `host`, `port`, `device` | `"127.0.0.1"`, TCP port, and process-visible CUDA ordinal. |
-| `dp_size`, `tp_size`, `pp_size` | Integers reported by the batch executor. The single-device executor sets each to `1`. [Topology](../../generation-scheduler/tests/fixtures/single_device_batch_executor.cpp#L109)<!-- prefix: "BatchTopolog" --> |
-| `model_path`, `tokenizer_path`, `served_model_name` | Strings. Both paths expose the effective checkpoint directory. The served ID is `"Qwen3.8-27B-FP8"`. |
-| `launch_command` | String starting with `sglang-server`. It records explicit options in input order, including repeats. |
-| `max_running_requests`, `max_num_batched_tokens` | Lane limit and aggregate target tokens per step. Defaults are 8 and 32,768. |
-| `mtp_steps`, `prefix_cache_entries` | Integer [server draft depth](../../model-qwen/docs/mtp.md#runtime-path), default 4, and the former slot-count field, always 0. |
-| `gpu_memory_utilization`, `prefix_gqa_pages`, `prefix_gdn_slots` | Configured values. Defaults are `0.92`, `0`, and `0`. Zero selects [automatic sizing](../../sequence-cache/docs/prefix-cache.md#runtime-path) for the two cache limits. Read effective capacity from `sglang_cpp:prefix_gqa_page_capacity` and `sglang_cpp:prefix_gdn_slot_capacity` at `/metrics`. [Pool configuration](../src/protocol.cpp#L287)<!-- prefix: "body += R\"(," --> · [Capacity metrics](../src/loads.cpp#L323-L324)<!-- prefix: "emit(\"sglang" --> |
-| `resident_prefix_cache`, `device_memory_pools` | GPU prefix reuse, enabled by default, and one memory object per rank. Each object contains process-visible `device`, total arena `budget_bytes`, general `capacity_bytes` and `available_bytes`, and `cache_bytes` and `cache_available_bytes`. [Rank fields](../src/protocol.cpp#L196)<!-- prefix: "for (int ran" --> · [Memory pools](../../sequence-cache/docs/serving/request-memory.md) |
-| `enable_multimodal` | Boolean. `true` for [image and video inputs](chat-serving.md#image-and-video-inputs); the vision encoder loads on first use. [Capability field](../src/protocol.cpp#L270)<!-- prefix: "body += R\"(," --> |
-| `mtp_online_gqa` | Boolean. True on B200 with positive server draft depth and capacity for at least two lanes. Each scored draft wave checks its lanes. [Metadata check](../src/protocol.cpp#L254)<!-- prefix: "body += R\"(," --> |
-| `mtp_int8_head` | Boolean indicating availability of the [INT8 draft head](#int8-draft-head). |
-| `certified_int8_verify_head` | Boolean indicating availability of the [certified Tensor Core head](#certified-tensor-core-target-head). |
-| `fp8_prefill` | String `"tensor-core"` on B200 or `"exact"` otherwise. This reports backend policy; individual grants still apply shape and resource guards. [Backend selection](../src/protocol.cpp#L305)<!-- prefix: "const bool t" --> |
-| `target_gqa` | String `"grouped-split"` on B200, or `"exact"` otherwise. Per-row shape and numerical guards still apply. [Backend selection](../src/protocol.cpp#L308)<!-- prefix: "sglang::json" --> |
-| `paired_prefill` | Boolean configuration gate for eligible Tensor Core [projection groups](../../execution-cuda/docs/native-prefill-workspace.md#projection-pairs-for-mtp). Individual grants and rank workspace availability determine dispatch. [Metadata check](../src/protocol.cpp#L311)<!-- prefix: "const bool p" --> |
-| `mtp_seed_fc` | Null at K0, otherwise the configured [draft seed FC policy](../../model-qwen/docs/mtp.md#runtime-path). This field is exclusive to the server information routes. [Metadata builder](../src/protocol.cpp#L259)<!-- prefix: "std::string " --> |
-| `sampling_defaults` | String `"model"` or `"openai"`, according to the serving configuration. |
-| `reasoning_parser`, `tool_call_parser` | The same [Chat Completions parser settings](#model-information) reported by the model-information routes. |
-| `eager`, `trace_batches`, `batch_cuda_graphs` | Booleans for eager execution, tracing, and [ordinary decode graph policy](../../generation-scheduler/docs/batch-graphs.md). `batch_cuda_graphs` defaults to `true` on TP1 and TP2 and is `false` with `--eager`. It reports configuration. Actual replay depends on each step’s eligibility. [Policy field](../src/protocol.cpp#L236)<!-- prefix: "body += R\"(," --> |
-| `startup_time` | Object with one numeric field, `server_e2e`. It reports elapsed monotonic seconds for this activation, including option parsing and service initialization. |
+| `frontend`, `version`, `supports_inline_system` | `"cpp"`, `null`, `false` (system first). |
+| `host`, `port`, `device` | `"127.0.0.1"`, TCP port, process-visible CUDA ordinal. |
+| `dp_size`, `tp_size`, `pp_size` | Executor topology integers, all `1` for single device. [Topology](../../generation-scheduler/tests/fixtures/single_device_batch_executor.cpp#L109)<!-- prefix: "BatchTopolog" --> |
+| `model_path`, `tokenizer_path`, `served_model_name` | Effective checkpoint paths and served ID. |
+| `launch_command` | Starts with `sglang-server`. Records explicit options in input order, including repeats. |
+| `max_running_requests`, `max_num_batched_tokens` | Lane and per-step aggregate target token limits, default 8 and 32,768. |
+| `mtp_steps`, `prefix_cache_entries` | [server draft depth](../../model-qwen/docs/mtp.md#runtime-path), default 4, and retired slot count, always 0. |
+| `gpu_memory_utilization`, `prefix_gqa_pages`, `prefix_gdn_slots` | Configured values, default `0.92`, `0`, `0`. Zero selects [automatic sizing](../../sequence-cache/docs/prefix-cache.md#runtime-path). For actual capacity read `sglang_cpp:prefix_gqa_page_capacity` and `sglang_cpp:prefix_gdn_slot_capacity` at `/metrics`. [Pool configuration](../src/protocol.cpp#L287)<!-- prefix: "body += R\"(," --> · [Capacity metrics](../src/loads.cpp#L323-L324)<!-- prefix: "emit(\"sglang" --> |
+| `resident_prefix_cache`, `device_memory_pools` | Reuse (default true) and per-rank objects with `device`, arena `budget_bytes`, general `capacity_bytes` and `available_bytes`, cache `cache_bytes` and `cache_available_bytes`. [Rank fields](../src/protocol.cpp#L196)<!-- prefix: "for (int ran" --> · [Memory pools](../../sequence-cache/docs/serving/request-memory.md) |
+| `enable_multimodal` | Boolean for [image and video inputs](chat-serving.md#image-and-video-inputs). Vision encoder loads on demand. [Capability field](../src/protocol.cpp#L270)<!-- prefix: "body += R\"(," --> |
+| `mtp_online_gqa` | Boolean, true on B200 with positive depth and capacity for two lanes. Waves check eligibility. [Metadata check](../src/protocol.cpp#L254)<!-- prefix: "body += R\"(," --> |
+| `mtp_int8_head`, `certified_int8_verify_head` | Availability of the [INT8 draft head](#int8-draft-head) and [certified Tensor Core head](#certified-tensor-core-target-head). |
+| `fp8_prefill`, `target_gqa` | B200 uses `"tensor-core"` and `"grouped-split"`. Else both `"exact"`. Dispatch still checks row eligibility. [Backend selection](../src/protocol.cpp#L305)<!-- prefix: "const bool t" --> · [Backend selection](../src/protocol.cpp#L308)<!-- prefix: "sglang::json" --> |
+| `paired_prefill` | Boolean gate for eligible [projection groups](../../execution-cuda/docs/native-prefill-workspace.md#projection-pairs-for-mtp) with rank workspace. [Metadata check](../src/protocol.cpp#L311)<!-- prefix: "const bool p" --> |
+| `mtp_seed_fc` | Server-info only. Null at K0, else [draft seed FC policy](../../model-qwen/docs/mtp.md#runtime-path). |
+| `sampling_defaults` | `"model"` or `"openai"`. |
+| `reasoning_parser`, `tool_call_parser` | Same as [model information](#model-information). |
+| `eager`, `trace_batches`, `batch_cuda_graphs` | Execution, tracing, and [ordinary decode graph policy](../../generation-scheduler/docs/batch-graphs.md) booleans. Graphs default on for TP1/TP2, off with `--eager`. Replay is step-dependent. [Policy field](../src/protocol.cpp#L236)<!-- prefix: "body += R\"(," --> |
+| `startup_time` | Object with numeric `server_e2e`, monotonic seconds through protocol initialization. |
 | `internal_states` | Array with one object for the native scheduler rank. |
 
-On B200 with Tensor Core prefill and positive depth, this policy object reports `preferred: "tma_tcgen05_bf16_fp32"`, `fallback: "wmma_bf16_fp32"`, `outside_shape_limits: "simt_bf16_fp32"`, and limits of `min_prompt_tokens: 4096`, `min_rows: 64`, and `max_rows: 128`. Other positive-depth configurations report `preferred: "simt_bf16_fp32"`. See [launch eligibility](../../model-qwen/docs/mtp.md#runtime-path). [Policy attachment](../src/protocol.cpp#L338)<!-- prefix: "return body " -->
+Positive-depth B200 Tensor Core prefill reports `mtp_seed_fc.preferred: "tma_tcgen05_bf16_fp32"`, `fallback: "wmma_bf16_fp32"`, `outside_shape_limits: "simt_bf16_fp32"`, and limits `min_prompt_tokens: 4096`, `min_rows: 64`, `max_rows: 128`. Other positive-depth configurations prefer `"simt_bf16_fp32"`. [launch eligibility](../../model-qwen/docs/mtp.md#runtime-path) · [Policy attachment](../src/protocol.cpp#L338)<!-- prefix: "return body " -->
 
 | Field in `internal_states[0]` | JSON type and meaning |
 | --- | --- |
 | `dp_rank`, `world_size` | Integers `0` and `1`. |
-| `effective_max_running_requests_per_dp` | Integer lane capacity for this rank, equal to `max_running_requests`. |
-| `ready` | Boolean. It becomes `false` on permanent decoder worker failure, using the same flag as `/ready`. |
-| `num_running_reqs` | Integer count of admitted user generation items still in scheduler slots. It excludes waiting HTTP work and internal health jobs. |
-| `generation_tokens_total` | Cumulative integer count of published user output IDs, including additional MTP IDs. It advances at scheduler publication, independently of socket delivery and prefix reuse. Health generation contributes zero. |
+| `effective_max_running_requests_per_dp` | Integer equal to `max_running_requests`. |
+| `ready` | Boolean shared with `/ready`, false on permanent failure. |
+| `num_running_reqs` | Admitted user items still in slots, excluding waiters and probes. |
+| `generation_tokens_total` | Published user output IDs including MTP, independent of delivery or reuse. Excludes probes. |
 
-The command records switches and validated numeric or enumerated operands. Every `--checkpoint` value, including superseded values, becomes `'<redacted>'`. Public path fields identify the selected checkpoint. Environment, executable paths, and HTTP inputs supply no command text. Startup time measures from the model package's recorded startup, or from protocol activation if the model supplies no timestamp, through initialization of the protocol health and model information. [Argument recording](../src/protocol.cpp#L75)<!-- prefix: "Arguments pa" --> · [Model startup](../../model-qwen/src/plugin/model_runtime.cpp#L19)<!-- prefix: "const auto n" --> · [Startup measurement](../src/protocol.cpp#L370-L378)<!-- prefix: "std::chrono:" -->
+The command records switches and validated numeric or enumerated operands. Every checkpoint operand becomes `'<redacted>'`. Environment, executable paths, and HTTP inputs contribute nothing. Startup spans the model timestamp (or protocol activation) through health and model-info initialization. [Argument recording](../src/protocol.cpp#L75)<!-- prefix: "Arguments pa" --> · [Model startup](../../model-qwen/src/plugin/model_runtime.cpp#L19)<!-- prefix: "const auto n" --> · [Startup measurement](../src/protocol.cpp#L370-L378)<!-- prefix: "std::chrono:" -->
 
-Native omits upstream Python settings, `kv_events`, `last_gen_throughput`, and `memory_usage`. [Pinned Python routes](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/http_server.py#L888)<!-- prefix: "@app.get(\"/g" --> · [Resolved fields](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/server_utils.py#L206)<!-- prefix: "def build_se" --> · [Scheduler measurements](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/managers/scheduler_components/internal_state.py#L75)<!-- prefix: "state[\"last_" -->
+Python-only settings include `kv_events`, `last_gen_throughput`, and `memory_usage`. [Pinned Python routes](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/http_server.py#L888)<!-- prefix: "@app.get(\"/g" --> · [Resolved fields](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/server_utils.py#L206)<!-- prefix: "def build_se" --> · [Scheduler measurements](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/managers/scheduler_components/internal_state.py#L75)<!-- prefix: "state[\"last_" -->
 
 ### INT8 draft head
 
-The B200 INT8 head scores unconstrained draft rows. K0 skips drafting and constrained draft rows use BF16. Invalid INT8 scores retry in BF16, with lowest ID winning ties. A lane stops drafting if no finite winner remains. See [draft dispatch](../../model-qwen/docs/mtp.md#runtime-path) and [INT8 layouts, eligibility and fallback](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-model-info.md#int8-draft-head).
-
-For 8–16 unconstrained proposal rows on B200 TP2, when both ranks have INT8 heads, each rank can project its 124,160-token vocabulary shard once per wave. The projection reuses packed activation scratch and preserves INT8 accumulation and BF16 rounding. Four-row winner selection, cross-rank tie order and BF16 retry still follow that projection. Narrow or constrained waves and ranks without usable scratch or tensor-map preparation retain the existing projection path. TP1 keeps its existing scorer. [Rank and wave eligibility](../../model-qwen-decoder/src/text/draft_projection.cpp#L583)<!-- prefix: "const bool w" --> · [Scratch and preparation](../../model-qwen-decoder/src/text/draft_projection.cpp#L528)<!-- prefix: "if (wide && " --> · [Rank-local projection](../../ops-sm100/src/text/draft_depth.cu#L326)<!-- prefix: "cudaError_t " --> · [Winner merge](../../model-qwen-decoder/src/text/draft_projection.cpp#L622)<!-- prefix: "int MtpDraft" -->
-
-On DraftParallel’s isolated B200 build from `f1490862`, both checkpoint shards matched all 13,657,600 active BF16 operator outputs.
+B200 INT8 scores unconstrained draft rows. K0 skips drafting and constrained rows use BF16. Invalid INT8 retries in BF16, ties use lowest ID, and no finite winner ends drafting for the lane. On TP2, 8–16 eligible proposal rows project each 124,160-token shard once per wave, preserving scores and four-row selection. Narrow, constrained or scratch/map-ineligible waves and TP1 use ordinary projection. The isolated `f1490862` B200 check matched 13,657,600 BF16 outputs. [draft dispatch](../../model-qwen/docs/mtp.md#runtime-path) · [INT8 layouts, eligibility and fallback](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-model-info.md#int8-draft-head) · [Rank and wave eligibility](../../model-qwen-decoder/src/text/draft_projection.cpp#L583)<!-- prefix: "const bool w" -->
 
 ### Grouped draft projections
 
@@ -84,11 +78,9 @@ Complete draft depths can share normalization and projection. Sparse depths and 
 
 ### Certified Tensor Core target head
 
-The B200 certified head uses INT8 bounds and BF16 refinement to preserve target IDs, BF16 scores and lowest-ID ties. It supports eager unscored greedy MTP singletons and eligible verification packets, including M20 score retention and eager unscored M40. A complete TP2 group of sixteen eligible K4 lanes shares one M80 projection and certifies each half with the M40 kernels. K0, sampling, constraints, raw logits and scored singletons use BF16. Two-row graphs retain their graph head. See [target dispatch](../../model-qwen/docs/mtp.md#target-round) and [eligibility, memory, fallback and exactness checks](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-model-info.md#certified-tensor-core-target-head).
+B200 INT8 bounds plus BF16 refinement preserve target IDs, scores and lowest-ID ties. Eligible routes include eager unscored greedy MTP singletons, M20 score retention, eager unscored M40, and complete TP2 K4 groups of 16 sharing M80 projection with two M40 certificates. K0, sampling, constraints, raw logits and scored singletons use BF16. Two-row graphs retain their graph head. The general certificate refines the greatest finite lower-bound token and retains upper-bound ties. Candidate counts of zero or above 16,384 trigger BF16 scan. [target dispatch](../../model-qwen/docs/mtp.md#target-round) · [eligibility, memory, fallback and exactness checks](https://github.com/para1lel/sglang.cpp/blob/49a48f98e44223bd619e7b6f43569b45175504c0/docs/native-model-info.md#certified-tensor-core-target-head)
 
-The general certificate retains the token with the greatest finite BF16 lower bound in each row. The existing BF16 refinement dot product scores that token and raises the threshold to the larger of the lower bound and the exact score. Tokens whose upper bound equals the threshold still qualify, preserving lowest-ID ties. A zero count or more than 16,384 candidates still triggers a full BF16 scan. Seed selection reuses the refinement partial buffer and removes the separate lower-bound buffer. The specialized ten-row route keeps its existing seed selection. The sampled verifier still uses the BF16 scoring path. [Finite lower bounds](../../ops-sm100/src/text/tc_vocab.cu#L189)<!-- prefix: "__global__ v" --> · [Exact seed score](../../ops-sm100/src/text/tc_vocab.cu#L209)<!-- prefix: "__global__ v" --> · [Inclusive candidate filter](../../ops-sm100/src/text/tc_vocab.cu#L112)<!-- prefix: "token < voca" --> · [BF16 refinement](../../ops-sm100/src/text/tc_vocab.cu#L235)<!-- prefix: "__global__ v" --> · [Scratch reuse](../../model-qwen-decoder/src/text/tc_vocab.cpp#L323)<!-- prefix: "void certify" -->
-
-The pre-gate physical check used Qwen3.8-27B-FP8 on two B200s, sixteen prompts of 1,792 tokens, greedy K4 and 32 generated tokens per request. Each arm emitted the same 1,536 IDs across the cold prime and two fully cached waves, with matching usage and finish reasons. Across four measured warm waves per version with diagnostics disabled, wave wall time was 688.5–709.9 ms before the change and 570.0–608.2 ms after it. A separate diagnostic pair observed 681 full BF16 scans across 1,185 verifier rows before the change and 29 across 1,167 rows after it. Refinement kernel activity fell from 229.0 to 15.8 ms across those diagnostic waves. The TP1 eight-lane graph control matched 89 lane records. Direct BF16 checks covered sparse ties, an overflowing all-zero row, NaN, infinity and out-of-domain rows on M5, M20 and the existing ten-row route.
+The TP2 B200 K4 check matched 1,536 IDs, usage, and finishes. Warm waves fell from 688.5–709.9 to 570.0–608.2 ms. The diagnostic full scans fell from 681/1,185 to 29/1,167 rows. [Setup, controls and exactness evidence](https://github.com/para1lel/sglang.cpp/blob/667633240f097f63823274c735dfcec8f2d21799/packages/api-protocols/docs/native-model-info.md#certified-tensor-core-target-head)
 
 ### Draft attention
 
@@ -139,7 +131,7 @@ curl -i "$base/v1/models/unknown"
 curl -I "$base/v1/models/Qwen3.8-27B-FP8"
 ```
 
-Require the two model-info GETs to return identical HTTP 200 objects and POST to return HTTP 405 with `Allow: GET`. Compare the discovery list's only card with the encoded retrieval result, allowing different `created` values. Check the unknown ID returns HTTP 404 with `model_not_found` and HEAD returns HTTP 405 with `Allow: GET` and no body.
+Require identical 200 model-info objects, matching list and decoded card except `created`, unknown ID 404 `model_not_found`, and POST/HEAD 405 with `Allow: GET` and an empty HEAD body.
 
 ### Server information at idle and under load
 
@@ -153,8 +145,8 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?set the reserved B200 UUID}" INFO_TEST=env-can
     --batch-cuda-graphs --eager --sampling-defaults openai
 ```
 
-Run the [copyable idle and load probes](https://github.com/para1lel/sglang.cpp/blob/572627c81b89b1c75c7bcda1c2e9c23a4c8e95f6/docs/native-model-info.md#server-information-at-idle-and-under-load) with Bash, `curl`, and `jq`. At idle require alias equality, effective options and paths, exactly two redacted checkpoint flags, no canaries, positive startup time, and zero running requests and tokens. Verify both aliases ignore a GET body, query, and auth header. Require the specified 405/HEAD, redirect, and 404 behavior. `/health_generate` must leave counters unchanged.
+Run the [copyable idle and load probes](https://github.com/para1lel/sglang.cpp/blob/572627c81b89b1c75c7bcda1c2e9c23a4c8e95f6/docs/native-model-info.md#server-information-at-idle-and-under-load) with Bash, curl, and jq. Require alias equality, effective settings and paths, exactly two redactions, no canaries, positive startup time, and zero idle counters. Test ignored GET body, query and auth header, plus 405/HEAD, redirects, 404s, and unchanged counters after a health probe.
 
-Run both concurrent 96-token requests. Require overlap and a nondecreasing token count across aliases, with a sample strictly between 0 and 192. Final state is ready, idle, and exactly 192 tokens. If overlap goes unobserved, use longer requests and adjust the total. After accounting changes, repeat with prefix reuse and MTP output, omitting `--eager` for reuse.
+Require overlap for two 96-token requests, monotonic counts with an intermediate sample in (0, 192), and a ready, idle final count of 192. Lengthen both if overlap is missed and adjust the total. Repeat accounting checks with reuse and MTP, omitting `--eager` for reuse.
 
 [Full verification appendix](https://github.com/para1lel/sglang.cpp/blob/572627c81b89b1c75c7bcda1c2e9c23a4c8e95f6/docs/native-model-info.md#verification)

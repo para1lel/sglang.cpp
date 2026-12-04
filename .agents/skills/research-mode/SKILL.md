@@ -106,7 +106,7 @@ Assign that step to its owner through main.
 An unexecuted reproduction remains unexecuted.
 Reading a paper or repository cannot establish that its results hold in the target environment.
 
-Keep each report within 3,000 visible words.
+Keep each report within 1,500 visible words.
 Split distinct research questions at a meaningful boundary when required.
 Keep one authoritative report per maintained question.
 Report a no-change conclusion when existing research already answers the question adequately.

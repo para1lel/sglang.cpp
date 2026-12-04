@@ -420,24 +420,31 @@ cudaError_t draft_project_qkv(const Operators& operators, const void* input,
                         matches(weights.wq_a, query_rank, hidden_width) &&
                         matches(weights.wkv, head_width, hidden_width) &&
                         matches(weights.wq_b, query_width, query_rank);
-    const bool packed = rows > compact_projection_pair_rows && rows < 128 &&
-                        work.attended != nullptr &&
+    const bool packed = rows >= expert_tensor_min_rows && rows < 128 && work.attended != nullptr &&
                         matches(weights.wq_a, query_rank, hidden_width) &&
                         matches(weights.wkv, head_width, hidden_width) &&
                         matches(weights.wq_b, query_width, query_rank);
+    const bool joined = packed && rows <= compact_projection_pair_rows;
+    auto* values = static_cast<uint8_t*>(work.attended);
+    auto* scales = packed ? values + (static_cast<std::size_t>(rows) * hidden_width) : nullptr;
     const auto project = [&](const void* source, Matrix weight, void* target) {
         if (packed) {
-            auto* values = static_cast<uint8_t*>(work.attended);
-            auto* scales = values + (static_cast<std::size_t>(rows) * hidden_width);
             return operators.linear_prefill_mxfp8(source, weight, target, rows, values, scales,
                                                   stream);
         }
         return operators.linear(source, weight, target, rows, Scalar::bf16, Scalar::bf16, stream);
     };
-    auto status = narrow
-                      ? draft_project_query_latent_kv(input, weights.wq_a, weights.wkv, work.latent,
-                                                      work.keys, work.attended, stream)
-                      : project(input, weights.wq_a, work.latent);
+    cudaError_t status = cudaSuccess;
+    if (narrow) {
+        status = draft_project_query_latent_kv(input, weights.wq_a, weights.wkv, work.latent,
+                                               work.keys, work.attended, stream);
+    } else if (joined) {
+        status =
+            operators.linear_pair_mxfp8(input, {weights.wq_a, work.latent},
+                                        {weights.wkv, work.keys}, rows, values, scales, stream);
+    } else {
+        status = project(input, weights.wq_a, work.latent);
+    }
     if (status != cudaSuccess) {
         return status;
     }
@@ -452,7 +459,7 @@ cudaError_t draft_project_qkv(const Operators& operators, const void* input,
     if (status != cudaSuccess) {
         return status;
     }
-    if (!narrow) {
+    if (!narrow && !joined) {
         status = project(input, weights.wkv, work.keys);
         if (status != cudaSuccess) {
             return status;

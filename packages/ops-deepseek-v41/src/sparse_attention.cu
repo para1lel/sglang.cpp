@@ -400,6 +400,8 @@ __device__ uint4 unpack_kv(const uint8_t* record, int32_t group, bool global) {
     };
 }
 
+#include "draft_window.inc"
+
 template <bool banked = false>
 __device__ void stage_packed_kv(AttentionTile& tile, CacheView cache, QuerySpan span,
                                 const int32_t* selected, int32_t top, int32_t first) {
@@ -890,6 +892,16 @@ cudaError_t sparse_attention(const void* query, const float* sink, const QuerySp
         (top_k != 0 && (selected == nullptr || cache.global == nullptr || cache.pages == nullptr ||
                         cache.page_rows <= 0))) {
         return cudaErrorInvalidValue;
+    }
+    if (rows == single_draft_rows && heads == packed_heads && top_k == 0 && selected == nullptr &&
+        cache.swa_ring != nullptr && cache.swa_chunk != nullptr && cache.global == nullptr &&
+        cache.pages == nullptr && reinterpret_cast<uintptr_t>(query) % alignof(uint4) == 0 &&
+        reinterpret_cast<uintptr_t>(cache.swa_ring) % alignof(uint2) == 0 &&
+        reinterpret_cast<uintptr_t>(cache.swa_chunk) % alignof(uint2) == 0) {
+        draft_window_kernel<<<dim3(rows, packed_heads / tile_size), threads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(query), sink, spans, cache,
+            static_cast<__nv_bfloat16*>(output), scale);
+        return cudaGetLastError();
     }
     sparse_kernel<<<dim3(rows, ((heads - 1) / tile_size) + 1), threads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(query), sink, spans, cache, selected,

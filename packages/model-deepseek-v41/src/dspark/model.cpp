@@ -517,12 +517,16 @@ void DraftModelState::attend(int32_t layer) {
     const auto& stage = stages[layer];
     begin_mhc(operators, stage.attention_mhc, wave.residual.data(), as<float>(wave.pre),
               as<float>(wave.mix), wave.input.data(), rows, stream);
-    project(operators, wave.input.data(), stage.wq_a, wave.query_latent.data(), rows, stream);
-    normalize(operators, wave.query_latent.data(), stage.q_norm, wave.query_latent.data(), rows,
-              query_rank, stream);
-    project(operators, wave.query_latent.data(), stage.wq_b, wave.query.data(), rows, stream);
-    project(operators, wave.input.data(), stage.wkv, wave.kv.data(), rows, stream);
-    normalize(operators, wave.kv.data(), stage.kv_norm, wave.kv.data(), rows, head_width, stream);
+    check_cuda(draft_project_qkv(operators, wave.input.data(),
+                                 {stage.wq_a, stage.wq_b, stage.wkv, stage.q_norm, stage.kv_norm},
+                                 {
+                                     wave.query_latent.data(),
+                                     wave.query.data(),
+                                     wave.kv.data(),
+                                     wave.attended.data(),
+                                 },
+                                 rows, stream),
+               "project and normalize DSpark query and keys");
 
     const auto* frequency = as<float>(frequencies);
     const auto* position = as<int32_t>(wave.positions);

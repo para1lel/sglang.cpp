@@ -1,6 +1,7 @@
 #include "sglang/model_deepseek_v41/detail/dspark/attention_project.h"
 
 #include "sglang/model_deepseek_v41/checkpoint.h"
+#include "sglang/model_deepseek_v41/detail/operators.h"
 #include "sglang/model_deepseek_v41/dspark/verifier.h"
 
 #include <cuda.h>
@@ -20,6 +21,9 @@ constexpr int warp_size = 32;
 constexpr int stages = 4;
 constexpr int threads = 128;
 constexpr int element_threads = 256;
+constexpr int query_rank = 1280;
+constexpr int query_width = 64 * head_width;
+static_assert(hidden_width * sizeof(float) <= query_width * sizeof(__nv_bfloat16));
 
 struct TensorMaps {
     CUtensorMap input;
@@ -271,7 +275,7 @@ bool encode_maps(TensorMaps& maps, void* input, void* weight, int rows) {
                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-__global__ void quantize_attention_output(const __nv_bfloat16* input, float* quantized) {
+__global__ void quantize_projection_input(const __nv_bfloat16* input, float* quantized) {
     const unsigned index = (blockIdx.x * blockDim.x) + threadIdx.x;
     const float value = __bfloat162float(input[index]);
     float maximum = fabsf(value);
@@ -318,6 +322,90 @@ __global__ void project_attention_output(const float* input, const uint8_t* code
         }
     }
 }
+
+template <int Width, int FirstRows, int SecondRows = 0>
+__global__ void project_query_kv(const float* input, Matrix first, __nv_bfloat16* first_output,
+                                 Matrix second, __nv_bfloat16* second_output) {
+    constexpr int lanes = warp_size / 2;
+    constexpr int columns_per_block = 2 * threads / lanes;
+    constexpr int scale_columns = Width / warp_size;
+    const int projected = static_cast<int>(blockIdx.x * columns_per_block);
+    const bool use_second = SecondRows != 0 && projected >= FirstRows;
+    const auto weight = use_second ? second : first;
+    auto* output = use_second ? second_output : first_output;
+    const int output_width = use_second ? SecondRows : FirstRows;
+    const int column =
+        static_cast<int>(projected - (use_second ? FirstRows : 0) + (2 * (threadIdx.x / lanes)));
+    const int lane = static_cast<int>(threadIdx.x % lanes);
+    const auto* weight0 =
+        static_cast<const uint16_t*>(weight.data) + static_cast<ptrdiff_t>(column * (Width / 2));
+    const auto* weight1 = weight0 + (Width / 2);
+    const auto* scale_row =
+        weight.scales + static_cast<ptrdiff_t>((column / warp_size) * scale_columns);
+    float even[2][draft_block_size]{};
+    float odd[2][draft_block_size]{};
+#pragma unroll 2
+    for (int block = 0; block < scale_columns; ++block) {
+        const int pair_index = (block * lanes) + lane;
+        const unsigned exponent = scale_row[block];
+        const float scale =
+            exponent == 255 ? CUDART_NAN_F
+                            : __uint_as_float(exponent << 23) + (exponent == 0 ? 0x1p-127F : 0.0F);
+        const uint16_t codes0 = weight0[pair_index];
+        const uint16_t codes1 = weight1[pair_index];
+        unsigned unpack0 = 0;
+        unsigned unpack1 = 0;
+        asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(unpack0) : "h"(codes0));
+        asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(unpack1) : "h"(codes1));
+        const float w00 = __uint_as_float(unpack0 << 16) * scale;
+        const float w01 = __uint_as_float(unpack0 & 0xffff0000U) * scale;
+        const float w10 = __uint_as_float(unpack1 << 16) * scale;
+        const float w11 = __uint_as_float(unpack1 & 0xffff0000U) * scale;
+#pragma unroll
+        for (int row = 0; row < draft_block_size; ++row) {
+            const auto a = reinterpret_cast<const float2*>(input)[(row * (Width / 2)) + pair_index];
+            even[0][row] = fmaf(a.x, w00, even[0][row]);
+            odd[0][row] = fmaf(a.y, w01, odd[0][row]);
+            even[1][row] = fmaf(a.x, w10, even[1][row]);
+            odd[1][row] = fmaf(a.y, w11, odd[1][row]);
+        }
+    }
+#pragma unroll
+    for (int col = 0; col < 2; ++col) {
+#pragma unroll
+        for (int row = 0; row < draft_block_size; ++row) {
+            float even_sum = even[col][row];
+            float odd_sum = odd[col][row];
+            for (int delta = lanes / 2; delta > 0; delta /= 2) {
+                even_sum += __shfl_down_sync(0xffffffffU, even_sum, delta, lanes);
+                odd_sum += __shfl_down_sync(0xffffffffU, odd_sum, delta, lanes);
+            }
+            if (lane == 0) {
+                output[(row * output_width) + column + col] = __float2bfloat16(even_sum + odd_sum);
+            }
+        }
+    }
+}
+
+template <int Width, int FirstRows, int SecondRows = 0>
+cudaError_t project_five(const void* input, Matrix first, void* first_output, void* scratch,
+                         cudaStream_t stream, Matrix second = Matrix{},
+                         void* second_output = nullptr) {
+    constexpr int columns_per_block = 4 * threads / warp_size;
+    static_assert(FirstRows % columns_per_block == 0 && SecondRows % columns_per_block == 0);
+    static_assert(draft_block_size * Width % element_threads == 0);
+    quantize_projection_input<<<draft_block_size * Width / element_threads, element_threads, 0,
+                                stream>>>(static_cast<const __nv_bfloat16*>(input),
+                                          static_cast<float*>(scratch));
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+        return status;
+    }
+    project_query_kv<Width, FirstRows, SecondRows>
+        <<<(FirstRows + SecondRows) / columns_per_block, threads, 0, stream>>>(
+            static_cast<const float*>(scratch), first, static_cast<__nv_bfloat16*>(first_output),
+            second, static_cast<__nv_bfloat16*>(second_output));
+    return cudaGetLastError();
+}
 }
 
 cudaError_t draft_project_attention_groups(const void* input, Matrix weight,
@@ -349,7 +437,7 @@ cudaError_t draft_project_attention_groups(const void* input, Matrix weight,
 cudaError_t draft_project_attention_output(const void* input, Matrix weight, void* scratch,
                                            void* output, cudaStream_t stream) {
     constexpr int elements = draft_block_size * draft_output_width;
-    quantize_attention_output<<<elements / element_threads, element_threads, 0, stream>>>(
+    quantize_projection_input<<<elements / element_threads, element_threads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(input), static_cast<float*>(scratch));
     if (const auto status = cudaGetLastError(); status != cudaSuccess) {
         return status;
@@ -359,5 +447,58 @@ cudaError_t draft_project_attention_output(const void* input, Matrix weight, voi
         static_cast<const float*>(scratch), static_cast<const uint8_t*>(weight.data),
         static_cast<__nv_bfloat16*>(output), weight.scales);
     return cudaGetLastError();
+}
+
+cudaError_t draft_project_query_latent_kv(const void* input, Matrix query, Matrix kv, void* latent,
+                                          void* keys, void* scratch, cudaStream_t stream) {
+    return project_five<hidden_width, query_rank, head_width>(input, query, latent, scratch, stream,
+                                                              kv, keys);
+}
+
+cudaError_t draft_project_query_heads(const void* latent, Matrix weight, void* query, void* scratch,
+                                      cudaStream_t stream) {
+    return project_five<query_rank, query_width>(latent, weight, query, scratch, stream);
+}
+
+cudaError_t draft_project_qkv(const Operators& operators, const void* input,
+                              DraftQkvWeights weights, DraftQkvWorkspace work, int32_t rows,
+                              cudaStream_t stream) {
+    const auto matches = [](const Matrix& weight, int32_t output_size, int32_t input_size) {
+        return weight.format == WeightFormat::mxfp8 && weight.rows == output_size &&
+               weight.cols == input_size && reinterpret_cast<uintptr_t>(weight.data) % 2 == 0;
+    };
+    const bool narrow = rows == draft_block_size &&
+                        matches(weights.wq_a, query_rank, hidden_width) &&
+                        matches(weights.wkv, head_width, hidden_width) &&
+                        matches(weights.wq_b, query_width, query_rank);
+    const auto project = [&](const void* source, Matrix weight, void* target) {
+        return operators.linear(source, weight, target, rows, Scalar::bf16, Scalar::bf16, stream);
+    };
+    auto status = narrow
+                      ? draft_project_query_latent_kv(input, weights.wq_a, weights.wkv, work.latent,
+                                                      work.keys, work.attended, stream)
+                      : project(input, weights.wq_a, work.latent);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    status = operators.rms_norm(work.latent, weights.q_norm.data, work.latent, rows, query_rank,
+                                rms_epsilon, stream);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    status = narrow ? draft_project_query_heads(work.latent, weights.wq_b, work.query,
+                                                work.attended, stream)
+                    : project(work.latent, weights.wq_b, work.query);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    if (!narrow) {
+        status = project(input, weights.wkv, work.keys);
+        if (status != cudaSuccess) {
+            return status;
+        }
+    }
+    return operators.rms_norm(work.keys, weights.kv_norm.data, work.keys, rows, head_width,
+                              rms_epsilon, stream);
 }
 }

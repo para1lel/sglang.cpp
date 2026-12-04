@@ -27,6 +27,7 @@ class FfnTransfer {
     FfnTransfer& operator=(FfnTransfer&&) = delete;
 
     void* reserve(size_t bytes);
+    void prepare(size_t bytes);
     void copy(void* destination, const void* source, size_t bytes, cudaMemcpyKind kind,
               cudaStream_t stream);
     void wait();
@@ -62,11 +63,17 @@ void* FfnTransfer::reserve(size_t bytes) {
     return data_;
 }
 
-void FfnTransfer::copy(void* destination, const void* source, size_t bytes, cudaMemcpyKind kind,
-                       cudaStream_t stream) {
+void FfnTransfer::prepare(size_t bytes) {
+    reserve(bytes);
     if (ready_ == nullptr)
         check_cuda(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming),
                    "Create DeepSeek routing transfer event");
+}
+
+void FfnTransfer::copy(void* destination, const void* source, size_t bytes, cudaMemcpyKind kind,
+                       cudaStream_t stream) {
+    if (ready_ == nullptr)
+        prepare(bytes);
     check_cuda(cudaMemcpyAsync(destination, source, bytes, kind, stream),
                "Transfer DeepSeek routing metadata");
     const auto status = cudaEventRecord(ready_, stream);
@@ -315,30 +322,44 @@ std::span<const int32_t> read_routes(const FfnRank& rank) {
             static_cast<size_t>(rank.rows) * rank.weights->top_k};
 }
 
-void prepare_packets(const FfnRank& rank, const RankRoutePlan& plan, const float* weights) {
-    DeviceGuard guard(rank.device);
-    auto& ws = *rank.workspace;
-    const auto outgoing = static_cast<size_t>(plan.outgoing_rows);
-    const auto incoming = static_cast<size_t>(plan.incoming_rows);
+struct FfnPacketCapacity {
+    size_t rows;
+    size_t outgoing;
+    size_t incoming;
+    size_t metadata_bytes;
+};
+
+void reserve_packets(FfnWorkspace& ws, const FfnWeights& weights, int device,
+                     FfnPacketCapacity capacity) {
+    const auto [rows, outgoing, incoming, metadata_bytes] = capacity;
     constexpr size_t capacity_granularity = 512;
     const size_t incoming_capacity =
         incoming > chunk_rows
             ? ((incoming + capacity_granularity - 1) / capacity_granularity) * capacity_granularity
             : incoming;
-    const size_t max_rows = std::max(static_cast<size_t>(rank.rows), incoming_capacity);
-    const int width = rank.weights->shared.gate.rows;
+    const size_t max_rows = std::max(rows, incoming_capacity);
+    const int width = weights.shared.gate.rows;
     const size_t intermediate = max_rows * width * sizeof(__nv_bfloat16);
+    ws.indices.reserve(device, metadata_bytes);
+    ws.outgoing.reserve(device, outgoing * row_bytes);
+    ws.incoming.reserve(device, incoming_capacity * row_bytes);
+    ws.activation.reserve(device, packed_bytes(max_rows, hidden_width));
+    ws.intermediate.reserve(device, packed_bytes(max_rows, width));
+    ws.expert_output.reserve(device, incoming_capacity * row_bytes);
+    ws.expert_weights.reserve(device, incoming * sizeof(float));
+    ws.gate.reserve(device, intermediate);
+    ws.up.reserve(device, intermediate);
+}
+
+void prepare_packets(const FfnRank& rank, const RankRoutePlan& plan, const float* weights) {
+    DeviceGuard guard(rank.device);
+    auto& ws = *rank.workspace;
+    const auto outgoing = static_cast<size_t>(plan.outgoing_rows);
     const size_t index_bytes = plan.slots.size() * sizeof(int32_t);
     const size_t metadata_bytes = index_bytes + (plan.tensor_jobs * sizeof(ExpertTile));
-    ws.indices.reserve(rank.device, metadata_bytes);
-    ws.outgoing.reserve(rank.device, outgoing * row_bytes);
-    ws.incoming.reserve(rank.device, incoming_capacity * row_bytes);
-    ws.activation.reserve(rank.device, packed_bytes(max_rows, hidden_width));
-    ws.intermediate.reserve(rank.device, packed_bytes(max_rows, width));
-    ws.expert_output.reserve(rank.device, incoming_capacity * row_bytes);
-    ws.expert_weights.reserve(rank.device, incoming * sizeof(float));
-    ws.gate.reserve(rank.device, intermediate);
-    ws.up.reserve(rank.device, intermediate);
+    const auto incoming = static_cast<size_t>(plan.incoming_rows);
+    reserve_packets(ws, *rank.weights, rank.device,
+                    {static_cast<size_t>(rank.rows), outgoing, incoming, metadata_bytes});
     if (metadata_bytes != 0) {
         auto& host = staging(ws).plan;
         auto* table = host.reserve(metadata_bytes);
@@ -525,25 +546,29 @@ void forward_chunk(const SglangDepV1& dep, SglangDepGroupV1* group,
 }
 }
 
-size_t ffn_workspace_upper_bound(const FfnWeights& weights, int32_t rows) {
+void reserve_ffn_workspace(FfnWorkspace& ws, const FfnWeights& weights,
+                           FfnWorkspaceCapacity capacity) {
+    const auto [device, rows] = capacity;
     const auto count = static_cast<size_t>(rows);
+    const auto slots = count * weights.top_k;
+    ws.routing.reserve(device, slots * (sizeof(int32_t) + sizeof(float)));
     constexpr size_t max_router_splits = 8;
-    const size_t router = count * weights.router.rows * max_router_splits * sizeof(float);
-    const size_t route = count * weights.top_k * (sizeof(int32_t) + sizeof(float));
-    const auto outbound = std::min(count, static_cast<size_t>(chunk_rows)) * weights.top_k;
-    const auto incoming = outbound * dep_ranks;
-    constexpr size_t granularity = 512;
-    const auto storage_rows = ((incoming + granularity - 1) / granularity) * granularity;
-    const auto width = static_cast<size_t>(weights.shared.gate.rows);
+    const auto logits = weights.router.rows == 384
+                            ? std::max(small_target_gate::scratch_bytes(std::min(rows, 16)),
+                                       target_mega_gate_scratch_bytes(rows))
+                            : count * weights.router.rows * max_router_splits * sizeof(float);
+    ws.logits.reserve(device, logits);
+
+    const auto chunk = std::min(count, static_cast<size_t>(chunk_rows));
+    const auto outgoing = chunk * weights.top_k;
+    const auto incoming = outgoing * dep_ranks;
     const auto jobs = (incoming / expert_tile_rows) + weights.local_experts;
-    const size_t indices =
-        (((2 * outbound) + incoming) * sizeof(int32_t)) + (jobs * sizeof(ExpertTile));
-    const size_t packets = (outbound + (2 * storage_rows)) * row_bytes;
-    const size_t row_intermediates = sizeof(float) + (2 * width * sizeof(__nv_bfloat16));
-    const size_t intermediates = storage_rows * row_intermediates;
-    return std::max(router, small_target_gate::scratch_bytes(16)) + route + indices + packets +
-           intermediates + packed_bytes(storage_rows, hidden_width) +
-           packed_bytes(storage_rows, width);
+    const auto indices = ((2 * outgoing) + incoming) * sizeof(int32_t);
+    const auto metadata = indices + (jobs * sizeof(ExpertTile));
+    reserve_packets(ws, weights, device, {chunk, outgoing, incoming, metadata});
+    auto& host = staging(ws);
+    host.ids.prepare(slots * sizeof(int32_t));
+    host.plan.prepare(metadata);
 }
 
 void reserve_target_ffn_gate(const FfnRank& rank) {

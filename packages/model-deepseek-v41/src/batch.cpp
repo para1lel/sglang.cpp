@@ -58,8 +58,12 @@ int device(void* const context, int32_t rank, SglangModelDeviceV1* output, Sglan
         check_cuda(cudaMemGetInfo(&free, &capacity), "Read DeepSeek CUDA memory");
         const size_t budget = memory_budget(capacity, runtime.settings.utilization);
         const size_t used = capacity - free;
-        const size_t cache = runtime.cache_bytes;
-        const size_t available = budget - std::min(used, budget);
+        size_t cache = 0;
+        size_t available = budget - std::min(used, budget);
+        for (const auto* session : runtime.sessions) {
+            cache += size_t{SGLANG_MODEL_DEP_PAGE_BYTES} * session->page_capacity();
+            available += session->workspace_available(rank);
+        }
         *output = {ordinal, {}, capacity, budget, cache, available, 0};
         std::memcpy(output->uuid, properties.uuid.bytes, sizeof(output->uuid));
         return SGLANG_MODEL_OK;
@@ -81,10 +85,8 @@ int create_planned(void* context, SglangModelDepOptionsV1* options,
         auto& runtime = *static_cast<Runtime*>(context);
         const std::scoped_lock lock(runtime.session_mutex);
         auto session = std::make_unique<SglangModelBatchSessionV1>(runtime, *options);
+        runtime.sessions.push_back(&session->session);
         options->page_capacity = session->session.page_capacity();
-        const auto bytes = size_t{SGLANG_MODEL_DEP_PAGE_BYTES} * options->page_capacity;
-        runtime.workspace_reserved += session->session.reserved_workspace();
-        runtime.cache_bytes += bytes;
         *output = session.release();
         return SGLANG_MODEL_OK;
     } catch (...) {
@@ -107,11 +109,8 @@ void release(SglangModelBatchSessionV1* const session) {
         return;
     auto& runtime = session->runtime;
     const std::scoped_lock lock(runtime.session_mutex);
-    const auto bytes = size_t{SGLANG_MODEL_DEP_PAGE_BYTES} * session->session.page_capacity();
-    const auto workspace = session->session.reserved_workspace();
+    std::erase(runtime.sessions, &session->session);
     const std::unique_ptr<SglangModelBatchSessionV1> owner(session);
-    runtime.workspace_reserved -= workspace;
-    runtime.cache_bytes -= bytes;
 }
 
 int admit(SglangModelBatchSessionV1* session, int32_t rank, int32_t lane,

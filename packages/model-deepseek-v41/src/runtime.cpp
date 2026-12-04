@@ -183,7 +183,12 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
         if (host->resolve(host->context, SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, &native_ops, error) !=
             SGLANG_RESOLVE_FOUND)
             return SGLANG_MODEL_ERROR;
-        *instance = new Runtime(std::move(settings), transport, Operators(native_ops), startup);
+        SglangCapabilityV1 execution{};
+        if (host->resolve(host->context, SGLANG_CUDA_EXECUTION_CAPABILITY, &execution, error) !=
+            SGLANG_RESOLVE_FOUND)
+            return SGLANG_MODEL_ERROR;
+        *instance =
+            new Runtime(std::move(settings), transport, Operators(native_ops), execution, startup);
         return SGLANG_MODEL_OK;
     } catch (...) {
         return exception_status(error);
@@ -223,6 +228,7 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_DEP_CAPABILITY, "^1.0.0"},
     {SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, "^2.0.0"},
+    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
                          " [--tp 1] [--dp 4] [--ep 4] [--dep-mtp-steps 0|5]\n";
@@ -268,12 +274,13 @@ Settings read_settings(const SglangPluginArgsV1& args) {
 }
 
 Runtime::Runtime(Settings config, SglangCapabilityV1 transport, Operators native_ops,
-                 uint64_t startup_time)
+                 SglangCapabilityV1 cuda_execution, uint64_t startup_time)
     : settings(std::move(config)), operators(native_ops), dep(transport_api(transport)),
-      dep_context(transport.context), devices(placement(dep, dep_context, settings.device)),
+      dep_context(transport.context), execution(cuda_execution),
+      devices(placement(dep, dep_context, settings.device)),
       tokenizer(settings.checkpoint / "tokenizer.json", TokenizerProfile::deepseek_v41),
       checkpoint(settings.checkpoint, devices, select_target_ffn(devices),
-                 settings.draft_steps != 0),
+                 settings.draft_steps != 0, execution, settings.utilization),
       checkpoint_path(settings.checkpoint.native()),
       generation_defaults(read_generation_defaults(settings.checkpoint)), startup(startup_time) {
     profile = {

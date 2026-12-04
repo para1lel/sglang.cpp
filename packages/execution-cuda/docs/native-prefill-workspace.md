@@ -31,7 +31,7 @@ Preferred resident segments have ≥128 rows, cached length and start ≥32,768.
 | Condition | Outcome |
 | --- | --- |
 | Clean arena pressure | Retry leases as above. Ordinary prefill retries 128 rows after a large decline and then goes row-wise. Single rows use row-wise. Other allocation errors propagate. |
-| Release event failure | Fence the owning stream before reuse. Explicit close checks status. [Arena release](../src/arena.cpp#L828)<!-- prefix: "cudaError_t " --> |
+| Release event failure | Fence the owning stream before reuse. Explicit close checks status. [Arena release](../src/arena.cpp#L890)<!-- prefix: "cudaError_t " --> |
 | Missing scratch, capture or optional resource, tensor-map or descriptor setup rejection | Decline before staging. Batch requires an explicit current-context stream and disjoint output, scratch and live ranges. [Range validation](../../ops-sm100-attention/src/text/gqa/tmem_staged.cu#L617)<!-- prefix: "if (!valid_s" --> |
 | Recognized staged launch rejection | Use eligible raw or lane-local readers. Submitted predecode orders fallback and reuse. Unexpected and pending CUDA errors propagate. [Submission](../../ops-sm100-attention/src/text/gqa/tmem_staged.cu#L261)<!-- prefix: "std::optiona" --> |
 | Paired graph capture | Capture raw with tensor maps by value and no staging scratch. Keep KV, pages, queries and output live through replay. [Raw launch](../../ops-sm100-attention/src/text/mxfp8_gqa_prefill_tmem.cu#L883)<!-- prefix: "std::optiona" --> · [CUDA capture](https://docs.nvidia.com/cuda/archive/13.4.2/cuda-programming-guide/04-special-topics/cuda-graphs.html#stream-capture) |

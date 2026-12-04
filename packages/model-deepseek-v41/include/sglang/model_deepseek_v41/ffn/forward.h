@@ -78,7 +78,13 @@ void reserve_target_ffn_gate(const FfnRank& rank);
 
 FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank,
                     const Operators* operators = nullptr);
-size_t ffn_workspace_upper_bound(const FfnWeights& weights, int32_t rows);
+struct FfnWorkspaceCapacity {
+    int device;
+    int32_t rows;
+};
+
+void reserve_ffn_workspace(FfnWorkspace& ws, const FfnWeights& weights,
+                           FfnWorkspaceCapacity capacity);
 void forward_ffn(const SglangDepV1& dep, SglangDepGroupV1* group,
                  const std::array<FfnRank, dep_ranks>& ranks);
 

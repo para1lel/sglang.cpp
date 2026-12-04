@@ -27,6 +27,7 @@ class VisionEncoder {
     VisionEncoder(VisionEncoder&&) = delete;
     VisionEncoder& operator=(VisionEncoder&&) = delete;
 
+    void reserve_workspace();
     void encode(std::span<const float> normalized_patches, std::span<const VisionGrid> grids,
                 void* device_output, cudaStream_t stream);
     size_t device_bytes() const noexcept;

@@ -88,6 +88,7 @@ class TargetModel {
     std::array<DraftModel*, dep_ranks> draft() const noexcept;
     AttentionMemory attention_memory(int32_t rank) const noexcept;
     size_t device_bytes() const noexcept;
+    std::array<cudaStream_t, dep_ranks> streams() const noexcept;
     void synchronize() const;
 
   private:

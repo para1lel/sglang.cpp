@@ -333,8 +333,6 @@ const uint16_t* RankState::image_mask() const noexcept {
 }
 
 void RankState::embed_images(std::span<const ImageSlice> images) {
-    if (!vision)
-        vision = std::make_unique<VisionEncoder>(rank_weights);
     auto* const active = stream.get();
     const size_t mask_bytes = static_cast<size_t>(rows) * sizeof(uint16_t);
     image_rows.reserve(device, mask_bytes);
@@ -561,9 +559,6 @@ void RankState::launch_samples(std::span<const OrdinarySample> ordinary) {
         void* staging = nullptr;
         check_cuda(cudaMallocHost(&staging, sizeof(PinnedSamples)), "Allocate sampler staging");
         host_samples.reset(static_cast<PinnedSamples*>(staging));
-        sample_inputs.reserve(device, sizeof(host_samples->inputs));
-        sample_tokens.reserve(device, sizeof(host_samples->tokens));
-        sample_tiles.reserve(device, ordinary_sampling_tile_bytes(score_lanes));
     }
     const bool stochastic =
         std::ranges::any_of(ordinary, [](const auto& item) { return !item.greedy; });
@@ -794,6 +789,15 @@ void TargetModel::reserve_workspace(int32_t rows) {
         const DeviceGuard guard(rank->device);
         rank->select_workspace(false);
         rank->reserve_compute(rows, {});
+        const auto count = static_cast<size_t>(rows);
+        rank->history.reserve(rank->device, count * sizeof(std::array<int32_t, 4>));
+        rank->image_rows.reserve(rank->device, count * sizeof(uint16_t));
+        rank->retained_indices.reserve(rank->device, count * sizeof(int32_t));
+        rank->sample_inputs.reserve(rank->device, sizeof(PinnedSamples::inputs));
+        rank->sample_tokens.reserve(rank->device, sizeof(PinnedSamples::tokens));
+        rank->sample_tiles.reserve(rank->device, ordinary_sampling_tile_bytes(score_lanes));
+        rank->vision = std::make_unique<VisionEncoder>(rank->rank_weights);
+        rank->vision->reserve_workspace();
         rank->attention.reserve_workspace(rows, rank->stream.get());
         rank->scores.reserve(rank->device, target_prompt_score_rows);
         if (state_->mega_ffn != nullptr) {
@@ -807,6 +811,8 @@ void TargetModel::reserve_workspace(int32_t rows) {
                 nullptr,
                 &rank->operators,
             });
+        } else {
+            reserve_ffn_workspace(rank->ffn, rank->layers.front().weights, {rank->device, rows});
         }
         if (rank->draft)
             rank->draft->reserve_workspace();
@@ -837,30 +843,10 @@ void TargetModel::prepare_transport() {
 
 size_t TargetModel::workspace_reserve(TargetWorkspaceShape shape) const {
     const auto count = static_cast<size_t>(shape.rows);
-    const auto lane_halo = 2 * static_cast<size_t>(shape.lanes) * (vision::max_image_rows - 1);
-    const auto retained = count + lane_halo;
-    constexpr auto cells = static_cast<size_t>(vision::max_image_rows - 2);
-    constexpr size_t patches = cells * vision::merge_edge * vision::merge_edge;
-    constexpr size_t intermediate =
-        std::max(patches * vision::mlp_width, cells * vision::merge_width);
-    constexpr size_t projection =
-        std::max(patches * (size_t{2} * vision::mlp_width), cells * hidden_width);
-    constexpr size_t vision_vectors = (patches * vision::model_width) + intermediate + projection;
-    constexpr size_t vision_rotary = patches * (vision::head_width / 2) * 2 * sizeof(float);
-    constexpr size_t vision_scratch = ((vision_vectors + 254) * sizeof(uint16_t)) + vision_rotary;
-    const size_t image_metadata = count * (sizeof(uint16_t) + sizeof(int32_t));
-    const size_t media = (retained * row_bytes) + vision_scratch + image_metadata;
-    const size_t history_bytes = count * sizeof(std::array<int32_t, 4>);
-    const size_t sampling = sizeof(PinnedSamples) + ordinary_sampling_tile_bytes(score_lanes);
-    if (state_->mega_ffn == nullptr) {
-        const auto& weights = state_->ranks.front()->layers.front().weights;
-        const auto ffn_rows = std::max(shape.rows, shape.lanes * draft_block_size);
-        return media + history_bytes + sampling + ffn_workspace_upper_bound(weights, ffn_rows);
-    }
-    const auto& draft = state_->ranks.front()->draft;
-    const auto draft_workspace =
-        draft ? draft->ffn_workspace_reserve(shape.lanes * draft_block_size) : 0;
-    return media + history_bytes + sampling + draft_workspace;
+    const auto lanes = static_cast<size_t>(shape.lanes);
+    const auto image_halo = 2 * lanes * (vision::max_image_rows - 1);
+    const auto largest_image = static_cast<size_t>(vision::max_image_rows) * row_bytes;
+    return ((count + image_halo) * row_bytes) + (lanes * largest_image);
 }
 
 std::array<TargetGraphRun, dep_ranks> TargetModel::prepare_decode_graphs(int32_t max_rows) {
@@ -953,6 +939,13 @@ size_t TargetModel::device_bytes() const noexcept {
     for (const auto& rank : state_->ranks)
         bytes += rank->device_bytes();
     return bytes;
+}
+
+std::array<cudaStream_t, dep_ranks> TargetModel::streams() const noexcept {
+    std::array<cudaStream_t, dep_ranks> streams{};
+    for (size_t rank = 0; rank < streams.size(); ++rank)
+        streams[rank] = state_->ranks[rank]->stream.get();
+    return streams;
 }
 
 void TargetModel::synchronize() const {

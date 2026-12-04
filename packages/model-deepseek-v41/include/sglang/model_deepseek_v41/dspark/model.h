@@ -67,7 +67,6 @@ class DraftModel {
     bool ready(int32_t lane, int32_t anchor_position) const;
     void record_context(std::span<const DraftContext> contexts);
     void reserve_workspace();
-    size_t ffn_workspace_reserve(int32_t rows) const;
     size_t window_bytes() const noexcept;
     void prepare_graphs();
     DraftGraphStats graph_stats() const noexcept;

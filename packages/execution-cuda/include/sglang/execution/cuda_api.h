@@ -77,6 +77,9 @@ struct SglangCudaArenaApiV1 {
                                       SglangCacheLoanMemoryV1* out, SglangErrorV1* error);
     int32_t (*loan_stats)(SglangCudaArenaV1* arena, SglangCudaArenaLoanStatsV1* stats,
                           SglangErrorV1* error);
+    int32_t (*start_isolated)(void* context, int32_t device, double utilization,
+                              SglangCudaArenaV1** arena, SglangErrorV1* error);
+    int32_t (*commit_workspace)(SglangCudaArenaV1* arena, size_t bytes, SglangErrorV1* error);
 };
 
 #ifdef __cplusplus
@@ -124,5 +127,9 @@ struct SglangCudaExecutionV1 {
     const SglangCudaArenaApiV1* arena;
     const SglangCudaRowsV1* rows;
 };
+
+#ifdef __cplusplus
+inline constexpr size_t SGLANG_CUDA_ARENA_BACKING_ALIGNMENT = 2097152;
+#endif
 
 #endif

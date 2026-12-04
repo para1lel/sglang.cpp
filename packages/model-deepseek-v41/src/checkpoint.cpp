@@ -467,24 +467,29 @@ int RankWeights::device() const noexcept {
 
 Checkpoint::Checkpoint(const std::filesystem::path& directory,
                        const std::array<int, dep_ranks>& devices, TargetFfn target_ffn,
-                       bool load_draft)
-    : Checkpoint(directory, devices, target_ffn, load_draft, false) {
+                       bool load_draft, SglangCapabilityV1 execution, double utilization)
+    : Checkpoint(directory, devices, target_ffn, load_draft, false, execution, utilization) {
 }
 
-RankWeights Checkpoint::load_vision(const std::filesystem::path& directory, int device) {
-    Checkpoint checkpoint(directory, {device}, TargetFfn::nccl, false, true);
+RankWeights Checkpoint::load_vision(const std::filesystem::path& directory, int device,
+                                    SglangCapabilityV1 execution, double utilization) {
+    Checkpoint checkpoint(directory, {device}, TargetFfn::nccl, false, true, execution,
+                          utilization);
     return std::move(checkpoint.ranks_.front());
 }
 
 Checkpoint::Checkpoint(const std::filesystem::path& directory,
                        const std::array<int, dep_ranks>& devices, TargetFfn target_ffn,
-                       bool load_draft, bool vision_only)
+                       bool load_draft, bool vision_only, SglangCapabilityV1 execution,
+                       double utilization)
     : target_ffn_(target_ffn) {
     const MappedFile config(directory / "config.json");
     const MappedFile index(directory / "model.safetensors.index.json");
     validate_config(config.bytes());
     const auto shards = read_index(index.bytes(), load_draft, vision_only);
     const int rank_count = vision_only ? 1 : dep_ranks;
+    const DevicePools pools(execution, std::span(devices).first(rank_count), utilization);
+    const DevicePoolScope scope(pools);
     std::array<DeviceBuffer, dep_ranks> pack_staging;
     Digest digest;
     for (int rank = 0; rank < rank_count; ++rank)

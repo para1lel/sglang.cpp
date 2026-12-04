@@ -4,6 +4,7 @@
 
 #include "sglang/model_deepseek_v41/dspark/model.h"
 #include "sglang/model_deepseek_v41/target.h"
+#include "sglang/model_deepseek_v41/device.h"
 
 #include <atomic>
 #include <optional>
@@ -88,13 +89,15 @@ class Session {
     int advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1> plans,
                 SglangModelDepStepSinkV1 sink, void* context, SglangErrorV1* error);
     int32_t page_capacity() const noexcept;
-    size_t reserved_workspace() const noexcept;
     size_t device_bytes() const noexcept;
+    size_t workspace_available(size_t rank) const;
     bool available() const noexcept;
     void quiesce();
 
   private:
     void prepare_graphs();
+    void report_cache_plan(int32_t requested, const std::array<size_t, dep_ranks>& rank_pages,
+                           size_t workspace) const;
     void plan_cache();
     void fit_cache_pages(size_t workspace, bool automatic);
     void prepare_rank(RankWave& wave, const SglangModelDepRankPlanV1& plan, DraftModel* draft);
@@ -124,8 +127,8 @@ class Session {
     Runtime& runtime_;
     SglangModelDepOptionsV1 options_;
     Group group_;
+    DevicePools pools_;
     TargetModel model_;
-    size_t workspace_reserve_ = 0;
     std::array<std::vector<std::optional<Request>>, dep_ranks> requests_;
     std::array<std::array<SglangModelDepMediaReplayV1, lane_limit>, dep_ranks> media_{};
     std::array<RankWave, dep_ranks> waves_;

@@ -1,9 +1,14 @@
 #pragma once
 
+#include "sglang/execution/cuda_api.h"
+
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
+#include <memory>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace sglang::deepseek_v41 {
 
@@ -23,6 +28,36 @@ class DeviceGuard {
     bool changed_ = false;
 };
 
+struct DevicePool;
+
+class DevicePools {
+  public:
+    DevicePools(SglangCapabilityV1 execution, std::span<const int> devices, double utilization);
+    void commit(size_t bytes, std::span<const cudaStream_t> streams);
+    size_t available(size_t rank) const;
+    void quarantine() const noexcept;
+
+  private:
+    friend class DeviceBuffer;
+    const std::shared_ptr<DevicePool>& for_device(int device) const;
+    std::vector<std::shared_ptr<DevicePool>> pools_;
+};
+
+class DevicePoolScope {
+  public:
+    explicit DevicePoolScope(const DevicePools& pools) noexcept;
+    ~DevicePoolScope();
+    DevicePoolScope(const DevicePoolScope&) = delete;
+    DevicePoolScope& operator=(const DevicePoolScope&) = delete;
+    DevicePoolScope(DevicePoolScope&&) = delete;
+    DevicePoolScope& operator=(DevicePoolScope&&) = delete;
+
+  private:
+    const DevicePools* previous_;
+};
+
+size_t workspace_backing_bytes(size_t bytes) noexcept;
+
 class DeviceBuffer {
   public:
     DeviceBuffer();
@@ -41,7 +76,7 @@ class DeviceBuffer {
     void release() noexcept;
     void* data_ = nullptr;
     size_t size_ = 0;
-    int device_ = -1;
+    std::shared_ptr<DevicePool> pool_;
 };
 
 class DeviceStream {

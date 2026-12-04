@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 
+struct SglangCapabilityV1;
+
 namespace sglang::deepseek_v41 {
 
 inline constexpr int dep_ranks = 4;
@@ -48,15 +50,18 @@ class RankWeights {
 class Checkpoint {
   public:
     Checkpoint(const std::filesystem::path& directory, const std::array<int, dep_ranks>& devices,
-               TargetFfn target_ffn, bool load_draft);
-    static RankWeights load_vision(const std::filesystem::path& directory, int device);
+               TargetFfn target_ffn, bool load_draft, SglangCapabilityV1 execution,
+               double utilization);
+    static RankWeights load_vision(const std::filesystem::path& directory, int device,
+                                   SglangCapabilityV1 execution, double utilization);
     const RankWeights& rank(size_t rank) const;
     TargetFfn target_ffn() const noexcept;
     const std::string& identity() const noexcept;
 
   private:
     Checkpoint(const std::filesystem::path& directory, const std::array<int, dep_ranks>& devices,
-               TargetFfn target_ffn, bool load_draft, bool vision_only);
+               TargetFfn target_ffn, bool load_draft, bool vision_only,
+               SglangCapabilityV1 execution, double utilization);
     TargetFfn target_ffn_;
     std::array<RankWeights, dep_ranks> ranks_;
     std::string identity_;

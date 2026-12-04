@@ -156,6 +156,25 @@ int deliver_output(const WaveLane& lane, const Output& result, int rank,
 
 }
 
+namespace {
+
+TargetModel make_target(const Runtime& runtime, const SglangModelDepOptionsV1& options,
+                        SglangDepGroupV1* group, const DevicePools& pools) {
+    const DevicePoolScope scope(pools);
+    return {runtime.checkpoint,
+            runtime.tokenizer,
+            runtime.operators,
+            runtime.dep,
+            group,
+            options.max_lanes,
+            options.page_tokens,
+            1,
+            options.max_target_rows,
+            options.mtp_steps != 0};
+}
+
+}
+
 Group::Group(const Runtime& runtime) : runtime_(runtime) {
     SglangErrorV1 error{};
     if (runtime_.dep.create(runtime_.dep_context, runtime_.devices.data(), &group_, &error) != 0)
@@ -179,10 +198,9 @@ void Group::quiesce() const {
 
 Session::Session(Runtime& runtime, const SglangModelDepOptionsV1& options)
     : runtime_(runtime), options_(validate_options(runtime, options)), group_(runtime),
-      model_(runtime.checkpoint, runtime.tokenizer, runtime.operators, runtime.dep, group_.get(),
-             options_.max_lanes, options_.page_tokens, 1, options_.max_target_rows,
-             options_.mtp_steps != 0),
-      seed_(std::random_device{}()), bytes_(0) {
+      pools_(runtime.execution, runtime.devices, runtime.settings.utilization),
+      model_(make_target(runtime, options_, group_.get(), pools_)), seed_(std::random_device{}()),
+      bytes_(0) {
     for (auto& rank : requests_)
         rank.resize(options_.max_lanes);
     plan_cache();
@@ -191,9 +209,9 @@ Session::Session(Runtime& runtime, const SglangModelDepOptionsV1& options)
 }
 
 void Session::plan_cache() {
+    const DevicePoolScope scope(pools_);
     model_.reserve_workspace(options_.max_target_rows);
     model_.prepare_transport();
-    workspace_reserve_ = model_.workspace_reserve({options_.max_target_rows, options_.max_lanes});
     const int32_t graph_rows =
         std::min(options_.max_target_rows, options_.max_lanes * (options_.mtp_steps + 1));
     if (options_.cuda_graphs != 0) {
@@ -207,7 +225,8 @@ void Session::plan_cache() {
 
     const int32_t requested = options_.page_capacity;
     const size_t page_bytes = SGLANG_MODEL_DEP_PAGE_BYTES;
-    const size_t workspace = workspace_reserve_ + runtime_.workspace_reserved;
+    const size_t workspace = workspace_backing_bytes(
+        model_.workspace_reserve({options_.max_target_rows, options_.max_lanes}));
     size_t safe_pages = SGLANG_MODEL_DEP_MAX_PAGES;
     std::array<size_t, dep_ranks> rank_pages{};
     for (int rank = 0; rank < dep_ranks; ++rank) {
@@ -225,7 +244,14 @@ void Session::plan_cache() {
     }
     options_.page_capacity = requested == 0 ? static_cast<int32_t>(safe_pages) : requested;
     fit_cache_pages(workspace, requested == 0);
+    pools_.commit(workspace, model_.streams());
+    report_cache_plan(requested, rank_pages, workspace);
+    bytes_.store(model_.device_bytes());
+}
 
+void Session::report_cache_plan(int32_t requested, const std::array<size_t, dep_ranks>& rank_pages,
+                                size_t workspace) const {
+    const size_t page_bytes = SGLANG_MODEL_DEP_PAGE_BYTES;
     const auto drafts = model_.draft();
     for (int rank = 0; rank < dep_ranks; ++rank) {
         const auto memory = device_memory(runtime_.devices[rank]);
@@ -234,8 +260,7 @@ void Session::plan_cache() {
         const auto attention = model_.attention_memory(rank);
         const size_t cache = attention.global_index_pages;
         const size_t used = memory.capacity - memory.free;
-        if (cache != static_cast<size_t>(options_.page_capacity) * page_bytes || used > ceiling ||
-            workspace > ceiling - used)
+        if (cache != static_cast<size_t>(options_.page_capacity) * page_bytes || used > ceiling)
             throw std::runtime_error("DeepSeek DEP page allocation exceeds the GPU memory budget");
         const size_t draft = drafts[rank] == nullptr ? 0 : drafts[rank]->window_bytes();
         std::cerr << ("DeepSeek-V4.1-Flash rank=" + std::to_string(rank) +
@@ -246,8 +271,8 @@ void Session::plan_cache() {
                       " hbm_capacity_bytes=" + std::to_string(memory.capacity) +
                       " hbm_budget_bytes=" + std::to_string(budget) +
                       " allocation_ceiling_bytes=" + std::to_string(ceiling) +
-                      " ceiling_residual_bytes=" + std::to_string(ceiling - used - workspace) +
-                      " fixed_bytes=" + std::to_string(used - cache) +
+                      " ceiling_residual_bytes=" + std::to_string(ceiling - used) +
+                      " fixed_bytes=" + std::to_string(used - cache - workspace) +
                       " workspace_reserve_bytes=" + std::to_string(workspace) +
                       " driver_headroom_bytes=" + std::to_string(driver_headroom) +
                       " cache_bytes=" + std::to_string(cache) +
@@ -256,7 +281,6 @@ void Session::plan_cache() {
                       " draft_window_bytes=" + std::to_string(draft) +
                       " hbm_free_bytes=" + std::to_string(memory.free) + '\n');
     }
-    bytes_.store(model_.device_bytes());
 }
 
 void Session::fit_cache_pages(size_t workspace, bool automatic) {
@@ -325,6 +349,7 @@ Session::~Session() {
     try {
         quiesce();
     } catch (const std::exception& error) {
+        pools_.quarantine();
         std::cerr << (std::string("DeepSeek-V4.1-Flash shutdown: ") + error.what() + '\n');
     }
 }
@@ -814,6 +839,7 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1>
     }
     const bool graph_eligible = pure_decode && has_rows;
     try {
+        const DevicePoolScope scope(pools_);
         if (propose) {
             auto proposals = DraftModel::propose_wave(runtime_.dep, group_.get(), drafts,
                                                       draft_requests, graph_eligible);
@@ -864,8 +890,8 @@ int32_t Session::page_capacity() const noexcept {
     return options_.page_capacity;
 }
 
-size_t Session::reserved_workspace() const noexcept {
-    return workspace_reserve_;
+size_t Session::workspace_available(size_t rank) const {
+    return pools_.available(rank);
 }
 
 size_t Session::device_bytes() const noexcept {

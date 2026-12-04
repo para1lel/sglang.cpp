@@ -842,10 +842,9 @@ void DraftModel::reserve_workspace() {
     state_->context_work.reserve(state_->device, rows, true);
     state_->wave.reserve(state_->device, lanes);
     state_->verification.reserve(state_->device, lanes);
-}
-
-size_t DraftModel::ffn_workspace_reserve(int32_t rows) const {
-    return ffn_workspace_upper_bound(state_->stages.front().ffn, rows);
+    sglang::deepseek_v41::reserve_ffn_workspace(
+        state_->ffn, state_->stages.front().ffn,
+        {state_->device, static_cast<int32_t>(lanes) * draft_block_size});
 }
 
 size_t DraftModel::window_bytes() const noexcept {

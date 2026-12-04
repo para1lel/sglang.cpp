@@ -12,8 +12,11 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sglang::deepseek_v41 {
+
+class Session;
 
 inline constexpr int32_t eos_id = 1;
 inline constexpr int32_t padding_id = 2;
@@ -32,12 +35,13 @@ struct Settings {
 
 struct Runtime {
     Runtime(Settings config, SglangCapabilityV1 transport, Operators native_ops,
-            uint64_t startup_time);
+            SglangCapabilityV1 cuda_execution, uint64_t startup_time);
 
     Settings settings;
     const Operators operators;
     const SglangDepV1& dep;
     void* dep_context;
+    const SglangCapabilityV1 execution;
     std::array<int, dep_ranks> devices;
     Tokenizer tokenizer;
     Checkpoint checkpoint;
@@ -46,8 +50,7 @@ struct Runtime {
     SglangModelProfileV1 profile{};
     uint64_t startup;
     std::mutex session_mutex;
-    size_t cache_bytes = 0;
-    size_t workspace_reserved = 0;
+    std::vector<const Session*> sessions;
 };
 
 struct NativeConstraint {

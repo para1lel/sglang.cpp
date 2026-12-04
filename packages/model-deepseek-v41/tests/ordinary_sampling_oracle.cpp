@@ -9,6 +9,8 @@
 #include <limits>
 #include <stdexcept>
 
+extern "C" const SglangPluginV1* sglang_cuda_execution_test_plugin_v1();
+
 namespace ds = sglang::deepseek_v41;
 
 namespace {
@@ -63,10 +65,28 @@ std::vector<uint16_t> packed_scores() {
     return scores;
 }
 
+SglangCapabilityV1 execution_binding(void* instance) {
+    SglangCapabilityV1 binding{};
+    SglangErrorV1 error{};
+    const auto& api = *sglang_cuda_execution_test_plugin_v1();
+    require(api.get_capability(instance, SGLANG_CUDA_EXECUTION_CAPABILITY, &binding, &error) == 0,
+            error.message);
+    return binding;
+}
+
 std::vector<int32_t> device_tokens(std::span<const uint16_t> scores,
                                    std::span<const ds::OrdinarySample> samples) {
     const ds::DeviceGuard guard(0);
     const ds::DeviceStream stream(0);
+    const auto& api = *sglang_cuda_execution_test_plugin_v1();
+    void* instance = nullptr;
+    SglangErrorV1 error{};
+    require(api.start(nullptr, nullptr, &instance, &error) == 0, error.message);
+    const auto stop = [&api](void* owner) { static_cast<void>(api.stop(owner, nullptr)); };
+    const std::unique_ptr<void, decltype(stop)> execution(instance, stop);
+    constexpr std::array devices{0};
+    const ds::DevicePools pools(execution_binding(instance), devices, 0.92);
+    const ds::DevicePoolScope scope(pools);
     const auto count = static_cast<int32_t>(samples.size());
     const bool stochastic =
         std::ranges::any_of(samples, [](const auto& sample) { return !sample.greedy; });

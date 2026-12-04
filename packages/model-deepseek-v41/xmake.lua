@@ -12,7 +12,7 @@ target("sglang_deepseek_v41_kernels")
     end
     add_packages("sglang-deepgemm-index-headers")
     add_includedirs("include", "../parallel-runtime/include", "../ops-deepseek-v41/include",
-                    "../../core/include")
+                    "../execution-cuda/include", "../../core/include")
     add_sysincludedirs(path.join(toolkit, "include"), path.join(toolkit, "include/cccl"))
     set_values("cuda.rdc", false)
     add_cugencodes("sm_100a")
@@ -31,10 +31,11 @@ target("sglang-model-deepseek-v41")
     set_values("cuda.rdc", false)
     add_deps("sglang_json", "sglang_tokenizer", "sglang_deepseek_v41_protocol",
              "sglang_deepseek_v41_kernels")
-    add_deps("sglang-ops-deepseek-v41", {inherit = false})
+    add_deps("sglang-ops-deepseek-v41", "sglang-execution-cuda", {inherit = false})
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
                     "../parallel-runtime/include", "../sequence-cache/include",
-                    "../ops-deepseek-v41/include", "../api-tokenization/include")
+                    "../ops-deepseek-v41/include", "../execution-cuda/include",
+                    "../api-tokenization/include")
     add_sysincludedirs(path.join(toolkit, "include"))
     add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"))
     add_rpathdirs(path.join(toolkit, "lib"))
@@ -69,15 +70,17 @@ target("deepseek-v41-upper-prefill-oracle")
     set_default(false)
     set_targetdir("$(builddir)/bin")
     add_includedirs("include", "../parallel-runtime/include", "../sequence-cache/include",
-                    "../ops-deepseek-v41/include", "../../core/include")
+                    "../ops-deepseek-v41/include", "../execution-cuda/include",
+                    "../generation-scheduler/include", "../model-qwen/include",
+                    "../../core/include")
     add_sysincludedirs(path.join(toolkit, "include"))
     add_linkdirs(path.join(toolkit, "lib"))
     add_rpathdirs(path.join(toolkit, "lib"))
     add_cxxflags("-ffunction-sections", "-fdata-sections", {force = true})
     add_ldflags("-Wl,--gc-sections", {force = true})
     add_syslinks("cudart")
-    add_files("tests/upper_prefill_oracle.cpp", "src/attention/plan.cpp", "src/device.cpp",
-              "src/operator_client.cpp")
+    add_files("tests/upper_prefill_oracle.cpp", "src/attention/plan.cpp", "src/attention/state.cpp",
+              "src/device.cpp", "src/operator_client.cpp")
 target_end()
 
 target("deepseek-v41-ordinary-sampling-oracle")
@@ -85,7 +88,7 @@ target("deepseek-v41-ordinary-sampling-oracle")
     set_default(false)
     set_targetdir("$(builddir)/bin")
     set_values("cuda.rdc", false)
-    add_deps("sglang_tokenizer")
+    add_deps("sglang_tokenizer", "sglang_execution_cuda_test_fixture")
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
                     "../parallel-runtime/include", "../sequence-cache/include",
                     "../ops-deepseek-v41/include", "../api-tokenization/include")
@@ -107,7 +110,7 @@ target("deepseek-v41-megamoe-topology")
     set_default(false)
     set_targetdir("$(builddir)/bin")
     add_includedirs("include", "../parallel-runtime/include", "../ops-deepseek-v41/include",
-                    "../../core/include")
+                    "../execution-cuda/include", "../../core/include")
     add_sysincludedirs(path.join(toolkit, "include"))
     add_linkdirs(path.join(toolkit, "lib"))
     add_rpathdirs(path.join(toolkit, "lib"))

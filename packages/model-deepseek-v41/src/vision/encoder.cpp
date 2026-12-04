@@ -193,6 +193,12 @@ VisionEncoder::VisionEncoder(const RankWeights& weights)
 
 VisionEncoder::~VisionEncoder() = default;
 
+void VisionEncoder::reserve_workspace() {
+    constexpr int cells = vision::max_image_rows - 2;
+    constexpr int patches = cells * vision::merge_edge * vision::merge_edge;
+    reserve(state_->storage, state_->device, {{}, patches, cells, 0});
+}
+
 size_t VisionEncoder::device_bytes() const noexcept {
     return state_->storage.size();
 }

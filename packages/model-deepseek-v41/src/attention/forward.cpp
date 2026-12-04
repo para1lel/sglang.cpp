@@ -212,44 +212,43 @@ void TargetAttentionState::attend(const AttentionLayer& attention, const Attenti
     project_output(attention, batch, stream);
 }
 
-void* TargetAttentionState::fused_prefill_data(const AttentionPlan& wave,
+void* TargetAttentionState::fused_prefill_data(const FusedPrefillRun& run,
                                                int32_t ratio) const noexcept {
-    if (ratio == 1 && wave.fused_scratch_offset != 0)
-        return static_cast<uint8_t*>(tile_scratch.data()) + wave.fused_scratch_offset;
+    if (ratio == 1 && run.scratch_offset != 0)
+        return static_cast<uint8_t*>(tile_scratch.data()) + run.scratch_offset;
     return fused_kv.data();
 }
 
-bool TargetAttentionState::fast_prefill_fits(const AttentionPlan& wave,
+bool TargetAttentionState::fast_prefill_fits(const FusedPrefillRun& run,
                                              int32_t rows) const noexcept {
     if (fast_prefill_tile_bytes == 0)
         return false;
     const auto bytes = operators.fast_sparse_prefill_workspace(rows);
-    const auto available =
-        wave.fused_scratch_offset == 0 ? tile_scratch.size() : wave.fused_scratch_offset;
+    const auto available = run.scratch_offset == 0 ? tile_scratch.size() : run.scratch_offset;
     return bytes != 0 && bytes <= available;
 }
 
 int32_t
 TargetAttentionState::prefill_attention_tile(const AttentionPlan& wave,
                                              const AttentionLayer& attention) const noexcept {
-    if (wave.lanes.size() == 1 && wave.fused_kv_rows[1] != 0 && attention.top_k != 0 &&
-        cache_ratio(attention.owner) == 2 &&
-        fast_prefill_fits(wave, attention_projection_wide_rows))
+    if (wave.lanes.size() == 1 && !wave.fused_prefill_runs.empty() && attention.top_k != 0 &&
+        cache_ratio(attention.owner) == 2 && wave.fused_prefill_runs.front().kv_rows[1] != 0 &&
+        fast_prefill_fits(wave.fused_prefill_runs.front(), attention_projection_wide_rows))
         return attention_projection_wide_rows;
     return attention_tile_rows;
 }
 
 void TargetAttentionState::gather_fused_prefill(const AttentionLayer& attention,
-                                                cudaStream_t stream) {
-    if (attention.top_k == 0)
+                                                const FusedPrefillRun& run, cudaStream_t stream) {
+    const bool loaded = gathered_prefill_run == &run && gathered_prefill_owner == attention.owner;
+    if (loaded && gathered_prefill_layer == attention.layer)
         return;
     const auto& wave = queries(attention.layer);
     const int ratio = cache_ratio(attention.owner) - 1;
-    if (wave.fused_kv_rows[ratio] == 0)
-        return;
+    gathered_prefill_layer = attention.layer;
     const auto& spans = wave.spans[ratio].host;
-    const auto first = wave.fused_prefill_begin;
-    const auto last = wave.fused_prefill_end - 1;
+    const auto first = run.begin;
+    const auto last = run.end - 1;
     const SglangDeepSeekV41PrefillCacheV1 cache{
         records(attention, first).cache,
         spans[first],
@@ -260,11 +259,12 @@ void TargetAttentionState::gather_fused_prefill(const AttentionLayer& attention,
         static_cast<int32_t>(cursors.size()) * attention_window,
         wave.rows(),
     };
-    auto* gathered = static_cast<uint8_t*>(fused_prefill_data(wave, ratio));
-    if (attention.owner != gathered_prefill_owner) {
+    auto* gathered = static_cast<uint8_t*>(fused_prefill_data(run, ratio));
+    if (!loaded) {
         check_cuda(operators.gather_sparse_prefill(cache, gathered, stream),
                    "Gather fused target sparse prefill cache");
         gathered_prefill_owner = attention.owner;
+        gathered_prefill_run = &run;
         return;
     }
     auto window = cache;
@@ -291,27 +291,27 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
 
     const auto& wave = queries(layer);
     const int ratio = owner_id >= 0 ? cache_ratio(owner_id) - 1 : 0;
-    const int kv_rows = top_k != 0 ? wave.fused_kv_rows[ratio] : 0;
     auto* output_base = static_cast<uint8_t*>(batch.output) -
                         (static_cast<size_t>(batch.row) * hidden_width * bf16_bytes);
     const auto output_tile = attention_output_tile_rows(static_cast<size_t>(wave.rows()));
     const auto& runs = wave.sparse_prefill_runs;
     auto run = top_k == 0 ? runs.end()
                           : std::ranges::upper_bound(runs, batch.row, {}, &SparsePrefillRun::end);
+    const auto& fused_runs = wave.fused_prefill_runs;
+    auto bank = top_k == 0
+                    ? fused_runs.end()
+                    : std::ranges::upper_bound(fused_runs, batch.row, {}, &FusedPrefillRun::end);
     for (int32_t start = 0; start < count;) {
         const auto row = batch.row + start;
         const auto bank_row = row % output_tile;
         auto run_rows = std::min(count - start, output_tile - bank_row);
         if (run != runs.end())
             run_rows = std::min(run_rows, run->end - row);
-        const bool fused = run != runs.end() && run->wide && kv_rows != 0 &&
-                           row >= wave.fused_prefill_begin && row < wave.fused_prefill_end;
-        if (fused) {
-            run_rows = std::min(run_rows, wave.fused_prefill_end - row);
-        } else if (kv_rows != 0 && row < wave.fused_prefill_begin) {
-            run_rows = std::min(run_rows, wave.fused_prefill_begin - row);
-        }
-        const bool fast = fused && ratio == 1 && fast_prefill_fits(wave, run_rows);
+        const bool eligible = bank != fused_runs.end() && bank->kv_rows[ratio] != 0;
+        const bool fused = eligible && row >= bank->begin && run != runs.end() && run->wide;
+        if (eligible)
+            run_rows = std::min(run_rows, (row < bank->begin ? bank->begin : bank->end) - row);
+        const bool fast = fused && ratio == 1 && fast_prefill_fits(*bank, run_rows);
         if (!fast)
             run_rows = std::min(run_rows, attention_tile_rows);
         const auto [cache, spans, selected] = records(attention, row);
@@ -325,6 +325,7 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         const auto* run_query = query + (offset * bf16_bytes);
         const auto* run_rotary = rotary + rope_offset;
         if (fused) {
+            gather_fused_prefill(attention, *bank, stream);
             const auto& geometry = wave.spans[ratio].host;
             const SglangDeepSeekV41PrefillBatchV1 fused{
                 run_query,
@@ -332,13 +333,13 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
                 spans,
                 selected,
                 run_rotary,
-                fused_prefill_data(wave, ratio),
+                fused_prefill_data(*bank, ratio),
                 packed,
                 run_rows,
                 top_k,
-                geometry[wave.fused_prefill_end - 1].global_visible,
-                geometry[wave.fused_prefill_begin].swa_first,
-                kv_rows,
+                geometry[bank->end - 1].global_visible,
+                geometry[bank->begin].swa_first,
+                bank->kv_rows[ratio],
                 cache,
                 page_capacity,
                 scale,
@@ -362,6 +363,8 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         const auto end = row + run_rows;
         if (run != runs.end() && end == run->end)
             ++run;
+        if (bank != fused_runs.end() && end >= bank->end)
+            ++bank;
         const auto output_rows = bank_row + run_rows;
         if (output_rows != output_tile && end != wave.rows())
             continue;
@@ -436,7 +439,6 @@ void TargetAttentionState::forward(int32_t layer, AttentionBuffers buffers, cuda
             append_cache(owner, buffers.input, stream);
     }
     const AttentionLayer attention{layer, owner, top_k};
-    gather_fused_prefill(attention, stream);
     const auto& packed_weights = wide_weights[layer];
     auto* query = static_cast<uint8_t*>(work.query_b.data());
     const auto* source = static_cast<const uint8_t*>(buffers.input);

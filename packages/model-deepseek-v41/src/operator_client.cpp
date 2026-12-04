@@ -407,4 +407,15 @@ cudaError_t Operators::dspark_markov(const float* base_logits, const int32_t* pr
         context_, base_logits, previous, embed, head, output, rows, vocabulary, rank, stream));
 }
 
+cudaError_t Operators::dspark_output_mxfp8(const void* input, Matrix weight, void* output,
+                                           int32_t rows, void* scratch, size_t scratch_bytes,
+                                           cudaStream_t stream) const noexcept {
+    constexpr auto required = offsetof(SglangOpsDeepSeekV41V1, dspark_output_mxfp8) +
+                              sizeof(SglangOpsDeepSeekV41V1::dspark_output_mxfp8);
+    if (api_->struct_size < required || api_->dspark_output_mxfp8 == nullptr) {
+        return linear(input, weight, output, rows, Scalar::bf16, Scalar::bf16, stream);
+    }
+    return static_cast<cudaError_t>(api_->dspark_output_mxfp8(context_, input, weight, output, rows,
+                                                              scratch, scratch_bytes, stream));
+}
 }

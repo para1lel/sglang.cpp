@@ -137,6 +137,9 @@ class Operators {
     cudaError_t dspark_markov(const float* base_logits, const int32_t* previous, const void* embed,
                               const void* head, float* output, int32_t rows, int32_t vocabulary,
                               int32_t rank, cudaStream_t stream) const noexcept;
+    cudaError_t dspark_output_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
+                                    void* scratch, size_t scratch_bytes,
+                                    cudaStream_t stream) const noexcept;
 
   private:
     const SglangOpsDeepSeekV41V1* api_;

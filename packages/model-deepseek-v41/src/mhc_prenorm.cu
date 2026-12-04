@@ -535,7 +535,7 @@ void TargetMhcPrenorm::reserve(int rows) {
 
 bool TargetMhcPrenorm::shifted_post(const MhcWeights& weights, const MhcPrenormBatch& batch,
                                     const void* branch, void* post) {
-    if (batch.rows != 48)
+    if (batch.rows != 48 && batch.rows != 64 && batch.rows != 72)
         return false;
     const dim3 grid(shifted_slices, static_cast<unsigned>(batch.rows / shifted_tokens));
     retained_shifted<true><<<grid, shifted_threads, 0, batch.stream>>>(
@@ -546,7 +546,7 @@ bool TargetMhcPrenorm::shifted_post(const MhcWeights& weights, const MhcPrenormB
 }
 
 void TargetMhcPrenorm::shifted(const MhcWeights& weights, const MhcPrenormBatch& batch) {
-    if (batch.rows == 48) {
+    if (batch.rows == 48 || batch.rows == 64 || batch.rows == 72) {
         const dim3 grid(shifted_slices, static_cast<unsigned>(batch.rows / shifted_tokens));
         retained_shifted<false>
             <<<grid, shifted_threads, 0, batch.stream>>>(batch, weights, nullptr, nullptr);

@@ -73,6 +73,8 @@ constexpr SglangOpsDeepSeekV41V1 api{
     .gather_sparse_prefill = Operator<gather_sparse_prefill>::call,
     .fused_sparse_prefill = Operator<fused_sparse_prefill>::call,
     .fused_sparse_prefill_shared_kv_limit = Operator<fused_sparse_prefill_shared_kv_limit>::call,
+    .fast_sparse_prefill_workspace = Operator<fast_sparse_prefill_workspace>::call,
+    .fast_sparse_prefill = Operator<fast_sparse_prefill>::call,
 };
 
 int start([[maybe_unused]] const SglangHostV1* host,

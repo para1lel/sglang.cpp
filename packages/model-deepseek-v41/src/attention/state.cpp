@@ -161,6 +161,8 @@ void TargetAttentionState::reserve_workspace(int32_t rows, cudaStream_t stream) 
         const auto gathered_bytes =
             static_cast<size_t>(fused_sparse_prefill_kv_limit) * head_width * bf16_bytes;
         fused_kv.reserve(device, gathered_bytes);
+        fast_prefill_tile_bytes =
+            operators.fast_sparse_prefill_workspace(attention_projection_wide_rows);
     }
     reserve();
     plan.reset();
@@ -220,7 +222,7 @@ void TargetAttentionState::reserve() {
     work.index_queries.reserve(device, tile * index_heads * index_row_bytes);
     work.index_weights.reserve(device, tile * index_heads * bf16_bytes);
     const auto scratch = tile_scratch_shape();
-    tile_scratch.reserve(device, tile_scratch_bytes(scratch));
+    tile_scratch.reserve(device, std::max(tile_scratch_bytes(scratch), fast_prefill_tile_bytes));
     const auto max_visible = plan.max_visible[0];
     work.selected.reserve(device, rows *
                                       static_cast<size_t>(std::min(max_visible, max_index_topk)) *

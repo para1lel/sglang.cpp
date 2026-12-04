@@ -13,5 +13,7 @@ int32_t fused_sparse_prefill_shared_kv_limit();
 cudaError_t gather_sparse_prefill(SglangDeepSeekV41PrefillCacheV1 cache, void* kv,
                                   cudaStream_t stream);
 cudaError_t fused_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, cudaStream_t stream);
-
+size_t fast_sparse_prefill_workspace(int32_t rows);
+cudaError_t fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
+                                cudaStream_t stream);
 }

@@ -241,6 +241,9 @@ struct TargetAttentionState {
     AttentionRecords records(const AttentionLayer& attention, int32_t row) const noexcept;
     void gather_fused_prefill(const AttentionLayer& attention, cudaStream_t stream);
     void* fused_prefill_data(const AttentionPlan& wave, int32_t ratio) const noexcept;
+    bool fast_prefill_fits(const AttentionPlan& wave, int32_t rows) const noexcept;
+    int32_t prefill_attention_tile(const AttentionPlan& wave,
+                                   const AttentionLayer& attention) const noexcept;
     void project_output(const AttentionLayer& attention, const AttentionTile& batch,
                         cudaStream_t stream);
     void project_output_tile(int32_t layer, const WideProjectionBatch& batch);
@@ -269,6 +272,7 @@ struct TargetAttentionState {
     Operators operators;
     bool decode_graph = false;
     bool banked_prefill = false;
+    size_t fast_prefill_tile_bytes = 0;
     int32_t gathered_prefill_owner = -1;
     std::vector<AttentionCursor> cursors;
     std::array<AttentionWeights, target_layers> layers{};

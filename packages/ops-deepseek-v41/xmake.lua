@@ -18,9 +18,13 @@ target("sglang_ops_deepseek_v41_kernels")
     add_syslinks("cudart", "cuda", {public = true})
     add_cugencodes("sm_100a")
     set_values("cuda.rdc", false)
+    add_rules("sglang.cuda.device-lto")
+    set_values("sglang.cuda.lto_arch", "100a")
     add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
                 "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
-    add_files("src/**.cu")
+    add_files("src/**.cu|mega_prefill.cu|mega_prefill/intrinsics.cu")
+    local lto = {"-rdc=true", "-gencode=arch=compute_100a,code=lto_100a"}
+    add_files("src/mega_prefill.cu", "src/mega_prefill/intrinsics.cu", {force = {cuflags = lto}})
 target_end()
 
 target("sglang-ops-deepseek-v41")
@@ -35,6 +39,7 @@ target("sglang-ops-deepseek-v41")
     add_installfiles("licenses/DeepGEMM.LICENSE",
                      {prefixdir = "share/licenses/sglang-ops-deepseek-v41"})
     add_installfiles("LICENSE.CUTLASS", {prefixdir = "share/licenses/sglang-ops-deepseek-v41"})
+    add_installfiles("LICENSE.FlashMLA", {prefixdir = "share/licenses/sglang-ops-deepseek-v41"})
 target_end()
 
 if os.isfile(path.join(os.scriptdir(), "tests/operator_oracle.cpp")) then

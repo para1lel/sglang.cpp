@@ -1,4 +1,5 @@
 #include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops/detail/mega_prefill.h"
 #include "sglang/ops/detail/sparse_prefill.h"
 
 #include <cuda_bf16.h>
@@ -550,6 +551,85 @@ __global__ __launch_bounds__(threads,
     attend_tile<true>(*reinterpret_cast<Tile*>(banked_scratch), input, plan, output, bank);
 }
 
+constexpr int32_t prefill_window = 128;
+constexpr int32_t prefill_top_k = max_index_topk + prefill_window;
+constexpr int32_t prefill_scale_groups = heads * channels / 32;
+constexpr int32_t prefill_scale_words = prefill_scale_groups / sizeof(uint32_t);
+
+struct FastPrefillScratch {
+    __nv_bfloat16* query;
+    int64_t* positions;
+    int32_t* indices;
+    int32_t* lengths;
+    uint32_t* scales;
+};
+
+size_t padded_prefill_rows(int32_t rows) noexcept {
+    constexpr size_t alignment = 4;
+    return ((static_cast<size_t>(rows) + alignment - 1) / alignment) * alignment;
+}
+
+FastPrefillScratch fast_prefill_scratch(void* workspace, size_t rows) noexcept {
+    auto* query = static_cast<__nv_bfloat16*>(workspace);
+    auto* positions = reinterpret_cast<int64_t*>(query + (rows * heads * channels));
+    auto* indices = reinterpret_cast<int32_t*>(positions + rows);
+    auto* lengths = indices + (rows * prefill_top_k);
+    auto* scales = reinterpret_cast<uint32_t*>(lengths + rows);
+    return {query, positions, indices, lengths, scales};
+}
+
+__device__ void prepare_prefill_indices(SglangDeepSeekV41PrefillBatchV1 batch,
+                                        FastPrefillScratch scratch, int32_t row) {
+    const auto span = batch.spans[row];
+    const auto window = span.swa_end - span.swa_first;
+    const bool valid = span.global_visible >= 0 && span.global_visible <= batch.global_rows &&
+                       span.swa_first >= batch.window_first && window >= 0 &&
+                       window <= prefill_window &&
+                       span.swa_end - batch.window_first <= batch.kv_rows - batch.global_rows;
+    const auto top = valid ? min(batch.top_k, span.global_visible) : 0;
+    const auto count = valid ? top + window : 0;
+    auto* indices = scratch.indices + (static_cast<size_t>(row) * prefill_top_k);
+    const auto* selected = batch.selected + (static_cast<size_t>(row) * batch.top_k);
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    for (int32_t i = thread; i < top; i += threads) {
+        const auto key = selected[i];
+        indices[i] = resolve_global(batch.source, batch.physical_pages, span, key) != 0 ? key : -1;
+    }
+    for (int32_t i = thread; i < count - top; i += threads) {
+        const auto logical = batch.global_rows + (span.swa_first - batch.window_first) + i;
+        indices[top + i] = resolve_swa(batch.source, span, i) != 0 ? logical : -1;
+    }
+    if (thread == 0) {
+        scratch.positions[row] = row;
+        scratch.lengths[row] = count;
+    }
+}
+
+__global__ void prepare_prefill(SglangDeepSeekV41PrefillBatchV1 batch, FastPrefillScratch scratch) {
+    constexpr int32_t chunks = channels / 16;
+    constexpr int32_t groups = heads * chunks;
+    constexpr int32_t vectors = 2;
+    const auto row = static_cast<int32_t>(blockIdx.x);
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    const auto offset = static_cast<size_t>(row) * groups * vectors;
+    const auto* query = static_cast<const uint4*>(batch.query) + offset;
+    auto* target = reinterpret_cast<uint4*>(scratch.query) + offset;
+    for (int32_t i = thread; i < groups * vectors; i += threads) {
+        const auto plane = i / (heads * vectors);
+        const auto head = (i / vectors) % heads;
+        const auto col = i % vectors;
+        target[i] = query[(head * chunks * vectors) + (plane * vectors) + col];
+    }
+    prepare_prefill_indices(batch, scratch, row);
+}
+
+__global__ void unpack_prefill_scales(const uint32_t* input, uint8_t* output, int32_t stride) {
+    const auto row = static_cast<size_t>(blockIdx.x);
+    auto* destination = reinterpret_cast<uint32_t*>(output) + (row * prefill_scale_words);
+    for (auto word = static_cast<int32_t>(threadIdx.x); word < prefill_scale_words; word += threads)
+        destination[word] = input[(static_cast<size_t>(word) * stride) + row];
+}
+
 __global__ void gather_prefill(SglangDeepSeekV41PrefillCacheV1 cache, uint4* output, int32_t rows) {
     constexpr int groups = channels / 8;
     constexpr int rows_per_block = threads / groups;
@@ -587,6 +667,16 @@ bool valid_prefill_cache(SglangDeepSeekV41PrefillCacheV1 cache) noexcept {
            (cache.source.swa_chunk != nullptr && first.swa_chunk_base >= 0 &&
             first.swa_chunk_base <= static_cast<int64_t>(cache.chunk_rows) -
                                         (cache.window_end - first.swa_chunk_first));
+}
+
+bool valid_prefill_batch(SglangDeepSeekV41PrefillBatchV1 batch) noexcept {
+    return batch.kv_rows > 0 && batch.kv_rows <= fused_sparse_prefill_shared_kv_limit() &&
+           batch.top_k > 0 && batch.top_k <= max_index_topk && batch.global_rows >= 0 &&
+           batch.global_rows <= batch.kv_rows && batch.window_first >= 0 &&
+           batch.query != nullptr && batch.sink != nullptr && batch.spans != nullptr &&
+           batch.selected != nullptr && batch.rotary != nullptr && batch.kv != nullptr &&
+           batch.output.values != nullptr && batch.output.scales != nullptr &&
+           batch.physical_pages > 0;
 }
 }
 
@@ -634,13 +724,8 @@ cudaError_t gather_sparse_prefill(SglangDeepSeekV41PrefillCacheV1 cache, void* k
 }
 
 cudaError_t fused_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, cudaStream_t stream) {
-    if (batch.rows <= 0 || batch.rows > fused_sparse_prefill_tile_limit || batch.kv_rows <= 0 ||
-        batch.kv_rows > fused_sparse_prefill_shared_kv_limit() || batch.top_k <= 0 ||
-        batch.top_k > max_index_topk || batch.global_rows < 0 ||
-        batch.global_rows > batch.kv_rows || batch.window_first < 0 || batch.query == nullptr ||
-        batch.sink == nullptr || batch.spans == nullptr || batch.selected == nullptr ||
-        batch.rotary == nullptr || batch.kv == nullptr || batch.output.values == nullptr ||
-        batch.output.scales == nullptr || batch.physical_pages <= 0)
+    if (batch.rows <= 0 || batch.rows > fused_sparse_prefill_tile_limit ||
+        !valid_prefill_batch(batch))
         return cudaErrorInvalidValue;
     const uint64_t extent[]{channels, static_cast<uint64_t>(batch.kv_rows)};
     const uint64_t stride[]{channels * sizeof(Bits)};
@@ -665,6 +750,41 @@ cudaError_t fused_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, cudaStre
     const GatherBank bank{nullptr, batch.global_rows, batch.window_first, batch.kv_rows};
     banked_attention<<<batch.rows, threads, sizeof(Tile), stream>>>(input, plan, batch.output, map,
                                                                     bank);
+    return cudaGetLastError();
+}
+
+size_t fast_sparse_prefill_workspace(int32_t rows) {
+    constexpr int32_t tile_limit = 1024;
+    if (rows <= 0 || rows > tile_limit)
+        return 0;
+    constexpr auto row_bytes = (static_cast<size_t>(heads) * channels * sizeof(__nv_bfloat16)) +
+                               sizeof(int64_t) + ((prefill_top_k + 1) * sizeof(int32_t)) +
+                               prefill_scale_groups;
+    return padded_prefill_rows(rows) * row_bytes;
+}
+
+cudaError_t fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
+                                cudaStream_t stream) {
+    constexpr float scale = 0.04419417382415922F;
+    if (fast_sparse_prefill_workspace(batch.rows) == 0 || !valid_prefill_batch(batch) ||
+        batch.scale != scale || batch.source.pages == nullptr || batch.source.global == nullptr ||
+        batch.source.page_rows <= 0 || workspace == nullptr)
+        return cudaErrorInvalidValue;
+    const auto stride = static_cast<int32_t>(padded_prefill_rows(batch.rows));
+    const auto scratch = fast_prefill_scratch(workspace, static_cast<size_t>(stride));
+    prepare_prefill<<<batch.rows, threads, 0, stream>>>(batch, scratch);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess)
+        return status;
+    const MegaPrefill launch{
+        scratch.query,  batch.kv,          scratch.indices, scratch.lengths,
+        batch.sink,     scratch.positions, batch.rotary,    batch.output.values,
+        scratch.scales, nullptr,           nullptr,         batch.rows,
+        batch.kv_rows,  prefill_top_k,     stride,          stream,
+    };
+    if (const auto status = launch_mega_prefill(launch); status != cudaSuccess)
+        return status;
+    unpack_prefill_scales<<<batch.rows, threads, 0, stream>>>(scratch.scales, batch.output.scales,
+                                                              stride);
     return cudaGetLastError();
 }
 }

@@ -344,6 +344,11 @@ struct SglangOpsDeepSeekV41V1 {
     int32_t (*fused_sparse_prefill)(const SglangDeepSeekV41ContextV1* context,
                                     SglangDeepSeekV41PrefillBatchV1 batch, void* stream);
     int32_t (*fused_sparse_prefill_shared_kv_limit)(const SglangDeepSeekV41ContextV1* context);
+    size_t (*fast_sparse_prefill_workspace)(const SglangDeepSeekV41ContextV1* context,
+                                            int32_t rows);
+    int32_t (*fast_sparse_prefill)(const SglangDeepSeekV41ContextV1* context,
+                                   SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
+                                   void* stream);
 };
 
 #endif

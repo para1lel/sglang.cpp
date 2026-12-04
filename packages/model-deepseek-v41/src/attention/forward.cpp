@@ -192,8 +192,18 @@ void TargetAttentionState::attend(const AttentionLayer& attention, const Attenti
                                   cudaStream_t stream) {
     const auto& weights = layers[attention.layer];
     const auto count = batch.count;
-    if (attention.top_k != 0 && indexes_at(attention.layer))
-        select(attention, batch, stream);
+    if (attention.top_k != 0 && indexes_at(attention.layer)) {
+        for (int32_t start = 0; start < count; start += attention_tile_rows) {
+            const auto offset = static_cast<size_t>(start) * bf16_bytes;
+            auto index = batch;
+            index.input = static_cast<const uint8_t*>(batch.input) + (offset * hidden_width);
+            index.query_rank =
+                static_cast<const uint8_t*>(batch.query_rank) + (offset * query_rank);
+            index.row += start;
+            index.count = std::min(attention_tile_rows, count - start);
+            select(attention, index, stream);
+        }
+    }
     if (batch.projected_query == nullptr) {
         check_cuda(
             project_mxfp8(batch.query_rank, weights.query_b, work.query_b.data(), count, stream),
@@ -207,6 +217,26 @@ void* TargetAttentionState::fused_prefill_data(const AttentionPlan& wave,
     if (ratio == 1 && wave.fused_scratch_offset != 0)
         return static_cast<uint8_t*>(tile_scratch.data()) + wave.fused_scratch_offset;
     return fused_kv.data();
+}
+
+bool TargetAttentionState::fast_prefill_fits(const AttentionPlan& wave,
+                                             int32_t rows) const noexcept {
+    if (fast_prefill_tile_bytes == 0)
+        return false;
+    const auto bytes = operators.fast_sparse_prefill_workspace(rows);
+    const auto available =
+        wave.fused_scratch_offset == 0 ? tile_scratch.size() : wave.fused_scratch_offset;
+    return bytes != 0 && bytes <= available;
+}
+
+int32_t
+TargetAttentionState::prefill_attention_tile(const AttentionPlan& wave,
+                                             const AttentionLayer& attention) const noexcept {
+    if (wave.lanes.size() == 1 && wave.fused_kv_rows[1] != 0 && attention.top_k != 0 &&
+        cache_ratio(attention.owner) == 2 &&
+        fast_prefill_fits(wave, attention_projection_wide_rows))
+        return attention_projection_wide_rows;
+    return attention_tile_rows;
 }
 
 void TargetAttentionState::gather_fused_prefill(const AttentionLayer& attention,
@@ -281,6 +311,9 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         } else if (kv_rows != 0 && row < wave.fused_prefill_begin) {
             run_rows = std::min(run_rows, wave.fused_prefill_begin - row);
         }
+        const bool fast = fused && ratio == 1 && fast_prefill_fits(wave, run_rows);
+        if (!fast)
+            run_rows = std::min(run_rows, attention_tile_rows);
         const auto [cache, spans, selected] = records(attention, row);
         const auto offset = static_cast<size_t>(start) * width;
         const auto rope_offset = static_cast<size_t>(row) * rotary_width;
@@ -310,8 +343,10 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
                 page_capacity,
                 scale,
             };
-            check_cuda(operators.fused_sparse_prefill(fused, stream),
-                       "Run banked target sparse prefill");
+            const auto status =
+                fast ? operators.fast_sparse_prefill(fused, tile_scratch.data(), stream)
+                     : operators.fused_sparse_prefill(fused, stream);
+            check_cuda(status, "Run banked target sparse prefill");
         } else if (run != runs.end() && run->wide) {
             check_cuda(operators.wide_sparse_prefill(run_query, weights.sink, spans, selected,
                                                      run_rotary, packed, launch, page_capacity,
@@ -427,9 +462,12 @@ void TargetAttentionState::forward(int32_t layer, AttentionBuffers buffers, cuda
             wide_projection.project(packed_weights.query_b,
                                     {normalized, query, projected_rows, stream});
         }
-        for (int32_t at = 0; at < projected_rows; at += attention_tile_rows) {
+        const auto tile_rows = wide_query && projected_rows == attention_projection_wide_rows
+                                   ? prefill_attention_tile(batch, attention)
+                                   : attention_tile_rows;
+        for (int32_t at = 0; at < projected_rows; at += tile_rows) {
             const auto row_offset = static_cast<size_t>(at) * bf16_bytes;
-            const auto count = std::min(attention_tile_rows, projected_rows - at);
+            const auto count = std::min(tile_rows, projected_rows - at);
             const AttentionTile tile{
                 source + offset + (row_offset * hidden_width),
                 destination + offset + (row_offset * hidden_width),

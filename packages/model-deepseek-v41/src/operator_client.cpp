@@ -286,6 +286,20 @@ cudaError_t Operators::fused_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batc
     return static_cast<cudaError_t>(api_->fused_sparse_prefill(context_, batch, stream));
 }
 
+size_t Operators::fast_sparse_prefill_workspace(int32_t rows) const noexcept {
+    constexpr auto size =
+        offsetof(SglangOpsDeepSeekV41V1, fast_sparse_prefill) + sizeof(api_->fast_sparse_prefill);
+    if (api_->struct_size < size || api_->fast_sparse_prefill_workspace == nullptr ||
+        api_->fast_sparse_prefill == nullptr)
+        return 0;
+    return api_->fast_sparse_prefill_workspace(context_, rows);
+}
+
+cudaError_t Operators::fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
+                                           cudaStream_t stream) const noexcept {
+    return static_cast<cudaError_t>(api_->fast_sparse_prefill(context_, batch, workspace, stream));
+}
+
 cudaError_t Operators::attention_rotary_rows(const int32_t* positions, const float* inv_freq,
                                              float* rotary, int32_t rows,
                                              cudaStream_t stream) const noexcept {

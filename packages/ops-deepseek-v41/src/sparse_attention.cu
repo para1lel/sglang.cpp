@@ -893,9 +893,9 @@ cudaError_t sparse_attention(const void* query, const float* sink, const QuerySp
                         cache.page_rows <= 0))) {
         return cudaErrorInvalidValue;
     }
-    if (rows == single_draft_rows && heads == packed_heads && top_k == 0 && selected == nullptr &&
-        cache.swa_ring != nullptr && cache.swa_chunk != nullptr && cache.global == nullptr &&
-        cache.pages == nullptr && reinterpret_cast<uintptr_t>(query) % alignof(uint4) == 0 &&
+    if (heads == packed_heads && top_k == 0 && selected == nullptr && cache.swa_ring != nullptr &&
+        cache.swa_chunk != nullptr && cache.global == nullptr && cache.pages == nullptr &&
+        reinterpret_cast<uintptr_t>(query) % alignof(uint4) == 0 &&
         reinterpret_cast<uintptr_t>(cache.swa_ring) % alignof(uint2) == 0 &&
         reinterpret_cast<uintptr_t>(cache.swa_chunk) % alignof(uint2) == 0) {
         draft_window_kernel<<<dim3(rows, packed_heads / tile_size), threads, 0, stream>>>(

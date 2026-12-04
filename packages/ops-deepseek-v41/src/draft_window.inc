@@ -1,4 +1,3 @@
-constexpr int32_t single_draft_rows = 5;
 constexpr int32_t vector_elements = sizeof(uint4) / sizeof(uint16_t);
 constexpr int32_t vectors_per_head = head_width / vector_elements;
 

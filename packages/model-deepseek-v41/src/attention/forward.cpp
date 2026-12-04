@@ -488,7 +488,7 @@ void TargetAttentionState::forward(int32_t layer, AttentionBuffers buffers, cuda
     const int32_t top_k =
         owner < 0 ? 0 : std::min(max_index_topk, batch.max_visible[cache_ratio(owner) - 1]);
     const bool write_window = layer != candidate_layer || upper.rows() == 0;
-    const bool retained_pair = decode_graph && (rows == 48 || rows == 96);
+    const bool retained_pair = decode_graph && rows >= 48 && rows <= 96;
     const bool joined =
         write_window && !tiles.compact && (rows <= compact_projection_pair_rows || retained_pair) &&
         (rows >= prefill_projection_min_rows || plan.rows() < prefill_projection_min_rows) &&

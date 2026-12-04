@@ -764,7 +764,7 @@ std::optional<cudaError_t> launch_pair(PrefillInput source, Bf16Projection first
 }
 
 bool retained_pair_width(int rows) {
-    return rows == 48 || rows == 96;
+    return rows >= 48 && rows <= 96;
 }
 
 bool is_qkv_pair(Bf16Projection first, Bf16Projection second) {

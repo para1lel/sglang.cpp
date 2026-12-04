@@ -51,7 +51,7 @@ __device__ __forceinline__ int32_t physical_row(Cache cache, Span span, int32_t 
 }
 
 bool supported(int32_t rows) {
-    return rows == 6 || rows == 12 || rows == 48 || rows == 96;
+    return rows == 6 || rows == 12 || rows == 48 || rows == 64 || rows == 72 || rows == 96;
 }
 
 size_t scratch_bytes(int32_t rows) {
@@ -96,13 +96,15 @@ __device__ __forceinline__ void prepare_query(const uint4* query, const Span* sp
     const auto id = (static_cast<int64_t>(row) * top) + i;
     scratch.global_ids[id] = active ? physical_row(cache, span, selected[id], pages) : -1;
     if (tile == 0 && thread < window) {
-        const int32_t lane = row / lane_rows;
-        const int32_t position = span.swa_first + thread;
-        const int32_t slot = position - spans[int64_t{lane} * lane_rows].swa_first;
-        scratch.window_ids[(static_cast<int64_t>(row) * window) + thread] =
-            active && position < span.swa_end && slot >= 0 && slot < lane_records
-                ? (lane * lane_records) + slot
-                : -1;
+        int32_t index = -1;
+        if (active) {
+            const int32_t lane = row / lane_rows;
+            const int32_t position = span.swa_first + thread;
+            const int32_t slot = position - spans[int64_t{lane} * lane_rows].swa_first;
+            if (position < span.swa_end && slot >= 0 && slot < lane_records)
+                index = (lane * lane_records) + slot;
+        }
+        scratch.window_ids[(static_cast<int64_t>(row) * window) + thread] = index;
     }
     if (tile == 0 && thread == 0)
         scratch.rotary_rows[row] = active ? row : 0;

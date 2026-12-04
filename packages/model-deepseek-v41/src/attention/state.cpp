@@ -14,7 +14,7 @@
 namespace sglang::deepseek_v41 {
 namespace {
 
-constexpr std::array retained_decode_widths{6, 12, 48, 96};
+constexpr std::array retained_decode_widths{6, 12, 48, 64, 72, 96};
 constexpr int32_t retained_page_tokens = 256;
 
 AttentionWeights load_attention(const RankWeights& rank, int32_t layer) {

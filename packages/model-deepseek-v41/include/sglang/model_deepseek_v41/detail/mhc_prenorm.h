@@ -24,10 +24,14 @@ class TargetMhcPrenorm {
                  float* coefficients, int rows, cudaStream_t stream);
     void delayed(const MhcWeights& weights, const MhcPrenormBatch& batch);
     void shifted(const MhcWeights& weights, const MhcPrenormBatch& batch);
+    static bool shifted_post(const MhcWeights& weights, const MhcPrenormBatch& batch,
+                             const void* branch, void* post);
     size_t device_bytes() const noexcept;
 
   private:
     template <int width> void project(const MhcWeights& weights, const MhcPrenormBatch& batch);
+    static size_t wide_partial_count(int rows);
+    void wide_shifted(const MhcWeights& weights, const MhcPrenormBatch& batch);
 
     int device_;
     DeviceBuffer partials_;

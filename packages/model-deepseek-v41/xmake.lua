@@ -18,7 +18,7 @@ target("sglang_deepseek_v41_kernels")
     add_cugencodes("sm_100a")
     add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
                 "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
-    add_files("src/ffn/*.cu|forward.cu", "src/mhc_prenorm.cu", "src/attention/*.cu")
+    add_files("src/ffn/*.cu|forward.cu", "src/mhc_prenorm*.cu", "src/attention/*.cu")
     add_files("src/vision/*.cu")
 target_end()
 

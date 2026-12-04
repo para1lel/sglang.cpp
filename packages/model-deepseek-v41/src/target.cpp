@@ -451,6 +451,17 @@ void RankState::forward_attention(int32_t layer, int32_t count, bool padded) {
 }
 
 void RankState::prepare_ffn(int32_t layer, int32_t count) {
+    const MhcPrenormBatch batch{
+        work.residual.data(),
+        static_cast<const float*>(work.attention_mix.data()),
+        static_cast<float*>(work.ffn_mix.data()),
+        work.input.data(),
+        count,
+        stream.get(),
+    };
+    if (TargetMhcPrenorm::shifted_post(layers[layer].ffn, batch, work.output.data(),
+                                       work.residual.data()))
+        return;
     finish_mhc(work.attention_mix, count, false);
     input_mhc(layers[layer].ffn, false, true, count);
 }

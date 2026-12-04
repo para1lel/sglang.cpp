@@ -34,7 +34,13 @@ Keep every package within the [30,000-line per-plugin limit](development.md#plug
 
 ### Paged index scoring
 
-On supported B200s, layers 2, 8 and 14 can score MXFP4 index keys from KV pages. A paged run contains contiguous prefill rows sharing one page map, including within a mixed wave. Tiles require 32–256 rows, 32 heads, top-k 512, width ≥16,384, 128- or 256-row pages and sufficient existing scratch. Scores accumulate in head order and apply the scale after reduction. Other rows use the existing scorer. [Model run planner](../packages/model-deepseek-v41/src/attention/forward.cpp#L52-L70)<!-- prefix: "PagedIndexRu" --> · [Scorer dispatch](../packages/ops-deepseek-v41/src/index.cu#L586-L616)<!-- prefix: "const bool p" --> · [Device guard](../packages/ops-deepseek-v41/src/index_paged_score.cu#L178-L200)<!-- prefix: "bool paged_i" -->
+On supported B200s, layers 2, 8 and 14 can score MXFP4 index keys from KV pages. A paged run contains contiguous prefill rows sharing one page map, including within a mixed wave. Tiles require 32–256 rows, 32 heads, top-k 512, width ≥16,384, 128- or 256-row pages and sufficient existing scratch. Scores accumulate in head order and apply the scale after reduction. Other rows use the existing scorer. [Model run planner](../packages/model-deepseek-v41/src/attention/forward.cpp#L52-L70)<!-- prefix: "PagedIndexRu" --> · [Scorer dispatch](../packages/ops-deepseek-v41/src/index.cu#L605-L635)<!-- prefix: "const bool p" --> · [Device guard](../packages/ops-deepseek-v41/src/index_paged_score.cu#L178-L200)<!-- prefix: "bool paged_i" -->
+
+### Restricted index scoring
+
+On supported B200s, layers 24, 28, 32 and 36 use the retained candidate roster from layer 20. The restricted path requires 24–144 query rows, 32 heads, top-k 512, 2,048 candidate blocks, 64-key packed subpages, and 128- or 256-row physical pages. It preserves logical index order and chooses the lower logical index at a score tie. Other shapes use the standard scorer and selector. [Restricted dispatch](../packages/ops-deepseek-v41/src/index.cu#L587-L603)<!-- prefix: "const size_t" -->
+
+Query packing, per-call scheduling and BF16 scores share the existing index workspace. The operator reserves 3,391,872 bytes at 48 rows and 6,783,744 bytes at 96 rows for either path. The restricted path adds no persistent allocation or KV cache charge. [Workspace implementation](../packages/ops-deepseek-v41/src/index_restricted.cu#L249-L253)<!-- prefix: "size_t restr" -->
 
 DeepGEMM, CUTLASS and the FlashMLA source used by fused prefill ship notices in `share/licenses/sglang-ops-deepseek-v41`. [License installation](../packages/ops-deepseek-v41/xmake.lua#L42-L45)<!-- prefix: "add_installf" -->
 

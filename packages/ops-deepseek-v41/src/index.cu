@@ -1,5 +1,6 @@
 #include "sglang/ops/deepseek_v41.h"
 #include "sglang/ops/detail/index_paged_score.h"
+#include "sglang/ops/detail/index_restricted.h"
 
 #include <algorithm>
 #include <iostream>
@@ -583,6 +584,24 @@ cudaError_t select_index(const uint8_t* queries, const void* weights, IndexPlan 
           plan.score_stride < plan.candidate_count * candidate_block_width))) {
         return cudaErrorInvalidValue;
     }
+    const size_t score_bytes = static_cast<size_t>(plan.rows) * plan.score_stride * sizeof(float);
+    const bool restricted =
+        scratch_bytes != 0 && plan.candidates != nullptr && plan.paged64_keys != 0 &&
+        plan.physical_page_count > 0 && (plan.page_rows == 128 || plan.page_rows == 256) &&
+        plan.heads == 32 && plan.top_k == 512 && plan.candidate_count == max_candidate_blocks &&
+        plan.score_stride == restricted_width && plan.rows >= 24 && plan.rows <= 144 &&
+        weight_scale == 1.0F / 64.0F &&
+        detail::restricted_index_workspace(plan.rows) <= score_bytes + scratch_bytes &&
+        detail::restricted_index_supported();
+    if (restricted) {
+        static const bool trace = std::getenv("SGLANG_DSV41_INDEX_RESTRICTED_TRACE") != nullptr;
+        if (trace) {
+            std::osyncstream(std::clog) << "dsv41 index restricted rows=" << plan.rows
+                                        << " page_rows=" << plan.page_rows << '\n';
+        }
+        return detail::launch_restricted_index(queries, weights, plan, stream);
+    }
+
     const bool paged =
         scratch_bytes != 0 && plan.physical_map_offset >= 0 && plan.paged64_keys != 0 &&
         plan.physical_page_count > 0 && (plan.page_rows == 128 || plan.page_rows == 256) &&

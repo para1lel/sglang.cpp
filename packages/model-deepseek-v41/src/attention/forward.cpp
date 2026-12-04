@@ -88,10 +88,19 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
         const int32_t limit =
             uses_candidates ? std::min(count - start, range->end - base) : count - start;
         auto max_visible = upper_bound;
+        int32_t physical_map_offset = -1;
         if (!decode_graph) {
             const auto host_spans = std::span(spans.host).subspan(base, limit);
             max_visible =
                 std::ranges::max(host_spans, {}, &QuerySpan::global_visible).global_visible;
+            const auto page_offset = host_spans.front().page_offset;
+            if (!uses_candidates && paged_keys && max_visible >= 16384 && limit >= 32 &&
+                std::ranges::all_of(host_spans, [page_offset](const QuerySpan& span) {
+                    return span.page_offset == page_offset &&
+                           span.attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL;
+                })) {
+                physical_map_offset = page_offset;
+            }
         }
         int32_t* blocks = nullptr;
         if (uses_candidates) {
@@ -115,7 +124,7 @@ void TargetAttentionState::select(const AttentionLayer& attention, const Attenti
             .selection_scratch = nullptr,
             .paged64_keys = static_cast<uint8_t>(paged_keys),
             .physical_page_count = page_capacity,
-            .physical_map_offset = -1,
+            .physical_map_offset = physical_map_offset,
             .max_visible = std::max(1, max_visible),
         };
         const auto offset = static_cast<size_t>(start) * index_heads;

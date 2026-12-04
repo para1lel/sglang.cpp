@@ -1,12 +1,16 @@
 #include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops/detail/index_paged_score.h"
 
 #include <algorithm>
+#include <iostream>
+#include <cstdlib>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <mma.h>
+#include <syncstream>
 
 namespace sglang::deepseek_v41 {
 
@@ -553,8 +557,16 @@ size_t index_selection_scratch_bytes(int32_t max_rows, int32_t max_score_element
            (segments * threads * sizeof(int32_t));
 }
 
-cudaError_t index_select(const uint8_t* queries, const void* weights, IndexPlan plan,
-                         float weight_scale, cudaStream_t stream) {
+namespace {
+
+struct IndexSelectionOptions {
+    float weight_scale;
+    size_t scratch_bytes;
+};
+
+cudaError_t select_index(const uint8_t* queries, const void* weights, IndexPlan plan,
+                         IndexSelectionOptions options, cudaStream_t stream) {
+    const auto [weight_scale, scratch_bytes] = options;
     if (plan.rows == 0) {
         return cudaSuccess;
     }
@@ -571,7 +583,28 @@ cudaError_t index_select(const uint8_t* queries, const void* weights, IndexPlan 
           plan.score_stride < plan.candidate_count * candidate_block_width))) {
         return cudaErrorInvalidValue;
     }
-    if (plan.heads == 32) {
+    const bool paged =
+        scratch_bytes != 0 && plan.physical_map_offset >= 0 && plan.paged64_keys != 0 &&
+        plan.physical_page_count > 0 && (plan.page_rows == 128 || plan.page_rows == 256) &&
+        plan.heads == 32 && plan.top_k == 512 && plan.rows >= 32 && plan.rows <= 256 &&
+        plan.score_stride >= 16384 && plan.candidates == nullptr &&
+        plan.candidate_output == nullptr &&
+        detail::paged_index_score_scratch_bytes(plan.rows, plan.score_stride) <= scratch_bytes &&
+        detail::paged_index_score_supported();
+    if (paged) {
+        const auto status =
+            detail::launch_paged_index_score(queries, weights, plan, weight_scale, stream);
+        if (status != cudaSuccess) {
+            return status;
+        }
+        static const bool trace = std::getenv("SGLANG_DSV41_INDEX_PAGED_TRACE") != nullptr;
+        if (trace) {
+            std::osyncstream(std::clog)
+                << "dsv41 index paged rows=" << plan.rows << " width=" << plan.score_stride
+                << " page_rows=" << plan.page_rows << " scratch="
+                << detail::paged_index_score_scratch_bytes(plan.rows, plan.score_stride) << '\n';
+        }
+    } else if (plan.heads == 32) {
         detail::launch_index_mxfp4(queries, weights, plan, weight_scale, stream);
     } else {
         const dim3 grid(((plan.score_stride - 1) / score_tile) + 1, plan.rows);
@@ -589,6 +622,13 @@ cudaError_t index_select(const uint8_t* queries, const void* weights, IndexPlan 
         status = cudaGetLastError();
     }
     return status;
+}
+
+}
+
+cudaError_t index_select(const uint8_t* queries, const void* weights, IndexPlan plan,
+                         float weight_scale, cudaStream_t stream) {
+    return select_index(queries, weights, plan, {weight_scale, 0}, stream);
 }
 
 size_t index_workspace(int32_t rows, int32_t max_visible, bool restricted) {
@@ -616,6 +656,9 @@ cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, In
     plan.score_stride = scratch.stride;
     plan.scores = static_cast<float*>(workspace);
     plan.selection_scratch = plan.scores + (static_cast<int64_t>(scratch.rows) * scratch.stride);
+    const auto selection_bytes = index_selection_scratch_bytes(
+        plan.rows, static_cast<int32_t>(std::min(static_cast<int64_t>(plan.rows) * scratch.stride,
+                                                 int64_t{score_budget})));
     const auto* head_weights = static_cast<const __nv_bfloat16*>(weights);
     for (int32_t first = 0; first < plan.rows; first += scratch.rows) {
         IndexPlan tile = plan;
@@ -629,8 +672,9 @@ cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, In
             tile.candidate_output += candidate_offset;
         }
         const auto head_offset = static_cast<int64_t>(first) * plan.heads;
-        const auto status = index_select(queries + (head_offset * index_row_bytes),
-                                         head_weights + head_offset, tile, weight_scale, stream);
+        const auto status =
+            select_index(queries + (head_offset * index_row_bytes), head_weights + head_offset,
+                         tile, {weight_scale, selection_bytes}, stream);
         if (status != cudaSuccess) {
             return status;
         }

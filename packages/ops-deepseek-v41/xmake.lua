@@ -12,6 +12,7 @@ target("sglang_ops_deepseek_v41_kernels")
     else
         add_packages("sglang-cutlass-headers")
     end
+    add_packages("sglang-deepgemm-index-headers")
     add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"), {public = true})
     add_rpathdirs(path.join(toolkit, "lib"), {interface = true})
     add_syslinks("cudart", "cuda", {public = true})
@@ -31,6 +32,8 @@ target("sglang-ops-deepseek-v41")
     add_deps("sglang_ops_deepseek_v41_kernels")
     add_files("src/*.cpp")
     add_headerfiles("include/(sglang/ops/*.h)")
+    add_installfiles("licenses/DeepGEMM.LICENSE",
+                     {prefixdir = "share/licenses/sglang-ops-deepseek-v41"})
 target_end()
 
 if os.isfile(path.join(os.scriptdir(), "tests/operator_oracle.cpp")) then

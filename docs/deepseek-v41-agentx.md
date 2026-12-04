@@ -91,17 +91,18 @@ Wait for `server_ready=http://127.0.0.1:8000`. Readiness timeouts are 7,200 seco
 
 ### Start the native arm
 
-Build and install the native Release with standalone CUDA, native NCCL, libjpeg and libpng. Use the pinned CUTLASS archive or extracted headers and a fresh build directory. Pass `--image-codec-prefix` if the codec SDK is outside the system paths. [Native build inputs](../packages/model-deepseek-v41/docs/README.md#build-and-install)
+Build the native Release with standalone CUDA, native NCCL, libjpeg and libpng. The build uses Python 3 to prepare the DeepGEMM header. Use a fresh build directory, pinned CUTLASS headers and the pinned DeepGEMM archive. Pass `--image-codec-prefix` if the codec SDK is outside the system paths. [Native build inputs](../packages/model-deepseek-v41/docs/README.md#build-and-install)
 
 ```bash
 build_dir="$PWD/build/deepseek-v41-agentx"
 install_prefix="$build_dir/install"
 export SGLANG_CUTLASS_ARCHIVE=/absolute/path/to/cutlass-4.9.0dev.tar.gz
+export SGLANG_DEEPGEMM_ARCHIVE=/absolute/path/to/deepgemm-44cba7d28066182852005c59052f035ebc18e211.tar.gz
 bash tools/build.sh --deepseek-v41 --offline --cuda /usr/local/cuda-13.4 \
     --build-dir "$build_dir" --install-dir "$install_prefix"
 ```
 
-Retain the source revision, toolchain versions, CUTLASS source identity, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Write both launcher streams to a new startup log for each launch. [Build and install wrapper](../tools/build.sh#L64-L105)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L69-L84)<!-- prefix: "serve_native" -->
+Retain the source revision, toolchain versions, CUTLASS and DeepGEMM source identities, build output, and resolved dependencies of the installed server and plugins. Use the installed launcher and its adjacent manifest with shared command-line arguments enabled. Run the server on the same four B200 PCI devices in the same rank order as the reference. Write both launcher streams to a new startup log for each launch. [Build and install wrapper](../tools/build.sh#L65-L114)<!-- prefix: "if [[ \"$deep" --> · [Native command receipt](../benchmarks/agentx/serve-deepseek-v41.sh#L69-L84)<!-- prefix: "serve_native" -->
 
 ```bash
 mkdir -p "$PWD/artifacts"

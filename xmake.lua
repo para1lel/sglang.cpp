@@ -93,6 +93,9 @@ if qwen or deepseek then
     includes("core/cuda_rules.lua")
     includes("core/cutlass.lua")
 end
+if deepseek then
+    includes("core/deepgemm-index.lua")
+end
 if qwen then
     if not prefix then
         raise("CUDA inference requires the managed Pixi environment. Configure --qwen=n for CPU.")

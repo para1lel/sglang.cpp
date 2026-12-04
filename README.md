@@ -86,9 +86,10 @@ Use `--gpu-memory-utilization` to set a different fraction. [Native prefix cache
 
 ## Build and serve DeepSeek-V4.1-Flash
 
-Build with XMake, CUDA 13.4, standalone NCCL, pinned CUTLASS headers, and the libpng and libjpeg development libraries. The project host can use its existing Pixi packages for libpng and libjpeg. Use `--image-codec-prefix` if both libraries are installed under a custom prefix. Set `CUDA_ROOT`, `NCCL_ROOT` and `CUTLASS_ROOT` to their installation prefixes. The offline build installs the server, runtime manifest and native plugins together.
+Build with XMake, CUDA 13.4, standalone NCCL, pinned CUTLASS and DeepGEMM, and the libpng and libjpeg development libraries. The build uses Python 3 to prepare the DeepGEMM header. The installed server is Python-free. The project host can use its existing Pixi packages for libpng and libjpeg. Use `--image-codec-prefix` if both libraries are installed under a custom prefix. Set `CUDA_ROOT`, `NCCL_ROOT` and `CUTLASS_ROOT` to their installation prefixes. Set `SGLANG_DEEPGEMM_ARCHIVE` to the pinned archive for offline builds. The build installs the server, runtime manifest and native plugins together. [DeepGEMM archive pin](core/deepgemm-index.lua#L6-L15)<!-- prefix: "local versio" -->
 
 ```bash
+export SGLANG_DEEPGEMM_ARCHIVE=/absolute/path/to/deepgemm-44cba7d28066182852005c59052f035ebc18e211.tar.gz
 bash tools/build.sh --deepseek-v41 --offline \
     --cuda "${CUDA_ROOT:?set the CUDA toolkit prefix}" \
     --nccl-prefix "${NCCL_ROOT:?set the NCCL prefix}" \

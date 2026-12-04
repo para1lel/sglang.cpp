@@ -44,6 +44,14 @@ cudaError_t draft_project_context_kv(const float* input, Matrix weight, void* ou
                                      cudaStream_t stream);
 cudaError_t draft_project_head(const void* input, const void* weight, float* output, int32_t rows,
                                cudaStream_t stream);
+struct DraftHeadProjection {
+    const void* input;
+    const void* weight;
+    float* logits;
+    int32_t rows;
+    int32_t sm_count;
+};
+void draft_project_wide_head(const DraftHeadProjection& batch, cudaStream_t stream);
 cudaError_t draft_markov(const Operators& operators, float* logits, const int32_t* previous,
                          DraftMarkovWeights weights, int32_t rows, cudaStream_t stream);
 cudaError_t draft_sample(float* logits, const DraftDraws* draws, int32_t* tokens, void* scratch,

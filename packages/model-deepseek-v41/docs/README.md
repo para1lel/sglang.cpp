@@ -23,7 +23,7 @@ bash tools/build.sh --deepseek-v41 --offline --cuda /usr/local/cuda-13.4 \
 "$install_prefix/bin/sglang-server" --help
 ```
 
-Keep generated `runtime.json` beside the installed server for default manifest selection. The operator loads separately. Notices install under `share/licenses/sglang-model-deepseek-v41`. [Model notices](../xmake.lua#L54)<!-- prefix: "add_installf" --> · [DeepGEMM license](../../../docs/plugins.md#paged-index-scoring) · [Manifest selection](../../../docs/plugins.md#load-drain-and-update)
+Keep generated `runtime.json` beside the installed server for default manifest selection. The operator loads separately. Notices install under `share/licenses/sglang-model-deepseek-v41`. [Model notices](../xmake.lua#L55)<!-- prefix: "add_installf" --> · [DeepGEMM license](../../../docs/plugins.md#paged-index-scoring) · [Manifest selection](../../../docs/plugins.md#load-drain-and-update)
 
 ## Runtime path
 
@@ -55,9 +55,9 @@ Shifted mHC serves FFN and post-layer-0 attention without Engram. Engram attenti
 
 ### DSpark
 
-Pick the smallest fitting bucket. Conditional attention and vocabulary bodies use live widths. Underfilled compute falls back to eager without conditional capture. Sampling, verification and uncaptured expert exchange use live counts. Batch 1–7-row commits across lanes. At eight or more total rows, their main projection uses packed MXFP8 and reuses the KV scratch. Longer individual commits project separately. All paths write lane-specific rings. [Buckets](../src/dspark/model.cpp#L633-L670)<!-- prefix: "const DraftG" --> · [Verification](../src/dspark/model.cpp#L695-L709)<!-- prefix: "void DraftMo" --> · [Commits](../src/dspark/model.cpp#L257-L344)<!-- prefix: "void DraftMo" -->
+Pick the smallest fitting bucket. Conditional attention and vocabulary bodies use live widths. Underfilled compute falls back to eager without conditional capture. Sampling, verification and uncaptured expert exchange use live counts. Batch 1–7-row commits across lanes. At eight or more total rows, their main projection uses packed MXFP8 and reuses the KV scratch. Longer individual commits project separately. All paths write lane-specific rings. [Buckets](../src/dspark/model.cpp#L648-L685)<!-- prefix: "const DraftG" --> · [Verification](../src/dspark/model.cpp#L710-L724)<!-- prefix: "void DraftMo" --> · [Commits](../src/dspark/model.cpp#L263-L350)<!-- prefix: "void DraftMo" -->
 
-Eligible `wo_a` batches ≥8 reuse 64 MiB/rank and query scratch. Other batches use grouped CUDA. W5 MXFP8 QKV shares quantization and specializes Q-B. Matching MXFP8 shapes use attention output scratch for packed projection at 8–127 rows, sharing Q-A/KV packing through 32 rows. MXFP8 `wo_b` (5,120 × 8,192) uses the query scratch for packed W5, W40 and W80 projections. The 129,280 × 5,120 BF16 vocabulary head produces FP32. One lane uses a five-row warp reduction. Waves of two to 24 lanes use pipelined projection for the 10–120 live rows. Apply previous-token Markov bias before sampling. [Draft projections](../src/dspark/model.cpp#L450-L505)<!-- prefix: "check_cuda(d" --> · [Vocabulary head](../src/dspark/head.cu#L191-L214)<!-- prefix: "cudaError_t " --> · [Proposal order](../src/dspark/model.cpp#L533-L548)<!-- prefix: "void DraftMo" -->
+Eligible `wo_a` batches ≥8 reuse 64 MiB/rank and query scratch. Smaller batches use grouped CUDA. W5 MXFP8 QKV shares quantization and specializes Q-B. Matching MXFP8 shapes use packed projection at 8–127 rows and share Q-A/KV packing through 32. MXFP8 `wo_b` uses query scratch for packed W5, W40 and W80. The BF16 vocabulary head writes FP32. On B200, 40–80 aligned rows use a two-SM tensor core tile without extra workspace. One lane uses a warp reduction. Other widths use pipelined projection. Markov bias precedes sampling. [Draft projections](../src/dspark/model.cpp#L456-L511)<!-- prefix: "check_cuda(d" --> · [Vocabulary head](../src/dspark/wide_head.cu#L32-L55)<!-- prefix: "void draft_p" --> · [Proposal order](../src/dspark/model.cpp#L548-L563)<!-- prefix: "void DraftMo" -->
 
 ## Constraints and failure behavior
 
@@ -79,7 +79,7 @@ Captured B200 DSpark medians fell from 686.163 to 423.798 µs for W5 QKV with bi
 
 Eight paired B200 tapes had retained replay medians of 26.9–29.0 µs. Packed values, scales and log-sum-exp bitwise matched pinned FlashMLA in eager and graph runs. Receipt `artifacts/deepseek-v41-takeover-retained-sparse/retained-4ebbaf29-l3ibYT/final-qualification/direct-replay-4lubp5zj/replay.json`, SHA-256 `6e3d754aea297428cc09e7259bd2da073d3c02bb7967b1c88e76aa4e21b32ea0`.
 
-The installed text build used CUDA 13.4.92, GCC 15.3, Xmake 3.1.2 and NCCL 2.29.2. Startup rejected a missing operator provider. [Fixtures](../tests/production_fixtures.json#L3-L15)<!-- prefix: "\"checkpoint\"" --> · [Target](../xmake.lua#L57-L66)<!-- prefix: "target(\"deep" -->
+The installed text build used CUDA 13.4.92, GCC 15.3, Xmake 3.1.2 and NCCL 2.29.2. Startup rejected a missing operator provider. [Fixtures](../tests/production_fixtures.json#L3-L15)<!-- prefix: "\"checkpoint\"" --> · [Target](../xmake.lua#L58-L67)<!-- prefix: "target(\"deep" -->
 
 ```bash
 python3 -IB packages/model-deepseek-v41/tests/production_oracle.py fixtures

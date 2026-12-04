@@ -19,6 +19,7 @@ target("sglang_deepseek_v41_kernels")
     add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
                 "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
     add_files("src/ffn/*.cu|forward.cu", "src/mhc_prenorm*.cu", "src/attention/*.cu")
+    add_files("src/dspark/wide_head.cu")
     add_files("src/vision/*.cu")
 target_end()
 
@@ -47,7 +48,7 @@ target("sglang-model-deepseek-v41")
     add_files("src/*.cpp", "src/score.cu", "src/attention/*.cpp",
               "src/ordinary_sampling.cu",
               "src/engram/*.cpp", "src/engram/*.cu", "src/ffn/*.cpp", "src/ffn/forward.cu",
-              "src/dspark/*.cpp", "src/dspark/*.cu")
+              "src/dspark/*.cpp", "src/dspark/*.cu|wide_head.cu")
     add_files("src/vision/*.cpp")
     add_headerfiles("../model-qwen/include/(sglang/model_api.h)",
                     "../model-qwen/include/(sglang/model_batch_api.h)")

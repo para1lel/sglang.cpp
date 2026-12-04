@@ -180,6 +180,11 @@ struct DraftModelState {
           }),
           frequencies(device, (rotary_width / 2) * sizeof(float)), context(lanes),
           lane_used(lanes) {
+        cudaDeviceProp properties{};
+        check_cuda(cudaGetDeviceProperties(&properties, device), "Read DSpark device properties");
+        if (properties.major == 10 && properties.minor == 0 &&
+            properties.multiProcessorCount == 148)
+            head_sm_count = properties.multiProcessorCount;
         std::array<float, rotary_width / 2> host{};
         for (size_t index = 0; index < host.size(); ++index) {
             const double exponent = -2.0 * static_cast<double>(index) / rotary_width;
@@ -216,6 +221,7 @@ struct DraftModelState {
     const Operators& operators;
     int32_t device;
     cudaStream_t stream;
+    int32_t head_sm_count = 0;
     FfnWorkspace& ffn;
     const MegaMoeWorkspace* mega_ffn = nullptr;
     const Matrix& embed;
@@ -525,9 +531,18 @@ void DraftModelState::submit_head() const {
     check_cuda(operators.gather_rows(wave.output.data(), as<int32_t>(wave.head_order),
                                      wave.input.data(), rows, hidden_width, stream),
                "order DSpark logits by Markov step");
-    check_cuda(draft_project_head(wave.input.data(), head.data, as<float>(wave.probabilities), rows,
-                                  stream),
-               "project DSpark vocabulary");
+    const auto* input = wave.input.data();
+    auto* logits = as<float>(wave.probabilities);
+    constexpr uintptr_t alignment_mask = 15;
+    const auto addresses = reinterpret_cast<uintptr_t>(input) |
+                           reinterpret_cast<uintptr_t>(head.data) |
+                           reinterpret_cast<uintptr_t>(logits);
+    if (head_sm_count != 0 && rows >= 40 && rows <= 80 && (addresses & alignment_mask) == 0) {
+        draft_project_wide_head({input, head.data, logits, rows, head_sm_count}, stream);
+    } else {
+        check_cuda(draft_project_head(input, head.data, logits, rows, stream),
+                   "project DSpark vocabulary");
+    }
 }
 
 void DraftModelState::submit_markov() const {

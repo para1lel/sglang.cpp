@@ -544,12 +544,7 @@ void reserve_ffn_workspace(FfnWorkspace& ws, const FfnWeights& weights,
     const auto count = static_cast<size_t>(rows);
     const auto slots = count * weights.top_k;
     ws.routing.reserve(device, slots * (sizeof(int32_t) + sizeof(float)));
-    constexpr size_t max_router_splits = 8;
-    const auto logits = weights.router.rows == 384
-                            ? std::max(small_target_gate::scratch_bytes(std::min(rows, 16)),
-                                       target_mega_gate_scratch_bytes(rows))
-                            : count * weights.router.rows * max_router_splits * sizeof(float);
-    ws.logits.reserve(device, logits);
+    reserve_ffn_gate({&weights, &ws, device, nullptr, rows, nullptr, nullptr, nullptr});
 
     const auto chunk = std::min(count, static_cast<size_t>(chunk_rows));
     const auto outgoing = chunk * weights.top_k;
@@ -563,9 +558,14 @@ void reserve_ffn_workspace(FfnWorkspace& ws, const FfnWeights& weights,
     host.plan.prepare(metadata);
 }
 
-void reserve_target_ffn_gate(const FfnRank& rank) {
-    const auto scratch = std::max(small_target_gate::scratch_bytes(std::min(16, rank.rows)),
-                                  target_mega_gate_scratch_bytes(rank.rows));
+void reserve_ffn_gate(const FfnRank& rank) {
+    constexpr size_t max_router_splits = 8;
+    const int experts = rank.weights->router.rows;
+    const auto scratch =
+        experts == 384
+            ? std::max(small_target_gate::scratch_bytes(std::min(rank.rows, 16)),
+                       target_mega_gate_scratch_bytes(rank.rows))
+            : static_cast<size_t>(rank.rows) * experts * max_router_splits * sizeof(float);
     rank.workspace->logits.reserve(rank.device, scratch);
 }
 

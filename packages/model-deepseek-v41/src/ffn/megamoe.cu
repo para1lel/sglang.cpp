@@ -1,3 +1,4 @@
+#include "sglang/model_deepseek_v41/detail/dspark/context_scratch.h"
 #include "sglang/model_deepseek_v41/detail/megamoe.h"
 
 #include <cuda.h>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace sglang::deepseek_v41 {
 namespace {
@@ -19,7 +21,9 @@ constexpr int intermediate = 2304;
 constexpr int capacity = 1920;
 constexpr int sm_count = target_mega_sms;
 constexpr int target_experts = 384;
-constexpr int top_k = 6;
+constexpr int target_top_k = 6;
+constexpr int draft_experts = 128;
+constexpr int draft_top_k = 3;
 static_assert(capacity % dg::layout::kLCMCandidateBlockM == 0);
 constexpr float swiglu_limit = 10.F;
 constexpr int shared_scales = dg::layout::get_num_max_shared_sf_tokens(capacity);
@@ -42,8 +46,8 @@ constexpr std::array tiles{
     Tile{192, 32, 32, 256, 6, 221572}, Tile{240, 24, 8, 256, 6, 229508},
 };
 
-size_t select_tile(int rows) {
-    const float expected = static_cast<float>(rows * top_k) / target_experts;
+template <int Experts, int TopK> size_t select_tile(int rows) {
+    const float expected = static_cast<float>(rows * TopK) / Experts;
     if (expected <= 24.F)
         return expected <= 10.F ? 0 : 1;
     const float covered = expected + std::sqrt(expected);
@@ -90,10 +94,6 @@ template <int Experts, int TopK> dg::layout::MegaMoEBuffer model_layout(void* ba
         true,
         1,
     };
-}
-
-dg::layout::MegaMoEBuffer layout(void* base) {
-    return model_layout<target_experts, top_k>(base);
 }
 
 template <size_t Rank>
@@ -276,23 +276,28 @@ std::array<CUtensorMap, 18> maps(const MegaMoeWeights& weights,
     };
 }
 
-template <size_t Index> constexpr auto mega_kernel() {
-    constexpr int ring = ring_tokens<target_experts, top_k>();
+template <int Experts, int TopK, size_t Index> constexpr auto mega_kernel() {
+    constexpr int ring = ring_tokens<Experts, TopK>();
     constexpr Tile tile = tiles[Index];
     return dg::sm100_fp8_fp4_mega_moe_impl<
-        capacity, hidden_width, intermediate, target_experts, 1, top_k, tile.rows, 128, 128,
-        tile.store_l1, tile.store_l2, tile.scale_rows, 128, ring, scale_ring_tokens(ring),
-        tile.stages, hidden_width, 128, 128, 256, sm_count, dep_ranks, swiglu_limit, false, 1.F,
-        0.F, true, cutlass::detail::float_e2m1_unpacksmem_t>;
+        capacity, hidden_width, intermediate, Experts, 1, TopK, tile.rows, 128, 128, tile.store_l1,
+        tile.store_l2, tile.scale_rows, 128, ring, scale_ring_tokens(ring), tile.stages,
+        hidden_width, 128, 128, 256, sm_count, dep_ranks, swiglu_limit, false, 1.F, 0.F, true,
+        cutlass::detail::float_e2m1_unpacksmem_t>;
 }
 
-constexpr std::array kernels{
-    mega_kernel<0>(), mega_kernel<1>(), mega_kernel<2>(),
-    mega_kernel<3>(), mega_kernel<4>(), mega_kernel<5>(),
-};
+template <int Experts, int TopK, size_t... Index>
+constexpr auto mega_kernels([[maybe_unused]] std::index_sequence<Index...> indices) {
+    return std::array{mega_kernel<Experts, TopK, Index>()...};
+}
 
+template <int Experts, int TopK>
+constexpr auto kernels = mega_kernels<Experts, TopK>(std::make_index_sequence<tiles.size()>{});
+
+template <typename Kernel>
 void launch(const FfnRank& rank, const RankBuffer& buffer, const std::array<CUtensorMap, 18>& m,
-            const dg::layout::SymBuffer<dep_ranks>& peers, TokenSlice slice, size_t tile) {
+            const dg::layout::SymBuffer<dep_ranks>& peers, TokenSlice slice, size_t tile,
+            Kernel kernel) {
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeClusterDimension;
     attr.val.clusterDim = {2, 1, 1};
@@ -306,7 +311,7 @@ void launch(const FfnRank& rank, const RankBuffer& buffer, const std::array<CUte
     auto* output = static_cast<__nv_bfloat16*>(rank.output);
     if (slice.rows != 0)
         output += static_cast<size_t>(slice.start) * hidden_width;
-    check_cuda(cudaLaunchKernelEx(&config, kernels[tile], static_cast<void*>(output),
+    check_cuda(cudaLaunchKernelEx(&config, kernel, static_cast<void*>(output),
                                   static_cast<int*>(nullptr), slice.rows, peers, m[0], m[1], m[2],
                                   m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
                                   m[13], m[14], m[15], m[16], m[17],
@@ -341,14 +346,13 @@ void prepare_buffer(int device, cudaStream_t stream, RankBuffer& buffer, size_t 
                "Initialize DeepSeek MegaMoE workspace");
 }
 
-void configure_megamoe(int device) {
-    const DeviceGuard guard(device);
-    for (size_t i = 0; i < kernels.size(); ++i)
-        check_cuda(cudaFuncSetAttribute(kernels[i], cudaFuncAttributeMaxDynamicSharedMemorySize,
+template <int Experts, int TopK> void configure_megamoe() {
+    for (size_t i = 0; i < tiles.size(); ++i)
+        check_cuda(cudaFuncSetAttribute(kernels<Experts, TopK>[i],
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         tiles[i].shared_bytes),
-                   "Configure DeepSeek MegaMoE target kernel");
+                   "Configure DeepSeek MegaMoE kernel");
 }
-
 }
 
 MegaMoeWeights::MegaMoeWeights(int device, int local_experts)
@@ -371,7 +375,12 @@ const DeviceBuffer& MegaMoeWeights::data(bool shared) const noexcept {
 }
 
 bool MegaMoeWeights::complete() const noexcept {
-    return uploaded_.all();
+    const size_t slots = 3 * (static_cast<size_t>(experts_) + 1);
+    for (size_t slot = 0; slot < slots; ++slot) {
+        if (!uploaded_[slot])
+            return false;
+    }
+    return true;
 }
 
 void MegaMoeWeights::upload(DeviceBuffer& staging, int expert, ExpertProjection projection,
@@ -411,44 +420,68 @@ class MegaMoeWorkspace::State {
   public:
     std::array<RankBuffer, dep_ranks> buffers;
     using LayerMaps = std::array<std::array<std::array<CUtensorMap, 18>, dep_ranks>, tiles.size()>;
-    std::array<LayerMaps, target_layers> descriptors{};
+    template <int Experts, int TopK>
+    void bind(LayerMaps& descriptors, const std::array<const MegaMoeWeights*, dep_ranks>& weights,
+              const std::array<int, dep_ranks>& devices) const;
+    template <int Experts, int TopK>
+    void forward(const LayerMaps& descriptors, const std::array<FfnRank, dep_ranks>& ranks) const;
+
+    std::array<LayerMaps, target_layers> target_maps{};
+    std::array<LayerMaps, detail::draft_layers> draft_maps{};
+    std::array<cudaStream_t, dep_ranks> streams{};
     std::array<int64_t, dep_ranks> pointers{};
 };
 
 MegaMoeWorkspace::MegaMoeWorkspace(const std::array<int, dep_ranks>& devices,
-                                   const std::array<cudaStream_t, dep_ranks>& streams)
+                                   const std::array<cudaStream_t, dep_ranks>& streams,
+                                   bool use_draft)
     : state_(std::make_unique<State>()) {
     std::array<uint8_t, 512> domains{};
     for (size_t sm = 0; sm < domains.size(); ++sm)
         domains[sm] = (sm / 2) % 2;
-    const auto bytes = layout(nullptr).get_num_bytes();
+    const auto bytes = model_layout<target_experts, target_top_k>(nullptr).get_num_bytes();
+    if (use_draft && model_layout<draft_experts, draft_top_k>(nullptr).get_num_bytes() > bytes)
+        throw std::logic_error("DSpark MegaMoE layout exceeds target arena");
+    state_->streams = streams;
     for (int i = 0; i < dep_ranks; ++i) {
         const DeviceGuard guard(devices[i]);
-        configure_megamoe(devices[i]);
+        configure_megamoe<target_experts, target_top_k>();
+        if (use_draft)
+            configure_megamoe<draft_experts, draft_top_k>();
         auto& buffer = state_->buffers[i];
         prepare_buffer(devices[i], streams[i], buffer, bytes, domains);
         state_->pointers[i] = reinterpret_cast<int64_t>(buffer.data.data());
     }
 }
 
-void MegaMoeWorkspace::bind(int layer, const std::array<const MegaMoeWeights*, dep_ranks>& weights,
-                            const std::array<int, dep_ranks>& devices) {
-    auto& descriptors = state_->descriptors.at(layer);
+template <int Experts, int TopK>
+void MegaMoeWorkspace::State::bind(LayerMaps& descriptors,
+                                   const std::array<const MegaMoeWeights*, dep_ranks>& weights,
+                                   const std::array<int, dep_ranks>& devices) const {
     for (int i = 0; i < dep_ranks; ++i) {
-        if (weights[i] == nullptr || !weights[i]->complete())
-            throw std::runtime_error("Incomplete DeepSeek MegaMoE target weights");
+        if (weights[i] == nullptr || weights[i]->experts() != Experts / dep_ranks ||
+            !weights[i]->complete())
+            throw std::runtime_error("Incomplete DeepSeek MegaMoE weights");
         const DeviceGuard guard(devices[i]);
-        const auto& buffer = state_->buffers[i];
+        const auto layout = model_layout<Experts, TopK>(buffers[i].data.data());
         for (size_t tile = 0; tile < tiles.size(); ++tile)
-            descriptors[tile][i] = maps(*weights[i], layout(buffer.data.data()), tiles[tile]);
+            descriptors[tile][i] = maps(*weights[i], layout, tiles[tile]);
     }
+}
+
+void MegaMoeWorkspace::bind(int layer, const std::array<const MegaMoeWeights*, dep_ranks>& weights,
+                            const std::array<int, dep_ranks>& devices, MegaMoePass pass) {
+    if (pass == MegaMoePass::draft)
+        state_->bind<draft_experts, draft_top_k>(state_->draft_maps.at(layer), weights, devices);
+    else
+        state_->bind<target_experts, target_top_k>(state_->target_maps.at(layer), weights, devices);
 }
 
 void MegaMoeWorkspace::reserve_routes(const FfnRank& rank) {
     const DeviceGuard guard(rank.device);
     const auto slots = static_cast<size_t>(rank.rows) * rank.weights->top_k;
     rank.workspace->routing.reserve(rank.device, slots * (sizeof(int32_t) + sizeof(float)));
-    reserve_target_ffn_gate(rank);
+    reserve_ffn_gate(rank);
 }
 
 MegaMoeWorkspace::~MegaMoeWorkspace() = default;
@@ -460,17 +493,20 @@ size_t MegaMoeWorkspace::bytes() const noexcept {
     return bytes;
 }
 
-void MegaMoeWorkspace::forward(int layer, const std::array<FfnRank, dep_ranks>& ranks) const {
-    const auto& descriptors = state_->descriptors.at(layer);
+template <int Experts, int TopK>
+void MegaMoeWorkspace::State::forward(const LayerMaps& descriptors,
+                                      const std::array<FfnRank, dep_ranks>& ranks) const {
     std::array<FfnRoutes, dep_ranks> routes{};
     int largest = 0;
     for (int i = 0; i < dep_ranks; ++i) {
         const auto& rank = ranks[i];
+        if (rank.stream != streams[i])
+            throw std::logic_error("DeepSeek MegaMoE arena requires a single stream per rank");
         largest = std::max(largest, rank.rows);
         if (rank.rows != 0) {
             const DeviceGuard guard(rank.device);
             auto* ids = static_cast<int32_t*>(rank.workspace->routing.data());
-            const auto slots = static_cast<size_t>(rank.rows) * top_k;
+            const auto slots = static_cast<size_t>(rank.rows) * TopK;
             routes[i] = {ids, reinterpret_cast<float*>(ids + slots)};
             launch_ffn_gate(rank, routes[i]);
         }
@@ -479,7 +515,7 @@ void MegaMoeWorkspace::forward(int layer, const std::array<FfnRank, dep_ranks>& 
         int rows = 0;
         for (const auto& rank : ranks)
             rows += std::clamp(rank.rows - start, 0, capacity);
-        const size_t tile = select_tile(rows);
+        const size_t tile = select_tile<Experts, TopK>(rows);
         const int block = tiles[tile].rows;
         for (int i = 0; i < dep_ranks; ++i) {
             const auto& rank = ranks[i];
@@ -487,18 +523,25 @@ void MegaMoeWorkspace::forward(int layer, const std::array<FfnRank, dep_ranks>& 
             if (local == 0)
                 continue;
             const DeviceGuard guard(rank.device);
-            stage(rank, layout(state_->buffers[i].data.data()), {start, local, block}, routes[i]);
+            stage(rank, model_layout<Experts, TopK>(buffers[i].data.data()), {start, local, block},
+                  routes[i]);
         }
         for (int i = 0; i < dep_ranks; ++i) {
             const auto& rank = ranks[i];
             const int local = std::clamp(rank.rows - start, 0, capacity);
             const DeviceGuard guard(rank.device);
-            const dg::layout::SymBuffer<dep_ranks> peers(state_->pointers,
-                                                         static_cast<uint32_t>(i));
-            launch(rank, state_->buffers[i], descriptors[tile][i], peers, {start, local, block},
-                   tile);
+            const dg::layout::SymBuffer<dep_ranks> peers(pointers, static_cast<uint32_t>(i));
+            launch(rank, buffers[i], descriptors[tile][i], peers, {start, local, block}, tile,
+                   kernels<Experts, TopK>[tile]);
         }
     }
 }
 
+void MegaMoeWorkspace::forward(int layer, const std::array<FfnRank, dep_ranks>& ranks,
+                               MegaMoePass pass) const {
+    if (pass == MegaMoePass::draft)
+        state_->forward<draft_experts, draft_top_k>(state_->draft_maps.at(layer), ranks);
+    else
+        state_->forward<target_experts, target_top_k>(state_->target_maps.at(layer), ranks);
+}
 }

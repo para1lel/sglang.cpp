@@ -10,6 +10,7 @@ namespace sglang::deepseek_v41 {
 
 struct FfnWorkspace;
 struct DraftModelState;
+class MegaMoeWorkspace;
 class Operators;
 
 struct DraftContext {
@@ -70,6 +71,8 @@ class DraftModel {
     size_t window_bytes() const noexcept;
     void prepare_graphs();
     DraftGraphStats graph_stats() const noexcept;
+    static void bind_ffn(MegaMoeWorkspace& workspace,
+                         const std::array<DraftModel*, dep_ranks>& ranks);
     static std::array<std::vector<DraftTokens>, dep_ranks>
     propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
                  const std::array<DraftModel*, dep_ranks>& ranks,

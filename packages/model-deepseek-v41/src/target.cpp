@@ -724,12 +724,18 @@ TargetState::TargetState(const Checkpoint& checkpoint, const Tokenizer& tokenize
     engram = std::make_unique<Engram>(operators, tokenizer, weights, devices, layout.max_rows, api,
                                       group);
     if (checkpoint.target_ffn() == TargetFfn::mega_moe) {
-        mega_ffn = std::make_unique<MegaMoeWorkspace>(devices, streams);
+        mega_ffn = std::make_unique<MegaMoeWorkspace>(devices, streams, layout.draft);
         for (int layer = 0; layer < target_layers; ++layer) {
             std::array<const MegaMoeWeights*, dep_ranks> packed{};
             for (int rank = 0; rank < dep_ranks; ++rank)
                 packed[rank] = ranks[rank]->layers[layer].weights.packed;
             mega_ffn->bind(layer, packed, devices);
+        }
+        if (layout.draft) {
+            std::array<DraftModel*, dep_ranks> drafts{};
+            for (int i = 0; i < dep_ranks; ++i)
+                drafts[i] = ranks[i]->draft.get();
+            DraftModel::bind_ffn(*mega_ffn, drafts);
         }
     }
 }

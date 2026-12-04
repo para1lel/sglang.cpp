@@ -4,7 +4,7 @@
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| FFN | Select the router from the expert count and live rank width. | [Dispatch](../src/ffn/forward.cu#L572-L588)<!-- prefix: "void launch_" --> |
+| FFN | Select the router from the expert count and live rank width. | [Dispatch](../src/ffn/forward.cu#L572-L589)<!-- prefix: "void launch_" --> |
 | Narrow target router | Write six expert IDs and six FP32 weights per live row. | [Launch](../src/ffn/small_target_gate.cu#L437-L468)<!-- prefix: "switch (rows" --> |
 
 ## Runtime path
@@ -13,7 +13,7 @@ At six live rows, the 384-expert target router stages BF16 projection tiles and 
 
 ## Constraints and failure behavior
 
-The staged projection and parallel selector require exactly six live rows on the rank. Other widths and the draft model follow their configured router dispatch. The FFN reports launch errors through its CUDA error handler. [Dispatch and error handling](../src/ffn/forward.cu#L575-L588)<!-- prefix: "if (weights." -->
+The staged projection and parallel selector require exactly six live rows on the rank. Other widths and the draft model follow their configured router dispatch. The FFN reports launch errors through its CUDA error handler. [Dispatch and error handling](../src/ffn/forward.cu#L575-L589)<!-- prefix: "if (weights." -->
 
 ## Verification
 

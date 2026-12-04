@@ -74,7 +74,7 @@ struct FfnRoutes {
 };
 
 void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes);
-void reserve_target_ffn_gate(const FfnRank& rank);
+void reserve_ffn_gate(const FfnRank& rank);
 
 FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank,
                     const Operators* operators = nullptr);

@@ -14,6 +14,7 @@ inline constexpr int target_mega_sms = 148;
 TargetFfn select_target_ffn(const std::array<int, dep_ranks>& devices);
 
 enum class ExpertProjection { gate, up, down };
+enum class MegaMoePass { target, draft };
 
 class MegaMoeWeights {
   public:
@@ -36,7 +37,7 @@ class MegaMoeWeights {
 class MegaMoeWorkspace {
   public:
     MegaMoeWorkspace(const std::array<int, dep_ranks>& devices,
-                     const std::array<cudaStream_t, dep_ranks>& streams);
+                     const std::array<cudaStream_t, dep_ranks>& streams, bool use_draft);
     ~MegaMoeWorkspace();
     MegaMoeWorkspace(const MegaMoeWorkspace&) = delete;
     MegaMoeWorkspace& operator=(const MegaMoeWorkspace&) = delete;
@@ -45,8 +46,9 @@ class MegaMoeWorkspace {
 
     size_t bytes() const noexcept;
     void bind(int layer, const std::array<const MegaMoeWeights*, dep_ranks>& weights,
-              const std::array<int, dep_ranks>& devices);
-    void forward(int layer, const std::array<FfnRank, dep_ranks>& ranks) const;
+              const std::array<int, dep_ranks>& devices, MegaMoePass pass = MegaMoePass::target);
+    void forward(int layer, const std::array<FfnRank, dep_ranks>& ranks,
+                 MegaMoePass pass = MegaMoePass::target) const;
     static void reserve_routes(const FfnRank& rank);
 
   private:

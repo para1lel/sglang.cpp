@@ -228,11 +228,13 @@ int expert_index(std::string_view name) {
 struct PackedExpertCopy {
     std::string_view layer;
     int local_expert;
+    int local_experts;
     ExpertProjection projection;
 };
 
-std::optional<PackedExpertCopy> target_expert(std::string_view name, int expert) {
-    if (!name.starts_with("layers.") || !name.ends_with(".weight"))
+std::optional<PackedExpertCopy> packed_expert(std::string_view name, int expert,
+                                              int local_experts) {
+    if ((!name.starts_with("layers.") && !name.starts_with("mtp.")) || !name.ends_with(".weight"))
         return {};
     const auto suffix = name.find(".ffn.");
     if (suffix == std::string_view::npos ||
@@ -246,8 +248,13 @@ std::optional<PackedExpertCopy> target_expert(std::string_view name, int expert)
     else if (name.ends_with(".w2.weight"))
         projection = ExpertProjection::down;
     else
-        throw std::invalid_argument("Invalid packed target expert: " + std::string(name));
-    return PackedExpertCopy{name.substr(0, suffix), expert < 0 ? -1 : expert % 96, projection};
+        throw std::invalid_argument("Invalid packed DeepSeek expert: " + std::string(name));
+    return PackedExpertCopy{
+        name.substr(0, suffix),
+        expert < 0 ? -1 : expert % local_experts,
+        local_experts,
+        projection,
+    };
 }
 
 WeightFormat weight_format(std::string_view dtype, const std::string& name) {
@@ -384,9 +391,9 @@ void plan_tensor(ShardTransfer& transfer, const json::Object& header, const std:
     const auto [prepared_data, prepared_scales] =
         reorder_output_tiles(transfer, name, weight, format, prepared, scale.data);
     const int expert = expert_index(name);
-    const auto packed =
-        target_ffn == TargetFfn::mega_moe ? target_expert(name, expert) : std::nullopt;
     const int experts = (name.starts_with("mtp.") ? 128 : 384) / dep_ranks;
+    const auto packed =
+        target_ffn == TargetFfn::mega_moe ? packed_expert(name, expert, experts) : std::nullopt;
     const int owner = expert < 0 ? -1 : expert / experts;
     const int cols = format == WeightFormat::mxfp4 ? weight.cols * 2 : weight.cols;
     if (packed) {
@@ -521,8 +528,8 @@ Checkpoint::Checkpoint(const std::filesystem::path& directory,
             for (const auto& copy : plan.tensors) {
                 if (copy.packed) {
                     const auto& expert = *copy.packed;
-                    const auto [bank, inserted] =
-                        storage.packed.try_emplace(std::string(expert.layer), storage.device, 96);
+                    const auto [bank, inserted] = storage.packed.try_emplace(
+                        std::string(expert.layer), storage.device, expert.local_experts);
                     if (inserted)
                         storage.bytes += bank->second.bytes();
                     bank->second.upload(pack_staging[rank], expert.local_expert, expert.projection,

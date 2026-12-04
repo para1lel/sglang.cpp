@@ -5,6 +5,8 @@
 #include "sglang/model_deepseek_v41/detail/dspark/context_scratch.h"
 #include "sglang/model_deepseek_v41/detail/dspark/device_verifier.h"
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
+#include "sglang/model_deepseek_v41/detail/dspark/wave_scratch.h"
+#include "sglang/model_deepseek_v41/detail/megamoe.h"
 #include "sglang/model_deepseek_v41/detail/runtime.h"
 #include "sglang/model_deepseek_v41/device.h"
 #include "sglang/model_deepseek_v41/dspark/graph.h"
@@ -22,10 +24,10 @@ namespace {
 using detail::bf16_bytes;
 using detail::ContextScratch;
 using detail::draft_layers;
+using detail::WaveScratch;
 
 constexpr int32_t draft_noise = 128799;
-constexpr int32_t query_rank = 1280;
-constexpr int32_t heads = 64;
+constexpr int32_t heads = WaveScratch::heads;
 constexpr int32_t rotary_width = 64;
 static_assert(draft_output_width * sizeof(float) <= bf16_bytes * heads * head_width);
 constexpr float softmax_scale = 0.0441941738F;
@@ -94,65 +96,6 @@ struct ContextRange {
                ((anchor == 0 && end < 0) ||
                 (end == anchor && first <= std::max(0, anchor - draft_window)));
     }
-};
-
-struct WaveScratch {
-    void reserve(int32_t device, size_t requests) {
-        const size_t rows = requests * draft_block_size;
-        const size_t hidden_bytes = rows * hidden_width * bf16_bytes;
-        draws.reserve(device, requests * sizeof(DraftDraws));
-        anchors.reserve(device, requests * sizeof(int32_t));
-        input_ids.reserve(device, rows * sizeof(int32_t));
-        positions.reserve(device, rows * sizeof(int32_t));
-        spans.reserve(device, rows * sizeof(QuerySpan));
-        head_order.reserve(device, rows * sizeof(int32_t));
-        proposals.reserve(device, rows * sizeof(int32_t));
-        input.reserve(device, hidden_bytes);
-        output.reserve(device, hidden_bytes);
-        residual.reserve(device, hidden_bytes * hc_streams);
-        pre.reserve(device, rows * hc_coefficients * sizeof(float));
-        mix.reserve(device, rows * hc_coefficients * sizeof(float));
-        query_latent.reserve(device, rows * query_rank * bf16_bytes);
-        query.reserve(device, rows * heads * head_width * bf16_bytes);
-        attended.reserve(device, rows * heads * head_width * bf16_bytes);
-        kv.reserve(device, rows * head_width * bf16_bytes);
-        packed.reserve(device, rows * swa_row_bytes);
-        grouped_output.reserve(device, rows * draft_output_width * bf16_bytes);
-        probabilities.reserve(device, rows * vocabulary * sizeof(float));
-        if (rows >= expert_tensor_min_rows) {
-            const size_t elements = size_t{draft_output_width} * draft_output_reduction;
-            grouped_weight.reserve(device, elements * bf16_bytes);
-        }
-    }
-
-    size_t device_bytes() const noexcept {
-        return draws.size() + anchors.size() + input_ids.size() + positions.size() + spans.size() +
-               head_order.size() + proposals.size() + input.size() + output.size() +
-               residual.size() + pre.size() + mix.size() + query_latent.size() + query.size() +
-               attended.size() + kv.size() + packed.size() + grouped_output.size() +
-               probabilities.size() + grouped_weight.size();
-    }
-
-    DeviceBuffer draws;
-    DeviceBuffer anchors;
-    DeviceBuffer input_ids;
-    DeviceBuffer positions;
-    DeviceBuffer spans;
-    DeviceBuffer head_order;
-    DeviceBuffer proposals;
-    DeviceBuffer input;
-    DeviceBuffer output;
-    DeviceBuffer residual;
-    DeviceBuffer pre;
-    DeviceBuffer mix;
-    DeviceBuffer query_latent;
-    DeviceBuffer query;
-    DeviceBuffer attended;
-    DeviceBuffer kv;
-    DeviceBuffer packed;
-    DeviceBuffer grouped_output;
-    DeviceBuffer grouped_weight;
-    DeviceBuffer probabilities;
 };
 
 template <class T> class PinnedBuffer {
@@ -274,6 +217,7 @@ struct DraftModelState {
     int32_t device;
     cudaStream_t stream;
     FfnWorkspace& ffn;
+    const MegaMoeWorkspace* mega_ffn = nullptr;
     const Matrix& embed;
     const Matrix& head;
     const Matrix& main_projection;
@@ -835,9 +779,22 @@ void DraftModel::reserve_workspace() {
     state_->context_work.reserve(state_->device, rows, true);
     state_->wave.reserve(state_->device, lanes);
     state_->verification.reserve(state_->device, lanes);
-    sglang::deepseek_v41::reserve_ffn_workspace(
-        state_->ffn, state_->stages.front().ffn,
-        {state_->device, static_cast<int32_t>(lanes) * draft_block_size});
+    const auto& weights = state_->stages.front().ffn;
+    const int32_t ffn_rows = static_cast<int32_t>(lanes) * draft_block_size;
+    if (state_->mega_ffn != nullptr) {
+        MegaMoeWorkspace::reserve_routes({
+            &weights,
+            &state_->ffn,
+            state_->device,
+            state_->stream,
+            ffn_rows,
+            nullptr,
+            nullptr,
+            &state_->operators,
+        });
+    } else {
+        reserve_ffn_workspace(state_->ffn, weights, {state_->device, ffn_rows});
+    }
 }
 
 size_t DraftModel::window_bytes() const noexcept {
@@ -864,6 +821,21 @@ size_t DraftModel::device_bytes() const noexcept {
         bytes += stage.ring.size() + stage.ffn.routed.size();
     }
     return bytes;
+}
+
+void DraftModel::bind_ffn(MegaMoeWorkspace& workspace,
+                          const std::array<DraftModel*, dep_ranks>& ranks) {
+    std::array<int, dep_ranks> devices{};
+    for (int rank = 0; rank < dep_ranks; ++rank) {
+        ranks[rank]->state_->mega_ffn = &workspace;
+        devices[rank] = ranks[rank]->state_->device;
+    }
+    for (int layer = 0; layer < draft_layers; ++layer) {
+        std::array<const MegaMoeWeights*, dep_ranks> packed{};
+        for (int rank = 0; rank < dep_ranks; ++rank)
+            packed[rank] = ranks[rank]->state_->stages[layer].ffn.packed;
+        workspace.bind(layer, packed, devices, MegaMoePass::draft);
+    }
 }
 
 std::array<std::vector<DraftTokens>, dep_ranks>
@@ -908,7 +880,10 @@ DraftModel::propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
                 &state.operators,
             };
         }
-        forward_ffn(dep, group, submissions);
+        if (const auto* mega_ffn = ranks.front()->state_->mega_ffn)
+            mega_ffn->forward(layer, submissions, MegaMoePass::draft);
+        else
+            forward_ffn(dep, group, submissions);
     }
     for (auto* draft : ranks) {
         auto& state = *draft->state_;

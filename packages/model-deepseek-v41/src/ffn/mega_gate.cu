@@ -177,6 +177,32 @@ __device__ void run(Stage (&buffers)[stages], const Barriers (&barriers)[stages]
     }
 }
 
+constexpr int natural_splits = 8;
+
+__device__ void run_natural(Stage (&buffers)[stages], const Barriers (&barriers)[stages],
+                            const Maps& maps, TileAllocation tile) {
+    constexpr int count = hidden / (natural_splits * depth);
+    const int start = tile.origin.split * count * depth;
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < count; ++i) {
+            const int slot = i % stages;
+            if (i >= stages) {
+                wait_for(&barriers[slot].mma, ((i / stages) - 1) % 2);
+            }
+            load(buffers[slot], maps, tile.origin, start + (i * depth), barriers[slot]);
+        }
+    } else if (threadIdx.x == warp) {
+        for (int i = 0; i < count; ++i) {
+            const int slot = i % stages;
+            wait_for(&barriers[slot].load, (i / stages) % 2);
+            multiply(buffers[slot], tile.tmem, i != 0, barriers[slot]);
+        }
+        for (const auto& barrier : barriers) {
+            wait_for(&barrier.mma, ((count / stages) - 1) % 2);
+        }
+    }
+}
+
 __device__ void store(float* scores, TileAllocation tile, ScoreLayout layout) {
     unsigned values[rows_per_tile];
     const auto address = tile.tmem + ((threadIdx.x / warp) << 21);
@@ -195,6 +221,7 @@ __device__ void store(float* scores, TileAllocation tile, ScoreLayout layout) {
     }
 }
 
+template <bool Natural = false>
 __global__ __launch_bounds__(threads) void gate_scores(const __grid_constant__ Maps maps,
                                                        float* scores, ScoreLayout layout) {
     const Tile tile{
@@ -217,7 +244,9 @@ __global__ __launch_bounds__(threads) void gate_scores(const __grid_constant__ M
         cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if constexpr (Natural) {
+        run_natural(buffers, barriers, maps, {tile, tmem});
+    } else if (threadIdx.x == 0) {
         run(buffers, barriers, maps, {tile, tmem}, layout);
     }
     cuda::ptx::tcgen05_fence_before_thread_sync();
@@ -304,6 +333,117 @@ __global__ void gate_select(SelectionInput input, MegaGateOutput output) {
     }
 }
 
+constexpr int natural_experts = 384;
+constexpr int natural_top_k = 6;
+constexpr unsigned full_warp = 0xffffffffU;
+
+struct RankedExpert {
+    unsigned key;
+    int expert;
+    float weight;
+};
+
+__device__ unsigned score_key(float score) {
+    const unsigned bits = __float_as_uint(score == 0.F ? 0.F : score);
+    return bits ^ ((bits & 0x80000000U) != 0 ? full_warp : 0x80000000U);
+}
+
+__device__ int best_expert(RankedExpert local) {
+    const unsigned maximum = __reduce_max_sync(full_warp, local.key);
+    return __reduce_min_sync(full_warp, local.key == maximum ? local.expert : natural_experts);
+}
+
+__device__ __forceinline__ RankedExpert rank_expert(const float* source, int expert,
+                                                    const float* bias) {
+    float value = source[expert];
+#pragma unroll
+    for (int split = 1; split < natural_splits; ++split) {
+        value += source[(split * natural_experts) + expert];
+    }
+    const float weight = sqrtf(value > 20.F ? value : log1pf(expf(value)));
+    const float score = weight + bias[expert];
+    return {isnan(score) ? 0U : score_key(score), expert, weight};
+}
+
+__device__ __forceinline__ bool wins_finalist(int expert, RankedExpert local, int lane) {
+    return local.expert == expert && (expert != natural_experts || lane == 0);
+}
+
+__device__ __forceinline__ float select_finalists(RankedExpert local, MegaGateOutput output,
+                                                  int lane, RankedExpert inactive, int row) {
+    float selected = 0.F;
+#pragma unroll
+    for (int slot = 0; slot < natural_top_k; ++slot) {
+        const int expert = best_expert(local);
+        const int owner = __reduce_min_sync(full_warp, local.expert == expert ? lane : warp);
+        const float weight = __shfl_sync(full_warp, local.weight, owner);
+        if (lane == slot) {
+            output.ids[(row * natural_top_k) + slot] = min(expert, natural_experts - 1);
+            selected = weight;
+        }
+        if (lane == owner) {
+            local = inactive;
+        }
+    }
+    return selected;
+}
+
+__global__ __launch_bounds__(threads) void gate_select_natural(SelectionInput input,
+                                                               MegaGateOutput output) {
+    constexpr int per_thread = natural_experts / threads;
+    constexpr int finalists_count = (threads / warp) * natural_top_k;
+    const int thread = static_cast<int>(threadIdx.x);
+    const int lane = thread % warp;
+    const int group = thread / warp;
+    const int row = static_cast<int>(blockIdx.x);
+    const auto* source =
+        input.scores + (static_cast<size_t>(row) * natural_experts * natural_splits);
+    const auto* bias =
+        input.image_mask != nullptr && input.image_mask[row] != 0 ? input.image_bias : input.bias;
+    constexpr RankedExpert inactive{0, natural_experts, 0.F};
+    RankedExpert candidates[per_thread];
+#pragma unroll
+    for (int i = 0; i < per_thread; ++i) {
+        candidates[i] = rank_expert(source, (i * threads) + thread, bias);
+    }
+
+    __shared__ RankedExpert finalists[finalists_count];
+#pragma unroll
+    for (int slot = 0; slot < natural_top_k; ++slot) {
+        RankedExpert local = inactive;
+#pragma unroll
+        for (const RankedExpert candidate : candidates) {
+            if (candidate.key > local.key) {
+                local = candidate;
+            }
+        }
+        const int expert = best_expert(local);
+        if (wins_finalist(expert, local, lane)) {
+            finalists[(group * natural_top_k) + slot] = local;
+#pragma unroll
+            for (auto& candidate : candidates) {
+                if (candidate.expert == expert) {
+                    candidate = inactive;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (group != 0) {
+        return;
+    }
+    RankedExpert local = lane < finalists_count ? finalists[lane] : inactive;
+    const float selected = select_finalists(local, output, lane, inactive, row);
+    float sum = selected;
+    for (int distance = 4; distance != 0; distance /= 2) {
+        sum += __shfl_xor_sync(full_warp, sum, distance);
+    }
+    if (lane < natural_top_k) {
+        output.weights[(row * natural_top_k) + lane] = (selected / (sum + 1.e-20F)) * 1.5F;
+    }
+}
+
 struct TensorTile {
     int rows;
     int tile_rows;
@@ -344,6 +484,8 @@ size_t target_mega_gate_scratch_bytes(int max_rows) {
 
 void launch_mega_gate(const MegaGateInput& input, MegaGateOutput output, DeviceBuffer& scores) {
     const int splits = split_count(input);
+    const bool natural = input.experts == natural_experts && input.rows >= 48 && input.rows <= 96 &&
+                         splits == natural_splits;
     scores.reserve(input.device,
                    static_cast<size_t>(input.rows) * input.experts * splits * sizeof(float));
     const Maps maps{
@@ -352,10 +494,16 @@ void launch_mega_gate(const MegaGateInput& input, MegaGateOutput output, DeviceB
     };
     const dim3 grid(input.experts / columns, ceil_divide(input.rows, rows_per_tile), splits);
     auto* values = static_cast<float*>(scores.data());
-    gate_scores<<<grid, threads, 0, input.stream>>>(maps, values, {input.rows, splits});
+    if (natural) {
+        gate_scores<true><<<grid, threads, 0, input.stream>>>(maps, values, {input.rows, splits});
+    } else {
+        gate_scores<><<<grid, threads, 0, input.stream>>>(maps, values, {input.rows, splits});
+    }
     check_cuda(cudaGetLastError(), "Project DeepSeek routing scores");
     const SelectionInput selection{values, input.bias, input.image_bias, input.image_mask, splits};
-    if (input.experts == 384) {
+    if (natural) {
+        gate_select_natural<<<input.rows, threads, 0, input.stream>>>(selection, output);
+    } else if (input.experts == 384) {
         gate_select<384, 6><<<input.rows, warp, 0, input.stream>>>(selection, output);
     } else {
         gate_select<128, 3><<<input.rows, warp, 0, input.stream>>>(selection, output);

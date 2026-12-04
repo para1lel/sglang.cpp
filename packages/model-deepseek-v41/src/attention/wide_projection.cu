@@ -23,21 +23,6 @@ using Output = cutlass::bfloat16_t;
 using Row = cutlass::layout::RowMajor;
 using Column = cutlass::layout::ColumnMajor;
 using Arch = cutlass::arch::Sm100;
-using Tile = cute::Shape<cute::_256, cute::_256, cute::_128>;
-using Cluster = cute::Shape<cute::_2, cute::_1, cute::_1>;
-using Epilogue = cutlass::epilogue::collective::CollectiveBuilder<
-    Arch, cutlass::arch::OpClassTensorOp, Tile, Cluster,
-    cutlass::epilogue::collective::EpilogueTileAuto, float, float, void, Row, 8, Output, Row, 8,
-    cutlass::epilogue::TmaWarpSpecialized2Sm>::CollectiveOp;
-using Mainloop = cutlass::gemm::collective::CollectiveBuilder<
-    Arch, cutlass::arch::OpClassBlockScaledTensorOp, cute::tuple<Input, Scale>, Row, 16,
-    cute::tuple<Input, Scale>, Column, 16, float, Tile, Cluster,
-    cutlass::gemm::collective::StageCountAutoCarveout<sizeof(Epilogue::SharedStorage)>,
-    cutlass::gemm::KernelTmaWarpSpecialized2SmMxf8f6f4Sm100>::CollectiveOp;
-using Kernel = cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, Mainloop,
-                                                    Epilogue, cutlass::gemm::PersistentScheduler>;
-using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
-using ScaleLayout = Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
 
 constexpr int scale_width = 32;
 constexpr int scale_rows = 128;
@@ -56,22 +41,40 @@ struct PackedProjection {
     int sm_count;
 };
 
+template <typename Columns = cute::_256>
 void launch(const PackedProjection& op, cudaStream_t stream) {
+    using Tile = cute::Shape<cute::_256, Columns, cute::_128>;
+    using Cluster = cute::Shape<cute::_2, cute::_1, cute::_1>;
+    using Epilogue = cutlass::epilogue::collective::CollectiveBuilder<
+        Arch, cutlass::arch::OpClassTensorOp, Tile, Cluster,
+        cutlass::epilogue::collective::EpilogueTileAuto, float, float, void, Row, 8, Output, Row, 8,
+        cutlass::epilogue::TmaWarpSpecialized2Sm>::CollectiveOp;
+    using Mainloop = cutlass::gemm::collective::CollectiveBuilder<
+        Arch, cutlass::arch::OpClassBlockScaledTensorOp, cute::tuple<Input, Scale>, Row, 16,
+        cute::tuple<Input, Scale>, Column, 16, float, Tile, Cluster,
+        cutlass::gemm::collective::StageCountAutoCarveout<sizeof(typename Epilogue::SharedStorage)>,
+        cutlass::gemm::KernelTmaWarpSpecialized2SmMxf8f6f4Sm100>::CollectiveOp;
+    using Kernel =
+        cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, Mainloop, Epilogue,
+                                             cutlass::gemm::PersistentScheduler>;
+    using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
+    using ScaleLayout = Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
+
     const int n = op.weight.rows / op.groups;
     const int k = op.weight.cols;
-    Gemm::Arguments args{};
+    typename Gemm::Arguments args{};
     args.mode = cutlass::gemm::GemmUniversalMode::kGemm;
     args.problem_shape = cute::make_shape(op.rows, n, k, op.groups);
     args.mainloop.ptr_A = reinterpret_cast<const Input*>(op.input);
     args.mainloop.ptr_B = static_cast<const Input*>(op.weight.data);
     args.mainloop.ptr_SFA = reinterpret_cast<const Scale*>(op.scales);
     args.mainloop.ptr_SFB = reinterpret_cast<const Scale*>(op.weight.scales);
-    args.mainloop.dA = cute::make_int_tuple_from<Kernel::StrideA>(k * op.groups, k);
-    args.mainloop.dB = cute::make_int_tuple_from<Kernel::StrideB>(k, n * k);
+    args.mainloop.dA = cute::make_int_tuple_from<typename Kernel::StrideA>(k * op.groups, k);
+    args.mainloop.dB = cute::make_int_tuple_from<typename Kernel::StrideB>(k, n * k);
     args.mainloop.layout_SFA = ScaleLayout::tile_atom_to_shape_SFA(args.problem_shape);
     args.mainloop.layout_SFB = ScaleLayout::tile_atom_to_shape_SFB(args.problem_shape);
     args.epilogue.ptr_D = static_cast<Output*>(op.output);
-    args.epilogue.dC = cute::make_int_tuple_from<Kernel::StrideC>(n * op.groups, n);
+    args.epilogue.dC = cute::make_int_tuple_from<typename Kernel::StrideC>(n * op.groups, n);
     args.epilogue.dD = args.epilogue.dC;
     args.epilogue.thread.alpha = 1.0F;
     args.epilogue.thread.beta = 0.0F;
@@ -250,6 +253,29 @@ void WideAttentionProjection::project(Matrix weight, const WideProjectionBatch& 
     auto* scales = static_cast<uint8_t*>(scales_.data());
     pack_bf16(batch.input, input, scales, batch.rows, weight.cols, batch.stream);
     launch({input, scales, weight, batch.output, batch.rows, 1, sm_count_}, batch.stream);
+}
+
+bool WideAttentionProjection::try_project_packed_output(Matrix weight, const uint8_t* input_scales,
+                                                        const WideProjectionBatch& batch) const {
+    constexpr int split_rows = 32;
+    if (batch.rows <= split_rows || batch.rows > wide_projection::scale_rows || !prepared())
+        return false;
+
+    using namespace wide_projection;
+    auto* scales = static_cast<uint8_t*>(scales_.data());
+    swizzle({input_scales, scales, batch.rows, weight.cols / scale_width, 1, false}, batch.stream);
+    launch<cute::_128>(
+        {
+            static_cast<const uint8_t*>(batch.input),
+            scales,
+            weight,
+            batch.output,
+            batch.rows,
+            1,
+            sm_count_,
+        },
+        batch.stream);
+    return true;
 }
 
 void WideAttentionProjection::project_output(const WideAttentionWeights& weights,

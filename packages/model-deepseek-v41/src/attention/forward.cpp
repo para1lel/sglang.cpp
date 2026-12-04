@@ -445,6 +445,9 @@ void TargetAttentionState::project_output_tile(int32_t layer, const WideProjecti
                                               weights.output_a, projected, projected_scales, rows,
                                               output_groups, stream),
                "Project grouped packed target attention output");
+    if (wide_projection.try_project_packed_output(wide_weights[layer].output_b, projected_scales,
+                                                  {projected, output, rows, stream}))
+        return;
     check_cuda(
         operators.linear_mxfp8(projected, projected_scales, weights.output_b, output, rows, stream),
         "Project packed target attention output");

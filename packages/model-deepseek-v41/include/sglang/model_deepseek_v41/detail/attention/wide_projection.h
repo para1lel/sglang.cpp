@@ -34,6 +34,8 @@ class WideAttentionProjection {
     void prepare(std::span<WideAttentionWeights> weights, cudaStream_t stream);
     void reserve();
     void project(Matrix weight, const WideProjectionBatch& batch) const;
+    bool try_project_packed_output(Matrix weight, const uint8_t* input_scales,
+                                   const WideProjectionBatch& batch) const;
     void project_output(const WideAttentionWeights& weights, const uint8_t* input_scales,
                         const WideProjectionBatch& batch) const;
     size_t device_bytes() const noexcept;

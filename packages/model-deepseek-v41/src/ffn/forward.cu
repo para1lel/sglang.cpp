@@ -412,34 +412,25 @@ void exchange_rows(const SglangDepV1& dep, SglangDepGroupV1* group,
             error.message);
 }
 
-struct Projection {
-    Matrix matrix;
-    const Matrix* matrices;
-    ExpertFp8Jobs jobs;
-};
-
-void project(const FfnRank& rank, ExpertFp8Input input, const Projection& projection,
-             void* output) {
-    check_cuda(rank.ops->linear_expert_mxfp8(input, projection.matrix, projection.matrices, output,
-                                             projection.jobs, rank.stream),
-               "Project DeepSeek expert activations");
-}
-
 void run_expert(const FfnRank& rank, const ExpertWeights& expert, ExpertFp8Input tokens) {
     auto& ws = *rank.workspace;
     const int width = expert.gate.rows;
     const int rows = rank.rows;
     const auto packed = packed_rows(ws.intermediate, rows, width);
-    project(rank, tokens, {expert.gate, nullptr, {nullptr, rows, width}}, ws.gate.data());
-    project(rank, tokens, {expert.up, nullptr, {nullptr, rows, width}}, ws.up.data());
+    const auto project = [&](ExpertFp8Input input, Matrix weight, void* output) {
+        check_cuda(
+            rank.ops->linear_mxfp8(input.values, input.scales, weight, output, rows, rank.stream),
+            "Project DeepSeek expert activations");
+    };
+    project(tokens, expert.gate, ws.gate.data());
+    project(tokens, expert.up, ws.up.data());
     const Activation activation{
         static_cast<const __nv_bfloat16*>(ws.gate.data()),
         static_cast<const __nv_bfloat16*>(ws.up.data()),
         nullptr,
     };
     quantize<true>(rank, activation, packed, width, rows);
-    project(rank, projection_input(packed, width),
-            {expert.down, nullptr, {nullptr, rows, hidden_width}}, rank.output);
+    project(projection_input(packed, width), expert.down, rank.output);
 }
 
 struct RoutedFfnBatch {
@@ -468,7 +459,8 @@ void run_routed_ffn(const FfnRank& rank, const RoutedFfnBatch& batch) {
                                                          nullptr, rank.stream),
                        "Project DeepSeek routed expert activations with TMA");
         } else {
-            project(rank, input, {{}, bank, jobs}, output);
+            check_cuda(rank.ops->linear_expert_mxfp8(input, {}, bank, output, jobs, rank.stream),
+                       "Project DeepSeek expert activations");
         }
     };
     project_batch(batch.input, 0, ws.gate.data(), width);
@@ -587,16 +579,6 @@ void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
                                              static_cast<float*>(ws.logits.data()), routes.ids,
                                              routes.weights, rank.rows, route_scale, rank.stream),
                    "Select small-wave DeepSeek target experts");
-    } else if (rank.rows == 1) {
-        ws.logits.reserve(rank.device, static_cast<size_t>(weights.router.rows) * sizeof(float));
-        auto* logits = static_cast<float*>(ws.logits.data());
-        check_cuda(rank.ops->linear_bf16(rank.input, weights.router, logits, rank.rows,
-                                         Scalar::fp32, rank.stream),
-                   "Project single-row DSpark routing scores");
-        check_cuda(rank.ops->route(logits, weights.bias, routes.ids, routes.weights, rank.rows,
-                                   weights.router.rows, weights.top_k, 1.0F, route_scale,
-                                   rank.stream),
-                   "Select single-row DSpark experts");
     } else {
         const MegaGateInput input{
             rank.input, weights.router.data, weights.bias, weights.image_bias, rank.image_mask,

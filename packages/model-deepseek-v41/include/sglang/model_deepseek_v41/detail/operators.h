@@ -129,9 +129,6 @@ class Operators {
                                     int32_t width, cudaStream_t stream) const noexcept;
     cudaError_t mhc_mean(const void* residual, void* output, int32_t rows, int32_t width,
                          int32_t output_stride, cudaStream_t stream) const noexcept;
-    cudaError_t route(const float* logits, const float* bias, int32_t* expert_ids, float* weights,
-                      int32_t rows, int32_t experts, int32_t top_k, float temperature,
-                      float route_scale, cudaStream_t stream) const noexcept;
     cudaError_t swiglu(const void* gate, const void* up, const float* weights, void* output,
                        int32_t rows, int32_t width, float limit,
                        cudaStream_t stream) const noexcept;

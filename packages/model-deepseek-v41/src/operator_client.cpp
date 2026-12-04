@@ -25,8 +25,8 @@ bool complete(const SglangOpsDeepSeekV41V1* api) noexcept {
            api->index_workspace != nullptr && api->index_select_bounded != nullptr &&
            api->mhc_expand != nullptr && api->mhc_mix != nullptr && api->mhc_pre != nullptr &&
            api->mhc_post != nullptr && api->mhc_post_standalone != nullptr &&
-           api->mhc_mean != nullptr && api->route != nullptr && api->swiglu != nullptr &&
-           api->dspark_tokens != nullptr && api->dspark_markov != nullptr;
+           api->mhc_mean != nullptr && api->swiglu != nullptr && api->dspark_tokens != nullptr &&
+           api->dspark_markov != nullptr;
 }
 
 }
@@ -383,14 +383,6 @@ cudaError_t Operators::mhc_mean(const void* residual, void* output, int32_t rows
                                 int32_t output_stride, cudaStream_t stream) const noexcept {
     return static_cast<cudaError_t>(
         api_->mhc_mean(context_, residual, output, rows, width, output_stride, stream));
-}
-
-cudaError_t Operators::route(const float* logits, const float* bias, int32_t* expert_ids,
-                             float* weights, int32_t rows, int32_t experts, int32_t top_k,
-                             float temperature, float route_scale,
-                             cudaStream_t stream) const noexcept {
-    return static_cast<cudaError_t>(api_->route(context_, logits, bias, expert_ids, weights, rows,
-                                                experts, top_k, temperature, route_scale, stream));
 }
 
 cudaError_t Operators::swiglu(const void* gate, const void* up, const float* weights, void* output,

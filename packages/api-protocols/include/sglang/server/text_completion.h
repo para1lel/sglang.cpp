@@ -17,6 +17,7 @@ struct TextRequest {
     DecoderOptions options;
     ModelConstraint model_constraint;
     std::size_t choices = 1;
+    int data_parallel_rank = -1;
     bool stream = false;
     bool include_usage = false;
     bool return_token_ids = false;

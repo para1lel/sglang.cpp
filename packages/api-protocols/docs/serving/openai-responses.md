@@ -41,7 +41,7 @@ User messages can include an `input_image` part with an `image_url` such as
 codec-enabled build uses the [native chat media limits](../chat-serving.md) and reports
 expanded prompt tokens in `usage.input_tokens`. Blocking, SSE, and stored follow-ups use
 the same media path. External URLs, file IDs, video and image detail or resizing overrides
-return HTTP 400. [Image translation](../../src/responses_request.cpp#L100)<!-- prefix: "Value messag" -->
+return HTTP 400. [Image translation](../../src/responses_request.cpp#L123)<!-- prefix: "Value messag" -->
 
 ## Output logprobs
 
@@ -92,13 +92,13 @@ up to 256 UTF-8 bytes. The server validates the descriptor and compiles the
 [native JSON Schema subset](../../../model-qwen/docs/output-constraints.md#json-schema) with the checkpoint
 tokenizer. Other formats such as `json_object`, unsupported schema keywords, text stops,
 and output budgets below the grammar minimum return HTTP 400 before SSE opens. The explicit
-budget still reserves two tokens. [Descriptor validation](../../src/responses_request.cpp#L281)<!-- prefix: "OrderedObjec" -->
+budget still reserves two tokens. [Descriptor validation](../../src/responses_request.cpp#L290)<!-- prefix: "OrderedObjec" -->
 
 The response echoes the descriptor in `text.format` and returns the generated JSON as an
 `output_text` string in the assistant message. The schema constrains output from the first
 generated token. Reasoning items, summaries and reasoning SSE events are unavailable with this
 format, including when `reasoning.effort` is omitted or set to `medium`.
-[Reasoning parser setup](../../src/text_request.cpp#L974)<!-- prefix: "auto tool_co" -->
+[Reasoning parser setup](../../src/text_request.cpp#L955)<!-- prefix: "auto tool_co" -->
 
 For streaming, join the `response.output_text.delta` strings and parse the JSON after
 `response.completed`.

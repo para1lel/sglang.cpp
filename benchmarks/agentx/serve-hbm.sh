@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case ${1:-} in
+    native-deepseek-v41|vllm-deepseek-v41)
+        exec bash "$(dirname -- "${BASH_SOURCE[0]}")/serve-deepseek-v41.sh" "$@"
+        ;;
+esac
+
 usage() {
     printf 'Usage: bash %s native <1|2> <port> <server-bin> <runtime-manifest>\n' "$0" >&2
     printf '       bash %s vllm <1|2> <port>\n' "$0" >&2
+    printf '       bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest> [--eager]\n' \
+        "$0" >&2
+    printf '       bash %s vllm-deepseek-v41\n' "$0" >&2
     exit 2
 }
 

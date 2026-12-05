@@ -254,7 +254,8 @@ void separate_reasoning(const Socket& connection, std::string_view body, const T
         const auto text = required_string("text");
         const auto parser = required_string("reasoning_parser");
         const bool return_blocks = return_reasoning_blocks(json::get(*object, "return_blocks"));
-        if (const auto message = unsupported_tokenizer(parser)) {
+        if (const auto message = unsupported_tokenizer(parser);
+            message && parser != view(model.profile().reasoning_parser)) {
             write_tokenization_error(connection, {bad_request, "400", *message});
             return;
         }

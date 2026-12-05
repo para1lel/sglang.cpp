@@ -20,9 +20,9 @@ using PiecesByFirstByte = std::array<std::vector<Piece>, 256>;
 
 PiecesByFirstByte output_pieces(const Tokenizer& tokenizer) {
     PiecesByFirstByte pieces;
-    for (TokenId token = 0; token < model_vocab_size; ++token) {
+    for (TokenId token = 0; token < tokenizer.vocab_size(); ++token) {
         const auto bytes = tokenizer.piece(token, true);
-        if (!bytes.empty() && !constraint_eos(static_cast<int>(token))) {
+        if (!bytes.empty()) {
             pieces[static_cast<unsigned char>(bytes.front())].push_back({token, bytes.substr(1)});
         }
     }
@@ -39,11 +39,11 @@ int matching_state(const std::vector<regex::State>& states, const Piece& piece, 
     return state;
 }
 
-std::vector<int> token_targets(const std::vector<regex::State>& states,
-                               const PiecesByFirstByte& pieces, int state) {
-    std::vector<int> targets(model_vocab_size, regex::dead_state);
+std::vector<int> token_targets(const std::vector<regex::State>& states, const regex::State& state,
+                               const PiecesByFirstByte& pieces, TokenId vocab_size) {
+    std::vector<int> targets(vocab_size, regex::dead_state);
     for (std::size_t byte = 0; byte < pieces.size(); ++byte) {
-        const int next = states[state].next[byte];
+        const int next = state.next[byte];
         if (next != regex::dead_state) {
             for (const auto& piece : pieces[byte]) {
                 targets[piece.token] = matching_state(states, piece, next);
@@ -218,8 +218,8 @@ void TokenConstraint::prune_regex_node(std::size_t index, const std::vector<int>
             edge.next = live(edge.next) ? edge.next : regex::dead_state;
     }
     const std::size_t candidates = node.fallback != regex::dead_state
-                                       ? model_vocab_size
-                                       : node.edges.size() + (node.accepting ? 2 : 0);
+                                       ? vocab_size_
+                                       : node.edges.size() + (node.accepting ? eos_ids_.size() : 0);
     uses_wide_mask_ |= candidates > constraint_max_candidates;
 }
 
@@ -233,7 +233,7 @@ TokenConstraint::compile_states(const Tokenizer& tokenizer, const std::vector<re
     }
     const auto pieces = output_pieces(tokenizer);
     const auto edge_limit = kind == Kind::triggered ? max_token_edges * 2 : max_token_edges;
-    auto result = std::shared_ptr<TokenConstraint>(new TokenConstraint);
+    auto result = std::shared_ptr<TokenConstraint>(new TokenConstraint(tokenizer));
     result->kind_ = kind;
     result->nodes_.resize(states.size());
     std::vector<StateSet> previous(states.size());
@@ -251,9 +251,9 @@ TokenConstraint::compile_states(const Tokenizer& tokenizer, const std::vector<re
     const auto add_edges = [&](int state) {
         auto& node = result->nodes_[state];
         node.accepting = states[state].accepting;
-        const auto targets = token_targets(states, pieces, state);
+        const auto targets = token_targets(states, states[state], pieces, result->vocab_size_);
         node.fallback = common_target(targets, states.size());
-        for (TokenId token = 0; token < model_vocab_size; ++token) {
+        for (TokenId token = 0; token < result->vocab_size_; ++token) {
             const int next = targets[token];
             if (next == node.fallback) {
                 continue;

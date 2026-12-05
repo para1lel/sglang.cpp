@@ -1,8 +1,5 @@
-local prefix = os.getenv("CONDA_PREFIX")
-if not prefix then
-    raise("CUDA execution requires the CUDA Pixi environment.")
-end
-local toolkit = path.join(prefix, "targets/x86_64-linux")
+local cuda = get_config("cuda")
+local toolkit = path.join(cuda, "targets/x86_64-linux")
 
 local function add_execution_sources()
     add_cugencodes("sm_100")
@@ -26,7 +23,7 @@ target("sglang_cuda_support")
                     path.join(toolkit, "include"), {public = true})
     add_includedirs(path.join(os.projectdir(), "packages/sequence-cache/include"))
     add_linkdirs(path.join(toolkit, "lib"), {public = true})
-    add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"), {interface = true})
+    add_rpathdirs(path.join(toolkit, "lib"), {interface = true})
     add_syslinks("cudart", "cuda", {public = true})
     add_files("src/cuda_error.cpp", "src/cuda_resources.cpp", "src/device_arena.cpp",
               "src/retired_request_blocks.cpp")

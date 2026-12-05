@@ -27,6 +27,8 @@ struct BatchMetrics {
     std::uint64_t resident_admission_retries = 0;
     std::uint64_t mailbox_grace_timeouts = 0;
     int admission_waiting_for_capacity = 0;
+    std::optional<SglangSchedulerDepMetricsV1> dep;
+    std::optional<std::uint64_t> dep_all_ranks_active_waves;
 };
 
 struct BatchRuntimeState {
@@ -99,6 +101,8 @@ struct BatchPrompt {
     std::shared_ptr<const SglangModelMediaV1> model_media;
     TextStopFactory native_text_stop;
     ModelCacheKeys model_cache_keys;
+    int data_parallel_rank = -1;
+    std::string session_id;
 
     std::size_t prompt_tokens() const;
 };

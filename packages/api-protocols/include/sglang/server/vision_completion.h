@@ -9,8 +9,9 @@ class VisionCompletion {
     explicit VisionCompletion(const Tokenizer& model);
 
     DecoderResult generate(const BatchService& service, int slot, const MediaPrompt& prompt,
-                           const DecoderOptions& options, const DecoderCallbacks& callbacks,
-                           const ModelConstraint& constraint);
+                           const std::vector<int>& expanded_ids, const DecoderOptions& options,
+                           const DecoderCallbacks& callbacks, const ModelConstraint& constraint,
+                           int data_parallel_rank);
     ModelMedia encode(const MediaPrompt& prompt, const DecoderCallbacks& callbacks);
 
   private:

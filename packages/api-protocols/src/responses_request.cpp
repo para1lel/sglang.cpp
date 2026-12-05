@@ -97,7 +97,30 @@ std::string reasoning_text(const OrderedObject& item) {
     return {};
 }
 
-Value message_content(const OrderedObject& message, std::string_view role) {
+Value image_content(const OrderedObject& values, std::string_view role, bool deepseek) {
+    const auto url = field(values, "image_url").string();
+    const auto& detail = field(values, "detail");
+    const bool png = url && url->starts_with("data:image/png;base64,");
+    const bool jpeg = url && (url->starts_with("data:image/jpeg;base64,") ||
+                              url->starts_with("data:image/jpg;base64,"));
+    const bool automatic = detail.is_null() || detail.string() == "auto";
+    const bool detailed = detail.string() == "low" || detail.string() == "high";
+    if (role != "user" || !(png || (deepseek && jpeg)) || !field(values, "file_id").is_null() ||
+        !(automatic || (deepseek && detailed)) || !field(values, "min_dynamic_patch").is_null() ||
+        !field(values, "max_dynamic_patch").is_null() ||
+        !field(values, "max_long_side_pixel").is_null()) {
+        const auto* const message = deepseek
+                                        ? "Expected a user inline PNG or JPEG image"
+                                        : "Expected a user inline PNG image with automatic detail";
+        throw RequestError(400, message, "input");
+    }
+    return OrderedObject{
+        {"type", "image_url"},
+        {"image_url", OrderedObject{{"url", std::string(*url)}}},
+    };
+}
+
+Value message_content(const OrderedObject& message, std::string_view role, bool deepseek) {
     auto content = field(message, "content");
     constexpr auto label = "Developer instructions:";
     const bool developer = role == "developer";
@@ -112,26 +135,12 @@ Value message_content(const OrderedObject& message, std::string_view role) {
         const auto& values = object(part, "input");
         const auto kind = field(values, "type").string().value_or("");
         if (kind == "input_image") {
-            const auto url = field(values, "image_url").string();
-            const auto& detail = field(values, "detail");
-            if (role != "user" || !url || url->find("data:image/png;base64,") != 0 ||
-                !field(values, "file_id").is_null() ||
-                (!detail.is_null() && detail.string() != "auto") ||
-                !field(values, "min_dynamic_patch").is_null() ||
-                !field(values, "max_dynamic_patch").is_null() ||
-                !field(values, "max_long_side_pixel").is_null()) {
-                throw RequestError(400, "Expected a user inline PNG image with automatic detail",
-                                   "input");
-            }
-            translated.emplace_back(OrderedObject{
-                {"type", "image_url"},
-                {"image_url", OrderedObject{{"url", std::string(*url)}}},
-            });
+            translated.emplace_back(image_content(values, role, deepseek));
             continue;
         }
         const auto text = field(values, "text").string();
         if ((kind != "input_text" && kind != "output_text") || !text) {
-            throw RequestError(400, "Expected a text or inline PNG content part", "input");
+            throw RequestError(400, "Expected a text or inline image content part", "input");
         }
         auto value = developer && translated.empty()
                          ? std::string(label) + '\n' + std::string(*text)
@@ -166,7 +175,7 @@ bool previous_assistant(const Array& messages) {
            field(*messages.back().ordered_object(), "role").string() == "assistant";
 }
 
-Array messages(const Array& input, const Value& instructions) {
+Array messages(const Array& input, const Value& instructions, bool deepseek) {
     Array result;
     std::map<std::string, bool, std::less<>> calls;
     std::string system;
@@ -185,8 +194,8 @@ Array messages(const Array& input, const Value& instructions) {
             throw RequestError(400, "Expected a plain text or reasoning message", "input");
         }
         const char* key = type == "reasoning" ? "reasoning_content" : "content";
-        auto content =
-            type == "reasoning" ? Value(reasoning_text(message)) : message_content(message, role);
+        auto content = type == "reasoning" ? Value(reasoning_text(message))
+                                           : message_content(message, role, deepseek);
         if (type == "reasoning" && content.string() == "")
             continue;
         if (role == "system" || role == "developer") {
@@ -440,11 +449,11 @@ void validate_storage(const ResponsesRequest& request) {
 }
 
 ResponsesRequest parse_responses_request(std::string_view body, ResponseStore& store,
-                                         std::string_view model_name) {
+                                         const Tokenizer& tokenizer) {
     const auto parsed = json::parse(body, python_request_json);
     const auto& fields = object(parsed, "body");
     validate_text_options(fields);
-    validate_requested_model(fields, model_name);
+    validate_requested_model(fields, tokenizer.model_name());
     const auto& previous = field(fields, "previous_response_id");
     const auto [background, persist] = storage_options(fields, store.enabled());
     const auto* store_value = json::get(fields, "store");
@@ -478,9 +487,10 @@ ResponsesRequest parse_responses_request(std::string_view body, ResponseStore& s
         auto prior = store.history(*id);
         history.insert(history.begin(), prior.begin(), prior.end());
     }
-    auto prompt = messages(history, instructions);
+    const bool deepseek = view(tokenizer.profile().tool_call_parser) == "deepseek_v41";
+    auto prompt = messages(history, instructions, deepseek);
     OrderedObject chat{
-        {"model", std::string(model_name)},
+        {"model", std::string(tokenizer.model_name())},
         {"messages", std::move(prompt)},
         {"stream", stream},
         {"chat_template_kwargs", std::move(thinking)},
@@ -524,5 +534,4 @@ ResponsesRequest parse_responses_request(std::string_view body, ResponseStore& s
     validate_storage(request);
     return request;
 }
-
 }

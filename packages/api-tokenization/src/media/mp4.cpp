@@ -1,4 +1,4 @@
-#include "sglang/server/media_codec.h"
+#include "sglang/api_protocols/detail/media_codec.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>

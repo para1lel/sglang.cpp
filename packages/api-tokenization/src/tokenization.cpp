@@ -1,7 +1,9 @@
 #include "sglang/api_tokenization/detail/tokenization.h"
 
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/json.h"
 #include "sglang/server/anthropic_count.h"
+#include "sglang/server/chat_media.h"
 #include "sglang/server/json_options.h"
 #include "sglang/server/tokenization_validation.h"
 #include "sglang/utf8.h"
@@ -747,6 +749,33 @@ std::vector<TokenId> tokenize_chat(const Tokenizer& tokenizer, const json::Order
     return render_chat_tokens(tokenizer, body, chat, kwargs, effort, tools, true);
 }
 
+std::vector<TokenId> tokenize_deepseek_chat(const Tokenizer& tokenizer,
+                                            const json::OrderedObject& body) {
+    if (supplied(body, "input_ids") != nullptr) {
+        throw std::invalid_argument("Chat tokenization does not support input_ids.");
+    }
+    validate_chat_generation(body, tokenizer);
+    const ChatTemplate renderer(tokenizer);
+    const auto media =
+        parse_chat_media(body, tokenizer.profile().has_image_understanding != 0, tokenizer);
+    const auto request = renderer.normalize(media ? media->chat : body);
+    const auto tools = renderer.select_tools(request);
+    std::vector<std::size_t> boundaries;
+    std::vector<SglangModelLiteralV1> literals;
+    const auto prompt =
+        renderer.render(request, ChatInput::http, &tools, &boundaries, nullptr, &literals);
+    auto ids = tokenizer.encode(prompt, boundaries, literals);
+    if (media) {
+        MediaPrompt prepared{{ids.begin(), ids.end()}, {}};
+        const auto expanded = expand_chat_media(prepared, media->parts, tokenizer);
+        return {expanded.begin(), expanded.end()};
+    }
+    if (std::ranges::find(ids, deepseek_v41::image_token_id) != ids.end()) {
+        throw std::invalid_argument("Image placeholders require inline image inputs");
+    }
+    return ids;
+}
+
 int anthropic_count(const TokenizationReply& reply, const Tokenizer& tokenizer,
                     std::string_view body) {
     try {
@@ -794,8 +823,11 @@ int tokenize(const TokenizationReply& reply, const Tokenizer& tokenizer,
         invalid_request("Expected prompt to be a string or an array of strings");
     }
     boolean_option(json::get(body, "add_special_tokens"), "add_special_tokens");
-    auto chat = (messages != nullptr) ? std::optional(read_chat_tokenization(body, *messages))
-                                      : std::nullopt;
+    const bool deepseek_chat =
+        messages != nullptr && view(tokenizer.profile().tool_call_parser) == "deepseek_v41";
+    auto chat = (messages != nullptr) && !deepseek_chat
+                    ? std::optional(read_chat_tokenization(body, *messages))
+                    : std::nullopt;
     if (const auto* stream = json::get(body, "stream");
         (stream != nullptr) && chat_truthy(*stream)) {
         constexpr auto message = "OpenAIServingTokenize does not support streaming requests";
@@ -819,9 +851,10 @@ int tokenize(const TokenizationReply& reply, const Tokenizer& tokenizer,
         count += ']';
     } else {
         std::vector<TokenId> tokens;
-        if (chat) {
+        if (chat || deepseek_chat) {
             try {
-                tokens = tokenize_chat(tokenizer, body, std::move(*chat));
+                tokens = deepseek_chat ? tokenize_deepseek_chat(tokenizer, body)
+                                       : tokenize_chat(tokenizer, body, std::move(*chat));
             } catch (const std::invalid_argument& error) {
                 return reply.error(tokenization_bad_request, "BadRequestError", error.what());
             }

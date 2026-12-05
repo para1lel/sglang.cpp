@@ -1,4 +1,4 @@
-local prefix = os.getenv("CONDA_PREFIX")
+local prefix = not has_config("deepseek-v41") and os.getenv("CONDA_PREFIX")
 local toolkit = prefix and path.join(prefix, "targets/x86_64-linux")
 local core_headers = path.join(os.projectdir(), "core/include")
 

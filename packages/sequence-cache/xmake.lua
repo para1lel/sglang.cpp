@@ -1,5 +1,5 @@
 local project = os.projectdir()
-local prefix = os.getenv("CONDA_PREFIX")
+local prefix = not has_config("deepseek-v41") and os.getenv("CONDA_PREFIX")
 
 local function cache_crypto()
     if prefix then
@@ -23,7 +23,7 @@ local function cache_client()
     set_targetdir("$(builddir)/lib")
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     add_includedirs("include", path.join(project, "core/include"), {public = true})
-    add_files("src/client/binding.cpp", "src/client/keys.cpp")
+    add_files("src/client/binding.cpp", "src/client/keys.cpp", "src/client/dep_page_cache.cpp")
 end
 
 target("sglang-sequence-cache")

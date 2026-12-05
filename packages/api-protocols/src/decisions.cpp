@@ -567,7 +567,7 @@ std::vector<BatchPrompt> prepare(Request& request, const CompletionTokenizer& co
                 Array{OrderedObject{{"role", "user"}, {"content", std::move(request.image_parts)}}},
             },
         };
-        const auto parsed = parse_chat_media(chat, true, tokenizer.model_name());
+        const auto parsed = parse_chat_media(chat, true, tokenizer);
         if (!parsed)
             throw std::bad_optional_access();
         media.parts = prepare_chat_media(parsed->parts, tokenizer);
@@ -589,10 +589,10 @@ std::vector<BatchPrompt> prepare(Request& request, const CompletionTokenizer& co
         }
         const auto ids = tokenizer.encode(prompt, std::min(tokens, context_limit - 1));
         std::vector<int> prompt_ids(ids.begin(), ids.end());
-        const auto expanded =
-            media.parts.empty()
-                ? prompt_ids.size()
-                : expand_prepared_chat_media(prompt_ids, media.parts, tokenizer).size();
+        auto expanded_ids = media.parts.empty()
+                                ? std::vector<int>{}
+                                : expand_prepared_chat_media(prompt_ids, media.parts, tokenizer);
+        const auto expanded = media.parts.empty() ? prompt_ids.size() : expanded_ids.size();
         if (expanded >= context_limit || !consume(tokens, expanded)) {
             throw std::length_error("Decision request exceeds the aggregate prompt token budget");
         }
@@ -601,7 +601,10 @@ std::vector<BatchPrompt> prepare(Request& request, const CompletionTokenizer& co
         options.max_new_tokens = 0;
         options.label_token_ids = std::make_shared<const std::vector<int>>(
             encode_labels(tokenizer, prompt, ids, question));
-        item.prompt = std::move(prompt_ids);
+        item.prompt =
+            !media.parts.empty() && view(tokenizer.profile().tool_call_parser) == "deepseek_v41"
+                ? std::move(expanded_ids)
+                : std::move(prompt_ids);
         item.expanded_tokens = expanded;
     }
     if (!media.parts.empty()) {

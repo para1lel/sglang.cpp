@@ -1,6 +1,6 @@
 # TP2 serving
 
-`--tp` accepts 1 or 2 and defaults to 1. TP2 enables eligible [ordinary and verification replay](../../../generation-scheduler/docs/batch-graphs.md#runtime-path) by default. `--eager` disables both. Each graph remains subject to rank-local state, topology, and shape eligibility. [TP option](../../../api-protocols/src/protocol.cpp#L294)<!-- prefix: "constexpr ch" --> · [Graph options](../../../api-protocols/src/protocol.cpp#L79)<!-- prefix: "arguments.en" -->
+`--tp` accepts 1 or 2 and defaults to 1. TP2 enables eligible [ordinary and verification replay](../../../generation-scheduler/docs/batch-graphs.md#runtime-path) by default. `--eager` disables both. Each graph remains subject to rank-local state, topology, and shape eligibility. [TP option](../../../api-protocols/src/protocol.cpp#L341)<!-- prefix: "constexpr ch" --> · [Graph options](../../../api-protocols/src/protocol.cpp#L94)<!-- prefix: "arguments.en" -->
 
 TP2 keeps prefix state in the two rank-local GPU pools. [Native prefix cache](../../../sequence-cache/docs/prefix-cache.md#runtime-path)
 
@@ -31,7 +31,7 @@ Add `--eager` to run the same policy without target graph replay.
 
 ## Two-rank allreduce transport
 
-The [parallel runtime capability](../capability.md) provides the rank group and builds MNNVL from the package's CUDA source. NCCL handles devices or calls that decline multicast VMM or kernel eligibility. [Provider build](../../xmake.lua#L58)<!-- prefix: "target(\"sgla" --> · [Dispatch](../../src/rank_group.cpp#L435)<!-- prefix: "TpAllReduceR" -->
+The [parallel runtime capability](../capability.md) provides the rank group and builds MNNVL from the package's CUDA source. NCCL handles devices or calls that decline multicast VMM or kernel eligibility. [Provider build](../../xmake.lua#L88)<!-- prefix: "target(\"sgla" --> · [Dispatch](../../src/rank_group.cpp#L435)<!-- prefix: "TpAllReduceR" -->
 
 Ordinary MNNVL needs 16-byte alignment and whole 5,120-element BF16 rows. One shot supports up to 51 rows (1,048,576-byte cap) in eager execution or joined capture. Two shot supports 52–80 rows in eager execution or a verifier-owned joined capture. Both ranks need two 819,200-byte stages per Lamport slot and capacity for 400 concurrently resident blocks. [Workspace](../../src/mnnvl_ar.cu#L471)<!-- prefix: "state.twosho" --> · [Occupancy](../../src/mnnvl_ar.cu#L221)<!-- prefix: "bool twoshot" -->
 
@@ -39,7 +39,7 @@ NCCL handles ordinary oversize calls and independent captures when the transport
 
 One host thread enqueues both ranks in order. Each rank reserves 536,870,912 bytes with triple Lamport buffers. The rank sum normalizes negative zero to protect the sentinel. Multicast packs use 128-bit `multimem.st.relaxed.sys`. Unicast scatter and receive use ordinary accesses. [Sentinel](../../src/mnnvl_ar.cu#L19)<!-- prefix: "constexpr st" --> · [Multicast store](../../src/mnnvl_ar.cu#L118)<!-- prefix: "__device__ v" -->
 
-`/metrics` counts successful enqueues per rank by transport and six NCCL fallback reasons. The verifier adds counters after successful replay of its managed graph. [Counters](../../../api-protocols/src/loads.cpp#L230)<!-- prefix: "emit_rank(\"t" --> · [Fallback reasons](../../src/rank_group.cpp#L82)<!-- prefix: "enum class A" -->
+`/metrics` counts successful enqueues per rank by transport and six NCCL fallback reasons. The verifier adds counters after successful replay of its managed graph. [Counters](../../../api-protocols/src/loads.cpp#L282)<!-- prefix: "emit_rank(\"t" --> · [Fallback reasons](../../src/rank_group.cpp#L82)<!-- prefix: "enum class A" -->
 
 The TP2 serving fixture wraps NCCL submissions and compares output IDs across TP1 and TP2 and against target-only decode. Build the server, the model static libraries, and the execution and parallel test archives in the same build directory. Pass GPU UUIDs in model rank order and use a fresh output directory. [Fixture arguments](../../../model-qwen-decoder/tests/decoder/tp2/serving_check.sh#L5)<!-- prefix: "printf '%s\\n" --> · [Test archive selection](../../../model-qwen-decoder/tests/decoder/tp2/serving_check.sh#L33)<!-- prefix: "native_build" -->
 

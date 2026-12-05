@@ -21,6 +21,7 @@ struct ArenaLoanGroup;
 struct ArenaRegistry {
     std::mutex mutex;
     std::map<int, std::weak_ptr<Arena>> devices;
+    std::atomic<size_t> isolated_owners{0};
     std::atomic<cudaError_t> cleanup_error{cudaSuccess};
 };
 
@@ -71,6 +72,8 @@ cudaError_t copy_checkpoint_ranks(std::span<ArenaLoanStream> streams,
 class Arena {
   public:
     static std::shared_ptr<Arena> start(ArenaRegistry& entries, int device, double utilization);
+    static std::shared_ptr<Arena> start_isolated(ArenaRegistry& entries, int device,
+                                                 double utilization);
     static std::shared_ptr<Arena> current(ArenaRegistry& entries, int device);
     static bool active(ArenaRegistry& entries, int device);
     static bool checkpoint_loan_memory(std::span<const std::shared_ptr<Arena>> arenas,
@@ -87,6 +90,7 @@ class Arena {
     std::size_t startup_remaining_bytes() const;
     bool committed() const;
     void commit(std::size_t cache_bytes);
+    void commit_workspace(std::size_t bytes);
     void enable_peer_access(int reader);
     bool allows_peer_access(int reader) const;
     void* allocate(std::size_t bytes);

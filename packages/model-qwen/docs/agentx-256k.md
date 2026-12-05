@@ -26,12 +26,12 @@ TP1 uses B200 6 (`GPU-d4d87d81-ea84-5dd0-7167-3e1c48fde29b`), NUMA 1, server CPU
 
 1. Freeze commands. Verify 262,144 context tokens, a 32,768-token batch limit, four-token MTP, and 8/16 active slots at TP1/TP2. Record effective sampling and KV format. This checkpoint has no published SPEED-Bench acceptance calibration.
 2. Start fresh unprofiled engines with matched GPU order and server affinity. Check native `/server_info` for `resident_prefix_cache=true` and `gpu_memory_utilization=0.92`. [Native server information](../../api-protocols/docs/native-model-info.md#server-information)
-3. Verify vLLM APC is enabled and CPU KV offload is disabled. The launcher sets FlashInfer attention, FP8 E4M3 KV, `--generation-config vllm`, and GPU KV capacity of 112 GiB at TP1 and 128 GiB per rank at TP2. Preserve the effective engine settings. [vLLM launcher](../../../benchmarks/agentx/serve-hbm.sh#L109)<!-- prefix: "kv_bytes=$((" --> · [Pinned environment](../../../benchmarks/vllm/README.md)
+3. Verify vLLM APC is enabled and CPU KV offload is disabled. The launcher sets FlashInfer attention, FP8 E4M3 KV, `--generation-config vllm`, and GPU KV capacity of 112 GiB at TP1 and 128 GiB per rank at TP2. Preserve the effective engine settings. [vLLM launcher](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/serve-hbm.sh#L109)<!-- prefix: "kv_bytes=$((" --> · [Pinned environment](../../../benchmarks/vllm/README.md)
 4. Verify streaming `/v1/chat/completions`, tokenizer, context, and terminal prompt, completion, and cache counts. Save the readiness receipt. Start fresh after cache-populating probes.
 5. Verify trace digest, seed `42`, 25–75% trajectory start range, and `first_turn_prefix` cache busting. Warm up ten requests per lane with whole trajectories. Replay timing and subagent dependencies on eight lanes per GPU. Fan-out can exceed lane count.
 6. Dispatch for 1,800 seconds after warmup. Allow 30 seconds for drain. Score valid profiling responses through drain. Record phase boundaries. [Replay methodology][methodology]
 
-From the repository root, set `GPU_UUIDS` and `SERVER_CPUS` from the run matrix. Use a native Release manifest that preserves benchmark settings. [Native manifest checks](../../../benchmarks/agentx/serve-hbm.sh#L31)<!-- prefix: "check_native" -->
+From the repository root, set `GPU_UUIDS` and `SERVER_CPUS` from the run matrix. Use a native Release manifest that preserves benchmark settings. [Native manifest checks](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/serve-hbm.sh#L31)<!-- prefix: "check_native" -->
 
 ```bash
 CUDA_VISIBLE_DEVICES="$GPU_UUIDS" taskset --cpu-list "$SERVER_CPUS" \
@@ -40,7 +40,7 @@ CUDA_VISIBLE_DEVICES="$GPU_UUIDS" taskset --cpu-list "$SERVER_CPUS" \
   bash benchmarks/agentx/serve-hbm.sh vllm "$TP" "$PORT"
 ```
 
-Put Pixi on `PATH`. Fetch dependencies and trace through `http://127.0.0.1:7890`. Stage the trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl`. The wrapper verifies it and uses the offline client lock. From the repository root, use matrix client affinity and a new `RUN_DIR`. Set `SERVED_MODEL` to `Qwen3.8-27B-FP8` (native) or `benchmark` (vLLM). [Replay command](../../../benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
+Put Pixi on `PATH`. Fetch dependencies and trace through `http://127.0.0.1:7890`. Stage the trace at `/data1/shared/dongwu.chen/cache/agentx-256k-client/traces.jsonl`. The wrapper verifies it and uses the offline client lock. From the repository root, use matrix client affinity and a new `RUN_DIR`. Set `SERVED_MODEL` to `Qwen3.8-27B-FP8` (native) or `benchmark` (vLLM). [Replay command](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/run-agentx.sh#L39)<!-- prefix: "agentx profi" -->
 
 ```bash
 taskset --cpu-list "$CLIENT_CPUS" bash benchmarks/agentx/run-agentx.sh \
@@ -51,7 +51,7 @@ taskset --cpu-list "$CLIENT_CPUS" bash benchmarks/agentx/run-agentx.sh \
 
 Score profiling turns with successful transport, a finish choice, and `[DONE]`. Use final usage counts. Report failures, timeouts, cancellations, context-overflow skips, and usage coverage. Measure from the first retained request start to the last retained response end.
 
-Score the wrapper's raw export with the captured dataset manifest. [AgentX scorer](../../../benchmarks/agentx/score.py#L302)<!-- prefix: "def main() -" -->
+Score the wrapper's raw export with the captured dataset manifest. [AgentX scorer](https://github.com/para1lel/sglang.cpp/blob/c57320482e834b93f389054a2aa5c619523cce78/benchmarks/agentx/score.py#L302)<!-- prefix: "def main() -" -->
 
 ```bash
 python3 benchmarks/agentx/score.py "$RUN_DIR" --chips "$TP" \

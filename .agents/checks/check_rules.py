@@ -371,6 +371,7 @@ def check(root, paths=None, all_paths=None, changed=None, configuration=None, po
     documents = 0
     skills = 0
     maximum = 0
+    word_limit = 1500
     policy = set() if policy is None else set(policy)
     header_paths = all_paths
     if paths is None:
@@ -410,8 +411,10 @@ def check(root, paths=None, all_paths=None, changed=None, configuration=None, po
                 documents += 1
                 count = len(re.findall(r"\S+", rendered_text(text, path.suffix)))
                 maximum = max(maximum, count)
-                if count > 3000:
-                    errors.append(f"The document has {count} visible words. The limit is 3,000.")
+                if count > word_limit:
+                    errors.append(
+                        f"The document has {count} visible words. The limit is {word_limit:,}."
+                    )
             if path.suffix == ".md":
                 errors.extend(link_errors(root, path, text, configuration))
             if path.name == "requirements.txt":

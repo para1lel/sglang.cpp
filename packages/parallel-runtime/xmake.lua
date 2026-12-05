@@ -1,25 +1,55 @@
-local prefix = os.getenv("CONDA_PREFIX")
-local toolkit = path.join(prefix, "targets/x86_64-linux")
+local toolkit = path.join(get_config("cuda"), "targets/x86_64-linux")
 local project = os.projectdir()
 local ops = path.join(project, "packages/ops-sm100")
-local nccl = os.dirs(path.join(prefix, "lib/python*/site-packages/nvidia/nccl"))[1]
-if not nccl then
-    raise("Tensor parallelism requires the NCCL wheel in the CUDA Pixi environment.")
+local nccl = get_config("nccl-prefix")
+local nccl_library = ":libnccl.so.2"
+if has_config("qwen") then
+    local prefix = os.getenv("CONDA_PREFIX")
+    nccl = nccl or os.dirs(path.join(prefix, "lib/python*/site-packages/nvidia/nccl"))[1]
+    if not nccl then
+        raise("Tensor parallelism requires NCCL in the CUDA Pixi environment.")
+    end
+end
+local nccl_libdir
+if nccl then
+    nccl = path.absolute(nccl)
+    if not os.isfile(path.join(nccl, "include/nccl.h")) then
+        raise("NCCL prefix is missing include/nccl.h")
+    end
+    for _, directory in ipairs({"lib", "lib64"}) do
+        for _, library in ipairs({"libnccl.so.2", "libnccl.so"}) do
+            if not nccl_libdir and os.isfile(path.join(nccl, directory, library)) then
+                nccl_libdir = path.join(nccl, directory)
+                nccl_library = ":" .. library
+            end
+        end
+    end
+    if not nccl_libdir then
+        raise("NCCL prefix is missing a shared library in lib or lib64")
+    end
+end
+
+local function add_nccl()
+    if nccl then
+        add_sysincludedirs(path.join(nccl, "include"))
+        add_linkdirs(nccl_libdir, {public = true})
+        add_rpathdirs(nccl_libdir, {public = true})
+    end
+    add_links(nccl_library, {public = true})
 end
 
 local function add_parallel_sources()
     add_deps("sglang_parallel_mnnvl_cuda")
     add_includedirs(path.join(project, "core/include"), "include", path.join(toolkit, "include"),
-                    path.join(nccl, "include"), path.join(project, "packages/ops-sm100/include"),
+                    path.join(project, "packages/ops-sm100/include"),
                     path.join(project, "packages/execution-cuda/include"),
                     path.join(project, "packages/service-control/include"))
-    add_linkdirs(path.join(toolkit, "lib"), path.join(nccl, "lib"), {public = true})
-    add_linkdirs(path.join(toolkit, "lib/stubs"), {public = true})
-    add_rpathdirs(path.join(toolkit, "lib"), path.join(nccl, "lib"), {public = true})
-    add_links(":libnccl.so.2", {public = true})
+    add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"), {public = true})
+    add_rpathdirs(path.join(toolkit, "lib"), {public = true})
+    add_nccl()
     add_syslinks("cudart", "cuda", {public = true})
     add_files("src/plugin.cpp", "src/rank_group.cpp", "src/mnnvl_workspace.cpp",
-              "src/cuda_error.cpp")
+              "src/cuda_error.cpp", "src/dep_group.cpp")
 end
 
 target("sglang_parallel_mnnvl_cuda")
@@ -62,7 +92,7 @@ target("sglang-parallel-runtime")
     set_values("sglang.plugin.name", "parallel-runtime")
     add_rules("sglang.plugin")
     add_parallel_sources()
-    add_headerfiles("include/(sglang/parallel/api.h)")
+    add_headerfiles("include/(sglang/parallel/api.h)", "include/(sglang/parallel/dep_api.h)")
     add_installfiles("src/mnnvl_ar.LICENSE", {prefixdir = "share/licenses/sglang-parallel-runtime"})
 target_end()
 
@@ -110,11 +140,38 @@ if has_config("tp2-collective-check") then
         add_includedirs(path.join(project, "core/include"),
                         path.join(project, "packages/ops-sm100/include"),
                         path.join(project, "packages/ops-sm100-attention/include"),
-                        path.join(toolkit, "include"), path.join(nccl, "include"))
-        add_linkdirs(path.join(toolkit, "lib"), path.join(nccl, "lib"))
-        add_rpathdirs(path.join(toolkit, "lib"), path.join(nccl, "lib"))
-        add_links(":libnccl.so.2")
+                        path.join(toolkit, "include"))
+        add_linkdirs(path.join(toolkit, "lib"))
+        add_rpathdirs(path.join(toolkit, "lib"))
+        add_nccl()
         add_syslinks("cudart", "dl")
         add_files("tests/decoder/tp2/prefill_peer_parity.cpp")
+    target_end()
+end
+
+if has_config("dep4-transport-check") then
+    local plugins = {"sglang-execution-cuda", "sglang-service-control", "sglang-telemetry",
+                     "sglang-parallel-runtime"}
+    target("dep4-transport-check")
+        set_kind("binary")
+        set_default(false)
+        set_targetdir("$(builddir)/bin")
+        add_deps("sglang_runtime")
+        add_deps(plugins, {inherit = false})
+        add_includedirs("include", path.join(toolkit, "include"))
+        add_linkdirs(path.join(toolkit, "lib"))
+        add_rpathdirs(path.join(toolkit, "lib"))
+        add_syslinks("cudart")
+        add_files("tests/dep4/transport.cpp")
+        on_run(function (target)
+            import("core.base.option")
+
+            local arguments = {}
+            for _, name in ipairs(plugins) do
+                table.insert(arguments, path.absolute(target:dep(name):targetfile()))
+            end
+            table.join2(arguments, table.wrap(option.get("arguments")))
+            os.vrunv(path.absolute(target:targetfile()), arguments)
+        end)
     target_end()
 end

@@ -4,10 +4,10 @@
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| Native generation | Assign one request ID per generated item and track its owner. | [ID input](../../api-protocols/src/native_generate.cpp#L467)<!-- prefix: "std::vector<" --> · [Registration](../../api-protocols/src/native_generate.cpp#L538)<!-- prefix: "NativeGenera" --> |
-| HTTP control | Dispatch `POST /abort_request` on the reader and release fully aborted queue entries. | [Control route](../../api-protocols/src/prefix_controls.cpp#L407)<!-- prefix: "if (abort_ &" --> · [Queue cleanup](../../api-protocols/src/prefix_controls.cpp#L805)<!-- prefix: "void Connect" --> |
-| Decoder service | Skip waiting items, retire running items, and apply abort delivery according to the job's overlap history. | [ID state](../include/sglang/server/batch_request.h#L52)<!-- prefix: "class BatchR" --> · [Retirement](../src/batch_service.cpp#L214)<!-- prefix: "if (cancelle" --> · [Waiting items](../src/batch_service.cpp#L514)<!-- prefix: "bool BatchSe" --> · [Abort delivery](../src/batch_state.cpp#L122)<!-- prefix: "bool Job::ha" --> |
-| Native response | Report each item's terminal abort on its original generation connection. | [Finish metadata](../../api-protocols/src/native_generate.cpp#L136)<!-- prefix: "if (terminal" --> · [Pre-admission response](../../api-protocols/src/native_generate.cpp#L309)<!-- prefix: "void complet" --> |
+| Native generation | Assign one request ID per generated item and track its owner. | [ID input](../../api-protocols/src/native_generate.cpp#L491)<!-- prefix: "std::vector<" --> · [Registration](../../api-protocols/src/native_generate.cpp#L562)<!-- prefix: "NativeGenera" --> |
+| HTTP control | Dispatch `POST /abort_request` on the reader and release fully aborted queue entries. | [Control route](../../api-protocols/src/prefix_controls.cpp#L407)<!-- prefix: "if (abort_ &" --> · [Queue cleanup](../../api-protocols/src/prefix_controls.cpp#L808)<!-- prefix: "void Connect" --> |
+| Decoder service | Skip waiting items, retire running items, and apply abort delivery according to the job's overlap history. | [ID state](../include/sglang/server/batch_request.h#L54)<!-- prefix: "class BatchR" --> · [Retirement](../src/batch_service.cpp#L214)<!-- prefix: "if (cancelle" --> · [Waiting items](../src/batch_service.cpp#L514)<!-- prefix: "bool BatchSe" --> · [Abort delivery](../src/batch_state.cpp#L122)<!-- prefix: "bool Job::ha" --> |
+| Native response | Report each item's terminal abort on its original generation connection. | [Finish metadata](../../api-protocols/src/native_generate.cpp#L154)<!-- prefix: "if (terminal" --> · [Pre-admission response](../../api-protocols/src/native_generate.cpp#L333)<!-- prefix: "void complet" --> |
 
 ## Runtime path
 
@@ -39,7 +39,7 @@ HTTP 200 has an empty body. It acknowledges receipt of the control request. Use 
 - An item aborted before decoder submission produces empty `output_ids` and a finish reason of `{"type":"abort","message":"Abort in waiting queue"}`.
 - An item aborted after submission returns `{"type":"abort","message":"Aborted","status_code":null,"err_type":null}` as its finish reason. Its output IDs follow the delivery rules below.
 
-The scheduler observes the abort at its next cancellation check. Work already in flight can finish its current step. A normal terminal result, including a [native text stop](../../api-protocols/docs/native-generate.md#text-stops), stays final if it wins the state transition. [Matching](../../api-protocols/src/native_generate.cpp#L674)<!-- prefix: "bool changed" --> · [Publish](../src/batch_service.cpp#L227)<!-- prefix: "bool BatchSe" -->
+The scheduler observes the abort at its next cancellation check. Work already in flight can finish its current step. A normal terminal result, including a [native text stop](../../api-protocols/docs/native-generate.md#text-stops), stays final if it wins the state transition. [Matching](../../api-protocols/src/native_generate.cpp#L705)<!-- prefix: "bool changed" --> · [Publish](../src/batch_service.cpp#L227)<!-- prefix: "bool BatchSe" -->
 
 If a job has never published a step while another is pending, an abort still delivers any single already-published step before the terminal result. Once a job has published overlapping steps through [bounded decode output](../../api-protocols/docs/http-server.md#bounded-decode-output), an abort winner discards every unclaimed step, even after ordinary scheduling resumes. A callback already claimed can finish. The abort terminal includes the IDs accepted by the writer. [Overlap history](../src/batch_service.cpp#L247)<!-- prefix: "job.output_o" --> · [Single-item delivery](../src/batch_state.cpp#L122)<!-- prefix: "bool Job::ha" --> · [Batch delivery](../src/batch_service.cpp#L550)<!-- prefix: "const bool h" -->
 
@@ -53,7 +53,7 @@ Duplicate effective IDs within a batch or against live items return HTTP 400. A 
 
 For `n > 1`, the server validates caller-supplied IDs before assigning UUIDs. A string is checked as `rid_0` through `rid_<expanded_count - 1>`. An array supplies one ID per original prompt. Duplicate IDs in the array or IDs that match live items return HTTP 400. A terminal child's ID can pass this check while its original siblings are still running. The new request registers fresh child UUIDs, so the same base can serve independent parallel requests.
 
-If a request disconnects or fails, reuse its IDs after the associated work and queue entry have been cleaned up. A late named abort targets whichever live item currently owns that ID. Use distinct caller IDs when late control requests can overlap a replacement. [Cleanup](../../api-protocols/src/native_generate.cpp#L506)<!-- prefix: "~Registratio" --> · [Terminal state](../src/batch_request.cpp#L65)<!-- prefix: "bool BatchRe" -->
+If a request disconnects or fails, reuse its IDs after the associated work and queue entry have been cleaned up. A late named abort targets whichever live item currently owns that ID. Use distinct caller IDs when late control requests can overlap a replacement. [Cleanup](../../api-protocols/src/native_generate.cpp#L530)<!-- prefix: "~Registratio" --> · [Terminal state](../src/batch_request.cpp#L65)<!-- prefix: "bool BatchRe" -->
 
 ### Capacity
 
@@ -61,7 +61,7 @@ The control route uses the [shared HTTP reader](../../api-protocols/docs/http-se
 
 With `--max-active A`, the completion queue holds up to `A` waiters and the reader retains up to `A + 1` incomplete requests. An idle incomplete request becomes eligible for replacement after 250 milliseconds. The read deadline is five seconds from acceptance.
 
-One additional CPU worker removes a fully aborted pending request from the completion queue. It validates its prompts and writes the terminal response without claiming a generation slot. Invalid prompts or options still return the usual generation error. A partially aborted pending batch stays in FIFO order so its remaining items can use a normal slot. [Queue admission](../../api-protocols/src/prefix_controls.cpp#L614)<!-- prefix: "void Connect" --> · [Abort worker](../../api-protocols/src/prefix_controls.cpp#L820)<!-- prefix: "auto work = " -->
+One additional CPU worker removes a fully aborted pending request from the completion queue. It validates its prompts and writes the terminal response without claiming a generation slot. Invalid prompts or options still return the usual generation error. A partially aborted pending batch stays in FIFO order so its remaining items can use a normal slot. [Queue admission](../../api-protocols/src/prefix_controls.cpp#L617)<!-- prefix: "void Connect" --> · [Abort worker](../../api-protocols/src/prefix_controls.cpp#L823)<!-- prefix: "auto work = " -->
 
 ## Constraints and failure behavior
 

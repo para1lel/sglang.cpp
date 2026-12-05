@@ -6,13 +6,13 @@ Send `POST /parse_function_call` to extract function calls from supplied Qwen-st
 
 | Part | Responsibility | Source |
 | --- | --- | --- |
-| HTTP reader | Check the media type and enqueue the request on the CPU FIFO. | [Media types](../../src/http.cpp#L130)<!-- prefix: "if (method =" --> · [Dispatch](../../src/prefix_controls.cpp#L574)<!-- prefix: "enqueue_auxi" --> |
+| HTTP reader | Check the media type and enqueue the request on the CPU FIFO. | [Media types](../../src/http.cpp#L130)<!-- prefix: "if (method =" --> · [Dispatch](../../src/prefix_controls.cpp#L577)<!-- prefix: "enqueue_auxi" --> |
 | Native parser | Validate the request, select the detector, and return the parsed text and calls. | [Request handler](../../src/parse_function_call.cpp#L161)<!-- prefix: "void parse_f" --> · [Text parser](../../../model-qwen/apps/server/qwen/qwen_tool_output.cpp#L507)<!-- prefix: "bool parse_t" --> |
 | SGLang reference | Define the upstream route and detector aliases. | [Pinned route](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/entrypoints/http_server.py#L1739)<!-- prefix: "@app.post(\"/" --> · [Pinned detector registry](https://github.com/sgl-project/sglang/blob/f04d886bf79aa3d6237cbb12a3311838eb9f9bd8/python/sglang/srt/function_call/function_call_parser.py#L110)<!-- prefix: "\"qwen3_coder" --> |
 
 ## Runtime path
 
-The [CPU FIFO](../http-server.md#http-admission-and-shutdown) shares one worker with tokenization, Anthropic token counting, and `/separate_reasoning`. The worker parses the supplied text without a completion slot, tokenizer call, or model inference. The request selects the detector independently of the [chat parser flags](../chat-serving.md#qwen-reasoning-and-tool-calls). [CPU worker](../../src/prefix_controls.cpp#L781)<!-- prefix: "void Connect" -->
+The [CPU FIFO](../http-server.md#http-admission-and-shutdown) shares one worker with tokenization, Anthropic token counting, and `/separate_reasoning`. The worker parses the supplied text without a completion slot, tokenizer call, or model inference. The request selects the detector independently of the [chat parser flags](../chat-serving.md#qwen-reasoning-and-tool-calls). [CPU worker](../../src/prefix_controls.cpp#L784)<!-- prefix: "void Connect" -->
 
 With a nonempty `tools` array and a literal `<tool_call>` marker, `normal_text` contains the exact text before the first marker. Otherwise, `normal_text` contains the full input and `calls` is empty.
 

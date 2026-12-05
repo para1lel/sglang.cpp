@@ -18,6 +18,5 @@ struct RequestError : std::runtime_error {
 
 const json::Value& field(const json::OrderedObject& body, std::string_view key);
 ResponsesRequest parse_responses_request(std::string_view body, ResponseStore& store,
-                                         std::string_view model_name);
-
+                                         const Tokenizer& tokenizer);
 }

@@ -14,6 +14,16 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 Row = dict[str, Any]
+DEEPSEEK_CHIPS = 4
+DEEPSEEK_PROFILE_SECONDS = 3_600
+DEEPSEEK_SCREEN_SECONDS = 1_200
+DEEPSEEK_CONCURRENCY = 64
+DEEPSEEK_DRAIN_SECONDS = 30
+DEEPSEEK_CONTEXT = 1_048_576
+DEEPSEEK_TRACE_ENTRIES = 393
+MIN_DURATION_COVERAGE = 0.95
+MAX_FAILURE_FRACTION = 0.10
+DEEPSEEK_TRACE = "semianalysis_cc_traces_weka_062126"
 
 
 def records(path: Path) -> Iterator[Row]:
@@ -210,7 +220,95 @@ def request_coverage(
     return issues
 
 
-def score(run: Path, manifest: Path, chips: int) -> Row:
+def duration_coverage(metadata: Row, issues: list[str], profile_seconds: int) -> Row:
+    phases = metadata.get("metric_duration_coverage") or []
+    profiling = [phase for phase in phases if phase.get("phase_name") == "profiling"]
+    if len(profiling) != 1 or profiling[0].get("expected_duration_seconds") != profile_seconds:
+        issues.append(f"Expected one {profile_seconds}-second profiling duration coverage record")
+        return {}
+    phase = profiling[0]
+    for name in ("ttft_ratio", "inter_token_latency_ratio"):
+        ratio = phase.get(name)
+        if type(ratio) not in (float, int) or not MIN_DURATION_COVERAGE <= ratio <= 1:
+            issues.append(f"Profiling {name} must cover at least 95% of the configured window")
+    return phase
+
+
+def deepseek_workload(aggregate: Row, metadata: Row, issues: list[str]) -> float | None:
+    provenance = metadata.get("dataset") or {}
+    config = aggregate.get("input_config") or {}
+    datasets = config.get("datasets") or []
+    phases = [phase for phase in config.get("phases", []) if phase.get("kind") == "profiling"]
+    if (
+        metadata.get("scenario") != "agentx"
+        or provenance.get("loader") != DEEPSEEK_TRACE
+        or provenance.get("num_dataset_entries") != DEEPSEEK_TRACE_ENTRIES
+        or len(datasets) != 1
+        or datasets[0].get("max_context_length") != DEEPSEEK_CONTEXT
+    ):
+        issues.append("Expected all 393 entries of the full AgentX June 21 WEKA replay at 1M")
+    if (
+        len(phases) != 1
+        or phases[0].get("concurrency") != DEEPSEEK_CONCURRENCY
+        or phases[0].get("grace_period") != DEEPSEEK_DRAIN_SECONDS
+    ):
+        issues.append("Expected profiling concurrency 64 and a 30-second grace period")
+    return phases[0].get("duration") if len(phases) == 1 else None
+
+
+def deepseek_coverage(
+    aggregate: Row,
+    counts: dict[str, float],
+    issues: list[str],
+    *,
+    has_denominators: bool,
+    screen: bool,
+) -> tuple[Row, Row]:
+    metadata = aggregate.get("metadata") or {}
+    if metadata.get("submission_valid") is not True:
+        issues.append("A valid AgentX submission verdict is required")
+    configured_duration = deepseek_workload(aggregate, metadata, issues)
+    if configured_duration == DEEPSEEK_SCREEN_SECONDS and not screen:
+        issues.append("The 1200-second screen is ineligible for formal scoring")
+    if screen and configured_duration != DEEPSEEK_SCREEN_SECONDS:
+        issues.append("Expected a configured profiling duration of 1200 seconds for the screen")
+    completed = aggregate.get("completed_request_count", {}).get("avg")
+    if not completed:
+        completed = counts["request_count"] + counts["error_request_count"]
+    failures = counts["error_request_count"] / completed if completed > 0 else None
+    if failures is None or failures > MAX_FAILURE_FRACTION:
+        issues.append("Profiling failure fraction must be at most 10% of completed attempts")
+    timings = {
+        "p90_ttft_ms": aggregate.get("time_to_first_token", {}).get("p90"),
+        "p90_itl_ms": aggregate.get("inter_token_latency", {}).get("p90"),
+    }
+    if any(
+        type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        for value in timings.values()
+    ):
+        issues.append("The harness is missing profiling p90 TTFT or ITL")
+    profile_seconds = DEEPSEEK_SCREEN_SECONDS if screen else DEEPSEEK_PROFILE_SECONDS
+    phase = duration_coverage(metadata, issues, profile_seconds)
+    if not has_denominators:
+        issues.append("Required cache hit or interactivity metrics have no denominator")
+    coverage = {
+        "submission_valid": metadata.get("submission_valid"),
+        "submission_invalid_reasons": metadata.get("submission_invalid_reasons", []),
+        "failure_fraction": failures,
+        "metric_duration_coverage": phase,
+    }
+    if screen or configured_duration == DEEPSEEK_SCREEN_SECONDS:
+        coverage.update(
+            run_mode="deepseek-v41-screen",
+            harness_submission_valid=coverage["submission_valid"],
+            harness_submission_invalid_reasons=coverage["submission_invalid_reasons"],
+            submission_valid=False,
+            submission_invalid_reasons=["diagnostic_screen"],
+        )
+    return timings, coverage
+
+
+def score(run: Path, manifest: Path, chips: int, *, screen: bool = False) -> Row:
     merged = run / "profile_export_raw.jsonl"
     shards = run / "raw_records"
     paths = [merged] if merged.is_file() else sorted(shards.glob("raw_records_*.jsonl"))
@@ -264,8 +362,18 @@ def score(run: Path, manifest: Path, chips: int) -> Row:
     cached = totals["cached_input_tokens"]
     inputs, outputs = totals["input_tokens"], totals["output_tokens"]
     hits, blocks = trace_total
+    timing_metrics, deepseek = {}, {}
+    if chips == DEEPSEEK_CHIPS:
+        timing_metrics, deepseek = deepseek_coverage(
+            aggregate,
+            counts,
+            issues,
+            has_denominators=bool(inputs and blocks and ratios),
+            screen=screen,
+        )
     return {
         "metrics": {
+            **timing_metrics,
             "p90_e2e_normalized_interactivity_output_tokens_per_s_per_user": (
                 reciprocal_p90(ratios) if ratios else None
             ),
@@ -294,6 +402,7 @@ def score(run: Path, manifest: Path, chips: int) -> Row:
             "finalized": dict(coverage),
             "profiling_metric_rows_without_raw": len(profiles),
             "harness_profiling_counts": counts,
+            **deepseek,
             "issues": issues,
         },
     }
@@ -302,16 +411,27 @@ def score(run: Path, manifest: Path, chips: int) -> Row:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="AgentX artifact directory")
-    parser.add_argument("--chips", type=int, choices=(1, 2), required=True)
+    parser.add_argument("--chips", type=int, choices=(1, 2, DEEPSEEK_CHIPS), required=True)
     parser.add_argument(
         "--manifest", type=Path, required=True, help="The exact run's dataset mmap manifest"
     )
+    validity = parser.add_mutually_exclusive_group()
+    validity.add_argument(
+        "--require-valid", action="store_true", help="Return nonzero when coverage is incomplete"
+    )
+    validity.add_argument(
+        "--screen", action="store_true", help="Check coverage for the 1200-second DeepSeek screen"
+    )
     args = parser.parse_args()
+    if args.screen and args.chips != DEEPSEEK_CHIPS:
+        parser.error("--screen requires --chips 4")
     try:
-        result = score(args.run, args.manifest, args.chips)
+        result = score(args.run, args.manifest, args.chips, screen=args.screen)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"Scoring failed: {error}\n")
     print(json.dumps(result, indent=2, allow_nan=False))
+    if (args.require_valid or args.screen) and result["coverage"]["issues"]:
+        parser.exit(1, "Scoring coverage failed. See coverage.issues in the JSON output.\n")
 
 
 if __name__ == "__main__":

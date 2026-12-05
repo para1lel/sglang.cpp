@@ -2,6 +2,7 @@
 
 #include "sglang/execution/cuda_api.h"
 #include "sglang/parallel/detail/cuda_error.h"
+#include "sglang/parallel/detail/dep_group.h"
 #include "sglang/service_control.h"
 
 #include <algorithm>
@@ -38,6 +39,7 @@ struct Provider {
     std::mutex mutex;
     bool stopping = false;
     std::vector<std::unique_ptr<SglangParallelGroupV1>> groups;
+    std::vector<std::unique_ptr<SglangDepGroupV1>> dep_groups;
 };
 
 int fail(SglangErrorV1* error, const char* message, int status = SGLANG_PARALLEL_ERROR) noexcept {
@@ -311,6 +313,95 @@ constexpr SglangParallelV1 api{
     snapshot_transport,
 };
 
+int dep_place(void* context, int32_t primary, int32_t* devices, SglangErrorV1* error) noexcept {
+    return run(error, [&] {
+        require(context && devices, "Missing DEP placement arguments");
+        int available = 0;
+        check(cudaGetDeviceCount(&available), "Query CUDA placement devices");
+        require(primary >= 0 && primary <= available - SGLANG_DEP_RANKS,
+                "DEP placement requires four consecutive visible CUDA devices.");
+        for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank)
+            devices[rank] = primary + rank;
+    });
+}
+
+int dep_create(void* context, const int32_t* devices, SglangDepGroupV1** group,
+               SglangErrorV1* error) noexcept {
+    if (group != nullptr)
+        *group = nullptr;
+    return run(error, [&] {
+        require(context && devices && group, "Missing DEP rank group arguments");
+        int available = 0;
+        check(cudaGetDeviceCount(&available), "Query CUDA rank devices");
+        for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank) {
+            require(devices[rank] >= 0 && devices[rank] < available, "Invalid DEP rank device");
+            require(std::find(devices, devices + rank, devices[rank]) == devices + rank,
+                    "DEP rank devices must be distinct.");
+        }
+        auto& provider = *static_cast<Provider*>(context);
+        const std::scoped_lock lock(provider.mutex);
+        if (provider.stopping)
+            throw std::runtime_error("The DEP provider is stopping.");
+        auto& owner = provider.dep_groups.emplace_back(std::make_unique<SglangDepGroupV1>(devices));
+        try {
+            owner->initialize();
+        } catch (...) {
+            owner->retiring = true;
+            owner->close();
+            provider.dep_groups.pop_back();
+            throw;
+        }
+        *group = owner.get();
+    });
+}
+
+template <typename Operation>
+int use_dep_group(SglangDepGroupV1* group, SglangErrorV1* error,
+                  const Operation& operation) noexcept {
+    return run(error, [&] {
+        require(group != nullptr, "Missing DEP rank group");
+        const std::scoped_lock lock(group->mutex);
+        if (group->retiring)
+            throw std::runtime_error("The DEP rank group is closing.");
+        operation(*group);
+    });
+}
+
+int dep_exchange(SglangDepGroupV1* group, const SglangDepRankExchangeV1* ranks,
+                 SglangErrorV1* error) noexcept {
+    return use_dep_group(group, error, [&](SglangDepGroupV1& owner) {
+        require(ranks != nullptr, "Missing DEP rank exchange descriptors");
+        owner.exchange(ranks);
+    });
+}
+
+int dep_quiesce(SglangDepGroupV1* group, SglangErrorV1* error) noexcept {
+    return use_dep_group(group, error, [](SglangDepGroupV1& owner) { owner.quiesce(); });
+}
+
+void close_dep(SglangDepGroupV1& group) {
+    const std::scoped_lock lock(group.mutex);
+    group.retiring = true;
+    group.close();
+}
+
+int dep_destroy(void* context, SglangDepGroupV1* group, SglangErrorV1* error) noexcept {
+    return run(error, [&] {
+        require(context && group, "Missing DEP rank group owner");
+        auto& provider = *static_cast<Provider*>(context);
+        const std::scoped_lock lock(provider.mutex);
+        const auto found =
+            std::ranges::find(provider.dep_groups, group, &std::unique_ptr<SglangDepGroupV1>::get);
+        require(found != provider.dep_groups.end(), "DEP rank group has another owner");
+        close_dep(**found);
+        provider.dep_groups.erase(found);
+    });
+}
+
+constexpr SglangDepV1 dep_api{
+    sizeof(SglangDepV1), dep_place, dep_create, dep_exchange, dep_quiesce, dep_destroy,
+};
+
 int quiesce_provider(void* context, SglangErrorV1* error) noexcept {
     auto& provider = *static_cast<Provider*>(context);
     return run(error, [&] {
@@ -322,6 +413,16 @@ int quiesce_provider(void* context, SglangErrorV1* error) noexcept {
             } else {
                 const std::scoped_lock group_lock((*group)->mutex);
                 (*group)->ranks.quiesce();
+                ++group;
+            }
+        }
+        for (auto group = provider.dep_groups.begin(); group != provider.dep_groups.end();) {
+            if ((*group)->retiring) {
+                close_dep(**group);
+                group = provider.dep_groups.erase(group);
+            } else {
+                const std::scoped_lock group_lock((*group)->mutex);
+                (*group)->quiesce();
                 ++group;
             }
         }
@@ -371,10 +472,17 @@ int stop(void* instance, SglangErrorV1* error) noexcept {
         if (std::ranges::any_of(provider->groups,
                                 [](const auto& group) { return !group->retiring; }))
             throw std::runtime_error("The tensor-parallel provider still owns live rank groups.");
+        if (std::ranges::any_of(provider->dep_groups,
+                                [](const auto& group) { return !group->retiring; }))
+            throw std::runtime_error("The DEP provider still owns live rank groups.");
         provider->stopping = true;
         while (!provider->groups.empty()) {
             close(*provider->groups.back());
             provider->groups.pop_back();
+        }
+        while (!provider->dep_groups.empty()) {
+            close_dep(*provider->dep_groups.back());
+            provider->dep_groups.pop_back();
         }
     });
     if (closed != 0)
@@ -390,15 +498,20 @@ int stop(void* instance, SglangErrorV1* error) noexcept {
 
 int get_capability(void* instance, const char* name, SglangCapabilityV1* capability,
                    SglangErrorV1* error) noexcept {
-    if (instance == nullptr || name == nullptr || capability == nullptr ||
-        std::strcmp(name, SGLANG_PARALLEL_CAPABILITY) != 0)
+    if (instance == nullptr || name == nullptr || capability == nullptr)
         return fail(error, "Unknown tensor-parallel capability");
-    *capability = {&api, instance};
+    if (std::strcmp(name, SGLANG_PARALLEL_CAPABILITY) == 0)
+        *capability = {&api, instance};
+    else if (std::strcmp(name, SGLANG_DEP_CAPABILITY) == 0)
+        *capability = {&dep_api, instance};
+    else
+        return fail(error, "Unknown tensor-parallel capability");
     return 0;
 }
 
 constexpr SglangCapabilitySpecV1 capabilities[]{
     {SGLANG_PARALLEL_CAPABILITY, SGLANG_PARALLEL_VERSION},
+    {SGLANG_DEP_CAPABILITY, SGLANG_DEP_VERSION},
 };
 constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_SERVICE_CONTROL_CAPABILITY, "^1.0.0"},

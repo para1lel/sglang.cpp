@@ -123,6 +123,7 @@ void cache_memory(SglangCudaArenaV1* arena, SglangCacheMemoryV1* memory,
         *identity = reinterpret_cast<uintptr_t>(arena->arena.get());
 }
 
+template <auto start_arena>
 int32_t start(void* context, int32_t device, double utilization, SglangCudaArenaV1** output,
               SglangErrorV1* error) noexcept {
     return invoke(error, [&] {
@@ -130,7 +131,7 @@ int32_t start(void* context, int32_t device, double utilization, SglangCudaArena
             throw std::invalid_argument("Missing CUDA arena owner output");
         check(track_device(context, device), "Track CUDA arena device");
         auto owner = std::make_unique<SglangCudaArenaV1>();
-        owner->arena = Arena::start(arena_registry(context), device, utilization);
+        owner->arena = start_arena(arena_registry(context), device, utilization);
         *output = owner.release();
     });
 }
@@ -205,7 +206,7 @@ int32_t loan_stats(SglangCudaArenaV1* arena, SglangCudaArenaLoanStatsV1* stats,
 
 constexpr SglangCudaArenaApiV1 api{
     sizeof(SglangCudaArenaApiV1),
-    start,
+    start<&Arena::start>,
     current,
     active,
     release_owner,
@@ -233,6 +234,8 @@ constexpr SglangCudaArenaApiV1 api{
     cache_memory,
     checkpoint_loan_memory,
     loan_stats,
+    start<&Arena::start_isolated>,
+    invoke_argument<size_t, &Arena::commit_workspace>,
 };
 }
 

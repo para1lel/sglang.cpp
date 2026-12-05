@@ -1,6 +1,6 @@
 #include "sglang/server/chat_media.h"
 
-#include "sglang/server/media_codec.h"
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 
 #include <algorithm>
 #include <array>
@@ -20,11 +20,31 @@ using json::OrderedObject;
 using json::Value;
 
 constexpr std::string_view rgb_url = "data:application/x-sglang-rgb8;base64,";
+[[maybe_unused]] constexpr std::string_view png_url = "data:image/png;base64,";
+[[maybe_unused]] constexpr std::string_view jpeg_url = "data:image/jpeg;base64,";
+[[maybe_unused]] constexpr std::string_view jpg_url = "data:image/jpg;base64,";
+[[maybe_unused]] constexpr std::string_view mp4_url = "data:video/mp4;base64,";
+constexpr std::size_t max_decoded_image_bytes = 192 * std::size_t{1024} * 1024;
+constexpr std::size_t max_prepared_image_bytes = 192 * std::size_t{1024} * 1024;
 constexpr std::size_t max_media = 4;
 constexpr int max_source_frames = 1'000'000'000;
 constexpr int max_grid_patches = 16384;
 constexpr int max_frame_patches = 4096;
 constexpr int resize_alignment = 32;
+
+bool deepseek_model(const Tokenizer& tokenizer) {
+    return view(tokenizer.profile().tool_call_parser) == "deepseek_v41";
+}
+
+ImageDecodeLimits image_limits(bool deepseek) {
+    return deepseek ? ImageDecodeLimits{
+                          1,
+                          deepseek_v41::image_max_source_dimension,
+                          deepseek_v41::image_max_source_pixels,
+                          true,
+                      }
+                    : ImageDecodeLimits{};
+}
 constexpr int patch_edge = 16;
 
 const OrderedObject* object(const OrderedObject& parent, std::string_view key) {
@@ -156,13 +176,10 @@ std::vector<std::uint8_t> decode_rgb(const MediaPart& part) {
     return decode_base64(part.encoded, "Expected canonical base64 RGB8");
 }
 
-#ifdef SGLANG_MEDIA_CODECS
-constexpr std::string_view png_url = "data:image/png;base64,";
-constexpr std::string_view mp4_url = "data:video/mp4;base64,";
-constexpr std::size_t max_base64_bytes = std::size_t{2} * 1024 * 1024;
-
-std::vector<std::uint8_t> decode_compressed_base64(std::string_view encoded) {
-    if (encoded.empty() || encoded.size() > max_base64_bytes || encoded.size() % 4 != 0) {
+#if defined(SGLANG_IMAGE_PNG) || defined(SGLANG_IMAGE_JPEG) || defined(SGLANG_VIDEO_MP4)
+std::vector<std::uint8_t> decode_compressed_base64(std::string_view encoded, bool deepseek) {
+    const auto limit = (deepseek ? 16 : 2) * std::size_t{1024} * 1024;
+    if (encoded.empty() || encoded.size() > limit || encoded.size() % 4 != 0) {
         throw std::invalid_argument("Invalid compressed media base64 length");
     }
     constexpr const char* error = "Expected canonical base64 compressed media";
@@ -180,6 +197,9 @@ std::vector<std::uint8_t> decode_compressed_base64(std::string_view encoded) {
     bytes.resize(bytes.size() - padding);
     return bytes;
 }
+#endif
+
+#ifdef SGLANG_VIDEO_MP4
 
 int selected_video_frames(const OrderedObject& chat) {
     if (const auto* processor = get(chat, "mm_processor_kwargs")) {
@@ -202,42 +222,81 @@ int selected_video_frames(const OrderedObject& chat) {
 }
 #endif
 
-MediaPart parse_part(const OrderedObject& part, std::string_view type,
-                     [[maybe_unused]] const OrderedObject& chat) {
+std::optional<DecodedMedia> decode_inline([[maybe_unused]] std::string_view url,
+                                          [[maybe_unused]] bool image,
+                                          [[maybe_unused]] bool deepseek,
+                                          [[maybe_unused]] const OrderedObject& chat) {
+#ifdef SGLANG_IMAGE_PNG
+    if (image && url.starts_with(png_url)) {
+        return decode_png(decode_compressed_base64(url.substr(png_url.size()), deepseek),
+                          image_limits(deepseek));
+    }
+#endif
+#ifdef SGLANG_IMAGE_JPEG
+    if (image && deepseek && (url.starts_with(jpeg_url) || url.starts_with(jpg_url))) {
+        const auto prefix = url.starts_with(jpeg_url) ? jpeg_url : jpg_url;
+        return decode_jpeg(decode_compressed_base64(url.substr(prefix.size()), true),
+                           image_limits(true));
+    }
+#endif
+#ifdef SGLANG_VIDEO_MP4
+    if (!image && !deepseek && url.starts_with(mp4_url)) {
+        return decode_mp4(decode_compressed_base64(url.substr(mp4_url.size()), false),
+                          selected_video_frames(chat));
+    }
+#endif
+    return std::nullopt;
+}
+
+MediaPart parse_part(const OrderedObject& part, std::string_view type, const OrderedObject& chat,
+                     bool deepseek) {
     const bool image = type == "image_url";
+    if (deepseek && !image) {
+        throw std::invalid_argument("DeepSeek-V4.1 accepts inline images for visual input");
+    }
     const auto kind = image ? SGLANG_MODEL_IMAGE : SGLANG_MODEL_VIDEO;
     const auto* payload = object(part, type);
     if (part.size() != 2 || (payload == nullptr)) {
         throw std::invalid_argument("Expected an image_url or video_url object");
     }
-    const auto url = string(*payload, "url").value_or("");
-#ifdef SGLANG_MEDIA_CODECS
-    const auto compressed_url = image ? png_url : mp4_url;
-    if (url.substr(0, compressed_url.size()) == compressed_url && payload->size() == 1) {
-        const auto bytes = decode_compressed_base64(url.substr(compressed_url.size()));
-        auto decoded = image ? decode_png(bytes) : decode_mp4(bytes, selected_video_frames(chat));
-        return {
-            kind,
-            {},
-            decoded.height,
-            decoded.width,
-            std::move(decoded.video),
-            std::move(decoded.rgb),
-        };
+    std::size_t fields = payload->size();
+    if (deepseek && image && get(*payload, "detail") != nullptr) {
+        const auto detail = string(*payload, "detail");
+        if (detail != "auto" && detail != "low" && detail != "high") {
+            throw std::invalid_argument("image_url.detail must be auto, low, or high");
+        }
+        --fields;
     }
-#endif
-    if (url.substr(0, rgb_url.size()) != rgb_url) {
+    const auto url = string(*payload, "url").value_or("");
+    if (fields == 1) {
+        if (auto decoded = decode_inline(url, image, deepseek, chat)) {
+            return {
+                kind,
+                {},
+                decoded->height,
+                decoded->width,
+                std::move(decoded->video),
+                std::move(decoded->rgb),
+            };
+        }
+    }
+    if (!url.starts_with(rgb_url)) {
         throw std::invalid_argument("Expected an enabled inline media data URL with matching MIME");
     }
-    if (payload->size() != (image ? 3 : 6)) {
+    if (fields != (image ? 3 : 6)) {
         throw std::invalid_argument("Unexpected fields in decoded RGB8 media object");
     }
     MediaPart result{};
     result.kind = kind;
     result.encoded = url.substr(rgb_url.size());
-    result.height = integer(*payload, "height", min_media_dimension, max_media_dimension);
-    result.width = integer(*payload, "width", min_media_dimension, max_media_dimension);
-    if (!image) {
+    const auto limits = image_limits(deepseek);
+    const int min_dimension = static_cast<int>(limits.min_dimension);
+    const int max_dimension = static_cast<int>(limits.max_dimension);
+    result.height = integer(*payload, "height", min_dimension, max_dimension);
+    result.width = integer(*payload, "width", min_dimension, max_dimension);
+    if (image) {
+        validate_image_dimensions(result.height, result.width, limits);
+    } else {
         result.video = parse_video(*payload);
     }
     validate_base64(result.encoded, rgb_bytes(result));
@@ -265,7 +324,8 @@ bool has_media(const Value& value) {
 }
 
 std::optional<Value> normalize_turn(const OrderedObject& turn, std::vector<MediaPart>& media,
-                                    bool enabled, const OrderedObject& chat) {
+                                    bool enabled, const OrderedObject& chat, bool deepseek,
+                                    std::size_t& remaining_image_bytes) {
     const auto* parts = array(turn, "content");
     if (parts == nullptr) {
         return std::nullopt;
@@ -281,10 +341,20 @@ std::optional<Value> normalize_turn(const OrderedObject& turn, std::vector<Media
         if (!enabled) {
             throw std::invalid_argument("Decoded media is unavailable on this chat route");
         }
-        if (string(turn, "role") != "user" || media.size() == max_media) {
-            throw std::invalid_argument("Decoded media requires user content and up to four parts");
+        if (string(turn, "role") != "user" || (!deepseek && media.size() == max_media)) {
+            throw std::invalid_argument(
+                deepseek ? "Decoded media requires user content"
+                         : "Decoded media requires user content and up to four parts");
         }
-        media.push_back(parse_part(*part, *type, chat));
+        auto input = parse_part(*part, *type, chat, deepseek);
+        if (deepseek) {
+            const auto bytes = rgb_bytes(input);
+            if (bytes > remaining_image_bytes) {
+                throw std::invalid_argument("Decoded images exceed the total RGB byte budget");
+            }
+            remaining_image_bytes -= bytes;
+        }
+        media.push_back(std::move(input));
         normalized.emplace_back(OrderedObject{{"type", *type == "image_url" ? "image" : "video"}});
     }
     OrderedObject result;
@@ -317,7 +387,7 @@ int collect_prepared(void* context, const SglangModelMediaPartV1* part) noexcept
     }
 }
 
-PreparedMedia prepare(const MediaPart& part, const Tokenizer& tokenizer, int& remaining_patches) {
+PreparedMedia prepare(const MediaPart& part, const Tokenizer& tokenizer) {
     const auto decoded = part.rgb.empty() ? decode_rgb(part) : std::vector<std::uint8_t>{};
     const auto& rgb = part.rgb.empty() ? decoded : part.rgb;
     const auto& video = part.video;
@@ -332,6 +402,10 @@ PreparedMedia prepare(const MediaPart& part, const Tokenizer& tokenizer, int& re
     model_status(
         tokenizer.api().prepare_rgb(tokenizer.context(), &input, collect_prepared, &result, &error),
         error);
+    return result;
+}
+
+void check_qwen_patch_budget(const PreparedMedia& result, int& remaining_patches) {
     const auto pairs = result.temporal_pairs;
     const auto height = result.patch_height;
     const auto width = result.patch_width;
@@ -340,7 +414,6 @@ PreparedMedia prepare(const MediaPart& part, const Tokenizer& tokenizer, int& re
         throw std::invalid_argument("Decoded media exceeds the vision patch budget");
     }
     remaining_patches -= pairs * height * width;
-    return result;
 }
 
 int collect_media_ids(void* context, SglangModelTokensV1 ids) noexcept {
@@ -384,24 +457,33 @@ const std::vector<SglangModelMediaPartV1>& MediaViews::parts() const {
 }
 
 std::optional<ChatMedia> parse_chat_media(const OrderedObject& chat, bool enabled,
-                                          std::string_view model_name) {
+                                          const Tokenizer& tokenizer) {
     const auto* messages = array(chat, "messages");
     if ((messages == nullptr) || !std::any_of(messages->begin(), messages->end(), has_media)) {
         return std::nullopt;
     }
     ChatMedia result;
+    const bool deepseek = deepseek_model(tokenizer);
+    std::size_t remaining_image_bytes = max_decoded_image_bytes;
     json::Array normalized;
     for (const auto& value : *messages) {
         const auto* turn = value.ordered_object();
-        auto replacement =
-            (turn != nullptr) ? normalize_turn(*turn, result.parts, enabled, chat) : std::nullopt;
-        normalized.push_back(replacement ? *replacement : value);
+        auto replacement = turn != nullptr ? normalize_turn(*turn, result.parts, enabled, chat,
+                                                            deepseek, remaining_image_bytes)
+                                           : std::nullopt;
+        if (replacement) {
+            normalized.push_back(std::move(*replacement));
+        } else {
+            normalized.push_back(value);
+        }
     }
-    int remaining = max_grid_patches;
-    for (const auto& part : result.parts) {
-        remaining -= bound_grid(part);
-        if (remaining < 0) {
-            throw std::invalid_argument("Decoded media exceeds the total vision patch budget");
+    if (!deepseek) {
+        int remaining = max_grid_patches;
+        for (const auto& part : result.parts) {
+            remaining -= bound_grid(part);
+            if (remaining < 0) {
+                throw std::invalid_argument("Decoded media exceeds the total vision patch budget");
+            }
         }
     }
     const bool inline_video =
@@ -415,7 +497,7 @@ std::optional<ChatMedia> parse_chat_media(const OrderedObject& chat, bool enable
             continue;
         }
         if (inline_media && key == "model" && value.string() == "benchmark") {
-            result.chat.emplace_back(key, std::string(model_name));
+            result.chat.emplace_back(key, std::string(tokenizer.model_name()));
         } else {
             result.chat.emplace_back(key, key == "messages" ? Value(std::exchange(normalized, {}))
                                                             : value);
@@ -428,9 +510,20 @@ std::vector<PreparedMedia> prepare_chat_media(const std::vector<MediaPart>& part
                                               const Tokenizer& tokenizer) {
     std::vector<PreparedMedia> prepared;
     prepared.reserve(parts.size());
+    const bool deepseek = deepseek_model(tokenizer);
+    std::size_t remaining_bytes = max_prepared_image_bytes;
     int remaining_patches = max_grid_patches;
     for (const auto& part : parts) {
-        prepared.push_back(prepare(part, tokenizer, remaining_patches));
+        auto result = prepare(part, tokenizer);
+        if (deepseek) {
+            if (result.patches.size() > remaining_bytes / sizeof(float)) {
+                throw std::invalid_argument("Prepared images exceed the total patch byte budget");
+            }
+            remaining_bytes -= result.patches.size() * sizeof(float);
+        } else {
+            check_qwen_patch_budget(result, remaining_patches);
+        }
+        prepared.push_back(std::move(result));
     }
     return prepared;
 }

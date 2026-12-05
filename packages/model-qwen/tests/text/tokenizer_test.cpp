@@ -99,15 +99,46 @@ void check_checkpoint(CheckpointFixture paths) {
     require(tokenizer.piece(248319).empty(), "embedding-only token has no tokenizer bytes");
 }
 
+void check_deepseek(const char* tokenizer_path) {
+    const sglang::Tokenizer tokenizer(tokenizer_path, sglang::TokenizerProfile::deepseek_v41);
+    const std::string_view unicode = "Cafe\u0301 猫かな🌍 1234\r\n";
+    const std::vector<sglang::TokenId> unicode_ids{
+        37, 15702, 17793, 223, 11440, 49534, 21716, 238, 223, 6895, 22, 204, 201,
+    };
+    require(tokenizer.encode(unicode) == unicode_ids && tokenizer.decode(unicode_ids) == unicode,
+            "DeepSeek preserves decomposed Unicode and checkpoint pretokenization");
+
+    const std::string_view control = "<｜begin▁of▁sentence｜><｜User｜>literal<｜Assistant｜>!</"
+                                     "think><｜ref｜><｜end▁of▁sentence｜>";
+    const std::vector<sglang::TokenId> control_ids{0, 128803, 119734, 128804, 3, 128822, 129278, 1};
+    require(tokenizer.encode(control) == control_ids && tokenizer.decode(control_ids) == control,
+            "DeepSeek checkpoint control IDs");
+    require(tokenizer.decode(control_ids, true) == "<｜User｜>literal<｜Assistant｜>!</think>",
+            "DeepSeek skips the checkpoint special tokens while preserving model delimiters");
+
+    constexpr std::string_view user = "<｜User｜>";
+    constexpr std::string_view literal = "><think>?";
+    const std::string mixed = std::string(user) + std::string(literal) + "<｜Assistant｜><think>";
+    const std::pair<std::size_t, std::size_t> ranges[]{{user.size(), user.size() + literal.size()}};
+    const std::vector<sglang::TokenId> mixed_ids{128803, 5451, 37947, 32, 33, 128804, 128821};
+    require(tokenizer.encode_excluding(mixed, mixed_ids.size(), ranges) == mixed_ids,
+            "DeepSeek escaped marker uses ordinary BPE across the marker's boundaries");
+}
 }
 
 int main(int argc, char* const* argv) {
     try {
-        require(argc == 1 || argc == 3, "usage: tokenizer-test [TOKENIZER_JSON FIXTURE_JSON]");
+        require(
+            argc == 1 || argc == 3,
+            "usage: tokenizer-test [TOKENIZER_JSON FIXTURE_JSON | --deepseek-v41 TOKENIZER_JSON]");
         check_utf8();
         check_unicode();
         if (argc == 3) {
-            check_checkpoint({argv[1], argv[2]});
+            if (std::string_view(argv[1]) == "--deepseek-v41") {
+                check_deepseek(argv[2]);
+            } else {
+                check_checkpoint({argv[1], argv[2]});
+            }
         }
         std::cout << "Native UTF-8 and tokenizer checks passed\n";
         return 0;

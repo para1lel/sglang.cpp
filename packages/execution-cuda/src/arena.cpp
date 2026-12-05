@@ -31,7 +31,7 @@ void check(cudaError_t status, const char* operation) {
 namespace {
 
 constexpr std::size_t block_alignment = 256;
-constexpr std::size_t backing_alignment = std::size_t{2} * 1024 * 1024;
+constexpr std::size_t backing_alignment = SGLANG_CUDA_ARENA_BACKING_ALIGNMENT;
 constexpr std::size_t startup_backing = std::size_t{1024} * 1024 * 1024;
 constexpr std::size_t driver_headroom = std::size_t{2} * 1024 * 1024 * 1024;
 
@@ -144,10 +144,12 @@ struct Arena::State {
         int device;
         double utilization;
         ArenaRegistry* registry;
+        bool isolated = false;
     };
 
     explicit State(Config config)
-        : device(config.device), utilization(config.utilization), registry(*config.registry) {
+        : device(config.device), utilization(config.utilization), registry(*config.registry),
+          isolated(config.isolated) {
         if (!std::isfinite(utilization) || utilization <= 0.0 || utilization > 1.0) {
             throw std::invalid_argument("GPU memory utilization must be in (0, 1]");
         }
@@ -158,6 +160,11 @@ struct Arena::State {
         check(cudaMemGetInfo(&free, &total), "Measure CUDA arena budget");
         budget = std::min(static_cast<std::size_t>(static_cast<double>(total) * utilization),
                           free - std::min(free, driver_headroom));
+        if (isolated) {
+            const auto used = total - free;
+            const auto limit = static_cast<std::size_t>(static_cast<double>(total) * utilization);
+            budget = std::min(limit - std::min(limit, used), budget);
+        }
     }
 
     State(const State&) = delete;
@@ -218,6 +225,16 @@ struct Arena::State {
         external_reserved += bytes;
     }
 
+    void* allocate_isolated_startup(std::size_t bytes) {
+        if (bytes > remaining())
+            throw ArenaError(cudaErrorMemoryAllocation, "Reserve isolated CUDA startup storage");
+        Regions region(&registry, bytes);
+        auto* pointer = region.take(bytes);
+        startup.push_back(std::move(region));
+        charged += bytes;
+        return pointer;
+    }
+
     void* allocate_startup(std::size_t bytes) {
         if (auto* pointer = take_startup(bytes))
             return pointer;
@@ -246,13 +263,27 @@ struct Arena::State {
         } else if (cache.contains(pointer)) {
             cache.give(pointer);
         } else {
-            for (auto& region : startup) {
-                if (region.contains(pointer)) {
-                    region.give(pointer);
-                    return;
-                }
-            }
+            give_startup(pointer);
         }
+    }
+
+    void give_startup(void* pointer) noexcept {
+        const auto region = std::ranges::find_if(
+            startup, [pointer](const auto& entry) { return entry.contains(pointer); });
+        if (region == startup.end())
+            return;
+
+        region->give(pointer);
+        if (!isolated || committed || region->available != region->bytes)
+            return;
+        const ArenaDevice selected(device);
+        if (selected.status != cudaSuccess) {
+            unsafe_release = true;
+            registry.cleanup_error.store(selected.status);
+            return;
+        }
+        charged -= region->bytes;
+        startup.erase(region);
     }
 
     void reclaim() {
@@ -290,6 +321,7 @@ struct Arena::State {
     int device;
     const double utilization;
     ArenaRegistry& registry;
+    const bool isolated;
     mutable std::mutex mutex;
     std::weak_ptr<ArenaLoanGroup> loans;
     std::size_t loan_rank = 0;
@@ -690,6 +722,12 @@ std::shared_ptr<Arena> Arena::start(ArenaRegistry& entries, int device, double u
     return arena;
 }
 
+std::shared_ptr<Arena> Arena::start_isolated(ArenaRegistry& entries, int device,
+                                             double utilization) {
+    return std::shared_ptr<Arena>(
+        new Arena(std::make_unique<State>(State::Config{device, utilization, &entries, true})));
+}
+
 std::shared_ptr<Arena> Arena::current(ArenaRegistry& entries, int device) {
     const std::scoped_lock lock(entries.mutex);
     const auto slot = entries.devices.find(device);
@@ -707,9 +745,17 @@ bool Arena::active(ArenaRegistry& entries, int device) {
 }
 
 Arena::Arena(std::unique_ptr<State> state) : state_(std::move(state)) {
+    if (state_->isolated)
+        ++state_->registry.isolated_owners;
 }
 
-Arena::~Arena() = default;
+Arena::~Arena() {
+    if (!state_->isolated)
+        return;
+    auto& registry = state_->registry;
+    state_.reset();
+    --registry.isolated_owners;
+}
 
 void Arena::charge_startup_bytes(std::size_t bytes) {
     const std::scoped_lock lock(state_->mutex);
@@ -754,6 +800,19 @@ void Arena::commit(std::size_t cache_bytes) {
     Regions cache(&state_->registry, cache_amount);
     state_->general = std::move(general);
     state_->cache = std::move(cache);
+    state_->committed = true;
+}
+
+void Arena::commit_workspace(std::size_t bytes) {
+    const std::scoped_lock lock(state_->mutex);
+    if (!state_->isolated || state_->committed)
+        throw std::logic_error("Expected an isolated CUDA arena in startup");
+    const ArenaDevice selected(state_->device);
+    check(selected.status, "Select device to reserve CUDA workspace backing");
+    const auto amount = align_up(bytes, backing_alignment);
+    if (amount > state_->remaining())
+        throw ArenaError(cudaErrorMemoryAllocation, "Reserve committed CUDA workspace backing");
+    state_->general = Regions(&state_->registry, amount);
     state_->committed = true;
 }
 
@@ -805,7 +864,10 @@ void* Arena::allocate(std::size_t bytes) {
         return state_->allocate(state_->general, bytes);
     const ArenaDevice selected(state_->device);
     check(selected.status, "Select device to allocate startup CUDA storage");
-    return state_->allocate_startup(align_up(bytes, block_alignment));
+    const auto count = align_up(bytes, block_alignment);
+    if (state_->isolated)
+        return state_->allocate_isolated_startup(count);
+    return state_->allocate_startup(count);
 }
 
 void* Arena::allocate_cache(std::size_t bytes) {

@@ -1,7 +1,6 @@
-#include "sglang/server/json_options.h"
-
 #include "sglang/server/text_completion.h"
 
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/server/model_client.h"
 #include "sglang/json.h"
 #include "sglang/server/http.h"
@@ -20,8 +19,25 @@
 namespace sglang::server {
 namespace {
 
-[[noreturn]] void bad_request(const char* message) {
-    throw HttpError("400 Bad Request", message);
+[[noreturn]] void bad_request(const std::string& message) {
+    throw HttpError("400 Bad Request", message.c_str());
+}
+
+bool is_deepseek_v41(const Tokenizer& tokenizer) {
+    return view(tokenizer.profile().tool_call_parser) == "deepseek_v41";
+}
+
+std::string token_range(std::size_t vocab_size) {
+    return "[0, " + std::to_string(vocab_size) + ")";
+}
+
+std::string prompt_budget(std::size_t context_limit) {
+    return "Prompt and output budget must fit the " + std::to_string(context_limit) +
+           "-token context";
+}
+
+std::size_t prompt_byte_limit(const Tokenizer& tokenizer) {
+    return (is_deepseek_v41(tokenizer) ? 16 : 1) * std::size_t{1024} * 1024;
 }
 
 const json::Value* request_field(const json::Object& object, std::string_view key,
@@ -49,7 +65,7 @@ int text_budget(const json::Value& value, std::size_t context_limit,
         bad_request(error);
     }
     if (*budget >= context_limit) {
-        bad_request("Prompt and output budget must fit the 262144-token context");
+        bad_request(prompt_budget(context_limit));
     }
     return static_cast<int>(*budget);
 }
@@ -127,13 +143,13 @@ int bias_token(std::string_view key, TokenId vocab_size) {
     constexpr std::string_view whitespace = " \t\n\r\f\v";
     const auto first = key.find_first_not_of(whitespace);
     if (first == std::string_view::npos) {
-        bad_request("logit_bias keys must be token IDs in [0, 248320)");
+        bad_request("logit_bias keys must be token IDs in " + token_range(vocab_size));
     }
     key = key.substr(first, key.find_last_not_of(whitespace) - first + 1);
     if (key.front() == '+') {
         key.remove_prefix(1);
         if (key.empty() || key.front() < '0' || key.front() > '9') {
-            bad_request("logit_bias keys must be token IDs in [0, 248320)");
+            bad_request("logit_bias keys must be token IDs in " + token_range(vocab_size));
         }
     }
     int token = -1;
@@ -142,7 +158,7 @@ int bias_token(std::string_view key, TokenId vocab_size) {
     const auto parsed = std::from_chars(first_digit, end, token);
     if (parsed.ec != std::errc{} || parsed.ptr != end || token < 0 ||
         static_cast<TokenId>(token) >= vocab_size) {
-        bad_request("logit_bias keys must be token IDs in [0, 248320)");
+        bad_request("logit_bias keys must be token IDs in " + token_range(vocab_size));
     }
     return token;
 }
@@ -363,6 +379,7 @@ TextRequest text_options(const json::Object& object, const CompletionTokenizer& 
         bad_request("Expected n between 1 and 4");
     request.choices = count;
     request.stream = read_bool(object, "stream");
+    request.data_parallel_rank = parse_data_parallel_rank(object);
     request.return_token_ids = read_bool(object, "return_token_ids");
     request.options.temperature = 1.0;
     if (chat) {
@@ -407,7 +424,8 @@ void finish_options(TextRequest& request, const json::Object& object,
         const auto chat_token_limit = tokenizer.get().context_limit() - 2;
         const auto chat_prompt_limit = tokenizer.get().context_limit() - 6;
         if (request.prompt.size() >= chat_prompt_limit) {
-            bad_request("Prompt must fit within the 262144-token context");
+            bad_request("Prompt must fit within the " +
+                        std::to_string(tokenizer.get().context_limit()) + "-token context");
         }
         request.options.max_new_tokens = static_cast<int>(chat_token_limit - request.prompt.size());
     }
@@ -421,20 +439,24 @@ void finish_options(TextRequest& request, const json::Object& object,
     }
 }
 
-void validate_prompt(std::string_view prompt) {
-    if (prompt.empty() || prompt.size() > std::size_t{1024} * 1024) {
-        bad_request("Expected a nonempty prompt string of up to 1048576 bytes");
+void validate_prompt(std::string_view prompt, const Tokenizer& tokenizer) {
+    const auto limit = prompt_byte_limit(tokenizer);
+    if (prompt.empty() || prompt.size() > limit) {
+        bad_request("Expected a nonempty prompt string of up to " + std::to_string(limit) +
+                    " bytes");
     }
 }
 
-void encode_prompt(std::vector<int>& output, int max_new_tokens, std::string_view prompt,
-                   const CompletionTokenizer& tokenizer, std::span<const std::size_t> boundaries) {
+void encode_prompt(
+    std::vector<int>& output, int max_new_tokens, std::string_view prompt,
+    const CompletionTokenizer& tokenizer, std::span<const std::size_t> boundaries,
+    std::span<const SglangModelLiteralV1> literals = std::span<const SglangModelLiteralV1>{}) {
     try {
         const auto& model = tokenizer.get();
         const auto limit = model.context_limit() - max_new_tokens;
-        model.append_encoded(output, prompt, limit, boundaries);
+        model.append_encoded(output, prompt, limit, boundaries, literals);
     } catch (const std::length_error&) {
-        bad_request("Prompt and output budget must fit the 262144-token context");
+        bad_request(prompt_budget(tokenizer.get().context_limit()));
     }
 }
 
@@ -455,20 +477,24 @@ int prompt_retention_end(const Tokenizer& model, std::string_view prompt,
     }
     const auto first = opening_tokens.front();
     const auto marker = model.piece(first, false);
-    if (marker.empty() || !opener.starts_with(marker) || !model.piece(first, true).empty())
+    if (marker.empty() || !opener.starts_with(marker))
         return 0;
+    if (!model.piece(first, true).empty() &&
+        !(is_deepseek_v41(model) && marker == "<｜Assistant｜>")) {
+        return 0;
+    }
     return static_cast<int>(tokens.size() - opening_tokens.size());
 }
 
 std::vector<int> token_prompt(const Tokenizer& tokenizer, const json::Value& input,
-                              int max_new_tokens, const char* shape_error, const char* token_error,
-                              bool allow_empty = false) {
+                              int max_new_tokens, const char* shape_error,
+                              const std::string& token_error, bool allow_empty = false) {
     const auto* tokens = input.array();
     if ((tokens == nullptr) || (tokens->empty() && !allow_empty)) {
         bad_request(shape_error);
     }
     if (tokens->size() > tokenizer.context_limit() - max_new_tokens) {
-        bad_request("Prompt and output budget must fit the 262144-token context");
+        bad_request(prompt_budget(tokenizer.context_limit()));
     }
     std::vector<int> prompt;
     prompt.reserve(tokens->size());
@@ -485,12 +511,12 @@ std::vector<int> token_prompt(const Tokenizer& tokenizer, const json::Value& inp
 std::vector<int> completion_prompt(const json::Value& input, bool text, int max_new_tokens,
                                    const CompletionTokenizer& tokenizer) {
     if (!text) {
-        return token_prompt(tokenizer.get(), input, max_new_tokens,
-                            "Expected a nonempty array of prompt token IDs",
-                            "Prompt token IDs must be integers in [0, 248320)");
+        return token_prompt(
+            tokenizer.get(), input, max_new_tokens, "Expected a nonempty array of prompt token IDs",
+            "Prompt token IDs must be integers in " + token_range(tokenizer.get().vocab_size()));
     }
     const auto prompt = input.string().value_or("");
-    validate_prompt(prompt);
+    validate_prompt(prompt, tokenizer.get());
     std::vector<int> ids;
     encode_prompt(ids, max_new_tokens, prompt, tokenizer, {});
     return ids;
@@ -514,7 +540,8 @@ void parse_completion_batch(const json::Array& list, bool echo, TextCompletionRe
     }
     const int budget = request.options.max_new_tokens;
     if (list.size() * budget > tokenizer.get().context_limit()) {
-        bad_request("Batch output budgets must total at most 262144 tokens");
+        bad_request("Batch output budgets must total at most " +
+                    std::to_string(tokenizer.get().context_limit()) + " tokens");
     }
     const bool text = list.front().string().has_value();
     completion.batch.reserve(list.size());
@@ -533,7 +560,8 @@ void parse_completion_batch(const json::Array& list, bool echo, TextCompletionRe
 
 TextCompletionRequest parse_text(const json::Object& object, const CompletionTokenizer& tokenizer) {
     for (const auto& [key, value] : object) {
-        if (key != "prompt" && key != "n" && key != "echo" && !is_text_option(key)) {
+        if (key != "prompt" && key != "n" && key != "echo" && !is_text_option(key) &&
+            !(key == "data_parallel_rank" && is_deepseek_v41(tokenizer.get()))) {
             throw std::invalid_argument("Unsupported text completion option: " + key);
         }
     }
@@ -568,6 +596,7 @@ TextCompletionRequest parse_text(const json::Object& object, const CompletionTok
     for (auto& item : completion.batch) {
         item.options = request.options;
         item.model_constraint = request.model_constraint;
+        item.data_parallel_rank = request.data_parallel_rank;
     }
     return completion;
 }
@@ -583,7 +612,8 @@ json::Object chat_text_options(const json::OrderedObject& chat, bool media,
                     key == "seed") &&
                    value.is_null()) {
             continue;
-        } else if (is_text_option(key) || key == "top_logprobs" || key == "n") {
+        } else if (is_text_option(key) || key == "top_logprobs" || key == "n" ||
+                   (key == "data_parallel_rank" && is_deepseek_v41(tokenizer.get()))) {
             options.emplace(key, value);
         } else if (key == "max_completion_tokens") {
             if (!value.is_null()) {
@@ -608,13 +638,6 @@ json::Object chat_text_options(const json::OrderedObject& chat, bool media,
     return options;
 }
 
-json::Value parse_body(std::string_view body, const json::ParseOptions& syntax) {
-    try {
-        return json::parse(body, syntax);
-    } catch (const json::ParseError&) {
-        bad_request("Invalid JSON request body");
-    }
-}
 }
 
 CompletionTokenizer::CompletionTokenizer(SglangCapabilityV1 model)
@@ -685,22 +708,6 @@ void set_cache_salt_value(const json::Value& value, DecoderOptions& options) {
     options.prefix_cache_salt = *salt;
 }
 
-void validate_generate_fields(const json::Object& object) {
-    for (const auto& [key, value] : object) {
-        if (key == "text" || key == "input_ids" || key == "sampling_params" || key == "stream" ||
-            key == "cache_salt" || key == "rid" || key == "session_params" ||
-            key == "return_logprob" || key == "logprob_start_len" || key == "top_logprobs_num" ||
-            key == "return_text_in_logprobs") {
-            continue;
-        }
-        if ((key == "return_routed_experts" && (value.is_null() || value.boolean() == false)) ||
-            ((key == "lora_path" || key == "token_ids_logprob") && value.is_null())) {
-            continue;
-        }
-        throw std::invalid_argument("Unsupported /generate field: " + key);
-    }
-}
-
 BatchPrompt generate_options(const json::Value* params, const CompletionTokenizer& tokenizer) {
     BatchPrompt request;
     auto& options = request.options;
@@ -760,14 +767,15 @@ BatchPrompt generate_prompt(const json::Value& input, bool text, BatchPrompt req
     request.text_stops = std::move(stops);
     const auto history_size = (history != nullptr) ? history->size() : 0;
     if (history_size + request.options.max_new_tokens > tokenizer.get().context_limit()) {
-        bad_request("Prompt and output budget must fit the 262144-token context");
+        bad_request(prompt_budget(tokenizer.get().context_limit()));
     }
     const int occupied = request.options.max_new_tokens + static_cast<int>(history_size);
     if (text) {
         const auto prompt = input.string();
-        if (!prompt || (prompt->empty() && (history == nullptr)) ||
-            prompt->size() > std::size_t{1024} * 1024) {
-            bad_request("Expected one nonempty text string of up to 1048576 bytes");
+        const auto limit = prompt_byte_limit(tokenizer.get());
+        if (!prompt || (prompt->empty() && (history == nullptr)) || prompt->size() > limit) {
+            bad_request("Expected one nonempty text string of up to " + std::to_string(limit) +
+                        " bytes");
         }
         if (!prompt->empty()) {
             encode_prompt(request.prompt, occupied, *prompt, tokenizer, {});
@@ -775,7 +783,8 @@ BatchPrompt generate_prompt(const json::Value& input, bool text, BatchPrompt req
     } else {
         request.prompt = token_prompt(
             tokenizer.get(), input, occupied, "Expected one nonempty flat array of input_ids",
-            "input_ids must contain integers in [0, 248320)", history != nullptr);
+            "input_ids must contain integers in " + token_range(tokenizer.get().vocab_size()),
+            history != nullptr);
     }
     if (history != nullptr) {
         request.prompt.insert(request.prompt.begin(), history->begin(), history->end());
@@ -834,56 +843,16 @@ void generate_logprob_options(const GenerateInput& input, std::size_t index, Bat
 
 }
 
-std::size_t GenerateInput::item_count() const {
-    return count * samples;
-}
-
-bool GenerateInput::indexed() const {
-    return batch || samples > 1;
-}
-
-GenerateInput parse_generate_input(std::string_view body) {
-    auto parsed = parse_body(body, native_generate_json);
-    auto* object = parsed.object();
-    if (object == nullptr) {
-        bad_request("Expected a JSON object for /generate");
-    }
-    validate_generate_fields(*object);
-    GenerateInput input;
-    input.stream = read_bool(*object, "stream", false, true);
-    const auto* text = json::get(*object, "text");
-    const auto* ids = json::get(*object, "input_ids");
-    const bool has_text = (text != nullptr) && !text->is_null();
-    const bool has_ids = (ids != nullptr) && !ids->is_null();
-    if (has_text == has_ids) {
-        bad_request("Provide exactly one of text or input_ids");
-    }
-    const auto* list = (has_text ? text : ids)->array();
-    input.text = has_text;
-    input.batch =
-        (list != nullptr) && (has_text || (!list->empty() && (list->front().array() != nullptr)));
-    if (input.batch) {
-        if (list->empty() || list->size() > decoder_batch_max_lanes) {
-            bad_request("Expected 1 to 32 /generate batch items");
-        }
-        input.count = list->size();
-    }
-    input.fields = std::move(*object);
-    const auto* params = json::get(input.fields, "sampling_params");
-    const auto* param_list = generate_parameter_list(params, input.count, false);
-    input.samples = generate_sample_count(input, param_list);
-    if ((param_list != nullptr) && !input.indexed()) {
-        bad_request("Expected one sampling_params object");
-    }
-    return input;
-}
-
 std::vector<BatchPrompt> parse_generate_prompts(const GenerateInput& input,
                                                 const CompletionTokenizer& tokenizer,
                                                 const std::vector<int>* history) {
     const auto& prompt = *json::get(input.fields, input.text ? "text" : "input_ids");
     const auto* params = json::get(input.fields, "sampling_params");
     const auto* salt = json::get(input.fields, "cache_salt");
+    const auto* session = json::get(input.fields, "session_params");
+    const auto* session_params = session != nullptr ? session->object() : nullptr;
+    const auto session_id =
+        session_params != nullptr ? json::get_string(*session_params, "id") : std::nullopt;
     const auto* list = input.batch ? prompt.array() : nullptr;
     const auto* param_list = (params != nullptr) ? params->array() : nullptr;
     const auto* salt_list =
@@ -899,13 +868,18 @@ std::vector<BatchPrompt> parse_generate_prompts(const GenerateInput& input,
     for (std::size_t index = 0; index < input.count; ++index) {
         const auto* item_params = (param_list != nullptr) ? &(*param_list)[index] : nullptr;
         auto item = (item_params != nullptr) ? generate_options(item_params, tokenizer) : broadcast;
+        item.data_parallel_rank = input.data_parallel_rank;
+        if (session_id && is_deepseek_v41(tokenizer.get())) {
+            item.session_id = *session_id;
+        }
         auto& options = item.options;
         const auto* item_salt = (salt_list != nullptr) ? &(*salt_list)[index] : salt;
         if ((item_salt != nullptr) && !item_salt->is_null()) {
             set_cache_salt_value(*item_salt, options);
         }
         if (options.max_new_tokens > remaining / samples) {
-            bad_request("Batch output budgets must total at most 262144 tokens");
+            bad_request("Batch output budgets must total at most " +
+                        std::to_string(tokenizer.get().context_limit()) + " tokens");
         }
         remaining -= options.max_new_tokens * samples;
         auto stops =
@@ -928,7 +902,7 @@ void set_cache_salt(const json::Object& object, DecoderOptions& options) {
 TextRequest parse_chat_request(const json::OrderedObject& chat,
                                const CompletionTokenizer& tokenizer, bool media_enabled,
                                ChatProtocol protocol) {
-    auto media = parse_chat_media(chat, media_enabled, tokenizer.get().model_name());
+    auto media = parse_chat_media(chat, media_enabled, tokenizer.get());
     const auto& renderer = tokenizer.chat_template();
     const auto normalized = renderer.normalize(media ? media->chat : chat);
     const auto options = chat_text_options(normalized, media.has_value(), tokenizer);
@@ -938,15 +912,18 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
         bad_request("Multiple chat choices support text without tools");
     }
     const auto input =
-        protocol == ChatProtocol::completions && !media && tools.tools.empty()
+        protocol == ChatProtocol::completions && tools.tools.empty() &&
+                (!media || is_deepseek_v41(tokenizer.get()))
             ? renderer.text_chat_input(normalized, request.options.generated_top_logprobs >= 0)
             : ChatInput::http;
     std::vector<std::size_t> boundaries;
+    std::vector<SglangModelLiteralV1> literals;
     std::size_t retention_boundary = 0;
     const auto prompt = renderer.render(normalized, input, &tools, &boundaries,
-                                        media ? nullptr : &retention_boundary);
-    validate_prompt(prompt);
-    encode_prompt(request.prompt, request.options.max_new_tokens, prompt, tokenizer, boundaries);
+                                        media ? nullptr : &retention_boundary, &literals);
+    validate_prompt(prompt, tokenizer.get());
+    encode_prompt(request.prompt, request.options.max_new_tokens, prompt, tokenizer, boundaries,
+                  literals);
     request.options.prompt_retention_end =
         prompt_retention_end(tokenizer.get(), prompt, request.prompt, retention_boundary);
     if (media) {
@@ -959,8 +936,12 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
         }
         if (request.prompt.size() >
             tokenizer.get().context_limit() - request.options.max_new_tokens) {
-            bad_request("Expanded prompt and output budget must fit the 262144-token context");
+            bad_request("Expanded prompt and output budget must fit the " +
+                        std::to_string(tokenizer.get().context_limit()) + "-token context");
         }
+    } else if (is_deepseek_v41(tokenizer.get()) &&
+               std::ranges::contains(request.prompt, deepseek_v41::image_token_id)) {
+        bad_request("Image placeholders require inline image inputs");
     }
     finish_options(request, options, tokenizer);
     const auto eos = tokenizer.get().profile().eos_tokens;
@@ -986,5 +967,19 @@ TextRequest parse_chat_request(const json::OrderedObject& chat,
         bad_request("Generated logprobs do not support chat reasoning or tool output parsers");
     }
     return request;
+}
+
+TextRequest parse_chat_request(std::string_view body, const CompletionTokenizer& tokenizer,
+                               bool media_enabled) {
+    json::Value parsed;
+    try {
+        parsed = json::parse(body, json::ordered);
+    } catch (const json::ParseError&) {
+        throw HttpError("400 Bad Request", "Invalid JSON request body");
+    }
+    if (parsed.ordered_object() == nullptr) {
+        throw HttpError("400 Bad Request", "Expected a JSON object for a chat request");
+    }
+    return parse_chat_request(*parsed.ordered_object(), tokenizer, media_enabled);
 }
 }

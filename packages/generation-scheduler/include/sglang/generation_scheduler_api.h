@@ -10,11 +10,14 @@
 typedef struct SglangSchedulerConfigV1 SglangSchedulerConfigV1;
 typedef struct SglangSchedulerItemV1 SglangSchedulerItemV1;
 typedef struct SglangSchedulerLogprobV1 SglangSchedulerLogprobV1;
+typedef struct SglangSchedulerRouteV1 SglangSchedulerRouteV1;
 typedef struct SglangSchedulerLogprobsV1 SglangSchedulerLogprobsV1;
 typedef struct SglangSchedulerOutputV1 SglangSchedulerOutputV1;
 typedef struct SglangSchedulerEventV1 SglangSchedulerEventV1;
 typedef struct SglangSchedulerRuntimeV1 SglangSchedulerRuntimeV1;
 typedef struct SglangSchedulerMetricsV1 SglangSchedulerMetricsV1;
+typedef struct SglangSchedulerDepRankV1 SglangSchedulerDepRankV1;
+typedef struct SglangSchedulerDepMetricsV1 SglangSchedulerDepMetricsV1;
 typedef struct SglangSchedulerProfileStepV1 SglangSchedulerProfileStepV1;
 typedef struct SglangGenerationSchedulerV1 SglangGenerationSchedulerV1;
 typedef struct SglangSchedulerRequestV1 SglangSchedulerRequestV1;
@@ -63,6 +66,12 @@ struct SglangSchedulerItemV1 {
     int (*text_stop)(void* context, const int32_t* ids, int32_t count, int32_t terminal,
                      size_t* matched);
     const void* model_instance;
+};
+
+struct SglangSchedulerRouteV1 {
+    int32_t data_parallel_rank;
+    SglangStringV1 session_id;
+    SglangStringV1 cache_salt;
 };
 
 #define SGLANG_SCHEDULER_INDEXED UINT32_C(1)
@@ -148,6 +157,47 @@ struct SglangSchedulerMetricsV1 {
     int32_t admission_waiting_for_capacity;
 };
 
+struct SglangSchedulerDepRankV1 {
+    uint64_t routed;
+    uint64_t admitted;
+    uint64_t queue_wait_ns;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t matched_rows;
+    uint64_t replay_rows;
+    uint64_t fresh_rows;
+    uint64_t verify_rows;
+    uint64_t draft_rows;
+    uint64_t accepted_draft_rows;
+    uint64_t evictions;
+    uint64_t dummy_waves;
+    uint64_t dummy_wave_ns;
+    uint64_t cancelled_waiters;
+    uint64_t cancelled_active;
+    uint64_t queue_rejections;
+    uint64_t capacity_rejections;
+    int32_t active;
+    int32_t waiting;
+    int32_t resident_pages;
+    int32_t pinned_pages;
+    int32_t max_active_observed;
+    int32_t max_target_rows_observed;
+};
+
+struct SglangSchedulerDepMetricsV1 {
+    int32_t rank_count;
+    int32_t max_active_per_rank;
+    int32_t max_target_rows_per_rank;
+    int32_t rewind_rows;
+    int32_t page_tokens;
+    int32_t page_bytes;
+    int32_t page_capacity_per_rank;
+    int32_t max_waiting_per_rank;
+    uint64_t cache_epoch;
+    uint64_t waves;
+    SglangSchedulerDepRankV1 ranks[4];
+};
+
 struct SglangSchedulerProfileStepV1 {
     uint64_t elapsed_ns;
     int32_t width;
@@ -186,6 +236,10 @@ struct SglangGenerationSchedulerV1 {
     int (*start_profile)(void*, SglangStringV1, size_t, int*, SglangErrorV1*);
     int (*stop_profile)(void*, SglangSchedulerProfileSinkV1, void*, int*, SglangErrorV1*);
     int (*quiesce)(void*, SglangErrorV1*);
+    int (*submit_routed)(void*, int32_t slot, const SglangSchedulerItemV1*, size_t, uint32_t flags,
+                         const SglangSchedulerRouteV1*, SglangSchedulerRequestV1**, SglangErrorV1*);
+    int (*dep_metrics)(void*, SglangSchedulerDepMetricsV1*, SglangErrorV1*);
+    int (*dep_metrics_with_waves)(void*, SglangSchedulerDepMetricsV1*, uint64_t*, SglangErrorV1*);
 };
 
 #endif

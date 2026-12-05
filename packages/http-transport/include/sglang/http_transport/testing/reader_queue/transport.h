@@ -13,7 +13,7 @@ namespace reader_queue {
 
 class ReaderQueueTransport {
   public:
-    ReaderQueueTransport();
+    explicit ReaderQueueTransport(int reader_capacity);
     ~ReaderQueueTransport();
     ReaderQueueTransport(const ReaderQueueTransport&) = delete;
     ReaderQueueTransport& operator=(const ReaderQueueTransport&) = delete;
@@ -29,6 +29,7 @@ class ReaderQueueTransport {
 
   private:
     std::reference_wrapper<const std::atomic<int>> listener_;
+    const int reader_capacity_;
     const int stop_fd_;
 };
 

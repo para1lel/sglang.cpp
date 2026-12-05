@@ -82,10 +82,13 @@ class Tokenizer {
     std::vector<TokenId> encode(std::string_view input,
                                 std::size_t limit = std::numeric_limits<std::size_t>::max(),
                                 bool split_special = false) const;
-    std::vector<TokenId> encode(std::string_view input,
-                                std::span<const std::size_t> boundaries) const;
+    std::vector<TokenId> encode(std::string_view input, std::span<const std::size_t> boundaries,
+                                std::span<const SglangModelLiteralV1> literals =
+                                    std::span<const SglangModelLiteralV1>{}) const;
     void append_encoded(std::vector<int>& output, std::string_view input, std::size_t limit,
-                        std::span<const std::size_t> boundaries) const;
+                        std::span<const std::size_t> boundaries,
+                        std::span<const SglangModelLiteralV1> literals =
+                            std::span<const SglangModelLiteralV1>{}) const;
     std::string_view piece(TokenId id, bool skip_special = false) const;
     void matching_pieces(std::string_view value, std::vector<TokenId>& output) const;
     std::string generation_config() const;
@@ -106,7 +109,8 @@ class ChatTemplate {
                        const ChatTools* tools = nullptr,
                        std::vector<std::size_t>* boundaries = nullptr) const;
     std::string render(const json::OrderedObject& chat, ChatInput input, const ChatTools* tools,
-                       std::vector<std::size_t>* boundaries, std::size_t* retention_boundary) const;
+                       std::vector<std::size_t>* boundaries, std::size_t* retention_boundary,
+                       std::vector<SglangModelLiteralV1>* literals = nullptr) const;
     std::string render(const json::OrderedObject& chat, ChatInput input,
                        const ChatTools& tools) const;
     ChatInput text_chat_input(const json::OrderedObject& chat, bool logprobs) const;

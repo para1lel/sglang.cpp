@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define SGLANG_OPS_DEEPSEEK_V41_CAPABILITY "sglang.ops.cuda.deepseek.v41"
-#define SGLANG_OPS_DEEPSEEK_V41_VERSION "2.1.0"
+#define SGLANG_OPS_DEEPSEEK_V41_VERSION "3.0.0"
 
 #define SGLANG_DEEPSEEK_V41_SCALAR_BF16 UINT8_C(0)
 #define SGLANG_DEEPSEEK_V41_SCALAR_FP32 UINT8_C(1)
@@ -328,10 +328,7 @@ struct SglangOpsDeepSeekV41V1 {
     int32_t (*dspark_tokens)(const SglangDeepSeekV41ContextV1* context, const int32_t* anchors,
                              int32_t noise_token, int32_t* output, int32_t rows, int32_t block_size,
                              void* stream);
-    int32_t (*dspark_markov)(const SglangDeepSeekV41ContextV1* context, const float* base_logits,
-                             const int32_t* previous, const void* embed, const void* head,
-                             float* output, int32_t rows, int32_t vocabulary, int32_t rank,
-                             void* stream);
+    void (*reserved_markov)(const SglangDeepSeekV41ContextV1*);
     int32_t (*linear_expert_mxfp8_bounded)(const SglangDeepSeekV41ContextV1* context,
                                            SglangDeepSeekV41ExpertFp8InputV1 input,
                                            const SglangDeepSeekV41MatrixV1* weights, void* output,

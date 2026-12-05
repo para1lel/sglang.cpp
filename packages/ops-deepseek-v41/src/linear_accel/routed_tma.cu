@@ -1,10 +1,8 @@
 #include "sglang/ops/detail/expert_projection.h"
 
-#include <cuda.h>
 #include <cuda/ptx>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <cudaTypedefs.h>
 
 #include <cstring>
 
@@ -322,19 +320,6 @@ cudaError_t launch_expert_tma(ExpertFp8Input input, RoutedExpertBank bank, void*
 }
 
 namespace sglang::deepseek_v41 {
-namespace {
-
-PFN_cuTensorMapEncodeTiled_v12000 get_encoder() {
-    void* symbol = nullptr;
-    cudaDriverEntryPointQueryResult query{};
-    const auto status = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &symbol, 12000,
-                                                         cudaEnableDefault, &query);
-    return status == cudaSuccess && query == cudaDriverEntryPointSuccess
-               ? reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(symbol)
-               : nullptr;
-}
-
-}
 
 cudaError_t encode_routed_mxfp4_map(Matrix weight, RoutedTensorMap* map) {
     static_assert(sizeof(RoutedTensorMap) == sizeof(CUtensorMap));
@@ -348,9 +333,9 @@ cudaError_t encode_routed_mxfp4_map(Matrix weight, RoutedTensorMap* map) {
         reinterpret_cast<uintptr_t>(weight.scales) % sizeof(unsigned) != 0) {
         return cudaErrorNotSupported;
     }
-    static const auto encode = get_encoder();
-    if (encode == nullptr)
-        return cudaErrorNotSupported;
+    const auto [encode, lookup] = packed_pipeline::tensor_map_encoder();
+    if (lookup != cudaSuccess)
+        return lookup;
     CUtensorMap descriptor{};
     const cuuint64_t dimensions[]{
         static_cast<cuuint64_t>(weight.cols),
@@ -360,13 +345,13 @@ cudaError_t encode_routed_mxfp4_map(Matrix weight, RoutedTensorMap* map) {
     const cuuint32_t box[]{tile, tile};
     const cuuint32_t element_strides[]{1, 1};
     const auto address = reinterpret_cast<CUdeviceptr>(weight.data);
-    const auto status =
+    const auto status = packed_pipeline::tensor_map_status(
         encode(&descriptor, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B, 2,
                reinterpret_cast<void*>(address), dimensions, strides, box, element_strides,
                CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-               CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    if (status != CUDA_SUCCESS)
-        return cudaErrorNotSupported;
+               CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+    if (status != cudaSuccess)
+        return status;
     std::memcpy(map, &descriptor, sizeof(descriptor));
     return cudaSuccess;
 }

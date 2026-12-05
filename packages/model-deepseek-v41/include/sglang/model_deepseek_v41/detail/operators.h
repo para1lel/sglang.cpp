@@ -134,9 +134,6 @@ class Operators {
                        cudaStream_t stream) const noexcept;
     cudaError_t dspark_tokens(const int32_t* anchors, int32_t noise_token, int32_t* output,
                               int32_t rows, int32_t block_size, cudaStream_t stream) const noexcept;
-    cudaError_t dspark_markov(const float* base_logits, const int32_t* previous, const void* embed,
-                              const void* head, float* output, int32_t rows, int32_t vocabulary,
-                              int32_t rank, cudaStream_t stream) const noexcept;
     cudaError_t dspark_output_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
                                     void* scratch, size_t scratch_bytes,
                                     cudaStream_t stream) const noexcept;

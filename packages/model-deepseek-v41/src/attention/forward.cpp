@@ -491,7 +491,8 @@ void TargetAttentionState::forward(int32_t layer, AttentionBuffers buffers, cuda
     if (retained && (!padded_decode || rows > retained_workspace_rows || top_k != max_index_topk))
         throw std::logic_error("Invalid retained target attention decode plan or workspace");
     const bool write_window = layer != candidate_layer || upper.rows() == 0;
-    const bool retained_pair = padded_decode && rows >= 48 && rows <= 96;
+    const bool retained_pair = padded_decode && rows >= retained_projection_pair_min_rows &&
+                               rows <= retained_projection_pair_max_rows;
     const bool joined =
         write_window && !tiles.compact && (rows <= compact_projection_pair_rows || retained_pair) &&
         (rows >= prefill_projection_min_rows || plan.rows() < prefill_projection_min_rows) &&

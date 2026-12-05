@@ -3,16 +3,8 @@
 #include <cuda_runtime.h>
 
 #include <limits>
-#include <optional>
 
 namespace sglang::deepseek_v41 {
-namespace packed_pipeline {
-
-std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* input_scales, Matrix weight,
-                                  uint8_t* output, uint8_t* output_scales, void* bf16, int rows,
-                                  int groups, cudaStream_t stream);
-}
-
 namespace {
 
 constexpr int tile_width = 128;
@@ -56,10 +48,13 @@ cudaError_t project_packed(const PackedProjection& p, cudaStream_t stream) {
         (output.values == nullptr || output.scales == nullptr || columns % scale_width != 0)) {
         return cudaErrorInvalidValue;
     }
-    if (const auto accelerated =
-            packed_pipeline::launch(input.values, input.scales, weight, output.values,
-                                    output.scales, output.bf16, p.rows, p.groups, stream)) {
-        return *accelerated;
+    const auto [encode, status] = packed_pipeline::tensor_map_encoder();
+    if (status == cudaSuccess) {
+        return packed_pipeline::launch(encode, input.values, input.scales, weight, output.values,
+                                       output.scales, output.bf16, p.rows, p.groups, stream);
+    }
+    if (status != cudaErrorNotSupported) {
+        return status;
     }
     const dim3 grid(((columns - 1) / tile_width) + 1, ((p.rows - 1) / expert_tile_rows) + 1,
                     p.groups);

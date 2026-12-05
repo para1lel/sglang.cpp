@@ -565,50 +565,19 @@ void index_selection() {
     check_selected_ids("index selected candidate", selected, select_reference(valid, expected, k));
 }
 
-void draft_markov() {
-    constexpr size_t vocab = 17;
-    constexpr size_t rank = 256;
+void draft_tokens() {
     constexpr size_t rows = 3;
     constexpr int32_t noise = 128799;
     constexpr size_t block = 6;
-    constexpr std::array<int32_t, rows> previous{3, 11, -1};
     constexpr std::array<int32_t, rows> anchors{1, 10, 13};
-    std::array<Bf16, vocab * rank> embed{};
-    std::array<Bf16, vocab * rank> head{};
-    std::array<float, rows * vocab> base{};
-    for (int32_t i = 0; i < static_cast<int32_t>(vocab); ++i) {
-        embed[(i * rank) + 13] = encode((i - 9) * 0.25);
-        embed[(i * rank) + 193] = encode((i - 4) * 0.5);
-        head[(i * rank) + 13] = encode(((i % 5) - 2) * 0.5);
-        head[(i * rank) + 193] = encode(0.125 * i);
-    }
-    for (int32_t i = 0; i < static_cast<int32_t>(base.size()); ++i) {
-        base[i] = static_cast<float>((i % 13) - 7) * 0.0625F;
-    }
-    const Device<Bf16> from(embed);
-    const Device<Bf16> to(head);
-    const Device<float> logits(base);
-    const Device<float> output(base.size());
-    const Device<int32_t> prior(previous);
     const Device<int32_t> seed(anchors);
     const Device<int32_t> draft(rows * block);
     cuda_check(op::dspark_tokens(seed.get(), noise, draft.get(), rows, block, nullptr));
-    cuda_check(op::dspark_markov(logits.get(), prior.get(), from.get(), to.get(), output.get(),
-                                 rows, vocab, rank, nullptr));
     const auto tokens = draft.read();
-    const auto actual = output.read();
     for (size_t row = 0; row < rows; ++row) {
         for (size_t i = 0; i < block; ++i) {
             const size_t index = (row * block) + i;
             near("draft anchor or noise", index, tokens[index], i == 0 ? anchors[row] : noise, 0);
-        }
-        for (int32_t i = 0; i < static_cast<int32_t>(vocab); ++i) {
-            const size_t index = (row * vocab) + i;
-            double expected = base[index];
-            if (const int32_t p = previous[row]; p >= 0) {
-                expected += ((p - 9) * 0.25 * ((i % 5) - 2) * 0.5) + ((p - 4) * 0.5 * i * 0.125);
-            }
-            near("draft Markov logit", index, actual[index], expected, 0);
         }
     }
 }
@@ -815,7 +784,7 @@ int main() {
         multi_hyper_connection();
         pack_records();
         index_selection();
-        draft_markov();
+        draft_tokens();
         for (const auto format : {op::WeightFormat::mxfp8, op::WeightFormat::mxfp4}) {
             for (const int32_t rows : {7, 33}) {
                 linear_projection({format, rows, 64, 33, true});
@@ -834,7 +803,7 @@ int main() {
         linear_projection({op::WeightFormat::mxfp4, 65536, 64, 33, true});
         std::cout
             << "DeepSeek V4.1 operators passed: route 384/6 and 128/3, compressor, sparse MLA,\n"
-               "mHC, cache packing, index selection, DSpark Markov, MXFP8/MXFP4 projection,\n"
+               "mHC, cache packing, index selection, DSpark draft tokens, MXFP8/MXFP4 projection,\n"
                "and production-shape router and shared projections\n";
         return 0;
     } catch (const std::exception& error) {

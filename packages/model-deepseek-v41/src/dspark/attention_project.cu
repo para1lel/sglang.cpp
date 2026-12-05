@@ -21,8 +21,9 @@ constexpr int warp_size = 32;
 constexpr int stages = 4;
 constexpr int threads = 128;
 constexpr int element_threads = 256;
-constexpr int query_rank = 1280;
+constexpr int query_rank = qkv_projection_query_rank;
 constexpr int query_width = 64 * head_width;
+static_assert(hidden_width == qkv_projection_input_width);
 static_assert(hidden_width * sizeof(float) <= query_width * sizeof(__nv_bfloat16));
 
 struct TensorMaps {
@@ -416,15 +417,15 @@ cudaError_t draft_project_qkv(const Operators& operators, const void* input,
         return weight.format == WeightFormat::mxfp8 && weight.rows == output_size &&
                weight.cols == input_size && reinterpret_cast<uintptr_t>(weight.data) % 2 == 0;
     };
-    const bool narrow = rows == draft_block_size &&
-                        matches(weights.wq_a, query_rank, hidden_width) &&
-                        matches(weights.wkv, head_width, hidden_width) &&
-                        matches(weights.wq_b, query_width, query_rank);
-    const bool packed = rows >= expert_tensor_min_rows && rows < 128 && work.attended != nullptr &&
-                        matches(weights.wq_a, query_rank, hidden_width) &&
-                        matches(weights.wkv, head_width, hidden_width) &&
-                        matches(weights.wq_b, query_width, query_rank);
-    const bool joined = packed && rows <= compact_projection_pair_rows;
+    const bool checkpoint_qkv = matches(weights.wq_a, query_rank, hidden_width) &&
+                                matches(weights.wkv, head_width, hidden_width) &&
+                                matches(weights.wq_b, query_width, query_rank);
+    const bool narrow = rows == draft_block_size && checkpoint_qkv;
+    const bool packed =
+        rows >= expert_tensor_min_rows && rows < 128 && work.attended != nullptr && checkpoint_qkv;
+    const bool retained_pair =
+        rows >= retained_projection_pair_min_rows && rows <= retained_projection_pair_max_rows;
+    const bool joined = packed && (rows <= compact_projection_pair_rows || retained_pair);
     auto* values = static_cast<uint8_t*>(work.attended);
     auto* scales = packed ? values + (static_cast<std::size_t>(rows) * hidden_width) : nullptr;
     const auto project = [&](const void* source, Matrix weight, void* target) {

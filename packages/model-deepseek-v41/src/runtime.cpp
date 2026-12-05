@@ -227,7 +227,7 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_DEP_CAPABILITY, "^1.0.0"},
-    {SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, "^2.0.0"},
+    {SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, "^3.0.0"},
     {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
@@ -236,7 +236,7 @@ const SglangPluginV1 plugin{
     SGLANG_PLUGIN_ABI_V1,
     sizeof(SglangPluginV1),
     "model-deepseek-v41",
-    "1.0.0",
+    "1.1.0",
     capabilities,
     std::size(capabilities),
     dependencies,
@@ -247,7 +247,6 @@ const SglangPluginV1 plugin{
     validate_args,
     usage,
 };
-
 }
 
 size_t memory_budget(size_t capacity, double utilization) noexcept {

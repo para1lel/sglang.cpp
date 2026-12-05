@@ -1,7 +1,6 @@
 #include "sglang/model_deepseek_v41/detail/dspark/kernels.h"
 
 #include "sglang/model_deepseek_v41/checkpoint.h"
-#include "sglang/model_deepseek_v41/detail/operators.h"
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
@@ -242,15 +241,25 @@ __global__ __launch_bounds__(threads) void markov_mma(float* logits, MarkovInput
     store_markov_tile(logits, input, coordinates, sums);
 }
 
-void launch_markov_mma(float* logits, MarkovInput input, int32_t bucket, SamplingRows shape,
-                       cudaStream_t stream) {
-    static_assert(vocabulary % markov_tile_columns == 0);
-    constexpr auto blocks = vocabulary / markov_tile_columns;
-    if (bucket <= markov_fragment_rows) {
-        markov_mma<1><<<blocks, threads, 0, stream>>>(logits, input, bucket, shape);
+cudaError_t launch_markov(float* logits, const int32_t* previous, DraftMarkovWeights weights,
+                          int32_t bucket, SamplingRows shape, cudaStream_t stream) {
+    constexpr int32_t tokens_per_block = threads / warp_width;
+    static_assert(vocabulary % tokens_per_block == 0 && vocabulary % markov_tile_columns == 0);
+    const MarkovInput input{
+        .embed = static_cast<const __nv_bfloat16*>(weights.embed),
+        .head = static_cast<const __nv_bfloat16*>(weights.head),
+        .previous = previous,
+    };
+    constexpr auto mma_blocks = vocabulary / markov_tile_columns;
+    if (bucket <= 2) {
+        const dim3 grid(vocabulary / tokens_per_block, bucket);
+        markov_tile<1><<<grid, threads, 0, stream>>>(logits, input, bucket, shape);
+    } else if (bucket <= markov_fragment_rows) {
+        markov_mma<1><<<mma_blocks, threads, 0, stream>>>(logits, input, bucket, shape);
     } else {
-        markov_mma<2><<<blocks, threads, 0, stream>>>(logits, input, bucket, shape);
+        markov_mma<2><<<mma_blocks, threads, 0, stream>>>(logits, input, bucket, shape);
     }
+    return cudaGetLastError();
 }
 
 __global__ void tile_maximum(const float* logits, float* maxima, SamplingRows shape) {
@@ -413,67 +422,54 @@ SamplingWorkspace sampling_workspace(void* scratch, int32_t rows) {
     };
 }
 
-void sample_step(float* logits, const DraftDraws* draws, int32_t* tokens,
-                 SamplingWorkspace workspace, int32_t bucket, int32_t step, SamplingRows shape,
-                 cudaStream_t stream) {
+cudaError_t sample_step(float* logits, const DraftDraws* draws, int32_t* tokens,
+                        SamplingWorkspace workspace, int32_t bucket, int32_t step,
+                        SamplingRows shape, cudaStream_t stream) {
     tile_maximum<<<dim3(tiles, bucket), threads, 0, stream>>>(logits, workspace.maxima, shape);
     weight_prefixes<<<dim3(threads / stripes_per_tile, bucket), threads, 0, stream>>>(
         logits, draws, workspace, shape);
     select_token<<<bucket, threads, 0, stream>>>(logits, draws, workspace, tokens, step, shape);
+    return cudaGetLastError();
 }
 }
 
-cudaError_t draft_markov(const Operators& operators, float* logits, const int32_t* previous,
-                         DraftMarkovWeights weights, int32_t rows, cudaStream_t stream) {
-    constexpr int32_t tokens_per_block = threads / warp_width;
-    static_assert(vocabulary % tokens_per_block == 0);
-    const MarkovInput input{
-        .embed = static_cast<const __nv_bfloat16*>(weights.embed),
-        .head = static_cast<const __nv_bfloat16*>(weights.head),
-        .previous = previous,
-    };
-    if (rows == 1) {
-        markov_tile<1>
-            <<<vocabulary / tokens_per_block, threads, 0, stream>>>(logits, input, rows, {});
-    } else if (rows < 3) {
-        return operators.dspark_markov(logits, previous, weights.embed, weights.head, logits, rows,
-                                       vocabulary, markov_rank, stream);
-    } else {
-        constexpr SamplingRows shape;
-        launch_markov_mma(logits, input, rows, shape, stream);
+cudaError_t draft_markov(float* logits, const int32_t* previous, DraftMarkovWeights weights,
+                         int32_t rows, cudaStream_t stream) {
+    if (rows == 0) {
+        return cudaSuccess;
     }
-    return cudaGetLastError();
+    if (rows < 0 || logits == nullptr || previous == nullptr || weights.embed == nullptr ||
+        weights.head == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    constexpr SamplingRows shape{};
+    return launch_markov(logits, previous, weights, rows, shape, stream);
 }
 
 cudaError_t draft_sample(float* logits, const DraftDraws* draws, int32_t* tokens, void* scratch,
                          int32_t rows, int32_t step, cudaStream_t stream) {
     constexpr SamplingRows shape{};
-    sample_step(logits, draws, tokens, sampling_workspace(scratch, rows), rows, step, shape,
-                stream);
-    return cudaGetLastError();
+    return sample_step(logits, draws, tokens, sampling_workspace(scratch, rows), rows, step, shape,
+                       stream);
 }
 
 cudaError_t draft_sample_bucket(const DraftSamplingBatch& batch, int32_t bucket,
                                 cudaStream_t stream) {
-    constexpr int32_t tokens_per_block = threads / warp_width;
-    constexpr int32_t narrow_bucket_max = 2;
     const auto workspace = sampling_workspace(batch.scratch, bucket);
     for (int32_t step = 0; step < draft_block_size; ++step) {
-        const MarkovInput input{
-            .embed = static_cast<const __nv_bfloat16*>(batch.weights.embed),
-            .head = static_cast<const __nv_bfloat16*>(batch.weights.head),
-            .previous = step == 0 ? batch.anchors : batch.tokens,
-        };
+        const auto* previous = step == 0 ? batch.anchors : batch.tokens;
         const SamplingRows shape{batch.active, step};
-        if (bucket <= narrow_bucket_max) {
-            const dim3 grid(vocabulary / tokens_per_block, bucket);
-            markov_tile<1><<<grid, threads, 0, stream>>>(batch.logits, input, bucket, shape);
-        } else {
-            launch_markov_mma(batch.logits, input, bucket, shape, stream);
+        const auto markov =
+            launch_markov(batch.logits, previous, batch.weights, bucket, shape, stream);
+        if (markov != cudaSuccess) {
+            return markov;
         }
-        sample_step(batch.logits, batch.draws, batch.tokens, workspace, bucket, step, shape,
-                    stream);
+        const auto sample = sample_step(batch.logits, batch.draws, batch.tokens, workspace, bucket,
+                                        step, shape, stream);
+        if (sample != cudaSuccess) {
+            return sample;
+        }
     }
-    return cudaGetLastError();
+    return cudaSuccess;
 }
 }

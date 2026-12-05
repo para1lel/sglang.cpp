@@ -77,7 +77,7 @@ void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes);
 void reserve_ffn_gate(const FfnRank& rank);
 
 FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank,
-                    const Operators* operators = nullptr);
+                    const Operators* operators);
 struct FfnWorkspaceCapacity {
     int device;
     int32_t rows;

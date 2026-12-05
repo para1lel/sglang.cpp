@@ -65,7 +65,7 @@ constexpr SglangOpsDeepSeekV41V1 api{
     .route = Operator<route>::call,
     .swiglu = Operator<swiglu>::call,
     .dspark_tokens = Operator<dspark_tokens>::call,
-    .dspark_markov = Operator<dspark_markov>::call,
+    .reserved_markov = nullptr,
     .linear_expert_mxfp8_bounded = Operator<linear_expert_mxfp8_bounded>::call,
     .encode_routed_mxfp4_map = Operator<encode_routed_mxfp4_map>::call,
     .linear_expert_mxfp8_tma = Operator<linear_expert_mxfp8_tma>::call,

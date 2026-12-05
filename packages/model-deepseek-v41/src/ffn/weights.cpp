@@ -30,13 +30,16 @@ ExpertWeights load_expert(const RankWeights& weights, const std::string& prefix,
 }
 
 void upload_routed_maps(FfnWeights& ffn, const Operators& operators,
-                        const std::vector<Matrix>& routed, int device) {
+                        const std::vector<Matrix>& routed, int device, const std::string& prefix) {
     std::vector<RoutedTensorMap> maps(routed.size());
     for (size_t i = 0; i < maps.size(); ++i) {
         const auto status = operators.encode_routed_mxfp4_map(routed[i], &maps[i]);
         if (status == cudaErrorNotSupported)
             return;
-        check_cuda(status, "Encode DeepSeek routed expert tensor map");
+        if (status != cudaSuccess) {
+            check_cuda(status, "Encode DeepSeek routed expert tensor map " + std::to_string(i) +
+                                   " for " + prefix + " (" + cudaGetErrorName(status) + ")");
+        }
     }
     const auto bytes = maps.size() * sizeof(RoutedTensorMap);
     ffn.routed_maps.reserve(device, bytes);
@@ -91,7 +94,7 @@ FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, i
     check_cuda(cudaMemcpy(ffn.routed.data(), routed.data(), bytes, cudaMemcpyHostToDevice),
                "Upload DeepSeek routed expert descriptors");
     if (operators != nullptr && operators->supports_routed_tma()) {
-        upload_routed_maps(ffn, *operators, routed, weights.device());
+        upload_routed_maps(ffn, *operators, routed, weights.device(), prefix);
     }
     return ffn;
 }

@@ -59,7 +59,8 @@ void upload(DeviceBuffer& device, const std::vector<T>& host, cudaStream_t strea
 }
 
 struct DraftStage {
-    DraftStage(const RankWeights& weights, int32_t rank, const std::string& prefix, int32_t lanes)
+    DraftStage(const Operators& ops, const RankWeights& weights, int32_t rank,
+               const std::string& prefix, int32_t lanes)
         : wq_a(weights.at(prefix + ".attn.wq_a.weight")),
           wq_b(weights.at(prefix + ".attn.wq_b.weight")),
           wkv(weights.at(prefix + ".attn.wkv.weight")),
@@ -69,7 +70,8 @@ struct DraftStage {
           kv_norm(weights.at(prefix + ".attn.kv_norm.weight")),
           sink(static_cast<const float*>(weights.at(prefix + ".attn.attn_sink").data)),
           attention_mhc(load_mhc(weights, prefix, MhcBranch::attention)),
-          ffn_mhc(load_mhc(weights, prefix, MhcBranch::ffn)), ffn(load_ffn(weights, prefix, rank)),
+          ffn_mhc(load_mhc(weights, prefix, MhcBranch::ffn)),
+          ffn(load_ffn(weights, prefix, rank, &ops)),
           ring(weights.device(), static_cast<size_t>(lanes) * draft_window * swa_row_bytes) {
     }
 
@@ -174,9 +176,9 @@ struct DraftModelState {
           markov_embed(weights.at("mtp.2.markov_head.embed.weight")),
           markov_head(weights.at("mtp.2.markov_head.head.weight")),
           stages(std::array<DraftStage, draft_layers>{
-              DraftStage(weights, rank, "mtp.0", lanes),
-              DraftStage(weights, rank, "mtp.1", lanes),
-              DraftStage(weights, rank, "mtp.2", lanes),
+              DraftStage(ops, weights, rank, "mtp.0", lanes),
+              DraftStage(ops, weights, rank, "mtp.1", lanes),
+              DraftStage(ops, weights, rank, "mtp.2", lanes),
           }),
           frequencies(device, (rotary_width / 2) * sizeof(float)), context(lanes),
           lane_used(lanes) {
@@ -557,9 +559,9 @@ void DraftModelState::submit_markov() const {
         const size_t offset = static_cast<size_t>(step) * count;
         auto* output = as<float>(wave.probabilities) + (offset * vocabulary);
         auto* tokens = as<int32_t>(wave.proposals) + offset;
-        check_cuda(draft_markov(operators, output, previous, {markov_embed.data, markov_head.data},
-                                count, stream),
-                   "apply DSpark Markov bias");
+        check_cuda(
+            draft_markov(output, previous, {markov_embed.data, markov_head.data}, count, stream),
+            "apply DSpark Markov bias");
         check_cuda(draft_sample(output, as<DraftDraws>(wave.draws), tokens, wave.output.data(),
                                 count, step, stream),
                    "sample DSpark proposal");
@@ -834,7 +836,7 @@ size_t DraftModel::device_bytes() const noexcept {
                    state_->wave.device_bytes() + state_->verification.device_bytes() +
                    state_->active_lanes.size() + state_->verification_geometry.size();
     for (const auto& stage : state_->stages) {
-        bytes += stage.ring.size() + stage.ffn.routed.size();
+        bytes += stage.ring.size() + stage.ffn.routed.size() + stage.ffn.routed_maps.size();
     }
     return bytes;
 }

@@ -25,8 +25,7 @@ bool complete(const SglangOpsDeepSeekV41V1* api) noexcept {
            api->index_workspace != nullptr && api->index_select_bounded != nullptr &&
            api->mhc_expand != nullptr && api->mhc_mix != nullptr && api->mhc_pre != nullptr &&
            api->mhc_post != nullptr && api->mhc_post_standalone != nullptr &&
-           api->mhc_mean != nullptr && api->swiglu != nullptr && api->dspark_tokens != nullptr &&
-           api->dspark_markov != nullptr;
+           api->mhc_mean != nullptr && api->swiglu != nullptr && api->dspark_tokens != nullptr;
 }
 
 bool has_retained_sparse_attention(const SglangOpsDeepSeekV41V1* api) noexcept {
@@ -403,14 +402,6 @@ cudaError_t Operators::dspark_tokens(const int32_t* anchors, int32_t noise_token
                                      cudaStream_t stream) const noexcept {
     return static_cast<cudaError_t>(
         api_->dspark_tokens(context_, anchors, noise_token, output, rows, block_size, stream));
-}
-
-cudaError_t Operators::dspark_markov(const float* base_logits, const int32_t* previous,
-                                     const void* embed, const void* head, float* output,
-                                     int32_t rows, int32_t vocabulary, int32_t rank,
-                                     cudaStream_t stream) const noexcept {
-    return static_cast<cudaError_t>(api_->dspark_markov(
-        context_, base_logits, previous, embed, head, output, rows, vocabulary, rank, stream));
 }
 
 cudaError_t Operators::dspark_output_mxfp8(const void* input, Matrix weight, void* output,

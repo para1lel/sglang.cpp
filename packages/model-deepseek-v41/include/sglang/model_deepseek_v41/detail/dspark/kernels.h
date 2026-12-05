@@ -9,8 +9,6 @@
 
 namespace sglang::deepseek_v41 {
 
-class Operators;
-
 inline constexpr int32_t draft_window = 128;
 
 struct DraftDraws {
@@ -52,8 +50,8 @@ struct DraftHeadProjection {
     int32_t sm_count;
 };
 void draft_project_wide_head(const DraftHeadProjection& batch, cudaStream_t stream);
-cudaError_t draft_markov(const Operators& operators, float* logits, const int32_t* previous,
-                         DraftMarkovWeights weights, int32_t rows, cudaStream_t stream);
+cudaError_t draft_markov(float* logits, const int32_t* previous, DraftMarkovWeights weights,
+                         int32_t rows, cudaStream_t stream);
 cudaError_t draft_sample(float* logits, const DraftDraws* draws, int32_t* tokens, void* scratch,
                          int32_t rows, int32_t step, cudaStream_t stream);
 cudaError_t draft_sample_bucket(const DraftSamplingBatch& batch, int32_t bucket,

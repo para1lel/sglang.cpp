@@ -672,7 +672,7 @@ size_t RankState::device_bytes() const noexcept {
     if (vision)
         bytes += vision->device_bytes();
     for (const auto& layer : layers) {
-        bytes += layer.weights.routed_maps.size();
+        bytes += layer.weights.routed.size() + layer.weights.routed_maps.size();
     }
     if (draft)
         bytes += draft->device_bytes();

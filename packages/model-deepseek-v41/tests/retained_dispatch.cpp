@@ -194,7 +194,6 @@ SglangOpsDeepSeekV41V1 provider() {
     api.mhc_mean = ignore(api.mhc_mean);
     api.swiglu = ignore(api.swiglu);
     api.dspark_tokens = ignore(api.dspark_tokens);
-    api.dspark_markov = ignore(api.dspark_markov);
     api.retained_sparse_workspace = [](const SglangDeepSeekV41ContextV1* context, int32_t rows) {
         return rows != context->missing_workspace_width &&
                        std::ranges::find(retained_widths, rows) != retained_widths.end()

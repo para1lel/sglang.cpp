@@ -1,13 +1,9 @@
-#include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops/detail/expert_projection.h"
 
 #include <cooperative_groups.h>
-#include <cuda.h>
 #include <cuda_bf16.h>
-#include <cudaTypedefs.h>
 #include <cuda_fp8.h>
 #include <cuda/ptx>
-
-#include <optional>
 
 #include <bit>
 #include <cstdint>
@@ -357,14 +353,6 @@ __global__ __launch_bounds__(threads) void project_pair(const __grid_constant__ 
                                                      tile, buffers, pipeline, slice);
 }
 
-PFN_cuTensorMapEncodeTiled_v12000 get_encoder() {
-    void* symbol = nullptr;
-    const auto status = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &symbol, 12000,
-                                                         cudaEnableDefault, nullptr);
-    return status == cudaSuccess ? reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(symbol)
-                                 : nullptr;
-}
-
 struct Shape {
     int rows;
     int groups;
@@ -406,8 +394,8 @@ __global__ void quantize_prefill(PrefillInput prefill, int64_t groups) {
 }
 
 template <int Rows>
-bool encode_activations(PFN_cuTensorMapEncodeTiled_v12000 encode, CUtensorMap& map, uint8_t* values,
-                        Shape shape, int32_t reduction) {
+cudaError_t encode_activations(TensorMapEncode encode, CUtensorMap& map, const uint8_t* values,
+                               Shape shape, int32_t reduction) {
     const auto [rows, groups] = shape;
     const auto width = static_cast<cuuint64_t>(reduction);
     const cuuint64_t a_shape[]{
@@ -418,23 +406,31 @@ bool encode_activations(PFN_cuTensorMapEncodeTiled_v12000 encode, CUtensorMap& m
     const cuuint64_t a_stride[]{width, width * static_cast<cuuint64_t>(groups)};
     const cuuint32_t a_tile[]{depth, 1, Rows};
     const cuuint32_t strides[]{1, 1, 1};
-    return encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, values, a_shape, a_stride, a_tile,
-                  strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                  CU_TENSOR_MAP_L2_PROMOTION_NONE,
-                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+    const auto address = reinterpret_cast<CUdeviceptr>(values);
+    return tensor_map_status(
+        encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, reinterpret_cast<void*>(address), a_shape,
+               a_stride, a_tile, strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+               CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 
-bool encode_weight(PFN_cuTensorMapEncodeTiled_v12000 encode, CUtensorMap& map, Matrix weight) {
-    const auto width = static_cast<cuuint64_t>(weight.cols);
-    const cuuint64_t shape[]{width, static_cast<cuuint64_t>(weight.rows)};
+struct MatrixShape {
+    int rows;
+    int reduction;
+};
+
+template <unsigned TileRows = columns>
+cudaError_t encode_matrix(TensorMapEncode encode, CUtensorMap& map, const void* data,
+                          MatrixShape matrix) {
+    const auto width = static_cast<cuuint64_t>(matrix.reduction);
+    const cuuint64_t shape[]{width, static_cast<cuuint64_t>(matrix.rows)};
     const cuuint64_t stride[]{width};
-    const cuuint32_t tile[]{depth, columns};
+    const cuuint32_t tile[]{depth, TileRows};
     const cuuint32_t strides[]{1, 1};
-    const auto address = reinterpret_cast<CUdeviceptr>(weight.data);
-    return encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, reinterpret_cast<void*>(address), shape,
-                  stride, tile, strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+    const auto address = reinterpret_cast<CUdeviceptr>(data);
+    return tensor_map_status(
+        encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, reinterpret_cast<void*>(address), shape,
+               stride, tile, strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+               CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 
 cudaError_t pack_activation(PrefillInput prefill, int64_t values, cudaStream_t stream) {
@@ -447,7 +443,6 @@ cudaError_t pack_activation(PrefillInput prefill, int64_t values, cudaStream_t s
 
 constexpr int narrow_features = 16;
 constexpr int narrow_rows = 8;
-constexpr int narrow_reduction = 5120;
 constexpr int narrow_chunk = 512;
 constexpr int narrow_warps = 4;
 constexpr int narrow_stages = 3;
@@ -503,7 +498,7 @@ __device__ void load_narrow_tile(void* output, const CUtensorMap* map, int2 coor
                  : "memory");
 }
 
-constexpr int narrow_chunks = narrow_reduction / narrow_chunk;
+constexpr int narrow_chunks = qkv_projection_input_width / narrow_chunk;
 constexpr int narrow_tiles = narrow_chunk / depth;
 struct NarrowWork {
     NarrowTile operands[narrow_stages][narrow_tiles];
@@ -614,7 +609,7 @@ __global__ void project_narrow_pair(const __grid_constant__ TensorMaps maps,
     }
     const int feature_lane = lane / 4;
     const int token = 2 * (lane % 4);
-    constexpr int scales = narrow_reduction / scale_group;
+    constexpr int scales = qkv_projection_input_width / scale_group;
     const auto weight_group = static_cast<int64_t>(column / scale_group);
     const int row0 = row + token;
     const int row1 = row0 + 1;
@@ -645,36 +640,30 @@ __global__ void project_narrow_pair(const __grid_constant__ TensorMaps maps,
     }
 }
 
-template <unsigned Height>
-bool encode_narrow(PFN_cuTensorMapEncodeTiled_v12000 encode, CUdeviceptr source, CUtensorMap& map,
-                   int rows) {
-    const cuuint64_t shape[]{narrow_reduction, static_cast<cuuint64_t>(rows)};
-    const cuuint64_t stride[]{narrow_reduction};
-    const cuuint32_t tile[]{depth, Height};
-    const cuuint32_t strides[]{1, 1};
-    return encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, reinterpret_cast<void*>(source), shape,
-                  stride, tile, strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
-}
-
-std::optional<cudaError_t> launch_narrow_pair(PrefillInput source, Bf16Projection first,
-                                              Bf16Projection second, int rows,
-                                              cudaStream_t stream) {
-    static const auto encode = get_encoder();
+cudaError_t launch_narrow_pair(TensorMapEncode encode, PrefillInput source, Bf16Projection first,
+                               Bf16Projection second, int rows, cudaStream_t stream) {
     TensorMaps maps{};
     JoinedWeights pair{{}, first, second};
-    if (encode == nullptr ||
-        !encode_narrow<narrow_rows>(encode, reinterpret_cast<CUdeviceptr>(source.packed),
-                                    maps.activations, rows) ||
-        !encode_narrow<narrow_features>(encode, reinterpret_cast<CUdeviceptr>(first.weight.data),
-                                        maps.weights, first.weight.rows) ||
-        !encode_narrow<narrow_features>(encode, reinterpret_cast<CUdeviceptr>(second.weight.data),
-                                        pair.second_map, second.weight.rows)) {
-        return std::nullopt;
-    }
     if (const auto status =
-            pack_activation(source, static_cast<int64_t>(rows) * narrow_reduction, stream);
+            encode_matrix<narrow_rows>(encode, maps.activations, source.packed,
+                                       {.rows = rows, .reduction = qkv_projection_input_width});
+        status != cudaSuccess) {
+        return status;
+    }
+    if (const auto status = encode_matrix<narrow_features>(
+            encode, maps.weights, first.weight.data,
+            {.rows = first.weight.rows, .reduction = first.weight.cols});
+        status != cudaSuccess) {
+        return status;
+    }
+    if (const auto status = encode_matrix<narrow_features>(
+            encode, pair.second_map, second.weight.data,
+            {.rows = second.weight.rows, .reduction = second.weight.cols});
+        status != cudaSuccess) {
+        return status;
+    }
+    if (const auto status = pack_activation(
+            source, static_cast<int64_t>(rows) * qkv_projection_input_width, stream);
         status != cudaSuccess) {
         return status;
     }
@@ -687,16 +676,18 @@ std::optional<cudaError_t> launch_narrow_pair(PrefillInput source, Bf16Projectio
 
 template <int Rows, bool CompactOutput = false, int Slices = 1,
           int Stages = stage_count<Rows, CompactOutput>>
-std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape shape,
-                                       cudaStream_t stream, PrefillInput prefill = PrefillInput{}) {
-    static const auto encode = get_encoder();
+cudaError_t launch_tile(TensorMapEncode encode, Operands operands, Matrix weight, Shape shape,
+                        cudaStream_t stream, PrefillInput prefill = PrefillInput{}) {
     TensorMaps maps{};
-    const auto address = reinterpret_cast<CUdeviceptr>(operands.values);
-    if (encode == nullptr ||
-        !encode_activations<Rows>(encode, maps.activations, reinterpret_cast<uint8_t*>(address),
-                                  shape, weight.cols) ||
-        !encode_weight(encode, maps.weights, weight)) {
-        return std::nullopt;
+    if (const auto status =
+            encode_activations<Rows>(encode, maps.activations, operands.values, shape, weight.cols);
+        status != cudaSuccess) {
+        return status;
+    }
+    if (const auto status = encode_matrix(encode, maps.weights, weight.data,
+                                          {.rows = weight.rows, .reduction = weight.cols});
+        status != cudaSuccess) {
+        return status;
     }
     const auto [rows, groups] = shape;
     const auto columns_per_group = weight.rows / groups;
@@ -728,17 +719,26 @@ std::optional<cudaError_t> launch_tile(Operands operands, Matrix weight, Shape s
 }
 
 template <int Rows, int Slices = 1, int Stages = stage_count<Rows>, bool RowTiles = false>
-std::optional<cudaError_t> launch_pair(PrefillInput source, Bf16Projection first,
-                                       Bf16Projection second, int rows, cudaStream_t stream) {
-    static const auto encode = get_encoder();
+cudaError_t launch_pair(TensorMapEncode encode, PrefillInput source, Bf16Projection first,
+                        Bf16Projection second, int rows, cudaStream_t stream) {
     TensorMaps maps{};
     JoinedWeights pair{{}, first, second};
-    if (encode == nullptr ||
-        !encode_activations<Rows>(encode, maps.activations, source.packed, {rows, 1},
-                                  first.weight.cols) ||
-        !encode_weight(encode, maps.weights, first.weight) ||
-        !encode_weight(encode, pair.second_map, second.weight)) {
-        return std::nullopt;
+    if (const auto status = encode_activations<Rows>(encode, maps.activations, source.packed,
+                                                     {rows, 1}, first.weight.cols);
+        status != cudaSuccess) {
+        return status;
+    }
+    if (const auto status =
+            encode_matrix(encode, maps.weights, first.weight.data,
+                          {.rows = first.weight.rows, .reduction = first.weight.cols});
+        status != cudaSuccess) {
+        return status;
+    }
+    if (const auto status =
+            encode_matrix(encode, pair.second_map, second.weight.data,
+                          {.rows = second.weight.rows, .reduction = second.weight.cols});
+        status != cudaSuccess) {
+        return status;
     }
     if (const auto status =
             pack_activation(source, static_cast<int64_t>(rows) * first.weight.cols, stream);
@@ -764,43 +764,43 @@ std::optional<cudaError_t> launch_pair(PrefillInput source, Bf16Projection first
 }
 
 bool retained_pair_width(int rows) {
-    return rows >= 48 && rows <= 96;
+    return rows >= retained_projection_pair_min_rows && rows <= retained_projection_pair_max_rows;
 }
 
 bool is_qkv_pair(Bf16Projection first, Bf16Projection second) {
-    return first.weight.rows == 1280 && second.weight.rows == 512 &&
-           first.weight.cols == narrow_reduction && second.weight.cols == narrow_reduction;
+    return first.weight.rows == qkv_projection_query_rank && second.weight.rows == head_width &&
+           first.weight.cols == qkv_projection_input_width &&
+           second.weight.cols == qkv_projection_input_width;
 }
 
-std::optional<cudaError_t> joined(const void* input, Bf16Projection first, Bf16Projection second,
-                                  int32_t rows, uint8_t* packed, uint8_t* scales,
-                                  cudaStream_t stream) {
+cudaError_t joined(TensorMapEncode encode, const void* input, Bf16Projection first,
+                   Bf16Projection second, int32_t rows, uint8_t* packed, uint8_t* scales,
+                   cudaStream_t stream) {
     const PrefillInput source{static_cast<const __nv_bfloat16*>(input), packed, scales};
     const bool qkv = is_qkv_pair(first, second);
     if (retained_pair_width(rows) && qkv) {
-        return launch_pair<16, 1, packed_bf16_stages, true>(source, first, second, rows, stream);
+        return launch_pair<16, 1, packed_bf16_stages, true>(encode, source, first, second, rows,
+                                                            stream);
     }
     if (rows <= 16 && qkv) {
-        if (const auto status = launch_narrow_pair(source, first, second, rows, stream)) {
-            return status;
-        }
+        return launch_narrow_pair(encode, source, first, second, rows, stream);
     }
     if (rows <= 8) {
-        return launch_pair<8>(source, first, second, rows, stream);
+        return launch_pair<8>(encode, source, first, second, rows, stream);
     }
     if (rows <= 16) {
-        return launch_pair<16>(source, first, second, rows, stream);
+        return launch_pair<16>(encode, source, first, second, rows, stream);
     }
     if (rows <= 32 && qkv) {
-        return launch_pair<32, 2>(source, first, second, rows, stream);
+        return launch_pair<32, 2>(encode, source, first, second, rows, stream);
     }
-    return launch_pair<32>(source, first, second, rows, stream);
+    return launch_pair<32>(encode, source, first, second, rows, stream);
 }
 }
 
-extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* input_scales,
-                                         Matrix weight, uint8_t* output, uint8_t* output_scales,
-                                         void* bf16, int rows, int groups, cudaStream_t stream) {
+cudaError_t launch(TensorMapEncode encode, const uint8_t* input, const uint8_t* input_scales,
+                   Matrix weight, uint8_t* output, uint8_t* output_scales, void* bf16, int rows,
+                   int groups, cudaStream_t stream) {
     const Operands operands{
         input, input_scales, output, output_scales, static_cast<__nv_bfloat16*>(bf16),
     };
@@ -811,19 +811,20 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
         weight.cols == output_input_width) {
         constexpr int compact_output_stages = 8;
         if (rows == 6) {
-            return launch_tile<8, false, 2, compact_output_stages>(operands, weight, shape, stream);
+            return launch_tile<8, false, 2, compact_output_stages>(encode, operands, weight, shape,
+                                                                   stream);
         }
         if (rows == 12) {
-            return launch_tile<16, false, 2, compact_output_stages>(operands, weight, shape,
+            return launch_tile<16, false, 2, compact_output_stages>(encode, operands, weight, shape,
                                                                     stream);
         }
         if (rows <= 8) {
-            return launch_tile<8, false, 2>(operands, weight, shape, stream);
+            return launch_tile<8, false, 2>(encode, operands, weight, shape, stream);
         }
         if (rows <= 16) {
-            return launch_tile<16, false, 2>(operands, weight, shape, stream);
+            return launch_tile<16, false, 2>(encode, operands, weight, shape, stream);
         }
-        return launch_tile<32, false, 2>(operands, weight, shape, stream);
+        return launch_tile<32, false, 2>(encode, operands, weight, shape, stream);
     }
     constexpr int row_tile = 32;
     constexpr int max_row_tiles = 3;
@@ -833,43 +834,41 @@ extern std::optional<cudaError_t> launch(const uint8_t* input, const uint8_t* in
     if (rows > row_tile && row_tiles <= max_row_tiles && groups == 1 && bf16 != nullptr &&
         weight.cols >= 4 * packed_bf16_stages * depth &&
         weight.cols % (packed_bf16_stages * depth) == 0 && column_tiles <= max_blocks / row_tiles) {
-        return launch_tile<row_tile, false, 1, packed_bf16_stages>(operands, weight, shape, stream);
+        return launch_tile<row_tile, false, 1, packed_bf16_stages>(encode, operands, weight, shape,
+                                                                   stream);
     }
     constexpr int minimum_packed_prefill_rows = 512;
     constexpr int maximum_packed_prefill_rows = 1024;
     if (rows >= minimum_packed_prefill_rows && rows <= maximum_packed_prefill_rows) {
-        if (const auto status = launch_tile<prefill_rows>(operands, weight, shape, stream)) {
-            return status;
-        }
+        return launch_tile<prefill_rows>(encode, operands, weight, shape, stream);
     }
     const bool output_a =
         groups == 8 && weight.rows == 8192 && weight.cols == 4096 && bf16 == nullptr;
     if (rows <= 16 && output_a) {
-        return rows <= 8 ? launch_tile<8, true>(operands, weight, shape, stream)
-                         : launch_tile<16, true>(operands, weight, shape, stream);
+        return rows <= 8 ? launch_tile<8, true>(encode, operands, weight, shape, stream)
+                         : launch_tile<16, true>(encode, operands, weight, shape, stream);
     }
     if (rows <= 8) {
-        return launch_tile<8>(operands, weight, shape, stream);
+        return launch_tile<8>(encode, operands, weight, shape, stream);
     }
     if (rows <= 16) {
-        return launch_tile<16>(operands, weight, shape, stream);
+        return launch_tile<16>(encode, operands, weight, shape, stream);
     }
-    return launch_tile<32>(operands, weight, shape, stream);
+    return launch_tile<32>(encode, operands, weight, shape, stream);
 }
 
-extern std::optional<cudaError_t> prefill(const void* input, Matrix weight, void* output,
-                                          int32_t rows, uint8_t* packed, uint8_t* scales,
-                                          cudaStream_t stream) {
+static cudaError_t prefill(TensorMapEncode encode, const void* input, Matrix weight, void* output,
+                           int32_t rows, uint8_t* packed, uint8_t* scales, cudaStream_t stream) {
     const Operands operands{packed, scales, nullptr, nullptr, static_cast<__nv_bfloat16*>(output)};
     const PrefillInput source{static_cast<const __nv_bfloat16*>(input), packed, scales};
     const Shape shape{rows, 1};
     if (rows <= 8) {
-        return launch_tile<8>(operands, weight, shape, stream, source);
+        return launch_tile<8>(encode, operands, weight, shape, stream, source);
     }
     if (rows <= 16) {
-        return launch_tile<16>(operands, weight, shape, stream, source);
+        return launch_tile<16>(encode, operands, weight, shape, stream, source);
     }
-    return launch_tile<prefill_rows>(operands, weight, shape, stream, source);
+    return launch_tile<prefill_rows>(encode, operands, weight, shape, stream, source);
 }
 }
 
@@ -887,9 +886,13 @@ cudaError_t prefill_projection(const void* input, Matrix weight, void* output, i
         weight.scales != nullptr && reinterpret_cast<uintptr_t>(input) % sizeof(uint2) == 0 &&
         reinterpret_cast<uintptr_t>(scales) % sizeof(unsigned) == 0 &&
         reinterpret_cast<uintptr_t>(weight.scales) % sizeof(unsigned) == 0) {
-        if (const auto status =
-                packed_pipeline::prefill(input, weight, output, rows, packed, scales, stream)) {
-            return *status;
+        const auto [encode, status] = packed_pipeline::tensor_map_encoder();
+        if (status == cudaSuccess) {
+            return packed_pipeline::prefill(encode, input, weight, output, rows, packed, scales,
+                                            stream);
+        }
+        if (status != cudaErrorNotSupported) {
+            return status;
         }
     }
     return linear(input, weight, output, rows, Scalar::bf16, Scalar::bf16, stream);
@@ -920,9 +923,13 @@ cudaError_t linear_pair_mxfp8(const void* input, Bf16Projection first, Bf16Proje
         scales != nullptr && reinterpret_cast<uintptr_t>(input) % sizeof(uint2) == 0 &&
         reinterpret_cast<uintptr_t>(scales) % sizeof(unsigned) == 0 && can_join(first) &&
         can_join(second)) {
-        if (const auto status =
-                packed_pipeline::joined(input, first, second, rows, packed, scales, stream)) {
-            return *status;
+        const auto [encode, status] = packed_pipeline::tensor_map_encoder();
+        if (status == cudaSuccess) {
+            return packed_pipeline::joined(encode, input, first, second, rows, packed, scales,
+                                           stream);
+        }
+        if (status != cudaErrorNotSupported) {
+            return status;
         }
     }
     if (const auto status =

@@ -1,6 +1,5 @@
 #include "sglang/ops/deepseek_v41.h"
 
-#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
@@ -117,41 +116,6 @@ __global__ void dspark_tokens_kernel(const int32_t* anchors, int32_t noise, int3
     }
 }
 
-struct MarkovInputs {
-    const __nv_bfloat16* embed;
-    const __nv_bfloat16* head;
-    int32_t vocabulary;
-    int32_t rank;
-};
-
-__global__ void markov_kernel(const float* base, const int32_t* previous, MarkovInputs inputs,
-                              float* output) {
-    constexpr int32_t warps = threads / 32;
-    const int32_t token =
-        (static_cast<int32_t>(blockIdx.x) * warps) + (static_cast<int32_t>(threadIdx.x) / 32);
-    if (token >= inputs.vocabulary) {
-        return;
-    }
-    const auto row = static_cast<int32_t>(blockIdx.y);
-    const int32_t lane = static_cast<int32_t>(threadIdx.x) % 32;
-    const int32_t preceding = previous[row];
-    float dot = 0.0F;
-    if (preceding >= 0 && preceding < inputs.vocabulary) {
-        const auto* from = inputs.embed + (static_cast<int64_t>(preceding) * inputs.rank);
-        const auto* to = inputs.head + (static_cast<int64_t>(token) * inputs.rank);
-        for (int32_t i = lane; i < inputs.rank; i += 32) {
-            dot = fmaf(__bfloat162float(from[i]), __bfloat162float(to[i]), dot);
-        }
-        for (int32_t delta = 16; delta > 0; delta /= 2) {
-            dot += __shfl_down_sync(0xffffffffU, dot, delta);
-        }
-    }
-    if (lane == 0) {
-        const int64_t i = (static_cast<int64_t>(row) * inputs.vocabulary) + token;
-        output[i] = base[i] + dot;
-    }
-}
-
 }
 
 cudaError_t route(const float* logits, const float* bias, int32_t* expert_ids, float* weights,
@@ -192,29 +156,6 @@ cudaError_t dspark_tokens(const int32_t* anchors, int32_t noise_token, int32_t* 
     dspark_tokens_kernel<<<blocks, threads, 0, stream>>>(
         anchors, noise_token, output,
         DraftTokenShape{.elements = elements, .block_size = block_size});
-    return cudaGetLastError();
-}
-
-cudaError_t dspark_markov(const float* base_logits, const int32_t* previous, const void* embed,
-                          const void* head, float* output, int32_t rows, int32_t vocabulary,
-                          int32_t rank, cudaStream_t stream) {
-    if (rows == 0) {
-        return cudaSuccess;
-    }
-    if (rows < 0 || rows > 65535 || vocabulary <= 0 || rank <= 0 || base_logits == nullptr ||
-        previous == nullptr || embed == nullptr || head == nullptr || output == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    constexpr int32_t warps = threads / 32;
-    markov_kernel<<<dim3(((vocabulary - 1) / warps) + 1, rows), threads, 0, stream>>>(
-        base_logits, previous,
-        MarkovInputs{
-            .embed = static_cast<const __nv_bfloat16*>(embed),
-            .head = static_cast<const __nv_bfloat16*>(head),
-            .vocabulary = vocabulary,
-            .rank = rank,
-        },
-        output);
     return cudaGetLastError();
 }
 

@@ -70,6 +70,10 @@ cudaError_t linear_prefill_mxfp8_wide(const void* input, Matrix weight, void* ou
                                       uint8_t* packed, uint8_t* scales, cudaStream_t stream);
 
 inline constexpr int32_t compact_projection_pair_rows = 32;
+inline constexpr int32_t retained_projection_pair_min_rows = 48;
+inline constexpr int32_t retained_projection_pair_max_rows = 96;
+inline constexpr int32_t qkv_projection_input_width = 5120;
+inline constexpr int32_t qkv_projection_query_rank = 1280;
 
 using Bf16Projection = SglangDeepSeekV41Bf16ProjectionV1;
 
@@ -170,9 +174,6 @@ cudaError_t swiglu(const void* gate, const void* up, const float* weights, void*
                    int32_t rows, int32_t width, float limit, cudaStream_t stream);
 cudaError_t dspark_tokens(const int32_t* anchors, int32_t noise_token, int32_t* output,
                           int32_t rows, int32_t block_size, cudaStream_t stream);
-cudaError_t dspark_markov(const float* base_logits, const int32_t* previous, const void* embed,
-                          const void* head, float* output, int32_t rows, int32_t vocabulary,
-                          int32_t rank, cudaStream_t stream);
 cudaError_t dspark_output_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
                                 void* scratch, size_t scratch_bytes, cudaStream_t stream);
 }

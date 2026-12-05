@@ -25,7 +25,7 @@ target_end()
 
 target("sglang-model-deepseek-v41")
     set_kind("shared")
-    set_version("1.0.0")
+    set_version("1.1.0")
     set_values("sglang.plugin.name", "model-deepseek-v41")
     set_targetdir("$(builddir)/packages/model-deepseek-v41")
     add_rules("sglang.plugin")

@@ -419,6 +419,34 @@ def test_staged_hook_rejects_head_advance_during_change_selection(tmp_path: Path
     assert repo.git("rev-parse", "HEAD").strip() == advanced
 
 
+def test_fixture_size_limit_uses_selected_blob(tmp_path: Path) -> None:
+    repo = seed_repository(tmp_path)
+    selected = repo.alternate(relative=True)
+    name = "fixtures/nested/payload.bin"
+    limit = 25 * 1024 * 1024
+    repo.write(name, "")
+    path = repo.root / name
+    with path.open("r+b") as fixture:
+        fixture.truncate(limit)
+    selected.git("add", "--", name)
+    with path.open("r+b") as fixture:
+        fixture.truncate(limit + 1)
+    repo.git("add", "--", name)
+    repo.write(name, "local replacement")
+
+    assert_passed(selected.hook())
+    assert_rejected(repo.hook(), f"{name}:", "25 MiB", stderr_only=True)
+
+
+def test_staged_sqlite_requires_root_fixture_directory(tmp_path: Path) -> None:
+    name = "fixtures/nested/capture.sqlite"
+    repo = seed_repository(tmp_path, {name: "data"})
+    wrong_directory = "nested/fixtures/capture.sqlite"
+    (repo.root / wrong_directory).parent.mkdir(parents=True)
+    repo.git("mv", "--", name, wrong_directory)
+    assert_rejected(repo.hook(), f"{wrong_directory}:", "Stage SQLite files", stderr_only=True)
+
+
 def plugin_at_line_limit(name: str) -> dict[str, str]:
     package = f"packages/{name}"
     sources = {

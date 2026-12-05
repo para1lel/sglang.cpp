@@ -20,6 +20,14 @@ Qualify the production dependency boundary with a clean, independent build and i
 
 ## Constraints and failure behavior
 
+### Repository fixtures
+
+Keep maintained fixtures, including the four `compact-c16.*.sqlite` databases, in the repository-root `fixtures/` directory.
+Track regular fixture files by default up to and including 25 MiB (26,214,400 bytes) per file. [Fixture directory](../fixtures/)
+
+Keep larger fixtures local. You can exclude a directory of local fixtures through Git's `info/exclude` file.
+Write temporary raw output to ignored `artifacts/`.
+
 ### Native header placement
 
 Put native headers under `core/include/` or the owning package's `packages/<name>/include/`.

@@ -64,6 +64,11 @@ and here-documents are not comments. Remove comments only from code files you ac
 do not clean up untouched legacy files. Perform semantic and English review separately.
 Keep raw results in `artifacts/`.
 
+Keep maintained SQLite files in the root `fixtures/` directory.
+Git hooks allow up to 25 MiB (26,214,400 bytes) per fixture file, including files in subdirectories.
+Keep larger files local. The ignored `artifacts/` directory can hold them.
+[Repository fixture policy](docs/development.md#repository-fixtures)
+
 Put every native project header under its owner's `include/` directory.
 [Header layout and pre-commit rules](docs/development.md#native-header-placement)
 

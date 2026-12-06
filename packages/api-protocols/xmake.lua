@@ -7,9 +7,7 @@ target("sglang_protocol_model_client")
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     add_deps("sglang_json")
     add_includedirs("include", "../model-qwen/include", {public = true})
-    add_files("src/anthropic_count.cpp", "src/tokenization_validation.cpp",
-              "src/detail/model_client.cpp", "src/detail/chat_model.cpp",
-              "src/detail/wire_json.cpp")
+    add_files("src/anthropic_count.cpp", "src/detail/model_client.cpp")
 target_end()
 
 target("sglang_protocol_chat_media")
@@ -33,8 +31,7 @@ target("sglang-api-protocols")
                     "../api-tokenization/include", "../generation-scheduler/include",
                     "../model-qwen-decoder/include", "../parallel-runtime/include")
     add_headerfiles("../http-transport/include/(sglang/http_transport.h)")
-    add_files("src/*.cpp|chat_media.cpp|anthropic_count.cpp|tokenization_validation.cpp",
-              "src/detail/*.cpp|model_client.cpp|chat_model.cpp|wire_json.cpp")
+    add_files("src/*.cpp|chat_media.cpp|anthropic_count.cpp")
     add_links("crypto", "icuuc")
     add_syslinks("pthread")
     if prefix then

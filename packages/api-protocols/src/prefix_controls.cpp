@@ -1,995 +1,839 @@
-#include "sglang/server/prefix_controls.h"
-
-#include "sglang/api_protocols/detail/connection_controls.h"
-#include "sglang/server/responses.h"
-
-#include "sglang/json.h"
-#include "sglang/server/batch_client.h"
-#include "sglang/server/completions.h"
-#include "sglang/server/flush_cache.h"
-#include "sglang/server/http.h"
-#include "sglang/server/loads.h"
-#include "sglang/server/native_generate.h"
-#include "sglang/server/ollama_discovery.h"
-#include "sglang/server/parse_function_call.h"
-
-#include <algorithm>
-#include <chrono>
-#include <condition_variable>
-#include <exception>
-#include <iostream>
+#include "sglang/server/endpoints.h"
+#include <climits>
 #include <list>
-#include <mutex>
-#include <thread>
-#include <utility>
 
 namespace sglang::server {
 namespace {
-
+using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-constexpr auto generation_health_timeout = std::chrono::seconds(20);
-constexpr auto flush_probe_retry = std::chrono::milliseconds(10);
-constexpr auto flush_disconnect_poll = std::chrono::milliseconds(250);
-
-struct Completion {
-    Socket connection;
-    std::optional<HttpRequest> request;
-    QueuedGenerate generate = QueuedGenerate{};
+using SysClock = std::chrono::system_clock;
+using Sec = std::chrono::duration<double>;
+constexpr auto R = [](Sv s) { return RawJson{s}; };
+constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
+constexpr auto defer = [](auto f) {
+    return std::shared_ptr<void>(nullptr, [fn = std::move(f)](void*) { fn(); });
 };
-
-struct AuxiliaryRequest {
-    Socket connection;
-    HttpRequest request;
+constexpr auto is_mget = [](Sv p) {
+    return p.starts_with("/v1/models/") && p.size() > 11 && p.find('/', 11) == Sv::npos;
 };
-
-struct HealthCheck {
-    Socket connection;
-    Clock::time_point started;
+constexpr auto is_sess = [](Sv p) { return p == "/open_session" || p == "/close_session"; };
+constexpr auto trim_ws = [](Sv in) -> Sv {
+    const auto f = in.find_first_not_of(" \t\r\n");
+    return f == Sv::npos ? Sv{} : in.substr(f, in.find_last_not_of(" \t\r\n") - f + 1);
 };
-
-struct FlushCache {
-    Socket connection;
-    double timeout;
-};
-
-bool chat_route(const HttpRequest& request) {
-    return request.route_path() == "/v1/chat/completions";
+Str fmt_f(double x) {
+    std::array<char, 64> b{};
+    const auto [p, ec] = std::to_chars(b.data(), b.data() + b.size(), x);
+    return ec == std::errc{} ? Str(b.data(), p) : "0";
 }
-
-bool completion_route(const HttpRequest& request) {
-    return request.method == "POST" &&
-           (request.route_path() == "/v1/completions" || chat_route(request));
-}
-
-template <typename Handle> void handle_errors(const Socket& connection, const Handle& handle) {
-    try {
-        handle();
-    } catch (const HttpError& error) {
-        write_error(connection, error.status, error.what());
-    } catch (const CacheResetUnavailable& error) {
-        write_error(connection, "503 Service Unavailable", error.what());
-    } catch (const DecoderCapacityError& error) {
-        const char* status =
-            error.retryable() ? "503 Service Unavailable" : "413 Content Too Large";
-        write_error(connection, status, error.what());
-    } catch (const std::invalid_argument& error) {
-        write_error(connection, "400 Bad Request", error.what());
-    } catch (const std::exception& error) {
-        std::cerr << "Request failed: " << error.what() << '\n';
-        write_error(connection, "500 Internal Server Error", "Native request failed");
-    }
-}
-
-class ConnectionQueue {
-  public:
-    ConnectionQueue(BatchService& service, int capacity, BatchCompletion complete,
-                    std::string_view health, bool prefix_controls, BatchGenerate generate,
-                    Tokenization tokenize, std::string_view model_info, NativeAbort abort,
-                    ServerInfo server_info, BatchScore score, const OllamaDiscovery* discovery,
-                    BatchMessages messages, BatchResponses responses, ResponseStore* response_store,
-                    BatchDecisions decisions, std::string_view accelerator,
-                    NativeGenerate* session_control, const Tokenizer& model)
-        : service_(service), capacity_(capacity), complete_(std::move(complete)),
-          generate_(std::move(generate)), tokenize_(std::move(tokenize)), abort_(std::move(abort)),
-          health_(health), model_info_(model_info), server_info_(std::move(server_info)),
-          score_(std::move(score)), discovery_(discovery), messages_(std::move(messages)),
-          responses_(std::move(responses)), response_store_(response_store),
-          decisions_(std::move(decisions)), accelerator_(accelerator),
-          session_control_(session_control), model_(model), prefix_controls_(prefix_controls) {
-    }
-
-    void dispatch(Socket& connection, HttpRequest request);
-    void run(int slot);
-    void run_auxiliary();
-    void run_aborted();
-    void run_health();
-    void run_flushes();
-    void stop();
-    void quiesce();
-    std::atomic<bool> cancelled{false};
-
-  private:
-    struct WorkerLease {
-        explicit WorkerLease(ConnectionQueue& owner) : queue(&owner) {
-        }
-        ConnectionQueue* queue;
-        bool active = false;
-        void acquire();
-        ~WorkerLease();
-        WorkerLease(const WorkerLease&) = delete;
-        WorkerLease& operator=(const WorkerLease&) = delete;
-        WorkerLease(WorkerLease&&) = delete;
-        WorkerLease& operator=(WorkerLease&&) = delete;
+template <class... A> void cat(Str& s, const A&... a) {
+    const auto add = [&](const auto& x) {
+        using T = std::decay_t<decltype(x)>;
+        if constexpr (std::is_same_v<T, char>)
+            s += x;
+        else if constexpr (std::is_convertible_v<decltype(x), Sv>)
+            s += Sv(x);
+        else if constexpr (std::is_floating_point_v<T>)
+            s += fmt_f(x);
+        else
+            s += std::to_string(x);
     };
-
-    struct Lease {
-        explicit Lease(ConnectionQueue& owner) : queue(&owner) {
-        }
-        ConnectionQueue* queue;
-        bool active = false;
-        ~Lease();
-        Lease(const Lease&) = delete;
-        Lease& operator=(const Lease&) = delete;
-        Lease(Lease&&) = delete;
-        Lease& operator=(Lease&&) = delete;
-    };
-
-    struct Preparation {
-        explicit Preparation(ConnectionQueue& owner) : queue(&owner) {
-        }
-        Preparation(const Preparation&) = delete;
-        Preparation& operator=(const Preparation&) = delete;
-        Preparation(Preparation&&) = delete;
-        Preparation& operator=(Preparation&&) = delete;
-        ConnectionQueue* queue;
-        bool active = false;
-        ~Preparation();
-    };
-
-    struct CacheReset {
-        explicit CacheReset(ConnectionQueue& owner) : queue(&owner) {
-        }
-        ConnectionQueue* queue;
-        ~CacheReset();
-        CacheReset(const CacheReset&) = delete;
-        CacheReset& operator=(const CacheReset&) = delete;
-        CacheReset(CacheReset&&) = delete;
-        CacheReset& operator=(CacheReset&&) = delete;
-    };
-
-    void route(Socket& connection, HttpRequest request);
-    std::optional<Completion> take(Lease& lease, WorkerLease& worker);
-    bool server_info_route(std::string_view path) const {
-        return server_info_ && (path == "/server_info" || path == "/get_server_info");
-    }
-    NativeRoute native_route(RouteTarget target) const;
-    bool serve_get_control(const Socket& connection, std::string_view path);
-    bool serve_post_control(Socket& connection, const HttpRequest& request);
-    void reject_control() const;
-    bool route_local(Socket& connection, HttpRequest& request);
-    bool validate_generation_route(const Socket& connection, const HttpRequest& request,
-                                   const NativeRoute& native);
-    bool route_discovery(Socket& connection, HttpRequest& request, const NativeRoute& native);
-    void enqueue(Socket& connection, HttpRequest request, bool generate, bool tokenization_errors,
-                 QueuedGenerate prepared);
-    void enqueue_auxiliary(Socket& connection, HttpRequest request);
-    template <typename Work, typename... Args>
-    bool enqueue_control(std::list<Work>& pending, std::condition_variable& ready,
-                         Socket& connection, Args&&... args);
-    template <typename Work>
-    std::optional<Work> take_control(std::list<Work>& pending, std::condition_variable& ready,
-                                     WorkerLease& worker);
-    void serve_control(Socket& connection, const HttpRequest& request);
-    void queue_health(Socket& connection, const HttpRequest& request);
-    void queue_reset(Socket& connection, const HttpRequest& request);
-    bool idle_for_cache_reset();
-    void reset_cache(const Socket& connection);
-    void queue_flush(Socket& connection, double timeout);
-    FlushCacheResult flush_cache(const FlushCache& work);
-    void discard_disconnected();
-
-    BatchService& service_;
-    const int capacity_;
-    const BatchCompletion complete_;
-    const BatchGenerate generate_;
-    const Tokenization tokenize_;
-    const NativeAbort abort_;
-    const std::string_view health_;
-    const std::string_view model_info_;
-    const ServerInfo server_info_;
-    const BatchScore score_;
-    const OllamaDiscovery* discovery_;
-    const BatchMessages messages_;
-    const BatchResponses responses_;
-    ResponseStore* response_store_;
-    const BatchDecisions decisions_;
-    const std::string_view accelerator_;
-    NativeGenerate* session_control_;
-    const Tokenizer& model_;
-    const bool prefix_controls_;
-    std::mutex mutex_;
-    std::condition_variable changed_;
-    std::condition_variable auxiliary_ready_;
-    std::condition_variable abort_ready_;
-    std::condition_variable health_ready_;
-    std::condition_variable cache_ready_;
-    std::condition_variable worker_idle_;
-    std::list<Completion> pending_;
-    std::list<AuxiliaryRequest> auxiliary_;
-    std::list<HealthCheck> health_checks_;
-    std::list<FlushCache> flushes_;
-    std::optional<Socket> reset_;
-    int running_ = 0;
-    int workers_active_ = 0;
-    bool preparing_ = false;
-    bool resetting_ = false;
-    bool closing_ = false;
+    (add(a), ...);
+}
+struct LoadSnap {
+    int running = 0, capacity = 0;
+    Sz waiting = 0;
+    Str accelerator;
 };
-
-void ConnectionQueue::WorkerLease::acquire() {
-    ++queue->workers_active_;
-    active = true;
+struct CompWork {
+    Socket conn;
+    HttpRequest req;
+    QueuedGenerate gen;
+};
+struct RouteMatch {
+    Sv allow;
+    bool full = false, after_disc = false;
+};
+struct QParam {
+    Sv k, v;
+};
+struct LoadCtx {
+    const LoadSnap* snap = nullptr;
+    const SglangSchedulerDepMetricsV1* dep = nullptr;
+    Sz first = 0, count = 0;
+    int ranks = 1, cap = 0;
+    I64 ep = 0;
+    bool queues = false;
+};
+constexpr auto model_card = [](const Tokenizer& m) {
+    return jk("id", m.model_name(), "object", "model", "created", std::time(nullptr), "owned_by",
+              "sglang", "root", m.model_name(), "parent", nullptr, "max_model_len",
+              m.context_limit());
+};
+template <class... A> void ep_s(Str& t, Sv pfx, Sv sfx, Sv sep, const A&... a) {
+    const std::array<Str, sizeof...(A)> v{[](const auto& x) {
+        Str s;
+        return cat(s, x), s;
+    }(a)...};
+    for (Sz i = 0; i < v.size(); i += 2)
+        cat(t, pfx, v[i], sfx, sep, v[i + 1], '\n');
 }
-
-ConnectionQueue::WorkerLease::~WorkerLease() {
-    if (active) {
-        const std::scoped_lock lock(queue->mutex_);
-        if (--queue->workers_active_ == 0) {
-            queue->worker_idle_.notify_all();
+constexpr auto ep = [](Str& t, Sv p, Sv s, const auto&... a) { ep_s(t, p, "", s, a...); };
+constexpr auto ept = [](Str& t, Sv p, Sv s, const auto&... a) { ep_s(t, p, "_total", s, a...); };
+constexpr auto write_overload = [](const Socket& c, bool ant) {
+    return ant ? want(c, "529 Overloaded", "overloaded_error", "Native completion queue is full")
+               : wtok(c, {kUnavail, "Service Unavailable", "Native completion queue is full"});
+};
+constexpr auto each_q = [](Sv q, auto fn) {
+    for (Sz p = 0, amp = 0; p < q.size(); p = amp == Sv::npos ? q.size() : amp + 1) {
+        amp = q.find('&', p);
+        if (const auto seg = q.substr(p, amp == Sv::npos ? Sv::npos : amp - p); !seg.empty()) {
+            const Sz eq = seg.find('=');
+            fn(QParam(eq == Sv::npos ? seg : seg.substr(0, eq),
+                      eq == Sv::npos ? Sv{} : seg.substr(eq + 1)));
         }
     }
+};
+Opt<double> parse_timeout(Sv in) {
+    const auto s = trim_ws(in);
+    double v = 0;
+    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    const auto d = s.find('.');
+    return s.empty() || ec != std::errc{} || p != s.data() + s.size() || !std::isfinite(v) ||
+                   v < 0.0 || (d != Sv::npos && d + 1 == s.size())
+               ? kNo
+               : Opt<double>(v);
 }
-
-ConnectionQueue::Lease::~Lease() {
-    if (active) {
-        const std::scoped_lock lock(queue->mutex_);
-        if (--queue->running_ == 0) {
-            queue->cache_ready_.notify_one();
-        }
+Opt<int> read_rank(Sv in, int ranks) {
+    auto s = trim_ws(in);
+    if (s.starts_with('+'))
+        s.remove_prefix(1);
+    I64 v = 0;
+    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (s.empty() || ec != std::errc{} || p != s.data() + s.size() || v < INT_MIN || v > INT_MAX)
+        return kNo;
+    return v == -1 && ranks == 1 ? 0 : static_cast<int>(v);
+}
+Opt<bool> inc_queues(Sv inc) {
+    if (inc.empty())
+        return false;
+    bool q = false;
+    bool ok = true;
+    for (Sz p = 0;;) {
+        const Sz e = inc.find(',', p);
+        const auto s = trim_ws(inc.substr(p, e == Sv::npos ? Sv::npos : e - p));
+        q = q || s == "queues",
+        ok = ok && (s == "queues" || has_w("core memory spec lora disagg", s));
+        if (e == Sv::npos)
+            return ok ? Opt<bool>(q) : kNo;
+        p = e + 1;
     }
 }
-
-ConnectionQueue::Preparation::~Preparation() {
-    if (active) {
-        {
-            const std::scoped_lock lock(queue->mutex_);
-            queue->preparing_ = false;
-        }
-        queue->cache_ready_.notify_one();
+constexpr std::array<Sv, 4> kLoadN{
+    "timestamp",
+    "num_running_reqs",
+    "num_waiting_reqs",
+    "max_running_requests",
+};
+constexpr auto lrow = [](const LoadCtx& x, Sz i) -> std::array<I64, 4> {
+    const auto* d = x.dep;
+    return {
+        x.ep,
+        d != nullptr ? d->ranks[i].active : x.snap->running,
+        d != nullptr ? d->ranks[i].waiting : static_cast<I64>(x.snap->waiting),
+        x.cap,
+    };
+};
+bool write_loads(const Socket& c, const LoadCtx& x, SysClock::time_point now, bool prom) {
+    if (prom) {
+        Str out = x.count == 0 ? "\n" : "";
+        const auto g = [&](Sv sec, Sv n, Sz idx, I64 v, bool h) {
+            if (h)
+                cat(out, "# TYPE sglang_", sec, n, " gauge\n");
+            cat(out, "sglang_", sec, n, "{dp_rank=\"", idx, "\"} ", v, '\n');
+        };
+        for (Sz k = 0; x.count > 0 && k < 4; ++k)
+            for (Sz i = 0; i < x.count; ++i)
+                g("", kLoadN[k], x.first + i, lrow(x, x.first + i)[k], i == 0);
+        for (Sz i = 0; x.queues && i < x.count; ++i)
+            g("queues_", "waiting", x.first + i, lrow(x, x.first + i)[2], i == 0);
+        return wraw(c, kOk, out, "text/plain; version=0.0.4; charset=utf-8");
     }
-}
-
-void ConnectionQueue::discard_disconnected() {
-    const bool had_pending = !pending_.empty();
-    pending_.remove_if([](const auto& job) { return disconnected(job.connection); });
-    if (had_pending && pending_.empty()) {
-        cache_ready_.notify_one();
+    const auto sec = SysClock::to_time_t(now);
+    std::tm utc{};
+    std::array<char, 26> tb{};
+    if (gmtime_r(&sec, &utc) == nullptr ||
+        std::strftime(tb.data(), tb.size(), "%Y-%m-%dT%H:%M:%S+00:00", &utc) == 0U)
+        throw Run("Cannot format load snapshot time");
+    Str loads = "[";
+    for (Sz i = 0; i < x.count; ++i) {
+        const auto row = lrow(x, x.first + i);
+        cat(loads, i != 0 ? ",{\"dp_rank\":" : "{\"dp_rank\":", x.first + i);
+        for (Sz k = 0; k < 4; ++k)
+            cat(loads, ",\"", kLoadN[k], "\":", row[k]);
+        if (x.queues)
+            cat(loads, R"(,"queues":{"waiting":)", row[2], '}');
+        loads += '}';
     }
+    return wjson(c, kOk,
+                 jk("timestamp", tb.data(), "version", nullptr, "accelerator",
+                    x.snap->accelerator.empty() ? JVal(nullptr) : JVal(x.snap->accelerator),
+                    "num_accelerators", x.ranks, "loads", R(loads + ']'))),
+           true;
 }
-
-bool ConnectionQueue::idle_for_cache_reset() {
-    discard_disconnected();
-    return pending_.empty() && running_ == 0 && !preparing_ && !resetting_;
-}
-
-ConnectionQueue::CacheReset::~CacheReset() {
-    {
-        const std::scoped_lock lock(queue->mutex_);
-        queue->resetting_ = false;
-    }
-    queue->changed_.notify_all();
-    queue->cache_ready_.notify_one();
-}
-
-void ConnectionQueue::queue_reset(Socket& connection, const HttpRequest& request) {
-    require_empty_body(request);
-    {
-        const std::scoped_lock lock(mutex_);
-        if (closing_ || disconnected(connection))
-            return;
-        if (!idle_for_cache_reset()) {
-            throw HttpError("409 Conflict", "Cannot reset prefix cache with active requests");
-        }
-        reset_.emplace(std::move(connection));
-        resetting_ = true;
-    }
-    changed_.notify_one();
-}
-
-void ConnectionQueue::reset_cache(const Socket& connection) {
-    const CacheReset reset{*this};
-    handle_errors(connection, [&] {
-        if (!disconnected(connection)) {
-            if (!service_.reset_prefix_cache()) {
-                throw HttpError("409 Conflict", "Cannot reset prefix cache with active requests");
-            }
-            write_json(connection, "200 OK", R"({"success":true})");
-        }
+bool serve_loads(const Socket& c, const HttpRequest& r, const LoadSnap& snap,
+                 const SglangSchedulerDepMetricsV1* dep) {
+    if (r.method != "GET")
+        return wmna(c, "GET", r.method == "HEAD");
+    Opt<Str> rank_s;
+    Str inc;
+    bool prom = false;
+    each_q(r.query, [&](QParam x) {
+        if (x.k == "dp_rank")
+            rank_s = decode_url(x.v, true);
+        else if (x.k == "include")
+            inc = decode_url(x.v, true);
+        else if (x.k == "format")
+            prom = decode_url(x.v, true) == "prometheus";
     });
-}
-
-template <typename Work, typename... Args>
-bool ConnectionQueue::enqueue_control(std::list<Work>& pending, std::condition_variable& ready,
-                                      Socket& connection, Args&&... args) {
-    const std::scoped_lock lock(mutex_);
-    if (closing_ || disconnected(connection)) {
-        return false;
+    const int ranks = dep != nullptr ? dep->rank_count : 1;
+    const auto rank = rank_s ? read_rank(*rank_s, ranks) : Opt<int>(0);
+    if (!rank) {
+        Str m = "query.dp_rank: Input should be a valid integer, unable to parse string as an "
+                "integer (input: ";
+        return json::append_quoted(m, *rank_s), wtok(c, {kBad, "Bad Request", m + ')'});
     }
-    pending.remove_if([](const auto& work) { return disconnected(work.connection); });
-    if (pending.size() >= static_cast<std::size_t>(capacity_)) {
-        return false;
-    }
-    pending.push_back({std::move(connection), std::forward<Args>(args)...});
-    ready.notify_one();
-    return true;
+    const bool ok = *rank >= 0 && *rank < ranks;
+    const auto q = ok ? inc_queues(inc) : Opt<bool>(false);
+    if (!q)
+        return wraw(c, kErr, "Internal Server Error");
+    const auto now = SysClock::now();
+    Sz cnt = 0;
+    if (ok)
+        cnt = rank_s ? 1U : static_cast<Sz>(ranks);
+    return write_loads(c,
+                       LoadCtx(&snap, dep, ok ? static_cast<Sz>(*rank) : 0U, cnt, ranks,
+                               dep != nullptr ? dep->max_active_per_rank : snap.capacity,
+                               static_cast<I64>(Sec(now.time_since_epoch()).count()), *q),
+                       now, prom);
 }
-
-template <typename Work>
-std::optional<Work> ConnectionQueue::take_control(std::list<Work>& pending,
-                                                  std::condition_variable& ready,
-                                                  WorkerLease& worker) {
-    std::unique_lock lock(mutex_);
-    ready.wait(lock, [&] { return closing_ || !pending.empty(); });
-    if (pending.empty()) {
-        return std::nullopt;
-    }
-    std::optional<Work> work(std::in_place, std::move(pending.front()));
-    pending.pop_front();
-    worker.acquire();
-    return work;
-}
-
-void ConnectionQueue::queue_flush(Socket& connection, double timeout) {
-    if (!enqueue_control(flushes_, cache_ready_, connection, timeout)) {
-        throw HttpError("503 Service Unavailable", "Native cache flush queue is full");
-    }
-}
-
-FlushCacheResult ConnectionQueue::flush_cache(const FlushCache& work) {
-    using Seconds = std::chrono::duration<double>;
-    const auto started = Clock::now();
-    std::unique_lock lock(mutex_);
-    while (!closing_ && !disconnected(work.connection)) {
-        const bool idle = idle_for_cache_reset();
-        if (idle) {
-            resetting_ = true;
-            lock.unlock();
-            {
-                const CacheReset reset{*this};
-                if (service_.reset_prefix_cache()) {
-                    return FlushCacheResult::flushed;
-                }
-            }
-            lock.lock();
+void emit_tp_dep(Str& t, const BatchMetrics& m) {
+    if (m.tp_ar_present) {
+        for (Sz r = 0; r < m.tp_ar.per_rank.size(); ++r) {
+            const auto& p = m.tp_ar.per_rank[r];
+            Str s;
+            cat(s, R"({engine="0",rank=")", r, "\"} ");
+            ept(t, "tp2_ar_", s, "calls", p.ar_calls_total, "mnnvl_oneshot",
+                p.ar_mnnvl_oneshot_total, "mnnvl_twoshot", p.ar_mnnvl_twoshot_total, "nccl",
+                p.ar_nccl_total, "vendor_failed", p.ar_vendor_failed_total, "bytes_payload",
+                p.ar_bytes_payload_total, "bytes_aggregated", p.ar_bytes_aggregated_total);
+            ept(t, "tp2_ar_fallback_", s, "disabled", p.ar_fallback_disabled_total,
+                "setup_unavailable", p.ar_fallback_setup_unavailable_total, "oversize",
+                p.ar_fallback_oversize_total, "capture_mismatch",
+                p.ar_fallback_capture_mismatch_total, "unaligned", p.ar_fallback_unaligned_total,
+                "after_error", p.ar_fallback_after_error_total);
         }
-        if (work.timeout == 0.0) {
-            return FlushCacheResult::busy;
-        }
-        const auto remaining = Seconds(work.timeout) - Seconds(Clock::now() - started);
-        if (remaining <= Seconds::zero()) {
-            return FlushCacheResult::timed_out;
-        }
-        const auto wait_limit = idle ? flush_probe_retry : flush_disconnect_poll;
-        cache_ready_.wait_for(lock, std::min(remaining, Seconds(wait_limit)));
+        const auto ew = [&](Sv n, Sz r, U64 w, Sv tr, auto v) {
+            cat(t, "tp2_ar_width_", n, R"({engine="0",rank=")", r, "\",width=\"", w,
+                tr.empty() ? "" : "\",transport=\"", tr, "\"} ", v, '\n');
+        };
+        for (const auto& w : m.tp_ar.widths)
+            for (Sz r = 0; r < w.mnnvl_calls_total.size(); ++r)
+                ew("calls_total", r, w.width, "mnnvl", w.mnnvl_calls_total[r]),
+                    ew("calls_total", r, w.width, "nccl", w.nccl_calls_total[r]),
+                    ew("payload_bytes_total", r, w.width, "", w.bytes_payload_total[r]);
     }
-    return FlushCacheResult::busy;
-}
-
-void ConnectionQueue::run_flushes() {
-    for (;;) {
-        WorkerLease worker{*this};
-        auto work = take_control(flushes_, cache_ready_, worker);
-        if (!work) {
-            return;
+    if (m.dep) {
+        const auto& d = *m.dep;
+        ep(t, "sglang_cpp:dep_", " ", "rank_count", d.rank_count, "max_active_per_rank",
+           d.max_active_per_rank, "max_target_rows_per_rank", d.max_target_rows_per_rank,
+           "max_waiting_per_rank", d.max_waiting_per_rank, "prefix_rewind_rows", d.rewind_rows,
+           "page_tokens", d.page_tokens, "page_bytes", d.page_bytes, "page_capacity_per_rank",
+           d.page_capacity_per_rank, "cache_epoch", d.cache_epoch, "waves_total", d.waves);
+        for (int r = 0; r < d.rank_count; ++r) {
+            const auto& v = d.ranks[r];
+            Str s;
+            cat(s, "{dp_rank=\"", r, "\"} ");
+            ept(t, "sglang_cpp:dep_", s, "routed", v.routed, "admitted", v.admitted,
+                "queue_wait_ns", v.queue_wait_ns, "cache_hits", v.cache_hits, "cache_misses",
+                v.cache_misses, "matched_rows", v.matched_rows, "replay_rows", v.replay_rows,
+                "fresh_rows", v.fresh_rows, "verify_rows", v.verify_rows, "draft_rows",
+                v.draft_rows, "accepted_draft_rows", v.accepted_draft_rows, "evictions",
+                v.evictions, "dummy_waves", v.dummy_waves, "dummy_wave_ns", v.dummy_wave_ns,
+                "cancelled_waiters", v.cancelled_waiters, "cancelled_active", v.cancelled_active,
+                "queue_rejections", v.queue_rejections, "capacity_rejections",
+                v.capacity_rejections);
+            ep(t, "sglang_cpp:dep_", s, "active", v.active, "waiting", v.waiting, "resident_pages",
+               v.resident_pages, "pinned_pages", v.pinned_pages, "max_active_observed",
+               v.max_active_observed, "max_target_rows_observed", v.max_target_rows_observed);
         }
-        handle_errors(work->connection, [&] {
-            const auto result = flush_cache(*work);
-            if (!disconnected(work->connection)) {
-                write_flush_cache(work->connection, result);
-            }
+    }
+    if (m.dep_all_ranks_active_waves)
+        ep(t, "", " ", "sglang_dep_all_ranks_active_waves_total", *m.dep_all_ranks_active_waves);
+}
+Str fmt_metrics(const BatchMetrics& m, const LoadSnap& snap) {
+    Str t = "# Native sglang.cpp metrics\n";
+    const auto& c = m.cache;
+    const double kv =
+        c.gqa_page_capacity > 0 ? static_cast<double>(c.pages) / c.gqa_page_capacity : 0.0;
+    constexpr Sv kE = "{engine=\"0\"} ";
+    ep(t, "vllm:", kE, "num_requests_running", snap.running, "num_requests_waiting", snap.waiting,
+       "kv_cache_usage_perc", kv, "prompt_tokens_total", m.prompt_tokens, "generation_tokens_total",
+       m.generation_tokens, "prefix_cache_hits_total", c.cached_tokens,
+       "request_prefill_kv_computed_tokens_count", m.prefill_requests,
+       "request_prefill_kv_computed_tokens_sum", c.prefill_tokens);
+    ep(t, "sglang_cpp:prefix_", kE, "cache_entries", c.entries, "cache_pages", c.pages,
+       "cache_device_bytes", c.device_bytes, "cache_draft_device_bytes", c.draft_device_bytes,
+       "gqa_page_capacity", c.gqa_page_capacity, "gdn_slot_capacity", c.gdn_slot_capacity);
+    ept(t, "sglang_cpp:prefix_", kE, "cache_hits", c.hits, "cache_stores", c.stores,
+        "cache_evictions", c.evictions, "cache_draft_cached_rows", c.draft_cached_rows,
+        "cache_draft_prefill_rows", c.draft_prefill_rows, "cache_draft_misses", c.draft_misses,
+        "gqa_resident_hits", c.gqa_resident_hits, "gqa_resident_tokens", c.gqa_resident_tokens,
+        "gdn_resident_hits", c.gdn_resident_hits, "gdn_resident_tokens", c.gdn_resident_tokens,
+        "prefill_checkpoints_planned", c.prefill_checkpoints_planned,
+        "prefill_checkpoints_resident", c.prefill_checkpoints_resident,
+        "prefill_checkpoints_published", c.prefill_checkpoints_published,
+        "prefill_checkpoints_declined", c.prefill_checkpoints_declined, "gqa_computed_tokens",
+        c.gqa_computed_tokens);
+    ep(t, "sglang_cpp:", kE, "resident_admission_retries_total", m.resident_admission_retries,
+       "mailbox_grace_timeouts_total", m.mailbox_grace_timeouts, "admission_waiting_for_capacity",
+       m.admission_waiting_for_capacity, "decoder_pending_release_bytes", c.pending_release_bytes,
+       "decoder_failed_release_bytes", c.failed_release_bytes);
+    return emit_tp_dep(t, m), t;
+}
+Val parse_ctrl(const HttpRequest& r, bool empty_only = false) {
+    Val b;
+    try {
+        b = json::parse(r.body);
+    } catch (const json::ParseError&) {
+        bad("Expected a JSON control object");
+    }
+    if (empty_only)
+        req(b.object() != nullptr && b.object()->empty(), "Expected an empty JSON control object");
+    return b;
+}
+bool serve_profile(const Socket& c, const BatchService& svc, const HttpRequest& r, bool start) {
+    if (start) {
+        const auto b = parse_ctrl(r);
+        const auto* o = b.object();
+        const auto* lim = o != nullptr ? json::get(*o, "max_iterations") : nullptr;
+        const auto* opt = o != nullptr ? json::get(*o, "profiler_kwargs") : nullptr;
+        const auto iters = lim != nullptr ? lim->unsigned_integer() : kNo;
+        const auto name = o != nullptr ? json::get_string(*o, "profile_prefix") : kNo;
+        const auto* kw = opt != nullptr ? opt->object() : nullptr;
+        const auto ws = kw != nullptr ? json::get_boolean(*kw, "with_stack") : kNo;
+        if (o == nullptr || o->size() != 3 || !iters || *iters < 1 || *iters > 64 || !name ||
+            name->empty() || name->size() > 64 || kw == nullptr || kw->size() != 1 || !ws || *ws)
+            bad("Expected a bounded native profile without stacks");
+        chk(svc.start_profile(Str(*name), *iters), kConf, "A native profile is already active");
+        return wjson(c, kOk, R"({"success":true,"profiler":"native-batch-steps"})"), true;
+    }
+    parse_ctrl(r, true);
+    const auto p = svc.stop_profile();
+    if (!p)
+        fail(kConf, "No native profile is active");
+    Vec<Str> steps;
+    for (const auto& s : p->steps)
+        steps.push_back(jk("elapsed_ns", s.elapsed_ns, "width", s.width, "prefill_rows",
+                           s.prefill_rows, "decode_lanes", s.decode_lanes, "graph_slots",
+                           s.graph_slots, "verification_graph_slots", s.verification_graph_slots));
+    return wjson(c, kOk,
+                 jk("success", true, "profiler", "native-batch-steps", "profile_prefix", p->name,
+                    "steps", R(join_raw(steps)))),
+           true;
+}
+template <class F> void handle_err(const Socket& c, const F& fn) {
+    try {
+        fn();
+    } catch (const HttpError& e) {
+        werr(c, e.status, e.what());
+    } catch (const CacheResetUnavailable& e) {
+        werr(c, kUnavail, e.what());
+    } catch (const DecoderCapacityError& e) {
+        werr(c, e.retryable() ? kUnavail : "413 Content Too Large", e.what());
+    } catch (const Inv& e) {
+        werr(c, kBad, e.what());
+    } catch (const std::exception& e) {
+        std::cerr << "Request failed: " << e.what() << '\n', werr(c, kErr, "Native request failed");
+    }
+}
+RouteMatch match_route(const HttpRequest& r, Sv p, const ServingConfig& cfg) {
+    const auto m = r.method;
+    if (const auto a = cfg.response_store != nullptr ? responses_method(p) : Sv{}; !a.empty())
+        return {a, m == a, false};
+    if (p == "/flush_cache" || (cfg.ng != nullptr && is_sess(p)))
+        return {"GET, POST", m == "GET" || m == "POST", false};
+    if (cfg.ng != nullptr && p == "/generate")
+        return {"POST, PUT", m == "POST" || m == "PUT", false};
+    if (p == "/v1/messages" || p == "/v1/systemone" ||
+        (cfg.tokenize && p == "/v1/messages/count_tokens"))
+        return {"POST", m == "POST", true};
+    if (is_mget(p) || has_w("/health /health_generate /ready /v1/models /v1/loads", p) ||
+        ((cfg.prefix_controls || cfg.service->config().dp_size > 1) && p == "/metrics") ||
+        (cfg.server_info && has_w("/server_info /get_server_info", p)) ||
+        (!cfg.model_info.empty() && has_w("/model_info /get_model_info", p)))
+        return {"GET", m == "GET", false};
+    const bool post =
+        has_w("/v1/completions /v1/chat/completions /separate_reasoning /parse_function_call "
+              "/v1/score /v1/decisions",
+              p) ||
+        (cfg.ng != nullptr && p == "/abort_request") ||
+        (cfg.tokenize && has_w("/tokenize /v1/tokenize /detokenize /v1/detokenize", p)) ||
+        (cfg.prefix_controls && has_w("/reset_prefix_cache /start_profile /stop_profile", p));
+    return post ? RouteMatch{"POST", m == "POST", false} : RouteMatch{};
+}
+}
+struct ServingConnections {
+    explicit ServingConnections(ServingConfig c)
+        : cfg(std::move(c)), cap(std::max(1, cfg.max_active)) {
+        workers.reserve(static_cast<Sz>(cap) + 4);
+        for (int i = 0; i < cap; ++i)
+            workers.emplace_back(&ServingConnections::run_worker, this, i);
+        workers.emplace_back([this] {
+            loop_q(aux, aux_cv, [&](const Socket& cn, const HttpRequest& r) {
+                const auto p = r.route_path();
+                if (p == "/separate_reasoning")
+                    separate_reasoning(cn, r.body, cfg.tok->get());
+                else if (p == "/parse_function_call")
+                    parse_function_call(cn, r.body, cfg.tok->get());
+                else
+                    cfg.tokenize(cn, tokenization_route({r.method, p}), r.body);
+            });
+        });
+        workers.emplace_back(&ServingConnections::run_aborted, this);
+        workers.emplace_back([this] {
+            loop_q(healths, health_cv, [&](const Socket& cn, Clock::time_point t0) {
+                wgh(cn, cfg.service->wait_for_generation(t0, t0 + 20s, [&] {
+                    return disconnected(cn);
+                }) && cfg.service->ready());
+            });
+        });
+        workers.emplace_back([this] {
+            loop_q(flushes, cache_cv, [&](const Socket& cn, double timeout) {
+                const int st = wait_flush(cn, timeout);
+                if (!disconnected(cn))
+                    st == 0 ? wraw(cn, kOk,
+                                   "Cache flushed.\nPlease check backend logs for more details. "
+                                   "(When there are running or waiting requests, the operation "
+                                   "will not be performed.)\n")
+                            : wraw(cn, kBad,
+                                   st == 1 ? "Flush cache failed.\n"
+                                           : "Timed out waiting for idle state.");
+            });
         });
     }
-}
-
-void ConnectionQueue::serve_control(Socket& connection, const HttpRequest& request) {
-    const auto flush = read_flush_cache(connection, request);
-    if (flush.matched) {
-        if (flush.timeout) {
-            queue_flush(connection, *flush.timeout);
+    ServingConnections(const ServingConnections&) = delete;
+    ServingConnections(ServingConnections&&) = delete;
+    ServingConnections& operator=(const ServingConnections&) = delete;
+    ServingConnections& operator=(ServingConnections&&) = delete;
+    ~ServingConnections() {
+        shutdown(), join();
+    }
+    template <class F> auto locked(F fn) {
+        const std::scoped_lock lk(mu);
+        return fn();
+    }
+    LoadSnap snapshot() {
+        return locked([&] { return disc(), LoadSnap{running, cap, pend.size(), cfg.accelerator}; });
+    }
+    void rel(int* cnt, bool* flag, std::condition_variable* cv) {
+        locked([&] {
+            if (cnt != nullptr)
+                --*cnt;
+            if (flag != nullptr)
+                *flag = false;
+            changed.notify_all(), cache_cv.notify_one();
+            if (cv != nullptr)
+                cv->notify_all();
+        });
+    }
+    void shutdown() {
+        if (cancelled.exchange(true))
+            return;
+        locked([&] {
+            closing = true, pend.clear(), aux.clear(), flushes.clear(), reset_sock.reset();
+        });
+        for (auto* cv : {&changed, &aux_cv, &abort_cv, &health_cv, &cache_cv})
+            cv->notify_all();
+    }
+    void join() {
+        for (auto& w : workers)
+            if (w.joinable())
+                w.join();
+        workers.clear();
+    }
+    void disc() {
+        const bool had = !pend.empty();
+        pend.remove_if([](const CompWork& w) { return disconnected(w.conn); });
+        if (had && pend.empty())
+            cache_cv.notify_one();
+    }
+    bool idle_reset() {
+        return disc(), running == 0 && !preparing && !resetting && pend.empty();
+    }
+    template <class T>
+    bool push_q(std::list<std::pair<Socket, T>>& q, std::condition_variable& cv, Socket& c, T v) {
+        return locked([&] {
+            if (closing || disconnected(c))
+                return false;
+            q.remove_if([](const auto& w) { return disconnected(w.first); });
+            return q.size() < static_cast<Sz>(cap)
+                       ? (q.emplace_back(std::move(c), std::move(v)), cv.notify_one(), true)
+                       : false;
+        });
+    }
+    template <class T, class F>
+    void loop_q(std::list<std::pair<Socket, T>>& q, std::condition_variable& cv, const F& fn) {
+        for (;;) {
+            std::unique_lock lk(mu);
+            cv.wait(lk, [&] { return closing || !q.empty(); });
+            if (closing)
+                return;
+            auto it = std::move(q.front());
+            q.pop_front(), ++workers_active, lk.unlock();
+            const auto done = defer([&] { rel(&workers_active, nullptr, &idle_cv); });
+            if (!disconnected(it.first))
+                handle_err(it.first, [&] { fn(it.first, it.second); });
         }
-        return;
     }
-    const auto path = request.route_path();
-    if (path == "/health_generate") {
-        queue_health(connection, request);
-        return;
-    }
-    if (abort_ && request.method == "POST" && path == "/abort_request") {
-        {
-            const std::scoped_lock lock(mutex_);
-            discard_disconnected();
+    void run_worker(int slot) {
+        for (;;) {
+            Opt<Socket> rst;
+            Opt<CompWork> work;
+            {
+                std::unique_lock lk(mu);
+                changed.wait(lk, [&] {
+                    return closing || (disc(), (reset_sock && running == 0 && !preparing) ||
+                                                   (!resetting && !pend.empty()));
+                });
+                if (closing)
+                    return;
+                if (reset_sock && running == 0 && !preparing) {
+                    rst.emplace(std::move(*reset_sock)), reset_sock.reset(), ++workers_active;
+                } else {
+                    work.emplace(std::move(pend.front())), pend.pop_front(), ++running,
+                        ++workers_active;
+                    if (pend.empty())
+                        cache_cv.notify_one();
+                }
+            }
+            if (rst) {
+                const auto done = defer([&] { rel(&workers_active, &resetting, &idle_cv); });
+                if (!disconnected(*rst))
+                    handle_err(*rst, [&] {
+                        chk(cfg.service->reset_prefix_cache(), kConf,
+                            "Cannot reset prefix cache with active requests");
+                        wjson(*rst, kOk, R"({"reset":true})");
+                    });
+                continue;
+            }
+            const auto done = defer(
+                [&] { rel(&running, nullptr, nullptr), rel(&workers_active, nullptr, &idle_cv); });
+            if (!work || disconnected(work->conn))
+                continue;
+            auto req = std::move(work->req);
+            handle_err(work->conn, [&] { dispatch_work(*work, req, slot); });
         }
-        abort_(connection, request.body);
-        const std::scoped_lock lock(mutex_);
-        abort_ready_.notify_one();
-        return;
     }
-    if (!model_info_.empty() && (path == "/model_info" || path == "/get_model_info")) {
-        if (request.method != "GET") {
-            write_get_only(connection, request.method == "HEAD");
+    void dispatch_work(CompWork& w, const HttpRequest& req, int slot) const {
+        if (w.gen.complete) {
+            std::move(w.gen).complete(w.conn, slot);
             return;
         }
-        if (!request.body.empty()) {
-            throw HttpError("404 Not Found", "Expected an empty model information request");
+        const auto p = req.route_path();
+        const auto& svc = *cfg.service;
+        const Sv bd = req.body;
+        if (p == "/v1/score")
+            serve_score(w.conn, svc, slot, cfg.tok->get(), bd);
+        else if (p == "/v1/messages")
+            complete_messages(w.conn, svc, slot, *cfg.tok, bd);
+        else if (p == "/v1/responses" && cfg.response_store != nullptr)
+            complete_responses(w.conn, svc, slot, *cfg.tok, bd, *cfg.response_store);
+        else if (p == "/v1/decisions")
+            serve_decisions(w.conn, svc, slot, *cfg.tok, bd);
+        else if (p == "/v1/systemone")
+            serve_systemone(w.conn, svc, slot, *cfg.tok, bd, cfg.tok->get().model_name());
+        else if (p == "/v1/chat/completions")
+            complete_chat(w.conn, svc, slot, *cfg.tok, bd);
+        else
+            complete(w.conn, svc, slot, *cfg.tok, bd);
+    }
+    int wait_flush(const Socket& c, double timeout) {
+        const auto t0 = Clock::now();
+        std::unique_lock lk(mu);
+        while (!closing && !disconnected(c)) {
+            const bool idle = idle_reset();
+            if (idle) {
+                resetting = true, lk.unlock();
+                const auto rst = defer([&] { rel(nullptr, &resetting, nullptr); });
+                if (cfg.service->reset_prefix_cache())
+                    return 0;
+                lk.lock();
+            }
+            if (timeout == 0.0)
+                return 1;
+            const auto rem = Sec(timeout) - Sec(Clock::now() - t0);
+            if (rem <= Sec::zero())
+                return 2;
+            cache_cv.wait_for(lk, std::min(rem, Sec(idle ? 10ms : 250ms)));
         }
-        write_json(connection, "200 OK", model_info_);
-        return;
+        return 1;
     }
-    if (model_retrieval_route(path)) {
-        retrieve_model(connection, request, path.substr(model_prefix.size()), model_);
-        return;
-    }
-    if (request.method == "GET" && request.body.empty() && serve_get_control(connection, path)) {
-        return;
-    }
-    if (prefix_controls_ && request.method == "POST" && serve_post_control(connection, request)) {
-        return;
-    }
-    reject_control();
-}
-
-bool ConnectionQueue::serve_get_control(const Socket& connection, std::string_view path) {
-    if (path == "/health") {
-        write_json(connection, "200 OK", health_);
-        return true;
-    }
-    if (path == "/ready") {
-        write_readiness(connection, service_.ready());
-        return true;
-    }
-    if (path == "/v1/models") {
-        write_models(connection, model_);
-        return true;
-    }
-    if (path == "/metrics" && (prefix_controls_ || service_.config().dp_size > 1)) {
-        int running = 0;
-        std::size_t pending = 0;
-        {
-            const std::scoped_lock lock(mutex_);
-            discard_disconnected();
-            running = running_;
-            pending = pending_.size();
-        }
-        write_metrics(connection, format_metrics(service_.metrics(),
-                                                 {running, pending, capacity_, accelerator_}));
-        return true;
-    }
-    return false;
-}
-
-bool ConnectionQueue::serve_post_control(Socket& connection, const HttpRequest& request) {
-    const auto path = request.route_path();
-    if (path == "/reset_prefix_cache") {
-        queue_reset(connection, request);
-        return true;
-    }
-    if (path == "/start_profile") {
-        start_profile(connection, service_, request);
-        return true;
-    }
-    if (path == "/stop_profile") {
-        stop_profile(connection, service_, request);
-        return true;
-    }
-    return false;
-}
-
-void ConnectionQueue::reject_control() const {
-    if (prefix_controls_) {
-        throw HttpError("404 Not Found", "Unknown native server route");
-    }
-    std::string routes = "Expected GET /health, /ready, /health_generate, or /v1/models";
-    if (!model_info_.empty()) {
-        routes += " or /model_info or /get_model_info";
-    }
-    routes += ", or POST /v1/completions or /v1/chat/completions";
-    if (generate_) {
-        routes += " or /generate";
-    }
-    if (abort_) {
-        routes += " or /abort_request";
-    }
-    if (tokenize_) {
-        routes += " or /tokenize or /detokenize";
-    }
-    throw HttpError("404 Not Found", routes.c_str());
-}
-
-NativeRoute ConnectionQueue::native_route(RouteTarget target) const {
-    return match_native_route(target,
-                              {
-                                  .responses = static_cast<bool>(responses_),
-                                  .session_control = session_control_ != nullptr,
-                                  .generate = static_cast<bool>(generate_),
-                                  .tokenize = static_cast<bool>(tokenize_),
-                                  .messages = static_cast<bool>(messages_),
-                                  .decisions = static_cast<bool>(decisions_),
-                                  .model_info = !model_info_.empty(),
-                                  .prefix_controls = prefix_controls_,
-                                  .metrics = prefix_controls_ || service_.config().dp_size > 1,
-                                  .abort = static_cast<bool>(abort_),
-                                  .score = static_cast<bool>(score_),
-                                  .server_info = static_cast<bool>(server_info_),
-                              });
-}
-
-bool ConnectionQueue::route_discovery(Socket& connection, HttpRequest& request,
-                                      const NativeRoute& native) {
-    if ((discovery_ != nullptr) && (!native.full || native.after_discovery)) {
-        const auto earlier_allow = native.after_discovery ? std::string_view{} : native.allow;
-        const auto route =
-            discovery_->respond_exact(connection, request, native.full, earlier_allow);
-        switch (route) {
-        case OllamaDiscovery::Route::responded:
-            return true;
-        case OllamaDiscovery::Route::chat:
-        case OllamaDiscovery::Route::generate: {
-            auto prepared = discovery_->prepare_generate(connection, request, route);
-            if (prepared.complete)
-                enqueue(connection, std::move(request), false, false, std::move(prepared));
-            return true;
-        }
-        case OllamaDiscovery::Route::unmatched:
-            break;
+    void run_aborted() {
+        for (;;) {
+            std::unique_lock lk(mu);
+            auto it = pend.end();
+            abort_cv.wait(lk, [&] {
+                return closing || (it = std::ranges::find_if(pend, [](const CompWork& x) {
+                                       return x.gen.aborted && x.gen.aborted();
+                                   })) != pend.end();
+            });
+            if (closing)
+                return;
+            auto w = std::move(*it);
+            pend.erase(it), ++workers_active;
+            if (pend.empty())
+                cache_cv.notify_one();
+            lk.unlock();
+            const auto done = defer([&] { rel(&workers_active, nullptr, &idle_cv); });
+            if (!disconnected(w.conn))
+                handle_err(w.conn, [&] { std::move(w.gen).complete(w.conn, kNo); });
         }
     }
-    if (native.allow.empty()) {
-        if (const std::string_view path = request.path; !path.empty() && path.back() == '/') {
-            const auto canonical = path.substr(0, path.find_last_not_of('/') + 1);
-            if (!native_route({request.method, matchable_route_path(canonical)}).allow.empty()) {
-                write_redirect(connection, request, canonical);
+    void enqueue(Socket& c, HttpRequest r, bool gen, bool tok_err, QueuedGenerate prep) {
+        if (!tok_err)
+            cfg.service->rethrow_failure();
+        if (prep.complete)
+            r.body.clear();
+        std::unique_lock lk(mu);
+        if (closing || disconnected(c))
+            return;
+        disc();
+        if (pend.size() >= static_cast<Sz>(resetting ? 0 : cap - running) + static_cast<Sz>(cap)) {
+            lk.unlock();
+            if (!tok_err)
+                fail(kUnavail, "Native completion queue is full");
+            write_overload(c, r.route_path() == "/v1/messages");
+            return;
+        }
+        if (gen) {
+            preparing = true, lk.unlock();
+            const auto done = defer([&] {
+                if (preparing)
+                    rel(nullptr, &preparing, nullptr);
+            });
+            prep = ng_prepare(*cfg.ng, r.body);
+            if (prep.complete)
+                r.body.clear();
+            lk.lock(), preparing = false, changed.notify_all(), cache_cv.notify_one();
+            if (closing || disconnected(c))
+                return;
+        }
+        pend.push_back({std::move(c), std::move(r), std::move(prep)}), lk.unlock(),
+            changed.notify_one();
+    }
+    bool route_disc(Socket& c, HttpRequest& r, const RouteMatch& nr) {
+        if (cfg.ng != nullptr && (!nr.full || nr.after_disc)) {
+            const auto dr =
+                ollama_respond_exact(*cfg.ng, c, r, nr.full, nr.after_disc ? Sv{} : nr.allow);
+            if (dr == OllamaRoute::responded)
+                return true;
+            if (dr == OllamaRoute::chat || dr == OllamaRoute::generate) {
+                if (auto p = ollama_prepare(*cfg.ng, c, r, dr); p.complete)
+                    enqueue(c, std::move(r), false, false, std::move(p));
                 return true;
             }
         }
-        if ((discovery_ != nullptr) && discovery_->respond_unmatched(connection, request))
+        if (nr.allow.empty()) {
+            if (const Sv p = r.path; !p.empty() && p.back() == '/')
+                if (const auto can = p.substr(0, p.find_last_not_of('/') + 1);
+                    !match_route(r, matchable_route_path(can), cfg).allow.empty())
+                    return wred(c, r, can);
+            if (cfg.ng != nullptr && ollama_respond_unmatched(*cfg.ng, c, r))
+                return true;
+        }
+        return false;
+    }
+    bool route_pre(Socket& c, HttpRequest& r, const RouteMatch& nr) {
+        const auto p = r.route_path();
+        if (cfg.ng != nullptr && is_sess(p))
+            return ng_session(*cfg.ng, c, r), true;
+        if (p == "/v1/loads") {
+            const auto dep = cfg.service->config().dp_size > 1 ? cfg.service->metrics().dep : kNo;
+            return serve_loads(c, r, snapshot(), dep ? &*dep : nullptr);
+        }
+        if (p == "/separate_reasoning" || p == "/parse_function_call")
+            return r.method != "POST"
+                       ? wmna(c, "POST", r.method == "HEAD")
+                       : (push_q(aux, aux_cv, c, std::move(r)) || write_overload(c, false));
+        if (cfg.response_store != nullptr && !nr.allow.empty() &&
+            serve_responses_state(*cfg.response_store, c, r))
             return true;
+        const bool is_dec = p == "/v1/decisions" || p == "/v1/systemone";
+        const bool is_msg = p == "/v1/messages";
+        const bool is_rsp = cfg.response_store != nullptr && p == "/v1/responses";
+        if ((is_dec || is_msg || is_rsp || p == "/v1/score" ||
+             (cfg.tokenize && p == "/v1/messages/count_tokens")) &&
+            r.method != "POST")
+            return wmna(c, "POST", r.method == "HEAD");
+        if (r.body_is_application_json || (!is_rsp && !is_msg && !is_dec))
+            return false;
+        constexpr Sv kM = "Unsupported Media Type: Only 'application/json' is allowed";
+        if (is_rsp)
+            return responses_error(c, 400, kM), true;
+        return is_msg ? want(c, kBad, "invalid_request_error", "header.content-type: " + Str(kM))
+                      : wtok(c, {kBad, "Bad Request", kM});
     }
-    return false;
-}
-
-bool ConnectionQueue::route_local(Socket& connection, HttpRequest& request) {
-    const auto path = request.route_path();
-    if ((session_control_ != nullptr) && session_control_route(path)) {
-        session_control_->serve_session(connection, request);
-        return true;
+    bool serve_get_strict(Socket& c, const HttpRequest& r, Sv p) {
+        const bool mi = !cfg.model_info.empty() && has_w("/model_info /get_model_info", p);
+        if (p != "/health_generate" && !mi && !is_mget(p))
+            return false;
+        if (r.method != "GET")
+            return wmna(c, "GET", r.method == "HEAD");
+        if (p == "/health_generate")
+            return chk(r.body.empty(), kNf, "Expected an empty generation health request"),
+                   (!cfg.service->ready() || !push_q(healths, health_cv, c, Clock::now()))
+                       ? wgh(c, false)
+                       : true;
+        if (mi)
+            return chk(r.body.empty(), kNf, "Expected an empty model information request"),
+                   wjson(c, kOk, cfg.model_info), true;
+        const auto name = p.substr(11);
+        return name == cfg.tok->get().model_name()
+                   ? (wjson(c, kOk, model_card(cfg.tok->get())), true)
+                   : (wjson(c, kNf,
+                            jk("error",
+                               R(jk("message", "The model '" + Str(name) + "' does not exist",
+                                    "type", "invalid_request_error", "param", "model", "code",
+                                    "model_not_found")))),
+                      true);
     }
-    if (path == loads_route) {
-        std::unique_lock lock(mutex_);
-        discard_disconnected();
-        const LoadSnapshot snapshot{running_, pending_.size(), capacity_, accelerator_};
-        lock.unlock();
-        const auto dep = service_.config().dp_size > 1 ? service_.metrics().dep : std::nullopt;
-        write_loads(connection, request, snapshot, dep ? &*dep : nullptr);
-        return true;
-    }
-    if (path == separate_reasoning_route || path == parse_function_call_route) {
-        if (request.method == "POST") {
-            enqueue_auxiliary(connection, std::move(request));
-        } else {
-            write_method_not_allowed(connection, "POST", request.method == "HEAD");
+    bool serve_get_ctrl(Socket& c, const HttpRequest& r, Sv p) {
+        if (serve_get_strict(c, r, p))
+            return true;
+        if (r.method != "GET" || !r.body.empty())
+            return false;
+        if (p == "/health")
+            return wjson(c, kOk, cfg.health), true;
+        if (p == "/ready") {
+            const bool rd = cfg.service->ready();
+            return wjson(c, rd ? kOk : kUnavail,
+                         rd ? R"({"ready":true})" : R"({"ready":false,"reason":"worker_failed"})"),
+                   true;
         }
-        return true;
+        if (p == "/v1/models")
+            return wjson(c, kOk,
+                         jk("object", "list", "data", R("[" + model_card(cfg.tok->get()) + "]"))),
+                   true;
+        return ((cfg.prefix_controls || cfg.service->config().dp_size > 1) && p == "/metrics")
+                   ? wraw(c, kOk, fmt_metrics(cfg.service->metrics(), snapshot()),
+                          "text/plain; version=0.0.4; charset=utf-8")
+                   : false;
     }
-    return false;
-}
-
-bool ConnectionQueue::validate_generation_route(const Socket& connection,
-                                                const HttpRequest& request,
-                                                const NativeRoute& native) {
-    const auto path = request.route_path();
-    const bool score = score_ && path == score_route;
-    const bool decisions = decisions_ && (path == decisions_route || path == systemone_route);
-    const bool count = tokenize_ && path == anthropic_count_route;
-    const bool messages = messages_ && path == anthropic_messages_route;
-    const bool responses = responses_ && path == responses_route;
-    if (responses_ && !native.allow.empty() && (response_store_ != nullptr) &&
-        response_store_->serve_state(connection, request))
-        return false;
-    if ((count || score || messages || responses || decisions) && request.method != "POST") {
-        write_method_not_allowed(connection, "POST", request.method == "HEAD");
-        return false;
-    }
-    if (!request.body_is_application_json && (responses || messages || decisions)) {
-        constexpr auto reason = "Unsupported Media Type: Only 'application/json' is allowed";
-        if (responses) {
-            responses_error(connection, 400, reason);
-        } else if (messages) {
-            write_anthropic_error(connection, "400 Bad Request", "invalid_request_error",
-                                  std::string("header.content-type: ") + reason);
-        } else {
-            write_tokenization_error(connection, {"400 Bad Request", "Bad Request", reason});
-        }
-        return false;
-    }
-    return true;
-}
-
-void ConnectionQueue::route(Socket& connection, HttpRequest request) {
-    const auto native = native_route({request.method, request.route_path()});
-    if (route_discovery(connection, request, native) || route_local(connection, request) ||
-        !validate_generation_route(connection, request, native)) {
-        return;
-    }
-    const auto path = request.route_path();
-    const bool score = score_ && path == score_route;
-    const bool decisions = decisions_ && (path == decisions_route || path == systemone_route);
-    const bool messages = messages_ && path == anthropic_messages_route;
-    const bool responses = responses_ && path == responses_route;
-    if (server_info_route(request.route_path())) {
-        if (request.method == "GET") {
-            write_json(connection, "200 OK", server_info_());
-        } else {
-            write_get_only(connection, request.method == "HEAD");
-        }
-        return;
-    }
-    const auto native_route = generate_route({request.method, request.route_path()});
-    if (generate_ && native_route == GenerateRoute::method_not_allowed) {
-        write_method_not_allowed(connection, "POST, PUT", request.method == "HEAD");
-        return;
-    }
-    const bool generate = generate_ && native_route == GenerateRoute::allowed;
-    if (tokenize_ &&
-        tokenization_route({request.method, request.route_path()}) != TokenizationRoute::none) {
-        enqueue_auxiliary(connection, std::move(request));
-        return;
-    }
-    if (!generate && !score && !messages && !responses && !decisions &&
-        !completion_route(request)) {
-        serve_control(connection, request);
-        return;
-    }
-    enqueue(connection, std::move(request), generate, score || messages || decisions, {});
-}
-
-void write_queue_overload(const Socket& connection, bool anthropic) {
-    if (anthropic) {
-        write_anthropic_error(connection, "503 Service Unavailable", "api_error",
-                              "Internal server error");
-    } else {
-        write_tokenization_error(connection, {
-                                                 "503 Service Unavailable",
-                                                 "ServiceUnavailableError",
-                                                 "Native request queue is full",
-                                             });
-    }
-}
-
-void ConnectionQueue::enqueue(Socket& connection, HttpRequest request, bool generate,
-                              bool tokenization_errors, QueuedGenerate prepared) {
-    if (!tokenization_errors) {
-        service_.rethrow_failure();
-    }
-    if (prepared.complete) {
-        request.body = std::string{};
-    }
-    Preparation preparation{*this};
-    std::unique_lock lock(mutex_);
-    if (closing_ || disconnected(connection)) {
-        return;
-    }
-    discard_disconnected();
-    const int idle_workers = resetting_ ? 0 : capacity_ - running_;
-    const auto available =
-        static_cast<std::size_t>(idle_workers) + static_cast<std::size_t>(capacity_);
-    if (pending_.size() >= available) {
-        lock.unlock();
-        if (!tokenization_errors) {
-            throw HttpError("503 Service Unavailable", "Native completion queue is full");
-        }
-        write_queue_overload(connection, request.route_path() == anthropic_messages_route);
-        return;
-    }
-    if (generate) {
-        preparation.active = preparing_ = true;
-        lock.unlock();
-        prepared = generate_(request.body);
-        if (prepared.complete) {
-            request.body = std::string{};
-        }
-        lock.lock();
-        if (closing_ || disconnected(connection)) {
-            return;
-        }
-    }
-    pending_.push_back({std::move(connection), std::move(request), std::move(prepared)});
-    if (preparation.active) {
-        preparing_ = false;
-        preparation.active = false;
-    }
-    lock.unlock();
-    changed_.notify_one();
-}
-
-void ConnectionQueue::enqueue_auxiliary(Socket& connection, HttpRequest request) {
-    const bool anthropic = request.route_path() == anthropic_count_route;
-    if (!enqueue_control(auxiliary_, auxiliary_ready_, connection, std::move(request))) {
-        write_queue_overload(connection, anthropic);
-    }
-}
-
-void ConnectionQueue::dispatch(Socket& connection, HttpRequest request) {
-    handle_errors(connection, [&] { route(connection, std::move(request)); });
-}
-
-std::optional<Completion> ConnectionQueue::take(Lease& lease, WorkerLease& worker) {
-    std::unique_lock lock(mutex_);
-    for (;;) {
-        changed_.wait(lock,
-                      [&] { return closing_ || reset_ || (!resetting_ && !pending_.empty()); });
-        if (closing_) {
-            return std::nullopt;
-        }
-        if (reset_) {
-            Completion work{std::move(*reset_), std::nullopt};
-            reset_.reset();
-            worker.acquire();
-            return work;
-        }
-        discard_disconnected();
-        if (!pending_.empty()) {
-            auto work = std::move(pending_.front());
-            pending_.pop_front();
-            ++running_;
-            lease.active = true;
-            worker.acquire();
-            return work;
-        }
-    }
-}
-
-void ConnectionQueue::run(int slot) {
-    for (;;) {
-        WorkerLease worker{*this};
-        Lease lease{*this};
-        auto work = take(lease, worker);
-        if (!work) {
-            return;
-        }
-        if (!work->request) {
-            reset_cache(work->connection);
-        } else if (!disconnected(work->connection)) {
-            const auto& request = *work->request;
-            handle_errors(work->connection, [&] {
-                const auto path = request.route_path();
-                if (work->generate.complete) {
-                    const auto generate = std::move(work->generate);
-                    generate.complete(work->connection, slot);
-                } else if (score_ && path == score_route) {
-                    score_(work->connection, slot, request.body);
-                } else if (messages_ && path == anthropic_messages_route) {
-                    messages_(work->connection, slot, request.body);
-                } else if (responses_ && path == responses_route) {
-                    responses_(work->connection, slot, request.body);
-                } else if (decisions_ && (path == decisions_route || path == systemone_route)) {
-                    decisions_(work->connection, slot, request.body, path == systemone_route);
-                } else {
-                    complete_(work->connection, slot, request.body, chat_route(request));
-                }
-            });
-        }
-    }
-}
-
-void ConnectionQueue::run_auxiliary() {
-    for (;;) {
-        WorkerLease worker{*this};
-        auto work = take_control(auxiliary_, auxiliary_ready_, worker);
-        if (!work) {
-            return;
-        }
-        if (disconnected(work->connection)) {
-            continue;
-        }
-        handle_errors(work->connection, [&] {
-            const auto path = work->request.route_path();
-            if (path == separate_reasoning_route) {
-                separate_reasoning(work->connection, work->request.body, model_);
-            } else if (path == parse_function_call_route) {
-                parse_function_call(work->connection, work->request.body, model_);
-            } else {
-                tokenize_(work->connection, tokenization_route({work->request.method, path}),
-                          work->request.body);
-            }
+    bool serve_flush(Socket& c, const HttpRequest& r) {
+        if (r.method != "GET" && r.method != "POST")
+            return wmna(c, "GET, POST", r.method == "HEAD");
+        Opt<Str> ts_s;
+        each_q(r.query, [&](QParam x) {
+            if (x.k == "timeout")
+                ts_s = decode_url(x.v, true);
         });
+        double timeout = 0.0;
+        if (ts_s) {
+            const auto parsed = parse_timeout(*ts_s);
+            if (!parsed)
+                return wraw(c, kBad, "Invalid timeout.\n");
+            timeout = *parsed;
+        }
+        return push_q(flushes, cache_cv, c, timeout) ||
+               wraw(c, kUnavail, "Flush cache queue is full.\n");
     }
-}
-
-void ConnectionQueue::run_aborted() {
-    for (;;) {
-        WorkerLease worker{*this};
-        std::unique_lock lock(mutex_);
-        const auto find_aborted = [&] {
-            return std::find_if(pending_.begin(), pending_.end(), [](const auto& item) {
-                return item.generate.aborted && item.generate.aborted();
-            });
-        };
-        auto found = pending_.end();
-        abort_ready_.wait(lock,
-                          [&] { return closing_ || (found = find_aborted()) != pending_.end(); });
-        if (closing_) {
+    bool serve_ctrl(Socket& c, const HttpRequest& r) {
+        const auto p = r.route_path();
+        if (p == "/flush_cache")
+            return serve_flush(c, r);
+        if (cfg.ng != nullptr && r.method == "POST" && p == "/abort_request")
+            return locked([&] { disc(); }), ng_abort(*cfg.ng, c, r.body),
+                   locked([&] { abort_cv.notify_one(); }), true;
+        if (serve_get_ctrl(c, r, p))
+            return true;
+        if (cfg.prefix_controls && r.method == "POST" && p == "/reset_prefix_cache") {
+            parse_ctrl(r, true);
+            if (locked([&] {
+                    if (closing || disconnected(c))
+                        return false;
+                    chk(idle_reset(), kConf, "Cannot reset prefix cache with active requests");
+                    return reset_sock.emplace(std::move(c)), resetting = true, true;
+                }))
+                changed.notify_one();
+            return true;
+        }
+        if (cfg.prefix_controls && r.method == "POST" &&
+            (p == "/start_profile" || p == "/stop_profile"))
+            return serve_profile(c, *cfg.service, r, p == "/start_profile");
+        chk(!cfg.prefix_controls, kNf, "Unknown native server route");
+        Str routes = "Expected GET /health, /ready, /health_generate, or /v1/models";
+        cat(routes, !cfg.model_info.empty() ? " or /model_info or /get_model_info" : "",
+            ", or POST /v1/completions or /v1/chat/completions",
+            cfg.ng != nullptr ? " or /generate or /abort_request" : "",
+            cfg.tokenize ? " or /tokenize or /detokenize" : "");
+        fail(kNf, routes.c_str());
+    }
+    void route(Socket& c, HttpRequest r) {
+        const auto p = r.route_path();
+        const auto nr = match_route(r, p, cfg);
+        if (route_disc(c, r, nr) || route_pre(c, r, nr))
             return;
-        }
-        auto work = std::move(*found);
-        pending_.erase(found);
-        worker.acquire();
-        if (pending_.empty()) {
-            cache_ready_.notify_one();
-        }
-        lock.unlock();
-        if (!disconnected(work.connection)) {
-            handle_errors(work.connection, [&] {
-                const auto generate = std::move(work.generate);
-                generate.complete(work.connection, std::nullopt);
-            });
-        }
-    }
-}
-
-void ConnectionQueue::queue_health(Socket& connection, const HttpRequest& request) {
-    if (request.method != "GET") {
-        write_get_only(connection, request.method == "HEAD");
-        return;
-    }
-    if (!request.body.empty()) {
-        throw HttpError("404 Not Found", "Expected an empty generation health request");
-    }
-    const auto started = Clock::now();
-    if (!service_.ready() || !enqueue_control(health_checks_, health_ready_, connection, started)) {
-        write_generation_health(connection, false);
-    }
-}
-
-void ConnectionQueue::run_health() {
-    for (;;) {
-        WorkerLease worker{*this};
-        auto work = take_control(health_checks_, health_ready_, worker);
-        if (!work) {
-            return;
-        }
-        handle_errors(work->connection, [&] {
-            const auto cancelled = [&] { return disconnected(work->connection); };
-            const bool healthy = service_.wait_for_generation(
-                work->started, work->started + generation_health_timeout, cancelled);
-            write_generation_health(work->connection, healthy && service_.ready());
-        });
-    }
-}
-
-void ConnectionQueue::quiesce() {
-    std::unique_lock lock(mutex_);
-    worker_idle_.wait(lock, [&] { return workers_active_ == 0; });
-}
-
-void ConnectionQueue::stop() {
-    if (cancelled.exchange(true))
-        return;
-    {
-        const std::scoped_lock lock(mutex_);
-        closing_ = true;
-        pending_.clear();
-        auxiliary_.clear();
-        flushes_.clear();
-        reset_.reset();
-    }
-    changed_.notify_all();
-    auxiliary_ready_.notify_one();
-    abort_ready_.notify_one();
-    health_ready_.notify_one();
-    cache_ready_.notify_one();
-}
-
-}
-
-struct ServingConnections::State {
-    ConnectionQueue queue;
-    std::vector<std::thread> workers;
-
-    State(BatchService& service, int capacity, const BatchCompletion& complete,
-          std::string_view health, bool prefix_controls, const BatchGenerate& generate,
-          const Tokenization& tokenize, std::string_view model_info, const NativeAbort& abort,
-          const ServerInfo& server_info, const BatchScore& score, const OllamaDiscovery* discovery,
-          const BatchMessages& messages, const BatchResponses& responses,
-          ResponseStore* response_store, const BatchDecisions& decisions,
-          std::string_view accelerator, NativeGenerate* session_control, const Tokenizer& model)
-        : queue(service, capacity, complete, health, prefix_controls, generate, tokenize,
-                model_info, abort, server_info, score, discovery, messages, responses,
-                response_store, decisions, accelerator, session_control, model) {
-    }
-
-    ~State() {
-        shutdown();
-        join();
-    }
-    State(const State&) = delete;
-    State& operator=(const State&) = delete;
-    State(State&&) = delete;
-    State& operator=(State&&) = delete;
-
-    void shutdown() {
-        queue.stop();
-    }
-
-    void join() {
-        for (auto& worker : workers) {
-            if (worker.joinable())
-                worker.join();
+        if (cfg.server_info && (p == "/server_info" || p == "/get_server_info")) {
+            r.method == "GET" ? wjson(c, kOk, cfg.server_info())
+                              : wmna(c, "GET", r.method == "HEAD");
+        } else if (cfg.ng != nullptr && p == "/generate" && r.method != "POST" &&
+                   r.method != "PUT") {
+            wmna(c, "POST, PUT", r.method == "HEAD");
+        } else if (cfg.tokenize && tokenization_route({r.method, p}) != TokenizationRoute::none) {
+            push_q(aux, aux_cv, c, std::move(r)) ||
+                write_overload(c, p == "/v1/messages/count_tokens");
+        } else {
+            const bool is_gen = cfg.ng != nullptr && p == "/generate";
+            const bool is_te = has_w("/v1/score /v1/messages /v1/decisions /v1/systemone", p);
+            const bool is_rsp = cfg.response_store != nullptr && p == "/v1/responses";
+            const bool is_cmp =
+                r.method == "POST" && (p == "/v1/completions" || p == "/v1/chat/completions");
+            !is_gen && !is_te && !is_rsp && !is_cmp ? (void)serve_ctrl(c, r)
+                                                    : enqueue(c, std::move(r), is_gen, is_te, {});
         }
     }
-
-    void start(int capacity, bool abort) {
-        const auto start_worker = [&](auto member, auto... args) {
-            workers.emplace_back([this, member, args...] {
-                try {
-                    (queue.*member)(args...);
-                } catch (const std::exception& error) {
-                    std::cerr << "Serving worker failed: " << error.what() << '\n';
-                    shutdown();
-                } catch (...) {
-                    std::cerr << "Serving worker failed with an unknown exception\n";
-                    shutdown();
-                }
-            });
-        };
-        workers.reserve(capacity + (abort ? 4 : 3));
-        start_worker(&ConnectionQueue::run_health);
-        start_worker(&ConnectionQueue::run_flushes);
-        start_worker(&ConnectionQueue::run_auxiliary);
-        if (abort)
-            start_worker(&ConnectionQueue::run_aborted);
-        for (int slot = 0; slot < capacity; ++slot)
-            start_worker(&ConnectionQueue::run, slot);
-    }
+    ServingConfig cfg;
+    int cap;
+    std::atomic<bool> cancelled{false};
+    std::mutex mu;
+    std::condition_variable changed, aux_cv, abort_cv, health_cv, cache_cv, idle_cv;
+    std::list<CompWork> pend;
+    std::list<std::pair<Socket, HttpRequest>> aux;
+    std::list<std::pair<Socket, Clock::time_point>> healths;
+    std::list<std::pair<Socket, double>> flushes;
+    Opt<Socket> reset_sock;
+    int running = 0, workers_active = 0;
+    bool preparing = false, resetting = false, closing = false;
+    Vec<std::thread> workers;
 };
-
-ServingConnections::ServingConnections(
-    BatchService& service, int max_active, const BatchCompletion& complete, std::string_view health,
-    bool prefix_controls, const BatchGenerate& generate, const Tokenization& tokenize,
-    std::string_view model_info, const NativeAbort& abort, const ServerInfo& server_info,
-    const BatchScore& score, const OllamaDiscovery* discovery, const BatchMessages& messages,
-    const BatchResponses& responses, ResponseStore* response_store, const BatchDecisions& decisions,
-    std::string_view accelerator, NativeGenerate* session_control, const Tokenizer& model) {
-    const auto capacity_limit = decoder_batch_max_lanes * service.config().dp_size;
-    if (max_active < 1 || max_active > capacity_limit) {
-        throw std::invalid_argument("Invalid HTTP completion capacity");
-    }
-    state_ = std::make_unique<State>(service, max_active, complete, health, prefix_controls,
-                                     generate, tokenize, model_info, abort, server_info, score,
-                                     discovery, messages, responses, response_store, decisions,
-                                     accelerator, session_control, model);
-    state_->start(max_active, static_cast<bool>(abort));
+std::shared_ptr<ServingConnections> make_serving_connections(ServingConfig cfg) {
+    return std::make_shared<ServingConnections>(std::move(cfg));
 }
-
-ServingConnections::~ServingConnections() = default;
-
-void ServingConnections::dispatch(Socket& connection, HttpRequest request) {
-    state_->queue.dispatch(connection, std::move(request));
+const std::atomic<bool>& serving_cancelled(const ServingConnections& sc) {
+    return sc.cancelled;
 }
-
-void ServingConnections::shutdown() {
-    state_->shutdown();
+void serving_shutdown(ServingConnections& sc) {
+    sc.shutdown();
 }
-
-void ServingConnections::quiesce() {
-    state_->queue.quiesce();
+void serving_quiesce(ServingConnections& sc) {
+    std::unique_lock lk(sc.mu);
+    sc.idle_cv.wait(lk, [&] { return sc.workers_active == 0; });
 }
-
-void ServingConnections::join() {
-    state_->join();
+void serving_join(ServingConnections& sc) {
+    sc.join();
 }
-
-const std::atomic<bool>& ServingConnections::cancelled() const {
-    return state_->queue.cancelled;
+void serving_dispatch(ServingConnections& sc, Socket& c, HttpRequest req) {
+    handle_err(c, [&] { sc.route(c, std::move(req)); });
 }
-
 }

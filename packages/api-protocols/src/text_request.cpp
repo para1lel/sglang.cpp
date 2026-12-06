@@ -1,985 +1,796 @@
-#include "sglang/server/text_completion.h"
-
 #include "sglang/api_protocols/detail/deepseek_v41_media.h"
-#include "sglang/server/model_client.h"
-#include "sglang/json.h"
-#include "sglang/server/http.h"
-#include "sglang/server/native_generate.h"
-#include "sglang/server/text_stop.h"
-
-#include <algorithm>
-#include <charconv>
-#include <cmath>
-#include <cstddef>
-#include <limits>
-#include <map>
-#include <span>
-#include <utility>
+#include "sglang/server/endpoints.h"
+#include "sglang/utf8.h"
 
 namespace sglang::server {
 namespace {
-
-[[noreturn]] void bad_request(const std::string& message) {
-    throw HttpError("400 Bad Request", message.c_str());
+using json::get;
+using std::span;
+constexpr auto is_dsv41 = [](const Tokenizer& t) {
+    return view(t.profile().tool_call_parser) == "deepseek_v41";
+};
+constexpr auto tos = [](auto x) { return std::to_string(x); };
+constexpr auto p_bgt = [](Sz n) {
+    return "Prompt and output budget must fit the " + tos(n) + "-token context";
+};
+constexpr auto p_bytes = [](const Tokenizer& t) {
+    return static_cast<Sz>(is_dsv41(t) ? 16 : 1) << 20U;
+};
+constexpr auto rfld = [](const JObj& o, Sv k, bool ign) -> const Val* {
+    const auto* v = get(o, k);
+    return v != nullptr && !(ign && v->is_null()) ? v : nullptr;
+};
+constexpr auto req_p = [](const auto* p, const Str& m) -> const auto& {
+    if (p == nullptr)
+        throw Inv(m);
+    return *p;
+};
+constexpr Sv kTextOpts =
+    "model max_tokens min_tokens stream stream_options ignore_eos stop_token_ids stop "
+    "return_token_ids logprobs seed logit_bias ebnf regex response_format cache_salt top_k "
+    "frequency_penalty presence_penalty repetition_penalty temperature top_p min_p";
+bool rbool(const JObj& o, Sv k, bool def = false, bool ign = false) {
+    const auto* v = rfld(o, k, ign);
+    if (v == nullptr)
+        return def;
+    const auto b = v->boolean();
+    return req(b.has_value(), "Expected boolean " + Str(k)), b.value_or(false);
 }
-
-bool is_deepseek_v41(const Tokenizer& tokenizer) {
-    return view(tokenizer.profile().tool_call_parser) == "deepseek_v41";
+int tbudget(const Val& v, Sz ctx, const char* e = "Expected a nonnegative integer max_tokens") {
+    const auto b = need_u64(v, e);
+    return req(b < ctx, p_bgt(ctx)), static_cast<int>(b);
 }
-
-std::string token_range(std::size_t vocab_size) {
-    return "[0, " + std::to_string(vocab_size) + ")";
+Str echo_text(const Val& in, const Vec<int>& ids, const Tokenizer& tok) {
+    if (const auto s = in.string(); s)
+        return Str(*s);
+    Utf8Stream u;
+    Str out;
+    for (const int id : ids)
+        out += u.push(tok.piece(id, true));
+    return out + u.finish();
 }
-
-std::string prompt_budget(std::size_t context_limit) {
-    return "Prompt and output budget must fit the " + std::to_string(context_limit) +
-           "-token context";
-}
-
-std::size_t prompt_byte_limit(const Tokenizer& tokenizer) {
-    return (is_deepseek_v41(tokenizer) ? 16 : 1) * std::size_t{1024} * 1024;
-}
-
-const json::Value* request_field(const json::Object& object, std::string_view key,
-                                 bool ignore_null) {
-    const auto* value = json::get(object, key);
-    return value != nullptr && !(ignore_null && value->is_null()) ? value : nullptr;
-}
-
-bool read_bool(const json::Object& object, std::string_view key, bool fallback = false,
-               bool ignore_null = false) {
-    const auto* value = request_field(object, key, ignore_null);
-    if (value == nullptr)
-        return fallback;
-    const auto result = value->boolean();
-    if (!result) {
-        throw std::invalid_argument("Expected boolean " + std::string(key));
-    }
-    return *result;
-}
-
-int text_budget(const json::Value& value, std::size_t context_limit,
-                const char* error = "Expected a nonnegative integer max_tokens") {
-    const auto budget = value.unsigned_integer();
-    if (!budget) {
-        bad_request(error);
-    }
-    if (*budget >= context_limit) {
-        bad_request(prompt_budget(context_limit));
-    }
-    return static_cast<int>(*budget);
-}
-
-void set_stops(const json::Object& object, DecoderOptions& options, const Tokenizer& tokenizer,
-               bool ignore_null = false) {
-    options.ignore_eos = read_bool(object, "ignore_eos", false, ignore_null);
-    const bool keep_ids = !options.ignore_eos || options.min_new_tokens > 0;
-    if (keep_ids) {
-        const auto eos = tokenizer.profile().eos_tokens;
-        options.additional_stop_token_ids.insert(eos.data, eos.data + eos.size);
-    }
-    if (const auto* value = request_field(object, "stop_token_ids", ignore_null)) {
-        const auto* stops = value->array();
-        if ((stops == nullptr) || stops->size() > tokenizer.vocab_size()) {
-            bad_request("Expected an array of stop token IDs");
-        }
-        for (const auto& value : *stops) {
-            const auto id = value.unsigned_integer();
-            if (!id || *id >= tokenizer.vocab_size()) {
-                bad_request("Stop token ID falls outside the vocabulary");
-            }
-            if (keep_ids) {
-                options.additional_stop_token_ids.insert(static_cast<int>(*id));
-            }
-        }
-    }
-}
-
-void validate_minimum(const DecoderOptions& options, const char* error) {
-    if (options.min_new_tokens > options.max_new_tokens) {
-        bad_request(error);
-    }
-}
-
-std::vector<std::string> stop_text(const json::Object& object, bool native = false) {
-    const auto* value = json::get(object, "stop");
-    if ((value == nullptr) || value->is_null()) {
-        return {};
-    }
-    std::vector<std::string> stops;
-    const auto append = [&](const json::Value& item) {
-        const auto text = item.string();
-        if (!text || (!native && text->empty())) {
-            bad_request(native ? "Expected a stop string" : "Expected a nonempty stop string");
-        }
-        stops.emplace_back(*text);
-    };
-    if (const auto* array = value->array()) {
-        if (native && array->size() > 32) {
-            bad_request("At most 32 stop strings are allowed");
-        }
-        for (const auto& item : *array) {
-            append(item);
-        }
-    } else {
-        append(*value);
-    }
-    return stops;
-}
-
-std::optional<double> sampling_number(const json::Value& value) {
-    if (const auto* wide = value.wide_integer()) {
-        double parsed = 0;
-        const auto* end = wide->digits.data() + wide->digits.size();
-        const auto conversion = std::from_chars(wide->digits.data(), end, parsed);
-        if (conversion.ec == std::errc{} && conversion.ptr == end) {
-            return parsed;
-        }
-    }
-    return value.number();
-}
-
-int bias_token(std::string_view key, TokenId vocab_size) {
-    constexpr std::string_view whitespace = " \t\n\r\f\v";
-    const auto first = key.find_first_not_of(whitespace);
-    if (first == std::string_view::npos) {
-        bad_request("logit_bias keys must be token IDs in " + token_range(vocab_size));
-    }
-    key = key.substr(first, key.find_last_not_of(whitespace) - first + 1);
-    if (key.front() == '+') {
-        key.remove_prefix(1);
-        if (key.empty() || key.front() < '0' || key.front() > '9') {
-            bad_request("logit_bias keys must be token IDs in " + token_range(vocab_size));
-        }
-    }
-    int token = -1;
-    const auto* first_digit = key.data();
-    const auto* end = first_digit + key.size();
-    const auto parsed = std::from_chars(first_digit, end, token);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || token < 0 ||
-        static_cast<TokenId>(token) >= vocab_size) {
-        bad_request("logit_bias keys must be token IDs in " + token_range(vocab_size));
-    }
-    return token;
-}
-
-void set_logit_bias(const json::Object& object, DecoderOptions& options, TokenId vocab_size) {
-    const auto* value = json::get(object, "logit_bias");
-    if ((value == nullptr) || value->is_null()) {
+void set_stops(const JObj& o, DecoderOptions& opt, const Tokenizer& tok, bool ign = false) {
+    opt.ignore_eos = rbool(o, "ignore_eos", false, ign);
+    const bool keep = !opt.ignore_eos || opt.min_new_tokens > 0;
+    if (keep)
+        opt.additional_stop_token_ids.insert(tok.profile().eos_tokens.data,
+                                             tok.profile().eos_tokens.data +
+                                                 tok.profile().eos_tokens.size);
+    const auto* v = rfld(o, "stop_token_ids", ign);
+    if (v == nullptr)
         return;
+    const auto& st = need_arr(*v, "Expected an array of stop token IDs");
+    req(st.size() <= tok.vocab_size(), "Expected an array of stop token IDs");
+    for (const auto& it : st) {
+        const auto id = need_u64(it, "Stop token ID falls outside the vocabulary");
+        req(id < tok.vocab_size(), "Stop token ID falls outside the vocabulary");
+        if (keep)
+            opt.additional_stop_token_ids.insert(static_cast<int>(id));
     }
-    std::map<int, float> entries;
-    const auto read = [&](const auto& fields) {
-        for (const auto& [key, value] : fields) {
-            const int token = bias_token(key, vocab_size);
-            const auto bias = sampling_number(value);
-            if (!bias || !std::isfinite(*bias) || std::abs(*bias) > 1e30) {
-                bad_request("logit_bias values must be finite numbers in [-1e30, 1e30]");
-            }
-            entries[token] = static_cast<float>(*bias);
+}
+Vec<Str> stop_text(const JObj& o, bool nat = false) {
+    Vec<Str> st;
+    const auto* v = get(o, "stop");
+    if (v == nullptr)
+        return st;
+    const auto* em = nat ? "Expected a stop string" : "Expected a nonempty stop string";
+    const auto add = [&](const Val& it) {
+        const auto s = need_sv(it, em);
+        req(nat || !s.empty(), em), st.emplace_back(s);
+    };
+    const auto* a = v->array();
+    if (a == nullptr)
+        return add(*v), st;
+    req(!nat || a->size() <= 32, "At most 32 stop strings are allowed");
+    for (const auto& it : *a)
+        add(it);
+    return st;
+}
+Opt<double> snum(const Val& v) {
+    if (const auto* w = v.wide_integer(); w != nullptr) {
+        double p = 0;
+        const auto* e = w->digits.data() + w->digits.size();
+        if (const auto r = std::from_chars(w->digits.data(), e, p);
+            r.ec == std::errc{} && r.ptr == e)
+            return p;
+    }
+    return v.number();
+}
+void set_logit_bias(const JObj& o, DecoderOptions& opt, TokenId vsz) {
+    const auto* v = get(o, "logit_bias");
+    if (v == nullptr)
+        return;
+    std::map<int, float> ent;
+    const auto read = [&](const auto& fs) {
+        const auto km = "logit_bias keys must be token IDs in [0, " + tos(vsz) + ")";
+        for (const auto& [rk, it] : fs) {
+            const auto f = Sv(rk).find_first_not_of(" \t\n\r\f\v");
+            req(f != Sv::npos, km);
+            auto k = Sv(rk).substr(f, Sv(rk).find_last_not_of(" \t\n\r\f\v") - f + 1);
+            if (k.front() == '+')
+                k.remove_prefix(1), req(!k.empty() && k.front() >= '0' && k.front() <= '9', km);
+            int tok = -1;
+            const auto r = std::from_chars(k.data(), k.data() + k.size(), tok);
+            req(r.ec == std::errc{} && r.ptr == k.data() + k.size() && tok >= 0 &&
+                    static_cast<U64>(tok) < vsz,
+                km);
+            const auto b = snum(it);
+            req(b && std::isfinite(*b) && std::abs(*b) <= 1e30,
+                "logit_bias values must be finite numbers in [-1e30, 1e30]"),
+                ent[tok] = static_cast<float>(*b);
         }
     };
-    if (const auto* fields = value->ordered_object()) {
-        read(*fields);
-    } else if (const auto* fields = value->object()) {
-        read(*fields);
-    } else {
-        bad_request("logit_bias must be an object mapping token IDs to numbers");
-    }
-    std::vector<DecoderLogitBias> active;
-    for (const auto& [token, bias] : entries) {
-        if (bias != 0) {
-            active.push_back({token, bias});
-        }
-    }
-    if (!active.empty()) {
-        options.logit_bias =
-            std::make_shared<const std::vector<DecoderLogitBias>>(std::move(active));
-    }
+    if (const auto* fs = v->ordered_object(); fs != nullptr)
+        read(*fs);
+    else if (const auto* fo = v->object(); fo != nullptr)
+        read(*fo);
+    else
+        bad("logit_bias must be an object mapping token IDs to numbers");
+    Vec<DecoderLogitBias> act;
+    for (const auto& [tok, b] : ent)
+        if (b != 0)
+            act.emplace_back(tok, b);
+    if (!act.empty())
+        opt.logit_bias = std::make_shared<const Vec<DecoderLogitBias>>(std::move(act));
 }
-
-struct SamplingNumber {
-    std::string_view key;
-    decltype(&DecoderOptions::temperature) member;
-    double minimum;
-    double maximum;
-    const char* error;
-    bool exclusive_minimum = false;
-    bool read_wide = true;
+struct SNum {
+    Sv k;
+    double lo, hi;
+    const char* err;
+    bool ex_lo = false, wide = true;
 };
-
-constexpr SamplingNumber sampling_numbers[] = {
-    SamplingNumber("frequency_penalty", &DecoderOptions::frequency_penalty, -2, 2,
-                   "frequency_penalty must be a finite number in [-2, 2]"),
-    SamplingNumber("presence_penalty", &DecoderOptions::presence_penalty, -2, 2,
-                   "presence_penalty must be a finite number in [-2, 2]"),
-    SamplingNumber("repetition_penalty", &DecoderOptions::repetition_penalty, 0, 2,
-                   "repetition_penalty must be a finite number in (0, 2]", true),
-    SamplingNumber("temperature", &DecoderOptions::temperature, 0,
-                   std::numeric_limits<double>::max(),
-                   "temperature must be finite and nonnegative"),
-    SamplingNumber("top_p", &DecoderOptions::top_p, 0, 1, "top_p must be in (0, 1]", true, false),
-    SamplingNumber("min_p", &DecoderOptions::min_p, 0, 1, "min_p must be in [0, 1]", false, false),
+constexpr double kMaxD = std::numeric_limits<double>::max();
+constexpr std::array<SNum, 6> kSNums{
+    {
+        SNum("frequency_penalty", -2, 2, "frequency_penalty must be a finite number in [-2, 2]"),
+        SNum("presence_penalty", -2, 2, "presence_penalty must be a finite number in [-2, 2]"),
+        SNum("repetition_penalty", 0, 2, "repetition_penalty must be a finite number in (0, 2]",
+             true),
+        SNum("temperature", 0, kMaxD, "temperature must be finite and nonnegative"),
+        SNum("top_p", 0, 1, "top_p must be in (0, 1]", true, false),
+        SNum("min_p", 0, 1, "min_p must be in [0, 1]", false, false),
+    },
 };
-
-bool is_sampling_option(std::string_view key) {
-    return key == "top_k" || std::ranges::any_of(sampling_numbers, [key](const auto& field) {
-               return field.key == key;
-           });
+enum class SIn { defaults, text, native };
+void set_sampling(const JObj& o, DecoderOptions& opt, TokenId vsz, SIn in = SIn::defaults) {
+    const bool nat = in == SIn::native;
+    opt.frequency_penalty = opt.presence_penalty = 0;
+    const std::array<double*, 6> dst{
+        &opt.frequency_penalty,
+        &opt.presence_penalty,
+        &opt.repetition_penalty,
+        &opt.temperature,
+        &opt.top_p,
+        &opt.min_p,
+    };
+    for (Sz i = 0; i < 6; ++i)
+        if (const auto* v = rfld(o, kSNums[i].k, nat || (in == SIn::defaults && i == 2U));
+            v != nullptr) {
+            const auto& f = kSNums[i];
+            const double x = (f.wide ? snum(*v) : v->number())
+                                 .value_or(std::numeric_limits<double>::quiet_NaN());
+            req(std::isfinite(x) && x >= f.lo && x <= f.hi && (!f.ex_lo || x != f.lo), f.err),
+                *dst[i] = x;
+        }
+    if (const auto* v = rfld(o, "top_k", nat); v != nullptr) {
+        const auto pos = v->unsigned_integer();
+        const auto* w = v->wide_integer();
+        if (v->signed_integer() == -1)
+            opt.top_k = -1;
+        else if (pos && *pos > 0)
+            opt.top_k = static_cast<int>(std::min<U64>(*pos, vsz));
+        else if (w != nullptr && !w->digits.empty() && w->digits.front() != '-')
+            opt.top_k = static_cast<int>(vsz);
+        else
+            bad("top_k must be -1 or a positive integer");
+    }
+    if (const auto* v = rfld(o, nat ? "sampling_seed" : "seed", true); v != nullptr) {
+        opt.seed = v->signed_integer();
+        if (const auto p = v->unsigned_integer(); p && *p <= std::numeric_limits<I64>::max())
+            opt.seed = static_cast<I64>(*p);
+        req(opt.seed.has_value(), nat ? "sampling_seed must be a signed 64-bit integer"
+                                      : "seed must be a signed 64-bit integer");
+    }
 }
-
-enum class SamplingInput { defaults, text, native };
-
-void set_top_k(const json::Value& value, DecoderOptions& options, TokenId vocab_size) {
-    const auto positive = value.unsigned_integer();
-    const auto* wide = value.wide_integer();
-    if (value.signed_integer() == -1) {
-        options.top_k = -1;
-    } else if (positive && *positive > 0) {
-        options.top_k = static_cast<std::int64_t>(std::min<std::uint64_t>(*positive, vocab_size));
-    } else if ((wide != nullptr) && wide->digits.front() != '-') {
-        options.top_k = vocab_size;
+const Val* resp_schema(const Val* v) {
+    if (v == nullptr)
+        return nullptr;
+    const auto& o = need_obj(*v, "response_format must be a JSON object");
+    const auto ty = json::get_string(o, "type");
+    if (ty == "text")
+        return req(o.size() == 1, "response_format type text accepts no extra fields"), nullptr;
+    if (ty == "json_object") {
+        req(o.size() == 1, "response_format type json_object accepts no extra fields");
+        static const Val kObj = Val(JObj{{"type", Val("object")}});
+        return &kObj;
+    }
+    req(ty == "json_schema" && o.size() == 2,
+        "Unsupported response_format type; expected text, json_object, or json_schema");
+    const auto& js = req_p(as_obj(get(o, "json_schema")),
+                           "response_format.json_schema must be an object with a schema");
+    for (const auto& [k, f] : js)
+        req(has_w("name description strict schema", k),
+            "Unsupported response_format.json_schema field: " + k);
+    return &req_p(get(js, "schema"), "response_format.json_schema.schema is required");
+}
+void pick_constraint(Sv f, const Val& v, bool nat, bool has_sc, Sv& kind, Str& src) {
+    const auto t = v.string();
+    if (nat) {
+        req(t.has_value(),
+            (f == "regex" ? Str("regex") : "sampling_params." + Str(f)) + " must be a string");
+        if (t.value_or("").empty())
+            return;
+        req(kind.empty(), "Use one of sampling_params.regex, sampling_params.json_schema and "
+                          "sampling_params.ebnf");
     } else {
-        bad_request("top_k must be -1 or a positive integer");
+        req(kind.empty(),
+            has_sc ? "Use one of response_format, regex and ebnf" : "Use one of regex and ebnf"),
+            req(t.has_value(), Str(f) + " must be a string");
     }
+    kind = f, src = Str(t.value_or(""));
 }
-
-void set_sampling(const json::Object& object, DecoderOptions& options, TokenId vocab_size,
-                  SamplingInput input = SamplingInput::defaults) {
-    const bool native = input == SamplingInput::native;
-    options.frequency_penalty = options.presence_penalty = 0;
-    for (const auto& field : sampling_numbers) {
-        const bool ignore_null = native || (input == SamplingInput::defaults &&
-                                            field.member == &DecoderOptions::repetition_penalty);
-        const auto* value = request_field(object, field.key, ignore_null);
-        if (value == nullptr)
-            continue;
-        const auto number = field.read_wide ? sampling_number(*value) : value->number();
-        if (!number || !std::isfinite(*number) || *number < field.minimum ||
-            *number > field.maximum || (field.exclusive_minimum && *number == field.minimum)) {
-            bad_request(field.error);
-        }
-        options.*field.member = *number;
-    }
-    if (const auto* value = request_field(object, "top_k", native)) {
-        set_top_k(*value, options, vocab_size);
-    }
-    const auto* const seed_key = native ? "sampling_seed" : "seed";
-    if (const auto* value = request_field(object, seed_key, true)) {
-        options.seed = value->signed_integer();
-        if (const auto positive = value->unsigned_integer();
-            positive && *positive <= std::numeric_limits<std::int64_t>::max()) {
-            options.seed = static_cast<std::int64_t>(*positive);
-        }
-        if (!options.seed) {
-            bad_request(native ? "sampling_seed must be a signed 64-bit integer"
-                               : "seed must be a signed 64-bit integer");
-        }
-    }
-}
-
-const json::Value& response_schema(const json::Value& value) {
-    const auto* format = value.ordered_object();
-    const auto* type = (format != nullptr) ? json::get(*format, "type") : nullptr;
-    if ((type == nullptr) || type->string() != "json_schema") {
-        bad_request("Unsupported response_format: expected type json_schema");
-    }
-    const auto* config = json::get(*format, "json_schema");
-    const auto* descriptor = (config != nullptr) ? config->ordered_object() : nullptr;
-    if ((descriptor == nullptr) || format->size() != 2) {
-        bad_request("Expected response_format.json_schema object");
-    }
-    for (const auto& [key, field] : *descriptor) {
-        if (key == "schema") {
-            continue;
-        }
-        if (key == "strict" && field.boolean() == true) {
-            continue;
-        }
-        if (key == "name" && field.string() && !field.string()->empty() &&
-            field.string()->size() <= 64) {
-            continue;
-        }
-        if (key == "description" && field.string() && field.string()->size() <= 256) {
-            continue;
-        }
-        bad_request("Unsupported JSON Schema response format descriptor");
-    }
-    const auto* schema = json::get(*descriptor, "schema");
-    if (schema == nullptr) {
-        bad_request("Expected response_format.json_schema.schema");
-    }
-    return *schema;
-}
-
-ModelConstraint compile_constraint(const json::Object& object, const Tokenizer& tokenizer,
-                                   const DecoderOptions& options) {
-    const auto* regex = json::get(object, "regex");
-    const auto* ebnf = json::get(object, "ebnf");
-    const auto* schema = json::get(object, "response_format");
-    if ((schema != nullptr) && ((regex != nullptr) || (ebnf != nullptr))) {
-        bad_request("Use one of response_format, regex and ebnf");
-    }
-    if ((regex != nullptr) && (ebnf != nullptr)) {
-        bad_request("Use one of regex and ebnf");
-    }
-    const auto* value = (regex != nullptr) ? regex : ebnf;
-    if ((value == nullptr) && (schema == nullptr)) {
+ModelConstraint compile_constraint(const JObj& o, const Tokenizer& tok, const DecoderOptions& opt,
+                                   bool nat = false) {
+    Sv kind;
+    Str src;
+    const auto* sc = nat ? nullptr : resp_schema(get(o, "response_format"));
+    if (sc != nullptr)
+        kind = "json_schema", src = chat_template_json(*sc, false);
+    for (const auto* f : {"json_schema", "regex", "ebnf"})
+        if (const auto* v = (!nat && Sv(f) == "json_schema") ? nullptr : rfld(o, f, nat);
+            v != nullptr)
+            pick_constraint(f, *v, nat, sc != nullptr, kind, src);
+    if (kind.empty())
         return {};
-    }
-    const auto source = (value != nullptr) ? value->string() : std::nullopt;
-    if ((value != nullptr) && !source) {
-        bad_request((regex != nullptr) ? "regex must be a string" : "ebnf must be a string");
-    }
-    if (read_bool(object, "ignore_eos") || (json::get(object, "stop_token_ids") != nullptr)) {
-        if (schema != nullptr) {
-            bad_request("JSON Schema requires model EOS stops without stop_token_ids overrides");
-        }
-        bad_request((regex != nullptr)
-                        ? "regex requires model EOS stops without stop_token_ids overrides"
-                        : "ebnf requires model EOS stops without stop_token_ids overrides");
-    }
-    auto kind = SGLANG_MODEL_EBNF;
-    if (schema != nullptr) {
-        kind = SGLANG_MODEL_JSON_SCHEMA;
-    } else if (regex != nullptr) {
-        kind = SGLANG_MODEL_REGEX;
-    }
-    const auto schema_json =
-        schema != nullptr ? model_json(response_schema(*schema)) : std::string{};
-    auto constraint = tokenizer.compile_constraint(kind, source.value_or(schema_json));
-    if (options.max_new_tokens < tokenizer.minimum_tokens(constraint)) {
-        const std::string message(tokenizer.budget_error(constraint));
-        bad_request(message.c_str());
-    }
-    return constraint;
+    const auto nm = kind == "json_schema" ? Sv("JSON Schema") : kind;
+    req(!opt.ignore_eos && rfld(o, "stop_token_ids", nat) == nullptr,
+        Str(nm) + " requires model EOS stops without stop_token_ids overrides");
+    auto ty = SGLANG_MODEL_EBNF;
+    if (kind == "json_schema")
+        ty = SGLANG_MODEL_JSON_SCHEMA;
+    else if (kind == "regex")
+        ty = SGLANG_MODEL_REGEX;
+    if (nat && ty == SGLANG_MODEL_JSON_SCHEMA)
+        pjson(src, "sampling_params.json_schema must contain valid JSON");
+    const auto c = tok.compile_constraint(ty, src);
+    const Str em = nat ? "max_new_tokens cannot complete " +
+                             (kind == "ebnf" ? Str("an ebnf choice") : "the " + Str(nm))
+                       : Str(tok.budget_error(c));
+    return req(opt.max_new_tokens >= tok.minimum_tokens(c), em), c;
 }
-
-int openai_logprob_count(const json::Object& object, bool chat) {
-    const auto* enabled = json::get(object, "logprobs");
-    const auto* count = chat ? json::get(object, "top_logprobs") : enabled;
-    const auto top = logprob_width(count);
-    if (!top) {
-        bad_request(chat ? "Expected integer top_logprobs in [0, 20]"
-                         : "Expected integer logprobs in [0, 20]");
-    }
-    if (chat) {
-        return read_bool(object, "logprobs") ? *top : -1;
-    }
-    return enabled != nullptr && !enabled->is_null() ? *top : -1;
+void set_salt(const Val& v, DecoderOptions& opt) {
+    const auto s = need_sv(v, "Expected a cache_salt string of up to 256 bytes");
+    req(s.size() <= decoder_prefix_max_salt_bytes,
+        "Expected a cache_salt string of up to 256 bytes"),
+        opt.prefix_cache_salt = Str(s);
 }
-
-TextRequest text_options(const json::Object& object, const CompletionTokenizer& tokenizer,
-                         bool chat) {
-    TextRequest request;
-    request.chat = chat;
-    const auto* choices = json::get(object, "n");
-    const auto count = (choices != nullptr) ? choices->unsigned_integer().value_or(0) : 1;
-    if (count < 1 || count > 4)
-        bad_request("Expected n between 1 and 4");
-    request.choices = count;
-    request.stream = read_bool(object, "stream");
-    request.data_parallel_rank = parse_data_parallel_rank(object);
-    request.return_token_ids = read_bool(object, "return_token_ids");
-    request.options.temperature = 1.0;
-    if (chat) {
-        request.options = tokenizer.chat_sampling_defaults();
+TextRequest text_options(const JObj& o, const CompletionTokenizer& tok, bool chat) {
+    TextRequest r;
+    const auto& m = tok.get();
+    const auto ctx = m.context_limit();
+    const auto* ch = get(o, "n");
+    const auto n = ch != nullptr ? ch->unsigned_integer().value_or(0) : 1;
+    req(n >= 1 && n <= 4, "Expected n between 1 and 4");
+    r.chat = chat, r.choices = n, r.stream = rbool(o, "stream"),
+    r.return_token_ids = rbool(o, "return_token_ids"),
+    r.data_parallel_rank = parse_data_parallel_rank(o),
+    r.options = chat ? tok.chat_sampling_defaults() : DecoderOptions{};
+    if (!chat)
+        r.options.temperature = 1.0;
+    const auto* b = get(o, "max_tokens");
+    r.options.incremental_kv = chat && !has(b);
+    r.options.max_new_tokens = b != nullptr ? tbudget(*b, ctx) : 16;
+    if (r.options.incremental_kv)
+        r.options.max_new_tokens = 0;
+    if (const auto* mn = get(o, "min_tokens"); mn != nullptr)
+        r.options.min_new_tokens = tbudget(*mn, ctx, "Expected a nonnegative integer min_tokens");
+    if (const auto* v = get(o, "stream_options"); v != nullptr) {
+        const auto* so = v->object();
+        req(r.stream && so != nullptr && so->size() == 1 &&
+                json::get_boolean(*so, "include_usage").has_value(),
+            "Expected stream_options.include_usage for a stream"),
+            r.include_usage = rbool(*so, "include_usage");
     }
-    const auto* budget = json::get(object, "max_tokens");
-    request.options.incremental_kv = chat && ((budget == nullptr) || budget->is_null());
-    if (!request.options.incremental_kv) {
-        request.options.max_new_tokens =
-            (budget != nullptr) ? text_budget(*budget, tokenizer.get().context_limit()) : 16;
-    } else {
-        request.options.max_new_tokens = 0;
-    }
-    if (const auto* minimum = json::get(object, "min_tokens")) {
-        request.options.min_new_tokens = text_budget(*minimum, tokenizer.get().context_limit(),
-                                                     "Expected a nonnegative integer min_tokens");
-    }
-    if (const auto* value = json::get(object, "stream_options")) {
-        const auto* options = value->object();
-        if (!request.stream || (options == nullptr) || options->size() != 1 ||
-            !json::get_boolean(*options, "include_usage").has_value()) {
-            bad_request("Expected stream_options.include_usage for a stream");
-        }
-        request.include_usage = read_bool(*options, "include_usage");
-    }
-    set_stops(object, request.options, tokenizer.get());
-    request.stop_text = stop_text(object);
-    set_sampling(object, request.options, tokenizer.get().vocab_size(),
-                 chat ? SamplingInput::defaults : SamplingInput::text);
-    set_logit_bias(object, request.options, tokenizer.get().vocab_size());
-    set_cache_salt(object, request.options);
-    request.options.generated_top_logprobs = openai_logprob_count(object, chat);
-    if (request.options.generated_top_logprobs >= 0 && request.options.samples()) {
-        bad_request("Generated logprobs require greedy sampling");
-    }
-    return request;
+    set_stops(o, r.options, m),
+        r.stop_text = stop_text(o),
+        set_sampling(o, r.options, m.vocab_size(), chat ? SIn::defaults : SIn::text),
+        set_logit_bias(o, r.options, m.vocab_size()), set_cache_salt(o, r.options);
+    const auto* en = get(o, "logprobs");
+    const auto top = logprob_width(chat ? get(o, "top_logprobs") : en);
+    req(top.has_value(),
+        chat ? "Expected integer top_logprobs in [0, 20]" : "Expected integer logprobs in [0, 20]");
+    const bool on = chat ? rbool(o, "logprobs") : has(en);
+    r.options.generated_top_logprobs = on ? top.value_or(0) : -1;
+    return req(r.options.generated_top_logprobs < 0 || !r.options.samples(),
+               "Generated logprobs require greedy sampling"),
+           r;
 }
-
-void finish_options(TextRequest& request, const json::Object& object,
-                    const CompletionTokenizer& tokenizer) {
-    if (request.options.incremental_kv) {
-        const auto chat_token_limit = tokenizer.get().context_limit() - 2;
-        const auto chat_prompt_limit = tokenizer.get().context_limit() - 6;
-        if (request.prompt.size() >= chat_prompt_limit) {
-            bad_request("Prompt must fit within the " +
-                        std::to_string(tokenizer.get().context_limit()) + "-token context");
-        }
-        request.options.max_new_tokens = static_cast<int>(chat_token_limit - request.prompt.size());
+void finish_options(TextRequest& r, const JObj& o, const CompletionTokenizer& tok) {
+    const auto ctx = tok.get().context_limit();
+    if (r.options.incremental_kv) {
+        req(r.prompt.size() < ctx, p_bgt(ctx));
+        r.options.max_new_tokens = static_cast<int>(ctx - r.prompt.size());
     }
-    validate_minimum(request.options, "min_tokens must not exceed the output token budget");
-    request.model_constraint = compile_constraint(object, tokenizer.get(), request.options);
-    if (request.options.generated_top_logprobs >= 0 && request.model_constraint) {
-        bad_request("Generated logprobs do not support response constraints");
-    }
-    if (request.model_constraint && !request.stop_text.empty()) {
-        bad_request("Text stops cannot be combined with a response constraint");
-    }
+    req(r.options.min_new_tokens <= r.options.max_new_tokens,
+        "min_tokens must not exceed max_tokens"),
+        r.model_constraint = compile_constraint(o, tok.get(), r.options),
+        req(r.options.generated_top_logprobs < 0 || r.model_constraint == nullptr,
+            "Generated logprobs do not support response constraints"),
+        req(r.model_constraint == nullptr || r.stop_text.empty(),
+            "Text stops cannot be combined with a response constraint");
 }
-
-void validate_prompt(std::string_view prompt, const Tokenizer& tokenizer) {
-    const auto limit = prompt_byte_limit(tokenizer);
-    if (prompt.empty() || prompt.size() > limit) {
-        bad_request("Expected a nonempty prompt string of up to " + std::to_string(limit) +
-                    " bytes");
-    }
-}
-
-void encode_prompt(
-    std::vector<int>& output, int max_new_tokens, std::string_view prompt,
-    const CompletionTokenizer& tokenizer, std::span<const std::size_t> boundaries,
-    std::span<const SglangModelLiteralV1> literals = std::span<const SglangModelLiteralV1>{}) {
+void enc_prompt(Vec<int>& out, int mn, Sv p, const Tokenizer& m, span<const Sz> bnd,
+                span<const SglangModelLiteralV1> lits) {
     try {
-        const auto& model = tokenizer.get();
-        const auto limit = model.context_limit() - max_new_tokens;
-        model.append_encoded(output, prompt, limit, boundaries, literals);
+        m.append_encoded(out, p, m.context_limit() - mn, bnd, lits);
     } catch (const std::length_error&) {
-        bad_request(prompt_budget(tokenizer.get().context_limit()));
+        bad(p_bgt(m.context_limit()));
     }
 }
-
-int prompt_retention_end(const Tokenizer& model, std::string_view prompt,
-                         std::span<const int> tokens, std::size_t boundary) {
-    if (boundary == 0 || boundary >= prompt.size() || tokens.empty())
+int ret_end(const Tokenizer& m, Sv p, span<const int> toks, Sz bnd) {
+    if (bnd == 0 || bnd >= p.size() || toks.empty())
         return 0;
-    const auto opener = prompt.substr(boundary);
-    std::vector<int> opening_tokens;
+    const auto op = p.substr(bnd);
+    Vec<int> open;
     try {
-        model.append_encoded(opening_tokens, opener, tokens.size(), {});
+        m.append_encoded(open, op, toks.size(), {});
     } catch (const std::length_error&) {
         return 0;
     }
-    if (opening_tokens.empty() || opening_tokens.size() >= tokens.size() ||
-        !std::ranges::equal(tokens.last(opening_tokens.size()), opening_tokens)) {
+    if (open.empty() || open.size() >= toks.size() ||
+        !std::ranges::equal(toks.last(open.size()), open))
         return 0;
-    }
-    const auto first = opening_tokens.front();
-    const auto marker = model.piece(first, false);
-    if (marker.empty() || !opener.starts_with(marker))
+    const auto mk = m.piece(open.front(), false);
+    if (mk.empty() || !op.starts_with(mk) ||
+        (!m.piece(open.front(), true).empty() && !(is_dsv41(m) && mk == "<｜Assistant｜>")))
         return 0;
-    if (!model.piece(first, true).empty() &&
-        !(is_deepseek_v41(model) && marker == "<｜Assistant｜>")) {
-        return 0;
-    }
-    return static_cast<int>(tokens.size() - opening_tokens.size());
+    return static_cast<int>(toks.size() - open.size());
 }
-
-std::vector<int> token_prompt(const Tokenizer& tokenizer, const json::Value& input,
-                              int max_new_tokens, const char* shape_error,
-                              const std::string& token_error, bool allow_empty = false) {
-    const auto* tokens = input.array();
-    if ((tokens == nullptr) || (tokens->empty() && !allow_empty)) {
-        bad_request(shape_error);
+Vec<int> tok_prompt(const Tokenizer& tok, const Val& in, int mn, const char* se, const Str& te,
+                    bool emp = false) {
+    const auto& ts = need_arr(in, se);
+    req(!ts.empty() || emp, se),
+        req(ts.size() <= tok.context_limit() - mn, p_bgt(tok.context_limit()));
+    Vec<int> p;
+    p.reserve(ts.size());
+    for (const auto& v : ts) {
+        const auto id = need_u64(v, te.c_str());
+        req(id < tok.vocab_size(), te), p.push_back(static_cast<int>(id));
     }
-    if (tokens->size() > tokenizer.context_limit() - max_new_tokens) {
-        bad_request(prompt_budget(tokenizer.context_limit()));
-    }
-    std::vector<int> prompt;
-    prompt.reserve(tokens->size());
-    for (const auto& value : *tokens) {
-        const auto token = value.unsigned_integer();
-        if (!token || *token >= tokenizer.vocab_size()) {
-            bad_request(token_error);
-        }
-        prompt.push_back(static_cast<int>(*token));
-    }
-    return prompt;
+    return p;
 }
-
-std::vector<int> completion_prompt(const json::Value& input, bool text, int max_new_tokens,
-                                   const CompletionTokenizer& tokenizer) {
-    if (!text) {
-        return token_prompt(
-            tokenizer.get(), input, max_new_tokens, "Expected a nonempty array of prompt token IDs",
-            "Prompt token IDs must be integers in " + token_range(tokenizer.get().vocab_size()));
-    }
-    const auto prompt = input.string().value_or("");
-    validate_prompt(prompt, tokenizer.get());
-    std::vector<int> ids;
-    encode_prompt(ids, max_new_tokens, prompt, tokenizer, {});
-    return ids;
+Vec<int> comp_prompt(const Val& in, bool text, int mn, const Tokenizer& m) {
+    if (!text)
+        return tok_prompt(m, in, mn, "Expected a nonempty array of prompt token IDs",
+                          "Prompt token IDs must be integers in [0, " + tos(m.vocab_size()) + ")");
+    const auto p = in.string().value_or("");
+    const auto lim = p_bytes(m);
+    req(!p.empty() && p.size() <= lim,
+        "Expected a nonempty prompt string of up to " + tos(lim) + " bytes");
+    Vec<int> ids;
+    return enc_prompt(ids, mn, p, m, {}, {}), ids;
 }
-
-bool is_text_option(std::string_view key) {
-    return key == "model" || key == "max_tokens" || key == "min_tokens" || key == "stream" ||
-           key == "stream_options" || key == "ignore_eos" || key == "stop_token_ids" ||
-           key == "stop" || key == "return_token_ids" || key == "logprobs" || key == "seed" ||
-           key == "logit_bias" || key == "ebnf" || key == "regex" || key == "response_format" ||
-           key == "cache_salt" || is_sampling_option(key);
-}
-
-void parse_completion_batch(const json::Array& list, bool echo, TextCompletionRequest& completion,
-                            const CompletionTokenizer& tokenizer) {
-    const auto& request = completion.request;
-    if (request.choices > 1)
-        bad_request("Multiple choices require a single completion prompt");
-    if (list.size() > decoder_batch_max_lanes) {
-        bad_request("Expected 1 to 32 completion batch items");
-    }
-    const int budget = request.options.max_new_tokens;
-    if (list.size() * budget > tokenizer.get().context_limit()) {
-        bad_request("Batch output budgets must total at most " +
-                    std::to_string(tokenizer.get().context_limit()) + " tokens");
-    }
-    const bool text = list.front().string().has_value();
-    completion.batch.reserve(list.size());
-    for (const auto& item : list) {
-        if (text ? !item.string() : (item.array() == nullptr)) {
-            bad_request("Expected a homogeneous list of text prompts or token ID arrays");
-        }
-        auto& prompt = completion.batch.emplace_back();
-        prompt.prompt = completion_prompt(item, text, budget, tokenizer);
-        if (echo) {
-            completion.batch_echoes.push_back(
-                completion_echo(item, prompt.prompt, tokenizer.get()));
-        }
-    }
-}
-
-TextCompletionRequest parse_text(const json::Object& object, const CompletionTokenizer& tokenizer) {
-    for (const auto& [key, value] : object) {
-        if (key != "prompt" && key != "n" && key != "echo" && !is_text_option(key) &&
-            !(key == "data_parallel_rank" && is_deepseek_v41(tokenizer.get()))) {
-            throw std::invalid_argument("Unsupported text completion option: " + key);
-        }
-    }
-    const auto model = tokenizer.get().model_name();
-    if (json::get_string(object, "model") != model) {
-        const auto expected = "Expected model " + std::string(model);
-        const auto message =
-            json::get_string(object, "prompt") ? expected + " for a string prompt" : expected;
-        bad_request(message.c_str());
-    }
-    const auto* prompt = json::get(object, "prompt");
-    const auto* list = (prompt != nullptr) ? prompt->array() : nullptr;
-    if ((prompt == nullptr) || (!prompt->string() && ((list == nullptr) || list->empty()))) {
-        bad_request("Expected a nonempty prompt string or array");
-    }
-    TextCompletionRequest completion;
-    auto& request = completion.request;
-    request = text_options(object, tokenizer, false);
-    const bool echo = read_bool(object, "echo");
-    request.options.score_prompt = echo && request.options.generated_top_logprobs > 0;
-    const bool batch =
-        (list != nullptr) && (list->front().string() || (list->front().array() != nullptr));
-    if (batch) {
-        parse_completion_batch(*list, echo, completion, tokenizer);
-    } else {
-        request.prompt =
-            completion_prompt(*prompt, list == nullptr, request.options.max_new_tokens, tokenizer);
-        if (echo)
-            request.echo = completion_echo(*prompt, request.prompt, tokenizer.get());
-    }
-    finish_options(request, object, tokenizer);
-    for (auto& item : completion.batch) {
-        item.options = request.options;
-        item.model_constraint = request.model_constraint;
-        item.data_parallel_rank = request.data_parallel_rank;
-    }
-    return completion;
-}
-
-json::Object chat_text_options(const json::OrderedObject& chat, bool media,
-                               const CompletionTokenizer& tokenizer) {
-    json::Object options;
-    for (const auto& [key, value] : chat) {
-        if (key == "stream_options" && (value.ordered_object() != nullptr)) {
-            const auto& fields = *value.ordered_object();
-            options.emplace(key, json::Object(fields.begin(), fields.end()));
-        } else if ((key == "temperature" || key == "top_p" || key == "top_k" || key == "min_p" ||
-                    key == "seed") &&
-                   value.is_null()) {
+BatchPrompt gen_opts(const Val* params, const Tokenizer& m) {
+    BatchPrompt r;
+    auto& opt = r.options;
+    opt.max_new_tokens = 128, opt.temperature = 1.0;
+    const auto* o = as_obj(params);
+    req(o != nullptr || !has(params), "Expected one sampling_params object");
+    const JObj empty;
+    const auto& s = o != nullptr ? *o : empty;
+    for (const auto& [k, p] : s) {
+        if (k == "min_new_tokens") {
+            if (!p.is_null())
+                opt.min_new_tokens =
+                    tbudget(p, m.context_limit(),
+                            "Expected a nonnegative integer sampling_params.min_new_tokens");
             continue;
-        } else if (is_text_option(key) || key == "top_logprobs" || key == "n" ||
-                   (key == "data_parallel_rank" && is_deepseek_v41(tokenizer.get()))) {
-            options.emplace(key, value);
-        } else if (key == "max_completion_tokens") {
-            if (!value.is_null()) {
-                options.insert_or_assign("max_tokens", value);
+        }
+        if (k == "max_new_tokens")
+            opt.max_new_tokens =
+                tbudget(p, m.context_limit(),
+                        "Expected a finite nonnegative integer sampling_params.max_new_tokens");
+        else
+            req(has_w("n stop sampling_seed ignore_eos stop_token_ids logit_bias regex json_schema "
+                      "ebnf no_stop_trim skip_special_tokens min_new_tokens top_k "
+                      "frequency_penalty presence_penalty repetition_penalty temperature top_p "
+                      "min_p",
+                      k),
+                "Unsupported /generate sampling parameter: " + k);
+    }
+    return req(opt.min_new_tokens <= opt.max_new_tokens,
+               "sampling_params.min_new_tokens must not exceed max_new_tokens"),
+           set_sampling(s, opt, m.vocab_size(), SIn::native),
+           set_logit_bias(s, opt, m.vocab_size()), set_stops(s, opt, m, true),
+           r.model_constraint = compile_constraint(s, m, opt, true),
+           r.no_stop_trim = rbool(s, "no_stop_trim", false, true),
+           r.skip_special_tokens = rbool(s, "skip_special_tokens", true, true), r;
+}
+constexpr auto gen_stops = [](const Val* p, const Tokenizer& m) {
+    const auto* o = as_obj(p);
+    const auto st = o != nullptr ? stop_text(*o, true) : Vec<Str>{};
+    return st.empty() ? nullptr : std::make_shared<NativeTextStops>(&m, TextStops(st));
+};
+const Val* gen_lp_fld(const GenerateInput& in, Sv k, Sz i) {
+    const auto* v = get(in.fields, k);
+    if (const auto* l = as_arr(v); l != nullptr)
+        return req(in.batch && l->size() == in.count, "Expected one " + Str(k) + " per batch item"),
+               &(*l)[i];
+    return v;
+}
+void gen_lp_opts(const GenerateInput& in, Sz i, BatchPrompt& it) {
+    const auto* en = gen_lp_fld(in, "return_logprob", i);
+    const auto* st = gen_lp_fld(in, "logprob_start_len", i);
+    const auto* tx = get(in.fields, "return_text_in_logprobs");
+    const auto cnt = logprob_width(gen_lp_fld(in, "top_logprobs_num", i));
+    req(!has(en) || en->boolean().has_value(), "Expected boolean return_logprob"),
+        req(cnt.has_value(), "Expected integer top_logprobs_num in [0, 20]"),
+        req(!has(tx) || tx->boolean().has_value(), "Expected boolean return_text_in_logprobs");
+    if (!is_t(en))
+        return;
+    if (has(st) && st->signed_integer() != -1) {
+        const auto off = need_u64(*st, "Invalid logprob_start_len");
+        req(off <= it.prompt.size(), "Invalid logprob_start_len"),
+            it.options.score_prompt = off < it.prompt.size(),
+            it.options.prompt_logprob_start = static_cast<int>(off);
+    }
+    req(it.model_constraint == nullptr, "Generated logprobs do not support response constraints"),
+        req(!it.options.samples(), "return_logprob requires greedy sampling"),
+        it.options.generated_top_logprobs = cnt.value_or(0), it.return_text_in_logprobs = is_t(tx);
+}
+void encode_gen_item(const GenerateInput& in, const Val& src, const Tokenizer& m, int occ,
+                     const Vec<int>* hist, BatchPrompt& it) {
+    if (in.text) {
+        const auto lim = p_bytes(m);
+        const auto msg = "Expected one nonempty text string of up to " + tos(lim) + " bytes";
+        const auto s = need_sv(src, msg.c_str());
+        req((!s.empty() || hist != nullptr) && s.size() <= lim, msg);
+        if (!s.empty())
+            enc_prompt(it.prompt, occ, s, m, {}, {});
+    } else {
+        it.prompt = tok_prompt(
+            m, src, occ, "Expected one nonempty flat array of input_ids",
+            "input_ids must contain integers in [0, " + tos(m.vocab_size()) + ")", hist != nullptr);
+    }
+    if (hist != nullptr)
+        it.prompt.insert(it.prompt.begin(), hist->begin(), hist->end()),
+            req(!it.prompt.empty(),
+                "A session request must contain input tokens after restoring history.");
+}
+JObj collect_chat_opts(const Obj& norm, const CompletionTokenizer& tok, bool has_media) {
+    JObj opts;
+    for (const auto& [k, v] : norm) {
+        if (k == "stream_options" && v.ordered_object() != nullptr) {
+            JObj so;
+            for (const auto& [sk, sv] : *v.ordered_object())
+                so.emplace(sk, sv);
+            opts.emplace(k, Val(std::move(so)));
+            continue;
+        }
+        if (k == "max_completion_tokens") {
+            if (!v.is_null())
+                opts.insert_or_assign("max_tokens", v);
+            continue;
+        }
+        if (v.is_null() &&
+            has_w("max_tokens min_tokens stream_options stop_token_ids stop logprobs top_logprobs "
+                  "logit_bias ebnf regex response_format cache_salt frequency_penalty "
+                  "presence_penalty repetition_penalty temperature top_p top_k min_p seed",
+                  k))
+            continue;
+        if (has_w(kTextOpts, k) || has_w("top_logprobs n", k) ||
+            (k == "data_parallel_rank" && is_dsv41(tok.get())))
+            opts.emplace(k, v);
+        else if (has_media && k == "add_special_tokens")
+            req(v.boolean() == false, "Decoded media chat requires add_special_tokens=false");
+        else
+            req(has_w("messages tools tool_choice add_generation_prompt separate_reasoning "
+                      "stream_reasoning parallel_tool_calls",
+                      k) ||
+                    tok.chat_template().is_option(k),
+                "Unsupported chat completion option: " + k);
+    }
+    return opts;
+}
+}
+TextStops::TextStops(const Vec<Str>& stops) {
+    for (const auto& t : stops) {
+        Pattern p{t, Vec<std::uint32_t>(t.size())};
+        for (Sz i = 1; i < t.size(); ++i) {
+            auto k = p.border[i - 1];
+            while (k != 0 && t[i] != t[k])
+                k = p.border[k - 1];
+            p.border[i] = k + static_cast<std::uint32_t>(t[i] == t[k]);
+        }
+        patterns.push_back(std::move(p));
+    }
+}
+TextStopMatcher::TextStopMatcher(const TextStops& stops)
+    : stops_(&stops), states_(stops.patterns.size()) {
+}
+void TextStopMatcher::push(Sv t) {
+    for (Sz i = 0; i < states_.size(); ++i) {
+        const auto& p = stops_->patterns[i];
+        auto& s = states_[i];
+        if (p.text.empty()) {
+            s.start = s.end = 0;
+            continue;
+        }
+        for (Sz j = 0; j < t.size(); ++j) {
+            while (s.prefix != 0 && t[j] != p.text[s.prefix])
+                s.prefix = p.border[s.prefix - 1];
+            s.prefix += static_cast<Sz>(t[j] == p.text[s.prefix]);
+            if (s.prefix == p.text.size()) {
+                if (!s.start)
+                    s.end = seen_ + j + 1, s.start = s.end - s.prefix;
+                s.prefix = p.border[s.prefix - 1];
             }
-        } else if (media && key == "add_special_tokens") {
-            if (value.boolean() != false) {
-                bad_request("Decoded media chat requires add_special_tokens=false");
-            }
-        } else if (key != "messages" && key != "tools" && key != "tool_choice" &&
-                   key != "add_generation_prompt" && key != "separate_reasoning" &&
-                   key != "stream_reasoning" && key != "parallel_tool_calls" &&
-                   !tokenizer.chat_template().is_option(key)) {
-            throw std::invalid_argument("Unsupported chat completion option: " + key);
         }
     }
-    if (json::get_string(options, "model") != tokenizer.get().model_name()) {
-        const auto message =
-            "Expected model " + std::string(tokenizer.get().model_name()) + " for a chat request";
-        bad_request(message.c_str());
-    }
-    return options;
+    seen_ += t.size();
 }
-
+Opt<Sz> TextStopMatcher::match(bool ord) const {
+    Opt<Sz> b;
+    for (Sz i = 0; i < states_.size(); ++i)
+        if (states_[i].start) {
+            if (ord)
+                return i;
+            if (!b || states_[i].start < states_[*b].start)
+                b = i;
+        }
+    return b;
 }
-
-CompletionTokenizer::CompletionTokenizer(SglangCapabilityV1 model)
-    : tokenizer_(model), chat_template_(tokenizer_) {
+Sz TextStopMatcher::bytes() const {
+    return seen_;
 }
-
-CompletionTokenizer::~CompletionTokenizer() = default;
-
+bool TextStopMatcher::has_match(Sz i) const {
+    return states_[i].start.has_value();
+}
+Sz TextStopMatcher::matched_start(Sz i) const {
+    return states_[i].start.value_or(seen_);
+}
+Sz TextStopMatcher::matched_end(Sz i) const {
+    return states_[i].end;
+}
+Sz TextStopMatcher::safe_end() const {
+    auto e = seen_;
+    for (const auto& s : states_)
+        e = std::min({e, seen_ - s.prefix, s.start.value_or(seen_)});
+    return e;
+}
+TextStopBuffer::TextStopBuffer(const TextStops& stops) : matcher_(stops) {
+}
+void TextStopBuffer::push(Sv t) {
+    matcher_.push(t), pending_ += t;
+}
+Opt<Sz> TextStopBuffer::match() const {
+    return matcher_.match(false);
+}
+bool TextStopBuffer::pending() const {
+    return offset_ < pending_.size();
+}
+Str TextStopBuffer::take(bool fin, Opt<Sz> m, bool inc) {
+    auto e = fin ? matcher_.bytes() : matcher_.safe_end();
+    if (m && matcher_.has_match(*m))
+        e = inc ? matcher_.matched_end(*m) : matcher_.matched_start(*m);
+    auto out = pending_.substr(offset_, e - consumed_);
+    offset_ += out.size(), consumed_ = e;
+    if (fin || m)
+        pending_.clear();
+    else if (offset_ >= pending_.size() - offset_)
+        pending_.erase(0, offset_), offset_ = 0;
+    return out;
+}
+TokenTextStop::TokenTextStop(std::shared_ptr<const TextStops> stops)
+    : stops_(std::move(stops)), matcher_(*stops_) {
+}
+void TokenTextStop::push(Sv piece, bool term) {
+    matcher_.push(utf8_.push(piece));
+    if (term)
+        matcher_.push(utf8_.finish());
+}
+int TokenTextStop::match_native(const Tokenizer& tok, const int* ids, int n, bool term,
+                                Opt<Sz>& m) {
+    std::array<Sz, decoder_max_mtp_steps + 1> ends{};
+    for (int i = 0; i < n; ++i)
+        push(tok.piece(ids[i], false), term && i + 1 == n), ends[i] = matcher_.bytes();
+    m = matcher_.match(true);
+    return !m ? 0
+              : 1 + static_cast<int>(
+                        std::lower_bound(ends.begin(), ends.begin() + n, matcher_.matched_end(*m)) -
+                        ends.begin());
+}
+Opt<Sz> TokenTextStop::match(bool ord) const {
+    return matcher_.match(ord);
+}
+CompletionTokenizer::CompletionTokenizer(SglangCapabilityV1 m)
+    : tokenizer_(m), chat_template_(tokenizer_) {
+}
 const Tokenizer& CompletionTokenizer::get() const noexcept {
     return tokenizer_;
 }
-
 const ChatTemplate& CompletionTokenizer::chat_template() const noexcept {
     return chat_template_;
 }
-
 ChatParsers CompletionTokenizer::chat_parsers() const noexcept {
-    return {
-        tokenizer_.profile().reasoning_enabled != 0,
-        tokenizer_.profile().tool_calls_enabled != 0,
-    };
+    return ChatParsers(tokenizer_.profile().reasoning_enabled != 0,
+                       tokenizer_.profile().tool_calls_enabled != 0);
 }
-
 const DecoderOptions& CompletionTokenizer::chat_sampling_defaults() const {
     std::call_once(sampling_loaded_, [this] {
-        auto defaults = std::make_unique<DecoderOptions>();
-        defaults->temperature = 1.0;
-        const auto source = tokenizer_.profile().use_model_sampling_defaults != 0
-                                ? tokenizer_.generation_config()
-                                : std::string{};
-        if (source.empty()) {
-            sampling_defaults_ = std::move(defaults);
-            return;
+        auto d = std::make_unique<DecoderOptions>();
+        d->temperature = 1.0;
+        if (const auto src = tokenizer_.profile().use_model_sampling_defaults != 0
+                                 ? tokenizer_.generation_config()
+                                 : Str{};
+            !src.empty()) {
+            const auto cfg = json::parse(src);
+            const auto* o = cfg.object();
+            if (o == nullptr)
+                throw Run("Expected a checkpoint generation config object");
+            set_sampling(*o, *d, tokenizer_.vocab_size()), d->seed.reset();
         }
-        const auto config = json::parse(source);
-        const auto* object = config.object();
-        if (!object) {
-            throw std::runtime_error("Expected a checkpoint generation config object");
-        }
-        set_sampling(*object, *defaults, tokenizer_.vocab_size());
-        defaults->seed.reset();
-        sampling_defaults_ = std::move(defaults);
+        sampling_defaults_ = std::move(d);
     });
     return *sampling_defaults_;
 }
-
-TextCompletionRequest parse_text_request(const json::Object& body,
-                                         const CompletionTokenizer& tokenizer) {
-    return parse_text(body, tokenizer);
-}
-
-std::optional<int> logprob_width(const json::Value* value) {
-    if (value == nullptr || value->is_null())
+Opt<int> logprob_width(const Val* v) {
+    if (!has(v))
         return 0;
-    const auto width = value->unsigned_integer();
-    if (!width || *width > decoder_max_generated_top_logprobs)
-        return std::nullopt;
-    return static_cast<int>(*width);
+    const auto w = v->unsigned_integer();
+    return w && *w <= decoder_max_generated_top_logprobs ? Opt<int>(static_cast<int>(*w)) : kNo;
 }
-
-namespace {
-
-void set_cache_salt_value(const json::Value& value, DecoderOptions& options) {
-    const auto salt = value.string();
-    if (!salt || salt->size() > decoder_prefix_max_salt_bytes) {
-        bad_request("Expected a cache_salt string of up to 256 bytes");
-    }
-    options.prefix_cache_salt = *salt;
-}
-
-BatchPrompt generate_options(const json::Value* params, const CompletionTokenizer& tokenizer) {
-    BatchPrompt request;
-    auto& options = request.options;
-    options.max_new_tokens = 128;
-    options.temperature = 1.0;
-    const auto* object = params != nullptr ? params->object() : nullptr;
-    if (object == nullptr && params != nullptr && !params->is_null()) {
-        bad_request("Expected one sampling_params object");
-    }
-    const json::Object empty;
-    const auto& sampling = object != nullptr ? *object : empty;
-    for (const auto& [key, parameter] : sampling) {
-        if (key == "max_new_tokens") {
-            options.max_new_tokens =
-                text_budget(parameter, tokenizer.get().context_limit(),
-                            "Expected a finite nonnegative integer sampling_params.max_new_tokens");
-        } else if (key == "min_new_tokens") {
-            if (!parameter.is_null()) {
-                options.min_new_tokens =
-                    text_budget(parameter, tokenizer.get().context_limit(),
-                                "Expected a nonnegative integer sampling_params.min_new_tokens");
-            }
-        } else if (key != "n" && key != "stop" && key != "sampling_seed" && key != "ignore_eos" &&
-                   key != "stop_token_ids" && key != "logit_bias" && key != "regex" &&
-                   key != "json_schema" && key != "ebnf" && key != "no_stop_trim" &&
-                   key != "skip_special_tokens" && !is_sampling_option(key)) {
-            throw std::invalid_argument("Unsupported /generate sampling parameter: " + key);
-        }
-    }
-    validate_minimum(options, "sampling_params.min_new_tokens must not exceed max_new_tokens");
-    set_sampling(sampling, options, tokenizer.get().vocab_size(), SamplingInput::native);
-    set_logit_bias(sampling, options, tokenizer.get().vocab_size());
-    set_stops(sampling, options, tokenizer.get(), true);
-    request.model_constraint = generate_constraint(sampling, tokenizer.get(), options);
-    request.no_stop_trim = read_bool(sampling, "no_stop_trim", false, true);
-    request.skip_special_tokens = read_bool(sampling, "skip_special_tokens", true, true);
-    return request;
-}
-
-std::shared_ptr<const NativeTextStops> generate_stops(const json::Value* params,
-                                                      const CompletionTokenizer& tokenizer) {
-    const auto* object = (params != nullptr) ? params->object() : nullptr;
-    if (object != nullptr) {
-        const auto stops = stop_text(*object, true);
-        if (!stops.empty()) {
-            return std::make_shared<NativeTextStops>(
-                NativeTextStops{&tokenizer.get(), TextStops(stops)});
-        }
-    }
-    return nullptr;
-}
-
-BatchPrompt generate_prompt(const json::Value& input, bool text, BatchPrompt request,
-                            const CompletionTokenizer& tokenizer,
-                            std::shared_ptr<const NativeTextStops> stops,
-                            const std::vector<int>* history) {
-    request.text_stops = std::move(stops);
-    const auto history_size = (history != nullptr) ? history->size() : 0;
-    if (history_size + request.options.max_new_tokens > tokenizer.get().context_limit()) {
-        bad_request(prompt_budget(tokenizer.get().context_limit()));
-    }
-    const int occupied = request.options.max_new_tokens + static_cast<int>(history_size);
-    if (text) {
-        const auto prompt = input.string();
-        const auto limit = prompt_byte_limit(tokenizer.get());
-        if (!prompt || (prompt->empty() && (history == nullptr)) || prompt->size() > limit) {
-            bad_request("Expected one nonempty text string of up to " + std::to_string(limit) +
-                        " bytes");
-        }
-        if (!prompt->empty()) {
-            encode_prompt(request.prompt, occupied, *prompt, tokenizer, {});
+TextCompletionRequest parse_text_request(const JObj& o, const CompletionTokenizer& tok) {
+    const auto& m = tok.get();
+    for (const auto& [k, v] : o)
+        req(has_w("prompt n echo", k) || has_w(kTextOpts, k) ||
+                (k == "data_parallel_rank" && is_dsv41(m)),
+            "Unsupported text completion option: " + k);
+    req(json::get_string(o, "model") == m.model_name(),
+        "Expected model " + Str(m.model_name()) +
+            (json::get_string(o, "prompt").has_value() ? " for a string prompt" : ""));
+    const auto* p = get(o, "prompt");
+    const auto* l = as_arr(p);
+    req(p != nullptr && (p->string().has_value() || (l != nullptr && !l->empty())),
+        "Expected a nonempty prompt string or array");
+    TextCompletionRequest comp;
+    auto& r = comp.request;
+    r = text_options(o, tok, false);
+    const bool echo = rbool(o, "echo");
+    r.options.score_prompt = echo && r.options.generated_top_logprobs > 0;
+    if (l != nullptr && (l->front().string().has_value() || l->front().array() != nullptr)) {
+        const int b = r.options.max_new_tokens;
+        req(r.choices <= 1, "Multiple choices require a single completion prompt"),
+            req(l->size() <= decoder_batch_max_lanes, "Expected 1 to 32 completion batch items"),
+            req(l->size() * b <= m.context_limit(),
+                "Batch output budgets must total at most " + tos(m.context_limit()) + " tokens");
+        const bool text = l->front().string().has_value();
+        comp.batch.reserve(l->size());
+        for (const auto& it : *l) {
+            req(text ? it.string().has_value() : it.array() != nullptr,
+                "Expected a homogeneous list of text prompts or token ID arrays");
+            auto& bp = comp.batch.emplace_back();
+            bp.prompt = comp_prompt(it, text, b, m);
+            if (echo)
+                comp.batch_echoes.push_back(echo_text(it, bp.prompt, m));
         }
     } else {
-        request.prompt = token_prompt(
-            tokenizer.get(), input, occupied, "Expected one nonempty flat array of input_ids",
-            "input_ids must contain integers in " + token_range(tokenizer.get().vocab_size()),
-            history != nullptr);
+        r.prompt = comp_prompt(*p, l == nullptr, r.options.max_new_tokens, m);
+        if (echo)
+            r.echo = echo_text(*p, r.prompt, m);
     }
-    if (history != nullptr) {
-        request.prompt.insert(request.prompt.begin(), history->begin(), history->end());
-        if (request.prompt.empty()) {
-            bad_request("A session request must contain input tokens after restoring history.");
-        }
-    }
-    return request;
+    finish_options(r, o, tok);
+    for (auto& it : comp.batch)
+        it.options = r.options, it.model_constraint = r.model_constraint,
+        it.data_parallel_rank = r.data_parallel_rank;
+    return comp;
 }
-
-const json::Value* generate_logprob_field(const GenerateInput& input, std::string_view key,
-                                          std::size_t index) {
-    const auto* value = json::get(input.fields, key);
-    if (const auto* list = (value != nullptr) ? value->array() : nullptr) {
-        if (!input.batch || list->size() != input.count) {
-            throw std::invalid_argument("Expected one " + std::string(key) + " per batch item");
-        }
-        return &(*list)[index];
-    }
-    return value;
-}
-
-void generate_logprob_options(const GenerateInput& input, std::size_t index, BatchPrompt& item) {
-    const auto* enabled = generate_logprob_field(input, "return_logprob", index);
-    const auto* start = generate_logprob_field(input, "logprob_start_len", index);
-    const auto* top = generate_logprob_field(input, "top_logprobs_num", index);
-    const auto* text = json::get(input.fields, "return_text_in_logprobs");
-    if ((enabled != nullptr) && !enabled->is_null() && !enabled->boolean()) {
-        bad_request("Expected boolean return_logprob");
-    }
-    const auto count = logprob_width(top);
-    if (!count) {
-        bad_request("Expected integer top_logprobs_num in [0, 20]");
-    }
-    if ((text != nullptr) && !text->is_null() && !text->boolean()) {
-        bad_request("Expected boolean return_text_in_logprobs");
-    }
-    if ((enabled != nullptr) && enabled->boolean() == true) {
-        if ((start != nullptr) && !start->is_null() && start->signed_integer() != -1) {
-            const auto offset = start->unsigned_integer();
-            if (!offset || *offset > item.prompt.size())
-                bad_request("Invalid logprob_start_len");
-            item.options.score_prompt = *offset < item.prompt.size();
-            item.options.prompt_logprob_start = static_cast<int>(*offset);
-        }
-        if (item.model_constraint) {
-            bad_request("Generated logprobs do not support response constraints");
-        }
-        if (item.options.samples()) {
-            bad_request("return_logprob requires greedy sampling");
-        }
-        item.options.generated_top_logprobs = *count;
-        item.return_text_in_logprobs = (text != nullptr) && text->boolean() == true;
-    }
-}
-
-}
-
-std::vector<BatchPrompt> parse_generate_prompts(const GenerateInput& input,
-                                                const CompletionTokenizer& tokenizer,
-                                                const std::vector<int>* history) {
-    const auto& prompt = *json::get(input.fields, input.text ? "text" : "input_ids");
-    const auto* params = json::get(input.fields, "sampling_params");
-    const auto* salt = json::get(input.fields, "cache_salt");
-    const auto* session = json::get(input.fields, "session_params");
-    const auto* session_params = session != nullptr ? session->object() : nullptr;
-    const auto session_id =
-        session_params != nullptr ? json::get_string(*session_params, "id") : std::nullopt;
-    const auto* list = input.batch ? prompt.array() : nullptr;
-    const auto* param_list = (params != nullptr) ? params->array() : nullptr;
-    const auto* salt_list =
-        input.indexed() ? generate_parameter_list(salt, input.count, true) : nullptr;
-    const auto broadcast =
-        (param_list != nullptr) ? BatchPrompt{} : generate_options(params, tokenizer);
-    const auto broadcast_stops =
-        (param_list != nullptr) ? nullptr : generate_stops(params, tokenizer);
-    std::vector<BatchPrompt> items;
-    items.reserve(input.item_count());
-    const int samples = static_cast<int>(input.samples);
-    int remaining = tokenizer.get().profile().context_limit;
-    for (std::size_t index = 0; index < input.count; ++index) {
-        const auto* item_params = (param_list != nullptr) ? &(*param_list)[index] : nullptr;
-        auto item = (item_params != nullptr) ? generate_options(item_params, tokenizer) : broadcast;
-        item.data_parallel_rank = input.data_parallel_rank;
-        if (session_id && is_deepseek_v41(tokenizer.get())) {
-            item.session_id = *session_id;
-        }
-        auto& options = item.options;
-        const auto* item_salt = (salt_list != nullptr) ? &(*salt_list)[index] : salt;
-        if ((item_salt != nullptr) && !item_salt->is_null()) {
-            set_cache_salt_value(*item_salt, options);
-        }
-        if (options.max_new_tokens > remaining / samples) {
-            bad_request("Batch output budgets must total at most " +
-                        std::to_string(tokenizer.get().context_limit()) + " tokens");
-        }
-        remaining -= options.max_new_tokens * samples;
-        auto stops =
-            (item_params != nullptr) ? generate_stops(item_params, tokenizer) : broadcast_stops;
-        const auto& item_prompt = (list != nullptr) ? (*list)[index] : prompt;
-        items.push_back(generate_prompt(item_prompt, input.text, std::move(item), tokenizer,
-                                        std::move(stops), history));
-        generate_logprob_options(input, index, items.back());
-        items.insert(items.end(), input.samples - 1, items.back());
+Vec<BatchPrompt> parse_generate_prompts(const GenerateInput& in, const CompletionTokenizer& tok,
+                                        const Vec<int>* hist) {
+    const auto& m = tok.get();
+    const auto& p = *get(in.fields, in.text ? "text" : "input_ids");
+    const auto* params = get(in.fields, "sampling_params");
+    const auto* salt = get(in.fields, "cache_salt");
+    const auto* sess = as_obj(get(in.fields, "session_params"));
+    const auto sid = is_dsv41(m) && sess != nullptr ? json::get_string(*sess, "id") : kNo;
+    const auto* list = in.batch ? p.array() : nullptr;
+    const auto* plist = as_arr(params);
+    const auto* slist = in.indexed() ? generate_parameter_list(salt, in.count, true) : nullptr;
+    const auto bcast = plist != nullptr ? BatchPrompt{} : gen_opts(params, m);
+    const auto bstops = plist != nullptr ? nullptr : gen_stops(params, m);
+    Vec<BatchPrompt> items;
+    items.reserve(in.item_count());
+    const int n = static_cast<int>(in.samples);
+    int rem = m.profile().context_limit;
+    const auto hsz = hist != nullptr ? hist->size() : 0;
+    for (Sz i = 0; i < in.count; ++i) {
+        const auto* ip = plist != nullptr ? &(*plist)[i] : nullptr;
+        auto it = ip != nullptr ? gen_opts(ip, m) : bcast;
+        it.data_parallel_rank = in.data_parallel_rank;
+        if (sid)
+            it.session_id = *sid;
+        if (const auto* isalt = slist != nullptr ? &(*slist)[i] : salt; has(isalt))
+            set_salt(*isalt, it.options);
+        req(it.options.max_new_tokens <= rem / n,
+            "Batch output budgets must total at most " + tos(m.context_limit()) + " tokens"),
+            rem -= it.options.max_new_tokens * n,
+            it.text_stops = ip != nullptr ? gen_stops(ip, m) : bstops,
+            req(hsz + it.options.max_new_tokens <= m.context_limit(), p_bgt(m.context_limit())),
+            encode_gen_item(in, list != nullptr ? (*list)[i] : p, m,
+                            it.options.max_new_tokens + static_cast<int>(hsz), hist, it),
+            gen_lp_opts(in, i, it), items.push_back(std::move(it)),
+            items.insert(items.end(), in.samples - 1, items.back());
     }
     return items;
 }
-
-void set_cache_salt(const json::Object& object, DecoderOptions& options) {
-    if (const auto* salt = json::get(object, "cache_salt")) {
-        set_cache_salt_value(*salt, options);
-    }
+void set_cache_salt(const JObj& o, DecoderOptions& opt) {
+    if (const auto* s = get(o, "cache_salt"); s != nullptr)
+        set_salt(*s, opt);
 }
-
-TextRequest parse_chat_request(const json::OrderedObject& chat,
-                               const CompletionTokenizer& tokenizer, bool media_enabled,
+TextRequest parse_chat_request(const Obj& chat, const CompletionTokenizer& tok, bool media_enabled,
                                ChatProtocol protocol) {
-    auto media = parse_chat_media(chat, media_enabled, tokenizer.get());
-    const auto& renderer = tokenizer.chat_template();
-    const auto normalized = renderer.normalize(media ? media->chat : chat);
-    const auto options = chat_text_options(normalized, media.has_value(), tokenizer);
-    auto request = text_options(options, tokenizer, true);
-    const auto tools = renderer.select_tools(normalized);
-    if (request.choices > 1 && (media || !tools.tools.empty())) {
-        bad_request("Multiple chat choices support text without tools");
-    }
+    const auto& m = tok.get();
+    auto media = parse_chat_media(chat, media_enabled, m);
+    const auto& r = tok.chat_template();
+    const auto norm = r.normalize(media ? media->chat : chat);
+    const auto opts = collect_chat_opts(norm, tok, media.has_value());
+    req(json::get_string(opts, "model") == m.model_name(),
+        "Expected model " + Str(m.model_name()) + " for a chat request");
+    auto tr = text_options(opts, tok, true);
+    const auto tools = r.select_tools(norm);
+    req(tr.choices <= 1 || (!media && tools.tools.empty()),
+        "Multiple chat choices support text without tools");
     const auto input =
-        protocol == ChatProtocol::completions && tools.tools.empty() &&
-                (!media || is_deepseek_v41(tokenizer.get()))
-            ? renderer.text_chat_input(normalized, request.options.generated_top_logprobs >= 0)
+        protocol == ChatProtocol::completions && tools.tools.empty() && (!media || is_dsv41(m))
+            ? r.text_chat_input(norm, tr.options.generated_top_logprobs >= 0)
             : ChatInput::http;
-    std::vector<std::size_t> boundaries;
-    std::vector<SglangModelLiteralV1> literals;
-    std::size_t retention_boundary = 0;
-    const auto prompt = renderer.render(normalized, input, &tools, &boundaries,
-                                        media ? nullptr : &retention_boundary, &literals);
-    validate_prompt(prompt, tokenizer.get());
-    encode_prompt(request.prompt, request.options.max_new_tokens, prompt, tokenizer, boundaries,
-                  literals);
-    request.options.prompt_retention_end =
-        prompt_retention_end(tokenizer.get(), prompt, request.prompt, retention_boundary);
+    Vec<Sz> bnd;
+    Vec<SglangModelLiteralV1> lits;
+    Sz ret = 0;
+    const auto p = r.render(norm, input, &tools, &bnd, media ? nullptr : &ret, &lits);
+    const auto lim = p_bytes(m);
+    req(!p.empty() && p.size() <= lim,
+        "Expected a nonempty prompt string of up to " + tos(lim) + " bytes"),
+        enc_prompt(tr.prompt, tr.options.max_new_tokens, p, m, bnd, lits),
+        tr.options.prompt_retention_end = ret_end(m, p, tr.prompt, ret);
     if (media) {
-        auto& prepared = request.media.emplace();
-        prepared.template_ids = std::move(request.prompt);
+        auto& pr = tr.media.emplace();
+        pr.template_ids = std::move(tr.prompt);
         try {
-            request.prompt = expand_chat_media(prepared, media->parts, tokenizer.get());
-        } catch (const std::length_error& error) {
-            throw HttpError("400 Bad Request", error.what());
+            tr.prompt = expand_chat_media(pr, media->parts, m);
+        } catch (const std::length_error& e) {
+            bad(e.what());
         }
-        if (request.prompt.size() >
-            tokenizer.get().context_limit() - request.options.max_new_tokens) {
-            bad_request("Expanded prompt and output budget must fit the " +
-                        std::to_string(tokenizer.get().context_limit()) + "-token context");
-        }
-    } else if (is_deepseek_v41(tokenizer.get()) &&
-               std::ranges::contains(request.prompt, deepseek_v41::image_token_id)) {
-        bad_request("Image placeholders require inline image inputs");
+        req(tr.prompt.size() <= m.context_limit() - tr.options.max_new_tokens,
+            "Expanded prompt and output budget must fit the " + tos(m.context_limit()) +
+                "-token context");
+    } else {
+        req(!is_dsv41(m) || !std::ranges::contains(tr.prompt, deepseek_v41::image_token_id),
+            "Image placeholders require inline image inputs");
     }
-    finish_options(request, options, tokenizer);
-    const auto eos = tokenizer.get().profile().eos_tokens;
-    const auto model_eos = std::span(eos.data, eos.size);
-    const auto& stops = request.options.additional_stop_token_ids;
-    const bool eos_stops =
-        stops.size() == model_eos.size() &&
-        std::ranges::all_of(model_eos, [&](int id) { return stops.contains(id); }) &&
-        (!request.options.stop_token_id ||
-         std::ranges::find(model_eos, *request.options.stop_token_id) != model_eos.end());
-    auto tool_constraint = renderer.prepare_output(
-        normalized, prompt, tools, request.media.has_value(), request.model_constraint != nullptr,
-        eos_stops, !request.stop_text.empty(), request.chat_output);
-    if (input != ChatInput::http) {
-        request.replayable_reasoning =
-            input == ChatInput::openai && request.chat_output.prompt_has_open_think;
-        request.chat_output.separate_reasoning = request.replayable_reasoning;
-    }
-    if (tool_constraint) {
-        request.model_constraint = std::move(tool_constraint);
-    }
-    if (request.options.generated_top_logprobs >= 0 && request.chat_output.enabled()) {
-        bad_request("Generated logprobs do not support chat reasoning or tool output parsers");
-    }
-    return request;
+    finish_options(tr, opts, tok);
+    const auto eos = m.profile().eos_tokens;
+    const auto meos = span(eos.data, eos.size);
+    const auto& st = tr.options.additional_stop_token_ids;
+    const bool eos_st =
+        st.size() == meos.size() &&
+        std::ranges::all_of(meos, [&](int id) { return st.contains(id); }) &&
+        (!tr.options.stop_token_id || std::ranges::contains(meos, *tr.options.stop_token_id));
+    auto tc = r.prepare_output(norm, p, tools, media.has_value(), tr.model_constraint != nullptr,
+                               eos_st, !tr.stop_text.empty(), tr.chat_output);
+    if (input != ChatInput::http)
+        tr.replayable_reasoning =
+            input == ChatInput::openai && tr.chat_output.prompt_has_open_think,
+        tr.chat_output.separate_reasoning = tr.replayable_reasoning;
+    if (tc != nullptr)
+        tr.model_constraint = std::move(tc);
+    return req(tr.options.generated_top_logprobs < 0 || !tr.chat_output.enabled(),
+               "Generated logprobs do not support chat reasoning or tool output parsers"),
+           tr;
 }
-
-TextRequest parse_chat_request(std::string_view body, const CompletionTokenizer& tokenizer,
-                               bool media_enabled) {
-    json::Value parsed;
-    try {
-        parsed = json::parse(body, json::ordered);
-    } catch (const json::ParseError&) {
-        throw HttpError("400 Bad Request", "Invalid JSON request body");
-    }
-    if (parsed.ordered_object() == nullptr) {
-        throw HttpError("400 Bad Request", "Expected a JSON object for a chat request");
-    }
-    return parse_chat_request(*parsed.ordered_object(), tokenizer, media_enabled);
+TextRequest parse_chat_request(Sv body, const CompletionTokenizer& tok, bool media_enabled) {
+    const auto p = pjson(body, "Invalid JSON request body");
+    return parse_chat_request(
+        req_p(p.ordered_object(), "Expected a JSON object for a chat request"), tok, media_enabled);
 }
 }

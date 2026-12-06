@@ -1,908 +1,954 @@
-#include "sglang/server/model_client.h"
+#include "sglang/server/endpoints.h"
 #include "sglang/server/json_options.h"
-#include "sglang/server/native_generate.h"
-#include "sglang/server/http.h"
-#include "sglang/server/ollama_generate.h"
-#include "sglang/server/text_completion.h"
-#include "sglang/server/text_stop.h"
+#include "sglang/server/tokenization_validation.h"
 #include "sglang/utf8.h"
-
-#include <algorithm>
+#include <cstdlib>
+#include <ctime>
 #include <iostream>
 #include <iterator>
-#include <limits>
-#include <random>
-#include <set>
+#include <regex>
 
 namespace sglang::server {
 namespace {
-
-void validate_generate_fields(const json::Object& object) {
-    for (const auto& [key, value] : object) {
-        if (key == "text" || key == "input_ids" || key == "sampling_params" || key == "stream" ||
-            key == "cache_salt" || key == "rid" || key == "session_params" ||
-            key == "return_logprob" || key == "logprob_start_len" || key == "top_logprobs_num" ||
-            key == "return_text_in_logprobs" || key == "data_parallel_rank") {
-            continue;
-        }
-        if ((key == "return_routed_experts" && (value.is_null() || value.boolean() == false)) ||
-            ((key == "lora_path" || key == "token_ids_logprob") && value.is_null())) {
-            continue;
-        }
-        throw std::invalid_argument("Unsupported /generate field: " + key);
-    }
-}
-
-std::string_view finish_type(const DecoderResult& result, const BatchPrompt& request) {
-    return completion_reason(request.options, result, result.matched_text_stop.has_value(), true,
-                             request.model_constraint != nullptr);
-}
-
-void append_logprob(std::string& output, int id, std::optional<float> value,
-                    const Tokenizer* tokenizer) {
-    output += '[';
-    if (value) {
-        append_score(output, *value);
-    } else {
-        output += "null";
-    }
-    output += ',' + std::to_string(id) + ',';
-    if (tokenizer != nullptr) {
-        json::append_quoted(output, repair_utf8(tokenizer->piece(id, false)));
-    } else {
-        output += "null";
-    }
-    output += ']';
-}
-
-void append_score_rows(std::string& output, const DecoderPromptLogprobs& scores,
-                       const Tokenizer* tokenizer, bool top,
-                       std::optional<int> first = std::nullopt) {
-    output += '[';
-    if (first) {
-        if (top) {
-            output += "null";
-        } else {
-            append_logprob(output, *first, std::nullopt, tokenizer);
-        }
-    }
-    for (std::size_t index = 0; index < scores.size(); ++index) {
-        if (first || (index != 0U))
-            output += ',';
-        const auto& row = *scores[index];
-        if (top) {
-            output += '[';
-            for (std::size_t rank = 0; rank < row.alternatives.size(); ++rank) {
-                if (rank != 0U)
-                    output += ',';
-                const auto& score = row.alternatives[rank];
-                append_logprob(output, score.token_id, score.value, tokenizer);
-            }
-            output += ']';
-        } else {
-            append_logprob(output, row.selected.token_id, row.selected.value, tokenizer);
-        }
-    }
-    output += ']';
-}
-
-void append_logprobs(std::string& output, const BatchPrompt& request, const Tokenizer& tokenizer,
-                     const DecoderResult& result) {
-    const auto& scores = result.generated_logprobs;
-    check_generated_scores(result);
-    const auto* pieces = request.return_text_in_logprobs ? &tokenizer : nullptr;
-    const DecoderPromptLogprobs empty;
-    const auto& prompt = result.prompt_logprobs ? *result.prompt_logprobs : empty;
-    const auto first = result.prompt_logprobs
-                           ? std::optional{request.prompt[request.options.prompt_logprob_start]}
-                           : std::nullopt;
-    output += R"(,"input_token_logprobs":)";
-    append_score_rows(output, prompt, pieces, false, first);
-    output += R"(,"output_token_logprobs":)";
-    append_score_rows(output, scores, pieces, false);
-    output += R"(,"output_token_logprobs_length":)" + std::to_string(scores.size());
-    if (request.options.generated_top_logprobs > 0) {
-        output += R"(,"input_top_logprobs":)";
-        append_score_rows(output, prompt, pieces, true, first);
-        output += R"(,"output_top_logprobs":)";
-        append_score_rows(output, scores, pieces, true);
-    }
-}
-
-class GenerateResponse {
-  public:
-    GenerateResponse(const BatchPrompt& request, const Tokenizer& tokenizer)
-        : request_(&request), tokenizer_(&tokenizer) {
-        if (request_->text_stops) {
-            stop_buffer_.emplace(request_->text_stops->stops);
-        }
-    }
-
-    void token(int id);
-    bool stream_token(EventStream& stream, int id);
-    std::string finish(const DecoderResult& result);
-    std::string frame(std::optional<std::size_t> index, const DecoderResult& result, bool terminal);
-    std::string_view decoded_text(const DecoderResult& result, bool terminal);
-    bool holds_stop_prefix() const {
-        return stop_buffer_ && stop_buffer_->pending();
-    }
-
-  private:
-    std::string body(const std::vector<int>& ids, const DecoderResult* result, bool terminal,
-                     bool include_cached = true) const;
-
-    const BatchPrompt* request_;
-    const Tokenizer* tokenizer_;
-    Utf8Stream utf8_;
-    std::optional<TextStopBuffer> stop_buffer_;
-    std::string text_;
-    std::vector<int> streamed_ids_;
-    std::size_t decoded_tokens_ = 0;
+using Cl = std::chrono::steady_clock;
+using RidVec = Vec<std::unique_ptr<BatchRequestId>>;
+using Lk = std::scoped_lock<std::mutex>;
+using json::get;
+using request_validation::invalid;
+using request_validation::optional_bool;
+using std::ranges::all_of;
+using std::ranges::any_of;
+constexpr Sz kMaxSess = 256, kMaxSessTok = Sz{4} * 1024 * 1024, kMaxL = decoder_batch_max_lanes;
+constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
+constexpr auto R = [](Sv s) { return RawJson(s); };
+constexpr auto cat = [](Str& s, const auto&... a) { (s.append(a), ...); };
+constexpr auto ts = [](auto v) { return std::to_string(v); };
+constexpr auto has_v = [](const Val* v) { return v != nullptr && !v->is_null(); };
+constexpr auto chk_p = [](auto* p, const char* m) -> auto& {
+    if (p == nullptr)
+        fail(kBad, m);
+    return *p;
 };
-
-std::string GenerateResponse::body(const std::vector<int>& ids, const DecoderResult* result,
-                                   bool terminal, bool include_cached) const {
-    std::string output = R"({"text":)";
-    json::append_quoted(output, text_);
-    output += R"(,"output_ids":)";
-    append_ids(output, ids.data(), ids.size());
-    output += R"(,"meta_info":{"id":)";
-    json::append_quoted(output, request_->request_id->value);
-    output += R"(,"prompt_tokens":)" + std::to_string(request_->prompt.size());
-    output += R"(,"completion_tokens":)" + std::to_string(ids.size());
-    output += R"(,"finish_reason":)";
-    if (terminal && result->finish_reason == DecoderFinishReason::aborted) {
-        output +=
-            request_->request_id->aborted_waiting()
-                ? R"({"type":"abort","message":"Abort in waiting queue"})"
-                : R"({"type":"abort","message":"Aborted","status_code":null,"err_type":null})";
-    } else if (terminal) {
-        const auto type = finish_type(*result, *request_);
-        output += R"({"type":)";
-        json::append_quoted(output, type);
-        if (type == "stop") {
-            output += R"(,"matched":)";
-            if (result->matched_text_stop) {
-                const auto& stops = request_->text_stops->stops.patterns;
-                json::append_quoted(output, stops[*result->matched_text_stop].text);
-            } else {
-                output += std::to_string(ids.back());
-            }
-        } else {
-            output += R"(,"length":)" + std::to_string(ids.size());
+constexpr auto inv_p = [](auto* p, Sv k, Sv m) -> auto& {
+    return p == nullptr ? invalid(k, m) : (void)0, *p;
+};
+constexpr auto s_err = [](const Socket& c, Sv st, Sv m) {
+    return wjson(c, st, st == kUnp ? jk("detail", m) : jk("error", R(jk("message", m))));
+};
+constexpr auto renv = [](const char* k, Sv fb) {
+    const auto* v = std::getenv(k);
+    return v != nullptr ? Sv(v) : fb;
+};
+constexpr auto tail = [](Sv m) {
+    return m.rfind('/') == Sv::npos ? m : m.substr(m.rfind('/') + 1);
+};
+constexpr auto salt = [](Sv p) {
+    return p.find_last_not_of('/') == Sv::npos ? Sv{} : p.substr(0, p.find_last_not_of('/') + 1);
+};
+constexpr auto add_lp = [](Str& o, int id, Opt<float> v, const Tokenizer* t) {
+    o += '[', v ? append_score(o, *v) : (void)(o += "null"), cat(o, ",", ts(id), ",");
+    t != nullptr ? json::append_quoted(o, repair_utf8(t->piece(id, false))) : (void)(o += "null");
+    o += ']';
+};
+void add_rows(Str& o, const DecoderPromptLogprobs& sc, const Tokenizer* t, bool top,
+              Opt<int> fst = kNo) {
+    o += '[';
+    if (fst)
+        top ? (void)(o += "null") : add_lp(o, *fst, kNo, t);
+    for (Sz i = 0; i < sc.size(); ++i) {
+        const auto& r = *sc[i];
+        o += (fst || i > 0) ? "," : "";
+        if (!top) {
+            add_lp(o, r.selected.token_id, r.selected.value, t);
+            continue;
         }
-        output += '}';
-    } else {
-        output += "null";
+        o += '[';
+        for (Sz k = 0; k < r.alternatives.size(); ++k)
+            o += k > 0 ? "," : "",
+                add_lp(o, r.alternatives[k].token_id, r.alternatives[k].value, t);
+        o += ']';
     }
-    if ((result != nullptr) && include_cached) {
-        output += R"(,"cached_tokens":)" + std::to_string(result->cached_prompt_tokens);
-    }
-    if (terminal && view(tokenizer_->profile().tool_call_parser) == "deepseek_v41") {
-        output += R"(,"mtp_drafted_tokens":)" + std::to_string(result->mtp_drafted_tokens);
-        output += R"(,"mtp_accepted_tokens":)" + std::to_string(result->mtp_accepted_tokens);
-        output += R"(,"mtp_rounds":)" + std::to_string(result->mtp_rounds);
-    }
-    if ((result != nullptr) && request_->options.generated_top_logprobs >= 0) {
-        append_logprobs(output, *request_, *tokenizer_, *result);
-    }
-    return output + "}}";
+    o += ']';
 }
-
-void GenerateResponse::token(int id) {
-    if (request_->no_stop_trim || !request_->options.stops_at(id)) {
-        text_ += utf8_.push(tokenizer_->piece(id, request_->skip_special_tokens));
-    }
+Str finish_json(const BatchPrompt& q, const DecoderResult& r, bool term) {
+    if (!term)
+        return "null";
+    if (r.finish_reason == DecoderFinishReason::aborted)
+        return q.request_id->aborted_waiting()
+                   ? R"({"type":"abort","message":"Abort in waiting queue"})"
+                   : R"({"type":"abort","message":"Aborted","status_code":null,"err_type":null})";
+    const Sv ty = completion_reason(q.options, r, r.matched_text_stop.has_value(), true,
+                                    q.model_constraint != nullptr);
+    const auto mat = r.matched_text_stop
+                         ? JVal(q.text_stops->stops.patterns[*r.matched_text_stop].text)
+                         : JVal(r.output_token_ids.back());
+    return ty != "stop" ? jk("type", ty, "length", r.output_token_ids.size())
+                        : jk("type", ty, "matched", mat);
 }
-
-bool GenerateResponse::stream_token(EventStream& stream, int id) {
-    token(id);
-    if (request_->options.stops_at(id)) {
-        return true;
+struct GenResp {
+    const BatchPrompt* q;
+    const Tokenizer* t;
+    Utf8Stream u8;
+    Opt<TextStopBuffer> sb;
+    Sz dec = 0;
+    Str txt;
+    GenResp(const BatchPrompt& q0, const Tokenizer& t0) : q(&q0), t(&t0) {
+        if (q->text_stops != nullptr)
+            sb.emplace(q->text_stops->stops);
     }
-    streamed_ids_.push_back(id);
-    return streamed_ids_.size() == static_cast<std::size_t>(request_->options.max_new_tokens) ||
-           (stream.start() && stream.write(body(streamed_ids_, nullptr, false)));
+    Sv decode(const DecoderResult& r, bool term) {
+        for (const auto& ids = r.output_token_ids; dec < ids.size();) {
+            const int id = ids[dec++];
+            const bool kp = q->no_stop_trim || !q->options.stops_at(id);
+            if (!sb && kp)
+                txt += u8.push(t->piece(id, q->skip_special_tokens));
+            else if (sb && (r.matched_text_stop || kp))
+                sb->push(u8.push(t->piece(id, q->skip_special_tokens)));
+        }
+        if (sb)
+            txt += (term ? sb->push(u8.finish()) : (void)0,
+                    sb->take(term, r.matched_text_stop, q->no_stop_trim));
+        return term ? (txt += u8.finish()) : txt;
+    }
+    Str frame(Opt<Sz> idx, const DecoderResult& r, bool term) {
+        decode(r, term);
+        const auto& ids = r.output_token_ids;
+        Str ij;
+        append_ids(ij, ids.data(), ids.size());
+        auto m = jk("id", q->request_id->value, "prompt_tokens", q->prompt.size(),
+                    "completion_tokens", ids.size(), "finish_reason", R(finish_json(*q, r, term)),
+                    "cached_tokens", r.cached_prompt_tokens);
+        if (r.mtp_rounds > 0)
+            m.pop_back(), cat(m, R"(,"mtp_drafted_tokens":)", ts(r.mtp_drafted_tokens),
+                              R"(,"mtp_accepted_tokens":)", ts(r.mtp_accepted_tokens),
+                              R"(,"mtp_rounds":)", ts(r.mtp_rounds), "}");
+        if (const int gtl = q->options.generated_top_logprobs; gtl >= 0) {
+            const auto& sc = r.generated_logprobs;
+            if (sc.size() != ids.size())
+                throw std::runtime_error("Native decoder omitted requested generated logprobs");
+            const auto* tx = q->return_text_in_logprobs ? t : nullptr;
+            const DecoderPromptLogprobs emp;
+            const auto& pl = r.prompt_logprobs ? *r.prompt_logprobs : emp;
+            const Opt<int> fst =
+                r.prompt_logprobs ? Opt<int>(q->prompt[q->options.prompt_logprob_start]) : kNo;
+            m.pop_back(), m += R"(,"input_token_logprobs":)", add_rows(m, pl, tx, false, fst);
+            m += R"(,"output_token_logprobs":)", add_rows(m, sc, tx, false);
+            cat(m, R"(,"output_token_logprobs_length":)", ts(sc.size()));
+            if (gtl > 0)
+                m += R"(,"input_top_logprobs":)", add_rows(m, pl, tx, true, fst),
+                    m += R"(,"output_top_logprobs":)", add_rows(m, sc, tx, true);
+            m += '}';
+        }
+        return idx ? jk("index", *idx, "text", txt, "output_ids", R(ij), "meta_info", R(m))
+                   : jk("text", txt, "output_ids", R(ij), "meta_info", R(m));
+    }
+};
+template <class T> Opt<T> s_fld(const JObj& o, const char* k, Opt<T> (Val::*fn)() const) {
+    const auto* f = get(o, k);
+    if (!has_v(f))
+        return kNo;
+    const auto v = std::invoke(fn, *f);
+    return req(v.has_value(), Str("Invalid session field: ") + k), v;
 }
-
-std::string GenerateResponse::finish(const DecoderResult& result) {
-    text_ += utf8_.finish();
-    return body(result.output_token_ids, &result, true);
+Opt<I64> s_int(const JObj& o, const char* k) {
+    if (const auto* f = get(o, k); has_v(f))
+        if (const auto u = f->unsigned_integer())
+            return static_cast<I64>(std::min<U64>(*u, std::numeric_limits<I64>::max()));
+    return s_fld(o, k, &Val::signed_integer);
 }
-
-std::string_view GenerateResponse::decoded_text(const DecoderResult& result, bool terminal) {
-    const auto& ids = result.output_token_ids;
-    while (decoded_tokens_ < ids.size()) {
-        const int id = ids[decoded_tokens_++];
-        if (!stop_buffer_) {
-            token(id);
-        } else if (result.matched_text_stop || request_->no_stop_trim ||
-                   !request_->options.stops_at(id)) {
-            stop_buffer_->push(utf8_.push(tokenizer_->piece(id, request_->skip_special_tokens)));
-        }
-    }
-    if (stop_buffer_) {
-        if (terminal) {
-            stop_buffer_->push(utf8_.finish());
-        }
-        text_ += stop_buffer_->take(terminal, result.matched_text_stop, request_->no_stop_trim);
-    }
-    if (terminal) {
-        text_ += utf8_.finish();
-    }
-    return text_;
-}
-
-std::string GenerateResponse::frame(std::optional<std::size_t> index, const DecoderResult& result,
-                                    bool terminal) {
-    decoded_text(result, terminal);
-    auto output = body(result.output_token_ids, &result, terminal, terminal || index.has_value());
-    if (index) {
-        output.pop_back();
-        output += R"(,"index":)" + std::to_string(*index) + '}';
-    }
-    return output;
-}
-
-using RecordTurn = std::function<void(const DecoderResult&)>;
-
-void complete_single(const Socket& connection, EventStream& stream, const BatchService& service,
-                     int slot, const CompletionTokenizer& tokenizer, const BatchPrompt& request,
-                     bool streaming, const RecordTurn& record) {
-    GenerateResponse response(request, tokenizer.get());
-    auto callbacks = completion_callbacks<DecoderCallbacks>(connection, stream, streaming);
-    callbacks.on_token = [&](int token) {
-        if (streaming) {
-            return response.stream_token(stream, token);
-        }
-        response.token(token);
-        return true;
-    };
-    callbacks.buffer_decode_output = streaming;
-    const auto result = service.generate(slot, request.prompt, request.options, callbacks, {}, 0,
-                                         request.request_id, request.model_constraint,
-                                         make_native_text_stop(request.text_stops),
-                                         request.data_parallel_rank, request.session_id);
-    if (result.finish_reason == DecoderFinishReason::cancelled || disconnected(connection)) {
-        return;
-    }
-    const auto output = response.finish(result);
-    if (record) {
-        record(result);
-    }
-    if (!streaming) {
-        write_json(connection, "200 OK", output);
-    } else if (stream.start() && stream.write(output)) {
-        finish_completion_stream(stream);
-    }
-}
-
-void write_batch(const Socket& connection, const Tokenizer& tokenizer,
-                 const std::vector<BatchPrompt>& items, const std::vector<DecoderResult>& results) {
-    std::string output = "[";
-    for (std::size_t index = 0; index < items.size(); ++index) {
-        if (disconnected(connection)) {
-            return;
-        }
-        GenerateResponse response(items[index], tokenizer);
-        if (index != 0) {
-            output += ',';
-        }
-        output += response.frame(std::nullopt, results[index], true);
-    }
-    output += ']';
-    write_json(connection, "200 OK", output);
-}
-
-void complete_batch(const Socket& connection, EventStream& stream, const BatchService& service,
-                    int slot, const Tokenizer& tokenizer, const std::vector<BatchPrompt>& items,
-                    bool indexed, bool streaming, const RecordTurn& record) {
-    std::vector<GenerateResponse> responses;
-    auto callbacks = streaming
-                         ? completion_callbacks<BatchCallbacks>(connection, stream)
-                         : BatchCallbacks{[&] { return disconnected(connection); }, {}, {}, {}};
-    if (streaming) {
-        responses.reserve(items.size());
-        for (const auto& item : items)
-            responses.emplace_back(item, tokenizer);
-        callbacks.on_output = [&](std::size_t index, const DecoderResult& result, bool terminal) {
-            const auto frame_index = indexed ? std::optional{index} : std::nullopt;
-            const auto output = responses[index].frame(frame_index, result, terminal);
-            if (terminal && record)
-                record(result);
-            return stream.write(output);
-        };
-        callbacks.buffer_decode_output = !indexed;
-    }
-    const auto results = service.generate_batch(slot, items, callbacks);
-    if (!results)
-        return;
-    if (streaming) {
-        finish_completion_stream(stream);
-    } else if (indexed) {
-        write_batch(connection, tokenizer, items, *results);
-    } else if (!disconnected(connection)) {
-        GenerateResponse response(items.front(), tokenizer);
-        const auto output = response.frame(std::nullopt, results->front(), true);
-        if (record)
-            record(results->front());
-        write_json(connection, "200 OK", output);
-    }
-}
-
-void complete_aborted(const Socket& connection, const Tokenizer& tokenizer,
-                      const GenerateInput& input, const std::vector<BatchPrompt>& items) {
-    DecoderResult result;
-    result.finish_reason = DecoderFinishReason::aborted;
-    for (const auto& item : items) {
-        item.request_id->finish_abort();
-    }
-    if (!input.stream && input.indexed()) {
-        write_batch(connection, tokenizer, items, std::vector<DecoderResult>(items.size(), result));
-        return;
-    }
-    EventStream stream(connection);
-    for (std::size_t index = 0; index < items.size(); ++index) {
-        GenerateResponse response(items[index], tokenizer);
-        if (!input.stream) {
-            write_json(connection, "200 OK", response.finish(result));
-            return;
-        }
-        const auto output =
-            response.frame(input.indexed() ? std::optional{index} : std::nullopt, result, true);
-        if (!stream.start() || !stream.write(output)) {
-            return;
-        }
-    }
-    finish_completion_stream(stream);
-}
-
-void complete_generate(const Socket& connection, const BatchService& service,
-                       std::optional<int> slot, const CompletionTokenizer& tokenizer,
-                       const GenerateInput& input, std::vector<BatchPrompt>& items,
-                       const std::vector<std::unique_ptr<BatchRequestId>>& ids,
-                       const RecordTurn& record) {
-    const bool scored = std::any_of(items.begin(), items.end(), [](const auto& item) {
-        return item.options.generated_top_logprobs >= 0;
-    });
-    for (std::size_t index = 0; index < items.size(); ++index) {
-        items[index].request_id = ids[index].get();
-    }
-    if (!slot) {
-        complete_aborted(connection, tokenizer.get(), input, items);
-        return;
-    }
-    EventStream stream(connection);
-    try {
-        if (!input.indexed() && !items.front().text_stops && !scored &&
-            !items.front().options.constraint) {
-            complete_single(connection, stream, service, *slot, tokenizer, items.front(),
-                            input.stream, record);
-        } else {
-            complete_batch(connection, stream, service, *slot, tokenizer.get(), items,
-                           input.indexed(), input.stream, record);
-        }
-    } catch (const std::exception& error) {
-        completion_failure(stream, error, CompletionErrorFormat::native_generate);
-    }
-}
-
-std::string ollama_chat_prompt(json::Array messages, const CompletionTokenizer& tokenizer) {
-    for (const auto& item : messages) {
-        const auto role = json::get(*item.ordered_object(), "role")->string();
-        if (role == "root" || role == "developer") {
-            throw std::invalid_argument("Unexpected message role.");
-        }
-    }
-    return tokenizer.chat_template().render(
-        {{"messages", std::move(messages)}, {"add_generation_prompt", true}},
-        ChatInput::checkpoint_template);
-}
-
-std::vector<BatchPrompt> ollama_prompts(OllamaRequest& request,
-                                        const CompletionTokenizer& tokenizer) {
-    auto sampling = ollama_sampling(request.options);
-    const bool bounded = !sampling.at("max_new_tokens").is_null();
-    if (!bounded) {
-        sampling.insert_or_assign("max_new_tokens", 0);
-    }
-    GenerateInput input;
-    input.text = true;
-    input.fields.emplace("text", std::move(request.prompt));
-    input.fields.emplace("sampling_params", std::move(sampling));
-    auto items = parse_generate_prompts(input, tokenizer);
-    if (!bounded) {
-        const auto available = tokenizer.get().context_limit() - items.front().prompt.size();
-        items.front().options.max_new_tokens = static_cast<int>(available);
-    }
-    return items;
-}
-
-void complete_ollama(const Socket& connection, const BatchService& service, std::optional<int> slot,
-                     const CompletionTokenizer& tokenizer, OllamaRequest& request,
-                     BatchRequestId& id) {
-    EventStream stream(connection, EventStream::Format::ndjson);
-    if (disconnected(connection)) {
-        return;
-    }
-    try {
-        if (request.completion == OllamaCompletion::chat) {
-            request.prompt = ollama_chat_prompt(std::move(request.messages), tokenizer);
-        }
-        if (request.stream && !stream.start()) {
-            return;
-        }
-        if (!slot) {
-            id.finish_abort();
-            throw std::runtime_error("Request aborted in waiting queue");
-        }
-        const auto start = std::chrono::steady_clock::now();
-        auto items = ollama_prompts(request, tokenizer);
-        auto& item = items.front();
-        item.request_id = &id;
-        BatchCallbacks callbacks{[&] { return disconnected(connection); }, {}, {}, {}};
-        std::optional<GenerateResponse> response;
-        std::size_t emitted = 0;
-        if (request.stream) {
-            response.emplace(item, tokenizer.get());
-            callbacks.on_output = [&](std::size_t, const DecoderResult& result, bool terminal) {
-                if (result.finish_reason == DecoderFinishReason::aborted)
-                    return false;
-                if (terminal)
-                    return stream.write(
-                        ollama_frame(request.completion, "", true, tokenizer.get().model_name()));
-                const auto text = response->decoded_text(result, false);
-                if (response->holds_stop_prefix())
-                    return true;
-                const auto delta = text.substr(emitted);
-                emitted = text.size();
-                return stream.write(
-                    ollama_frame(request.completion, delta, false, tokenizer.get().model_name()));
-            };
-        }
-        const auto results = service.generate_batch(*slot, items, callbacks);
-        if (!results)
-            return;
-        if (request.stream) {
-            stream.end();
-        } else {
-            const auto& result = results->front();
-            finish_type(result, item);
-            response.emplace(item, tokenizer.get());
-            const auto text = response->decoded_text(result, true);
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            const OllamaGenerateUsage usage{
-                elapsed,
-                item.prompt.size(),
-                result.output_token_ids.size(),
-            };
-            write_json(
-                connection, "200 OK",
-                ollama_result(request.completion, text, usage, tokenizer.get().model_name()));
-        }
-    } catch (const std::exception& error) {
-        std::cerr << "Ollama generation failed: " << error.what() << '\n';
-        if (!stream.started() && !disconnected(connection)) {
-            write_internal_server_error(connection);
-        }
-    }
-}
-
-std::vector<std::optional<std::string>> generate_ids(const GenerateInput& input) {
-    std::vector<std::optional<std::string>> ids(input.item_count());
-    const auto* rid = json::get(input.fields, "rid");
-    if ((rid == nullptr) || rid->is_null()) {
+Vec<Opt<Str>> parse_rids(const GenerateInput& in) {
+    Vec<Opt<Str>> ids(in.item_count());
+    const auto* rid = get(in.fields, "rid");
+    if (!has_v(rid))
+        return ids;
+    if (const auto v = rid->string()) {
+        for (Sz i = 0; i < ids.size(); ++i)
+            ids[i] = in.indexed() ? Str(*v) + '_' + ts(i) : Str(*v);
         return ids;
     }
-    if (const auto value = rid->string()) {
-        for (std::size_t index = 0; index < ids.size(); ++index) {
-            auto id = std::string(*value);
-            if (input.indexed()) {
-                id += '_' + std::to_string(index);
-            }
-            ids[index] = std::move(id);
-        }
-        return ids;
-    }
-    const auto* list = rid->array();
-    if (!input.indexed() || (list == nullptr) || list->size() != input.count) {
-        throw std::invalid_argument("Expected a rid string or one rid string per batch item");
-    }
-    for (std::size_t index = 0; index < input.count; ++index) {
-        const auto value = (*list)[index].string();
-        if (!value) {
-            throw std::invalid_argument("Expected a rid string for every batch item");
-        }
-        ids[index] = std::string(*value);
-    }
+    const auto* ls = rid->array();
+    req(in.indexed() && ls != nullptr && ls->size() == in.count,
+        "Expected a rid string or one rid string per batch item");
+    for (Sz i = 0; i < in.count; ++i)
+        ids[i] = Str(need_sv((*ls)[i], "Expected a rid string for every batch item"));
     return ids;
 }
-
-}
-
-std::string NativeGenerate::random_id(std::random_device& random) {
-    return random_request_id({}, random);
-}
-
-struct NativeGenerate::Registration {
-    explicit Registration(NativeGenerate& owner) : owner(&owner) {
-    }
-    ~Registration() {
-        const std::scoped_lock lock(owner->mutex_);
-        for (const auto& item : items) {
-            const auto found = owner->ids_.find(item->value);
-            if (found != owner->ids_.end() && found->second == item.get()) {
-                owner->ids_.erase(found);
-            }
-        }
-    }
-
-    Registration(const Registration&) = delete;
-    Registration& operator=(const Registration&) = delete;
-    Registration(Registration&&) = delete;
-    Registration& operator=(Registration&&) = delete;
-
-    NativeGenerate* owner;
-    std::vector<std::unique_ptr<BatchRequestId>> items;
+constexpr auto parse_n = [](const Val* q) -> Sz {
+    const auto* uo = q != nullptr ? q->object() : nullptr;
+    const auto* v = uo != nullptr ? get(*uo, "n") : nullptr;
+    if (!has_v(v))
+        return 1;
+    const auto n = need_u64(*v, "Expected an integer sampling_params.n in [1, 32]");
+    return req(n > 0 && n <= kMaxL, "Expected an integer sampling_params.n in [1, 32]"),
+           static_cast<Sz>(n);
 };
-
-NativeGenerate::NativeGenerate(const BatchService& service, const CompletionTokenizer& tokenizer)
-    : service_(&service), tokenizer_(&tokenizer) {
+GenerateInput parse_generate_input(Sv body) {
+    auto p = pjson(body, "Invalid JSON request body", native_generate_json);
+    auto& o = chk_p(p.object(), "Expected a JSON object for /generate");
+    constexpr Sv ok = "text input_ids sampling_params stream cache_salt rid session_params "
+                      "return_logprob logprob_start_len top_logprobs_num return_text_in_logprobs "
+                      "data_parallel_rank";
+    for (const auto& [k, v] : o)
+        req(has_w(ok, k) ||
+                (k == "return_routed_experts" && (v.is_null() || v.boolean() == false)) ||
+                ((k == "lora_path" || k == "token_ids_logprob") && v.is_null()),
+            "Unsupported /generate field: " + k);
+    GenerateInput in;
+    if (const auto* st = get(o, "stream"); has_v(st))
+        in.stream = need_bool(*st, "Expected boolean stream");
+    const auto [tx, ids] = std::pair{get(o, "text"), get(o, "input_ids")};
+    const bool ht = has_v(tx);
+    chk(ht != has_v(ids), kBad, "Provide exactly one of text or input_ids");
+    const auto* ls = chk_p(ht ? tx : ids, "Provide exactly one of text or input_ids").array();
+    in.data_parallel_rank = parse_data_parallel_rank(o), in.text = ht,
+    in.batch = ls != nullptr && (ht || (!ls->empty() && ls->front().array() != nullptr));
+    if (in.batch)
+        chk(!ls->empty() && ls->size() <= kMaxL, kBad, "Expected 1 to 32 /generate batch items"),
+            in.count = ls->size();
+    in.fields = std::move(o);
+    const auto* sp = get(in.fields, "sampling_params");
+    const auto* pl = generate_parameter_list(sp, in.count, false);
+    const auto s = parse_n(pl != nullptr ? &pl->front() : sp);
+    req(pl == nullptr || all_of(*pl, [&](const auto& it) { return parse_n(&it) == s; }),
+        "sampling_params.n must be the same for all batch items");
+    req(s <= kMaxL / in.count, "Expanded /generate batch must have at most 32 items");
+    if (s > 1)
+        for (const auto* k : {"return_logprob", "logprob_start_len", "top_logprobs_num"})
+            if (const auto* v = get(in.fields, k); v != nullptr && v->array() != nullptr)
+                bad(Str(k) + " must be a scalar when sampling_params.n > 1");
+    chk(pl == nullptr || in.indexed(), kBad, "Expected one sampling_params object");
+    return in.samples = s, in;
 }
-
-std::string NativeGenerate::next_generated_id() {
-    std::string selected = "gen-" + std::to_string(next_id_++);
-    while (ids_.contains(selected)) {
-        selected = "gen-" + std::to_string(next_id_++);
+struct Path {
+    Str lit;
+    Opt<std::regex> re;
+    explicit Path(Sv p) : lit(p) {
+        if (!p.contains('{'))
+            return;
+        const std::regex pr(R"(\{([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z_][a-zA-Z0-9_]*))?\})");
+        std::set<Str> nms;
+        Str ex;
+        Sz off = 0;
+        const auto add = [&](Sv t) {
+            for (const char ch : t)
+                ex += Sv(R"(\.^$|()[]{}*+?)").contains(ch) ? "\\" : "", ex += ch;
+        };
+        static constexpr std::array<std::pair<Sv, Sv>, 6> kM{
+            {
+                {"", "[^/]+"},
+                {"str", "[^/]+"},
+                {"path", ".*"},
+                {"int", "[0-9]+"},
+                {"float", R"([0-9]+(?:\.[0-9]+)?)"},
+                {
+                    "uuid",
+                    "[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{"
+                    "12}",
+                },
+            },
+        };
+        for (auto m = std::sregex_iterator(lit.begin(), lit.end(), pr); m != std::sregex_iterator();
+             ++m) {
+            req(nms.insert((*m)[1].str()).second,
+                "Duplicate Ollama route parameter: " + (*m)[1].str());
+            const auto pos = static_cast<Sz>(m->position());
+            add(p.substr(off, pos - off));
+            const auto nm = (*m)[2].str();
+            const auto* const it = std::ranges::find(kM, nm, &std::pair<Sv, Sv>::first);
+            req(it != kM.end(), "Unknown Ollama route converter: " + nm), ex += it->second,
+                off = pos + static_cast<Sz>(m->length());
+        }
+        if (off != 0)
+            add(p.substr(off)), re.emplace(ex);
     }
-    return selected;
+    bool hit(Sv p) const {
+        return re ? std::regex_match(p.begin(), p.end(), *re) : p == lit;
+    }
+    bool matches(Sv p) const {
+        return hit(matchable_route_path(p)) || hit(p);
+    }
+};
+Str ts_now() {
+    using namespace std::chrono;
+    const auto now = system_clock::now();
+    const auto sec = floor<seconds>(now);
+    const auto ut = system_clock::to_time_t(sec);
+    std::tm utc{};
+    std::array<char, 24> d{};
+    if (gmtime_r(&ut, &utc) == nullptr ||
+        std::strftime(d.data(), d.size(), "%Y-%m-%dT%H:%M:%S", &utc) == 0U)
+        throw std::runtime_error("Cannot format the model metadata timestamp");
+    auto f = ts(1000 + duration_cast<milliseconds>(now - sec).count());
+    return f.front() = '.', Str(d.data()) + f + 'Z';
 }
-
-std::shared_ptr<NativeGenerate::Registration>
-NativeGenerate::register_ids(const GenerateInput& input) {
-    auto ids = generate_ids(input);
-    auto registration = std::make_shared<Registration>(*this);
-    registration->items.reserve(ids.size());
-    const std::scoped_lock lock(mutex_);
-    std::set<std::string, std::less<>> normalized;
-    std::optional<std::random_device> random;
-    if (input.samples > 1) {
-        for (const auto& id : ids) {
-            if (!id) {
-                continue;
-            }
-            const auto known = ids_.find(*id);
-            if ((known != ids_.end() && !known->second->finished()) ||
-                !normalized.insert(*id).second) {
-                throw std::invalid_argument("Duplicate request ID detected: " + *id);
-            }
+Str show_json(Sv m, Sz ctx) {
+    auto fam = tail(m);
+    for (const Sv sfx : {"-Instruct", "-Chat", "-Base"})
+        if (fam.ends_with(sfx)) {
+            fam.remove_suffix(sfx.size());
+            break;
         }
-        random.emplace();
-    }
-    for (auto& id : ids) {
-        std::string selected;
-        if (random) {
-            selected = random_id(*random);
-            while (ids_.contains(selected) || normalized.contains(selected)) {
-                selected = random_id(*random);
-            }
-        } else if (id) {
-            selected = std::move(*id);
-        } else {
-            selected = next_generated_id();
-        }
-        const auto known = ids_.find(selected);
-        if (known != ids_.end() && !known->second->finished()) {
-            throw std::invalid_argument("Duplicate request ID detected: " + selected);
-        }
-        auto& item =
-            registration->items.emplace_back(std::make_unique<BatchRequestId>(std::move(selected)));
-        ids_.insert_or_assign(item->value, item.get());
-    }
-    return registration;
+    const auto [cs, fk] = std::pair{ts(ctx), Str(fam) + '.'};
+    auto mi = jk("general.architecture", fam, "general.name", m, "general.parameter_count", 0);
+    mi.pop_back(), cat(mi, ",", qstr(fk + "context_length"), ":", cs);
+    for (const auto* k : {"block_count", "embedding_length", "attention.head_count"})
+        cat(mi, ",", qstr(fk + k), ":0");
+    const auto det =
+        jk("parent_model", "", "format", "sglang", "family", fam, "families",
+           R("[" + qstr(fam) + "]"), "parameter_size", "unknown", "quantization_level", "");
+    return jk("license", "", "modelfile", "FROM " + Str(m) + "\nPARAMETER num_ctx " + cs + "\n",
+              "parameters", "num_ctx " + cs, "template", "", "modified_at", ts_now(), "details",
+              R(det), "model_info", R(mi + '}'), "capabilities", R(R"(["completion"])"));
 }
-
-QueuedGenerate NativeGenerate::prepare(std::string_view body) {
-    auto input = parse_generate_input(body);
-    if (input.data_parallel_rank >= 0 &&
-        view(tokenizer_->get().profile().tool_call_parser) != "deepseek_v41") {
-        throw std::invalid_argument("Unsupported /generate field: data_parallel_rank");
+bool do_show(const Socket& c, const HttpRequest& r, Sz ctx) {
+    Str err(r.body.empty() ? "body: Field required"
+                           : "Input should be a valid dictionary or object to extract fields from");
+    if (!r.body.empty() && r.body_is_json.value_or(false))
+        try {
+            if (!valid_utf8(r.body))
+                throw json::ParseError("Invalid UTF-8 input");
+            const auto in = json::parse(
+                r.body, {.last_key_wins = true, .float_range = json::FloatRange::allow_underflow});
+            if (const auto* o = in.object(); o != nullptr) {
+                const auto* m = get(*o, "model");
+                if (const auto nm = m != nullptr ? m->string() : kNo; nm.has_value())
+                    return wjson(c, kOk, show_json(*nm, ctx));
+                err = m != nullptr ? "model: Input should be a valid string"
+                                   : "model: Field required";
+            } else if (in.is_null()) {
+                err = "body: Field required";
+            }
+        } catch (const json::ParseError& pe) {
+            err = "JSON decode error: " + Str(pe.what());
+        }
+    return wtok(c, ProtocolError(kBad, "Bad Request", err));
+}
+struct OlReq {
+    bool chat = false, stream = true;
+    Str prompt;
+    Arr messages;
+    Obj options;
+};
+constexpr auto opt_txt = [](const Obj& o, Sv k) -> Sv {
+    const auto* v = supplied(o, k);
+    if (v == nullptr)
+        return {};
+    if (const auto s = v->string())
+        return *s;
+    invalid(k, "Input should be a valid string");
+};
+constexpr auto req_txt = [](const Obj& o, Sv k) {
+    if (!inv_p(get(o, k), k, "Field required").string())
+        invalid(k, "Input should be a valid string");
+};
+constexpr auto ctx_int = [](const Val& v) {
+    if (v.boolean() || v.signed_integer() || v.unsigned_integer() || v.wide_integer() != nullptr)
+        return true;
+    if (const auto s = v.string())
+        return detail::scan_integer_text(*s).has_value();
+    const auto n = v.number();
+    return n && std::isfinite(*n) && std::trunc(*n) == *n && std::abs(*n) < 9223372036854775808.0;
+};
+constexpr auto chk_imgs = [](const Obj& o) {
+    if (const auto* v = supplied(o, "images"); v != nullptr)
+        if (const auto* a = v->array();
+            a == nullptr || !all_of(*a, [](const Val& i) { return i.string().has_value(); }))
+            invalid("images", "Input should be a list of strings");
+};
+OlReq parse_ol(Sv body, bool chat) {
+    auto p = json::parse(body, python_request_json);
+    auto& o = inv_p(p.ordered_object(), "body", "Input should be a valid dictionary");
+    req_txt(o, "model");
+    OlReq r;
+    r.chat = chat;
+    if (chat) {
+        const auto& ms = inv_p(inv_p(get(o, "messages"), "messages", "Field required").array(),
+                               "messages", "Input should be a valid list");
+        r.messages.reserve(ms.size());
+        for (const auto& it : ms) {
+            const auto& m =
+                inv_p(it.ordered_object(), "messages", "Input should be a valid dictionary");
+            req_txt(m, "role"), req_txt(m, "content"), chk_imgs(m),
+                r.messages.emplace_back(
+                    oo({"role", *get(m, "role"), "content", *get(m, "content")}));
+        }
+        if (const auto* th = supplied(o, "think");
+            th != nullptr && !has_w("low medium high", th->string().value_or("")))
+            optional_bool(th, "think");
+    } else {
+        req_txt(o, "prompt"), opt_txt(o, "suffix"), opt_txt(o, "template"),
+            optional_bool(get(o, "raw"), "raw"), optional_bool(supplied(o, "think"), "think"),
+            chk_imgs(o);
+        if (const auto* v = supplied(o, "context"); v != nullptr)
+            if (const auto* a = v->array(); a == nullptr || !all_of(*a, ctx_int))
+                invalid("context", "Input should be a list of integers");
+        if (const auto sys = opt_txt(o, "system"); !sys.empty())
+            cat(r.prompt, sys, "\n\n");
+        r.prompt += opt_txt(o, "prompt");
+        if (all_of(read_utf8(r.prompt), python_whitespace))
+            r.prompt.clear();
     }
-    if (input.data_parallel_rank >= service_->config().dp_size) {
-        throw HttpError("400 Bad Request", "data_parallel_rank must identify a configured rank");
+    if (const auto* v = supplied(o, "format");
+        v != nullptr && v->ordered_object() == nullptr && v->string() != "json")
+        invalid("format", "Expected 'json' or a dictionary");
+    if (const auto* v = supplied(o, "keep_alive"); v != nullptr && !v->string() && !v->number() &&
+                                                   !v->boolean() && v->wide_integer() == nullptr)
+        invalid("keep_alive", "Expected a number or a string");
+    r.stream = optional_bool(get(o, "stream"), "stream", true);
+    for (auto& [k, v] : o)
+        if (k == "options" && !v.is_null()) {
+            r.options =
+                std::move(inv_p(v.ordered_object(), k, "Input should be a valid dictionary"));
+            break;
+        }
+    return r;
+}
+Str ol_frame(bool chat, Sv text, bool done, Sv m) {
+    const auto dr = done ? JVal("stop") : JVal(nullptr);
+    return chat ? jk("model", m, "created_at", ts_now(), "message",
+                     R(jk("role", "assistant", "content", text, "images", nullptr)), "done", done,
+                     "done_reason", dr)
+                : jk("model", m, "created_at", ts_now(), "response", text, "done", done,
+                     "done_reason", dr);
+}
+Str ol_result(bool chat, Sv text, Opt<std::array<Sz, 3>> u, Sv m) {
+    auto out = ol_frame(chat, text, true, m);
+    out.pop_back();
+    const auto f = [&](Sz i) { return u ? ts((*u)[i]) : Str("null"); };
+    return cat(out, chat ? "" : R"(,"context":null)", R"(,"total_duration":)", f(0),
+               R"(,"load_duration":null,"prompt_eval_count":)", f(1),
+               R"(,"prompt_eval_duration":null,"eval_count":)", f(2), R"(,"eval_duration":null})"),
+           out;
+}
+Vec<BatchPrompt> build_ol_items(const CompletionTokenizer& tok, OlReq& q, BatchRequestId& id) {
+    if (q.chat) {
+        for (const auto& m : q.messages)
+            req(!has_w("root developer", get(*m.ordered_object(), "role")->string().value_or("")),
+                "Unexpected message role.");
+        q.prompt = tok.chat_template().render(
+            oo({"messages", std::move(q.messages), "add_generation_prompt", true}),
+            ChatInput::checkpoint_template);
     }
-    auto session = bind_session(input);
-    auto const registration = register_ids(input);
-    return {
-        [this, input = std::move(input), session = std::move(session),
-         registration](const Socket& connection, std::optional<int> slot) {
-            if (disconnected(connection)) {
+    if (get(q.options, "seed") != nullptr)
+        invalid("seed", "Pinned sampling parameters reject the seed keyword");
+    JObj sp{
+        {"max_new_tokens", 2048},
+    };
+    for (const auto* k : {
+             "temperature",
+             "top_p",
+             "top_k",
+             "num_predict",
+             "stop",
+             "presence_penalty",
+             "frequency_penalty",
+         })
+        if (const auto* v = get(q.options, k); v != nullptr) {
+            const Sv nm = k;
+            const auto b = nm == "stop" ? kNo : v->boolean();
+            sp.insert_or_assign(nm == "num_predict" ? "max_new_tokens" : k,
+                                b ? Val(static_cast<int>(*b)) : *v);
+        }
+    if (const auto* t = get(sp, "temperature"); t != nullptr)
+        if (const auto n = t->number(); n && 0 <= *n && *n < 1e-6)
+            sp.insert_or_assign("temperature", 1), sp.insert_or_assign("top_k", 1);
+    const bool bnd = !sp.at("max_new_tokens").is_null();
+    if (!bnd)
+        sp.insert_or_assign("max_new_tokens", 0);
+    GenerateInput in;
+    in.text = true, in.fields.emplace("text", std::move(q.prompt)),
+    in.fields.emplace("sampling_params", std::move(sp));
+    auto items = parse_generate_prompts(in, tok);
+    if (!bnd)
+        items[0].options.max_new_tokens =
+            static_cast<int>(tok.get().context_limit() - items[0].prompt.size());
+    return items[0].request_id = &id, items;
+}
+bool complete_ollama(const Socket& c, const BatchService& svc, Opt<int> slot,
+                     const CompletionTokenizer& tok, OlReq& q, BatchRequestId& id) {
+    EventStream s(c, EventStream::Format::ndjson);
+    if (disconnected(c))
+        return false;
+    try {
+        auto items = build_ol_items(tok, q, id);
+        if (q.stream && !s.start())
+            return false;
+        if (!slot)
+            throw(id.finish_abort(), std::runtime_error("Request aborted in waiting queue"));
+        const auto [t0, tk] = std::pair{Cl::now(), &tok.get()};
+        GenResp dec(items[0], *tk);
+        Sz em = 0;
+        BatchCallbacks cb([&] { return disconnected(c); }, {}, {}, {});
+        if (q.stream)
+            cb.on_output = [&](Sz, const DecoderResult& r, bool term) {
+                if (r.finish_reason == DecoderFinishReason::aborted)
+                    return false;
+                if (term)
+                    return s.write(ol_frame(q.chat, "", true, tk->model_name()));
+                const auto cur = dec.decode(r, false);
+                if (dec.sb && dec.sb->pending())
+                    return true;
+                const auto d = cur.substr(em);
+                return em = cur.size(), s.write(ol_frame(q.chat, d, false, tk->model_name()));
+            };
+        const auto res = svc.generate_batch(*slot, items, cb);
+        if (!res)
+            return false;
+        if (q.stream)
+            return s.end();
+        const auto& r = res->front();
+        completion_reason(items[0].options, r, r.matched_text_stop.has_value(), true,
+                          items[0].model_constraint != nullptr);
+        const auto ns = static_cast<Sz>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Cl::now() - t0).count());
+        return wjson(
+            c, kOk,
+            ol_result(q.chat, dec.decode(r, true),
+                      std::array<Sz, 3>{ns, items[0].prompt.size(), r.output_token_ids.size()},
+                      tk->model_name()));
+    } catch (const std::exception& e) {
+        std::cerr << "Ollama generation failed: " << e.what() << '\n';
+        return !s.last_ && !disconnected(c) && wjson(c, kErr, R"({"error":"Internal error"})");
+    }
+}
+}
+struct NativeGenerate {
+    struct Turn {
+        Vec<int> tokens;
+        Sz charged = 0;
+        bool complete = false;
+    };
+    struct Session {
+        Opt<double> timeout;
+        Cl::time_point last_admitted = Cl::now();
+        std::map<Str, Turn, std::less<>> turns;
+        bool closed = false;
+    };
+    struct STurn {
+        NativeGenerate* st;
+        std::shared_ptr<Session> sess;
+        Str id;
+        Vec<int> history;
+        std::shared_ptr<void> guard;
+        STurn(NativeGenerate& s, std::shared_ptr<Session> x, Str i)
+            : st(&s), sess(std::move(x)), id(std::move(i)) {
+        }
+        void reserve(const BatchPrompt& q) {
+            const Sz chg = q.prompt.size() + static_cast<Sz>(q.options.max_new_tokens);
+            const Lk lk(st->smx);
+            st->expire();
+            req(!sess->closed, "Session closed before turn admission"),
+                req(chg <= kMaxSessTok && st->stok <= kMaxSessTok - chg,
+                    "Native session token limit exceeded"),
+                req(!sess->turns.contains(id), "Duplicate turn rid within session");
+            sess->turns.emplace(id, Turn(q.prompt, chg, false)), sess->last_admitted = Cl::now(),
+                                                                 st->stok += chg;
+            guard = std::shared_ptr<void>(nullptr, [this](const void*) {
+                const Lk glk(st->smx);
+                if (const auto e = sess->turns.find(id);
+                    e != sess->turns.end() && !e->second.complete)
+                    st->stok -= e->second.charged, sess->turns.erase(e);
+            });
+        }
+        void finish(const DecoderResult& r) {
+            const Lk lk(st->smx);
+            if (!sess->closed) {
+                auto& t = sess->turns.at(id);
+                t.tokens.insert(t.tokens.end(), r.output_token_ids.begin(),
+                                r.output_token_ids.end()),
+                    t.complete = true;
+            }
+            guard.reset();
+        }
+    };
+    const BatchService* svc;
+    const CompletionTokenizer* tok;
+    bool ollama_root;
+    std::array<Path, 5> op;
+    std::mutex mx, smx;
+    std::map<Str, BatchRequestId*, std::less<>> ids;
+    U64 next_id = 1;
+    std::map<Str, std::shared_ptr<Session>, std::less<>> sessions;
+    Sz stok = 0;
+    NativeGenerate(const BatchService& s, const CompletionTokenizer& t)
+        : svc(&s), tok(&t), ollama_root(std::getenv("SGLANG_OLLAMA_ROOT_ROUTE") != nullptr),
+          op{
+              Path(renv("SGLANG_OLLAMA_ROOT_ROUTE", "/")),
+              Path(renv("SGLANG_OLLAMA_CHAT_ROUTE", "/api/chat")),
+              Path(renv("SGLANG_OLLAMA_GENERATE_ROUTE", "/api/generate")),
+              Path(renv("SGLANG_OLLAMA_TAGS_ROUTE", "/api/tags")),
+              Path(renv("SGLANG_OLLAMA_SHOW_ROUTE", "/api/show")),
+          } {
+    }
+    void close(Session& s) {
+        for (const auto& [id, t] : s.turns)
+            stok -= t.charged;
+        s.turns.clear(), s.closed = true;
+    }
+    void expire() {
+        const auto now = Cl::now();
+        for (auto it = sessions.begin(); it != sessions.end();)
+            if (auto& s = *it->second;
+                s.timeout &&
+                std::chrono::duration<double>(now - s.last_admitted).count() > *s.timeout)
+                close(s), it = sessions.erase(it);
+            else
+                ++it;
+    }
+    std::shared_ptr<RidVec> register_ids(const GenerateInput& in) {
+        auto rids = parse_rids(in);
+        auto reg = std::shared_ptr<RidVec>(new RidVec(), [this](RidVec* p) {
+            {
+                const Lk lk(mx);
+                for (const auto& it : *p)
+                    if (const auto e = ids.find(it->value); e != ids.end() && e->second == it.get())
+                        ids.erase(e);
+            }
+            delete p;
+        });
+        reg->reserve(rids.size());
+        const Lk lk(mx);
+        std::set<Str, std::less<>> norm;
+        for (auto& rid : rids) {
+            Str id;
+            if (rid)
+                req(!rid->empty() && !ids.contains(*rid) && !norm.contains(*rid),
+                    "Duplicate or empty /generate rid"),
+                    id = std::move(*rid);
+            else
+                while (id.empty() || ids.contains(id) || norm.contains(id))
+                    id = in.samples > 1 ? random_request_id("") : "gen-" + ts(next_id++);
+            auto e = std::make_unique<BatchRequestId>(id);
+            norm.insert(std::move(id)), ids.emplace(e->value, e.get()),
+                reg->push_back(std::move(e));
+        }
+        return reg;
+    }
+    std::shared_ptr<Session> bind_session(const GenerateInput& in) {
+        const auto* v = get(in.fields, "session_params");
+        if (!has_v(v))
+            return nullptr;
+        const auto* p = v->object();
+        if (p == nullptr || in.indexed())
+            fail(kBad, "Expected a session_params object for a single /generate request");
+        const auto id = s_fld(*p, "id", &Val::string);
+        if (!id)
+            fail(kBad, "Expected string session_params.id");
+        const Lk lk(smx);
+        expire();
+        const auto e = sessions.find(*id);
+        return chk(e != sessions.end(),
+                   "Invalid request: session id " + Str(*id) + " does not exist"),
+               e->second;
+    }
+    std::unique_ptr<STurn> begin_session(const GenerateInput& in, const Str& rid,
+                                         std::shared_ptr<Session> sess) {
+        const auto& p = *get(in.fields, "session_params")->object();
+        const auto [pid, off] =
+            std::pair{s_fld(p, "rid", &Val::string), s_int(p, "offset").value_or(0)};
+        req(!s_fld(p, "replace_err", &Val::boolean).value_or(false),
+            "Unsupported session_params.replace_err");
+        auto turn = std::make_unique<STurn>(*this, std::move(sess), rid);
+        const Lk lk(smx);
+        expire();
+        req(!turn->sess->closed, "Session closed before turn admission");
+        if (pid) {
+            const auto e = turn->sess->turns.find(*pid);
+            req(e != turn->sess->turns.end() && e->second.complete,
+                "Invalid session_params.rid: parent turn does not exist");
+            const auto& tk = e->second.tokens;
+            auto n = static_cast<I64>(tk.size());
+            if (off > 0)
+                n = std::min(n, off);
+            else if (off < 0)
+                n = std::max<I64>(0, n + off);
+            turn->history.assign(tk.begin(), tk.begin() + n);
+        }
+        return turn;
+    }
+};
+namespace {
+bool emit_gen(const Socket& c, const GenerateInput& in, const Vec<BatchPrompt>& items,
+              const Vec<DecoderResult>& res, const Tokenizer& tok, NativeGenerate::STurn* turn) {
+    if (in.indexed()) {
+        Vec<Str> o(items.size());
+        for (Sz i = 0; i < items.size(); ++i)
+            o[i] = GenResp(items[i], tok).frame(i, res[i], true);
+        return wjson(c, kOk, join_raw(o));
+    }
+    if (disconnected(c))
+        return false;
+    const auto o = GenResp(items[0], tok).frame({}, res.front(), true);
+    if (turn != nullptr)
+        turn->finish(res.front());
+    return wjson(c, kOk, o);
+}
+bool abort_gen(EventStream& s, const Socket& c, const GenerateInput& in,
+               const Vec<BatchPrompt>& items, const RidVec& rids, const Tokenizer& tok) {
+    for (const auto& r : rids)
+        r->finish_abort();
+    DecoderResult ab{};
+    ab.finish_reason = DecoderFinishReason::aborted;
+    if (!in.stream)
+        return emit_gen(c, in, items, Vec<DecoderResult>(items.size(), ab), tok, nullptr);
+    for (Sz i = 0; i < items.size(); ++i)
+        if (!s.write(GenResp(items[i], tok).frame(in.indexed() ? Opt<Sz>(i) : kNo, ab, true)))
+            return false;
+    return s.write("[DONE]") && s.end();
+}
+bool complete_generate(const Socket& c, const BatchService& svc, Opt<int> slot,
+                       const CompletionTokenizer& tok, const GenerateInput& in,
+                       Vec<BatchPrompt>& items, const RidVec& rids, NativeGenerate::STurn* turn) {
+    EventStream s(c);
+    if (disconnected(c))
+        return false;
+    try {
+        for (Sz i = 0; i < items.size(); ++i)
+            items[i].request_id = rids[i].get();
+        if (in.stream && !s.start())
+            return false;
+        if (!slot)
+            return abort_gen(s, c, in, items, rids, tok.get());
+        BatchCallbacks cb([&] { return disconnected(c); }, {}, {}, {});
+        Vec<GenResp> gs;
+        if (in.stream) {
+            gs.reserve(items.size());
+            for (const auto& it : items)
+                gs.emplace_back(it, tok.get());
+            cb.on_output = [&](Sz i, const DecoderResult& r, bool term) {
+                return s.write(gs[i].frame(in.indexed() ? Opt<Sz>(i) : kNo, r, term));
+            };
+        }
+        const auto res = svc.generate_batch(*slot, items, cb);
+        if (!res)
+            return false;
+        return in.stream ? (s.write("[DONE]") && s.end())
+                         : emit_gen(c, in, items, *res, tok.get(), turn);
+    } catch (const std::exception& e) {
+        return completion_failure(s, e, CompletionErrorFormat::native_generate), false;
+    }
+}
+}
+std::shared_ptr<NativeGenerate> make_native_generate(const BatchService& svc,
+                                                     const CompletionTokenizer& tok) {
+    return std::make_shared<NativeGenerate>(svc, tok);
+}
+QueuedGenerate ng_prepare(NativeGenerate& ng, Sv body) {
+    auto in = parse_generate_input(body);
+    req(in.data_parallel_rank < 0 ||
+            view(ng.tok->get().profile().tool_call_parser) == "deepseek_v41",
+        "Unsupported /generate field: data_parallel_rank");
+    chk(in.data_parallel_rank < ng.svc->config().dp_size, kBad,
+        "data_parallel_rank must identify a configured rank");
+    auto sess = ng.bind_session(in);
+    const auto reg = ng.register_ids(in);
+    return QueuedGenerate(
+        [st = &ng, in = std::move(in), sess = std::move(sess), reg](const Socket& c,
+                                                                    Opt<int> slot) {
+            if (disconnected(c))
                 return;
-            }
-            const auto& ids = registration->items;
-            auto turn = session ? begin_session(input, ids.front()->value, session) : nullptr;
-            auto items =
-                parse_generate_prompts(input, *tokenizer_, turn ? &turn->history : nullptr);
-            RecordTurn record;
-            if (turn && slot) {
+            auto turn = sess ? st->begin_session(in, reg->front()->value, sess) : nullptr;
+            auto items = parse_generate_prompts(in, *st->tok, turn ? &turn->history : nullptr);
+            if (turn && slot)
                 turn->reserve(items.front());
-                record = [&](const DecoderResult& result) { turn->finish(result); };
-            }
-            complete_generate(connection, *service_, slot, *tokenizer_, input, items, ids, record);
+            complete_generate(c, *st->svc, slot, *st->tok, in, items, *reg, turn.get());
         },
-        [registration] {
-            return std::all_of(registration->items.begin(), registration->items.end(),
-                               [](const auto& item) { return item->aborted_waiting(); });
-        },
-    };
+        [reg] { return all_of(*reg, [](const auto& it) { return it->aborted_waiting(); }); });
 }
-
-QueuedGenerate NativeGenerate::prepare_ollama(const Socket& connection, std::string_view body,
-                                              bool json_body, OllamaCompletion completion,
-                                              bool anthropic_errors) {
-    const auto invalid_request = [&](std::string_view message) {
-        constexpr std::string_view status = "400 Bad Request";
-        if (anthropic_errors) {
-            write_anthropic_error(connection, status, "invalid_request_error", message);
-        } else {
-            write_tokenization_error(connection, {status, "Bad Request", message});
-        }
-    };
-    OllamaRequest request;
-    try {
-        if (!json_body) {
-            throw std::invalid_argument("body: Input should be a valid dictionary");
-        }
-        request = parse_ollama_request(body, completion);
-    } catch (const std::invalid_argument& error) {
-        invalid_request(error.what());
-        return {};
-    } catch (const json::ParseError& error) {
-        invalid_request(error.what());
-        return {};
-    }
-    if (completion == OllamaCompletion::generate && request.prompt.empty()) {
-        const auto result =
-            ollama_result(completion, "", std::nullopt, tokenizer_->get().model_name());
-        if (!request.stream) {
-            write_json(connection, "200 OK", result);
-        } else {
-            EventStream stream(connection, EventStream::Format::ndjson);
-            if (stream.start() && stream.write(result)) {
-                stream.end();
-            }
-        }
-        return {};
-    }
-    auto const registration = register_ids(GenerateInput{});
-    return {
-        [this, request = std::move(request), registration](const Socket& socket,
-                                                           std::optional<int> slot) mutable {
-            complete_ollama(socket, *service_, slot, *tokenizer_, request, *registration->items[0]);
-        },
-        [registration] { return registration->items[0]->aborted_waiting(); },
-    };
-}
-
-void NativeGenerate::abort(const Socket& connection, std::string_view body) {
-    json::Value input;
-    try {
-        input = json::parse(body);
-    } catch (const json::ParseError&) {
-        throw std::invalid_argument("Expected a JSON object for /abort_request");
-    }
-    const auto* object = input.object();
-    if (object == nullptr) {
-        throw std::invalid_argument("Expected a JSON object for /abort_request");
-    }
-    const auto* rid = json::get(*object, "rid");
-    const auto* all = json::get(*object, "abort_all");
-    const auto name = (rid != nullptr) ? rid->string() : std::nullopt;
-    const auto abort_all = (all != nullptr) ? all->boolean() : std::optional<bool>(false);
-    if (((rid != nullptr) && !rid->is_null() && !name) || !abort_all) {
-        throw std::invalid_argument("Expected an optional rid string and an abort_all boolean");
-    }
-    bool changed = false;
+void ng_abort(NativeGenerate& ng, const Socket& c, Sv body) {
+    const auto in = pjson(body, "Expected a JSON object for /abort_request", json::ParseOptions{});
+    const auto& o = need_obj(in, "Expected a JSON object for /abort_request");
+    const auto [rid, all] = std::pair{get(o, "rid"), get(o, "abort_all")};
+    const auto nm = rid != nullptr ? rid->string() : kNo;
+    const auto aa = all != nullptr ? all->boolean() : Opt<bool>(false);
+    req((!has_v(rid) || nm.has_value()) && aa.has_value(),
+        "Expected an optional rid string and an abort_all boolean");
+    bool chg = false;
     {
-        const std::scoped_lock lock(mutex_);
-        const auto prefix = name.value_or("");
-        if (*abort_all) {
-            for (const auto& [id, request] : ids_) {
-                changed = request->abort() || changed;
-            }
-        } else if (!prefix.empty()) {
-            const auto exact = ids_.find(prefix);
-            if (exact != ids_.end() && exact->second->abort()) {
-                changed = true;
-                for (auto item = std::next(exact); item != ids_.end(); ++item) {
-                    if (std::string_view(item->first).substr(0, prefix.size()) != prefix) {
-                        break;
-                    }
-                    item->second->abort(true);
-                }
-            }
+        const Lk lk(ng.mx);
+        const auto pfx = nm.value_or("");
+        if (aa.value_or(false)) {
+            for (const auto& [id, r] : ng.ids)
+                chg = r->abort() || chg;
+        } else if (const auto ex = pfx.empty() ? ng.ids.end() : ng.ids.find(pfx);
+                   ex != ng.ids.end() && ex->second->abort()) {
+            chg = true;
+            for (auto it = std::next(ex); it != ng.ids.end() && Sv(it->first).starts_with(pfx);
+                 ++it)
+                it->second->abort(true);
         }
     }
-    if (changed) {
-        service_->notify_abort();
-    }
-    write_json(connection, "200 OK", "");
+    if (chg)
+        ng.svc->notify_abort();
+    wjson(c, kOk, "");
 }
-
-static void validate_constraint_source(SglangModelConstraintKindV1 type, std::string_view source) {
-    if (type != SGLANG_MODEL_JSON_SCHEMA) {
-        return;
-    }
+namespace {
+bool ng_session_impl(NativeGenerate& ng, const Socket& c, const HttpRequest& rq) {
+    if (rq.method != "GET" && rq.method != "POST")
+        return wmna(c, "GET, POST", rq.method == "HEAD");
+    const bool open = rq.route_path() == "/open_session";
+    Opt<Str> sid;
+    Opt<double> to;
+    bool streaming = false;
     try {
-        json::parse(source, json::ordered);
+        req(rq.body_is_json.value_or(true), "Expected a JSON session object");
+        const auto p = json::parse(rq.body, json::last_key_wins);
+        const auto& fs = need_obj(p, "Expected a JSON session object");
+        if (const auto id = s_fld(fs, "session_id", &Val::string))
+            sid = Str(*id);
+        if (!open)
+            req(sid.has_value(), "Expected string session_id");
+        else
+            req(s_int(fs, "capacity_of_str_len").has_value(),
+                "Expected integer capacity_of_str_len"),
+                streaming = s_fld(fs, "streaming", &Val::boolean).value_or(false),
+                to = s_fld(fs, "timeout", &Val::number),
+                req(!to || std::isfinite(*to), "Expected finite session timeout");
     } catch (const json::ParseError&) {
-        throw std::invalid_argument("sampling_params.json_schema must contain valid JSON");
+        return s_err(c, kUnp, "Expected a JSON session object");
+    } catch (const std::invalid_argument& e) {
+        return s_err(c, kUnp, e.what());
     }
+    if (streaming)
+        return s_err(
+            c, kBad,
+            "Streaming session opens are unsupported. Use stream: true on /generate for SSE.");
+    Sv err;
+    Str id = sid.value_or("");
+    {
+        const Lk lk(ng.smx);
+        ng.expire();
+        if (!open) {
+            if (const auto ex = ng.sessions.find(id); ex != ng.sessions.end())
+                ng.close(*ex->second), ng.sessions.erase(ex);
+        } else if (sid && ng.sessions.contains(*sid)) {
+            err = "Failed to open the session. Check if a session with the same id is still open.";
+        } else if (ng.sessions.size() >= kMaxSess || (sid && sid->size() > 256)) {
+            err = "Native session limit exceeded";
+        } else {
+            while (!sid && (id.empty() || ng.sessions.contains(id)))
+                id = random_request_id("");
+            auto sess = std::make_shared<NativeGenerate::Session>();
+            sess->timeout = to, ng.sessions.emplace(id, std::move(sess));
+        }
+    }
+    if (!open)
+        return wraw(c, kOk, "");
+    return !err.empty() ? s_err(c, kBad, err) : wjson(c, kOk, qstr(id));
 }
-
-ModelConstraint generate_constraint(const json::Object& sampling, const Tokenizer& tokenizer,
-                                    const DecoderOptions& options) {
-    std::string_view kind;
-    std::string_view source;
-    for (const std::string_view field : {"regex", "json_schema", "ebnf"}) {
-        const auto* value = json::get(sampling, field);
-        if (value == nullptr || value->is_null()) {
-            continue;
-        }
-        const auto text = value->string();
-        if (!text) {
-            const auto name = field == "regex" ? "regex" : "sampling_params." + std::string(field);
-            throw std::invalid_argument(name + " must be a string");
-        }
-        if (text->empty()) {
-            continue;
-        }
-        if (!kind.empty()) {
-            throw std::invalid_argument("Use one of sampling_params.regex, "
-                                        "sampling_params.json_schema and sampling_params.ebnf");
-        }
-        kind = field;
-        source = *text;
+}
+void ng_session(NativeGenerate& ng, const Socket& c, const HttpRequest& rq) {
+    ng_session_impl(ng, c, rq);
+}
+bool ollama_overrides_count(const NativeGenerate& d, Sv p) {
+    return d.op[1].matches(p) || d.op[2].matches(p) || d.op[4].matches(p);
+}
+QueuedGenerate ollama_prepare(NativeGenerate& d, const Socket& c, const HttpRequest& r,
+                              OllamaRoute route) {
+    const bool chat = route == OllamaRoute::chat;
+    const bool ae = chat && r.route_path().starts_with("/v1/messages");
+    OlReq q;
+    try {
+        req(r.body_is_json.value_or(!chat), "body: Input should be a valid dictionary");
+        q = parse_ol(r.body, chat);
+    } catch (const std::exception& e) {
+        return ae ? want(c, kBad, "invalid_request_error", e.what())
+                  : wtok(c, ProtocolError(kBad, "Bad Request", e.what())),
+               QueuedGenerate{};
     }
-    if (kind.empty()) {
+    if (!chat && q.prompt.empty()) {
+        const auto res = ol_result(false, "", kNo, d.tok->get().model_name());
+        if (!q.stream)
+            wjson(c, kOk, res);
+        else if (EventStream s(c, EventStream::Format::ndjson); s.start() && s.write(res))
+            s.end();
         return {};
     }
-    const auto name = kind == "json_schema" ? "JSON Schema" : kind;
-    const auto* stops = json::get(sampling, "stop_token_ids");
-    if (options.ignore_eos || (stops != nullptr && !stops->is_null())) {
-        throw std::invalid_argument(std::string(name) +
-                                    " requires model EOS stops without stop_token_ids overrides");
-    }
-    auto type = SGLANG_MODEL_EBNF;
-    if (kind == "json_schema") {
-        type = SGLANG_MODEL_JSON_SCHEMA;
-    } else if (kind == "regex") {
-        type = SGLANG_MODEL_REGEX;
-    }
-    validate_constraint_source(type, source);
-    auto constraint = tokenizer.compile_constraint(type, source);
-    if (options.max_new_tokens < tokenizer.minimum_tokens(constraint)) {
-        const auto target = kind == "ebnf" ? "an ebnf choice" : "the " + std::string(name);
-        throw std::invalid_argument("max_new_tokens cannot complete " + target);
-    }
-    return constraint;
+    const auto reg = d.register_ids(GenerateInput());
+    const std::shared_ptr<BatchRequestId> id(reg, (*reg)[0].get());
+    return QueuedGenerate(
+        [svc = d.svc, tok = d.tok, q = std::move(q), id](const Socket& s, Opt<int> slot) mutable {
+            complete_ollama(s, *svc, slot, *tok, q, *id);
+        },
+        [id] { return id->aborted_waiting(); });
 }
-
-std::size_t GenerateInput::item_count() const {
+OllamaRoute ollama_respond_exact(const NativeGenerate& d, const Socket& c, const HttpRequest& r,
+                                 bool later_full, Sv earlier_allow) {
+    const bool head = r.method == "HEAD";
+    const std::array<bool, 5> m{
+        d.op[0].matches(r.path), d.op[1].matches(r.path), d.op[2].matches(r.path),
+        d.op[3].matches(r.path), d.op[4].matches(r.path),
+    };
+    Sv allow;
+    if (m[0])
+        allow = "HEAD";
+    else if (m[1] || m[2] || m[4])
+        allow = "POST";
+    else if (m[3])
+        allow = "GET";
+    if (m[0] && (head || r.method == "GET"))
+        return wjson(c, kOk, d.ollama_root ? R"("Ollama is running")" : R"("SGLang is running")",
+                     head),
+               OllamaRoute::responded;
+    if (r.method == "POST" && (m[1] || m[2]))
+        return m[1] ? OllamaRoute::chat : OllamaRoute::generate;
+    if (m[3] && r.method == "GET") {
+        const auto mn = d.tok->get().model_name();
+        const auto det = jk("format", "sglang", "family", tail(mn), "parameter_size", "unknown");
+        return wjson(
+                   c, kOk,
+                   R"({"models":[)" +
+                       jk("name", mn, "model", mn, "modified_at", ts_now(), "size", 0, "digest",
+                          "sha256:sglang0000000000000000000000000000000000000000000000000000000000",
+                          "details", R(det)) +
+                       "]}"),
+               OllamaRoute::responded;
+    }
+    if (m[4] && r.method == "POST")
+        return do_show(c, r, d.tok->get().context_limit()), OllamaRoute::responded;
+    if (!later_full && !allow.empty())
+        return wmna(c, earlier_allow.empty() ? allow : earlier_allow, head), OllamaRoute::responded;
+    return OllamaRoute::unmatched;
+}
+bool ollama_respond_unmatched(const NativeGenerate& d, const Socket& c, const HttpRequest& r) {
+    const Sv p = r.path;
+    Str ext;
+    if (!p.empty() && p != "/") {
+        const Sv alt = p.back() == '/' ? salt(p) : Sv(ext = Str(p) + '/');
+        const auto mp = matchable_route_path(alt);
+        if (!alt.empty() && any_of(d.op, [&](const Path& x) { return x.hit(mp); }))
+            return wred(c, r, alt);
+    }
+    const auto base = matchable_route_path(salt(p));
+    return (p == "/" || base.empty() ||
+            has_w("/api/chat /api/generate /api/tags /api/show", base)) &&
+           wjson(c, "404 Not Found", R"({"detail":"Not Found"})", r.method == "HEAD");
+}
+Sz GenerateInput::item_count() const {
     return count * samples;
 }
-
 bool GenerateInput::indexed() const {
     return batch || samples > 1;
 }
-
-GenerateInput parse_generate_input(std::string_view body) {
-    json::Value parsed;
-    try {
-        parsed = json::parse(body, native_generate_json);
-    } catch (const json::ParseError&) {
-        throw HttpError("400 Bad Request", "Invalid JSON request body");
-    }
-    auto* object = parsed.object();
-    if (object == nullptr) {
-        throw HttpError("400 Bad Request", "Expected a JSON object for /generate");
-    }
-    validate_generate_fields(*object);
-    GenerateInput input;
-    if (const auto* stream = json::get(*object, "stream");
-        stream != nullptr && !stream->is_null()) {
-        if (const auto enabled = stream->boolean()) {
-            input.stream = *enabled;
-        } else {
-            throw std::invalid_argument("Expected boolean stream");
-        }
-    }
-    input.data_parallel_rank = parse_data_parallel_rank(*object);
-    const auto* text = json::get(*object, "text");
-    const auto* ids = json::get(*object, "input_ids");
-    const bool has_text = (text != nullptr) && !text->is_null();
-    const bool has_ids = (ids != nullptr) && !ids->is_null();
-    if (has_text == has_ids) {
-        throw HttpError("400 Bad Request", "Provide exactly one of text or input_ids");
-    }
-    const auto* list = (has_text ? text : ids)->array();
-    input.text = has_text;
-    input.batch =
-        (list != nullptr) && (has_text || (!list->empty() && (list->front().array() != nullptr)));
-    if (input.batch) {
-        if (list->empty() || list->size() > decoder_batch_max_lanes) {
-            throw HttpError("400 Bad Request", "Expected 1 to 32 /generate batch items");
-        }
-        input.count = list->size();
-    }
-    input.fields = std::move(*object);
-    const auto* params = json::get(input.fields, "sampling_params");
-    const auto* param_list = generate_parameter_list(params, input.count, false);
-    input.samples = generate_sample_count(input, param_list);
-    if ((param_list != nullptr) && !input.indexed()) {
-        throw HttpError("400 Bad Request", "Expected one sampling_params object");
-    }
-    return input;
-}
-
-int parse_data_parallel_rank(const json::Object& object) {
-    const auto* value = json::get(object, "data_parallel_rank");
-    if (value == nullptr || value->is_null()) {
+int parse_data_parallel_rank(const JObj& o) {
+    const auto* v = get(o, "data_parallel_rank");
+    if (!has_v(v))
         return -1;
-    }
-    const auto rank = value->unsigned_integer();
-    if (!rank || *rank > static_cast<unsigned>(std::numeric_limits<int>::max())) {
-        throw HttpError("400 Bad Request", "data_parallel_rank must be a nonnegative integer");
-    }
-    return static_cast<int>(*rank);
+    const auto r = v->unsigned_integer();
+    if (!r || *r > static_cast<unsigned>(std::numeric_limits<int>::max()))
+        fail(kBad, "data_parallel_rank must be a nonnegative integer");
+    return static_cast<int>(*r);
 }
-
-const json::Array* generate_parameter_list(const json::Value* value, std::size_t count,
-                                           bool strings) {
-    const auto* list = (value != nullptr) ? value->array() : nullptr;
-    if ((list != nullptr) &&
-        (list->size() != count || std::any_of(list->begin(), list->end(), [&](const auto& item) {
-             return strings ? !item.string() : !item.object();
-         }))) {
-        throw HttpError("400 Bad Request",
-                        strings ? "Expected one cache_salt string per batch item"
-                                : "Expected one sampling_params object per batch item");
-    }
-    return list;
+const Arr* generate_parameter_list(const Val* v, Sz n, bool str) {
+    const auto* ls = v != nullptr ? v->array() : nullptr;
+    chk(ls == nullptr || (ls->size() == n && all_of(*ls,
+                                                    [&](const auto& it) {
+                                                        return str ? it.string().has_value()
+                                                                   : it.object() != nullptr;
+                                                    })),
+        kBad,
+        str ? "Expected one cache_salt string per batch item"
+            : "Expected one sampling_params object per batch item");
+    return ls;
 }
-
-std::size_t generate_sample_count(const GenerateInput& input, const json::Array* params) {
-    const auto read_count = [](const json::Value* params) -> std::size_t {
-        const auto* object = params ? params->object() : nullptr;
-        const auto* value = object ? json::get(*object, "n") : nullptr;
-        if (!value || value->is_null()) {
-            return 1;
-        }
-        const auto count = value->unsigned_integer();
-        if (!count || *count == 0 || *count > decoder_batch_max_lanes) {
-            throw std::invalid_argument("Expected an integer sampling_params.n in [1, 32]");
-        }
-        return static_cast<std::size_t>(*count);
-    };
-    const auto samples = read_count(
-        (params != nullptr) ? &params->front() : json::get(input.fields, "sampling_params"));
-    if ((params != nullptr) && std::any_of(params->begin(), params->end(), [&](const auto& item) {
-            return read_count(&item) != samples;
-        })) {
-        throw std::invalid_argument("sampling_params.n must be the same for all batch items");
-    }
-    if (samples > decoder_batch_max_lanes / input.count) {
-        throw std::invalid_argument("Expanded /generate batch must have at most 32 items");
-    }
-    if (samples > 1) {
-        for (const auto* key : {"return_logprob", "logprob_start_len", "top_logprobs_num"}) {
-            const auto* value = json::get(input.fields, key);
-            if ((value != nullptr) && (value->array() != nullptr)) {
-                throw std::invalid_argument(std::string(key) + " must be scalar when n > 1");
-            }
-        }
-    }
-    return samples;
-}
-
 }

@@ -12,7 +12,21 @@ Build from a pinned source identity with an [isolated build](isolated-builds.md)
 
 Keep a package's headers, implementation, docs and tests with the package. Verify each new C ABI at its production call site as well as through its package check. When splitting a capability, account for dependency order, ownership of borrowed values and device resources, and a drain with work still in flight. The checkpoint and benchmark instructions apply to the assembled Qwen serving graph. [Package map](plugins.md#responsibilities-and-sources-of-truth) · [Qwen serving guide](../packages/model-qwen/docs/serving.md)
 
+### DeepSeek production dependencies
+
+Build DeepSeek model and operator code from maintained C++ and CUDA sources in the existing plugin composition. Use pinned CUTLASS and CuTe C++ headers where needed. Keep required license notices with derived code. [Dependency lesson](lessons.md#l019--native-serving-hid-build-and-link-dependencies)
+
+Qualify the production dependency boundary with a clean, independent build and install. Record configure and build inputs, tool invocations, and package and link dependencies. Inspect the installed server and plugin libraries for their resolved dependencies. Start the installed composition and exercise its public entry points. Keep the benchmark client and vLLM oracle in their separate environments. [Isolated builds](isolated-builds.md) · [DeepSeek serving guide](../packages/model-deepseek-v41/docs/README.md) · [Reference environment](deepseek-v41-agentx.md#start-the-reference-arm)
+
 ## Constraints and failure behavior
+
+### Repository fixtures
+
+Keep maintained fixtures, including the four `compact-c16.*.sqlite` databases, in the repository-root `fixtures/` directory.
+Track regular fixture files by default up to and including 25 MiB (26,214,400 bytes) per file. [Fixture directory](../fixtures/)
+
+Keep larger fixtures local. You can exclude a directory of local fixtures through Git's `info/exclude` file.
+Write temporary raw output to ignored `artifacts/`.
 
 ### Native header placement
 

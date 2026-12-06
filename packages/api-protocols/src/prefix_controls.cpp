@@ -451,7 +451,7 @@ bool ConnectionQueue::serve_get_control(const Socket& connection, std::string_vi
         write_models(connection, model_);
         return true;
     }
-    if (prefix_controls_ && path == "/metrics") {
+    if (path == "/metrics" && (prefix_controls_ || service_.config().dp_size > 1)) {
         int running = 0;
         std::size_t pending = 0;
         {
@@ -506,19 +506,21 @@ void ConnectionQueue::reject_control() const {
 }
 
 NativeRoute ConnectionQueue::native_route(RouteTarget target) const {
-    return match_native_route(target, {
-                                          .responses = static_cast<bool>(responses_),
-                                          .session_control = session_control_ != nullptr,
-                                          .generate = static_cast<bool>(generate_),
-                                          .tokenize = static_cast<bool>(tokenize_),
-                                          .messages = static_cast<bool>(messages_),
-                                          .decisions = static_cast<bool>(decisions_),
-                                          .model_info = !model_info_.empty(),
-                                          .prefix_controls = prefix_controls_,
-                                          .abort = static_cast<bool>(abort_),
-                                          .score = static_cast<bool>(score_),
-                                          .server_info = static_cast<bool>(server_info_),
-                                      });
+    return match_native_route(target,
+                              {
+                                  .responses = static_cast<bool>(responses_),
+                                  .session_control = session_control_ != nullptr,
+                                  .generate = static_cast<bool>(generate_),
+                                  .tokenize = static_cast<bool>(tokenize_),
+                                  .messages = static_cast<bool>(messages_),
+                                  .decisions = static_cast<bool>(decisions_),
+                                  .model_info = !model_info_.empty(),
+                                  .prefix_controls = prefix_controls_,
+                                  .metrics = prefix_controls_ || service_.config().dp_size > 1,
+                                  .abort = static_cast<bool>(abort_),
+                                  .score = static_cast<bool>(score_),
+                                  .server_info = static_cast<bool>(server_info_),
+                              });
 }
 
 bool ConnectionQueue::route_discovery(Socket& connection, HttpRequest& request,
@@ -566,7 +568,8 @@ bool ConnectionQueue::route_local(Socket& connection, HttpRequest& request) {
         discard_disconnected();
         const LoadSnapshot snapshot{running_, pending_.size(), capacity_, accelerator_};
         lock.unlock();
-        write_loads(connection, request, snapshot);
+        const auto dep = service_.config().dp_size > 1 ? service_.metrics().dep : std::nullopt;
+        write_loads(connection, request, snapshot, dep ? &*dep : nullptr);
         return true;
     }
     if (path == separate_reasoning_route || path == parse_function_call_route) {
@@ -956,7 +959,8 @@ ServingConnections::ServingConnections(
     const BatchScore& score, const OllamaDiscovery* discovery, const BatchMessages& messages,
     const BatchResponses& responses, ResponseStore* response_store, const BatchDecisions& decisions,
     std::string_view accelerator, NativeGenerate* session_control, const Tokenizer& model) {
-    if (max_active < 1 || max_active > decoder_batch_max_lanes) {
+    const auto capacity_limit = decoder_batch_max_lanes * service.config().dp_size;
+    if (max_active < 1 || max_active > capacity_limit) {
         throw std::invalid_argument("Invalid HTTP completion capacity");
     }
     state_ = std::make_unique<State>(service, max_active, complete, health, prefix_controls,

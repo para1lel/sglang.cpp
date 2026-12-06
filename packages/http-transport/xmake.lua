@@ -9,6 +9,9 @@ target("sglang-http-transport")
     add_syslinks("pthread")
     add_includedirs("include", "../service-control/include", "../telemetry/include")
     add_headerfiles("include/(sglang/http_transport.h)")
+    if has_config("deepseek-v41") then
+        add_defines("SGLANG_HTTP_DEEPSEEK_V41")
+    end
     add_files("src/http.cpp", "src/http_control.cpp")
 target_end()
 

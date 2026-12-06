@@ -1,4 +1,5 @@
 #include "sglang/server/model_client.h"
+#include "sglang/server/json_options.h"
 #include "sglang/server/native_generate.h"
 #include "sglang/server/http.h"
 #include "sglang/server/ollama_generate.h"
@@ -9,11 +10,28 @@
 #include <algorithm>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <set>
 
 namespace sglang::server {
 namespace {
+
+void validate_generate_fields(const json::Object& object) {
+    for (const auto& [key, value] : object) {
+        if (key == "text" || key == "input_ids" || key == "sampling_params" || key == "stream" ||
+            key == "cache_salt" || key == "rid" || key == "session_params" ||
+            key == "return_logprob" || key == "logprob_start_len" || key == "top_logprobs_num" ||
+            key == "return_text_in_logprobs" || key == "data_parallel_rank") {
+            continue;
+        }
+        if ((key == "return_routed_experts" && (value.is_null() || value.boolean() == false)) ||
+            ((key == "lora_path" || key == "token_ids_logprob") && value.is_null())) {
+            continue;
+        }
+        throw std::invalid_argument("Unsupported /generate field: " + key);
+    }
+}
 
 std::string_view finish_type(const DecoderResult& result, const BatchPrompt& request) {
     return completion_reason(request.options, result, result.matched_text_stop.has_value(), true,
@@ -160,6 +178,11 @@ std::string GenerateResponse::body(const std::vector<int>& ids, const DecoderRes
     if ((result != nullptr) && include_cached) {
         output += R"(,"cached_tokens":)" + std::to_string(result->cached_prompt_tokens);
     }
+    if (terminal && view(tokenizer_->profile().tool_call_parser) == "deepseek_v41") {
+        output += R"(,"mtp_drafted_tokens":)" + std::to_string(result->mtp_drafted_tokens);
+        output += R"(,"mtp_accepted_tokens":)" + std::to_string(result->mtp_accepted_tokens);
+        output += R"(,"mtp_rounds":)" + std::to_string(result->mtp_rounds);
+    }
     if ((result != nullptr) && request_->options.generated_top_logprobs >= 0) {
         append_logprobs(output, *request_, *tokenizer_, *result);
     }
@@ -238,7 +261,8 @@ void complete_single(const Socket& connection, EventStream& stream, const BatchS
     callbacks.buffer_decode_output = streaming;
     const auto result = service.generate(slot, request.prompt, request.options, callbacks, {}, 0,
                                          request.request_id, request.model_constraint,
-                                         make_native_text_stop(request.text_stops));
+                                         make_native_text_stop(request.text_stops),
+                                         request.data_parallel_rank, request.session_id);
     if (result.finish_reason == DecoderFinishReason::cancelled || disconnected(connection)) {
         return;
     }
@@ -580,6 +604,13 @@ NativeGenerate::register_ids(const GenerateInput& input) {
 
 QueuedGenerate NativeGenerate::prepare(std::string_view body) {
     auto input = parse_generate_input(body);
+    if (input.data_parallel_rank >= 0 &&
+        view(tokenizer_->get().profile().tool_call_parser) != "deepseek_v41") {
+        throw std::invalid_argument("Unsupported /generate field: data_parallel_rank");
+    }
+    if (input.data_parallel_rank >= service_->config().dp_size) {
+        throw HttpError("400 Bad Request", "data_parallel_rank must identify a configured rank");
+    }
     auto session = bind_session(input);
     auto const registration = register_ids(input);
     return {
@@ -755,6 +786,75 @@ ModelConstraint generate_constraint(const json::Object& sampling, const Tokenize
         throw std::invalid_argument("max_new_tokens cannot complete " + target);
     }
     return constraint;
+}
+
+std::size_t GenerateInput::item_count() const {
+    return count * samples;
+}
+
+bool GenerateInput::indexed() const {
+    return batch || samples > 1;
+}
+
+GenerateInput parse_generate_input(std::string_view body) {
+    json::Value parsed;
+    try {
+        parsed = json::parse(body, native_generate_json);
+    } catch (const json::ParseError&) {
+        throw HttpError("400 Bad Request", "Invalid JSON request body");
+    }
+    auto* object = parsed.object();
+    if (object == nullptr) {
+        throw HttpError("400 Bad Request", "Expected a JSON object for /generate");
+    }
+    validate_generate_fields(*object);
+    GenerateInput input;
+    if (const auto* stream = json::get(*object, "stream");
+        stream != nullptr && !stream->is_null()) {
+        if (const auto enabled = stream->boolean()) {
+            input.stream = *enabled;
+        } else {
+            throw std::invalid_argument("Expected boolean stream");
+        }
+    }
+    input.data_parallel_rank = parse_data_parallel_rank(*object);
+    const auto* text = json::get(*object, "text");
+    const auto* ids = json::get(*object, "input_ids");
+    const bool has_text = (text != nullptr) && !text->is_null();
+    const bool has_ids = (ids != nullptr) && !ids->is_null();
+    if (has_text == has_ids) {
+        throw HttpError("400 Bad Request", "Provide exactly one of text or input_ids");
+    }
+    const auto* list = (has_text ? text : ids)->array();
+    input.text = has_text;
+    input.batch =
+        (list != nullptr) && (has_text || (!list->empty() && (list->front().array() != nullptr)));
+    if (input.batch) {
+        if (list->empty() || list->size() > decoder_batch_max_lanes) {
+            throw HttpError("400 Bad Request", "Expected 1 to 32 /generate batch items");
+        }
+        input.count = list->size();
+    }
+    input.fields = std::move(*object);
+    const auto* params = json::get(input.fields, "sampling_params");
+    const auto* param_list = generate_parameter_list(params, input.count, false);
+    input.samples = generate_sample_count(input, param_list);
+    if ((param_list != nullptr) && !input.indexed()) {
+        throw HttpError("400 Bad Request", "Expected one sampling_params object");
+    }
+    return input;
+}
+
+int parse_data_parallel_rank(const json::Object& object) {
+    const auto* value = json::get(object, "data_parallel_rank");
+    if (value == nullptr || value->is_null()) {
+        return -1;
+    }
+    const auto rank = value->unsigned_integer();
+    if (!rank || *rank > static_cast<unsigned>(std::numeric_limits<int>::max())) {
+        throw HttpError("400 Bad Request", "data_parallel_rank must be a nonnegative integer");
+    }
+    return static_cast<int>(*rank);
 }
 
 const json::Array* generate_parameter_list(const json::Value* value, std::size_t count,

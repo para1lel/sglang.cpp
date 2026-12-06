@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import pytest
 from test_gate_contract import (
     FIXTURE_AUTHOR,
+    ROOT,
     GateRepository,
     assert_header_rejected,
     assert_passed,
@@ -356,6 +357,33 @@ def test_formatted_native_source_controls(tmp_path: Path, path: str) -> None:
         assert case.forbidden not in output
 
 
+def test_native_deepseek_uses_canonical_cuda_headers(tmp_path: Path) -> None:
+    package = "packages/model-deepseek-v41"
+    recipe = "core/cutlass.lua"
+    header = "sglang/native_probe.cuh"
+    repo = seed_repository(
+        tmp_path,
+        {
+            recipe: (ROOT / recipe).read_text(encoding="utf-8"),
+            f"{package}/include/{header}": "#pragma once\n"
+            "#include <cutlass/cutlass.h>\n"
+            "#include <nccl.h>\n"
+            "ncclResult_t communicator_status(cutlass::Status status);\n",
+        },
+        style=True,
+    )
+    source = (
+        f'#include "{header}"\n'
+        "#if defined(__CUDA_ARCH__) && !defined(__CUDA_ARCH_FEAT_SM100_ALL)\n"
+        "#error Native DeepSeek CUDA sources require sm_100a\n"
+        "#endif\n"
+        "ncclResult_t communicator_status(cutlass::Status status) {\n"
+        "    return status == cutlass::Status::kSuccess ? ncclSuccess : ncclInvalidArgument;\n"
+        "}\n"
+    )
+    assert_passed(repo.formatted_hook(f"{package}/src/wide_mhc.cu", source))
+
+
 def test_staged_hook_rejects_head_advance_during_change_selection(tmp_path: Path) -> None:
     repo = seed_repository(tmp_path / "source", {"probe.py": "value = 0\n"})
     original = repo.git("rev-parse", "HEAD").strip()
@@ -389,6 +417,34 @@ def test_staged_hook_rejects_head_advance_during_change_selection(tmp_path: Path
 
     assert_rejected(repo.hook(host_root=host), "HEAD changed during verification")
     assert repo.git("rev-parse", "HEAD").strip() == advanced
+
+
+def test_fixture_size_limit_uses_selected_blob(tmp_path: Path) -> None:
+    repo = seed_repository(tmp_path)
+    selected = repo.alternate(relative=True)
+    name = "fixtures/nested/payload.bin"
+    limit = 25 * 1024 * 1024
+    repo.write(name, "")
+    path = repo.root / name
+    with path.open("r+b") as fixture:
+        fixture.truncate(limit)
+    selected.git("add", "--", name)
+    with path.open("r+b") as fixture:
+        fixture.truncate(limit + 1)
+    repo.git("add", "--", name)
+    repo.write(name, "local replacement")
+
+    assert_passed(selected.hook())
+    assert_rejected(repo.hook(), f"{name}:", "25 MiB", stderr_only=True)
+
+
+def test_staged_sqlite_requires_root_fixture_directory(tmp_path: Path) -> None:
+    name = "fixtures/nested/capture.sqlite"
+    repo = seed_repository(tmp_path, {name: "data"})
+    wrong_directory = "nested/fixtures/capture.sqlite"
+    (repo.root / wrong_directory).parent.mkdir(parents=True)
+    repo.git("mv", "--", name, wrong_directory)
+    assert_rejected(repo.hook(), f"{wrong_directory}:", "Stage SQLite files", stderr_only=True)
 
 
 def plugin_at_line_limit(name: str) -> dict[str, str]:

@@ -5,9 +5,11 @@
 #include "sglang/tokenizer/unicode.h"
 #include "sglang/utf8.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -19,14 +21,53 @@
 namespace sglang {
 namespace {
 
-constexpr TokenId mapped_vocab_size = model::qwen_tokenizer_mapped_vocab;
+struct Profile {
+    std::size_t file_size;
+    std::string_view sha256;
+    TokenId vocab_size;
+    TokenId mapped_vocab_size;
+    std::span<const TokenId> eos_ids;
+    std::string_view added_starts;
+    decltype(&tokenizer::split_pieces) split;
+};
 
-json::Value read_checkpoint(const std::filesystem::path& path) {
+const Profile& profile_for(TokenizerProfile profile) {
+    static constexpr std::array qwen_eos{end_of_text, end_of_message};
+    static constexpr std::array<TokenId, 1> deepseek_eos{1};
+    static constexpr TokenId deepseek_vocab_size = 129280;
+    static constexpr Profile qwen{
+        model::qwen_tokenizer_size,
+        model::qwen_tokenizer_sha256,
+        model_vocab_size,
+        model::qwen_tokenizer_mapped_vocab,
+        qwen_eos,
+        "<",
+        tokenizer::split_pieces,
+    };
+    static constexpr Profile deepseek_v41{
+        6367257,
+        "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+        deepseek_vocab_size,
+        deepseek_vocab_size,
+        deepseek_eos,
+        "<\xef",
+        tokenizer::split_deepseek_v41_pieces,
+    };
+    switch (profile) {
+    case TokenizerProfile::qwen:
+        return qwen;
+    case TokenizerProfile::deepseek_v41:
+        return deepseek_v41;
+    }
+    throw std::invalid_argument("Unknown tokenizer profile");
+}
+
+json::Value read_checkpoint(const std::filesystem::path& path, const Profile& profile) {
     std::ifstream input(path, std::ios::binary);
-    std::string bytes(model::qwen_tokenizer_size, '\0');
+    std::string bytes(profile.file_size, '\0');
     if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
         input.peek() != std::char_traits<char>::eof() || input.bad() ||
-        tokenizer::sha256(bytes) != model::qwen_tokenizer_sha256) {
+        tokenizer::sha256(bytes) != profile.sha256) {
         throw std::runtime_error("Cannot read pinned tokenizer.json or SHA-256 differs");
     }
     return json::parse(bytes);
@@ -67,12 +108,13 @@ struct Tokenizer::Model {
         TokenId result{};
     };
 
-    explicit Model(const json::Object& root);
+    Model(const json::Object& root, const Profile& settings);
     std::size_t merge_slot(std::uint64_t key) const;
     void bpe(std::string_view bytes, std::vector<TokenId>& output, std::size_t limit) const;
 
-    std::vector<std::string> pieces{mapped_vocab_size};
-    std::array<bool, mapped_vocab_size - checkpoint_base_vocab_size> special{};
+    const Profile& profile;
+    std::vector<std::string> pieces;
+    std::vector<bool> special;
     std::array<TokenId, 256> byte_ids{};
     std::vector<TokenId> added;
     std::vector<Merge> merges;
@@ -80,7 +122,16 @@ struct Tokenizer::Model {
     mutable std::unordered_multimap<std::string_view, TokenId> piece_index;
 };
 
-Tokenizer::Model::Model(const json::Object& root) {
+Tokenizer::Model::Model(const json::Object& root, const Profile& settings)
+    : profile(settings), pieces(profile.mapped_vocab_size), special(profile.mapped_vocab_size) {
+    for (const auto& value : *root.at("added_tokens").array()) {
+        const auto& entry = *value.object();
+        const auto id = static_cast<TokenId>(required(entry.at("id").unsigned_integer()));
+        special[id] = required(entry.at("special").boolean());
+        pieces[id] = required(entry.at("content").string());
+        added.push_back(id);
+    }
+    std::ranges::sort(added, {}, [&](TokenId id) -> std::string_view { return pieces[id]; });
     const auto inverse = inverse_alphabet();
     const auto& model = *root.at("model").object();
     const auto& vocab = *model.at("vocab").object();
@@ -90,19 +141,15 @@ Tokenizer::Model::Model(const json::Object& root) {
         const auto id = static_cast<TokenId>(required(value.unsigned_integer()));
         ids.emplace(text, id);
         auto& bytes = pieces[id];
+        if (!bytes.empty()) {
+            continue;
+        }
         for (const auto scalar : read_utf8(text)) {
             bytes.push_back(static_cast<char>(inverse.at(scalar)));
         }
         if (bytes.size() == 1) {
             byte_ids[static_cast<unsigned char>(bytes.front())] = id;
         }
-    }
-    for (const auto& value : *root.at("added_tokens").array()) {
-        const auto& entry = *value.object();
-        const auto id = static_cast<TokenId>(required(entry.at("id").unsigned_integer()));
-        special[id - checkpoint_base_vocab_size] = required(entry.at("special").boolean());
-        pieces[id] = required(entry.at("content").string());
-        added.push_back(id);
     }
     const auto& rules = *model.at("merges").array();
     merges.resize(std::bit_ceil(rules.size() * 2));
@@ -197,32 +244,59 @@ void Tokenizer::Model::bpe(std::string_view bytes, std::vector<TokenId>& output,
     }
 }
 
-Tokenizer::Tokenizer(const std::filesystem::path& path)
-    : model_(std::make_unique<Model>(*read_checkpoint(path).object())) {
+Tokenizer::Tokenizer(const std::filesystem::path& path) : Tokenizer(path, TokenizerProfile::qwen) {
+}
+
+Tokenizer::Tokenizer(const std::filesystem::path& path, TokenizerProfile profile)
+    : model_(std::make_unique<Model>(*read_checkpoint(path, profile_for(profile)).object(),
+                                     profile_for(profile))) {
 }
 
 Tokenizer::~Tokenizer() = default;
 
 std::vector<TokenId> Tokenizer::encode(std::string_view input, std::size_t limit,
                                        bool split_special) const {
+    return encode_impl(input, limit, split_special, {});
+}
+
+std::vector<TokenId> Tokenizer::encode_excluding(
+    std::string_view input, std::size_t limit,
+    std::span<const std::pair<std::size_t, std::size_t>> literal_ranges) const {
+    return encode_impl(input, limit, false, literal_ranges);
+}
+
+std::vector<TokenId>
+Tokenizer::encode_impl(std::string_view input, std::size_t limit, bool split_special,
+                       std::span<const std::pair<std::size_t, std::size_t>> literal_ranges) const {
     std::vector<TokenId> output;
     const auto ordinary = [&](std::string_view span) {
-        tokenizer::split_pieces(span,
-                                [&](std::string_view bytes) { model_->bpe(bytes, output, limit); });
+        model_->profile.split(span,
+                              [&](std::string_view bytes) { model_->bpe(bytes, output, limit); });
     };
     std::size_t start = 0;
-    for (auto offset = input.find('<'); offset != std::string_view::npos;) {
-        TokenId match = 0;
-        std::size_t length = 0;
-        for (const auto id : model_->added) {
-            const auto spelling = piece(id, split_special);
-            if (spelling.size() > length && input.compare(offset, spelling.size(), spelling) == 0) {
-                match = id;
-                length = spelling.size();
-            }
+    const auto spelling = [&](TokenId id) -> std::string_view { return model_->pieces[id]; };
+    const auto markers = model_->profile.added_starts;
+    for (auto offset = input.find_first_of(markers); offset != std::string_view::npos;) {
+        const auto suffix = input.substr(offset);
+        const auto after = std::ranges::upper_bound(model_->added, suffix, {}, spelling);
+        if (after == model_->added.begin()) {
+            offset = input.find_first_of(markers, offset + 1);
+            continue;
         }
-        if (length == 0) {
-            offset = input.find('<', offset + 1);
+        const auto match = *std::prev(after);
+        const auto marker = piece(match, split_special);
+        if (marker.empty() || !suffix.starts_with(marker)) {
+            offset = input.find_first_of(markers, offset + 1);
+            continue;
+        }
+        const auto end = offset + marker.size();
+        while (!literal_ranges.empty() &&
+               (literal_ranges.front().second <= offset ||
+                literal_ranges.front().first == literal_ranges.front().second)) {
+            literal_ranges = literal_ranges.subspan(1);
+        }
+        if (!literal_ranges.empty() && literal_ranges.front().first < end) {
+            offset = input.find_first_of(markers, offset + 1);
             continue;
         }
         ordinary(input.substr(start, offset - start));
@@ -230,16 +304,34 @@ std::vector<TokenId> Tokenizer::encode(std::string_view input, std::size_t limit
             throw std::length_error("Prompt exceeds the available token budget");
         }
         output.push_back(match);
-        start = offset + length;
-        offset = input.find('<', start);
+        start = end;
+        offset = input.find_first_of(markers, start);
     }
     ordinary(input.substr(start));
     return output;
 }
 
+std::string Tokenizer::decode(std::span<const TokenId> ids, bool skip_special) const {
+    std::string bytes;
+    for (const auto id : ids) {
+        bytes += piece(id, skip_special);
+    }
+    if (!valid_utf8(bytes)) {
+        return repair_utf8(bytes);
+    }
+    return bytes;
+}
+
+TokenId Tokenizer::vocab_size() const {
+    return model_->profile.vocab_size;
+}
+
+std::span<const TokenId> Tokenizer::eos_ids() const {
+    return model_->profile.eos_ids;
+}
+
 std::string_view Tokenizer::piece(TokenId id, bool skip_special) const {
-    if (id >= mapped_vocab_size || (skip_special && id >= checkpoint_base_vocab_size &&
-                                    model_->special[id - checkpoint_base_vocab_size])) {
+    if (id >= model_->pieces.size() || (skip_special && model_->special[id])) {
         return {};
     }
     return model_->pieces[id];
@@ -248,10 +340,10 @@ std::string_view Tokenizer::piece(TokenId id, bool skip_special) const {
 void Tokenizer::matching_pieces(std::string_view bytes, std::vector<TokenId>& ids) const {
     std::call_once(model_->piece_index_ready, [this] {
         decltype(model_->piece_index) index;
-        index.reserve(mapped_vocab_size);
-        for (TokenId token = 0; token < mapped_vocab_size; ++token) {
+        index.reserve(model_->pieces.size());
+        for (TokenId token = 0; token < model_->pieces.size(); ++token) {
             const auto bytes = piece(token, true);
-            if (!bytes.empty() && token != end_of_text && token != end_of_message) {
+            if (!bytes.empty()) {
                 index.emplace(bytes, token);
             }
         }

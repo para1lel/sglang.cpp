@@ -2,6 +2,7 @@
 
 #include "sglang/generation_scheduler/detail/batch_abi.h"
 
+#include <cstddef>
 #include <limits>
 #include <span>
 #include <utility>
@@ -121,9 +122,24 @@ ReadRequest::ReadRequest(SglangCapabilityV1 capability, const void* model_instan
         items.push_back(views.emplace_back(prompt, model_instance).item);
     SglangErrorV1 error{};
     SglangSchedulerRequestV1* handle = nullptr;
-    check_scheduler_status(api->submit(capability.context, slot, items.data(), items.size(),
-                                       request_flags(callbacks), &handle, &error),
-                           error);
+    const auto flags = request_flags(callbacks);
+    const bool routed = api->struct_size >= offsetof(SglangGenerationSchedulerV1, dep_metrics) &&
+                        api->submit_routed != nullptr;
+    int status = SGLANG_SCHEDULER_OK;
+    if (routed && !prompts.empty()) {
+        const auto& first = prompts.front();
+        const SglangSchedulerRouteV1 route{
+            first.data_parallel_rank,
+            {first.session_id.data(), first.session_id.size()},
+            {},
+        };
+        status = api->submit_routed(capability.context, slot, items.data(), items.size(), flags,
+                                    &route, &handle, &error);
+    } else {
+        status = api->submit(capability.context, slot, items.data(), items.size(), flags, &handle,
+                             &error);
+    }
+    check_scheduler_status(status, error);
     if (handle == nullptr)
         throw std::runtime_error("Scheduler returned no request");
     receipt.reset(handle);
@@ -233,7 +249,8 @@ BatchService::BatchService(SglangCapabilityV1 capability, const void* model_inst
     : capability_(capability),
       api_(static_cast<const SglangGenerationSchedulerV1*>(capability.api)),
       model_instance_(model_instance) {
-    if (api_ == nullptr || api_->struct_size < sizeof(*api_) || (api_->config == nullptr))
+    constexpr auto minimum_size = offsetof(SglangGenerationSchedulerV1, submit_routed);
+    if (api_ == nullptr || api_->struct_size < minimum_size || (api_->config == nullptr))
         throw std::invalid_argument("Missing generation scheduler capability");
     config_ = api_->config(capability.context);
     if (config_ == nullptr)
@@ -246,7 +263,8 @@ DecoderResult BatchService::generate(int slot, const std::vector<int>& prompt,
                                      std::shared_ptr<const SglangModelMediaV1> media,
                                      std::size_t expanded_tokens, BatchRequestId* request_id,
                                      std::shared_ptr<const SglangModelConstraintV1> constraint,
-                                     const TextStopFactory& text_stop) const {
+                                     const TextStopFactory& text_stop, int data_parallel_rank,
+                                     std::string_view session_id) const {
     BatchPrompt input;
     input.prompt = prompt;
     input.options = options;
@@ -255,6 +273,8 @@ DecoderResult BatchService::generate(int slot, const std::vector<int>& prompt,
     input.model_constraint = std::move(constraint);
     input.model_media = std::move(media);
     input.native_text_stop = text_stop;
+    input.data_parallel_rank = data_parallel_rank;
+    input.session_id = session_id;
     DecoderResult result;
     const auto read = scalar_callbacks(callbacks, result);
     ReadRequest request(capability_, model_instance_, slot, std::span(&input, 1), read);

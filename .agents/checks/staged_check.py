@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     from types import ModuleType
 
 
+FIXTURE_LIMIT_MIB = 25
+
+
 def git(root, arguments, environment, required=True, input_data=None):
     result = subprocess.run(
         ["git", "--no-replace-objects", "--no-optional-locks", "-C", str(root), *arguments],
@@ -116,6 +119,17 @@ def validate_plugin_entries(entries: dict[str, tuple[bytes, bytes, bytes]]) -> N
             )
 
 
+def apply_staged_mode(snapshot: Path, destination: Path, mode: bytes) -> None:
+    if mode == b"120000":
+        target = destination.read_text(encoding="utf-8")
+        if not (destination.parent / target).resolve().is_relative_to(snapshot):
+            raise ValueError("An indexed symlink leaves the snapshot.")
+        destination.unlink()
+        destination.symlink_to(target)
+    elif mode == b"100755":
+        destination.chmod(0o755)
+
+
 def materialize(root, snapshot, entries, environment):
     with subprocess.Popen(
         ["git", "--no-replace-objects", "-C", str(root), "cat-file", "--batch"],
@@ -123,6 +137,11 @@ def materialize(root, snapshot, entries, environment):
     ) as process:
         try:
             for name, (mode, kind, object_id) in entries.items():
+                fixture = name.startswith("fixtures/")
+                if name.endswith(".sqlite") and not fixture:
+                    raise ValueError(f"{name}: Stage SQLite files under fixtures/.")
+                if fixture and mode not in {b"100644", b"100755"}:
+                    raise ValueError(f"{name}: Stage fixtures as regular files.")
                 destination = snapshot / name
                 if not destination.resolve().is_relative_to(snapshot):
                     raise ValueError("An indexed resource leaves the snapshot.")
@@ -137,15 +156,13 @@ def materialize(root, snapshot, entries, environment):
                 header = process.stdout.readline().split()
                 if len(header) != 3 or header[:2] != [object_id, b"blob"]:
                     raise ValueError(f"Git could not read a staged blob: {name!r}")
-                read_blob(process.stdout, destination, int(header[2]), object_id)
-                if mode == b"120000":
-                    target = destination.read_text(encoding="utf-8")
-                    if not (destination.parent / target).resolve().is_relative_to(snapshot):
-                        raise ValueError("An indexed symlink leaves the snapshot.")
-                    destination.unlink()
-                    destination.symlink_to(target)
-                elif mode == b"100755":
-                    destination.chmod(0o755)
+                size = int(header[2])
+                if fixture and size > FIXTURE_LIMIT_MIB * 1024 * 1024:
+                    raise ValueError(
+                        f"{name}: Fixture exceeds the {FIXTURE_LIMIT_MIB} MiB limit ({size} bytes)."
+                    )
+                read_blob(process.stdout, destination, size, object_id)
+                apply_staged_mode(snapshot, destination, mode)
         finally:
             process.stdin.close()
             process.stdout.close()

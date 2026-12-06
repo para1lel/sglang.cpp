@@ -32,6 +32,7 @@ using sglang::server::Socket;
 struct Endpoint {
     std::reference_wrapper<ServingConnections> queue;
     std::reference_wrapper<const BatchService> service;
+    int reader_capacity;
 };
 
 Endpoint*& active_endpoint() {
@@ -69,7 +70,7 @@ int get_capability(void* instance, const char* name, SglangCapabilityV1* capabil
         validate,
         dispatch,
         ready,
-        [](void*) { return capacity + 1; },
+        [](void* context) { return static_cast<Endpoint*>(context)->reader_capacity; },
         shutdown,
         nullptr,
         framing_error,
@@ -134,8 +135,9 @@ const SglangPluginV1* sglang_reader_queue_plugin() {
     return &reader_queue_plugin();
 }
 
-ReaderQueueTransport::ReaderQueueTransport()
-    : listener_(fixture().listener), stop_fd_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
+ReaderQueueTransport::ReaderQueueTransport(int reader_capacity)
+    : listener_(fixture().listener), reader_capacity_(reader_capacity),
+      stop_fd_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
     if (stop_fd_ < 0) {
         throw std::system_error(errno, std::generic_category(), "Create shutdown event");
     }
@@ -187,7 +189,7 @@ void ReaderQueueTransport::stop() const noexcept {
 }
 
 void ReaderQueueTransport::serve(ServingConnections& queue, const BatchService& service) const {
-    Endpoint context{queue, service};
+    Endpoint context{queue, service, reader_capacity_};
     const auto path = std::filesystem::read_symlink("/proc/self/exe").parent_path();
     auto manifest = sglang::core::read_manifest(path / "reader-queue.runtime.json");
     active_endpoint() = &context;

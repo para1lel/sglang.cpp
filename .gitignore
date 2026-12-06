@@ -11,3 +11,5 @@ __pycache__/
 *.safetensors
 *.ncu-rep
 *.nsys-rep
+*.sqlite
+!/fixtures/**/*.sqlite

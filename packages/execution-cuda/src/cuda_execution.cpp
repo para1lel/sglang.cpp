@@ -239,6 +239,8 @@ int stop(void* instance, SglangErrorV1* error) noexcept {
         return fail(error, "CUDA execution still owns streams, workspaces, or graphs");
     if (const auto status = state.arenas.cleanup_error.load(); status != cudaSuccess)
         return fail(error, "Release CUDA arena: {}", cudaGetErrorString(status));
+    if (state.arenas.isolated_owners.load() != 0)
+        return fail(error, "CUDA execution still owns isolated arenas");
     for (const auto& [device, arena] : state.arenas.devices) {
         if (!arena.expired())
             return fail(error, "CUDA execution device {} still owns an arena", device);

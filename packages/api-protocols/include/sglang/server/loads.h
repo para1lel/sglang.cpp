@@ -4,6 +4,8 @@
 #include <string>
 #include <string_view>
 
+struct SglangSchedulerDepMetricsV1;
+
 namespace sglang::server {
 
 class Socket;
@@ -19,7 +21,8 @@ struct LoadSnapshot {
     std::string_view accelerator;
 };
 
-void write_loads(const Socket& connection, const HttpRequest& request, LoadSnapshot snapshot);
+void write_loads(const Socket& connection, const HttpRequest& request, LoadSnapshot snapshot,
+                 const SglangSchedulerDepMetricsV1* dep = nullptr);
 std::string format_metrics(const BatchMetrics& metrics, LoadSnapshot snapshot);
 
 }

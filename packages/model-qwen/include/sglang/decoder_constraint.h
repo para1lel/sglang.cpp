@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 
 namespace sglang {
@@ -65,7 +66,7 @@ class TokenConstraint {
         int fallback = -1;
     };
 
-    TokenConstraint();
+    explicit TokenConstraint(const Tokenizer& tokenizer);
     int node_minimum(int index) const noexcept;
     static std::shared_ptr<const TokenConstraint>
     compile_regular(const Tokenizer& tokenizer, std::string_view pattern, Kind kind);
@@ -77,6 +78,8 @@ class TokenConstraint {
     static int target(const SglangQwenConstraintNodeV1& node, int token);
     std::vector<Node> nodes_;
     SglangQwenConstraintV1 view_{};
+    TokenId vocab_size_ = model_vocab_size;
+    std::span<const TokenId> eos_ids_;
     bool uses_wide_mask_ = false;
     Kind kind_ = Kind::ebnf;
 };

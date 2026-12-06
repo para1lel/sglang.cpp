@@ -37,6 +37,19 @@ Give each candidate an independent input set when candidates can change storage.
 Preserve required aliases and offsets within each input set.
 Keep validation copies outside the timed region unless the metric explicitly includes them.
 A reference that shares the candidate's defect cannot establish correctness.
+
+For numerical acceptance, compare the baseline and the optimized implementation independently on identical inputs.
+Use a high-precision reference or a pinned public state-of-the-art implementation.
+Evaluate the same shape and output stage in every implementation.
+Use the dtype, precision policy, and backend specified by the official reference when applicable.
+For model-level checks, run every implementation with the same predetermined token history.
+Apply the contract's error metric and threshold to both results, using the official tolerance when specified.
+The slower implementation can have greater numerical error.
+An unsupported bitwise condition or tighter tolerance can reject a valid optimization.
+Preserve exact behavior where the contract requires it.
+If evidence shows that the criterion misclassifies a result, correct the criterion and rerun both implementations.
+If the optimized implementation meets the applicable standard, continue with performance evaluation.
+
 Use comparable data, precision, hardware, and tool settings for both implementations.
 Separate measurements at startup from measurements during steady operation.
 Use warmup when the claim concerns steady operation.
@@ -56,6 +69,10 @@ A failed latency ratio alone does not identify the responsible layer.
 Determine whether the proposed change addresses that limit.
 Distinguish useful work from retries, caches, skipped work, and measurement overhead.
 Make sure that the result persists on the workload covered by the claim.
+
+When a supported shape silently takes a slower operator, trace its producer and consumer on the execution stream.
+Confirm which kernel ran with the full legal inputs. Compare existing operators and padded graph reuse before adding shapes.
+Remove the confirmed slow fallthrough at the dispatch source. Keep measured faster narrow variants and required numerical and feature behavior.
 
 Report absolute measurements with a relative improvement.
 State the measured configuration and the claim's limits.

@@ -1,8 +1,6 @@
 # sglang.cpp
 
-sglang.cpp composes versioned native packages to serve **Qwen3.8-27B-FP8** on
-one or two NVIDIA B200 GPUs and run offline token-ID generation. The core
-launcher loads the local package manifest and manages package lifecycles.
+sglang.cpp loads versioned native packages to serve Qwen3.8-27B-FP8 on one or two NVIDIA B200 GPUs. The Qwen build also supports offline token-ID generation. A separate composition targets DeepSeek-V4.1-Flash on four B200s. The launcher loads a local package manifest and manages package lifecycles.
 
 ## Build on the project host
 
@@ -86,15 +84,53 @@ Use `GET /server_info` to verify the effective configuration. [Server informatio
 The server reuses GPU-resident prefixes by default. The GPU memory fraction defaults to `0.92`.
 Use `--gpu-memory-utilization` to set a different fraction. [Native prefix cache](packages/sequence-cache/docs/prefix-cache.md)
 
+## Build and serve DeepSeek-V4.1-Flash
+
+Build with XMake, CUDA 13.4, standalone NCCL, pinned CUTLASS and DeepGEMM, and the libpng and libjpeg development libraries. The build uses Python 3 to prepare the DeepGEMM header. The installed server is Python-free. The project host can use its existing Pixi packages for libpng and libjpeg. Use `--image-codec-prefix` if both libraries are installed under a custom prefix. Set `CUDA_ROOT`, `NCCL_ROOT` and `CUTLASS_ROOT` to their installation prefixes. Set `SGLANG_DEEPGEMM_ARCHIVE` to the pinned archive for offline builds. The build installs the server, runtime manifest and native plugins together. [DeepGEMM archive pin](core/deepgemm-index.lua#L6-L15)<!-- prefix: "local versio" -->
+
+```bash
+export SGLANG_DEEPGEMM_ARCHIVE=/absolute/path/to/deepgemm-44cba7d28066182852005c59052f035ebc18e211.tar.gz
+bash tools/build.sh --deepseek-v41 --offline \
+    --cuda "${CUDA_ROOT:?set the CUDA toolkit prefix}" \
+    --nccl-prefix "${NCCL_ROOT:?set the NCCL prefix}" \
+    --cutlass-prefix "${CUTLASS_ROOT:?set the CUTLASS prefix}" \
+    --build-dir build/deepseek-v41 --install-dir build/deepseek-v41/install
+```
+
+Reserve four locally connected B200s. Set `GPU_UUIDS` to their comma-separated UUIDs in rank order. Start the server with the local DeepSeek checkpoint.
+
+```bash
+CUDA_VISIBLE_DEVICES="${GPU_UUIDS:?set four reserved B200 UUIDs}" \
+    ./build/deepseek-v41/install/bin/sglang-server \
+    --plugin-manifest ./build/deepseek-v41/install/bin/runtime.json \
+    --checkpoint /data1/shared/dongwu.chen/DeepSeek-V4.1-Flash \
+    --tp 1 --dp 4 --ep 4 --dep-mtp-steps 5
+```
+
+Wait for HTTP 200 from `http://127.0.0.1:17384/ready`. Check `/v1/models` for `DeepSeek-V4.1-Flash`. Send a streaming chat request from another shell.
+
+```bash
+curl --fail-with-body -N http://127.0.0.1:17384/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    --data-binary '{
+        "model": "DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "Say hello in one sentence."}],
+        "reasoning_effort": "none",
+        "max_tokens": 64,
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    }'
+```
+
+Check for a finish choice, terminal usage, and `[DONE]`. See the package guide for installation, serving modes, and qualification. [DeepSeek package guide](packages/model-deepseek-v41/docs/README.md)
+
 ## API and performance
 
-- The default build accepts text and decoded RGB8 images and video. Inline PNG
-  and MP4 require the optional libpng and FFmpeg build. [Chat API](packages/api-protocols/docs/chat-serving.md)
+- The default DeepSeek build accepts inline JPEG and PNG images and decoded RGB8 images through `image_url`. The default Qwen build accepts decoded RGB8 images and video. Qwen inline PNG and MP4 support uses the optional libpng and FFmpeg build. [Chat API](packages/api-protocols/docs/chat-serving.md)
 - Text completions accept UTF-8 prompts and expose the benchmark token-ID API.
   [Text API](packages/api-protocols/docs/text-serving.md) · [Token-ID wire contract](packages/api-protocols/docs/text-serving.md#token-id-streaming-alias)
 - See the HTTP guides for host lifecycle, discovery, readiness, and admission.
   [HTTP transport](packages/http-transport/docs/http-server.md) · [Qwen HTTP API](packages/api-protocols/docs/http-server.md)
-- AgentX 256k compares native and pinned vLLM with GPU-resident prefix reuse
-  on matching TP1 and TP2 devices. [Benchmark procedure](docs/performance.md#agentx-performance-standard) · [Archived results](packages/model-qwen/docs/agentx-256k.md#timed-agentx-results)
+- AgentX compares each native configuration against its pinned vLLM reference. [Model-specific benchmark contracts](docs/performance.md#agentx-performance-standard) · [Historical Qwen results](packages/model-qwen/docs/agentx-256k.md#timed-agentx-results) · [DeepSeek DEP4 runbook](docs/deepseek-v41-agentx.md)
 - Find development commands in the [project guide](docs/development.md) and
   [Qwen package guide](packages/model-qwen/docs/development.md).

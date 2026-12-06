@@ -49,6 +49,14 @@ bool visible_option(std::string_view option) {
         "--mtp-steps",
         "--mtp-k",
         "--tp",
+        "--dp",
+        "--ep",
+        "--dep-cache-pages",
+        "--dep-max-active",
+        "--dep-max-target-rows",
+        "--dep-max-waiting",
+        "--dep-prefix-rewind",
+        "--dep-mtp-steps",
     };
     return std::ranges::find(options, option) != std::end(options);
 }
@@ -69,6 +77,13 @@ Arguments parse_arguments(const SglangPluginArgsV1& args, bool record_launch_com
     for (int index = 1; index < args.argc; ++index) {
         const std::string_view option = args.argv[index];
         if (option.starts_with("--service-warm-seconds=")) {
+            continue;
+        }
+        if (option.starts_with("--http-max-body-bytes=")) {
+            if (record_launch_command) {
+                arguments.launch_command += ' ';
+                arguments.launch_command += option;
+            }
             continue;
         }
         if (record_launch_command) {
@@ -214,12 +229,40 @@ std::string draft_seed_fc_json(int mtp_steps, const SglangModelBackendV1& backen
            std::to_string(backend.draft_seed_max_rows) + "}";
 }
 
+void append_dep_state(std::string& body, const SglangSchedulerDepMetricsV1& dep, bool ready) {
+    body += R"(,"ep_size":)" + std::to_string(dep.rank_count);
+    body += R"(,"dep_prefix_rewind_rows":)" + std::to_string(dep.rewind_rows);
+    body += R"(,"dep_page_tokens":)" + std::to_string(dep.page_tokens);
+    body += R"(,"dep_page_bytes":)" + std::to_string(dep.page_bytes);
+    body += R"(,"dep_cache_pages_per_rank":)" + std::to_string(dep.page_capacity_per_rank);
+    body += R"(,"dep_max_target_rows_per_rank":)" + std::to_string(dep.max_target_rows_per_rank);
+    body += R"(,"dep_max_waiting_per_rank":)" + std::to_string(dep.max_waiting_per_rank);
+    body += R"(,"internal_states":[)";
+    for (int rank = 0; rank < dep.rank_count; ++rank) {
+        if (rank != 0) {
+            body += ',';
+        }
+        const auto& values = dep.ranks[rank];
+        body += R"({"dp_rank":)" + std::to_string(rank);
+        body += R"(,"world_size":)" + std::to_string(dep.rank_count);
+        body += R"(,"effective_max_running_requests_per_dp":)" +
+                std::to_string(dep.max_active_per_rank);
+        body += R"(,"ready":)";
+        body += ready ? "true" : "false";
+        body += R"(,"num_running_reqs":)" + std::to_string(values.active);
+        body += R"(,"num_waiting_reqs":)" + std::to_string(values.waiting);
+        body += R"(,"resident_pages":)" + std::to_string(values.resident_pages) + '}';
+    }
+    body += ']';
+}
+
 std::string server_info_json(const Arguments& arguments, double startup_seconds,
                              const BatchService& service, const ModelRuntime& model,
                              const Tokenizer& tokenizer) {
     const auto& profile = tokenizer.profile();
     const auto state = service.runtime_state();
     const auto& config = service.config();
+    const auto dep = config.dp_size > 1 ? service.metrics().dep : std::nullopt;
     const auto backend = model.backend();
     const bool draft_enabled = config.mtp_steps != 0;
     std::string body = R"({"frontend":"cpp","version":null,"supports_inline_system":)";
@@ -245,7 +288,7 @@ std::string server_info_json(const Arguments& arguments, double startup_seconds,
     body += R"(,"prefix_gdn_slots":)" + std::to_string(config.prefix_gdn_slots);
     body += R"(,"resident_prefix_cache":)";
     body += (config.prefix_cache_enabled != 0) ? "true" : "false";
-    append_memory_pools(body, model, backend.tp_size);
+    append_memory_pools(body, model, dep ? dep->rank_count : backend.tp_size);
     body += R"(,"max_running_requests":)" + std::to_string(config.max_active);
     body += R"(,"max_num_batched_tokens":)" + std::to_string(config.max_num_batched_tokens);
     body += R"(,"mtp_steps":)" + std::to_string(config.mtp_steps);
@@ -282,6 +325,10 @@ std::string server_info_json(const Arguments& arguments, double startup_seconds,
     body += R"(,"batch_cuda_graphs":)";
     body += (config.eager == 0) ? "true" : "false";
     body += R"(,"startup_time":{"server_e2e":)" + std::to_string(startup_seconds) + '}';
+    if (dep) {
+        append_dep_state(body, *dep, state.ready);
+        return body + '}';
+    }
     body += R"(,"internal_states":[{"dp_rank":0,"world_size":1)";
     body += R"(,"effective_max_running_requests_per_dp":)" + std::to_string(config.max_active);
     body += R"(,"ready":)";
@@ -301,7 +348,13 @@ constexpr char protocol_usage[] =
     "                       [--reasoning-parser qwen3|none]\n"
     "                       [--tool-call-parser qwen3_coder]\n"
     "                       [--enable-response-store]\n"
-    "Active requests: 8 by default, range 1-32.\n"
+    "                       [--http-max-body-bytes=N]\n"
+    "DeepSeek V4.1 Flash: [--tp 1 --dp 4 --ep 4] [--dep-mtp-steps 0|5]\n"
+    "                     [--dep-max-active N] [--dep-max-waiting N]\n"
+    "                     [--dep-max-target-rows N] [--dep-cache-pages N]\n"
+    "                     [--dep-prefix-rewind N]\n"
+    "                     [--reasoning-parser deepseek_v41]\n"
+    "                     [--tool-call-parser deepseek_v41]\n"
     "Waiting completions: up to --max-active. Full queue returns HTTP 503.\n"
     "Target rows per step: 32768 by default, range 1-32768.\n"
     "MTP steps: 4 by default, range 0-4. --mtp-k is an alias.\n"

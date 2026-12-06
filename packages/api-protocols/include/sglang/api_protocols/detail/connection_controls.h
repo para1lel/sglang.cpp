@@ -27,6 +27,7 @@ struct NativeRouteOptions {
     bool decisions;
     bool model_info;
     bool prefix_controls;
+    bool metrics;
     bool abort;
     bool score;
     bool server_info;

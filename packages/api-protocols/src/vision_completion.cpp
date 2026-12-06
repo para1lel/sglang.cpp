@@ -48,18 +48,21 @@ ModelMedia VisionCompletion::encode(const MediaPrompt& prompt, const DecoderCall
     return result;
 }
 
-DecoderResult VisionCompletion::generate(const BatchService& service, int slot,
-                                         const MediaPrompt& prompt, const DecoderOptions& options,
-                                         const DecoderCallbacks& callbacks,
-                                         const ModelConstraint& constraint) {
+DecoderResult
+VisionCompletion::generate(const BatchService& service, int slot, const MediaPrompt& prompt,
+                           const std::vector<int>& expanded_ids, const DecoderOptions& options,
+                           const DecoderCallbacks& callbacks, const ModelConstraint& constraint,
+                           int data_parallel_rank) {
     if (options.max_new_tokens == 0) {
         return callbacks.is_cancelled && callbacks.is_cancelled() ? cancelled_result()
                                                                   : DecoderResult{};
     }
     const auto media = encode(prompt, callbacks);
-    return media ? service.generate(slot, prompt.template_ids, options, callbacks, media,
-                                    prompt.expanded_tokens, nullptr, constraint)
+    const auto& ids = view(model_->profile().tool_call_parser) == "deepseek_v41"
+                          ? expanded_ids
+                          : prompt.template_ids;
+    return media ? service.generate(slot, ids, options, callbacks, media, prompt.expanded_tokens,
+                                    nullptr, constraint, {}, data_parallel_rank)
                  : cancelled_result();
 }
-
 }

@@ -1,6 +1,6 @@
 # Batch CUDA Graph checks
 
-From the repository root in managed Pixi `default`, hold the shared UUID lock on an idle B200 for the entire run and set `GPU_UUID`. Use the pinned Qwen3.8-27B-FP8 checkpoint and the Release server with both opt-in probes.
+In managed Pixi `default`, run from the repository root. Hold the shared UUID lock on an idle B200 throughout and set `GPU_UUID`.
 
 ```bash
 out="$PWD/build/batch-graph-check"
@@ -12,48 +12,16 @@ GPU_UUID="${GPU_UUID:?Set the reserved B200 UUID}" \
     bash packages/generation-scheduler/tests/batch/run_batch_graph.sh "$out" "$checkpoint" "$out/evidence"
 ```
 
-The runner uses fresh eager and graph processes with the selected prefill operators.
-It leaves the command inputs, HTTP SSE, full BF16 scores, scheduler traces, and CUPTI
-runtime/device records in the evidence directory.
+The runner starts fresh eager and graph processes with the selected prefill operators. Evidence includes inputs, HTTP SSE, full BF16 scores, scheduler traces, and CUPTI runtime and device records.
 
-- The CUDA operator probe rebinds distinct MXFP8 cache and page-table addresses,
-  crosses positions 127 and 128, and checks KV bytes, inactive storage, and BF16
-  attention. It rebinds separate GDN history and recurrence banks and compares
-  output, BF16 history, and FP32 state against ordinary decode.
-- The model probe changes sparse active sets at widths one through four.
-  It checks cancellation, zero-budget retirement, positive slot reuse, greedy IDs,
-  and complete BF16 scores against eager. CUPTI must record one singleton graph
-  through capture, launch, and destruction. The width sweep checks every logical
-  width from two through 32, where regular B200 K0 decode runs eagerly.
-- Fault probes inject unsupported capture, failed instantiation, replay rejection,
-  scratch and instantiation allocation failures, and an uncertain post-launch
-  synchronization. They check eager fallback, graph cleanup, and fail-closed
-  behavior after uncertain completion.
-- The singleton probe uses slot 31 in a 32-slot batch. It checks eager warmup,
-  replay across request replacement, mixed prefill, zero-budget retirement,
-  the inline score limit, and width-local launch rejection. CUPTI pairs each
-  reported mask with a device launch. The full BF16 score comparison includes
-  both ends of the 1,536–2,560 visible-token page-parallel attention window.
-- The K1 target verification probe distinguishes two-row target launches from K0
-  replay. It checks sparse slots, request replacement, mixed K0 and K1 decode,
-  and eager execution for verifier groups with multiple lanes, more than two
-  target rows, or a one-row budget.
-  Preparation, capture, and instantiation rejection fall back to eager. The
-  fixture checks same-slot replacement after a successful drain and batch
-  disablement after launch-call errors, uncertain teardown, a terminal CUDA
-  error, or a terminal error during recovery. It verifies that the disabled
-  batch rejects further decode and admission.
-  The HTTP arm compares greedy and seeded SSE, visibility limits, rejection,
-  EOS, output caps, and cancellation.
-- The public HTTP probe sends distinct prompts across decode widths one through
-  four and checks independent EOS and explicit stop, cancellation, overlapping
-  replacement, and recovery. It also runs a seeded sampled request alongside a
-  greedy request and checks eager execution during their shared decode. Both server
-  routes must return identical SSE and release request state.
+- **Operators.** Rebind distinct MXFP8 cache and page tables across positions 127 and 128. Check KV bytes, inactive storage, and BF16 attention. Rebind separate GDN history and recurrence banks. Compare output, BF16 history, and FP32 state with ordinary decode.
+- **Lanes.** Vary sparse active sets at widths one through four. Compare greedy IDs and full BF16 scores against eager. Check cancellation, zero-budget retirement, and positive slot reuse. CUPTI must show one singleton graph's capture, launch, and destruction. The full width sweep requires eager B200 K0 decode at every width from two through 32.
+- **Faults.** Inject unsupported capture, failed instantiation, replay rejection, scratch and instantiation allocation failures, and uncertain synchronization after launch. Check eager fallback, cleanup, and fail-closed behavior after uncertain completion.
+- **Singleton.** Use slot 31 of 32. Check eager warmup, replay after replacement, mixed prefill, zero-budget retirement, the inline score limit, and width-local launch rejection. Match masks to CUPTI launches and compare full BF16 scores at both ends of the 1,536–2,560 visible-token page-parallel attention window.
+- **K1 target.** Distinguish two-row target launches from K0 replay across sparse slots, replacement, and mixed K0/K1 decode. Multiple lanes, more than two target rows, and one-row budgets use eager. Preparation, capture, and instantiation rejection fall back to eager. Check same-slot reuse after drain. Launch-call errors, uncertain teardown, and terminal CUDA errors during normal execution or recovery disable further decode and admission. Compare greedy and seeded SSE, visibility limits, rejection, EOS, output caps, and cancellation.
+- **Public HTTP.** Use distinct prompts at widths one through four. Check independent EOS and explicit stop, cancellation, overlapping replacement, and recovery. Run greedy and seeded sampled requests together and require eager decode. Both routes must match SSE and release request state.
 
-Expect `Batch CUDA Graph operator, lane, fault and HTTP checks passed`. The
-[evidence checker](check_graph_evidence.py#L1)<!-- prefix: "\"\"\"Check rea" -->
-can be run again against an existing evidence directory.
+Expect `Batch CUDA Graph operator, lane, fault and HTTP checks passed`. Rerun the [evidence checker](check_graph_evidence.py#L1)<!-- prefix: "\"\"\"Check rea" --> on saved evidence.
 
 Run the singleton regression with a fresh evidence destination.
 
@@ -69,10 +37,7 @@ Run the slot-mask regression without a checkpoint or GPU.
 python3 -IB packages/generation-scheduler/tests/batch/check_graph_evidence.py --check-slot-mask
 ```
 
-Run the CPU output terminal regression with the managed Pixi environment active.
-It holds a token callback while the real batch worker stages the next step.
-It checks that abort drops the queued ID and that published stop and length
-results drain their queued IDs exactly once.
+With managed Pixi active, run the CPU output regression. It holds a token callback while the batch worker stages the next step. Abort drops the queued ID. Published stop and length drain queued IDs exactly once.
 
 ```bash
 mkdir -p "$out"
@@ -89,16 +54,14 @@ python3 -IB packages/generation-scheduler/tests/batch/check_graph_evidence.py "$
 
 ## Wide K0 serving
 
-Use the Release `sglang-server` and a fresh evidence directory for the CLI checks.
-CUDA remains hidden while the runner checks valid limits, invalid inputs, and
-positive MTP depths at narrow and wide active limits.
+With CUDA hidden, check valid limits, invalid inputs, and positive MTP depths at narrow and wide limits. Use fresh evidence.
 
 ```bash
 python3 -IB packages/generation-scheduler/tests/batch/run_wide.py --binary "$out/bin/sglang-server" \
     --cpu-only --evidence "$out/wide-cli"
 ```
 
-Link the lane probe and CUPTI observer against the same Release build. The first wraps two symbols to check one full-width model call and packed FP8 projection fan-out.
+Build the lane probe and CUPTI observer against the same Release build. The lane probe wraps two symbols to check a full-width forward call and packed FP8 projection fan-out.
 
 ```bash
 toolkit="${CONDA_PREFIX:?Activate the managed Pixi default environment}/targets/x86_64-linux"
@@ -120,11 +83,11 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER
     --activity "$out/bin/wide-activity.so" --evidence "$out/wide"
 ```
 
-Both widths, 16 and 32, match native and HTTP IDs with serial output. All clients emit a token before the first `[DONE]`. Check queueing, cancellation, slot reuse, and request bytes returning to zero. The trace shows a full-width step and eager multi-lane decode, with at most 128 prompt and decode rows per step. The native probe requires one full-width eager call and eager pairs. A warmed highest-slot singleton replays with its mask bit set and a corresponding CUPTI launch.
+At widths 16 and 32, match native and HTTP IDs with serial output. Every client emits a token before the first `[DONE]`. Check queueing, cancellation, slot reuse, and zero retained request bytes. Require a full-width step, eager multi-lane decode, and at most 128 prompt and decode rows per step. The native probe requires one full-width eager call and eager pairs. A warmed highest-slot singleton replays with its mask bit and a matching CUPTI launch.
 
 ## CPU score slab check
 
-Use the Release model archives in managed Pixi. CUDA stays hidden. Build `sglang_execution_cuda_test_fixture` in the same Release directory. The real execution provider runs over host stubs for allocation and graph APIs without weights or a GPU.
+Build `sglang_execution_cuda_test_fixture` in the same Release directory in managed Pixi. The execution provider uses host allocation and graph stubs without weights or a GPU.
 
 ```bash
 build="${out:?Set out to the Release build directory}"
@@ -143,44 +106,24 @@ Expect an allocation rejection for each of the four bound lanes followed by
 
 ## Scheduler admission
 
-The full batch runner checks scheduler admission. To run only admission with a
-Release server and the pinned checkpoint, select `admission` on the reserved GPU.
+The full runner includes admission. Select `admission` for this check alone.
 
 ```bash
 GPU_UUID="${GPU_UUID:?Set the reserved B200 UUID}" \
     bash packages/generation-scheduler/tests/batch/run_batch_graph.sh "$out" "$checkpoint" "$out/admission" admission
 ```
 
-The check records `/health` for omitted limits and explicit widths one and four.
-It verifies low-concurrency progress and a waiting request at full occupancy.
-After resetting an active stream, surviving streams advance, the waiter finishes,
-and request bytes return to zero. The small-budget arm checks prompt boundaries
-and counts prompt, decode, and MTP verification rows in scheduler traces. Media
-requests run at capacity one and share a scheduler step with a text
-request at the default width. The CLI accepts K1 through K4 with up to 32
-active requests. The scheduler shares one row budget across all active slots
-and verifies drafts in groups of up to four lanes. The wide K1 arm fills the
-default 32 slots and checks a waiting request and slot reuse. The trace must
-account for every ready decoder, show verification in every slot, and show
-more than four verifier lanes in one iteration. HTTP stream workers can make
-slots ready on different iterations. The full batch runner also selects all
-32 ready lanes directly in one `DecoderBatch` step. It requires 64 verifier
-rows, compares each lane's IDs with target-only decoding, and checks that
-cancellation releases all request bytes.
+Record `/health` for omitted limits and widths one and four. Check low-concurrency progress and queueing at full occupancy. Reset one stream and require peer progress, waiter completion, and zero retained request bytes. The small-budget arm checks prompt boundaries and traces prompt, decode, and MTP verification rows. Media runs at capacity one and shares a step with text at default width.
 
-The row-accounting cases explicitly disable prefix caching. For the separate eager K4 case,
-pass `--case eager-cache` to `run_admission.py`. Separate salts distinguish the cold and primed
-requests. The runner checks resident checkpoint publication, an 8,192-token hit, deterministic
-output, draft activity, and zero graph replays.
+The CLI accepts K1 through K4 at up to 32 active requests. Slots share one row budget. Verification groups hold up to four lanes. Wide K1 fills the default 32 slots and checks queueing and reuse. The trace accounts for every ready decoder, verification in every slot, and more than four verifier lanes in one iteration. HTTP workers can make slots ready on different iterations. The direct `DecoderBatch` arm selects all 32 ready lanes in one step. Require 64 verifier rows, target-only ID parity per lane, and complete release after cancellation.
 
-Run `run_admission.py --case pressure` separately for 32 requests with
-32,769 prompt IDs in total. The trace records actual work per iteration, which
-can also be limited by arrival order and per-request tiles.
+Disable prefix caching for row accounting. For eager K4, pass `--case eager-cache` to `run_admission.py`. Distinct salts separate cold and primed requests. Check resident checkpoint publication, an 8,192-token hit, deterministic output, draft activity, and zero graph replays.
+
+Run `run_admission.py --case pressure` separately for 32 requests totaling 32,769 prompt IDs. Use the trace's actual work per iteration. Arrival order and per-request tiles can limit work.
 
 ### KV admission fault
 
-Run this opt-in check against the Release server and its configured XMake source
-tree. Keep the GPU reservation for all three cases.
+Use the Release server, its configured XMake source tree, and the reserved GPU for all three cases.
 
 ```bash
 CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER=PCI_BUS_ID \
@@ -189,20 +132,11 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER
     --checkpoint "$checkpoint" --evidence "$out/kv-admission-fault"
 ```
 
-The runner replays the recorded XMake object and flag order to produce byte-identical baselines for `model-qwen-decoder` and `execution-cuda`. The fault build wraps arena leases and returns in the decoder and stream synchronization in both packages. A test-only shared library holds the fault state used by both wrappers. The host loads the instrumented libraries through a test manifest and uses its default limits with cache disabled. [Fault manifest and link verification](run_admission.py#L628-L689)<!-- prefix: "def build_fa" -->
+The runner replays XMake object and flag order to reproduce byte-identical `model-qwen-decoder` and `execution-cuda` baselines. It wraps arena lease and return calls in the decoder and stream synchronization in both packages. A shared library holds wrapper fault state. A test manifest loads both libraries with default limits and cache disabled. [Fault manifest and link verification](run_admission.py#L628-L689)<!-- prefix: "def build_fa" -->
 
-A four-token prompt and a 1,149-token output budget require nine KV pages.
-The probe allows the 36-byte page table lease for the shared GQA pages, then
-fails the 2,949,120-byte GDN history lease while a peer is decoding.
+A four-token prompt and 1,149-token output budget require nine KV pages. Allow the 36-byte GQA page-table lease, then fail the 2,949,120-byte GDN history lease while a peer decodes.
 
-A capacity failure must return HTTP 503 and let the peer decode and a fresh
-request complete. The runner cancels the peer, checks that request bytes return
-to zero, confirms the partially acquired table returns to the arena, and verifies
-a new stream succeeds. One terminal control injects CUDA illegal-address status
-on the history lease. The other injects capacity exhaustion on that lease and reports
-illegal-address status during stream synchronization.
-Both require HTTP 500 for the triggering and fresh requests and an SSE
-error for the active peer.
+Capacity failure returns HTTP 503. The peer advances and a fresh request completes. Cancel the peer and check zero request bytes, return of the partial table lease, and success of a new stream. Terminal controls inject illegal-address status on the history lease or during synchronization after exhaustion on that lease. Both require HTTP 500 for the triggering and fresh requests and an SSE error for the active peer.
 
 ## Checkpoint lifecycle
 
@@ -214,19 +148,12 @@ CUDA_VISIBLE_DEVICES="${GPU_UUID:?Set the reserved B200 UUID}" CUDA_DEVICE_ORDER
     "$checkpoint" "$out/checkpoint-lifecycle"
 ```
 
-The runner checks resident caching, K4, the default 32,768-row budget, and exact resident GDN
-checkpoint counts after requests retire.
-Batch traces show K4 verification, the one-row decode at a crossed boundary, and
-terminal retirement.
+Check resident caching, K4, the default 32,768-row budget, and exact resident GDN checkpoint counts after retirement. Traces show K4 verification, one-row decode at a crossed boundary, and retirement.
 
-- The parent retains one GDN checkpoint at its 128-token prompt end.
-  Both session branches restore that checkpoint and match cold output IDs.
-  Replaying the original prompt hits the same entry and keeps the entry count stable.
-- For each prompt length `b`, the sparse cases probe `b` and every positive `b−2^k` for `k≥10`.
-  The checkpoint count depends on the prompt length.
-- Abort and disconnect preserve published prefill checkpoints. Interrupted turns remain ineligible as session parents.
-- Reversing two stop strings changes the committed output within one K4 packet.
-  Both continuations restore the prompt endpoint and match cold output IDs.
+- The parent's 128-token prompt retains one GDN checkpoint. Both branches restore it and match cold IDs. Replaying the prompt hits the same entry and keeps the count stable.
+- For prompt length `b`, probe `b` and every positive `b−2^k` for `k≥10`. The checkpoint count depends on prompt length.
+- Abort and disconnect preserve published prefill checkpoints. Interrupted turns cannot become session parents.
+- Reversing two stop strings changes the committed output within one K4 packet. Both continuations restore the prompt endpoint and match cold IDs.
 
-The evidence directory contains the server arguments, requests, responses, raw SSE, scheduler traces, and cache metrics.
+Save server arguments, requests, responses, raw SSE, scheduler traces, and cache metrics.
 

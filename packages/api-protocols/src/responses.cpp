@@ -211,7 +211,7 @@ void complete_responses(const Socket& connection, const BatchService& service, i
                         ResponseStore& store, VisionCompletion* vision) {
     try {
         const auto envelope =
-            responses_detail::parse_responses_request(body, store, tokenizer.get().model_name());
+            responses_detail::parse_responses_request(body, store, tokenizer.get());
         auto request = parse_chat_request(envelope.chat, tokenizer, vision != nullptr,
                                           ChatProtocol::translated);
         if (envelope.top_logprobs >= 0) {

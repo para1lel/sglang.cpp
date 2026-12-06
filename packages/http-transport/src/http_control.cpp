@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -21,6 +22,13 @@ namespace {
 
 constexpr int default_port = 17384;
 constexpr int default_reader_capacity = 9;
+constexpr std::size_t mib = 1024 * std::size_t{1024};
+#ifdef SGLANG_HTTP_DEEPSEEK_V41
+constexpr std::size_t default_max_body_bytes = 16 * mib;
+#else
+constexpr std::size_t default_max_body_bytes = 2 * mib;
+#endif
+constexpr std::size_t max_configured_body_bytes = 64 * mib;
 constexpr std::string_view runtime_path = "/_runtime";
 constexpr std::string_view readiness_path = "/ready";
 
@@ -50,6 +58,24 @@ int parse_port(const SglangPluginArgsV1& args) {
         }
     }
     return port;
+}
+
+std::size_t parse_max_body_bytes(const SglangPluginArgsV1& args) {
+    std::size_t bytes = default_max_body_bytes;
+    constexpr std::string_view prefix = "--http-max-body-bytes=";
+    for (int index = 0; index < args.argc; ++index) {
+        const std::string_view option(args.argv[index]);
+        if (!option.starts_with(prefix)) {
+            continue;
+        }
+        const auto value = option.substr(prefix.size());
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), bytes);
+        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || bytes == 0 ||
+            bytes > max_configured_body_bytes) {
+            throw std::invalid_argument("Expected --http-max-body-bytes in [1, 67108864]");
+        }
+    }
+    return bytes;
 }
 
 FileDescriptor notification_fd() {
@@ -185,7 +211,8 @@ int start_transport(const SglangHostV1* host, const SglangPluginArgsV1* args, vo
             telemetry_api->snapshot == nullptr) {
             return fail(error, "Invalid HTTP transport dependency table");
         }
-        auto transport = std::make_unique<Transport>(parse_port(*args), *host, service, telemetry);
+        auto transport = std::make_unique<Transport>(
+            parse_port(*args), *host, parse_max_body_bytes(*args), service, telemetry);
         if (transport->start(error) != 0) {
             return 1;
         }
@@ -284,10 +311,11 @@ void Admission::release() {
     }
 }
 
-Transport::Transport(int port, const SglangHostV1& host, SglangCapabilityV1 service,
-                     SglangCapabilityV1 telemetry)
+Transport::Transport(int port, const SglangHostV1& host, std::size_t max_body_bytes,
+                     SglangCapabilityV1 service, SglangCapabilityV1 telemetry)
     : listener_(listen_http(port)), notification_(notification_fd()), port_(port),
-      report_fatal_(host.report_fatal), host_context_(host.context),
+      max_body_bytes_(max_body_bytes), report_fatal_(host.report_fatal),
+      host_context_(host.context),
       service_(*static_cast<const SglangServiceControlV1*>(service.api)),
       service_context_(service.context),
       telemetry_(*static_cast<const SglangTelemetryV1*>(telemetry.api)),
@@ -350,6 +378,11 @@ int Transport::open(const SglangCompositionV1& composition, SglangErrorV1* error
         const std::scoped_lock lock(mutex_);
         if (failed_.load()) {
             return fail(error, "HTTP listener has failed");
+        }
+        const auto backlog = std::max(capacity, minimum_listen_backlog);
+        if (backlog != std::max(reader_capacity_.load(), minimum_listen_backlog) &&
+            listen(listener_.get(), backlog) < 0) {
+            return fail(error, "Cannot set HTTP listener backlog");
         }
         endpoint_ = endpoint;
         reader_capacity_.store(capacity);
@@ -432,6 +465,10 @@ bool Transport::stopping() const {
 
 void Transport::reject() const {
     service_.record_rejection(service_context_);
+}
+
+std::size_t Transport::max_body_bytes() const noexcept {
+    return max_body_bytes_;
 }
 
 void Transport::notify() const noexcept {

@@ -12,6 +12,7 @@ namespace {
 struct PromptDelivery {
     std::string text;
     std::vector<std::size_t>* boundaries;
+    std::vector<SglangModelLiteralV1>* literals;
 };
 
 int deliver_prompt(void* context, SglangStringV1 chunk) noexcept {
@@ -19,6 +20,20 @@ int deliver_prompt(void* context, SglangStringV1 chunk) noexcept {
     try {
         if (delivery.boundaries != nullptr && !delivery.text.empty()) {
             delivery.boundaries->push_back(delivery.text.size());
+        }
+        delivery.text.append(view(chunk));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+int deliver_annotated_prompt(void* context, SglangStringV1 chunk,
+                             const SglangModelLiteralV1* literals, std::size_t count) noexcept {
+    auto& delivery = *static_cast<PromptDelivery*>(context);
+    try {
+        if (count != 0) {
+            delivery.literals->assign(literals, literals + count);
         }
         delivery.text.append(view(chunk));
         return 0;
@@ -131,14 +146,27 @@ std::string ChatTemplate::render(const json::OrderedObject& chat, ChatInput inpu
 
 std::string ChatTemplate::render(const json::OrderedObject& chat, ChatInput input,
                                  const ChatTools* tools, std::vector<std::size_t>* boundaries,
-                                 std::size_t* retention_boundary) const {
+                                 std::size_t* retention_boundary,
+                                 std::vector<SglangModelLiteralV1>* literals) const {
     const auto source = model_json(chat);
     std::string selection;
     const auto selected = tools == nullptr ? SglangModelToolsV1{} : abi_tools(*tools, selection);
-    PromptDelivery prompt{{}, boundaries};
+    PromptDelivery prompt{{}, boundaries, literals};
     SglangErrorV1 error{};
     const auto& api = model_->api();
     const auto* selection_view = tools == nullptr ? nullptr : &selected;
+    constexpr auto literal_size =
+        offsetof(SglangModelV1, encode_excluding) + sizeof(SglangModelV1::encode_excluding);
+    if (literals != nullptr && api.struct_size >= literal_size && api.encode_excluding != nullptr &&
+        api.render_chat_with_literals != nullptr) {
+        literals->clear();
+        model_status(api.render_chat_with_literals(model_->context(), bytes(source),
+                                                   static_cast<int32_t>(input), selection_view,
+                                                   deliver_annotated_prompt, &prompt,
+                                                   retention_boundary, &error),
+                     error);
+        return std::move(prompt.text);
+    }
     constexpr auto retention_size = offsetof(SglangModelV1, render_chat_with_retention) +
                                     sizeof(SglangModelV1::render_chat_with_retention);
     const auto kind = static_cast<int32_t>(input);

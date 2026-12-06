@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -19,6 +20,7 @@ from tool_process import invoke as invoke_tool
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".cu"}
 CUDA_SUFFIXES = {".cu", ".cuh"}
 SM100A_SOURCES = {
+    "src/index_paged_compute.cu",
     "src/prefill_fp8_sm100.cu",
     "src/runtime/backend/mnnvl_ar.cu",
     "src/text/decode_proj_bf16.cu",
@@ -83,6 +85,7 @@ NVCC_HINT_WARNING = (
 )
 MUTABLE_GLOBAL = "cppcoreguidelines-avoid-non-const-global-variables"
 GLOBAL_NAME = re.compile(r"variable '([A-Za-z_]\w*)' is non-const and globally accessible,")
+
 
 LineSelection = dict[str, list[tuple[int, int]] | None]
 IncludeParents = defaultdict[str, set[str]]
@@ -187,26 +190,30 @@ def system_includes(includes: list[Path]) -> list[str]:
     ]
 
 
-def cutlass_archive(root: Path, prefix: Path) -> tuple[Path, str]:
-    spec = cutlass_spec(root)
-    if spec is None:
-        raise ValueError("Cannot read the pinned CUTLASS version and SHA-256 from xmake.lua.")
-    version, checksum = spec.groups()
-    if archive := os.environ.get("SGLANG_CUTLASS_ARCHIVE"):
-        return Path(archive).resolve(), checksum
+def host_cache(prefix: Path) -> Path:
     manifest = os.environ.get("PIXI_PROJECT_MANIFEST")
     pixi = prefix.parent.parent
     default_root = pixi.parent if pixi.name == ".pixi" else prefix
     host_root = Path(manifest).parent if manifest else default_root
-    host_root = Path(os.environ.get("SGLANG_HOST_ROOT", host_root))
-    return host_root / "cache/cutlass" / checksum / f"cutlass-{version}.tar.gz", checksum
+    return Path(os.environ.get("SGLANG_HOST_ROOT", host_root)) / "cache"
 
 
-def extract_cutlass(archive: Path, checksum: str, destination: Path) -> list[Path]:
+def cutlass_archive(root: Path, prefix: Path) -> tuple[Path, str]:
+    spec = cutlass_spec(root)
+    if spec is None:
+        raise ValueError("Cannot read the pinned CUTLASS version and SHA-256 from build recipes.")
+    version, checksum = spec.groups()
+    if archive := os.environ.get("SGLANG_CUTLASS_ARCHIVE"):
+        return Path(archive).resolve(), checksum
+    return host_cache(prefix) / "cutlass" / checksum / f"cutlass-{version}.tar.gz", checksum
+
+
+def verified_header_dirs(
+    archive: Path, checksum: str, destination: Path, prefixes: tuple[str, ...]
+) -> list[Path]:
     if not archive.is_file():
         raise FileNotFoundError(
-            f"Missing offline CUTLASS archive {archive}. Set SGLANG_CUTLASS_ARCHIVE to the "
-            "verified build archive or SGLANG_LINT_CUTLASS_INCLUDE to its installed headers."
+            f"Missing offline header archive {archive}. Set its build archive environment variable."
         )
     with archive.open("rb") as handle:
         digest = hashlib.sha256()
@@ -214,15 +221,15 @@ def extract_cutlass(archive: Path, checksum: str, destination: Path) -> list[Pat
             digest.update(chunk)
         if digest.hexdigest() != checksum:
             raise ValueError(
-                f"CUTLASS archive SHA-256 mismatch for {archive} (expected {checksum})."
+                f"Header archive SHA-256 mismatch for {archive} (expected {checksum})."
             )
         handle.seek(0)
         with tarfile.open(fileobj=handle, mode="r|gz") as source:
             for member in source:
                 _, _, relative = member.name.partition("/")
-                if member.isfile() and relative.startswith(("include/", "tools/util/include/")):
+                if member.isfile() and relative.startswith(prefixes):
                     source.extract(member, destination, filter="data")
-    return [*destination.glob("*/include"), *destination.glob("*/tools/util/include")]
+    return [directory for prefix in prefixes for directory in destination.glob(f"*/{prefix}")]
 
 
 def cutlass_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
@@ -234,11 +241,27 @@ def cutlass_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
             )
         return system_includes([directory])
     archive, checksum = cutlass_archive(root, prefix)
-    return system_includes(extract_cutlass(archive, checksum, temporary))
+    prefixes = ("include/", "tools/util/include/")
+    return system_includes(verified_header_dirs(archive, checksum, temporary, prefixes))
 
 
-def cuda_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
-    arch = "sm_100a" if name in SM100A_SOURCES or name.lower().endswith(".cuh") else "sm_100"
+def index_deepgemm_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
+    recipe = root / "core/deepgemm-index.lua"
+    spec = re.search(r'add_versions\("([0-9a-f]{40})",\s*"([0-9a-f]{64})"\)', recipe.read_text())
+    if spec is None:
+        raise ValueError("Cannot read the pinned DeepGEMM revision and SHA-256.")
+    revision, checksum = spec.groups()
+    override = os.environ.get("SGLANG_DEEPGEMM_ARCHIVE")
+    cached = host_cache(prefix) / "deepgemm" / checksum / f"deepgemm-{revision}.tar.gz"
+    archive = Path(override).resolve() if override else cached
+    paths = verified_header_dirs(archive, checksum, temporary, ("deep_gemm/include/",))
+    runpy.run_path(str(root / "core/deepgemm-index.py"))["generate"](paths[0])
+    return system_includes(paths)
+
+
+def cuda_flags(name: str, prefix: Path, *, sm100a: bool = False) -> tuple[list[str], ...]:
+    advanced = sm100a or name in SM100A_SOURCES or name.lower().endswith(".cuh")
+    arch = "sm_100a" if advanced else "sm_100"
     flags = [
         "-std=c++23",
         "-x",
@@ -269,7 +292,8 @@ def cuda_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
 def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
     suffix = Path(name).suffix.lower()
     if suffix in CUDA_SUFFIXES:
-        return cuda_flags(package_source(name), prefix)
+        sm100a = name.startswith(("packages/model-deepseek-v41/", "packages/ops-deepseek-v41/"))
+        return cuda_flags(package_source(name), prefix, sm100a=sm100a)
     if suffix == ".c":
         return (["-std=c11", "-x", "c"],)
     flags = ["-std=c++23", "-x", "c++"]
@@ -287,7 +311,13 @@ def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
 
 
 def cutlass_spec(root: Path) -> re.Match[str] | None:
-    for name in ("packages/ops-sm100/xmake.lua", "packages/qwen/xmake.lua", "xmake.lua"):
+    recipes = (
+        "core/cutlass.lua",
+        "packages/ops-sm100/xmake.lua",
+        "packages/qwen/xmake.lua",
+        "xmake.lua",
+    )
+    for name in recipes:
         path = root / name
         if path.is_file() and (spec := CUTLASS_PACKAGE.search(path.read_text(encoding="utf-8"))):
             return spec
@@ -394,6 +424,7 @@ class ClangTidy:
         self.flags = toolchain_flags(self.prefix) + package_includes(self.prefix)
         self.wrapper = temporary / "header.cpp"
         self.cutlass: list[str] | None = None
+        self.index_deepgemm: list[str] | None = None
         self.reported: set[FindingKey] = set()
         self.failed = False
 
@@ -410,10 +441,13 @@ class ClangTidy:
         tidy = [*self.config]
         if path.suffix.lower() in CUDA_SUFFIXES:
             tidy.append("--checks=-misc-const-correctness")
-        needs_cutlass = any(
-            include.startswith((b"cutlass/", b"cute/"))
-            for _, include in include_directives(path.read_bytes())
+        headers = [include for _, include in include_directives(path.read_bytes())]
+        needs_index_deepgemm = any(header.startswith(b"deep_gemm/") for header in headers)
+        needs_cutlass = needs_index_deepgemm or any(
+            header.startswith((b"cutlass/", b"cute/")) for header in headers
         )
+        if needs_index_deepgemm and self.index_deepgemm is None:
+            self.index_deepgemm = index_deepgemm_includes(root, self.prefix, self.wrapper.parent)
         if path.suffix.lower() in HEADER_SUFFIXES:
             self.wrapper.write_text(
                 f"#include {json.dumps(str(path), ensure_ascii=False)}\n", encoding="utf-8"
@@ -423,6 +457,16 @@ class ClangTidy:
         included = set()
         includes = [f"-I{directory}" for directory in project_include_dirs(root, root / name)]
         options = ["-Wall", "-Wextra", *includes, *self.flags]
+        if needs_index_deepgemm:
+            options.extend(self.index_deepgemm or [])
+            options.extend(
+                (
+                    "-D__CUDACC_VER_MAJOR__=(CUDA_VERSION / 1000)",
+                    "-D__CUDACC_VER_MINOR__=(CUDA_VERSION % 1000 / 10)",
+                    "-include",
+                    "crt/sm_100_rt.h",
+                )
+            )
         if trace:
             options.append("-H")
         for variant in source_flags(name, self.prefix):

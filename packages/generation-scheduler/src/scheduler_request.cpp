@@ -159,8 +159,9 @@ struct SchedulerSubmission {
 
 struct SglangSchedulerRequestV1 {
     SglangSchedulerRequestV1(sglang::server::SchedulerService& owner, SchedulerSubmission input);
-    void start(std::span<const SglangSchedulerItemV1> items);
+    void start(std::span<const SglangSchedulerItemV1> items, const SglangSchedulerRouteV1* route);
     void run() noexcept;
+    void cancel() noexcept;
     bool scalar();
     bool indexed();
 
@@ -168,8 +169,11 @@ struct SglangSchedulerRequestV1 {
     int slot;
     std::uint32_t flags;
     std::vector<sglang::server::BatchPrompt> prompts;
+    sglang::server::DepService::Ticket dep_ticket;
     std::vector<std::unique_ptr<sglang::server::BatchRequestId>> controls;
     sglang::server::RequestEvents events;
+    std::mutex lifecycle;
+    bool completed = false;
     std::jthread worker;
 };
 
@@ -180,15 +184,35 @@ SglangSchedulerRequestV1::SglangSchedulerRequestV1(SchedulerService& owner,
     : owner(owner), slot(input.slot), flags(input.flags) {
 }
 
-void SglangSchedulerRequestV1::start(std::span<const SglangSchedulerItemV1> items) {
+void SglangSchedulerRequestV1::start(std::span<const SglangSchedulerItemV1> items,
+                                     const SglangSchedulerRouteV1* route) {
     prompts.reserve(items.size());
     controls.reserve(items.size());
     for (const auto& input : items) {
         RequestItem item(input, owner);
+        if (route != nullptr && owner.dep() != nullptr) {
+            item.prompt.data_parallel_rank = route->data_parallel_rank;
+            if (route->session_id.size != 0)
+                item.prompt.session_id.assign(route->session_id.data, route->session_id.size);
+            if (route->cache_salt.data != nullptr)
+                item.prompt.options.prefix_cache_salt.assign(route->cache_salt.data,
+                                                             route->cache_salt.size);
+        }
         prompts.push_back(std::move(item.prompt));
         controls.push_back(std::move(item.control));
     }
-    worker = std::jthread([this] { run(); });
+    auto* dep = owner.dep();
+    if (dep != nullptr)
+        dep_ticket = dep->submit(std::move(prompts));
+    try {
+        worker = std::jthread([this] { run(); });
+    } catch (...) {
+        if (dep != nullptr) {
+            dep->cancel(dep_ticket);
+            dep->drain(dep_ticket);
+        }
+        throw;
+    }
 }
 
 void SglangSchedulerRequestV1::run() noexcept {
@@ -202,12 +226,29 @@ void SglangSchedulerRequestV1::run() noexcept {
     } catch (...) {
         status = batch_exception(std::current_exception(), &error);
     }
-    owner.complete(slot);
+    if (auto* dep = owner.dep()) {
+        if (status != SGLANG_SCHEDULER_OK)
+            dep->cancel(dep_ticket);
+        dep->drain(dep_ticket);
+    }
+    {
+        const std::scoped_lock lock(lifecycle);
+        completed = true;
+        owner.complete(slot);
+    }
     events.finish(status, error);
 }
 
+void SglangSchedulerRequestV1::cancel() noexcept {
+    events.cancel();
+    const std::scoped_lock lock(lifecycle);
+    if (!completed) {
+        if (auto* dep = owner.dep())
+            dep->cancel(dep_ticket);
+    }
+}
+
 bool SglangSchedulerRequestV1::scalar() {
-    const auto& input = prompts.front();
     sglang::DecoderCallbacks callbacks;
     OutputCursor cursor;
     callbacks.is_cancelled = [this] { return events.cancelled(); };
@@ -227,8 +268,13 @@ bool SglangSchedulerRequestV1::scalar() {
             return events.token(token, score);
         };
     }
-    const auto result = owner.engine().generate(slot, input.prompt, input.options, callbacks, {},
-                                                input.expanded_tokens, input.request_id, &input);
+    const auto result = [&, dep = owner.dep()] {
+        if (dep)
+            return dep->consume(dep_ticket, callbacks);
+        const auto& input = prompts.front();
+        return owner.engine().generate(slot, input.prompt, input.options, callbacks, {},
+                                       input.expanded_tokens, input.request_id, &input);
+    }();
     if (result.finish_reason == sglang::DecoderFinishReason::cancelled)
         return false;
     return events.output(0, result, true, cursor);
@@ -236,7 +282,8 @@ bool SglangSchedulerRequestV1::scalar() {
 
 bool SglangSchedulerRequestV1::indexed() {
     BatchCallbacks callbacks;
-    std::vector<OutputCursor> cursors(prompts.size());
+    auto* dep = owner.dep();
+    std::vector<OutputCursor> cursors(dep != nullptr ? dep_ticket.size() : prompts.size());
     callbacks.is_cancelled = [this] { return events.cancelled(); };
     callbacks.buffer_decode_output = has_flag(flags, SGLANG_SCHEDULER_BUFFER_DECODE);
     if (has_flag(flags, SGLANG_SCHEDULER_ADMISSION_EVENT))
@@ -247,6 +294,8 @@ bool SglangSchedulerRequestV1::indexed() {
             return true;
         return events.output(index, result, final, cursors[index]);
     };
+    if (dep != nullptr)
+        return dep->consume_batch(dep_ticket, callbacks);
     return owner.engine().generate_batch(slot, prompts, callbacks).has_value();
 }
 
@@ -271,6 +320,15 @@ void validate_model_items(const SchedulerService& owner,
 int submit_scheduler_request(void* context, int32_t slot, const SglangSchedulerItemV1* items,
                              std::size_t count, std::uint32_t flags,
                              SglangSchedulerRequestV1** receipt, SglangErrorV1* error) noexcept {
+    return submit_routed_scheduler_request(context, slot, items, count, flags, nullptr, receipt,
+                                           error);
+}
+
+int submit_routed_scheduler_request(void* context, int32_t slot, const SglangSchedulerItemV1* items,
+                                    std::size_t count, std::uint32_t flags,
+                                    const SglangSchedulerRouteV1* route,
+                                    SglangSchedulerRequestV1** receipt,
+                                    SglangErrorV1* error) noexcept {
     if (context == nullptr || items == nullptr || receipt == nullptr || count == 0 ||
         count > decoder_batch_max_lanes || (flags & ~request_flags) != 0 ||
         (!has_flag(flags, SGLANG_SCHEDULER_INDEXED) && count != 1)) {
@@ -282,11 +340,16 @@ int submit_scheduler_request(void* context, int32_t slot, const SglangSchedulerI
     try {
         const std::span inputs(items, count);
         validate_model_items(owner, inputs);
+        if (owner.dep() != nullptr && route != nullptr &&
+            ((route->session_id.size != 0 && route->session_id.data == nullptr) ||
+             (route->cache_salt.size != 0 && route->cache_salt.data == nullptr) ||
+             route->cache_salt.size > decoder_prefix_max_salt_bytes))
+            throw std::invalid_argument("Invalid DEP route strings");
         auto request =
             std::make_unique<SglangSchedulerRequestV1>(owner, SchedulerSubmission{slot, flags});
         owner.begin(slot);
         try {
-            request->start(inputs);
+            request->start(inputs, route);
         } catch (...) {
             owner.complete(slot);
             throw;
@@ -317,7 +380,7 @@ int poll_scheduler_request(SglangSchedulerRequestV1* receipt, std::uint32_t time
 
 void cancel_scheduler_request(SglangSchedulerRequestV1* receipt) noexcept {
     if (receipt != nullptr)
-        receipt->events.cancel();
+        receipt->cancel();
 }
 
 void release_scheduler_request(SglangSchedulerRequestV1* receipt) noexcept {

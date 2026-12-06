@@ -806,13 +806,15 @@ def test_physical_limits_on_the_selected_index(tmp_path: Path) -> None:
     ending = "    return 0;\n}\n"
     width = "value = '" + "a" * 90 + "'\n"
     entries = {f"entries/{index}": "initial\n" for index in range(30)}
-    exact = {name: inside + ending + "\n" * 900, "width.py": width, "guide.md": "word " * 3000}
+    exact = {name: inside + ending + "\n" * 900, "width.py": width, "guide.md": "word " * 1500}
     assert_passed(repo.staged_hook({**entries, **exact}))
     extra = dict(exact)
     extra.update({name: exact[name] + "\n", "width.py": width.replace("a'", "aa'")})
-    extra.update({"entries/extra": "one more\n", "guide.md": "word " * 3001})
+    extra.update({"entries/extra": "one more\n", "guide.md": "word " * 1501})
     result = repo.staged_hook(extra)
-    assert_rejected(result, "31 entries", "more than 100 characters", "3001 visible words")
+    assert_rejected(
+        result, "31 entries", "more than 100 characters", "1501 visible words. The limit is 1,500."
+    )
     assert "more than 1000 lines" in result.stderr
     repo.git("rm", "-f", "entries/extra")
     output = assert_rejected(

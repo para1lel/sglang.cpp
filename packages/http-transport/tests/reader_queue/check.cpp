@@ -142,9 +142,9 @@ struct HttpStatus {
 
 class Server {
   public:
-    Server(BatchService& service, SglangCapabilityV1 model, bool cache)
+    Server(BatchService& service, SglangCapabilityV1 model, bool cache, int reader_capacity)
         : cache_(cache), tokenizer_(model), native_(service, tokenizer_),
-          worker_([&, this] { serve(service); }) {
+          transport_(reader_capacity), worker_([&, this] { serve(service); }) {
     }
 
     ~Server() {
@@ -462,6 +462,25 @@ void check_readers(const Server& server) {
     write_request(recent, "\r\n");
     require_status(read_closed(recent), "200");
     server.check_controls("200");
+}
+
+void check_listen_backlog(const Server& server, int readers) {
+    require(server.listen_backlog() == static_cast<unsigned>(readers),
+            "TCP listener did not reserve the configured reader capacity");
+    auto& state = fixture();
+    state.buffered_burst = &state.idle_burst;
+    const auto probe = request("GET", "/ready");
+    std::vector<Socket> clients;
+    clients.reserve(static_cast<std::size_t>(readers - 1));
+    clients.push_back(server.submit(probe));
+    state.gates.wait_entered(state.idle_burst.accept);
+    for (int i = 1; i < readers - 1; ++i) {
+        clients.push_back(server.submit(probe));
+    }
+    state.gates.release(state.idle_burst.accept);
+    for (const auto& client : clients) {
+        require_status(read_closed(client), "200");
+    }
 }
 
 void check_read_limits(const Server& server) {
@@ -822,7 +841,9 @@ int main(int argc, const char* const* argv) {
         const bool broken_worker = mode == "--worker-failure";
         const bool flush = mode == "--flush";
         const bool cached = mode == "--cache-on" || reader_failure || flush;
-        require(cached || broken_worker || mode == "--cache-off", "Unknown transport test mode");
+        const bool backlog = mode == "--listen-backlog";
+        require(cached || broken_worker || backlog || mode == "--cache-off",
+                "Unknown transport test mode");
         const auto descriptors = fd_count();
         const auto model_state = sglang::model_qwen::create_model({});
         const auto& model_api = sglang::model_qwen::model_api();
@@ -841,9 +862,15 @@ int main(int argc, const char* const* argv) {
             require(rejected, "Invalid listener capacity was accepted");
         }
         {
-            Server server(service, model, cached);
+            constexpr int c64_readers = 65;
+            Server server(service, model, cached, backlog ? c64_readers : capacity + 1);
             server.wait_ready();
-            if (flush) {
+            if (backlog) {
+                phase = "configured TCP backlog";
+                check_listen_backlog(server, c64_readers);
+                server.stop();
+                server.join();
+            } else if (flush) {
                 phase = "ordered cache flush";
                 server.control("/server_info/", {"404"});
                 server.control("/get_server_info/", {"404"});

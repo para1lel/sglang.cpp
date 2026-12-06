@@ -3,6 +3,7 @@
 #include "sglang/server/batch_request.h"
 
 #include <chrono>
+#include <string_view>
 
 namespace sglang::server {
 
@@ -15,7 +16,9 @@ class BatchService {
                            std::shared_ptr<const SglangModelMediaV1> media = nullptr,
                            std::size_t expanded_tokens = 0, BatchRequestId* request_id = nullptr,
                            std::shared_ptr<const SglangModelConstraintV1> constraint = nullptr,
-                           const TextStopFactory& text_stop = TextStopFactory()) const;
+                           const TextStopFactory& text_stop = TextStopFactory(),
+                           int data_parallel_rank = -1,
+                           std::string_view session_id = std::string_view()) const;
     std::optional<std::vector<DecoderResult>>
     generate_batch(int slot, const std::vector<BatchPrompt>& prompts,
                    const BatchCallbacks& callbacks) const;

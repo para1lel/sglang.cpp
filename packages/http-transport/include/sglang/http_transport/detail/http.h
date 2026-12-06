@@ -14,6 +14,7 @@
 namespace sglang::http_transport {
 
 using HttpClock = std::chrono::steady_clock;
+inline constexpr int minimum_listen_backlog = 16;
 
 class FileDescriptor {
   public:
@@ -57,8 +58,8 @@ class Admission {
 
 class Transport {
   public:
-    Transport(int port, const SglangHostV1& host, SglangCapabilityV1 service,
-              SglangCapabilityV1 telemetry);
+    Transport(int port, const SglangHostV1& host, std::size_t max_body_bytes,
+              SglangCapabilityV1 service, SglangCapabilityV1 telemetry);
     ~Transport();
     Transport(const Transport&) = delete;
     Transport& operator=(const Transport&) = delete;
@@ -75,6 +76,7 @@ class Transport {
     void release();
 
     int reader_capacity() const;
+    std::size_t max_body_bytes() const noexcept;
     bool draining() const;
     bool stopping() const;
     void reject() const;
@@ -92,6 +94,7 @@ class Transport {
     FileDescriptor listener_;
     FileDescriptor notification_;
     const int port_;
+    const std::size_t max_body_bytes_;
     const decltype(SglangHostV1::report_fatal) report_fatal_;
     void* const host_context_;
     const SglangServiceControlV1& service_;

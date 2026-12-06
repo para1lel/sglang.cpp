@@ -165,6 +165,7 @@ __global__ void project(const __nv_bfloat16* input, Matrix weight, void* output,
     }
 }
 
+template <bool Vectorized = false>
 __global__ void prepare_stock_input(const __nv_bfloat16* input, __nv_bfloat16* output) {
     const int lane = static_cast<int>(threadIdx.x);
     const int groups = static_cast<int>(blockDim.x) / 4;
@@ -172,19 +173,38 @@ __global__ void prepare_stock_input(const __nv_bfloat16* input, __nv_bfloat16* o
     const int channel = (lane % 4) * 2;
     const int offset = (group * tile) + channel;
     const auto activation = load_activation<true>(input + offset, true);
+    if constexpr (Vectorized) {
+        const int group_offset = group * tile;
+        auto* packed = reinterpret_cast<uint4*>(output + group_offset) + (lane % 4);
+        *packed = make_uint4(activation.pair[0], activation.pair[1], activation.pair[2],
+                             activation.pair[3]);
+    } else {
 #pragma unroll
-    for (int64_t segment = 0; segment < 4; ++segment) {
-        reinterpret_cast<unsigned*>(output + offset + (segment * 8))[0] = activation.pair[segment];
+        for (int64_t segment = 0; segment < 4; ++segment) {
+            reinterpret_cast<unsigned*>(output + offset + (segment * 8))[0] =
+                activation.pair[segment];
+        }
     }
 }
 
-template <int Warps, int RowTiles>
+template <bool Vectorized>
+__device__ Fragments load_prepared_activation(const __nv_bfloat16* input, bool live) {
+    if constexpr (Vectorized) {
+        const uint4 packed = live ? *reinterpret_cast<const uint4*>(input) : uint4{};
+        return {{packed.x, packed.y, packed.z, packed.w}};
+    } else {
+        return load_activation<false>(input, live);
+    }
+}
+
+template <int Warps, int RowTiles, bool Vectorized = false>
 __global__ void project_prepared(const __nv_bfloat16* input, Matrix weight, void* output,
                                  int rows) {
     const int lane = static_cast<int>(threadIdx.x) % warp_size;
     const int warp = static_cast<int>(threadIdx.x) / warp_size;
     const int column = ((static_cast<int>(blockIdx.x) * Warps) + warp) * column_count;
     const int channel = (lane % 4) * 2;
+    const int input_channel = Vectorized ? channel * 4 : channel;
     const int tile_row = static_cast<int>(blockIdx.y) * RowTiles * row_count;
     const int first = tile_row + (lane / 4);
     float sums[RowTiles][4]{};
@@ -198,17 +218,18 @@ __global__ void project_prepared(const __nv_bfloat16* input, Matrix weight, void
         const int row1 = row0 + (row_count / 2);
         top_live[m] = row0 < rows;
         bottom_live[m] = row1 < rows;
-        top[m] = input + (static_cast<int64_t>(top_live[m] ? row0 : 0) * weight.cols) + channel;
+        top[m] =
+            input + (static_cast<int64_t>(top_live[m] ? row0 : 0) * weight.cols) + input_channel;
         bottom[m] =
-            input + (static_cast<int64_t>(bottom_live[m] ? row1 : 0) * weight.cols) + channel;
+            input + (static_cast<int64_t>(bottom_live[m] ? row1 : 0) * weight.cols) + input_channel;
     }
 #pragma unroll 4
     for (int k = 0; k < weight.cols; k += tile) {
         const auto right = load_weights<true>(weight, column + (lane / 4), k + channel);
 #pragma unroll
         for (int m = 0; m < RowTiles; ++m) {
-            const auto a0 = load_activation<false>(top[m] + k, top_live[m]);
-            const auto a1 = load_activation<false>(bottom[m] + k, bottom_live[m]);
+            const auto a0 = load_prepared_activation<Vectorized>(top[m] + k, top_live[m]);
+            const auto a1 = load_prepared_activation<Vectorized>(bottom[m] + k, bottom_live[m]);
             multiply(sums[m], a0, a1, right);
         }
     }
@@ -225,6 +246,26 @@ __global__ void project_prepared(const __nv_bfloat16* input, Matrix weight, void
                              sums[m] + 2);
         }
     }
+}
+
+template <bool Vectorized>
+cudaError_t launch_dspark_output(const __nv_bfloat16* input, Matrix weight, void* output, int rows,
+                                 __nv_bfloat16* scratch, cudaStream_t stream) {
+    constexpr int threads = 256;
+    constexpr int warps = 2;
+    constexpr int row_tiles = 2;
+    constexpr int columns = warps * column_count;
+    constexpr int block_rows = row_tiles * row_count;
+    const int elements = rows * weight.cols;
+    prepare_stock_input<Vectorized>
+        <<<elements / tile / (threads / 4), threads, 0, stream>>>(input, scratch);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+        return status;
+    }
+    const dim3 grid(weight.rows / columns, ((rows - 1) / block_rows) + 1);
+    project_prepared<warps, row_tiles, Vectorized>
+        <<<grid, warps * warp_size, 0, stream>>>(scratch, weight, output, rows);
+    return cudaGetLastError();
 }
 
 template <int Warps>
@@ -271,9 +312,6 @@ namespace sglang::deepseek_v41 {
 
 cudaError_t dspark_output_mxfp8(const void* input, Matrix weight, void* output, int32_t rows,
                                 void* scratch, size_t scratch_bytes, cudaStream_t stream) {
-    constexpr int threads = 256;
-    constexpr int warps = 2;
-    constexpr int row_tiles = 2;
     if (rows < 45 || rows > 75 || weight.rows != 5120 || weight.cols != 8192 ||
         weight.format != WeightFormat::mxfp8 || weight.data == nullptr ||
         weight.scales == nullptr || input == nullptr || output == nullptr || scratch == nullptr ||
@@ -285,19 +323,14 @@ cudaError_t dspark_output_mxfp8(const void* input, Matrix weight, void* output, 
     if (scratch_bytes < static_cast<size_t>(elements) * sizeof(__nv_bfloat16)) {
         return cudaErrorInvalidValue;
     }
+    const auto* source = static_cast<const __nv_bfloat16*>(input);
     auto* staged = static_cast<__nv_bfloat16*>(scratch);
-    warp_projection::prepare_stock_input<<<elements / warp_projection::tile / (threads / 4),
-                                           threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(input), staged);
-    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
-        return status;
+    if (reinterpret_cast<uintptr_t>(scratch) % alignof(uint4) == 0) {
+        return warp_projection::launch_dspark_output<true>(source, weight, output, rows, staged,
+                                                           stream);
     }
-    constexpr int columns = warps * warp_projection::column_count;
-    constexpr int block_rows = row_tiles * warp_projection::row_count;
-    const dim3 grid(weight.rows / columns, ((rows - 1) / block_rows) + 1);
-    warp_projection::project_prepared<warps, row_tiles>
-        <<<grid, warps * warp_projection::warp_size, 0, stream>>>(staged, weight, output, rows);
-    return cudaGetLastError();
+    return warp_projection::launch_dspark_output<false>(source, weight, output, rows, staged,
+                                                        stream);
 }
 
 }

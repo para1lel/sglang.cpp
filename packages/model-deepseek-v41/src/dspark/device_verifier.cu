@@ -102,6 +102,136 @@ __global__ void normalize(const DeviceVerification wave) {
     }
 }
 
+constexpr int32_t tiled_normalization_lanes = 16;
+constexpr int32_t normalization_tile = 2048;
+
+__device__ VerificationRow& normalization_row(const DeviceVerification& wave, int32_t lane,
+                                              int32_t step) {
+    return wave.rows[(lane * (draft_block_size + 1)) + step];
+}
+
+__global__ void normalization_max(const DeviceVerification wave) {
+    const auto lane = static_cast<int32_t>(blockIdx.x);
+    if (!is_active(wave, lane)) {
+        return;
+    }
+    const auto step = static_cast<int32_t>(blockIdx.y);
+    const auto* target = target_weights(wave, wave.items[lane].item.score_offset, step);
+    __shared__ FloatReduce::TempStorage scratch;
+    float local_max = -CUDART_INF_F;
+    for (auto token = static_cast<int32_t>(threadIdx.x); token < vocabulary; token += threads) {
+        local_max = fmaxf(local_max, target[token]);
+    }
+    const float row_max = FloatReduce(scratch).Reduce(local_max, cuda::maximum<>{});
+    if (threadIdx.x == 0) {
+        normalization_row(wave, lane, step).target_mass = row_max;
+    }
+}
+
+template <bool exponentiate> __global__ void normalization_weights(const DeviceVerification wave) {
+    const auto lane = static_cast<int32_t>(blockIdx.x);
+    if (!is_active(wave, lane)) {
+        return;
+    }
+    const auto step = static_cast<int32_t>(blockIdx.y);
+    const double mass = normalization_row(wave, lane, step).target_mass;
+    if constexpr (!exponentiate) {
+        if (mass <= 0.0) {
+            return;
+        }
+    }
+    auto* target = target_weights(wave, wave.items[lane].item.score_offset, step);
+    const auto first = static_cast<int32_t>(blockIdx.z) * normalization_tile;
+    const auto end = min(first + normalization_tile, vocabulary);
+    for (int32_t token = first + static_cast<int32_t>(threadIdx.x); token < end; token += threads) {
+        if constexpr (exponentiate) {
+            target[token] = static_cast<float>(exp(static_cast<double>(target[token]) - mass));
+        } else {
+            target[token] = static_cast<float>(target[token] / mass);
+        }
+    }
+}
+
+struct MassSums {
+    double target;
+    double draft;
+};
+
+__device__ __forceinline__ void store_normalization_mass(VerificationRow& row, MassSums mass,
+                                                         MassReduce::TempStorage& scratch,
+                                                         double& normalization) {
+    if (threadIdx.x == 0) {
+        normalization = isfinite(mass.target) && mass.target > 0.0 ? mass.target : 0.0;
+        row.target_mass = normalization;
+    }
+    __syncthreads();
+    if (normalization == 0.0) {
+        if (threadIdx.x == 0) {
+            row.proposal_inverse_mass = 0.0;
+        }
+        return;
+    }
+    const double draft_mass = MassReduce(scratch).Sum(mass.draft);
+    if (threadIdx.x == 0) {
+        row.proposal_inverse_mass =
+            isfinite(draft_mass) && draft_mass > 0.0 ? 1.0 / draft_mass : 0.0;
+    }
+}
+
+template <bool final> __global__ void normalization_mass(const DeviceVerification wave) {
+    const auto lane = static_cast<int32_t>(blockIdx.x);
+    if (!is_active(wave, lane)) {
+        return;
+    }
+    const auto step = static_cast<int32_t>(blockIdx.y);
+    auto& row = normalization_row(wave, lane, step);
+    if constexpr (final) {
+        if (row.target_mass <= 0.0) {
+            return;
+        }
+    }
+    const auto& item = wave.items[lane].item;
+    const auto* target = target_weights(wave, item.score_offset, step);
+    const float* proposal = nullptr;
+    if constexpr (!final) {
+        if (step < draft_block_size) {
+            proposal = proposal_weights(wave, item.proposal_row, step);
+        }
+    }
+    __shared__ MassReduce::TempStorage scratch;
+    double sum = 0.0;
+    double draft_sum = 0.0;
+    for (auto token = static_cast<int32_t>(threadIdx.x); token < vocabulary; token += threads) {
+        sum += target[token];
+        if constexpr (!final) {
+            if (proposal != nullptr) {
+                draft_sum += proposal[token];
+            }
+        }
+    }
+    const double mass = MassReduce(scratch).Sum(sum);
+    if constexpr (final) {
+        if (threadIdx.x == 0) {
+            row.target_mass = mass;
+        }
+    } else {
+        __shared__ double normalization;
+        store_normalization_mass(row, {mass, draft_sum}, scratch, normalization);
+    }
+}
+
+cudaError_t normalize_tiled(const DeviceVerification& wave, uint32_t blocks, cudaStream_t stream) {
+    const dim3 rows(blocks, draft_block_size + 1);
+    const dim3 tiles(blocks, draft_block_size + 1,
+                     (vocabulary + normalization_tile - 1) / normalization_tile);
+    normalization_max<<<rows, threads, 0, stream>>>(wave);
+    normalization_weights<true><<<tiles, threads, 0, stream>>>(wave);
+    normalization_mass<false><<<rows, threads, 0, stream>>>(wave);
+    normalization_weights<false><<<tiles, threads, 0, stream>>>(wave);
+    normalization_mass<true><<<rows, threads, 0, stream>>>(wave);
+    return cudaGetLastError();
+}
+
 struct ResidualDistribution {
     const float* target;
     const float* proposal;
@@ -256,9 +386,15 @@ __global__ __launch_bounds__(threads) void select_token(const DeviceVerification
 cudaError_t draft_verify_device(const DeviceVerification& wave, int32_t count,
                                 cudaStream_t stream) {
     const auto blocks = static_cast<uint32_t>(count);
-    normalize<<<dim3(blocks, draft_block_size + 1), threads, 0, stream>>>(wave);
-    if (const auto result = cudaGetLastError(); result != cudaSuccess) {
-        return result;
+    cudaError_t normalization = cudaSuccess;
+    if (count <= tiled_normalization_lanes) {
+        normalization = normalize_tiled(wave, blocks, stream);
+    } else {
+        normalize<<<dim3(blocks, draft_block_size + 1), threads, 0, stream>>>(wave);
+        normalization = cudaGetLastError();
+    }
+    if (normalization != cudaSuccess) {
+        return normalization;
     }
     evaluate_prefix<<<dim3(blocks, draft_block_size), threads, 0, stream>>>(wave);
     if (const auto result = cudaGetLastError(); result != cudaSuccess) {

@@ -30,6 +30,8 @@ The operator shared library exports a function table and links private static ke
 
 Operator 2.1 added routed TMA and wide sparse prefill, then optional banked and fused prefill. Optional calls check table size and callback pointers. Operator 3.0 reserves the former DSpark Markov slot and propagates tensor-map encoding errors for selected paths. [Slots](../packages/ops-deepseek-v41/include/sglang/ops/deepseek_v41_api.h#L337-L365)<!-- prefix: "int32_t (*en" --> · [Markov slot](../packages/ops-deepseek-v41/include/sglang/ops/deepseek_v41_api.h#L331)<!-- prefix: "void (*reser" --> · [Routed guard](../packages/model-deepseek-v41/src/operator_client.cpp#L124-L129)<!-- prefix: "bool Operato" --> · [Banked guard](../packages/model-deepseek-v41/src/operator_client.cpp#L269-L274)<!-- prefix: "bool Operato" --> · [Fused guard](../packages/model-deepseek-v41/src/operator_client.cpp#L294-L301)<!-- prefix: "size_t Opera" -->
 
+Compact prefill is optional in operator 3.0. Check table size, callbacks and workspace before dispatch. [Slots](../packages/ops-deepseek-v41/include/sglang/ops/deepseek_v41_api.h#L368-L373)<!-- prefix: "size_t (*com" --> · [Provider guard](../packages/model-deepseek-v41/src/operator_client.cpp#L308-L314)<!-- prefix: "size_t Opera" --> · [Routing](../packages/model-deepseek-v41/docs/README.md#graphs-and-target-execution)
+
 Keep every package within the [30,000-line per-plugin limit](development.md#plugin-code-size).
 
 ### Paged index scoring
@@ -41,6 +43,10 @@ On supported B200s, layers 2, 8 and 14 can score MXFP4 index keys from KV pages.
 On supported B200s, layers 24, 28, 32 and 36 use the retained candidate roster from layer 20. The restricted path requires 24–144 query rows, 32 heads, top-k 512, 2,048 candidate blocks, 64-key packed subpages, and 128- or 256-row physical pages. The selector uses four cooperating thread blocks per query row. It preserves logical index order and chooses the lower logical index at a score tie. Other shapes use the standard scorer and selector. [Restricted dispatch](../packages/ops-deepseek-v41/src/index.cu#L587-L603)<!-- prefix: "const size_t" -->
 
 Query packing, per-call scheduling and BF16 scores share the existing index workspace. The operator reserves 3,391,872 bytes at 48 rows and 6,783,744 bytes at 96 rows for either path. The restricted path adds no persistent allocation or KV cache charge. [Workspace implementation](../packages/ops-deepseek-v41/src/index_restricted.cu#L319-L323)<!-- prefix: "size_t restr" -->
+
+### Adaptive graph indexing
+
+CUDA 13+ dense H32/K512 graphs at W6–W144 select compact indexing at ≤196,608 visible index rows per live span. Eligible plans use 128-row lower-layer pages or 256-row layer-20 candidate pages. Longer spans, eager calls and unsupported captures use stock indexing. [Eligibility](../packages/ops-deepseek-v41/src/index_compact_graph.inc#L75-L91)<!-- prefix: "bool compact" --> · [Predicate](../packages/ops-deepseek-v41/src/index_compact_selector.inc#L199-L208)<!-- prefix: "int32_t leng" -->
 
 DeepGEMM, CUTLASS and the FlashMLA source used by fused prefill ship notices in `share/licenses/sglang-ops-deepseek-v41`. [License installation](../packages/ops-deepseek-v41/xmake.lua#L42-L45)<!-- prefix: "add_installf" -->
 

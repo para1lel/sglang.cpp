@@ -660,17 +660,37 @@ size_t index_workspace(int32_t rows, int32_t max_visible, bool restricted) {
            index_selection_scratch_bytes(rows, static_cast<int32_t>(elements));
 }
 
-cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, IndexPlan plan,
-                                 float weight_scale, void* workspace, cudaStream_t stream) {
-    if (plan.rows == 0) {
-        return cudaSuccess;
+}
+
+#if CUDART_VERSION >= 13000
+    #include "index_compact_selector.inc"
+#endif
+
+namespace sglang::deepseek_v41 {
+namespace {
+
+#if CUDART_VERSION >= 13000
+    #include "index_compact_graph.inc"
+#endif
+
+cudaError_t select_bounded_tile(const uint8_t* queries, const __nv_bfloat16* weights,
+                                IndexPlan tile, IndexSelectionOptions launch, cudaStream_t stream,
+                                [[maybe_unused]] bool compact_producer) {
+#if CUDART_VERSION >= 13000
+    if (compact_producer) {
+        detail::launch_index_mxfp4(queries, weights, tile, launch.weight_scale, stream);
+        launch_cluster_selection(tile, false, stream);
+        launch_cluster_selection(tile, true, stream);
+        return cudaGetLastError();
     }
+#endif
+    return select_index(queries, weights, tile, launch, stream);
+}
+
+cudaError_t launch_bounded_index(const uint8_t* queries, const void* weights, IndexPlan plan,
+                                 float weight_scale, void* workspace, cudaStream_t stream,
+                                 [[maybe_unused]] bool compact_producer) {
     const bool restricted = plan.candidates != nullptr;
-    if (index_workspace(plan.rows, plan.max_visible, restricted) == 0 || workspace == nullptr ||
-        queries == nullptr || weights == nullptr || plan.spans == nullptr ||
-        plan.selected == nullptr) {
-        return cudaErrorInvalidValue;
-    }
     const auto scratch = index_scratch(plan);
     plan.score_stride = scratch.stride;
     plan.scores = static_cast<float*>(workspace);
@@ -691,13 +711,63 @@ cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, In
             tile.candidate_output += candidate_offset;
         }
         const auto head_offset = static_cast<int64_t>(first) * plan.heads;
-        const auto status =
-            select_index(queries + (head_offset * index_row_bytes), head_weights + head_offset,
-                         tile, {weight_scale, selection_bytes}, stream);
+        const auto status = select_bounded_tile(
+            queries + (head_offset * index_row_bytes), head_weights + head_offset, tile,
+            {weight_scale, selection_bytes}, stream, compact_producer);
         if (status != cudaSuccess) {
             return status;
         }
     }
     return cudaSuccess;
+}
+
+}
+
+cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, IndexPlan plan,
+                                 float weight_scale, void* workspace, cudaStream_t stream) {
+    if (plan.rows == 0) {
+        return cudaSuccess;
+    }
+    const bool restricted = plan.candidates != nullptr;
+    if (index_workspace(plan.rows, plan.max_visible, restricted) == 0 || workspace == nullptr ||
+        queries == nullptr || weights == nullptr || plan.spans == nullptr ||
+        plan.selected == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const auto stock = [&](cudaStream_t on) {
+        return launch_bounded_index(queries, weights, plan, weight_scale, workspace, on, false);
+    };
+#if CUDART_VERSION >= 13000
+    if (stream != nullptr && compact_index_plan(plan, weight_scale)) {
+        cudaStreamCaptureStatus capture{};
+        cudaGraph_t graph{};
+        const cudaGraphNode_t* dependencies{};
+        const cudaGraphEdgeData* edges{};
+        size_t count{};
+        const auto inspect = cudaStreamGetCaptureInfo(stream, &capture, nullptr, &graph,
+                                                      &dependencies, &edges, &count);
+        if (inspect == cudaSuccess && capture == cudaStreamCaptureStatusActive) {
+            const bool producer = plan.candidate_output != nullptr;
+            auto status = cudaErrorNotSupported;
+            if (!producer || configure_compact_producer()) {
+                auto short_plan = plan;
+                short_plan.max_visible = cluster_capacity;
+                const auto compact = [&](cudaStream_t on) {
+                    return launch_bounded_index(queries, weights, short_plan, weight_scale,
+                                                workspace, on, producer);
+                };
+                status = capture_index_route(plan, stream, graph, dependencies, edges, count,
+                                             compact, stock);
+            }
+            if (status == cudaSuccess || status == cudaErrorStreamCaptureInvalidated) {
+                return status;
+            }
+            static_cast<void>(cudaGetLastError());
+        } else if (inspect != cudaSuccess) {
+            static_cast<void>(cudaGetLastError());
+        }
+    }
+#endif
+    return stock(stream);
 }
 }

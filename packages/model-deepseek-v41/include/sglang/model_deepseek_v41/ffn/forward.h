@@ -66,6 +66,7 @@ struct FfnRank {
     void* output;
     const Operators* ops;
     const uint16_t* image_mask = nullptr;
+    int output_capacity = 0;
 };
 
 struct FfnRoutes {

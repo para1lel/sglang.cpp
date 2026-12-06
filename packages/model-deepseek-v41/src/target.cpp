@@ -788,6 +788,8 @@ void TargetState::layer(int32_t index, const std::array<const DecodeBucket*, dep
             rank.stream.get(),       rank.rows,       rank.work.input.data(),
             rank.work.output.data(), &rank.operators, rank.image_mask(),
         };
+        if (index < upper_prefill_layer())
+            ffn[i].output_capacity = static_cast<int>(rank.work.output.size() / row_bytes);
     }
     if (mega_ffn != nullptr)
         mega_ffn->forward(index, ffn);

@@ -114,7 +114,7 @@ int destroy(void* context, SglangErrorV1* error) {
     }
 }
 
-const SglangQwenDecoderV1 api{sizeof(api), create, destroy, encode_media, run_generate};
+const SglangQwenDecoderV1 api{sizeof(api), create, destroy, encode_media, nullptr};
 
 int capability(void* instance, const char* name, SglangCapabilityV1* result, SglangErrorV1* error) {
     if (std::strcmp(name, SGLANG_QWEN_DECODER_CAPABILITY) == 0) {

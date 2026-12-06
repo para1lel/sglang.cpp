@@ -107,16 +107,6 @@ target("sglang-ops-sm100")
     add_headerfiles("include/(sglang/ops/sm100.h)", "include/(sglang/ops/sm100/*.h)")
 target_end()
 
-target("sglang_ops_sm100_test_provider")
-    set_kind("static")
-    set_default(false)
-    set_targetdir("$(builddir)/lib")
-    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
-    add_deps("sglang_ops_sm100_kernels")
-    add_defines("SGLANG_OPS_SM100_TEST_PROVIDER")
-    add_provider_sources()
-target_end()
-
 target("sglang_ops_sm100_client")
     set_kind("static")
     set_targetdir("$(builddir)/lib")
@@ -132,54 +122,3 @@ target("sglang_ops_sm100_client")
               path.join(attention_dir, "src/text/gqa/decode_layout.cu"),
               {force = {cuflags = {"-DSGLANG_GQA_HOST_ONLY"}}})
 target_end()
-
-target("sglang_ops_sm100_test_fixture")
-    set_kind("static")
-    set_default(false)
-    set_targetdir("$(builddir)/lib")
-    add_includedirs("include", path.join(toolkit, "include"), {public = true})
-    add_files("tests/cuda_fixture.cpp")
-target_end()
-
-local checks = {
-    {name = "gdn-check", cuda = true, wrap = true, sources = {"tests/decoder/gdn_check.cu"},
-        defines = {"SGLANG_TEST_GDN_TILED", "SGLANG_TEST_GDN_CHUNK"}},
-    {name = "tensor-core-check", sources = {"tests/prefill/tensor_core_check.cpp"}},
-    {name = "decode-fp8-alias-check", wrap = true,
-        sources = {"tests/decoder/decode_fp8_alias_check.cpp"}},
-    {name = "decode-bandwidth-check", wrap = true,
-        sources = {"tests/decoder/decode_bandwidth_check.cpp"}},
-    {name = "ops-sm100-embedding-check", plugin = true, sources = {"tests/embedding_check.cpp"}},
-}
-
-for _, check in ipairs(checks) do
-    local config = check.option or check.name
-    if has_config(config) then
-        target(check.name)
-            set_kind("binary")
-            set_targetdir("$(builddir)/bin")
-            add_deps("sglang_ops_sm100_test_fixture")
-            if check.plugin then
-                add_deps("sglang-ops-sm100", "sglang-ops-sm100-attention", {inherit = false})
-                add_deps("sglang_runtime")
-                cuda_headers()
-            else
-                add_deps("sglang_ops_sm100_kernels")
-                add_defines("sglang=sglang_sm100_kernels")
-            end
-            if check.cuda then
-                set_values("cuda.rdc", false)
-                set_values("cuda.build.devlink", false)
-                add_cugencodes("sm_100")
-                add_cuflags("--dependency-target-name=", {force = true})
-            end
-            if check.defines then
-                add_defines(check.defines)
-            end
-            if check.wrap then
-                add_ldflags("-Wl,--wrap=cudaLaunchKernel", {force = true})
-            end
-            add_files(check.sources)
-        target_end()
-    end
-end

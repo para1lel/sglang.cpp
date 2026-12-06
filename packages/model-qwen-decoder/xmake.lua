@@ -41,27 +41,8 @@ target("sglang-model-qwen-decoder")
              "sglang-parallel-runtime", "sglang-sequence-cache", "sglang-ops-sm100",
              {inherit = false})
     add_includedirs("../model-qwen-vision/include")
-    add_files("src/plugin/*.cpp", "apps/launch.cpp", "apps/generate_model.cpp")
+    add_files("src/plugin/*.cpp", "apps/launch.cpp")
     add_headerfiles("include/(sglang/qwen_decoder_api.h)")
     add_headerfiles("../model-qwen/include/(sglang/model_api.h)",
                     "../model-qwen/include/(sglang/model_batch_api.h)")
 target_end()
-
-target("sglang_model_qwen_cuda_fixture")
-    cuda_archive()
-    set_default(false)
-    add_deps("sglang_cuda_support")
-    add_files("tests/fixtures/cuda_execution_fixture.cpp")
-target_end()
-
-target("sglang_model_qwen_execution_fixture")
-    cuda_archive()
-    set_default(false)
-    add_deps("sglang_model_qwen_cuda_fixture", "sglang_decoder")
-    add_includedirs("../ops-sm100-attention/include", "../service-control/include",
-                    "../telemetry/include")
-    add_files("tests/fixtures/model_execution_fixture.cpp")
-    add_syslinks("dl", {public = true})
-target_end()
-
-includes("checks.lua")

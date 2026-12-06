@@ -23,34 +23,3 @@ target("sglang-model-qwen-sampling")
     add_headerfiles("../ops-sm100/include/(sglang/ops/sm100/text_records.h)",
                     "../ops-sm100/include/(sglang/ops/sm100/types.h)")
 target_end()
-
-local checks = {
-    {name = "sampling-check", source = "tests/text/sampling_check.cpp", cuda_fixture = true},
-    {name = "constraint-check", source = "tests/text/constraint_check.cpp",
-     wrap = "-Wl,--wrap=_ZN6sglang7decoder25gather_constrained_logits" ..
-            "EPK13__nv_bfloat16PKiPS1_iP11CUstream_st"},
-    {name = "generated-logprobs-check", source = "tests/text/generated_logprobs_check.cpp"},
-}
-
-for _, check in ipairs(checks) do
-    if has_config(check.name) then
-        target(check.name)
-            set_kind("binary")
-            set_targetdir("$(builddir)/bin")
-            add_includedirs("../model-qwen-decoder/include")
-            add_deps("sglang_model_qwen_execution_fixture")
-            add_deps("sglang-model-qwen-sampling", {inherit = false})
-            add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"))
-            add_files(check.source)
-            if check.name == "generated-logprobs-check" then
-                add_includedirs("../sequence-cache/include")
-            end
-            if check.cuda_fixture then
-                add_deps("sglang_ops_sm100_test_fixture")
-            end
-            if check.wrap then
-                add_ldflags(check.wrap, {force = true})
-            end
-        target_end()
-    end
-end

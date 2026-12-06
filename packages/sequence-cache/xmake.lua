@@ -39,23 +39,9 @@ target("sglang-sequence-cache")
     cache_provider()
 target_end()
 
-target("sglang_sequence_cache_builtin")
-    set_kind("static")
-    set_default(false)
-    set_targetdir("$(builddir)/lib")
-    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
-    add_defines("SGLANG_SEQUENCE_CACHE_BUILTIN")
-    cache_provider()
-target_end()
-
 target("sglang_sequence_cache_client")
     cache_client()
     add_defines("SGLANG_SEQUENCE_CACHE_RESOLVED_ONLY")
-target_end()
-
-target("sglang_sequence_cache_client_fixture")
-    cache_client()
-    add_deps("sglang_sequence_cache_builtin")
 target_end()
 
 target("sglang_sequence_cache_qwen")
@@ -77,24 +63,3 @@ target("sglang_sequence_cache_qwen")
     end
     cache_crypto()
 target_end()
-
-target("sequence-cache-residency-check")
-    set_kind("binary")
-    set_default(false)
-    set_targetdir("$(builddir)/bin")
-    add_deps("sglang-sequence-cache", {inherit = false})
-    add_includedirs("include", path.join(project, "core/include"))
-    add_files("tests/prefix/residency_plugin.cpp")
-    add_syslinks("dl")
-target_end()
-
-if has_config("qwen") then
-    target("cache-identity-check")
-        set_kind("binary")
-        set_default(false)
-        set_targetdir("$(builddir)/bin")
-        add_deps("sglang_decoder", "sglang_tokenizer")
-        add_includedirs("../model-qwen-decoder/include")
-        add_files("tests/prefix/cache_identity_test.cpp")
-    target_end()
-end

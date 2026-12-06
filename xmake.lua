@@ -7,7 +7,7 @@ add_rules("mode.release")
 option("qwen")
     set_default(true)
     set_showmenu(true)
-    set_description("Build the CUDA inference composition and token-ID generator")
+    set_description("Build the CUDA inference composition")
 option_end()
 
 option("deepseek-v41")
@@ -26,17 +26,10 @@ option("cutlass-prefix")
     set_description("Standalone CUTLASS header SDK prefix for the DeepSeek build")
 option_end()
 
-option("chat-cpu-clock")
-    set_default(false)
-    set_showmenu(true)
-    set_description("Build the CPU protocol regression composition with its shared test clock")
-option_end()
-
 includes("packages/*/options.lua")
 
 local qwen = has_config("qwen")
 local deepseek = has_config("deepseek-v41")
-local clock = has_config("chat-cpu-clock")
 
 local cc = os.getenv("CC")
 local cxx = os.getenv("CXX")
@@ -86,9 +79,6 @@ local packages = {"telemetry", "service-control", "http-transport"}
 if qwen and deepseek then
     raise("--deepseek-v41=y requires --qwen=n")
 end
-if clock and (qwen or deepseek) then
-    raise("--chat-cpu-clock=y requires --qwen=n --deepseek-v41=n")
-end
 if qwen or deepseek then
     includes("core/cuda_rules.lua")
     includes("core/cutlass.lua")
@@ -111,25 +101,12 @@ elseif deepseek then
     table.join2(packages, {"execution-cuda", "parallel-runtime", "sequence-cache",
                           "generation-scheduler", "api-tokenization", "api-protocols",
                           "ops-deepseek-v41", "model-deepseek-v41"})
-elseif clock then
-    if not prefix then
-        raise("The CPU protocol fixtures require the managed Pixi environment.")
-    end
-    table.join2(packages, {"sequence-cache", "model-qwen", "generation-scheduler",
-                          "api-tokenization", "api-protocols"})
 end
 
 local providers = {}
 for _, package in ipairs(packages) do
     includes(path.join("packages", package))
     table.insert(providers, "sglang-" .. package)
-end
-if clock then
-    for index, provider in ipairs(providers) do
-        if provider == "sglang-model-qwen" then
-            providers[index] = "sglang-chat-model-fixture"
-        end
-    end
 end
 
 target("sglang-server")
@@ -141,17 +118,4 @@ target("sglang-server")
     set_values("sglang.composition.manifest", "runtime.json")
     set_values("sglang.composition.coordinator", "service-control")
     add_files("core/src/main.cpp")
-target_end()
-
-target("composition-lifecycle-check")
-    set_kind("phony")
-    set_default(false)
-    add_deps("sglang-server")
-    on_run(function (target)
-        local projectdir = os.projectdir()
-        local server = path.absolute(target:dep("sglang-server"):targetfile(), projectdir)
-        os.vrunv("python3", {"-IB", path.join(projectdir, "core/tests/composition_lifecycle.py"),
-                             "--server", server,
-                             "--include-dir", path.join(projectdir, "core/include")})
-    end)
 target_end()

@@ -3,18 +3,17 @@ set -euo pipefail
 
 usage() {
     echo "Usage: bash tools/build.sh [--build-dir DIRECTORY] [--gpu INDEX] [--nvrtc]"
-    echo "                           [--mxfp8-check] [--offline]"
+    echo "                           [--offline]"
     echo "       bash tools/build.sh --deepseek-v41 [--build-dir DIRECTORY]"
     echo "                           [--install-dir DIRECTORY] [--cuda DIRECTORY]"
     echo "                           [--nccl-prefix DIRECTORY]"
     echo "                           [--cutlass-prefix DIRECTORY] [--offline]"
     echo "                           [--image-codec-prefix DIRECTORY]"
-    echo "The default gate builds sglang-server, its plugins, sglang-generate and toolchain probes."
+    echo "The default gate builds sglang-server, its plugins and toolchain probes."
     echo "The DeepSeek gate builds and installs with Xmake, standalone CUDA and native NCCL."
     echo "Use --build-dir to retain incremental build files for this checkout."
     echo "Use --gpu to run on the physical device listed by nvidia-smi."
     echo "Add --nvrtc to select the runtime compilation probe for the GPU run."
-    echo "Use --mxfp8-check to build the package's MXFP8 GQA check."
     echo "Offline DeepSeek builds use --cutlass-prefix or SGLANG_CUTLASS_ARCHIVE."
     echo "Offline DeepSeek builds also require SGLANG_DEEPGEMM_ARCHIVE."
     echo "Offline Qwen builds use Pixi and a local CUTLASS archive."
@@ -29,7 +28,6 @@ image_codec_dir=''
 deepseek=n
 gpu_index=''
 gpu_probe=toolchain-probe
-mxfp8_check=n
 offline=n
 while (( $# )); do
     case "$1" in
@@ -53,7 +51,6 @@ while (( $# )); do
             gpu_index=$2
             shift 2 ;;
         --nvrtc) gpu_probe=nvrtc-probe; shift ;;
-        --mxfp8-check) mxfp8_check=y; shift ;;
         --offline) offline=y; shift ;;
         --help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
@@ -63,7 +60,7 @@ done
 tools=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 base=${SGLANG_HOST_ROOT:-/data1/shared/dongwu.chen}
 if [[ "$deepseek" == y ]]; then
-    [[ -z "$gpu_index" && "$gpu_probe" == toolchain-probe && "$mxfp8_check" == n ]] || {
+    [[ -z "$gpu_index" && "$gpu_probe" == toolchain-probe ]] || {
         usage >&2; exit 2;
     }
     root=$(cd -- "$tools/.." && pwd -P)
@@ -128,7 +125,7 @@ fi
 exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
     TMPDIR="${TMPDIR:-/tmp}" SGLANG_BUILD_OFFLINE="$offline" "${network[@]}" \
     SGLANG_HOST_ROOT="$base" SGLANG_BUILD_DIR="$output_dir" SGLANG_GPU_INDEX="$gpu_index" \
-    SGLANG_GPU_PROBE="$gpu_probe" SGLANG_MXFP8_CHECK="$mxfp8_check" \
+    SGLANG_GPU_PROBE="$gpu_probe" \
     SGLANG_CUTLASS_ARCHIVE="${SGLANG_CUTLASS_ARCHIVE:-}" \
     "$base/bin/pixi" run --manifest-path "$base/pixi.toml" \
     --environment default "${pixi_flags[@]}" \

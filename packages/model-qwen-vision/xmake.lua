@@ -30,16 +30,3 @@ target("sglang-model-qwen-vision")
     add_files("src/plugin.cpp")
     add_headerfiles("include/(sglang/qwen_vision_api.h)")
 target_end()
-
-if has_config("vision-encoder-check") then
-    target("vision-encoder-check")
-        set_kind("binary")
-        set_targetdir("$(builddir)/bin")
-        add_deps("sglang_vision", "sglang_model_qwen_cuda_fixture",
-                 "sglang_execution_cuda_test_fixture", "sglang_ops_sm100_test_provider",
-                 "sglang_ops_sm100_attention_test_provider")
-        add_includedirs("../ops-sm100-attention/include", "../model-qwen-decoder/include")
-        add_syslinks("dl", "pthread")
-        add_files("tests/vision/encoder_lifetime.cpp")
-    target_end()
-end

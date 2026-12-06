@@ -53,7 +53,7 @@ target("sglang_media_codecs")
     end
 target_end()
 
-if has_config("deepseek-v41") or has_config("chat-cpu-clock") then
+if has_config("deepseek-v41") then
     target("sglang_deepseek_v41_protocol")
         set_kind("static")
         set_default(false)

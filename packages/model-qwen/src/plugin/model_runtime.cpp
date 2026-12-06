@@ -26,8 +26,7 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
         }
         const auto* api = static_cast<const SglangQwenDecoderV1*>(provider.api);
         if (api == nullptr || api->struct_size < sizeof(*api) || api->create == nullptr ||
-            api->destroy == nullptr || api->encode_media == nullptr ||
-            api->run_generate == nullptr) {
+            api->destroy == nullptr || api->encode_media == nullptr) {
             return status(error, SGLANG_MODEL_ERROR, "Incompatible Qwen decoder provider");
         }
         auto* state = new Runtime{api, {}, {}};

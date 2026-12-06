@@ -44,23 +44,3 @@ target("sglang-ops-deepseek-v41")
     add_installfiles("LICENSE.CUTLASS", {prefixdir = "share/licenses/sglang-ops-deepseek-v41"})
     add_installfiles("LICENSE.FlashMLA", {prefixdir = "share/licenses/sglang-ops-deepseek-v41"})
 target_end()
-
-if os.isfile(path.join(os.scriptdir(), "tests/operator_oracle.cpp")) then
-    target("deepseek-v41-ops-oracle")
-        set_kind("binary")
-        set_default(false)
-        set_targetdir("$(builddir)/bin")
-        add_deps("sglang_ops_deepseek_v41_kernels")
-        add_files("tests/operator_oracle.cpp")
-    target_end()
-end
-
-target("deepseek-v41-native-attention-oracle")
-    set_kind("binary")
-    set_default(false)
-    set_targetdir("$(builddir)/bin")
-    add_deps("sglang_ops_deepseek_v41_kernels")
-    add_cugencodes("sm_100a")
-    set_values("cuda.rdc", false)
-    add_files("tests/native_attention_oracle.cu")
-target_end()

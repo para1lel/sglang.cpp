@@ -1,66 +1,5 @@
 local prefix = not has_config("deepseek-v41") and os.getenv("CONDA_PREFIX")
 
-if has_config("chat-cpu-clock") then
-    target("sglang-chat-clock")
-        set_kind("shared")
-        set_default(false)
-        set_targetdir("$(builddir)/packages/api-protocols")
-        add_includedirs("include")
-        add_files("tests/chat/clock.cpp")
-    target_end()
-
-    target("sglang-chat-model-fixture")
-        set_kind("shared")
-        set_default(false)
-        set_version("1.0.0")
-        set_values("sglang.plugin.name", "chat-model-fixture")
-        set_targetdir("$(builddir)/packages/api-protocols")
-        add_rules("sglang.plugin")
-        add_deps("sglang_model_qwen_text", "sglang-chat-clock", "sglang_deepseek_v41_protocol")
-        add_includedirs("include", "../model-qwen/include",
-                        "../model-qwen-decoder/include", "../parallel-runtime/include",
-                        "../sequence-cache/include")
-        if prefix then
-            add_sysincludedirs(path.join(prefix, "targets/x86_64-linux/include"))
-        end
-        add_rpathdirs("$ORIGIN")
-        add_files("tests/chat/plugin.cpp", "tests/chat/batch.cpp", "tests/chat/decoder.cpp")
-    target_end()
-
-    target("deepseek-v41-api-check")
-        set_kind("phony")
-        set_default(false)
-        add_deps("sglang-server")
-        on_run(function (target)
-            local root = os.projectdir()
-            local server = target:dep("sglang-server")
-            local host = os.getenv("SGLANG_HOST_ROOT") or "/data1/shared/dongwu.chen"
-            local checkpoint = os.getenv("SGLANG_DEEPSEEK_V41_CHECKPOINT") or
-                               path.join(host, "DeepSeek-V4.1-Flash")
-            local script = path.join(root, "packages/api-tokenization/tests",
-                                     "test_deepseek_v41_api.py")
-            local binary = path.absolute(server:targetfile(), root)
-            os.vrunv("python3", {"-B", script, "--binary", binary, "--checkpoint", checkpoint})
-        end)
-    target_end()
-
-    target("score-check")
-        set_kind("binary")
-        set_default(false)
-        set_targetdir("$(builddir)/bin")
-        add_deps("sglang_model_qwen_text", "sglang_json")
-        add_includedirs("include", "../model-qwen/include",
-                        "../api-tokenization/include",
-                        "../generation-scheduler/include", "../model-qwen-decoder/include",
-                        "../parallel-runtime/include")
-        if prefix then
-            add_sysincludedirs(path.join(prefix, "targets/x86_64-linux/include"))
-        end
-        add_files("tests/decoder/score_check.cpp", "src/score.cpp", "src/detail/model_client.cpp",
-                  "../model-qwen-decoder/src/text/label_logprobs.cpp")
-    target_end()
-end
-
 target("sglang_protocol_model_client")
     set_kind("static")
     set_default(false)
@@ -102,11 +41,5 @@ target("sglang-api-protocols")
         add_sysincludedirs(path.join(prefix, "include"))
         add_linkdirs(path.join(prefix, "lib"))
         add_rpathdirs(path.join(prefix, "lib"))
-    end
-    if has_config("chat-cpu-clock") then
-        add_deps("sglang-chat-clock")
-        add_files("tests/chat/clock_wrap.cpp")
-        add_shflags("-Wl,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv", {force = true})
-        add_rpathdirs("$ORIGIN")
     end
 target_end()

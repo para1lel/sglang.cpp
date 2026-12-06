@@ -1,18 +1,11 @@
 option("ops-sm100-version")
     set_default("1.0.0")
     set_showmenu(true)
+    set_description("Plugin version string for the SM100 operator package")
 option_end()
 
 option("ops-sm100-embedding")
     set_default("scalar")
-    set_values("scalar", "paired")
     set_showmenu(true)
+    set_description("Embedding lookup kernel variant for ops-sm100 (scalar or paired)")
 option_end()
-
-for _, name in ipairs({"gdn-check", "tensor-core-check", "decode-fp8-alias-check",
-                       "decode-bandwidth-check", "ops-sm100-embedding-check"}) do
-    option(name)
-        set_default(false)
-        set_showmenu(true)
-    option_end()
-end

@@ -1,6 +1,5 @@
-#include "sglang/ops/detail/mega_prefill.h"
+#include "sglang/ops/detail/internal.h"
 #include "sglang/ops/detail/mega_prefill_intrinsics.cuh"
-
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -9,12 +8,9 @@
 #include <cutlass/arch/barrier.h>
 #include <cutlass/arch/reg_reconfig.h>
 #include <math_constants.h>
-
 namespace cute {
-
 namespace UMMA {
 namespace {
-
 template <typename Value, int Fold> struct MegaPrefillTmem : tmem_frg_base {
     template <typename Shape>
     __host__ __device__ __forceinline__ static constexpr auto make(const Shape& shape) {
@@ -35,19 +31,15 @@ template <typename Value, int Fold> struct MegaPrefillTmem : tmem_frg_base {
         return make_tensor(make_tmem_ptr<Value>(), composition(physical, logical));
     }
 };
-
 }
 }
-
 template <typename Value, int Fold> struct MakeTensor<UMMA::MegaPrefillTmem<Value, Fold>> {
     template <typename Shape>
     __host__ __device__ __forceinline__ constexpr auto operator()(const Shape& shape) {
         return UMMA::MegaPrefillTmem<Value, Fold>::make(cute::shape(shape));
     }
 };
-
 namespace {
-
 template <typename Address> struct MmaOperands {
     Address a;
     uint64_t b;
@@ -55,13 +47,11 @@ template <typename Address> struct MmaOperands {
     uint32_t scale;
     uint32_t descriptor;
 };
-
 struct MegaPrefillQkAtom {
     using DRegisters = void;
     using ARegisters = uint64_t[1];
     using BRegisters = uint64_t[1];
     using CRegisters = uint32_t[1];
-
     __host__ __device__ __forceinline__ static void fma(const MmaOperands<uint32_t>& operands) {
         asm volatile("{\n\t"
                      ".reg .pred p;\n\t"
@@ -73,13 +63,11 @@ struct MegaPrefillQkAtom {
                        "r"(operands.scale));
     }
 };
-
 struct MegaPrefillSvAtom {
     using DRegisters = void;
     using ARegisters = uint64_t[1];
     using BRegisters = uint64_t[1];
     using CRegisters = uint32_t[1];
-
     __host__ __device__ __forceinline__ static void fma(const MmaOperands<uint64_t>& operands) {
         asm volatile("{\n\t"
                      ".reg .pred p;\n\t"
@@ -91,7 +79,6 @@ struct MegaPrefillSvAtom {
                        "r"(operands.scale));
     }
 };
-
 template <typename Atom, int N, UMMA::Major MajorB> struct MegaPrefillMmaTraits {
     using ValTypeD = float;
     using ValTypeA = cutlass::bfloat16_t;
@@ -104,11 +91,9 @@ template <typename Atom, int N, UMMA::Major MajorB> struct MegaPrefillMmaTraits 
     using ALayout = Layout<Shape<_1, Shape<_64, _16>>, Stride<_0, Stride<_1, _64>>>;
     using BLayout = Layout<Shape<_1, Shape<Int<N>, _16>>, Stride<_0, Stride<_1, Int<N>>>>;
     using CLayout = Layout<Shape<_1, Shape<_64, Int<N>>>, Stride<_0, Stride<_1, _64>>>;
-
     UMMA::ScaleOut accumulate_ = UMMA::ScaleOut::One;
     UMMA::InstrDescriptor idesc_ =
         UMMA::make_instr_desc<ValTypeA, ValTypeB, ValTypeC, 64, N, UMMA::Major::K, MajorB>();
-
     template <typename TD, typename DL, typename TA, typename AL, typename TB, typename BL,
               typename TC, typename CL>
     friend __host__ __device__ __forceinline__ constexpr void
@@ -129,26 +114,20 @@ template <typename Atom, int N, UMMA::Major MajorB> struct MegaPrefillMmaTraits 
         }
     }
 };
-
 }
-
 template <>
 struct MMA_Traits<MegaPrefillQkAtom>
     : MegaPrefillMmaTraits<MegaPrefillQkAtom, 128, UMMA::Major::K> {
     using FrgTypeA = UMMA::MegaPrefillTmem<cutlass::bfloat16_t, 1>;
 };
-
 template <>
 struct MMA_Traits<MegaPrefillSvAtom>
     : MegaPrefillMmaTraits<MegaPrefillSvAtom, 256, UMMA::Major::MN> {
     using FrgTypeA = UMMA::smem_desc<UMMA::Major::K>;
 };
-
 }
-
 namespace ku {
 namespace {
-
 template <typename TiledMma, typename TensorA, typename TensorB, typename TensorC>
 __device__ __forceinline__ void utcmma_ss(TiledMma& tiled, TensorA a, TensorB b, TensorC c,
                                           bool clear_accumulator) {
@@ -166,7 +145,6 @@ __device__ __forceinline__ void utcmma_ss(TiledMma& tiled, TensorA a, TensorB b,
         tiled.accumulate_ = UMMA::ScaleOut::One;
     }
 }
-
 template <typename TiledMma, typename TensorA, typename TensorB, typename TensorC>
 __device__ __forceinline__ void utcmma_ts(TiledMma& tiled, TensorA a, TensorB b, TensorC c,
                                           bool clear_accumulator) {
@@ -180,7 +158,6 @@ __device__ __forceinline__ void utcmma_ts(TiledMma& tiled, TensorA a, TensorB b,
         tiled.accumulate_ = UMMA::ScaleOut::One;
     }
 }
-
 template <int MN, int K, int Swizzle> constexpr auto make_umma_canonical_k_major_layout() {
     using namespace cute;
     using Bf16 = cutlass::bfloat16_t;
@@ -191,7 +168,6 @@ template <int MN, int K, int Swizzle> constexpr auto make_umma_canonical_k_major
     auto layout = tile_to_shape(Atom{}, Shape<Int<MN>, Int<K>>{}, Step<_1, _2>{});
     return coalesce(layout, Shape<_1, _1>{});
 }
-
 template <int MN, int K, int Swizzle> constexpr auto make_umma_canonical_mn_major_layout() {
     using namespace cute;
     using Atom = UMMA::Layout_MN_SW128_Atom<cutlass::bfloat16_t>;
@@ -199,20 +175,16 @@ template <int MN, int K, int Swizzle> constexpr auto make_umma_canonical_mn_majo
     auto layout = tile_to_shape(Atom{}, Shape<Int<MN>, Int<K>>{}, Step<_2, _1>{});
     return coalesce(layout, Shape<_1, _1>{});
 }
-
 }
 }
-
 namespace sglang::deepseek_v41 {
 namespace {
-
 using namespace cute;
 using cutlass::arch::ClusterTransactionBarrier;
 using cutlass::arch::fence_barrier_init;
 using cutlass::arch::fence_view_async_shared;
 using cutlass::arch::NamedBarrier;
 using Bf16 = cutlass::bfloat16_t;
-
 constexpr uint32_t heads = 64;
 constexpr uint32_t depth = 512;
 constexpr uint32_t block_keys = 64;
@@ -232,26 +204,19 @@ constexpr uint32_t paired_score_sync = 2;
 constexpr float attention_scale_log2 = 0.04419417382415922F * 1.44269504F;
 constexpr float initial_maximum = -1e30F;
 constexpr float quantization_floor = 1e-4F;
-
 using QkMma = decltype(make_tiled_mma(MegaPrefillQkAtom{}));
 using SvMma = decltype(make_tiled_mma(MegaPrefillSvAtom{}));
-
 struct Params {
     const Bf16* query;
     const int32_t* indices;
     const int32_t* lengths;
     const float* sink;
-    const int64_t* positions;
     const float* rotary;
     uint8_t* output;
     uint32_t* scales;
-    float* maximum;
-    float* lse;
     uint32_t kv_rows;
     uint32_t top_k;
-    uint32_t scale_stride;
 };
-
 struct Shared {
     alignas(1024) Bf16 kv[kv_slots][block_keys * depth];
     alignas(1024) Bf16 probability[heads * block_keys];
@@ -278,9 +243,7 @@ struct Shared {
     ku::CLCResponseObj scheduler_response;
     array_aligned<uint32_t, 1> tensor_memory;
 };
-
 static_assert(sizeof(Shared) <= size_t{227} * 1024);
-
 struct Job {
     bool valid;
     uint32_t row;
@@ -288,28 +251,23 @@ struct Job {
     uint32_t length;
     uint32_t blocks;
 };
-
 struct Slot {
     uint32_t index;
     uint32_t phase;
 };
-
 struct Rotary {
     float cosine;
     float sine;
 };
-
 struct OutputTile {
     uint32_t atom;
     uint32_t tile;
     uint32_t warp;
     uint32_t thread;
 };
-
 template <uint32_t Count> __device__ __forceinline__ Slot slot(uint32_t block) {
     return {block % Count, (block / Count) & 1U};
 }
-
 __device__ __forceinline__ void setup(Shared& shared, const CUtensorMap& map, uint32_t warp) {
     if (warp == 0 && elect_one_sync() != 0) {
         prefetch_tma_descriptor(reinterpret_cast<const TmaDescriptor*>(&map));
@@ -325,9 +283,8 @@ __device__ __forceinline__ void setup(Shared& shared, const CUtensorMap& map, ui
             shared.indices_empty[i].init(128);
         }
 #pragma unroll
-        for (auto& barrier : shared.score_full) {
+        for (auto& barrier : shared.score_full)
             barrier.init(1);
-        }
         shared.scheduler_full.init(1);
         shared.scheduler_empty.init(working_threads);
         shared.query_full.init(128);
@@ -349,19 +306,16 @@ __device__ __forceinline__ void setup(Shared& shared, const CUtensorMap& map, ui
     }
     __syncthreads();
 }
-
 __device__ __forceinline__ Job make_job(const Params& params, uint32_t row, uint32_t phase) {
     uint32_t length = params.lengths != nullptr ? __ldg(params.lengths + row) : params.top_k;
     return {true, row, phase, length, max((length + block_keys - 1) / block_keys, 1U)};
 }
-
 __device__ __forceinline__ Job next_job(const Params& params, Shared& shared, const Job& job) {
     shared.scheduler_full.wait(job.phase);
     auto next = ku::get_clc_query_response(shared.scheduler_response);
     shared.scheduler_empty.arrive();
     return next.is_valid != 0 ? make_job(params, next.x, job.phase ^ 1U) : Job{};
 }
-
 __device__ __forceinline__ void schedule_jobs(Shared& shared) {
     uint32_t phase = 0;
     for (;;) {
@@ -371,18 +325,14 @@ __device__ __forceinline__ void schedule_jobs(Shared& shared) {
         shared.scheduler_full.wait(phase);
         auto next = ku::get_clc_query_response(shared.scheduler_response);
         shared.scheduler_empty.arrive();
-        if (next.is_valid == 0) {
+        if (next.is_valid == 0)
             break;
-        }
         phase ^= 1U;
     }
 }
-
 __device__ __forceinline__ float2 rotate(float2 x, float cosine, float sine) {
     return ku::float2_fma({x.x, x.x}, {cosine, sine}, {-x.y * sine, x.y * cosine});
 }
-
-template <bool Direct>
 __device__ __forceinline__ void load_query(const Params& params, Shared& shared, const Job& job,
                                            uint32_t thread, Rotary& rotary) {
     constexpr uint32_t tile_elements = 64;
@@ -390,8 +340,7 @@ __device__ __forceinline__ void load_query(const Params& params, Shared& shared,
     alignas(32) Bf16 query[depth / 2];
     const uint32_t lane = thread % 32;
     const uint32_t rail = thread / 64;
-    const int64_t position = __ldg(params.positions + job.row);
-    const float* trig = params.rotary + (position * rope_size);
+    const float* trig = params.rotary + (static_cast<int64_t>(job.row) * rope_size);
     rotary.cosine = __ldg(trig + lane);
     rotary.sine = __ldg(trig + (rope_size / 2) + lane);
     const uint64_t token_offset = static_cast<uint64_t>(job.row) * heads * depth;
@@ -406,10 +355,8 @@ __device__ __forceinline__ void load_query(const Params& params, Shared& shared,
 #pragma unroll
         for (uint32_t i = 0; i < tile_elements / vector_elements; ++i) {
             uint32_t column = (tile * tile_elements) + (i * vector_elements);
-            const uint32_t query_offset =
-                Direct ? (head * depth) + column : (head * vector_elements) + (column * heads);
-            const uint32_t global_offset = query_offset + load_dependency;
-            const Bf16* source = token + global_offset;
+            const Bf16* source =
+                token + (static_cast<size_t>(head) * depth) + column + load_dependency;
             auto block = ku::ld_global_256(source);
             auto* target = cached_tile + (static_cast<size_t>(i) * vector_elements);
             *reinterpret_cast<ku::Words256*>(target) = block;
@@ -441,23 +388,18 @@ __device__ __forceinline__ void load_query(const Params& params, Shared& shared,
     ku::tcgen05_before_thread_sync();
     shared.query_full.arrive();
 }
-
 template <int Count, bool Abs = false>
 __device__ __forceinline__ float tile_max(const float* values) {
     float a = -CUDART_INF_F;
     float b = -CUDART_INF_F;
 #pragma unroll
-    for (int i = 0; i < Count / 2; ++i) {
+    for (int i = 0; i < Count / 2; ++i)
         a = max(a, Abs ? fabsf(values[i]) : values[i]);
-    }
 #pragma unroll
-    for (int i = Count / 2; i < Count; ++i) {
+    for (int i = Count / 2; i < Count; ++i)
         b = max(b, Abs ? fabsf(values[i]) : values[i]);
-    }
     return max(a, b);
 }
-
-template <bool Direct>
 __device__ __forceinline__ void cast_output_tile(const Params& params, const Job& job,
                                                  const OutputTile& tile, const Rotary& rotary,
                                                  float scale, float (&values)[tile_size]) {
@@ -491,32 +433,23 @@ __device__ __forceinline__ void cast_output_tile(const Params& params, const Job
     size_t scale_offset = (size_t{group} * scale_words) + (scale_block / 4);
     constexpr uint32_t row_scale_words = heads * depth / tile_size / sizeof(uint32_t);
     const auto row_scale_offset = job.row * row_scale_words;
-    auto* scales = Direct ? params.scales + row_scale_offset + scale_offset
-                          : params.scales + job.row + (scale_offset * params.scale_stride);
-    auto* byte = reinterpret_cast<uint8_t*>(scales);
+    auto* byte = reinterpret_cast<uint8_t*>(params.scales + row_scale_offset + scale_offset);
     byte[scale_block % 4] = static_cast<uint8_t>(exponent + 127);
     uint64_t row_offset = static_cast<uint64_t>(job.row) * heads * depth;
     uint32_t output_offset =
         (group * group_heads * depth) + (group_head * tile_size) + (dimension * group_heads);
     ku::st_global_256(params.output + (row_offset + output_offset), packed);
 }
-
 __device__ __forceinline__ float output_scale(const Params& params, Shared& shared, const Job& job,
                                               uint32_t thread) {
     shared.statistics_full.wait(job.phase);
     float offset = shared.row_offset[thread % heads];
     float sum = shared.row_sum[thread] + shared.row_sum[thread ^ 64];
     shared.statistics_empty.arrive();
-    if (params.lse != nullptr && thread < heads) {
-        float lse = fmaf(offset, CUDART_LN2_F, logf(sum));
-        params.lse[(job.row * heads) + thread] = lse == -CUDART_INF_F ? CUDART_INF_F : lse;
-    }
     float sink = params.sink != nullptr ? __ldg(params.sink + (thread % heads)) * CUDART_L2E_F
                                         : -CUDART_INF_F;
     return sum == 0.0F ? 0.0F : __fdividef(1.0F, sum + exp2f(sink - offset));
 }
-
-template <bool Direct>
 __device__ __forceinline__ void store_output(const Params& params, Shared& shared, const Job& job,
                                              uint32_t warp, uint32_t thread, const Rotary& rotary,
                                              bool last) {
@@ -537,38 +470,31 @@ __device__ __forceinline__ void store_output(const Params& params, Shared& share
         }
         if constexpr (t + load_ahead == tiles) {
             ku::tcgen05_before_thread_sync();
-            if (!last) {
+            if (!last)
                 shared.output_empty.arrive();
-            }
         }
-        cast_output_tile<Direct>(params, job,
-                                 {t / tiles_per_atom, t % tiles_per_atom, warp, thread}, rotary,
-                                 scale, values[t]);
+        cast_output_tile(params, job, {t / tiles_per_atom, t % tiles_per_atom, warp, thread},
+                         rotary, scale, values[t]);
     });
 }
-
-template <bool Direct>
 __device__ __forceinline__ void query_and_output(const Params& params, Shared& shared,
                                                  uint32_t warp, uint32_t thread) {
     cutlass::arch::warpgroup_reg_alloc<256>();
     Rotary rotary{};
     Job job = make_job(params, blockIdx.x, 0);
-    load_query<Direct>(params, shared, job, thread, rotary);
+    load_query(params, shared, job, thread, rotary);
     while (job.valid) {
         Job next = next_job(params, shared, job);
         Rotary conjugate = {rotary.cosine, -rotary.sine};
-        if (next.valid) {
-            load_query<Direct>(params, shared, next, thread, rotary);
-        }
-        store_output<Direct>(params, shared, job, warp, thread, conjugate, !next.valid);
+        if (next.valid)
+            load_query(params, shared, next, thread, rotary);
+        store_output(params, shared, job, warp, thread, conjugate, !next.valid);
         job = next;
     }
     NamedBarrier::arrive_and_wait(128, output_sync);
-    if (warp == 0) {
+    if (warp == 0)
         TMEM::Allocator1Sm().free(0, 512);
-    }
 }
-
 __device__ __forceinline__ void reduce_scores(Shared& shared, Slot score, Slot indices,
                                               uint32_t thread, float* values) {
     constexpr uint32_t count = block_keys / 2;
@@ -588,9 +514,8 @@ __device__ __forceinline__ void reduce_scores(Shared& shared, Slot score, Slot i
     uint32_t mask = shared.valid[indices.index][warp / 2];
 #pragma unroll
     for (uint32_t i = 0; i < count; ++i) {
-        if (((mask >> i) & 1U) == 0) {
+        if (((mask >> i) & 1U) == 0)
             values[i] = -CUDART_INF_F;
-        }
     }
 #pragma unroll
     for (uint32_t i = 0; i < count / 4; ++i) {
@@ -610,7 +535,6 @@ __device__ __forceinline__ void reduce_scores(Shared& shared, Slot score, Slot i
         local[1] = ku::float2_add(local[1], remote[1]);
     }
 }
-
 __device__ __forceinline__ float probabilities(__nv_bfloat162* output, const float* values,
                                                float maximum) {
     constexpr uint32_t count = block_keys / 2;
@@ -629,7 +553,6 @@ __device__ __forceinline__ float probabilities(__nv_bfloat162* output, const flo
     }
     return sum.x + sum.y;
 }
-
 __device__ __forceinline__ void store_probabilities(Bf16* destination, __nv_bfloat162* output) {
     constexpr uint32_t count = block_keys / 2;
 #pragma unroll
@@ -638,7 +561,6 @@ __device__ __forceinline__ void store_probabilities(Bf16* destination, __nv_bflo
         ku::st_shared(destination + (size_t{i} * 8 * heads), packed);
     }
 }
-
 __device__ __forceinline__ void rescale_output(float scale) {
     float2 factor = {scale, scale};
     alignas(16) float2 output[tile_size / 2];
@@ -647,14 +569,12 @@ __device__ __forceinline__ void rescale_output(float scale) {
         ku::tmem_ld_32dp32b32x(column, output);
         cutlass::arch::fence_view_async_tmem_load();
 #pragma unroll
-        for (auto& value : output) {
+        for (auto& value : output)
             value = ku::float2_mul(value, factor);
-        }
         ku::tmem_st_32dp32b32x(column, output);
         cutlass::arch::fence_view_async_tmem_store();
     }
 }
-
 __device__ __forceinline__ void online_softmax(const Params& params, Shared& shared, uint32_t warp,
                                                uint32_t thread) {
     cutlass::arch::warpgroup_reg_alloc<128>();
@@ -706,18 +626,13 @@ __device__ __forceinline__ void online_softmax(const Params& params, Shared& sha
             offset = -CUDART_INF_F;
         }
         shared.statistics_empty.wait(job.phase ^ 1U);
-        if (thread < heads) {
-            if (params.maximum != nullptr) {
-                params.maximum[(job.row * heads) + thread] = actual_max * CUDART_LN2_F;
-            }
+        if (thread < heads)
             shared.row_offset[thread] = offset;
-        }
         shared.row_sum[thread] = sum;
         shared.statistics_full.arrive();
         job = next_job(params, shared, job);
     }
 }
-
 __device__ __forceinline__ void matrix_products(const Params& params, Shared& shared) {
     QkMma qk;
     SvMma sv;
@@ -732,9 +647,8 @@ __device__ __forceinline__ void matrix_products(const Params& params, Shared& sh
     uint32_t qk_block = 0;
     uint32_t sv_block = 0;
     auto issue_qk = [&](const Job& job, uint32_t k) {
-        if (k == 0) {
+        if (k == 0)
             shared.query_full.wait(job.phase);
-        }
         Slot kv = slot<kv_slots>(qk_block);
         constexpr uint32_t kv_bytes = block_keys * depth * uint32_t{sizeof(Bf16)};
         shared.kv_full[kv.index].arrive_and_expect_tx(kv_bytes);
@@ -746,15 +660,13 @@ __device__ __forceinline__ void matrix_products(const Params& params, Shared& sh
         ku::tcgen05_after_thread_sync();
         ku::utcmma_ts(qk, q, keys, p, true);
         ku::umma_arrive_noelect(shared.score_full[index]);
-        if (k + 1 == job.blocks) {
+        if (k + 1 == job.blocks)
             ku::umma_arrive_noelect(shared.query_empty);
-        }
         ++qk_block;
     };
     auto issue_sv = [&](const Job& job, uint32_t k) {
-        if (k == 0) {
+        if (k == 0)
             shared.output_empty.wait(job.phase ^ 1U);
-        }
         shared.probability_full.wait(slot<1>(sv_block).phase);
         uint32_t index = sv_block % kv_slots;
         Tensor values = make_tensor(make_smem_ptr(shared.kv[index]),
@@ -763,9 +675,8 @@ __device__ __forceinline__ void matrix_products(const Params& params, Shared& sh
         ku::utcmma_ss(sv, s, values, o, k == 0);
         ku::umma_arrive_noelect(shared.kv_empty[index]);
         ku::umma_arrive_noelect(shared.probability_empty);
-        if (k + 1 == job.blocks) {
+        if (k + 1 == job.blocks)
             ku::umma_arrive_noelect(shared.output_full);
-        }
         ++sv_block;
     };
     Job job = make_job(params, blockIdx.x, 0);
@@ -777,14 +688,12 @@ __device__ __forceinline__ void matrix_products(const Params& params, Shared& sh
             issue_sv(job, k - 1);
         }
         Job next = next_job(params, shared, job);
-        if (next.valid) {
+        if (next.valid)
             issue_qk(next, 0);
-        }
         issue_sv(job, job.blocks - 1);
         job = next;
     }
 }
-
 template <bool CheckLength>
 __device__ __forceinline__ void write_index_masks(const Params& params, Shared& shared,
                                                   const Job& job, uint32_t lane,
@@ -799,14 +708,12 @@ __device__ __forceinline__ void write_index_masks(const Params& params, Shared& 
             const auto* row = params.indices + (static_cast<uint64_t>(job.row) * params.top_k);
             int32_t key = !CheckLength || position < job.length ? __ldg(row + position) : -1;
             uint32_t mask = __ballot_sync(0xFFFFFFFF, static_cast<uint32_t>(key) < params.kv_rows);
-            if (lane == 0) {
+            if (lane == 0)
                 shared.valid[indices.index][i] = mask;
-            }
         }
         shared.indices_full[indices.index].arrive();
     }
 }
-
 __device__ __forceinline__ void index_masks(const Params& params, Shared& shared, uint32_t lane) {
     Job job = make_job(params, blockIdx.x, 0);
     uint32_t block = 0;
@@ -819,7 +726,6 @@ __device__ __forceinline__ void index_masks(const Params& params, Shared& shared
         job = next_job(params, shared, job);
     }
 }
-
 __device__ __forceinline__ void gather_keys(const Params& params, Shared& shared,
                                             const CUtensorMap& map, uint32_t warp) {
     constexpr uint32_t rows_per_warp = block_keys / 4;
@@ -854,8 +760,6 @@ __device__ __forceinline__ void gather_keys(const Params& params, Shared& shared
         job = next_job(params, shared, job);
     }
 }
-
-template <bool Direct>
 __global__ __launch_bounds__(512, 1) void mega_prefill(__grid_constant__ const Params params,
                                                        __grid_constant__ const CUtensorMap map) {
     extern __shared__ char memory[];
@@ -865,7 +769,7 @@ __global__ __launch_bounds__(512, 1) void mega_prefill(__grid_constant__ const P
     uint32_t thread = threadIdx.x % 128;
     setup(shared, map, warp);
     if (warpgroup == 0) {
-        query_and_output<Direct>(params, shared, warp, thread);
+        query_and_output(params, shared, warp, thread);
     } else if (warpgroup == 3) {
         online_softmax(params, shared, warp - 12, thread);
     } else if (warpgroup == 2) {
@@ -879,12 +783,10 @@ __global__ __launch_bounds__(512, 1) void mega_prefill(__grid_constant__ const P
         }
     } else {
         cutlass::arch::warpgroup_reg_dealloc<56>();
-        if (elect_one_sync() != 0) {
+        if (elect_one_sync() != 0)
             gather_keys(params, shared, map, warp - 4);
-        }
     }
 }
-
 cudaError_t encode_key_map(const MegaPrefill& launch, CUtensorMap& map) {
     const uint64_t size[] = {depth, static_cast<uint64_t>(launch.kv_rows)};
     const uint64_t stride[] = {depth * sizeof(Bf16)};
@@ -897,40 +799,28 @@ cudaError_t encode_key_map(const MegaPrefill& launch, CUtensorMap& map) {
         CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     return result == CUDA_SUCCESS ? cudaSuccess : cudaErrorInvalidValue;
 }
-
 }
-
 cudaError_t launch_mega_prefill(const MegaPrefill& launch) noexcept {
-    if (launch.rows <= 0 || launch.kv_rows <= 0 || launch.top_k <= 0 || launch.top_k % 8 != 0 ||
-        launch.scale_stride < launch.rows || launch.scale_stride % 4 != 0) {
+    if (launch.rows <= 0 || launch.kv_rows <= 0 || launch.top_k <= 0 || launch.top_k % 8 != 0)
         return cudaErrorInvalidValue;
-    }
     CUtensorMap map{};
     auto status = encode_key_map(launch, map);
-    if (status != cudaSuccess) {
+    if (status != cudaSuccess)
         return status;
-    }
-    const auto kernel =
-        launch.layout == MegaPrefillLayout::direct ? mega_prefill<true> : mega_prefill<false>;
-    status =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared));
-    if (status != cudaSuccess) {
+    status = cudaFuncSetAttribute(mega_prefill, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  sizeof(Shared));
+    if (status != cudaSuccess)
         return status;
-    }
     const Params params{
         static_cast<const Bf16*>(launch.query),
         launch.indices,
         launch.lengths,
         launch.sink,
-        launch.positions,
         launch.rotary,
         launch.output,
         launch.scales,
-        launch.maximum,
-        launch.lse,
         static_cast<uint32_t>(launch.kv_rows),
         static_cast<uint32_t>(launch.top_k),
-        static_cast<uint32_t>(launch.scale_stride),
     };
     cudaLaunchAttribute cluster{};
     cluster.id = cudaLaunchAttributeClusterDimension;
@@ -942,7 +832,6 @@ cudaError_t launch_mega_prefill(const MegaPrefill& launch) noexcept {
     config.stream = launch.stream;
     config.attrs = &cluster;
     config.numAttrs = 1;
-    return cudaLaunchKernelEx(&config, kernel, params, map);
+    return cudaLaunchKernelEx(&config, mega_prefill, params, map);
 }
-
 }

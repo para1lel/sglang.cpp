@@ -11,16 +11,16 @@ target("sglang_deepseek_v41_kernels")
         add_packages("sglang-cutlass-headers")
     end
     add_packages("sglang-deepgemm-index-headers")
-    add_includedirs("include", "../parallel-runtime/include", "../ops-deepseek-v41/include",
-                    "../execution-cuda/include", "../../core/include")
+    add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
+                    "../parallel-runtime/include", "../sequence-cache/include",
+                    "../ops-deepseek-v41/include", "../execution-cuda/include",
+                    "../api-tokenization/include", "../../core/include")
     add_sysincludedirs(path.join(toolkit, "include"), path.join(toolkit, "include/cccl"))
     set_values("cuda.rdc", false)
     add_cugencodes("sm_100a")
     add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
                 "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
-    add_files("src/ffn/*.cu|forward.cu", "src/mhc_prenorm*.cu", "src/attention/*.cu")
-    add_files("src/dspark/wide_head.cu")
-    add_files("src/vision/*.cu")
+    add_files("src/**.cu")
 target_end()
 
 target("sglang-model-deepseek-v41")
@@ -31,7 +31,7 @@ target("sglang-model-deepseek-v41")
     add_rules("sglang.plugin")
     set_values("cuda.rdc", false)
     add_deps("sglang_json", "sglang_tokenizer", "sglang_deepseek_v41_protocol",
-             "sglang_deepseek_v41_kernels")
+             "sglang_deepseek_v41_kernels", "sglang_ops_deepseek_v41_kernels")
     add_deps("sglang-ops-deepseek-v41", "sglang-execution-cuda", {inherit = false})
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
                     "../parallel-runtime/include", "../sequence-cache/include",
@@ -45,11 +45,8 @@ target("sglang-model-deepseek-v41")
                 {force = true})
     add_syslinks("cudart", "cuda")
     add_links("icuuc", "icudata", "crypto")
-    add_files("src/*.cpp", "src/score.cu", "src/attention/*.cpp",
-              "src/ordinary_sampling.cu",
-              "src/engram/*.cpp", "src/engram/*.cu", "src/ffn/*.cpp", "src/ffn/forward.cu",
-              "src/dspark/*.cpp", "src/dspark/*.cu|wide_head.cu")
-    add_files("src/vision/*.cpp")
+    add_files("src/*.cpp", "src/attention/*.cpp", "src/engram/*.cpp", "src/dspark/*.cpp",
+              "src/vision/*.cpp")
     add_headerfiles("../model-qwen/include/(sglang/model_api.h)",
                     "../model-qwen/include/(sglang/model_batch_api.h)")
     add_installfiles("licenses/*.LICENSE", {prefixdir = "share/licenses/sglang-model-deepseek-v41"})

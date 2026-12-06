@@ -1,199 +1,106 @@
 #include "sglang/ops/deepseek_v41.h"
-
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-#include <cmath>
 #include <math_constants.h>
-
+#include <cmath>
 namespace sglang::deepseek_v41 {
 namespace {
-
-constexpr int32_t warps = 4;
-constexpr int32_t warp_width = 32;
-constexpr int32_t threads = warps * warp_width;
-constexpr int32_t tile_size = 16;
-constexpr int32_t stride = head_width + 8;
-constexpr int32_t value_fragments = head_width / (warps * 8);
-constexpr int32_t packed_heads = 64;
-constexpr int32_t group_heads = 8;
-constexpr int32_t rotary_width = 64;
-constexpr int32_t quant_width = 32;
-constexpr int32_t swa_width = 128;
-constexpr int32_t split_width = 64;
-constexpr int32_t partial_stride = head_width + 2;
-constexpr uint32_t full_warp = 0xffffffffU;
-
+constexpr int32_t kWarps = 4;
+constexpr int32_t kWarp = 32;
+constexpr int32_t kThreads = kWarps * kWarp;
+constexpr int32_t kTile = 16;
+constexpr int32_t kStride = head_width + 8;
+constexpr int32_t kValFrags = head_width / (kWarps * 8);
+constexpr int32_t kHeads = 64;
+constexpr int32_t kGroupHeads = 8;
+constexpr int32_t kRotary = 64;
+constexpr int32_t kQuant = 32;
+constexpr int32_t kSwa = 128;
+constexpr int32_t kSplit = 64;
+constexpr int32_t kPartStride = head_width + 2;
+constexpr uint32_t kFull = 0xffffffffU;
+constexpr float kLog2E = 1.4426950408889634F;
 struct AttentionTile {
-    alignas(32) uint16_t query[tile_size][stride];
-    alignas(32) uint16_t kv[tile_size][stride];
-    alignas(32) uint16_t probabilities[tile_size][tile_size];
-    float scores[tile_size][tile_size];
-    float maxima[tile_size];
-    float mass[tile_size];
-    float retention[tile_size];
-    const uint8_t* records[tile_size];
+    alignas(32) uint16_t query[kTile][kStride];
+    alignas(32) uint16_t kv[kTile][kStride];
+    alignas(32) uint16_t probs[kTile][kTile];
+    float scores[kTile][kTile];
+    float maxima[kTile];
+    float mass[kTile];
+    float retention[kTile];
+    const uint8_t* records[kTile];
 };
-
 struct Numerator {
-    float values[4];
+    float v[4];
 };
-
 __device__ __forceinline__ uint4 load_a(const uint16_t* data) {
-    uint4 value;
-    const auto shared = static_cast<uint32_t>(__cvta_generic_to_shared(data));
+    uint4 v;
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
-                 : "r"(shared)
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(data)))
                  : "memory");
-    return value;
+    return v;
 }
-
-template <bool transpose> __device__ __forceinline__ uint2 load_b(const uint16_t* data) {
-    uint2 value;
-    const auto shared = static_cast<uint32_t>(__cvta_generic_to_shared(data));
-    if constexpr (transpose) {
+template <bool Trans> __device__ __forceinline__ uint2 load_b(const uint16_t* data) {
+    uint2 v;
+    const auto sm = static_cast<uint32_t>(__cvta_generic_to_shared(data));
+    if constexpr (Trans)
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-                     : "=r"(value.x), "=r"(value.y)
-                     : "r"(shared)
+                     : "=r"(v.x), "=r"(v.y)
+                     : "r"(sm)
                      : "memory");
-    } else {
+    else
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-                     : "=r"(value.x), "=r"(value.y)
-                     : "r"(shared)
+                     : "=r"(v.x), "=r"(v.y)
+                     : "r"(sm)
                      : "memory");
-    }
-    return value;
+    return v;
 }
-
-__device__ __forceinline__ void mma(Numerator& sum, uint4 a, uint2 b) {
+__device__ __forceinline__ void mma(Numerator& s, uint4 a, uint2 b) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(sum.values[0]), "+f"(sum.values[1]), "+f"(sum.values[2]), "+f"(sum.values[3])
+        : "+f"(s.v[0]), "+f"(s.v[1]), "+f"(s.v[2]), "+f"(s.v[3])
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
 }
-
-__device__ float decode_e4m3(uint8_t bits) {
-    __nv_fp8_e4m3 value{};
-    value.__x = bits;
-    return static_cast<float>(value);
+__device__ const uint8_t* window_rec(CacheView c, QuerySpan s, int32_t pos) {
+    return pos >= s.swa_chunk_first
+               ? c.swa_chunk + ((s.swa_chunk_base + pos - s.swa_chunk_first) * swa_row_bytes)
+               : c.swa_ring + ((s.swa_ring_base + (pos % s.swa_ring_rows)) * swa_row_bytes);
 }
-
-__device__ uint16_t cache_value(const uint8_t* record, int32_t column, bool is_global) {
-    float value = NAN;
-    if (is_global) {
-        constexpr float fp4[] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
-        const auto code = static_cast<uint32_t>(record[column / 2]) >> (4U * (column % 2U));
-        const float magnitude =
-            fp4[code & 7U] * decode_e4m3(record[(head_width / 2) + (column / 16)]);
-        value = (code & 8U) == 0 ? magnitude : -magnitude;
-    } else {
-        const uint32_t scale = record[head_width + (column / 32)];
-        value = decode_e4m3(record[column]) * __uint_as_float(scale << 23);
-    }
-    return __bfloat16_as_ushort(__float2bfloat16(value));
-}
-
-__device__ const uint8_t* window_record(CacheView cache, QuerySpan span, int32_t position) {
-    if (position >= span.swa_chunk_first) {
-        return cache.swa_chunk +
-               ((span.swa_chunk_base + position - span.swa_chunk_first) * swa_row_bytes);
-    }
-    return cache.swa_ring +
-           ((span.swa_ring_base + (position % span.swa_ring_rows)) * swa_row_bytes);
-}
-
-__device__ const uint8_t* global_record(CacheView cache, QuerySpan span, int32_t index) {
-    if (index < 0 || index >= span.global_visible) {
+__device__ const uint8_t* global_rec(CacheView c, QuerySpan s, int32_t idx) {
+    if (idx < 0 || idx >= s.global_visible)
         return nullptr;
-    }
-    const int32_t page =
-        cache.pages[static_cast<int64_t>(span.page_offset) + (index / cache.page_rows)];
+    const int32_t page = c.pages[static_cast<int64_t>(s.page_offset) + (idx / c.page_rows)];
     return page >= 0
-               ? cache.global +
-                     (((static_cast<int64_t>(page) * cache.page_rows) + (index % cache.page_rows)) *
-                      global_row_bytes)
+               ? c.global + (((static_cast<int64_t>(page) * c.page_rows) + (idx % c.page_rows)) *
+                             global_row_bytes)
                : nullptr;
 }
-
-__device__ void stage_query(AttentionTile& tile, const __nv_bfloat16* query, int32_t heads) {
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    if (t < tile_size) {
-        tile.maxima[t] = -CUDART_INF_F;
-        tile.mass[t] = 0.0F;
-    }
-    for (int32_t i = t; i < tile_size * head_width; i += threads) {
-        const int32_t h = i / head_width;
-        tile.query[h][i % head_width] = h < heads ? __bfloat16_as_ushort(query[i]) : 0;
-    }
-}
-
-__device__ void stage_kv(AttentionTile& tile, CacheView cache, QuerySpan span,
-                         const int32_t* selected, int32_t top_k, int32_t first) {
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    const int32_t window = span.swa_end - span.swa_first;
-    if (t < tile_size) {
-        const int32_t pos = first + t;
-        const uint8_t* record = nullptr;
-        if (pos < window) {
-            record = window_record(cache, span, span.swa_first + pos);
-        } else if (pos - window < top_k) {
-            record = global_record(cache, span, selected[pos - window]);
-        }
-        tile.records[t] = record;
-    }
-    __syncthreads();
-    for (int32_t i = t; i < tile_size * head_width; i += threads) {
-        const int32_t key = i / head_width;
-        const int32_t col = i % head_width;
-        const auto* record = tile.records[key];
-        tile.kv[key][col] = record != nullptr ? cache_value(record, col, first + key >= window) : 0;
-    }
-    __syncthreads();
-}
-
-enum class ScoreOrder { sequential, contiguous, interleaved };
-
-template <ScoreOrder order = ScoreOrder::sequential>
-__device__ void score_tile(AttentionTile& tile, float scale) {
-    const int32_t warp = static_cast<int32_t>(threadIdx.x) / warp_width;
-    if (warp >= tile_size / 8) {
+template <bool Interleaved = false> __device__ void score_tile(AttentionTile& tile, float scale) {
+    const int32_t warp = static_cast<int32_t>(threadIdx.x) / kWarp;
+    if (warp >= kTile / 8)
         return;
-    }
-    const int32_t lane = static_cast<int32_t>(threadIdx.x) % warp_width;
-    const int32_t column = (warp * 8) + ((lane % 4) * 2);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x) % kWarp;
+    const int32_t col = (warp * 8) + ((lane % 4) * 2);
     const int32_t head = lane / 4;
     Numerator dot{};
-    Numerator first_half{};
-    for (int32_t k = 0; k < head_width; k += tile_size) {
-        if constexpr (order == ScoreOrder::contiguous) {
-            if (k == head_width / 2) {
-                first_half = dot;
-                dot = Numerator{};
-            }
-        }
+    Numerator first{};
+    for (int32_t k = 0; k < head_width; k += kTile) {
         const auto q = load_a(&tile.query[lane % 16][k + ((lane / 16) * 8)]);
         const auto kv = load_b<false>(&tile.kv[(warp * 8) + (lane % 8)][k + ((lane / 8) % 2 * 8)]);
-        if constexpr (order == ScoreOrder::interleaved) {
-            constexpr int32_t score_rail_width = 64;
-            auto& rail = (k / score_rail_width) % 2 == 0 ? first_half : dot;
-            mma(rail, q, kv);
-        } else {
-            mma(dot, q, kv);
-        }
+        mma(Interleaved && (k / 64) % 2 == 0 ? first : dot, q, kv);
     }
     for (int32_t half = 0; half < 2; ++half) {
         for (int32_t i = 0; i < 2; ++i) {
-            const int32_t component = (half * 2) + i;
-            const float score = first_half.values[component] + dot.values[component];
-            const int32_t key = column + i;
+            const int32_t c = (half * 2) + i;
+            const int32_t key = col + i;
             tile.scores[head + (half * 8)][key] =
-                tile.records[key] != nullptr ? score * scale : -CUDART_INF_F;
+                tile.records[key] != nullptr ? (first.v[c] + dot.v[c]) * scale : -CUDART_INF_F;
         }
     }
 }
-
 __device__ void normalize_tile(AttentionTile& tile) {
     const int32_t h = static_cast<int32_t>(threadIdx.x) / 8;
     const int32_t lane = static_cast<int32_t>(threadIdx.x) % 8;
@@ -201,779 +108,438 @@ __device__ void normalize_tile(AttentionTile& tile) {
     const float a = tile.scores[h][col];
     const float b = tile.scores[h][col + 1];
     const float prior = tile.maxima[h];
-    float maximum = fmaxf(prior, fmaxf(a, b));
-    for (int32_t delta = 4; delta > 0; delta /= 2) {
-        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffU, maximum, delta, 8));
-    }
-    const float u = maximum == -CUDART_INF_F ? 0.0F : expf(a - maximum);
-    const float v = maximum == -CUDART_INF_F ? 0.0F : expf(b - maximum);
-    tile.probabilities[h][col] = __bfloat16_as_ushort(__float2bfloat16(u));
-    tile.probabilities[h][col + 1] = __bfloat16_as_ushort(__float2bfloat16(v));
+    float m = fmaxf(prior, fmaxf(a, b));
+    for (int32_t d = 4; d > 0; d /= 2)
+        m = fmaxf(m, __shfl_xor_sync(kFull, m, d, 8));
+    const float u = m == -CUDART_INF_F ? 0.0F : expf(a - m);
+    const float v = m == -CUDART_INF_F ? 0.0F : expf(b - m);
+    tile.probs[h][col] = __bfloat16_as_ushort(__float2bfloat16(u));
+    tile.probs[h][col + 1] = __bfloat16_as_ushort(__float2bfloat16(v));
     float mass = u + v;
-    for (int32_t delta = 4; delta > 0; delta /= 2) {
-        mass += __shfl_xor_sync(0xffffffffU, mass, delta, 8);
-    }
+    for (int32_t d = 4; d > 0; d /= 2)
+        mass += __shfl_xor_sync(kFull, mass, d, 8);
     if (lane == 0) {
-        const float retained = prior == maximum ? 1.0F : expf(prior - maximum);
-        tile.maxima[h] = maximum;
-        tile.retention[h] = retained;
-        tile.mass[h] = fmaf(tile.mass[h], retained, mass);
+        const float ret = prior == m ? 1.0F : expf(prior - m);
+        tile.maxima[h] = m;
+        tile.retention[h] = ret;
+        tile.mass[h] = fmaf(tile.mass[h], ret, mass);
     }
 }
-
-__device__ void accumulate_tile(const AttentionTile& tile, Numerator (&output)[value_fragments]) {
-    const int32_t lane = static_cast<int32_t>(threadIdx.x) % warp_width;
-    const int32_t warp = static_cast<int32_t>(threadIdx.x) / warp_width;
+__device__ void accumulate_tile(const AttentionTile& tile, Numerator (&output)[kValFrags]) {
+    const int32_t lane = static_cast<int32_t>(threadIdx.x) % kWarp;
+    const int32_t warp = static_cast<int32_t>(threadIdx.x) / kWarp;
     const int32_t head = lane / 4;
     const float top = tile.retention[head];
-    const float bottom = tile.retention[head + 8];
-    const int64_t probability_column = (static_cast<int64_t>(lane) / 16) * 8;
-    const auto p = load_a(&tile.probabilities[lane % 16][probability_column]);
+    const float bot = tile.retention[head + 8];
+    const auto p = load_a(&tile.probs[lane % 16][(static_cast<int64_t>(lane) / 16) * 8]);
 #pragma unroll
-    for (int32_t i = 0; i < value_fragments; ++i) {
-        const int32_t col = (warp + (i * warps)) * 8;
-        const auto v = load_b<true>(&tile.kv[lane % 16][col]);
+    for (int32_t i = 0; i < kValFrags; ++i) {
+        const auto v =
+            load_b<true>(&tile.kv[lane % 16][static_cast<int64_t>(warp + (i * kWarps)) * 8]);
         auto& acc = output[i];
-        acc.values[0] *= top;
-        acc.values[1] *= top;
-        acc.values[2] *= bottom;
-        acc.values[3] *= bottom;
+        acc.v[0] *= top;
+        acc.v[1] *= top;
+        acc.v[2] *= bot;
+        acc.v[3] *= bot;
         mma(acc, p, v);
     }
 }
-
-__device__ void store_output(const AttentionTile& tile, const float* sink, __nv_bfloat16* output,
-                             int32_t heads, const Numerator (&accumulator)[value_fragments]) {
-    const int32_t lane = static_cast<int32_t>(threadIdx.x) % warp_width;
-    const int32_t warp = static_cast<int32_t>(threadIdx.x) / warp_width;
-    for (int32_t half = 0; half < 2; ++half) {
-        const int32_t h = (lane / 4) + (half * 8);
-        if (h >= heads) {
-            continue;
-        }
-        const float maximum = fmaxf(tile.maxima[h], sink[h]);
-        const float retained = tile.mass[h] > 0.0F ? expf(tile.maxima[h] - maximum) : 0.0F;
-        const float sink_mass = maximum == -CUDART_INF_F ? 0.0F : expf(sink[h] - maximum);
-        const float total = fmaf(tile.mass[h], retained, sink_mass);
-        const float norm = total > 0.0F ? retained / total : 0.0F;
-#pragma unroll
-        for (int32_t i = 0; i < value_fragments; ++i) {
-            const int32_t col = ((warp + (i * warps)) * 8) + ((lane % 4) * 2);
-            const auto& a = accumulator[i];
-            const int64_t component = static_cast<int64_t>(half) * 2;
-            output[(h * head_width) + col] = __float2bfloat16(a.values[component] * norm);
-            output[(h * head_width) + col + 1] = __float2bfloat16(a.values[component + 1] * norm);
-        }
-    }
+__device__ unsigned unpack_pair(const __half2& in, float scale) {
+    const auto v = __half22float2(in);
+    const auto b = static_cast<__nv_bfloat162_raw>(__floats2bfloat162_rn(v.x * scale, v.y * scale));
+    return static_cast<unsigned>(b.x) | (static_cast<unsigned>(b.y) << 16U);
 }
-
-struct AttentionShape {
-    int32_t heads;
-    int32_t top_k;
-    float scale;
-};
-
-__global__ void sparse_kernel(const __nv_bfloat16* query, const float* sink, const QuerySpan* spans,
-                              CacheView cache, const int32_t* selected, __nv_bfloat16* output,
-                              AttentionShape shape) {
-    __shared__ AttentionTile tile;
-    const auto row = static_cast<int32_t>(blockIdx.x);
-    const int32_t first_head = static_cast<int32_t>(blockIdx.y) * tile_size;
-    const int32_t active = min(shape.heads - first_head, tile_size);
-    const int64_t offset = ((static_cast<int64_t>(row) * shape.heads) + first_head) * head_width;
-    const QuerySpan span = spans[row];
-    const int32_t count = span.swa_end - span.swa_first + shape.top_k;
-    const auto* ids =
-        shape.top_k == 0 ? nullptr : selected + (static_cast<int64_t>(row) * shape.top_k);
-    Numerator accumulator[value_fragments]{};
-    stage_query(tile, query + offset, active);
-    __syncthreads();
-    for (int32_t first = 0; first < count; first += tile_size) {
-        stage_kv(tile, cache, span, ids, shape.top_k, first);
-        score_tile(tile, shape.scale);
-        __syncthreads();
-        normalize_tile(tile);
-        __syncthreads();
-        accumulate_tile(tile, accumulator);
-        __syncthreads();
+__device__ uint4 unpack_kv(const uint8_t* rec, int32_t grp, bool global) {
+    if (global) {
+        const auto bits = reinterpret_cast<const uint32_t*>(rec)[grp];
+        __nv_fp8_e4m3 sc{};
+        sc.__x = rec[(head_width / 2) + (grp / 2)];
+        const auto s = static_cast<float>(sc);
+        return {
+            unpack_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(bits), __NV_E2M1), s),
+            unpack_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(bits >> 8U), __NV_E2M1), s),
+            unpack_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(bits >> 16U), __NV_E2M1),
+                        s),
+            unpack_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(bits >> 24U), __NV_E2M1),
+                        s),
+        };
     }
-    store_output(tile, sink + first_head, output + offset, active, accumulator);
+    const auto bits = reinterpret_cast<const uint2*>(rec)[grp];
+    const float s = __uint_as_float(static_cast<uint32_t>(rec[head_width + (grp / 4)]) << 23U);
+    return {
+        unpack_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits.x), __NV_E4M3), s),
+        unpack_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits.x >> 16U), __NV_E4M3), s),
+        unpack_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits.y), __NV_E4M3), s),
+        unpack_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits.y >> 16U), __NV_E4M3), s),
+    };
 }
-
 struct PackedInputs {
     const __nv_bfloat16* query;
     const QuerySpan* spans;
     const int32_t* selected;
     const float* rotary;
 };
-
 struct PackedPart {
     int32_t row;
     int32_t head;
     int32_t split;
     int32_t splits;
 };
-
-__device__ float* partial_at(float* workspace, PackedPart part) {
-    const auto row = (static_cast<int64_t>(part.row) * part.splits) + part.split;
-    return workspace + (((row * packed_heads) + part.head) * partial_stride);
+__device__ float* partial_at(float* ws, PackedPart p) {
+    return ws + (((((static_cast<int64_t>(p.row) * p.splits) + p.split) * kHeads) + p.head) *
+                 kPartStride);
 }
-
-__device__ float rotary_value(float a, float b, float cosine, float sine) {
-    return fmaf(b, sine, a * cosine);
+__device__ bool single_swa_prefill(QuerySpan s) {
+    return s.attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL &&
+           s.swa_end - s.swa_first <= kSplit;
 }
-
-__device__ float rotary_even(float a, float b, float cosine, float sine) {
-    return fmaf(a, cosine, b * sine);
-}
-
-__device__ bool single_swa_prefill(QuerySpan span) {
-    return span.attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL &&
-           span.swa_end - span.swa_first <= split_width;
-}
-
-__device__ void stage_rotated_query(AttentionTile& tile, const __nv_bfloat16* query,
-                                    const float* trig, bool single_block = false) {
+__device__ void stage_query(AttentionTile& tile, const __nv_bfloat16* query, const float* trig,
+                            bool single_block = false) {
     const auto t = static_cast<int32_t>(threadIdx.x);
-    if (t < tile_size) {
+    if (t < kTile) {
         tile.maxima[t] = -CUDART_INF_F;
         tile.mass[t] = 0.0F;
     }
-    constexpr int32_t elements = sizeof(uint4) / sizeof(uint16_t);
-    constexpr int32_t chunk = head_width / elements;
-    for (int32_t i = t; i < tile_size * chunk; i += threads) {
-        const int32_t head = i / chunk;
-        const int32_t col = (i % chunk) * elements;
-        auto* out = tile.query[head] + col;
-        if (col < head_width - rotary_width) {
+    constexpr int32_t elems = sizeof(uint4) / sizeof(uint16_t);
+    constexpr int32_t chunk = head_width / elems;
+    for (int32_t i = t; i < kTile * chunk; i += kThreads) {
+        const int32_t col = (i % chunk) * elems;
+        auto* out = tile.query[i / chunk] + col;
+        if (trig == nullptr || col < head_width - kRotary) {
             *reinterpret_cast<uint4*>(out) = reinterpret_cast<const uint4*>(query)[i];
         } else {
-            const auto* in = query + (static_cast<int64_t>(i) * elements);
-            const int32_t basis = (col - (head_width - rotary_width)) / 2;
+            const auto* in = query + (static_cast<int64_t>(i) * elems);
+            const int32_t basis = (col - (head_width - kRotary)) / 2;
 #pragma unroll
-            for (int32_t pair = 0; pair < elements / 2; ++pair) {
-                const int64_t column = static_cast<int64_t>(pair) * 2;
-                const float a = __bfloat162float(in[column]);
-                const float b = __bfloat162float(in[column + 1]);
-                const float c = trig[basis + pair];
-                const float s = trig[(rotary_width / 2) + basis + pair];
-                const float even =
-                    single_block ? rotary_even(a, b, c, -s) : rotary_value(a, b, c, -s);
-                out[column] = __bfloat16_as_ushort(__float2bfloat16(even));
-                out[column + 1] = __bfloat16_as_ushort(__float2bfloat16(rotary_value(b, a, c, s)));
+            for (int32_t p = 0; p < elems / 2; ++p) {
+                const auto p2 = static_cast<int64_t>(p) * 2;
+                const float a = __bfloat162float(in[p2]);
+                const float b = __bfloat162float(in[p2 + 1]);
+                const float c = trig[basis + p];
+                const float s = trig[(kRotary / 2) + basis + p];
+                out[p2] = __bfloat16_as_ushort(
+                    __float2bfloat16(single_block ? fmaf(a, c, b * -s) : fmaf(b, -s, a * c)));
+                out[p2 + 1] = __bfloat16_as_ushort(__float2bfloat16(fmaf(a, s, b * c)));
             }
         }
     }
 }
-
-__device__ unsigned unpack_pair(const __half2& input, float scale) {
-    const auto values = __half22float2(input);
-    const auto bits =
-        static_cast<__nv_bfloat162_raw>(__floats2bfloat162_rn(values.x * scale, values.y * scale));
-    return static_cast<unsigned>(bits.x) | (static_cast<unsigned>(bits.y) << 16U);
-}
-
-__device__ uint4 unpack_kv(const uint8_t* record, int32_t group, bool global) {
-    if (global) {
-        const auto bits = reinterpret_cast<const uint32_t*>(record)[group];
-        const auto scale = decode_e4m3(record[(head_width / 2) + (group / 2)]);
-        return {
-            unpack_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(bits), __NV_E2M1), scale),
-            unpack_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(bits >> 8U), __NV_E2M1),
-                        scale),
-            unpack_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(bits >> 16U), __NV_E2M1),
-                        scale),
-            unpack_pair(__nv_cvt_fp4x2_to_halfraw2(static_cast<uint8_t>(bits >> 24U), __NV_E2M1),
-                        scale),
-        };
-    }
-    const auto bits = reinterpret_cast<const uint2*>(record)[group];
-    const auto exp = static_cast<uint32_t>(record[head_width + (group / 4)]);
-    const auto scale = __uint_as_float(exp << 23U);
-    return {
-        unpack_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits.x), __NV_E4M3), scale),
-        unpack_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits.x >> 16U), __NV_E4M3),
-                    scale),
-        unpack_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits.y), __NV_E4M3), scale),
-        unpack_pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits.y >> 16U), __NV_E4M3),
-                    scale),
-    };
-}
-
-#include "draft_window.inc"
-
-template <bool banked = false>
-__device__ void stage_packed_kv(AttentionTile& tile, CacheView cache, QuerySpan span,
-                                const int32_t* selected, int32_t top, int32_t first) {
+__device__ void stage_kv(AttentionTile& tile, CacheView cache, QuerySpan span,
+                         const int32_t* selected, int32_t top, int32_t first) {
     const auto t = static_cast<int32_t>(threadIdx.x);
-    const int32_t window = span.swa_end - span.swa_first;
-    if (t < tile_size) {
+    if (t < kTile) {
         const int32_t key = first + t;
-        const uint8_t* record = nullptr;
-        if constexpr (banked) {
-            if (key < window) {
-                record = window_record(cache, span, span.swa_first + key);
-            } else if (key >= swa_width && key < swa_width + top) {
-                record = global_record(cache, span, selected[key - swa_width]);
-            }
-        } else {
-            if (key < top) {
-                record = global_record(cache, span, selected[key]);
-            } else if (key < top + window) {
-                record = window_record(cache, span, span.swa_first + key - top);
-            }
-        }
-        tile.records[t] = record;
+        if (key < top)
+            tile.records[t] = global_rec(cache, span, selected[key]);
+        else if (key < top + span.swa_end - span.swa_first)
+            tile.records[t] = window_rec(cache, span, span.swa_first + key - top);
+        else
+            tile.records[t] = nullptr;
     }
     __syncthreads();
-    constexpr int32_t elements = sizeof(uint4) / sizeof(uint16_t);
-    constexpr int32_t groups = head_width / elements;
-    for (int32_t i = t; i < tile_size * groups; i += threads) {
-        const int32_t key = i / groups;
-        const int32_t group = i % groups;
-        const auto* record = tile.records[key];
-        const bool global = banked ? first + key >= swa_width : first + key < top;
-        const auto values = record == nullptr ? uint4{} : unpack_kv(record, group, global);
-        *reinterpret_cast<uint4*>(tile.kv[key] + (static_cast<int64_t>(group) * elements)) = values;
+    constexpr int32_t elems = sizeof(uint4) / sizeof(uint16_t);
+    constexpr int32_t groups = head_width / elems;
+    for (int32_t i = t; i < kTile * groups; i += kThreads) {
+        const int32_t k = i / groups;
+        const int32_t g = i % groups;
+        const auto* r = tile.records[k];
+        *reinterpret_cast<uint4*>(tile.kv[k] + (static_cast<int64_t>(g) * elems)) =
+            r == nullptr ? uint4{} : unpack_kv(r, g, first + k < top);
     }
     __syncthreads();
 }
-
-__device__ void store_partial(const AttentionTile& tile, float* workspace, PackedPart part,
-                              const Numerator (&acc)[value_fragments]) {
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    const int32_t lane = t % warp_width;
-    const int32_t warp = t / warp_width;
-#pragma unroll
+__global__ void draft_window_kernel(const __nv_bfloat16* query, const float* sink,
+                                    const QuerySpan* spans, CacheView cache, __nv_bfloat16* output,
+                                    float scale) {
+    __shared__ AttentionTile tile;
+    const auto row = static_cast<int32_t>(blockIdx.x);
+    const auto first_head = static_cast<int32_t>(blockIdx.y) * kTile;
+    const int64_t off = ((static_cast<int64_t>(row) * kHeads) + first_head) * head_width;
+    const QuerySpan span = spans[row];
+    const int32_t count = span.swa_end - span.swa_first;
+    Numerator acc[kValFrags]{};
+    stage_query(tile, query + off, nullptr);
+    __syncthreads();
+    for (int32_t first = 0; first < count; first += kTile) {
+        stage_kv(tile, cache, span, nullptr, 0, first);
+        score_tile(tile, scale);
+        __syncthreads();
+        normalize_tile(tile);
+        __syncthreads();
+        accumulate_tile(tile, acc);
+        __syncthreads();
+    }
+    const int32_t lane = static_cast<int32_t>(threadIdx.x) % kWarp;
+    const int32_t warp = static_cast<int32_t>(threadIdx.x) / kWarp;
     for (int32_t half = 0; half < 2; ++half) {
         const int32_t h = (lane / 4) + (half * 8);
-        auto location = part;
-        location.head += h;
-        auto* output = partial_at(workspace, location);
-        if (t < 32 && lane % 4 == 0) {
-            output[head_width] = tile.maxima[h];
-            output[head_width + 1] = tile.mass[h];
-        }
+        const float sv = sink[first_head + h];
+        const float m = fmaxf(tile.maxima[h], sv);
+        const float ret = tile.mass[h] > 0.0F ? expf(tile.maxima[h] - m) : 0.0F;
+        const float tot = fmaf(tile.mass[h], ret, m == -CUDART_INF_F ? 0.0F : expf(sv - m));
+        const float norm = tot > 0.0F ? ret / tot : 0.0F;
 #pragma unroll
-        for (int32_t i = 0; i < value_fragments; ++i) {
-            const int32_t col = ((warp + (i * warps)) * 8) + ((lane % 4) * 2);
-            const int64_t component = static_cast<int64_t>(half) * 2;
-            output[col] = acc[i].values[component];
-            output[col + 1] = acc[i].values[component + 1];
+        for (int32_t i = 0; i < kValFrags; ++i) {
+            const int32_t col = ((warp + (i * kWarps)) * 8) + ((lane % 4) * 2);
+            const int64_t c = static_cast<int64_t>(half) * 2;
+            const auto hoff = off + (static_cast<int64_t>(h) * head_width) + col;
+            output[hoff] = __float2bfloat16(acc[i].v[c] * norm);
+            output[hoff + 1] = __float2bfloat16(acc[i].v[c + 1] * norm);
         }
     }
 }
-
-__device__ void save_split_scores(const AttentionTile& tile,
-                                  float (&scores)[tile_size][split_width], int32_t offset) {
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    for (int32_t i = t; i < tile_size * tile_size; i += threads) {
-        scores[i / tile_size][offset + (i % tile_size)] = tile.scores[i / tile_size][i % tile_size];
-    }
-}
-
-constexpr float log2_e = 1.4426950408889634F;
-
-__device__ void normalize_split(AttentionTile& tile, int32_t count,
-                                float (&scores)[tile_size][split_width], float log2_scale) {
+__device__ void normalize_split(AttentionTile& tile, int32_t count, float (&scores)[kTile][kSplit],
+                                float log2_scale) {
     const auto t = static_cast<int32_t>(threadIdx.x);
     const int32_t head = t / 8;
     const int32_t lane = t % 8;
-    const int32_t width = ((count + tile_size - 1) / tile_size) * tile_size;
-    float maximum = -CUDART_INF_F;
-    for (int32_t i = lane; i < width; i += 8) {
-        maximum = fmaxf(maximum, scores[head][i]);
-    }
-    for (int32_t delta = 4; delta > 0; delta /= 2) {
-        maximum = fmaxf(maximum, __shfl_xor_sync(full_warp, maximum, delta, 8));
-    }
-    if (log2_scale != 0.0F) {
-        maximum *= log2_scale;
-    }
+    const int32_t width = ((count + kTile - 1) / kTile) * kTile;
+    float m = -CUDART_INF_F;
+    for (int32_t i = lane; i < width; i += 8)
+        m = fmaxf(m, scores[head][i]);
+    for (int32_t d = 4; d > 0; d /= 2)
+        m = fmaxf(m, __shfl_xor_sync(kFull, m, d, 8));
+    if (log2_scale != 0.0F)
+        m *= log2_scale;
     float mass = 0.0F;
     for (int32_t i = lane; i < width; i += 8) {
-        float value = 0.0F;
-        if (maximum != -CUDART_INF_F) {
-            const float score = scores[head][i];
-            value = log2_scale != 0.0F ? exp2f(fmaf(score, log2_scale, -maximum))
-                                       : expf(score - maximum);
-        }
-        scores[head][i] = value;
-        mass += value;
+        const float sc = scores[head][i];
+        float v = 0.0F;
+        if (m != -CUDART_INF_F)
+            v = log2_scale != 0.0F ? exp2f(fmaf(sc, log2_scale, -m)) : expf(sc - m);
+        scores[head][i] = v;
+        mass += v;
     }
-    for (int32_t delta = 4; delta > 0; delta /= 2) {
-        mass += __shfl_xor_sync(full_warp, mass, delta, 8);
-    }
+    for (int32_t d = 4; d > 0; d /= 2)
+        mass += __shfl_xor_sync(kFull, mass, d, 8);
     if (lane == 0) {
-        tile.maxima[head] = maximum;
+        tile.maxima[head] = m;
         tile.mass[head] = mass;
         tile.retention[head] = 1.0F;
     }
 }
-
-__device__ void use_split_probabilities(AttentionTile& tile,
-                                        const float (&scores)[tile_size][split_width],
-                                        int32_t offset) {
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    for (int32_t i = t; i < tile_size * tile_size; i += threads) {
-        const float value = scores[i / tile_size][offset + (i % tile_size)];
-        tile.probabilities[i / tile_size][i % tile_size] =
-            __bfloat16_as_ushort(__float2bfloat16(value));
-    }
-}
-
-template <bool mixed>
-__device__ void sparse_packed_part(PackedInputs input, SparseAttentionPlan plan, float* workspace,
-                                   AttentionTile& tile, float (&scores)[tile_size][split_width]) {
-    const auto part = PackedPart{
+template <bool Mixed>
+__global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, float* ws) {
+    __shared__ AttentionTile tile;
+    __shared__ float scores[kTile][kSplit];
+    const PackedPart part{
         static_cast<int32_t>(blockIdx.x),
-        static_cast<int32_t>(blockIdx.y) * tile_size,
+        static_cast<int32_t>(blockIdx.y) * kTile,
         static_cast<int32_t>(blockIdx.z),
         static_cast<int32_t>(gridDim.z),
     };
-    const QuerySpan span = input.spans[part.row];
+    const auto t = static_cast<int32_t>(threadIdx.x);
+    const QuerySpan span = in.spans[part.row];
     const auto top = max(0, min(span.global_visible, plan.top_k));
-    const auto begin = part.split * split_width;
-    const auto end = min(begin + split_width, top + span.swa_end - span.swa_first);
+    const auto begin = part.split * kSplit;
+    const auto end = min(begin + kSplit, top + span.swa_end - span.swa_first);
     if (begin >= end) {
-        const auto t = static_cast<int32_t>(threadIdx.x);
-        if (t < tile_size) {
-            auto location = part;
-            location.head += t;
-            partial_at(workspace, location)[head_width + 1] = 0.0F;
+        if (t < kTile) {
+            auto loc = part;
+            loc.head += t;
+            partial_at(ws, loc)[head_width + 1] = 0.0F;
         }
         return;
     }
-    const auto offset = ((static_cast<int64_t>(part.row) * packed_heads) + part.head) * head_width;
+    const auto off = ((static_cast<int64_t>(part.row) * kHeads) + part.head) * head_width;
     const auto* ids =
-        top == 0 ? nullptr : input.selected + (static_cast<int64_t>(part.row) * plan.top_k);
-    const auto* trig = input.rotary + (static_cast<int64_t>(part.row) * rotary_width);
-    Numerator accumulator[value_fragments]{};
-    const bool single_block = !mixed && single_swa_prefill(span);
-    stage_rotated_query(tile, input.query + offset, trig, single_block);
+        top == 0 ? nullptr : in.selected + (static_cast<int64_t>(part.row) * plan.top_k);
+    const auto* trig = in.rotary + (static_cast<int64_t>(part.row) * kRotary);
+    Numerator acc[kValFrags]{};
+    const bool single = !Mixed && single_swa_prefill(span);
+    stage_query(tile, in.query + off, trig, single);
     __syncthreads();
-    for (int32_t first = begin; first < end; first += tile_size) {
-        stage_packed_kv(tile, plan.cache, span, ids, top, first);
-        if (single_block) {
-            score_tile<ScoreOrder::interleaved>(tile, 1.0F);
-        } else {
-            score_tile(tile, plan.scale);
-        }
+    for (int32_t first = begin; first < end; first += kTile) {
+        stage_kv(tile, plan.cache, span, ids, top, first);
+        single ? score_tile<true>(tile, 1.0F) : score_tile(tile, plan.scale);
         __syncthreads();
-        save_split_scores(tile, scores, first - begin);
+        for (int32_t i = t; i < kTile * kTile; i += kThreads)
+            scores[i / kTile][first - begin + (i % kTile)] = tile.scores[i / kTile][i % kTile];
         __syncthreads();
     }
-    normalize_split(tile, end - begin, scores, single_block ? plan.scale * log2_e : 0.0F);
+    normalize_split(tile, end - begin, scores, single ? plan.scale * kLog2E : 0.0F);
     __syncthreads();
-    for (int32_t first = begin; first < end; first += tile_size) {
-        if (end - begin > tile_size) {
-            stage_packed_kv(tile, plan.cache, span, ids, top, first);
-        }
-        use_split_probabilities(tile, scores, first - begin);
+    for (int32_t first = begin; first < end; first += kTile) {
+        if (end - begin > kTile)
+            stage_kv(tile, plan.cache, span, ids, top, first);
+        for (int32_t i = t; i < kTile * kTile; i += kThreads)
+            tile.probs[i / kTile][i % kTile] = __bfloat16_as_ushort(
+                __float2bfloat16(scores[i / kTile][first - begin + (i % kTile)]));
         __syncthreads();
-        accumulate_tile(tile, accumulator);
+        accumulate_tile(tile, acc);
     }
-    store_partial(tile, workspace, part, accumulator);
+    const int32_t lane = t % kWarp;
+    const int32_t warp = t / kWarp;
+#pragma unroll
+    for (int32_t half = 0; half < 2; ++half) {
+        const int32_t h = (lane / 4) + (half * 8);
+        auto loc = part;
+        loc.head += h;
+        auto* out = partial_at(ws, loc);
+        if (t < 32 && lane % 4 == 0) {
+            out[head_width] = tile.maxima[h];
+            out[head_width + 1] = tile.mass[h];
+        }
+#pragma unroll
+        for (int32_t i = 0; i < kValFrags; ++i) {
+            const int32_t col = ((warp + (i * kWarps)) * 8) + ((lane % 4) * 2);
+            const int64_t c = static_cast<int64_t>(half) * 2;
+            out[col] = acc[i].v[c];
+            out[col + 1] = acc[i].v[c + 1];
+        }
+    }
 }
-
-constexpr float initial_origin = -1.0e30F;
-
-struct RetainedWorkspace {
-    float* values;
-    float* maxima;
+struct PackReduction {
+    float number = 0.0F;
+    float factor = 0.0F;
 };
-
-struct RetainedPart {
-    PackedPart location;
-    QuerySpan span;
-    const int32_t* ids;
-    int32_t top;
-    int32_t begin;
-    int32_t end;
-};
-
-__device__ RetainedPart retained_part(PackedInputs input, SparseAttentionPlan plan) {
-    const auto part = PackedPart{
-        static_cast<int32_t>(blockIdx.x),
-        static_cast<int32_t>(blockIdx.y) * tile_size,
-        static_cast<int32_t>(blockIdx.z),
-        static_cast<int32_t>(gridDim.z),
-    };
-    const auto span = input.spans[part.row];
-    const auto top = max(0, min(span.global_visible, plan.top_k));
-    const int32_t begin = part.split * split_width;
-    const int32_t extent = begin < swa_width ? span.swa_end - span.swa_first : swa_width + top;
-    const auto* ids = input.selected + (static_cast<int64_t>(part.row) * plan.top_k);
-    return {part, span, ids, top, begin, min(begin + split_width, extent)};
-}
-
-__device__ float* split_maxima(RetainedWorkspace scratch, PackedPart part) {
-    const auto row = (static_cast<int64_t>(part.row) * part.splits) + part.split;
-    return scratch.maxima + (row * packed_heads) + part.head;
-}
-
-__device__ void retained_score_part(PackedInputs input, SparseAttentionPlan plan,
-                                    RetainedWorkspace scratch, AttentionTile& tile,
-                                    float (&scores)[tile_size][split_width]) {
-    const auto p = retained_part(input, plan);
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    if (p.begin >= p.end) {
-        if (t < tile_size) {
-            split_maxima(scratch, p.location)[t] = -CUDART_INF_F;
-        }
-        return;
-    }
-    const auto row = static_cast<int64_t>(p.location.row);
-    const auto offset = ((row * packed_heads) + p.location.head) * head_width;
-    stage_rotated_query(tile, input.query + offset, input.rotary + (row * rotary_width));
-    __syncthreads();
-    for (int32_t first = p.begin; first < p.end; first += tile_size) {
-        stage_packed_kv<true>(tile, plan.cache, p.span, p.ids, p.top, first);
-        score_tile<ScoreOrder::contiguous>(tile, 1.0F);
-        __syncthreads();
-        save_split_scores(tile, scores, first - p.begin);
-        __syncthreads();
-    }
-    const int32_t width = ((p.end - p.begin + tile_size - 1) / tile_size) * tile_size;
-    const int32_t lane = t % 8;
-    const int32_t head = t / 8;
-    auto location = p.location;
-    location.head += head;
-    auto* output = partial_at(scratch.values, location);
-    float maximum = -CUDART_INF_F;
-    for (int32_t i = lane; i < width; i += 8) {
-        const float score = scores[head][i];
-        output[i] = score;
-        maximum = fmaxf(maximum, score);
-    }
-    for (int32_t delta = 4; delta > 0; delta /= 2) {
-        maximum = fmaxf(maximum, __shfl_xor_sync(full_warp, maximum, delta, 8));
-    }
-    if (lane == 0) {
-        split_maxima(scratch, location)[0] = maximum * (plan.scale * log2_e);
-    }
-}
-
-template <bool mixed>
-__global__ void sparse_packed_kernel(PackedInputs input, SparseAttentionPlan plan,
-                                     RetainedWorkspace scratch) {
-    __shared__ AttentionTile tile;
-    __shared__ float scores[tile_size][split_width];
-    if constexpr (mixed) {
-        if (input.spans[blockIdx.x].attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_DECODE) {
-            retained_score_part(input, plan, scratch, tile, scores);
-            return;
-        }
-    }
-    sparse_packed_part<mixed>(input, plan, scratch.values, tile, scores);
-}
-
-__device__ void retained_origins(AttentionTile& tile, RetainedWorkspace scratch, PackedPart part) {
-    const auto lane = static_cast<int32_t>(threadIdx.x);
-    if (lane >= warp_width) {
-        return;
-    }
-    auto location = part;
-    location.head = (part.head / warp_width) * warp_width;
-    float origin = initial_origin;
-    for (int32_t split = 0; split <= part.split; ++split) {
-        location.split = split;
-        const float maximum = split_maxima(scratch, location)[lane];
-        if (__any_sync(full_warp, static_cast<int32_t>(maximum - origin > 6.0F)) != 0) {
-            origin = fmaxf(origin, maximum);
-        }
-    }
-    const int32_t local = lane - (part.head % warp_width);
-    if (local >= 0 && local < tile_size) {
-        tile.maxima[local] = origin;
-    }
-}
-
-__device__ void retained_probabilities(AttentionTile& tile, float* workspace, float scale,
-                                       PackedPart part, int32_t offset) {
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    const int32_t head = t / 8;
-    const int32_t key = (t % 8) * 2;
-    part.head += head;
-    const auto* scores = partial_at(workspace, part) + offset;
-    const float origin = tile.maxima[head];
-    const float a = exp2f(fmaf(scores[key], scale, -origin));
-    const float b = exp2f(fmaf(scores[key + 1], scale, -origin));
-    tile.probabilities[head][key] = __bfloat16_as_ushort(__float2bfloat16(a));
-    tile.probabilities[head][key + 1] = __bfloat16_as_ushort(__float2bfloat16(b));
-    float mass = a + b;
-    for (int32_t delta = 4; delta > 0; delta /= 2) {
-        mass += __shfl_xor_sync(full_warp, mass, delta, 8);
-    }
-    if (key == 0) {
-        tile.mass[head] += mass;
-    }
-}
-
-__global__ void retained_value_kernel(PackedInputs input, SparseAttentionPlan plan,
-                                      RetainedWorkspace scratch) {
-    __shared__ AttentionTile tile;
-    if (input.spans[blockIdx.x].attention_phase != SGLANG_DEEPSEEK_V41_ATTENTION_DECODE) {
-        return;
-    }
-    const auto p = retained_part(input, plan);
-    const auto t = static_cast<int32_t>(threadIdx.x);
-    if (p.begin >= p.end) {
-        if (t < tile_size) {
-            auto location = p.location;
-            location.head += t;
-            partial_at(scratch.values, location)[head_width + 1] = 0.0F;
-        }
-        return;
-    }
-    retained_origins(tile, scratch, p.location);
-    if (t < tile_size) {
-        tile.mass[t] = 0.0F;
-        tile.retention[t] = 1.0F;
-    }
-    Numerator accumulator[value_fragments]{};
-    __syncthreads();
-    for (int32_t first = p.begin; first < p.end; first += tile_size) {
-        stage_packed_kv<true>(tile, plan.cache, p.span, p.ids, p.top, first);
-        retained_probabilities(tile, scratch.values, plan.scale * log2_e, p.location,
-                               first - p.begin);
-        __syncthreads();
-        accumulate_tile(tile, accumulator);
-        __syncthreads();
-    }
-    store_partial(tile, scratch.values, p.location, accumulator);
-}
-
-struct MergeInputs {
-    float* workspace;
+struct PackMeta {
     const float* sink;
     const float* rotary;
-    const QuerySpan* spans;
 };
-
-struct MergedOutput {
-    float numerator;
-    float inverse_mass;
-};
-
-__device__ MergedOutput reduce_parts(MergeInputs input, PackedPart part, int32_t column) {
-    const float sink = input.sink[part.head];
-    float maximum = sink;
-    for (int32_t split = 0; split < part.splits; ++split) {
-        part.split = split;
-        const auto* data = partial_at(input.workspace, part);
-        if (data[head_width + 1] > 0.0F) {
-            maximum = fmaxf(maximum, data[head_width]);
+__device__ PackReduction combine_splits(float* ws, float sink, PackedPart part, int32_t col) {
+    float m = sink;
+    for (int32_t s = 0; s < part.splits; ++s) {
+        part.split = s;
+        const auto* d = partial_at(ws, part);
+        if (d[head_width + 1] > 0.0F)
+            m = fmaxf(m, d[head_width]);
+    }
+    if (m == -CUDART_INF_F)
+        return {};
+    float mass = expf(sink - m);
+    float number = 0.0F;
+    for (int32_t s = 0; s < part.splits; ++s) {
+        part.split = s;
+        const auto* d = partial_at(ws, part);
+        if (d[head_width + 1] > 0.0F) {
+            const float ret = expf(d[head_width] - m);
+            mass = fmaf(d[head_width + 1], ret, mass);
+            number = fmaf(d[col], ret, number);
         }
     }
-    if (maximum == -CUDART_INF_F) {
-        return {};
-    }
-    float mass = expf(sink - maximum);
-    float numerator = 0.0F;
-    for (int32_t split = 0; split < part.splits; ++split) {
-        part.split = split;
-        const auto* data = partial_at(input.workspace, part);
-        if (data[head_width + 1] > 0.0F) {
-            const float retained = expf(data[head_width] - maximum);
-            mass = fmaf(data[head_width + 1], retained, mass);
-            numerator = fmaf(data[column], retained, numerator);
-        }
-    }
-    return {numerator, mass > 0.0F ? __fdividef(1.0F, mass) : 0.0F};
+    return {number, mass > 0.0F ? __fdividef(1.0F, mass) : 0.0F};
 }
-
-__device__ MergedOutput reduce_retained(MergeInputs input, PackedPart part, int32_t column) {
-    float origin = initial_origin;
-    float mass = 0.0F;
-    float numerator = 0.0F;
-    for (int32_t split = 0; split < part.splits; ++split) {
-        part.split = split;
-        const auto* data = partial_at(input.workspace, part);
-        if (data[head_width + 1] > 0.0F) {
-            const float next = data[head_width];
-            const float retain = exp2f(origin - next);
-            mass = fmaf(mass, retain, data[head_width + 1]);
-            numerator = fmaf(numerator, retain, data[column]);
-            origin = next;
-        }
-    }
-    if (mass == 0.0F) {
-        return {};
-    }
-    const float sink = input.sink[part.head] * log2_e;
-    return {numerator, __fdividef(1.0F, mass + exp2f(sink - origin))};
-}
-
-__device__ MergedOutput reduce_single_swa(MergeInputs input, PackedPart part, int32_t column) {
-    const auto* data = partial_at(input.workspace, part);
-    const float mass = data[head_width + 1];
-    if (mass == 0.0F) {
-        return {};
-    }
-    const float sink = input.sink[part.head] * log2_e;
-    return {data[column], __fdividef(1.0F, mass + exp2f(sink - data[head_width]))};
-}
-
-template <bool mixed = false>
-__global__ void pack_packed_output(MergeInputs input, SparseAttentionOutput output,
-                                   int32_t splits) {
+template <bool Mixed = false>
+__global__ void pack_packed_output(float* ws, PackMeta meta, const QuerySpan* spans,
+                                   SparseAttentionOutput out, int32_t splits) {
     const auto row = static_cast<int32_t>(blockIdx.x);
     const auto t = static_cast<int32_t>(threadIdx.x);
-    constexpr int32_t chunks = head_width / quant_width;
-    const int32_t group = (static_cast<int32_t>(blockIdx.y) * warps) + (t / warp_width);
-    const int32_t lane = t % warp_width;
-    const int32_t head = ((group / (group_heads * chunks)) * group_heads) + (group % group_heads);
-    const int32_t column = (((group / group_heads) % chunks) * quant_width) + lane;
-    const auto part = PackedPart{row, head, 0, splits};
-    const bool retained =
-        mixed && input.spans[row].attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
-    const bool single_block = !mixed && single_swa_prefill(input.spans[row]);
-    MergedOutput merged{};
-    if (single_block) {
-        merged = reduce_single_swa(input, part, column);
+    constexpr int32_t chunks = head_width / kQuant;
+    const int32_t grp = (static_cast<int32_t>(blockIdx.y) * kWarps) + (t / kWarp);
+    const int32_t lane = t % kWarp;
+    const int32_t head = ((grp / (kGroupHeads * chunks)) * kGroupHeads) + (grp % kGroupHeads);
+    const int32_t col = (((grp / kGroupHeads) % chunks) * kQuant) + lane;
+    PackedPart part{row, head, 0, splits};
+    const bool single = !Mixed && single_swa_prefill(spans[row]);
+    PackReduction red{};
+    if (single) {
+        const auto* d = partial_at(ws, part);
+        if (d[head_width + 1] != 0.0F) {
+            red.number = d[col];
+            red.factor = __fdividef(1.0F, d[head_width + 1] +
+                                              exp2f((meta.sink[head] * kLog2E) - d[head_width]));
+        }
     } else {
-        merged =
-            retained ? reduce_retained(input, part, column) : reduce_parts(input, part, column);
+        red = combine_splits(ws, meta.sink[head], part, col);
     }
-    auto [number, factor] = merged;
-    if (column >= head_width - rotary_width) {
-        const auto* trig = input.rotary + (static_cast<int64_t>(row) * rotary_width);
-        const int32_t pair = (column - (head_width - rotary_width)) / 2;
-        const float other = __shfl_xor_sync(full_warp, number, 1);
-        const float sin =
-            lane % 2 == 0 ? trig[(rotary_width / 2) + pair] : -trig[(rotary_width / 2) + pair];
-        number = single_block && lane % 2 == 0 ? rotary_even(number, other, trig[pair], sin)
-                                               : rotary_value(number, other, trig[pair], sin);
+    float number = red.number;
+    const float factor = red.factor;
+    if (col >= head_width - kRotary) {
+        const auto* trig = meta.rotary + (static_cast<int64_t>(row) * kRotary);
+        const int32_t pair = (col - (head_width - kRotary)) / 2;
+        const float other = __shfl_xor_sync(kFull, number, 1);
+        const float s = lane % 2 == 0 ? trig[(kRotary / 2) + pair] : -trig[(kRotary / 2) + pair];
+        number = single && lane % 2 == 0 ? fmaf(number, trig[pair], other * s)
+                                         : fmaf(other, s, number * trig[pair]);
     }
-    float maximum = fabsf(number);
-    for (int32_t delta = warp_width / 2; delta > 0; delta /= 2) {
-        maximum = fmaxf(maximum, __shfl_xor_sync(full_warp, maximum, delta));
-    }
-    const float scale = fmaxf(maximum * factor, 1.0e-4F) / 448.0F;
-    const uint32_t exponent = ((__float_as_uint(scale) - 1U) >> 23U) + 1U;
-    const float inverse = __uint_as_float((254U - exponent) << 23U);
-    const auto offset = (static_cast<int64_t>(row) * packed_heads * chunks) + group;
-    output.values[(offset * quant_width) + lane] =
-        __nv_cvt_float_to_fp8(number * (factor * inverse), __NV_SATFINITE, __NV_E4M3);
-    if (lane == 0) {
-        output.scales[offset] = static_cast<uint8_t>(exponent);
-    }
+    float maxv = fabsf(number);
+    for (int32_t d = kWarp / 2; d > 0; d /= 2)
+        maxv = fmaxf(maxv, __shfl_xor_sync(kFull, maxv, d));
+    const uint32_t exp =
+        ((__float_as_uint(fmaxf(maxv * factor, 1.0e-4F) / 448.0F) - 1U) >> 23U) + 1U;
+    const auto off = (static_cast<int64_t>(row) * kHeads * chunks) + grp;
+    out.values[(off * kQuant) + lane] = __nv_cvt_float_to_fp8(
+        number * (factor * __uint_as_float((254U - exp) << 23U)), __NV_SATFINITE, __NV_E4M3);
+    if (lane == 0)
+        out.scales[off] = static_cast<uint8_t>(exp);
 }
-
-__global__ void rotary_rows_kernel(const int32_t* positions, const float* frequencies,
-                                   float* output, int32_t rows) {
-    constexpr int32_t pairs = rotary_width / 2;
-    const auto i = (static_cast<int64_t>(blockIdx.x) * threads) + threadIdx.x;
+__global__ void rotary_rows_kernel(const int32_t* pos, const float* freq, float* out,
+                                   int32_t rows) {
+    constexpr int32_t pairs = kRotary / 2;
+    const auto i = (static_cast<int64_t>(blockIdx.x) * kThreads) + threadIdx.x;
     const int64_t row = i / pairs;
     if (row < rows) {
-        const auto pair = static_cast<int32_t>(i % pairs);
-        const float angle =
-            static_cast<float>(positions == nullptr ? row : positions[row]) * frequencies[pair];
-        auto* cosine = output + (row * rotary_width) + pair;
-        sincosf(angle, cosine + pairs, cosine);
+        const auto p = static_cast<int32_t>(i % pairs);
+        auto* c = out + (row * kRotary) + p;
+        sincosf(static_cast<float>(pos == nullptr ? row : pos[row]) * freq[p], c + pairs, c);
     }
 }
-
 int32_t split_count(int32_t top_k) {
-    return (swa_width + top_k + split_width - 1) / split_width;
+    return (kSwa + top_k + kSplit - 1) / kSplit;
 }
 }
-
 cudaError_t sparse_attention(const void* query, const float* sink, const QuerySpan* spans,
                              CacheView cache, const int32_t* selected, void* output, int32_t rows,
                              int32_t heads, int32_t top_k, float scale, cudaStream_t stream) {
-    if (rows == 0) {
+    if (rows == 0)
         return cudaSuccess;
-    }
-    if (rows < 0 || heads <= 0 || heads > 65535 || top_k < 0 || top_k > max_index_topk ||
-        !(scale > 0.0F) || query == nullptr || sink == nullptr || spans == nullptr ||
-        output == nullptr || (cache.swa_ring == nullptr && cache.swa_chunk == nullptr) ||
-        (top_k != 0 && (selected == nullptr || cache.global == nullptr || cache.pages == nullptr ||
-                        cache.page_rows <= 0))) {
+    if (rows < 0 || heads != kHeads || top_k != 0 || selected != nullptr || !(scale > 0.0F) ||
+        query == nullptr || sink == nullptr || spans == nullptr || output == nullptr ||
+        cache.swa_ring == nullptr || cache.swa_chunk == nullptr)
         return cudaErrorInvalidValue;
-    }
-    if (heads == packed_heads && top_k == 0 && selected == nullptr && cache.swa_ring != nullptr &&
-        cache.swa_chunk != nullptr && cache.global == nullptr && cache.pages == nullptr &&
-        reinterpret_cast<uintptr_t>(query) % alignof(uint4) == 0 &&
-        reinterpret_cast<uintptr_t>(cache.swa_ring) % alignof(uint2) == 0 &&
-        reinterpret_cast<uintptr_t>(cache.swa_chunk) % alignof(uint2) == 0) {
-        draft_window_kernel<<<dim3(rows, packed_heads / tile_size), threads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(query), sink, spans, cache,
-            static_cast<__nv_bfloat16*>(output), scale);
-        return cudaGetLastError();
-    }
-    sparse_kernel<<<dim3(rows, ((heads - 1) / tile_size) + 1), threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(query), sink, spans, cache, selected,
-        static_cast<__nv_bfloat16*>(output),
-        AttentionShape{.heads = heads, .top_k = top_k, .scale = scale});
+    draft_window_kernel<<<dim3(rows, kHeads / kTile), kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(query), sink, spans, cache,
+        static_cast<__nv_bfloat16*>(output), scale);
     return cudaGetLastError();
 }
-
 size_t sparse_attention_workspace(int32_t rows, int32_t top_k) {
     return rows > 0 && top_k >= 0 && top_k <= max_index_topk
-               ? static_cast<size_t>(rows) * split_count(top_k) * packed_heads *
-                     (partial_stride + (top_k != 0 ? 1 : 0)) * sizeof(float)
+               ? static_cast<size_t>(rows) * split_count(top_k) * kHeads * kPartStride *
+                     sizeof(float)
                : 0;
 }
-
 cudaError_t sparse_attention_mxfp8(const void* query, const float* sink, const QuerySpan* spans,
                                    const int32_t* selected, const float* rotary,
                                    SparseAttentionOutput output, SparseAttentionPlan plan,
                                    void* workspace, cudaStream_t stream) {
-    if (plan.rows == 0) {
+    if (plan.rows == 0)
         return cudaSuccess;
-    }
-    const auto& cache = plan.cache;
+    const auto& c = plan.cache;
     if (sparse_attention_workspace(plan.rows, plan.top_k) == 0 || !(plan.scale > 0.0F) ||
         query == nullptr || sink == nullptr || spans == nullptr || rotary == nullptr ||
         output.values == nullptr || output.scales == nullptr || workspace == nullptr ||
-        (cache.swa_ring == nullptr && cache.swa_chunk == nullptr) ||
-        (plan.top_k != 0 && (selected == nullptr || cache.global == nullptr ||
-                             cache.pages == nullptr || cache.page_rows <= 0))) {
+        (c.swa_ring == nullptr && c.swa_chunk == nullptr) ||
+        (plan.top_k != 0 &&
+         (selected == nullptr || c.global == nullptr || c.pages == nullptr || c.page_rows <= 0)))
         return cudaErrorInvalidValue;
-    }
     const int32_t splits = split_count(plan.top_k);
-    auto* data = static_cast<float*>(workspace);
-    const PackedInputs input{static_cast<const __nv_bfloat16*>(query), spans, selected, rotary};
-    const dim3 grid(plan.rows, packed_heads / tile_size, splits);
-    if (plan.top_k != 0) {
-        const auto elements =
-            static_cast<size_t>(plan.rows) * splits * packed_heads * partial_stride;
-        const auto scratch = RetainedWorkspace{data, data + elements};
-        sparse_packed_kernel<true><<<grid, threads, 0, stream>>>(input, plan, scratch);
-        if (const auto status = cudaGetLastError(); status != cudaSuccess) {
-            return status;
-        }
-        retained_value_kernel<<<grid, threads, 0, stream>>>(input, plan, scratch);
-    } else {
-        sparse_packed_kernel<false><<<grid, threads, 0, stream>>>(input, plan, {data, nullptr});
-    }
-    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
-        return status;
-    }
-    constexpr int32_t groups = packed_heads * (head_width / quant_width) / warps;
-    const MergeInputs merge{data, sink, rotary, spans};
-    const dim3 output_grid(plan.rows, groups);
-    if (plan.top_k != 0) {
-        pack_packed_output<true><<<output_grid, threads, 0, stream>>>(merge, output, splits);
-    } else {
-        pack_packed_output<<<output_grid, threads, 0, stream>>>(merge, output, splits);
-    }
+    auto* ws = static_cast<float*>(workspace);
+    const PackedInputs in{static_cast<const __nv_bfloat16*>(query), spans, selected, rotary};
+    const dim3 grid(plan.rows, kHeads / kTile, splits);
+    if (plan.top_k != 0)
+        sparse_packed_kernel<true><<<grid, kThreads, 0, stream>>>(in, plan, ws);
+    else
+        sparse_packed_kernel<false><<<grid, kThreads, 0, stream>>>(in, plan, ws);
+    if (const auto st = cudaGetLastError(); st != cudaSuccess)
+        return st;
+    const dim3 og(plan.rows, kHeads * (head_width / kQuant) / kWarps);
+    const PackMeta meta{sink, rotary};
+    if (plan.top_k != 0)
+        pack_packed_output<true><<<og, kThreads, 0, stream>>>(ws, meta, spans, output, splits);
+    else
+        pack_packed_output<<<og, kThreads, 0, stream>>>(ws, meta, spans, output, splits);
     return cudaGetLastError();
 }
-
-cudaError_t attention_rotary_rows(const int32_t* positions, const float* inv_freq, float* rotary,
+cudaError_t attention_rotary_rows(const int32_t* pos, const float* inv_freq, float* rotary,
                                   int32_t rows, cudaStream_t stream) {
-    if (rows == 0) {
+    if (rows == 0)
         return cudaSuccess;
-    }
-    if (rows < 0 || inv_freq == nullptr || rotary == nullptr) {
+    if (rows < 0 || inv_freq == nullptr || rotary == nullptr)
         return cudaErrorInvalidValue;
-    }
-    constexpr int32_t rows_per_block = threads / (rotary_width / 2);
-    rotary_rows_kernel<<<((rows - 1) / rows_per_block) + 1, threads, 0, stream>>>(
-        positions, inv_freq, rotary, rows);
+    constexpr int32_t rpb = kThreads / (kRotary / 2);
+    rotary_rows_kernel<<<((rows - 1) / rpb) + 1, kThreads, 0, stream>>>(pos, inv_freq, rotary,
+                                                                        rows);
     return cudaGetLastError();
 }
 }

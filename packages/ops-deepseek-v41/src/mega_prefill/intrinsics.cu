@@ -1,10 +1,7 @@
 #include "sglang/ops/detail/mega_prefill_intrinsics.cuh"
-
 #include <cuda/std/bit>
 #include <cute/atom/copy_traits_sm100.hpp>
-
 namespace ku {
-
 __device__ __inline_hint__ void tma_gather4(const void* descriptor, transac_bar_t& barrier,
                                             void* destination, int column, int4 rows,
                                             int64_t cache_hint) {
@@ -18,7 +15,6 @@ __device__ __inline_hint__ void tma_gather4(const void* descriptor, transac_bar_
                    "r"(rows.w), "r"(barrier_address), "l"(cache_hint)
                  : "memory");
 }
-
 __device__ __inline_hint__ void issue_clc_query_multicast_cluster_all(transac_bar_t& barrier,
                                                                       CLCResponseObj& response) {
     const auto response_address = cute::cast_smem_ptr_to_uint(response.opaque);
@@ -28,7 +24,6 @@ __device__ __inline_hint__ void issue_clc_query_multicast_cluster_all(transac_ba
                  :
                  : "r"(response_address), "r"(barrier_address));
 }
-
 __device__ __inline_hint__ CLCResult get_clc_query_response(CLCResponseObj& response) {
     const auto address = cute::cast_smem_ptr_to_uint(&response);
     CLCResult result{};
@@ -48,30 +43,24 @@ __device__ __inline_hint__ CLCResult get_clc_query_response(CLCResponseObj& resp
         : "memory");
     return result;
 }
-
 __device__ __inline_hint__ void barrier_cluster_arrive_relaxed() {
     asm volatile("barrier.cluster.arrive.relaxed;");
 }
-
 __device__ __inline_hint__ void barrier_cluster_wait_acquire() {
     asm volatile("barrier.cluster.wait.acquire;" ::: "memory");
 }
-
 __device__ __inline_hint__ void umma_arrive_noelect(transac_bar_t& barrier) {
     const auto address = cute::cast_smem_ptr_to_uint(&barrier);
     asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
                  :
                  : "r"(address));
 }
-
 __device__ __inline_hint__ void tcgen05_before_thread_sync() {
     asm volatile("tcgen05.fence::before_thread_sync;");
 }
-
 __device__ __inline_hint__ void tcgen05_after_thread_sync() {
     asm volatile("tcgen05.fence::after_thread_sync;");
 }
-
 __device__ __inline_hint__ float2 float2_add(const float2& lhs, const float2& rhs) {
     const auto lhs_bits = cuda::std::bit_cast<uint64_t>(lhs);
     const auto rhs_bits = cuda::std::bit_cast<uint64_t>(rhs);
@@ -79,7 +68,6 @@ __device__ __inline_hint__ float2 float2_add(const float2& lhs, const float2& rh
     asm volatile("add.f32x2 %0, %1, %2;" : "=l"(bits) : "l"(lhs_bits), "l"(rhs_bits));
     return cuda::std::bit_cast<float2>(bits);
 }
-
 __device__ __inline_hint__ float2 float2_mul(const float2& lhs, const float2& rhs) {
     const auto lhs_bits = cuda::std::bit_cast<uint64_t>(lhs);
     const auto rhs_bits = cuda::std::bit_cast<uint64_t>(rhs);
@@ -87,7 +75,6 @@ __device__ __inline_hint__ float2 float2_mul(const float2& lhs, const float2& rh
     asm volatile("mul.f32x2 %0, %1, %2;" : "=l"(bits) : "l"(lhs_bits), "l"(rhs_bits));
     return cuda::std::bit_cast<float2>(bits);
 }
-
 __device__ __inline_hint__ float2 float2_fma(const float2& operand_a, const float2& operand_b,
                                              const float2& operand_c) {
     const auto a_bits = cuda::std::bit_cast<uint64_t>(operand_a);
@@ -99,7 +86,6 @@ __device__ __inline_hint__ float2 float2_fma(const float2& operand_a, const floa
                  : "l"(a_bits), "l"(b_bits), "l"(c_bits));
     return cuda::std::bit_cast<float2>(bits);
 }
-
 __device__ __inline_hint__ Words256 ld_global_256(const void* address) {
     Words256 value{};
     asm volatile("ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v4.u64 "
@@ -109,14 +95,12 @@ __device__ __inline_hint__ Words256 ld_global_256(const void* address) {
                  : "l"(address));
     return value;
 }
-
 __device__ __inline_hint__ void st_global_256(void* address, const Words256& value) {
     asm volatile("st.global.L1::no_allocate.L2::evict_first.v4.u64 [%0], {%1, %2, %3, %4};"
                  :
                  : "l"(address), "l"(value.words[0]), "l"(value.words[1]), "l"(value.words[2]),
                    "l"(value.words[3]));
 }
-
 __device__ __inline_hint__ __int128_t ld_shared(const void* address) {
     __int128_t value = 0;
     asm volatile("ld.shared.b128 %0, [%1];"
@@ -124,36 +108,30 @@ __device__ __inline_hint__ __int128_t ld_shared(const void* address) {
                  : "r"(cute::cast_smem_ptr_to_uint(address)));
     return value;
 }
-
 __device__ __inline_hint__ void st_shared(void* address, __int128_t value) {
     asm volatile("st.shared.b128 [%0], %1;"
                  :
                  : "r"(cute::cast_smem_ptr_to_uint(address)), "q"(value));
 }
-
 __device__ __inline_hint__ void st_shared(void* address, float4 value) {
     st_shared(address, __builtin_bit_cast(__int128_t, value));
 }
-
 __device__ __inline_hint__ void tmem_ld_32dp32b32x(uint32_t address, void* destination) {
     auto* words = static_cast<uint32_t*>(destination);
     [&]<size_t... Index>(cute::index_sequence<Index...>) {
         cute::SM100_TMEM_LOAD_32dp32b32x::copy(address, words[Index]...);
     }(cute::make_index_sequence<32>{});
 }
-
 __device__ __inline_hint__ void tmem_st_32dp32b32x(uint32_t address, const void* source) {
     const auto* words = static_cast<const uint32_t*>(source);
     [&]<size_t... Index>(cute::index_sequence<Index...>) {
         cute::SM100_TMEM_STORE_32dp32b32x::copy(words[Index]..., address);
     }(cute::make_index_sequence<32>{});
 }
-
 __device__ __inline_hint__ void tmem_st_32dp32b64x(uint32_t address, const void* source) {
     const auto* words = static_cast<const uint32_t*>(source);
     [&]<size_t... Index>(cute::index_sequence<Index...>) {
         cute::SM100_TMEM_STORE_32dp32b64x::copy(words[Index]..., address);
     }(cute::make_index_sequence<64>{});
 }
-
 }

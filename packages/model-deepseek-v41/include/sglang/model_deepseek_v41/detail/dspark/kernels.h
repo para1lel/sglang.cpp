@@ -40,6 +40,8 @@ cudaError_t draft_quantize_context(const void* input, float* quantized, int32_t 
                                    cudaStream_t stream);
 cudaError_t draft_project_context_kv(const float* input, Matrix weight, void* output, int32_t rows,
                                      cudaStream_t stream);
+cudaError_t draft_project_context_kv_joined(const float* input, const Matrix (&weights)[3],
+                                            void* output, int32_t rows, cudaStream_t stream);
 cudaError_t draft_project_head(const void* input, const void* weight, float* output, int32_t rows,
                                cudaStream_t stream);
 struct DraftHeadProjection {

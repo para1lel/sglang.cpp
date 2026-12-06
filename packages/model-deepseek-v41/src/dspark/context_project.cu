@@ -99,13 +99,14 @@ __device__ unsigned decode_pair(uint16_t codes) {
     return result;
 }
 
-__global__ void project_context_kv(const float* input, ContextKeyWeights weights,
-                                   __nv_bfloat16* output, int row_count) {
+template <int Rows, bool Vectorized>
+__device__ __forceinline__ void project_kv_rows(const float* input, ContextKeyWeights weights,
+                                                __nv_bfloat16* output, int row_count) {
     const auto thread = static_cast<int>(threadIdx.x);
     const auto column = (static_cast<int>(blockIdx.x) * (threads / kv_reduction_lanes)) +
                         (thread / kv_reduction_lanes);
     const auto lane = thread % kv_reduction_lanes;
-    const auto row = static_cast<int>(blockIdx.y) * kv_projection_rows;
+    const auto row = static_cast<int>(blockIdx.y) * Rows;
     const auto* codes =
         weights.codes + (static_cast<ptrdiff_t>(column) * (hidden_width / 2)) + lane;
     const auto* scales =
@@ -113,8 +114,8 @@ __global__ void project_context_kv(const float* input, ContextKeyWeights weights
     const auto* values =
         input + (static_cast<ptrdiff_t>(row) * hidden_width) + (static_cast<ptrdiff_t>(lane) * 2);
     const int available = row_count - row;
-    float even[kv_projection_rows]{};
-    float odd[kv_projection_rows]{};
+    float even[Rows]{};
+    float odd[Rows]{};
 #pragma unroll 4
     for (int group = 0; group < hidden_width / warp; ++group) {
         const auto pair = decode_pair(codes[static_cast<ptrdiff_t>(group) * kv_reduction_lanes]);
@@ -122,16 +123,22 @@ __global__ void project_context_kv(const float* input, ContextKeyWeights weights
         const float first = __uint_as_float(pair << 16) * scale;
         const float second = __uint_as_float(pair & 0xffff0000U) * scale;
 #pragma unroll
-        for (int i = 0; i < kv_projection_rows; ++i) {
+        for (int i = 0; i < Rows; ++i) {
             if (i < available) {
                 const auto offset = (i * hidden_width) + (group * warp);
-                even[i] = fmaf(values[offset], first, even[i]);
-                odd[i] = fmaf(values[offset + 1], second, odd[i]);
+                float2 activation;
+                if constexpr (Vectorized) {
+                    activation = __ldg(reinterpret_cast<const float2*>(values + offset));
+                } else {
+                    activation = {values[offset], values[offset + 1]};
+                }
+                even[i] = fmaf(activation.x, first, even[i]);
+                odd[i] = fmaf(activation.y, second, odd[i]);
             }
         }
     }
 #pragma unroll
-    for (int i = 0; i < kv_projection_rows; ++i) {
+    for (int i = 0; i < Rows; ++i) {
         if (i < available) {
             for (int delta = 8; delta > 0; delta /= 2) {
                 even[i] += __shfl_down_sync(lanes, even[i], delta, kv_reduction_lanes);
@@ -142,6 +149,24 @@ __global__ void project_context_kv(const float* input, ContextKeyWeights weights
             }
         }
     }
+}
+
+__global__ void project_context_kv(const float* input, ContextKeyWeights weights,
+                                   __nv_bfloat16* output, int row_count) {
+    project_kv_rows<kv_projection_rows, false>(input, weights, output, row_count);
+}
+
+struct JoinedContextWeights {
+    ContextKeyWeights banks[3];
+};
+
+__global__ void project_context_kv_joined(const float* input,
+                                          const __grid_constant__ JoinedContextWeights weights,
+                                          __nv_bfloat16* output, int row_count) {
+    const auto bank = blockIdx.z;
+    const auto offset = static_cast<ptrdiff_t>(bank) * row_count * head_width;
+    project_kv_rows<kv_projection_rows, true>(input, weights.banks[bank], output + offset,
+                                              row_count);
 }
 }
 
@@ -178,6 +203,19 @@ cudaError_t draft_project_context_kv(const float* input, Matrix weight, void* ou
     project_context_kv<<<grid, threads, 0, stream>>>(
         input, {static_cast<const uint16_t*>(weight.data), weight.scales},
         static_cast<__nv_bfloat16*>(output), rows);
+    return cudaGetLastError();
+}
+
+cudaError_t draft_project_context_kv_joined(const float* input, const Matrix (&weights)[3],
+                                            void* output, int32_t rows, cudaStream_t stream) {
+    JoinedContextWeights joined{};
+    joined.banks[0] = {static_cast<const uint16_t*>(weights[0].data), weights[0].scales};
+    joined.banks[1] = {static_cast<const uint16_t*>(weights[1].data), weights[1].scales};
+    joined.banks[2] = {static_cast<const uint16_t*>(weights[2].data), weights[2].scales};
+    const dim3 grid(head_width / (threads / kv_reduction_lanes),
+                    (rows + kv_projection_rows - 1) / kv_projection_rows, 3);
+    project_context_kv_joined<<<grid, threads, 0, stream>>>(
+        input, joined, static_cast<__nv_bfloat16*>(output), rows);
     return cudaGetLastError();
 }
 }

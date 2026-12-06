@@ -320,27 +320,38 @@ void DraftModelState::record_block(std::span<const DraftContext> contexts, size_
     normalize(operators, work.projected.data(), main_norm, work.projected.data(), rows,
               hidden_width, stream);
     const bool batch_kv = batch && contexts.size() > 1;
+    const bool joined_kv = batch_kv && rows >= 27 && rows <= 51;
+    const auto* context_input = as<float>(work.quantized);
     if (batch_kv) {
         check_cuda(
             draft_quantize_context(work.projected.data(), as<float>(work.quantized), rows, stream),
             "quantize DSpark context keys");
     }
-    for (const auto& stage : stages) {
-        if (batch_kv) {
-            check_cuda(draft_project_context_kv(as<float>(work.quantized), stage.wkv,
-                                                work.kv.data(), rows, stream),
+    if (joined_kv) {
+        static_assert(draft_layers == 3 && draft_layers * head_width <= hidden_width);
+        const Matrix weights[draft_layers]{stages[0].wkv, stages[1].wkv, stages[2].wkv};
+        check_cuda(draft_project_context_kv_joined(context_input, weights, work.projected.data(),
+                                                   rows, stream),
+                   "project joined DSpark context keys");
+    }
+    for (int32_t layer = 0; layer < draft_layers; ++layer) {
+        const auto& stage = stages[layer];
+        auto* keys = as<uint16_t>(work.kv);
+        if (joined_kv) {
+            keys =
+                as<uint16_t>(work.projected) + static_cast<ptrdiff_t>((layer * rows) * head_width);
+        } else if (batch_kv) {
+            check_cuda(draft_project_context_kv(context_input, stage.wkv, keys, rows, stream),
                        "project batched DSpark context keys");
         } else {
-            project(operators, work.projected.data(), stage.wkv, work.kv.data(), rows, stream);
+            project(operators, work.projected.data(), stage.wkv, keys, rows, stream);
         }
-        normalize(operators, work.kv.data(), stage.kv_norm, work.kv.data(), rows, head_width,
-                  stream);
-        check_cuda(operators.rope(work.kv.data(), as<float>(frequencies),
-                                  as<int32_t>(work.positions), rows, 1, head_width, rotary_width,
-                                  false, stream),
+        normalize(operators, keys, stage.kv_norm, keys, rows, head_width, stream);
+        check_cuda(operators.rope(keys, as<float>(frequencies), as<int32_t>(work.positions), rows,
+                                  1, head_width, rotary_width, false, stream),
                    "rotate DSpark context keys");
-        check_cuda(operators.pack(work.kv.data(), as<int64_t>(work.slots), as<uint8_t>(stage.ring),
-                                  rows, CacheFormat::swa_mxfp8, stream),
+        check_cuda(operators.pack(keys, as<int64_t>(work.slots), as<uint8_t>(stage.ring), rows,
+                                  CacheFormat::swa_mxfp8, stream),
                    "store DSpark committed context keys");
     }
     for (const auto& item : contexts) {

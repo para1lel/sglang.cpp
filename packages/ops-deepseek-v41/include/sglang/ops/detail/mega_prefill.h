@@ -6,6 +6,8 @@
 
 namespace sglang::deepseek_v41 {
 
+enum class MegaPrefillLayout { prepared, direct };
+
 struct MegaPrefill {
     const void* query;
     const void* kv;
@@ -23,6 +25,7 @@ struct MegaPrefill {
     int32_t top_k;
     int32_t scale_stride;
     cudaStream_t stream;
+    MegaPrefillLayout layout = MegaPrefillLayout::prepared;
 };
 
 cudaError_t launch_mega_prefill(const MegaPrefill& launch) noexcept;

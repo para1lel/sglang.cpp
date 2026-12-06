@@ -605,20 +605,23 @@ __device__ void prepare_prefill_indices(SglangDeepSeekV41PrefillBatchV1 batch,
     }
 }
 
+template <bool Direct>
 __global__ void prepare_prefill(SglangDeepSeekV41PrefillBatchV1 batch, FastPrefillScratch scratch) {
-    constexpr int32_t chunks = channels / 16;
-    constexpr int32_t groups = heads * chunks;
-    constexpr int32_t vectors = 2;
     const auto row = static_cast<int32_t>(blockIdx.x);
-    const auto thread = static_cast<int32_t>(threadIdx.x);
-    const auto offset = static_cast<size_t>(row) * groups * vectors;
-    const auto* query = static_cast<const uint4*>(batch.query) + offset;
-    auto* target = reinterpret_cast<uint4*>(scratch.query) + offset;
-    for (int32_t i = thread; i < groups * vectors; i += threads) {
-        const auto plane = i / (heads * vectors);
-        const auto head = (i / vectors) % heads;
-        const auto col = i % vectors;
-        target[i] = query[(head * chunks * vectors) + (plane * vectors) + col];
+    if constexpr (!Direct) {
+        constexpr int32_t chunks = channels / 16;
+        constexpr int32_t groups = heads * chunks;
+        constexpr int32_t vectors = 2;
+        const auto thread = static_cast<int32_t>(threadIdx.x);
+        const auto offset = static_cast<size_t>(row) * groups * vectors;
+        const auto* query = static_cast<const uint4*>(batch.query) + offset;
+        auto* target = reinterpret_cast<uint4*>(scratch.query) + offset;
+        for (int32_t i = thread; i < groups * vectors; i += threads) {
+            const auto plane = i / (heads * vectors);
+            const auto head = (i / vectors) % heads;
+            const auto col = i % vectors;
+            target[i] = query[(head * chunks * vectors) + (plane * vectors) + col];
+        }
     }
     prepare_prefill_indices(batch, scratch, row);
 }
@@ -772,16 +775,26 @@ cudaError_t fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, void* wor
         return cudaErrorInvalidValue;
     const auto stride = static_cast<int32_t>(padded_prefill_rows(batch.rows));
     const auto scratch = fast_prefill_scratch(workspace, static_cast<size_t>(stride));
-    prepare_prefill<<<batch.rows, threads, 0, stream>>>(batch, scratch);
+    constexpr uintptr_t direct_query_alignment = 32;
+    const bool direct = reinterpret_cast<uintptr_t>(batch.query) % direct_query_alignment == 0;
+    if (direct)
+        prepare_prefill<true><<<batch.rows, threads, 0, stream>>>(batch, scratch);
+    else
+        prepare_prefill<false><<<batch.rows, threads, 0, stream>>>(batch, scratch);
     if (const auto status = cudaGetLastError(); status != cudaSuccess)
         return status;
+    const auto* query = direct ? batch.query : scratch.query;
+    auto* scales = direct ? reinterpret_cast<uint32_t*>(batch.output.scales) : scratch.scales;
+    const auto layout = direct ? MegaPrefillLayout::direct : MegaPrefillLayout::prepared;
     const MegaPrefill launch{
-        scratch.query,  batch.kv,          scratch.indices, scratch.lengths,
-        batch.sink,     scratch.positions, batch.rotary,    batch.output.values,
-        scratch.scales, nullptr,           nullptr,         batch.rows,
-        batch.kv_rows,  prefill_top_k,     stride,          stream,
+        query,         batch.kv,          scratch.indices, scratch.lengths,
+        batch.sink,    scratch.positions, batch.rotary,    batch.output.values,
+        scales,        nullptr,           nullptr,         batch.rows,
+        batch.kv_rows, prefill_top_k,     stride,          stream,
+        layout,
     };
-    if (const auto status = launch_mega_prefill(launch); status != cudaSuccess)
+    const auto status = launch_mega_prefill(launch);
+    if (status != cudaSuccess || direct)
         return status;
     unpack_prefill_scales<<<batch.rows, threads, 0, stream>>>(scratch.scales, batch.output.scales,
                                                               stride);

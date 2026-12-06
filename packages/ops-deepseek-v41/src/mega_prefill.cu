@@ -382,6 +382,7 @@ __device__ __forceinline__ float2 rotate(float2 x, float cosine, float sine) {
     return ku::float2_fma({x.x, x.x}, {cosine, sine}, {-x.y * sine, x.y * cosine});
 }
 
+template <bool Direct>
 __device__ __forceinline__ void load_query(const Params& params, Shared& shared, const Job& job,
                                            uint32_t thread, Rotary& rotary) {
     constexpr uint32_t tile_elements = 64;
@@ -405,7 +406,9 @@ __device__ __forceinline__ void load_query(const Params& params, Shared& shared,
 #pragma unroll
         for (uint32_t i = 0; i < tile_elements / vector_elements; ++i) {
             uint32_t column = (tile * tile_elements) + (i * vector_elements);
-            uint32_t global_offset = (head * vector_elements) + (column * heads) + load_dependency;
+            const uint32_t query_offset =
+                Direct ? (head * depth) + column : (head * vector_elements) + (column * heads);
+            const uint32_t global_offset = query_offset + load_dependency;
             const Bf16* source = token + global_offset;
             auto block = ku::ld_global_256(source);
             auto* target = cached_tile + (static_cast<size_t>(i) * vector_elements);
@@ -454,6 +457,7 @@ __device__ __forceinline__ float tile_max(const float* values) {
     return max(a, b);
 }
 
+template <bool Direct>
 __device__ __forceinline__ void cast_output_tile(const Params& params, const Job& job,
                                                  const OutputTile& tile, const Rotary& rotary,
                                                  float scale, float (&values)[tile_size]) {
@@ -485,7 +489,10 @@ __device__ __forceinline__ void cast_output_tile(const Params& params, const Job
     uint32_t dimension = (tile.atom * 256) + ((tile.warp / 2) * 128) + (tile.tile * tile_size);
     uint32_t scale_block = group_head + ((dimension / tile_size) * group_heads);
     size_t scale_offset = (size_t{group} * scale_words) + (scale_block / 4);
-    auto* scales = params.scales + job.row + (scale_offset * params.scale_stride);
+    constexpr uint32_t row_scale_words = heads * depth / tile_size / sizeof(uint32_t);
+    const auto row_scale_offset = job.row * row_scale_words;
+    auto* scales = Direct ? params.scales + row_scale_offset + scale_offset
+                          : params.scales + job.row + (scale_offset * params.scale_stride);
     auto* byte = reinterpret_cast<uint8_t*>(scales);
     byte[scale_block % 4] = static_cast<uint8_t>(exponent + 127);
     uint64_t row_offset = static_cast<uint64_t>(job.row) * heads * depth;
@@ -509,6 +516,7 @@ __device__ __forceinline__ float output_scale(const Params& params, Shared& shar
     return sum == 0.0F ? 0.0F : __fdividef(1.0F, sum + exp2f(sink - offset));
 }
 
+template <bool Direct>
 __device__ __forceinline__ void store_output(const Params& params, Shared& shared, const Job& job,
                                              uint32_t warp, uint32_t thread, const Rotary& rotary,
                                              bool last) {
@@ -533,24 +541,26 @@ __device__ __forceinline__ void store_output(const Params& params, Shared& share
                 shared.output_empty.arrive();
             }
         }
-        cast_output_tile(params, job, {t / tiles_per_atom, t % tiles_per_atom, warp, thread},
-                         rotary, scale, values[t]);
+        cast_output_tile<Direct>(params, job,
+                                 {t / tiles_per_atom, t % tiles_per_atom, warp, thread}, rotary,
+                                 scale, values[t]);
     });
 }
 
+template <bool Direct>
 __device__ __forceinline__ void query_and_output(const Params& params, Shared& shared,
                                                  uint32_t warp, uint32_t thread) {
     cutlass::arch::warpgroup_reg_alloc<256>();
     Rotary rotary{};
     Job job = make_job(params, blockIdx.x, 0);
-    load_query(params, shared, job, thread, rotary);
+    load_query<Direct>(params, shared, job, thread, rotary);
     while (job.valid) {
         Job next = next_job(params, shared, job);
         Rotary conjugate = {rotary.cosine, -rotary.sine};
         if (next.valid) {
-            load_query(params, shared, next, thread, rotary);
+            load_query<Direct>(params, shared, next, thread, rotary);
         }
-        store_output(params, shared, job, warp, thread, conjugate, !next.valid);
+        store_output<Direct>(params, shared, job, warp, thread, conjugate, !next.valid);
         job = next;
     }
     NamedBarrier::arrive_and_wait(128, output_sync);
@@ -845,6 +855,7 @@ __device__ __forceinline__ void gather_keys(const Params& params, Shared& shared
     }
 }
 
+template <bool Direct>
 __global__ __launch_bounds__(512, 1) void mega_prefill(__grid_constant__ const Params params,
                                                        __grid_constant__ const CUtensorMap map) {
     extern __shared__ char memory[];
@@ -854,7 +865,7 @@ __global__ __launch_bounds__(512, 1) void mega_prefill(__grid_constant__ const P
     uint32_t thread = threadIdx.x % 128;
     setup(shared, map, warp);
     if (warpgroup == 0) {
-        query_and_output(params, shared, warp, thread);
+        query_and_output<Direct>(params, shared, warp, thread);
     } else if (warpgroup == 3) {
         online_softmax(params, shared, warp - 12, thread);
     } else if (warpgroup == 2) {
@@ -899,8 +910,10 @@ cudaError_t launch_mega_prefill(const MegaPrefill& launch) noexcept {
     if (status != cudaSuccess) {
         return status;
     }
-    status = cudaFuncSetAttribute(mega_prefill, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                  sizeof(Shared));
+    const auto kernel =
+        launch.layout == MegaPrefillLayout::direct ? mega_prefill<true> : mega_prefill<false>;
+    status =
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared));
     if (status != cudaSuccess) {
         return status;
     }
@@ -929,7 +942,7 @@ cudaError_t launch_mega_prefill(const MegaPrefill& launch) noexcept {
     config.stream = launch.stream;
     config.attrs = &cluster;
     config.numAttrs = 1;
-    return cudaLaunchKernelEx(&config, mega_prefill, params, map);
+    return cudaLaunchKernelEx(&config, kernel, params, map);
 }
 
 }

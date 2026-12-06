@@ -10,6 +10,7 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <bit>
 #include <cuda.h>
 
 namespace sglang::deepseek_v41 {
@@ -555,6 +556,9 @@ constexpr int32_t prefill_window = 128;
 constexpr int32_t prefill_top_k = max_index_topk + prefill_window;
 constexpr int32_t prefill_scale_groups = heads * channels / 32;
 constexpr int32_t prefill_scale_words = prefill_scale_groups / sizeof(uint32_t);
+constexpr float fast_prefill_scale = 0.04419417382415922F;
+static_assert(compact_sparse_prefill_tile_limit * prefill_top_k <=
+              fused_sparse_prefill_kv_limit * 4 / 5);
 
 struct FastPrefillScratch {
     __nv_bfloat16* query;
@@ -605,25 +609,118 @@ __device__ void prepare_prefill_indices(SglangDeepSeekV41PrefillBatchV1 batch,
     }
 }
 
-template <bool Direct>
+__device__ void permute_prefill_query(const void* input, __nv_bfloat16* output, int32_t row) {
+    constexpr int32_t chunks = channels / 16;
+    constexpr int32_t groups = heads * chunks;
+    constexpr int32_t vectors = 2;
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    const auto offset = static_cast<size_t>(row) * groups * vectors;
+    const auto* query = static_cast<const uint4*>(input) + offset;
+    auto* target = reinterpret_cast<uint4*>(output) + offset;
+    for (int32_t i = thread; i < groups * vectors; i += threads) {
+        const auto plane = i / (heads * vectors);
+        const auto head = (i / vectors) % heads;
+        const auto col = i % vectors;
+        target[i] = query[(head * chunks * vectors) + (plane * vectors) + col];
+    }
+}
+
+template <bool DirectQuery>
 __global__ void prepare_prefill(SglangDeepSeekV41PrefillBatchV1 batch, FastPrefillScratch scratch) {
     const auto row = static_cast<int32_t>(blockIdx.x);
-    if constexpr (!Direct) {
-        constexpr int32_t chunks = channels / 16;
-        constexpr int32_t groups = heads * chunks;
-        constexpr int32_t vectors = 2;
-        const auto thread = static_cast<int32_t>(threadIdx.x);
-        const auto offset = static_cast<size_t>(row) * groups * vectors;
-        const auto* query = static_cast<const uint4*>(batch.query) + offset;
-        auto* target = reinterpret_cast<uint4*>(scratch.query) + offset;
-        for (int32_t i = thread; i < groups * vectors; i += threads) {
-            const auto plane = i / (heads * vectors);
-            const auto head = (i / vectors) % heads;
-            const auto col = i % vectors;
-            target[i] = query[(head * chunks * vectors) + (plane * vectors) + col];
-        }
-    }
+    if constexpr (!DirectQuery)
+        permute_prefill_query(batch.query, scratch.query, row);
     prepare_prefill_indices(batch, scratch, row);
+}
+
+__device__ uintptr_t compact_global(SglangDeepSeekV41PrefillCacheV1 cache, QuerySpan span,
+                                    int32_t logical) {
+    if (logical < 0 || logical >= span.global_visible || span.page_offset < 0 ||
+        span.page_offset >= cache.page_table_rows ||
+        logical / cache.source.page_rows >= cache.page_table_rows - span.page_offset)
+        return 0;
+    return resolve_global(cache.source, cache.physical_pages, span, logical);
+}
+
+__device__ uintptr_t compact_swa(SglangDeepSeekV41PrefillCacheV1 cache, QuerySpan span,
+                                 int32_t offset) {
+    const auto position = span.swa_first + offset;
+    if (position >= span.swa_chunk_first) {
+        const auto local = position - span.swa_chunk_first;
+        if (span.swa_chunk_base < 0 ||
+            span.swa_chunk_base >= static_cast<int64_t>(cache.chunk_rows) - local)
+            return 0;
+    } else if (span.swa_ring_rows <= 0 || span.swa_ring_base < 0 ||
+               span.swa_ring_base > static_cast<int64_t>(cache.ring_rows) - span.swa_ring_rows) {
+        return 0;
+    }
+    return resolve_swa(cache.source, span, offset);
+}
+
+__device__ int32_t compact_index(uintptr_t record, unsigned long long* addresses, unsigned mask) {
+    if (record == 0)
+        return -1;
+    const auto key = static_cast<unsigned long long>(record);
+    auto hash = static_cast<unsigned>((record >> 4) ^ (record >> 32) ^ (record & 1U));
+    hash ^= hash >> 16;
+    hash *= 0x7feb352dU;
+    hash ^= hash >> 15;
+    unsigned slot = hash & mask;
+    while (true) {
+        const auto previous = atomicCAS(addresses + slot, 0ULL, key);
+        if (previous == 0 || previous == key)
+            return static_cast<int32_t>(slot);
+        slot = (slot + 1) & mask;
+    }
+}
+
+__global__ void prepare_compact_prefill(SglangDeepSeekV41PrefillBatchV1 batch,
+                                        SglangDeepSeekV41PrefillCacheV1 cache,
+                                        FastPrefillScratch scratch, unsigned long long* addresses,
+                                        unsigned mask) {
+    const auto row = static_cast<int32_t>(blockIdx.x);
+    const auto thread = static_cast<int32_t>(threadIdx.x);
+    permute_prefill_query(batch.query, scratch.query, row);
+    const auto span = batch.spans[row];
+    const auto top = min(batch.top_k, max(0, span.global_visible));
+    const auto window =
+        span.swa_first >= 0 && span.swa_chunk_first >= 0 && span.swa_end >= span.swa_first
+            ? min(span.swa_end - span.swa_first, prefill_window)
+            : 0;
+    const auto count = top + window;
+    auto* indices = scratch.indices + (static_cast<size_t>(row) * prefill_top_k);
+    const auto* selected = batch.selected + (static_cast<size_t>(row) * batch.top_k);
+    for (auto i = thread; i < prefill_top_k; i += threads) {
+        uintptr_t record = 0;
+        if (i < top)
+            record = compact_global(cache, span, selected[i]);
+        else if (i < count)
+            record = compact_swa(cache, span, i - top);
+        indices[i] = compact_index(record, addresses, mask);
+    }
+    if (thread == 0) {
+        scratch.positions[row] = row;
+        scratch.lengths[row] = count;
+    }
+}
+
+__global__ void gather_compact_prefill(const unsigned long long* addresses, uint4* kv, int slots) {
+    constexpr int groups = channels / 8;
+    constexpr int rows_per_block = threads / groups;
+    const auto thread = static_cast<int>(threadIdx.x);
+    const auto group = thread % groups;
+    const auto first = (static_cast<int>(blockIdx.x) * rows_per_block) + (thread / groups);
+    const auto stride = static_cast<int>(gridDim.x) * rows_per_block;
+    for (auto row = first; row < slots; row += stride) {
+        const auto record = static_cast<uintptr_t>(addresses[row]);
+        if (record != 0)
+            kv[(row * groups) + group] = load_record({record}, group);
+    }
+}
+
+int32_t compact_slots(int32_t rows, int32_t top_k) noexcept {
+    return static_cast<int32_t>(
+        std::bit_ceil(static_cast<unsigned>(((rows * (top_k + prefill_window) * 5) + 3) / 4)));
 }
 
 __global__ void unpack_prefill_scales(const uint32_t* input, uint8_t* output, int32_t stride) {
@@ -631,6 +728,26 @@ __global__ void unpack_prefill_scales(const uint32_t* input, uint8_t* output, in
     auto* destination = reinterpret_cast<uint32_t*>(output) + (row * prefill_scale_words);
     for (auto word = static_cast<int32_t>(threadIdx.x); word < prefill_scale_words; word += threads)
         destination[word] = input[(static_cast<size_t>(word) * stride) + row];
+}
+
+cudaError_t launch_fast_prefill(SglangDeepSeekV41PrefillBatchV1 batch, FastPrefillScratch scratch,
+                                int32_t stride, cudaStream_t stream, MegaPrefillLayout layout) {
+    const bool direct = layout == MegaPrefillLayout::direct;
+    const auto* query = direct ? batch.query : scratch.query;
+    auto* scales = direct ? reinterpret_cast<uint32_t*>(batch.output.scales) : scratch.scales;
+    const MegaPrefill launch{
+        query,         batch.kv,          scratch.indices, scratch.lengths,
+        batch.sink,    scratch.positions, batch.rotary,    batch.output.values,
+        scales,        nullptr,           nullptr,         batch.rows,
+        batch.kv_rows, prefill_top_k,     stride,          stream,
+        layout,
+    };
+    const auto status = launch_mega_prefill(launch);
+    if (status != cudaSuccess || direct)
+        return status;
+    unpack_prefill_scales<<<batch.rows, threads, 0, stream>>>(scratch.scales, batch.output.scales,
+                                                              stride);
+    return cudaGetLastError();
 }
 
 __global__ void gather_prefill(SglangDeepSeekV41PrefillCacheV1 cache, uint4* output, int32_t rows) {
@@ -768,36 +885,61 @@ size_t fast_sparse_prefill_workspace(int32_t rows) {
 
 cudaError_t fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
                                 cudaStream_t stream) {
-    constexpr float scale = 0.04419417382415922F;
     if (fast_sparse_prefill_workspace(batch.rows) == 0 || !valid_prefill_batch(batch) ||
-        batch.scale != scale || batch.source.pages == nullptr || batch.source.global == nullptr ||
-        batch.source.page_rows <= 0 || workspace == nullptr)
+        batch.scale != fast_prefill_scale || batch.source.pages == nullptr ||
+        batch.source.global == nullptr || batch.source.page_rows <= 0 || workspace == nullptr)
         return cudaErrorInvalidValue;
     const auto stride = static_cast<int32_t>(padded_prefill_rows(batch.rows));
     const auto scratch = fast_prefill_scratch(workspace, static_cast<size_t>(stride));
     constexpr uintptr_t direct_query_alignment = 32;
-    const bool direct = reinterpret_cast<uintptr_t>(batch.query) % direct_query_alignment == 0;
-    if (direct)
+    const bool aligned = reinterpret_cast<uintptr_t>(batch.query) % direct_query_alignment == 0;
+    if (aligned)
         prepare_prefill<true><<<batch.rows, threads, 0, stream>>>(batch, scratch);
     else
         prepare_prefill<false><<<batch.rows, threads, 0, stream>>>(batch, scratch);
     if (const auto status = cudaGetLastError(); status != cudaSuccess)
         return status;
-    const auto* query = direct ? batch.query : scratch.query;
-    auto* scales = direct ? reinterpret_cast<uint32_t*>(batch.output.scales) : scratch.scales;
-    const auto layout = direct ? MegaPrefillLayout::direct : MegaPrefillLayout::prepared;
-    const MegaPrefill launch{
-        query,         batch.kv,          scratch.indices, scratch.lengths,
-        batch.sink,    scratch.positions, batch.rotary,    batch.output.values,
-        scales,        nullptr,           nullptr,         batch.rows,
-        batch.kv_rows, prefill_top_k,     stride,          stream,
-        layout,
-    };
-    const auto status = launch_mega_prefill(launch);
-    if (status != cudaSuccess || direct)
+    const auto layout = aligned ? MegaPrefillLayout::direct : MegaPrefillLayout::prepared;
+    return launch_fast_prefill(batch, scratch, stride, stream, layout);
+}
+
+size_t compact_sparse_prefill_workspace(int32_t rows) {
+    if (rows <= 0 || rows > compact_sparse_prefill_tile_limit)
+        return 0;
+    return fast_sparse_prefill_workspace(rows) +
+           (static_cast<size_t>(compact_slots(rows, max_index_topk)) * sizeof(unsigned long long));
+}
+
+cudaError_t compact_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch,
+                                   SglangDeepSeekV41PrefillCacheV1 cache, void* workspace,
+                                   cudaStream_t stream) {
+    if (batch.scale != fast_prefill_scale || batch.rows <= 0 ||
+        batch.rows > compact_sparse_prefill_tile_limit || batch.top_k <= 0 ||
+        batch.top_k > max_index_topk || batch.query == nullptr || batch.sink == nullptr ||
+        batch.spans == nullptr || batch.selected == nullptr || batch.rotary == nullptr ||
+        batch.kv == nullptr || batch.output.values == nullptr || batch.output.scales == nullptr ||
+        workspace == nullptr || cache.physical_pages <= 0 || cache.page_table_rows <= 0 ||
+        cache.source.page_rows <= 0 || cache.source.pages == nullptr ||
+        cache.source.global == nullptr)
+        return cudaErrorInvalidValue;
+    const auto stride = static_cast<int32_t>(padded_prefill_rows(batch.rows));
+    const auto scratch = fast_prefill_scratch(workspace, static_cast<size_t>(stride));
+    const auto slots = compact_slots(batch.rows, batch.top_k);
+    auto* addresses = reinterpret_cast<unsigned long long*>(
+        static_cast<uint8_t*>(workspace) + fast_sparse_prefill_workspace(batch.rows));
+    if (const auto status = cudaMemsetAsync(addresses, 0, slots * sizeof(*addresses), stream);
+        status != cudaSuccess)
         return status;
-    unpack_prefill_scales<<<batch.rows, threads, 0, stream>>>(scratch.scales, batch.output.scales,
-                                                              stride);
-    return cudaGetLastError();
+    prepare_compact_prefill<<<batch.rows, threads, 0, stream>>>(batch, cache, scratch, addresses,
+                                                                static_cast<unsigned>(slots - 1));
+    if (const auto status = cudaGetLastError(); status != cudaSuccess)
+        return status;
+    const auto blocks = std::max(1, slots / 128);
+    gather_compact_prefill<<<blocks, threads, 0, stream>>>(addresses, static_cast<uint4*>(batch.kv),
+                                                           slots);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess)
+        return status;
+    batch.kv_rows = slots;
+    return launch_fast_prefill(batch, scratch, stride, stream, MegaPrefillLayout::prepared);
 }
 }

@@ -305,6 +305,22 @@ cudaError_t Operators::fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch
     return static_cast<cudaError_t>(api_->fast_sparse_prefill(context_, batch, workspace, stream));
 }
 
+size_t Operators::compact_sparse_prefill_workspace(int32_t rows) const noexcept {
+    constexpr auto size = offsetof(SglangOpsDeepSeekV41V1, compact_sparse_prefill) +
+                          sizeof(api_->compact_sparse_prefill);
+    if (api_->struct_size < size || api_->compact_sparse_prefill_workspace == nullptr ||
+        api_->compact_sparse_prefill == nullptr)
+        return 0;
+    return api_->compact_sparse_prefill_workspace(context_, rows);
+}
+
+cudaError_t Operators::compact_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch,
+                                              SglangDeepSeekV41PrefillCacheV1 cache,
+                                              void* workspace, cudaStream_t stream) const noexcept {
+    return static_cast<cudaError_t>(
+        api_->compact_sparse_prefill(context_, batch, cache, workspace, stream));
+}
+
 size_t Operators::retained_sparse_workspace(int32_t rows) const {
     if (!has_retained_sparse_attention(api_))
         throw std::runtime_error(

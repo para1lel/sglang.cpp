@@ -79,6 +79,8 @@ constexpr SglangOpsDeepSeekV41V1 api{
     .retained_sparse_workspace = Operator<retained_sparse_workspace>::call,
     .retained_sparse_attention = Operator<retained_sparse_attention>::call,
     .dspark_output_mxfp8 = Operator<dspark_output_mxfp8>::call,
+    .compact_sparse_prefill_workspace = Operator<compact_sparse_prefill_workspace>::call,
+    .compact_sparse_prefill = Operator<compact_sparse_prefill>::call,
 };
 
 int start([[maybe_unused]] const SglangHostV1* host,

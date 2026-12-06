@@ -102,6 +102,7 @@ struct FusedPrefillRun {
     int32_t end = 0;
     std::array<int32_t, 2> kv_rows = {};
     size_t scratch_offset = 0;
+    std::array<bool, 2> compact = {};
 };
 
 template <typename T> struct AttentionMetadata {
@@ -152,8 +153,10 @@ struct AttentionPlan {
         size_t shared;
         size_t live_prefix;
         int32_t shared_kv_limit;
+        bool compact;
     };
     void plan_fused_prefill(FusedPrefillScratch scratch);
+    void plan_compact_prefill(const AttentionPlan& full);
     void pad_decode(int32_t rows);
     void reset();
     void upload(int device, cudaStream_t stream);
@@ -254,8 +257,9 @@ struct TargetAttentionState {
     int32_t output_projection_tile_rows(int32_t rows, int32_t row) const noexcept;
     void project_output(const AttentionLayer& attention, const AttentionTile& batch,
                         cudaStream_t stream);
-    void launch_fused_attention(SglangDeepSeekV41PrefillBatchV1 batch, bool fast,
-                                cudaStream_t stream) const;
+    void launch_banked_attention(const AttentionLayer& attention, const FusedPrefillRun& run,
+                                 SglangDeepSeekV41PrefillBatchV1 batch, int32_t ratio, bool fast,
+                                 cudaStream_t stream);
     void launch_packed_attention(SglangDeepSeekV41RetainedBatchV1 batch, bool retained,
                                  cudaStream_t stream) const;
     void project_output_tile(int32_t layer, const WideProjectionBatch& batch);

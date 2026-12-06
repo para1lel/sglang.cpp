@@ -365,6 +365,12 @@ struct SglangOpsDeepSeekV41V1 {
     int32_t (*dspark_output_mxfp8)(const SglangDeepSeekV41ContextV1* context, const void* input,
                                    SglangDeepSeekV41MatrixV1 weight, void* output, int32_t rows,
                                    void* scratch, size_t scratch_bytes, void* stream);
+    size_t (*compact_sparse_prefill_workspace)(const SglangDeepSeekV41ContextV1* context,
+                                               int32_t rows);
+    int32_t (*compact_sparse_prefill)(const SglangDeepSeekV41ContextV1* context,
+                                      SglangDeepSeekV41PrefillBatchV1 batch,
+                                      SglangDeepSeekV41PrefillCacheV1 cache, void* workspace,
+                                      void* stream);
 };
 
 #endif

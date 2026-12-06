@@ -98,6 +98,10 @@ class Operators {
     size_t fast_sparse_prefill_workspace(int32_t rows) const noexcept;
     cudaError_t fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
                                     cudaStream_t stream) const noexcept;
+    size_t compact_sparse_prefill_workspace(int32_t rows) const noexcept;
+    cudaError_t compact_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch,
+                                       SglangDeepSeekV41PrefillCacheV1 cache, void* workspace,
+                                       cudaStream_t stream) const noexcept;
     size_t retained_sparse_workspace(int32_t rows) const;
     cudaError_t retained_sparse_attention(SglangDeepSeekV41RetainedBatchV1 batch,
                                           cudaStream_t stream) const noexcept;

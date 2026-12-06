@@ -119,9 +119,31 @@ void AttentionPlan::plan_fused_prefill(FusedPrefillScratch scratch) {
                     run.kv_rows[ratio] = total;
                 }
             }
+            run.compact[ratio] =
+                scratch.compact && bytes > scratch.dedicated && run.kv_rows[ratio] == 0;
         }
-        if (run.kv_rows[0] != 0 || run.kv_rows[1] != 0)
+        if (run.kv_rows[0] != 0 || run.kv_rows[1] != 0 || run.compact[0] || run.compact[1])
             fused_prefill_runs.push_back(run);
+    }
+}
+
+void AttentionPlan::plan_compact_prefill(const AttentionPlan& full) {
+    if (retained_rows.empty())
+        return;
+    auto first = retained_rows.begin();
+    for (const auto& run : full.fused_prefill_runs) {
+        if (!run.compact[0])
+            continue;
+        first = std::ranges::lower_bound(first, retained_rows.end(), run.begin);
+        const auto last = std::ranges::lower_bound(first, retained_rows.end(), run.end);
+        if (first != last) {
+            fused_prefill_runs.push_back({
+                .begin = static_cast<int32_t>(first - retained_rows.begin()),
+                .end = static_cast<int32_t>(last - retained_rows.begin()),
+                .compact = {true, false},
+            });
+        }
+        first = last;
     }
 }
 
@@ -226,12 +248,19 @@ void TargetAttentionState::prepare(std::span<const AttentionLane> lanes, cudaStr
         const auto shape = tile_scratch_shape();
         const auto shared_limit =
             plan.sparse_prefill_runs.empty() ? 0 : operators.fused_sparse_prefill_shared_kv_limit();
+        constexpr auto compact_bank_bytes =
+            static_cast<size_t>(fused_sparse_prefill_kv_limit) * head_width * bf16_bytes;
+        const auto compact_scratch =
+            operators.compact_sparse_prefill_workspace(compact_sparse_prefill_tile_limit);
         plan.plan_fused_prefill({
             fused_kv.size(),
             tile_scratch.size(),
             tile_scratch_bytes(shape),
             shared_limit,
+            fused_kv.size() >= compact_bank_bytes && compact_scratch != 0 &&
+                compact_scratch <= tile_scratch.size(),
         });
+        upper.plan_compact_prefill(plan);
     }
     if (wide_projection.enabled(plan.rows())) {
         wide_projection.reserve();

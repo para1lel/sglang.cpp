@@ -1,4 +1,5 @@
 #include "sglang/model_deepseek_v41/detail/attention/state.h"
+#include "sglang/ops/detail/sparse_prefill.h"
 
 #include <algorithm>
 #include <cmath>
@@ -344,13 +345,18 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         auto run_rows = std::min(count - start, output_tile - bank_row);
         if (run != runs.end())
             run_rows = std::min(run_rows, run->end - row);
-        const bool eligible = bank != fused_runs.end() && bank->kv_rows[ratio] != 0;
-        const bool fused = eligible && row >= bank->begin && run != runs.end() && run->wide;
-        if (eligible)
+        while (bank != fused_runs.end() &&
+               (row >= bank->end || (bank->kv_rows[ratio] == 0 && !bank->compact[ratio])))
+            ++bank;
+        const bool wide = run != runs.end() && run->wide;
+        const bool banked = wide && bank != fused_runs.end() && row >= bank->begin;
+        const bool compact = banked && bank->compact[ratio];
+        if (bank != fused_runs.end())
             run_rows = std::min(run_rows, (row < bank->begin ? bank->begin : bank->end) - row);
-        const bool fast = fused && ratio == 1 && fast_prefill_fits(*bank, run_rows);
+        const bool fast = banked && !compact && ratio == 1 && fast_prefill_fits(*bank, run_rows);
         if (!fast)
-            run_rows = std::min(run_rows, attention_tile_rows);
+            run_rows = std::min(run_rows,
+                                compact ? compact_sparse_prefill_tile_limit : attention_tile_rows);
         const auto [cache, spans, selected] = records(attention, row);
         const auto offset = static_cast<size_t>(start) * width;
         const auto rope_offset = static_cast<size_t>(row) * rotary_width;
@@ -361,28 +367,14 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         const SparseAttentionPlan launch{cache, run_rows, top_k, scale};
         const auto* run_query = query + (offset * bf16_bytes);
         const auto* run_rotary = rotary + rope_offset;
-        if (fused) {
-            gather_fused_prefill(attention, *bank, stream);
-            const auto& geometry = wave.spans[ratio].host;
-            const SglangDeepSeekV41PrefillBatchV1 fused{
-                run_query,
-                weights.sink,
-                spans,
-                selected,
-                run_rotary,
-                fused_prefill_data(*bank, ratio),
-                packed,
-                run_rows,
-                top_k,
-                geometry[bank->end - 1].global_visible,
-                geometry[bank->begin].swa_first,
-                bank->kv_rows[ratio],
-                cache,
-                page_capacity,
-                scale,
+        if (banked) {
+            const SglangDeepSeekV41PrefillBatchV1 prefill{
+                run_query, weights.sink,  spans, selected, run_rotary, nullptr,
+                packed,    run_rows,      top_k, 0,        0,          0,
+                cache,     page_capacity, scale,
             };
-            launch_fused_attention(fused, fast, stream);
-        } else if (run != runs.end() && run->wide) {
+            launch_banked_attention(attention, *bank, prefill, ratio, fast, stream);
+        } else if (wide) {
             check_cuda(operators.wide_sparse_prefill(run_query, weights.sink, spans, selected,
                                                      run_rotary, packed, launch, page_capacity,
                                                      stream),
@@ -400,8 +392,6 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
         const auto end = row + run_rows;
         if (run != runs.end() && end == run->end)
             ++run;
-        if (bank != fused_runs.end() && end >= bank->end)
-            ++bank;
         const auto output_rows = bank_row + run_rows;
         if (output_rows != output_tile && end != wave.rows())
             continue;
@@ -411,8 +401,34 @@ void TargetAttentionState::project_output(const AttentionLayer& attention,
     }
 }
 
-void TargetAttentionState::launch_fused_attention(SglangDeepSeekV41PrefillBatchV1 batch, bool fast,
-                                                  cudaStream_t stream) const {
+void TargetAttentionState::launch_banked_attention(const AttentionLayer& attention,
+                                                   const FusedPrefillRun& run,
+                                                   SglangDeepSeekV41PrefillBatchV1 batch,
+                                                   int32_t ratio, bool fast, cudaStream_t stream) {
+    const auto& wave = queries(attention.layer);
+    if (run.compact[ratio]) {
+        const SglangDeepSeekV41PrefillCacheV1 cache{
+            .source = batch.source,
+            .first = {},
+            .physical_pages = page_capacity,
+            .global_rows = 0,
+            .window_end = 0,
+            .page_table_rows = static_cast<int32_t>(plan.pages.host.size()),
+            .ring_rows = static_cast<int32_t>(cursors.size()) * attention_window,
+            .chunk_rows = attention.layer == candidate_layer ? plan.rows() : wave.rows(),
+        };
+        batch.kv = fused_kv.data();
+        gathered_prefill_run = nullptr;
+        check_cuda(operators.compact_sparse_prefill(batch, cache, tile_scratch.data(), stream),
+                   "Run compact target sparse prefill");
+        return;
+    }
+    gather_fused_prefill(attention, run, stream);
+    const auto& geometry = wave.spans[ratio].host;
+    batch.kv = fused_prefill_data(run, ratio);
+    batch.global_rows = geometry[run.end - 1].global_visible;
+    batch.window_first = geometry[run.begin].swa_first;
+    batch.kv_rows = run.kv_rows[ratio];
     const auto status = fast ? operators.fast_sparse_prefill(batch, tile_scratch.data(), stream)
                              : operators.fused_sparse_prefill(batch, stream);
     check_cuda(status, "Run banked target sparse prefill");

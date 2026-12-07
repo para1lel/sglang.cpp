@@ -496,14 +496,17 @@ __launch_bounds__(tmem_threads, 1) __global__ void batched_ragged_tmem_attention
                     batch.tiles.requests[i], batch.key_maps[i], batch.value_maps[i],
                     batch.tiles.rows[i], batch.tiles.row(t, i, flash_rows));
 }
-std::optional<cudaError_t> ragged_device(cudaDeviceProp& prop) {
+template <typename F> const void* fptr(F fn) {
+    return reinterpret_cast<const void*>(fn);
+}
+OptErr ragged_device(cudaDeviceProp& prop) {
     int dev = 0;
     if (const auto s = cudaGetDevice(&dev); s != cudaSuccess)
         return s;
     if (const auto s = cudaGetDeviceProperties(&prop, dev); s != cudaSuccess)
         return s;
     return prop.major == 10 && prop.minor == 0 && prop.multiProcessorCount == 148
-               ? std::optional{cudaPeekAtLastError()}
+               ? OptErr{cudaPeekAtLastError()}
                : std::nullopt;
 }
 bool valid_tmem_pointers(const Attention& req, Mxfp8PageTable pages, int need) {
@@ -515,22 +518,20 @@ bool valid_tmem_pointers(const Attention& req, Mxfp8PageTable pages, int need) {
 }
 }
 namespace gqa_prefill::tmem {
-std::optional<cudaError_t> prepare_flash_kernel(const void* kernel, std::size_t dyn,
-                                                const cudaDeviceProp& prop, bool automatic) {
+OptErr prepare_flash_kernel(const void* kernel, std::size_t dyn, const cudaDeviceProp& prop,
+                            bool aut) {
     cudaFuncAttributes attr{};
-    auto s = cudaFuncGetAttributes(&attr, kernel);
-    if (s != cudaSuccess)
-        return flash_setup_error(s, automatic && paired_kernel_unavailable(s));
+    if (const auto s = cudaFuncGetAttributes(&attr, kernel); s != cudaSuccess)
+        return flash_setup_error(s, aut && paired_kernel_unavailable(s));
     if (prop.sharedMemPerBlockOptin < dyn + attr.sharedSizeBytes)
         return std::nullopt;
-    s = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(dyn));
+    const auto s = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(dyn));
     return s == cudaSuccess ? cudaSuccess
-                            : flash_setup_error(s, automatic && (s == cudaErrorInvalidValue ||
-                                                                 paired_kernel_unavailable(s)));
+                            : flash_setup_error(s, aut && (s == cudaErrorInvalidValue ||
+                                                           paired_kernel_unavailable(s)));
 }
-std::optional<cudaError_t> validate_paired_request(const Attention& req, Mxfp8PageTable pages,
-                                                   int rows) {
+OptErr validate_paired_request(const Attention& req, Mxfp8PageTable pages, int rows) {
     if (!valid_tmem_pointers(req, pages, (req.position + rows + P - 1) / P))
         return cudaErrorInvalidValue;
     const auto& c = req.cache;
@@ -540,17 +541,14 @@ std::optional<cudaError_t> validate_paired_request(const Attention& req, Mxfp8Pa
         return std::nullopt;
     return cudaSuccess;
 }
-cudaLaunchConfig_t paired_config(std::size_t shared, int head_pairs, cudaStream_t stream) {
-    return {
-        dim3(flash_chunk / flash_rows, head_pairs), dim3(pair_threads), shared, stream, nullptr, 0,
-    };
+cudaLaunchConfig_t paired_config(std::size_t shared, int hp, CuSt stream) {
+    return {dim3(flash_chunk / flash_rows, hp), dim3(pair_threads), shared, stream, nullptr, 0};
 }
-std::optional<cudaError_t> prepare_paired_kernel(const void* kernel,
-                                                 const cudaLaunchConfig_t& cfg) {
+OptErr prepare_paired_kernel(const void* kernel, const cudaLaunchConfig_t& cfg) {
     int dev = 0;
+    cudaDeviceProp prop{};
     if (const auto s = cudaGetDevice(&dev); s != cudaSuccess)
         return s;
-    cudaDeviceProp prop{};
     if (const auto s = cudaGetDeviceProperties(&prop, dev); s != cudaSuccess)
         return s;
     if (prop.major != 10 || prop.minor != 0 || prop.clusterLaunch == 0)
@@ -558,32 +556,29 @@ std::optional<cudaError_t> prepare_paired_kernel(const void* kernel,
     cudaFuncAttributes attr{};
     if (const auto s = cudaFuncGetAttributes(&attr, kernel); s != cudaSuccess)
         return flash_setup_error(s, paired_kernel_unavailable(s));
-    if (prop.sharedMemPerBlockOptin < cfg.dynamicSmemBytes + attr.sharedSizeBytes ||
-        attr.maxThreadsPerBlock < static_cast<int>(cfg.blockDim.x) ||
+    if (attr.maxThreadsPerBlock < static_cast<int>(cfg.blockDim.x) ||
         attr.requiredClusterWidth != 2 || attr.requiredClusterHeight != 1 ||
         attr.requiredClusterDepth != 1)
         return std::nullopt;
-    if (const auto s = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(cfg.dynamicSmemBytes));
-        s != cudaSuccess)
-        return flash_setup_error(s, paired_kernel_unavailable(s) || s == cudaErrorInvalidValue);
+    if (const auto p = prepare_flash_kernel(kernel, cfg.dynamicSmemBytes, prop, true);
+        !p || *p != cudaSuccess)
+        return p;
     int clusters = 0;
     if (const auto s = cudaOccupancyMaxActiveClusters(&clusters, kernel, &cfg); s != cudaSuccess)
         return flash_setup_error(
             s, paired_kernel_unavailable(s) || s == cudaErrorInvalidClusterSize ||
                    s == cudaErrorInvalidConfiguration || s == cudaErrorInvalidValue);
-    return clusters > 0 ? std::optional{cudaSuccess} : std::nullopt;
+    return clusters > 0 ? OptErr{cudaSuccess} : std::nullopt;
 }
 }
-std::optional<cudaError_t> launch_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTable pages, int pos,
-                                               const Bf16* queries, Bf16* output, cudaStream_t st,
-                                               int rows) {
+OptErr launch_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTable pages, int pos, const Bf16* queries,
+                           Bf16* output, CuSt st, int rows) {
     constexpr auto dyn = sizeof(TmemFlashTile);
     if (pos < 0 || rows < 1 || rows > flash_chunk || pos > INT_MAX - rows)
         return cudaErrorInvalidValue;
     const int vis = pos + rows;
     const Attention req{cache, pages.device_pages, pos, queries, output};
-    if (!valid_tmem_pointers(req, pages, (vis / P) + static_cast<int>(vis % P != 0)))
+    if (!valid_tmem_pointers(req, pages, (vis + P - 1) / P))
         return cudaErrorInvalidValue;
     if (cache.page_count > max_phys_pages ||
         reinterpret_cast<std::uintptr_t>(cache.key_payload) % alignof(uint4) != 0U ||
@@ -599,14 +594,13 @@ std::optional<cudaError_t> launch_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTabl
     bool pipe =
         tune && (bf || rows == pipeline_query_rows ||
                  (rows > pipeline_query_rows && one_w && default_ragged_prefill(cache, pos, rows)));
-    const auto* const stock = reinterpret_cast<const void*>(tmem_flash_attention);
     auto ready = prepare_flash_kernel(
-        pipe ? reinterpret_cast<const void*>(tmem_pipeline_attention) : stock, dyn, prop, true);
+        pipe ? fptr(tmem_pipeline_attention) : fptr(tmem_flash_attention), dyn, prop, true);
     if (pipe && !ready) {
         if (bf)
             return std::nullopt;
         pipe = false;
-        ready = prepare_flash_kernel(stock, dyn, prop, true);
+        ready = prepare_flash_kernel(fptr(tmem_flash_attention), dyn, prop, true);
     }
     if (!ready || *ready != cudaSuccess)
         return ready;
@@ -625,8 +619,7 @@ std::optional<cudaError_t> launch_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTabl
                            tmem_threads, dyn, st>>>(req, kmap, vmap, rows);
     return cudaGetLastError();
 }
-std::optional<cudaError_t> decoder::try_pair_raw_paged_prefill(const PagedPrefillSequence* seqs,
-                                                               cudaStream_t st) {
+OptErr decoder::try_pair_raw_paged_prefill(const PagedPrefillSequence* seqs, CuSt st) {
     if (seqs[0].pages.device_pages == seqs[1].pages.device_pages)
         return std::nullopt;
     for (int l = 0; l < 2; ++l) {
@@ -644,8 +637,7 @@ std::optional<cudaError_t> decoder::try_pair_raw_paged_prefill(const PagedPrefil
     if (2 * qt * hp > prop.multiProcessorCount)
         return std::nullopt;
     constexpr auto sh = sizeof(TmemFlashTile);
-    if (const auto s = prepare_flash_kernel(
-            reinterpret_cast<const void*>(tmem_flash_attention_pair), sh, prop, true);
+    if (const auto s = prepare_flash_kernel(fptr(tmem_flash_attention_pair), sh, prop, true);
         !s || *s != cudaSuccess)
         return s;
     RawPrefillPair reqs{};
@@ -660,9 +652,8 @@ std::optional<cudaError_t> decoder::try_pair_raw_paged_prefill(const PagedPrefil
     tmem_flash_attention_pair<<<dim3(qt, hp, 2), tmem_threads, sh, st>>>(reqs);
     return cudaGetLastError();
 }
-std::optional<cudaError_t> launch_paired_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTable pages,
-                                                      int pos, const Bf16* queries, Bf16* output,
-                                                      cudaStream_t st) {
+OptErr launch_paired_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTable pages, int pos,
+                                  const Bf16* queries, Bf16* output, CuSt st) {
     if (pos < 0 || pos > INT_MAX - flash_chunk - P)
         return std::nullopt;
     const Attention req{cache, pages.device_pages, pos, queries, output};
@@ -670,8 +661,7 @@ std::optional<cudaError_t> launch_paired_tmem_prefill(Mxfp8KvCache cache, Mxfp8P
         return s;
     const auto kernel = (pos % P != 0) ? tmem_pair_attention<true> : tmem_pair_attention<false>;
     const auto cfg = paired_config(sizeof(PairTile), gqa_head_pairs(cache), st);
-    if (const auto s = prepare_paired_kernel(reinterpret_cast<const void*>(kernel), cfg);
-        !s || *s != cudaSuccess)
+    if (const auto s = prepare_paired_kernel(fptr(kernel), cfg); !s || *s != cudaSuccess)
         return s;
     PairMaps maps{};
     if (const auto enc = encode_pair_maps(cache, maps); !enc || *enc != cudaSuccess)
@@ -679,14 +669,12 @@ std::optional<cudaError_t> launch_paired_tmem_prefill(Mxfp8KvCache cache, Mxfp8P
     kernel<<<cfg.gridDim, cfg.blockDim, cfg.dynamicSmemBytes, st>>>(req, maps);
     return cudaGetLastError();
 }
-std::optional<cudaError_t> decoder::launch_batched_ragged_tmem(const PagedPrefillSequence* seqs,
-                                                               int count, cudaStream_t st) {
+OptErr decoder::launch_batched_ragged_tmem(const PagedPrefillSequence* seqs, int count, CuSt st) {
     cudaDeviceProp prop{};
     if (const auto s = ragged_device(prop); !s || *s != cudaSuccess)
         return s;
     constexpr auto dyn = sizeof(TmemFlashTile);
-    if (const auto p = prepare_flash_kernel(
-            reinterpret_cast<const void*>(batched_ragged_tmem_attention), dyn, prop, true);
+    if (const auto p = prepare_flash_kernel(fptr(batched_ragged_tmem_attention), dyn, prop, true);
         !p || *p != cudaSuccess)
         return p;
     TmemAttentionBatch batch{};

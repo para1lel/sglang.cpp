@@ -1,48 +1,57 @@
 #pragma once
-#include "sglang/ops/sm100/gqa_long_records.h"
-#include "sglang/ops/text_types.h"
 #include "sglang/text/gqa_decode_split.cuh"
 namespace sglang::gqa_decode {
-inline constexpr int long_rows = text_gdn_max_verify_rows;
-inline constexpr int long_requests = decoder::sm100_draft_batch_lanes;
-inline constexpr int long_min_position = 32768;
-inline constexpr int long_single_rank_splits = 32;
-inline constexpr int long_rank_wide_requests = 2 * decoder::sm100_wide_draft_lanes;
-inline constexpr int long_rank_wide_splits = 9;
-inline constexpr int long_rank_wide_end = long_min_position + 4096;
+inline constexpr int long_rows = text_gdn_max_verify_rows,
+                     long_requests = decoder::sm100_draft_batch_lanes, long_min_position = 32768,
+                     long_single_rank_splits = 32,
+                     long_rank_wide_requests = 2 * decoder::sm100_wide_draft_lanes,
+                     long_rank_wide_splits = 9, long_rank_wide_end = long_min_position + 4096;
 static_assert(sizeof(Partial) * long_rank_wide_splits * gqa_rank_geometry.query_heads <=
               decoder::paged_decode_scratch_bytes);
 static_assert(sizeof(Partial) * long_single_rank_splits * gqa_rank_geometry.query_heads <=
               decoder::paged_decode_scratch_bytes);
-using LongRequest = SglangOpsSm100LongGqaRequestV1;
-using LongBatch = SglangOpsSm100LongGqaBatchV1;
-using LongTensorMaps = SglangOpsSm100LongGqaTensorMapsV1;
-using LongGraphBinding = SglangOpsSm100LongGqaGraphBindingV1;
-using BoundLongBatch = SglangOpsSm100BoundLongGqaBatchV1;
-static_assert(long_rows == SGLANG_OPS_QWEN_GQA_LONG_ROWS);
-static_assert(long_requests == SGLANG_OPS_QWEN_GQA_LONG_REQUESTS);
-static_assert(LongBatch::end == text_attention_max_tokens);
-SGLANG_GQA_HOST_DEVICE decoder::PagedDecodeLane long_request_lane(const LongRequest& request,
-                                                                  int row);
+struct LongRequest {
+    Mxfp8KvCache cache;
+    Mxfp8PageTable pages{};
+    decoder::PagedDecodeBuffers rows[long_rows]{};
+    int32_t first = 0, count = long_rows;
+};
+struct LongBatch {
+    static constexpr int32_t end = text_attention_max_tokens;
+    LongRequest requests[long_requests];
+};
+struct LongTensorMap {
+    alignas(128) uint64_t opaque[128 / sizeof(uint64_t)];
+};
+struct LongTensorMaps {
+    LongTensorMap payload[2], scale[2];
+};
+struct LongGraphBinding {
+    LongRequest request;
+    LongTensorMaps maps{};
+};
+struct BoundLongBatch {
+    static constexpr int32_t end = text_attention_max_tokens;
+    const LongGraphBinding* requests[long_requests];
+};
+SGLANG_GQA_HOST_DEVICE decoder::PagedDecodeLane long_request_lane(const LongRequest& r, int row);
 struct LongDecodeShape {
     int splits;
     bool operator==(const LongDecodeShape& other) const;
 };
-cudaError_t long_decode_status(cudaError_t status);
-std::optional<cudaError_t> launch_long_decode(LongBatch& batch, int reqs, cudaStream_t stream);
-LongDecodeShape long_decode_shape(const LongBatch& batch, int reqs);
-std::optional<cudaError_t> prepare_long_decode_binding(LongGraphBinding& binding);
-std::optional<cudaError_t> launch_long_decode(BoundLongBatch& batch, int reqs, int kv_heads,
-                                              LongDecodeShape shape, cudaStream_t stream);
-cudaError_t combine_long_decode(const LongBatch& batch, int reqs, int splits, cudaStream_t stream);
-cudaError_t combine_long_decode(const BoundLongBatch& batch, int reqs, int kvh, int splits,
-                                cudaStream_t stream);
+CuErr long_decode_status(CuErr s);
+OptErr launch_long_decode(LongBatch& b, int reqs, CuSt s);
+LongDecodeShape long_decode_shape(const LongBatch& b, int reqs);
+OptErr prepare_long_decode_binding(LongGraphBinding& b);
+OptErr launch_long_decode(BoundLongBatch& b, int reqs, int kv_heads, LongDecodeShape sh, CuSt s);
+CuErr combine_long_decode(const LongBatch& b, int reqs, int splits, CuSt s);
+CuErr combine_long_decode(const BoundLongBatch& b, int reqs, int kvh, int splits, CuSt s);
 #ifdef __CUDACC__
-__device__ decoder::PagedDecodeLane resolve(const LongBatch& batch);
-__device__ decoder::PagedDecodeLane resolve(const BoundLongBatch& batch);
+__device__ decoder::PagedDecodeLane resolve(const LongBatch& b);
+__device__ decoder::PagedDecodeLane resolve(const BoundLongBatch& b);
 #endif
 }
 namespace sglang::decoder {
-cudaError_t target_split_gqa_graph(const BoundPagedDecodeLane* lanes, int n,
-                                   gqa_decode::SplitVariant variant, int kvh, cudaStream_t stream);
+CuErr target_split_gqa_graph(const BoundPagedDecodeLane* l, int n, gqa_decode::SplitVariant v,
+                             int kvh, CuSt s);
 }

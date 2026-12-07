@@ -219,18 +219,18 @@ __global__ __launch_bounds__(threads,
     if (warp == mma_warp)
         free_tmem<Cols, 1>(pipe);
 }
-std::optional<cudaError_t> setup_status(std::optional<cudaError_t> direct) {
+OptErr setup_status(OptErr direct) {
     const auto rec = cudaGetLastError();
     const auto exp = direct.value_or(cudaErrorNotSupported);
     return (rec != cudaSuccess && rec != exp && !ops_qwen::terminal_cuda_error(exp)) ? rec : direct;
 }
-std::optional<cudaError_t> tensor_map_status(CUresult status) {
+OptErr tensor_map_status(CUresult status) {
     if (status == CUDA_ERROR_NOT_SUPPORTED)
         return std::nullopt;
     const auto m = ops_qwen::cuda_driver_status(status);
     return m == cudaErrorUnknown ? cudaErrorInvalidValue : m;
 }
-template <int Cols, int Stages = 2, bool Fused = false> std::optional<cudaError_t> configure() {
+template <int Cols, int Stages = 2, bool Fused = false> OptErr configure() {
     const auto st = cudaFuncSetAttribute(head_tc<Cols, Stages, Fused>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          Stages * stage_bytes<Cols>);
@@ -242,78 +242,72 @@ template <int Cols, int Stages = 2, bool Fused = false> std::optional<cudaError_
     return st;
 }
 }
-std::optional<cudaError_t> prepare_draft_depth(DraftDepthScratch& scratch,
-                                               const std::uint8_t* weights, bool tensor_parallel,
-                                               cudaStream_t stream, int vocabulary_rows) {
-    scratch.ready = false;
-    scratch.fused_winner = false;
-    if (vocabulary_rows <= 0 || vocabulary_rows % tile_rows != 0 ||
-        (tensor_parallel && vocabulary_rows != V))
+OptErr prepare_draft_depth(DraftDepthScratch& sc, const std::uint8_t* w, bool tp, CuSt st,
+                           int vrows) {
+    sc.ready = sc.fused_winner = false;
+    if (vrows <= 0 || vrows % tile_rows != 0 || (tp && vrows != V))
         return std::nullopt;
-    if (const auto pending = cudaGetLastError(); pending != cudaSuccess)
-        return pending;
-    LaunchTarget target{};
-    if (const auto st = setup_status(prepare_launch(stream, target)); st != cudaSuccess)
-        return st;
-    constexpr auto type = CU_TENSOR_MAP_DATA_TYPE_UINT8;
-    constexpr int rows = sm100_draft_batch_lanes;
+    if (const auto p = cudaGetLastError(); p != cudaSuccess)
+        return p;
+    LaunchTarget tgt{};
+    if (const auto r = setup_status(prepare_launch(st, tgt)); r != cudaSuccess)
+        return r;
     auto map = [&](CUtensorMap& m, const void* p, int r, int box) {
-        return setup_status(tensor_map_status(encode_map(target, m, p, type, 1, r, K, box)));
+        return setup_status(
+            tensor_map_status(encode_map(tgt, m, p, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, r, K, box)));
     };
-    if (const auto st = map(scratch.weights, weights, vocabulary_rows, tile_rows);
-        st != cudaSuccess)
-        return st;
-    if (const auto st = map(scratch.activation16, scratch.activation, rows, 16); st != cudaSuccess)
-        return st;
-    if (const auto st = map(scratch.activation32, scratch.activation, rows, 32); st != cudaSuccess)
-        return st;
-    if (const auto st = configure<16>(); !st || *st != cudaSuccess)
-        return st;
-    if (const auto st = configure<32>(); st != cudaSuccess)
-        return st;
-    if (tensor_parallel) {
-        const auto fused = configure<draft_depth_winner_rows, 4, true>();
-        if (fused && *fused != cudaSuccess)
-            return fused;
-        scratch.fused_winner = fused.has_value();
+    constexpr int rows = sm100_draft_batch_lanes;
+    OptErr r;
+    auto ok = [&](OptErr v) {
+        r = v;
+        return v == cudaSuccess;
+    };
+    if (!ok(map(sc.weights, w, vrows, tile_rows)) ||
+        !ok(map(sc.activation16, sc.activation, rows, 16)) ||
+        !ok(map(sc.activation32, sc.activation, rows, 32)) || !ok(configure<16>()) ||
+        !ok(configure<32>()))
+        return r;
+    if (tp) {
+        const auto f = configure<draft_depth_winner_rows, 4, true>();
+        if (f && *f != cudaSuccess)
+            return f;
+        sc.fused_winner = f.has_value();
     }
-    scratch.ready = true;
+    sc.ready = true;
     return cudaSuccess;
 }
-cudaError_t project_draft_depth(const DraftDepthScratch& scratch, const float* maxima,
-                                const DraftDepthRows& rows, int count, cudaStream_t stream,
-                                int vocabulary_rows) {
-    if (count < 1 || count > sm100_draft_batch_lanes || vocabulary_rows <= 0 ||
-        vocabulary_rows % tile_rows != 0)
+CuErr project_draft_depth(const DraftDepthScratch& sc, const float* mx, const DraftDepthRows& rows,
+                          int cnt, CuSt st, int vrows) {
+    if (cnt < 1 || cnt > sm100_draft_batch_lanes || vrows <= 0 || vrows % tile_rows != 0)
         return cudaErrorInvalidValue;
-    quantize<32><<<count, 32, 0, stream>>>(
-        rows, count, reinterpret_cast<std::int8_t*>(scratch.activation), scratch.maxima);
-    if (const auto st = cudaGetLastError(); st != cudaSuccess)
-        return st;
-    if (count <= 16)
-        head_tc<16, 2><<<vocabulary_rows / tile_rows, threads, 2 * sz{stage_bytes<16>}, stream>>>(
-            scratch.weights, scratch.activation16, {maxima, scratch.maxima}, rows, count);
+    quantize<32>
+        <<<cnt, 32, 0, st>>>(rows, cnt, reinterpret_cast<std::int8_t*>(sc.activation), sc.maxima);
+    if (const auto r = cudaGetLastError(); r != cudaSuccess)
+        return r;
+    const int grid = vrows / tile_rows;
+    if (cnt <= 16)
+        head_tc<16, 2><<<grid, threads, 2 * sz{stage_bytes<16>}, st>>>(sc.weights, sc.activation16,
+                                                                       {mx, sc.maxima}, rows, cnt);
     else
-        head_tc<32, 2><<<vocabulary_rows / tile_rows, threads, 2 * sz{stage_bytes<32>}, stream>>>(
-            scratch.weights, scratch.activation32, {maxima, scratch.maxima}, rows, count);
+        head_tc<32, 2><<<grid, threads, 2 * sz{stage_bytes<32>}, st>>>(sc.weights, sc.activation32,
+                                                                       {mx, sc.maxima}, rows, cnt);
     return cudaGetLastError();
 }
-cudaError_t score_draft_depth16(const DraftDepthScratch& scratch, const float* maxima,
-                                const DraftDepthRows& rows, TextLogitCandidate* const* winners,
-                                cudaStream_t stream) {
-    constexpr int count = draft_depth_winner_rows;
-    auto* partial = reinterpret_cast<unsigned*>(scratch.maxima + sm100_draft_batch_lanes);
-    quantize<128><<<count, 128, 0, stream>>>(
-        rows, count, reinterpret_cast<std::int8_t*>(scratch.activation), scratch.maxima);
-    if (const auto st = cudaGetLastError(); st != cudaSuccess)
-        return st;
-    head_tc<count, 4, true><<<winner_tiles, threads, 4 * sz{stage_bytes<count>}, stream>>>(
-        scratch.weights, scratch.activation16, {maxima, scratch.maxima}, rows, count, partial);
-    if (const auto st = cudaGetLastError(); st != cudaSuccess)
-        return st;
+CuErr score_draft_depth16(const DraftDepthScratch& sc, const float* mx, const DraftDepthRows& rows,
+                          TextLogitCandidate* const* winners, CuSt st) {
+    constexpr int cnt = draft_depth_winner_rows;
+    auto* partial = reinterpret_cast<unsigned*>(sc.maxima + sm100_draft_batch_lanes);
+    quantize<128>
+        <<<cnt, 128, 0, st>>>(rows, cnt, reinterpret_cast<std::int8_t*>(sc.activation), sc.maxima);
+    if (const auto r = cudaGetLastError(); r != cudaSuccess)
+        return r;
+    head_tc<cnt, 4, true><<<winner_tiles, threads, 4 * sz{stage_bytes<cnt>}, st>>>(
+        sc.weights, sc.activation16, {mx, sc.maxima}, rows, cnt, partial);
+    if (const auto r = cudaGetLastError(); r != cudaSuccess)
+        return r;
     DraftDepthWinners out{partial, {}};
-    std::copy_n(winners, count, out.rows);
-    finish_winners<<<count, 256, 0, stream>>>(out);
+    std::copy_n(winners, cnt, out.rows);
+    finish_winners<<<cnt, 256, 0, st>>>(out);
     return cudaGetLastError();
 }
 }

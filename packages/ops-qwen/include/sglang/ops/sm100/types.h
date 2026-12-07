@@ -6,7 +6,9 @@ using SglangOpsSm100Bf16 = __nv_bfloat16;
 #else
 typedef struct SglangOpsSm100Bf16 SglangOpsSm100Bf16;
 #endif
-struct SglangOpsSm100LogitCandidateV1 {
+namespace sglang {
+struct TextLogitCandidate {
     float score;
     int32_t token_id;
 };
+}

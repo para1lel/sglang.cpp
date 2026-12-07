@@ -22,8 +22,8 @@ constexpr int mma_warp = 12, raw_warp = 13, threads = 32 * (raw_warp + 2), score
 constexpr int raw_sw = K / mxfp8_group_size * mxfp8_groups;
 constexpr float log2_scale = 1.44269504088896341F / 16.0F;
 constexpr unsigned full = 0xffffffffU;
-static_assert(sizeof(SglangOpsSm100LongGqaTensorMapV1) == sizeof(CUtensorMap));
-static_assert(alignof(SglangOpsSm100LongGqaTensorMapV1) == alignof(CUtensorMap));
+static_assert(sizeof(LongTensorMap) == sizeof(CUtensorMap));
+static_assert(alignof(LongTensorMap) == alignof(CUtensorMap));
 __device__ __forceinline__ void arrive(u64* b) {
     asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(tmem_smem(b))
                  : "memory");
@@ -530,15 +530,14 @@ std::optional<cudaError_t> encode_maps(const LongRequest* batch, int reqs, LongT
     constexpr cu32 pbox[]{D, K};
     constexpr cu32 sbox[]{raw_sw, mxfp8_group_size, 1};
     constexpr cu32 el[]{1, 1, 1};
-    const auto enc1 = [&]<std::size_t R>(SglangOpsSm100LongGqaTensorMapV1& map, void* d,
-                                         const cu64(&sh)[R], const cu64(&str)[R - 1],
-                                         const cu32(&bx)[R]) {
+    const auto enc1 = [&]<std::size_t R>(LongTensorMap& map, void* d, const cu64(&sh)[R],
+                                         const cu64(&str)[R - 1], const cu32(&bx)[R]) {
         CUtensorMap nat{};
         const auto res = enc(&nat, CU_TENSOR_MAP_DATA_TYPE_UINT8, R, d, sh, str, bx, el,
                              CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                              CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
         if (res == CUDA_SUCCESS)
-            map = std::bit_cast<SglangOpsSm100LongGqaTensorMapV1>(nat);
+            map = std::bit_cast<LongTensorMap>(nat);
         return res;
     };
     for (int r = 0; r < reqs; ++r) {

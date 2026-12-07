@@ -476,113 +476,109 @@ __global__ __launch_bounds__(proj::threads,
     if (warp == mma_warp)
         free_tmem<Columns, 1>(pipe);
 }
-cudaError_t set_smem(const void* fn, int bytes) {
+CuErr set_smem(const void* fn, int bytes) {
     return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
 }
-template <int C> cudaError_t cfg_scores() {
+template <int C> CuErr cfg_scores() {
     return set_smem(reinterpret_cast<const void*>(vocabulary_scores<C>), score_shared_bytes<C>);
 }
 template <int C>
-cudaError_t run_scores(const CUtensorMap& w, const CUtensorMap& in, int* s, int n,
-                       cudaStream_t st) {
+CuErr run_scores(const CUtensorMap& w, const CUtensorMap& in, int* s, int n, CuSt st) {
     vocabulary_scores<C>
         <<<vocabulary / proj::tile_rows, proj::threads, score_shared_bytes<C>, st>>>(w, in, s, n);
     return cudaGetLastError();
 }
 }
-cudaError_t configure_paired_scores() {
+CuErr configure_paired_scores() {
     return cfg_scores<paired_columns>();
 }
-cudaError_t launch_paired_scores(const CUtensorMap& w, const CUtensorMap& in, int* s,
-                                 cudaStream_t st) {
+CuErr launch_paired_scores(const CUtensorMap& w, const CUtensorMap& in, int* s, CuSt st) {
     return run_scores<paired_columns>(w, in, s, paired_columns, st);
 }
-cudaError_t configure_packet_scores(int count) {
+CuErr configure_packet_scores(int count) {
     if (count <= tc_vocab_narrow_rows)
         return cfg_scores<narrow_columns>();
     return count == tc_vocab_wide_rows ? cfg_scores<wide_columns>() : cfg_scores<score_columns>();
 }
-cudaError_t configure_short_screen() {
+CuErr configure_short_screen() {
     return set_smem(reinterpret_cast<const void*>(screen_short_scores),
                     score_shared_bytes<short_columns>);
 }
-cudaError_t configure_short_seeds() {
+CuErr configure_short_seeds() {
     return set_smem(reinterpret_cast<const void*>(improve_short_thresholds), short_bf16_shared);
 }
-cudaError_t configure_short_replay() {
+CuErr configure_short_replay() {
     return set_smem(reinterpret_cast<const void*>(replay_short_tiles), short_bf16_shared);
 }
-cudaError_t launch_pack_inputs(int count, const Inputs& inputs, Bf16* output, cudaStream_t stream) {
+CuErr launch_pack_inputs(int count, const Inputs& inputs, Bf16* output, CuSt stream) {
     pack_inputs<<<count, threads, 0, stream>>>(inputs, output);
     return cudaGetLastError();
 }
-cudaError_t launch_shared_stats(int count, const Bf16* orig, const std::uint8_t* q, const float* mx,
-                                Stats* out, cudaStream_t st) {
+CuErr launch_shared_stats(int count, const Bf16* orig, const std::uint8_t* q, const float* mx,
+                          Stats* out, CuSt st) {
     shared_stats<<<count, threads, 0, st>>>(orig, q, mx, out);
     return cudaGetLastError();
 }
-cudaError_t launch_vocabulary_scores(const CUtensorMap& w, const CUtensorMap& in, int* s, int count,
-                                     cudaStream_t st) {
+CuErr launch_vocabulary_scores(const CUtensorMap& w, const CUtensorMap& in, int* s, int count,
+                               CuSt st) {
     if (count <= tc_vocab_narrow_rows)
         return run_scores<narrow_columns>(w, in, s, count, st);
     return count == tc_vocab_wide_rows ? run_scores<wide_columns>(w, in, s, count, st)
                                        : run_scores<score_columns>(w, in, s, count, st);
 }
-cudaError_t launch_lower_bounds(int count, int* s, const Stats* w, const Stats* in, Winner* seeds,
-                                cudaStream_t st) {
+CuErr launch_lower_bounds(int count, int* s, const Stats* w, const Stats* in, Winner* seeds,
+                          CuSt st) {
     lower_bounds<<<dim3(tiles, count), threads, 0, st>>>(s, w, in, seeds);
     return cudaGetLastError();
 }
-cudaError_t launch_thresholds(int count, const Winner* seeds, const Bf16* w, const Inputs& in,
-                              float* thr, cudaStream_t st) {
+CuErr launch_thresholds(int count, const Winner* seeds, const Bf16* w, const Inputs& in, float* thr,
+                        CuSt st) {
     thresholds<<<count, threads, 0, st>>>(seeds, w, in, thr);
     return cudaGetLastError();
 }
-cudaError_t launch_candidates(int count, const int* b, const float* thr, int* cnt, int* ids,
-                              cudaStream_t st) {
+CuErr launch_candidates(int count, const int* b, const float* thr, int* cnt, int* ids, CuSt st) {
     candidates<<<dim3((vocabulary + threads - 1) / threads, count), threads, 0, st>>>(b, thr,
                                                                                       {cnt, ids});
     return cudaGetLastError();
 }
-cudaError_t launch_refine(int count, const Bf16* w, const Inputs& in, const int* cnt,
-                          const int* ids, Winner* partial, cudaStream_t st) {
+CuErr launch_refine(int count, const Bf16* w, const Inputs& in, const int* cnt, const int* ids,
+                    Winner* partial, CuSt st) {
     refine<<<dim3(refine_tiles, count), threads, 0, st>>>(w, in, {cnt, ids}, partial);
     return cudaGetLastError();
 }
-cudaError_t launch_finish(int count, const Winner* partial, const Outputs& out, cudaStream_t st) {
+CuErr launch_finish(int count, const Winner* partial, const Outputs& out, CuSt st) {
     finish<<<count, threads, 0, st>>>(partial, out);
     return cudaGetLastError();
 }
-cudaError_t launch_screen_short(const CUtensorMap& w, const CUtensorMap& in, const Stats* ws,
-                                const Stats* is, int* upper, float* lower, cudaStream_t st) {
+CuErr launch_screen_short(const CUtensorMap& w, const CUtensorMap& in, const Stats* ws,
+                          const Stats* is, int* upper, float* lower, CuSt st) {
     screen_short_scores<<<short_tiles, proj::threads, score_shared_bytes<short_columns>, st>>>(
         w, in, {ws, is}, upper, lower);
     return cudaGetLastError();
 }
-cudaError_t launch_select_short(const float* lower, float* thr, int* seeds, cudaStream_t st) {
+CuErr launch_select_short(const float* lower, float* thr, int* seeds, CuSt st) {
     select_short_seeds<<<short_rows, threads, 0, st>>>(lower, thr, seeds);
     return cudaGetLastError();
 }
-cudaError_t launch_improve_short(const CUtensorMap& w, const CUtensorMap& in, const int* seeds,
-                                 float* thr, cudaStream_t st) {
+CuErr launch_improve_short(const CUtensorMap& w, const CUtensorMap& in, const int* seeds,
+                           float* thr, CuSt st) {
     improve_short_thresholds<<<short_rows, proj::threads, short_bf16_shared, st>>>(w, in, seeds,
                                                                                    thr);
     return cudaGetLastError();
 }
-cudaError_t launch_collect_short(const int* upper, const float* thr, ShortCandidates* cands,
-                                 cudaStream_t st) {
+CuErr launch_collect_short(const int* upper, const float* thr, ShortCandidates* cands, CuSt st) {
     collect_short_tiles<<<short_tiles, proj::tile_rows, 0, st>>>(upper, thr, cands);
     return cudaGetLastError();
 }
-cudaError_t launch_replay_short(const CUtensorMap& w, const CUtensorMap& in, const int* upper,
-                                const float* thr, const ShortCandidates* cands, Winner* partial,
-                                cudaStream_t st) {
+CuErr launch_replay_short(const CUtensorMap& w, const CUtensorMap& in, const int* upper,
+                          const float* thr, const ShortCandidates* cands, Winner* partial,
+                          CuSt st) {
     replay_short_tiles<<<short_tiles, proj::threads, short_bf16_shared, st>>>(w, in, upper, thr,
                                                                               cands, partial);
     return cudaGetLastError();
 }
-cudaError_t launch_finish_short(const ShortCandidates* cands, const Winner* partial,
-                                const Outputs& out, cudaStream_t st) {
+CuErr launch_finish_short(const ShortCandidates* cands, const Winner* partial, const Outputs& out,
+                          CuSt st) {
     finish_short_rows<<<short_rows, threads, 0, st>>>(cands, partial, out);
     return cudaGetLastError();
 }

@@ -114,8 +114,7 @@ __global__ void seed_tc_kernel(const __grid_constant__ CUtensorMap wts,
         }
     }
 }
-std::optional<cudaError_t> try_seed_fc_sm100(const bf16* wt, const bf16* in, int h, int ow,
-                                             bf16* out, cudaStream_t st) {
+OptErr try_seed_fc_sm100(const bf16* wt, const bf16* in, int h, int ow, bf16* out, CuSt st) {
     if (ow % C != 0)
         return std::nullopt;
     if (const auto p = cudaGetLastError(); p != cudaSuccess)
@@ -124,9 +123,7 @@ std::optional<cudaError_t> try_seed_fc_sm100(const bf16* wt, const bf16* in, int
     const auto prep = dp::prepare_launch(st, tgt);
     if (!prep) {
         const auto rec = cudaGetLastError();
-        return (rec != cudaSuccess && rec != cudaErrorNotSupported)
-                   ? std::optional<cudaError_t>(rec)
-                   : std::nullopt;
+        return (rec != cudaSuccess && rec != cudaErrorNotSupported) ? OptErr(rec) : std::nullopt;
     }
     if (*prep != cudaSuccess)
         return sh::take_launch_status(*prep);
@@ -154,8 +151,8 @@ std::optional<cudaError_t> try_seed_fc_sm100(const bf16* wt, const bf16* in, int
 }
 }
 namespace sglang {
-cudaError_t text_bf16_seed_fc(const __nv_bfloat16* wt, const __nv_bfloat16* in, int ow, int iw,
-                              int rows, __nv_bfloat16* out, cudaStream_t st) {
+CuErr text_bf16_seed_fc(const __nv_bfloat16* wt, const __nv_bfloat16* in, int ow, int iw, int rows,
+                        __nv_bfloat16* out, CuSt st) {
     if ((wt != nullptr) && (in != nullptr) && (out != nullptr) && ow > 0 && ow % 128 == 0 &&
         iw == 2 * decoder::sm100_hidden_width && rows >= 4 && rows <= 512 &&
         reinterpret_cast<std::uintptr_t>(wt) % sizeof(uint4) == 0 &&

@@ -21,7 +21,6 @@ using u64 = unsigned long long;
 using bf16 = __nv_bfloat16;
 using sz = std::size_t;
 using up = std::uintptr_t;
-using Opt = std::optional<cudaError_t>;
 constexpr int G = text_fp8_group_size, W = 32, AS = 2, PW = 256;
 template <int R, int C, int Cp, int B, int Res, int CB = 1, bool Cmp = false> struct Tile {
     static constexpr int rows = R, cols = C, copies = Cp, batch = B, resident = Res;
@@ -69,7 +68,7 @@ struct GShape {
     int rows, out_w, in_w;
 };
 struct TmaLaunch {
-    cudaStream_t stream;
+    CuSt stream;
     int device, rtg = 1;
 };
 struct PackedSlices {
@@ -292,13 +291,13 @@ bool valid_bufs(const u8* w, const bf16* ws, TextFp8ActivationView in, GShape gs
     return dst.valid() &&
            std::ranges::all_of(srcs, [dst](ByteSpan s) { return s.valid() && !s.overlaps(dst); });
 }
-cudaError_t consume_tma_err(cudaError_t d) {
+CuErr consume_tma_err(CuErr d) {
     const auto rec = cudaGetLastError();
     return !ops_qwen::terminal_cuda_error(d) && ops_qwen::terminal_cuda_error(rec) ? rec : d;
 }
 template <class Cfg, class Out>
-Opt launch_tma(const u8* w, const bf16* ws, TextFp8ActivationView in, GShape gs, Out out,
-               TmaLaunch l) {
+OptErr launch_tma(const u8* w, const bf16* ws, TextFp8ActivationView in, GShape gs, Out out,
+                  TmaLaunch l) {
     const auto [rows, ow, iw] = gs;
     constexpr int sbytes = Cfg::copies * Cfg::stage_bytes;
     sh::DeviceInfo info{};
@@ -328,20 +327,20 @@ Opt launch_tma(const u8* w, const bf16* ws, TextFp8ActivationView in, GShape gs,
     const auto launched = cudaGetLastError();
     return launched == cudaSuccess ? launched : consume_tma_err(launched);
 }
-Opt tma_dev(cudaStream_t st, int& dev) {
+OptErr tma_dev(CuSt st, int& dev) {
     sh::DeviceInfo info{};
     const auto s = sh::stream_info(st, info);
     dev = info.device;
     return s;
 }
-Opt launch_single_tma(const u8* w, const bf16* ws, TextFp8ActivationView in, GShape gs, bf16* out,
-                      TmaLaunch l, bool grp) {
+OptErr launch_single_tma(const u8* w, const bf16* ws, TextFp8ActivationView in, GShape gs,
+                         bf16* out, TmaLaunch l, bool grp) {
     const auto [rows, ow, iw] = gs;
     auto run = [&]<class Cfg>(int rtg) {
         return launch_tma<Cfg>(w, ws, in, gs, out, {l.stream, l.device, rtg});
     };
     const bool g4k = grp && rows == 4096 && ow == 5120;
-    Opt s;
+    OptErr s;
     if (rows == 1024 && ow == 5120 && iw == 17408)
         s = run.template operator()<Tile<128, 128, 6, 2, 1, 2>>(8);
     else if (g4k && iw == 3072)
@@ -362,7 +361,7 @@ Opt launch_single_tma(const u8* w, const bf16* ws, TextFp8ActivationView in, GSh
         return run.template operator()<Tile<128, 32, 4, 1, 2>>(1);
     return run.template operator()<Tile<128, 64, 4, 1, 2>>(1);
 }
-Opt collect_slices(std::span<const PrefillFp8Projection> ps, int iw, PackedSlices& pk) {
+OptErr collect_slices(std::span<const PrefillFp8Projection> ps, int iw, PackedSlices& pk) {
     const auto& first = *ps.begin();
     const auto sw = static_cast<sz>(iw / G);
     for (const auto& p : ps) {
@@ -409,8 +408,8 @@ bool prefer_wide_packed(GShape gs, const PackedSlices& pk, bool grp, int sms, bo
            static_cast<std::int64_t>(rows / WideTile::rows) * (tw / WideTile::cols) * 2 >=
                static_cast<std::int64_t>(sms) * 3;
 }
-Opt launch_packed_tma(const PrefillFp8Projection& first, TextFp8ActivationView in, GShape gs,
-                      const PackedSlices& pk, TmaLaunch l, bool grp, int sms) {
+OptErr launch_packed_tma(const PrefillFp8Projection& first, TextFp8ActivationView in, GShape gs,
+                         const PackedSlices& pk, TmaLaunch l, bool grp, int sms) {
     const auto [rows, tw, iw] = gs;
     const auto& [out, cnt, pw, wsl] = pk;
     auto run = [&]<class Cfg>(int rtg) {
@@ -437,13 +436,13 @@ Opt launch_packed_tma(const PrefillFp8Projection& first, TextFp8ActivationView i
     return run.template operator()<Tile<128, 128, 6, 2, 1>>(1);
 }
 }
-Opt try_text_fp8_gemm_sm100(const u8* w, const bf16* ws, TextFp8ActivationView in, int rows,
-                            int out_w, int in_w, bf16* out, cudaStream_t st) {
+OptErr try_text_fp8_gemm_sm100(const u8* w, const bf16* ws, TextFp8ActivationView in, int rows,
+                               int out_w, int in_w, bf16* out, CuSt st) {
     return try_text_fp8_gemm_sm100(w, ws, in, rows, out_w, in_w, out, st, false);
 }
-Opt try_text_fp8_gemm_sm100(const u8* w, const bf16* ws, TextFp8ActivationView in, int rows,
-                            int out_w, int in_w, bf16* out, cudaStream_t st, bool allow_large,
-                            bool grp) {
+OptErr try_text_fp8_gemm_sm100(const u8* w, const bf16* ws, TextFp8ActivationView in, int rows,
+                               int out_w, int in_w, bf16* out, CuSt st, bool allow_large,
+                               bool grp) {
     const GShape gs{rows, out_w, in_w};
     if (rows <= 0 || out_w <= 0 || in_w <= 0 || !valid_bufs(w, ws, in, gs, {out, out_w}))
         return cudaErrorInvalidValue;
@@ -457,9 +456,8 @@ Opt try_text_fp8_gemm_sm100(const u8* w, const bf16* ws, TextFp8ActivationView i
         return s;
     return launch_single_tma(w, ws, in, gs, out, {st, dev}, grp);
 }
-Opt try_prefill_fp8_packed_sm100(TextFp8ActivationView in, int rows, int in_w,
-                                 const PrefillFp8Projection* ps, sz cnt, cudaStream_t st,
-                                 bool grp) {
+OptErr try_prefill_fp8_packed_sm100(TextFp8ActivationView in, int rows, int in_w,
+                                    const PrefillFp8Projection* ps, sz cnt, CuSt st, bool grp) {
     if (rows <= 0 || in_w <= 0 || cnt < 2 || cnt > 3)
         return cudaErrorInvalidValue;
     const std::span slices(ps, cnt);
@@ -485,9 +483,9 @@ Opt try_prefill_fp8_packed_sm100(TextFp8ActivationView in, int rows, int in_w,
     }
     return launch_packed_tma(first, in, gs, pk, {st, tgt.device}, grp, tgt.sm_count);
 }
-Opt try_prefill_fp8_packed_sm100(TextFp8ActivationView in, int rows, int in_w,
-                                 std::initializer_list<PrefillFp8Projection> ps, cudaStream_t st,
-                                 bool grp) {
+OptErr try_prefill_fp8_packed_sm100(TextFp8ActivationView in, int rows, int in_w,
+                                    std::initializer_list<PrefillFp8Projection> ps, CuSt st,
+                                    bool grp) {
     return try_prefill_fp8_packed_sm100(in, rows, in_w, ps.begin(), ps.size(), st, grp);
 }
 }

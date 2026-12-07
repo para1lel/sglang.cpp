@@ -595,7 +595,7 @@ int input_kv_heads(const EagerTargetBatch& b) {
     return b.lanes[0].cache.kv_heads;
 }
 template <bool SingleStage = false, bool AllowShort = false, typename Input>
-cudaError_t launch_split(const Input& in, int count, cudaStream_t st) {
+CuErr launch_split(const Input& in, int count, CuSt st) {
     constexpr sz sb = sizeof(Shared < SingleStage ? 1 : stages >);
     if (const auto s = sm100_host::configure_dynamic_smem(
             reinterpret_cast<const void*>(split_kernel<Input, SingleStage, AllowShort>), sb);
@@ -723,9 +723,7 @@ bool make_reuse_packet(const EagerTargetBatch& batch, int count,
     }
     return true;
 }
-template <typename Lane>
-std::optional<cudaError_t> launch_reuse(const ReusePacket<Lane>& pkt, int kv_heads,
-                                        cudaStream_t st) {
+template <typename Lane> OptErr launch_reuse(const ReusePacket<Lane>& pkt, int kv_heads, CuSt st) {
     if (const auto pending = cudaPeekAtLastError(); pending != cudaSuccess)
         return pending;
     if (const auto s = sm100_host::configure_dynamic_smem(
@@ -737,12 +735,12 @@ std::optional<cudaError_t> launch_reuse(const ReusePacket<Lane>& pkt, int kv_hea
     return cudaGetLastError();
 }
 }
-std::optional<cudaError_t> try_launch_reuse(const EagerTargetBatch& b, int count, cudaStream_t st) {
+OptErr try_launch_reuse(const EagerTargetBatch& b, int count, CuSt st) {
     ReusePacket<decoder::PagedDecodeLane> pkt;
     return make_reuse_packet(b, count, pkt) ? launch_reuse(pkt, pkt.rows[0][0].cache.kv_heads, st)
                                             : std::nullopt;
 }
-std::optional<cudaError_t> try_launch_reuse(const TargetBatch& b, int kv_heads, cudaStream_t st) {
+OptErr try_launch_reuse(const TargetBatch& b, int kv_heads, CuSt st) {
     ReusePacket<decoder::BoundPagedDecodeLane> pkt{};
     for (int l = 0; l < reuse_reqs; ++l)
         for (int r = 0; r < reuse_rows; ++r)
@@ -765,26 +763,26 @@ SplitVariant split_variant(const decoder::PagedDecodeLane* lanes, int count, int
     });
     return wide ? SplitVariant::single_stage : SplitVariant::multi_stage;
 }
-cudaError_t launch_short(const TargetBatch& b, int count, cudaStream_t st) {
+CuErr launch_short(const TargetBatch& b, int count, CuSt st) {
     return b.single_stage ? launch_split<true, true>(b, count, st)
                           : launch_split<false, true>(b, count, st);
 }
-cudaError_t launch_short(const EagerTargetBatch& b, int count, cudaStream_t st) {
+CuErr launch_short(const EagerTargetBatch& b, int count, CuSt st) {
     return count >= 2 * text_gdn_max_verify_rows ? launch_split<true, true>(b, count, st)
                                                  : launch_split<false, true>(b, count, st);
 }
-cudaError_t launch(TargetLane l, cudaStream_t st) {
+CuErr launch(TargetLane l, CuSt st) {
     return launch_split(l, 1, st);
 }
-cudaError_t launch(const TargetBatch& b, int count, cudaStream_t st) {
+CuErr launch(const TargetBatch& b, int count, CuSt st) {
     return b.single_stage ? launch_split<true>(b, count, st) : launch_split(b, count, st);
 }
-cudaError_t launch(const EagerTargetBatch& b, int count, cudaStream_t st) {
+CuErr launch(const EagerTargetBatch& b, int count, CuSt st) {
     return count >= 2 * text_gdn_max_verify_rows && b.end == text_attention_max_tokens
                ? launch_split<true>(b, count, st)
                : launch_multistage(b, count, st);
 }
-cudaError_t launch_multistage(const EagerTargetBatch& b, int count, cudaStream_t st) {
+CuErr launch_multistage(const EagerTargetBatch& b, int count, CuSt st) {
     return launch_split(b, count, st);
 }
 }

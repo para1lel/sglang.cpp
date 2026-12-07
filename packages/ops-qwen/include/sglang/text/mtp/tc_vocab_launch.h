@@ -1,68 +1,56 @@
 #pragma once
-#include "sglang/ops/sm100/vocabulary_records.h"
-#include "sglang/text/decode_proj_sm100.cuh"
 #include "sglang/ops/verify_launch.h"
+#include "sglang/text/decode_proj_sm100.cuh"
 namespace sglang::decoder::tc_vocab {
-using Bf16 = __nv_bfloat16;
-inline constexpr int vocabulary = 248320;
-inline constexpr int width = 5120;
-inline constexpr int rows = tc_vocab_wide_rows;
-inline constexpr int tile = 1024;
-inline constexpr int tiles = (vocabulary + tile - 1) / tile;
-inline constexpr int refine_items = 64;
-inline constexpr int refine_tiles = 256;
-inline constexpr int slots = refine_items * refine_tiles;
-static_assert(width * 128LL * 128 < (1LL << 31));
-using Stats = SglangOpsSm100VocabularyStatsV1;
-using Winner = SglangOpsSm100VocabularyWinnerV1;
-using Inputs = SglangOpsSm100VocabularyInputsV1;
-using Outputs = SglangOpsSm100VocabularyOutputsV1;
-inline constexpr int short_rows = tc_vocab_short_rows;
-inline constexpr int short_columns = decode_proj::bf16_small_columns;
-inline constexpr int short_tiles = vocabulary / decode_proj::tile_rows;
-static_assert(short_rows > 8 && short_rows <= 16);
-static_assert(rows == SGLANG_OPS_QWEN_VOCABULARY_ROWS);
-static_assert(short_rows == SGLANG_OPS_QWEN_VOCABULARY_SHORT_ROWS);
-static_assert(short_tiles == SGLANG_OPS_QWEN_VOCABULARY_SHORT_TILES);
-using ShortCandidates = SglangOpsSm100VocabularyShortCandidatesV1;
-inline constexpr int score_columns = 32;
-inline constexpr int wide_columns = 64;
-inline constexpr int narrow_columns = 16;
-inline constexpr int paired_columns = 2 * rows;
-cudaError_t configure_packet_scores(int count);
-cudaError_t configure_paired_scores();
-cudaError_t configure_short_screen();
-cudaError_t configure_short_seeds();
-cudaError_t configure_short_replay();
-cudaError_t launch_pack_inputs(int count, const Inputs& inputs, Bf16* output, cudaStream_t stream);
-cudaError_t launch_shared_stats(int count, const Bf16* original, const std::uint8_t* quantized,
-                                const float* mx, Stats* output, cudaStream_t stream);
-cudaError_t launch_vocabulary_scores(const CUtensorMap& weight, const CUtensorMap& input,
-                                     int* scores, int count, cudaStream_t stream);
-cudaError_t launch_paired_scores(const CUtensorMap& weight, const CUtensorMap& input, int* scores,
-                                 cudaStream_t stream);
-cudaError_t launch_lower_bounds(int count, int* scores, const Stats* weight, const Stats* inputs,
-                                Winner* seeds, cudaStream_t stream);
-cudaError_t launch_thresholds(int count, const Winner* seeds, const Bf16* weight,
-                              const Inputs& inputs, float* threshold, cudaStream_t stream);
-cudaError_t launch_candidates(int count, const int* bounds, const float* threshold, int* cnt,
-                              int* ids, cudaStream_t stream);
-cudaError_t launch_refine(int count, const Bf16* weight, const Inputs& inputs, const int* cnt,
-                          const int* ids, Winner* partial, cudaStream_t stream);
-cudaError_t launch_finish(int count, const Winner* partial, const Outputs& outputs,
-                          cudaStream_t stream);
-cudaError_t launch_screen_short(const CUtensorMap& weight, const CUtensorMap& input,
-                                const Stats* ws, const Stats* is, int* upper, float* lower,
-                                cudaStream_t stream);
-cudaError_t launch_select_short(const float* lower, float* threshold, int* seeds,
-                                cudaStream_t stream);
-cudaError_t launch_improve_short(const CUtensorMap& weight, const CUtensorMap& input,
-                                 const int* seeds, float* threshold, cudaStream_t stream);
-cudaError_t launch_collect_short(const int* upper, const float* threshold, ShortCandidates* cands,
-                                 cudaStream_t stream);
-cudaError_t launch_replay_short(const CUtensorMap& weight, const CUtensorMap& input,
-                                const int* upper, const float* threshold,
-                                const ShortCandidates* cands, Winner* partial, cudaStream_t stream);
-cudaError_t launch_finish_short(const ShortCandidates* cands, const Winner* partial,
-                                const Outputs& outputs, cudaStream_t stream);
+inline constexpr int vocabulary = 248320, width = 5120, rows = tc_vocab_wide_rows, tile = 1024,
+                     tiles = (vocabulary + tile - 1) / tile, refine_items = 64, refine_tiles = 256,
+                     slots = refine_items * refine_tiles, short_rows = tc_vocab_short_rows,
+                     short_columns = decode_proj::bf16_small_columns,
+                     short_tiles = vocabulary / decode_proj::tile_rows, score_columns = 32,
+                     wide_columns = 64, narrow_columns = 16, paired_columns = 2 * rows;
+static_assert(width * 128LL * 128 < (1LL << 31) && short_rows > 8 && short_rows <= 16);
+struct Stats {
+    float scale, approx_norm, error_norm, value_norm;
+};
+struct Winner {
+    float score;
+    int32_t token;
+};
+struct Inputs {
+    const Bf16* rows[tc_vocab::rows];
+};
+struct Outputs {
+    TextLogitCandidate* rows[tc_vocab::rows];
+};
+struct ShortCandidates {
+    int32_t tile_count, row_count[short_rows], tiles[short_tiles];
+};
+CuErr configure_packet_scores(int count);
+CuErr configure_paired_scores();
+CuErr configure_short_screen();
+CuErr configure_short_seeds();
+CuErr configure_short_replay();
+CuErr launch_pack_inputs(int count, const Inputs& in, Bf16* o, CuSt s);
+CuErr launch_shared_stats(int count, const Bf16* orig, const std::uint8_t* q, const float* mx,
+                          Stats* o, CuSt s);
+CuErr launch_vocabulary_scores(const CUtensorMap& w, const CUtensorMap& in, int* sc, int count,
+                               CuSt s);
+CuErr launch_paired_scores(const CUtensorMap& w, const CUtensorMap& in, int* sc, CuSt s);
+CuErr launch_lower_bounds(int count, int* sc, const Stats* w, const Stats* in, Winner* seeds,
+                          CuSt s);
+CuErr launch_thresholds(int count, const Winner* seeds, const Bf16* w, const Inputs& in, float* th,
+                        CuSt s);
+CuErr launch_candidates(int count, const int* b, const float* th, int* c, int* id, CuSt s);
+CuErr launch_refine(int count, const Bf16* w, const Inputs& in, const int* c, const int* id,
+                    Winner* p, CuSt s);
+CuErr launch_finish(int count, const Winner* p, const Outputs& o, CuSt s);
+CuErr launch_screen_short(const CUtensorMap& w, const CUtensorMap& in, const Stats* ws,
+                          const Stats* is, int* up, float* lo, CuSt s);
+CuErr launch_select_short(const float* lo, float* th, int* seeds, CuSt s);
+CuErr launch_improve_short(const CUtensorMap& w, const CUtensorMap& in, const int* seeds, float* th,
+                           CuSt s);
+CuErr launch_collect_short(const int* up, const float* th, ShortCandidates* c, CuSt s);
+CuErr launch_replay_short(const CUtensorMap& w, const CUtensorMap& in, const int* up,
+                          const float* th, const ShortCandidates* c, Winner* p, CuSt s);
+CuErr launch_finish_short(const ShortCandidates* c, const Winner* p, const Outputs& o, CuSt s);
 }

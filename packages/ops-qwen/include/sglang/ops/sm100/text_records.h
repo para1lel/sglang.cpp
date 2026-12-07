@@ -1,50 +1,40 @@
 #pragma once
 #include "sglang/ops/sm100/types.h"
-struct SglangOpsSm100TextFp8ActivationV1 {
+namespace sglang {
+struct TextFp8Activation {
     uint8_t* values;
     float* scales;
 };
-struct SglangOpsSm100TextFp8ActivationViewV1 {
+struct TextFp8ActivationView {
     const uint8_t* values;
     const float* scales;
 };
-struct SglangOpsSm100TextFp8QuantizeRowV1 {
+struct TextFp8QuantizeRow {
     const SglangOpsSm100Bf16* input;
-    SglangOpsSm100TextFp8ActivationV1 output;
+    TextFp8Activation output;
 };
-struct SglangOpsSm100TextFp8ProjectionV1 {
-    SglangOpsSm100TextFp8ActivationViewV1 input;
+struct TextFp8Projection {
+    TextFp8ActivationView input;
     SglangOpsSm100Bf16* output;
 };
-struct SglangOpsSm100TextFp8DecodeTargetV1 {
+struct TextFp8DecodeTarget {
     const uint8_t* weight;
     const SglangOpsSm100Bf16* weight_scales;
     int32_t out_width;
     SglangOpsSm100Bf16* output;
 };
-struct SglangOpsSm100TextBf16ProjectionV1 {
+struct TextBf16Projection {
     const SglangOpsSm100Bf16* input;
     SglangOpsSm100Bf16* output;
 };
-struct SglangOpsSm100TextModelStateRowV1 {
-    SglangOpsSm100Bf16* hidden = nullptr;
-    SglangOpsSm100Bf16* residual = nullptr;
+struct TextModelStateRow {
+    SglangOpsSm100Bf16 *hidden = nullptr, *residual = nullptr;
 };
-struct SglangOpsSm100Fp8WeightV1 {
+namespace decoder {
+struct Fp8Weight {
     const uint8_t* values = nullptr;
     const SglangOpsSm100Bf16* scales = nullptr;
-    int32_t rows = 0;
-    int32_t columns = 0;
+    int32_t rows = 0, columns = 0;
 };
-namespace sglang {
-using TextFp8Activation = SglangOpsSm100TextFp8ActivationV1;
-using TextFp8ActivationView = SglangOpsSm100TextFp8ActivationViewV1;
-using TextFp8QuantizeRow = SglangOpsSm100TextFp8QuantizeRowV1;
-using TextFp8Projection = SglangOpsSm100TextFp8ProjectionV1;
-using TextFp8DecodeTarget = SglangOpsSm100TextFp8DecodeTargetV1;
-using TextBf16Projection = SglangOpsSm100TextBf16ProjectionV1;
-using TextModelStateRow = SglangOpsSm100TextModelStateRowV1;
 }
-namespace sglang::decoder {
-using Fp8Weight = SglangOpsSm100Fp8WeightV1;
 }

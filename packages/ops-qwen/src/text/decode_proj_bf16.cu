@@ -47,21 +47,19 @@ __global__ __launch_bounds__(threads,
     bf16_tile_scatter(pipe, scatter_tiles, &wm, &am, rb, ch, act, res);
     store_result(res, nullptr, 1, act, rb, ow, out.rows);
 }
-cudaError_t plan_bf16(const LaunchTarget& t, int rbs, int ch, SplitPlan& p) {
+CuErr plan_bf16(const LaunchTarget& t, int rbs, int ch, SplitPlan& p) {
     return plan_splits(fptr(bf16_decode<tile_cols>), t, rbs, ch, stages * stage_bytes<tile_cols>, 0,
                        p);
 }
-std::optional<cudaError_t> encode_bf16(const LaunchTarget& t, CUtensorMap& wm, const bf16* w,
-                                       int ow, CUtensorMap& am, const bf16* x, int arows, int cols,
-                                       int iw) {
+OptErr encode_bf16(const LaunchTarget& t, CUtensorMap& wm, const bf16* w, int ow, CUtensorMap& am,
+                   const bf16* x, int arows, int cols, int iw) {
     auto s = encode_map(t, wm, w, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, ow, iw, tile_rows);
     if (s == CUDA_SUCCESS)
         s = encode_map(t, am, x, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, arows, iw, cols);
     return sm100_host::driver_status_or_skip(s);
 }
 }
-std::optional<cudaError_t> decode_proj::prepare_bf16_single_split(const LaunchTarget& t, int rbs,
-                                                                  int ch) {
+OptErr decode_proj::prepare_bf16_single_split(const LaunchTarget& t, int rbs, int ch) {
     SplitPlan p{};
     if (const auto s = plan_bf16(t, rbs, ch, p); s != cudaSuccess)
         return s;
@@ -70,8 +68,8 @@ std::optional<cudaError_t> decode_proj::prepare_bf16_single_split(const LaunchTa
     int lim = 0;
     return configure(fptr(bf16_decode<16>), t.device, lim);
 }
-std::optional<cudaError_t> try_text_bf16_decode_sm100(const bf16* w, const bf16* x, int ow, int iw,
-                                                      int rows, bf16* out, cudaStream_t st) {
+OptErr try_text_bf16_decode_sm100(const bf16* w, const bf16* x, int ow, int iw, int rows, bf16* out,
+                                  CuSt st) {
     if (iw % bf16_chunk_elements != 0 || !aligned16(w) || !aligned16(x))
         return std::nullopt;
     LaunchTarget t{};
@@ -101,9 +99,8 @@ std::optional<cudaError_t> try_text_bf16_decode_sm100(const bf16* w, const bf16*
     const dim3 grid(p.splits, rbs, ((rows - 1) / cols) + 1);
     return launch_split(k, grid, stages * (weight_bytes + (cols * 128)), args, st, grid.x);
 }
-std::optional<cudaError_t> decode_proj::scatter_bf16_head(const bf16* w, const bf16* x, int ow,
-                                                          int iw, int rows, bf16* const* out,
-                                                          cudaStream_t st) {
+OptErr decode_proj::scatter_bf16_head(const bf16* w, const bf16* x, int ow, int iw, int rows,
+                                      bf16* const* out, CuSt st) {
     LaunchTarget t{};
     if (const auto p = prepare_launch(st, t); !p || *p != cudaSuccess)
         return p;

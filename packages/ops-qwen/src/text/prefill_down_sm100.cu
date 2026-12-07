@@ -97,7 +97,7 @@ Gemm::Arguments make_args(TextFp8ActivationView in, const std::uint8_t* wt, __nv
 bool aligned(const void* p, std::uintptr_t a) {
     return (p != nullptr) && reinterpret_cast<std::uintptr_t>(p) % a == 0;
 }
-std::optional<cudaError_t> prep_kernel(cudaStream_t st, int& dev) {
+OptErr prep_kernel(CuSt st, int& dev) {
     sh::DeviceInfo info{};
     if (const auto s = sh::stream_info(st, info); s != cudaSuccess)
         return s;
@@ -108,11 +108,9 @@ std::optional<cudaError_t> prep_kernel(cudaStream_t st, int& dev) {
                                       Kernel::SharedStorageSize, info.max_smem_optin);
 }
 }
-std::optional<cudaError_t> try_prefill_scaled_sm100(TextFp8ActivationView in,
-                                                    const std::uint8_t* wt, const __nv_bfloat16* ws,
-                                                    PrefillScaledShape shape, __nv_bfloat16* out,
-                                                    __nv_bfloat16* gs, __nv_bfloat16* us,
-                                                    cudaStream_t st) {
+OptErr try_prefill_scaled_sm100(TextFp8ActivationView in, const std::uint8_t* wt,
+                                const __nv_bfloat16* ws, PrefillScaledShape shape,
+                                __nv_bfloat16* out, __nv_bfloat16* gs, __nv_bfloat16* us, CuSt st) {
     const auto [rows, ow, iw] = shape;
     if (const auto p = cudaGetLastError(); p != cudaSuccess)
         return p;

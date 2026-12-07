@@ -2,43 +2,32 @@
 #include "sglang/decoder_cuda.cuh"
 namespace sglang {
 template <int QkHeads, int ValueHeads> struct GdnShape {
-    static constexpr int qk_heads = QkHeads;
-    static constexpr int value_heads = ValueHeads;
-    static constexpr int head_dim = text_gdn_head_dim;
-    static constexpr int history_taps = text_gdn_history_taps;
-    static constexpr int qk_width = qk_heads * head_dim;
-    static constexpr int value_width = value_heads * head_dim;
-    static constexpr int qkv_width = (2 * qk_width) + value_width;
-    static constexpr int heads_per_qk = value_heads / qk_heads;
-    static_assert(qk_heads > 0 && value_heads > 0);
-    static_assert(value_heads % qk_heads == 0);
-    static_assert(qk_width % head_dim == 0 && value_width % head_dim == 0);
-    static_assert(value_heads % 4 == 0 && value_heads % 8 == 0);
+    static constexpr int qk_heads = QkHeads, value_heads = ValueHeads, head_dim = text_gdn_head_dim,
+                         history_taps = text_gdn_history_taps, qk_width = qk_heads * head_dim,
+                         value_width = value_heads * head_dim,
+                         qkv_width = (2 * qk_width) + value_width,
+                         heads_per_qk = value_heads / qk_heads;
+    static_assert(qk_heads > 0 && value_heads > 0 && value_heads % qk_heads == 0 &&
+                  value_heads % 8 == 0);
 };
 using GdnFull = GdnShape<text_gdn_qk_heads, text_gdn_value_heads>;
 using GdnLocal = GdnShape<text_gdn_qk_heads / 2, text_gdn_value_heads / 2>;
 static_assert(GdnLocal::heads_per_qk == GdnFull::heads_per_qk);
 std::size_t text_gdn_local_workspace_bytes(int rows);
-cudaError_t text_gdn_forward_local(int n, TextGdnMode mode, const __nv_bfloat16* qkv,
-                                   const __nv_bfloat16* z, const __nv_bfloat16* b,
-                                   const __nv_bfloat16* a, TextGdnWeights weights,
-                                   TextGdnState state, __nv_bfloat16* ws,
-                                   std::size_t workspace_bytes, __nv_bfloat16* output,
-                                   cudaStream_t stream,
-                                   TextGdnPrefillCheckpoints cp = TextGdnPrefillCheckpoints{});
+CuErr text_gdn_forward_local(int n, TextGdnMode m, const CuBf16* qkv, const CuBf16* z,
+                             const CuBf16* b, const CuBf16* a, TextGdnWeights w, TextGdnState st,
+                             CuBf16* ws, std::size_t cb, CuBf16* o, CuSt s,
+                             TextGdnPrefillCheckpoints cp = TextGdnPrefillCheckpoints{});
 namespace decoder {
-std::optional<cudaError_t>
-try_prefill_bf16_gdn_gates_sm100_local(const __nv_bfloat16* wb, const __nv_bfloat16* wa,
-                                       const __nv_bfloat16* input, int rows,
-                                       __nv_bfloat16* output_b, __nv_bfloat16* output_a,
-                                       void* scratch, std::size_t sb, cudaStream_t stream);
-cudaError_t tensor_core_prefill_gdn_local(
-    int rows, const __nv_bfloat16* qkv, const __nv_bfloat16* z, const __nv_bfloat16* b,
-    const __nv_bfloat16* a, TextGdnWeights weights, TextGdnState state, __nv_bfloat16* ws,
-    float2* gates, TextFp8Activation output, cudaStream_t stream, void* chunk_scratch = nullptr,
-    std::size_t chunk_bytes = 0, TextGdnPrefillCheckpoints cp = TextGdnPrefillCheckpoints{});
-std::optional<cudaError_t> tensor_core_prefill_gdn_group_local(const GdnPrefillSegment* input,
-                                                               int count, TextGdnWeights weights,
-                                                               cudaStream_t stream);
+OptErr try_prefill_bf16_gdn_gates_sm100_local(const Bf16* wb, const Bf16* wa, const Bf16* in,
+                                              int rows, Bf16* ob, Bf16* oa, void* sc,
+                                              std::size_t sb, CuSt s);
+CuErr tensor_core_prefill_gdn_local(int r, const Bf16* qkv, const Bf16* z, const Bf16* b,
+                                    const Bf16* a, TextGdnWeights w, TextGdnState st, Bf16* ws,
+                                    float2* g, TextFp8Activation o, CuSt s, void* sc = nullptr,
+                                    std::size_t cb = 0,
+                                    TextGdnPrefillCheckpoints cp = TextGdnPrefillCheckpoints{});
+OptErr tensor_core_prefill_gdn_group_local(const GdnPrefillSegment* in, int n, TextGdnWeights w,
+                                           CuSt s);
 }
 }

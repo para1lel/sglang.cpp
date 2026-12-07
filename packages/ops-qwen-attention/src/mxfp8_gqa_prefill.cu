@@ -8,7 +8,6 @@ using u8 = std::uint8_t;
 using u16 = std::uint16_t;
 using sz = std::size_t;
 using pd = std::ptrdiff_t;
-using Opt = std::optional<cudaError_t>;
 constexpr int FMR = 16, FS = channels + 8, FSF = flash_keys / 8, FVF = flash_keys / 16, MLP = 4096;
 constexpr int FK = flash_keys, FR = flash_rows, FC = flash_chunk, OH = ordered_heads;
 template <int R> constexpr int fm_threads = R * OH / FMR * 32;
@@ -341,7 +340,13 @@ __launch_bounds__(f_threads<R>, 1)
     f_tile<R, Part>(b.requests[idx], b.rows[idx], b.row(tile, idx, R), blockIdx.y * OH,
                     *reinterpret_cast<FlashTile<R>*>(bsh), fb);
 }
-Opt cfg_flash_smem(const void* k, sz bytes, int limit) {
+CuErr dev_attr(cudaDeviceAttr attr, int& out) {
+    int dev = 0;
+    if (const auto s = cudaGetDevice(&dev); s != cudaSuccess)
+        return s;
+    return cudaDeviceGetAttribute(&out, attr, dev);
+}
+OptErr cfg_flash_smem(const void* k, sz bytes, int limit) {
     cudaFuncAttributes a{};
     if (const auto s = cudaFuncGetAttributes(&a, k); s != cudaSuccess)
         return s;
@@ -350,23 +355,20 @@ Opt cfg_flash_smem(const void* k, sz bytes, int limit) {
     return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 static_cast<int>(bytes));
 }
-template <int R, bool Part> Opt launch_paged_b(PagedAttentionBatch& b, int limit, cudaStream_t st) {
+template <int R, bool Part> OptErr launch_paged_b(PagedAttentionBatch& b, int limit, CuSt st) {
     const auto k = batched_paged_attention<R, Part>;
     constexpr auto bytes = sizeof(FlashTile<R>) + sizeof(FlashPayload);
     if (const auto c = cfg_flash_smem(reinterpret_cast<const void*>(k), bytes, limit);
         !c || *c != cudaSuccess)
         return c;
     int tiles = 0;
-    for (int i = 0; i < b.count; ++i) {
-        tiles += (b.rows[i] + R - 1) / R;
-        b.tile_end[i] = tiles;
-    }
+    for (int i = 0; i < b.count; ++i)
+        b.tile_end[i] = tiles += (b.rows[i] + R - 1) / R;
     k<<<dim3(tiles, gqa_head_pairs(b.requests[0].cache)), f_threads<R>, bytes, st>>>(b);
     return cudaGetLastError();
 }
 std::optional<BatchShape>
 prep_paged_b(PagedAttentionBatch& b, const decoder::PagedPrefillSequence* seqs, int sms, bool rag) {
-    const auto& first = seqs[0];
     BatchShape sh{};
     for (int i = 0; i < b.count; ++i) {
         const auto& sq = seqs[i];
@@ -375,7 +377,7 @@ prep_paged_b(PagedAttentionBatch& b, const decoder::PagedPrefillSequence* seqs, 
         if (rag)
             continue;
         const int r = sq.position >= MLP
-                          ? long_flash_tile_rows(sq.rows, sms / gqa_head_pairs(first.cache))
+                          ? long_flash_tile_rows(sq.rows, sms / gqa_head_pairs(seqs[0].cache))
                           : FR;
         const bool part = r != FR || sq.rows % FR != 0;
         if ((r != FR && r != flash_short_rows) || (i != 0 && (sh.rows != r || sh.partial != part)))
@@ -386,8 +388,7 @@ prep_paged_b(PagedAttentionBatch& b, const decoder::PagedPrefillSequence* seqs, 
     }
     return sh;
 }
-template <int R, bool Part>
-Opt launch_single_f(Attention req, int rows, cudaStream_t st, int limit) {
+template <int R, bool Part> OptErr launch_single_f(Attention req, int rows, CuSt st, int limit) {
     const auto k = flash_prefill_attention<R, Part>;
     constexpr auto bytes = sizeof(FlashTile<R>) + sizeof(FlashPayload);
     if (const auto c = cfg_flash_smem(reinterpret_cast<const void*>(k), bytes, limit);
@@ -396,32 +397,23 @@ Opt launch_single_f(Attention req, int rows, cudaStream_t st, int limit) {
     k<<<dim3((rows + R - 1) / R, gqa_head_pairs(req.cache)), f_threads<R>, bytes, st>>>(req, rows);
     return cudaGetLastError();
 }
-Opt launch_long_f(Attention req, int rows, cudaStream_t st, int limit) {
-    int dev = 0;
+OptErr launch_long_f(Attention req, int rows, CuSt st, int limit) {
     int sms = 0;
-    if (const auto s = cudaGetDevice(&dev); s != cudaSuccess)
-        return s;
-    if (const auto s = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        s != cudaSuccess)
+    if (const auto s = dev_attr(cudaDevAttrMultiProcessorCount, sms); s != cudaSuccess)
         return s;
     const int tr = long_flash_tile_rows(rows, sms / gqa_head_pairs(req.cache));
     if (tr == flash_short_rows)
         return launch_single_f<flash_short_rows, true>(req, rows, st, limit);
     if (tr == flash_medium_rows)
         return launch_single_f<flash_medium_rows, true>(req, rows, st, limit);
-    if (tr == flash_wide_rows)
-        return launch_single_f<flash_wide_rows, true>(req, rows, st, limit);
-    return std::nullopt;
+    return tr == flash_wide_rows ? launch_single_f<flash_wide_rows, true>(req, rows, st, limit)
+                                 : std::nullopt;
 }
 }
 namespace gqa_prefill {
-Opt launch_flash_prefill(Attention req, int rows, cudaStream_t st) {
-    int dev = 0;
+OptErr launch_flash_prefill(Attention req, int rows, CuSt st) {
     int limit = 0;
-    if (const auto s = cudaGetDevice(&dev); s != cudaSuccess)
-        return s;
-    if (const auto s = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        s != cudaSuccess)
+    if (const auto s = dev_attr(cudaDevAttrMaxSharedMemoryPerBlockOptin, limit); s != cudaSuccess)
         return s;
     if (rows == FC && req.position >= FC)
         if (const auto w = launch_single_f<flash_wide_rows, true>(req, rows, st, limit))
@@ -434,15 +426,11 @@ Opt launch_flash_prefill(Attention req, int rows, cudaStream_t st) {
 }
 }
 using namespace gqa_prefill;
-Opt decoder::try_batched_paged_prefill(const PagedPrefillSequence* seqs, int n, cudaStream_t st) {
+OptErr decoder::try_batched_paged_prefill(const PagedPrefillSequence* seqs, int n, CuSt st) {
+    int sms = 0;
     if ((seqs == nullptr) || n < 2 || n > paged_batch_sequences)
         return std::nullopt;
-    int dev = 0;
-    int sms = 0;
-    if (const auto s = cudaGetDevice(&dev); s != cudaSuccess)
-        return s;
-    if (const auto s = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        s != cudaSuccess)
+    if (const auto s = dev_attr(cudaDevAttrMultiProcessorCount, sms); s != cudaSuccess)
         return s;
     PagedAttentionBatch b{};
     b.count = n;
@@ -467,27 +455,23 @@ Opt decoder::try_batched_paged_prefill(const PagedPrefillSequence* seqs, int n, 
     if (rag)
         return launch_batched_ragged_tmem(seqs, n, st);
     int limit = 0;
-    if (const auto s = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        s != cudaSuccess)
+    if (const auto s = dev_attr(cudaDevAttrMaxSharedMemoryPerBlockOptin, limit); s != cudaSuccess)
         return s;
     if (sh->rows == flash_short_rows)
         return launch_paged_b<flash_short_rows, true>(b, limit, st);
     return sh->partial ? launch_paged_b<FR, true>(b, limit, st)
                        : launch_paged_b<FR, false>(b, limit, st);
 }
-Opt decoder::try_batched_partial_paged_prefill(const PagedPrefillSequence* seqs, int n,
-                                               cudaStream_t st) {
-    if ((seqs == nullptr) || n != staged_prefill_batch_size)
+OptErr decoder::try_batched_partial_paged_prefill(const PagedPrefillSequence* seqs, int n,
+                                                  CuSt st) {
+    if ((seqs == nullptr) || n != staged_prefill_batch_size ||
+        (seqs[0].rows != 256 && seqs[0].rows != 512))
         return std::nullopt;
-    const int rows = seqs[0].rows;
-    if (rows != 256 && rows != 512)
-        return std::nullopt;
-    for (int i = 0; i < n; ++i) {
-        const auto& sq = seqs[i];
-        if (sq.rows != rows || !default_ragged_prefill(sq.cache, sq.position, sq.rows) ||
+    for (int i = 0; i < n; ++i)
+        if (const auto& sq = seqs[i];
+            sq.rows != seqs[0].rows || !default_ragged_prefill(sq.cache, sq.position, sq.rows) ||
             !valid_paged_prefill_sequence(sq, min_flash_rows, max_multirow_visible_tokens))
             return std::nullopt;
-    }
     const auto sub = launch_batched_ragged_tmem(seqs, n, st);
     if (!sub)
         return std::nullopt;

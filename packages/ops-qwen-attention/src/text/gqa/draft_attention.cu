@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cuda_fp8.h>
-#include <cuda_runtime.h>
 #include <math_constants.h>
 namespace sglang {
 using namespace gqa_device;
@@ -14,15 +13,15 @@ namespace {
 using i32 = std::int32_t;
 using i64 = std::int64_t;
 using u32 = std::uint32_t;
-using bf16 = __nv_bfloat16;
+using bf16 = CuBf16;
 using sz = std::size_t;
 using pd = std::ptrdiff_t;
-constexpr int G = mxfp8_group_size, MG = mxfp8_groups, D = mxfp8_head_dim, P = mxfp8_page_size;
-constexpr int Q = queries_per_kv_head, RT = replay_tile, VRC = vector_replay_channels;
-constexpr int VRT = vector_replay_threads, RC = replay_channels, MVR = text_gdn_max_verify_rows;
-constexpr int DSC = 4096, DRG = D / VRC, DCS = VRC + 2, DCPH = DRG * DCS;
+constexpr int G = mxfp8_group_size, MG = mxfp8_groups, D = mxfp8_head_dim, P = mxfp8_page_size,
+              Q = queries_per_kv_head, RT = replay_tile, VRC = vector_replay_channels,
+              VRT = vector_replay_threads, RC = replay_channels, MVR = text_gdn_max_verify_rows,
+              DSC = 4096, DRG = D / VRC, DCS = VRC + 2, DCPH = DRG * DCS, WW = VRT / G,
+              WVT = WW / 2, WT = WVT * RT, WTILES = DSC / RT;
 static_assert(DSC % P == 0);
-constexpr int WW = VRT / G, WVT = WW / 2, WT = WVT * RT, WTILES = DSC / RT;
 struct ReplayValues {
     int first, count, head, group;
 };
@@ -77,10 +76,8 @@ __device__ __forceinline__ void summarize_tiles(const float* sc, int n, ReplayTh
 #pragma unroll
         for (int d = 16; d > 0; d /= 2)
             m = fmaxf(m, __shfl_xor_sync(warp_mask, m, d));
-        if (id.lane == 0) {
-            c.maxima[t + 1] = m;
-            c.unordered_tile[t] = unord;
-        }
+        if (id.lane == 0)
+            c.maxima[t + 1] = m, c.unordered_tile[t] = unord;
     }
 }
 __device__ __forceinline__ void init_factors(const float* sc, int n, ReplayThread id,
@@ -127,9 +124,8 @@ __device__ float advance_mass(float mass, const float2* fa, int cnt) {
     if (cnt != WT)
         return replay_tile_mass(mass, fa, cnt);
 #pragma unroll
-    for (int i = 0; i < WT; ++i) {
+    for (int i = 0; i < WT; ++i)
         mass = fmaf(fa[i].x, mass, fa[i].y);
-    }
     return mass;
 }
 __global__ void draft_range_replay_wide(Mxfp8KvCache c, const i32* pages, int n, const float* sc,
@@ -178,13 +174,11 @@ __global__ void draft_range_replay_wide(Mxfp8KvCache c, const i32* pages, int n,
     if (last) {
         out[row_offset(0, gqa_query_heads(c.kv_heads), head) + (static_cast<sz>(grp) * VRC) +
             id.lane] = __float2bfloat16_rn(wsum / denom);
-    } else {
-        carry[id.lane] = wsum;
-        if (id.lane == 0) {
-            carry[VRC] = f.maxima[tiles];
-            carry[VRC + 1] = denom;
-        }
+        return;
     }
+    carry[id.lane] = wsum;
+    if (id.lane == 0)
+        carry[VRC] = f.maxima[tiles], carry[VRC + 1] = denom;
 }
 __global__ void recompute_replay_kernel(Mxfp8KvCache c, const i32* pages, int pos, const bf16* qs,
                                         bf16* out) {
@@ -210,62 +204,30 @@ std::optional<PagedDecodeLane> bind_online_draft(const DraftAttentionRow& r) {
     return gqa_decode::valid_buffers(l.buffers) && gqa_decode::tensor_aligned(l) ? std::optional{l}
                                                                                  : std::nullopt;
 }
-std::optional<cudaError_t> try_grouped_draft_attention(const DraftAttentionRow* rows,
-                                                       cudaStream_t stream) {
+OptErr try_grouped_draft_attention(const DraftAttentionRow* rows, CuSt st) {
     constexpr int n = decoder::draft_attention_batch_rows;
     static_assert(n <= decoder::target_split_eager_max_rows && n % decoder::draft_wave_rows == 0);
     gqa_decode::EagerTargetBatch b{{}, text_attention_max_tokens};
     for (int i = 0; i < n; ++i) {
         const auto& r = rows[i];
         const i64 vis = static_cast<i64>(r.position) + 1;
-        if (r.position < gqa_decode::long_min_position || !valid_draft_attention(r, vis) ||
+        const auto l = bind_online_draft(r);
+        if (!l || r.position < gqa_decode::long_min_position || !valid_draft_attention(r, vis) ||
             !draft_split_workspace(r, vis) ||
             (i != 0 && r.cache.kv_heads != rows[0].cache.kv_heads))
-            return std::nullopt;
-        const auto l = bind_online_draft(r);
-        if (!l)
             return std::nullopt;
         b.lanes[i] = *l;
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (const auto s = cudaStreamIsCapturing(stream, &cap); s != cudaSuccess)
+    if (const auto s = cudaStreamIsCapturing(st, &cap); s != cudaSuccess)
         return s;
     if (cap != cudaStreamCaptureStatusNone)
         return std::nullopt;
-    const auto sp = gqa_decode::launch_multistage(b, n, stream);
-    return sp == cudaSuccess ? combine_target_batch(b, n, stream) : sp;
+    const auto sp = gqa_decode::launch_multistage(b, n, st);
+    return sp == cudaSuccess ? combine_target_batch(b, n, st) : sp;
 }
-}
-std::optional<cudaError_t> decoder::try_chunked_ordered_gqa(Mxfp8KvCache c, Mxfp8PageTable p,
-                                                            int pos, const bf16* qs, bf16* out,
-                                                            ExactGqaWorkspace ws,
-                                                            cudaStream_t stream) {
-    const i64 vis = static_cast<i64>(pos) + 1;
-    if (vis <= ws.capacity || vis > text_attention_max_tokens || (ws.scores == nullptr) ||
-        ws.capacity < DSC + DCPH)
-        return std::nullopt;
-    if ((qs == nullptr) || (out == nullptr) || !cache_covers(c, p, vis))
-        return cudaErrorInvalidValue;
-    const int heads = gqa_query_heads(c.kv_heads);
-    auto* carry = ws.scores + (static_cast<pd>(heads) * DSC);
-    ws.capacity = DSC;
-    for (int first = 0; first < static_cast<int>(vis); first += DSC) {
-        const auto* rpages = p.device_pages + (first / P);
-        const int cnt = std::min(DSC, static_cast<int>(vis) - first);
-        if (const auto s = launch_draft_range_scores(c, rpages, cnt, qs, ws, stream);
-            s != cudaSuccess)
-            return s;
-        draft_range_replay_wide<<<dim3(heads, DRG), VRT, 0, stream>>>(
-            c, rpages, cnt, ws.scores, carry, first == 0, cnt == static_cast<int>(vis) - first,
-            out);
-        if (const auto s = cudaGetLastError(); s != cudaSuccess)
-            return s;
-    }
-    return cudaSuccess;
-}
-namespace {
-cudaError_t mtp_gqa_attention(Mxfp8KvCache c, Mxfp8PageTable p, int pos, const bf16* qs, bf16* out,
-                              decoder::ExactGqaWorkspace ws, cudaStream_t stream, GqaGeometry geo) {
+CuErr mtp_gqa_attention(Mxfp8KvCache c, Mxfp8PageTable p, int pos, const bf16* qs, bf16* out,
+                        decoder::ExactGqaWorkspace ws, CuSt st, GqaGeometry geo) {
     constexpr int max_tiled = 2 * P;
     const i64 vis = static_cast<i64>(pos) + 1;
     if ((qs == nullptr) || (out == nullptr) || !cache_covers(c, p, vis) ||
@@ -273,17 +235,17 @@ cudaError_t mtp_gqa_attention(Mxfp8KvCache c, Mxfp8PageTable p, int pos, const b
         return cudaErrorInvalidValue;
     if (vis > max_tiled && (ws.scores != nullptr) && vis <= ws.capacity) {
         ws.capacity = static_cast<int>(vis);
-        return launch_draft_vector_attention(c, p.device_pages, pos, qs, out, ws, stream);
+        return launch_draft_vector_attention(c, p.device_pages, pos, qs, out, ws, st);
     }
-    if (const auto s = decoder::try_chunked_ordered_gqa(c, p, pos, qs, out, ws, stream))
+    if (const auto s = decoder::try_chunked_ordered_gqa(c, p, pos, qs, out, ws, st))
         return *s;
     if (vis < 8 || vis > max_tiled)
-        return mxfp8_gqa_attention(c, p, static_cast<int>(vis), pos, 1, qs, out, stream, geo);
-    recompute_replay_kernel<<<dim3(gqa_query_heads(c.kv_heads), D / RC), replay_threads, 0,
-                              stream>>>(c, p.device_pages, pos, qs, out);
+        return mxfp8_gqa_attention(c, p, static_cast<int>(vis), pos, 1, qs, out, st, geo);
+    recompute_replay_kernel<<<dim3(gqa_query_heads(c.kv_heads), D / RC), replay_threads, 0, st>>>(
+        c, p.device_pages, pos, qs, out);
     return cudaGetLastError();
 }
-cudaError_t launch_draft_wave(const DraftAttentionRow* rows, int n, cudaStream_t stream) {
+CuErr launch_draft_wave(const DraftAttentionRow* rows, int n, CuSt st) {
     using namespace decoder;
     if ((rows == nullptr) || n <= 0 || n > draft_wave_rows)
         return cudaErrorInvalidValue;
@@ -301,37 +263,27 @@ cudaError_t launch_draft_wave(const DraftAttentionRow* rows, int n, cudaStream_t
             }
         if (const auto s =
                 mtp_gqa_attention(r.cache, r.pages, r.position, r.queries, r.output, r.workspace,
-                                  stream, {gqa_query_heads(r.cache.kv_heads), r.cache.kv_heads});
+                                  st, {gqa_query_heads(r.cache.kv_heads), r.cache.kv_heads});
             s != cudaSuccess)
             return s;
     }
-    return on > 0 ? target_split_gqa(online, on, text_attention_max_tokens, stream) : cudaSuccess;
+    return on > 0 ? target_split_gqa(online, on, text_attention_max_tokens, st) : cudaSuccess;
 }
-}
-cudaError_t decoder::mtp_gqa_attention_batch(const DraftAttentionRow* rows, int n,
-                                             cudaStream_t stream) {
-    if ((rows == nullptr) || n != draft_attention_batch_rows)
-        return launch_draft_wave(rows, n, stream);
-    if (const auto s = try_grouped_draft_attention(rows, stream))
-        return *s;
-    for (int first = 0; first < n; first += draft_wave_rows)
-        if (const auto s = launch_draft_wave(rows + first, draft_wave_rows, stream);
-            s != cudaSuccess)
-            return s;
-    return cudaSuccess;
-}
-namespace {
-struct LiveVerifyBatch {
-    static constexpr int end = text_attention_max_tokens;
-    static constexpr int position_bound = decoder::target_split_first_position;
+struct BoundVerifyBatch {
+    static constexpr int end = text_attention_max_tokens,
+                         position_bound = decoder::target_split_first_position;
     const PagedDecodeLane* reads;
+};
+struct LiveVerifyBatch : BoundVerifyBatch {
     int indices[2 * decoder::sm100_wide_draft_lanes * MVR];
 };
-__device__ const PagedDecodeLane& verify_lane(const gqa_decode::EagerTargetBatch& b) {
-    return b.lanes[blockIdx.z];
-}
-__device__ const PagedDecodeLane& verify_lane(const LiveVerifyBatch& b) {
-    return b.reads[b.indices[blockIdx.z]];
+template <typename Batch> __device__ const PagedDecodeLane& verify_row(const Batch& b, int i) {
+    if constexpr (std::is_same_v<Batch, gqa_decode::EagerTargetBatch>)
+        return b.lanes[i];
+    else if constexpr (std::is_same_v<Batch, LiveVerifyBatch>)
+        return b.reads[b.indices[i]];
+    else
+        return b.reads[i];
 }
 template <typename Batch>
 __device__ bool verify_head(const Batch& in, const PagedDecodeLane& l, int head, int heads) {
@@ -341,33 +293,31 @@ __device__ bool verify_head(const Batch& in, const PagedDecodeLane& l, int head,
 }
 template <typename Batch, int H>
 __global__ void verify_scores_kernel(const __grid_constant__ Batch in) {
-    const auto& l = verify_lane(in);
+    const auto& l = verify_row(in, blockIdx.z);
     if (verify_head(in, l, blockIdx.y * H, gridDim.y * H))
         exact_scores<H>(l.cache, l.pages.device_pages, l.position, l.buffers.queries,
                         {static_cast<float*>(l.buffers.scratch), in.position_bound});
 }
 template <typename Batch, int H>
 __global__ void verify_replay_kernel(const __grid_constant__ Batch in) {
-    const auto& l = verify_lane(in);
+    const auto& l = verify_row(in, blockIdx.z);
     if (verify_head(in, l, blockIdx.x * H, gridDim.x * H))
         vector_replay_body<H>(l.cache, l.pages.device_pages, l.position,
                               {static_cast<float*>(l.buffers.scratch), in.position_bound},
                               l.buffers.output, blockIdx.x * H, blockIdx.y);
 }
-template <int H, typename Batch>
-cudaError_t launch_verify_width(Batch& b, int n, cudaStream_t stream, int heads) {
+template <int H, typename Batch> CuErr launch_verify_width(Batch& b, int n, CuSt st, int heads) {
     const int blks = std::min(32, (b.position_bound + score_warps) / score_warps);
     const int grps = heads / H;
-    verify_scores_kernel<Batch, H><<<dim3(blks, grps, n), score_warps * G, 0, stream>>>(b);
+    verify_scores_kernel<Batch, H><<<dim3(blks, grps, n), score_warps * G, 0, st>>>(b);
     if (const auto s = cudaGetLastError(); s != cudaSuccess)
         return s;
-    verify_replay_kernel<Batch, H><<<dim3(grps, DRG, n), VRT, 0, stream>>>(b);
+    verify_replay_kernel<Batch, H><<<dim3(grps, DRG, n), VRT, 0, st>>>(b);
     return cudaGetLastError();
 }
-template <typename Batch>
-cudaError_t launch_verify(Batch& b, int n, int heads, cudaStream_t stream) {
-    return heads == gqa_rank_geometry.query_heads ? launch_verify_width<2>(b, n, stream, heads)
-                                                  : launch_verify_width<1>(b, n, stream, heads);
+template <typename Batch> CuErr launch_verify(Batch& b, int n, int heads, CuSt st) {
+    return heads == gqa_rank_geometry.query_heads ? launch_verify_width<2>(b, n, st, heads)
+                                                  : launch_verify_width<1>(b, n, st, heads);
 }
 using VerifyRequestIds = std::array<const void*, decoder::target_split_eager_max_rows>;
 struct VerifyRows {
@@ -389,17 +339,6 @@ template <typename In> struct SharedVerifyBatch {
     In input;
     VerifyGroups selection;
 };
-struct BoundVerifyBatch {
-    static constexpr int end = text_attention_max_tokens;
-    static constexpr int position_bound = decoder::target_split_first_position;
-    const PagedDecodeLane* reads;
-};
-__device__ const PagedDecodeLane& verify_row(const gqa_decode::EagerTargetBatch& in, int i) {
-    return in.lanes[i];
-}
-__device__ const PagedDecodeLane& verify_row(const BoundVerifyBatch& in, int i) {
-    return in.reads[i];
-}
 template <typename In>
 __global__ void shared_verify_scores(const __grid_constant__ SharedVerifyBatch<In> b) {
     const auto& grp = b.selection.groups[blockIdx.z];
@@ -491,18 +430,52 @@ __global__ void shared_verify_values(const __grid_constant__ SharedVerifyBatch<I
         v.buffers.output[row_offset(0, gqa_query_heads(newest.cache.kv_heads), head) + (ch * VRC) +
                          lane] = __float2bfloat16_rn(wsum / denoms[row]);
 }
-template <typename In>
-cudaError_t launch_shared_verify(SharedVerifyBatch<In>& b, int heads, cudaStream_t stream) {
+template <typename In> CuErr launch_shared_verify(SharedVerifyBatch<In>& b, int heads, CuSt st) {
     const int blks = std::min(32, (b.input.position_bound + score_warps) / score_warps);
     const int grps = b.selection.count;
-    shared_verify_scores<In><<<dim3(blks, heads, grps), score_warps * G, 0, stream>>>(b);
+    shared_verify_scores<In><<<dim3(blks, heads, grps), score_warps * G, 0, st>>>(b);
     if (const auto s = cudaGetLastError(); s != cudaSuccess)
         return s;
-    shared_verify_values<In><<<dim3(heads, D / VRC, grps), (MVR + 1) * G, 0, stream>>>(b);
+    shared_verify_values<In><<<dim3(heads, D / VRC, grps), (MVR + 1) * G, 0, st>>>(b);
     return cudaGetLastError();
 }
 }
-bool decoder::short_verify_supported(const PagedDecodeLane* lanes, int n) {
+namespace decoder {
+OptErr try_chunked_ordered_gqa(Mxfp8KvCache c, Mxfp8PageTable p, int pos, const bf16* qs, bf16* out,
+                               ExactGqaWorkspace ws, CuSt st) {
+    const i64 vis = static_cast<i64>(pos) + 1;
+    if (vis <= ws.capacity || vis > text_attention_max_tokens || (ws.scores == nullptr) ||
+        ws.capacity < DSC + DCPH)
+        return std::nullopt;
+    if ((qs == nullptr) || (out == nullptr) || !cache_covers(c, p, vis))
+        return cudaErrorInvalidValue;
+    const int heads = gqa_query_heads(c.kv_heads);
+    auto* carry = ws.scores + (static_cast<pd>(heads) * DSC);
+    ws.capacity = DSC;
+    for (int first = 0; first < static_cast<int>(vis); first += DSC) {
+        const auto* rpages = p.device_pages + (first / P);
+        const int cnt = std::min(DSC, static_cast<int>(vis) - first);
+        if (const auto s = launch_draft_range_scores(c, rpages, cnt, qs, ws, st); s != cudaSuccess)
+            return s;
+        draft_range_replay_wide<<<dim3(heads, DRG), VRT, 0, st>>>(
+            c, rpages, cnt, ws.scores, carry, first == 0, cnt == static_cast<int>(vis) - first,
+            out);
+        if (const auto s = cudaGetLastError(); s != cudaSuccess)
+            return s;
+    }
+    return cudaSuccess;
+}
+CuErr mtp_gqa_attention_batch(const DraftAttentionRow* rows, int n, CuSt st) {
+    if ((rows == nullptr) || n != draft_attention_batch_rows)
+        return launch_draft_wave(rows, n, st);
+    if (const auto s = try_grouped_draft_attention(rows, st))
+        return *s;
+    for (int first = 0; first < n; first += draft_wave_rows)
+        if (const auto s = launch_draft_wave(rows + first, draft_wave_rows, st); s != cudaSuccess)
+            return s;
+    return cudaSuccess;
+}
+bool short_verify_supported(const PagedDecodeLane* lanes, int n) {
     if ((lanes == nullptr) || n < 1 || n > target_split_eager_max_rows)
         return false;
     int bound = 0;
@@ -518,49 +491,47 @@ bool decoder::short_verify_supported(const PagedDecodeLane* lanes, int n) {
     return static_cast<sz>(bound) * gqa_query_heads(kvh) * sizeof(float) <=
            paged_decode_scratch_bytes;
 }
-cudaError_t decoder::short_verify_gqa(const PagedDecodeLane* lanes, int n, cudaStream_t stream) {
+CuErr short_verify_gqa(const PagedDecodeLane* lanes, int n, CuSt st) {
     if (!short_verify_supported(lanes, n))
         return cudaErrorInvalidValue;
-    gqa_decode::EagerTargetBatch b{};
+    gqa_decode::EagerTargetBatch b{{}, text_attention_max_tokens};
     int kvh = 0;
     for (int i = 0; i < n; ++i) {
         b.lanes[i] = lanes[i];
         b.position_bound = std::max<int>(b.position_bound, lanes[i].position + 1);
         kvh = std::max<int>(kvh, lanes[i].cache.kv_heads);
     }
-    b.end = text_attention_max_tokens;
-    return launch_verify(b, n, gqa_query_heads(kvh), stream);
+    return launch_verify(b, n, gqa_query_heads(kvh), st);
 }
-cudaError_t decoder::short_verify_gqa_shared(const PagedDecodeLane* lanes, const void* const* reqs,
-                                             int n, cudaStream_t stream) {
+CuErr short_verify_gqa_shared(const PagedDecodeLane* lanes, const void* const* reqs, int n,
+                              CuSt st) {
     if (!short_verify_supported(lanes, n))
         return cudaErrorInvalidValue;
-    SharedVerifyBatch<gqa_decode::EagerTargetBatch> b{};
-    b.input.end = text_attention_max_tokens;
+    SharedVerifyBatch<gqa_decode::EagerTargetBatch> b{{{}, text_attention_max_tokens}, {}};
     VerifyRequestIds ids{};
     for (int i = 0; i < n; ++i) {
         b.input.lanes[i] = lanes[i];
         b.input.position_bound = std::max(b.input.position_bound, lanes[i].position + 1);
         b.selection.add(i, reqs[i], ids);
     }
-    return launch_shared_verify(b, gqa_query_heads(lanes[0].cache.kv_heads), stream);
+    return launch_shared_verify(b, gqa_query_heads(lanes[0].cache.kv_heads), st);
 }
-cudaError_t decoder::short_verify_gqa_shared(const PagedDecodeLane* dl, const int* idxs,
-                                             const void* const* reqs, int n, GqaGeometry geo,
-                                             cudaStream_t stream) {
+CuErr short_verify_gqa_shared(const PagedDecodeLane* dl, const int* idxs, const void* const* reqs,
+                              int n, GqaGeometry geo, CuSt st) {
     SharedVerifyBatch<BoundVerifyBatch> b{{dl}, {}};
     VerifyRequestIds ids{};
     for (int i = 0; i < n; ++i)
         b.selection.add(idxs[i], reqs[i], ids);
-    return launch_shared_verify(b, geo.query_heads, stream);
+    return launch_shared_verify(b, geo.query_heads, st);
 }
-cudaError_t decoder::read_short_gqa_graph(const PagedDecodeLane* reads, const int* idxs, int rows,
-                                          int qh, cudaStream_t stream) {
+CuErr read_short_gqa_graph(const PagedDecodeLane* reads, const int* idxs, int rows, int qh,
+                           CuSt st) {
     static_assert(static_cast<sz>(target_split_first_position) * gqa_rank_geometry.query_heads *
                       sizeof(float) <=
                   paged_decode_scratch_bytes);
-    LiveVerifyBatch b{reads, {}};
+    LiveVerifyBatch b{{reads}, {}};
     std::copy_n(idxs, rows, b.indices);
-    return launch_verify(b, rows, qh, stream);
+    return launch_verify(b, rows, qh, st);
+}
 }
 }

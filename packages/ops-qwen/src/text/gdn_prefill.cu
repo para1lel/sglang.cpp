@@ -3,10 +3,7 @@
 #include "sglang/text/gdn_local.h"
 #include "sglang/text/text_cuda_primitives.cuh"
 #include <algorithm>
-#include <cstddef>
 #include <cuda_fp8.h>
-#include <cuda_runtime.h>
-#include <type_traits>
 namespace sglang {
 namespace {
 using bf16 = __nv_bfloat16;
@@ -15,35 +12,12 @@ using sz = std::size_t;
 using gdn_prefill::Checkpoints;
 using gdn_prefill::SegmentCheckpoints;
 using gdn_prefill::SegmentExtent;
-constexpr int W = 32;
-constexpr int D = text_gdn_head_dim;
-constexpr int K = D / W;
-constexpr int v_rpb = 8;
-constexpr int rec_thr = v_rpb * W;
-constexpr int v_bph = D / v_rpb;
-constexpr int conv_thr = 128;
-constexpr int conv_taps = text_gdn_history_taps + 1;
-constexpr int pf_rpb = 4;
-constexpr float eps = 1.0e-6F;
-constexpr float q_scale = 0.08838834764831845F;
-constexpr int pair_thr = rec_thr / 2;
-constexpr int pair_min_rows = 32;
-constexpr int tile_rows = 8;
-constexpr int v_pairs = v_rpb / 2;
-constexpr int fin_hpb = 4;
-constexpr int fin_thr = fin_hpb * W;
+constexpr int W = 32, D = text_gdn_head_dim, K = D / W, v_rpb = 8, rec_thr = v_rpb * W,
+              v_bph = D / v_rpb, conv_thr = 128, conv_taps = text_gdn_history_taps + 1, pf_rpb = 4,
+              pair_thr = rec_thr / 2, pair_min_rows = 32, tile_rows = 8, v_pairs = v_rpb / 2,
+              fin_hpb = 4, fin_thr = fin_hpb * W;
+constexpr float eps = 1.0e-6F, q_scale = 0.08838834764831845F;
 static_assert(rec_thr == 2 * D && D % W == 0 && conv_thr == D && conv_taps == 4);
-static_assert(
-    sizeof(TextGdnMode) == 4 && sizeof(TextGdnWeights) == 32 && alignof(TextGdnWeights) == 8 &&
-    sizeof(TextGdnState) == 16 && alignof(TextGdnState) == 8 &&
-    sizeof(TextGdnPrefillCheckpoint) == 24 && offsetof(TextGdnPrefillCheckpoint, state) == 8 &&
-    sizeof(TextGdnPrefillCheckpoints) == 16 && offsetof(TextGdnPrefillCheckpoints, size) == 8 &&
-    std::is_trivially_copyable_v<TextGdnWeights> && std::is_trivially_copyable_v<TextGdnState> &&
-    std::is_trivially_copyable_v<decoder::GdnPrefillSegment> &&
-    sizeof(decoder::GdnPrefillSegment) == 120 && alignof(decoder::GdnPrefillSegment) == 8 &&
-    offsetof(decoder::GdnPrefillSegment, state) == 40 &&
-    offsetof(decoder::GdnPrefillSegment, output) == 72 &&
-    offsetof(decoder::GdnPrefillSegment, checkpoints) == 104);
 struct GateParams {
     float neg_a, dt_bias;
 };
@@ -75,10 +49,12 @@ struct GdnFinish {
 struct GdnQuantizedInput {
     const bf16 *qkv, *z, *norm, *observable;
 };
+struct PairedTile {
+    int first, cnt, head, qkh, ff;
+};
 template <bool G> using LaunchSegments = std::conditional_t<G, Segments, Segment>;
 template <bool G> using LaunchCheckpoints = std::conditional_t<G, SegmentCheckpoints, Checkpoints>;
-template <bool G>
-using PrefillStatus = std::conditional_t<G, std::optional<cudaError_t>, cudaError_t>;
+template <bool G> using PrefillStatus = std::conditional_t<G, OptErr, CuErr>;
 struct NoCheckpoints {};
 __device__ __forceinline__ float warp_sum(float v) {
     for (int off = W / 2; off > 0; off /= 2)
@@ -240,14 +216,13 @@ __global__ void gdn_checkpoint_history(const __grid_constant__ LaunchSegments<Gr
     }
     const auto& pt = pts->values[blockIdx.y];
     finish_history<S>(pt.rows, {seg->qkv, seg->state.history}, pt.state.history,
-                      (static_cast<int>(blockIdx.x) * conv_thr) + static_cast<int>(threadIdx.x));
+                      static_cast<int>((blockIdx.x * conv_thr) + threadIdx.x));
 }
 template <typename S, bool Round>
 __device__ __forceinline__ OrderedQK normalize_ordered_qk(const bf16* mixed, int qkh, GateParams gw,
                                                           const Segment& seg, int gidx,
                                                           float2& gate) {
-    __shared__ float qk[2][D];
-    __shared__ float wsq[rec_thr / W];
+    __shared__ float qk[2][D], wsq[rec_thr / W];
     __shared__ float2 sg;
     const int t = static_cast<int>(threadIdx.x);
     const int lane = t % W;
@@ -278,8 +253,7 @@ __device__ __forceinline__ void recur_ordered(const Segment& seg, TextGdnWeights
     const int head = static_cast<int>(blockIdx.x / v_bph);
     const int qkh = head / S::heads_per_qk;
     const int lane = static_cast<int>(threadIdx.x % W);
-    const int val =
-        ((static_cast<int>(blockIdx.x) % v_bph) * v_rpb) + (static_cast<int>(threadIdx.x) / W);
+    const int val = static_cast<int>(((blockIdx.x % v_bph) * v_rpb) + (threadIdx.x / W));
     const int feat = (head * D) + val;
     const int q_off = (qkh * D) + lane;
     const int st_off = (feat * D) + lane;
@@ -363,13 +337,6 @@ __device__ __forceinline__ void store_paired_carry(float* base, const float2 (&s
         base[D + k] = st[p].y;
     }
 }
-struct PairedTile {
-    int first;
-    int cnt;
-    int head;
-    int qkh;
-    int ff;
-};
 template <typename S, int Vph>
 __device__ __forceinline__ void stage_paired_tile(const bf16* conv, const float2* gates,
                                                   PairedTile t, uint4 (&pqk)[tile_rows][2][Vph],
@@ -568,11 +535,11 @@ bool pack_checkpoints(int rows, TextGdnState active, TextGdnPrefillCheckpoints i
     return true;
 }
 template <typename S>
-cudaError_t launch_prepare(Segments& segs, SegmentExtent ext, TextGdnWeights w, bool norm,
-                           cudaStream_t st) {
+CuErr launch_prepare(Segments& segs, SegmentExtent ext, TextGdnWeights w, bool norm, CuSt st) {
     const bool four = norm && ext.max_rows >= gdn_chunk::min_count && ext.max_rows % pf_rpb == 0;
-    const int grps = four ? ext.max_rows / pf_rpb : ext.max_rows;
-    const dim3 grid(grps * (S::qkv_width / conv_thr + norm), 1, ext.count);
+    const dim3 grid((four ? ext.max_rows / pf_rpb : ext.max_rows) *
+                        (S::qkv_width / conv_thr + norm),
+                    1, ext.count);
     if (!norm)
         gdn_prefill_prepare<S, 1, false, false><<<grid, conv_thr, 0, st>>>(segs.values[0], w);
     else if (ext.count > 1)
@@ -584,7 +551,7 @@ cudaError_t launch_prepare(Segments& segs, SegmentExtent ext, TextGdnWeights w, 
     return cudaGetLastError();
 }
 template <typename S>
-cudaError_t launch_history(Segments& segs, int count, SegmentCheckpoints& cp, cudaStream_t st) {
+CuErr launch_history(Segments& segs, int count, SegmentCheckpoints& cp, CuSt st) {
     int pts = 0;
     for (int i = 0; i < count; ++i)
         pts = std::max(pts, cp.values[i].count);
@@ -596,39 +563,37 @@ cudaError_t launch_history(Segments& segs, int count, SegmentCheckpoints& cp, cu
     return cudaGetLastError();
 }
 template <typename S>
-cudaError_t launch_recur(Segment& seg, TextGdnMode mode, TextGdnWeights w, bf16* obs,
-                         cudaStream_t st, Checkpoints* cp) {
+CuErr launch_recur(Segment& seg, TextGdnMode mode, TextGdnWeights w, bf16* obs, CuSt st,
+                   Checkpoints* cp) {
     constexpr int blk = S::value_heads * v_bph;
     const bool paired = seg.gates && seg.rows >= pair_min_rows &&
                         reinterpret_cast<std::uintptr_t>(seg.workspace) % alignof(uint4) == 0;
+    auto run = [&]<bool P, bool C>(auto p) {
+        gdn_prefill_recur<S, P, C><<<blk, P ? pair_thr : rec_thr, 0, st>>>(seg, obs, p);
+    };
     if (!seg.gates) {
         if (mode == TextGdnMode::prefill)
             gdn_recur<S, true><<<blk, rec_thr, 0, st>>>(seg, w, obs);
         else
             gdn_recur<S, false><<<blk, rec_thr, 0, st>>>(seg, w, obs);
     } else if (paired) {
-        if (cp)
-            gdn_prefill_recur<S, true, true><<<blk, pair_thr, 0, st>>>(seg, obs, *cp);
-        else
-            gdn_prefill_recur<S, true, false><<<blk, pair_thr, 0, st>>>(seg, obs, NoCheckpoints{});
-    } else if (cp) {
-        gdn_prefill_recur<S, false, true><<<blk, rec_thr, 0, st>>>(seg, obs, *cp);
+        cp ? run.template operator()<true, true>(*cp)
+           : run.template operator()<true, false>(NoCheckpoints{});
     } else {
-        gdn_prefill_recur<S, false, false><<<blk, rec_thr, 0, st>>>(seg, obs, NoCheckpoints{});
+        cp ? run.template operator()<false, true>(*cp)
+           : run.template operator()<false, false>(NoCheckpoints{});
     }
     return cudaGetLastError();
 }
 template <typename S> sz workspace_bytes(int rows) {
-    if constexpr (std::is_same_v<S, GdnFull>)
-        return text_gdn_workspace_bytes(rows);
-    else
-        return text_gdn_local_workspace_bytes(rows);
+    return std::is_same_v<S, GdnFull> ? text_gdn_workspace_bytes(rows)
+                                      : text_gdn_local_workspace_bytes(rows);
 }
 template <typename S, bool Grouped>
 PrefillStatus<Grouped> submit_prefill(Segments& segs, gdn_chunk::Segments& chunk, SegmentExtent ext,
                                       const gdn_chunk::Launch& kernels, SegmentCheckpoints* pts,
                                       TextGdnWeights w, TextGdnMode mode, bf16* out_bf16, bool prep,
-                                      cudaStream_t st) {
+                                      CuSt st) {
     auto& first = segs.values[0];
     auto err = launch_prepare<S>(segs, ext, w, prep, st);
     if (err != cudaSuccess)
@@ -646,8 +611,7 @@ PrefillStatus<Grouped> submit_prefill(Segments& segs, gdn_chunk::Segments& chunk
         if (err = launch_history<S>(segs, ext.count, *pts, st); err != cudaSuccess)
             return err;
     if (out_bf16) {
-        const int blk = first.rows * S::value_heads + S::qkv_width / D;
-        gdn_finish<S><<<dim3(blk), dim3(D), 0, st>>>(
+        gdn_finish<S><<<dim3(first.rows * S::value_heads + S::qkv_width / D), dim3(D), 0, st>>>(
             first.rows, {first.qkv, first.z, w.norm, obs, first.state.history, out_bf16});
         return cudaGetLastError();
     }
@@ -661,11 +625,9 @@ PrefillStatus<Grouped> submit_prefill(Segments& segs, gdn_chunk::Segments& chunk
 }
 template <typename S>
 bool valid_gdn_segment(const decoder::GdnPrefillSegment& s, bool prep, const bf16* out_bf16) {
-    return workspace_bytes<S>(s.rows) != 0 && s.qkv != nullptr && s.z != nullptr &&
-           s.b != nullptr && s.a != nullptr && s.workspace != nullptr &&
-           s.state.history != nullptr && s.state.recurrent != nullptr &&
-           (!prep || s.gates != nullptr) &&
-           (out_bf16 != nullptr || (s.output.values != nullptr && s.output.scales != nullptr));
+    return workspace_bytes<S>(s.rows) != 0 && s.qkv && s.z && s.b && s.a && s.workspace &&
+           s.state.history && s.state.recurrent && (!prep || s.gates) &&
+           (out_bf16 || (s.output.values && s.output.scales));
 }
 template <typename S, bool Grouped>
 bool pack_gdn_segment(const decoder::GdnPrefillSegment& s, bool prep, const bf16* out_bf16,
@@ -685,25 +647,22 @@ bool pack_gdn_segment(const decoder::GdnPrefillSegment& s, bool prep, const bf16
     }
     chunked &= elig;
     seg = {s.rows, s.qkv, s.z, s.b, s.a, s.state, s.workspace, s.gates, s.output};
-    auto* obs = s.workspace + static_cast<sz>(s.rows) * S::qkv_width;
     cseg = {
         s.rows,
         s.workspace,
         s.gates,
         static_cast<gdn_chunk::Matrices*>(s.chunk_scratch),
         s.state.recurrent,
-        obs,
+        s.workspace + static_cast<sz>(s.rows) * S::qkv_width,
     };
     return true;
 }
 template <typename S, bool Grouped = false>
 PrefillStatus<Grouped> prefill_segments(const decoder::GdnPrefillSegment* in, int count,
-                                        TextGdnWeights w, cudaStream_t st, bf16* out_bf16 = nullptr,
+                                        TextGdnWeights w, CuSt st, bf16* out_bf16 = nullptr,
                                         TextGdnMode mode = TextGdnMode::prefill, bool prep = true) {
-    const bool bad_w =
-        w.convolution == nullptr || w.a_log == nullptr || w.dt_bias == nullptr || w.norm == nullptr;
-    if (in == nullptr || count > decoder::max_gdn_prefill_segments || bad_w ||
-        (mode != TextGdnMode::prefill && mode != TextGdnMode::decode))
+    if (!in || count > decoder::max_gdn_prefill_segments || !w.convolution || !w.a_log ||
+        !w.dt_bias || !w.norm || (mode != TextGdnMode::prefill && mode != TextGdnMode::decode))
         return cudaErrorInvalidValue;
     Segments segs{};
     gdn_chunk::Segments chunk{};
@@ -723,15 +682,15 @@ PrefillStatus<Grouped> prefill_segments(const decoder::GdnPrefillSegment* in, in
             err != cudaSuccess)
             return err;
     if constexpr (Grouped)
-        if (kernels.recurrent == nullptr)
+        if (!kernels.recurrent)
             return std::nullopt;
     return submit_prefill<S, Grouped>(segs, chunk, ext, kernels, pts ? &*pts : nullptr, w, mode,
                                       out_bf16, prep, st);
 }
 template <typename S>
-cudaError_t forward_gdn(int rows, TextGdnMode mode, const bf16* qkv, const bf16* z, const bf16* b,
-                        const bf16* a, TextGdnWeights w, TextGdnState state, bf16* ws, sz bytes,
-                        bf16* out, cudaStream_t st, TextGdnPrefillCheckpoints cp) {
+CuErr forward_gdn(int rows, TextGdnMode mode, const bf16* qkv, const bf16* z, const bf16* b,
+                  const bf16* a, TextGdnWeights w, TextGdnState state, bf16* ws, sz bytes,
+                  bf16* out, CuSt st, TextGdnPrefillCheckpoints cp) {
     if (rows == 0)
         return cp.size == 0 ? cudaSuccess : cudaErrorInvalidValue;
     if (!out || bytes < workspace_bytes<S>(rows) || (cp.size != 0 && mode != TextGdnMode::prefill))
@@ -740,44 +699,36 @@ cudaError_t forward_gdn(int rows, TextGdnMode mode, const bf16* qkv, const bf16*
     return prefill_segments<S>(&in, 1, w, st, out, mode, false);
 }
 }
-cudaError_t decoder::tensor_core_prefill_gdn(int rows, const bf16* qkv, const bf16* z,
-                                             const bf16* b, const bf16* a, TextGdnWeights w,
-                                             TextGdnState state, bf16* ws, float2* gates,
-                                             TextFp8Activation out, cudaStream_t st, void* scratch,
-                                             sz bytes, TextGdnPrefillCheckpoints cp) {
-    const GdnPrefillSegment in{rows, qkv, z, b, a, state, ws, gates, out, scratch, bytes, cp};
+CuErr decoder::tensor_core_prefill_gdn(int r, const bf16* q, const bf16* z, const bf16* b,
+                                       const bf16* a, TextGdnWeights w, TextGdnState s, bf16* ws,
+                                       float2* g, TextFp8Activation o, CuSt st, void* sc, sz cb,
+                                       TextGdnPrefillCheckpoints cp) {
+    const GdnPrefillSegment in{r, q, z, b, a, s, ws, g, o, sc, cb, cp};
     return prefill_segments<GdnFull>(&in, 1, w, st);
 }
-cudaError_t decoder::tensor_core_prefill_gdn_local(int rows, const bf16* qkv, const bf16* z,
-                                                   const bf16* b, const bf16* a, TextGdnWeights w,
-                                                   TextGdnState state, bf16* ws, float2* gates,
-                                                   TextFp8Activation out, cudaStream_t st,
-                                                   void* scratch, sz bytes,
-                                                   TextGdnPrefillCheckpoints cp) {
-    const GdnPrefillSegment in{rows, qkv, z, b, a, state, ws, gates, out, scratch, bytes, cp};
+CuErr decoder::tensor_core_prefill_gdn_local(int r, const bf16* q, const bf16* z, const bf16* b,
+                                             const bf16* a, TextGdnWeights w, TextGdnState s,
+                                             bf16* ws, float2* g, TextFp8Activation o, CuSt st,
+                                             void* sc, sz cb, TextGdnPrefillCheckpoints cp) {
+    const GdnPrefillSegment in{r, q, z, b, a, s, ws, g, o, sc, cb, cp};
     return prefill_segments<GdnLocal>(&in, 1, w, st);
 }
-std::optional<cudaError_t> decoder::tensor_core_prefill_gdn_group(const GdnPrefillSegment* in,
-                                                                  int count, TextGdnWeights w,
-                                                                  cudaStream_t st) {
-    return count < 2 ? std::optional<cudaError_t>{cudaErrorInvalidValue}
-                     : prefill_segments<GdnFull, true>(in, count, w, st);
+OptErr decoder::tensor_core_prefill_gdn_group(const GdnPrefillSegment* in, int n, TextGdnWeights w,
+                                              CuSt st) {
+    return n < 2 ? OptErr{cudaErrorInvalidValue} : prefill_segments<GdnFull, true>(in, n, w, st);
 }
-std::optional<cudaError_t> decoder::tensor_core_prefill_gdn_group_local(const GdnPrefillSegment* in,
-                                                                        int count, TextGdnWeights w,
-                                                                        cudaStream_t st) {
-    return count < 2 ? std::optional<cudaError_t>{cudaErrorInvalidValue}
-                     : prefill_segments<GdnLocal, true>(in, count, w, st);
+OptErr decoder::tensor_core_prefill_gdn_group_local(const GdnPrefillSegment* in, int n,
+                                                    TextGdnWeights w, CuSt st) {
+    return n < 2 ? OptErr{cudaErrorInvalidValue} : prefill_segments<GdnLocal, true>(in, n, w, st);
 }
-cudaError_t text_gdn_forward(int n, TextGdnMode mode, const bf16* qkv, const bf16* z, const bf16* b,
-                             const bf16* a, TextGdnWeights w, TextGdnState state, bf16* ws,
-                             sz bytes, bf16* out, cudaStream_t st, TextGdnPrefillCheckpoints cp) {
-    return forward_gdn<GdnFull>(n, mode, qkv, z, b, a, w, state, ws, bytes, out, st, cp);
+CuErr text_gdn_forward(int n, TextGdnMode m, const bf16* q, const bf16* z, const bf16* b,
+                       const bf16* a, TextGdnWeights w, TextGdnState s, bf16* ws, sz cb, bf16* o,
+                       CuSt st, TextGdnPrefillCheckpoints cp) {
+    return forward_gdn<GdnFull>(n, m, q, z, b, a, w, s, ws, cb, o, st, cp);
 }
-cudaError_t text_gdn_forward_local(int n, TextGdnMode mode, const bf16* qkv, const bf16* z,
-                                   const bf16* b, const bf16* a, TextGdnWeights w,
-                                   TextGdnState state, bf16* ws, sz bytes, bf16* out,
-                                   cudaStream_t st, TextGdnPrefillCheckpoints cp) {
-    return forward_gdn<GdnLocal>(n, mode, qkv, z, b, a, w, state, ws, bytes, out, st, cp);
+CuErr text_gdn_forward_local(int n, TextGdnMode m, const bf16* q, const bf16* z, const bf16* b,
+                             const bf16* a, TextGdnWeights w, TextGdnState s, bf16* ws, sz cb,
+                             bf16* o, CuSt st, TextGdnPrefillCheckpoints cp) {
+    return forward_gdn<GdnLocal>(n, m, q, z, b, a, w, s, ws, cb, o, st, cp);
 }
 }

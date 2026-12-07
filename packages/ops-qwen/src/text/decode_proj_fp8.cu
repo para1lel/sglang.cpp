@@ -438,9 +438,8 @@ __global__ __launch_bounds__(threads,
     __shared__ DecodePipeline<stages> pipe;
     decode_rows<C, stages, true>(job, split_tiles, pipe);
 }
-std::optional<cudaError_t> encode_job(const LaunchTarget& tgt, const TextFp8DecodeTarget* tgts,
-                                      int nt, TextFp8ActivationView in, int iw, int rows, int cols,
-                                      Fp8Job& job, int& blocks) {
+OptErr encode_job(const LaunchTarget& tgt, const TextFp8DecodeTarget* tgts, int nt,
+                  TextFp8ActivationView in, int iw, int rows, int cols, Fp8Job& job, int& blocks) {
     job.targets = nt;
     job.groups = iw / G;
     job.rows = rows;
@@ -457,10 +456,9 @@ std::optional<cudaError_t> encode_job(const LaunchTarget& tgt, const TextFp8Deco
         job.out_width[i] = p.out_width;
         blocks += text_fp8_group_count(p.out_width);
     }
-    if (enc != CUDA_SUCCESS)
-        return enc == CUDA_ERROR_NOT_SUPPORTED ? std::optional<cudaError_t>{}
-                                               : std::optional{cudaErrorInvalidValue};
-    return cudaSuccess;
+    if (enc == CUDA_SUCCESS)
+        return cudaSuccess;
+    return enc == CUDA_ERROR_NOT_SUPPORTED ? OptErr{} : OptErr{cudaErrorInvalidValue};
 }
 bool supported_targets(const TextFp8DecodeTarget* tgts, int n, int iw, TextFp8ActivationView in) {
     return n >= 1 && n <= MT && iw % G == 0 && aligned16(in.values) &&
@@ -469,124 +467,105 @@ bool supported_targets(const TextFp8DecodeTarget* tgts, int n, int iw, TextFp8Ac
 bool gate_up_shape(const TextFp8DecodeTarget* tgts, int n, int iw, int w) {
     return n == 2 && iw == H && tgts[0].out_width == w && tgts[1].out_width == w;
 }
-cudaError_t plan_fp8_splits(const LaunchTarget& tgt, int blocks, int groups, SplitPlan& plan) {
+CuErr plan_fp8_splits(const LaunchTarget& tgt, int blocks, int groups, SplitPlan& plan) {
     return plan_splits(fptr(fp8_decode<tile_cols>), tgt, blocks, groups,
                        stages * stage_bytes<tile_cols>, scale_bytes<tile_cols>, plan);
 }
 struct RowLaunchContext {
-    const LaunchTarget* target;
-    const TextFp8DecodeTarget* projections;
-    int target_count;
-    TextFp8ActivationView input;
-    int in_width;
+    const LaunchTarget* tgt;
+    const TextFp8DecodeTarget* projs;
     const TextFp8Projection* rows;
-    int count;
-    cudaStream_t stream;
+    TextFp8ActivationView in;
+    CuSt st;
+    int nt, iw, count;
 };
 template <int C, int Slots, int Cap, typename Job = Fp8RowJob<Cap>>
-std::optional<cudaError_t> launch_rows(const RowLaunchContext& ctx) {
+OptErr launch_rows(const RowLaunchContext& c) {
     static_assert(Cap <= C);
-    if (ctx.count > Cap || ctx.target_count > MT)
+    if (c.count > Cap || c.nt > MT)
         return std::nullopt;
     Job job{};
     int blocks = 0;
-    if (auto e = encode_job(*ctx.target, ctx.projections, ctx.target_count, ctx.input, ctx.in_width,
-                            ctx.count, C, job, blocks);
+    if (auto e = encode_job(*c.tgt, c.projs, c.nt, c.in, c.iw, c.count, C, job, blocks);
         !e || *e != cudaSuccess)
         return e;
-    for (int r = 0; r < ctx.count; ++r) {
-        job.scales[r] = ctx.rows[r].input.scales;
-        for (int i = 0; i < ctx.target_count; ++i)
-            job.lanes[i].output[r] = ctx.rows[(i * ctx.count) + r].output;
+    for (int r = 0; r < c.count; ++r) {
+        job.scales[r] = c.rows[r].input.scales;
+        for (int i = 0; i < c.nt; ++i)
+            job.lanes[i].output[r] = c.rows[(i * c.count) + r].output;
     }
     SplitPlan plan{};
-    if (const auto s = plan_fp8_splits(*ctx.target, blocks, job.groups, plan); s != cudaSuccess)
+    if (const auto s = plan_fp8_splits(*c.tgt, blocks, job.groups, plan); s != cudaSuccess)
         return s;
     if (plan.splits == 0)
         return std::nullopt;
-    const auto* kernel = fptr(fp8_decode<C, Slots, Job>);
+    const auto* k = fptr(fp8_decode<C, Slots, Job>);
     if constexpr (Slots == stages && C == m10_cols && (Cap == M10 || Cap == 16) &&
-                  std::is_same_v<Job, Fp8RowJob<Cap>>) {
-        if (ctx.count == (Cap == M10 ? M10 : 15) && plan.splits == three_sp &&
-            ctx.target_count == 1 && ctx.projections[0].out_width == H &&
-            (ctx.in_width == OW || ctx.in_width == IW))
-            kernel = fptr(fp8_decode_three_splits<C, Job>);
-    }
+                  std::is_same_v<Job, Fp8RowJob<Cap>>)
+        if (c.count == (Cap == M10 ? M10 : 15) && plan.splits == three_sp && c.nt == 1 &&
+            c.projs[0].out_width == H && (c.iw == OW || c.iw == IW))
+            k = fptr(fp8_decode_three_splits<C, Job>);
     int limit = 0;
-    if (const auto s = configure(kernel, ctx.target->device, limit); s != cudaSuccess)
+    if (const auto s = configure(k, c.tgt->device, limit); s != cudaSuccess)
         return s;
     const int sc = Slots * stage_bytes<C> + ((job.groups - 1) / plan.splits + 1) * scale_bytes<C>;
-    const int pt = plan.splits > 1 ? C * tile_rows * static_cast<int>(sizeof(float)) : 0;
-    const int sh = std::max(sc, pt);
+    const int sh =
+        std::max(sc, plan.splits > 1 ? C * tile_rows * static_cast<int>(sizeof(float)) : 0);
     if (sh > limit)
         return std::nullopt;
     void* args[] = {&job};
-    return launch_split(kernel, dim3(plan.splits, blocks, 1), sh, args, ctx.stream, plan.splits,
+    return launch_split(k, dim3(plan.splits, blocks, 1), sh, args, c.st, plan.splits,
                         split_consumers<Job> ? sc_threads : threads);
 }
-std::optional<cudaError_t> compact_status(std::optional<cudaError_t> st) {
+OptErr compact_status(OptErr st) {
     const auto rec = cudaGetLastError();
     return ((!st || *st == cudaSuccess) && rec != cudaSuccess) ? rec : st;
 }
-std::optional<cudaError_t> launch_wide_rows(const RowLaunchContext& ctx) {
-    if (ctx.count > M80)
-        return compact_status(launch_rows<M160, 3, M160, Fp8SplitConsumerJob<M160>>(ctx));
-    if (ctx.count > M40)
-        return compact_status(launch_rows<M80, 4, M80, Fp8SplitConsumerJob<M80>>(ctx));
-    if (gate_up_shape(ctx.projections, ctx.target_count, ctx.in_width, IW))
-        return launch_rows<64, mlp_slots, M40>(ctx);
-    if (!gate_up_shape(ctx.projections, ctx.target_count, ctx.in_width, LIW)) {
+OptErr launch_wide_rows(const RowLaunchContext& c) {
+    if (c.count > M80)
+        return compact_status(launch_rows<M160, 3, M160, Fp8SplitConsumerJob<M160>>(c));
+    if (c.count > M40)
+        return compact_status(launch_rows<M80, 4, M80, Fp8SplitConsumerJob<M80>>(c));
+    if (gate_up_shape(c.projs, c.nt, c.iw, IW))
+        return launch_rows<64, mlp_slots, M40>(c);
+    if (!gate_up_shape(c.projs, c.nt, c.iw, LIW)) {
         if (const auto p = cudaGetLastError(); p != cudaSuccess)
             return p;
-        if (auto pk = compact_status(launch_rows<m40_cols, 4, M40>(ctx)))
+        if (auto pk = compact_status(launch_rows<m40_cols, 4, M40>(c)))
             return pk;
     }
-    return launch_rows<64, stages, M40>(ctx);
+    return launch_rows<64, stages, M40>(c);
 }
-std::optional<cudaError_t> launch_mlp_narrow_rows(const RowLaunchContext& ctx) {
-    if (ctx.count == text_fp8_max_batch)
-        if (auto p = launch_rows<ST, mlp_slots, text_fp8_max_batch>(ctx))
+OptErr launch_narrow_rows(const RowLaunchContext& c) {
+    if (gate_up_shape(c.projs, c.nt, c.iw, IW)) {
+        OptErr p;
+        if (c.count == text_fp8_max_batch)
+            p = launch_rows<ST, mlp_slots, text_fp8_max_batch>(c);
+        else if (c.count == M10)
+            p = launch_rows<m10_cols, mlp_slots, M10>(c);
+        else if (c.count == 15)
+            p = launch_rows<16, mlp_slots, 16>(c);
+        if (p)
             return p;
-    if (ctx.count == M10)
-        if (auto p = launch_rows<m10_cols, mlp_slots, M10>(ctx))
-            return p;
-    if (ctx.count == 15)
-        if (auto p = launch_rows<16, mlp_slots, 16>(ctx))
-            return p;
-    return std::nullopt;
-}
-std::optional<cudaError_t> launch_narrow_rows(const RowLaunchContext& ctx) {
-    const auto* tgts = ctx.projections;
-    const int n = ctx.target_count;
-    const int iw = ctx.in_width;
-    const int count = ctx.count;
-    if (gate_up_shape(tgts, n, iw, IW))
-        if (auto p = launch_mlp_narrow_rows(ctx))
-            return p;
-    if (count <= text_fp8_max_batch)
-        return launch_rows<ST, stages, text_fp8_max_batch>(ctx);
-    if (count <= ST)
-        return launch_rows<ST, stages, ST>(ctx);
-    if (count == M10 && !gate_up_shape(tgts, n, iw, LIW) &&
-        std::all_of(tgts, tgts + n,
+    }
+    if (c.count <= text_fp8_max_batch)
+        return launch_rows<ST, stages, text_fp8_max_batch>(c);
+    if (c.count <= ST)
+        return launch_rows<ST, stages, ST>(c);
+    if (c.count == M10 && !gate_up_shape(c.projs, c.nt, c.iw, LIW) &&
+        std::all_of(c.projs, c.projs + c.nt,
                     [](const auto& p) { return p.out_width > 0 && p.out_width % G == 0; }))
-        if (auto p = launch_rows<m10_cols, stages, M10>(ctx))
+        if (auto p = launch_rows<m10_cols, stages, M10>(c))
             return p;
-    if (count <= 16)
-        return launch_rows<16, stages, 16>(ctx);
-    if (count >= 16 && count <= 32 &&
-        (gate_up_shape(tgts, n, iw, LIW) || gate_up_shape(tgts, n, iw, IW)))
-        return launch_rows<32, mlp_slots, MAXR>(ctx);
-    return launch_rows<32, stages, MAXR>(ctx);
+    if (c.count <= 16)
+        return launch_rows<16, stages, 16>(c);
+    const bool mlp = c.count <= 32 && (gate_up_shape(c.projs, c.nt, c.iw, LIW) ||
+                                       gate_up_shape(c.projs, c.nt, c.iw, IW));
+    return mlp ? launch_rows<32, mlp_slots, MAXR>(c) : launch_rows<32, stages, MAXR>(c);
 }
-int select_decode_cols(int rows) {
-    if (rows <= ST)
-        return ST;
-    if (rows <= 16)
-        return 16;
-    return rows <= 32 ? 32 : tile_cols;
-}
-const void* select_decode_kernel(int cols) {
+const void* select_decode_kernel(int cols, bool sp) {
+    if (sp)
+        return cols == 16 ? fptr(fp8_decode<16, mlp_slots>) : fptr(fp8_decode<32, mlp_slots>);
     if (cols == ST)
         return fptr(fp8_decode<ST>);
     if (cols == 16)
@@ -594,53 +573,47 @@ const void* select_decode_kernel(int cols) {
     return cols == 32 ? fptr(fp8_decode<32>) : fptr(fp8_decode<tile_cols>);
 }
 }
-std::optional<cudaError_t>
-try_text_fp8_decode_sm100_rows(const TextFp8DecodeTarget* projections, int target_count,
-                               const std::uint8_t* packed_values, int in_width,
-                               const TextFp8Projection* rows, int count, cudaStream_t stream) {
+OptErr try_text_fp8_decode_sm100_rows(const TextFp8DecodeTarget* projs, int nt,
+                                      const std::uint8_t* pv, int iw, const TextFp8Projection* rows,
+                                      int count, CuSt st) {
     const bool compact = count > M40;
     if (compact)
         if (const auto p = cudaGetLastError(); p != cudaSuccess)
             return p;
-    const TextFp8ActivationView input{packed_values, nullptr};
+    const TextFp8ActivationView in{pv, nullptr};
     if (count < 2 || (count > MAXR && !target_fp8_wide_rows(count)) ||
-        !supported_targets(projections, target_count, in_width, input))
+        !supported_targets(projs, nt, iw, in))
         return std::nullopt;
     LaunchTarget tgt{};
-    if (auto prep = prepare_launch(stream, tgt); !prep || *prep != cudaSuccess) {
+    if (auto prep = prepare_launch(st, tgt); !prep || *prep != cudaSuccess) {
         if (!compact)
             return prep;
         const auto s = compact_status(prep);
         return !prep && s == cudaErrorNotSupported ? std::nullopt : s;
     }
-    const RowLaunchContext ctx{
-        &tgt, projections, target_count, input, in_width, rows, count, stream,
-    };
+    const RowLaunchContext ctx{&tgt, projs, rows, in, st, nt, iw, count};
     return count > MAXR ? launch_wide_rows(ctx) : launch_narrow_rows(ctx);
 }
-std::optional<cudaError_t> try_target_fp8_gate_up(const TextFp8DecodeTarget (&targets)[2],
-                                                  int in_width,
-                                                  TargetFp8GateActivations activations,
-                                                  cudaStream_t stream) {
-    const auto& [inputs, quantized] = activations;
-    const TextFp8ActivationView input{inputs[0].values, nullptr};
-    if (!gate_up_shape(targets, 2, in_width, LIW) || (input.values == nullptr) ||
-        !supported_targets(targets, 2, in_width, input) || (targets[0].weight == nullptr) ||
-        (targets[0].weight_scales == nullptr) || (targets[1].weight == nullptr) ||
-        (targets[1].weight_scales == nullptr))
+OptErr try_target_fp8_gate_up(const TextFp8DecodeTarget (&tgts)[2], int iw,
+                              TargetFp8GateActivations act, CuSt st) {
+    const auto& [ins, q] = act;
+    const TextFp8ActivationView in{ins[0].values, nullptr};
+    if (!gate_up_shape(tgts, 2, iw, LIW) || (in.values == nullptr) ||
+        !supported_targets(tgts, 2, iw, in) || (tgts[0].weight == nullptr) ||
+        (tgts[0].weight_scales == nullptr) || (tgts[1].weight == nullptr) ||
+        (tgts[1].weight_scales == nullptr))
         return std::nullopt;
     Fp8GateUpJob job{};
     for (int r = 0; r < M10; ++r) {
-        const auto& a = inputs[r];
-        if (a.values != input.values + (static_cast<pd>(r) * in_width) || (a.scales == nullptr) ||
-            (quantized[r].values == nullptr) || (quantized[r].scales == nullptr) ||
-            !aligned16(quantized[r].values))
+        const auto& a = ins[r];
+        if (a.values != in.values + (static_cast<pd>(r) * iw) || (a.scales == nullptr) ||
+            (q[r].values == nullptr) || (q[r].scales == nullptr) || !aligned16(q[r].values))
             return std::nullopt;
         job.scales[r] = a.scales;
-        job.quantized[r] = quantized[r];
+        job.quantized[r] = q[r];
     }
     LaunchTarget tgt{};
-    if (auto ready = prepare_launch(stream, tgt); !ready || *ready != cudaSuccess)
+    if (auto ready = prepare_launch(st, tgt); !ready || *ready != cudaSuccess)
         return ready;
     constexpr int tiles = LIW / tile_rows;
     constexpr int groups = H / G;
@@ -649,55 +622,53 @@ std::optional<cudaError_t> try_target_fp8_gate_up(const TextFp8DecodeTarget (&ta
         return s;
     if (plan.splits != 1)
         return std::nullopt;
-    const auto* kernel = fptr(fp8_decode<m10_cols, stages, Fp8GateUpJob>);
+    const auto* k = fptr(fp8_decode<m10_cols, stages, Fp8GateUpJob>);
     constexpr int shared = (stages * stage_bytes<m10_cols>)+(groups * scale_bytes<m10_cols>);
-    if (const auto sup = prepare_gate_cluster(kernel, tgt, {tiles, shared});
-        !sup || *sup != cudaSuccess)
+    if (const auto sup = prepare_gate_cluster(k, tgt, {tiles, shared}); !sup || *sup != cudaSuccess)
         return sup;
     int blocks = 0;
-    if (auto e = encode_job(tgt, targets, 2, input, in_width, M10, m10_cols, job, blocks);
+    if (auto e = encode_job(tgt, tgts, 2, in, iw, M10, m10_cols, job, blocks);
         !e || *e != cudaSuccess)
         return e;
     void* args[] = {&job};
-    return launch_split(kernel, dim3(gate_cl, tiles, 1), shared, args, stream, gate_cl);
+    return launch_split(k, dim3(gate_cl, tiles, 1), shared, args, st, gate_cl);
 }
-std::optional<cudaError_t> try_text_fp8_decode_sm100(const TextFp8DecodeTarget* targets, int count,
-                                                     TextFp8ActivationView input, int in_width,
-                                                     int rows, cudaStream_t stream) {
-    if (!supported_targets(targets, count, in_width, input))
+OptErr try_text_fp8_decode_sm100(const TextFp8DecodeTarget* tgts, int cnt, TextFp8ActivationView in,
+                                 int iw, int rows, CuSt st) {
+    if (!supported_targets(tgts, cnt, iw, in))
         return std::nullopt;
     LaunchTarget tgt{};
-    if (auto prep = prepare_launch(stream, tgt); !prep || *prep != cudaSuccess)
+    if (auto prep = prepare_launch(st, tgt); !prep || *prep != cudaSuccess)
         return prep;
-    const int cols = select_decode_cols(rows);
+    int cols = tile_cols;
+    if (rows <= ST)
+        cols = ST;
+    else if (rows <= 16)
+        cols = 16;
+    else if (rows <= 32)
+        cols = 32;
     Fp8Job job{};
     int blocks = 0;
-    if (auto e = encode_job(tgt, targets, count, input, in_width, rows, cols, job, blocks);
+    if (auto e = encode_job(tgt, tgts, cnt, in, iw, rows, cols, job, blocks);
         !e || *e != cudaSuccess)
         return e;
-    const void* fk = fptr(fp8_decode<tile_cols>);
     SplitPlan plan{};
     if (const auto s = plan_fp8_splits(tgt, blocks, job.groups, plan); s != cudaSuccess)
         return s;
     if (plan.splits == 0)
         return std::nullopt;
     const bool sp = rows >= 16 && rows <= 32 &&
-                    (gate_up_shape(targets, count, in_width, LIW) ||
-                     gate_up_shape(targets, count, in_width, IW));
-    const void* kernel = select_decode_kernel(cols);
-    if (sp)
-        kernel = cols == 16 ? fptr(fp8_decode<16, mlp_slots>) : fptr(fp8_decode<32, mlp_slots>);
-    if (kernel != fk) {
-        int limit = 0;
-        if (const auto s = configure(kernel, tgt.device, limit); s != cudaSuccess)
+                    (gate_up_shape(tgts, cnt, iw, LIW) || gate_up_shape(tgts, cnt, iw, IW));
+    const void* k = select_decode_kernel(cols, sp);
+    if (int limit = 0; k != fptr(fp8_decode<tile_cols>))
+        if (const auto s = configure(k, tgt.device, limit); s != cudaSuccess)
             return s;
-    }
     const int slots = sp ? mlp_slots : stages;
     const int sh =
         (slots * (weight_bytes + (cols * 128))) +
         ((((job.groups - 1) / plan.splits) + 1) * (cols + 1) * static_cast<int>(sizeof(float)));
     void* args[] = {&job};
-    return launch_split(kernel, dim3(plan.splits, blocks, ((rows - 1) / cols) + 1), sh, args,
-                        stream, plan.splits);
+    return launch_split(k, dim3(plan.splits, blocks, ((rows - 1) / cols) + 1), sh, args, st,
+                        plan.splits);
 }
 }

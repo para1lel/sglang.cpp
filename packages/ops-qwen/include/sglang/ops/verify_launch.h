@@ -1,50 +1,72 @@
 #pragma once
 #include "sglang/decoder_cuda.cuh"
-#include "sglang/ops/sm100/verify_records.h"
 namespace sglang::decoder {
-bool cache_covers(Mxfp8KvCache cache, Mxfp8PageTable pages, std::int64_t token_count);
-cudaError_t target_short_split_gqa(const PagedDecodeLane* lanes, int n, cudaStream_t stream);
-cudaError_t target_short_split_gqa(const BoundPagedDecodeLane* lanes, int n, int kvh,
-                                   cudaStream_t stream);
-static_assert(target_split_eager_max_rows == SGLANG_OPS_QWEN_GQA_VERIFY_EAGER_ROWS);
-static_assert(sm100_verify_max_rows == SGLANG_OPS_QWEN_GQA_VERIFY_GRAPH_ROWS);
-static_assert(sm100_draft_rows == SGLANG_OPS_QWEN_DRAFT_RMS_ROWS);
-cudaError_t gqa_verify_preprocess(
-    const GqaVerifyRows<GqaVerifyPreprocessRow, target_split_eager_max_rows>& batch, int n,
-    const Bf16* qn, const Bf16* kn, cudaStream_t stream, GqaGeometry geometry = gqa_full_geometry);
-cudaError_t
-gqa_verify_preprocess(const GqaVerifyRows<GqaVerifyPreprocessRow, sm100_verify_max_rows>& batch,
-                      int n, const Bf16* qn, const Bf16* kn, cudaStream_t stream,
-                      GqaGeometry geometry = gqa_full_geometry);
-cudaError_t
-gqa_verify_append(const GqaVerifyRows<GqaVerifyAppendRow, target_split_eager_max_rows>& batch,
-                  int n, cudaStream_t stream);
-cudaError_t gqa_verify_append(const GqaVerifyRows<GqaVerifyAppendRow, sm100_verify_max_rows>& batch,
-                              int n, cudaStream_t stream);
-cudaError_t
-gqa_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, target_split_eager_max_rows>& batch,
-                    int n, cudaStream_t stream, GqaGeometry geometry = gqa_full_geometry);
-cudaError_t gqa_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, sm100_verify_max_rows>& batch,
-                                int n, cudaStream_t stream,
-                                GqaGeometry geometry = gqa_full_geometry);
-cudaError_t gqa_verify_preprocess_bound(
-    const GqaVerifyRows<GqaVerifyPreprocessRow, sm100_verify_max_rows>& batch, int rows,
-    const int* rotary, GqaGeometry geometry, const Bf16* qn, const Bf16* kn, cudaStream_t stream);
-cudaError_t
-gqa_verify_append_bound(const GqaVerifyRows<GqaVerifyAppendRow, sm100_verify_max_rows>& batch,
-                        const PagedDecodeLane* reads, int rows, int kvh, cudaStream_t stream);
-cudaError_t normalize_draft_inputs(DraftRmsInputRows rows, const Bf16* ew, const Bf16* hw, int n,
-                                   cudaStream_t stream);
-cudaError_t normalize_draft_output(const DraftRmsRows& rows, const Bf16* weight, int n,
-                                   cudaStream_t stream);
-cudaError_t draft_verify_preprocess_keys(const GqaVerifyRows<GqaVerifyPreprocessRow>& batch, int n,
-                                         const Bf16* kn, cudaStream_t stream,
-                                         GqaGeometry geometry = gqa_full_geometry);
-inline constexpr int tc_vocab_rows = 20;
-inline constexpr int tc_vocab_wide_rows = 2 * tc_vocab_rows;
-inline constexpr int tc_vocab_narrow_rows = 5;
-inline constexpr int tc_vocab_short_rows = 2 * tc_vocab_narrow_rows;
-static_assert(tc_vocab_wide_rows == SGLANG_OPS_QWEN_TC_VOCAB_RMS_ROWS);
-cudaError_t pack_tc_vocab_rms(const TcVocabRmsRows& rows, const __nv_bfloat16* weight,
-                              __nv_bfloat16* pk, cudaStream_t stream);
+inline constexpr int tc_vocab_rows = 20, tc_vocab_wide_rows = 2 * tc_vocab_rows,
+                     tc_vocab_narrow_rows = 5, tc_vocab_short_rows = 2 * tc_vocab_narrow_rows;
+struct GqaVerifyPreprocessRow {
+    const Bf16 *q_gate, *keys;
+    Bf16 *rope_queries, *rope_keys;
+    int32_t position;
+};
+struct GqaVerifyAppendRow {
+    Mxfp8KvCache cache;
+    Mxfp8PageTable pages{};
+    const Bf16 *keys = nullptr, *values = nullptr;
+    int32_t position = 0;
+};
+struct GqaVerifyGateRow {
+    const Bf16* q_gate;
+    Bf16* attention;
+};
+template <typename Row, int Capacity = target_split_eager_max_rows> struct GqaVerifyRows {
+    Row rows[Capacity]{};
+};
+template <int C = target_split_eager_max_rows>
+using GqaPrepR = GqaVerifyRows<GqaVerifyPreprocessRow, C>;
+template <int C = target_split_eager_max_rows> using GqaAppR = GqaVerifyRows<GqaVerifyAppendRow, C>;
+template <int C = target_split_eager_max_rows> using GqaGateR = GqaVerifyRows<GqaVerifyGateRow, C>;
+struct DraftRmsRow {
+    const Bf16 *branch, *residual;
+    Bf16* output;
+};
+struct DraftRmsRows {
+    DraftRmsRow rows[sm100_draft_rows]{};
+};
+struct DraftRmsInputRows {
+    const DraftRmsRows *embeddings, *hidden;
+};
+struct TcVocabRmsRow {
+    const Bf16 *branch, *residual;
+    Bf16* normalized;
+};
+struct TcVocabRmsRows {
+    using Row = TcVocabRmsRow;
+    TcVocabRmsRow rows[tc_vocab_wide_rows]{};
+};
+struct TcVocabRow {
+    const Bf16* input;
+    TextLogitCandidate* winner;
+};
+bool cache_covers(Mxfp8KvCache c, Mxfp8PageTable p, std::int64_t tok);
+CuErr target_short_split_gqa(const PagedDecodeLane* l, int n, CuSt s);
+CuErr target_short_split_gqa(const BoundPagedDecodeLane* l, int n, int kvh, CuSt s);
+CuErr gqa_verify_preprocess(const GqaPrepR<>& b, int n, const Bf16* qn, const Bf16* kn, CuSt s,
+                            GqaGeometry g = gqa_full_geometry);
+CuErr gqa_verify_preprocess(const GqaPrepR<sm100_verify_max_rows>& b, int n, const Bf16* qn,
+                            const Bf16* kn, CuSt s, GqaGeometry g = gqa_full_geometry);
+CuErr gqa_verify_append(const GqaAppR<>& b, int n, CuSt s);
+CuErr gqa_verify_append(const GqaAppR<sm100_verify_max_rows>& b, int n, CuSt s);
+CuErr gqa_verify_postgate(const GqaGateR<>& b, int n, CuSt s, GqaGeometry g = gqa_full_geometry);
+CuErr gqa_verify_postgate(const GqaGateR<sm100_verify_max_rows>& b, int n, CuSt s,
+                          GqaGeometry g = gqa_full_geometry);
+CuErr gqa_verify_preprocess_bound(const GqaPrepR<sm100_verify_max_rows>& b, int rows,
+                                  const int* rot, GqaGeometry g, const Bf16* qn, const Bf16* kn,
+                                  CuSt s);
+CuErr gqa_verify_append_bound(const GqaAppR<sm100_verify_max_rows>& b, const PagedDecodeLane* r,
+                              int rows, int kvh, CuSt s);
+CuErr normalize_draft_inputs(DraftRmsInputRows r, const Bf16* ew, const Bf16* hw, int n, CuSt s);
+CuErr normalize_draft_output(const DraftRmsRows& r, const Bf16* w, int n, CuSt s);
+CuErr draft_verify_preprocess_keys(const GqaPrepR<>& b, int n, const Bf16* kn, CuSt s,
+                                   GqaGeometry g = gqa_full_geometry);
+CuErr pack_tc_vocab_rms(const TcVocabRmsRows& r, const Bf16* w, Bf16* pk, CuSt s);
 }

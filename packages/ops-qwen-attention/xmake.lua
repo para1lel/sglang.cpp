@@ -57,7 +57,6 @@ target("sglang_ops_qwen_attention_kernels")
     add_cuda_device_lto("100", {
         "src/mxfp8_gqa.cu",
         "src/mxfp8_gqa_prefill.cu",
-        "src/text_attention_gqa.cu",
         "src/text/gqa/draft_attention.cu",
         "src/text/gqa/ordered_prefill.cu",
     })

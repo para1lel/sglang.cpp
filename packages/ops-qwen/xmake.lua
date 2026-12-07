@@ -63,7 +63,6 @@ target("sglang_ops_qwen_kernels")
     add_files("src/vision/attention.cu", "src/text/gdn_chunk.cu", "src/text/gdn_replay_ssm.cu")
     add_cuda_device_lto("100", {
         "src/text_normalization.cu",
-        "src/text_decode_bandwidth.cu",
         "src/text_ops.cu",
         "src/text/fp8_projection.cu",
         "src/text/gdn_prefill.cu",

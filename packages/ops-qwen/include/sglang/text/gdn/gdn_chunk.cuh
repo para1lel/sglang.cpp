@@ -7,24 +7,18 @@ struct Checkpoints {
     TextGdnPrefillCheckpoint values[text_gdn_max_prefill_checkpoints];
 };
 struct SegmentExtent {
-    int count;
-    int max_rows;
+    int count, max_rows;
 };
 struct SegmentCheckpoints {
     Checkpoints values[decoder::max_gdn_prefill_segments];
 };
 }
 namespace sglang::gdn_chunk {
-using Bf16 = __nv_bfloat16;
-constexpr int tile = 16;
-constexpr int rows = 32;
-constexpr int min_count = 128;
+using Bf16 = CuBf16;
+constexpr int tile = 16, rows = 32, min_count = 128;
 struct alignas(32) Matrices {
-    Bf16 inverse[rows * rows];
-    Bf16 scores[rows * rows];
-    float initial[rows];
-    float tail[rows];
-    float beta[rows];
+    Bf16 inverse[rows * rows], scores[rows * rows];
+    float initial[rows], tail[rows], beta[rows];
 };
 struct Segment {
     int count;
@@ -39,17 +33,12 @@ struct Segments {
 };
 using gdn_prefill::SegmentCheckpoints;
 struct Launch {
-    const void* prepare;
-    const void* recurrent;
-    int shared_heads;
-    int value_tiles;
-    int threads;
-    int shared_bytes;
+    const void *prepare, *recurrent;
+    int shared_heads, value_tiles, threads, shared_bytes;
 };
-template <typename S = GdnFull> bool eligible(int count, const void* scratch, std::size_t bytes);
+template <typename S = GdnFull> bool eligible(int count, const void* sc, std::size_t b);
+template <typename S> CuErr configure(Launch& l, bool grouped, bool stage_v, bool cp);
 template <typename S>
-cudaError_t configure(Launch& launch, bool grouped, bool stage_values, bool cp);
-template <typename S>
-cudaError_t launch(Segments& segs, gdn_prefill::SegmentExtent extent, const Launch& kernels,
-                   cudaStream_t stream, SegmentCheckpoints* cp);
+CuErr launch(Segments& segs, gdn_prefill::SegmentExtent e, const Launch& k, CuSt s,
+             SegmentCheckpoints* cp);
 }

@@ -1,27 +1,15 @@
 #include "sglang/text/gdn/replay_ssm.h"
 #include "sglang/text/gdn_local.h"
-#include <cstddef>
-#include <cstdint>
-#include <cuda_runtime.h>
 #include <type_traits>
 namespace sglang::gdn_replay_ssm {
 namespace {
 using bf16 = __nv_bfloat16;
 using up = std::uintptr_t;
-constexpr int W = 32, D = text_gdn_head_dim, T = text_gdn_history_taps;
-constexpr int DR = text_gdn_max_verify_rows, MC = window + DR - 1, KP = D / W;
-constexpr int VW = 8, VPW = 4, TV = VW * VPW, TI = D / TV, FW = 4;
+constexpr int W = 32, D = text_gdn_head_dim, T = text_gdn_history_taps,
+              DR = text_gdn_max_verify_rows, MC = window + DR - 1, KP = D / W, VW = 8, VPW = 4,
+              TV = VW * VPW, TI = D / TV, FW = 4;
 constexpr float EPS = 1.0e-6F, QS = 0.08838834764831845F;
-static_assert(D == 128 && DR == 5 && MC + DR == capacity);
-static_assert(VPW % 2 == 0 && DR * TV <= VW * W);
-static_assert(sizeof(Cursor) == 12 && alignof(Cursor) == 4);
-static_assert(sizeof(State) == 56 && alignof(State) == 8 && offsetof(State, cursor) == 48);
-static_assert(sizeof(Lane) == 120 && alignof(Lane) == 8);
-static_assert(offsetof(Lane, inputs) == 56 && offsetof(Lane, rows) == 112 &&
-              offsetof(Lane, commit_all) == 116 && sizeof(bool) == 1);
-static_assert(sizeof(Lanes) == 1920 && alignof(Lanes) == 8);
-static_assert(std::is_trivially_copyable_v<Cursor> && std::is_trivially_copyable_v<State> &&
-              std::is_trivially_copyable_v<Lane> && std::is_trivially_copyable_v<Lanes>);
+static_assert(D == 128 && DR == 5 && MC + DR == capacity && VPW % 2 == 0 && DR * TV <= VW * W);
 struct SingleLane {
     Lane job;
     const State* dev_state;
@@ -42,9 +30,6 @@ struct HistCols {
 };
 struct DraftRes {
     float upd[VPW], obs[VPW];
-};
-struct FixedAcc {
-    int rows;
 };
 template <int N> __device__ void warp_sum_vals(float (&v)[N]) {
     for (int off = W / 2; off != 0; off /= 2) {
@@ -449,26 +434,22 @@ __global__ void finish(const __grid_constant__ Jobs jobs, int mr, const bf16* no
         *j.state.cursor = c;
     }
 }
-__device__ int acc_cnt(FixedAcc a, [[maybe_unused]] int i) {
-    return a.rows;
-}
-__device__ int acc_cnt(const int* a, int i) {
-    return a[i];
-}
-__device__ Cursor* get_cur(Cursor* c, int i) {
-    return c + i;
-}
-__device__ Cursor* get_cur(const Lane* j, int i) {
-    return j[i].state.cursor;
-}
 template <typename Jobs, typename Cnt> __global__ void accept(Jobs jobs, Cnt acc, int cnt) {
     const int i = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
     if (i >= cnt)
         return;
-    auto* c = get_cur(jobs, i);
+    Cursor* c = nullptr;
+    if constexpr (std::is_same_v<Jobs, Cursor*>)
+        c = jobs + i;
+    else
+        c = jobs[i].state.cursor;
     if (!c)
         return;
-    const int rows = acc_cnt(acc, i);
+    int rows = 0;
+    if constexpr (std::is_same_v<Cnt, int>)
+        rows = acc;
+    else
+        rows = acc[i];
     if (const auto cur = *c; rows >= 0 && rows <= cur.pending) {
         c->committed = cur.committed + rows;
         c->pending = 0;
@@ -517,7 +498,7 @@ __global__ void reset_materialized(Cursor* c, int bnd) {
         *c = {};
 }
 template <typename S, int R, typename Jobs>
-cudaError_t launch_k(Jobs jobs, int cnt, int mr, TextGdnWeights w, cudaStream_t st) {
+CuErr launch_k(Jobs jobs, int cnt, int mr, TextGdnWeights w, CuSt st) {
     convolve<S, R><<<dim3((S::qk_width + S::value_width) / D, 1, cnt), 2 * D, 0, st>>>(
         jobs, mr, w.convolution);
     if (const auto s = cudaPeekAtLastError(); s != cudaSuccess)
@@ -536,7 +517,7 @@ cudaError_t launch_k(Jobs jobs, int cnt, int mr, TextGdnWeights w, cudaStream_t 
     return cudaPeekAtLastError();
 }
 template <typename Jobs>
-cudaError_t launch_sh(bool loc, Jobs jobs, int cnt, int mr, TextGdnWeights w, cudaStream_t st) {
+CuErr launch_sh(bool loc, Jobs jobs, int cnt, int mr, TextGdnWeights w, CuSt st) {
     if (!w.convolution || !w.a_log || !w.dt_bias || !w.norm)
         return cudaErrorInvalidValue;
     if (mr == 1)
@@ -545,8 +526,7 @@ cudaError_t launch_sh(bool loc, Jobs jobs, int cnt, int mr, TextGdnWeights w, cu
     return loc ? launch_k<GdnLocal, DR>(jobs, cnt, mr, w, st)
                : launch_k<GdnFull, DR>(jobs, cnt, mr, w, st);
 }
-template <typename S>
-cudaError_t enq_mat(State s, TextGdnState dst, int bnd, bool inp, cudaStream_t st) {
+template <typename S> CuErr enq_mat(State s, TextGdnState dst, int bnd, bool inp, CuSt st) {
     materialize_recurrent<S><<<S::value_heads * TI, VW * W, 0, st>>>(s, dst, bnd, inp);
     if (const auto r = cudaPeekAtLastError(); r != cudaSuccess)
         return r;
@@ -557,13 +537,12 @@ cudaError_t enq_mat(State s, TextGdnState dst, int bnd, bool inp, cudaStream_t s
     return cudaPeekAtLastError();
 }
 }
-cudaError_t launch(bool loc, Lane lane, TextGdnWeights w, cudaStream_t st, const State* dev) {
+CuErr launch(bool loc, Lane lane, TextGdnWeights w, CuSt st, const State* dev) {
     if (!valid_lane(lane, DR) || ((dev == nullptr) && !valid_state(lane.state)))
         return cudaErrorInvalidValue;
     return launch_sh(loc, SingleLane{lane, dev}, 1, lane.rows, w, st);
 }
-cudaError_t launch(bool loc, const Lanes& lanes, int cnt, int mr, TextGdnWeights w,
-                   cudaStream_t st) {
+CuErr launch(bool loc, const Lanes& lanes, int cnt, int mr, TextGdnWeights w, CuSt st) {
     if (cnt <= 0 || cnt > max_packed_lanes || mr <= 0 || mr > DR)
         return cudaErrorInvalidValue;
     for (int i = 0; i < cnt; ++i)
@@ -571,25 +550,24 @@ cudaError_t launch(bool loc, const Lanes& lanes, int cnt, int mr, TextGdnWeights
             return cudaErrorInvalidValue;
     return launch_sh(loc, lanes, cnt, mr, w, st);
 }
-cudaError_t launch(bool loc, const Lane* lanes, int cnt, int mr, TextGdnWeights w,
-                   cudaStream_t st) {
+CuErr launch(bool loc, const Lane* lanes, int cnt, int mr, TextGdnWeights w, CuSt st) {
     if ((lanes == nullptr) || cnt <= 0 || cnt > max_device_lanes || mr <= 0 || mr > DR)
         return cudaErrorInvalidValue;
     return launch_sh(loc, lanes, cnt, mr, w, st);
 }
-cudaError_t commit(Cursor* cursors, int layers, int acc, cudaStream_t st) {
+CuErr commit(Cursor* cursors, int layers, int acc, CuSt st) {
     if ((cursors == nullptr) || layers <= 0 || acc < 0 || acc > DR)
         return cudaErrorInvalidValue;
-    accept<<<1 + ((layers - 1) / 128), 128, 0, st>>>(cursors, FixedAcc{acc}, layers);
+    accept<<<1 + ((layers - 1) / 128), 128, 0, st>>>(cursors, acc, layers);
     return cudaPeekAtLastError();
 }
-cudaError_t commit(const Lane* lanes, const int* acc, int cnt, cudaStream_t st) {
+CuErr commit(const Lane* lanes, const int* acc, int cnt, CuSt st) {
     if ((lanes == nullptr) || (acc == nullptr) || cnt <= 0 || cnt > max_device_lanes)
         return cudaErrorInvalidValue;
     accept<<<1 + ((cnt - 1) / 128), 128, 0, st>>>(lanes, acc, cnt);
     return cudaPeekAtLastError();
 }
-cudaError_t materialize(bool loc, State s, TextGdnState dst, cudaStream_t st, int bnd) {
+CuErr materialize(bool loc, State s, TextGdnState dst, CuSt st, int bnd) {
     if (!valid_state(s) || (dst.history == nullptr) || (dst.recurrent == nullptr) || bnd < -1 ||
         bnd > MC)
         return cudaErrorInvalidValue;

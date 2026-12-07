@@ -102,9 +102,8 @@ CUresult encode_gate_map(const LaunchTarget& t, CUtensorMap& m, const Bf16* d, i
         CU_TENSOR_MAP_L2_PROMOTION_NONE);
 }
 template <int Ch>
-std::optional<cudaError_t>
-prefill_bf16_gdn_gates_sm100(const Bf16* wb, const Bf16* wa, const Bf16* in, int rows, Bf16* b,
-                             Bf16* a, void* scratch, std::size_t sb, cudaStream_t st) {
+OptErr prefill_bf16_gdn_gates_sm100(const Bf16* wb, const Bf16* wa, const Bf16* in, int rows,
+                                    Bf16* b, Bf16* a, void* scratch, std::size_t sb, CuSt st) {
     static_assert(Ch == text_gdn_value_heads || Ch == text_gdn_value_heads / 2);
     constexpr int gates = 2 * Ch;
     if (rows < MIN_R || rows > MAX_R)
@@ -120,9 +119,7 @@ prefill_bf16_gdn_gates_sm100(const Bf16* wb, const Bf16* wa, const Bf16* in, int
     const auto prep = prepare_launch(st, tgt);
     if (!prep) {
         const auto rec = cudaGetLastError();
-        return (rec == cudaSuccess || rec == cudaErrorNotSupported)
-                   ? std::nullopt
-                   : std::optional<cudaError_t>(rec);
+        return (rec == cudaSuccess || rec == cudaErrorNotSupported) ? std::nullopt : OptErr(rec);
     }
     if (*prep != cudaSuccess)
         return sh::take_launch_status(*prep);
@@ -150,17 +147,14 @@ prefill_bf16_gdn_gates_sm100(const Bf16* wb, const Bf16* wa, const Bf16* in, int
     return sh::take_launch_status(cudaGetLastError());
 }
 }
-std::optional<cudaError_t> try_prefill_bf16_gdn_gates_sm100(const Bf16* wb, const Bf16* wa,
-                                                            const Bf16* in, int rows, Bf16* b,
-                                                            Bf16* a, void* scratch, std::size_t sb,
-                                                            cudaStream_t st) {
+OptErr try_prefill_bf16_gdn_gates_sm100(const Bf16* wb, const Bf16* wa, const Bf16* in, int rows,
+                                        Bf16* b, Bf16* a, void* scratch, std::size_t sb, CuSt st) {
     return prefill_bf16_gdn_gates_sm100<text_gdn_value_heads>(wb, wa, in, rows, b, a, scratch, sb,
                                                               st);
 }
-std::optional<cudaError_t> try_prefill_bf16_gdn_gates_sm100_local(const Bf16* wb, const Bf16* wa,
-                                                                  const Bf16* in, int rows, Bf16* b,
-                                                                  Bf16* a, void* scratch,
-                                                                  std::size_t sb, cudaStream_t st) {
+OptErr try_prefill_bf16_gdn_gates_sm100_local(const Bf16* wb, const Bf16* wa, const Bf16* in,
+                                              int rows, Bf16* b, Bf16* a, void* scratch,
+                                              std::size_t sb, CuSt st) {
     return prefill_bf16_gdn_gates_sm100<text_gdn_value_heads / 2>(wb, wa, in, rows, b, a, scratch,
                                                                   sb, st);
 }

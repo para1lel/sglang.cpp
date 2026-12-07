@@ -184,44 +184,38 @@ __global__ void norm_kernel(const Bf16* in, Affine w, Bf16* out) {
             __fma_rn(v, __bfloat162float(w.weight[c]), __bfloat162float(w.bias[c]))));
     }
 }
+template <auto K, typename... A> void run(dim3 g, cudaStream_t st, const char* name, A... a) {
+    K<<<g, threads, 0, st>>>(a...);
+    check_launch(name);
+}
 }
 void positions(const Bf16* tbl, Bf16* out, Grid g, cudaStream_t st) {
-    position_kernel<<<blocks(g.rows * H), threads, 0, st>>>(tbl, out, g);
-    check_launch("vision positions");
+    run<position_kernel>(blocks(g.rows * H), st, "vision positions", tbl, out, g);
 }
 void make_rotary(float2* tbl, Grid g, cudaStream_t st) {
-    rotary_kernel<<<blocks(g.frame * RW), threads, 0, st>>>(tbl, g);
-    check_launch("vision make_rotary");
+    run<rotary_kernel>(blocks(g.frame * RW), st, "vision make_rotary", tbl, g);
 }
 void rotate(const Bf16* qkv, const float2* tbl, Bf16* qk, Grid g, cudaStream_t st) {
-    rotate_kernel<<<blocks(g.rows * 2 * H), threads, 0, st>>>(qkv, tbl, qk, g);
-    check_launch("vision rotate");
+    run<rotate_kernel>(blocks(g.rows * 2 * H), st, "vision rotate", qkv, tbl, qk, g);
 }
 void attend(const Bf16* qk, const Bf16* qkv, Bf16* ctx, Grid g, cudaStream_t st) {
-    attention_kernel<<<dim3(g.rows, heads), threads, 0, st>>>(qk, qkv, ctx, g.frame);
-    check_launch("vision attend");
+    run<attention_kernel>(dim3(g.rows, heads), st, "vision attend", qk, qkv, ctx, g.frame);
 }
 void cast_patches(const float* in, Bf16* out, int n, cudaStream_t st) {
-    cast_kernel<<<blocks(n), threads, 0, st>>>(in, out, n);
-    check_launch("vision cast_patches");
+    run<cast_kernel>(blocks(n), st, "vision cast_patches", in, out, n);
 }
 void linear(const Bf16* in, Affine w, Bf16* out, int rows, LinearWidths ws, cudaStream_t st) {
-    linear_kernel<<<dim3((ws.output + OPB - 1) / OPB, rows), threads, 0, st>>>(in, w, out, ws);
-    check_launch("vision linear");
+    run<linear_kernel>(dim3((ws.output + OPB - 1) / OPB, rows), st, "vision linear", in, w, out,
+                       ws);
 }
 void add(Bf16* dst, const Bf16* v, int n, cudaStream_t st) {
-    add_kernel<<<blocks(n), threads, 0, st>>>(dst, v, n);
-    check_launch("vision add");
+    run<add_kernel>(blocks(n), st, "vision add", dst, v, n);
 }
 void normalize(const Bf16* in, Affine w, Bf16* out, int rows, cudaStream_t st) {
-    norm_kernel<<<rows, threads, 0, st>>>(in, w, out);
-    check_launch("vision normalize");
+    run<norm_kernel>(rows, st, "vision normalize", in, w, out);
 }
 void gelu(Bf16* d, int n, bool approx, cudaStream_t st) {
-    if (approx)
-        gelu_kernel<true><<<blocks(n), threads, 0, st>>>(d, n);
-    else
-        gelu_kernel<false><<<blocks(n), threads, 0, st>>>(d, n);
-    check_launch("vision gelu");
+    approx ? run<gelu_kernel<true>>(blocks(n), st, "vision gelu", d, n)
+           : run<gelu_kernel<false>>(blocks(n), st, "vision gelu", d, n);
 }
 }

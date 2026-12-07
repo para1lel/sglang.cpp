@@ -1,60 +1,47 @@
 #pragma once
+#include "sglang/text_ops.h"
 #include <cstddef>
-#include <optional>
 #include <cuda.h>
 #include <cudaTypedefs.h>
-#include "sglang/ops/sm100/projection.h"
-#include "sglang/text_ops.h"
 namespace sglang {
-std::optional<cudaError_t> try_text_fp8_decode_sm100(const TextFp8DecodeTarget* targets, int count,
-                                                     TextFp8ActivationView input, int in_width,
-                                                     int rows, cudaStream_t stream);
-std::optional<cudaError_t>
-try_text_fp8_decode_sm100_rows(const TextFp8DecodeTarget* projections, int target_count,
-                               const std::uint8_t* packed_values, int in_width,
-                               const TextFp8Projection* rows, int count, cudaStream_t stream);
-std::optional<cudaError_t> try_text_bf16_decode_sm100(const __nv_bfloat16* weight,
-                                                      const __nv_bfloat16* x, int ow, int iw,
-                                                      int rows, __nv_bfloat16* output,
-                                                      cudaStream_t stream);
+OptErr try_text_fp8_decode_sm100(const TextFp8DecodeTarget* t, int cnt, TextFp8ActivationView in,
+                                 int iw, int rows, CuSt s);
+OptErr try_text_fp8_decode_sm100_rows(const TextFp8DecodeTarget* p, int nt, const std::uint8_t* pv,
+                                      int iw, const TextFp8Projection* r, int count, CuSt s);
+OptErr try_text_bf16_decode_sm100(const CuBf16* w, const CuBf16* x, int ow, int iw, int rows,
+                                  CuBf16* o, CuSt s);
 namespace decode_proj {
-using LaunchTarget = SglangOpsSm100LaunchTargetV1;
-std::optional<cudaError_t> prepare_launch(cudaStream_t stream, LaunchTarget& tgt);
-bool aligned16(const void* pointer);
-std::optional<cudaError_t> scatter_bf16_head(const __nv_bfloat16* weight, const __nv_bfloat16* x,
-                                             int ow, int iw, int rows, __nv_bfloat16* const* output,
-                                             cudaStream_t stream);
+struct TensorEncoder;
+struct LaunchTarget {
+    int32_t device, sm_count;
+    const TensorEncoder* encoder;
+};
 struct SplitPlan {
-    int splits;
-    int shared_bytes;
+    int splits, shared_bytes;
 };
-cudaError_t configure(const void* kernel, int device, int& limit);
 struct GateClusterWork {
-    int clusters;
-    int shared_bytes;
+    int clusters, shared_bytes;
 };
-std::optional<cudaError_t> prepare_gate_cluster(const void* kernel, const LaunchTarget& tgt,
-                                                GateClusterWork work);
-cudaError_t plan_splits(const void* kernel, const LaunchTarget& tgt, int rb, int kb, int fx, int pb,
-                        SplitPlan& plan);
-std::optional<cudaError_t> prepare_bf16_single_split(const LaunchTarget& target, int rbs,
-                                                     int chunks);
-CUresult encode_map(const LaunchTarget& tgt, CUtensorMap& map, const void* data,
-                    CUtensorMapDataType type, int eb, int rows, int width, int br);
 struct TiledMapShape {
     CUtensorMapDataType type;
-    int element_bytes;
-    int rows;
-    int width;
-    int box_rows;
+    int element_bytes, rows, width, box_rows;
 };
-CUresult encode_tiled_map(PFN_cuTensorMapEncodeTiled_v12000 encode, CUtensorMap& map,
-                          const void* data, TiledMapShape shape, CUtensorMapL2promotion promotion);
-CUresult encode_tiled_map(const LaunchTarget& tgt, CUtensorMap& map, const void* data,
-                          TiledMapShape shape, CUtensorMapL2promotion promotion);
-cudaError_t launch_split(const void* kernel, dim3 grid, int shared_bytes, void** args,
-                         cudaStream_t stream, unsigned cluster);
-cudaError_t launch_split(const void* kernel, dim3 grid, int shared_bytes, void** args,
-                         cudaStream_t stream, unsigned cluster, dim3 blk);
+OptErr prepare_launch(CuSt s, LaunchTarget& tgt);
+bool aligned16(const void* p);
+OptErr scatter_bf16_head(const CuBf16* w, const CuBf16* x, int ow, int iw, int rows,
+                         CuBf16* const* o, CuSt s);
+CuErr configure(const void* k, int dev, int& limit);
+OptErr prepare_gate_cluster(const void* k, const LaunchTarget& tgt, GateClusterWork w);
+CuErr plan_splits(const void* k, const LaunchTarget& tgt, int rb, int kb, int fx, int pb,
+                  SplitPlan& plan);
+OptErr prepare_bf16_single_split(const LaunchTarget& tgt, int rbs, int chunks);
+CUresult encode_map(const LaunchTarget& tgt, CUtensorMap& m, const void* d, CUtensorMapDataType t,
+                    int eb, int rows, int w, int br);
+CUresult encode_tiled_map(PFN_cuTensorMapEncodeTiled_v12000 enc, CUtensorMap& m, const void* d,
+                          TiledMapShape sh, CUtensorMapL2promotion p);
+CUresult encode_tiled_map(const LaunchTarget& tgt, CUtensorMap& m, const void* d, TiledMapShape sh,
+                          CUtensorMapL2promotion p);
+CuErr launch_split(const void* k, dim3 g, int bytes, void** a, CuSt s, unsigned cl);
+CuErr launch_split(const void* k, dim3 g, int bytes, void** a, CuSt s, unsigned cl, dim3 b);
 }
 }

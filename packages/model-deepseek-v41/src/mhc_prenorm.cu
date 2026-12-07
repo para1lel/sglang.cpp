@@ -2,33 +2,50 @@
 #include "sglang/ops/deepseek_v41.h"
 #include <atomic>
 #include <cooperative_groups.h>
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <math_constants.h>
 #include <stdexcept>
 #include <string>
 namespace sglang::deepseek_v41 {
 namespace {
-constexpr int warp_size = 32, sinkhorn_iterations = 20, residual_width = hc_streams * hidden_width,
-              shifted_slices = 16, shifted_slice = hidden_width / shifted_slices,
-              shifted_warps = 10, shifted_steps = 8, shifted_tokens = 8,
-              shifted_chunks = shifted_slice / 8, shifted_threads = shifted_warps * warp_size,
-              shifted_parts = hc_coefficients + 2;
-constexpr float mix_epsilon = 1e-6F;
+using bf16 = __nv_bfloat16;
+using bf162 = __nv_bfloat162;
+namespace cg = cooperative_groups;
+template <class T, class U> __host__ __device__ constexpr T as(U x) noexcept {
+    return static_cast<T>(x);
+}
+constexpr int kWarp = 32, kThr = 256, kSink = 20, kResW = hc_streams * hidden_width, kSlices = 16,
+              kSlice = hidden_width / kSlices, kWarps = 10, kSteps = 8, kToks = 8,
+              kChunks = kSlice / 8, kThreads = kWarps * kWarp, kParts = hc_coefficients + 2,
+              kTileT = 4 * kThr, kTiles = (vocabulary + kTileT - 1) / kTileT, kWpb = kThr / kWarp,
+              kFragW = 8, kFragP = kFragW / 2, kFragR = 3, kRowW = kThr * kFragW,
+              kProjW = (hc_streams + 1) * hidden_width;
+constexpr unsigned kFull = 0xffffffffU;
+constexpr uint32_t kLocBit = 1U << 31;
+constexpr float kMixEps = 1e-6F, kInvSqrt = 0x1.c9f25cp-7F, kLog2E = 0x1.715476p+0F;
+constexpr double kCumErr = 0x1p-20;
+static_assert(kTiles <= kThr && vocabulary % 2 == 0 &&
+              sizeof(EngramPackedRow) == engram_row_width + engram_scale_width &&
+              hidden_width == 5120);
 __device__ uint32_t tf32(float v) {
     return (__float_as_uint(v) + 0x1000U) & 0xffffe000U;
 }
-__device__ uint32_t packed_pair(const __nv_bfloat16* p) {
+__device__ uint32_t packed_pair(const bf16* p) {
     return *reinterpret_cast<const uint32_t*>(p);
 }
-__device__ __forceinline__ float2 shifted_unpack(uint32_t packed) {
+__device__ __forceinline__ float2 shifted_unpack(uint32_t p) {
     float2 r;
-    asm("cvt.f32.bf16 %0, %1;" : "=f"(r.x) : "h"(static_cast<uint16_t>(packed)));
-    asm("cvt.f32.bf16 %0, %1;" : "=f"(r.y) : "h"(static_cast<uint16_t>(packed >> 16U)));
+    asm("cvt.f32.bf16 %0, %1;" : "=f"(r.x) : "h"(as<uint16_t>(p)));
+    asm("cvt.f32.bf16 %0, %1;" : "=f"(r.y) : "h"(as<uint16_t>(p >> 16U)));
     return r;
 }
-__device__ __forceinline__ float2 post_pair(const __nv_bfloat16* p) {
-    const auto* pair = reinterpret_cast<const __nv_bfloat162_raw*>(p);
-    return make_float2(__bfloat162float(__ushort_as_bfloat16(pair->x)),
-                       __bfloat162float(__ushort_as_bfloat16(pair->y)));
+__device__ __forceinline__ float2 post_pair(const bf16* p) {
+    const auto* q = reinterpret_cast<const __nv_bfloat162_raw*>(p);
+    return make_float2(__bfloat162float(__ushort_as_bfloat16(q->x)),
+                       __bfloat162float(__ushort_as_bfloat16(q->y)));
 }
 __device__ uint32_t packed_weight(const float* v, bool low) {
     const float a = __uint_as_float(tf32(v[0]));
@@ -37,8 +54,7 @@ __device__ uint32_t packed_weight(const float* v, bool low) {
     const auto hb = __float2bfloat16_rn(b);
     const auto pa = low ? __float2bfloat16_rn(a - __bfloat162float(ha)) : ha;
     const auto pb = low ? __float2bfloat16_rn(b - __bfloat162float(hb)) : hb;
-    return static_cast<uint32_t>(__bfloat16_as_ushort(pa)) |
-           (static_cast<uint32_t>(__bfloat16_as_ushort(pb)) << 16U);
+    return as<uint32_t>(__bfloat16_as_ushort(pa)) | (as<uint32_t>(__bfloat16_as_ushort(pb)) << 16U);
 }
 __device__ void shifted_mma(const uint32_t (&a)[4], const uint32_t (&b)[2], float (&acc)[4]) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -46,147 +62,131 @@ __device__ void shifted_mma(const uint32_t (&a)[4], const uint32_t (&b)[2], floa
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
-struct ShiftedTilePosition {
+struct ShiftedPos {
     int row, slice, thread;
 };
-__device__ __forceinline__ void load_shifted_post(MhcPrenormBatch batch,
-                                                  const __nv_bfloat16* branch, __nv_bfloat16* post,
-                                                  ShiftedTilePosition pos, __nv_bfloat16* tile) {
-    const int chunk_offset = pos.thread * 8;
-    const int col = (pos.slice * shifted_slice) + chunk_offset;
-    const auto* res = static_cast<const __nv_bfloat16*>(batch.residual) +
-                      static_cast<ptrdiff_t>(pos.row * residual_width) + col;
-    const auto* out = branch + static_cast<ptrdiff_t>(pos.row * hidden_width) + col;
-    const auto* mix = batch.previous + static_cast<ptrdiff_t>(pos.row * hc_coefficients);
-    auto* next = post + static_cast<ptrdiff_t>(pos.row * residual_width) + col;
+__device__ __forceinline__ void load_shifted_post(MhcPrenormBatch b, const bf16* branch, bf16* post,
+                                                  ShiftedPos pos, bf16* tile) {
+    const int coff = pos.thread * 8;
+    const int col = (pos.slice * kSlice) + coff;
+    const auto* res = as<const bf16*>(b.residual) + as<ptrdiff_t>(pos.row * kResW) + col;
+    const auto* out = branch + as<ptrdiff_t>(pos.row * hidden_width) + col;
+    const auto* mix = b.previous + as<ptrdiff_t>(pos.row * hc_coefficients);
+    auto* next = post + as<ptrdiff_t>(pos.row * kResW) + col;
 #pragma unroll
-    for (int pair = 0; pair < 8; pair += 2) {
+    for (int p = 0; p < 8; p += 2) {
         float2 vals[hc_streams];
 #pragma unroll
-        for (int src = 0; src < hc_streams; ++src)
-            vals[src] = post_pair(res + static_cast<ptrdiff_t>(src * hidden_width) + pair);
-        const auto bv = post_pair(out + pair);
+        for (int s = 0; s < hc_streams; ++s)
+            vals[s] = post_pair(res + as<ptrdiff_t>(s * hidden_width) + p);
+        const auto bv = post_pair(out + p);
 #pragma unroll
-        for (int dst = 0; dst < hc_streams; ++dst) {
-            const float w = mix[hc_streams + dst];
+        for (int d = 0; d < hc_streams; ++d) {
+            const float w = mix[hc_streams + d];
             float x = w * bv.x;
             float y = w * bv.y;
 #pragma unroll
-            for (int src = 0; src < hc_streams; ++src) {
-                const float c = mix[((2 + src) * hc_streams) + dst];
-                x = __fmaf_rn(c, vals[src].x, x);
-                y = __fmaf_rn(c, vals[src].y, y);
+            for (int s = 0; s < hc_streams; ++s) {
+                const float c = mix[((2 + s) * hc_streams) + d];
+                x = __fmaf_rn(c, vals[s].x, x), y = __fmaf_rn(c, vals[s].y, y);
             }
             const auto r = __floats2bfloat162_rn(x, y);
-            *reinterpret_cast<__nv_bfloat162*>(next + static_cast<ptrdiff_t>(dst * hidden_width) +
-                                               pair) = r;
-            *reinterpret_cast<__nv_bfloat162*>(tile + static_cast<ptrdiff_t>(dst * shifted_slice) +
-                                               chunk_offset + pair) = r;
+            *reinterpret_cast<bf162*>(next + as<ptrdiff_t>(d * hidden_width) + p) = r;
+            *reinterpret_cast<bf162*>(tile + as<ptrdiff_t>(d * kSlice) + coff + p) = r;
         }
     }
 }
 struct CollapseCtx {
     const float* pre;
-    __nv_bfloat16* out_in;
+    bf16* out_in;
     int chunk;
 };
-__device__ __forceinline__ void shifted_collapse(const __nv_bfloat16* tile_tok, CollapseCtx c,
+__device__ __forceinline__ void shifted_collapse(const bf16* tile_tok, CollapseCtx c,
                                                  float (&dst)[2]) {
-    float res_sq[2]{};
-    float col_sq[2]{};
+    float rsq[2]{};
+    float csq[2]{};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         float val = 0.F;
 #pragma unroll
         for (int s = 0; s < hc_streams; ++s) {
-            const float x = __bfloat162float(tile_tok[(s * shifted_slice) + (c.chunk * 8) + i]);
-            res_sq[i % 2] = __fmaf_rn(x, x, res_sq[i % 2]);
-            val = __fmaf_rn(c.pre[s], x, val);
+            const float x = __bfloat162float(tile_tok[(s * kSlice) + (c.chunk * 8) + i]);
+            rsq[i % 2] = __fmaf_rn(x, x, rsq[i % 2]), val = __fmaf_rn(c.pre[s], x, val);
         }
-        const auto word = __float2bfloat16_rn(val);
-        c.out_in[(c.chunk * 8) + i] = word;
-        const float r = __bfloat162float(word);
-        col_sq[i % 2] = __fmaf_rn(r, r, col_sq[i % 2]);
+        const auto wd = __float2bfloat16_rn(val);
+        c.out_in[(c.chunk * 8) + i] = wd;
+        const float r = __bfloat162float(wd);
+        csq[i % 2] = __fmaf_rn(r, r, csq[i % 2]);
     }
-    dst[0] = res_sq[0] + res_sq[1];
-    dst[1] = col_sq[0] + col_sq[1];
+    dst[0] = rsq[0] + rsq[1], dst[1] = csq[0] + csq[1];
 }
-template <bool fused_post>
-__device__ __forceinline__ void
-shifted_projection(MhcPrenormBatch batch, const float* weights, float* parts,
-                   __nv_bfloat16* collapsed_input, int first, int slice,
-                   const __nv_bfloat16* branch, __nv_bfloat16* post) {
-    __shared__ alignas(16) __nv_bfloat16 tile[shifted_tokens][hc_streams * shifted_slice];
-    __shared__ float sums[shifted_warps][hc_coefficients][shifted_tokens];
-    __shared__ float sq[shifted_tokens][shifted_chunks][2];
-    const int t = static_cast<int>(threadIdx.x);
-    const int start = slice * shifted_slice;
-    if constexpr (fused_post) {
-        load_shifted_post(batch, branch, post,
-                          {first + (t / shifted_chunks), slice, t % shifted_chunks},
-                          tile[t / shifted_chunks]);
+template <bool Fused>
+__device__ __forceinline__ void shifted_proj(MhcPrenormBatch b, const float* w, float* parts,
+                                             bf16* col_in, int first, int slice, const bf16* branch,
+                                             bf16* post) {
+    __shared__ alignas(16) bf16 tile[kToks][hc_streams * kSlice];
+    __shared__ float sums[kWarps][hc_coefficients][kToks], sq[kToks][kChunks][2];
+    const int t = as<int>(threadIdx.x);
+    const int start = slice * kSlice;
+    if constexpr (Fused) {
+        load_shifted_post(b, branch, post, {first + (t / kChunks), slice, t % kChunks},
+                          tile[t / kChunks]);
     } else {
-        const auto* res = static_cast<const __nv_bfloat16*>(batch.residual);
-        for (int i = t; i < shifted_tokens * hc_streams * shifted_chunks; i += shifted_threads) {
-            const int tok = i / (hc_streams * shifted_chunks);
-            const int word = (i % (hc_streams * shifted_chunks)) * 8;
-            const auto* src =
-                res + static_cast<ptrdiff_t>(min(first + tok, batch.rows - 1) * residual_width) +
-                static_cast<ptrdiff_t>((word / shifted_slice) * hidden_width) + start +
-                (word % shifted_slice);
-            *reinterpret_cast<uint4*>(tile[tok] + word) = *reinterpret_cast<const uint4*>(src);
+        const auto* res = as<const bf16*>(b.residual);
+        for (int i = t; i < kToks * hc_streams * kChunks; i += kThreads) {
+            const int tok = i / (hc_streams * kChunks);
+            const int wd = (i % (hc_streams * kChunks)) * 8;
+            const auto* src = res + as<ptrdiff_t>(min(first + tok, b.rows - 1) * kResW) +
+                              as<ptrdiff_t>((wd / kSlice) * hidden_width) + start + (wd % kSlice);
+            *reinterpret_cast<uint4*>(tile[tok] + wd) = *reinterpret_cast<const uint4*>(src);
         }
     }
     __syncthreads();
-    const int warp = t / warp_size;
-    const int group = (t % warp_size) / 4;
+    const int warp = t / kWarp;
+    const int grp = (t % kWarp) / 4;
     const int pair = t % 4;
     float acc[3][4]{};
 #pragma unroll
-    for (int step = 0; step < shifted_steps; ++step) {
-        const int pos = (warp * 32) + ((step % 2) * 4) + (pair * 8);
-        const int s = step / 2;
-        const auto* v = tile[group] + static_cast<ptrdiff_t>(s * shifted_slice) + pos;
-        const uint32_t b[]{packed_pair(v), packed_pair(v + 2)};
+    for (int st = 0; st < kSteps; ++st) {
+        const int pos = (warp * 32) + ((st % 2) * 4) + (pair * 8);
+        const int s = st / 2;
         const int k = (s * hidden_width) + start + pos;
+        const auto* v = tile[grp] + as<ptrdiff_t>(s * kSlice) + pos;
+        const uint32_t bv[]{packed_pair(v), packed_pair(v + 2)};
 #pragma unroll
         for (int blk = 0; blk < 3; ++blk) {
-            const int r0 = (blk * 16) + group;
+            const int r0 = (blk * 16) + grp;
             const int r1 = r0 + 8;
-            const auto* w0 =
-                weights + static_cast<ptrdiff_t>((r0 % hc_coefficients) * residual_width) + k;
-            const auto* w1 =
-                weights + static_cast<ptrdiff_t>((r1 % hc_coefficients) * residual_width) + k;
+            const auto* w0 = w + as<ptrdiff_t>((r0 % hc_coefficients) * kResW) + k;
+            const auto* w1 = w + as<ptrdiff_t>((r1 % hc_coefficients) * kResW) + k;
             const uint32_t a[]{
                 packed_weight(w0, r0 >= hc_coefficients),
                 packed_weight(w1, r1 >= hc_coefficients),
                 packed_weight(w0 + 2, r0 >= hc_coefficients),
                 packed_weight(w1 + 2, r1 >= hc_coefficients),
             };
-            shifted_mma(a, b, acc[blk]);
+            shifted_mma(a, bv, acc[blk]);
         }
     }
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int tok = (pair * 2) + j;
-        sums[warp][group][tok] = acc[0][j] + acc[1][j + 2];
-        sums[warp][group + 8][tok] = acc[0][j + 2] + acc[2][j];
-        sums[warp][group + 16][tok] = acc[1][j] + acc[2][j + 2];
+        sums[warp][grp][tok] = acc[0][j] + acc[1][j + 2],
+        sums[warp][grp + 8][tok] = acc[0][j + 2] + acc[2][j],
+        sums[warp][grp + 16][tok] = acc[1][j] + acc[2][j + 2];
     }
-    const int tok = t / shifted_chunks;
-    const int chunk = t % shifted_chunks;
+    const int tok = t / kChunks;
+    const int chunk = t % kChunks;
     const int row = first + tok;
-    if (row < batch.rows)
+    if (row < b.rows)
         shifted_collapse(tile[tok],
-                         CollapseCtx(batch.previous + static_cast<ptrdiff_t>(row * hc_coefficients),
-                                     collapsed_input + static_cast<ptrdiff_t>(tok * shifted_slice),
-                                     chunk),
+                         CollapseCtx(b.previous + as<ptrdiff_t>(row * hc_coefficients),
+                                     col_in + as<ptrdiff_t>(tok * kSlice), chunk),
                          sq[tok][chunk]);
     __syncthreads();
-    const int out_row = first + (t / shifted_parts);
-    const int idx = t % shifted_parts;
-    if (t < shifted_tokens * shifted_parts && out_row < batch.rows) {
-        const int r = t / shifted_parts;
+    const int r = t / kParts;
+    const int idx = t % kParts;
+    if (t < kToks * kParts && first + r < b.rows) {
         float val = 0.F;
         if (idx < hc_coefficients) {
 #pragma unroll
@@ -194,7 +194,7 @@ shifted_projection(MhcPrenormBatch batch, const float* weights, float* parts,
                 val += sum[idx][r];
         } else {
 #pragma unroll
-            for (int c = 0; c < shifted_chunks; ++c)
+            for (int c = 0; c < kChunks; ++c)
                 val += sq[r][c][idx - hc_coefficients];
         }
         parts[t] = val;
@@ -204,170 +204,599 @@ __device__ float2 shifted_exp(float x) {
     const float sat = __saturatef(__fmaf_rn(x, __uint_as_float(0x3bbb989dU), 0.5F));
     const float enc = __fmaf_rd(sat, 252.F, __uint_as_float(0x4b400001U));
     const float corr = enc - __uint_as_float(0x4b40007fU);
-    const float second = __fmaf_rn(x, __uint_as_float(0x32a57060U),
-                                   __fmaf_rn(x, __uint_as_float(0x3fb8aa3bU), -corr));
+    const float sec = __fmaf_rn(x, __uint_as_float(0x32a57060U),
+                                __fmaf_rn(x, __uint_as_float(0x3fb8aa3bU), -corr));
     float frac{};
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(frac) : "f"(second));
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(frac) : "f"(sec));
     return {frac, __uint_as_float(__float_as_uint(enc) << 23U)};
 }
-__device__ float shifted_rcp(float value) {
-    float approx{};
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(approx) : "f"(value));
-    return __fmaf_rn(approx, -__fmaf_rn(value, approx, -1.F), approx);
+__device__ float shifted_rcp(float v) {
+    float a{};
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(a) : "f"(v));
+    return __fmaf_rn(a, -__fmaf_rn(v, a, -1.F), a);
 }
-__device__ __forceinline__ void shifted_mix_parallel(const float* coeffs, float* mix, int lane) {
-    constexpr unsigned active = 0xffffU;
-    const int row = static_cast<int>(static_cast<unsigned>(lane) & ~3U);
-    const int col = static_cast<int>(static_cast<unsigned>(lane) & 3U);
-    const auto rv = [=](float v, int k) { return __shfl_sync(active, v, row + k); };
-    const auto cv = [=](float v, int r) { return __shfl_sync(active, v, (r * hc_streams) + col); };
-    const float v = coeffs[8 + lane];
-    const float mx = fmaxf(fmaxf(rv(v, 0), rv(v, 1)), fmaxf(rv(v, 2), rv(v, 3)));
-    const auto exp = shifted_exp(v - mx);
+__device__ __forceinline__ void shifted_mix(const float* c, float* mix, int lane) {
+    constexpr unsigned act = 0xffffU;
+    const int row = as<int>(as<unsigned>(lane) & ~3U);
+    const int col = as<int>(as<unsigned>(lane) & 3U);
+    const auto rv = [=](float v, int k) { return __shfl_sync(act, v, row + k); };
+    const auto cv = [=](float v, int r) { return __shfl_sync(act, v, (r * hc_streams) + col); };
     const auto rsum = [&](float x) { return ((rv(x, 0) + rv(x, 1)) + rv(x, 2)) + rv(x, 3); };
     const auto csum = [&](float x) { return (cv(x, 0) + cv(x, 1)) + (cv(x, 2) + cv(x, 3)); };
-    float norm = __fmaf_rn(exp.x * exp.y, shifted_rcp(rsum(exp.x * exp.y)), mix_epsilon);
-    norm *= shifted_rcp(csum(norm) + mix_epsilon);
-    for (int i = 1; i < sinkhorn_iterations; ++i) {
-        norm *= shifted_rcp(rsum(norm) + mix_epsilon);
-        norm *= shifted_rcp(csum(norm) + mix_epsilon);
-    }
-    mix[8 + lane] = norm;
+    const float v = c[8 + lane];
+    const float mx = fmaxf(fmaxf(rv(v, 0), rv(v, 1)), fmaxf(rv(v, 2), rv(v, 3)));
+    const auto e = shifted_exp(v - mx);
+    float n = __fmaf_rn(e.x * e.y, shifted_rcp(rsum(e.x * e.y)), kMixEps);
+    n *= shifted_rcp(csum(n) + kMixEps);
+    for (int i = 1; i < kSink; ++i)
+        n *= shifted_rcp(rsum(n) + kMixEps), n *= shifted_rcp(csum(n) + kMixEps);
+    mix[8 + lane] = n;
 }
 #ifdef __NVCC__
-    #define SGLANG_RETAINED_CLUSTER cluster_dims(shifted_slices, 1, 1)
+    #define SGLANG_RETAINED_CLUSTER cluster_dims(kSlices, 1, 1)
 #else
     #define SGLANG_RETAINED_CLUSTER
 #endif
-template <bool fused_post>
-__global__ void __attribute__((SGLANG_RETAINED_CLUSTER))
-retained_shifted(MhcPrenormBatch batch, MhcWeights weights, const __nv_bfloat16* branch,
-                 __nv_bfloat16* post) {
-    __shared__ alignas(16) __nv_bfloat16 collapsed[shifted_tokens * shifted_slice];
-    __shared__ float partials[shifted_tokens * shifted_parts], coefficients[hc_coefficients],
-        inverse, inverses[shifted_tokens];
-    const int slice = static_cast<int>(cooperative_groups::cluster_group::block_rank());
-    const int first = static_cast<int>(blockIdx.y) * shifted_tokens;
-    const int lane = static_cast<int>(threadIdx.x);
-    shifted_projection<fused_post>(batch, weights.projection, partials, collapsed, first, slice,
-                                   branch, post);
-    cooperative_groups::cluster_group::sync();
-    if (slice < shifted_tokens && lane < warp_size) {
-        float total = 0.F;
-        if (lane < shifted_parts) {
+template <bool Fused>
+__global__ void
+    __attribute__((SGLANG_RETAINED_CLUSTER)) retained_shifted(MhcPrenormBatch b, MhcWeights w,
+                                                              const bf16* branch, bf16* post) {
+    __shared__ alignas(16) bf16 collapsed[kToks * kSlice];
+    __shared__ float partials[kToks * kParts], coeffs[hc_coefficients], inv0, invs[kToks];
+    const int slice = as<int>(cg::cluster_group::block_rank());
+    const int first = as<int>(blockIdx.y) * kToks;
+    const int lane = as<int>(threadIdx.x);
+    shifted_proj<Fused>(b, w.projection, partials, collapsed, first, slice, branch, post);
+    cg::cluster_group::sync();
+    if (slice < kToks && lane < kWarp) {
+        float tot = 0.F;
+        if (lane < kParts) {
 #pragma unroll
-            for (int peer = 0; peer < shifted_slices; ++peer)
-                total += cooperative_groups::cluster_group::map_shared_rank(
-                    partials, peer)[(slice * shifted_parts) + lane];
+            for (int peer = 0; peer < kSlices; ++peer)
+                tot += cg::cluster_group::map_shared_rank(partials, peer)[(slice * kParts) + lane];
         }
-        const float sq = __shfl_sync(0xffffffffU, total, hc_coefficients);
+        const float sq = __shfl_sync(kFull, tot, hc_coefficients);
         if (lane < hc_coefficients)
-            coefficients[lane] =
-                __fmaf_rn(total * rsqrtf((sq / residual_width) + rms_epsilon),
-                          weights.scale[min(lane / hc_streams, 2)], weights.base[lane]);
+            coeffs[lane] = __fmaf_rn(tot * rsqrtf((sq / kResW) + rms_epsilon),
+                                     w.scale[min(lane / hc_streams, 2)], w.base[lane]);
         if (lane == hc_coefficients + 1)
-            inverse = rsqrtf((total / hidden_width) + rms_epsilon);
+            inv0 = rsqrtf((tot / hidden_width) + rms_epsilon);
     }
-    cooperative_groups::cluster_group::sync();
-    if (lane < shifted_tokens)
-        inverses[lane] = *cooperative_groups::cluster_group::map_shared_rank(&inverse, lane);
-    cooperative_groups::cluster_group::sync();
-    if (slice < shifted_tokens && lane < 16) {
-        auto* mix = batch.current + static_cast<ptrdiff_t>((first + slice) * hc_coefficients);
+    cg::cluster_group::sync();
+    if (lane < kToks)
+        invs[lane] = *cg::cluster_group::map_shared_rank(&inv0, lane);
+    cg::cluster_group::sync();
+    if (slice < kToks && lane < 16) {
+        auto* mix = b.current + as<ptrdiff_t>((first + slice) * hc_coefficients);
         if (lane < 8) {
-            const auto exp = shifted_exp(-coefficients[lane]);
-            const float sig = shifted_rcp(fminf(__fmaf_rn(exp.x, exp.y, 1.F), 0x1p126F));
-            mix[lane] = lane < 4 ? sig + mix_epsilon : sig * 2.F;
+            const auto e = shifted_exp(-coeffs[lane]);
+            const float sig = shifted_rcp(fminf(__fmaf_rn(e.x, e.y, 1.F), 0x1p126F));
+            mix[lane] = lane < 4 ? sig + kMixEps : sig * 2.F;
         }
-        shifted_mix_parallel(coefficients, mix, lane);
+        shifted_mix(coeffs, mix, lane);
     }
-    const int slice_offset = slice * shifted_slice;
-    const auto* norm = static_cast<const __nv_bfloat16*>(weights.norm) + slice_offset;
-    for (int word = lane - warp_size; lane >= warp_size && word < shifted_tokens * shifted_chunks;
-         word += shifted_threads - warp_size) {
-        const int tok = word / shifted_chunks;
-        const int col = (word % shifted_chunks) * 8;
-        const auto* src = collapsed + static_cast<ptrdiff_t>(tok * shifted_slice) + col;
-        auto* pairs = reinterpret_cast<__nv_bfloat162*>(
-            static_cast<__nv_bfloat16*>(batch.input) +
-            static_cast<ptrdiff_t>((first + tok) * hidden_width) + slice_offset + col);
-        const float inv = inverses[tok];
+    const int soff = slice * kSlice;
+    const auto* norm = as<const bf16*>(w.norm) + soff;
+    for (int wd = lane - kWarp; lane >= kWarp && wd < kToks * kChunks; wd += kThreads - kWarp) {
+        const int tok = wd / kChunks;
+        const int col = (wd % kChunks) * 8;
+        const auto* src = collapsed + as<ptrdiff_t>(tok * kSlice) + col;
+        auto* pairs = reinterpret_cast<bf162*>(
+            as<bf16*>(b.input) + as<ptrdiff_t>((first + tok) * hidden_width) + soff + col);
+        const float inv = invs[tok];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const auto off = static_cast<ptrdiff_t>(i) * 2;
+            const auto off = as<ptrdiff_t>(i) * 2;
             const auto v = shifted_unpack(packed_pair(src + off));
-            const auto w = shifted_unpack(packed_pair(norm + col + off));
-            pairs[i] = __floats2bfloat162_rn((v.x * inv) * w.x, (v.y * inv) * w.y);
+            const auto nw = shifted_unpack(packed_pair(norm + col + off));
+            pairs[i] = __floats2bfloat162_rn((v.x * inv) * nw.x, (v.y * inv) * nw.y);
         }
     }
 }
 #undef SGLANG_RETAINED_CLUSTER
+bool ok_rows(int r) {
+    return r == 48 || r == 64 || r == 72;
 }
-bool mhc_shifted_post(const MhcWeights& weights, const MhcPrenormBatch& batch, const void* branch,
-                      void* post) {
-    if (batch.rows != 48 && batch.rows != 64 && batch.rows != 72)
+struct Maximum {
+    float val;
+    int tok;
+    unsigned nan;
+};
+struct ReadMax {
+    __device__ Maximum operator()(Maximum l, Maximum r) const {
+        const unsigned nan = l.nan | r.nan;
+        if (r.val > l.val || (r.val == l.val && r.tok < l.tok))
+            l = r;
+        return {l.val, l.tok, nan};
+    }
+};
+struct Tile {
+    Maximum mx;
+    double wsum, mass, norm;
+};
+using MaxRed = cub::BlockReduce<Maximum, kThr>;
+using MassRed = cub::BlockReduce<double, kThr>;
+using MassScan = cub::BlockScan<double, kThr>;
+using TokRed = cub::BlockReduce<int32_t, kThr>;
+__device__ float score(const uint16_t* row, int t) {
+    return __uint_as_float(as<uint32_t>(row[t]) << 16U);
+}
+__device__ Tile* row_tiles(const OrdinarySampling& b, int lane) {
+    return as<Tile*>(b.tiles) + (as<size_t>(lane) * kTiles);
+}
+__device__ const uint16_t* logits(const OrdinarySampling& b, int lane) {
+    return b.logits + (as<size_t>(b.inputs[lane].score_offset) * vocabulary);
+}
+__device__ Maximum tile_max(const Tile* tiles, int tid) {
+    return tid < kTiles ? tiles[tid].mx : Maximum{-CUDART_INF_F, vocabulary, 0};
+}
+__global__ void widen(const ushort2* in, float2* out, int pairs) {
+    if (const auto i = as<int>((blockIdx.x * blockDim.x) + threadIdx.x); i < pairs) {
+        const auto b = in[i];
+        out[i] = make_float2(__uint_as_float(as<uint32_t>(b.x) << 16U),
+                             __uint_as_float(as<uint32_t>(b.y) << 16U));
+    }
+}
+__global__ void find_maximum(OrdinarySampling b) {
+    const int lane = as<int>(blockIdx.y);
+    const int tile = as<int>(blockIdx.x);
+    const int first = tile * kTileT;
+    const auto* row = logits(b, lane);
+    Maximum loc{-CUDART_INF_F, vocabulary, 0};
+    for (int t = first + as<int>(threadIdx.x); t < min(first + kTileT, vocabulary); t += kThr) {
+        const float v = score(row, t);
+        const bool nan = isnan(v);
+        loc = ReadMax{}(loc, {nan ? -CUDART_INF_F : v, t, nan ? 1U : 0U});
+    }
+    __shared__ MaxRed::TempStorage s;
+    const Maximum mx = MaxRed(s).Reduce(loc, ReadMax{});
+    if (threadIdx.x == 0)
+        row_tiles(b, lane)[tile].mx = mx;
+}
+__global__ void calc_weights(OrdinarySampling b) {
+    const int lane = as<int>(blockIdx.y);
+    const int tile = as<int>(blockIdx.x);
+    const int tid = as<int>(threadIdx.x);
+    if (b.inputs[lane].greedy)
+        return;
+    auto* tiles = row_tiles(b, lane);
+    __shared__ union {
+        MaxRed::TempStorage m;
+        MassRed::TempStorage s;
+    } tmp;
+    __shared__ Maximum mx;
+    const auto sel = MaxRed(tmp.m).Reduce(tile_max(tiles, tid), ReadMax{});
+    if (tid == 0)
+        mx = sel;
+    __syncthreads();
+    if (mx.nan != 0 || !isfinite(mx.val)) {
+        if (tid == 0)
+            tiles[tile].wsum = 0;
+        return;
+    }
+    const auto* row = logits(b, lane);
+    auto* wts = b.weights + (as<size_t>(lane) * vocabulary);
+    const int first = tile * kTileT;
+    double loc = 0;
+    for (int t = first + tid; t < min(first + kTileT, vocabulary); t += kThr) {
+        const auto w = as<float>(exp(as<double>(score(row, t)) - mx.val));
+        wts[t] = w, loc += w;
+    }
+    const double sum = MassRed(tmp.s).Sum(loc);
+    if (tid == 0)
+        tiles[tile].wsum = sum;
+}
+__global__ void calc_masses(OrdinarySampling b) {
+    const int lane = as<int>(blockIdx.y);
+    const int tile = as<int>(blockIdx.x);
+    const int tid = as<int>(threadIdx.x);
+    if (b.inputs[lane].greedy)
+        return;
+    auto* tiles = row_tiles(b, lane);
+    __shared__ MassRed::TempStorage s;
+    __shared__ double norm;
+    const double tot = MassRed(s).Sum(tid < kTiles ? tiles[tid].wsum : 0);
+    if (tid == 0) {
+        norm = tot;
+        if (tile == 0)
+            tiles[0].norm = tot;
+    }
+    __syncthreads();
+    if (norm == 0)
+        return;
+    const auto* wts = b.weights + (as<size_t>(lane) * vocabulary);
+    const int first = tile * kTileT;
+    double loc = 0;
+    for (int t = first + tid; t < min(first + kTileT, vocabulary); t += kThr)
+        loc += as<float>(as<double>(wts[t]) / norm);
+    const double mass = MassRed(s).Sum(loc);
+    if (tid == 0)
+        tiles[tile].mass = mass;
+}
+struct StripeQ {
+    const float* weights;
+    double norm, pfx, u;
+    int stripe;
+};
+__device__ int32_t scan_stripe(StripeQ q, int tid, MassScan::TempStorage& sc,
+                               TokRed::TempStorage& r) {
+    int32_t cand = vocabulary;
+    for (int f = q.stripe * kTileT; f < (q.stripe + 1) * kTileT; f += kThr) {
+        const int t = f + tid;
+        const double m = t < vocabulary ? as<float>(as<double>(q.weights[t]) / q.norm) : 0;
+        double b0 = 0;
+        double tot = 0;
+        MassScan(sc).ExclusiveSum(m, b0, tot);
+        if (q.u > (q.pfx + b0) + kCumErr && q.u < (q.pfx + b0 + m) - kCumErr)
+            cand = t;
+        q.pfx += tot, __syncthreads();
+    }
+    return TokRed(r).Reduce(cand, cuda::minimum<>{});
+}
+__global__ void select_token(OrdinarySampling b) {
+    const int lane = as<int>(blockIdx.x);
+    const int tid = as<int>(threadIdx.x);
+    const auto* tiles = row_tiles(b, lane);
+    __shared__ union {
+        MaxRed::TempStorage m;
+        MassScan::TempStorage sc;
+        TokRed::TempStorage r;
+    } tmp;
+    if (b.inputs[lane].greedy) {
+        const auto mx = MaxRed(tmp.m).Reduce(tile_max(tiles, tid), ReadMax{});
+        if (tid == 0)
+            b.tokens[lane] = isfinite(mx.val) && !isnan(score(logits(b, lane), 0)) ? mx.tok : -1;
+        return;
+    }
+    if (tiles[0].norm == 0) {
+        if (tid == 0)
+            b.tokens[lane] = -1;
+        return;
+    }
+    __shared__ int stripe;
+    __shared__ double pfx_tbl[kTiles];
+    const double u = b.inputs[lane].uniform;
+    const double mass = tid < kTiles ? tiles[tid].mass : 0;
+    double before = 0;
+    MassScan(tmp.sc).ExclusiveSum(mass, before);
+    __syncthreads();
+    const int win =
+        TokRed(tmp.r).Reduce(mass > 0 && u <= before + mass ? tid : kTiles, cuda::minimum<>{});
+    if (tid == 0)
+        stripe = win;
+    if (tid < kTiles)
+        pfx_tbl[tid] = before;
+    __syncthreads();
+    const int32_t tok = stripe == kTiles
+                            ? vocabulary
+                            : scan_stripe(StripeQ(b.weights + (as<size_t>(lane) * vocabulary),
+                                                  tiles[0].norm, pfx_tbl[stripe], u, stripe),
+                                          tid, tmp.sc, tmp.r);
+    if (tid == 0)
+        b.tokens[lane] = tok == vocabulary ? ordinary_sample_host : tok;
+}
+__global__ void pack_requests(const int32_t* hist, const uint32_t* tmap, unsigned rows,
+                              __grid_constant__ const EngramHashLayout lay, int rank,
+                              EngramRoutes routes) {
+    const unsigned row = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
+    const unsigned lane = threadIdx.x % kWarp;
+    if (row >= rows)
+        return;
+    const unsigned long long prod =
+        lane < engram_lookbacks
+            ? tmap[hist[(row * engram_lookbacks) + lane]] * lay.multipliers[lane]
+            : 0;
+    const auto h2 = __shfl_sync(kFull, prod, 0) ^ __shfl_sync(kFull, prod, 1);
+    const auto h3 = h2 ^ __shfl_sync(kFull, prod, 2);
+    const auto h4 = h3 ^ __shfl_sync(kFull, prod, 3);
+    int owner = rank;
+    uint32_t lrow = 0;
+    if (lane < engram_columns) {
+        uint64_t hash = h4;
+        if (lane < engram_heads)
+            hash = h2;
+        else if (lane < 2 * engram_heads)
+            hash = h3;
+        const auto col = lay.columns[lane];
+        const uint64_t rem = hash - (__umul64hi(hash, col.reciprocal) * col.prime);
+        const auto id = as<uint32_t>(rem >= col.prime ? rem - col.prime : rem) + col.offset;
+        owner = as<int>(id >= lay.shard_end[0]) + as<int>(id >= lay.shard_end[1]) +
+                as<int>(id >= lay.shard_end[2]);
+        lrow = id - (owner == 0 ? 0 : lay.shard_end[owner - 1]);
+    }
+    const unsigned remote = __ballot_sync(kFull, as<int>(owner != rank));
+    if (lane >= engram_columns)
+        return;
+    const unsigned out = (row * engram_columns) + lane;
+    if (owner == rank) {
+        routes.rows[out] = kLocBit | lrow;
+        return;
+    }
+    const unsigned same = __match_any_sync(remote, owner);
+    const int ldr = __ffs(as<int>(same)) - 1;
+    unsigned first = as<unsigned>(ldr) == lane ? atomicAdd(&routes.counts[owner], __popc(same)) : 0;
+    first = __shfl_sync(same, first, ldr);
+    const auto route = (as<unsigned>(owner) * rows * engram_columns) + first +
+                       as<unsigned>(__popc(same & ((1U << lane) - 1U)));
+    routes.requests[route] = lrow, routes.rows[out] = route;
+}
+__global__ void pack_responses(const uint32_t* reqs, Matrix shard, EngramPackedRow* res,
+                               unsigned cnt) {
+    const unsigned idx = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
+    const unsigned lane = threadIdx.x % kWarp;
+    if (idx >= cnt)
+        return;
+    const auto row = reqs[idx];
+    res[idx].values[lane] = as<const uint64_t*>(shard.data)[(as<size_t>(row) * kWarp) + lane];
+    if (lane == 0)
+        res[idx].scales = reinterpret_cast<const uint64_t*>(shard.scales)[row];
+}
+__global__ void unpack(const uint32_t* routes, unsigned stride, EngramOffsets offs, Matrix shard,
+                       const EngramPackedRow* res, uint4* out, unsigned cnt) {
+    const unsigned idx = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
+    const unsigned lane = threadIdx.x % kWarp;
+    if (idx >= cnt)
+        return;
+    const auto route = routes[idx];
+    unsigned long long scales = 0;
+    uint64_t vals = 0;
+    if ((route & kLocBit) != 0) {
+        const auto row = route & ~kLocBit;
+        vals = as<const uint64_t*>(shard.data)[(as<size_t>(row) * kWarp) + lane];
+        if (lane == 0)
+            scales = reinterpret_cast<const uint64_t*>(shard.scales)[row];
+    } else {
+        const unsigned own = route / stride;
+        const auto& r = res[offs.start[own] + route - (own * stride)];
+        vals = r.values[lane];
+        if (lane == 0)
+            scales = r.scales;
+    }
+    scales = __shfl_sync(kFull, scales, 0);
+    const unsigned b = as<unsigned>(scales >> ((lane / 4) * 8)) & 255U;
+    unsigned sbits = b << 23;
+    if (b == 0)
+        sbits = 0x00400000U;
+    else if (b == 255)
+        sbits = 0x7fc00000U;
+    const float sc = __uint_as_float(sbits);
+    unsigned conv[4];
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto p = __half22float2(
+            __nv_cvt_fp8x2_to_halfraw2(as<__nv_fp8x2_storage_t>(vals >> (16U * i)), __NV_E4M3));
+        const auto bf = __float22bfloat162_rn({p.x * sc, p.y * sc});
+        conv[i] = as<unsigned>(__bfloat16_as_ushort(__low2bfloat16(bf))) |
+                  (as<unsigned>(__bfloat16_as_ushort(__high2bfloat16(bf))) << 16);
+    }
+    out[(idx * kWarp) + lane] = make_uint4(conv[0], conv[1], conv[2], conv[3]);
+}
+struct Pair {
+    unsigned long long bits;
+    __device__ Pair operator+(Pair r) const {
+        Pair o{};
+        asm("add.f32x2 %0, %1, %2;" : "=l"(o.bits) : "l"(bits), "l"(r.bits));
+        return o;
+    }
+    __device__ Pair operator*(Pair r) const {
+        Pair o{};
+        asm("mul.f32x2 %0, %1, %2;" : "=l"(o.bits) : "l"(bits), "l"(r.bits));
+        return o;
+    }
+};
+__device__ Pair fma_pair(Pair a, Pair b, Pair c) {
+    Pair o{};
+    asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(o.bits) : "l"(a.bits), "l"(b.bits), "l"(c.bits));
+    return o;
+}
+__device__ void to_frag(Pair (&out)[kFragP], uint4 f) {
+    const uint32_t v[4]{f.x, f.y, f.z, f.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        out[i] = {((as<unsigned long long>(v[i]) & 0xffff0000ULL) << 32) | (v[i] << 16)};
+}
+__device__ float reg_sum(const Pair (&a)[kFragR][kFragP], const Pair (&b)[kFragR][kFragP]) {
+    Pair s[kFragR];
+#pragma unroll
+    for (int r = 0; r < kFragR; ++r)
+        s[r] = fma_pair(a[r][0], b[r][0], a[r][1] * b[r][1]) +
+               fma_pair(a[r][2], b[r][2], a[r][3] * b[r][3]);
+    const Pair tot = (s[0] + s[1]) + s[2];
+    return __uint_as_float(as<uint32_t>(tot.bits)) + __uint_as_float(as<uint32_t>(tot.bits >> 32));
+}
+struct GateSums {
+    float hsq, ksq, dot;
+};
+__device__ GateSums warp_sum(GateSums s, int st) {
+#pragma unroll
+    for (; st > 0; st /= 2)
+        s.hsq += __shfl_xor_sync(kFull, s.hsq, st), s.ksq += __shfl_xor_sync(kFull, s.ksq, st),
+            s.dot += __shfl_xor_sync(kFull, s.dot, st);
+    return s;
+}
+__device__ float div_f32(float2 p) {
+    float r{};
+    asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(p.x), "f"(p.y));
+    return r;
+}
+struct GateIn {
+    const uint4 *proj, *qw, *kw;
+};
+__device__ __forceinline__ float gate_coeff(GateSums sums) {
+    float rh{};
+    float rk{};
+    float root{};
+    float ex{};
+    asm("rsqrt.approx.ftz.f32 %0, %1;"
+        : "=f"(rh)
+        : "f"(div_f32({sums.hsq, hidden_width}) + rms_epsilon));
+    asm("rsqrt.approx.ftz.f32 %0, %1;"
+        : "=f"(rk)
+        : "f"(div_f32({sums.ksq, hidden_width}) + rms_epsilon));
+    const float sc = (rh * rk) * kInvSqrt * sums.dot;
+    asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(root) : "f"(fmaxf(fabsf(sc), kMixEps)));
+    asm("ex2.approx.f32 %0, %1;" : "=f"(ex) : "f"((sc < 0.0F ? root : -root) * kLog2E));
+    return div_f32({1.0F, 1.0F + ex});
+}
+__global__ void gate(uint4* res, GateIn in, const uint16_t* imask) {
+    const auto row = as<size_t>(blockIdx.x / hc_streams);
+    if (imask != nullptr && imask[row] != 0)
+        return;
+    const auto st = as<size_t>(blockIdx.x % hc_streams);
+    const auto woff = st * (hidden_width / kFragW);
+    const int tid = as<int>(threadIdx.x);
+    const int lane = tid % kWarp;
+    const int warp = tid / kWarp;
+    auto* hid = res + (row * hc_streams * hidden_width / kFragW) + woff;
+    const auto* proj = in.proj + (row * kProjW / kFragW);
+    const auto* key = proj + woff;
+    const auto* val = proj + (hc_streams * hidden_width / kFragW);
+    Pair x[kFragR][kFragP];
+    Pair k[kFragR][kFragP];
+    Pair q[kFragR][kFragP];
+#pragma unroll
+    for (int i = 0; i < kFragR; ++i) {
+        const int f = tid + (i * kThr);
+        const bool ok = (i * kRowW) + (tid * kFragW) < hidden_width;
+        const uint4 z{};
+        Pair g[kFragP];
+        to_frag(x[i], ok ? hid[f] : z), to_frag(k[i], ok ? key[f] : z),
+            to_frag(q[i], ok ? in.qw[woff + f] : z), to_frag(g, ok ? in.kw[woff + f] : z);
+#pragma unroll
+        for (int p = 0; p < kFragP; ++p)
+            q[i][p] = (x[i][p] * q[i][p]) * g[p];
+    }
+    GateSums sums = warp_sum({reg_sum(x, x), reg_sum(k, k), reg_sum(q, k)}, kWarp / 2);
+    __shared__ GateSums wsums[kWpb];
+    __shared__ float gval;
+    if (lane == 0)
+        wsums[warp] = sums;
+    __syncthreads();
+    if (warp == 0) {
+        sums = warp_sum(wsums[lane % kWpb], kWpb / 2);
+        if (lane == 0)
+            gval = gate_coeff(sums);
+    }
+    __syncthreads();
+    const auto bits = as<unsigned long long>(__float_as_uint(gval));
+    const Pair gp{(bits << 32) | bits};
+#pragma unroll
+    for (int i = 0; i < kFragR; ++i) {
+        const int f = tid + (i * kThr);
+        if ((i * kRowW) + (tid * kFragW) < hidden_width) {
+            Pair v[kFragP];
+            to_frag(v, val[f]);
+            uint32_t out[kFragP];
+#pragma unroll
+            for (int p = 0; p < kFragP; ++p) {
+                const Pair r = fma_pair(gp, v[p], x[i][p]);
+                asm("cvt.rn.bf16x2.f32 %0, %1, %2;"
+                    : "=r"(out[p])
+                    : "f"(__uint_as_float(as<uint32_t>(r.bits >> 32))),
+                      "f"(__uint_as_float(as<uint32_t>(r.bits))));
+            }
+            hid[f] = make_uint4(out[0], out[1], out[2], out[3]);
+        }
+    }
+}
+}
+bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post) {
+    if (!ok_rows(b.rows))
         return false;
-    retained_shifted<true>
-        <<<dim3(shifted_slices, static_cast<unsigned>(batch.rows / shifted_tokens)),
-           shifted_threads, 0, batch.stream>>>(batch, weights,
-                                               static_cast<const __nv_bfloat16*>(branch),
-                                               static_cast<__nv_bfloat16*>(post));
+    retained_shifted<true><<<dim3(kSlices, b.rows / kToks), kThreads, 0, b.stream>>>(
+        b, w, as<const bf16*>(br), as<bf16*>(post));
     check_cuda(cudaGetLastError());
     return true;
 }
-void mhc_shifted(const MhcWeights& weights, const MhcPrenormBatch& batch) {
-    if (batch.rows == 48 || batch.rows == 64 || batch.rows == 72) {
+void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b) {
+    if (ok_rows(b.rows)) {
         retained_shifted<false>
-            <<<dim3(shifted_slices, static_cast<unsigned>(batch.rows / shifted_tokens)),
-               shifted_threads, 0, batch.stream>>>(batch, weights, nullptr, nullptr);
+            <<<dim3(kSlices, b.rows / kToks), kThreads, 0, b.stream>>>(b, w, nullptr, nullptr);
         check_cuda(cudaGetLastError());
         return;
     }
-    begin_mhc(weights, batch.residual, batch.previous, batch.current, batch.input, batch.rows,
-              batch.stream, MhcPrecision::tf32);
+    begin_mhc(w, b.residual, b.previous, b.current, b.input, b.rows, b.stream, MhcPrecision::tf32);
 }
-MhcWeights load_mhc(const RankWeights& weights, std::string_view layer_prefix, MhcBranch branch) {
-    static std::atomic<uint64_t> cluster_ready{0};
+MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch branch) {
+    static std::atomic<uint64_t> ready{0};
     int dev = 0;
     check_cuda(cudaGetDevice(&dev));
-    const uint64_t bit = uint64_t{1} << static_cast<unsigned>(dev);
-    if ((cluster_ready.fetch_or(bit) & bit) == 0) {
+    if (const uint64_t bit = uint64_t{1} << as<unsigned>(dev); (ready.fetch_or(bit) & bit) == 0) {
         check_cuda(cudaFuncSetAttribute(retained_shifted<false>,
                                         cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         check_cuda(cudaFuncSetAttribute(retained_shifted<true>,
                                         cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
     }
-    const std::string p(layer_prefix);
     const bool attn = branch == MhcBranch::attention;
+    const std::string p(pfx);
     const std::string mix = p + (attn ? ".hc_attn_fn" : ".hc_ffn_fn");
-    const Matrix proj = weights.at(mix + ".linear_mix.weight");
-    const Matrix scale = weights.at(mix + ".scale_factor");
-    const Matrix base = weights.at(mix + ".base_mix");
-    const Matrix norm = weights.at(p + (attn ? ".attn_norm.weight" : ".ffn_norm.weight"));
-    if (proj.rows != hc_coefficients || proj.cols != residual_width ||
-        proj.format != WeightFormat::fp32 || scale.rows != 3 || scale.cols != 1 ||
-        scale.format != WeightFormat::fp32 || base.rows != hc_coefficients || base.cols != 1 ||
-        base.format != WeightFormat::fp32 || norm.rows != hidden_width || norm.cols != 1 ||
-        norm.format != WeightFormat::bf16)
+    const Matrix proj = w.at(mix + ".linear_mix.weight");
+    const Matrix sc = w.at(mix + ".scale_factor");
+    const Matrix base = w.at(mix + ".base_mix");
+    const Matrix norm = w.at(p + (attn ? ".attn_norm.weight" : ".ffn_norm.weight"));
+    if (proj.rows != hc_coefficients || proj.cols != kResW || proj.format != WeightFormat::fp32 ||
+        sc.rows != 3 || sc.cols != 1 || sc.format != WeightFormat::fp32 ||
+        base.rows != hc_coefficients || base.cols != 1 || base.format != WeightFormat::fp32 ||
+        norm.rows != hidden_width || norm.cols != 1 || norm.format != WeightFormat::bf16)
         throw std::invalid_argument("Invalid DeepSeek mHC tensors at " + mix);
     return {
-        static_cast<const float*>(proj.data),
-        static_cast<const float*>(scale.data),
-        static_cast<const float*>(base.data),
+        as<const float*>(proj.data),
+        as<const float*>(sc.data),
+        as<const float*>(base.data),
         norm.data,
     };
 }
-void begin_mhc(const MhcWeights& weights, const void* residual, const float* previous,
-               float* current, void* input, int rows, cudaStream_t stream, MhcPrecision precision) {
-    check_cuda(mhc_mix(residual, weights.projection, weights.scale, weights.base, current, rows,
-                       hidden_width, rms_epsilon, mix_epsilon, sinkhorn_iterations, stream,
-                       precision));
-    check_cuda(mhc_pre(residual, previous != nullptr ? previous : current, input, rows,
-                       hidden_width, stream));
-    check_cuda(rms_norm(input, weights.norm, input, rows, hidden_width, rms_epsilon, stream));
+void begin_mhc(const MhcWeights& w, const void* res, const float* prev, float* cur, void* in,
+               int rows, cudaStream_t s, MhcPrecision prec) {
+    check_cuda(mhc_mix(res, w.projection, w.scale, w.base, cur, rows, hidden_width, rms_epsilon,
+                       kMixEps, kSink, s, prec));
+    check_cuda(mhc_pre(res, prev != nullptr ? prev : cur, in, rows, hidden_width, s));
+    check_cuda(rms_norm(in, w.norm, in, rows, hidden_width, rms_epsilon, s));
 }
-void finish_mhc(const void* output, void* residual, const float* current, int rows,
-                cudaStream_t stream) {
-    check_cuda(mhc_post(output, residual, current, residual, rows, hidden_width, stream));
+void finish_mhc(const void* out, void* res, const float* cur, int rows, cudaStream_t s) {
+    check_cuda(mhc_post(out, res, cur, res, rows, hidden_width, s));
+}
+cudaError_t widen_target_scores(const void* in, float* out, int32_t rows, cudaStream_t s) {
+    const int pairs = rows * (vocabulary / 2);
+    widen<<<(pairs + kThr - 1) / kThr, kThr, 0, s>>>(as<const ushort2*>(in),
+                                                     reinterpret_cast<float2*>(out), pairs);
+    return cudaGetLastError();
+}
+size_t ordinary_sampling_tile_bytes(int32_t rows) noexcept {
+    return as<size_t>(rows) * kTiles * sizeof(Tile);
+}
+cudaError_t sample_ordinary(const OrdinarySampling& b, int32_t rows, cudaStream_t s) {
+    if (rows == 0)
+        return cudaSuccess;
+    const dim3 g(kTiles, as<unsigned>(rows));
+    find_maximum<<<g, kThr, 0, s>>>(b);
+    if (b.weights != nullptr)
+        calc_weights<<<g, kThr, 0, s>>>(b), calc_masses<<<g, kThr, 0, s>>>(b);
+    select_token<<<rows, kThr, 0, s>>>(b);
+    return cudaGetLastError();
+}
+cudaError_t engram_pack_requests(const int32_t* h, const uint32_t* tm, EngramHashLayout l, int n,
+                                 int rank, EngramRoutes r, cudaStream_t s) {
+    pack_requests<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(h, tm, as<unsigned>(n), l, rank, r);
+    return cudaGetLastError();
+}
+cudaError_t engram_pack_responses(const uint32_t* req, Matrix sh, EngramPackedRow* res, int n,
+                                  cudaStream_t s) {
+    pack_responses<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(req, sh, res, as<unsigned>(n));
+    return cudaGetLastError();
+}
+cudaError_t engram_unpack(const uint32_t* r, int stride, EngramOffsets offs, Matrix sh,
+                          const EngramPackedRow* res, void* out, int rows, cudaStream_t s) {
+    const int n = rows * engram_columns;
+    unpack<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(r, as<unsigned>(stride), offs, sh, res,
+                                                  as<uint4*>(out), as<unsigned>(n));
+    return cudaGetLastError();
+}
+cudaError_t engram_gate(void* res, const Matrix& qw, const void* proj, const Matrix& kw,
+                        const uint16_t* imask, int rows, cudaStream_t s) {
+    gate<<<rows * hc_streams, kThr, 0, s>>>(
+        as<uint4*>(res),
+        {as<const uint4*>(proj), as<const uint4*>(qw.data), as<const uint4*>(kw.data)}, imask);
+    return cudaGetLastError();
 }
 }

@@ -9,66 +9,58 @@
 #include <tuple>
 namespace sglang::deepseek_v41 {
 namespace {
-constexpr int hidden = 5120, columns = 128, rows_per_tile = 16, depth = 32, stages = 4, warp = 32,
-              threads = 128, sms = 148, target_experts = 384, draft_experts = 128;
-constexpr unsigned full_warp = 0xffffffffU;
+constexpr int kHid = 5120, kCols = 128, kRowT = 16, kDep = 32, kStg = 4, kWarp = 32, kThr = 128,
+              kSms = 148, kTgtE = 384, kDrfE = 128;
+constexpr unsigned kFull = 0xffffffffU;
 struct Maps {
     CUtensorMap input, weight;
 };
-struct Tile {
-    int row, expert, split;
-};
-struct ScoreLayout {
-    int rows, splits;
-};
 struct alignas(512) Stage {
-    __nv_bfloat16 weight[columns][depth], input[rows_per_tile][depth];
+    __nv_bfloat16 weight[kCols][kDep], input[kRowT][kDep];
 };
 struct Barriers {
     unsigned long long load, mma;
 };
-struct SelectionInput {
+struct SelIn {
     const float *scores, *bias, *image_bias;
     const uint16_t* image_mask;
     int splits;
 };
-struct RankedExpert {
+struct Ranked {
     unsigned key;
     int expert;
     float weight;
 };
-constexpr int ceil_div(int v, int d) {
+constexpr int cdiv(int v, int d) {
     return (v + d - 1) / d;
 }
-int ref_tile(int rows, int workers) {
-    constexpr int max_tile = 256;
-    const int waves = ceil_div(ceil_div(rows, max_tile), workers);
-    return std::min(max_tile, ceil_div(rows, waves * workers * rows_per_tile) * rows_per_tile);
+int ref_tile(int rows, int w) {
+    constexpr int kMaxT = 256;
+    const int waves = cdiv(cdiv(rows, kMaxT), w);
+    return std::min(kMaxT, cdiv(rows, waves * w * kRowT) * kRowT);
 }
-int split_count(int rows, bool is_target) {
-    const int experts = is_target ? target_experts : draft_experts;
+int split_count(int rows, bool tgt) {
+    const int ex = tgt ? kTgtE : kDrfE;
     std::tuple<int, int, int, int, int> best{};
-    for (const int cluster : {1, 2}) {
-        for (const int splits : {1, 2, 4, 8}) {
-            if (cluster == 2 && splits == 8)
+    for (const int cl : {1, 2}) {
+        for (const int sp : {1, 2, 4, 8}) {
+            if (cl == 2 && sp == 8)
                 continue;
-            const int ctas = (experts / columns) * cluster * splits;
-            const int workers = sms / ctas;
-            const int tile = ref_tile(rows, workers);
-            const int tiles = ceil_div(rows, tile);
-            const int waves = ceil_div(tiles, workers);
+            const int ctas = (ex / kCols) * cl * sp;
+            const int w = kSms / ctas;
+            const int tile = ref_tile(rows, w);
+            const int tiles = cdiv(rows, tile);
+            const int waves = cdiv(tiles, w);
             bool ok = ctas * 2 >= 64;
             if (!ok) {
-                const int w2 = sms / (ctas * 2);
+                const int w2 = kSms / (ctas * 2);
                 const int t2 = ref_tile(rows, w2);
-                ok = cluster == 1 && splits != 8
-                         ? ceil_div(rows, t2 * w2) > waves + 2
-                         : cluster != 2 || splits != 1 || waves != 1 || t2 != tile;
+                ok = cl == 1 && sp != 8 ? cdiv(rows, t2 * w2) > waves + 2
+                                        : cl != 2 || sp != 1 || waves != 1 || t2 != tile;
             }
             if (ok)
-                best = std::max(best, std::tuple{std::min(tile / cluster, 56),
-                                                 std::min(workers, tiles) * ctas, cluster, -splits,
-                                                 -waves});
+                best = std::max(best, std::tuple{std::min(tile / cl, 56), std::min(w, tiles) * ctas,
+                                                 cl, -sp, -waves});
         }
     }
     return -std::get<3>(best);
@@ -76,204 +68,187 @@ int split_count(int rows, bool is_target) {
 __device__ unsigned smem(const void* p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
-__device__ void wait_for(const unsigned long long* b, int phase) {
-    asm volatile("{ .reg .pred done;\n"
-                 "WAIT: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 done, [%0], %1;\n"
-                 "@!done bra.uni WAIT; }" ::"r"(smem(b)),
-                 "r"(phase)
+__device__ void wait_for(const unsigned long long* b, int ph) {
+    asm volatile("{ .reg .pred d;\n"
+                 "W: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 d, [%0], %1;\n"
+                 "@!d bra.uni W; }" ::"r"(smem(b)),
+                 "r"(ph)
                  : "memory");
 }
-__device__ uint64_t descriptor(const void* p) {
-    constexpr uint64_t layout = (uint64_t{4} << 61) | (uint64_t{1} << 46);
-    constexpr uint64_t stride = (uint64_t{8} * depth * sizeof(__nv_bfloat16) / 16) << 32;
-    return layout | stride | (uint64_t{1} << 16) | (smem(p) / 16);
+__device__ uint64_t desc_of(const void* p) {
+    constexpr uint64_t kB = (uint64_t{4} << 61) | (uint64_t{1} << 46) |
+                            ((uint64_t{8} * kDep * sizeof(__nv_bfloat16) / 16) << 32) |
+                            (uint64_t{1} << 16);
+    return kB | (smem(p) / 16);
 }
-__global__ __launch_bounds__(threads) void gate_scores(const __grid_constant__ Maps maps,
-                                                       float* scores, ScoreLayout layout) {
-    const Tile tile{
-        static_cast<int>(blockIdx.y) * rows_per_tile,
-        static_cast<int>(blockIdx.x) * columns,
-        static_cast<int>(blockIdx.z),
-    };
-    __shared__ Stage buffers[stages];
-    __shared__ Barriers barriers[stages];
+__global__ __launch_bounds__(kThr) void gate_scores(const __grid_constant__ Maps maps, float* out,
+                                                    int2 layout) {
+    const int r0 = static_cast<int>(blockIdx.y) * kRowT;
+    const int e0 = static_cast<int>(blockIdx.x) * kCols;
+    const int sp = static_cast<int>(blockIdx.z);
+    __shared__ Stage bufs[kStg];
+    __shared__ Barriers bars[kStg];
     __shared__ unsigned tmem;
     if (threadIdx.x == 0) {
-        for (const auto& b : barriers) {
+        for (const auto& b : bars)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
                          "mbarrier.init.shared::cta.b64 [%1], 1;" ::"r"(smem(&b.load)),
                          "r"(smem(&b.mma))
                          : "memory");
-        }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
-    if (threadIdx.x < warp) {
-        cuda::ptx::tcgen05_alloc(cuda::ptx::cta_group_1, &tmem, 32);
-        cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
-    }
+    if (threadIdx.x < kWarp)
+        cuda::ptx::tcgen05_alloc(cuda::ptx::cta_group_1, &tmem, 32),
+            cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
     __syncthreads();
-    const int count = hidden / (layout.splits * depth);
-    const int start = tile.split * count * depth;
+    const int cnt = kHid / (layout.y * kDep);
+    const int start = sp * cnt * kDep;
     if (threadIdx.x == 0) {
         constexpr auto bytes = static_cast<unsigned>(sizeof(Stage));
-        for (int i = 0; i < count; ++i) {
-            const int s = i % stages;
-            const int k = start + (i * depth);
-            if (i >= stages)
-                wait_for(&barriers[s].mma, ((i / stages) - 1) % 2);
+        for (int i = 0; i < cnt; ++i) {
+            const int s = i % kStg;
+            const int k = start + (i * kDep);
+            if (i >= kStg)
+                wait_for(&bars[s].mma, ((i / kStg) - 1) % 2);
             asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n"
                          "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
                          "[%2], [%3, {%4, %5}], [%0];\n"
                          "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
-                         "[%6], [%7, {%4, %8}], [%0];" ::"r"(smem(&barriers[s].load)),
-                         "r"(bytes), "r"(smem(buffers[s].weight)), "l"(&maps.weight), "r"(k),
-                         "r"(tile.expert), "r"(smem(buffers[s].input)), "l"(&maps.input),
-                         "r"(tile.row)
+                         "[%6], [%7, {%4, %8}], [%0];" ::"r"(smem(&bars[s].load)),
+                         "r"(bytes), "r"(smem(bufs[s].weight)), "l"(&maps.weight), "r"(k), "r"(e0),
+                         "r"(smem(bufs[s].input)), "l"(&maps.input), "r"(r0)
                          : "memory");
         }
-    } else if (threadIdx.x == warp) {
-        constexpr unsigned desc = ((columns / 16U) << 24) | ((rows_per_tile / 8U) << 17) |
-                                  (1U << 4) | (1U << 7) | (1U << 10);
-        for (int i = 0; i < count; ++i) {
-            const int s = i % stages;
-            wait_for(&barriers[s].load, (i / stages) % 2);
+    } else if (threadIdx.x == kWarp) {
+        constexpr unsigned d =
+            ((kCols / 16U) << 24) | ((kRowT / 8U) << 17) | (1U << 4) | (1U << 7) | (1U << 10);
+        for (int i = 0; i < cnt; ++i) {
+            const int s = i % kStg;
+            wait_for(&bars[s].load, (i / kStg) % 2);
 #pragma unroll
-            for (int k = 0; k < depth; k += 16) {
+            for (int k = 0; k < kDep; k += 16)
                 asm volatile(
                     "{ .reg .pred add; setp.ne.u32 add, %4, 0;\n"
                     "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, add; }" ::"r"(tmem),
-                    "l"(descriptor(buffers[s].weight[0] + k)),
-                    "l"(descriptor(buffers[s].input[0] + k)), "r"(desc),
+                    "l"(desc_of(bufs[s].weight[0] + k)), "l"(desc_of(bufs[s].input[0] + k)), "r"(d),
                     "r"(static_cast<unsigned>(i != 0 || k != 0))
                     : "memory");
-            }
             asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(
-                             smem(&barriers[s].mma))
+                             smem(&bars[s].mma))
                          : "memory");
         }
-        for (const auto& b : barriers)
-            wait_for(&b.mma, ((count / stages) - 1) % 2);
+        for (const auto& b : bars)
+            wait_for(&b.mma, ((cnt / kStg) - 1) % 2);
     }
-    cuda::ptx::tcgen05_fence_before_thread_sync();
-    __syncthreads();
-    cuda::ptx::tcgen05_fence_after_thread_sync();
-    unsigned vals[rows_per_tile];
-    cuda::ptx::tcgen05_ld_32x32b(vals, tmem + ((threadIdx.x / warp) << 21));
+    cuda::ptx::tcgen05_fence_before_thread_sync(), __syncthreads(),
+        cuda::ptx::tcgen05_fence_after_thread_sync();
+    unsigned vals[kRowT];
+    cuda::ptx::tcgen05_ld_32x32b(vals, tmem + ((threadIdx.x / kWarp) << 21));
     cuda::ptx::tcgen05_wait_ld();
-    const auto row_count = min(rows_per_tile, layout.rows - tile.row);
-    const size_t expert_count = static_cast<size_t>(gridDim.x) * columns;
-    const size_t expert = tile.expert + threadIdx.x;
+    const auto rcnt = min(kRowT, layout.x - r0);
+    const size_t ecnt = static_cast<size_t>(gridDim.x) * kCols;
+    const size_t ex = e0 + threadIdx.x;
 #pragma unroll
-    for (int i = 0; i < rows_per_tile; ++i) {
-        if (i < row_count) {
-            const auto r = (static_cast<size_t>(tile.row + i) * layout.splits) + tile.split;
-            scores[(r * expert_count) + expert] = __uint_as_float(vals[i]);
-        }
-    }
+    for (int i = 0; i < kRowT; ++i)
+        if (i < rcnt)
+            out[(((static_cast<size_t>(r0 + i) * layout.y) + sp) * ecnt) + ex] =
+                __uint_as_float(vals[i]);
     __syncthreads();
-    if (threadIdx.x < warp)
+    if (threadIdx.x < kWarp)
         cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, tmem, 32);
 }
 __device__ unsigned score_key(float s) {
-    const unsigned bits = __float_as_uint(s == 0.F ? 0.F : s);
-    return bits ^ ((bits & 0x80000000U) != 0 ? full_warp : 0x80000000U);
+    const unsigned b = __float_as_uint(s == 0.F ? 0.F : s);
+    return b ^ ((b & 0x80000000U) != 0 ? kFull : 0x80000000U);
 }
-template <int Experts> __device__ int best_expert(RankedExpert local) {
-    const unsigned mx = __reduce_max_sync(full_warp, local.key);
-    return __reduce_min_sync(full_warp, local.key == mx ? local.expert : Experts);
+template <int E> __device__ int best_ex(Ranked loc) {
+    const unsigned mx = __reduce_max_sync(kFull, loc.key);
+    return __reduce_min_sync(kFull, loc.key == mx ? loc.expert : E);
 }
-template <int Experts, int TopK, int PerThread>
-__device__ void collect_finalists(RankedExpert (&cands)[PerThread], RankedExpert* dest, int lane) {
-    constexpr RankedExpert inactive{0, Experts, 0.F};
+template <int E, int K, int PT>
+__device__ void collect_fin(Ranked (&cands)[PT], Ranked* dst, int lane) {
+    constexpr Ranked kOff{0, E, 0.F};
 #pragma unroll
-    for (int slot = 0; slot < TopK; ++slot) {
-        RankedExpert local = inactive;
+    for (int sl = 0; sl < K; ++sl) {
+        Ranked loc = kOff;
 #pragma unroll
-        for (const RankedExpert c : cands) {
-            if (c.key > local.key)
-                local = c;
-        }
-        const int e = best_expert<Experts>(local);
-        if (local.expert == e && (e != Experts || lane == 0)) {
-            dest[slot] = local;
+        for (const Ranked c : cands)
+            if (c.key > loc.key)
+                loc = c;
+        const int e = best_ex<E>(loc);
+        if (loc.expert == e && (e != E || lane == 0)) {
+            dst[sl] = loc;
 #pragma unroll
-            for (auto& c : cands) {
+            for (auto& c : cands)
                 if (c.expert == e)
-                    c = inactive;
-            }
+                    c = kOff;
         }
     }
 }
-template <int Experts, int TopK>
-__global__ __launch_bounds__(threads) void gate_select(SelectionInput in, FfnRoutes out) {
-    constexpr int per_thread = Experts / threads;
-    constexpr int finalists_count = (threads / warp) * TopK;
-    constexpr RankedExpert inactive{0, Experts, 0.F};
+template <int E, int K>
+__global__ __launch_bounds__(kThr) void gate_select(SelIn in, FfnRoutes out) {
+    constexpr int kPt = E / kThr;
+    constexpr int kFin = (kThr / kWarp) * K;
+    constexpr Ranked kOff{0, E, 0.F};
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < 0 || tid >= threads)
+    if (tid < 0 || tid >= kThr)
         __builtin_unreachable();
-    const int lane = tid % warp;
-    const int group = tid / warp;
+    const int lane = tid % kWarp;
+    const int grp = tid / kWarp;
     const int row = static_cast<int>(blockIdx.x);
-    const auto* src = in.scores + (static_cast<size_t>(row) * Experts * in.splits);
+    const auto* src = in.scores + (static_cast<size_t>(row) * E * in.splits);
     const auto* bias =
         in.image_mask != nullptr && in.image_mask[row] != 0 ? in.image_bias : in.bias;
-    RankedExpert cands[per_thread];
+    Ranked cands[kPt];
 #pragma unroll
-    for (int i = 0; i < per_thread; ++i) {
-        const int e = (i * threads) + tid;
+    for (int i = 0; i < kPt; ++i) {
+        const int e = (i * kThr) + tid;
         float v = src[e];
         for (int s = 1; s < in.splits; ++s)
-            v += src[(s * Experts) + e];
+            v += src[(s * E) + e];
         const float w = sqrtf(v > 20.F ? v : log1pf(expf(v)));
         const float sc = w + bias[e];
         cands[i] = {isnan(sc) ? 0U : score_key(sc), e, w};
     }
-    __shared__ RankedExpert finalists[finalists_count];
-    collect_finalists<Experts, TopK>(cands, finalists + (group * TopK), lane);
+    __shared__ Ranked fin[kFin];
+    collect_fin<E, K>(cands, fin + (grp * K), lane);
     __syncthreads();
-    if (group != 0)
+    if (grp != 0)
         return;
-    RankedExpert local = lane < finalists_count ? finalists[lane] : inactive;
-    float selected = 0.F;
+    Ranked loc = lane < kFin ? fin[lane] : kOff;
+    float sel = 0.F;
 #pragma unroll
-    for (int slot = 0; slot < TopK; ++slot) {
-        const int e = best_expert<Experts>(local);
-        const int owner = __reduce_min_sync(full_warp, local.expert == e ? lane : warp);
-        const float w = __shfl_sync(full_warp, local.weight, owner);
-        if (lane == slot) {
-            out.ids[(row * TopK) + slot] = min(e, Experts - 1);
-            selected = w;
-        }
-        if (lane == owner)
-            local = inactive;
+    for (int sl = 0; sl < K; ++sl) {
+        const int e = best_ex<E>(loc);
+        const int own = __reduce_min_sync(kFull, loc.expert == e ? lane : kWarp);
+        const float w = __shfl_sync(kFull, loc.weight, own);
+        if (lane == sl)
+            out.ids[(row * K) + sl] = min(e, E - 1), sel = w;
+        if (lane == own)
+            loc = kOff;
     }
-    float sum = selected;
+    float sum = sel;
     for (int d = 4; d != 0; d /= 2)
-        sum += __shfl_xor_sync(full_warp, sum, d);
-    if (lane < TopK)
-        out.weights[(row * TopK) + lane] = (selected / (sum + 1.e-20F)) * 1.5F;
+        sum += __shfl_xor_sync(kFull, sum, d);
+    if (lane < K)
+        out.weights[(row * K) + lane] = (sel / (sum + 1.e-20F)) * 1.5F;
 }
-struct MapRows {
-    int rows, tile_rows;
-};
-CUtensorMap encode_map(const void* data, MapRows shape) {
-    static const auto encoder = [] {
-        void* entry = nullptr;
-        check_cuda(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &entry, 12000,
+CUtensorMap encode_map(const void* data, int2 sh) {
+    static const auto enc = [] {
+        void* e = nullptr;
+        check_cuda(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &e, 12000,
                                                     cudaEnableDefault, nullptr));
-        return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(entry);
+        return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(e);
     }();
     CUtensorMap out{};
-    const cuuint64_t dims[]{hidden, static_cast<cuuint64_t>(shape.rows)};
-    const cuuint64_t strides[]{hidden * sizeof(__nv_bfloat16)};
-    const cuuint32_t tile[]{depth, static_cast<cuuint32_t>(shape.tile_rows)};
+    const cuuint64_t dims[]{kHid, static_cast<cuuint64_t>(sh.x)};
+    const cuuint64_t strides[]{kHid * sizeof(__nv_bfloat16)};
+    const cuuint32_t tile[]{kDep, static_cast<cuuint32_t>(sh.y)};
     const cuuint32_t units[]{1, 1};
-    const auto addr = reinterpret_cast<CUdeviceptr>(data);
-    if (encoder(&out, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, reinterpret_cast<void*>(addr), dims,
-                strides, tile, units, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-                CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+    if (enc(&out, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2,
+            reinterpret_cast<void*>(reinterpret_cast<CUdeviceptr>(data)), dims, strides, tile,
+            units, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
         check_cuda(cudaErrorInvalidValue);
     return out;
 }
@@ -282,58 +257,57 @@ size_t FfnWorkspace::device_bytes() const noexcept {
     return logits.size() + routing.size();
 }
 void reserve_ffn_gate(const FfnRank& rank) {
-    const int experts = rank.weights->router.rows;
+    const int ex = rank.weights->router.rows;
     int slots = rank.rows * 8;
-    if (experts == target_experts) {
+    if (ex == kTgtE) {
         slots = 0;
         for (int r = 1; r <= rank.rows; ++r)
             slots = std::max(slots, r * split_count(r, true));
     }
-    rank.workspace->logits.reserve(rank.device, static_cast<size_t>(slots) * experts * 4U);
+    rank.workspace->logits.reserve(rank.device, static_cast<size_t>(slots) * ex * 4U);
 }
 void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
     const auto& w = *rank.weights;
-    const int experts = w.router.rows;
-    const int splits = split_count(rank.rows, experts == target_experts);
+    const int ex = w.router.rows;
+    const int sp = split_count(rank.rows, ex == kTgtE);
     auto& scores = rank.workspace->logits;
-    scores.reserve(rank.device, static_cast<size_t>(rank.rows) * experts * splits * sizeof(float));
+    scores.reserve(rank.device, static_cast<size_t>(rank.rows) * ex * sp * sizeof(float));
     const Maps maps{
-        encode_map(rank.input, {rank.rows, rows_per_tile}),
-        encode_map(w.router.data, {experts, columns}),
+        encode_map(rank.input, {rank.rows, kRowT}),
+        encode_map(w.router.data, {ex, kCols}),
     };
     auto* vals = static_cast<float*>(scores.data());
-    gate_scores<<<dim3(experts / columns, ceil_div(rank.rows, rows_per_tile), splits), threads, 0,
-                  rank.stream>>>(maps, vals, {rank.rows, splits});
+    gate_scores<<<dim3(ex / kCols, cdiv(rank.rows, kRowT), sp), kThr, 0, rank.stream>>>(
+        maps, vals, {rank.rows, sp});
     check_cuda(cudaGetLastError());
-    const SelectionInput sel{vals, w.bias, w.image_bias, rank.image_mask, splits};
-    if (experts == target_experts)
-        gate_select<target_experts, 6><<<rank.rows, threads, 0, rank.stream>>>(sel, routes);
+    const SelIn sel{vals, w.bias, w.image_bias, rank.image_mask, sp};
+    if (ex == kTgtE)
+        gate_select<kTgtE, 6><<<rank.rows, kThr, 0, rank.stream>>>(sel, routes);
     else
-        gate_select<draft_experts, 3><<<rank.rows, threads, 0, rank.stream>>>(sel, routes);
+        gate_select<kDrfE, 3><<<rank.rows, kThr, 0, rank.stream>>>(sel, routes);
     check_cuda(cudaGetLastError());
 }
-FfnWeights load_ffn(const RankWeights& weights, std::string_view layer_prefix, int rank) {
+FfnWeights load_ffn(const RankWeights& w, std::string_view pfx, int rank) {
     if (rank < 0 || rank >= dep_ranks)
         throw std::invalid_argument("Invalid DeepSeek expert rank");
-    const std::string p = std::string(layer_prefix) + ".ffn";
-    const Matrix router = weights.at(p + ".gate.weight");
-    const Matrix bias = weights.at(p + ".gate.bias");
-    const Matrix image_bias = weights.at(p + ".gate.bias_vl");
-    if ((router.rows != target_experts && router.rows != draft_experts) ||
-        router.cols != hidden_width || router.format != WeightFormat::bf16 ||
-        bias.rows != router.rows || bias.cols != 1 || bias.format != WeightFormat::fp32 ||
-        image_bias.rows != router.rows || image_bias.cols != 1 ||
-        image_bias.format != WeightFormat::fp32)
+    const std::string p = std::string(pfx) + ".ffn";
+    const Matrix r = w.at(p + ".gate.weight");
+    const Matrix b = w.at(p + ".gate.bias");
+    const Matrix ib = w.at(p + ".gate.bias_vl");
+    if ((r.rows != kTgtE && r.rows != kDrfE) || r.cols != hidden_width ||
+        r.format != WeightFormat::bf16 || b.rows != r.rows || b.cols != 1 ||
+        b.format != WeightFormat::fp32 || ib.rows != r.rows || ib.cols != 1 ||
+        ib.format != WeightFormat::fp32)
         throw std::invalid_argument("Invalid DeepSeek routing tensors at " + p);
-    const auto* packed = weights.packed_ffn(layer_prefix);
+    const auto* packed = w.packed_ffn(pfx);
     if (packed == nullptr)
         throw std::runtime_error("Missing packed MegaMoE weights at " + p);
     return {
-        router,
-        static_cast<const float*>(bias.data),
-        static_cast<const float*>(image_bias.data),
-        router.rows / dep_ranks,
-        router.rows == target_experts ? 6 : 3,
+        r,
+        static_cast<const float*>(b.data),
+        static_cast<const float*>(ib.data),
+        r.rows / dep_ranks,
+        r.rows == kTgtE ? 6 : 3,
         packed,
     };
 }

@@ -12,11 +12,14 @@ using u8 = uint8_t;
 using u32 = uint32_t;
 using i32t = int32_t;
 using i64t = int64_t;
-template <class T> __host__ __device__ constexpr i32t i32(T v) {
-    return static_cast<i32t>(v);
+template <class T, class U> __host__ __device__ constexpr T as(U v) noexcept {
+    return static_cast<T>(v);
 }
-template <class T> __host__ __device__ constexpr i64t i64(T v) {
-    return static_cast<i64t>(v);
+template <class T> __host__ __device__ constexpr i32t i32(T v) noexcept {
+    return as<i32t>(v);
+}
+template <class T> __host__ __device__ constexpr i64t i64(T v) noexcept {
+    return as<i64t>(v);
 }
 __device__ i64t gid() {
     return (i64(blockIdx.x) * blockDim.x) + threadIdx.x;
@@ -24,8 +27,8 @@ __device__ i64t gid() {
 __device__ i64t gstep() {
     return i64(gridDim.x) * blockDim.x;
 }
-constexpr i32t kT = 256, kW = 32, kPost = hc_streams, kComb = 2 * hc_streams;
-constexpr i32t kModW = 5120, kModSz = hc_streams * kModW;
+constexpr i32t kT = 256, kW = 32, kPost = hc_streams, kComb = 2 * hc_streams, kModW = 5120,
+               kModSz = hc_streams * kModW;
 enum class MixOp { expand, pre, post, standalone_post, mean };
 struct RopeA {
     bf16* in;
@@ -81,7 +84,7 @@ __device__ float block_rms(float sum, i32t w, float eps, float* sm) {
     if (warp == 0) {
         sum = rsum(lane < kT / 32 ? sm[lane] : 0.0F);
         if (lane == 0)
-            sm[0] = rsqrtf((sum / static_cast<float>(w)) + eps);
+            sm[0] = rsqrtf((sum / as<float>(w)) + eps);
     }
     __syncthreads();
     return sm[0];
@@ -99,12 +102,12 @@ __global__ void rms_k(const T* vals, const bf16* wt, bf16* out, i32t w, float ep
     const i64t base = i64(blockIdx.x) * w;
     float sum = 0.0F;
     for (auto i = i32(threadIdx.x); i < w; i += kT) {
-        const auto v = static_cast<float>(vals[base + i]);
+        const auto v = as<float>(vals[base + i]);
         sum = fmaf(v, v, sum);
     }
     const float inv = block_rms(sum, w, eps, sm);
     for (auto i = i32(threadIdx.x); i < w; i += kT)
-        out[base + i] = __float2bfloat16(static_cast<float>(vals[base + i]) * inv *
+        out[base + i] = __float2bfloat16(as<float>(vals[base + i]) * inv *
                                          (wt == nullptr ? 1.0F : __bfloat162float(wt[i])));
 }
 __global__ void rope_k(RopeA a) {
@@ -115,11 +118,11 @@ __global__ void rope_k(RopeA a) {
         const i64t off = ((i / pairs) * a.w) + a.w - a.rw + (p * 2);
         float s = NAN;
         float c = NAN;
-        sincosf(static_cast<float>(a.pos[tok]) * a.freq[p], &s, &c);
+        sincosf(as<float>(a.pos[tok]) * a.freq[p], &s, &c);
         const float x = __bfloat162float(a.in[off]);
         const float y = __bfloat162float(a.in[off + 1]);
         s = a.inv ? -s : s;
-        a.in[off] = __float2bfloat16((x * c) - (y * s));
+        a.in[off] = __float2bfloat16((x * c) - (y * s)),
         a.in[off + 1] = __float2bfloat16((x * s) + (y * c));
     }
 }
@@ -128,26 +131,26 @@ __global__ void dspark_tok_k(DsparkS s) {
         s.out[i] = i % s.bs == 0 ? s.anc[i / s.bs] : s.noise;
 }
 template <typename T>
-cudaError_t norm_rows(const T* in, const void* wt, void* out, i32t rows, i32t w, float eps,
+cudaError_t norm_rows(const T* in, const void* wt, void* out, i32t n, i32t w, float eps,
                       cudaStream_t s) {
-    if (rows == 0)
+    if (n == 0)
         return cudaSuccess;
-    if (rows < 0 || w <= 0 || !(eps > 0.0F) || in == nullptr || out == nullptr)
+    if (n < 0 || w <= 0 || !(eps > 0.0F) || in == nullptr || out == nullptr)
         return cudaErrorInvalidValue;
-    rms_k<<<rows, kT, 0, s>>>(in, static_cast<const bf16*>(wt), static_cast<bf16*>(out), w, eps);
+    rms_k<<<n, kT, 0, s>>>(in, as<const bf16*>(wt), as<bf16*>(out), w, eps);
     return cudaGetLastError();
 }
 template <CacheFormat fmt> __device__ float pack_scale(float mx, u8& sb) {
     if constexpr (fmt == CacheFormat::global_nvfp4) {
         const auto q = __nv_fp8_e4m3(fminf(fmaxf(mx * (1.0F / 6.0F), 0x1p-9F), 448.0F));
         sb = q.__x;
-        return static_cast<float>(q);
+        return as<float>(q);
     }
     constexpr bool fp8 = fmt == CacheFormat::swa_mxfp8;
     constexpr float flr = fp8 ? 1.e-4F : 6.0F * 0x1p-126F;
     constexpr float inv = fp8 ? 1.0F / 448.0F : 1.0F / 6.0F;
     sb = (__float_as_uint(fmaxf(mx, flr) * inv) + 0x007fffffU) >> 23;
-    return __uint_as_float(static_cast<u32>(sb) << 23);
+    return __uint_as_float(as<u32>(sb) << 23);
 }
 template <CacheFormat fmt, bool paged = false>
 __global__ void pack_k(const bf16* in, const float* freq, const i32t* pos, const i64t* slots,
@@ -169,7 +172,7 @@ __global__ void pack_k(const bf16* in, const float* freq, const i32t* pos, const
             const float oth = __shfl_xor_sync(0xffffffffU, v, 1);
             float s = NAN;
             float c = NAN;
-            sincosf(static_cast<float>(pos[row]) * freq[(col - (head_width - 64)) / 2], &s, &c);
+            sincosf(as<float>(pos[row]) * freq[(col - (head_width - 64)) / 2], &s, &c);
             v = (v * c) + (oth * (col % 2 == 0 ? -s : s));
         }
     }
@@ -192,7 +195,7 @@ __global__ void pack_k(const bf16* in, const float* freq, const i32t* pos, const
     } else {
         const u8 cd =
             __nv_cvt_float_to_fp4(nv4 ? __fdiv_rn(v, sc) : v / sc, __NV_E2M1, cudaRoundNearest);
-        const u32 oth = __shfl_xor_sync(0xffffffffU, static_cast<u32>(cd), 1);
+        const u32 oth = __shfl_xor_sync(0xffffffffU, as<u32>(cd), 1);
         if (col % 2 == 0)
             vals[col / 2] = cd | (oth << 4);
     }
@@ -226,7 +229,7 @@ __global__ void compress_k(CompA a) {
         const float ea = __expf(lg[c] - m);
         const float eb = __expf(rg[c] - m);
         const float inv = __fdividef(1.0F, ea + eb);
-        pooled[i] = __fadd_rn(__fmul_rn(ea * inv, l[c]), __fmul_rn(eb * inv, r[c]));
+        pooled[i] = __fadd_rn(__fmul_rn(ea * inv, l[c]), __fmul_rn(eb * inv, r[c])),
         sum = __fadd_rn(sum, __fmul_rn(pooled[i], pooled[i]));
     }
     const float inv = block_rms(sum, head_width, a.eps, sm);
@@ -254,11 +257,10 @@ __global__ void proj_mix_k(const bf16* res, const float* wt, float* coeff, i32t 
     const auto* pr = wt + (i64(blockIdx.y) * kModSz);
     float dot = 0.0F;
 #pragma unroll 16
-    for (i32t c = lane; c < kModSz; c += kW) {
-        const float w =
-            tf32 ? __uint_as_float((__float_as_uint(pr[c]) + 0x1000U) & 0xffffe000U) : pr[c];
-        dot = fmaf(__bfloat162float(in[c]), w, dot);
-    }
+    for (i32t c = lane; c < kModSz; c += kW)
+        dot = fmaf(__bfloat162float(in[c]),
+                   tf32 ? __uint_as_float((__float_as_uint(pr[c]) + 0x1000U) & 0xffffe000U) : pr[c],
+                   dot);
     dot = rsum(dot);
     if (lane == 0)
         coeff[(i64(tok) * hc_coefficients) + blockIdx.y] = dot;
@@ -300,8 +302,7 @@ template <i32t tpb, bool tf32>
 cudaError_t proj_mix(const bf16* in, MixP p, float* coeff, i32t rows, cudaStream_t s) {
     proj_mix_k<tpb, tf32>
         <<<dim3(((rows - 1) / tpb) + 1, hc_coefficients), tpb * kW, 0, s>>>(in, p.w, coeff, rows);
-    const auto st = cudaGetLastError();
-    if (st != cudaSuccess)
+    if (const auto st = cudaGetLastError(); st != cudaSuccess)
         return st;
     fin_mix_k<<<rows, kT, 0, s>>>(in, p, coeff);
     return cudaGetLastError();
@@ -326,22 +327,22 @@ template <MixOp op> __global__ void apply_k(ApplyA a) {
         if constexpr (op == MixOp::expand) {
             for (i32t s = 0; s < hc_streams; ++s)
                 a.out[base + (i64(s) * a.w)] = a.in[i];
-            continue;
-        }
-        float vals[hc_streams];
-        for (i32t s = 0; s < hc_streams; ++s)
-            vals[s] = __bfloat162float(a.res[base + (i64(s) * a.w)]);
-        if constexpr (op == MixOp::mean) {
-            a.out[(row * a.stride) + col] =
-                __float2bfloat16((vals[0] + vals[1] + vals[2] + vals[3]) / hc_streams);
-        } else if constexpr (op == MixOp::pre) {
-            const auto* mix = a.coeff + (row * hc_coefficients);
-            float sum = 0.0F;
-            for (i32t s = 0; s < hc_streams; ++s)
-                sum = fmaf(mix[s], vals[s], sum);
-            a.out[i] = __float2bfloat16(sum);
         } else {
-            apply_post<op == MixOp::standalone_post>(a, i, vals, base);
+            float vals[hc_streams];
+            for (i32t s = 0; s < hc_streams; ++s)
+                vals[s] = __bfloat162float(a.res[base + (i64(s) * a.w)]);
+            if constexpr (op == MixOp::mean) {
+                a.out[(row * a.stride) + col] =
+                    __float2bfloat16((vals[0] + vals[1] + vals[2] + vals[3]) / hc_streams);
+            } else if constexpr (op == MixOp::pre) {
+                const auto* mix = a.coeff + (row * hc_coefficients);
+                float sum = 0.0F;
+                for (i32t s = 0; s < hc_streams; ++s)
+                    sum = fmaf(mix[s], vals[s], sum);
+                a.out[i] = __float2bfloat16(sum);
+            } else {
+                apply_post<op == MixOp::standalone_post>(a, i, vals, base);
+            }
         }
     }
 }
@@ -351,176 +352,139 @@ __global__ void init_coeff_k(float* coeff, i32t rows) {
         coeff[i] = i % hc_coefficients == 0 ? 1.0F : 0.0F;
 }
 template <MixOp op>
-cudaError_t apply(const void* in, const void* res, const float* coeff, void* out, i32t rows, i32t w,
-                  i32t stride, cudaStream_t s) {
+cudaError_t apply(const void* in, const void* res, const float* c, void* out, i32t rows, i32t w,
+                  i32t st, cudaStream_t s) {
     if (rows == 0)
         return cudaSuccess;
     constexpr bool post = op == MixOp::post || op == MixOp::standalone_post;
     if (rows < 0 || w <= 0 || out == nullptr || (op != MixOp::expand && res == nullptr) ||
-        (op == MixOp::mean && stride < w) || ((post || op == MixOp::expand) && in == nullptr) ||
-        ((op == MixOp::pre || post) && coeff == nullptr))
+        (op == MixOp::mean && st < w) || ((post || op == MixOp::expand) && in == nullptr) ||
+        ((op == MixOp::pre || post) && c == nullptr))
         return cudaErrorInvalidValue;
     const i64t n = i64(rows) * w;
-    const auto* ip = static_cast<const bf16*>(in);
-    const auto* rp = static_cast<const bf16*>(res);
-    auto* dp = static_cast<bf16*>(out);
-    apply_k<op><<<grid_for(n), kT, 0, s>>>(ApplyA{ip, rp, coeff, dp, n, w, stride});
+    apply_k<op><<<grid_for(n), kT, 0, s>>>(
+        {as<const bf16*>(in), as<const bf16*>(res), c, as<bf16*>(out), n, w, st});
     return cudaGetLastError();
 }
 }
-cudaError_t embedding(const void* table, int32_t vocabulary, int32_t width, const int32_t* tokens,
-                      void* output, int32_t rows, cudaStream_t stream) {
-    if (rows == 0)
+cudaError_t embedding(const void* t, i32t v, i32t w, const i32t* tok, void* out, i32t n,
+                      cudaStream_t s) {
+    if (n == 0)
         return cudaSuccess;
-    if (rows < 0 || width <= 0 || vocabulary <= 0 || table == nullptr || tokens == nullptr ||
-        output == nullptr)
+    if (n < 0 || w <= 0 || v <= 0 || t == nullptr || tok == nullptr || out == nullptr)
         return cudaErrorInvalidValue;
-    gather_k<<<grid_for(i64(rows) * width), kT, 0, stream>>>(
-        static_cast<const bf16*>(table), rows, tokens, width, static_cast<bf16*>(output),
-        vocabulary);
+    gather_k<<<grid_for(i64(n) * w), kT, 0, s>>>(as<const bf16*>(t), n, tok, w, as<bf16*>(out), v);
     return cudaGetLastError();
 }
-cudaError_t gather_rows(const void* input, const int32_t* indices, void* output, int32_t rows,
-                        int32_t width, cudaStream_t stream) {
-    return embedding(input, INT32_MAX, width, indices, output, rows, stream);
+cudaError_t gather_rows(const void* in, const i32t* idx, void* out, i32t n, i32t w,
+                        cudaStream_t s) {
+    return embedding(in, INT32_MAX, w, idx, out, n, s);
 }
-cudaError_t rms_norm(const void* input, const void* weight, void* output, int32_t rows,
-                     int32_t width, float epsilon, cudaStream_t stream) {
-    return norm_rows(static_cast<const bf16*>(input), weight, output, rows, width, epsilon, stream);
+cudaError_t rms_norm(const void* in, const void* wt, void* out, i32t n, i32t w, float eps,
+                     cudaStream_t s) {
+    return norm_rows(as<const bf16*>(in), wt, out, n, w, eps, s);
 }
-cudaError_t rms_norm_fp32(const float* input, const void* weight, void* output, int32_t rows,
-                          int32_t width, float epsilon, cudaStream_t stream) {
-    return norm_rows(input, weight, output, rows, width, epsilon, stream);
+cudaError_t rms_norm_fp32(const float* in, const void* wt, void* out, i32t n, i32t w, float eps,
+                          cudaStream_t s) {
+    return norm_rows(in, wt, out, n, w, eps, s);
 }
-cudaError_t rope(void* input, const float* frequencies, const int32_t* positions, int32_t rows,
-                 int32_t heads, int32_t width, int32_t rotary_width, bool inverse,
-                 cudaStream_t stream) {
-    if (rows == 0 || rotary_width == 0)
+cudaError_t rope(void* in, const float* fq, const i32t* pos, i32t r, i32t h, i32t w, i32t rw,
+                 bool inv, cudaStream_t s) {
+    if (r == 0 || rw == 0)
         return cudaSuccess;
-    if (rows < 0 || heads <= 0 || rotary_width < 0 || rotary_width % 2 != 0 ||
-        rotary_width > width || input == nullptr || frequencies == nullptr ||
-        positions == nullptr || i64(rows) * heads > INT64_MAX / width)
+    if (r < 0 || h <= 0 || rw < 0 || rw % 2 != 0 || rw > w || in == nullptr || fq == nullptr ||
+        pos == nullptr || i64(r) * h > INT64_MAX / w)
         return cudaErrorInvalidValue;
-    const auto n = i64(rows) * heads * (rotary_width / 2);
-    auto* inp = static_cast<bf16*>(input);
-    const RopeA a{inp, frequencies, positions, n, heads, width, rotary_width, inverse};
-    rope_k<<<grid_for(n), kT, 0, stream>>>(a);
+    const auto n = i64(r) * h * (rw / 2);
+    rope_k<<<grid_for(n), kT, 0, s>>>({as<bf16*>(in), fq, pos, n, h, w, rw, inv});
     return cudaGetLastError();
 }
-cudaError_t dspark_tokens(const int32_t* anchors, int32_t noise_token, int32_t* output,
-                          int32_t rows, int32_t block_size, cudaStream_t stream) {
-    if (rows == 0)
+cudaError_t dspark_tokens(const i32t* anc, i32t noise, i32t* out, i32t r, i32t bs, cudaStream_t s) {
+    if (r == 0)
         return cudaSuccess;
-    if (rows < 0 || block_size <= 0 || noise_token < 0 || anchors == nullptr || output == nullptr)
+    if (r < 0 || bs <= 0 || noise < 0 || anc == nullptr || out == nullptr)
         return cudaErrorInvalidValue;
-    const int64_t n = i64(rows) * block_size;
-    dspark_tok_k<<<grid_for(n), kT, 0, stream>>>({anchors, output, n, block_size, noise_token});
+    const i64t n = i64(r) * bs;
+    dspark_tok_k<<<grid_for(n), kT, 0, s>>>({anc, out, n, bs, noise});
     return cudaGetLastError();
 }
-cudaError_t pack(const void* input, const int64_t* slots, uint8_t* output, int32_t rows,
-                 CacheFormat format, cudaStream_t stream) {
-    if (rows == 0)
+cudaError_t pack(const void* in, const i64t* sl, u8* out, i32t n, CacheFormat fmt, cudaStream_t s) {
+    if (n == 0)
         return cudaSuccess;
-    if (rows < 0 || input == nullptr || output == nullptr)
+    if (n < 0 || in == nullptr || out == nullptr)
         return cudaErrorInvalidValue;
-    const auto* v = static_cast<const bf16*>(input);
-    if (format == CacheFormat::swa_mxfp8)
-        pack_k<CacheFormat::swa_mxfp8>
-            <<<rows, head_width, 0, stream>>>(v, nullptr, nullptr, slots, output);
-    else if (format == CacheFormat::index_mxfp4)
-        pack_k<CacheFormat::index_mxfp4>
-            <<<rows, index_width, 0, stream>>>(v, nullptr, nullptr, slots, output);
-    else if (format == CacheFormat::index_mxfp4_page64)
+    const auto* v = as<const bf16*>(in);
+    if (fmt == CacheFormat::swa_mxfp8)
+        pack_k<CacheFormat::swa_mxfp8><<<n, head_width, 0, s>>>(v, nullptr, nullptr, sl, out);
+    else if (fmt == CacheFormat::index_mxfp4)
+        pack_k<CacheFormat::index_mxfp4><<<n, index_width, 0, s>>>(v, nullptr, nullptr, sl, out);
+    else if (fmt == CacheFormat::index_mxfp4_page64)
         pack_k<CacheFormat::index_mxfp4, true>
-            <<<rows, index_width, 0, stream>>>(v, nullptr, nullptr, slots, output);
+            <<<n, index_width, 0, s>>>(v, nullptr, nullptr, sl, out);
     else
         return cudaErrorInvalidValue;
     return cudaGetLastError();
 }
-cudaError_t pack_global_nvfp4(const void* normalized, const float* frequencies,
-                              const int32_t* positions, const int64_t* slots, uint8_t* output,
-                              int32_t rows, cudaStream_t stream) {
-    if (rows == 0)
+cudaError_t pack_global_nvfp4(const void* in, const float* fq, const i32t* pos, const i64t* sl,
+                              u8* out, i32t n, cudaStream_t s) {
+    if (n == 0)
         return cudaSuccess;
-    if (rows < 0 || normalized == nullptr || frequencies == nullptr || positions == nullptr ||
-        output == nullptr)
+    if (n < 0 || in == nullptr || fq == nullptr || pos == nullptr || out == nullptr)
         return cudaErrorInvalidValue;
-    pack_k<CacheFormat::global_nvfp4><<<rows, head_width, 0, stream>>>(
-        static_cast<const bf16*>(normalized), frequencies, positions, slots, output);
+    pack_k<CacheFormat::global_nvfp4>
+        <<<n, head_width, 0, s>>>(as<const bf16*>(in), fq, pos, sl, out);
     return cudaGetLastError();
 }
-cudaError_t copy_cache_rows(const void* source, const int32_t* source_rows,
-                            const int64_t* destination_rows, void* destination, int32_t rows,
-                            int32_t row_bytes, cudaStream_t stream) {
-    if (rows == 0)
+cudaError_t copy_cache_rows(const void* src, const i32t* sr, const i64t* dr, void* dst, i32t n,
+                            i32t rb, cudaStream_t s) {
+    if (n == 0)
         return cudaSuccess;
-    if (rows < 0 || source == nullptr || destination == nullptr || row_bytes <= 0 ||
-        row_bytes % 4 != 0 ||
-        (reinterpret_cast<uintptr_t>(source) | reinterpret_cast<uintptr_t>(destination)) % 4 != 0)
+    if (n < 0 || src == nullptr || dst == nullptr || rb <= 0 || rb % 4 != 0 ||
+        (reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) % 4 != 0)
         return cudaErrorInvalidValue;
-    copy_rows_k<<<rows, kT, 0, stream>>>(static_cast<const uint32_t*>(source), source_rows,
-                                         destination_rows, static_cast<uint32_t*>(destination),
-                                         row_bytes / 4);
+    copy_rows_k<<<n, kT, 0, s>>>(as<const u32*>(src), sr, dr, as<u32*>(dst), rb / 4);
     return cudaGetLastError();
 }
-cudaError_t compress_pairs(const float* projected, const float* gates, const float* saved,
-                           const float* saved_gates, const PairEmission* emissions,
-                           const void* norm, void* latent, int32_t rows, float epsilon,
-                           cudaStream_t stream) {
-    if (rows == 0)
+cudaError_t compress_pairs(const float* p, const float* g, const float* sv, const float* svg,
+                           const PairEmission* em, const void* nm, void* lat, i32t n, float eps,
+                           cudaStream_t s) {
+    if (n == 0)
         return cudaSuccess;
-    if (rows < 0 || projected == nullptr || gates == nullptr || emissions == nullptr ||
-        latent == nullptr || !(epsilon > 0.0F) || ((saved == nullptr) != (saved_gates == nullptr)))
+    if (n < 0 || p == nullptr || g == nullptr || em == nullptr || lat == nullptr || !(eps > 0.0F) ||
+        ((sv == nullptr) != (svg == nullptr)))
         return cudaErrorInvalidValue;
-    const auto* np = static_cast<const bf16*>(norm);
-    auto* lp = static_cast<bf16*>(latent);
-    const CompA a{projected, gates, saved, saved_gates, emissions, np, lp, epsilon};
-    compress_k<<<rows, kT, 0, stream>>>(a);
+    compress_k<<<n, kT, 0, s>>>({p, g, sv, svg, em, as<const bf16*>(nm), as<bf16*>(lat), eps});
     return cudaGetLastError();
 }
-cudaError_t mhc_expand(const void* input, void* residual, float* initial_pre, int32_t rows,
-                       int32_t width, cudaStream_t stream) {
-    const auto st =
-        apply<MixOp::expand>(input, nullptr, nullptr, residual, rows, width, width, stream);
-    if (st != cudaSuccess || rows == 0 || initial_pre == nullptr)
+cudaError_t mhc_expand(const void* in, void* res, float* pre, i32t n, i32t w, cudaStream_t s) {
+    const auto st = apply<MixOp::expand>(in, nullptr, nullptr, res, n, w, w, s);
+    if (st != cudaSuccess || n == 0 || pre == nullptr)
         return st;
-    init_coeff_k<<<grid_for(i64(rows) * hc_coefficients), kT, 0, stream>>>(initial_pre, rows);
+    init_coeff_k<<<grid_for(i64(n) * hc_coefficients), kT, 0, s>>>(pre, n);
     return cudaGetLastError();
 }
-cudaError_t mhc_mix(const void* residual, const float* projection, const float* scale,
-                    const float* base, float* coefficients, int32_t rows, int32_t width,
-                    float norm_epsilon, float mix_epsilon, int32_t iterations, cudaStream_t stream,
-                    MhcPrecision precision) {
-    if (rows == 0)
+cudaError_t mhc_mix(const void* res, const float* pr, const float* sc, const float* bs, float* c,
+                    i32t n, i32t w, float ne, float me, i32t it, cudaStream_t s, MhcPrecision m) {
+    if (n == 0)
         return cudaSuccess;
-    if (rows < 0 || width != kModW || residual == nullptr || projection == nullptr ||
-        scale == nullptr || base == nullptr || coefficients == nullptr || !(norm_epsilon > 0.0F) ||
-        !(mix_epsilon >= 0.0F) || iterations <= 0)
+    if (n < 0 || w != kModW || res == nullptr || pr == nullptr || sc == nullptr || bs == nullptr ||
+        c == nullptr || !(ne > 0.0F) || !(me >= 0.0F) || it <= 0)
         return cudaErrorInvalidValue;
-    const MixP cfg{projection, scale, base, norm_epsilon, mix_epsilon, iterations};
-    const auto* in = static_cast<const bf16*>(residual);
-    if (precision == MhcPrecision::tf32)
-        return rows <= 6 ? proj_mix<1, true>(in, cfg, coefficients, rows, stream)
-                         : proj_mix<8, true>(in, cfg, coefficients, rows, stream);
-    return rows <= 6 ? proj_mix<1, false>(in, cfg, coefficients, rows, stream)
-                     : proj_mix<8, false>(in, cfg, coefficients, rows, stream);
+    const MixP cfg{pr, sc, bs, ne, me, it};
+    const auto* in = as<const bf16*>(res);
+    if (m == MhcPrecision::tf32)
+        return n <= 6 ? proj_mix<1, true>(in, cfg, c, n, s) : proj_mix<8, true>(in, cfg, c, n, s);
+    return n <= 6 ? proj_mix<1, false>(in, cfg, c, n, s) : proj_mix<8, false>(in, cfg, c, n, s);
 }
-cudaError_t mhc_pre(const void* residual, const float* coefficients, void* output, int32_t rows,
-                    int32_t width, cudaStream_t stream) {
-    return apply<MixOp::pre>(nullptr, residual, coefficients, output, rows, width, width, stream);
+cudaError_t mhc_pre(const void* res, const float* c, void* out, i32t n, i32t w, cudaStream_t s) {
+    return apply<MixOp::pre>(nullptr, res, c, out, n, w, w, s);
 }
-cudaError_t mhc_post(const void* input, const void* residual, const float* coefficients,
-                     void* output, int32_t rows, int32_t width, cudaStream_t stream) {
-    return apply<MixOp::post>(input, residual, coefficients, output, rows, width, width, stream);
+cudaError_t mhc_post(const void* in, const void* res, const float* c, void* out, i32t n, i32t w,
+                     cudaStream_t s, bool solo) {
+    return solo ? apply<MixOp::standalone_post>(in, res, c, out, n, w, w, s)
+                : apply<MixOp::post>(in, res, c, out, n, w, w, s);
 }
-cudaError_t mhc_post_standalone(const void* input, const void* residual, const float* coefficients,
-                                void* output, int32_t rows, int32_t width, cudaStream_t stream) {
-    return apply<MixOp::standalone_post>(input, residual, coefficients, output, rows, width, width,
-                                         stream);
-}
-cudaError_t mhc_mean(const void* residual, void* output, int32_t rows, int32_t width,
-                     int32_t output_stride, cudaStream_t stream) {
-    return apply<MixOp::mean>(nullptr, residual, nullptr, output, rows, width, output_stride,
-                              stream);
+cudaError_t mhc_mean(const void* res, void* out, i32t n, i32t w, i32t st, cudaStream_t s) {
+    return apply<MixOp::mean>(nullptr, res, nullptr, out, n, w, st, s);
 }
 }

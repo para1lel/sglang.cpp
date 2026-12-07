@@ -1,15 +1,10 @@
-#include "sglang/runtime/execution/tp_verify_graph.h"
+#include "sglang/decoder_verify.h"
 
-#include "sglang/decoder_cuda.cuh"
 #include "sglang/parallel/client.h"
-#include "sglang/runtime/execution/decoder_forward_layers.h"
-#include "sglang/text/gdn_local.h"
 
-#include <algorithm>
 #include <exception>
 #include <iostream>
 #include <new>
-#include <stdexcept>
 
 namespace sglang::decoder {
 
@@ -113,9 +108,9 @@ bool valid_caches(const Request& req, int need) {
 int seed_depth(const VerificationRow* pkt, const VerificationRow& s, cudaStream_t stream,
                const Layout& lay, int lane) {
     if (!s.first || (s.request == nullptr) || (s.verification == nullptr) || s.position < 0 ||
-        !s.verification->rank_local_gdn() || s.verification->stream() != stream)
+        !s.verification->rank_local_gdn || s.verification->stream != stream)
         return 0;
-    const int d = s.verification->pending_rows();
+    const int d = s.verification->pending_rows;
     if (d < 1 || d > target_verify_max_rows || s.position > text_attention_max_tokens - d ||
         !valid_caches(*s.request, s.position + d))
         return 0;

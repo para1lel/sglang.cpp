@@ -1,24 +1,12 @@
-#include "sglang/text/mtp/draft_state.h"
+#include "sglang/decoder_mtp.h"
 
-#include "sglang/decoder_media_internal.h"
-#include "sglang/decoder_prefill.h"
-#include "sglang/decoder_verify.h"
 #include "sglang/parallel/client.h"
-#include "sglang/runtime/cache/prefix_residency.h"
-#include "sglang/text/mtp/draft_batch_ops.h"
 #include "sglang/text/mtp/draft_stream.h"
-#include "sglang/text/mtp/tc_vocab.h"
 
-#include <algorithm>
-#include <array>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
+#include <iostream>
 #include <numeric>
-#include <stdexcept>
-#include <string>
-#include <utility>
-#include <vector>
 
 namespace sglang::decoder {
 namespace {
@@ -37,7 +25,7 @@ bool prepare_streaming(int device) {
     return false;
 }
 
-void prep_seed_fc(const MtpDraftWeights::State& m, const PrefillProjections& tile,
+void prep_seed_fc(const MtpDraftWeights& m, const PrefillProjections& tile,
                   const MtpPrefillBuffers& b, const Bf16* hidden, const Bf16* residual,
                   const Bf16* final_norm, const int* shifted, int pos, const MediaPrefill* media) {
     auto* const s = tile.stream;
@@ -53,6 +41,42 @@ void prep_seed_fc(const MtpDraftWeights::State& m, const PrefillProjections& til
                                   hidden_size, tile.rows, b.concatenated, s),
           "Normalize and concatenate MTP prefill inputs");
     tile.project_seed_fc(m.fc, b.concatenated, b.embedding);
+}
+
+void append_prefill(MtpDraftRequest& r, int first, int n, const MtpPrefillBuffers& b,
+                    cudaStream_t stream, const MediaPrefill* media) {
+    const auto& m = *r.weights;
+    check(media != nullptr
+              ? mrope_gqa_preprocess_keys(media->positions + first, n, b.keys, m.gqa.key_norm,
+                                          b.rope_keys, stream, m.geometry)
+              : text_gqa_preprocess_keys(first, n, b.keys, m.gqa.key_norm, b.rope_keys, stream,
+                                         m.geometry),
+          "Rotate MTP prefill keys");
+    check(mxfp8_kv_append(r.cache, r.pages, first, n, b.rope_keys, b.values, stream, m.geometry),
+          "Append MTP prefill MXFP8 KV");
+    r.prefix += n;
+    r.scored = false;
+}
+
+int score_token(const MtpDraftRequest& r) {
+    const auto& tr = r.memory.transfers();
+    const auto* h = static_cast<const TextLogitCandidate*>(tr.verification_results.get());
+    return r.mapped_score ? h->token_id : tr.winner;
+}
+
+TextLogitCandidate tp_winner(const MtpDraftRequest& r) {
+    auto w = r.mapped_score ? *static_cast<const TextLogitCandidate*>(
+                                  r.memory.transfers().verification_results.get())
+                            : r.retry_winner;
+    const auto& m = *r.weights;
+    w.token_id = (w.token_id >= 0 && w.token_id < m.lm_head.rows) ? w.token_id + m.vocab_begin : -1;
+    return w;
+}
+
+int validate_draft_request(const MtpDraftWeights* w, int cap) {
+    if (w == nullptr || cap < 1 || cap > text_attention_max_tokens)
+        throw std::invalid_argument("Invalid MTP draft weights or capacity");
+    return w->device;
 }
 }
 
@@ -73,9 +97,9 @@ void interleave_draft_fc(const Bf16* gathered, Bf16* out, int rows, cudaStream_t
     }
 }
 
-void project_draft_scores(MtpDraftRequest::State* const* batch, int count, bool int8,
-                          cudaStream_t stream, int offset) {
-    const auto& m = batch[0]->model();
+void project_draft_scores(MtpDraftRequest* const* batch, int count, bool int8, cudaStream_t stream,
+                          int offset) {
+    const auto& m = *batch[0]->weights;
     if (int8) {
         if (count == 1) {
             const auto& w = batch[0]->work;
@@ -109,9 +133,9 @@ void project_draft_scores(MtpDraftRequest::State* const* batch, int count, bool 
           "Run batched BF16 MTP vocabulary head");
 }
 
-void select_draft_single(MtpDraftRequest::State& st, cudaStream_t stream,
+void select_draft_single(MtpDraftRequest& st, cudaStream_t stream,
                          const ConstraintWorkspace* scratch, const ConstraintCandidates* allowed) {
-    st.int8_score = st.model().quantized_head != nullptr && allowed == nullptr;
+    st.int8_score = st.weights->quantized_head != nullptr && allowed == nullptr;
     st.retried_score = st.mapped_score = false;
     st.constrained_score = allowed != nullptr;
     if (allowed != nullptr) {
@@ -130,37 +154,28 @@ void select_draft_single(MtpDraftRequest::State& st, cudaStream_t stream,
     st.scored = true;
 }
 
-void select_draft_wave(MtpDraftRequest::State* const* batch, int count, cudaStream_t stream) {
-    const bool int8 = batch[0]->model().quantized_head != nullptr;
-    if (count > 1 && std::all_of(batch, batch + count, [stream](MtpDraftRequest::State* r) {
-            return r->prepare_mapped_score(stream);
-        })) {
-        DraftArgmaxRows winners{};
-        for (int i = 0; i < count; ++i) {
-            auto& r = *batch[i];
-            winners.rows[i] = {r.work.logits, r.work.argmax_scratch, r.device_score};
-            r.mapped_score = r.scored = true;
-            r.int8_score = int8;
-            r.constrained_score = r.retried_score = false;
+void select_draft_wave(MtpDraftRequest* const* batch, int count, cudaStream_t stream, bool tp,
+                       bool int8) {
+    if (!tp) {
+        int8 = batch[0]->weights->quantized_head != nullptr;
+        if (count == 1 || !std::all_of(batch, batch + count, [stream](MtpDraftRequest* r) {
+                return r->prepare_mapped_score(stream);
+            })) {
+            for (int i = 0; i < count; ++i)
+                select_draft_single(*batch[i], stream, nullptr, nullptr);
+            return;
         }
-        check(draft_argmax_wave(winners, count, vocab_size, int8, stream),
-              "Select grouped MTP draft winners");
-        return;
     }
-    for (int i = 0; i < count; ++i)
-        select_draft_single(*batch[i], stream, nullptr, nullptr);
-}
-
-void select_draft_tp_wave(MtpDraftRequest::State* const* batch, int count, bool int8,
-                          cudaStream_t stream) {
-    const int width = batch[0]->model().lm_head.rows;
+    const int width = tp ? batch[0]->weights->lm_head.rows : vocab_size;
     DraftArgmaxRows w{};
     for (int i = 0; i < count; ++i) {
         auto& r = *batch[i];
-        r.mapped_score = r.prepare_mapped_score(stream);
+        r.mapped_score = tp ? r.prepare_mapped_score(stream) : true;
         r.scored = true;
         r.int8_score = int8;
         r.constrained_score = false;
+        if (!tp)
+            r.retried_score = false;
         w.rows[i] = {
             r.work.logits,
             r.work.argmax_scratch,
@@ -168,14 +183,14 @@ void select_draft_tp_wave(MtpDraftRequest::State* const* batch, int count, bool 
         };
     }
     if (count > 1) {
-        check(draft_argmax_wave(w, count, width, int8, stream), "Select rank-local MTP winners");
+        check(draft_argmax_wave(w, count, width, int8, stream), "Select MTP draft winners");
     } else {
         const auto& r = w.rows[0];
         check(int8 ? text_argmax_finite(r.logits, width, r.scratch, r.winner, stream)
                    : text_argmax(r.logits, width, r.scratch, r.winner, stream),
               "Select rank-local MTP winner");
     }
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < count && tp; ++i) {
         if (!batch[i]->mapped_score)
             copy_cuda_async(&batch[i]->retry_winner, batch[i]->work.argmax,
                             sizeof(TextLogitCandidate), cudaMemcpyDeviceToHost, stream,
@@ -183,10 +198,11 @@ void select_draft_tp_wave(MtpDraftRequest::State* const* batch, int count, bool 
     }
 }
 
-MtpDraftWeights::State::State(const std::filesystem::path& dir, int dev,
-                              std::shared_ptr<const Allocations> tw, const Bf16* emb,
-                              Bf16Weight head, WeightSharding sh)
-    : device(dev), shard(sh), geometry{sh.local_query_heads(), sh.local_kv_heads()},
+MtpDraftWeights::MtpDraftWeights(const std::filesystem::path& dir, int dev,
+                                 std::shared_ptr<const Allocations> tw, const Bf16* emb,
+                                 Bf16Weight head, WeightSharding sh)
+    : device(dev), shard(sh),
+      geometry{QwenTextModel::query_heads / sh.world_size, QwenTextModel::kv_heads / sh.world_size},
       vocab_begin(vocab_size * sh.rank / std::max(1, sh.world_size)), target_weights(std::move(tw)),
       memory(dev), embedding(emb) {
     shard.validate();
@@ -194,12 +210,12 @@ MtpDraftWeights::State::State(const std::filesystem::path& dir, int dev,
         throw std::invalid_argument("Invalid MTP target embedding");
     const int vrows = (vocab_size * (shard.rank + 1) / shard.world_size) - vocab_begin;
     DeviceScope scope(device);
-    streaming = shard.single_rank() && prepare_streaming(device);
+    streaming = shard.world_size == 1 && prepare_streaming(device);
     auto& ckpt = memory.transfers().checkpoint;
     ckpt = std::make_unique<Checkpoint>(dir);
     memory.open_stream();
-    QwenWeightUpload up(*ckpt, memory, memory.stream());
-    const bool primary = shard.primary_rank();
+    const QwenWeightUpload up{ckpt.get(), &memory, memory.stream()};
+    const bool primary = shard.rank == 0;
     if (primary) {
         if (head.values == nullptr || head.rows != vocab_size || head.columns != hidden_size)
             throw std::invalid_argument("Invalid shared MTP target LM head");
@@ -238,43 +254,44 @@ MtpDraftWeights::State::State(const std::filesystem::path& dir, int dev,
     scope.restore();
 }
 
-DraftWork::DraftWork(Allocations& mem, WeightSharding sh, int vrows, const Bf16* emb)
-    : staged_embedding(reinterpret_cast<std::uintptr_t>(emb) % alignof(uint4) != 0
-                           ? mem.allocate<Bf16>(hidden_size)
-                           : nullptr),
-      concatenated(mem.allocate<Bf16>(std::size_t{2} * hidden_size)),
-      residual(mem.allocate<Bf16>(hidden_size)), normalized(mem.allocate<Bf16>(hidden_size)),
-      branch(mem.allocate<Bf16>(hidden_size)), q_gate(mem.allocate<Bf16>(sh.local_q_gate_width())),
-      keys(mem.allocate<Bf16>(sh.local_gqa_kv_width())),
-      values(mem.allocate<Bf16>(sh.local_gqa_kv_width())),
-      rope_queries(mem.allocate<Bf16>(sh.local_q_width())),
-      rope_keys(mem.allocate<Bf16>(sh.local_gqa_kv_width())),
-      attention(mem.allocate<Bf16>(sh.local_q_width())),
-      gate(mem.allocate<Bf16>(sh.local_intermediate_size())),
-      up(mem.allocate<Bf16>(sh.local_intermediate_size())),
-      score_storage(mem.allocate<float>(score_floats)),
-      logits(reinterpret_cast<Bf16*>(score_storage)),
-      activation{
-          mem.allocate<std::uint8_t>(sh.local_intermediate_size()),
-          mem.allocate<float>(text_fp8_group_count(sh.local_intermediate_size())),
-      },
-      argmax_scratch(mem.allocate<TextLogitCandidate>(
-          text_argmax_scratch_count(sh.primary_rank() ? vocab_size : vrows))),
-      argmax(mem.allocate<TextLogitCandidate>(1)) {
+namespace {
+DraftWork make_draft_work(Allocations& mem, WeightSharding sh, int vrows, const Bf16* emb) {
+    const int qw = text_gqa_q_width / sh.world_size;
+    const int kvw = text_gqa_kv_width / sh.world_size;
+    const int ffn = intermediate_size / sh.world_size;
+    auto* ss = mem.allocate<float>(DraftWork::score_floats);
+    return {
+        reinterpret_cast<std::uintptr_t>(emb) % alignof(uint4) != 0
+            ? mem.allocate<Bf16>(hidden_size)
+            : nullptr,
+        mem.allocate<Bf16>(std::size_t{2} * hidden_size),
+        mem.allocate<Bf16>(hidden_size),
+        mem.allocate<Bf16>(hidden_size),
+        mem.allocate<Bf16>(hidden_size),
+        mem.allocate<Bf16>(std::size_t{2} * qw),
+        mem.allocate<Bf16>(kvw),
+        mem.allocate<Bf16>(kvw),
+        mem.allocate<Bf16>(qw),
+        mem.allocate<Bf16>(kvw),
+        mem.allocate<Bf16>(qw),
+        mem.allocate<Bf16>(ffn),
+        mem.allocate<Bf16>(ffn),
+        ss,
+        reinterpret_cast<Bf16*>(ss),
+        {mem.allocate<std::uint8_t>(ffn), mem.allocate<float>(text_fp8_group_count(ffn))},
+        mem.allocate<TextLogitCandidate>(
+            text_argmax_scratch_count(sh.rank == 0 ? vocab_size : vrows)),
+        mem.allocate<TextLogitCandidate>(1),
+    };
+}
 }
 
-ExactGqaWorkspace DraftWork::scores(GqaGeometry g) const {
-    const int n = score_floats * g.query_heads / mxfp8_query_heads;
-    return {score_storage, n / g.query_heads};
-}
-
-MtpDraftRequest::State::State(std::shared_ptr<const MtpDraftWeights> w, int cap,
-                              RequestBlockCache* bc, PrefixStorage st)
+MtpDraftRequest::MtpDraftRequest(std::shared_ptr<const MtpDraftWeights> w, int cap,
+                                 RequestBlockCache* bc, PrefixStorage st)
     : weights(std::move(w)), resident_pages(std::move(st.pages)),
-      memory(weights->state_->device, bc),
-      work(memory, weights->state_->shard, weights->state_->lm_head.rows,
-           weights->state_->embedding),
-      capacity(cap), pages{} {
+      memory(validate_draft_request(weights.get(), cap), bc), capacity(cap) {
+    DeviceScope scope(weights->device);
+    work = make_draft_work(memory, weights->shard, weights->lm_head.rows, weights->embedding);
     const int np = (cap + mxfp8_page_size - 1) / mxfp8_page_size;
     auto* table = memory.allocate<std::int32_t>(np);
     pages = {table, np};
@@ -293,7 +310,7 @@ MtpDraftRequest::State::State(std::shared_ptr<const MtpDraftWeights> w, int cap,
                                memory.stream());
         }
     } else {
-        const int h = weights->state_->geometry.kv_heads;
+        const int h = weights->geometry.kv_heads;
         const auto el = static_cast<std::size_t>(np) * mxfp8_page_size * h;
         const auto pay = el * mxfp8_head_dim;
         const auto sc = el * mxfp8_groups;
@@ -304,47 +321,17 @@ MtpDraftRequest::State::State(std::shared_ptr<const MtpDraftWeights> w, int cap,
     copy_cuda_async(table, hp.data(), hp.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
                     memory.stream(), "Upload MTP KV page table");
     memory.close_stream();
+    scope.restore();
 }
 
-void MtpDraftRequest::State::validate(int pos, int tok, const Bf16* hidden) const {
+void MtpDraftRequest::validate(int pos, int tok, const Bf16* hidden) const {
     if (failed)
         throw std::logic_error("MTP draft request failed");
     if (pos != prefix || pos >= capacity || tok < 0 || tok >= vocab_size || hidden == nullptr)
         throw std::invalid_argument("Invalid MTP draft input");
 }
 
-const MtpDraftWeights::State& MtpDraftRequest::State::model() const {
-    return *weights->state_;
-}
-
-DraftAttentionRow MtpDraftRequest::State::attn_row(int pos) {
-    return {
-        cache,
-        pages,
-        pos,
-        work.rope_queries,
-        work.attention,
-        work.scores(weights->state_->geometry),
-    };
-}
-
-int MtpDraftRequest::State::score_token() const {
-    const auto& tr = memory.transfers();
-    const auto* h = static_cast<const TextLogitCandidate*>(tr.verification_results.get());
-    return mapped_score ? h->token_id : tr.winner;
-}
-
-TextLogitCandidate MtpDraftRequest::State::tp_winner() const {
-    auto w =
-        mapped_score
-            ? *static_cast<const TextLogitCandidate*>(memory.transfers().verification_results.get())
-            : retry_winner;
-    const auto& m = *weights->state_;
-    w.token_id = (w.token_id >= 0 && w.token_id < m.lm_head.rows) ? w.token_id + m.vocab_begin : -1;
-    return w;
-}
-
-bool MtpDraftRequest::State::prepare_mapped_score(cudaStream_t stream) {
+bool MtpDraftRequest::prepare_mapped_score(cudaStream_t stream) {
     if (device_score != nullptr)
         return true;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -361,9 +348,8 @@ bool MtpDraftRequest::State::prepare_mapped_score(cudaStream_t stream) {
     return true;
 }
 
-void MtpDraftRequest::State::embed(int tok, const Bf16* hidden, cudaStream_t stream,
-                                   const Bf16* feat) {
-    const auto& m = *weights->state_;
+void MtpDraftRequest::embed(int tok, const Bf16* hidden, cudaStream_t stream, const Bf16* feat) {
+    const auto& m = *weights;
     const auto* e = feat;
     if (e == nullptr) {
         if (work.staged_embedding != nullptr) {
@@ -383,9 +369,9 @@ void MtpDraftRequest::State::embed(int tok, const Bf16* hidden, cudaStream_t str
           "Normalize MTP hidden");
 }
 
-void MtpDraftRequest::State::append(int pos, bool score, const MropePosition* mrope, int rot,
-                                    cudaStream_t stream) {
-    const auto& m = *weights->state_;
+void MtpDraftRequest::append(int pos, bool score, const MropePosition* mrope, int rot,
+                             cudaStream_t stream) {
+    const auto& m = *weights;
     const int r = rot < 0 ? pos : rot;
     if (score) {
         check(mrope != nullptr
@@ -407,125 +393,57 @@ void MtpDraftRequest::State::append(int pos, bool score, const MropePosition* mr
           "Append MTP MXFP8 KV");
 }
 
-void MtpDraftRequest::State::append_prefill(int first, int n, const MtpPrefillBuffers& b,
-                                            cudaStream_t stream, const MediaPrefill* media) {
-    const auto& m = *weights->state_;
-    check(media != nullptr
-              ? mrope_gqa_preprocess_keys(media->positions + first, n, b.keys, m.gqa.key_norm,
-                                          b.rope_keys, stream, m.geometry)
-              : text_gqa_preprocess_keys(first, n, b.keys, m.gqa.key_norm, b.rope_keys, stream,
-                                         m.geometry),
-          "Rotate MTP prefill keys");
-    check(mxfp8_kv_append(cache, pages, first, n, b.rope_keys, b.values, stream, m.geometry),
-          "Append MTP prefill MXFP8 KV");
-    prefix += n;
-    scored = false;
-}
-
-MtpDraftWeights::MtpDraftWeights(const std::filesystem::path& ckpt, int dev,
-                                 std::shared_ptr<const Allocations> tw, const Bf16* emb,
-                                 Bf16Weight head, WeightSharding sh)
-    : state_(std::make_unique<State>(ckpt, dev, std::move(tw), emb, head, sh)) {
-}
-
-MtpDraftWeights::~MtpDraftWeights() = default;
-std::size_t MtpDraftWeights::device_allocation_bytes() const {
-    return state_->memory.bytes();
-}
-int MtpDraftWeights::vocab_begin() const {
-    return state_->vocab_begin;
-}
-int MtpDraftWeights::vocab_rows() const {
-    return state_->lm_head.rows;
-}
-int MtpDraftWeights::kv_heads() const {
-    return state_->geometry.kv_heads;
-}
-std::shared_ptr<const TcVocabWeights> MtpDraftWeights::shared_vocab() const {
-    return state_->shared_vocab;
-}
-
-MtpDraftRequest::MtpDraftRequest(std::shared_ptr<const MtpDraftWeights> w, int cap,
-                                 RequestBlockCache* bc)
-    : MtpDraftRequest(std::move(w), cap, bc, {}) {
-}
-
-MtpDraftRequest::MtpDraftRequest(std::shared_ptr<const MtpDraftWeights> w, int cap,
-                                 RequestBlockCache* bc, PrefixStorage st) {
-    if (!w || cap < 1 || cap > text_attention_max_tokens)
-        throw std::invalid_argument("Invalid MTP draft weights or capacity");
-    DeviceScope scope(w->state_->device);
-    state_ = std::make_unique<State>(std::move(w), cap, bc, std::move(st));
-    scope.restore();
-}
-
-MtpDraftRequest::~MtpDraftRequest() = default;
-void MtpDraftRequest::recycle_after_completion() {
-    state_->memory.recycle_after_completion();
-}
-int MtpDraftRequest::valid_prefix() const {
-    return state_->prefix;
-}
-int MtpDraftRequest::kv_elements_per_row() const {
-    return state_->cache.kv_heads * mxfp8_head_dim;
-}
-const PrefixPages& MtpDraftRequest::resident_prefix_pages() const {
-    return state_->resident_pages;
-}
-void MtpDraftRequest::commit_restored_prefix(int rows) {
-    state_->prefix = rows;
-}
-std::size_t MtpDraftRequest::device_allocation_bytes() const {
-    return state_->memory.bytes();
-}
-
 void MtpDraftRequest::rewind(int valid_tokens) {
-    if (state_->failed)
+    if (failed)
         throw std::logic_error("MTP draft request failed");
-    if (valid_tokens < 0 || valid_tokens > state_->prefix)
+    if (valid_tokens < 0 || valid_tokens > prefix)
         throw std::invalid_argument("Invalid MTP draft rewind");
-    state_->prefix = valid_tokens;
+    prefix = valid_tokens;
 }
 
-bool MtpDraftRequest::retry_invalid_tp(MtpDraftRequest& primary, MtpDraftRequest& peer,
-                                       const cudaStream_t (&streams)[2]) {
-    State* const pair[] = {primary.state_.get(), peer.state_.get()};
+namespace {
+bool retry_invalid_tp(MtpDraftRequest& primary, MtpDraftRequest& peer,
+                      const cudaStream_t (&streams)[2]) {
+    MtpDraftRequest* const pair[] = {&primary, &peer};
     if (!pair[0]->int8_score ||
-        (pair[0]->tp_winner().token_id >= 0 && pair[1]->tp_winner().token_id >= 0))
+        (tp_winner(*pair[0]).token_id >= 0 && tp_winner(*pair[1]).token_id >= 0))
         return false;
     static_cast<void>(std::fputs(
         "INT8 MTP scores are invalid; retrying draft vocabulary head in BF16\n", stderr));
     for (int r = 0; r < 2; ++r) {
-        const DeviceScope scope(pair[r]->weights->state_->device);
+        const DeviceScope scope(pair[r]->weights->device);
         project_draft_scores(&pair[r], 1, false, streams[r]);
-        select_draft_tp_wave(&pair[r], 1, false, streams[r]);
+        select_draft_wave(&pair[r], 1, streams[r], true, false);
         pair[r]->retried_score = true;
     }
     return true;
 }
 
-int MtpDraftRequest::read_tp_token(MtpDraftRequest& primary, MtpDraftRequest& peer) {
-    const auto& r0 = *primary.state_;
-    const auto& r1 = *peer.state_;
-    if (r0.constrained_score)
+int read_tp_token(const MtpDraftRequest& primary, const MtpDraftRequest& peer) {
+    if (primary.constrained_score)
         return primary.read_token();
-    if (r0.failed || r1.failed || !r0.scored || !r1.scored)
+    if (primary.failed || peer.failed || !primary.scored || !peer.scored)
         throw std::logic_error("MTP draft ranks have no completed score to read");
-    const auto a = r0.tp_winner();
-    const auto b = r1.tp_winner();
+    const auto a = tp_winner(primary);
+    const auto b = tp_winner(peer);
     const auto w = a.token_id >= 0 && (b.token_id < 0 || a.score >= b.score) ? a : b;
-    if (r0.retried_score && (w.token_id < 0 || !std::isfinite(w.score)))
+    if (primary.retried_score && (w.token_id < 0 || !std::isfinite(w.score)))
         return -1;
     if (w.token_id < 0)
         throw std::runtime_error("MTP argmax did not return a valid token ID");
     return w.token_id;
 }
+}
+
+MtpDraftWeights::~MtpDraftWeights() = default;
+
+MtpDraftRequest::~MtpDraftRequest() = default;
 
 int MtpDraftRequest::read_token() const {
-    if (state_->failed || !state_->scored)
+    if (failed || !scored)
         throw std::logic_error("MTP draft has no completed score to read");
-    if (state_->retried_score) {
-        const auto& w = state_->retry_winner;
+    if (retried_score) {
+        const auto& w = retry_winner;
         if (w.token_id < 0 || w.token_id >= vocab_size || !std::isfinite(w.score)) {
             static_cast<void>(std::fputs(
                 "INT8 MTP BF16 retry has no finite winner; dropping proposal\n", stderr));
@@ -533,8 +451,8 @@ int MtpDraftRequest::read_token() const {
         }
         return w.token_id;
     }
-    const int tok = state_->score_token();
-    if (tok == -1 && state_->constrained_score)
+    const int tok = score_token(*this);
+    if (tok == -1 && constrained_score)
         return -1;
     if (tok < 0 || tok >= vocab_size)
         throw std::runtime_error("MTP argmax did not return a valid token ID");
@@ -542,21 +460,18 @@ int MtpDraftRequest::read_token() const {
 }
 
 bool MtpDraftRequest::retry_invalid_int8(cudaStream_t stream) {
-    auto& st = *state_;
-    if (!st.int8_score)
-        return false;
-    if (const int tok = st.score_token(); tok >= 0 && tok < vocab_size)
+    if (!int8_score || (score_token(*this) >= 0 && score_token(*this) < vocab_size))
         return false;
     static_cast<void>(std::fputs(
         "INT8 MTP scores are invalid; retrying draft vocabulary head in BF16\n", stderr));
-    State* const ptrs[] = {&st};
+    MtpDraftRequest* const ptrs[] = {this};
     project_draft_scores(ptrs, 1, false, stream);
-    check(text_argmax(st.work.logits, vocab_size, st.work.argmax_scratch, st.work.argmax, stream),
+    check(text_argmax(work.logits, vocab_size, work.argmax_scratch, work.argmax, stream),
           "Select BF16 MTP retry token");
-    copy_cuda_async(&st.retry_winner, st.work.argmax, sizeof(st.retry_winner),
-                    cudaMemcpyDeviceToHost, stream, "Copy BF16 MTP retry winner");
-    st.int8_score = false;
-    st.retried_score = true;
+    copy_cuda_async(&retry_winner, work.argmax, sizeof(retry_winner), cudaMemcpyDeviceToHost,
+                    stream, "Copy BF16 MTP retry winner");
+    int8_score = false;
+    retried_score = true;
     return true;
 }
 
@@ -564,14 +479,13 @@ void MtpDraftRequest::seed_prefill(int pos, const int* shifted, const Bf16* hidd
                                    const Bf16* residual, const Bf16* final_norm,
                                    const PrefillProjections& full, MtpPrefillBuffers b,
                                    const MediaPrefill* media) {
-    auto& st = *state_;
-    if (st.failed)
+    if (failed)
         throw std::logic_error("MTP draft request failed");
-    if (pos < 0 || full.rows <= 0 || full.rows > st.capacity - pos || pos > st.prefix ||
+    if (pos < 0 || full.rows <= 0 || full.rows > capacity - pos || pos > prefix ||
         (shifted == nullptr) || (hidden == nullptr) || (residual == nullptr) ||
         (final_norm == nullptr))
         throw std::invalid_argument("Invalid MTP draft prefill input");
-    const int reused = st.prefix - pos;
+    const int reused = prefix - pos;
     if (reused >= full.rows)
         return;
     auto proj = full;
@@ -581,7 +495,7 @@ void MtpDraftRequest::seed_prefill(int pos, const int* shifted, const Bf16* hidd
     hidden += static_cast<std::size_t>(reused) * hidden_size;
     residual += static_cast<std::size_t>(reused) * hidden_size;
     const int rows = proj.rows;
-    const auto& m = *st.weights->state_;
+    const auto& m = *weights;
     const bool paired = rows > 1;
     const auto flush = [&](int n) {
         if (!paired || n == 0)
@@ -591,9 +505,9 @@ void MtpDraftRequest::seed_prefill(int pos, const int* shifted, const Bf16* hidd
                                       {proj.activation.values, proj.activation.scales}, n, b.keys,
                                       b.values, proj.stream),
                   "Run exact prefill FP8 projection");
-            st.append_prefill(pos, n, b, proj.stream, media);
+            append_prefill(*this, pos, n, b, proj.stream, media);
         } catch (...) {
-            st.failed = true;
+            failed = true;
             throw;
         }
     };
@@ -616,11 +530,11 @@ void MtpDraftRequest::seed_prefill(int pos, const int* shifted, const Bf16* hidd
             if (!paired) {
                 tile.project(m.gqa.key, in, b.keys);
                 tile.project(m.gqa.value, in, b.values);
-                st.append_prefill(pos + off, tile.rows, b, proj.stream, media);
+                append_prefill(*this, pos + off, tile.rows, b, proj.stream, media);
             }
         } catch (...) {
             flush(off);
-            st.failed = true;
+            failed = true;
             throw;
         }
     }
@@ -632,7 +546,7 @@ void MtpDraftRequest::seed_prefill_tp(MtpDraftRequest& primary, MtpDraftRequest&
                                       const Bf16* (&residual)[2], const Bf16* (&final_norm)[2],
                                       const PrefillProjections (&projections)[2],
                                       MtpPrefillBuffers (&b)[2], TensorParallel& group) {
-    State* const st[] = {primary.state_.get(), peer.state_.get()};
+    MtpDraftRequest* const st[] = {&primary, &peer};
     const int total = projections[0].rows;
     if (pos < 0 || total <= 0 || projections[1].rows != total || (shifted == nullptr) ||
         st[0]->prefix != st[1]->prefix)
@@ -650,7 +564,7 @@ void MtpDraftRequest::seed_prefill_tp(MtpDraftRequest& primary, MtpDraftRequest&
             const auto elems = static_cast<std::size_t>(rows) * hidden_size;
             const auto hoff = static_cast<std::size_t>(off) * hidden_size;
             for (int r = 0; r < 2; ++r) {
-                const auto& m = *st[r]->weights->state_;
+                const auto& m = *st[r]->weights;
                 const DeviceScope scope(m.device);
                 auto tile = projections[r];
                 tile.rows = rows;
@@ -659,7 +573,7 @@ void MtpDraftRequest::seed_prefill_tp(MtpDraftRequest& primary, MtpDraftRequest&
             }
             group.allgather_bf16(loc, dst, streams, elems / 2);
             for (int r = 0; r < 2; ++r) {
-                const auto& m = *st[r]->weights->state_;
+                const auto& m = *st[r]->weights;
                 const DeviceScope scope(m.device);
                 auto tile = projections[r];
                 tile.rows = rows;
@@ -671,12 +585,170 @@ void MtpDraftRequest::seed_prefill_tp(MtpDraftRequest& primary, MtpDraftRequest&
                 const auto in = tile.quantize(b[r].embedding, hidden_size);
                 tile.project(m.gqa.key, in, b[r].keys);
                 tile.project(m.gqa.value, in, b[r].values);
-                st[r]->append_prefill(pos + off, rows, b[r], streams[r], nullptr);
+                append_prefill(*st[r], pos + off, rows, b[r], streams[r], nullptr);
             }
         }
     } catch (...) {
         st[0]->failed = st[1]->failed = true;
         throw;
     }
+}
+}
+
+namespace sglang {
+using namespace decoder;
+namespace {
+
+int collect_tp_draft_wave(const MtpRound* rounds, int count, const MtpRound* peer_rounds, int depth,
+                          MtpDraftInput (&inputs)[2][draft_projection_rows],
+                          const ConstraintCandidates** allowed, int* lanes) {
+    const int wave = std::max(0, depth);
+    int size = 0;
+    for (int l = 0; l < count; ++l) {
+        if (depth < 0 ? rounds[l].proposal_limit != 0 : depth >= rounds[l].proposal_limit)
+            continue;
+        const int pos = rounds[l].position - 1 + wave;
+        const int tok = rounds[l].tokens[wave];
+        inputs[0][size] = rounds[l].draft_input(pos, tok, rounds[l].draft_hidden);
+        inputs[1][size] = peer_rounds[l].draft_input(pos, tok, peer_rounds[l].draft_hidden);
+        allowed[size] = depth >= 0 && (rounds[l].constraint != nullptr)
+                            ? &rounds[l].constraint->rows[wave]
+                            : nullptr;
+        lanes[size++] = l;
+    }
+    return size;
+}
+
+template <typename Sync>
+void finish_tp_draft_wave(MtpRound* rounds, int count, MtpRound* peer_rounds, int depth,
+                          const MtpDraftInput (&inputs)[2][draft_projection_rows], const int* lanes,
+                          const cudaStream_t (&streams)[2], const Sync& sync) {
+    sync();
+    bool retried = false;
+    for (int i = 0; i < count; ++i)
+        retried |= retry_invalid_tp(*rounds[lanes[i]].draft, *peer_rounds[lanes[i]].draft, streams);
+    if (retried)
+        sync();
+    for (int i = 0; i < count; ++i) {
+        const int l = lanes[i];
+        rounds[l].draft_hidden = inputs[0][i].hidden;
+        peer_rounds[l].draft_hidden = inputs[1][i].hidden;
+        const int tok = read_tp_token(*rounds[l].draft, *peer_rounds[l].draft);
+        if (tok < 0) {
+            rounds[l].proposal_limit = depth;
+        } else {
+            rounds[l].tokens[++rounds[l].drafted] = tok;
+            if ((rounds[l].constraint != nullptr) && !rounds[l].constraint->advance(tok))
+                rounds[l].proposal_limit = depth + 1;
+        }
+    }
+}
+}
+
+bool DecoderBatch::State::sync_peer_stream() const noexcept {
+    try {
+        const DeviceScope peer(tp->peer_device);
+        synchronize_cuda(tp->peer_stream, "Drain peer decoder stream");
+        return true;
+    } catch (const CudaError& err) {
+        std::cerr << "sglang decoder: drain peer stream: " << err.what() << '\n';
+    }
+    return false;
+}
+
+bool DecoderBatch::State::tp_propose(MtpRound* rounds, MtpRound* peer_rounds, int count,
+                                     cudaStream_t stream) const {
+    if (count < 1 || count > draft_projection_rows)
+        throw std::invalid_argument("Invalid tensor-parallel draft batch width");
+    const cudaStream_t streams[2] = {stream, tp->peer_stream};
+    const auto sync = [&] {
+        synchronize_cuda(stream, "Complete primary MTP draft wave");
+        const DeviceScope peer(tp->peer_device);
+        synchronize_cuda(tp->peer_stream, "Complete peer MTP draft wave");
+    };
+    check(cudaEventRecord(tp->draft_input_ready, stream), "Record primary MTP carry readiness");
+    {
+        const DeviceScope peer(tp->peer_device);
+        check(cudaStreamWaitEvent(tp->peer_stream, tp->draft_input_ready, 0), "Wait for MTP carry");
+        for (int l = 0; l < count; ++l) {
+            rounds[l].draft_hidden = rounds[l].request->work.normalized;
+            auto* h = peer_rounds[l].request->work.normalized;
+            check(cudaMemcpyPeerAsync(h, tp->peer_device, rounds[l].draft_hidden, tp->device,
+                                      hidden_size * sizeof(Bf16), tp->peer_stream),
+                  "Replicate MTP carry input");
+            peer_rounds[l].draft_hidden = h;
+        }
+    }
+    MtpDraftInput inputs[2][draft_projection_rows];
+    const ConstraintCandidates* allowed[draft_projection_rows];
+    int lanes[draft_projection_rows];
+    MtpDraftInput* const rows[] = {inputs[0], inputs[1]};
+    for (int depth = -1; depth < decoder_batch_max_mtp_steps; ++depth) {
+        if (depth >= 0 && no_cancel && no_cancel())
+            return false;
+        const int size =
+            collect_tp_draft_wave(rounds, count, peer_rounds, depth, inputs, allowed, lanes);
+        if (size == 0) {
+            if (depth < 0)
+                continue;
+            break;
+        }
+        MtpDraftRequest::enqueue_tp(rows, size, depth >= 0, streams, tp->partials, tp->packed,
+                                    *tp->group, &constraint_workspace, allowed);
+        if (depth >= 0)
+            finish_tp_draft_wave(rounds, size, peer_rounds, depth, inputs, lanes, streams, sync);
+    }
+    return !no_cancel || !no_cancel();
+}
+
+void DecoderBatch::State::tp_repair(const MtpRound* rounds, const DraftRepairs* repairs,
+                                    const MtpRound* peer_rounds, int count,
+                                    cudaStream_t stream) const {
+    const cudaStream_t streams[] = {stream, tp->peer_stream};
+    MtpDraftInput inputs[2][draft_projection_rows];
+    MtpDraftInput* const rows[] = {inputs[0], inputs[1]};
+    for (int l = 0; l < count; ++l)
+        if (peer_rounds[l].draft->prefix > rounds[l].position)
+            peer_rounds[l].draft->rewind(rounds[l].position);
+    for (int depth = 0; depth < decoder_batch_max_mtp_steps; ++depth) {
+        int size = 0;
+        {
+            const DeviceScope peer(tp->peer_device);
+            for (int l = 0; l < count; ++l) {
+                const auto& in = repairs[l][depth];
+                if (in.request == nullptr)
+                    continue;
+                auto* h = peer_rounds[l].target->checkpoint_row(depth)->normalized;
+                check(cudaMemcpyPeerAsync(h, tp->peer_device, in.hidden, tp->device,
+                                          hidden_size * sizeof(Bf16), tp->peer_stream),
+                      "Replicate verified MTP repair input");
+                inputs[0][size] = in;
+                inputs[1][size++] = peer_rounds[l].draft_input(in.position, in.token, h);
+            }
+        }
+        if (size == 0)
+            break;
+        MtpDraftRequest::enqueue_tp(rows, size, false, streams, tp->partials, tp->packed,
+                                    *tp->group);
+    }
+}
+
+void DecoderBatch::State::tp_seed_draft(Lane& lane, int position, int token,
+                                        cudaStream_t stream) const {
+    auto& root = lane.request->work;
+    const auto& peer = lane.peer_request->work;
+    if (lane.progress.position < lane.prompt_size)
+        model.normalize_final(root, stream);
+    check(cudaEventRecord(tp->draft_input_ready, stream), "Record primary MTP seed input");
+    {
+        const DeviceScope scope(tp->peer_device);
+        check(cudaStreamWaitEvent(tp->peer_stream, tp->draft_input_ready, 0), "Wait for MTP seed");
+        check(cudaMemcpyPeerAsync(peer.normalized, tp->peer_device, root.normalized, tp->device,
+                                  hidden_size * sizeof(Bf16), tp->peer_stream),
+              "Replicate MTP seed input");
+    }
+    MtpDraftRequest::seed_tp({lane.draft.get(), position, token, root.normalized},
+                             {lane.peer_draft.get(), position, token, peer.normalized}, *tp->group,
+                             stream, tp->peer_stream);
 }
 }

@@ -1,26 +1,30 @@
-#include "sglang/text/mtp/draft_state.h"
-
-#include "sglang/decoder_verify.h"
+#include "sglang/decoder_mtp.h"
 #include "sglang/parallel/client.h"
 #include "sglang/text/decode_proj.h"
-#include "sglang/text/mtp/draft_batch_ops.h"
-#include "sglang/text/mtp/draft_depth.h"
 #include "sglang/text/mtp/draft_stream.h"
-#include "sglang/text/target_fp8.h"
-
-#include <algorithm>
-#include <array>
-#include <cstdint>
-#include <initializer_list>
-#include <span>
-#include <stdexcept>
-#include <utility>
 
 namespace sglang::decoder {
 namespace {
 
-using DState = MtpDraftRequest::State;
-using DModel = MtpDraftWeights::State;
+inline constexpr int draft_fc_input_values = draft_projection_rows * 2 * hidden_size;
+static_assert(draft_fc_input_values * sizeof(Bf16) >=
+              static_cast<std::size_t>(draft_projection_rows) * intermediate_size);
+static_assert((draft_fc_input_values + (draft_projection_rows * hidden_size)) * sizeof(Bf16) <=
+              static_cast<std::size_t>(draft_projection_rows) * target_verify_max_rows *
+                  intermediate_size);
+
+DraftAttentionRow draft_attn_row(MtpDraftRequest& st, int pos) {
+    const auto g = st.weights->geometry;
+    const int cap = (DraftWork::score_floats * g.query_heads / mxfp8_query_heads) / g.query_heads;
+    return {
+        st.cache,
+        st.pages,
+        pos,
+        st.work.rope_queries,
+        st.work.attention,
+        {st.work.score_storage, cap},
+    };
+}
 static_assert(draft_projection_rows % draft_wave_rows == 0);
 static_assert(draft_wave_rows == decoder_batch_max_mtp_lanes);
 
@@ -41,17 +45,10 @@ bool can_group_rope(const MtpDraftInput* rows, int count) {
 }
 
 struct DraftBatch {
-    static DState& state(MtpDraftRequest& r) {
-        return *r.state_;
-    }
-    static const DModel& model(const MtpDraftWeights& w) {
-        return *w.state_;
-    }
-
-    enum class Slot { none, residual, branch, q_gate, keys, values, gate, up, attention };
+    enum class Slot { none, residual, branch, q_gate, keys, values, attention, gate, up };
     using Proj = std::pair<Fp8Weight, Slot>;
 
-    DState* const* states = nullptr;
+    MtpDraftRequest* const* states = nullptr;
     int count = 0;
     Bf16* packed = nullptr;
     cudaStream_t stream = nullptr;
@@ -63,30 +60,21 @@ struct DraftBatch {
     Bf16* out(Slot s, int lane) const {
         const auto off = static_cast<std::size_t>(lane) * hidden_size;
         const auto& w = states[lane]->work;
-        switch (s) {
-        case Slot::residual:
-            return dense_res != nullptr ? dense_res + off : w.residual;
-        case Slot::branch:
-            return dense_br != nullptr ? dense_br + off : w.branch;
-        case Slot::q_gate:
-            return w.q_gate;
-        case Slot::keys:
-            return w.keys;
-        case Slot::values:
-            return w.values;
-        case Slot::gate:
-            return w.gate;
-        case Slot::up:
-            return w.up;
-        case Slot::attention:
-            return w.attention;
-        case Slot::none:
-            return nullptr;
-        }
-        return nullptr;
+        const std::array<Bf16*, 9> ptrs{
+            nullptr,
+            dense_res != nullptr ? dense_res + off : w.residual,
+            dense_br != nullptr ? dense_br + off : w.branch,
+            w.q_gate,
+            w.keys,
+            w.values,
+            w.attention,
+            w.gate,
+            w.up,
+        };
+        return ptrs[static_cast<std::size_t>(s)];
     }
 
-    bool normalize_grouped_fc(const MtpDraftInput* in, const DModel& m, Bf16* dst) {
+    bool normalize_grouped_fc(const MtpDraftInput* in, const MtpDraftWeights& m, Bf16* dst) {
         DraftRmsRows emb{};
         DraftRmsRows hid{};
         for (int l = 0; l < count; ++l) {
@@ -117,7 +105,7 @@ struct DraftBatch {
         return false;
     }
 
-    void prepare_fc(const MtpDraftInput* in, const DModel& m, Bf16* dst = nullptr,
+    void prepare_fc(const MtpDraftInput* in, const MtpDraftWeights& m, Bf16* dst = nullptr,
                     const Bf16* feat = nullptr) {
         if (dst != nullptr)
             dense_res = dst;
@@ -249,20 +237,15 @@ struct DraftBatch {
 
     void quantize(Slot in, Slot up, int width) const {
         WideVerifyQuantizeRows b{};
-        for (int l = 0; l < count; ++l) {
-            const auto& w = states[l]->work;
-            b.entries[l] = {out(in, l), out(up, l), w.activation};
-        }
+        for (int l = 0; l < count; ++l)
+            b.entries[l] = {out(in, l), out(up, l), states[l]->work.activation};
         check_draft(verify_quantize_fp8_wide(b, count, width, stream),
                     "Prepare depth-major MTP FP8 activation");
     }
 
-    void prepare_attn(std::span<const MtpDraftInput> rows, const GqaLayer& gqa, bool score,
-                      GqaGeometry g, bool grp_rope) const {
-        if (score)
-            project({{gqa.q_gate, Slot::q_gate}, {gqa.key, Slot::keys}, {gqa.value, Slot::values}});
-        else
-            project({{gqa.key, Slot::keys}, {gqa.value, Slot::values}});
+    void append_kv(std::span<const MtpDraftInput> rows, const MtpDraftWeights& m, bool score,
+                   bool grp_rope) const {
+        const auto& gqa = m.gqa;
         const int n = static_cast<int>(rows.size());
         if (n > 1 && grp_rope) {
             GqaVerifyRows<GqaVerifyPreprocessRow> pre{};
@@ -271,14 +254,20 @@ struct DraftBatch {
                 const auto& r = rows[l];
                 const auto& s = *states[l];
                 const auto& w = s.work;
-                const int rot = r.rotary_position < 0 ? r.position : r.rotary_position;
-                pre.rows[l] = {w.q_gate, w.keys, w.rope_queries, w.rope_keys, rot};
+                pre.rows[l] = {
+                    w.q_gate,
+                    w.keys,
+                    w.rope_queries,
+                    w.rope_keys,
+                    r.rotary_position < 0 ? r.position : r.rotary_position,
+                };
                 app.rows[l] = {s.cache, s.pages, w.rope_keys, w.values, r.position};
             }
-            check_draft(score
-                            ? gqa_verify_preprocess(pre, n, gqa.query_norm, gqa.key_norm, stream, g)
-                            : draft_verify_preprocess_keys(pre, n, gqa.key_norm, stream, g),
-                        score ? "Rotate depth-major MTP Q/K" : "Rotate depth-major MTP keys");
+            check_draft(
+                score ? gqa_verify_preprocess(pre, n, gqa.query_norm, gqa.key_norm, stream,
+                                              m.geometry)
+                      : draft_verify_preprocess_keys(pre, n, gqa.key_norm, stream, m.geometry),
+                score ? "Rotate depth-major MTP Q/K" : "Rotate depth-major MTP keys");
             check_draft(gqa_verify_append(app, n, stream), "Append depth-major MTP MXFP8 KV");
             return;
         }
@@ -287,34 +276,50 @@ struct DraftBatch {
                               stream);
     }
 
-    void read_attn(const MtpDraftInput* rows) const {
+    void run_attn(std::span<const MtpDraftInput> rows, const MtpDraftWeights& m, bool score,
+                  bool grp_rope) const {
+        rms(Slot::residual, m.input_norm, false);
+        const auto& gqa = m.gqa;
+        if (score)
+            project({{gqa.q_gate, Slot::q_gate}, {gqa.key, Slot::keys}, {gqa.value, Slot::values}});
+        else
+            project({{gqa.key, Slot::keys}, {gqa.value, Slot::values}});
+        append_kv(rows, m, score, grp_rope);
+        if (!score)
+            return;
         const int w =
             count == draft_attention_batch_rows ? draft_attention_batch_rows : draft_wave_rows;
         std::array<DraftAttentionRow, draft_attention_batch_rows> a;
         for (int f = 0; f < count; f += w) {
             const int sz = std::min(count - f, w);
             for (int i = 0; i < sz; ++i)
-                a[i] = states[f + i]->attn_row(rows[f + i].position);
+                a[i] = draft_attn_row(*states[f + i], rows[f + i].position);
             check_draft(mtp_gqa_attention_batch(a.data(), sz, stream),
                         "Read batched MTP MXFP8 attention");
         }
+        if (count == 1 && dense_br == nullptr) {
+            const auto& wk = states[0]->work;
+            check(text_gqa_postgate(1, wk.q_gate, wk.attention, wk.attention, stream, m.geometry),
+                  "Gate MTP attention");
+            check(text_quantize_fp8(wk.attention, m.geometry.query_heads * mxfp8_head_dim,
+                                    wk.activation, stream),
+                  "Quantize MTP activation");
+        } else {
+            GqaVerifyRows<GqaVerifyGateRow> gate{};
+            for (int l = 0; l < count; ++l)
+                gate.rows[l] = {states[l]->work.q_gate, states[l]->work.attention};
+            check_draft(gqa_verify_postgate(gate, count, stream, m.geometry),
+                        "Gate depth-major MTP attention");
+            quantize(Slot::attention, Slot::none, m.geometry.query_heads * mxfp8_head_dim);
+        }
+        project({{gqa.output, Slot::branch}});
     }
 
-    void gate_attn(GqaGeometry g) const {
-        if (count == 1 && dense_br == nullptr) {
-            const auto& w = states[0]->work;
-            check(text_gqa_postgate(1, w.q_gate, w.attention, w.attention, stream, g),
-                  "Gate MTP attention");
-            check(text_quantize_fp8(w.attention, g.query_heads * mxfp8_head_dim, w.activation,
-                                    stream),
-                  "Quantize MTP activation");
-            return;
-        }
-        GqaVerifyRows<GqaVerifyGateRow> gate{};
-        for (int l = 0; l < count; ++l)
-            gate.rows[l] = {states[l]->work.q_gate, states[l]->work.attention};
-        check_draft(gqa_verify_postgate(gate, count, stream, g), "Gate depth-major MTP attention");
-        quantize(Slot::attention, Slot::none, g.query_heads * mxfp8_head_dim);
+    void run_mlp(const MtpDraftWeights& m) const {
+        rms(Slot::branch, m.attention_norm, true);
+        project({{m.mlp_gate, Slot::gate}, {m.mlp_up, Slot::up}});
+        quantize(Slot::gate, Slot::up, intermediate_size / m.shard.world_size);
+        project({{m.mlp_down, Slot::branch}});
     }
 
     void norm_out(const Bf16* wt) const {
@@ -339,11 +344,12 @@ struct DraftBatch {
 
 namespace {
 
-std::array<DState*, draft_projection_rows> bind_wave_states(const MtpDraftInput* rows, int count) {
-    std::array<DState*, draft_projection_rows> states{};
-    const auto* weights = DraftBatch::state(*rows[0].request).weights.get();
+std::array<MtpDraftRequest*, draft_projection_rows> bind_wave_states(const MtpDraftInput* rows,
+                                                                     int count) {
+    std::array<MtpDraftRequest*, draft_projection_rows> states{};
+    const auto* weights = rows[0].request->weights.get();
     for (int i = 0; i < count; ++i) {
-        auto& st = DraftBatch::state(*rows[i].request);
+        auto& st = *rows[i].request;
         st.validate(rows[i].position, rows[i].token, rows[i].hidden);
         if (st.weights.get() != weights ||
             std::find(states.begin(), states.begin() + i, &st) != states.begin() + i)
@@ -363,25 +369,16 @@ void run_wave_impl(MtpDraftInput* rows, int count, bool score, cudaStream_t stre
         (count > draft_wave_rows && (packed == nullptr || count > draft_projection_rows)))
         throw std::invalid_argument("Invalid MTP draft wave size");
     auto states = bind_wave_states(rows, count);
-    const auto& m = DraftBatch::model(*states[0]->weights);
+    const auto& m = *states[0]->weights;
     const bool grp_rope = count > 1 && can_group_rope(rows, count);
     try {
         const bool streaming =
             use_streaming((count == 1 || count == 2) && packed == nullptr && m.streaming, stream);
         DraftBatch batch{states.data(), count, packed, stream, exact, streaming};
         batch.prepare_fc(rows, m, nullptr, feat);
-        batch.rms(DraftBatch::Slot::residual, m.input_norm, false);
-        batch.prepare_attn({rows, static_cast<std::size_t>(count)}, m.gqa, score, m.geometry,
-                           grp_rope);
+        batch.run_attn({rows, static_cast<std::size_t>(count)}, m, score, grp_rope);
         if (score) {
-            batch.read_attn(rows);
-            batch.gate_attn(m.geometry);
-            batch.project({{m.gqa.output, DraftBatch::Slot::branch}});
-            batch.rms(DraftBatch::Slot::branch, m.attention_norm, true);
-            batch.project({{m.mlp_gate, DraftBatch::Slot::gate}, {m.mlp_up, DraftBatch::Slot::up}});
-            batch.quantize(DraftBatch::Slot::gate, DraftBatch::Slot::up,
-                           m.shard.local_intermediate_size());
-            batch.project({{m.mlp_down, DraftBatch::Slot::branch}});
+            batch.run_mlp(m);
             batch.norm_out(m.final_norm);
             if (!defer) {
                 if (count == 1) {
@@ -405,14 +402,14 @@ void run_wave_impl(MtpDraftInput* rows, int count, bool score, cudaStream_t stre
     }
 }
 
-bool bind_tp_rows(MtpDraftInput* const (&inputs)[2], int rank, DState** states, int count) {
+bool bind_tp_rows(MtpDraftInput* const (&inputs)[2], int rank, MtpDraftRequest** states,
+                  int count) {
     const auto* rows = inputs[rank];
     const auto* primary = inputs[0];
     if (rows[0].request == nullptr)
         throw std::invalid_argument("Missing MTP rank");
-    const auto* weights = DraftBatch::state(*rows[0].request).weights.get();
-    const auto& sh = DraftBatch::model(*weights).shard;
-    if (sh.world_size != 2 || sh.rank != rank)
+    const auto* weights = rows[0].request->weights.get();
+    if (weights->shard.world_size != 2 || weights->shard.rank != rank)
         throw std::invalid_argument("Invalid tensor-parallel MTP weights");
     bool grp = true;
     for (int l = 0; l < count; ++l) {
@@ -420,19 +417,19 @@ bool bind_tp_rows(MtpDraftInput* const (&inputs)[2], int rank, DState** states, 
         if (r.request == nullptr || r.position != primary[l].position ||
             r.token != primary[l].token)
             throw std::invalid_argument("Mismatched tensor-parallel MTP input");
-        auto* st = &DraftBatch::state(*r.request);
+        auto* st = r.request;
         st->validate(r.position, r.token, r.hidden);
         if (st->weights.get() != weights || std::find(states, states + l, st) != states + l)
             throw std::invalid_argument("Invalid tensor-parallel MTP lane");
         states[l] = st;
-        const int rot = r.rotary_position < 0 ? r.position : r.rotary_position;
-        grp &= r.mrope == nullptr && rot < text_attention_max_tokens;
+        grp &= r.mrope == nullptr &&
+               (r.rotary_position < 0 ? r.position : r.rotary_position) < text_attention_max_tokens;
     }
     return grp;
 }
 
-void score_tp_rank(DState* const* states, int count, const DModel& m, cudaStream_t stream,
-                   std::uint8_t* packed, bool int8, bool wide,
+void score_tp_rank(MtpDraftRequest* const* states, int count, const MtpDraftWeights& m,
+                   cudaStream_t stream, std::uint8_t* packed, bool int8, bool wide,
                    const ConstraintCandidates* const* allowed) {
     const DeviceScope scope(m.device);
     bool projected = false;
@@ -455,7 +452,7 @@ void score_tp_rank(DState* const* states, int count, const DModel& m, cudaStream
             projected = true;
         }
     }
-    DState* unc[draft_wave_rows];
+    MtpDraftRequest* unc[draft_wave_rows];
     for (int f = 0; f < count; f += draft_wave_rows) {
         int sz = 0;
         for (int l = f; l < std::min(count, f + draft_wave_rows); ++l) {
@@ -468,7 +465,7 @@ void score_tp_rank(DState* const* states, int count, const DModel& m, cudaStream
         if (sz != 0) {
             if (!projected)
                 project_draft_scores(unc, sz, int8, stream);
-            select_draft_tp_wave(unc, sz, int8, stream);
+            select_draft_wave(unc, sz, stream, true, int8);
         }
     }
 }
@@ -499,7 +496,7 @@ void MtpDraftRequest::enqueue_wave(MtpDraftInput* rows, int count, bool score,
 
 bool MtpDraftRequest::prepare_depth(MtpDraftRequest& lane, DraftDepthScratch& scratch,
                                     std::uint8_t* activation, bool tp, cudaStream_t stream) {
-    const auto& m = *lane.state_->weights->state_;
+    const auto& m = *lane.weights;
     if (m.quantized_head == nullptr || activation == nullptr)
         return false;
     if (scratch.activation == activation)
@@ -519,16 +516,16 @@ bool MtpDraftRequest::prepare_depth(MtpDraftRequest& lane, DraftDepthScratch& sc
 
 namespace {
 
-void score_depth_rows(std::span<DState*> active,
+void score_depth_rows(std::span<MtpDraftRequest*> active,
                       const std::array<int, decoder_batch_max_lanes / draft_wave_rows>& pkt_sz,
                       int count, const DraftDepthScratch& scratch, const DraftDepthRows& vocab,
                       cudaStream_t stream) {
     const int n_act = static_cast<int>(active.size());
-    const auto& m = DraftBatch::model(*active[0]->weights);
+    const auto& m = *active[0]->weights;
     if (count == draft_depth_winner_rows && n_act == draft_depth_winner_rows &&
-        scratch.fused_winner && std::all_of(active.begin(), active.end(), [stream](DState* r) {
-            return r->prepare_mapped_score(stream);
-        })) {
+        scratch.fused_winner &&
+        std::all_of(active.begin(), active.end(),
+                    [stream](MtpDraftRequest* r) { return r->prepare_mapped_score(stream); })) {
         std::array<TextLogitCandidate*, draft_depth_winner_rows> winners{};
         for (int i = 0; i < draft_depth_winner_rows; ++i)
             winners[i] = active[i]->device_score;
@@ -550,8 +547,8 @@ void score_depth_rows(std::span<DState*> active,
     }
 }
 
-void finish_tp_scoring(DState* (&states)[2][draft_projection_rows],
-                       const DModel* const (&models)[2], int count,
+void finish_tp_scoring(MtpDraftRequest* (&states)[2][draft_projection_rows],
+                       const MtpDraftWeights* const (&models)[2], int count,
                        const cudaStream_t (&streams)[2], std::uint8_t* const (&packed)[2],
                        TensorParallel& group, const ConstraintWorkspace* scratch,
                        const ConstraintCandidates* const* allowed) {
@@ -595,7 +592,7 @@ void MtpDraftRequest::enqueue_depth(MtpDraftInput* rows, int count,
                                     const DraftDepthScratch& scratch, cudaStream_t stream) {
     if (rows == nullptr || count < 1 || count > decoder_batch_max_lanes)
         throw std::invalid_argument("Invalid wide MTP depth size");
-    std::array<DState*, decoder_batch_max_lanes> active{};
+    std::array<MtpDraftRequest*, decoder_batch_max_lanes> active{};
     std::array<int, decoder_batch_max_lanes / draft_wave_rows> pkt_sz{};
     DraftDepthRows vocab{};
     const MtpDraftWeights* wts = nullptr;
@@ -603,7 +600,7 @@ void MtpDraftRequest::enqueue_depth(MtpDraftInput* rows, int count,
     for (int i = 0; i < count; ++i) {
         if (rows[i].request == nullptr)
             continue;
-        auto* st = rows[i].request->state_.get();
+        auto* st = rows[i].request;
         if (wts == nullptr)
             wts = st->weights.get();
         if (st->weights.get() != wts ||
@@ -678,12 +675,12 @@ void MtpDraftRequest::enqueue_tp(MtpDraftInput* const (&rows)[2], int count, boo
         return;
     if (count < 0 || count > draft_projection_rows || rows[0] == nullptr || rows[1] == nullptr)
         throw std::invalid_argument("Invalid tensor-parallel MTP wave");
-    DState* states[2][draft_projection_rows];
-    const DModel* models[2];
+    MtpDraftRequest* states[2][draft_projection_rows];
+    const MtpDraftWeights* models[2];
     bool grp_rope[2];
     for (int r = 0; r < 2; ++r) {
         grp_rope[r] = bind_tp_rows(rows, r, states[r], count);
-        models[r] = states[r][0]->weights->state_.get();
+        models[r] = states[r][0]->weights.get();
     }
     DraftBatch batch[2] = {
         {states[0], count, reinterpret_cast<Bf16*>(packed[0]), streams[0], false, false},
@@ -699,34 +696,21 @@ void MtpDraftRequest::enqueue_tp(MtpDraftInput* const (&rows)[2], int count, boo
     };
     const auto elems = static_cast<std::size_t>(count) * hidden_size;
     try {
-        each([&](int r, const DModel& m, DraftBatch& b, cudaStream_t) {
+        each([&](int r, const MtpDraftWeights& m, DraftBatch& b, cudaStream_t) {
             b.prepare_fc(rows[r], m, partials[r].attention);
         });
         group.allgather_bf16(shards, reduced, streams, elems / 2);
-        each([&](int r, const DModel& m, DraftBatch& b, cudaStream_t s) {
+        each([&](int r, const MtpDraftWeights& m, DraftBatch& b, cudaStream_t s) {
             interleave_draft_fc(reduced[r], partials[r].attention, count, s);
             b.dense_res = partials[r].attention;
             b.dense_br = partials[r].hidden;
-            b.rms(DraftBatch::Slot::residual, m.input_norm, false);
-            b.prepare_attn({rows[r], static_cast<std::size_t>(count)}, m.gqa, score, m.geometry,
-                           grp_rope[r]);
-            if (score) {
-                b.read_attn(rows[r]);
-                b.gate_attn(m.geometry);
-                b.project({{m.gqa.output, DraftBatch::Slot::branch}});
-            }
+            b.run_attn({rows[r], static_cast<std::size_t>(count)}, m, score, grp_rope[r]);
         });
         if (score) {
             group.allreduce_bf16(reduced, streams, elems);
-            each([](int, const DModel& m, DraftBatch& b, cudaStream_t) {
-                b.rms(DraftBatch::Slot::branch, m.attention_norm, true);
-                b.project({{m.mlp_gate, DraftBatch::Slot::gate}, {m.mlp_up, DraftBatch::Slot::up}});
-                b.quantize(DraftBatch::Slot::gate, DraftBatch::Slot::up,
-                           m.shard.local_intermediate_size());
-                b.project({{m.mlp_down, DraftBatch::Slot::branch}});
-            });
+            each([](int, const MtpDraftWeights& m, DraftBatch& b, cudaStream_t) { b.run_mlp(m); });
             group.allreduce_bf16(reduced, streams, elems);
-            each([](int, const DModel& m, DraftBatch& b, cudaStream_t) {
+            each([](int, const MtpDraftWeights& m, DraftBatch& b, cudaStream_t) {
                 b.norm_out(m.final_norm);
             });
             finish_tp_scoring(states, models, count, streams, packed, group, scratch, allowed);
@@ -751,8 +735,8 @@ void MtpDraftRequest::seed_tp(MtpDraftInput primary, MtpDraftInput peer, TensorP
                               cudaStream_t stream, cudaStream_t peer_stream) {
     MtpDraftInput* const rows[] = {&primary, &peer};
     const cudaStream_t streams[] = {stream, peer_stream};
-    const auto& r0 = primary.request->state_->work;
-    const auto& r1 = peer.request->state_->work;
+    const auto& r0 = primary.request->work;
+    const auto& r1 = peer.request->work;
     const TpPartials partials[] = {{r0.residual, r0.branch}, {r1.residual, r1.branch}};
     std::uint8_t* const packed[] = {
         reinterpret_cast<std::uint8_t*>(r0.concatenated),

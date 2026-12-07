@@ -27,8 +27,7 @@ target("sglang_decoder")
                     "../ops-qwen/include", "../ops-qwen-attention/include",
                     "../model-qwen-sampling/include", "../model-qwen-vision/include",
                     {public = true})
-    add_files("src/decoder*.cpp", "src/media/decoder_media.cpp",
-              "src/plugin/*.cpp", "src/runtime/execution/*.cpp",
-              "src/runtime/model/*.cpp", "src/text/*.cpp", "src/text/gqa/verify_batch.cpp",
+    add_files("src/decoder*.cpp", "src/plugin/*.cpp", "src/runtime/execution/*.cpp",
+              "src/runtime/model/*.cpp", "src/text/*.cpp",
               "apps/launch.cpp")
 target_end()

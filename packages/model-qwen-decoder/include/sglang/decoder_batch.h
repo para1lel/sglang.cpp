@@ -123,7 +123,6 @@ class DecoderBatch {
     void reset_prefix_cache();
     bool available() const;
 
-    struct TpDriver;
     struct State;
 
   private:

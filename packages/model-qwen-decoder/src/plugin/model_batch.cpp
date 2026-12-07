@@ -1,18 +1,159 @@
 #include "sglang/model_qwen_decoder/detail/plugin/model_runtime.h"
 
+#include "sglang/checkpoint.h"
 #include "sglang/decoder_batch.h"
 #include "sglang/decoder_constraint.h"
+#include "sglang/decoder_media.h"
+#include "sglang/model_qwen_decoder/detail/launch.h"
+#include "sglang/parallel/api.h"
 #include "sglang/parallel/counters.h"
+#include "sglang/qwen_model_handles.h"
 #include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/runtime/backend/device_arena.h"
 #include "sglang/runtime/cache/prefix_cache_layout.h"
 #include "sglang/runtime/cache/prefix_payload.h"
 #include "sglang/runtime/cache/sequence_cache_binding.h"
+#include "sglang/tokenizer/digest.h"
+#include "sglang/vision.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <span>
+#include <sys/stat.h>
+#include <type_traits>
+
+namespace sglang::model_qwen {
+
+namespace {
+struct DecodedMedia {
+    SglangModelMediaV1 handle{
+        [](const SglangModelMediaV1* m) {
+            return reinterpret_cast<const DecodedMedia*>(m)->metadata.size();
+        },
+        [](const SglangModelMediaV1* m, size_t i) -> const SglangModelMediaInfoV1* {
+            const auto& e = reinterpret_cast<const DecodedMedia*>(m)->metadata;
+            return i < e.size() ? &e[i] : nullptr;
+        },
+        [](SglangModelMediaV1* m) { delete reinterpret_cast<DecodedMedia*>(m); },
+    };
+    std::vector<DecoderMedia> items;
+    std::vector<std::vector<SglangModelTokensV1>> timestamps;
+    std::vector<SglangModelMediaInfoV1> metadata;
+};
+static_assert(std::is_standard_layout_v<DecodedMedia>);
+}
+
+class VisionRuntime {
+  public:
+    SglangModelMediaV1* encode(const std::filesystem::path& checkpoint, int device,
+                               const SglangModelMediaPartV1* parts, size_t count,
+                               int (*cancelled)(void*), void* cancellation) {
+        if (cancelled != nullptr && cancelled(cancellation) != 0)
+            return nullptr;
+        const decoder::DeviceScope selected(device);
+        std::call_once(loaded,
+                       [&] { encoder = std::make_unique<VisionEncoder>(Checkpoint(checkpoint)); });
+        const auto storage = std::make_shared<decoder::Allocations>(device);
+        auto result = std::make_unique<DecodedMedia>();
+        result->items.reserve(count);
+        result->metadata.reserve(count);
+        result->timestamps.resize(count);
+        for (const auto& part : std::span(parts, count)) {
+            if (cancelled != nullptr && cancelled(cancellation) != 0)
+                return nullptr;
+            auto layout = media_layout(part);
+            const VisionGrid grid{layout.temporal_pairs, layout.patch_height, layout.patch_width};
+            static_assert(vision_feature_width == decoder_media_feature_width);
+            const auto elements = vision_feature_rows(grid) * decoder_media_feature_width;
+            auto* features = storage->allocate<__nv_bfloat16>(elements);
+            decoder::Allocations work(device);
+            work.open_stream(storage);
+            auto* pixels = work.allocate<float>(part.patch_count);
+            decoder::copy_cuda_async(pixels, part.patches, part.patch_count * sizeof(float),
+                                     cudaMemcpyHostToDevice, work.stream(),
+                                     "Upload visual patches");
+            encoder->encode(grid, pixels, part.patch_count, features, elements, work.stream());
+            work.close_stream();
+            auto& item = result->items.emplace_back(
+                DecoderMedia{std::move(layout), {storage, features}, elements, {}});
+            const auto bytes_n = part.patch_count * sizeof(float);
+            item.cache_identity.reset(new DecoderMediaCacheIdentity(
+                item, tokenizer::sha256({reinterpret_cast<const char*>(part.patches), bytes_n})));
+            auto& ts = result->timestamps[result->metadata.size()];
+            ts.reserve(item.layout.video_timestamp_tokens.size());
+            for (const auto& t : item.layout.video_timestamp_tokens)
+                ts.push_back({t.data(), t.size()});
+            result->metadata.push_back({
+                static_cast<int>(item.layout.kind),
+                item.layout.temporal_pairs,
+                item.layout.patch_height,
+                item.layout.patch_width,
+                ts.data(),
+                ts.size(),
+                bytes(item.cache_identity->patches_digest()),
+            });
+        }
+        return &result.release()->handle;
+    }
+
+    std::once_flag loaded;
+    std::unique_ptr<VisionEncoder> encoder;
+};
+
+namespace {
+
+struct Runtime {
+    Runtime(DecoderRuntimeSettings settings, Providers bindings, uint64_t startup_ns)
+        : config(std::move(settings)), providers(bindings), startup_monotonic_ns(startup_ns) {
+    }
+
+    const std::string& cache_identity() {
+        std::call_once(cache_identified, [&] {
+            std::vector<std::filesystem::path> files{
+                config.checkpoint / "config.json",
+                config.checkpoint / "model.safetensors.index.json",
+            };
+            for (const auto& e : std::filesystem::directory_iterator(config.checkpoint))
+                if (e.path().extension() == ".safetensors")
+                    files.push_back(e.path());
+            std::sort(files.begin(), files.end());
+            std::string id = "sglang-qwen3.8-prefix-v1\n";
+            for (const auto& path : files) {
+                struct stat st{};
+                if (stat(path.c_str(), &st) != 0)
+                    throw std::runtime_error("Cannot identify checkpoint file " + path.string());
+                const auto name = path.filename().string();
+                id += std::to_string(name.size()) + ':' + name;
+                for (const auto f : {
+                         static_cast<std::int64_t>(st.st_dev),
+                         static_cast<std::int64_t>(st.st_ino),
+                         st.st_size,
+                         st.st_mtim.tv_sec,
+                         st.st_mtim.tv_nsec,
+                         st.st_ctim.tv_sec,
+                         st.st_ctim.tv_nsec,
+                     })
+                    id += ':' + std::to_string(f);
+                id += '\n';
+            }
+            checkpoint_identity = tokenizer::sha256(id);
+        });
+        return checkpoint_identity;
+    }
+
+    DecoderRuntimeSettings config;
+    Providers providers;
+    uint64_t startup_monotonic_ns;
+    std::string_view operator_identity = "sglang.ops.cuda.sm100.numerical.v1";
+    std::unique_ptr<Decoder> decoder;
+    VisionRuntime vision;
+    std::once_flag cache_identified;
+    std::string checkpoint_identity;
+};
+}
+}
 
 struct SglangModelBatchSessionV1 {
     sglang::model_qwen::Runtime& owner;
@@ -26,8 +167,20 @@ namespace {
 template <class Fn> int guard(SglangErrorV1* error, Fn&& fn) noexcept {
     try {
         return std::forward<Fn>(fn)();
+    } catch (const DecoderCapacityError& f) {
+        return status(error, f.retryable() ? SGLANG_MODEL_RETRY : SGLANG_MODEL_CAPACITY, f.what());
+    } catch (const DecoderConstraintError& f) {
+        return status(error, SGLANG_MODEL_CONSTRAINT_FAILED, f.what());
+    } catch (const DecoderSamplingError& f) {
+        return status(error, SGLANG_MODEL_SAMPLING_FAILED, f.what());
+    } catch (const std::length_error& f) {
+        return status(error, SGLANG_MODEL_LENGTH, f.what());
+    } catch (const std::invalid_argument& f) {
+        return status(error, SGLANG_MODEL_INVALID, f.what());
+    } catch (const std::exception& f) {
+        return status(error, SGLANG_MODEL_ERROR, f.what());
     } catch (...) {
-        return runtime_exception(error);
+        return status(error, SGLANG_MODEL_ERROR, "Unknown model error");
     }
 }
 
@@ -102,19 +255,14 @@ DecoderOptions request_options(const SglangModelRequestV1& req, const SglangCapa
 int32_t finish_code(std::optional<DecoderFinishReason> reason) {
     if (!reason)
         return SGLANG_MODEL_FINISH_NONE;
-    switch (*reason) {
-    case DecoderFinishReason::length:
-        return SGLANG_MODEL_FINISH_LENGTH;
-    case DecoderFinishReason::stop:
-        return SGLANG_MODEL_FINISH_STOP;
-    case DecoderFinishReason::cancelled:
-        return SGLANG_MODEL_FINISH_CANCELLED;
-    case DecoderFinishReason::constraint:
-        return SGLANG_MODEL_FINISH_CONSTRAINT;
-    case DecoderFinishReason::aborted:
-        return SGLANG_MODEL_FINISH_ABORTED;
-    }
-    throw std::logic_error("Invalid model finish reason");
+    static constexpr std::array<int32_t, 5> codes{
+        SGLANG_MODEL_FINISH_LENGTH,     SGLANG_MODEL_FINISH_STOP,    SGLANG_MODEL_FINISH_CANCELLED,
+        SGLANG_MODEL_FINISH_CONSTRAINT, SGLANG_MODEL_FINISH_ABORTED,
+    };
+    const auto idx = static_cast<size_t>(*reason);
+    if (idx >= codes.size())
+        throw std::logic_error("Invalid model finish reason");
+    return codes[idx];
 }
 
 struct LogprobView {
@@ -254,12 +402,6 @@ int cache_keys(void* ctx, SglangModelTokensV1 prompt, SglangStringV1 salt,
     });
 }
 
-int cache_identity(void* ctx, SglangModelByteSinkV1 sink, void* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        return delivery(sink(out, bytes(static_cast<Runtime*>(ctx)->cache_identity())), err);
-    });
-}
-
 int ar_counters(void* ctx, SglangModelArSinkV1 sink, void* out, SglangErrorV1* err) {
     return guard(err, [&] {
         const auto& m = *static_cast<Runtime*>(ctx);
@@ -329,14 +471,6 @@ int create_session(void* ctx, const SglangModelBatchOptionsV1* opt, SglangModelB
         *res = new SglangModelBatchSessionV1{m, DecoderBatch(*m.decoder, bopt), opt->max_lanes};
         return SGLANG_MODEL_OK;
     });
-}
-
-void release_session(SglangModelBatchSessionV1* s) {
-    if (s != nullptr) {
-        const decoder::CudaExecutionScope exec(s->owner.providers.execution);
-        s->lanes = 0;
-        delete s;
-    }
 }
 
 int admit(SglangModelBatchSessionV1* s, int32_t slot, const SglangModelRequestV1* req,
@@ -447,64 +581,113 @@ int prefix_cache_stats(const SglangModelBatchSessionV1* s, SglangModelCacheStats
     });
 }
 
-int cancel(SglangModelBatchSessionV1* s, int32_t slot, SglangErrorV1* err) {
-    return guard(err, [&] {
-        const decoder::CudaExecutionScope exec(s->owner.providers.execution);
-        s->batch.cancel(slot);
-        return SGLANG_MODEL_OK;
-    });
-}
-
-int request_bytes(const SglangModelBatchSessionV1* s, size_t* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        *out = s->batch.request_device_allocation_bytes();
-        return SGLANG_MODEL_OK;
-    });
-}
-
-int release_retired(SglangModelBatchSessionV1* s, SglangErrorV1* err) {
-    return guard(err, [&] {
-        const decoder::CudaExecutionScope exec(s->owner.providers.execution);
-        s->batch.release_retired_allocations();
-        return SGLANG_MODEL_OK;
-    });
-}
-
-int reset_cache(SglangModelBatchSessionV1* s, SglangErrorV1* err) {
-    return guard(err, [&] {
-        const decoder::CudaExecutionScope exec(s->owner.providers.execution);
-        s->batch.reset_prefix_cache();
-        return SGLANG_MODEL_OK;
-    });
-}
-
-int available(const SglangModelBatchSessionV1* s) {
-    return static_cast<int>(s->batch.available());
-}
-}
-
-const SglangModelBatchV1& batch_api() noexcept {
-    static constexpr SglangModelBatchV1 api{
-        .struct_size = sizeof(SglangModelBatchV1),
-        .backend = backend,
-        .cache_keys = cache_keys,
-        .device = device_info,
-        .cache_identity = cache_identity,
-        .ar_counters = ar_counters,
-        .session_create = create_session,
-        .session_release = release_session,
-        .admit = admit,
-        .cancel = cancel,
-        .advance = advance,
-        .request_device_allocation_bytes = request_bytes,
-        .release_retired_allocations = release_retired,
-        .prefix_cache_stats = prefix_cache_stats,
-        .reset_prefix_cache = reset_cache,
-        .available = available,
-        .instance_identity = [](const void* instance) -> const void* {
-            return static_cast<const Runtime*>(instance)->config.model_identity;
+constexpr SglangModelBatchV1 kBatchApi{
+    .struct_size = sizeof(SglangModelBatchV1),
+    .backend = backend,
+    .cache_keys = cache_keys,
+    .device = device_info,
+    .cache_identity =
+        [](void* ctx, SglangModelByteSinkV1 sink, void* out, SglangErrorV1* err) {
+            return guard(err, [&] {
+                return delivery(sink(out, bytes(static_cast<Runtime*>(ctx)->cache_identity())),
+                                err);
+            });
         },
-    };
-    return api;
+    .ar_counters = ar_counters,
+    .session_create = create_session,
+    .session_release =
+        [](SglangModelBatchSessionV1* s) {
+            if (s != nullptr) {
+                const decoder::CudaExecutionScope exec(s->owner.providers.execution);
+                s->lanes = 0;
+                delete s;
+            }
+        },
+    .admit = admit,
+    .cancel =
+        [](SglangModelBatchSessionV1* s, int32_t slot, SglangErrorV1* err) {
+            return guard(err, [&] {
+                const decoder::CudaExecutionScope exec(s->owner.providers.execution);
+                s->batch.cancel(slot);
+                return SGLANG_MODEL_OK;
+            });
+        },
+    .advance = advance,
+    .request_device_allocation_bytes =
+        [](const SglangModelBatchSessionV1* s, size_t* out, SglangErrorV1* err) {
+            return guard(err, [&] {
+                *out = s->batch.request_device_allocation_bytes();
+                return SGLANG_MODEL_OK;
+            });
+        },
+    .release_retired_allocations =
+        [](SglangModelBatchSessionV1* s, SglangErrorV1* err) {
+            return guard(err, [&] {
+                const decoder::CudaExecutionScope exec(s->owner.providers.execution);
+                s->batch.release_retired_allocations();
+                return SGLANG_MODEL_OK;
+            });
+        },
+    .prefix_cache_stats = prefix_cache_stats,
+    .reset_prefix_cache =
+        [](SglangModelBatchSessionV1* s, SglangErrorV1* err) {
+            return guard(err, [&] {
+                const decoder::CudaExecutionScope exec(s->owner.providers.execution);
+                s->batch.reset_prefix_cache();
+                return SGLANG_MODEL_OK;
+            });
+        },
+    .available =
+        [](const SglangModelBatchSessionV1* s) { return static_cast<int>(s->batch.available()); },
+    .instance_identity = [](const void* instance) -> const void* {
+        return static_cast<const Runtime*>(instance)->config.model_identity;
+    },
+};
+}
+
+int create_decoder_runtime(DecoderRuntimeSettings settings, Providers providers,
+                           uint64_t startup_ns, SglangCapabilityV1* batch,
+                           SglangStringV1* accelerator, SglangErrorV1* error) {
+    return guard(error, [&] {
+        auto runtime = std::make_unique<Runtime>(std::move(settings), providers, startup_ns);
+        auto* loaded = runtime.get();
+        *batch = {&kBatchApi, runtime.release()};
+        const decoder::CudaExecutionScope execution(loaded->providers.execution);
+        const decoder::SequenceCacheScope cache(loaded->providers.cache);
+        if (!loaded->config.help) {
+            loaded->decoder = std::make_unique<Decoder>(
+                loaded->config.checkpoint, loaded->config.device, loaded->config.mtp_steps != 0,
+                loaded->config.ranks,
+                DecoderMemoryOptions{loaded->config.utilization, loaded->providers.parallel});
+            print_tp_receipt(*loaded->decoder);
+        }
+        *accelerator =
+            loaded->decoder ? bytes(loaded->decoder->accelerator_name()) : SglangStringV1{};
+        return SGLANG_MODEL_OK;
+    });
+}
+
+int destroy_decoder_runtime(void* context, SglangErrorV1* error) {
+    return guard(error, [&] {
+        auto* runtime = static_cast<Runtime*>(context);
+        const decoder::CudaExecutionScope execution(runtime->providers.execution);
+        if (runtime->decoder)
+            runtime->decoder->quiesce();
+        runtime->vision.encoder.reset();
+        delete runtime;
+        return SGLANG_MODEL_OK;
+    });
+}
+
+int encode_media(void* context, const SglangModelMediaPartV1* parts, size_t count,
+                 int (*cancelled)(void*), void* cancellation, SglangModelMediaV1** out,
+                 SglangErrorV1* error) {
+    return guard(error, [&] {
+        auto& model = *static_cast<Runtime*>(context);
+        const decoder::CudaExecutionScope execution(model.providers.execution);
+        *out = model.vision.encode(model.config.checkpoint, model.config.device, parts, count,
+                                   cancelled, cancellation);
+        return *out != nullptr ? SGLANG_MODEL_OK : SGLANG_MODEL_CANCELLED;
+    });
 }
 }

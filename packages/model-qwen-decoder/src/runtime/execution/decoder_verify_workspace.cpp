@@ -1,14 +1,13 @@
 #include "sglang/decoder_verify.h"
-#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
-#include "sglang/runtime/cache/kv_residency_policy.h"
-#include "sglang/text/gdn_local.h"
-#include "sglang/text/gqa_verify_batch.h"
-
-#include <algorithm>
-#include <span>
-#include <tuple>
 
 namespace sglang::decoder {
+
+template <>
+VerificationGraphBinding* Allocations::allocate<VerificationGraphBinding>(std::size_t count) {
+    return static_cast<VerificationGraphBinding*>(
+        allocate_elements(count, sizeof(VerificationGraphBinding)));
+}
+
 namespace {
 
 constexpr auto verify_row_bytes = hidden_size * sizeof(__nv_bfloat16);
@@ -16,6 +15,43 @@ constexpr auto verify_row_bytes = hidden_size * sizeof(__nv_bfloat16);
 const SglangCudaRowsV1& row_api() {
     return *cuda_execution_api(current_cuda_execution()).rows;
 }
+
+struct LaneShape {
+    int rows = 0;
+    int short_split_begin = 0;
+    int split_begin = 0;
+    int long_begin = 0;
+    bool operator==(const LaneShape&) const = default;
+};
+
+struct GraphShape {
+    std::array<LaneShape, max_wide_mtp_lanes> lanes;
+    static constexpr int packets = max_wide_mtp_rows / verification_packet_rows;
+    std::array<int, packets> packet_rows{};
+    std::array<gqa_decode::SplitVariant, packets> split{};
+    std::array<gqa_decode::LongDecodeShape, packets> long_decode{};
+    bool packed = false;
+    bool operator==(const GraphShape&) const = default;
+};
+
+struct GraphScratch {
+    explicit GraphScratch(int device)
+        : memory(device), device_binding(memory.allocate<VerificationGraphBinding>(1)) {
+        void* pinned = nullptr;
+        check(cudaMallocHost(&pinned, sizeof(VerificationGraphBinding)),
+              "Allocate verifier graph bindings");
+        host_binding = std::shared_ptr<VerificationGraphBinding>(
+            ::new (pinned) VerificationGraphBinding(), free_pinned_verifier);
+    }
+
+    Allocations memory;
+    std::array<std::unique_ptr<Allocations>, max_wide_mtp_lanes> workspace_allocations;
+    int prepared_lanes = 0;
+    std::array<std::optional<VerificationWorkspace>, max_wide_mtp_lanes> workspaces;
+    std::uint8_t* packed_activation = nullptr;
+    VerificationGraphBinding* device_binding;
+    std::shared_ptr<VerificationGraphBinding> host_binding;
+};
 }
 
 cudaError_t gather_verification_embeddings(const __nv_bfloat16* w, int vocab,
@@ -35,16 +71,6 @@ cudaError_t scatter_verification_hidden(const __nv_bfloat16* src, const Verifica
                                         int n, cudaStream_t s) {
     return static_cast<cudaError_t>(
         row_api().scatter(src, out.destination, n, verify_row_bytes, s));
-}
-
-bool VerificationGraphLaneShape::operator==(const VerificationGraphLaneShape& o) const {
-    return std::tie(rows, short_split_begin, split_begin, long_begin) ==
-           std::tie(o.rows, o.short_split_begin, o.split_begin, o.long_begin);
-}
-
-bool VerificationGraphShape::operator==(const VerificationGraphShape& o) const {
-    return std::tie(lanes, packet_rows, split, long_decode, packed) ==
-           std::tie(o.lanes, o.packet_rows, o.split, o.long_decode, o.packed);
 }
 
 VerificationWorkspace::VerificationWorkspace(Allocations& memory, int rows, bool rank_local,
@@ -80,8 +106,21 @@ VerificationWorkspace::VerificationWorkspace(Allocations& memory, int rows, bool
     }
 }
 
-VerificationGraph::VerificationGraph(Allocations& owner) : execution(owner) {
+struct VerificationGraph::Impl {
+    std::reference_wrapper<Allocations> execution;
+    struct Slot {
+        GraphShape shape{};
+        std::uint64_t used = 0;
+    };
+    std::array<Slot, Allocations::verification_graph_slots> slots{};
+    std::uint64_t clock = 0;
+    std::unique_ptr<GraphScratch> scratch;
+};
+
+VerificationGraph::VerificationGraph(Allocations& owner) : impl(std::make_unique<Impl>(owner)) {
 }
+
+VerificationGraph::~VerificationGraph() = default;
 
 namespace {
 
@@ -90,8 +129,7 @@ auto tensor_map_identity(const Mxfp8KvCache& c) {
                     c.kv_heads);
 }
 
-gqa_decode::SplitVariant packet_split_shape(VerificationGraphShape& shape,
-                                            const VerificationRow* rows,
+gqa_decode::SplitVariant packet_split_shape(GraphShape& shape, const VerificationRow* rows,
                                             std::span<const bool> history) {
     std::array<PagedDecodeLane, verification_packet_rows> split;
     int split_count = 0;
@@ -118,9 +156,9 @@ gqa_decode::SplitVariant packet_split_shape(VerificationGraphShape& shape,
     return gqa_decode::split_variant(split.data(), split_count, text_attention_max_tokens);
 }
 
-VerificationGraphShape graph_shape(const VerificationRow* rows, int total, int sequences,
-                                   bool packed, bool wide_forward) {
-    VerificationGraphShape shape{};
+GraphShape graph_shape(const VerificationRow* rows, int total, int sequences, bool packed,
+                       bool wide_forward) {
+    GraphShape shape{};
     shape.packed = packed;
     for (int first = 0; first < total;) {
         const int pkt = rows[first].binding_lane / decoder_batch_max_mtp_lanes;
@@ -141,8 +179,8 @@ VerificationGraphShape graph_shape(const VerificationRow* rows, int total, int s
     };
     if (packed)
         plan_long(0, rows, total);
-    for (int pkt = 0, first = 0;
-         pkt < VerificationGraphShape::packets && (shape.packet_rows[pkt] != 0); ++pkt) {
+    for (int pkt = 0, first = 0; pkt < GraphShape::packets && (shape.packet_rows[pkt] != 0);
+         ++pkt) {
         const int w = shape.packet_rows[pkt];
         if (!packed)
             plan_long(pkt, rows + first, w);
@@ -197,8 +235,8 @@ VerificationWorkspace& active_ws(std::optional<VerificationWorkspace>& ws) {
     return *ws;
 }
 
-VerificationRow bind_verification_row(VerificationRow row, const VerificationGraphShape& shape,
-                                      VerificationGraphScratch& scratch) {
+VerificationRow bind_verification_row(VerificationRow row, const GraphShape& shape,
+                                      GraphScratch& scratch) {
     const auto& lane = shape.lanes[row.binding_lane];
     row.work = &active_ws(scratch.workspaces[row.binding_lane]).work[row.binding_row];
     row.binding = scratch.device_binding;
@@ -219,9 +257,9 @@ VerificationRow bind_verification_row(VerificationRow row, const VerificationGra
     return row;
 }
 
-void upload_long_history(const VerificationSequence* seqs, int count,
-                         const VerificationGraphShape& shape, const VerificationGraphBinding& host,
-                         VerificationGraphBinding* dev, cudaStream_t stream) {
+void upload_long_history(const VerificationSequence* seqs, int count, const GraphShape& shape,
+                         const VerificationGraphBinding& host, VerificationGraphBinding* dev,
+                         cudaStream_t stream) {
     const auto send = [&](int dst, int src) {
         copy_cuda_async(dev->history[dst], host.history[src], sizeof(host.history[0]),
                         cudaMemcpyHostToDevice, stream, "Upload verifier graph tensor maps");
@@ -247,44 +285,43 @@ void upload_long_history(const VerificationSequence* seqs, int count,
         if (shape.lanes[i].long_begin != seqs[i].count)
             send(i, i);
 }
-}
 
-void VerificationGraphScratch::prepare(const DecoderModel& model, int lanes, bool packed) {
+void prepare_graph_scratch(GraphScratch& s, const DecoderModel& model, int lanes, bool packed) {
     static_assert(max_wide_mtp_lanes <= gdn_replay_ssm::max_device_lanes);
-    if (lanes > prepared_lanes) {
+    if (lanes > s.prepared_lanes) {
         auto added = std::make_unique<Allocations>(model.device);
         try {
-            for (int lane = prepared_lanes; lane < lanes; ++lane) {
-                const auto* head = lane == 0 ? nullptr : &active_ws(workspaces.front());
-                workspaces[lane].emplace(*added, target_verify_max_rows, false, head);
+            for (int lane = s.prepared_lanes; lane < lanes; ++lane) {
+                const auto* head = lane == 0 ? nullptr : &active_ws(s.workspaces.front());
+                s.workspaces[lane].emplace(*added, target_verify_max_rows, false, head);
             }
             if (available_device_bytes() < decoder_shared_reserve)
                 check(cudaErrorMemoryAllocation, "Reserve device headroom for target verification");
         } catch (...) {
-            for (int lane = prepared_lanes; lane < lanes; ++lane)
-                workspaces[lane].reset();
+            for (int lane = s.prepared_lanes; lane < lanes; ++lane)
+                s.workspaces[lane].reset();
             throw;
         }
-        workspace_allocations[prepared_lanes] = std::move(added);
-        prepared_lanes = lanes;
+        s.workspace_allocations[s.prepared_lanes] = std::move(added);
+        s.prepared_lanes = lanes;
     }
-    if (packed && packed_activation == nullptr) {
+    if (packed && s.packed_activation == nullptr) {
         constexpr auto bytes = static_cast<std::size_t>(max_wide_mtp_rows) * intermediate_size;
         if (available_device_bytes() < decoder_shared_reserve + bytes)
             check(cudaErrorMemoryAllocation,
                   "Reserve device headroom for packed target verification");
-        packed_activation = memory.allocate<std::uint8_t>(bytes);
+        s.packed_activation = s.memory.allocate<std::uint8_t>(bytes);
     }
 }
 
-bool VerificationGraphScratch::upload(const VerificationSequence* seqs, int count,
-                                      const VerificationRow* rows, int total,
-                                      const VerificationGraphShape& shape, cudaStream_t stream) {
-    auto& host = *host_binding;
+bool upload_graph_scratch(GraphScratch& s, const VerificationSequence* seqs, int count,
+                          const VerificationRow* rows, int total, const GraphShape& shape,
+                          cudaStream_t stream) {
+    auto& host = *s.host_binding;
     for (int lane = 0; lane < count; ++lane) {
-        const auto& ws = active_ws(workspaces[lane]);
+        const auto& ws = active_ws(s.workspaces[lane]);
         const auto& work = ws.work.front();
-        for (int layer = 0; layer < gdn_layers; ++layer) {
+        for (int layer = 0; layer < gdn_layers; ++layer)
             host.gdn[layer][lane] = {
                 seqs[lane].verification->gdn_lane(layer).state,
                 ws.gdn,
@@ -293,13 +330,12 @@ bool VerificationGraphScratch::upload(const VerificationSequence* seqs, int coun
                 work.attention,
                 seqs[lane].count,
             };
-        }
     }
     for (int i = 0; i < total; ++i) {
         const auto& row = rows[i];
         const auto& seq = seqs[row.binding_lane];
         const auto& ls = shape.lanes[row.binding_lane];
-        const auto& work = active_ws(workspaces[row.binding_lane]).work[row.binding_row];
+        const auto& work = active_ws(s.workspaces[row.binding_lane]).work[row.binding_row];
         host.tokens[i] = seq.tokens[row.binding_row];
         host.scores[i] = work.gqa_scores(row.request->pages.page_count * mxfp8_page_size);
         host.rotary[i] = row.rotary_position;
@@ -308,7 +344,7 @@ bool VerificationGraphScratch::upload(const VerificationSequence* seqs, int coun
         if (!bind_verification_gqa(host, seq, row, i, ls.long_begin, work, short_split))
             return false;
     }
-    auto* dev = device_binding;
+    auto* dev = s.device_binding;
     copy_cuda_async(dev->tokens, host.tokens, total * sizeof(host.tokens[0]),
                     cudaMemcpyHostToDevice, stream, "Upload verifier graph token IDs");
     copy_cuda_async(dev->scores, host.scores, total * sizeof(host.scores[0]),
@@ -326,6 +362,7 @@ bool VerificationGraphScratch::upload(const VerificationSequence* seqs, int coun
     upload_long_history(seqs, count, shape, host, dev, stream);
     return true;
 }
+}
 
 bool VerificationGraph::replay(const DecoderModel& model, const VerificationSequence* seqs,
                                int count, VerificationRow* rows, int total, bool packed,
@@ -335,26 +372,27 @@ bool VerificationGraph::replay(const DecoderModel& model, const VerificationSequ
         return false;
     const bool wide_fwd = packed || count > decoder_batch_max_mtp_lanes;
     const auto shape = graph_shape(rows, total, count, packed, wide_fwd);
-    auto* slot = std::find_if(slots.begin(), slots.end(),
-                              [&](const Slot& s) { return s.used && s.shape == shape; });
-    if (slot == slots.end()) {
-        slot = std::min_element(slots.begin(), slots.end(),
+    auto& g = *impl;
+    auto* slot = std::find_if(g.slots.begin(), g.slots.end(),
+                              [&](const auto& s) { return s.used && s.shape == shape; });
+    if (slot == g.slots.end()) {
+        slot = std::min_element(g.slots.begin(), g.slots.end(),
                                 [](const auto& a, const auto& b) { return a.used < b.used; });
         if (slot->used != 0)
-            execution.get().reset_verification_graph(static_cast<int>(slot - slots.begin()));
-        *slot = {shape, ++clock};
+            g.execution.get().reset_verification_graph(static_cast<int>(slot - g.slots.begin()));
+        *slot = {shape, ++g.clock};
         return false;
     }
-    slot->used = ++clock;
+    slot->used = ++g.clock;
     const auto bind_row = [&](VerificationRow r) {
-        return bind_verification_row(r, shape, *scratch);
+        return bind_verification_row(r, shape, *g.scratch);
     };
-    const bool replayed = execution.get().replay_verification_graph(
-        static_cast<int>(slot - slots.begin()), total,
+    const bool replayed = g.execution.get().replay_verification_graph(
+        static_cast<int>(slot - g.slots.begin()), total,
         [&] {
-            if (!scratch)
-                scratch = std::make_unique<VerificationGraphScratch>(model.device);
-            scratch->prepare(model, count, wide_fwd);
+            if (!g.scratch)
+                g.scratch = std::make_unique<GraphScratch>(model.device);
+            prepare_graph_scratch(*g.scratch, model, count, wide_fwd);
         },
         [&] {
             std::array<VerificationRow, max_wide_mtp_rows> captured;
@@ -363,90 +401,61 @@ bool VerificationGraph::replay(const DecoderModel& model, const VerificationSequ
                 captured[i] = bind_row(rows[i]);
                 inputs.destination[i] = captured[i].work->residual;
             }
-            check(gather_verification_embeddings(model.embedding, scratch->device_binding->tokens,
+            check(gather_verification_embeddings(model.embedding, g.scratch->device_binding->tokens,
                                                  inputs, total, stream),
                   "Look up bound verification inputs");
             if (wide_fwd) {
                 model.forward_verification_layers(captured.data(), total, stream,
-                                                  scratch->packed_activation);
+                                                  g.scratch->packed_activation);
                 return;
             }
-            for (int first = 0, p = 0; p < VerificationGraphShape::packets && shape.packet_rows[p];
-                 ++p) {
+            for (int first = 0, p = 0; p < GraphShape::packets && shape.packet_rows[p]; ++p) {
                 const int w = shape.packet_rows[p];
                 model.forward_verification_layers(captured.data() + first, w, stream, nullptr);
                 first += w;
             }
         },
-        [&] { return scratch->upload(seqs, count, rows, total, shape, stream); });
+        [&] { return upload_graph_scratch(*g.scratch, seqs, count, rows, total, shape, stream); });
     if (!replayed)
         return false;
     for (int lane = 0; lane < count; ++lane)
-        seqs[lane].verification->use_graph_workspace(active_ws(scratch->workspaces[lane]));
+        seqs[lane].verification->active_workspace = &active_ws(g.scratch->workspaces[lane]);
     for (int i = 0; i < total; ++i)
         rows[i] = bind_row(rows[i]);
     return true;
 }
 
-const ConstraintCandidates& MtpConstraintRound::candidates(int row) const {
-    return rows_[row];
-}
-int MtpConstraintRound::rows() const {
-    return prepared_rows_;
-}
-bool TargetVerification::needs_generated_logprobs() const {
-    return host_generated_logprobs_ != nullptr;
-}
-int TargetVerification::pending_rows() const {
-    return pending_rows_;
-}
-bool TargetVerification::rank_local_gdn() const {
-    return rank_local_gdn_;
-}
-cudaStream_t TargetVerification::stream() const {
-    return stream_;
-}
-Bf16* TargetVerification::bf16_head_staging() const {
-    return active_workspace_ != nullptr ? active_workspace_->bf16_head_packed : nullptr;
-}
-Bf16* TargetVerification::bf16_head_logits_staging() const {
-    return active_workspace_ != nullptr ? active_workspace_->bf16_head_packed_logits : nullptr;
-}
-VerificationWorkspace& TargetVerification::workspace() {
-    return *active_workspace_;
-}
-
 void TargetVerification::commit(int count) {
-    if (!ready_ || count < 0 || count > pending_rows_)
+    if (!ready || count < 0 || count > pending_rows)
         throw std::logic_error("Invalid target verification commit");
-    check(gdn_replay_ssm::commit(request_.get().gdn_replay.front().cursor, gdn_layers, count,
-                                 stream_),
-          "Commit accepted target GDN history");
-    valid_prefix_ += count;
-    ready_ = false;
-    pending_rows_ = 0;
-    active_workspace_ = nullptr;
+    check(
+        gdn_replay_ssm::commit(request.get().gdn_replay.front().cursor, gdn_layers, count, stream),
+        "Commit accepted target GDN history");
+    valid_prefix += count;
+    ready = false;
+    pending_rows = 0;
+    active_workspace = nullptr;
 }
 
 void TargetVerification::constrain(const MtpConstraintRound& constraint,
                                    const ConstraintWorkspace& scratch,
                                    const SamplingParameters* sampling, int first_output,
                                    void* sampling_scratch) {
-    for (int i = 0; i < pending_rows_; ++i) {
-        const auto& work = workspace().work[i];
+    for (int i = 0; i < pending_rows; ++i) {
+        const auto& work = active_workspace->work[i];
         select_constrained({work.logits, work.argmax_scratch, work.argmax}, scratch,
-                           constraint.candidates(i), sampling, first_output + i, sampling_scratch,
-                           stream_);
+                           constraint.rows[i], sampling, first_output + i, sampling_scratch,
+                           stream);
     }
 }
 
 void TargetVerification::enqueue_generated_logprobs(int row, void* scratch, const float* adjusted) {
-    if (!needs_generated_logprobs())
+    if (host_generated_logprobs == nullptr)
         return;
-    const auto& work = workspace().work[row];
+    const auto& work = active_workspace->work[row];
     check(decoder::enqueue_generated_logprobs(work.logits, vocab_size, work.argmax,
-                                              generated_top_logprobs_, scratch,
-                                              host_generated_logprobs_ + row, stream_, adjusted),
+                                              generated_top_logprobs, scratch,
+                                              host_generated_logprobs + row, stream, adjusted),
           "Score target verification row");
 }
 
@@ -454,29 +463,277 @@ void TargetVerification::read_all(TargetVerification* const* verifiers, int coun
                                   cudaStream_t stream) {
     for (int i = 0; i < count; ++i) {
         const auto* v = verifiers[i];
-        if (v == nullptr || v->stream_ != stream || v->pending_rows_ == 0 || v->ready_)
+        if (v == nullptr || v->stream != stream || v->pending_rows == 0 || v->ready)
             throw std::logic_error("No target verification results pending on this stream");
     }
     for (int i = 0; i < count; ++i)
-        verifiers[i]->enqueue_results();
+        copy_cuda_async(verifiers[i]->host_winners, verifiers[i]->active_workspace->winners,
+                        verifiers[i]->pending_rows * sizeof(TextLogitCandidate),
+                        cudaMemcpyDeviceToHost, stream, "Read target verification winners");
     synchronize_cuda(stream, "Complete target verification round");
     for (int i = 0; i < count; ++i)
-        verifiers[i]->ready_ = true;
-}
-
-void TargetVerification::enqueue_results() {
-    copy_cuda_async(host_winners_, workspace().winners, pending_rows_ * sizeof(TextLogitCandidate),
-                    cudaMemcpyDeviceToHost, stream_, "Read target verification winners");
+        verifiers[i]->ready = true;
 }
 
 int TargetVerification::winner(int index, bool sampled, bool constrained) const {
-    return validate_winner(host_winners_[index].token_id, sampled, constrained);
+    return validate_winner(host_winners[index].token_id, sampled, constrained);
 }
 
 std::shared_ptr<const DecoderTokenLogprobs>
 TargetVerification::generated_logprobs(int index) const {
-    return needs_generated_logprobs() ? collect_generated_logprobs(host_generated_logprobs_[index],
-                                                                   generated_top_logprobs_)
-                                      : nullptr;
+    return host_generated_logprobs != nullptr
+               ? collect_generated_logprobs(host_generated_logprobs[index], generated_top_logprobs)
+               : nullptr;
+}
+
+PagedDecodeBuffers paged_gqa_buffers(const Workspace& w) {
+    static_assert(vocab_size * sizeof(Bf16) >= paged_decode_scratch_bytes);
+    return {w.rope_queries, w.attention, w.logits};
+}
+
+bool short_split_verify_position(const VerificationRow& r) {
+    return r.position >= 1023 && r.position < target_split_first_position && !r.constrained;
+}
+
+namespace {
+
+PagedDecodeLane verify_read_lane(const VerificationRow& r, int ci) {
+    return {r.request->caches[ci], r.request->pages, r.position, paged_gqa_buffers(*r.work)};
+}
+
+template <int Cap> struct VerifyGqaStage {
+    GqaVerifyRows<GqaVerifyPreprocessRow, Cap> prep{};
+    GqaVerifyRows<GqaVerifyAppendRow, Cap> app{};
+    GqaVerifyRows<GqaVerifyGateRow, Cap> gate{};
+    int count = 0;
+
+    void push(const VerificationRow& r, int ci) {
+        const auto& w = *r.work;
+        prep.rows[count] = {
+            w.q_gate,
+            w.keys,
+            w.rope_queries,
+            w.rope_keys,
+            r.rotary_position < 0 ? r.position : r.rotary_position,
+        };
+        app.rows[count] = {
+            r.request->caches[ci], r.request->pages, w.rope_keys, w.values, r.position,
+        };
+        gate.rows[count++] = {w.q_gate, w.attention};
+    }
+};
+
+template <int Cap, typename ReadFn, typename MapStatus>
+void run_verify_gqa_stage(const GqaLayer& layer, const VerifyGqaStage<Cap>& st, GqaGeometry geo,
+                          cudaStream_t stream, const ReadFn& read, const MapStatus& map_status) {
+    check(map_status(gqa_verify_preprocess(st.prep, st.count, layer.query_norm, layer.key_norm,
+                                           stream, geo)),
+          "Normalize and rotate grouped target Q/K");
+    check(map_status(gqa_verify_append(st.app, st.count, stream)),
+          "Append grouped target MXFP8 KV");
+    read();
+    check(map_status(gqa_verify_postgate(st.gate, st.count, stream, geo)),
+          "Gate grouped target attention");
+}
+
+GqaGeometry geometry_for(const VerificationRow& r, int ci) {
+    const int kv = r.request->caches[ci].kv_heads;
+    return {gqa_query_heads(kv), kv};
+}
+
+struct LongSeq {
+    int indices[gqa_decode::long_rows]{};
+    int count = 0;
+};
+
+using LongSeqs = std::array<LongSeq, gqa_decode::long_requests>;
+
+int collect_long_seqs(const VerificationRow* rows, int n, LongSeqs& seqs) {
+    int sc = 0;
+    int pfirst = 0;
+    for (int i = 0; i < n; ++i) {
+        const auto& r = rows[i];
+        if (r.binding != nullptr)
+            return 0;
+        if (r.first) {
+            if (i != 0 && !rows[i - 1].first)
+                pfirst = sc;
+            if (sc >= gqa_decode::long_requests ||
+                std::any_of(seqs.begin(), seqs.begin() + sc, [&](const LongSeq& s) {
+                    return rows[s.indices[0]].request->pages.device_pages ==
+                           r.request->pages.device_pages;
+                }))
+                return 0;
+            seqs[sc].indices[seqs[sc].count++] = i;
+            ++sc;
+            continue;
+        }
+        int lane = pfirst;
+        while (lane < sc && rows[seqs[lane].indices[0]].request != r.request)
+            ++lane;
+        if (lane == sc)
+            return 0;
+        auto& s = seqs[lane];
+        if (s.count == gqa_decode::long_rows || r.position != rows[s.indices[0]].position + s.count)
+            return 0;
+        s.indices[s.count++] = i;
+    }
+    return sc;
+}
+
+constexpr int rank_batch_min_pos = 8191;
+}
+
+bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows,
+                          GqaVerifyRowsRange range, cudaStream_t stream, bool short_split) {
+    const auto [count, ci] = range;
+    if (count < (short_split ? 1 : 2) || count > max_wide_mtp_rows)
+        return false;
+    VerifyGqaStage<max_wide_mtp_rows> st;
+    std::array<PagedDecodeLane, max_wide_mtp_rows> reads;
+    for (int i = 0; i < count; ++i) {
+        const auto& r = rows[i];
+        if (short_split ? !short_split_verify_position(r)
+                        : !target_split_position(r.position, text_attention_max_tokens))
+            return false;
+        reads[i] = verify_read_lane(r, ci);
+        if (short_split &&
+            (!gqa_decode::readable(reads[i]) || !gqa_decode::valid_buffers(reads[i].buffers) ||
+             !gqa_decode::tensor_aligned(reads[i])))
+            return false;
+        st.push(r, ci);
+    }
+    run_verify_gqa_stage(
+        layer, st, geometry_for(rows[0], ci), stream,
+        [&] {
+            for (int f = 0; f < count; f += target_split_eager_max_rows) {
+                const int sz = std::min(target_split_eager_max_rows, count - f);
+                check(short_split ? target_short_split_gqa(reads.data() + f, sz, stream)
+                                  : target_split_gqa(reads.data() + f, sz,
+                                                     text_attention_max_tokens, stream),
+                      "Read grouped target MXFP8 attention");
+            }
+        },
+        [](cudaError_t s) { return s; });
+    return true;
+}
+
+bool try_gqa_verify_short(const GqaLayer& layer, const VerificationRow* rows,
+                          GqaVerifyRowsRange range, cudaStream_t stream, bool share_kv) {
+    const auto [count, ci] = range;
+    if (count <= 1 || count > target_split_eager_max_rows || (rows[0].binding != nullptr))
+        return false;
+    const int kv = rows[0].request->caches[ci].kv_heads;
+    std::array<PagedDecodeLane, target_split_eager_max_rows> reads;
+    std::array<const void*, target_split_eager_max_rows> reqs{};
+    for (int i = 0; i < count; ++i) {
+        const auto& r = rows[i];
+        if (r.constrained || (r.binding != nullptr) || r.request->caches[ci].kv_heads != kv)
+            return false;
+        reads[i] = verify_read_lane(r, ci);
+        reqs[i] = r.request;
+    }
+    if (!short_verify_supported(reads.data(), count))
+        return false;
+    VerifyGqaStage<verification_packet_rows> st;
+    for (int i = 0; i < count; ++i)
+        st.push(rows[i], ci);
+    run_verify_gqa_stage(
+        layer, st, {gqa_query_heads(kv), kv}, stream,
+        [&] {
+            check(share_kv ? short_verify_gqa_shared(reads.data(), reqs.data(), count, stream)
+                           : short_verify_gqa(reads.data(), count, stream),
+                  "Read grouped target MXFP8 attention");
+        },
+        [](cudaError_t s) { return s; });
+    return true;
+}
+
+int plan_gqa_verify_long(const VerificationRow* rows, GqaVerifyRowsRange range,
+                         gqa_decode::LongBatch& read, GqaVerifySelection& sel) {
+    using namespace gqa_decode;
+    const auto [count, ci] = range;
+    static_assert(max_wide_mtp_rows == long_requests * long_rows);
+    if (count < 1 || count > max_wide_mtp_rows)
+        return 0;
+    LongSeqs seqs;
+    const int sc = collect_long_seqs(rows, count, seqs);
+    const bool rank_batch =
+        count == wide_mtp_rows && sc == wide_mtp_lanes &&
+        std::all_of(seqs.begin(), seqs.begin() + sc, [&](const LongSeq& s) {
+            const auto& f = rows[s.indices[0]];
+            return s.count == long_rows && f.position >= rank_batch_min_pos &&
+                   supports_eager_wide_split(rows[s.indices[long_rows - 1]].position) &&
+                   f.request->caches[ci].kv_heads == gqa_rank_geometry.kv_heads;
+        });
+    const int min_pos = rank_batch ? rank_batch_min_pos : long_min_position;
+    int reqs = 0;
+    int sel_cnt = 0;
+    for (int l = 0; l < sc; ++l) {
+        const auto& s = seqs[l];
+        int b = 0;
+        while (b < s.count && rows[s.indices[b]].position < min_pos)
+            ++b;
+        if (b == s.count)
+            continue;
+        const auto& seed = rows[s.indices[b]];
+        auto& req = read.requests[reqs];
+        req.cache = seed.request->caches[ci];
+        req.pages = seed.request->pages;
+        req.first = seed.position;
+        req.count = s.count - b;
+        bool ok = true;
+        for (int d = 0; d < req.count; ++d) {
+            const auto& r = rows[s.indices[b + d]];
+            req.rows[d] = paged_gqa_buffers(*r.work);
+            const auto in = long_request_lane(req, d);
+            ok &= !r.constrained && readable(in) && tensor_aligned(in) && valid_buffers(in.buffers);
+        }
+        if (!ok)
+            continue;
+        ++reqs;
+        for (int i = b; i < s.count; ++i)
+            sel[s.indices[i]] = true;
+        sel_cnt += req.count;
+    }
+    return rank_batch && sel_cnt != count ? 0 : reqs;
+}
+
+bool try_gqa_verify_long(const GqaLayer& layer, const VerificationRow* rows, int count, int ci,
+                         cudaStream_t stream, GqaVerifyRemainder remainder) {
+    using namespace gqa_decode;
+    LongBatch read;
+    GqaVerifySelection sel{};
+    const int reqs = plan_gqa_verify_long(rows, {count, ci}, read, sel);
+    if (reqs == 0)
+        return false;
+    check(cudaPeekAtLastError(), "Prepare long grouped target attention");
+    if (std::count(sel.begin(), sel.begin() + count, true) != count)
+        remainder.attend(remainder.context, sel);
+    VerifyGqaStage<max_wide_mtp_rows> st;
+    for (int i = 0; i < count; ++i)
+        if (sel[i])
+            st.push(rows[i], ci);
+    run_verify_gqa_stage(
+        layer, st, geometry_for(rows[0], ci), stream,
+        [&] {
+            if (const auto s = launch_long_decode(read, reqs, stream)) {
+                check(*s, "Read long grouped target MXFP8 attention");
+                return;
+            }
+            std::array<PagedDecodeLane, verification_packet_rows> fb;
+            for (int f = 0; f < count; f += verification_packet_rows) {
+                int sz = 0;
+                for (int i = f; i < std::min(f + verification_packet_rows, count); ++i)
+                    if (sel[i])
+                        fb[sz++] = verify_read_lane(rows[i], ci);
+                if (sz != 0)
+                    check(long_decode_status(
+                              target_split_gqa(fb.data(), sz, text_attention_max_tokens, stream)),
+                          "Read grouped target MXFP8 attention");
+            }
+        },
+        long_decode_status);
+    return true;
 }
 }

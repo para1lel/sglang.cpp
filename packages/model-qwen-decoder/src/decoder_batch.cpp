@@ -1,71 +1,31 @@
-#include "sglang/decoder_media_internal.h"
-#include "sglang/decoder_prefill.h"
-#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
+#include "sglang/decoder_mtp.h"
 #include "sglang/parallel/client.h"
 #include "sglang/prefill_fp8.h"
-#include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/runtime/backend/device_arena.h"
 #include "sglang/runtime/cache/prefix_cache_layout.h"
 #include "sglang/runtime/cache/prefix_payload.h"
-#include "sglang/runtime/execution/decoder_batch_state.h"
-#include "sglang/runtime/execution/tp_verify_graph.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <limits>
 #include <numeric>
-#include <stdexcept>
-#include <utility>
 
 namespace sglang {
 namespace decoder {
 
 int Lane::remaining_prompt() const {
-    return progress.remaining_prompt(prompt_size);
+    return progress.position < prompt_size ? prompt_size - progress.position : 0;
 }
 int Lane::remaining_output() const {
-    return progress.remaining_output(options);
+    return options.max_new_tokens - progress.generated;
 }
 int Lane::capacity() const {
-    return RequestProgress::capacity(prompt_size, options);
+    return prompt_size +
+           std::max(options.max_new_tokens,
+                    static_cast<int>(options.score_prompt || options.label_token_ids)) -
+           1;
 }
 int Lane::proposals() const {
     return std::min(options.mtp_steps, remaining_output() - 1);
-}
-
-int Lane::prefill_rows() const {
-    if (!resident_prefix)
-        return remaining_prompt();
-    constexpr int grant_rows = 8192;
-    return std::min(remaining_prompt(), grant_rows - (progress.position % grant_rows));
-}
-
-ForwardLane Lane::input() const {
-    const int pos = progress.position;
-    if (remaining_prompt() != 0)
-        return {
-            request.get(),
-            prompt[pos],
-            pos,
-            TextGdnMode::prefill,
-            media ? media_prefill.feature(pos) : nullptr,
-            media ? media_prefill.positions + pos : nullptr,
-        };
-    const int rot = media ? pos + media->prompt.next_position - prompt_size : -1;
-    return {request.get(), progress.last_token, pos, TextGdnMode::decode, nullptr, nullptr, rot};
-}
-
-void Lane::record_decode_input(cudaStream_t stream) {
-    prompt.push_back(progress.last_token);
-    if (!draft || peer_draft || draft->valid_prefix() >= progress.position)
-        return;
-    MtpRound tail{};
-    tail.draft = draft.get();
-    tail.media = media ? &media_prefill : nullptr;
-    auto in =
-        tail.draft_input(progress.position - 1, progress.last_token, request->work.normalized);
-    MtpDraftRequest::enqueue_wave(&in, 1, false, stream);
 }
 
 void Lane::finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t stream,
@@ -73,7 +33,7 @@ void Lane::finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t 
     result.mtp_drafted_tokens = round.drafted;
     result.mtp_verified_rows = round.rows();
     try {
-        const bool scored = round.target->needs_generated_logprobs();
+        const bool scored = round.target->host_generated_logprobs != nullptr;
         const int stop = options.text_stop && (!cancel || !cancel())
                              ? round.text_stop_after(options, progress)
                              : 0;
@@ -109,12 +69,10 @@ void Lane::finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t 
     }
     if (result.extra_token_count != 0)
         result.extra_token = result.extra_tokens.front();
-    progress.advance(round.consumed);
+    progress.position += round.consumed;
     if (resident_prefix)
         prompt.insert(prompt.end(), round.tokens.begin(), round.tokens.begin() + round.consumed);
 }
-
-namespace batch_detail {
 
 BatchStorage::BatchStorage(int device, std::shared_ptr<const Allocations> memory, bool resident)
     : weights(std::move(memory)), retired(device, resident) {
@@ -126,13 +84,13 @@ std::size_t request_bytes(const BatchStorage& storage) {
         if (lane && lane->request) {
             bytes += lane->request->memory.bytes();
             if (lane->draft)
-                bytes += lane->draft->device_allocation_bytes();
+                bytes += lane->draft->memory.bytes();
         }
     }
     return bytes;
 }
 }
-}
+using namespace decoder;
 
 namespace {
 
@@ -149,25 +107,13 @@ int max_resident_restore(const Lane& lane) {
                : lane.prompt_size;
 }
 
-CacheLoanRestoreRank checkpoint_dest(Request& req, cudaStream_t s) {
-    return {
-        {
-            req.states.front().history,
-            req.states.front().recurrent,
-            req.work.hidden,
-            req.work.residual,
-        },
-        s,
-    };
-}
-
 int cacheable_draft_rows(const Lane& lane, int end) {
     if (!lane.draft)
         return 0;
-    const int loc = std::min(end - 1, lane.draft->valid_prefix());
+    const int loc = std::min(end - 1, lane.draft->prefix);
     if (!lane.peer_request)
         return loc;
-    return lane.peer_draft ? std::min(loc, lane.peer_draft->valid_prefix()) : 0;
+    return lane.peer_draft ? std::min(loc, lane.peer_draft->prefix) : 0;
 }
 
 void publish_resident_pages(const DecoderBatch::State& st, Lane& lane, int target_rows,
@@ -188,7 +134,20 @@ void publish_resident_pages(const DecoderBatch::State& st, Lane& lane, int targe
     };
     pub(lane.request->shared_prefix_pages, lane.resident_target_end, target_rows, false);
     if (lane.draft)
-        pub(lane.draft->resident_prefix_pages(), lane.resident_draft_end, draft_rows, true);
+        pub(lane.draft->resident_pages, lane.resident_draft_end, draft_rows, true);
+}
+
+void restore_resident_gdn(const DecoderBatch::State& st, Lane& lane,
+                          const ResidentPrefixRead& hit) {
+    if (hit.gdn[0]) {
+        restore_prefill_snapshot(*lane.request, *hit.gdn[0], st.execution.stream());
+        synchronize_cuda(st.execution.stream(), "Complete resident decoder checkpoint restore");
+    }
+    if (lane.peer_request && hit.gdn[1]) {
+        const DeviceScope dev(st.tp->peer_device);
+        restore_prefill_snapshot(*lane.peer_request, *hit.gdn[1], st.tp->peer_stream);
+        synchronize_cuda(st.tp->peer_stream, "Complete resident peer checkpoint restore");
+    }
 }
 
 void apply_resident_read(DecoderBatch::State& st, Lane& lane, const ResidentPrefixRead& hit) {
@@ -201,11 +160,22 @@ void apply_resident_read(DecoderBatch::State& st, Lane& lane, const ResidentPref
             lane.draft ? hit.draft_rows + 1 : hit.gqa_tokens,
         });
         if (lim > hit.gdn_tokens) {
+            const auto dest = [](Request& r, cudaStream_t s) -> CacheLoanRestoreRank {
+                return {
+                    {
+                        r.states.front().history,
+                        r.states.front().recurrent,
+                        r.work.hidden,
+                        r.work.residual,
+                    },
+                    s,
+                };
+            };
             std::array<CacheLoanRestoreRank, SGLANG_SEQUENCE_CACHE_MAX_RANKS> dst{
-                checkpoint_dest(*lane.request, st.execution.stream()),
+                dest(*lane.request, st.execution.stream()),
             };
             if (lane.peer_request)
-                dst[1] = checkpoint_dest(*lane.peer_request, st.tp->peer_stream);
+                dst[1] = dest(*lane.peer_request, st.tp->peer_stream);
             restored = st.prefix_pool->restore_checkpoint(lane.options.prefix_cache_keys, lim,
                                                           hit.gdn_tokens, dst);
         }
@@ -216,22 +186,13 @@ void apply_resident_read(DecoderBatch::State& st, Lane& lane, const ResidentPref
     lane.resident_target_end = hit.gqa_tokens / prefix_gqa_chunk_tokens * prefix_gqa_chunk_tokens;
     lane.resident_draft_end = hit.draft_rows / prefix_gqa_chunk_tokens * prefix_gqa_chunk_tokens;
     if (lane.draft)
-        lane.draft->commit_restored_prefix(hit.draft_rows);
+        lane.draft->prefix = hit.draft_rows;
     if (lane.peer_draft)
-        lane.peer_draft->commit_restored_prefix(hit.draft_rows);
-    if (restored == 0) {
-        if (hit.gdn[0]) {
-            restore_prefill_snapshot(*lane.request, *hit.gdn[0], st.execution.stream());
-            synchronize_cuda(st.execution.stream(), "Complete resident decoder checkpoint restore");
-        }
-        if (lane.peer_request && hit.gdn[1]) {
-            const DeviceScope dev(st.tp->peer_device);
-            restore_prefill_snapshot(*lane.peer_request, *hit.gdn[1], st.tp->peer_stream);
-            synchronize_cuda(st.tp->peer_stream, "Complete resident peer checkpoint restore");
-        }
-    }
+        lane.peer_draft->prefix = hit.draft_rows;
+    if (restored == 0)
+        restore_resident_gdn(st, lane, hit);
     const int done = restored != 0 ? restored : hit.gdn_tokens;
-    lane.progress.advance(done);
+    lane.progress.position += done;
     lane.restored_prompt = lane.remaining_prompt() == 0;
     auto& ps = st.prefix_stats;
     ps.gqa_matched_tokens += hit.gqa_tokens;
@@ -240,7 +201,7 @@ void apply_resident_read(DecoderBatch::State& st, Lane& lane, const ResidentPref
     ps.cached_tokens += done;
     ps.gqa_restored_tokens += lane.request->cached_gqa_tokens;
     ps.gqa_read_only_tokens += lane.request->cached_gqa_tokens - done;
-    ps.draft_cached_rows += lane.draft ? lane.draft->valid_prefix() : 0;
+    ps.draft_cached_rows += lane.draft ? lane.draft->prefix : 0;
     ps.draft_misses += static_cast<std::uint64_t>(lane.draft && done == 0);
     st.prefix_pool->commit_lookup(hit, lane.options.prefix_cache_keys,
                                   restored == 0 ? hit.gdn_tokens : 0);
@@ -292,49 +253,17 @@ std::array<std::size_t, 2> reserve_memory(const DecoderBatch::State& st, int pro
         },
         {},
     };
-    if (st.peer_residency) {
-        auto* ret = st.storage->peer_retired ? &*st.storage->peer_retired : nullptr;
-        ranks[1] = {ret, st.peer_residency->capacity(), charged[1], 0, st.tp->peer_device, heads};
-    }
+    if (st.peer_residency)
+        ranks[1] = {
+            st.storage->peer_retired ? &*st.storage->peer_retired : nullptr,
+            st.peer_residency->capacity(),
+            charged[1],
+            0,
+            st.tp->peer_device,
+            heads,
+        };
     return reserve_request_memory(req, prompt, ranks, st.tp != nullptr ? 2 : 1,
                                   st.prefix_pool != nullptr);
-}
-
-void prepare_lane_verification(DecoderBatch::State& st, Lane& lane, int slot, cudaStream_t s) {
-    const auto& opts = lane.options;
-    if (lane.resident_bytes[0] == 0)
-        return;
-    if (const int rows = reserved_verification_rows(opts.max_new_tokens, opts.mtp_steps);
-        rows != 0) {
-        const auto& win = st.storage->verification_winners;
-        auto* rb =
-            win ? win.get() + (static_cast<std::size_t>(slot) * target_verify_max_rows) : nullptr;
-        lane.verification = std::make_unique<TargetVerification>(
-            *lane.request, lane.capacity(), lane.prompt_size, rows, s,
-            std::shared_ptr<TextLogitCandidate>(win, rb), opts.generated_top_logprobs,
-            st.tp != nullptr);
-        if (st.tp_driver)
-            st.tp_driver->prepare_peer_verification(lane, lane.prompt_size, rows);
-    }
-    if (lane.sampling && !opts.requires_target_only() && (st.sampling_workspace == nullptr))
-        st.sampling_workspace = st.execution.allocate<std::byte>(sampling_workspace_bytes());
-    if (opts.constraint && !opts.requires_target_only())
-        st.constraint_workspace.allocate(st.execution, opts.constraint->uses_wide_mask());
-}
-
-std::pair<PrefixPages, PrefixPages> reserve_lane_prefix(DecoderBatch::State& st,
-                                                        const ResidentPrefixRead& reuse,
-                                                        int req_cap, bool mtp) {
-    if (!st.prefix_pool)
-        return {};
-    try {
-        PrefixPages target = st.prefix_pool->reserve_pages(reuse, req_cap, false);
-        PrefixPages draft =
-            mtp ? st.prefix_pool->reserve_pages(reuse, req_cap, true) : PrefixPages{};
-        return {std::move(target), std::move(draft)};
-    } catch (const PrefixCapacityError& e) {
-        throw DecoderCapacityError(e.what(), e.retryable);
-    }
 }
 
 ResidentPrefixRead lookup_resident_prefix(DecoderBatch::State& st, const Lane& lane) {
@@ -343,31 +272,62 @@ ResidentPrefixRead lookup_resident_prefix(DecoderBatch::State& st, const Lane& l
     if (st.options.prefix_gdn_slots == 0 && !st.checkpoint_loans) {
         const int devs[] = {
             st.model.device,
-            (st.tp != nullptr) ? st.tp->peer_device : st.model.device,
+            st.tp != nullptr ? st.tp->peer_device : st.model.device,
         };
         st.checkpoint_loans =
-            st.prefix_pool->enable_checkpoint_loans({devs, (st.tp != nullptr) ? 2U : 1U});
+            st.prefix_pool->enable_checkpoint_loans({devs, st.tp != nullptr ? 2U : 1U});
     }
     return st.prefix_pool->lookup(lane.options.prefix_cache_keys, max_resident_restore(lane),
                                   lane.options.mtp_steps != 0);
 }
 
-RequestBlockCache* peer_block_cache(const DecoderBatch::State& st, const Lane& lane) {
-    if (st.tp == nullptr || !lane.resident_prefix)
-        return nullptr;
-    if (!st.storage->peer_retired)
-        st.storage->peer_retired.emplace(st.tp->peer_device);
-    return &*st.storage->peer_retired;
+std::pair<PrefixPages, PrefixPages> reserve_lane_prefix(DecoderBatch::State& st,
+                                                        const ResidentPrefixRead& reuse,
+                                                        int req_cap, bool mtp) {
+    if (!st.prefix_pool)
+        return {};
+    try {
+        return {st.prefix_pool->reserve_pages(reuse, req_cap, false),
+                mtp ? st.prefix_pool->reserve_pages(reuse, req_cap, true) : PrefixPages{}};
+    } catch (const PrefixCapacityError& e) {
+        throw DecoderCapacityError(e.what(), e.retryable);
+    }
+}
+
+void initialize_peer_lane(const DecoderBatch::State& st, Lane& lane, int cap, int res_lim,
+                          const PrefixSlab* slab, const ResidentPrefixRead& reuse,
+                          const PrefixSlab* dslab, RequestBlockCache* peer_cache) {
+    const DeviceScope peer(st.tp->peer_device);
+    lane.peer_request = std::make_unique<Request>(st.tp->peer_device, peer_cache);
+    lane.peer_request->initialize(cap, st.tp->peer_stream,
+                                  RequestKvStorage{
+                                      res_lim,
+                                      gqa_rank_geometry.kv_heads,
+                                      slab,
+                                      1,
+                                      lane.request->shared_prefix_pages,
+                                      &reuse,
+                                  });
+    lane.peer_request->prefix_checkpoint_outputs = lane.resident_prefix;
+    lane.peer_request->reset(st.tp->peer_stream);
+    if (lane.draft)
+        lane.peer_draft = std::make_unique<MtpDraftRequest>(
+            st.tp->peer->mtp_weights, lane.capacity(), peer_cache,
+            MtpDraftRequest::PrefixStorage{dslab, lane.draft->resident_pages, &reuse, 1});
+    check(cudaStreamSynchronize(st.tp->peer_stream), "Initialize peer decoder batch slot");
 }
 
 void prepare_admission(DecoderBatch::State& st, Lane& lane, int slot) {
     auto* const s = st.execution.stream();
     const auto& opts = lane.options;
     lane.resident_prefix = st.options.resident_prefix_cache && !opts.prefix_cache_keys.empty();
-    auto const reuse = lookup_resident_prefix(st, lane);
-    auto* const peer_cache = peer_block_cache(st, lane);
-    if (st.tp_driver)
-        st.tp_driver->create_peer_request(lane, peer_cache);
+    const auto reuse = lookup_resident_prefix(st, lane);
+    RequestBlockCache* peer_cache = nullptr;
+    if (st.tp != nullptr && lane.resident_prefix) {
+        if (!st.storage->peer_retired)
+            st.storage->peer_retired.emplace(st.tp->peer_device);
+        peer_cache = &*st.storage->peer_retired;
+    }
     if (opts.top_logits > 0 || opts.label_token_ids)
         lane.request->memory.transfers().logits.resize(vocab_size);
     if (opts.samples())
@@ -376,14 +336,13 @@ void prepare_admission(DecoderBatch::State& st, Lane& lane, int slot) {
         lane.prompt_size, lane.capacity(), opts.incremental_kv && !st.prefix_pool);
     auto [target_pages, draft_pages] = reserve_lane_prefix(st, reuse, req_cap, opts.mtp_steps != 0);
     auto* rcache = st.residency.resident() ? &st.storage->retired : nullptr;
-    if (opts.mtp_steps != 0) {
-        const auto* dslab = st.prefix_pool ? st.prefix_pool->draft().get() : nullptr;
+    const auto* dslab = st.prefix_pool ? st.prefix_pool->draft().get() : nullptr;
+    if (opts.mtp_steps != 0)
         lane.draft = std::make_unique<MtpDraftRequest>(
             st.model.mtp_weights, lane.capacity(), rcache,
             MtpDraftRequest::PrefixStorage{dslab, std::move(draft_pages), &reuse});
-    }
     const auto* slab = st.prefix_pool ? st.prefix_pool->target().get() : nullptr;
-    const int heads = (st.tp != nullptr) ? gqa_rank_geometry.kv_heads : mxfp8_kv_heads;
+    const int heads = st.tp != nullptr ? gqa_rank_geometry.kv_heads : mxfp8_kv_heads;
     lane.request->initialize(
         req_cap, s, RequestKvStorage{res_lim, heads, slab, 0, std::move(target_pages), &reuse});
     if (opts.adjusts_logits(0))
@@ -392,11 +351,17 @@ void prepare_admission(DecoderBatch::State& st, Lane& lane, int slot) {
         lane.media_prefill = upload_media_positions(*lane.request, *lane.media, s);
     lane.request->prefix_checkpoint_outputs = lane.resident_prefix;
     lane.request->reset(s);
-    if (st.tp_driver)
-        st.tp_driver->initialize_peer(lane, req_cap, res_lim, slab, reuse,
-                                      st.prefix_pool ? st.prefix_pool->draft().get() : nullptr,
-                                      peer_cache);
-    prepare_lane_verification(st, lane, slot, s);
+    if (st.tp != nullptr)
+        initialize_peer_lane(st, lane, req_cap, res_lim, slab, reuse, dslab, peer_cache);
+    if (lane.resident_bytes[0] != 0) {
+        if (const int rows = reserved_verification_rows(opts.max_new_tokens, opts.mtp_steps);
+            rows != 0)
+            st.ensure_verification(slot, lane, lane.prompt_size, s, rows);
+        if (lane.sampling && !opts.requires_target_only() && st.sampling_workspace == nullptr)
+            st.sampling_workspace = st.execution.allocate<std::byte>(sampling_workspace_bytes());
+        if (opts.constraint && !opts.requires_target_only())
+            st.constraint_workspace.allocate(st.execution, opts.constraint->uses_wide_mask());
+    }
     check(cudaStreamSynchronize(s), "Initialize decoder batch slot");
     if (lane.resident_prefix)
         apply_resident_read(st, lane, reuse);
@@ -427,8 +392,7 @@ DecoderBatch::State::State(const Decoder::Model& owner, DecoderBatchOptions opts
     : model(owner), options(opts),
       residency(KvResidencyPolicy::Options{opts.resident_memory_limit}),
       storage(std::make_shared<BatchStorage>(owner.device, owner.memory, residency.resident())),
-      execution(model.device), tp(parallel),
-      tp_driver((parallel != nullptr) ? std::make_unique<TpDriver>(owner, *parallel) : nullptr) {
+      execution(model.device), tp(parallel) {
     validate_batch_options(options);
     if (!options.scheduler_priority)
         std::iota(storage->native_priority.begin(),
@@ -447,7 +411,7 @@ DecoderBatch::State::State(const Decoder::Model& owner, DecoderBatchOptions opts
                                                             options.prefix_gdn_slots,
                                                         });
     }
-    if (options.cuda_graphs && (tp == nullptr))
+    if (options.cuda_graphs && tp == nullptr)
         storage->verification_graph.emplace(execution);
     if (residency.resident() && model.mtp_weights)
         storage->verification_winners = prepare_verification_winners(options.max_lanes);
@@ -455,13 +419,13 @@ DecoderBatch::State::State(const Decoder::Model& owner, DecoderBatchOptions opts
     storage->tc_vocab =
         model.tc_vocab
             ? prepare_tc_vocab_scratch(execution, options.max_lanes >= 4, residency.resident(),
-                                       (tp != nullptr) && options.max_lanes >= 2)
+                                       tp != nullptr && options.max_lanes >= 2)
             : nullptr;
     if (options.max_lanes >= wide_mtp_lanes && options.max_num_batched_tokens >= wide_mtp_rows &&
         model.mtp_weights && storage->tc_vocab) {
         wide_mtp_limit =
-            (tp != nullptr) ? std::min(max_wide_mtp_lanes, wide_mtp_lanes * 2) : max_wide_mtp_lanes;
-        if ((tp != nullptr) && std::getenv("SGLANG_DISABLE_TP2_WIDE_VERIFY") != nullptr)
+            tp != nullptr ? std::min(max_wide_mtp_lanes, wide_mtp_lanes * 2) : max_wide_mtp_lanes;
+        if (tp != nullptr && std::getenv("SGLANG_DISABLE_TP2_WIDE_VERIFY") != nullptr)
             wide_mtp_limit = 0;
     }
     if (options.resident_memory_limit) {
@@ -480,19 +444,51 @@ DecoderBatch::State::~State() {
         disable();
 }
 
+void DecoderBatch::State::ensure_verification(int slot, Lane& lane, int prefix, cudaStream_t stream,
+                                              int rows) const {
+    if (!lane.verification) {
+        std::shared_ptr<TextLogitCandidate> winners;
+        if (slot >= 0 && storage->verification_winners) {
+            auto* rb = storage->verification_winners.get() +
+                       (static_cast<std::size_t>(slot) * target_verify_max_rows);
+            winners = std::shared_ptr<TextLogitCandidate>(storage->verification_winners, rb);
+        }
+        lane.verification = std::make_unique<TargetVerification>(
+            *lane.request, lane.capacity(), prefix, rows, stream, std::move(winners),
+            lane.options.generated_top_logprobs, tp != nullptr);
+    }
+    if (tp != nullptr && !lane.peer_verification) {
+        const DeviceScope peer(tp->peer_device);
+        lane.peer_verification = std::make_unique<TargetVerification>(
+            *lane.peer_request, lane.capacity(), prefix, rows, tp->peer_stream, nullptr, -1, true);
+    }
+}
+
 void DecoderBatch::State::retire(std::optional<Lane>& lane, bool pub_gen) const {
     if (!lane)
         return;
     if (prefix_pool && lane->request)
         synchronize_cuda(execution.stream(), "Fence resident decoder lane retirement");
-    if (tp_driver)
-        tp_driver->drain_peer(*lane);
-    if (pub_gen)
-        publish_resident_decode_pages(*lane);
+    if (tp != nullptr && lane->peer_request) {
+        const DeviceScope peer(tp->peer_device);
+        check(cudaStreamSynchronize(tp->peer_stream), "Drain peer decoder lane");
+        lane->peer_request->memory.recycle_after_completion();
+        if (lane->peer_draft && (lane->resident_bytes[1] != 0 || lane->resident_prefix))
+            lane->peer_draft->memory.recycle_after_completion();
+    }
+    if (pub_gen && lane->progress.position > lane->prompt_size) {
+        const int end = lane->progress.position;
+        for (auto& key : lane->options.prefix_cache_keys) {
+            key = std::make_shared<PrefixCacheKeys>(key);
+            while (key->tokens() < end)
+                key->append(lane->prompt.at(key->tokens()));
+        }
+        publish_resident_pages(*this, *lane, end, cacheable_draft_rows(*lane, end), true);
+    }
     if (lane->request)
         lane->request->memory.recycle_after_completion();
     if (lane->draft && (lane->resident_bytes[0] != 0 || lane->resident_prefix))
-        lane->draft->recycle_after_completion();
+        lane->draft->memory.recycle_after_completion();
     lane.reset();
 }
 
@@ -537,7 +533,7 @@ void DecoderBatch::State::disable(bool retain_unfenced) noexcept {
     if (failed)
         return;
     failed = true;
-    const bool fenced = !tp_driver || tp_driver->sync_peer_stream();
+    const bool fenced = tp == nullptr || sync_peer_stream();
     if (!fenced && prefix_pool)
         prefix_pool->quarantine();
     try {
@@ -661,18 +657,6 @@ void DecoderBatch::State::publish_resident_prefill(const PrefillRows& rows,
     }
 }
 
-void DecoderBatch::State::publish_resident_decode_pages(Lane& lane) const {
-    const int end = lane.progress.position;
-    if (end <= lane.prompt_size)
-        return;
-    for (auto& key : lane.options.prefix_cache_keys) {
-        key = std::make_shared<PrefixCacheKeys>(key);
-        while (key->tokens() < end)
-            key->append(lane.prompt.at(key->tokens()));
-    }
-    publish_resident_pages(*this, lane, end, cacheable_draft_rows(lane, end), true);
-}
-
 DecoderBatch::DecoderBatch(const Decoder& decoder, DecoderBatchOptions options)
     : state_(std::make_unique<State>(*decoder.model_, options, decoder.tp_.get())) {
 }
@@ -680,9 +664,8 @@ DecoderBatch::DecoderBatch(const Decoder& decoder, DecoderBatchOptions options)
 DecoderBatch::~DecoderBatch() {
     auto* tp = state_->tp;
     const auto* s = state_->execution.stream();
-    if ((tp == nullptr) || (s == nullptr) || tp->verification_capture_stream != s)
-        return;
-    if (!tp_verify_graph::close(tp->verification_capture, *tp->group))
+    if (tp == nullptr || s == nullptr || tp->verification_capture_stream != s ||
+        !tp_verify_graph::close(tp->verification_capture, *tp->group))
         return;
     tp->verification_capture_stream = nullptr;
     tp->verification_capture_disabled = false;
@@ -698,44 +681,6 @@ int DecoderBatch::admit_multimodal(int slot, std::vector<int>&& prompt,
     return admit_impl(slot, std::move(prompt), options, &media);
 }
 
-namespace {
-
-void ensure_logprob_workspace(DecoderBatch::State& st, const DecoderOptions& opt) {
-    if (opt.generated_top_logprobs < 0 || (st.logprob_workspace != nullptr))
-        return;
-    st.logprob_readback =
-        static_cast<GeneratedLogprobReadback*>(st.execution.prepare_pinned_readback(
-            decoder_batch_max_lanes * sizeof(GeneratedLogprobReadback),
-            {
-                .allocate = "Allocate generated logprob readback",
-                .release = "Free generated logprob readback",
-            }));
-    st.logprob_workspace = st.execution.allocate<std::byte>(generated_logprob_workspace_bytes());
-}
-
-Lane make_lane(std::unique_ptr<Request> req, std::vector<int> prompt, DecoderOptions opt) {
-    Lane out;
-    out.request = std::move(req);
-    out.prompt = std::move(prompt);
-    out.options = std::move(opt);
-    return out;
-}
-
-void restore_prompt_on_error(std::optional<Lane>& lane, std::vector<int>& orig, bool has_media) {
-    if (lane && !has_media)
-        orig = std::move(lane->prompt);
-}
-
-void rotate_native_priority(const DecoderBatch::State& st, int slot) {
-    if (st.options.scheduler_priority)
-        return;
-    auto& ord = st.storage->native_priority;
-    auto* end = ord.begin() + st.options.max_lanes;
-    auto* prev = std::find(ord.begin(), end, slot);
-    std::rotate(prev, prev + 1, end);
-}
-}
-
 int DecoderBatch::admit_impl(int slot, std::vector<int>&& orig, const DecoderOptions& requested,
                              const std::vector<DecoderMedia>* media) {
     state_->require_ready();
@@ -745,47 +690,73 @@ int DecoderBatch::admit_impl(int slot, std::vector<int>&& orig, const DecoderOpt
     if (lane || requested.top_logits != 0)
         throw std::invalid_argument("Decoder batch requires an empty slot and no top logits");
     auto opt = requested;
-    auto input = (media != nullptr) ? prepare_input(orig, *media, state_->model.memory) : nullptr;
-    auto&& prompt = input ? std::move(input->prompt.token_ids) : std::move(orig);
+    auto input = media != nullptr ? prepare_input(orig, *media, state_->model.memory) : nullptr;
+    auto& prompt = input ? input->prompt.token_ids : orig;
     validate_admission(*state_, opt, prompt, media != nullptr);
+    const int prompt_len = static_cast<int>(prompt.size());
     if (opt.max_new_tokens == 0 && !opt.score_prompt && !opt.label_token_ids) {
-        lane.emplace(make_lane(nullptr, std::move(prompt), std::move(opt)));
+        auto& entry = lane.emplace();
+        entry.prompt = std::move(prompt);
+        entry.options = std::move(opt);
+        entry.prompt_size = prompt_len;
         if (input)
             orig.clear();
         return 0;
     }
+    const auto restore = [&] {
+        if (lane && media == nullptr)
+            orig = std::move(lane->prompt);
+    };
     try {
         DeviceScope dev(state_->model.device);
-        ensure_logprob_workspace(*state_, opt);
+        if (opt.generated_top_logprobs >= 0 && state_->logprob_workspace == nullptr) {
+            state_->logprob_readback =
+                static_cast<GeneratedLogprobReadback*>(state_->execution.prepare_pinned_readback(
+                    decoder_batch_max_lanes * sizeof(GeneratedLogprobReadback),
+                    {
+                        .allocate = "Allocate generated logprob readback",
+                        .release = "Free generated logprob readback",
+                    }));
+            state_->logprob_workspace =
+                state_->execution.allocate<std::byte>(generated_logprob_workspace_bytes());
+        }
         if (input)
             validate_feature_device(*input, state_->model.device);
         reclaim_prefill_workspaces(state_->model.device);
         const auto res = reserve_memory(
-            *state_, static_cast<int>(prompt.size()), opt,
+            *state_, prompt_len, opt,
             logit_adjustment_bytes(opt) +
                 (input ? input->prompt.positions.size() * sizeof(MropePosition) : 0));
         if (opt.max_new_tokens != requested.max_new_tokens)
             validate_request(prompt, opt, true);
         auto* rcache = state_->residency.resident() ? &state_->storage->retired : nullptr;
-        lane.emplace(make_lane(std::make_unique<Request>(state_->model.device, rcache),
-                               std::move(prompt), std::move(opt)));
+        auto& entry = lane.emplace();
+        entry.request = std::make_unique<Request>(state_->model.device, rcache);
+        entry.prompt = std::move(prompt);
+        entry.options = std::move(opt);
+        entry.prompt_size = prompt_len;
         lane->media = std::move(input);
         lane->resident_bytes = res;
         prepare_admission(*state_, *lane, slot);
         dev.restore();
-        rotate_native_priority(*state_, slot);
+        if (!state_->options.scheduler_priority) {
+            auto& ord = state_->storage->native_priority;
+            auto* end = ord.begin() + state_->options.max_lanes;
+            auto* prev = std::find(ord.begin(), end, slot);
+            std::rotate(prev, prev + 1, end);
+        }
         if (media != nullptr)
             orig.clear();
         return lane->progress.position;
     } catch (const CheckpointLoanError&) {
-        restore_prompt_on_error(lane, orig, media != nullptr);
+        restore();
         state_->disable(true);
         throw;
     } catch (const CudaError& err) {
-        restore_prompt_on_error(lane, orig, media != nullptr);
+        restore();
         fail_admission(*state_, err, lane);
     } catch (...) {
-        restore_prompt_on_error(lane, orig, media != nullptr);
+        restore();
         if (lane)
             state_->drain("Drain failed decoder admission", &lane);
         throw;

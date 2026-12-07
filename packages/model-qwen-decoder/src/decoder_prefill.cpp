@@ -1,22 +1,8 @@
-#include "sglang/decoder_prefill.h"
-
-#include "sglang/decoder_batch.h"
-#include "sglang/decoder_media_internal.h"
 #include "sglang/decoder_mtp.h"
-#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
 #include "sglang/parallel/client.h"
-#include "sglang/prefill_fp8.h"
-#include "sglang/runtime/execution/decoder_prefill_tiles.h"
-#include "sglang/text/gdn_local.h"
 #include "sglang/text/prefill_attn_sm100.h"
 
-#include <algorithm>
 #include <bitset>
-#include <cstddef>
-#include <optional>
-#include <span>
-#include <stdexcept>
-#include <utility>
 
 namespace sglang {
 namespace {
@@ -24,28 +10,37 @@ namespace {
 using namespace decoder;
 using namespace decoder::prefill_detail;
 
-struct PrefillSegment {
-    int source;
-    int offset;
-};
-
 struct ProjectionStep {
     PrefillGroup group{};
     PrefillAttentionMode attention = PrefillAttentionMode::serial_segments;
-    std::array<PrefillSegment, decoder_batch_max_lanes> segments{};
+    std::array<std::pair<int, int>, decoder_batch_max_lanes> segments{};
 };
 
-struct PrefillGroupPlan {
-    bool native = false;
-    bool causal = false;
-    bool full_causal = false;
-    bool serial_attention = false;
-    bool wide_partial = false;
-    bool staged_group = false;
-    bool packed_preparation = false;
-    std::optional<PrefillPartners> partners;
-    bool rms_launch = false;
+struct GrantPair {
+    const PrefillGrant* primary = nullptr;
+    const PrefillGrant* peer = nullptr;
+    int count = 0;
 };
+
+struct PrefillRank {
+    const DecoderModel* model = nullptr;
+    const PrefillGrant* grants = nullptr;
+    std::optional<Chunk> chunk;
+};
+
+struct GroupedWorkspaces {
+    std::optional<PrefillWorkspace> ws;
+    std::optional<PrefillWorkspace> peer_ws;
+    int max_rows = grouped_prefill_max_rows;
+    bool resident = false;
+    bool ready = false;
+};
+
+template <typename T> T& require_present(std::optional<T>& opt) {
+    if (!opt)
+        throw std::logic_error("Expected initialized prefill state");
+    return *opt;
+}
 
 template <typename Fn> auto on_device(int device, Fn&& fn) {
     const DeviceScope scope(device);
@@ -57,28 +52,25 @@ struct GrantSlice {
     int rows;
 };
 
-struct GrantPair {
-    const PrefillGrant* primary = nullptr;
-    const PrefillGrant* peer = nullptr;
-    int count = 0;
-};
-
-struct NativeWindow {
-    int cap;
-    int first_off;
-};
-
-PrefillGrant slice_grant(PrefillGrant g, GrantSlice s) {
-    g.tokens += s.offset;
-    g.position += s.offset;
-    g.prompt_remaining -= s.offset;
-    g.rows = s.rows;
+PrefillGrant slice_grant(PrefillGrant g, GrantSlice slice) {
+    g.tokens += slice.offset;
+    g.position += slice.offset;
+    g.prompt_remaining -= slice.offset;
+    g.rows = slice.rows;
     return g;
 }
 
-template <typename Fn> void each_segment(const PrefillGrant* grants, int count, Fn fn) {
-    for (int i = 0, off = 0; i < count; off += grants[i++].rows)
-        fn(grants[i], off);
+void close_workspaces(PrefillWorkspace& ws, PrefillWorkspace* peer_ws, const DecoderModel* peer) {
+    ws.close();
+    if (peer_ws != nullptr)
+        on_device(peer->device, [&] { peer_ws->close(); });
+}
+
+void record_workspace_bytes(DecoderBatchStepStats& stats, const PrefillWorkspace& ws,
+                            const PrefillWorkspace* peer_ws) {
+    stats.prefill_workspace_bytes = std::max(stats.prefill_workspace_bytes, ws.bytes);
+    if (peer_ws != nullptr)
+        stats.prefill_workspace_bytes = std::max(stats.prefill_workspace_bytes, peer_ws->bytes);
 }
 
 void validate_tile(const PrefillGrant& g, const PrefillWorkspace& ws, int cap) {
@@ -176,114 +168,26 @@ PrefillStagingPlan plan_staging(int serial_vis, const PrefillGrant* grants, int 
     };
 }
 
-PrefillGroupPlan plan_group(const PrefillGrant* grants, PrefillGroup g, PrefillAttentionMode mode) {
-    PrefillGroupPlan p;
-    p.native = mode == PrefillAttentionMode::native;
-    p.causal = mode == PrefillAttentionMode::causal_segments;
-    p.full_causal = p.causal && g.rows == grouped_prefill_max_rows;
-    p.serial_attention = p.native || p.causal || mode == PrefillAttentionMode::serial_segments;
-    p.wide_partial =
-        mode == PrefillAttentionMode::serial_segments && is_full_partial_prefill_group(grants, g);
-    p.staged_group = !p.serial_attention && can_batch_staged_gqa(grants, g.grants);
-    p.partners = !p.serial_attention && !p.staged_group ? mixed_prefill_partners(grants, g.grants)
-                                                        : std::nullopt;
-    p.packed_preparation = mode == PrefillAttentionMode::full_group || p.wide_partial;
-    p.rms_launch = p.packed_preparation;
-    return p;
-}
-
-void run_group_gqa(const Chunk& chunk, const GqaLayer& layer, int bank, const PrefillGrant* grants,
-                   int count, const PrefillGroupPlan& plan, int serial_cap) {
-    const std::span gs(grants, static_cast<std::size_t>(count));
-    if (plan.native) {
-        prefill_attention_segment(chunk, grants[0], 0)
-            .gqa_attention(layer, grants[0].request->caches[bank], grants[0].request->pages,
-                           chunk.work.gqa_scratch());
-    } else if (plan.serial_attention) {
-        prefill_serial_gqa(chunk, layer, bank, gs, serial_cap, plan.causal,
-                           !plan.wide_partial && !plan.full_causal);
-    } else if (plan.staged_group) {
-        prefill_group_gqa(chunk, layer, bank, gs, 0, true);
-    } else if (plan.partners) {
-        prefill_mixed_gqa(chunk, layer, bank, grants, count, *plan.partners);
-    } else {
-        prefill_group_gqa(chunk, layer, bank, gs, 0);
-    }
-}
-
-void run_group_gdn(const Chunk& chunk, const GdnLayer& layer, int bank, const PrefillGrant* grants,
-                   int count, const PrefillGroupPlan& plan, bool scaled_out) {
-    if (plan.native) {
-        auto seg = chunk;
-        seg.position = grants[0].position;
-        const GdnPrefillCheckpoints cap(grants[0], bank);
-        seg.gdn_attention(layer, grants[0].request->states[bank], bank, cap.view());
-        return;
-    }
-    if (plan.serial_attention)
-        prefill_partial_gdn(chunk, layer, bank, grants, count, plan.wide_partial);
-    else
-        prefill_group_gdn(chunk, layer, bank, {grants, static_cast<std::size_t>(count)}, 0);
-    chunk.project_scaled(layer.output, {chunk.activation.values, chunk.activation.scales},
-                         chunk.work.projected_attention, scaled_out);
-}
-
-void project_group_gqa(const Chunk& chunk, const GqaLayer& layer, const PrefillGrant* grants,
-                       int count, const PrefillGroupPlan& plan, bool scaled_out) {
-    const auto& w = chunk.work;
-    if (plan.packed_preparation || plan.full_causal) {
-        if (const auto st =
-                try_prefill_gqa_postgate_quantize(chunk.rows, w.q_gate, w.attention, w.activation,
-                                                  chunk.stream, w.dims.gqa_geometry())) {
-            check(*st, "Gate and quantize prefill GQA");
-            chunk.project_scaled(layer.output, {w.activation.values, w.activation.scales},
-                                 w.projected_attention, scaled_out);
-            return;
-        }
-    }
-    if (plan.wide_partial) {
-        each_segment(grants, count, [&](const PrefillGrant& g, int row) {
-            prefill_attention_segment(chunk, g, row).gqa_gate();
-        });
-    } else if (!plan.serial_attention || plan.full_causal) {
-        chunk.gqa_gate();
-    }
-    chunk.project_scaled(layer.output, chunk.quantize(w.attention, w.dims.q_width),
-                         w.projected_attention, scaled_out);
-}
-
-template <typename T> T& must_have(std::optional<T>& opt) {
-    if (!opt.has_value())
-        throw std::logic_error("Missing prefill state");
-    return *opt;
-}
-
-struct PrefillRank {
-    const DecoderModel* model = nullptr;
-    const PrefillGrant* grants = nullptr;
-    std::optional<Chunk> chunk;
-};
-
 void normalize_ranks(std::span<PrefillRank> r, PrefillGroup group, const PrefillGroupPlan& plan,
                      const PrefillPeerNorm& peer_norm, TensorParallel* comm, int layer,
                      bool post_attn, bool save_norm) {
-    auto const pair = [layer, post_attn](const TileBuffers& w) -> std::pair<Bf16*, Bf16*> {
+    const auto pair = [layer, post_attn](const TileBuffers& w) -> std::pair<Bf16*, Bf16*> {
         if (post_attn)
             return {w.projected_attention, w.residual};
         return layer == 0 ? std::pair<Bf16*, Bf16*>{w.residual, nullptr}
                           : std::pair<Bf16*, Bf16*>{w.hidden, w.residual};
     };
-    auto const wt = [layer, post_attn](const DecoderModel& m) {
+    const auto wt = [layer, post_attn](const DecoderModel& m) {
         return post_attn ? m.layers[layer].attention_norm : m.layers[layer].input_norm;
     };
-    const auto& c0 = must_have(r[0].chunk);
+    const auto& c0 = require_present(r[0].chunk);
     const auto [b0, r0] = pair(c0.work);
     const auto* w0 = wt(*r[0].model);
     if (r.size() == 1) {
-        c0.normalize(b0, r0, w0, plan.rms_launch);
+        c0.normalize(b0, r0, w0, plan.packed_preparation);
         return;
     }
-    const auto& c1 = must_have(r[1].chunk);
+    const auto& c1 = require_present(r[1].chunk);
     const auto [b1, r1] = pair(c1.work);
     const auto* w1 = wt(*r[1].model);
     if (r0 != nullptr) {
@@ -295,7 +199,8 @@ void normalize_ranks(std::span<PrefillRank> r, PrefillGroup group, const Prefill
         const PrefillPeerNormRow row1{
             b1, r1, w1, save ? c1.work.normalized : nullptr, c1.activation,
         };
-        if (peer_norm.enqueue({row0, row1}, group.rows, vec, plan.full_causal, plan.rms_launch))
+        if (peer_norm.enqueue({row0, row1}, group.rows, vec, plan.full_causal,
+                              plan.packed_preparation))
             return;
         Bf16* const bufs[] = {b0, b1};
         const cudaStream_t ss[] = {c0.stream, c1.stream};
@@ -303,21 +208,21 @@ void normalize_ranks(std::span<PrefillRank> r, PrefillGroup group, const Prefill
     }
     const auto run = [&](const Chunk& c, Bf16* b, Bf16* res, const Bf16* w) {
         if (plan.native)
-            c.normalize(b, res, w, plan.rms_launch);
+            c.normalize(b, res, w, plan.packed_preparation);
         else
-            c.normalize_tp(b, res, w, plan.rms_launch, save_norm);
+            c.normalize_tp(b, res, w, plan.packed_preparation, save_norm);
     };
     run(c0, b0, r0, w0);
     on_device(r[1].model->device, [&] { run(c1, b1, r1, w1); });
 }
 
 void finish_group_ranks(std::span<PrefillRank> r, int count, TensorParallel* comm) {
-    const auto& c0 = must_have(r[0].chunk);
+    const auto& c0 = require_present(r[0].chunk);
     for (int i = 0, off = 0; i < count; off += r[0].grants[i++].rows) {
         const auto& g = r[0].grants[i];
         if (r.size() == 2) {
             seed_ranked_prefill_draft({r[0].model, r[1].model}, {&g, &r[1].grants[i]},
-                                      {&c0, &must_have(r[1].chunk)}, off, *comm);
+                                      {&c0, &require_present(r[1].chunk)}, off, *comm);
         } else if ((g.draft != nullptr) && g.prompt_remaining > 1) {
             auto seed = c0;
             seed.position = g.position;
@@ -331,7 +236,7 @@ void finish_group_ranks(std::span<PrefillRank> r, int count, TensorParallel* com
         stage_prefill_row(*g.request, c0.work, off + g.rows - 1, c0.stream);
         capture_prefill_checkpoints(g, &c0.work, off, c0.stream);
         if (r.size() == 2) {
-            const auto& c1 = must_have(r[1].chunk);
+            const auto& c1 = require_present(r[1].chunk);
             on_device(r[1].model->device, [&] {
                 stage_prefill_row(*r[1].grants[i].request, c1.work, off + g.rows - 1, c1.stream);
                 capture_prefill_checkpoints(r[1].grants[i], &c1.work, off, c1.stream);
@@ -353,8 +258,14 @@ void prefill_layerwise(const DecoderModel& model, const PrefillGrant* grants, Pr
                                 cudaStream_t s, int cap) {
         ScratchLayout lay{static_cast<std::byte*>(w.data)};
         const TileBuffers buf(lay, cap, PrefillDims::from_layers(m.layers));
-        return Chunk({buf.activation, group.rows, s, true, !plan.native}, buf, 0, nullptr, 0,
-                     select_gqa_staging(w, other));
+        return Chunk{
+            {buf.activation, group.rows, s, true, !plan.native},
+            buf,
+            0,
+            nullptr,
+            0,
+            select_gqa_staging(w, other),
+        };
     };
     r[0] = {
         &model,
@@ -378,52 +289,52 @@ void prefill_layerwise(const DecoderModel& model, const PrefillGrant* grants, Pr
     }
     const std::span active_ranks(r, static_cast<std::size_t>(ranks));
     const auto for_ranks = [&](auto&& fn) {
-        fn(r[0]);
+        fn(r[0], require_present(r[0].chunk));
         if (ranks == 2)
-            on_device(peer->device, [&] { fn(r[1]); });
+            on_device(peer->device, [&] { fn(r[1], require_present(r[1].chunk)); });
     };
-    for_ranks([&](PrefillRank& rk) {
-        auto& ck = rk.chunk.value();
-        each_segment(rk.grants, group.grants, [&](const PrefillGrant& g, int off) {
+    for_ranks([&](PrefillRank& rk, Chunk& ck) {
+        for (int i = 0, off = 0; i < group.grants; off += rk.grants[i++].rows) {
+            const auto& g = rk.grants[i];
             auto* res = ck.work.residual + (static_cast<std::ptrdiff_t>(off) * hidden_size);
             gather_embeddings(rk.model->embedding, g.tokens, g.rows, res, ck.stream);
             if (g.media)
                 g.media->substitute(res, g.position, g.rows, ck.stream);
-        });
+        }
     });
     const bool scaled = !plan.native && group.rows == grouped_prefill_max_rows;
-    const bool reuse_gqa = std::all_of(grants, grants + group.grants, [](const PrefillGrant& g) {
-        return g.position + g.rows <= g.request->cached_gqa_tokens;
-    });
+    bool reuse_gqa = true;
+    for (int i = 0; i < group.grants; ++i)
+        reuse_gqa = reuse_gqa &&
+                    grants[i].position + grants[i].rows <= grants[i].request->cached_gqa_tokens;
     for (int i = 0; i < layer_count; ++i) {
         const auto route = qwen_text_model.layer_mapping(i);
         normalize_ranks(active_ranks, group, plan, peer_norm, comm, i, false,
                         !route.full_attention);
         if (route.full_attention) {
-            for_ranks([&](PrefillRank& rk) {
-                rk.chunk.value().gqa_input(rk.model->layers[i].gqa, reuse_gqa);
+            for_ranks([&](PrefillRank& rk, Chunk& ck) {
+                ck.gqa_input(rk.model->layers[i].gqa, reuse_gqa);
             });
-            for_ranks([&](PrefillRank& rk) {
-                run_group_gqa(rk.chunk.value(), rk.model->layers[i].gqa, route.bank, rk.grants,
-                              group.grants, plan, serial_cap);
+            for_ranks([&](PrefillRank& rk, Chunk& ck) {
+                run_group_gqa(ck, rk.model->layers[i].gqa, route.bank, rk.grants, group.grants,
+                              plan, serial_cap);
             });
-            for_ranks([&](PrefillRank& rk) {
-                project_group_gqa(rk.chunk.value(), rk.model->layers[i].gqa, rk.grants,
-                                  group.grants, plan, scaled);
+            for_ranks([&](PrefillRank& rk, Chunk& ck) {
+                project_group_gqa(ck, rk.model->layers[i].gqa, rk.grants, group.grants, plan,
+                                  scaled);
             });
         } else {
-            for_ranks(
-                [&](PrefillRank& rk) { rk.chunk.value().gdn_input(rk.model->layers[i].gdn); });
-            for_ranks([&](PrefillRank& rk) {
-                run_group_gdn(rk.chunk.value(), rk.model->layers[i].gdn, route.bank, rk.grants,
-                              group.grants, plan, scaled);
+            for_ranks([&](PrefillRank& rk, Chunk& ck) { ck.gdn_input(rk.model->layers[i].gdn); });
+            for_ranks([&](PrefillRank& rk, Chunk& ck) {
+                run_group_gdn(ck, rk.model->layers[i].gdn, route.bank, rk.grants, group.grants,
+                              plan, scaled);
             });
         }
         normalize_ranks(active_ranks, group, plan, peer_norm, comm, i, true, false);
-        for_ranks([&](PrefillRank& rk) { rk.chunk.value().mlp(rk.model->layers[i]); });
+        for_ranks([&](PrefillRank& rk, Chunk& ck) { ck.mlp(rk.model->layers[i]); });
         if (ranks == 2 && i + 1 == layer_count) {
-            const auto& c0 = must_have(r[0].chunk);
-            const auto& c1 = must_have(r[1].chunk);
+            const auto& c0 = require_present(r[0].chunk);
+            const auto& c1 = require_present(r[1].chunk);
             Bf16* const bufs[] = {c0.work.hidden, c1.work.hidden};
             const cudaStream_t ss[] = {c0.stream, c1.stream};
             comm->allreduce_bf16(bufs, ss, static_cast<std::size_t>(group.rows) * hidden_size);
@@ -476,55 +387,43 @@ void prefill_scalar(const DecoderModel& model, const PrefillGrant& grant, cudaSt
         scores->collect(pending, stream);
 }
 
-void finish_single_row_grant(const DecoderModel& model, const DecoderModel* peer,
-                             const PrefillGrant& g, const PrefillGrant* pg, cudaStream_t stream,
-                             cudaStream_t peer_stream, TensorParallel* comm) {
-    if (peer != nullptr) {
-        seed_scalar_prefill_draft_tp(model, *peer, g, *pg, stream, peer_stream, *comm);
-    } else if ((g.draft != nullptr) && g.prompt_remaining > 1) {
-        model.seed_draft(g.request->work, *g.draft, g.position, g.tokens[1], stream, g.media);
-    }
-    capture_prefill_scores(model, g, nullptr, 0, stream);
-    capture_prefill_checkpoints(g, nullptr, 0, stream);
-    if ((peer != nullptr) && pg->checkpoints.size != 0)
-        on_device(peer->device, [&] { capture_prefill_checkpoints(*pg, nullptr, 0, peer_stream); });
-}
-
-void run_native_tile(const DecoderModel& model, const DecoderModel* peer, const PrefillGrant& tile,
-                     const PrefillGrant* peer_src, GrantSlice span, PrefillWorkspace& ws,
-                     PrefillWorkspace* peer_ws, int cap, cudaStream_t peer_stream,
-                     TensorParallel* comm) {
-    validate_tile(tile, ws, cap);
-    if (peer == nullptr) {
-        if (span.rows == 1 || (ws.data == nullptr))
-            prefill_scalar(model, tile, ws.stream);
-        else
-            prefill_layerwise(model, &tile, {1, span.rows}, ws, PrefillAttentionMode::native, cap);
-        return;
-    }
-    const auto ptile = slice_grant(*peer_src, span);
-    validate_tile(ptile, *peer_ws, cap);
-    if ((ws.data == nullptr) || (peer_ws->data == nullptr))
-        throw std::runtime_error("Tensor-parallel prefill workspace unavailable");
-    prefill_layerwise(model, &tile, {1, span.rows}, ws, PrefillAttentionMode::native, cap, peer,
-                      &ptile, peer_ws, peer_stream, comm);
-}
-
 void enqueue_native_grants(const DecoderModel& model, const DecoderModel* peer, GrantPair pair,
-                           PrefillWorkspace& ws, PrefillWorkspace* peer_ws, NativeWindow win,
-                           cudaStream_t peer_stream, TensorParallel* comm) {
+                           PrefillWorkspace& ws, PrefillWorkspace* peer_ws, int cap,
+                           cudaStream_t peer_stream, int first_off, TensorParallel* comm) {
     for (int i = 0; i < pair.count; ++i) {
         const auto& g = pair.primary[i];
         const auto* pg = peer != nullptr ? pair.peer + i : nullptr;
         if (g.rows == 1) {
-            finish_single_row_grant(model, peer, g, pg, ws.stream, peer_stream, comm);
+            if (peer != nullptr)
+                seed_scalar_prefill_draft_tp(model, *peer, g, *pg, ws.stream, peer_stream, *comm);
+            else if ((g.draft != nullptr) && g.prompt_remaining > 1)
+                model.seed_draft(g.request->work, *g.draft, g.position, g.tokens[1], ws.stream,
+                                 g.media);
+            capture_prefill_scores(model, g, nullptr, 0, ws.stream);
+            capture_prefill_checkpoints(g, nullptr, 0, ws.stream);
+            if ((peer != nullptr) && pg->checkpoints.size != 0)
+                on_device(peer->device,
+                          [&] { capture_prefill_checkpoints(*pg, nullptr, 0, peer_stream); });
             continue;
         }
-        for (int off = i == 0 ? win.first_off : 0; off < g.rows;) {
-            const int rows = std::min({g.tile_rows, win.cap, g.rows - off});
+        for (int off = i == 0 ? first_off : 0; off < g.rows;) {
+            const int rows = std::min({g.tile_rows, cap, g.rows - off});
             const auto tile = slice_grant(g, {off, rows});
-            run_native_tile(model, peer, tile, pg, {off, rows}, ws, peer_ws, win.cap, peer_stream,
-                            comm);
+            validate_tile(tile, ws, cap);
+            if (peer == nullptr) {
+                if (rows == 1 || (ws.data == nullptr))
+                    prefill_scalar(model, tile, ws.stream);
+                else
+                    prefill_layerwise(model, &tile, {1, rows}, ws, PrefillAttentionMode::native,
+                                      cap);
+            } else {
+                const auto ptile = slice_grant(*pg, {off, rows});
+                validate_tile(ptile, *peer_ws, cap);
+                if ((ws.data == nullptr) || (peer_ws->data == nullptr))
+                    throw std::runtime_error("Tensor-parallel prefill workspace unavailable");
+                prefill_layerwise(model, &tile, {1, rows}, ws, PrefillAttentionMode::native, cap,
+                                  peer, &ptile, peer_ws, peer_stream, comm);
+            }
             off += rows;
         }
     }
@@ -676,19 +575,6 @@ int projection_capacity(ProjectionCursor cur) {
     return cap;
 }
 
-struct GroupedWorkspaces {
-    std::optional<PrefillWorkspace> ws;
-    std::optional<PrefillWorkspace> peer_ws;
-    int max_rows = grouped_prefill_max_rows;
-    bool resident = false;
-    bool ready = false;
-};
-
-struct GroupLimits {
-    int serial_cap;
-    int min_rows;
-};
-
 bool try_allocate_workspace_pair(GroupedWorkspaces& out, const DecoderModel* peer, int cap,
                                  bool req_res, const GqaGeometry& geo,
                                  const PrefillStagingPlan& staging, cudaStream_t stream,
@@ -697,7 +583,7 @@ bool try_allocate_workspace_pair(GroupedWorkspaces& out, const DecoderModel* pee
     auto& primary = out.ws.value();
     if (primary.data == nullptr)
         return false;
-    out.resident = primary.resident_gqa_staging();
+    out.resident = primary.resident_staging && primary.staging.keys != nullptr;
     bool ok = !req_res || out.resident;
     if (ok && (peer != nullptr)) {
         on_device(peer->device, [&] {
@@ -706,8 +592,8 @@ bool try_allocate_workspace_pair(GroupedWorkspaces& out, const DecoderModel* pee
                 check(cudaStreamSynchronize(peer_stream), "Release provisional peer prefill");
             }
             out.peer_ws.emplace(peer_stream, cap, geo, staging);
-            const auto& pws = must_have(out.peer_ws);
-            out.resident = out.resident && pws.resident_gqa_staging();
+            const auto& pws = out.peer_ws.value();
+            out.resident = out.resident && pws.resident_staging && pws.staging.keys != nullptr;
             ok = (pws.data != nullptr) && (!req_res || out.resident);
         });
     }
@@ -719,19 +605,19 @@ bool try_allocate_workspace_pair(GroupedWorkspaces& out, const DecoderModel* pee
 }
 
 bool prepare_grouped_workspaces(GroupedWorkspaces& out, const DecoderModel* peer,
-                                std::span<const PrefillGrant> grants, GroupLimits lim,
-                                cudaStream_t stream, cudaStream_t peer_stream) {
+                                std::span<const PrefillGrant> grants, int serial_cap,
+                                cudaStream_t stream, int min_rows, cudaStream_t peer_stream) {
     const int count = static_cast<int>(grants.size());
     const bool ranked = peer != nullptr;
     const auto geo = ranked ? gqa_rank_geometry : gqa_full_geometry;
     const auto staging = plan_staging(ranked ? long_serial_visible(grants.data(), count, true) : 0,
                                       grants.data(), count, ranked);
     for (;;) {
-        ProjectionCursor cur{grants.data(), count, lim.min_rows, out.max_rows, ranked};
+        ProjectionCursor cur{grants.data(), count, min_rows, out.max_rows, ranked};
         const int gcap = projection_capacity(cur);
         if (gcap == 0)
             break;
-        const int cap = std::max(gcap, lim.serial_cap);
+        const int cap = std::max(gcap, serial_cap);
         int rcap = 0;
         if (staging.fallback.resident && out.max_rows >= 3 * batch_prefill_tile_rows) {
             cur.resident = true;
@@ -748,7 +634,7 @@ bool prepare_grouped_workspaces(GroupedWorkspaces& out, const DecoderModel* peer
             break;
         }
         constexpr int pair = 2 * batch_prefill_tile_rows;
-        if (cap <= std::max(pair, lim.serial_cap))
+        if (cap <= std::max(pair, serial_cap))
             break;
         out.max_rows = pair;
     }
@@ -781,13 +667,11 @@ bool try_projection_groups(const DecoderModel& model, const DecoderModel* peer, 
     const bool ranked = peer != nullptr;
     const int min_rows = ranked ? prefill_chunk_rows : min_partial_prefill_rows;
     GroupedWorkspaces gw;
-    if (!prepare_grouped_workspaces(gw, peer, primary, {serial_cap, min_rows}, stream, peer_stream))
+    if (!prepare_grouped_workspaces(gw, peer, primary, serial_cap, stream, min_rows, peer_stream))
         return false;
-    auto& ws = must_have(gw.ws);
-    auto* peer_ws = gw.peer_ws ? &gw.peer_ws.value() : nullptr;
-    stats.prefill_workspace_bytes = std::max(stats.prefill_workspace_bytes, ws.bytes);
-    if (peer_ws != nullptr)
-        stats.prefill_workspace_bytes = std::max(stats.prefill_workspace_bytes, peer_ws->bytes);
+    auto& ws = require_present(gw.ws);
+    auto* peer_ws = gw.peer_ws ? &require_present(gw.peer_ws) : nullptr;
+    record_workspace_bytes(stats, ws, peer_ws);
     ProjectionCursor cur{pair.primary, pair.count, min_rows, gw.max_rows, ranked, gw.resident};
     ProjectionStep st;
     std::array<PrefillGrant, decoder_batch_max_lanes> tiles;
@@ -797,7 +681,7 @@ bool try_projection_groups(const DecoderModel& model, const DecoderModel* peer, 
         if (st.group.grants == 1) {
             enqueue_native_grants(
                 model, peer, {pair.primary + src, (peer != nullptr) ? pair.peer + src : nullptr, 1},
-                ws, peer_ws, {serial_cap, off}, peer_stream, comm);
+                ws, peer_ws, serial_cap, peer_stream, off, comm);
             continue;
         }
         for (int l = 0; l < st.group.grants; ++l) {
@@ -816,9 +700,7 @@ bool try_projection_groups(const DecoderModel& model, const DecoderModel* peer, 
         ++stats.layerwise_prefill_groups;
         stats.layerwise_prefill_rows += st.group.rows;
     }
-    ws.close();
-    if (peer_ws != nullptr)
-        on_device(peer->device, [&] { peer_ws->close(); });
+    close_workspaces(ws, peer_ws, peer);
     return true;
 }
 
@@ -833,17 +715,19 @@ void allocate_serial_workspaces(const DecoderModel* peer, int cap,
         return;
     }
     for (;;) {
-        ws.emplace(stream, cap, gqa_rank_geometry, staging);
-        if ((ws.value().data != nullptr) || cap == 1) {
-            on_device(peer->device,
-                      [&] { peer_ws.emplace(peer_stream, cap, gqa_rank_geometry, staging); });
-            if (cap == 1 || (must_have(peer_ws).data != nullptr))
+        auto& primary = ws.emplace(stream, cap, gqa_rank_geometry, staging);
+        if ((primary.data != nullptr) || cap == 1) {
+            const bool peer_ok = on_device(peer->device, [&] {
+                return peer_ws.emplace(peer_stream, cap, gqa_rank_geometry, staging).data !=
+                       nullptr;
+            });
+            if (cap == 1 || peer_ok)
                 return;
         }
         if (cap <= prefill_chunk_rows)
             throw std::runtime_error("Prefill workspace unavailable under tensor parallelism");
-        if (ws.value().data != nullptr) {
-            ws.value().close();
+        if (primary.data != nullptr) {
+            primary.close();
             check(cudaStreamSynchronize(stream), "Release provisional TP prefill workspace");
         }
         cap = prefill_chunk_rows;
@@ -869,16 +753,12 @@ void prefill_grants_impl(const DecoderModel& model, const DecoderModel* peer, Gr
     std::optional<PrefillWorkspace> ws;
     std::optional<PrefillWorkspace> peer_ws;
     allocate_serial_workspaces(peer, cap, staging, stream, peer_stream, ws, peer_ws);
-    auto& primary_ws = must_have(ws);
-    auto* pws = peer_ws ? &peer_ws.value() : nullptr;
-    stats.prefill_workspace_bytes = std::max(stats.prefill_workspace_bytes, primary_ws.bytes);
-    if (pws != nullptr)
-        stats.prefill_workspace_bytes = std::max(stats.prefill_workspace_bytes, pws->bytes);
-    enqueue_native_grants(model, peer, pair, primary_ws, pws, {primary_ws.capacity, 0}, peer_stream,
+    auto& primary_ws = require_present(ws);
+    auto* pws = peer_ws ? &require_present(peer_ws) : nullptr;
+    record_workspace_bytes(stats, primary_ws, pws);
+    enqueue_native_grants(model, peer, pair, primary_ws, pws, primary_ws.capacity, peer_stream, 0,
                           comm);
-    primary_ws.close();
-    if (pws != nullptr)
-        on_device(peer->device, [&] { pws->close(); });
+    close_workspaces(primary_ws, pws, peer);
 }
 }
 
@@ -893,5 +773,51 @@ void Decoder::Model::prefill_grants_tp(const Model& peer, const PrefillGrant* gr
                                        TensorParallel& group, DecoderBatchStepStats& stats) const {
     prefill_grants_impl(*this, &peer, {grants, peer_grants, count}, stream, peer_stream, &group,
                         stats);
+}
+
+void Decoder::Model::seed_draft(decoder::Workspace& work, decoder::MtpDraftRequest& draft,
+                                int position, int shifted_token, cudaStream_t stream,
+                                const decoder::MediaPrefill* media) const {
+    if (position < draft.prefix)
+        return;
+    normalize_final(work, stream);
+    draft.enqueue(position, shifted_token, work.normalized, false, stream, nullptr, nullptr,
+                  (media != nullptr) ? media->positions + position : nullptr, -1,
+                  (media != nullptr) ? media->feature(position + 1) : nullptr);
+}
+
+namespace decoder {
+
+int PromptLogprobCapture::score_end(int position, int rows) const {
+    return std::min(position + rows, static_cast<int>(prompt->size()) - 1);
+}
+
+void PromptLogprobCapture::enqueue(const DecoderModel& model, Workspace& work, int position,
+                                   cudaStream_t stream, int index) const {
+    model.compute_prefill_logits(work, stream);
+    check(enqueue_prompt_logprobs(work.logits, vocab_size, (*prompt)[position + 1], top, workspace,
+                                  readback + index, stream),
+          "Score prompt token");
+}
+
+void PromptLogprobCapture::collect(int rows, cudaStream_t stream) const {
+    if (rows == 0)
+        return;
+    synchronize_cuda(stream, "Collect prompt token scores");
+    for (int i = 0; i < rows; ++i)
+        output->push_back(readback[i].selected.token_id < 0
+                              ? nullptr
+                              : collect_generated_logprobs(readback[i], top));
+}
+
+void finish_prompt_logprobs(const DecoderOptions& options, DecoderPromptLogprobs& scores,
+                            DecoderBatchStep& result) {
+    result.sampling_failed =
+        std::any_of(scores.begin(), scores.end(), [](const auto& r) { return !r; });
+    if (!result.sampling_failed)
+        result.prompt_logprobs = std::make_shared<DecoderPromptLogprobs>(std::move(scores));
+    if (options.max_new_tokens == 0 || result.sampling_failed)
+        result.finish_reason = DecoderFinishReason::length;
+}
 }
 }

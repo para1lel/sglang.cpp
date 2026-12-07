@@ -1,22 +1,54 @@
-#include "sglang/runtime/execution/decoder_forward_layers.h"
-#include "sglang/runtime/execution/tp_verify_graph.h"
-#include <algorithm>
+#include "sglang/decoder_verify.h"
+
 #include <bitset>
-#include <optional>
 #include <span>
 #include <type_traits>
-#include <utility>
+
+namespace sglang::decoder {
+namespace {
+
+struct BoundGqaStage {
+    GqaVerifyRows<GqaVerifyPreprocessRow, max_wide_mtp_rows> prep{};
+    GqaVerifyRows<GqaVerifyAppendRow, max_wide_mtp_rows> app{};
+    GqaVerifyRows<GqaVerifyGateRow, max_wide_mtp_rows> gate{};
+
+    template <typename GetWs> void fill(int n, const GetWs& get_ws) {
+        for (int i = 0; i < n; ++i) {
+            const auto& w = get_ws(i);
+            prep.rows[i] = {w.q_gate, w.keys, w.rope_queries, w.rope_keys, 0};
+            app.rows[i].keys = w.rope_keys;
+            app.rows[i].values = w.values;
+            gate.rows[i] = {w.q_gate, w.attention};
+        }
+    }
+
+    void preprocess_append(int n, const int* rotary, const PagedDecodeLane* reads,
+                           const GqaLayer& layer, GqaGeometry geom, cudaStream_t s,
+                           const char* prep_op, const char* app_op) const {
+        check(
+            gqa_verify_preprocess_bound(prep, n, rotary, geom, layer.query_norm, layer.key_norm, s),
+            prep_op);
+        check(gqa_verify_append_bound(app, reads, n, geom.kv_heads, s), app_op);
+    }
+
+    void postgate(int n, GqaGeometry geom, cudaStream_t s, const char* op) const {
+        check(gqa_verify_postgate(gate, n, s, geom), op);
+    }
+};
+
+BoundPagedDecodeLane bound_lane(const PagedDecodeLane& st, const ExactGqaWorkspace* sc,
+                                const Workspace& w) {
+    return {&st.cache, &st.pages, &st.position, sc, paged_gqa_buffers(w)};
+}
+}
+}
 
 namespace sglang::decoder::tp_verify_graph {
 namespace {
 void fill_bound_reads(BoundPagedDecodeLane* out, const PagedDecodeLane* reads,
                       const VerificationRow* pkt, const int* rows, int n) {
-    for (int i = 0; i < n; ++i) {
-        const auto& st = reads[rows[i]];
-        out[i] = BoundPagedDecodeLane{
-            &st.cache, &st.pages, &st.position, nullptr, paged_gqa_buffers(*pkt[rows[i]].work),
-        };
-    }
+    for (int i = 0; i < n; ++i)
+        out[i] = bound_lane(reads[rows[i]], nullptr, *pkt[rows[i]].work);
 }
 }
 
@@ -44,25 +76,15 @@ bool run_gdn(cudaStream_t stream, int layer, TextGdnWeights weights) {
     return true;
 }
 
+namespace {
 void attend_gqa(HostBinding& live, const GqaLayer& layer, const VerificationRow* pkt, int ci,
                 GqaGeometry geom) {
-    GqaVerifyRows<GqaVerifyPreprocessRow, max_wide_mtp_rows> prep{};
-    GqaVerifyRows<GqaVerifyAppendRow, max_wide_mtp_rows> app{};
-    GqaVerifyRows<GqaVerifyGateRow, max_wide_mtp_rows> gate{};
-    for (int r = 0; r < live.rows; ++r) {
-        const auto& w = *pkt[r].work;
-        prep.rows[r] = {w.q_gate, w.keys, w.rope_queries, w.rope_keys, 0};
-        app.rows[r].keys = w.rope_keys;
-        app.rows[r].values = w.values;
-        gate.rows[r] = {w.q_gate, w.attention};
-    }
+    BoundGqaStage st;
+    st.fill(live.rows, [&](int r) -> const Workspace& { return *pkt[r].work; });
     const auto* cache = &live.device->gqa[ci];
     ++live.gqa_calls;
-    check(gqa_verify_preprocess_bound(prep, live.rows, live.device->rotary, geom, layer.query_norm,
-                                      layer.key_norm, live.stream),
-          "Capture bound rotary");
-    check(gqa_verify_append_bound(app, cache->reads, live.rows, geom.kv_heads, live.stream),
-          "Capture bound KV append");
+    st.preprocess_append(live.rows, live.device->rotary, cache->reads, layer, geom, live.stream,
+                         "Capture bound rotary", "Capture bound KV append");
     if (live.short_count != 0)
         check(read(cache, live.short_rows, live.short_count, geom.query_heads, live.stream),
               "Capture bound short verifier attention");
@@ -90,15 +112,18 @@ void attend_gqa(HostBinding& live, const GqaLayer& layer, const VerificationRow*
                   .value_or(cudaErrorNotSupported),
               "Capture bound long verifier attention");
     }
-    check(gqa_verify_postgate(gate, live.rows, live.stream, geom), "Capture bound attention gate");
+    st.postgate(live.rows, geom, live.stream, "Capture bound attention gate");
+}
 }
 }
 
 namespace sglang::decoder::forward_detail {
 namespace {
+
 void project_gdn_gates(const GdnLayer& layer, const LayerBatch<VerificationRow>& batch) {
-    const bool fast_ok = batch.count >= 2 && layer.b.rows == batch.gdn_gate_heads() &&
-                         layer.a.rows == batch.gdn_gate_heads() && layer.b.columns == hidden_size &&
+    const int gate_heads = batch.tensor_parallel ? GdnLocal::value_heads : text_gdn_value_heads;
+    const bool fast_ok = batch.count >= 2 && layer.b.rows == gate_heads &&
+                         layer.a.rows == gate_heads && layer.b.columns == hidden_size &&
                          layer.a.columns == hidden_size;
     std::array<VerifyGdnGateRow, max_wide_mtp_rows> gates{};
     const auto fill = [&](int first, int rows) -> std::optional<cudaError_t> {
@@ -143,7 +168,7 @@ void project_gdn_gates(const GdnLayer& layer, const LayerBatch<VerificationRow>&
 bool full_gdn_graph_packet(const LayerBatch<VerificationRow>& batch) {
     if (batch.tensor_parallel || batch.count < target_verify_max_rows ||
         batch.count >= verification_packet_rows || batch.count % target_verify_max_rows != 0 ||
-        (batch.lanes[0].binding == nullptr))
+        batch.lanes[0].binding == nullptr)
         return false;
     const auto* bind = batch.lanes[0].binding;
     const int first_lane = batch.lanes[0].binding_lane;
@@ -171,8 +196,8 @@ cudaGraphNode_t gdn_capture_tail(cudaStream_t stream) {
 void project_gdn_inputs(const GdnLayer& layer, const LayerBatch<VerificationRow>& batch) {
     auto* const norm = full_gdn_graph_packet(batch) ? gdn_capture_tail(batch.stream) : nullptr;
     batch.project_group({{layer.qkv, &Workspace::gdn_qkv}, {layer.z, &Workspace::gdn_z}});
-    auto* qkv = (norm != nullptr) ? gdn_capture_tail(batch.stream) : nullptr;
-    if ((qkv == nullptr) || qkv == norm) {
+    auto* qkv = norm != nullptr ? gdn_capture_tail(batch.stream) : nullptr;
+    if (qkv == nullptr || qkv == norm) {
         project_gdn_gates(layer, batch);
         return;
     }
@@ -203,7 +228,7 @@ void run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRo
     }
     if (tp_verify_graph::run_gdn(batch.stream, si, layer.recurrent))
         return;
-    if (batch.count == first.verification->pending_rows()) {
+    if (batch.count == first.verification->pending_rows) {
         check(gdn_replay_ssm::launch(batch.tensor_parallel, first.verification->gdn_lane(si),
                                      layer.recurrent, batch.stream),
               "Advance verification GDN history");
@@ -216,8 +241,7 @@ void run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRo
         check(gdn_replay_ssm::launch(batch.tensor_parallel, jobs, count, rows, layer.recurrent,
                                      batch.stream),
               "Advance packed verification GDN history");
-        count = 0;
-        rows = 0;
+        count = rows = 0;
     };
     for (int i = 0; i < batch.count; ++i) {
         if (!batch.lanes[i].first)
@@ -232,31 +256,24 @@ void run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRo
         submit();
 }
 
-cudaError_t read_gqa(Workspace const& w, Mxfp8PageTable pages, Mxfp8KvCache cache, int pos,
+cudaError_t read_gqa(const Workspace& w, Mxfp8PageTable pages, Mxfp8KvCache cache, int pos,
                      TextGdnMode mode, cudaStream_t s) {
     const auto scores = w.gqa_scores(pages.page_count * mxfp8_page_size);
-    const GqaGeometry geom{gqa_query_heads(cache.kv_heads), cache.kv_heads};
     if (mode == TextGdnMode::prefill) {
         if (const auto st =
                 try_chunked_ordered_gqa(cache, pages, pos, w.rope_queries, w.attention, scores, s))
             return *st;
-        return mxfp8_gqa_attention(cache, pages, pos + 1, pos, 1, w.rope_queries, w.attention, s,
-                                   geom);
+    } else if (pos < scores.capacity) {
+        return vector_decode_gqa_attention(cache, pages, pos, w.rope_queries, w.attention, scores,
+                                           s);
     }
-    if (pos >= scores.capacity)
-        return mxfp8_gqa_attention(cache, pages, pos + 1, pos, 1, w.rope_queries, w.attention, s,
-                                   geom);
-    return vector_decode_gqa_attention(cache, pages, pos, w.rope_queries, w.attention, scores, s);
+    return mxfp8_gqa_attention(cache, pages, pos + 1, pos, 1, w.rope_queries, w.attention, s,
+                               {gqa_query_heads(cache.kv_heads), cache.kv_heads});
 }
 
 void gate_gqa(const Workspace& w, cudaStream_t s, GqaGeometry g) {
     check(text_gqa_postgate(1, w.q_gate, w.attention, w.attention, s, g),
           "Gate grouped-query attention");
-}
-
-cudaError_t read_bound_gqa(const BoundPagedDecodeLane& r, cudaStream_t s) {
-    return vector_decode_gqa_attention(r.cache, r.pages, r.position, r.buffers.queries,
-                                       r.buffers.output, r.scores, s);
 }
 
 void attend_bound_gqa(const GqaLayer& layer, const LayerBatch<BatchGraphLane>& batch, int ci) {
@@ -265,21 +282,16 @@ void attend_bound_gqa(const GqaLayer& layer, const LayerBatch<BatchGraphLane>& b
     if (tp != nullptr)
         ++tp->gqa_calls;
     const auto* live = batch.lanes[0].batch;
-    GqaVerifyRows<GqaVerifyPreprocessRow, max_wide_mtp_rows> prep{};
-    GqaVerifyRows<GqaVerifyAppendRow, max_wide_mtp_rows> app{};
-    GqaVerifyRows<GqaVerifyGateRow, max_wide_mtp_rows> gate{};
+    BoundGqaStage st;
+    st.fill(batch.count, [&](int i) -> const Workspace& { return workspace(batch.lanes[i]); });
     std::array<BoundPagedDecodeLane, decoder_batch_max_lanes> reads{};
     for (int i = 0; i < batch.count; ++i) {
         const auto& lane = batch.lanes[i];
         const auto* bind = lane.binding;
         const auto* cache = &bind->caches[ci];
         const auto* pos = &bind->position;
-        auto const& w = workspace(lane);
-        if (live != nullptr) {
-            prep.rows[i] = {w.q_gate, w.keys, w.rope_queries, w.rope_keys, 0};
-            app.rows[i].keys = w.rope_keys;
-            app.rows[i].values = w.values;
-        } else {
+        const auto& w = workspace(lane);
+        if (live == nullptr) {
             check(decode_gqa_preprocess(&bind->rotary_position, w.q_gate, w.keys, layer.query_norm,
                                         layer.key_norm, w.rope_queries, w.rope_keys, batch.stream,
                                         geom),
@@ -288,20 +300,15 @@ void attend_bound_gqa(const GqaLayer& layer, const LayerBatch<BatchGraphLane>& b
                   "Append bound decode MXFP8 KV");
         }
         reads[i] = {cache, &bind->pages, pos, &bind->scores, paged_gqa_buffers(w)};
-        gate.rows[i] = {w.q_gate, w.attention};
     }
-    if (live != nullptr) {
-        check(gqa_verify_preprocess_bound(prep, batch.count, live->rotary, geom, layer.query_norm,
-                                          layer.key_norm, batch.stream),
-              "Normalize and rotate bound decode Q/K");
-        check(
-            gqa_verify_append_bound(app, live->reads[ci], batch.count, geom.kv_heads, batch.stream),
-            "Append packed decode MXFP8 KV");
-    }
+    if (live != nullptr)
+        st.preprocess_append(batch.count, live->rotary, live->reads[ci], layer, geom, batch.stream,
+                             "Normalize and rotate bound decode Q/K",
+                             "Append packed decode MXFP8 KV");
     std::array<BoundPagedDecodeLane, target_split_eager_max_rows> split{};
     int sn = 0;
     const auto flush = [&] {
-        if (!sn)
+        if (sn == 0)
             return;
         check(target_split_gqa_graph(split.data(), sn, gqa_decode::SplitVariant::multi_stage,
                                      geom.kv_heads, batch.stream),
@@ -311,7 +318,7 @@ void attend_bound_gqa(const GqaLayer& layer, const LayerBatch<BatchGraphLane>& b
     for (int i = 0; i < batch.count; ++i) {
         auto attn = batch.lanes[i].attention;
         if (tp != nullptr)
-            attn = ((tp->decode_split & (std::uint32_t{1} << static_cast<unsigned int>(i))) != 0U)
+            attn = (tp->decode_split & (std::uint32_t{1} << static_cast<unsigned int>(i))) != 0
                        ? BatchGraphAttention::split
                        : BatchGraphAttention::direct;
         if (attn == BatchGraphAttention::split) {
@@ -319,12 +326,14 @@ void attend_bound_gqa(const GqaLayer& layer, const LayerBatch<BatchGraphLane>& b
             if (sn == target_split_eager_max_rows)
                 flush();
         } else {
-            check(read_bound_gqa(reads[i], batch.stream), "Read bound direct decode attention");
+            const auto& r = reads[i];
+            check(vector_decode_gqa_attention(r.cache, r.pages, r.position, r.buffers.queries,
+                                              r.buffers.output, r.scores, batch.stream),
+                  "Read bound direct decode attention");
         }
     }
     flush();
-    check(gqa_verify_postgate(gate, batch.count, batch.stream, geom),
-          "Gate bound decode attention");
+    st.postgate(batch.count, geom, batch.stream, "Gate bound decode attention");
 }
 
 using ShortVerifyRows = std::bitset<verification_packet_rows>;
@@ -379,42 +388,27 @@ void read_bound_long_verification(const LayerBatch<VerificationRow>& batch, int 
     flush();
 }
 
-void read_bound_split_verification(std::span<const BoundPagedDecodeLane> split,
-                                   const VerificationRow& first, const GqaGeometry& geom,
-                                   cudaStream_t s) {
-    if (split.empty())
-        return;
-    const auto var = first.graph_split;
-    const int n = static_cast<int>(split.size());
-    const int grp = var == gqa_decode::SplitVariant::multi_stage ? target_verify_max_rows : n;
-    for (int i = 0; i < n; i += grp)
-        check(target_split_gqa_graph(split.data() + i, std::min(grp, n - i), var, geom.kv_heads, s),
-              "Read bound split attention");
+LayerBatch<VerificationRow> verification_packet(const LayerBatch<VerificationRow>& b, int first) {
+    auto pkt = b;
+    pkt.lanes += first;
+    pkt.count = (pkt.lanes->binding != nullptr || b.tensor_parallel)
+                    ? tp_verify_graph::packet_rows(pkt.lanes, b.count - first)
+                    : std::min(verification_packet_rows, b.count - first);
+    return pkt;
 }
 
 void attend_verify_gqa(const GqaLayer& layer, const LayerBatch<VerificationRow>& batch, int ci) {
     const auto& first = batch.lanes[0];
     const auto* live = first.binding->reads[ci] + first.binding_index;
     const auto geom = batch.gqa_geometry();
-    GqaVerifyRows<GqaVerifyPreprocessRow, max_wide_mtp_rows> prep{};
-    GqaVerifyRows<GqaVerifyAppendRow, max_wide_mtp_rows> app{};
-    GqaVerifyRows<GqaVerifyGateRow, max_wide_mtp_rows> gate{};
-    for (int i = 0; i < batch.count; ++i) {
-        const auto& w = workspace(batch.lanes[i]);
-        prep.rows[i] = {w.q_gate, w.keys, w.rope_queries, w.rope_keys, 0};
-        app.rows[i].keys = w.rope_keys;
-        app.rows[i].values = w.values;
-        gate.rows[i] = {w.q_gate, w.attention};
-    }
-    check(gqa_verify_preprocess_bound(prep, batch.count,
-                                      first.binding->rotary + first.binding_index, geom,
-                                      layer.query_norm, layer.key_norm, batch.stream),
-          "Normalize and rotate bound verification Q/K");
-    check(gqa_verify_append_bound(app, live, batch.count, geom.kv_heads, batch.stream),
-          "Append bound verification MXFP8 KV");
+    BoundGqaStage st;
+    st.fill(batch.count, [&](int i) -> const Workspace& { return workspace(batch.lanes[i]); });
+    st.preprocess_append(batch.count, first.binding->rotary + first.binding_index, live, layer,
+                         geom, batch.stream, "Normalize and rotate bound verification Q/K",
+                         "Append bound verification MXFP8 KV");
     std::array<int, max_wide_mtp_lanes> long_lanes{};
     for (int off = 0; off < batch.count;) {
-        const int width = batch.verification_packet(off).count;
+        const int width = verification_packet(batch, off).count;
         std::array<BoundPagedDecodeLane, verification_packet_rows> split{};
         std::array<BoundPagedDecodeLane, verification_packet_rows> short_sp{};
         std::array<int, verification_packet_rows> sh_idx{};
@@ -429,26 +423,21 @@ void attend_verify_gqa(const GqaLayer& layer, const LayerBatch<VerificationRow>&
             const auto& r = batch.lanes[i];
             if (r.graph_attention == VerificationAttention::long_context) {
                 long_lanes[r.binding_lane] = i + 1;
-                continue;
-            }
-            if (shared.test(static_cast<std::size_t>(i - off))) {
+            } else if (shared.test(static_cast<std::size_t>(i - off))) {
                 sh_idx[shn] = i;
                 sh_req[shn++] = r.request;
-                continue;
+            } else {
+                const auto rd = bound_lane(live[i], &r.binding->scores[r.binding_index], *r.work);
+                if (r.graph_attention == VerificationAttention::split)
+                    split[sn++] = rd;
+                else if (r.graph_attention == VerificationAttention::short_split)
+                    short_sp[ssn++] = rd;
+                else
+                    check(vector_decode_gqa_attention(rd.cache, rd.pages, rd.position,
+                                                      rd.buffers.queries, rd.buffers.output,
+                                                      rd.scores, batch.stream),
+                          "Read bound verification MXFP8 attention");
             }
-            const BoundPagedDecodeLane rd{
-                &live[i].cache,
-                &live[i].pages,
-                &live[i].position,
-                &r.binding->scores[r.binding_index],
-                paged_gqa_buffers(*r.work),
-            };
-            if (r.graph_attention == VerificationAttention::split)
-                split[sn++] = rd;
-            else if (r.graph_attention == VerificationAttention::short_split)
-                short_sp[ssn++] = rd;
-            else
-                check(read_bound_gqa(rd, batch.stream), "Read bound verification MXFP8 attention");
         }
         if (shn != 0)
             check(short_verify_gqa_shared(live, sh_idx.data(), sh_req.data(), shn, geom,
@@ -457,13 +446,19 @@ void attend_verify_gqa(const GqaLayer& layer, const LayerBatch<VerificationRow>&
         if (ssn != 0)
             check(target_short_split_gqa(short_sp.data(), ssn, geom.kv_heads, batch.stream),
                   "Read bound lower-span split attention");
-        read_bound_split_verification({split.data(), static_cast<std::size_t>(sn)},
-                                      batch.lanes[off], geom, batch.stream);
+        if (sn != 0) {
+            const auto var = batch.lanes[off].graph_split;
+            const int grp =
+                var == gqa_decode::SplitVariant::multi_stage ? target_verify_max_rows : sn;
+            for (int i = 0; i < sn; i += grp)
+                check(target_split_gqa_graph(split.data() + i, std::min(grp, sn - i), var,
+                                             geom.kv_heads, batch.stream),
+                      "Read bound split attention");
+        }
         off += width;
     }
     read_bound_long_verification(batch, ci, long_lanes);
-    check(gqa_verify_postgate(gate, batch.count, batch.stream, geom),
-          "Gate bound grouped-query attention");
+    st.postgate(batch.count, geom, batch.stream, "Gate bound grouped-query attention");
 }
 
 template <int Cap> struct EagerGqaReads {
@@ -493,22 +488,20 @@ void prepare_eager_gqa_kv(const GqaLayer& layer, const LayerBatch<Lane>& batch, 
     const auto& w = workspace(lane);
     const auto& req = *lane.request;
     const MropePosition* mrope = nullptr;
+    const int rp = lane.rotary_position < 0 ? lane.position : lane.rotary_position;
     if constexpr (std::is_same_v<Lane, ForwardLane>) {
         mrope = lane.mrope;
         if (lane.mode == TextGdnMode::prefill && lane.position < req.cached_gqa_tokens) {
-            const int rp = lane.rotary_position < 0 ? lane.position : lane.rotary_position;
             check(prefill_gqa_queries(rp, mrope, 1, w.q_gate, layer.query_norm, w.rope_queries,
                                       batch.stream, geom),
                   "Normalize cached prefill Q");
             return;
         }
     }
-    const int rp = lane.rotary_position < 0 ? lane.position : lane.rotary_position;
-    check(mrope != nullptr
-              ? mrope_gqa_preprocess(mrope, 1, w.q_gate, w.keys, layer.query_norm, layer.key_norm,
-                                     w.rope_queries, w.rope_keys, batch.stream, geom)
-              : text_gqa_preprocess(rp, 1, w.q_gate, w.keys, layer.query_norm, layer.key_norm,
-                                    w.rope_queries, w.rope_keys, batch.stream, geom),
+    check(mrope ? mrope_gqa_preprocess(mrope, 1, w.q_gate, w.keys, layer.query_norm, layer.key_norm,
+                                       w.rope_queries, w.rope_keys, batch.stream, geom)
+                : text_gqa_preprocess(rp, 1, w.q_gate, w.keys, layer.query_norm, layer.key_norm,
+                                      w.rope_queries, w.rope_keys, batch.stream, geom),
           "Normalize and rotate Q/K");
     check(mxfp8_kv_append(cache, req.pages, lane.position, 1, w.rope_keys, w.values, batch.stream,
                           geom),
@@ -543,8 +536,8 @@ void attend_eager_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int 
         const auto& req = *lane.request;
         const auto cache = req.caches[ci];
         prepare_eager_gqa_kv(layer, batch, lane, cache, geom);
+        const PagedDecodeLane rd{cache, req.pages, lane.position, paged_gqa_buffers(w)};
         if constexpr (std::is_same_v<Lane, VerificationRow>) {
-            const PagedDecodeLane rd{cache, req.pages, lane.position, paged_gqa_buffers(w)};
             if (short_split_verify_position(lane) && gqa_decode::readable(rd) &&
                 gqa_decode::valid_buffers(rd.buffers) && gqa_decode::tensor_aligned(rd)) {
                 lower.push(rd, w, flush_lo);
@@ -553,18 +546,16 @@ void attend_eager_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int 
         }
         if (lane.mode == TextGdnMode::decode &&
             target_split_position(lane.position, text_attention_max_tokens)) {
-            const PagedDecodeLane rd{cache, req.pages, lane.position, paged_gqa_buffers(w)};
             if (grouped) {
                 split.push(rd, w, flush_sp);
                 continue;
             }
             check(target_split_gqa(rd, batch.stream, text_attention_max_tokens),
                   "Read split target MXFP8 attention");
-            gate_gqa(w, batch.stream, geom);
-            continue;
+        } else {
+            check(read_gqa(w, req.pages, cache, lane.position, lane.mode, batch.stream),
+                  "Read causal MXFP8 attention");
         }
-        check(read_gqa(w, req.pages, cache, lane.position, lane.mode, batch.stream),
-              "Read causal MXFP8 attention");
         gate_gqa(w, batch.stream, geom);
     }
     flush_sp();
@@ -577,11 +568,10 @@ void attend_eager_verification_packet(const GqaLayer& layer, const LayerBatch<Ve
     const bool lower = std::any_of(pkt.lanes, pkt.lanes + pkt.count,
                                    [](const auto& r) { return short_split_verify_position(r); });
     const GqaVerifyRowsRange range{pkt.count, ci};
-    if (lower && try_gqa_verify_batch(layer, pkt.lanes, range, pkt.stream, true))
-        return;
-    if (!lower && pkt.tensor_parallel && try_gqa_verify_short(layer, pkt.lanes, range, pkt.stream))
-        return;
-    if (!lower && try_gqa_verify_batch(layer, pkt.lanes, range, pkt.stream))
+    if (lower
+            ? try_gqa_verify_batch(layer, pkt.lanes, range, pkt.stream, true)
+            : ((pkt.tensor_parallel && try_gqa_verify_short(layer, pkt.lanes, range, pkt.stream)) ||
+               try_gqa_verify_batch(layer, pkt.lanes, range, pkt.stream)))
         return;
     ShortVerifyRows skip{};
     if (!pkt.tensor_parallel) {
@@ -608,7 +598,7 @@ void attend_eager_verification(const GqaLayer& layer, const LayerBatch<Verificat
     const auto remainder = [&](const GqaVerifySelection& sel) {
         std::array<VerificationRow, verification_packet_rows> rows;
         for (int first = 0; first < batch.count;) {
-            auto pkt = batch.verification_packet(first);
+            auto pkt = verification_packet(batch, first);
             const int w = pkt.count;
             pkt.lanes = rows.data();
             pkt.count = 0;
@@ -633,11 +623,12 @@ void attend_eager_verification(const GqaLayer& layer, const LayerBatch<Verificat
         return;
     }
     for (int first = 0; first < batch.count;) {
-        const auto pkt = batch.verification_packet(first);
+        const auto pkt = verification_packet(batch, first);
         attend_eager_verification_packet(layer, pkt, ci);
         first += pkt.count;
     }
 }
+
 template <typename Lane>
 void advance_gdn_lane(const GdnLayer& layer, const LayerBatch<Lane>& batch, const Lane& lane,
                       int si) {
@@ -668,7 +659,7 @@ void advance_gdn_lane(const GdnLayer& layer, const LayerBatch<Lane>& batch, cons
         }
     }
     const int qw = batch.tensor_parallel ? GdnLocal::qkv_width : GdnFull::qkv_width;
-    const gdn_replay_ssm::State state = [&] {
+    const auto state = [&] {
         if constexpr (std::is_same_v<Lane, BatchGraphLane>)
             return gdn_replay_ssm::State{};
         else
@@ -686,42 +677,47 @@ void advance_gdn_lane(const GdnLayer& layer, const LayerBatch<Lane>& batch, cons
     check(gdn_replay_ssm::launch(batch.tensor_parallel, job, layer.recurrent, s, bound),
           "Advance decode GDN history");
 }
+template <typename Lane> bool fused_verify_input(const LayerBatch<Lane>& b) {
+    if constexpr (std::is_same_v<Lane, VerificationRow>)
+        return b.packed_activation != nullptr ? b.lanes->binding == nullptr
+                                              : b.singleton_verify_activation;
+    else
+        return false;
+}
 }
 
 template <typename Lane>
 void run_gdn(const GdnLayer& layer, const LayerBatch<Lane>& batch, int si) {
-    if constexpr (std::is_same_v<Lane, BatchGraphLane>) {
-        if (auto* live = tp_verify_graph::binding(batch.stream))
-            ++live->gdn_calls;
-    }
-    batch.quantize(&Workspace::normalized, hidden_size);
-    batch.project_group({{layer.qkv, &Workspace::gdn_qkv}, {layer.z, &Workspace::gdn_z}});
-    for (int i = 0; i < batch.count; ++i)
-        advance_gdn_lane(layer, batch, batch.lanes[i], si);
-    batch.quantize(&Workspace::attention, batch.gdn_attention_width());
-    batch.project(layer.output, &Workspace::projected_attention);
-}
-
-void run_gdn(const GdnLayer& layer, const LayerBatch<VerificationRow>& batch, int si) {
-    if (!batch.fuse_verify_activation() && !batch.fuse_wide_verify_norm())
+    if (!fused_verify_input(batch))
         batch.quantize(&Workspace::normalized, hidden_size);
-    project_gdn_inputs(layer, batch);
-    run_gdn_verification(layer, batch, si);
-    batch.quantize(&Workspace::attention, batch.gdn_attention_width());
+    if constexpr (std::is_same_v<Lane, VerificationRow>) {
+        project_gdn_inputs(layer, batch);
+        run_gdn_verification(layer, batch, si);
+    } else {
+        if constexpr (std::is_same_v<Lane, BatchGraphLane>) {
+            if (auto* live = tp_verify_graph::binding(batch.stream))
+                ++live->gdn_calls;
+        }
+        batch.project_group({{layer.qkv, &Workspace::gdn_qkv}, {layer.z, &Workspace::gdn_z}});
+        for (int i = 0; i < batch.count; ++i)
+            advance_gdn_lane(layer, batch, batch.lanes[i], si);
+    }
+    batch.quantize(&Workspace::attention,
+                   batch.tensor_parallel ? GdnLocal::value_width : text_gdn_value_width);
     batch.project(layer.output, &Workspace::projected_attention);
 }
 
 template <typename Lane>
 void run_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int ci) {
-    if (!batch.fuse_verify_activation() && !batch.fuse_wide_verify_norm())
+    if (!fused_verify_input(batch))
         batch.quantize(&Workspace::normalized, hidden_size);
     const bool reuse = [&] {
-        if constexpr (std::is_same_v<Lane, ForwardLane>) {
+        if constexpr (std::is_same_v<Lane, ForwardLane>)
             return std::all_of(batch.lanes, batch.lanes + batch.count, [](const ForwardLane& l) {
                 return l.mode == TextGdnMode::prefill && l.position < l.request->cached_gqa_tokens;
             });
-        }
-        return false;
+        else
+            return false;
     }();
     if (reuse)
         batch.project(layer.q_gate, &Workspace::q_gate);
@@ -731,23 +727,23 @@ void run_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int ci) {
             {layer.key, &Workspace::keys},
             {layer.value, &Workspace::values},
         });
-    if constexpr (std::is_same_v<Lane, BatchGraphLane>) {
+    if constexpr (std::is_same_v<Lane, BatchGraphLane>)
         attend_bound_gqa(layer, batch, ci);
-    } else if constexpr (std::is_same_v<Lane, VerificationRow>) {
-        if (batch.lanes[0].binding)
-            attend_verify_gqa(layer, batch, ci);
-        else
-            attend_eager_verification(layer, batch, ci);
-    } else {
+    else if constexpr (std::is_same_v<Lane, VerificationRow>)
+        batch.lanes[0].binding ? attend_verify_gqa(layer, batch, ci)
+                               : attend_eager_verification(layer, batch, ci);
+    else
         attend_eager_gqa(layer, batch, ci);
-    }
-    batch.quantize(&Workspace::attention, batch.gqa_attention_width());
+    batch.quantize(&Workspace::attention, batch.tensor_parallel
+                                              ? gqa_rank_geometry.query_heads * mxfp8_head_dim
+                                              : text_gqa_q_width);
     batch.project(layer.output, &Workspace::projected_attention);
 }
 
 template void run_gqa(const GqaLayer&, const LayerBatch<ForwardLane>&, int);
 template void run_gdn(const GdnLayer&, const LayerBatch<ForwardLane>&, int);
 template void run_gqa(const GqaLayer&, const LayerBatch<VerificationRow>&, int);
+template void run_gdn(const GdnLayer&, const LayerBatch<VerificationRow>&, int);
 template void run_gqa(const GqaLayer&, const LayerBatch<BatchGraphLane>&, int);
 template void run_gdn(const GdnLayer&, const LayerBatch<BatchGraphLane>&, int);
 }

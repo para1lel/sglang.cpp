@@ -1,22 +1,20 @@
-#include "sglang/decoder_media_internal.h"
-#include "sglang/decoder_prefill.h"
-#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
+#include "sglang/decoder_mtp.h"
 #include "sglang/prefill_fp8.h"
-#include "sglang/runtime/execution/decoder_batch_state.h"
-#include "sglang/text/gqa_verify_batch.h"
 
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstdint>
-#include <limits>
-#include <utility>
+#include <stdexcept>
 
 namespace sglang {
+using namespace decoder;
 
 static_assert(decoder_batch_max_mtp_steps + 1 == target_verify_max_rows);
 
 namespace {
+
+template <typename Opt> auto& require_present(Opt& opt) {
+    if (!opt)
+        throw std::logic_error("Expected initialized decoder state");
+    return *opt;
+}
 
 struct BudgetLane {
     int prefill = 0;
@@ -67,14 +65,20 @@ struct SpeculativeWave {
     bool joined_sampled = false;
 };
 
-template <typename Opt> decltype(auto) require_opt(Opt& v) {
-    if (!v)
-        throw std::bad_optional_access{};
-    return *v;
-}
-
-Workspace& graph_work(BatchGraphScratch& sc, int i) {
-    return require_opt(sc.work[i]);
+ForwardLane make_forward_lane(const Lane& lane) {
+    const int pos = lane.progress.position;
+    const bool pre = lane.remaining_prompt() != 0;
+    const int rot =
+        !pre && lane.media ? pos + lane.media->prompt.next_position - lane.prompt_size : -1;
+    return {
+        lane.request.get(),
+        pre ? lane.prompt[pos] : lane.progress.last_token,
+        pos,
+        pre ? TextGdnMode::prefill : TextGdnMode::decode,
+        pre && lane.media ? lane.media_prefill.feature(pos) : nullptr,
+        pre && lane.media ? lane.media_prefill.positions + pos : nullptr,
+        rot,
+    };
 }
 
 bool decode_graph_shape(const ForwardLane* lanes, int count, DecodeGraphs::Slot& shape) {
@@ -105,7 +109,7 @@ bool upload_decode_bindings(DecodeGraphs& graphs, const ForwardLane* lanes, int 
     for (int i = 0; i < count; ++i) {
         const auto& l = lanes[i];
         const auto& req = *l.request;
-        const auto& w = graph_work(*graphs.scratch, i);
+        const auto& w = require_present(graphs.scratch->work[i]);
         const int rot = l.rotary_position < 0 ? l.position : l.rotary_position;
         const TextModelStateRow sr = req.prefix_checkpoint_outputs
                                          ? TextModelStateRow{req.work.hidden, req.work.residual}
@@ -123,12 +127,7 @@ bool upload_decode_bindings(DecodeGraphs& graphs, const ForwardLane* lanes, int 
         host.tokens[i] = l.token_id;
         host.rotary[i] = rot;
         for (int ly = 0; ly < full_attention_layers; ++ly)
-            host.reads[ly][i] = {
-                req.caches[ly],
-                req.pages,
-                l.position,
-                paged_gqa_buffers(w),
-            };
+            host.reads[ly][i] = {req.caches[ly], req.pages, l.position, paged_gqa_buffers(w)};
     }
     copy_cuda_async(graphs.scratch->device_bindings, &host, sizeof(host), cudaMemcpyHostToDevice,
                     stream, "Upload batch decode bindings");
@@ -167,7 +166,7 @@ bool replay_decode_graph(const DecoderModel& model, Allocations& exec, DecodeGra
                 const bool sp =
                     (shape.split & (std::uint32_t{1} << static_cast<unsigned>(i))) != 0U;
                 cap[i] = {
-                    &graph_work(*graphs.scratch, i),
+                    &graphs.scratch->work[i].value(),
                     &graphs.scratch->device_bindings->lanes[i],
                     sp ? BatchGraphAttention::split : BatchGraphAttention::direct,
                     graphs.scratch->device_bindings,
@@ -177,24 +176,6 @@ bool replay_decode_graph(const DecoderModel& model, Allocations& exec, DecodeGra
         },
         [&] { return upload_decode_bindings(graphs, lanes, count, stream); },
         static_cast<int>(slot - beg));
-}
-
-DecodeRun run_decode_lanes(const DecoderModel& model, Allocations& exec, DecodeGraphs& graphs,
-                           const ForwardLane* lanes, int count, bool cuda_graphs, bool graph_step) {
-    DecodeRun run;
-    if (count == 0)
-        return run;
-    auto* const stream = exec.stream();
-    if (cuda_graphs && graph_step &&
-        replay_decode_graph(model, exec, graphs, lanes, count, stream)) {
-        for (int i = 0; i < count; ++i) {
-            run.ready[i] = &graph_work(*graphs.scratch, i);
-            run.graphed |= std::uint64_t{1} << static_cast<unsigned>(i);
-        }
-        return run;
-    }
-    model.forward(lanes, count, stream);
-    return run;
 }
 
 void record_wide_candidate(const BatchStorage& st, const Lane& lane, unsigned slot,
@@ -225,11 +206,19 @@ StepPlan plan_step(const BatchStorage& st, std::span<const bool> selected,
         const auto& lane = st.slots[s];
         if (!selected[s] || !lane || !lane->request || lane->restored_prompt)
             continue;
-        const bool pref = lane->remaining_prompt() != 0;
-        work[s] = pref ? BudgetLane{chunked ? lane->prefill_rows() : 1}
-                       : BudgetLane{0, std::max(0, lane->proposals()), true};
-        if ((wide != nullptr) && work[s].decode)
-            record_wide_candidate(st, *lane, static_cast<unsigned>(s), work[s], *wide, tp);
+        if (const int rem = lane->remaining_prompt(); rem != 0) {
+            constexpr int grant_rows = 8192;
+            int rows = 1;
+            if (chunked)
+                rows = lane->resident_prefix
+                           ? std::min(rem, grant_rows - (lane->progress.position % grant_rows))
+                           : rem;
+            work[s] = {rows};
+        } else {
+            work[s] = {0, std::max(0, lane->proposals()), true};
+            if (wide != nullptr)
+                record_wide_candidate(st, *lane, static_cast<unsigned>(s), work[s], *wide, tp);
+        }
     }
     StepPlan plan;
     int unused = budget != 0 ? budget : prefill_chunk_rows;
@@ -289,31 +278,6 @@ void group_replay_packets(const PrefillRows& decode, const WideMtpCandidates& ca
     flush();
 }
 
-void pack_sampled_groups(const PrefillRows& decode, std::uint32_t sampled, WideMtpGroups& groups,
-                         int limit) {
-    groups.sampled = true;
-    if (limit <= decoder_batch_max_mtp_lanes)
-        return;
-    int first = 0;
-    int w = 0;
-    const auto flush = [&] {
-        if (w > decoder_batch_max_mtp_lanes) {
-            groups.width[first] = static_cast<std::uint8_t>(w);
-            groups.largest = std::max(groups.largest, w);
-        }
-        w = 0;
-    };
-    for (int s = 0; s < decoder_batch_max_lanes; ++s) {
-        if (decode[s] == 0 || (sampled & (std::uint32_t{1} << static_cast<unsigned>(s))) == 0)
-            continue;
-        if (w == 0)
-            first = s;
-        if (++w == limit)
-            flush();
-    }
-    flush();
-}
-
 void pack_eligible_groups(const PrefillRows& decode, const WideMtpCandidates& cand, int limit,
                           WideMtpGroups& groups) {
     std::array<int, max_wide_mtp_lanes / wide_mtp_lanes> starts{};
@@ -334,11 +298,11 @@ void pack_eligible_groups(const PrefillRows& decode, const WideMtpCandidates& ca
     bool elig = true;
     for (int s = 0; s < decoder_batch_max_lanes; ++s) {
         const auto bit = std::uint32_t{1} << static_cast<unsigned>(s);
-        if (((cand.speculative & bit) == 0U) || decode[s] == 0)
+        if ((cand.speculative & bit) == 0U || decode[s] == 0)
             continue;
         if (count == 0)
             first = s;
-        elig &= decode[s] == decoder_batch_max_mtp_steps + 1 && ((cand.eligible & bit) != 0U);
+        elig &= decode[s] == decoder_batch_max_mtp_steps + 1 && (cand.eligible & bit) != 0U;
         ++count;
         if (!elig && count % decoder_batch_max_mtp_lanes == 0) {
             flush();
@@ -358,7 +322,28 @@ void pack_eligible_groups(const PrefillRows& decode, const WideMtpCandidates& ca
 WideMtpGroups wide_mtp_groups(const PrefillRows& decode, const WideMtpCandidates& cand, int limit) {
     WideMtpGroups groups;
     if (cand.sampled != 0 && cand.sampled == cand.speculative) {
-        pack_sampled_groups(decode, cand.sampled, groups, limit);
+        groups.sampled = true;
+        if (limit <= decoder_batch_max_mtp_lanes)
+            return groups;
+        int first = 0;
+        int w = 0;
+        const auto flush = [&] {
+            if (w > decoder_batch_max_mtp_lanes) {
+                groups.width[first] = static_cast<std::uint8_t>(w);
+                groups.largest = std::max(groups.largest, w);
+            }
+            w = 0;
+        };
+        for (int s = 0; s < decoder_batch_max_lanes; ++s) {
+            if (decode[s] == 0 ||
+                (cand.sampled & (std::uint32_t{1} << static_cast<unsigned>(s))) == 0)
+                continue;
+            if (w == 0)
+                first = s;
+            if (++w == limit)
+                flush();
+        }
+        flush();
         return groups;
     }
     if (limit >= wide_mtp_lanes && cand.eligible_count >= wide_mtp_lanes)
@@ -389,8 +374,7 @@ bool prepare_wide_mtp(DecoderBatch::State& st, int lanes) {
     } catch (const CudaError& err) {
         if (err.status != cudaErrorMemoryAllocation)
             throw;
-        const auto pend = cudaGetLastError();
-        if (pend != cudaErrorMemoryAllocation)
+        if (const auto pend = cudaGetLastError(); pend != cudaErrorMemoryAllocation)
             check(pend, "Check CUDA status before smaller verification fallback");
         return false;
     }
@@ -431,13 +415,13 @@ void score_lane(DecoderBatch::State& st, int slot, Lane& lane, Workspace& work, 
         if (!rep)
             check(enqueue_generated_logprobs(
                       work.logits, vocab_size, work.argmax, lane.options.generated_top_logprobs,
-                      st.logprob_workspace, rb, s, (adj != nullptr) ? adj->logits : nullptr),
+                      st.logprob_workspace, rb, s, adj != nullptr ? adj->logits : nullptr),
                   "Score token");
         return;
     }
-    if ((adj == nullptr) && lane.sampling && (st.sampling_workspace == nullptr))
+    if (adj == nullptr && lane.sampling && st.sampling_workspace == nullptr)
         st.sampling_workspace = st.execution.allocate<std::byte>(sampling_workspace_bytes());
-    if ((adj == nullptr) && lane.options.constraint)
+    if (adj == nullptr && lane.options.constraint)
         st.constraint_workspace.allocate(st.execution, lane.options.constraint->uses_wide_mask());
     lane.progress.select(*lane.request, work, lane.options, st.constraint_workspace,
                          lane.sampling ? &*lane.sampling : nullptr, st.sampling_workspace, s, adj);
@@ -453,7 +437,7 @@ void run_prefill(DecoderBatch::State& st, const PrefillRows& rows, DecoderBatchS
     for (int slot = 0; slot < decoder_batch_max_lanes; ++slot) {
         if (rows[slot] == 0)
             continue;
-        auto& lane = require_opt(st.storage->slots[slot]);
+        auto& lane = require_present(st.storage->slots[slot]);
         const int pos = lane.progress.position;
         if (lane.options.score_prompt)
             caps[n] = {
@@ -478,7 +462,7 @@ void run_prefill(DecoderBatch::State& st, const PrefillRows& rows, DecoderBatchS
         };
         if (const int ep = cps.counts[slot])
             grants[n].checkpoints = {cps.local[slot].data(), ep};
-        if (st.tp_driver) {
+        if (st.tp != nullptr) {
             peer_grants[n] = {
                 lane.peer_request.get(), lane.prompt.data() + pos, pos,     rows[slot], tile,
                 lane.remaining_prompt(), lane.peer_draft.get(),    nullptr, nullptr,
@@ -487,8 +471,9 @@ void run_prefill(DecoderBatch::State& st, const PrefillRows& rows, DecoderBatchS
         }
         ++n;
     }
-    if (st.tp_driver)
-        st.tp_driver->prefill(grants.data(), peer_grants.data(), n, s, stats);
+    if (st.tp != nullptr)
+        st.model.prefill_grants_tp(*st.tp->peer, grants.data(), peer_grants.data(), n, s,
+                                   st.tp->peer_stream, *st.tp->group, stats);
     else
         st.model.prefill_grants(grants.data(), n, s, stats);
 }
@@ -506,14 +491,9 @@ int collect_rounds(DecoderBatch::State& st, const PrefillRows& vrows, int& next_
             continue;
         if (n == 0)
             lim = std::max(pkt, static_cast<int>(groups.width[slot]));
-        auto& lane = require_opt(st.storage->slots[slot]);
+        auto& lane = require_present(st.storage->slots[slot]);
         const int cap = lane.proposals() + 1;
-        if (!lane.verification)
-            lane.verification = std::make_unique<TargetVerification>(
-                *lane.request, lane.capacity(), lane.progress.position, cap, s, nullptr,
-                lane.options.generated_top_logprobs, st.tp != nullptr);
-        if (st.tp_driver)
-            st.tp_driver->prepare_peer_verification(lane, lane.progress.position, cap);
+        st.ensure_verification(-1, lane, lane.progress.position, s, cap);
         if (lane.options.constraint) {
             if (!lane.constraint_round)
                 lane.constraint_round.emplace(*lane.request, *lane.options.constraint, cap);
@@ -537,15 +517,26 @@ int collect_rounds(DecoderBatch::State& st, const PrefillRows& vrows, int& next_
             r.minimum_options = &lane.options;
             r.adjustment = &st.adjusted_workspace;
         }
-        if (st.tp_driver)
-            wave.peer_rounds[n] = DecoderBatch::TpDriver::peer_round(lane, rows - 1);
+        if (st.tp != nullptr)
+            wave.peer_rounds[n] = {
+                lane.peer_draft.get(),
+                lane.peer_verification.get(),
+                lane.peer_request.get(),
+                nullptr,
+                nullptr,
+                {lane.progress.last_token},
+                lane.progress.position,
+                lane.progress.generated,
+                lane.remaining_output(),
+                rows - 1,
+            };
         wave.slots[n++] = slot;
     }
     return n;
 }
 
 void commit_verification(DecoderBatch::State& st, MtpRound* rounds, const int* slots,
-                         MtpRound const* peer_rounds, int size, Steps& results,
+                         const MtpRound* peer_rounds, int size, Steps& results,
                          DecoderBatchStepStats& stats, cudaStream_t s) {
     std::array<DraftRepairs, draft_projection_rows> repairs{};
     for (int i = 0; i < size; ++i) {
@@ -553,15 +544,17 @@ void commit_verification(DecoderBatch::State& st, MtpRound* rounds, const int* s
         const int slot = slots[i];
         stats.verification_rows += r.rows();
         auto* rep =
-            st.tp_driver || (size > 1 && r.constraint == nullptr) ? repairs[i].data() : nullptr;
-        auto& lane = require_opt(st.storage->slots[slot]);
+            st.tp != nullptr || (size > 1 && r.constraint == nullptr) ? repairs[i].data() : nullptr;
+        auto& lane = require_present(st.storage->slots[slot]);
         lane.finish_round(r, results[slot], s, st.no_cancel, rep);
-        if (st.tp_driver)
-            st.tp_driver->commit_peer_round(lane, r);
+        if (st.tp != nullptr && lane.peer_verification) {
+            const DeviceScope peer(st.tp->peer_device);
+            lane.peer_verification->commit(r.consumed);
+        }
     }
-    if (st.tp_driver) {
-        st.tp_driver->repair(rounds, repairs.data(), peer_rounds, size, s);
-    } else if (size > decoder_batch_max_mtp_lanes && (st.wide_mtp_activation != nullptr)) {
+    if (st.tp != nullptr) {
+        st.tp_repair(rounds, repairs.data(), peer_rounds, size, s);
+    } else if (size > decoder_batch_max_mtp_lanes && st.wide_mtp_activation != nullptr) {
         MtpDraftRequest::repair_wave(repairs.data(), size,
                                      reinterpret_cast<Bf16*>(st.wide_mtp_activation), s);
     } else {
@@ -576,16 +569,19 @@ bool verify_packet(DecoderBatch::State& st, SpeculativeWave& wave, int first, in
                    std::uint8_t* act, DecoderBatchStepStats& stats) {
     const bool cap =
         std::none_of(wave.slots.begin() + first, wave.slots.begin() + first + size,
-                     [&](int slot) { return require_opt(st.storage->slots[slot]).options.eager; });
+                     [&](int slot) { return st.storage->slots[slot].value().options.eager; });
     auto* const s = st.execution.stream();
     auto* g = st.storage->verification_graph && cap ? &*st.storage->verification_graph : nullptr;
     auto* r = wave.rounds.data() + first;
+    const bool wide = size > decoder_batch_max_mtp_lanes;
     const bool rep =
-        st.tp_driver
-            ? st.tp_driver->verify(r, wave.peer_rounds.data() + first, size, s,
-                                   st.constraint_workspace, st.sampling_workspace,
-                                   st.logprob_workspace, st.storage->tc_vocab.get(),
-                                   st.options.tp_verification_graphs && cap)
+        st.tp != nullptr
+            ? st.model.verify_mtp_tp(
+                  *st.tp->peer, r, wave.peer_rounds.data() + first, size, st.constraint_workspace,
+                  st.sampling_workspace, s, st.tp->peer_stream, *st.tp->group, st.tp->partials[0],
+                  st.tp->partials[1], st.storage->tc_vocab.get(), wide ? st.tp->packed[0] : nullptr,
+                  wide ? st.tp->packed[1] : nullptr, st.logprob_workspace,
+                  st.options.tp_verification_graphs && cap)
             : st.model.verify_mtp(r, size, st.constraint_workspace, st.sampling_workspace, s, g,
                                   st.storage->tc_vocab.get(), act, st.logprob_workspace);
     if (rep)
@@ -593,16 +589,6 @@ bool verify_packet(DecoderBatch::State& st, SpeculativeWave& wave, int first, in
             stats.verification_graph_slots |= std::uint32_t{1}
                                               << static_cast<unsigned>(wave.slots[i]);
     return rep;
-}
-
-int wave_commit_width(const DecoderBatch::State& st, const SpeculativeWave& w, int width) {
-    if (st.tp_driver)
-        return std::min(width, draft_projection_rows);
-    if (width >= draft_projection_rows)
-        return draft_projection_rows;
-    if (w.depth_scoring && width == wide_mtp_lanes)
-        return width;
-    return decoder_batch_max_mtp_lanes;
 }
 
 void verify_and_commit_wave(DecoderBatch::State& st, SpeculativeWave& w,
@@ -628,9 +614,9 @@ void verify_and_commit_wave(DecoderBatch::State& st, SpeculativeWave& w,
         return std::all_of(r, r + n,
                            [](const auto& x) { return x.rows() == target_verify_max_rows; });
     };
-    const int max_wide = (st.tp != nullptr) ? wide_mtp_lanes * 2 : max_wide_mtp_lanes;
+    const int max_wide = st.tp != nullptr ? wide_mtp_lanes * 2 : max_wide_mtp_lanes;
     const bool tp_ok =
-        (st.tp == nullptr) || w.count == wide_mtp_lanes || w.count == wide_mtp_lanes * 2;
+        st.tp == nullptr || w.count == wide_mtp_lanes || w.count == wide_mtp_lanes * 2;
     const bool full =
         w.count > pkt && w.count <= max_wide && tp_ok && is_full(w.rounds.data(), w.count);
     for (int first = 0; first < w.count;) {
@@ -642,7 +628,13 @@ void verify_and_commit_wave(DecoderBatch::State& st, SpeculativeWave& w,
             width = wide_mtp_lanes;
         }
         verify_packet(st, w, first, width, width > pkt ? st.wide_mtp_activation : nullptr, stats);
-        const int cw = wave_commit_width(st, w, width);
+        int cw = pkt;
+        if (st.tp != nullptr)
+            cw = std::min(width, draft_projection_rows);
+        else if (width >= draft_projection_rows)
+            cw = draft_projection_rows;
+        else if (w.depth_scoring && width == wide_mtp_lanes)
+            cw = width;
         for (int next = 0; next < width; next += cw)
             commit(first + next, std::min(width - next, cw));
         first += width;
@@ -659,14 +651,13 @@ void speculate_group(DecoderBatch::State& st, const PrefillRows& vrows, int& nex
     w.joined_replay = ((groups.replay >> static_cast<unsigned>(w.slots[0])) & 1U) != 0;
     const bool together =
         !w.joined_replay && (w.count >= draft_projection_rows ||
-                             (w.count == wide_mtp_lanes && (st.wide_mtp_activation != nullptr)));
-    w.depth_scoring = !st.tp_driver && together &&
+                             (w.count == wide_mtp_lanes && st.wide_mtp_activation != nullptr));
+    w.depth_scoring = st.tp == nullptr && together &&
                       MtpDraftRequest::prepare_depth(*w.rounds.front().draft, st.draft_depth,
                                                      st.wide_mtp_activation, false, s);
     bool ok = true;
-    if (st.tp_driver)
-        ok = st.tp_driver->propose(w.rounds.data(), w.peer_rounds.data(), w.count, s,
-                                   st.constraint_workspace, st.no_cancel);
+    if (st.tp != nullptr)
+        ok = st.tp_propose(w.rounds.data(), w.peer_rounds.data(), w.count, s);
     else if (w.depth_scoring)
         MtpRound::propose_depth(w.rounds.data(), w.count, st.draft_depth, s);
     else
@@ -685,37 +676,28 @@ void speculate_group(DecoderBatch::State& st, const PrefillRows& vrows, int& nex
 
 void seed_lane_draft_if_behind(const DecoderBatch::State& st, Lane& lane, int token,
                                cudaStream_t s) {
-    if (!lane.draft || lane.progress.position <= lane.draft->valid_prefix())
+    if (!lane.draft || lane.progress.position <= lane.draft->prefix)
         return;
     const int pos = lane.progress.position - 1;
-    if (st.tp_driver)
-        st.tp_driver->seed_draft(lane, pos, token, s);
+    if (st.tp != nullptr)
+        st.tp_seed_draft(lane, pos, token, s);
     else
         st.model.seed_draft(lane.request->work, *lane.draft, pos, token, s,
                             lane.media ? &lane.media_prefill : nullptr);
 }
 
-void enqueue_lane_decode_or_single(const DecoderBatch::State& st, Lane& lane, int slot,
-                                   StepLanes& lanes, bool decode, cudaStream_t s, int pref) {
-    if (decode) {
-        if (lane.resident_prefix) {
-            if (st.tp_driver)
-                seed_lane_draft_if_behind(st, lane, lane.progress.last_token, s);
-            lane.record_decode_input(s);
-        }
-        lanes.packed_slots[slot] = lanes.count;
-        lanes.work[lanes.count++] = lane.input();
-        if (st.tp_driver)
-            lanes.peer_work[lanes.count - 1] = DecoderBatch::TpDriver::mirror_lane(
-                lanes.work[lanes.count - 1], lane.peer_request.get());
-        return;
+void push_forward_lane(const DecoderBatch::State& st, const Lane& lane, StepLanes& lanes,
+                       bool single) {
+    auto& dst = single ? lanes.single_prefill : lanes.work;
+    auto& peer_dst = single ? lanes.peer_single : lanes.peer_work;
+    auto& count = single ? lanes.single_count : lanes.count;
+    auto fl = make_forward_lane(lane);
+    dst[count] = fl;
+    if (st.tp != nullptr) {
+        fl.request = lane.peer_request.get();
+        peer_dst[count] = fl;
     }
-    if (pref == 1) {
-        lanes.single_prefill[lanes.single_count++] = lane.input();
-        if (st.tp_driver)
-            lanes.peer_single[lanes.single_count - 1] = DecoderBatch::TpDriver::mirror_lane(
-                lanes.single_prefill[lanes.single_count - 1], lane.peer_request.get());
-    }
+    ++count;
 }
 
 void collect_slot_lane(const DecoderBatch::State& st, int slot, Lane& lane,
@@ -734,8 +716,10 @@ void collect_slot_lane(const DecoderBatch::State& st, int slot, Lane& lane,
     if (lane.options.incremental_kv) {
         const int grow = lane.progress.position + std::max(pref, dec);
         lane.request->grow_kv(grow, lane.progress.position, s);
-        if (st.tp_driver && lane.peer_request)
-            st.tp_driver->grow_peer_kv(lane, grow, lane.progress.position);
+        if (st.tp != nullptr && lane.peer_request) {
+            const DeviceScope peer(st.tp->peer_device);
+            lane.peer_request->grow_kv(grow, lane.progress.position, st.tp->peer_stream);
+        }
     }
     res.decode = rem == 0;
     lanes.contains_mtp = lanes.contains_mtp || lane.draft != nullptr;
@@ -746,21 +730,77 @@ void collect_slot_lane(const DecoderBatch::State& st, int slot, Lane& lane,
         return;
     }
     res.mtp_boundary = res.decode && lane.draft != nullptr;
-    enqueue_lane_decode_or_single(st, lane, slot, lanes, res.decode, s, pref);
+    if (res.decode) {
+        if (lane.resident_prefix) {
+            if (st.tp != nullptr)
+                seed_lane_draft_if_behind(st, lane, lane.progress.last_token, s);
+            lane.prompt.push_back(lane.progress.last_token);
+            if (lane.draft && !lane.peer_draft && lane.draft->prefix < lane.progress.position) {
+                MtpRound tail{};
+                tail.draft = lane.draft.get();
+                tail.media = lane.media ? &lane.media_prefill : nullptr;
+                auto in = tail.draft_input(lane.progress.position - 1, lane.progress.last_token,
+                                           lane.request->work.normalized);
+                MtpDraftRequest::enqueue_wave(&in, 1, false, s);
+            }
+        }
+        lanes.packed_slots[slot] = lanes.count;
+        push_forward_lane(st, lane, lanes, false);
+    } else if (pref == 1) {
+        push_forward_lane(st, lane, lanes, true);
+    }
     if (pref == rem && (lane.options.max_new_tokens > 0 || lane.options.label_token_ids))
         lanes.scoring[slot] = lane.request.get();
 }
 
-void collect_step_lanes(const DecoderBatch::State& st, const Selection& selected,
-                        const PrefillRows& decode, const DecoderBatchStepStats& stats,
-                        Steps& results, StepLanes& lanes) {
-    auto* const s = st.execution.stream();
-    lanes.packed_slots.fill(-1);
-    for (int slot = 0; slot < st.options.max_lanes; ++slot) {
-        auto& active = st.storage->slots[slot];
-        if (selected[slot] && active && active->request)
-            collect_slot_lane(st, slot, *active, decode, stats, results[slot], lanes, s);
+struct DecodeRun {
+    std::array<Workspace*, decoder_batch_max_lanes> ready{};
+    std::uint64_t graphed = 0;
+};
+
+DecodeRun run_tp_forward_lanes(const DecoderBatch::State& st, StepLanes& lanes, bool use_graph,
+                               bool regular, cudaStream_t s) {
+    DecodeRun run{};
+    if (lanes.count != 0) {
+        if (st.model.forward_tp(*st.tp->peer, lanes.work.data(), lanes.peer_work.data(),
+                                lanes.count, s, st.tp->peer_stream, *st.tp->group,
+                                st.tp->partials[0], st.tp->partials[1], use_graph))
+            run.graphed = (std::uint64_t{1} << static_cast<unsigned>(lanes.count)) - 1;
+        if (regular && st.model.compute_eager_decode_logits(lanes.work.data(), lanes.count, s))
+            for (int i = 0; i < lanes.count; ++i)
+                run.ready[i] = &lanes.work[i].request->work;
     }
+    if (lanes.single_count != 0)
+        st.model.forward_tp(*st.tp->peer, lanes.single_prefill.data(), lanes.peer_single.data(),
+                            lanes.single_count, s, st.tp->peer_stream, *st.tp->group,
+                            st.tp->partials[0], st.tp->partials[1]);
+    return run;
+}
+
+DecodeRun run_forward_lanes(DecoderBatch::State& st, StepLanes& lanes, cudaStream_t s) {
+    const bool reg = lanes.count >= 1 && lanes.count <= decoder_batch_max_lanes;
+    bool cap = st.options.cuda_graphs;
+    for (int slot = 0; cap && slot < st.options.max_lanes; ++slot)
+        if (lanes.packed_slots[slot] >= 0)
+            cap = !require_present(st.storage->slots[slot]).options.eager;
+    if (st.tp != nullptr)
+        return run_tp_forward_lanes(st, lanes, cap && reg, reg, s);
+    DecodeRun run{};
+    if (lanes.count != 0) {
+        if (cap && reg &&
+            replay_decode_graph(st.model, st.execution, st.storage->decode_graphs,
+                                lanes.work.data(), lanes.count, s)) {
+            for (int i = 0; i < lanes.count; ++i) {
+                run.ready[i] = &require_present(st.storage->decode_graphs.scratch->work[i]);
+                run.graphed |= std::uint64_t{1} << static_cast<unsigned>(i);
+            }
+        } else {
+            st.model.forward(lanes.work.data(), lanes.count, s);
+        }
+    }
+    if (lanes.single_count != 0)
+        st.model.forward(lanes.single_prefill.data(), lanes.single_count, s);
+    return run;
 }
 
 bool enqueue_step_scores(DecoderBatch::State& st, const StepLanes& lanes, const DecodeRun& run,
@@ -770,14 +810,19 @@ bool enqueue_step_scores(DecoderBatch::State& st, const StepLanes& lanes, const 
         auto* req = lanes.scoring[slot];
         if (req == nullptr)
             continue;
-        auto& lane = require_opt(st.storage->slots[slot]);
+        auto& lane = require_present(st.storage->slots[slot]);
         const int idx = lane.restored_prompt ? -1 : lanes.packed_slots[slot];
         auto* ready = idx < 0 ? nullptr : run.ready[idx];
-        if (lane.options.label_token_ids)
-            st.model.enqueue_label_logits(*req, s);
-        else
-            score_lane(st, slot, lane, (ready != nullptr) ? *ready : req->work, ready != nullptr,
+        if (lane.options.label_token_ids) {
+            st.model.compute_prefill_logits(req->work, s);
+            auto& logits = req->memory.transfers().logits;
+            check(cudaMemcpyAsync(logits.data(), req->work.logits,
+                                  logits.size() * sizeof(logits[0]), cudaMemcpyDeviceToHost, s),
+                  "Read final prompt logits");
+        } else {
+            score_lane(st, slot, lane, ready != nullptr ? *ready : req->work, ready != nullptr,
                        results[slot].decode);
+        }
         scored = true;
         if (idx >= 0 && ((run.graphed >> static_cast<unsigned>(idx)) & 1U) != 0)
             stats.graph_slots |= std::uint32_t{1} << static_cast<unsigned>(slot);
@@ -789,15 +834,14 @@ void read_step_scores(const DecoderBatch::State& st, const StepLanes& lanes, Ste
     for (int slot = 0; slot < decoder_batch_max_lanes; ++slot) {
         if (lanes.scoring[slot] == nullptr)
             continue;
-        const auto& lane = require_opt(st.storage->slots[slot]);
+        const auto& lane = require_present(st.storage->slots[slot]);
         if (lane.options.label_token_ids) {
             collect_label_score(lane.request->memory.transfers().logits,
                                 *lane.options.label_token_ids, results[slot]);
             continue;
         }
         try {
-            const int top = lane.options.generated_top_logprobs;
-            if (top >= 0) {
+            if (const int top = lane.options.generated_top_logprobs; top >= 0) {
                 const auto& rb = st.logprob_readback[slot];
                 results[slot].generated_logprobs = collect_generated_logprobs(rb, top);
                 results[slot].token = rb.selected.token_id;
@@ -821,27 +865,14 @@ void submit_step(DecoderBatch::State& st, const Selection& selected, const Prefi
     StepLanes lanes;
     auto cps = st.prepare_prefill_checkpoints(stats.prefill_rows);
     const int max_rows = *std::max_element(stats.prefill_rows.begin(), stats.prefill_rows.end());
-    collect_step_lanes(st, selected, decode, stats, results, lanes);
-    contains_mtp = lanes.contains_mtp;
     auto* const s = st.execution.stream();
+    lanes.packed_slots.fill(-1);
+    for (int slot = 0; slot < st.options.max_lanes; ++slot)
+        if (auto& entry = st.storage->slots[slot]; selected[slot] && entry && entry->request)
+            collect_slot_lane(st, slot, *entry, decode, stats, results[slot], lanes, s);
+    contains_mtp = lanes.contains_mtp;
     try {
-        const bool reg = lanes.count >= 1 && lanes.count <= decoder_batch_max_lanes;
-        bool cap = st.options.cuda_graphs;
-        for (int slot = 0; cap && slot < st.options.max_lanes; ++slot)
-            if (lanes.packed_slots[slot] >= 0)
-                cap = !require_opt(st.storage->slots[slot]).options.eager;
-        DecodeRun run{};
-        if (st.tp_driver) {
-            st.tp_driver->forward_decode(lanes.work.data(), lanes.peer_work.data(), lanes.count, s,
-                                         reg, cap && reg, run);
-            st.tp_driver->forward_single(lanes.single_prefill.data(), lanes.peer_single.data(),
-                                         lanes.single_count, s);
-        } else {
-            run = run_decode_lanes(st.model, st.execution, st.storage->decode_graphs,
-                                   lanes.work.data(), lanes.count, cap, reg);
-            if (lanes.single_count != 0)
-                st.model.forward(lanes.single_prefill.data(), lanes.single_count, s);
-        }
+        const auto run = run_forward_lanes(st, lanes, s);
         if (max_rows != 0)
             run_prefill(st, stats.prefill_rows, stats, cps);
         const bool scored = enqueue_step_scores(st, lanes, run, results, stats, s);
@@ -849,14 +880,14 @@ void submit_step(DecoderBatch::State& st, const Selection& selected, const Prefi
         for (int next = 0; lanes.contains_mtp && next < st.options.max_lanes;)
             speculate_group(st, lanes.speculative, next, results, stats, groups);
         stats.sampling_workspace_bytes =
-            (st.sampling_workspace != nullptr) ? sampling_workspace_bytes() : 0;
+            st.sampling_workspace != nullptr ? sampling_workspace_bytes() : 0;
         if (stats.verification_lanes == 0 && (lanes.count != 0 || max_rows != 0 || scored))
             check(cudaStreamSynchronize(s), "Complete decoder batch step");
         read_step_scores(st, lanes, results);
         st.publish_resident_prefill(stats.prefill_rows, cps);
     } catch (...) {
         if (st.prefix_pool) {
-            if (st.tp_driver && !st.tp_driver->sync_peer_stream()) {
+            if (st.tp != nullptr && !st.sync_peer_stream()) {
                 st.prefix_pool->quarantine();
                 st.disable();
                 throw;
@@ -893,25 +924,9 @@ void finalize_step_lanes(DecoderBatch::State& st, const Selection& requested,
         if (res.token)
             res.finish_reason = active->progress.commit_single(active->options, *res.token);
         if (!std::exchange(active->restored_prompt, false))
-            active->progress.advance(std::max(1, rows));
+            active->progress.position += std::max(1, rows);
         if (active->options.score_prompt && active->remaining_prompt() == 0 && !res.decode)
             finish_prompt_logprobs(active->options, active->prompt_logprobs, res);
-    }
-}
-
-void retire_finished_lanes(const DecoderBatch::State& st, const Selection& requested,
-                           Steps& results) {
-    auto& slots = st.storage->slots;
-    for (int s = 0; s < st.options.max_lanes; ++s) {
-        auto& lane = slots[s];
-        auto& res = results[s];
-        if (!requested[s] || !lane || !res.finish_reason)
-            continue;
-        if (lane->resident_prefix && res.finish_reason != DecoderFinishReason::cancelled &&
-            lane->options.claim_completion && !lane->options.claim_completion())
-            res.finish_reason = DecoderFinishReason::cancelled;
-        st.retire(lane,
-                  lane->resident_prefix && res.finish_reason != DecoderFinishReason::cancelled);
     }
 }
 }
@@ -924,9 +939,10 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
         DeviceScope dev(model.device);
         auto& slots = storage->slots;
         for (int s = 0; s < options.max_lanes; ++s) {
-            if (!requested[s] || !slots[s])
+            auto& entry = slots[s];
+            if (!requested[s] || !entry)
                 continue;
-            auto& lane = require_opt(slots[s]);
+            auto& lane = *entry;
             if (lane.remaining_prompt() != 0 && lane.resident_prefix &&
                 lane.prefill_endpoint_count < 0)
                 plan_prefill_checkpoints(lane);
@@ -937,17 +953,27 @@ Steps DecoderBatch::State::advance(const Selection& requested, std::span<const i
         const auto plan = plan_step(
             *storage, std::span<const bool>(requested.data(), options.max_lanes), priority,
             options.max_num_batched_tokens, chunked,
-            (wide_mtp_limit >= wide_mtp_lanes || storage->verification_graph) ? &wide : nullptr,
+            wide_mtp_limit >= wide_mtp_lanes || storage->verification_graph ? &wide : nullptr,
             tp != nullptr);
         cur.prefill_rows = plan.prefill;
-        const auto live_before = (stats != nullptr) ? request_bytes(*storage) : 0;
+        const auto live_before = stats != nullptr ? request_bytes(*storage) : 0;
         const auto groups = prepare_wide_groups(*this, plan.decode, wide, contains_mtp);
         submit_step(*this, requested, plan.decode, results, cur, contains_mtp, groups);
         if (stats != nullptr)
             cur.peak_request_bytes =
                 std::max(live_before + cur.prefill_workspace_bytes, request_bytes(*storage));
         finalize_step_lanes(*this, requested, cur, results);
-        retire_finished_lanes(*this, requested, results);
+        for (int s = 0; s < options.max_lanes; ++s) {
+            auto& lane = slots[s];
+            auto& res = results[s];
+            if (!requested[s] || !lane || !res.finish_reason)
+                continue;
+            if (lane->resident_prefix && res.finish_reason != DecoderFinishReason::cancelled &&
+                lane->options.claim_completion && !lane->options.claim_completion())
+                res.finish_reason = DecoderFinishReason::cancelled;
+            retire(lane,
+                   lane->resident_prefix && res.finish_reason != DecoderFinishReason::cancelled);
+        }
         dev.restore();
         if (stats != nullptr) {
             for (int s = 0; s < options.max_lanes; ++s) {

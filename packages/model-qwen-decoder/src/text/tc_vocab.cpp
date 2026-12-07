@@ -1,12 +1,7 @@
-#include "sglang/text/mtp/tc_vocab.h"
-
 #include "sglang/decoder_internal.h"
 #include "sglang/text/decode_proj.h"
 #include "sglang/text/mtp/tc_vocab_launch.h"
 
-#include <algorithm>
-#include <array>
-#include <cstddef>
 #include <cstdio>
 #include <iterator>
 

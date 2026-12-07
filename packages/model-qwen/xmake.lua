@@ -29,14 +29,13 @@ target("sglang_checkpoint")
     model_archive()
     add_cflags("-fPIC", {force = true})
     add_deps("sglang_json")
-    add_files("src/checkpoint.cpp", "src/checkpoint_file.c",
-              "src/runtime/model/qwen_checkpoint.cpp", "src/runtime/model/qwen_text_model.cpp")
+    add_files("src/checkpoint.cpp", "src/checkpoint_file.c")
 target_end()
 
 target("sglang_media_preprocess")
     model_archive()
     add_cxxflags("-ffp-contract=off")
-    add_files("src/media_preprocess.cpp", "src/media_resize.cpp")
+    add_files("src/media_preprocess.cpp")
 target_end()
 
 target("sglang_model_qwen_media_identity")
@@ -49,9 +48,7 @@ target("sglang_model_qwen_text")
     model_archive()
     add_deps("sglang_model_qwen_options", "sglang_tokenizer", "sglang_media_preprocess")
     add_includedirs("../ops-qwen/include")
-    add_files("src/plugin/model_state.cpp", "src/plugin/model_text.cpp",
-              "src/plugin/model_output.cpp", "src/plugin/model_media.cpp",
-              "src/media/multimodal_prompt.cpp", "apps/server/qwen/*.cpp")
+    add_files("src/plugin/model_state.cpp", "apps/server/qwen/*.cpp")
 target_end()
 
 if not has_config("qwen") then
@@ -70,6 +67,6 @@ target("sglang-model-qwen")
     add_includedirs("../model-qwen-decoder/include", "../ops-qwen/include",
                     "../model-qwen-vision/include", "../execution-cuda/include",
                     "../parallel-runtime/include", "../sequence-cache/include")
-    add_files("src/plugin/model_runtime.cpp", "src/plugin/model_settings.cpp")
+    add_files("src/plugin/model_runtime.cpp")
     add_headerfiles("include/(sglang/model_api.h)", "include/(sglang/model_batch_api.h)")
 target_end()

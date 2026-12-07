@@ -12,63 +12,56 @@
 #include <utility>
 namespace sglang::deepseek_v41 {
 namespace {
-class MappedFile {
-  public:
+struct MappedFile {
+    char* data = nullptr;
+    size_t size = 0;
     explicit MappedFile(const std::filesystem::path& path) {
         auto* const f = std::fopen(path.c_str(), "rbe");
         if (f == nullptr)
             throw std::runtime_error("Cannot open checkpoint file: " + path.string());
         struct stat st{};
         const bool ok = fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
-        size_ = ok ? static_cast<size_t>(st.st_size) : 0;
-        void* const p =
-            ok ? mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fileno(f), 0) : MAP_FAILED;
+        size = ok ? static_cast<size_t>(st.st_size) : 0;
+        void* const p = ok ? mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fileno(f), 0) : MAP_FAILED;
         static_cast<void>(std::fclose(f));
         if (p == MAP_FAILED)
             throw std::runtime_error("Cannot map checkpoint file: " + path.string());
-        data_ = static_cast<char*>(p);
+        data = static_cast<char*>(p);
     }
     ~MappedFile() {
-        static_cast<void>(munmap(data_, size_));
+        static_cast<void>(munmap(data, size));
     }
     MappedFile(const MappedFile&) = delete;
     MappedFile& operator=(const MappedFile&) = delete;
     MappedFile(MappedFile&&) = delete;
     MappedFile& operator=(MappedFile&&) = delete;
     std::string_view bytes() const noexcept {
-        return {data_, size_};
+        return {data, size};
     }
-
-  private:
-    char* data_;
-    size_t size_;
 };
-class Digest {
-  public:
-    Digest() : state_(EVP_MD_CTX_new(), &EVP_MD_CTX_free) {
-        if (!state_ || EVP_DigestInit_ex(state_.get(), EVP_sha256(), nullptr) != 1)
+struct Digest {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> st{EVP_MD_CTX_new(), &EVP_MD_CTX_free};
+    Digest() {
+        if (!st || EVP_DigestInit_ex(st.get(), EVP_sha256(), nullptr) != 1)
             throw std::runtime_error("Initialize checkpoint identity");
     }
     void add(std::string_view v) {
-        if (EVP_DigestUpdate(state_.get(), v.data(), v.size()) != 1)
+        if (EVP_DigestUpdate(st.get(), v.data(), v.size()) != 1)
             throw std::runtime_error("Update checkpoint identity");
     }
     std::string finish() {
         std::array<unsigned char, 32> d{};
         unsigned int n = 0;
-        if (EVP_DigestFinal_ex(state_.get(), d.data(), &n) != 1 || n != d.size())
+        if (EVP_DigestFinal_ex(st.get(), d.data(), &n) != 1 || n != d.size())
             throw std::runtime_error("Finalize checkpoint identity");
         constexpr std::string_view hex = "0123456789abcdef";
-        std::string out(2 * d.size(), '\0');
+        std::string out(64, '\0');
         for (size_t i = 0; i < d.size(); ++i) {
             out[2 * i] = hex[d[i] >> 4];
             out[(2 * i) + 1] = hex[d[i] & 15];
         }
         return out;
     }
-
-  private:
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> state_;
 };
 const json::Object& obj(const json::Value& v) {
     if (const auto* r = v.object())
@@ -102,24 +95,20 @@ void validate_config(std::string_view raw) {
         num(v.at("max_image_tokens")) != vision::max_image_rows)
         throw std::invalid_argument("Incompatible DeepSeek-V4.1-Flash checkpoint config");
 }
-bool is_vision(std::string_view n) {
-    return n.starts_with("vision.") || n.starts_with("aligner.") || n == "image_start" ||
-           n == "image_newline" || n == "image_end";
-}
 using Shards = std::map<std::string, std::vector<std::string>, std::less<>>;
-Shards read_index(std::string_view raw, bool load_draft, bool vision_only) {
+Shards read_index(std::string_view raw, bool load_draft) {
     const auto idx = json::parse(raw);
     Shards shards;
     for (const auto& [n, s] : obj(obj(idx).at("weight_map"))) {
-        if (vision_only && !is_vision(n))
-            continue;
         const auto f = s.string().value_or("");
         if (!f.starts_with("model-") || !f.ends_with(".safetensors") ||
-            f.find('/') != std::basic_string_view<char, std::char_traits<char>>::npos)
+            f.find('/') != std::string_view::npos)
             throw std::invalid_argument("Invalid shard name in checkpoint index");
         auto& keys = shards[std::string(f)];
         if (n == "embed.weight" || n == "norm.weight" || n == "head.weight" ||
-            n.starts_with("layers.") || (load_draft && n.starts_with("mtp.")) || is_vision(n))
+            n.starts_with("layers.") || (load_draft && n.starts_with("mtp.")) ||
+            n.starts_with("vision.") || n.starts_with("aligner.") || n == "image_start" ||
+            n == "image_newline" || n == "image_end")
             keys.push_back(n);
     }
     if (shards.empty())
@@ -128,7 +117,7 @@ Shards read_index(std::string_view raw, bool load_draft, bool vision_only) {
 }
 struct Tensor {
     std::string_view dtype, data;
-    int32_t rows, cols;
+    int32_t rows = 0, cols = 0;
 };
 Tensor read_tensor(const json::Object& hdr, const std::string& name, std::string_view payload) {
     const auto& rec = obj(hdr.at(name));
@@ -162,10 +151,10 @@ int expert_index(std::string_view name) {
     if (at == std::string_view::npos)
         return -1;
     const auto s = name.substr(at + k.size());
-    const int lim = name.starts_with("mtp.") ? 128 : 384;
     int id = -1;
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), id);
-    if (ec != std::errc{} || end == s.data() + s.size() || *end != '.' || id < 0 || id >= lim)
+    if (ec != std::errc{} || end == s.data() + s.size() || *end != '.' || id < 0 ||
+        id >= (name.starts_with("mtp.") ? 128 : 384))
         throw std::invalid_argument("Invalid checkpoint expert: " + std::string(name));
     return id;
 }
@@ -235,87 +224,62 @@ template <size_t B> void transpose_tiles(std::string_view in, char* out) {
         for (size_t t = 0; t < g * gt; ++t)
             std::memcpy(out + r + (t * B), in.data() + r + ((((t % g) * gt) + (t / g)) * B), B);
 }
-struct PlannedPayload {
-    Tensor weight;
-    Tensor scales;
-    std::string_view data;
-    std::string_view scale_data;
-};
-Tensor read_quant_scales(const json::Object& hdr, const std::string& name, std::string_view payload,
-                         const Tensor& w, WeightFormat fmt) {
-    if (fmt != WeightFormat::mxfp4 && fmt != WeightFormat::mxfp8)
-        return {};
-    if (!name.ends_with(".weight"))
-        throw std::invalid_argument("Invalid quantized tensor name: " + name);
-    const Tensor sc = read_tensor(hdr, name.substr(0, name.size() - 7) + ".scale", payload);
-    const int cols = fmt == WeightFormat::mxfp4 ? w.cols * 2 : w.cols;
-    const int rows = fmt == WeightFormat::mxfp4 || name.ends_with(".engram.embed.weight")
-                         ? w.rows
-                         : (w.rows + 31) / 32;
-    if (sc.dtype != "U8" || sc.rows != rows || sc.cols != (cols + 31) / 32)
-        throw std::invalid_argument("Invalid quantized tensor scales: " + name);
-    return sc;
-}
-void validate_packed_expert(const std::string& name, const Tensor& w, int ex, WeightFormat fmt,
-                            int cols, const std::optional<PackedExpertCopy>& pk) {
-    if (!pk)
-        return;
-    const bool dn = pk->projection == ExpertProjection::down;
-    const auto expected_fmt = ex < 0 ? WeightFormat::mxfp8 : WeightFormat::mxfp4;
-    const int expected_rows = dn ? hidden_width : 2304;
-    const int expected_cols = dn ? 2304 : hidden_width;
-    if (fmt != expected_fmt || w.rows != expected_rows || cols != expected_cols)
-        throw std::invalid_argument("Invalid DeepSeek expert tensor: " + name);
-}
-void append_rank_plans(ShardTransfer& xfer, const std::string& name, const PlannedPayload& p,
-                       int owner, WeightFormat fmt, int cols,
-                       const std::optional<PackedExpertCopy>& pk, int rank_count) {
-    const bool eng = name.ends_with(".engram.embed.weight");
-    for (int r = 0; r < rank_count; ++r) {
-        if (owner >= 0 && owner != r)
-            continue;
-        size_t lo = 0;
-        auto hi = static_cast<size_t>(p.weight.rows);
-        if (eng) {
-            lo = size_t{static_cast<uint32_t>(p.weight.rows)} * r / dep_ranks;
-            hi = size_t{static_cast<uint32_t>(p.weight.rows)} * (r + 1) / dep_ranks;
-        }
-        auto& plan = xfer.ranks[r];
-        const auto d = eng ? slice_rows(p.weight, lo, hi) : p.data;
-        const auto s = eng ? slice_rows(p.scales, lo, hi) : p.scale_data;
-        const size_t off = pk ? 0 : alloc_off(plan.bytes, d.size());
-        const size_t soff = pk ? 0 : alloc_off(plan.bytes, s.size());
-        plan.tensors.emplace_back(name, d, s, off, soff, static_cast<int32_t>(hi - lo), cols, fmt,
-                                  pk);
-    }
-}
 void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string& name,
-                 std::string_view payload, int rank_count) {
+                 std::string_view payload) {
     if (name.ends_with(".scale") && hdr.contains(name.substr(0, name.size() - 6) + ".weight"))
         return;
     const Tensor w = read_tensor(hdr, name, payload);
     const auto fmt = weight_format(w.dtype, name);
-    const Tensor sc = read_quant_scales(hdr, name, payload, w, fmt);
-    PlannedPayload planned{w, sc, w.data, sc.data};
+    const int cols = fmt == WeightFormat::mxfp4 ? w.cols * 2 : w.cols;
+    Tensor sc{};
+    if (fmt == WeightFormat::mxfp4 || fmt == WeightFormat::mxfp8) {
+        if (!name.ends_with(".weight"))
+            throw std::invalid_argument("Invalid quantized tensor name: " + name);
+        sc = read_tensor(hdr, name.substr(0, name.size() - 7) + ".scale", payload);
+        const int srows = fmt == WeightFormat::mxfp4 || name.ends_with(".engram.embed.weight")
+                              ? w.rows
+                              : (w.rows + 31) / 32;
+        if (sc.dtype != "U8" || sc.rows != srows || sc.cols != (cols + 31) / 32)
+            throw std::invalid_argument("Invalid quantized tensor scales: " + name);
+    }
+    std::string_view data = w.data;
+    std::string_view scale_data = sc.data;
     if (name.starts_with("layers.") && name.ends_with(".attn.wo_a.weight")) {
         if (fmt != WeightFormat::mxfp8 || w.rows != 8192 || w.cols != 4096)
             throw std::invalid_argument("Invalid fused WO-A tensor: " + name);
-        auto buf =
-            std::make_unique_for_overwrite<char[]>(planned.data.size() + planned.scale_data.size());
-        auto* ps = buf.get() + planned.data.size();
-        transpose_tiles<32>(planned.data, buf.get());
-        transpose_tiles<1>(planned.scale_data, ps);
-        planned.data = {buf.get(), planned.data.size()};
-        planned.scale_data = {ps, planned.scale_data.size()};
+        auto buf = std::make_unique_for_overwrite<char[]>(data.size() + scale_data.size());
+        auto* ps = buf.get() + data.size();
+        transpose_tiles<32>(data, buf.get());
+        transpose_tiles<1>(scale_data, ps);
+        data = {buf.get(), data.size()};
+        scale_data = {ps, scale_data.size()};
         xfer.output_weights.push_back(std::move(buf));
     }
     const int ex = expert_index(name);
     const int exs = (name.starts_with("mtp.") ? 128 : 384) / dep_ranks;
     const auto pk = packed_expert(name, ex, exs);
+    if (pk) {
+        const bool dn = pk->projection == ExpertProjection::down;
+        if (fmt != (ex < 0 ? WeightFormat::mxfp8 : WeightFormat::mxfp4) ||
+            w.rows != (dn ? hidden_width : 2304) || cols != (dn ? 2304 : hidden_width))
+            throw std::invalid_argument("Invalid DeepSeek expert tensor: " + name);
+    }
     const int owner = ex < 0 ? -1 : ex / exs;
-    const int cols = fmt == WeightFormat::mxfp4 ? w.cols * 2 : w.cols;
-    validate_packed_expert(name, w, ex, fmt, cols, pk);
-    append_rank_plans(xfer, name, planned, owner, fmt, cols, pk, rank_count);
+    const bool eng = name.ends_with(".engram.embed.weight");
+    for (int r = 0; r < dep_ranks; ++r) {
+        if (owner >= 0 && owner != r)
+            continue;
+        const size_t lo = eng ? size_t{static_cast<uint32_t>(w.rows)} * r / dep_ranks : 0;
+        const size_t hi = eng ? size_t{static_cast<uint32_t>(w.rows)} * (r + 1) / dep_ranks
+                              : static_cast<size_t>(w.rows);
+        auto& plan = xfer.ranks[r];
+        const auto d = eng ? slice_rows(w, lo, hi) : data;
+        const auto s = eng ? slice_rows(sc, lo, hi) : scale_data;
+        const size_t off = pk ? 0 : alloc_off(plan.bytes, d.size());
+        const size_t soff = pk ? 0 : alloc_off(plan.bytes, s.size());
+        plan.tensors.emplace_back(name, d, s, off, soff, static_cast<int32_t>(hi - lo), cols, fmt,
+                                  pk);
+    }
 }
 template <typename Storage, typename Map>
 void upload_rank_plan(Storage& st, Map& tensors, DeviceBuffer& staging,
@@ -336,6 +300,8 @@ void upload_rank_plan(Storage& st, Map& tensors, DeviceBuffer& staging,
                                 c.scales);
             continue;
         }
+        if (base == nullptr)
+            throw std::logic_error("Missing checkpoint slab");
         auto* t = base + c.offset;
         auto* s = c.scales.empty() ? nullptr : base + c.scale_offset;
         check_cuda(cudaMemcpy(t, c.data.data(), c.data.size(), cudaMemcpyHostToDevice));
@@ -345,16 +311,6 @@ void upload_rank_plan(Storage& st, Map& tensors, DeviceBuffer& staging,
     }
     st.bytes += plan.bytes;
 }
-std::pair<std::string_view, std::string_view> split_shard(std::string_view f) {
-    if (f.size() < 8)
-        throw std::invalid_argument("Truncated checkpoint shard");
-    uint64_t len = 0;
-    for (unsigned int i = 0; i < 8; ++i)
-        len |= uint64_t{static_cast<uint8_t>(f[i])} << (i * 8);
-    if (len == 0 || len > f.size() - 8 || len > 100000000)
-        throw std::invalid_argument("Invalid checkpoint shard header length");
-    return {f.substr(0, 8 + len), f.substr(8 + len)};
-}
 }
 class WeightStorage {
   public:
@@ -363,11 +319,6 @@ class WeightStorage {
     std::vector<DeviceBuffer> slabs;
     std::map<std::string, MegaMoeWeights, std::less<>> packed;
 };
-RankWeights::RankWeights() : storage_(std::make_unique<WeightStorage>()) {
-}
-RankWeights::~RankWeights() = default;
-RankWeights::RankWeights(RankWeights&&) noexcept = default;
-RankWeights& RankWeights::operator=(RankWeights&&) noexcept = default;
 const Matrix& RankWeights::at(std::string_view name) const {
     if (const auto it = tensors_.find(name); it != tensors_.end())
         return it->second;
@@ -385,31 +336,31 @@ int RankWeights::device() const noexcept {
 }
 Checkpoint::Checkpoint(const std::filesystem::path& directory,
                        const std::array<int, dep_ranks>& devices, bool load_draft,
-                       SglangCapabilityV1 execution, double utilization)
-    : Checkpoint(directory, devices, load_draft, false, execution, utilization) {
-}
-RankWeights Checkpoint::load_vision(const std::filesystem::path& directory, int device,
-                                    SglangCapabilityV1 execution, double utilization) {
-    Checkpoint cp(directory, {device}, false, true, execution, utilization);
-    return std::move(cp.ranks_.front());
-}
-Checkpoint::Checkpoint(const std::filesystem::path& directory,
-                       const std::array<int, dep_ranks>& devices, bool load_draft, bool vision_only,
                        SglangCapabilityV1 execution, double utilization) {
     const MappedFile cfg(directory / "config.json");
     const MappedFile idx(directory / "model.safetensors.index.json");
     validate_config(cfg.bytes());
-    const auto shards = read_index(idx.bytes(), load_draft, vision_only);
-    const int rank_count = vision_only ? 1 : dep_ranks;
-    const DevicePools pools(execution, std::span(devices).first(rank_count), utilization);
+    const auto shards = read_index(idx.bytes(), load_draft);
+    const DevicePools pools(execution, devices, utilization);
     const DevicePoolScope scope(pools);
     std::array<DeviceBuffer, dep_ranks> staging;
     Digest digest;
-    for (int r = 0; r < rank_count; ++r)
+    for (int r = 0; r < dep_ranks; ++r) {
+        ranks_[r].storage_ = std::make_shared<WeightStorage>();
         ranks_[r].storage_->device = devices[r];
+    }
     for (const auto& [name, keys] : shards) {
         const MappedFile file(directory / name);
-        const auto [raw, payload] = split_shard(file.bytes());
+        const auto f = file.bytes();
+        if (f.size() < 8)
+            throw std::invalid_argument("Truncated checkpoint shard");
+        uint64_t len = 0;
+        for (unsigned int i = 0; i < 8; ++i)
+            len |= uint64_t{static_cast<uint8_t>(f[i])} << (i * 8);
+        if (len == 0 || len > f.size() - 8 || len > 100000000)
+            throw std::invalid_argument("Invalid checkpoint shard header length");
+        const auto raw = f.substr(0, 8 + len);
+        const auto payload = f.substr(8 + len);
         digest.add(name);
         digest.add({"\0", 1});
         digest.add(raw);
@@ -419,8 +370,8 @@ Checkpoint::Checkpoint(const std::filesystem::path& directory,
         const auto& hdr = obj(data);
         ShardTransfer xfer;
         for (const auto& key : keys)
-            plan_tensor(xfer, hdr, key, payload, rank_count);
-        for (int r = 0; r < rank_count; ++r)
+            plan_tensor(xfer, hdr, key, payload);
+        for (int r = 0; r < dep_ranks; ++r)
             upload_rank_plan(*ranks_[r].storage_, ranks_[r].tensors_, staging[r], xfer.ranks[r]);
     }
     identity_ = digest.finish();

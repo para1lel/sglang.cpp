@@ -4,17 +4,12 @@
 #include <utility>
 namespace sglang::deepseek_v41::vision {
 namespace {
-constexpr int tile_rows = 128;
-constexpr int key_tile = 128;
-constexpr int mma_depth = 16;
-constexpr int qkv_width = 3 * model_width;
-constexpr int tmem_columns = 256;
-constexpr int warp_size = 32;
+constexpr int tile_rows = 128, key_tile = 128, mma_depth = 16, qkv_width = 3 * model_width,
+              tmem_columns = 256, warp_size = 32;
 constexpr float scale_log2 = 0.125F * 1.4426950408889634F;
 using Word = uint32_t;
 struct alignas(128) Tile {
-    Bf16 query[tile_rows][head_width];
-    Bf16 kv[key_tile][head_width];
+    Bf16 query[tile_rows][head_width], kv[key_tile][head_width];
     uint64_t barrier;
     Word address;
 };
@@ -31,8 +26,8 @@ __device__ void stage(const Bf16* input, Bf16* dst, int valid) {
     for (Word i = threadIdx.x; i < tile_rows * packets; i += tile_rows) {
         const Word row = i / packets;
         const Word col = (i % packets) * items;
-        const Word swizzled = col ^ ((row % 8U) * items);
-        *reinterpret_cast<uint4*>(dst + (static_cast<size_t>(row) * head_width) + swizzled) =
+        *reinterpret_cast<uint4*>(dst + (static_cast<size_t>(row) * head_width) +
+                                  (col ^ ((row % 8U) * items))) =
             row < static_cast<Word>(valid)
                 ? *reinterpret_cast<const uint4*>(input + (static_cast<size_t>(row) * qkv_width) +
                                                   col)
@@ -40,32 +35,11 @@ __device__ void stage(const Bf16* input, Bf16* dst, int valid) {
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
-__device__ void issue_score(Tile& tile) {
-    constexpr Word inst = (8U << 24) | (16U << 17) | (1U << 10) | (1U << 7) | (1U << 4);
-    for (int col = 0; col < head_width; col += mma_depth)
+__device__ void commit_and_wait(Tile& tile, int phase, bool arrive) {
+    if (arrive)
         asm volatile(
-            "{ .reg .pred use_d; setp.ne.u32 use_d, %4, 0; "
-            "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, use_d; }" ::"r"(tile.address),
-            "l"(descriptor(&tile.query[0][col])), "l"(descriptor(&tile.kv[0][col])), "r"(inst),
-            "r"(col)
+            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(smem(&tile.barrier))
             : "memory");
-}
-__device__ void issue_value(Tile& tile, bool acc) {
-    constexpr Word inst = (8U << 24) | (8U << 17) | (1U << 16) | (1U << 10) | (1U << 7) | (1U << 4);
-    for (int row = 0; row < key_tile; row += mma_depth)
-        asm volatile("{ .reg .pred use_d; setp.ne.u32 use_d, %4, 0; "
-                     "tcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, use_d; }" ::"r"(
-                         tile.address + key_tile),
-                     "r"(tile.address + (row / 2)), "l"(descriptor(&tile.kv[row][0], true)),
-                     "r"(inst), "r"(static_cast<Word>(acc || row != 0))
-                     : "memory");
-}
-__device__ void commit(Tile& tile) {
-    asm volatile(
-        "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(smem(&tile.barrier))
-        : "memory");
-}
-__device__ void wait(Tile& tile, int phase) {
     asm volatile(
         "{ .reg .pred done; L_WAIT: "
         "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 done, [%0], %1; "
@@ -74,14 +48,12 @@ __device__ void wait(Tile& tile, int phase) {
         : "memory");
 }
 template <class Load, size_t N, size_t... I>
-__device__ void load(Word addr, Word (&data)[N],
-                     [[maybe_unused]] std::index_sequence<I...> indices) {
+__device__ void load(Word addr, Word (&data)[N], [[maybe_unused]] std::index_sequence<I...> seq) {
     Load::copy(addr, data[I]...);
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 }
 template <size_t... I>
-__device__ void store(Word addr, const Word* data,
-                      [[maybe_unused]] std::index_sequence<I...> indices) {
+__device__ void store(Word addr, const Word* data, [[maybe_unused]] std::index_sequence<I...> seq) {
     cute::SM100::TMEM::STORE::SM100_TMEM_STORE_32dp32b64x::copy(data[I]..., addr);
     asm volatile("tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;" ::: "memory");
 }
@@ -95,6 +67,7 @@ struct Mass {
 };
 __device__ float probabilities(Word addr, Mass& mass, int valid) {
     Word scores[key_tile];
+    Word packed[key_tile / 2];
     load<cute::SM100::TMEM::LOAD::SM100_TMEM_LOAD_32dp32b128x>(
         addr, scores, std::make_index_sequence<key_tile>{});
     float scaled[key_tile];
@@ -104,7 +77,6 @@ __device__ float probabilities(Word addr, Mass& mass, int valid) {
         scaled[i] = i < valid ? __uint_as_float(scores[i]) * scale_log2 : -1.0e8F;
         maximum = fmaxf(maximum, scaled[i]);
     }
-    Word packed[key_tile / 2];
 #pragma unroll
     for (int i = 0; i < key_tile; i += 2) {
         scaled[i] = exp2_approx(scaled[i] - maximum);
@@ -152,10 +124,16 @@ __global__ __launch_bounds__(tile_rows, 2) void attention_kernel(const Bf16* qkv
         stage(k, &tile.kv[0][0], valid);
         __syncthreads();
         if (tid == 0) {
-            issue_score(tile);
-            commit(tile);
+            constexpr Word inst = (8U << 24) | (16U << 17) | (1U << 10) | (1U << 7) | (1U << 4);
+            for (int col = 0; col < head_width; col += mma_depth)
+                asm volatile("{ .reg .pred use_d; setp.ne.u32 use_d, %4, 0; "
+                             "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, use_d; }" ::"r"(
+                                 tile.address),
+                             "l"(descriptor(&tile.query[0][col])),
+                             "l"(descriptor(&tile.kv[0][col])), "r"(inst), "r"(col)
+                             : "memory");
         }
-        wait(tile, 0);
+        commit_and_wait(tile, 0, tid == 0);
         stage(k + model_width, &tile.kv[0][0], valid);
         const float corr = probabilities(score_addr, mass, valid);
         if (key != 0 && __any_sync(0xffffffffU, static_cast<int>(corr != 1.0F)) != 0) {
@@ -169,10 +147,18 @@ __global__ __launch_bounds__(tile_rows, 2) void attention_kernel(const Bf16* qkv
         }
         __syncthreads();
         if (tid == 0) {
-            issue_value(tile, key != 0);
-            commit(tile);
+            constexpr Word inst =
+                (8U << 24) | (8U << 17) | (1U << 16) | (1U << 10) | (1U << 7) | (1U << 4);
+            for (int row = 0; row < key_tile; row += mma_depth)
+                asm volatile(
+                    "{ .reg .pred use_d; setp.ne.u32 use_d, %4, 0; "
+                    "tcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, use_d; }" ::"r"(
+                        tile.address + key_tile),
+                    "r"(tile.address + (row / 2)), "l"(descriptor(&tile.kv[row][0], true)),
+                    "r"(inst), "r"(static_cast<Word>(key != 0 || row != 0))
+                    : "memory");
         }
-        wait(tile, 1);
+        commit_and_wait(tile, 1, tid == 0);
     }
     Word vals[head_width];
     load<cute::SM100::TMEM::LOAD::SM100_TMEM_LOAD_32dp32b64x>(

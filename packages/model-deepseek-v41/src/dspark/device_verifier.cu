@@ -11,22 +11,16 @@ namespace sglang::deepseek_v41 {
 namespace {
 constexpr int32_t threads = 256;
 constexpr int32_t partitions = (vocabulary + threads - 1) / threads;
-constexpr int32_t norm_tile = 2048;
 using FloatRed = cub::BlockReduce<float, threads>;
 using MassRed = cub::BlockReduce<double, threads>;
 using TokRed = cub::BlockReduce<int32_t, threads>;
 using MassScan = cub::BlockScan<double, threads>;
-int32_t argmax_row(std::span<const float> row) {
-    return static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
-}
 std::vector<double> normalize_host(std::span<const float> logits) {
     const float mx = *std::max_element(logits.begin(), logits.end());
     std::vector<double> probs(logits.size());
     double mass = 0.0;
-    for (size_t i = 0; i < logits.size(); ++i) {
-        probs[i] = std::exp(static_cast<double>(logits[i]) - static_cast<double>(mx));
-        mass += probs[i];
-    }
+    for (size_t i = 0; i < logits.size(); ++i)
+        mass += (probs[i] = std::exp(static_cast<double>(logits[i]) - static_cast<double>(mx)));
     if (!std::isfinite(mass) || mass <= 0.0)
         throw std::runtime_error("DSpark verifier distribution has non-positive probability mass");
     for (double& p : probs)
@@ -35,12 +29,12 @@ std::vector<double> normalize_host(std::span<const float> logits) {
 }
 int32_t sample_host(std::span<const double> w, DraftRandom& random) {
     double mass = 0.0;
+    double cum = 0.0;
     for (const double v : w)
         mass += v;
     if (!std::isfinite(mass) || mass <= 0.0)
         throw std::runtime_error("DSpark verifier residual distribution has zero mass");
     const double cut = random.uniform() * mass;
-    double cum = 0.0;
     for (int32_t i = 0; i < static_cast<int32_t>(w.size()); ++i) {
         cum += w[i];
         if (w[i] > 0.0 && cum >= cut)
@@ -64,93 +58,52 @@ __device__ float* tgt_w(const DeviceVerification& w, int32_t off, int32_t step) 
     auto* l = (w.geometry != nullptr) ? w.geometry->target_logits : w.target_logits;
     return l + ((static_cast<int64_t>(off) + step) * vocabulary);
 }
-__device__ VerificationRow& norm_row(const DeviceVerification& w, int32_t lane, int32_t step) {
-    return w.rows[(lane * (draft_block_size + 1)) + step];
+__device__ double sanitize_positive(double v) {
+    return isfinite(v) && v > 0.0 ? v : 0.0;
 }
-__global__ void normalization_max(const DeviceVerification w) {
+__global__ void normalize_rows(const DeviceVerification w) {
     const auto lane = static_cast<int32_t>(blockIdx.x);
+    const auto step = static_cast<int32_t>(blockIdx.y);
     if (!active_lane(w, lane))
         return;
-    const auto step = static_cast<int32_t>(blockIdx.y);
-    const auto* t = tgt_w(w, w.items[lane].item.score_offset, step);
-    __shared__ FloatRed::TempStorage sc;
+    const auto& it = w.items[lane].item;
+    auto& row = w.rows[(lane * (draft_block_size + 1)) + step];
+    auto* t = tgt_w(w, it.score_offset, step);
+    const float* p = step < draft_block_size ? prop_w(w, it.proposal_row, step) : nullptr;
+    __shared__ union {
+        FloatRed::TempStorage f;
+        MassRed::TempStorage d;
+    } sc;
+    __shared__ double smx;
     float mx = -CUDART_INF_F;
     for (auto tok = static_cast<int32_t>(threadIdx.x); tok < vocabulary; tok += threads)
         mx = fmaxf(mx, t[tok]);
-    const float rmx = FloatRed(sc).Reduce(mx, cuda::maximum<>{});
+    const float rmx = FloatRed(sc.f).Reduce(mx, cuda::maximum<>{});
     if (threadIdx.x == 0)
-        norm_row(w, lane, step).target_mass = rmx;
-}
-template <bool Exp> __global__ void normalization_weights(const DeviceVerification w) {
-    const auto lane = static_cast<int32_t>(blockIdx.x);
-    if (!active_lane(w, lane))
-        return;
-    const auto step = static_cast<int32_t>(blockIdx.y);
-    const double mass = norm_row(w, lane, step).target_mass;
-    if constexpr (!Exp)
-        if (mass <= 0.0)
-            return;
-    auto* t = tgt_w(w, w.items[lane].item.score_offset, step);
-    const auto first = static_cast<int32_t>(blockIdx.z) * norm_tile;
-    const auto end = min(first + norm_tile, vocabulary);
-    for (int32_t tok = first + static_cast<int32_t>(threadIdx.x); tok < end; tok += threads) {
-        if constexpr (Exp)
-            t[tok] = static_cast<float>(exp(static_cast<double>(t[tok]) - mass));
-        else
-            t[tok] = static_cast<float>(t[tok] / mass);
-    }
-}
-__device__ double sanitize_positive(double value) {
-    return isfinite(value) && value > 0.0 ? value : 0.0;
-}
-template <bool Final> __global__ void normalization_mass(const DeviceVerification w) {
-    const auto lane = static_cast<int32_t>(blockIdx.x);
-    if (!active_lane(w, lane))
-        return;
-    const auto step = static_cast<int32_t>(blockIdx.y);
-    auto& row = norm_row(w, lane, step);
-    if (Final && row.target_mass <= 0.0)
-        return;
-    const auto& it = w.items[lane].item;
-    const auto* t = tgt_w(w, it.score_offset, step);
-    const float* p =
-        (!Final && step < draft_block_size) ? prop_w(w, it.proposal_row, step) : nullptr;
-    __shared__ MassRed::TempStorage sc;
+        smx = static_cast<double>(rmx);
+    __syncthreads();
     double sum = 0.0;
     double dsum = 0.0;
     for (auto tok = static_cast<int32_t>(threadIdx.x); tok < vocabulary; tok += threads) {
-        sum += t[tok];
+        const auto wt = static_cast<float>(exp(static_cast<double>(t[tok]) - smx));
+        t[tok] = wt;
+        sum += wt;
         if (p != nullptr)
             dsum += p[tok];
     }
-    const double mass = MassRed(sc).Sum(sum);
-    if constexpr (Final) {
-        if (threadIdx.x == 0)
-            row.target_mass = mass;
-        return;
-    }
-    __shared__ double norm;
-    if (threadIdx.x == 0) {
-        norm = sanitize_positive(mass);
-        row.target_mass = norm;
-        if (norm == 0.0)
-            row.proposal_inverse_mass = 0.0;
-    }
+    const double mass = MassRed(sc.d).Sum(sum);
     __syncthreads();
-    if (norm == 0.0)
-        return;
-    const double dmass = MassRed(sc).Sum(dsum);
+    const double dmass = (p != nullptr) ? MassRed(sc.d).Sum(dsum) : 0.0;
     if (threadIdx.x == 0) {
-        const double clean = sanitize_positive(dmass);
+        const double norm = sanitize_positive(mass);
+        row.target_mass = norm;
+        const double clean = norm > 0.0 ? sanitize_positive(dmass) : 0.0;
         row.proposal_inverse_mass = clean > 0.0 ? 1.0 / clean : 0.0;
     }
 }
 struct ResidualDist {
-    const float* target;
-    const float* proposal;
-    double t_inv;
-    double p_inv;
-    double prefix;
+    const float *target, *proposal;
+    double t_inv, p_inv, prefix;
 };
 __device__ double residual(const ResidualDist& d, int32_t tok) {
     return fmax(__dsub_rn(__dmul_rn(d.prefix, d.target[tok] * d.t_inv), d.proposal[tok] * d.p_inv),
@@ -178,8 +131,7 @@ __global__ void evaluate_prefix(const DeviceVerification w) {
             const double p = tgt_w(w, soff, s)[tok] * (1.0 / rows[s].target_mass);
             cap = fmin(cap * (p / q), 1.0);
         }
-        prefix = cap;
-        rows[len].prefix = cap;
+        prefix = rows[len].prefix = cap;
     }
     __syncthreads();
     const double u = in.uniform[len - 1];
@@ -204,10 +156,40 @@ __global__ void evaluate_prefix(const DeviceVerification w) {
         rows[len].accepted = denom == 0.0 || u <= mass / denom;
     }
 }
-__device__ int32_t draw_token(const ResidualDist& d, double u) {
+template <typename Row> __device__ int32_t accepted_steps(const Row* rows) {
+    int32_t acc = 0;
+    for (int32_t s = 0; s <= draft_block_size; ++s) {
+        if (rows[s].target_mass <= 0.0 ||
+            (s < draft_block_size && rows[s].proposal_inverse_mass <= 0.0))
+            return -1;
+        if (s > 0 && rows[s].accepted)
+            acc = s;
+    }
+    return acc;
+}
+__device__ double token_weight(const ResidualDist& d, int32_t tok) {
+    return d.proposal != nullptr ? residual(d, tok) : d.target[tok];
+}
+__global__ __launch_bounds__(threads) void select_token(const DeviceVerification w) {
+    const auto lane = static_cast<int32_t>(blockIdx.x);
     const auto tid = static_cast<int32_t>(threadIdx.x);
+    if (!active_lane(w, lane))
+        return;
     if (tid < 0 || tid >= threads)
         __builtin_unreachable();
+    const auto& in = w.items[lane];
+    const auto* rows = w.rows + (static_cast<int64_t>(lane) * (draft_block_size + 1));
+    if (tid == 0)
+        w.results[lane] = {{0, -1}, in.random};
+    const int32_t acc = accepted_steps(rows);
+    if (acc < 0)
+        return;
+    __syncthreads();
+    const auto& ch = rows[acc];
+    const ResidualDist d(tgt_w(w, in.item.score_offset, acc),
+                         acc < draft_block_size ? prop_w(w, in.item.proposal_row, acc) : nullptr,
+                         1.0 / ch.target_mass, ch.proposal_inverse_mass,
+                         acc == 0 ? 1.0 : ch.prefix);
     const int32_t first = tid * partitions;
     const int32_t end = min(first + partitions, vocabulary);
     __shared__ MassScan::TempStorage scan_sc;
@@ -215,56 +197,29 @@ __device__ int32_t draw_token(const ResidualDist& d, double u) {
     __shared__ double cuts[threads];
     __shared__ int32_t stripe;
     double sub = 0.0;
+    double cum = 0.0;
     for (int32_t tok = first; tok < end; ++tok)
-        sub += (d.proposal != nullptr) ? residual(d, tok) : d.target[tok];
+        sub += token_weight(d, tok);
     MassScan(scan_sc).InclusiveSum(sub, cuts[tid]);
     __syncthreads();
     const double mass = cuts[threads - 1];
-    const double thresh = fmin(u * mass, nextafter(mass, 0.0));
+    const double thresh = fmin(in.uniform[draft_block_size] * mass, nextafter(mass, 0.0));
     const int32_t win =
         TokRed(tok_sc).Reduce(sub > 0.0 && thresh < cuts[tid] ? tid : threads, cuda::minimum<>{});
     if (tid == 0)
         stripe = win;
     __syncthreads();
     if (tid != stripe)
-        return -1;
-    const double loc = fmin(thresh - (tid == 0 ? 0.0 : cuts[tid - 1]), nextafter(sub, 0.0));
-    double cum = 0.0;
-    for (int32_t tok = first; tok < end; ++tok) {
-        const double wt = (d.proposal != nullptr) ? residual(d, tok) : d.target[tok];
-        cum += wt;
-        if (wt > 0.0 && cum > loc)
-            return tok;
-    }
-    return -1;
-}
-__global__ __launch_bounds__(threads) void select_token(const DeviceVerification w) {
-    const auto lane = static_cast<int32_t>(blockIdx.x);
-    if (!active_lane(w, lane))
         return;
-    const auto& in = w.items[lane];
-    const auto* rows = w.rows + (static_cast<int64_t>(lane) * (draft_block_size + 1));
-    if (threadIdx.x == 0)
-        w.results[lane] = {{0, -1}, in.random};
-    int32_t acc = 0;
-    for (int32_t s = 0; s <= draft_block_size; ++s) {
-        if (rows[s].target_mass <= 0.0 ||
-            (s < draft_block_size && rows[s].proposal_inverse_mass <= 0.0))
+    const double loc = fmin(thresh - (tid == 0 ? 0.0 : cuts[tid - 1]), nextafter(sub, 0.0));
+    for (int32_t tok = first; tok < end; ++tok) {
+        const double wt = token_weight(d, tok);
+        cum += wt;
+        if (wt > 0.0 && cum > loc) {
+            w.results[lane] = {{acc, tok}, in.random};
             return;
-        if (s > 0 && rows[s].accepted)
-            acc = s;
+        }
     }
-    __syncthreads();
-    const auto& ch = rows[acc];
-    const ResidualDist d{
-        tgt_w(w, in.item.score_offset, acc),
-        acc < draft_block_size ? prop_w(w, in.item.proposal_row, acc) : nullptr,
-        1.0 / ch.target_mass,
-        ch.proposal_inverse_mass,
-        acc == 0 ? 1.0 : ch.prefix,
-    };
-    if (const int32_t tok = draw_token(d, in.uniform[draft_block_size]); tok >= 0)
-        w.results[lane] = {{acc, tok}, in.random};
 }
 }
 double DraftRandom::uniform() {
@@ -272,28 +227,6 @@ double DraftRandom::uniform() {
     v = (v ^ (v >> 30U)) * 0xbf58476d1ce4e5b9ULL;
     v = (v ^ (v >> 27U)) * 0x94d049bb133111ebULL;
     return static_cast<double>((v ^ (v >> 31U)) >> 11U) * (1.0 / 9007199254740992.0);
-}
-namespace {
-struct ResidualTarget {
-    std::span<const double> target;
-    std::span<const double> proposal;
-};
-double residual_mass(ResidualTarget dist, double pref) {
-    double mass = 0.0;
-    for (size_t v = 0; v < dist.target.size(); ++v)
-        mass += std::max((pref * dist.target[v]) - dist.proposal[v], 0.0);
-    return mass;
-}
-DraftCommit verify_greedy(const std::array<int32_t, draft_block_size>& draft_tokens,
-                          std::span<const float> target_rows, int32_t vocab) {
-    for (int32_t s = 0; s < draft_block_size; ++s) {
-        const auto slice = target_rows.subspan(static_cast<size_t>(s) * vocab, vocab);
-        if (const int32_t t = argmax_row(slice); t != draft_tokens[s])
-            return {s, t};
-    }
-    const auto tail = target_rows.subspan(static_cast<size_t>(draft_block_size) * vocab, vocab);
-    return {draft_block_size, argmax_row(tail)};
-}
 }
 int32_t DraftCommit::target_rows_to_commit() const noexcept {
     return accepted + 1;
@@ -304,8 +237,15 @@ DraftCommit verify_draft(const std::array<int32_t, draft_block_size>& draft_toke
                          int32_t vocab, bool greedy, DraftRandom& random) {
     if (vocab <= 0 || target_rows.size() != static_cast<size_t>(draft_block_size + 1) * vocab)
         throw std::invalid_argument("DSpark verifier received mismatched target logit rows");
-    if (greedy)
-        return verify_greedy(draft_tokens, target_rows, vocab);
+    if (greedy) {
+        for (int32_t s = 0; s <= draft_block_size; ++s) {
+            const auto row = target_rows.subspan(static_cast<size_t>(s) * vocab, vocab);
+            const auto t =
+                static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+            if (s == draft_block_size || t != draft_tokens[s])
+                return {s, t};
+        }
+    }
     std::array<std::vector<double>, draft_block_size + 1> tgt;
     std::array<std::vector<double>, draft_block_size> prop;
     for (int32_t s = 0; s <= draft_block_size; ++s)
@@ -324,16 +264,12 @@ DraftCommit verify_draft(const std::array<int32_t, draft_block_size>& draft_toke
             throw std::invalid_argument("DSpark draft token out of vocabulary range");
         pref = std::min(pref * (tgt[len - 1][tok] / prop[len - 1][tok]), 1.0);
         const double u = random.uniform();
-        if (len == draft_block_size) {
-            if (u <= pref) {
-                acc = draft_block_size;
-                acc_pref = pref;
-            }
-            continue;
-        }
-        const double mass = residual_mass({tgt[len], prop[len]}, pref);
+        double mass = 0.0;
+        if (len < draft_block_size)
+            for (int32_t v = 0; v < vocab; ++v)
+                mass += std::max((pref * tgt[len][v]) - prop[len][v], 0.0);
         const double denom = mass + (1.0 - pref);
-        if (denom == 0.0 || u <= mass / denom) {
+        if (len == draft_block_size ? u <= pref : (denom == 0.0 || u <= mass / denom)) {
             acc = len;
             acc_pref = pref;
         }
@@ -347,13 +283,7 @@ DraftCommit verify_draft(const std::array<int32_t, draft_block_size>& draft_toke
 }
 cudaError_t draft_verify_device(const DeviceVerification& w, int32_t count, cudaStream_t stream) {
     const auto blks = static_cast<uint32_t>(count);
-    const dim3 rows(blks, draft_block_size + 1);
-    const dim3 tiles(blks, draft_block_size + 1, (vocabulary + norm_tile - 1) / norm_tile);
-    normalization_max<<<rows, threads, 0, stream>>>(w);
-    normalization_weights<true><<<tiles, threads, 0, stream>>>(w);
-    normalization_mass<false><<<rows, threads, 0, stream>>>(w);
-    normalization_weights<false><<<tiles, threads, 0, stream>>>(w);
-    normalization_mass<true><<<rows, threads, 0, stream>>>(w);
+    normalize_rows<<<dim3(blks, draft_block_size + 1), threads, 0, stream>>>(w);
     if (const auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
     evaluate_prefix<<<dim3(blks, draft_block_size), threads, 0, stream>>>(w);

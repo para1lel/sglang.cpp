@@ -5,15 +5,13 @@
 namespace sglang::deepseek_v41 {
 namespace {
 constexpr size_t draft_buckets = 6;
-constexpr int32_t draft_noise = 128799;
+constexpr int32_t draft_noise = 128799, head_seg = detail::draft_layers, sample_seg = head_seg + 1;
 constexpr float sm_scale = 0.0441941738F;
-constexpr int32_t head_seg = detail::draft_layers;
-constexpr int32_t sample_seg = head_seg + 1;
 static_assert(draft_output_width + (draft_output_width / 32) <=
-              bf16_bytes * query_heads * head_width);
-static_assert((draft_output_groups * draft_output_reduction) +
-                  ((draft_output_groups * draft_output_reduction) / 32) <=
-              bf16_bytes * query_heads * head_width);
+                  bf16_bytes * query_heads * head_width &&
+              (draft_output_groups * draft_output_reduction) +
+                      ((draft_output_groups * draft_output_reduction) / 32) <=
+                  bf16_bytes * query_heads * head_width);
 template <class T> T* as(const DeviceBuffer& b) {
     return static_cast<T*>(b.data());
 }
@@ -23,31 +21,19 @@ template <class... Bs> size_t total_bytes(const Bs&... bs) noexcept {
 template <class T> void upload(DeviceBuffer& d, const std::vector<T>& h, cudaStream_t s) {
     copy_h2d(d.data(), h.size() * sizeof(T), h.data(), s);
 }
-void reserve_many(int dev, std::initializer_list<std::pair<DeviceBuffer*, size_t>> list) {
-    for (const auto& [b, n] : list)
-        b->reserve(dev, n);
-}
 template <class T> struct Pinned {
-    Pinned() = default;
-    ~Pinned() {
-        if (ptr != nullptr)
-            static_cast<void>(cudaFreeHost(ptr));
-    }
-    Pinned(const Pinned&) = delete;
-    Pinned& operator=(const Pinned&) = delete;
-    Pinned(Pinned&&) = delete;
-    Pinned& operator=(Pinned&&) = delete;
     void reserve(size_t n) {
         if (n <= cap)
             return;
         T* p = nullptr;
         check_cuda(cudaMallocHost(reinterpret_cast<void**>(&p), n * sizeof(T)));
-        if (ptr != nullptr)
-            static_cast<void>(cudaFreeHost(ptr));
-        ptr = p;
+        buf = {p, [](T* x) { static_cast<void>(cudaFreeHost(x)); }};
         cap = n;
     }
-    T* ptr = nullptr;
+    T* get() const noexcept {
+        return buf.get();
+    }
+    std::shared_ptr<T> buf;
     size_t cap = 0;
 };
 struct DraftStage {
@@ -71,15 +57,15 @@ struct ContextRange {
 };
 struct DraftGraphBucket {
     int32_t lanes = 0;
-    std::array<std::unique_ptr<DraftGraphSwitch>, head_seg + 1> compute;
     std::array<std::unique_ptr<DecodeGraph>, sample_seg + 1> proposal;
+    std::array<bool, head_seg + 1> switched{};
     std::unique_ptr<DecodeGraph> verification;
 };
 }
 struct DraftModelState {
     DraftModelState(const RankWeights& w, FfnWorkspace& ws, int32_t rank, cudaStream_t s,
                     size_t lanes)
-        : dev(w.device()), stream(s), ffn(ws), embed(w.at("embed.weight")),
+        : dev(w.device()), stream(s), ffn(&ws), embed(w.at("embed.weight")),
           head(w.at("head.weight")), main_proj(w.at("mtp.0.main_proj.weight")),
           main_norm(w.at("mtp.0.main_norm.weight")), head_norm(w.at("mtp.2.norm.weight")),
           mk_embed(w.at("mtp.2.markov_head.embed.weight")),
@@ -98,58 +84,37 @@ struct DraftModelState {
     }
     void reserve_ctx(size_t n) {
         constexpr size_t jw = static_cast<size_t>(detail::draft_layers) * hidden_width;
-        reserve_many(dev, {
-                              {&cj, n * jw * 2},
-                              {&cp, n * hidden_width * 2},
-                              {&ckv, n * head_width * 2},
-                              {&cpos, n * 4},
-                              {&cslot, n * 8},
-                              {&cq, n * (jw + (jw / 32) + 64)},
-                          });
+        cj.reserve(dev, n * jw * 2), cp.reserve(dev, n * hidden_width * 2);
+        ckv.reserve(dev, n * head_width * 2), cpos.reserve(dev, n * 4);
+        cslot.reserve(dev, n * 8), cq.reserve(dev, n * (jw + (jw / 32) + 64));
     }
     void reserve_wave(size_t reqs) {
         const size_t n = reqs * draft_block_size;
         const size_t hb = n * hidden_width * 2;
-        reserve_many(dev, {
-                              {&w_dr, reqs * sizeof(DraftDraws)},
-                              {&w_an, reqs * 4},
-                              {&w_id, n * 4},
-                              {&w_pos, n * 4},
-                              {&w_sp, n * sizeof(QuerySpan)},
-                              {&w_ho, n * 4},
-                              {&w_pr, n * 4},
-                              {&w_in, hb},
-                              {&w_out, hb},
-                              {&w_res, hb * hc_streams},
-                              {&w_pre, n * hc_coefficients * 4},
-                              {&w_mix, n * hc_coefficients * 4},
-                              {&w_ql, n * query_rank * 2},
-                              {&w_q, n * query_heads * head_width * 2},
-                              {&w_at, n * query_heads * head_width * 2},
-                              {&w_kv, n * head_width * 2},
-                              {&w_pk, n * swa_row_bytes},
-                              {&w_go, n * draft_output_width * 2},
-                              {&w_pb, n * vocabulary * 4},
-                          });
+        const auto res = [&](DeviceBuffer& b, size_t sz) { b.reserve(dev, sz); };
+        res(w_dr, reqs * sizeof(DraftDraws)), res(w_an, reqs * 4), res(w_id, n * 4);
+        res(w_pos, n * 4), res(w_sp, n * sizeof(QuerySpan)), res(w_ho, n * 4), res(w_pr, n * 4);
+        res(w_in, hb), res(w_out, hb), res(w_res, hb * hc_streams);
+        res(w_pre, n * hc_coefficients * 4), res(w_mix, n * hc_coefficients * 4);
+        res(w_ql, n * query_rank * 2), res(w_q, n * query_heads * head_width * 2);
+        res(w_at, n * query_heads * head_width * 2), res(w_kv, n * head_width * 2);
+        res(w_pk, n * swa_row_bytes), res(w_go, n * draft_output_width * 2);
+        res(w_pb, n * vocabulary * 4);
     }
     void reserve_ver(size_t n) {
-        reserve_many(dev, {
-                              {&v_it, n * sizeof(VerificationDraws)},
-                              {&v_rw, n * (draft_block_size + 1) * sizeof(VerificationRow)},
-                              {&v_rs, n * sizeof(DraftVerificationResult)},
-                          });
-        vh_it.reserve(n);
-        vh_rs.reserve(n);
+        v_it.reserve(dev, n * sizeof(VerificationDraws));
+        v_rw.reserve(dev, n * (draft_block_size + 1) * sizeof(VerificationRow));
+        v_rs.reserve(dev, n * sizeof(DraftVerificationResult));
+        vh_it.reserve(n), vh_rs.reserve(n);
     }
     void record_block(std::span<const DraftContext> list, size_t total) {
         reserve_ctx(std::max(static_cast<size_t>(draft_window), total));
         size_t off = 0;
-        for (const auto& [taps, lane, first, count] : list) {
+        for (const auto& it : list) {
             check_cuda(draft_context_inputs(
-                taps[0], taps[1], taps[2],
-                as<uint16_t>(cj) + (off * detail::draft_layers * hidden_width),
-                as<int32_t>(cpos) + off, as<int64_t>(cslot) + off, lane, first, count, stream));
-            off += count;
+                it, as<uint16_t>(cj) + (off * detail::draft_layers * hidden_width),
+                as<int32_t>(cpos) + off, as<int64_t>(cslot) + off, stream));
+            off += it.count;
         }
         const auto n = static_cast<int32_t>(total);
         auto* const p = as<uint8_t>(cq);
@@ -184,20 +149,13 @@ struct DraftModelState {
         if (reqs.size() > ctx.size())
             throw std::invalid_argument("too many requests for the DSpark rank");
         const auto n = static_cast<int32_t>(reqs.size());
-        rows = n * draft_block_size;
-        result.resize(n);
-        dev_cnt = 0;
-        ver_cnt = 0;
-        fb_ids.clear();
-        fb_rows.assign(n, -1);
+        rows = n * draft_block_size, dev_cnt = ver_cnt = 0;
+        result.resize(n), fb_ids.clear(), fb_rows.assign(n, -1);
         if (n == 0)
             return;
         std::ranges::fill(used, uint8_t{0});
-        draws.resize(n);
-        anchors.resize(n);
-        positions.resize(rows);
-        spans.resize(rows);
-        head_order.resize(rows);
+        draws.resize(n), anchors.resize(n), positions.resize(rows), spans.resize(rows),
+            head_order.resize(rows);
         for (int32_t r = 0; r < n; ++r) {
             const auto& it = reqs[r];
             const auto& av = ctx.at(it.lane);
@@ -209,42 +167,26 @@ struct DraftModelState {
                 it.anchor < 0 || it.anchor >= vocabulary ||
                 (it.device_verify && it.temperature != 1.0) || !ok)
                 throw std::invalid_argument("invalid DSpark draft request or missing taps");
-            used[it.lane] = 1;
-            anchors[r] = it.anchor;
-            result[r].random = it.random;
+            used[it.lane] = 1, anchors[r] = it.anchor, result[r].random = it.random;
             draws[r] = {it.temperature, {}};
             if (it.temperature > 0.0) {
-                if (it.device_verify) {
+                if (it.device_verify)
                     ++dev_cnt;
-                } else {
-                    fb_rows[r] = static_cast<int32_t>(fb_ids.size());
-                    fb_ids.push_back(r);
-                }
+                else
+                    fb_rows[r] = static_cast<int32_t>(fb_ids.size()), fb_ids.push_back(r);
                 for (auto& u : draws[r].uniform)
                     u = result[r].random.uniform();
             }
             const int32_t blk = r * draft_block_size;
-            const QuerySpan sp{
-                static_cast<int64_t>(it.lane) * draft_window,
-                blk,
-                draft_window,
-                av.first,
-                it.anchor_position + draft_block_size,
-                it.anchor_position,
-                -1,
-                0,
-                SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL,
-            };
-            for (int32_t s = 0; s < draft_block_size; ++s) {
-                positions[blk + s] = it.anchor_position + s;
-                spans[blk + s] = sp;
-                head_order[(static_cast<size_t>(s) * n) + r] = blk + s;
-            }
+            const QuerySpan sp(static_cast<int64_t>(it.lane) * draft_window, blk, draft_window,
+                               av.first, it.anchor_position + draft_block_size, it.anchor_position,
+                               -1, 0, SGLANG_DEEPSEEK_V41_ATTENTION_PREFILL);
+            for (int32_t s = 0; s < draft_block_size; ++s)
+                positions[blk + s] = it.anchor_position + s, spans[blk + s] = sp,
+                                head_order[(static_cast<size_t>(s) * n) + r] = blk + s;
         }
-        reserve_wave(n);
-        prop_ids.reserve(rows);
-        probs.reserve(fb_ids.size() * draft_block_size * vocabulary);
-        reserve_ver(dev_cnt);
+        reserve_wave(n), prop_ids.reserve(rows);
+        probs.reserve(fb_ids.size() * draft_block_size * vocabulary), reserve_ver(dev_cnt);
     }
     void attend(int32_t l) {
         const auto& st = stages[l];
@@ -301,32 +243,23 @@ struct DraftModelState {
             gather_rows(w_out.data(), as<int32_t>(w_ho), w_in.data(), rows, hidden_width, stream));
         check_cuda(linear_bf16(w_in.data(), head, as<float>(w_pb), rows, Scalar::fp32, stream));
     }
-    void submit_markov() const {
-        const int32_t n = rows / draft_block_size;
-        const auto* prev = as<int32_t>(w_an);
-        for (int32_t s = 0; s < draft_block_size; ++s) {
-            const size_t off = static_cast<size_t>(s) * n;
-            auto* out = as<float>(w_pb) + (off * vocabulary);
-            auto* toks = as<int32_t>(w_pr) + off;
-            check_cuda(draft_markov(out, prev, {mk_embed.data, mk_head.data}, n, stream));
-            check_cuda(draft_sample(out, n, as<DraftDraws>(w_dr), toks, w_out.data(), s, stream));
-            prev = toks;
-        }
+    DraftSamplingBatch sample_batch(const int32_t* active) const {
+        return DraftSamplingBatch(as<float>(w_pb), as<int32_t>(w_an), as<DraftDraws>(w_dr),
+                                  as<int32_t>(w_pr), w_out.data(), active,
+                                  {mk_embed.data, mk_head.data});
     }
     void read_proposals() const {
         const auto n = static_cast<size_t>(rows / draft_block_size);
         const size_t rb = static_cast<size_t>(vocabulary) * 4;
-        for (size_t b = 0; b < fb_ids.size();) {
-            size_t e = b + 1;
-            while (e < fb_ids.size() && fb_ids[e] == fb_ids[e - 1] + 1)
-                ++e;
+        for (size_t b = 0, e = 0; b < fb_ids.size(); b = e) {
+            for (e = b + 1; e < fb_ids.size() && fb_ids[e] == fb_ids[e - 1] + 1; ++e) {
+            }
             check_cuda(cudaMemcpy2DAsync(
-                probs.ptr + (b * vocabulary), fb_ids.size() * rb,
+                probs.get() + (b * vocabulary), fb_ids.size() * rb,
                 as<float>(w_pb) + (static_cast<size_t>(fb_ids[b]) * vocabulary), n * rb,
                 (e - b) * rb, draft_block_size, cudaMemcpyDeviceToHost, stream));
-            b = e;
         }
-        copy_d2h(prop_ids.ptr, static_cast<size_t>(rows) * 4, w_pr.data(), stream);
+        copy_d2h(prop_ids.get(), static_cast<size_t>(rows) * 4, w_pr.data(), stream);
     }
     void submit_layer(int32_t l) {
         if (l == 0) {
@@ -350,21 +283,16 @@ struct DraftModelState {
     bool launch_prop(int32_t seg) const {
         const auto n = rows / draft_block_size;
         const auto* b = use_graphs ? pick_bucket(n) : nullptr;
-        if (b == nullptr)
+        if (b == nullptr || b->proposal[seg] == nullptr)
             return false;
-        if (seg < sample_seg && b->compute[seg] != nullptr) {
-            b->compute[seg]->launch();
-            return true;
-        }
-        const auto& g = b->proposal[seg];
-        if (g == nullptr || (seg != sample_seg && b->lanes != n))
+        if (seg != sample_seg && !b->switched[seg] && b->lanes != n)
             return false;
-        g->launch();
+        b->proposal[seg]->launch();
         return true;
     }
-    DeviceVerification ver_batch(float* target_logits) const {
+    DeviceVerification ver_batch() const {
         return {
-            target_logits,
+            nullptr,
             as<float>(w_pb),
             as<int32_t>(w_pr),
             as<VerificationDraws>(v_it),
@@ -377,22 +305,12 @@ struct DraftModelState {
         const auto cap = static_cast<int32_t>(ctx.size());
         if (cap == 0 || active_lanes.data() != nullptr)
             return;
-        reserve_wave(cap);
-        reserve_ver(cap);
-        active_lanes.reserve(dev, sizeof(host_active));
-        ver_geom.reserve(dev, sizeof(host_geom));
-        const DraftSamplingBatch sample{
-            as<float>(w_pb),
-            as<int32_t>(w_an),
-            as<DraftDraws>(w_dr),
-            as<int32_t>(w_pr),
-            w_out.data(),
-            as<int32_t>(active_lanes),
-            {mk_embed.data, mk_head.data},
-        };
-        auto verify = ver_batch(nullptr);
+        reserve_wave(cap), reserve_ver(cap);
+        active_lanes.reserve(dev, sizeof(host_active)), ver_geom.reserve(dev, sizeof(host_geom));
+        const auto sample = sample_batch(as<int32_t>(active_lanes));
+        auto verify = ver_batch();
         verify.geometry = as<VerificationGeometry>(ver_geom);
-        const auto cap_g = [&](const std::function<void()>& fn) -> std::unique_ptr<DecodeGraph> {
+        const auto cap_g = [&](const std::function<void()>& fn) {
             auto g = std::make_unique<DecodeGraph>(dev, stream);
             return g->capture(fn) ? std::move(g) : nullptr;
         };
@@ -407,9 +325,9 @@ struct DraftModelState {
                     seg == head_seg ? submit_head() : submit_layer(seg);
                 };
                 if (first < lanes) {
-                    auto g = std::make_unique<DraftGraphSwitch>(dev, stream);
-                    if (g->capture(as<int32_t>(active_lanes), first, lanes, fn)) {
-                        b.compute[seg] = std::move(g);
+                    auto g = std::make_unique<DecodeGraph>(dev, stream);
+                    if (g->capture_switch(as<int32_t>(active_lanes), first, lanes, fn)) {
+                        b.proposal[seg] = std::move(g), b.switched[seg] = true;
                         continue;
                     }
                 }
@@ -420,14 +338,42 @@ struct DraftModelState {
             b.verification = cap_g([&] { check_cuda(draft_verify_device(verify, lanes, stream)); });
             if (lanes == cap)
                 break;
-            first = lanes + 1;
-            lanes = std::min(lanes * 2, cap);
+            first = lanes + 1, lanes = std::min(lanes * 2, cap);
         }
         rows = saved;
     }
+    bool prepare_upload(std::span<const DraftRequest> req, bool cuda_graphs) {
+        const DeviceGuard guard(dev);
+        prepare(req);
+        use_graphs = cuda_graphs && active_lanes.data() != nullptr;
+        if (rows <= 0)
+            return false;
+        if (use_graphs)
+            host_active = rows / draft_block_size,
+            copy_h2d(active_lanes.data(), sizeof(host_active), &host_active, stream);
+        upload(w_dr, draws, stream), upload(w_an, anchors, stream),
+            upload(w_pos, positions, stream);
+        upload(w_sp, spans, stream), upload(w_ho, head_order, stream);
+        return true;
+    }
+    std::vector<DraftTokens> collect_proposals() {
+        if (rows <= 0)
+            return result;
+        const DeviceGuard guard(dev);
+        check_cuda(cudaStreamSynchronize(stream));
+        const int32_t n = rows / draft_block_size;
+        for (int32_t k = 0; k < draft_block_size; ++k)
+            for (int32_t i = 0; i < n; ++i) {
+                const int32_t t = prop_ids.get()[(static_cast<size_t>(k) * n) + i];
+                if (t < 0 || t >= vocabulary)
+                    throw std::runtime_error("DSpark produced an invalid proposal token");
+                result[i].tokens[k] = t;
+            }
+        return result;
+    }
     int32_t dev;
     cudaStream_t stream;
-    FfnWorkspace& ffn;
+    FfnWorkspace* ffn;
     const MegaMoeWorkspace* mega_ffn = nullptr;
     Matrix embed, head, main_proj, main_norm, head_norm, mk_embed, mk_head;
     std::array<DraftStage, detail::draft_layers> stages;
@@ -444,51 +390,16 @@ struct DraftModelState {
     std::vector<int32_t> anchors, positions, head_order, fb_ids, fb_rows;
     std::vector<QuerySpan> spans;
     std::vector<DraftTokens> result;
-    bool prepare_upload(std::span<const DraftRequest> req, bool cuda_graphs) {
-        const DeviceGuard guard(dev);
-        prepare(req);
-        use_graphs = cuda_graphs && active_lanes.data() != nullptr;
-        if (rows <= 0)
-            return false;
-        if (use_graphs) {
-            host_active = rows / draft_block_size;
-            copy_h2d(active_lanes.data(), sizeof(host_active), &host_active, stream);
-        }
-        upload(w_dr, draws, stream);
-        upload(w_an, anchors, stream);
-        upload(w_pos, positions, stream);
-        upload(w_sp, spans, stream);
-        upload(w_ho, head_order, stream);
-        return true;
-    }
-    std::vector<DraftTokens> collect_proposals() {
-        if (rows <= 0)
-            return result;
-        const DeviceGuard guard(dev);
-        check_cuda(cudaStreamSynchronize(stream));
-        const int32_t n = rows / draft_block_size;
-        for (int32_t k = 0; k < draft_block_size; ++k)
-            for (int32_t i = 0; i < n; ++i) {
-                const int32_t t = prop_ids.ptr[(static_cast<size_t>(k) * n) + i];
-                if (t < 0 || t >= vocabulary)
-                    throw std::runtime_error("DSpark produced an invalid proposal token");
-                result[i].tokens[k] = t;
-            }
-        return result;
-    }
     size_t dev_cnt = 0, ver_cnt = 0;
     int32_t rows = 0, host_active = 0;
     VerificationGeometry host_geom{};
     std::array<DraftGraphBucket, draft_buckets> buckets{};
     bool use_graphs = false;
 };
-DraftModel::DraftModel(const RankWeights& w, DraftPlacement placement, cudaStream_t s,
-                       FfnWorkspace& ffn) {
-    const DeviceGuard guard(placement.device);
-    state_ = std::make_unique<DraftModelState>(w, ffn, placement.rank, s,
-                                               static_cast<size_t>(placement.lanes));
+DraftModel::DraftModel(const RankWeights& w, DraftPlacement pl, cudaStream_t s, FfnWorkspace& ffn) {
+    const DeviceGuard guard(pl.device);
+    state_ = std::make_shared<DraftModelState>(w, ffn, pl.rank, s, static_cast<size_t>(pl.lanes));
 }
-DraftModel::~DraftModel() = default;
 void DraftModel::reset(int32_t lane) {
     state_->ctx.at(lane) = {};
 }
@@ -512,12 +423,10 @@ void DraftModel::record_context(std::span<const DraftContext> list) {
             it.first > max_positions - it.count ||
             (rec.end >= 0 && rec.end != it.first && it.count < draft_window))
             throw std::invalid_argument("invalid DSpark committed context range");
-        if (it.count >= 8) {
+        if (it.count >= 8)
             s.record_block({&it, 1}, it.count);
-        } else {
-            pending[cnt++] = it;
-            tot += it.count;
-        }
+        else
+            pending[cnt++] = it, tot += it.count;
     }
     if (cnt != 0)
         s.record_block({pending.data(), cnt}, tot);
@@ -526,24 +435,11 @@ void DraftModel::reserve_workspace() {
     auto& s = *state_;
     const DeviceGuard guard(s.dev);
     const size_t lanes = s.ctx.size();
-    s.reserve_ctx(std::max(size_t{draft_window}, lanes * 7));
-    s.reserve_wave(lanes);
-    s.reserve_ver(lanes);
-    MegaMoeWorkspace::reserve_routes({
-        &s.stages.front().ffn,
-        &s.ffn,
-        s.dev,
-        s.stream,
-        static_cast<int32_t>(lanes) * draft_block_size,
-        nullptr,
-        nullptr,
-    });
-}
-size_t DraftModel::window_bytes() const noexcept {
-    size_t b = 0;
-    for (const auto& st : state_->stages)
-        b += st.ring.size();
-    return b;
+    s.reserve_ctx(std::max(size_t{draft_window}, lanes * 7)), s.reserve_wave(lanes),
+        s.reserve_ver(lanes);
+    MegaMoeWorkspace::reserve_routes(FfnRank(&s.stages.front().ffn, s.ffn, s.dev, s.stream,
+                                             static_cast<int32_t>(lanes) * draft_block_size,
+                                             nullptr, nullptr));
 }
 void DraftModel::prepare_graphs() {
     const DeviceGuard guard(state_->dev);
@@ -551,32 +447,29 @@ void DraftModel::prepare_graphs() {
 }
 size_t DraftModel::device_bytes() const noexcept {
     const auto& s = *state_;
-    return window_bytes() + total_bytes(s.freqs, s.active_lanes, s.ver_geom, s.cj, s.cp, s.ckv,
-                                        s.cpos, s.cslot, s.cq, s.v_it, s.v_rw, s.v_rs, s.w_dr,
-                                        s.w_an, s.w_id, s.w_pos, s.w_sp, s.w_ho, s.w_pr, s.w_in,
-                                        s.w_out, s.w_res, s.w_pre, s.w_mix, s.w_ql, s.w_q, s.w_at,
-                                        s.w_kv, s.w_pk, s.w_go, s.w_pb);
+    size_t b = 0;
+    for (const auto& st : s.stages)
+        b += st.ring.size();
+    return b + total_bytes(s.freqs, s.active_lanes, s.ver_geom, s.cj, s.cp, s.ckv, s.cpos, s.cslot,
+                           s.cq, s.v_it, s.v_rw, s.v_rs, s.w_dr, s.w_an, s.w_id, s.w_pos, s.w_sp,
+                           s.w_ho, s.w_pr, s.w_in, s.w_out, s.w_res, s.w_pre, s.w_mix, s.w_ql,
+                           s.w_q, s.w_at, s.w_kv, s.w_pk, s.w_go, s.w_pb);
 }
 void DraftModel::bind_ffn(MegaMoeWorkspace& ws, const std::array<DraftModel*, dep_ranks>& ranks) {
     std::array<int, dep_ranks> devs{};
-    for (int r = 0; r < dep_ranks; ++r) {
-        ranks[r]->state_->mega_ffn = &ws;
-        devs[r] = ranks[r]->state_->dev;
-    }
+    for (int r = 0; r < dep_ranks; ++r)
+        ranks[r]->state_->mega_ffn = &ws, devs[r] = ranks[r]->state_->dev;
     for (int l = 0; l < detail::draft_layers; ++l) {
-        std::array<const MegaMoeWeights*, dep_ranks> packed{};
+        std::array<const MegaMoeWeights*, dep_ranks> pk{};
         for (int r = 0; r < dep_ranks; ++r)
-            packed[r] = ranks[r]->state_->stages[l].ffn.packed;
-        ws.bind(l, packed, devs, MegaMoePass::draft);
+            pk[r] = ranks[r]->state_->stages[l].ffn.packed;
+        ws.bind(l, pk, devs, MegaMoePass::draft);
     }
 }
 std::array<std::vector<DraftTokens>, dep_ranks>
-DraftModel::propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
-                         const std::array<DraftModel*, dep_ranks>& ranks,
+DraftModel::propose_wave(const std::array<DraftModel*, dep_ranks>& ranks,
                          const std::array<std::span<const DraftRequest>, dep_ranks>& reqs,
                          bool cuda_graphs) {
-    static_cast<void>(dep);
-    static_cast<void>(group);
     bool active = false;
     for (size_t r = 0; r < dep_ranks; ++r)
         active |= ranks[r]->state_->prepare_upload(reqs[r], cuda_graphs);
@@ -587,9 +480,8 @@ DraftModel::propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
             const DeviceGuard guard(s.dev);
             if (s.rows > 0 && !s.launch_prop(l))
                 s.submit_layer(l);
-            subs[r] = {
-                &s.stages[l].ffn, &s.ffn, s.dev, s.stream, s.rows, s.w_in.data(), s.w_out.data(),
-            };
+            subs[r] = FfnRank(&s.stages[l].ffn, s.ffn, s.dev, s.stream, s.rows, s.w_in.data(),
+                              s.w_out.data());
         }
         ranks.front()->state_->mega_ffn->forward(l, subs, MegaMoePass::draft);
     }
@@ -600,7 +492,8 @@ DraftModel::propose_wave(const SglangDepV1& dep, SglangDepGroupV1* group,
             if (!s.launch_prop(head_seg))
                 s.submit_head();
             if (!s.launch_prop(sample_seg))
-                s.submit_markov();
+                check_cuda(draft_sample_bucket(s.sample_batch(nullptr), s.rows / draft_block_size,
+                                               s.stream));
             s.read_proposals();
         }
     }
@@ -619,7 +512,7 @@ DraftCommit DraftModel::verify(size_t row, std::span<const float> target_rows,
         if (fb < 0)
             throw std::logic_error("DSpark verification proposal belongs to the device path");
         for (size_t s = 0; s < draft_block_size; ++s)
-            props[s] = {state_->probs.ptr +
+            props[s] = {state_->probs.get() +
                             (((s * state_->fb_ids.size()) + static_cast<size_t>(fb)) * vocabulary),
                         vocabulary};
     }
@@ -639,27 +532,29 @@ void DraftModel::launch_verification(float* target_logits, std::span<const Draft
         if (it.score_offset < 0 || s.draws[it.proposal_row].temperature != 1.0 ||
             s.fb_rows[it.proposal_row] >= 0)
             throw std::logic_error("invalid DSpark device verification request");
-        auto& in = s.vh_it.ptr[i];
-        in.item = it;
-        in.random = prop.random;
+        auto& in = s.vh_it.get()[i];
+        in.item = it, in.random = prop.random;
         for (auto& u : in.uniform)
             u = in.random.uniform();
     }
     const DeviceGuard guard(s.dev);
     const auto n = static_cast<int32_t>(items.size());
-    copy_h2d(s.v_it.data(), items.size() * sizeof(VerificationDraws), s.vh_it.ptr, s.stream);
+    copy_h2d(s.v_it.data(), items.size() * sizeof(VerificationDraws), s.vh_it.get(), s.stream);
     const auto* b = cuda_graphs ? s.pick_bucket(n) : nullptr;
     if (b == nullptr || b->verification == nullptr) {
-        check_cuda(draft_verify_device(s.ver_batch(target_logits), n, s.stream));
+        auto verify = s.ver_batch();
+        verify.target_logits = target_logits;
+        check_cuda(draft_verify_device(verify, n, s.stream));
     } else {
         s.host_geom = {target_logits, s.rows / draft_block_size, n};
         copy_h2d(s.ver_geom.data(), sizeof(s.host_geom), &s.host_geom, s.stream);
         b->verification->launch();
     }
-    copy_d2h(s.vh_rs.ptr, items.size() * sizeof(DraftVerificationResult), s.v_rs.data(), s.stream);
+    copy_d2h(s.vh_rs.get(), items.size() * sizeof(DraftVerificationResult), s.v_rs.data(),
+             s.stream);
     s.ver_cnt = items.size();
 }
 std::span<const DraftVerificationResult> DraftModel::verification_results() const {
-    return {state_->vh_rs.ptr, state_->ver_cnt};
+    return {state_->vh_rs.get(), state_->ver_cnt};
 }
 }

@@ -1,46 +1,42 @@
 #include "sglang/model_deepseek_v41/core.h"
+#include "sglang/ops/deepseek_v41.h"
+#include <atomic>
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
+#include <stdexcept>
+#include <string>
 namespace sglang::deepseek_v41 {
 namespace {
-constexpr int warp_size = 32;
+constexpr int warp_size = 32, sinkhorn_iterations = 20, residual_width = hc_streams * hidden_width,
+              shifted_slices = 16, shifted_slice = hidden_width / shifted_slices,
+              shifted_warps = 10, shifted_steps = 8, shifted_tokens = 8,
+              shifted_chunks = shifted_slice / 8, shifted_threads = shifted_warps * warp_size,
+              shifted_parts = hc_coefficients + 2;
 constexpr float mix_epsilon = 1e-6F;
-constexpr int sinkhorn_iterations = 20;
-constexpr int residual_width = hc_streams * hidden_width;
-constexpr int shifted_slices = 16;
-constexpr int shifted_slice = hidden_width / shifted_slices;
-constexpr int shifted_warps = 10;
-constexpr int shifted_steps = 8;
-constexpr int shifted_tokens = 8;
-constexpr int shifted_chunks = shifted_slice / 8;
-constexpr int shifted_threads = shifted_warps * warp_size;
-constexpr int shifted_parts = hc_coefficients + 2;
-__device__ uint32_t tf32(float value) {
-    return (__float_as_uint(value) + 0x1000U) & 0xffffe000U;
+__device__ uint32_t tf32(float v) {
+    return (__float_as_uint(v) + 0x1000U) & 0xffffe000U;
 }
-__device__ uint32_t packed_pair(const __nv_bfloat16* address) {
-    return *reinterpret_cast<const uint32_t*>(address);
+__device__ uint32_t packed_pair(const __nv_bfloat16* p) {
+    return *reinterpret_cast<const uint32_t*>(p);
 }
 __device__ __forceinline__ float2 shifted_unpack(uint32_t packed) {
-    const auto lo = static_cast<uint16_t>(packed);
-    const auto hi = static_cast<uint16_t>(packed >> 16U);
     float2 r;
-    asm("cvt.f32.bf16 %0, %1;" : "=f"(r.x) : "h"(lo));
-    asm("cvt.f32.bf16 %0, %1;" : "=f"(r.y) : "h"(hi));
+    asm("cvt.f32.bf16 %0, %1;" : "=f"(r.x) : "h"(static_cast<uint16_t>(packed)));
+    asm("cvt.f32.bf16 %0, %1;" : "=f"(r.y) : "h"(static_cast<uint16_t>(packed >> 16U)));
     return r;
 }
-__device__ __forceinline__ float2 post_pair(const __nv_bfloat16* address) {
-    const auto* pair = reinterpret_cast<const __nv_bfloat162_raw*>(address);
+__device__ __forceinline__ float2 post_pair(const __nv_bfloat16* p) {
+    const auto* pair = reinterpret_cast<const __nv_bfloat162_raw*>(p);
     return make_float2(__bfloat162float(__ushort_as_bfloat16(pair->x)),
                        __bfloat162float(__ushort_as_bfloat16(pair->y)));
 }
-__device__ uint32_t packed_weight(const float* value, bool low) {
-    const float a = __uint_as_float(tf32(value[0]));
-    const float b = __uint_as_float(tf32(value[1]));
-    const auto hi_a = __float2bfloat16_rn(a);
-    const auto hi_b = __float2bfloat16_rn(b);
-    const auto pa = low ? __float2bfloat16_rn(a - __bfloat162float(hi_a)) : hi_a;
-    const auto pb = low ? __float2bfloat16_rn(b - __bfloat162float(hi_b)) : hi_b;
+__device__ uint32_t packed_weight(const float* v, bool low) {
+    const float a = __uint_as_float(tf32(v[0]));
+    const float b = __uint_as_float(tf32(v[1]));
+    const auto ha = __float2bfloat16_rn(a);
+    const auto hb = __float2bfloat16_rn(b);
+    const auto pa = low ? __float2bfloat16_rn(a - __bfloat162float(ha)) : ha;
+    const auto pb = low ? __float2bfloat16_rn(b - __bfloat162float(hb)) : hb;
     return static_cast<uint32_t>(__bfloat16_as_ushort(pa)) |
            (static_cast<uint32_t>(__bfloat16_as_ushort(pb)) << 16U);
 }
@@ -50,31 +46,8 @@ __device__ void shifted_mma(const uint32_t (&a)[4], const uint32_t (&b)[2], floa
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
-struct ChunkSquares {
-    float residual[2]{};
-    float collapsed[2]{};
-};
-__device__ void sum_square_chunk(const __nv_bfloat16* slice, const float* pre, __nv_bfloat16* input,
-                                 int offset, ChunkSquares& squares) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        float value = 0.F;
-#pragma unroll
-        for (int s = 0; s < hc_streams; ++s) {
-            const float x = __bfloat162float(slice[(s * shifted_slice) + offset + i]);
-            squares.residual[i % 2] = __fmaf_rn(x, x, squares.residual[i % 2]);
-            value = __fmaf_rn(pre[s], x, value);
-        }
-        const auto word = __float2bfloat16_rn(value);
-        input[offset + i] = word;
-        const float rounded = __bfloat162float(word);
-        squares.collapsed[i % 2] = __fmaf_rn(rounded, rounded, squares.collapsed[i % 2]);
-    }
-}
 struct ShiftedTilePosition {
-    int row;
-    int slice;
-    int thread;
+    int row, slice, thread;
 };
 __device__ __forceinline__ void load_shifted_post(MhcPrenormBatch batch,
                                                   const __nv_bfloat16* branch, __nv_bfloat16* post,
@@ -100,9 +73,9 @@ __device__ __forceinline__ void load_shifted_post(MhcPrenormBatch batch,
             float y = w * bv.y;
 #pragma unroll
             for (int src = 0; src < hc_streams; ++src) {
-                const float comb = mix[((2 + src) * hc_streams) + dst];
-                x = __fmaf_rn(comb, vals[src].x, x);
-                y = __fmaf_rn(comb, vals[src].y, y);
+                const float c = mix[((2 + src) * hc_streams) + dst];
+                x = __fmaf_rn(c, vals[src].x, x);
+                y = __fmaf_rn(c, vals[src].y, y);
             }
             const auto r = __floats2bfloat162_rn(x, y);
             *reinterpret_cast<__nv_bfloat162*>(next + static_cast<ptrdiff_t>(dst * hidden_width) +
@@ -112,22 +85,31 @@ __device__ __forceinline__ void load_shifted_post(MhcPrenormBatch batch,
         }
     }
 }
-__device__ __forceinline__ void
-load_shifted_residual(MhcPrenormBatch batch,
-                      __nv_bfloat16 (&tile)[shifted_tokens][hc_streams * shifted_slice],
-                      ShiftedTilePosition pos) {
-    const auto* res = static_cast<const __nv_bfloat16*>(batch.residual);
-    const int start = pos.slice * shifted_slice;
-    constexpr int loads = shifted_tokens * hc_streams * shifted_chunks;
-    for (int i = pos.thread; i < loads; i += shifted_threads) {
-        const int tok = i / (hc_streams * shifted_chunks);
-        const int word = i % (hc_streams * shifted_chunks) * 8;
-        const int row = min(pos.row + tok, batch.rows - 1);
-        const auto* src = res + static_cast<ptrdiff_t>(row * residual_width) +
-                          static_cast<ptrdiff_t>((word / shifted_slice) * hidden_width) + start +
-                          (word % shifted_slice);
-        *reinterpret_cast<uint4*>(tile[tok] + word) = *reinterpret_cast<const uint4*>(src);
+struct CollapseCtx {
+    const float* pre;
+    __nv_bfloat16* out_in;
+    int chunk;
+};
+__device__ __forceinline__ void shifted_collapse(const __nv_bfloat16* tile_tok, CollapseCtx c,
+                                                 float (&dst)[2]) {
+    float res_sq[2]{};
+    float col_sq[2]{};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float val = 0.F;
+#pragma unroll
+        for (int s = 0; s < hc_streams; ++s) {
+            const float x = __bfloat162float(tile_tok[(s * shifted_slice) + (c.chunk * 8) + i]);
+            res_sq[i % 2] = __fmaf_rn(x, x, res_sq[i % 2]);
+            val = __fmaf_rn(c.pre[s], x, val);
+        }
+        const auto word = __float2bfloat16_rn(val);
+        c.out_in[(c.chunk * 8) + i] = word;
+        const float r = __bfloat162float(word);
+        col_sq[i % 2] = __fmaf_rn(r, r, col_sq[i % 2]);
     }
+    dst[0] = res_sq[0] + res_sq[1];
+    dst[1] = col_sq[0] + col_sq[1];
 }
 template <bool fused_post>
 __device__ __forceinline__ void
@@ -140,10 +122,20 @@ shifted_projection(MhcPrenormBatch batch, const float* weights, float* parts,
     const int t = static_cast<int>(threadIdx.x);
     const int start = slice * shifted_slice;
     if constexpr (fused_post) {
-        const int tok = t / shifted_chunks;
-        load_shifted_post(batch, branch, post, {first + tok, slice, t % shifted_chunks}, tile[tok]);
+        load_shifted_post(batch, branch, post,
+                          {first + (t / shifted_chunks), slice, t % shifted_chunks},
+                          tile[t / shifted_chunks]);
     } else {
-        load_shifted_residual(batch, tile, {first, slice, t});
+        const auto* res = static_cast<const __nv_bfloat16*>(batch.residual);
+        for (int i = t; i < shifted_tokens * hc_streams * shifted_chunks; i += shifted_threads) {
+            const int tok = i / (hc_streams * shifted_chunks);
+            const int word = (i % (hc_streams * shifted_chunks)) * 8;
+            const auto* src =
+                res + static_cast<ptrdiff_t>(min(first + tok, batch.rows - 1) * residual_width) +
+                static_cast<ptrdiff_t>((word / shifted_slice) * hidden_width) + start +
+                (word % shifted_slice);
+            *reinterpret_cast<uint4*>(tile[tok] + word) = *reinterpret_cast<const uint4*>(src);
+        }
     }
     __syncthreads();
     const int warp = t / warp_size;
@@ -184,14 +176,12 @@ shifted_projection(MhcPrenormBatch batch, const float* weights, float* parts,
     const int tok = t / shifted_chunks;
     const int chunk = t % shifted_chunks;
     const int row = first + tok;
-    if (row < batch.rows) {
-        ChunkSquares squares;
-        sum_square_chunk(tile[tok], batch.previous + static_cast<ptrdiff_t>(row * hc_coefficients),
-                         collapsed_input + static_cast<ptrdiff_t>(tok * shifted_slice), chunk * 8,
-                         squares);
-        sq[tok][chunk][0] = squares.residual[0] + squares.residual[1];
-        sq[tok][chunk][1] = squares.collapsed[0] + squares.collapsed[1];
-    }
+    if (row < batch.rows)
+        shifted_collapse(tile[tok],
+                         CollapseCtx(batch.previous + static_cast<ptrdiff_t>(row * hc_coefficients),
+                                     collapsed_input + static_cast<ptrdiff_t>(tok * shifted_slice),
+                                     chunk),
+                         sq[tok][chunk]);
     __syncthreads();
     const int out_row = first + (t / shifted_parts);
     const int idx = t % shifted_parts;
@@ -210,11 +200,7 @@ shifted_projection(MhcPrenormBatch batch, const float* weights, float* parts,
         parts[t] = val;
     }
 }
-struct Exponent {
-    float fraction;
-    float power;
-};
-__device__ Exponent shifted_exp(float x) {
+__device__ float2 shifted_exp(float x) {
     const float sat = __saturatef(__fmaf_rn(x, __uint_as_float(0x3bbb989dU), 0.5F));
     const float enc = __fmaf_rd(sat, 252.F, __uint_as_float(0x4b400001U));
     const float corr = enc - __uint_as_float(0x4b40007fU);
@@ -240,8 +226,7 @@ __device__ __forceinline__ void shifted_mix_parallel(const float* coeffs, float*
     const auto exp = shifted_exp(v - mx);
     const auto rsum = [&](float x) { return ((rv(x, 0) + rv(x, 1)) + rv(x, 2)) + rv(x, 3); };
     const auto csum = [&](float x) { return (cv(x, 0) + cv(x, 1)) + (cv(x, 2) + cv(x, 3)); };
-    float norm = __fmaf_rn(exp.fraction * exp.power, shifted_rcp(rsum(exp.fraction * exp.power)),
-                           mix_epsilon);
+    float norm = __fmaf_rn(exp.x * exp.y, shifted_rcp(rsum(exp.x * exp.y)), mix_epsilon);
     norm *= shifted_rcp(csum(norm) + mix_epsilon);
     for (int i = 1; i < sinkhorn_iterations; ++i) {
         norm *= shifted_rcp(rsum(norm) + mix_epsilon);
@@ -259,10 +244,8 @@ __global__ void __attribute__((SGLANG_RETAINED_CLUSTER))
 retained_shifted(MhcPrenormBatch batch, MhcWeights weights, const __nv_bfloat16* branch,
                  __nv_bfloat16* post) {
     __shared__ alignas(16) __nv_bfloat16 collapsed[shifted_tokens * shifted_slice];
-    __shared__ float partials[shifted_tokens * shifted_parts];
-    __shared__ float coefficients[hc_coefficients];
-    __shared__ float inverse;
-    __shared__ float inverses[shifted_tokens];
+    __shared__ float partials[shifted_tokens * shifted_parts], coefficients[hc_coefficients],
+        inverse, inverses[shifted_tokens];
     const int slice = static_cast<int>(cooperative_groups::cluster_group::block_rank());
     const int first = static_cast<int>(blockIdx.y) * shifted_tokens;
     const int lane = static_cast<int>(threadIdx.x);
@@ -278,11 +261,10 @@ retained_shifted(MhcPrenormBatch batch, MhcWeights weights, const __nv_bfloat16*
                     partials, peer)[(slice * shifted_parts) + lane];
         }
         const float sq = __shfl_sync(0xffffffffU, total, hc_coefficients);
-        if (lane < hc_coefficients) {
-            const float factor = rsqrtf((sq / residual_width) + rms_epsilon);
-            coefficients[lane] = __fmaf_rn(total * factor, weights.scale[min(lane / hc_streams, 2)],
-                                           weights.base[lane]);
-        }
+        if (lane < hc_coefficients)
+            coefficients[lane] =
+                __fmaf_rn(total * rsqrtf((sq / residual_width) + rms_epsilon),
+                          weights.scale[min(lane / hc_streams, 2)], weights.base[lane]);
         if (lane == hc_coefficients + 1)
             inverse = rsqrtf((total / hidden_width) + rms_epsilon);
     }
@@ -294,7 +276,7 @@ retained_shifted(MhcPrenormBatch batch, MhcWeights weights, const __nv_bfloat16*
         auto* mix = batch.current + static_cast<ptrdiff_t>((first + slice) * hc_coefficients);
         if (lane < 8) {
             const auto exp = shifted_exp(-coefficients[lane]);
-            const float sig = shifted_rcp(fminf(__fmaf_rn(exp.fraction, exp.power, 1.F), 0x1p126F));
+            const float sig = shifted_rcp(fminf(__fmaf_rn(exp.x, exp.y, 1.F), 0x1p126F));
             mix[lane] = lane < 4 ? sig + mix_epsilon : sig * 2.F;
         }
         shifted_mix_parallel(coefficients, mix, lane);
@@ -321,38 +303,71 @@ retained_shifted(MhcPrenormBatch batch, MhcWeights weights, const __nv_bfloat16*
 }
 #undef SGLANG_RETAINED_CLUSTER
 }
-TargetMhcPrenorm::TargetMhcPrenorm(int device) : device_(device) {
-    const DeviceGuard guard(device_);
-    check_cuda(cudaFuncSetAttribute(retained_shifted<false>,
-                                    cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-    check_cuda(cudaFuncSetAttribute(retained_shifted<true>,
-                                    cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-}
-void TargetMhcPrenorm::reserve([[maybe_unused]] int rows) {
-}
-bool TargetMhcPrenorm::shifted_post(const MhcWeights& weights, const MhcPrenormBatch& batch,
-                                    const void* branch, void* post) {
+bool mhc_shifted_post(const MhcWeights& weights, const MhcPrenormBatch& batch, const void* branch,
+                      void* post) {
     if (batch.rows != 48 && batch.rows != 64 && batch.rows != 72)
         return false;
-    const dim3 grid(shifted_slices, static_cast<unsigned>(batch.rows / shifted_tokens));
-    retained_shifted<true><<<grid, shifted_threads, 0, batch.stream>>>(
-        batch, weights, static_cast<const __nv_bfloat16*>(branch),
-        static_cast<__nv_bfloat16*>(post));
+    retained_shifted<true>
+        <<<dim3(shifted_slices, static_cast<unsigned>(batch.rows / shifted_tokens)),
+           shifted_threads, 0, batch.stream>>>(batch, weights,
+                                               static_cast<const __nv_bfloat16*>(branch),
+                                               static_cast<__nv_bfloat16*>(post));
     check_cuda(cudaGetLastError());
     return true;
 }
-void TargetMhcPrenorm::shifted(const MhcWeights& weights, const MhcPrenormBatch& batch) {
+void mhc_shifted(const MhcWeights& weights, const MhcPrenormBatch& batch) {
     if (batch.rows == 48 || batch.rows == 64 || batch.rows == 72) {
-        const dim3 grid(shifted_slices, static_cast<unsigned>(batch.rows / shifted_tokens));
         retained_shifted<false>
-            <<<grid, shifted_threads, 0, batch.stream>>>(batch, weights, nullptr, nullptr);
+            <<<dim3(shifted_slices, static_cast<unsigned>(batch.rows / shifted_tokens)),
+               shifted_threads, 0, batch.stream>>>(batch, weights, nullptr, nullptr);
         check_cuda(cudaGetLastError());
         return;
     }
     begin_mhc(weights, batch.residual, batch.previous, batch.current, batch.input, batch.rows,
               batch.stream, MhcPrecision::tf32);
 }
-size_t TargetMhcPrenorm::device_bytes() noexcept {
-    return 0;
+MhcWeights load_mhc(const RankWeights& weights, std::string_view layer_prefix, MhcBranch branch) {
+    static std::atomic<uint64_t> cluster_ready{0};
+    int dev = 0;
+    check_cuda(cudaGetDevice(&dev));
+    const uint64_t bit = uint64_t{1} << static_cast<unsigned>(dev);
+    if ((cluster_ready.fetch_or(bit) & bit) == 0) {
+        check_cuda(cudaFuncSetAttribute(retained_shifted<false>,
+                                        cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        check_cuda(cudaFuncSetAttribute(retained_shifted<true>,
+                                        cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+    }
+    const std::string p(layer_prefix);
+    const bool attn = branch == MhcBranch::attention;
+    const std::string mix = p + (attn ? ".hc_attn_fn" : ".hc_ffn_fn");
+    const Matrix proj = weights.at(mix + ".linear_mix.weight");
+    const Matrix scale = weights.at(mix + ".scale_factor");
+    const Matrix base = weights.at(mix + ".base_mix");
+    const Matrix norm = weights.at(p + (attn ? ".attn_norm.weight" : ".ffn_norm.weight"));
+    if (proj.rows != hc_coefficients || proj.cols != residual_width ||
+        proj.format != WeightFormat::fp32 || scale.rows != 3 || scale.cols != 1 ||
+        scale.format != WeightFormat::fp32 || base.rows != hc_coefficients || base.cols != 1 ||
+        base.format != WeightFormat::fp32 || norm.rows != hidden_width || norm.cols != 1 ||
+        norm.format != WeightFormat::bf16)
+        throw std::invalid_argument("Invalid DeepSeek mHC tensors at " + mix);
+    return {
+        static_cast<const float*>(proj.data),
+        static_cast<const float*>(scale.data),
+        static_cast<const float*>(base.data),
+        norm.data,
+    };
+}
+void begin_mhc(const MhcWeights& weights, const void* residual, const float* previous,
+               float* current, void* input, int rows, cudaStream_t stream, MhcPrecision precision) {
+    check_cuda(mhc_mix(residual, weights.projection, weights.scale, weights.base, current, rows,
+                       hidden_width, rms_epsilon, mix_epsilon, sinkhorn_iterations, stream,
+                       precision));
+    check_cuda(mhc_pre(residual, previous != nullptr ? previous : current, input, rows,
+                       hidden_width, stream));
+    check_cuda(rms_norm(input, weights.norm, input, rows, hidden_width, rms_epsilon, stream));
+}
+void finish_mhc(const void* output, void* residual, const float* current, int rows,
+                cudaStream_t stream) {
+    check_cuda(mhc_post(output, residual, current, residual, rows, hidden_width, stream));
 }
 }

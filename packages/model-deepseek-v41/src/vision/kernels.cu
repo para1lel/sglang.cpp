@@ -5,30 +5,24 @@
 #include <stdexcept>
 namespace sglang::deepseek_v41::vision {
 namespace {
-constexpr int threads = 256;
-constexpr int qkv_width = 3 * model_width;
-constexpr int rotary_pairs = head_width / 2;
-constexpr int rotary_axis_pairs = rotary_pairs / 2;
-constexpr int merge_area = merge_edge * merge_edge;
-constexpr int rotary_positions = (max_image_rows - 3) * merge_edge;
+constexpr int threads = 256, qkv_width = 3 * model_width, rotary_pairs = head_width / 2,
+              rotary_axis_pairs = rotary_pairs / 2, merge_area = merge_edge * merge_edge,
+              rotary_positions = (max_image_rows - 3) * merge_edge;
 #include "rotary_rounding.inc"
 static_assert(sizeof(rotary_rounding) == rotary_positions * sizeof(uint64_t));
 using Element = cutlass::bfloat16_t;
-using Row = cutlass::layout::RowMajor;
-using Column = cutlass::layout::ColumnMajor;
-using Output = cutlass::epilogue::thread::LinearCombination<Element, 8, float, float>;
-using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
 template <int alignment, int tile_m, int tile_n>
 using Gemm = cutlass::gemm::device::Gemm<
-    Element, Row, Element, Column, Element, Row, float, cutlass::arch::OpClassTensorOp,
-    cutlass::arch::Sm80, cutlass::gemm::GemmShape<tile_m, tile_n, 32>,
-    cutlass::gemm::GemmShape<32, 32, 32>, cutlass::gemm::GemmShape<16, 8, 16>, Output, Swizzle, 3,
-    alignment, alignment>;
+    Element, cutlass::layout::RowMajor, Element, cutlass::layout::ColumnMajor, Element,
+    cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<tile_m, tile_n, 32>, cutlass::gemm::GemmShape<32, 32, 32>,
+    cutlass::gemm::GemmShape<16, 8, 16>,
+    cutlass::epilogue::thread::LinearCombination<Element, 8, float, float>,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 3, alignment, alignment>;
 template <typename Kernel>
-void run_gemm(const Bf16* input, const Projection& projection, Bf16* out, int rows,
-              cudaStream_t stream) {
-    const auto& w = projection.weight;
-    const auto* bias = reinterpret_cast<const Element*>(projection.bias);
+void run_gemm(const Bf16* input, const Projection& p, Bf16* out, int rows, cudaStream_t stream) {
+    const auto& w = p.weight;
+    const auto* bias = reinterpret_cast<const Element*>(p.bias);
     auto* output = reinterpret_cast<Element*>(out);
     const typename Kernel::Arguments args{
         {rows, w.rows, w.cols},
@@ -38,21 +32,20 @@ void run_gemm(const Bf16* input, const Projection& projection, Bf16* out, int ro
         {output, w.rows},
         {1.0F, bias != nullptr ? 1.0F : 0.0F},
     };
-    const auto status = Kernel{}(args, nullptr, stream);
-    if (status != cutlass::Status::kSuccess)
-        throw std::runtime_error(std::string("Project vision rows: ") +
-                                 cutlassGetStatusString(status));
+    if (const auto s = Kernel{}(args, nullptr, stream); s != cutlass::Status::kSuccess)
+        throw std::runtime_error(std::string("Project vision rows: ") + cutlassGetStatusString(s));
 }
-int blocks(int count) {
-    return (count + threads - 1) / threads;
+template <typename Kernel, typename... Args>
+void launch_1d(Kernel kernel, int n, cudaStream_t stream, Args... args) {
+    kernel<<<(n + threads - 1) / threads, threads, 0, stream>>>(args...);
+    check_cuda(cudaGetLastError());
 }
-__device__ int linear_thread() {
+__device__ int tid1d() {
     return static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
 }
-__global__ void convert_kernel(const float* input, Bf16* out, int count) {
-    const int i = linear_thread();
-    if (i < count)
-        out[i] = __float2bfloat16(input[i]);
+__global__ void convert_kernel(const float* in, Bf16* out, int n) {
+    if (const int i = tid1d(); i < n)
+        out[i] = __float2bfloat16(in[i]);
 }
 struct RmsInput {
     const Bf16 *rows, *weight;
@@ -77,10 +70,8 @@ __global__ void rms_kernel(RmsInput input, Bf16* out) {
         partial[lane] = total;
         for (int step = lanes / 2; step >= warp; step /= 2) {
             __syncthreads();
-            if (lane < step) {
-                total += partial[lane + step];
-                partial[lane] = total;
-            }
+            if (lane < step)
+                partial[lane] = total += partial[lane + step];
         }
     }
     if (lane < warp) {
@@ -95,17 +86,15 @@ __global__ void rms_kernel(RmsInput input, Bf16* out) {
         out[row + col] = __float2bfloat16(x * __bfloat162float(input.weight[col]));
     }
 }
-struct RotarySample {
-    float coeff;
-    uint64_t bits;
-};
-__device__ float apply_rotary_rounding(RotarySample sample) {
-    const int off = static_cast<int>(sample.bits & 1U) - static_cast<int>(sample.bits & 2U);
-    return __uint_as_float(__float_as_uint(sample.coeff) + static_cast<unsigned>(off));
+__device__ float2 round_rotary(float2 cs, uint64_t corr) {
+    const int cx = static_cast<int>(corr & 1U) - static_cast<int>(corr & 2U);
+    const int cy = static_cast<int>((corr >> 2) & 1U) - static_cast<int>((corr >> 2) & 2U);
+    return make_float2(__uint_as_float(__float_as_uint(cs.x) + static_cast<unsigned>(cx)),
+                       __uint_as_float(__float_as_uint(cs.y) + static_cast<unsigned>(cy)));
 }
-__global__ void rope_coefficients_kernel(float2* coefficients, VisionGrid grid, int count) {
-    const int i = linear_thread();
-    if (i >= count)
+__global__ void rope_coefficients_kernel(float2* coeff, VisionGrid grid, int n) {
+    const int i = tid1d();
+    if (i >= n)
         return;
     const int row = i / rotary_pairs;
     const int pair = i % rotary_pairs;
@@ -118,17 +107,16 @@ __global__ void rope_coefficients_kernel(float2* coefficients, VisionGrid grid, 
     double c = 0.0;
     sincos(static_cast<double>(static_cast<float>(pos) * freq), &s, &c);
     const auto corr = rotary_rounding[pos] >> (4U * fidx);
-    coefficients[i] = make_float2(apply_rotary_rounding({static_cast<float>(c), corr}),
-                                  apply_rotary_rounding({static_cast<float>(s), corr >> 2}));
+    coeff[i] = round_rotary(make_float2(static_cast<float>(c), static_cast<float>(s)), corr);
 }
-__global__ void rotate_kernel(Bf16* qkv, const float2* coefficients, int count) {
-    const int i = linear_thread();
-    if (i >= count)
+__global__ void rotate_kernel(Bf16* qkv, const float2* coeff, int n) {
+    const int i = tid1d();
+    if (i >= n)
         return;
     const int row = i / (heads * rotary_pairs);
     const int head = i / rotary_pairs % heads;
     const int pair = i % rotary_pairs;
-    const float2 r = coefficients[(row * rotary_pairs) + pair];
+    const float2 r = coeff[(row * rotary_pairs) + pair];
     Bf16* first = qkv + (static_cast<size_t>(row) * qkv_width) +
                   (static_cast<size_t>(head) * head_width) + pair;
     for (int t = 0; t < 2; ++t, first += model_width) {
@@ -138,119 +126,98 @@ __global__ void rotate_kernel(Bf16* qkv, const float2* coefficients, int count) 
         first[rotary_pairs] = __float2bfloat16(__fadd_rn(y * r.x, x * r.y));
     }
 }
-__global__ void add_kernel(Bf16* residual, const Bf16* branch, int count) {
-    const int i = linear_thread();
-    if (i < count)
-        residual[i] = __hadd(residual[i], branch[i]);
+__global__ void add_kernel(Bf16* res, const Bf16* br, int n) {
+    if (const int i = tid1d(); i < n)
+        res[i] = __hadd(res[i], br[i]);
 }
-__global__ void gate_kernel(const Bf16* gate_up, Bf16* out, int count) {
-    const int i = linear_thread();
-    if (i < count) {
+__global__ void gate_kernel(const Bf16* gu, Bf16* out, int n) {
+    if (const int i = tid1d(); i < n) {
         const int src = ((i / mlp_width) * mlp_width) + i;
-        const float x = __bfloat162float(gate_up[src]);
-        out[i] = __hmul(__float2bfloat16(x / (1.0F + expf(-x))), gate_up[src + mlp_width]);
+        const float x = __bfloat162float(gu[src]);
+        out[i] = __hmul(__float2bfloat16(x / (1.0F + expf(-x))), gu[src + mlp_width]);
     }
 }
-__global__ void merge_kernel(const Bf16* input, Bf16* out, VisionGrid grid, VisionGrid merged_grid,
-                             int count) {
-    const int i = linear_thread();
-    if (i >= count)
+__global__ void merge_kernel(const Bf16* in, Bf16* out, VisionGrid g, VisionGrid mg, int n) {
+    const int i = tid1d();
+    if (i >= n)
         return;
     const int row = i / merge_width;
-    const int channel = i % merge_width / merge_area;
-    const int patch = i % merge_area;
-    const int h = ((row / merged_grid.width) * merge_edge) + (patch / merge_edge);
-    const int w = ((row % merged_grid.width) * merge_edge) + (patch % merge_edge);
-    const int src = (((h * grid.width) + w) * model_width) + channel;
-    out[i] = h < grid.height && w < grid.width ? input[src] : __float2bfloat16(0.0F);
+    const int ch = i % merge_width / merge_area;
+    const int p = i % merge_area;
+    const int h = ((row / mg.width) * merge_edge) + (p / merge_edge);
+    const int w = ((row % mg.width) * merge_edge) + (p % merge_edge);
+    out[i] = h < g.height && w < g.width ? in[(((h * g.width) + w) * model_width) + ch]
+                                         : __float2bfloat16(0.0F);
 }
-__global__ void gelu_kernel(Bf16* input, int count) {
-    const int i = linear_thread();
-    if (i < count) {
-        const float x = __bfloat162float(input[i]);
-        input[i] = __float2bfloat16((x * 0.5F) * (1.0F + erff(x * 0.7071067811865475F)));
+__global__ void gelu_kernel(Bf16* in, int n) {
+    if (const int i = tid1d(); i < n) {
+        const float x = __bfloat162float(in[i]);
+        in[i] = __float2bfloat16((x * 0.5F) * (1.0F + erff(x * 0.7071067811865475F)));
     }
 }
 struct PackedGrid {
     int width, rows;
 };
-__global__ void pack_kernel(const Bf16* input, Boundaries boundaries, Bf16* out, PackedGrid grid) {
-    const int i = linear_thread();
-    if (i >= grid.rows * hidden_width)
+__global__ void pack_kernel(const Bf16* in, Boundaries b, Bf16* out, PackedGrid g) {
+    const int i = tid1d();
+    if (i >= g.rows * hidden_width)
         return;
     const int row = i / hidden_width;
     const int col = i % hidden_width;
-    const int grid_col = (row - 1) % (grid.width + 1);
-    const Bf16* src = boundaries.start;
-    if (row == grid.rows - 1) {
-        src = boundaries.end;
+    const int gcol = (row - 1) % (g.width + 1);
+    const Bf16* src = b.start;
+    if (row == g.rows - 1) {
+        src = b.end;
     } else if (row > 0) {
-        const int cell = (((row - 1) / (grid.width + 1)) * grid.width) + grid_col;
-        src = grid_col == grid.width ? boundaries.newline
-                                     : input + (static_cast<size_t>(cell) * hidden_width);
+        const int cell = (((row - 1) / (g.width + 1)) * g.width) + gcol;
+        src = gcol == g.width ? b.newline : in + (static_cast<size_t>(cell) * hidden_width);
     }
     out[i] = src[col];
 }
 }
-void project(const Bf16* input, const Projection& projection, Bf16* out, int rows,
-             cudaStream_t stream) {
-    if (projection.weight.cols == patch_width)
-        run_gemm<Gemm<4, 64, 64>>(input, projection, out, rows, stream);
+void project(const Bf16* in, const Projection& p, Bf16* out, int rows, cudaStream_t stream) {
+    if (p.weight.cols == patch_width)
+        run_gemm<Gemm<4, 64, 64>>(in, p, out, rows, stream);
     else if (rows <= 32)
-        run_gemm<Gemm<8, 32, 128>>(input, projection, out, rows, stream);
+        run_gemm<Gemm<8, 32, 128>>(in, p, out, rows, stream);
     else
-        run_gemm<Gemm<8, 64, 64>>(input, projection, out, rows, stream);
+        run_gemm<Gemm<8, 64, 64>>(in, p, out, rows, stream);
 }
-void convert(const float* input, Bf16* out, int rows, cudaStream_t stream) {
-    const int n = rows * patch_width;
-    convert_kernel<<<blocks(n), threads, 0, stream>>>(input, out, n);
-    check_cuda(cudaGetLastError());
+void convert(const float* in, Bf16* out, int rows, cudaStream_t stream) {
+    launch_1d(convert_kernel, rows * patch_width, stream, in, out, rows * patch_width);
 }
-void rms(const Bf16* input, const Bf16* weight, Bf16* out, int rows, cudaStream_t stream) {
+void rms(const Bf16* in, const Bf16* weight, Bf16* out, int rows, cudaStream_t stream) {
     constexpr int ref = 512;
     constexpr int warp = 32;
     const auto split =
         std::min(std::bit_floor(static_cast<unsigned>(rows)), static_cast<unsigned>(ref / warp));
-    const auto width = std::min(static_cast<unsigned>(threads), ref / split);
-    rms_kernel<<<rows, width, 0, stream>>>(RmsInput{input, weight}, out);
+    rms_kernel<<<rows, std::min(static_cast<unsigned>(threads), ref / split), 0, stream>>>(
+        RmsInput{in, weight}, out);
     check_cuda(cudaGetLastError());
 }
-void rope_coefficients(float2* coefficients, VisionGrid grid, cudaStream_t stream) {
+void rope_coefficients(float2* coeff, VisionGrid grid, cudaStream_t stream) {
     const int n = grid.height * grid.width * rotary_pairs;
-    rope_coefficients_kernel<<<blocks(n), threads, 0, stream>>>(coefficients, grid, n);
-    check_cuda(cudaGetLastError());
+    launch_1d(rope_coefficients_kernel, n, stream, coeff, grid, n);
 }
-void rotate(Bf16* qkv, const float2* coefficients, int rows, cudaStream_t stream) {
+void rotate(Bf16* qkv, const float2* coeff, int rows, cudaStream_t stream) {
     const int n = rows * heads * rotary_pairs;
-    rotate_kernel<<<blocks(n), threads, 0, stream>>>(qkv, coefficients, n);
-    check_cuda(cudaGetLastError());
+    launch_1d(rotate_kernel, n, stream, qkv, coeff, n);
 }
-void add(Bf16* residual, const Bf16* branch, int rows, cudaStream_t stream) {
-    const int n = rows * model_width;
-    add_kernel<<<blocks(n), threads, 0, stream>>>(residual, branch, n);
-    check_cuda(cudaGetLastError());
+void add(Bf16* res, const Bf16* br, int rows, cudaStream_t stream) {
+    launch_1d(add_kernel, rows * model_width, stream, res, br, rows * model_width);
 }
-void gate(const Bf16* gate_up, Bf16* out, int rows, cudaStream_t stream) {
-    const int n = rows * mlp_width;
-    gate_kernel<<<blocks(n), threads, 0, stream>>>(gate_up, out, n);
-    check_cuda(cudaGetLastError());
+void gate(const Bf16* gu, Bf16* out, int rows, cudaStream_t stream) {
+    launch_1d(gate_kernel, rows * mlp_width, stream, gu, out, rows * mlp_width);
 }
-void merge(const Bf16* input, Bf16* out, VisionGrid grid, VisionGrid merged_grid,
-           cudaStream_t stream) {
-    const int n = merged_grid.height * merged_grid.width * merge_width;
-    merge_kernel<<<blocks(n), threads, 0, stream>>>(input, out, grid, merged_grid, n);
-    check_cuda(cudaGetLastError());
+void merge(const Bf16* in, Bf16* out, VisionGrid g, VisionGrid mg, cudaStream_t stream) {
+    const int n = mg.height * mg.width * merge_width;
+    launch_1d(merge_kernel, n, stream, in, out, g, mg, n);
 }
-void gelu(Bf16* input, int rows, cudaStream_t stream) {
-    const int n = rows * hidden_width;
-    gelu_kernel<<<blocks(n), threads, 0, stream>>>(input, n);
-    check_cuda(cudaGetLastError());
+void gelu(Bf16* in, int rows, cudaStream_t stream) {
+    launch_1d(gelu_kernel, rows * hidden_width, stream, in, rows * hidden_width);
 }
-void pack(const Bf16* input, const Boundaries& boundaries, Bf16* out, VisionGrid merged_grid,
-          cudaStream_t stream) {
-    const int rows = (merged_grid.height * (merged_grid.width + 1)) + 2;
-    pack_kernel<<<blocks(rows * hidden_width), threads, 0, stream>>>(
-        input, boundaries, out, PackedGrid{merged_grid.width, rows});
-    check_cuda(cudaGetLastError());
+void pack(const Bf16* in, const Boundaries& b, Bf16* out, VisionGrid mg, cudaStream_t stream) {
+    const int rows = (mg.height * (mg.width + 1)) + 2;
+    launch_1d(pack_kernel, rows * hidden_width, stream, in, b, out, PackedGrid{mg.width, rows});
 }
 }

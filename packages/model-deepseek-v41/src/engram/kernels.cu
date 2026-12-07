@@ -3,25 +3,15 @@
 #include <cuda_runtime.h>
 namespace sglang::deepseek_v41 {
 namespace {
-constexpr int warp_size = 32;
-constexpr int block_threads = 256;
-constexpr int warps_per_block = block_threads / warp_size;
+constexpr int warp_size = 32, block_threads = 256, warps_per_block = block_threads / warp_size,
+              fragment_width = 8, fragment_pairs = fragment_width / 2, fragment_rows = 3,
+              row_width = block_threads * fragment_width,
+              projection_width = (hc_streams + 1) * hidden_width;
 constexpr unsigned full_warp = 0xffffffff;
 constexpr uint32_t local_row_bit = 1U << 31;
-constexpr int fragment_width = 8;
-constexpr int fragment_pairs = fragment_width / 2;
-constexpr int fragment_rows = 4;
-constexpr int row_width = block_threads * fragment_width;
-constexpr int projection_width = (hc_streams + 1) * hidden_width;
-constexpr float gate_clamp = 1e-6F;
-constexpr float inverse_sqrt_width = 0x1.c9f25cp-7F;
-constexpr float log2_e = 0x1.715476p+0F;
+constexpr float gate_clamp = 1e-6F, inverse_sqrt_width = 0x1.c9f25cp-7F, log2_e = 0x1.715476p+0F;
 static_assert(sizeof(EngramPackedRow) == engram_row_width + engram_scale_width);
 static_assert(hidden_width == 5120);
-__device__ uint32_t bucket(uint64_t hash, EngramHashColumn col) {
-    const uint64_t rem = hash - (__umul64hi(hash, col.reciprocal) * col.prime);
-    return static_cast<uint32_t>(rem >= col.prime ? rem - col.prime : rem) + col.offset;
-}
 __global__ void pack_requests(const int32_t* history, const uint32_t* token_map, unsigned rows,
                               __grid_constant__ const EngramHashLayout layout, int rank,
                               EngramRoutes routes) {
@@ -29,7 +19,7 @@ __global__ void pack_requests(const int32_t* history, const uint32_t* token_map,
     const unsigned lane = threadIdx.x % warp_size;
     if (row >= rows)
         return;
-    unsigned long long prod =
+    const unsigned long long prod =
         lane < engram_lookbacks
             ? token_map[history[(row * engram_lookbacks) + lane]] * layout.multipliers[lane]
             : 0;
@@ -39,12 +29,15 @@ __global__ void pack_requests(const int32_t* history, const uint32_t* token_map,
     int owner = rank;
     uint32_t local_row = 0;
     if (lane < engram_columns) {
-        auto hash = h4;
+        uint64_t hash = h4;
         if (lane < engram_heads)
             hash = h2;
         else if (lane < 2 * engram_heads)
             hash = h3;
-        const auto id = bucket(hash, layout.columns[lane]);
+        const auto col = layout.columns[lane];
+        const uint64_t rem = hash - (__umul64hi(hash, col.reciprocal) * col.prime);
+        const auto id =
+            static_cast<uint32_t>(rem >= col.prime ? rem - col.prime : rem) + col.offset;
         owner = static_cast<int>(id >= layout.shard_end[0]) +
                 static_cast<int>(id >= layout.shard_end[1]) +
                 static_cast<int>(id >= layout.shard_end[2]);
@@ -104,20 +97,20 @@ __global__ void unpack(const uint32_t* routes, unsigned stride, EngramOffsets of
     }
     scales = __shfl_sync(full_warp, scales, 0);
     const unsigned byte = static_cast<unsigned>(scales >> ((lane / 4) * 8)) & 255U;
-    unsigned scale_bits = byte << 23;
+    unsigned bits = byte << 23;
     if (byte == 0)
-        scale_bits = 0x00400000U;
+        bits = 0x00400000U;
     else if (byte == 255)
-        scale_bits = 0x7fc00000U;
-    const float scale = __uint_as_float(scale_bits);
+        bits = 0x7fc00000U;
+    const float scale = __uint_as_float(bits);
     unsigned conv[4];
 #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
-        auto pair = __half22float2(__nv_cvt_fp8x2_to_halfraw2(
+        const auto p = __half22float2(__nv_cvt_fp8x2_to_halfraw2(
             static_cast<__nv_fp8x2_storage_t>(values >> (16U * i)), __NV_E4M3));
-        const auto bf16 = __float22bfloat162_rn({pair.x * scale, pair.y * scale});
-        conv[i] = static_cast<unsigned>(__bfloat16_as_ushort(__low2bfloat16(bf16))) |
-                  (static_cast<unsigned>(__bfloat16_as_ushort(__high2bfloat16(bf16))) << 16);
+        const auto bf = __float22bfloat162_rn({p.x * scale, p.y * scale});
+        conv[i] = static_cast<unsigned>(__bfloat16_as_ushort(__low2bfloat16(bf))) |
+                  (static_cast<unsigned>(__bfloat16_as_ushort(__high2bfloat16(bf))) << 16);
     }
     output[(idx * warp_size) + lane] = make_uint4(conv[0], conv[1], conv[2], conv[3]);
 }
@@ -134,30 +127,16 @@ struct Pair {
         return out;
     }
 };
-struct GateSums {
-    float hidden_sq, key_sq, dot;
-};
-__device__ Pair to_fp32x2(uint32_t bits) {
-    return {((static_cast<unsigned long long>(bits) & 0xffff0000ULL) << 32) | (bits << 16)};
-}
 __device__ Pair fma_pair(Pair a, Pair b, Pair c) {
     Pair out{};
     asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(out.bits) : "l"(a.bits), "l"(b.bits), "l"(c.bits));
     return out;
 }
-__device__ uint32_t to_bf16x2(Pair p) {
-    uint32_t out{};
-    asm("cvt.rn.bf16x2.f32 %0, %1, %2;"
-        : "=r"(out)
-        : "f"(__uint_as_float(static_cast<uint32_t>(p.bits >> 32))),
-          "f"(__uint_as_float(static_cast<uint32_t>(p.bits))));
-    return out;
-}
 __device__ void to_float_frag(Pair (&out)[fragment_pairs], uint4 f) {
-    out[0] = to_fp32x2(f.x);
-    out[1] = to_fp32x2(f.y);
-    out[2] = to_fp32x2(f.z);
-    out[3] = to_fp32x2(f.w);
+    const uint32_t v[4]{f.x, f.y, f.z, f.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        out[i] = {((static_cast<unsigned long long>(v[i]) & 0xffff0000ULL) << 32) | (v[i] << 16)};
 }
 __device__ float reg_sum(const Pair (&a)[fragment_rows][fragment_pairs],
                          const Pair (&b)[fragment_rows][fragment_pairs]) {
@@ -166,10 +145,13 @@ __device__ float reg_sum(const Pair (&a)[fragment_rows][fragment_pairs],
     for (int r = 0; r < fragment_rows; ++r)
         s[r] = fma_pair(a[r][0], b[r][0], a[r][1] * b[r][1]) +
                fma_pair(a[r][2], b[r][2], a[r][3] * b[r][3]);
-    const Pair tot = (s[0] + s[1]) + (s[2] + s[3]);
+    const Pair tot = (s[0] + s[1]) + s[2];
     return __uint_as_float(static_cast<uint32_t>(tot.bits)) +
            __uint_as_float(static_cast<uint32_t>(tot.bits >> 32));
 }
+struct GateSums {
+    float hidden_sq, key_sq, dot;
+};
 __device__ GateSums warp_sum(GateSums s, int step) {
 #pragma unroll
     for (; step > 0; step /= 2) {
@@ -179,40 +161,15 @@ __device__ GateSums warp_sum(GateSums s, int step) {
     }
     return s;
 }
-struct Ratio {
-    float num;
-    float den;
-};
-__device__ float div_f32(Ratio ratio) {
+__device__ float div_f32(float2 p) {
     float r{};
-    asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(ratio.num), "f"(ratio.den));
+    asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(p.x), "f"(p.y));
     return r;
 }
-__device__ float similarity_gate(GateSums s) {
-    float rh{};
-    float rk{};
-    asm("rsqrt.approx.ftz.f32 %0, %1;"
-        : "=f"(rh)
-        : "f"(div_f32({s.hidden_sq, hidden_width}) + rms_epsilon));
-    asm("rsqrt.approx.ftz.f32 %0, %1;"
-        : "=f"(rk)
-        : "f"(div_f32({s.key_sq, hidden_width}) + rms_epsilon));
-    const float score = (rh * rk) * inverse_sqrt_width * s.dot;
-    float root{};
-    asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(root) : "f"(fmaxf(fabsf(score), gate_clamp)));
-    float ex{};
-    asm("ex2.approx.f32 %0, %1;" : "=f"(ex) : "f"((score < 0.0F ? root : -root) * log2_e));
-    return div_f32({1.0F, 1.0F + ex});
-}
 struct GateInputs {
-    const uint4* projection;
-    const uint4* q_weights;
-    const uint4* k_weights;
+    const uint4 *projection, *q_weights, *k_weights;
 };
 __global__ void gate(uint4* residual, GateInputs in, const uint16_t* image_mask) {
-    const uint4* projection = in.projection;
-    const uint4* q_weights = in.q_weights;
-    const uint4* k_weights = in.k_weights;
     const auto row = static_cast<size_t>(blockIdx.x / hc_streams);
     if (image_mask != nullptr && image_mask[row] != 0)
         return;
@@ -222,7 +179,7 @@ __global__ void gate(uint4* residual, GateInputs in, const uint16_t* image_mask)
     const int warp = tid / warp_size;
     const auto woff = stream * (hidden_width / fragment_width);
     auto* hidden = residual + (row * hc_streams * hidden_width / fragment_width) + woff;
-    const auto* proj = projection + (row * projection_width / fragment_width);
+    const auto* proj = in.projection + (row * projection_width / fragment_width);
     const auto* key = proj + woff;
     const auto* val = proj + (hc_streams * hidden_width / fragment_width);
     Pair x[fragment_rows][fragment_pairs];
@@ -235,9 +192,9 @@ __global__ void gate(uint4* residual, GateInputs in, const uint16_t* image_mask)
         const uint4 z{};
         to_float_frag(x[i], ok ? hidden[f] : z);
         to_float_frag(k[i], ok ? key[f] : z);
-        to_float_frag(q[i], ok ? q_weights[woff + f] : z);
+        to_float_frag(q[i], ok ? in.q_weights[woff + f] : z);
         Pair g[fragment_pairs];
-        to_float_frag(g, ok ? k_weights[woff + f] : z);
+        to_float_frag(g, ok ? in.k_weights[woff + f] : z);
 #pragma unroll
         for (int p = 0; p < fragment_pairs; ++p)
             q[i][p] = (x[i][p] * q[i][p]) * g[p];
@@ -250,22 +207,41 @@ __global__ void gate(uint4* residual, GateInputs in, const uint16_t* image_mask)
     __syncthreads();
     if (warp == 0) {
         sums = warp_sum(wsums[lane % warps_per_block], warps_per_block / 2);
-        if (lane == 0)
-            gval = similarity_gate(sums);
+        if (lane == 0) {
+            float rh{};
+            float rk{};
+            float root{};
+            float ex{};
+            asm("rsqrt.approx.ftz.f32 %0, %1;"
+                : "=f"(rh)
+                : "f"(div_f32({sums.hidden_sq, hidden_width}) + rms_epsilon));
+            asm("rsqrt.approx.ftz.f32 %0, %1;"
+                : "=f"(rk)
+                : "f"(div_f32({sums.key_sq, hidden_width}) + rms_epsilon));
+            const float score = (rh * rk) * inverse_sqrt_width * sums.dot;
+            asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(root) : "f"(fmaxf(fabsf(score), gate_clamp)));
+            asm("ex2.approx.f32 %0, %1;" : "=f"(ex) : "f"((score < 0.0F ? root : -root) * log2_e));
+            gval = div_f32({1.0F, 1.0F + ex});
+        }
     }
     __syncthreads();
     const auto bits = static_cast<unsigned long long>(__float_as_uint(gval));
     const Pair gpair{(bits << 32) | bits};
 #pragma unroll
-    for (int i = 0; i < fragment_rows - 1; ++i) {
+    for (int i = 0; i < fragment_rows; ++i) {
         const int f = tid + (i * block_threads);
         if ((i * row_width) + (tid * fragment_width) < hidden_width) {
             Pair v[fragment_pairs];
             to_float_frag(v, val[f]);
             uint32_t out[fragment_pairs];
 #pragma unroll
-            for (int p = 0; p < fragment_pairs; ++p)
-                out[p] = to_bf16x2(fma_pair(gpair, v[p], x[i][p]));
+            for (int p = 0; p < fragment_pairs; ++p) {
+                const Pair r = fma_pair(gpair, v[p], x[i][p]);
+                asm("cvt.rn.bf16x2.f32 %0, %1, %2;"
+                    : "=r"(out[p])
+                    : "f"(__uint_as_float(static_cast<uint32_t>(r.bits >> 32))),
+                      "f"(__uint_as_float(static_cast<uint32_t>(r.bits))));
+            }
             hidden[f] = make_uint4(out[0], out[1], out[2], out[3]);
         }
     }
@@ -296,13 +272,14 @@ cudaError_t engram_unpack(const uint32_t* routes, int stride, EngramOffsets offs
 cudaError_t engram_gate(void* residual, const Matrix& q_weight, const void* projection,
                         const Matrix& k_weight, const uint16_t* image_mask, int rows,
                         cudaStream_t stream) {
-    const GateInputs inputs{
-        static_cast<const uint4*>(projection),
-        static_cast<const uint4*>(q_weight.data),
-        static_cast<const uint4*>(k_weight.data),
-    };
-    gate<<<rows * hc_streams, block_threads, 0, stream>>>(static_cast<uint4*>(residual), inputs,
-                                                          image_mask);
+    gate<<<rows * hc_streams, block_threads, 0, stream>>>(
+        static_cast<uint4*>(residual),
+        {
+            static_cast<const uint4*>(projection),
+            static_cast<const uint4*>(q_weight.data),
+            static_cast<const uint4*>(k_weight.data),
+        },
+        image_mask);
     return cudaGetLastError();
 }
 }

@@ -10,15 +10,14 @@
 #include <stdexcept>
 #include <utility>
 namespace sglang::deepseek_v41 {
-namespace wide_projection {
 namespace {
 using Input = cutlass::float_e4m3_t;
 using Scale = cutlass::float_ue8m0_t;
 using Output = cutlass::bfloat16_t;
 using Row = cutlass::layout::RowMajor;
 using Column = cutlass::layout::ColumnMajor;
-constexpr int scale_width = 32, scale_rows = 128, scale_tile_cols = 4;
-constexpr int out_groups = 8, inter_width = 8192;
+constexpr int scale_width = 32, scale_rows = 128, scale_tile_cols = 4, out_groups = 8,
+              inter_width = 8192;
 constexpr unsigned threads = 256;
 struct PackedProjection {
     const uint8_t *input, *scales;
@@ -57,17 +56,15 @@ void launch(const PackedProjection& op, cudaStream_t stream) {
     args.mainloop.layout_SFA = Sfg::tile_atom_to_shape_SFA(args.problem_shape);
     args.mainloop.layout_SFB = Sfg::tile_atom_to_shape_SFB(args.problem_shape);
     args.epilogue.ptr_D = static_cast<Output*>(op.output);
-    args.epilogue.dC = cute::make_int_tuple_from<typename Kernel::StrideC>(n * op.groups, n);
-    args.epilogue.dD = args.epilogue.dC;
+    args.epilogue.dC = args.epilogue.dD =
+        cute::make_int_tuple_from<typename Kernel::StrideC>(n * op.groups, n);
     args.epilogue.thread.alpha = 1.0F;
     args.epilogue.thread.beta = 0.0F;
     args.hw_info.sm_count = op.sm_count;
-    args.hw_info.cluster_shape = dim3(2, 1, 1);
-    args.hw_info.cluster_shape_fallback = args.hw_info.cluster_shape;
+    args.hw_info.cluster_shape = args.hw_info.cluster_shape_fallback = dim3(2, 1, 1);
     args.scheduler.max_swizzle_size = 1;
     Gemm gemm;
-    const auto status = gemm.run(args, nullptr, stream);
-    if (status != cutlass::Status::kSuccess)
+    if (const auto status = gemm.run(args, nullptr, stream); status != cutlass::Status::kSuccess)
         throw std::runtime_error(cutlassGetStatusString(status));
 }
 __host__ __device__ int padded_rows(int rows) {
@@ -100,8 +97,7 @@ void swizzle(const ScalePack& p, cudaStream_t stream) {
     check_cuda(cudaGetLastError());
 }
 struct QuantShape {
-    int rows;
-    int cols;
+    int rows, cols;
 };
 __global__ void quantize(const uint2* in, uint32_t* out, uint8_t* scales, QuantShape shape) {
     const auto idx = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
@@ -134,12 +130,12 @@ __global__ void quantize(const uint2* in, uint32_t* out, uint8_t* scales, QuantS
     if (idx % 8 == 0)
         scales[off] = static_cast<uint8_t>(exp);
 }
-void pack_bf16(const void* in, uint8_t* out, uint8_t* scales, int rows, int width,
+void pack_bf16(const void* in, uint8_t* out, uint8_t* scales, QuantShape shape,
                cudaStream_t stream) {
-    const auto n = static_cast<unsigned>(padded_rows(rows) * width / 4);
+    const auto n = static_cast<unsigned>(padded_rows(shape.rows) * shape.cols / 4);
     quantize<<<(n + threads - 1) / threads, threads, 0, stream>>>(
         static_cast<const uint2*>(in), reinterpret_cast<uint32_t*>(out), scales,
-        {rows, width / scale_width});
+        {shape.rows, shape.cols / scale_width});
     check_cuda(cudaGetLastError());
 }
 auto projections(WideAttentionWeights& w) {
@@ -150,7 +146,6 @@ auto projections(WideAttentionWeights& w) {
 }
 size_t scale_bytes(Matrix m, int groups) {
     return static_cast<size_t>(padded_rows(m.rows / groups)) * m.cols / scale_width * groups;
-}
 }
 }
 WideAttentionProjection::WideAttentionProjection(int device) : device_(device) {
@@ -167,7 +162,6 @@ bool WideAttentionProjection::prepared() const noexcept {
 }
 void WideAttentionProjection::prepare(std::span<WideAttentionWeights> weights,
                                       cudaStream_t stream) {
-    using namespace wide_projection;
     if (prepared())
         return;
     size_t bytes = 0;
@@ -185,22 +179,19 @@ void WideAttentionProjection::prepare(std::span<WideAttentionWeights> weights,
     }
 }
 void WideAttentionProjection::reserve() {
-    using namespace wide_projection;
     const auto rows = static_cast<size_t>(wide_projection_tile);
     input_.reserve(device_, rows * inter_width);
     scales_.reserve(device_, rows * (4096 * out_groups / scale_width));
     intermediate_.reserve(device_, rows * inter_width * sizeof(Output));
 }
 void WideAttentionProjection::project(Matrix weight, const WideProjectionBatch& b) const {
-    using namespace wide_projection;
     auto* in = static_cast<uint8_t*>(input_.data());
     auto* sc = static_cast<uint8_t*>(scales_.data());
-    pack_bf16(b.input, in, sc, b.rows, weight.cols, b.stream);
+    pack_bf16(b.input, in, sc, {b.rows, weight.cols}, b.stream);
     launch({in, sc, weight, b.output, b.rows, 1, sm_count_}, b.stream);
 }
 bool WideAttentionProjection::try_project_packed_output(Matrix weight, const uint8_t* in_scales,
                                                         const WideProjectionBatch& b) const {
-    using namespace wide_projection;
     if (b.rows <= 32 || b.rows > scale_rows || !prepared())
         return false;
     auto* sc = static_cast<uint8_t*>(scales_.data());
@@ -213,7 +204,6 @@ bool WideAttentionProjection::try_project_packed_output(Matrix weight, const uin
 void WideAttentionProjection::project_output(const WideAttentionWeights& w,
                                              const uint8_t* in_scales,
                                              const WideProjectionBatch& b) const {
-    using namespace wide_projection;
     auto* in = static_cast<uint8_t*>(input_.data());
     auto* sc = static_cast<uint8_t*>(scales_.data());
     swizzle({in_scales, sc, b.rows, w.output_a.cols / scale_width, out_groups, false}, b.stream);
@@ -228,7 +218,7 @@ void WideAttentionProjection::project_output(const WideAttentionWeights& w,
             sm_count_,
         },
         b.stream);
-    pack_bf16(intermediate_.data(), in, sc, b.rows, w.output_b.cols, b.stream);
+    pack_bf16(intermediate_.data(), in, sc, {b.rows, w.output_b.cols}, b.stream);
     launch({in, sc, w.output_b, b.output, b.rows, 1, sm_count_}, b.stream);
 }
 size_t WideAttentionProjection::device_bytes() const noexcept {

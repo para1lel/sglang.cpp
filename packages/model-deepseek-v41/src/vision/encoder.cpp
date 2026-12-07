@@ -13,9 +13,8 @@ namespace sglang::deepseek_v41 {
 namespace {
 using vision::Bf16;
 using vision::Projection;
-constexpr int qkv_width = 3 * vision::model_width;
-constexpr int gate_up_width = 2 * vision::mlp_width;
-constexpr int rotary_pairs = vision::head_width / 2;
+constexpr int qkv_width = 3 * vision::model_width, gate_up_width = 2 * vision::mlp_width,
+              rotary_pairs = vision::head_width / 2;
 constexpr int32_t image_temporal_pairs = 1;
 struct NativeMedia {
     SglangModelMediaV1 handle{};
@@ -111,19 +110,22 @@ Geometry geometry(VisionGrid grid) {
         throw std::invalid_argument("DeepSeek vision grid exceeds the per-image token limit");
     return {{h, w}, grid.height * grid.width, h * w, static_cast<int>(rows)};
 }
-const Matrix& bf16_weight(const RankWeights& w, std::string_view name, int rows, int cols) {
+struct Dims {
+    int a, b;
+};
+const Matrix& bf16_weight(const RankWeights& w, std::string_view name, Dims d) {
     const Matrix& m = w.at(name);
-    if (m.format != WeightFormat::bf16 || m.rows != rows || m.cols != cols)
+    if (m.format != WeightFormat::bf16 || m.rows != d.a || m.cols != d.b)
         throw std::invalid_argument("Invalid DeepSeek vision tensor: " + std::string(name));
     return m;
 }
 const Bf16* vector(const RankWeights& w, std::string_view name, int width) {
-    return static_cast<const Bf16*>(bf16_weight(w, name, width, 1).data);
+    return static_cast<const Bf16*>(bf16_weight(w, name, {width, 1}).data);
 }
-Projection proj(const RankWeights& w, const std::string& name, int in, int out, bool bias = false) {
+Projection proj(const RankWeights& w, const std::string& name, Dims io, bool bias = false) {
     return {
-        bf16_weight(w, name + ".weight", out, in),
-        bias ? vector(w, name + ".bias", out) : nullptr,
+        bf16_weight(w, name + ".weight", {io.b, io.a}),
+        bias ? vector(w, name + ".bias", io.b) : nullptr,
     };
 }
 struct Layer {
@@ -219,10 +221,10 @@ std::vector<RequestImage> request_images(const void* instance, const SglangModel
 class VisionEncoder::State {
   public:
     explicit State(const RankWeights& w)
-        : device(w.device()),
-          patch(proj(w, "vision.patch_embed.proj", vision::patch_width, vision::model_width, true)),
-          aligner_in(proj(w, "aligner.w1", vision::merge_width, hidden_width, true)),
-          aligner_out(proj(w, "aligner.w2", hidden_width, hidden_width, true)),
+        : device(w.device()), patch(proj(w, "vision.patch_embed.proj",
+                                         {vision::patch_width, vision::model_width}, true)),
+          aligner_in(proj(w, "aligner.w1", {vision::merge_width, hidden_width}, true)),
+          aligner_out(proj(w, "aligner.w2", {hidden_width, hidden_width}, true)),
           final_norm(vector(w, "vision.norm.weight", vision::model_width)),
           boundaries{
               vector(w, "image_start", hidden_width),
@@ -235,10 +237,10 @@ class VisionEncoder::State {
             layers[i] = {
                 vector(w, name + ".norm1.weight", width),
                 vector(w, name + ".norm2.weight", width),
-                proj(w, name + ".attn.wqkv", width, qkv_width, true),
-                proj(w, name + ".attn.wo", width, width, true),
-                proj(w, name + ".mlp.w1", width, gate_up_width),
-                proj(w, name + ".mlp.w2", vision::mlp_width, width),
+                proj(w, name + ".attn.wqkv", {width, qkv_width}, true),
+                proj(w, name + ".attn.wo", {width, width}, true),
+                proj(w, name + ".mlp.w1", {width, gate_up_width}),
+                proj(w, name + ".mlp.w2", {vision::mlp_width, width}),
             };
         }
     }
@@ -249,19 +251,9 @@ class VisionEncoder::State {
     vision::Boundaries boundaries;
     DeviceBuffer storage;
 };
-size_t vision_output_rows(std::span<const VisionGrid> grids) {
-    size_t rows = 0;
-    for (const auto grid : grids) {
-        rows += geometry(grid).output_rows;
-        if (rows > max_positions)
-            throw std::invalid_argument("DeepSeek vision spans exceed the context limit");
-    }
-    return rows;
-}
 VisionEncoder::VisionEncoder(const RankWeights& weights)
-    : state_(std::make_unique<State>(weights)) {
+    : state_(std::make_shared<State>(weights)) {
 }
-VisionEncoder::~VisionEncoder() = default;
 void VisionEncoder::reserve_workspace() {
     constexpr int cells = vision::max_image_rows - 2;
     reserve(state_->storage, state_->device,
@@ -273,10 +265,15 @@ size_t VisionEncoder::device_bytes() const noexcept {
 void VisionEncoder::encode(std::span<const float> normalized_patches,
                            std::span<const VisionGrid> grids, void* device_output,
                            cudaStream_t stream) {
-    const size_t output_rows = vision_output_rows(grids);
+    size_t output_rows = 0;
     size_t input_elements = 0;
-    for (const auto grid : grids)
-        input_elements += static_cast<size_t>(geometry(grid).patches) * vision::patch_width;
+    for (const auto grid : grids) {
+        const auto img = geometry(grid);
+        output_rows += img.output_rows;
+        if (output_rows > max_positions)
+            throw std::invalid_argument("DeepSeek vision spans exceed the context limit");
+        input_elements += static_cast<size_t>(img.patches) * vision::patch_width;
+    }
     if (normalized_patches.size() != input_elements ||
         (output_rows != 0 && device_output == nullptr))
         throw std::invalid_argument("Invalid DeepSeek vision encoder buffers");

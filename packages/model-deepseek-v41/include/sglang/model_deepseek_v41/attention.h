@@ -2,27 +2,19 @@
 #include "sglang/model_deepseek_v41/core.h"
 #include "sglang/model_dep_batch_api.h"
 #include "sglang/ops/deepseek_v41.h"
+#include <cuda_runtime_api.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cuda_runtime_api.h>
 #include <span>
 #include <vector>
 namespace sglang::deepseek_v41 {
-inline constexpr int32_t attention_window = 128;
-inline constexpr int32_t query_heads = 64;
-inline constexpr int32_t query_rank = 1280;
-inline constexpr int32_t output_groups = 8;
-inline constexpr int32_t output_rank = 1024;
-inline constexpr int32_t index_heads = 32;
-inline constexpr int32_t rotary_width = 64;
-inline constexpr int32_t attention_tile_rows = 256;
-inline constexpr int32_t prefill_projection_min_rows = 17;
-inline constexpr int32_t attention_projection_prefill_rows = 4096;
-inline constexpr int32_t attention_projection_wide_rows = 1024;
-inline constexpr int32_t wide_projection_threshold = 4096;
-inline constexpr int32_t wide_projection_tile = 1024;
-inline constexpr int32_t wide_projection_min_rows = 512;
+inline constexpr int32_t attention_window = 128, query_heads = 64, query_rank = 1280,
+                         output_groups = 8, output_rank = 1024, index_heads = 32, rotary_width = 64,
+                         attention_tile_rows = 256, prefill_projection_min_rows = 17,
+                         attention_projection_prefill_rows = 4096,
+                         attention_projection_wide_rows = 1024, wide_projection_threshold = 4096,
+                         wide_projection_tile = 1024, wide_projection_min_rows = 512;
 inline constexpr size_t bf16_bytes = 2;
 inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
 inline constexpr int32_t candidate_layer = kv_owner_layers.back();
@@ -35,8 +27,7 @@ struct WideProjectionBatch {
 struct WideAttentionWeights {
     Matrix query_a, query_b, window_kv, output_a, output_b;
 };
-class WideAttentionProjection {
-  public:
+struct WideAttentionProjection {
     explicit WideAttentionProjection(int device);
     bool enabled(int32_t rows) const noexcept;
     bool prepared() const noexcept;
@@ -48,10 +39,7 @@ class WideAttentionProjection {
     void project_output(const WideAttentionWeights& w, const uint8_t* in_scales,
                         const WideProjectionBatch& batch) const;
     size_t device_bytes() const noexcept;
-
-  private:
-    int device_;
-    int sm_count_ = 0;
+    int device_, sm_count_ = 0;
     DeviceBuffer input_, weight_scales_, scales_, intermediate_;
 };
 struct AttentionLane {
@@ -75,10 +63,7 @@ struct AttentionCursor {
 };
 struct PlannedLane {
     AttentionLane request;
-    int32_t window_first{};
-    int32_t window_base{};
-    int32_t tail_first{};
-    int32_t tail_base{};
+    int32_t window_first{}, window_base{}, tail_first{}, tail_base{};
 };
 struct FreshSpan {
     int32_t input_row, output_row, count;
@@ -125,8 +110,7 @@ struct AttentionPlan {
     std::array<AttentionMetadata<QuerySpan>, 2> spans;
     std::array<EmissionPlan, 2> emissions;
     std::array<int32_t, 2> max_visible{};
-    int32_t fresh_rows{};
-    int32_t legacy_sparse_rows{};
+    int32_t fresh_rows{}, legacy_sparse_rows{};
     size_t candidate_elements{};
     int32_t rows() const noexcept;
     int32_t retained_row(int32_t row) const;
@@ -145,52 +129,41 @@ struct OwnerCache {
 };
 struct TargetAttention {
     int device;
-    int32_t page_tokens;
-    int32_t page_capacity;
-    int32_t retained_workspace_rows = 0;
-    int32_t gathered_prefill_owner = -1;
-    int32_t gathered_prefill_layer = -1;
+    int32_t page_tokens, page_capacity, retained_workspace_rows = 0, gathered_prefill_owner = -1,
+                                        gathered_prefill_layer = -1;
     std::array<AttentionWeights, target_layers> layers{};
     std::array<WideAttentionWeights, target_layers> wide_weights{};
     std::array<OwnerCache, kv_owner_layers.size()> owners;
     std::vector<AttentionCursor> cursors;
     DeviceBuffer ring, media_roots, tile_scratch, fused_kv, rope_frequencies;
     size_t fast_prefill_tile_bytes = 0;
-    bool padded_decode = false;
-    bool graph_workspace = false;
-    bool banked_prefill = false;
-    bool retained_decode = false;
-    bool compact_prefill_ready = false;
+    bool padded_decode = false, graph_workspace = false, banked_prefill = false,
+         retained_decode = false, compact_prefill_ready = false;
     const FusedPrefillRun* gathered_prefill_run = nullptr;
     AttentionPlan plan, inactive_plan, upper;
     AttentionMetadata<QuerySpan> cut_spans;
     AttentionWorkspace work, inactive_work;
     WideAttentionProjection wide_projection;
-    TargetAttention(const RankWeights& weights, int32_t active_slots, int32_t page_tokens,
-                    int32_t page_capacity);
-    void allocate_pages(int32_t capacity);
-    void restore_media_root(int32_t lane, SglangModelDepMediaCaptureV1 root, int32_t prefix_hit,
+    TargetAttention(const RankWeights& w, int32_t slots, int32_t ptoks, int32_t pcap);
+    void allocate_pages(int32_t cap);
+    void restore_media_root(int32_t lane, SglangModelDepMediaCaptureV1 root, int32_t hit,
                             cudaStream_t stream);
-    static int32_t media_floor(int32_t replay) noexcept;
     void reserve_workspace(int32_t rows, cudaStream_t stream);
     void reserve_retained_decode(int32_t graph_rows);
-    void prepare(std::span<const AttentionLane> lanes, cudaStream_t stream, int32_t padded_rows = 0,
-                 bool use_graph_workspace = false);
+    void prepare(std::span<const AttentionLane> lanes, cudaStream_t s, int32_t padded = 0,
+                 bool use_graph = false);
     void write_upper_prefill_cache(const void* input, cudaStream_t stream);
     struct ForwardIO {
         const void* input = nullptr;
         void* output = nullptr;
     };
-    void forward_layer(int32_t layer, ForwardIO io, cudaStream_t stream, bool retained_decode_flag);
+    void forward_layer(int32_t layer, ForwardIO io, cudaStream_t s, bool ret_flag);
     void commit(std::span<const int32_t> ends, cudaStream_t stream);
     AttentionMemory memory() const noexcept;
     size_t device_bytes() const noexcept;
     uint64_t graph_generation() const noexcept;
-    const int32_t* positions() const noexcept;
-    std::span<const int32_t> retained_rows() const noexcept;
-    int32_t retained_row(int32_t row) const;
     bool supports_retained_decode(int32_t rows) const noexcept;
-    bool can_replay_retained_decode(int32_t rows, size_t active_rows,
+    bool can_replay_retained_decode(int32_t rows, size_t active,
                                     std::span<const AttentionLane> lanes) const noexcept;
     const AttentionPlan& queries(int32_t layer) const noexcept;
     const AttentionMetadata<QuerySpan>& query_spans(int32_t layer, int32_t ratio) const noexcept;
@@ -205,8 +178,5 @@ int32_t cache_owner(int32_t layer);
 int32_t cache_ratio(int32_t owner);
 bool indexes_at(int32_t layer);
 int32_t attention_projection_tile_rows(int32_t rows) noexcept;
-bool upper_prefill_enabled(int32_t rank_rows) noexcept;
-int32_t upper_prefill_begin(const AttentionLane& lane) noexcept;
-int32_t upper_prefill_layer() noexcept;
 bool decode_graph_eligible(std::span<const AttentionLane> lanes, int32_t graph_rows) noexcept;
 }

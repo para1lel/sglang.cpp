@@ -1,9 +1,9 @@
 #pragma once
 
-#include "sglang/qwen_sampling_api.h"
+#include "sglang/qwen_sampling.h"
 #include "sglang/text_ops.h"
 
-namespace sglang::decoder::sampling_kernels {
+namespace sglang::decoder {
 
 inline constexpr int decoder_max_generated_top_logprobs = SGLANG_QWEN_MAX_TOP_LOGPROBS;
 

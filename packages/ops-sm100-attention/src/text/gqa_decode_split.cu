@@ -1,3 +1,4 @@
+#include "sglang/ops/sm100_host.h"
 #include "sglang/text/gqa_decode_split.cuh"
 #include "sglang/text/gqa/device_geometry.cuh"
 
@@ -870,48 +871,18 @@ bool make_reuse_packet(const EagerTargetBatch& batch, int count,
     return true;
 }
 
-bool reuse_kernel_unavailable(cudaError_t status) {
-    return status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice ||
-           status == cudaErrorNotSupported;
-}
-
-std::optional<cudaError_t> reuse_failure(cudaError_t status, bool can_fall_back) {
-    const auto pending = cudaPeekAtLastError();
-    if (pending == status) {
-        (void)cudaGetLastError();
-    }
-    if (!can_fall_back) {
-        return status;
-    }
-    if (pending != cudaSuccess && pending != status) {
-        return pending;
-    }
-    return std::nullopt;
-}
-
 template <typename Lane>
 std::optional<cudaError_t> launch_reuse(const ReusePacket<Lane>& packet, int kv_heads,
                                         cudaStream_t stream) {
-    if (const auto pending = cudaPeekAtLastError(); pending != cudaSuccess) {
+    if (const auto pending = cudaPeekAtLastError(); pending != cudaSuccess)
         return pending;
-    }
-    const auto kernel = reuse_split_kernel<Lane>;
-    auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       sizeof(ReuseStorage));
-    if (status != cudaSuccess) {
-        return reuse_failure(status,
-                             status == cudaErrorInvalidValue || reuse_kernel_unavailable(status));
-    }
-    void* arguments[] = {const_cast<ReusePacket<Lane>*>(&packet)};
-    const dim3 blocks(max_splits, kv_heads, reuse_requests);
-    status =
-        cudaLaunchKernel(kernel, blocks, reuse_threads, arguments, sizeof(ReuseStorage), stream);
-    if (status != cudaSuccess) {
-        return reuse_failure(status, reuse_kernel_unavailable(status) ||
-                                         status == cudaErrorInvalidConfiguration ||
-                                         status == cudaErrorLaunchOutOfResources);
-    }
-    return cudaSuccess;
+    const auto status = sm100_host::configure_dynamic_smem(
+        reinterpret_cast<const void*>(reuse_split_kernel<Lane>), sizeof(ReuseStorage));
+    if (status != cudaSuccess)
+        return status;
+    reuse_split_kernel<Lane><<<dim3(max_splits, kv_heads, reuse_requests), reuse_threads,
+                               sizeof(ReuseStorage), stream>>>(packet);
+    return cudaGetLastError();
 }
 }
 

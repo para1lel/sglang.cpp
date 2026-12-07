@@ -24,7 +24,6 @@ struct GraphLane {
     const int* position;
     const int* rotary_position;
     TextGdnMode mode;
-    static constexpr bool narrow_gqa = true;
 };
 
 DecodeFp8Projection decode_projection(Fp8Weight weight, Bf16* output);
@@ -51,11 +50,6 @@ template <typename Lane> struct LayerBatch {
     const Lane* lanes;
     int count = 0;
     cudaStream_t stream = nullptr;
-    bool ordered_attention = false;
-    bool target_tc = false;
-    bool vector_attention = false;
-    bool grouped_target_attention = false;
-    int target_split_end = 0;
     std::uint8_t* packed_activation = nullptr;
 
     Bf16* const* attention_output = nullptr;

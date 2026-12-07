@@ -1,5 +1,6 @@
 #include "sglang/text/mtp/draft_depth.h"
 #include "sglang/ops/cuda_status.h"
+#include "sglang/ops/sm100_host.h"
 #include "sglang/text/decode_proj_sm100.cuh"
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -280,9 +281,11 @@ template <int Cols, int Stages = 2, bool Fused = false> std::optional<cudaError_
 
 }
 
-std::optional<cudaError_t> draft_depth::prepare(SglangOpsSm100DraftDepthScratchV1& scratch,
-                                                const std::uint8_t* weights, bool tensor_parallel,
-                                                cudaStream_t stream, int vocabulary_rows) {
+std::optional<cudaError_t> prepare_draft_depth(DraftDepthScratch& scratch,
+                                               const std::uint8_t* weights, bool tensor_parallel,
+                                               cudaStream_t stream, int vocabulary_rows) {
+    scratch.ready = false;
+    scratch.fused_winner = false;
     if (vocabulary_rows <= 0 || vocabulary_rows % tile_rows != 0 ||
         (tensor_parallel && vocabulary_rows != V))
         return std::nullopt;
@@ -296,15 +299,15 @@ std::optional<cudaError_t> draft_depth::prepare(SglangOpsSm100DraftDepthScratchV
     const auto type = CU_TENSOR_MAP_DATA_TYPE_UINT8;
     constexpr int rows = sm100_draft_batch_lanes;
     const auto weight_map = setup_status(tensor_map_status(
-        encode_map(target, *scratch.weights, weights, type, 1, vocabulary_rows, K, tile_rows)));
+        encode_map(target, scratch.weights, weights, type, 1, vocabulary_rows, K, tile_rows)));
     if (weight_map != cudaSuccess)
         return weight_map;
     const auto small_map = setup_status(tensor_map_status(
-        encode_map(target, *scratch.activation16, scratch.activation, type, 1, rows, K, 16)));
+        encode_map(target, scratch.activation16, scratch.activation, type, 1, rows, K, 16)));
     if (small_map != cudaSuccess)
         return small_map;
     const auto large_map = setup_status(tensor_map_status(
-        encode_map(target, *scratch.activation32, scratch.activation, type, 1, rows, K, 32)));
+        encode_map(target, scratch.activation32, scratch.activation, type, 1, rows, K, 32)));
     if (large_map != cudaSuccess)
         return large_map;
     const auto small = configure<16>();
@@ -313,19 +316,19 @@ std::optional<cudaError_t> draft_depth::prepare(SglangOpsSm100DraftDepthScratchV
     const auto large = configure<32>();
     if (large != cudaSuccess)
         return large;
-    scratch.fused_winner = 0;
     if (tensor_parallel) {
         const auto fused = configure<draft_depth_winner_rows, 4, true>();
         if (fused && *fused != cudaSuccess)
             return fused;
-        scratch.fused_winner = static_cast<int32_t>(fused.has_value());
+        scratch.fused_winner = fused.has_value();
     }
+    scratch.ready = true;
     return cudaSuccess;
 }
 
-cudaError_t draft_depth::project(const SglangOpsSm100DraftDepthViewV1& scratch, const float* maxima,
-                                 const DraftDepthRows& rows, int count, cudaStream_t stream,
-                                 int vocabulary_rows) {
+cudaError_t project_draft_depth(const DraftDepthScratch& scratch, const float* maxima,
+                                const DraftDepthRows& rows, int count, cudaStream_t stream,
+                                int vocabulary_rows) {
     if (count < 1 || count > sm100_draft_batch_lanes || vocabulary_rows <= 0 ||
         vocabulary_rows % tile_rows != 0)
         return cudaErrorInvalidValue;
@@ -336,18 +339,18 @@ cudaError_t draft_depth::project(const SglangOpsSm100DraftDepthViewV1& scratch, 
     if (count <= 16) {
         head_tc<16, 2>
             <<<vocabulary_rows / tile_rows, threads, 2 * std::size_t{stage_bytes<16>}, stream>>>(
-                *scratch.weights, *scratch.activation16, {maxima, scratch.maxima}, rows, count);
+                scratch.weights, scratch.activation16, {maxima, scratch.maxima}, rows, count);
     } else {
         head_tc<32, 2>
             <<<vocabulary_rows / tile_rows, threads, 2 * std::size_t{stage_bytes<32>}, stream>>>(
-                *scratch.weights, *scratch.activation32, {maxima, scratch.maxima}, rows, count);
+                scratch.weights, scratch.activation32, {maxima, scratch.maxima}, rows, count);
     }
     return cudaGetLastError();
 }
 
-cudaError_t draft_depth::score16(const SglangOpsSm100DraftDepthViewV1& scratch, const float* maxima,
-                                 const DraftDepthRows& rows, TextLogitCandidate* const* winners,
-                                 cudaStream_t stream) {
+cudaError_t score_draft_depth16(const DraftDepthScratch& scratch, const float* maxima,
+                                const DraftDepthRows& rows, TextLogitCandidate* const* winners,
+                                cudaStream_t stream) {
     constexpr int count = draft_depth_winner_rows;
     constexpr int stages = 4;
     auto* partial = reinterpret_cast<unsigned*>(scratch.maxima + sm100_draft_batch_lanes);
@@ -357,8 +360,7 @@ cudaError_t draft_depth::score16(const SglangOpsSm100DraftDepthViewV1& scratch, 
         return status;
     head_tc<count, stages, true>
         <<<winner_tiles, threads, stages * std::size_t{stage_bytes<count>}, stream>>>(
-            *scratch.weights, *scratch.activation16, {maxima, scratch.maxima}, rows, count,
-            partial);
+            scratch.weights, scratch.activation16, {maxima, scratch.maxima}, rows, count, partial);
     if (const auto status = cudaGetLastError(); status != cudaSuccess)
         return status;
     DraftDepthWinners output{partial, {}};

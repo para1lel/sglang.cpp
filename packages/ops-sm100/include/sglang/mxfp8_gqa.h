@@ -34,33 +34,6 @@ cudaError_t mxfp8_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages, int va
 
 namespace decoder {
 
-cudaError_t decode_gqa_preprocess(const int* position, const __nv_bfloat16* q_gate,
-                                  const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                  const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                  __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                  GqaGeometry geometry);
-
-cudaError_t mrope_gqa_preprocess(const MropePosition* positions, int rows,
-                                 const __nv_bfloat16* q_gate, const __nv_bfloat16* keys,
-                                 const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                                 __nv_bfloat16* rope_queries, __nv_bfloat16* rope_keys,
-                                 cudaStream_t stream, GqaGeometry geometry);
-
-cudaError_t prefill_gqa_queries(int position, const MropePosition* positions, int rows,
-                                const __nv_bfloat16* q_gate, const __nv_bfloat16* norm,
-                                __nv_bfloat16* queries, cudaStream_t stream, GqaGeometry geometry);
-
-cudaError_t mrope_gqa_preprocess_keys(const MropePosition* positions, int rows,
-                                      const __nv_bfloat16* keys, const __nv_bfloat16* k_norm,
-                                      __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                      GqaGeometry geometry);
-
-std::optional<cudaError_t> try_prefill_gqa_postgate_quantize(int rows, const __nv_bfloat16* q_gate,
-                                                             const __nv_bfloat16* attention,
-                                                             TextFp8Activation activation,
-                                                             cudaStream_t stream,
-                                                             GqaGeometry geometry);
-
 bool short_verify_supported(const PagedDecodeLane* lanes, int count);
 
 cudaError_t short_verify_gqa(const PagedDecodeLane* lanes, int count, cudaStream_t stream);
@@ -69,34 +42,6 @@ cudaError_t short_verify_gqa_shared(const PagedDecodeLane* lanes, const void* co
 cudaError_t short_verify_gqa_shared(const PagedDecodeLane* device_lanes, const int* indices,
                                     const void* const* requests, int count, GqaGeometry geometry,
                                     cudaStream_t stream);
-}
-
-cudaError_t text_gqa_preprocess(int first_position, int token_count, const __nv_bfloat16* q_gate,
-                                const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                GqaGeometry geometry);
-
-cudaError_t text_gqa_preprocess_keys(int first_position, int token_count, const __nv_bfloat16* keys,
-                                     const __nv_bfloat16* k_norm, __nv_bfloat16* rope_keys,
-                                     cudaStream_t stream, GqaGeometry geometry);
-
-cudaError_t text_gqa_postgate(int token_count, const __nv_bfloat16* q_gate,
-                              const __nv_bfloat16* attention, __nv_bfloat16* output,
-                              cudaStream_t stream, GqaGeometry geometry);
-
-namespace decoder {
-
-cudaError_t tensor_core_multirow_prefill_gqa(Mxfp8KvCache cache, Mxfp8PageTable pages, int position,
-                                             int rows, const __nv_bfloat16* queries,
-                                             __nv_bfloat16* output, cudaStream_t stream,
-                                             GqaGeometry geometry = gqa_full_geometry);
-
-cudaError_t mtp_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages, int position,
-                              const __nv_bfloat16* queries, __nv_bfloat16* output,
-                              ExactGqaWorkspace workspace, cudaStream_t stream,
-                              GqaGeometry geometry = gqa_full_geometry);
-
 }
 
 }

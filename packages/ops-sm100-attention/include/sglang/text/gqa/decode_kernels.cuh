@@ -51,15 +51,13 @@ template <int Heads>
 __device__ void exact_scores(Mxfp8KvCache cache, const std::int32_t* pages, int last,
                              const __nv_bfloat16* queries, decoder::ExactGqaWorkspace workspace);
 
-__device__ bool replay_values_aligned(Mxfp8KvCache cache);
-
 struct ReplayValueTile {
     int group;
     int count;
 };
 
 __device__ void load_replay_values(Mxfp8KvCache cache, int page, int token, int kv_head,
-                                   ReplayValueTile range, bool aligned_values,
+                                   ReplayValueTile range,
                                    float (&values)[replay_tile][vector_replay_channels]);
 
 struct ReplayChannel {
@@ -86,10 +84,8 @@ __device__ void vector_replay_body(Mxfp8KvCache cache, const std::int32_t* pages
                                    decoder::ExactGqaWorkspace workspace, __nv_bfloat16* output,
                                    int head, int group);
 
-template <bool RecomputeScores>
 __device__ __noinline__ void ordered_replay(Mxfp8KvCache cache, const std::int32_t* pages, int last,
-                                            const float* scores, const __nv_bfloat16* queries,
-                                            __nv_bfloat16* output);
+                                            const __nv_bfloat16* queries, __nv_bfloat16* output);
 
 __device__ __noinline__ void wide_decode_head(decoder::PagedDecodeLane input, int head);
 

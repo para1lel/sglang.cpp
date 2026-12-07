@@ -1,4 +1,5 @@
 #include "sglang/prefill_fp8.h"
+#include "sglang/ops/sm100_host.h"
 #include "sglang/ops/cuda_status.h"
 #include "sglang/text/decode_proj.h"
 #include "sglang/text/decode_proj_sm100.cuh"
@@ -349,13 +350,6 @@ __global__ __launch_bounds__(Config::threads, Config::resident) void fp8_tma(
     store_tile<Config>(epilogue, slice, {row_base, column}, rows);
 }
 
-CUresult encode_map(PFN_cuTensorMapEncodeTiled_v12000 encode, CUtensorMap& map,
-                    const std::uint8_t* data, int rows, int width, int tile) {
-    return decode_proj::encode_tiled_map(encode, map, data,
-                                         {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, rows, width, tile},
-                                         CU_TENSOR_MAP_L2_PROMOTION_NONE);
-}
-
 struct ByteSpan {
     std::uintptr_t begin;
     std::uintptr_t end;
@@ -402,19 +396,6 @@ bool valid_buffers(const std::uint8_t* weight, const __nv_bfloat16* weight_scale
            });
 }
 
-cudaError_t current_stream_device(cudaStream_t stream, int& device) {
-    auto status = cudaGetDevice(&device);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    int stream_device = 0;
-    status = cudaStreamGetDevice(stream, &stream_device);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    return stream_device == device ? cudaSuccess : cudaErrorInvalidResourceHandle;
-}
-
 cudaError_t consume_tma_error(cudaError_t direct) {
     const auto recorded = cudaGetLastError();
     return !ops_sm100::terminal_cuda_error(direct) && ops_sm100::terminal_cuda_error(recorded)
@@ -433,93 +414,53 @@ std::optional<cudaError_t>
 launch_tma(const std::uint8_t* weight, const __nv_bfloat16* weight_scales,
            TextFp8ActivationView input, GemmShape shape, Output output, TmaLaunch launch) {
     const auto [rows, out_width, in_width] = shape;
-    const auto device = launch.device;
-    const auto row_tile_group = launch.row_tile_group;
     constexpr int shared_bytes = Config::copies * Config::stage_bytes;
-    const auto kernel = fp8_tma<Config, Output>;
-    cudaFuncAttributes attributes{};
-    auto status = cudaFuncGetAttributes(&attributes, kernel);
-    if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice) {
-        return std::nullopt;
-    }
-    if (status != cudaSuccess) {
+    sm100_host::DeviceInfo info{};
+    if (const auto status = sm100_host::query_device(launch.device, info);
+        !status || *status != cudaSuccess) {
         return status;
     }
-    int shared_limit = 0;
-    status = cudaDeviceGetAttribute(&shared_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    if (status != cudaSuccess) {
+    if (const auto status = sm100_host::configure_dynamic_smem(
+            reinterpret_cast<const void*>(fp8_tma<Config, Output>), shared_bytes,
+            info.max_smem_optin);
+        !status || *status != cudaSuccess) {
+        return status ? consume_tma_error(*status) : status;
+    }
+    PFN_cuTensorMapEncodeTiled_v12000 encode = nullptr;
+    if (const auto status = sm100_host::tma_encoder(encode); !status || *status != cudaSuccess) {
         return status;
     }
-    if (static_cast<std::size_t>(shared_limit) < shared_bytes + attributes.sharedSizeBytes) {
-        return std::nullopt;
-    }
-    void* entry = nullptr;
-    status = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &entry, 12000,
-                                              cudaEnableDefault, nullptr);
-    if (status == cudaErrorNotSupported) {
-        const auto recorded = cudaGetLastError();
-        if (recorded == cudaSuccess || recorded == status)
-            return std::nullopt;
-        return recorded;
-    }
-    if (status == cudaSuccess && !entry) {
-        return std::nullopt;
-    }
-    if (status != cudaSuccess) {
-        return status;
-    }
-    const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(entry);
     CUtensorMap activation_map;
     CUtensorMap weight_map;
-    auto encoded = encode_map(encode, activation_map, input.values, rows, in_width, Config::rows);
+    auto encoded = decode_proj::encode_tiled_map(
+        encode, activation_map, input.values,
+        {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, rows, in_width, Config::rows},
+        CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     if (encoded == CUDA_SUCCESS) {
-        encoded = encode_map(encode, weight_map, weight, out_width, in_width, Config::cols);
+        encoded = decode_proj::encode_tiled_map(
+            encode, weight_map, weight,
+            {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, out_width, in_width, Config::cols},
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     }
     if (encoded != CUDA_SUCCESS) {
-        if (encoded == CUDA_ERROR_NOT_SUPPORTED) {
-            return std::nullopt;
-        }
-        return ops_sm100::cuda_driver_status(encoded);
+        return encoded == CUDA_ERROR_NOT_SUPPORTED
+                   ? std::nullopt
+                   : std::optional<cudaError_t>(ops_sm100::cuda_driver_status(encoded));
     }
-    status =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
-    if (status != cudaSuccess) {
-        return consume_tma_error(status);
-    }
-    KernelShape kernel_shape{rows, out_width, in_width / group_size, row_tile_group};
-    void* args[] = {
-        &activation_map,
-        &weight_map,
-        static_cast<void*>(&input.scales),
-        static_cast<void*>(&weight_scales),
-        &kernel_shape,
-        static_cast<void*>(&output),
-    };
-    const dim3 grid((1 + (out_width - 1) / Config::cols) * row_tile_group,
-                    1 + (rows - 1) / (Config::rows * row_tile_group));
-    const auto launched =
-        cudaLaunchKernel(kernel, grid, Config::threads, args, shared_bytes, launch.stream);
+    KernelShape kernel_shape{rows, out_width, in_width / group_size, launch.row_tile_group};
+    const dim3 grid((1 + (out_width - 1) / Config::cols) * launch.row_tile_group,
+                    1 + (rows - 1) / (Config::rows * launch.row_tile_group));
+    fp8_tma<Config, Output><<<grid, Config::threads, shared_bytes, launch.stream>>>(
+        activation_map, weight_map, input.scales, weight_scales, kernel_shape, output);
+    const auto launched = cudaGetLastError();
     return launched == cudaSuccess ? launched : consume_tma_error(launched);
 }
 
 std::optional<cudaError_t> tma_device(cudaStream_t stream, int& device) {
-    auto status = current_stream_device(stream, device);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    int major = 0;
-    int minor = 0;
-    status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-    if (status == cudaSuccess) {
-        status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-    }
-    if (status != cudaSuccess) {
-        return status;
-    }
-    if (major != 10 || minor != 0) {
-        return std::nullopt;
-    }
-    return cudaSuccess;
+    sm100_host::DeviceInfo info{};
+    const auto status = sm100_host::stream_info(stream, info);
+    device = info.device;
+    return status;
 }
 
 std::optional<cudaError_t> launch_single_tma(const std::uint8_t* weight,

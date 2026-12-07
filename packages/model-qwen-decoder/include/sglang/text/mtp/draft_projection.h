@@ -37,7 +37,7 @@ template <typename State, typename Work> class DraftProjectionBatch {
     void prepare_attention(const MtpDraftInput* rows, int count, const GqaLayer& gqa, bool score,
                            GqaGeometry geometry, bool grouped_rope) const;
 
-    void read_attention(const MtpDraftInput* rows, bool online) const;
+    void read_attention(const MtpDraftInput* rows) const;
 
     void gate_attention(GqaGeometry geometry = gqa_full_geometry) const;
 
@@ -46,7 +46,7 @@ template <typename State, typename Work> class DraftProjectionBatch {
   private:
     void append(const MtpDraftInput* rows, int count, const Bf16* q_norm, const Bf16* k_norm,
                 bool score, GqaGeometry geometry) const;
-    template <int Width> void read_attention_packets(const MtpDraftInput* rows, bool online) const;
+    template <int Width> void read_attention_packets(const MtpDraftInput* rows) const;
 
     void submit_joined_kv(const TextFp8DecodeTarget* targets, const TextFp8Projection* rows,
                           int first, int columns) const;

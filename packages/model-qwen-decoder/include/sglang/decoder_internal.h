@@ -8,7 +8,6 @@
 #include "sglang/runtime/backend/cuda_backend_policy.h"
 #include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/runtime/cache/kv_residency_policy.h"
-#include "sglang/runtime/execution/decoder_execution_policy.h"
 #include "sglang/runtime/model/qwen_request.h"
 #include "sglang/runtime/model/qwen_weight_shard.h"
 
@@ -151,11 +150,9 @@ struct ForwardLane {
     int token_id = 0;
     int position = 0;
     TextGdnMode mode = TextGdnMode::decode;
-    bool narrow_gqa = false;
     const Bf16* feature = nullptr;
     const MropePosition* mrope = nullptr;
     int rotary_position = -1;
-    ExactGqaWorkspace singleton_scores{};
 };
 
 struct BatchDecodeBinding {
@@ -171,7 +168,7 @@ struct BatchDecodeBinding {
 
 template <> BatchDecodeBinding* Allocations::allocate<BatchDecodeBinding>(std::size_t count);
 
-enum class BatchGraphAttention { direct, split, paged };
+enum class BatchGraphAttention { direct, split };
 
 struct BatchGraphBindings {
     BatchDecodeBinding lanes[decoder_batch_max_lanes];
@@ -215,8 +212,7 @@ struct Decoder::Model {
     Model(const std::filesystem::path& directory, int cuda_device,
           const decoder::WeightSharding& sharding = decoder::WeightSharding{});
 
-    bool is_b200() const;
-    int target_split_end() const;
+    static bool is_b200();
     void forward(const decoder::ForwardLane* lanes, int count, cudaStream_t stream) const;
     bool forward_tp(const Model& peer, const decoder::ForwardLane* primary_lanes,
                     const decoder::ForwardLane* peer_lanes, int count, cudaStream_t stream,
@@ -283,7 +279,7 @@ struct Decoder::Model {
                         int step_budget) const;
     void advance_serial(decoder::Request& request, decoder::RequestProgress& progress, int input,
                         int rotary_delta) const;
-    bool serial_graph(const DecoderOptions& options, int prompt_count, int limit) const;
+    static bool serial_graph(const DecoderOptions& options, int prompt_count, int limit);
     void acquire_serial_request(std::unique_ptr<decoder::Request>& storage,
                                 decoder::Request::StorageOptions setup,
                                 const std::shared_ptr<const decoder::MultimodalInput>& media) const;
@@ -324,8 +320,6 @@ struct Decoder::Model {
 
     int device;
     std::string accelerator_name;
-    decoder::CudaBackendPolicy backend{};
-    decoder::DecoderExecutionPolicy execution{};
     std::shared_ptr<decoder::QwenAllocations> memory;
     std::array<decoder::Layer, decoder::layer_count> layers{};
     const decoder::Bf16* embedding = nullptr;
@@ -384,11 +378,9 @@ struct DecodeGraphs {
     struct Slot {
         int width = 0;
         std::uint32_t split = 0;
-        std::uint32_t paged = 0;
         std::uint64_t used = 0;
     };
     std::unique_ptr<BatchGraphScratch> scratch;
-    std::optional<ExactGqaWorkspace> singleton_scores;
     std::array<Slot, Allocations::batch_graph_slots> slots{};
     std::uint64_t clock = 0;
 };
@@ -401,10 +393,8 @@ struct DecodeRun {
 struct DecodeRunOptions {
     bool cuda_graphs;
     bool graph_step;
-    bool narrow_allowed;
 };
 
 DecodeRun run_decode_lanes(const DecoderModel& model, Allocations& execution, DecodeGraphs& graphs,
-                           ForwardLane* lanes, int count, DecodeRunOptions options);
-
+                           const ForwardLane* lanes, int count, DecodeRunOptions options);
 }

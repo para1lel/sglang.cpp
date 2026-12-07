@@ -394,8 +394,8 @@ __global__ void packed_vocab_rms_kernel(const __grid_constant__ decoder::TcVocab
                                        {row.normalized, nullptr}, packed + offset);
 }
 
-template <bool HasResidual, bool PackedGroups = false, bool LaunchDependents = false,
-          bool AsyncStage = PackedGroups, bool Peer = false>
+template <bool HasResidual, bool PackedGroups = false, bool AsyncStage = PackedGroups,
+          bool Peer = false>
 __device__ __forceinline__ void rms_quantize(const __nv_bfloat16* branch, __nv_bfloat16* residual,
                                              const __nv_bfloat16* weight, __nv_bfloat16* normalized,
                                              TextFp8Activation activation,
@@ -432,34 +432,30 @@ __device__ __forceinline__ void rms_quantize(const __nv_bfloat16* branch, __nv_b
         asm volatile("cp.async.wait_group 0;" ::: "memory");
     }
     __syncthreads();
-    if constexpr (LaunchDependents) {
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-    }
     rms_quantize_staged<HasResidual, PackedGroups>(
         {branch_values, residual_values, gains, residual, normalized}, activation);
 }
 
-template <bool HasResidual, bool PackedGroups = false, bool LaunchDependents = false,
-          bool AsyncStage = PackedGroups>
+template <bool HasResidual, bool PackedGroups = false, bool AsyncStage = PackedGroups>
 __global__ void prefill_rms_quantize(const __nv_bfloat16* branch, __nv_bfloat16* residual,
                                      const __nv_bfloat16* weight, __nv_bfloat16* normalized,
                                      TextFp8Activation activation) {
     const auto offset = static_cast<std::size_t>(blockIdx.x) * rms_hidden_width;
     activation.values += offset;
     activation.scales += offset / text_fp8_group_size;
-    rms_quantize<HasResidual, PackedGroups, LaunchDependents, AsyncStage>(
-        branch + offset, HasResidual ? residual + offset : nullptr, weight, normalized + offset,
-        activation);
+    rms_quantize<HasResidual, PackedGroups, AsyncStage>(branch + offset,
+                                                        HasResidual ? residual + offset : nullptr,
+                                                        weight, normalized + offset, activation);
 }
 
-template <bool PackedGroups, bool LaunchDependents, bool AsyncStage>
+template <bool PackedGroups, bool AsyncStage>
 __global__ void prefill_peer_rms_kernel(const Bf16* first, const Bf16* second, Bf16* residual,
                                         const Bf16* gain, Bf16* normalized,
                                         TextFp8Activation activation) {
     const auto offset = static_cast<std::size_t>(blockIdx.x) * rms_hidden_width;
     activation.values += offset;
     activation.scales += offset / text_fp8_group_size;
-    rms_quantize<true, PackedGroups, LaunchDependents, AsyncStage, true>(
+    rms_quantize<true, PackedGroups, AsyncStage, true>(
         first + offset, residual + offset, gain, normalized + offset, activation, second + offset);
 }
 
@@ -515,20 +511,16 @@ cudaError_t decoder::normalize_draft_inputs(DraftRmsInputRows rows, const Bf16* 
                                             cudaStream_t stream) {
     auto launch_embeddings = *rows.embeddings;
     auto launch_hidden = *rows.hidden;
-    void* args[] = {
-        &launch_embeddings,
-        &launch_hidden,
-        static_cast<void*>(&embedding_weight),
-        static_cast<void*>(&hidden_weight),
-    };
-    return cudaLaunchKernel(draft_input_rms, dim3(count, 2), block_threads, args, 0, stream);
+    draft_input_rms<<<dim3(count, 2), block_threads, 0, stream>>>(launch_embeddings, launch_hidden,
+                                                                  embedding_weight, hidden_weight);
+    return cudaGetLastError();
 }
 
 cudaError_t decoder::normalize_draft_output(const DraftRmsRows& rows, const Bf16* weight, int count,
                                             cudaStream_t stream) {
     auto launch_rows = rows;
-    void* args[] = {&launch_rows, static_cast<void*>(&weight)};
-    return cudaLaunchKernel(draft_output_rms, count, block_threads, args, 0, stream);
+    draft_output_rms<<<count, block_threads, 0, stream>>>(launch_rows, weight);
+    return cudaGetLastError();
 }
 
 cudaError_t decoder::verify_quantize_fp8(VerifyQuantizeRows rows, int width, cudaStream_t stream) {
@@ -637,7 +629,7 @@ cudaError_t decoder::prefill_peer_rms_quantize(PrefillPeerNormRow row, const __n
 
 cudaError_t decoder::prefill_peer_rms_quantize_rows(PrefillPeerNormRow row, const Bf16* peer,
                                                     int rank, int rows, bool vector,
-                                                    RmsQuantizeLaunch launch, cudaStream_t stream) {
+                                                    bool full_group_prefill, cudaStream_t stream) {
     if (rows <= 0 || rows > grouped_prefill_max_rows || rank < 0 || rank > 1 ||
         !aligned_prefill_peer_norm(row) || peer == nullptr || !aligned(peer, alignof(uint4)) ||
         (!vector && row.normalized == nullptr) || (vector && rows != grouped_prefill_max_rows)) {
@@ -647,27 +639,17 @@ cudaError_t decoder::prefill_peer_rms_quantize_rows(PrefillPeerNormRow row, cons
         std::swap(row.branch, peer);
     if (vector)
         return launch_prefill_norm_vector<true>(row, peer, stream);
-    using Launch = RmsQuantizeLaunch;
-    const bool prefetch = launch == Launch::prefetch_decode_weights;
-    void* args[]{
-        static_cast<void*>(&row.branch),     static_cast<void*>(&peer),
-        static_cast<void*>(&row.residual),   static_cast<void*>(&row.gain),
-        static_cast<void*>(&row.normalized), &row.activation,
-    };
-    const auto kernel = [&] {
-        if (launch == Launch::full_group_prefill && rows == grouped_prefill_max_rows)
-            return prefill_peer_rms_kernel<true, false, false>;
-        if (rows >= 2 && rows <= 32) {
-            if (prefetch || (launch == Launch::packed_gate_up && rows == 32))
-                return prefill_peer_rms_kernel<true, true, true>;
-            return prefill_peer_rms_kernel<true, false, true>;
-        }
-        if (prefetch)
-            return prefill_peer_rms_kernel<false, true, false>;
-        return prefill_peer_rms_kernel<false, false, false>;
-    }();
-    return wide_verify_launch_status(
-        cudaLaunchKernel(kernel, rows, block_threads, args, 0, stream));
+    if (full_group_prefill && rows == grouped_prefill_max_rows) {
+        prefill_peer_rms_kernel<true, false><<<rows, block_threads, 0, stream>>>(
+            row.branch, peer, row.residual, row.gain, row.normalized, row.activation);
+    } else if (rows >= 2 && rows <= 32) {
+        prefill_peer_rms_kernel<true, true><<<rows, block_threads, 0, stream>>>(
+            row.branch, peer, row.residual, row.gain, row.normalized, row.activation);
+    } else {
+        prefill_peer_rms_kernel<false, false><<<rows, block_threads, 0, stream>>>(
+            row.branch, peer, row.residual, row.gain, row.normalized, row.activation);
+    }
+    return wide_verify_launch_status(cudaGetLastError());
 }
 
 std::optional<cudaError_t>
@@ -690,7 +672,7 @@ cudaError_t
 decoder::tensor_core_prefill_rms_quantize(const __nv_bfloat16* branch, __nv_bfloat16* residual,
                                           const __nv_bfloat16* weight, int width, int rows,
                                           __nv_bfloat16* normalized, TextFp8Activation activation,
-                                          cudaStream_t stream, RmsQuantizeLaunch launch) {
+                                          cudaStream_t stream, bool full_group_prefill) {
     if (width != rms_hidden_width || !aligned(branch, alignof(uint4)) ||
         !aligned(residual, alignof(uint4)) || !aligned(weight, alignof(uint4))) {
         const auto status =
@@ -699,41 +681,33 @@ decoder::tensor_core_prefill_rms_quantize(const __nv_bfloat16* branch, __nv_bflo
                    ? text_quantize_fp8_rows(normalized, width, rows, activation, stream)
                    : status;
     }
-    void* args[] = {
-        static_cast<void*>(&branch),
-        static_cast<void*>(&residual),
-        static_cast<void*>(&weight),
-        static_cast<void*>(&normalized),
-        &activation,
-    };
-    const bool prefetch_weights = launch == RmsQuantizeLaunch::prefetch_decode_weights;
-    if (launch == RmsQuantizeLaunch::full_group_prefill && rows == 4096 &&
-        aligned(activation.values, alignof(uint2))) {
+    if (full_group_prefill && rows == 4096 && aligned(activation.values, alignof(uint2))) {
         const auto pending = cudaGetLastError();
         if (pending != cudaSuccess)
             return pending;
-        const auto kernel = residual != nullptr ? prefill_rms_quantize<true, true, false, false>
-                                                : prefill_rms_quantize<false, true, false, false>;
-        const auto status = cudaLaunchKernel(kernel, rows, block_threads, args, 0, stream);
-        const auto recorded = cudaGetLastError();
-        return status == cudaSuccess ? recorded : status;
+        if (residual != nullptr) {
+            prefill_rms_quantize<true, true, false><<<rows, block_threads, 0, stream>>>(
+                branch, residual, weight, normalized, activation);
+        } else {
+            prefill_rms_quantize<false, true, false><<<rows, block_threads, 0, stream>>>(
+                branch, residual, weight, normalized, activation);
+        }
+        return cudaGetLastError();
     }
     if (residual != nullptr && rows >= 2 && rows <= 32 &&
         aligned(activation.values, alignof(uint2))) {
-        const bool early =
-            prefetch_weights || (launch == RmsQuantizeLaunch::packed_gate_up && rows == 32);
-        const auto kernel =
-            early ? prefill_rms_quantize<true, true, true> : prefill_rms_quantize<true, true>;
-        return cudaLaunchKernel(kernel, rows, block_threads, args, 0, stream);
+        prefill_rms_quantize<true, true>
+            <<<rows, block_threads, 0, stream>>>(branch, residual, weight, normalized, activation);
+        return cudaGetLastError();
     }
-    if (prefetch_weights) {
-        const auto kernel = residual != nullptr ? prefill_rms_quantize<true, false, true>
-                                                : prefill_rms_quantize<false, false, true>;
-        return cudaLaunchKernel(kernel, rows, block_threads, args, 0, stream);
+    if (residual != nullptr) {
+        prefill_rms_quantize<true>
+            <<<rows, block_threads, 0, stream>>>(branch, residual, weight, normalized, activation);
+    } else {
+        prefill_rms_quantize<false>
+            <<<rows, block_threads, 0, stream>>>(branch, residual, weight, normalized, activation);
     }
-    const auto kernel =
-        residual != nullptr ? prefill_rms_quantize<true> : prefill_rms_quantize<false>;
-    return cudaLaunchKernel(kernel, rows, block_threads, args, 0, stream);
+    return cudaGetLastError();
 }
 
 cudaError_t text_rms_norm(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
@@ -758,22 +732,17 @@ cudaError_t text_rms_norm(const __nv_bfloat16* branch, const __nv_bfloat16* resi
         const auto kernel = residual != nullptr ? with_residual : without_residual;
         return cudaLaunchKernel(kernel, 1, block_threads, args, 0, stream);
     }
-    void* args[] = {
-        static_cast<void*>(&branch), static_cast<void*>(&residual),
-        static_cast<void*>(&weight), &width,
-        static_cast<void*>(&output), static_cast<void*>(&residual_output),
-    };
-    return cudaLaunchKernel(rms_norm_kernel<false>, 1, block_threads, args, 0, stream);
+    rms_norm_kernel<false>
+        <<<1, block_threads, 0, stream>>>(branch, residual, weight, width, output, residual_output);
+    return cudaGetLastError();
 }
 
 cudaError_t text_final_rms_bound(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
                                  const __nv_bfloat16* weight, __nv_bfloat16* output,
                                  const TextModelStateRow* device_state, cudaStream_t stream) {
-    void* args[] = {
-        static_cast<void*>(&branch), static_cast<void*>(&residual),     static_cast<void*>(&weight),
-        static_cast<void*>(&output), static_cast<void*>(&device_state),
-    };
-    return cudaLaunchKernel(final_rms_bound, 1, block_threads, args, 0, stream);
+    final_rms_bound<<<1, block_threads, 0, stream>>>(branch, residual, weight, output,
+                                                     device_state);
+    return cudaGetLastError();
 }
 
 cudaError_t text_rms_norm_rows(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
@@ -784,12 +753,9 @@ cudaError_t text_rms_norm_rows(const __nv_bfloat16* branch, const __nv_bfloat16*
         output == residual_output) {
         return cudaErrorInvalidValue;
     }
-    void* args[] = {
-        static_cast<void*>(&branch), static_cast<void*>(&residual),
-        static_cast<void*>(&weight), &width,
-        static_cast<void*>(&output), static_cast<void*>(&residual_output),
-    };
-    return cudaLaunchKernel(rms_norm_kernel<true>, rows, block_threads, args, 0, stream);
+    rms_norm_kernel<true><<<rows, block_threads, 0, stream>>>(branch, residual, weight, width,
+                                                              output, residual_output);
+    return cudaGetLastError();
 }
 
 cudaError_t text_rms_norm_pair_rows(const __nv_bfloat16* first, const __nv_bfloat16* second,
@@ -800,16 +766,9 @@ cudaError_t text_rms_norm_pair_rows(const __nv_bfloat16* first, const __nv_bfloa
         second_weight == nullptr || output == nullptr || width <= 0 || rows <= 0) {
         return cudaErrorInvalidValue;
     }
-    void* args[] = {
-        static_cast<void*>(&first),
-        static_cast<void*>(&second),
-        static_cast<void*>(&first_weight),
-        static_cast<void*>(&second_weight),
-        &width,
-        static_cast<void*>(&output),
-    };
-    return cudaLaunchKernel(rms_norm_pair_rows_kernel, dim3(rows, 2), block_threads, args, 0,
-                            stream);
+    rms_norm_pair_rows_kernel<<<dim3(rows, 2), block_threads, 0, stream>>>(
+        first, second, first_weight, second_weight, width, output);
+    return cudaGetLastError();
 }
 
 }

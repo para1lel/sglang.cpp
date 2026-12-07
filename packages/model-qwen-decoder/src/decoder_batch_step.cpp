@@ -174,7 +174,7 @@ void DecoderBatch::State::dispatch_step_lanes(StepLanes& lanes, int max_rows, St
                                               const WideMtpGroups& wide_groups,
                                               const PrefillCheckpointBatch& checkpoints) {
     auto* const stream = execution.stream();
-    const bool regular_graph = DecoderExecutionPolicy::regular_decode_graph(lanes.count);
+    const bool regular_graph = lanes.count >= 1 && lanes.count <= decoder_batch_max_lanes;
     bool capture = options.cuda_graphs;
     for (int slot = 0; capture && slot < options.max_lanes; ++slot) {
         if (lanes.packed_slots[slot] >= 0)
@@ -188,8 +188,7 @@ void DecoderBatch::State::dispatch_step_lanes(StepLanes& lanes, int max_rows, St
                                   lanes.single_count, stream);
     } else {
         run = run_decode_lanes(model, execution, storage->decode_graphs, lanes.work.data(),
-                               lanes.count,
-                               {capture, regular_graph, model.execution.narrow_eager_decode});
+                               lanes.count, {capture, regular_graph});
         if (lanes.single_count != 0)
             model.forward(lanes.single_prefill.data(), lanes.single_count, stream);
     }
@@ -236,7 +235,7 @@ bool DecoderBatch::State::score_step_lanes(const StepLanes& lanes, const DecodeR
 void DecoderBatch::State::prefill(const PrefillRows& rows, DecoderBatchStepStats& stats,
                                   const PrefillCheckpointBatch& checkpoints) {
     auto* const stream = execution.stream();
-    const int limit = model.execution.prefill_limit();
+    const int limit = batch_prefill_tile_rows;
     std::array<PrefillGrant, decoder_batch_max_lanes> grants;
     std::array<PrefillGrant, decoder_batch_max_lanes> peer_grants;
     std::array<PromptLogprobCapture, decoder_batch_max_lanes> captures{};

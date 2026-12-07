@@ -1,9 +1,7 @@
 #pragma once
 
-#include "sglang/model_qwen/detail/plugin/model_state.h"
 #include "sglang/decoder.h"
-
-#include "sglang/qwen_decoder_api.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
 
 namespace sglang::model_qwen {
 

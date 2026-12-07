@@ -1,5 +1,0 @@
-option("ops-sm100-attention-version")
-    set_default("1.0.0")
-    set_showmenu(true)
-    set_description("Plugin version string for the SM100 attention operator package")
-option_end()

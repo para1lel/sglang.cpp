@@ -160,9 +160,4 @@ struct Request {
     OutputPenalties output_penalties;
 };
 
-inline constexpr int singleton_score_min_visible = 32768;
-inline constexpr int singleton_score_max_visible = 36864;
-static_assert(singleton_score_max_visible % mxfp8_page_size == 0 &&
-              singleton_score_max_visible <= text_attention_max_tokens);
-
 }

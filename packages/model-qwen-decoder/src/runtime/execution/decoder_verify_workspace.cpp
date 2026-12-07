@@ -69,8 +69,7 @@ auto tensor_map_identity(const Mxfp8KvCache& cache) {
 
 gqa_decode::SplitVariant packet_split_shape(VerificationGraphShape& shape,
                                             const VerificationRow* rows,
-                                            std::span<const bool> history, int split_end,
-                                            bool short_split) {
+                                            std::span<const bool> history) {
     std::array<PagedDecodeLane, verification_packet_rows> split;
     int split_count = 0;
     for (std::size_t index = 0; index < history.size(); ++index) {
@@ -80,7 +79,7 @@ gqa_decode::SplitVariant packet_split_shape(VerificationGraphShape& shape,
         if (history[index])
             continue;
         ++lane.long_begin;
-        if (target_split_position(row.position, split_end)) {
+        if (target_split_position(row.position, text_attention_max_tokens)) {
             split[split_count++] = {
                 row.request->caches.front(),
                 row.request->pages,
@@ -89,16 +88,15 @@ gqa_decode::SplitVariant packet_split_shape(VerificationGraphShape& shape,
             };
         } else {
             ++lane.split_begin;
-            if (!short_split || !short_split_verify_position(row, split_end))
+            if (!short_split_verify_position(row))
                 ++lane.short_split_begin;
         }
     }
-    return gqa_decode::split_variant(split.data(), split_count, split_end);
+    return gqa_decode::split_variant(split.data(), split_count, text_attention_max_tokens);
 }
 
 VerificationGraphShape graph_shape(const VerificationRow* rows, int total, int sequences,
-                                   bool packed, bool wide_forward, int split_end,
-                                   bool short_split) {
+                                   bool packed, bool wide_forward) {
     VerificationGraphShape shape{};
     shape.packed = packed;
     for (int first = 0; first < total;) {
@@ -111,8 +109,6 @@ VerificationGraphShape graph_shape(const VerificationRow* rows, int total, int s
     }
     GqaVerifySelection history{};
     const auto plan_long = [&](int packet, const VerificationRow* start, int count) {
-        if (split_end != gqa_decode::LongBatch::end)
-            return;
         GqaVerifySelection selected{};
         gqa_decode::LongBatch requests;
         const int lanes = plan_gqa_verify_long(start, count, 0, requests, selected);
@@ -130,8 +126,8 @@ VerificationGraphShape graph_shape(const VerificationRow* rows, int total, int s
             break;
         if (!packed)
             plan_long(packet, rows + first, width);
-        shape.split[packet] = packet_split_shape(
-            shape, rows + first, std::span{history}.subspan(first, width), split_end, short_split);
+        shape.split[packet] =
+            packet_split_shape(shape, rows + first, std::span{history}.subspan(first, width));
         first += width;
     }
     if (!packed && wide_forward && sequences == wide_mtp_lanes && total == wide_mtp_rows &&
@@ -330,16 +326,13 @@ bool VerificationGraphScratch::upload(const VerificationSequence* sequences, int
 bool VerificationGraph::replay(const DecoderModel& model, const VerificationSequence* sequences,
                                int count, VerificationRow* rows, int total, bool packed,
                                cudaStream_t stream) {
-    const int split_end = model.backend.target_split_end;
-    if (!std::all_of(sequences, sequences + count, [&](const VerificationSequence& sequence) {
-            return sequence.verification->graph_eligible(sequence, split_end != 0);
+    if (!std::all_of(sequences, sequences + count, [](const VerificationSequence& sequence) {
+            return sequence.verification->graph_eligible(sequence, true);
         }))
         return false;
 
-    const bool wide_forward =
-        packed || (count > decoder_batch_max_mtp_lanes && model.backend.tensor_core_decode);
-    const auto shape = graph_shape(rows, total, count, packed, wide_forward, split_end,
-                                   model.backend.vector_decode_attention);
+    const bool wide_forward = packed || count > decoder_batch_max_mtp_lanes;
+    const auto shape = graph_shape(rows, total, count, packed, wide_forward);
     auto* slot = std::find_if(slots.begin(), slots.end(),
                               [&](const Slot& item) { return item.used && item.shape == shape; });
     if (slot == slots.end()) {

@@ -2,57 +2,9 @@
 #include "sglang/text/gqa_verify_batch.h"
 
 #include <algorithm>
-#include <iostream>
 
 namespace sglang::decoder {
 namespace {
-
-ExactGqaWorkspace prepare_singleton_scores(Allocations& execution,
-                                           std::optional<ExactGqaWorkspace>& workspace) {
-    if (!workspace) {
-        check(cudaPeekAtLastError(), "Check CUDA error before allocating singleton scores");
-        constexpr auto count =
-            static_cast<std::size_t>(singleton_score_max_visible) * mxfp8_query_heads;
-        try {
-            workspace = {execution.allocate<float>(count), singleton_score_max_visible};
-        } catch (const CudaError& error) {
-            if (error.status != cudaErrorMemoryAllocation) {
-                throw;
-            }
-            const auto pending = cudaGetLastError();
-            if (pending != error.status) {
-                check(pending, "Check CUDA error before singleton score fallback");
-            }
-            workspace = ExactGqaWorkspace{};
-            std::cerr << "sglang decoder: Allocate singleton scores: "
-                      << cudaGetErrorString(error.status)
-                      << ", using direct ordered eager attention\n";
-        }
-    }
-    return *workspace;
-}
-
-ExactGqaWorkspace singleton_scores(Allocations& execution, DecodeGraphs& graphs,
-                                   const ForwardLane& lane) {
-    if (lane.position < singleton_score_min_visible - 1 ||
-        lane.position >= singleton_score_max_visible) {
-        return {};
-    }
-    const auto& request = *lane.request;
-    const int pages = (lane.position / mxfp8_page_size) + 1;
-    if (pages > request.pages.page_count || (request.pages.device_pages == nullptr) ||
-        !std::all_of(request.caches.begin(), request.caches.end(), [pages](const auto& cache) {
-            return pages <= cache.page_count && cache.key_payload && cache.value_payload &&
-                   cache.key_scales && cache.value_scales;
-        })) {
-        return {};
-    }
-    auto scores = prepare_singleton_scores(execution, graphs.singleton_scores);
-    if (scores.scores != nullptr) {
-        scores.capacity = pages * mxfp8_page_size;
-    }
-    return scores;
-}
 
 Workspace& graph_workspace(BatchGraphScratch& scratch, int index) {
     auto& work = scratch.work[index];
@@ -64,10 +16,7 @@ Workspace& graph_workspace(BatchGraphScratch& scratch, int index) {
 
 BatchGraphAttention graph_attention(const DecodeGraphs::Slot& shape, int index) {
     const auto bit = std::uint32_t{1} << static_cast<unsigned>(index);
-    if ((shape.split & bit) != 0U) {
-        return BatchGraphAttention::split;
-    }
-    return (shape.paged & bit) != 0U ? BatchGraphAttention::paged : BatchGraphAttention::direct;
+    return (shape.split & bit) != 0U ? BatchGraphAttention::split : BatchGraphAttention::direct;
 }
 
 void capture_decode_graph(const DecoderModel& model, BatchGraphScratch& scratch,
@@ -91,10 +40,7 @@ void refresh_decode_bindings(BatchGraphScratch& scratch, const ForwardLane* lane
         const auto& lane = lanes[index];
         const auto& request = *lane.request;
         const auto& work = graph_workspace(scratch, index);
-        auto scores = work.gqa_scores(request.pages.page_count * mxfp8_page_size);
-        if (lane.singleton_scores.scores != nullptr) {
-            scores = lane.singleton_scores;
-        }
+        const auto scores = work.gqa_scores(request.pages.page_count * mxfp8_page_size);
         const int rotary = lane.rotary_position < 0 ? lane.position : lane.rotary_position;
         const TextModelStateRow state =
             request.prefix_checkpoint_outputs
@@ -136,25 +82,18 @@ bool replay_decode(const DecoderModel& model, Allocations& execution, DecodeGrap
             })) {
             return false;
         }
-        const bool split = model.backend.vector_decode_attention &&
-                           target_split_position(lane.position, model.backend.target_split_end);
-        const bool paged = !model.backend.ordered_attention && count > 1 &&
-                           count <= paged_decode_lanes && paged_decode_position(lane.position);
-        if (!split && !paged && lane.singleton_scores.scores == nullptr &&
+        const bool split = target_split_position(lane.position, text_attention_max_tokens);
+        if (!split &&
             lane.position >= request.work.gqa_scores(text_attention_max_tokens).capacity) {
             return false;
         }
-        const auto bit = std::uint32_t{1} << static_cast<unsigned>(index);
         if (split)
-            shape.split |= bit;
-        if (paged)
-            shape.paged |= bit;
+            shape.split |= std::uint32_t{1} << static_cast<unsigned>(index);
     }
     auto* const begin = graphs.slots.begin();
     auto* const end = graphs.slots.end();
     auto* slot = std::find_if(begin, end, [&](const auto& entry) {
-        return entry.width == shape.width && entry.split == shape.split &&
-               entry.paged == shape.paged;
+        return entry.width == shape.width && entry.split == shape.split;
     });
     if (slot == end) {
         slot = std::min_element(begin, end,
@@ -185,17 +124,12 @@ bool replay_decode(const DecoderModel& model, Allocations& execution, DecodeGrap
 }
 
 DecodeRun run_decode_lanes(const DecoderModel& model, Allocations& execution, DecodeGraphs& graphs,
-                           ForwardLane* lanes, int count, DecodeRunOptions options) {
+                           const ForwardLane* lanes, int count, DecodeRunOptions options) {
     DecodeRun run;
     if (count == 0) {
         return run;
     }
     auto* const stream = execution.stream();
-    auto& first = lanes[0];
-    first.narrow_gqa = count == 1 && options.narrow_allowed;
-    if (first.narrow_gqa && first.mode == TextGdnMode::decode) {
-        first.singleton_scores = singleton_scores(execution, graphs, first);
-    }
     const bool graph = options.cuda_graphs && options.graph_step &&
                        replay_decode(model, execution, graphs, lanes, count);
     if (graph) {
@@ -206,13 +140,6 @@ DecodeRun run_decode_lanes(const DecoderModel& model, Allocations& execution, De
         return run;
     }
     model.forward(lanes, count, stream);
-    if (options.graph_step && !model.backend.ordered_attention &&
-        model.compute_eager_decode_logits(lanes, count, stream)) {
-        for (int index = 0; index < count; ++index) {
-            run.ready[index] = &lanes[index].request->work;
-        }
-    }
     return run;
 }
-
 }

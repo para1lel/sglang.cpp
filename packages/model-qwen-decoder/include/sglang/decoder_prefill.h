@@ -130,7 +130,7 @@ class PrefillPeerNorm {
 
     void prepare(PrefillWorkspace& root, PrefillWorkspace& peer, int root_device, int peer_device);
     bool enqueue(const std::array<PrefillPeerNormRow, 2>& norms, int rows, bool vector,
-                 bool full_causal, RmsQuantizeLaunch launch) const;
+                 bool full_causal, bool full_group_prefill) const;
 
   private:
     struct Rank {

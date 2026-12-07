@@ -31,19 +31,9 @@ struct TpOutputRows {
 
 template <typename Lane>
 LayerBatch<Lane> tp_build_batch(const Lane* lanes, int count, cudaStream_t lane_stream,
-                                const CudaBackendPolicy& policy, const TpOutputRows& output,
-                                bool tensor_parallel, std::uint8_t* packed_activation) {
-    LayerBatch<Lane> batch{
-        lanes,
-        count,
-        lane_stream,
-        policy.ordered_attention,
-        policy.tensor_core_decode,
-        policy.vector_decode_attention,
-        policy.grouped_target_attention,
-        policy.target_split_end,
-        packed_activation,
-    };
+                                const TpOutputRows& output, bool tensor_parallel,
+                                std::uint8_t* packed_activation) {
+    LayerBatch<Lane> batch{lanes, count, lane_stream, packed_activation};
     batch.attention_output = output.attention.data();
     batch.hidden_output = output.hidden.data();
     batch.tensor_parallel = tensor_parallel;
@@ -285,14 +275,13 @@ bool Decoder::Model::forward_layers_tp(const Model& peer, const Lane* primary_la
     static_assert(tp_max_forward_lanes >= verification_packet_rows);
     const TpOutputRows primary_output(primary_partials, count);
     const TpOutputRows peer_output(peer_partials, count);
-    auto primary = tp_build_batch(primary_lanes, count, stream, backend, primary_output,
-                                  tp != nullptr, primary_packed);
-    auto peer_batch = tp_build_batch(peer_lanes, count, peer_stream, peer.backend, peer_output,
-                                     tp != nullptr, peer_packed);
+    auto primary =
+        tp_build_batch(primary_lanes, count, stream, primary_output, tp != nullptr, primary_packed);
+    auto peer_batch =
+        tp_build_batch(peer_lanes, count, peer_stream, peer_output, tp != nullptr, peer_packed);
     if constexpr (std::is_same_v<Lane, VerificationRow>) {
         const bool narrow = singleton_verify && count >= 3 && count <= fused_verify_rows &&
                             primary.tensor_parallel && peer_batch.tensor_parallel &&
-                            primary.target_tc && peer_batch.target_tc &&
                             primary_packed == nullptr && peer_packed == nullptr &&
                             primary_lanes[0].binding == nullptr && peer_lanes[0].binding == nullptr;
         primary.singleton_verify_activation = narrow;

@@ -121,7 +121,7 @@ DecoderResult Decoder::generate_multimodal_impl(const std::vector<int>& template
     const bool cancelled = callbacks.is_cancelled && callbacks.is_cancelled();
     if (proposals != 0 && options.max_new_tokens > 0 && !cancelled) {
         DeviceScope selected_device(model_->device);
-        const int tile = model_->execution.prefill_limit();
+        const int tile = batch_prefill_tile_rows;
         const int limit = options.max_num_batched_tokens > 0
                               ? std::min(options.max_num_batched_tokens, tile)
                               : tile;

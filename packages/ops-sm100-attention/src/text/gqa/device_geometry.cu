@@ -23,10 +23,6 @@ SGLANG_GQA_HOST_DEVICE __inline_hint__ bool target_split_position(int position, 
     return position >= target_split_first_position && position < end;
 }
 
-SGLANG_GQA_HOST_DEVICE __inline_hint__ bool paged_decode_position(int position) {
-    return position >= paged_decode_min_visible - 1 && position < paged_decode_max_visible;
-}
-
 }
 
     #ifndef SGLANG_GQA_HOST_ONLY

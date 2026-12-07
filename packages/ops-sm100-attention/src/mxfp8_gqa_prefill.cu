@@ -137,39 +137,18 @@ __device__ __forceinline__ void flash_prefetch(FlashPayload& raw, Attention requ
                                                       range.kv_head);
 }
 
-template <bool Async, int Rows>
-__device__ void flash_stage_kv(FlashTile<Rows>& tile, const FlashPayload* raw, Attention request,
-                               FlashKeyRange range) {
-    const auto [first, visible, kv_head] = range;
+template <int Rows>
+__device__ void flash_stage_kv(FlashTile<Rows>& tile, const FlashPayload& raw, int first) {
     const int thread = static_cast<int>(threadIdx.x);
     const int channel = (thread % flash_token_lanes) * flash_vector_elements;
     const int group = channel / mxfp8_group_size;
-    const int page = Async ? 0 : request.pages[first / mxfp8_page_size];
-    const auto cache = request.cache;
     for (int index = thread / flash_token_lanes; index < flash_keys;
          index += flash_threads<Rows> / flash_token_lanes) {
         bool bad = false;
-        if constexpr (Async) {
-            flash_decode_vector(&tile.key[index][channel], &raw->key[index][channel],
-                                raw->key_scale[index][group], bad);
-            flash_decode_vector(&tile.value[index][channel], &raw->value[index][channel],
-                                raw->value_scale[index][group], bad);
-        } else if (index < visible) {
-            const int token = (first + index) % mxfp8_page_size;
-            const auto payload = payload_offset(cache.kv_heads, page, token, kv_head) + channel;
-            const auto scale = scale_offset(
-                cache.kv_heads,
-                {.physical_page = page, .token = token, .head = kv_head, .group = group});
-            flash_decode_vector(&tile.key[index][channel], cache.key_payload + payload,
-                                cache.key_scales[scale], bad);
-            flash_decode_vector(&tile.value[index][channel], cache.value_payload + payload,
-                                cache.value_scales[scale], bad);
-        } else {
-            const auto zeros = make_uint4(0, 0, 0, 0);
-            auto* key = reinterpret_cast<uint4*>(&tile.key[index][channel]);
-            auto* value = reinterpret_cast<uint4*>(&tile.value[index][channel]);
-            key[0] = key[1] = value[0] = value[1] = zeros;
-        }
+        flash_decode_vector(&tile.key[index][channel], &raw.key[index][channel],
+                            raw.key_scale[index][group], bad);
+        flash_decode_vector(&tile.value[index][channel], &raw.value[index][channel],
+                            raw.value_scale[index][group], bad);
         const auto invalid = __ballot_sync(warp_mask, int{bad});
         if (channel == 0 && ((invalid >> (threadIdx.x & 16U)) & 0xffffU) != 0U) {
             atomicMin(&tile.bad_key, first + index);
@@ -411,11 +390,11 @@ __device__ __forceinline__ void flash_protect_rows(const FlashTile<Rows>& tile,
     }
 }
 
-template <int Rows, bool Partial, bool Async>
+template <int Rows, bool Partial>
 __device__ __forceinline__ void flash_attention_tile(Attention request, int rows, int row, int head,
                                                      FlashTile<Rows>& tile,
                                                      OrderedScratch& fallback) {
-    auto* raw = Async ? reinterpret_cast<FlashPayload*>(&tile + 1) : nullptr;
+    auto& raw = *reinterpret_cast<FlashPayload*>(&tile + 1);
     const int position = request.position + row;
     const int thread = static_cast<int>(threadIdx.x);
     const FlashLane fragment{.query = (thread / 32) * flash_mma_rows, .lane = thread % 32};
@@ -425,36 +404,26 @@ __device__ __forceinline__ void flash_attention_tile(Attention request, int rows
     const int kv_head = head / ratio;
     Accumulator numerator[channels / 8]{};
     FlashSoftmax state[2]{{-CUDART_INF_F, 0.0F}, {-CUDART_INF_F, 0.0F}};
-    if constexpr (Async) {
-        flash_prefetch<Rows>(*raw, request,
-                             {.first = 0, .visible = min(flash_keys, last), .kv_head = kv_head});
-    }
+    flash_prefetch<Rows>(raw, request,
+                         {.first = 0, .visible = min(flash_keys, last), .kv_head = kv_head});
     flash_stage_query<Partial>(tile, request, query_range);
-    if constexpr (Async) {
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     for (int first = 0; first < last; first += flash_keys) {
-        flash_stage_kv<Async>(
-            tile, raw, request,
-            {.first = first, .visible = min(flash_keys, last - first), .kv_head = kv_head});
+        flash_stage_kv(tile, raw, first);
         __syncthreads();
         const int next = first + flash_keys;
-        if constexpr (Async) {
-            if (next < last) {
-                flash_prefetch<Rows>(
-                    *raw, request,
-                    {.first = next, .visible = min(flash_keys, last - next), .kv_head = kv_head});
-            }
+        if (next < last) {
+            flash_prefetch<Rows>(
+                raw, request,
+                {.first = next, .visible = min(flash_keys, last - next), .kv_head = kv_head});
         }
         if (threadIdx.x < flash_math_threads<Rows>) {
             flash_attention_step<Partial>(
                 tile, fragment, {.position = position, .first = first, .active_rows = active_rows},
                 state, numerator);
         }
-        if constexpr (Async) {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
-        }
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
     }
     if (threadIdx.x < flash_math_threads<Rows>) {
@@ -466,14 +435,14 @@ __device__ __forceinline__ void flash_attention_tile(Attention request, int rows
     }
 }
 
-template <int Rows, bool Partial, bool Async>
+template <int Rows, bool Partial>
 __launch_bounds__(flash_threads<Rows>, 1)
     __global__ void flash_prefill_attention(Attention request, int rows) {
     alignas(16) extern __shared__ unsigned char shared[];
     __shared__ OrderedScratch fallback;
-    flash_attention_tile<Rows, Partial, Async>(
-        request, rows, blockIdx.x * Rows, blockIdx.y * ordered_heads,
-        *reinterpret_cast<FlashTile<Rows>*>(shared), fallback);
+    flash_attention_tile<Rows, Partial>(request, rows, blockIdx.x * Rows,
+                                        blockIdx.y * ordered_heads,
+                                        *reinterpret_cast<FlashTile<Rows>*>(shared), fallback);
 }
 
 constexpr int min_long_prefix = 4096;
@@ -485,7 +454,7 @@ __launch_bounds__(flash_threads<Rows>, 1)
     __shared__ OrderedScratch fallback;
     const int tile = static_cast<int>(blockIdx.x);
     const int index = batch.locate(tile);
-    flash_attention_tile<Rows, Partial, true>(
+    flash_attention_tile<Rows, Partial>(
         batch.requests[index], batch.rows[index], batch.row(tile, index, Rows),
         blockIdx.y * ordered_heads, *reinterpret_cast<FlashTile<Rows>*>(batch_shared), fallback);
 }
@@ -517,9 +486,9 @@ std::optional<cudaError_t> launch_paged_batch(PagedAttentionBatch& batch, int sh
                             flash_threads<Rows>, args, bytes, stream);
 }
 
-template <bool Async> auto regular_flash_kernel(bool partial) {
-    return partial ? flash_prefill_attention<flash_rows, true, Async>
-                   : flash_prefill_attention<flash_rows, false, Async>;
+auto regular_flash_kernel(bool partial) {
+    return partial ? flash_prefill_attention<flash_rows, true>
+                   : flash_prefill_attention<flash_rows, false>;
 }
 
 struct FlashLaunchShape {
@@ -528,11 +497,11 @@ struct FlashLaunchShape {
     std::size_t bytes;
 };
 
-template <int Rows, bool Async> constexpr FlashLaunchShape flash_launch_shape() {
+template <int Rows> constexpr FlashLaunchShape flash_launch_shape() {
     return {
         .rows = Rows,
         .threads = flash_threads<Rows>,
-        .bytes = sizeof(FlashTile<Rows>) + (Async ? sizeof(FlashPayload) : 0),
+        .bytes = sizeof(FlashTile<Rows>) + sizeof(FlashPayload),
     };
 }
 
@@ -540,14 +509,14 @@ template <typename Launch>
 std::optional<cudaError_t> launch_long_flash(int tile_rows, const Launch& launch) {
     switch (tile_rows) {
     case flash_short_rows:
-        return launch(flash_prefill_attention<flash_short_rows, true, true>,
-                      flash_launch_shape<flash_short_rows, true>());
+        return launch(flash_prefill_attention<flash_short_rows, true>,
+                      flash_launch_shape<flash_short_rows>());
     case flash_medium_rows:
-        return launch(flash_prefill_attention<flash_medium_rows, true, true>,
-                      flash_launch_shape<flash_medium_rows, true>());
+        return launch(flash_prefill_attention<flash_medium_rows, true>,
+                      flash_launch_shape<flash_medium_rows>());
     case flash_wide_rows:
-        return launch(flash_prefill_attention<flash_wide_rows, true, true>,
-                      flash_launch_shape<flash_wide_rows, true>());
+        return launch(flash_prefill_attention<flash_wide_rows, true>,
+                      flash_launch_shape<flash_wide_rows>());
     default:
         return std::nullopt;
     }
@@ -609,10 +578,6 @@ std::optional<cudaError_t> launch_flash_prefill(Attention request, int rows, cud
     }
     void* args[] = {&request, &rows};
     const bool partial = rows % flash_rows != 0;
-    const bool aligned_scales = (reinterpret_cast<std::uintptr_t>(request.cache.key_scales) |
-                                 reinterpret_cast<std::uintptr_t>(request.cache.value_scales)) %
-                                    8 ==
-                                0;
     const auto launch = [&](auto kernel, FlashLaunchShape shape) -> std::optional<cudaError_t> {
         const auto [tile_rows, threads, bytes] = shape;
         cudaFuncAttributes attributes{};
@@ -630,13 +595,13 @@ std::optional<cudaError_t> launch_flash_prefill(Attention request, int rows, cud
         const dim3 blocks((rows + tile_rows - 1) / tile_rows, gqa_head_pairs(request.cache));
         return cudaLaunchKernel(kernel, blocks, threads, args, bytes, stream);
     };
-    if (aligned_scales && rows == flash_chunk && request.position >= flash_chunk) {
-        if (const auto wide = launch(flash_prefill_attention<flash_wide_rows, true, true>,
-                                     flash_launch_shape<flash_wide_rows, true>())) {
+    if (rows == flash_chunk && request.position >= flash_chunk) {
+        if (const auto wide = launch(flash_prefill_attention<flash_wide_rows, true>,
+                                     flash_launch_shape<flash_wide_rows>())) {
             return wide;
         }
     }
-    if (aligned_scales && rows < flash_chunk && request.position >= min_long_prefix) {
+    if (rows < flash_chunk && request.position >= min_long_prefix) {
         int multiprocessors = 0;
         status = cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device);
         if (status != cudaSuccess) {
@@ -648,13 +613,7 @@ std::optional<cudaError_t> launch_flash_prefill(Attention request, int rows, cud
             return long_tile;
         }
     }
-    if (aligned_scales) {
-        if (const auto regular = launch(regular_flash_kernel<true>(partial),
-                                        flash_launch_shape<flash_rows, true>())) {
-            return regular;
-        }
-    }
-    return launch(regular_flash_kernel<false>(partial), flash_launch_shape<flash_rows, false>());
+    return launch(regular_flash_kernel(partial), flash_launch_shape<flash_rows>());
 }
 
 }

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "sglang/ops/sm100.h"
 #include "sglang/ops/sm100/text_records.h"
 
 #include <cstdint>
@@ -61,22 +60,6 @@ cudaError_t text_fp8_gemm(const std::uint8_t* weight, const __nv_bfloat16* weigh
 cudaError_t text_fp8_gemv_rows(const std::uint8_t* weight, const __nv_bfloat16* weight_scales,
                                TextFp8ActivationView input, int out_width, int in_width, int rows,
                                __nv_bfloat16* output, cudaStream_t stream);
-
-cudaError_t text_fp8_decode_rows(const std::uint8_t* weight, const __nv_bfloat16* weight_scales,
-                                 TextFp8ActivationView input, int out_width, int in_width, int rows,
-                                 __nv_bfloat16* output, cudaStream_t stream);
-
-cudaError_t text_fp8_decode_rows_fused(const TextFp8DecodeTarget* targets, int count,
-                                       TextFp8ActivationView input, int in_width, int rows,
-                                       cudaStream_t stream);
-
-cudaError_t text_bf16_decode_rows(const __nv_bfloat16* weight, const __nv_bfloat16* input,
-                                  int out_width, int in_width, int rows, __nv_bfloat16* output,
-                                  cudaStream_t stream);
-
-cudaError_t text_bf16_decode_gates(const __nv_bfloat16* weight_b, const __nv_bfloat16* weight_a,
-                                   const __nv_bfloat16* input, int rows, __nv_bfloat16* output_b,
-                                   __nv_bfloat16* output_a, cudaStream_t stream);
 
 cudaError_t text_rms_norm(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
                           const __nv_bfloat16* weight, int width, __nv_bfloat16* output,

@@ -92,10 +92,12 @@ if qwen then
     end
     set_config("cuda", prefix, {force = true})
     includes("tools/xmake.lua")
-    table.join2(packages, {"ops-sm100-attention", "ops-sm100", "execution-cuda", "parallel-runtime",
-                          "sequence-cache", "model-qwen", "model-qwen-decoder",
-                          "model-qwen-vision", "model-qwen-sampling", "generation-scheduler",
-                          "api-tokenization", "api-protocols"})
+    includes("packages/ops-sm100-attention", "packages/ops-sm100",
+             "packages/model-qwen-vision", "packages/model-qwen-sampling",
+             "packages/model-qwen-decoder")
+    table.join2(packages, {"execution-cuda", "parallel-runtime", "sequence-cache",
+                          "model-qwen", "generation-scheduler", "api-tokenization",
+                          "api-protocols"})
 elseif deepseek then
     includes("packages/model-qwen")
     table.join2(packages, {"execution-cuda", "parallel-runtime", "sequence-cache",

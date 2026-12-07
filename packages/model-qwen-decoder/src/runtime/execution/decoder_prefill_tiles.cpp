@@ -129,9 +129,6 @@ TileBuffers TileBuffers::attention_segment(int offset) const {
 
 bool Chunk::project_packed(TextFp8ActivationView input,
                            std::initializer_list<PrefillFp8Projection> projections) const {
-    if (!tensor_core_fp8) {
-        return false;
-    }
     const auto status = try_prefill_fp8_packed_sm100(input, rows, hidden_size, projections, stream,
                                                      grouped_projection);
     if (!status) {
@@ -173,7 +170,7 @@ void Chunk::gdn_input(const GdnLayer& layer) const {
         project(layer.qkv, input, work.gdn_qkv);
         project(layer.z, input, work.gdn_z);
     }
-    if (tensor_core_fp8 && layer.b.rows == dims.gdn_heads && layer.a.rows == dims.gdn_heads &&
+    if (layer.b.rows == dims.gdn_heads && layer.a.rows == dims.gdn_heads &&
         layer.b.columns == hidden_size && layer.a.columns == hidden_size) {
         const auto scratch_bytes =
             static_cast<std::size_t>(rows) * dims.intermediate * sizeof(Bf16);
@@ -215,50 +212,22 @@ void Chunk::gdn_recur(const GdnLayer& layer, TextGdnState state, int bank,
     auto* scratch = chunked_recurrence ? work.mlp_gate : nullptr;
     const auto scratch_bytes = static_cast<std::size_t>(rows) * dims.intermediate * sizeof(Bf16);
     const bool local = dims.is_local_gdn();
-    if (quantized.values != nullptr) {
-        const auto status =
-            local ? tensor_core_prefill_gdn_local(rows, work.gdn_qkv, work.gdn_z, work.gdn_b,
-                                                  work.gdn_a, layer.recurrent, state,
-                                                  work.gdn_scratch, gates, quantized, stream,
-                                                  scratch, scratch_bytes, checkpoints)
-                  : tensor_core_prefill_gdn(rows, work.gdn_qkv, work.gdn_z, work.gdn_b, work.gdn_a,
-                                            layer.recurrent, state, work.gdn_scratch, gates,
-                                            quantized, stream, scratch, scratch_bytes, checkpoints);
-        check(status, "Advance and quantize prefill Gated DeltaNet");
-        return;
-    }
-    if (tensor_core_fp8) {
-        const auto status =
-            local ? tensor_core_prefill_gdn_local(rows, work.gdn_qkv, work.gdn_z, work.gdn_b,
-                                                  work.gdn_a, layer.recurrent, state,
-                                                  work.gdn_scratch, gates, work.attention, stream,
-                                                  scratch, scratch_bytes, checkpoints)
-                  : tensor_core_prefill_gdn(rows, work.gdn_qkv, work.gdn_z, work.gdn_b, work.gdn_a,
-                                            layer.recurrent, state, work.gdn_scratch, gates,
-                                            work.attention, stream, scratch, scratch_bytes,
-                                            checkpoints);
-        check(status, "Advance prefill Gated DeltaNet state");
-        return;
-    }
     const auto status =
         local
-            ? text_gdn_forward_local(rows, TextGdnMode::prefill, work.gdn_qkv, work.gdn_z,
-                                     work.gdn_b, work.gdn_a, layer.recurrent, state,
-                                     work.gdn_scratch, text_gdn_local_workspace_bytes(rows),
-                                     work.attention, stream, checkpoints)
-            : text_gdn_forward(rows, TextGdnMode::prefill, work.gdn_qkv, work.gdn_z, work.gdn_b,
-                               work.gdn_a, layer.recurrent, state, work.gdn_scratch,
-                               text_gdn_workspace_bytes(rows), work.attention, stream, checkpoints);
-    check(status, "Advance prefill Gated DeltaNet state");
+            ? tensor_core_prefill_gdn_local(rows, work.gdn_qkv, work.gdn_z, work.gdn_b, work.gdn_a,
+                                            layer.recurrent, state, work.gdn_scratch, gates,
+                                            quantized, stream, scratch, scratch_bytes, checkpoints)
+            : tensor_core_prefill_gdn(rows, work.gdn_qkv, work.gdn_z, work.gdn_b, work.gdn_a,
+                                      layer.recurrent, state, work.gdn_scratch, gates, quantized,
+                                      stream, scratch, scratch_bytes, checkpoints);
+    check(status, "Advance and quantize prefill Gated DeltaNet");
 }
 
 void Chunk::gdn_attention(const GdnLayer& layer, TextGdnState state, int bank,
                           TextGdnPrefillCheckpoints checkpoints) const {
-    const bool quantized = tensor_core_fp8;
-    gdn_recur(layer, state, bank, quantized ? activation : TextFp8Activation{}, checkpoints);
-    const auto input = quantized ? TextFp8ActivationView{activation.values, activation.scales}
-                                 : quantize(work.attention, work.dims.gdn_value_width);
-    project(layer.output, input, work.projected_attention);
+    gdn_recur(layer, state, bank, activation, checkpoints);
+    project(layer.output, TextFp8ActivationView{activation.values, activation.scales},
+            work.projected_attention);
 }
 
 void Chunk::gqa_input(const GqaLayer& layer, bool reuse_all) const {
@@ -344,7 +313,7 @@ Chunk::Chunk(PrefillProjections projections, const TileBuffers& buffers, int pos
 
 void Chunk::gqa_read(Mxfp8KvCache cache, Mxfp8PageTable pages, PairedPrefillScratch scratch) const {
     std::optional<cudaError_t> staged;
-    if (long_staging.scratch.keys != nullptr && tensor_core_fp8) {
+    if (long_staging.scratch.keys != nullptr) {
         const PagedPrefillSequence sequence{
             cache, pages, position, rows, work.rope_queries, work.attention,
         };
@@ -358,12 +327,8 @@ void Chunk::gqa_read(Mxfp8KvCache cache, Mxfp8PageTable pages, PairedPrefillScra
         }
     }
     if (!staged) {
-        staged = tensor_core_fp8 ? tensor_core_multirow_prefill_gqa(cache, pages, position, rows,
-                                                                    work.rope_queries,
-                                                                    work.attention, stream, scratch)
-                                 : mxfp8_gqa_attention(cache, pages, position + rows, position,
-                                                       rows, work.rope_queries, work.attention,
-                                                       stream, work.dims.gqa_geometry());
+        staged = tensor_core_multirow_prefill_gqa(cache, pages, position, rows, work.rope_queries,
+                                                  work.attention, stream, scratch);
     }
     check(*staged, "Read causal prefill MXFP8 attention");
 }
@@ -402,36 +367,23 @@ void Chunk::mlp(const Layer& layer) const {
         project(layer.mlp_gate, input, work.mlp_gate);
         project(layer.mlp_up, input, work.mlp_up);
     }
-    if (tensor_core_fp8) {
-        check(tensor_core_prefill_swiglu_quantize(work.mlp_gate, work.mlp_up, dims.intermediate,
-                                                  rows, activation, stream),
-              "Apply and quantize prefill SwiGLU");
-        project_scaled(layer.mlp_down, input, work.hidden,
-                       rows == 1024 || (grouped_projection && rows == grouped_prefill_max_rows));
-        return;
-    }
-    check(text_swiglu(work.mlp_gate, work.mlp_up, rows * dims.intermediate, work.mlp_gate, stream),
-          "Apply prefill SwiGLU");
-    project(layer.mlp_down, quantize(work.mlp_gate, dims.intermediate), work.hidden);
+    check(tensor_core_prefill_swiglu_quantize(work.mlp_gate, work.mlp_up, dims.intermediate, rows,
+                                              activation, stream),
+          "Apply and quantize prefill SwiGLU");
+    project_scaled(layer.mlp_down, input, work.hidden,
+                   rows == 1024 || (grouped_projection && rows == grouped_prefill_max_rows));
 }
 
 void Chunk::normalize(const Bf16* branch, Bf16* residual, const Bf16* weight,
-                      RmsQuantizeLaunch launch) const {
-    if (tensor_core_fp8) {
-        check(tensor_core_prefill_rms_quantize(branch, residual, weight, hidden_size, rows,
-                                               work.normalized, activation, stream, launch),
-              "Normalize and quantize prefill residual");
-        return;
-    }
-    check(text_rms_norm_rows(branch, residual, weight, hidden_size, rows, work.normalized, residual,
-                             stream),
-          "Normalize prefill residual");
-    quantize(work.normalized, hidden_size);
+                      bool full_group_prefill) const {
+    check(tensor_core_prefill_rms_quantize(branch, residual, weight, hidden_size, rows,
+                                           work.normalized, activation, stream, full_group_prefill),
+          "Normalize and quantize prefill residual");
 }
 
 void Chunk::normalize_tp(const Bf16* branch, Bf16* residual, const Bf16* weight,
-                         RmsQuantizeLaunch launch, bool save_normalized) const {
-    if (tensor_core_fp8 && rows == grouped_prefill_max_rows) {
+                         bool full_group_prefill, bool save_normalized) const {
+    if (rows == grouped_prefill_max_rows) {
         const auto status = try_prefill_rms_quantize_vector(
             branch, residual, weight, save_normalized ? work.normalized : nullptr, activation,
             stream);
@@ -440,7 +392,7 @@ void Chunk::normalize_tp(const Bf16* branch, Bf16* residual, const Bf16* weight,
             return;
         }
     }
-    normalize(branch, residual, weight, launch);
+    normalize(branch, residual, weight, full_group_prefill);
 }
 
 void gather_embeddings(const Bf16* embedding, const int* tokens, int rows, Bf16* residual,
@@ -500,8 +452,7 @@ void seed_ranked_prefill_draft(const std::array<const DecoderModel*, 2>& models,
         if (scratch.key_bytes < 2 * row_bytes || scratch.value_bytes < concat_bytes) {
             throw std::logic_error("Prefill tile buffers too narrow for TP draft seeding");
         }
-        const bool wmma = chunk.tensor_core_fp8 && model.backend.draft.wmma_seed_fc &&
-                          grant.position + grant.prompt_remaining >= wmma_seed_min_prompt_tokens;
+        const bool wmma = grant.position + grant.prompt_remaining >= wmma_seed_min_prompt_tokens;
         const auto hidden_offset = static_cast<std::size_t>(offset) * hidden_size;
         hidden[rank] = work.hidden + hidden_offset;
         residual[rank] = work.residual + hidden_offset;

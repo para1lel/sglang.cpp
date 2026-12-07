@@ -92,8 +92,6 @@ void DecoderBatch::TpDriver::drain_peer(const decoder::Lane& lane) const {
 decoder::ForwardLane DecoderBatch::TpDriver::mirror_lane(decoder::ForwardLane lane,
                                                          decoder::Request* peer_request) {
     lane.request = peer_request;
-    lane.narrow_gqa = false;
-    lane.singleton_scores = {};
     return lane;
 }
 

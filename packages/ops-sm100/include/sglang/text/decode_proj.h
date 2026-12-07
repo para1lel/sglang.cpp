@@ -11,12 +11,9 @@
 
 namespace sglang {
 
-using Fp8DecodeInputProducer = SglangOpsSm100Fp8DecodeInputProducerV1;
-
-std::optional<cudaError_t>
-try_text_fp8_decode_sm100(const TextFp8DecodeTarget* targets, int count,
-                          TextFp8ActivationView input, int in_width, int rows, cudaStream_t stream,
-                          const Fp8DecodeInputProducer* producer = nullptr);
+std::optional<cudaError_t> try_text_fp8_decode_sm100(const TextFp8DecodeTarget* targets, int count,
+                                                     TextFp8ActivationView input, int in_width,
+                                                     int rows, cudaStream_t stream);
 
 std::optional<cudaError_t>
 try_text_fp8_decode_sm100_rows(const TextFp8DecodeTarget* projections, int target_count,
@@ -27,11 +24,6 @@ std::optional<cudaError_t> try_text_bf16_decode_sm100(const __nv_bfloat16* weigh
                                                       const __nv_bfloat16* input, int out_width,
                                                       int in_width, int rows, __nv_bfloat16* output,
                                                       cudaStream_t stream);
-
-std::optional<cudaError_t>
-try_text_bf16_decode_gates(const __nv_bfloat16* weight_b, const __nv_bfloat16* weight_a,
-                           const __nv_bfloat16* input, int rows, __nv_bfloat16* output_b,
-                           __nv_bfloat16* output_a, int channels, cudaStream_t stream);
 
 namespace decode_proj {
 

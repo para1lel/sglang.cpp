@@ -238,10 +238,7 @@ cudaError_t launch_fp8_rows(const std::uint8_t* weight, const __nv_bfloat16* wei
     RowShape shape{
         out_width, in_width, text_fp8_group_count(in_width), rows, divide_up(rows, Count),
     };
-    void* args[] = {
-        static_cast<void*>(&weight), static_cast<void*>(&weight_scales), &input, &shape,
-        static_cast<void*>(&output),
-    };
+    constexpr int threads = fp8_packed_warps * warp_width;
     if constexpr (Count == 8) {
         constexpr int tile_rows = 4;
         constexpr int channels = 4;
@@ -254,13 +251,15 @@ cudaError_t launch_fp8_rows(const std::uint8_t* weight, const __nv_bfloat16* wei
             if (rows >= 64 && rows <= 128 && out_width % reuse_channels == 0) {
                 const dim3 grid(divide_up(rows, tile_rows),
                                 divide_up(out_width, fp8_packed_warps * reuse_channels));
-                return cudaLaunchKernel(fp8_prefill_reuse_kernel<tile_rows, reuse_channels>, grid,
-                                        fp8_packed_warps * warp_width, args, 0, stream);
+                fp8_prefill_reuse_kernel<tile_rows, reuse_channels>
+                    <<<grid, threads, 0, stream>>>(weight, weight_scales, input, shape, output);
+                return cudaGetLastError();
             }
             const dim3 grid(divide_up(rows, tile_rows),
                             divide_up(out_width, fp8_packed_warps * channels));
-            return cudaLaunchKernel(fp8_prefill_tile_kernel<tile_rows, channels>, grid,
-                                    fp8_packed_warps * warp_width, args, 0, stream);
+            fp8_prefill_tile_kernel<tile_rows, channels>
+                <<<grid, threads, 0, stream>>>(weight, weight_scales, input, shape, output);
+            return cudaGetLastError();
         }
     }
     const auto blocks =
@@ -268,8 +267,9 @@ cudaError_t launch_fp8_rows(const std::uint8_t* weight, const __nv_bfloat16* wei
     if (blocks > 2147483647U) {
         return cudaErrorInvalidConfiguration;
     }
-    return cudaLaunchKernel(fp8_prefill_tile_kernel<Count>, static_cast<unsigned int>(blocks),
-                            fp8_packed_warps * warp_width, args, 0, stream);
+    fp8_prefill_tile_kernel<Count><<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+        weight, weight_scales, input, shape, output);
+    return cudaGetLastError();
 }
 
 }
@@ -330,12 +330,11 @@ cudaError_t decoder::mtp_seed_project_kv(const Fp8Weight& key, const Fp8Weight& 
     RowShape shape{
         text_gqa_kv_width, sm100_hidden_width, text_fp8_group_count(sm100_hidden_width), rows, 0,
     };
-    Fp8PrefillMatrix key_matrix{key.values, key.scales, keys};
-    Fp8PrefillMatrix value_matrix{value.values, value.scales, values};
-    void* args[] = {&key_matrix, &value_matrix, &input, &shape};
     const dim3 grid(divide_up(rows, tile_rows), shape.out_width / (fp8_packed_warps * channels), 2);
-    return cudaLaunchKernel(fp8_prefill_reuse_pair_kernel<tile_rows, channels>, grid, threads, args,
-                            0, stream);
+    fp8_prefill_reuse_pair_kernel<tile_rows, channels><<<grid, threads, 0, stream>>>(
+        Fp8PrefillMatrix{key.values, key.scales, keys},
+        Fp8PrefillMatrix{value.values, value.scales, values}, input, shape);
+    return cudaGetLastError();
 }
 
 }

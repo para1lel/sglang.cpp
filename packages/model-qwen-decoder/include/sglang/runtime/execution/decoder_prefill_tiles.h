@@ -123,10 +123,10 @@ struct Chunk : PrefillProjections {
     void mlp(const Layer& layer) const;
 
     void normalize(const Bf16* branch, Bf16* residual, const Bf16* weight,
-                   RmsQuantizeLaunch launch = RmsQuantizeLaunch::ordinary) const;
+                   bool full_group_prefill = false) const;
 
     void normalize_tp(const Bf16* branch, Bf16* residual, const Bf16* weight,
-                      RmsQuantizeLaunch launch, bool save_normalized) const;
+                      bool full_group_prefill, bool save_normalized) const;
 };
 
 void gather_embeddings(const Bf16* embedding, const int* tokens, int rows, Bf16* residual,

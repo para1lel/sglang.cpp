@@ -98,7 +98,7 @@ struct PrefillGroupPlan {
     bool staged_group = false;
     bool packed_preparation = false;
     std::optional<PrefillPartners> partners;
-    RmsQuantizeLaunch rms_launch = RmsQuantizeLaunch::ordinary;
+    bool rms_launch = false;
 };
 
 PrefillGroupPlan plan_prefill_group(const PrefillGrant* grants, PrefillGroup group,
@@ -117,8 +117,7 @@ PrefillGroupPlan plan_prefill_group(const PrefillGrant* grants, PrefillGroup gro
                         ? mixed_prefill_partners(grants, group.grants)
                         : std::nullopt;
     plan.packed_preparation = full_group || plan.wide_partial;
-    plan.rms_launch = plan.packed_preparation ? RmsQuantizeLaunch::full_group_prefill
-                                              : RmsQuantizeLaunch::ordinary;
+    plan.rms_launch = plan.packed_preparation;
     return plan;
 }
 
@@ -201,7 +200,6 @@ void finish_prefill_group(const DecoderModel& model, const Chunk& chunk, const P
             seed.work.hidden += static_cast<std::ptrdiff_t>(offset * hidden_size);
             seed.work.residual += static_cast<std::ptrdiff_t>(offset * hidden_size);
             const bool wmma =
-                chunk.tensor_core_fp8 && model.backend.draft.wmma_seed_fc &&
                 grant.position + grant.prompt_remaining >= wmma_seed_min_prompt_tokens;
             seed.seed_draft(*grant.draft, grant.tokens + 1,
                             std::min(grant.rows, grant.prompt_remaining - 1), model.final_norm,
@@ -353,15 +351,14 @@ void prefill_layerwise_tp(const DecoderModel& model, const DecoderModel& peer,
     ScratchLayout peer_layout{static_cast<std::byte*>(peer_workspace.data())};
     const TileBuffers peer_buffers(peer_layout, peer_workspace.capacity(), peer_dims);
     const PrefillProjections projections{
-        peer_buffers.activation, group.rows, peer_stream, chunk.tensor_core_fp8, !plan.native,
+        peer_buffers.activation, group.rows, peer_stream, true, !plan.native,
     };
     const Chunk peer_chunk(projections, peer_buffers, 0, nullptr, 0,
                            select_gqa_staging(peer_workspace, &workspace));
     PrefillPeerNorm peer_norm;
     const auto reduction_elements = static_cast<std::size_t>(group.rows) * hidden_size;
-    if (chunk.tensor_core_fp8 && group.rows <= grouped_prefill_max_rows &&
-        (plan.full_causal || (supports_prefill_peer_rms_quantize_rows() &&
-                              !comm.supports_mnnvl_oneshot(reduction_elements) &&
+    if (group.rows <= grouped_prefill_max_rows &&
+        (plan.full_causal || (!comm.supports_mnnvl_oneshot(reduction_elements) &&
                               !comm.supports_mnnvl_twoshot(reduction_elements))) &&
         comm.rank_count() == 2 && comm.device(0) == model.device && comm.device(1) == peer.device) {
         peer_norm.prepare(workspace, peer_workspace, model.device, peer.device);
@@ -411,10 +408,8 @@ void prefill_layerwise(const DecoderModel& model, const PrefillGrant* grants, Pr
                                                                              : workspace.capacity(),
                               dims);
     const auto plan = plan_prefill_group(grants, group, attention_mode);
-    const bool tensor_core =
-        model.backend.tensor_core_prefill && (peer == nullptr || peer->backend.tensor_core_prefill);
     const PrefillProjections projections{
-        buffers.activation, group.rows, stream, tensor_core, !plan.native,
+        buffers.activation, group.rows, stream, true, !plan.native,
     };
     const Chunk chunk(projections, buffers, 0, nullptr, 0,
                       select_gqa_staging(workspace, peer_workspace));
@@ -486,7 +481,6 @@ void prefill_scalar(const DecoderModel& model, const PrefillGrant& grant, cudaSt
             tokens[row],
             token_position,
             TextGdnMode::prefill,
-            false,
             media != nullptr ? media->feature(token_position) : nullptr,
             media != nullptr ? media->positions + token_position : nullptr,
         };
@@ -517,8 +511,6 @@ bool decoder::try_prefill_projection_groups(const DecoderModel& model, const Pre
                                             DecoderBatchStepStats& stats) {
     if (count == 0)
         return false;
-    if (!model.backend.tensor_core_prefill)
-        return false;
     const auto staging = plan_prefill_gqa_staging(0, grants, count);
     return schedule_projection_groups(
         grants, count, stream, stats,
@@ -530,7 +522,7 @@ bool decoder::try_prefill_projection_groups(const DecoderModel& model, const Pre
             enqueue_native_prefill_grants(model, grant, 1, workspace, tile);
         },
         [](int, bool&) { return true; }, min_partial_prefill_rows, gqa_full_geometry, staging,
-        model.backend.paired_prefill);
+        true);
 }
 
 void Decoder::Model::prefill_chunk(Request& request, const int* tokens, int rows, int position,
@@ -624,8 +616,6 @@ bool try_prefill_projection_groups_tp(const DecoderModel& model, const DecoderMo
                                       std::array<const PrefillGrant*, 2> ranks, int count,
                                       cudaStream_t stream, cudaStream_t peer_stream,
                                       TensorParallel& group, DecoderBatchStepStats& stats) {
-    if (!model.backend.tensor_core_prefill || !peer.backend.tensor_core_prefill)
-        return false;
     const auto [grants, peer_grants] = ranks;
     const int legacy_visible = long_serial_visible(grants, count, true);
     const auto staging = plan_prefill_gqa_staging(legacy_visible, grants, count, true);
@@ -663,8 +653,7 @@ bool try_prefill_projection_groups_tp(const DecoderModel& model, const DecoderMo
             resident = resident && peer_workspace->resident_gqa_staging();
             return peer_workspace->data() != nullptr;
         },
-        prefill_chunk_rows, gqa_rank_geometry, staging,
-        model.backend.paired_prefill && peer.backend.paired_prefill, true);
+        prefill_chunk_rows, gqa_rank_geometry, staging, true, true);
     if (peer_workspace) {
         const DeviceScope scope(peer.device);
         if (scheduled) {
@@ -687,8 +676,7 @@ void Decoder::Model::prefill_grants(const PrefillGrant* grants, int count, cudaS
     for (int index = 0; index < count; ++index) {
         capacity = std::max(capacity, grants[index].tile_rows);
     }
-    const auto staging = backend.tensor_core_prefill ? plan_prefill_gqa_staging(0, grants, count)
-                                                     : PrefillStagingPlan{};
+    const auto staging = plan_prefill_gqa_staging(0, grants, count);
     std::optional<PrefillWorkspace> workspace(std::in_place, stream, capacity, gqa_full_geometry,
                                               staging);
     if (workspace->data() == nullptr && capacity > prefill_chunk_rows) {
@@ -715,10 +703,8 @@ void Decoder::Model::prefill_grants_tp(const Model& peer, const PrefillGrant* gr
     for (int index = 0; index < count; ++index) {
         capacity = std::max(capacity, grants[index].tile_rows);
     }
-    const bool tensor_core = backend.tensor_core_prefill && peer.backend.tensor_core_prefill;
-    const int legacy_visible = tensor_core ? long_serial_visible(grants, count, false) : 0;
-    const auto staging = tensor_core ? plan_prefill_gqa_staging(legacy_visible, grants, count, true)
-                                     : PrefillStagingPlan{};
+    const int legacy_visible = long_serial_visible(grants, count, false);
+    const auto staging = plan_prefill_gqa_staging(legacy_visible, grants, count, true);
     std::optional<PrefillWorkspace> workspace;
     std::optional<PrefillWorkspace> peer_workspace;
     for (;;) {

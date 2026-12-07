@@ -1,15 +1,12 @@
 #pragma once
 
 #include "sglang/decoder.h"
-#include "sglang/qwen_sampling_api.h"
+#include "sglang/qwen_sampling.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 
 namespace sglang::decoder {
-
-bool bind_sampling(const SglangCapabilityV1& capability) noexcept;
-void unbind_sampling() noexcept;
 
 SamplingParameters request_sampling(const DecoderOptions& options);
 double sampling_uniform(std::uint64_t seed, int position);

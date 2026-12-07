@@ -1,3 +1,4 @@
+#include "sglang/ops/sm100_host.h"
 #include "sglang/text/gqa/tmem_ops.cuh"
 #include "sglang/ops/cuda_status.h"
 #include "sglang/text/prefill_attn_sm100.h"
@@ -274,8 +275,7 @@ std::optional<cudaError_t> encode_staged_maps(int full_pages, int kv_heads, std:
                                               bool single = false, bool page = false,
                                               bool strict = false) {
     PFN_cuTensorMapEncodeTiled_v12000 encode = nullptr;
-    if (const auto status = staged_driver_entry("cuTensorMapEncodeTiled", 12000, encode);
-        !status || *status != cudaSuccess) {
+    if (const auto status = sm100_host::tma_encoder(encode); !status || *status != cudaSuccess) {
         return status;
     }
     constexpr cuuint64_t width_bytes = tmem_swizzle * sizeof(std::uint16_t);
@@ -491,10 +491,10 @@ std::optional<cudaError_t> submit_staged_requests(StagedRequests<Count>& request
             return encoded;
         }
     }
-    void* decode_args[] = {&requests, &planes};
-    const auto decoded = cudaLaunchKernel(pair_predecode<Count, Partial>,
-                                          dim3(pages.full, requests.items[0].cache.kv_heads, Count),
-                                          channels, decode_args, 0, stream);
+    pair_predecode<Count, Partial>
+        <<<dim3(pages.full, requests.items[0].cache.kv_heads, Count), channels, 0, stream>>>(
+            requests, planes);
+    const auto decoded = cudaGetLastError();
     const bool strict = LongPage && prepared.has_value();
     const auto decode_status = strict ? consume_prefill_submission(decoded) : decoded;
     if (decode_status != cudaSuccess) {

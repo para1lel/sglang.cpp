@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace sglang::decoder::sampling_kernels {
+namespace sglang::decoder {
 namespace {
 
 constexpr int threads = 256;

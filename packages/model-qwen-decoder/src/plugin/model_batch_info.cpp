@@ -3,7 +3,6 @@
 #include "sglang/model_qwen_decoder/detail/plugin/decoded_media.h"
 #include "sglang/decoder_media.h"
 #include "sglang/parallel/counters.h"
-#include "sglang/runtime/backend/cuda_backend_policy.h"
 #include "sglang/runtime/backend/device_arena.h"
 #include "sglang/runtime/cache/prefix_cache_layout.h"
 #include "sglang/runtime/cache/prefix_payload.h"
@@ -40,7 +39,6 @@ int backend(void* context, SglangModelBackendV1* out, SglangErrorV1* error) {
     if (!model.decoder) {
         return status(error, SGLANG_MODEL_ERROR, "Model decoder is unavailable");
     }
-    const auto& policy = model.decoder->backend_policy();
     *out = {
         .device = model.config.device,
         .tp_size = model.config.ranks,
@@ -49,12 +47,12 @@ int backend(void* context, SglangModelBackendV1* out, SglangErrorV1* error) {
         .gpu_memory_utilization = model.config.utilization,
         .has_int8_draft_head = static_cast<int32_t>(model.decoder->has_int8_draft_head()),
         .has_certified_vocab = static_cast<int32_t>(model.decoder->has_certified_vocab()),
-        .tensor_core_prefill = static_cast<int32_t>(policy.tensor_core_prefill),
-        .grouped_target_attention = static_cast<int32_t>(policy.grouped_target_attention),
-        .paired_prefill = static_cast<int32_t>(policy.paired_prefill),
+        .tensor_core_prefill = 1,
+        .grouped_target_attention = 1,
+        .paired_prefill = 1,
         .paired_prefill_threshold = model.decoder->paired_prefill_threshold(),
-        .draft_online_attention = static_cast<int32_t>(policy.draft.online_attention),
-        .draft_wmma_seed_fc = static_cast<int32_t>(policy.draft.wmma_seed_fc),
+        .draft_online_attention = 1,
+        .draft_wmma_seed_fc = 1,
         .draft_seed_min_prompt_tokens = decoder::wmma_seed_min_prompt_tokens,
         .draft_seed_min_rows = decoder::wmma_seed_min_rows,
         .draft_seed_max_rows = decoder::wmma_seed_max_rows,

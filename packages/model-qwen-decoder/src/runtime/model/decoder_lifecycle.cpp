@@ -82,13 +82,13 @@ Decoder::Decoder(const std::filesystem::path& checkpoint, int cuda_device, bool 
     if (enable_mtp) {
         model_->mtp_weights = std::make_shared<MtpDraftWeights>(
             checkpoint, cuda_device, model_->memory, model_->embedding, model_->lm_head,
-            model_->backend.draft, WeightSharding{0, tensor_parallel});
+            WeightSharding{0, tensor_parallel});
         model_->tc_vocab = model_->mtp_weights->shared_vocab();
         if (tp_) {
             auto& peer = *tp_->peer;
             peer.mtp_weights = std::make_shared<MtpDraftWeights>(
                 checkpoint, peer.device, peer.memory, peer.embedding, peer.lm_head,
-                peer.backend.draft, WeightSharding{1, tensor_parallel});
+                WeightSharding{1, tensor_parallel});
             const DeviceScope root(cuda_device);
             check(cudaEventCreateWithFlags(&tp_->draft_input_ready, cudaEventDisableTiming),
                   "Create MTP input handoff event");

@@ -250,11 +250,13 @@ __global__ void gqa_verify_postgate_kernel(
     gqa_postgate_head(blockIdx.y, {row.q_gate, row.attention}, row.attention);
 }
 
-cudaError_t text_gqa_preprocess_impl(int first_position, int token_count,
-                                     const __nv_bfloat16* q_gate, const __nv_bfloat16* keys,
-                                     const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                                     __nv_bfloat16* rope_queries, __nv_bfloat16* rope_keys,
-                                     cudaStream_t stream, GqaGeometry geometry) {
+}
+
+cudaError_t text_gqa_preprocess(int first_position, int token_count, const __nv_bfloat16* q_gate,
+                                const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
+                                const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
+                                __nv_bfloat16* rope_keys, cudaStream_t stream,
+                                GqaGeometry geometry) {
     if (token_count == 0) {
         return cudaSuccess;
     }
@@ -265,25 +267,15 @@ cudaError_t text_gqa_preprocess_impl(int first_position, int token_count,
         return cudaErrorInvalidValue;
     }
     const int blocks = token_count * (geometry.query_heads + geometry.kv_heads);
-    void* arguments[] = {
-        &first_position,
-        &geometry.query_heads,
-        &geometry.kv_heads,
-        static_cast<void*>(&q_gate),
-        static_cast<void*>(&keys),
-        static_cast<void*>(&q_norm),
-        static_cast<void*>(&k_norm),
-        static_cast<void*>(&rope_queries),
-        static_cast<void*>(&rope_keys),
-    };
-    return cudaLaunchKernel(gqa_preprocess<int>, dim3(blocks), dim3(mxfp8_head_dim), arguments, 0,
-                            stream);
+    gqa_preprocess<int><<<dim3(blocks), dim3(mxfp8_head_dim), 0, stream>>>(
+        first_position, geometry.query_heads, geometry.kv_heads, q_gate, keys, q_norm, k_norm,
+        rope_queries, rope_keys);
+    return cudaGetLastError();
 }
 
-cudaError_t text_gqa_preprocess_keys_impl(int first_position, int token_count,
-                                          const __nv_bfloat16* keys, const __nv_bfloat16* k_norm,
-                                          __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                          GqaGeometry geometry) {
+cudaError_t text_gqa_preprocess_keys(int first_position, int token_count, const __nv_bfloat16* keys,
+                                     const __nv_bfloat16* k_norm, __nv_bfloat16* rope_keys,
+                                     cudaStream_t stream, GqaGeometry geometry) {
     if (token_count <= 0 || token_count > text_attention_max_tokens || first_position < 0 ||
         first_position > text_attention_max_tokens - token_count || keys == nullptr ||
         k_norm == nullptr || rope_keys == nullptr || !gqa_geometry_valid(geometry)) {
@@ -292,24 +284,15 @@ cudaError_t text_gqa_preprocess_keys_impl(int first_position, int token_count,
     int query_heads = 0;
     const __nv_bfloat16* unused_input = nullptr;
     __nv_bfloat16* unused_output = nullptr;
-    void* args[] = {
-        &first_position,
-        &query_heads,
-        &geometry.kv_heads,
-        static_cast<void*>(&unused_input),
-        static_cast<void*>(&keys),
-        static_cast<void*>(&unused_input),
-        static_cast<void*>(&k_norm),
-        static_cast<void*>(&unused_output),
-        static_cast<void*>(&rope_keys),
-    };
-    return cudaLaunchKernel(gqa_preprocess<int, false>, token_count * geometry.kv_heads,
-                            mxfp8_head_dim, args, 0, stream);
+    gqa_preprocess<int, false><<<token_count * geometry.kv_heads, mxfp8_head_dim, 0, stream>>>(
+        first_position, query_heads, geometry.kv_heads, unused_input, keys, unused_input, k_norm,
+        unused_output, rope_keys);
+    return cudaGetLastError();
 }
 
-cudaError_t text_gqa_postgate_impl(int token_count, const __nv_bfloat16* q_gate,
-                                   const __nv_bfloat16* attention, __nv_bfloat16* output,
-                                   cudaStream_t stream, GqaGeometry geometry) {
+cudaError_t text_gqa_postgate(int token_count, const __nv_bfloat16* q_gate,
+                              const __nv_bfloat16* attention, __nv_bfloat16* output,
+                              cudaStream_t stream, GqaGeometry geometry) {
     if (token_count == 0) {
         return cudaSuccess;
     }
@@ -326,108 +309,42 @@ cudaError_t text_gqa_postgate_impl(int token_count, const __nv_bfloat16* q_gate,
                             dim3(mxfp8_head_dim), arguments, 0, stream);
 }
 
-}
-
-cudaError_t text_gqa_preprocess(int first_position, int token_count, const __nv_bfloat16* q_gate,
-                                const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                __nv_bfloat16* rope_keys, cudaStream_t stream) {
-    return text_gqa_preprocess_impl(first_position, token_count, q_gate, keys, q_norm, k_norm,
-                                    rope_queries, rope_keys, stream, gqa_full_geometry);
-}
-
-cudaError_t text_gqa_preprocess(int first_position, int token_count, const __nv_bfloat16* q_gate,
-                                const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                GqaGeometry geometry) {
-    return text_gqa_preprocess_impl(first_position, token_count, q_gate, keys, q_norm, k_norm,
-                                    rope_queries, rope_keys, stream, geometry);
-}
-
-cudaError_t text_gqa_preprocess_keys(int first_position, int token_count, const __nv_bfloat16* keys,
-                                     const __nv_bfloat16* k_norm, __nv_bfloat16* rope_keys,
-                                     cudaStream_t stream) {
-    return text_gqa_preprocess_keys_impl(first_position, token_count, keys, k_norm, rope_keys,
-                                         stream, gqa_full_geometry);
-}
-
-cudaError_t text_gqa_preprocess_keys(int first_position, int token_count, const __nv_bfloat16* keys,
-                                     const __nv_bfloat16* k_norm, __nv_bfloat16* rope_keys,
-                                     cudaStream_t stream, GqaGeometry geometry) {
-    return text_gqa_preprocess_keys_impl(first_position, token_count, keys, k_norm, rope_keys,
-                                         stream, geometry);
-}
-
-cudaError_t text_gqa_postgate(int token_count, const __nv_bfloat16* q_gate,
-                              const __nv_bfloat16* attention, __nv_bfloat16* output,
-                              cudaStream_t stream) {
-    return text_gqa_postgate_impl(token_count, q_gate, attention, output, stream,
-                                  gqa_full_geometry);
-}
-
-cudaError_t text_gqa_postgate(int token_count, const __nv_bfloat16* q_gate,
-                              const __nv_bfloat16* attention, __nv_bfloat16* output,
-                              cudaStream_t stream, GqaGeometry geometry) {
-    return text_gqa_postgate_impl(token_count, q_gate, attention, output, stream, geometry);
-}
-
-namespace {
-
-cudaError_t decode_gqa_preprocess_impl(const int* position, const __nv_bfloat16* q_gate,
-                                       const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                       const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                       __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                       GqaGeometry geometry) {
+cudaError_t decoder::decode_gqa_preprocess(const int* position, const __nv_bfloat16* q_gate,
+                                           const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
+                                           const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
+                                           __nv_bfloat16* rope_keys, cudaStream_t stream,
+                                           GqaGeometry geometry) {
     if (!gqa_geometry_valid(geometry)) {
         return cudaErrorInvalidValue;
     }
     const int blocks = geometry.query_heads + geometry.kv_heads;
-    void* arguments[] = {
-        static_cast<void*>(&position),
-        &geometry.query_heads,
-        &geometry.kv_heads,
-        static_cast<void*>(&q_gate),
-        static_cast<void*>(&keys),
-        static_cast<void*>(&q_norm),
-        static_cast<void*>(&k_norm),
-        static_cast<void*>(&rope_queries),
-        static_cast<void*>(&rope_keys),
-    };
-    return cudaLaunchKernel(gqa_preprocess<const int*>, dim3(blocks), dim3(mxfp8_head_dim),
-                            arguments, 0, stream);
+    gqa_preprocess<const int*><<<dim3(blocks), dim3(mxfp8_head_dim), 0, stream>>>(
+        position, geometry.query_heads, geometry.kv_heads, q_gate, keys, q_norm, k_norm,
+        rope_queries, rope_keys);
+    return cudaGetLastError();
 }
 
-cudaError_t mrope_gqa_preprocess_impl(const MropePosition* positions, int rows,
-                                      const __nv_bfloat16* q_gate, const __nv_bfloat16* keys,
-                                      const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                                      __nv_bfloat16* rope_queries, __nv_bfloat16* rope_keys,
-                                      cudaStream_t stream, GqaGeometry geometry) {
+cudaError_t decoder::mrope_gqa_preprocess(const MropePosition* positions, int rows,
+                                          const __nv_bfloat16* q_gate, const __nv_bfloat16* keys,
+                                          const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
+                                          __nv_bfloat16* rope_queries, __nv_bfloat16* rope_keys,
+                                          cudaStream_t stream, GqaGeometry geometry) {
     if (rows <= 0 || rows > text_attention_max_tokens || positions == nullptr ||
         q_gate == nullptr || keys == nullptr || q_norm == nullptr || k_norm == nullptr ||
         rope_queries == nullptr || rope_keys == nullptr || !gqa_geometry_valid(geometry)) {
         return cudaErrorInvalidValue;
     }
     const int blocks = rows * (geometry.query_heads + geometry.kv_heads);
-    void* arguments[] = {
-        static_cast<void*>(&positions),
-        &geometry.query_heads,
-        &geometry.kv_heads,
-        static_cast<void*>(&q_gate),
-        static_cast<void*>(&keys),
-        static_cast<void*>(&q_norm),
-        static_cast<void*>(&k_norm),
-        static_cast<void*>(&rope_queries),
-        static_cast<void*>(&rope_keys),
-    };
-    return cudaLaunchKernel(gqa_preprocess<const MropePosition*>, blocks, mxfp8_head_dim, arguments,
-                            0, stream);
+    gqa_preprocess<const MropePosition*><<<blocks, mxfp8_head_dim, 0, stream>>>(
+        positions, geometry.query_heads, geometry.kv_heads, q_gate, keys, q_norm, k_norm,
+        rope_queries, rope_keys);
+    return cudaGetLastError();
 }
 
-cudaError_t prefill_gqa_queries_impl(int position, const MropePosition* positions, int rows,
-                                     const __nv_bfloat16* q_gate, const __nv_bfloat16* norm,
-                                     __nv_bfloat16* queries, cudaStream_t stream,
-                                     GqaGeometry geometry) {
+cudaError_t decoder::prefill_gqa_queries(int position, const MropePosition* positions, int rows,
+                                         const __nv_bfloat16* q_gate, const __nv_bfloat16* norm,
+                                         __nv_bfloat16* queries, cudaStream_t stream,
+                                         GqaGeometry geometry) {
     if (rows <= 0 || rows > text_attention_max_tokens || q_gate == nullptr || norm == nullptr ||
         queries == nullptr ||
         (positions == nullptr && (position < 0 || position > text_attention_max_tokens - rows)) ||
@@ -435,20 +352,19 @@ cudaError_t prefill_gqa_queries_impl(int position, const MropePosition* position
         return cudaErrorInvalidValue;
     }
     const auto launch = [&](auto first) {
-        void* args[] = {
-            static_cast<void*>(&first), &geometry.query_heads,        static_cast<void*>(&q_gate),
-            static_cast<void*>(&norm),  static_cast<void*>(&queries),
-        };
-        return cudaLaunchKernel(gqa_preprocess_queries<decltype(first)>,
-                                rows * geometry.query_heads, mxfp8_head_dim, args, 0, stream);
+        gqa_preprocess_queries<decltype(first)>
+            <<<rows * geometry.query_heads, mxfp8_head_dim, 0, stream>>>(
+                first, geometry.query_heads, q_gate, norm, queries);
+        return cudaGetLastError();
     };
     return positions != nullptr ? launch(positions) : launch(position);
 }
 
-cudaError_t mrope_gqa_preprocess_keys_impl(const MropePosition* positions, int rows,
-                                           const __nv_bfloat16* keys, const __nv_bfloat16* k_norm,
-                                           __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                           GqaGeometry geometry) {
+cudaError_t decoder::mrope_gqa_preprocess_keys(const MropePosition* positions, int rows,
+                                               const __nv_bfloat16* keys,
+                                               const __nv_bfloat16* k_norm,
+                                               __nv_bfloat16* rope_keys, cudaStream_t stream,
+                                               GqaGeometry geometry) {
     if (rows <= 0 || rows > text_attention_max_tokens || positions == nullptr || keys == nullptr ||
         k_norm == nullptr || rope_keys == nullptr || !gqa_geometry_valid(geometry)) {
         return cudaErrorInvalidValue;
@@ -456,25 +372,16 @@ cudaError_t mrope_gqa_preprocess_keys_impl(const MropePosition* positions, int r
     int query_heads = 0;
     const __nv_bfloat16* unused_input = nullptr;
     __nv_bfloat16* unused_output = nullptr;
-    void* arguments[] = {
-        static_cast<void*>(&positions),
-        &query_heads,
-        &geometry.kv_heads,
-        static_cast<void*>(&unused_input),
-        static_cast<void*>(&keys),
-        static_cast<void*>(&unused_input),
-        static_cast<void*>(&k_norm),
-        static_cast<void*>(&unused_output),
-        static_cast<void*>(&rope_keys),
-    };
-    return cudaLaunchKernel(gqa_preprocess<const MropePosition*, false>, rows * geometry.kv_heads,
-                            mxfp8_head_dim, arguments, 0, stream);
+    gqa_preprocess<const MropePosition*, false>
+        <<<rows * geometry.kv_heads, mxfp8_head_dim, 0, stream>>>(
+            positions, query_heads, geometry.kv_heads, unused_input, keys, unused_input, k_norm,
+            unused_output, rope_keys);
+    return cudaGetLastError();
 }
 
-std::optional<cudaError_t>
-try_prefill_gqa_postgate_quantize_impl(int rows, const __nv_bfloat16* q_gate,
-                                       const __nv_bfloat16* attention, TextFp8Activation activation,
-                                       cudaStream_t stream, GqaGeometry geometry) {
+std::optional<cudaError_t> decoder::try_prefill_gqa_postgate_quantize(
+    int rows, const __nv_bfloat16* q_gate, const __nv_bfloat16* attention,
+    TextFp8Activation activation, cudaStream_t stream, GqaGeometry geometry) {
     using namespace text_kernel;
     if (!gqa_geometry_valid(geometry)) {
         return cudaErrorInvalidValue;
@@ -503,90 +410,6 @@ try_prefill_gqa_postgate_quantize_impl(int rows, const __nv_bfloat16* q_gate,
     return status == cudaSuccess ? recorded : status;
 }
 
-}
-
-cudaError_t decoder::decode_gqa_preprocess(const int* position, const __nv_bfloat16* q_gate,
-                                           const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                           const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                           __nv_bfloat16* rope_keys, cudaStream_t stream) {
-    return decode_gqa_preprocess_impl(position, q_gate, keys, q_norm, k_norm, rope_queries,
-                                      rope_keys, stream, gqa_full_geometry);
-}
-
-cudaError_t decoder::decode_gqa_preprocess(const int* position, const __nv_bfloat16* q_gate,
-                                           const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                           const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                           __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                           GqaGeometry geometry) {
-    return decode_gqa_preprocess_impl(position, q_gate, keys, q_norm, k_norm, rope_queries,
-                                      rope_keys, stream, geometry);
-}
-
-cudaError_t decoder::mrope_gqa_preprocess(const MropePosition* positions, int rows,
-                                          const __nv_bfloat16* q_gate, const __nv_bfloat16* keys,
-                                          const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                                          __nv_bfloat16* rope_queries, __nv_bfloat16* rope_keys,
-                                          cudaStream_t stream) {
-    return mrope_gqa_preprocess_impl(positions, rows, q_gate, keys, q_norm, k_norm, rope_queries,
-                                     rope_keys, stream, gqa_full_geometry);
-}
-
-cudaError_t decoder::mrope_gqa_preprocess(const MropePosition* positions, int rows,
-                                          const __nv_bfloat16* q_gate, const __nv_bfloat16* keys,
-                                          const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                                          __nv_bfloat16* rope_queries, __nv_bfloat16* rope_keys,
-                                          cudaStream_t stream, GqaGeometry geometry) {
-    return mrope_gqa_preprocess_impl(positions, rows, q_gate, keys, q_norm, k_norm, rope_queries,
-                                     rope_keys, stream, geometry);
-}
-
-cudaError_t decoder::prefill_gqa_queries(int position, const MropePosition* positions, int rows,
-                                         const __nv_bfloat16* q_gate, const __nv_bfloat16* norm,
-                                         __nv_bfloat16* queries, cudaStream_t stream) {
-    return prefill_gqa_queries_impl(position, positions, rows, q_gate, norm, queries, stream,
-                                    gqa_full_geometry);
-}
-
-cudaError_t decoder::prefill_gqa_queries(int position, const MropePosition* positions, int rows,
-                                         const __nv_bfloat16* q_gate, const __nv_bfloat16* norm,
-                                         __nv_bfloat16* queries, cudaStream_t stream,
-                                         GqaGeometry geometry) {
-    return prefill_gqa_queries_impl(position, positions, rows, q_gate, norm, queries, stream,
-                                    geometry);
-}
-
-cudaError_t decoder::mrope_gqa_preprocess_keys(const MropePosition* positions, int rows,
-                                               const __nv_bfloat16* keys,
-                                               const __nv_bfloat16* k_norm,
-                                               __nv_bfloat16* rope_keys, cudaStream_t stream) {
-    return mrope_gqa_preprocess_keys_impl(positions, rows, keys, k_norm, rope_keys, stream,
-                                          gqa_full_geometry);
-}
-
-cudaError_t decoder::mrope_gqa_preprocess_keys(const MropePosition* positions, int rows,
-                                               const __nv_bfloat16* keys,
-                                               const __nv_bfloat16* k_norm,
-                                               __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                               GqaGeometry geometry) {
-    return mrope_gqa_preprocess_keys_impl(positions, rows, keys, k_norm, rope_keys, stream,
-                                          geometry);
-}
-
-std::optional<cudaError_t>
-decoder::try_prefill_gqa_postgate_quantize(int rows, const __nv_bfloat16* q_gate,
-                                           const __nv_bfloat16* attention,
-                                           TextFp8Activation activation, cudaStream_t stream) {
-    return try_prefill_gqa_postgate_quantize_impl(rows, q_gate, attention, activation, stream,
-                                                  gqa_full_geometry);
-}
-
-std::optional<cudaError_t> decoder::try_prefill_gqa_postgate_quantize(
-    int rows, const __nv_bfloat16* q_gate, const __nv_bfloat16* attention,
-    TextFp8Activation activation, cudaStream_t stream, GqaGeometry geometry) {
-    return try_prefill_gqa_postgate_quantize_impl(rows, q_gate, attention, activation, stream,
-                                                  geometry);
-}
-
 namespace decoder {
 namespace {
 
@@ -607,30 +430,25 @@ cudaError_t launch_verify_preprocess(const GqaVerifyRows<GqaVerifyPreprocessRow,
         }
     }
     auto launch_batch = batch;
-    void* arguments[] = {
-        &launch_batch,
-        &geometry.query_heads,
-        &geometry.kv_heads,
-        static_cast<void*>(&q_norm),
-        static_cast<void*>(&k_norm),
-    };
-    return cudaLaunchKernel(gqa_verify_preprocess_kernel<Capacity>,
-                            dim3(count, geometry.query_heads + geometry.kv_heads), mxfp8_head_dim,
-                            arguments, 0, stream);
+    gqa_verify_preprocess_kernel<Capacity>
+        <<<dim3(count, geometry.query_heads + geometry.kv_heads), mxfp8_head_dim, 0, stream>>>(
+            launch_batch, geometry.query_heads, geometry.kv_heads, q_norm, k_norm);
+    return cudaGetLastError();
 }
 
 }
 
-cudaError_t gqa_verify_preprocess(const SglangOpsSm100GqaVerifyPreprocessEagerV1& batch, int count,
-                                  const Bf16* q_norm, const Bf16* k_norm, cudaStream_t stream,
-                                  GqaGeometry geometry) {
+cudaError_t gqa_verify_preprocess(
+    const GqaVerifyRows<GqaVerifyPreprocessRow, target_split_eager_max_rows>& batch, int count,
+    const Bf16* q_norm, const Bf16* k_norm, cudaStream_t stream, GqaGeometry geometry) {
     return launch_verify_preprocess<target_split_eager_max_rows>(batch, count, q_norm, k_norm,
                                                                  stream, geometry);
 }
 
-cudaError_t gqa_verify_preprocess(const SglangOpsSm100GqaVerifyPreprocessGraphV1& batch, int count,
-                                  const Bf16* q_norm, const Bf16* k_norm, cudaStream_t stream,
-                                  GqaGeometry geometry) {
+cudaError_t
+gqa_verify_preprocess(const GqaVerifyRows<GqaVerifyPreprocessRow, sm100_verify_max_rows>& batch,
+                      int count, const Bf16* q_norm, const Bf16* k_norm, cudaStream_t stream,
+                      GqaGeometry geometry) {
     return launch_verify_preprocess<sm100_verify_max_rows>(batch, count, q_norm, k_norm, stream,
                                                            geometry);
 }
@@ -662,15 +480,10 @@ cudaError_t draft_verify_preprocess_keys(const GqaVerifyRows<GqaVerifyPreprocess
     int query_heads = 0;
     const __nv_bfloat16* q_norm = nullptr;
     auto launch_batch = batch;
-    void* args[] = {
-        &launch_batch,
-        &query_heads,
-        &geometry.kv_heads,
-        static_cast<void*>(&q_norm),
-        static_cast<void*>(&k_norm),
-    };
-    return cudaLaunchKernel(gqa_verify_preprocess_kernel<target_split_eager_max_rows, false>,
-                            dim3(count, geometry.kv_heads), mxfp8_head_dim, args, 0, stream);
+    gqa_verify_preprocess_kernel<target_split_eager_max_rows, false>
+        <<<dim3(count, geometry.kv_heads), mxfp8_head_dim, 0, stream>>>(
+            launch_batch, query_heads, geometry.kv_heads, q_norm, k_norm);
+    return cudaGetLastError();
 }
 
 namespace {
@@ -688,23 +501,23 @@ cudaError_t launch_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, Capacit
         }
     }
     auto launch_batch = batch;
-    void* arguments[] = {&launch_batch};
-    return cudaLaunchKernel(gqa_verify_postgate_kernel<Capacity>, dim3(count, geometry.query_heads),
-                            mxfp8_head_dim, arguments, 0, stream);
+    gqa_verify_postgate_kernel<Capacity>
+        <<<dim3(count, geometry.query_heads), mxfp8_head_dim, 0, stream>>>(launch_batch);
+    return cudaGetLastError();
 }
 
 }
 
-cudaError_t gqa_verify_postgate(const SglangOpsSm100GqaVerifyGateEagerV1& batch, int count,
-                                cudaStream_t stream, GqaGeometry geometry) {
+cudaError_t
+gqa_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, target_split_eager_max_rows>& batch,
+                    int count, cudaStream_t stream, GqaGeometry geometry) {
     return launch_verify_postgate<target_split_eager_max_rows>(batch, count, stream, geometry);
 }
 
-cudaError_t gqa_verify_postgate(const SglangOpsSm100GqaVerifyGateGraphV1& batch, int count,
-                                cudaStream_t stream, GqaGeometry geometry) {
+cudaError_t gqa_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, sm100_verify_max_rows>& batch,
+                                int count, cudaStream_t stream, GqaGeometry geometry) {
     return launch_verify_postgate<sm100_verify_max_rows>(batch, count, stream, geometry);
 }
-
 }
 
 }

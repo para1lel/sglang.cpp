@@ -330,15 +330,10 @@ __device__ __forceinline__ void recur_ordered(const Segment& segment, TextGdnWei
     }
 }
 
-template <typename S, bool Round, bool Snapshot>
-__global__ void gdn_recur(
-    const __grid_constant__ Segment segment, TextGdnWeights weights, __nv_bfloat16* observable,
-    const __grid_constant__ std::conditional_t<Snapshot, Checkpoints, NoCheckpoints> checkpoints) {
-    if constexpr (Snapshot) {
-        recur_ordered<S, true, false, Round>(segment, weights, observable, &checkpoints);
-    } else {
-        recur_ordered<S, false, false, Round>(segment, weights, observable, nullptr);
-    }
+template <typename S, bool Round>
+__global__ void gdn_recur(const __grid_constant__ Segment segment, TextGdnWeights weights,
+                          __nv_bfloat16* observable) {
+    recur_ordered<S, false, false, Round>(segment, weights, observable, nullptr);
 }
 
 constexpr int paired_recurrent_threads = recurrent_threads / 2;
@@ -347,7 +342,6 @@ constexpr int recurrent_tile_rows = 8;
 constexpr int value_pairs_per_block = value_rows_per_block / 2;
 
 __device__ float2 multiply_channels(float2 values, float factor) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
     asm("{ .reg .b64 pair, factors;\n"
         "mov.b64 pair, {%0,%1};\n"
         "mov.b64 factors, {%2,%2};\n"
@@ -356,13 +350,9 @@ __device__ float2 multiply_channels(float2 values, float factor) {
         : "+f"(values.x), "+f"(values.y)
         : "f"(factor));
     return values;
-#else
-    return {values.x * factor, values.y * factor};
-#endif
 }
 
 __device__ float2 multiply_add_channels(float2 values, float factor, float2 addends) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
     asm("{ .reg .b64 pair, factors, sum;\n"
         "mov.b64 pair, {%2,%3};\n"
         "mov.b64 factors, {%4,%4};\n"
@@ -372,13 +362,9 @@ __device__ float2 multiply_add_channels(float2 values, float factor, float2 adde
         : "+f"(addends.x), "+f"(addends.y)
         : "f"(values.x), "f"(values.y), "f"(factor));
     return addends;
-#else
-    return {fmaf(values.x, factor, addends.x), fmaf(values.y, factor, addends.y)};
-#endif
 }
 
 __device__ float2 add_channels(float2 values, float2 addends) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
     asm("{ .reg .b64 pair, sum;\n"
         "mov.b64 pair, {%2,%3};\n"
         "mov.b64 sum, {%0,%1};\n"
@@ -387,9 +373,6 @@ __device__ float2 add_channels(float2 values, float2 addends) {
         : "+f"(addends.x), "+f"(addends.y)
         : "f"(values.x), "f"(values.y));
     return addends;
-#else
-    return {values.x + addends.x, values.y + addends.y};
-#endif
 }
 
 __device__ float2 warp_sum_channels(float2 value) {
@@ -580,70 +563,70 @@ cudaError_t launch_prepare(Segments& segments, SegmentExtent extent, TextGdnWeig
     const bool grouped = extent.count > 1;
     const bool four = normalize && extent.max_rows >= gdn_chunk::min_count &&
                       extent.max_rows % prefill_rows_per_block == 0;
-    const void* kernel = reinterpret_cast<const void*>(gdn_prefill_prepare<S, 1, false>);
-    if (!normalize) {
-        kernel = reinterpret_cast<const void*>(gdn_prefill_prepare<S, 1, false, false>);
-    } else if (grouped) {
-        kernel =
-            reinterpret_cast<const void*>(gdn_prefill_prepare<S, prefill_rows_per_block, true>);
-    } else if (four) {
-        kernel =
-            reinterpret_cast<const void*>(gdn_prefill_prepare<S, prefill_rows_per_block, false>);
-    }
     const int groups = four ? extent.max_rows / prefill_rows_per_block : extent.max_rows;
-    void* args[] = {grouped ? static_cast<void*>(&segments) : &segments.values[0], &weights};
-    const int blocks = groups * (S::qkv_width / conv_threads + normalize);
-    return cudaLaunchKernel(kernel, dim3(blocks, 1, extent.count), dim3(conv_threads), args, 0,
-                            stream);
+    const dim3 grid(groups * (S::qkv_width / conv_threads + normalize), 1, extent.count);
+    if (!normalize) {
+        gdn_prefill_prepare<S, 1, false, false>
+            <<<grid, conv_threads, 0, stream>>>(segments.values[0], weights);
+    } else if (grouped) {
+        gdn_prefill_prepare<S, prefill_rows_per_block, true>
+            <<<grid, conv_threads, 0, stream>>>(segments, weights);
+    } else if (four) {
+        gdn_prefill_prepare<S, prefill_rows_per_block, false>
+            <<<grid, conv_threads, 0, stream>>>(segments.values[0], weights);
+    } else {
+        gdn_prefill_prepare<S, 1, false>
+            <<<grid, conv_threads, 0, stream>>>(segments.values[0], weights);
+    }
+    return cudaGetLastError();
 }
 
 template <typename S>
 cudaError_t launch_history(Segments& segments, int count, SegmentCheckpoints& checkpoints,
                            cudaStream_t stream) {
     int points = 0;
-    for (int lane = 0; lane < count; ++lane) {
+    for (int lane = 0; lane < count; ++lane)
         points = std::max(points, checkpoints.values[lane].count);
+    const dim3 grid(S::qkv_width / conv_threads, points, count);
+    if (count > 1) {
+        gdn_checkpoint_history<S, true><<<grid, conv_threads, 0, stream>>>(segments, checkpoints);
+    } else {
+        gdn_checkpoint_history<S, false>
+            <<<grid, conv_threads, 0, stream>>>(segments.values[0], checkpoints.values[0]);
     }
-    const bool grouped = count > 1;
-    void* args[] = {
-        grouped ? static_cast<void*>(&segments) : &segments.values[0],
-        grouped ? static_cast<void*>(&checkpoints) : &checkpoints.values[0],
-    };
-    const void* kernel = grouped ? reinterpret_cast<const void*>(gdn_checkpoint_history<S, true>)
-                                 : reinterpret_cast<const void*>(gdn_checkpoint_history<S, false>);
-    return cudaLaunchKernel(kernel, dim3(S::qkv_width / conv_threads, points, count),
-                            dim3(conv_threads), args, 0, stream);
+    return cudaGetLastError();
 }
 
 template <typename S>
 cudaError_t launch_recur(Segment& segment, TextGdnMode mode, TextGdnWeights weights,
                          __nv_bfloat16* observable, cudaStream_t stream, Checkpoints* checkpoints) {
-    NoCheckpoints empty{};
-    auto* points = checkpoints ? static_cast<void*>(checkpoints) : &empty;
+    constexpr int blocks = S::value_heads * value_blocks_per_head;
     const bool paired = segment.gates && segment.rows >= paired_recurrent_min_rows &&
                         reinterpret_cast<std::uintptr_t>(segment.workspace) % alignof(uint4) == 0;
-    const void* kernel = nullptr;
-    auto* output = static_cast<void*>(&observable);
-    void* arguments[] = {&segment, output, points};
-    void* raw_arguments[] = {&segment, &weights, output, points};
     if (!segment.gates) {
-        if (checkpoints) {
-            kernel = reinterpret_cast<const void*>(gdn_recur<S, true, true>);
+        if (mode == TextGdnMode::prefill) {
+            gdn_recur<S, true>
+                <<<blocks, recurrent_threads, 0, stream>>>(segment, weights, observable);
         } else {
-            kernel = mode == TextGdnMode::prefill
-                         ? reinterpret_cast<const void*>(gdn_recur<S, true, false>)
-                         : reinterpret_cast<const void*>(gdn_recur<S, false, false>);
+            gdn_recur<S, false>
+                <<<blocks, recurrent_threads, 0, stream>>>(segment, weights, observable);
         }
     } else if (paired) {
-        kernel = checkpoints ? reinterpret_cast<const void*>(gdn_prefill_recur<S, true, true>)
-                             : reinterpret_cast<const void*>(gdn_prefill_recur<S, true, false>);
+        if (checkpoints) {
+            gdn_prefill_recur<S, true, true><<<blocks, paired_recurrent_threads, 0, stream>>>(
+                segment, observable, *checkpoints);
+        } else {
+            gdn_prefill_recur<S, true, false><<<blocks, paired_recurrent_threads, 0, stream>>>(
+                segment, observable, NoCheckpoints{});
+        }
+    } else if (checkpoints) {
+        gdn_prefill_recur<S, false, true>
+            <<<blocks, recurrent_threads, 0, stream>>>(segment, observable, *checkpoints);
     } else {
-        kernel = checkpoints ? reinterpret_cast<const void*>(gdn_prefill_recur<S, false, true>)
-                             : reinterpret_cast<const void*>(gdn_prefill_recur<S, false, false>);
+        gdn_prefill_recur<S, false, false>
+            <<<blocks, recurrent_threads, 0, stream>>>(segment, observable, NoCheckpoints{});
     }
-    const int threads = paired ? paired_recurrent_threads : recurrent_threads;
-    return cudaLaunchKernel(kernel, dim3(S::value_heads * value_blocks_per_head), dim3(threads),
-                            segment.gates ? arguments : raw_arguments, 0, stream);
+    return cudaGetLastError();
 }
 
 template __device__ void finish_history<GdnFull>(int, RawInput, __nv_bfloat16*, int);

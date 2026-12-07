@@ -1,4 +1,5 @@
 #include "sglang/text/decode_proj.h"
+#include "sglang/ops/sm100_host.h"
 #include "sglang/text/decode_proj_sm100.cuh"
 #include "sglang/text/mtp/draft_depth.h"
 #include "sglang/ops/cuda_status.h"
@@ -155,10 +156,10 @@ static cudaError_t submit_status(cudaError_t status) {
     return status == cudaSuccess ? recorded : status;
 }
 
-std::optional<cudaError_t> try_seed_fc_sm100(const __nv_bfloat16* weight,
-                                             const __nv_bfloat16* input, int height,
-                                             int output_width, __nv_bfloat16* output,
-                                             cudaStream_t stream) {
+static std::optional<cudaError_t> try_seed_fc_sm100(const __nv_bfloat16* weight,
+                                                    const __nv_bfloat16* input, int height,
+                                                    int output_width, __nv_bfloat16* output,
+                                                    cudaStream_t stream) {
     if (output_width % columns != 0)
         return std::nullopt;
     const auto pending = cudaGetLastError();
@@ -175,23 +176,14 @@ std::optional<cudaError_t> try_seed_fc_sm100(const __nv_bfloat16* weight,
     if (*prepared != cudaSuccess)
         return submit_status(*prepared);
     constexpr int shared = stages * tile_bytes;
-    cudaFuncAttributes attributes{};
-    auto status = cudaFuncGetAttributes(&attributes, seed_tc_kernel);
-    if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice) {
-        const auto recorded = cudaGetLastError();
-        if (recorded != cudaSuccess && recorded != status)
-            return recorded;
-        return std::nullopt;
-    }
-    if (status != cudaSuccess)
-        return submit_status(status);
-    int limit = 0;
-    status = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, target.device);
-    if (status != cudaSuccess)
-        return submit_status(status);
-    if (static_cast<std::size_t>(limit) < shared + attributes.sharedSizeBytes)
-        return std::nullopt;
-
+    sm100_host::DeviceInfo info{};
+    if (const auto status = sm100_host::query_device(target.device, info);
+        !status || *status != cudaSuccess)
+        return status ? submit_status(*status) : status;
+    if (const auto status = sm100_host::configure_dynamic_smem(
+            reinterpret_cast<const void*>(seed_tc_kernel), shared, info.max_smem_optin);
+        !status || *status != cudaSuccess)
+        return status ? submit_status(*status) : status;
     CUtensorMap weights{};
     CUtensorMap activation{};
     constexpr int map_width = input_width * sizeof(__nv_bfloat16);
@@ -205,23 +197,32 @@ std::optional<cudaError_t> try_seed_fc_sm100(const __nv_bfloat16* weight,
             CU_TENSOR_MAP_L2_PROMOTION_NONE);
     }
     if (encoded != CUDA_SUCCESS) {
-        if (encoded == CUDA_ERROR_NOT_SUPPORTED) {
-            return std::nullopt;
-        }
-        return ops_sm100::cuda_driver_status(encoded);
+        return encoded == CUDA_ERROR_NOT_SUPPORTED
+                   ? std::nullopt
+                   : std::optional<cudaError_t>(ops_sm100::cuda_driver_status(encoded));
     }
-    status =
-        cudaFuncSetAttribute(seed_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
-    if (status != cudaSuccess)
-        return submit_status(status);
     const auto blocks = (output_width / columns) * ((height + rows - 1) / rows);
-    SeedOutput destination{height, output_width, output};
-    void* arguments[] = {
-        &weights,
-        &activation,
-        &destination,
-    };
-    return submit_status(
-        cudaLaunchKernel(seed_tc_kernel, blocks, threads, arguments, shared, stream));
+    seed_tc_kernel<<<blocks, threads, shared, stream>>>(weights, activation,
+                                                        SeedOutput{height, output_width, output});
+    return submit_status(cudaGetLastError());
+}
+}
+
+namespace sglang {
+cudaError_t text_bf16_seed_fc(const __nv_bfloat16* weight, const __nv_bfloat16* input,
+                              int out_width, int in_width, int rows, __nv_bfloat16* output,
+                              cudaStream_t stream) {
+    if (weight == nullptr || input == nullptr || output == nullptr || out_width <= 0 ||
+        out_width % 128 != 0 || in_width != 2 * decoder::sm100_hidden_width || rows < 4 ||
+        rows > 512 || reinterpret_cast<std::uintptr_t>(weight) % sizeof(uint4) != 0 ||
+        reinterpret_cast<std::uintptr_t>(input) % sizeof(uint4) != 0 ||
+        reinterpret_cast<std::uintptr_t>(output) % alignof(unsigned) != 0) {
+        return text_bf16_gemv_rows(weight, input, out_width, in_width, rows, output, stream);
+    }
+    if (const auto status =
+            decoder::try_seed_fc_sm100(weight, input, rows, out_width, output, stream)) {
+        return *status;
+    }
+    return text_bf16_gemv_rows(weight, input, out_width, in_width, rows, output, stream);
 }
 }

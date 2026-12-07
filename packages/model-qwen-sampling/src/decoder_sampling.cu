@@ -8,7 +8,7 @@
 
 #include <algorithm>
 
-namespace sglang::decoder::sampling_kernels {
+namespace sglang::decoder {
 
 double sampling_uniform(std::uint64_t seed, int position) {
     auto bits = seed + (0x9e3779b97f4a7c15ULL * (static_cast<std::uint64_t>(position) + 1));

@@ -89,9 +89,9 @@ template <typename Lane> LayerBatch<Lane> LayerBatch<Lane>::verification_packet(
 
 template <typename Lane> bool LayerBatch<Lane>::tensor_core_lane(int index) const {
     if constexpr (std::is_same_v<Lane, ForwardLane>) {
-        return target_tc && lanes[index].mode == TextGdnMode::decode;
+        return lanes[index].mode == TextGdnMode::decode;
     }
-    return target_tc;
+    return true;
 }
 
 template <typename Lane> bool LayerBatch<Lane>::single_decode() const {
@@ -123,7 +123,7 @@ template <typename Lane> bool LayerBatch<Lane>::fuse_wide_verify_norm() const {
 }
 
 template <typename Lane> bool LayerBatch<Lane>::packs_projection_activation(int width) const {
-    return target_tc && (fuse_verify_activation() || fuse_wide_verify_norm()) && width > 0 &&
+    return (fuse_verify_activation() || fuse_wide_verify_norm()) && width > 0 &&
            width <= intermediate_size && width % text_fp8_group_size == 0;
 }
 
@@ -278,7 +278,7 @@ template <typename Lane> bool LayerBatch<Lane>::project_fused_mlp(const Layer& l
         return false;
     constexpr int rows = text_target_fp8_m10_rows;
     constexpr int width = intermediate_size / 2;
-    if (!tensor_parallel || !target_tc || count != rows || (packed_activation != nullptr) ||
+    if (!tensor_parallel || count != rows || (packed_activation != nullptr) ||
         layer.mlp_gate.columns != hidden_size || layer.mlp_up.columns != hidden_size ||
         layer.mlp_down.columns != width)
         return false;
@@ -316,7 +316,7 @@ template <typename Lane> bool LayerBatch<Lane>::project_fused_mlp(const Layer& l
 
 template <typename Lane>
 void LayerBatch<Lane>::project(Fp8Weight weight, Bf16* Workspace::* output) const {
-    if (target_tc && (count > 1 || tensor_core_lane(0)) && target_shape(weight)) {
+    if ((count > 1 || tensor_core_lane(0)) && target_shape(weight)) {
         project_target({{weight, output}});
         return;
     }
@@ -324,11 +324,8 @@ void LayerBatch<Lane>::project(Fp8Weight weight, Bf16* Workspace::* output) cons
         const auto& work = workspace(lanes[0]);
         const TextFp8ActivationView input{work.activation.values, work.activation.scales};
         Bf16* output_row = lane_output(0, output);
-        const auto status = single_decode()
-                                ? decode_fp8_project(input, decode_projection(weight, output_row),
-                                                     weight.columns, stream)
-                                : text_fp8_gemv(weight.values, weight.scales, input, weight.rows,
-                                                weight.columns, output_row, stream);
+        const auto status = text_fp8_gemv(weight.values, weight.scales, input, weight.rows,
+                                          weight.columns, output_row, stream);
         check(status, "Run FP8 projection");
         return;
     }
@@ -358,7 +355,7 @@ template <typename Lane> bool LayerBatch<Lane>::target_shape(Fp8Weight weight) {
 template <typename Lane>
 void LayerBatch<Lane>::project_group(std::initializer_list<LayerProjection> layers) const {
     const int columns = layers.begin()->weight.columns;
-    if (target_tc && (count > 1 || tensor_core_lane(0)) &&
+    if ((count > 1 || tensor_core_lane(0)) &&
         std::all_of(layers.begin(), layers.end(), [columns](const auto& layer) {
             return target_shape(layer.weight) && layer.weight.columns == columns;
         })) {
@@ -536,23 +533,13 @@ template <typename Lane> void run_mlp(const Layer& layer, const LayerBatch<Lane>
         return;
     }
     batch.quantize(&Workspace::normalized, hidden_size);
-    if (!batch.tensor_core_lane(0) && batch.single_decode() &&
-        layer.mlp_gate.columns == hidden_size && layer.mlp_up.columns == hidden_size) {
-        const auto& work = workspace(batch.lanes[0]);
-        check(decode_fp8_gate_up({work.activation.values, work.activation.scales},
-                                 decode_projection(layer.mlp_gate, work.mlp_gate),
-                                 decode_projection(layer.mlp_up, work.mlp_up), hidden_size,
-                                 batch.stream),
-              "Run decode gate and up projections with SwiGLU");
-    } else {
-        batch.project_group(
-            {{layer.mlp_gate, &Workspace::mlp_gate}, {layer.mlp_up, &Workspace::mlp_up}});
-        for (int index = 0; index < batch.count; ++index) {
-            auto const& work = workspace(batch.lanes[index]);
-            check(text_swiglu(work.mlp_gate, work.mlp_up, batch.intermediate_width(), work.mlp_gate,
-                              batch.stream),
-                  "Apply SwiGLU");
-        }
+    batch.project_group(
+        {{layer.mlp_gate, &Workspace::mlp_gate}, {layer.mlp_up, &Workspace::mlp_up}});
+    for (int index = 0; index < batch.count; ++index) {
+        auto const& work = workspace(batch.lanes[index]);
+        check(text_swiglu(work.mlp_gate, work.mlp_up, batch.intermediate_width(), work.mlp_gate,
+                          batch.stream),
+              "Apply SwiGLU");
     }
     batch.quantize(&Workspace::mlp_gate, batch.intermediate_width());
     batch.project(layer.mlp_down, &Workspace::hidden);

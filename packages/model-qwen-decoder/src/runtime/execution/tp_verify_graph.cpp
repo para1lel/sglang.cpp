@@ -192,7 +192,7 @@ void plan_attention(Layout& layout, const VerificationRow* packet, bool packed) 
             if (layout.long_count != 0 && selected[index])
                 continue;
             const auto& row = packet[index];
-            if (short_split_verify_position(row, text_attention_max_tokens)) {
+            if (short_split_verify_position(row)) {
                 layout.short_split_rows[layout.short_split_count++] = index;
             } else if (row.position < target_split_first_position) {
                 layout.short_rows[layout.short_count++] = index;
@@ -257,8 +257,7 @@ std::optional<Layout> plan_decode(const DecodeInput& input, int count) {
         }
         for (const auto* lane : {&primary, &peer}) {
             if (lane->request == nullptr || lane->mode != TextGdnMode::decode ||
-                lane->feature != nullptr || lane->mrope != nullptr ||
-                lane->singleton_scores.scores != nullptr || lane->token_id < 0 ||
+                lane->feature != nullptr || lane->mrope != nullptr || lane->token_id < 0 ||
                 lane->token_id >= vocab_size || lane->position < 0 ||
                 lane->position >= text_attention_max_tokens)
                 return std::nullopt;
@@ -920,10 +919,7 @@ tp_verify_graph::Graph* Decoder::Model::forward_verification_tp(
                                  primary_partials, peer_partials, primary_packed, peer_packed,
                                  count == 1 && greedy);
     };
-    if (capture && tp != nullptr && backend.vector_decode_attention &&
-        peer.backend.vector_decode_attention &&
-        backend.target_split_end == text_attention_max_tokens &&
-        peer.backend.target_split_end == text_attention_max_tokens &&
+    if (capture && tp != nullptr &&
         (tp->verification_capture_stream == nullptr || tp->verification_capture_stream == stream)) {
         const auto layout =
             tp_verify_graph::plan(input, count, total, {stream, peer_stream},
@@ -952,10 +948,7 @@ bool Decoder::Model::forward_tp(const Model& peer, const ForwardLane* primary_la
         throw std::invalid_argument("Invalid decoder batch width");
     }
     const tp_verify_graph::DecodeInput input{primary_lanes, peer_lanes};
-    if (capture && tp != nullptr && backend.ordered_attention && peer.backend.ordered_attention &&
-        backend.vector_decode_attention && peer.backend.vector_decode_attention &&
-        backend.target_split_end == text_attention_max_tokens &&
-        peer.backend.target_split_end == text_attention_max_tokens &&
+    if (capture && tp != nullptr &&
         (tp->verification_capture_stream == nullptr || tp->verification_capture_stream == stream)) {
         const auto layout = tp_verify_graph::plan_decode(input, count);
         const auto forward = [&](const BatchGraphLane* primary, const BatchGraphLane* second) {

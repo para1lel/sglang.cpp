@@ -1,10 +1,16 @@
 #pragma once
 
 #include "sglang/decoder.h"
-#include "sglang/qwen_decoder_api.h"
-#include "sglang/qwen_vision_api.h"
+#include "sglang/model_batch_api.h"
+#include "sglang/model_qwen/detail/plugin/model_state.h"
+#include "sglang/vision.h"
 
+#include <cstdint>
+#include <filesystem>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
 
 namespace sglang::decoder {
 class Allocations;
@@ -12,7 +18,7 @@ class Allocations;
 
 namespace sglang::model_qwen {
 
-struct RuntimeSettings {
+struct DecoderRuntimeSettings {
     std::filesystem::path checkpoint;
     const void* model_identity;
     int device;
@@ -26,35 +32,37 @@ struct Providers {
     SglangCapabilityV1 execution;
     SglangCapabilityV1 parallel;
     SglangCapabilityV1 cache;
-    SglangCapabilityV1 operators;
-    SglangCapabilityV1 vision;
 };
 
 class VisionRuntime {
   public:
-    explicit VisionRuntime(const SglangCapabilityV1& capability);
+    VisionRuntime();
+    ~VisionRuntime();
+    VisionRuntime(const VisionRuntime&) = delete;
+    VisionRuntime& operator=(const VisionRuntime&) = delete;
+    VisionRuntime(VisionRuntime&&) = delete;
+    VisionRuntime& operator=(VisionRuntime&&) = delete;
+
     SglangModelMediaV1* encode(const std::filesystem::path& checkpoint, int device,
                                const SglangModelMediaPartV1* parts, size_t count,
                                int (*cancelled)(void*), void* cancellation);
-    int close(SglangErrorV1* error);
+    void close() noexcept;
 
   private:
     DecoderMedia encode_part(const SglangModelMediaPartV1& part, int device,
                              const std::shared_ptr<decoder::Allocations>& storage) const;
 
     std::once_flag loaded_;
-    const SglangQwenVisionV1& api_;
-    void* context_;
-    SglangQwenVisionEncoderV1* encoder_ = nullptr;
+    std::unique_ptr<VisionEncoder> encoder_;
 };
 
 struct Runtime {
-    Runtime(RuntimeSettings settings, const Providers& bindings, uint64_t startup_ns);
+    Runtime(DecoderRuntimeSettings settings, Providers bindings, uint64_t startup_ns);
     void load();
     const std::string& cache_identity();
 
-    RuntimeSettings config;
-    const Providers& providers;
+    DecoderRuntimeSettings config;
+    Providers providers;
     uint64_t startup_monotonic_ns;
     std::string_view operator_identity;
     std::unique_ptr<Decoder> decoder;
@@ -64,14 +72,13 @@ struct Runtime {
 };
 
 const SglangModelBatchV1& batch_api() noexcept;
-std::string_view view(SglangStringV1 value) noexcept;
-SglangStringV1 bytes(std::string_view value) noexcept;
-int status(SglangErrorV1* error, int code, std::string_view message) noexcept;
-int delivery(int result, SglangErrorV1* error) noexcept;
 int runtime_exception(SglangErrorV1* error) noexcept;
+int create_decoder_runtime(DecoderRuntimeSettings settings, Providers providers,
+                           uint64_t startup_ns, SglangCapabilityV1* batch,
+                           SglangStringV1* accelerator, SglangErrorV1* error);
+int destroy_decoder_runtime(void* context, SglangErrorV1* error);
 int encode_media(void* context, const SglangModelMediaPartV1* parts, size_t count,
                  int (*cancelled)(void*), void* cancellation, SglangModelMediaV1** out,
                  SglangErrorV1* error);
-int run_generate(const void* context, const SglangPluginArgsV1* args, SglangErrorV1* error);
 
 }

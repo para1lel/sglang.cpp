@@ -1,3 +1,4 @@
+#include "sglang/ops/sm100_host.h"
 #include "sglang/ops/cuda_status.h"
 #include "sglang/prefill_fp8.h"
 
@@ -132,36 +133,16 @@ cudaError_t submit_status(cudaError_t direct) {
 }
 
 std::optional<cudaError_t> prepare_kernel(cudaStream_t stream, int& device) {
-    auto status = cudaGetDevice(&device);
+    sm100_host::DeviceInfo info{};
+    const auto status = sm100_host::stream_info(stream, info);
     if (status != cudaSuccess)
         return status;
-    int owner = device;
-    if (stream != nullptr) {
-        status = cudaStreamGetDevice(stream, &owner);
-        if (status != cudaSuccess)
-            return status;
-        if (owner != device)
-            return cudaErrorInvalidResourceHandle;
-    }
-    int major = 0;
-    int minor = 0;
-    int shared_limit = 0;
-    status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-    if (status != cudaSuccess)
-        return status;
-    status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-    if (status != cudaSuccess)
-        return status;
-    if (major != 10 || minor != 0)
+    device = info.device;
+    if (info.max_smem_optin < Kernel::SharedStorageSize)
         return std::nullopt;
-    status = cudaDeviceGetAttribute(&shared_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    if (status != cudaSuccess)
-        return status;
-    if (shared_limit < Kernel::SharedStorageSize)
-        return std::nullopt;
-    return cudaFuncSetAttribute(cutlass::device_kernel<Kernel>,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                Kernel::SharedStorageSize);
+    return sm100_host::configure_dynamic_smem(
+        reinterpret_cast<const void*>(cutlass::device_kernel<Kernel>), Kernel::SharedStorageSize,
+        info.max_smem_optin);
 }
 
 }

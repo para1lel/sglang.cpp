@@ -507,16 +507,8 @@ bool SerialOutput::emit(int token, const Bf16* logits, const float* adjusted_log
     return keep_running;
 }
 
-bool Decoder::Model::is_b200() const {
-    return backend.uses_b200_operators;
-}
-
-int Decoder::Model::target_split_end() const {
-    return backend.target_split_end;
-}
-
-const CudaBackendPolicy& Decoder::backend_policy() const {
-    return model_->backend;
+bool Decoder::Model::is_b200() {
+    return true;
 }
 
 bool Decoder::uses_b200_operators() const {
@@ -524,15 +516,15 @@ bool Decoder::uses_b200_operators() const {
 }
 
 bool Decoder::has_int8_draft_head() const {
-    return model_->mtp_weights && model_->backend.draft.int8_head;
+    return model_->mtp_weights != nullptr;
 }
 
 bool Decoder::has_certified_vocab() const {
     return model_->tc_vocab != nullptr;
 }
 
-int Decoder::paired_prefill_threshold() const {
-    return 2 * model_->backend.prefill_tile_rows;
+int Decoder::paired_prefill_threshold() {
+    return 2 * batch_prefill_tile_rows;
 }
 
 std::size_t Decoder::model_device_allocation_bytes() const {
@@ -551,7 +543,7 @@ bool Decoder::Model::prefill_serial(Request& request, RequestProgress& progress,
     const int count = static_cast<int>(prompt.size());
     auto* const stream = request.memory.stream();
     const int limit = step_budget != 0 ? step_budget : batch_prefill_tile_rows;
-    const int capacity = std::min({count, limit, execution.prefill_limit()});
+    const int capacity = std::min({count, limit, batch_prefill_tile_rows});
     std::optional<PrefillWorkspace> tiled(std::in_place, stream, capacity);
     if (tiled->bytes() == 0 && capacity > prefill_chunk_rows) {
         tiled.emplace(stream, prefill_chunk_rows);
@@ -594,8 +586,13 @@ void Decoder::Model::advance_serial(Request& request, RequestProgress& progress,
         decode_graph(request);
     } else {
         const ForwardLane lane{
-            &request, input,   position, TextGdnMode::decode,
-            true,     nullptr, nullptr,  position + rotary_delta,
+            &request,
+            input,
+            position,
+            TextGdnMode::decode,
+            nullptr,
+            nullptr,
+            position + rotary_delta,
         };
         forward(&lane, 1, stream);
         compute_logits(request, true);
@@ -603,9 +600,9 @@ void Decoder::Model::advance_serial(Request& request, RequestProgress& progress,
     progress.advance(1);
 }
 
-bool Decoder::Model::serial_graph(const DecoderOptions& options, int prompt_count,
-                                  int limit) const {
-    const bool split_decode = execution.split_decode(prompt_count, limit);
+bool Decoder::Model::serial_graph(const DecoderOptions& options, int prompt_count, int limit) {
+    const bool split_decode =
+        limit > target_split_first_position && prompt_count < text_attention_max_tokens;
     return !options.eager && !options.adjusts_logits(0) && !split_decode;
 }
 
@@ -751,7 +748,7 @@ DecoderResult Decoder::generate(const std::vector<int>& prompt_token_ids,
         model_->generate_serial(prompt_token_ids, options, callbacks, result);
     } else {
 
-        const int tile = model_->execution.prefill_limit();
+        const int tile = batch_prefill_tile_rows;
         const int limit = options.max_num_batched_tokens != 0
                               ? std::min(options.max_num_batched_tokens, tile)
                               : tile;

@@ -1,9 +1,18 @@
 #include "sglang/vision/device.h"
 
 #include <math_constants.h>
+#include <stdexcept>
+#include <string>
 
 namespace sglang::vision_detail {
 namespace {
+
+void check_launch(const char* name) {
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string(name) + ": " + cudaGetErrorString(status));
+    }
+}
 
 constexpr int rotary_width = head_width / 2;
 
@@ -156,26 +165,23 @@ __global__ void attention_kernel(const Bf16* qk, const Bf16* qkv, Bf16* context,
 
 }
 
-cudaError_t submit_positions(const Bf16* table, Bf16* output, Grid grid, cudaStream_t stream) {
+void positions(const Bf16* table, Bf16* output, Grid grid, cudaStream_t stream) {
     position_kernel<<<blocks(grid.rows * hidden), threads, 0, stream>>>(table, output, grid);
-    return cudaGetLastError();
+    check_launch("vision positions");
 }
 
-cudaError_t submit_make_rotary(float2* table, Grid grid, cudaStream_t stream) {
+void make_rotary(float2* table, Grid grid, cudaStream_t stream) {
     rotary_kernel<<<blocks(grid.frame * rotary_width), threads, 0, stream>>>(table, grid);
-    return cudaGetLastError();
+    check_launch("vision make_rotary");
 }
 
-cudaError_t submit_rotate(const Bf16* qkv, const float2* table, Bf16* qk, Grid grid,
-                          cudaStream_t stream) {
+void rotate(const Bf16* qkv, const float2* table, Bf16* qk, Grid grid, cudaStream_t stream) {
     rotate_kernel<<<blocks(grid.rows * 2 * hidden), threads, 0, stream>>>(qkv, table, qk, grid);
-    return cudaGetLastError();
+    check_launch("vision rotate");
 }
 
-cudaError_t submit_attend(const Bf16* qk, const Bf16* qkv, Bf16* context, Grid grid,
-                          cudaStream_t stream) {
+void attend(const Bf16* qk, const Bf16* qkv, Bf16* context, Grid grid, cudaStream_t stream) {
     attention_kernel<<<dim3(grid.rows, heads), threads, 0, stream>>>(qk, qkv, context, grid.frame);
-    return cudaGetLastError();
+    check_launch("vision attend");
 }
-
 }

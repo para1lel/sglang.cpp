@@ -56,16 +56,6 @@ void Decoder::Model::capture_batch_decode(const BatchGraphLane* lanes, int count
                                          stream),
           "Look up bound decode embeddings");
     forward_layers(lanes, count, stream);
-    DecodeHeadRows rows;
-    if (!backend.ordered_attention && count == static_cast<int>(rows.size())) {
-        DecodeStateRows states;
-        for (int index = 0; index < count; ++index) {
-            rows[index] = lanes[index].work;
-            states[index] = &lanes[index].binding->final_state;
-        }
-        compute_decode_logits(rows, stream, &states);
-        return;
-    }
     for (int index = 0; index < count; ++index) {
         const auto& lane = lanes[index];
         compute_logits(*lane.work, stream, true, &lane.binding->final_state);
@@ -75,17 +65,7 @@ void Decoder::Model::capture_batch_decode(const BatchGraphLane* lanes, int count
 template <typename Lane>
 void Decoder::Model::forward_layers(const Lane* lanes, int count, cudaStream_t stream,
                                     std::uint8_t* packed_activation) const {
-    LayerBatch<Lane> batch{
-        lanes,
-        count,
-        stream,
-        backend.ordered_attention,
-        backend.tensor_core_decode,
-        backend.vector_decode_attention,
-        backend.grouped_target_attention,
-        backend.target_split_end,
-        packed_activation,
-    };
+    LayerBatch<Lane> batch{lanes, count, stream, packed_activation};
     batch.tensor_parallel = tp != nullptr;
     for (int index = 0; index < layer_count; ++index) {
         const auto& layer = layers[index];

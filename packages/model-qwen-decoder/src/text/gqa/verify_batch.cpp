@@ -10,17 +10,14 @@ PagedDecodeBuffers paged_gqa_buffers(const Workspace& work) {
     return {work.rope_queries, work.attention, work.logits};
 }
 
-bool short_split_verify_position(const VerificationRow& row, int split_end) {
-    return split_end == text_attention_max_tokens && row.position >= 1023 &&
-           row.position < target_split_first_position && !row.constrained;
+bool short_split_verify_position(const VerificationRow& row) {
+    return row.position >= 1023 && row.position < target_split_first_position && !row.constrained;
 }
 
 bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows,
-                          GqaVerifyRowsRange range, bool vector_attention, int split_end,
-                          cudaStream_t stream, bool short_split) {
+                          GqaVerifyRowsRange range, cudaStream_t stream, bool short_split) {
     const auto [count, cache_index] = range;
-    if (!vector_attention || split_end != text_attention_max_tokens ||
-        count < (short_split ? 1 : 2) || count > max_wide_mtp_rows) {
+    if (count < (short_split ? 1 : 2) || count > max_wide_mtp_rows) {
         return false;
     }
     GqaVerifyRows<GqaVerifyPreprocessRow, max_wide_mtp_rows> preprocess{};
@@ -29,8 +26,8 @@ bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows,
     std::array<PagedDecodeLane, max_wide_mtp_rows> reads;
     for (int index = 0; index < count; ++index) {
         const auto& row = rows[index];
-        if (short_split ? !short_split_verify_position(row, split_end)
-                        : !target_split_position(row.position, split_end)) {
+        if (short_split ? !short_split_verify_position(row)
+                        : !target_split_position(row.position, text_attention_max_tokens)) {
             return false;
         }
         const auto& work = *row.work;
@@ -60,8 +57,9 @@ bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows,
     check(gqa_verify_append(append, count, stream), "Append grouped target MXFP8 KV");
     for (int first = 0; first < count; first += target_split_eager_max_rows) {
         const int size = std::min(target_split_eager_max_rows, count - first);
-        check(short_split ? target_short_split_gqa(reads.data() + first, size, stream)
-                          : target_split_gqa(reads.data() + first, size, split_end, stream),
+        check(short_split
+                  ? target_short_split_gqa(reads.data() + first, size, stream)
+                  : target_split_gqa(reads.data() + first, size, text_attention_max_tokens, stream),
               "Read grouped target MXFP8 attention");
     }
     check(gqa_verify_postgate(gate, count, stream, geometry), "Gate grouped target attention");
@@ -69,11 +67,9 @@ bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows,
 }
 
 bool try_gqa_verify_short(const GqaLayer& layer, const VerificationRow* rows,
-                          GqaVerifyRowsRange range, bool vector_attention, cudaStream_t stream,
-                          bool share_kv) {
+                          GqaVerifyRowsRange range, cudaStream_t stream, bool share_kv) {
     const auto [count, cache_index] = range;
-    if (!vector_attention || count <= 1 || count > target_split_eager_max_rows ||
-        (rows[0].binding != nullptr)) {
+    if (count <= 1 || count > target_split_eager_max_rows || (rows[0].binding != nullptr)) {
         return false;
     }
     const auto kv_heads = rows[0].request->caches[cache_index].kv_heads;
@@ -249,11 +245,8 @@ int plan_gqa_verify_long(const VerificationRow* rows, int count, int cache_index
 }
 
 bool try_gqa_verify_long(const GqaLayer& layer, const VerificationRow* rows, int count,
-                         int cache_index, bool vector_attention, int split_end, cudaStream_t stream,
-                         GqaVerifyRemainder remainder) {
+                         int cache_index, cudaStream_t stream, GqaVerifyRemainder remainder) {
     using namespace gqa_decode;
-    if (!vector_attention || split_end != LongBatch::end)
-        return false;
     LongBatch read;
     GqaVerifySelection selected{};
     const int requests = plan_gqa_verify_long(rows, count, cache_index, read, selected);
@@ -317,7 +310,8 @@ bool try_gqa_verify_long(const GqaLayer& layer, const VerificationRow* rows, int
             }
             if (size == 0)
                 continue;
-            check(long_decode_status(target_split_gqa(fallback.data(), size, split_end, stream)),
+            check(long_decode_status(
+                      target_split_gqa(fallback.data(), size, text_attention_max_tokens, stream)),
                   "Read grouped target MXFP8 attention");
         }
     }

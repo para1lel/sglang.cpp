@@ -6,7 +6,6 @@
 
 namespace sglang::decoder {
 
-struct DraftOperatorCapabilities;
 struct DraftDepthScratch;
 struct PrefillProjections;
 
@@ -37,8 +36,7 @@ class MtpDraftWeights {
   public:
     MtpDraftWeights(const std::filesystem::path& checkpoint, int device,
                     std::shared_ptr<const Allocations> target_weights, const Bf16* embedding,
-                    Bf16Weight lm_head, DraftOperatorCapabilities capabilities,
-                    WeightSharding shard = WeightSharding());
+                    Bf16Weight lm_head, WeightSharding shard = WeightSharding());
     ~MtpDraftWeights();
     MtpDraftWeights(const MtpDraftWeights&) = delete;
     MtpDraftWeights& operator=(const MtpDraftWeights&) = delete;

@@ -812,8 +812,7 @@ std::optional<cudaError_t> try_target_fp8_gate_up(const TextFp8DecodeTarget (&ta
 
 std::optional<cudaError_t> try_text_fp8_decode_sm100(const TextFp8DecodeTarget* targets, int count,
                                                      TextFp8ActivationView input, int in_width,
-                                                     int rows, cudaStream_t stream,
-                                                     const Fp8DecodeInputProducer* producer) {
+                                                     int rows, cudaStream_t stream) {
     if (!supported_targets(targets, count, in_width, input)) {
         return std::nullopt;
     }
@@ -869,13 +868,6 @@ std::optional<cudaError_t> try_text_fp8_decode_sm100(const TextFp8DecodeTarget* 
         ((((job.groups - 1) / plan.splits) + 1) * (columns + 1) * static_cast<int>(sizeof(float)));
     const dim3 grid(plan.splits, blocks, ((rows - 1) / columns) + 1);
     void* args[] = {&job};
-    if (producer != nullptr) {
-        status = static_cast<cudaError_t>(producer->launch(producer->context, 1));
-        if (status != cudaSuccess) {
-            return status;
-        }
-    }
     return launch_split(kernel, grid, shared, args, stream, grid.x);
 }
-
 }

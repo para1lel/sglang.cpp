@@ -1,7 +1,17 @@
 #include "sglang/vision/device.h"
 
+#include <stdexcept>
+#include <string>
+
 namespace sglang::vision_detail {
 namespace {
+
+void check_launch(const char* name) {
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string(name) + ": " + cudaGetErrorString(status));
+    }
+}
 
 constexpr int warp_size = 32;
 constexpr int outputs_per_block = threads / warp_size;
@@ -102,36 +112,34 @@ __global__ void norm_kernel(const Bf16* input, Affine weights, Bf16* output) {
 
 }
 
-cudaError_t submit_cast_patches(const float* input, Bf16* output, int count, cudaStream_t stream) {
+void cast_patches(const float* input, Bf16* output, int count, cudaStream_t stream) {
     cast_kernel<<<blocks(count), threads, 0, stream>>>(input, output, count);
-    return cudaGetLastError();
+    check_launch("vision cast_patches");
 }
 
-cudaError_t submit_linear(const Bf16* input, Affine weights, Bf16* output, int rows,
-                          LinearWidths widths, cudaStream_t stream) {
+void linear(const Bf16* input, Affine weights, Bf16* output, int rows, LinearWidths widths,
+            cudaStream_t stream) {
     const dim3 tiles((widths.output + outputs_per_block - 1) / outputs_per_block, rows);
     linear_kernel<<<tiles, threads, 0, stream>>>(input, weights, output, widths);
-    return cudaGetLastError();
+    check_launch("vision linear");
 }
 
-cudaError_t submit_add(Bf16* destination, const Bf16* value, int count, cudaStream_t stream) {
+void add(Bf16* destination, const Bf16* value, int count, cudaStream_t stream) {
     add_kernel<<<blocks(count), threads, 0, stream>>>(destination, value, count);
-    return cudaGetLastError();
+    check_launch("vision add");
 }
 
-cudaError_t submit_normalize(const Bf16* input, Affine weights, Bf16* output, int rows,
-                             cudaStream_t stream) {
+void normalize(const Bf16* input, Affine weights, Bf16* output, int rows, cudaStream_t stream) {
     norm_kernel<<<rows, threads, 0, stream>>>(input, weights, output);
-    return cudaGetLastError();
+    check_launch("vision normalize");
 }
 
-cudaError_t submit_gelu(Bf16* data, int count, bool approximate, cudaStream_t stream) {
+void gelu(Bf16* data, int count, bool approximate, cudaStream_t stream) {
     if (approximate) {
         gelu_kernel<true><<<blocks(count), threads, 0, stream>>>(data, count);
     } else {
         gelu_kernel<false><<<blocks(count), threads, 0, stream>>>(data, count);
     }
-    return cudaGetLastError();
+    check_launch("vision gelu");
 }
-
 }

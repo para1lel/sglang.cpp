@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <cfloat>
 
-namespace sglang::decoder::sampling_kernels {
+namespace sglang::decoder {
 namespace {
 
 constexpr int group_size = 256;

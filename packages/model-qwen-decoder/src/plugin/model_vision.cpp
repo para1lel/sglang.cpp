@@ -1,5 +1,6 @@
 #include "sglang/model_qwen_decoder/detail/plugin/model_runtime.h"
 
+#include "sglang/checkpoint.h"
 #include "sglang/model_qwen_decoder/detail/plugin/decoded_media.h"
 #include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/tokenizer/digest.h"
@@ -40,51 +41,30 @@ void release(SglangModelMediaV1* media) {
     const std::unique_ptr<DecodedMedia> owner(reinterpret_cast<DecodedMedia*>(media));
 }
 
-void check_vision(int result, const SglangErrorV1& error) {
-    if (result == SGLANG_MODEL_LENGTH) {
-        throw std::length_error(error.message);
-    }
-    if (result == SGLANG_MODEL_INVALID) {
-        throw std::invalid_argument(error.message);
-    }
-    if (result != SGLANG_MODEL_OK) {
-        throw std::runtime_error(error.message);
-    }
-}
-
 }
 
 DecodedMedia::DecodedMedia() : handle{count, info, release} {
 }
 
-VisionRuntime::VisionRuntime(const SglangCapabilityV1& capability)
-    : api_(*static_cast<const SglangQwenVisionV1*>(capability.api)), context_(capability.context) {
-}
+VisionRuntime::VisionRuntime() = default;
 
-int VisionRuntime::close(SglangErrorV1* error) {
-    if (encoder_ == nullptr) {
-        return SGLANG_MODEL_OK;
-    }
-    const int result = api_.destroy(encoder_, error);
-    if (result == SGLANG_MODEL_OK) {
-        encoder_ = nullptr;
-    }
-    return result;
+VisionRuntime::~VisionRuntime() = default;
+
+void VisionRuntime::close() noexcept {
+    encoder_.reset();
 }
 
 DecoderMedia
 VisionRuntime::encode_part(const SglangModelMediaPartV1& part, int device,
                            const std::shared_ptr<decoder::Allocations>& storage) const {
     auto layout = media_layout(part);
-    const SglangQwenVisionGridV1 grid{
+    const VisionGrid grid{
         layout.temporal_pairs,
         layout.patch_height,
         layout.patch_width,
     };
-    static_assert(SGLANG_QWEN_VISION_FEATURE_WIDTH == decoder_media_feature_width);
-    size_t rows = 0;
-    SglangErrorV1 error{};
-    check_vision(api_.feature_rows(grid, &rows, &error), error);
+    static_assert(vision_feature_width == decoder_media_feature_width);
+    const size_t rows = vision_feature_rows(grid);
     const auto elements = rows * decoder_media_feature_width;
     auto* features = storage->allocate<__nv_bfloat16>(elements);
     decoder::Allocations work(device);
@@ -93,9 +73,7 @@ VisionRuntime::encode_part(const SglangModelMediaPartV1& part, int device,
     const auto byte_count = part.patch_count * sizeof(float);
     decoder::copy_cuda_async(pixels, part.patches, byte_count, cudaMemcpyHostToDevice,
                              work.stream(), "Upload visual patches");
-    check_vision(api_.encode(encoder_, grid, pixels, part.patch_count, features, elements,
-                             work.stream(), &error),
-                 error);
+    encoder_->encode(grid, pixels, part.patch_count, features, elements, work.stream());
     DecoderMedia media{std::move(layout), {storage, features}, elements, {}};
     const std::string_view patch_bytes(reinterpret_cast<const char*>(part.patches), byte_count);
     media.cache_identity.reset(
@@ -111,11 +89,8 @@ SglangModelMediaV1* VisionRuntime::encode(const std::filesystem::path& checkpoin
         return nullptr;
     }
     const decoder::DeviceScope selected(device);
-    std::call_once(loaded_, [&] {
-        SglangErrorV1 error{};
-        check_vision(api_.create(context_, device, bytes(checkpoint.native()), &encoder_, &error),
-                     error);
-    });
+    std::call_once(loaded_,
+                   [&] { encoder_ = std::make_unique<VisionEncoder>(Checkpoint(checkpoint)); });
     const auto storage = std::make_shared<decoder::Allocations>(device);
     auto result = std::make_unique<DecodedMedia>();
     result->items.reserve(count);

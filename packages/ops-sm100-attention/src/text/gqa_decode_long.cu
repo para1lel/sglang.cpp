@@ -1,5 +1,6 @@
 #include "sglang/text/gqa/gqa_decode_long.cuh"
 #include "sglang/ops/cuda_status.h"
+#include "sglang/ops/sm100_host.h"
 #include "sglang/text/gqa/tmem_ops.cuh"
 
 #include <bit>
@@ -746,20 +747,10 @@ __launch_bounds__(threads, 1) void decode_bound_long(const __grid_constant__ Bou
 
 std::optional<cudaError_t> encode_maps(const LongRequest* batch, int requests,
                                        LongTensorMaps* maps) {
-    void* symbol = nullptr;
-    cudaDriverEntryPointQueryResult query{};
-    const auto status = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &symbol, 12000,
-                                                         cudaEnableDefault, &query);
-    if (status != cudaSuccess) {
-        const auto failure = long_decode_status(status);
-        if (failure == cudaErrorNotSupported || failure == cudaErrorSymbolNotFound) {
-            return std::nullopt;
-        }
-        return failure;
+    PFN_cuTensorMapEncodeTiled_v12000 encode = nullptr;
+    if (const auto status = sm100_host::tma_encoder(encode); !status || *status != cudaSuccess) {
+        return status ? std::optional{long_decode_status(*status)} : std::nullopt;
     }
-    if ((symbol == nullptr) || query != cudaDriverEntryPointSuccess)
-        return std::nullopt;
-    const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(symbol);
     constexpr auto scale_width =
         (static_cast<cuuint64_t>(mxfp8_page_size) / mxfp8_group_size) * mxfp8_groups;
     constexpr cuuint64_t scale_strides[]{scale_width, scale_width * mxfp8_group_size};
@@ -844,17 +835,14 @@ std::optional<cudaError_t> long_decode_supported() {
     if (const auto pending = cudaPeekAtLastError(); pending != cudaSuccess)
         return pending;
     int device = 0;
-    auto status = long_decode_status(cudaGetDevice(&device));
-    if (status != cudaSuccess)
+    if (const auto status = long_decode_status(cudaGetDevice(&device)); status != cudaSuccess)
         return status;
-    cudaDeviceProp prop{};
-    status = long_decode_status(cudaGetDeviceProperties(&prop, device));
-    if (status != cudaSuccess)
-        return status;
-    if (prop.major != 10 || prop.minor != 0 || prop.sharedMemPerBlockOptin < sizeof(Shared)) {
-        return std::nullopt;
-    }
-    return cudaSuccess;
+    sm100_host::DeviceInfo info{};
+    const auto queried = sm100_host::query_device(device, info);
+    if (!queried || *queried != cudaSuccess)
+        return queried ? std::optional{long_decode_status(*queried)} : std::nullopt;
+    return info.max_smem_optin >= static_cast<int>(sizeof(Shared)) ? std::optional{cudaSuccess}
+                                                                   : std::nullopt;
 }
 
 template <auto Regular, auto Rank, auto Wide, typename Batch>

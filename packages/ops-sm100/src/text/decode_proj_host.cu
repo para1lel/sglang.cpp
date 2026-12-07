@@ -1,3 +1,4 @@
+#include "sglang/ops/sm100_host.h"
 #include "sglang/text/decode_proj.h"
 #include "sglang/text/decode_proj_sm100.cuh"
 #include "sglang/text/target_fp8.h"
@@ -16,18 +17,7 @@ struct SglangOpsSm100TensorEncoderV1 {
 
 namespace sglang {
 
-bool target_fp8_wide_rows(int count) {
-    return count > text_target_fp8_max_rows && count <= text_target_fp8_m160_rows;
-}
-
-namespace decode_proj {
-
-int bf16_columns(int rows) {
-    if (rows <= bf16_small_columns)
-        return bf16_small_columns;
-    return rows <= 32 ? 32 : tile_cols;
-}
-
+namespace sm100_host {
 namespace {
 
 constexpr int max_devices = 64;
@@ -36,47 +26,30 @@ struct DeviceState {
     std::once_flag once;
     cudaError_t status = cudaSuccess;
     bool supported = false;
-    int sm_count = 0;
+    DeviceInfo info{};
 };
 
-void query_device(int device, DeviceState& state) {
+void populate_device(int device, DeviceState& state) {
     int major = 0;
     int minor = 0;
+    state.info.device = device;
     state.status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
     if (state.status == cudaSuccess) {
         state.status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
     }
     if (state.status == cudaSuccess) {
         state.status =
-            cudaDeviceGetAttribute(&state.sm_count, cudaDevAttrMultiProcessorCount, device);
+            cudaDeviceGetAttribute(&state.info.sm_count, cudaDevAttrMultiProcessorCount, device);
+    }
+    if (state.status == cudaSuccess) {
+        state.status = cudaDeviceGetAttribute(&state.info.max_smem_optin,
+                                              cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
     }
     state.supported = state.status == cudaSuccess && major == 10 && minor == 0;
 }
-
 }
 
-std::optional<cudaError_t> prepare_launch(cudaStream_t stream, LaunchTarget& target) {
-    static DeviceState device_states[max_devices];
-    auto status = cudaGetDevice(&target.device);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    int stream_device = 0;
-    status = cudaStreamGetDevice(stream, &stream_device);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    if (stream_device != target.device) {
-        return cudaErrorInvalidResourceHandle;
-    }
-    if (target.device < 0 || target.device >= max_devices) {
-        return std::nullopt;
-    }
-    auto& state = device_states[target.device];
-    std::call_once(state.once, query_device, target.device, std::ref(state));
-    if (state.status != cudaSuccess) {
-        return state.status;
-    }
+const static SglangOpsSm100TensorEncoderV1& cached_encoder() {
     static const auto encoder = [] {
         SglangOpsSm100TensorEncoderV1 result;
         const auto previous = cudaPeekAtLastError();
@@ -88,15 +61,115 @@ std::optional<cudaError_t> prepare_launch(cudaStream_t stream, LaunchTarget& tar
         }
         return result;
     }();
-    if (!state.supported || encoder.status == cudaErrorNotSupported ||
+    return encoder;
+}
+
+cudaError_t stream_device(cudaStream_t stream, int& device) {
+    auto status = cudaGetDevice(&device);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    int bound = 0;
+    status = cudaStreamGetDevice(stream, &bound);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    return bound == device ? cudaSuccess : cudaErrorInvalidResourceHandle;
+}
+
+std::optional<cudaError_t> query_device(int device, DeviceInfo& info) {
+    static DeviceState states[max_devices];
+    if (device < 0 || device >= max_devices) {
+        return std::nullopt;
+    }
+    auto& state = states[device];
+    std::call_once(state.once, populate_device, device, std::ref(state));
+    if (state.status != cudaSuccess) {
+        return state.status;
+    }
+    if (!state.supported) {
+        return std::nullopt;
+    }
+    info = state.info;
+    return cudaSuccess;
+}
+
+std::optional<cudaError_t> stream_info(cudaStream_t stream, DeviceInfo& info) {
+    int device = -1;
+    if (const auto status = stream_device(stream, device); status != cudaSuccess) {
+        return status;
+    }
+    return query_device(device, info);
+}
+
+std::optional<cudaError_t> tma_encoder(PFN_cuTensorMapEncodeTiled_v12000& encode) {
+    const auto& encoder = cached_encoder();
+    if (encoder.status == cudaErrorNotSupported ||
         (encoder.status == cudaSuccess && encoder.entry == nullptr)) {
         return std::nullopt;
     }
     if (encoder.status != cudaSuccess) {
         return encoder.status;
     }
-    target.sm_count = state.sm_count;
-    target.encoder = &encoder;
+    encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(encoder.entry);
+    return cudaSuccess;
+}
+
+cudaError_t configure_dynamic_smem(const void* kernel, int shared_bytes) {
+    return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+}
+
+std::optional<cudaError_t> configure_dynamic_smem(const void* kernel, int shared_bytes,
+                                                  int max_smem_optin) {
+    cudaFuncAttributes attributes{};
+    auto status = cudaFuncGetAttributes(&attributes, kernel);
+    if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice) {
+        return std::nullopt;
+    }
+    if (status != cudaSuccess) {
+        return status;
+    }
+    if (static_cast<std::size_t>(max_smem_optin) <
+        static_cast<std::size_t>(shared_bytes) + attributes.sharedSizeBytes) {
+        return std::nullopt;
+    }
+    status =
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+    if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice) {
+        return std::nullopt;
+    }
+    return status;
+}
+
+}
+
+bool target_fp8_wide_rows(int count) {
+    return count > text_target_fp8_max_rows && count <= text_target_fp8_m160_rows;
+}
+
+namespace decode_proj {
+
+constexpr int max_devices = 64;
+
+int bf16_columns(int rows) {
+    if (rows <= bf16_small_columns)
+        return bf16_small_columns;
+    return rows <= 32 ? 32 : tile_cols;
+}
+
+std::optional<cudaError_t> prepare_launch(cudaStream_t stream, LaunchTarget& target) {
+    sm100_host::DeviceInfo info{};
+    if (const auto status = sm100_host::stream_info(stream, info);
+        !status || *status != cudaSuccess) {
+        return status;
+    }
+    PFN_cuTensorMapEncodeTiled_v12000 encode = nullptr;
+    if (const auto status = sm100_host::tma_encoder(encode); !status || *status != cudaSuccess) {
+        return status;
+    }
+    target.device = info.device;
+    target.sm_count = info.sm_count;
+    target.encoder = &sm100_host::cached_encoder();
     return cudaSuccess;
 }
 
@@ -317,5 +390,4 @@ cudaError_t configure(const void* kernel, int device, int& limit) {
     return status;
 }
 }
-
 }

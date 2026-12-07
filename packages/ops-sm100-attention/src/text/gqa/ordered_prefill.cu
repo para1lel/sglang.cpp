@@ -9,10 +9,8 @@ namespace {
 
 using namespace gqa_prefill;
 
-__global__ void tiled_prefill_attention(Attention request, const int* position) {
+__global__ void tiled_prefill_attention(Attention request) {
     __shared__ OrderedTile<float> shared;
-    if (position != nullptr)
-        request.position = *position;
     ordered_attention(shared, request,
                       {static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y) * ordered_heads});
 }
@@ -455,25 +453,11 @@ cudaError_t decoder::tensor_core_multirow_prefill_gqa(Mxfp8KvCache cache, Mxfp8P
     return launch_ordered_prefill(request, rows, visible, flash_eligible && aligned_scales, stream);
 }
 
-cudaError_t decoder::tensor_core_multirow_prefill_gqa(Mxfp8KvCache cache, Mxfp8PageTable pages,
-                                                      int position, int rows, const Bf16* queries,
-                                                      Bf16* output, cudaStream_t stream,
-                                                      GqaGeometry geometry) {
-    if (rows == 0)
-        return cudaSuccess;
-    if (!gqa_geometry_matches(geometry, cache))
-        return cudaErrorInvalidValue;
-    return tensor_core_multirow_prefill_gqa(cache, pages, position, rows, queries, output, stream,
-                                            PairedPrefillScratch{});
-}
-
 cudaError_t decoder::tensor_core_prefill_gqa(Mxfp8KvCache cache, Mxfp8PageTable pages,
                                              GqaPrefillRows rows, const Bf16* queries, Bf16* output,
-                                             cudaStream_t stream, const int* device_position) {
-    Attention request{cache, pages.device_pages, rows.position, queries, output};
-    void* args[] = {&request, static_cast<void*>(&device_position)};
-    return cudaLaunchKernel(tiled_prefill_attention, dim3(rows.count, gqa_head_pairs(cache)),
-                            channels, args, 0, stream);
+                                             cudaStream_t stream) {
+    tiled_prefill_attention<<<dim3(rows.count, gqa_head_pairs(cache)), channels, 0, stream>>>(
+        {cache, pages.device_pages, rows.position, queries, output});
+    return cudaGetLastError();
 }
-
 }

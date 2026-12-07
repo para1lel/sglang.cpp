@@ -190,12 +190,6 @@ cudaError_t decoder::decode_kv_append(Mxfp8KvCache cache, Mxfp8PageTable pages, 
                              pages.device_pages, position, keys, values);
 }
 
-cudaError_t decoder::decode_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages,
-                                          const int* position, const __nv_bfloat16* queries,
-                                          __nv_bfloat16* output, cudaStream_t stream) {
-    return tensor_core_prefill_gqa(cache, pages, {0, 1}, queries, output, stream, position);
-}
-
 cudaError_t decoder::decode_kv_append(const Mxfp8KvCache* cache, const Mxfp8PageTable* pages,
                                       const int* position, const __nv_bfloat16* keys,
                                       const __nv_bfloat16* values, cudaStream_t stream) {
@@ -252,13 +246,14 @@ cudaError_t launch_verify_append(const GqaVerifyRows<GqaVerifyAppendRow, Capacit
 
 }
 
-cudaError_t gqa_verify_append(const SglangOpsSm100GqaVerifyAppendEagerV1& batch, int count,
-                              cudaStream_t stream) {
+cudaError_t
+gqa_verify_append(const GqaVerifyRows<GqaVerifyAppendRow, target_split_eager_max_rows>& batch,
+                  int count, cudaStream_t stream) {
     return launch_verify_append<target_split_eager_max_rows>(batch, count, stream);
 }
 
-cudaError_t gqa_verify_append(const SglangOpsSm100GqaVerifyAppendGraphV1& batch, int count,
-                              cudaStream_t stream) {
+cudaError_t gqa_verify_append(const GqaVerifyRows<GqaVerifyAppendRow, sm100_verify_max_rows>& batch,
+                              int count, cudaStream_t stream) {
     return launch_verify_append<sm100_verify_max_rows>(batch, count, stream);
 }
 

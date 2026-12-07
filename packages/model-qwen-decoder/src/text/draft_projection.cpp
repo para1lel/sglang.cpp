@@ -282,13 +282,12 @@ void DraftProjectionBatch<State, Work>::prepare_attention(const MtpDraftInput* r
 }
 
 template <typename State, typename Work>
-void DraftProjectionBatch<State, Work>::read_attention(const MtpDraftInput* rows,
-                                                       bool online) const {
-    if (online && count_ == draft_attention_batch_rows) {
-        read_attention_packets<draft_attention_batch_rows>(rows, online);
+void DraftProjectionBatch<State, Work>::read_attention(const MtpDraftInput* rows) const {
+    if (count_ == draft_attention_batch_rows) {
+        read_attention_packets<draft_attention_batch_rows>(rows);
         return;
     }
-    read_attention_packets<draft_wave_rows>(rows, online);
+    read_attention_packets<draft_wave_rows>(rows);
 }
 
 template <typename State, typename Work>
@@ -320,8 +319,7 @@ void DraftProjectionBatch<State, Work>::normalize_output(const Bf16* weight) con
 
 template <typename State, typename Work>
 template <int Width>
-void DraftProjectionBatch<State, Work>::read_attention_packets(const MtpDraftInput* rows,
-                                                               bool online) const {
+void DraftProjectionBatch<State, Work>::read_attention_packets(const MtpDraftInput* rows) const {
     for (int first = 0; first < count_; first += Width) {
         const int size = std::min(count_ - first, Width);
         std::array<DraftAttentionRow, Width> attention;
@@ -329,7 +327,7 @@ void DraftProjectionBatch<State, Work>::read_attention_packets(const MtpDraftInp
             const int lane = first + index;
             attention[index] = states_[lane]->attention_row(rows[lane].position);
         }
-        check_draft_submission(mtp_gqa_attention_batch(attention.data(), size, online, stream_),
+        check_draft_submission(mtp_gqa_attention_batch(attention.data(), size, stream_),
                                "Read batched MTP MXFP8 attention");
     }
 }
@@ -461,7 +459,7 @@ void MtpDraftRequest::enqueue_tp(MtpDraftInput* const (&rows)[2], int count, boo
             work.prepare_attention(rows[rank], count, gqa, score, model.geometry,
                                    grouped_rope[rank]);
             if (score) {
-                work.read_attention(rows[rank], model.capabilities.online_attention);
+                work.read_attention(rows[rank]);
                 work.gate_attention(model.geometry);
                 work.project({{gqa.output, &DraftWorkspace::branch}});
             }
@@ -681,7 +679,7 @@ void MtpDraftRequest::seed_prefill(int position, const int* shifted_tokens, cons
     const int rows = projections.rows;
     const auto& model = *request.weights->state_;
     auto* const stream = projections.stream;
-    const bool paired = model.capabilities.paired_seed_kv && rows > 1;
+    const bool paired = rows > 1;
     const auto append_prepared = [&](int count) {
         if (!paired || count == 0) {
             return;

@@ -22,7 +22,6 @@ struct DecoderMedia;
 class MediaDecoderCheck;
 
 namespace decoder {
-struct CudaBackendPolicy;
 class TensorParallel;
 class PrefixCacheKeys;
 struct TpRuntimeInfo;
@@ -192,11 +191,10 @@ class Decoder {
     std::size_t model_device_allocation_bytes() const;
     std::string_view accelerator_name() const;
     std::optional<int> cuda_device_for_rank(int rank) const;
-    const decoder::CudaBackendPolicy& backend_policy() const;
     bool uses_b200_operators() const;
     bool has_int8_draft_head() const;
     bool has_certified_vocab() const;
-    int paired_prefill_threshold() const;
+    static int paired_prefill_threshold();
     const decoder::TpRuntimeInfo* tensor_parallel_info() const;
     decoder::TpArCounters tp_ar_counters() const;
     void quiesce() const;

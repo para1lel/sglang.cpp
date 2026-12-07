@@ -84,8 +84,7 @@ void project(Fp8Weight weight, const DraftWorkspace& work, Bf16* output, cudaStr
 }
 
 bool prepare_streaming_projection(int device) {
-    if (!read_cuda_backend_device(device).policy.uses_b200_operators)
-        return false;
+    static_cast<void>(require_sm100_device_name(device));
     check(cudaGetLastError(), "Check draft projection setup status");
     const auto status = draft_stream::prepare();
     if (status == cudaSuccess)
@@ -102,12 +101,10 @@ bool prepare_streaming_projection(int device) {
 
 MtpDraftWeights::State::State(const std::filesystem::path& directory, int device,
                               std::shared_ptr<const Allocations> target_weights,
-                              const Bf16* embedding, Bf16Weight lm_head,
-                              DraftOperatorCapabilities capabilities, WeightSharding shard)
+                              const Bf16* embedding, Bf16Weight lm_head, WeightSharding shard)
     : device(device), shard(shard), geometry{shard.local_query_heads(), shard.local_kv_heads()},
       vocab_begin(vocab_size * shard.rank / std::max(1, shard.world_size)),
-      capabilities(capabilities), target_weights(std::move(target_weights)), memory(device),
-      embedding(embedding) {
+      target_weights(std::move(target_weights)), memory(device), embedding(embedding) {
     shard.validate();
     if (!this->target_weights || embedding == nullptr) {
         throw std::invalid_argument("Invalid MTP target embedding");
@@ -142,29 +139,24 @@ MtpDraftWeights::State::State(const std::filesystem::path& directory, int device
     std::tie(mlp_gate, mlp_up, mlp_down) = load_qwen_mlp(upload, shard, "mtp.layers.0.");
     final_norm = upload.bf16("mtp.norm.weight", {hidden_size});
     const int int8_rows = shared_target_head ? vocab_size : vocab_rows;
-    if (capabilities.int8_head) {
-        const auto* head = this->lm_head.values;
-        auto* values =
-            memory.allocate<std::uint8_t>(static_cast<std::size_t>(int8_rows) * hidden_size);
-        auto* maxima = memory.allocate<float>(int8_rows);
-        check(quantize_draft_head_int8(head, int8_rows, values, maxima, memory.stream()),
-              "Quantize MTP vocabulary head");
-        quantized_head = values;
-        quantized_head_maxima = maxima;
-        if (shared_target_head)
-            shared_vocab = prepare_tc_vocab(head, values, maxima, memory);
-    }
+    const auto* head = this->lm_head.values;
+    auto* values = memory.allocate<std::uint8_t>(static_cast<std::size_t>(int8_rows) * hidden_size);
+    auto* maxima_dev = memory.allocate<float>(int8_rows);
+    check(quantize_draft_head_int8(head, int8_rows, values, maxima_dev, memory.stream()),
+          "Quantize MTP vocabulary head");
+    quantized_head = values;
+    quantized_head_maxima = maxima_dev;
+    if (shared_target_head)
+        shared_vocab = prepare_tc_vocab(head, values, maxima_dev, memory);
     memory.close_stream();
-    if (capabilities.int8_head) {
-        std::vector<float> maxima(int8_rows);
-        check(cudaMemcpy(maxima.data(), quantized_head_maxima, maxima.size() * sizeof(float),
-                         cudaMemcpyDeviceToHost),
-              "Read INT8 MTP vocabulary row maxima");
-        for (int token = 0; token < int8_rows; ++token) {
-            if (!std::isfinite(maxima[token])) {
-                throw std::runtime_error("Nonfinite INT8 MTP vocabulary weight at token " +
-                                         std::to_string(vocab_begin + token));
-            }
+    std::vector<float> maxima(int8_rows);
+    check(cudaMemcpy(maxima.data(), quantized_head_maxima, maxima.size() * sizeof(float),
+                     cudaMemcpyDeviceToHost),
+          "Read INT8 MTP vocabulary row maxima");
+    for (int token = 0; token < int8_rows; ++token) {
+        if (!std::isfinite(maxima[token])) {
+            throw std::runtime_error("Nonfinite INT8 MTP vocabulary weight at token " +
+                                     std::to_string(vocab_begin + token));
         }
     }
     selected_device.restore();
@@ -361,9 +353,9 @@ void MtpDraftRequest::State::score_wave(State* const* batch, int count, cudaStre
 void MtpDraftRequest::State::select_wave(State* const* batch, int count, cudaStream_t stream) {
     const auto& model = *batch[0]->weights->state_;
     DraftArgmaxRows winners{};
-    if (count > 1 && model.capabilities.grouped_argmax &&
-        std::all_of(batch, batch + count,
-                    [stream](State* row) { return row->prepare_mapped_score(stream); })) {
+    if (count > 1 && std::all_of(batch, batch + count, [stream](State* row) {
+            return row->prepare_mapped_score(stream);
+        })) {
         for (int index = 0; index < count; ++index) {
             auto& row = *batch[index];
             winners.rows[index] = {row.work.logits, row.work.argmax_scratch, row.device_score};
@@ -432,10 +424,9 @@ TextLogitCandidate MtpDraftRequest::State::tp_winner() {
 
 MtpDraftWeights::MtpDraftWeights(const std::filesystem::path& checkpoint, int device,
                                  std::shared_ptr<const Allocations> target_weights,
-                                 const Bf16* embedding, Bf16Weight lm_head,
-                                 DraftOperatorCapabilities capabilities, WeightSharding shard)
+                                 const Bf16* embedding, Bf16Weight lm_head, WeightSharding shard)
     : state_(std::make_unique<State>(checkpoint, device, std::move(target_weights), embedding,
-                                     lm_head, capabilities, shard)) {
+                                     lm_head, shard)) {
 }
 
 MtpDraftWeights::~MtpDraftWeights() = default;
@@ -532,9 +523,7 @@ const Bf16* MtpDraftRequest::enqueue_impl(int position, int shifted_token, const
         request.append(position, score, mrope, rotary_position, stream);
         if (score) {
             const DraftAttentionRow attention = request.attention_row(position);
-            check(
-                mtp_gqa_attention_batch(&attention, 1, model.capabilities.online_attention, stream),
-                "Read MTP MXFP8 attention");
+            check(mtp_gqa_attention_batch(&attention, 1, stream), "Read MTP MXFP8 attention");
             request.gate_attention(stream);
             project(gqa.output, work, work.branch, stream);
             batch.rms_activation(&DraftWorkspace::branch, model.attention_norm, true);
@@ -565,7 +554,7 @@ namespace {
 template <typename State>
 void run_draft_wave_output(DraftProjectionBatch<State, DraftWorkspace>& batch, const auto& model,
                            const MtpDraftInput* rows) {
-    batch.read_attention(rows, model.capabilities.online_attention);
+    batch.read_attention(rows);
     batch.gate_attention();
     batch.project({{model.gqa.output, &DraftWorkspace::branch}});
     batch.rms_activation(&DraftWorkspace::branch, model.attention_norm, true);
@@ -667,9 +656,9 @@ bool score_fused_draft_depth(const DraftDepthScratch& scratch, const auto& model
                              State* const* active, const DraftDepthRows& vocab,
                              cudaStream_t stream) {
     constexpr int rows = draft_depth_winner_rows;
-    if (!scratch.fused_winner || !model.capabilities.grouped_argmax ||
-        !std::all_of(active, active + rows,
-                     [stream](State* row) { return row->prepare_mapped_score(stream); })) {
+    if (!scratch.fused_winner || !std::all_of(active, active + rows, [stream](State* row) {
+            return row->prepare_mapped_score(stream);
+        })) {
         return false;
     }
     std::array<TextLogitCandidate*, rows> winners{};

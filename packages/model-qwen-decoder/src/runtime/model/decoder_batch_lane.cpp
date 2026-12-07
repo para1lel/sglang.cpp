@@ -35,15 +35,13 @@ ForwardLane Lane::input() const {
             prompt[position],
             position,
             TextGdnMode::prefill,
-            false,
             media ? media_prefill.feature(position) : nullptr,
             media ? media_prefill.positions + position : nullptr,
         };
     }
     const int rotary = media ? position + media->prompt.next_position - prompt_size : -1;
     return {
-        request.get(), progress.last_token, position, TextGdnMode::decode, false, nullptr, nullptr,
-        rotary,
+        request.get(), progress.last_token, position, TextGdnMode::decode, nullptr, nullptr, rotary,
     };
 }
 

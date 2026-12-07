@@ -40,14 +40,14 @@ cudaError_t text_gdn_forward(int token_count, TextGdnMode mode, const __nv_bfloa
 cudaError_t text_gqa_preprocess(int first_position, int token_count, const __nv_bfloat16* q_gate,
                                 const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
                                 const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                __nv_bfloat16* rope_keys, cudaStream_t stream);
+                                __nv_bfloat16* rope_keys, cudaStream_t stream,
+                                GqaGeometry geometry = gqa_full_geometry);
 
 cudaError_t text_gqa_preprocess_keys(int first_position, int token_count, const __nv_bfloat16* keys,
                                      const __nv_bfloat16* k_norm, __nv_bfloat16* rope_keys,
-                                     cudaStream_t stream);
+                                     cudaStream_t stream, GqaGeometry geometry = gqa_full_geometry);
 
 cudaError_t text_gqa_postgate(int token_count, const __nv_bfloat16* q_gate,
                               const __nv_bfloat16* attention, __nv_bfloat16* output,
-                              cudaStream_t stream);
-
+                              cudaStream_t stream, GqaGeometry geometry = gqa_full_geometry);
 }

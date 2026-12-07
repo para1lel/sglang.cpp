@@ -1,7 +1,5 @@
 #pragma once
 
-#include "sglang/qwen_vision_api.h"
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -13,10 +11,10 @@ namespace sglang {
 
 class Checkpoint;
 
-inline constexpr int vision_patch_width = SGLANG_QWEN_VISION_PATCH_WIDTH;
-inline constexpr int vision_feature_width = SGLANG_QWEN_VISION_FEATURE_WIDTH;
-inline constexpr int vision_max_frame_patches = SGLANG_QWEN_VISION_MAX_FRAME_PATCHES;
-inline constexpr int vision_max_patches = SGLANG_QWEN_VISION_MAX_PATCHES;
+inline constexpr int vision_patch_width = 1536;
+inline constexpr int vision_feature_width = 5120;
+inline constexpr int vision_max_frame_patches = 4096;
+inline constexpr int vision_max_patches = 16384;
 
 struct VisionGrid {
     std::int64_t temporal_pairs;

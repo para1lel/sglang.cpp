@@ -2,7 +2,7 @@
 
 #include <cmath>
 
-namespace sglang::decoder::sampling_kernels {
+namespace sglang::decoder {
 namespace {
 
 constexpr int block_size = 128;

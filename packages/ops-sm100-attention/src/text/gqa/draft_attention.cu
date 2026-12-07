@@ -19,66 +19,6 @@ constexpr int draft_carry_stride = vector_replay_channels + 2;
 constexpr int draft_carry_per_head = draft_replay_groups * draft_carry_stride;
 static_assert(draft_score_chunk % mxfp8_page_size == 0);
 
-__device__ void draft_range_replay(Mxfp8KvCache cache, const std::int32_t* pages, int count,
-                                   const float* scores, float* state, bool initial, bool last_range,
-                                   __nv_bfloat16* output) {
-    __shared__ alignas(16) float values[replay_tile][vector_replay_channels];
-    __shared__ float2 weights[replay_tile];
-    __shared__ float denominator;
-    const int head = static_cast<int>(blockIdx.x);
-    const int group = static_cast<int>(blockIdx.y);
-    const int kv_head = head / queries_per_kv_head;
-    const int thread = static_cast<int>(threadIdx.x);
-    const int carry_offset = ((head * draft_replay_groups) + group) * draft_carry_stride;
-    auto* carry = state + carry_offset;
-    scores += static_cast<std::ptrdiff_t>(head * draft_score_chunk);
-    float maximum = initial ? -CUDART_INF_F : carry[vector_replay_channels];
-    float mass = initial ? 0.0F : carry[vector_replay_channels + 1];
-    float weighted = thread < vector_replay_channels && !initial ? carry[thread] : 0.0F;
-    const bool aligned_values = replay_values_aligned(cache);
-    for (int first = 0; first < count; first += replay_tile) {
-        const int tile = min(replay_tile, count - first);
-        const int page = pages[first / mxfp8_page_size];
-        load_replay_values(cache, page, first % mxfp8_page_size, kv_head, {group, tile},
-                           aligned_values, values);
-        bool unit = false;
-        if (thread < vector_replay_channels) {
-            const float score = thread < tile ? scores[first + thread] : -CUDART_INF_F;
-            unit = replay_tile_weights(score, weights, tile, thread, maximum);
-        }
-        __syncthreads();
-        if (thread < vector_replay_channels) {
-            const ReplayChannel channel{tile, thread};
-            weighted = unit ? replay_vector_channel<true>(values, weights, channel, weighted)
-                            : replay_vector_channel<false>(values, weights, channel, weighted);
-        }
-        if (thread == vector_replay_channels) {
-            mass = replay_tile_mass(mass, weights, tile);
-        }
-        __syncthreads();
-    }
-    if (thread == vector_replay_channels) {
-        denominator = mass;
-        if (!last_range) {
-            carry[vector_replay_channels + 1] = mass;
-        }
-    }
-    __syncthreads();
-    if (thread >= vector_replay_channels) {
-        return;
-    }
-    if (last_range) {
-        const int column = (group * vector_replay_channels) + thread;
-        output[row_offset(0, gqa_query_heads(cache.kv_heads), head) + column] =
-            __float2bfloat16_rn(weighted / denominator);
-        return;
-    }
-    carry[thread] = weighted;
-    if (thread == 0) {
-        carry[vector_replay_channels] = maximum;
-    }
-}
-
 constexpr int wide_warps = vector_replay_threads / mxfp8_group_size;
 constexpr int wide_value_tiles = wide_warps / 2;
 constexpr int wide_tokens = wide_value_tiles * replay_tile;
@@ -89,7 +29,6 @@ struct ReplayValues {
     int count;
     int head;
     int group;
-    bool aligned;
 };
 
 using ReplayValueTiles = float[wide_value_tiles][replay_tile][vector_replay_channels];
@@ -112,11 +51,7 @@ __device__ __forceinline__ void load_wide_values(Mxfp8KvCache cache, const std::
         if (Full || item < span.count) {
             const auto* src =
                 cache.value_payload + payload + static_cast<std::ptrdiff_t>(item * payload_stride);
-            const auto raw = span.aligned ? *reinterpret_cast<const std::uint32_t*>(src)
-                                          : static_cast<std::uint32_t>(src[0]) |
-                                                (static_cast<std::uint32_t>(src[1]) << 8) |
-                                                (static_cast<std::uint32_t>(src[2]) << 16) |
-                                                (static_cast<std::uint32_t>(src[3]) << 24);
+            const auto raw = *reinterpret_cast<const std::uint32_t*>(src);
             const auto exponent =
                 cache.value_scales[scale + static_cast<std::size_t>(
                                                ((item % mxfp8_group_size) * scale_stride) +
@@ -257,10 +192,9 @@ __global__ void draft_range_replay_wide(Mxfp8KvCache cache, const std::int32_t* 
     __syncthreads();
     float mass = initial ? 0.0F : carry[vector_replay_channels + 1];
     float weighted = id.warp == 0 && !initial ? carry[id.lane] : 0.0F;
-    const bool aligned = replay_values_aligned(cache);
     for (int first = 0; first < count; first += wide_tokens) {
         const int n = min(wide_tokens, count - first);
-        const ReplayValues span{first, n, kv_head, group, aligned};
+        const ReplayValues span{first, n, kv_head, group};
         if (n == wide_tokens)
             load_wide_values<true>(cache, pages, span, value_tiles);
         else
@@ -289,64 +223,6 @@ __global__ void draft_range_replay_wide(Mxfp8KvCache cache, const std::int32_t* 
             }
         }
     }
-}
-
-struct DraftAttentionBatch {
-    decoder::DraftAttentionRow rows[decoder::draft_wave_rows];
-};
-
-__global__ void draft_range_scores_batch(const __grid_constant__ DraftAttentionBatch batch,
-                                         int first) {
-    const auto& row = batch.rows[blockIdx.z];
-    const int count = min(draft_score_chunk, row.position + 1 - first);
-    exact_scores(row.cache, row.pages.device_pages + (first / mxfp8_page_size), count - 1,
-                 row.queries, {row.workspace.scores, draft_score_chunk});
-}
-
-__global__ void draft_range_replay_batch(const __grid_constant__ DraftAttentionBatch batch,
-                                         int first) {
-    const auto& row = batch.rows[blockIdx.z];
-    const int remaining = row.position + 1 - first;
-    const int count = min(draft_score_chunk, remaining);
-    float* scores = row.workspace.scores;
-    const int carry_offset = gqa_query_heads(row.cache.kv_heads) * draft_score_chunk;
-    draft_range_replay(row.cache, row.pages.device_pages + (first / mxfp8_page_size), count, scores,
-                       scores + carry_offset, first == 0, count == remaining, row.output);
-}
-
-struct DraftBatchExtent {
-    int rows;
-    int visible;
-};
-
-cudaError_t launch_long_draft_batch(const decoder::DraftAttentionRow* rows, DraftBatchExtent extent,
-                                    cudaStream_t stream) {
-    const auto [size, visible] = extent;
-    for (int first = 0; first < visible; first += draft_score_chunk) {
-        DraftAttentionBatch batch{};
-        int active = 0;
-        for (int index = 0; index < size; ++index) {
-            if (rows[index].position >= first) {
-                batch.rows[active++] = rows[index];
-            }
-        }
-        const int count = std::min(draft_score_chunk, visible - first);
-        const int query_heads = (size != 0) ? gqa_query_heads(rows[0].cache.kv_heads) : 0;
-        const int blocks = std::min(32, (count + score_warps - 1) / score_warps);
-        void* arguments[] = {&batch, &first};
-        auto status = cudaLaunchKernel(draft_range_scores_batch, dim3(blocks, query_heads, active),
-                                       score_warps * mxfp8_group_size, arguments, 0, stream);
-        if (status != cudaSuccess) {
-            return status;
-        }
-        status = cudaLaunchKernel(draft_range_replay_batch,
-                                  dim3(query_heads, draft_replay_groups, active),
-                                  vector_replay_threads, arguments, 0, stream);
-        if (status != cudaSuccess) {
-            return status;
-        }
-    }
-    return cudaSuccess;
 }
 
 cudaError_t launch_chunked_ordered_attention(Mxfp8KvCache cache, const std::int32_t* pages,
@@ -378,7 +254,7 @@ cudaError_t launch_chunked_ordered_attention(Mxfp8KvCache cache, const std::int3
 
 __global__ void recompute_replay_kernel(Mxfp8KvCache cache, const std::int32_t* pages, int position,
                                         const __nv_bfloat16* queries, __nv_bfloat16* output) {
-    ordered_replay<true>(cache, pages, position, nullptr, queries, output);
+    ordered_replay(cache, pages, position, queries, output);
 }
 
 using decoder::DraftAttentionRow;
@@ -459,10 +335,12 @@ decoder::try_chunked_ordered_gqa(Mxfp8KvCache cache, Mxfp8PageTable pages, int p
                                             queries, output, workspace, stream);
 }
 
-cudaError_t decoder::mtp_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages, int position,
-                                       const __nv_bfloat16* queries, __nv_bfloat16* output,
-                                       ExactGqaWorkspace workspace, cudaStream_t stream,
-                                       GqaGeometry geometry) {
+namespace {
+
+cudaError_t mtp_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages, int position,
+                              const __nv_bfloat16* queries, __nv_bfloat16* output,
+                              decoder::ExactGqaWorkspace workspace, cudaStream_t stream,
+                              GqaGeometry geometry) {
     constexpr int min_tiled_tokens = 8;
     constexpr int max_tiled_tokens = 2 * mxfp8_page_size;
     const auto visible = static_cast<std::int64_t>(position) + 1;
@@ -476,8 +354,8 @@ cudaError_t decoder::mtp_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages,
         return launch_draft_vector_attention(cache, pages.device_pages, position, queries, output,
                                              workspace, stream);
     }
-    if (const auto status =
-            try_chunked_ordered_gqa(cache, pages, position, queries, output, workspace, stream)) {
+    if (const auto status = decoder::try_chunked_ordered_gqa(cache, pages, position, queries,
+                                                             output, workspace, stream)) {
         return *status;
     }
     if (visible < min_tiled_tokens || visible > max_tiled_tokens) {
@@ -490,17 +368,11 @@ cudaError_t decoder::mtp_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages,
         stream, cache, pages.device_pages, position, queries, output);
 }
 
-namespace {
-
-cudaError_t launch_draft_wave(const DraftAttentionRow* rows, int count, bool b200,
-                              cudaStream_t stream) {
+cudaError_t launch_draft_wave(const DraftAttentionRow* rows, int count, cudaStream_t stream) {
     using namespace decoder;
     if ((rows == nullptr) || count <= 0 || count > draft_wave_rows) {
         return cudaErrorInvalidValue;
     }
-    DraftAttentionBatch long_rows{};
-    int long_count = 0;
-    int longest = 0;
     PagedDecodeLane online_lanes[draft_wave_rows];
     int online_count = 0;
     for (int index = 0; index < count; ++index) {
@@ -511,17 +383,9 @@ cudaError_t launch_draft_wave(const DraftAttentionRow* rows, int count, bool b20
         }
         if (row.cache.kv_heads != rows[0].cache.kv_heads)
             return cudaErrorInvalidValue;
-        const bool long_row = visible > row.workspace.capacity;
         if (draft_split_workspace(row, visible)) {
-            if (b200) {
-                if (const auto lane = bind_online_draft(row)) {
-                    online_lanes[online_count++] = *lane;
-                    continue;
-                }
-            }
-            if (long_row) {
-                long_rows.rows[long_count++] = row;
-                longest = std::max(longest, static_cast<int>(visible));
+            if (const auto lane = bind_online_draft(row)) {
+                online_lanes[online_count++] = *lane;
                 continue;
             }
         }
@@ -533,29 +397,23 @@ cudaError_t launch_draft_wave(const DraftAttentionRow* rows, int count, bool b20
         }
     }
     if (online_count > 0) {
-        const auto status =
-            target_split_gqa(online_lanes, online_count, text_attention_max_tokens, stream);
-        if (status != cudaSuccess) {
-            return status;
-        }
+        return target_split_gqa(online_lanes, online_count, text_attention_max_tokens, stream);
     }
-    return launch_long_draft_batch(long_rows.rows, {long_count, longest}, stream);
+    return cudaSuccess;
 }
 
 }
 
-cudaError_t decoder::mtp_gqa_attention_batch(const DraftAttentionRow* rows, int count, bool b200,
+cudaError_t decoder::mtp_gqa_attention_batch(const DraftAttentionRow* rows, int count,
                                              cudaStream_t stream) {
     if (rows == nullptr || count != draft_attention_batch_rows) {
-        return launch_draft_wave(rows, count, b200, stream);
+        return launch_draft_wave(rows, count, stream);
     }
-    if (b200) {
-        if (const auto status = try_grouped_draft_attention(rows, stream)) {
-            return *status;
-        }
+    if (const auto status = try_grouped_draft_attention(rows, stream)) {
+        return *status;
     }
     for (int first = 0; first < count; first += draft_wave_rows) {
-        const auto status = launch_draft_wave(rows + first, draft_wave_rows, b200, stream);
+        const auto status = launch_draft_wave(rows + first, draft_wave_rows, stream);
         if (status != cudaSuccess) {
             return status;
         }
@@ -612,15 +470,14 @@ template <int Heads, typename Batch>
 cudaError_t launch_verify_width(Batch& batch, int count, cudaStream_t stream, int heads) {
     const int blocks = std::min(32, (batch.position_bound + score_warps) / score_warps);
     const int groups = heads / Heads;
-    void* args[] = {&batch};
-    const auto status =
-        cudaLaunchKernel(verify_scores_kernel<Batch, Heads>, dim3(blocks, groups, count),
-                         score_warps * mxfp8_group_size, args, 0, stream);
+    verify_scores_kernel<Batch, Heads>
+        <<<dim3(blocks, groups, count), score_warps * mxfp8_group_size, 0, stream>>>(batch);
+    const auto status = cudaGetLastError();
     if (status != cudaSuccess)
         return status;
-    return cudaLaunchKernel(verify_replay_kernel<Batch, Heads>,
-                            dim3(groups, draft_replay_groups, count), vector_replay_threads, args,
-                            0, stream);
+    verify_replay_kernel<Batch, Heads>
+        <<<dim3(groups, draft_replay_groups, count), vector_replay_threads, 0, stream>>>(batch);
+    return cudaGetLastError();
 }
 
 template <typename Batch>
@@ -742,7 +599,6 @@ __global__ void shared_verify_values(const __grid_constant__ SharedVerifyBatch<I
         return;
     const auto view = row < group.count ? verify_row(input, group.rows[row]) : newest;
     const auto* scores = static_cast<float*>(view.buffers.scratch) + head * input.position_bound;
-    const bool aligned = replay_values_aligned(newest.cache);
     float weighted = 0.0F;
     float maximum = -CUDART_INF_F;
     float mass = 0.0F;
@@ -752,7 +608,7 @@ __global__ void shared_verify_values(const __grid_constant__ SharedVerifyBatch<I
         if (thread < vector_replay_threads) {
             load_replay_values(newest.cache, newest.pages.device_pages[first / mxfp8_page_size],
                                first % mxfp8_page_size, head / queries_per_kv_head,
-                               {channel, last_count}, aligned, values);
+                               {channel, last_count}, values);
         }
         const bool active = row < group.count && count > 0;
         const float score = active && lane < count ? scores[first + lane] : -CUDART_INF_F;
@@ -783,14 +639,15 @@ template <typename Input>
 cudaError_t launch_shared_verify(SharedVerifyBatch<Input>& batch, int heads, cudaStream_t stream) {
     const int blocks = std::min(32, (batch.input.position_bound + score_warps) / score_warps);
     const int groups = batch.selection.count;
-    void* args[] = {&batch};
-    const auto status = cudaLaunchKernel(shared_verify_scores<Input>, dim3(blocks, heads, groups),
-                                         score_warps * mxfp8_group_size, args, 0, stream);
+    shared_verify_scores<Input>
+        <<<dim3(blocks, heads, groups), score_warps * mxfp8_group_size, 0, stream>>>(batch);
+    const auto status = cudaGetLastError();
     if (status != cudaSuccess)
         return status;
-    return cudaLaunchKernel(shared_verify_values<Input>,
-                            dim3(heads, mxfp8_head_dim / vector_replay_channels, groups),
-                            (text_gdn_max_verify_rows + 1) * mxfp8_group_size, args, 0, stream);
+    shared_verify_values<Input>
+        <<<dim3(heads, mxfp8_head_dim / vector_replay_channels, groups),
+           (text_gdn_max_verify_rows + 1) * mxfp8_group_size, 0, stream>>>(batch);
+    return cudaGetLastError();
 }
 }
 

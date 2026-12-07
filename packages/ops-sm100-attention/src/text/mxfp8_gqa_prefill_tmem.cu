@@ -1,3 +1,4 @@
+#include "sglang/ops/sm100_host.h"
 #include "sglang/text/gqa/tmem_ops.cuh"
 #include "sglang/ops/cuda_status.h"
 #include <algorithm>
@@ -352,15 +353,13 @@ __device__ __forceinline__ void tmem_flash_tile(TmemFlashTile& tile, Attention r
     tmem_repair_ordered(tile, request, {row, head, active_rows});
 }
 
-template <bool Ordered, bool Ragged>
 __launch_bounds__(tmem_threads, 1)
     __global__ void tmem_flash_attention(Attention request,
                                          const __grid_constant__ CUtensorMap key_map,
                                          const __grid_constant__ CUtensorMap value_map, int rows) {
-    static_assert(Ordered);
     alignas(1024) extern __shared__ unsigned char flash_shared[];
-    tmem_flash_tile<Ragged>(*reinterpret_cast<TmemFlashTile*>(flash_shared), request, key_map,
-                            value_map, rows, static_cast<int>(blockIdx.x) * flash_rows);
+    tmem_flash_tile<true>(*reinterpret_cast<TmemFlashTile*>(flash_shared), request, key_map,
+                          value_map, rows, static_cast<int>(blockIdx.x) * flash_rows);
 }
 
 struct RawPrefillPair {
@@ -802,8 +801,7 @@ std::optional<cudaError_t> launch_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTabl
         tune_pipeline &&
         (before_flash || rows == pipeline_query_rows ||
          (rows > pipeline_query_rows && one_wave && default_ragged_prefill(cache, position, rows)));
-    const void* const stock_kernel =
-        reinterpret_cast<const void*>(tmem_flash_attention<true, true>);
+    const void* const stock_kernel = reinterpret_cast<const void*>(tmem_flash_attention);
     const auto* const pipeline_kernel = reinterpret_cast<const void*>(tmem_pipeline_attention);
     const void* kernel = pipeline ? pipeline_kernel : stock_kernel;
     auto ready = prepare_flash_kernel(kernel, dynamic_shared, properties, true);
@@ -828,10 +826,10 @@ std::optional<cudaError_t> launch_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTabl
         return consume_prefill_submission(
             launch_pipeline(request, key_map, value_map, rows, stream));
     }
-    int active = rows;
-    void* args[] = {&request, &key_map, &value_map, &active};
     const dim3 blocks((rows + flash_rows - 1) / flash_rows, gqa_head_pairs(cache));
-    return cudaLaunchKernel(kernel, blocks, tmem_threads, args, dynamic_shared, stream);
+    tmem_flash_attention<<<blocks, tmem_threads, dynamic_shared, stream>>>(request, key_map,
+                                                                           value_map, rows);
+    return cudaGetLastError();
 }
 
 std::optional<cudaError_t>
@@ -875,9 +873,9 @@ decoder::try_pair_raw_paged_prefill(const PagedPrefillSequence* sequences, cudaS
         if (!status || *status != cudaSuccess)
             return status;
     }
-    void* args[] = {&requests};
-    return cudaLaunchKernel(kernel, dim3(q_tiles, head_pairs, 2), tmem_threads, args, shared,
-                            stream);
+    tmem_flash_attention_pair<<<dim3(q_tiles, head_pairs, 2), tmem_threads, shared, stream>>>(
+        requests);
+    return cudaGetLastError();
 }
 
 std::optional<cudaError_t> launch_paired_tmem_prefill(Mxfp8KvCache cache, Mxfp8PageTable pages,
@@ -903,9 +901,8 @@ std::optional<cudaError_t> launch_paired_tmem_prefill(Mxfp8KvCache cache, Mxfp8P
     if (!encoded || *encoded != cudaSuccess) {
         return encoded;
     }
-    void* args[] = {&request, &maps};
-    return cudaLaunchKernel(kernel, config.gridDim, config.blockDim, args, config.dynamicSmemBytes,
-                            stream);
+    kernel<<<config.gridDim, config.blockDim, config.dynamicSmemBytes, stream>>>(request, maps);
+    return cudaGetLastError();
 }
 
 std::optional<cudaError_t>
@@ -944,9 +941,9 @@ decoder::launch_batched_ragged_tmem(const PagedPrefillSequence* sequences, int c
         tiles += (sequence.rows + flash_rows - 1) / flash_rows;
         batch.tiles.tile_end[index] = tiles;
     }
-    void* args[] = {&batch};
-    return cudaLaunchKernel(kernel, dim3(tiles, gqa_head_pairs(first_cache)), tmem_threads, args,
-                            dynamic_shared, stream);
+    batched_ragged_tmem_attention<<<dim3(tiles, gqa_head_pairs(first_cache)), tmem_threads,
+                                    dynamic_shared, stream>>>(batch);
+    return cudaGetLastError();
 }
 
 }

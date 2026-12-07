@@ -11,6 +11,8 @@ namespace {
 
 using namespace gqa_device;
 
+constexpr int split_warps = 8;
+
 namespace combine {
 using namespace gqa_decode;
 
@@ -78,6 +80,75 @@ __device__ inline bool combine_head(const decoder::PagedDecodeLane& lane, int he
     return false;
 }
 
+}
+
+__device__ void wide_decode_head(decoder::PagedDecodeLane input, int head) {
+    constexpr int tile = mxfp8_group_size;
+    __shared__ double scores[tile];
+    __shared__ double weights[tile];
+    __shared__ double history;
+    __shared__ double mass;
+    const auto thread = static_cast<int>(threadIdx.x);
+    const int warp = thread / tile;
+    const int lane = thread % tile;
+    const int kv_head = head / queries_per_kv_head;
+    float query[mxfp8_groups];
+    load_query(gqa_query_heads(input.cache.kv_heads), input.buffers.queries, {head, lane}, query);
+    double maximum = -CUDART_INF;
+    double value = 0.0;
+    double denominator = 0.0;
+    for (int first = 0; first <= input.position; first += tile) {
+        const int count = min(tile, input.position + 1 - first);
+        const int page = input.pages.device_pages[first / mxfp8_page_size];
+        const int slot = first % mxfp8_page_size;
+        for (int index = warp; index < count; index += split_warps) {
+            double dot = 0.0;
+            const auto data =
+                payload_offset(input.cache.kv_heads, page, slot + index, kv_head) + lane;
+            const auto scale = scale_offset(input.cache.kv_heads, {page, slot + index, kv_head});
+#pragma unroll
+            for (int group = 0; group < mxfp8_groups; ++group) {
+                const auto exponent = input.cache.key_scales[scale + group];
+                const auto payload =
+                    input.cache.key_payload[data + (static_cast<std::size_t>(group) * tile)];
+                dot += static_cast<double>(query[group]) * decode_e8m0(payload, exponent);
+            }
+            for (int delta = tile / 2; delta > 0; delta /= 2) {
+                dot += __shfl_down_sync(warp_mask, dot, delta);
+            }
+            if (lane == 0) {
+                scores[index] = dot * softmax_scale;
+            }
+        }
+        __syncthreads();
+        if (thread == 0) {
+            double next = maximum;
+            for (int index = 0; index < count; ++index) {
+                next = fmax(next, scores[index]);
+            }
+            history = exp(maximum - next);
+            denominator *= history;
+            for (int index = 0; index < count; ++index) {
+                weights[index] = exp(scores[index] - next);
+                denominator += weights[index];
+            }
+            mass = denominator;
+            maximum = next;
+        }
+        __syncthreads();
+        value *= history;
+        for (int index = 0; index < count; ++index) {
+            const auto data =
+                payload_offset(input.cache.kv_heads, page, slot + index, kv_head) + thread;
+            const auto scale =
+                scale_offset(input.cache.kv_heads, {page, slot + index, kv_head, warp});
+            const float decoded =
+                decode_e8m0(input.cache.value_payload[data], input.cache.value_scales[scale]);
+            value = fma(weights[index], static_cast<double>(decoded), value);
+        }
+        __syncthreads();
+    }
+    input.buffers.output[(head * mxfp8_head_dim) + thread] = __double2bfloat16(value / mass);
 }
 
 template <typename Binding, int FixedSplits = 0, bool AllowShort = false>

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "sglang/decoder.h"
-#include "sglang/qwen_sampling_api.h"
+#include "sglang/qwen_sampling.h"
 #include "sglang/text_ops.h"
 
 #include <cstddef>

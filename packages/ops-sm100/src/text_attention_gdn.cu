@@ -150,8 +150,8 @@ __global__ void gdn_finish_segments(const __grid_constant__ gdn_prefill::Segment
 
 template <typename S> cudaError_t finish_gdn(int rows, GdnFinish finish, cudaStream_t stream) {
     const int blocks = rows * S::value_heads + S::qkv_width / text_gdn_head_dim;
-    void* args[] = {&rows, &finish};
-    return cudaLaunchKernel(gdn_finish<S>, dim3(blocks), dim3(text_gdn_head_dim), args, 0, stream);
+    gdn_finish<S><<<dim3(blocks), dim3(text_gdn_head_dim), 0, stream>>>(rows, finish);
+    return cudaGetLastError();
 }
 
 template <typename S> std::size_t workspace_bytes(int rows) {
@@ -199,20 +199,13 @@ submit_prefill(gdn_prefill::Segments& segments, gdn_chunk::Segments& chunk, Segm
         return finish_gdn<S>(first.rows, finish, stream);
     }
     const auto blocks = dim3(quantized_finish_blocks<S>(extent.max_rows), 1, extent.count);
-    auto* norm = static_cast<void*>(&weights.norm);
     if constexpr (Grouped) {
-        void* args[] = {&segments, norm};
-        return cudaLaunchKernel(gdn_finish_segments<S>, blocks, dim3(finish_threads), args, 0,
-                                stream);
+        gdn_finish_segments<S><<<blocks, dim3(finish_threads), 0, stream>>>(segments, weights.norm);
     } else {
-        void* args[] = {
-            &first.rows,   static_cast<void*>(&first.qkv),  static_cast<void*>(&first.z),
-            norm,          static_cast<void*>(&observable), &first.state,
-            &first.output,
-        };
-        return cudaLaunchKernel(gdn_finish_quantized<S>, blocks, dim3(finish_threads), args, 0,
-                                stream);
+        gdn_finish_quantized<S><<<blocks, dim3(finish_threads), 0, stream>>>(
+            first.rows, first.qkv, first.z, weights.norm, observable, first.state, first.output);
     }
+    return cudaGetLastError();
 }
 
 template <typename S>
@@ -317,44 +310,6 @@ cudaError_t forward_gdn(int rows, TextGdnMode mode, const __nv_bfloat16* qkv,
     };
     return prefill_segments<S>(&input, 1, weights, stream, output, mode, false);
 }
-}
-
-std::size_t text_gdn_local_history_bytes() {
-    return sizeof(__nv_bfloat16) * static_cast<std::size_t>(GdnLocal::qkv_width) *
-           GdnLocal::history_taps;
-}
-
-std::size_t text_gdn_local_recurrent_bytes() {
-    return sizeof(float) * static_cast<std::size_t>(GdnLocal::value_heads) * GdnLocal::head_dim *
-           GdnLocal::head_dim;
-}
-
-cudaError_t decoder::tensor_core_prefill_gdn(
-    int rows, const __nv_bfloat16* qkv, const __nv_bfloat16* z, const __nv_bfloat16* b,
-    const __nv_bfloat16* a, TextGdnWeights weights, TextGdnState state, __nv_bfloat16* workspace,
-    float2* gates, __nv_bfloat16* output, cudaStream_t stream, void* chunk_scratch,
-    std::size_t chunk_bytes, TextGdnPrefillCheckpoints checkpoints) {
-    const GdnPrefillSegment input{
-        rows, qkv, z, b, a, state, workspace, gates, {}, chunk_scratch, chunk_bytes, checkpoints,
-    };
-    if (output == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    return prefill_segments<GdnFull>(&input, 1, weights, stream, output);
-}
-
-cudaError_t decoder::tensor_core_prefill_gdn_local(
-    int rows, const __nv_bfloat16* qkv, const __nv_bfloat16* z, const __nv_bfloat16* b,
-    const __nv_bfloat16* a, TextGdnWeights weights, TextGdnState state, __nv_bfloat16* workspace,
-    float2* gates, __nv_bfloat16* output, cudaStream_t stream, void* chunk_scratch,
-    std::size_t chunk_bytes, TextGdnPrefillCheckpoints checkpoints) {
-    const GdnPrefillSegment input{
-        rows, qkv, z, b, a, state, workspace, gates, {}, chunk_scratch, chunk_bytes, checkpoints,
-    };
-    if (output == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    return prefill_segments<GdnLocal>(&input, 1, weights, stream, output);
 }
 
 cudaError_t decoder::tensor_core_prefill_gdn(

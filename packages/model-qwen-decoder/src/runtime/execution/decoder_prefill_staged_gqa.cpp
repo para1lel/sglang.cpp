@@ -269,9 +269,9 @@ void prefill_partial_gdn(const Chunk& chunk, const GdnLayer& layer, int bank,
             ++run;
         }
         const int rows = run * first.rows;
-        if (chunk.tensor_core_fp8 && dims.is_local_gdn() && count == 4 && run == 4 &&
-            rows == grouped_prefill_max_rows && first.rows == batch_prefill_tile_rows &&
-            first.media == nullptr && first.position % batch_prefill_tile_rows == 0) {
+        if (dims.is_local_gdn() && count == 4 && run == 4 && rows == grouped_prefill_max_rows &&
+            first.rows == batch_prefill_tile_rows && first.media == nullptr &&
+            first.position % batch_prefill_tile_rows == 0) {
             const bool ordered_first = bank == 0 && first.position == 0;
             if (ordered_first) {
                 const auto segment = prefill_attention_segment(chunk, first, row);
@@ -342,9 +342,9 @@ void prefill_serial_gqa(const Chunk& chunk, const GqaLayer& layer, int bank,
                                            postgate)) {
         return;
     }
-    if (!causal && count == 2 && chunk.tensor_core_fp8 &&
-        chunk.long_staging.scratch.keys == nullptr && grants[0].request != grants[1].request &&
-        grants[0].media == nullptr && grants[1].media == nullptr &&
+    if (!causal && count == 2 && chunk.long_staging.scratch.keys == nullptr &&
+        grants[0].request != grants[1].request && grants[0].media == nullptr &&
+        grants[1].media == nullptr &&
         grants[0].request->caches[bank].kv_heads == gqa_rank_geometry.kv_heads &&
         grants[0].position >= staged_serial_min_position &&
         grants[1].position >= staged_serial_min_position) {

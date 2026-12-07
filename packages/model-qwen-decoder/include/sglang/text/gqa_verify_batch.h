@@ -11,7 +11,7 @@ namespace sglang::decoder {
 
 PagedDecodeBuffers paged_gqa_buffers(const Workspace& work);
 
-bool short_split_verify_position(const VerificationRow& row, int split_end);
+bool short_split_verify_position(const VerificationRow& row);
 
 struct GqaVerifyRowsRange {
     int count;
@@ -19,12 +19,10 @@ struct GqaVerifyRowsRange {
 };
 
 bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows,
-                          GqaVerifyRowsRange range, bool vector_attention, int split_end,
-                          cudaStream_t stream, bool short_split = false);
+                          GqaVerifyRowsRange range, cudaStream_t stream, bool short_split = false);
 
 bool try_gqa_verify_short(const GqaLayer& layer, const VerificationRow* rows,
-                          GqaVerifyRowsRange range, bool vector_attention, cudaStream_t stream,
-                          bool share_kv = false);
+                          GqaVerifyRowsRange range, cudaStream_t stream, bool share_kv = false);
 
 using GqaVerifySelection = std::array<bool, max_wide_mtp_rows>;
 
@@ -37,7 +35,5 @@ struct GqaVerifyRemainder {
 };
 
 bool try_gqa_verify_long(const GqaLayer& layer, const VerificationRow* rows, int count,
-                         int cache_index, bool vector_attention, int split_end, cudaStream_t stream,
-                         GqaVerifyRemainder remainder);
-
+                         int cache_index, cudaStream_t stream, GqaVerifyRemainder remainder);
 }

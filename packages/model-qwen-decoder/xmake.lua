@@ -19,30 +19,16 @@ end
 target("sglang_decoder")
     cuda_archive()
     add_deps("sglang_checkpoint", "sglang_tokenizer", "sglang_model_qwen_options",
-             "sglang_model_qwen_text", "sglang_cuda_support", "sglang_ops_sm100_client",
+             "sglang_model_qwen_text", "sglang_cuda_support", "sglang_ops_sm100_kernels",
+             "sglang_ops_sm100_attention_kernels", "sglang_qwen_sampling", "sglang_vision",
              "sglang_sequence_cache_client", "sglang_sequence_cache_qwen", "sglang_parallel_client")
     add_includedirs("../model-qwen/include", "../execution-cuda/include",
                     "../sequence-cache/include", "../parallel-runtime/include",
-                    "../ops-sm100/include", "../model-qwen-sampling/include", {public = true})
+                    "../ops-sm100/include", "../ops-sm100-attention/include",
+                    "../model-qwen-sampling/include", "../model-qwen-vision/include",
+                    {public = true})
     add_files("src/decoder*.cpp", "src/media/decoder_media.cpp",
-              "src/runtime/backend/*.cpp", "src/runtime/execution/*.cpp",
-              "src/runtime/model/*.cpp", "src/sampling_client.cpp",
-              "src/text/*.cpp", "src/text/gqa/verify_batch.cpp")
-target_end()
-
-target("sglang-model-qwen-decoder")
-    set_kind("shared")
-    set_version("2.0.0")
-    set_values("sglang.plugin.name", "model-qwen-decoder")
-    set_targetdir("$(builddir)/packages/model-qwen-decoder")
-    add_rules("sglang.plugin")
-    add_deps("sglang_decoder")
-    add_deps("sglang-model-qwen-vision", "sglang-model-qwen-sampling", "sglang-execution-cuda",
-             "sglang-parallel-runtime", "sglang-sequence-cache", "sglang-ops-sm100",
-             {inherit = false})
-    add_includedirs("../model-qwen-vision/include")
-    add_files("src/plugin/*.cpp", "apps/launch.cpp")
-    add_headerfiles("include/(sglang/qwen_decoder_api.h)")
-    add_headerfiles("../model-qwen/include/(sglang/model_api.h)",
-                    "../model-qwen/include/(sglang/model_batch_api.h)")
+              "src/plugin/*.cpp", "src/runtime/backend/*.cpp", "src/runtime/execution/*.cpp",
+              "src/runtime/model/*.cpp", "src/text/*.cpp", "src/text/gqa/verify_batch.cpp",
+              "apps/launch.cpp")
 target_end()

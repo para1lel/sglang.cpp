@@ -110,9 +110,8 @@ DecoderBatch::State::State(const Decoder::Model& owner, DecoderBatchOptions opti
     if (options.max_lanes >= wide_mtp_lanes && options.max_num_batched_tokens >= wide_mtp_rows &&
         model.mtp_weights && storage->tc_vocab) {
 
-        wide_mtp_limit = tp != nullptr
-                             ? std::min(model.backend.mtp_verification_lanes, wide_mtp_lanes * 2)
-                             : model.backend.mtp_verification_lanes;
+        wide_mtp_limit =
+            tp != nullptr ? std::min(max_wide_mtp_lanes, wide_mtp_lanes * 2) : max_wide_mtp_lanes;
 
         if (tp != nullptr && std::getenv("SGLANG_DISABLE_TP2_WIDE_VERIFY") != nullptr) {
             wide_mtp_limit = 0;

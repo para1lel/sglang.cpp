@@ -36,19 +36,4 @@ cudaError_t project_draft_depth(const DraftDepthScratch& scratch, const float* m
 cudaError_t score_draft_depth16(const DraftDepthScratch& scratch, const float* maxima,
                                 const DraftDepthRows& rows, TextLogitCandidate* const* winners,
                                 cudaStream_t stream);
-std::optional<cudaError_t> try_seed_fc_sm100(const __nv_bfloat16* weight,
-                                             const __nv_bfloat16* input, int height, int width,
-                                             __nv_bfloat16* output, cudaStream_t stream);
-
-namespace draft_depth {
-std::optional<cudaError_t> prepare(SglangOpsSm100DraftDepthScratchV1& scratch,
-                                   const std::uint8_t* weights, bool tensor_parallel,
-                                   cudaStream_t stream, int vocabulary_rows);
-cudaError_t project(const SglangOpsSm100DraftDepthViewV1& scratch, const float* maxima,
-                    const DraftDepthRows& rows, int count, cudaStream_t stream,
-                    int vocabulary_rows);
-cudaError_t score16(const SglangOpsSm100DraftDepthViewV1& scratch, const float* maxima,
-                    const DraftDepthRows& rows, TextLogitCandidate* const* winners,
-                    cudaStream_t stream);
-}
 }

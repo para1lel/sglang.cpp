@@ -204,17 +204,15 @@ prefill_bf16_gdn_gates_sm100(const Bf16* weight_b, const Bf16* weight_a, const B
     if (encoded != CUDA_SUCCESS)
         return descriptor_error(encoded);
     auto* partials = static_cast<float*>(scratch);
-    auto* partials_arg = static_cast<void*>(&partials);
-    void* project_args[] = {&maps[0], &maps[1], &maps[2], &rows, partials_arg};
-    const auto status = take_launch_status(cudaLaunchKernel(
-        project_gdn_gate_partials<Channels>, dim3((rows + columns - 1) / columns, splits), threads,
-        project_args, shared_bytes, stream));
-    if (status != cudaSuccess)
+    project_gdn_gate_partials<Channels>
+        <<<dim3((rows + columns - 1) / columns, splits), threads, shared_bytes, stream>>>(
+            maps[0], maps[1], maps[2], rows, partials);
+    if (const auto status = take_launch_status(cudaGetLastError()); status != cudaSuccess)
         return status;
-    void* round_args[] = {partials_arg, &elements, static_cast<void*>(&b), static_cast<void*>(&a)};
-    return take_launch_status(cudaLaunchKernel(
-        round_gdn_gates<Channels>, (elements + reduction_threads - 1) / reduction_threads,
-        reduction_threads, round_args, 0, stream));
+    round_gdn_gates<Channels>
+        <<<(elements + reduction_threads - 1) / reduction_threads, reduction_threads, 0, stream>>>(
+            partials, elements, b, a);
+    return take_launch_status(cudaGetLastError());
 }
 }
 

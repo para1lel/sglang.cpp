@@ -2,7 +2,6 @@
 
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/decoder_mtp.h"
-#include "sglang/runtime/backend/cuda_backend_policy.h"
 
 namespace sglang::decoder {
 
@@ -11,13 +10,12 @@ bool use_streaming_projection(bool supported, cudaStream_t stream);
 struct MtpDraftWeights::State {
     State(const std::filesystem::path& directory, int device,
           std::shared_ptr<const Allocations> target_weights, const Bf16* embedding,
-          Bf16Weight lm_head, DraftOperatorCapabilities capabilities, WeightSharding shard);
+          Bf16Weight lm_head, WeightSharding shard);
 
     int device;
     WeightSharding shard;
     GqaGeometry geometry;
     int vocab_begin;
-    const DraftOperatorCapabilities capabilities;
     bool streaming_projection = false;
     std::shared_ptr<const Allocations> target_weights;
     QwenAllocations memory;

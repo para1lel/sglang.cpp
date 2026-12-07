@@ -1,40 +1,26 @@
-local cuda = get_config("cuda")
-local toolkit = path.join(cuda, "targets/x86_64-linux")
-
-local function add_execution_sources()
-    add_cugencodes("sm_100")
-    add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique",
-                {force = true})
-    add_includedirs(path.join(os.projectdir(), "core/include"), "include",
-                    path.join(toolkit, "include"),
-                    path.join(os.projectdir(), "packages/sequence-cache/include"))
-    add_linkdirs(path.join(toolkit, "lib"), {public = true})
-    add_rpathdirs(path.join(toolkit, "lib"), {public = true})
-    add_syslinks("cudart", {public = true})
-    add_files("src/cuda_execution.cpp", "src/arena.cpp", "src/arena_api.cpp",
-              "src/arena_stream.cpp", "src/row_copy.cu")
-end
+local tk = path.join(get_config("cuda"), "targets/x86_64-linux")
+local pr = os.projectdir()
+local inc = {path.join(pr, "core/include"), "include", path.join(tk, "include")}
 
 target("sglang_cuda_support")
-    set_kind("static")
-    set_targetdir("$(builddir)/lib")
+    set_kind("static") set_targetdir("$(builddir)/lib")
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
-    add_includedirs(path.join(os.projectdir(), "core/include"), "include",
-                    path.join(toolkit, "include"), {public = true})
-    add_includedirs(path.join(os.projectdir(), "packages/sequence-cache/include"))
-    add_linkdirs(path.join(toolkit, "lib"), {public = true})
-    add_rpathdirs(path.join(toolkit, "lib"), {interface = true})
+    add_includedirs(inc, {public = true}) add_includedirs("../sequence-cache/include")
+    add_linkdirs(path.join(tk, "lib"), {public = true})
+    add_rpathdirs(path.join(tk, "lib"), {interface = true})
     add_syslinks("cudart", "cuda", {public = true})
-    add_files("src/cuda_error.cpp", "src/cuda_resources.cpp", "src/device_arena.cpp",
-              "src/retired_request_blocks.cpp")
+    add_files("src/cuda_resources.cpp")
 target_end()
 
 target("sglang-execution-cuda")
-    set_kind("shared")
-    set_version("2.0.0")
-    set_values("sglang.plugin.name", "execution-cuda")
-    set_targetdir("$(builddir)/packages/execution-cuda")
-    add_rules("sglang.plugin")
-    add_execution_sources()
+    set_kind("shared") set_version("2.0.0") set_values("sglang.plugin.name", "execution-cuda")
+    set_targetdir("$(builddir)/packages/execution-cuda") add_rules("sglang.plugin")
+    add_cugencodes("sm_100")
+    add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
+    add_includedirs(inc) add_includedirs("../sequence-cache/include")
+    add_linkdirs(path.join(tk, "lib"), {public = true})
+    add_rpathdirs(path.join(tk, "lib"), {public = true})
+    add_syslinks("cudart", {public = true})
+    add_files("src/arena.cpp", "src/row_copy.cu")
     add_headerfiles("include/(sglang/execution/cuda_api.h)")
 target_end()

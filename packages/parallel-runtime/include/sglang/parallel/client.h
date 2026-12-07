@@ -17,43 +17,34 @@ namespace sglang::decoder {
 struct MnnvlRmsQuantizeRows {
     static constexpr int size = 10;
     using Row = SglangParallelRmsRowV1;
-
     int count;
     Row entries[size];
-
     static bool supports(int count);
 };
-
 template <int Width> struct MnnvlWideRmsQuantizeRows {
     static_assert(Width == 40 || Width == 80);
     static constexpr int size = Width;
-
     MnnvlRmsQuantizeRows::Row entries[size];
 };
-
 enum class TpAllReduceRoute {
     nccl = SGLANG_PARALLEL_NCCL,
     mnnvl_one_shot = SGLANG_PARALLEL_MNNVL_ONESHOT,
     mnnvl_two_shot = SGLANG_PARALLEL_MNNVL_TWOSHOT,
 };
-
 class TensorParallel {
   public:
     using ThrowCudaError = void (*)(int status, const char* message);
     using RecordCapture = void (*)(cudaStream_t stream, bool two_shot);
-
     static std::array<int, 2> place(const SglangCapabilityV1& capability, int primary, int ranks);
     static std::unique_ptr<TensorParallel> create(const SglangCapabilityV1& capability,
                                                   const int* devices, int ranks,
                                                   const std::size_t* workspace_limits = nullptr,
                                                   ThrowCudaError cuda_error = nullptr);
     ~TensorParallel();
-
     TensorParallel(const TensorParallel&) = delete;
     TensorParallel& operator=(const TensorParallel&) = delete;
     TensorParallel(TensorParallel&&) = delete;
     TensorParallel& operator=(TensorParallel&&) = delete;
-
     int rank_count() const noexcept;
     int device(int rank) const;
     void quiesce();
@@ -64,8 +55,6 @@ class TensorParallel {
                                     RecordCapture record = nullptr);
     void allgather_bf16(const __nv_bfloat16* const input[], __nv_bfloat16* const output[],
                         const cudaStream_t streams[], std::size_t rank_elements);
-    void broadcast_int32(std::int32_t* const buffers[], const cudaStream_t streams[],
-                         std::size_t count, int root);
     bool try_allreduce_rms_quantize(__nv_bfloat16* const buffers[], const cudaStream_t streams[],
                                     const MnnvlRmsQuantizeRows rows[],
                                     const __nv_bfloat16* const gains[], int capture_rows = 0,
@@ -76,7 +65,6 @@ class TensorParallel {
                                          const MnnvlWideRmsQuantizeRows<Width> rows[],
                                          const __nv_bfloat16* const gains[], int capture_rows = 0,
                                          RecordCapture record = nullptr);
-
     bool supports_mnnvl_oneshot(std::size_t count) const noexcept;
     bool supports_mnnvl_twoshot(std::size_t count) const noexcept;
     bool graph_eligible() const noexcept;
@@ -87,11 +75,10 @@ class TensorParallel {
 
   private:
     TensorParallel(const SglangCapabilityV1& capability, ThrowCudaError cuda_error);
-    void require(int result, const SglangErrorV1& error) const;
+    std::int32_t exec(const SglangParallelOpV1& op) const;
     bool try_rms(__nv_bfloat16* const buffers[], const cudaStream_t streams[],
                  const SglangParallelRmsRowV1* const rows[], int row_count,
                  const __nv_bfloat16* const gains[], int capture_rows, RecordCapture record);
-
     const SglangParallelV1* api_;
     void* context_;
     ThrowCudaError cuda_error_;

@@ -1,890 +1,692 @@
 #include "sglang/runtime/backend/cuda_resources.h"
-
 #include "sglang/runtime/backend/device_arena.h"
+#include "sglang/sequence_cache_api.h"
 
 #include <cuda_bf16.h>
 
 #include <algorithm>
 #include <array>
-#include <cstddef>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace sglang::decoder {
 namespace {
 
-enum class Fence { stream, device };
-
-struct CleanupError {
-    cudaError_t status = cudaSuccess;
-    const char* operation = "";
-    bool restore_failed = false;
-
-    explicit operator bool() const {
-        return status != cudaSuccess;
-    }
-    void raise() const {
-        check(status, operation);
-    }
+constexpr std::size_t kCacheBytes = std::size_t{3} << 30, kCacheBlocks = 1024;
+struct Block {
+    void* ptr;
+    std::size_t bytes;
+    bool cache = false;
 };
-
-bool capture_rejected(cudaError_t status) {
-    return status == cudaErrorNotSupported || status == cudaErrorMemoryAllocation ||
-           status == cudaErrorStreamCaptureUnsupported ||
-           status == cudaErrorStreamCaptureInvalidated;
+struct Err {
+    cudaError_t s = cudaSuccess;
+    const char* op = "";
+    bool restore = false;
+};
+SglangCapabilityV1& active_exec() noexcept {
+    thread_local SglangCapabilityV1 binding{};
+    return binding;
 }
-
-void report_cleanup(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess) {
-        std::cerr << "sglang decoder: " << operation << ": " << cudaGetErrorString(status) << '\n';
-    }
+cudaError_t rt(int32_t s) noexcept {
+    return static_cast<cudaError_t>(s);
 }
-
-void finish_retired_cleanup(CleanupError error) {
-    if (!error)
+void ok(Err e) {
+    check(e.s, e.op);
+}
+bool cap_rej(cudaError_t s) {
+    return s == cudaErrorNotSupported || s == cudaErrorMemoryAllocation ||
+           s == cudaErrorStreamCaptureUnsupported || s == cudaErrorStreamCaptureInvalidated;
+}
+void report(cudaError_t s, const char* op) {
+    if (s != cudaSuccess)
+        std::cerr << "sglang decoder: " << op << ": " << cudaGetErrorString(s) << '\n';
+}
+template <typename Fn> void arena_call(const char* op, const Fn& fn) {
+    SglangErrorV1 e{};
+    const auto s = fn(&e);
+    if (s == cudaErrorInvalidValue && e.message[0] != '\0')
+        throw std::invalid_argument(e.message);
+    check(rt(s), e.message[0] != '\0' ? e.message : op);
+}
+SglangCudaArenaStatsV1 arena_stats(const SglangCudaArenaApiV1& api, SglangCudaArenaV1* o) {
+    SglangCudaArenaStatsV1 st{};
+    return arena_call("Arena stats", [&](SglangErrorV1* e) { return api.stats(o, &st, e); }), st;
+}
+void finish_retired(Err e) {
+    if (e.s == cudaSuccess)
         return;
-    if (error.restore_failed || CudaError::terminal(error.status))
-        error.raise();
-    const auto pending = cudaGetLastError();
-    report_cleanup(error.status, error.operation);
-    if (CudaError::terminal(pending))
-        check(pending, "Check CUDA error after retirement");
-    if (pending != error.status)
-        report_cleanup(pending, "Check CUDA error after retirement");
+    if (e.restore || CudaError::terminal(e.s))
+        check(e.s, e.op);
+    const auto p = cudaGetLastError();
+    report(e.s, e.op);
+    if (CudaError::terminal(p))
+        check(p, "Retirement CUDA error");
+    if (p != e.s)
+        report(p, "Retirement CUDA error");
 }
-
+int cur_device() {
+    int prev = 0;
+    return check(cudaGetDevice(&prev), "Get CUDA device"), prev;
 }
-
-struct Allocations::GraphReplay {
-    int index;
-    int width;
-    const std::function<void()>* prepare;
-    const std::function<void()>* capture_nodes;
-    const std::function<bool()>* bind;
-    bool target_verify;
-};
-
-struct alignas(std::max_align_t) Allocations::State {
-    struct Graph {
-        SglangCudaGraphV1* capture = nullptr;
-        SglangCudaGraphExecV1* executable = nullptr;
+auto open_owner(int dev, std::optional<double> u) {
+    const auto b = current_cuda_execution();
+    const auto& api = *cuda_execution_api(b).arena;
+    SglangCudaArenaV1* o = nullptr;
+    arena_call(u ? "Start arena" : "Get arena", [&](SglangErrorV1* e) {
+        return u ? api.start(b.context, dev, *u, &o, e) : api.current(b.context, dev, &o, e);
+    });
+    return std::pair{&api, o};
+}
+}
+CudaExecutionScope::CudaExecutionScope(const SglangCapabilityV1& b) : previous_(active_exec()) {
+    static_cast<void>(cuda_execution_api(b)), active_exec() = b;
+}
+CudaExecutionScope::~CudaExecutionScope() {
+    active_exec() = previous_;
+}
+SglangCapabilityV1 current_cuda_execution() noexcept {
+    return active_exec();
+}
+const SglangCudaExecutionV1& cuda_execution_api(const SglangCapabilityV1& b) {
+    const auto* a = static_cast<const SglangCudaExecutionV1*>(b.api);
+    if (a == nullptr || a->struct_size < sizeof(*a) || a->create_stream == nullptr ||
+        a->synchronize_stream == nullptr || a->destroy_stream == nullptr ||
+        a->begin_capture == nullptr || a->end_capture == nullptr ||
+        a->instantiate_graph == nullptr || a->launch_graph == nullptr ||
+        a->destroy_graph == nullptr || a->destroy_graph_exec == nullptr ||
+        a->quiesce_device == nullptr || a->arena == nullptr ||
+        a->arena->struct_size < sizeof(*a->arena) || a->rows == nullptr ||
+        a->rows->struct_size < sizeof(*a->rows))
+        throw std::invalid_argument("CUDA execution provider unavailable");
+    return *a;
+}
+void quiesce_cuda_device(int dev) {
+    const auto b = current_cuda_execution();
+    check(rt(cuda_execution_api(b).quiesce_device(b.context, dev)), "Quiesce CUDA device");
+}
+void check(cudaError_t s, const char* op) {
+    if (s != cudaSuccess)
+        throw CudaError(s, op);
+}
+CudaError::CudaError(cudaError_t s, const char* op)
+    : std::runtime_error(std::string(op) + ": " + cudaGetErrorString(s)), status(s) {
+}
+cudaError_t CudaError::from_driver(CUresult s) noexcept {
+    if (s == CUDA_ERROR_INVALID_CONTEXT)
+        return cudaErrorIncompatibleDriverContext;
+    const auto n = static_cast<int>(s);
+    const bool same = n == 0 || (n >= 1 && n <= 4) || n == 214 || n == 400 || n == 700 ||
+                      n == 702 || n == 709 || n == 710 || (n >= 714 && n <= 719) || n == 801;
+    return same ? static_cast<cudaError_t>(n) : cudaErrorUnknown;
+}
+bool CudaError::terminal(cudaError_t e) {
+    constexpr cudaError_t kErrs[]{
+        cudaErrorCudartUnloading,     cudaErrorECCUncorrectable,   cudaErrorIllegalAddress,
+        cudaErrorLaunchTimeout,       cudaErrorContextIsDestroyed, cudaErrorAssert,
+        cudaErrorHardwareStackError,  cudaErrorIllegalInstruction, cudaErrorMisalignedAddress,
+        cudaErrorInvalidAddressSpace, cudaErrorInvalidPc,          cudaErrorLaunchFailure,
     };
+    return std::ranges::find(kErrs, e) != std::end(kErrs);
+}
 
-    struct GraphSlot {
-        Graph graph;
+DeviceArena::DeviceArena(const SglangCudaArenaApiV1& api, SglangCudaArenaV1* o)
+    : api_(api), owner_(o) {
+}
+DeviceArena::~DeviceArena() {
+    api_.release_owner(owner_);
+}
+std::shared_ptr<DeviceArena> DeviceArena::start(int dev, double util) {
+    const auto [a, o] = open_owner(dev, util);
+    return std::shared_ptr<DeviceArena>(new DeviceArena(*a, o));
+}
+std::shared_ptr<DeviceArena> DeviceArena::current(int dev) {
+    const auto [a, o] = open_owner(dev, std::nullopt);
+    return std::shared_ptr<DeviceArena>(new DeviceArena(*a, o));
+}
+bool DeviceArena::active(int dev) {
+    const auto b = current_cuda_execution();
+    return cuda_execution_api(b).arena->active(b.context, dev) != 0;
+}
+bool DeviceArena::checkpoint_loan_memory(std::span<const std::shared_ptr<DeviceArena>> arenas,
+                                         SglangCacheLoanMemoryV1& mem) {
+    mem = {};
+    if (arenas.empty() || arenas.size() > SGLANG_SEQUENCE_CACHE_MAX_RANKS)
+        return false;
+    const auto& api = arenas[0]->api_;
+    std::array<SglangCudaArenaV1*, SGLANG_SEQUENCE_CACHE_MAX_RANKS> owners{};
+    for (std::size_t i = 0; i < arenas.size(); ++i) {
+        if (!arenas[i] || &arenas[i]->api_ != &api)
+            return false;
+        owners[i] = arenas[i]->owner_;
+    }
+    bool ok_loan = false;
+    arena_call("Loan memory", [&](SglangErrorV1* e) {
+        const auto s = api.checkpoint_loan_memory(owners.data(), arenas.size(), &mem, e);
+        return ok_loan = s == 0, s == cudaErrorNotSupported ? 0 : s;
+    });
+    return ok_loan;
+}
+std::size_t DeviceArena::startup_remaining_bytes() const {
+    return arena_stats(api_, owner_).startup_remaining;
+}
+bool DeviceArena::committed() const {
+    return arena_stats(api_, owner_).committed != 0;
+}
+void DeviceArena::commit(std::size_t n) {
+    arena_call("Commit arena", [&](SglangErrorV1* e) { return api_.commit(owner_, n, e); });
+}
+void DeviceArena::enable_peer_access(int r) {
+    arena_call("Enable peer", [&](SglangErrorV1* e) { return api_.enable_peer(owner_, r, e); });
+}
+bool DeviceArena::allows_peer_access(int r) const {
+    return api_.allows_peer(owner_, r) != 0;
+}
+void* DeviceArena::allocate(std::size_t n) {
+    void* p = nullptr;
+    return arena_call("Alloc",
+                      [&](SglangErrorV1* e) { return api_.allocate(owner_, n, 0, &p, e); }),
+           p;
+}
+void* DeviceArena::allocate_cache(std::size_t n) {
+    void* p = nullptr;
+    return arena_call("Cache",
+                      [&](SglangErrorV1* e) { return api_.allocate(owner_, n, 1, &p, e); }),
+           p;
+}
+void DeviceArena::release(void* p) noexcept {
+    api_.release(owner_, p);
+}
+cudaError_t DeviceArena::release_after(void* p, cudaStream_t s) noexcept {
+    return rt(api_.release_after(owner_, p, s));
+}
+void DeviceArena::quarantine() noexcept {
+    api_.quarantine(owner_);
+}
+void DeviceArena::reclaim() {
+    arena_call("Reclaim arena", [&](SglangErrorV1* e) { return api_.reclaim(owner_, e); });
+}
+std::size_t DeviceArena::capacity() const {
+    return arena_stats(api_, owner_).capacity;
+}
+std::size_t DeviceArena::budget_bytes() const {
+    return arena_stats(api_, owner_).budget;
+}
+std::size_t DeviceArena::available_bytes() {
+    return arena_stats(api_, owner_).available;
+}
+std::size_t DeviceArena::cache_capacity() const {
+    return arena_stats(api_, owner_).cache_capacity;
+}
+std::size_t DeviceArena::cache_available_bytes() {
+    return arena_stats(api_, owner_).cache_available;
+}
+SglangCacheMemoryV1 DeviceArena::cache_memory() const {
+    SglangCacheMemoryV1 m{};
+    return api_.cache_memory(owner_, &m, nullptr), m;
+}
+uint64_t DeviceArena::identity() const {
+    uint64_t v = 0;
+    return api_.cache_memory(owner_, nullptr, &v), v;
+}
+
+struct Allocations::State {
+    struct Graph {
+        SglangCudaGraphV1* cap = nullptr;
+        SglangCudaGraphExecV1* exec = nullptr;
         bool disabled = false;
     };
-
-    struct Deferred {
-        std::mutex mutex;
-        std::unique_ptr<State> first;
+    struct ReplayArgs {
+        int idx, w;
+        bool v;
+        const Fn *prep, *cap;
+        const Pred* bind;
     };
-
-    static Deferred& deferred() {
-        static auto& queue = *new Deferred;
-        return queue;
+    static auto& deferred() {
+        static auto& q = *new std::pair<std::mutex, std::vector<std::unique_ptr<State>>>;
+        return q;
     }
-
-    static void reclaim(std::span<const int> devices, Fence fence = Fence::stream) {
-        const auto binding = current_cuda_execution();
-        const auto matches = [&](const State& entry) {
-            return !entry.quarantined && entry.execution.context == binding.context &&
-                   entry.execution.api == binding.api &&
-                   std::find(devices.begin(), devices.end(), entry.device) != devices.end();
-        };
-        auto& queue = deferred();
+    static void reclaim(std::span<const int> devs, bool fence = false) {
+        const auto b = current_cuda_execution();
+        auto& [m, list] = deferred();
         for (;;) {
-            std::shared_ptr<const void> drained_owners;
-            std::unique_ptr<State> finished;
-            CleanupError error;
+            std::shared_ptr<const void> drained;
+            std::unique_ptr<State> done;
+            Err err;
             {
-                const std::scoped_lock lock(queue.mutex);
-                auto* pending = &queue.first;
-                while (*pending && !matches(**pending)) {
-                    pending = &(*pending)->next;
-                }
-                if (!*pending) {
+                const std::scoped_lock l(m);
+                const auto it = std::ranges::find_if(list, [&](const auto& p) {
+                    return !p->quarantined && p->exec.context == b.context &&
+                           p->exec.api == b.api && std::ranges::find(devs, p->device) != devs.end();
+                });
+                if (it == list.end())
                     return;
-                }
-                auto& entry = **pending;
-                error = entry.release(drained_owners, fence);
-                if (!entry.owns_cuda()) {
-                    finished = std::move(*pending);
-                    *pending = std::move(finished->next);
-                }
+                err = (*it)->release(&drained, fence);
+                if (!(*it)->owns_cuda())
+                    done = std::move(*it), *it = std::move(list.back()), list.pop_back();
             }
-            drained_owners.reset();
-            error.raise();
+            drained.reset(), ok(err);
         }
     }
-
-    static void retain(std::unique_ptr<State> entry) {
-        auto& queue = deferred();
-        const std::scoped_lock lock(queue.mutex);
-        entry->next = std::move(queue.first);
-        queue.first = std::move(entry);
+    static void retain(std::unique_ptr<State> e) {
+        const std::scoped_lock l(deferred().first);
+        deferred().second.push_back(std::move(e));
     }
-
-    static void* operator new(std::size_t size) {
-        return ::operator new(size);
-    }
-
-    static void* operator new(std::size_t size, const StreamStorage& storage) {
-        if (storage.size > std::numeric_limits<std::size_t>::max() - size)
-            throw std::bad_alloc{};
-        return ::operator new(size + storage.size);
-    }
-
-    static void operator delete(void* memory) noexcept {
-        ::operator delete(memory);
-    }
-
-    static void operator delete(void* memory,
-                                [[maybe_unused]] const StreamStorage& storage) noexcept {
-        ::operator delete(memory);
-    }
-
-    explicit State(int owner, RequestBlockCache* cache = nullptr, bool retired = false,
-                   const StreamStorage* storage = nullptr)
-        : device(owner), cache(cache), arena(DeviceArena::current(owner)),
-          execution(current_cuda_execution()), api(&cuda_execution_api(execution)),
-          storage(storage) {
-        if ((cache != nullptr) && !cache->accepts(owner)) {
+    explicit State(int dev, RequestBlockCache* c = nullptr, bool retired = false,
+                   const StreamStorage* stor = nullptr)
+        : device(dev), cache(c), arena(DeviceArena::current(dev)), exec(current_cuda_execution()),
+          api(&cuda_execution_api(exec)), storage(stor) {
+        if (cache != nullptr && cache->state_->device != dev)
             throw std::invalid_argument("Decoder request cache device mismatch");
-        }
         if (!retired)
-            reclaim(std::span{&owner, 1});
+            reclaim(std::span{&dev, 1});
         if (storage != nullptr)
-            storage->construct(stream_storage());
+            storage_buf = ::operator new(storage->size), storage->construct(storage_buf);
     }
-
     ~State() {
         if (storage != nullptr)
-            storage->destroy(stream_storage());
+            storage->destroy(storage_buf), ::operator delete(storage_buf);
     }
-
     State(const State&) = delete;
     State& operator=(const State&) = delete;
     State(State&&) = delete;
     State& operator=(State&&) = delete;
-
-    void* stream_storage() noexcept {
-        return reinterpret_cast<std::byte*>(this) + sizeof(State);
-    }
-
-    void reset_stream_storage() noexcept {
-        if (storage != nullptr)
-            storage->reset(stream_storage());
-    }
-
     bool owns_cuda() const {
-        return (stream != nullptr) || (pinned_readback != nullptr) || !blocks.empty();
+        return stream != nullptr || pinned != nullptr || !blocks.empty();
     }
-
-    CleanupError close_stream(std::shared_ptr<const void>& drained_owners, Fence fence);
-    CleanupError release_selected(std::shared_ptr<const void>& drained_owners, Fence fence);
-    CleanupError release(std::shared_ptr<const void>& drained_owners, Fence fence = Fence::stream);
-    bool terminal_before_fence(Fence fence) const;
-    CleanupError failure(CleanupError error);
-    template <typename Handle, typename Destroy>
-    CleanupError destroy_handle(Handle& handle, Destroy destroy, const char* operation);
-    cudaError_t begin_capture() const;
-    cudaError_t end_capture(Graph& graph) const;
-    cudaError_t instantiate_graph(Graph& graph) const;
-    CleanupError capture_nodes(Graph& graph, const std::function<void()>& enqueue) const;
-    bool build_graph(GraphSlot& slot, const GraphReplay& replay);
-    bool decline_graph(GraphSlot& slot, const GraphReplay& replay, CleanupError rejected);
-    cudaError_t launch(const Graph& graph, cudaStream_t target) const;
-    cudaError_t synchronize() const;
-    CleanupError destroy_capture(Graph& graph);
-    CleanupError destroy_graph(Graph& graph);
-
-    template <typename Element>
-    CleanupError release_pinned(Element*& pointer, const char* operation) {
-        if (!pointer)
+    Err fail(Err e) {
+        if (CudaError::terminal(e.s))
+            terminal = e, failed_fence = false;
+        return e;
+    }
+    template <typename H, typename D> Err drop_h(H& h, D fn, const char* op) {
+        if (h == nullptr)
             return {};
-        const CleanupError error{cudaFreeHost(pointer), operation};
-        if (error)
-            return failure(error);
-        pointer = nullptr;
-        return {};
+        if (const auto s = rt(fn(exec.context, h)); s != cudaSuccess)
+            return fail(uncertain = {s, op});
+        return h = nullptr, Err{};
+    }
+    Err drop_graph(Graph& g) {
+        const auto e = drop_h(g.exec, api->destroy_graph_exec, "Destroy graph exec");
+        return e.s != cudaSuccess ? e : drop_h(g.cap, api->destroy_graph, "Destroy capture graph");
+    }
+    Err capture(Graph& g, const Fn& fn) const {
+        if (const auto s = rt(api->begin_capture(exec.context, stream)); s != cudaSuccess)
+            return {s, "Begin graph capture"};
+        cudaError_t enq = cudaSuccess;
+        try {
+            fn();
+        } catch (const CudaError& e) {
+            if (enq = e.status; !cap_rej(enq)) {
+                report(rt(api->end_capture(exec.context, stream, &g.cap)), "End graph capture");
+                throw;
+            }
+        } catch (...) {
+            report(rt(api->end_capture(exec.context, stream, &g.cap)), "End graph capture");
+            throw;
+        }
+        const auto s = rt(api->end_capture(exec.context, stream, &g.cap));
+        return s != cudaSuccess ? Err{s, "End graph capture"} : Err{enq, "Record graph"};
+    }
+    bool decline(Graph& g, int w, bool v, Err rej) {
+        if (const auto prev = cudaGetLastError(); prev != rej.s && !cap_rej(prev))
+            check(prev, "Check CUDA error before eager fallback");
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        check(cudaStreamIsCapturing(stream, &st), "Check capture ended");
+        if (st != cudaStreamCaptureStatusNone)
+            ok(rej);
+        check(rt(api->synchronize_stream(exec.context, stream)), "Drain stream for fallback");
+        ok(drop_graph(g)), g.disabled = true, verify_incomplete = v ? false : verify_incomplete;
+        std::cerr << "sglang decoder: " << rej.op << " at width " << w << ": "
+                  << cudaGetErrorString(rej.s) << ", using eager "
+                  << (v ? "target verification" : "batch decode") << '\n';
+        return false;
+    }
+    bool build_slot(Graph& g, const ReplayArgs& r) {
+        check(cudaGetLastError(), "Check CUDA error before graph capture");
+        try {
+            (*r.prep)();
+        } catch (const CudaError& e) {
+            if (e.status == cudaErrorMemoryAllocation)
+                return decline(g, r.w, r.v, {e.status, "Allocate graph scratch"});
+            throw;
+        }
+        if (r.v) {
+            if (!(*r.bind)())
+                return false;
+            verify_incomplete = true;
+        }
+        if (const auto rec = capture(g, *r.cap); rec.s != cudaSuccess)
+            return cap_rej(rec.s) ? decline(g, r.w, r.v, rec) : (ok(rec), false);
+        const auto s = rt(api->instantiate_graph(exec.context, g.cap, &g.exec));
+        if (cap_rej(s) || s == cudaErrorInvalidValue)
+            return decline(g, r.w, r.v, {s, "Instantiate graph"});
+        check(s, "Instantiate graph");
+        ok(drop_h(g.cap, api->destroy_graph, "Destroy capture graph"));
+        return verify_incomplete = r.v ? false : verify_incomplete, true;
+    }
+    bool replay(const ReplayArgs& r) {
+        if (r.idx < 0 || r.idx >= static_cast<int>(slots.size()) || slots[r.idx].disabled)
+            return false;
+        auto& g = slots[r.idx];
+        if ((g.exec == nullptr && !build_slot(g, r)) || (!r.v && !(*r.bind)()))
+            return false;
+        const auto s = rt(api->launch_graph(exec.context, g.exec, stream));
+        if (r.v && s != cudaSuccess) {
+            verify_incomplete = true;
+            if (cap_rej(s))
+                return decline(g, r.w, true, {s, "Launch verification graph"});
+        }
+        return check(s, r.v ? "Launch verification graph" : "Launch batch graph"), true;
+    }
+    Err close_stream(std::shared_ptr<const void>* drained, bool fence) {
+        if ((terminal.s != cudaSuccess && (!fence || !failed_fence)) ||
+            uncertain.s != cudaSuccess || stream == nullptr)
+            return terminal.s != cudaSuccess ? terminal : uncertain;
+        if (!fence)
+            if (const auto s = rt(api->synchronize_stream(exec.context, stream)); s != cudaSuccess)
+                return failed_fence =
+                           fail({s, "Sync stream"}).s != cudaSuccess && terminal.s != cudaSuccess,
+                       Err{s, "Sync stream"};
+        if (failed_fence)
+            failed_fence = false, terminal = {};
+        if (const auto e = drop_graph(graph); e.s != cudaSuccess)
+            return e;
+        for (auto& g : slots)
+            if (const auto e = drop_graph(g); e.s != cudaSuccess)
+                return e;
+        if (storage != nullptr)
+            storage->reset(storage_buf);
+        drained != nullptr ? void(*drained = std::move(owners)) : owners.reset();
+        if (const auto s = rt(api->destroy_stream(exec.context, owner_stream)); s != cudaSuccess)
+            return fail(uncertain = {s, "Destroy decoder stream"});
+        return stream = nullptr, owner_stream = nullptr, Err{};
+    }
+    void quarantine_cache() {
+        cache->quarantined_bytes_ += bytes, quarantined = true, arena->quarantine(),
+                                            cache->state_->arena->quarantine();
+    }
+    void release_mem(Err& err) {
+        if (pinned != nullptr) {
+            if (const auto s = cudaFreeHost(pinned); s != cudaSuccess)
+                fail({s, release_pinned_op}),
+                    err = err.s == cudaSuccess ? Err{s, release_pinned_op} : err;
+            else
+                pinned = nullptr;
+        }
+        for (; terminal.s == cudaSuccess && !blocks.empty(); blocks.pop_back())
+            arena->release(blocks.back().ptr), bytes -= blocks.back().bytes;
+    }
+    Err release(std::shared_ptr<const void>* drained = nullptr, bool fence = false) {
+        if ((terminal.s != cudaSuccess && (!fence || !failed_fence)) || !owns_cuda())
+            return terminal;
+        int prev = 0;
+        if (const auto s = cudaGetDevice(&prev); s != cudaSuccess)
+            return fail({s, "Get CUDA device"});
+        if (prev != device)
+            if (const auto s = cudaSetDevice(device); s != cudaSuccess)
+                return fail({s, "Select CUDA device"});
+        auto err = close_stream(drained, fence);
+        if (terminal.s == cudaSuccess && (stream == nullptr || uncertain.s != cudaSuccess))
+            release_mem(err);
+        if (prev != device)
+            if (const auto s = cudaSetDevice(prev); s != cudaSuccess)
+                return report(err.s, err.op), fail({s, "Restore CUDA device", true});
+        if (terminal.s != cudaSuccess)
+            return terminal;
+        return uncertain.s != cudaSuccess ? uncertain : err;
+    }
+    void* alloc(std::size_t count, std::size_t elem, bool c) {
+        if (count > std::numeric_limits<std::size_t>::max() / elem)
+            throw std::overflow_error("CUDA allocation size overflow");
+        const auto n = count * elem;
+        blocks.reserve(blocks.size() + 1);
+        void* ptr = nullptr;
+        try {
+            if (cache != nullptr && cache->reusable_)
+                for (auto& b : cache->state_->blocks)
+                    if (b.bytes == n && b.cache == c) {
+                        ptr = b.ptr, b = cache->state_->blocks.back();
+                        cache->state_->blocks.pop_back(), cache->state_->bytes -= n;
+                        break;
+                    }
+            if (ptr == nullptr)
+                try {
+                    ptr = c ? arena->allocate_cache(n) : arena->allocate(n);
+                } catch (const CudaError& e) {
+                    if (e.status != cudaErrorMemoryAllocation || cache == nullptr ||
+                        cache->bytes() == 0)
+                        throw;
+                    cache->clear(), ptr = c ? arena->allocate_cache(n) : arena->allocate(n);
+                }
+            return blocks.push_back({ptr, n, c}), bytes += n, ptr;
+        } catch (...) {
+            if (ptr != nullptr)
+                arena->release(ptr);
+            throw;
+        }
     }
 
     int device;
     RequestBlockCache* cache;
     std::shared_ptr<DeviceArena> arena;
-    SglangCapabilityV1 execution;
+    SglangCapabilityV1 exec;
     const SglangCudaExecutionV1* api;
     SglangCudaStreamV1* owner_stream = nullptr;
     cudaStream_t stream = nullptr;
     Graph graph;
-    std::array<GraphSlot, batch_graph_slots + verification_graph_slots> batch_graphs{};
-    bool verification_graph_incomplete = false;
-    bool uncertain_stream = false;
-    bool uncertain_graph = false;
-    bool failed_stream_fence = false;
-    std::vector<DeviceBlock> blocks;
+    std::array<Graph, batch_graph_slots + verification_graph_slots> slots{};
+    bool verify_incomplete = false, failed_fence = false, quarantined = false;
+    std::vector<Block> blocks;
     std::size_t bytes = 0;
-    bool quarantined = false;
-    CleanupError uncertain;
-    CleanupError terminal;
+    Err uncertain, terminal;
     const StreamStorage* storage;
-    void* pinned_readback = nullptr;
-    const char* release_readback_operation = nullptr;
+    void *storage_buf = nullptr, *pinned = nullptr;
+    const char* release_pinned_op = nullptr;
     std::shared_ptr<const void> owners;
-    std::unique_ptr<State> next;
 };
 
-CleanupError Allocations::State::failure(CleanupError error) {
-    if (CudaError::terminal(error.status)) {
-        terminal = error;
-        failed_stream_fence = false;
-    }
-    return error;
-}
-
-template <typename Handle, typename Destroy>
-CleanupError Allocations::State::destroy_handle(Handle& handle, Destroy destroy,
-                                                const char* operation) {
-    if (handle == nullptr)
-        return {};
-    const CleanupError error{destroy(handle), operation};
-    if (error) {
-        uncertain_graph = true;
-        uncertain = error;
-        return failure(error);
-    }
-    handle = nullptr;
-    return {};
-}
-
-cudaError_t Allocations::State::begin_capture() const {
-    return static_cast<cudaError_t>(api->begin_capture(execution.context, stream));
-}
-
-cudaError_t Allocations::State::end_capture(Graph& graph) const {
-    return static_cast<cudaError_t>(api->end_capture(execution.context, stream, &graph.capture));
-}
-
-cudaError_t Allocations::State::instantiate_graph(Graph& graph) const {
-    return static_cast<cudaError_t>(
-        api->instantiate_graph(execution.context, graph.capture, &graph.executable));
-}
-
-CleanupError Allocations::State::capture_nodes(Graph& graph,
-                                               const std::function<void()>& enqueue) const {
-    const auto begun = begin_capture();
-    if (begun != cudaSuccess)
-        return {begun, "Begin batch graph capture"};
-    cudaError_t enqueue_status = cudaSuccess;
-    try {
-        enqueue();
-    } catch (const CudaError& error) {
-        enqueue_status = error.status;
-        if (!capture_rejected(enqueue_status)) {
-            report_cleanup(end_capture(graph), "End failed batch graph capture");
-            throw;
-        }
-    } catch (...) {
-        report_cleanup(end_capture(graph), "End interrupted batch graph capture");
-        throw;
-    }
-    const auto ended = end_capture(graph);
-    if (ended != cudaSuccess)
-        return {ended, "End batch graph capture"};
-    return {enqueue_status, "Record batch graph"};
-}
-
-cudaError_t Allocations::State::launch(const Graph& graph, cudaStream_t target) const {
-    return static_cast<cudaError_t>(api->launch_graph(execution.context, graph.executable, target));
-}
-
-cudaError_t Allocations::State::synchronize() const {
-    return static_cast<cudaError_t>(api->synchronize_stream(execution.context, stream));
-}
-
-CleanupError Allocations::State::destroy_capture(Graph& graph) {
-    const auto destroy = [this](SglangCudaGraphV1* source) {
-        return static_cast<cudaError_t>(api->destroy_graph(execution.context, source));
-    };
-    return destroy_handle(graph.capture, destroy, "Destroy decode capture graph");
-}
-
-CleanupError Allocations::State::destroy_graph(Graph& graph) {
-    const auto destroy = [this](SglangCudaGraphExecV1* executable) {
-        return static_cast<cudaError_t>(api->destroy_graph_exec(execution.context, executable));
-    };
-    if (const auto error =
-            destroy_handle(graph.executable, destroy, "Destroy decode executable graph")) {
-        return error;
-    }
-    return destroy_capture(graph);
-}
-
-bool Allocations::State::terminal_before_fence(Fence fence) const {
-    return terminal && (fence != Fence::device || !failed_stream_fence);
-}
-
-CleanupError Allocations::State::close_stream(std::shared_ptr<const void>& drained_owners,
-                                              Fence fence) {
-    if (terminal_before_fence(fence) || uncertain_stream || uncertain_graph || stream == nullptr) {
-        return terminal ? terminal : uncertain;
-    }
-    if (fence == Fence::stream) {
-        const CleanupError sync{synchronize(), "Synchronize decoder stream"};
-        if (sync) {
-            const auto error = failure(sync);
-            failed_stream_fence = static_cast<bool>(terminal);
-            return error;
-        }
-    }
-    if (failed_stream_fence) {
-        failed_stream_fence = false;
-        terminal = {};
-    }
-    if (const auto error = destroy_graph(graph)) {
-        return error;
-    }
-    for (auto& batch : batch_graphs) {
-        if (const auto error = destroy_graph(batch.graph)) {
-            return error;
-        }
-    }
-    reset_stream_storage();
-    drained_owners = std::move(owners);
-    const CleanupError destroy{
-        static_cast<cudaError_t>(api->destroy_stream(execution.context, owner_stream)),
-        "Destroy decoder stream",
-    };
-    if (destroy) {
-        uncertain_stream = true;
-        uncertain = destroy;
-        return failure(destroy);
-    }
-    stream = nullptr;
-    owner_stream = nullptr;
-    return {};
-}
-
-CleanupError Allocations::State::release_selected(std::shared_ptr<const void>& drained_owners,
-                                                  Fence fence) {
-    const auto error = close_stream(drained_owners, fence);
-    if (terminal || ((stream != nullptr) && !uncertain_stream)) {
-        return error;
-    }
-    const auto readback = release_pinned(pinned_readback, release_readback_operation);
-    if (terminal)
-        return terminal;
-    while (!blocks.empty()) {
-        const auto& block = blocks.back();
-        arena->release(block.pointer);
-        bytes -= block.bytes;
-        blocks.pop_back();
-    }
-    if (uncertain)
-        return uncertain;
-    return readback;
-}
-
-CleanupError Allocations::State::release(std::shared_ptr<const void>& drained_owners, Fence fence) {
-    if (terminal_before_fence(fence) || !owns_cuda()) {
-        return terminal;
-    }
-    int previous = 0;
-    const CleanupError current{cudaGetDevice(&previous), "Get CUDA device for decoder cleanup"};
-    if (current) {
-        return failure(current);
-    }
-    if (previous == device) {
-        return release_selected(drained_owners, fence);
-    }
-    const CleanupError select{cudaSetDevice(device), "Select CUDA device for decoder cleanup"};
-    if (select) {
-        return failure(select);
-    }
-    const auto error = release_selected(drained_owners, fence);
-    const CleanupError restore{cudaSetDevice(previous), "Restore CUDA device after cleanup", true};
-    if (restore) {
-        report_cleanup(error.status, error.operation);
-        return failure(restore);
-    }
-    return error;
-}
-
 std::size_t available_device_bytes() {
-    int device = 0;
-    check(cudaGetDevice(&device), "Read current CUDA arena device");
-    return DeviceArena::current(device)->available_bytes();
+    return DeviceArena::current(cur_device())->available_bytes();
 }
-
-DeviceScope::DeviceScope(int device)
-    : previous_([] {
-          int previous = 0;
-          check(cudaGetDevice(&previous), "Get current CUDA device");
-          return previous;
-      }()),
-      changed_(device != previous_) {
-    if (changed_) {
-        check(cudaSetDevice(device), "Select CUDA device");
-    }
+DeviceScope::DeviceScope(int dev) : previous_(cur_device()), changed_(dev != previous_) {
+    if (changed_)
+        check(cudaSetDevice(dev), "Select CUDA device");
 }
-
 DeviceScope::~DeviceScope() {
-    if (changed_) {
-        report_cleanup(cudaSetDevice(previous_), "Restore CUDA device");
-    }
+    if (changed_)
+        report(cudaSetDevice(previous_), "Restore CUDA device");
 }
-
 void DeviceScope::restore() {
-    if (changed_) {
-        check(cudaSetDevice(previous_), "Restore CUDA device");
-        changed_ = false;
-    }
+    if (changed_)
+        changed_ = false, check(cudaSetDevice(previous_), "Restore CUDA device");
 }
-
-RequestBlockCache::RequestBlockCache(int device, bool resident)
-    : state_(std::make_unique<Allocations::State>(device, nullptr, true)), reusable_(resident) {
-    if (resident) {
-        reclaimer_ = RetiredBlockReclaimer::create(device);
-        state_->blocks.reserve(RetiredBlockReclaimer::block_limit);
-    }
+RequestBlockCache::RequestBlockCache(int dev, bool resident)
+    : state_(std::make_unique<Allocations::State>(dev, nullptr, true)), reusable_(resident) {
 }
-
 RequestBlockCache::~RequestBlockCache() {
-    std::shared_ptr<const void> drained_owners;
     try {
         clear();
-    } catch (const CudaError& error) {
-        report_cleanup(error.status, "Drain retired decoder allocations during shutdown");
+    } catch (const CudaError& e) {
+        report(e.status, "Release cached decoder buffers");
+    } catch (...) {
+        report(cudaErrorUnknown, "Release cached decoder buffers");
     }
-    const auto error = state_->release(drained_owners);
-    report_cleanup(error.status, error.operation);
-    if (state_->owns_cuda()) {
-        state_->quarantined = true;
-        Allocations::State::retain(std::move(state_));
-    }
+    if (state_->owns_cuda())
+        state_->quarantined = true, Allocations::State::retain(std::move(state_));
 }
-
-bool RequestBlockCache::accepts(int device) const {
-    return state_->device == device;
-}
-
 std::size_t RequestBlockCache::bytes() const {
-    return reusable_ ? state_->bytes : 0;
+    return state_->bytes;
 }
-
 std::size_t RequestBlockCache::unavailable_bytes() const {
-    return quarantined_bytes_ + (state_->bytes - bytes()) + pending_bytes();
+    return state_->bytes + quarantined_bytes_;
 }
-
 std::size_t RequestBlockCache::pending_bytes() const {
-    return reclaimer_ ? reclaimer_->pending_bytes() : 0;
+    return static_cast<void>(state_), 0;
 }
-
 std::size_t RequestBlockCache::failed_release_bytes() const {
     return quarantined_bytes_;
 }
-
 void RequestBlockCache::check_releases() const {
-    state_->arena->reclaim();
+    ok(state_->terminal);
 }
-
-void* RequestBlockCache::take(std::size_t bytes, bool cache_storage) {
-    if (this->bytes() == 0U)
-        return nullptr;
-    auto& blocks = state_->blocks;
-    const auto block = std::find_if(blocks.begin(), blocks.end(), [=](const DeviceBlock& block) {
-        return block.bytes == bytes && block.cache_storage == cache_storage;
-    });
-    if (block == blocks.end())
-        return nullptr;
-    auto* const pointer = block->pointer;
-    *block = blocks.back();
-    blocks.pop_back();
-    state_->bytes -= bytes;
-    return pointer;
-}
-
-bool RequestBlockCache::retain(const DeviceBlock& block) {
-    auto& state = *state_;
-    if ((block.pointer == nullptr) || !reusable_ ||
-        state.blocks.size() == RetiredBlockReclaimer::block_limit ||
-        block.bytes > RetiredBlockReclaimer::byte_limit - state.bytes) {
-        return false;
-    }
-    state.blocks.push_back(block);
-    state.bytes += block.bytes;
-    return true;
-}
-
-void RequestBlockCache::release_blocks(Allocations::State& state, bool keep) {
-    for (std::size_t count = state.blocks.size(); count > 0; --count) {
-        auto& block = state.blocks[count - 1];
-        if ((keep && retain(block)) || (reclaimer_ && reclaimer_->submit(block))) {
-            const auto bytes = block.bytes;
-            if (count != state.blocks.size())
-                block = std::move(state.blocks.back());
-            state.blocks.pop_back();
-            state.bytes -= bytes;
-        }
-    }
-}
-
-void RequestBlockCache::quarantine(Allocations::State& state) {
-    quarantined_bytes_ += state.bytes;
-    state.quarantined = true;
-    state.cache = nullptr;
-}
-
 void RequestBlockCache::clear() {
-    if (!state_->uncertain && !state_->terminal)
-        release_blocks(*state_, false);
-    if (reclaimer_)
-        reclaimer_->drain();
-    check_releases();
-    if (!state_->terminal && state_->blocks.empty())
-        return;
-    std::shared_ptr<const void> drained_owners;
-    const auto error = state_->release(drained_owners);
-    if (error)
-        reusable_ = false;
-    finish_retired_cleanup(error);
+    finish_retired(state_->release());
 }
-
-Allocations::Allocations(int device, RequestBlockCache* cache)
-    : state_(std::make_unique<State>(device, cache)) {
+Allocations::Allocations(int dev, RequestBlockCache* cache)
+    : state_(std::make_unique<State>(dev, cache)) {
 }
-
-Allocations::Allocations(int device, RequestBlockCache* cache, const StreamStorage& storage)
-    : state_(new (storage) State(device, cache, false, &storage)) {
+Allocations::Allocations(int dev, RequestBlockCache* cache, const StreamStorage& s)
+    : state_(std::make_unique<State>(dev, cache, false, &s)) {
 }
-
 Allocations::~Allocations() {
-    std::shared_ptr<const void> drained_owners;
     if (!state_->quarantined) {
-        const auto error = state_->release(drained_owners);
-        report_cleanup(error.status, error.operation);
-        if (error && (state_->cache != nullptr) && (state_->stream == nullptr) &&
-            state_->owns_cuda()) {
-            state_->reset_stream_storage();
-            state_->cache->quarantine(*state_);
-        }
+        const auto err = state_->release();
+        if (err.s != cudaSuccess && state_->cache != nullptr && state_->stream == nullptr &&
+            state_->owns_cuda())
+            state_->quarantine_cache();
+        report(err.s, err.op);
     }
-    if (state_->owns_cuda()) {
+    if (state_->owns_cuda())
         State::retain(std::move(state_));
-    }
 }
-
 std::size_t Allocations::bytes() const {
     return state_->bytes;
 }
-
-void* Allocations::stream_storage() noexcept {
-    return state_->stream_storage();
-}
-
-void* Allocations::prepare_pinned_readback(std::size_t bytes,
-                                           const PinnedReadbackOperations& operations) {
-    auto& host = state_->pinned_readback;
-    if (host == nullptr) {
-        void* memory = nullptr;
-        check(cudaMallocHost(&memory, bytes), operations.allocate);
-        host = memory;
-        state_->release_readback_operation = operations.release;
-    }
-    return host;
-}
-
 cudaStream_t Allocations::stream() const {
     return state_->stream;
 }
-
+void* Allocations::stream_storage() noexcept {
+    return state_->storage_buf;
+}
 const SglangCudaGraphExecV1* Allocations::graph() const {
-    return state_->graph.executable;
+    return state_->graph.exec;
 }
-
-void Allocations::capture_graph(const std::function<void()>& enqueue) {
-    auto& graph = state_->graph;
-    check(state_->begin_capture(), "Begin decode graph capture");
-    try {
-        enqueue();
-    } catch (...) {
-        report_cleanup(state_->end_capture(graph), "End interrupted decode graph capture");
-        throw;
+void* Allocations::prepare_pinned_readback(std::size_t n, const PinnedReadbackOperations& ops) {
+    if (state_->pinned == nullptr) {
+        const DeviceScope s(state_->device);
+        check(cudaHostAlloc(&state_->pinned, n, cudaHostAllocDefault), ops.allocate);
+        state_->release_pinned_op = ops.release;
     }
-    check(state_->end_capture(graph), "End decode graph capture");
-    check(state_->instantiate_graph(graph), "Instantiate decode graph");
+    return state_->pinned;
 }
-
-void Allocations::launch_graph(cudaStream_t stream) const {
-    check(state_->launch(state_->graph, stream), "Replay decode graph");
+void Allocations::capture_graph(const Fn& enqueue) {
+    discard_graph();
+    auto& st = *state_;
+    ok(st.capture(st.graph, enqueue));
+    check(rt(st.api->instantiate_graph(st.exec.context, st.graph.cap, &st.graph.exec)),
+          "Instantiate decode graph");
+    ok(st.drop_h(st.graph.cap, st.api->destroy_graph, "Destroy capture graph"));
 }
-
-bool Allocations::replay_batch_graph(int width, const std::function<void()>& prepare,
-                                     const std::function<void()>& capture_nodes,
-                                     const std::function<bool()>& bind, int slot) {
-    return replay_graph_slot(
-        {slot < 0 ? width - 1 : slot, width, &prepare, &capture_nodes, &bind, false});
+void Allocations::launch_graph(cudaStream_t s) const {
+    check(rt(state_->api->launch_graph(state_->exec.context, state_->graph.exec, s)),
+          "Launch decode graph");
 }
-
+void Allocations::discard_graph() {
+    ok(state_->drop_graph(state_->graph));
+}
+bool Allocations::replay_batch_graph(int w, const Fn& prep, const Fn& cap, const Pred& bind,
+                                     int slot) {
+    return state_->replay({slot < 0 ? w : slot, w, false, &prep, &cap, &bind});
+}
 void Allocations::reset_batch_graph(int slot) {
-    reset_graph_slot(slot);
+    if (slot >= 0 && slot < static_cast<int>(state_->slots.size()))
+        ok(state_->drop_graph(state_->slots[slot])), state_->slots[slot].disabled = false;
 }
-
-bool Allocations::replay_verification_graph(int slot, int rows,
-                                            const std::function<void()>& prepare,
-                                            const std::function<void()>& capture_nodes,
-                                            const std::function<bool()>& bind) {
-    return replay_graph_slot(
-        {batch_graph_slots + slot, rows, &prepare, &capture_nodes, &bind, true});
+bool Allocations::replay_verification_graph(int slot, int rows, const Fn& prep, const Fn& cap,
+                                            const Pred& bind) {
+    return state_->replay({batch_graph_slots + slot, rows, true, &prep, &cap, &bind});
 }
-
 void Allocations::reset_verification_graph(int slot) {
-    reset_graph_slot(batch_graph_slots + slot);
+    reset_batch_graph(batch_graph_slots + slot);
 }
-
-void Allocations::reset_graph_slot(int index) {
-    auto& batch = state_->batch_graphs.at(index);
-    state_->destroy_graph(batch.graph).raise();
-    batch.disabled = false;
-}
-
-bool Allocations::State::decline_graph(GraphSlot& slot, const GraphReplay& replay,
-                                       CleanupError rejected) {
-    const auto previous = cudaGetLastError();
-    if (previous != rejected.status && !capture_rejected(previous))
-        check(previous, "Check CUDA error before eager batch fallback");
-    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-    check(cudaStreamIsCapturing(stream, &capture_status), "Check batch capture ended");
-    if (capture_status != cudaStreamCaptureStatusNone)
-        rejected.raise();
-    check(synchronize(), "Drain stream before eager batch fallback");
-    destroy_graph(slot.graph).raise();
-    slot.disabled = true;
-    if (replay.target_verify)
-        verification_graph_incomplete = false;
-    std::cerr << "sglang decoder: " << rejected.operation << " at width " << replay.width << ": "
-              << cudaGetErrorString(rejected.status) << ", using eager "
-              << (replay.target_verify ? "target verification" : "batch decode") << '\n';
-    return false;
-}
-
-bool Allocations::State::build_graph(GraphSlot& slot, const GraphReplay& replay) {
-    check(cudaGetLastError(), "Check CUDA error before batch graph capture");
-    try {
-        (*replay.prepare)();
-    } catch (const CudaError& error) {
-        if (error.status == cudaErrorMemoryAllocation)
-            return decline_graph(slot, replay, {error.status, "Allocate batch graph scratch"});
-        throw;
-    }
-    if (replay.target_verify) {
-        if (!(*replay.bind)())
-            return false;
-        verification_graph_incomplete = true;
-    }
-    if (const auto recorded = capture_nodes(slot.graph, *replay.capture_nodes)) {
-        if (capture_rejected(recorded.status))
-            return decline_graph(slot, replay, recorded);
-        recorded.raise();
-    }
-    const auto built = instantiate_graph(slot.graph);
-    if (capture_rejected(built) || built == cudaErrorInvalidValue)
-        return decline_graph(slot, replay, {built, "Instantiate batch graph"});
-    check(built, "Instantiate batch graph");
-    destroy_capture(slot.graph).raise();
-    if (replay.target_verify)
-        verification_graph_incomplete = false;
-    return true;
-}
-
-bool Allocations::replay_graph_slot(const GraphReplay& replay) {
-    auto& slot = state_->batch_graphs.at(replay.index);
-    if (slot.disabled)
-        return false;
-    const bool needs_capture = slot.graph.executable == nullptr;
-    if (needs_capture && !state_->build_graph(slot, replay))
-        return false;
-    if ((!needs_capture || !replay.target_verify) && !(*replay.bind)())
-        return false;
-    check(cudaGetLastError(), "Check CUDA error before batch graph launch");
-    const auto launched = state_->launch(slot.graph, state_->stream);
-    if (replay.target_verify && launched != cudaSuccess) {
-        state_->verification_graph_incomplete = true;
-    } else if (launched == cudaErrorInvalidValue || launched == cudaErrorInvalidResourceHandle ||
-               launched == cudaErrorNotSupported) {
-        return state_->decline_graph(slot, replay, {launched, "Launch batch graph"});
-    }
-    check(launched, "Launch batch graph");
-    return true;
-}
-
 bool Allocations::verification_graph_failed() const {
-    return state_->verification_graph_incomplete || state_->uncertain_graph;
+    return state_->verify_incomplete;
 }
-
 void Allocations::reclaim_deferred() {
     State::reclaim(std::span{&state_->device, 1});
 }
-
-void reclaim_deferred_after_quiesce(std::span<const int> devices) {
-    Allocations::State::reclaim(devices, Fence::device);
+void reclaim_deferred_after_quiesce(std::span<const int> devs) {
+    Allocations::State::reclaim(devs, true);
 }
-
 void Allocations::open_stream(std::shared_ptr<const void> owners, unsigned int flags) {
-    if (state_->stream != nullptr)
-        throw std::logic_error("Decoder stream is already open");
+    auto& st = *state_;
+    if (st.stream != nullptr)
+        return;
+    const DeviceScope s(st.device);
     void* native = nullptr;
-    check(static_cast<cudaError_t>(state_->api->create_stream(state_->execution.context, flags,
-                                                              &state_->owner_stream, &native)),
-          "Create decoder stream");
-    state_->stream = static_cast<cudaStream_t>(native);
-    state_->owners = std::move(owners);
+    check(rt(st.api->create_stream(st.exec.context, flags, &st.owner_stream, &native)),
+          "Create decoder CUDA stream");
+    st.stream = static_cast<cudaStream_t>(native), st.owners = std::move(owners);
 }
-
 void Allocations::retain_stream_owner(std::shared_ptr<const void> owner) {
     state_->owners = std::move(owner);
 }
-
 void Allocations::close_stream() {
-    std::shared_ptr<const void> drained_owners;
-    state_->close_stream(drained_owners, Fence::stream).raise();
+    ok(state_->close_stream(nullptr, false));
 }
-
 void Allocations::close_stream_after_quiesce() {
-    std::shared_ptr<const void> drained_owners;
-    state_->close_stream(drained_owners, Fence::device).raise();
+    ok(state_->close_stream(nullptr, true));
 }
-
 void Allocations::close() {
-    std::shared_ptr<const void> drained_owners;
-    state_->release(drained_owners).raise();
+    ok(state_->release());
 }
-
 void Allocations::recycle_after_completion() {
-    auto& state = *state_;
-    if ((state.cache == nullptr) || (state.stream != nullptr)) {
-        close();
-        return;
+    auto& st = *state_;
+    if (st.cache == nullptr || st.stream != nullptr)
+        throw std::logic_error("Request cache recycle requires a closed stream");
+    auto& dst = *st.cache->state_;
+    for (; !st.blocks.empty(); st.blocks.pop_back()) {
+        const auto b = st.blocks.back();
+        if (st.cache->reusable_ && dst.blocks.size() < kCacheBlocks &&
+            b.bytes <= kCacheBytes - dst.bytes)
+            dst.blocks.push_back(b), dst.bytes += b.bytes;
+        else
+            st.arena->release(b.ptr);
+        st.bytes -= b.bytes;
     }
-    if (!state.uncertain && !state.terminal) {
-        state.cache->release_blocks(state, true);
-    }
-    std::shared_ptr<const void> drained_owners;
-    const auto error = state.release(drained_owners);
-    if (error && state.owns_cuda()) {
-        state.reset_stream_storage();
-        state.cache->quarantine(state);
-    }
-    finish_retired_cleanup(error);
+    const auto err = st.release();
+    if (err.s != cudaSuccess && st.owns_cuda())
+        st.quarantine_cache();
+    finish_retired(err);
 }
-
-void Allocations::discard_graph() {
-    state_->destroy_graph(state_->graph).raise();
+void Allocations::free_block(void* ptr, std::size_t n) {
+    auto& st = *state_;
+    const auto it = std::ranges::find_if(st.blocks, [ptr](const auto& b) { return b.ptr == ptr; });
+    if (it == st.blocks.end() || it->bytes != n)
+        throw std::invalid_argument("Unknown CUDA allocation release");
+    st.arena->release(ptr), st.bytes -= it->bytes, *it = st.blocks.back(), st.blocks.pop_back();
 }
-
-void Allocations::free_block(void* pointer, std::size_t bytes) {
-    auto& blocks = state_->blocks;
-    const auto block =
-        std::find_if(blocks.begin(), blocks.end(),
-                     [pointer](const DeviceBlock& block) { return block.pointer == pointer; });
-    if (block == blocks.end() || block->bytes != bytes) {
-        throw std::logic_error("Unknown decoder allocation");
-    }
-    state_->arena->release(pointer);
-    blocks.erase(block);
-    state_->bytes -= bytes;
+void copy_cuda_async(void* dst, const void* src, std::size_t n, cudaMemcpyKind k, cudaStream_t s,
+                     const char* op) {
+    check(cudaMemcpyAsync(dst, src, n, k, s), op);
 }
-
-void* Allocations::allocate_bytes(std::size_t bytes, bool cache_storage) {
-    if (bytes == 0)
-        return nullptr;
-    if (bytes > std::numeric_limits<std::size_t>::max() - state_->bytes) {
-        throw std::overflow_error("CUDA allocation total overflow");
-    }
-    auto& blocks = state_->blocks;
-    blocks.push_back({nullptr, bytes, cache_storage});
-    auto& pointer = blocks.back().pointer;
-    auto* cache = state_->cache;
-    if (cache != nullptr)
-        pointer = cache->take(bytes, cache_storage);
-    const auto allocate = [&] {
-        return cache_storage ? state_->arena->allocate_cache(bytes)
-                             : state_->arena->allocate(bytes);
-    };
-    try {
-        if (pointer == nullptr) {
-            try {
-                pointer = allocate();
-            } catch (const CudaError& error) {
-                if (error.status != cudaErrorMemoryAllocation || cache == nullptr ||
-                    (cache->bytes() == 0 && cache->pending_bytes() == 0)) {
-                    throw;
-                }
-                cache->clear();
-                pointer = allocate();
-            }
-        }
-    } catch (...) {
-        blocks.pop_back();
-        throw;
-    }
-    state_->bytes += bytes;
-    return pointer;
+void zero_cuda_async(void* dst, std::size_t n, cudaStream_t s, const char* op) {
+    check(cudaMemsetAsync(dst, 0, n, s), op);
 }
+void synchronize_cuda(cudaStream_t s, const char* op) {
+    check(cudaStreamSynchronize(s), op);
 }
-
-namespace sglang::decoder {
-
-void copy_cuda_async(void* destination, const void* source, std::size_t bytes, cudaMemcpyKind kind,
-                     cudaStream_t stream, const char* operation) {
-    check(cudaMemcpyAsync(destination, source, bytes, kind, stream), operation);
+void* Allocations::allocate_elements(std::size_t count, std::size_t elem) {
+    return state_->alloc(count, elem, false);
 }
-
-void zero_cuda_async(void* destination, std::size_t bytes, cudaStream_t stream,
-                     const char* operation) {
-    check(cudaMemsetAsync(destination, 0, bytes, stream), operation);
+template <typename T> T* Allocations::allocate(std::size_t count) {
+    return static_cast<T*>(allocate_elements(count, sizeof(T)));
 }
-
-void synchronize_cuda(cudaStream_t stream, const char* operation) {
-    const auto binding = current_cuda_execution();
-    const auto& api = cuda_execution_api(binding);
-    check(static_cast<cudaError_t>(api.synchronize_stream(binding.context, stream)), operation);
-}
-
-void* Allocations::allocate_elements(std::size_t count, std::size_t element_size) {
-    if (element_size == 0 || count > std::numeric_limits<std::size_t>::max() / element_size) {
-        throw std::overflow_error("CUDA allocation size overflow");
-    }
-    return allocate_bytes(count * element_size, false);
-}
-
-void* Allocations::allocate_cache_elements(std::size_t count, std::size_t element_size) {
-    if (element_size == 0 || count > std::numeric_limits<std::size_t>::max() / element_size) {
-        throw std::overflow_error("CUDA cache allocation size overflow");
-    }
-    return allocate_bytes(count * element_size, true);
-}
-
-template <typename Element> Element* Allocations::allocate(std::size_t count) {
-    return static_cast<Element*>(allocate_elements(count, sizeof(Element)));
-}
-
 template __nv_bfloat16* Allocations::allocate<__nv_bfloat16>(std::size_t);
 template float* Allocations::allocate<float>(std::size_t);
 template int* Allocations::allocate<int>(std::size_t);
 template std::uint8_t* Allocations::allocate<std::uint8_t>(std::size_t);
 template std::uint32_t* Allocations::allocate<std::uint32_t>(std::size_t);
 template std::byte* Allocations::allocate<std::byte>(std::size_t);
-
-template <typename Element> Element* Allocations::allocate_cache(std::size_t count) {
-    return static_cast<Element*>(allocate_cache_elements(count, sizeof(Element)));
+template <typename T> T* Allocations::allocate_cache(std::size_t count) {
+    return static_cast<T*>(state_->alloc(count, sizeof(T), true));
 }
-
 template __nv_bfloat16* Allocations::allocate_cache<__nv_bfloat16>(std::size_t);
 template float* Allocations::allocate_cache<float>(std::size_t);
 template std::uint8_t* Allocations::allocate_cache<std::uint8_t>(std::size_t);

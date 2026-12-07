@@ -7,7 +7,6 @@
 
 #include <cstddef>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -15,17 +14,16 @@
 namespace sglang::decoder {
 
 class DeviceArena;
-void check(cudaError_t status, const char* operation);
+void check(cudaError_t s, const char* op);
 struct CudaError : std::runtime_error {
-    CudaError(cudaError_t status, const char* operation);
-    static cudaError_t from_driver(CUresult status) noexcept;
-    static bool terminal(cudaError_t error);
+    CudaError(cudaError_t s, const char* op);
+    static cudaError_t from_driver(CUresult s) noexcept;
+    static bool terminal(cudaError_t e);
     cudaError_t status;
 };
-
 class CudaExecutionScope {
   public:
-    explicit CudaExecutionScope(const SglangCapabilityV1& binding);
+    explicit CudaExecutionScope(const SglangCapabilityV1& b);
     ~CudaExecutionScope();
     CudaExecutionScope(const CudaExecutionScope&) = delete;
     CudaExecutionScope& operator=(const CudaExecutionScope&) = delete;
@@ -35,83 +33,61 @@ class CudaExecutionScope {
   private:
     SglangCapabilityV1 previous_;
 };
-
 SglangCapabilityV1 current_cuda_execution() noexcept;
-bool valid_cuda_execution(const SglangCapabilityV1& binding) noexcept;
-const SglangCudaExecutionV1& cuda_execution_api(const SglangCapabilityV1& binding);
-void quiesce_cuda_device(int device);
-
+const SglangCudaExecutionV1& cuda_execution_api(const SglangCapabilityV1& b);
+void quiesce_cuda_device(int dev);
 std::size_t available_device_bytes();
-
-void copy_cuda_async(void* destination, const void* source, std::size_t bytes, cudaMemcpyKind kind,
-                     cudaStream_t stream, const char* operation);
-
-void zero_cuda_async(void* destination, std::size_t bytes, cudaStream_t stream,
-                     const char* operation);
-
-void synchronize_cuda(cudaStream_t stream, const char* operation);
-
+void copy_cuda_async(void* dst, const void* src, std::size_t n, cudaMemcpyKind k, cudaStream_t s,
+                     const char* op);
+void zero_cuda_async(void* dst, std::size_t n, cudaStream_t s, const char* op);
+void synchronize_cuda(cudaStream_t s, const char* op);
+void reclaim_deferred_after_quiesce(std::span<const int> devs);
 class DeviceScope {
   public:
-    explicit DeviceScope(int device);
+    explicit DeviceScope(int dev);
     ~DeviceScope();
     DeviceScope(const DeviceScope&) = delete;
     DeviceScope& operator=(const DeviceScope&) = delete;
     DeviceScope(DeviceScope&&) = delete;
     DeviceScope& operator=(DeviceScope&&) = delete;
-
     void restore();
 
   private:
-    int previous_;
-    bool changed_;
+    int previous_{0};
+    bool changed_{false};
 };
-
-struct DeviceBlock {
-    void* pointer;
-    std::size_t bytes;
-    bool cache_storage = false;
-};
-
 class RequestBlockCache;
-class RetiredBlockReclaimer;
-
 class Allocations {
   public:
-    explicit Allocations(int device, RequestBlockCache* cache = nullptr);
+    using Fn = std::function<void()>;
+    using Pred = std::function<bool()>;
+    struct PinnedReadbackOperations {
+        const char* allocate;
+        const char* release;
+    };
+    static constexpr int batch_graph_slots = 16, verification_graph_slots = 16;
+
+    explicit Allocations(int dev, RequestBlockCache* cache = nullptr);
     ~Allocations();
     Allocations(const Allocations&) = delete;
     Allocations& operator=(const Allocations&) = delete;
     Allocations(Allocations&&) = delete;
     Allocations& operator=(Allocations&&) = delete;
-
-    template <typename Element> Element* allocate(std::size_t count);
-
-    template <typename Element> Element* allocate_cache(std::size_t count);
-
-    void* allocate_elements(std::size_t count, std::size_t element_size);
-    void* allocate_cache_elements(std::size_t count, std::size_t element_size);
+    template <typename T> T* allocate(std::size_t count);
+    template <typename T> T* allocate_cache(std::size_t count);
+    void* allocate_elements(std::size_t count, std::size_t elem);
     std::size_t bytes() const;
-    struct PinnedReadbackOperations {
-        const char* allocate;
-        const char* release;
-    };
-    void* prepare_pinned_readback(std::size_t bytes, const PinnedReadbackOperations& operations);
+    void* prepare_pinned_readback(std::size_t n, const PinnedReadbackOperations& ops);
     cudaStream_t stream() const;
     const SglangCudaGraphExecV1* graph() const;
-    void capture_graph(const std::function<void()>& enqueue);
-    void launch_graph(cudaStream_t stream) const;
+    void capture_graph(const Fn& enqueue);
+    void launch_graph(cudaStream_t s) const;
     void discard_graph();
-    void free_block(void* pointer, std::size_t bytes);
-    static constexpr int batch_graph_slots = 16;
-    bool replay_batch_graph(int width, const std::function<void()>& prepare,
-                            const std::function<void()>& capture, const std::function<bool()>& bind,
-                            int slot = -1);
+    void free_block(void* ptr, std::size_t n);
+    bool replay_batch_graph(int w, const Fn& prep, const Fn& cap, const Pred& bind, int slot = -1);
     void reset_batch_graph(int slot);
-    static constexpr int verification_graph_slots = 16;
-    bool replay_verification_graph(int slot, int rows, const std::function<void()>& prepare,
-                                   const std::function<void()>& capture,
-                                   const std::function<bool()>& bind);
+    bool replay_verification_graph(int slot, int rows, const Fn& prep, const Fn& cap,
+                                   const Pred& bind);
     void reset_verification_graph(int slot);
     bool verification_graph_failed() const;
     void reclaim_deferred();
@@ -130,32 +106,23 @@ class Allocations {
         void (*reset)(void*) noexcept;
         void (*destroy)(void*) noexcept;
     };
-    Allocations(int device, RequestBlockCache* cache, const StreamStorage& storage);
+    Allocations(int dev, RequestBlockCache* cache, const StreamStorage& s);
     void* stream_storage() noexcept;
 
   private:
     friend class RequestBlockCache;
-    friend void reclaim_deferred_after_quiesce(std::span<const int> devices);
     struct State;
-    void* allocate_bytes(std::size_t bytes, bool cache_storage);
-    struct GraphReplay;
-    bool replay_graph_slot(const GraphReplay& replay);
-    void reset_graph_slot(int index);
-
     std::unique_ptr<State> state_;
+    friend void reclaim_deferred_after_quiesce(std::span<const int> devs);
 };
-
-void reclaim_deferred_after_quiesce(std::span<const int> devices);
-
 class RequestBlockCache {
   public:
-    explicit RequestBlockCache(int device, bool resident = false);
+    explicit RequestBlockCache(int dev, bool resident = true);
     ~RequestBlockCache();
     RequestBlockCache(const RequestBlockCache&) = delete;
     RequestBlockCache& operator=(const RequestBlockCache&) = delete;
     RequestBlockCache(RequestBlockCache&&) = delete;
     RequestBlockCache& operator=(RequestBlockCache&&) = delete;
-
     std::size_t bytes() const;
     std::size_t unavailable_bytes() const;
     std::size_t pending_bytes() const;
@@ -165,37 +132,9 @@ class RequestBlockCache {
 
   private:
     friend class Allocations;
-    bool accepts(int device) const;
-    void* take(std::size_t bytes, bool cache_storage);
-    bool retain(const DeviceBlock& block);
-    void quarantine(Allocations::State& state);
-
-    void release_blocks(Allocations::State& state, bool keep);
     std::unique_ptr<Allocations::State> state_;
-    std::unique_ptr<RetiredBlockReclaimer> reclaimer_;
-    std::size_t quarantined_bytes_ = 0;
     bool reusable_;
-};
-
-class RetiredBlockReclaimer {
-  public:
-    static constexpr std::size_t byte_limit = 3ULL * 1024 * 1024 * 1024;
-    static constexpr std::size_t block_limit = 1024;
-
-    static std::unique_ptr<RetiredBlockReclaimer> create(int device);
-    ~RetiredBlockReclaimer();
-    RetiredBlockReclaimer(const RetiredBlockReclaimer&) = delete;
-    RetiredBlockReclaimer& operator=(const RetiredBlockReclaimer&) = delete;
-    RetiredBlockReclaimer(RetiredBlockReclaimer&&) = delete;
-    RetiredBlockReclaimer& operator=(RetiredBlockReclaimer&&) = delete;
-    bool submit(const DeviceBlock& block);
-    std::size_t pending_bytes() const;
-    void drain();
-
-  private:
-    struct State;
-    explicit RetiredBlockReclaimer(std::shared_ptr<DeviceArena> arena);
-    std::unique_ptr<State> state_;
+    std::size_t quarantined_bytes_ = 0;
 };
 
 }

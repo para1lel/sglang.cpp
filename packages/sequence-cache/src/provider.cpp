@@ -226,37 +226,6 @@ const SglangSequenceCacheV1* api_table() {
     p.slab_copy_tail = slab_copy_tail_cb;
     return make_api(p);
 }
-#ifndef SGLANG_SEQUENCE_CACHE_BUILTIN
-constexpr SglangCapabilitySpecV1 capabilities[]{
-    {SGLANG_SEQUENCE_CACHE_CAPABILITY, SGLANG_SEQUENCE_CACHE_VERSION},
-};
-    #ifdef SGLANG_SEQUENCE_CACHE_CUDA
-constexpr SglangDependencyV1 cuda_deps[]{{"sglang.execution.cuda", "^2.0.0"}};
-constexpr const SglangDependencyV1* dependencies = cuda_deps;
-constexpr U dependency_count = std::size(cuda_deps);
-    #else
-constexpr const SglangDependencyV1* dependencies = nullptr;
-constexpr U dependency_count = 0;
-    #endif
-constexpr SglangPluginV1 descriptor(
-    SGLANG_PLUGIN_ABI_V1, sizeof(SglangPluginV1), "sequence-cache", "2.0.0", capabilities, 1,
-    dependencies, dependency_count,
-    [](const SglangHostV1*, const SglangPluginArgsV1*, void** instance, Err* err) {
-        return guard(err, [&] { *instance = new Provider(); });
-    },
-    [](void* instance, Err* err) {
-        auto* p = static_cast<Provider*>(instance);
-        return p->live.load(std::memory_order_acquire) != 0
-                   ? failure(err, "Sequence-cache provider still has live handles")
-                   : (p->parked.reset(), delete p, 0);
-    },
-    [](void* instance, const char* name, SglangCapabilityV1* out, Err* err) {
-        if (!name || std::strcmp(name, SGLANG_SEQUENCE_CACHE_CAPABILITY) != 0)
-            return failure(err, "Unknown sequence-cache capability");
-        return *out = {api_table(), instance}, 0;
-    },
-    nullptr, nullptr);
-#endif
 }
 ProviderRef::ProviderRef(Provider& p) : provider(p) {
     provider.live.fetch_add(1, std::memory_order_relaxed);
@@ -448,15 +417,8 @@ void PrefixSlab::quarantine() noexcept {
     for (const auto& r : ranks)
         r.memory.api.quarantine(r.memory.owner.get());
 }
-#ifdef SGLANG_SEQUENCE_CACHE_BUILTIN
 SglangCapabilityV1 builtin() {
     static Provider provider;
     return {api_table(), &provider};
 }
-#endif
 }
-#ifndef SGLANG_SEQUENCE_CACHE_BUILTIN
-extern "C" const SglangPluginV1* sglang_plugin_v1() {
-    return &sglang::cache::descriptor;
-}
-#endif

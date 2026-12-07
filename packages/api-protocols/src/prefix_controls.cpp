@@ -301,7 +301,7 @@ Val parse_ctrl(const Req& r, bool empty_only = false) {
         req(b.object() != nullptr && b.object()->empty(), "Expected an empty JSON control object");
     return b;
 }
-bool serve_profile(const Socket& c, const Bsvc& svc, const Req& r, bool start) {
+bool serve_profile(const Socket& c, Bsvc& svc, const Req& r, bool start) {
     if (start) {
         const auto b = parse_ctrl(r);
         const auto* o = b.object();

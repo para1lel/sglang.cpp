@@ -543,8 +543,7 @@ bool serve_responses_state(RSt& st, const Socket& c, const Req& rq) {
     }
     return true;
 }
-void complete_responses(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body,
-                        RSt& store) {
+void complete_responses(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body, RSt& store) {
     try {
         const auto env = parse_req(body, store, tok.get());
         auto rq = parse_chat_request(env.chat, tok,

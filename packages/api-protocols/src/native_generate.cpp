@@ -1,5 +1,4 @@
 #include "sglang/server/endpoints.h"
-#include "sglang/server/tokenization_validation.h"
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -428,7 +427,7 @@ Vec<BatchPrompt> build_ol_items(const Tok& tok, OlReq& q, BatchRequestId& id) {
             static_cast<int>(tok.get().context_limit() - items[0].prompt.size());
     return items[0].request_id = &id, items;
 }
-bool complete_ollama(const Socket& c, const Bsvc& svc, Opt<int> slot, const Tok& tok, OlReq& q,
+bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, OlReq& q,
                      BatchRequestId& id) {
     EventStream s(c, EventStream::Format::ndjson);
     if (disconnected(c))
@@ -521,7 +520,7 @@ struct NativeGenerate {
             guard.reset();
         }
     };
-    const Bsvc* svc;
+    Bsvc* svc;
     const Tok* tok;
     bool ollama_root;
     std::array<Path, 5> op;
@@ -530,7 +529,7 @@ struct NativeGenerate {
     U64 next_id = 1;
     std::map<Str, std::shared_ptr<Session>, std::less<>> sessions;
     Sz stok = 0;
-    NativeGenerate(const Bsvc& s, const Tok& t)
+    NativeGenerate(Bsvc& s, const Tok& t)
         : svc(&s), tok(&t), ollama_root(std::getenv("SGLANG_OLLAMA_ROOT_ROUTE") != nullptr),
           op(arr(Path(renv("SGLANG_OLLAMA_ROOT_ROUTE", "/")),
                  Path(renv("SGLANG_OLLAMA_CHAT_ROUTE", "/api/chat")),
@@ -671,7 +670,7 @@ bool abort_gen(EventStream& s, const Socket& c, const GenerateInput& in,
             return false;
     return s.write("[DONE]") && s.end();
 }
-bool complete_generate(const Socket& c, const Bsvc& svc, Opt<int> slot, const Tok& tok,
+bool complete_generate(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok,
                        const GenerateInput& in, Vec<BatchPrompt>& items, const RidVec& rids,
                        NativeGenerate::STurn* turn) {
     EventStream s(c);
@@ -732,7 +731,7 @@ int ol_gen(NGen& d, const Socket& c, const Req& r, bool chat, Opt<QueuedGenerate
     return 2;
 }
 }
-std::shared_ptr<NGen> make_native_generate(const Bsvc& svc, const Tok& tok) {
+std::shared_ptr<NGen> make_native_generate(Bsvc& svc, const Tok& tok) {
     return std::make_shared<NGen>(svc, tok);
 }
 QueuedGenerate ng_prepare(NGen& ng, Sv body) {

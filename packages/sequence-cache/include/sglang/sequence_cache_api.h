@@ -1,8 +1,6 @@
 #ifndef SGLANG_SEQUENCE_CACHE_API_H
 #define SGLANG_SEQUENCE_CACHE_API_H
-
 #include "sglang/core/plugin_api.h"
-
 #ifdef __cplusplus
 inline constexpr char SGLANG_SEQUENCE_CACHE_CAPABILITY[] = "sglang.sequence-cache";
 inline constexpr char SGLANG_SEQUENCE_CACHE_VERSION[] = "2.0.0";
@@ -16,12 +14,10 @@ inline constexpr int SGLANG_SEQUENCE_CACHE_GDN_CHECKPOINT_TOKENS = 64;
     #define SGLANG_SEQUENCE_CACHE_RETENTION_LIMIT 12
     #define SGLANG_SEQUENCE_CACHE_GDN_CHECKPOINT_TOKENS 64
 #endif
-
 struct SglangCacheKeysV1;
 struct SglangCachePoolV1;
 struct SglangCacheSlabV1;
 struct SglangCacheLeaseV1;
-
 #ifndef __cplusplus
 typedef struct SglangCacheKeysV1 SglangCacheKeysV1;
 typedef struct SglangCachePoolV1 SglangCachePoolV1;
@@ -45,7 +41,6 @@ typedef struct SglangCacheSlabViewV1 SglangCacheSlabViewV1;
 typedef struct SglangCachePoolStatsV1 SglangCachePoolStatsV1;
 typedef struct SglangSequenceCacheV1 SglangSequenceCacheV1;
 #endif
-
 #ifdef __cplusplus
 inline constexpr int SGLANG_CACHE_ERROR = -1;
 inline constexpr int SGLANG_CACHE_CAPACITY = -2;
@@ -59,19 +54,16 @@ enum {
     SGLANG_CACHE_LOAN_ERROR = -4,
 };
 #endif
-
 struct SglangCacheRefV1 {
     void* context;
     void (*retain)(void* context);
     void (*release)(void* context);
 };
-
 struct SglangCacheIdentityV1 {
     SglangStringV1 semantics;
     SglangStringV1 layout;
     uint64_t storage_owner;
 };
-
 #ifdef __cplusplus
 using SglangCacheCompatibilityV1 = int32_t;
 inline constexpr SglangCacheCompatibilityV1 SGLANG_CACHE_REBUILD = 0;
@@ -87,14 +79,12 @@ enum {
     SGLANG_CACHE_DECLINED = 2,
 };
 #endif
-
 struct SglangCacheKeyRowV1 {
     int32_t token;
     int32_t position[3];
     int32_t feature_row;
     SglangStringV1 media_identity;
 };
-
 struct SglangCacheKeysInitV1 {
     SglangStringV1 domain;
     int32_t world_size;
@@ -108,7 +98,6 @@ struct SglangCacheKeysInitV1 {
     int32_t token_count;
     int32_t next_position;
 };
-
 struct SglangCacheMemoryV1 {
     SglangCacheRefV1 owner;
     int (*available)(void* context, uint64_t* bytes, SglangErrorV1* error);
@@ -118,21 +107,18 @@ struct SglangCacheMemoryV1 {
     int (*copy)(void* context, void* to, size_t to_pitch, const void* from, size_t from_pitch,
                 size_t width, size_t height, void* stream, SglangErrorV1* error);
 };
-
 #ifdef __cplusplus
 using SglangCacheLoanEvictV1 = void (*)(void* cache, size_t rank, const void* address,
                                         size_t bytes);
 #else
 typedef void (*SglangCacheLoanEvictV1)(void* cache, size_t rank, const void* address, size_t bytes);
 #endif
-
 struct SglangCacheLoanCopyRankV1 {
     void* destinations[4];
     const void* sources[4];
     size_t bytes[4];
     void* stream;
 };
-
 struct SglangCacheLoanMemoryV1 {
     uint32_t struct_size;
     SglangCacheRefV1 owner;
@@ -147,12 +133,10 @@ struct SglangCacheLoanMemoryV1 {
     uint64_t storage_owners[SGLANG_SEQUENCE_CACHE_MAX_RANKS];
     size_t rank_count;
 };
-
 struct SglangCacheLoanRestoreRankV1 {
     void* planes[4];
     void* stream;
 };
-
 struct SglangCachePoolRankV1 {
     SglangCacheMemoryV1 memory;
     size_t checkpoint_bytes[4];
@@ -160,7 +144,6 @@ struct SglangCachePoolRankV1 {
     int32_t device;
     int32_t kv_heads;
 };
-
 struct SglangCachePoolOptionsV1 {
     SglangCacheIdentityV1 identity;
     const SglangCachePoolRankV1* ranks;
@@ -173,18 +156,15 @@ struct SglangCachePoolOptionsV1 {
     int32_t max_tokens;
     int32_t target_layers;
 };
-
 struct SglangCachePageV1 {
     const int32_t* id;
     SglangCacheLeaseV1* lease;
 };
-
 struct SglangCacheCheckpointV1 {
     void* data;
     size_t bytes[4];
     SglangCacheLeaseV1* lease;
 };
-
 struct SglangCacheResidentV1 {
     const SglangCachePageV1* gqa;
     size_t gqa_count;
@@ -198,14 +178,12 @@ struct SglangCacheResidentV1 {
     int32_t gqa_private_from;
     int32_t draft_private_from;
 };
-
 struct SglangCachePageRangeV1 {
     const SglangCachePageV1* pages;
     size_t page_count;
     int32_t begin;
     int32_t end;
 };
-
 struct SglangCacheSlabViewV1 {
     uint8_t* key_payload;
     uint8_t* value_payload;
@@ -214,7 +192,6 @@ struct SglangCacheSlabViewV1 {
     int32_t page_count;
     int32_t kv_heads;
 };
-
 struct SglangCachePoolStatsV1 {
     size_t device_bytes;
     size_t draft_device_bytes;
@@ -229,37 +206,31 @@ struct SglangCachePoolStatsV1 {
     uint64_t gdn_resident_tokens;
     uint64_t evictions;
 };
-
 #ifdef __cplusplus
 using SglangCacheResidentResultV1 = void (*)(void* context, const SglangCacheResidentV1* result);
 #else
 typedef void (*SglangCacheResidentResultV1)(void* context, const SglangCacheResidentV1* result);
 #endif
-
 #ifndef __cplusplus
 typedef struct SglangCacheCheckpointQueryV1 SglangCacheCheckpointQueryV1;
 typedef struct SglangCacheHitV1 SglangCacheHitV1;
 typedef struct SglangCachePageRequestV1 SglangCachePageRequestV1;
 #endif
-
 struct SglangCacheCheckpointQueryV1 {
     const SglangCacheKeysV1* const* keys;
     size_t count;
     int32_t maximum;
     int32_t exact;
 };
-
 struct SglangCacheHitV1 {
     int32_t gqa;
     int32_t matched_gdn;
     int32_t resident_gdn;
 };
-
 struct SglangCachePageRequestV1 {
     int32_t capacity;
     int32_t draft;
 };
-
 struct SglangSequenceCacheV1 {
     uint32_t struct_size;
     SglangCacheCompatibilityV1 (*compatibility)(const SglangCacheIdentityV1* previous,
@@ -316,5 +287,9 @@ struct SglangSequenceCacheV1 {
                                         const SglangCacheLoanRestoreRankV1* ranks, int32_t* end,
                                         SglangErrorV1* error);
 };
-
+#ifdef __cplusplus
+namespace sglang::cache {
+SglangCapabilityV1 builtin();
+}
+#endif
 #endif

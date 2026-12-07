@@ -1,4 +1,3 @@
-#include "sglang/server/anthropic_count.h"
 #include "sglang/server/endpoints.h"
 
 #include <deque>
@@ -569,7 +568,7 @@ bool handle_batch_out(TextResponse& rp, Sz& cnt, Str& fin_slot, const Dres& res,
     u.o += cnt, u.c += (i == 0U || r.choices == 1U) ? res.cached_prompt_tokens : 0U, last = i;
     return r.stream ? rp.write_ch(*fin) : ((fin_slot = std::move(*fin)), true);
 }
-void complete_openai(const Socket& c, TextCompletionRequest comp, const Tok& tok, const Bsvc& svc,
+void complete_openai(const Socket& c, TextCompletionRequest comp, const Tok& tok, Bsvc& svc,
                      int slot) {
     const auto& r = comp.request;
     req(r.data_parallel_rank < svc.config().dp_size,
@@ -637,8 +636,7 @@ void handle_text_err(const Socket& c, EventStream& st, TextResponse& rp, bool bg
         completion_failure(st, err);
     }
 }
-void complete_chat_req(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body,
-                       bool ant) {
+void complete_chat_req(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body, bool ant) {
     svc.rethrow_failure();
     if (disconnected(c))
         return;
@@ -712,8 +710,7 @@ const char* completion_reason(const Dopt& opt, const Dres& res, bool matched_sto
     throw std::logic_error(budget_len ? "Decoder returned an inconsistent /generate result"
                                       : "Decoder returned an inconsistent completion");
 }
-void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, const Bsvc& svc,
-                   int slot) {
+void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& svc, int slot) {
     if (disconnected(c))
         return;
     req(r.data_parallel_rank < svc.config().dp_size,
@@ -749,7 +746,7 @@ void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, const 
         handle_text_err(c, st, rp, bg, err);
     }
 }
-void complete_api(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body, int mode) {
+void complete_api(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body, int mode) {
     if (mode == 1) {
         complete_chat_req(c, svc, slot, tok, body, false);
         return;

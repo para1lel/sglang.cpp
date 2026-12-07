@@ -25,7 +25,7 @@
 namespace sglang::server {
 namespace {
 using namespace std::chrono_literals;
-using Clock = SchedulerEngine::Clock;
+using Clock = BatchService::Clock;
 using U64 = std::uint64_t;
 using Sz = std::size_t;
 using Lock = std::scoped_lock<std::mutex>;
@@ -232,11 +232,7 @@ struct DepWave {
     std::array<int, kR> rows{};
     int width = 0, pre = 0, dec = 0;
 };
-struct DepEngine final : SchedulerEngine {
-    DepEngine(const DepEngine&) = delete;
-    DepEngine& operator=(const DepEngine&) = delete;
-    DepEngine(DepEngine&&) = delete;
-    DepEngine& operator=(DepEngine&&) = delete;
+struct DepEngine final : BatchService {
     SchedulerProviders prov;
     const SchedulerOptions opt;
     std::array<DepRank, kR> ranks{};
@@ -257,6 +253,10 @@ struct DepEngine final : SchedulerEngine {
         const Lock lk(mu);
         closing = true, cv.notify_all();
     }
+    DepEngine(const DepEngine&) = delete;
+    DepEngine& operator=(const DepEngine&) = delete;
+    DepEngine(DepEngine&&) = delete;
+    DepEngine& operator=(DepEngine&&) = delete;
     void fail(const std::exception_ptr& e) {
         fail_err = e;
         for (auto& r : ranks) {
@@ -701,8 +701,8 @@ struct DepEngine final : SchedulerEngine {
             done = true, ++comp;
         return true;
     }
-    bool generate(int slot, std::vector<BatchPrompt>& prompts, const Ticket& tk,
-                  const EngineCallbacks& cb) override {
+    bool run_engine(int slot, std::vector<BatchPrompt>& prompts, const Ticket& tk,
+                    const EngineCallbacks& cb) override {
         (void)slot;
         (void)prompts;
         const auto& t = *static_cast<const DepTicket*>(tk.get());
@@ -741,7 +741,7 @@ struct DepEngine final : SchedulerEngine {
         const Lock lk(mu);
         remove_waiters(), cv.notify_all();
     }
-    void quiesce() override {
+    void quiesce_engine() override {
         ULock lk(mu);
         cv.wait(lk, [&] { return fail_err || idle(); });
     }
@@ -832,9 +832,8 @@ struct DepEngine final : SchedulerEngine {
     }
 };
 }
-std::unique_ptr<SchedulerEngine> make_dep_engine(SchedulerProviders p, const SchedulerOptions& o) {
+std::unique_ptr<BatchService> make_dep_engine(SchedulerProviders p, const SchedulerOptions& o) {
     auto e = std::make_unique<DepEngine>(p, o);
-    e->rethrow_failure();
-    return e;
+    return e->rethrow_failure(), std::move(e);
 }
 }

@@ -75,13 +75,16 @@ target_end()
 
 includes("core")
 
-local packages = {"telemetry", "service-control", "http-transport"}
+local static_packages = {"telemetry", "service-control", "http-transport"}
+local plugin_packages = {}
 if qwen and deepseek then
     raise("--deepseek-v41=y requires --qwen=n")
 end
 if qwen or deepseek then
     includes("core/cuda_rules.lua")
     includes("core/cutlass.lua")
+    table.join2(static_packages, {"sequence-cache", "generation-scheduler", "api-tokenization",
+                                  "api-protocols"})
 end
 if qwen then
     if not prefix then
@@ -92,29 +95,31 @@ if qwen then
     includes("packages/ops-qwen-attention", "packages/ops-qwen",
              "packages/model-qwen-vision", "packages/model-qwen-sampling",
              "packages/model-qwen-decoder")
-    table.join2(packages, {"execution-cuda", "parallel-runtime", "sequence-cache",
-                          "model-qwen", "generation-scheduler", "api-tokenization",
-                          "api-protocols"})
+    table.join2(plugin_packages, {"execution-cuda", "parallel-runtime", "model-qwen"})
 elseif deepseek then
     includes("packages/model-qwen")
-    table.join2(packages, {"execution-cuda", "parallel-runtime", "sequence-cache",
-                          "generation-scheduler", "api-tokenization", "api-protocols",
-                          "ops-deepseek-v41", "model-deepseek-v41"})
+    table.join2(plugin_packages, {"execution-cuda", "parallel-runtime",
+                                  "ops-deepseek-v41", "model-deepseek-v41"})
 end
 
-local providers = {}
-for _, package in ipairs(packages) do
+for _, package in ipairs(static_packages) do
     includes(path.join("packages", package))
-    table.insert(providers, "sglang-" .. package)
+end
+local plugins = {}
+for _, package in ipairs(plugin_packages) do
+    includes(path.join("packages", package))
+    table.insert(plugins, "sglang-" .. package)
 end
 
 target("sglang-server")
     set_kind("binary")
     set_targetdir("$(builddir)/bin")
-    add_deps("sglang_runtime")
-    add_deps(providers, {inherit = false})
+    add_deps("sglang_runtime",
+             (qwen or deepseek) and "sglang-api-protocols" or "sglang-http-transport")
+    if #plugins > 0 then
+        add_deps(plugins, {inherit = false})
+    end
     add_rules("sglang.composition")
     set_values("sglang.composition.manifest", "runtime.json")
-    set_values("sglang.composition.coordinator", "service-control")
     add_files("core/src/main.cpp")
 target_end()

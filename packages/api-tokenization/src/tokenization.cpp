@@ -1,11 +1,8 @@
 #include "sglang/api_tokenization.h"
 #include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/json.h"
-#include "sglang/server/anthropic_count.h"
 #include "sglang/server/chat_media.h"
-#include "sglang/server/json_options.h"
 #include "sglang/server/model_client.h"
-#include "sglang/server/tokenization_validation.h"
 #include "sglang/utf8.h"
 #include <algorithm>
 #include <charconv>
@@ -64,18 +61,15 @@ constexpr auto bopt = [](const V* v, Sv f, bool fb = true) {
         return *b;
     throw ReqErr(S(f) + " must be a boolean");
 };
-constexpr auto send_r = [](SglangTokenizationSinkV1 sink, void* ctx, Sv st, Sv b, Sv ty = "",
-                           Sv m = "") {
-    const SglangTokenizationResponseV1 r(bytes(st), bytes(b), bytes(ty), bytes(m));
-    return sink(ctx, &r);
-};
 struct Reply {
-    std::function<int(Sv, Sv, Sv, Sv)> emit;
+    TokenizationReply* out;
     int json(Sv st, Sv b) const {
-        return emit(st, b, {}, {});
+        *out = {S(st), S(b), {}, {}};
+        return 0;
     }
     int err(Sv st, Sv ty, Sv m) const {
-        return emit(st, {}, ty, m);
+        *out = {S(st), {}, S(ty), S(m)};
+        return 0;
     }
 };
 constexpr auto append_ids = [](S& out, const Ids& toks) {
@@ -778,71 +772,15 @@ int anthropic_count(const Reply& rep, const Tokenizer& tok, Sv body) {
                rep.err("500 Internal Server Error", "api_error", "Internal server error");
     }
 }
-constexpr auto fail = [](SglangErrorV1* err, Sv msg) noexcept {
-    if (err) {
-        const auto n = std::min(msg.size(), sizeof(err->message) - 1);
-        std::memcpy(err->message, msg.data(), n), err->message[n] = '\0';
-    }
-    return 1;
-};
-constexpr auto model_inst = [](const void* ctx) noexcept -> const void* {
-    const auto& tok = *static_cast<const Tokenizer*>(ctx);
-    return tok.api().instance_identity ? tok.api().instance_identity(tok.context()) : nullptr;
-};
-int handle_route(const void* ctx, int32_t route, SglangStringV1 body, SglangTokenizationSinkV1 sink,
-                 void* sctx) noexcept {
-    if ((ctx == nullptr) || (sink == nullptr) || ((body.data == nullptr) && body.size != 0))
-        return 1;
-    const auto& tok = *static_cast<const Tokenizer*>(ctx);
-    const Reply rep{
-        [sink, sctx](Sv st, Sv b, Sv ty, Sv m) { return send_r(sink, sctx, st, b, ty, m); },
-    };
-    try {
-        if (route == SGLANG_API_TOKENIZE || route == SGLANG_API_DETOKENIZE)
-            return respond_native(rep, tok, route == SGLANG_API_TOKENIZE, view(body));
-        if (route == SGLANG_API_ANTHROPIC_COUNT)
-            return anthropic_count(rep, tok, view(body));
-        return 1;
-    } catch (...) {
-        return 1;
-    }
 }
-constexpr SglangApiTokenizationV1 kApi(sizeof(SglangApiTokenizationV1), model_inst, handle_route);
-constexpr SglangCapabilitySpecV1 kCaps[]{
-    {SGLANG_API_TOKENIZATION_CAPABILITY, SGLANG_API_TOKENIZATION_VERSION},
-};
-constexpr SglangDependencyV1 kDeps[]{{SGLANG_MODEL_CAPABILITY, "^1.0.0"}};
-constexpr SglangPluginV1 kPlugin(
-    SGLANG_PLUGIN_ABI_V1, sizeof(SglangPluginV1), "api-tokenization", "1.0.0", kCaps,
-    std::size(kCaps), kDeps, std::size(kDeps),
-    [](const SglangHostV1* h, [[maybe_unused]] const SglangPluginArgsV1* a, void** inst,
-       SglangErrorV1* err) noexcept {
-        *inst = nullptr;
-        try {
-            SglangCapabilityV1 model{};
-            if (h->resolve(h->context, SGLANG_MODEL_CAPABILITY, &model, err) != 0)
-                return 1;
-            auto tok = std::make_unique<Tokenizer>(model);
-            chka(model_inst(tok.get()) != nullptr, "Missing tokenization model instance identity");
-            return *inst = tok.release(), 0;
-        } catch (const std::exception& e) {
-            return fail(err, e.what());
-        } catch (...) {
-            return fail(err, "Unknown tokenization error");
-        }
-    },
-    [](void* inst, SglangErrorV1* err) noexcept {
-        return inst ? (delete static_cast<Tokenizer*>(inst), 0)
-                    : fail(err, "Missing tokenization instance");
-    },
-    [](void* inst, const char* name, SglangCapabilityV1* cap, SglangErrorV1* err) noexcept {
-        if (Sv(name) == SGLANG_API_TOKENIZATION_CAPABILITY)
-            return *cap = {&kApi, inst}, 0;
-        return fail(err, "Unknown tokenization capability");
-    },
-    nullptr, nullptr);
+TokenizationReply respond_tokenization(const Tokenizer& tokenizer, TokenizationRoute route,
+                                       Sv body) {
+    TokenizationReply out;
+    const Reply rep{&out};
+    if (route == TokenizationRoute::tokenize || route == TokenizationRoute::detokenize)
+        (void)respond_native(rep, tokenizer, route == TokenizationRoute::tokenize, body);
+    else if (route == TokenizationRoute::anthropic_count)
+        (void)anthropic_count(rep, tokenizer, body);
+    return out;
 }
-}
-extern "C" const SglangPluginV1* sglang_plugin_v1() {
-    return &sglang::server::kPlugin;
 }

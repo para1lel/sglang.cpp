@@ -21,7 +21,7 @@
 namespace sglang::server {
 namespace {
 using namespace std::chrono_literals;
-using Clock = SchedulerEngine::Clock;
+using Clock = BatchService::Clock;
 using TP = Clock::time_point;
 using Sel = ModelSession::Selection;
 using Steps = ModelSession::Steps;
@@ -114,28 +114,19 @@ using BJobs = std::array<BJob, decoder_batch_max_lanes>;
 constexpr auto any_job = [](const Jobs& js) {
     return std::ranges::any_of(js, [](const auto& j) { return bool(j); });
 };
-struct BatchEngine final : SchedulerEngine {
+struct BatchEngine final : BatchService {
     const SchedulerProviders prov;
     const BatchTopology topo;
     const ModelSessionOptions sopt;
-    const bool trace;
-    const bool graphs;
-    const int mtp;
-    const int max_act;
-    const int max_tok;
-    BatchEngine(const BatchEngine&) = delete;
-    BatchEngine& operator=(const BatchEngine&) = delete;
-    BatchEngine(BatchEngine&&) = delete;
-    BatchEngine& operator=(BatchEngine&&) = delete;
+    const bool trace, graphs;
+    const int mtp, max_act, max_tok;
     const bool caching;
     const std::string cid;
     mutable std::mutex mu;
     std::condition_variable cv;
     Jobs jobs{};
-    std::array<bool, decoder_batch_max_lanes> gen{};
-    std::array<bool, decoder_batch_max_lanes> res{};
-    Order adm;
-    Order step_ord;
+    std::array<bool, decoder_batch_max_lanes> gen{}, res{};
+    Order adm, step_ord;
     std::array<Waiter, decoder_batch_max_lanes> waiters{};
     U64 wseq = 0;
     BatchMetrics cnt;
@@ -169,6 +160,10 @@ struct BatchEngine final : SchedulerEngine {
         if (worker.joinable())
             worker.join();
     }
+    BatchEngine(const BatchEngine&) = delete;
+    BatchEngine& operator=(const BatchEngine&) = delete;
+    BatchEngine(BatchEngine&&) = delete;
+    BatchEngine& operator=(BatchEngine&&) = delete;
     void start() {
         std::promise<void> prom;
         auto fut = prom.get_future();
@@ -670,7 +665,7 @@ struct BatchEngine final : SchedulerEngine {
         }
         return true;
     }
-    void quiesce() override {
+    void quiesce_engine() override {
         ULock lk(mu);
         cv.wait(lk, [&] {
             return fail || (!reset_req && !probe && std::ranges::none_of(gen, std::identity{}) &&
@@ -756,8 +751,8 @@ struct BatchEngine final : SchedulerEngine {
         const Lock lk(mu);
         return std::exchange(prof, std::nullopt);
     }
-    bool generate(int slot, std::vector<BatchPrompt>& prompts, const Ticket& ticket,
-                  const EngineCallbacks& cb) override {
+    bool run_engine(int slot, std::vector<BatchPrompt>& prompts, const Ticket& ticket,
+                    const EngineCallbacks& cb) override {
         (void)ticket;
         if (slot < 0 || slot >= max_act)
             throw std::out_of_range("Invalid decoder batch service slot");
@@ -796,8 +791,8 @@ struct BatchEngine final : SchedulerEngine {
     }
 };
 }
-std::unique_ptr<SchedulerEngine> make_batch_engine(SchedulerProviders prov,
-                                                   SglangSchedulerConfigV1& cfg) {
+std::unique_ptr<BatchService> make_batch_engine(SchedulerProviders prov,
+                                                SglangSchedulerConfigV1& cfg) {
     const auto b = read_model_backend(prov);
     cfg.dp_size = b.dp_size, cfg.tp_size = b.tp_size, cfg.pp_size = b.pp_size;
     const bool c = cfg.prefix_cache_enabled != 0;

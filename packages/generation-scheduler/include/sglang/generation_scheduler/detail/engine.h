@@ -1,9 +1,8 @@
 #pragma once
-#include "sglang/core/plugin_api.h"
-#include "sglang/generation_scheduler/detail/common.h"
+#include "sglang/model_batch_api.h"
 #include "sglang/model_dep_batch_api.h"
+#include "sglang/server/batch_client.h"
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -13,26 +12,23 @@
 #include <string>
 #include <vector>
 namespace sglang::server {
+bool emit_step(const DecoderBatchStep& step, const DecoderCallbacks& cb, DecoderResult& res);
+void check_model_status(int status, const SglangErrorV1& error);
 struct SchedulerProviders {
-    SglangCapabilityV1 model{};
-    SglangCapabilityV1 cache{};
+    SglangCapabilityV1 model{}, cache{};
     const void* model_instance = nullptr;
 };
 struct SchedulerOptions {
     SglangSchedulerConfigV1 config{};
     SglangModelDepOptionsV1 dep{};
-    int dep_prefix_rewind = 0;
-    int dep_max_waiting = 0;
+    int dep_prefix_rewind = 0, dep_max_waiting = 0;
     bool frontend_explicit = false;
 };
 struct ModelSessionOptions {
     bool cuda_graphs = true;
-    int max_active = 1;
-    int max_num_batched_tokens = decoder_batch_max_step_tokens;
-    bool tp_verification_graphs = true;
-    bool resident_prefix_cache = false;
-    int prefix_gqa_pages = 0;
-    int prefix_gdn_slots = 0;
+    int max_active = 1, max_num_batched_tokens = decoder_batch_max_step_tokens;
+    bool tp_verification_graphs = true, resident_prefix_cache = false;
+    int prefix_gqa_pages = 0, prefix_gdn_slots = 0;
 };
 struct ModelReqCb {
     const DecoderOptions* options = nullptr;
@@ -46,8 +42,6 @@ class ModelSession {
     ~ModelSession();
     ModelSession(const ModelSession&) = delete;
     ModelSession& operator=(const ModelSession&) = delete;
-    ModelSession(ModelSession&&) = delete;
-    ModelSession& operator=(ModelSession&&) = delete;
     int admit(int slot, std::vector<int>&& prompt, const DecoderOptions& options,
               const SglangModelConstraintV1* constraint, const SglangModelMediaV1* media);
     void cancel(int slot);
@@ -69,9 +63,7 @@ class BatchTrace {
   public:
     using Steps = ModelSession::Steps;
     struct Limits {
-        int max_active = 0;
-        int max_num_batched_tokens = 0;
-        int mtp_steps = 0;
+        int max_active = 0, max_num_batched_tokens = 0, mtp_steps = 0;
     };
     BatchTrace(bool tc, const DecoderPrefixCacheStats& c);
     void failed(std::size_t bytes);
@@ -88,10 +80,8 @@ BatchProfileStep batch_profile_step(std::uint64_t elapsed, int width,
                                     const ModelSession::Steps& steps,
                                     const DecoderBatchStepStats& stats);
 struct DepStep {
-    int committed_end = -1;
-    int draft_rows = 0;
-    DecoderBatchStep output;
-    DecoderBatchStep overflow;
+    int committed_end = -1, draft_rows = 0;
+    DecoderBatchStep output, overflow;
 };
 using DepPlans = std::array<SglangModelDepRankPlanV1, SGLANG_MODEL_DEP_RANKS>;
 using DepSteps = std::array<std::array<DepStep, decoder_batch_max_lanes>, SGLANG_MODEL_DEP_RANKS>;
@@ -101,8 +91,6 @@ class DepModel {
     ~DepModel();
     DepModel(const DepModel&) = delete;
     DepModel& operator=(const DepModel&) = delete;
-    DepModel(DepModel&&) = delete;
-    DepModel& operator=(DepModel&&) = delete;
     void admit(int rank, int lane, const BatchPrompt& prompt, int hit, int replay_begin,
                const SglangModelDepMediaReplayV1* media);
     void retire(int rank, int lane);
@@ -122,38 +110,10 @@ struct EngineCallbacks {
     std::function<bool()> is_cancelled;
     std::function<bool(std::size_t)> on_admitted;
     std::function<bool(std::size_t, const DecoderResult&, bool)> on_output;
-    bool buffer_decode = false;
-    bool per_token = false;
-    bool indexed = false;
+    bool buffer_decode = false, per_token = false, indexed = false;
 };
-struct SchedulerEngine {
-    using Clock = std::chrono::steady_clock;
-    using Ticket = std::shared_ptr<void>;
-    SchedulerEngine();
-    virtual ~SchedulerEngine();
-    SchedulerEngine(const SchedulerEngine&) = delete;
-    SchedulerEngine& operator=(const SchedulerEngine&) = delete;
-    SchedulerEngine(SchedulerEngine&&) = delete;
-    SchedulerEngine& operator=(SchedulerEngine&&) = delete;
-    virtual Ticket submit(std::vector<BatchPrompt>& prompts);
-    virtual void cancel_ticket(const Ticket& ticket) noexcept;
-    virtual void drain_ticket(const Ticket& ticket) noexcept;
-    virtual bool generate(int slot, std::vector<BatchPrompt>& prompts, const Ticket& ticket,
-                          const EngineCallbacks& callbacks) = 0;
-    virtual void notify_abort() noexcept = 0;
-    virtual void quiesce() = 0;
-    virtual bool ready() const = 0;
-    virtual void rethrow_failure() const = 0;
-    virtual BatchRuntimeState runtime_state() const = 0;
-    virtual BatchMetrics metrics() const = 0;
-    virtual bool reset_prefix_cache() = 0;
-    virtual bool wait_for_generation(Clock::time_point started, Clock::time_point deadline,
-                                     const std::function<bool()>& cancelled) = 0;
-    virtual bool start_profile(std::string name, std::size_t iterations) = 0;
-    virtual std::optional<BatchProfile> stop_profile() = 0;
-};
-std::unique_ptr<SchedulerEngine> make_batch_engine(SchedulerProviders prov,
-                                                   SglangSchedulerConfigV1& cfg);
-std::unique_ptr<SchedulerEngine> make_dep_engine(SchedulerProviders providers,
-                                                 const SchedulerOptions& options);
+std::unique_ptr<BatchService> make_batch_engine(SchedulerProviders prov,
+                                                SglangSchedulerConfigV1& cfg);
+std::unique_ptr<BatchService> make_dep_engine(SchedulerProviders providers,
+                                              const SchedulerOptions& options);
 }

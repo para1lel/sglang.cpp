@@ -21,22 +21,24 @@ target("sglang_protocol_chat_media")
 target_end()
 
 target("sglang-api-protocols")
-    set_kind("shared")
-    set_version("2.0.0")
-    set_values("sglang.plugin.name", "api-protocols")
-    set_targetdir("$(builddir)/packages/api-protocols")
-    add_rules("sglang.plugin")
-    add_deps("sglang_protocol_chat_media", "sglang_scheduler_client")
+    set_kind("static")
+    set_default(false)
+    set_targetdir("$(builddir)/lib")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    add_deps("sglang_protocol_chat_media", "sglang-generation-scheduler", "sglang-api-tokenization",
+             "sglang-http-transport", "sglang-sequence-cache", "sglang-service-control",
+             "sglang-telemetry", "sglang_runtime")
     add_includedirs("include", "../http-transport/include", "../service-control/include",
+                    "../telemetry/include", "../sequence-cache/include",
                     "../api-tokenization/include", "../generation-scheduler/include",
-                    "../model-qwen-decoder/include", "../parallel-runtime/include")
-    add_headerfiles("../http-transport/include/(sglang/http_transport.h)")
+                    "../model-qwen/include", "../model-qwen-decoder/include",
+                    "../parallel-runtime/include", {public = true})
     add_files("src/*.cpp|chat_media.cpp|anthropic_count.cpp")
-    add_links("crypto", "icuuc")
-    add_syslinks("pthread")
+    add_links("crypto", "icuuc", {public = true})
+    add_syslinks("pthread", {public = true})
     if prefix then
         add_sysincludedirs(path.join(prefix, "include"))
-        add_linkdirs(path.join(prefix, "lib"))
-        add_rpathdirs(path.join(prefix, "lib"))
+        add_linkdirs(path.join(prefix, "lib"), {public = true})
+        add_rpathdirs(path.join(prefix, "lib"), {public = true})
     end
 target_end()

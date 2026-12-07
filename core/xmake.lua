@@ -53,8 +53,7 @@ rule("sglang.composition")
             end
         end
         table.sort(plugins, function (left, right) return left.name < right.name end)
-        local coordinator = target:values("sglang.composition.coordinator")
-        local manifest = json.encode({coordinator = coordinator, plugins = plugins})
+        local manifest = json.encode({plugins = plugins})
         local filename = target:values("sglang.composition.manifest")
                          or path.filename(target:targetfile()) .. ".runtime.json"
         io.writefile(path.join(directory, filename), manifest .. "\n")

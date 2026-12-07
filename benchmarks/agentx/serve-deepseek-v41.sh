@@ -60,8 +60,7 @@ reserve_devices() {
 validate_native_manifest() {
     jq -e '
         . as $manifest
-        | all(["model-deepseek-v41", "ops-deepseek-v41", "generation-scheduler",
-               "parallel-runtime", "api-protocols", "http-transport"][];
+        | all(["model-deepseek-v41", "parallel-runtime", "execution-cuda"][];
               . as $name | any($manifest.plugins[]; .name == $name and (has("args") | not)))
     ' "$1" >/dev/null
 }

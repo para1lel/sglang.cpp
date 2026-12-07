@@ -1,6 +1,7 @@
 #pragma once
 #include "sglang/json.h"
 #include "sglang/model_api.h"
+#include <array>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -112,4 +113,55 @@ class ChatOutputParser {
     const SglangModelV1& api_;
     SglangModelParserV1* parser_ = nullptr;
 };
+struct AnthropicCountChat {
+    json::Array messages;
+    ChatTools tools;
+    json::OrderedObject options;
+};
+AnthropicCountChat anthropic_count_chat(const json::Value& value, bool reasoning_parser);
+json::OrderedObject anthropic_messages_chat(const json::Value& value, ChatParsers parsers);
+inline constexpr std::array completion_ordered_members{
+    json::OrderedMember{.key = "response_format", .root_only = true},
+    json::OrderedMember{"logit_bias"},
+};
+inline constexpr std::array native_generate_ordered_members{json::OrderedMember{"logit_bias"}};
+inline constexpr json::ParseOptions completion_json{
+    .wide_integers = true,
+    .ordered_members = completion_ordered_members,
+};
+inline constexpr json::ParseOptions native_generate_json{
+    .ordered_members = native_generate_ordered_members,
+};
+inline constexpr json::ParseOptions python_request_json{
+    .ordered = true,
+    .last_key_wins = true,
+    .wide_integers = true,
+    .float_range = json::FloatRange::allow_underflow_and_overflow,
+};
+inline constexpr json::ParseOptions tool_history_json{
+    .ordered = true,
+    .last_key_wins = true,
+    .float_range = json::FloatRange::allow_underflow,
+};
+namespace detail {
+enum class IntegerSeparators { single, repeated };
+struct IntegerText {
+    std::string_view significant;
+    std::size_t digit_count;
+    bool negative;
+};
+std::optional<IntegerText> scan_integer_text(std::string_view t,
+                                             IntegerSeparators seps = IntegerSeparators::single);
+}
+namespace request_validation {
+[[noreturn]] void invalid(std::string_view f, std::string_view m);
+bool optional_bool(const json::Value* v, std::string_view f, bool fb = false);
+}
+const json::Value* supplied(const json::OrderedObject& fs, std::string_view k);
+bool python_whitespace(char32_t p);
+bool chat_truthy(const json::Value& v);
+std::optional<bool> chat_boolean(const json::Value& v);
+std::optional<double> chat_number(const json::Value& v);
+void validate_chat_generation(const json::OrderedObject& body, const Tokenizer& m);
+json::Value normalize_tokenization_tool_schema(const json::Value& v, std::size_t idx);
 }

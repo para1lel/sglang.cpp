@@ -1,9 +1,9 @@
 #pragma once
+#include "sglang/api_tokenization.h"
 #include "sglang/http_transport.h"
 #include "sglang/json.h"
 #include "sglang/server/batch_client.h"
 #include "sglang/server/chat_media.h"
-#include "sglang/server/json_options.h"
 #include "sglang/server/model_client.h"
 #include "sglang/server/text_stop.h"
 #include "sglang/utf8.h"
@@ -80,17 +80,16 @@ Sv need_sv(const Val& v, const char* m);
 U64 need_u64(const Val& v, const char* m);
 const Arr& need_arr(const Val& v, const char* m);
 const JObj& need_obj(const Val& v, const char* m);
-enum class TokenizationRoute { none, anthropic_count, tokenize, detokenize };
 struct ProtocolError {
     Sv status, type, message;
 };
 struct Socket {
     int fd_ = -1;
-    SglangHttpReceiptV1 receipt_{};
+    std::shared_ptr<http::HttpReceipt> receipt_;
     const std::atomic<bool>* stop_ = nullptr;
     mutable int status_ = 0;
     mutable bool failed_ = false;
-    Socket(int fd, SglangHttpReceiptV1 r, const std::atomic<bool>& s);
+    Socket(int fd, std::shared_ptr<http::HttpReceipt> r, const std::atomic<bool>& s);
     ~Socket();
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
@@ -188,7 +187,7 @@ TextRequest parse_chat_request(const Obj& chat, const Tok& tok, bool media_enabl
                                bool translated = false);
 TextRequest parse_chat_request(Sv body, const Tok& tok, bool media_enabled = false);
 ModelMedia vision_encode(const Tokenizer& m, const MediaPrompt& pr, const DecoderCallbacks& cb);
-Dres vision_generate(const Tokenizer& m, const Bsvc& svc, int slot, const MediaPrompt& pr,
+Dres vision_generate(const Tokenizer& m, Bsvc& svc, int slot, const MediaPrompt& pr,
                      const Vec<int>& exp, const Dopt& opt, const DecoderCallbacks& cb,
                      const ModelConstraint& con, int dp = -1);
 void append_ids(Str& out, const int* ids, Sz n);
@@ -201,16 +200,15 @@ Vec<std::pair<Str, float>> distinct_score_alternatives(const Tokenizer& tok,
                                                        Str (*disp)(const Tokenizer&, int));
 const char* completion_reason(const Dopt& opt, const Dres& res, bool matched_stop,
                               bool budget_len = false, bool constrained = false);
-void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, const Bsvc& svc,
-                   int slot);
-void complete_api(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body, int mode);
-void serve_score(const Socket& c, const Bsvc& svc, int slot, const Tokenizer& tok, Sv body);
-void serve_decisions(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body,
+void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& svc, int slot);
+void complete_api(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body, int mode);
+void serve_score(const Socket& c, Bsvc& svc, int slot, const Tokenizer& tok, Sv body);
+void serve_decisions(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body,
                      Opt<Sv> s1 = kNo);
 void serve_parse(const Socket& c, Sv body, const Tokenizer& tok, bool fn);
 int parse_data_parallel_rank(const JObj& o);
 const Arr* generate_parameter_list(const Val* v, Sz n, bool str);
-std::shared_ptr<NGen> make_native_generate(const Bsvc& svc, const Tok& tok);
+std::shared_ptr<NGen> make_native_generate(Bsvc& svc, const Tok& tok);
 QueuedGenerate ng_prepare(NGen& ng, Sv body);
 void ng_abort(NGen& ng, const Socket& c, Sv body);
 void ng_session(NGen& ng, const Socket& c, const Req& rq);
@@ -222,8 +220,7 @@ void responses_error(const Socket& c, unsigned code, Sv msg, const char* param =
 std::shared_ptr<RSt> make_response_store(bool enabled);
 Sv responses_method(Sv path);
 bool serve_responses_state(RSt& st, const Socket& c, const Req& rq);
-void complete_responses(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body,
-                        RSt& store);
+void complete_responses(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body, RSt& store);
 std::shared_ptr<ROut> make_responses_output(const Socket& c, EventStream& s, const RReq& rq,
                                             const TextRequest& t);
 bool ro_ctl(ROut& o, int op);
@@ -231,7 +228,7 @@ bool ro_accept(ROut& o, const ChatOutputEvent& d);
 void ro_token(ROut& o, Sv p);
 void ro_finish(ROut& o, const char* reason, Sz tokens, const Dres& res, const Tokenizer& tok);
 struct ServingConfig {
-    const Bsvc* service = nullptr;
+    Bsvc* service = nullptr;
     const Tok* tok = nullptr;
     NGen* ng = nullptr;
     RSt* response_store = nullptr;

@@ -1,5 +1,4 @@
 #include "sglang/server/endpoints.h"
-#include "sglang/server/tokenization_validation.h"
 #include <cmath>
 #include <set>
 #include <tuple>
@@ -773,7 +772,7 @@ void do_parse(const Socket& c, Sv body, const Tokenizer& tok, bool fn) {
     fn ? do_parse_fn(c, o, text, tok) : do_parse_rs(c, o, text, tok);
 }
 }
-void serve_score(const Socket& c, const Bsvc& svc, int slot, const Tokenizer& tok, Sv body) {
+void serve_score(const Socket& c, Bsvc& svc, int slot, const Tokenizer& tok, Sv body) {
     run_scored(c, false, "Score request failed", [&](const BatchCallbacks& cb) {
         auto r = parse_score(body, tok);
         if (r.model.empty())
@@ -783,8 +782,7 @@ void serve_score(const Socket& c, const Bsvc& svc, int slot, const Tokenizer& to
             wjson(c, kOk, format_score(r, *res));
     });
 }
-void serve_decisions(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body,
-                     Opt<Sv> s1) {
+void serve_decisions(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body, Opt<Sv> s1) {
     run_scored(c, s1.has_value(), "Decision request failed", [&](const BatchCallbacks& cb) {
         auto r = parse_decisions(body, s1);
         if (r.model.empty())

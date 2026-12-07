@@ -1,16 +1,16 @@
 target("sglang-http-transport")
-    set_kind("shared")
-    set_version("1.0.0")
-    set_values("sglang.plugin.name", "http-transport")
+    set_kind("static")
     set_default(false)
-    set_targetdir("$(builddir)/packages/http-transport")
-    add_rules("sglang.plugin")
-    add_deps("sglang_json")
-    add_syslinks("pthread")
-    add_includedirs("include", "../service-control/include", "../telemetry/include")
-    add_headerfiles("include/(sglang/http_transport.h)")
+    set_targetdir("$(builddir)/lib")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    add_deps("sglang_runtime", "sglang-service-control", "sglang-telemetry")
+    add_syslinks("pthread", {public = true})
+    add_includedirs("include", "../service-control/include", "../telemetry/include",
+                    {public = true})
     if has_config("deepseek-v41") then
         add_defines("SGLANG_HTTP_DEEPSEEK_V41")
+    elseif not has_config("qwen") then
+        add_defines("SGLANG_HTTP_STANDALONE")
     end
     add_files("src/http.cpp")
 target_end()

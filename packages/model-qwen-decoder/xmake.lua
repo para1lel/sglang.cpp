@@ -19,12 +19,12 @@ end
 target("sglang_decoder")
     cuda_archive()
     add_deps("sglang_checkpoint", "sglang_tokenizer", "sglang_model_qwen_options",
-             "sglang_model_qwen_text", "sglang_cuda_support", "sglang_ops_sm100_kernels",
-             "sglang_ops_sm100_attention_kernels", "sglang_qwen_sampling", "sglang_vision",
+             "sglang_model_qwen_text", "sglang_cuda_support", "sglang_ops_qwen_kernels",
+             "sglang_ops_qwen_attention_kernels", "sglang_qwen_sampling", "sglang_vision",
              "sglang_sequence_cache_client", "sglang_sequence_cache_qwen", "sglang_parallel_client")
     add_includedirs("../model-qwen/include", "../execution-cuda/include",
                     "../sequence-cache/include", "../parallel-runtime/include",
-                    "../ops-sm100/include", "../ops-sm100-attention/include",
+                    "../ops-qwen/include", "../ops-qwen-attention/include",
                     "../model-qwen-sampling/include", "../model-qwen-vision/include",
                     {public = true})
     add_files("src/decoder*.cpp", "src/media/decoder_media.cpp",

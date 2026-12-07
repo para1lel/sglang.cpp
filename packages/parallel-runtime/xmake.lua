@@ -21,7 +21,7 @@ if nccl then
 end
 target("sglang_parallel_mnnvl_cuda")
     set_kind("static"); set_default(false); set_targetdir("$(builddir)/lib")
-    add_includedirs(core, "include", tki, "../ops-sm100/include", "../execution-cuda/include")
+    add_includedirs(core, "include", tki, "../ops-qwen/include", "../execution-cuda/include")
     if nccl then add_sysincludedirs(path.join(nccl, "include")) end
     add_rules("sglang.cuda.device-lto")
     set_values("cuda.rdc", false); set_values("sglang.cuda.lto_arch", "100a")
@@ -35,7 +35,7 @@ target("sglang_parallel_mnnvl_cuda")
         os.mkdir(dir)
         local df = table.join(f, {"-DSGLANG_TEXT_DEVICE_ONLY"})
         for _, fn in ipairs({"rms_quantize.cu", "text_cuda_primitives.cu"}) do
-            local src = path.join(proj, "packages/ops-sm100/src/text", fn)
+            local src = path.join(proj, "packages/ops-qwen/src/text", fn)
             local dst = path.join(dir, t:name() .. "_" .. fn)
             if os.islink(dst) and os.readlink(dst) ~= src then os.rm(dst) end
             if not os.islink(dst) then os.ln(src, dst) end
@@ -47,7 +47,7 @@ target("sglang-parallel-runtime")
     set_kind("shared"); set_version("2.0.0"); set_targetdir("$(builddir)/packages/parallel-runtime")
     set_values("sglang.plugin.name", "parallel-runtime"); add_rules("sglang.plugin")
     add_deps("sglang_parallel_mnnvl_cuda")
-    add_includedirs(core, "include", tki, "../ops-sm100/include", "../execution-cuda/include",
+    add_includedirs(core, "include", tki, "../ops-qwen/include", "../execution-cuda/include",
         "../service-control/include")
     add_linkdirs(path.join(tk, "lib"), path.join(tk, "lib/stubs"), pub)
     add_rpathdirs(path.join(tk, "lib"), pub)

@@ -9,7 +9,7 @@ target("sglang_qwen_sampling")
     add_cugencodes("sm_100")
     add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
     add_includedirs("include", path.join(toolkit, "include"),
-                    "../model-qwen/include", "../ops-sm100/include", {public = true})
+                    "../model-qwen/include", "../ops-qwen/include", {public = true})
     add_linkdirs(path.join(toolkit, "lib"), {public = true})
     add_rpathdirs(path.join(prefix, "lib"), path.join(toolkit, "lib"), {interface = true})
     add_syslinks("cudart", "cuda", {public = true})

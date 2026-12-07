@@ -89,7 +89,7 @@ if qwen then
     end
     set_config("cuda", prefix, {force = true})
     includes("tools/xmake.lua")
-    includes("packages/ops-sm100-attention", "packages/ops-sm100",
+    includes("packages/ops-qwen-attention", "packages/ops-qwen",
              "packages/model-qwen-vision", "packages/model-qwen-sampling",
              "packages/model-qwen-decoder")
     table.join2(packages, {"execution-cuda", "parallel-runtime", "sequence-cache",

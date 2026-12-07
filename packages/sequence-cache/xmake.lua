@@ -40,7 +40,7 @@ target("sglang_sequence_cache_qwen")
     add_deps("sglang_model_qwen_media_identity")
     add_includedirs("include", "../model-qwen/include", path.join(project, "core/include"),
                     {public = true})
-    add_includedirs("../ops-sm100/include")
+    add_includedirs("../ops-qwen/include")
     add_files("src/client/qwen_common.cpp")
     if has_config("qwen") then
         add_deps("sglang_cuda_support", "sglang_sequence_cache_client")

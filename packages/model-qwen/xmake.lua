@@ -41,14 +41,14 @@ target_end()
 
 target("sglang_model_qwen_media_identity")
     model_archive()
-    add_includedirs("../ops-sm100/include")
+    add_includedirs("../ops-qwen/include")
     add_files("src/media/decoder_media_identity.cpp")
 target_end()
 
 target("sglang_model_qwen_text")
     model_archive()
     add_deps("sglang_model_qwen_options", "sglang_tokenizer", "sglang_media_preprocess")
-    add_includedirs("../ops-sm100/include")
+    add_includedirs("../ops-qwen/include")
     add_files("src/plugin/model_state.cpp", "src/plugin/model_text.cpp",
               "src/plugin/model_output.cpp", "src/plugin/model_media.cpp",
               "src/media/multimodal_prompt.cpp", "apps/server/qwen/*.cpp")
@@ -67,7 +67,7 @@ target("sglang-model-qwen")
     add_deps("sglang_model_qwen_text", "sglang_decoder")
     add_deps("sglang-execution-cuda", "sglang-parallel-runtime", "sglang-sequence-cache",
              {inherit = false})
-    add_includedirs("../model-qwen-decoder/include", "../ops-sm100/include",
+    add_includedirs("../model-qwen-decoder/include", "../ops-qwen/include",
                     "../model-qwen-vision/include", "../execution-cuda/include",
                     "../parallel-runtime/include", "../sequence-cache/include")
     add_files("src/plugin/model_runtime.cpp", "src/plugin/model_settings.cpp")

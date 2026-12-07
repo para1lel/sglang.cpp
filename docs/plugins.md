@@ -17,8 +17,8 @@
 | `model-qwen-sampling` | Owns CUDA sampling, grammar constraints, and log-probability operators. |
 | `model-qwen-vision` | Owns Qwen CUDA vision encoder weights, workspace, and inference. |
 | `ops-deepseek-v41` | Exposes DeepSeek native CUDA operators (`sglang.ops.cuda.deepseek.v41` `^3.0.0`). |
-| `ops-sm100` | Implements SM100 FP8 projections, GDN/ReplaySSM, and shared CUDA operators. |
-| `ops-sm100-attention` | Implements SM100 MXFP8 grouped-query attention for prefill and decode. |
+| `ops-qwen` | Implements SM100 FP8 projections, GDN/ReplaySSM, and shared CUDA operators. |
+| `ops-qwen-attention` | Implements SM100 MXFP8 grouped-query attention for prefill and decode. |
 | `parallel-runtime` | Owns TP2 MNNVL/NCCL collective transport and four-rank DEP placement/exchange (`sglang.parallel.dep`). |
 | `sequence-cache` | Owns GPU-resident prefix storage, checkpoint loans, and request memory accounting. |
 | `service-control` | Coordinates admission and drain around composition updates (`sglang.lifecycle` `1.0.0`). |

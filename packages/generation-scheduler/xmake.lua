@@ -21,7 +21,7 @@ target("sglang-generation-scheduler")
     add_deps("sglang-sequence-cache", "sglang-service-control", {inherit = false})
     add_includedirs("include", "../model-qwen/include", "../model-qwen-decoder/include",
                     "../parallel-runtime/include", "../sequence-cache/include",
-                    "../service-control/include", "../ops-sm100/include", "../../core/include")
+                    "../service-control/include", "../ops-qwen/include", "../../core/include")
     add_files("src/common.cpp", "src/batch_model.cpp", "src/batch_service.cpp",
               "src/dep_service.cpp", "src/plugin.cpp")
     add_syslinks("pthread")

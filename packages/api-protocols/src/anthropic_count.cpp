@@ -9,7 +9,6 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 #include <vector>
 namespace sglang::server {
@@ -24,8 +23,10 @@ using Arr = json::Array;
 using Inv = std::invalid_argument;
 template <class T> using Opt = std::optional<T>;
 using json::get;
+using std::to_string;
 constexpr auto kNo = std::nullopt;
 constexpr auto kBad = "Unsupported content block type";
+constexpr auto sup = supplied;
 [[noreturn]] void inv(Sv f, Sv m) {
     request_validation::invalid(f, m);
     std::unreachable();
@@ -42,6 +43,7 @@ constexpr auto fchk = [](bool ok, Sv f, const char* m) {
         throw Inv(Str(f) + " " + m);
 };
 constexpr auto add_s = [](Str& o, Sv sep, Sv s) { o += (o.empty() ? "" : Str(sep)) + Str(s); };
+constexpr auto oo = [](const Val* v) { return v != nullptr ? v->ordered_object() : nullptr; };
 constexpr auto trim_ws = [](Sv s) -> Sv {
     const auto p = s.find_first_not_of(" \t\r\n\f\v");
     return p == Sv::npos ? Sv{} : s.substr(p, s.find_last_not_of(" \t\r\n\f\v") - p + 1);
@@ -52,8 +54,18 @@ constexpr auto to_lo = [](Sv s) {
         c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
     return r;
 };
+constexpr auto split = [](Sv s, char d, auto fn) {
+    for (Sz i = 0, j = 0; i < s.size(); i = j == Sv::npos ? s.size() : j + 1)
+        j = s.find(d, i), fn(s.substr(i, j == Sv::npos ? Sv::npos : j - i));
+};
+Val tv(Sv s) {
+    return {Str(s)};
+}
+template <class T> Val tv(T&& x) {
+    return Val(std::forward<T>(x));
+}
 template <class... A> void put(Obj& o, A&&... a) {
-    const Val vs[] = {Val(std::forward<A>(a))...};
+    const Val vs[] = {tv(std::forward<A>(a))...};
     for (Sz i = 0; i + 1 < sizeof...(A); i += 2)
         o.emplace_back(Str(vs[i].string().value_or("")), vs[i + 1]);
 }
@@ -61,21 +73,21 @@ template <class... A> Obj mk(A&&... a) {
     Obj o;
     return put(o, std::forward<A>(a)...), o;
 }
-const Obj& rov(const Val* v, Sv f) {
-    return v != nullptr && v->ordered_object() != nullptr
-               ? *v->ordered_object()
-               : (inv(f, "Input should be a valid dictionary"), *v->ordered_object());
+template <class T> const T& req_t(const T* p, Sv f, Sv m) {
+    if (p != nullptr)
+        return *p;
+    inv(f, m);
 }
-const Arr& rav(const Val* v, Sv f) {
-    return v != nullptr && v->array() != nullptr
-               ? *v->array()
-               : (inv(f, "Input should be a valid list"), *v->array());
-}
-Sv rsv(const Val* v, Sv f) {
-    if (const auto s = v != nullptr ? v->string() : kNo)
-        return *s;
-    inv(f, "Input should be a valid string");
-}
+constexpr auto rov = [](const Val* v, Sv f) -> const Obj& {
+    return req_t(oo(v), f, "Input should be a valid dictionary");
+};
+constexpr auto rav = [](const Val* v, Sv f) -> const Arr& {
+    return req_t(v != nullptr ? v->array() : nullptr, f, "Input should be a valid list");
+};
+constexpr auto rsv = [](const Val* v, Sv f) -> Sv {
+    const auto s = v != nullptr ? v->string() : kNo;
+    return need(s.has_value(), "Input should be a valid string", f), s.value_or("");
+};
 constexpr auto ro = [](const Obj& o, Sv k, Sv f = ""sv) -> const Obj& {
     return rov(get(o, k), f.empty() ? k : f);
 };
@@ -86,37 +98,34 @@ constexpr auto rs = [](const Obj& o, Sv k, Sv f = ""sv) -> Sv {
     return rsv(get(o, k), f.empty() ? k : f);
 };
 constexpr auto so = [](const Obj& o, Sv k) -> Sv {
-    const auto* v = supplied(o, k);
+    const auto* v = sup(o, k);
     return v != nullptr ? v->string().value_or(""sv) : ""sv;
 };
 double ri(const Val* v, Sv f) {
     need(v != nullptr, "Field required", f);
     if (const auto u = v->unsigned_integer())
         return static_cast<double>(*u);
-    if (const auto n = v->signed_integer())
-        return static_cast<double>(*n);
-    inv(f, "Input should be a valid integer");
+    const auto n = v->signed_integer();
+    return need(n.has_value(), "Input should be a valid integer", f),
+           static_cast<double>(n.value_or(0));
 }
 bool ob(const Val* v, Sv f) {
     if (v == nullptr || v->is_null())
         return false;
-    if (const auto b = v->boolean())
-        return *b;
-    inv(f, "Input should be a valid boolean");
+    const auto b = v->boolean();
+    return need(b.has_value(), "Input should be a valid boolean", f), b.value_or(false);
 }
 constexpr auto eq = [](const Obj& o, Sv k, Sv e, Sv f) {
     need(rs(o, k, f) == e, "Input should be '" + Str(e) + "'", f);
 };
-void ostrs(const Obj& o, Sv ks) {
-    for (Sz i = 0, j = 0; i < ks.size(); i = j == Sv::npos ? ks.size() : j + 1) {
-        j = ks.find(' ', i);
-        const auto k = ks.substr(i, j == Sv::npos ? Sv::npos : j - i);
-        if (const auto* v = supplied(o, k))
+constexpr auto ostrs = [](const Obj& o, Sv ks) {
+    split(ks, ' ', [&](Sv k) {
+        if (const auto* v = sup(o, k))
             rsv(v, k);
-    }
-}
+    });
+};
 const Arr* osa(const Obj& o, Sv k) {
-    const auto* v = supplied(o, k);
+    const auto* v = sup(o, k);
     if (v == nullptr)
         return nullptr;
     const auto& a = rav(v, k);
@@ -133,9 +142,9 @@ Str int_lbl(const Val& v, double n) {
     if (const auto* w = v.wide_integer())
         return w->digits;
     if (const auto i = v.signed_integer())
-        return std::to_string(*i);
+        return to_string(*i);
     if (const auto u = v.unsigned_integer())
-        return std::to_string(*u);
+        return to_string(*u);
     char b[384];
     return {b, std::to_chars(b, b + sizeof(b), n, std::chars_format::fixed, 0).ptr};
 }
@@ -148,63 +157,59 @@ Opt<double> bint(const Obj& fs, Sv k, double lo, double hi, bool ab) {
     return fchk(ok && *n >= lo && *n <= hi, k, "must be an integer in the supported range"), n;
 }
 void val_rf(const Obj& body) {
-    const auto* f = supplied(body, "response_format");
-    if (f == nullptr)
+    const auto* fmt = oo(sup(body, "response_format"));
+    if (sup(body, "response_format") == nullptr)
         return;
-    const auto* fmt = f->ordered_object();
-    const auto* ty = fmt != nullptr ? supplied(*fmt, "type") : nullptr;
-    const auto k = ty != nullptr ? ty->string().value_or("") : Sv{};
+    const auto k = fmt != nullptr ? so(*fmt, "type") : Sv{};
     fchk(has_w("text json_object json_schema structural_tag", k), "response_format",
          "must specify a supported type");
-    const auto* fs = supplied(*fmt, "json_schema");
-    const auto* sc = fs != nullptr ? fs->ordered_object() : nullptr;
+    const auto* fs = sup(*fmt, "json_schema");
+    const auto* sc = oo(fs);
     fchk(fs == nullptr || sc != nullptr, "json_schema", "must be an object");
     bool has = false;
     if (sc != nullptr) {
         const auto okf = [&](Sv n, int kd) {
-            const auto* x = supplied(*sc, n);
+            const auto* x = sup(*sc, n);
             if (x == nullptr)
                 return kd != 0;
             if (kd <= 1)
                 return x->string().has_value();
-            return kd == 2 ? x->boolean().has_value() : x->ordered_object() != nullptr;
+            return kd == 2 ? x->boolean().has_value() : oo(x) != nullptr;
         };
         fchk(okf("name", 0) && okf("description", 1) && okf("strict", 2) && okf("schema", 3),
              "json_schema", "contains invalid fields"),
-            has = supplied(*sc, "schema") != nullptr;
-    } else if (const auto* lg = supplied(*fmt, "schema");
-               lg != nullptr && lg->ordered_object() != nullptr) {
-        has = !lg->ordered_object()->empty();
+            has = sup(*sc, "schema") != nullptr;
+    } else if (const auto* lg = oo(sup(*fmt, "schema"))) {
+        has = !lg->empty();
     }
     if (!has && k == "json_schema")
         throw Inv("schema_ is required for json_schema response format request.");
 }
 Sv schema_type(Sv type) {
     const auto lo = to_lo(trim_ws(type.substr(0, type.find('('))));
+    Sv out;
     if (lo.empty())
-        return {};
-    constexpr auto kEx =
-        "null:null|string str text varchar char enum uuid date datetime time timestamp binary blob "
-        "bytea bytes varbinary:string|boolean bool:boolean|integer bigint smallint tinyint:integer|"
-        "number double decimal real numeric:number|array arr tuple set:array|object map:object"sv;
-    for (Sz i = 0, e = 0; i < kEx.size(); i = e == Sv::npos ? kEx.size() : e + 1) {
-        e = kEx.find('|', i);
-        const auto row = kEx.substr(i, e == Sv::npos ? Sv::npos : e - i);
-        if (const auto c = row.find(':'); has_w(row.substr(0, c), lo))
-            return row.substr(c + 1);
-    }
-    constexpr auto kPr = "int:integer uint:integer long:integer short:integer unsigned:integer "
-                         "num:number float:number list:array dict:object"sv;
-    for (Sz i = 0, e = 0; i < kPr.size(); i = e == Sv::npos ? kPr.size() : e + 1) {
-        e = kPr.find(' ', i);
-        const auto row = kPr.substr(i, e == Sv::npos ? Sv::npos : e - i);
-        const auto c = row.find(':');
-        if (const auto p = row.substr(0, c);
-            lo.starts_with(p) &&
-            (lo.size() == p.size() || "0123456789[<( \t"sv.contains(lo[p.size()])))
-            return row.substr(c + 1);
-    }
-    return {};
+        return out;
+    split("null:null|string str text varchar char enum uuid date datetime time timestamp binary "
+          "blob bytea bytes varbinary:string|boolean bool:boolean|integer bigint smallint "
+          "tinyint:integer|number double decimal real numeric:number|array arr tuple set:array|"
+          "object map:object"sv,
+          '|', [&](Sv row) {
+              if (const auto c = row.find(':'); out.empty() && has_w(row.substr(0, c), lo))
+                  out = row.substr(c + 1);
+          });
+    if (!out.empty())
+        return out;
+    split("int:integer uint:integer long:integer short:integer unsigned:integer num:number "
+          "float:number list:array dict:object"sv,
+          ' ', [&](Sv row) {
+              const auto c = row.find(':');
+              if (const auto p = row.substr(0, c);
+                  out.empty() && lo.starts_with(p) &&
+                  (lo.size() == p.size() || "0123456789[<( \t"sv.contains(lo[p.size()])))
+                  out = row.substr(c + 1);
+          });
+    return out;
 }
 constexpr auto ntype = [](const Val& f) {
     const auto t = f.string() ? schema_type(*f.string()) : Sv{};
@@ -232,8 +237,7 @@ void norm_key(Sv k, Val& x, bool map, std::vector<std::pair<Val*, bool>>& st) {
         return;
     }
     if (has_w("properties patternProperties $defs definitions dependentSchemas", k)) {
-        fchk(x.ordered_object() != nullptr, k, "must be a schema object"),
-            st.emplace_back(&x, true);
+        fchk(oo(&x) != nullptr, k, "must be a schema object"), st.emplace_back(&x, true);
         return;
     }
     const auto* ns = x.array();
@@ -258,9 +262,9 @@ void add_sys(Str& sys, const Val& c, bool astr) {
 Val collapse(Arr ps) {
     Str out;
     for (const auto& p : ps) {
-        if (so(*p.ordered_object(), "type") != "text")
+        if (so(*oo(&p), "type") != "text")
             return {std::move(ps)};
-        out += so(*p.ordered_object(), "text");
+        out += so(*oo(&p), "text");
     }
     return {std::move(out)};
 }
@@ -268,8 +272,8 @@ Opt<Val> img_part(const Obj& b, bool gen, bool doc) {
     const auto& s = ro(b, "source");
     const auto k = rs(s, "type", "source.type");
     if (k == "base64") {
-        const auto [mt, d] =
-            std::pair{rs(s, "media_type", "source.media_type"), rs(s, "data", "source.data")};
+        const auto mt = rs(s, "media_type", "source.media_type");
+        const auto d = rs(s, "data", "source.data");
         if (need(!doc || !gen, kBad, "document"); !doc)
             return need(has_w("image/jpeg image/png image/gif image/webp", mt),
                         "Unsupported image type", "source.media_type"),
@@ -282,8 +286,7 @@ Opt<Val> img_part(const Obj& b, bool gen, bool doc) {
     if (k == "url")
         return rs(s, "url", "source.url"),
                need(!gen, "Remote URL sources are unsupported", "source.url"),
-               doc ? kNo
-                   : Opt<Val>(mk("type", "image_url", "image_url", mk("url", Str(so(s, "url")))));
+               doc ? kNo : Opt<Val>(mk("type", "image_url", "image_url", mk("url", so(s, "url"))));
     if (doc && k == "text")
         return rs(s, "data", "source.data"), need(!gen, kBad, "document"), kNo;
     if (doc && k == "content") {
@@ -298,10 +301,11 @@ Opt<Val> img_part(const Obj& b, bool gen, bool doc) {
 }
 Str search_txt(const Obj& b) {
     Str out;
-    ostrs(b, "title source");
-    for (const auto k : {"title"sv, "source"sv})
-        if (const auto s = so(b, k); !s.empty())
-            add_s(out, "\n", s);
+    split("title source", ' ', [&](Sv k) {
+        if (const auto* v = sup(b, k))
+            if (const auto s = rsv(v, k); !s.empty())
+                add_s(out, "\n", s);
+    });
     for (const auto& v : ra(b, "content", "search_result.content")) {
         const auto& c = rov(&v, "search_result.content");
         eq(c, "type", "text", "search_result.content.type");
@@ -321,7 +325,7 @@ void apply_tr(const TBuf& tb, const Obj& b) {
     const auto id = rs(b, "tool_use_id");
     ob(get(b, "is_error"), "is_error");
     Str txt;
-    if (const auto* c = supplied(b, "content")) {
+    if (const auto* c = sup(b, "content")) {
         if (const auto s = c->string())
             txt = Str(*s);
         else
@@ -339,11 +343,12 @@ void apply_tr(const TBuf& tb, const Obj& b) {
                     inv("tool_result.content", kBad);
             }
     }
-    tb.msgs->emplace_back(mk("role", "tool", "tool_call_id", Str(id), "content", std::move(txt)));
+    tb.msgs->emplace_back(mk("role", "tool", "tool_call_id", id, "content", std::move(txt)));
 }
 void apply_blk(TBuf& tb, const Obj& b) {
-    if (const auto k = rs(b, "type", "messages.content.type"); k == "text") {
-        tb.parts.emplace_back(mk("type", "text", "text", Str(rs(b, "text"))));
+    const auto k = rs(b, "type", "messages.content.type");
+    if (k == "text") {
+        tb.parts.emplace_back(mk("type", "text", "text", rs(b, "text")));
     } else if (k == "thinking") {
         const auto t = rs(b, "thinking");
         ostrs(b, "signature");
@@ -362,8 +367,8 @@ void apply_blk(TBuf& tb, const Obj& b) {
         const auto* in = get(b, "input");
         if (in != nullptr)
             rov(in, "tool_use.input");
-        tb.calls.emplace_back(mk("type", "function", "id", Str(rs(b, "id")), "function",
-                                 mk("name", Str(rs(b, "name")), "arguments",
+        tb.calls.emplace_back(mk("type", "function", "id", rs(b, "id"), "function",
+                                 mk("name", rs(b, "name"), "arguments",
                                     in != nullptr ? chat_template_json(*in) : "{}")));
     } else if (k == "tool_result") {
         apply_tr(tb, b);
@@ -375,7 +380,7 @@ void apply_blk(TBuf& tb, const Obj& b) {
 }
 void conv_turn(Arr& msgs, const Val& c, Sv role, bool rp, bool gen) {
     if (c.string()) {
-        msgs.emplace_back(mk("role", Str(role), "content", c));
+        msgs.emplace_back(mk("role", role, "content", c));
         return;
     }
     const auto& bs = rav(&c, "messages.content");
@@ -388,22 +393,25 @@ void conv_turn(Arr& msgs, const Val& c, Sv role, bool rp, bool gen) {
     if (role == "user") {
         need(!tb.parts.empty() || !bs.empty(), "Field required", "messages.user.content");
         if (!tb.parts.empty())
-            msgs.emplace_back(mk("role", Str(role), "content", collapse(std::move(tb.parts))));
+            msgs.emplace_back(mk("role", role, "content", collapse(std::move(tb.parts))));
         return;
     }
-    auto turn = mk("role", Str(role));
+    auto turn = mk("role", role);
     if (!tb.parts.empty() || tb.calls.empty())
-        turn.emplace_back("content", tb.parts.empty() ? Val("") : collapse(std::move(tb.parts)));
+        put(turn, "content", tb.parts.empty() ? Val("") : collapse(std::move(tb.parts)));
     if (!tb.calls.empty())
-        turn.emplace_back("tool_calls", std::move(tb.calls));
+        put(turn, "tool_calls", std::move(tb.calls));
     msgs.emplace_back(std::move(turn));
 }
 bool is_srv_tool(const Obj& t, Sv f) {
     const auto k = so(t, "type");
-    for (const auto pfx : {"web_search_"sv, "computer_"sv, "bash_"sv, "text_editor_"sv}) {
-        if (!k.starts_with(pfx))
-            continue;
-        const auto [fam, suf] = std::pair{pfx.substr(0, pfx.size() - 1), k.substr(pfx.size())};
+    bool hit = false;
+    split("web_search_ computer_ bash_ text_editor_", ' ', [&](Sv pfx) {
+        if (hit || !k.starts_with(pfx))
+            return;
+        hit = true;
+        const auto fam = pfx.substr(0, pfx.size() - 1);
+        const auto suf = k.substr(pfx.size());
         need(suf.size() == 8 &&
                  std::ranges::all_of(suf, [](unsigned char c) { return std::isdigit(c) != 0; }),
              "Expected a server tool type with an eight-digit version", "tools.type");
@@ -414,48 +422,47 @@ bool is_srv_tool(const Obj& t, Sv f) {
                  ? nm == "str_replace_editor" || nm == "str_replace_based_edit_tool"
                  : nm == fam,
              "Invalid server tool name", "tools.name");
-        if (fam == "computer") {
-            for (const auto fk : {"display_width_px"sv, "display_height_px"sv, "display_number"sv})
-                if (const auto* v = supplied(t, fk))
+        if (fam == "computer")
+            split("display_width_px display_height_px display_number", ' ', [&](Sv fk) {
+                if (const auto* v = sup(t, fk))
                     ri(v, fk);
-        } else if (fam == "web_search") {
-            if (const auto* v = supplied(t, "max_uses"))
-                ri(v, "max_uses");
-            osa(t, "allowed_domains"), osa(t, "blocked_domains");
-        }
-        return true;
-    }
-    return false;
+            });
+        else if (fam == "web_search")
+            (sup(t, "max_uses") != nullptr ? (void)ri(sup(t, "max_uses"), "max_uses") : (void)0),
+                osa(t, "allowed_domains"), osa(t, "blocked_domains");
+    });
+    return hit;
 }
 std::vector<std::pair<Sv, Val>> parse_tools(const Obj& req, bool gen) {
     std::vector<std::pair<Sv, Val>> tools;
-    const auto* list = supplied(req, "tools");
+    const auto* list = sup(req, "tools");
     if (list == nullptr)
         return tools;
     const auto& arr = rav(list, "tools");
     for (Sz i = 0; i < arr.size(); ++i) {
-        const auto f = "tools." + std::to_string(i);
+        const auto f = "tools." + to_string(i);
         const auto& t = rov(&arr[i], f);
         if (is_srv_tool(t, f)) {
             need(!gen, "Server tools are unsupported", "tools");
             continue;
         }
+        const auto p = f + ".custom.";
         const auto* def = get(t, "defer_loading");
-        const auto [dfd, nm] =
-            std::pair{ob(def, f + ".custom.defer_loading"), rs(t, "name", f + ".custom.name")};
-        need(!nm.empty(), "Tool name is required", f + ".custom.name"), ostrs(t, "description");
-        if (const auto* ty = supplied(t, "type"))
-            need(ty->string() == "custom", "Input should be 'custom'", f + ".custom.type");
-        auto sc = ro(t, "input_schema", f + ".custom.input_schema");
+        const bool dfd = ob(def, p + "defer_loading");
+        const auto nm = rs(t, "name", p + "name");
+        need(!nm.empty(), "Tool name is required", p + "name"), ostrs(t, "description");
+        if (const auto* ty = sup(t, "type"))
+            need(ty->string() == "custom", "Input should be 'custom'", p + "type");
+        auto sc = ro(t, "input_schema", p + "input_schema");
         if (get(sc, "type") == nullptr)
-            sc.emplace_back("type", "object");
-        auto fn = mk("name", Str(nm), "description", Str(so(t, "description")), "parameters",
-                     std::move(sc), "strict", ob(get(t, "strict"), f + ".custom.strict"));
+            put(sc, "type", "object");
+        auto fn = mk("name", nm, "description", so(t, "description"), "parameters", std::move(sc),
+                     "strict", ob(get(t, "strict"), p + "strict"));
         if (def != nullptr)
-            fn.emplace_back("defer_loading", dfd);
+            put(fn, "defer_loading", dfd);
         auto conv = mk("type", "function", "function", std::move(fn));
         if (def != nullptr)
-            conv.emplace_back("defer_loading", dfd);
+            put(conv, "defer_loading", dfd);
         tools.emplace_back(nm, std::move(conv));
     }
     return tools;
@@ -463,8 +470,9 @@ std::vector<std::pair<Sv, Val>> parse_tools(const Obj& req, bool gen) {
 ChatTools conv_tools(const Obj& req, bool gen) {
     auto tools = parse_tools(req, gen);
     ChatTools sel;
-    auto [nm, k] = std::pair{Sv{}, "auto"sv};
-    if (const auto* ch = supplied(req, "tool_choice")) {
+    Sv nm;
+    Sv k = "auto";
+    if (const auto* ch = sup(req, "tool_choice")) {
         const auto& o = rov(ch, "tool_choice");
         k = rs(o, "type", "tool_choice.type"),
         need(has_w("auto none any tool", k), "Input should be 'auto', 'any', 'tool' or 'none'",
@@ -479,7 +487,7 @@ ChatTools conv_tools(const Obj& req, bool gen) {
              "tool_choice requires at least one custom tool", "tool_choice"),
             nm = so(o, "name"),
             need(k != "tool" ||
-                     (supplied(o, "name") != nullptr &&
+                     (sup(o, "name") != nullptr &&
                       std::ranges::any_of(tools, [&](const auto& t) { return t.first == nm; })),
                  "tool_choice references unknown tool", "tool_choice");
     }
@@ -491,17 +499,17 @@ ChatTools conv_tools(const Obj& req, bool gen) {
     return sel;
 }
 bool parse_think(const Obj& req, bool rp) {
-    const auto* val = supplied(req, "thinking");
+    const auto* val = sup(req, "thinking");
     if (val == nullptr)
         return true;
     const auto& o = rov(val, "thinking");
     const auto t = rs(o, "type", "thinking.type");
     need(has_w("enabled disabled adaptive", t),
          "Input should be 'enabled', 'disabled' or 'adaptive'", "thinking.type");
-    if (const auto* b = supplied(o, "budget_tokens"))
+    if (const auto* b = sup(o, "budget_tokens"))
         need(t == "enabled" && ri(b, "thinking.budget_tokens") >= 1024,
              "Invalid thinking.budget_tokens", "thinking");
-    if (const auto* d = supplied(o, "display"))
+    if (const auto* d = sup(o, "display"))
         need(t != "disabled" && d->string() && has_w("summarized omitted updates", *d->string()),
              "Invalid thinking.display", "thinking.display");
     return need(t == "disabled" || rp,
@@ -510,23 +518,22 @@ bool parse_think(const Obj& req, bool rp) {
            !rp || t != "disabled";
 }
 Sv parse_eff(const Obj& req) {
-    const auto* val = supplied(req, "output_config");
+    const auto* val = sup(req, "output_config");
     if (val == nullptr)
         return ""sv;
     const auto& o = rov(val, "output_config");
     const auto eff = so(o, "effort");
-    need(supplied(o, "effort") == nullptr || has_w("minimal low medium high xhigh max", eff),
+    need(sup(o, "effort") == nullptr || has_w("minimal low medium high xhigh max", eff),
          "Invalid effort", "output_config.effort");
-    if (const auto* b = supplied(o, "task_budget")) {
+    if (const auto* b = sup(o, "task_budget")) {
         const auto& tb = rov(b, "output_config.task_budget");
-        eq(tb, "type", "tokens", "output_config.task_budget.type"),
-            need(ri(get(tb, "total"), "output_config.task_budget.total") > 0,
-                 "Input should be greater than 0", "output_config.task_budget.total");
-        if (const auto* rem = supplied(tb, "remaining"))
-            need(ri(rem, "output_config.task_budget.remaining") >= 0, "Input should be >= 0",
-                 "output_config.task_budget.remaining");
+        const auto f = [](Sv k) { return "output_config.task_budget." + Str(k); };
+        eq(tb, "type", "tokens", f("type")), need(ri(get(tb, "total"), f("total")) > 0,
+                                                  "Input should be greater than 0", f("total"));
+        if (const auto* rem = sup(tb, "remaining"))
+            need(ri(rem, f("remaining")) >= 0, "Input should be >= 0", f("remaining"));
     }
-    if (const auto* cfg = supplied(o, "format")) {
+    if (const auto* cfg = sup(o, "format")) {
         const auto& fo = rov(cfg, "output_config.format");
         eq(fo, "type", "json_schema", "output_config.format.type"),
             ro(fo, "schema", "output_config.format.schema");
@@ -536,39 +543,38 @@ Sv parse_eff(const Obj& req) {
 void add_gopts(Obj& chat, const Obj& req) {
     const auto mx = ri(get(req, "max_tokens"), "max_tokens");
     need(mx > 0 && mx <= 262144, "Invalid max_tokens", "max_tokens"),
-        put(chat, "max_tokens", static_cast<int>(mx), "stream",
-            ob(supplied(req, "stream"), "stream"));
-    for (const auto k : {"temperature"sv, "top_p"sv})
-        if (const auto* v = supplied(req, k)) {
+        put(chat, "max_tokens", static_cast<int>(mx), "stream", ob(sup(req, "stream"), "stream"));
+    split("temperature top_p", ' ', [&](Sv k) {
+        if (const auto* v = sup(req, k)) {
             const auto n = chat_number(*v);
-            need(n.has_value(), "Input should be a valid number", k),
-                chat.emplace_back(k, n.value_or(0.0));
+            need(n.has_value(), "Input should be a valid number", k), put(chat, k, n.value_or(0.0));
         }
-    if (const auto* v = supplied(req, "top_k")) {
+    });
+    if (const auto* v = sup(req, "top_k")) {
         const auto n = ri(v, "top_k");
         need(n >= -1 && n < 0x1p63, "Expected a supported top_k", "top_k"),
-            chat.emplace_back("top_k", static_cast<std::int64_t>(n));
+            put(chat, "top_k", static_cast<std::int64_t>(n));
     }
     if (const auto* st = osa(req, "stop_sequences"))
-        chat.emplace_back("stop", *st);
-    if (const auto* md = supplied(req, "metadata"))
+        put(chat, "stop", *st);
+    if (const auto* md = sup(req, "metadata"))
         rov(md, "metadata");
-    if (const auto* salt = supplied(req, "cache_salt"))
-        chat.emplace_back("cache_salt", Str(rsv(salt, "cache_salt")));
-    for (const auto k : {"bootstrap_host"sv, "bootstrap_port"sv, "bootstrap_room"sv})
-        need(supplied(req, k) == nullptr, "Disaggregated routing is unsupported", k);
-    const auto* oc = supplied(req, "output_config");
-    if (const auto* fmt = oc != nullptr ? supplied(*oc->ordered_object(), "format") : nullptr)
-        chat.emplace_back("response_format", mk("type", "json_schema", "json_schema",
-                                                mk("name", "response", "strict", true, "schema",
-                                                   *get(*fmt->ordered_object(), "schema"))));
+    if (const auto* salt = sup(req, "cache_salt"))
+        put(chat, "cache_salt", rsv(salt, "cache_salt"));
+    split("bootstrap_host bootstrap_port bootstrap_room", ' ',
+          [&](Sv k) { need(sup(req, k) == nullptr, "Disaggregated routing is unsupported", k); });
+    const auto* oc = oo(sup(req, "output_config"));
+    if (const auto* fmt = oc != nullptr ? oo(sup(*oc, "format")) : nullptr)
+        put(chat, "response_format",
+            mk("type", "json_schema", "json_schema",
+               mk("name", "response", "strict", true, "schema", *get(*fmt, "schema"))));
 }
 AnthropicCountChat conv_chat(const Val& value, bool rp, bool gen) {
     const auto& req = rov(&value, "body");
     need(!rs(req, "model").empty(), "Model is required", "model");
     Arr msgs;
     Str sys;
-    if (const auto* s = supplied(req, "system"))
+    if (const auto* s = sup(req, "system"))
         add_sys(sys, *s, false);
     const auto& turns = ra(req, "messages");
     for (const auto& v : turns) {
@@ -584,19 +590,21 @@ AnthropicCountChat conv_chat(const Val& value, bool rp, bool gen) {
     if (!sys.empty())
         msgs.emplace_back(mk("role", "system", "content", std::move(sys)));
     for (const auto& v : turns)
-        if (const auto r = so(*v.ordered_object(), "role"); r != "system")
-            conv_turn(msgs, *get(*v.ordered_object(), "content"), r, rp, gen);
+        if (const auto r = so(*oo(&v), "role"); r != "system")
+            conv_turn(msgs, *get(*oo(&v), "content"), r, rp, gen);
     osa(req, "betas");
     auto opts = mk("chat_template_kwargs", mk("enable_thinking", parse_think(req, rp)));
     if (const auto eff = parse_eff(req); !eff.empty())
-        opts.emplace_back("reasoning_effort", Str(eff));
+        put(opts, "reasoning_effort", eff);
     return AnthropicCountChat(std::move(msgs), conv_tools(req, gen), std::move(opts));
 }
 Sv trim_iws(Sv t) {
     const auto iws = [](Sv s) {
+        char32_t cp = 0;
         if (s.size() == 1)
-            return s[0] == ' ' || (s[0] >= '\t' && s[0] <= '\r');
-        const char32_t cp = s.size() >= 2 && s.size() <= 3 ? read_utf8(s).front() : 0;
+            cp = static_cast<unsigned char>(s[0]);
+        else if (s.size() >= 2 && s.size() <= 3)
+            cp = read_utf8(s).front();
         return cp != 0 && python_whitespace(cp) && (cp < 0x1c || cp > 0x1f);
     };
     for (Sz n = 0; !t.empty() && iws(t.substr(0, n = utf8_lead(t[0]).size));)
@@ -616,9 +624,8 @@ void request_validation::invalid(Sv f, Sv m) {
 bool request_validation::optional_bool(const Val* v, Sv f, bool fb) {
     if (v == nullptr)
         return fb;
-    if (const auto b = chat_boolean(*v))
-        return *b;
-    inv(f, "Input should be a valid boolean");
+    const auto b = chat_boolean(*v);
+    return need(b.has_value(), "Input should be a valid boolean", f), b.value_or(false);
 }
 const Val* supplied(const Obj& fs, Sv k) {
     const auto* v = get(fs, k);
@@ -636,7 +643,10 @@ Opt<detail::IntegerText> detail::scan_integer_text(Sv t, IntegerSeparators seps)
         t.remove_prefix(1);
     if (t.empty() || t[0] < '0' || t[0] > '9')
         return kNo;
-    auto [st, dig, en, sep] = std::tuple{Sv::npos, Sz{0}, Sz{0}, false};
+    Sz st = Sv::npos;
+    Sz dig = 0;
+    Sz en = 0;
+    bool sep = false;
     const bool single = seps == IntegerSeparators::single;
     for (; en < t.size() && t[en] != '.'; ++en) {
         const char c = t[en];
@@ -655,7 +665,7 @@ bool chat_truthy(const Val& v) {
     return !v.is_null() && (!v.boolean() || *v.boolean()) && (!v.number() || *v.number() != 0) &&
            (!v.string() || !v.string()->empty()) && (v.array() == nullptr || !v.array()->empty()) &&
            (v.object() == nullptr || !v.object()->empty()) &&
-           (v.ordered_object() == nullptr || !v.ordered_object()->empty());
+           (oo(&v) == nullptr || !oo(&v)->empty());
 }
 Opt<bool> chat_boolean(const Val& v) {
     if (const auto f = v.boolean())
@@ -683,46 +693,43 @@ Opt<double> chat_number(const Val& v) {
     if (t.front() == '+')
         t.remove_prefix(1);
     double out = 0;
-    const auto r = std::from_chars(t.data(), t.data() + t.size(), out);
-    if (r.ptr != t.data() + t.size())
+    const auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), out);
+    if (p != t.data() + t.size())
         return kNo;
-    if (r.ec == std::errc{})
+    if (ec == std::errc{})
         return out;
-    return w != nullptr && r.ec == std::errc::result_out_of_range
+    return w != nullptr && ec == std::errc::result_out_of_range
                ? Opt<double>(t.front() == '-' ? -INFINITY : INFINITY)
                : kNo;
 }
 void validate_chat_generation(const Obj& body, const Tokenizer& m) {
     constexpr auto kInf = std::numeric_limits<double>::infinity();
-    const auto [mx, lg] = std::pair{bint(body, "max_completion_tokens", 0, kInf, false),
-                                    bint(body, "max_tokens", 0, kInf, false)};
+    const auto mx = bint(body, "max_completion_tokens", 0, kInf, false);
+    const auto lg = bint(body, "max_tokens", 0, kInf, false);
     bint(body, "n", 1, 128, true);
     if (const auto top = bint(body, "top_logprobs", 0, kInf, true);
         top && *top > static_cast<double>(m.vocab_size()))
-        throw Inv("top_logprobs must be in [0, " + std::to_string(m.vocab_size()) + "], got " +
-                  int_lbl(*supplied(body, "top_logprobs"), *top) + ".");
-    if (const auto* tp = supplied(body, "temperature")) {
+        throw Inv("top_logprobs must be in [0, " + to_string(m.vocab_size()) + "], got " +
+                  int_lbl(*sup(body, "top_logprobs"), *top) + ".");
+    if (const auto* tp = sup(body, "temperature")) {
         const auto v = chat_number(*tp);
         fchk(v && std::isfinite(*v) && *v >= 0, "temperature",
              "must be a finite nonnegative number");
     }
     const bool meta = cflag(body, "return_meta_info");
-    for (const auto* fl : {
-             "return_sampling_mask",
-             "return_flat_raw_output_top_logprobs",
-             "return_flat_raw_sampling_mask",
-         })
-        fchk(!cflag(body, fl) || meta, fl, "requires return_meta_info=true.");
+    split("return_sampling_mask return_flat_raw_output_top_logprobs return_flat_raw_sampling_mask",
+          ' ',
+          [&](Sv fl) { fchk(!cflag(body, fl) || meta, fl, "requires return_meta_info=true."); });
     if (const auto b = mx ? mx : lg; b && *b > static_cast<double>(m.context_limit()))
         throw Inv("max_completion_tokens is too large: " +
-                  int_lbl(*supplied(body, mx ? "max_completion_tokens" : "max_tokens"), *b) +
-                  ".This model supports at most " + std::to_string(m.context_limit()) +
+                  int_lbl(*sup(body, mx ? "max_completion_tokens" : "max_tokens"), *b) +
+                  ".This model supports at most " + to_string(m.context_limit()) +
                   " completion tokens.");
     val_rf(body);
 }
 Val normalize_tokenization_tool_schema(const Val& v, Sz idx) {
     try {
-        fchk(v.ordered_object() != nullptr || v.boolean(), "expected", "an object or boolean");
+        fchk(oo(&v) != nullptr || v.boolean(), "expected", "an object or boolean");
         Val root = v;
         std::vector<std::pair<Val*, bool>> st{{&root, false}};
         while (!st.empty()) {
@@ -748,7 +755,7 @@ Obj anthropic_messages_chat(const Val& value, ChatParsers parsers) {
     auto conv = conv_chat(value, parsers.reasoning, true);
     if (conv.messages.empty())
         throw Inv("Messages cannot be empty.");
-    const auto& req = *value.ordered_object();
+    const auto& req = *oo(&value);
     auto& chat = conv.options;
     put(chat, "model", *get(req, "model"), "messages", std::move(conv.messages)),
         add_gopts(chat, req);
@@ -757,12 +764,11 @@ Obj anthropic_messages_chat(const Val& value, ChatParsers parsers) {
             put(chat, "tools", std::move(conv.tools.tools), "parallel_tool_calls",
                 conv.tools.parallel);
         if (conv.tools.choice == ChatToolChoice::required)
-            chat.emplace_back("tool_choice", "required");
+            put(chat, "tool_choice", "required");
         else if (conv.tools.choice == ChatToolChoice::named)
-            chat.emplace_back(
-                "tool_choice",
+            put(chat, "tool_choice",
                 mk("type", "function", "function",
-                   mk("name", Str(so(*supplied(req, "tool_choice")->ordered_object(), "name")))));
+                   mk("name", so(*oo(sup(req, "tool_choice")), "name"))));
     }
     return std::move(chat);
 }

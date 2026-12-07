@@ -2,7 +2,10 @@
 #include "sglang/model_batch_api.h"
 #include "sglang/server/endpoints.h"
 #include "sglang/service_control.h"
+#include <array>
 #include <cerrno>
+#include <charconv>
+#include <ctime>
 #include <poll.h>
 #include <random>
 #include <sys/socket.h>
@@ -14,25 +17,19 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 using namespace std::string_view_literals;
 constexpr auto kEvSse = "text/event-stream; charset=utf-8", kJson = "application/json",
-               kNdj = "application/x-ndjson", kTxt = "text/plain; charset=utf-8",
+               kNdj = "application/x-ndjson",
                kNoTok = "API tokenization capability must use the serving model instance";
 constexpr unsigned kTerm = static_cast<unsigned>(POLLERR | POLLHUP | POLLNVAL);
 constexpr auto cat = [](Str& s, const auto&... a) { (s.append(a), ...); };
 constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
-constexpr auto R = [](Sv s) { return RawJson(s); };
 constexpr auto stopped = [](const Socket& s) { return s.stop_ != nullptr && s.stop_->load(); };
 constexpr auto lo = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
 constexpr auto low_eq = [](Sv a, Sv b) {
     return a.size() == b.size() &&
            std::ranges::equal(a, b, [](char x, char y) { return lo(x) == lo(y); });
 };
-constexpr auto snum = [](Sv s, int c = 0) {
-    return std::from_chars(s.data(), s.data() + s.size(), c), c;
-};
 constexpr auto json_mt = [](Sv ct) {
-    auto m = ct.substr(0, ct.find(';'));
-    const auto a = m.find_first_not_of(" \t");
-    m = a == Sv::npos ? Sv{} : m.substr(a, m.find_last_not_of(" \t") - a + 1);
+    const auto m = trim_ws(ct.substr(0, ct.find(';')));
     return low_eq(m, kJson) || (m.size() > 5 && m.ends_with("+json"));
 };
 bool wait_out(const Socket& s) {
@@ -43,23 +40,20 @@ bool wait_out(const Socket& s) {
             return false;
         pollfd p(s.fd_, POLLOUT, 0);
         const int r = ::poll(&p, 1, static_cast<int>(std::min<I64>(ms.count(), 100)));
-        if (r > 0)
-            return (static_cast<unsigned>(p.revents) & static_cast<unsigned>(POLLOUT)) != 0U &&
-                   (static_cast<unsigned>(p.revents) & kTerm) == 0U;
+        if (r > 0) {
+            const auto ev = static_cast<unsigned>(p.revents);
+            return (ev & static_cast<unsigned>(POLLOUT)) != 0U && (ev & kTerm) == 0U;
+        }
         if (r < 0 && errno != EINTR)
             return false;
     }
 }
 bool send_all(const Socket& s, Sv b, bool sd = false) {
-    while (!b.empty() && (!stopped(s) || sd)) {
-        const auto n = ::send(s.fd_, b.data(), b.size(), MSG_NOSIGNAL);
-        if (n > 0) {
+    while (!b.empty() && (!stopped(s) || sd))
+        if (const auto n = ::send(s.fd_, b.data(), b.size(), MSG_NOSIGNAL); n > 0)
             b.remove_prefix(static_cast<Sz>(n));
-            continue;
-        }
-        if (n == 0 || (errno != EINTR && (errno != EAGAIN || !wait_out(s))))
+        else if (n == 0 || (errno != EINTR && (errno != EAGAIN || !wait_out(s))))
             return false;
-    }
     return b.empty();
 }
 bool write_resp(const Socket& s, Sv st, Sv ct, Sv body, Sv extra = "", bool head = false) {
@@ -70,10 +64,9 @@ bool write_resp(const Socket& s, Sv st, Sv ct, Sv body, Sv extra = "", bool head
     const bool ok = send_all(s, h, st == kUnavail);
     return s.record_response(snum(st), !ok), ok;
 }
-void wframe_err(const Socket& c, const SglangHttpRequestV1& in, const NativeGenerate* d, Sv st,
-                Sv msg) {
+void wframe_err(const Socket& c, const SglangHttpRequestV1& in, const NGen* d, Sv st, Sv msg) {
     const auto p = matchable_route_path(view(in.path));
-    const auto tok = tokenization_route({view(in.method), p});
+    const auto tok = tokenization_route(p, view(in.method) == "POST");
     if ((tok == TokenizationRoute::anthropic_count &&
          (d == nullptr || !ollama_overrides_count(*d, p))) ||
         p == "/v1/messages")
@@ -99,30 +92,33 @@ Args parse_args(const SglangPluginArgsV1& args, bool rec) {
         "--dep-max-active --dep-max-waiting --dep-max-target-rows --dep-cache-pages "
         "--dep-prefix-rewind --checkpoint --http-max-body-bytes";
     Args out;
-    if (rec && args.argv != nullptr)
-        for (int i = 0; i < args.argc; ++i)
-            cat(out.launch_command, i > 0 ? " " : "", args.argv[i]);
+    for (int i = 0; rec && args.argv != nullptr && i < args.argc; ++i)
+        cat(out.launch_command, i > 0 ? " " : "", args.argv[i]);
     for (int i = 1; i < args.argc; ++i) {
         const Sv a(args.argv[i]);
         const auto eq = a.find('=');
         const auto k = eq == Sv::npos ? a : a.substr(0, eq);
         if (has_w(kFl, a)) {
             out.enable_response_store |= a == "--enable-response-store";
-            continue;
-        }
-        chk(has_w(kVal, k), "Unknown option: " + Str(a)),
-            chk(eq != Sv::npos || i + 1 < args.argc, "Missing value for " + Str(k));
-        const Sv v = eq == Sv::npos ? Sv(args.argv[++i]) : a.substr(eq + 1);
-        if (k == "--port") {
-            int p = 0;
-            const auto [e, ec] = std::from_chars(v.data(), v.data() + v.size(), p);
-            chk(ec == std::errc{} && e == v.data() + v.size() && p > 0 && p <= 65535,
-                "Expected --port in 1..65535"),
-                out.port = p;
+        } else {
+            chk(has_w(kVal, k), "Unknown option: " + Str(a)),
+                chk(eq != Sv::npos || i + 1 < args.argc, "Missing value for " + Str(k));
+            const Sv v = eq == Sv::npos ? Sv(args.argv[++i]) : a.substr(eq + 1);
+            if (k == "--port") {
+                int p = 0;
+                const auto [e, ec] = std::from_chars(v.data(), v.data() + v.size(), p);
+                chk(ec == std::errc{} && e == v.data() + v.size() && p > 0 && p <= 65535,
+                    "Expected --port in 1..65535"),
+                    out.port = p;
+            }
         }
     }
     return out;
 }
+constexpr auto opt_s = [](bool c, SglangStringV1 v) { return c ? JVal(view(v)) : JVal(nullptr); };
+constexpr auto m_err = [](const SglangErrorV1& e) {
+    return e.message[0] != '\0' ? e.message : "Model call failed";
+};
 Str model_info(const Tokenizer& tok) {
     const auto& p = tok.profile();
     const auto cp = view(p.checkpoint);
@@ -130,17 +126,13 @@ Str model_info(const Tokenizer& tok) {
     return jk("model_path", cp, "served_model_name", view(p.served_name), "tokenizer_path", cp,
               "is_generation", true, "preferred_sampling_params", nullptr, "weight_version",
               view(p.weight_version), "load_format", view(p.load_format), "reasoning_parser",
-              re ? JVal(view(p.reasoning_parser)) : JVal(nullptr), "tool_call_parser",
-              p.tool_calls_enabled != 0 ? JVal(view(p.tool_call_parser)) : JVal(nullptr),
-              "disaggregation_mode", "null", "has_image_understanding",
-              p.has_image_understanding != 0, "has_audio_understanding",
+              opt_s(re, p.reasoning_parser), "tool_call_parser",
+              opt_s(p.tool_calls_enabled != 0, p.tool_call_parser), "disaggregation_mode", "null",
+              "has_image_understanding", p.has_image_understanding != 0, "has_audio_understanding",
               p.has_audio_understanding != 0, "model_type", view(p.model_type), "architectures",
               R("[" + qstr(view(p.architecture)) + "]"));
 }
-constexpr auto m_err = [](const SglangErrorV1& e) {
-    return e.message[0] != '\0' ? e.message : "Model call failed";
-};
-Str server_info(const Args& a, double up, const BatchService& svc, const SglangModelBatchV1* mapi,
+Str server_info(const Args& a, double up, const Bsvc& svc, const SglangModelBatchV1* mapi,
                 void* mctx, const Tokenizer& tok) {
     const auto& p = tok.profile();
     const auto& c = svc.config();
@@ -151,10 +143,11 @@ Str server_info(const Args& a, double up, const BatchService& svc, const SglangM
         throw Run(m_err(e));
     const bool de = c.mtp_steps != 0;
     const bool hd = dep.has_value();
-    const auto dm = dep.value_or(SglangSchedulerDepMetricsV1{});
     const bool re = tok.text_chat_reasoning().value_or(p.reasoning_enabled != 0);
+    const auto dm = dep.value_or(SglangSchedulerDepMetricsV1{});
     const auto cp = view(p.checkpoint);
     Vec<Str> pools;
+    Vec<Str> ist;
     for (int r = 0, n = hd ? dm.rank_count : b.tp_size; r < n; ++r) {
         SglangModelDeviceV1 d{};
         if (const int st = mapi->device(mctx, r, &d, &e); st == 0)
@@ -166,18 +159,13 @@ Str server_info(const Args& a, double up, const BatchService& svc, const SglangM
             throw Run(m_err(e));
     }
     const auto st = svc.runtime_state();
-    Vec<Str> ist;
-    if (!hd)
-        ist.push_back(jk("dp_rank", 0, "world_size", 1, "effective_max_running_requests_per_dp",
-                         c.max_active, "ready", st.ready, "num_running_reqs", st.running_requests,
-                         "generation_tokens_total", st.generation_tokens));
-    else
-        for (int r = 0; r < dm.rank_count; ++r)
-            ist.push_back(jk("dp_rank", r, "world_size", dm.rank_count,
-                             "effective_max_running_requests_per_dp", dm.max_active_per_rank,
-                             "ready", st.ready, "num_running_reqs", dm.ranks[r].active,
-                             "num_waiting_reqs", dm.ranks[r].waiting, "resident_pages",
-                             dm.ranks[r].resident_pages));
+    for (int r = 0, n = hd ? dm.rank_count : 1; r < n; ++r)
+        ist.push_back(jk("dp_rank", r, "world_size", n, "effective_max_running_requests_per_dp",
+                         hd ? dm.max_active_per_rank : c.max_active, "ready", st.ready,
+                         "num_running_reqs", hd ? dm.ranks[r].active : st.running_requests,
+                         "generation_tokens_total", j_if(!hd, st.generation_tokens),
+                         "num_waiting_reqs", j_if(hd, dm.ranks[r].waiting), "resident_pages",
+                         j_if(hd, dm.ranks[r].resident_pages)));
     Str seed = "null";
     if (de)
         seed = b.tensor_core_prefill == 0 || b.draft_wmma_seed_fc == 0
@@ -186,35 +174,36 @@ Str server_info(const Args& a, double up, const BatchService& svc, const SglangM
                         "outside_shape_limits", "simt_bf16_fp32", "min_prompt_tokens",
                         b.draft_seed_min_prompt_tokens, "min_rows", b.draft_seed_min_rows,
                         "max_rows", b.draft_seed_max_rows);
-    return jk(
-        "frontend", "cpp", "version", nullptr, "supports_inline_system",
-        p.supports_inline_system != 0, "enable_multimodal", p.has_image_understanding != 0, "host",
-        "127.0.0.1", "dp_size", c.dp_size, "tp_size", c.tp_size, "pp_size", c.pp_size,
-        "launch_command", a.launch_command, "model_path", cp, "tokenizer_path", cp,
-        "served_model_name", view(p.served_name), "port", a.port, "device", b.device,
-        "tensor_parallel", b.tp_size, "gpu_memory_utilization",
-        R(std::to_string(b.gpu_memory_utilization)), "prefix_gqa_pages", c.prefix_gqa_pages,
-        "prefix_gdn_slots", c.prefix_gdn_slots, "resident_prefix_cache",
-        c.prefix_cache_enabled != 0, "device_memory_pools", R(join_raw(pools)),
-        "max_running_requests", c.max_active, "max_num_batched_tokens", c.max_num_batched_tokens,
-        "mtp_steps", c.mtp_steps, "mtp_int8_head", b.has_int8_draft_head != 0, "mtp_online_gqa",
-        b.draft_online_attention != 0 && de && c.max_active >= 2, "certified_int8_verify_head",
-        b.has_certified_vocab != 0, "prefix_cache_entries", 0, "fp8_prefill",
-        b.tensor_core_prefill != 0 ? "tensor-core" : "exact", "target_gqa",
-        b.grouped_target_attention != 0 ? "grouped-split" : "exact", "paired_prefill",
-        b.paired_prefill != 0 && c.max_active >= 2 &&
-            c.max_num_batched_tokens >= b.paired_prefill_threshold,
-        "sampling_defaults", p.use_model_sampling_defaults != 0 ? "model" : "openai",
-        "reasoning_parser", re ? JVal(view(p.reasoning_parser)) : JVal(nullptr), "tool_call_parser",
-        p.tool_calls_enabled != 0 ? JVal(view(p.tool_call_parser)) : JVal(nullptr), "eager",
-        c.eager != 0, "trace_batches", c.trace_batches != 0, "batch_cuda_graphs", c.eager == 0,
-        "startup_time", R(jk("server_e2e", R(std::to_string(up)))), "ep_size",
-        j_if(hd, dm.rank_count), "dep_prefix_rewind_rows", j_if(hd, dm.rewind_rows),
-        "dep_page_tokens", j_if(hd, dm.page_tokens), "dep_page_bytes", j_if(hd, dm.page_bytes),
-        "dep_cache_pages_per_rank", j_if(hd, dm.page_capacity_per_rank),
-        "dep_max_target_rows_per_rank", j_if(hd, dm.max_target_rows_per_rank),
-        "dep_max_waiting_per_rank", j_if(hd, dm.max_waiting_per_rank), "internal_states",
-        R(join_raw(ist)), "mtp_seed_fc", j_if(!hd, R(seed)));
+    const auto J = [](bool ok, auto v) { return j_if(ok, v); };
+    return jk("frontend", "cpp", "version", nullptr, "supports_inline_system",
+              p.supports_inline_system != 0, "enable_multimodal", p.has_image_understanding != 0,
+              "host", "127.0.0.1", "dp_size", c.dp_size, "tp_size", c.tp_size, "pp_size", c.pp_size,
+              "launch_command", a.launch_command, "model_path", cp, "tokenizer_path", cp,
+              "served_model_name", view(p.served_name), "port", a.port, "device", b.device,
+              "tensor_parallel", b.tp_size, "gpu_memory_utilization",
+              R(std::to_string(b.gpu_memory_utilization)), "prefix_gqa_pages", c.prefix_gqa_pages,
+              "prefix_gdn_slots", c.prefix_gdn_slots, "resident_prefix_cache",
+              c.prefix_cache_enabled != 0, "device_memory_pools", R(join_raw(pools)),
+              "max_running_requests", c.max_active, "max_num_batched_tokens",
+              c.max_num_batched_tokens, "mtp_steps", c.mtp_steps, "mtp_int8_head",
+              b.has_int8_draft_head != 0, "mtp_online_gqa",
+              b.draft_online_attention != 0 && de && c.max_active >= 2,
+              "certified_int8_verify_head", b.has_certified_vocab != 0, "prefix_cache_entries", 0,
+              "fp8_prefill", b.tensor_core_prefill != 0 ? "tensor-core" : "exact", "target_gqa",
+              b.grouped_target_attention != 0 ? "grouped-split" : "exact", "paired_prefill",
+              b.paired_prefill != 0 && c.max_active >= 2 &&
+                  c.max_num_batched_tokens >= b.paired_prefill_threshold,
+              "sampling_defaults", p.use_model_sampling_defaults != 0 ? "model" : "openai",
+              "reasoning_parser", opt_s(re, p.reasoning_parser), "tool_call_parser",
+              opt_s(p.tool_calls_enabled != 0, p.tool_call_parser), "eager", c.eager != 0,
+              "trace_batches", c.trace_batches != 0, "batch_cuda_graphs", c.eager == 0,
+              "startup_time", R(jk("server_e2e", R(std::to_string(up)))), "ep_size",
+              J(hd, dm.rank_count), "dep_prefix_rewind_rows", J(hd, dm.rewind_rows),
+              "dep_page_tokens", J(hd, dm.page_tokens), "dep_page_bytes", J(hd, dm.page_bytes),
+              "dep_cache_pages_per_rank", J(hd, dm.page_capacity_per_rank),
+              "dep_max_target_rows_per_rank", J(hd, dm.max_target_rows_per_rank),
+              "dep_max_waiting_per_rank", J(hd, dm.max_waiting_per_rank), "internal_states",
+              R(join_raw(ist)), "mtp_seed_fc", J(!hd, R(seed)));
 }
 constexpr char kUsage[] =
     "sglang-server options: [--checkpoint PATH] [--device ORDINAL] [--max-active N] [--mtp-steps "
@@ -317,7 +306,7 @@ int vhdr(void* x, const SglangHttpRequestV1* in) noexcept {
     try {
         const auto m = view(in->method);
         const auto p = matchable_route_path(view(in->path));
-        const auto tok = tokenization_route({m, p});
+        const auto tok = tokenization_route(p, m == "POST");
         const Opt<Sz> len = in->content_length_present != 0 ? Opt<Sz>{in->content_length} : kNo;
         const Opt<Sv> ct = in->content_type_present != 0 ? Opt<Sv>{view(in->content_type)} : kNo;
         try {
@@ -347,17 +336,16 @@ int vhdr(void* x, const SglangHttpRequestV1* in) noexcept {
 }
 void sdown(void* x) noexcept {
     try {
-        serving_shutdown(*static_cast<Server*>(x)->conns);
+        serving_ctl(*static_cast<Server*>(x)->conns, 0);
     } catch (...) {
         std::terminate();
     }
 }
-void ferr(void* x, const SglangHttpRequestV1* in, const char* status,
-          const char* message) noexcept {
+void ferr(void* x, const SglangHttpRequestV1* in, const char* st, const char* msg) noexcept {
     const auto& s = *static_cast<Server*>(x);
     const Socket c(in->socket_fd, in->receipt, serving_cancelled(*s.conns));
     try {
-        wframe_err(c, *in, s.ng.get(), status, message);
+        wframe_err(c, *in, s.ng.get(), st, msg);
     } catch (...) {
         c.record_response(500, true);
     }
@@ -371,13 +359,11 @@ constexpr SglangServiceHooksV1 kHooks(
     [](void* x, SglangErrorV1* e) noexcept {
         return guard(e, "Unknown protocol quiesce error", [&] {
             const auto& s = *static_cast<Server*>(x);
-            return serving_quiesce(*s.conns), s.svc.quiesce(), 0;
+            return serving_ctl(*s.conns, 1), s.svc.quiesce(), 0;
         });
     },
     nullptr);
-constexpr std::array<SglangCapabilitySpecV1, 1> kCaps{
-    SglangCapabilitySpecV1(SGLANG_HTTP_CAPABILITY, SGLANG_HTTP_VERSION),
-};
+constexpr SglangCapabilitySpecV1 kCaps(SGLANG_HTTP_CAPABILITY, SGLANG_HTTP_VERSION);
 constexpr std::array<SglangDependencyV1, 5> kDeps{
     SglangDependencyV1(SGLANG_MODEL_CAPABILITY, "^1.0.0"),
     SglangDependencyV1(SGLANG_MODEL_BATCH_CAPABILITY, "^2.0.0"),
@@ -408,8 +394,7 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** inst,
             const auto* s = static_cast<Server*>(x);
             if (s->reg != 0 && s->ctrl->remove_hooks(s->cctx, s->reg, e) != 0)
                 return 1;
-            delete s;
-            return 0;
+            return delete s, 0;
         };
         if (host->track_cleanup(host->context, cl, cand.get(), err) != 0)
             return 1;
@@ -448,20 +433,17 @@ constexpr SglangHttpV1 kHttp(
     [](void* x) noexcept { return static_cast<Server*>(x)->svc.config().max_active + 1; }, sdown,
     nullptr, ferr);
 constexpr SglangPluginV1 kPlugin(
-    SGLANG_PLUGIN_ABI_V1, sizeof(SglangPluginV1), "api-protocols", "2.0.0", kCaps.data(),
-    kCaps.size(), kDeps.data(), kDeps.size(), start,
+    SGLANG_PLUGIN_ABI_V1, sizeof(SglangPluginV1), "api-protocols", "2.0.0", &kCaps, 1, kDeps.data(),
+    kDeps.size(), start,
     [](void* inst, SglangErrorV1* err) noexcept {
         return inst == nullptr ? 0 : guard(err, "Unknown protocol shutdown error", [&] {
-            const auto& s = *static_cast<Server*>(inst);
-            return serving_shutdown(*s.conns), serving_join(*s.conns), 0;
+            return serving_ctl(*static_cast<Server*>(inst)->conns, 2), 0;
         });
     },
     [](void* inst, const char* name, SglangCapabilityV1* cap, SglangErrorV1* err) noexcept {
         if (inst != nullptr && name != nullptr && Sv(name) == SGLANG_HTTP_CAPABILITY)
             return *cap = SglangCapabilityV1(&kHttp, static_cast<Server*>(inst)), 0;
-        const Sv msg = "Unknown protocol capability";
-        return std::copy_n(msg.begin(), msg.size(), err->message), err->message[msg.size()] = '\0',
-                                                                   1;
+        return std::copy_n("Unknown protocol capability", 28, err->message), 1;
     },
     [](const SglangPluginArgsV1* a, SglangErrorV1* e) noexcept {
         return guard(e, "Unknown protocol argument error",
@@ -470,12 +452,34 @@ constexpr SglangPluginV1 kPlugin(
     kUsage);
 constexpr auto es_send = [](EventStream& e, Sv b) {
     const bool ok = send_all(*e.conn_, b);
-    if (ok)
-        e.last_ = Clock::now();
-    else
-        e.conn_->record_response(200, true);
-    return ok;
+    return ok ? (void)(e.last_ = Clock::now()) : e.conn_->record_response(200, true), ok;
 };
+bool vhost(Sv a) {
+    if (a.empty() || a.find_first_of("\r\n\0/\\@?#"sv) != Sv::npos)
+        return false;
+    auto p = a.rfind(':');
+    if (a.front() == '[') {
+        const auto cl = a.find(']');
+        if (cl == Sv::npos || (cl + 1 < a.size() && a[cl + 1] != ':'))
+            return false;
+        p = cl + 1 < a.size() ? cl + 1 : Sv::npos;
+    }
+    if (p == Sv::npos)
+        return true;
+    unsigned port = 0;
+    const auto ps = a.substr(p + 1);
+    const auto [e, ec] = std::from_chars(ps.data(), ps.data() + ps.size(), port);
+    return !ps.empty() && ec == std::errc{} && e == ps.data() + ps.size() && port <= 65535U;
+}
+void app_url(Str& o, Sv v, bool q) {
+    for (const char c : v)
+        if (const auto b = static_cast<unsigned char>(c);
+            (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            Sv(q ? "-_.~/?&=+$,:;@!*'()%" : "-_.~/").contains(c))
+            o += c;
+        else
+            o += '%', o += "0123456789ABCDEF"[b >> 4U], o += "0123456789ABCDEF"[b & 0x0FU];
+}
 }
 Str qstr(Sv s) {
     Str o;
@@ -483,6 +487,30 @@ Str qstr(Sv s) {
 }
 bool has_w(Sv list, Sv w) {
     return !w.empty() && !w.contains(' ') && (" " + Str(list) + " ").contains(" " + Str(w) + " ");
+}
+int snum(Sv s) {
+    int c = 0;
+    return std::from_chars(s.data(), s.data() + s.size(), c), c;
+}
+Sv trim_ws(Sv s) {
+    const auto f = s.find_first_not_of(" \t\r\n");
+    return f == Sv::npos ? Sv{} : s.substr(f, s.find_last_not_of(" \t\r\n") - f + 1);
+}
+Str utc_iso(bool ms, Opt<I64> sec) {
+    using namespace std::chrono;
+    const auto now = system_clock::now();
+    const auto fl = floor<seconds>(now);
+    const auto ut = sec ? static_cast<std::time_t>(*sec) : system_clock::to_time_t(fl);
+    std::tm utc{};
+    std::array<char, 26> d{};
+    if (gmtime_r(&ut, &utc) == nullptr ||
+        std::strftime(d.data(), d.size(), ms ? "%Y-%m-%dT%H:%M:%S" : "%Y-%m-%dT%H:%M:%S+00:00",
+                      &utc) == 0U)
+        throw Run("Cannot format UTC timestamp");
+    if (!ms)
+        return d.data();
+    auto f = std::to_string(1000 + duration_cast<milliseconds>(now - fl).count());
+    return f.front() = '.', Str(d.data()) + f + 'Z';
 }
 JVal j_if(bool c, JVal v) {
     return c ? std::move(v) : JVal(SkipVal{});
@@ -502,7 +530,7 @@ Str j_kv(std::initializer_list<JVal> kv) {
                     x != nullptr ? json::append_quoted(o, x) : (void)(o += "null");
                 else if constexpr (std::is_same_v<T, Sv> || std::is_same_v<T, Str>)
                     json::append_quoted(o, x);
-                else if constexpr (std::is_same_v<T, RawJson>)
+                else if constexpr (std::is_same_v<T, R>)
                     o += x.text;
                 else if constexpr (std::is_same_v<T, double>)
                     o += chat_template_json(Val(x), true);
@@ -566,37 +594,26 @@ const Arr* as_arr(const Val* v) {
 const JObj* as_obj(const Val* v) {
     return v != nullptr ? v->object() : nullptr;
 }
-const Obj* as_oobj(const Val* v) {
-    return v != nullptr ? v->ordered_object() : nullptr;
-}
 bool has(const Val* v) {
     return v != nullptr && !v->is_null();
-}
-bool is_t(const Val* v) {
-    return v != nullptr && v->boolean() == true;
-}
-Sv as_sv(const Val* v, Sv def) {
-    return v != nullptr ? v->string().value_or(def) : def;
 }
 Sv need_sv(const Val& v, const char* m) {
     const auto s = v.string();
     return chk(s.has_value(), m), s.value_or("");
-}
-bool need_bool(const Val& v, const char* m) {
-    const auto b = v.boolean();
-    return chk(b.has_value(), m), b.value_or(false);
 }
 U64 need_u64(const Val& v, const char* m) {
     const auto u = v.unsigned_integer();
     return chk(u.has_value(), m), u.value_or(0);
 }
 const Arr& need_arr(const Val& v, const char* m) {
-    const auto* a = v.array();
-    return chk(a != nullptr, m), *a;
+    if (const auto* a = v.array())
+        return *a;
+    bad(m);
 }
 const JObj& need_obj(const Val& v, const char* m) {
-    const auto* o = v.object();
-    return chk(o != nullptr, m), *o;
+    if (const auto* o = v.object())
+        return *o;
+    bad(m);
 }
 Socket::Socket(int fd, SglangHttpReceiptV1 r, const std::atomic<bool>& s)
     : fd_(fd), receipt_(r), stop_(&s) {
@@ -631,42 +648,20 @@ Str random_request_id(Sv pfx) {
             o.push_back("0123456789abcdef"[v & 0x0FU]);
     return o;
 }
-Str decode_url(Sv s, bool plus) {
-    Str o;
-    o.reserve(s.size());
-    const auto hv = [](char c) {
-        const auto p = Sv("0123456789abcdef").find(lo(c));
-        return p == Sv::npos ? -1 : static_cast<int>(p);
-    };
-    for (Sz i = 0; i < s.size(); ++i)
-        if (s[i] == '%' && i + 2 < s.size()) {
-            const int hi = hv(s[i + 1]);
-            const int lv = hv(s[i + 2]);
-            if (hi >= 0 && lv >= 0)
-                o.push_back(static_cast<char>((static_cast<unsigned>(hi) << 4U) |
-                                              static_cast<unsigned>(lv))),
-                    i += 2;
-            else
-                o += '%';
-        } else {
-            o += plus && s[i] == '+' ? ' ' : s[i];
-        }
-    return o;
-}
 Sv matchable_route_path(Sv p) {
     while (p.size() > 1 && p.ends_with('/'))
         p.remove_suffix(1);
     return p;
 }
-TokenizationRoute tokenization_route(RouteTarget t) {
-    if (t.method != "POST")
+TokenizationRoute tokenization_route(Sv p, bool post) {
+    if (!post)
         return TokenizationRoute::none;
-    if (t.path == "/v1/messages/count_tokens")
+    if (p == "/v1/messages/count_tokens")
         return TokenizationRoute::anthropic_count;
-    if (has_w("/tokenize /v1/tokenize", t.path))
+    if (has_w("/tokenize /v1/tokenize", p))
         return TokenizationRoute::tokenize;
-    return has_w("/detokenize /v1/detokenize", t.path) ? TokenizationRoute::detokenize
-                                                       : TokenizationRoute::none;
+    return has_w("/detokenize /v1/detokenize", p) ? TokenizationRoute::detokenize
+                                                  : TokenizationRoute::none;
 }
 bool disconnected(const Socket& s) {
     if (stopped(s))
@@ -694,36 +689,7 @@ bool wmna(const Socket& s, Sv allow, bool head) {
                       "Allow: " + Str(allow) + "\r\n", head),
            true;
 }
-namespace {
-bool vhost(Sv a) {
-    if (a.empty() || a.find_first_of("\r\n\0/\\@?#"sv) != Sv::npos)
-        return false;
-    auto p = a.rfind(':');
-    if (a.front() == '[') {
-        const auto cl = a.find(']');
-        if (cl == Sv::npos || (cl + 1 < a.size() && a[cl + 1] != ':'))
-            return false;
-        p = cl + 1 < a.size() ? cl + 1 : Sv::npos;
-    }
-    if (p == Sv::npos)
-        return true;
-    unsigned port = 0;
-    const auto ps = a.substr(p + 1);
-    const auto [e, ec] = std::from_chars(ps.data(), ps.data() + ps.size(), port);
-    return !ps.empty() && ec == std::errc{} && e == ps.data() + ps.size() && port <= 65535U;
-}
-void app_url(Str& o, Sv v, bool q) {
-    for (const char c : v) {
-        const auto b = static_cast<unsigned char>(c);
-        if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
-            Sv(q ? "-_.~/?&=+$,:;@!*'()%" : "-_.~/").contains(c))
-            o += c;
-        else
-            o += '%', o += "0123456789ABCDEF"[b >> 4U], o += "0123456789ABCDEF"[b & 0x0FU];
-    }
-}
-}
-bool wred(const Socket& s, const HttpRequest& r, Sv target) {
+bool wred(const Socket& s, const Req& r, Sv target) {
     Str loc;
     if (!r.host.empty() && vhost(r.host))
         cat(loc, "http://", r.host);
@@ -744,11 +710,6 @@ Str ant_err(Sv ty, Sv m) {
 bool want(const Socket& s, Sv st, Sv ty, Sv m) {
     return wjson(s, st, ant_err(ty, m)), true;
 }
-bool wgh(const Socket& s, bool ok) {
-    return write_resp(s, ok ? kOk : kUnavail, ok ? kTxt : kJson,
-                      ok ? "" : jk("error", "Generation health check failed")),
-           true;
-}
 EventStream::EventStream(const Socket& c, Format f) : conn_(&c), fmt_(f) {
 }
 EventStream::~EventStream() {
@@ -763,10 +724,8 @@ bool EventStream::start() {
         "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     const bool ok = send_all(*conn_, h);
     if (ok)
-        last_ = Clock::now(), conn_->record_response(200, false);
-    else
-        conn_->record_response(499, true);
-    return ok;
+        last_ = Clock::now();
+    return conn_->record_response(ok ? 200 : 499, !ok), ok;
 }
 bool EventStream::poll() {
     if (disconnected(*conn_))
@@ -778,19 +737,18 @@ bool EventStream::write(Sv payload, Opt<Sv> ev) {
     if (!start())
         return false;
     Str f;
-    if (fmt_ == Format::sse)
-        cat(f, ev && !ev->empty() ? "event: " : "", ev && !ev->empty() ? *ev : Sv{},
-            ev && !ev->empty() ? "\n" : "", "data: ", payload, "\n\n");
-    else
+    if (fmt_ != Format::sse)
         cat(f, payload, "\n");
+    else if (ev && !ev->empty())
+        cat(f, "event: ", *ev, "\ndata: ", payload, "\n\n");
+    else
+        cat(f, "data: ", payload, "\n\n");
     return es_send(*this, f);
 }
 bool EventStream::end() {
     if (ended_ || !start())
         return ended_;
-    if (fmt_ == Format::ndjson || es_send(*this, "data: [DONE]\n\n"))
-        ended_ = true;
-    return ended_;
+    return ended_ = fmt_ == Format::ndjson || es_send(*this, "data: [DONE]\n\n");
 }
 ModelMedia vision_encode(const Tokenizer& m, const MediaPrompt& pr, const DecoderCallbacks& cb) {
     const MediaViews vs(pr.parts);
@@ -815,19 +773,17 @@ ModelMedia vision_encode(const Tokenizer& m, const MediaPrompt& pr, const Decode
         throw Run("Model returned no encoded media receipt");
     return r;
 }
-DecoderResult vision_generate(const Tokenizer& m, const BatchService& svc, int slot,
-                              const MediaPrompt& pr, const Vec<int>& exp, const DecoderOptions& opt,
-                              const DecoderCallbacks& cb, const ModelConstraint& con, int dp) {
-    const auto canc = [] {
-        DecoderResult r;
-        return r.finish_reason = DecoderFinishReason::cancelled, r;
-    };
+Dres vision_generate(const Tokenizer& m, const Bsvc& svc, int slot, const MediaPrompt& pr,
+                     const Vec<int>& exp, const Dopt& opt, const DecoderCallbacks& cb,
+                     const ModelConstraint& con, int dp) {
+    Dres canc{};
+    canc.finish_reason = DecoderFinishReason::cancelled;
     if (opt.max_new_tokens == 0)
-        return cb.is_cancelled && cb.is_cancelled() ? canc() : DecoderResult{};
+        return cb.is_cancelled && cb.is_cancelled() ? canc : Dres{};
     const auto md = vision_encode(m, pr, cb);
     const auto& ids = view(m.profile().tool_call_parser) == "deepseek_v41" ? exp : pr.template_ids;
     return md ? svc.generate(slot, ids, opt, cb, md, pr.expanded_tokens, nullptr, con, {}, dp)
-              : canc();
+              : canc;
 }
 }
 extern "C" const SglangPluginV1* sglang_plugin_v1() {

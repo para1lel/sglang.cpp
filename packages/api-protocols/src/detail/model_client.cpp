@@ -27,9 +27,9 @@ constexpr auto trap = [](auto&& f) noexcept {
         return 1;
     }
 };
-constexpr auto call = [](auto fn) {
+constexpr auto call = [](auto fn, auto&&... a) {
     SglangErrorV1 e{};
-    model_status(fn(&e), e);
+    model_status(fn(std::forward<decltype(a)>(a)..., &e), e);
 };
 template <typename T> int put_toks(void* p, SglangModelTokensV1 ts) noexcept {
     return trap([&] {
@@ -43,26 +43,19 @@ int put_str(void* p, SglangStringV1 v) noexcept {
 template <typename T>
 void enc_ch(const Tokenizer& tk, Vec<T>& o, Sv in, Sz lim, Span<Sz> bnd,
             Span<SglangModelLiteralV1> lits) {
-    if (!lits.empty()) {
-        call([&](auto* e) {
-            return tk.api().encode_excluding(tk.context(), bytes(in), lim - o.size(), lits.data(),
-                                             lits.size(), put_toks<T>, &o, e);
-        });
-        return;
-    }
+    if (!lits.empty())
+        return call(tk.api().encode_excluding, tk.context(), bytes(in), lim - o.size(), lits.data(),
+                    lits.size(), put_toks<T>, &o);
     for (Sz i = 0, st = 0; i <= bnd.size(); ++i) {
         const auto ed = i < bnd.size() ? bnd[i] : in.size();
-        call([&](auto* e) {
-            return tk.api().encode(tk.context(), bytes(in.substr(st, ed - st)), lim - o.size(), 0,
-                                   put_toks<T>, &o, e);
-        }),
+        call(tk.api().encode, tk.context(), bytes(in.substr(st, ed - st)), lim - o.size(), 0,
+             put_toks<T>, &o),
             st = ed;
     }
 }
 const SglangModelProfileV1* check_prof(SglangCapabilityV1 cap) {
     const auto* a = static_cast<const SglangModelV1*>(cap.api);
-    constexpr auto sz =
-        offsetof(SglangModelV1, media_release) + sizeof(SglangModelV1::media_release);
+    constexpr auto sz = offsetof(SglangModelV1, media_release) + sizeof(a->media_release);
     const auto nn = [](auto... p) { return ((p != nullptr) && ...); };
     if (a == nullptr || a->struct_size < sz ||
         !nn(a->profile, a->generation_config, a->encode, a->piece, a->matching_pieces,
@@ -86,15 +79,14 @@ constexpr auto abi_ts = [](const ChatTools& t, Str& ser) {
 };
 constexpr auto rd_ts = [](const SglangModelToolsV1& t) {
     ChatTools r{{}, as<ChatToolChoice>(t.choice), t.parallel != 0, t.strict != 0};
-    if (t.tools.size != 0) {
-        auto p = json::parse(view(t.tools), python_request_json);
-        if (p.array() == nullptr)
-            throw std::runtime_error("Model returned invalid chat tools");
-        r.tools = std::move(*p.array());
-    }
-    return r;
+    if (t.tools.size == 0)
+        return r;
+    auto p = json::parse(view(t.tools), python_request_json);
+    if (p.array() == nullptr)
+        throw std::runtime_error("Model returned invalid chat tools");
+    return r.tools = std::move(*p.array()), r;
 };
-constexpr auto run_op = [](const ChatOutputSink& sink, auto&& fn) {
+constexpr auto run_op = [](const ChatOutputSink& sink, auto fn, auto&&... a) {
     struct ODel {
         const ChatOutputSink* sink = nullptr;
         std::exception_ptr err;
@@ -102,6 +94,7 @@ constexpr auto run_op = [](const ChatOutputSink& sink, auto&& fn) {
     } o{&sink, {}};
     SglangErrorV1 e{};
     const int st = fn(
+        std::forward<decltype(a)>(a)...,
         +[](void* p, const SglangModelEventV1* ev) noexcept {
             auto& d = *static_cast<ODel*>(p);
             try {
@@ -128,22 +121,15 @@ void put_flt(Str& out, double v, bool wire) {
         return;
     }
     if (std::isinf(v)) {
-        if (v < 0)
-            out += '-';
-        out += wire ? "1e999" : "Infinity";
+        out += Str(v < 0 ? "-" : "") + (wire ? "1e999" : "Infinity");
         return;
     }
     char b[64];
     const auto a = std::abs(v);
-    const Sv sp(
-        b, as<Sz>(std::to_chars(b, b + sizeof(b), v,
-                                a == 0 || (a >= 1e-4 && a < 1e16) ? std::chars_format::fixed
-                                                                  : std::chars_format::scientific)
-                      .ptr -
-                  b));
-    out += sp;
-    if (sp.find_first_of(".eE") == Sv::npos)
-        out += ".0";
+    const auto fmt = a == 0 || (a >= 1e-4 && a < 1e16) ? std::chars_format::fixed
+                                                       : std::chars_format::scientific;
+    const Sv sp(b, as<Sz>(std::to_chars(b, b + sizeof(b), v, fmt).ptr - b));
+    out += sp, out += sp.find_first_of(".eE") == Sv::npos ? ".0" : "";
 }
 void put_scalar(Str& out, const Value& v, bool wire) {
     if (const auto s = v.string())
@@ -168,7 +154,7 @@ struct JFr {
     const json::Array* a;
     Sz i = 0;
 };
-const Value* next_json_val(Vec<JFr>& st, Str& out, bool cmp) {
+const Value* next_jf(Vec<JFr>& st, Str& out, bool cmp) {
     while (!st.empty()) {
         auto& f = st.back();
         const bool is_o = f.o != nullptr;
@@ -188,7 +174,7 @@ const Value* next_json_val(Vec<JFr>& st, Str& out, bool cmp) {
 Str ser_json(const Value& root, bool cmp, bool wire) {
     Str out;
     Vec<JFr> st;
-    for (const auto* cur = &root; cur != nullptr; cur = next_json_val(st, out, cmp)) {
+    for (const auto* cur = &root; cur != nullptr; cur = next_jf(st, out, cmp)) {
         if (const auto* o = cur->ordered_object())
             out += '{', st.emplace_back(o, nullptr, 0);
         else if (const auto* a = cur->array())
@@ -299,10 +285,7 @@ std::optional<bool> Tokenizer::text_chat_reasoning() const noexcept {
 }
 Vec<TokenId> Tokenizer::encode(Sv in, Sz lim, bool split) const {
     Vec<TokenId> r;
-    return call([&](auto* e) {
-               return api().encode(context(), bytes(in), lim, as<int32_t>(split), put_toks<TokenId>,
-                                   &r, e);
-           }),
+    return call(api().encode, context(), bytes(in), lim, as<int32_t>(split), put_toks<TokenId>, &r),
            r;
 }
 Vec<TokenId> Tokenizer::encode(Sv in, Span<Sz> bnd, Span<SglangModelLiteralV1> lits) const {
@@ -315,19 +298,14 @@ void Tokenizer::append_encoded(Vec<int>& out, Sv in, Sz lim, Span<Sz> bnd,
 }
 Sv Tokenizer::piece(TokenId id, bool skip) const {
     SglangStringV1 r{};
-    return call([&](auto* e) {
-               return api().piece(context(), as<int32_t>(id), as<int32_t>(skip), &r, e);
-           }),
-           view(r);
+    return call(api().piece, context(), as<int32_t>(id), as<int32_t>(skip), &r), view(r);
 }
 void Tokenizer::matching_pieces(Sv v, Vec<TokenId>& out) const {
-    call([&](auto* e) {
-        return api().matching_pieces(context(), bytes(v), put_toks<TokenId>, &out, e);
-    });
+    call(api().matching_pieces, context(), bytes(v), put_toks<TokenId>, &out);
 }
 Str Tokenizer::generation_config() const {
     Str cfg;
-    return call([&](auto* e) { return api().generation_config(context(), put_str, &cfg, e); }), cfg;
+    return call(api().generation_config, context(), put_str, &cfg), cfg;
 }
 ModelConstraint Tokenizer::compile_constraint(SglangModelConstraintKindV1 kind, Sv src) const {
     SglangModelConstraintV1* c = nullptr;
@@ -353,25 +331,21 @@ Str ChatTemplate::render(const Obj& chat, ChatInput in, const ChatTools* tools, 
     const auto& a = model_->api();
     auto* x = model_->context();
     const auto k = as<int32_t>(in);
-    constexpr auto lsz =
-        offsetof(SglangModelV1, encode_excluding) + sizeof(SglangModelV1::encode_excluding);
+    constexpr auto lsz = offsetof(SglangModelV1, encode_excluding) + sizeof(a.encode_excluding);
     if (lits != nullptr && a.struct_size >= lsz && a.encode_excluding != nullptr &&
-        a.render_chat_with_literals != nullptr)
-        return lits->clear(), call([&](auto* e) {
-                   return a.render_chat_with_literals(
-                       x, bytes(src), k, sv,
-                       +[](void* p, SglangStringV1 ch, const SglangModelLiteralV1* ls,
-                           Sz n) noexcept {
-                           return trap([&] {
-                               auto& d = *static_cast<POut*>(p);
-                               if (n != 0)
-                                   d.lits->assign(ls, ls + n);
-                               d.text.append(view(ch));
-                           });
-                       },
-                       &pr, ret, e);
-               }),
+        a.render_chat_with_literals != nullptr) {
+        const auto cb =
+            +[](void* p, SglangStringV1 ch, const SglangModelLiteralV1* ls, Sz n) noexcept {
+                return trap([&] {
+                    auto& d = *static_cast<POut*>(p);
+                    if (n != 0)
+                        d.lits->assign(ls, ls + n);
+                    d.text.append(view(ch));
+                });
+            };
+        return lits->clear(), call(a.render_chat_with_literals, x, bytes(src), k, sv, cb, &pr, ret),
                std::move(pr.text);
+    }
     const auto on_pr = +[](void* p, SglangStringV1 ch) noexcept {
         return trap([&] {
             auto& d = *static_cast<POut*>(p);
@@ -380,15 +354,12 @@ Str ChatTemplate::render(const Obj& chat, ChatInput in, const ChatTools* tools, 
             d.text.append(view(ch));
         });
     };
-    constexpr auto rsz = offsetof(SglangModelV1, render_chat_with_retention) +
-                         sizeof(SglangModelV1::render_chat_with_retention);
-    const bool ur =
-        ret != nullptr && a.struct_size >= rsz && a.render_chat_with_retention != nullptr;
-    return call([&](auto* e) {
-               return ur ? a.render_chat_with_retention(x, bytes(src), k, sv, on_pr, &pr, ret, e)
-                         : a.render_chat(x, bytes(src), k, sv, on_pr, &pr, e);
-           }),
-           std::move(pr.text);
+    constexpr auto rsz =
+        offsetof(SglangModelV1, render_chat_with_retention) + sizeof(a.render_chat_with_retention);
+    if (ret != nullptr && a.struct_size >= rsz && a.render_chat_with_retention != nullptr)
+        return call(a.render_chat_with_retention, x, bytes(src), k, sv, on_pr, &pr, ret),
+               std::move(pr.text);
+    return call(a.render_chat, x, bytes(src), k, sv, on_pr, &pr), std::move(pr.text);
 }
 ChatInput ChatTemplate::text_chat_input(const Obj& chat, bool lp) const {
     const auto p = model_->text_chat_reasoning();
@@ -404,9 +375,7 @@ ChatInput ChatTemplate::text_chat_input(const Obj& chat, bool lp) const {
 Obj ChatTemplate::normalize(const Obj& chat) const {
     Str norm;
     const auto src = model_json(chat);
-    call([&](auto* e) {
-        return model_->api().normalize_chat(model_->context(), bytes(src), put_str, &norm, e);
-    });
+    call(model_->api().normalize_chat, model_->context(), bytes(src), put_str, &norm);
     auto p = json::parse(norm, python_request_json);
     if (p.ordered_object() == nullptr)
         throw std::runtime_error("Model returned invalid chat options");
@@ -415,15 +384,10 @@ Obj ChatTemplate::normalize(const Obj& chat) const {
 ChatTools ChatTemplate::select_tools(const Obj& chat) const {
     ChatTools t;
     const auto src = model_json(chat);
-    return call([&](auto* e) {
-               return model_->api().select_chat_tools(
-                   model_->context(), bytes(src),
-                   +[](void* p, const SglangModelToolsV1* v) noexcept {
-                       return trap([&] { *static_cast<ChatTools*>(p) = rd_ts(*v); });
-                   },
-                   &t, e);
-           }),
-           t;
+    const auto cb = +[](void* p, const SglangModelToolsV1* v) noexcept {
+        return trap([&] { *static_cast<ChatTools*>(p) = rd_ts(*v); });
+    };
+    return call(model_->api().select_chat_tools, model_->context(), bytes(src), cb, &t), t;
 }
 ModelConstraint ChatTemplate::prepare_output(const Obj& chat, Sv pr, const ChatTools& tools,
                                              bool media, bool constrained, bool model_eos,
@@ -435,16 +399,14 @@ ModelConstraint ChatTemplate::prepare_output(const Obj& chat, Sv pr, const ChatT
                                          as<int32_t>(model_eos), as<int32_t>(stops));
     SglangModelConstraintV1* c = nullptr;
     SglangErrorV1 e{};
-    const int st = model_->api().prepare_output(
-        model_->context(), &req,
-        +[](void* p, const SglangModelOutputOptionsV1* o) noexcept {
-            return trap([&] {
-                *static_cast<ChatOutputOptions*>(p) = ChatOutputOptions(
-                    rd_ts(o->tools), o->separate_reasoning != 0, o->stream_reasoning != 0,
-                    o->prompt_has_open_think != 0, o->complete_truncated_calls != 0);
-            });
-        },
-        &out, &c, &e);
+    const auto cb = +[](void* p, const SglangModelOutputOptionsV1* o) noexcept {
+        return trap([&] {
+            *static_cast<ChatOutputOptions*>(p) = ChatOutputOptions(
+                rd_ts(o->tools), o->separate_reasoning != 0, o->stream_reasoning != 0,
+                o->prompt_has_open_think != 0, o->complete_truncated_calls != 0);
+        });
+    };
+    const int st = model_->api().prepare_output(model_->context(), &req, cb, &out, &c, &e);
     const ModelConstraint r =
         c != nullptr ? ModelConstraint(c, model_->api().constraint_release) : ModelConstraint{};
     return model_status(st, e), r;
@@ -462,13 +424,9 @@ ChatOutputParser::ChatOutputParser(const Tokenizer& m, const ChatOutputOptions& 
         throw std::runtime_error("Model returned no chat output parser");
 }
 bool ChatOutputParser::push(Sv t, const ChatOutputSink& sink) {
-    return run_op(sink, [&](auto cb, auto* d, auto* e) {
-        return api_.parser_push(parser_, bytes(t), cb, d, e);
-    });
+    return run_op(sink, api_.parser_push, parser_, bytes(t));
 }
 bool ChatOutputParser::finish(ChatEnd end, const ChatOutputSink& sink) {
-    return run_op(sink, [&](auto cb, auto* d, auto* e) {
-        return api_.parser_finish(parser_, as<int32_t>(end), cb, d, e);
-    });
+    return run_op(sink, api_.parser_finish, parser_, as<int32_t>(end));
 }
 }

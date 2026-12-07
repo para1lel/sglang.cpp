@@ -1,6 +1,9 @@
 #include "sglang/server/anthropic_count.h"
 #include "sglang/server/endpoints.h"
 
+#include <deque>
+#include <iostream>
+
 namespace sglang::server {
 namespace {
 using K = ChatOutputKind;
@@ -9,7 +12,6 @@ struct Usage {
     Sz p = 0, o = 0, c = 0;
 };
 constexpr auto jk = [](const auto&... a) { return j_kv({JVal(a)...}); };
-constexpr auto R = [](Sv s) { return RawJson(s); };
 constexpr auto J = [](bool c, JVal v) { return j_if(c, std::move(v)); };
 constexpr auto tos = [](auto x) { return std::to_string(x); };
 constexpr auto add_arr = [](Str& s, Sv pfx, Sz n, const auto& fn) {
@@ -50,8 +52,8 @@ Str score_text(const Tokenizer& tok, int id) {
 }
 Str comp_scores(const Tokenizer& tok, std::span<const int> p, const DecoderPromptLogprobs* in,
                 std::span<const ScoreRow> out, int top) {
-    const auto [in_n, n] =
-        std::tuple{in != nullptr ? p.size() : 0U, (in != nullptr ? p.size() : 0U) + out.size()};
+    const Sz in_n = in != nullptr ? p.size() : 0U;
+    const Sz n = in_n + out.size();
     const auto at = [&](Sz i) -> const DecoderTokenLogprobs* {
         if (i >= in_n)
             return out[i - in_n].get();
@@ -136,6 +138,10 @@ struct AnthropicOut {
         return st->write(jk("index", idx, "delta", R(d), "type", "content_block_delta"),
                          "content_block_delta");
     }
+    void end_msg(bool ok) const {
+        if (ok && st->write(R"({"type":"message_stop"})", "message_stop"))
+            st->end();
+    }
     bool accept(const ChatOutputEvent& d) {
         if (sm && !d.text.empty() && !start())
             return false;
@@ -165,12 +171,10 @@ struct AnthropicOut {
         if (reason == "tool_calls")
             stop = "tool_use";
         if (sm) {
-            if (start() && close_blk() &&
-                st->write(jk("delta", R(jk("stop_reason", stop)), "usage",
-                             R(jk("output_tokens", out)), "type", "message_delta"),
-                          "message_delta") &&
-                st->write(R"({"type":"message_stop"})", "message_stop"))
-                st->end();
+            end_msg(start() && close_blk() &&
+                    st->write(jk("delta", R(jk("stop_reason", stop)), "usage",
+                                 R(jk("output_tokens", out)), "type", "message_delta"),
+                              "message_delta"));
             return;
         }
         Vec<Str> ct;
@@ -186,9 +190,7 @@ struct AnthropicOut {
     }
     void fail(const char* type, Sv msg) {
         st->conn_->record_response(200, true);
-        if (start(true) && close_blk() && st->write(ant_err(type, msg), "error") &&
-            st->write(R"({"type":"message_stop"})", "message_stop"))
-            st->end();
+        end_msg(start(true) && close_blk() && st->write(ant_err(type, msg), "error"));
     }
 };
 Str resp_prefix(const TextRequest& r, Sv model, std::time_t cr) {
@@ -225,13 +227,13 @@ struct TextResponse {
     Utf8Stream u8;
     Opt<ChatOutputParser> pa;
     Opt<AnthropicOut> an;
-    std::shared_ptr<ResponsesOutput> re;
+    std::shared_ptr<ROut> re;
     Vec<Str> tl;
     std::shared_ptr<const TextStops> sp;
     Opt<TextStopBuffer> sb;
     bool sd = false, sr = false, sn = false;
-    TextResponse(const Socket& cn, EventStream& s, const CompletionTokenizer& l,
-                 const TextRequest& r, const Vec<int>& p, Sz i = 0, const Str* e = nullptr,
+    TextResponse(const Socket& cn, EventStream& s, const Tok& l, const TextRequest& r,
+                 const Vec<int>& p, Sz i = 0, const Str* e = nullptr,
                  std::time_t cr = std::time(nullptr))
         : c(&cn), st(&s), tk(&l.get()), rq(&r), pr(&p), ix(i),
           ec(e == nullptr && r.echo ? &*r.echo : e),
@@ -246,10 +248,10 @@ struct TextResponse {
             sp = std::make_shared<TextStops>(r.stop_text), sb.emplace(*sp);
     }
     bool cancelled() const {
-        return re != nullptr ? ro_cancelled(*re) : disconnected(*c);
+        return re != nullptr ? ro_ctl(*re, 1) : disconnected(*c);
     }
     bool start() {
-        return re != nullptr ? ro_start(*re) : (!rq->stream || st->start());
+        return re != nullptr ? ro_ctl(*re, 2) : (!rq->stream || st->start());
     }
     std::function<int(const int*, int, bool)> text_stop() const {
         auto s = std::make_shared<TokenTextStop>(sp);
@@ -301,7 +303,7 @@ struct TextResponse {
             J(rq->return_token_ids && first && !rq->media, R(ids_json(pr->data(), pr->size()))),
             "finish_reason", x.reason != nullptr ? JVal(x.reason) : JVal(nullptr));
     }
-    void set_pscores(const DecoderResult& res) {
+    void set_pscores(const Dres& res) {
         if (!rq->options.score_prompt || ps != nullptr)
             return;
         const auto& sc = res.prompt_logprobs;
@@ -333,10 +335,8 @@ struct TextResponse {
                          (!rq->chat && rq->choices > 1U ? R"(,"usage":null})" : "}"));
     }
     Str filter_stop(Sv d, bool fin) {
-        if (!sb)
-            return Str(d);
-        if (sd)
-            return {};
+        if (!sb || sd)
+            return sb ? Str{} : Str(d);
         sb->push(d);
         const auto m = sb->match();
         return (sd = m.has_value()), sb->take(fin, m);
@@ -388,7 +388,7 @@ struct TextResponse {
         const auto d = rq->options.stops_at(id) ? Str{} : u8.push(tk->piece(id, true));
         return project(sb ? filter_stop(d, false) : d, &id, sc);
     }
-    const char* finish_out(const DecoderResult& res) {
+    const char* finish_out(const Dres& res) {
         const auto* r =
             completion_reason(rq->options, res, sd, false, rq->model_constraint != nullptr);
         if (!project(filter_stop(u8.finish(), true)))
@@ -406,22 +406,15 @@ struct TextResponse {
         }
         return r;
     }
-    Opt<Str> finish_ch(const DecoderResult& res, Sz n) {
+    Opt<Str> finish_ch(const Dres& res, Sz n) {
         const auto* r = finish_out(res);
         if (r == nullptr)
             return kNo;
+        const auto* lp = res.generated_logprobs.data();
         return rq->stream ? choice({{}, nullptr, 0U, r, nullptr, {}, nullptr})
-                          : choice({
-                                tx,
-                                res.output_token_ids.data(),
-                                n,
-                                r,
-                                nullptr,
-                                {},
-                                res.generated_logprobs.data(),
-                            });
+                          : choice({tx, res.output_token_ids.data(), n, r, nullptr, {}, lp});
     }
-    void finish(const DecoderResult& res, Sz n) {
+    void finish(const Dres& res, Sz n) {
         if (an || re) {
             if (const auto* r = finish_out(res); r != nullptr)
                 an ? an->finish(n, r, res.cached_prompt_tokens) : ro_finish(*re, r, n, res, *tk);
@@ -446,7 +439,7 @@ struct TextResponse {
 };
 struct BenchReq {
     Vec<int> prompt;
-    DecoderOptions options;
+    Dopt options;
 };
 BenchReq parse_benchmark(const JObj* o) {
     if (o == nullptr)
@@ -456,9 +449,10 @@ BenchReq parse_benchmark(const JObj* o) {
         return v != nullptr ? v->unsigned_integer() : kNo;
     };
     const auto b = [&](Sv k) { return json::get_boolean(*o, k); };
-    const auto [stops, temp, sov, pv] =
-        std::tuple{get(*o, "stop_token_ids"), get(*o, "temperature"), get(*o, "stream_options"),
-                   get(*o, "prompt")};
+    const auto* stops = get(*o, "stop_token_ids");
+    const auto* temp = get(*o, "temperature");
+    const auto* so = as_obj(get(*o, "stream_options"));
+    const auto* p = as_arr(get(*o, "prompt"));
     req(o->size() == 11U + static_cast<unsigned>(stops != nullptr) +
                          static_cast<unsigned>(get(*o, "cache_salt") != nullptr) &&
             json::get_string(*o, "model") == "benchmark" && temp != nullptr &&
@@ -466,29 +460,27 @@ BenchReq parse_benchmark(const JObj* o) {
             b("stream") == true && b("return_token_ids") == true && u("stream_interval") == 1U &&
             b("add_special_tokens") == false,
         "Expected the frozen benchmark streaming options");
-    const auto* so = sov != nullptr ? sov->object() : nullptr;
     req(so != nullptr && so->size() == 1U && json::get_boolean(*so, "include_usage") == true,
         "Expected stream_options.include_usage=true");
-    const auto [imax, budget] =
-        std::tuple{static_cast<U64>(std::numeric_limits<int>::max()), u("max_tokens")};
-    req(budget && *budget <= imax, "Expected a nonnegative integer max_tokens");
-    const auto* p = pv != nullptr ? pv->array() : nullptr;
-    req(p != nullptr && !p->empty(), "Expected a nonempty prompt token ID array");
+    constexpr auto imax = static_cast<U64>(std::numeric_limits<int>::max());
+    const auto req_i = [](Opt<U64> v, const char* m) {
+        return req(v && *v <= imax, m), static_cast<int>(v.value_or(0));
+    };
     BenchReq out;
-    out.options.max_new_tokens = static_cast<int>(budget.value_or(0)),
+    out.options.max_new_tokens =
+        req_i(u("max_tokens"), "Expected a nonnegative integer max_tokens");
+    req(p != nullptr && !p->empty(), "Expected a nonempty prompt token ID array");
     set_cache_salt(*o, out.options);
     if (stops != nullptr) {
         const auto* a = stops->array();
-        const auto id = a != nullptr && a->size() == 1U ? a->front().unsigned_integer() : kNo;
-        req(id && *id <= imax, "Expected a single nonnegative integer stop ID"),
-            out.options.stop_token_id = static_cast<int>(id.value_or(0));
+        out.options.stop_token_id =
+            req_i(a != nullptr && a->size() == 1U ? a->front().unsigned_integer() : kNo,
+                  "Expected a single nonnegative integer stop ID");
     }
     out.prompt.reserve(p->size());
-    for (const auto& v : *p) {
-        const auto id = v.unsigned_integer();
-        req(id && *id <= imax, "Expected nonnegative integer prompt token IDs"),
-            out.prompt.push_back(static_cast<int>(id.value_or(0)));
-    }
+    for (const auto& v : *p)
+        out.prompt.push_back(
+            req_i(v.unsigned_integer(), "Expected nonnegative integer prompt token IDs"));
     return out;
 }
 constexpr auto bench_ev = [](Opt<int> tok, const Vec<int>* p, const char* r) {
@@ -504,13 +496,14 @@ constexpr auto native_text_body = [](const Val& parsed, Sv m) -> const JObj* {
     const auto* o = parsed.object();
     if (o == nullptr)
         return nullptr;
-    const auto [p, model] = std::tuple{get(*o, "prompt"), json::get_string(*o, "model")};
+    const auto* p = get(*o, "prompt");
+    const auto model = json::get_string(*o, "model");
     return model != "benchmark" &&
                    (model == m || (p != nullptr && (p->string() || p->array() != nullptr)))
                ? o
                : nullptr;
 };
-Val parse_comp_body(Sv body, const CompletionTokenizer& tok) {
+Val parse_comp_body(Sv body, const Tok& tok) {
     const auto m = tok.get().model_name();
     try {
         auto parsed = json::parse(body);
@@ -533,8 +526,8 @@ Val parse_comp_body(Sv body, const CompletionTokenizer& tok) {
         } catch (const json::NumberRangeError&) {
             (void)0;
         }
-        auto parsed = json::parse(body, completion_json);
-        if (native_text_body(parsed, m) != nullptr)
+        if (auto parsed = json::parse(body, completion_json);
+            native_text_body(parsed, m) != nullptr)
             return parsed;
         throw;
     }
@@ -559,32 +552,15 @@ void prep_batch(TextCompletionRequest& comp, Sz lim, bool single) {
         }
     }
 }
-bool step_batch(TextResponse& rp, Sz& cnt, const DecoderResult& res, bool scored) {
+bool handle_batch_out(TextResponse& rp, Sz& cnt, Str& fin_slot, const Dres& res,
+                      const TextRequest& r, Usage& u, Sz& last, Sz i, bool scored, bool single,
+                      bool term) {
     if (rp.set_pscores(res), scored)
         check_generated_scores(res);
     while (cnt < res.output_token_ids.size())
         if (const auto k = cnt++;
             !rp.token(res.output_token_ids[k], scored ? &generated_score(res, k) : nullptr))
             return false;
-    return true;
-}
-void finish_openai_batch(const Socket& c, EventStream& st, std::deque<TextResponse>& resps,
-                         const Vec<DecoderResult>& res, const Vec<Sz>& cnts, const Vec<Str>& fins,
-                         const TextRequest& r, const Usage& u, Sz last, bool single) {
-    if (single) {
-        resps.front().finish(res.front(), cnts.front());
-    } else if (r.stream) {
-        end_stream(st, resps[last].pf, r.include_usage ? Opt<Usage>{u} : kNo);
-    } else {
-        auto o = resps.front().pf + R"("choices":)" + join_raw(fins);
-        add_usage(o, u), wjson(c, kOk, o + '}');
-    }
-}
-bool handle_batch_out(TextResponse& rp, Sz& cnt, Str& fin_slot, const DecoderResult& res,
-                      const TextRequest& r, Usage& u, Sz& last, Sz i, bool scored, bool single,
-                      bool term) {
-    if (!step_batch(rp, cnt, res, scored))
-        return false;
     if (!term || single)
         return true;
     auto fin = rp.finish_ch(res, cnt);
@@ -593,8 +569,8 @@ bool handle_batch_out(TextResponse& rp, Sz& cnt, Str& fin_slot, const DecoderRes
     u.o += cnt, u.c += (i == 0U || r.choices == 1U) ? res.cached_prompt_tokens : 0U, last = i;
     return r.stream ? rp.write_ch(*fin) : ((fin_slot = std::move(*fin)), true);
 }
-void complete_openai(const Socket& c, TextCompletionRequest comp, const CompletionTokenizer& tok,
-                     const BatchService& svc, int slot) {
+void complete_openai(const Socket& c, TextCompletionRequest comp, const Tok& tok, const Bsvc& svc,
+                     int slot) {
     const auto& r = comp.request;
     req(r.data_parallel_rank < svc.config().dp_size,
         "data_parallel_rank must identify a configured rank");
@@ -611,7 +587,8 @@ void complete_openai(const Socket& c, TextCompletionRequest comp, const Completi
     Vec<Sz> cnts(comp.batch.size(), 0);
     Vec<Str> fins(comp.batch.size());
     Usage u{};
-    const auto [cr, scored] = std::tuple{std::time(nullptr), r.options.generated_top_logprobs >= 0};
+    const auto cr = std::time(nullptr);
+    const bool scored = r.options.generated_top_logprobs >= 0;
     for (auto& p : comp.batch) {
         const auto i = resps.size();
         const auto& rp =
@@ -625,13 +602,21 @@ void complete_openai(const Socket& c, TextCompletionRequest comp, const Completi
     const BatchCallbacks cb([&] { return disconnected(c); },
                             [&] { return !r.stream || st.start(); },
                             [&] { return !r.stream || st.poll(); },
-                            [&](Sz i, const DecoderResult& res, bool term) {
+                            [&](Sz i, const Dres& res, bool term) {
                                 return handle_batch_out(resps[i], cnts[i], fins[i], res, r, u, last,
                                                         i, scored, single, term);
                             });
     try {
-        if (const auto res = svc.generate_batch(slot, comp.batch, cb); res && !disconnected(c))
-            finish_openai_batch(c, st, resps, *res, cnts, fins, r, u, last, single);
+        if (const auto res = svc.generate_batch(slot, comp.batch, cb); res && !disconnected(c)) {
+            if (single) {
+                resps.front().finish(res->front(), cnts.front());
+            } else if (r.stream) {
+                end_stream(st, resps[last].pf, r.include_usage ? Opt<Usage>{u} : kNo);
+            } else {
+                auto o = resps.front().pf + R"("choices":)" + join_raw(fins);
+                add_usage(o, u), wjson(c, kOk, o + '}');
+            }
+        }
     } catch (const std::exception& err) {
         completion_failure(st, err);
     }
@@ -643,19 +628,17 @@ void handle_text_err(const Socket& c, EventStream& st, TextResponse& rp, bool bg
         if (!bg && !st.last_ && inv)
             responses_error(c, 400, err.what());
         else
-            std::cerr << "Responses generation failed: " << err.what() << '\n', ro_fail(*rp.re);
-        return;
-    }
-    if (rp.an && rp.rq->stream) {
+            std::cerr << "Responses generation failed: " << err.what() << '\n', ro_ctl(*rp.re, 4);
+    } else if (rp.an && rp.rq->stream) {
         std::cerr << "Messages generation failed: " << err.what() << '\n',
             rp.an->fail(inv ? "invalid_request_error" : "api_error",
                         inv ? err.what() : "Internal server error");
-        return;
+    } else {
+        completion_failure(st, err);
     }
-    completion_failure(st, err);
 }
-void complete_chat_req(const Socket& c, const BatchService& svc, int slot,
-                       const CompletionTokenizer& tok, Sv body, bool ant) {
+void complete_chat_req(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body,
+                       bool ant) {
     svc.rethrow_failure();
     if (disconnected(c))
         return;
@@ -663,7 +646,7 @@ void complete_chat_req(const Socket& c, const BatchService& svc, int slot,
     auto r =
         ant ? parse_chat_request(anthropic_messages_chat(json::parse(body, python_request_json),
                                                          tok.chat_parsers()),
-                                 tok, med, ChatProtocol::translated)
+                                 tok, med, true)
             : parse_chat_request(body, tok, med);
     if (r.anthropic = ant; ant)
         r.chat_output.complete_truncated_calls = false;
@@ -679,22 +662,21 @@ void append_score(Str& out, float v) {
     std::array<char, 32> buf{};
     out.append(buf.data(), std::to_chars(buf.data(), buf.data() + buf.size(), v).ptr);
 }
-void completion_failure(EventStream& st, const std::exception& err, CompletionErrorFormat fmt) {
+void completion_failure(EventStream& st, const std::exception& err, bool nat) {
     if (!st.last_)
         throw;
     st.conn_->record_response(200, true);
-    const bool nat = fmt == CompletionErrorFormat::native_generate;
     std::cerr << (nat ? "/generate" : "Completion") << " failed: " << err.what() << '\n';
     constexpr auto* nb = R"({"error":{"message":"Native decoder failed",)"
                          R"("type":"server_error","code":500,"retryable":false}})";
     if (st.write(nat ? nb : R"({"error":{"message":"Native decoder failed"}})"))
         st.end();
 }
-void check_generated_scores(const DecoderResult& res) {
+void check_generated_scores(const Dres& res) {
     if (res.generated_logprobs.size() != res.output_token_ids.size())
         throw std::logic_error("Generated logprob count differs from output token count");
 }
-const ScoreRow& generated_score(const DecoderResult& res, Sz i) {
+const ScoreRow& generated_score(const Dres& res, Sz i) {
     const auto& r = res.generated_logprobs[i];
     if (r == nullptr || r->selected.token_id != res.output_token_ids[i])
         throw std::logic_error("Generated logprob ID differs from output token ID");
@@ -715,10 +697,10 @@ Vec<std::pair<Str, float>> distinct_score_alternatives(const Tokenizer& tok,
     }
     return alts;
 }
-const char* completion_reason(const DecoderOptions& opt, const DecoderResult& res,
-                              bool matched_stop, bool budget_len, bool constrained) {
-    const auto [n, bud] =
-        std::tuple{res.output_token_ids.size(), static_cast<Sz>(opt.max_new_tokens)};
+const char* completion_reason(const Dopt& opt, const Dres& res, bool matched_stop, bool budget_len,
+                              bool constrained) {
+    const Sz n = res.output_token_ids.size();
+    const Sz bud = static_cast<Sz>(opt.max_new_tokens);
     const bool stp = n != 0U && opt.stops_at(res.output_token_ids.back());
     if (res.finish_reason == DecoderFinishReason::constraint && constrained && n != 0U && n <= bud)
         return budget_len && n == bud && !stp ? "length" : "stop";
@@ -730,16 +712,16 @@ const char* completion_reason(const DecoderOptions& opt, const DecoderResult& re
     throw std::logic_error(budget_len ? "Decoder returned an inconsistent /generate result"
                                       : "Decoder returned an inconsistent completion");
 }
-void complete_text(const Socket& c, const TextRequest& r, const CompletionTokenizer& tok,
-                   const BatchService& svc, int slot) {
+void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, const Bsvc& svc,
+                   int slot) {
     if (disconnected(c))
         return;
     req(r.data_parallel_rank < svc.config().dp_size,
         "data_parallel_rank must identify a configured rank");
     EventStream st(c);
     TextResponse rp(c, st, tok, r, r.prompt);
-    const bool bg = rp.re != nullptr && ro_background(*rp.re);
-    if (rp.re != nullptr && bg && !ro_queue(*rp.re))
+    const bool bg = rp.re != nullptr && ro_ctl(*rp.re, 0);
+    if (rp.re != nullptr && bg && !ro_ctl(*rp.re, 3))
         return;
     DecoderCallbacks cb{};
     cb.on_token = [&](int id) { return rp.token(id); },
@@ -753,7 +735,7 @@ void complete_text(const Socket& c, const TextRequest& r, const CompletionTokeni
         cb.on_admitted = {},
         cb.on_prompt_admitted = [&](Sz cached) { return (rp.an->cached = cached), true; };
     try {
-        Opt<DecoderOptions> opt;
+        Opt<Dopt> opt;
         if (!r.stop_text.empty())
             opt = r.options, opt->text_stop = rp.text_stop();
         const auto& eff = opt ? *opt : r.options;
@@ -767,8 +749,26 @@ void complete_text(const Socket& c, const TextRequest& r, const CompletionTokeni
         handle_text_err(c, st, rp, bg, err);
     }
 }
-void complete(const Socket& c, const BatchService& svc, int slot, const CompletionTokenizer& tok,
-              Sv body) {
+void complete_api(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body, int mode) {
+    if (mode == 1) {
+        complete_chat_req(c, svc, slot, tok, body, false);
+        return;
+    }
+    if (mode == 2) {
+        try {
+            req(!body.empty(), "Field required"), complete_chat_req(c, svc, slot, tok, body, true);
+        } catch (const HttpError& e) {
+            want(c, e.status, "invalid_request_error", e.what());
+        } catch (const json::ParseError&) {
+            want(c, kBad, "invalid_request_error", "Invalid JSON request body");
+        } catch (const Inv& e) {
+            want(c, kBad, "invalid_request_error", e.what());
+        } catch (const std::exception& e) {
+            std::cerr << "Messages request failed: " << e.what() << '\n',
+                want(c, kErr, "api_error", "Internal server error");
+        }
+        return;
+    }
     svc.rethrow_failure();
     Val parsed;
     try {
@@ -794,31 +794,12 @@ void complete(const Socket& c, const BatchService& svc, int slot, const Completi
         const auto res = svc.generate(slot, r.prompt, r.options, cb);
         if (res.finish_reason == DecoderFinishReason::cancelled)
             return;
-        const auto [n, reason] =
-            std::tuple{res.output_token_ids.size(), completion_reason(r.options, res, false)};
+        const Sz n = res.output_token_ids.size();
+        const auto* reason = completion_reason(r.options, res, false);
         if (st.start() && st.write(bench_ev(kNo, n == 0U ? &r.prompt : nullptr, reason)))
             end_stream(st, "{", Usage(r.prompt.size(), n, res.cached_prompt_tokens), false);
     } catch (const std::exception& err) {
         completion_failure(st, err);
-    }
-}
-void complete_chat(const Socket& c, const BatchService& svc, int slot,
-                   const CompletionTokenizer& tok, Sv body) {
-    complete_chat_req(c, svc, slot, tok, body, false);
-}
-void complete_messages(const Socket& c, const BatchService& svc, int slot,
-                       const CompletionTokenizer& tok, Sv body) {
-    try {
-        req(!body.empty(), "Field required"), complete_chat_req(c, svc, slot, tok, body, true);
-    } catch (const HttpError& e) {
-        want(c, e.status, "invalid_request_error", e.what());
-    } catch (const json::ParseError&) {
-        want(c, kBad, "invalid_request_error", "Invalid JSON request body");
-    } catch (const Inv& e) {
-        want(c, kBad, "invalid_request_error", e.what());
-    } catch (const std::exception& e) {
-        std::cerr << "Messages request failed: " << e.what() << '\n',
-            want(c, kErr, "api_error", "Internal server error");
     }
 }
 }

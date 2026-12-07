@@ -1,6 +1,12 @@
 #include "sglang/server/endpoints.h"
+#include <array>
+#include <charconv>
 #include <climits>
+#include <cmath>
+#include <condition_variable>
+#include <iostream>
 #include <list>
+#include <thread>
 
 namespace sglang::server {
 namespace {
@@ -8,8 +14,32 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using SysClock = std::chrono::system_clock;
 using Sec = std::chrono::duration<double>;
-constexpr auto R = [](Sv s) { return RawJson{s}; };
+using Cv = std::condition_variable;
+using ULk = std::unique_lock<std::mutex>;
 constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
+constexpr auto arr = [](auto... x) { return std::array{x...}; };
+constexpr auto wgh = [](const Socket& s, bool ok) {
+    return ok ? wraw(s, kOk, "")
+              : wjson(s, kUnavail, jk("error", "Generation health check failed")),
+           true;
+};
+Str decode_url(Sv s) {
+    Str o;
+    o.reserve(s.size());
+    const auto hv = [](char c) {
+        const auto p =
+            Sv("0123456789abcdef").find(c >= 'A' && c <= 'F' ? static_cast<char>(c + 32) : c);
+        return p == Sv::npos ? -1 : static_cast<int>(p);
+    };
+    for (Sz i = 0; i < s.size(); ++i)
+        if (s[i] == '%' && i + 2 < s.size() && hv(s[i + 1]) >= 0 && hv(s[i + 2]) >= 0)
+            o += static_cast<char>((static_cast<unsigned>(hv(s[i + 1])) << 4U) |
+                                   static_cast<unsigned>(hv(s[i + 2]))),
+                i += 2;
+        else
+            o += s[i] == '+' ? ' ' : s[i];
+    return o;
+}
 constexpr auto defer = [](auto f) {
     return std::shared_ptr<void>(nullptr, [fn = std::move(f)](void*) { fn(); });
 };
@@ -17,29 +47,28 @@ constexpr auto is_mget = [](Sv p) {
     return p.starts_with("/v1/models/") && p.size() > 11 && p.find('/', 11) == Sv::npos;
 };
 constexpr auto is_sess = [](Sv p) { return p == "/open_session" || p == "/close_session"; };
-constexpr auto trim_ws = [](Sv in) -> Sv {
-    const auto f = in.find_first_not_of(" \t\r\n");
-    return f == Sv::npos ? Sv{} : in.substr(f, in.find_last_not_of(" \t\r\n") - f + 1);
-};
-Str fmt_f(double x) {
-    std::array<char, 64> b{};
-    const auto [p, ec] = std::to_chars(b.data(), b.data() + b.size(), x);
-    return ec == std::errc{} ? Str(b.data(), p) : "0";
-}
 template <class... A> void cat(Str& s, const A&... a) {
     const auto add = [&](const auto& x) {
         using T = std::decay_t<decltype(x)>;
-        if constexpr (std::is_same_v<T, char>)
+        if constexpr (std::is_same_v<T, char> || std::is_convertible_v<decltype(x), Sv>) {
             s += x;
-        else if constexpr (std::is_convertible_v<decltype(x), Sv>)
-            s += Sv(x);
-        else if constexpr (std::is_floating_point_v<T>)
-            s += fmt_f(x);
-        else
+        } else if constexpr (std::is_floating_point_v<T>) {
+            std::array<char, 64> b{};
+            const auto [p, ec] = std::to_chars(b.data(), b.data() + b.size(), x);
+            s += ec == std::errc{} ? Sv(b.data(), static_cast<Sz>(p - b.data())) : Sv("0");
+        } else {
             s += std::to_string(x);
+        }
     };
     (add(a), ...);
 }
+template <class... A> void ep_s(Str& t, Sv p, Sv s, Sv sep, const A&... a) {
+    bool k = true;
+    const auto one = [&](const auto& x) { k ? cat(t, p, x, s, sep) : cat(t, x, '\n'), k = !k; };
+    (one(a), ...);
+}
+constexpr auto ep = [](Str& t, Sv p, Sv s, const auto&... a) { ep_s(t, p, "", s, a...); };
+constexpr auto ept = [](Str& t, Sv p, Sv s, const auto&... a) { ep_s(t, p, "_total", s, a...); };
 struct LoadSnap {
     int running = 0, capacity = 0;
     Sz waiting = 0;
@@ -47,39 +76,18 @@ struct LoadSnap {
 };
 struct CompWork {
     Socket conn;
-    HttpRequest req;
+    Req req;
     QueuedGenerate gen;
 };
 struct RouteMatch {
     Sv allow;
     bool full = false, after_disc = false;
 };
-struct QParam {
-    Sv k, v;
-};
-struct LoadCtx {
-    const LoadSnap* snap = nullptr;
-    const SglangSchedulerDepMetricsV1* dep = nullptr;
-    Sz first = 0, count = 0;
-    int ranks = 1, cap = 0;
-    I64 ep = 0;
-    bool queues = false;
-};
 constexpr auto model_card = [](const Tokenizer& m) {
     return jk("id", m.model_name(), "object", "model", "created", std::time(nullptr), "owned_by",
               "sglang", "root", m.model_name(), "parent", nullptr, "max_model_len",
               m.context_limit());
 };
-template <class... A> void ep_s(Str& t, Sv pfx, Sv sfx, Sv sep, const A&... a) {
-    const std::array<Str, sizeof...(A)> v{[](const auto& x) {
-        Str s;
-        return cat(s, x), s;
-    }(a)...};
-    for (Sz i = 0; i < v.size(); i += 2)
-        cat(t, pfx, v[i], sfx, sep, v[i + 1], '\n');
-}
-constexpr auto ep = [](Str& t, Sv p, Sv s, const auto&... a) { ep_s(t, p, "", s, a...); };
-constexpr auto ept = [](Str& t, Sv p, Sv s, const auto&... a) { ep_s(t, p, "_total", s, a...); };
 constexpr auto write_overload = [](const Socket& c, bool ant) {
     return ant ? want(c, "529 Overloaded", "overloaded_error", "Native completion queue is full")
                : wtok(c, {kUnavail, "Service Unavailable", "Native completion queue is full"});
@@ -89,8 +97,8 @@ constexpr auto each_q = [](Sv q, auto fn) {
         amp = q.find('&', p);
         if (const auto seg = q.substr(p, amp == Sv::npos ? Sv::npos : amp - p); !seg.empty()) {
             const Sz eq = seg.find('=');
-            fn(QParam(eq == Sv::npos ? seg : seg.substr(0, eq),
-                      eq == Sv::npos ? Sv{} : seg.substr(eq + 1)));
+            fn(eq == Sv::npos ? seg : seg.substr(0, eq),
+               eq == Sv::npos ? Sv{} : seg.substr(eq + 1));
         }
     }
 };
@@ -129,72 +137,49 @@ Opt<bool> inc_queues(Sv inc) {
         p = e + 1;
     }
 }
-constexpr std::array<Sv, 4> kLoadN{
-    "timestamp",
-    "num_running_reqs",
-    "num_waiting_reqs",
-    "max_running_requests",
-};
-constexpr auto lrow = [](const LoadCtx& x, Sz i) -> std::array<I64, 4> {
-    const auto* d = x.dep;
-    return {
-        x.ep,
-        d != nullptr ? d->ranks[i].active : x.snap->running,
-        d != nullptr ? d->ranks[i].waiting : static_cast<I64>(x.snap->waiting),
-        x.cap,
+constexpr auto kLoadN = arr(Sv("timestamp"), Sv("num_running_reqs"), Sv("num_waiting_reqs"),
+                            Sv("max_running_requests"));
+Str loads_prom(Sz first, Sz cnt, bool q, const auto& row) {
+    Str out = cnt == 0 ? "\n" : "";
+    const auto g = [&](Sv sec, Sv n, Sz idx, I64 v, bool h) {
+        if (h)
+            cat(out, "# TYPE sglang_", sec, n, " gauge\n");
+        cat(out, "sglang_", sec, n, "{dp_rank=\"", idx, "\"} ", v, '\n');
     };
-};
-bool write_loads(const Socket& c, const LoadCtx& x, SysClock::time_point now, bool prom) {
-    if (prom) {
-        Str out = x.count == 0 ? "\n" : "";
-        const auto g = [&](Sv sec, Sv n, Sz idx, I64 v, bool h) {
-            if (h)
-                cat(out, "# TYPE sglang_", sec, n, " gauge\n");
-            cat(out, "sglang_", sec, n, "{dp_rank=\"", idx, "\"} ", v, '\n');
-        };
-        for (Sz k = 0; x.count > 0 && k < 4; ++k)
-            for (Sz i = 0; i < x.count; ++i)
-                g("", kLoadN[k], x.first + i, lrow(x, x.first + i)[k], i == 0);
-        for (Sz i = 0; x.queues && i < x.count; ++i)
-            g("queues_", "waiting", x.first + i, lrow(x, x.first + i)[2], i == 0);
-        return wraw(c, kOk, out, "text/plain; version=0.0.4; charset=utf-8");
-    }
-    const auto sec = SysClock::to_time_t(now);
-    std::tm utc{};
-    std::array<char, 26> tb{};
-    if (gmtime_r(&sec, &utc) == nullptr ||
-        std::strftime(tb.data(), tb.size(), "%Y-%m-%dT%H:%M:%S+00:00", &utc) == 0U)
-        throw Run("Cannot format load snapshot time");
+    for (Sz k = 0; cnt > 0 && k < 4; ++k)
+        for (Sz i = 0; i < cnt; ++i)
+            g("", kLoadN[k], first + i, row(first + i)[k], i == 0);
+    for (Sz i = 0; q && i < cnt; ++i)
+        g("queues_", "waiting", first + i, row(first + i)[2], i == 0);
+    return out;
+}
+Str loads_json(Sz first, Sz cnt, bool q, const auto& row) {
     Str loads = "[";
-    for (Sz i = 0; i < x.count; ++i) {
-        const auto row = lrow(x, x.first + i);
-        cat(loads, i != 0 ? ",{\"dp_rank\":" : "{\"dp_rank\":", x.first + i);
+    for (Sz i = 0; i < cnt; ++i) {
+        const auto rw = row(first + i);
+        cat(loads, i != 0 ? ",{\"dp_rank\":" : "{\"dp_rank\":", first + i);
         for (Sz k = 0; k < 4; ++k)
-            cat(loads, ",\"", kLoadN[k], "\":", row[k]);
-        if (x.queues)
-            cat(loads, R"(,"queues":{"waiting":)", row[2], '}');
+            cat(loads, ",\"", kLoadN[k], "\":", rw[k]);
+        if (q)
+            cat(loads, R"(,"queues":{"waiting":)", rw[2], '}');
         loads += '}';
     }
-    return wjson(c, kOk,
-                 jk("timestamp", tb.data(), "version", nullptr, "accelerator",
-                    x.snap->accelerator.empty() ? JVal(nullptr) : JVal(x.snap->accelerator),
-                    "num_accelerators", x.ranks, "loads", R(loads + ']'))),
-           true;
+    return loads + ']';
 }
-bool serve_loads(const Socket& c, const HttpRequest& r, const LoadSnap& snap,
+bool serve_loads(const Socket& c, const Req& r, const LoadSnap& snap,
                  const SglangSchedulerDepMetricsV1* dep) {
     if (r.method != "GET")
         return wmna(c, "GET", r.method == "HEAD");
     Opt<Str> rank_s;
     Str inc;
     bool prom = false;
-    each_q(r.query, [&](QParam x) {
-        if (x.k == "dp_rank")
-            rank_s = decode_url(x.v, true);
-        else if (x.k == "include")
-            inc = decode_url(x.v, true);
-        else if (x.k == "format")
-            prom = decode_url(x.v, true) == "prometheus";
+    each_q(r.query, [&](Sv k, Sv v) {
+        if (k == "dp_rank")
+            rank_s = decode_url(v);
+        else if (k == "include")
+            inc = decode_url(v);
+        else if (k == "format")
+            prom = decode_url(v) == "prometheus";
     });
     const int ranks = dep != nullptr ? dep->rank_count : 1;
     const auto rank = rank_s ? read_rank(*rank_s, ranks) : Opt<int>(0);
@@ -208,14 +193,23 @@ bool serve_loads(const Socket& c, const HttpRequest& r, const LoadSnap& snap,
     if (!q)
         return wraw(c, kErr, "Internal Server Error");
     const auto now = SysClock::now();
-    Sz cnt = 0;
-    if (ok)
-        cnt = rank_s ? 1U : static_cast<Sz>(ranks);
-    return write_loads(c,
-                       LoadCtx(&snap, dep, ok ? static_cast<Sz>(*rank) : 0U, cnt, ranks,
-                               dep != nullptr ? dep->max_active_per_rank : snap.capacity,
-                               static_cast<I64>(Sec(now.time_since_epoch()).count()), *q),
-                       now, prom);
+    const Sz first = ok ? static_cast<Sz>(*rank) : 0U;
+    const Sz cnt = static_cast<Sz>(ok) * (rank_s ? 1U : static_cast<Sz>(ranks));
+    const auto cap = static_cast<I64>(dep != nullptr ? dep->max_active_per_rank : snap.capacity);
+    const auto ep = static_cast<I64>(Sec(now.time_since_epoch()).count());
+    const auto row = [&](Sz i) {
+        return arr(ep, static_cast<I64>(dep != nullptr ? dep->ranks[i].active : snap.running),
+                   static_cast<I64>(dep != nullptr ? dep->ranks[i].waiting : snap.waiting), cap);
+    };
+    if (prom)
+        return wraw(c, kOk, loads_prom(first, cnt, *q, row),
+                    "text/plain; version=0.0.4; charset=utf-8");
+    return wjson(c, kOk,
+                 jk("timestamp", utc_iso(false, SysClock::to_time_t(now)), "version", nullptr,
+                    "accelerator",
+                    snap.accelerator.empty() ? JVal(nullptr) : JVal(snap.accelerator),
+                    "num_accelerators", ranks, "loads", R(loads_json(first, cnt, *q, row)))),
+           true;
 }
 void emit_tp_dep(Str& t, const BatchMetrics& m) {
     if (m.tp_ar_present) {
@@ -301,26 +295,20 @@ Str fmt_metrics(const BatchMetrics& m, const LoadSnap& snap) {
        "decoder_failed_release_bytes", c.failed_release_bytes);
     return emit_tp_dep(t, m), t;
 }
-Val parse_ctrl(const HttpRequest& r, bool empty_only = false) {
-    Val b;
-    try {
-        b = json::parse(r.body);
-    } catch (const json::ParseError&) {
-        bad("Expected a JSON control object");
-    }
+Val parse_ctrl(const Req& r, bool empty_only = false) {
+    const auto b = pjson(r.body, "Expected a JSON control object", json::ParseOptions{});
     if (empty_only)
         req(b.object() != nullptr && b.object()->empty(), "Expected an empty JSON control object");
     return b;
 }
-bool serve_profile(const Socket& c, const BatchService& svc, const HttpRequest& r, bool start) {
+bool serve_profile(const Socket& c, const Bsvc& svc, const Req& r, bool start) {
     if (start) {
         const auto b = parse_ctrl(r);
         const auto* o = b.object();
         const auto* lim = o != nullptr ? json::get(*o, "max_iterations") : nullptr;
-        const auto* opt = o != nullptr ? json::get(*o, "profiler_kwargs") : nullptr;
+        const auto* kw = as_obj(o != nullptr ? json::get(*o, "profiler_kwargs") : nullptr);
         const auto iters = lim != nullptr ? lim->unsigned_integer() : kNo;
         const auto name = o != nullptr ? json::get_string(*o, "profile_prefix") : kNo;
-        const auto* kw = opt != nullptr ? opt->object() : nullptr;
         const auto ws = kw != nullptr ? json::get_boolean(*kw, "with_stack") : kNo;
         if (o == nullptr || o->size() != 3 || !iters || *iters < 1 || *iters > 64 || !name ||
             name->empty() || name->size() > 64 || kw == nullptr || kw->size() != 1 || !ws || *ws)
@@ -357,8 +345,8 @@ template <class F> void handle_err(const Socket& c, const F& fn) {
         std::cerr << "Request failed: " << e.what() << '\n', werr(c, kErr, "Native request failed");
     }
 }
-RouteMatch match_route(const HttpRequest& r, Sv p, const ServingConfig& cfg) {
-    const auto m = r.method;
+RouteMatch match_route(const Req& r, Sv p, const ServingConfig& cfg) {
+    const auto& m = r.method;
     if (const auto a = cfg.response_store != nullptr ? responses_method(p) : Sv{}; !a.empty())
         return {a, m == a, false};
     if (p == "/flush_cache" || (cfg.ng != nullptr && is_sess(p)))
@@ -390,14 +378,12 @@ struct ServingConnections {
         for (int i = 0; i < cap; ++i)
             workers.emplace_back(&ServingConnections::run_worker, this, i);
         workers.emplace_back([this] {
-            loop_q(aux, aux_cv, [&](const Socket& cn, const HttpRequest& r) {
-                const auto p = r.route_path();
-                if (p == "/separate_reasoning")
-                    separate_reasoning(cn, r.body, cfg.tok->get());
-                else if (p == "/parse_function_call")
-                    parse_function_call(cn, r.body, cfg.tok->get());
+            loop_q(aux, aux_cv, [&](const Socket& cn, const Req& r) {
+                if (const auto p = r.route_path();
+                    p == "/separate_reasoning" || p == "/parse_function_call")
+                    serve_parse(cn, r.body, cfg.tok->get(), p == "/parse_function_call");
                 else
-                    cfg.tokenize(cn, tokenization_route({r.method, p}), r.body);
+                    cfg.tokenize(cn, tokenization_route(p, r.method == "POST"), r.body);
             });
         });
         workers.emplace_back(&ServingConnections::run_aborted, this);
@@ -423,20 +409,20 @@ struct ServingConnections {
         });
     }
     ServingConnections(const ServingConnections&) = delete;
-    ServingConnections(ServingConnections&&) = delete;
     ServingConnections& operator=(const ServingConnections&) = delete;
+    ServingConnections(ServingConnections&&) = delete;
     ServingConnections& operator=(ServingConnections&&) = delete;
     ~ServingConnections() {
-        shutdown(), join();
+        stop(true);
     }
     template <class F> auto locked(F fn) {
         const std::scoped_lock lk(mu);
         return fn();
     }
     LoadSnap snapshot() {
-        return locked([&] { return disc(), LoadSnap{running, cap, pend.size(), cfg.accelerator}; });
+        return locked([&] { return disc(), LoadSnap{run, cap, pend.size(), cfg.accelerator}; });
     }
-    void rel(int* cnt, bool* flag, std::condition_variable* cv) {
+    void rel(int* cnt, bool* flag, Cv* cv) {
         locked([&] {
             if (cnt != nullptr)
                 --*cnt;
@@ -447,20 +433,19 @@ struct ServingConnections {
                 cv->notify_all();
         });
     }
-    void shutdown() {
-        if (cancelled.exchange(true))
-            return;
-        locked([&] {
-            closing = true, pend.clear(), aux.clear(), flushes.clear(), reset_sock.reset();
-        });
-        for (auto* cv : {&changed, &aux_cv, &abort_cv, &health_cv, &cache_cv})
-            cv->notify_all();
-    }
-    void join() {
-        for (auto& w : workers)
-            if (w.joinable())
-                w.join();
-        workers.clear();
+    void stop(bool join_all) {
+        if (!cancelled.exchange(true)) {
+            locked(
+                [&] { closing = true, pend.clear(), aux.clear(), flushes.clear(), rsock.reset(); });
+            for (auto* cv : {&changed, &aux_cv, &abort_cv, &health_cv, &cache_cv})
+                cv->notify_all();
+        }
+        if (join_all) {
+            for (auto& w : workers)
+                if (w.joinable())
+                    w.join();
+            workers.clear();
+        }
     }
     void disc() {
         const bool had = !pend.empty();
@@ -469,10 +454,9 @@ struct ServingConnections {
             cache_cv.notify_one();
     }
     bool idle_reset() {
-        return disc(), running == 0 && !preparing && !resetting && pend.empty();
+        return disc(), run == 0 && !prep && !rst && pend.empty();
     }
-    template <class T>
-    bool push_q(std::list<std::pair<Socket, T>>& q, std::condition_variable& cv, Socket& c, T v) {
+    template <class T> bool push_q(std::list<std::pair<Socket, T>>& q, Cv& cv, Socket& c, T v) {
         return locked([&] {
             if (closing || disconnected(c))
                 return false;
@@ -483,89 +467,79 @@ struct ServingConnections {
         });
     }
     template <class T, class F>
-    void loop_q(std::list<std::pair<Socket, T>>& q, std::condition_variable& cv, const F& fn) {
+    void loop_q(std::list<std::pair<Socket, T>>& q, Cv& cv, const F& fn) {
         for (;;) {
-            std::unique_lock lk(mu);
+            ULk lk(mu);
             cv.wait(lk, [&] { return closing || !q.empty(); });
             if (closing)
                 return;
             auto it = std::move(q.front());
-            q.pop_front(), ++workers_active, lk.unlock();
-            const auto done = defer([&] { rel(&workers_active, nullptr, &idle_cv); });
+            q.pop_front(), ++act, lk.unlock();
+            const auto done = defer([&] { rel(&act, nullptr, &idle_cv); });
             if (!disconnected(it.first))
                 handle_err(it.first, [&] { fn(it.first, it.second); });
         }
     }
     void run_worker(int slot) {
         for (;;) {
-            Opt<Socket> rst;
+            Opt<Socket> rs;
             Opt<CompWork> work;
             {
-                std::unique_lock lk(mu);
+                ULk lk(mu);
                 changed.wait(lk, [&] {
-                    return closing || (disc(), (reset_sock && running == 0 && !preparing) ||
-                                                   (!resetting && !pend.empty()));
+                    return closing ||
+                           (disc(), (rsock && run == 0 && !prep) || (!rst && !pend.empty()));
                 });
                 if (closing)
                     return;
-                if (reset_sock && running == 0 && !preparing) {
-                    rst.emplace(std::move(*reset_sock)), reset_sock.reset(), ++workers_active;
+                if (rsock && run == 0 && !prep) {
+                    rs.emplace(std::move(*rsock)), rsock.reset(), ++act;
                 } else {
-                    work.emplace(std::move(pend.front())), pend.pop_front(), ++running,
-                        ++workers_active;
+                    work.emplace(std::move(pend.front())), pend.pop_front(), ++run, ++act;
                     if (pend.empty())
                         cache_cv.notify_one();
                 }
             }
-            if (rst) {
-                const auto done = defer([&] { rel(&workers_active, &resetting, &idle_cv); });
-                if (!disconnected(*rst))
-                    handle_err(*rst, [&] {
+            if (rs) {
+                const auto done = defer([&] { rel(&act, &rst, &idle_cv); });
+                if (!disconnected(*rs))
+                    handle_err(*rs, [&] {
                         chk(cfg.service->reset_prefix_cache(), kConf,
                             "Cannot reset prefix cache with active requests");
-                        wjson(*rst, kOk, R"({"reset":true})");
+                        wjson(*rs, kOk, R"({"reset":true})");
                     });
                 continue;
             }
-            const auto done = defer(
-                [&] { rel(&running, nullptr, nullptr), rel(&workers_active, nullptr, &idle_cv); });
+            const auto done =
+                defer([&] { rel(&run, nullptr, nullptr), rel(&act, nullptr, &idle_cv); });
             if (!work || disconnected(work->conn))
                 continue;
             auto req = std::move(work->req);
             handle_err(work->conn, [&] { dispatch_work(*work, req, slot); });
         }
     }
-    void dispatch_work(CompWork& w, const HttpRequest& req, int slot) const {
-        if (w.gen.complete) {
+    void dispatch_work(CompWork& w, const Req& req, int slot) const {
+        if (w.gen.complete)
             std::move(w.gen).complete(w.conn, slot);
-            return;
-        }
-        const auto p = req.route_path();
-        const auto& svc = *cfg.service;
-        const Sv bd = req.body;
-        if (p == "/v1/score")
-            serve_score(w.conn, svc, slot, cfg.tok->get(), bd);
-        else if (p == "/v1/messages")
-            complete_messages(w.conn, svc, slot, *cfg.tok, bd);
+        else if (const auto p = req.route_path(); p == "/v1/score")
+            serve_score(w.conn, *cfg.service, slot, cfg.tok->get(), req.body);
         else if (p == "/v1/responses" && cfg.response_store != nullptr)
-            complete_responses(w.conn, svc, slot, *cfg.tok, bd, *cfg.response_store);
-        else if (p == "/v1/decisions")
-            serve_decisions(w.conn, svc, slot, *cfg.tok, bd);
-        else if (p == "/v1/systemone")
-            serve_systemone(w.conn, svc, slot, *cfg.tok, bd, cfg.tok->get().model_name());
-        else if (p == "/v1/chat/completions")
-            complete_chat(w.conn, svc, slot, *cfg.tok, bd);
+            complete_responses(w.conn, *cfg.service, slot, *cfg.tok, req.body, *cfg.response_store);
+        else if (p == "/v1/decisions" || p == "/v1/systemone")
+            serve_decisions(w.conn, *cfg.service, slot, *cfg.tok, req.body,
+                            p == "/v1/systemone" ? Opt<Sv>(cfg.tok->get().model_name()) : kNo);
         else
-            complete(w.conn, svc, slot, *cfg.tok, bd);
+            complete_api(w.conn, *cfg.service, slot, *cfg.tok, req.body,
+                         p == "/v1/messages" ? 2 : static_cast<int>(p == "/v1/chat/completions"));
     }
     int wait_flush(const Socket& c, double timeout) {
         const auto t0 = Clock::now();
-        std::unique_lock lk(mu);
+        ULk lk(mu);
         while (!closing && !disconnected(c)) {
             const bool idle = idle_reset();
             if (idle) {
-                resetting = true, lk.unlock();
-                const auto rst = defer([&] { rel(nullptr, &resetting, nullptr); });
+                rst = true, lk.unlock();
+                const auto r = defer([&] { rel(nullptr, &rst, nullptr); });
                 if (cfg.service->reset_prefix_cache())
                     return 0;
                 lk.lock();
@@ -581,7 +555,7 @@ struct ServingConnections {
     }
     void run_aborted() {
         for (;;) {
-            std::unique_lock lk(mu);
+            ULk lk(mu);
             auto it = pend.end();
             abort_cv.wait(lk, [&] {
                 return closing || (it = std::ranges::find_if(pend, [](const CompWork& x) {
@@ -591,25 +565,25 @@ struct ServingConnections {
             if (closing)
                 return;
             auto w = std::move(*it);
-            pend.erase(it), ++workers_active;
+            pend.erase(it), ++act;
             if (pend.empty())
                 cache_cv.notify_one();
             lk.unlock();
-            const auto done = defer([&] { rel(&workers_active, nullptr, &idle_cv); });
+            const auto done = defer([&] { rel(&act, nullptr, &idle_cv); });
             if (!disconnected(w.conn))
                 handle_err(w.conn, [&] { std::move(w.gen).complete(w.conn, kNo); });
         }
     }
-    void enqueue(Socket& c, HttpRequest r, bool gen, bool tok_err, QueuedGenerate prep) {
+    void enqueue(Socket& c, Req r, bool gen, bool tok_err, QueuedGenerate pr) {
         if (!tok_err)
             cfg.service->rethrow_failure();
-        if (prep.complete)
+        if (pr.complete)
             r.body.clear();
-        std::unique_lock lk(mu);
+        ULk lk(mu);
         if (closing || disconnected(c))
             return;
         disc();
-        if (pend.size() >= static_cast<Sz>(resetting ? 0 : cap - running) + static_cast<Sz>(cap)) {
+        if (pend.size() >= static_cast<Sz>(rst ? 0 : cap - run) + static_cast<Sz>(cap)) {
             lk.unlock();
             if (!tok_err)
                 fail(kUnavail, "Native completion queue is full");
@@ -617,30 +591,29 @@ struct ServingConnections {
             return;
         }
         if (gen) {
-            preparing = true, lk.unlock();
+            prep = true, lk.unlock();
             const auto done = defer([&] {
-                if (preparing)
-                    rel(nullptr, &preparing, nullptr);
+                if (prep)
+                    rel(nullptr, &prep, nullptr);
             });
-            prep = ng_prepare(*cfg.ng, r.body);
-            if (prep.complete)
+            pr = ng_prepare(*cfg.ng, r.body);
+            if (pr.complete)
                 r.body.clear();
-            lk.lock(), preparing = false, changed.notify_all(), cache_cv.notify_one();
+            lk.lock(), prep = false, changed.notify_all(), cache_cv.notify_one();
             if (closing || disconnected(c))
                 return;
         }
-        pend.push_back({std::move(c), std::move(r), std::move(prep)}), lk.unlock(),
+        pend.push_back({std::move(c), std::move(r), std::move(pr)}), lk.unlock(),
             changed.notify_one();
     }
-    bool route_disc(Socket& c, HttpRequest& r, const RouteMatch& nr) {
+    bool route_disc(Socket& c, Req& r, const RouteMatch& nr) {
         if (cfg.ng != nullptr && (!nr.full || nr.after_disc)) {
-            const auto dr =
-                ollama_respond_exact(*cfg.ng, c, r, nr.full, nr.after_disc ? Sv{} : nr.allow);
-            if (dr == OllamaRoute::responded)
-                return true;
-            if (dr == OllamaRoute::chat || dr == OllamaRoute::generate) {
-                if (auto p = ollama_prepare(*cfg.ng, c, r, dr); p.complete)
-                    enqueue(c, std::move(r), false, false, std::move(p));
+            Opt<QueuedGenerate> p;
+            if (const int dr =
+                    ollama_route(*cfg.ng, c, r, nr.full, nr.after_disc ? Sv{} : nr.allow, p);
+                dr != 0) {
+                if (dr == 2 && p && p->complete)
+                    enqueue(c, std::move(r), false, false, std::move(*p));
                 return true;
             }
         }
@@ -654,7 +627,7 @@ struct ServingConnections {
         }
         return false;
     }
-    bool route_pre(Socket& c, HttpRequest& r, const RouteMatch& nr) {
+    bool route_pre(Socket& c, Req& r, const RouteMatch& nr) {
         const auto p = r.route_path();
         if (cfg.ng != nullptr && is_sess(p))
             return ng_session(*cfg.ng, c, r), true;
@@ -684,43 +657,42 @@ struct ServingConnections {
         return is_msg ? want(c, kBad, "invalid_request_error", "header.content-type: " + Str(kM))
                       : wtok(c, {kBad, "Bad Request", kM});
     }
-    bool serve_get_strict(Socket& c, const HttpRequest& r, Sv p) {
-        const bool mi = !cfg.model_info.empty() && has_w("/model_info /get_model_info", p);
-        if (p != "/health_generate" && !mi && !is_mget(p))
-            return false;
-        if (r.method != "GET")
-            return wmna(c, "GET", r.method == "HEAD");
-        if (p == "/health_generate")
-            return chk(r.body.empty(), kNf, "Expected an empty generation health request"),
-                   (!cfg.service->ready() || !push_q(healths, health_cv, c, Clock::now()))
-                       ? wgh(c, false)
-                       : true;
-        if (mi)
+    bool serve_get(Socket& c, const Req& r, Sv p) {
+        if (p == "/health_generate") {
+            if (r.method != "GET")
+                return wmna(c, "GET", r.method == "HEAD");
+            chk(r.body.empty(), kNf, "Expected an empty generation health request");
+            return (cfg.service->ready() && push_q(healths, health_cv, c, Clock::now())) ||
+                   wgh(c, false);
+        }
+        if (!cfg.model_info.empty() && has_w("/model_info /get_model_info", p)) {
+            if (r.method != "GET")
+                return wmna(c, "GET", r.method == "HEAD");
             return chk(r.body.empty(), kNf, "Expected an empty model information request"),
                    wjson(c, kOk, cfg.model_info), true;
-        const auto name = p.substr(11);
-        return name == cfg.tok->get().model_name()
-                   ? (wjson(c, kOk, model_card(cfg.tok->get())), true)
-                   : (wjson(c, kNf,
-                            jk("error",
-                               R(jk("message", "The model '" + Str(name) + "' does not exist",
-                                    "type", "invalid_request_error", "param", "model", "code",
-                                    "model_not_found")))),
-                      true);
-    }
-    bool serve_get_ctrl(Socket& c, const HttpRequest& r, Sv p) {
-        if (serve_get_strict(c, r, p))
-            return true;
+        }
+        if (is_mget(p)) {
+            if (r.method != "GET")
+                return wmna(c, "GET", r.method == "HEAD");
+            const auto name = p.substr(11);
+            return name == cfg.tok->get().model_name()
+                       ? (wjson(c, kOk, model_card(cfg.tok->get())), true)
+                       : (wjson(c, kNf,
+                                jk("error",
+                                   R(jk("message", "The model '" + Str(name) + "' does not exist",
+                                        "type", "invalid_request_error", "param", "model", "code",
+                                        "model_not_found")))),
+                          true);
+        }
         if (r.method != "GET" || !r.body.empty())
             return false;
         if (p == "/health")
             return wjson(c, kOk, cfg.health), true;
-        if (p == "/ready") {
-            const bool rd = cfg.service->ready();
-            return wjson(c, rd ? kOk : kUnavail,
-                         rd ? R"({"ready":true})" : R"({"ready":false,"reason":"worker_failed"})"),
+        if (p == "/ready")
+            return cfg.service->ready()
+                       ? wjson(c, kOk, R"({"ready":true})")
+                       : wjson(c, kUnavail, R"({"ready":false,"reason":"worker_failed"})"),
                    true;
-        }
         if (p == "/v1/models")
             return wjson(c, kOk,
                          jk("object", "list", "data", R("[" + model_card(cfg.tok->get()) + "]"))),
@@ -730,32 +702,28 @@ struct ServingConnections {
                           "text/plain; version=0.0.4; charset=utf-8")
                    : false;
     }
-    bool serve_flush(Socket& c, const HttpRequest& r) {
+    bool serve_flush(Socket& c, const Req& r) {
         if (r.method != "GET" && r.method != "POST")
             return wmna(c, "GET, POST", r.method == "HEAD");
         Opt<Str> ts_s;
-        each_q(r.query, [&](QParam x) {
-            if (x.k == "timeout")
-                ts_s = decode_url(x.v, true);
+        each_q(r.query, [&](Sv k, Sv v) {
+            if (k == "timeout")
+                ts_s = decode_url(v);
         });
-        double timeout = 0.0;
-        if (ts_s) {
-            const auto parsed = parse_timeout(*ts_s);
-            if (!parsed)
-                return wraw(c, kBad, "Invalid timeout.\n");
-            timeout = *parsed;
-        }
-        return push_q(flushes, cache_cv, c, timeout) ||
+        const auto to = ts_s ? parse_timeout(*ts_s) : Opt<double>(0.0);
+        if (!to)
+            return wraw(c, kBad, "Invalid timeout.\n");
+        return push_q(flushes, cache_cv, c, *to) ||
                wraw(c, kUnavail, "Flush cache queue is full.\n");
     }
-    bool serve_ctrl(Socket& c, const HttpRequest& r) {
+    bool serve_ctrl(Socket& c, const Req& r) {
         const auto p = r.route_path();
         if (p == "/flush_cache")
             return serve_flush(c, r);
         if (cfg.ng != nullptr && r.method == "POST" && p == "/abort_request")
             return locked([&] { disc(); }), ng_abort(*cfg.ng, c, r.body),
                    locked([&] { abort_cv.notify_one(); }), true;
-        if (serve_get_ctrl(c, r, p))
+        if (serve_get(c, r, p))
             return true;
         if (cfg.prefix_controls && r.method == "POST" && p == "/reset_prefix_cache") {
             parse_ctrl(r, true);
@@ -763,7 +731,7 @@ struct ServingConnections {
                     if (closing || disconnected(c))
                         return false;
                     chk(idle_reset(), kConf, "Cannot reset prefix cache with active requests");
-                    return reset_sock.emplace(std::move(c)), resetting = true, true;
+                    return rsock.emplace(std::move(c)), rst = true, true;
                 }))
                 changed.notify_one();
             return true;
@@ -779,7 +747,7 @@ struct ServingConnections {
             cfg.tokenize ? " or /tokenize or /detokenize" : "");
         fail(kNf, routes.c_str());
     }
-    void route(Socket& c, HttpRequest r) {
+    void route(Socket& c, Req r) {
         const auto p = r.route_path();
         const auto nr = match_route(r, p, cfg);
         if (route_disc(c, r, nr) || route_pre(c, r, nr))
@@ -790,7 +758,8 @@ struct ServingConnections {
         } else if (cfg.ng != nullptr && p == "/generate" && r.method != "POST" &&
                    r.method != "PUT") {
             wmna(c, "POST, PUT", r.method == "HEAD");
-        } else if (cfg.tokenize && tokenization_route({r.method, p}) != TokenizationRoute::none) {
+        } else if (cfg.tokenize &&
+                   tokenization_route(p, r.method == "POST") != TokenizationRoute::none) {
             push_q(aux, aux_cv, c, std::move(r)) ||
                 write_overload(c, p == "/v1/messages/count_tokens");
         } else {
@@ -807,33 +776,31 @@ struct ServingConnections {
     int cap;
     std::atomic<bool> cancelled{false};
     std::mutex mu;
-    std::condition_variable changed, aux_cv, abort_cv, health_cv, cache_cv, idle_cv;
+    Cv changed, aux_cv, abort_cv, health_cv, cache_cv, idle_cv;
     std::list<CompWork> pend;
-    std::list<std::pair<Socket, HttpRequest>> aux;
+    std::list<std::pair<Socket, Req>> aux;
     std::list<std::pair<Socket, Clock::time_point>> healths;
     std::list<std::pair<Socket, double>> flushes;
-    Opt<Socket> reset_sock;
-    int running = 0, workers_active = 0;
-    bool preparing = false, resetting = false, closing = false;
+    Opt<Socket> rsock;
+    int run = 0, act = 0;
+    bool prep = false, rst = false, closing = false;
     Vec<std::thread> workers;
 };
-std::shared_ptr<ServingConnections> make_serving_connections(ServingConfig cfg) {
-    return std::make_shared<ServingConnections>(std::move(cfg));
+std::shared_ptr<SvcC> make_serving_connections(ServingConfig cfg) {
+    return std::make_shared<SvcC>(std::move(cfg));
 }
-const std::atomic<bool>& serving_cancelled(const ServingConnections& sc) {
+const std::atomic<bool>& serving_cancelled(const SvcC& sc) {
     return sc.cancelled;
 }
-void serving_shutdown(ServingConnections& sc) {
-    sc.shutdown();
+void serving_ctl(SvcC& sc, int op) {
+    if (op != 1) {
+        sc.stop(op == 2);
+        return;
+    }
+    ULk lk(sc.mu);
+    sc.idle_cv.wait(lk, [&] { return sc.act == 0; });
 }
-void serving_quiesce(ServingConnections& sc) {
-    std::unique_lock lk(sc.mu);
-    sc.idle_cv.wait(lk, [&] { return sc.workers_active == 0; });
-}
-void serving_join(ServingConnections& sc) {
-    sc.join();
-}
-void serving_dispatch(ServingConnections& sc, Socket& c, HttpRequest req) {
+void serving_dispatch(SvcC& sc, Socket& c, Req req) {
     handle_err(c, [&] { sc.route(c, std::move(req)); });
 }
 }

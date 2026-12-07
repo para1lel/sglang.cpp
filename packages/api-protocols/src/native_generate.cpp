@@ -1,12 +1,11 @@
 #include "sglang/server/endpoints.h"
-#include "sglang/server/json_options.h"
 #include "sglang/server/tokenization_validation.h"
-#include "sglang/utf8.h"
+#include <cmath>
 #include <cstdlib>
-#include <ctime>
 #include <iostream>
 #include <iterator>
 #include <regex>
+#include <set>
 
 namespace sglang::server {
 namespace {
@@ -20,17 +19,13 @@ using std::ranges::all_of;
 using std::ranges::any_of;
 constexpr Sz kMaxSess = 256, kMaxSessTok = Sz{4} * 1024 * 1024, kMaxL = decoder_batch_max_lanes;
 constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
-constexpr auto R = [](Sv s) { return RawJson(s); };
 constexpr auto cat = [](Str& s, const auto&... a) { (s.append(a), ...); };
 constexpr auto ts = [](auto v) { return std::to_string(v); };
-constexpr auto has_v = [](const Val* v) { return v != nullptr && !v->is_null(); };
-constexpr auto chk_p = [](auto* p, const char* m) -> auto& {
-    if (p == nullptr)
-        fail(kBad, m);
-    return *p;
-};
+constexpr auto arr = [](auto&&... x) { return std::array{std::forward<decltype(x)>(x)...}; };
 constexpr auto inv_p = [](auto* p, Sv k, Sv m) -> auto& {
-    return p == nullptr ? invalid(k, m) : (void)0, *p;
+    if (p != nullptr)
+        return *p;
+    invalid(k, m);
 };
 constexpr auto s_err = [](const Socket& c, Sv st, Sv m) {
     return wjson(c, st, st == kUnp ? jk("detail", m) : jk("error", R(jk("message", m))));
@@ -40,10 +35,12 @@ constexpr auto renv = [](const char* k, Sv fb) {
     return v != nullptr ? Sv(v) : fb;
 };
 constexpr auto tail = [](Sv m) {
-    return m.rfind('/') == Sv::npos ? m : m.substr(m.rfind('/') + 1);
+    const auto p = m.rfind('/');
+    return p == Sv::npos ? m : m.substr(p + 1);
 };
 constexpr auto salt = [](Sv p) {
-    return p.find_last_not_of('/') == Sv::npos ? Sv{} : p.substr(0, p.find_last_not_of('/') + 1);
+    const auto n = p.find_last_not_of('/');
+    return n == Sv::npos ? Sv{} : p.substr(0, n + 1);
 };
 constexpr auto add_lp = [](Str& o, int id, Opt<float> v, const Tokenizer* t) {
     o += '[', v ? append_score(o, *v) : (void)(o += "null"), cat(o, ",", ts(id), ",");
@@ -70,7 +67,7 @@ void add_rows(Str& o, const DecoderPromptLogprobs& sc, const Tokenizer* t, bool 
     }
     o += ']';
 }
-Str finish_json(const BatchPrompt& q, const DecoderResult& r, bool term) {
+Str finish_json(const BatchPrompt& q, const Dres& r, bool term) {
     if (!term)
         return "null";
     if (r.finish_reason == DecoderFinishReason::aborted)
@@ -96,7 +93,7 @@ struct GenResp {
         if (q->text_stops != nullptr)
             sb.emplace(q->text_stops->stops);
     }
-    Sv decode(const DecoderResult& r, bool term) {
+    Sv decode(const Dres& r, bool term) {
         for (const auto& ids = r.output_token_ids; dec < ids.size();) {
             const int id = ids[dec++];
             const bool kp = q->no_stop_trim || !q->options.stops_at(id);
@@ -110,26 +107,25 @@ struct GenResp {
                     sb->take(term, r.matched_text_stop, q->no_stop_trim));
         return term ? (txt += u8.finish()) : txt;
     }
-    Str frame(Opt<Sz> idx, const DecoderResult& r, bool term) {
+    Str frame(Opt<Sz> idx, const Dres& r, bool term) {
         decode(r, term);
         const auto& ids = r.output_token_ids;
         Str ij;
         append_ids(ij, ids.data(), ids.size());
+        const bool mtp = r.mtp_rounds > 0;
         auto m = jk("id", q->request_id->value, "prompt_tokens", q->prompt.size(),
                     "completion_tokens", ids.size(), "finish_reason", R(finish_json(*q, r, term)),
-                    "cached_tokens", r.cached_prompt_tokens);
-        if (r.mtp_rounds > 0)
-            m.pop_back(), cat(m, R"(,"mtp_drafted_tokens":)", ts(r.mtp_drafted_tokens),
-                              R"(,"mtp_accepted_tokens":)", ts(r.mtp_accepted_tokens),
-                              R"(,"mtp_rounds":)", ts(r.mtp_rounds), "}");
+                    "cached_tokens", r.cached_prompt_tokens, "mtp_drafted_tokens",
+                    j_if(mtp, r.mtp_drafted_tokens), "mtp_accepted_tokens",
+                    j_if(mtp, r.mtp_accepted_tokens), "mtp_rounds", j_if(mtp, r.mtp_rounds));
         if (const int gtl = q->options.generated_top_logprobs; gtl >= 0) {
             const auto& sc = r.generated_logprobs;
             if (sc.size() != ids.size())
-                throw std::runtime_error("Native decoder omitted requested generated logprobs");
+                throw Run("Native decoder omitted requested generated logprobs");
             const auto* tx = q->return_text_in_logprobs ? t : nullptr;
-            const DecoderPromptLogprobs emp;
-            const auto& pl = r.prompt_logprobs ? *r.prompt_logprobs : emp;
-            const Opt<int> fst =
+            static const DecoderPromptLogprobs kEmp;
+            const auto& pl = r.prompt_logprobs ? *r.prompt_logprobs : kEmp;
+            const auto fst =
                 r.prompt_logprobs ? Opt<int>(q->prompt[q->options.prompt_logprob_start]) : kNo;
             m.pop_back(), m += R"(,"input_token_logprobs":)", add_rows(m, pl, tx, false, fst);
             m += R"(,"output_token_logprobs":)", add_rows(m, sc, tx, false);
@@ -139,27 +135,27 @@ struct GenResp {
                     m += R"(,"output_top_logprobs":)", add_rows(m, sc, tx, true);
             m += '}';
         }
-        return idx ? jk("index", *idx, "text", txt, "output_ids", R(ij), "meta_info", R(m))
-                   : jk("text", txt, "output_ids", R(ij), "meta_info", R(m));
+        return jk("index", j_if(idx.has_value(), idx.value_or(0)), "text", txt, "output_ids", R(ij),
+                  "meta_info", R(m));
     }
 };
 template <class T> Opt<T> s_fld(const JObj& o, const char* k, Opt<T> (Val::*fn)() const) {
     const auto* f = get(o, k);
-    if (!has_v(f))
+    if (!has(f))
         return kNo;
     const auto v = std::invoke(fn, *f);
     return req(v.has_value(), Str("Invalid session field: ") + k), v;
 }
 Opt<I64> s_int(const JObj& o, const char* k) {
-    if (const auto* f = get(o, k); has_v(f))
+    if (const auto* f = get(o, k); has(f))
         if (const auto u = f->unsigned_integer())
             return static_cast<I64>(std::min<U64>(*u, std::numeric_limits<I64>::max()));
     return s_fld(o, k, &Val::signed_integer);
 }
 Vec<Opt<Str>> parse_rids(const GenerateInput& in) {
-    Vec<Opt<Str>> ids(in.item_count());
+    Vec<Opt<Str>> ids(in.count * in.samples);
     const auto* rid = get(in.fields, "rid");
-    if (!has_v(rid))
+    if (!has(rid))
         return ids;
     if (const auto v = rid->string()) {
         for (Sz i = 0; i < ids.size(); ++i)
@@ -174,9 +170,9 @@ Vec<Opt<Str>> parse_rids(const GenerateInput& in) {
     return ids;
 }
 constexpr auto parse_n = [](const Val* q) -> Sz {
-    const auto* uo = q != nullptr ? q->object() : nullptr;
+    const auto* uo = as_obj(q);
     const auto* v = uo != nullptr ? get(*uo, "n") : nullptr;
-    if (!has_v(v))
+    if (v == nullptr || v->is_null())
         return 1;
     const auto n = need_u64(*v, "Expected an integer sampling_params.n in [1, 32]");
     return req(n > 0 && n <= kMaxL, "Expected an integer sampling_params.n in [1, 32]"),
@@ -184,7 +180,10 @@ constexpr auto parse_n = [](const Val* q) -> Sz {
 };
 GenerateInput parse_generate_input(Sv body) {
     auto p = pjson(body, "Invalid JSON request body", native_generate_json);
-    auto& o = chk_p(p.object(), "Expected a JSON object for /generate");
+    auto* op = p.object();
+    if (op == nullptr)
+        bad("Expected a JSON object for /generate");
+    auto& o = *op;
     constexpr Sv ok = "text input_ids sampling_params stream cache_salt rid session_params "
                       "return_logprob logprob_start_len top_logprobs_num return_text_in_logprobs "
                       "data_parallel_rank";
@@ -194,12 +193,15 @@ GenerateInput parse_generate_input(Sv body) {
                 ((k == "lora_path" || k == "token_ids_logprob") && v.is_null()),
             "Unsupported /generate field: " + k);
     GenerateInput in;
-    if (const auto* st = get(o, "stream"); has_v(st))
-        in.stream = need_bool(*st, "Expected boolean stream");
+    if (const auto* st = get(o, "stream"); has(st)) {
+        const auto b = st->boolean();
+        chk(b.has_value(), "Expected boolean stream"), in.stream = b.value_or(false);
+    }
     const auto [tx, ids] = std::pair{get(o, "text"), get(o, "input_ids")};
-    const bool ht = has_v(tx);
-    chk(ht != has_v(ids), kBad, "Provide exactly one of text or input_ids");
-    const auto* ls = chk_p(ht ? tx : ids, "Provide exactly one of text or input_ids").array();
+    const bool ht = has(tx);
+    chk(ht != has(ids), kBad, "Provide exactly one of text or input_ids");
+    const auto* val = ht ? tx : ids;
+    const auto* ls = val != nullptr ? val->array() : nullptr;
     in.data_parallel_rank = parse_data_parallel_rank(o), in.text = ht,
     in.batch = ls != nullptr && (ht || (!ls->empty() && ls->front().array() != nullptr));
     if (in.batch)
@@ -210,14 +212,26 @@ GenerateInput parse_generate_input(Sv body) {
     const auto* pl = generate_parameter_list(sp, in.count, false);
     const auto s = parse_n(pl != nullptr ? &pl->front() : sp);
     req(pl == nullptr || all_of(*pl, [&](const auto& it) { return parse_n(&it) == s; }),
-        "sampling_params.n must be the same for all batch items");
-    req(s <= kMaxL / in.count, "Expanded /generate batch must have at most 32 items");
+        "sampling_params.n must be the same for all batch items"),
+        req(s <= kMaxL / in.count, "Expanded /generate batch must have at most 32 items");
     if (s > 1)
-        for (const auto* k : {"return_logprob", "logprob_start_len", "top_logprobs_num"})
-            if (const auto* v = get(in.fields, k); v != nullptr && v->array() != nullptr)
-                bad(Str(k) + " must be a scalar when sampling_params.n > 1");
-    chk(pl == nullptr || in.indexed(), kBad, "Expected one sampling_params object");
-    return in.samples = s, in;
+        for (const auto* k : arr("return_logprob", "logprob_start_len", "top_logprobs_num"))
+            chk(as_arr(get(in.fields, k)) == nullptr,
+                Str(k) + " must be a scalar when sampling_params.n > 1");
+    return chk(pl == nullptr || in.indexed(), kBad, "Expected one sampling_params object"),
+           in.samples = s, in;
+}
+Sv ol_conv_re(Sv nm) {
+    static constexpr Sv kUuid =
+        "[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}";
+    for (const auto [k, v] :
+         arr(std::pair<Sv, Sv>("", "[^/]+"), std::pair<Sv, Sv>("str", "[^/]+"),
+             std::pair<Sv, Sv>("path", ".*"), std::pair<Sv, Sv>("int", "[0-9]+"),
+             std::pair<Sv, Sv>("float", R"([0-9]+(?:\.[0-9]+)?)"),
+             std::pair<Sv, Sv>("uuid", kUuid)))
+        if (nm == k)
+            return v;
+    bad("Unknown Ollama route converter: " + Str(nm));
 }
 struct Path {
     Str lit;
@@ -233,29 +247,12 @@ struct Path {
             for (const char ch : t)
                 ex += Sv(R"(\.^$|()[]{}*+?)").contains(ch) ? "\\" : "", ex += ch;
         };
-        static constexpr std::array<std::pair<Sv, Sv>, 6> kM{
-            {
-                {"", "[^/]+"},
-                {"str", "[^/]+"},
-                {"path", ".*"},
-                {"int", "[0-9]+"},
-                {"float", R"([0-9]+(?:\.[0-9]+)?)"},
-                {
-                    "uuid",
-                    "[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{"
-                    "12}",
-                },
-            },
-        };
         for (auto m = std::sregex_iterator(lit.begin(), lit.end(), pr); m != std::sregex_iterator();
              ++m) {
             req(nms.insert((*m)[1].str()).second,
                 "Duplicate Ollama route parameter: " + (*m)[1].str());
             const auto pos = static_cast<Sz>(m->position());
-            add(p.substr(off, pos - off));
-            const auto nm = (*m)[2].str();
-            const auto* const it = std::ranges::find(kM, nm, &std::pair<Sv, Sv>::first);
-            req(it != kM.end(), "Unknown Ollama route converter: " + nm), ex += it->second,
+            add(p.substr(off, pos - off)), ex += ol_conv_re((*m)[2].str()),
                 off = pos + static_cast<Sz>(m->length());
         }
         if (off != 0)
@@ -268,19 +265,6 @@ struct Path {
         return hit(matchable_route_path(p)) || hit(p);
     }
 };
-Str ts_now() {
-    using namespace std::chrono;
-    const auto now = system_clock::now();
-    const auto sec = floor<seconds>(now);
-    const auto ut = system_clock::to_time_t(sec);
-    std::tm utc{};
-    std::array<char, 24> d{};
-    if (gmtime_r(&ut, &utc) == nullptr ||
-        std::strftime(d.data(), d.size(), "%Y-%m-%dT%H:%M:%S", &utc) == 0U)
-        throw std::runtime_error("Cannot format the model metadata timestamp");
-    auto f = ts(1000 + duration_cast<milliseconds>(now - sec).count());
-    return f.front() = '.', Str(d.data()) + f + 'Z';
-}
 Str show_json(Sv m, Sz ctx) {
     auto fam = tail(m);
     for (const Sv sfx : {"-Instruct", "-Chat", "-Base"})
@@ -289,18 +273,17 @@ Str show_json(Sv m, Sz ctx) {
             break;
         }
     const auto [cs, fk] = std::pair{ts(ctx), Str(fam) + '.'};
-    auto mi = jk("general.architecture", fam, "general.name", m, "general.parameter_count", 0);
-    mi.pop_back(), cat(mi, ",", qstr(fk + "context_length"), ":", cs);
-    for (const auto* k : {"block_count", "embedding_length", "attention.head_count"})
-        cat(mi, ",", qstr(fk + k), ":0");
+    const auto mi = jk("general.architecture", fam, "general.name", m, "general.parameter_count", 0,
+                       fk + "context_length", ctx, fk + "block_count", 0, fk + "embedding_length",
+                       0, fk + "attention.head_count", 0);
     const auto det =
         jk("parent_model", "", "format", "sglang", "family", fam, "families",
            R("[" + qstr(fam) + "]"), "parameter_size", "unknown", "quantization_level", "");
     return jk("license", "", "modelfile", "FROM " + Str(m) + "\nPARAMETER num_ctx " + cs + "\n",
-              "parameters", "num_ctx " + cs, "template", "", "modified_at", ts_now(), "details",
-              R(det), "model_info", R(mi + '}'), "capabilities", R(R"(["completion"])"));
+              "parameters", "num_ctx " + cs, "template", "", "modified_at", utc_iso(true),
+              "details", R(det), "model_info", R(mi), "capabilities", R(R"(["completion"])"));
 }
-bool do_show(const Socket& c, const HttpRequest& r, Sz ctx) {
+bool do_show(const Socket& c, const Req& r, Sz ctx) {
     Str err(r.body.empty() ? "body: Field required"
                            : "Input should be a valid dictionary or object to extract fields from");
     if (!r.body.empty() && r.body_is_json.value_or(false))
@@ -321,7 +304,7 @@ bool do_show(const Socket& c, const HttpRequest& r, Sz ctx) {
         } catch (const json::ParseError& pe) {
             err = "JSON decode error: " + Str(pe.what());
         }
-    return wtok(c, ProtocolError(kBad, "Bad Request", err));
+    return wtok(c, {kBad, "Bad Request", err});
 }
 struct OlReq {
     bool chat = false, stream = true;
@@ -357,7 +340,7 @@ constexpr auto chk_imgs = [](const Obj& o) {
 };
 OlReq parse_ol(Sv body, bool chat) {
     auto p = json::parse(body, python_request_json);
-    auto& o = inv_p(p.ordered_object(), "body", "Input should be a valid dictionary");
+    const auto& o = inv_p(p.ordered_object(), "body", "Input should be a valid dictionary");
     req_txt(o, "model");
     OlReq r;
     r.chat = chat;
@@ -395,32 +378,22 @@ OlReq parse_ol(Sv body, bool chat) {
                                                    !v->boolean() && v->wide_integer() == nullptr)
         invalid("keep_alive", "Expected a number or a string");
     r.stream = optional_bool(get(o, "stream"), "stream", true);
-    for (auto& [k, v] : o)
-        if (k == "options" && !v.is_null()) {
-            r.options =
-                std::move(inv_p(v.ordered_object(), k, "Input should be a valid dictionary"));
-            break;
-        }
+    if (const auto* ov = supplied(o, "options"))
+        r.options = inv_p(ov->ordered_object(), "options", "Input should be a valid dictionary");
     return r;
 }
-Str ol_frame(bool chat, Sv text, bool done, Sv m) {
-    const auto dr = done ? JVal("stop") : JVal(nullptr);
-    return chat ? jk("model", m, "created_at", ts_now(), "message",
-                     R(jk("role", "assistant", "content", text, "images", nullptr)), "done", done,
-                     "done_reason", dr)
-                : jk("model", m, "created_at", ts_now(), "response", text, "done", done,
-                     "done_reason", dr);
+Str ol_frame(bool chat, Sv text, bool done, Sv m, bool res = false,
+             Opt<std::array<Sz, 3>> u = kNo) {
+    const auto f = [&](Sz i) { return u ? JVal((*u)[i]) : JVal(nullptr); };
+    return jk("model", m, "created_at", utc_iso(true), "message",
+              j_if(chat, R(jk("role", "assistant", "content", text, "images", nullptr))),
+              "response", j_if(!chat, text), "done", done, "done_reason",
+              done ? JVal("stop") : JVal(nullptr), "context", j_if(res && !chat, nullptr),
+              "total_duration", j_if(res, f(0)), "load_duration", j_if(res, nullptr),
+              "prompt_eval_count", j_if(res, f(1)), "prompt_eval_duration", j_if(res, nullptr),
+              "eval_count", j_if(res, f(2)), "eval_duration", j_if(res, nullptr));
 }
-Str ol_result(bool chat, Sv text, Opt<std::array<Sz, 3>> u, Sv m) {
-    auto out = ol_frame(chat, text, true, m);
-    out.pop_back();
-    const auto f = [&](Sz i) { return u ? ts((*u)[i]) : Str("null"); };
-    return cat(out, chat ? "" : R"(,"context":null)", R"(,"total_duration":)", f(0),
-               R"(,"load_duration":null,"prompt_eval_count":)", f(1),
-               R"(,"prompt_eval_duration":null,"eval_count":)", f(2), R"(,"eval_duration":null})"),
-           out;
-}
-Vec<BatchPrompt> build_ol_items(const CompletionTokenizer& tok, OlReq& q, BatchRequestId& id) {
+Vec<BatchPrompt> build_ol_items(const Tok& tok, OlReq& q, BatchRequestId& id) {
     if (q.chat) {
         for (const auto& m : q.messages)
             req(!has_w("root developer", get(*m.ordered_object(), "role")->string().value_or("")),
@@ -431,18 +404,9 @@ Vec<BatchPrompt> build_ol_items(const CompletionTokenizer& tok, OlReq& q, BatchR
     }
     if (get(q.options, "seed") != nullptr)
         invalid("seed", "Pinned sampling parameters reject the seed keyword");
-    JObj sp{
-        {"max_new_tokens", 2048},
-    };
-    for (const auto* k : {
-             "temperature",
-             "top_p",
-             "top_k",
-             "num_predict",
-             "stop",
-             "presence_penalty",
-             "frequency_penalty",
-         })
+    JObj sp{{"max_new_tokens", 2048}};
+    for (const auto* k : arr("temperature", "top_p", "top_k", "num_predict", "stop",
+                             "presence_penalty", "frequency_penalty"))
         if (const auto* v = get(q.options, k); v != nullptr) {
             const Sv nm = k;
             const auto b = nm == "stop" ? kNo : v->boolean();
@@ -464,8 +428,8 @@ Vec<BatchPrompt> build_ol_items(const CompletionTokenizer& tok, OlReq& q, BatchR
             static_cast<int>(tok.get().context_limit() - items[0].prompt.size());
     return items[0].request_id = &id, items;
 }
-bool complete_ollama(const Socket& c, const BatchService& svc, Opt<int> slot,
-                     const CompletionTokenizer& tok, OlReq& q, BatchRequestId& id) {
+bool complete_ollama(const Socket& c, const Bsvc& svc, Opt<int> slot, const Tok& tok, OlReq& q,
+                     BatchRequestId& id) {
     EventStream s(c, EventStream::Format::ndjson);
     if (disconnected(c))
         return false;
@@ -474,13 +438,13 @@ bool complete_ollama(const Socket& c, const BatchService& svc, Opt<int> slot,
         if (q.stream && !s.start())
             return false;
         if (!slot)
-            throw(id.finish_abort(), std::runtime_error("Request aborted in waiting queue"));
+            throw(id.finish_abort(), Run("Request aborted in waiting queue"));
         const auto [t0, tk] = std::pair{Cl::now(), &tok.get()};
         GenResp dec(items[0], *tk);
         Sz em = 0;
         BatchCallbacks cb([&] { return disconnected(c); }, {}, {}, {});
         if (q.stream)
-            cb.on_output = [&](Sz, const DecoderResult& r, bool term) {
+            cb.on_output = [&](Sz, const Dres& r, bool term) {
                 if (r.finish_reason == DecoderFinishReason::aborted)
                     return false;
                 if (term)
@@ -503,9 +467,8 @@ bool complete_ollama(const Socket& c, const BatchService& svc, Opt<int> slot,
             std::chrono::duration_cast<std::chrono::nanoseconds>(Cl::now() - t0).count());
         return wjson(
             c, kOk,
-            ol_result(q.chat, dec.decode(r, true),
-                      std::array<Sz, 3>{ns, items[0].prompt.size(), r.output_token_ids.size()},
-                      tk->model_name()));
+            ol_frame(q.chat, dec.decode(r, true), true, tk->model_name(), true,
+                     std::array<Sz, 3>{ns, items[0].prompt.size(), r.output_token_ids.size()}));
     } catch (const std::exception& e) {
         std::cerr << "Ollama generation failed: " << e.what() << '\n';
         return !s.last_ && !disconnected(c) && wjson(c, kErr, R"({"error":"Internal error"})");
@@ -530,9 +493,6 @@ struct NativeGenerate {
         Str id;
         Vec<int> history;
         std::shared_ptr<void> guard;
-        STurn(NativeGenerate& s, std::shared_ptr<Session> x, Str i)
-            : st(&s), sess(std::move(x)), id(std::move(i)) {
-        }
         void reserve(const BatchPrompt& q) {
             const Sz chg = q.prompt.size() + static_cast<Sz>(q.options.max_new_tokens);
             const Lk lk(st->smx);
@@ -561,8 +521,8 @@ struct NativeGenerate {
             guard.reset();
         }
     };
-    const BatchService* svc;
-    const CompletionTokenizer* tok;
+    const Bsvc* svc;
+    const Tok* tok;
     bool ollama_root;
     std::array<Path, 5> op;
     std::mutex mx, smx;
@@ -570,15 +530,13 @@ struct NativeGenerate {
     U64 next_id = 1;
     std::map<Str, std::shared_ptr<Session>, std::less<>> sessions;
     Sz stok = 0;
-    NativeGenerate(const BatchService& s, const CompletionTokenizer& t)
+    NativeGenerate(const Bsvc& s, const Tok& t)
         : svc(&s), tok(&t), ollama_root(std::getenv("SGLANG_OLLAMA_ROOT_ROUTE") != nullptr),
-          op{
-              Path(renv("SGLANG_OLLAMA_ROOT_ROUTE", "/")),
-              Path(renv("SGLANG_OLLAMA_CHAT_ROUTE", "/api/chat")),
-              Path(renv("SGLANG_OLLAMA_GENERATE_ROUTE", "/api/generate")),
-              Path(renv("SGLANG_OLLAMA_TAGS_ROUTE", "/api/tags")),
-              Path(renv("SGLANG_OLLAMA_SHOW_ROUTE", "/api/show")),
-          } {
+          op(arr(Path(renv("SGLANG_OLLAMA_ROOT_ROUTE", "/")),
+                 Path(renv("SGLANG_OLLAMA_CHAT_ROUTE", "/api/chat")),
+                 Path(renv("SGLANG_OLLAMA_GENERATE_ROUTE", "/api/generate")),
+                 Path(renv("SGLANG_OLLAMA_TAGS_ROUTE", "/api/tags")),
+                 Path(renv("SGLANG_OLLAMA_SHOW_ROUTE", "/api/show")))) {
     }
     void close(Session& s) {
         for (const auto& [id, t] : s.turns)
@@ -626,14 +584,14 @@ struct NativeGenerate {
     }
     std::shared_ptr<Session> bind_session(const GenerateInput& in) {
         const auto* v = get(in.fields, "session_params");
-        if (!has_v(v))
+        if (v == nullptr || v->is_null())
             return nullptr;
         const auto* p = v->object();
         if (p == nullptr || in.indexed())
-            fail(kBad, "Expected a session_params object for a single /generate request");
+            bad("Expected a session_params object for a single /generate request");
         const auto id = s_fld(*p, "id", &Val::string);
         if (!id)
-            fail(kBad, "Expected string session_params.id");
+            bad("Expected string session_params.id");
         const Lk lk(smx);
         expire();
         const auto e = sessions.find(*id);
@@ -648,7 +606,7 @@ struct NativeGenerate {
             std::pair{s_fld(p, "rid", &Val::string), s_int(p, "offset").value_or(0)};
         req(!s_fld(p, "replace_err", &Val::boolean).value_or(false),
             "Unsupported session_params.replace_err");
-        auto turn = std::make_unique<STurn>(*this, std::move(sess), rid);
+        auto turn = std::make_unique<STurn>(this, std::move(sess), rid);
         const Lk lk(smx);
         expire();
         req(!turn->sess->closed, "Session closed before turn admission");
@@ -666,10 +624,27 @@ struct NativeGenerate {
         }
         return turn;
     }
+    Sv apply_session(bool open, const Opt<Str>& sid, Opt<double> to, Str& id) {
+        const Lk lk(smx);
+        expire();
+        if (!open) {
+            if (const auto ex = sessions.find(id); ex != sessions.end())
+                close(*ex->second), sessions.erase(ex);
+            return {};
+        }
+        if (sid && sessions.contains(*sid))
+            return "Failed to open the session. Check if a session with the same id is still open.";
+        if (sessions.size() >= kMaxSess || (sid && sid->size() > 256))
+            return "Native session limit exceeded";
+        while (!sid && (id.empty() || sessions.contains(id)))
+            id = random_request_id("");
+        auto sess = std::make_shared<Session>();
+        return sess->timeout = to, sessions.emplace(id, std::move(sess)), Sv{};
+    }
 };
 namespace {
 bool emit_gen(const Socket& c, const GenerateInput& in, const Vec<BatchPrompt>& items,
-              const Vec<DecoderResult>& res, const Tokenizer& tok, NativeGenerate::STurn* turn) {
+              const Vec<Dres>& res, const Tokenizer& tok, NativeGenerate::STurn* turn) {
     if (in.indexed()) {
         Vec<Str> o(items.size());
         for (Sz i = 0; i < items.size(); ++i)
@@ -687,18 +662,18 @@ bool abort_gen(EventStream& s, const Socket& c, const GenerateInput& in,
                const Vec<BatchPrompt>& items, const RidVec& rids, const Tokenizer& tok) {
     for (const auto& r : rids)
         r->finish_abort();
-    DecoderResult ab{};
+    Dres ab{};
     ab.finish_reason = DecoderFinishReason::aborted;
     if (!in.stream)
-        return emit_gen(c, in, items, Vec<DecoderResult>(items.size(), ab), tok, nullptr);
+        return emit_gen(c, in, items, Vec<Dres>(items.size(), ab), tok, nullptr);
     for (Sz i = 0; i < items.size(); ++i)
         if (!s.write(GenResp(items[i], tok).frame(in.indexed() ? Opt<Sz>(i) : kNo, ab, true)))
             return false;
     return s.write("[DONE]") && s.end();
 }
-bool complete_generate(const Socket& c, const BatchService& svc, Opt<int> slot,
-                       const CompletionTokenizer& tok, const GenerateInput& in,
-                       Vec<BatchPrompt>& items, const RidVec& rids, NativeGenerate::STurn* turn) {
+bool complete_generate(const Socket& c, const Bsvc& svc, Opt<int> slot, const Tok& tok,
+                       const GenerateInput& in, Vec<BatchPrompt>& items, const RidVec& rids,
+                       NativeGenerate::STurn* turn) {
     EventStream s(c);
     if (disconnected(c))
         return false;
@@ -715,7 +690,7 @@ bool complete_generate(const Socket& c, const BatchService& svc, Opt<int> slot,
             gs.reserve(items.size());
             for (const auto& it : items)
                 gs.emplace_back(it, tok.get());
-            cb.on_output = [&](Sz i, const DecoderResult& r, bool term) {
+            cb.on_output = [&](Sz i, const Dres& r, bool term) {
                 return s.write(gs[i].frame(in.indexed() ? Opt<Sz>(i) : kNo, r, term));
             };
         }
@@ -725,15 +700,42 @@ bool complete_generate(const Socket& c, const BatchService& svc, Opt<int> slot,
         return in.stream ? (s.write("[DONE]") && s.end())
                          : emit_gen(c, in, items, *res, tok.get(), turn);
     } catch (const std::exception& e) {
-        return completion_failure(s, e, CompletionErrorFormat::native_generate), false;
+        return completion_failure(s, e, true), false;
     }
 }
+int ol_gen(NGen& d, const Socket& c, const Req& r, bool chat, Opt<QueuedGenerate>& out) {
+    const bool ae = chat && r.route_path().starts_with("/v1/messages");
+    OlReq q;
+    try {
+        req(r.body_is_json.value_or(!chat), "body: Input should be a valid dictionary");
+        q = parse_ol(r.body, chat);
+    } catch (const std::exception& e) {
+        return ae ? want(c, kBad, "invalid_request_error", e.what())
+                  : wtok(c, {kBad, "Bad Request", e.what()}),
+               1;
+    }
+    if (!chat && q.prompt.empty()) {
+        const auto res = ol_frame(false, "", true, d.tok->get().model_name(), true);
+        if (!q.stream)
+            wjson(c, kOk, res);
+        else if (EventStream s(c, EventStream::Format::ndjson); s.start() && s.write(res))
+            s.end();
+        return 1;
+    }
+    const auto reg = d.register_ids(GenerateInput());
+    const std::shared_ptr<BatchRequestId> id(reg, (*reg)[0].get());
+    out.emplace(
+        [svc = d.svc, tok = d.tok, q = std::move(q), id](const Socket& s, Opt<int> slot) mutable {
+            complete_ollama(s, *svc, slot, *tok, q, *id);
+        },
+        [id] { return id->aborted_waiting(); });
+    return 2;
 }
-std::shared_ptr<NativeGenerate> make_native_generate(const BatchService& svc,
-                                                     const CompletionTokenizer& tok) {
-    return std::make_shared<NativeGenerate>(svc, tok);
 }
-QueuedGenerate ng_prepare(NativeGenerate& ng, Sv body) {
+std::shared_ptr<NGen> make_native_generate(const Bsvc& svc, const Tok& tok) {
+    return std::make_shared<NGen>(svc, tok);
+}
+QueuedGenerate ng_prepare(NGen& ng, Sv body) {
     auto in = parse_generate_input(body);
     req(in.data_parallel_rank < 0 ||
             view(ng.tok->get().profile().tool_call_parser) == "deepseek_v41",
@@ -755,13 +757,13 @@ QueuedGenerate ng_prepare(NativeGenerate& ng, Sv body) {
         },
         [reg] { return all_of(*reg, [](const auto& it) { return it->aborted_waiting(); }); });
 }
-void ng_abort(NativeGenerate& ng, const Socket& c, Sv body) {
+void ng_abort(NGen& ng, const Socket& c, Sv body) {
     const auto in = pjson(body, "Expected a JSON object for /abort_request", json::ParseOptions{});
     const auto& o = need_obj(in, "Expected a JSON object for /abort_request");
     const auto [rid, all] = std::pair{get(o, "rid"), get(o, "abort_all")};
     const auto nm = rid != nullptr ? rid->string() : kNo;
     const auto aa = all != nullptr ? all->boolean() : Opt<bool>(false);
-    req((!has_v(rid) || nm.has_value()) && aa.has_value(),
+    req((!has(rid) || nm.has_value()) && aa.has_value(),
         "Expected an optional rid string and an abort_all boolean");
     bool chg = false;
     {
@@ -782,10 +784,11 @@ void ng_abort(NativeGenerate& ng, const Socket& c, Sv body) {
         ng.svc->notify_abort();
     wjson(c, kOk, "");
 }
-namespace {
-bool ng_session_impl(NativeGenerate& ng, const Socket& c, const HttpRequest& rq) {
-    if (rq.method != "GET" && rq.method != "POST")
-        return wmna(c, "GET, POST", rq.method == "HEAD");
+void ng_session(NGen& ng, const Socket& c, const Req& rq) {
+    if (rq.method != "GET" && rq.method != "POST") {
+        wmna(c, "GET, POST", rq.method == "HEAD");
+        return;
+    }
     const bool open = rq.route_path() == "/open_session";
     Opt<Str> sid;
     Opt<double> to;
@@ -805,112 +808,60 @@ bool ng_session_impl(NativeGenerate& ng, const Socket& c, const HttpRequest& rq)
                 to = s_fld(fs, "timeout", &Val::number),
                 req(!to || std::isfinite(*to), "Expected finite session timeout");
     } catch (const json::ParseError&) {
-        return s_err(c, kUnp, "Expected a JSON session object");
-    } catch (const std::invalid_argument& e) {
-        return s_err(c, kUnp, e.what());
+        s_err(c, kUnp, "Expected a JSON session object");
+        return;
+    } catch (const Inv& e) {
+        s_err(c, kUnp, e.what());
+        return;
     }
-    if (streaming)
-        return s_err(
-            c, kBad,
-            "Streaming session opens are unsupported. Use stream: true on /generate for SSE.");
-    Sv err;
+    if (streaming) {
+        s_err(c, kBad,
+              "Streaming session opens are unsupported. Use stream: true on /generate for SSE.");
+        return;
+    }
     Str id = sid.value_or("");
-    {
-        const Lk lk(ng.smx);
-        ng.expire();
-        if (!open) {
-            if (const auto ex = ng.sessions.find(id); ex != ng.sessions.end())
-                ng.close(*ex->second), ng.sessions.erase(ex);
-        } else if (sid && ng.sessions.contains(*sid)) {
-            err = "Failed to open the session. Check if a session with the same id is still open.";
-        } else if (ng.sessions.size() >= kMaxSess || (sid && sid->size() > 256)) {
-            err = "Native session limit exceeded";
-        } else {
-            while (!sid && (id.empty() || ng.sessions.contains(id)))
-                id = random_request_id("");
-            auto sess = std::make_shared<NativeGenerate::Session>();
-            sess->timeout = to, ng.sessions.emplace(id, std::move(sess));
-        }
-    }
+    const Sv err = ng.apply_session(open, sid, to, id);
     if (!open)
-        return wraw(c, kOk, "");
-    return !err.empty() ? s_err(c, kBad, err) : wjson(c, kOk, qstr(id));
+        wraw(c, kOk, "");
+    else if (!err.empty())
+        s_err(c, kBad, err);
+    else
+        wjson(c, kOk, qstr(id));
 }
-}
-void ng_session(NativeGenerate& ng, const Socket& c, const HttpRequest& rq) {
-    ng_session_impl(ng, c, rq);
-}
-bool ollama_overrides_count(const NativeGenerate& d, Sv p) {
+bool ollama_overrides_count(const NGen& d, Sv p) {
     return d.op[1].matches(p) || d.op[2].matches(p) || d.op[4].matches(p);
 }
-QueuedGenerate ollama_prepare(NativeGenerate& d, const Socket& c, const HttpRequest& r,
-                              OllamaRoute route) {
-    const bool chat = route == OllamaRoute::chat;
-    const bool ae = chat && r.route_path().starts_with("/v1/messages");
-    OlReq q;
-    try {
-        req(r.body_is_json.value_or(!chat), "body: Input should be a valid dictionary");
-        q = parse_ol(r.body, chat);
-    } catch (const std::exception& e) {
-        return ae ? want(c, kBad, "invalid_request_error", e.what())
-                  : wtok(c, ProtocolError(kBad, "Bad Request", e.what())),
-               QueuedGenerate{};
-    }
-    if (!chat && q.prompt.empty()) {
-        const auto res = ol_result(false, "", kNo, d.tok->get().model_name());
-        if (!q.stream)
-            wjson(c, kOk, res);
-        else if (EventStream s(c, EventStream::Format::ndjson); s.start() && s.write(res))
-            s.end();
-        return {};
-    }
-    const auto reg = d.register_ids(GenerateInput());
-    const std::shared_ptr<BatchRequestId> id(reg, (*reg)[0].get());
-    return QueuedGenerate(
-        [svc = d.svc, tok = d.tok, q = std::move(q), id](const Socket& s, Opt<int> slot) mutable {
-            complete_ollama(s, *svc, slot, *tok, q, *id);
-        },
-        [id] { return id->aborted_waiting(); });
-}
-OllamaRoute ollama_respond_exact(const NativeGenerate& d, const Socket& c, const HttpRequest& r,
-                                 bool later_full, Sv earlier_allow) {
+int ollama_route(NGen& d, const Socket& c, const Req& r, bool later_full, Sv earlier_allow,
+                 Opt<QueuedGenerate>& out) {
     const bool head = r.method == "HEAD";
-    const std::array<bool, 5> m{
-        d.op[0].matches(r.path), d.op[1].matches(r.path), d.op[2].matches(r.path),
-        d.op[3].matches(r.path), d.op[4].matches(r.path),
-    };
-    Sv allow;
-    if (m[0])
-        allow = "HEAD";
-    else if (m[1] || m[2] || m[4])
-        allow = "POST";
-    else if (m[3])
-        allow = "GET";
-    if (m[0] && (head || r.method == "GET"))
+    const auto m = [&](Sz i) { return d.op[i].matches(r.path); };
+    const auto [m0, m1, m2, m3, m4] = std::tuple(m(0), m(1), m(2), m(3), m(4));
+    if (m0 && (head || r.method == "GET"))
         return wjson(c, kOk, d.ollama_root ? R"("Ollama is running")" : R"("SGLang is running")",
                      head),
-               OllamaRoute::responded;
-    if (r.method == "POST" && (m[1] || m[2]))
-        return m[1] ? OllamaRoute::chat : OllamaRoute::generate;
-    if (m[3] && r.method == "GET") {
+               1;
+    if (r.method == "POST" && (m1 || m2))
+        return ol_gen(d, c, r, m1, out);
+    if (m3 && r.method == "GET") {
         const auto mn = d.tok->get().model_name();
+        constexpr auto kDig =
+            "sha256:sglang0000000000000000000000000000000000000000000000000000000000";
         const auto det = jk("format", "sglang", "family", tail(mn), "parameter_size", "unknown");
-        return wjson(
-                   c, kOk,
-                   R"({"models":[)" +
-                       jk("name", mn, "model", mn, "modified_at", ts_now(), "size", 0, "digest",
-                          "sha256:sglang0000000000000000000000000000000000000000000000000000000000",
-                          "details", R(det)) +
-                       "]}"),
-               OllamaRoute::responded;
+        const auto item = jk("name", mn, "model", mn, "modified_at", utc_iso(true), "size", 0,
+                             "digest", kDig, "details", R(det));
+        return wjson(c, kOk, R"({"models":[)" + item + "]}"), 1;
     }
-    if (m[4] && r.method == "POST")
-        return do_show(c, r, d.tok->get().context_limit()), OllamaRoute::responded;
-    if (!later_full && !allow.empty())
-        return wmna(c, earlier_allow.empty() ? allow : earlier_allow, head), OllamaRoute::responded;
-    return OllamaRoute::unmatched;
+    if (m4 && r.method == "POST")
+        return do_show(c, r, d.tok->get().context_limit()), 1;
+    if (!later_full)
+        for (const auto [hit, allow] :
+             arr(std::pair<bool, Sv>{m0, "HEAD"}, std::pair<bool, Sv>{m1 || m2 || m4, "POST"},
+                 std::pair<bool, Sv>{m3, "GET"}))
+            if (hit)
+                return wmna(c, earlier_allow.empty() ? allow : earlier_allow, head), 1;
+    return 0;
 }
-bool ollama_respond_unmatched(const NativeGenerate& d, const Socket& c, const HttpRequest& r) {
+bool ollama_respond_unmatched(const NGen& d, const Socket& c, const Req& r) {
     const Sv p = r.path;
     Str ext;
     if (!p.empty() && p != "/") {
@@ -922,17 +873,14 @@ bool ollama_respond_unmatched(const NativeGenerate& d, const Socket& c, const Ht
     const auto base = matchable_route_path(salt(p));
     return (p == "/" || base.empty() ||
             has_w("/api/chat /api/generate /api/tags /api/show", base)) &&
-           wjson(c, "404 Not Found", R"({"detail":"Not Found"})", r.method == "HEAD");
-}
-Sz GenerateInput::item_count() const {
-    return count * samples;
+           wjson(c, kNf, R"({"detail":"Not Found"})", r.method == "HEAD");
 }
 bool GenerateInput::indexed() const {
     return batch || samples > 1;
 }
 int parse_data_parallel_rank(const JObj& o) {
     const auto* v = get(o, "data_parallel_rank");
-    if (!has_v(v))
+    if (!has(v))
         return -1;
     const auto r = v->unsigned_integer();
     if (!r || *r > static_cast<unsigned>(std::numeric_limits<int>::max()))
@@ -940,13 +888,11 @@ int parse_data_parallel_rank(const JObj& o) {
     return static_cast<int>(*r);
 }
 const Arr* generate_parameter_list(const Val* v, Sz n, bool str) {
-    const auto* ls = v != nullptr ? v->array() : nullptr;
-    chk(ls == nullptr || (ls->size() == n && all_of(*ls,
-                                                    [&](const auto& it) {
-                                                        return str ? it.string().has_value()
-                                                                   : it.object() != nullptr;
-                                                    })),
-        kBad,
+    const auto* ls = as_arr(v);
+    const auto ok = [&](const Val& it) {
+        return str ? it.string().has_value() : it.object() != nullptr;
+    };
+    chk(ls == nullptr || (ls->size() == n && all_of(*ls, ok)), kBad,
         str ? "Expected one cache_salt string per batch item"
             : "Expected one sampling_params object per batch item");
     return ls;

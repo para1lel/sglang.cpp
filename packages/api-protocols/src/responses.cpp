@@ -1,17 +1,13 @@
 #include "sglang/server/endpoints.h"
-#include "sglang/server/json_options.h"
-#include "sglang/server/model_client.h"
-#include "sglang/utf8.h"
-#include <algorithm>
-#include <atomic>
 #include <ctime>
 #include <iostream>
-#include <map>
-#include <mutex>
 #include <ranges>
-#include <tuple>
+
 namespace sglang::server {
 namespace {
+using Lk = std::scoped_lock<std::mutex>;
+using json::get;
+using std::ranges::find_if;
 constexpr Sz kRec = Sz{256} * 1024;
 constexpr Sv kPfx = "/v1/responses/";
 constexpr Sv kSafe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
@@ -19,11 +15,11 @@ constexpr auto* kOff = "Response store is disabled. Stateful Responses require "
                        "--enable-response-store on a standalone server; response storage is "
                        "unavailable in PD mode.";
 constexpr auto* kLim = "Stored response exceeds the 256 KiB retention limit";
-struct ReqErr : std::runtime_error {
-    ReqErr(unsigned c, const Str& m, Sv p = "") : std::runtime_error(m), code(c), param(p) {
-    }
+struct ReqErr : Run {
     unsigned code;
     Str param;
+    ReqErr(unsigned c, const Str& m, Sv p = "") : Run(m), code(c), param(p) {
+    }
 };
 constexpr auto rchk = [](bool ok, unsigned c, const Str& m, Sv p = "") {
     if (!ok)
@@ -32,9 +28,8 @@ constexpr auto rchk = [](bool ok, unsigned c, const Str& m, Sv p = "") {
 constexpr auto bad4 = [](bool ok, const Str& m, Sv p = "") { rchk(ok, 400, m, p); };
 constexpr auto jo = [](auto&&... a) { return oo({Val(std::forward<decltype(a)>(a))...}); };
 constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
-constexpr auto R = [](Sv s) { return RawJson(s); };
-constexpr auto u64 = [](auto v) { return static_cast<std::uint64_t>(v); };
 constexpr auto cat = [](Str& s, const auto&... a) { (s.append(a), ...); };
+constexpr auto ts = [](auto v) { return std::to_string(v); };
 constexpr auto fs = [](const Obj& o, Sv k) { return fo(o, k).string(); };
 constexpr auto snm = [](Sv s, Sz lim = 64) {
     return !s.empty() && s.size() <= lim && s.find_first_not_of(kSafe) == Sv::npos;
@@ -43,17 +38,14 @@ constexpr auto rqo = [](const Val& v, const char* n) -> const Obj& {
     const auto* o = v.ordered_object();
     return bad4(o != nullptr, "Expected an object for " + Str(n), n), *o;
 };
-constexpr auto rqs = [](Opt<Sv> s, const char* m, Sv p = "") -> Sv {
-    if (!s)
-        throw ReqErr(400, m, p);
-    return *s;
+constexpr auto rqs = [](Opt<Sv> s, const char* m, Sv p = "") {
+    return bad4(s.has_value(), m, p), s.value_or("");
 };
 constexpr auto flg = [](const Obj& o, const char* k, bool fb) {
     const auto& v = fo(o, k);
     if (v.is_null())
         return fb;
-    const auto b = v.boolean();
-    return bad4(b.has_value(), "Expected a boolean", k), b.value_or(fb);
+    return bad4(v.boolean().has_value(), "Expected a boolean", k), v.boolean().value_or(fb);
 };
 struct Entry {
     Str id, env, hist;
@@ -72,7 +64,7 @@ struct ResponseStore {
         bad4(id.starts_with("resp_"),
              "Invalid 'response_id': '" + Str(id) + "'. Expected an ID that begins with 'resp'.",
              "response_id");
-        const auto it = std::ranges::find_if(entries, [&](const auto& e) { return e->id == id; });
+        const auto it = find_if(entries, [&](const auto& e) { return e->id == id; });
         return rchk(it != entries.end(), 404, "Response with id '" + Str(id) + "' not found.",
                     "response_id"),
                *it;
@@ -81,32 +73,32 @@ struct ResponseStore {
         if (env.size() + hist.size() > kRec)
             throw std::logic_error(kLim);
         auto e = std::make_shared<Entry>(std::move(id), std::move(env), std::move(hist), active);
-        const std::scoped_lock lk(mx);
+        const Lk lk(mx);
         rchk(std::ranges::none_of(entries, [&](const auto& s) { return s->id == e->id; }), 409,
              "A stored response already has this request ID", "request_id");
         if (entries.size() == 128) {
-            const auto o = std::ranges::find_if(entries, [](const auto& s) { return !s->active; });
+            const auto o = find_if(entries, [](const auto& s) { return !s->active; });
             if (o == entries.end())
                 return {};
             entries.erase(o);
         }
         return entries.push_back(e), e;
     }
-    bool update(const Handle& e, bool active, Str env, Opt<Str> hist = std::nullopt) {
-        const std::scoped_lock lk(mx);
+    bool update(const Handle& e, bool active, Str env, Opt<Str> hist = kNo) {
+        const Lk lk(mx);
         if (e->cancelled)
             return true;
         if (env.size() + (hist ? hist->size() : e->hist.size()) > kRec)
             return false;
-        if (hist)
-            e->hist = std::move(*hist);
-        return e->env = std::move(env), e->active = active, true;
+        return hist ? (void)(e->hist = std::move(*hist)) : (void)0, e->env = std::move(env),
+                                                                    e->active = active, true;
     }
     Arr history(Sv id) const {
-        const Str h = [&] {
-            const std::scoped_lock lk(mx);
-            return lookup(id)->hist;
-        }();
+        Str h;
+        {
+            const Lk lk(mx);
+            h = lookup(id)->hist;
+        }
         return std::move(*json::parse(h, json::ordered).array());
     }
 };
@@ -120,13 +112,14 @@ struct ResponsesRequest {
 };
 namespace {
 void cfg_tool(const Obj& f, Obj& chat) {
-    const auto [ts, ch] = std::tuple{json::get(f, "tools"), json::get(f, "tool_choice")};
-    if (ts == nullptr || (ts->array() != nullptr && ts->array()->empty())) {
+    const auto* ts_v = get(f, "tools");
+    const auto* ch = get(f, "tool_choice");
+    if (ts_v == nullptr || (ts_v->array() != nullptr && ts_v->array()->empty())) {
         req(ch == nullptr || ch->string() == "auto" || ch->string() == "none",
             "Responses tool_choice requires a declared function");
         return;
     }
-    const auto& ta = need_arr(*ts, "Expected an array of Responses tools");
+    const auto& ta = need_arr(*ts_v, "Expected an array of Responses tools");
     const auto* sel = ch != nullptr ? ch->ordered_object() : nullptr;
     req(ta.size() == 1 && sel != nullptr && sel->size() == 2 && fs(*sel, "type") == "function",
         "Responses tools require one function and a named function choice");
@@ -134,7 +127,7 @@ void cfg_tool(const Obj& f, Obj& chat) {
     req(t != nullptr && fs(*t, "type") == "function",
         "Only function tools are supported in Responses");
     const auto nm = fs(*t, "name");
-    const auto* st = json::get(*t, "strict");
+    const auto* st = get(*t, "strict");
     req(nm && snm(*nm) && nm == fs(*sel, "name"),
         "Responses tool_choice must name the declared function"),
         req((st == nullptr || st->boolean() == true) &&
@@ -159,7 +152,8 @@ bool add_tool_hist(const Obj& it, Arr& ms, std::map<Str, bool, std::less<>>& cs)
     req(!id.empty(), "Expected a function call_id");
     if (ty == "function_call") {
         constexpr auto* kF = "Expected a function name and JSON arguments string";
-        const auto [nm, ag] = std::tuple{rqs(fs(it, "name"), kF), rqs(fs(it, "arguments"), kF)};
+        const auto nm = rqs(fs(it, "name"), kF);
+        const auto ag = rqs(fs(it, "arguments"), kF);
         req(cs.emplace(Str(id), false).second, "Duplicate function call_id"), req(snm(nm), kF);
         Val typed;
         try {
@@ -186,12 +180,14 @@ bool add_tool_hist(const Obj& it, Arr& ms, std::map<Str, bool, std::less<>>& cs)
 void merge_asst(Obj& prev, const char* k, Val c) {
     if (c.is_null() || c.string() == "")
         return;
-    const auto it = std::ranges::find_if(prev, [&](const auto& kv) { return kv.first == k; });
+    const auto it = find_if(prev, [&](const auto& kv) { return kv.first == k; });
     if (it == prev.end()) {
         prev.emplace_back(k, std::move(c));
         return;
     }
-    if (const auto [l, r] = std::tuple{it->second.string(), c.string()}; l && r) {
+    const auto l = it->second.string();
+    const auto r = c.string();
+    if (l && r) {
         it->second =
             l->empty() ? Str(*r) : Str(*l) + (Sv(k) == "content" ? "\n\n" : "\n") + Str(*r);
         return;
@@ -203,6 +199,24 @@ void merge_asst(Obj& prev, const char* k, Val c) {
         else if (v->string() && v->string() != "")
             ps.emplace_back(jo("type", "text", "text", *v));
     it->second = std::move(ps);
+}
+Obj img_part(const Obj& o, Sv role, bool ds) {
+    const auto u = fs(o, "image_url");
+    const auto& dt = fo(o, "detail");
+    const bool png = u && u->starts_with("data:image/png;base64,");
+    const bool jpg = u && (u->starts_with("data:image/jpeg;base64,") ||
+                           u->starts_with("data:image/jpg;base64,"));
+    const bool od = dt.is_null() || dt.string() == "auto" ||
+                    (ds && (dt.string() == "low" || dt.string() == "high"));
+    const bool ex = std::ranges::any_of(o, [](const auto& kv) {
+        return !kv.second.is_null() &&
+               has_w("file_id min_dynamic_patch max_dynamic_patch max_long_side_pixel", kv.first);
+    });
+    bad4(role == "user" && (png || (ds && jpg)) && od && !ex,
+         ds ? "Expected a user inline PNG or JPEG image"
+            : "Expected a user inline PNG image with automatic detail",
+         "input");
+    return jo("type", "image_url", "image_url", jo("url", Str(u.value_or(""))));
 }
 Val msg_content(const Obj& m, Sv role, bool ds) {
     const auto& c = fo(m, "content");
@@ -217,31 +231,14 @@ Val msg_content(const Obj& m, Sv role, bool ds) {
         const auto& o = rqo(p, "input");
         const auto k = fs(o, "type").value_or("");
         if (k == "input_image") {
-            const auto u = fs(o, "image_url");
-            const auto& dt = fo(o, "detail");
-            const bool png = u && u->starts_with("data:image/png;base64,");
-            const bool jpg = u && (u->starts_with("data:image/jpeg;base64,") ||
-                                   u->starts_with("data:image/jpg;base64,"));
-            const bool od = dt.is_null() || dt.string() == "auto" ||
-                            (ds && (dt.string() == "low" || dt.string() == "high"));
-            const bool ex = std::ranges::any_of(o, [](const auto& kv) {
-                return !kv.second.is_null() &&
-                       has_w("file_id min_dynamic_patch max_dynamic_patch max_long_side_pixel",
-                             kv.first);
-            });
-            bad4(role == "user" && (png || (ds && jpg)) && od && !ex,
-                 ds ? "Expected a user inline PNG or JPEG image"
-                    : "Expected a user inline PNG image with automatic detail",
-                 "input"),
-                out.emplace_back(
-                    jo("type", "image_url", "image_url", jo("url", Str(u.value_or("")))));
-            continue;
+            out.emplace_back(img_part(o, role, ds));
+        } else {
+            constexpr auto* kPt = "Expected a text or inline image content part";
+            const auto t = rqs(fs(o, "text"), kPt, "input");
+            bad4(k == "input_text" || k == "output_text", kPt, "input"),
+                out.emplace_back(jo("type", "text", "text",
+                                    dev && out.empty() ? Str(kD) + '\n' + Str(t) : Str(t)));
         }
-        constexpr auto* kPt = "Expected a text or inline image content part";
-        const auto t = rqs(fs(o, "text"), kPt, "input");
-        bad4(k == "input_text" || k == "output_text", kPt, "input"),
-            out.emplace_back(
-                jo("type", "text", "text", dev && out.empty() ? Str(kD) + '\n' + Str(t) : Str(t)));
     }
     if (dev && out.empty())
         out.emplace_back(jo("type", "text", "text", kD));
@@ -266,7 +263,7 @@ void append_sys(Str& sys, const Val& c) {
         sys += *t;
     else
         for (Sz i = 0; i < c.array()->size(); ++i)
-            cat(sys, i > 0 ? "\n\n" : "",
+            cat(sys, i != 0U ? "\n\n" : "",
                 fs(*(*c.array())[i].ordered_object(), "text").value_or(""));
 }
 Arr build_msgs(const Arr& in, const Val& instr, bool ds) {
@@ -308,8 +305,9 @@ Val text_opts(const Val& txt, Val& rf) {
     if (const auto& fmt = fo(cfg, "format"); !fmt.is_null()) {
         const auto& ff = rqo(fmt, "text.format");
         if (const auto ty = fs(ff, "type"); ty == "json_schema") {
-            const auto [n, s, d] =
-                std::tuple{fs(ff, "name"), json::get(ff, "strict"), json::get(ff, "description")};
+            const auto n = fs(ff, "name");
+            const auto* s = get(ff, "strict");
+            const auto* d = get(ff, "description");
             bad4(n && snm(*n),
                  "Expected a JSON Schema name of 1 to 64 letters, digits, underscores or hyphens",
                  "text.format.name"),
@@ -344,19 +342,17 @@ std::pair<Obj, bool> parse_rsn(const Obj& f) {
     if (rv.is_null())
         return {std::move(th), false};
     const auto& ro = rqo(rv, "reasoning");
-    const auto* lv = json::get(ro, "effort");
+    const auto* lv = get(ro, "effort");
     const auto eff = lv != nullptr ? lv->string() : Opt<Sv>("medium");
     const auto& sm = fo(ro, "summary");
-    bad4(lv == nullptr || lv->is_null() ||
-             (eff && has_w("none minimal low medium high xhigh ultra max", *eff)),
+    bad4(!has(lv) || (eff && has_w("none minimal low medium high xhigh ultra max", *eff)),
          "Unsupported reasoning effort", "reasoning"),
         bad4(sm.is_null() || (sm.string() && has_w("auto concise detailed", *sm.string())),
              "Unsupported reasoning summary", "reasoning");
-    if ((eff == "none" ||
-         ((lv == nullptr || lv->is_null()) && fs(ro, "reasoning_effort") == "none")) &&
-        json::get(th, "enable_thinking") == nullptr)
+    if ((eff == "none" || (!has(lv) && fs(ro, "reasoning_effort") == "none")) &&
+        get(th, "enable_thinking") == nullptr)
         th.emplace_back("enable_thinking", false);
-    if (eff && json::get(th, "reasoning_effort") == nullptr)
+    if (eff && get(th, "reasoning_effort") == nullptr)
         th.emplace_back("reasoning_effort", Str(*eff));
     return {std::move(th), !sm.is_null()};
 }
@@ -367,7 +363,7 @@ void check_base(const Obj& f, bool on, const Tokenizer& tok, bool bg, bool persi
                   "bootstrap_room routed_dp_rank disagg_prefill_dp_rank",
                   k))
             throw ReqErr(400, "Unsupported Responses option: " + k, k);
-    if (const auto* t = json::get(f, "service_tier"); t != nullptr)
+    if (const auto* t = get(f, "service_tier"); t != nullptr)
         bad4(t->string() && has_w("auto default flex scale priority", *t->string()),
              "Unsupported service tier", "service_tier");
     const auto& rm = fo(f, "model");
@@ -386,7 +382,7 @@ void check_base(const Obj& f, bool on, const Tokenizer& tok, bool bg, bool persi
         rqo(fo(f, "metadata"), "metadata");
 }
 int parse_inc_lp(const Obj& f, bool stream) {
-    const auto w = logprob_width(json::get(f, "top_logprobs"));
+    const auto w = logprob_width(get(f, "top_logprobs"));
     bad4(w.has_value(), "Expected an integer top_logprobs from 0 to 20", "top_logprobs");
     const auto& inc = fo(f, "include");
     if (inc.is_null())
@@ -398,13 +394,13 @@ int parse_inc_lp(const Obj& f, bool stream) {
          "Unsupported Responses include expansion", "include");
     return a->empty()
                ? -1
-               : (bad4(!stream, "logprobs are not supported in streaming mode"), w.value_or(0));
+               : (bad4(!stream, "logprobs are not supported in streaming mode"), w.value_or(-1));
 }
-ResponsesRequest parse_req(Sv body, ResponseStore& store, const Tokenizer& tok) {
+RReq parse_req(Sv body, RSt& store, const Tokenizer& tok) {
     const auto parsed = json::parse(body, python_request_json);
     const auto& f = rqo(parsed, "body");
     const auto [bg, persist, stream] =
-        std::tuple{flg(f, "background", false), flg(f, "store", json::get(f, "store") == nullptr),
+        std::tuple{flg(f, "background", false), flg(f, "store", get(f, "store") == nullptr),
                    flg(f, "stream", false)};
     check_base(f, store.on, tok, bg, persist);
     Val rf;
@@ -412,14 +408,12 @@ ResponsesRequest parse_req(Sv body, ResponseStore& store, const Tokenizer& tok) 
     auto [th, sum] = parse_rsn(f);
     const auto& inp = fo(f, "input");
     Arr hist;
-    if (inp.string()) {
+    if (inp.string())
         hist.emplace_back(jo("role", "user", "content", inp));
-    } else {
-        const auto* a = inp.array();
-        bad4(a != nullptr && !a->empty(), "Expected text or a nonempty array of message items",
-             "input"),
-            hist = *a;
-    }
+    else
+        bad4(inp.array() != nullptr && !inp.array()->empty(),
+             "Expected text or a nonempty array of message items", "input"),
+            hist = *inp.array();
     if (const auto& prev = fo(f, "previous_response_id"); !prev.is_null()) {
         auto pr =
             store.history(rqs(prev.string(), "Expected a response ID", "previous_response_id"));
@@ -436,8 +430,8 @@ ResponsesRequest parse_req(Sv body, ResponseStore& store, const Tokenizer& tok) 
         const auto t = lim.unsigned_integer();
         bad4(t.has_value(), "Expected an integer output budget", "max_output_tokens");
         const U64 tv = t.value_or(0);
-        bad4(tv >= 2, "max_new_tokens must be at least 0, got " +
-                          std::to_string(static_cast<int>(tv) - 2) + "."),
+        bad4(tv >= 2,
+             "max_new_tokens must be at least 0, got " + ts(static_cast<int>(tv) - 2) + "."),
             chat.emplace_back("max_tokens", tv - 2);
     }
     for (const auto& [k, v] : f)
@@ -449,7 +443,7 @@ ResponsesRequest parse_req(Sv body, ResponseStore& store, const Tokenizer& tok) 
     if (fo(f, "temperature").is_null())
         chat.emplace_back("temperature", 0.7);
     Opt<Str> rid;
-    if (const auto* rv = json::get(f, "request_id"); rv != nullptr) {
+    if (const auto* rv = get(f, "request_id"); rv != nullptr) {
         const auto s = rv->string();
         bad4(s && s->starts_with("resp_") && snm(s->substr(5), 123),
              "Expected a URL-safe response ID beginning with 'resp_' and containing at most 128 "
@@ -470,44 +464,43 @@ ResponsesRequest parse_req(Sv body, ResponseStore& store, const Tokenizer& tok) 
     const auto post =
         chat_template_json(jo("top_p", fo(f, "top_p"), "truncation", "disabled", "user",
                               fo(f, "user"), "metadata", dft("metadata", Obj())));
-    Str tjson = text.is_null() ? Str() : chat_template_json(text);
-    auto hjson = chat_template_json(hist);
+    const Str tjson = text.is_null() ? Str() : chat_template_json(text);
+    const auto hjson = chat_template_json(hist);
     const Sz fsz = pre.size() + post.size() + (tjson.empty() ? 12U : tjson.size() + 8U);
-    const ResponsesRequest rq(std::move(chat), Str(tok.model_name()), pre.substr(1, pre.size() - 2),
-                              std::move(tjson), post.substr(1, post.size() - 2), std::move(hjson),
-                              store.on && persist ? &store : nullptr, bg && !stream, sum,
-                              std::move(rid), parse_inc_lp(f, stream));
-    return rchk(rq.store == nullptr || rq.hist_json.size() + fsz <= kRec - 4096, 413, kLim,
-                "input"),
-           rq;
+    const bool keep = store.on && persist;
+    rchk(!keep || hjson.size() + fsz <= kRec - 4096, 413, kLim, "input");
+    return RReq(std::move(chat), Str(tok.model_name()), pre.substr(1, pre.size() - 2), tjson,
+                post.substr(1, post.size() - 2), hjson, keep ? &store : nullptr, bg && !stream, sum,
+                std::move(rid), parse_inc_lp(f, stream));
 }
 Str score_f(Sv tok, float v, Sv extra = "") {
     Str b = "[";
     for (Sz i = 0; i < tok.size(); ++i)
-        cat(b, i != 0U ? "," : "", std::to_string(static_cast<unsigned char>(tok[i])));
+        cat(b, i != 0U ? "," : "", ts(static_cast<unsigned char>(tok[i])));
     return b += ']', jk("token", tok, "bytes", R(b), "logprob", static_cast<double>(v),
                         "top_logprobs", j_if(!extra.empty(), R(extra)));
 }
-const char* st_txt(unsigned c) {
-    static constexpr std::pair<unsigned, const char*> kS[] = {
-        {404, "404 Not Found"},           {409, "409 Conflict"},
-        {413, "413 Payload Too Large"},   {500, "500 Internal Server Error"},
-        {503, "503 Service Unavailable"},
-    };
-    for (const auto& [k, s] : kS)
-        if (k == c)
-            return s;
-    return "400 Bad Request";
+Sv st_txt(unsigned c) {
+    if (c == 404U)
+        return kNf;
+    if (c == 409U)
+        return kConf;
+    if (c == 413U)
+        return "413 Payload Too Large";
+    if (c == 500U)
+        return kErr;
+    return c == 503U ? kUnavail : kBad;
 }
 }
 void responses_error(const Socket& c, unsigned code, Sv msg, const char* param) {
     wjson(c, st_txt(code),
           jk("error",
              R(jk("message", msg, "type", code >= 500 ? "server_error" : "invalid_request_error",
-                  "param", param != nullptr ? JVal(param) : JVal(nullptr), "code", u64(code)))));
+                  "param", param != nullptr ? JVal(param) : JVal(nullptr), "code",
+                  static_cast<Sz>(code)))));
 }
-std::shared_ptr<ResponseStore> make_response_store(bool enabled) {
-    return std::make_shared<ResponseStore>(enabled);
+std::shared_ptr<RSt> make_response_store(bool enabled) {
+    return std::make_shared<RSt>(enabled);
 }
 Sv responses_method(Sv path) {
     if (path == "/v1/responses")
@@ -519,19 +512,20 @@ Sv responses_method(Sv path) {
         return "GET";
     return path.substr(sep) == "/cancel" ? Sv("POST") : Sv{};
 }
-bool serve_responses_state(ResponseStore& st, const Socket& c, const HttpRequest& rq) {
+bool serve_responses_state(RSt& st, const Socket& c, const Req& rq) {
     const auto path = rq.route_path();
     const auto m = path == "/v1/responses" ? Sv{} : responses_method(path);
     if (m.empty())
         return false;
     if (rq.method != m)
-        return wmna(c, m == "POST" ? "POST" : "GET", rq.method == "HEAD");
+        return wmna(c, m, rq.method == "HEAD");
     const bool cancel = m == "POST";
     const auto id = path.substr(kPfx.size(), path.size() - kPfx.size() - (cancel ? 7U : 0U));
     try {
         bad4(st.on, kOff, "response_id");
-        const Str snap = [&] {
-            const std::scoped_lock lk(st.mx);
+        Str snap;
+        {
+            const Lk lk(st.mx);
             const auto e = st.lookup(id);
             if (cancel && e->active) {
                 Obj upd = *json::parse(e->env, json::ordered).ordered_object();
@@ -541,21 +535,20 @@ bool serve_responses_state(ResponseStore& st, const Socket& c, const HttpRequest
                 e->env = chat_template_json(Val(std::move(upd))), e->active = false,
                 e->cancelled = true;
             }
-            return e->env;
-        }();
-        wjson(c, "200 OK", snap);
+            snap = e->env;
+        }
+        wjson(c, kOk, snap);
     } catch (const ReqErr& e) {
         responses_error(c, e.code, e.what(), e.param.empty() ? nullptr : e.param.c_str());
     }
     return true;
 }
-void complete_responses(const Socket& c, const BatchService& svc, int slot,
-                        const CompletionTokenizer& tok, Sv body, ResponseStore& store) {
+void complete_responses(const Socket& c, const Bsvc& svc, int slot, const Tok& tok, Sv body,
+                        RSt& store) {
     try {
         const auto env = parse_req(body, store, tok.get());
-        auto rq =
-            parse_chat_request(env.chat, tok, tok.get().profile().has_image_understanding != 0,
-                               ChatProtocol::translated);
+        auto rq = parse_chat_request(env.chat, tok,
+                                     tok.get().profile().has_image_understanding != 0, true);
         if (env.top_logprobs >= 0)
             bad4(!rq.options.samples() && rq.model_constraint == nullptr,
                  "Output logprobs require unconstrained greedy generation", "include"),
@@ -567,7 +560,7 @@ void complete_responses(const Socket& c, const BatchService& svc, int slot,
         responses_error(c, e.code, e.what(), e.param.empty() ? nullptr : e.param.c_str());
     } catch (const json::ParseError&) {
         responses_error(c, 400, "Invalid JSON request body");
-    } catch (const std::invalid_argument& e) {
+    } catch (const Inv& e) {
         responses_error(c, 400, e.what());
     } catch (const HttpError& e) {
         responses_error(c, 400, e.what());
@@ -587,7 +580,7 @@ struct ResponsesOutput {
     const ResponsesRequest* rq;
     const TextRequest* txt;
     Str id;
-    std::int64_t created;
+    I64 created;
     int seq = 0;
     Vec<Str> output;
     bool text_only = true, first_tok = true, reasoning;
@@ -597,7 +590,7 @@ struct ResponsesOutput {
     ResponsesOutput(const Socket& c, EventStream& s, const ResponsesRequest& r,
                     const TextRequest& t)
         : conn(&c), strm(&s), rq(&r), txt(&t), id(r.id ? *r.id : random_request_id("resp_")),
-          created(static_cast<std::int64_t>(std::time(nullptr))),
+          created(static_cast<I64>(std::time(nullptr))),
           reasoning(t.chat_output.separate_reasoning && t.chat_output.prompt_has_open_think) {
     }
     Str env(const char* st, Sv usage = "null", Sv err = "null") const {
@@ -629,8 +622,7 @@ struct ResponsesOutput {
     bool ev(Sv ty, Str body) {
         const Str full = "response." + Str(ty);
         return body.pop_back(),
-               cat(body, R"(,"type":)", qstr(full), R"(,"sequence_number":)", std::to_string(seq++),
-                   "}"),
+               cat(body, R"(,"type":)", qstr(full), R"(,"sequence_number":)", ts(seq++), "}"),
                strm->write(body, full);
     }
     bool life(Sv ty, const char* st, Sv usage = "null", Sv err = "null") {
@@ -638,7 +630,7 @@ struct ResponsesOutput {
     }
     Str pev(const Item& it, Sv k1, const JVal& v1, Sv k2 = "",
             const JVal& v2 = j_if(false, JVal(nullptr))) const {
-        return jk("item_id", it.id, "output_index", u64(output.size()),
+        return jk("item_id", it.id, "output_index", output.size(),
                   it.reasoning && rq->summary ? "summary_index" : "content_index", 0, k1, v1, k2,
                   v2);
     }
@@ -650,7 +642,7 @@ struct ResponsesOutput {
             return true;
         const bool sum = r && rq->summary;
         return ev("output_item.added",
-                  jk("output_index", u64(output.size()), "item", R(item_j(cur, false)))) &&
+                  jk("output_index", output.size(), "item", R(item_j(cur, false)))) &&
                ev(sum ? "reasoning_summary_part.added" : "content_part.added",
                   pev(cur, "part", R(part(cur, sum))));
     }
@@ -667,7 +659,7 @@ struct ResponsesOutput {
                     pev(cur, "text", cur.text, "logprobs", j_if(!cur.reasoning, R("[]")))) ||
                 !ev(sum ? "reasoning_summary_part.done" : "content_part.done",
                     pev(cur, "part", R(part(cur, sum)))) ||
-                !ev("output_item.done", jk("output_index", u64(output.size()), "item", R(done))))
+                !ev("output_item.done", jk("output_index", output.size(), "item", R(done))))
                 return false;
         }
         return text_only = text_only && !cur.reasoning, output.push_back(std::move(done)), true;
@@ -675,8 +667,9 @@ struct ResponsesOutput {
     bool tool(const ChatOutputEvent& d) {
         if (!close_it())
             return false;
-        const auto [tid, cid] = std::tuple{random_request_id("fc_"), random_request_id("call_")};
-        const auto idx = u64(output.size());
+        const auto tid = random_request_id("fc_");
+        const auto cid = random_request_id("call_");
+        const auto idx = output.size();
         const auto mk = [&](const char* st, Sv arg) {
             return jk("id", tid, "type", "function_call", "status", st, "call_id", cid, "name",
                       d.name, "arguments", arg);
@@ -726,32 +719,32 @@ struct ResponsesOutput {
         return true;
     }
 };
-std::shared_ptr<ResponsesOutput> make_responses_output(const Socket& c, EventStream& s,
-                                                       const ResponsesRequest& rq,
-                                                       const TextRequest& t) {
-    return std::make_shared<ResponsesOutput>(c, s, rq, t);
+std::shared_ptr<ROut> make_responses_output(const Socket& c, EventStream& s, const RReq& rq,
+                                            const TextRequest& t) {
+    return std::make_shared<ROut>(c, s, rq, t);
 }
-bool ro_background(const ResponsesOutput& o) {
-    return o.rq->background;
+bool ro_ctl(ROut& o, int op) {
+    if (op < 2)
+        return op == 0 ? o.rq->background : o.entry != nullptr && o.entry->cancelled;
+    if (op == 2) {
+        if (o.entry != nullptr)
+            o.rq->store->update(o.entry, true, o.env("in_progress"));
+        return !o.txt->stream || o.strm->last_.has_value() ||
+               (o.strm->start() && o.life("created", "in_progress") &&
+                o.life("in_progress", "in_progress"));
+    }
+    if (op == 3) {
+        const auto ser = o.env("queued");
+        o.entry = o.rq->store->insert(o.id, true, ser, o.rq->hist_json);
+        if (o.entry == nullptr)
+            return responses_error(*o.conn, 503, "Response store is full"), false;
+        return wjson(*o.conn, kOk, ser)
+                   ? true
+                   : (o.fail_with("server_error", "Internal server error", 500), false);
+    }
+    return o.fail_with("server_error", "Internal server error", 500), false;
 }
-bool ro_cancelled(const ResponsesOutput& o) {
-    return o.entry != nullptr && o.entry->cancelled;
-}
-bool ro_start(ResponsesOutput& o) {
-    if (o.entry != nullptr)
-        o.rq->store->update(o.entry, true, o.env("in_progress"));
-    return !o.txt->stream || o.strm->last_.has_value() ||
-           (o.strm->start() && o.life("created", "in_progress") &&
-            o.life("in_progress", "in_progress"));
-}
-bool ro_queue(ResponsesOutput& o) {
-    const auto ser = o.env("queued");
-    o.entry = o.rq->store->insert(o.id, true, ser, o.rq->hist_json);
-    if (o.entry == nullptr)
-        return responses_error(*o.conn, 503, "Response store is full"), false;
-    return wjson(*o.conn, "200 OK", ser) ? true : (ro_fail(o), false);
-}
-bool ro_accept(ResponsesOutput& o, const ChatOutputEvent& d) {
+bool ro_accept(ROut& o, const ChatOutputEvent& d) {
     if (d.kind == ChatOutputKind::tool_call)
         return o.tool(d);
     if (d.text.empty())
@@ -767,17 +760,13 @@ bool ro_accept(ResponsesOutput& o, const ChatOutputEvent& d) {
     return o.ev(r ? rev : "output_text.delta",
                 o.pev(*o.item, "delta", d.text, "logprobs", j_if(!r, R("[]"))));
 }
-void ro_token(ResponsesOutput& o, Sv p) {
+void ro_token(ROut& o, Sv p) {
     if (!o.txt->chat_output.separate_reasoning)
         return;
-    if (o.first_tok && p == "<think>")
-        o.reasoning = true;
-    o.first_tok = false, o.rtoks += o.reasoning ? 1U : 0U;
-    if (p == "</think>")
-        o.reasoning = false;
+    o.reasoning = o.reasoning || (o.first_tok && p == "<think>"), o.first_tok = false,
+    o.rtoks += o.reasoning ? 1U : 0U, o.reasoning = o.reasoning && p != "</think>";
 }
-void ro_finish(ResponsesOutput& o, const char* reason, Sz tokens, const DecoderResult& res,
-               const Tokenizer& tok) {
+void ro_finish(ROut& o, const char* reason, Sz tokens, const Dres& res, const Tokenizer& tok) {
     if (o.rq->top_logprobs >= 0 && o.item && !o.item->reasoning) {
         check_generated_scores(res);
         Vec<Str> out;
@@ -793,27 +782,20 @@ void ro_finish(ResponsesOutput& o, const char* reason, Sz tokens, const DecoderR
         }
         o.item->logprobs = join_raw(out);
     }
-    if (ro_cancelled(o) || !ro_start(o) || !o.close_it())
+    if (ro_ctl(o, 1) || !ro_ctl(o, 2) || !o.close_it())
         return;
     const auto pr = o.txt->prompt.size();
-    const bool inc = Sv(reason) == "length";
-    const auto* st = inc ? "incomplete" : "completed";
-    const auto usage =
-        jk("input_tokens", u64(pr), "output_tokens", u64(tokens), "total_tokens", u64(pr + tokens),
-           "input_tokens_details",
-           R(jk("cached_tokens", u64(res.cached_prompt_tokens), "cache_write_tokens", 0)),
-           "output_tokens_details", R(jk("reasoning_tokens", u64(o.rtoks))));
+    const auto* st = Sv(reason) == "length" ? "incomplete" : "completed";
+    const auto usage = jk("input_tokens", pr, "output_tokens", tokens, "total_tokens", pr + tokens,
+                          "input_tokens_details",
+                          R(jk("cached_tokens", res.cached_prompt_tokens, "cache_write_tokens", 0)),
+                          "output_tokens_details", R(jk("reasoning_tokens", o.rtoks)));
     const auto ser = o.env(st, usage);
     if (!o.store_final(ser))
         return;
-    if (o.txt->stream) {
-        if (o.life(inc ? "incomplete" : "completed", st, usage))
-            o.strm->end();
-    } else {
-        wjson(*o.conn, "200 OK", ser);
-    }
-}
-void ro_fail(ResponsesOutput& o) {
-    o.fail_with("server_error", "Internal server error", 500);
+    if (o.txt->stream && o.life(st, st, usage))
+        o.strm->end();
+    else if (!o.txt->stream)
+        wjson(*o.conn, kOk, ser);
 }
 }

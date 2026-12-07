@@ -370,7 +370,6 @@ cudaError_t select_index(const uint8_t* queries, const void* weights, IndexPlan 
         plan.physical_page_count > 0 && (plan.page_rows == 128 || plan.page_rows == 256) &&
         plan.top_k == 512 && plan.rows >= 32 && plan.rows <= 256 && plan.score_stride >= 16384 &&
         plan.candidates == nullptr && plan.candidate_output == nullptr &&
-        detail::paged_index_score_scratch_bytes(plan.rows, plan.score_stride) <= scratch_bytes &&
         detail::paged_index_score_supported()) {
         if (const auto st =
                 detail::launch_paged_index_score(queries, weights, plan, weight_scale, stream);

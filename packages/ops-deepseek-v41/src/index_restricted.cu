@@ -1,400 +1,453 @@
 #include "sglang/ops/detail/internal.h"
-#include <bit>
 #include <cooperative_groups.h>
 #include <cuda.h>
+#include <cuda/ptx>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <math_constants.h>
 #include <cub/block/block_reduce.cuh>
-#include <deep_gemm/impls/sm100_sparse_mqa_logits.cuh>
-#include <deep_gemm/impls/sm100_stock_ordered_mqa_logits.cuh>
-#include <deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh>
 namespace sglang::deepseek_v41::detail {
 namespace {
-using namespace deep_gemm;
-using namespace deep_gemm::layout::sparse_mqa_logits;
-using deep_gemm::sched::sparse_mqa_logits::build_paged_schedule;
 using Cluster = cooperative_groups::cluster_group;
-using Fp4 = cutlass::float_e2m1_t;
 constexpr int32_t width = 16384;
 constexpr int32_t heads = 32;
-constexpr int32_t sms = 148;
 constexpr int32_t candidates = 2048;
 constexpr int32_t threads = 256;
-constexpr int32_t split_blocks = 80;
-constexpr int32_t kv_page_bytes = 64 * 68;
+constexpr int32_t subpage_rows = 64;
+constexpr int32_t val_bytes = 64;
+constexpr int32_t subpage_bytes = subpage_rows * 68;
+constexpr int32_t packed_words = index_width / 8;
 constexpr size_t alignment = 256;
 constexpr int32_t sel_blocks = 4;
 constexpr int32_t sel_warps = threads / 32;
-constexpr int32_t sel_seg = width / sel_blocks;
-constexpr int32_t sel_wspan = sel_seg / sel_warps;
-constexpr int32_t sel_items = sel_wspan / 32;
+constexpr int32_t sel_items = (width / sel_blocks) / (sel_warps * 32);
 constexpr int32_t sel_shards = 4;
 constexpr int32_t sel_top = 512;
 constexpr uint32_t full_warp = 0xffffffffU;
-constexpr uint32_t block_q = 2;
-constexpr uint32_t sparse_kv = 4;
-constexpr uint32_t splits_per_entry = 8;
-constexpr uint32_t present_bit = 1U << (kNumSparseSlotBits - 1);
-constexpr uint32_t slot_mask = present_bit - 1U;
-constexpr uint32_t blocks_per_thr =
-    math::constexpr_ceil_div(block_q * uint32_t{candidates}, uint32_t{threads});
-constexpr int32_t paged_q = 4;
-constexpr int32_t subpage_rows = 64;
-constexpr int32_t val_bytes = 64;
-constexpr int32_t rec_bytes = 68;
-constexpr int32_t subpage_bytes = subpage_rows * rec_bytes;
-constexpr uint32_t paged_split = 384;
-using ComputeStorage = SharedStorage<2, 8, 640, 2, 5, 5, Fp4>;
-using MetaSmem =
-    deep_gemm::sched::sparse_mqa_logits::SharedStorage<block_q, candidates, split_blocks,
-                                                       splits_per_entry, threads>;
-using Split = KVSplit<split_blocks>;
-struct StockReduction {
-    template <uint32_t Heads>
-    static __device__ __forceinline__ void accumulate(const float* values, const float* weights,
-                                                      float& sum) {
+constexpr int32_t res_threads = 288;
+constexpr int32_t res_k_tile = 128;
+constexpr int32_t res_k_blocks = res_k_tile / candidate_block_width;
+constexpr int32_t res_k_stages = 5;
+constexpr int32_t res_t_stages = 3;
+constexpr int32_t res_tmem_cols = 128;
+struct DeviceInfo {
+    bool sm100;
+    int32_t sms;
+    int32_t max_shared;
+    bool cluster;
+};
+DeviceInfo query_device() {
+    CUcontext ctx = nullptr;
+    CUdevice dev = 0;
+    int32_t major = 0;
+    int32_t minor = 0;
+    int32_t sms = 0;
+    int32_t shared = 0;
+    int32_t cluster = 0;
+    if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr ||
+        cuCtxGetDevice(&dev) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) !=
+            CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) !=
+            CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&shared, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev) !=
+            CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&cluster, CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH, dev) != CUDA_SUCCESS) {
+        return {};
+    }
+    return {major == 10 && minor == 0 && sms > 0, sms, shared, cluster != 0};
+}
+DeviceInfo cached_device() {
+    CUcontext ctx = nullptr;
+    if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr)
+        return {};
+    thread_local CUcontext cached = nullptr;
+    thread_local DeviceInfo info{};
+    if (ctx != cached) {
+        info = query_device();
+        cached = ctx;
+    }
+    return info;
+}
+template <auto Kernel> cudaError_t ensure_smem(int32_t bytes) {
+    CUcontext ctx = nullptr;
+    if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr)
+        return cudaErrorInvalidDevice;
+    thread_local CUcontext configured = nullptr;
+    if (ctx != configured) {
+        if (const auto st =
+                cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+            st != cudaSuccess)
+            return st;
+        configured = ctx;
+    }
+    return cudaSuccess;
+}
+struct Stage {
+    int32_t id;
+    uint32_t ph;
+};
+template <int32_t N> __device__ __forceinline__ Stage stage_of(int32_t step) {
+    return {step % N, static_cast<uint32_t>(step / N) & 1U};
+}
+__device__ __forceinline__ uint32_t smem_ptr(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ bool elect_one() {
+    uint32_t pred = 0;
+    asm volatile("{.reg .pred p; elect.sync _|p, 0xffffffff; @p mov.b32 %0, 1;}" : "+r"(pred));
+    return pred != 0;
+}
+__device__ __forceinline__ void bar_init(uint64_t* bar, uint32_t count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_ptr(bar)), "r"(count)
+                 : "memory");
+}
+template <int32_t N> __device__ __forceinline__ void init_bars(uint64_t (&b)[N], uint32_t count) {
+    for (int32_t s = 0; s < N; ++s)
+        bar_init(&b[s], count);
+}
+__device__ __forceinline__ void bar_arrive(uint64_t* bar) {
+    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(smem_ptr(bar))
+                 : "memory");
+}
+__device__ __forceinline__ void bar_wait(uint64_t* bar, uint32_t phase) {
+    asm volatile("{.reg .pred r; W: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 r, [%0], "
+                 "%1; @!r bra.uni W;}" ::"r"(smem_ptr(bar)),
+                 "r"(phase)
+                 : "memory");
+}
+__device__ __forceinline__ void cp_async_arrive(uint64_t* bar) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_ptr(bar))
+                 : "memory");
+}
+__device__ __forceinline__ uint32_t swizzled_word(uint32_t row, uint32_t word) {
+    return word ^ (((row >> 1U) & 3U) * 4U);
+}
+__device__ __forceinline__ uint32_t swizzled_chunk(uint32_t row, uint32_t chunk) {
+    return chunk ^ ((row >> 1U) & 3U);
+}
+__device__ __forceinline__ uint64_t matrix_desc(const void* addr) {
+    constexpr uint64_t base = (4ULL << 61) | (1ULL << 46) | (32ULL << 32) | (1ULL << 16);
+    return base | (__cvta_generic_to_shared(addr) >> 4);
+}
+__device__ __forceinline__ void copy_scales(uint32_t dst, const void* src) {
+    const uint64_t desc = (1ULL << 46) | (8ULL << 32) | (__cvta_generic_to_shared(src) >> 4);
+    asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" ::"r"(dst), "l"(desc)
+                 : "memory");
+}
+__device__ __forceinline__ void issue_mxf4_mma(uint32_t tmem_dst, const void* a_smem,
+                                               const void* b_smem, uint32_t sa, uint32_t sb) {
+    constexpr uint32_t desc =
+        (1U << 27) | (1U << 23) | (1U << 10) | (1U << 7) | ((heads / 8U) << 17);
+    const auto* a = static_cast<const uint8_t*>(a_smem);
+    const auto* b = static_cast<const uint8_t*>(b_smem);
 #pragma unroll
-        for (uint32_t h = 0; h < Heads; ++h)
-            sum = fmaf(fmaxf(values[h], 0.0F), weights[h], sum);
+    for (uint32_t part = 0; part < 2; ++part) {
+        const uint32_t instr = desc | (part << 30) | (part << 5);
+        const auto off = static_cast<size_t>(part) * 32U;
+        asm volatile("{ .reg .pred acc;\n"
+                     "setp.ne.u32 acc, %6, 0;\n"
+                     "tcgen05.mma.cta_group::1.kind::mxf4.block_scale.scale_vec::2X "
+                     "[%0], %1, %2, %3, [%4], [%5], acc; }" ::"r"(tmem_dst),
+                     "l"(matrix_desc(a + off)), "l"(matrix_desc(b + off)), "r"(instr), "r"(sa),
+                     "r"(sb), "r"(part)
+                     : "memory");
     }
-    static __device__ __forceinline__ float finish(float sum, float scale) {
-        return sum * scale;
-    }
-};
-constexpr auto paged_kernel =
-    deep_gemm::sm100_paged_mqa_logits<32, 128, 64, paged_q, 128, 2, 8, 3, paged_split, 8, 128, 384,
-                                      Fp4, float, float, 3, StockReduction>;
-constexpr int32_t paged_smem = static_cast<int32_t>(
-    sizeof(deep_gemm::layout::MQALogitsSharedStorage<32, 128, paged_q, paged_split, 128, 2, 8, 3,
-                                                     Fp4, float>));
-static_assert(paged_smem == 227840);
-struct Arena {
-    uintptr_t next;
-    template <typename T> T* take(size_t n) {
-        auto* r = reinterpret_cast<T*>(next);
-        next += ((n * sizeof(T)) + alignment - 1) & ~(alignment - 1);
-        return r;
-    }
-};
+}
+__device__ __forceinline__ void commit_bar(uint64_t* bar) {
+    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(smem_ptr(bar))
+                 : "memory");
+}
+__device__ __forceinline__ void transpose_sf_kv(uint32_t* sf, int32_t lane) {
+    uint32_t vals[4];
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i)
+        vals[i] = sf[(i * 32) + lane];
+    __syncwarp();
+    reinterpret_cast<uint4*>(sf)[lane] = make_uint4(vals[0], vals[1], vals[2], vals[3]);
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncwarp();
+}
 struct Work {
-    uint4* queries;
-    uint32_t *scales, *lengths, *offsets;
-    __nv_bfloat16 *weights, *scores;
-    uint8_t *metadata, *state;
+    uint32_t* lengths;
+    __nv_bfloat16* scores;
 };
-struct PagedWork {
-    uint4* queries;
-    uint32_t *scales, *starts, *ends, *subpages, *schedule;
-    float* weights;
+size_t align_up(size_t n) {
+    return (n + alignment - 1) & ~(alignment - 1);
+}
+Work work_at(const float* scores, int32_t rows) {
+    const uintptr_t aligned = align_up(reinterpret_cast<uintptr_t>(scores));
+    const size_t len_bytes = align_up(static_cast<size_t>(rows) * sizeof(uint32_t));
+    return {
+        reinterpret_cast<uint32_t*>(aligned),
+        reinterpret_cast<__nv_bfloat16*>(aligned + len_bytes),
+    };
+}
+struct RowSlice {
+    int32_t row;
+    int32_t k0;
+    int32_t k_end;
+    int32_t valid_blocks;
 };
-struct ScheduleInput {
-    uint32_t num_q_tokens, native_page_rows;
-    const uint32_t *context_lens, *indices, *rosters;
-    const int32_t* block_table;
+struct BlockAddrs {
+    uintptr_t val;
+    uintptr_t sc;
 };
-struct QueryBlock {
-    uint32_t base, tokens, lengths[block_q];
+struct alignas(1024) RestrictedSmem {
+    uint4 kv[res_k_stages][res_k_tile][4];
+    uint32_t q[heads][packed_words];
+    uint32_t sf_kv[res_k_stages][res_k_tile];
+    uint32_t sf_q[32][4];
+    __nv_bfloat162 weights[heads / 2];
+    uint64_t kv_full[res_k_stages];
+    uint64_t kv_empty[res_k_stages];
+    uint64_t tmem_full[res_t_stages];
+    uint64_t tmem_empty[res_t_stages];
+    uint8_t kv_valid[res_k_stages][4];
+    uint32_t tmem_valid[res_t_stages];
+    uint32_t tmem_base;
+    int32_t valid_blocks;
+    cub::BlockReduce<int32_t, res_threads>::TempStorage reduce;
 };
+__device__ void load_restricted_row(RestrictedSmem& smem, const uint32_t* queries,
+                                    const __nv_bfloat16* weights, IndexPlan plan, Work work,
+                                    int32_t row, bool write_length) {
+    const auto tid = static_cast<int32_t>(threadIdx.x);
+    for (int32_t idx = tid; idx < heads * packed_words; idx += res_threads) {
+        const auto h = static_cast<uint32_t>(idx / packed_words);
+        const auto w = static_cast<uint32_t>(idx % packed_words);
+        const int64_t rec = (static_cast<int64_t>(row) * heads) + h;
+        smem.q[h][swizzled_word(h, w)] = queries[(rec * (packed_words + 1)) + w];
+    }
+    if (tid < 128) {
+        const int32_t r = tid % 32;
+        const int32_t c = tid / 32;
+        const int64_t rec = (static_cast<int64_t>(row) * heads) + r;
+        smem.sf_q[r][c] = c == 0 ? queries[(rec * (packed_words + 1)) + packed_words] : 0U;
+    }
+    if (tid < heads / 2) {
+        const auto* wp =
+            reinterpret_cast<const __nv_bfloat162*>(weights + (static_cast<int64_t>(row) * heads));
+        smem.weights[tid] = __hmul2(wp[tid], __float2bfloat162_rn(1.0F / 64.0F));
+    }
+    const QuerySpan span = plan.spans[row];
+    const auto* roster = plan.candidates + (static_cast<int64_t>(row) * candidates);
+    const int32_t vis = max(0, span.global_visible);
+    int32_t count = min(candidates, (vis + candidate_block_width - 1) / candidate_block_width);
+    for (int32_t i = tid; i < count; i += res_threads) {
+        if (roster[i] < 0 || roster[i] * candidate_block_width >= vis)
+            count = i;
+    }
+    count = cub::BlockReduce<int32_t, res_threads>(smem.reduce).Reduce(count, cuda::minimum<>());
+    if (tid == 0) {
+        smem.valid_blocks = count;
+        if (write_length)
+            work.lengths[row] = static_cast<uint32_t>(count * candidate_block_width);
+        init_bars(smem.kv_full, 132);
+        init_bars(smem.kv_empty, 1);
+        init_bars(smem.tmem_full, 2);
+        init_bars(smem.tmem_empty, 128);
+    }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+        cuda::ptx::tcgen05_fence_after_thread_sync();
+        copy_scales(smem.tmem_base + (res_t_stages * heads), smem.sf_q);
+        cuda::ptx::tcgen05_fence_before_thread_sync();
+    }
+    __syncthreads();
+}
+__device__ __forceinline__ BlockAddrs resolve_block(IndexPlan plan, const int32_t* roster,
+                                                    RowSlice rs, int32_t b_idx) {
+    if (b_idx >= rs.valid_blocks)
+        return {0, 0};
+    const int32_t blk_per_page = plan.page_rows / candidate_block_width;
+    const int32_t sp_per_page = plan.page_rows / subpage_rows;
+    const int32_t blk = roster[b_idx];
+    const int32_t page = plan.pages[plan.spans[rs.row].page_offset + (blk / blk_per_page)];
+    if (page < 0 || page >= plan.physical_page_count)
+        return {0, 0};
+    const int32_t blk_in_page = blk % blk_per_page;
+    const int64_t sp = (static_cast<int64_t>(page) * sp_per_page) + (blk_in_page / 8);
+    const ptrdiff_t row_in_sp = static_cast<ptrdiff_t>(blk_in_page % 8) * candidate_block_width;
+    const uint8_t* sp_base = plan.keys + (sp * subpage_bytes);
+    return {
+        reinterpret_cast<uintptr_t>(sp_base + (row_in_sp * val_bytes)),
+        reinterpret_cast<uintptr_t>(sp_base + (ptrdiff_t{subpage_rows} * val_bytes) +
+                                    (row_in_sp * static_cast<ptrdiff_t>(sizeof(uint32_t)))),
+    };
+}
+__device__ __forceinline__ void cp_async_16(void* dst, uintptr_t base, uintptr_t offset,
+                                            const uint8_t* fallback) {
+    const int32_t bytes = base != 0 ? 16 : 0;
+    const void* src = base != 0 ? reinterpret_cast<const void*>(base + offset) : fallback;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_ptr(dst)), "l"(src),
+                 "r"(bytes)
+                 : "memory");
+}
+__device__ void restricted_copy_loop(RestrictedSmem& smem, IndexPlan plan, RowSlice rs) {
+    const auto cw = static_cast<int32_t>(threadIdx.x / 32) - 4;
+    const auto lane = static_cast<int32_t>(threadIdx.x % 32);
+    const int32_t tok_in_blk = lane / 4;
+    const auto chunk = static_cast<uint32_t>(lane % 4);
+    const auto* roster = plan.candidates + (static_cast<int64_t>(rs.row) * candidates);
+    int32_t step = 0;
+    for (int32_t kt = rs.k0; kt < rs.k_end; ++kt, ++step) {
+        const auto [st, ph] = stage_of<res_k_stages>(step);
+        bar_wait(&smem.kv_empty[st], ph ^ 1U);
+        BlockAddrs addr{0, 0};
+        if (lane < 4) {
+            const int32_t b_idx = (kt * res_k_blocks) + (cw * 4) + lane;
+            addr = resolve_block(plan, roster, rs, b_idx);
+        }
+        const uint32_t mask = __ballot_sync(full_warp, static_cast<int>(addr.val != 0));
+#pragma unroll
+        for (int32_t i = 0; i < 4; ++i) {
+            const uintptr_t vp = __shfl_sync(full_warp, addr.val, i);
+            const int32_t dst_row = (((cw * 4) + i) * candidate_block_width) + tok_in_blk;
+            uint4* dst =
+                &smem.kv[st][dst_row][swizzled_chunk(static_cast<uint32_t>(dst_row), chunk)];
+            cp_async_16(dst, vp, static_cast<uintptr_t>(lane) * 16U, plan.keys);
+        }
+        const uintptr_t sp_ptr = __shfl_sync(full_warp, addr.sc, lane / 2);
+        if (lane < 8) {
+            cp_async_16(&smem.sf_kv[st][(cw * 32) + (lane * 4)], sp_ptr,
+                        static_cast<uintptr_t>(lane % 2) * 16U, plan.keys);
+        }
+        if (lane == 0) {
+            smem.kv_valid[st][cw] = static_cast<uint8_t>(mask);
+            bar_arrive(&smem.kv_full[st]);
+        }
+        cp_async_arrive(&smem.kv_full[st]);
+    }
+}
+__device__ void restricted_umma_loop(RestrictedSmem& smem, RowSlice rs) {
+    const auto lane = static_cast<int32_t>(threadIdx.x % 32);
+    const uint32_t tmem_base = smem.tmem_base;
+    const uint32_t sf_q_col = tmem_base + (res_t_stages * heads);
+    const uint32_t sf_kv_base = sf_q_col + 4U;
+    int32_t step = 0;
+    for (int32_t kt = rs.k0; kt < rs.k_end; ++kt, ++step) {
+        const auto [ks, kp] = stage_of<res_k_stages>(step);
+        const auto [ts, tp] = stage_of<res_t_stages>(step);
+        bar_wait(&smem.kv_full[ks], kp);
+        transpose_sf_kv(smem.sf_kv[ks], lane);
+        if (elect_one()) {
+            bar_wait(&smem.tmem_empty[ts], tp ^ 1U);
+            cuda::ptx::tcgen05_fence_after_thread_sync();
+            smem.tmem_valid[ts] = static_cast<uint32_t>(smem.kv_valid[ks][0]) |
+                                  (static_cast<uint32_t>(smem.kv_valid[ks][1]) << 4U) |
+                                  (static_cast<uint32_t>(smem.kv_valid[ks][2]) << 8U) |
+                                  (static_cast<uint32_t>(smem.kv_valid[ks][3]) << 12U);
+            bar_arrive(&smem.tmem_full[ts]);
+            const uint32_t sf_kv_col = sf_kv_base + (static_cast<uint32_t>(ks) * 4U);
+            copy_scales(sf_kv_col, smem.sf_kv[ks]);
+            issue_mxf4_mma(tmem_base + (static_cast<uint32_t>(ts) * heads), smem.kv[ks], smem.q,
+                           sf_kv_col, sf_q_col);
+            commit_bar(&smem.tmem_full[ts]);
+            commit_bar(&smem.kv_empty[ks]);
+        }
+    }
+}
+__device__ void restricted_math_loop(RestrictedSmem& smem, Work work, RowSlice rs) {
+    const auto tid = static_cast<int32_t>(threadIdx.x);
+    const uint32_t lane_base = smem.tmem_base + (static_cast<uint32_t>(tid / 32) << 21);
+    const int32_t valid_tokens = rs.valid_blocks * candidate_block_width;
+    __nv_bfloat162 wp[heads / 2];
+#pragma unroll
+    for (int32_t i = 0; i < heads / 2; ++i)
+        wp[i] = smem.weights[i];
+    auto* out_row = work.scores + (static_cast<int64_t>(rs.row) * width);
+    const uint32_t blk_bit = 1U << static_cast<uint32_t>(tid / candidate_block_width);
+    int32_t step = 0;
+    for (int32_t kt = rs.k0; kt < rs.k_end; ++kt, ++step) {
+        const auto [ts, tp] = stage_of<res_t_stages>(step);
+        bar_wait(&smem.tmem_full[ts], tp);
+        cuda::ptx::tcgen05_fence_after_thread_sync();
+        const uint32_t valid_mask = smem.tmem_valid[ts];
+        unsigned dots[heads];
+        cuda::ptx::tcgen05_ld_32x32b(dots, lane_base + (static_cast<uint32_t>(ts) * heads));
+        cuda::ptx::tcgen05_wait_ld();
+        cuda::ptx::tcgen05_fence_before_thread_sync();
+        bar_arrive(&smem.tmem_empty[ts]);
+        const int32_t pos = (kt * res_k_tile) + tid;
+        if (pos >= valid_tokens)
+            continue;
+        __nv_bfloat16 score = __ushort_as_bfloat16(0xff80U);
+        if ((valid_mask & blk_bit) != 0) {
+            __nv_bfloat162 ev = __floats2bfloat162_rn(0.0F, 0.0F);
+            __nv_bfloat162 od = __floats2bfloat162_rn(0.0F, 0.0F);
+#pragma unroll
+            for (int32_t h = 0; h < heads; h += 4) {
+                ev = __hfma2(__floats2bfloat162_rn(fmaxf(__uint_as_float(dots[h]), 0.0F),
+                                                   fmaxf(__uint_as_float(dots[h + 1]), 0.0F)),
+                             wp[h / 2], ev);
+                od = __hfma2(__floats2bfloat162_rn(fmaxf(__uint_as_float(dots[h + 2]), 0.0F),
+                                                   fmaxf(__uint_as_float(dots[h + 3]), 0.0F)),
+                             wp[(h / 2) + 1], od);
+            }
+            const auto sum = __hadd2_rn(ev, od);
+            score = __hadd_rn(sum.x, sum.y);
+        }
+        out_row[pos] = score;
+    }
+}
+__global__ __launch_bounds__(res_threads,
+                             3) void sm100_restricted_mqa_kernel(const uint32_t* queries,
+                                                                 const __nv_bfloat16* weights,
+                                                                 IndexPlan plan, Work work) {
+    extern __shared__ uint4 storage[];
+    auto& smem = *reinterpret_cast<RestrictedSmem*>(storage);
+    constexpr int32_t tiles_per_row = width / res_k_tile;
+    const int32_t total_tiles = plan.rows * tiles_per_row;
+    const auto cta = static_cast<int32_t>(blockIdx.x);
+    const auto grid = static_cast<int32_t>(gridDim.x);
+    const int32_t t_begin = (total_tiles * cta) / grid;
+    const int32_t t_end = (total_tiles * (cta + 1)) / grid;
+    if (t_begin >= t_end)
+        return;
+    const auto warp = static_cast<int32_t>(threadIdx.x / 32);
+    if (warp == 0) {
+        cuda::ptx::tcgen05_alloc(cuda::ptx::cta_group_1, &smem.tmem_base, res_tmem_cols);
+        cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
+    }
+    __syncthreads();
+    for (int32_t row = t_begin / tiles_per_row; row <= (t_end - 1) / tiles_per_row; ++row) {
+        const int32_t row_base = row * tiles_per_row;
+        const int32_t k0 = max(t_begin, row_base) - row_base;
+        const int32_t k1 = min(t_end, row_base + tiles_per_row) - row_base;
+        load_restricted_row(smem, queries, weights, plan, work, row, k0 == 0);
+        const int32_t valid_blocks = smem.valid_blocks;
+        const int32_t k_end = min(k1, (valid_blocks + res_k_blocks - 1) / res_k_blocks);
+        const RowSlice rs{row, k0, k_end, valid_blocks};
+        if (k0 < k_end) {
+            if (warp < 4)
+                restricted_math_loop(smem, work, rs);
+            else if (warp >= 4 && warp < 8)
+                restricted_copy_loop(smem, plan, rs);
+            else if (warp == 8)
+                restricted_umma_loop(smem, rs);
+        }
+        __syncthreads();
+    }
+    if (warp == 0)
+        cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, smem.tmem_base, res_tmem_cols);
+}
 struct Cutoff {
     uint32_t key;
     int32_t ties;
 };
 struct EmitCounts {
-    int32_t greater, ties;
+    int32_t greater;
+    int32_t ties;
 };
 struct SelectorStorage {
-    int32_t shards[sel_shards][256], histogram[256];
+    int32_t shards[sel_shards][256];
+    int32_t histogram[256];
     Cutoff cutoff;
-    EmitCounts warp_counts[sel_warps], total;
+    EmitCounts warp_counts[sel_warps];
+    EmitCounts total;
 };
-size_t state_bytes(size_t rows) {
-    return sizeof(WorkspaceState) + (rows * sizeof(QBlockInfo));
-}
-int32_t subpages_for(int32_t w) {
-    return (w + subpage_rows - 1) / subpage_rows;
-}
-bool sm100_supported(int32_t min_shared) {
-    CUcontext ctx = nullptr;
-    if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr)
-        return false;
-    CUdevice dev = 0;
-    int32_t count = 0;
-    int32_t shared = 0;
-    return cuCtxGetDevice(&dev) == CUDA_SUCCESS &&
-           cuDeviceGetAttribute(&count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) ==
-               CUDA_SUCCESS &&
-           count == sms &&
-           cuDeviceGetAttribute(&shared, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-                                dev) == CUDA_SUCCESS &&
-           shared >= min_shared;
-}
-struct Tma2D {
-    uint64_t x, y, stride;
-    uint32_t tx, ty;
-    CUtensorMapDataType type;
-    CUtensorMapSwizzle swizzle;
-};
-void* tma_address(const void* data) {
-    return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(data));
-}
-bool encode_2d(CUtensorMap& out, const void* data, Tma2D d) {
-    const cuuint64_t ext[]{d.x, d.y};
-    const cuuint64_t str[]{d.stride};
-    const cuuint32_t box[]{d.tx, d.ty};
-    constexpr cuuint32_t step[]{1, 1};
-    return cuTensorMapEncodeTiled(&out, d.type, 2, tma_address(data), ext, str, box, step,
-                                  CU_TENSOR_MAP_INTERLEAVE_NONE, d.swizzle,
-                                  CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
-}
-Work allocate(Arena& a, size_t rows) {
-    const size_t splits = rows * ((candidates + split_blocks - 1) / split_blocks);
-    const size_t sched = ((splits + sms - 1) / sms) * sms;
-    const size_t meta =
-        sizeof(MetadataHeader) + (splits * sizeof(Split)) + (sched * sizeof(ScheduleEntry));
-    return {
-        a.take<uint4>(rows * heads * 4),
-        a.take<uint32_t>(rows * heads),
-        a.take<uint32_t>(rows),
-        a.take<uint32_t>(rows),
-        a.take<__nv_bfloat16>(rows * heads),
-        a.take<__nv_bfloat16>((rows + (rows % 2)) * width),
-        a.take<uint8_t>(meta),
-        a.take<uint8_t>(state_bytes(rows)),
-    };
-}
-PagedWork allocate_paged(Arena& a, size_t rows, size_t subpages) {
-    const auto rec = rows * heads;
-    return {
-        a.take<uint4>(rec * (val_bytes / sizeof(uint4))),
-        a.take<uint32_t>(rec),
-        a.take<uint32_t>(rows),
-        a.take<uint32_t>(rows),
-        a.take<uint32_t>(subpages),
-        a.take<uint32_t>(size_t{2} * (sms + 1)),
-        a.take<float>(rec),
-    };
-}
-__device__ __forceinline__ void collect_queries(MetaSmem& smem, WorkspaceState* ws, uint32_t& q_idx,
-                                                ScheduleInput in, uint32_t tid) {
-    if (tid == 0) {
-        smem.q_block.num_q_tokens = 0;
-        while (q_idx < in.num_q_tokens) {
-            const uint32_t req = in.indices[q_idx];
-            uint32_t req_base = q_idx;
-            while (req_base > 0 && in.indices[req_base - 1] == req)
-                --req_base;
-            if ((q_idx - req_base) % block_q != 0) {
-                q_idx = gridDim.x + ptx::atomic_add(&ws->next_q_offset, 1U);
-                continue;
-            }
-            const uint32_t toks =
-                q_idx + 1 < in.num_q_tokens && in.indices[q_idx + 1] == req ? block_q : 1;
-            const auto kv_blocks = [&](uint32_t r) {
-                return cute::min(uint32_t{candidates},
-                                 math::ceil_div(in.context_lens[r], sparse_kv));
-            };
-            smem.q_block.q_token_base = q_idx;
-            smem.q_block.num_q_tokens = toks;
-            smem.q_block.num_kv_blocks[0] = kv_blocks(q_idx);
-            smem.q_block.num_kv_blocks[1] = toks == block_q ? kv_blocks(q_idx + 1) : 0;
-            break;
-        }
-    }
-    __syncthreads();
-}
-__device__ __forceinline__ uint32_t merge_split_point(MetaSmem& smem, uint32_t n0, uint32_t n1,
-                                                      uint32_t begin) {
-    uint32_t lo = cute::max(begin, n1) - n1;
-    uint32_t hi = cute::min(begin, n0);
-    while (lo < hi) {
-        const uint32_t i0 = (lo + hi) / 2;
-        const uint32_t i1 = begin - i0;
-        if (i1 > 0 && i0 < n0 &&
-            ptx::ld_shared(smem.logical_kv_block_indices[1] + i1 - 1) >=
-                ptx::ld_shared(smem.logical_kv_block_indices[0] + i0))
-            lo = i0 + 1;
-        else
-            hi = i0;
-    }
-    return lo;
-}
-__device__ __forceinline__ void merge_rosters(MetaSmem& smem, QueryBlock q, uint32_t tid,
-                                              uint32_t (&slots)[blocks_per_thr], uint32_t& count) {
-    const uint32_t n0 = q.lengths[0];
-    const uint32_t n1 = q.lengths[1];
-    const uint32_t begin = tid * (n0 + n1) / threads;
-    const uint32_t end = (tid + 1) * (n0 + n1) / threads;
-    const uint32_t lo = merge_split_point(smem, n0, n1, begin);
-    uint32_t i0 = lo;
-    uint32_t i1 = begin - lo;
-    uint32_t rem = end - begin;
-    count = 0;
-    if (rem > 0 && i0 > 0 && i1 < n1 &&
-        ptx::ld_shared(smem.logical_kv_block_indices[0] + i0 - 1) ==
-            ptx::ld_shared(smem.logical_kv_block_indices[1] + i1)) {
-        ++i1;
-        --rem;
-    }
-#pragma unroll
-    for (auto& slot : slots) {
-        if (rem == 0)
-            continue;
-        const uint32_t b0 = i0 < n0 ? ptx::ld_shared(smem.logical_kv_block_indices[0] + i0) : ~0U;
-        const uint32_t b1 = i1 < n1 ? ptx::ld_shared(smem.logical_kv_block_indices[1] + i1) : ~0U;
-        const bool in0 = b0 <= b1;
-        const bool in1 = b1 <= b0;
-        const uint32_t c0 = in0 ? 1U : 0U;
-        const uint32_t c1 = (in1 && rem > c0) ? 1U : 0U;
-        slot = (i0 | (in0 ? present_bit : 0U)) |
-               ((i1 | (in1 ? present_bit : 0U)) << kNumSparseSlotBits);
-        ++count;
-        i0 += c0;
-        i1 += c1;
-        rem -= c0 + c1;
-    }
-    DG_DEVICE_ASSERT(rem == 0);
-}
-__device__ __forceinline__ void emit_splits(MetaSmem& smem, WorkspaceState* ws, QBlockInfo* infos,
-                                            Split* splits, ScheduleInput in, QueryBlock q,
-                                            uint32_t tid, const uint32_t (&slots)[blocks_per_thr],
-                                            uint32_t thread_count) {
-    uint32_t merged_total = 0;
-    const uint32_t merged_base =
-        math::cta_exclusive_sum<threads>(thread_count, smem.warp_sums, merged_total);
-    const uint32_t split_count = math::ceil_div(merged_total, uint32_t{split_blocks});
-    if (tid == 0) {
-        smem.q_block.kv_split_base =
-            split_count == 0 ? 0 : ptx::atomic_add(&ws->num_kv_splits, split_count);
-        infos[q.base] = QBlockInfo(smem.q_block.kv_split_base, split_count);
-        if (q.tokens == block_q)
-            infos[q.base + 1] = QBlockInfo(0, 0);
-    }
-#pragma unroll
-    for (uint32_t i = 0; i < blocks_per_thr; ++i)
-        if (i < thread_count && (merged_base + i) % split_blocks == 0)
-            smem.packed_slot_bases_by_kv_split[(merged_base + i) / split_blocks] =
-                slots[i] & (slot_mask | (slot_mask << kNumSparseSlotBits));
-    __syncthreads();
-    const uint32_t kv_base = smem.q_block.kv_split_base;
-    const uint32_t per_page = in.native_page_rows / sparse_kv;
-#pragma unroll
-    for (uint32_t i = 0; i < blocks_per_thr; ++i) {
-        if (i >= thread_count)
-            continue;
-        const uint32_t idx = merged_base + i;
-        const uint32_t s_off = idx / split_blocks;
-        const uint32_t s_idx = kv_base + s_off;
-        const uint32_t blk_in_s = idx % split_blocks;
-        const uint32_t packed = slots[i];
-        const uint32_t bases = ptx::ld_shared(smem.packed_slot_bases_by_kv_split + s_off);
-        const uint32_t s0 = packed & slot_mask;
-        const uint32_t s1 = (packed >> kNumSparseSlotBits) & slot_mask;
-        const uint32_t b0 = bases & slot_mask;
-        const uint32_t b1 = (bases >> kNumSparseSlotBits) & slot_mask;
-        const bool in0 = (packed & present_bit) != 0;
-        const bool in1 = ((packed >> kNumSparseSlotBits) & present_bit) != 0;
-        const uint32_t logical = in0 ? ptx::ld_shared(smem.logical_kv_block_indices[0] + s0)
-                                     : ptx::ld_shared(smem.logical_kv_block_indices[1] + s1);
-        const auto page =
-            static_cast<uint32_t>(in.block_table[in.indices[q.base] + (logical / per_page)]);
-        if (blk_in_s == 0)
-            splits[s_idx].header =
-                KVSplitHeader(q.base, cute::min(uint32_t{split_blocks}, merged_total - idx), false,
-                              false, b0, q.tokens == block_q ? b1 : ~0U);
-        splits[s_idx].kv_block_infos[blk_in_s] =
-            KVBlockInfo((page * per_page) + (logical % per_page),
-                        in0 ? s0 - b0 : kInvalidSparseSlot, in1 ? s1 - b1 : kInvalidSparseSlot);
-    }
-    for (uint32_t p = merged_total + tid; p < split_count * split_blocks; p += threads)
-        splits[kv_base + (p / split_blocks)].kv_block_infos[p % split_blocks] =
-            KVBlockInfo(0, kInvalidSparseSlot, kInvalidSparseSlot);
-}
-struct MetaBuffers {
-    uint8_t* metadata;
-    uint8_t* workspace;
-};
-__global__ __launch_bounds__(threads, 4) void metadata_kernel(ScheduleInput in,
-                                                              MetaBuffers buffers) {
-    const uint32_t tid = threadIdx.x;
-    cudaGridDependencySynchronize();
-    auto* ws = reinterpret_cast<WorkspaceState*>(buffers.workspace);
-    auto* infos = reinterpret_cast<QBlockInfo*>(buffers.workspace + sizeof(WorkspaceState));
-    auto* splits = reinterpret_cast<Split*>(buffers.metadata + sizeof(MetadataHeader));
-    extern __shared__ uint4 storage[];
-    auto& smem = *reinterpret_cast<MetaSmem*>(storage);
-    uint32_t q_idx = blockIdx.x;
-    while (true) {
-        collect_queries(smem, ws, q_idx, in, tid);
-        if (smem.q_block.num_q_tokens == 0)
-            break;
-        const QueryBlock q{
-            smem.q_block.q_token_base,
-            smem.q_block.num_q_tokens,
-            {smem.q_block.num_kv_blocks[0], smem.q_block.num_kv_blocks[1]},
-        };
-#pragma unroll
-        for (uint32_t o = 0; o < block_q; ++o) {
-            const auto* src = in.rosters + ((static_cast<uint64_t>(q.base) + o) * candidates);
-            auto* dst = smem.logical_kv_block_indices[o];
-            for (uint32_t s = tid * 4; s < q.lengths[o]; s += threads * 4)
-                ptx::cp_async_cg<256>(reinterpret_cast<const uint4*>(src + s),
-                                      reinterpret_cast<uint4*>(dst + s));
-        }
-        cutlass::arch::cp_async_fence();
-        cutlass::arch::cp_async_wait<0>();
-        __syncthreads();
-        uint32_t slots[blocks_per_thr];
-        uint32_t count = 0;
-        merge_rosters(smem, q, tid, slots, count);
-        emit_splits(smem, ws, infos, splits, in, q, tid, slots, count);
-        if (tid == 0)
-            q_idx = gridDim.x + ptx::atomic_add(&ws->next_q_offset, 1U);
-    }
-    if (tid == 0) {
-        smem.is_last_cta =
-            (ptx::atomic_add_rel(&ws->num_finished_ctas, 1U) + 1 == gridDim.x) ? 1U : 0U;
-        if (smem.is_last_cta != 0)
-            ptx::ld_acq(&ws->num_finished_ctas);
-    }
-    __syncthreads();
-    if (smem.is_last_cta == 0)
-        return;
-    const uint32_t total = ws->num_kv_splits;
-    const uint32_t waves = build_paged_schedule<block_q, splits_per_entry, sms, threads>(
-        reinterpret_cast<ScheduleEntry*>(splits + total), infos, in.num_q_tokens, in.indices, smem);
-    if (tid == 0) {
-        *reinterpret_cast<MetadataHeader*>(buffers.metadata) = {total, waves, 0U, sms};
-        ws->num_kv_splits = ws->next_q_offset = ws->num_finished_ctas = 0;
-    }
-}
-__global__ void prepare_restricted(const uint32_t* queries, const __nv_bfloat16* weights,
-                                   IndexPlan plan, Work work) {
-    using Reduce = cub::BlockReduce<int32_t, 128>;
-    __shared__ Reduce::TempStorage red;
-    const auto row = static_cast<int32_t>(blockIdx.x);
-    const auto col = static_cast<int32_t>(threadIdx.x);
-    const auto rec = (static_cast<int64_t>(row) * heads) + (col / 4);
-    const auto off = (col % 4) * 4;
-    const auto* in = queries + (rec * 17) + off;
-    work.queries[(rec * 4) + (col % 4)] = make_uint4(in[0], in[1], in[2], in[3]);
-    if (off == 0) {
-        work.scales[rec] = in[16];
-        work.weights[rec] = __hmul(weights[rec], __float2bfloat16_rn(1.0F / 64.0F));
-    }
-    const auto span = plan.spans[row];
-    const auto* roster = plan.candidates + (static_cast<int64_t>(row) * candidates);
-    int32_t count = min(candidates, (span.global_visible + 7) / 8);
-    for (int32_t i = col; i < count; i += static_cast<int32_t>(blockDim.x))
-        if (roster[i] < 0 || roster[i] * 8 >= span.global_visible)
-            count = i;
-    count = Reduce(red).Reduce(count, cuda::minimum<>());
-    if (col == 0) {
-        work.lengths[row] = static_cast<uint32_t>(count * 8);
-        work.offsets[row] = static_cast<uint32_t>(span.page_offset);
-    }
-}
 __device__ uint32_t valid_score_key(__nv_bfloat16 value) {
     uint32_t bits = __bfloat16_as_ushort(value);
     const uint32_t mag = bits & 0x7fffU;
@@ -470,7 +523,7 @@ select_restricted_cluster(IndexPlan plan, Work work) {
         return;
     const int32_t vtail = visible % candidate_block_width;
     const int32_t tblock = visible / candidate_block_width;
-    const int32_t first = (block * sel_seg) + (warp * sel_wspan) + lane;
+    const int32_t first = (block * (width / sel_blocks)) + (warp * (sel_items * 32)) + lane;
     uint32_t keys[sel_items];
 #pragma unroll
     for (int32_t i = 0; i < sel_items; ++i) {
@@ -528,195 +581,33 @@ select_restricted_cluster(IndexPlan plan, Work work) {
     }
     Cluster::sync();
 }
-__global__ void prepare_paged_queries(const uint32_t* packed, const __nv_bfloat16* weights,
-                                      const QuerySpan* spans, PagedWork work) {
-    const auto row = blockIdx.x;
-    const auto q = threadIdx.x % 4;
-    const auto rec = (row * heads) + (threadIdx.x / 4);
-    const auto* src = packed + (static_cast<size_t>(rec) * (rec_bytes / sizeof(uint32_t))) +
-                      (static_cast<size_t>(q) * 4);
-    work.queries[(4 * rec) + q] = make_uint4(src[0], src[1], src[2], src[3]);
-    if (q == 0) {
-        work.scales[rec] = src[16];
-        work.weights[rec] = __bfloat162float(weights[rec]);
-    }
-    if (threadIdx.x == 0) {
-        work.starts[row] = 0;
-        work.ends[row] = static_cast<uint32_t>(spans[row].global_visible);
-    }
-}
-__global__ void prepare_subpages(const int32_t* pages, uint32_t per_page, uint32_t* out,
-                                 uint32_t count) {
-    const auto i = (blockIdx.x * blockDim.x) + threadIdx.x;
-    if (i < count)
-        out[i] = (static_cast<uint32_t>(pages[i / per_page]) * per_page) + (i % per_page);
-}
 }
 size_t restricted_index_workspace(int32_t rows) {
-    Arena a{0};
-    allocate(a, static_cast<size_t>(rows));
-    return a.next + alignment - 1;
+    const auto r = static_cast<size_t>(rows);
+    return align_up(r * sizeof(uint32_t)) + align_up(r * width * sizeof(__nv_bfloat16)) +
+           alignment - 1;
 }
 bool restricted_index_supported() {
-    CUcontext ctx = nullptr;
-    if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr)
-        return false;
-    thread_local CUcontext cached = nullptr;
-    thread_local bool ok = false;
-    if (ctx != cached) {
-        ok = sm100_supported(static_cast<int32_t>(sizeof(ComputeStorage)));
-        cached = ctx;
-    }
-    return ok;
+    const DeviceInfo info = cached_device();
+    return info.sm100 && info.cluster &&
+           info.max_shared >= static_cast<int32_t>(sizeof(RestrictedSmem));
 }
 cudaError_t launch_restricted_index(const uint8_t* queries, const void* weights, IndexPlan plan,
                                     cudaStream_t stream) {
-    const auto base = reinterpret_cast<uintptr_t>(plan.scores);
-    Arena a{(base + alignment - 1) & ~(alignment - 1)};
-    const auto rows = static_cast<uint64_t>(plan.rows);
-    const Work work = allocate(a, rows);
-    CUtensorMap q{};
-    CUtensorMap scales{};
-    CUtensorMap gates{};
-    if (!encode_2d(q, work.queries,
-                   {
-                       128,
-                       heads * rows,
-                       64,
-                       128,
-                       2 * heads,
-                       CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B,
-                       CU_TENSOR_MAP_SWIZZLE_64B,
-                   }) ||
-        !encode_2d(scales, work.scales,
-                   {
-                       heads,
-                       rows,
-                       128,
-                       heads,
-                       2,
-                       CU_TENSOR_MAP_DATA_TYPE_INT32,
-                       CU_TENSOR_MAP_SWIZZLE_NONE,
-                   }) ||
-        !encode_2d(gates, work.weights,
-                   {
-                       heads,
-                       rows,
-                       64,
-                       heads,
-                       2,
-                       CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-                       CU_TENSOR_MAP_SWIZZLE_NONE,
-                   }))
-        return cudaErrorInvalidValue;
-    const auto kernel =
-        deep_gemm::sm100_paged_sparse_mqa_logits<heads, 64, 8, 2, 5, 5, 5, sms, 2, true>;
-    if (const auto st = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             sizeof(ComputeStorage));
-        st != cudaSuccess)
+    const DeviceInfo info = cached_device();
+    if (!info.sm100)
+        return cudaErrorInvalidDevice;
+    const Work work = work_at(plan.scores, plan.rows);
+    constexpr auto smem_bytes = static_cast<int32_t>(sizeof(RestrictedSmem));
+    if (const auto st = ensure_smem<sm100_restricted_mqa_kernel>(smem_bytes); st != cudaSuccess)
         return st;
-    if (const auto st = cudaMemsetAsync(work.state, 0, state_bytes(rows), stream);
-        st != cudaSuccess)
-        return st;
-    prepare_restricted<<<rows, 128, 0, stream>>>(reinterpret_cast<const uint32_t*>(queries),
-                                                 static_cast<const __nv_bfloat16*>(weights), plan,
-                                                 work);
-    constexpr size_t meta_shared = (sizeof(MetaSmem) + 127) / 128 * 128;
-    const ScheduleInput sched{
-        static_cast<uint32_t>(plan.rows),
-        static_cast<uint32_t>(plan.page_rows),
-        work.lengths,
-        work.offsets,
-        reinterpret_cast<const uint32_t*>(plan.candidates),
-        plan.pages,
-    };
-    metadata_kernel<<<plan.rows, threads, meta_shared, stream>>>(sched,
-                                                                 {work.metadata, work.state});
+    sm100_restricted_mqa_kernel<<<info.sms * 3, res_threads, smem_bytes, stream>>>(
+        reinterpret_cast<const uint32_t*>(queries), static_cast<const __nv_bfloat16*>(weights),
+        plan, work);
     if (const auto st = cudaGetLastError(); st != cudaSuccess)
         return st;
-    kernel<<<sms, get_num_threads(5), sizeof(ComputeStorage), stream>>>(
-        width, kv_page_bytes, reinterpret_cast<nv_bfloat16*>(work.scores), plan.keys, work.metadata,
-        q, scales, gates);
-    select_restricted_cluster<<<rows * sel_blocks, threads, 0, stream>>>(plan, work);
-    return cudaGetLastError();
-}
-size_t paged_index_score_scratch_bytes(int32_t rows, int32_t w) {
-    Arena a{0};
-    allocate_paged(a, static_cast<size_t>(rows), static_cast<size_t>(subpages_for(w)));
-    return a.next + alignment - 1;
-}
-bool paged_index_score_supported() {
-    CUcontext ctx = nullptr;
-    if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr)
-        return false;
-    thread_local CUcontext cached = nullptr;
-    thread_local bool ok = false;
-    if (ctx != cached) {
-        ok = sm100_supported(paged_smem);
-        cached = ctx;
-    }
-    return ok;
-}
-cudaError_t launch_paged_index_score(const uint8_t* queries, const void* weights, IndexPlan plan,
-                                     float weight_scale, cudaStream_t stream) {
-    const auto base = reinterpret_cast<uintptr_t>(plan.selection_scratch);
-    Arena a{(base + alignment - 1) & ~(alignment - 1)};
-    const auto rows = static_cast<uint32_t>(plan.rows);
-    const auto subpages = static_cast<uint32_t>(subpages_for(plan.score_stride));
-    const auto work = allocate_paged(a, rows, subpages);
-    constexpr auto fp4 = CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B;
-    constexpr auto i32 = CU_TENSOR_MAP_DATA_TYPE_INT32;
-    constexpr auto swz = CU_TENSOR_MAP_SWIZZLE_64B;
-    constexpr auto none = CU_TENSOR_MAP_SWIZZLE_NONE;
-    const auto phys =
-        static_cast<uint64_t>(plan.physical_page_count) * (plan.page_rows / subpage_rows);
-    const cuuint64_t k_shape[]{128, subpage_rows, phys};
-    const cuuint64_t k_str[]{val_bytes, subpage_bytes};
-    const cuuint32_t k_tile[]{128, subpage_rows, 1};
-    constexpr cuuint32_t k_step[]{1, 1, 1};
-    CUtensorMap mq{};
-    CUtensorMap mqs{};
-    CUtensorMap mk{};
-    CUtensorMap mks{};
-    CUtensorMap mw{};
-    if (!encode_2d(mq, work.queries,
-                   {128, uint64_t{heads} * rows, val_bytes, 128, heads * paged_q, fp4, swz}) ||
-        !encode_2d(mqs, work.scales, {heads, rows, 128, heads, paged_q, i32, none}) ||
-        !encode_2d(mw, work.weights,
-                   {heads, rows, 128, heads, paged_q, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, none}) ||
-        cuTensorMapEncodeTiled(&mk, fp4, 3, tma_address(plan.keys), k_shape, k_str, k_tile, k_step,
-                               CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
-                               CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS ||
-        !encode_2d(mks, plan.keys + (subpage_rows * int64_t{val_bytes}),
-                   {subpage_rows, phys, subpage_bytes, subpage_rows, 1, i32, none}))
-        return cudaErrorInvalidValue;
-    CUcontext ctx = nullptr;
-    if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr)
-        return cudaErrorInvalidDevice;
-    thread_local CUcontext configured = nullptr;
-    if (ctx != configured) {
-        if (const auto st = cudaFuncSetAttribute(
-                paged_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, paged_smem);
-            st != cudaSuccess)
-            return st;
-        configured = ctx;
-    }
-    prepare_paged_queries<<<rows, 128, 0, stream>>>(reinterpret_cast<const uint32_t*>(queries),
-                                                    static_cast<const __nv_bfloat16*>(weights),
-                                                    plan.spans, work);
-    const auto per_page = static_cast<uint32_t>(plan.page_rows / subpage_rows);
-    prepare_subpages<<<(subpages + 255) / 256, 256, 0, stream>>>(
-        plan.pages + plan.physical_map_offset, per_page, work.subpages, subpages);
-    deep_gemm::sched::sm100_paged_mqa_logits_metadata<paged_split, sms, paged_q, 256>
-        <<<1, 256, ((2 * rows) + 9) * sizeof(uint32_t), stream>>>(rows, work.ends, work.starts,
-                                                                  work.schedule);
-    using Desc = cute::TmaDescriptor;
-    paged_kernel<<<sms, 512, paged_smem, stream>>>(
-        rows, static_cast<uint32_t>(plan.score_stride), subpages, work.ends, plan.scores,
-        work.subpages, work.starts, work.schedule, weight_scale, std::bit_cast<Desc>(mq),
-        std::bit_cast<Desc>(mqs), std::bit_cast<Desc>(mk), std::bit_cast<Desc>(mks),
-        std::bit_cast<Desc>(mw));
+    select_restricted_cluster<<<static_cast<uint32_t>(plan.rows) * sel_blocks, threads, 0,
+                                stream>>>(plan, work);
     return cudaGetLastError();
 }
 }

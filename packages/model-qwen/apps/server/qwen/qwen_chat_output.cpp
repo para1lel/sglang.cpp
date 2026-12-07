@@ -1,6 +1,5 @@
 #include "sglang/model_qwen/detail/plugin/qwen_parser.h"
 #include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
-
 #include "sglang/model_qwen/detail/server/qwen/qwen_tool_syntax.h"
 
 #include <algorithm>
@@ -12,899 +11,519 @@
 
 namespace sglang::model_qwen {
 namespace {
-
 using namespace std::string_view_literals;
 using namespace qwen_tool_syntax;
-using Args = std::vector<ChatArgumentType>;
+using Inv = std::invalid_argument;
+using Str = std::string;
+using Sv = std::string_view;
+using Sz = std::size_t;
 using Type = ChatArgumentType;
-
-constexpr auto think_open = "<think>"sv;
-constexpr auto think_close = "</think>"sv;
-constexpr auto whitespace = " \t\r\n"sv;
-
-Type argument_type(const json::Value& value) {
-    const auto text = value.string();
-    constexpr std::array names{
-        "string"sv, "integer"sv, "number"sv, "boolean"sv, "object"sv, "array"sv, "null"sv,
-    };
-    const auto* const match = std::find(names.begin(), names.end(), text);
-    if (match == names.end()) {
-        throw std::invalid_argument("Unsupported tool parameter type");
-    }
-    return static_cast<Type>(match - names.begin());
+using Val = json::Value;
+constexpr Sv kTO = "<think>", kTC = "</think>", kWs = " \t\r\n";
+enum class Act : int { kNext, kWait, kClose, kRestart, kNested, kAbandon };
+enum class St : int { kFn, kFnNm, kPar, kParNm, kVal, kValT, kCls, kRec };
+using Span = std::pair<Sz, Sz>;
+using Scan = std::pair<Act, Sz>;
+constexpr auto arr = [](auto... xs) { return std::array{xs...}; };
+constexpr auto has = [](auto p) { return p != nullptr; };
+constexpr auto fld = [](const auto& v, Sv k) { return get_ordered(v, k); };
+constexpr auto req = [](bool ok, const char* msg) {
+    if (!ok)
+        throw Inv(msg);
+};
+constexpr auto valid_lbl = [](Sv s) {
+    return !s.empty() && s.find_first_of("<>\r\n") == Sv::npos && trim(s, kWs) == s;
+};
+Type arg_type(const Val& v) {
+    constexpr auto ns =
+        arr("string"sv, "integer"sv, "number"sv, "boolean"sv, "object"sv, "array"sv, "null"sv);
+    const auto* it = std::ranges::find(ns, v.string());
+    return req(it != ns.end(), "Unsupported tool parameter type"),
+           static_cast<Type>(it - ns.begin());
 }
-
-std::span<const json::Value> read_type(const json::Value& schema, Args& types) {
-    if (schema.ordered_object() == nullptr || get_ordered(schema, "$ref") != nullptr)
-        throw std::invalid_argument("Expected a supported tool parameter schema");
-    if (const auto* type = get_ordered(schema, "type")) {
-        if (const auto* array = type->array(); array != nullptr && !array->empty()) {
-            for (const auto& item : *array)
-                types.push_back(argument_type(item));
-        } else {
-            types.push_back(argument_type(*type));
-        }
+std::span<const Val> read_type(const Val& s, std::vector<ChatArgumentType>& ts) {
+    req(has(s.ordered_object()) && !has(fld(s, "$ref")),
+        "Expected a supported tool parameter schema");
+    if (const auto* t = fld(s, "type"); has(t)) {
+        if (const auto* a = t->array(); has(a) && !a->empty())
+            for (const auto& x : *a)
+                ts.push_back(arg_type(x));
+        else
+            ts.push_back(arg_type(*t));
         return {};
     }
-    const auto* choices = get_ordered(schema, "anyOf");
-    if (choices == nullptr)
-        choices = get_ordered(schema, "oneOf");
-    if (choices == nullptr) {
-        types.push_back(Type::string);
-        return {};
-    }
-    if (const auto* array = choices->array(); array != nullptr && !array->empty())
-        return *array;
-    throw std::invalid_argument("Expected a nonempty tool parameter type union");
+    const auto* c = has(fld(s, "anyOf")) ? fld(s, "anyOf") : fld(s, "oneOf");
+    if (!has(c))
+        return ts.push_back(Type::string), std::span<const Val>{};
+    const auto* a = c->array();
+    return req(has(a) && !a->empty(), "Expected a nonempty tool parameter type union"),
+           std::span<const Val>{*a};
 }
-
-void read_types(const json::Value& schema, Args& types) {
-    constexpr std::size_t max_depth = 32;
-    std::array<std::span<const json::Value>, max_depth + 1> pending;
-    pending.front() = {&schema, 1};
-    std::size_t depth = 0;
-    for (;;) {
-        auto& siblings = pending[depth];
-        if (siblings.empty()) {
-            if (depth == 0)
-                return;
-            --depth;
-            continue;
-        }
-        const auto children = read_type(siblings.front(), types);
-        siblings = siblings.subspan(1);
-        if (!children.empty()) {
-            if (depth == max_depth)
-                throw std::invalid_argument("Expected a supported tool parameter schema");
-            pending[++depth] = children;
-        }
-    }
+Sv schema_name(const Val* v) {
+    const auto n = has(v) ? v->string().value_or("") : ""sv;
+    return req(valid_lbl(n), "Expected a nonempty tool or tool parameter name"), n;
 }
-
-bool valid_label(std::string_view name) {
-    return !name.empty() && name.find_first_of("<>\r\n") == std::string_view::npos &&
-           trim(name, whitespace) == name;
+Str enum_lit(const Val& v) {
+    if (const auto i = v.signed_integer(); i.has_value())
+        return std::to_string(*i);
+    if (const auto u = v.unsigned_integer(); u.has_value())
+        return std::to_string(*u);
+    if (const auto b = v.boolean(); b.has_value())
+        return *b ? "true" : "false";
+    return v.is_null() ? "null" : "";
 }
-
-std::string_view schema_name(const json::Value* value) {
-    const auto name = (value != nullptr) ? value->string().value_or("") : ""sv;
-    if (!valid_label(name)) {
-        throw std::invalid_argument("Expected a nonempty tool or tool parameter name");
-    }
-    return name;
-}
-
-void read_enum_values(ChatToolProperty& property, const json::Value* choices) {
-    if ((choices == nullptr) || (choices->array() == nullptr)) {
-        return;
-    }
-    for (const auto& value : *choices->array()) {
-        std::string spelling;
-        if (const auto text = value.string()) {
-            json::append_quoted(spelling, *text);
-            property.enum_values.emplace(*text, std::move(spelling));
-            continue;
-        }
-        if (const auto integer = value.signed_integer()) {
-            spelling = std::to_string(*integer);
-        } else if (const auto integer = value.unsigned_integer()) {
-            spelling = std::to_string(*integer);
-        } else if (const auto flag = value.boolean()) {
-            spelling = *flag ? "true" : "false";
-        } else if (value.is_null()) {
-            spelling = "null";
+void read_prop(ChatToolProperty& out, const Val& prop, bool strict) {
+    std::array<std::span<const Val>, 33> pd{{{&prop, 1}}};
+    for (Sz d = 0; !pd[d].empty() || d != 0;)
+        if (pd[d].empty()) {
+            --d;
         } else {
-            continue;
+            const auto ch = read_type(pd[d][0], out.types);
+            if (pd[d] = pd[d].subspan(1); !ch.empty())
+                req(d < 32, "Expected a supported tool parameter schema"), pd[++d] = ch;
         }
-        property.enum_values.emplace(spelling, spelling);
+    if (const auto* cs = strict && !has(fld(prop, "type")) ? fld(prop, "enum") : nullptr;
+        has(cs) && has(cs->array())) {
+        for (const auto& v : *cs->array())
+            if (Str s; v.string().has_value())
+                json::append_quoted(s, v.string().value_or("")),
+                    out.enum_values.emplace(v.string().value_or(""), std::move(s));
+            else if (s = enum_lit(v); !s.empty())
+                out.enum_values.emplace(s, s);
     }
 }
-
-void read_properties(ChatToolSchema& schema, const json::OrderedObject& properties) {
-    for (const auto& [name, property] : properties) {
-        if (!valid_label(name))
-            throw std::invalid_argument("Expected a valid tool parameter name");
-        auto& output = schema.properties[name];
-        read_types(property, output.types);
-        if (schema.strict && get_ordered(property, "type") == nullptr)
-            read_enum_values(output, get_ordered(property, "enum"));
+ChatToolSchema read_schema(const Val* v, bool strict) {
+    ChatToolSchema s;
+    if (s.strict = strict; !has(v) || v->is_null())
+        return s;
+    const auto* t = fld(*v, "type");
+    req(has(v->ordered_object()) && (!has(t) || t->string() == "object") && !has(fld(*v, "$ref")) &&
+            !has(fld(*v, "anyOf")) && !has(fld(*v, "oneOf")),
+        "Expected an object as the tool parameters schema");
+    if (const auto* pr = fld(*v, "properties"); has(pr)) {
+        req(has(pr->ordered_object()), "Expected an object for tool parameter properties");
+        for (const auto& [nm, prop] : *pr->ordered_object())
+            req(valid_lbl(nm), "Expected a valid tool parameter name"),
+                read_prop(s.properties[nm], prop, strict);
     }
+    if (const auto* rq = fld(*v, "required"); has(rq)) {
+        req(has(rq->array()), "Expected an array for required tool parameters");
+        for (const auto& it : *rq->array())
+            s.required.emplace(schema_name(&it));
+    }
+    if (const auto* ad = fld(*v, "additionalProperties"); has(ad))
+        req(ad->boolean().has_value(), "Expected boolean additionalProperties for tools"),
+            s.additional_properties = ad->boolean().value_or(false);
+    return s;
 }
-
-ChatToolSchema read_schema(const json::Value* value, bool strict) {
-    ChatToolSchema schema;
-    schema.strict = strict;
-    if ((value == nullptr) || value->is_null()) {
-        return schema;
-    }
-    const auto* type = get_ordered(*value, "type");
-    if ((value->ordered_object() == nullptr) || ((type != nullptr) && type->string() != "object") ||
-        get_ordered(*value, "$ref") != nullptr || get_ordered(*value, "anyOf") != nullptr ||
-        get_ordered(*value, "oneOf") != nullptr) {
-        throw std::invalid_argument("Expected an object as the tool parameters schema");
-    }
-    if (const auto* props = get_ordered(*value, "properties")) {
-        const auto* object = props->ordered_object();
-        if (object == nullptr) {
-            throw std::invalid_argument("Expected an object for tool parameter properties");
-        }
-        read_properties(schema, *object);
-    }
-    if (const auto* required = get_ordered(*value, "required")) {
-        const auto* array = required->array();
-        if (array == nullptr) {
-            throw std::invalid_argument("Expected an array for required tool parameters");
-        }
-        for (const auto& item : *array) {
-            schema.required.emplace(schema_name(&item));
-        }
-    }
-    if (const auto* additional = get_ordered(*value, "additionalProperties")) {
-        if (const auto flag = additional->boolean()) {
-            schema.additional_properties = *flag;
-        } else {
-            throw std::invalid_argument("Expected boolean additionalProperties for tools");
-        }
-    }
-    return schema;
-}
-
-bool append_number(std::string& output, std::string_view text) {
-    if (append_integer(output, text)) {
-        return true;
-    }
-    double number = 0;
-    if (parse_float(text, number) != std::errc{} || !std::isfinite(number)) {
-        return false;
-    }
-    char buffer[64];
-    const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), number);
-    append_float_spelling(output, {buffer, static_cast<std::size_t>(formatted.ptr - buffer)});
-    return true;
-}
-
-bool append_boolean(std::string& output, std::string_view text) {
-    if (equals_folded(text, "true")) {
-        output += "true";
-    } else if (equals_folded(text, "false")) {
-        output += "false";
-    } else {
-        return false;
-    }
-    return true;
-}
-
-bool append_collection(std::string& output, std::string_view text, Type type) {
-    try {
-        const auto value = json::parse(text);
-        if (type == Type::object ? value.object() != nullptr : value.array() != nullptr) {
-            output += text;
+bool append_arg(Str& out, Sv raw, Type tp) {
+    auto txt = trim(raw, kWs);
+    if (tp == Type::string)
+        return json::append_quoted(out, raw), true;
+    if (tp == Type::integer)
+        return append_integer(out, txt);
+    if (tp == Type::number) {
+        if (append_integer(out, txt))
             return true;
-        }
+        double n = 0;
+        if (parse_float(txt, n) != std::errc{} || !std::isfinite(n))
+            return false;
+        std::array<char, 64> b{};
+        const auto r = std::to_chars(b.data(), b.data() + b.size(), n);
+        return append_float_spelling(out, {b.data(), static_cast<Sz>(r.ptr - b.data())}), true;
+    }
+    if (tp == Type::boolean && (equals_folded(txt, "true") || equals_folded(txt, "false")))
+        return out += equals_folded(txt, "true") ? "true" : "false", true;
+    if (tp == Type::null && raw == "null")
+        return out += "null", true;
+    if (tp == Type::boolean || tp == Type::null)
+        return false;
+    try {
+        const auto v = json::parse(txt);
+        if (tp == Type::object ? has(v.object()) : has(v.array()))
+            return out += txt, true;
+        return false;
     } catch (const json::ParseError&) {
         return false;
     }
-    return false;
 }
-
-bool append_argument(std::string& output, std::string_view raw, Type type) {
-    const auto text = trim(raw, whitespace);
-    switch (type) {
-    case Type::string:
-        json::append_quoted(output, raw);
-        return true;
-    case Type::integer:
-        return append_integer(output, text);
-    case Type::number:
-        return append_number(output, text);
-    case Type::boolean:
-        return append_boolean(output, text);
-    case Type::object:
-    case Type::array:
-        return append_collection(output, text, type);
-    case Type::null:
-        if (raw != "null") {
+struct ToolFrame {
+    using enum Act;
+    using enum St;
+    const ChatOutputOptions* opts;
+    const ChatToolSchema* sc = nullptr;
+    St st = kFn;
+    Sz start, pos, fstart = 0, nstart = 0;
+    std::list<Span> prov;
+    Str nm, key, args = "{";
+    std::set<Str, std::less<>> seen;
+    bool syn_ok = true, args_ok = true, vstart = false, jval = false, quot = false, esc = false;
+    explicit ToolFrame(const ChatOutputOptions* o, Sz s = 0)
+        : opts(o), start(s), pos(s + tool_open.size()) {
+    }
+    Sv name() const {
+        return has(sc) && syn_ok && args_ok ? Sv{nm} : Sv{};
+    }
+    bool complete_trunc(Sv in) {
+        if (!has(sc) || !syn_ok || !args_ok)
+            return false;
+        if (st == kVal || st == kValT) {
+            auto raw = in.substr(fstart);
+            if (const auto i = raw.rfind('<'); i != Sv::npos)
+                if (const auto tail = raw.substr(i); std::ranges::any_of(
+                        arr(parameter_close, parameter_open, function_close, tool_close),
+                        [&](Sv t) { return tail.size() < t.size() && t.starts_with(tail); }))
+                    raw = raw.substr(0, i);
+            convert(raw, true);
+        } else if (st != kPar && st != kParNm && st != kCls) {
             return false;
         }
-        output += "null";
-        return true;
+        return args += '}', args_ok;
     }
-    return false;
+    Scan marker(Sv in, St nx, Sv tag) {
+        const auto rem = in.substr(pos);
+        if (rem.starts_with(tag))
+            return pos += tag.size(), fstart = pos, st = nx, Scan{kNext, 0};
+        if (tag.starts_with(rem))
+            return {kWait, 0};
+        return st = kRec, Scan{kNext, 0};
+    }
+    Scan label(Sv in, bool fn) {
+        const auto e = in.find_first_of("<>\r\n", pos);
+        if (e == Sv::npos)
+            return pos = in.size(), Scan{kWait, 0};
+        if (in[e] != '>')
+            return st = kRec, pos = e, Scan{kNext, 0};
+        const auto p = in.substr(fstart, e - fstart);
+        syn_ok &= valid_lbl(p), pos = e + 1;
+        if (fn) {
+            if (has(opts) && syn_ok)
+                if (nm = p; opts->tools.contains(p))
+                    sc = &opts->tools.find(p)->second;
+            st = kPar;
+        } else {
+            key = p, fstart = pos, vstart = jval = quot = esc = false, st = kVal;
+        }
+        return {kNext, 0};
+    }
+    void convert(Sv raw, bool partial = false) {
+        if (!has(sc) || !syn_ok || !args_ok)
+            return;
+        const auto it = sc->properties.find(key);
+        const bool unk = it == sc->properties.end() && !sc->additional_properties;
+        if (unk || seen.contains(key)) {
+            args_ok &= partial;
+            return;
+        }
+        seen.emplace(key);
+        raw = trim_line_feeds(raw), args += seen.size() != 1 ? "," : "",
+        json::append_quoted(args, key), args += ':';
+        if (!sc->strict && equals_folded(raw, "null")) {
+            args += "null";
+        } else if (it == sc->properties.end()) {
+            json::append_quoted(args, raw);
+        } else {
+            const auto& [ts, cs] = it->second;
+            if (cs.empty())
+                args_ok = std::ranges::any_of(ts, [&](Type t) { return append_arg(args, raw, t); });
+            else if (const auto c = cs.find(raw); c != cs.end())
+                args += c->second;
+            else
+                args_ok = false;
+            if (partial && !args_ok)
+                json::append_quoted(args, raw), args_ok = true;
+        }
+    }
+    bool skip_char(char ch) {
+        if (!vstart && kWs.find(ch) == Sv::npos) {
+            vstart = true, jval = ch == '{' || ch == '[';
+            if (jval && has(sc) && sc->strict)
+                if (const auto it = sc->properties.find(key); it != sc->properties.end())
+                    jval = std::ranges::any_of(it->second.types, [](Type t) {
+                        return t == Type::object || t == Type::array;
+                    });
+        }
+        if (quot) {
+            const bool pe = esc;
+            return esc = !pe && ch == '\\', quot = pe || ch != '"', true;
+        }
+        return quot = jval && ch == '"', ch != '<';
+    }
+    Scan scan_val(Sv in) {
+        for (; pos < in.size(); ++pos) {
+            if (skip_char(in[pos]))
+                continue;
+            const auto rest = in.substr(pos);
+            for (const auto tag :
+                 {parameter_close, parameter_open, function_close, tool_close, tool_open}) {
+                if (rest.starts_with(tag)) {
+                    if (tag == parameter_close)
+                        convert(in.substr(fstart, pos - fstart)), pos += tag.size(), prov.clear(),
+                            st = kPar;
+                    else if (tag == tool_open)
+                        nstart = pos, pos += tag.size(), st = kValT;
+                    else if (tag == function_close || tag == tool_close)
+                        return {kAbandon, pos + tag.size()};
+                    else
+                        prov.clear(), st = kRec;
+                    return {kNext, 0};
+                }
+                if (tag.starts_with(rest))
+                    return {kWait, 0};
+            }
+        }
+        return {kWait, 0};
+    }
+    Scan scan_rec(Sv in) {
+        constexpr auto ts = arr(std::pair{tool_close, kCls}, std::pair{tool_open, kRec},
+                                std::pair{function_open, kFnNm}, std::pair{parameter_open, kParNm},
+                                std::pair{parameter_close, kRec});
+        for (syn_ok = false; pos < in.size(); ++pos) {
+            pos = std::min(in.find('<', pos), in.size());
+            const auto rest = in.substr(pos);
+            for (const auto& [tag, nx] : ts) {
+                if (tag.starts_with(rest) && rest.size() < tag.size())
+                    return {kWait, 0};
+                if (!rest.starts_with(tag))
+                    continue;
+                if (tag == tool_close)
+                    return {kClose, pos + tag.size()};
+                if (nx != kRec)
+                    return marker(in, nx, tag);
+                if (tag == tool_open || start != 0)
+                    return {kRestart, pos};
+            }
+        }
+        return {kWait, 0};
+    }
+    Scan advance(Sv in) {
+        if (st == kFn)
+            return marker(in, kFnNm, function_open);
+        if (st == kFnNm || st == kParNm)
+            return label(in, st == kFnNm);
+        if (st == kPar) {
+            const auto r = in.substr(pos);
+            const bool end = r.starts_with(function_close) || function_close.starts_with(r);
+            return marker(in, end ? kCls : kParNm, end ? function_close : parameter_open);
+        }
+        if (st == kVal)
+            return scan_val(in);
+        if (st == kValT) {
+            const auto r = in.substr(pos);
+            if (r.starts_with(function_open))
+                return {kNested, nstart};
+            if (function_open.starts_with(r))
+                return {kWait, 0};
+            return st = kVal, Scan{kNext, 0};
+        }
+        if (st == kCls) {
+            if (!in.substr(pos).starts_with(tool_close))
+                return marker(in, kRec, tool_close);
+            if (has(sc))
+                args_ok &= std::ranges::all_of(sc->required,
+                                               [&](const auto& n) { return seen.contains(n); }),
+                    args += '}';
+            return {kClose, pos + tool_close.size()};
+        }
+        return scan_rec(in);
+    }
+    Scan scan(Sv in) {
+        for (;;) {
+            if (st == kFn || st == kPar || st == kCls || st == kValT)
+                pos = std::min(in.find_first_not_of(kWs, pos), in.size());
+            if (const auto r = advance(in); r.first != kNext)
+                return r;
+        }
+    }
+};
 }
-
-}
-
 bool ChatOutputOptions::enabled() const {
     return separate_reasoning || !tools.empty();
 }
-
-bool ChatOutputOptions::accepts_tool_calls(std::size_t calls) const {
+bool ChatOutputOptions::accepts_tool_calls(Sz calls) const {
     return !tools.empty() && (parallel_tool_calls || calls == 0);
 }
-
-void read_chat_tools(ChatOutputOptions& options, const json::Array& tools) {
+void read_chat_tools(ChatOutputOptions& opts, const json::Array& tools) {
     for (const auto& tool : tools) {
-        const auto* type = get_ordered(tool, "type");
-        const auto* function = get_ordered(tool, "function");
-        if ((type == nullptr) || type->string() != "function" || (function == nullptr)) {
-            throw std::invalid_argument("Only function tools are supported");
-        }
-        const auto name = schema_name(get_ordered(*function, "name"));
-        const auto* strict = get_ordered(*function, "strict");
-        auto schema = read_schema(get_ordered(*function, "parameters"),
-                                  (strict != nullptr) && strict->boolean().value_or(false));
-        if (!options.tools.emplace(name, std::move(schema)).second) {
-            throw std::invalid_argument("Duplicate tool name");
-        }
+        const auto* t = fld(tool, "type");
+        const auto* fn = fld(tool, "function");
+        req(has(t) && t->string() == "function" && has(fn), "Only function tools are supported");
+        const auto* st = fld(*fn, "strict");
+        auto sc = read_schema(fld(*fn, "parameters"), has(st) && st->boolean().value_or(false));
+        req(opts.tools.emplace(schema_name(fld(*fn, "name")), std::move(sc)).second,
+            "Duplicate tool name");
     }
 }
-
-void read_chat_tools(ChatOutputOptions& options, const json::Value* tools) {
-    if ((tools == nullptr) || tools->is_null()) {
+void read_chat_tools(ChatOutputOptions& opts, const Val* tools) {
+    if (!has(tools) || tools->is_null())
         return;
-    }
-    const auto* array = tools->array();
-    if (array == nullptr) {
-        throw std::invalid_argument("Expected an array of function tools");
-    }
-    read_chat_tools(options, *array);
+    req(has(tools->array()), "Expected an array of function tools");
+    read_chat_tools(opts, *tools->array());
 }
-
-namespace {
-
-enum class FrameAction { next, wait, close, restart, nested, abandon };
-
-struct FrameSpan {
-    std::size_t start;
-    std::size_t end;
-};
-
-struct FrameScan {
-    FrameAction action;
-    std::size_t position = 0;
-};
-
-class ToolFrame {
-  public:
-    explicit ToolFrame(const ChatOutputOptions* options, std::size_t start = 0)
-        : options_(options), start_(start), position_(start + tool_open.size()) {
-    }
-
-    FrameScan scan(std::string_view input);
-    void resume(FrameScan result, ToolFrame& child);
-    bool complete_truncated(std::string_view input);
-    void release_recovery(std::list<FrameSpan>& spans) {
-        spans.splice(spans.end(), provisional_);
-    }
-    std::string_view name() const {
-        return (schema_ != nullptr) && syntax_valid_ && arguments_valid_ ? name_
-                                                                         : std::string_view{};
-    }
-    const std::string& arguments() const {
-        return arguments_;
-    }
-
-  private:
-    enum class State {
-        function,
-        function_name,
-        parameters,
-        parameter_name,
-        value,
-        value_tool,
-        close,
-        recover,
-    };
-
-    struct Marker {
-        std::string_view tag;
-        State next;
-    };
-
-    bool marker(std::string_view input, Marker transition);
-    FrameScan advance(std::string_view input);
-    FrameScan parameters(std::string_view input);
-    FrameScan value_tool(std::string_view input);
-    FrameScan close(std::string_view input);
-    std::optional<FrameScan> recover_at(std::string_view input);
-    bool label(std::string_view input, bool function);
-    FrameScan value(std::string_view input);
-    FrameScan recover(std::string_view input);
-    void convert(std::string_view raw, bool partial = false);
-    bool ignoring_marker(char ch);
-
-    const ChatOutputOptions* options_;
-    const ChatToolSchema* schema_ = nullptr;
-    State state_ = State::function;
-    std::size_t start_;
-    std::size_t position_;
-    std::size_t field_start_ = 0;
-    std::size_t nested_start_ = 0;
-    std::list<FrameSpan> provisional_;
-    std::string name_;
-    std::string key_;
-    std::string arguments_ = "{";
-    std::set<std::string, std::less<>> seen_;
-    bool syntax_valid_ = true;
-    bool arguments_valid_ = true;
-    bool value_started_ = false;
-    bool json_value_ = false;
-    bool quoted_ = false;
-    bool escaped_ = false;
-};
-
-bool ToolFrame::marker(std::string_view input, Marker transition) {
-    const auto [tag, next] = transition;
-    const auto remaining = input.substr(position_);
-    if (remaining.starts_with(tag)) {
-        position_ += tag.size();
-        field_start_ = position_;
-        state_ = next;
-        return true;
-    }
-    if (tag.starts_with(remaining)) {
-        return false;
-    }
-    state_ = State::recover;
-    return true;
-}
-
-bool ToolFrame::label(std::string_view input, bool function) {
-    const auto end = input.find_first_of("<>\r\n", position_);
-    if (end == std::string_view::npos) {
-        position_ = input.size();
-        return false;
-    }
-    const auto parsed = input.substr(field_start_, end - field_start_);
-    if (input[end] != '>') {
-        state_ = State::recover;
-        position_ = end;
-        return true;
-    }
-    syntax_valid_ = syntax_valid_ && valid_label(parsed);
-    position_ = end + 1;
-    if (function) {
-        if ((options_ != nullptr) && syntax_valid_) {
-            name_ = parsed;
-            if (const auto it = options_->tools.find(parsed); it != options_->tools.end()) {
-                schema_ = &it->second;
-            }
-        }
-        state_ = State::parameters;
-    } else {
-        key_ = parsed;
-        field_start_ = position_;
-        value_started_ = json_value_ = quoted_ = escaped_ = false;
-        state_ = State::value;
-    }
-    return true;
-}
-
-void ToolFrame::convert(std::string_view raw, bool partial) {
-    if ((schema_ == nullptr) || !syntax_valid_ || !arguments_valid_) {
-        return;
-    }
-    const auto property = schema_->properties.find(key_);
-    const bool unknown = property == schema_->properties.end() && !schema_->additional_properties;
-    if (partial && (unknown || (seen_.count(key_) != 0U))) {
-        return;
-    }
-    if (!seen_.emplace(key_).second) {
-        arguments_valid_ = false;
-        return;
-    }
-    raw = trim_line_feeds(raw);
-    if (unknown) {
-        arguments_valid_ = false;
-        return;
-    }
-    if (seen_.size() != 1) {
-        arguments_ += ',';
-    }
-    json::append_quoted(arguments_, key_);
-    arguments_ += ':';
-    if (!schema_->strict && equals_folded(raw, "null")) {
-        arguments_ += "null";
-    } else if (property == schema_->properties.end()) {
-        json::append_quoted(arguments_, raw);
-    } else {
-        const auto& [types, choices] = property->second;
-        if (choices.empty()) {
-            const auto convert = [&](Type type) { return append_argument(arguments_, raw, type); };
-            arguments_valid_ = std::any_of(types.begin(), types.end(), convert);
-        } else {
-            const auto choice = choices.find(raw);
-            arguments_valid_ = choice != choices.end();
-            if (arguments_valid_) {
-                arguments_ += choice->second;
-            }
-        }
-        if (partial && !arguments_valid_) {
-            json::append_quoted(arguments_, raw);
-            arguments_valid_ = true;
-        }
-    }
-}
-
-bool ToolFrame::ignoring_marker(char ch) {
-    if (!value_started_ &&
-        whitespace.find(ch) == std::basic_string_view<char, std::char_traits<char>>::npos) {
-        value_started_ = true;
-        json_value_ = ch == '{' || ch == '[';
-        if (json_value_ && (schema_ != nullptr) && schema_->strict) {
-            const auto property = schema_->properties.find(key_);
-            if (property != schema_->properties.end()) {
-                const auto& types = property->second.types;
-                const auto structured = [](Type type) {
-                    return type == Type::object || type == Type::array;
-                };
-                json_value_ = std::any_of(types.begin(), types.end(), structured);
-            }
-        }
-    }
-    if (quoted_) {
-        if (escaped_) {
-            escaped_ = false;
-        } else if (ch == '\\') {
-            escaped_ = true;
-        } else if (ch == '"') {
-            quoted_ = false;
-        }
-        return true;
-    }
-    quoted_ = json_value_ && ch == '"';
-    return ch != '<';
-}
-
-FrameScan ToolFrame::value(std::string_view input) {
-    constexpr std::array markers{
-        parameter_close, parameter_open, function_close, tool_close, tool_open,
-    };
-    for (; position_ < input.size(); ++position_) {
-        if (ignoring_marker(input[position_])) {
-            continue;
-        }
-        const auto rest = input.substr(position_);
-        for (const auto tag : markers) {
-            if (rest.starts_with(tag)) {
-                if (tag == parameter_close) {
-                    convert(input.substr(field_start_, position_ - field_start_));
-                    position_ += tag.size();
-                    provisional_.clear();
-                    state_ = State::parameters;
-                } else if (tag == tool_open) {
-                    nested_start_ = position_;
-                    position_ += tag.size();
-                    state_ = State::value_tool;
-                } else if (tag == function_close || tag == tool_close) {
-                    return {FrameAction::abandon, position_ + tag.size()};
-                } else {
-                    provisional_.clear();
-                    state_ = State::recover;
-                }
-                return {FrameAction::next};
-            }
-            if (tag.starts_with(rest)) {
-                return {FrameAction::wait};
-            }
-        }
-    }
-    return {FrameAction::wait};
-}
-
-std::optional<FrameScan> ToolFrame::recover_at(std::string_view input) {
-    constexpr std::array markers{
-        tool_close, tool_open, function_open, parameter_open, parameter_close,
-    };
-    const auto rest = input.substr(position_);
-    for (const auto tag : markers) {
-        if (tag.starts_with(rest) && rest.size() < tag.size())
-            return FrameScan{FrameAction::wait};
-        if (!rest.starts_with(tag))
-            continue;
-        if (tag == tool_close)
-            return FrameScan{FrameAction::close, position_ + tag.size()};
-        if (tag == tool_open || (tag == parameter_close && start_ != 0))
-            return FrameScan{FrameAction::restart, position_};
-        if (tag == function_open || tag == parameter_open) {
-            const auto next = tag == function_open ? State::function_name : State::parameter_name;
-            marker(input, {tag, next});
-            return FrameScan{FrameAction::next};
-        }
-    }
-    return std::nullopt;
-}
-
-FrameScan ToolFrame::recover(std::string_view input) {
-    syntax_valid_ = false;
-    while (position_ < input.size()) {
-        const auto next = input.find('<', position_);
-        position_ = next == std::string_view::npos ? input.size() : next;
-        if (const auto result = recover_at(input))
-            return *result;
-        ++position_;
-    }
-    return {FrameAction::wait};
-}
-
-FrameScan ToolFrame::parameters(std::string_view input) {
-    const auto rest = input.substr(position_);
-    const bool closing = rest.starts_with(function_close) || function_close.starts_with(rest);
-    const auto transition = closing ? Marker{function_close, State::close}
-                                    : Marker{parameter_open, State::parameter_name};
-    return {marker(input, transition) ? FrameAction::next : FrameAction::wait};
-}
-
-FrameScan ToolFrame::value_tool(std::string_view input) {
-    const auto rest = input.substr(position_);
-    if (rest.starts_with(function_open))
-        return {FrameAction::nested, nested_start_};
-    if (function_open.starts_with(rest))
-        return {FrameAction::wait};
-    state_ = State::value;
-    return {FrameAction::next};
-}
-
-FrameScan ToolFrame::close(std::string_view input) {
-    if (!input.substr(position_).starts_with(tool_close))
-        return {
-            marker(input, {tool_close, State::recover}) ? FrameAction::next : FrameAction::wait,
-        };
-    if (schema_ != nullptr) {
-        const auto seen = [&](const auto& name) { return seen_.count(name); };
-        arguments_valid_ = arguments_valid_ &&
-                           std::all_of(schema_->required.begin(), schema_->required.end(), seen);
-        arguments_ += '}';
-    }
-    return {FrameAction::close, position_ + tool_close.size()};
-}
-
-FrameScan ToolFrame::advance(std::string_view input) {
-    switch (state_) {
-    case State::function:
-        return {
-            marker(input, {function_open, State::function_name}) ? FrameAction::next
-                                                                 : FrameAction::wait,
-        };
-    case State::function_name:
-    case State::parameter_name:
-        return {
-            label(input, state_ == State::function_name) ? FrameAction::next : FrameAction::wait,
-        };
-    case State::parameters:
-        return parameters(input);
-    case State::value:
-        return value(input);
-    case State::value_tool:
-        return value_tool(input);
-    case State::close:
-        return close(input);
-    case State::recover:
-        return recover(input);
-    }
-    std::unreachable();
-}
-
-FrameScan ToolFrame::scan(std::string_view input) {
-    for (;;) {
-        if (state_ == State::function || state_ == State::parameters || state_ == State::close ||
-            state_ == State::value_tool) {
-            const auto next = input.find_first_not_of(whitespace, position_);
-            position_ = next == std::string_view::npos ? input.size() : next;
-        }
-        const auto result = advance(input);
-        if (result.action != FrameAction::next)
-            return result;
-    }
-}
-
-void ToolFrame::resume(FrameScan result, ToolFrame& child) {
-    if (result.action == FrameAction::close && child.syntax_valid_) {
-        provisional_.push_back({child.start_, result.position});
-    } else if (result.action == FrameAction::abandon) {
-        child.release_recovery(provisional_);
-    }
-    position_ = result.position;
-    state_ = State::value;
-}
-
-std::string_view without_partial_marker(std::string_view raw) {
-    const auto start = raw.rfind('<');
-    if (start == std::string_view::npos) {
-        return raw;
-    }
-    const auto tail = raw.substr(start);
-    constexpr std::array markers{parameter_close, parameter_open, function_close, tool_close};
-    const auto partial = [&](std::string_view tag) {
-        return tail.size() < tag.size() && tag.starts_with(tail);
-    };
-    return std::any_of(markers.begin(), markers.end(), partial) ? raw.substr(0, start) : raw;
-}
-
-bool ToolFrame::complete_truncated(std::string_view input) {
-    if ((schema_ == nullptr) || !syntax_valid_ || !arguments_valid_) {
-        return false;
-    }
-    if (state_ == State::value || state_ == State::value_tool) {
-        convert(without_partial_marker(input.substr(field_start_)), true);
-    } else if (state_ != State::parameters && state_ != State::parameter_name &&
-               state_ != State::close) {
-        return false;
-    }
-    arguments_ += '}';
-    return arguments_valid_;
-}
-
-}
-
 class ChatToolFrame {
   public:
-    explicit ChatToolFrame(const ChatOutputOptions& options) : frames_{ToolFrame(&options)} {
+    explicit ChatToolFrame(const ChatOutputOptions& o) : fs_{ToolFrame(&o)} {
     }
-
-    std::size_t scan(std::string_view input, bool final, bool truncated = false);
-    bool emit(std::string_view input, const ChatOutputOptions& options, std::size_t& calls,
-              const ChatOutputSink& sink) const;
+    Sz scan(Sv in, bool final, bool trunc = false) {
+        using enum Act;
+        for (;;) {
+            auto& f = fs_.back();
+            const auto [act, pos] = f.scan(in);
+            if (act == kNested) {
+                fs_.emplace_back(nullptr, pos);
+            } else if (act == kWait) {
+                if (!final)
+                    return 0;
+                if (trunc)
+                    return done_ = fs_[0].complete_trunc(in), drop_ = !done_, in.size();
+                for (auto& p : fs_)
+                    rec_.splice(rec_.end(), p.prov);
+                return in.size();
+            } else if (fs_.size() == 1) {
+                if (done_ = act == kClose; act == kAbandon)
+                    rec_.splice(rec_.end(), f.prov);
+                return pos;
+            } else {
+                auto& par = fs_[fs_.size() - 2];
+                if (act == kClose && f.syn_ok)
+                    par.prov.emplace_back(f.start, pos);
+                else if (act == kAbandon)
+                    par.prov.splice(par.prov.end(), f.prov);
+                par.pos = pos, par.st = St::kVal, fs_.pop_back();
+            }
+        }
+    }
+    bool emit(Sv in, const ChatOutputOptions& o, Sz& calls, const ChatOutputSink& sink) const {
+        const auto txt = [&](Sv r) {
+            return r.empty() || sink({ChatOutputKind::content, r, 0, {}});
+        };
+        if (const auto nm = done_ ? fs_[0].name() : Sv{}; !nm.empty())
+            return sink({ChatOutputKind::tool_call, fs_[0].args, calls++, nm});
+        if (drop_)
+            return true;
+        Sz em = 0;
+        for (const auto [s, e] : rec_) {
+            if (!o.accepts_tool_calls(calls))
+                break;
+            if (!txt(in.substr(em, s - em)))
+                return false;
+            const auto raw = in.substr(s, e - s);
+            ChatToolFrame ch(o);
+            ch.scan(raw, false);
+            const auto cn = ch.done_ ? ch.fs_[0].name() : Sv{};
+            if (!(cn.empty() ? txt(raw)
+                             : sink({ChatOutputKind::tool_call, ch.fs_[0].args, calls++, cn})))
+                return false;
+            em = e;
+        }
+        return txt(in.substr(em));
+    }
 
   private:
-    std::string_view name() const {
-        return complete_ ? frames_.front().name() : std::string_view{};
-    }
-    const std::string& arguments() const {
-        return frames_.front().arguments();
-    }
-
-    std::vector<ToolFrame> frames_;
-    std::list<FrameSpan> recovery_;
-    bool complete_ = false;
-    bool dropped_ = false;
+    std::vector<ToolFrame> fs_;
+    std::list<Span> rec_;
+    bool done_ = false, drop_ = false;
 };
-
-std::size_t ChatToolFrame::scan(std::string_view input, bool final, bool truncated) {
-    for (;;) {
-        auto& frame = frames_.back();
-        const auto step = frame.scan(input);
-        if (step.action == FrameAction::nested) {
-            frames_.emplace_back(nullptr, step.position);
-        } else if (step.action == FrameAction::wait) {
-            if (!final) {
-                return 0;
-            }
-            if (truncated) {
-                complete_ = frames_.front().complete_truncated(input);
-                dropped_ = !complete_;
-                return input.size();
-            }
-            for (auto& pending : frames_) {
-                pending.release_recovery(recovery_);
-            }
-            return input.size();
-        } else if (frames_.size() == 1) {
-            complete_ = step.action == FrameAction::close;
-            if (step.action == FrameAction::abandon) {
-                frame.release_recovery(recovery_);
-            }
-            return step.position;
-        } else {
-            frames_[frames_.size() - 2].resume(step, frame);
-            frames_.pop_back();
-        }
-    }
+ChatOutputParser::ChatOutputParser(const ChatOutputOptions& o) : options_(o) {
+    if (o.separate_reasoning)
+        phase_ = o.prompt_has_open_think ? Phase::reasoning : Phase::opening;
 }
-
-bool ChatToolFrame::emit(std::string_view input, const ChatOutputOptions& options,
-                         std::size_t& calls, const ChatOutputSink& sink) const {
-    const auto content = [&](std::string_view raw) {
-        return raw.empty() || sink({ChatOutputKind::content, raw, 0, {}});
-    };
-    if (!name().empty()) {
-        return sink({ChatOutputKind::tool_call, arguments(), calls++, name()});
-    }
-    if (dropped_) {
-        return true;
-    }
-    std::size_t emitted = 0;
-    for (const auto& span : recovery_) {
-        if (!options.accepts_tool_calls(calls)) {
-            break;
-        }
-        if (!content(input.substr(emitted, span.start - emitted))) {
-            return false;
-        }
-        const auto raw = input.substr(span.start, span.end - span.start);
-        ChatToolFrame child(options);
-        child.scan(raw, false);
-        const bool ready =
-            child.name().empty()
-                ? content(raw)
-                : sink({ChatOutputKind::tool_call, child.arguments(), calls++, child.name()});
-        if (!ready) {
-            return false;
-        }
-        emitted = span.end;
-    }
-    return content(input.substr(emitted));
-}
-
-ChatOutputParser::ChatOutputParser(const ChatOutputOptions& options) : options_(options) {
-    if (options.separate_reasoning)
-        phase_ = options.prompt_has_open_think ? Phase::reasoning : Phase::opening;
-}
-
 ChatOutputParser::~ChatOutputParser() = default;
-
-}
-
-namespace sglang::model_qwen {
-
-std::optional<SeparatedReasoning> separate_qwen_reasoning(QwenReasoningInput input) {
-    auto [text, parser_name] = input;
-    using qwen_tool_syntax::equals_folded;
-    constexpr std::array<std::string_view, 6> parsers{
-        qwen_reasoning_parser, "qwen3-thinking", "dots", "interns1", "minimax", "nanbeige",
-    };
-    const auto* const parser = std::ranges::find_if(
-        parsers, [&](std::string_view name) { return equals_folded(parser_name, name); });
-    if (parser == parsers.end())
-        return std::nullopt;
-    const bool force_reasoning = *parser == "qwen3-thinking" || *parser == "minimax";
-    if (!force_reasoning && text.find(think_open) == std::string_view::npos) {
-        return SeparatedReasoning{{}, std::string(text)};
-    }
-    while (text.starts_with(think_open)) {
-        text.remove_prefix(think_open.size());
-    }
-    const auto tool = text.find(tool_open);
-    const auto close = text.substr(0, tool).find(think_close);
-    if (close == std::string_view::npos) {
-        return SeparatedReasoning{
-            std::string(text.substr(0, tool)),
-            tool == std::string_view::npos ? std::string{} : std::string(text.substr(tool)),
-        };
-    }
-    return SeparatedReasoning{
-        std::string(text.substr(0, close)),
-        std::string(text.substr(close + think_close.size())),
-    };
-}
-
-}
-
-namespace sglang::model_qwen {
-
-std::size_t ChatOutputParser::calls() const {
+Sz ChatOutputParser::calls() const {
     return calls_;
 }
-
-bool ChatOutputParser::emit_text(std::string_view text, const ChatOutputSink& sink) {
-    if (text.empty()) {
+bool ChatOutputParser::emit_text(Sv text, const ChatOutputSink& sink) {
+    if (text.empty())
         return true;
-    }
-    if (phase_ != Phase::reasoning) {
-        return sink({ChatOutputKind::content, text, 0, {}});
-    }
-    if (options_.stream_reasoning) {
-        return sink({ChatOutputKind::reasoning, text, 0, {}});
-    }
-    reasoning_ += text;
-    return true;
+    if (phase_ == Phase::reasoning && !options_.stream_reasoning)
+        return reasoning_ += text, true;
+    const auto k = phase_ == Phase::reasoning ? ChatOutputKind::reasoning : ChatOutputKind::content;
+    return sink({k, text, 0, {}});
 }
-
 bool ChatOutputParser::flush_reasoning(const ChatOutputSink& sink) {
     const bool ok = reasoning_.empty() || sink({ChatOutputKind::reasoning, reasoning_, 0, {}});
-    reasoning_.clear();
-    return ok;
+    return reasoning_.clear(), ok;
 }
-
-ChatOutputParser::Progress ChatOutputParser::drain_tag(std::string_view& input, bool final,
-                                                       bool truncated, const ChatOutputSink& sink) {
-    const bool reasoning = phase_ == Phase::reasoning;
-    const bool tools = options_.accepts_tool_calls(calls_);
-    if (reasoning && input.starts_with(think_close)) {
+ChatOutputParser::Progress ChatOutputParser::drain_tag(Sv& in, bool final, bool trunc,
+                                                       const ChatOutputSink& sink) {
+    const bool reas = phase_ == Phase::reasoning;
+    const bool tls = options_.accepts_tool_calls(calls_);
+    if (const bool cl = reas && in.starts_with(kTC); cl || (tls && in.starts_with(tool_open))) {
         if (!flush_reasoning(sink))
             return Progress::cancel;
-        phase_ = Phase::content;
-        input.remove_prefix(think_close.size());
-    } else if (tools && input.starts_with(tool_open)) {
-        if (!flush_reasoning(sink))
-            return Progress::cancel;
-        phase_ = Phase::content;
-        tool_ = std::make_unique<ChatToolFrame>(options_);
-    } else if (!final && ((reasoning && think_close.starts_with(input)) ||
-                          (tools && tool_open.starts_with(input)))) {
+        if (phase_ = Phase::content; cl)
+            in.remove_prefix(kTC.size());
+        else
+            tool_ = std::make_unique<ChatToolFrame>(options_);
+    } else if (!final && ((reas && kTC.starts_with(in)) || (tls && tool_open.starts_with(in)))) {
         return Progress::wait;
-    } else if (truncated && tools && tool_open.starts_with(input)) {
-        input = {};
+    } else if (trunc && tls && tool_open.starts_with(in)) {
+        in = {};
     } else {
-        const auto next = input.find('<', 1);
-        if (!emit_text(input.substr(0, next), sink))
+        const auto nx = in.find('<', 1);
+        if (!emit_text(in.substr(0, nx), sink))
             return Progress::cancel;
-        input.remove_prefix(std::min(next, input.size()));
+        in.remove_prefix(std::min(nx, in.size()));
     }
     return Progress::advance;
 }
-
 bool ChatOutputParser::drain(bool final, const ChatOutputSink& sink) {
-    std::string_view input(pending_);
+    Sv in(pending_);
     if (phase_ == Phase::opening) {
-        if (input.starts_with(think_open)) {
-            input.remove_prefix(think_open.size());
-            phase_ = Phase::reasoning;
-        } else if (!final && think_open.starts_with(input)) {
+        if (in.starts_with(kTO))
+            in.remove_prefix(kTO.size()), phase_ = Phase::reasoning;
+        else if (!final && kTO.starts_with(in))
             return true;
-        } else {
+        else
             phase_ = Phase::content;
-        }
     }
-    while (!input.empty()) {
-        const bool truncated = final && truncated_ && options_.complete_truncated_calls;
+    while (!in.empty()) {
+        const bool trunc = final && truncated_ && options_.complete_truncated_calls;
         if (tool_) {
-            const auto length = tool_->scan(input, final, truncated);
-            if (length == 0) {
+            const auto len = tool_->scan(in, final, trunc);
+            if (len == 0)
                 break;
-            }
-            if (!tool_->emit(input.substr(0, length), options_, calls_, sink)) {
+            if (!tool_->emit(in.substr(0, len), options_, calls_, sink))
                 return false;
-            }
-            tool_.reset();
-            input.remove_prefix(length);
+            tool_.reset(), in.remove_prefix(len);
             continue;
         }
-        const auto split = input.find('<');
-        if (!emit_text(input.substr(0, split), sink)) {
+        const auto sp = in.find('<');
+        if (!emit_text(in.substr(0, sp), sink))
             return false;
-        }
-        input.remove_prefix(std::min(split, input.size()));
-        if (input.empty()) {
+        if (in.remove_prefix(std::min(sp, in.size())); in.empty())
             break;
-        }
-        const auto progress = drain_tag(input, final, truncated, sink);
-        if (progress == Progress::cancel)
+        const auto p = drain_tag(in, final, trunc, sink);
+        if (p == Progress::cancel)
             return false;
-        if (progress == Progress::wait)
+        if (p == Progress::wait)
             break;
     }
-    pending_.erase(0, pending_.size() - input.size());
-    return !final || flush_reasoning(sink);
+    return pending_.erase(0, pending_.size() - in.size()), !final || flush_reasoning(sink);
 }
-
-bool ChatOutputParser::push(std::string_view text, const ChatOutputSink& sink) {
-    if (!options_.enabled()) {
-        return emit_text(text, sink);
-    }
-    pending_.append(text);
-    return drain(false, sink);
+bool ChatOutputParser::push(Sv text, const ChatOutputSink& sink) {
+    return options_.enabled() ? (pending_.append(text), drain(false, sink)) : emit_text(text, sink);
 }
-
 bool ChatOutputParser::finish(ChatEnd end, const ChatOutputSink& sink) {
-    if (end == ChatEnd::cancel) {
-        pending_.clear();
-        reasoning_.clear();
-        tool_.reset();
-        return true;
-    }
-    truncated_ = end == ChatEnd::length;
-    return drain(true, sink);
+    if (end == ChatEnd::cancel)
+        return pending_.clear(), reasoning_.clear(), tool_.reset(), true;
+    return truncated_ = end == ChatEnd::length, drain(true, sink);
 }
-
+std::optional<SeparatedReasoning> separate_qwen_reasoning(QwenReasoningInput input) {
+    auto [text, name] = input;
+    constexpr auto ps = arr(qwen_reasoning_parser, "qwen3-thinking"sv, "dots"sv, "interns1"sv,
+                            "minimax"sv, "nanbeige"sv);
+    const auto* it = std::ranges::find_if(ps, [&](Sv n) { return equals_folded(name, n); });
+    if (it == ps.end())
+        return std::nullopt;
+    if (*it != "qwen3-thinking" && *it != "minimax" && text.find(kTO) == Sv::npos)
+        return SeparatedReasoning{{}, Str(text)};
+    while (text.starts_with(kTO))
+        text.remove_prefix(kTO.size());
+    const auto tool = text.find(tool_open);
+    if (const auto cl = text.substr(0, tool).find(kTC); cl != Sv::npos)
+        return SeparatedReasoning{Str(text.substr(0, cl)), Str(text.substr(cl + kTC.size()))};
+    return SeparatedReasoning(Str(text.substr(0, tool)),
+                              tool == Sv::npos ? Str{} : Str(text.substr(tool)));
+}
 }

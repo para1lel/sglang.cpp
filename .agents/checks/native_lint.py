@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 import re
-import runpy
 import shutil
 import subprocess
 import tarfile
@@ -245,20 +244,6 @@ def cutlass_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
     return system_includes(verified_header_dirs(archive, checksum, temporary, prefixes))
 
 
-def index_deepgemm_includes(root: Path, prefix: Path, temporary: Path) -> list[str]:
-    recipe = root / "core/deepgemm-index.lua"
-    spec = re.search(r'add_versions\("([0-9a-f]{40})",\s*"([0-9a-f]{64})"\)', recipe.read_text())
-    if spec is None:
-        raise ValueError("Cannot read the pinned DeepGEMM revision and SHA-256.")
-    revision, checksum = spec.groups()
-    override = os.environ.get("SGLANG_DEEPGEMM_ARCHIVE")
-    cached = host_cache(prefix) / "deepgemm" / checksum / f"deepgemm-{revision}.tar.gz"
-    archive = Path(override).resolve() if override else cached
-    paths = verified_header_dirs(archive, checksum, temporary, ("deep_gemm/include/",))
-    runpy.run_path(str(root / "core/deepgemm-index.py"))["generate"](paths[0])
-    return system_includes(paths)
-
-
 def cuda_flags(name: str, prefix: Path, *, sm100a: bool = False) -> tuple[list[str], ...]:
     advanced = sm100a or name in SM100A_SOURCES or name.lower().endswith(".cuh")
     arch = "sm_100a" if advanced else "sm_100"
@@ -424,7 +409,6 @@ class ClangTidy:
         self.flags = toolchain_flags(self.prefix) + package_includes(self.prefix)
         self.wrapper = temporary / "header.cpp"
         self.cutlass: list[str] | None = None
-        self.index_deepgemm: list[str] | None = None
         self.reported: set[FindingKey] = set()
         self.failed = False
 
@@ -441,13 +425,10 @@ class ClangTidy:
         tidy = [*self.config]
         if path.suffix.lower() in CUDA_SUFFIXES:
             tidy.append("--checks=-misc-const-correctness")
-        headers = [include for _, include in include_directives(path.read_bytes())]
-        needs_index_deepgemm = any(header.startswith(b"deep_gemm/") for header in headers)
-        needs_cutlass = needs_index_deepgemm or any(
-            header.startswith((b"cutlass/", b"cute/")) for header in headers
+        needs_cutlass = any(
+            header.startswith((b"cutlass/", b"cute/"))
+            for _, header in include_directives(path.read_bytes())
         )
-        if needs_index_deepgemm and self.index_deepgemm is None:
-            self.index_deepgemm = index_deepgemm_includes(root, self.prefix, self.wrapper.parent)
         if path.suffix.lower() in HEADER_SUFFIXES:
             self.wrapper.write_text(
                 f"#include {json.dumps(str(path), ensure_ascii=False)}\n", encoding="utf-8"
@@ -457,16 +438,6 @@ class ClangTidy:
         included = set()
         includes = [f"-I{directory}" for directory in project_include_dirs(root, root / name)]
         options = ["-Wall", "-Wextra", *includes, *self.flags]
-        if needs_index_deepgemm:
-            options.extend(self.index_deepgemm or [])
-            options.extend(
-                (
-                    "-D__CUDACC_VER_MAJOR__=(CUDA_VERSION / 1000)",
-                    "-D__CUDACC_VER_MINOR__=(CUDA_VERSION % 1000 / 10)",
-                    "-include",
-                    "crt/sm_100_rt.h",
-                )
-            )
         if trace:
             options.append("-H")
         for variant in source_flags(name, self.prefix):

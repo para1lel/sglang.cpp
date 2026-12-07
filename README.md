@@ -54,10 +54,9 @@ Inspect effective settings on `GET /server_info` and readiness on `GET /ready`.
 
 ## Build and serve DeepSeek-V4.1-Flash
 
-Build with CUDA 13.4, standalone NCCL, pinned CUTLASS and DeepGEMM archives (`core/deepgemm-index.lua`), and libpng/libjpeg (Python 3 prepares the DeepGEMM header at build time; the installed server is Python-free):
+Build with CUDA 13.4, standalone NCCL, a pinned CUTLASS prefix or archive, and libpng/libjpeg (the installed server is Python-free):
 
 ```bash
-export SGLANG_DEEPGEMM_ARCHIVE=/absolute/path/to/deepgemm-44cba7d28066182852005c59052f035ebc18e211.tar.gz
 bash tools/build.sh --deepseek-v41 --offline \
     --cuda "${CUDA_ROOT:?set CUDA prefix}" \
     --nccl-prefix "${NCCL_ROOT:?set NCCL prefix}" \

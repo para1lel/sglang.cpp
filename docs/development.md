@@ -4,7 +4,7 @@
 
 ## Isolated builds
 
-For host checks, run `bash tools/build.sh` (`--build-dir` reuses a build keyed by checkout, toolchain, and lockfile; `--offline` requires verified `SGLANG_CUTLASS_ARCHIVE` and `SGLANG_DEEPGEMM_ARCHIVE` archives). For a read-only Release build from a private canonical `$snapshot` and `$work` inside locked Pixi:
+For host checks, run `bash tools/build.sh` (`--build-dir` reuses a build keyed by checkout, toolchain, and lockfile; `--offline` requires a verified `SGLANG_CUTLASS_ARCHIVE` archive). For a read-only Release build from a private canonical `$snapshot` and `$work` inside locked Pixi:
 
 ```bash
 export XMAKE_CONFIGDIR="$work/config" XMAKE_GLOBALDIR="$work/global"
@@ -19,7 +19,7 @@ sha256sum "$snapshot/xmake.lua" "$work/build/bin/sglang-server" "$work/build/bin
 
 Keep `bin/` and `packages/` together when installing or relocating artifacts. After applying patches to `$snapshot`, verify added/modified files with `sha256sum --check` and confirm deletions before configuring.
 
-For DeepSeek production builds, compile maintained C++ and CUDA sources with pinned CUTLASS/CuTe and DeepGEMM headers, keep third-party license notices (`share/licenses/`), and qualify from a clean, independent install without runtime Python or external vLLM dependencies. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
+For DeepSeek production builds, compile maintained C++ and CUDA sources with pinned CUTLASS/CuTe headers, keep third-party license notices (`share/licenses/`), and qualify from a clean, independent install without runtime Python or external vLLM dependencies. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
 
 ## Repository constraints
 

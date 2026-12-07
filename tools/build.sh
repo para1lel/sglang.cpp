@@ -15,7 +15,6 @@ usage() {
     echo "Use --gpu to run on the physical device listed by nvidia-smi."
     echo "Add --nvrtc to select the runtime compilation probe for the GPU run."
     echo "Offline DeepSeek builds use --cutlass-prefix or SGLANG_CUTLASS_ARCHIVE."
-    echo "Offline DeepSeek builds also require SGLANG_DEEPGEMM_ARCHIVE."
     echo "Offline Qwen builds use Pixi and a local CUTLASS archive."
 }
 
@@ -84,14 +83,6 @@ if [[ "$deepseek" == y ]]; then
         export SGLANG_CUTLASS_ARCHIVE
     fi
     mkdir -p -- "$work/tmp"
-    if [[ "$offline" == y && ! -f ${SGLANG_DEEPGEMM_ARCHIVE:-} ]]; then
-        echo "Offline DeepSeek builds require SGLANG_DEEPGEMM_ARCHIVE." >&2
-        exit 2
-    fi
-    if [[ -n ${SGLANG_DEEPGEMM_ARCHIVE:-} ]]; then
-        SGLANG_DEEPGEMM_ARCHIVE=$(realpath -e -- "$SGLANG_DEEPGEMM_ARCHIVE")
-        export SGLANG_DEEPGEMM_ARCHIVE
-    fi
     export XMAKE_CONFIGDIR="$work/config" XMAKE_GLOBALDIR="$work/global"
     export XMAKE_TMPDIR="$work/tmp" TMPDIR="$work/tmp" XMAKE_STATS=false
     export CUDA_VISIBLE_DEVICES=''

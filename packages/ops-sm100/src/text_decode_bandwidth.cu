@@ -1,724 +1,489 @@
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/ops/text_types.h"
 #include "sglang/text/decode_proj.h"
+#include "sglang/text/fp8_projection.cuh"
 #include "sglang/text/text_cuda_primitives.cuh"
 #include "sglang/text_ops.h"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <tuple>
-#include <utility>
-
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
-
+#include <tuple>
+#include <utility>
 namespace sglang {
 namespace {
-
 using namespace text_kernel;
-
-constexpr int prefill_gate_tile_rows = 4;
-constexpr int prefill_gate_warps = 4;
-
-__device__ float bf16x2_dot(unsigned int lhs, unsigned int rhs, float sum) {
-    sum = fmaf(__uint_as_float(lhs << 16), __uint_as_float(rhs << 16), sum);
-    return fmaf(__uint_as_float(lhs & 0xffff0000U), __uint_as_float(rhs & 0xffff0000U), sum);
+using Bf16 = __nv_bfloat16;
+using u8 = std::uint8_t;
+using sz = std::size_t;
+constexpr int K = decoder::sm100_hidden_width;
+constexpr int gate_tile = 4;
+constexpr int gate_warps = 4;
+constexpr int draft4_threads = 128;
+constexpr int draft4_rows = 4;
+constexpr int draft4_block_rows = draft4_rows * (draft4_threads / warp_width);
+constexpr int wide_gate_rows = decoder::sm100_verify_packet_rows;
+constexpr int max_gate_rows = decoder::sm100_verify_max_rows;
+constexpr int head_warps = 4;
+constexpr int head_lanes = std::tuple_size_v<decoder::DecodeHeadProjections>;
+constexpr int local_gdn_ch = text_gdn_value_heads / 2;
+static_assert(decoder::sm100_vocabulary_rows % draft4_block_rows == 0 &&
+              K * 127 * 127 <= 2147483647 &&
+              decoder::sm100_vocabulary_rows % (2 * block_warps) == 0);
+__device__ float bf16x2_dot(unsigned l, unsigned r, float s) {
+    s = fmaf(__uint_as_float(l << 16), __uint_as_float(r << 16), s);
+    return fmaf(__uint_as_float(l & 0xffff0000U), __uint_as_float(r & 0xffff0000U), s);
 }
-
 struct Bf16Dot {
     float first = 0.0F;
     float second = 0.0F;
-
-    __device__ void accumulate(uint4 lhs, uint4 rhs) {
-        first = bf16x2_dot(lhs.x, rhs.x, first);
-        second = bf16x2_dot(lhs.y, rhs.y, second);
-        first = bf16x2_dot(lhs.z, rhs.z, first);
-        second = bf16x2_dot(lhs.w, rhs.w, second);
+    __device__ void accumulate(uint4 l, uint4 r) {
+        first = bf16x2_dot(l.z, r.z, bf16x2_dot(l.x, r.x, first));
+        second = bf16x2_dot(l.w, r.w, bf16x2_dot(l.y, r.y, second));
     }
-
     __device__ float sum() const {
         return first + second;
     }
 };
-
-__device__ void accumulate_bf16_pair(Bf16Dot& dot, uint2 weight, uint2 input) {
-    asm("{ .reg .b64 sums, left, right;\n"
-        "mov.b64 sums, {%0,%1};\n"
-        "mov.b64 left, {%2,%3};\n"
-        "mov.b64 right, {%4,%5};\n"
-        "fma.rn.f32x2 sums, left, right, sums;\n"
-        "mov.b64 left, {%6,%7};\n"
-        "mov.b64 right, {%8,%9};\n"
-        "fma.rn.f32x2 sums, left, right, sums;\n"
-        "mov.b64 {%0,%1}, sums; }"
-        : "+f"(dot.first), "+f"(dot.second)
-        : "r"(weight.x << 16), "r"(weight.y << 16), "r"(input.x << 16), "r"(input.y << 16),
-          "r"(weight.x & 0xffff0000U), "r"(weight.y & 0xffff0000U), "r"(input.x & 0xffff0000U),
-          "r"(input.y & 0xffff0000U));
-}
-
-__device__ void accumulate_packed_gate(Bf16Dot& dot, uint4 weight, uint4 input) {
-    accumulate_bf16_pair(dot, make_uint2(weight.x, weight.y), make_uint2(input.x, input.y));
-    accumulate_bf16_pair(dot, make_uint2(weight.z, weight.w), make_uint2(input.z, input.w));
-}
-
 struct GdnGateWeights {
-    const __nv_bfloat16* b;
-    const __nv_bfloat16* a;
+    const Bf16* b;
+    const Bf16* a;
 };
-
-template <int Channels, bool FullTile>
-__global__ void bf16_gdn_prefill_gates(GdnGateWeights weights, const __nv_bfloat16* input, int rows,
-                                       __nv_bfloat16* output_b, __nv_bfloat16* output_a) {
-    constexpr int width = decoder::sm100_hidden_width;
-    const auto lane = threadIdx.x % warp_width;
-    const auto channel = (blockIdx.x * prefill_gate_warps) + (threadIdx.x / warp_width);
-    const auto weight_offset = static_cast<std::size_t>(channel) * width;
-    const auto* weight_b = weights.b + weight_offset;
-    const auto* weight_a = weights.a + weight_offset;
-    const auto first_row = static_cast<int>(blockIdx.y * prefill_gate_tile_rows);
-    Bf16Dot dots_b[prefill_gate_tile_rows];
-    Bf16Dot dots_a[prefill_gate_tile_rows];
-    const int tile_rows =
-        FullTile ? prefill_gate_tile_rows : min(prefill_gate_tile_rows, rows - first_row);
-#pragma unroll 4
-    for (auto col = lane * 8; col < width; col += warp_width * 8) {
-        const uint4 packed_b = load_128(weight_b + col);
-        const uint4 packed_a = load_128(weight_a + col);
-#pragma unroll
-        for (int item = 0; item < prefill_gate_tile_rows; ++item) {
-            if (!FullTile && item >= tile_rows) {
-                break;
-            }
-            const auto offset = static_cast<std::ptrdiff_t>(first_row + item) * width;
-            const uint4 packed_input = load_128(input + offset + col);
-            accumulate_packed_gate(dots_b[item], packed_b, packed_input);
-            accumulate_packed_gate(dots_a[item], packed_a, packed_input);
-        }
-    }
-#pragma unroll
-    for (int item = 0; item < prefill_gate_tile_rows; ++item) {
-        if (!FullTile && item >= tile_rows) {
-            break;
-        }
-        const float result_b = warp_sum(dots_b[item].sum());
-        const float result_a = warp_sum(dots_a[item].sum());
-        if (lane == 0) {
-            const auto offset = ((first_row + item) * Channels) + channel;
-            output_b[offset] = __float2bfloat16_rn(result_b);
-            output_a[offset] = __float2bfloat16_rn(result_a);
-        }
-    }
-}
-
-__device__ uint4 load_streaming_128(const void* address) {
-    uint4 bits;
-    const auto global = __cvta_generic_to_global(address);
-    asm("ld.global.cs.v4.b32 {%0, %1, %2, %3}, [%4];"
-        : "=r"(bits.x), "=r"(bits.y), "=r"(bits.z), "=r"(bits.w)
-        : "l"(global)
-        : "memory");
-    return bits;
-}
-
-__device__ void quantize_draft_head_row(const __nv_bfloat16* source, std::uint8_t* values,
-                                        float* maximum_out, int lane) {
-    constexpr int width = decoder::sm100_hidden_width;
-    auto* destination = reinterpret_cast<std::int8_t*>(values);
-    float maximum = 0;
-    bool invalid = false;
-    for (int column = lane; column < width; column += warp_width) {
-        const float value = __bfloat162float(source[column]);
-        invalid = invalid || !isfinite(value);
-        maximum = fmaxf(maximum, fabsf(value));
-    }
-    invalid = (__any_sync(warp_mask, static_cast<int>(invalid)) != 0);
-    maximum = __shfl_sync(warp_mask, warp_max(maximum), 0);
-    const bool use_inverse = maximum >= 0x1p-120F && maximum <= 0x1p120F;
-    const float inverse = use_inverse ? 127.0F / maximum : 0;
-    for (int column = lane; column < width; column += warp_width) {
-        int quantized = 0;
-        if (!invalid && maximum != 0) {
-            const float value = __bfloat162float(source[column]);
-            const float scaled = use_inverse ? value * inverse : 127.0F * (value / maximum);
-            quantized = __float2int_rn(scaled);
-        }
-        destination[column] = static_cast<std::int8_t>(quantized);
-    }
-    if (lane == 0) {
-        *maximum_out = invalid ? CUDART_NAN_F : maximum;
-    }
-}
-
-__global__ void quantize_draft_head_rows(const __nv_bfloat16* input, int rows, std::uint8_t* values,
-                                         float* maxima) {
-    const auto row =
-        static_cast<int>((blockIdx.x * (blockDim.x / warp_width)) + (threadIdx.x / warp_width));
-    if (row < rows) {
-        const auto offset = static_cast<std::size_t>(row) * decoder::sm100_hidden_width;
-        quantize_draft_head_row(input + offset, values + offset, maxima + row,
-                                static_cast<int>(threadIdx.x % warp_width));
-    }
-}
-
 template <int Count> struct DraftHeadArguments {
     decoder::DraftInt8Projection rows[Count];
 };
-
-template <int Count>
-__global__ void quantize_draft_head_batch(const __grid_constant__ DraftHeadArguments<Count> args) {
-    const auto& row = args.rows[threadIdx.x / warp_width];
-    quantize_draft_head_row(row.input, row.values, row.maximum,
-                            static_cast<int>(threadIdx.x % warp_width));
-}
-
-__device__ int dot_signed_bytes(uint4 weight, uint4 input, int sum) {
-    sum = __dp4a(static_cast<int>(weight.x), static_cast<int>(input.x), sum);
-    sum = __dp4a(static_cast<int>(weight.y), static_cast<int>(input.y), sum);
-    sum = __dp4a(static_cast<int>(weight.z), static_cast<int>(input.z), sum);
-    return __dp4a(static_cast<int>(weight.w), static_cast<int>(input.w), sum);
-}
-
-__device__ __nv_bfloat16 draft_head_logit(int sum, float weight_maximum, float input_maximum) {
-    constexpr int quantization_denominator = 127 * 127;
-    return __double2bfloat16(static_cast<double>(sum) * weight_maximum * input_maximum /
-                             quantization_denominator);
-}
-
-__global__ void draft_head_int8_kernel(const std::uint8_t* weights, const float* weight_maxima,
-                                       const std::uint8_t* input, const float* input_maximum,
-                                       __nv_bfloat16* output) {
-    constexpr int width = decoder::sm100_hidden_width;
-    static_assert(width * 127 * 127 <= 2147483647);
-    static_assert(decoder::sm100_vocabulary_rows % (2 * block_warps) == 0);
-    const auto lane = threadIdx.x % warp_width;
-    const auto row = 2 * ((blockIdx.x * block_warps) + (threadIdx.x / warp_width));
-    const auto* weight = weights + (static_cast<std::size_t>(row) * width);
-    int first = 0;
-    int second = 0;
-    for (auto column = lane * 16; column < width; column += warp_width * 16) {
-        const auto vector = load_128(input + column);
-        first = dot_signed_bytes(load_streaming_128(weight + column), vector, first);
-        second = dot_signed_bytes(load_streaming_128(weight + width + column), vector, second);
-    }
-    first = static_cast<int>(__reduce_add_sync(warp_mask, first));
-    second = static_cast<int>(__reduce_add_sync(warp_mask, second));
-    if (lane == 0) {
-        const float maximum = *input_maximum;
-        output[row] = draft_head_logit(first, weight_maxima[row], maximum);
-        output[row + 1] = draft_head_logit(second, weight_maxima[row + 1], maximum);
-    }
-}
-
-template <int Count>
-__global__ void
-draft_head_int8_batch_kernel(const std::uint8_t* weights, const float* weight_maxima,
-                             const __grid_constant__ DraftHeadArguments<Count> args) {
-    constexpr int width = decoder::sm100_hidden_width;
-    const auto lane = threadIdx.x % warp_width;
-    const auto row = 2 * ((blockIdx.x * block_warps) + (threadIdx.x / warp_width));
-    const auto* weight = weights + (static_cast<std::size_t>(row) * width);
-    int first[Count]{};
-    int second[Count]{};
-    for (auto column = lane * 16; column < width; column += warp_width * 16) {
-        const auto lhs = load_streaming_128(weight + column);
-        const auto rhs = load_streaming_128(weight + width + column);
-#pragma unroll
-        for (int index = 0; index < Count; ++index) {
-            const auto input = load_128(args.rows[index].values + column);
-            first[index] = dot_signed_bytes(lhs, input, first[index]);
-            second[index] = dot_signed_bytes(rhs, input, second[index]);
-        }
-    }
-#pragma unroll
-    for (int index = 0; index < Count; ++index) {
-        const auto sum_first = static_cast<int>(__reduce_add_sync(warp_mask, first[index]));
-        const auto sum_second = static_cast<int>(__reduce_add_sync(warp_mask, second[index]));
-        if (lane == 0) {
-            const auto& projection = args.rows[index];
-            const float maximum = *projection.maximum;
-            projection.output[row] = draft_head_logit(sum_first, weight_maxima[row], maximum);
-            projection.output[row + 1] =
-                draft_head_logit(sum_second, weight_maxima[row + 1], maximum);
-        }
-    }
-}
-
-constexpr int draft_four_lane_threads = 128;
-constexpr int draft_four_lane_rows_per_warp = 4;
-constexpr int draft_four_lane_rows_per_block =
-    draft_four_lane_rows_per_warp * (draft_four_lane_threads / warp_width);
-static_assert(decoder::sm100_vocabulary_rows % draft_four_lane_rows_per_block == 0);
-
-__global__ __launch_bounds__(draft_four_lane_threads) void draft_head_int8_four_lane_kernel(
-    const std::uint8_t* weights, const float* maxima,
-    const __grid_constant__ DraftHeadArguments<4> projection) {
-    constexpr int width = decoder::sm100_hidden_width;
-    constexpr int rows = draft_four_lane_rows_per_warp;
-    const auto lane = threadIdx.x % warp_width;
-    const auto token =
-        rows * ((blockIdx.x * (draft_four_lane_threads / warp_width)) + (threadIdx.x / warp_width));
-    const auto* weight = weights + (static_cast<std::size_t>(token) * width);
-    int accumulators[4][rows]{};
-    for (auto column = lane * 16; column < width; column += warp_width * 16) {
-        uint4 input[4];
-#pragma unroll
-        for (int index = 0; index < 4; ++index) {
-            input[index] = *reinterpret_cast<const uint4*>(projection.rows[index].values + column);
-        }
-#pragma unroll
-        for (int row = 0; row < rows; ++row) {
-            const auto offset = static_cast<std::size_t>(row) * width;
-            const auto item = load_streaming_128(weight + offset + column);
-#pragma unroll
-            for (int index = 0; index < 4; ++index) {
-                accumulators[index][row] =
-                    dot_signed_bytes(item, input[index], accumulators[index][row]);
-            }
-        }
-    }
-#pragma unroll
-    for (int row = 0; row < rows; ++row) {
-#pragma unroll
-        for (int index = 0; index < 4; ++index) {
-            const auto sum =
-                static_cast<int>(__reduce_add_sync(warp_mask, accumulators[index][row]));
-            if (lane == 0) {
-                const auto& r = projection.rows[index];
-                r.output[token + row] = draft_head_logit(sum, maxima[token + row], *r.maximum);
-            }
-        }
-    }
-}
-
-template <std::size_t... Indices>
-cudaError_t launch_draft_head_batch([[maybe_unused]] std::index_sequence<Indices...> indices,
-                                    const std::uint8_t* weights, const float* weight_maxima,
-                                    const decoder::DraftInt8Projection* rows, cudaStream_t stream,
-                                    int vocabulary_rows) {
-    constexpr int Count = sizeof...(Indices);
-    DraftHeadArguments<Count> batch{.rows = {rows[Indices]...}};
-    quantize_draft_head_batch<Count><<<1, Count * warp_width, 0, stream>>>(batch);
-    const auto status = cudaGetLastError();
-    if (status != cudaSuccess) {
-        return status;
-    }
-    void* score[] = {static_cast<void*>(&weights), static_cast<void*>(&weight_maxima), &batch};
-    if constexpr (Count == 4) {
-        return cudaLaunchKernel(draft_head_int8_four_lane_kernel,
-                                vocabulary_rows / draft_four_lane_rows_per_block,
-                                draft_four_lane_threads, score, 0, stream);
-    } else {
-        return cudaLaunchKernel(draft_head_int8_batch_kernel<Count>,
-                                vocabulary_rows / (2 * block_warps), block_threads, score, 0,
-                                stream);
-    }
-}
-
-template <int Channels>
-__global__ void bf16_gdn_gates_kernel(GdnGateWeights weights, const __nv_bfloat16* input,
-                                      __nv_bfloat16* output_b, __nv_bfloat16* output_a) {
-    const bool gate_b = blockIdx.x < Channels;
-    const auto row = blockIdx.x % Channels;
-    const auto offset = static_cast<std::size_t>(row) * decoder::sm100_hidden_width;
-    const auto* weight = (gate_b ? weights.b : weights.a) + offset;
-    Bf16Dot dot;
-#pragma unroll 4
-    for (auto col = threadIdx.x * 8; col < decoder::sm100_hidden_width; col += warp_width * 8) {
-        dot.accumulate(load_128(weight + col), load_128(input + col));
-    }
-    const auto result = warp_sum(dot.sum());
-    if (threadIdx.x == 0) {
-        (gate_b ? output_b : output_a)[row] = __float2bfloat16_rn(result);
-    }
-}
-
-constexpr int wide_gdn_gate_rows = decoder::sm100_verify_packet_rows;
-constexpr int max_gdn_gate_rows = decoder::sm100_verify_max_rows;
-
-template <int capacity> struct VerifyGdnGateArguments {
-    decoder::VerifyGdnGateRow rows[capacity];
+template <int Cap> struct VerifyGdnGateArguments {
+    decoder::VerifyGdnGateRow rows[Cap];
     int count;
 };
-
-template <int capacity, int Channels>
-__global__ void
-bf16_gdn_verify_gates(GdnGateWeights weights,
-                      const __grid_constant__ VerifyGdnGateArguments<capacity> args) {
-    constexpr int packs = decoder::sm100_hidden_width / 8;
-    __shared__ uint4 row_weight[packs];
-    const bool gate_b = blockIdx.x < Channels;
-    const auto channel = blockIdx.x % Channels;
-    const auto offset = static_cast<std::size_t>(channel) * decoder::sm100_hidden_width;
-    const auto* weight = (gate_b ? weights.b : weights.a) + offset;
-    for (std::size_t pack = threadIdx.x; pack < packs; pack += blockDim.x) {
-        row_weight[pack] = load_128(weight + (pack * 8));
-    }
-    __syncthreads();
+template <int Count> struct HeadBatchArguments {
+    TextBf16Projection projections[Count];
+};
+__device__ void acc_bf16_pair(Bf16Dot& d, uint2 w, uint2 x) {
+    asm("{ .reg .b64 sums, l, r;\nmov.b64 sums, {%0,%1};\n"
+        "mov.b64 l, {%2,%3};\nmov.b64 r, {%4,%5};\nfma.rn.f32x2 sums, l, r, sums;\n"
+        "mov.b64 l, {%6,%7};\nmov.b64 r, {%8,%9};\nfma.rn.f32x2 sums, l, r, sums;\n"
+        "mov.b64 {%0,%1}, sums; }"
+        : "+f"(d.first), "+f"(d.second)
+        : "r"(w.x << 16), "r"(w.y << 16), "r"(x.x << 16), "r"(x.y << 16), "r"(w.x & 0xffff0000U),
+          "r"(w.y & 0xffff0000U), "r"(x.x & 0xffff0000U), "r"(x.y & 0xffff0000U));
+}
+__device__ void acc_packed_gate(Bf16Dot& d, uint4 w, uint4 x) {
+    acc_bf16_pair(d, make_uint2(w.x, w.y), make_uint2(x.x, x.y));
+    acc_bf16_pair(d, make_uint2(w.z, w.w), make_uint2(x.z, x.w));
+}
+template <int Ch, bool FullTile>
+__global__ void bf16_gdn_prefill_gates(GdnGateWeights w, const Bf16* input, int rows, Bf16* ob,
+                                       Bf16* oa) {
     const auto lane = threadIdx.x % warp_width;
-    const auto row_index = (blockIdx.y * (blockDim.x / warp_width)) + (threadIdx.x / warp_width);
-    if constexpr (capacity > wide_gdn_gate_rows) {
-        if (row_index >= static_cast<unsigned int>(args.count)) {
-            return;
+    const auto ch = (blockIdx.x * gate_warps) + (threadIdx.x / warp_width);
+    const auto woff = static_cast<sz>(ch) * K;
+    const auto r0 = static_cast<int>(blockIdx.y * gate_tile);
+    Bf16Dot db[gate_tile];
+    Bf16Dot da[gate_tile];
+    const int n = FullTile ? gate_tile : min(gate_tile, rows - r0);
+#pragma unroll 4
+    for (auto c = lane * 8; c < K; c += warp_width * 8) {
+        const uint4 wb = load_128(w.b + woff + c);
+        const uint4 wa = load_128(w.a + woff + c);
+#pragma unroll
+        for (int i = 0; i < gate_tile; ++i) {
+            if (!FullTile && i >= n)
+                break;
+            const uint4 x = load_128(input + (static_cast<std::ptrdiff_t>(r0 + i) * K) + c);
+            acc_packed_gate(db[i], wb, x);
+            acc_packed_gate(da[i], wa, x);
         }
     }
-    const auto row = args.rows[row_index];
+#pragma unroll
+    for (int i = 0; i < gate_tile; ++i) {
+        if (!FullTile && i >= n)
+            break;
+        const float rb = warp_sum(db[i].sum());
+        const float ra = warp_sum(da[i].sum());
+        if (lane == 0) {
+            const auto off = ((r0 + i) * Ch) + ch;
+            ob[off] = __float2bfloat16_rn(rb);
+            oa[off] = __float2bfloat16_rn(ra);
+        }
+    }
+}
+__device__ void quantize_draft_head_row(const Bf16* src, u8* vals, float* max_out, int lane) {
+    auto* dst = reinterpret_cast<std::int8_t*>(vals);
+    float mx = 0;
+    bool inv = false;
+    for (int c = lane; c < K; c += warp_width) {
+        const float v = __bfloat162float(src[c]);
+        inv = inv || !isfinite(v);
+        mx = fmaxf(mx, fabsf(v));
+    }
+    inv = __any_sync(warp_mask, static_cast<int>(inv)) != 0;
+    mx = __shfl_sync(warp_mask, warp_max(mx), 0);
+    const bool safe = mx >= 0x1p-120F && mx <= 0x1p120F;
+    const float inv_mx = safe ? 127.0F / mx : 0;
+    for (int c = lane; c < K; c += warp_width) {
+        int q = 0;
+        if (!inv && mx != 0) {
+            const float v = __bfloat162float(src[c]);
+            q = __float2int_rn(safe ? v * inv_mx : 127.0F * (v / mx));
+        }
+        dst[c] = static_cast<std::int8_t>(q);
+    }
+    if (lane == 0)
+        *max_out = inv ? CUDART_NAN_F : mx;
+}
+__global__ void quantize_draft_head_rows(const Bf16* in, int rows, u8* vals, float* maxima) {
+    const auto r =
+        static_cast<int>((blockIdx.x * (blockDim.x / warp_width)) + (threadIdx.x / warp_width));
+    if (r < rows) {
+        const auto off = static_cast<sz>(r) * K;
+        quantize_draft_head_row(in + off, vals + off, maxima + r,
+                                static_cast<int>(threadIdx.x % warp_width));
+    }
+}
+template <int Count>
+__global__ void quantize_draft_head_batch(const __grid_constant__ DraftHeadArguments<Count> args) {
+    const auto& r = args.rows[threadIdx.x / warp_width];
+    quantize_draft_head_row(r.input, r.values, r.maximum,
+                            static_cast<int>(threadIdx.x % warp_width));
+}
+__device__ int dot_signed_bytes(uint4 w, uint4 x, int s) {
+    s = __dp4a(static_cast<int>(w.x), static_cast<int>(x.x), s);
+    s = __dp4a(static_cast<int>(w.y), static_cast<int>(x.y), s);
+    s = __dp4a(static_cast<int>(w.z), static_cast<int>(x.z), s);
+    return __dp4a(static_cast<int>(w.w), static_cast<int>(x.w), s);
+}
+__device__ Bf16 draft_head_logit(int sum, float wm, float xm) {
+    return __double2bfloat16(static_cast<double>(sum) * wm * xm / (127 * 127));
+}
+template <int Count>
+__global__ void
+draft_head_int8_batch_kernel(const u8* weights, const float* wmax,
+                             const __grid_constant__ DraftHeadArguments<Count> args) {
+    const auto lane = threadIdx.x % warp_width;
+    const auto row = 2 * ((blockIdx.x * block_warps) + (threadIdx.x / warp_width));
+    const auto* w = weights + (static_cast<sz>(row) * K);
+    int s0[Count]{};
+    int s1[Count]{};
+    for (auto c = lane * 16; c < K; c += warp_width * 16) {
+        const auto l = fp8_projection::load_fp8_weight(w + c);
+        const auto r = fp8_projection::load_fp8_weight(w + K + c);
+#pragma unroll
+        for (int i = 0; i < Count; ++i) {
+            const auto x = load_128(args.rows[i].values + c);
+            s0[i] = dot_signed_bytes(l, x, s0[i]);
+            s1[i] = dot_signed_bytes(r, x, s1[i]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        const auto a = static_cast<int>(__reduce_add_sync(warp_mask, s0[i]));
+        const auto b = static_cast<int>(__reduce_add_sync(warp_mask, s1[i]));
+        if (lane == 0) {
+            const auto& p = args.rows[i];
+            const float mx = *p.maximum;
+            p.output[row] = draft_head_logit(a, wmax[row], mx);
+            p.output[row + 1] = draft_head_logit(b, wmax[row + 1], mx);
+        }
+    }
+}
+__global__ __launch_bounds__(draft4_threads) void draft_head_int8_four_lane_kernel(
+    const u8* weights, const float* maxima, const __grid_constant__ DraftHeadArguments<4> proj) {
+    const auto lane = threadIdx.x % warp_width;
+    const auto tok =
+        draft4_rows * ((blockIdx.x * (draft4_threads / warp_width)) + (threadIdx.x / warp_width));
+    const auto* w = weights + (static_cast<sz>(tok) * K);
+    int acc[4][draft4_rows]{};
+    for (auto c = lane * 16; c < K; c += warp_width * 16) {
+        uint4 in[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            in[i] = *reinterpret_cast<const uint4*>(proj.rows[i].values + c);
+#pragma unroll
+        for (int r = 0; r < draft4_rows; ++r) {
+            const auto item = fp8_projection::load_fp8_weight(w + (static_cast<sz>(r) * K) + c);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                acc[i][r] = dot_signed_bytes(item, in[i], acc[i][r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < draft4_rows; ++r) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto sum = static_cast<int>(__reduce_add_sync(warp_mask, acc[i][r]));
+            if (lane == 0)
+                proj.rows[i].output[tok + r] =
+                    draft_head_logit(sum, maxima[tok + r], *proj.rows[i].maximum);
+        }
+    }
+}
+template <int Count>
+cudaError_t launch_draft_head_batch(const u8* weights, const float* wmax,
+                                    const decoder::DraftInt8Projection* rows, cudaStream_t stream,
+                                    int vocab) {
+    DraftHeadArguments<Count> batch{};
+    std::copy_n(rows, Count, batch.rows);
+    quantize_draft_head_batch<Count><<<1, Count * warp_width, 0, stream>>>(batch);
+    if (const auto s = cudaGetLastError(); s != cudaSuccess)
+        return s;
+    if constexpr (Count == 4)
+        draft_head_int8_four_lane_kernel<<<vocab / draft4_block_rows, draft4_threads, 0, stream>>>(
+            weights, wmax, batch);
+    else
+        draft_head_int8_batch_kernel<Count>
+            <<<vocab / (2 * block_warps), block_threads, 0, stream>>>(weights, wmax, batch);
+    return cudaGetLastError();
+}
+template <int Ch>
+__global__ void bf16_gdn_gates_kernel(GdnGateWeights w, const Bf16* in, Bf16* ob, Bf16* oa) {
+    const bool gb = blockIdx.x < Ch;
+    const auto row = blockIdx.x % Ch;
+    const auto* wp = (gb ? w.b : w.a) + (static_cast<sz>(row) * K);
     Bf16Dot dot;
 #pragma unroll 4
-    for (auto pack = lane; pack < packs; pack += warp_width) {
-        accumulate_packed_gate(dot, row_weight[pack], load_128(row.input + pack * 8));
-    }
-    const float result = warp_sum(dot.sum());
-    if (lane == 0) {
-        (gate_b ? row.output_b : row.output_a)[channel] = __float2bfloat16_rn(result);
-    }
+    for (auto c = threadIdx.x * 8; c < K; c += warp_width * 8)
+        dot.accumulate(load_128(wp + c), load_128(in + c));
+    const auto res = warp_sum(dot.sum());
+    if (threadIdx.x == 0)
+        (gb ? ob : oa)[row] = __float2bfloat16_rn(res);
 }
-
-struct LmHeadInputs {
-    const __nv_bfloat16* weight;
-    const __nv_bfloat16* input;
-};
-
-__global__ void bf16_lm_head_pair_kernel(LmHeadInputs inputs, int rows, __nv_bfloat16* output) {
+template <int Cap, int Ch>
+__global__ void bf16_gdn_verify_gates(GdnGateWeights w,
+                                      const __grid_constant__ VerifyGdnGateArguments<Cap> args) {
+    constexpr int packs = K / 8;
+    __shared__ uint4 rw[packs];
+    const bool gb = blockIdx.x < Ch;
+    const auto ch = blockIdx.x % Ch;
+    const auto* wp = (gb ? w.b : w.a) + (static_cast<sz>(ch) * K);
+    for (sz p = threadIdx.x; p < packs; p += blockDim.x)
+        rw[p] = load_128(wp + (p * 8));
+    __syncthreads();
     const auto lane = threadIdx.x % warp_width;
-    const auto row =
-        static_cast<int>(2 * ((blockIdx.x * block_warps) + (threadIdx.x / warp_width)));
-    if (row >= rows) {
-        return;
-    }
-    constexpr auto width = decoder::sm100_hidden_width;
-    const auto* weights = inputs.weight + (static_cast<std::size_t>(row) * width);
-    Bf16Dot first;
-    Bf16Dot second;
-#pragma unroll 2
-    for (auto col = lane * 8; col < width; col += warp_width * 8) {
-        const auto vector = load_128(inputs.input + col);
-        first.accumulate(load_streaming_128(weights + col), vector);
-        second.accumulate(load_streaming_128(weights + width + col), vector);
-    }
-    const auto first_result = warp_sum(first.sum());
-    const auto second_result = warp_sum(second.sum());
-    if (lane == 0) {
-        output[row] = __float2bfloat16_rn(first_result);
-        output[row + 1] = __float2bfloat16_rn(second_result);
-    }
+    const auto ri = (blockIdx.y * (blockDim.x / warp_width)) + (threadIdx.x / warp_width);
+    if constexpr (Cap > wide_gate_rows)
+        if (ri >= static_cast<unsigned>(args.count))
+            return;
+    const auto row = args.rows[ri];
+    Bf16Dot dot;
+#pragma unroll 4
+    for (auto p = lane; p < packs; p += warp_width)
+        acc_packed_gate(dot, rw[p], load_128(row.input + (p * 8)));
+    const float res = warp_sum(dot.sum());
+    if (lane == 0)
+        (gb ? row.output_b : row.output_a)[ch] = __float2bfloat16_rn(res);
 }
-
-constexpr int head_batch_warps = 4;
-constexpr int head_batch_lanes = std::tuple_size_v<decoder::DecodeHeadProjections>;
-
-struct HeadBatchArguments {
-    TextBf16Projection projections[head_batch_lanes];
-};
-
-__global__ void bf16_lm_head_batch_kernel(const __nv_bfloat16* weight, int rows,
-                                          const __grid_constant__ HeadBatchArguments arguments) {
+template <int Count, int Warps>
+__global__ void bf16_lm_head_kernel(const Bf16* weight, int rows,
+                                    const __grid_constant__ HeadBatchArguments<Count> args) {
     const auto lane = threadIdx.x % warp_width;
-    const auto row =
-        static_cast<int>(2 * ((blockIdx.x * head_batch_warps) + (threadIdx.x / warp_width)));
-    if (row >= rows) {
+    const auto row = static_cast<int>(2 * ((blockIdx.x * Warps) + (threadIdx.x / warp_width)));
+    if (row >= rows)
         return;
-    }
-    constexpr int width = decoder::sm100_hidden_width;
-    const auto* weights = weight + (static_cast<std::size_t>(row) * width);
-    Bf16Dot dots[2][head_batch_lanes];
+    const auto* w = weight + (static_cast<sz>(row) * K);
+    Bf16Dot dots[2][Count];
 #pragma unroll 2
-    for (auto column = lane * 8; column < width; column += warp_width * 8) {
-        const auto first = load_streaming_128(weights + column);
-        const auto second = load_streaming_128(weights + width + column);
+    for (auto c = lane * 8; c < K; c += warp_width * 8) {
+        const auto w0 = fp8_projection::load_fp8_weight(w + c);
+        const auto w1 = fp8_projection::load_fp8_weight(w + K + c);
 #pragma unroll
-        for (int request = 0; request < head_batch_lanes; ++request) {
-            const auto input = load_128(arguments.projections[request].input + column);
-            dots[0][request].accumulate(first, input);
-            dots[1][request].accumulate(second, input);
+        for (int i = 0; i < Count; ++i) {
+            const auto x = load_128(args.projections[i].input + c);
+            dots[0][i].accumulate(w0, x);
+            dots[1][i].accumulate(w1, x);
         }
     }
 #pragma unroll
-    for (int offset = 0; offset < 2; ++offset) {
+    for (int off = 0; off < 2; ++off) {
 #pragma unroll
-        for (int request = 0; request < head_batch_lanes; ++request) {
-            const auto value = warp_sum(dots[offset][request].sum());
-            if (lane == 0) {
-                arguments.projections[request].output[row + offset] = __float2bfloat16_rn(value);
-            }
+        for (int i = 0; i < Count; ++i) {
+            const auto v = warp_sum(dots[off][i].sum());
+            if (lane == 0)
+                args.projections[i].output[row + off] = __float2bfloat16_rn(v);
         }
     }
 }
-
-__global__ void quantize_fp8_warp(const __nv_bfloat16* input, TextFp8Activation output) {
+__global__ void quantize_fp8_warp(const Bf16* input, TextFp8Activation output) {
     static_assert(text_fp8_group_size == warp_width * 4);
     const auto lane = threadIdx.x;
-    const auto index = (static_cast<std::size_t>(blockIdx.x) * warp_width) + lane;
-    const auto bits = reinterpret_cast<const uint2*>(input)[index];
-    const float first = __uint_as_float(bits.x << 16);
-    const float second = __uint_as_float(bits.x & 0xffff0000U);
-    const float third = __uint_as_float(bits.y << 16);
-    const float fourth = __uint_as_float(bits.y & 0xffff0000U);
-    const float maximum =
-        warp_max(fmaxf(fmaxf(fabsf(first), fabsf(second)), fmaxf(fabsf(third), fabsf(fourth))));
-    float reciprocal = 0.0F;
+    const auto idx = (static_cast<sz>(blockIdx.x) * warp_width) + lane;
+    const auto b = reinterpret_cast<const uint2*>(input)[idx];
+    const float v0 = __uint_as_float(b.x << 16);
+    const float v1 = __uint_as_float(b.x & 0xffff0000U);
+    const float v2 = __uint_as_float(b.y << 16);
+    const float v3 = __uint_as_float(b.y & 0xffff0000U);
+    const float mx = warp_max(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+    float recip = 0.0F;
     if (lane == 0) {
-        const float scale = __fdiv_rn(fmaxf(maximum, quant_epsilon), fp8_max);
-        output.scales[blockIdx.x] = scale;
-        reciprocal = __fdiv_rn(1.0F, scale);
+        const float sc = __fdiv_rn(fmaxf(mx, quant_epsilon), fp8_max);
+        output.scales[blockIdx.x] = sc;
+        recip = __fdiv_rn(1.0F, sc);
     }
-    reciprocal = __shfl_sync(warp_mask, reciprocal, 0);
-    const auto lower = __nv_cvt_float2_to_fp8x2(
-        make_float2(first * reciprocal, second * reciprocal), __NV_SATFINITE, __NV_E4M3);
-    const auto upper = __nv_cvt_float2_to_fp8x2(
-        make_float2(third * reciprocal, fourth * reciprocal), __NV_SATFINITE, __NV_E4M3);
-    reinterpret_cast<std::uint32_t*>(output.values)[index] =
-        lower | (static_cast<std::uint32_t>(upper) << 16);
+    recip = __shfl_sync(warp_mask, recip, 0);
+    const auto lo =
+        __nv_cvt_float2_to_fp8x2(make_float2(v0 * recip, v1 * recip), __NV_SATFINITE, __NV_E4M3);
+    const auto hi =
+        __nv_cvt_float2_to_fp8x2(make_float2(v2 * recip, v3 * recip), __NV_SATFINITE, __NV_E4M3);
+    reinterpret_cast<std::uint32_t*>(output.values)[idx] =
+        lo | (static_cast<std::uint32_t>(hi) << 16);
 }
-
-constexpr int local_gdn_gate_channels = text_gdn_value_heads / 2;
-
-template <int Channels>
-cudaError_t decode_bf16_gdn_gates_impl(const __nv_bfloat16* weight_b, const __nv_bfloat16* weight_a,
-                                       const __nv_bfloat16* input, int rows, int width,
-                                       __nv_bfloat16* output_b, __nv_bfloat16* output_a,
-                                       cudaStream_t stream) {
-    if (!weight_b || !weight_a || !input || !output_b || !output_a || rows <= 0 || width <= 0) {
+template <int Ch>
+cudaError_t decode_bf16_gdn_gates_impl(const Bf16* wb, const Bf16* wa, const Bf16* in, int rows,
+                                       int width, Bf16* ob, Bf16* oa, cudaStream_t st) {
+    if (!wb || !wa || !in || !ob || !oa || rows <= 0 || width <= 0)
         return cudaErrorInvalidValue;
+    if (rows != Ch || width != K || !aligned(wb, 16) || !aligned(wa, 16) || !aligned(in, 16)) {
+        const auto s = text_bf16_gemv(wb, in, rows, width, ob, st);
+        return s == cudaSuccess ? text_bf16_gemv(wa, in, rows, width, oa, st) : s;
     }
-    if (rows != Channels || width != decoder::sm100_hidden_width || !aligned(weight_b, 16) ||
-        !aligned(weight_a, 16) || !aligned(input, 16)) {
-        const auto status = text_bf16_gemv(weight_b, input, rows, width, output_b, stream);
-        if (status != cudaSuccess) {
-            return status;
-        }
-        return text_bf16_gemv(weight_a, input, rows, width, output_a, stream);
-    }
-    GdnGateWeights weights{.b = weight_b, .a = weight_a};
-    bf16_gdn_gates_kernel<Channels>
-        <<<2 * Channels, warp_width, 0, stream>>>(weights, input, output_b, output_a);
+    bf16_gdn_gates_kernel<Ch><<<2 * Ch, warp_width, 0, st>>>({wb, wa}, in, ob, oa);
     return cudaGetLastError();
 }
-
-template <int Channels>
-std::optional<cudaError_t>
-try_prefill_bf16_gdn_gates_impl(const __nv_bfloat16* weight_b, const __nv_bfloat16* weight_a,
-                                const __nv_bfloat16* input, int rows, __nv_bfloat16* output_b,
-                                __nv_bfloat16* output_a, cudaStream_t stream) {
-    if (rows < 16 || rows > 65535 || !weight_b || !weight_a || !input || !output_b || !output_a ||
-        !aligned(weight_b, 16) || !aligned(weight_a, 16) || !aligned(input, 16)) {
+template <int Ch>
+std::optional<cudaError_t> try_prefill_bf16_gdn_gates_impl(const Bf16* wb, const Bf16* wa,
+                                                           const Bf16* in, int rows, Bf16* ob,
+                                                           Bf16* oa, cudaStream_t st) {
+    if (rows < 16 || rows > 65535 || !wb || !wa || !in || !ob || !oa || !aligned(wb, 16) ||
+        !aligned(wa, 16) || !aligned(in, 16))
         return std::nullopt;
-    }
-    GdnGateWeights weights{.b = weight_b, .a = weight_a};
-    void* args[] = {
-        &weights,
-        static_cast<void*>(&input),
-        &rows,
-        static_cast<void*>(&output_b),
-        static_cast<void*>(&output_a),
-    };
-    static_assert(Channels % prefill_gate_warps == 0);
-    const dim3 grid(Channels / prefill_gate_warps, divide_up(rows, prefill_gate_tile_rows));
-    const bool full_tiles = rows % prefill_gate_tile_rows == 0;
-    const auto kernel = full_tiles ? bf16_gdn_prefill_gates<Channels, true>
-                                   : bf16_gdn_prefill_gates<Channels, false>;
-    return cudaLaunchKernel(kernel, grid, prefill_gate_warps * warp_width, args, 0, stream);
+    static_assert(Ch % gate_warps == 0);
+    const dim3 g(Ch / gate_warps, divide_up(rows, gate_tile));
+    if (rows % gate_tile == 0)
+        bf16_gdn_prefill_gates<Ch, true>
+            <<<g, gate_warps * warp_width, 0, st>>>({wb, wa}, in, rows, ob, oa);
+    else
+        bf16_gdn_prefill_gates<Ch, false>
+            <<<g, gate_warps * warp_width, 0, st>>>({wb, wa}, in, rows, ob, oa);
+    return cudaGetLastError();
 }
-
-template <int Channels>
-std::optional<cudaError_t> try_verify_bf16_gdn_gates_impl(const __nv_bfloat16* weight_b,
-                                                          const __nv_bfloat16* weight_a,
+template <int Ch>
+std::optional<cudaError_t> try_verify_bf16_gdn_gates_impl(const Bf16* wb, const Bf16* wa,
                                                           const decoder::VerifyGdnGateRow* rows,
-                                                          int count, cudaStream_t stream) {
-    if (count < 2 || count > max_gdn_gate_rows || !rows || !weight_b || !weight_a ||
-        !aligned(weight_b, 16) || !aligned(weight_a, 16)) {
+                                                          int count, cudaStream_t st) {
+    if (count < 2 || count > max_gate_rows || !rows || !wb || !wa || !aligned(wb, 16) ||
+        !aligned(wa, 16))
         return std::nullopt;
-    }
-    for (int index = 0; index < count; ++index) {
-        const auto& row = rows[index];
-        if (!row.input || !row.output_b || !row.output_a || !aligned(row.input, 16)) {
+    for (int i = 0; i < count; ++i)
+        if (!rows[i].input || !rows[i].output_b || !rows[i].output_a || !aligned(rows[i].input, 16))
             return std::nullopt;
-        }
-    }
-    GdnGateWeights weights{.b = weight_b, .a = weight_a};
-    const auto launch = [&](auto arguments) {
-        arguments.count = count;
-        for (int index = 0; index < count; ++index) {
-            arguments.rows[index] = rows[index];
-        }
-        void* args[] = {&weights, &arguments};
-        constexpr int capacity = sizeof(arguments.rows) / sizeof(*arguments.rows);
-        const int packet = count <= wide_gdn_gate_rows ? count : wide_gdn_gate_rows;
-        const dim3 grid(2 * Channels, divide_up(count, packet));
-        return cudaLaunchKernel(bf16_gdn_verify_gates<capacity, Channels>, grid,
-                                packet * warp_width, args, 0, stream);
+    const auto run = [&]<int Cap> {
+        VerifyGdnGateArguments<Cap> args{};
+        args.count = count;
+        std::copy_n(rows, count, args.rows);
+        const int pkt = count <= wide_gate_rows ? count : wide_gate_rows;
+        bf16_gdn_verify_gates<Cap, Ch>
+            <<<dim3(2 * Ch, divide_up(count, pkt)), pkt * warp_width, 0, st>>>({wb, wa}, args);
+        return cudaGetLastError();
     };
-    if (count > wide_gdn_gate_rows) {
-        return launch(VerifyGdnGateArguments<max_gdn_gate_rows>{});
-    }
-    return count > text_fp8_max_batch ? launch(VerifyGdnGateArguments<wide_gdn_gate_rows>{})
-                                      : launch(VerifyGdnGateArguments<text_fp8_max_batch>{});
+    if (count > wide_gate_rows)
+        return run.template operator()<max_gate_rows>();
+    return count > text_fp8_max_batch ? run.template operator()<wide_gate_rows>()
+                                      : run.template operator()<text_fp8_max_batch>();
 }
-
 }
-
-std::optional<cudaError_t>
-decoder::try_prefill_bf16_gdn_gates(const __nv_bfloat16* weight_b, const __nv_bfloat16* weight_a,
-                                    const __nv_bfloat16* input, int rows, __nv_bfloat16* output_b,
-                                    __nv_bfloat16* output_a, cudaStream_t stream) {
-    return try_prefill_bf16_gdn_gates_impl<text_gdn_value_heads>(weight_b, weight_a, input, rows,
-                                                                 output_b, output_a, stream);
+std::optional<cudaError_t> decoder::try_prefill_bf16_gdn_gates(const Bf16* wb, const Bf16* wa,
+                                                               const Bf16* in, int rows, Bf16* ob,
+                                                               Bf16* oa, cudaStream_t st) {
+    return try_prefill_bf16_gdn_gates_impl<text_gdn_value_heads>(wb, wa, in, rows, ob, oa, st);
 }
-
-std::optional<cudaError_t> decoder::try_prefill_bf16_gdn_gates_local(
-    const __nv_bfloat16* weight_b, const __nv_bfloat16* weight_a, const __nv_bfloat16* input,
-    int rows, __nv_bfloat16* output_b, __nv_bfloat16* output_a, cudaStream_t stream) {
-    return try_prefill_bf16_gdn_gates_impl<local_gdn_gate_channels>(weight_b, weight_a, input, rows,
-                                                                    output_b, output_a, stream);
+std::optional<cudaError_t> decoder::try_prefill_bf16_gdn_gates_local(const Bf16* wb, const Bf16* wa,
+                                                                     const Bf16* in, int rows,
+                                                                     Bf16* ob, Bf16* oa,
+                                                                     cudaStream_t st) {
+    return try_prefill_bf16_gdn_gates_impl<local_gdn_ch>(wb, wa, in, rows, ob, oa, st);
 }
-
-cudaError_t decoder::decode_bf16_gdn_gates(const __nv_bfloat16* weight_b,
-                                           const __nv_bfloat16* weight_a,
-                                           const __nv_bfloat16* input, int rows, int width,
-                                           __nv_bfloat16* output_b, __nv_bfloat16* output_a,
-                                           cudaStream_t stream) {
-    return decode_bf16_gdn_gates_impl<text_gdn_value_heads>(weight_b, weight_a, input, rows, width,
-                                                            output_b, output_a, stream);
+cudaError_t decoder::decode_bf16_gdn_gates(const Bf16* wb, const Bf16* wa, const Bf16* in, int rows,
+                                           int width, Bf16* ob, Bf16* oa, cudaStream_t st) {
+    return decode_bf16_gdn_gates_impl<text_gdn_value_heads>(wb, wa, in, rows, width, ob, oa, st);
 }
-
-cudaError_t decoder::decode_bf16_gdn_gates_local(const __nv_bfloat16* weight_b,
-                                                 const __nv_bfloat16* weight_a,
-                                                 const __nv_bfloat16* input, int rows, int width,
-                                                 __nv_bfloat16* output_b, __nv_bfloat16* output_a,
-                                                 cudaStream_t stream) {
-    return decode_bf16_gdn_gates_impl<local_gdn_gate_channels>(weight_b, weight_a, input, rows,
-                                                               width, output_b, output_a, stream);
+cudaError_t decoder::decode_bf16_gdn_gates_local(const Bf16* wb, const Bf16* wa, const Bf16* in,
+                                                 int rows, int width, Bf16* ob, Bf16* oa,
+                                                 cudaStream_t st) {
+    return decode_bf16_gdn_gates_impl<local_gdn_ch>(wb, wa, in, rows, width, ob, oa, st);
 }
-
-std::optional<cudaError_t> decoder::try_verify_bf16_gdn_gates(const __nv_bfloat16* weight_b,
-                                                              const __nv_bfloat16* weight_a,
+std::optional<cudaError_t> decoder::try_verify_bf16_gdn_gates(const Bf16* wb, const Bf16* wa,
                                                               const VerifyGdnGateRow* rows,
-                                                              int count, cudaStream_t stream) {
-    return try_verify_bf16_gdn_gates_impl<text_gdn_value_heads>(weight_b, weight_a, rows, count,
-                                                                stream);
+                                                              int count, cudaStream_t st) {
+    return try_verify_bf16_gdn_gates_impl<text_gdn_value_heads>(wb, wa, rows, count, st);
 }
-
-std::optional<cudaError_t> decoder::try_verify_bf16_gdn_gates_local(const __nv_bfloat16* weight_b,
-                                                                    const __nv_bfloat16* weight_a,
+std::optional<cudaError_t> decoder::try_verify_bf16_gdn_gates_local(const Bf16* wb, const Bf16* wa,
                                                                     const VerifyGdnGateRow* rows,
-                                                                    int count,
-                                                                    cudaStream_t stream) {
-    return try_verify_bf16_gdn_gates_impl<local_gdn_gate_channels>(weight_b, weight_a, rows, count,
-                                                                   stream);
+                                                                    int count, cudaStream_t st) {
+    return try_verify_bf16_gdn_gates_impl<local_gdn_ch>(wb, wa, rows, count, st);
 }
-
-cudaError_t decoder::decode_bf16_lm_head(const __nv_bfloat16* weight, const __nv_bfloat16* input,
-                                         int rows, int width, __nv_bfloat16* output,
-                                         cudaStream_t stream) {
-    if (weight == nullptr || input == nullptr || output == nullptr || rows <= 0 || rows % 2 != 0 ||
-        width != sm100_hidden_width || !aligned(weight, 16) || !aligned(input, 16)) {
+cudaError_t decoder::decode_bf16_lm_head(const Bf16* weight, const Bf16* input, int rows, int width,
+                                         Bf16* output, cudaStream_t stream) {
+    if ((weight == nullptr) || (input == nullptr) || (output == nullptr) || rows <= 0 ||
+        rows % 2 != 0 || width != K || !aligned(weight, 16) || !aligned(input, 16))
         return text_bf16_gemv(weight, input, rows, width, output, stream);
-    }
-    LmHeadInputs inputs{.weight = weight, .input = input};
-    bf16_lm_head_pair_kernel<<<divide_up(rows, 2 * block_warps), block_threads, 0, stream>>>(
-        inputs, rows, output);
+    bf16_lm_head_kernel<1, block_warps>
+        <<<divide_up(rows, 2 * block_warps), block_threads, 0, stream>>>(
+            weight, rows, HeadBatchArguments<1>{{{input, output}}});
     return cudaGetLastError();
 }
-
-cudaError_t decoder::quantize_draft_head_int8(const __nv_bfloat16* input, int rows,
-                                              std::uint8_t* values, float* maxima,
-                                              cudaStream_t stream) {
-    if (input == nullptr || rows <= 0 || values == nullptr || maxima == nullptr) {
+cudaError_t decoder::quantize_draft_head_int8(const Bf16* input, int rows, u8* values,
+                                              float* maxima, cudaStream_t stream) {
+    if ((input == nullptr) || rows <= 0 || (values == nullptr) || (maxima == nullptr))
         return cudaErrorInvalidValue;
-    }
     const int warps = rows == 1 ? 1 : block_warps;
     quantize_draft_head_rows<<<divide_up(rows, warps), warp_width * warps, 0, stream>>>(
         input, rows, values, maxima);
     return cudaGetLastError();
 }
-
-cudaError_t decoder::decode_draft_head_int8(const std::uint8_t* weight, const float* weight_maxima,
-                                            const __nv_bfloat16* input, std::uint8_t* input_values,
-                                            float* input_maximum, __nv_bfloat16* output,
-                                            cudaStream_t stream, int vocabulary_rows) {
-    if (weight == nullptr || weight_maxima == nullptr || output == nullptr ||
-        input_values == nullptr || vocabulary_rows <= 0 ||
-        vocabulary_rows % (2 * block_warps) != 0 || !aligned(weight, 16) ||
-        !aligned(input_values, 16)) {
+cudaError_t decoder::decode_draft_head_int8(const u8* weight, const float* wmax, const Bf16* input,
+                                            u8* vals, float* max_in, Bf16* out, cudaStream_t st,
+                                            int vocab) {
+    if ((weight == nullptr) || (wmax == nullptr) || (input == nullptr) || (out == nullptr) ||
+        (vals == nullptr) || (max_in == nullptr) || vocab <= 0 || vocab % (2 * block_warps) != 0 ||
+        !aligned(weight, 16) || !aligned(vals, 16))
         return cudaErrorInvalidValue;
-    }
-    const auto status = quantize_draft_head_int8(input, 1, input_values, input_maximum, stream);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    draft_head_int8_kernel<<<vocabulary_rows / (2 * block_warps), block_threads, 0, stream>>>(
-        weight, weight_maxima, input_values, input_maximum, output);
-    return cudaGetLastError();
+    const DraftInt8Projection row{input, vals, max_in, out};
+    return launch_draft_head_batch<1>(weight, wmax, &row, st, vocab);
 }
-
-cudaError_t decoder::decode_draft_head_int8_batch(const std::uint8_t* weight,
-                                                  const float* weight_maxima,
+cudaError_t decoder::decode_draft_head_int8_batch(const u8* weight, const float* wmax,
                                                   const DraftInt8Projection* rows, int count,
-                                                  cudaStream_t stream, int vocabulary_rows) {
-    if (weight == nullptr || weight_maxima == nullptr || rows == nullptr || count < 1 ||
-        count > draft_wave_rows || !aligned(weight, 16) || vocabulary_rows <= 0 ||
-        vocabulary_rows % (2 * block_warps) != 0 ||
-        (count == 4 && vocabulary_rows % draft_four_lane_rows_per_block != 0)) {
+                                                  cudaStream_t st, int vocab) {
+    if ((weight == nullptr) || (wmax == nullptr) || (rows == nullptr) || count < 1 ||
+        count > draft_wave_rows || !aligned(weight, 16) || vocab <= 0 ||
+        vocab % (2 * block_warps) != 0 || (count == 4 && vocab % draft4_block_rows != 0))
         return cudaErrorInvalidValue;
-    }
-    for (int index = 0; index < count; ++index) {
-        const auto& row = rows[index];
-        if (row.input == nullptr || row.values == nullptr || row.maximum == nullptr ||
-            row.output == nullptr || !aligned(row.values, 16)) {
+    for (int i = 0; i < count; ++i)
+        if ((rows[i].input == nullptr) || (rows[i].values == nullptr) ||
+            (rows[i].maximum == nullptr) || (rows[i].output == nullptr) ||
+            !aligned(rows[i].values, 16))
             return cudaErrorInvalidValue;
-        }
-    }
-    switch (count) {
-    case 4:
-        return launch_draft_head_batch(std::make_index_sequence<4>{}, weight, weight_maxima, rows,
-                                       stream, vocabulary_rows);
-    case 3:
-        return launch_draft_head_batch(std::make_index_sequence<3>{}, weight, weight_maxima, rows,
-                                       stream, vocabulary_rows);
-    case 2:
-        return launch_draft_head_batch(std::make_index_sequence<2>{}, weight, weight_maxima, rows,
-                                       stream, vocabulary_rows);
-    default:
-        return decode_draft_head_int8(weight, weight_maxima, rows[0].input, rows[0].values,
-                                      rows[0].maximum, rows[0].output, stream, vocabulary_rows);
-    }
+    if (count == 4)
+        return launch_draft_head_batch<4>(weight, wmax, rows, st, vocab);
+    if (count == 3)
+        return launch_draft_head_batch<3>(weight, wmax, rows, st, vocab);
+    return count == 2 ? launch_draft_head_batch<2>(weight, wmax, rows, st, vocab)
+                      : launch_draft_head_batch<1>(weight, wmax, rows, st, vocab);
 }
-
-cudaError_t decoder::decode_bf16_lm_head_batch(const __nv_bfloat16* weight, int rows, int width,
+cudaError_t decoder::decode_bf16_lm_head_batch(const Bf16* weight, int rows, int width,
                                                const DecodeHeadProjections& projections,
-                                               cudaStream_t stream) {
-    if (weight == nullptr || rows <= 0 || rows % 2 != 0 || width != sm100_hidden_width ||
-        !aligned(weight, 16)) {
-        return text_bf16_gemm(weight, rows, width, projections.data(), head_batch_lanes, stream);
-    }
-    for (int request = 0; request < head_batch_lanes; ++request) {
-        const auto& projection = projections[request];
-        if (projection.input == nullptr || projection.output == nullptr ||
-            !aligned(projection.input, 16)) {
-            return text_bf16_gemm(weight, rows, width, projections.data(), head_batch_lanes,
-                                  stream);
-        }
-    }
-    auto arguments = [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
-        return HeadBatchArguments{.projections = {projections[Indices]...}};
-    }(std::make_index_sequence<head_batch_lanes>{});
-    bf16_lm_head_batch_kernel<<<divide_up(rows, 2 * head_batch_warps),
-                                warp_width * head_batch_warps, 0, stream>>>(weight, rows,
-                                                                            arguments);
+                                               cudaStream_t st) {
+    bool fast =
+        (weight != nullptr) && rows > 0 && rows % 2 == 0 && width == K && aligned(weight, 16);
+    for (int i = 0; fast && i < head_lanes; ++i)
+        fast = (projections[i].input != nullptr) && (projections[i].output != nullptr) &&
+               aligned(projections[i].input, 16);
+    if (!fast)
+        return text_bf16_gemm(weight, rows, width, projections.data(), head_lanes, st);
+    HeadBatchArguments<head_lanes> args{};
+    std::copy_n(projections.data(), head_lanes, args.projections);
+    bf16_lm_head_kernel<head_lanes, head_warps>
+        <<<divide_up(rows, 2 * head_warps), warp_width * head_warps, 0, st>>>(weight, rows, args);
     return cudaGetLastError();
 }
-
-cudaError_t decoder::decode_quantize_fp8(const __nv_bfloat16* input, int width,
-                                         TextFp8Activation output, cudaStream_t stream) {
-    if (input == nullptr || output.values == nullptr || output.scales == nullptr || width <= 0 ||
-        width % text_fp8_group_size != 0 || !aligned(input, alignof(uint2)) ||
-        !aligned(output.values, alignof(std::uint32_t))) {
-        return text_quantize_fp8(input, width, output, stream);
-    }
-    quantize_fp8_warp<<<text_fp8_group_count(width), warp_width, 0, stream>>>(input, output);
+cudaError_t decoder::decode_quantize_fp8(const Bf16* input, int width, TextFp8Activation output,
+                                         cudaStream_t st) {
+    if ((input == nullptr) || (output.values == nullptr) || (output.scales == nullptr) ||
+        width <= 0 || width % text_fp8_group_size != 0 || !aligned(input, alignof(uint2)) ||
+        !aligned(output.values, alignof(std::uint32_t)))
+        return text_quantize_fp8(input, width, output, st);
+    quantize_fp8_warp<<<text_fp8_group_count(width), warp_width, 0, st>>>(input, output);
     return cudaGetLastError();
 }
-
 }

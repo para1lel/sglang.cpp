@@ -1,10 +1,20 @@
 #pragma once
-
+#include "sglang/decoder_cuda.cuh"
 #include "sglang/text/gdn_local.h"
-#include "sglang/text/gdn/gdn_prefill_kernels.cuh"
-
+namespace sglang::gdn_prefill {
+struct Checkpoints {
+    int count;
+    TextGdnPrefillCheckpoint values[text_gdn_max_prefill_checkpoints];
+};
+struct SegmentExtent {
+    int count;
+    int max_rows;
+};
+struct SegmentCheckpoints {
+    Checkpoints values[decoder::max_gdn_prefill_segments];
+};
+}
 namespace sglang::gdn_chunk {
-
 using Bf16 = __nv_bfloat16;
 constexpr int tile = 16;
 constexpr int rows = 32;
@@ -16,7 +26,6 @@ struct alignas(32) Matrices {
     float tail[rows];
     float beta[rows];
 };
-
 struct Segment {
     int count;
     const Bf16* convolved;
@@ -25,13 +34,10 @@ struct Segment {
     float* recurrent;
     Bf16* observable;
 };
-
 struct Segments {
     Segment values[decoder::max_gdn_prefill_segments];
 };
-
 using gdn_prefill::SegmentCheckpoints;
-
 struct Launch {
     const void* prepare;
     const void* recurrent;
@@ -40,12 +46,9 @@ struct Launch {
     int threads;
     int shared_bytes;
 };
-
 template <typename S = GdnFull> bool eligible(int count, const void* scratch, std::size_t bytes);
-
 template <typename S>
 cudaError_t configure(Launch& launch, bool grouped, bool stage_values, bool checkpoints);
-
 template <typename S>
 cudaError_t launch(Segments& segments, gdn_prefill::SegmentExtent extent, const Launch& kernels,
                    cudaStream_t stream, SegmentCheckpoints* checkpoints);

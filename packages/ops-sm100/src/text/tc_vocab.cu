@@ -1,31 +1,47 @@
 #include "sglang/text/mtp/tc_vocab_launch.h"
-
 #include <math_constants.h>
-
 namespace sglang::decoder::tc_vocab {
 namespace {
-
+namespace proj = sglang::decode_proj;
+using sz = std::size_t;
 constexpr int threads = 256;
-
-__device__ double sum_up(double value) {
-    for (int offset = 16; offset != 0; offset /= 2) {
-        value = __dadd_ru(value, __shfl_down_sync(0xffffffff, value, offset));
-    }
-    return value;
+constexpr int score_stages = 4;
+constexpr int score_chunk = 128;
+template <int C> constexpr int score_shared_bytes = score_stages * proj::stage_bytes<C>;
+constexpr int short_bf16_shared = proj::stages * proj::stage_bytes<short_columns>;
+static_assert(tiles <= refine_tiles && tiles <= threads && vocabulary % proj::tile_rows == 0 &&
+              width % proj::bf16_chunk_elements == 0 && width % score_chunk == 0);
+static_assert(tc_vocab_rows <= score_columns && tc_vocab_rows > 16 &&
+              tc_vocab_wide_rows <= wide_columns && tc_vocab_wide_rows > 32 &&
+              tc_vocab_narrow_rows <= 8);
+struct Interval {
+    float lower;
+    float upper;
+};
+template <typename Index> struct CandidateLists {
+    Index* count;
+    Index* ids;
+};
+struct Bf16Dot {
+    const Bf16* weight;
+    const Bf16* input;
+};
+struct ScreenStats {
+    const Stats* weight;
+    const Stats* input;
+};
+__device__ int as_int(unsigned v) {
+    return static_cast<int>(v);
 }
-
 __device__ float norm_up(double sum, double* totals) {
-    const auto warp = threadIdx.x / 32;
-    const auto lane = threadIdx.x % 32;
-    sum = sum_up(sum);
-    if (lane == 0) {
-        totals[warp] = sum;
-    }
+    for (int off = 16; off != 0; off /= 2)
+        sum = __dadd_ru(sum, __shfl_down_sync(0xffffffff, sum, off));
+    if (threadIdx.x % 32 == 0)
+        totals[threadIdx.x / 32] = sum;
     __syncthreads();
     if (threadIdx.x == 0) {
-        for (int index = 1; index < threads / 32; ++index) {
-            sum = __dadd_ru(sum, totals[index]);
-        }
+        for (int i = 1; i < threads / 32; ++i)
+            sum = __dadd_ru(sum, totals[i]);
         totals[0] = __dsqrt_ru(sum);
     }
     __syncthreads();
@@ -33,304 +49,204 @@ __device__ float norm_up(double sum, double* totals) {
     __syncthreads();
     return norm;
 }
-
 __global__ void pack_inputs(Inputs inputs, Bf16* output) {
-    const auto row = blockIdx.x;
-    auto* destination = output + (static_cast<std::size_t>(row) * width);
-    for (int column = static_cast<int>(threadIdx.x); column < width; column += threads) {
-        destination[column] = inputs.rows[row][column];
-    }
+    auto* dst = output + (static_cast<sz>(blockIdx.x) * width);
+    for (int c = as_int(threadIdx.x); c < width; c += threads)
+        dst[c] = inputs.rows[blockIdx.x][c];
 }
-
 __global__ void shared_stats(const Bf16* original, const std::uint8_t* quantized,
                              const float* maxima, Stats* output) {
     const auto row = blockIdx.x;
-    const auto offset = static_cast<std::size_t>(row) * width;
-    const auto* bytes = reinterpret_cast<const std::int8_t*>(quantized) + offset;
-    const float maximum = maxima[row];
-    const float scale = maximum == 0 ? 1.0F : maximum / 127.0F;
-    if (!(scale > 0) || !(maximum <= 0x1p32F)) {
-        if (threadIdx.x == 0) {
+    const auto off = static_cast<sz>(row) * width;
+    const auto* bytes = reinterpret_cast<const std::int8_t*>(quantized) + off;
+    const float mx = maxima[row];
+    const float sc = mx == 0 ? 1.0F : mx / 127.0F;
+    if (!(sc > 0) || !(mx <= 0x1p32F)) {
+        if (threadIdx.x == 0)
             output[row] = {};
-        }
         return;
     }
-    __shared__ double limits[threads / 32];
-    double approx_norm = 0;
-    double error_norm = 0;
-    double value_norm = 0;
-    for (int column = static_cast<int>(threadIdx.x); column < width; column += threads) {
-        const double value = __bfloat162float(original[offset + column]);
-        const double scaled = bytes[column] * static_cast<double>(scale);
-        const double error = fmax(__dsub_ru(value, scaled), __dsub_ru(scaled, value));
-        approx_norm = __dadd_ru(approx_norm, __dmul_ru(scaled, scaled));
-        error_norm = __dadd_ru(error_norm, __dmul_ru(error, error));
-        value_norm = __dadd_ru(value_norm, __dmul_ru(value, value));
+    __shared__ double lim[threads / 32];
+    double an = 0;
+    double en = 0;
+    double vn = 0;
+    for (int c = as_int(threadIdx.x); c < width; c += threads) {
+        const double v = __bfloat162float(original[off + c]);
+        const double s = bytes[c] * static_cast<double>(sc);
+        const double e = fmax(__dsub_ru(v, s), __dsub_ru(s, v));
+        an = __dadd_ru(an, __dmul_ru(s, s));
+        en = __dadd_ru(en, __dmul_ru(e, e));
+        vn = __dadd_ru(vn, __dmul_ru(v, v));
     }
-    const float approx = norm_up(approx_norm, limits);
-    const float error = norm_up(error_norm, limits);
-    const float value = norm_up(value_norm, limits);
-    if (threadIdx.x == 0) {
-        output[row] = {scale, approx, error, value};
-    }
+    const float approx = norm_up(an, lim);
+    const float err = norm_up(en, lim);
+    const float val = norm_up(vn, lim);
+    if (threadIdx.x == 0)
+        output[row] = {sc, approx, err, val};
 }
-
-struct Interval {
-    float lower;
-    float upper;
-};
-
-__device__ Interval interval(int raw, const Stats& weight, const Stats& input,
-                             float rounding_error = 0x1p-16F) {
-    if (!(weight.scale > 0) || !(input.scale > 0)) {
+__device__ Interval interval(int raw, const Stats& w, const Stats& in, float rerr = 0x1p-16F) {
+    if (!(w.scale > 0) || !(in.scale > 0))
         return {-CUDART_INF_F, CUDART_INF_F};
-    }
-    const double product = static_cast<double>(weight.scale) * input.scale;
-    const float weight_error = __fmul_ru(weight.error_norm, input.value_norm);
-    const float input_error = __fmul_ru(weight.approx_norm, input.error_norm);
-    const float norm_product = __fmul_ru(weight.value_norm, input.value_norm);
-    const float rounding = __fmaf_ru(norm_product, rounding_error, 0x1p-100F);
-    const float error = __fadd_ru(__fadd_ru(weight_error, input_error), rounding);
-    const float lower = __double2float_rd(__dsub_rd(__dmul_rd(raw, product), error));
-    const float upper = __double2float_ru(__dadd_ru(__dmul_ru(raw, product), error));
+    const double prod = static_cast<double>(w.scale) * in.scale;
+    const float err = __fadd_ru(
+        __fadd_ru(__fmul_ru(w.error_norm, in.value_norm), __fmul_ru(w.approx_norm, in.error_norm)),
+        __fmaf_ru(__fmul_ru(w.value_norm, in.value_norm), rerr, 0x1p-100F));
     return {
-        __bfloat162float(__float2bfloat16_rn(lower)),
-        __bfloat162float(__float2bfloat16_rn(upper)),
+        __bfloat162float(
+            __float2bfloat16_rn(__double2float_rd(__dsub_rd(__dmul_rd(raw, prod), err)))),
+        __bfloat162float(
+            __float2bfloat16_rn(__double2float_ru(__dadd_ru(__dmul_ru(raw, prod), err)))),
     };
 }
-
-template <typename Index> struct CandidateLists {
-    Index* count;
-    Index* ids;
-};
-
 __global__ void candidates(const int* bounds, const float* threshold, CandidateLists<int> output) {
     const auto row = blockIdx.y;
-    const int token = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
-    const auto offset = static_cast<std::size_t>(row) * vocabulary;
-    const bool selected =
-        token < vocabulary && __int_as_float(bounds[offset + token]) >= threshold[row];
-    const unsigned mask = __ballot_sync(0xffffffff, static_cast<int>(selected));
-    if (selected) {
-        const int leader = __ffs(static_cast<int>(mask)) - 1;
+    const int tok = as_int((blockIdx.x * blockDim.x) + threadIdx.x);
+    const bool sel =
+        tok < vocabulary &&
+        __int_as_float(bounds[(static_cast<sz>(row) * vocabulary) + tok]) >= threshold[row];
+    const unsigned mask = __ballot_sync(0xffffffff, static_cast<int>(sel));
+    if (sel) {
+        const int leader = __ffs(as_int(mask)) - 1;
         const auto lane = threadIdx.x % 32;
-        const int first =
-            static_cast<int>(lane) == leader ? atomicAdd(output.count + row, __popc(mask)) : 0;
-        const int slot = __shfl_sync(mask, first, leader) + __popc(mask & ((1U << lane) - 1U));
-        if (slot < slots) {
-            output.ids[(row * slots) + slot] = token;
-        }
+        const int first = as_int(lane) == leader ? atomicAdd(output.count + row, __popc(mask)) : 0;
+        if (const int slot = __shfl_sync(mask, first, leader) + __popc(mask & ((1U << lane) - 1U));
+            slot < slots)
+            output.ids[(row * slots) + slot] = tok;
     }
 }
-
-__device__ Winner best(Winner first, Winner second) {
-    if (second.token >= 0 && (first.token < 0 || second.score > first.score ||
-                              (second.score == first.score && second.token < first.token))) {
-        return second;
-    }
-    return first;
+__device__ Winner best(Winner a, Winner b) {
+    return (b.token >= 0 &&
+            (a.token < 0 || b.score > a.score || (b.score == a.score && b.token < a.token)))
+               ? b
+               : a;
 }
-
-__device__ Winner block_best(Winner winner) {
+__device__ inline Winner warp_best(Winner w) {
+    for (int off = 16; off > 0; off /= 2)
+        w = best(w, {
+                        __shfl_down_sync(0xffffffff, w.score, off),
+                        __shfl_down_sync(0xffffffff, w.token, off),
+                    });
+    return w;
+}
+__device__ Winner block_best(Winner w) {
     __shared__ Winner partial[threads / 32];
-    const auto lane = threadIdx.x % 32;
-    const auto warp = threadIdx.x / 32;
-    if (lane == 0) {
-        partial[warp] = winner;
-    }
+    if (threadIdx.x % 32 == 0)
+        partial[threadIdx.x / 32] = w;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        for (int index = 1; index < threads / 32; ++index) {
-            winner = best(winner, partial[index]);
-        }
-    }
-    return winner;
+    if (threadIdx.x == 0)
+        for (int i = 1; i < threads / 32; ++i)
+            w = best(w, partial[i]);
+    return w;
 }
-
-__device__ float dot_pair(unsigned left, unsigned right, float sum) {
-    sum = fmaf(__uint_as_float(left << 16), __uint_as_float(right << 16), sum);
-    return fmaf(__uint_as_float(left & 0xffff0000U), __uint_as_float(right & 0xffff0000U), sum);
+__device__ float dot_pair(unsigned l, unsigned r, float s) {
+    s = fmaf(__uint_as_float(l << 16), __uint_as_float(r << 16), s);
+    return fmaf(__uint_as_float(l & 0xffff0000U), __uint_as_float(r & 0xffff0000U), s);
 }
-
-struct Bf16Dot {
-    const Bf16* weight;
-    const Bf16* input;
-};
-
-__device__ float score_exact(Bf16Dot operands) {
-    const int lane = static_cast<int>(threadIdx.x % 32);
-    float first = 0.0F;
-    float second = 0.0F;
-    for (int col = lane * 8; col < width; col += 256) {
-        const auto lhs = *reinterpret_cast<const uint4*>(operands.weight + col);
-        const auto rhs = *reinterpret_cast<const uint4*>(operands.input + col);
-        first = dot_pair(lhs.x, rhs.x, first);
-        second = dot_pair(lhs.y, rhs.y, second);
-        first = dot_pair(lhs.z, rhs.z, first);
-        second = dot_pair(lhs.w, rhs.w, second);
+__device__ float score_exact(Bf16Dot ops) {
+    float s0 = 0.0F;
+    float s1 = 0.0F;
+    for (int c = as_int(threadIdx.x % 32) * 8; c < width; c += 256) {
+        const auto l = *reinterpret_cast<const uint4*>(ops.weight + c);
+        const auto r = *reinterpret_cast<const uint4*>(ops.input + c);
+        s0 = dot_pair(l.x, r.x, s0);
+        s1 = dot_pair(l.y, r.y, s1);
+        s0 = dot_pair(l.z, r.z, s0);
+        s1 = dot_pair(l.w, r.w, s1);
     }
-    float sum = first + second;
-    for (int offset = 16; offset != 0; offset /= 2) {
-        sum += __shfl_down_sync(0xffffffff, sum, offset);
-    }
-    return __bfloat162float(__float2bfloat16_rn(sum));
+    float s = s0 + s1;
+    for (int off = 16; off != 0; off /= 2)
+        s += __shfl_down_sync(0xffffffff, s, off);
+    return __bfloat162float(__float2bfloat16_rn(s));
 }
-
-__device__ inline Winner warp_best(Winner winner) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        winner = best(winner, {
-                                  __shfl_down_sync(0xffffffff, winner.score, offset),
-                                  __shfl_down_sync(0xffffffff, winner.token, offset),
-                              });
-    }
-    return winner;
+__device__ inline float warp_max(float v) {
+    for (int off = 16; off > 0; off /= 2)
+        v = fmaxf(v, __shfl_down_sync(0xffffffff, v, off));
+    return v;
 }
-
 __global__ void lower_bounds(int* scores, const Stats* weight, const Stats* inputs, Winner* seeds) {
-    const int row = static_cast<int>(blockIdx.y);
-    const auto offset = static_cast<std::size_t>(row) * vocabulary;
-    Winner winner{-CUDART_INF_F, -1};
-    for (int index = static_cast<int>(threadIdx.x); index < tile; index += threads) {
-        const int token = (static_cast<int>(blockIdx.x) * tile) + index;
-        if (token < vocabulary) {
-            const auto value = interval(scores[offset + token], weight[token], inputs[row]);
-            if (isfinite(value.lower)) {
-                winner = best(winner, {value.lower, token});
-            }
-            scores[offset + token] = __float_as_int(value.upper);
+    const int row = as_int(blockIdx.y);
+    const auto off = static_cast<sz>(row) * vocabulary;
+    Winner w{-CUDART_INF_F, -1};
+    for (int i = as_int(threadIdx.x); i < tile; i += threads)
+        if (const int tok = (as_int(blockIdx.x) * tile) + i; tok < vocabulary) {
+            const auto iv = interval(scores[off + tok], weight[tok], inputs[row]);
+            if (isfinite(iv.lower))
+                w = best(w, {iv.lower, tok});
+            scores[off + tok] = __float_as_int(iv.upper);
         }
-    }
-    winner = block_best(warp_best(winner));
-    if (threadIdx.x == 0) {
-        seeds[(row * refine_tiles) + blockIdx.x] = winner;
-    }
+    w = block_best(warp_best(w));
+    if (threadIdx.x == 0)
+        seeds[(row * refine_tiles) + blockIdx.x] = w;
 }
-
 __global__ void thresholds(const Winner* seeds, const Bf16* weight, Inputs inputs,
                            float* threshold) {
-    const int row = static_cast<int>(blockIdx.x);
-    const int item = static_cast<int>(threadIdx.x);
-    const Winner seed =
-        item < tiles ? seeds[(row * refine_tiles) + item] : Winner{-CUDART_INF_F, -1};
-    const auto winner = block_best(warp_best(seed));
-    __shared__ Winner selected;
-    if (item == 0) {
-        selected = winner;
-    }
+    const int row = as_int(blockIdx.x);
+    const int item = as_int(threadIdx.x);
+    const auto w = block_best(
+        warp_best(item < tiles ? seeds[(row * refine_tiles) + item] : Winner{-CUDART_INF_F, -1}));
+    __shared__ Winner sel;
+    if (item == 0)
+        sel = w;
     __syncthreads();
     if (item >= 32)
         return;
-    float value = selected.score;
-    if (selected.token >= 0) {
-        const auto offset = static_cast<std::size_t>(selected.token) * width;
-        value = fmaxf(value, score_exact({weight + offset, inputs.rows[row]}));
-    }
-    if (item == 0) {
-        threshold[row] = value;
-    }
+    float v = sel.score;
+    if (sel.token >= 0)
+        v = fmaxf(v,
+                  score_exact({weight + (static_cast<sz>(sel.token) * width), inputs.rows[row]}));
+    if (item == 0)
+        threshold[row] = v;
 }
-
-static_assert(tiles <= refine_tiles && tiles <= threads);
-
-__global__ void refine(const Bf16* weight, Inputs inputs, CandidateLists<const int> candidates,
+__global__ void refine(const Bf16* weight, Inputs inputs, CandidateLists<const int> cands,
                        Winner* results) {
     const auto row = blockIdx.y;
-    const int warp = static_cast<int>(threadIdx.x / 32);
-    const int count = candidates.count[row];
-    const bool fallback = count <= 0 || count > slots;
-    const int start = static_cast<int>(blockIdx.x) * (fallback ? tile : refine_items);
-    const int end = fallback ? min(vocabulary - start, tile) : min(count - start, refine_items);
-    auto winner = Winner{-CUDART_INF_F, -1};
-    if (end > 0) {
-        for (int index = warp; index < end; index += threads / 32) {
-            const int token =
-                fallback ? start + index : candidates.ids[(row * slots) + start + index];
-            const auto offset = static_cast<std::size_t>(token) * width;
-            const float score = score_exact({weight + offset, inputs.rows[row]});
-            if (!isnan(score)) {
-                winner = best(winner, {score, token});
-            }
-        }
+    const int count = cands.count[row];
+    const bool fb = count <= 0 || count > slots;
+    const int start = as_int(blockIdx.x) * (fb ? tile : refine_items);
+    const int end = fb ? min(vocabulary - start, tile) : min(count - start, refine_items);
+    Winner w{-CUDART_INF_F, -1};
+    for (int i = as_int(threadIdx.x / 32); i < end; i += threads / 32) {
+        const int tok = fb ? start + i : cands.ids[(row * slots) + start + i];
+        if (const float s =
+                score_exact({weight + (static_cast<sz>(tok) * width), inputs.rows[row]});
+            !isnan(s))
+            w = best(w, {s, tok});
     }
-    winner = block_best(winner);
-    if (threadIdx.x == 0) {
-        results[(row * refine_tiles) + blockIdx.x] = winner;
-    }
+    w = block_best(w);
+    if (threadIdx.x == 0)
+        results[(row * refine_tiles) + blockIdx.x] = w;
 }
-
 __global__ void finish(const Winner* tiles_results, Outputs winners) {
-    const auto index = threadIdx.x;
-    auto winner = tiles_results[(blockIdx.x * refine_tiles) + index];
-    for (int offset = 16; offset != 0; offset /= 2) {
-        winner = best(winner, {
-                                  __shfl_down_sync(0xffffffff, winner.score, offset),
-                                  __shfl_down_sync(0xffffffff, winner.token, offset),
-                              });
-    }
-    winner = block_best(winner);
-    if (index == 0) {
-        *winners.rows[blockIdx.x] = {winner.score, winner.token};
-    }
+    const auto w = block_best(warp_best(tiles_results[(blockIdx.x * refine_tiles) + threadIdx.x]));
+    if (threadIdx.x == 0)
+        *winners.rows[blockIdx.x] = {w.score, w.token};
 }
-
-namespace proj = sglang::decode_proj;
-
-constexpr int score_stages = 4;
-constexpr int score_chunk = 128;
-template <int Columns> constexpr int score_shared_bytes = score_stages * proj::stage_bytes<Columns>;
-
 template <int Columns>
 __device__ void multiply_scores(proj::DecodePipeline<score_stages>& pipe, unsigned shared) {
     using namespace decode_proj;
-    constexpr unsigned instruction = (static_cast<unsigned>(tile_rows / 16) << 24) |
-                                     (static_cast<unsigned>(Columns / 8) << 17) | (1U << 10) |
-                                     (1U << 7) | (2U << 4);
-    for (int index = 0; index < width / score_chunk; ++index) {
-        const int stage = index % score_stages;
-        wait_barrier(&pipe.copy_ready[stage], static_cast<unsigned>(index / score_stages) & 1U);
+    constexpr unsigned inst = (static_cast<unsigned>(tile_rows / 16) << 24) |
+                              (static_cast<unsigned>(Columns / 8) << 17) | (1U << 10) | (1U << 7) |
+                              (2U << 4);
+    for (int idx = 0; idx < width / score_chunk; ++idx) {
+        const int st = idx % score_stages;
+        wait_barrier(&pipe.copy_ready[st], static_cast<unsigned>(idx / score_stages) & 1U);
         fence_after_sync();
-        const unsigned start = shared + stage * stage_bytes<Columns>;
+        const unsigned base = shared + st * stage_bytes<Columns>;
 #pragma unroll
-        for (int chunk = 0; chunk < score_chunk; chunk += 32) {
-            const auto weight = matrix_desc(start + chunk);
-            const auto input = matrix_desc(start + weight_bytes + chunk);
-            const unsigned accumulate = static_cast<unsigned>(index) | static_cast<unsigned>(chunk);
-            asm volatile("{ .reg .pred accumulate;\n"
-                         "setp.ne.u32 accumulate, %4, 0;\n"
-                         "tcgen05.mma.cta_group::1.kind::i8 [%0], %1, %2, %3, accumulate; }" ::"r"(
-                             pipe.tmem),
-                         "l"(weight), "l"(input), "r"(instruction), "r"(accumulate)
-                         : "memory");
+        for (int ch = 0; ch < score_chunk; ch += 32) {
+            const auto w = matrix_desc(base + ch);
+            const auto in = matrix_desc(base + weight_bytes + ch);
+            const unsigned acc = static_cast<unsigned>(idx) | static_cast<unsigned>(ch);
+            asm volatile(
+                "{ .reg .pred a; setp.ne.u32 a, %4, 0; "
+                "tcgen05.mma.cta_group::1.kind::i8 [%0], %1, %2, %3, a; }" ::"r"(pipe.tmem),
+                "l"(w), "l"(in), "r"(inst), "r"(acc)
+                : "memory");
         }
-        commit_mma(&pipe.copy_empty[stage]);
+        commit_mma(&pipe.copy_empty[st]);
     }
     commit_mma(&pipe.accum_ready[0]);
 }
-
-constexpr int short_bf16_shared = proj::stages * proj::stage_bytes<short_columns>;
-static_assert(vocabulary % proj::tile_rows == 0 && width % proj::bf16_chunk_elements == 0);
-
-__device__ inline float warp_max(float value) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value = fmaxf(value, __shfl_down_sync(0xffffffff, value, offset));
-    }
-    return value;
-}
-
-__device__ inline Interval packed_interval(int raw, const Stats& weight, const Stats& input) {
-
-    if (!isfinite(weight.value_norm) || !isfinite(input.value_norm)) {
-        return {-CUDART_INF_F, CUDART_INF_F};
-    }
-
-    return interval(raw, weight, input, 0x1p-9F);
-}
-
-struct ScreenStats {
-    const Stats* weight;
-    const Stats* input;
-};
-
 __global__ __launch_bounds__(proj::threads,
                              2) void screen_short_scores(const __grid_constant__ CUtensorMap weight,
                                                          const __grid_constant__ CUtensorMap input,
@@ -338,35 +254,37 @@ __global__ __launch_bounds__(proj::threads,
                                                          float* lower) {
     alignas(1024) extern __shared__ unsigned char screen_tiles[];
     __shared__ proj::DecodePipeline<score_stages> pipe;
-    __shared__ Stats activation_stats[short_rows];
+    __shared__ Stats act_stats[short_rows];
     __shared__ float warp_lower[short_rows][proj::consumer_warps];
     const auto lane = threadIdx.x % proj::warp_size;
-    const int warp = static_cast<int>(threadIdx.x / proj::warp_size);
-    const int first = static_cast<int>(blockIdx.x) * proj::tile_rows;
+    const int warp = as_int(threadIdx.x / proj::warp_size);
+    const int first = as_int(blockIdx.x) * proj::tile_rows;
     if (threadIdx.x == 0)
         proj::init_pipeline(pipe);
     if (threadIdx.x < short_rows)
-        activation_stats[threadIdx.x] = stats.input[threadIdx.x];
+        act_stats[threadIdx.x] = stats.input[threadIdx.x];
     if (warp == proj::mma_warp)
         proj::allocate_tmem<short_columns, 1>(pipe);
     __syncthreads();
     const unsigned shared = proj::shared_address(screen_tiles);
     if (warp < proj::consumer_warps) {
-        const int token = first + static_cast<int>(threadIdx.x);
+        const int tok = first + as_int(threadIdx.x);
         proj::wait_barrier(&pipe.accum_ready[0], 0);
         proj::fence_after_sync();
         unsigned raw[short_columns];
         proj::load_tmem16(pipe.tmem + (static_cast<unsigned>(warp * proj::warp_size) << 16), raw);
         proj::fence_before_sync();
-        const Stats token_stats = stats.weight[token];
+        const Stats ts = stats.weight[tok];
 #pragma unroll
-        for (int row = 0; row < short_rows; ++row) {
-            const auto bounds =
-                packed_interval(static_cast<int>(raw[row]), token_stats, activation_stats[row]);
-            upper[(row * vocabulary) + token] = __float_as_int(bounds.upper);
-            const float maximum = warp_max(bounds.lower);
+        for (int r = 0; r < short_rows; ++r) {
+            const auto& as = act_stats[r];
+            const auto b = (!isfinite(ts.value_norm) || !isfinite(as.value_norm))
+                               ? Interval{-CUDART_INF_F, CUDART_INF_F}
+                               : interval(as_int(raw[r]), ts, as, 0x1p-9F);
+            upper[(r * vocabulary) + tok] = __float_as_int(b.upper);
+            const float mx = warp_max(b.lower);
             if (lane == 0)
-                warp_lower[row][warp] = maximum;
+                warp_lower[r][warp] = mx;
         }
     } else if (warp == proj::mma_warp && lane == 0) {
         multiply_scores<short_columns>(pipe, shared);
@@ -379,26 +297,23 @@ __global__ __launch_bounds__(proj::threads,
     if (warp == proj::mma_warp)
         proj::free_tmem<short_columns, 1>(pipe);
     if (threadIdx.x < short_rows) {
-        float maximum = -CUDART_INF_F;
-        for (float value : warp_lower[threadIdx.x])
-            maximum = fmaxf(maximum, value);
-        lower[(threadIdx.x * short_tiles) + blockIdx.x] = maximum;
+        float mx = -CUDART_INF_F;
+        for (float v : warp_lower[threadIdx.x])
+            mx = fmaxf(mx, v);
+        lower[(threadIdx.x * short_tiles) + blockIdx.x] = mx;
     }
 }
-
 __global__ void select_short_seeds(const float* lower, float* threshold, int* seeds) {
-    const auto* row = lower + (static_cast<std::size_t>(blockIdx.x) * short_tiles);
+    const auto* row = lower + (static_cast<sz>(blockIdx.x) * short_tiles);
     Winner seed{-CUDART_INF_F, -1};
-    for (int tile = static_cast<int>(threadIdx.x); tile < short_tiles; tile += threads) {
-        seed = best(seed, {row[tile], tile});
-    }
+    for (int t = as_int(threadIdx.x); t < short_tiles; t += threads)
+        seed = best(seed, {row[t], t});
     seed = block_best(warp_best(seed));
     if (threadIdx.x == 0) {
         threshold[blockIdx.x] = seed.score;
         seeds[blockIdx.x] = seed.token;
     }
 }
-
 __global__ __launch_bounds__(proj::threads, 1) void improve_short_thresholds(
     const __grid_constant__ CUtensorMap weight, const __grid_constant__ CUtensorMap input,
     const int* seeds, float* threshold) {
@@ -408,164 +323,129 @@ __global__ __launch_bounds__(proj::threads, 1) void improve_short_thresholds(
     alignas(1024) extern __shared__ unsigned char seed_tiles[];
     __shared__ proj::Pipeline pipe;
     __shared__ float maxima[proj::consumer_warps];
-    float result[short_columns];
+    float res[short_columns];
     proj::bf16_tile(pipe, seed_tiles, &weight, &input, seeds[row] * proj::tile_rows, 0, 0,
-                    width / proj::bf16_chunk_elements, short_rows, result);
+                    width / proj::bf16_chunk_elements, short_rows, res);
     const auto warp = threadIdx.x / proj::warp_size;
     if (warp < proj::consumer_warps) {
-        const float score = __bfloat162float(__float2bfloat16_rn(result[row]));
-        const float maximum = warp_max(isnan(score) ? -CUDART_INF_F : score);
+        const float s = __bfloat162float(__float2bfloat16_rn(res[row]));
+        const float mx = warp_max(isnan(s) ? -CUDART_INF_F : s);
         if (threadIdx.x % proj::warp_size == 0)
-            maxima[warp] = maximum;
+            maxima[warp] = mx;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        float bound = threshold[row];
-        for (float maximum : maxima)
-            bound = fmaxf(bound, maximum);
-        threshold[row] = bound;
+        float b = threshold[row];
+        for (float mx : maxima)
+            b = fmaxf(b, mx);
+        threshold[row] = b;
     }
 }
-
 __global__ void collect_short_tiles(const int* upper, const float* threshold,
-                                    ShortCandidates* candidates) {
-    const auto token = (blockIdx.x * proj::tile_rows) + threadIdx.x;
+                                    ShortCandidates* cands) {
+    const auto tok = (blockIdx.x * proj::tile_rows) + threadIdx.x;
     const auto lane = threadIdx.x % proj::warp_size;
-    bool tile_selected = false;
+    bool any = false;
 #pragma unroll
-    for (int row = 0; row < short_rows; ++row) {
-        const bool selected = __int_as_float(upper[(row * vocabulary) + token]) >= threshold[row];
-        const unsigned mask = __ballot_sync(0xffffffff, static_cast<int>(selected));
+    for (int r = 0; r < short_rows; ++r) {
+        const bool sel = __int_as_float(upper[(r * vocabulary) + tok]) >= threshold[r];
+        const unsigned mask = __ballot_sync(0xffffffff, static_cast<int>(sel));
         if (lane == 0 && mask != 0U)
-            atomicAdd(candidates->row_count + row, __popc(mask));
-        tile_selected |= selected;
+            atomicAdd(cands->row_count + r, __popc(mask));
+        any |= sel;
     }
-    if ((__syncthreads_or(static_cast<int>(tile_selected)) != 0) && threadIdx.x == 0) {
-        const int slot = atomicAdd(&candidates->tile_count, 1);
-        candidates->tiles[slot] = static_cast<int>(blockIdx.x);
-    }
+    if ((__syncthreads_or(static_cast<int>(any)) != 0) && threadIdx.x == 0)
+        cands->tiles[atomicAdd(&cands->tile_count, 1)] = as_int(blockIdx.x);
 }
-
-__device__ inline bool replay_full_head(const ShortCandidates& candidates) {
+__device__ inline bool replay_full_head(const ShortCandidates& cands) {
     bool full = false;
 #pragma unroll
-    for (const int count : candidates.row_count) {
-        full |= count <= 0 || count > slots;
-    }
+    for (const int c : cands.row_count)
+        full |= c <= 0 || c > slots;
     return full;
 }
-
 __global__ __launch_bounds__(proj::threads, 1) void replay_short_tiles(
     const __grid_constant__ CUtensorMap weight, const __grid_constant__ CUtensorMap input,
-    const int* upper, const float* threshold, const ShortCandidates* candidates, Winner* output) {
-    const bool full = replay_full_head(*candidates);
-    if (!full && blockIdx.x >= static_cast<unsigned>(candidates->tile_count))
+    const int* upper, const float* threshold, const ShortCandidates* cands, Winner* output) {
+    const bool full = replay_full_head(*cands);
+    if (!full && blockIdx.x >= static_cast<unsigned>(cands->tile_count))
         return;
-    const int tile = full ? static_cast<int>(blockIdx.x) : candidates->tiles[blockIdx.x];
-    const int first = tile * proj::tile_rows;
+    const int first = (full ? as_int(blockIdx.x) : cands->tiles[blockIdx.x]) * proj::tile_rows;
     alignas(1024) extern __shared__ unsigned char replay_tiles[];
     __shared__ proj::Pipeline pipe;
     __shared__ Winner partial[short_rows][proj::consumer_warps];
-    float result[short_columns];
+    float res[short_columns];
     proj::bf16_tile(pipe, replay_tiles, &weight, &input, first, 0, 0,
-                    width / proj::bf16_chunk_elements, short_rows, result);
+                    width / proj::bf16_chunk_elements, short_rows, res);
     const auto warp = threadIdx.x / proj::warp_size;
     if (warp < proj::consumer_warps) {
-        const int token = first + static_cast<int>(threadIdx.x);
+        const int tok = first + as_int(threadIdx.x);
 #pragma unroll
-        for (int row = 0; row < short_rows; ++row) {
-            const bool selected =
-                full || __int_as_float(upper[(row * vocabulary) + token]) >= threshold[row];
-            const float score = __bfloat162float(__float2bfloat16_rn(result[row]));
-            const auto winner = warp_best(selected && !isnan(score) ? Winner{score, token}
-                                                                    : Winner{-CUDART_INF_F, -1});
+        for (int r = 0; r < short_rows; ++r) {
+            const bool sel = full || __int_as_float(upper[(r * vocabulary) + tok]) >= threshold[r];
+            const float s = __bfloat162float(__float2bfloat16_rn(res[r]));
+            const auto w = warp_best(sel && !isnan(s) ? Winner{s, tok} : Winner{-CUDART_INF_F, -1});
             if (threadIdx.x % proj::warp_size == 0)
-                partial[row][warp] = winner;
+                partial[r][warp] = w;
         }
     }
     __syncthreads();
     if (threadIdx.x < short_rows) {
-        Winner winner{-CUDART_INF_F, -1};
-        for (const auto other : partial[threadIdx.x])
-            winner = best(winner, other);
-        output[(threadIdx.x * short_tiles) + blockIdx.x] = winner;
+        Winner w{-CUDART_INF_F, -1};
+        for (const auto o : partial[threadIdx.x])
+            w = best(w, o);
+        output[(threadIdx.x * short_tiles) + blockIdx.x] = w;
     }
 }
-
-__global__ void finish_short_rows(const ShortCandidates* candidates, const Winner* partial,
+__global__ void finish_short_rows(const ShortCandidates* cands, const Winner* partial,
                                   Outputs winners) {
-    const int count = replay_full_head(*candidates) ? short_tiles : candidates->tile_count;
-    const auto* row = partial + (static_cast<std::size_t>(blockIdx.x) * short_tiles);
-    Winner winner{-CUDART_INF_F, -1};
-    for (int tile = static_cast<int>(threadIdx.x); tile < count; tile += threads) {
-        winner = best(winner, row[tile]);
-    }
-    winner = block_best(warp_best(winner));
+    const int count = replay_full_head(*cands) ? short_tiles : cands->tile_count;
+    const auto* row = partial + (static_cast<sz>(blockIdx.x) * short_tiles);
+    Winner w{-CUDART_INF_F, -1};
+    for (int t = as_int(threadIdx.x); t < count; t += threads)
+        w = best(w, row[t]);
+    w = block_best(warp_best(w));
     if (threadIdx.x == 0)
-        *winners.rows[blockIdx.x] = {winner.score, winner.token};
+        *winners.rows[blockIdx.x] = {w.score, w.token};
 }
-
-}
-}
-
-namespace sglang::decoder {
-namespace {
-
-using namespace tc_vocab;
-
-static_assert(vocabulary % decode_proj::tile_rows == 0 && width % score_chunk == 0);
-static_assert(tc_vocab_rows <= score_columns && tc_vocab_rows > 16);
-static_assert(tc_vocab_wide_rows <= wide_columns && tc_vocab_wide_rows > 32);
-static_assert(tc_vocab_narrow_rows <= 8);
-
 template <int Columns>
-__device__ void store_scores(const decode_proj::DecodePipeline<score_stages>& pipe, int first_token,
+__device__ void store_scores(const proj::DecodePipeline<score_stages>& pipe, int first_tok,
                              int* scores, int count) {
     using namespace decode_proj;
     wait_barrier(&pipe.accum_ready[0], 0);
     fence_after_sync();
-    const int token = first_token + static_cast<int>(threadIdx.x);
-    const unsigned source = pipe.tmem + ((threadIdx.x / warp_size * warp_size) << 16);
-    if constexpr (Columns == narrow_columns) {
-        unsigned values[8];
-        load_tmem8(source, values);
-        for (int row = 0; row < count; ++row) {
-            scores[(row * vocabulary) + token] = static_cast<int>(values[row]);
-        }
-    } else if constexpr (Columns == score_columns) {
-        unsigned values[24];
-        load_tmem16(source, values);
-        load_tmem8(source + 16, values + 16);
+    const int tok = first_tok + as_int(threadIdx.x);
+    const unsigned src = pipe.tmem + ((threadIdx.x / warp_size * warp_size) << 16);
+    if constexpr (Columns == paired_columns) {
 #pragma unroll
-        for (int row = 0; row < tc_vocab_rows; ++row) {
-            scores[(row * vocabulary) + token] = static_cast<int>(values[row]);
-        }
-    } else if constexpr (Columns == wide_columns) {
-        unsigned values[40];
-        load_tmem16(source, values);
-        load_tmem16(source + 16, values + 16);
-        load_tmem8(source + 32, values + 32);
+        for (int f = 0; f < Columns; f += 16) {
+            unsigned vals[16];
+            load_tmem16(src + f, vals);
 #pragma unroll
-        for (int row = 0; row < tc_vocab_wide_rows; ++row) {
-            scores[(row * vocabulary) + token] = static_cast<int>(values[row]);
+            for (int r = 0; r < 16; ++r)
+                scores[((f + r) * vocabulary) + tok] = as_int(vals[r]);
         }
     } else {
-        static_assert(Columns == paired_columns && Columns % 16 == 0);
+        unsigned vals[Columns];
 #pragma unroll
-        for (int first = 0; first < Columns; first += 16) {
-            unsigned values[16];
-            load_tmem16(source + first, values);
+        for (int o = 0; o + 16 <= Columns; o += 16)
+            load_tmem16(src + o, vals + o);
+        if constexpr (Columns % 16 == 8)
+            load_tmem8(src + (Columns - 8), vals + (Columns - 8));
+        if constexpr (Columns == narrow_columns) {
+            for (int r = 0; r < count; ++r)
+                scores[(r * vocabulary) + tok] = as_int(vals[r]);
+        } else {
+            constexpr int lim = Columns == score_columns ? tc_vocab_rows : tc_vocab_wide_rows;
 #pragma unroll
-            for (int row = 0; row < 16; ++row) {
-                scores[((first + row) * vocabulary) + token] = static_cast<int>(values[row]);
-            }
+            for (int r = 0; r < lim; ++r)
+                scores[(r * vocabulary) + tok] = as_int(vals[r]);
         }
     }
     fence_before_sync();
 }
-
 template <int Columns>
-__global__ __launch_bounds__(decode_proj::threads,
+__global__ __launch_bounds__(proj::threads,
                              2) void vocabulary_scores(const __grid_constant__ CUtensorMap weight,
                                                        const __grid_constant__ CUtensorMap input,
                                                        int* scores, int count) {
@@ -573,196 +453,137 @@ __global__ __launch_bounds__(decode_proj::threads,
     alignas(1024) extern __shared__ unsigned char tiles[];
     __shared__ DecodePipeline<score_stages> pipe;
     const auto warp = threadIdx.x / warp_size;
-    const int first_token = static_cast<int>(blockIdx.x) * tile_rows;
-    if (threadIdx.x == 0) {
+    const int first_tok = as_int(blockIdx.x) * tile_rows;
+    if (threadIdx.x == 0)
         init_pipeline(pipe);
-    }
-    if (warp == mma_warp) {
-        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(
-                         shared_address(&pipe.tmem)),
-                     "r"(tmem_columns<Columns, 1>)
-                     : "memory");
-        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
-    }
+    if (warp == mma_warp)
+        allocate_tmem<Columns, 1>(pipe);
     __syncthreads();
     const auto shared = shared_address(tiles);
-    if (warp < consumer_warps) {
-        store_scores<Columns>(pipe, first_token, scores, count);
-    } else if (warp == mma_warp && threadIdx.x % warp_size == 0) {
+    if (warp < consumer_warps)
+        store_scores<Columns>(pipe, first_tok, scores, count);
+    else if (warp == mma_warp && threadIdx.x % warp_size == 0)
         multiply_scores<Columns>(pipe, shared);
-    } else if (warp == copy_warp && threadIdx.x % warp_size == 0) {
+    else if (warp == copy_warp && threadIdx.x % warp_size == 0)
         produce<score_chunk, Columns>(pipe, shared, {.weight = &weight, .activation = &input},
                                       {
-                                          .weight_row = first_token,
+                                          .weight_row = first_tok,
                                           .activation_row = 0,
                                           .first = 0,
                                           .count = width / score_chunk,
                                       });
-    }
     __syncthreads();
-    if (warp == mma_warp) {
-        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(pipe.tmem),
-                     "r"(tmem_columns<Columns, 1>)
-                     : "memory");
-    }
+    if (warp == mma_warp)
+        free_tmem<Columns, 1>(pipe);
 }
-
+cudaError_t set_smem(const void* fn, int bytes) {
+    return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
 }
-
-namespace tc_vocab {
-
-cudaError_t configure_paired_scores() {
-    return cudaFuncSetAttribute(vocabulary_scores<paired_columns>,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                score_shared_bytes<paired_columns>);
+template <int C> cudaError_t cfg_scores() {
+    return set_smem(reinterpret_cast<const void*>(vocabulary_scores<C>), score_shared_bytes<C>);
 }
-
-cudaError_t launch_paired_scores(const CUtensorMap& weight, const CUtensorMap& input, int* scores,
-                                 cudaStream_t stream) {
-    constexpr int blocks = vocabulary / decode_proj::tile_rows;
-    vocabulary_scores<paired_columns>
-        <<<blocks, decode_proj::threads, score_shared_bytes<paired_columns>, stream>>>(
-            weight, input, scores, paired_columns);
+template <int C>
+cudaError_t run_scores(const CUtensorMap& w, const CUtensorMap& in, int* s, int n,
+                       cudaStream_t st) {
+    vocabulary_scores<C>
+        <<<vocabulary / proj::tile_rows, proj::threads, score_shared_bytes<C>, st>>>(w, in, s, n);
     return cudaGetLastError();
 }
-
+}
+cudaError_t configure_paired_scores() {
+    return cfg_scores<paired_columns>();
+}
+cudaError_t launch_paired_scores(const CUtensorMap& w, const CUtensorMap& in, int* s,
+                                 cudaStream_t st) {
+    return run_scores<paired_columns>(w, in, s, paired_columns, st);
+}
 cudaError_t configure_packet_scores(int count) {
-    if (count <= tc_vocab_narrow_rows) {
-        return cudaFuncSetAttribute(vocabulary_scores<narrow_columns>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    score_shared_bytes<narrow_columns>);
-    }
-    if (count == tc_vocab_wide_rows) {
-        return cudaFuncSetAttribute(vocabulary_scores<wide_columns>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    score_shared_bytes<wide_columns>);
-    }
-    return cudaFuncSetAttribute(vocabulary_scores<score_columns>,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                score_shared_bytes<score_columns>);
+    if (count <= tc_vocab_narrow_rows)
+        return cfg_scores<narrow_columns>();
+    return count == tc_vocab_wide_rows ? cfg_scores<wide_columns>() : cfg_scores<score_columns>();
 }
-
 cudaError_t configure_short_screen() {
-    return cudaFuncSetAttribute(screen_short_scores, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                score_shared_bytes<short_columns>);
+    return set_smem(reinterpret_cast<const void*>(screen_short_scores),
+                    score_shared_bytes<short_columns>);
 }
-
 cudaError_t configure_short_seeds() {
-    return cudaFuncSetAttribute(improve_short_thresholds,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize, short_bf16_shared);
+    return set_smem(reinterpret_cast<const void*>(improve_short_thresholds), short_bf16_shared);
 }
-
 cudaError_t configure_short_replay() {
-    return cudaFuncSetAttribute(replay_short_tiles, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                short_bf16_shared);
+    return set_smem(reinterpret_cast<const void*>(replay_short_tiles), short_bf16_shared);
 }
-
 cudaError_t launch_pack_inputs(int count, const Inputs& inputs, Bf16* output, cudaStream_t stream) {
     pack_inputs<<<count, threads, 0, stream>>>(inputs, output);
     return cudaGetLastError();
 }
-
-cudaError_t launch_shared_stats(int count, const Bf16* original, const std::uint8_t* quantized,
-                                const float* maxima, Stats* output, cudaStream_t stream) {
-    shared_stats<<<count, threads, 0, stream>>>(original, quantized, maxima, output);
+cudaError_t launch_shared_stats(int count, const Bf16* orig, const std::uint8_t* q, const float* mx,
+                                Stats* out, cudaStream_t st) {
+    shared_stats<<<count, threads, 0, st>>>(orig, q, mx, out);
     return cudaGetLastError();
 }
-
-cudaError_t launch_vocabulary_scores(const CUtensorMap& weight, const CUtensorMap& input,
-                                     int* scores, int count, cudaStream_t stream) {
-    constexpr int blocks = vocabulary / decode_proj::tile_rows;
-    if (count <= tc_vocab_narrow_rows) {
-        vocabulary_scores<narrow_columns>
-            <<<blocks, decode_proj::threads, score_shared_bytes<narrow_columns>, stream>>>(
-                weight, input, scores, count);
-    } else if (count == tc_vocab_wide_rows) {
-        vocabulary_scores<wide_columns>
-            <<<blocks, decode_proj::threads, score_shared_bytes<wide_columns>, stream>>>(
-                weight, input, scores, count);
-    } else {
-        vocabulary_scores<score_columns>
-            <<<blocks, decode_proj::threads, score_shared_bytes<score_columns>, stream>>>(
-                weight, input, scores, count);
-    }
+cudaError_t launch_vocabulary_scores(const CUtensorMap& w, const CUtensorMap& in, int* s, int count,
+                                     cudaStream_t st) {
+    if (count <= tc_vocab_narrow_rows)
+        return run_scores<narrow_columns>(w, in, s, count, st);
+    return count == tc_vocab_wide_rows ? run_scores<wide_columns>(w, in, s, count, st)
+                                       : run_scores<score_columns>(w, in, s, count, st);
+}
+cudaError_t launch_lower_bounds(int count, int* s, const Stats* w, const Stats* in, Winner* seeds,
+                                cudaStream_t st) {
+    lower_bounds<<<dim3(tiles, count), threads, 0, st>>>(s, w, in, seeds);
     return cudaGetLastError();
 }
-
-cudaError_t launch_lower_bounds(int count, int* scores, const Stats* weight, const Stats* inputs,
-                                Winner* seeds, cudaStream_t stream) {
-    lower_bounds<<<dim3(tiles, count), threads, 0, stream>>>(scores, weight, inputs, seeds);
+cudaError_t launch_thresholds(int count, const Winner* seeds, const Bf16* w, const Inputs& in,
+                              float* thr, cudaStream_t st) {
+    thresholds<<<count, threads, 0, st>>>(seeds, w, in, thr);
     return cudaGetLastError();
 }
-
-cudaError_t launch_thresholds(int count, const Winner* seeds, const Bf16* weight,
-                              const Inputs& inputs, float* threshold, cudaStream_t stream) {
-    thresholds<<<count, threads, 0, stream>>>(seeds, weight, inputs, threshold);
+cudaError_t launch_candidates(int count, const int* b, const float* thr, int* cnt, int* ids,
+                              cudaStream_t st) {
+    candidates<<<dim3((vocabulary + threads - 1) / threads, count), threads, 0, st>>>(b, thr,
+                                                                                      {cnt, ids});
     return cudaGetLastError();
 }
-
-cudaError_t launch_candidates(int count, const int* bounds, const float* threshold,
-                              int* count_per_row, int* ids, cudaStream_t stream) {
-    candidates<<<dim3((vocabulary + threads - 1) / threads, count), threads, 0, stream>>>(
-        bounds, threshold, {count_per_row, ids});
+cudaError_t launch_refine(int count, const Bf16* w, const Inputs& in, const int* cnt,
+                          const int* ids, Winner* partial, cudaStream_t st) {
+    refine<<<dim3(refine_tiles, count), threads, 0, st>>>(w, in, {cnt, ids}, partial);
     return cudaGetLastError();
 }
-
-cudaError_t launch_refine(int count, const Bf16* weight, const Inputs& inputs,
-                          const int* count_per_row, const int* ids, Winner* partial,
-                          cudaStream_t stream) {
-    refine<<<dim3(refine_tiles, count), threads, 0, stream>>>(weight, inputs, {count_per_row, ids},
-                                                              partial);
+cudaError_t launch_finish(int count, const Winner* partial, const Outputs& out, cudaStream_t st) {
+    finish<<<count, threads, 0, st>>>(partial, out);
     return cudaGetLastError();
 }
-
-cudaError_t launch_finish(int count, const Winner* partial, const Outputs& outputs,
-                          cudaStream_t stream) {
-    finish<<<count, threads, 0, stream>>>(partial, outputs);
+cudaError_t launch_screen_short(const CUtensorMap& w, const CUtensorMap& in, const Stats* ws,
+                                const Stats* is, int* upper, float* lower, cudaStream_t st) {
+    screen_short_scores<<<short_tiles, proj::threads, score_shared_bytes<short_columns>, st>>>(
+        w, in, {ws, is}, upper, lower);
     return cudaGetLastError();
 }
-
-cudaError_t launch_screen_short(const CUtensorMap& weight, const CUtensorMap& input,
-                                const Stats* weight_stats, const Stats* input_stats, int* upper,
-                                float* lower, cudaStream_t stream) {
-    screen_short_scores<<<short_tiles, decode_proj::threads, score_shared_bytes<short_columns>,
-                          stream>>>(weight, input, {weight_stats, input_stats}, upper, lower);
+cudaError_t launch_select_short(const float* lower, float* thr, int* seeds, cudaStream_t st) {
+    select_short_seeds<<<short_rows, threads, 0, st>>>(lower, thr, seeds);
     return cudaGetLastError();
 }
-
-cudaError_t launch_select_short(const float* lower, float* threshold, int* seeds,
-                                cudaStream_t stream) {
-    select_short_seeds<<<short_rows, threads, 0, stream>>>(lower, threshold, seeds);
+cudaError_t launch_improve_short(const CUtensorMap& w, const CUtensorMap& in, const int* seeds,
+                                 float* thr, cudaStream_t st) {
+    improve_short_thresholds<<<short_rows, proj::threads, short_bf16_shared, st>>>(w, in, seeds,
+                                                                                   thr);
     return cudaGetLastError();
 }
-
-cudaError_t launch_improve_short(const CUtensorMap& weight, const CUtensorMap& input,
-                                 const int* seeds, float* threshold, cudaStream_t stream) {
-    improve_short_thresholds<<<short_rows, decode_proj::threads, short_bf16_shared, stream>>>(
-        weight, input, seeds, threshold);
+cudaError_t launch_collect_short(const int* upper, const float* thr, ShortCandidates* cands,
+                                 cudaStream_t st) {
+    collect_short_tiles<<<short_tiles, proj::tile_rows, 0, st>>>(upper, thr, cands);
     return cudaGetLastError();
 }
-
-cudaError_t launch_collect_short(const int* upper, const float* threshold,
-                                 ShortCandidates* candidates, cudaStream_t stream) {
-    collect_short_tiles<<<short_tiles, decode_proj::tile_rows, 0, stream>>>(upper, threshold,
-                                                                            candidates);
+cudaError_t launch_replay_short(const CUtensorMap& w, const CUtensorMap& in, const int* upper,
+                                const float* thr, const ShortCandidates* cands, Winner* partial,
+                                cudaStream_t st) {
+    replay_short_tiles<<<short_tiles, proj::threads, short_bf16_shared, st>>>(w, in, upper, thr,
+                                                                              cands, partial);
     return cudaGetLastError();
 }
-
-cudaError_t launch_replay_short(const CUtensorMap& weight, const CUtensorMap& input,
-                                const int* upper, const float* threshold,
-                                const ShortCandidates* candidates, Winner* partial,
-                                cudaStream_t stream) {
-    replay_short_tiles<<<short_tiles, decode_proj::threads, short_bf16_shared, stream>>>(
-        weight, input, upper, threshold, candidates, partial);
+cudaError_t launch_finish_short(const ShortCandidates* cands, const Winner* partial,
+                                const Outputs& out, cudaStream_t st) {
+    finish_short_rows<<<short_rows, threads, 0, st>>>(cands, partial, out);
     return cudaGetLastError();
 }
-
-cudaError_t launch_finish_short(const ShortCandidates* candidates, const Winner* partial,
-                                const Outputs& outputs, cudaStream_t stream) {
-    finish_short_rows<<<short_rows, threads, 0, stream>>>(candidates, partial, outputs);
-    return cudaGetLastError();
-}
-
-}
-
 }

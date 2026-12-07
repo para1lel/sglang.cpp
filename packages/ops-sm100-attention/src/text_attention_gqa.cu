@@ -1,523 +1,311 @@
-#include "sglang/text_attention.h"
-
 #include "sglang/decoder_cuda.cuh"
 #include "sglang/ops/verify_launch.h"
 #include "sglang/text/quantization/quantize_warp.cuh"
-
+#include "sglang/text_attention.h"
 #include <cuda_runtime.h>
-
 namespace sglang {
 namespace {
-
-constexpr int warp_size = 32;
-constexpr int rotary_dim = 64;
-constexpr int rotary_half = rotary_dim / 2;
-constexpr float rope_theta = 1.0e7F;
-constexpr float norm_epsilon = 1.0e-6F;
-
-static_assert(mxfp8_head_dim % warp_size == 0 && rotary_dim <= mxfp8_head_dim);
-
-__device__ float gemma_norm(float value, float inverse_rms, __nv_bfloat16 weight) {
-    return __bfloat162float(
-        __float2bfloat16(value * inverse_rms * (1.0F + __bfloat162float(weight))));
+using bf16 = __nv_bfloat16;
+using sz = std::size_t;
+constexpr int W = 32, RD = 64, RH = RD / 2, D = mxfp8_head_dim, MT = text_attention_max_tokens;
+constexpr float THETA = 1.0e7F, EPS = 1.0e-6F;
+static_assert(D % W == 0 && RD <= D);
+__device__ float gemma_norm(float v, float inv, bf16 w) {
+    return __bfloat162float(__float2bfloat16(v * inv * (1.0F + __bfloat162float(w))));
 }
-
-struct RotaryIndex {
-    std::size_t row;
-    int channel;
+struct RotIdx {
+    sz row;
+    int ch;
 };
-
-__device__ int rotary_position(int first_position, RotaryIndex index) {
-    return first_position + static_cast<int>(index.row);
+__device__ int rot_pos(int f, RotIdx i) {
+    return f + static_cast<int>(i.row);
 }
-
-__device__ int rotary_position(const int* first_position, RotaryIndex index) {
-    return *first_position + static_cast<int>(index.row);
+__device__ int rot_pos(const int* f, RotIdx i) {
+    return *f + static_cast<int>(i.row);
 }
-
-__device__ int rotary_position(const MropePosition* positions, RotaryIndex index) {
-    const auto& position = positions[index.row];
-    const int channel = index.channel;
-    if (channel % 3 == 1) {
-        return position.height;
-    }
-    if (channel % 3 == 2 && channel < 30) {
-        return position.width;
-    }
-    return position.temporal;
+__device__ int rot_pos(const MropePosition* ps, RotIdx i) {
+    const auto& p = ps[i.row];
+    if (i.ch % 3 == 1)
+        return p.height;
+    if (i.ch % 3 == 2 && i.ch < 30)
+        return p.width;
+    return p.temporal;
 }
-
 struct GqaHead {
-    const __nv_bfloat16* input;
-    const __nv_bfloat16* norm;
-    __nv_bfloat16* output;
+    const bf16 *in, *norm;
+    bf16* out;
 };
-
-struct GqaHeadIndex {
-    std::size_t row;
+struct HeadIdx {
+    sz row;
     unsigned head;
 };
-
-template <typename Position>
-__device__ __forceinline__ void gqa_preprocess_head(Position first_position, std::size_t row,
-                                                    GqaHead tensors) {
-    const auto channel = static_cast<int>(threadIdx.x);
-    const auto* input = tensors.input;
-    const auto* norm = tensors.norm;
-    auto* output = tensors.output;
-    __shared__ float warp_squares[mxfp8_head_dim / warp_size];
-    const float value = __bfloat162float(input[channel]);
-    float squares = value * value;
-    for (int offset = warp_size / 2; offset > 0; offset /= 2) {
-        squares += __shfl_xor_sync(0xffffffffU, squares, offset);
-    }
-    if (channel % warp_size == 0) {
-        warp_squares[channel / warp_size] = squares;
-    }
+struct PrepTensors {
+    GqaHead q, k;
+};
+template <typename Pos> __device__ __forceinline__ void prep_head(Pos first, sz row, GqaHead t) {
+    const int ch = static_cast<int>(threadIdx.x);
+    __shared__ float wsq[D / W];
+    const float v = __bfloat162float(t.in[ch]);
+    float sq = v * v;
+    for (int d = W / 2; d > 0; d /= 2)
+        sq += __shfl_xor_sync(0xffffffffU, sq, d);
+    if (ch % W == 0)
+        wsq[ch / W] = sq;
     __syncthreads();
     float sum = 0.0F;
 #pragma unroll
-    for (float warp_square : warp_squares) {
-        sum += warp_square;
-    }
-    const float inverse_rms = rsqrtf((sum / mxfp8_head_dim) + norm_epsilon);
-    const float normalized = gemma_norm(value, inverse_rms, norm[channel]);
-    if (channel < rotary_half) {
-        const int other = channel + rotary_half;
-        const float paired = gemma_norm(__bfloat162float(input[other]), inverse_rms, norm[other]);
-        const float power = static_cast<float>(channel) / rotary_half;
-        const float inverse_frequency = 1.0F / powf(rope_theta, power);
-        const auto position = static_cast<float>(rotary_position(first_position, {row, channel}));
-        float sine = 0.0F;
-        float cosine = 0.0F;
-        sincosf(position * inverse_frequency, &sine, &cosine);
-        sine = __bfloat162float(__float2bfloat16(sine));
-        cosine = __bfloat162float(__float2bfloat16(cosine));
-        output[channel] = __float2bfloat16(fmaf(normalized, cosine, -paired * sine));
-        output[other] = __float2bfloat16(fmaf(paired, cosine, normalized * sine));
-    } else if (channel >= rotary_dim) {
-        output[channel] = __float2bfloat16(normalized);
+    for (float ws : wsq)
+        sum += ws;
+    const float inv = rsqrtf((sum / D) + EPS);
+    const float nm = gemma_norm(v, inv, t.norm[ch]);
+    if (ch < RH) {
+        const int oth = ch + RH;
+        const float pr = gemma_norm(__bfloat162float(t.in[oth]), inv, t.norm[oth]);
+        const float ifreq = 1.0F / powf(THETA, static_cast<float>(ch) / RH);
+        float s = 0.0F;
+        float c = 0.0F;
+        sincosf(float(rot_pos(first, {row, ch})) * ifreq, &s, &c);
+        s = __bfloat162float(__float2bfloat16(s));
+        c = __bfloat162float(__float2bfloat16(c));
+        t.out[ch] = __float2bfloat16(fmaf(nm, c, -pr * s));
+        t.out[oth] = __float2bfloat16(fmaf(pr, c, nm * s));
+    } else if (ch >= RD) {
+        t.out[ch] = __float2bfloat16(nm);
     }
 }
-
-struct GqaPreprocessTensors {
-    GqaHead query;
-    GqaHead key;
-};
-
-__device__ __forceinline__ GqaHead query_head(GqaHeadIndex index, int query_heads, GqaHead query) {
-    const auto head = (index.row * static_cast<std::size_t>(query_heads)) + index.head;
-    const auto offset = head * mxfp8_head_dim;
-    return {query.input + (2 * offset), query.norm, query.output + offset};
+__device__ __forceinline__ GqaHead q_head(HeadIdx idx, int qh, GqaHead q) {
+    const auto off = ((idx.row * static_cast<sz>(qh)) + idx.head) * D;
+    return {q.in + (2 * off), q.norm, q.out + off};
 }
-
-template <bool IncludeQueries = true, typename Position>
-__device__ __forceinline__ void preprocess_row_head(Position position, GqaHeadIndex index,
-                                                    GqaGeometry geometry,
-                                                    GqaPreprocessTensors tensors) {
-    const auto query_heads = static_cast<unsigned>(geometry.query_heads);
-    if constexpr (IncludeQueries) {
-        if (index.head < query_heads) {
-            gqa_preprocess_head(position, index.row,
-                                query_head(index, geometry.query_heads, tensors.query));
+template <bool IncQ = true, typename Pos>
+__device__ __forceinline__ void prep_row_head(Pos pos, HeadIdx idx, GqaGeometry g, PrepTensors t) {
+    if constexpr (IncQ) {
+        if (idx.head < static_cast<unsigned>(g.query_heads)) {
+            prep_head(pos, idx.row, q_head(idx, g.query_heads, t.q));
             return;
         }
-        index.head -= query_heads;
+        idx.head -= static_cast<unsigned>(g.query_heads);
     }
-    const auto head = (index.row * static_cast<std::size_t>(geometry.kv_heads)) + index.head;
-    const auto offset = head * mxfp8_head_dim;
-    gqa_preprocess_head(
-        position, index.row,
-        {tensors.key.input + offset, tensors.key.norm, tensors.key.output + offset});
+    const auto off = ((idx.row * static_cast<sz>(g.kv_heads)) + idx.head) * D;
+    prep_head(pos, idx.row, {t.k.in + off, t.k.norm, t.k.out + off});
 }
-
-template <typename Position, bool IncludeQueries = true>
-__global__ void gqa_preprocess(Position first_position, int query_heads, int kv_heads,
-                               const __nv_bfloat16* q_gate, const __nv_bfloat16* keys,
-                               const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                               __nv_bfloat16* rope_queries, __nv_bfloat16* rope_keys) {
-    const auto head_count = static_cast<unsigned>((IncludeQueries ? query_heads : 0) + kv_heads);
-    preprocess_row_head<IncludeQueries>(
-        first_position, {blockIdx.x / head_count, blockIdx.x % head_count}, {query_heads, kv_heads},
-        {{q_gate, q_norm, rope_queries}, {keys, k_norm, rope_keys}});
+template <typename Pos, bool IncQ = true>
+__global__ void gqa_preprocess(Pos first, int qh, int kvh, const bf16* qg, const bf16* k,
+                               const bf16* qn, const bf16* kn, bf16* rq, bf16* rk) {
+    const auto h = static_cast<unsigned>((IncQ ? qh : 0) + kvh);
+    prep_row_head<IncQ>(first, {blockIdx.x / h, blockIdx.x % h}, {qh, kvh},
+                        {{qg, qn, rq}, {k, kn, rk}});
 }
-
-template <typename Position>
-__global__ void gqa_preprocess_queries(Position position, int query_heads,
-                                       const __nv_bfloat16* q_gate, const __nv_bfloat16* norm,
-                                       __nv_bfloat16* queries) {
-    const auto heads = static_cast<unsigned>(query_heads);
-    const auto tensors =
-        query_head({blockIdx.x / heads, blockIdx.x % heads}, query_heads, {q_gate, norm, queries});
-    gqa_preprocess_head(position, blockIdx.x / heads, tensors);
+template <typename Pos>
+__global__ void gqa_preprocess_queries(Pos pos, int qh, const bf16* qg, const bf16* nm, bf16* q) {
+    const auto h = static_cast<unsigned>(qh);
+    prep_head(pos, blockIdx.x / h, q_head({blockIdx.x / h, blockIdx.x % h}, qh, {qg, nm, q}));
 }
-
-template <int Capacity, bool IncludeQueries = true>
+template <int Cap, bool IncQ = true>
 __global__ void gqa_verify_preprocess_kernel(
-    const __grid_constant__ decoder::GqaVerifyRows<decoder::GqaVerifyPreprocessRow, Capacity> batch,
-    int query_heads, int kv_heads, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm) {
-    const auto& row = batch.rows[blockIdx.x];
-    preprocess_row_head<IncludeQueries>(
-        row.position, {0, blockIdx.y}, {query_heads, kv_heads},
-        {{row.q_gate, q_norm, row.rope_queries}, {row.keys, k_norm, row.rope_keys}});
+    const __grid_constant__ decoder::GqaVerifyRows<decoder::GqaVerifyPreprocessRow, Cap> b, int qh,
+    int kvh, const bf16* qn, const bf16* kn) {
+    const auto& r = b.rows[blockIdx.x];
+    prep_row_head<IncQ>(r.position, {0, blockIdx.y}, {qh, kvh},
+                        {{r.q_gate, qn, r.rope_queries}, {r.keys, kn, r.rope_keys}});
 }
-
 __global__ void
 live_preprocess(const __grid_constant__ decoder::GqaVerifyRows<decoder::GqaVerifyPreprocessRow,
                                                                decoder::sm100_verify_max_rows>
-                    batch,
-                const int* rotary, int query_heads, int kv_heads, const __nv_bfloat16* q_norm,
-                const __nv_bfloat16* k_norm) {
-    const auto& row = batch.rows[blockIdx.x];
-    preprocess_row_head(
-        rotary[blockIdx.x], {0, blockIdx.y}, {query_heads, kv_heads},
-        {{row.q_gate, q_norm, row.rope_queries}, {row.keys, k_norm, row.rope_keys}});
+                    b,
+                const int* rot, int qh, int kvh, const bf16* qn, const bf16* kn) {
+    const auto& r = b.rows[blockIdx.x];
+    prep_row_head(rot[blockIdx.x], {0, blockIdx.y}, {qh, kvh},
+                  {{r.q_gate, qn, r.rope_queries}, {r.keys, kn, r.rope_keys}});
 }
-
-struct GatedAttentionValue {
-    __nv_bfloat16 gate;
-    __nv_bfloat16 attention;
+struct GatedVal {
+    bf16 gate, attn;
 };
-
-__device__ __forceinline__ __nv_bfloat16 gated_attention(GatedAttentionValue input) {
-    const float value = __bfloat162float(input.attention);
-    const float sigmoid = 1.0F / (1.0F + expf(-__bfloat162float(input.gate)));
-    return __float2bfloat16(value * sigmoid);
-}
-
-struct GatedAttentionInputs {
-    const __nv_bfloat16* q_gate;
-    const __nv_bfloat16* attention;
+struct GatedIn {
+    const bf16 *qg, *attn;
 };
-
-__device__ __forceinline__ void gqa_postgate_head(std::size_t row_head, GatedAttentionInputs input,
-                                                  __nv_bfloat16* output) {
-    const auto channel = threadIdx.x;
-    const auto gate = input.q_gate[(((row_head * 2) + 1) * mxfp8_head_dim) + channel];
-    const std::size_t output_index = (row_head * mxfp8_head_dim) + channel;
-    output[output_index] = gated_attention({gate, input.attention[output_index]});
+__device__ __forceinline__ bf16 gated_attn(GatedVal in) {
+    return __float2bfloat16(__bfloat162float(in.attn) / (1.0F + expf(-__bfloat162float(in.gate))));
 }
-
-__global__ void gqa_postgate(const __nv_bfloat16* q_gate, const __nv_bfloat16* attention,
-                             __nv_bfloat16* output) {
-    gqa_postgate_head(blockIdx.x, {q_gate, attention}, output);
+__device__ __forceinline__ void postgate_head(sz rh, GatedIn in, bf16* out) {
+    const auto ch = threadIdx.x;
+    const auto gate = in.qg[(((rh * 2) + 1) * D) + ch];
+    const sz idx = (rh * D) + ch;
+    out[idx] = gated_attn({gate, in.attn[idx]});
 }
-
-struct GatedAttentionPairs {
-    __nv_bfloat162 first;
-    __nv_bfloat162 second;
-};
-
-__device__ __forceinline__ GatedAttentionPairs gqa_postgate_pairs(GatedAttentionInputs input,
-                                                                  std::size_t offset) {
-    const auto head = offset / mxfp8_head_dim;
-    const auto* gates = reinterpret_cast<const __nv_bfloat162*>(input.q_gate + offset +
-                                                                ((head + 1) * mxfp8_head_dim));
-    const auto* inputs = reinterpret_cast<const __nv_bfloat162*>(input.attention + offset);
-    const auto& gate_first = gates[0];
-    const auto& gate_second = gates[1];
-    const auto& first = inputs[0];
-    const auto& second = inputs[1];
-    return {
-        {gated_attention({gate_first.x, first.x}), gated_attention({gate_first.y, first.y})},
-        {gated_attention({gate_second.x, second.x}), gated_attention({gate_second.y, second.y})},
-    };
+__global__ void gqa_postgate(const bf16* qg, const bf16* attn, bf16* out) {
+    postgate_head(blockIdx.x, {qg, attn}, out);
 }
-
-__global__ void gqa_postgate_quantize(const __nv_bfloat16* q_gate, const __nv_bfloat16* attention,
-                                      int q_width, TextFp8Activation output) {
+__global__ void gqa_postgate_quantize(GatedIn in, int qw, TextFp8Activation out) {
     using namespace text_kernel;
-    static_assert(text_fp8_group_size == warp_width * 4);
-    static_assert(mxfp8_head_dim % text_fp8_group_size == 0);
-    const int groups_per_row = q_width / text_fp8_group_size;
-    const int group =
+    constexpr int G = text_fp8_group_size;
+    static_assert(G == warp_width * 4 && D % G == 0);
+    const int grp =
         (static_cast<int>(blockIdx.x) * block_warps) + (static_cast<int>(threadIdx.x) / warp_width);
     const int lane = static_cast<int>(threadIdx.x) % warp_width;
-    const int offset = (group * text_fp8_group_size) + (lane * 4);
-    const auto row = static_cast<std::size_t>(blockIdx.y);
-    const auto width = static_cast<std::size_t>(q_width);
-    const auto [first, second] =
-        gqa_postgate_pairs({q_gate + (row * 2 * width), attention + (row * width)}, offset);
-    output.values += row * q_width;
-    output.scales += row * groups_per_row;
-    quantize_warp_pairs({first, second}, {group, offset, lane}, output);
+    const int off = (grp * G) + (lane * 4);
+    const sz row = blockIdx.y;
+    const sz width = static_cast<sz>(qw);
+    const sz head = static_cast<sz>(off) / D;
+    const auto* g =
+        reinterpret_cast<const __nv_bfloat162*>(in.qg + (row * 2 * width) + off + ((head + 1) * D));
+    const auto* a = reinterpret_cast<const __nv_bfloat162*>(in.attn + (row * width) + off);
+    const __nv_bfloat162 f{gated_attn({g[0].x, a[0].x}), gated_attn({g[0].y, a[0].y})};
+    const __nv_bfloat162 s{gated_attn({g[1].x, a[1].x}), gated_attn({g[1].y, a[1].y})};
+    out.values += row * qw;
+    out.scales += row * (qw / G);
+    quantize_warp_pairs({f, s}, {grp, off, lane}, out);
 }
-
-template <int Capacity>
+template <int Cap>
 __global__ void gqa_verify_postgate_kernel(
-    const __grid_constant__ decoder::GqaVerifyRows<decoder::GqaVerifyGateRow, Capacity> batch) {
-    const auto& row = batch.rows[blockIdx.x];
-    gqa_postgate_head(blockIdx.y, {row.q_gate, row.attention}, row.attention);
+    const __grid_constant__ decoder::GqaVerifyRows<decoder::GqaVerifyGateRow, Cap> b) {
+    const auto& r = b.rows[blockIdx.x];
+    postgate_head(blockIdx.y, {r.q_gate, r.attention}, r.attention);
 }
-
+template <bool IncQ, typename Pos>
+cudaError_t launch_prep(Pos first, int rows, const bf16* qg, const bf16* k, const bf16* qn,
+                        const bf16* kn, bf16* rq, bf16* rk, cudaStream_t st, GqaGeometry g) {
+    if constexpr (std::is_pointer_v<Pos>) {
+        if (!first)
+            return cudaErrorInvalidValue;
+    } else if (first < 0 || first > MT - rows) {
+        return cudaErrorInvalidValue;
+    }
+    if (rows <= 0 || rows > MT || !k || !kn || !rk || !gqa_geometry_valid(g) ||
+        (IncQ && (!qg || !qn || !rq)))
+        return cudaErrorInvalidValue;
+    const int h = (IncQ ? g.query_heads : 0) + g.kv_heads;
+    gqa_preprocess<Pos, IncQ><<<rows * h, D, 0, st>>>(first, IncQ ? g.query_heads : 0, g.kv_heads,
+                                                      qg, k, qn, kn, rq, rk);
+    return cudaGetLastError();
 }
-
-cudaError_t text_gqa_preprocess(int first_position, int token_count, const __nv_bfloat16* q_gate,
-                                const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                GqaGeometry geometry) {
-    if (token_count == 0) {
+}
+cudaError_t text_gqa_preprocess(int fp, int n, const bf16* qg, const bf16* k, const bf16* qn,
+                                const bf16* kn, bf16* rq, bf16* rk, cudaStream_t st,
+                                GqaGeometry g) {
+    return n == 0 ? cudaSuccess : launch_prep<true>(fp, n, qg, k, qn, kn, rq, rk, st, g);
+}
+cudaError_t text_gqa_preprocess_keys(int fp, int n, const bf16* k, const bf16* kn, bf16* rk,
+                                     cudaStream_t st, GqaGeometry g) {
+    return launch_prep<false>(fp, n, nullptr, k, nullptr, kn, nullptr, rk, st, g);
+}
+cudaError_t text_gqa_postgate(int n, const bf16* qg, const bf16* attn, bf16* out, cudaStream_t st,
+                              GqaGeometry g) {
+    if (n == 0)
         return cudaSuccess;
-    }
-    if (token_count < 0 || token_count > text_attention_max_tokens || first_position < 0 ||
-        first_position > text_attention_max_tokens - token_count || q_gate == nullptr ||
-        keys == nullptr || q_norm == nullptr || k_norm == nullptr || rope_queries == nullptr ||
-        rope_keys == nullptr || !gqa_geometry_valid(geometry)) {
+    if (n < 0 || n > MT || (qg == nullptr) || (attn == nullptr) || (out == nullptr) ||
+        !gqa_geometry_valid(g))
         return cudaErrorInvalidValue;
-    }
-    const int blocks = token_count * (geometry.query_heads + geometry.kv_heads);
-    gqa_preprocess<int><<<dim3(blocks), dim3(mxfp8_head_dim), 0, stream>>>(
-        first_position, geometry.query_heads, geometry.kv_heads, q_gate, keys, q_norm, k_norm,
-        rope_queries, rope_keys);
+    gqa_postgate<<<n * g.query_heads, D, 0, st>>>(qg, attn, out);
     return cudaGetLastError();
 }
-
-cudaError_t text_gqa_preprocess_keys(int first_position, int token_count, const __nv_bfloat16* keys,
-                                     const __nv_bfloat16* k_norm, __nv_bfloat16* rope_keys,
-                                     cudaStream_t stream, GqaGeometry geometry) {
-    if (token_count <= 0 || token_count > text_attention_max_tokens || first_position < 0 ||
-        first_position > text_attention_max_tokens - token_count || keys == nullptr ||
-        k_norm == nullptr || rope_keys == nullptr || !gqa_geometry_valid(geometry)) {
+cudaError_t decoder::decode_gqa_preprocess(const int* pos, const bf16* qg, const bf16* k,
+                                           const bf16* qn, const bf16* kn, bf16* rq, bf16* rk,
+                                           cudaStream_t st, GqaGeometry g) {
+    if (!gqa_geometry_valid(g))
         return cudaErrorInvalidValue;
-    }
-    int query_heads = 0;
-    const __nv_bfloat16* unused_input = nullptr;
-    __nv_bfloat16* unused_output = nullptr;
-    gqa_preprocess<int, false><<<token_count * geometry.kv_heads, mxfp8_head_dim, 0, stream>>>(
-        first_position, query_heads, geometry.kv_heads, unused_input, keys, unused_input, k_norm,
-        unused_output, rope_keys);
+    gqa_preprocess<const int*><<<g.query_heads + g.kv_heads, D, 0, st>>>(
+        pos, g.query_heads, g.kv_heads, qg, k, qn, kn, rq, rk);
     return cudaGetLastError();
 }
-
-cudaError_t text_gqa_postgate(int token_count, const __nv_bfloat16* q_gate,
-                              const __nv_bfloat16* attention, __nv_bfloat16* output,
-                              cudaStream_t stream, GqaGeometry geometry) {
-    if (token_count == 0) {
-        return cudaSuccess;
-    }
-    if (token_count < 0 || token_count > text_attention_max_tokens || q_gate == nullptr ||
-        attention == nullptr || output == nullptr || !gqa_geometry_valid(geometry)) {
-        return cudaErrorInvalidValue;
-    }
-    void* arguments[] = {
-        static_cast<void*>(&q_gate),
-        static_cast<void*>(&attention),
-        static_cast<void*>(&output),
-    };
-    return cudaLaunchKernel(gqa_postgate, dim3(token_count * geometry.query_heads),
-                            dim3(mxfp8_head_dim), arguments, 0, stream);
+cudaError_t decoder::mrope_gqa_preprocess(const MropePosition* ps, int rows, const bf16* qg,
+                                          const bf16* k, const bf16* qn, const bf16* kn, bf16* rq,
+                                          bf16* rk, cudaStream_t st, GqaGeometry g) {
+    return launch_prep<true>(ps, rows, qg, k, qn, kn, rq, rk, st, g);
 }
-
-cudaError_t decoder::decode_gqa_preprocess(const int* position, const __nv_bfloat16* q_gate,
-                                           const __nv_bfloat16* keys, const __nv_bfloat16* q_norm,
-                                           const __nv_bfloat16* k_norm, __nv_bfloat16* rope_queries,
-                                           __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                           GqaGeometry geometry) {
-    if (!gqa_geometry_valid(geometry)) {
+cudaError_t decoder::prefill_gqa_queries(int pos, const MropePosition* ps, int rows, const bf16* qg,
+                                         const bf16* nm, bf16* q, cudaStream_t st, GqaGeometry g) {
+    if (rows <= 0 || rows > MT || (qg == nullptr) || (nm == nullptr) || (q == nullptr) ||
+        ((ps == nullptr) && (pos < 0 || pos > MT - rows)) || !gqa_geometry_valid(g))
         return cudaErrorInvalidValue;
-    }
-    const int blocks = geometry.query_heads + geometry.kv_heads;
-    gqa_preprocess<const int*><<<dim3(blocks), dim3(mxfp8_head_dim), 0, stream>>>(
-        position, geometry.query_heads, geometry.kv_heads, q_gate, keys, q_norm, k_norm,
-        rope_queries, rope_keys);
-    return cudaGetLastError();
-}
-
-cudaError_t decoder::mrope_gqa_preprocess(const MropePosition* positions, int rows,
-                                          const __nv_bfloat16* q_gate, const __nv_bfloat16* keys,
-                                          const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                                          __nv_bfloat16* rope_queries, __nv_bfloat16* rope_keys,
-                                          cudaStream_t stream, GqaGeometry geometry) {
-    if (rows <= 0 || rows > text_attention_max_tokens || positions == nullptr ||
-        q_gate == nullptr || keys == nullptr || q_norm == nullptr || k_norm == nullptr ||
-        rope_queries == nullptr || rope_keys == nullptr || !gqa_geometry_valid(geometry)) {
-        return cudaErrorInvalidValue;
-    }
-    const int blocks = rows * (geometry.query_heads + geometry.kv_heads);
-    gqa_preprocess<const MropePosition*><<<blocks, mxfp8_head_dim, 0, stream>>>(
-        positions, geometry.query_heads, geometry.kv_heads, q_gate, keys, q_norm, k_norm,
-        rope_queries, rope_keys);
-    return cudaGetLastError();
-}
-
-cudaError_t decoder::prefill_gqa_queries(int position, const MropePosition* positions, int rows,
-                                         const __nv_bfloat16* q_gate, const __nv_bfloat16* norm,
-                                         __nv_bfloat16* queries, cudaStream_t stream,
-                                         GqaGeometry geometry) {
-    if (rows <= 0 || rows > text_attention_max_tokens || q_gate == nullptr || norm == nullptr ||
-        queries == nullptr ||
-        (positions == nullptr && (position < 0 || position > text_attention_max_tokens - rows)) ||
-        !gqa_geometry_valid(geometry)) {
-        return cudaErrorInvalidValue;
-    }
-    const auto launch = [&](auto first) {
-        gqa_preprocess_queries<decltype(first)>
-            <<<rows * geometry.query_heads, mxfp8_head_dim, 0, stream>>>(
-                first, geometry.query_heads, q_gate, norm, queries);
+    const auto go = [&](auto f) {
+        gqa_preprocess_queries<decltype(f)>
+            <<<rows * g.query_heads, D, 0, st>>>(f, g.query_heads, qg, nm, q);
         return cudaGetLastError();
     };
-    return positions != nullptr ? launch(positions) : launch(position);
+    return (ps != nullptr) ? go(ps) : go(pos);
 }
-
-cudaError_t decoder::mrope_gqa_preprocess_keys(const MropePosition* positions, int rows,
-                                               const __nv_bfloat16* keys,
-                                               const __nv_bfloat16* k_norm,
-                                               __nv_bfloat16* rope_keys, cudaStream_t stream,
-                                               GqaGeometry geometry) {
-    if (rows <= 0 || rows > text_attention_max_tokens || positions == nullptr || keys == nullptr ||
-        k_norm == nullptr || rope_keys == nullptr || !gqa_geometry_valid(geometry)) {
+cudaError_t decoder::mrope_gqa_preprocess_keys(const MropePosition* ps, int rows, const bf16* k,
+                                               const bf16* kn, bf16* rk, cudaStream_t st,
+                                               GqaGeometry g) {
+    return launch_prep<false>(ps, rows, nullptr, k, nullptr, kn, nullptr, rk, st, g);
+}
+std::optional<cudaError_t>
+decoder::try_prefill_gqa_postgate_quantize(int rows, const bf16* qg, const bf16* attn,
+                                           TextFp8Activation act, cudaStream_t st, GqaGeometry g) {
+    using namespace text_kernel;
+    if (!gqa_geometry_valid(g))
         return cudaErrorInvalidValue;
-    }
-    int query_heads = 0;
-    const __nv_bfloat16* unused_input = nullptr;
-    __nv_bfloat16* unused_output = nullptr;
-    gqa_preprocess<const MropePosition*, false>
-        <<<rows * geometry.kv_heads, mxfp8_head_dim, 0, stream>>>(
-            positions, query_heads, geometry.kv_heads, unused_input, keys, unused_input, k_norm,
-            unused_output, rope_keys);
+    const int qw = g.query_heads * D;
+    const int blks = qw / (text_fp8_group_size * block_warps);
+    if (rows != 4096 || qw % (text_fp8_group_size * block_warps) != 0 || (qg == nullptr) ||
+        (attn == nullptr) || (act.values == nullptr) || (act.scales == nullptr) ||
+        !aligned(qg, alignof(__nv_bfloat162)) || !aligned(attn, alignof(__nv_bfloat162)) ||
+        !aligned(act.values, alignof(__nv_fp8x4_storage_t)) || !aligned(act.scales, alignof(float)))
+        return std::nullopt;
+    if (const auto pend = cudaGetLastError(); pend != cudaSuccess)
+        return pend;
+    gqa_postgate_quantize<<<dim3(blks, rows), block_threads, 0, st>>>({qg, attn}, qw, act);
     return cudaGetLastError();
 }
-
-std::optional<cudaError_t> decoder::try_prefill_gqa_postgate_quantize(
-    int rows, const __nv_bfloat16* q_gate, const __nv_bfloat16* attention,
-    TextFp8Activation activation, cudaStream_t stream, GqaGeometry geometry) {
-    using namespace text_kernel;
-    if (!gqa_geometry_valid(geometry)) {
-        return cudaErrorInvalidValue;
-    }
-    int q_width = geometry.query_heads * mxfp8_head_dim;
-    const int blocks = q_width / (text_fp8_group_size * block_warps);
-    if (rows != 4096 || q_width % (text_fp8_group_size * block_warps) != 0 || q_gate == nullptr ||
-        attention == nullptr || activation.values == nullptr || activation.scales == nullptr ||
-        !aligned(q_gate, alignof(__nv_bfloat162)) || !aligned(attention, alignof(__nv_bfloat162)) ||
-        !aligned(activation.values, alignof(__nv_fp8x4_storage_t)) ||
-        !aligned(activation.scales, alignof(float))) {
-        return std::nullopt;
-    }
-    const auto pending = cudaGetLastError();
-    if (pending != cudaSuccess)
-        return pending;
-    void* args[] = {
-        static_cast<void*>(&q_gate),
-        static_cast<void*>(&attention),
-        &q_width,
-        &activation,
-    };
-    const auto status =
-        cudaLaunchKernel(gqa_postgate_quantize, dim3(blocks, rows), block_threads, args, 0, stream);
-    const auto recorded = cudaGetLastError();
-    return status == cudaSuccess ? recorded : status;
-}
-
 namespace decoder {
 namespace {
-
-template <int Capacity>
-cudaError_t launch_verify_preprocess(const GqaVerifyRows<GqaVerifyPreprocessRow, Capacity>& batch,
-                                     int count, const Bf16* q_norm, const Bf16* k_norm,
-                                     cudaStream_t stream, GqaGeometry geometry) {
-    if (count <= 0 || count > Capacity || q_norm == nullptr || k_norm == nullptr ||
-        !gqa_geometry_valid(geometry)) {
+template <int Cap, bool IncQ = true>
+cudaError_t launch_vp(const GqaVerifyRows<GqaVerifyPreprocessRow, Cap>& b, int cnt, const Bf16* qn,
+                      const Bf16* kn, cudaStream_t st, GqaGeometry g) {
+    if (cnt <= 0 || cnt > Cap || !kn || (IncQ && !qn) || !gqa_geometry_valid(g))
         return cudaErrorInvalidValue;
-    }
-    for (int index = 0; index < count; ++index) {
-        const auto& row = batch.rows[index];
-        if (row.position < 0 || row.position >= text_attention_max_tokens ||
-            row.q_gate == nullptr || row.keys == nullptr || row.rope_queries == nullptr ||
-            row.rope_keys == nullptr) {
+    for (int i = 0; i < cnt; ++i)
+        if (const auto& r = b.rows[i]; r.position < 0 || r.position >= MT || !r.keys ||
+                                       !r.rope_keys || (IncQ && (!r.q_gate || !r.rope_queries)))
             return cudaErrorInvalidValue;
-        }
-    }
-    auto launch_batch = batch;
-    gqa_verify_preprocess_kernel<Capacity>
-        <<<dim3(count, geometry.query_heads + geometry.kv_heads), mxfp8_head_dim, 0, stream>>>(
-            launch_batch, geometry.query_heads, geometry.kv_heads, q_norm, k_norm);
+    const int h = (IncQ ? g.query_heads : 0) + g.kv_heads;
+    gqa_verify_preprocess_kernel<Cap, IncQ>
+        <<<dim3(cnt, h), D, 0, st>>>(b, IncQ ? g.query_heads : 0, g.kv_heads, qn, kn);
     return cudaGetLastError();
 }
-
+template <int Cap>
+cudaError_t launch_vg(const GqaVerifyRows<GqaVerifyGateRow, Cap>& b, int cnt, cudaStream_t st,
+                      GqaGeometry g) {
+    if (cnt <= 0 || cnt > Cap || !gqa_geometry_valid(g))
+        return cudaErrorInvalidValue;
+    for (int i = 0; i < cnt; ++i)
+        if (!b.rows[i].q_gate || !b.rows[i].attention)
+            return cudaErrorInvalidValue;
+    gqa_verify_postgate_kernel<Cap><<<dim3(cnt, g.query_heads), D, 0, st>>>(b);
+    return cudaGetLastError();
 }
-
-cudaError_t gqa_verify_preprocess(
-    const GqaVerifyRows<GqaVerifyPreprocessRow, target_split_eager_max_rows>& batch, int count,
-    const Bf16* q_norm, const Bf16* k_norm, cudaStream_t stream, GqaGeometry geometry) {
-    return launch_verify_preprocess<target_split_eager_max_rows>(batch, count, q_norm, k_norm,
-                                                                 stream, geometry);
 }
-
 cudaError_t
-gqa_verify_preprocess(const GqaVerifyRows<GqaVerifyPreprocessRow, sm100_verify_max_rows>& batch,
-                      int count, const Bf16* q_norm, const Bf16* k_norm, cudaStream_t stream,
-                      GqaGeometry geometry) {
-    return launch_verify_preprocess<sm100_verify_max_rows>(batch, count, q_norm, k_norm, stream,
-                                                           geometry);
+gqa_verify_preprocess(const GqaVerifyRows<GqaVerifyPreprocessRow, target_split_eager_max_rows>& b,
+                      int n, const Bf16* qn, const Bf16* kn, cudaStream_t st, GqaGeometry g) {
+    return launch_vp<target_split_eager_max_rows>(b, n, qn, kn, st, g);
 }
-
-cudaError_t gqa_verify_preprocess_bound(
-    const GqaVerifyRows<GqaVerifyPreprocessRow, sm100_verify_max_rows>& batch, int rows,
-    const int* rotary, GqaGeometry geometry, const Bf16* q_norm, const Bf16* k_norm,
-    cudaStream_t stream) {
-    live_preprocess<<<dim3(rows, geometry.query_heads + geometry.kv_heads), mxfp8_head_dim, 0,
-                      stream>>>(batch, rotary, geometry.query_heads, geometry.kv_heads, q_norm,
-                                k_norm);
+cudaError_t
+gqa_verify_preprocess(const GqaVerifyRows<GqaVerifyPreprocessRow, sm100_verify_max_rows>& b, int n,
+                      const Bf16* qn, const Bf16* kn, cudaStream_t st, GqaGeometry g) {
+    return launch_vp<sm100_verify_max_rows>(b, n, qn, kn, st, g);
+}
+cudaError_t
+gqa_verify_preprocess_bound(const GqaVerifyRows<GqaVerifyPreprocessRow, sm100_verify_max_rows>& b,
+                            int rows, const int* rot, GqaGeometry g, const Bf16* qn, const Bf16* kn,
+                            cudaStream_t st) {
+    live_preprocess<<<dim3(rows, g.query_heads + g.kv_heads), D, 0, st>>>(b, rot, g.query_heads,
+                                                                          g.kv_heads, qn, kn);
     return cudaPeekAtLastError();
 }
-
-cudaError_t draft_verify_preprocess_keys(const GqaVerifyRows<GqaVerifyPreprocessRow>& batch,
-                                         int count, const Bf16* k_norm, cudaStream_t stream,
-                                         GqaGeometry geometry) {
-    if (count <= 0 || count > target_split_eager_max_rows || k_norm == nullptr ||
-        !gqa_geometry_valid(geometry)) {
-        return cudaErrorInvalidValue;
-    }
-    for (int index = 0; index < count; ++index) {
-        const auto& row = batch.rows[index];
-        if (row.position < 0 || row.position >= text_attention_max_tokens || row.keys == nullptr ||
-            row.rope_keys == nullptr) {
-            return cudaErrorInvalidValue;
-        }
-    }
-    int query_heads = 0;
-    const __nv_bfloat16* q_norm = nullptr;
-    auto launch_batch = batch;
-    gqa_verify_preprocess_kernel<target_split_eager_max_rows, false>
-        <<<dim3(count, geometry.kv_heads), mxfp8_head_dim, 0, stream>>>(
-            launch_batch, query_heads, geometry.kv_heads, q_norm, k_norm);
-    return cudaGetLastError();
+cudaError_t draft_verify_preprocess_keys(const GqaVerifyRows<GqaVerifyPreprocessRow>& b, int n,
+                                         const Bf16* kn, cudaStream_t st, GqaGeometry g) {
+    return launch_vp<target_split_eager_max_rows, false>(b, n, nullptr, kn, st, g);
 }
-
-namespace {
-
-template <int Capacity>
-cudaError_t launch_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, Capacity>& batch,
-                                   int count, cudaStream_t stream, GqaGeometry geometry) {
-    if (count <= 0 || count > Capacity || !gqa_geometry_valid(geometry)) {
-        return cudaErrorInvalidValue;
-    }
-    for (int index = 0; index < count; ++index) {
-        const auto& row = batch.rows[index];
-        if (row.q_gate == nullptr || row.attention == nullptr) {
-            return cudaErrorInvalidValue;
-        }
-    }
-    auto launch_batch = batch;
-    gqa_verify_postgate_kernel<Capacity>
-        <<<dim3(count, geometry.query_heads), mxfp8_head_dim, 0, stream>>>(launch_batch);
-    return cudaGetLastError();
-}
-
-}
-
 cudaError_t
-gqa_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, target_split_eager_max_rows>& batch,
-                    int count, cudaStream_t stream, GqaGeometry geometry) {
-    return launch_verify_postgate<target_split_eager_max_rows>(batch, count, stream, geometry);
+gqa_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, target_split_eager_max_rows>& b, int n,
+                    cudaStream_t st, GqaGeometry g) {
+    return launch_vg<target_split_eager_max_rows>(b, n, st, g);
 }
-
-cudaError_t gqa_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, sm100_verify_max_rows>& batch,
-                                int count, cudaStream_t stream, GqaGeometry geometry) {
-    return launch_verify_postgate<sm100_verify_max_rows>(batch, count, stream, geometry);
+cudaError_t gqa_verify_postgate(const GqaVerifyRows<GqaVerifyGateRow, sm100_verify_max_rows>& b,
+                                int n, cudaStream_t st, GqaGeometry g) {
+    return launch_vg<sm100_verify_max_rows>(b, n, st, g);
 }
 }
-
 }

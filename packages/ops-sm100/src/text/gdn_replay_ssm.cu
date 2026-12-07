@@ -1,31 +1,19 @@
 #include "sglang/text/gdn/replay_ssm.h"
-
 #include "sglang/text/gdn_local.h"
-
-#include <cuda_runtime.h>
-
 #include <cstddef>
 #include <cstdint>
+#include <cuda_runtime.h>
 #include <type_traits>
-
 namespace sglang::gdn_replay_ssm {
 namespace {
-
-constexpr int warp_size = 32;
-constexpr int head_dim = text_gdn_head_dim;
-constexpr int taps = text_gdn_history_taps;
-constexpr int drafts = text_gdn_max_verify_rows;
-constexpr int max_committed = window + drafts - 1;
-constexpr int key_parts = head_dim / warp_size;
-constexpr int value_warps = 8;
-constexpr int values_per_warp = 4;
-constexpr int tile_values = value_warps * values_per_warp;
-constexpr int tiles = head_dim / tile_values;
-constexpr int finish_warps = 4;
-constexpr float epsilon = 1.0e-6F;
-constexpr float query_scale = 0.08838834764831845F;
-static_assert(head_dim == 128 && drafts == 5 && max_committed + drafts == capacity);
-static_assert(values_per_warp % 2 == 0 && drafts * tile_values <= value_warps * warp_size);
+using bf16 = __nv_bfloat16;
+using up = std::uintptr_t;
+constexpr int W = 32, D = text_gdn_head_dim, T = text_gdn_history_taps;
+constexpr int DR = text_gdn_max_verify_rows, MC = window + DR - 1, KP = D / W;
+constexpr int VW = 8, VPW = 4, TV = VW * VPW, TI = D / TV, FW = 4;
+constexpr float EPS = 1.0e-6F, QS = 0.08838834764831845F;
+static_assert(D == 128 && DR == 5 && MC + DR == capacity);
+static_assert(VPW % 2 == 0 && DR * TV <= VW * W);
 static_assert(sizeof(Cursor) == 12 && alignof(Cursor) == 4);
 static_assert(sizeof(State) == 56 && alignof(State) == 8 && offsetof(State, cursor) == 48);
 static_assert(sizeof(Lane) == 120 && alignof(Lane) == 8);
@@ -34,786 +22,580 @@ static_assert(offsetof(Lane, inputs) == 56 && offsetof(Lane, rows) == 112 &&
 static_assert(sizeof(Lanes) == 1920 && alignof(Lanes) == 8);
 static_assert(std::is_trivially_copyable_v<Cursor> && std::is_trivially_copyable_v<State> &&
               std::is_trivially_copyable_v<Lane> && std::is_trivially_copyable_v<Lanes>);
-
 struct SingleLane {
     Lane job;
-    const State* device_state;
+    const State* dev_state;
 };
-
-struct alignas(16) HistoryTile {
-    float keys[max_committed][head_dim];
-    float updates[max_committed][tile_values];
-    float decay[max_committed];
+struct alignas(16) HistTile {
+    float keys[MC][D], updates[MC][TV], decay[MC];
 };
-
-template <int Rows> struct DraftTile {
-    float2 gates[Rows];
-    float qk[Rows][2][head_dim];
-    __nv_bfloat16 targets[Rows][tile_values];
-    float updates[Rows][tile_values];
-    __nv_bfloat16 observables[Rows][tile_values];
+template <int R> struct DraftTile {
+    float2 gates[R];
+    float qk[R][2][D], updates[R][TV];
+    bf16 targets[R][TV], observables[R][TV];
 };
-
-template <int Count> __device__ void warp_sum_values(float (&values)[Count]) {
-    for (int offset = warp_size / 2; offset != 0; offset /= 2) {
-#pragma unroll
-        for (auto& value : values) {
-            value += __shfl_xor_sync(0xffffffffU, value, offset);
-        }
-    }
-}
-
-__device__ float warp_sum(float value) {
-    float values[] = {value};
-    warp_sum_values(values);
-    return values[0];
-}
-
-__device__ float sigmoid(float value) {
-    return 1.0F / (1.0F + expf(-value));
-}
-
-__device__ Lane get_lane(const SingleLane& jobs) {
-    auto job = jobs.job;
-    if (jobs.device_state != nullptr) {
-        job.state = *jobs.device_state;
-    }
-    return job;
-}
-
-__device__ const Lane& get_lane(const Lanes& jobs) {
-    return jobs.lanes[blockIdx.z];
-}
-
-__device__ const Lane& get_lane(const Lane* jobs) {
-    return jobs[blockIdx.z];
-}
-
-__host__ __device__ bool valid_state(State state) {
-    return (state.checkpoint.history != nullptr) && (state.checkpoint.recurrent != nullptr) &&
-           (state.keys != nullptr) && (state.updates != nullptr) && (state.decay != nullptr) &&
-           (state.raw != nullptr) && (state.cursor != nullptr);
-}
-
-__host__ __device__ bool valid_rows(int count, int maximum) {
-    return count > 0 && count <= maximum;
-}
-
-__host__ __device__ bool valid_lane(const Lane& job, int maximum) {
-    return valid_rows(job.rows, maximum) && (job.inputs.qkv != nullptr) &&
-           (job.inputs.convolved != nullptr) &&
-           reinterpret_cast<std::uintptr_t>(job.inputs.convolved) % alignof(float) == 0 &&
-           (job.inputs.a != nullptr) && (job.inputs.b != nullptr) && (job.z != nullptr) &&
-           (job.observable != nullptr) && (job.output != nullptr);
-}
-
-__device__ int slot(Cursor cursor, int offset) {
-    const int index = cursor.first + offset;
-    return index < capacity ? index : index - capacity;
-}
-
-__device__ bool idle(Cursor cursor) {
-    return cursor.first >= 0 && cursor.first < capacity && cursor.committed >= 0 &&
-           cursor.committed <= max_committed && cursor.pending == 0;
-}
-
-template <typename S>
-__device__ __nv_bfloat16 raw_sample(State state, Cursor cursor, int offset, int channel) {
-    if (offset < 0) {
-        return state.checkpoint.history[(channel * taps) + offset + taps];
-    }
-    return state.raw[slot(cursor, offset) * S::qkv_width + channel];
-}
-
-template <typename S> __device__ float* query_row(const Lane& job, int row) {
-    return reinterpret_cast<float*>(job.inputs.convolved + row * S::qkv_width);
-}
-
-template <typename S> __device__ __nv_bfloat16* value_row(const Lane& job, int row) {
-    return job.inputs.convolved + row * S::qkv_width + 2 * S::qk_width;
-}
-
-template <typename S, int Rows>
-__device__ void mix_channel(const Lane& job, Cursor cursor, const __nv_bfloat16* weights,
-                            int channel, __nv_bfloat16 (&mixed)[Rows]) {
-    float weights_local[taps + 1];
-    float samples[taps];
-#pragma unroll
-    for (int tap = 0; tap <= taps; ++tap) {
-        weights_local[tap] = __bfloat162float(weights[(channel * (taps + 1)) + tap]);
-    }
-#pragma unroll
-    for (int tap = 0; tap < taps; ++tap) {
-        const auto raw = raw_sample<S>(job.state, cursor, cursor.committed - taps + tap, channel);
-        samples[tap] = __bfloat162float(raw);
-        if (cursor.committed >= window) {
-            const auto held = cursor.committed == window
-                                  ? raw
-                                  : raw_sample<S>(job.state, cursor, window - taps + tap, channel);
-            job.state.checkpoint.history[(channel * taps) + tap] = held;
-        }
-    }
-#pragma unroll
-    for (int row = 0; row < Rows; ++row) {
-        if (row >= job.rows)
-            break;
-        const int append = slot(cursor, cursor.committed + row);
-        const auto raw = job.inputs.qkv[row * S::qkv_width + channel];
-        job.state.raw[append * S::qkv_width + channel] = raw;
-        float sum = 0.0F;
-#pragma unroll
-        for (int tap = 0; tap < taps; ++tap) {
-            sum = fmaf(samples[tap], weights_local[tap], sum);
-        }
-        const float current = __bfloat162float(raw);
-        sum = fmaf(current, weights_local[taps], sum);
-        mixed[row] = __float2bfloat16(sum * sigmoid(sum));
-#pragma unroll
-        for (int tap = 0; tap < taps - 1; ++tap) {
-            samples[tap] = samples[tap + 1];
-        }
-        samples[taps - 1] = current;
-    }
-}
-
-template <int Rows> struct NormTile {
-    float partial[2][Rows][key_parts];
+template <int R> struct NormTile {
+    float partial[2][R][KP];
 };
-
-template <typename S, int Rows>
-__device__ void normalize_draft(const Lane& job, Cursor cursor, const __nv_bfloat16* weights,
-                                int qk, NormTile<Rows>& tile) {
-    const int component = static_cast<int>(threadIdx.x % head_dim);
-    const int key = static_cast<int>(threadIdx.x / head_dim);
-    const int channel = key * S::qk_width + qk + component;
-    __nv_bfloat16 mixed[Rows];
-    mix_channel<S, Rows>(job, cursor, weights, channel, mixed);
-#pragma unroll
-    for (int row = 0; row < Rows; ++row) {
-        if (row >= job.rows)
-            break;
-        const float value = __bfloat162float(mixed[row]);
-        const float squares = warp_sum(value * value);
-        if (component % warp_size == 0)
-            tile.partial[key][row][component / warp_size] = squares;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int row = 0; row < Rows; ++row) {
-        if (row >= job.rows)
-            break;
-        float squares = 0.0F;
-#pragma unroll
-        for (int part = 0; part < key_parts; ++part)
-            squares += tile.partial[key][row][part];
-        const float scale = rsqrtf(squares + epsilon);
-        const float normalized = __bfloat162float(mixed[row]) * scale;
-        if (key) {
-            const int append = slot(cursor, cursor.committed + row);
-            job.state.keys[append * S::qk_width + qk + component] = normalized;
-        } else {
-            query_row<S>(job, row)[qk + component] = normalized * query_scale;
-        }
-    }
-}
-
-template <typename S, int Rows, typename Jobs>
-__global__ void convolve(const __grid_constant__ Jobs jobs, int max_rows,
-                         const __nv_bfloat16* weights) {
-    const auto& job = get_lane(jobs);
-    const auto state = job.state;
-    if (!valid_lane(job, max_rows) || !valid_state(state))
-        return;
-    const auto cursor = *state.cursor;
-    if (!idle(cursor))
-        return;
-    const int group = static_cast<int>(blockIdx.x);
-    if (group < S::qk_width / head_dim) {
-        __shared__ NormTile<Rows> tile;
-        const int qk = group * head_dim;
-        normalize_draft<S, Rows>(job, cursor, weights, qk, tile);
-        return;
-    }
-    if (threadIdx.x >= head_dim)
-        return;
-    const int channel = S::qk_width + group * head_dim + threadIdx.x;
-    __nv_bfloat16 mixed[Rows];
-    mix_channel<S, Rows>(job, cursor, weights, channel, mixed);
-#pragma unroll
-    for (int row = 0; row < Rows; ++row) {
-        if (row >= job.rows)
-            break;
-        value_row<S>(job, row)[channel - 2 * S::qk_width] = mixed[row];
-    }
-}
-
-template <int Width>
-__device__ void load_history_plane(Cursor cursor, int count, const float* input, int stride,
-                                   float (*output)[Width]) {
-    const auto elements = static_cast<unsigned int>(count * Width);
-    for (auto index = threadIdx.x; index < elements; index += blockDim.x) {
-        const int row = static_cast<int>(index / Width);
-        const int column = static_cast<int>(index % Width);
-        output[row][column] = input[(slot(cursor, row) * stride) + column];
-    }
-}
-
-template <int Width>
-__device__ void prefetch_history_plane(Cursor cursor, int count, const float* input, int stride,
-                                       float (*output)[Width]) {
-    constexpr int values_per_copy = 4;
-    static_assert(Width % values_per_copy == 0);
-    const auto elements = static_cast<unsigned int>(count * (Width / values_per_copy));
-    for (auto index = threadIdx.x; index < elements; index += blockDim.x) {
-        const int row = static_cast<int>(index / (Width / values_per_copy));
-        const int column = static_cast<int>(index % (Width / values_per_copy)) * values_per_copy;
-        const int offset = (slot(cursor, row) * stride) + column;
-        const float* from = input + offset;
-        const auto to = static_cast<unsigned>(__cvta_generic_to_shared(output[row] + column));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(to), "l"(from) : "memory");
-    }
-}
-
-struct HistoryColumns {
-    int head;
-    int feature;
+struct HistCols {
+    int head, feat;
 };
-
-template <typename S, bool Async = false>
-__device__ void load_history(State state, Cursor cursor, HistoryColumns columns, int count,
-                             HistoryTile& history, bool asynchronous = false) {
-    const int key_group = columns.head / S::heads_per_qk * head_dim;
-    if constexpr (Async) {
-        if (asynchronous) {
-            prefetch_history_plane(cursor, count, state.keys + key_group, S::qk_width,
-                                   history.keys);
-            prefetch_history_plane(cursor, count, state.updates + columns.feature, S::value_width,
-                                   history.updates);
-            asm volatile("cp.async.commit_group;" ::: "memory");
-        }
-    }
-    const auto row = threadIdx.x;
-    if (row < static_cast<unsigned int>(count)) {
-        const int stored_row = slot(cursor, static_cast<int>(row)) * S::value_heads;
-        history.decay[row] = state.decay[stored_row + columns.head];
-    }
-    if (!asynchronous) {
-        load_history_plane(cursor, count, state.keys + key_group, S::qk_width, history.keys);
-        load_history_plane(cursor, count, state.updates + columns.feature, S::value_width,
-                           history.updates);
-    }
-}
-
-__device__ void read_held(float (&held)[values_per_warp][key_parts], const float* anchor,
-                          int lane) {
-#pragma unroll
-    for (int pair = 0; pair < values_per_warp; ++pair) {
-#pragma unroll
-        for (int part = 0; part < key_parts; ++part) {
-            held[pair][part] = anchor[(pair * value_warps * head_dim) + (part * warp_size) + lane];
-        }
-    }
-}
-
-__device__ void write_held(const float (&held)[values_per_warp][key_parts], float* output,
-                           int lane) {
-#pragma unroll
-    for (int pair = 0; pair < values_per_warp; ++pair) {
-#pragma unroll
-        for (int part = 0; part < key_parts; ++part) {
-            output[(pair * value_warps * head_dim) + (part * warp_size) + lane] = held[pair][part];
-        }
-    }
-}
-
-__device__ float2 multiply_pair(float2 value, float factor) {
-    asm("{ .reg .b64 pair, factors;\n"
-        "mov.b64 pair, {%0,%1};\n"
-        "mov.b64 factors, {%2,%2};\n"
-        "mul.rn.f32x2 pair, pair, factors;\n"
-        "mov.b64 {%0,%1}, pair; }"
-        : "+f"(value.x), "+f"(value.y)
-        : "f"(factor));
-    return value;
-}
-
-__device__ float2 multiply_add_pair(float2 value, float factor, float2 sum) {
-    asm("{ .reg .b64 pair, factors, sum;\n"
-        "mov.b64 sum, {%0,%1};\n"
-        "mov.b64 pair, {%2,%3};\n"
-        "mov.b64 factors, {%4,%4};\n"
-        "fma.rn.f32x2 sum, pair, factors, sum;\n"
-        "mov.b64 {%0,%1}, sum; }"
-        : "+f"(sum.x), "+f"(sum.y)
-        : "f"(value.x), "f"(value.y), "f"(factor));
-    return sum;
-}
-
-__device__ void replay_committed(float (&held)[values_per_warp][key_parts], int val,
-                                 const HistoryTile& history, int first, int count) {
-    const int lane = static_cast<int>(threadIdx.x % warp_size);
-    for (int row = first; row < count; ++row) {
-        const float decay = history.decay[row];
-#pragma unroll
-        for (int part = 0; part < key_parts; ++part) {
-            const float key = history.keys[row][(part * warp_size) + lane];
-#pragma unroll
-            for (int pair = 0; pair < values_per_warp; pair += 2) {
-                const float first = history.updates[row][val + (pair * value_warps)];
-                const float second = history.updates[row][val + ((pair + 1) * value_warps)];
-                const float2 decayed =
-                    multiply_pair({held[pair][part], held[pair + 1][part]}, decay);
-                const float2 updated = multiply_add_pair({first, second}, key, decayed);
-                held[pair][part] = updated.x;
-                held[pair + 1][part] = updated.y;
-            }
-        }
-    }
-}
-
-template <typename S>
-__device__ const float* draft_key(State state, Cursor cursor, int qk, int row) {
-    return state.keys + slot(cursor, cursor.committed + row) * S::qk_width + qk;
-}
-
-template <typename S, int Rows>
-__device__ void load_draft_gates(const Lane& job, Cursor cursor, TextGdnWeights weights,
-                                 DraftTile<Rows>& draft, int head, bool store_decay) {
-    const int row = static_cast<int>(threadIdx.x);
-    if (row >= job.rows)
-        return;
-    const int index = row * S::value_heads + head;
-    const float input =
-        __bfloat162float(job.inputs.a[index]) + __bfloat162float(weights.dt_bias[head]);
-    const float dt = fmaxf(input, 0.0F) + log1pf(expf(-fabsf(input)));
-    const float decay = expf(-expf(__bfloat162float(weights.a_log[head])) * dt);
-    draft.gates[row] = {decay, sigmoid(__bfloat162float(job.inputs.b[index]))};
-    if (store_decay) {
-        const int append = slot(cursor, cursor.committed + row);
-        job.state.decay[append * S::value_heads + head] = decay;
-    }
-}
-
-template <typename S, int Rows>
-__device__ void load_draft_qk(const Lane& job, Cursor cursor, int qk, DraftTile<Rows>& draft) {
-    const int channel = static_cast<int>(threadIdx.x % head_dim);
-    const int key = static_cast<int>(threadIdx.x / head_dim);
-#pragma unroll
-    for (int row = 0; row < Rows; ++row) {
-        if (row >= job.rows)
-            break;
-        const auto* input =
-            key ? draft_key<S>(job.state, cursor, qk, row) : query_row<S>(job, row) + qk;
-        draft.qk[row][key][channel] = input[channel];
-    }
-}
-
-template <typename S, int Rows>
-__device__ void load_draft_values(const Lane& job, int feature, DraftTile<Rows>& draft) {
-    const int row = static_cast<int>(threadIdx.x / tile_values);
-    const int column = static_cast<int>(threadIdx.x % tile_values);
-    if (row < job.rows)
-        draft.targets[row][column] = value_row<S>(job, row)[feature + column];
-}
-
-template <typename S, int Rows>
-__device__ void store_draft_values(const Lane& job, Cursor cursor, int feature,
-                                   const DraftTile<Rows>& draft) {
-    const int row = static_cast<int>(threadIdx.x / tile_values);
-    const int column = static_cast<int>(threadIdx.x % tile_values);
-    if (row < job.rows) {
-        const int append = slot(cursor, cursor.committed + row);
-        job.state.updates[append * S::value_width + feature + column] = draft.updates[row][column];
-        job.observable[row * S::value_width + feature + column] = draft.observables[row][column];
-    }
-}
-
-struct DraftResult {
-    float update[values_per_warp];
-    float observable[values_per_warp];
+struct DraftRes {
+    float upd[VPW], obs[VPW];
 };
-
-__device__ DraftResult solve_row(float (&held)[values_per_warp][key_parts],
-                                 const float (&qk)[2][head_dim], int lane, float2 gates,
-                                 const float (&target)[values_per_warp]) {
-    DraftResult result{};
-    float prediction[values_per_warp]{};
-#pragma unroll
-    for (int part = 0; part < key_parts; ++part) {
-        const int channel = (part * warp_size) + lane;
-        const float key = qk[1][channel];
-#pragma unroll
-        for (int pair = 0; pair < values_per_warp; pair += 2) {
-            const float2 decayed = multiply_pair({held[pair][part], held[pair + 1][part]}, gates.x);
-            held[pair][part] = decayed.x;
-            held[pair + 1][part] = decayed.y;
-            const float2 sum =
-                multiply_add_pair(decayed, key, {prediction[pair], prediction[pair + 1]});
-            prediction[pair] = sum.x;
-            prediction[pair + 1] = sum.y;
-        }
-    }
-    warp_sum_values(prediction);
-#pragma unroll
-    for (int pair = 0; pair < values_per_warp; ++pair) {
-        result.update[pair] = gates.y * (target[pair] - prediction[pair]);
-    }
-#pragma unroll
-    for (int part = 0; part < key_parts; ++part) {
-        const int channel = (part * warp_size) + lane;
-        const float key = qk[1][channel];
-        const float query = qk[0][channel];
-#pragma unroll
-        for (int pair = 0; pair < values_per_warp; pair += 2) {
-            const float2 updated = multiply_add_pair({result.update[pair], result.update[pair + 1]},
-                                                     key, {held[pair][part], held[pair + 1][part]});
-            held[pair][part] = updated.x;
-            held[pair + 1][part] = updated.y;
-            const float2 sum = multiply_add_pair(
-                updated, query, {result.observable[pair], result.observable[pair + 1]});
-            result.observable[pair] = sum.x;
-            result.observable[pair + 1] = sum.y;
-        }
-    }
-    warp_sum_values(result.observable);
-    return result;
-}
-
-template <int Rows>
-__device__ void solve_drafts(int rows, DraftTile<Rows>& draft, int value,
-                             float (&held)[values_per_warp][key_parts]) {
-    const int lane = static_cast<int>(threadIdx.x % warp_size);
-#pragma unroll
-    for (int row = 0; row < Rows; ++row) {
-        if (row >= rows)
-            break;
-        float target[values_per_warp];
-#pragma unroll
-        for (int pair = 0; pair < values_per_warp; ++pair) {
-            const int column = value + (pair * value_warps);
-            target[pair] = __bfloat162float(draft.targets[row][column]);
-        }
-        const auto result = solve_row(held, draft.qk[row], lane, draft.gates[row], target);
-        if (lane == 0) {
-#pragma unroll
-            for (int pair = 0; pair < values_per_warp; ++pair) {
-                const int column = value + (pair * value_warps);
-                draft.updates[row][column] = result.update[pair];
-                draft.observables[row][column] = __float2bfloat16(result.observable[pair]);
-            }
-        }
-    }
-}
-
-template <typename S, int Rows, bool Async = false, typename Jobs>
-__global__ void recurrent(const __grid_constant__ Jobs jobs, int max_rows, TextGdnWeights weights) {
-    const auto& job = get_lane(jobs);
-    const auto state = job.state;
-    if (!valid_lane(job, max_rows) || !valid_state(state))
-        return;
-    const auto cursor = *state.cursor;
-    if (!idle(cursor))
-        return;
-    const int head = static_cast<int>(blockIdx.x / tiles);
-    const int tile = static_cast<int>(blockIdx.x % tiles);
-    const int lane = static_cast<int>(threadIdx.x % warp_size);
-    const int value = static_cast<int>(threadIdx.x / warp_size);
-    const int feature = (head * head_dim) + (tile * tile_values);
-    auto* anchor = state.checkpoint.recurrent + (feature + value) * head_dim;
-    __shared__ HistoryTile history;
-    __shared__ DraftTile<Rows> draft;
-    float held[values_per_warp][key_parts];
-    bool asynchronous = false;
-    if constexpr (Async) {
-        asynchronous = ((reinterpret_cast<std::uintptr_t>(state.keys) |
-                         reinterpret_cast<std::uintptr_t>(state.updates)) &
-                        15U) == 0;
-    }
-    load_history<S, Async>(state, cursor, {head, feature}, cursor.committed, history, asynchronous);
-    load_draft_gates<S>(job, cursor, weights, draft, head, tile == 0);
-    load_draft_qk<S>(job, cursor, head / S::heads_per_qk * head_dim, draft);
-    load_draft_values<S>(job, feature, draft);
-    read_held(held, anchor, lane);
-    if constexpr (Async) {
-        if (asynchronous)
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
-    }
-    __syncthreads();
-    int first = 0;
-    if (cursor.committed >= window) {
-        replay_committed(held, value, history, 0, window);
-        write_held(held, anchor, lane);
-        first = window;
-    }
-    replay_committed(held, value, history, first, cursor.committed);
-    solve_drafts(job.rows, draft, value, held);
-    __syncthreads();
-    store_draft_values<S>(job, cursor, feature, draft);
-}
-
-template <typename S, typename Jobs>
-__global__ void finish(const __grid_constant__ Jobs jobs, int max_rows, const __nv_bfloat16* norm) {
-    const auto& job = get_lane(jobs);
-    if (!valid_lane(job, max_rows) || !valid_state(job.state))
-        return;
-    const int lane = static_cast<int>(threadIdx.x % warp_size);
-    const int group = static_cast<int>((blockIdx.x * finish_warps) + (threadIdx.x / warp_size));
-    if (group >= job.rows * S::value_heads)
-        return;
-    const int base = group * head_dim;
-    float elements[key_parts];
-    float squares = 0.0F;
-#pragma unroll
-    for (int part = 0; part < key_parts; ++part) {
-        const int feature = (part * warp_size) + lane;
-        elements[part] = __bfloat162float(job.observable[base + feature]);
-        squares += warp_sum(elements[part] * elements[part]);
-    }
-    const float inverse_rms = rsqrtf((squares / head_dim) + epsilon);
-#pragma unroll
-    for (int part = 0; part < key_parts; ++part) {
-        const int feature = (part * warp_size) + lane;
-        const float gate = __bfloat162float(job.z[base + feature]);
-        job.output[base + feature] =
-            __float2bfloat16(elements[part] * inverse_rms * __bfloat162float(norm[feature]) *
-                             (gate * sigmoid(gate)));
-    }
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        auto cursor = *job.state.cursor;
-        if (!idle(cursor))
-            return;
-        if (cursor.committed >= window) {
-            cursor.first = slot(cursor, window);
-            cursor.committed -= window;
-        }
-        if (job.commit_all) {
-            cursor.committed += job.rows;
-        } else {
-            cursor.pending = job.rows;
-        }
-        *job.state.cursor = cursor;
-    }
-}
-
-struct FixedAcceptance {
+struct FixedAcc {
     int rows;
 };
-
-__device__ int accepted_count(FixedAcceptance accepted, [[maybe_unused]] int index) {
-    return accepted.rows;
+template <int N> __device__ void warp_sum_vals(float (&v)[N]) {
+    for (int off = W / 2; off != 0; off /= 2) {
+#pragma unroll
+        for (auto& x : v)
+            x += __shfl_xor_sync(0xffffffffU, x, off);
+    }
 }
-__device__ int accepted_count(const int* accepted, int index) {
-    return accepted[index];
+__device__ float warp_sum(float v) {
+    float a[] = {v};
+    warp_sum_vals(a);
+    return a[0];
 }
-
-__device__ Cursor* get_cursor(Cursor* cursors, int index) {
-    return cursors + index;
+__device__ float sig(float v) {
+    return 1.0F / (1.0F + expf(-v));
 }
-
-__device__ Cursor* get_cursor(const Lane* jobs, int index) {
-    return jobs[index].state.cursor;
+__device__ Lane get_lane(const SingleLane& j) {
+    auto job = j.job;
+    if (j.dev_state != nullptr)
+        job.state = *j.dev_state;
+    return job;
 }
-
-template <typename Jobs, typename Count>
-__global__ void accept(Jobs jobs, Count accepted, int count) {
-    const int index = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
-    if (index >= count)
-        return;
-    auto* cursor = get_cursor(jobs, index);
-    if (!cursor)
-        return;
-    const int rows = accepted_count(accepted, index);
-    const auto current = *cursor;
-    if (rows < 0 || rows > current.pending)
-        return;
-    cursor->committed = current.committed + rows;
-    cursor->pending = 0;
+__device__ const Lane& get_lane(const Lanes& j) {
+    return j.lanes[blockIdx.z];
 }
-
-__device__ int materialized_count(Cursor cursor, int boundary, bool inplace) {
-    const int count = boundary < 0 ? cursor.committed : boundary;
-    if (count > cursor.committed || count > max_committed ||
-        (inplace && ((cursor.pending != 0) || count != cursor.committed)))
-        return -1;
-    return count;
+__device__ const Lane& get_lane(const Lane* j) {
+    return j[blockIdx.z];
 }
-
-template <typename S>
-__global__ void materialize_recurrent(State state, TextGdnState destination, int boundary,
-                                      bool inplace) {
-    const auto cursor = *state.cursor;
-    const int count = materialized_count(cursor, boundary, inplace);
-    if (count < 0 || (count == 0 && inplace))
-        return;
-    const int head = static_cast<int>(blockIdx.x / tiles);
-    const int tile = static_cast<int>(blockIdx.x % tiles);
-    const int lane = static_cast<int>(threadIdx.x % warp_size);
-    const int value = static_cast<int>(threadIdx.x / warp_size);
-    const int feature = (head * head_dim) + (tile * tile_values);
-    const int offset = (feature + value) * head_dim;
-    __shared__ HistoryTile history;
-    float held[values_per_warp][key_parts];
-    load_history<S>(state, cursor, {head, feature}, count, history);
-    read_held(held, state.checkpoint.recurrent + offset, lane);
+__host__ __device__ bool valid_state(State s) {
+    return (s.checkpoint.history != nullptr) && (s.checkpoint.recurrent != nullptr) &&
+           (s.keys != nullptr) && (s.updates != nullptr) && (s.decay != nullptr) &&
+           (s.raw != nullptr) && (s.cursor != nullptr);
+}
+__host__ __device__ bool valid_lane(const Lane& j, int mr) {
+    return j.rows > 0 && j.rows <= mr && (j.inputs.qkv != nullptr) &&
+           (j.inputs.convolved != nullptr) &&
+           reinterpret_cast<up>(j.inputs.convolved) % alignof(float) == 0 &&
+           (j.inputs.a != nullptr) && (j.inputs.b != nullptr) && (j.z != nullptr) &&
+           (j.observable != nullptr) && (j.output != nullptr);
+}
+__device__ int slot(Cursor c, int off) {
+    const int i = c.first + off;
+    return i < capacity ? i : i - capacity;
+}
+__device__ bool idle(Cursor c) {
+    return c.first >= 0 && c.first < capacity && c.committed >= 0 && c.committed <= MC &&
+           c.pending == 0;
+}
+template <typename S> __device__ bf16 raw_s(State s, Cursor c, int off, int ch) {
+    return off < 0 ? s.checkpoint.history[(ch * T) + off + T]
+                   : s.raw[slot(c, off) * S::qkv_width + ch];
+}
+template <typename S> __device__ float* q_row(const Lane& j, int r) {
+    return reinterpret_cast<float*>(j.inputs.convolved + r * S::qkv_width);
+}
+template <typename S> __device__ bf16* v_row(const Lane& j, int r) {
+    return j.inputs.convolved + r * S::qkv_width + 2 * S::qk_width;
+}
+template <typename S, int R>
+__device__ void mix_ch(const Lane& j, Cursor c, const bf16* wts, int ch, bf16 (&mx)[R]) {
+    float w[T + 1];
+    float s[T];
+#pragma unroll
+    for (int t = 0; t <= T; ++t)
+        w[t] = __bfloat162float(wts[(ch * (T + 1)) + t]);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const auto raw = raw_s<S>(j.state, c, c.committed - T + t, ch);
+        s[t] = __bfloat162float(raw);
+        if (c.committed >= window)
+            j.state.checkpoint.history[(ch * T) + t] =
+                c.committed == window ? raw : raw_s<S>(j.state, c, window - T + t, ch);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= j.rows)
+            break;
+        const auto raw = j.inputs.qkv[r * S::qkv_width + ch];
+        j.state.raw[slot(c, c.committed + r) * S::qkv_width + ch] = raw;
+        float sum = 0.0F;
+#pragma unroll
+        for (int t = 0; t < T; ++t)
+            sum = fmaf(s[t], w[t], sum);
+        const float cur = __bfloat162float(raw);
+        sum = fmaf(cur, w[T], sum);
+        mx[r] = __float2bfloat16(sum * sig(sum));
+#pragma unroll
+        for (int t = 0; t < T - 1; ++t)
+            s[t] = s[t + 1];
+        s[T - 1] = cur;
+    }
+}
+template <typename S, int R>
+__device__ void norm_draft(const Lane& j, Cursor c, const bf16* wts, int qk, NormTile<R>& t) {
+    const int comp = static_cast<int>(threadIdx.x % D);
+    const int key = static_cast<int>(threadIdx.x / D);
+    bf16 mx[R];
+    mix_ch<S, R>(j, c, wts, key * S::qk_width + qk + comp, mx);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= j.rows)
+            break;
+        const float v = __bfloat162float(mx[r]);
+        const float sq = warp_sum(v * v);
+        if (comp % W == 0)
+            t.partial[key][r][comp / W] = sq;
+    }
     __syncthreads();
-    replay_committed(held, value, history, 0, count);
-    write_held(held, destination.recurrent + offset, lane);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= j.rows)
+            break;
+        float sq = 0.0F;
+#pragma unroll
+        for (int p = 0; p < KP; ++p)
+            sq += t.partial[key][r][p];
+        const float nm = __bfloat162float(mx[r]) * rsqrtf(sq + EPS);
+        if (key)
+            j.state.keys[slot(c, c.committed + r) * S::qk_width + qk + comp] = nm;
+        else
+            q_row<S>(j, r)[qk + comp] = nm * QS;
+    }
 }
-
-template <typename S>
-__global__ void materialize_conv(State state, TextGdnState destination, int boundary,
-                                 bool inplace) {
-    const auto cursor = *state.cursor;
-    const int count = materialized_count(cursor, boundary, inplace);
-    if (count < 0 || (count == 0 && inplace))
+template <typename S, int R, typename Jobs>
+__global__ void convolve(const __grid_constant__ Jobs jobs, int mr, const bf16* wts) {
+    const auto& j = get_lane(jobs);
+    if (!valid_lane(j, mr) || !valid_state(j.state))
         return;
-    const int channel = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
-    __nv_bfloat16 samples[taps];
-#pragma unroll
-    for (int tap = 0; tap < taps; ++tap) {
-        samples[tap] = raw_sample<S>(state, cursor, count - taps + tap, channel);
+    const auto c = *j.state.cursor;
+    if (!idle(c))
+        return;
+    const int grp = static_cast<int>(blockIdx.x);
+    if (grp < S::qk_width / D) {
+        __shared__ NormTile<R> t;
+        norm_draft<S, R>(j, c, wts, grp * D, t);
+        return;
     }
+    if (threadIdx.x >= D)
+        return;
+    const int ch = S::qk_width + grp * D + static_cast<int>(threadIdx.x);
+    bf16 mx[R];
+    mix_ch<S, R>(j, c, wts, ch, mx);
 #pragma unroll
-    for (int tap = 0; tap < taps; ++tap) {
-        destination.history[(channel * taps) + tap] = samples[tap];
+    for (int r = 0; r < R; ++r) {
+        if (r >= j.rows)
+            break;
+        v_row<S>(j, r)[ch - 2 * S::qk_width] = mx[r];
     }
 }
-
-__global__ void reset_materialized(Cursor* cursor, int boundary) {
-    if (materialized_count(*cursor, boundary, true) >= 0)
-        *cursor = {};
+template <int Width, bool Async>
+__device__ void copy_plane(Cursor c, int cnt, const float* in, int stride, float (*out)[Width]) {
+    constexpr int v = Async ? 4 : 1;
+    constexpr int cols = Width / v;
+    static_assert(Width % v == 0);
+    for (auto i = threadIdx.x; i < static_cast<unsigned>(cnt * cols); i += blockDim.x) {
+        const int r = static_cast<int>(i / cols);
+        const int col = static_cast<int>(i % cols) * v;
+        const float* src = in + (static_cast<std::ptrdiff_t>(slot(c, r)) * stride) + col;
+        if constexpr (Async)
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                         :
+                         : "r"(static_cast<unsigned>(__cvta_generic_to_shared(out[r] + col))),
+                           "l"(src)
+                         : "memory");
+        else
+            out[r][col] = *src;
+    }
 }
-
-template <typename S, int Rows, typename Jobs>
-cudaError_t launch_kernels(Jobs jobs, int count, int max_rows, TextGdnWeights weights,
-                           cudaStream_t stream) {
-    const int conv_blocks = (S::qk_width + S::value_width) / head_dim;
-    convolve<S, Rows><<<dim3(conv_blocks, 1, count), 2 * head_dim, 0, stream>>>(
-        jobs, max_rows, weights.convolution);
-    auto status = cudaPeekAtLastError();
-    if (status != cudaSuccess)
-        return status;
-    const dim3 recurrence_grid(S::value_heads * tiles, 1, count);
-    if constexpr (std::is_same_v<S, GdnFull> && Rows == drafts &&
-                  std::is_same_v<Jobs, const Lane*>) {
-        if (count <= 3 && max_rows == drafts) {
-            recurrent<S, Rows, true>
-                <<<recurrence_grid, value_warps * warp_size, 0, stream>>>(jobs, max_rows, weights);
-        } else {
-            recurrent<S, Rows>
-                <<<recurrence_grid, value_warps * warp_size, 0, stream>>>(jobs, max_rows, weights);
+template <typename S, bool Async = false>
+__device__ void load_hist(State s, Cursor c, HistCols cols, int cnt, HistTile& h, bool ac = false) {
+    const int kg = cols.head / S::heads_per_qk * D;
+    if constexpr (Async)
+        if (ac) {
+            copy_plane<D, true>(c, cnt, s.keys + kg, S::qk_width, h.keys);
+            copy_plane<TV, true>(c, cnt, s.updates + cols.feat, S::value_width, h.updates);
+            asm volatile("cp.async.commit_group;" ::: "memory");
         }
-    } else {
-        recurrent<S, Rows>
-            <<<recurrence_grid, value_warps * warp_size, 0, stream>>>(jobs, max_rows, weights);
+    if (threadIdx.x < static_cast<unsigned>(cnt))
+        h.decay[threadIdx.x] =
+            s.decay[slot(c, static_cast<int>(threadIdx.x)) * S::value_heads + cols.head];
+    if (!ac) {
+        copy_plane<D, false>(c, cnt, s.keys + kg, S::qk_width, h.keys);
+        copy_plane<TV, false>(c, cnt, s.updates + cols.feat, S::value_width, h.updates);
     }
-    status = cudaPeekAtLastError();
-    if (status != cudaSuccess)
-        return status;
-    const int finish_blocks = max_rows * S::value_heads / finish_warps;
-    finish<S><<<dim3(finish_blocks, 1, count), finish_warps * warp_size, 0, stream>>>(
-        jobs, max_rows, weights.norm);
-    return cudaPeekAtLastError();
 }
-
-template <typename Jobs>
-cudaError_t launch_for_shape(bool rank_local, Jobs jobs, int count, int max_rows,
-                             TextGdnWeights weights, cudaStream_t stream) {
-    if (!weights.convolution || !weights.a_log || !weights.dt_bias || !weights.norm) {
-        return cudaErrorInvalidValue;
+__device__ void read_held(float (&held)[VPW][KP], const float* anc, int lane) {
+#pragma unroll
+    for (int p = 0; p < VPW; ++p) {
+#pragma unroll
+        for (int k = 0; k < KP; ++k)
+            held[p][k] = anc[(p * VW * D) + (k * W) + lane];
     }
-    if (max_rows == 1) {
-        return rank_local ? launch_kernels<GdnLocal, 1>(jobs, count, max_rows, weights, stream)
-                          : launch_kernels<GdnFull, 1>(jobs, count, max_rows, weights, stream);
+}
+__device__ void write_held(const float (&held)[VPW][KP], float* out, int lane) {
+#pragma unroll
+    for (int p = 0; p < VPW; ++p) {
+#pragma unroll
+        for (int k = 0; k < KP; ++k)
+            out[(p * VW * D) + (k * W) + lane] = held[p][k];
     }
-    return rank_local ? launch_kernels<GdnLocal, drafts>(jobs, count, max_rows, weights, stream)
-                      : launch_kernels<GdnFull, drafts>(jobs, count, max_rows, weights, stream);
 }
-
-template <typename Jobs, typename Count>
-cudaError_t enqueue_accept(Jobs jobs, Count accepted, int count, cudaStream_t stream) {
-    constexpr int threads = 128;
-    accept<<<1 + ((count - 1) / threads), threads, 0, stream>>>(jobs, accepted, count);
-    return cudaPeekAtLastError();
+__device__ float2 mul2(float2 v, float f) {
+    asm("{ .reg .b64 p, fs; mov.b64 p, {%0,%1}; mov.b64 fs, {%2,%2}; "
+        "mul.rn.f32x2 p, p, fs; mov.b64 {%0,%1}, p; }"
+        : "+f"(v.x), "+f"(v.y)
+        : "f"(f));
+    return v;
 }
-
+__device__ float2 fma2(float2 v, float f, float2 s) {
+    asm("{ .reg .b64 p, fs, sm; mov.b64 sm, {%0,%1}; mov.b64 p, {%2,%3}; "
+        "mov.b64 fs, {%4,%4}; fma.rn.f32x2 sm, p, fs, sm; mov.b64 {%0,%1}, sm; }"
+        : "+f"(s.x), "+f"(s.y)
+        : "f"(v.x), "f"(v.y), "f"(f));
+    return s;
+}
+__device__ void replay_com(float (&held)[VPW][KP], int val, const HistTile& h, int first, int cnt) {
+    const int lane = static_cast<int>(threadIdx.x % W);
+    for (int r = first; r < cnt; ++r) {
+        const float d = h.decay[r];
+#pragma unroll
+        for (int k = 0; k < KP; ++k) {
+            const float key = h.keys[r][(k * W) + lane];
+#pragma unroll
+            for (int p = 0; p < VPW; p += 2) {
+                const float2 u =
+                    fma2({h.updates[r][val + (p * VW)], h.updates[r][val + ((p + 1) * VW)]}, key,
+                         mul2({held[p][k], held[p + 1][k]}, d));
+                held[p][k] = u.x;
+                held[p + 1][k] = u.y;
+            }
+        }
+    }
+}
+template <typename S, int R>
+__device__ void load_draft(const Lane& j, Cursor c, TextGdnWeights w, DraftTile<R>& d,
+                           HistCols cols, bool store_dec) {
+    if (const int r0 = static_cast<int>(threadIdx.x); r0 < j.rows) {
+        const int idx = r0 * S::value_heads + cols.head;
+        const float in = __bfloat162float(j.inputs.a[idx]) + __bfloat162float(w.dt_bias[cols.head]);
+        const float dt = fmaxf(in, 0.0F) + log1pf(expf(-fabsf(in)));
+        const float dec = expf(-expf(__bfloat162float(w.a_log[cols.head])) * dt);
+        d.gates[r0] = {dec, sig(__bfloat162float(j.inputs.b[idx]))};
+        if (store_dec)
+            j.state.decay[slot(c, c.committed + r0) * S::value_heads + cols.head] = dec;
+    }
+    const int ch = static_cast<int>(threadIdx.x % D);
+    const int key = static_cast<int>(threadIdx.x / D);
+    const int qk = cols.head / S::heads_per_qk * D;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= j.rows)
+            break;
+        const float* src =
+            key ? j.state.keys + slot(c, c.committed + r) * S::qk_width + qk : q_row<S>(j, r) + qk;
+        d.qk[r][key][ch] = src[ch];
+    }
+    if (const int vr = static_cast<int>(threadIdx.x / TV); vr < j.rows)
+        d.targets[vr][threadIdx.x % TV] =
+            v_row<S>(j, vr)[cols.feat + static_cast<int>(threadIdx.x % TV)];
+}
+__device__ DraftRes solve_row(float (&held)[VPW][KP], const float (&qk)[2][D], int lane, float2 g,
+                              const float (&tgt)[VPW]) {
+    DraftRes res{};
+    float pred[VPW]{};
+#pragma unroll
+    for (int k = 0; k < KP; ++k) {
+        const float key = qk[1][(k * W) + lane];
+#pragma unroll
+        for (int p = 0; p < VPW; p += 2) {
+            const float2 d = mul2({held[p][k], held[p + 1][k]}, g.x);
+            held[p][k] = d.x;
+            held[p + 1][k] = d.y;
+            const float2 s = fma2(d, key, {pred[p], pred[p + 1]});
+            pred[p] = s.x;
+            pred[p + 1] = s.y;
+        }
+    }
+    warp_sum_vals(pred);
+#pragma unroll
+    for (int p = 0; p < VPW; ++p)
+        res.upd[p] = g.y * (tgt[p] - pred[p]);
+#pragma unroll
+    for (int k = 0; k < KP; ++k) {
+        const int ch = (k * W) + lane;
+        const float key = qk[1][ch];
+        const float q = qk[0][ch];
+#pragma unroll
+        for (int p = 0; p < VPW; p += 2) {
+            const float2 u = fma2({res.upd[p], res.upd[p + 1]}, key, {held[p][k], held[p + 1][k]});
+            held[p][k] = u.x;
+            held[p + 1][k] = u.y;
+            const float2 s = fma2(u, q, {res.obs[p], res.obs[p + 1]});
+            res.obs[p] = s.x;
+            res.obs[p + 1] = s.y;
+        }
+    }
+    warp_sum_vals(res.obs);
+    return res;
+}
+template <int R>
+__device__ void solve_drafts(int rows, DraftTile<R>& d, int val, float (&held)[VPW][KP]) {
+    const int lane = static_cast<int>(threadIdx.x % W);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= rows)
+            break;
+        float tgt[VPW];
+#pragma unroll
+        for (int p = 0; p < VPW; ++p)
+            tgt[p] = __bfloat162float(d.targets[r][val + (p * VW)]);
+        const auto res = solve_row(held, d.qk[r], lane, d.gates[r], tgt);
+        if (lane == 0) {
+#pragma unroll
+            for (int p = 0; p < VPW; ++p) {
+                const int col = val + (p * VW);
+                d.updates[r][col] = res.upd[p];
+                d.observables[r][col] = __float2bfloat16(res.obs[p]);
+            }
+        }
+    }
+}
+template <typename S, int R, bool Async = false, typename Jobs>
+__global__ void recurrent(const __grid_constant__ Jobs jobs, int mr, TextGdnWeights w) {
+    const auto& j = get_lane(jobs);
+    const auto st = j.state;
+    if (!valid_lane(j, mr) || !valid_state(st))
+        return;
+    const auto c = *st.cursor;
+    if (!idle(c))
+        return;
+    const int hd = static_cast<int>(blockIdx.x / TI);
+    const int tile = static_cast<int>(blockIdx.x % TI);
+    const int lane = static_cast<int>(threadIdx.x % W);
+    const int val = static_cast<int>(threadIdx.x / W);
+    const int feat = (hd * D) + (tile * TV);
+    auto* anc = st.checkpoint.recurrent + (feat + val) * D;
+    __shared__ HistTile hist;
+    __shared__ DraftTile<R> draft;
+    float held[VPW][KP];
+    const bool ac =
+        Async && ((reinterpret_cast<up>(st.keys) | reinterpret_cast<up>(st.updates)) & 15U) == 0;
+    load_hist<S, Async>(st, c, {hd, feat}, c.committed, hist, ac);
+    load_draft<S>(j, c, w, draft, {hd, feat}, tile == 0);
+    read_held(held, anc, lane);
+    if constexpr (Async)
+        if (ac)
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    int first = 0;
+    if (c.committed >= window) {
+        replay_com(held, val, hist, 0, window);
+        write_held(held, anc, lane);
+        first = window;
+    }
+    replay_com(held, val, hist, first, c.committed);
+    solve_drafts(j.rows, draft, val, held);
+    __syncthreads();
+    if (const int r = static_cast<int>(threadIdx.x / TV); r < j.rows) {
+        const int col = static_cast<int>(threadIdx.x % TV);
+        j.state.updates[slot(c, c.committed + r) * S::value_width + feat + col] =
+            draft.updates[r][col];
+        j.observable[r * S::value_width + feat + col] = draft.observables[r][col];
+    }
+}
+template <typename S, typename Jobs>
+__global__ void finish(const __grid_constant__ Jobs jobs, int mr, const bf16* norm) {
+    const auto& j = get_lane(jobs);
+    if (!valid_lane(j, mr) || !valid_state(j.state))
+        return;
+    const int lane = static_cast<int>(threadIdx.x % W);
+    const int grp = static_cast<int>((blockIdx.x * FW) + (threadIdx.x / W));
+    if (grp >= j.rows * S::value_heads)
+        return;
+    const int base = grp * D;
+    float el[KP];
+    float sq = 0.0F;
+#pragma unroll
+    for (int k = 0; k < KP; ++k) {
+        el[k] = __bfloat162float(j.observable[base + (k * W) + lane]);
+        sq += warp_sum(el[k] * el[k]);
+    }
+    const float inv = rsqrtf((sq / D) + EPS);
+#pragma unroll
+    for (int k = 0; k < KP; ++k) {
+        const int f = (k * W) + lane;
+        const float g = __bfloat162float(j.z[base + f]);
+        j.output[base + f] =
+            __float2bfloat16(el[k] * inv * __bfloat162float(norm[f]) * (g * sig(g)));
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        auto c = *j.state.cursor;
+        if (!idle(c))
+            return;
+        if (c.committed >= window) {
+            c.first = slot(c, window);
+            c.committed -= window;
+        }
+        if (j.commit_all)
+            c.committed += j.rows;
+        else
+            c.pending = j.rows;
+        *j.state.cursor = c;
+    }
+}
+__device__ int acc_cnt(FixedAcc a, [[maybe_unused]] int i) {
+    return a.rows;
+}
+__device__ int acc_cnt(const int* a, int i) {
+    return a[i];
+}
+__device__ Cursor* get_cur(Cursor* c, int i) {
+    return c + i;
+}
+__device__ Cursor* get_cur(const Lane* j, int i) {
+    return j[i].state.cursor;
+}
+template <typename Jobs, typename Cnt> __global__ void accept(Jobs jobs, Cnt acc, int cnt) {
+    const int i = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+    if (i >= cnt)
+        return;
+    auto* c = get_cur(jobs, i);
+    if (!c)
+        return;
+    const int rows = acc_cnt(acc, i);
+    if (const auto cur = *c; rows >= 0 && rows <= cur.pending) {
+        c->committed = cur.committed + rows;
+        c->pending = 0;
+    }
+}
+__device__ int mat_cnt(Cursor c, int bnd, bool inp) {
+    const int n = bnd < 0 ? c.committed : bnd;
+    return (n > c.committed || n > MC || (inp && (c.pending != 0 || n != c.committed))) ? -1 : n;
+}
 template <typename S>
-cudaError_t enqueue_materialize(State state, TextGdnState destination, int boundary, bool inplace,
-                                cudaStream_t stream) {
-    materialize_recurrent<S><<<S::value_heads * tiles, value_warps * warp_size, 0, stream>>>(
-        state, destination, boundary, inplace);
-    auto status = cudaPeekAtLastError();
-    if (status != cudaSuccess)
-        return status;
-    materialize_conv<S>
-        <<<S::qkv_width / head_dim, head_dim, 0, stream>>>(state, destination, boundary, inplace);
-    status = cudaPeekAtLastError();
-    if (status != cudaSuccess || !inplace)
-        return status;
-    reset_materialized<<<1, 1, 0, stream>>>(state.cursor, boundary);
+__global__ void materialize_recurrent(State s, TextGdnState dst, int bnd, bool inp) {
+    const auto c = *s.cursor;
+    const int n = mat_cnt(c, bnd, inp);
+    if (n < 0 || (n == 0 && inp))
+        return;
+    const int hd = static_cast<int>(blockIdx.x / TI);
+    const int lane = static_cast<int>(threadIdx.x % W);
+    const int val = static_cast<int>(threadIdx.x / W);
+    const int feat = (hd * D) + (static_cast<int>(blockIdx.x % TI) * TV);
+    const int off = (feat + val) * D;
+    __shared__ HistTile h;
+    float held[VPW][KP];
+    load_hist<S>(s, c, {hd, feat}, n, h);
+    read_held(held, s.checkpoint.recurrent + off, lane);
+    __syncthreads();
+    replay_com(held, val, h, 0, n);
+    write_held(held, dst.recurrent + off, lane);
+}
+template <typename S>
+__global__ void materialize_conv(State s, TextGdnState dst, int bnd, bool inp) {
+    const auto c = *s.cursor;
+    const int n = mat_cnt(c, bnd, inp);
+    if (n < 0 || (n == 0 && inp))
+        return;
+    const int ch = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+    bf16 samples[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t)
+        samples[t] = raw_s<S>(s, c, n - T + t, ch);
+#pragma unroll
+    for (int t = 0; t < T; ++t)
+        dst.history[(ch * T) + t] = samples[t];
+}
+__global__ void reset_materialized(Cursor* c, int bnd) {
+    if (mat_cnt(*c, bnd, true) >= 0)
+        *c = {};
+}
+template <typename S, int R, typename Jobs>
+cudaError_t launch_k(Jobs jobs, int cnt, int mr, TextGdnWeights w, cudaStream_t st) {
+    convolve<S, R><<<dim3((S::qk_width + S::value_width) / D, 1, cnt), 2 * D, 0, st>>>(
+        jobs, mr, w.convolution);
+    if (const auto s = cudaPeekAtLastError(); s != cudaSuccess)
+        return s;
+    const dim3 rg(S::value_heads * TI, 1, cnt);
+    if constexpr (std::is_same_v<S, GdnFull> && R == DR && std::is_same_v<Jobs, const Lane*>)
+        if (cnt <= 3 && mr == DR)
+            recurrent<S, R, true><<<rg, VW * W, 0, st>>>(jobs, mr, w);
+        else
+            recurrent<S, R><<<rg, VW * W, 0, st>>>(jobs, mr, w);
+    else
+        recurrent<S, R><<<rg, VW * W, 0, st>>>(jobs, mr, w);
+    if (const auto s = cudaPeekAtLastError(); s != cudaSuccess)
+        return s;
+    finish<S><<<dim3(mr * S::value_heads / FW, 1, cnt), FW * W, 0, st>>>(jobs, mr, w.norm);
     return cudaPeekAtLastError();
 }
-
-}
-
-cudaError_t launch(bool rank_local, Lane lane, TextGdnWeights weights, cudaStream_t stream,
-                   const State* device_state) {
-    if (!valid_lane(lane, drafts) || ((device_state == nullptr) && !valid_state(lane.state))) {
+template <typename Jobs>
+cudaError_t launch_sh(bool loc, Jobs jobs, int cnt, int mr, TextGdnWeights w, cudaStream_t st) {
+    if (!w.convolution || !w.a_log || !w.dt_bias || !w.norm)
         return cudaErrorInvalidValue;
-    }
-    return launch_for_shape(rank_local, SingleLane{lane, device_state}, 1, lane.rows, weights,
-                            stream);
+    if (mr == 1)
+        return loc ? launch_k<GdnLocal, 1>(jobs, cnt, mr, w, st)
+                   : launch_k<GdnFull, 1>(jobs, cnt, mr, w, st);
+    return loc ? launch_k<GdnLocal, DR>(jobs, cnt, mr, w, st)
+               : launch_k<GdnFull, DR>(jobs, cnt, mr, w, st);
 }
-
-cudaError_t launch(bool rank_local, const Lanes& lanes, int lane_count, int max_rows,
-                   TextGdnWeights weights, cudaStream_t stream) {
-    if (!valid_rows(lane_count, max_packed_lanes) || !valid_rows(max_rows, drafts)) {
+template <typename S>
+cudaError_t enq_mat(State s, TextGdnState dst, int bnd, bool inp, cudaStream_t st) {
+    materialize_recurrent<S><<<S::value_heads * TI, VW * W, 0, st>>>(s, dst, bnd, inp);
+    if (const auto r = cudaPeekAtLastError(); r != cudaSuccess)
+        return r;
+    materialize_conv<S><<<S::qkv_width / D, D, 0, st>>>(s, dst, bnd, inp);
+    if (const auto r = cudaPeekAtLastError(); r != cudaSuccess || !inp)
+        return r;
+    reset_materialized<<<1, 1, 0, st>>>(s.cursor, bnd);
+    return cudaPeekAtLastError();
+}
+}
+cudaError_t launch(bool loc, Lane lane, TextGdnWeights w, cudaStream_t st, const State* dev) {
+    if (!valid_lane(lane, DR) || ((dev == nullptr) && !valid_state(lane.state)))
         return cudaErrorInvalidValue;
-    }
-    for (int index = 0; index < lane_count; ++index) {
-        if (!valid_lane(lanes.lanes[index], max_rows) || !valid_state(lanes.lanes[index].state)) {
+    return launch_sh(loc, SingleLane{lane, dev}, 1, lane.rows, w, st);
+}
+cudaError_t launch(bool loc, const Lanes& lanes, int cnt, int mr, TextGdnWeights w,
+                   cudaStream_t st) {
+    if (cnt <= 0 || cnt > max_packed_lanes || mr <= 0 || mr > DR)
+        return cudaErrorInvalidValue;
+    for (int i = 0; i < cnt; ++i)
+        if (!valid_lane(lanes.lanes[i], mr) || !valid_state(lanes.lanes[i].state))
             return cudaErrorInvalidValue;
-        }
-    }
-    return launch_for_shape(rank_local, lanes, lane_count, max_rows, weights, stream);
+    return launch_sh(loc, lanes, cnt, mr, w, st);
 }
-
-cudaError_t launch(bool rank_local, const Lane* device_lanes, int lane_count, int max_rows,
-                   TextGdnWeights weights, cudaStream_t stream) {
-    if ((device_lanes == nullptr) || !valid_rows(lane_count, max_device_lanes) ||
-        !valid_rows(max_rows, drafts)) {
+cudaError_t launch(bool loc, const Lane* lanes, int cnt, int mr, TextGdnWeights w,
+                   cudaStream_t st) {
+    if ((lanes == nullptr) || cnt <= 0 || cnt > max_device_lanes || mr <= 0 || mr > DR)
         return cudaErrorInvalidValue;
-    }
-    return launch_for_shape(rank_local, device_lanes, lane_count, max_rows, weights, stream);
+    return launch_sh(loc, lanes, cnt, mr, w, st);
 }
-
-cudaError_t commit(Cursor* cursors, int layers, int accepted, cudaStream_t stream) {
-    if ((cursors == nullptr) || layers <= 0 || accepted < 0 || accepted > drafts) {
+cudaError_t commit(Cursor* cursors, int layers, int acc, cudaStream_t st) {
+    if ((cursors == nullptr) || layers <= 0 || acc < 0 || acc > DR)
         return cudaErrorInvalidValue;
-    }
-    return enqueue_accept(cursors, FixedAcceptance{accepted}, layers, stream);
+    accept<<<1 + ((layers - 1) / 128), 128, 0, st>>>(cursors, FixedAcc{acc}, layers);
+    return cudaPeekAtLastError();
 }
-
-cudaError_t commit(const Lane* device_lanes, const int* device_accepted, int lane_count,
-                   cudaStream_t stream) {
-    if ((device_lanes == nullptr) || (device_accepted == nullptr) ||
-        !valid_rows(lane_count, max_device_lanes)) {
+cudaError_t commit(const Lane* lanes, const int* acc, int cnt, cudaStream_t st) {
+    if ((lanes == nullptr) || (acc == nullptr) || cnt <= 0 || cnt > max_device_lanes)
         return cudaErrorInvalidValue;
-    }
-    return enqueue_accept(device_lanes, device_accepted, lane_count, stream);
+    accept<<<1 + ((cnt - 1) / 128), 128, 0, st>>>(lanes, acc, cnt);
+    return cudaPeekAtLastError();
 }
-
-cudaError_t materialize(bool rank_local, State state, TextGdnState destination, cudaStream_t stream,
-                        int boundary) {
-    if (!valid_state(state) || (destination.history == nullptr) ||
-        (destination.recurrent == nullptr) || boundary < -1 || boundary > max_committed) {
+cudaError_t materialize(bool loc, State s, TextGdnState dst, cudaStream_t st, int bnd) {
+    if (!valid_state(s) || (dst.history == nullptr) || (dst.recurrent == nullptr) || bnd < -1 ||
+        bnd > MC)
         return cudaErrorInvalidValue;
-    }
-    const bool inplace = state.checkpoint.recurrent == destination.recurrent;
-    if (inplace != (state.checkpoint.history == destination.history))
+    const bool inp = s.checkpoint.recurrent == dst.recurrent;
+    if (inp != (s.checkpoint.history == dst.history))
         return cudaErrorInvalidValue;
-    return rank_local ? enqueue_materialize<GdnLocal>(state, destination, boundary, inplace, stream)
-                      : enqueue_materialize<GdnFull>(state, destination, boundary, inplace, stream);
+    return loc ? enq_mat<GdnLocal>(s, dst, bnd, inp, st) : enq_mat<GdnFull>(s, dst, bnd, inp, st);
 }
-
 }

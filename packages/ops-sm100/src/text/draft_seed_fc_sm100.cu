@@ -1,228 +1,168 @@
-#include "sglang/text/decode_proj.h"
 #include "sglang/ops/sm100_host.h"
+#include "sglang/text/decode_proj.h"
 #include "sglang/text/decode_proj_sm100.cuh"
 #include "sglang/text/mtp/draft_depth.h"
-#include "sglang/ops/cuda_status.h"
-
 #include <cuda.h>
+#include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <cudaTypedefs.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-
 namespace sglang::decoder {
-
 namespace {
-
-constexpr int input_width = 10240;
-constexpr int columns = 128;
-constexpr int rows = 32;
-constexpr int depth_bytes = 128;
-constexpr int stages = 5;
-constexpr int tile_bytes = (columns + rows) * depth_bytes;
-constexpr int groups = input_width * sizeof(__nv_bfloat16) / depth_bytes;
-constexpr int threads = 192;
-
-struct Pipeline {
+namespace dp = decode_proj;
+namespace sh = sm100_host;
+using bf16 = __nv_bfloat16;
+constexpr int IW = 10240, C = 128, R = 32, DB = 128, ST = 5, TB = (C + R) * DB;
+constexpr int G = IW * sizeof(bf16) / DB, TH = 192;
+struct Pipe {
     unsigned tmem;
-    unsigned long long ready[stages];
-    unsigned long long empty[stages];
-    unsigned long long complete;
+    unsigned long long ready[ST], empty[ST], complete;
 };
-
-struct SeedTilePosition {
-    int column;
-    int row;
+struct TilePos {
+    int col, row;
 };
-
-__device__ void stage(Pipeline& pipe, unsigned shared, const CUtensorMap* weight,
-                      const CUtensorMap* input, SeedTilePosition tile) {
-    for (int group = 0; group < groups; ++group) {
-        const int slot = group % stages;
-        if (group >= stages) {
-            decode_proj::wait_barrier(&pipe.empty[slot], ((group / stages) - 1) % 2);
-        }
-        auto* barrier = &pipe.ready[slot];
-        decode_proj::expect_bytes(barrier, tile_bytes);
-        const unsigned start = shared + (slot * tile_bytes);
-        decode_proj::copy_tile(weight, start, barrier, {group * depth_bytes, tile.column});
-        decode_proj::copy_tile(input, start + (columns * depth_bytes), barrier,
-                               {group * depth_bytes, tile.row});
+struct SeedOut {
+    int h, w;
+    bf16* v;
+};
+__device__ void stage(Pipe& p, unsigned s, const CUtensorMap* wt, const CUtensorMap* in,
+                      TilePos t) {
+    for (int g = 0; g < G; ++g) {
+        const int sl = g % ST;
+        if (g >= ST)
+            dp::wait_barrier(&p.empty[sl], ((g / ST) - 1) % 2);
+        auto* b = &p.ready[sl];
+        dp::expect_bytes(b, TB);
+        const unsigned st = s + (sl * TB);
+        dp::copy_tile(wt, st, b, {g * DB, t.col});
+        dp::copy_tile(in, st + (C * DB), b, {g * DB, t.row});
     }
 }
-
-__device__ void multiply(Pipeline& pipe, unsigned shared) {
-    constexpr unsigned instruction = decode_proj::bf16_instruction<rows>;
-    for (int group = 0; group < groups; ++group) {
-        const int slot = group % stages;
-        decode_proj::wait_barrier(&pipe.ready[slot], (group / stages) % 2);
-        decode_proj::fence_after_sync();
-        const unsigned start = shared + (slot * tile_bytes);
+__device__ void multiply(Pipe& p, unsigned s) {
+    constexpr unsigned ins = dp::bf16_instruction<R>;
+    for (int g = 0; g < G; ++g) {
+        const int sl = g % ST;
+        dp::wait_barrier(&p.ready[sl], (g / ST) % 2);
+        dp::fence_after_sync();
+        const unsigned st = s + (sl * TB);
 #pragma unroll
-        for (int offset = 0; offset < depth_bytes; offset += 32) {
-            const auto left = decode_proj::matrix_desc(start + offset);
-            const auto right = decode_proj::matrix_desc(start + (columns * depth_bytes) + offset);
-            asm volatile("{ .reg .pred accumulate;\n"
-                         "setp.ne.u32 accumulate, %4, 0;\n"
-                         "tcgen05.mma.cta_group::1.kind::f16 "
-                         "[%0], %1, %2, %3, accumulate; }" ::"r"(pipe.tmem),
-                         "l"(left), "l"(right), "r"(instruction),
-                         "r"((group * depth_bytes) + offset)
-                         : "memory");
+        for (int o = 0; o < DB; o += 32) {
+            const auto l = dp::matrix_desc(st + o);
+            const auto r = dp::matrix_desc(st + (C * DB) + o);
+            asm volatile(
+                "{ .reg .pred acc; setp.ne.u32 acc, %4, 0;"
+                "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, acc; }" ::"r"(p.tmem),
+                "l"(l), "l"(r), "r"(ins), "r"((g * DB) + o)
+                : "memory");
         }
-        decode_proj::commit_mma(&pipe.empty[slot]);
+        dp::commit_mma(&p.empty[sl]);
     }
-    decode_proj::commit_mma(&pipe.complete);
+    dp::commit_mma(&p.complete);
 }
-
-__device__ void store_tile(unsigned tmem, int warp, int lane,
-                           __nv_bfloat16 (&result)[rows][columns + 2]) {
-#pragma unroll
-    for (int row = 0; row < rows; row += 8) {
-        unsigned values[8];
-        const unsigned source = tmem + (static_cast<unsigned>(warp * 32) << 16) + row;
-        decode_proj::load_tmem8(source, values);
-#pragma unroll
-        for (int index = 0; index < 8; ++index) {
-            result[row + index][(warp * 32) + lane] =
-                __float2bfloat16_rn(__uint_as_float(values[index]));
-        }
-    }
-}
-
-struct SeedOutput {
-    int height;
-    int width;
-    __nv_bfloat16* values;
-};
-
-__global__ void seed_tc_kernel(const __grid_constant__ CUtensorMap weights,
-                               const __grid_constant__ CUtensorMap input, SeedOutput output) {
+__global__ void seed_tc_kernel(const __grid_constant__ CUtensorMap wts,
+                               const __grid_constant__ CUtensorMap in, SeedOut out) {
     alignas(1024) extern __shared__ unsigned char tiles[];
-    __shared__ Pipeline pipe;
-    alignas(16) __shared__ __nv_bfloat16 result[rows][columns + 2];
-    const int block = static_cast<int>(blockIdx.x);
-    const int col = (block % (output.width / columns)) * columns;
-    const int row = (block / (output.width / columns)) * rows;
+    __shared__ Pipe p;
+    alignas(16) __shared__ bf16 res[R][C + 2];
+    const int blk = static_cast<int>(blockIdx.x);
+    const int col = (blk % (out.w / C)) * C;
+    const int row = (blk / (out.w / C)) * R;
     const auto warp = threadIdx.x / 32;
     const auto lane = threadIdx.x % 32;
     if (threadIdx.x == 0) {
-        for (int slot = 0; slot < stages; ++slot) {
-            decode_proj::init_barrier(&pipe.ready[slot], 1);
-            decode_proj::init_barrier(&pipe.empty[slot], 1);
+        for (int s = 0; s < ST; ++s) {
+            dp::init_barrier(&p.ready[s], 1);
+            dp::init_barrier(&p.empty[s], 1);
         }
-        decode_proj::init_barrier(&pipe.complete, 1);
+        dp::init_barrier(&p.complete, 1);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
-    if (warp == 4) {
-        decode_proj::allocate_tmem(&pipe.tmem, 32);
-    }
+    if (warp == 4)
+        dp::allocate_tmem(&p.tmem, 32);
     __syncthreads();
     if (warp < 4) {
-        decode_proj::wait_barrier(&pipe.complete, 0);
-        decode_proj::fence_after_sync();
-        store_tile(pipe.tmem, static_cast<int>(warp), static_cast<int>(lane), result);
-        decode_proj::fence_before_sync();
+        dp::wait_barrier(&p.complete, 0);
+        dp::fence_after_sync();
+#pragma unroll
+        for (int r = 0; r < R; r += 8) {
+            unsigned v[8];
+            dp::load_tmem8(p.tmem + (static_cast<unsigned>(warp * 32) << 16) + r, v);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                res[r + i][(warp * 32) + lane] = __float2bfloat16_rn(__uint_as_float(v[i]));
+        }
+        dp::fence_before_sync();
     } else if (warp == 4 && lane == 0) {
-        multiply(pipe, decode_proj::shared_address(tiles));
+        multiply(p, dp::shared_address(tiles));
     } else if (warp == 5 && lane == 0) {
-        stage(pipe, decode_proj::shared_address(tiles), &weights, &input, {col, row});
+        stage(p, dp::shared_address(tiles), &wts, &in, {col, row});
     }
     __syncthreads();
     if (warp == 4) {
-        decode_proj::fence_after_sync();
-        decode_proj::free_tmem(&pipe.tmem, 32);
+        dp::fence_after_sync();
+        dp::free_tmem(&p.tmem, 32);
     }
-    for (int index = static_cast<int>(threadIdx.x) * 2; index < rows * columns;
-         index += threads * 2) {
-        const int offset = index / columns;
-        const int channel = index % columns;
-        if (row + offset < output.height) {
-            const auto start = static_cast<std::ptrdiff_t>(row + offset) * output.width;
-            auto* destination = output.values + start + col + channel;
-            *reinterpret_cast<unsigned*>(destination) =
-                *reinterpret_cast<const unsigned*>(&result[offset][channel]);
+    for (int i = static_cast<int>(threadIdx.x) * 2; i < R * C; i += TH * 2) {
+        const int o = i / C;
+        const int ch = i % C;
+        if (row + o < out.h) {
+            const auto st = static_cast<std::ptrdiff_t>(row + o) * out.w;
+            *reinterpret_cast<unsigned*>(out.v + st + col + ch) =
+                *reinterpret_cast<const unsigned*>(&res[o][ch]);
         }
     }
 }
-
-}
-
-static cudaError_t submit_status(cudaError_t status) {
-    const auto recorded = cudaGetLastError();
-    return status == cudaSuccess ? recorded : status;
-}
-
-static std::optional<cudaError_t> try_seed_fc_sm100(const __nv_bfloat16* weight,
-                                                    const __nv_bfloat16* input, int height,
-                                                    int output_width, __nv_bfloat16* output,
-                                                    cudaStream_t stream) {
-    if (output_width % columns != 0)
+std::optional<cudaError_t> try_seed_fc_sm100(const bf16* wt, const bf16* in, int h, int ow,
+                                             bf16* out, cudaStream_t st) {
+    if (ow % C != 0)
         return std::nullopt;
-    const auto pending = cudaGetLastError();
-    if (pending != cudaSuccess)
-        return pending;
-    decode_proj::LaunchTarget target{};
-    const auto prepared = decode_proj::prepare_launch(stream, target);
-    if (!prepared) {
-        const auto recorded = cudaGetLastError();
-        if (recorded != cudaSuccess && recorded != cudaErrorNotSupported)
-            return recorded;
-        return std::nullopt;
+    if (const auto p = cudaGetLastError(); p != cudaSuccess)
+        return p;
+    dp::LaunchTarget tgt{};
+    const auto prep = dp::prepare_launch(st, tgt);
+    if (!prep) {
+        const auto rec = cudaGetLastError();
+        return (rec != cudaSuccess && rec != cudaErrorNotSupported)
+                   ? std::optional<cudaError_t>(rec)
+                   : std::nullopt;
     }
-    if (*prepared != cudaSuccess)
-        return submit_status(*prepared);
-    constexpr int shared = stages * tile_bytes;
-    sm100_host::DeviceInfo info{};
-    if (const auto status = sm100_host::query_device(target.device, info);
-        !status || *status != cudaSuccess)
-        return status ? submit_status(*status) : status;
-    if (const auto status = sm100_host::configure_dynamic_smem(
-            reinterpret_cast<const void*>(seed_tc_kernel), shared, info.max_smem_optin);
-        !status || *status != cudaSuccess)
-        return status ? submit_status(*status) : status;
-    CUtensorMap weights{};
-    CUtensorMap activation{};
-    constexpr int map_width = input_width * sizeof(__nv_bfloat16);
-    auto encoded = decode_proj::encode_tiled_map(
-        target, weights, weight,
-        {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, output_width, map_width, columns},
-        CU_TENSOR_MAP_L2_PROMOTION_NONE);
-    if (encoded == CUDA_SUCCESS) {
-        encoded = decode_proj::encode_tiled_map(
-            target, activation, input, {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, height, map_width, rows},
-            CU_TENSOR_MAP_L2_PROMOTION_NONE);
-    }
-    if (encoded != CUDA_SUCCESS) {
-        return encoded == CUDA_ERROR_NOT_SUPPORTED
-                   ? std::nullopt
-                   : std::optional<cudaError_t>(ops_sm100::cuda_driver_status(encoded));
-    }
-    const auto blocks = (output_width / columns) * ((height + rows - 1) / rows);
-    seed_tc_kernel<<<blocks, threads, shared, stream>>>(weights, activation,
-                                                        SeedOutput{height, output_width, output});
-    return submit_status(cudaGetLastError());
+    if (*prep != cudaSuccess)
+        return sh::take_launch_status(*prep);
+    constexpr int shared = ST * TB;
+    sh::DeviceInfo info{};
+    if (const auto s = sh::query_device(tgt.device, info); !s || *s != cudaSuccess)
+        return s ? sh::take_launch_status(*s) : s;
+    if (const auto s = sh::configure_dynamic_smem(reinterpret_cast<const void*>(seed_tc_kernel),
+                                                  shared, info.max_smem_optin);
+        !s || *s != cudaSuccess)
+        return s ? sh::take_launch_status(*s) : s;
+    CUtensorMap wts{};
+    CUtensorMap act{};
+    constexpr int mw = IW * sizeof(bf16);
+    auto enc = dp::encode_tiled_map(tgt, wts, wt, {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, ow, mw, C},
+                                    CU_TENSOR_MAP_L2_PROMOTION_NONE);
+    if (enc == CUDA_SUCCESS)
+        enc = dp::encode_tiled_map(tgt, act, in, {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, h, mw, R},
+                                   CU_TENSOR_MAP_L2_PROMOTION_NONE);
+    if (enc != CUDA_SUCCESS)
+        return sh::driver_status_or_skip(enc);
+    seed_tc_kernel<<<(ow / C) * ((h + R - 1) / R), TH, shared, st>>>(wts, act, SeedOut{h, ow, out});
+    return sh::take_launch_status(cudaGetLastError());
 }
 }
-
+}
 namespace sglang {
-cudaError_t text_bf16_seed_fc(const __nv_bfloat16* weight, const __nv_bfloat16* input,
-                              int out_width, int in_width, int rows, __nv_bfloat16* output,
-                              cudaStream_t stream) {
-    if (weight == nullptr || input == nullptr || output == nullptr || out_width <= 0 ||
-        out_width % 128 != 0 || in_width != 2 * decoder::sm100_hidden_width || rows < 4 ||
-        rows > 512 || reinterpret_cast<std::uintptr_t>(weight) % sizeof(uint4) != 0 ||
-        reinterpret_cast<std::uintptr_t>(input) % sizeof(uint4) != 0 ||
-        reinterpret_cast<std::uintptr_t>(output) % alignof(unsigned) != 0) {
-        return text_bf16_gemv_rows(weight, input, out_width, in_width, rows, output, stream);
-    }
-    if (const auto status =
-            decoder::try_seed_fc_sm100(weight, input, rows, out_width, output, stream)) {
-        return *status;
-    }
-    return text_bf16_gemv_rows(weight, input, out_width, in_width, rows, output, stream);
+cudaError_t text_bf16_seed_fc(const __nv_bfloat16* wt, const __nv_bfloat16* in, int ow, int iw,
+                              int rows, __nv_bfloat16* out, cudaStream_t st) {
+    if ((wt != nullptr) && (in != nullptr) && (out != nullptr) && ow > 0 && ow % 128 == 0 &&
+        iw == 2 * decoder::sm100_hidden_width && rows >= 4 && rows <= 512 &&
+        reinterpret_cast<std::uintptr_t>(wt) % sizeof(uint4) == 0 &&
+        reinterpret_cast<std::uintptr_t>(in) % sizeof(uint4) == 0 &&
+        reinterpret_cast<std::uintptr_t>(out) % alignof(unsigned) == 0)
+        if (const auto s = decoder::try_seed_fc_sm100(wt, in, rows, ow, out, st))
+            return *s;
+    return text_bf16_gemv_rows(wt, in, ow, iw, rows, out, st);
 }
 }

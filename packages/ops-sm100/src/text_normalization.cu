@@ -1,774 +1,523 @@
-#include "sglang/text_ops.h"
-
 #include "sglang/decoder_cuda.cuh"
-#include "sglang/ops/cuda_status.h"
+#include "sglang/ops/sm100_host.h"
+#include "sglang/ops/verify_launch.h"
 #include "sglang/prefill_fp8.h"
-#include "sglang/text/text_cuda_primitives.cuh"
 #include "sglang/text/quantization/quantize_warp.cuh"
 #include "sglang/text/quantization/rms_quantize.cuh"
-#include "sglang/ops/verify_launch.h"
-
+#include "sglang/text/text_cuda_primitives.cuh"
+#include "sglang/text_ops.h"
 #include <cuda_fp8.h>
-
 namespace sglang {
 namespace {
-
 using namespace text_kernel;
-using Bf16 = __nv_bfloat16;
-constexpr int vector_width = 8;
-constexpr int group_width = text_fp8_group_size;
-constexpr int group_lanes = 8;
-constexpr int groups_per_block = block_threads / group_lanes;
-constexpr int groups = rms_hidden_width / group_width;
-static_assert(group_width == 2 * group_lanes * vector_width);
-static_assert(groups % (warp_width / group_lanes) == 0);
-
+using bf16 = __nv_bfloat16;
+using sz = std::size_t;
+constexpr int VW = 8, G = text_fp8_group_size, GL = 8, BT = block_threads, BW = block_warps;
+constexpr int H = rms_hidden_width, GB = BT / GL, GR = H / G, GPR = grouped_prefill_max_rows;
+static_assert(G == 2 * GL * VW && GR % (warp_width / GL) == 0);
 struct alignas(16) PackedPair {
-    uint2 lower;
-    uint2 upper;
+    uint2 lo, hi;
 };
-
-__device__ __forceinline__ unsigned round_bf16_pair(float low, float high) {
-    const auto lo = static_cast<unsigned>(__bfloat16_as_ushort(__float2bfloat16_rn(low)));
-    const auto hi = static_cast<unsigned>(__bfloat16_as_ushort(__float2bfloat16_rn(high)));
-    return lo | (hi << 16);
-}
-
-__device__ __forceinline__ uint2 round_bf16(float4 values) {
-    return {round_bf16_pair(values.x, values.y), round_bf16_pair(values.z, values.w)};
-}
-
-__device__ __forceinline__ uint4 prefill_bf16_sum(uint4 local, uint4 peer) {
-    uint4 output;
-    asm("{ .reg .b32 first, second, third, fourth;\n\t"
-        "add.rn.bf16x2 first, %4, %8;\n\t"
-        "add.rn.bf16x2 second, %5, %9;\n\t"
-        "add.rn.bf16x2 third, %6, %10;\n\t"
-        "add.rn.bf16x2 fourth, %7, %11;\n\t"
-        "mov.b32 %0, first; mov.b32 %1, second;\n\t"
-        "mov.b32 %2, third; mov.b32 %3, fourth; }"
-        : "=r"(output.x), "=r"(output.y), "=r"(output.z), "=r"(output.w)
-        : "r"(local.x), "r"(local.y), "r"(local.z), "r"(local.w), "r"(peer.x), "r"(peer.y),
-          "r"(peer.z), "r"(peer.w));
-    return output;
-}
-
-struct PackedRmsInputs {
-    uint2 branch;
-    uint2 residual;
-    uint2 gain;
+struct PackedRmsIn {
+    uint2 branch, res, gain;
 };
-
-template <bool Residual>
-__device__ __forceinline__ uint2 normalize4(PackedRmsInputs inputs, float inverse, uint2& updated) {
-    auto value = rms_quant_values(inputs.branch);
-    if constexpr (Residual) {
-        const auto addend = rms_quant_values(inputs.residual);
-        value = {value.x + addend.x, value.y + addend.y, value.z + addend.z, value.w + addend.w};
-        updated = round_bf16(value);
+struct RmsIn {
+    const bf16 *branch, *res, *w;
+};
+struct RmsOut {
+    bf16 *norm, *res;
+};
+struct RmsPos {
+    int col;
+    float inv;
+};
+struct RmsStage {
+    bf16 *sh{}, *out = nullptr;
+};
+struct QShape {
+    int cnt, w;
+};
+__device__ __forceinline__ unsigned rbf16_2(float l, float h) {
+    return static_cast<unsigned>(__bfloat16_as_ushort(__float2bfloat16_rn(l))) |
+           (static_cast<unsigned>(__bfloat16_as_ushort(__float2bfloat16_rn(h))) << 16);
+}
+__device__ __forceinline__ uint2 rbf16(float4 v) {
+    return {rbf16_2(v.x, v.y), rbf16_2(v.z, v.w)};
+}
+__device__ __forceinline__ uint4 bf16_sum4(uint4 a, uint4 b) {
+    uint4 o;
+    asm("add.rn.bf16x2 %0, %4, %8; add.rn.bf16x2 %1, %5, %9;"
+        "add.rn.bf16x2 %2, %6, %10; add.rn.bf16x2 %3, %7, %11;"
+        : "=r"(o.x), "=r"(o.y), "=r"(o.z), "=r"(o.w)
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y), "r"(b.z), "r"(b.w));
+    return o;
+}
+template <bool Res> __device__ __forceinline__ uint2 norm4(PackedRmsIn in, float inv, uint2& upd) {
+    auto v = rms_quant_values(in.branch);
+    if constexpr (Res) {
+        const auto r = rms_quant_values(in.res);
+        v = {v.x + r.x, v.y + r.y, v.z + r.z, v.w + r.w};
+        upd = rbf16(v);
     }
-    const auto gain = rms_quant_values(inputs.gain);
-    return round_bf16({
-        (value.x * inverse) * (1.0F + gain.x),
-        (value.y * inverse) * (1.0F + gain.y),
-        (value.z * inverse) * (1.0F + gain.z),
-        (value.w * inverse) * (1.0F + gain.w),
+    const auto g = rms_quant_values(in.gain);
+    return rbf16({
+        (v.x * inv) * (1.0F + g.x),
+        (v.y * inv) * (1.0F + g.y),
+        (v.z * inv) * (1.0F + g.z),
+        (v.w * inv) * (1.0F + g.w),
     });
 }
-
-struct RmsInputs {
-    const Bf16* branch;
-    const Bf16* residual;
-    const Bf16* weight;
-};
-
-struct RmsOutputs {
-    Bf16* normalized;
-    Bf16* residual;
-};
-
-struct RmsVectorPosition {
-    int col;
-    float inverse;
-};
-
-template <bool Residual, bool SaveNormalized>
-__device__ __forceinline__ float4 prepare_half(RmsInputs inputs, RmsOutputs outputs,
-                                               RmsVectorPosition position, float4& second) {
-    const auto col = position.col;
-    const auto input = reinterpret_cast<const PackedPair*>(inputs.branch + col)[0];
-    const auto gain = reinterpret_cast<const PackedPair*>(inputs.weight + col)[0];
-    PackedPair addend{};
-    if constexpr (Residual) {
-        addend = reinterpret_cast<const PackedPair*>(inputs.residual + col)[0];
-    }
-    PackedPair updated{};
-    const PackedPair result{
-        normalize4<Residual>({input.lower, addend.lower, gain.lower}, position.inverse,
-                             updated.lower),
-        normalize4<Residual>({input.upper, addend.upper, gain.upper}, position.inverse,
-                             updated.upper),
+template <bool Res, bool Save>
+__device__ __forceinline__ float4 prep_half(RmsIn in, RmsOut out, RmsPos p, float4& snd) {
+    const auto x = reinterpret_cast<const PackedPair*>(in.branch + p.col)[0];
+    const auto g = reinterpret_cast<const PackedPair*>(in.w + p.col)[0];
+    PackedPair add{};
+    PackedPair upd{};
+    if constexpr (Res)
+        add = reinterpret_cast<const PackedPair*>(in.res + p.col)[0];
+    const PackedPair r{
+        norm4<Res>({x.lo, add.lo, g.lo}, p.inv, upd.lo),
+        norm4<Res>({x.hi, add.hi, g.hi}, p.inv, upd.hi),
     };
-    if constexpr (Residual) {
-        reinterpret_cast<PackedPair*>(outputs.residual + col)[0] = updated;
-    }
-    if constexpr (SaveNormalized) {
-        reinterpret_cast<PackedPair*>(outputs.normalized + col)[0] = result;
-    }
-    second = rms_quant_values(result.upper);
-    return rms_quant_values(result.lower);
+    if constexpr (Res)
+        reinterpret_cast<PackedPair*>(out.res + p.col)[0] = upd;
+    if constexpr (Save)
+        reinterpret_cast<PackedPair*>(out.norm + p.col)[0] = r;
+    snd = rms_quant_values(r.hi);
+    return rms_quant_values(r.lo);
 }
-
-template <bool Residual, bool SaveNormalized, bool Peer = false>
-__global__ __launch_bounds__(block_threads) void vector_rms(const Bf16* branch, Bf16* residual,
-                                                            const Bf16* gain, Bf16* normalized,
-                                                            TextFp8Activation activation,
-                                                            const Bf16* remote) {
-    const auto offset = static_cast<std::size_t>(blockIdx.x) * rms_hidden_width;
-    branch += offset;
-    if constexpr (Peer)
-        remote += offset;
-    if constexpr (Residual)
-        residual += offset;
-    if constexpr (SaveNormalized)
-        normalized += offset;
-    activation.values += offset;
-    activation.scales += static_cast<std::size_t>(blockIdx.x) * groups;
-
-    __shared__ alignas(16) Bf16 staged_branch[rms_hidden_width];
-    __shared__ alignas(16) Bf16 staged_residual[Residual ? rms_hidden_width : 1];
-    const auto thread = static_cast<int>(threadIdx.x);
-    if constexpr (Peer) {
-        constexpr int columns_per_step = block_threads * vector_width;
-        constexpr int steps = (rms_hidden_width + columns_per_step - 1) / columns_per_step;
-        uint4 local[steps];
-#pragma unroll
-        for (int step = 0; step < steps; ++step) {
-            const int col = (thread * vector_width) + (step * columns_per_step);
-            if (col < rms_hidden_width) {
-                stage_rms_vector_async(remote + col, staged_branch + col);
-                if constexpr (Residual)
-                    stage_rms_vector_async(residual + col, staged_residual + col);
-                local[step] = reinterpret_cast<const uint4*>(branch + col)[0];
-            }
-        }
-        asm volatile("cp.async.commit_group;" ::: "memory");
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-#pragma unroll
-        for (int step = 0; step < steps; ++step) {
-            const int col = (thread * vector_width) + (step * columns_per_step);
-            if (col < rms_hidden_width) {
-                auto& packed = reinterpret_cast<uint4*>(staged_branch + col)[0];
-                packed = prefill_bf16_sum(local[step], packed);
-            }
-        }
-    } else {
-        for (int col = thread * vector_width; col < rms_hidden_width;
-             col += block_threads * vector_width) {
-            stage_rms_vector_async(branch + col, staged_branch + col);
-            if constexpr (Residual)
-                stage_rms_vector_async(residual + col, staged_residual + col);
-        }
-        asm volatile("cp.async.commit_group;" ::: "memory");
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-    }
-    __syncthreads();
-    float squares = 0.0F;
-#pragma unroll
-    for (int col = thread; col < rms_hidden_width; col += block_threads) {
-        const auto value = residual_sum({staged_branch, Residual ? staged_residual : nullptr}, col);
-        squares = fmaf(value, value, squares);
-    }
-    const float inverse = rms_inverse(squares, rms_hidden_width);
-    const int lane = thread % group_lanes;
-    const RmsInputs inputs{staged_branch, staged_residual, gain};
-    const RmsOutputs outputs{normalized, residual};
-    for (int group = thread / group_lanes; group < groups; group += groups_per_block) {
-        const int col = (group * group_width) + (lane * vector_width);
-        float4 second{};
-        float4 fourth{};
-        const auto first =
-            prepare_half<Residual, SaveNormalized>(inputs, outputs, {col, inverse}, second);
-        const auto third = prepare_half<Residual, SaveNormalized>(
-            inputs, outputs, {col + (group_width / 2), inverse}, fourth);
-        float maximum = fmaxf(fmaxf(rms_quant_maximum(first), rms_quant_maximum(second)),
-                              fmaxf(rms_quant_maximum(third), rms_quant_maximum(fourth)));
-#pragma unroll
-        for (int delta = group_lanes / 2; delta > 0; delta /= 2) {
-            maximum = fmaxf(maximum, __shfl_down_sync(warp_mask, maximum, delta, group_lanes));
-        }
-        float reciprocal = 0;
-        if (lane == 0) {
-            const float scale = __fdiv_rn(fmaxf(quant_epsilon, maximum), fp8_max);
-            activation.scales[group] = scale;
-            reciprocal = __fdiv_rn(1.0F, scale);
-        }
-        reciprocal = __shfl_sync(warp_mask, reciprocal, 0, group_lanes);
-        auto* fp8 = reinterpret_cast<uint2*>(activation.values + col);
-        fp8[0] = {rms_quant_pack(first, reciprocal), rms_quant_pack(second, reciprocal)};
-        fp8[group_width / 2 / sizeof(uint2)] = {
-            rms_quant_pack(third, reciprocal),
-            rms_quant_pack(fourth, reciprocal),
-        };
-    }
-}
-
-__device__ __forceinline__ void rms_norm_row(RmsInputs inputs, int width, RmsOutputs outputs) {
-    __shared__ float warp_squares[block_warps];
-    __shared__ float inverse_rms;
-    const auto thread = static_cast<int>(threadIdx.x);
-    const int lane = thread % warp_width;
-    const int warp = thread / warp_width;
-    const auto count = static_cast<std::size_t>(width);
-    float squares = 0.0F;
-    for (std::size_t col = threadIdx.x; col < count; col += block_threads) {
-        const float value = residual_sum({inputs.branch, inputs.residual}, col);
-        squares = fmaf(value, value, squares);
-    }
-    squares = warp_sum(squares);
-    if (lane == 0) {
-        warp_squares[warp] = squares;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        squares = warp_sum(lane < block_warps ? warp_squares[lane] : 0.0F);
-        if (lane == 0) {
-            inverse_rms = rsqrtf((squares / static_cast<float>(width)) + rms_epsilon);
-        }
-    }
-    __syncthreads();
-    for (std::size_t col = threadIdx.x; col < count; col += block_threads) {
-        const float value = residual_sum({inputs.branch, inputs.residual}, col);
-        const float gain = 1.0F + __bfloat162float(inputs.weight[col]);
-        if (outputs.residual != nullptr) {
-            outputs.residual[col] = __float2bfloat16_rn(value);
-        }
-        outputs.normalized[col] = __float2bfloat16_rn((value * inverse_rms) * gain);
-    }
-}
-
-template <bool Batched>
-__global__ void rms_norm_kernel(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
-                                const __nv_bfloat16* weight, int width, __nv_bfloat16* output,
-                                __nv_bfloat16* residual_output) {
-    const auto offset = Batched ? static_cast<std::size_t>(blockIdx.x) * width : 0;
-    rms_norm_row(
-        {branch + offset, residual != nullptr ? residual + offset : nullptr, weight}, width,
-        {output + offset, residual_output != nullptr ? residual_output + offset : nullptr});
-}
-
-__global__ void rms_norm_pair_rows_kernel(const __nv_bfloat16* first, const __nv_bfloat16* second,
-                                          const __nv_bfloat16* first_weight,
-                                          const __nv_bfloat16* second_weight, int width,
-                                          __nv_bfloat16* output) {
-    const auto offset = static_cast<std::size_t>(blockIdx.x) * width;
-    const bool second_half = blockIdx.y != 0;
-    rms_norm_row(
-        {
-            (second_half ? second : first) + offset,
-            nullptr,
-            second_half ? second_weight : first_weight,
-        },
-        width, {output + (2 * offset) + (static_cast<std::size_t>(blockIdx.y) * width), nullptr});
-}
-
-struct RmsStaging {
-    Bf16* shared{};
-    Bf16* output = nullptr;
+struct StageRmsPtrs {
+    const bf16* br;
+    const bf16* rem;
+    const bf16* res;
+    bf16* sb;
+    bf16* sr;
 };
-
-__device__ void stage_rms_vector(const Bf16* input, RmsStaging staging) {
-    const uint4 vector = load_128(input);
-    if (staging.output != nullptr) {
-        *reinterpret_cast<uint4*>(staging.output) = vector;
+template <bool Res, bool Peer> __device__ __forceinline__ void stage_vector_rms(StageRmsPtrs p) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if constexpr (Peer) {
+        constexpr int str = BT * VW;
+        constexpr int steps = (H + str - 1) / str;
+        uint4 loc[steps];
+#pragma unroll
+        for (int s = 0; s < steps; ++s)
+            if (const int c = (tid * VW) + (s * str); c < H) {
+                stage_rms_vector_async(p.rem + c, p.sb + c);
+                if constexpr (Res)
+                    stage_rms_vector_async(p.res + c, p.sr + c);
+                loc[s] = reinterpret_cast<const uint4*>(p.br + c)[0];
+            }
+        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+#pragma unroll
+        for (int s = 0; s < steps; ++s)
+            if (const int c = (tid * VW) + (s * str); c < H) {
+                auto& q = reinterpret_cast<uint4*>(p.sb + c)[0];
+                q = bf16_sum4(loc[s], q);
+            }
+    } else {
+        for (int c = tid * VW; c < H; c += BT * VW) {
+            stage_rms_vector_async(p.br + c, p.sb + c);
+            if constexpr (Res)
+                stage_rms_vector_async(p.res + c, p.sr + c);
+        }
+        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     }
-    const auto address = static_cast<unsigned int>(__cvta_generic_to_shared(staging.shared));
-    asm("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(address), "r"(vector.x), "r"(vector.y),
-        "r"(vector.z), "r"(vector.w)
+    __syncthreads();
+}
+template <bool Res, bool Save, bool Peer = false>
+__global__ __launch_bounds__(BT) void vector_rms(const bf16* br, bf16* res, const bf16* gain,
+                                                 bf16* norm, TextFp8Activation act,
+                                                 const bf16* rem) {
+    const auto off = static_cast<sz>(blockIdx.x) * H;
+    br += off;
+    if constexpr (Peer)
+        rem += off;
+    if constexpr (Res)
+        res += off;
+    if constexpr (Save)
+        norm += off;
+    act.values += off;
+    act.scales += static_cast<sz>(blockIdx.x) * GR;
+    __shared__ alignas(16) bf16 sb[H];
+    __shared__ alignas(16) bf16 sr[Res ? H : 1];
+    const int tid = static_cast<int>(threadIdx.x);
+    stage_vector_rms<Res, Peer>({br, rem, res, sb, sr});
+    float sq = 0.0F;
+#pragma unroll
+    for (int c = tid; c < H; c += BT) {
+        const auto v = residual_sum({sb, Res ? sr : nullptr}, c);
+        sq = fmaf(v, v, sq);
+    }
+    const float inv = rms_inverse(sq, H);
+    const int lane = tid % GL;
+    const RmsIn in{sb, sr, gain};
+    const RmsOut out{norm, res};
+    for (int g = tid / GL; g < GR; g += GB) {
+        const int c = (g * G) + (lane * VW);
+        float4 s2{};
+        float4 s4{};
+        const auto s1 = prep_half<Res, Save>(in, out, {c, inv}, s2);
+        const auto s3 = prep_half<Res, Save>(in, out, {c + (G / 2), inv}, s4);
+        float mx = fmaxf(fmaxf(rms_quant_maximum(s1), rms_quant_maximum(s2)),
+                         fmaxf(rms_quant_maximum(s3), rms_quant_maximum(s4)));
+#pragma unroll
+        for (int d = GL / 2; d > 0; d /= 2)
+            mx = fmaxf(mx, __shfl_down_sync(warp_mask, mx, d, GL));
+        float recip = 0;
+        if (lane == 0) {
+            const float sc = __fdiv_rn(fmaxf(quant_epsilon, mx), fp8_max);
+            act.scales[g] = sc;
+            recip = __fdiv_rn(1.0F, sc);
+        }
+        recip = __shfl_sync(warp_mask, recip, 0, GL);
+        auto* fp8 = reinterpret_cast<uint2*>(act.values + c);
+        fp8[0] = {rms_quant_pack(s1, recip), rms_quant_pack(s2, recip)};
+        fp8[G / 2 / sizeof(uint2)] = {rms_quant_pack(s3, recip), rms_quant_pack(s4, recip)};
+    }
+}
+__device__ __forceinline__ void rms_norm_row(RmsIn in, int w, RmsOut out) {
+    float sq = 0.0F;
+    for (sz c = threadIdx.x; c < static_cast<sz>(w); c += BT) {
+        const float v = residual_sum({in.branch, in.res}, c);
+        sq = fmaf(v, v, sq);
+    }
+    const float inv = rms_inverse(sq, w);
+    for (sz c = threadIdx.x; c < static_cast<sz>(w); c += BT) {
+        const float v = residual_sum({in.branch, in.res}, c);
+        if (out.res != nullptr)
+            out.res[c] = __float2bfloat16_rn(v);
+        out.norm[c] = __float2bfloat16_rn((v * inv) * (1.0F + __bfloat162float(in.w[c])));
+    }
+}
+__global__ void rms_norm_kernel(const bf16* br, const bf16* res, const bf16* w, int width,
+                                bf16* out, bf16* rout) {
+    const auto off = static_cast<sz>(blockIdx.x) * width;
+    rms_norm_row({br + off, (res != nullptr) ? res + off : nullptr, w}, width,
+                 {out + off, (rout != nullptr) ? rout + off : nullptr});
+}
+__global__ void rms_norm_pair_rows_kernel(const bf16* f, const bf16* s, const bf16* fw,
+                                          const bf16* sw, int width, bf16* out) {
+    const auto off = static_cast<sz>(blockIdx.x) * width;
+    const bool snd = blockIdx.y != 0;
+    rms_norm_row({(snd ? s : f) + off, nullptr, snd ? sw : fw}, width,
+                 {out + (2 * off) + (static_cast<sz>(blockIdx.y) * width), nullptr});
+}
+__device__ void stage_rms(const bf16* in, RmsStage st) {
+    const uint4 v = load_128(in);
+    if (st.out != nullptr)
+        *reinterpret_cast<uint4*>(st.out) = v;
+    asm("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
+            static_cast<unsigned>(__cvta_generic_to_shared(st.sh))),
+        "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
         : "memory");
 }
-
-__device__ void store_rms(float value, float inverse_rms, const __nv_bfloat16* weight,
-                          std::size_t col, RmsOutputs outputs) {
-    const float gain = 1.0F + __bfloat162float(weight[col]);
-    if (outputs.residual != nullptr) {
-        outputs.residual[col] = __float2bfloat16_rn(value);
-    }
-    outputs.normalized[col] = __float2bfloat16_rn((value * inverse_rms) * gain);
-}
-
-template <bool HasResidual, bool StoresResidual, bool Pack = false, bool EmitsState = false>
-__device__ void rms_norm_vector(RmsInputs inputs, RmsOutputs outputs, Bf16* packed = nullptr,
-                                const TextModelStateRow* state = nullptr) {
-    __shared__ alignas(16) __nv_bfloat16 branch_values[rms_hidden_width];
-    __shared__ alignas(16) __nv_bfloat16 residual_values[HasResidual ? rms_hidden_width : 1];
-    __shared__ alignas(16) __nv_bfloat16 gains[rms_hidden_width];
-    constexpr int vector_width = sizeof(uint4) / sizeof(__nv_bfloat16);
-    static_assert(rms_hidden_width % block_threads == 0 && rms_hidden_width % vector_width == 0);
-    TextModelStateRow destination{};
-    if constexpr (EmitsState) {
-        destination = *state;
-    }
-    const auto thread = static_cast<int>(threadIdx.x);
-    for (int col = thread * vector_width; col < rms_hidden_width;
-         col += block_threads * vector_width) {
-        stage_rms_vector(inputs.branch + col,
-                         {
-                             branch_values + col,
-                             destination.hidden != nullptr ? destination.hidden + col : nullptr,
-                         });
-        if constexpr (HasResidual) {
-            stage_rms_vector(
-                inputs.residual + col,
-                {
-                    residual_values + col,
-                    destination.residual != nullptr ? destination.residual + col : nullptr,
-                });
-        }
-        stage_rms_vector(inputs.weight + col, {gains + col});
+template <bool HasRes, bool StoreRes, bool Pack = false, bool Emits = false>
+__device__ void rms_norm_vec(RmsIn in, RmsOut out, bf16* pk = nullptr,
+                             const TextModelStateRow* st = nullptr) {
+    __shared__ alignas(16) bf16 sb[H];
+    __shared__ alignas(16) bf16 sr[HasRes ? H : 1];
+    __shared__ alignas(16) bf16 gn[H];
+    constexpr int vw = sizeof(uint4) / sizeof(bf16);
+    constexpr int pt = H / BT;
+    static_assert(H % BT == 0 && H % vw == 0);
+    TextModelStateRow dst{};
+    if constexpr (Emits)
+        dst = *st;
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int c = tid * vw; c < H; c += BT * vw) {
+        stage_rms(in.branch + c, {sb + c, dst.hidden != nullptr ? dst.hidden + c : nullptr});
+        if constexpr (HasRes)
+            stage_rms(in.res + c, {sr + c, dst.residual != nullptr ? dst.residual + c : nullptr});
+        stage_rms(in.w + c, {gn + c});
     }
     __syncthreads();
-
-    constexpr int values_per_thread = rms_hidden_width / block_threads;
-    float values[values_per_thread];
-    float squares = 0.0F;
+    float vals[pt];
+    float sq = 0.0F;
 #pragma unroll
-    for (int index = 0; index < values_per_thread; ++index) {
-        const int col = thread + (index * block_threads);
-        const float value =
-            residual_sum({branch_values, HasResidual ? residual_values : nullptr}, col);
-        values[index] = value;
-        squares = fmaf(value, value, squares);
+    for (int i = 0; i < pt; ++i) {
+        vals[i] = residual_sum({sb, HasRes ? sr : nullptr}, tid + (i * BT));
+        sq = fmaf(vals[i], vals[i], sq);
     }
-    const float inverse_rms = rms_inverse(squares, rms_hidden_width);
+    const float inv = rms_inverse(sq, H);
 #pragma unroll
-    for (int index = 0; index < values_per_thread; ++index) {
-        const int col = thread + (index * block_threads);
-        if constexpr (Pack) {
-            const float gain = 1.0F + __bfloat162float(gains[col]);
-            const auto normalized = __float2bfloat16_rn((values[index] * inverse_rms) * gain);
-            outputs.normalized[col] = normalized;
-            packed[col] = normalized;
-        } else {
-            store_rms(values[index], inverse_rms, gains, col,
-                      {outputs.normalized, StoresResidual ? outputs.residual : nullptr});
-        }
+    for (int i = 0; i < pt; ++i) {
+        const int c = tid + (i * BT);
+        const auto nm = __float2bfloat16_rn((vals[i] * inv) * (1.0F + __bfloat162float(gn[c])));
+        out.norm[c] = nm;
+        if constexpr (Pack)
+            pk[c] = nm;
+        else if constexpr (StoreRes)
+            if (out.res)
+                out.res[c] = __float2bfloat16_rn(vals[i]);
     }
 }
-
-template <bool HasResidual, bool StoresResidual>
-__global__ void rms_norm_vector_kernel(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
-                                       const __nv_bfloat16* weight, __nv_bfloat16* output,
-                                       __nv_bfloat16* residual_output) {
-    rms_norm_vector<HasResidual, StoresResidual>({branch, residual, weight},
-                                                 {output, residual_output});
+template <bool HasRes, bool StoreRes>
+__global__ void rms_norm_vector_kernel(const bf16* br, const bf16* res, const bf16* w, bf16* out,
+                                       bf16* rout) {
+    rms_norm_vec<HasRes, StoreRes>({br, res, w}, {out, rout});
 }
-
-__global__ void final_rms_bound(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
-                                const __nv_bfloat16* weight, __nv_bfloat16* output,
-                                const TextModelStateRow* state) {
-    rms_norm_vector<true, false, false, true>({branch, residual, weight}, {output, nullptr},
-                                              nullptr, state);
+__global__ void final_rms_bound(const bf16* br, const bf16* res, const bf16* w, bf16* out,
+                                const TextModelStateRow* st) {
+    rms_norm_vec<true, false, false, true>({br, res, w}, {out, nullptr}, nullptr, st);
 }
-
-__global__ void draft_input_rms(const __grid_constant__ decoder::DraftRmsRows embeddings,
-                                const __grid_constant__ decoder::DraftRmsRows hidden,
-                                const __nv_bfloat16* embedding_weight,
-                                const __nv_bfloat16* hidden_weight) {
-    const auto& row = blockIdx.y == 0 ? embeddings.rows[blockIdx.x] : hidden.rows[blockIdx.x];
-    const auto* weight = blockIdx.y == 0 ? embedding_weight : hidden_weight;
-    rms_norm_vector<false, false>({row.branch, nullptr, weight}, {row.output, nullptr});
+__global__ void draft_input_rms(const __grid_constant__ decoder::DraftRmsRows emb,
+                                const __grid_constant__ decoder::DraftRmsRows hid, const bf16* ew,
+                                const bf16* hw) {
+    const auto& r = blockIdx.y == 0 ? emb.rows[blockIdx.x] : hid.rows[blockIdx.x];
+    rms_norm_vec<false, false>({r.branch, nullptr, blockIdx.y == 0 ? ew : hw}, {r.output, nullptr});
 }
-
 __global__ void draft_output_rms(const __grid_constant__ decoder::DraftRmsRows rows,
-                                 const __nv_bfloat16* weight) {
-    const auto& row = rows.rows[blockIdx.x];
-    rms_norm_vector<true, false>({row.branch, row.residual, weight}, {row.output, nullptr});
+                                 const bf16* w) {
+    const auto& r = rows.rows[blockIdx.x];
+    rms_norm_vec<true, false>({r.branch, r.residual, w}, {r.output, nullptr});
 }
-
 __global__ void packed_vocab_rms_kernel(const __grid_constant__ decoder::TcVocabRmsRows rows,
-                                        const __nv_bfloat16* weight, __nv_bfloat16* packed) {
-    const auto& row = rows.rows[blockIdx.x];
-    const auto offset = static_cast<std::size_t>(blockIdx.x) * rms_hidden_width;
-    rms_norm_vector<true, false, true>({row.branch, row.residual, weight},
-                                       {row.normalized, nullptr}, packed + offset);
+                                        const bf16* w, bf16* pk) {
+    const auto& r = rows.rows[blockIdx.x];
+    rms_norm_vec<true, false, true>({r.branch, r.residual, w}, {r.normalized, nullptr},
+                                    pk + (static_cast<sz>(blockIdx.x) * H));
 }
-
-template <bool HasResidual, bool PackedGroups = false, bool AsyncStage = PackedGroups,
-          bool Peer = false>
-__device__ __forceinline__ void rms_quantize(const __nv_bfloat16* branch, __nv_bfloat16* residual,
-                                             const __nv_bfloat16* weight, __nv_bfloat16* normalized,
-                                             TextFp8Activation activation,
-                                             const __nv_bfloat16* remote = nullptr) {
-    constexpr int vector_width = sizeof(uint4) / sizeof(__nv_bfloat16);
-    __shared__ alignas(16) __nv_bfloat16 branch_values[rms_hidden_width];
-    __shared__ alignas(16) __nv_bfloat16 residual_values[HasResidual ? rms_hidden_width : 1];
-    __shared__ alignas(16) __nv_bfloat16 gains[rms_hidden_width];
-    for (int col = static_cast<int>(threadIdx.x) * vector_width; col < rms_hidden_width;
-         col += block_threads * vector_width) {
-        if constexpr (Peer) {
-            const auto first = reinterpret_cast<const uint4*>(branch + col)[0];
-            const auto second = reinterpret_cast<const uint4*>(remote + col)[0];
-            reinterpret_cast<uint4*>(branch_values + col)[0] = prefill_bf16_sum(first, second);
-        }
-        if constexpr (AsyncStage) {
-            if constexpr (!Peer)
-                stage_rms_vector_async(branch + col, branch_values + col);
-            if constexpr (HasResidual) {
-                stage_rms_vector_async(residual + col, residual_values + col);
-            }
-            stage_rms_vector_async(weight + col, gains + col);
-        } else {
-            if constexpr (!Peer)
-                stage_rms_vector(branch + col, {branch_values + col});
-            if constexpr (HasResidual) {
-                stage_rms_vector(residual + col, {residual_values + col});
-            }
-            stage_rms_vector(weight + col, {gains + col});
-        }
-    }
-    if constexpr (AsyncStage) {
-        asm volatile("cp.async.commit_group;" ::: "memory");
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-    }
-    __syncthreads();
-    rms_quantize_staged<HasResidual, PackedGroups>(
-        {branch_values, residual_values, gains, residual, normalized}, activation);
-}
-
-template <bool HasResidual, bool PackedGroups = false, bool AsyncStage = PackedGroups>
-__global__ void prefill_rms_quantize(const __nv_bfloat16* branch, __nv_bfloat16* residual,
-                                     const __nv_bfloat16* weight, __nv_bfloat16* normalized,
-                                     TextFp8Activation activation) {
-    const auto offset = static_cast<std::size_t>(blockIdx.x) * rms_hidden_width;
-    activation.values += offset;
-    activation.scales += offset / text_fp8_group_size;
-    rms_quantize<HasResidual, PackedGroups, AsyncStage>(branch + offset,
-                                                        HasResidual ? residual + offset : nullptr,
-                                                        weight, normalized + offset, activation);
-}
-
-template <bool PackedGroups, bool AsyncStage>
-__global__ void prefill_peer_rms_kernel(const Bf16* first, const Bf16* second, Bf16* residual,
-                                        const Bf16* gain, Bf16* normalized,
-                                        TextFp8Activation activation) {
-    const auto offset = static_cast<std::size_t>(blockIdx.x) * rms_hidden_width;
-    activation.values += offset;
-    activation.scales += offset / text_fp8_group_size;
-    rms_quantize<true, PackedGroups, AsyncStage, true>(
-        first + offset, residual + offset, gain, normalized + offset, activation, second + offset);
-}
-
-template <bool HasResidual, typename Rows>
-__global__ void verify_rms_kernel(const __grid_constant__ Rows rows, const __nv_bfloat16* weight) {
-    const auto& row = rows.entries[blockIdx.x];
-    rms_quantize<HasResidual, true>(row.branch, row.residual, weight, row.normalized, row.output);
-}
-
-template <bool ApplySwiglu, typename Rows>
-__global__ void verify_quantize_kernel(const __grid_constant__ Rows rows, int width) {
-    const auto& row = rows.entries[blockIdx.y];
-    quantize_warp<ApplySwiglu>({row.input, row.up}, width, row.output);
-}
-
-struct QuantizeShape {
-    int count;
-    int width;
-};
-
-template <typename Rows>
-cudaError_t launch_verify_quantize(Rows& rows, QuantizeShape shape, cudaStream_t stream) {
-    const int groups = shape.width / text_fp8_group_size;
-    const dim3 grid((groups + block_warps - 1) / block_warps, shape.count);
-    void* args[] = {&rows, &shape.width};
-    const auto kernel = rows.entries[0].up != nullptr ? verify_quantize_kernel<true, Rows>
-                                                      : verify_quantize_kernel<false, Rows>;
-    return cudaLaunchKernel(kernel, grid, block_threads, args, 0, stream);
-}
-
-cudaError_t wide_verify_launch_status(cudaError_t direct) {
-    const auto recorded = cudaPeekAtLastError();
-    if (!ops_sm100::terminal_cuda_error(direct) && ops_sm100::terminal_cuda_error(recorded)) {
-        return cudaGetLastError();
-    }
-    if (direct != cudaSuccess && recorded == direct) {
-        (void)cudaGetLastError();
-    }
-    return direct;
-}
-}
-
-cudaError_t decoder::pack_tc_vocab_rms(const TcVocabRmsRows& rows, const Bf16* weight, Bf16* packed,
-                                       cudaStream_t stream) {
-    auto launch_rows = rows;
-    void* args[] = {&launch_rows, static_cast<void*>(&weight), static_cast<void*>(&packed)};
-    return wide_verify_launch_status(cudaLaunchKernel(packed_vocab_rms_kernel, tc_vocab_wide_rows,
-                                                      block_threads, args, 0, stream));
-}
-
-cudaError_t decoder::normalize_draft_inputs(DraftRmsInputRows rows, const Bf16* embedding_weight,
-                                            const Bf16* hidden_weight, int count,
-                                            cudaStream_t stream) {
-    auto launch_embeddings = *rows.embeddings;
-    auto launch_hidden = *rows.hidden;
-    draft_input_rms<<<dim3(count, 2), block_threads, 0, stream>>>(launch_embeddings, launch_hidden,
-                                                                  embedding_weight, hidden_weight);
-    return cudaGetLastError();
-}
-
-cudaError_t decoder::normalize_draft_output(const DraftRmsRows& rows, const Bf16* weight, int count,
-                                            cudaStream_t stream) {
-    auto launch_rows = rows;
-    draft_output_rms<<<count, block_threads, 0, stream>>>(launch_rows, weight);
-    return cudaGetLastError();
-}
-
-cudaError_t decoder::verify_quantize_fp8(VerifyQuantizeRows rows, int width, cudaStream_t stream) {
-    return launch_verify_quantize(rows, {fused_verify_rows, width}, stream);
-}
-
-cudaError_t decoder::verify_quantize_partial_fp8(VerifyQuantizeRows rows, int count, int width,
-                                                 cudaStream_t stream) {
-    if (count < 3 || count >= fused_verify_rows || width <= 0 || width % text_fp8_group_size != 0) {
-        return cudaErrorInvalidValue;
-    }
-    return launch_verify_quantize(rows, {count, width}, stream);
-}
-
-cudaError_t decoder::verify_quantize_fp8_wide(WideVerifyQuantizeRows rows, int count, int width,
-                                              cudaStream_t stream) {
-    if (count <= 0 || count > WideVerifyQuantizeRows::capacity || width <= 0 ||
-        width % text_fp8_group_size != 0) {
-        return cudaErrorInvalidValue;
-    }
-    return wide_verify_launch_status(launch_verify_quantize(rows, {count, width}, stream));
-}
-
-cudaError_t decoder::verify_rms_quantize(VerifyRmsQuantizeRows rows, const __nv_bfloat16* weight,
-                                         cudaStream_t stream) {
-    void* args[] = {&rows, static_cast<void*>(&weight)};
-    const auto kernel = rows.entries[0].residual != nullptr
-                            ? verify_rms_kernel<true, VerifyRmsQuantizeRows>
-                            : verify_rms_kernel<false, VerifyRmsQuantizeRows>;
-    return cudaLaunchKernel(kernel, fused_verify_rows, block_threads, args, 0, stream);
-}
-
-cudaError_t decoder::verify_rms_quantize_partial(VerifyRmsQuantizeRows rows, int count,
-                                                 const __nv_bfloat16* weight, cudaStream_t stream) {
-    if (count < 3 || count >= fused_verify_rows)
-        return cudaErrorInvalidValue;
-    void* args[] = {&rows, static_cast<void*>(&weight)};
-    const auto kernel = rows.entries[0].residual != nullptr
-                            ? verify_rms_kernel<true, VerifyRmsQuantizeRows>
-                            : verify_rms_kernel<false, VerifyRmsQuantizeRows>;
-    return cudaLaunchKernel(kernel, count, block_threads, args, 0, stream);
-}
-
-cudaError_t decoder::verify_rms_quantize_wide(WideVerifyRmsQuantizeRows rows, int count,
-                                              const __nv_bfloat16* weight, cudaStream_t stream) {
-    if (count <= 0 || count > WideVerifyRmsQuantizeRows::capacity) {
-        return cudaErrorInvalidValue;
-    }
-    void* args[] = {&rows, static_cast<void*>(&weight)};
-    const auto kernel = rows.entries[0].residual != nullptr
-                            ? verify_rms_kernel<true, WideVerifyRmsQuantizeRows>
-                            : verify_rms_kernel<false, WideVerifyRmsQuantizeRows>;
-    return wide_verify_launch_status(
-        cudaLaunchKernel(kernel, count, block_threads, args, 0, stream));
-}
-
-namespace {
-
-bool aligned_prefill_norm(const decoder::PrefillPeerNormRow& row) {
-    return row.branch != nullptr && row.gain != nullptr && row.activation.values != nullptr &&
-           row.activation.scales != nullptr && aligned(row.branch, alignof(uint4)) &&
-           aligned(row.residual, alignof(uint4)) && aligned(row.gain, alignof(uint4)) &&
-           aligned(row.normalized, alignof(uint4)) &&
-           aligned(row.activation.values, alignof(uint2)) &&
-           aligned(row.activation.scales, alignof(float));
-}
-
-template <bool Peer>
-cudaError_t launch_prefill_norm_vector(decoder::PrefillPeerNormRow row, const __nv_bfloat16* remote,
-                                       cudaStream_t stream) {
-    const auto pending = cudaGetLastError();
-    if (pending != cudaSuccess)
-        return pending;
-    const auto with_residual =
-        row.normalized != nullptr ? vector_rms<true, true, Peer> : vector_rms<true, false, Peer>;
-    const auto without_residual =
-        row.normalized != nullptr ? vector_rms<false, true, Peer> : vector_rms<false, false, Peer>;
-    const auto kernel = Peer || row.residual != nullptr ? with_residual : without_residual;
-    void* args[] = {
-        static_cast<void*>(&row.branch),
-        static_cast<void*>(&row.residual),
-        static_cast<void*>(&row.gain),
-        static_cast<void*>(&row.normalized),
-        &row.activation,
-        static_cast<void*>(&remote),
-    };
-    const auto submitted =
-        cudaLaunchKernel(kernel, grouped_prefill_max_rows, block_threads, args, 0, stream);
-    const auto recorded = cudaGetLastError();
-    if (ops_sm100::terminal_cuda_error(recorded) && !ops_sm100::terminal_cuda_error(submitted)) {
-        return recorded;
-    }
-    return submitted == cudaSuccess ? recorded : submitted;
-}
-
-}
-
-bool decoder::aligned_prefill_peer_norm(const PrefillPeerNormRow& row) {
-    return row.residual != nullptr && aligned_prefill_norm(row);
-}
-
-cudaError_t decoder::prefill_peer_rms_quantize(PrefillPeerNormRow row, const __nv_bfloat16* peer,
-                                               cudaStream_t stream) {
-    return launch_prefill_norm_vector<true>(row, peer, stream);
-}
-
-cudaError_t decoder::prefill_peer_rms_quantize_rows(PrefillPeerNormRow row, const Bf16* peer,
-                                                    int rank, int rows, bool vector,
-                                                    bool full_group_prefill, cudaStream_t stream) {
-    if (rows <= 0 || rows > grouped_prefill_max_rows || rank < 0 || rank > 1 ||
-        !aligned_prefill_peer_norm(row) || peer == nullptr || !aligned(peer, alignof(uint4)) ||
-        (!vector && row.normalized == nullptr) || (vector && rows != grouped_prefill_max_rows)) {
-        return cudaErrorInvalidValue;
-    }
-    if (rank == 1)
-        std::swap(row.branch, peer);
-    if (vector)
-        return launch_prefill_norm_vector<true>(row, peer, stream);
-    if (full_group_prefill && rows == grouped_prefill_max_rows) {
-        prefill_peer_rms_kernel<true, false><<<rows, block_threads, 0, stream>>>(
-            row.branch, peer, row.residual, row.gain, row.normalized, row.activation);
-    } else if (rows >= 2 && rows <= 32) {
-        prefill_peer_rms_kernel<true, true><<<rows, block_threads, 0, stream>>>(
-            row.branch, peer, row.residual, row.gain, row.normalized, row.activation);
-    } else {
-        prefill_peer_rms_kernel<false, false><<<rows, block_threads, 0, stream>>>(
-            row.branch, peer, row.residual, row.gain, row.normalized, row.activation);
-    }
-    return wide_verify_launch_status(cudaGetLastError());
-}
-
-std::optional<cudaError_t>
-decoder::try_prefill_rms_quantize_vector(const __nv_bfloat16* branch, __nv_bfloat16* residual,
-                                         const __nv_bfloat16* weight, __nv_bfloat16* normalized,
-                                         TextFp8Activation activation, cudaStream_t stream) {
-    const PrefillPeerNormRow row{branch, residual, weight, normalized, activation};
-    if (!aligned_prefill_norm(row))
-        return std::nullopt;
-    cudaStreamCaptureStatus capture{};
-    const auto query = cudaStreamIsCapturing(stream, &capture);
-    if (query != cudaSuccess)
-        return query;
-    if (capture != cudaStreamCaptureStatusNone)
-        return std::nullopt;
-    return launch_prefill_norm_vector<false>(row, nullptr, stream);
-}
-
-cudaError_t
-decoder::tensor_core_prefill_rms_quantize(const __nv_bfloat16* branch, __nv_bfloat16* residual,
-                                          const __nv_bfloat16* weight, int width, int rows,
-                                          __nv_bfloat16* normalized, TextFp8Activation activation,
-                                          cudaStream_t stream, bool full_group_prefill) {
-    if (width != rms_hidden_width || !aligned(branch, alignof(uint4)) ||
-        !aligned(residual, alignof(uint4)) || !aligned(weight, alignof(uint4))) {
-        const auto status =
-            text_rms_norm_rows(branch, residual, weight, width, rows, normalized, residual, stream);
-        return status == cudaSuccess
-                   ? text_quantize_fp8_rows(normalized, width, rows, activation, stream)
-                   : status;
-    }
-    if (full_group_prefill && rows == 4096 && aligned(activation.values, alignof(uint2))) {
-        const auto pending = cudaGetLastError();
-        if (pending != cudaSuccess)
-            return pending;
-        if (residual != nullptr) {
-            prefill_rms_quantize<true, true, false><<<rows, block_threads, 0, stream>>>(
-                branch, residual, weight, normalized, activation);
-        } else {
-            prefill_rms_quantize<false, true, false><<<rows, block_threads, 0, stream>>>(
-                branch, residual, weight, normalized, activation);
-        }
-        return cudaGetLastError();
-    }
-    if (residual != nullptr && rows >= 2 && rows <= 32 &&
-        aligned(activation.values, alignof(uint2))) {
-        prefill_rms_quantize<true, true>
-            <<<rows, block_threads, 0, stream>>>(branch, residual, weight, normalized, activation);
-        return cudaGetLastError();
-    }
-    if (residual != nullptr) {
-        prefill_rms_quantize<true>
-            <<<rows, block_threads, 0, stream>>>(branch, residual, weight, normalized, activation);
-    } else {
-        prefill_rms_quantize<false>
-            <<<rows, block_threads, 0, stream>>>(branch, residual, weight, normalized, activation);
-    }
-    return cudaGetLastError();
-}
-
-cudaError_t text_rms_norm(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
-                          const __nv_bfloat16* weight, int width, __nv_bfloat16* output,
-                          __nv_bfloat16* residual_output, cudaStream_t stream) {
-    if (branch == nullptr || weight == nullptr || output == nullptr || width <= 0 ||
-        output == residual_output) {
-        return cudaErrorInvalidValue;
-    }
-    if (width == rms_hidden_width && aligned(branch, alignof(uint4)) &&
-        aligned(residual, alignof(uint4)) && aligned(weight, alignof(uint4))) {
-        void* args[] = {
-            static_cast<void*>(&branch),          static_cast<void*>(&residual),
-            static_cast<void*>(&weight),          static_cast<void*>(&output),
-            static_cast<void*>(&residual_output),
+template <bool HasRes, bool Pack = false, bool Async = Pack, bool Peer = false>
+__device__ __forceinline__ void rms_quant(const bf16* br, bf16* res, const bf16* w, bf16* norm,
+                                          TextFp8Activation act, const bf16* rem = nullptr) {
+    constexpr int vw = sizeof(uint4) / sizeof(bf16);
+    __shared__ alignas(16) bf16 sb[H];
+    __shared__ alignas(16) bf16 sr[HasRes ? H : 1];
+    __shared__ alignas(16) bf16 gn[H];
+    for (int c = static_cast<int>(threadIdx.x) * vw; c < H; c += BT * vw) {
+        if constexpr (Peer)
+            reinterpret_cast<uint4*>(sb + c)[0] =
+                bf16_sum4(reinterpret_cast<const uint4*>(br + c)[0],
+                          reinterpret_cast<const uint4*>(rem + c)[0]);
+        auto st = [](const bf16* src, bf16* dst) {
+            if constexpr (Async)
+                stage_rms_vector_async(src, dst);
+            else
+                stage_rms(src, {dst});
         };
-        const bool store_residual = residual_output != nullptr;
-        const auto with_residual = store_residual ? rms_norm_vector_kernel<true, true>
-                                                  : rms_norm_vector_kernel<true, false>;
-        const auto without_residual = store_residual ? rms_norm_vector_kernel<false, true>
-                                                     : rms_norm_vector_kernel<false, false>;
-        const auto kernel = residual != nullptr ? with_residual : without_residual;
-        return cudaLaunchKernel(kernel, 1, block_threads, args, 0, stream);
+        if constexpr (!Peer)
+            st(br + c, sb + c);
+        if constexpr (HasRes)
+            st(res + c, sr + c);
+        st(w + c, gn + c);
     }
-    rms_norm_kernel<false>
-        <<<1, block_threads, 0, stream>>>(branch, residual, weight, width, output, residual_output);
+    if constexpr (Async)
+        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    rms_quantize_staged<HasRes, Pack>({sb, sr, gn, res, norm}, act);
+}
+template <bool HasRes, bool Pack = false, bool Async = Pack, bool Peer = false>
+__global__ void prefill_rms_quantize(const bf16* br, bf16* res, const bf16* w, bf16* norm,
+                                     TextFp8Activation act, const bf16* rem = nullptr) {
+    const auto off = static_cast<sz>(blockIdx.x) * H;
+    act.values += off;
+    act.scales += off / G;
+    rms_quant<HasRes, Pack, Async, Peer>(br + off, HasRes ? res + off : nullptr, w, norm + off, act,
+                                         Peer ? rem + off : nullptr);
+}
+template <bool HasRes, typename Rows>
+__global__ void verify_rms_kernel(const __grid_constant__ Rows rows, const bf16* w) {
+    const auto& r = rows.entries[blockIdx.x];
+    rms_quant<HasRes, true>(r.branch, r.residual, w, r.normalized, r.output);
+}
+template <bool Swi, typename Rows>
+__global__ void verify_quantize_kernel(const __grid_constant__ Rows rows, int w) {
+    const auto& r = rows.entries[blockIdx.y];
+    quantize_warp<Swi>({r.input, r.up}, w, r.output);
+}
+template <typename Rows> cudaError_t launch_vq(Rows& rows, QShape sh, cudaStream_t st) {
+    const dim3 g(((sh.w / G) + BW - 1) / BW, sh.cnt);
+    if (rows.entries[0].up)
+        verify_quantize_kernel<true, Rows><<<g, BT, 0, st>>>(rows, sh.w);
+    else
+        verify_quantize_kernel<false, Rows><<<g, BT, 0, st>>>(rows, sh.w);
     return cudaGetLastError();
 }
-
-cudaError_t text_final_rms_bound(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
-                                 const __nv_bfloat16* weight, __nv_bfloat16* output,
-                                 const TextModelStateRow* device_state, cudaStream_t stream) {
-    final_rms_bound<<<1, block_threads, 0, stream>>>(branch, residual, weight, output,
-                                                     device_state);
+template <typename Rows> cudaError_t launch_vr(Rows& rows, int n, const bf16* w, cudaStream_t st) {
+    if (rows.entries[0].residual)
+        verify_rms_kernel<true, Rows><<<n, BT, 0, st>>>(rows, w);
+    else
+        verify_rms_kernel<false, Rows><<<n, BT, 0, st>>>(rows, w);
     return cudaGetLastError();
 }
-
-cudaError_t text_rms_norm_rows(const __nv_bfloat16* branch, const __nv_bfloat16* residual,
-                               const __nv_bfloat16* weight, int width, int rows,
-                               __nv_bfloat16* output, __nv_bfloat16* residual_output,
-                               cudaStream_t stream) {
-    if (branch == nullptr || weight == nullptr || output == nullptr || width <= 0 || rows <= 0 ||
-        output == residual_output) {
+bool aligned_pnorm(const decoder::PrefillPeerNormRow& r) {
+    return (r.branch != nullptr) && (r.gain != nullptr) && (r.activation.values != nullptr) &&
+           (r.activation.scales != nullptr) && aligned(r.branch, alignof(uint4)) &&
+           aligned(r.residual, alignof(uint4)) && aligned(r.gain, alignof(uint4)) &&
+           aligned(r.normalized, alignof(uint4)) && aligned(r.activation.values, alignof(uint2)) &&
+           aligned(r.activation.scales, alignof(float));
+}
+template <bool Peer>
+cudaError_t launch_pnorm_v(decoder::PrefillPeerNormRow r, const bf16* rem, cudaStream_t st) {
+    if (const auto p = cudaGetLastError(); p != cudaSuccess)
+        return p;
+    auto run = [&]<bool Res, bool Save> {
+        vector_rms<Res, Save, Peer>
+            <<<GPR, BT, 0, st>>>(r.branch, r.residual, r.gain, r.normalized, r.activation, rem);
+    };
+    if (Peer || r.residual)
+        r.normalized ? run.template operator()<true, true>()
+                     : run.template operator()<true, false>();
+    else
+        r.normalized ? run.template operator()<false, true>()
+                     : run.template operator()<false, false>();
+    return sm100_host::take_launch_status(cudaGetLastError());
+}
+}
+cudaError_t decoder::pack_tc_vocab_rms(const TcVocabRmsRows& rows, const bf16* w, bf16* pk,
+                                       cudaStream_t st) {
+    packed_vocab_rms_kernel<<<tc_vocab_wide_rows, BT, 0, st>>>(rows, w, pk);
+    return sm100_host::take_launch_status(cudaGetLastError());
+}
+cudaError_t decoder::normalize_draft_inputs(DraftRmsInputRows rows, const bf16* ew, const bf16* hw,
+                                            int n, cudaStream_t st) {
+    draft_input_rms<<<dim3(n, 2), BT, 0, st>>>(*rows.embeddings, *rows.hidden, ew, hw);
+    return cudaGetLastError();
+}
+cudaError_t decoder::normalize_draft_output(const DraftRmsRows& rows, const bf16* w, int n,
+                                            cudaStream_t st) {
+    draft_output_rms<<<n, BT, 0, st>>>(rows, w);
+    return cudaGetLastError();
+}
+cudaError_t decoder::verify_quantize_fp8(VerifyQuantizeRows rows, int w, cudaStream_t st) {
+    return launch_vq(rows, {fused_verify_rows, w}, st);
+}
+cudaError_t decoder::verify_quantize_partial_fp8(VerifyQuantizeRows rows, int n, int w,
+                                                 cudaStream_t st) {
+    if (n < 3 || n >= fused_verify_rows || w <= 0 || w % G != 0)
         return cudaErrorInvalidValue;
-    }
-    rms_norm_kernel<true><<<rows, block_threads, 0, stream>>>(branch, residual, weight, width,
-                                                              output, residual_output);
-    return cudaGetLastError();
+    return launch_vq(rows, {n, w}, st);
 }
-
-cudaError_t text_rms_norm_pair_rows(const __nv_bfloat16* first, const __nv_bfloat16* second,
-                                    const __nv_bfloat16* first_weight,
-                                    const __nv_bfloat16* second_weight, int width, int rows,
-                                    __nv_bfloat16* output, cudaStream_t stream) {
-    if (first == nullptr || second == nullptr || first_weight == nullptr ||
-        second_weight == nullptr || output == nullptr || width <= 0 || rows <= 0) {
+cudaError_t decoder::verify_quantize_fp8_wide(WideVerifyQuantizeRows rows, int n, int w,
+                                              cudaStream_t st) {
+    if (n <= 0 || n > WideVerifyQuantizeRows::capacity || w <= 0 || w % G != 0)
         return cudaErrorInvalidValue;
+    return sm100_host::take_launch_status(launch_vq(rows, {n, w}, st));
+}
+cudaError_t decoder::verify_rms_quantize(VerifyRmsQuantizeRows rows, const bf16* w,
+                                         cudaStream_t st) {
+    return launch_vr(rows, fused_verify_rows, w, st);
+}
+cudaError_t decoder::verify_rms_quantize_partial(VerifyRmsQuantizeRows rows, int n, const bf16* w,
+                                                 cudaStream_t st) {
+    if (n < 3 || n >= fused_verify_rows)
+        return cudaErrorInvalidValue;
+    return launch_vr(rows, n, w, st);
+}
+cudaError_t decoder::verify_rms_quantize_wide(WideVerifyRmsQuantizeRows rows, int n, const bf16* w,
+                                              cudaStream_t st) {
+    if (n <= 0 || n > WideVerifyRmsQuantizeRows::capacity)
+        return cudaErrorInvalidValue;
+    return sm100_host::take_launch_status(launch_vr(rows, n, w, st));
+}
+bool decoder::aligned_prefill_peer_norm(const PrefillPeerNormRow& r) {
+    return (r.residual != nullptr) && aligned_pnorm(r);
+}
+cudaError_t decoder::prefill_peer_rms_quantize(PrefillPeerNormRow r, const bf16* peer,
+                                               cudaStream_t st) {
+    return launch_pnorm_v<true>(r, peer, st);
+}
+cudaError_t decoder::prefill_peer_rms_quantize_rows(PrefillPeerNormRow r, const bf16* peer,
+                                                    int rank, int rows, bool vec, bool full_grp,
+                                                    cudaStream_t st) {
+    if (rows <= 0 || rows > GPR || rank < 0 || rank > 1 || !aligned_prefill_peer_norm(r) ||
+        (peer == nullptr) || !aligned(peer, alignof(uint4)) ||
+        (!vec && (r.normalized == nullptr)) || (vec && rows != GPR))
+        return cudaErrorInvalidValue;
+    if (rank == 1)
+        std::swap(r.branch, peer);
+    if (vec)
+        return launch_pnorm_v<true>(r, peer, st);
+    auto run = [&]<bool P, bool A> {
+        prefill_rms_quantize<true, P, A, true>
+            <<<rows, BT, 0, st>>>(r.branch, r.residual, r.gain, r.normalized, r.activation, peer);
+    };
+    if (full_grp && rows == GPR)
+        run.template operator()<true, false>();
+    else if (rows >= 2 && rows <= 32)
+        run.template operator()<true, true>();
+    else
+        run.template operator()<false, false>();
+    return sm100_host::take_launch_status(cudaGetLastError());
+}
+std::optional<cudaError_t> decoder::try_prefill_rms_quantize_vector(const bf16* br, bf16* res,
+                                                                    const bf16* w, bf16* norm,
+                                                                    TextFp8Activation act,
+                                                                    cudaStream_t st) {
+    const PrefillPeerNormRow r{br, res, w, norm, act};
+    if (!aligned_pnorm(r))
+        return std::nullopt;
+    cudaStreamCaptureStatus cap{};
+    if (const auto q = cudaStreamIsCapturing(st, &cap); q != cudaSuccess)
+        return q;
+    if (cap != cudaStreamCaptureStatusNone)
+        return std::nullopt;
+    return launch_pnorm_v<false>(r, nullptr, st);
+}
+cudaError_t decoder::tensor_core_prefill_rms_quantize(const bf16* br, bf16* res, const bf16* w,
+                                                      int width, int rows, bf16* norm,
+                                                      TextFp8Activation act, cudaStream_t st,
+                                                      bool full_grp) {
+    if (width != H || !aligned(br, alignof(uint4)) || !aligned(res, alignof(uint4)) ||
+        !aligned(w, alignof(uint4))) {
+        const auto s = text_rms_norm_rows(br, res, w, width, rows, norm, res, st);
+        return s == cudaSuccess ? text_quantize_fp8_rows(norm, width, rows, act, st) : s;
     }
-    rms_norm_pair_rows_kernel<<<dim3(rows, 2), block_threads, 0, stream>>>(
-        first, second, first_weight, second_weight, width, output);
+    auto run = [&]<bool P, bool A> {
+        if (res)
+            prefill_rms_quantize<true, P, A><<<rows, BT, 0, st>>>(br, res, w, norm, act);
+        else
+            prefill_rms_quantize<false, P, A><<<rows, BT, 0, st>>>(br, res, w, norm, act);
+        return cudaGetLastError();
+    };
+    if (full_grp && rows == 4096 && aligned(act.values, alignof(uint2))) {
+        if (const auto p = cudaGetLastError(); p != cudaSuccess)
+            return p;
+        return run.template operator()<true, false>();
+    }
+    if ((res != nullptr) && rows >= 2 && rows <= 32 && aligned(act.values, alignof(uint2)))
+        return run.template operator()<true, true>();
+    return run.template operator()<false, false>();
+}
+cudaError_t text_rms_norm(const bf16* br, const bf16* res, const bf16* w, int width, bf16* out,
+                          bf16* rout, cudaStream_t st) {
+    if ((br == nullptr) || (w == nullptr) || (out == nullptr) || width <= 0 || out == rout)
+        return cudaErrorInvalidValue;
+    if (width == H && aligned(br, alignof(uint4)) && aligned(res, alignof(uint4)) &&
+        aligned(w, alignof(uint4))) {
+        auto run = [&]<bool R, bool S> {
+            rms_norm_vector_kernel<R, S><<<1, BT, 0, st>>>(br, res, w, out, rout);
+        };
+        if (res != nullptr)
+            (rout != nullptr) ? run.template operator()<true, true>()
+                              : run.template operator()<true, false>();
+        else
+            (rout != nullptr) ? run.template operator()<false, true>()
+                              : run.template operator()<false, false>();
+        return cudaGetLastError();
+    }
+    rms_norm_kernel<<<1, BT, 0, st>>>(br, res, w, width, out, rout);
     return cudaGetLastError();
 }
-
+cudaError_t text_final_rms_bound(const bf16* br, const bf16* res, const bf16* w, bf16* out,
+                                 const TextModelStateRow* dst, cudaStream_t st) {
+    final_rms_bound<<<1, BT, 0, st>>>(br, res, w, out, dst);
+    return cudaGetLastError();
+}
+cudaError_t text_rms_norm_rows(const bf16* br, const bf16* res, const bf16* w, int width, int rows,
+                               bf16* out, bf16* rout, cudaStream_t st) {
+    if ((br == nullptr) || (w == nullptr) || (out == nullptr) || width <= 0 || rows <= 0 ||
+        out == rout)
+        return cudaErrorInvalidValue;
+    rms_norm_kernel<<<rows, BT, 0, st>>>(br, res, w, width, out, rout);
+    return cudaGetLastError();
+}
+cudaError_t text_rms_norm_pair_rows(const bf16* f, const bf16* s, const bf16* fw, const bf16* sw,
+                                    int width, int rows, bf16* out, cudaStream_t st) {
+    if ((f == nullptr) || (s == nullptr) || (fw == nullptr) || (sw == nullptr) ||
+        (out == nullptr) || width <= 0 || rows <= 0)
+        return cudaErrorInvalidValue;
+    rms_norm_pair_rows_kernel<<<dim3(rows, 2), BT, 0, st>>>(f, s, fw, sw, width, out);
+    return cudaGetLastError();
+}
 }

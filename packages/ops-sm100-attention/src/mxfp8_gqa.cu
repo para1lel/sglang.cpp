@@ -1,593 +1,619 @@
-#include "sglang/text/gqa/decode_kernels.cuh"
 #include "sglang/ops/verify_launch.h"
+#include "sglang/text/gqa/decode_kernels.cuh"
 #include <algorithm>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
-
 namespace sglang {
+namespace {
+using u8 = std::uint8_t;
+using u32 = std::uint32_t;
+using i32 = std::int32_t;
+using bf16 = __nv_bfloat16;
+using sz = std::size_t;
+using pd = std::ptrdiff_t;
+constexpr int G = mxfp8_group_size, MG = mxfp8_groups, D = mxfp8_head_dim, P = mxfp8_page_size;
+constexpr int Q = mxfp8_queries_per_kv_head, RT = gqa_device::replay_tile;
+constexpr int VRC = gqa_device::vector_replay_channels, RC = gqa_device::replay_channels;
+}
 namespace gqa_device {
-
-__device__ __inline_hint__ float decode(Mxfp8Element element) {
-    __nv_fp8_e4m3 value{};
-    value.__x = element.payload;
-    return ldexpf(static_cast<float>(value), static_cast<int>(element.exponent) - 127);
+__device__ __inline_hint__ float decode(Mxfp8Element e) {
+    __nv_fp8_e4m3 v{};
+    v.__x = e.payload;
+    return ldexpf(static_cast<float>(v), static_cast<int>(e.exponent) - 127);
 }
-
-__device__ __inline_hint__ float warp_sum(float value) {
-    for (int delta = mxfp8_group_size / 2; delta > 0; delta /= 2) {
-        value += __shfl_down_sync(warp_mask, value, delta);
-    }
-    return value;
+__device__ __inline_hint__ float warp_sum(float v) {
+    for (int d = G / 2; d > 0; d /= 2)
+        v += __shfl_down_sync(warp_mask, v, d);
+    return v;
 }
-
-__device__ __inline_hint__ float decode_e8m0(std::uint8_t payload, std::uint8_t exponent) {
-    if (exponent == 255) {
-        return decode({.payload = payload, .exponent = exponent});
-    }
-    __nv_fp8_e4m3 value{};
-    value.__x = payload;
-    const auto scale_bits = exponent == 0 ? 0x00400000U : static_cast<unsigned int>(exponent) << 23;
-    return __fmul_rn(static_cast<float>(value), __uint_as_float(scale_bits));
+__device__ __inline_hint__ float decode_e8m0(u8 payload, u8 exp) {
+    if (exp == 255)
+        return decode({payload, exp});
+    __nv_fp8_e4m3 v{};
+    v.__x = payload;
+    return __fmul_rn(static_cast<float>(v),
+                     __uint_as_float(exp == 0 ? 0x00400000U : static_cast<unsigned>(exp) << 23));
 }
-
-__device__ __inline_hint__ float warp_max(float value) {
-    for (int delta = mxfp8_group_size / 2; delta > 0; delta /= 2) {
-        value = fmaxf(value, __shfl_down_sync(warp_mask, value, delta));
-    }
-    return value;
+__device__ __inline_hint__ float warp_max(float v) {
+    for (int d = G / 2; d > 0; d /= 2)
+        v = fmaxf(v, __shfl_down_sync(warp_mask, v, d));
+    return v;
 }
-
-__device__ __inline_hint__ void load_query(int query_heads, const __nv_bfloat16* queries,
-                                           QueryLane lane, float (&query)[mxfp8_groups]) {
+__device__ __inline_hint__ void load_query(int qh, const bf16* qs, QueryLane l, float (&q)[MG]) {
 #pragma unroll
-    for (int group = 0; group < mxfp8_groups; ++group) {
-        const int channel = (group * mxfp8_group_size) + lane.lane;
-        query[group] = __bfloat162float(queries[row_offset(0, query_heads, lane.head) + channel]);
-    }
+    for (int g = 0; g < MG; ++g)
+        q[g] = __bfloat162float(qs[row_offset(0, qh, l.head) + (static_cast<sz>(g) * G) + l.lane]);
 }
-
-template <int Heads>
-static __device__ __inline_hint__ void
-attention_scores(Mxfp8KvCache cache, int physical_page, int token, int kv_head, int lane,
-                 const float (*query)[mxfp8_groups], float (&dots)[Heads]) {
-    const auto payload = payload_offset(cache.kv_heads, physical_page, token, kv_head) + lane;
-    const auto scale = scale_offset(
-        cache.kv_heads, {.physical_page = physical_page, .token = token, .head = kv_head});
+template <int H>
+static __device__ __inline_hint__ void attention_scores(Mxfp8KvCache c, int pg, int tok, int kvh,
+                                                        int lane, const float (*q)[MG],
+                                                        float (&dots)[H]) {
+    const auto pay = payload_offset(c.kv_heads, pg, tok, kvh) + lane;
+    const auto sc = scale_offset(c.kv_heads, {pg, tok, kvh});
 #pragma unroll
-    for (int group = 0; group < mxfp8_groups; ++group) {
-        const int offset = group * mxfp8_group_size;
-        const float key =
-            decode_e8m0(cache.key_payload[payload + offset], cache.key_scales[scale + group]);
+    for (int g = 0; g < MG; ++g) {
+        const float k =
+            decode_e8m0(c.key_payload[pay + (static_cast<sz>(g) * G)], c.key_scales[sc + g]);
 #pragma unroll
-        for (int head = 0; head < Heads; ++head) {
-            const float product = warp_sum(query[head][group] * key);
-            if (lane == 0) {
-                dots[head] += product;
-            }
+        for (int h = 0; h < H; ++h) {
+            const float prod = warp_sum(q[h][g] * k);
+            if (lane == 0)
+                dots[h] += prod;
         }
     }
 }
-
-__device__ __inline_hint__ float attention_score(Mxfp8KvCache cache, int physical_page, int token,
-                                                 int kv_head, int lane,
-                                                 const float (&query)[mxfp8_groups]) {
-    float dot[1]{};
-    attention_scores(cache, physical_page, token, kv_head, lane, &query, dot);
-    return dot[0] * softmax_scale;
-}
-
-template <int Heads>
-__device__ __inline_hint__ void exact_scores(Mxfp8KvCache cache, const std::int32_t* pages,
-                                             int last, const __nv_bfloat16* queries,
-                                             decoder::ExactGqaWorkspace workspace) {
-    static_assert(queries_per_kv_head % Heads == 0);
-    const int thread = static_cast<int>(threadIdx.x);
-    const int warp = thread / mxfp8_group_size;
-    const int lane = thread % mxfp8_group_size;
-    const int query_head = static_cast<int>(blockIdx.y) * Heads;
-    const int query_heads = gqa_query_heads(cache.kv_heads);
-    const int first = (static_cast<int>(blockIdx.x) * score_warps) + warp;
-    if (query_head >= query_heads || first > last) {
+template <int H>
+__device__ __inline_hint__ void exact_scores(Mxfp8KvCache c, const i32* pages, int last,
+                                             const bf16* qs, decoder::ExactGqaWorkspace ws) {
+    static_assert(Q % H == 0);
+    const int th = static_cast<int>(threadIdx.x);
+    const int lane = th % G;
+    const int head0 = static_cast<int>(blockIdx.y) * H;
+    const int heads = gqa_query_heads(c.kv_heads);
+    const int first = (static_cast<int>(blockIdx.x) * score_warps) + (th / G);
+    if (head0 >= heads || first > last)
         return;
-    }
-    const int kv_head = query_head / queries_per_kv_head;
-    float query[Heads][mxfp8_groups];
+    float q[H][MG];
 #pragma unroll
-    for (int head = 0; head < Heads; ++head) {
-        load_query(query_heads, queries, {.head = query_head + head, .lane = lane}, query[head]);
-    }
-    auto* scores = workspace.scores + static_cast<std::ptrdiff_t>(query_head * workspace.capacity);
+    for (int h = 0; h < H; ++h)
+        load_query(heads, qs, {head0 + h, lane}, q[h]);
+    auto* sc = ws.scores + (static_cast<pd>(head0) * ws.capacity);
     const int stride = static_cast<int>(gridDim.x) * score_warps;
-    for (int index = first; index <= last; index += stride) {
-        const int physical_page = pages[index / mxfp8_page_size];
-        const int token = index % mxfp8_page_size;
-        float dots[Heads]{};
-        attention_scores(cache, physical_page, token, kv_head, lane, query, dots);
+    for (int i = first; i <= last; i += stride) {
+        float dots[H]{};
+        attention_scores(c, pages[i / P], i % P, head0 / Q, lane, q, dots);
         if (lane == 0) {
 #pragma unroll
-            for (int head = 0; head < Heads; ++head) {
-                scores[(head * workspace.capacity) + index] = dots[head] * softmax_scale;
-            }
+            for (int h = 0; h < H; ++h)
+                sc[(h * ws.capacity) + i] = dots[h] * softmax_scale;
         }
     }
 }
-
-__device__ __inline_hint__ void exact_scores(Mxfp8KvCache cache, const std::int32_t* pages,
-                                             int last, const __nv_bfloat16* queries,
-                                             decoder::ExactGqaWorkspace workspace) {
-    exact_scores<1>(cache, pages, last, queries, workspace);
-}
-
-template __device__ void exact_scores<1>(Mxfp8KvCache, const std::int32_t*, int,
-                                         const __nv_bfloat16*, decoder::ExactGqaWorkspace);
-template __device__ void exact_scores<2>(Mxfp8KvCache, const std::int32_t*, int,
-                                         const __nv_bfloat16*, decoder::ExactGqaWorkspace);
-
-__device__ __inline_hint__ void
-load_replay_values(Mxfp8KvCache cache, int page, int token, int kv_head, ReplayValueTile range,
-                   float (&values)[replay_tile][vector_replay_channels]) {
-    const auto [group, count] = range;
-    constexpr int vectors = vector_replay_channels / 4;
-    const int payload_stride = cache.kv_heads * mxfp8_head_dim;
-    constexpr int scale_stride = (mxfp8_page_size / mxfp8_group_size) * mxfp8_groups;
-    const auto payload = payload_offset(cache.kv_heads, page, token, kv_head) +
-                         static_cast<std::size_t>(group * vector_replay_channels);
-    const auto scale = scale_offset(
-        cache.kv_heads, {.physical_page = page, .token = token, .head = kv_head, .group = group});
-    const int vector = static_cast<int>(threadIdx.x) % vectors;
+template __device__ void exact_scores<1>(Mxfp8KvCache, const i32*, int, const bf16*,
+                                         decoder::ExactGqaWorkspace);
+template __device__ void exact_scores<2>(Mxfp8KvCache, const i32*, int, const bf16*,
+                                         decoder::ExactGqaWorkspace);
+__device__ __inline_hint__ void load_replay_values(Mxfp8KvCache c, int pg, int tok, int kvh,
+                                                   ReplayValueTile r, float (&vals)[RT][VRC]) {
+    constexpr int vecs = VRC / 4;
+    constexpr int sc_st = (P / G) * MG;
+    const int pay_st = c.kv_heads * D;
+    const int vec = static_cast<int>(threadIdx.x) % vecs;
+    const auto pay = payload_offset(c.kv_heads, pg, tok, kvh) + static_cast<sz>(r.group * VRC);
+    const auto sc = scale_offset(c.kv_heads, {pg, tok, kvh, r.group});
 #pragma unroll
-    for (int index = static_cast<int>(threadIdx.x) / vectors; index < replay_tile;
-         index += vector_replay_threads / vectors) {
-        if (index < count) {
-            const auto* source = cache.value_payload + payload +
-                                 static_cast<std::ptrdiff_t>(index * payload_stride) +
-                                 static_cast<std::ptrdiff_t>(vector * 4);
-            const auto packed = *reinterpret_cast<const std::uint32_t*>(source);
-            const auto exponent =
-                cache.value_scales[scale + static_cast<std::size_t>(index * scale_stride)];
-            *reinterpret_cast<float4*>(&values[index][static_cast<std::ptrdiff_t>(vector * 4)]) =
-                make_float4(decode_e8m0(packed, exponent), decode_e8m0(packed >> 8, exponent),
-                            decode_e8m0(packed >> 16, exponent),
-                            decode_e8m0(packed >> 24, exponent));
-        }
+    for (int i = static_cast<int>(threadIdx.x) / vecs; i < RT; i += vector_replay_threads / vecs) {
+        if (i >= r.count)
+            continue;
+        const auto pk = *reinterpret_cast<const u32*>(c.value_payload + pay +
+                                                      static_cast<pd>((i * pay_st) + (vec * 4)));
+        const auto ex = c.value_scales[sc + static_cast<sz>(i * sc_st)];
+        *reinterpret_cast<float4*>(&vals[i][static_cast<pd>(vec * 4)]) =
+            make_float4(decode_e8m0(pk, ex), decode_e8m0(pk >> 8, ex), decode_e8m0(pk >> 16, ex),
+                        decode_e8m0(pk >> 24, ex));
     }
 }
-
 template <bool Unit>
 __device__ __inline_hint__ float
-replay_vector_channel(const float (&values)[replay_tile][vector_replay_channels],
-                      const float2* weights, ReplayChannel channel, float weighted) {
-    const auto [count, lane] = channel;
+replay_vector_channel(const float (&vals)[RT][VRC], const float2* w, ReplayChannel ch, float acc) {
 #pragma unroll 8
-    for (int index = 0; index < count; ++index) {
-        const auto factor = weights[index];
-        weighted = fmaf(factor.y, values[index][lane], Unit ? weighted : factor.x * weighted);
-    }
-    return weighted;
+    for (int i = 0; i < ch.count; ++i)
+        acc = fmaf(w[i].y, vals[i][ch.lane], Unit ? acc : w[i].x * acc);
+    return acc;
 }
-
-__device__ __inline_hint__ bool replay_tile_weights(float score, float2* weights, int count,
-                                                    int lane, float& maximum) {
-    const bool unit = isfinite(maximum) && (__all_sync(warp_mask, int{score <= maximum}) != 0);
-    float prefix = fmaxf(maximum, score);
+__device__ __inline_hint__ bool replay_tile_weights(float score, float2* w, int n, int lane,
+                                                    float& mx) {
+    const bool unit = isfinite(mx) && (__all_sync(warp_mask, int{score <= mx}) != 0);
+    float pfx = fmaxf(mx, score);
     if (unit) {
-        if (lane < count) {
-            weights[lane] = {1.0F, expf(score - prefix)};
-        }
+        if (lane < n)
+            w[lane] = {1.0F, expf(score - pfx)};
         return true;
     }
 #pragma unroll
-    for (int offset = 1; offset < replay_tile; offset *= 2) {
-        const float earlier = __shfl_up_sync(warp_mask, prefix, offset);
-        if (lane >= offset) {
-            prefix = fmaxf(earlier, prefix);
-        }
+    for (int off = 1; off < RT; off *= 2) {
+        const float prev = __shfl_up_sync(warp_mask, pfx, off);
+        if (lane >= off)
+            pfx = fmaxf(prev, pfx);
     }
-    const float previous = __shfl_up_sync(warp_mask, prefix, 1);
-    if (lane < count) {
-        weights[lane] = {expf((lane == 0 ? maximum : previous) - prefix), expf(score - prefix)};
-    }
-    maximum = __shfl_sync(warp_mask, prefix, replay_tile - 1);
+    const float prev = __shfl_up_sync(warp_mask, pfx, 1);
+    if (lane < n)
+        w[lane] = {expf((lane == 0 ? mx : prev) - pfx), expf(score - pfx)};
+    mx = __shfl_sync(warp_mask, pfx, RT - 1);
     return false;
 }
-
-__device__ __inline_hint__ float replay_tile_mass(float mass, const float2* weights, int count) {
+__device__ __inline_hint__ float replay_tile_mass(float m, const float2* w, int n) {
 #pragma unroll 8
-    for (int index = 0; index < count; ++index) {
-        const auto factor = weights[index];
-        mass = fmaf(factor.x, mass, factor.y);
-    }
-    return mass;
+    for (int i = 0; i < n; ++i)
+        m = fmaf(w[i].x, m, w[i].y);
+    return m;
 }
-
-template <int Heads>
-__device__ __inline_hint__ void vector_replay_body(Mxfp8KvCache cache, const std::int32_t* pages,
-                                                   int last, decoder::ExactGqaWorkspace workspace,
-                                                   __nv_bfloat16* output, int head, int group) {
-    static_assert(queries_per_kv_head % Heads == 0);
-    __shared__ alignas(16) float values[replay_tile][vector_replay_channels];
-    __shared__ float2 weights[Heads][replay_tile];
-    __shared__ float denominator[Heads];
-    const int thread = static_cast<int>(threadIdx.x);
-    const int warp = thread / mxfp8_group_size;
-    const int lane = thread % mxfp8_group_size;
-    const int query_head = head + min(warp, Heads - 1);
-    const auto* scores =
-        workspace.scores + static_cast<std::ptrdiff_t>(query_head * workspace.capacity);
-    float maximum = -CUDART_INF_F;
+template <int H>
+__device__ __inline_hint__ void vector_replay_body(Mxfp8KvCache c, const i32* pages, int last,
+                                                   decoder::ExactGqaWorkspace ws, bf16* out,
+                                                   int head, int grp) {
+    static_assert(Q % H == 0);
+    __shared__ alignas(16) float vals[RT][VRC];
+    __shared__ float2 w[H][RT];
+    __shared__ float denom[H];
+    const int th = static_cast<int>(threadIdx.x);
+    const int wp = th / G;
+    const int lane = th % G;
+    const int qh = head + min(wp, H - 1);
+    const auto* sc = ws.scores + (static_cast<pd>(qh) * ws.capacity);
+    float mx = -CUDART_INF_F;
     float mass = 0.0F;
-    float weighted = 0.0F;
-    for (int first = 0; first <= last; first += replay_tile) {
-        const int count = min(replay_tile, last - first + 1);
-        load_replay_values(cache, pages[first / mxfp8_page_size], first % mxfp8_page_size,
-                           head / queries_per_kv_head, {.group = group, .count = count}, values);
-        bool unit = false;
-        if (warp < Heads) {
-            const float score = lane < count ? scores[first + lane] : -CUDART_INF_F;
-            unit = replay_tile_weights(score, weights[warp], count, lane, maximum);
-        }
+    float acc = 0.0F;
+    for (int first = 0; first <= last; first += RT) {
+        const int n = min(RT, last - first + 1);
+        load_replay_values(c, pages[first / P], first % P, head / Q, {grp, n}, vals);
+        const bool unit = wp < H ? replay_tile_weights(lane < n ? sc[first + lane] : -CUDART_INF_F,
+                                                       w[wp], n, lane, mx)
+                                 : false;
         __syncthreads();
-        if (warp < Heads) {
-            weighted = unit ? replay_vector_channel<true>(values, weights[warp],
-                                                          {.count = count, .lane = lane}, weighted)
-                            : replay_vector_channel<false>(
-                                  values, weights[warp], {.count = count, .lane = lane}, weighted);
-        }
-        if (warp == Heads && lane < Heads) {
-            mass = replay_tile_mass(mass, weights[lane], count);
-            denominator[lane] = mass;
+        if (wp < H)
+            acc = unit ? replay_vector_channel<true>(vals, w[wp], {n, lane}, acc)
+                       : replay_vector_channel<false>(vals, w[wp], {n, lane}, acc);
+        if (wp == H && lane < H) {
+            mass = replay_tile_mass(mass, w[lane], n);
+            denom[lane] = mass;
         }
         __syncthreads();
     }
-    if (warp < Heads) {
-        const int column = group * vector_replay_channels;
-        const int index =
-            row_offset(0, gqa_query_heads(cache.kv_heads), query_head) + column + lane;
-        output[index] = __float2bfloat16_rn(weighted / denominator[warp]);
-    }
+    if (wp < H)
+        out[row_offset(0, gqa_query_heads(c.kv_heads), qh) + (static_cast<sz>(grp) * VRC) + lane] =
+            __float2bfloat16_rn(acc / denom[wp]);
 }
-
-__device__ void vector_replay_body(Mxfp8KvCache cache, const std::int32_t* pages, int last,
-                                   decoder::ExactGqaWorkspace workspace, __nv_bfloat16* output,
-                                   int head, int group) {
-    vector_replay_body<1>(cache, pages, last, workspace, output, head, group);
-}
-
-template __device__ void vector_replay_body<1>(Mxfp8KvCache, const std::int32_t*, int,
-                                               decoder::ExactGqaWorkspace, __nv_bfloat16*, int,
-                                               int);
-template __device__ void vector_replay_body<2>(Mxfp8KvCache, const std::int32_t*, int,
-                                               decoder::ExactGqaWorkspace, __nv_bfloat16*, int,
-                                               int);
-
-template __device__ float
-replay_vector_channel<true>(const float (&)[replay_tile][vector_replay_channels], const float2*,
-                            ReplayChannel, float);
-template __device__ float
-replay_vector_channel<false>(const float (&)[replay_tile][vector_replay_channels], const float2*,
-                             ReplayChannel, float);
-
-namespace {
-
-struct OrderedReplayWeights {
-    float history[replay_tile];
-    float token[replay_tile];
-};
-
-__device__ __forceinline__ bool write_replay_weights(float score, ReplayChannel channel,
-                                                     float& maximum,
-                                                     OrderedReplayWeights& weights) {
-    const auto [count, lane] = channel;
-    float prefix = fmaxf(maximum, score);
+template __device__ void vector_replay_body<1>(Mxfp8KvCache, const i32*, int,
+                                               decoder::ExactGqaWorkspace, bf16*, int, int);
+template __device__ void vector_replay_body<2>(Mxfp8KvCache, const i32*, int,
+                                               decoder::ExactGqaWorkspace, bf16*, int, int);
+template __device__ float replay_vector_channel<true>(const float (&)[RT][VRC], const float2*,
+                                                      ReplayChannel, float);
+template __device__ float replay_vector_channel<false>(const float (&)[RT][VRC], const float2*,
+                                                       ReplayChannel, float);
+__device__ __noinline__ void ordered_replay(Mxfp8KvCache c, const i32* pages, int last,
+                                            const bf16* qs, bf16* out) {
+    __shared__ float2 w[RT];
+    __shared__ float denom, vals[RT][RC], tsc[RT];
+    const int qh = static_cast<int>(blockIdx.x);
+    const int qhs = gqa_query_heads(c.kv_heads);
+    if (qh >= qhs)
+        return;
+    const int kvh = qh / Q;
+    const int th = static_cast<int>(threadIdx.x);
+    const int col = th % RC;
+    const int ch = (static_cast<int>(blockIdx.y) * RC) + col;
+    const int lane = th % G;
+    float q[MG];
+    load_query(qhs, qs, {qh, lane}, q);
+    float mx = -CUDART_INF_F;
+    float wsum = 0.0F;
+    float acc = 0.0F;
+    const int pay_st = c.kv_heads * D;
+    constexpr int sc_st = (P / G) * MG;
+    for (int first = 0; first <= last; first += RT) {
+        const int n = min(RT, last - first + 1);
+        const int pg = pages[first / P];
+        const int tok = first % P;
+        for (int i = th / G; i < n; i += score_warps) {
+            float dot[1]{};
+            attention_scores(c, pg, tok + i, kvh, lane, &q, dot);
+            if (lane == 0)
+                tsc[i] = dot[0] * softmax_scale;
+        }
+        __syncthreads();
+        const auto pay = payload_offset(c.kv_heads, pg, tok, kvh) + ch;
+        const auto sc = scale_offset(c.kv_heads, {pg, tok, kvh, ch / G});
 #pragma unroll
-    for (int offset = 1; offset < replay_tile; offset *= 2) {
-        const float earlier = __shfl_up_sync(warp_mask, prefix, offset);
-        if (lane >= offset) {
-            prefix = fmaxf(earlier, prefix);
+        for (int i = th / RC; i < RT; i += replay_threads / RC) {
+            if (i < n)
+                vals[i][col] = decode_e8m0(c.value_payload[pay + static_cast<sz>(i * pay_st)],
+                                           c.value_scales[sc + static_cast<sz>(i * sc_st)]);
         }
+        if (th < G)
+            replay_tile_weights(th < n ? tsc[th] : -CUDART_INF_F, w, n, th, mx);
+        __syncthreads();
+        if (th < RC) {
+#pragma unroll 4
+            for (int i = 0; i < n; ++i)
+                acc = fmaf(w[i].y, vals[i][col], w[i].x * acc);
+        }
+        if (th == 0) {
+            wsum = replay_tile_mass(wsum, w, n);
+            denom = wsum;
+        }
+        __syncthreads();
     }
-    const float previous = __shfl_up_sync(warp_mask, prefix, 1);
-    if (lane < count) {
-        weights.history[lane] = expf((lane == 0 ? maximum : previous) - prefix);
-        weights.token[lane] = expf(score - prefix);
+    if (th < RC)
+        out[row_offset(0, qhs, qh) + ch] = __float2bfloat16_rn(acc / denom);
+}
+}
+namespace {
+using namespace gqa_device;
+using namespace gqa_decode;
+constexpr int split_warps = 8;
+template <typename T> __device__ auto deref(T v) {
+    if constexpr (std::is_pointer_v<T>)
+        return *v;
+    else
+        return v;
+}
+__device__ const i32* page_ptr(const i32* p) {
+    return p;
+}
+__device__ const i32* page_ptr(const Mxfp8PageTable* p) {
+    return p->device_pages;
+}
+template <bool Skip, typename Pos, typename Cache, typename Pages, typename Scores>
+__global__ void exact_scores_kernel(Cache c, Pages p, Pos pos, const bf16* qs, Scores sc, int end) {
+    const int last = position_value(pos);
+    if constexpr (Skip)
+        if (decoder::target_split_position(last, end))
+            return;
+    exact_scores<1>(deref(c), page_ptr(p), last, qs, deref(sc));
+}
+template <bool Skip, typename Pos, typename Cache, typename Pages, typename Scores>
+__global__ void vector_replay_kernel(Cache c, Pages p, Pos pos, Scores sc, bf16* out, int end) {
+    const auto cv = deref(c);
+    const int last = position_value(pos);
+    if constexpr (Skip)
+        if (decoder::target_split_position(last, end))
+            return;
+    const int head = static_cast<int>(blockIdx.x);
+    if (head < gqa_query_heads(cv.kv_heads))
+        vector_replay_body<1>(cv, page_ptr(p), last, deref(sc), out, head, blockIdx.y);
+}
+template <bool Skip = false, typename Pos, typename Cache, typename Pages, typename Scores>
+cudaError_t launch_exact_attention(Cache c, Pages p, Pos pos, const bf16* qs, bf16* out, Scores ws,
+                                   cudaStream_t stream, int end = 0) {
+    int cap = 0;
+    if constexpr (std::is_pointer_v<Scores>)
+        cap = ws ? text_attention_max_tokens : 0;
+    else
+        cap = ws.scores ? ws.capacity : 0;
+    if (!qs || !out || cap <= 0 || cap > text_attention_max_tokens)
+        return cudaErrorInvalidValue;
+    int qh = mxfp8_query_heads;
+    if constexpr (!std::is_pointer_v<Cache>)
+        qh = gqa_query_heads(c.kv_heads);
+    const int blks = std::min(32, (cap + score_warps - 1) / score_warps);
+    exact_scores_kernel<Skip, Pos, Cache, Pages, Scores>
+        <<<dim3(blks, qh), score_warps * G, 0, stream>>>(c, p, pos, qs, ws, end);
+    if (const auto s = cudaGetLastError(); s != cudaSuccess)
+        return s;
+    vector_replay_kernel<Skip, Pos, Cache, Pages, Scores>
+        <<<dim3(qh, D / VRC), vector_replay_threads, 0, stream>>>(c, p, pos, ws, out, end);
+    return cudaGetLastError();
+}
+template <int Stride>
+__device__ void combine_weights(int ch, const Partial* part, float mx, float (&w)[Stride],
+                                int splits, float& total) {
+    float gm = mx;
+    for (int off = 16; off > 0; off /= 2)
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffU, gm, off));
+    const float d = mx - gm;
+    float wt = 0.0F;
+    if (ch < splits)
+        wt = d < -126.0F ? CUDART_NAN_F : exp2f(d);
+    float contrib = ch < splits ? wt * part[ch].mass : 0.0F;
+    for (int off = 16; off > 0; off /= 2)
+        contrib += __shfl_xor_sync(0xffffffffU, contrib, off);
+    if (ch < Stride)
+        w[ch] = wt;
+    if (ch == 0)
+        total = contrib;
+}
+template <int Fixed = 0>
+__device__ inline bool combine_head(const decoder::PagedDecodeLane& lane, int head) {
+    constexpr int stride = Fixed ? Fixed : max_splits;
+    static_assert(stride <= 32);
+    __shared__ float w[stride];
+    __shared__ float total;
+    const int ch = static_cast<int>(threadIdx.x);
+    const int splits = Fixed ? Fixed : split_count(lane.position);
+    auto* part = partials<stride>(lane.buffers.scratch, head);
+    const float mx = ch < splits ? part[ch].maximum : -CUDART_INF_F;
+    const bool bad = __syncthreads_or(ch < splits && !isfinite(mx)) != 0;
+    if (bad) {
+        if (ch == 0)
+            part[0].maximum = CUDART_NAN_F;
+        return false;
     }
-    maximum = __shfl_sync(warp_mask, prefix, replay_tile - 1);
+    if (ch < 32)
+        combine_weights<stride>(ch, part, mx, w, splits, total);
+    __syncthreads();
+    float num = 0.0F;
+    for (int s = 0; s < splits; ++s)
+        num = fmaf(w[s], part[s].value[ch], num);
+    const auto res = __float2bfloat16_rn(num / total);
+    const bool bad_out = __syncthreads_or(!(total > 0.0F) || !isfinite(total) || !isfinite(num) ||
+                                          !isfinite(__bfloat162float(res))) != 0;
+    if (!bad_out) {
+        lane.buffers.output[(static_cast<sz>(head) * D) + ch] = res;
+        return true;
+    }
+    if (ch == 0)
+        part[0].maximum = CUDART_NAN_F;
     return false;
 }
-
-struct ReplayScoreTile {
-    int page;
-    int token;
-    int kv_head;
-    int count;
-};
-
-__device__ __forceinline__ void recompute_replay_scores(Mxfp8KvCache cache, ReplayScoreTile tile,
-                                                        const float (&query)[mxfp8_groups],
-                                                        float* scores) {
-    const int thread = static_cast<int>(threadIdx.x);
-    const int lane = thread % mxfp8_group_size;
-    for (int index = thread / mxfp8_group_size; index < tile.count; index += score_warps) {
-        const float score =
-            attention_score(cache, tile.page, tile.token + index, tile.kv_head, lane, query);
-        if (lane == 0) {
-            scores[index] = score;
-        }
-    }
-}
-
-__device__ __forceinline__ void
-load_ordered_replay_values(Mxfp8KvCache cache, ReplayScoreTile tile, int channel,
-                           float (&values)[replay_tile][replay_channels]) {
-    const int thread = static_cast<int>(threadIdx.x);
-    const auto payload =
-        payload_offset(cache.kv_heads, tile.page, tile.token, tile.kv_head) + channel;
-    const auto scale = scale_offset(
-        cache.kv_heads, {tile.page, tile.token, tile.kv_head, channel / mxfp8_group_size});
-    const int payload_stride = cache.kv_heads * mxfp8_head_dim;
-    constexpr int scale_stride = (mxfp8_page_size / mxfp8_group_size) * mxfp8_groups;
+__device__ void wide_decode_head(decoder::PagedDecodeLane in, int head) {
+    __shared__ double sc[G], w[G], hist, mass;
+    const int th = static_cast<int>(threadIdx.x);
+    const int wp = th / G;
+    const int lane = th % G;
+    const int kvh = head / Q;
+    float q[MG];
+    load_query(gqa_query_heads(in.cache.kv_heads), in.buffers.queries, {head, lane}, q);
+    double mx = -CUDART_INF;
+    double val = 0.0;
+    double den = 0.0;
+    for (int first = 0; first <= in.position; first += G) {
+        const int n = min(G, in.position + 1 - first);
+        const int pg = in.pages.device_pages[first / P];
+        const int slot = first % P;
+        for (int i = wp; i < n; i += split_warps) {
+            double dot = 0.0;
+            const auto data = payload_offset(in.cache.kv_heads, pg, slot + i, kvh) + lane;
+            const auto s = scale_offset(in.cache.kv_heads, {pg, slot + i, kvh});
 #pragma unroll
-    for (int index = thread / replay_channels; index < replay_tile;
-         index += replay_threads / replay_channels) {
-        if (index < tile.count) {
-            values[index][thread % replay_channels] = decode_e8m0(
-                cache.value_payload[payload + static_cast<std::size_t>(index * payload_stride)],
-                cache.value_scales[scale + static_cast<std::size_t>(index * scale_stride)]);
+            for (int g = 0; g < MG; ++g)
+                dot += static_cast<double>(q[g]) *
+                       decode_e8m0(in.cache.key_payload[data + (static_cast<sz>(g) * G)],
+                                   in.cache.key_scales[s + g]);
+            for (int d = G / 2; d > 0; d /= 2)
+                dot += __shfl_down_sync(warp_mask, dot, d);
+            if (lane == 0)
+                sc[i] = dot * softmax_scale;
         }
+        __syncthreads();
+        if (th == 0) {
+            double nxt = mx;
+            for (int i = 0; i < n; ++i)
+                nxt = fmax(nxt, sc[i]);
+            hist = exp(mx - nxt);
+            den *= hist;
+            for (int i = 0; i < n; ++i) {
+                w[i] = exp(sc[i] - nxt);
+                den += w[i];
+            }
+            mass = den;
+            mx = nxt;
+        }
+        __syncthreads();
+        val *= hist;
+        for (int i = 0; i < n; ++i) {
+            const auto data = payload_offset(in.cache.kv_heads, pg, slot + i, kvh) + th;
+            const auto s = scale_offset(in.cache.kv_heads, {pg, slot + i, kvh, wp});
+            val = fma(w[i],
+                      static_cast<double>(
+                          decode_e8m0(in.cache.value_payload[data], in.cache.value_scales[s])),
+                      val);
+        }
+        __syncthreads();
     }
+    in.buffers.output[(head * D) + th] = __double2bfloat16(val / mass);
 }
-
-}
-
-__device__ __noinline__ void ordered_replay(Mxfp8KvCache cache, const std::int32_t* pages, int last,
-                                            const __nv_bfloat16* queries, __nv_bfloat16* output) {
-    __shared__ OrderedReplayWeights weights;
-    __shared__ float denominator;
-    __shared__ float values[replay_tile][replay_channels];
-    __shared__ float tile_scores[replay_tile];
-    const int query_head = static_cast<int>(blockIdx.x);
-    const int kv_head = query_head / queries_per_kv_head;
-    const int query_heads = gqa_query_heads(cache.kv_heads);
-    if (query_head >= query_heads)
+template <typename Binding, int Fixed = 0, bool AllowShort = false>
+__global__ void target_split_combine(const __grid_constant__ Binding b) {
+    const auto lane = resolve(b);
+    if ((!AllowShort && !decoder::target_split_position(lane.position, b.end)) || !readable(lane))
         return;
-    const int thread = static_cast<int>(threadIdx.x);
-    const int column = thread % replay_channels;
-    const int channel = (static_cast<int>(blockIdx.y) * replay_channels) + column;
-    const int lane = thread % mxfp8_group_size;
-    float query[mxfp8_groups];
-    load_query(query_heads, queries, {.head = query_head, .lane = lane}, query);
-    float maximum = -CUDART_INF_F;
-    float weight_sum = 0.0F;
-    float weighted_value = 0.0F;
-    for (int first = 0; first <= last; first += replay_tile) {
-        const int count = min(replay_tile, last - first + 1);
-        const int page = pages[first / mxfp8_page_size];
-        const ReplayScoreTile tile{page, first % mxfp8_page_size, kv_head, count};
-        recompute_replay_scores(cache, tile, query, tile_scores);
-        __syncthreads();
-        load_ordered_replay_values(cache, tile, channel, values);
-        if (thread < mxfp8_group_size) {
-            const float score = thread < count ? tile_scores[thread] : -CUDART_INF_F;
-            write_replay_weights(score, {.count = count, .lane = thread}, maximum, weights);
-        }
-        __syncthreads();
-
-        if (thread < replay_channels) {
-#pragma unroll 4
-            for (int index = 0; index < count; ++index) {
-                weighted_value = fmaf(weights.token[index], values[index][column],
-                                      weights.history[index] * weighted_value);
-            }
-        }
-        if (thread == 0) {
-            for (int index = 0; index < count; ++index) {
-                weight_sum = fmaf(weights.history[index], weight_sum, weights.token[index]);
-            }
-            denominator = weight_sum;
-        }
-        __syncthreads();
-    }
-    if (thread < replay_channels) {
-        output[row_offset(0, query_heads, query_head) + channel] =
-            __float2bfloat16_rn(weighted_value / denominator);
-    }
-}
-
-template <typename... Parameters>
-cudaError_t launch_gqa_kernel(
-    void (*kernel)(Parameters...), dim3 grid, dim3 block, cudaStream_t stream,
-    std::enable_if_t<std::is_trivially_copyable_v<Parameters>, Parameters>... arguments) {
-    void* packed[] = {static_cast<void*>(&arguments)...};
-    return cudaLaunchKernel(kernel, grid, block, packed, 0, stream);
-}
-
-}
-
-namespace {
-
-using namespace gqa_device;
-
-__device__ Mxfp8KvCache cache_value(Mxfp8KvCache cache) {
-    return cache;
-}
-__device__ Mxfp8KvCache cache_value(const Mxfp8KvCache* cache) {
-    return *cache;
-}
-
-__device__ const std::int32_t* page_values(const std::int32_t* pages) {
-    return pages;
-}
-__device__ const std::int32_t* page_values(const Mxfp8PageTable* pages) {
-    return pages->device_pages;
-}
-
-__device__ decoder::ExactGqaWorkspace score_workspace(decoder::ExactGqaWorkspace workspace) {
-    return workspace;
-}
-
-__device__ decoder::ExactGqaWorkspace score_workspace(const decoder::ExactGqaWorkspace* workspace) {
-    return *workspace;
-}
-
-constexpr int narrow_max_tokens = 2560;
-
-template <bool SkipTargetSplit, typename Position, typename Cache, typename Pages, typename Scores>
-__global__ void exact_scores_kernel(Cache cache_binding, Pages page_binding, Position position,
-                                    const __nv_bfloat16* queries, Scores score_binding,
-                                    int split_end) {
-    const int last = gqa_device::position_value(position);
-    if constexpr (SkipTargetSplit) {
-        if (decoder::target_split_position(last, split_end)) {
-            return;
-        }
-    }
-    exact_scores(cache_value(cache_binding), page_values(page_binding), last, queries,
-                 score_workspace(score_binding));
-}
-
-template <bool SkipTargetSplit, typename Position, typename Cache, typename Pages, typename Scores>
-__global__ void vector_replay_kernel(Cache cache_binding, Pages page_binding, Position position,
-                                     Scores score_binding, __nv_bfloat16* output, int split_end) {
-    const auto cache = cache_value(cache_binding);
-    const auto* pages = page_values(page_binding);
-    const int last = gqa_device::position_value(position);
-    if constexpr (SkipTargetSplit) {
-        if (decoder::target_split_position(last, split_end)) {
-            return;
-        }
-    }
-    const auto workspace = score_workspace(score_binding);
     const int head = static_cast<int>(blockIdx.x);
-    if (head >= gqa_query_heads(cache.kv_heads)) {
+    if (head >= gqa_query_heads(lane.cache.kv_heads))
         return;
-    }
-    vector_replay_body(cache, pages, last, workspace, output, head, blockIdx.y);
+    if (!tensor_aligned(lane) || !combine_head<Fixed>(lane, head))
+        wide_decode_head(lane, head);
 }
-
-int score_grid_capacity(decoder::ExactGqaWorkspace workspace) {
-    return workspace.scores != nullptr ? workspace.capacity : 0;
+cudaError_t launch_target_split(TargetLane lane, cudaStream_t stream) {
+    if (const auto s = launch(lane, stream); s != cudaSuccess)
+        return s;
+    const int h = (lane.bound.position != nullptr) ? mxfp8_query_heads
+                                                   : gqa_query_heads(lane.eager.cache.kv_heads);
+    target_split_combine<<<h, D, 0, stream>>>(lane);
+    return cudaGetLastError();
 }
-
-int score_grid_capacity(const decoder::ExactGqaWorkspace* workspace) {
-    return workspace != nullptr ? text_attention_max_tokens : 0;
+template <typename Batch, bool AllowShort = false>
+cudaError_t launch_target_batch_combine(const Batch& b, int n, cudaStream_t stream) {
+    int kvh = 0;
+    if constexpr (std::is_same_v<Batch, EagerTargetBatch>)
+        kvh = b.lanes[0].cache.kv_heads;
+    else
+        kvh = b.kv_heads;
+    target_split_combine<Batch, 0, AllowShort>
+        <<<dim3(gqa_query_heads(kvh), 1, n), D, 0, stream>>>(b);
+    return cudaGetLastError();
 }
-
-template <bool SkipTargetSplit = false, typename Position, typename Cache, typename Pages,
-          typename Scores>
-cudaError_t launch_exact_attention(Cache cache, Pages pages, Position position,
-                                   const __nv_bfloat16* queries, __nv_bfloat16* output,
-                                   Scores workspace, cudaStream_t stream, int split_end = 0) {
-    const int capacity = score_grid_capacity(workspace);
-    if (!queries || !output || capacity <= 0 || capacity > text_attention_max_tokens) {
-        return cudaErrorInvalidValue;
-    }
-    const int query_heads = [&] {
-        if constexpr (std::is_pointer_v<Cache>) {
-            return mxfp8_query_heads;
-        } else {
-            return gqa_query_heads(cache.kv_heads);
-        }
-    }();
-    const int blocks = std::min(32, (capacity + score_warps - 1) / score_warps);
-    const auto status =
-        launch_gqa_kernel(exact_scores_kernel<SkipTargetSplit, Position, Cache, Pages, Scores>,
-                          dim3(blocks, query_heads), score_warps * mxfp8_group_size, stream, cache,
-                          pages, position, queries, workspace, split_end);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    return launch_gqa_kernel(vector_replay_kernel<SkipTargetSplit, Position, Cache, Pages, Scores>,
-                             dim3(query_heads, mxfp8_head_dim / vector_replay_channels),
-                             vector_replay_threads, stream, cache, pages, position, workspace,
-                             output, split_end);
+template <typename Batch>
+cudaError_t launch_target_batch(const Batch& b, int n, cudaStream_t stream) {
+    const auto s = launch(b, n, stream);
+    return s == cudaSuccess ? launch_target_batch_combine(b, n, stream) : s;
+}
+bool valid_lane(const decoder::PagedDecodeLane& l, int end) {
+    return decoder::target_split_position(l.position, end) && readable(l) &&
+           valid_buffers(l.buffers);
+}
+bool valid_binding(const decoder::BoundPagedDecodeLane& l, bool req_sc = true) {
+    return (l.cache != nullptr) && (l.pages != nullptr) && (l.position != nullptr) &&
+           (!req_sc || (l.scores != nullptr)) && valid_buffers(l.buffers);
+}
+template <typename Batch>
+cudaError_t combine_long(const Batch& b, int splits, dim3 grid, cudaStream_t stream) {
+    static_assert(long_min_position >= (max_splits - 1) * min_split_chunks * split_chunk_tokens);
+    if (splits == long_single_rank_splits)
+        target_split_combine<Batch, long_single_rank_splits><<<grid, D, 0, stream>>>(b);
+    else if (splits == long_rank_wide_splits)
+        target_split_combine<Batch, long_rank_wide_splits><<<grid, D, 0, stream>>>(b);
+    else
+        target_split_combine<Batch, max_splits><<<grid, D, 0, stream>>>(b);
+    return cudaGetLastError();
+}
+template <typename Batch>
+cudaError_t launch_short_batch(const Batch& b, int n, cudaStream_t stream) {
+    const auto s = launch_short(b, n, stream);
+    return s == cudaSuccess ? launch_target_batch_combine<Batch, true>(b, n, stream) : s;
 }
 }
-
 namespace gqa_device {
-
-cudaError_t launch_target_fallback(decoder::BoundPagedDecodeLane lane, int end,
-                                   cudaStream_t stream) {
-    return launch_exact_attention<true>(lane.cache, lane.pages, lane.position, lane.buffers.queries,
-                                        lane.buffers.output, lane.scores, stream, end);
+cudaError_t launch_draft_range_scores(Mxfp8KvCache c, const i32* pages, int n, const bf16* qs,
+                                      decoder::ExactGqaWorkspace ws, cudaStream_t stream) {
+    const int blks = std::min(32, (n + score_warps - 1) / score_warps);
+    exact_scores_kernel<false, int, Mxfp8KvCache, const i32*, decoder::ExactGqaWorkspace>
+        <<<dim3(blks, gqa_query_heads(c.kv_heads)), score_warps * G, 0, stream>>>(c, pages, n - 1,
+                                                                                  qs, ws, 0);
+    return cudaGetLastError();
 }
-
-cudaError_t launch_draft_range_scores(Mxfp8KvCache cache, const std::int32_t* pages, int count,
-                                      const __nv_bfloat16* queries,
-                                      decoder::ExactGqaWorkspace workspace, cudaStream_t stream) {
-    const int blocks = std::min(32, (count + score_warps - 1) / score_warps);
-    const auto scores = exact_scores_kernel<false, int, Mxfp8KvCache, const std::int32_t*,
-                                            decoder::ExactGqaWorkspace>;
-    return launch_gqa_kernel(scores, dim3(blocks, gqa_query_heads(cache.kv_heads)),
-                             score_warps * mxfp8_group_size, stream, cache, pages, count - 1,
-                             queries, workspace, 0);
-}
-
-cudaError_t launch_draft_vector_attention(Mxfp8KvCache cache, const std::int32_t* pages,
-                                          int position, const __nv_bfloat16* queries,
-                                          __nv_bfloat16* output,
-                                          decoder::ExactGqaWorkspace workspace,
+cudaError_t launch_draft_vector_attention(Mxfp8KvCache c, const i32* pages, int pos, const bf16* qs,
+                                          bf16* out, decoder::ExactGqaWorkspace ws,
                                           cudaStream_t stream) {
-    return launch_exact_attention(cache, pages, position, queries, output, workspace, stream);
+    return launch_exact_attention(c, pages, pos, qs, out, ws, stream);
 }
-
-using Bf16 = __nv_bfloat16;
-
-template cudaError_t launch_gqa_kernel(void (*)(Mxfp8KvCache, const std::int32_t*, int, const Bf16*,
-                                                const Bf16*),
-                                       dim3, dim3, cudaStream_t, Mxfp8KvCache, const std::int32_t*,
-                                       int, const Bf16*, const Bf16*);
-template cudaError_t launch_gqa_kernel(void (*)(Mxfp8KvCache, const std::int32_t*, const int*,
-                                                const Bf16*, const Bf16*),
-                                       dim3, dim3, cudaStream_t, Mxfp8KvCache, const std::int32_t*,
-                                       const int*, const Bf16*, const Bf16*);
-template cudaError_t launch_gqa_kernel(void (*)(const Mxfp8KvCache*, const Mxfp8PageTable*,
-                                                const int*, const Bf16*, const Bf16*),
-                                       dim3, dim3, cudaStream_t, const Mxfp8KvCache*,
-                                       const Mxfp8PageTable*, const int*, const Bf16*, const Bf16*);
-template cudaError_t
-launch_gqa_kernel(void (*)(Mxfp8KvCache, const std::int32_t*, int, const Bf16*, Bf16*), dim3, dim3,
-                  cudaStream_t, Mxfp8KvCache, const std::int32_t*, int, const Bf16*, Bf16*);
-template cudaError_t launch_gqa_kernel(void (*)(Mxfp8KvCache, const std::int32_t*, int,
-                                                const float*, float*, bool, bool, Bf16*),
-                                       dim3, dim3, cudaStream_t, Mxfp8KvCache, const std::int32_t*,
-                                       int, const float*, float*, bool, bool, Bf16*);
-
+cudaError_t combine_target_batch(const EagerTargetBatch& b, int n, cudaStream_t stream) {
+    return launch_target_batch_combine(b, n, stream);
 }
-
-cudaError_t decoder::vector_decode_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages,
-                                                 int position, const __nv_bfloat16* queries,
-                                                 __nv_bfloat16* output, ExactGqaWorkspace workspace,
+}
+cudaError_t decoder::vector_decode_gqa_attention(Mxfp8KvCache c, Mxfp8PageTable p, int pos,
+                                                 const bf16* qs, bf16* out, ExactGqaWorkspace ws,
                                                  cudaStream_t stream) {
-    if (position < 0 || position >= workspace.capacity ||
-        !cache_covers(cache, pages, workspace.capacity)) {
-        return cudaErrorInvalidValue;
-    }
-    return launch_exact_attention(cache, pages.device_pages, position, queries, output, workspace,
-                                  stream);
+    return (pos < 0 || pos >= ws.capacity || !cache_covers(c, p, ws.capacity))
+               ? cudaErrorInvalidValue
+               : launch_exact_attention(c, p.device_pages, pos, qs, out, ws, stream);
 }
-
-cudaError_t decoder::vector_decode_gqa_attention(Mxfp8KvCache cache, Mxfp8PageTable pages,
-                                                 const int* position, const __nv_bfloat16* queries,
-                                                 __nv_bfloat16* output, ExactGqaWorkspace workspace,
+cudaError_t decoder::vector_decode_gqa_attention(Mxfp8KvCache c, Mxfp8PageTable p, const int* pos,
+                                                 const bf16* qs, bf16* out, ExactGqaWorkspace ws,
                                                  cudaStream_t stream) {
-    if (position == nullptr || !cache_covers(cache, pages, workspace.capacity)) {
-        return cudaErrorInvalidValue;
-    }
-    return launch_exact_attention(cache, pages.device_pages, position, queries, output, workspace,
-                                  stream);
+    return ((pos == nullptr) || !cache_covers(c, p, ws.capacity))
+               ? cudaErrorInvalidValue
+               : launch_exact_attention(c, p.device_pages, pos, qs, out, ws, stream);
 }
-
-cudaError_t decoder::vector_decode_gqa_attention(const Mxfp8KvCache* cache,
-                                                 const Mxfp8PageTable* pages, const int* position,
-                                                 const __nv_bfloat16* queries,
-                                                 __nv_bfloat16* output,
-                                                 const ExactGqaWorkspace* workspace,
-                                                 cudaStream_t stream) {
-    if (cache == nullptr || pages == nullptr || position == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    return launch_exact_attention(cache, pages, position, queries, output, workspace, stream);
+cudaError_t decoder::vector_decode_gqa_attention(const Mxfp8KvCache* c, const Mxfp8PageTable* p,
+                                                 const int* pos, const bf16* qs, bf16* out,
+                                                 const ExactGqaWorkspace* ws, cudaStream_t stream) {
+    return ((c == nullptr) || (p == nullptr) || (pos == nullptr))
+               ? cudaErrorInvalidValue
+               : launch_exact_attention(c, p, pos, qs, out, ws, stream);
 }
-
+cudaError_t decoder::target_split_gqa(PagedDecodeLane l, cudaStream_t stream, int end) {
+    return !valid_lane(l, end) ? cudaErrorInvalidValue
+                               : launch_target_split(TargetLane{.eager = l, .end = end}, stream);
+}
+cudaError_t decoder::target_split_gqa(BoundPagedDecodeLane l, cudaStream_t stream, int end) {
+    if (!valid_binding(l))
+        return cudaErrorInvalidValue;
+    const auto s = launch_target_split(TargetLane{.bound = l, .end = end}, stream);
+    return s == cudaSuccess
+               ? launch_exact_attention<true>(l.cache, l.pages, l.position, l.buffers.queries,
+                                              l.buffers.output, l.scores, stream, end)
+               : s;
+}
+cudaError_t decoder::target_split_gqa(const BoundPagedDecodeLane* lanes, int n, int end,
+                                      cudaStream_t stream) {
+    if ((lanes == nullptr) || n < 1 || n > text_gdn_max_verify_rows)
+        return cudaErrorInvalidValue;
+    TargetBatch b{{}, end};
+    for (int i = 0; i < n; ++i) {
+        if (!valid_binding(lanes[i]))
+            return cudaErrorInvalidValue;
+        b.lanes[i] = lanes[i];
+    }
+    auto s = launch_target_batch(b, n, stream);
+    for (int i = 0; i < n && s == cudaSuccess; ++i)
+        s = launch_exact_attention<true>(lanes[i].cache, lanes[i].pages, lanes[i].position,
+                                         lanes[i].buffers.queries, lanes[i].buffers.output,
+                                         lanes[i].scores, stream, end);
+    return s;
+}
+cudaError_t decoder::target_split_gqa_graph(const BoundPagedDecodeLane* lanes, int n,
+                                            SplitVariant var, int kvh, cudaStream_t stream) {
+    if ((lanes == nullptr) || n < 1 || n > target_split_eager_max_rows)
+        return cudaErrorInvalidValue;
+    TargetBatch b{{}, text_attention_max_tokens, var != SplitVariant::multi_stage, kvh};
+    for (int i = 0; i < n; ++i) {
+        if (!valid_binding(lanes[i], false))
+            return cudaErrorInvalidValue;
+        b.lanes[i] = lanes[i];
+    }
+    if (var == SplitVariant::reuse) {
+        if (n != target_split_eager_max_rows)
+            return cudaErrorInvalidValue;
+        const auto s = try_launch_reuse(b, kvh, stream);
+        if (!s)
+            return cudaErrorNotSupported;
+        return *s == cudaSuccess ? launch_target_batch_combine(b, n, stream) : *s;
+    }
+    return launch_target_batch(b, n, stream);
+}
+cudaError_t decoder::target_split_gqa(const PagedDecodeLane* lanes, int n, int end,
+                                      cudaStream_t stream) {
+    if ((lanes == nullptr) || n < 1 || n > target_split_eager_max_rows ||
+        (n > text_gdn_max_verify_rows && end != text_attention_max_tokens))
+        return cudaErrorInvalidValue;
+    for (int i = 0; i < n; ++i)
+        if (!valid_lane(lanes[i], end))
+            return cudaErrorInvalidValue;
+    if (n == target_split_eager_max_rows) {
+        EagerTargetBatch b{{}, end};
+        std::copy_n(lanes, n, b.lanes);
+        if (const auto s = try_launch_reuse(b, n, stream))
+            return *s == cudaSuccess ? launch_target_batch_combine(b, n, stream) : *s;
+    }
+    const int w = split_variant(lanes, n, end, false) == SplitVariant::multi_stage
+                      ? text_gdn_max_verify_rows
+                      : n;
+    for (int off = 0; off < n; off += w) {
+        const int szn = std::min(w, n - off);
+        EagerTargetBatch b{{}, end};
+        std::copy_n(lanes + off, szn, b.lanes);
+        if (const auto s = launch_target_batch(b, szn, stream); s != cudaSuccess)
+            return s;
+    }
+    return cudaSuccess;
+}
+cudaError_t decoder::target_short_split_gqa(const PagedDecodeLane* lanes, int n,
+                                            cudaStream_t stream) {
+    if ((lanes == nullptr) || n < 1 || n > target_split_eager_max_rows)
+        return cudaErrorInvalidValue;
+    EagerTargetBatch b{{}, text_attention_max_tokens};
+    std::copy_n(lanes, n, b.lanes);
+    return launch_short_batch(b, n, stream);
+}
+cudaError_t decoder::target_short_split_gqa(const BoundPagedDecodeLane* lanes, int n, int kvh,
+                                            cudaStream_t stream) {
+    if ((lanes == nullptr) || n < 1 || n > target_split_eager_max_rows)
+        return cudaErrorInvalidValue;
+    TargetBatch b{{}, text_attention_max_tokens, n >= 2 * text_gdn_max_verify_rows, kvh};
+    std::copy_n(lanes, n, b.lanes);
+    return launch_short_batch(b, n, stream);
+}
+cudaError_t gqa_decode::combine_long_decode(const LongBatch& b, int reqs, int splits,
+                                            cudaStream_t stream) {
+    return combine_long(b, splits,
+                        dim3(gqa_query_heads(b.requests[0].cache.kv_heads), 1, reqs * long_rows),
+                        stream);
+}
+cudaError_t gqa_decode::combine_long_decode(const BoundLongBatch& b, int reqs, int kvh, int splits,
+                                            cudaStream_t stream) {
+    return combine_long(b, splits, dim3(gqa_query_heads(kvh), 1, reqs * long_rows), stream);
+}
 }

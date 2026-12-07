@@ -1,235 +1,167 @@
 #include "sglang/decoder_cuda.cuh"
-#include "sglang/ops/cuda_status.h"
+#include "sglang/ops/sm100_host.h"
 #include "sglang/prefill_fp8.h"
 #include "sglang/text/decode_proj.h"
 #include "sglang/text/decode_proj_sm100.cuh"
 #include "sglang/text/gdn_local.h"
-
 #include <cuda_runtime.h>
-
 namespace sglang::decoder {
 namespace {
-
 using namespace decode_proj;
-
-constexpr int min_rows = 512;
-constexpr int max_rows = grouped_prefill_max_rows;
-constexpr int columns = 32;
-constexpr int copy_stages = 3;
-constexpr int splits = 10;
-constexpr int chunks_per_split = sm100_hidden_width * sizeof(Bf16) / 128 / splits;
-constexpr int reduction_threads = 256;
-static_assert(sm100_hidden_width == 5120);
-static_assert((sm100_hidden_width * sizeof(Bf16) / 128) % splits == 0);
-
-struct GateTileMaps {
-    const CUtensorMap* weight_b;
-    const CUtensorMap* weight_a;
-    const CUtensorMap* input;
+namespace sh = sm100_host;
+constexpr int MIN_R = 512, MAX_R = grouped_prefill_max_rows, C = 32, CS = 3, SP = 10, RT = 256;
+constexpr int CPS = sm100_hidden_width * sizeof(Bf16) / 128 / SP;
+static_assert(sm100_hidden_width == 5120 && (sm100_hidden_width * sizeof(Bf16) / 128) % SP == 0);
+struct GateMaps {
+    const CUtensorMap *wb, *wa, *in;
 };
-
-struct GateTilePosition {
-    int row;
-    int split;
+struct GatePos {
+    int row, split;
 };
-
-__device__ void copy_gate_tiles(DecodePipeline<copy_stages>& pipe, unsigned tiles,
-                                GateTileMaps maps, GateTilePosition position) {
-    for (int chunk = 0; chunk < chunks_per_split; ++chunk) {
-        const int stage = chunk % copy_stages;
-        auto* ready = &pipe.copy_ready[stage];
-        if (chunk >= copy_stages) {
-            const auto pass = static_cast<unsigned>((chunk / copy_stages) - 1);
-            wait_barrier(&pipe.copy_empty[stage], pass & 1U);
-        }
-        expect_bytes(ready, stage_bytes<columns>);
-        const unsigned start = tiles + (stage * stage_bytes<columns>);
-        const int k = ((position.split * chunks_per_split) + chunk) * 128;
-        copy_tile(maps.weight_b, start, ready, {.column = k, .row = 0});
-        copy_tile(maps.weight_a, start + (weight_bytes / 2), ready, {.column = k, .row = 0});
-        copy_tile(maps.input, start + weight_bytes, ready, {.column = k, .row = position.row});
+__device__ void copy_gate_tiles(DecodePipeline<CS>& pipe, unsigned tiles, GateMaps m, GatePos p) {
+    for (int ch = 0; ch < CPS; ++ch) {
+        const int st = ch % CS;
+        auto* rdy = &pipe.copy_ready[st];
+        if (ch >= CS)
+            wait_barrier(&pipe.copy_empty[st], static_cast<unsigned>((ch / CS) - 1) & 1U);
+        expect_bytes(rdy, stage_bytes<C>);
+        const unsigned base = tiles + (st * stage_bytes<C>);
+        const int k = ((p.split * CPS) + ch) * 128;
+        copy_tile(m.wb, base, rdy, {.column = k, .row = 0});
+        copy_tile(m.wa, base + (weight_bytes / 2), rdy, {.column = k, .row = 0});
+        copy_tile(m.in, base + weight_bytes, rdy, {.column = k, .row = p.row});
     }
 }
-
-template <int Channels>
+template <int Ch>
 __global__ __launch_bounds__(threads) void project_gdn_gate_partials(
-    const __grid_constant__ CUtensorMap weight_b, const __grid_constant__ CUtensorMap weight_a,
-    const __grid_constant__ CUtensorMap input, int rows, float* partials) {
-    constexpr unsigned instruction = bf16_instruction<columns>;
-    constexpr int channels = Channels;
-    constexpr int gates = 2 * channels;
-
+    const __grid_constant__ CUtensorMap wb, const __grid_constant__ CUtensorMap wa,
+    const __grid_constant__ CUtensorMap in, int rows, float* part) {
+    constexpr int gates = 2 * Ch;
     alignas(1024) extern __shared__ unsigned char tiles[];
-    __shared__ DecodePipeline<copy_stages> pipe;
-    alignas(16) __shared__ float results[columns][tile_rows + 2];
-    const int row = static_cast<int>(blockIdx.x * columns);
-    const int split = static_cast<int>(blockIdx.y);
-    const int thread = static_cast<int>(threadIdx.x);
-    const int warp = thread / warp_size;
-    const int lane = thread % warp_size;
-    if (thread == 0) {
+    __shared__ DecodePipeline<CS> pipe;
+    alignas(16) __shared__ float res[C][tile_rows + 2];
+    const int row = static_cast<int>(blockIdx.x * C);
+    const int sp = static_cast<int>(blockIdx.y);
+    const int th = static_cast<int>(threadIdx.x);
+    const int warp = th / warp_size;
+    const int lane = th % warp_size;
+    if (th == 0)
         init_pipeline(pipe);
-    }
-    if (warp == mma_warp) {
-        allocate_tmem(&pipe.tmem, tmem_columns<columns, 1>);
-    }
+    if (warp == mma_warp)
+        allocate_tmem(&pipe.tmem, tmem_columns<C, 1>);
     __syncthreads();
     if (warp == copy_warp && lane == 0) {
-        copy_gate_tiles(pipe, shared_address(tiles), {&weight_b, &weight_a, &input}, {row, split});
+        copy_gate_tiles(pipe, shared_address(tiles), {&wb, &wa, &in}, {row, sp});
     } else if (warp == mma_warp && lane == 0) {
-        multiply<instruction, false, columns>(shared_address(tiles), pipe, chunks_per_split);
+        multiply<bf16_instruction<C>, false, C>(shared_address(tiles), pipe, CPS);
     } else if (warp < consumer_warps) {
         wait_barrier(&pipe.accum_ready[0], 0);
         fence_after_sync();
-        const unsigned source = pipe.tmem + (static_cast<unsigned>(warp * warp_size) << 16);
+        const unsigned src = pipe.tmem + (static_cast<unsigned>(warp * warp_size) << 16);
 #pragma unroll
-        for (int offset = 0; offset < columns; offset += 8) {
-            unsigned values[8];
-            load_tmem8(source + offset, values);
+        for (int o = 0; o < C; o += 8) {
+            unsigned v[8];
+            load_tmem8(src + o, v);
 #pragma unroll
-            for (int item = 0; item < 8; ++item) {
-                results[offset + item][(warp * warp_size) + lane] = __uint_as_float(values[item]);
-            }
+            for (int i = 0; i < 8; ++i)
+                res[o + i][(warp * warp_size) + lane] = __uint_as_float(v[i]);
         }
         fence_before_sync();
     }
     __syncthreads();
     if (warp == mma_warp) {
         fence_after_sync();
-        free_tmem(&pipe.tmem, tmem_columns<columns, 1>);
+        free_tmem(&pipe.tmem, tmem_columns<C, 1>);
     }
-    for (int index = thread * 2; index < columns * gates; index += threads * 2) {
-        const int local_row = index / gates;
-        if (row + local_row >= rows)
+    for (int i = th * 2; i < C * gates; i += threads * 2) {
+        const int lr = i / gates;
+        if (row + lr >= rows)
             break;
-        const int gate = index % gates;
-        const auto* source =
-            &results[local_row][(gate / channels * (tile_rows / 2)) + (gate % channels)];
-        const int offset = (split * rows * gates) + (row * gates) + index;
-        auto* dest = partials + offset;
-        *reinterpret_cast<float2*>(dest) = *reinterpret_cast<const float2*>(source);
+        const int g = i % gates;
+        const auto* src = &res[lr][(g / Ch * (tile_rows / 2)) + (g % Ch)];
+        *reinterpret_cast<float2*>(part + (static_cast<std::ptrdiff_t>(sp) * rows * gates) +
+                                   (static_cast<std::ptrdiff_t>(row) * gates) + i) =
+            *reinterpret_cast<const float2*>(src);
     }
 }
-
-template <int Channels> __device__ Bf16* gate_output(Bf16* b, Bf16* a, int row, int gate) {
-    auto* output = gate < Channels ? b : a;
-    return &output[(row * Channels) + (gate % Channels)];
-}
-
-template <int Channels>
-__global__ void round_gdn_gates(const float* partials, int elements, Bf16* b, Bf16* a) {
-    const int index = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
-    if (index >= elements)
+template <int Ch> __global__ void round_gdn_gates(const float* part, int elems, Bf16* b, Bf16* a) {
+    const int i = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+    if (i >= elems)
         return;
-    constexpr int gates = 2 * Channels;
-    float sum = partials[index];
+    constexpr int gates = 2 * Ch;
+    float sum = part[i];
 #pragma unroll
-    for (int split = 1; split < splits; ++split) {
-        sum += partials[(split * elements) + index];
-    }
-    *gate_output<Channels>(b, a, index / gates, index % gates) = __float2bfloat16_rn(sum);
+    for (int sp = 1; sp < SP; ++sp)
+        sum += part[(sp * elems) + i];
+    const int g = i % gates;
+    (g < Ch ? b : a)[(i / gates * Ch) + (g % Ch)] = __float2bfloat16_rn(sum);
 }
-
-CUresult encode_gate_map(const LaunchTarget& target, CUtensorMap& map, const Bf16* data, int height,
-                         int tile) {
+CUresult encode_gate_map(const LaunchTarget& t, CUtensorMap& m, const Bf16* d, int h, int tile) {
     return encode_tiled_map(
-        target, map, data,
-        {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, height, sm100_hidden_width * sizeof(Bf16), tile},
+        t, m, d, {CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, h, sm100_hidden_width * sizeof(Bf16), tile},
         CU_TENSOR_MAP_L2_PROMOTION_NONE);
 }
-
-cudaError_t take_launch_status(cudaError_t direct) {
-    const auto recorded = cudaGetLastError();
-    if (direct == cudaSuccess ||
-        (!ops_sm100::terminal_cuda_error(direct) && ops_sm100::terminal_cuda_error(recorded))) {
-        return recorded;
-    }
-    return direct;
-}
-
-std::optional<cudaError_t> descriptor_error(CUresult result) {
-    if (result == CUDA_ERROR_NOT_SUPPORTED) {
-        const auto recorded = cudaGetLastError();
-        if (recorded == cudaSuccess || recorded == cudaErrorNotSupported) {
-            return std::nullopt;
-        }
-        return recorded;
-    }
-    return take_launch_status(ops_sm100::cuda_driver_status(result));
-}
-
-template <int Channels>
+template <int Ch>
 std::optional<cudaError_t>
-prefill_bf16_gdn_gates_sm100(const Bf16* weight_b, const Bf16* weight_a, const Bf16* input,
-                             int rows, Bf16* b, Bf16* a, void* scratch, std::size_t scratch_bytes,
-                             cudaStream_t stream) {
-    static_assert(Channels == text_gdn_value_heads || Channels == text_gdn_value_heads / 2);
-    constexpr int gates = 2 * Channels;
-    if (rows < min_rows || rows > max_rows)
+prefill_bf16_gdn_gates_sm100(const Bf16* wb, const Bf16* wa, const Bf16* in, int rows, Bf16* b,
+                             Bf16* a, void* scratch, std::size_t sb, cudaStream_t st) {
+    static_assert(Ch == text_gdn_value_heads || Ch == text_gdn_value_heads / 2);
+    constexpr int gates = 2 * Ch;
+    if (rows < MIN_R || rows > MAX_R)
         return std::nullopt;
-    if (const auto pending = cudaGetLastError(); pending != cudaSuccess)
-        return pending;
-    int elements = rows * gates;
-    const auto scratch_size = static_cast<std::size_t>(splits * elements) * sizeof(float);
-    if (!weight_b || !weight_a || !input || !b || !a || !scratch || scratch_bytes < scratch_size ||
-        !aligned16(weight_b) || !aligned16(weight_a) || !aligned16(input) || !aligned16(scratch)) {
+    if (const auto p = cudaGetLastError(); p != cudaSuccess)
+        return p;
+    const int elems = rows * gates;
+    if (!wb || !wa || !in || !b || !a || !scratch ||
+        sb < static_cast<std::size_t>(SP) * elems * sizeof(float) || !aligned16(wb) ||
+        !aligned16(wa) || !aligned16(in) || !aligned16(scratch))
         return std::nullopt;
+    LaunchTarget tgt{};
+    const auto prep = prepare_launch(st, tgt);
+    if (!prep) {
+        const auto rec = cudaGetLastError();
+        return (rec == cudaSuccess || rec == cudaErrorNotSupported)
+                   ? std::nullopt
+                   : std::optional<cudaError_t>(rec);
     }
-    LaunchTarget target{};
-    const auto prepared = prepare_launch(stream, target);
-    if (!prepared) {
-        const auto recorded = cudaGetLastError();
-        if (recorded == cudaSuccess || recorded == cudaErrorNotSupported)
-            return std::nullopt;
-        return recorded;
-    }
-    if (*prepared != cudaSuccess)
-        return take_launch_status(*prepared);
-    constexpr int shared_bytes = copy_stages * stage_bytes<columns>;
-    int shared_limit = 0;
-    const void* kernel = reinterpret_cast<const void*>(project_gdn_gate_partials<Channels>);
-    const auto configured = configure(kernel, target.device, shared_limit);
-    if (configured != cudaSuccess)
-        return take_launch_status(configured);
-    if (shared_limit < shared_bytes)
+    if (*prep != cudaSuccess)
+        return sh::take_launch_status(*prep);
+    constexpr int shb = CS * stage_bytes<C>;
+    int lim = 0;
+    const void* k = reinterpret_cast<const void*>(project_gdn_gate_partials<Ch>);
+    if (const auto cfg = configure(k, tgt.device, lim); cfg != cudaSuccess)
+        return sh::take_launch_status(cfg);
+    if (lim < shb)
         return std::nullopt;
-    CUtensorMap maps[3];
-    auto encoded = encode_gate_map(target, maps[0], weight_b, Channels, tile_rows / 2);
-    if (encoded == CUDA_SUCCESS) {
-        encoded = encode_gate_map(target, maps[1], weight_a, Channels, tile_rows / 2);
-    }
-    if (encoded == CUDA_SUCCESS) {
-        encoded = encode_gate_map(target, maps[2], input, rows, columns);
-    }
-    if (encoded != CUDA_SUCCESS)
-        return descriptor_error(encoded);
-    auto* partials = static_cast<float*>(scratch);
-    project_gdn_gate_partials<Channels>
-        <<<dim3((rows + columns - 1) / columns, splits), threads, shared_bytes, stream>>>(
-            maps[0], maps[1], maps[2], rows, partials);
-    if (const auto status = take_launch_status(cudaGetLastError()); status != cudaSuccess)
-        return status;
-    round_gdn_gates<Channels>
-        <<<(elements + reduction_threads - 1) / reduction_threads, reduction_threads, 0, stream>>>(
-            partials, elements, b, a);
-    return take_launch_status(cudaGetLastError());
+    CUtensorMap m[3];
+    auto enc = encode_gate_map(tgt, m[0], wb, Ch, tile_rows / 2);
+    if (enc == CUDA_SUCCESS)
+        enc = encode_gate_map(tgt, m[1], wa, Ch, tile_rows / 2);
+    if (enc == CUDA_SUCCESS)
+        enc = encode_gate_map(tgt, m[2], in, rows, C);
+    if (enc != CUDA_SUCCESS)
+        return sh::driver_status_or_skip(enc);
+    auto* part = static_cast<float*>(scratch);
+    project_gdn_gate_partials<Ch>
+        <<<dim3((rows + C - 1) / C, SP), threads, shb, st>>>(m[0], m[1], m[2], rows, part);
+    if (const auto s = sh::take_launch_status(cudaGetLastError()); s != cudaSuccess)
+        return s;
+    round_gdn_gates<Ch><<<(elems + RT - 1) / RT, RT, 0, st>>>(part, elems, b, a);
+    return sh::take_launch_status(cudaGetLastError());
 }
 }
-
-std::optional<cudaError_t>
-try_prefill_bf16_gdn_gates_sm100(const Bf16* weight_b, const Bf16* weight_a, const Bf16* input,
-                                 int rows, Bf16* b, Bf16* a, void* scratch,
-                                 std::size_t scratch_bytes, cudaStream_t stream) {
-    return prefill_bf16_gdn_gates_sm100<text_gdn_value_heads>(weight_b, weight_a, input, rows, b, a,
-                                                              scratch, scratch_bytes, stream);
+std::optional<cudaError_t> try_prefill_bf16_gdn_gates_sm100(const Bf16* wb, const Bf16* wa,
+                                                            const Bf16* in, int rows, Bf16* b,
+                                                            Bf16* a, void* scratch, std::size_t sb,
+                                                            cudaStream_t st) {
+    return prefill_bf16_gdn_gates_sm100<text_gdn_value_heads>(wb, wa, in, rows, b, a, scratch, sb,
+                                                              st);
 }
-
-std::optional<cudaError_t>
-try_prefill_bf16_gdn_gates_sm100_local(const Bf16* weight_b, const Bf16* weight_a,
-                                       const Bf16* input, int rows, Bf16* b, Bf16* a, void* scratch,
-                                       std::size_t scratch_bytes, cudaStream_t stream) {
-    return prefill_bf16_gdn_gates_sm100<text_gdn_value_heads / 2>(
-        weight_b, weight_a, input, rows, b, a, scratch, scratch_bytes, stream);
+std::optional<cudaError_t> try_prefill_bf16_gdn_gates_sm100_local(const Bf16* wb, const Bf16* wa,
+                                                                  const Bf16* in, int rows, Bf16* b,
+                                                                  Bf16* a, void* scratch,
+                                                                  std::size_t sb, cudaStream_t st) {
+    return prefill_bf16_gdn_gates_sm100<text_gdn_value_heads / 2>(wb, wa, in, rows, b, a, scratch,
+                                                                  sb, st);
 }
-
 }

@@ -1,7 +1,6 @@
 local prefix = os.getenv("CONDA_PREFIX")
 local toolkit = path.join(prefix, "targets/x86_64-linux")
 local project = os.projectdir()
-local embedding_implementation = get_config("ops-sm100-embedding") or "scalar"
 
 local function add_cuda_device_lto(arch, sources)
     add_rules("sglang.cuda.device-lto")
@@ -35,7 +34,7 @@ target("sglang_ops_sm100_cuda_support")
     set_targetdir("$(builddir)/lib")
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     cuda_headers()
-    add_files("src/cuda_status.cpp", "src/text/text_cuda_host.cpp")
+    add_files("src/cuda_status.cpp")
 target_end()
 
 target("sglang_ops_sm100_arch")
@@ -61,17 +60,12 @@ target_end()
 target("sglang_ops_sm100_kernels")
     cuda_kernels("100")
     add_deps("sglang_ops_sm100_arch", "sglang_ops_sm100_cuda_support")
-    add_files("src/embedding.cu", "src/vision/ops.cu", "src/vision/attention.cu")
-    add_files("src/text/bf16_head_projection.cu", "src/text/text_dimensions.cpp",
-              "src/text/target_fp8.cu")
-    add_files("src/text/gdn_chunk.cu", "src/text/gdn_replay_ssm.cu")
+    add_files("src/vision/attention.cu", "src/text/gdn_chunk.cu", "src/text/gdn_replay_ssm.cu")
     add_cuda_device_lto("100", {
-        "src/text_attention_gdn.cu",
         "src/text_normalization.cu",
         "src/text_decode_bandwidth.cu",
         "src/text_ops.cu",
         "src/text/fp8_projection.cu",
-        "src/text/fp8_projection_rows.cu",
         "src/text/gdn_prefill.cu",
         "src/text/rms_quantize.cu",
         "src/text/text_cuda_primitives.cu",

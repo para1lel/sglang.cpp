@@ -1,393 +1,313 @@
+#include "sglang/ops/cuda_status.h"
 #include "sglang/ops/sm100_host.h"
 #include "sglang/text/decode_proj.h"
 #include "sglang/text/decode_proj_sm100.cuh"
 #include "sglang/text/target_fp8.h"
-
 #include <algorithm>
+#include <cuda_runtime.h>
 #include <functional>
 #include <mutex>
 #include <vector>
-
-#include <cuda_runtime.h>
-
 struct SglangOpsSm100TensorEncoderV1 {
     void* entry = nullptr;
     cudaError_t status = cudaSuccess;
 };
-
 namespace sglang {
-
+using Opt = std::optional<cudaError_t>;
 namespace sm100_host {
 namespace {
-
 constexpr int max_devices = 64;
-
 struct DeviceState {
     std::once_flag once;
     cudaError_t status = cudaSuccess;
     bool supported = false;
     DeviceInfo info{};
 };
-
-void populate_device(int device, DeviceState& state) {
-    int major = 0;
-    int minor = 0;
-    state.info.device = device;
-    state.status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-    if (state.status == cudaSuccess) {
-        state.status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+void populate_device(int dev, DeviceState& st) {
+    int maj = 0;
+    int min = 0;
+    st.info.device = dev;
+    const std::pair<int*, cudaDeviceAttr> qs[] = {
+        {&maj, cudaDevAttrComputeCapabilityMajor},
+        {&min, cudaDevAttrComputeCapabilityMinor},
+        {&st.info.sm_count, cudaDevAttrMultiProcessorCount},
+        {&st.info.max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin},
+    };
+    for (const auto [out, attr] : qs) {
+        if (st.status != cudaSuccess)
+            break;
+        st.status = cudaDeviceGetAttribute(out, attr, dev);
     }
-    if (state.status == cudaSuccess) {
-        state.status =
-            cudaDeviceGetAttribute(&state.info.sm_count, cudaDevAttrMultiProcessorCount, device);
-    }
-    if (state.status == cudaSuccess) {
-        state.status = cudaDeviceGetAttribute(&state.info.max_smem_optin,
-                                              cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    }
-    state.supported = state.status == cudaSuccess && major == 10 && minor == 0;
+    st.supported = st.status == cudaSuccess && maj == 10 && min == 0;
 }
 }
-
 const static SglangOpsSm100TensorEncoderV1& cached_encoder() {
-    static const auto encoder = [] {
-        SglangOpsSm100TensorEncoderV1 result;
-        const auto previous = cudaPeekAtLastError();
-        result.status = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &result.entry,
-                                                         12000, cudaEnableDefault, nullptr);
-        if (previous == cudaSuccess && result.status == cudaErrorNotSupported &&
-            cudaPeekAtLastError() == result.status) {
+    static const auto enc = [] {
+        SglangOpsSm100TensorEncoderV1 r;
+        const auto prev = cudaPeekAtLastError();
+        r.status = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &r.entry, 12000,
+                                                    cudaEnableDefault, nullptr);
+        if (prev == cudaSuccess && r.status == cudaErrorNotSupported &&
+            cudaPeekAtLastError() == r.status)
             (void)cudaGetLastError();
-        }
-        return result;
+        return r;
     }();
-    return encoder;
+    return enc;
 }
-
-cudaError_t stream_device(cudaStream_t stream, int& device) {
-    auto status = cudaGetDevice(&device);
-    if (status != cudaSuccess) {
-        return status;
-    }
+cudaError_t stream_device(cudaStream_t st, int& dev) {
+    if (const auto s = cudaGetDevice(&dev); s != cudaSuccess)
+        return s;
     int bound = 0;
-    status = cudaStreamGetDevice(stream, &bound);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    return bound == device ? cudaSuccess : cudaErrorInvalidResourceHandle;
+    if (const auto s = cudaStreamGetDevice(st, &bound); s != cudaSuccess)
+        return s;
+    return bound == dev ? cudaSuccess : cudaErrorInvalidResourceHandle;
 }
-
-std::optional<cudaError_t> query_device(int device, DeviceInfo& info) {
+Opt query_device(int dev, DeviceInfo& info) {
     static DeviceState states[max_devices];
-    if (device < 0 || device >= max_devices) {
+    if (dev < 0 || dev >= max_devices)
         return std::nullopt;
-    }
-    auto& state = states[device];
-    std::call_once(state.once, populate_device, device, std::ref(state));
-    if (state.status != cudaSuccess) {
-        return state.status;
-    }
-    if (!state.supported) {
+    auto& st = states[dev];
+    std::call_once(st.once, populate_device, dev, std::ref(st));
+    if (st.status != cudaSuccess)
+        return st.status;
+    if (!st.supported)
         return std::nullopt;
-    }
-    info = state.info;
+    info = st.info;
     return cudaSuccess;
 }
-
-std::optional<cudaError_t> stream_info(cudaStream_t stream, DeviceInfo& info) {
-    int device = -1;
-    if (const auto status = stream_device(stream, device); status != cudaSuccess) {
-        return status;
-    }
-    return query_device(device, info);
+Opt stream_info(cudaStream_t st, DeviceInfo& info) {
+    int dev = -1;
+    if (const auto s = stream_device(st, dev); s != cudaSuccess)
+        return s;
+    return query_device(dev, info);
 }
-
-std::optional<cudaError_t> tma_encoder(PFN_cuTensorMapEncodeTiled_v12000& encode) {
-    const auto& encoder = cached_encoder();
-    if (encoder.status == cudaErrorNotSupported ||
-        (encoder.status == cudaSuccess && encoder.entry == nullptr)) {
+Opt tma_encoder(PFN_cuTensorMapEncodeTiled_v12000& enc) {
+    const auto& e = cached_encoder();
+    if (e.status == cudaErrorNotSupported || (e.status == cudaSuccess && (e.entry == nullptr)))
         return std::nullopt;
-    }
-    if (encoder.status != cudaSuccess) {
-        return encoder.status;
-    }
-    encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(encoder.entry);
+    if (e.status != cudaSuccess)
+        return e.status;
+    enc = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(e.entry);
     return cudaSuccess;
 }
-
-cudaError_t configure_dynamic_smem(const void* kernel, int shared_bytes) {
-    return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+cudaError_t configure_dynamic_smem(const void* k, int bytes) {
+    return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
 }
-
-std::optional<cudaError_t> configure_dynamic_smem(const void* kernel, int shared_bytes,
-                                                  int max_smem_optin) {
-    cudaFuncAttributes attributes{};
-    auto status = cudaFuncGetAttributes(&attributes, kernel);
-    if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice) {
+Opt configure_dynamic_smem(const void* k, int bytes, int max_optin) {
+    auto unavail = [](cudaError_t s) {
+        return s == cudaErrorInvalidDeviceFunction || s == cudaErrorNoKernelImageForDevice;
+    };
+    cudaFuncAttributes a{};
+    auto s = cudaFuncGetAttributes(&a, k);
+    if (unavail(s))
         return std::nullopt;
-    }
-    if (status != cudaSuccess) {
-        return status;
-    }
-    if (static_cast<std::size_t>(max_smem_optin) <
-        static_cast<std::size_t>(shared_bytes) + attributes.sharedSizeBytes) {
+    if (s != cudaSuccess)
+        return s;
+    if (static_cast<std::size_t>(max_optin) < static_cast<std::size_t>(bytes) + a.sharedSizeBytes)
         return std::nullopt;
+    s = configure_dynamic_smem(k, bytes);
+    return unavail(s) ? std::nullopt : Opt(s);
+}
+cudaError_t take_launch_status(cudaError_t direct) {
+    const auto rec = cudaGetLastError();
+    return (direct == cudaSuccess ||
+            (!ops_sm100::terminal_cuda_error(direct) && ops_sm100::terminal_cuda_error(rec)))
+               ? rec
+               : direct;
+}
+Opt driver_status_or_skip(CUresult r) {
+    if (r == CUDA_ERROR_NOT_SUPPORTED) {
+        const auto rec = cudaGetLastError();
+        return (rec == cudaSuccess || rec == cudaErrorNotSupported) ? std::nullopt : Opt(rec);
     }
-    status =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
-    if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice) {
-        return std::nullopt;
-    }
-    return status;
+    return take_launch_status(ops_sm100::cuda_driver_status(r));
 }
-
 }
-
-bool target_fp8_wide_rows(int count) {
-    return count > text_target_fp8_max_rows && count <= text_target_fp8_m160_rows;
+bool target_fp8_wide_rows(int n) {
+    return n > text_target_fp8_max_rows && n <= text_target_fp8_m160_rows;
 }
-
 namespace decode_proj {
-
 constexpr int max_devices = 64;
-
 int bf16_columns(int rows) {
     if (rows <= bf16_small_columns)
         return bf16_small_columns;
     return rows <= 32 ? 32 : tile_cols;
 }
-
-std::optional<cudaError_t> prepare_launch(cudaStream_t stream, LaunchTarget& target) {
+Opt prepare_launch(cudaStream_t st, LaunchTarget& tgt) {
     sm100_host::DeviceInfo info{};
-    if (const auto status = sm100_host::stream_info(stream, info);
-        !status || *status != cudaSuccess) {
-        return status;
-    }
-    PFN_cuTensorMapEncodeTiled_v12000 encode = nullptr;
-    if (const auto status = sm100_host::tma_encoder(encode); !status || *status != cudaSuccess) {
-        return status;
-    }
-    target.device = info.device;
-    target.sm_count = info.sm_count;
-    target.encoder = &sm100_host::cached_encoder();
+    if (const auto s = sm100_host::stream_info(st, info); !s || *s != cudaSuccess)
+        return s;
+    PFN_cuTensorMapEncodeTiled_v12000 enc = nullptr;
+    if (const auto s = sm100_host::tma_encoder(enc); !s || *s != cudaSuccess)
+        return s;
+    tgt = {info.device, info.sm_count, &sm100_host::cached_encoder()};
     return cudaSuccess;
 }
-
-bool aligned16(const void* pointer) {
-    return reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0;
+bool aligned16(const void* p) {
+    return reinterpret_cast<std::uintptr_t>(p) % 16 == 0;
 }
-
 namespace {
-
 struct PlanEntry {
     const void* kernel;
-    int device;
-    int row_blocks;
-    int k_blocks;
+    int dev, rblks, kblks;
     SplitPlan plan;
 };
-
 struct SplitWork {
-    int row_blocks;
-    int k_blocks;
-    int fixed_bytes;
-    int bytes_per_block;
+    int rblks, kblks, fixed, per_blk;
 };
-
-int resident_ctas(const void* kernel, const LaunchTarget& target, SplitPlan plan) {
-    const auto [splits, shared_bytes] = plan;
-    if (splits == 1) {
-        int blocks = 0;
-        const auto status =
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, shared_bytes);
-        return status == cudaSuccess ? blocks * target.sm_count : 0;
+int resident_ctas(const void* k, const LaunchTarget& tgt, SplitPlan p) {
+    const auto [sp, bytes] = p;
+    if (sp == 1) {
+        int b = 0;
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, k, threads, bytes) == cudaSuccess
+                   ? b * tgt.sm_count
+                   : 0;
     }
-    cudaLaunchConfig_t config{};
-    config.gridDim = dim3(splits);
-    config.blockDim = dim3(threads);
-    config.dynamicSmemBytes = shared_bytes;
-    cudaLaunchAttribute attribute{};
-    attribute.id = cudaLaunchAttributeClusterDimension;
-    attribute.val.clusterDim.x = splits;
-    attribute.val.clusterDim.y = 1;
-    attribute.val.clusterDim.z = 1;
-    config.attrs = &attribute;
-    config.numAttrs = 1;
-    int clusters = 0;
-    const auto status = cudaOccupancyMaxActiveClusters(&clusters, kernel, &config);
-    return status == cudaSuccess ? clusters * splits : 0;
+    cudaLaunchAttribute a{};
+    a.id = cudaLaunchAttributeClusterDimension;
+    a.val.clusterDim = {static_cast<unsigned>(sp), 1, 1};
+    cudaLaunchConfig_t c{};
+    c.gridDim = dim3(sp);
+    c.blockDim = dim3(threads);
+    c.dynamicSmemBytes = bytes;
+    c.attrs = &a;
+    c.numAttrs = 1;
+    int cl = 0;
+    return cudaOccupancyMaxActiveClusters(&cl, k, &c) == cudaSuccess ? cl * sp : 0;
 }
-
-SplitPlan compute_plan(const void* kernel, const LaunchTarget& target, SplitWork work, int limit) {
-    const auto [row_blocks, k_blocks, fixed_bytes, bytes_per_block] = work;
+SplitPlan compute_plan(const void* k, const LaunchTarget& tgt, SplitWork w, int lim) {
+    const auto [rb, kb, fx, pb] = w;
     SplitPlan best{0, 0};
-    SplitPlan fallback{0, 0};
-    int best_ctas = 0;
-    for (int splits = 1; splits <= std::min(max_splits, k_blocks); ++splits) {
-        const int shared_bytes = fixed_bytes + ((k_blocks + splits - 1) / splits * bytes_per_block);
-        if (shared_bytes > limit) {
+    SplitPlan fb{0, 0};
+    int bctas = 0;
+    for (int sp = 1; sp <= std::min(max_splits, kb); ++sp) {
+        const int bytes = fx + ((kb + sp - 1) / sp * pb);
+        if (bytes > lim)
             continue;
-        }
-        if (fallback.splits == 0) {
-            fallback = {splits, shared_bytes};
-        }
-        const int ctas = row_blocks * splits;
-        if (ctas > best_ctas && ctas <= resident_ctas(kernel, target, {splits, shared_bytes})) {
-            best = {splits, shared_bytes};
-            best_ctas = ctas;
+        if (fb.splits == 0)
+            fb = {sp, bytes};
+        if (const int ctas = rb * sp; ctas > bctas && ctas <= resident_ctas(k, tgt, {sp, bytes})) {
+            best = {sp, bytes};
+            bctas = ctas;
         }
     }
-    return best.splits != 0 ? best : fallback;
+    return best.splits != 0 ? best : fb;
 }
-
 }
-
-cudaError_t plan_splits(const void* kernel, const LaunchTarget& target, int row_blocks,
-                        int k_blocks, int fixed_bytes, int bytes_per_block, SplitPlan& plan) {
-    static std::mutex plan_mutex;
-    static std::vector<PlanEntry> plan_cache;
-    std::scoped_lock lock(plan_mutex);
-    for (const auto& entry : plan_cache) {
-        if (entry.kernel == kernel && entry.device == target.device &&
-            entry.row_blocks == row_blocks && entry.k_blocks == k_blocks) {
-            plan = entry.plan;
+cudaError_t plan_splits(const void* k, const LaunchTarget& tgt, int rb, int kb, int fx, int pb,
+                        SplitPlan& plan) {
+    static std::mutex mu;
+    static std::vector<PlanEntry> cache;
+    std::scoped_lock lock(mu);
+    for (const auto& e : cache)
+        if (e.kernel == k && e.dev == tgt.device && e.rblks == rb && e.kblks == kb) {
+            plan = e.plan;
             return cudaSuccess;
         }
-    }
-    int limit = 0;
-    const auto status = configure(kernel, target.device, limit);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    plan =
-        compute_plan(kernel, target, {row_blocks, k_blocks, fixed_bytes, bytes_per_block}, limit);
-    plan_cache.push_back({kernel, target.device, row_blocks, k_blocks, plan});
+    int lim = 0;
+    if (const auto s = configure(k, tgt.device, lim); s != cudaSuccess)
+        return s;
+    plan = compute_plan(k, tgt, {rb, kb, fx, pb}, lim);
+    cache.push_back({k, tgt.device, rb, kb, plan});
     return cudaSuccess;
 }
-
-std::optional<cudaError_t> prepare_gate_cluster(const void* kernel, const LaunchTarget& target,
-                                                GateClusterWork work) {
-    const auto [clusters, shared_bytes] = work;
-    static std::mutex mutex;
-    struct Residency {
+Opt prepare_gate_cluster(const void* k, const LaunchTarget& tgt, GateClusterWork work) {
+    const auto [cl, bytes] = work;
+    struct Res {
         const void* kernel;
-        int shared_bytes;
-        int active_ctas;
+        int bytes, active;
     };
-    static Residency resident[max_devices]{};
-    if (static_cast<unsigned>(target.device) >= max_devices)
+    static std::mutex mu;
+    static Res res[max_devices]{};
+    if (static_cast<unsigned>(tgt.device) >= max_devices)
         return cudaErrorInvalidDevice;
-    std::scoped_lock lock(mutex);
-    auto& entry = resident[target.device];
-    if (entry.kernel != kernel || entry.shared_bytes != shared_bytes) {
-        int cluster_launch = 0;
-        auto status =
-            cudaDeviceGetAttribute(&cluster_launch, cudaDevAttrClusterLaunch, target.device);
-        if (status != cudaSuccess)
-            return status;
-        if (cluster_launch == 0) {
-            entry = {kernel, shared_bytes, -1};
+    std::scoped_lock lock(mu);
+    auto& e = res[tgt.device];
+    if (e.kernel != k || e.bytes != bytes) {
+        int ok = 0;
+        if (const auto s = cudaDeviceGetAttribute(&ok, cudaDevAttrClusterLaunch, tgt.device);
+            s != cudaSuccess)
+            return s;
+        if (ok == 0) {
+            e = {k, bytes, -1};
             return std::nullopt;
         }
-        int limit = 0;
-        status = configure(kernel, target.device, limit);
-        if (status != cudaSuccess)
-            return status;
-        const int active_ctas =
-            shared_bytes <= limit ? resident_ctas(kernel, target, {2, shared_bytes}) : 0;
-        entry = {kernel, shared_bytes, active_ctas};
+        int lim = 0;
+        if (const auto s = configure(k, tgt.device, lim); s != cudaSuccess)
+            return s;
+        e = {k, bytes, bytes <= lim ? resident_ctas(k, tgt, {2, bytes}) : 0};
     }
-    if (entry.active_ctas < 2 * clusters)
-        return std::nullopt;
-    return cudaSuccess;
+    return e.active < 2 * cl ? std::nullopt : Opt(cudaSuccess);
 }
-
-CUresult encode_map(const LaunchTarget& target, CUtensorMap& map, const void* data,
-                    CUtensorMapDataType type, int element_bytes, int rows, int width,
-                    int box_rows) {
-    return encode_tiled_map(target, map, data, {type, element_bytes, rows, width, box_rows},
-                            CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+CUresult encode_map(const LaunchTarget& tgt, CUtensorMap& m, const void* d, CUtensorMapDataType t,
+                    int eb, int r, int w, int br) {
+    return encode_tiled_map(tgt, m, d, {t, eb, r, w, br}, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
 }
-
-CUresult encode_tiled_map(const LaunchTarget& target, CUtensorMap& map, const void* data,
-                          TiledMapShape shape, CUtensorMapL2promotion promotion) {
-    const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(target.encoder->entry);
-    return encode_tiled_map(encode, map, data, shape, promotion);
+CUresult encode_tiled_map(const LaunchTarget& tgt, CUtensorMap& m, const void* d, TiledMapShape sh,
+                          CUtensorMapL2promotion pr) {
+    return encode_tiled_map(reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(tgt.encoder->entry),
+                            m, d, sh, pr);
 }
-
-CUresult encode_tiled_map(PFN_cuTensorMapEncodeTiled_v12000 encode, CUtensorMap& map,
-                          const void* data, TiledMapShape shape, CUtensorMapL2promotion promotion) {
-    const cuuint64_t dimensions[] = {
-        static_cast<cuuint64_t>(shape.width),
-        static_cast<cuuint64_t>(shape.rows),
-    };
-    const cuuint64_t stride[] = {static_cast<cuuint64_t>(shape.width) * shape.element_bytes};
+CUresult encode_tiled_map(PFN_cuTensorMapEncodeTiled_v12000 enc, CUtensorMap& m, const void* d,
+                          TiledMapShape sh, CUtensorMapL2promotion pr) {
+    const cuuint64_t dims[] = {static_cast<cuuint64_t>(sh.width), static_cast<cuuint64_t>(sh.rows)};
+    const cuuint64_t str[] = {static_cast<cuuint64_t>(sh.width) * sh.element_bytes};
     const cuuint32_t box[] = {
-        static_cast<cuuint32_t>(128 / shape.element_bytes),
-        static_cast<cuuint32_t>(shape.box_rows),
+        static_cast<cuuint32_t>(128 / sh.element_bytes),
+        static_cast<cuuint32_t>(sh.box_rows),
     };
-    const cuuint32_t element_stride[] = {1, 1};
-    const auto address = reinterpret_cast<CUdeviceptr>(data);
-    return encode(&map, shape.type, 2, reinterpret_cast<void*>(address), dimensions, stride, box,
-                  element_stride, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                  promotion, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    const cuuint32_t estr[] = {1, 1};
+    return enc(&m, sh.type, 2, reinterpret_cast<void*>(reinterpret_cast<CUdeviceptr>(d)), dims, str,
+               box, estr, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, pr,
+               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
 }
-
-cudaError_t launch_split(const void* kernel, dim3 grid, int shared_bytes, void** args,
-                         cudaStream_t stream, unsigned cluster) {
-    return launch_split(kernel, grid, shared_bytes, args, stream, cluster, dim3(threads));
+cudaError_t launch_split(const void* k, dim3 g, int bytes, void** args, cudaStream_t st,
+                         unsigned cl) {
+    return launch_split(k, g, bytes, args, st, cl, dim3(threads));
 }
-
-cudaError_t launch_split(const void* kernel, dim3 grid, int shared_bytes, void** args,
-                         cudaStream_t stream, unsigned cluster, dim3 block) {
-    cudaLaunchConfig_t config{};
-    config.gridDim = grid;
-    config.blockDim = block;
-    config.dynamicSmemBytes = shared_bytes;
-    config.stream = stream;
-    cudaLaunchAttribute attributes[2]{};
-    attributes[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attributes[0].val.programmaticStreamSerializationAllowed = 1;
-    attributes[1].id = cudaLaunchAttributeClusterDimension;
-    attributes[1].val.clusterDim.x = cluster;
-    attributes[1].val.clusterDim.y = 1;
-    attributes[1].val.clusterDim.z = 1;
-    config.attrs = attributes;
-    config.numAttrs = cluster > 1 ? 2 : 1;
-    return cudaLaunchKernelExC(&config, kernel, args);
+cudaError_t launch_split(const void* k, dim3 g, int bytes, void** args, cudaStream_t st,
+                         unsigned cl, dim3 blk) {
+    cudaLaunchAttribute a[2]{};
+    a[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    a[0].val.programmaticStreamSerializationAllowed = 1;
+    a[1].id = cudaLaunchAttributeClusterDimension;
+    a[1].val.clusterDim = {cl, 1, 1};
+    cudaLaunchConfig_t c{};
+    c.gridDim = g;
+    c.blockDim = blk;
+    c.dynamicSmemBytes = bytes;
+    c.stream = st;
+    c.attrs = a;
+    c.numAttrs = cl > 1 ? 2 : 1;
+    return cudaLaunchKernelExC(&c, k, args);
 }
-
-cudaError_t configure(const void* kernel, int device, int& limit) {
-    struct KernelLimit {
+cudaError_t configure(const void* k, int dev, int& lim) {
+    struct KLim {
         const void* kernel;
         int bytes;
     };
-    static std::mutex mutex;
-    static std::vector<KernelLimit> limits[max_devices];
-    if (static_cast<unsigned>(device) >= max_devices)
+    static std::mutex mu;
+    static std::vector<KLim> lims[max_devices];
+    if (static_cast<unsigned>(dev) >= max_devices)
         return cudaErrorInvalidDevice;
-    std::scoped_lock lock(mutex);
-    auto& entries = limits[device];
-    for (const auto& entry : entries) {
-        if (entry.kernel == kernel) {
-            limit = entry.bytes;
+    std::scoped_lock lock(mu);
+    auto& es = lims[dev];
+    for (const auto& e : es)
+        if (e.kernel == k) {
+            lim = e.bytes;
             return cudaSuccess;
         }
-    }
     int optin = 0;
-    auto status = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    cudaFuncAttributes attributes{};
-    if (status == cudaSuccess) {
-        status = cudaFuncGetAttributes(&attributes, kernel);
-    }
-    limit = optin - static_cast<int>(attributes.sharedSizeBytes);
-    if (status == cudaSuccess) {
-        status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
-    }
-    if (status == cudaSuccess) {
-        entries.push_back({kernel, limit});
-    }
-    return status;
+    auto s = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    cudaFuncAttributes a{};
+    if (s == cudaSuccess)
+        s = cudaFuncGetAttributes(&a, k);
+    lim = optin - static_cast<int>(a.sharedSizeBytes);
+    if (s == cudaSuccess)
+        s = sm100_host::configure_dynamic_smem(k, lim);
+    if (s == cudaSuccess)
+        es.push_back({k, lim});
+    return s;
 }
 }
 }

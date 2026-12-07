@@ -33,7 +33,6 @@ end
 target("sglang_ops_sm100_attention_arch")
     attention_kernels("100a")
     add_packages("sglang-cutlass-headers")
-    add_files("src/text/gqa/geometry.cpp")
     add_cuda_device_lto("100a", table.join(gqa_device_sources, {
         "src/text/gqa_decode_long.cu",
         "src/text/gqa_decode_split.cu",
@@ -60,8 +59,6 @@ target("sglang_ops_sm100_attention_kernels")
         "src/mxfp8_gqa_prefill.cu",
         "src/text_attention_gqa.cu",
         "src/text/gqa/draft_attention.cu",
-        "src/text/gqa/kv_append.cu",
         "src/text/gqa/ordered_prefill.cu",
-        "src/text/gqa/target_split.cu",
     })
 target_end()

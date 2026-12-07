@@ -1,865 +1,679 @@
 #include "sglang/text/gdn/gdn_chunk.cuh"
 #include "sglang/ops/sm100_host.h"
-
 #include <algorithm>
 #include <mma.h>
 #include <type_traits>
-
 namespace sglang::gdn_chunk {
 namespace {
-
 namespace mma = nvcuda::wmma;
-
-constexpr int dimension = text_gdn_head_dim;
+using sz = std::size_t;
+constexpr int D = text_gdn_head_dim;
 constexpr int warps = 4;
 constexpr int threads = warps * 32;
-constexpr int time_tiles = rows / tile;
-constexpr int key_stride = dimension + (tile / 2);
-constexpr int vector_elements = sizeof(uint4) / sizeof(Bf16);
-static_assert(dimension == warps * 2 * tile);
-
+constexpr int T = rows / tile;
+constexpr int KS = D + (tile / 2);
+constexpr int VE = sizeof(uint4) / sizeof(Bf16);
+static_assert(D == warps * 2 * tile);
 struct ChunkRows {
-    int first;
-    int valid;
+    int first, valid;
 };
-
+struct PreparedMatrices {
+    Bf16 *inverse, *scores;
+};
+struct PrepareWarp {
+    int warp, lane;
+};
 using ARow = mma::fragment<mma::matrix_a, tile, tile, tile, Bf16, mma::row_major>;
 using BCol = mma::fragment<mma::matrix_b, tile, tile, tile, Bf16, mma::col_major>;
 using Acc = mma::fragment<mma::accumulator, tile, tile, tile, float>;
-
-template <typename S, int PrepareThreads>
-__device__ __forceinline__ void stage_qk(Bf16* target, const Bf16* convolved, ChunkRows range,
-                                         int qk_head) {
-    constexpr int vectors_per_row = dimension / vector_elements;
-    for (int vector = static_cast<int>(threadIdx.x); vector < 2 * rows * vectors_per_row;
-         vector += PrepareThreads) {
-        const int row = vector / vectors_per_row;
-        const int position = row % rows;
-        const int component = vector % vectors_per_row * vector_elements;
-        const int plane = row / rows;
-        uint4 value{};
-        if (position < range.valid) {
-            const auto index = static_cast<std::size_t>(range.first) + position;
-            const auto* source =
-                convolved + index * S::qkv_width + plane * S::qk_width + qk_head * dimension;
-            value = *reinterpret_cast<const uint4*>(source + component);
+template <typename S, int PrepThr>
+__device__ __forceinline__ void stage_qk(Bf16* dst, const Bf16* conv, ChunkRows rng, int qkh) {
+    constexpr int vpr = D / VE;
+    for (int v = static_cast<int>(threadIdx.x); v < 2 * rows * vpr; v += PrepThr) {
+        const int row = v / vpr;
+        const int pos = row % rows;
+        const int comp = (v % vpr) * VE;
+        uint4 val{};
+        if (pos < rng.valid) {
+            const auto idx = static_cast<sz>(rng.first) + pos;
+            val = *reinterpret_cast<const uint4*>(conv + idx * S::qkv_width +
+                                                  (row / rows) * S::qk_width + qkh * D + comp);
         }
-        const int offset = (row * key_stride) + component;
-        *reinterpret_cast<uint4*>(target + offset) = value;
+        *reinterpret_cast<uint4*>(dst + (static_cast<sz>(row) * KS) + comp) = val;
     }
 }
-
-struct PreparedMatrices {
-    Bf16* inverse;
-    Bf16* scores;
-};
-
-struct PrepareWarp {
-    int warp;
-    int lane;
-};
-
 template <int Stride>
-__device__ __forceinline__ void store_grouped_matrices(Matrices& matrix, PreparedMatrices staged,
-                                                       int thread) {
+__device__ __forceinline__ void store_grouped_matrices(Matrices& m, PreparedMatrices st, int thr) {
     __syncthreads();
-    using Pair = __nv_bfloat162;
     static_assert(rows % 2 == 0 && Stride % 2 == 0);
-    for (int index = thread * 2; index < rows * rows; index += 2 * threads) {
-        const int offset = (index / rows * Stride) + (index % rows);
-        *reinterpret_cast<Pair*>(matrix.inverse + index) =
-            *reinterpret_cast<const Pair*>(staged.inverse + offset);
-        *reinterpret_cast<Pair*>(matrix.scores + index) =
-            *reinterpret_cast<const Pair*>(staged.scores + offset);
+    for (int i = thr * 2; i < rows * rows; i += 2 * threads) {
+        const int off = (i / rows * Stride) + (i % rows);
+        *reinterpret_cast<__nv_bfloat162*>(m.inverse + i) =
+            *reinterpret_cast<const __nv_bfloat162*>(st.inverse + off);
+        *reinterpret_cast<__nv_bfloat162*>(m.scores + i) =
+            *reinterpret_cast<const __nv_bfloat162*>(st.scores + off);
     }
 }
-template <int SharedHeads>
+template <int SH>
 __device__ __forceinline__ void segment_qk_dots(const Bf16* qk, float* dots, int warp) {
-    constexpr int prepare_warps = warps * SharedHeads;
-    for (int task = warp; task < 2 * time_tiles * time_tiles; task += prepare_warps) {
-        const int plane = task / (time_tiles * time_tiles);
-        const int target = task / time_tiles % time_tiles * tile;
-        const int source = task % time_tiles * tile;
-        if (source > target) {
+    for (int task = warp; task < 2 * T * T; task += warps * SH) {
+        const int pl = task / (T * T);
+        const int tgt = (task / T % T) * tile;
+        const int src = (task % T) * tile;
+        if (src > tgt)
             continue;
-        }
-        Acc result;
-        mma::fill_fragment(result, 0.0F);
+        Acc res;
+        mma::fill_fragment(res, 0.0F);
 #pragma unroll
-        for (int key = 0; key < dimension; key += tile) {
+        for (int k = 0; k < D; k += tile) {
             ARow lhs;
             BCol rhs;
-            const int lhs_offset = (((plane * rows) + target) * key_stride) + key;
-            const int rhs_offset = ((rows + source) * key_stride) + key;
-            mma::load_matrix_sync(lhs, qk + lhs_offset, key_stride);
-            mma::load_matrix_sync(rhs, qk + rhs_offset, key_stride);
-            mma::mma_sync(result, lhs, rhs, result);
+            mma::load_matrix_sync(lhs, qk + (static_cast<sz>((pl * rows) + tgt) * KS) + k, KS);
+            mma::load_matrix_sync(rhs, qk + (static_cast<sz>(rows + src) * KS) + k, KS);
+            mma::mma_sync(res, lhs, rhs, res);
         }
-        const int offset = (((plane * rows) + target) * rows) + source;
-        mma::store_matrix_sync(dots + offset, result, rows, mma::mem_row_major);
+        mma::store_matrix_sync(dots + (static_cast<sz>((pl * rows) + tgt) * rows) + src, res, rows,
+                               mma::mem_row_major);
     }
 }
-
 template <int Stride>
-__device__ __forceinline__ void invert_lower(const float (&lower)[rows][rows],
-                                             PreparedMatrices staged, PrepareWarp position) {
-    for (int index = (position.warp * 32) + position.lane; index < rows * rows; index += threads) {
-        if (index / rows < index % rows) {
-            staged.scores[(index / rows * Stride) + (index % rows)] = __float2bfloat16(0.0F);
-        }
-    }
+__device__ __forceinline__ void invert_lower(const float (&lower)[rows][rows], PreparedMatrices st,
+                                             PrepareWarp p) {
+    for (int i = (p.warp * 32) + p.lane; i < rows * rows; i += threads)
+        if (i / rows < i % rows)
+            st.scores[(i / rows * Stride) + (i % rows)] = __float2bfloat16(0.0F);
     __syncthreads();
-    for (int column = position.warp; column < rows; column += warps) {
-        float inverse = position.lane == column ? 1.0F : 0.0F;
-        for (int pivot = column; pivot < rows - 1; ++pivot) {
-            const float solved = __shfl_sync(0xffffffffU, inverse, pivot);
-            if (position.lane > pivot) {
-                inverse = fmaf(-lower[pivot][position.lane], solved, inverse);
-            }
+    for (int col = p.warp; col < rows; col += warps) {
+        float inv = p.lane == col ? 1.0F : 0.0F;
+        for (int piv = col; piv < rows - 1; ++piv) {
+            const float solved = __shfl_sync(0xffffffffU, inv, piv);
+            if (p.lane > piv)
+                inv = fmaf(-lower[piv][p.lane], solved, inv);
         }
-        staged.inverse[(position.lane * Stride) + column] = __float2bfloat16(inverse);
+        st.inverse[(p.lane * Stride) + col] = __float2bfloat16(inv);
     }
 }
-
-template <typename S, int SharedHeads>
-__device__ __forceinline__ void prepare_segment(int count, const Bf16* convolved,
-                                                const float2* gates, Matrices* matrices) {
+template <typename S, int SH>
+__device__ __forceinline__ void prepare_segment(int count, const Bf16* conv, const float2* gates,
+                                                Matrices* mats) {
     const int first = static_cast<int>(blockIdx.y * rows);
-    if (first >= count) {
+    if (first >= count)
         return;
-    }
-    __shared__ alignas(32) Bf16 qk[2 * rows * key_stride];
+    __shared__ alignas(32) Bf16 qk[2 * rows * KS];
     __shared__ alignas(32) float dots[2 * rows * rows];
-    __shared__ float lower[SharedHeads][rows][rows];
-    __shared__ float decay[SharedHeads][rows];
-    __shared__ float beta[SharedHeads][rows];
-    const int first_head = blockIdx.x * SharedHeads;
+    __shared__ float lower[SH][rows][rows];
+    __shared__ float decay[SH][rows];
+    __shared__ float beta[SH][rows];
+    const int fh = blockIdx.x * SH;
     const int valid = min(count - first, rows);
-    const int thread = static_cast<int>(threadIdx.x);
-    const int warp = thread / 32;
+    const int warp = static_cast<int>(threadIdx.x) / 32;
     const auto lane = threadIdx.x % 32;
-    auto* chunk = matrices + blockIdx.y * S::value_heads + first_head;
-
-    stage_qk<S, threads * SharedHeads>(qk, convolved, {first, valid}, first_head / S::heads_per_qk);
-    if (warp < SharedHeads) {
-        const auto gate = lane < static_cast<unsigned>(valid)
-                              ? gates[(first + lane) * S::value_heads + first_head + warp]
-                              : make_float2(1.0F, 0.0F);
-        decay[warp][lane] = gate.x;
-        beta[warp][lane] = gate.y;
-        chunk[warp].beta[lane] = gate.y;
+    auto* chunk = mats + blockIdx.y * S::value_heads + fh;
+    stage_qk<S, threads * SH>(qk, conv, {first, valid}, fh / S::heads_per_qk);
+    if (warp < SH) {
+        const auto g = lane < static_cast<unsigned>(valid)
+                           ? gates[(first + lane) * S::value_heads + fh + warp]
+                           : make_float2(1.0F, 0.0F);
+        decay[warp][lane] = g.x;
+        beta[warp][lane] = g.y;
+        chunk[warp].beta[lane] = g.y;
     }
     __syncthreads();
-
-    segment_qk_dots<SharedHeads>(qk, dots, warp);
+    segment_qk_dots<SH>(qk, dots, warp);
     __syncthreads();
-
-    constexpr bool grouped = SharedHeads > 1;
-    constexpr int stride = rows + (grouped ? 2 : 0);
-    constexpr int plane_size = rows * stride;
-    static_assert(2 * SharedHeads * plane_size <= 2 * rows * key_stride);
-
-    if (warp < SharedHeads) {
-        auto& matrix = chunk[warp];
-        auto* scores = grouped ? qk + (static_cast<std::size_t>(warp) * plane_size) : matrix.scores;
-        float product = 1.0F;
-        for (int source = static_cast<int>(lane); source >= 0; --source) {
-            const auto index = (lane * rows) + static_cast<unsigned>(source);
-            lower[warp][source][lane] =
-                source < static_cast<int>(lane)
-                    ? product * beta[warp][lane] * dots[(rows * rows) + index]
-                    : 0.0F;
-            scores[(lane * stride) + source] = __float2bfloat16(product * dots[index]);
-            if (lane == rows - 1) {
-                matrix.tail[source] = product;
-            }
-            product *= decay[warp][source];
+    constexpr bool grp = SH > 1;
+    constexpr int stride = rows + (grp ? 2 : 0);
+    constexpr int psz = rows * stride;
+    static_assert(2 * SH * psz <= 2 * rows * KS);
+    if (warp < SH) {
+        auto& m = chunk[warp];
+        auto* sc = grp ? qk + (static_cast<sz>(warp) * psz) : m.scores;
+        float prod = 1.0F;
+        for (int src = static_cast<int>(lane); src >= 0; --src) {
+            const auto idx = (lane * rows) + static_cast<unsigned>(src);
+            lower[warp][src][lane] = src < static_cast<int>(lane)
+                                         ? prod * beta[warp][lane] * dots[(rows * rows) + idx]
+                                         : 0.0F;
+            sc[(lane * stride) + src] = __float2bfloat16(prod * dots[idx]);
+            if (lane == rows - 1)
+                m.tail[src] = prod;
+            prod *= decay[warp][src];
         }
-        matrix.initial[lane] = product;
+        m.initial[lane] = prod;
     }
-    const int value_head = grouped ? warp / warps : 0;
-    const int head_warp = warp % warps;
-    auto& matrix = chunk[value_head];
-    PreparedMatrices staged{matrix.inverse, matrix.scores};
-    if constexpr (grouped) {
-        const auto head = static_cast<std::size_t>(value_head);
-        staged = {qk + ((SharedHeads + head) * plane_size), qk + (head * plane_size)};
+    const int vh = grp ? warp / warps : 0;
+    const int hw = warp % warps;
+    auto& m = chunk[vh];
+    PreparedMatrices st{m.inverse, m.scores};
+    if constexpr (grp) {
+        const auto h = static_cast<sz>(vh);
+        st = {qk + ((SH + h) * psz), qk + (h * psz)};
     }
-    invert_lower<stride>(lower[value_head], staged, {head_warp, static_cast<int>(lane)});
-    if constexpr (grouped) {
-        store_grouped_matrices<stride>(matrix, staged, (head_warp * 32) + static_cast<int>(lane));
-    }
+    invert_lower<stride>(lower[vh], st, {hw, static_cast<int>(lane)});
+    if constexpr (grp)
+        store_grouped_matrices<stride>(m, st, (hw * 32) + static_cast<int>(lane));
 }
-
-template <typename S = GdnFull, int SharedHeads = 1>
-__global__ void prepare(int count, const Bf16* convolved, const float2* gates, Matrices* matrices) {
-    prepare_segment<S, SharedHeads>(count, convolved, gates, matrices);
+template <typename S = GdnFull, int SH = 1>
+__global__ void prepare(int count, const Bf16* conv, const float2* gates, Matrices* mats) {
+    prepare_segment<S, SH>(count, conv, gates, mats);
 }
-
 template <typename S = GdnFull>
-__global__ void prepare_segments(const __grid_constant__ Segments segments) {
-    const auto& segment = segments.values[blockIdx.z];
-    prepare_segment<S, S::heads_per_qk>(segment.count, segment.convolved, segment.gates,
-                                        segment.matrices);
+__global__ void prepare_segments(const __grid_constant__ Segments segs) {
+    const auto& s = segs.values[blockIdx.z];
+    prepare_segment<S, S::heads_per_qk>(s.count, s.convolved, s.gates, s.matrices);
 }
-
 namespace warp_mma {
-
-constexpr int columns = 8;
+constexpr int C = 8;
 constexpr int block_warps = 8;
 constexpr int block_threads = block_warps * 32;
-constexpr int matrix_stride = rows + vector_elements;
-
+constexpr int MS = rows + VE;
+constexpr int KT = D / tile;
+constexpr int vsw = 4;
 using Pair = __nv_bfloat162;
-
 struct OperandA {
-    unsigned int fragments[4];
+    unsigned int f[4];
 };
-
 struct OperandB {
-    unsigned int fragments[2];
+    unsigned int f[2];
 };
-
 struct Result {
-    float fragments[4]{};
+    float f[4]{};
 };
-
-template <bool Transpose, int Stride>
-__device__ __forceinline__ OperandA load_a(const Bf16* data, int lane) {
-    const int matrix = lane / 8;
-    const int row = (lane % 8) + (8 * (Transpose ? matrix / 2 : matrix % 2));
-    const int column = 8 * (Transpose ? matrix % 2 : matrix / 2);
-    const int offset = (row * Stride) + column;
-    const auto address = static_cast<unsigned int>(__cvta_generic_to_shared(data + offset));
-    OperandA operand{};
-    auto& frag = operand.fragments;
-    if constexpr (Transpose) {
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
-                     : "r"(address));
-    } else {
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
-                     : "r"(address));
-    }
-    return operand;
-}
-
-__device__ __forceinline__ OperandB load_b(const Bf16* data, int lane) {
-    const int offset = (lane % 16) * columns;
-    const auto address = static_cast<unsigned int>(__cvta_generic_to_shared(data + offset));
-    OperandB operand{};
-    auto& frag = operand.fragments;
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-                 : "=r"(frag[0]), "=r"(frag[1])
-                 : "r"(address));
-    return operand;
-}
-
-__device__ __forceinline__ void accumulate(Result& result, OperandA lhs, OperandB rhs) {
-    auto& frag = result.fragments;
-    const auto& first = lhs.fragments;
-    const auto& second = rhs.fragments;
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(frag[0]), "+f"(frag[1]), "+f"(frag[2]), "+f"(frag[3])
-                 : "r"(first[0]), "r"(first[1]), "r"(first[2]), "r"(first[3]), "r"(second[0]),
-                   "r"(second[1]));
-}
-
-constexpr int key_tiles = dimension / tile;
-
-__device__ __forceinline__ int result_row(int lane, int element) {
-    return (lane / 4) + ((element / 2) * 8);
-}
-
-__device__ __forceinline__ int result_column(int lane, int element) {
-    return ((lane % 4) * 2) + (element % 2);
-}
-
-__device__ __forceinline__ void store_bf16(Bf16* destination, Result result, int lane) {
-    const int column = result_column(lane, 0);
-#pragma unroll
-    for (int element = 0; element < 4; element += 2) {
-        const int offset = (result_row(lane, element) * columns) + column;
-        auto* pair = reinterpret_cast<__nv_bfloat162*>(destination + offset);
-        *pair = __floats2bfloat162_rn(result.fragments[element], result.fragments[element + 1]);
-    }
-}
-
 struct Stage {
-    alignas(32) Bf16 qk[2 * rows * key_stride];
-    alignas(32) Bf16 inverse[rows * matrix_stride];
-    alignas(32) Bf16 scores[rows * matrix_stride];
-    float initial[rows];
-    float tail[rows];
-    float beta[rows];
+    alignas(32) Bf16 qk[2 * rows * KS];
+    alignas(32) Bf16 inverse[rows * MS];
+    alignas(32) Bf16 scores[rows * MS];
+    float initial[rows], tail[rows], beta[rows];
 };
-__device__ __forceinline__ void project(const Stage& stage, const Bf16* state, int lane,
-                                        Result (&projection)[2 * time_tiles]) {
-#pragma unroll
-    for (int key = 0; key < key_tiles; ++key) {
-        const auto rhs = load_b(state + (static_cast<std::size_t>(key) * tile * columns), lane);
-#pragma unroll
-        for (int task = 0; task < 2 * time_tiles; ++task) {
-            const int offset = (task * tile * key_stride) + (key * tile);
-            const auto lhs = load_a<false, key_stride>(stage.qk + offset, lane);
-            accumulate(projection[task], lhs, rhs);
-        }
-    }
-}
-
-struct SolveInputs {
-    const Bf16* matrix;
-    const Bf16* operand;
-};
-
-__device__ __forceinline__ void solve(SolveInputs inputs, int lane, Result (&result)[time_tiles]) {
-#pragma unroll
-    for (int step = 0; step < time_tiles; ++step) {
-        const auto rhs =
-            load_b(inputs.operand + (static_cast<std::size_t>(step) * tile * columns), lane);
-#pragma unroll
-        for (int task = step; task < time_tiles; ++task) {
-            const int offset = (task * tile * matrix_stride) + (step * tile);
-            const auto lhs = load_a<false, matrix_stride>(inputs.matrix + offset, lane);
-            accumulate(result[task], lhs, rhs);
-        }
-    }
-}
-
-constexpr int value_stage_warps = 4;
-
 struct PipelinedStage : Stage {
-    alignas(32) Bf16 values[rows * value_stage_warps * columns];
-    alignas(32) Bf16 scaled[rows * key_stride];
+    alignas(32) Bf16 values[rows * vsw * C];
+    alignas(32) Bf16 scaled[rows * KS];
 };
-
+struct SolveInputs {
+    const Bf16 *matrix, *operand;
+};
 struct ChunkPlacement {
     ChunkRows range;
-    int head;
-    int first_feature;
+    int head, first_feature;
 };
-
-__device__ __forceinline__ void copy_async(Bf16* target, const Bf16* source, int bytes) {
-    const auto address = static_cast<unsigned int>(__cvta_generic_to_shared(target));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(address), "l"(source),
-                 "r"(bytes)
+struct StateUpdate {
+    const Bf16 *scaled_keys, *corrections;
+    float retention;
+};
+constexpr int dynamic_bytes = 2 * sizeof(Stage);
+constexpr int two_frame_bytes = 2 * sizeof(PipelinedStage);
+template <bool Trans, int Stride>
+__device__ __forceinline__ OperandA load_a(const Bf16* data, int lane) {
+    const int mat = lane / 8;
+    const int row = (lane % 8) + (8 * (Trans ? mat / 2 : mat % 2));
+    const int col = 8 * (Trans ? mat % 2 : mat / 2);
+    const auto addr = static_cast<unsigned>(
+        __cvta_generic_to_shared(data + (static_cast<sz>(row) * Stride) + col));
+    OperandA op{};
+    auto& f = op.f;
+    if constexpr (Trans)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
+                     : "r"(addr));
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
+                     : "r"(addr));
+    return op;
+}
+__device__ __forceinline__ OperandB load_b(const Bf16* data, int lane) {
+    const auto addr =
+        static_cast<unsigned>(__cvta_generic_to_shared(data + (static_cast<sz>(lane % 16) * C)));
+    OperandB op{};
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(op.f[0]), "=r"(op.f[1])
+                 : "r"(addr));
+    return op;
+}
+__device__ __forceinline__ void accumulate(Result& r, OperandA a, OperandB b) {
+    auto& f = r.f;
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
+                 : "r"(a.f[0]), "r"(a.f[1]), "r"(a.f[2]), "r"(a.f[3]), "r"(b.f[0]), "r"(b.f[1]));
+}
+__device__ __forceinline__ int rrow(int lane, int e) {
+    return (lane / 4) + ((e / 2) * 8);
+}
+__device__ __forceinline__ int rcol(int lane, int e) {
+    return ((lane % 4) * 2) + (e % 2);
+}
+__device__ __forceinline__ void store_bf16(Bf16* dst, Result r, int lane) {
+    const int col = rcol(lane, 0);
+#pragma unroll
+    for (int e = 0; e < 4; e += 2)
+        *reinterpret_cast<Pair*>(dst + (static_cast<sz>(rrow(lane, e)) * C) + col) =
+            __floats2bfloat162_rn(r.f[e], r.f[e + 1]);
+}
+__device__ __forceinline__ void project(const Stage& st, const Bf16* state, int lane,
+                                        Result (&proj)[2 * T]) {
+#pragma unroll
+    for (int k = 0; k < KT; ++k) {
+        const auto rhs = load_b(state + (static_cast<sz>(k) * tile * C), lane);
+#pragma unroll
+        for (int t = 0; t < 2 * T; ++t)
+            accumulate(proj[t],
+                       load_a<false, KS>(st.qk + (static_cast<sz>(t) * tile * KS) +
+                                             (static_cast<sz>(k) * tile),
+                                         lane),
+                       rhs);
+    }
+}
+__device__ __forceinline__ void solve(SolveInputs in, int lane, Result (&res)[T]) {
+#pragma unroll
+    for (int s = 0; s < T; ++s) {
+        const auto rhs = load_b(in.operand + (static_cast<sz>(s) * tile * C), lane);
+#pragma unroll
+        for (int t = s; t < T; ++t)
+            accumulate(res[t],
+                       load_a<false, MS>(in.matrix + (static_cast<sz>(t) * tile * MS) +
+                                             (static_cast<sz>(s) * tile),
+                                         lane),
+                       rhs);
+    }
+}
+__device__ __forceinline__ void copy_async(Bf16* dst, const Bf16* src, int bytes) {
+    const auto addr = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(addr), "l"(src), "r"(bytes)
                  : "memory");
 }
-
-template <typename S, int BlockWarps, typename Frame>
-__device__ __forceinline__ void prefetch(Frame& target, const Matrices& matrix,
-                                         const Bf16* convolved, ChunkPlacement placement,
-                                         int thread) {
-    constexpr int vectors_per_row = dimension / vector_elements;
-    for (int vector = thread; vector < 2 * rows * vectors_per_row; vector += BlockWarps * 32) {
-        const int row = vector / vectors_per_row;
-        const int position = row % rows;
-        const int column = vector % vectors_per_row * vector_elements;
-        const int plane = row / rows;
-        const int feature =
-            plane * S::qk_width + placement.head / S::heads_per_qk * dimension + column;
-        const auto offset = static_cast<std::size_t>(placement.range.first) +
-                            min(position, placement.range.valid - 1);
-        const auto* source = convolved + offset * S::qkv_width + feature;
-        copy_async(target.qk + row * key_stride + column, source,
-                   position < placement.range.valid ? sizeof(uint4) : 0);
+template <typename S, int BW, typename Frame>
+__device__ __forceinline__ void prefetch(Frame& dst, const Matrices& mat, const Bf16* conv,
+                                         ChunkPlacement p, int thr) {
+    constexpr int vpr = D / VE;
+    for (int v = thr; v < 2 * rows * vpr; v += BW * 32) {
+        const int row = v / vpr;
+        const int pos = row % rows;
+        const int col = (v % vpr) * VE;
+        const int feat = (row / rows) * S::qk_width + p.head / S::heads_per_qk * D + col;
+        const auto off = static_cast<sz>(p.range.first) + min(pos, p.range.valid - 1);
+        copy_async(dst.qk + row * KS + col, conv + off * S::qkv_width + feat,
+                   pos < p.range.valid ? sizeof(uint4) : 0);
     }
     if constexpr (std::is_same_v<Frame, PipelinedStage>) {
-        static_assert(BlockWarps == value_stage_warps);
-        constexpr int width = BlockWarps * columns;
-        constexpr int vectors = width / vector_elements;
-        static_assert(rows * vectors == BlockWarps * 32);
-        const int position = thread / vectors;
-        const int component = thread % vectors * vector_elements;
-        const auto offset = static_cast<std::size_t>(placement.range.first) +
-                            min(position, placement.range.valid - 1);
-        const auto* source = convolved + offset * S::qkv_width + 2 * S::qk_width +
-                             placement.first_feature + component;
-        copy_async(target.values + position * width + component, source,
-                   position < placement.range.valid ? sizeof(uint4) : 0);
+        static_assert(BW == vsw);
+        constexpr int w = BW * C;
+        constexpr int vecs = w / VE;
+        static_assert(rows * vecs == BW * 32);
+        const int pos = thr / vecs;
+        const int comp = (thr % vecs) * VE;
+        const auto off = static_cast<sz>(p.range.first) + min(pos, p.range.valid - 1);
+        copy_async(dst.values + pos * w + comp,
+                   conv + off * S::qkv_width + 2 * S::qk_width + p.first_feature + comp,
+                   pos < p.range.valid ? sizeof(uint4) : 0);
     }
-    for (int index = thread * vector_elements; index < rows * rows;
-         index += BlockWarps * 32 * vector_elements) {
-        const int offset = (index / rows * matrix_stride) + (index % rows);
-        copy_async(target.inverse + offset, matrix.inverse + index, sizeof(uint4));
-        copy_async(target.scores + offset, matrix.scores + index, sizeof(uint4));
+    for (int i = thr * VE; i < rows * rows; i += BW * 32 * VE) {
+        const int off = (i / rows * MS) + (i % rows);
+        copy_async(dst.inverse + off, mat.inverse + i, sizeof(uint4));
+        copy_async(dst.scores + off, mat.scores + i, sizeof(uint4));
     }
-    if (thread < rows) {
-        target.initial[thread] = matrix.initial[thread];
-        target.tail[thread] = matrix.tail[thread];
-        target.beta[thread] = matrix.beta[thread];
+    if (thr < rows) {
+        dst.initial[thr] = mat.initial[thr];
+        dst.tail[thr] = mat.tail[thr];
+        dst.beta[thr] = mat.beta[thr];
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
-
-constexpr int dynamic_bytes = 2 * sizeof(Stage);
-constexpr int two_frame_bytes = 2 * sizeof(PipelinedStage);
-
-__device__ __forceinline__ float2 unpack_pair(const Bf16* source) {
-    const auto bits = *reinterpret_cast<const unsigned int*>(source);
-    const auto low = __ushort_as_bfloat16(static_cast<unsigned short>(bits));
-    const auto high = __ushort_as_bfloat16(static_cast<unsigned short>(bits >> 16));
-    return {__bfloat162float(low), __bfloat162float(high)};
+__device__ __forceinline__ float2 unpack_pair(const Bf16* src) {
+    const auto bits = *reinterpret_cast<const unsigned*>(src);
+    return {
+        __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(bits))),
+        __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(bits >> 16))),
+    };
 }
-
-template <bool Grouped, int BlockWarps>
-__device__ __forceinline__ void scale_keys(const Stage& stage, Bf16* scaled_keys, int thread) {
-    constexpr int elements = Grouped ? 2 : 1;
-    for (int index = elements * thread; index < rows * dimension;
-         index += elements * BlockWarps * 32) {
-        const int position = index / dimension;
-        const int offset = (position * key_stride) + (index % dimension);
-        const auto* key = &stage.qk[(rows * key_stride) + offset];
-        const float tail = stage.tail[position];
-        if constexpr (Grouped) {
-            const auto keys = unpack_pair(key);
-            *reinterpret_cast<Pair*>(scaled_keys + offset) =
-                __floats2bfloat162_rn(tail * keys.x, tail * keys.y);
+template <bool Grp, int BW>
+__device__ __forceinline__ void scale_keys(const Stage& st, Bf16* sk, int thr) {
+    constexpr int el = Grp ? 2 : 1;
+    for (int i = el * thr; i < rows * D; i += el * BW * 32) {
+        const int pos = i / D;
+        const int off = (pos * KS) + (i % D);
+        const auto* key = &st.qk[(rows * KS) + off];
+        const float tail = st.tail[pos];
+        if constexpr (Grp) {
+            const auto k = unpack_pair(key);
+            *reinterpret_cast<Pair*>(sk + off) = __floats2bfloat162_rn(tail * k.x, tail * k.y);
         } else {
-            scaled_keys[offset] = __float2bfloat16(tail * __bfloat162float(*key));
+            sk[off] = __float2bfloat16(tail * __bfloat162float(*key));
         }
     }
 }
-
-template <typename S, int BlockWarps>
-__device__ __forceinline__ void stage_tiles(int count, int head, int first_feature,
-                                            const Bf16* convolved, const Matrices* matrices,
-                                            PipelinedStage* frames) {
-    constexpr int producer_threads = BlockWarps * 32;
-    const int thread = threadIdx.x - producer_threads;
-    const int chunks = (count + rows - 1) / rows;
-    for (int chunk = 0; chunk < chunks; ++chunk) {
-        const int first = chunk * rows;
-        auto& frame = frames[chunk % 2];
-        prefetch<S, BlockWarps>(frame, matrices[chunk * S::value_heads + head], convolved,
-                                {{first, min(count - first, rows)}, head, first_feature}, thread);
-        asm volatile("cp.async.wait_group 0; bar.sync 1, %0;" ::"n"(producer_threads) : "memory");
-        scale_keys<true, BlockWarps>(frame, frame.scaled, thread);
+template <typename S, int BW>
+__device__ __forceinline__ void stage_tiles(int count, int head, int ff, const Bf16* conv,
+                                            const Matrices* mats, PipelinedStage* frames) {
+    constexpr int pt = BW * 32;
+    const int thr = threadIdx.x - pt;
+    for (int ch = 0; ch < (count + rows - 1) / rows; ++ch) {
+        const int first = ch * rows;
+        auto& f = frames[ch % 2];
+        prefetch<S, BW>(f, mats[ch * S::value_heads + head], conv,
+                        {{first, min(count - first, rows)}, head, ff}, thr);
+        asm volatile("cp.async.wait_group 0; bar.sync 1, %0;" ::"n"(pt) : "memory");
+        scale_keys<true, BW>(f, f.scaled, thr);
         asm volatile("bar.sync 2;" ::: "memory");
     }
 }
-
-template <typename S, bool Grouped, typename Frame>
-__device__ __forceinline__ void write_residual(const Frame& stage, const Bf16* convolved,
-                                               const Result (&projection)[2 * time_tiles],
-                                               ChunkRows range, int feature, int lane, Bf16* work) {
-    constexpr int elements = Grouped ? 2 : 1;
+template <typename S, bool Grp, typename Frame>
+__device__ __forceinline__ void write_residual(const Frame& st, const Bf16* conv,
+                                               const Result (&proj)[2 * T], ChunkRows rng, int feat,
+                                               int lane, Bf16* work) {
 #pragma unroll
-    for (int task = 0; task < time_tiles; ++task) {
-        Result residual;
+    for (int task = 0; task < T; ++task) {
+        Result res;
 #pragma unroll
-        for (int element = 0; element < 4; element += elements) {
-            const int position = (task * tile) + result_row(lane, element);
-            if (position < range.valid) {
-                const int token = range.first + position;
-                const auto* target = convolved + static_cast<std::size_t>(token) * S::qkv_width +
-                                     2 * S::qk_width + feature + result_column(lane, element);
-                if constexpr (std::is_same_v<Frame, PipelinedStage>) {
-                    constexpr int width = value_stage_warps * columns;
-                    target = stage.values + position * width + (threadIdx.x / 32) * columns +
-                             result_column(lane, element);
-                }
-                const float beta = stage.beta[position];
-                const float initial = stage.initial[position];
-                const auto& projected = projection[time_tiles + task];
-                if constexpr (Grouped) {
-                    const auto value = unpack_pair(target);
-                    residual.fragments[element] =
-                        beta * (value.x - (initial * projected.fragments[element]));
-                    residual.fragments[element + 1] =
-                        beta * (value.y - (initial * projected.fragments[element + 1]));
-                } else {
-                    residual.fragments[element] =
-                        beta * (__bfloat162float(*target) - initial * projected.fragments[element]);
-                }
+        for (int e = 0; e < 4; e += Grp ? 2 : 1) {
+            const int pos = (task * tile) + rrow(lane, e);
+            if (pos >= rng.valid)
+                continue;
+            const auto* tgt = conv + (static_cast<sz>(rng.first) + pos) * S::qkv_width +
+                              2 * S::qk_width + feat + rcol(lane, e);
+            if constexpr (std::is_same_v<Frame, PipelinedStage>)
+                tgt = st.values + pos * (vsw * C) + (threadIdx.x / 32) * C + rcol(lane, e);
+            const float b = st.beta[pos];
+            const float init = st.initial[pos];
+            const auto& p = proj[T + task];
+            if constexpr (Grp) {
+                const auto v = unpack_pair(tgt);
+                res.f[e] = b * (v.x - (init * p.f[e]));
+                res.f[e + 1] = b * (v.y - (init * p.f[e + 1]));
+            } else {
+                res.f[e] = b * (__bfloat162float(*tgt) - init * p.f[e]);
             }
         }
-        store_bf16(work + (static_cast<std::size_t>(task) * tile * columns), residual, lane);
+        store_bf16(work + (static_cast<sz>(task) * tile * C), res, lane);
     }
 }
-
-template <typename S, bool Grouped>
-__device__ __forceinline__ void
-write_observable(const Stage& stage, const Bf16* work, const Result (&projection)[2 * time_tiles],
-                 ChunkRows range, int feature, int lane, Bf16* observable) {
-    Result output[time_tiles];
-    solve({stage.scores, work}, lane, output);
+template <typename S, bool Grp>
+__device__ __forceinline__ void write_observable(const Stage& st, const Bf16* work,
+                                                 const Result (&proj)[2 * T], ChunkRows rng,
+                                                 int feat, int lane, Bf16* obs) {
+    Result out[T];
+    solve({st.scores, work}, lane, out);
 #pragma unroll
-    for (int task = 0; task < time_tiles; ++task) {
+    for (int task = 0; task < T; ++task) {
 #pragma unroll
-        for (int element = 0; element < 4; element += Grouped ? 2 : 1) {
-            const int position = (task * tile) + result_row(lane, element);
-            if (position < range.valid) {
-                constexpr float query_scale = 0.08838834764831845F;
-                const float first_value =
-                    fmaf(stage.initial[position], projection[task].fragments[element],
-                         output[task].fragments[element]);
-                const auto token = static_cast<std::size_t>(range.first) + position;
-                auto* target =
-                    observable + token * S::value_width + feature + result_column(lane, element);
-                if constexpr (Grouped) {
-                    const float second_value =
-                        fmaf(stage.initial[position], projection[task].fragments[element + 1],
-                             output[task].fragments[element + 1]);
-                    *reinterpret_cast<Pair*>(target) = __floats2bfloat162_rn(
-                        query_scale * first_value, query_scale * second_value);
-                } else {
-                    *target = __float2bfloat16(query_scale * first_value);
-                }
+        for (int e = 0; e < 4; e += Grp ? 2 : 1) {
+            const int pos = (task * tile) + rrow(lane, e);
+            if (pos >= rng.valid)
+                continue;
+            constexpr float qs = 0.08838834764831845F;
+            const float v0 = fmaf(st.initial[pos], proj[task].f[e], out[task].f[e]);
+            auto* dst =
+                obs + (static_cast<sz>(rng.first) + pos) * S::value_width + feat + rcol(lane, e);
+            if constexpr (Grp) {
+                const float v1 = fmaf(st.initial[pos], proj[task].f[e + 1], out[task].f[e + 1]);
+                *reinterpret_cast<Pair*>(dst) = __floats2bfloat162_rn(qs * v0, qs * v1);
+            } else {
+                *dst = __float2bfloat16(qs * v0);
             }
         }
     }
 }
-
-struct StateUpdate {
-    const Bf16* scaled_keys;
-    const Bf16* corrections;
-    float retention;
-};
-
-__device__ __forceinline__ void advance_state(StateUpdate update, int lane,
-                                              Result (&accumulator)[key_tiles]) {
+__device__ __forceinline__ void advance_state(StateUpdate u, int lane, Result (&acc)[KT]) {
 #pragma unroll
-    for (auto& result : accumulator) {
+    for (auto& r : acc) {
 #pragma unroll
-        for (auto& value : result.fragments) {
-            value *= update.retention;
-        }
+        for (auto& v : r.f)
+            v *= u.retention;
     }
 #pragma unroll
-    for (int step = 0; step < time_tiles; ++step) {
-        const auto rhs =
-            load_b(update.corrections + (static_cast<std::size_t>(step) * tile * columns), lane);
+    for (int s = 0; s < T; ++s) {
+        const auto rhs = load_b(u.corrections + (static_cast<sz>(s) * tile * C), lane);
 #pragma unroll
-        for (int key = 0; key < key_tiles; ++key) {
-            const int offset = (step * tile * key_stride) + (key * tile);
-            const auto lhs = load_a<true, key_stride>(update.scaled_keys + offset, lane);
-            accumulate(accumulator[key], lhs, rhs);
-        }
+        for (int k = 0; k < KT; ++k)
+            accumulate(acc[k],
+                       load_a<true, KS>(u.scaled_keys + (static_cast<sz>(s) * tile * KS) +
+                                            (static_cast<sz>(k) * tile),
+                                        lane),
+                       rhs);
     }
 }
-
-__device__ __forceinline__ void store_carry(float* target, int lane,
-                                            const Result (&accumulator)[key_tiles]) {
+__device__ __forceinline__ void store_carry(float* dst, int lane, const Result (&acc)[KT]) {
 #pragma unroll
-    for (int key = 0; key < key_tiles; ++key) {
+    for (int k = 0; k < KT; ++k) {
 #pragma unroll
-        for (int element = 0; element < 4; ++element) {
-            target[(result_column(lane, element) * dimension) + (key * tile) +
-                   result_row(lane, element)] = accumulator[key].fragments[element];
-        }
+        for (int e = 0; e < 4; ++e)
+            dst[(rcol(lane, e) * D) + (k * tile) + rrow(lane, e)] = acc[k].f[e];
     }
 }
-
-__device__ __forceinline__ void store_checkpoints(const gdn_prefill::Checkpoints& checkpoints,
-                                                  int& next, int last, int feature, int lane,
-                                                  const Result (&accumulator)[key_tiles]) {
-    while (next < checkpoints.count && checkpoints.values[next].rows <= last) {
-        store_carry(checkpoints.values[next].state.recurrent +
-                        (static_cast<std::size_t>(feature) * dimension),
-                    lane, accumulator);
-        ++next;
-    }
+__device__ __forceinline__ void store_checkpoints(const gdn_prefill::Checkpoints& cp, int& next,
+                                                  int last, int feat, int lane,
+                                                  const Result (&acc)[KT]) {
+    while (next < cp.count && cp.values[next].rows <= last)
+        store_carry(cp.values[next++].state.recurrent + (static_cast<sz>(feat) * D), lane, acc);
 }
-
-template <typename S, bool Grouped, int BlockWarps, typename Frame>
-__device__ __forceinline__ void wait_and_prefetch(Frame* frames, Bf16* scaled_keys, int count,
-                                                  ChunkPlacement placement, const Bf16* convolved,
-                                                  const Matrices* matrices) {
+template <typename S, bool Grp, int BW, typename Frame>
+__device__ __forceinline__ void wait_and_prefetch(Frame* frames, Bf16* sk, int count,
+                                                  ChunkPlacement p, const Bf16* conv,
+                                                  const Matrices* mats) {
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
-    const int chunk = placement.range.first / rows;
-    const int next = placement.range.first + rows;
-    if (next < count) {
-        prefetch<S, BlockWarps>(
-            frames[(chunk + 1) % 2], matrices[(chunk + 1) * S::value_heads + placement.head],
-            convolved, {{next, min(count - next, rows)}, placement.head, placement.first_feature},
-            static_cast<int>(threadIdx.x));
-    }
-    scale_keys<Grouped, BlockWarps>(frames[chunk % 2], scaled_keys, static_cast<int>(threadIdx.x));
+    const int ch = p.range.first / rows;
+    if (const int nxt = p.range.first + rows; nxt < count)
+        prefetch<S, BW>(frames[(ch + 1) % 2], mats[(ch + 1) * S::value_heads + p.head], conv,
+                        {{nxt, min(count - nxt, rows)}, p.head, p.first_feature},
+                        static_cast<int>(threadIdx.x));
+    scale_keys<Grp, BW>(frames[ch % 2], sk, static_cast<int>(threadIdx.x));
 }
-
-__device__ __forceinline__ void
-store_state_tiles(Bf16* state, int lane, const Result (&accumulator)[key_tiles], bool next_tile) {
-    if (!next_tile) {
-        return;
-    }
+__device__ __forceinline__ void load_carry(const float* carry, int lane, Bf16* state,
+                                           Result (&acc)[KT]) {
 #pragma unroll
-    for (int key = 0; key < key_tiles; ++key) {
-        store_bf16(state + (static_cast<std::size_t>(key) * tile * columns), accumulator[key],
-                   lane);
+    for (int k = 0; k < KT; ++k) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            acc[k].f[e] = carry[(rcol(lane, e) * D) + (k * tile) + rrow(lane, e)];
+        store_bf16(state + (static_cast<sz>(k) * tile * C), acc[k], lane);
     }
 }
-
-template <typename S, bool Grouped, int BlockWarps = block_warps, typename Frame = Stage,
-          bool Pipelined = false, bool Snapshot = false>
-__device__ __forceinline__ void
-recur_segment(int count, const Bf16* convolved, const Matrices* matrices, float* recurrent,
-              Bf16* observable, const gdn_prefill::Checkpoints* checkpoints = nullptr) {
+__device__ __forceinline__ void store_state_tiles(Bf16* state, int lane, const Result (&acc)[KT]) {
+#pragma unroll
+    for (int k = 0; k < KT; ++k)
+        store_bf16(state + (static_cast<sz>(k) * tile * C), acc[k], lane);
+}
+template <typename S, bool Grp, int BW = block_warps, typename Frame = Stage, bool Pipe = false,
+          bool Snap = false>
+__device__ __forceinline__ void recur_segment(int count, const Bf16* conv, const Matrices* mats,
+                                              float* rec, Bf16* obs,
+                                              const gdn_prefill::Checkpoints* cp = nullptr) {
     alignas(32) extern __shared__ unsigned char dynamic_frames[];
     auto* frames = reinterpret_cast<Frame*>(dynamic_frames);
-    __shared__ alignas(32) Bf16 scaled_keys[rows * key_stride];
-    __shared__ alignas(32) Bf16 states[BlockWarps][dimension * columns];
-    __shared__ alignas(32) Bf16 workspace[BlockWarps][rows * columns];
-    const int thread = static_cast<int>(threadIdx.x);
-    const int warp = thread / 32;
-    const int lane = thread % 32;
+    __shared__ alignas(32) Bf16 sk[rows * KS];
+    __shared__ alignas(32) Bf16 states[BW][D * C];
+    __shared__ alignas(32) Bf16 workspace[BW][rows * C];
+    const int thr = static_cast<int>(threadIdx.x);
+    const int warp = thr / 32;
+    const int lane = thr % 32;
     const int head = static_cast<int>(blockIdx.x);
-    const int first_feature = (head * dimension) + (blockIdx.y * BlockWarps * columns);
-    if constexpr (Pipelined) {
-        if (warp >= BlockWarps) {
-            stage_tiles<S, BlockWarps>(count, head, first_feature, convolved, matrices, frames);
+    const int ff = (head * D) + (blockIdx.y * BW * C);
+    if constexpr (Pipe) {
+        if (warp >= BW) {
+            stage_tiles<S, BW>(count, head, ff, conv, mats, frames);
             return;
         }
     } else {
-        prefetch<S, BlockWarps>(frames[0], matrices[head], convolved,
-                                {{0, min(count, rows)}, head, first_feature}, thread);
+        prefetch<S, BW>(frames[0], mats[head], conv, {{0, min(count, rows)}, head, ff}, thr);
     }
-    const int feature = first_feature + (warp * columns);
-    auto* carry = recurrent + (static_cast<std::size_t>(feature) * dimension);
+    const int feat = ff + (warp * C);
+    auto* carry = rec + (static_cast<sz>(feat) * D);
     auto* state = states[warp];
     auto* work = workspace[warp];
-    Result accumulator[key_tiles];
-    int next_checkpoint = 0;
-#pragma unroll
-    for (int key = 0; key < key_tiles; ++key) {
-#pragma unroll
-        for (int element = 0; element < 4; ++element) {
-            accumulator[key].fragments[element] = carry[(result_column(lane, element) * dimension) +
-                                                        (key * tile) + result_row(lane, element)];
-        }
-        store_bf16(state + key * tile * columns, accumulator[key], lane);
-    }
-
+    Result acc[KT];
+    int next_cp = 0;
+    load_carry(carry, lane, state, acc);
     for (int first = 0; first < count; first += rows) {
         const int valid = min(count - first, rows);
-        const int chunk = first / rows;
-        const auto& stage = frames[chunk % 2];
-        if constexpr (Pipelined) {
+        const auto& st = frames[(first / rows) % 2];
+        if constexpr (Pipe)
             asm volatile("bar.sync 2;" ::: "memory");
-        } else {
-            wait_and_prefetch<S, Grouped, BlockWarps>(frames, scaled_keys, count,
-                                                      {{first, valid}, head, first_feature},
-                                                      convolved, matrices);
-        }
-
-        Result projection[2 * time_tiles];
-        project(stage, state, lane, projection);
-        write_residual<S, Grouped>(stage, convolved, projection, {first, valid}, feature, lane,
-                                   work);
+        else
+            wait_and_prefetch<S, Grp, BW>(frames, sk, count, {{first, valid}, head, ff}, conv,
+                                          mats);
+        Result proj[2 * T];
+        project(st, state, lane, proj);
+        write_residual<S, Grp>(st, conv, proj, {first, valid}, feat, lane, work);
         __syncwarp();
-        Result correction[time_tiles];
-        solve({stage.inverse, work}, lane, correction);
+        Result corr[T];
+        solve({st.inverse, work}, lane, corr);
         __syncwarp();
 #pragma unroll
-        for (int task = 0; task < time_tiles; ++task) {
-            store_bf16(work + task * tile * columns, correction[task], lane);
-        }
+        for (int t = 0; t < T; ++t)
+            store_bf16(work + (static_cast<sz>(t) * tile * C), corr[t], lane);
         __syncwarp();
-
-        if (!Snapshot || observable) {
-            write_observable<S, Grouped>(stage, work, projection, {first, valid}, feature, lane,
-                                         observable);
-        }
-        if constexpr (Snapshot) {
-            store_checkpoints(*checkpoints, next_checkpoint, first + valid - 1, feature, lane,
-                              accumulator);
-        }
-        if constexpr (Pipelined) {
-            advance_state({stage.scaled, work, stage.initial[rows - 1]}, lane, accumulator);
+        if (!Snap || obs != nullptr)
+            write_observable<S, Grp>(st, work, proj, {first, valid}, feat, lane, obs);
+        if constexpr (Snap)
+            store_checkpoints(*cp, next_cp, first + valid - 1, feat, lane, acc);
+        if constexpr (Pipe) {
+            advance_state({st.scaled, work, st.initial[rows - 1]}, lane, acc);
         } else {
             __syncthreads();
-            advance_state({scaled_keys, work, stage.initial[rows - 1]}, lane, accumulator);
+            advance_state({sk, work, st.initial[rows - 1]}, lane, acc);
         }
-        if constexpr (Snapshot) {
-            store_checkpoints(*checkpoints, next_checkpoint, first + valid, feature, lane,
-                              accumulator);
-        }
-        store_state_tiles(state, lane, accumulator, first + rows < count);
+        if constexpr (Snap)
+            store_checkpoints(*cp, next_cp, first + valid, feat, lane, acc);
+        if (first + rows < count)
+            store_state_tiles(state, lane, acc);
     }
-    store_carry(carry, lane, accumulator);
+    store_carry(carry, lane, acc);
 }
-
-template <typename S = GdnFull, int BlockWarps = block_warps, bool Vector = false,
-          bool Pipelined = false>
-__global__ void recur_warp(int count, const Bf16* convolved, const Matrices* matrices,
-                           float* recurrent, Bf16* observable) {
-    using Frame = std::conditional_t<Pipelined, PipelinedStage, Stage>;
-    recur_segment<S, Vector, BlockWarps, Frame, Pipelined>(count, convolved, matrices, recurrent,
-                                                           observable);
+template <typename S = GdnFull, int BW = block_warps, bool Vec = false, bool Pipe = false>
+__global__ void recur_warp(int count, const Bf16* conv, const Matrices* mats, float* rec,
+                           Bf16* obs) {
+    using Frame = std::conditional_t<Pipe, PipelinedStage, Stage>;
+    recur_segment<S, Vec, BW, Frame, Pipe>(count, conv, mats, rec, obs);
 }
-
-template <typename S, int BlockWarps, bool Vector, bool Pipelined>
-__global__ void recur_warp_checkpoints(int count, const Bf16* convolved, const Matrices* matrices,
-                                       float* recurrent, Bf16* observable,
-                                       const __grid_constant__ gdn_prefill::Checkpoints points) {
-    using Frame = std::conditional_t<Pipelined, PipelinedStage, Stage>;
-    recur_segment<S, Vector, BlockWarps, Frame, Pipelined, true>(count, convolved, matrices,
-                                                                 recurrent, observable, &points);
+template <typename S, int BW, bool Vec, bool Pipe>
+__global__ void recur_warp_checkpoints(int count, const Bf16* conv, const Matrices* mats,
+                                       float* rec, Bf16* obs,
+                                       const __grid_constant__ gdn_prefill::Checkpoints pts) {
+    using Frame = std::conditional_t<Pipe, PipelinedStage, Stage>;
+    recur_segment<S, Vec, BW, Frame, Pipe, true>(count, conv, mats, rec, obs, &pts);
 }
-
 template <typename S = GdnFull>
 __global__ __launch_bounds__(block_threads,
-                             3) void recur_segments(const __grid_constant__ Segments segments) {
-    const auto& segment = segments.values[blockIdx.z];
-    recur_segment<S, true>(segment.count, segment.convolved, segment.matrices, segment.recurrent,
-                           segment.observable);
+                             3) void recur_segments(const __grid_constant__ Segments segs) {
+    const auto& s = segs.values[blockIdx.z];
+    recur_segment<S, true>(s.count, s.convolved, s.matrices, s.recurrent, s.observable);
 }
-
 template <typename S>
 __global__ __launch_bounds__(block_threads, 3) void recur_segment_checkpoints(
-    const __grid_constant__ Segments segments, const __grid_constant__ SegmentCheckpoints points) {
-    const auto& segment = segments.values[blockIdx.z];
+    const __grid_constant__ Segments segs, const __grid_constant__ SegmentCheckpoints pts) {
+    const auto& s = segs.values[blockIdx.z];
     recur_segment<S, true, block_warps, Stage, false, true>(
-        segment.count, segment.convolved, segment.matrices, segment.recurrent, segment.observable,
-        &points.values[blockIdx.z]);
-}
-
-}
-
-template <typename S = GdnFull> inline std::size_t scratch_bytes(int count) {
-    return static_cast<std::size_t>((count + rows - 1) / rows) * S::value_heads * sizeof(Matrices);
+        s.count, s.convolved, s.matrices, s.recurrent, s.observable, &pts.values[blockIdx.z]);
 }
 }
-
-template <typename S> bool eligible(int count, const void* scratch, std::size_t bytes) {
+template <typename S = GdnFull> inline sz scratch_bytes(int count) {
+    return static_cast<sz>((count + rows - 1) / rows) * S::value_heads * sizeof(Matrices);
+}
+}
+template <typename S> bool eligible(int count, const void* scratch, sz bytes) {
     return count >= min_count && scratch && bytes >= scratch_bytes<S>(count) &&
            reinterpret_cast<std::uintptr_t>(scratch) % alignof(Matrices) == 0;
 }
-
-template <typename S, bool Grouped, bool Pipelined = false>
-static Launch recurrence_launch(bool checkpoints) {
-    constexpr bool local = std::is_same_v<S, GdnLocal>;
-    constexpr int warps = Grouped || !local ? warp_mma::block_warps : 4;
-    constexpr int heads = Grouped || Pipelined ? S::heads_per_qk : 1;
-    const void* prepare_kernel = nullptr;
-    const void* recurrent = nullptr;
-    if constexpr (Grouped) {
-        prepare_kernel = reinterpret_cast<const void*>(prepare_segments<S>);
-        recurrent = checkpoints
-                        ? reinterpret_cast<const void*>(warp_mma::recur_segment_checkpoints<S>)
-                        : reinterpret_cast<const void*>(warp_mma::recur_segments<S>);
-    } else {
-        prepare_kernel = reinterpret_cast<const void*>(prepare<S, heads>);
-        recurrent =
-            checkpoints
-                ? reinterpret_cast<const void*>(
-                      warp_mma::recur_warp_checkpoints<S, warps, local, Pipelined>)
-                : reinterpret_cast<const void*>(warp_mma::recur_warp<S, warps, local, Pipelined>);
-    }
+template <typename S, bool Grouped, bool Pipe = false> static Launch recurrence_launch(bool cp) {
+    constexpr bool loc = std::is_same_v<S, GdnLocal>;
+    constexpr int w = Grouped || !loc ? warp_mma::block_warps : 4;
+    constexpr int h = Grouped || Pipe ? S::heads_per_qk : 1;
+    const void* prep = Grouped ? reinterpret_cast<const void*>(prepare_segments<S>)
+                               : reinterpret_cast<const void*>(prepare<S, h>);
+    const void* rec = nullptr;
+    if constexpr (Grouped)
+        rec = cp ? reinterpret_cast<const void*>(warp_mma::recur_segment_checkpoints<S>)
+                 : reinterpret_cast<const void*>(warp_mma::recur_segments<S>);
+    else
+        rec = cp ? reinterpret_cast<const void*>(warp_mma::recur_warp_checkpoints<S, w, loc, Pipe>)
+                 : reinterpret_cast<const void*>(warp_mma::recur_warp<S, w, loc, Pipe>);
     return {
-        prepare_kernel,
-        recurrent,
-        heads,
-        dimension / (warp_mma::columns * warps),
-        warps * (Pipelined ? 64 : 32),
-        Pipelined ? warp_mma::two_frame_bytes : warp_mma::dynamic_bytes,
+        prep,
+        rec,
+        h,
+        D / (warp_mma::C * w),
+        w * (Pipe ? 64 : 32),
+        Pipe ? warp_mma::two_frame_bytes : warp_mma::dynamic_bytes,
     };
 }
-
-template <typename S>
-cudaError_t configure(Launch& launch, bool grouped, bool stage_values, bool checkpoints) {
-    if constexpr (std::is_same_v<S, GdnLocal>) {
-        if (grouped) {
-            launch = recurrence_launch<S, true>(checkpoints);
-        } else if (stage_values) {
-            launch = recurrence_launch<S, false, true>(checkpoints);
-        } else {
-            launch = recurrence_launch<S, false>(checkpoints);
-        }
-    } else {
-        launch = grouped ? recurrence_launch<S, true>(checkpoints)
-                         : recurrence_launch<S, false>(checkpoints);
-    }
+template <typename S> cudaError_t configure(Launch& launch, bool grouped, bool stage_v, bool cp) {
+    if (grouped)
+        launch = recurrence_launch<S, true>(cp);
+    else if constexpr (std::is_same_v<S, GdnLocal>)
+        launch = stage_v ? recurrence_launch<S, false, true>(cp) : recurrence_launch<S, false>(cp);
+    else
+        launch = recurrence_launch<S, false>(cp);
     return sm100_host::configure_dynamic_smem(launch.recurrent, launch.shared_bytes);
 }
-
 template <typename S>
-static cudaError_t enqueue_chunk(Segments& segments, gdn_prefill::SegmentExtent extent,
-                                 const Launch& kernels, cudaStream_t stream,
-                                 SegmentCheckpoints* points, bool grouped) {
-    auto& segment = segments.values[0];
-    auto* convolved = static_cast<void*>(&segment.convolved);
-    auto* matrices = static_cast<void*>(&segment.matrices);
-    void* prepare_args[] = {
-        &segment.count,
-        convolved,
-        static_cast<void*>(&segment.gates),
-        matrices,
+static cudaError_t enqueue_chunk(Segments& segs, gdn_prefill::SegmentExtent ext, const Launch& k,
+                                 cudaStream_t st, SegmentCheckpoints* pts, bool grouped) {
+    auto& s = segs.values[0];
+    auto* conv = static_cast<void*>(&s.convolved);
+    auto* mats = static_cast<void*>(&s.matrices);
+    void* prep_args[] = {&s.count, conv, static_cast<void*>(&s.gates), mats};
+    void* rec_args[] = {
+        &s.count,
+        conv,
+        mats,
+        static_cast<void*>(&s.recurrent),
+        static_cast<void*>(&s.observable),
+        pts ? &pts->values[0] : nullptr,
     };
-    void* recur_args[] = {
-        &segment.count,
-        convolved,
-        matrices,
-        static_cast<void*>(&segment.recurrent),
-        static_cast<void*>(&segment.observable),
-        points ? &points->values[0] : nullptr,
-    };
-    void* batch_args[] = {&segments, points};
-    const auto chunks = (extent.max_rows + rows - 1) / rows;
-    const auto status = cudaLaunchKernel(
-        kernels.prepare, dim3(S::value_heads / kernels.shared_heads, chunks, extent.count),
-        dim3(threads * kernels.shared_heads), grouped ? batch_args : prepare_args, 0, stream);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    return cudaLaunchKernel(
-        kernels.recurrent, dim3(S::value_heads, kernels.value_tiles, extent.count),
-        dim3(kernels.threads), grouped ? batch_args : recur_args, kernels.shared_bytes, stream);
+    void* batch_args[] = {&segs, pts};
+    const auto chunks = (ext.max_rows + rows - 1) / rows;
+    if (const auto err = cudaLaunchKernel(
+            k.prepare, dim3(S::value_heads / k.shared_heads, chunks, ext.count),
+            dim3(threads * k.shared_heads), grouped ? batch_args : prep_args, 0, st);
+        err != cudaSuccess)
+        return err;
+    return cudaLaunchKernel(k.recurrent, dim3(S::value_heads, k.value_tiles, ext.count),
+                            dim3(k.threads), grouped ? batch_args : rec_args, k.shared_bytes, st);
 }
 template <typename S>
-static Segment interior_prefix(const Segment& segment, TextGdnPrefillCheckpoint point) {
-    if (point.rows >= segment.count || point.rows % rows == 0) {
+static Segment interior_prefix(const Segment& seg, TextGdnPrefillCheckpoint pt) {
+    if (pt.rows >= seg.count || pt.rows % rows == 0)
         return {};
-    }
-    const int first = point.rows / rows * rows;
+    const int first = pt.rows / rows * rows;
     return {
-        point.rows - first,
-        segment.convolved + static_cast<std::size_t>(first) * S::qkv_width,
-        segment.gates + first * S::value_heads,
-        segment.matrices,
-        point.state.recurrent,
+        pt.rows - first,
+        seg.convolved + static_cast<sz>(first) * S::qkv_width,
+        seg.gates + first * S::value_heads,
+        seg.matrices,
+        pt.state.recurrent,
         nullptr,
     };
 }
-
 template <typename S>
-cudaError_t launch(Segments& segments, gdn_prefill::SegmentExtent extent, const Launch& kernels,
-                   cudaStream_t stream, SegmentCheckpoints* checkpoints) {
-    const bool grouped = extent.count > 1;
-    auto status = enqueue_chunk<S>(segments, extent, kernels, stream, checkpoints, grouped);
-    if (status != cudaSuccess || !checkpoints) {
-        return status;
-    }
+cudaError_t launch(Segments& segs, gdn_prefill::SegmentExtent ext, const Launch& k, cudaStream_t st,
+                   SegmentCheckpoints* cp) {
+    const bool grp = ext.count > 1;
+    if (const auto err = enqueue_chunk<S>(segs, ext, k, st, cp, grp); err != cudaSuccess || !cp)
+        return err;
     SegmentCheckpoints empty{};
-    const int count = grouped ? text_gdn_max_prefill_checkpoints : checkpoints->values[0].count;
-    for (int index = 0; index < count; ++index) {
-        Segments prefixes{};
-        gdn_prefill::SegmentExtent pending{};
-        for (int lane = 0; lane < extent.count; ++lane) {
-            const auto& points = checkpoints->values[lane];
-            if (index < points.count) {
-                const auto prefix = interior_prefix<S>(segments.values[lane], points.values[index]);
-                if (prefix.count != 0) {
-                    prefixes.values[pending.count++] = prefix;
-                    pending.max_rows = std::max(pending.max_rows, prefix.count);
+    const int cnt = grp ? text_gdn_max_prefill_checkpoints : cp->values[0].count;
+    for (int i = 0; i < cnt; ++i) {
+        Segments pf{};
+        gdn_prefill::SegmentExtent pend{};
+        for (int l = 0; l < ext.count; ++l) {
+            const auto& pts = cp->values[l];
+            if (i < pts.count) {
+                if (const auto p = interior_prefix<S>(segs.values[l], pts.values[i]);
+                    p.count != 0) {
+                    pf.values[pend.count++] = p;
+                    pend.max_rows = std::max(pend.max_rows, p.count);
                 }
             }
         }
-        if (pending.count != 0) {
-            status = enqueue_chunk<S>(prefixes, pending, kernels, stream, &empty, grouped);
-            if (status != cudaSuccess) {
-                return status;
-            }
-        }
+        if (pend.count != 0)
+            if (const auto err = enqueue_chunk<S>(pf, pend, k, st, &empty, grp); err != cudaSuccess)
+                return err;
     }
     return cudaSuccess;
 }
-
-template bool eligible<GdnFull>(int, const void*, std::size_t);
-template bool eligible<GdnLocal>(int, const void*, std::size_t);
+template bool eligible<GdnFull>(int, const void*, sz);
+template bool eligible<GdnLocal>(int, const void*, sz);
 template cudaError_t configure<GdnFull>(Launch&, bool, bool, bool);
 template cudaError_t configure<GdnLocal>(Launch&, bool, bool, bool);
 template cudaError_t launch<GdnFull>(Segments&, gdn_prefill::SegmentExtent, const Launch&,

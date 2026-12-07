@@ -1,8 +1,10 @@
 #pragma once
 
 #include "sglang/decoder.h"
+#include "sglang/decoder_media.h"
 #include "sglang/model_batch_api.h"
 #include "sglang/model_qwen/detail/plugin/model_state.h"
+#include "sglang/qwen_model_handles.h"
 #include "sglang/vision.h"
 
 #include <cstdint>
@@ -11,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace sglang::decoder {
 class Allocations;
@@ -34,6 +37,18 @@ struct Providers {
     SglangCapabilityV1 cache;
 };
 
+struct DecodedMedia {
+    DecodedMedia();
+    SglangModelMediaV1 handle;
+    std::vector<DecoderMedia> items;
+    std::vector<std::vector<SglangModelTokensV1>> timestamps;
+    std::vector<SglangModelMediaInfoV1> metadata;
+};
+
+static_assert(std::is_standard_layout_v<DecodedMedia>);
+
+DecoderMediaLayout media_layout(const SglangModelMediaPartV1& part);
+
 class VisionRuntime {
   public:
     VisionRuntime();
@@ -49,9 +64,6 @@ class VisionRuntime {
     void close() noexcept;
 
   private:
-    DecoderMedia encode_part(const SglangModelMediaPartV1& part, int device,
-                             const std::shared_ptr<decoder::Allocations>& storage) const;
-
     std::once_flag loaded_;
     std::unique_ptr<VisionEncoder> encoder_;
 };
@@ -80,5 +92,4 @@ int destroy_decoder_runtime(void* context, SglangErrorV1* error);
 int encode_media(void* context, const SglangModelMediaPartV1* parts, size_t count,
                  int (*cancelled)(void*), void* cancellation, SglangModelMediaV1** out,
                  SglangErrorV1* error);
-
 }

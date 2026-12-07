@@ -26,8 +26,8 @@ bool try_gqa_verify_short(const GqaLayer& layer, const VerificationRow* rows,
 
 using GqaVerifySelection = std::array<bool, max_wide_mtp_rows>;
 
-int plan_gqa_verify_long(const VerificationRow* rows, int count, int cache_index,
-                         gqa_decode::LongBatch& read, GqaVerifySelection& selected);
+int plan_gqa_verify_long(const VerificationRow* rows, GqaVerifyRowsRange range,
+                         gqa_decode::LongBatch& read, GqaVerifySelection& sel);
 
 struct GqaVerifyRemainder {
     const void* context;

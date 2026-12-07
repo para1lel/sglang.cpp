@@ -16,44 +16,38 @@ using Path = std::filesystem::path;
 const json::Object& require_object(const json::Object& parent, const char* name, const Path& path) {
     const auto* value = json::get(parent, name);
     const auto* object = value != nullptr ? value->object() : nullptr;
-    if (object == nullptr) {
+    if (object == nullptr)
         invalid(path, std::string("expected a JSON object at ") + name);
-    }
     return *object;
 }
 
-bool matches_config(const json::Value& actual, const json::Value& expected) {
-    if (const auto* expected_array = expected.array()) {
-        const auto* actual_array = actual.array();
-        return actual_array != nullptr &&
-               std::equal(actual_array->begin(), actual_array->end(), expected_array->begin(),
-                          expected_array->end(), matches_config);
+bool matches_config(const json::Value& a, const json::Value& e) {
+    if (const auto* ea = e.array()) {
+        const auto* aa = a.array();
+        return aa != nullptr &&
+               std::equal(aa->begin(), aa->end(), ea->begin(), ea->end(), matches_config);
     }
-    if (const auto text = expected.string()) {
-        return actual.string() == text;
-    }
-    if (const auto flag = expected.boolean()) {
-        return actual.boolean() == flag;
-    }
-    const auto number = expected.number();
-    return number && actual.number() == number;
+    if (const auto s = e.string())
+        return a.string() == s;
+    if (const auto b = e.boolean())
+        return a.boolean() == b;
+    const auto n = e.number();
+    return n && a.number() == n;
 }
 
 void check_fields(const json::Object& actual,
                   std::initializer_list<std::pair<const char*, json::Value>> expected,
                   const Path& path, const std::string& prefix, const char* model = "text") {
-    for (const auto& [name, expected_value] : expected) {
-        const auto* value = json::get(actual, name);
-        if (value == nullptr || !matches_config(*value, expected_value)) {
+    for (const auto& [name, val] : expected) {
+        const auto* v = json::get(actual, name);
+        if (v == nullptr || !matches_config(*v, val))
             invalid(path, prefix + name + " differs from the pinned " + model + " model");
-        }
     }
 }
-
 }
 
 const QwenTextModel& validate_qwen_text_config(const json::Object& config, const Path& path) {
-    const auto& model = qwen_text_model;
+    const auto& m = qwen_text_model;
     check_fields(config,
                  {
                      {"architectures", json::Array{std::string(QwenTextModel::architecture)}},
@@ -61,24 +55,22 @@ const QwenTextModel& validate_qwen_text_config(const json::Object& config, const
                      {"tie_word_embeddings", false},
                  },
                  path, "");
-
     const auto& text = require_object(config, "text_config", path);
     json::Array layers;
-    layers.reserve(model.layer_count);
-    for (int layer = 0; layer < model.layer_count; ++layer) {
-        layers.emplace_back(model.is_full_attention(layer) ? "full_attention" : "linear_attention");
-    }
+    layers.reserve(m.layer_count);
+    for (int i = 0; i < m.layer_count; ++i)
+        layers.emplace_back(m.is_full_attention(i) ? "full_attention" : "linear_attention");
     check_fields(text,
                  {
                      {"model_type", std::string(QwenTextModel::text_model_type)},
                      {"dtype", "bfloat16"},
                      {"hidden_act", "silu"},
-                     {"hidden_size", model.hidden_size},
-                     {"intermediate_size", model.intermediate_size},
-                     {"vocab_size", model.vocab_size},
+                     {"hidden_size", m.hidden_size},
+                     {"intermediate_size", m.intermediate_size},
+                     {"vocab_size", m.vocab_size},
                      {"tie_word_embeddings", false},
-                     {"num_hidden_layers", model.layer_count},
-                     {"full_attention_interval", model.full_attention_interval},
+                     {"num_hidden_layers", m.layer_count},
+                     {"full_attention_interval", m.full_attention_interval},
                      {"layer_types", std::move(layers)},
                      {"rms_norm_eps", 1e-6},
                      {"num_attention_heads", QwenTextModel::query_heads},
@@ -98,9 +90,7 @@ const QwenTextModel& validate_qwen_text_config(const json::Object& config, const
                      {"partial_rotary_factor", 0.25},
                  },
                  path, "text_config.");
-
-    const auto& rope = require_object(text, "rope_parameters", path);
-    check_fields(rope,
+    check_fields(require_object(text, "rope_parameters", path),
                  {
                      {"rope_type", "default"},
                      {"rope_theta", 10000000},
@@ -109,9 +99,7 @@ const QwenTextModel& validate_qwen_text_config(const json::Object& config, const
                      {"mrope_section", json::Array{11, 11, 10}},
                  },
                  path, "text_config.rope_parameters.");
-
-    const auto& quantization = require_object(config, "quantization_config", path);
-    check_fields(quantization,
+    check_fields(require_object(config, "quantization_config", path),
                  {
                      {"quant_method", "fp8"},
                      {"fmt", "e4m3"},
@@ -125,19 +113,18 @@ const QwenTextModel& validate_qwen_text_config(const json::Object& config, const
                      },
                  },
                  path, "quantization_config.");
-    return model;
+    return m;
 }
 
 void validate_qwen_vision_config(const json::Object& config, const Path& path,
-                                 const QwenTextModel& model) {
-    const auto& vision = require_object(config, "vision_config", path);
-    check_fields(vision,
+                                 const QwenTextModel& m) {
+    check_fields(require_object(config, "vision_config", path),
                  {
                      {"model_type", std::string(QwenTextModel::model_type)},
                      {"depth", 27},
                      {"hidden_size", 1152},
                      {"intermediate_size", 4304},
-                     {"out_hidden_size", model.hidden_size},
+                     {"out_hidden_size", m.hidden_size},
                      {"num_heads", 16},
                      {"num_position_embeddings", 2304},
                      {"in_channels", 3},
@@ -149,5 +136,4 @@ void validate_qwen_vision_config(const json::Object& config, const Path& path,
                  },
                  path, "vision_config.", "vision");
 }
-
 }

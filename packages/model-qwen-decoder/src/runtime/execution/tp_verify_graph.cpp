@@ -1,278 +1,253 @@
 #include "sglang/runtime/execution/tp_verify_graph.h"
+
+#include "sglang/decoder_cuda.cuh"
 #include "sglang/parallel/client.h"
 #include "sglang/runtime/execution/decoder_forward_layers.h"
-#include "sglang/runtime/execution/verification_row_copy.h"
 #include "sglang/text/gdn_local.h"
 
 #include <algorithm>
-#include <iostream>
 #include <exception>
-#include <stdexcept>
+#include <iostream>
 #include <new>
-#include <tuple>
+#include <stdexcept>
+
+namespace sglang::decoder {
+
+template <>
+tp_verify_graph::DeviceBinding*
+Allocations::allocate<tp_verify_graph::DeviceBinding>(std::size_t count) {
+    return static_cast<tp_verify_graph::DeviceBinding*>(
+        allocate_elements(count, sizeof(tp_verify_graph::DeviceBinding)));
+}
+}
 
 namespace sglang::decoder::tp_verify_graph {
 
+int packet_rows(const VerificationRow* rows, int remaining) {
+    constexpr int lanes = decoder_batch_max_mtp_lanes;
+    const int packet = rows[0].binding_lane / lanes;
+    const int limit = std::min(remaining, verification_packet_rows);
+    int count = 1;
+    while (count < limit && rows[count].binding_lane / lanes == packet)
+        ++count;
+    return count;
+}
+
+bool SplitGroup::operator==(const SplitGroup& o) const {
+    return first == o.first && count == o.count && variant == o.variant;
+}
+
+cudaError_t read(const GqaBinding* live, const std::array<int, max_rows>& indices, int rows,
+                 int query_heads, cudaStream_t stream) {
+    return decoder::read_short_gqa_graph(live->reads, indices.data(), rows, query_heads, stream);
+}
+
+cudaError_t exchange_rows(const DeviceBinding* table, int rows, bool output, cudaStream_t stream) {
+    const auto& api = cuda_execution_api(current_cuda_execution());
+    const auto* src = output ? table->resident : table->request;
+    const auto* dst = output ? table->request : table->resident;
+    return static_cast<cudaError_t>(api.rows->copy_paired_device(
+        src, dst, rows, hidden_size * sizeof(Bf16), static_cast<int32_t>(output), stream));
+}
+
 namespace {
+
+constexpr int graph_slots = 4;
+constexpr int collectives_per_forward = 2 * layer_count;
+
 std::array<HostBinding*, 2>& active_bindings() {
     thread_local std::array<HostBinding*, 2> active{};
     return active;
 }
 
-bool capture_rejected(cudaError_t status) {
-    return status == cudaErrorNotSupported || status == cudaErrorMemoryAllocation ||
-           status == cudaErrorStreamCaptureUnsupported ||
-           status == cudaErrorStreamCaptureInvalidated || status == cudaErrorStreamCaptureUnjoined;
+bool capture_rejected(cudaError_t s) {
+    return s == cudaErrorNotSupported || s == cudaErrorMemoryAllocation ||
+           s == cudaErrorStreamCaptureUnsupported || s == cudaErrorStreamCaptureInvalidated ||
+           s == cudaErrorStreamCaptureUnjoined;
 }
 
-void cleanup(cudaError_t status, const char* operation) noexcept {
-    if (status != cudaSuccess)
-        std::cerr << "sglang decoder: " << operation << ": " << cudaGetErrorString(status) << '\n';
+void warn_cuda(cudaError_t s, const char* op) noexcept {
+    if (s != cudaSuccess)
+        std::cerr << "sglang decoder: " << op << ": " << cudaGetErrorString(s) << '\n';
 }
 
-bool streams_available(const std::array<int, 2>& devices,
-                       const std::array<cudaStream_t, 2>& streams) {
-    for (int rank = 0; rank < 2; ++rank) {
-        const DeviceScope scope(devices[rank]);
-        auto status = cudaStreamCaptureStatusNone;
-        check(cudaStreamIsCapturing(streams[rank], &status), "Check TP verifier stream capture");
-        if (status != cudaStreamCaptureStatusNone)
+bool streams_available(const std::array<int, 2>& devs, const std::array<cudaStream_t, 2>& streams) {
+    for (int r = 0; r < 2; ++r) {
+        const DeviceScope scope(devs[r]);
+        auto st = cudaStreamCaptureStatusNone;
+        check(cudaStreamIsCapturing(streams[r], &st), "Check TP verifier stream capture");
+        if (st != cudaStreamCaptureStatusNone)
             return false;
     }
     return true;
 }
 
-constexpr int graph_slots = 4;
-constexpr int collectives_per_forward = 2 * layer_count;
-
 struct LaneLayout {
     std::array<int, target_verify_max_rows> rows{};
-    int depth = 0;
-    int long_start = 0;
-    bool operator==(const LaneLayout& other) const;
+    int depth = 0, long_start = 0;
+    bool operator==(const LaneLayout&) const = default;
 };
-
-bool LaneLayout::operator==(const LaneLayout& other) const {
-    return rows == other.rows && depth == other.depth && long_start == other.long_start;
-}
 
 using Input = std::array<const VerificationRow*, 2>;
 using DecodeInput = std::array<const ForwardLane*, 2>;
 
 struct Layout {
     std::array<LaneLayout, max_lanes> lanes{};
-    std::array<int, max_rows> short_rows{};
-    std::array<int, max_rows> split_rows{};
-    int row_count = 0;
-    int lane_count = 0;
-    int max_depth = 0;
-    int short_count = 0;
-    int split_count = 0;
-    int long_count = 0;
-    bool singleton_fused = false;
+    std::array<int, max_rows> short_rows{}, split_rows{}, short_split_rows{};
+    int row_count = 0, lane_count = 0, max_depth = 0;
+    int short_count = 0, split_count = 0, long_count = 0, short_split_count = 0;
+    bool singleton_fused = false, ordinary = false;
     std::array<SplitGroup, max_rows / verification_packet_rows> splits{};
     int split_groups = 0;
     gqa_decode::LongDecodeShape long_shape{};
     std::uint32_t decode_split = 0;
-    bool ordinary = false;
-    std::array<int, max_rows> short_split_rows{};
-    int short_split_count = 0;
-    bool operator==(const Layout& other) const;
+    bool operator==(const Layout&) const = default;
 };
 
-bool Layout::operator==(const Layout& other) const {
-    return lanes == other.lanes && short_rows == other.short_rows &&
-           split_rows == other.split_rows && row_count == other.row_count &&
-           lane_count == other.lane_count && max_depth == other.max_depth &&
-           short_count == other.short_count && split_count == other.split_count &&
-           long_count == other.long_count && singleton_fused == other.singleton_fused &&
-           splits == other.splits && split_groups == other.split_groups &&
-           long_shape == other.long_shape && decode_split == other.decode_split &&
-           ordinary == other.ordinary && short_split_rows == other.short_split_rows &&
-           short_split_count == other.short_split_count;
+bool valid_caches(const Request& req, int need) {
+    return std::ranges::all_of(req.caches, [&](const auto& c) {
+        return c.kv_heads == gqa_rank_geometry.kv_heads && cache_covers(c, req.pages, need);
+    });
 }
 
-bool distinct_seed(const VerificationRow* packet, const VerificationRow& seed, const Layout& layout,
-                   int lane) {
-    for (int prior = 0; prior < lane; ++prior) {
-        const auto& existing = packet[layout.lanes[prior].rows[0]];
-        if (seed.request->pages.device_pages == existing.request->pages.device_pages ||
-            seed.verification == existing.verification)
-            return false;
-    }
-    return true;
-}
-
-int seed_depth(const VerificationRow* packet, const VerificationRow& seed, cudaStream_t stream,
-               const Layout& layout, int lane) {
-    if (!seed.first || seed.request == nullptr || seed.verification == nullptr ||
-        seed.position < 0 || !seed.verification->rank_local_gdn() ||
-        seed.verification->stream() != stream)
+int seed_depth(const VerificationRow* pkt, const VerificationRow& s, cudaStream_t stream,
+               const Layout& lay, int lane) {
+    if (!s.first || (s.request == nullptr) || (s.verification == nullptr) || s.position < 0 ||
+        !s.verification->rank_local_gdn() || s.verification->stream() != stream)
         return 0;
-    const int depth = seed.verification->pending_rows();
-    if (depth < 1 || depth > target_verify_max_rows ||
-        seed.position > text_attention_max_tokens - depth ||
-        !distinct_seed(packet, seed, layout, lane))
+    const int d = s.verification->pending_rows();
+    if (d < 1 || d > target_verify_max_rows || s.position > text_attention_max_tokens - d ||
+        !valid_caches(*s.request, s.position + d))
         return 0;
-    for (const auto& cache : seed.request->caches) {
-        if (cache.kv_heads != gqa_rank_geometry.kv_heads ||
-            !cache_covers(cache, seed.request->pages, seed.position + depth))
+    for (int p = 0; p < lane; ++p) {
+        const auto& e = pkt[lay.lanes[p].rows[0]];
+        if (s.request->pages.device_pages == e.request->pages.device_pages ||
+            s.verification == e.verification)
             return 0;
     }
-    return depth;
+    return d;
 }
 
-bool pack_rows(const VerificationRow* packet, const Layout& layout, LaneLayout* begin,
-               const LaneLayout* end, int longest, int& index) {
-    for (int depth = 0; depth < longest; ++depth) {
-        for (auto* lane = begin; lane != end; ++lane) {
-            auto& entry = *lane;
-            if (depth >= entry.depth)
-                continue;
-            if (index == layout.row_count)
-                return false;
-            const auto& seed = packet[entry.rows[0]];
-            const auto& row = packet[index];
-            if (row.binding != nullptr || row.constrained || row.work == nullptr ||
-                row.first != (depth == 0) || row.verification != seed.verification ||
-                row.request != seed.request || row.position != seed.position + depth)
-                return false;
-            entry.rows[depth] = index++;
-        }
-    }
-    return true;
+bool match_lane_row(const VerificationRow& seed, const VerificationRow& r, int d) {
+    return (r.binding == nullptr) && !r.constrained && (r.work != nullptr) && r.first == (d == 0) &&
+           r.verification == seed.verification && r.request == seed.request &&
+           r.position == seed.position + d;
 }
 
-bool plan_lanes(const VerificationRow* packet, cudaStream_t stream, Layout& layout) {
+bool plan_lanes(const VerificationRow* pkt, cudaStream_t stream, Layout& lay) {
     int first = 0;
-    for (int lane = 0; lane < layout.lane_count;) {
-        const int width = std::min(decoder_batch_max_mtp_lanes, layout.lane_count - lane);
+    for (int lane = 0; lane < lay.lane_count;) {
+        const int w = std::min(decoder_batch_max_mtp_lanes, lay.lane_count - lane);
         int longest = 0;
-        for (int offset = 0; offset < width; ++offset) {
-            if (first + offset >= layout.row_count)
+        for (int o = 0; o < w; ++o) {
+            if (first + o >= lay.row_count)
                 return false;
-            const auto& seed = packet[first + offset];
-            const int depth = seed_depth(packet, seed, stream, layout, lane + offset);
-            if (depth == 0)
+            const int d = seed_depth(pkt, pkt[first + o], stream, lay, lane + o);
+            if (d == 0)
                 return false;
-            auto& entry = layout.lanes[lane + offset];
-            entry.depth = depth;
-            entry.rows[0] = first + offset;
-            longest = std::max(longest, depth);
+            lay.lanes[lane + o] = {.rows = {first + o}, .depth = d};
+            longest = std::max(longest, d);
         }
-        layout.max_depth = std::max(layout.max_depth, longest);
-        auto* begin = layout.lanes.data() + lane;
-        if (!pack_rows(packet, layout, begin, begin + width, longest, first))
-            return false;
-        lane += width;
-    }
-    return first == layout.row_count;
-}
-
-void plan_attention(Layout& layout, const VerificationRow* packet, bool packed) {
-    gqa_decode::LongBatch long_batch;
-    GqaVerifySelection selected{};
-    layout.long_count = plan_gqa_verify_long(packet, layout.row_count, 0, long_batch, selected);
-    if (layout.long_count != 0) {
-        layout.long_shape = gqa_decode::long_decode_shape(long_batch, layout.long_count);
-    }
-    for (int lane = 0; lane < layout.lane_count; ++lane) {
-        auto& entry = layout.lanes[lane];
-        while (entry.long_start < entry.depth &&
-               (layout.long_count == 0 || !selected[entry.rows[entry.long_start]])) {
-            ++entry.long_start;
-        }
-    }
-    for (int first = 0; first < layout.row_count;) {
-        const int width =
-            packed ? packet_rows(packet + first, layout.row_count - first) : layout.row_count;
-        std::array<PagedDecodeLane, verification_packet_rows> reads;
-        const int start = layout.split_count;
-        for (int index = first; index < first + width; ++index) {
-            if (layout.long_count != 0 && selected[index])
-                continue;
-            const auto& row = packet[index];
-            if (short_split_verify_position(row)) {
-                layout.short_split_rows[layout.short_split_count++] = index;
-            } else if (row.position < target_split_first_position) {
-                layout.short_rows[layout.short_count++] = index;
-            } else {
-                reads[layout.split_count - start] = {
-                    row.request->caches[0],
-                    row.request->pages,
-                    row.position,
-                    paged_gqa_buffers(*row.work),
-                };
-                layout.split_rows[layout.split_count++] = index;
+        lay.max_depth = std::max(lay.max_depth, longest);
+        for (int d = 0; d < longest; ++d) {
+            for (int o = 0; o < w; ++o) {
+                auto& e = lay.lanes[lane + o];
+                if (d >= e.depth)
+                    continue;
+                if (first == lay.row_count || !match_lane_row(pkt[e.rows[0]], pkt[first], d))
+                    return false;
+                e.rows[d] = first++;
             }
         }
-        const int count = layout.split_count - start;
-        if (count != 0) {
-            const auto variant =
-                gqa_decode::split_variant(reads.data(), count, text_attention_max_tokens);
-            layout.splits[layout.split_groups++] = {start, count, variant};
+        lane += w;
+    }
+    return first == lay.row_count;
+}
+
+void plan_attention(Layout& lay, const VerificationRow* pkt, bool packed) {
+    gqa_decode::LongBatch lb;
+    GqaVerifySelection sel{};
+    lay.long_count = plan_gqa_verify_long(pkt, {lay.row_count, 0}, lb, sel);
+    if (lay.long_count != 0)
+        lay.long_shape = gqa_decode::long_decode_shape(lb, lay.long_count);
+    for (int l = 0; l < lay.lane_count; ++l)
+        for (auto& e = lay.lanes[l];
+             e.long_start < e.depth && ((lay.long_count == 0) || !sel[e.rows[e.long_start]]);)
+            ++e.long_start;
+    for (int first = 0; first < lay.row_count;) {
+        const int w = packed ? packet_rows(pkt + first, lay.row_count - first) : lay.row_count;
+        std::array<PagedDecodeLane, verification_packet_rows> reads;
+        const int start = lay.split_count;
+        for (int i = first; i < first + w; ++i) {
+            if ((lay.long_count != 0) && sel[i])
+                continue;
+            const auto& r = pkt[i];
+            if (short_split_verify_position(r)) {
+                lay.short_split_rows[lay.short_split_count++] = i;
+            } else if (r.position < target_split_first_position) {
+                lay.short_rows[lay.short_count++] = i;
+            } else {
+                reads[lay.split_count - start] = {
+                    r.request->caches[0],
+                    r.request->pages,
+                    r.position,
+                    paged_gqa_buffers(*r.work),
+                };
+                lay.split_rows[lay.split_count++] = i;
+            }
         }
-        first += width;
+        if (const int cnt = lay.split_count - start; cnt != 0)
+            lay.splits[lay.split_groups++] = {
+                start,
+                cnt,
+                gqa_decode::split_variant(reads.data(), cnt, text_attention_max_tokens),
+            };
+        first += w;
     }
 }
 
-std::optional<Layout> plan(const Input& input, int lanes, int rows,
+std::optional<Layout> plan(const Input& in, int lanes, int rows,
                            const std::array<cudaStream_t, 2>& streams, bool singleton_fused,
                            bool packed) {
     if (lanes < 1 || lanes > max_lanes || rows < lanes || rows > max_rows ||
         (!packed && lanes > decoder_batch_max_mtp_lanes))
         return std::nullopt;
-    Layout layout{};
+    Layout lay{};
     Layout peer{};
-    for (auto* key : {&layout, &peer}) {
-        key->lane_count = lanes;
-        key->row_count = rows;
-        key->singleton_fused = singleton_fused;
-    }
-    if (!plan_lanes(input[0], streams[0], layout) || !plan_lanes(input[1], streams[1], peer))
+    lay.lane_count = peer.lane_count = lanes;
+    lay.row_count = peer.row_count = rows;
+    lay.singleton_fused = peer.singleton_fused = singleton_fused;
+    if (!plan_lanes(in[0], streams[0], lay) || !plan_lanes(in[1], streams[1], peer))
         return std::nullopt;
-    for (int row = 0; row < rows; ++row) {
-        if (input[0][row].position != input[1][row].position)
+    for (int r = 0; r < rows; ++r)
+        if (in[0][r].position != in[1][r].position)
             return std::nullopt;
-    }
-    plan_attention(layout, input[0], packed);
-    plan_attention(peer, input[1], packed);
-    if (!(layout == peer))
-        return std::nullopt;
-    return layout;
+    plan_attention(lay, in[0], packed);
+    plan_attention(peer, in[1], packed);
+    return lay == peer ? std::optional(lay) : std::nullopt;
 }
 
-std::optional<Layout> plan_decode(const DecodeInput& input, int count) {
+std::optional<Layout> plan_decode(const DecodeInput& in, int count) {
     static_assert(decoder_batch_max_lanes <= 32 && decoder_batch_max_lanes <= max_rows);
     if (count < 1 || count > decoder_batch_max_lanes)
         return std::nullopt;
-    Layout layout{};
-    layout.ordinary = true;
-    layout.row_count = layout.lane_count = count;
-    for (int index = 0; index < count; ++index) {
-        const auto& primary = input[0][index];
-        const auto& peer = input[1][index];
-        if (primary.position != peer.position || primary.token_id != peer.token_id) {
+    Layout lay{};
+    lay.ordinary = true;
+    lay.row_count = lay.lane_count = count;
+    for (int i = 0; i < count; ++i) {
+        if (in[0][i].position != in[1][i].position || in[0][i].token_id != in[1][i].token_id)
             return std::nullopt;
-        }
-        for (const auto* lane : {&primary, &peer}) {
-            if (lane->request == nullptr || lane->mode != TextGdnMode::decode ||
-                lane->feature != nullptr || lane->mrope != nullptr || lane->token_id < 0 ||
-                lane->token_id >= vocab_size || lane->position < 0 ||
-                lane->position >= text_attention_max_tokens)
+        for (const auto* l : {&in[0][i], &in[1][i]})
+            if ((l->request == nullptr) || l->mode != TextGdnMode::decode ||
+                (l->feature != nullptr) || (l->mrope != nullptr) || l->token_id < 0 ||
+                l->token_id >= vocab_size || l->position < 0 ||
+                l->position >= text_attention_max_tokens ||
+                !valid_caches(*l->request, l->position + 1))
                 return std::nullopt;
-            for (const auto& cache : lane->request->caches) {
-                if (cache.kv_heads != gqa_rank_geometry.kv_heads ||
-                    !cache_covers(cache, lane->request->pages, lane->position + 1)) {
-                    return std::nullopt;
-                }
-            }
-        }
-        if (target_split_position(primary.position, text_attention_max_tokens)) {
-            layout.decode_split |= std::uint32_t{1} << static_cast<unsigned>(index);
-        }
+        if (target_split_position(in[0][i].position, text_attention_max_tokens))
+            lay.decode_split |= std::uint32_t{1} << static_cast<unsigned>(i);
     }
-    return layout;
+    return lay;
 }
 
 bool same_map(const Mxfp8KvCache& a, const Mxfp8KvCache& b) {
@@ -282,44 +257,43 @@ bool same_map(const Mxfp8KvCache& a, const Mxfp8KvCache& b) {
 }
 
 struct Rank {
-    Rank(int id, cudaStream_t lane_stream)
-        : device(id), stream(lane_stream), memory(id), table(memory.allocate<DeviceBinding>(1)),
-          attention(memory.allocate<Bf16>(value_elements)),
-          z(memory.allocate<Bf16>(value_elements)), observed(memory.allocate<Bf16>(value_elements)),
-          packed(memory.allocate<Bf16>(2 * (qkv_elements + gate_elements))) {
+    static constexpr auto value_el = std::size_t{max_rows} * GdnLocal::value_width;
+    static constexpr auto qkv_el = std::size_t{max_rows} * GdnLocal::qkv_width;
+    static constexpr auto gate_el = std::size_t{max_rows} * GdnLocal::value_heads;
+
+    Rank(int id, cudaStream_t s)
+        : device(id), stream(s), memory(id), table(memory.allocate<DeviceBinding>(1)),
+          attention(memory.allocate<Bf16>(value_el)), z(memory.allocate<Bf16>(value_el)),
+          observed(memory.allocate<Bf16>(value_el)),
+          packed(memory.allocate<Bf16>(2 * (qkv_el + gate_el))) {
         try {
-            constexpr auto alignment = alignof(DeviceBinding);
-            auto bytes = sizeof(DeviceBinding) + alignment - 1;
+            constexpr auto align = alignof(DeviceBinding);
+            auto bytes = sizeof(DeviceBinding) + align - 1;
             check(cudaMallocHost(&host, bytes), "Allocate pinned TP verifier binding");
-            auto* aligned = host;
-            staging =
-                new (std::align(alignment, sizeof(DeviceBinding), aligned, bytes)) DeviceBinding{};
+            auto* p = host;
+            staging = new (std::align(align, sizeof(DeviceBinding), p, bytes)) DeviceBinding{};
             check(cudaEventCreateWithFlags(&edge, cudaEventDisableTiming),
                   "Create TP verifier edge");
         } catch (...) {
             if (host != nullptr)
-                cleanup(cudaFreeHost(host), "Free failed TP verifier binding");
+                warn_cuda(cudaFreeHost(host), "Free failed TP verifier binding");
             throw;
         }
     }
 
     ~Rank() {
         if (edge != nullptr)
-            cleanup(cudaEventDestroy(edge), "Destroy TP verifier edge");
+            warn_cuda(cudaEventDestroy(edge), "Destroy TP verifier edge");
         if (host != nullptr)
-            cleanup(cudaFreeHost(host), "Free TP verifier binding");
+            warn_cuda(cudaFreeHost(host), "Free TP verifier binding");
     }
 
     void close() {
         const DeviceScope scope(device);
-        if (edge != nullptr) {
-            check(cudaEventDestroy(edge), "Destroy TP verifier edge");
-            edge = nullptr;
-        }
-        if (host != nullptr) {
-            check(cudaFreeHost(host), "Free TP verifier binding");
-            host = nullptr;
-        }
+        if (edge != nullptr)
+            check(cudaEventDestroy(std::exchange(edge, nullptr)), "Destroy TP verifier edge");
+        if (host != nullptr)
+            check(cudaFreeHost(std::exchange(host, nullptr)), "Free TP verifier binding");
         memory.close();
     }
 
@@ -329,147 +303,124 @@ struct Rank {
     Rank& operator=(Rank&&) = delete;
 
     void allocate_rows(int rows) {
-        for (; allocated < rows; ++allocated) {
+        for (; allocated < rows; ++allocated)
             work[allocated] = Workspace(memory, attention);
-        }
     }
 
-    void arrange(const Layout& layout) {
-        auto* convolved = packed + qkv_elements;
-        auto* gate_b = convolved + qkv_elements;
-        auto* gate_a = gate_b + gate_elements;
+    void bind_row(Workspace& w, std::size_t row, Bf16* gb, Bf16* ga) const {
+        w.attention = attention + (row * GdnLocal::value_width);
+        w.gdn_z = z + (row * GdnLocal::value_width);
+        w.gdn_qkv = packed + (row * GdnLocal::qkv_width);
+        w.gdn_b = gb + (row * GdnLocal::value_heads);
+        w.gdn_a = ga + (row * GdnLocal::value_heads);
+    }
+
+    bool prepare(const VerificationRow* pkt, const Layout& lay) {
+        auto* conv = packed + qkv_el;
+        auto* gb = conv + qkv_el;
+        auto* ga = gb + gate_el;
         std::size_t first = 0;
-        for (int lane = 0; lane < layout.lane_count; ++lane) {
-            const auto& entry = layout.lanes[lane];
-            const auto values = first * GdnLocal::value_width;
+        for (int l = 0; l < lay.lane_count; ++l) {
+            const auto& e = lay.lanes[l];
+            const auto val = first * GdnLocal::value_width;
             const auto qkv = first * GdnLocal::qkv_width;
-            const auto gates = first * GdnLocal::value_heads;
-            gdn[lane] = {
+            const auto gt = first * GdnLocal::value_heads;
+            gdn[l] = {
                 {},
-                {packed + qkv, convolved + qkv, gate_b + gates, gate_a + gates},
-                z + values,
-                observed + values,
-                attention + values,
-                entry.depth,
+                {packed + qkv, conv + qkv, gb + gt, ga + gt},
+                z + val,
+                observed + val,
+                attention + val,
+                e.depth,
             };
-            for (int depth = 0; depth < entry.depth; ++depth) {
-                const auto row = first + static_cast<std::size_t>(depth);
-                auto& scratch = work[entry.rows[depth]];
-                scratch.attention = attention + (row * GdnLocal::value_width);
-                scratch.gdn_z = z + (row * GdnLocal::value_width);
-                scratch.gdn_qkv = packed + (row * GdnLocal::qkv_width);
-                scratch.gdn_b = gate_b + (row * GdnLocal::value_heads);
-                scratch.gdn_a = gate_a + (row * GdnLocal::value_heads);
-            }
-            first += entry.depth;
+            for (int d = 0; d < e.depth; ++d)
+                bind_row(work[e.rows[d]], first + static_cast<std::size_t>(d), gb, ga);
+            first += e.depth;
         }
-    }
-
-    bool prepare(const VerificationRow* packet, const Layout& layout) {
-        arrange(layout);
-        for (int index = 0; index < layout.row_count; ++index) {
-            const auto& row = packet[index];
-            const auto& fixed = work[index];
-            staging->request[index] = {row.work->hidden, row.work->residual};
-            staging->resident[index] = {fixed.hidden, fixed.residual};
-            staging->rotary[index] = row.rotary_position < 0 ? row.position : row.rotary_position;
-            for (int layer = 0; layer < full_attention_layers; ++layer) {
-                staging->gqa[layer].reads[index] = {
-                    row.request->caches[layer],
-                    row.request->pages,
-                    row.position,
-                    paged_gqa_buffers(fixed),
+        for (int i = 0; i < lay.row_count; ++i) {
+            const auto& r = pkt[i];
+            const auto& f = work[i];
+            staging->request[i] = {r.work->hidden, r.work->residual};
+            staging->resident[i] = {f.hidden, f.residual};
+            staging->rotary[i] = r.rotary_position < 0 ? r.position : r.rotary_position;
+            for (int layer = 0; layer < full_attention_layers; ++layer)
+                staging->gqa[layer].reads[i] = {
+                    r.request->caches[layer],
+                    r.request->pages,
+                    r.position,
+                    paged_gqa_buffers(f),
                 };
-            }
         }
-        if (layout.short_split_count != 0 &&
-            !short_split_readable(*staging, layout.short_split_rows, layout.short_split_count))
+        if ((lay.short_split_count != 0) &&
+            !short_split_readable(*staging, lay.short_split_rows, lay.short_split_count))
             return false;
-        for (int layer = 0; layer < gdn_layers; ++layer) {
-            for (int lane = 0; lane < layout.lane_count; ++lane) {
-                auto job = gdn[lane];
-                job.state = packet[layout.lanes[lane].rows[0]].request->gdn_replay[layer];
-                staging->gdn[layer][lane] = job;
+        for (int layer = 0; layer < gdn_layers; ++layer)
+            for (int l = 0; l < lay.lane_count; ++l) {
+                staging->gdn[layer][l] = gdn[l];
+                staging->gdn[layer][l].state = pkt[lay.lanes[l].rows[0]].request->gdn_replay[layer];
             }
-        }
-        if (layout.long_count != 0) {
-            for (auto& layer : staging->gqa) {
-                if (!prepare_long(layer, layout))
+        if (lay.long_count != 0)
+            for (auto& layer : staging->gqa)
+                if (!prepare_long(layer, lay))
                     return false;
-            }
-        }
         return true;
     }
 
-    bool prepare(const ForwardLane* packet, const Layout& layout) {
+    bool prepare(const ForwardLane* pkt, const Layout& lay) {
         constexpr std::size_t stride = GdnLocal::qkv_width + GdnLocal::value_width;
-        static_assert(decoder_batch_max_lanes * stride <= qkv_elements);
-        auto* decode_scratch = packed + qkv_elements;
-        auto* gate_b = decode_scratch + qkv_elements;
-        auto* gate_a = gate_b + gate_elements;
-        for (int index = 0; index < layout.row_count; ++index) {
-            const auto& lane = packet[index];
-            const auto& request = *lane.request;
-            auto& fixed = work[index];
-            const auto row = static_cast<std::size_t>(index);
-            fixed.attention = attention + (row * GdnLocal::value_width);
-            fixed.gdn_z = z + (row * GdnLocal::value_width);
-            fixed.gdn_qkv = packed + (row * GdnLocal::qkv_width);
-            fixed.gdn_b = gate_b + (row * GdnLocal::value_heads);
-            fixed.gdn_a = gate_a + (row * GdnLocal::value_heads);
-            fixed.gdn_scratch = decode_scratch + (row * stride);
-            staging->tokens[index] = lane.token_id;
-            staging->request[index] = {request.work.hidden, request.work.residual};
-            staging->resident[index] = {fixed.hidden, fixed.residual};
-            const int rotary = lane.rotary_position < 0 ? lane.position : lane.rotary_position;
-            const auto scores = fixed.gqa_scores(request.pages.page_count * mxfp8_page_size);
-            const TextModelStateRow final_state{};
-            staging->decode[index] = {
-                {},
-                lane.position,
-                rotary,
-                scores,
-                request.pages,
-                request.caches,
-                request.gdn_replay,
-                final_state,
-            };
+        static_assert(decoder_batch_max_lanes * stride <= qkv_el);
+        auto* scratch = packed + qkv_el;
+        auto* gb = scratch + qkv_el;
+        auto* ga = gb + gate_el;
+        for (int i = 0; i < lay.row_count; ++i) {
+            const auto& l = pkt[i];
+            const auto& req = *l.request;
+            auto& f = work[i];
+            bind_row(f, static_cast<std::size_t>(i), gb, ga);
+            f.gdn_scratch = scratch + (static_cast<std::size_t>(i) * stride);
+            staging->tokens[i] = l.token_id;
+            staging->request[i] = {req.work.hidden, req.work.residual};
+            staging->resident[i] = {f.hidden, f.residual};
+            const int rotary = l.rotary_position < 0 ? l.position : l.rotary_position;
+            auto& d = staging->decode[i];
+            d = {};
+            d.position = l.position;
+            d.rotary_position = rotary;
+            d.scores = f.gqa_scores(req.pages.page_count * mxfp8_page_size);
+            d.pages = req.pages;
+            d.caches = req.caches;
+            d.gdn_replay = req.gdn_replay;
         }
         return true;
     }
 
-    static bool prepare_long(GqaBinding& layer, const Layout& layout) {
-        int long_lane = 0;
-        for (int lane = 0; lane < layout.lane_count; ++lane) {
-            const auto& entry = layout.lanes[lane];
-            if (entry.long_start == entry.depth)
+    static bool prepare_long(GqaBinding& layer, const Layout& lay) {
+        int ll = 0;
+        for (int l = 0; l < lay.lane_count; ++l) {
+            const auto& e = lay.lanes[l];
+            if (e.long_start == e.depth)
                 continue;
-            auto& binding = layer.long_reads[long_lane++];
-            auto& request = binding.request;
-            const auto& seed = layer.reads[entry.rows[entry.long_start]];
-            const bool encode = !same_map(request.cache, seed.cache);
-            request.pages = seed.pages;
-            request.first = seed.position;
-            request.count = entry.depth - entry.long_start;
-            for (int depth = 0; depth < request.count; ++depth) {
-                request.rows[depth] = layer.reads[entry.rows[entry.long_start + depth]].buffers;
-            }
-            if (encode) {
-                request.cache = seed.cache;
-                const auto status = gqa_decode::prepare_long_decode_binding(binding);
-                if (!status || *status != cudaSuccess)
-                    request.cache = {};
-                if (!status)
+            auto& b = layer.long_reads[ll++];
+            auto& req = b.request;
+            const auto& seed = layer.reads[e.rows[e.long_start]];
+            const bool enc = !same_map(req.cache, seed.cache);
+            req.pages = seed.pages;
+            req.first = seed.position;
+            req.count = e.depth - e.long_start;
+            for (int d = 0; d < req.count; ++d)
+                req.rows[d] = layer.reads[e.rows[e.long_start + d]].buffers;
+            if (enc) {
+                req.cache = seed.cache;
+                const auto st = gqa_decode::prepare_long_decode_binding(b);
+                if (!st || *st != cudaSuccess)
+                    req.cache = {};
+                if (!st)
                     return false;
-                check(*status, "Encode TP verifier KV tensor maps");
+                check(*st, "Encode TP verifier KV tensor maps");
             }
         }
         return true;
     }
-
-    static constexpr auto value_elements = std::size_t{max_rows} * GdnLocal::value_width;
-    static constexpr auto qkv_elements = std::size_t{max_rows} * GdnLocal::qkv_width;
-    static constexpr auto gate_elements = std::size_t{max_rows} * GdnLocal::value_heads;
 
     int device;
     cudaStream_t stream;
@@ -478,116 +429,111 @@ struct Rank {
     DeviceBinding* staging = nullptr;
     void* host = nullptr;
     cudaEvent_t edge = nullptr;
-    Bf16* attention;
-    Bf16* z;
-    Bf16* observed;
-    Bf16* packed;
+    Bf16 *attention, *z, *observed, *packed;
     int allocated = 0;
     Workspace work[max_rows];
     gdn_replay_ssm::Lane gdn[max_lanes];
 };
+
+void sync_edge(const Rank& src, const Rank& dst, const char* rec_op, const char* wait_op) {
+    {
+        const DeviceScope scope(src.device);
+        check(cudaEventRecord(src.edge, src.stream), rec_op);
+    }
+    const DeviceScope scope(dst.device);
+    check(cudaStreamWaitEvent(dst.stream, src.edge), wait_op);
+}
 }
 
 class Graph {
   public:
-    Graph(const std::array<int, 2>& devices, const std::array<cudaStream_t, 2>& streams)
+    Graph(const std::array<int, 2>& devs, const std::array<cudaStream_t, 2>& streams)
         : execution(current_cuda_execution()), api(cuda_execution_api(execution)) {
-        for (int rank = 0; rank < 2; ++rank) {
-            const DeviceScope scope(devices[rank]);
-            ranks[rank] = std::make_unique<Rank>(devices[rank], streams[rank]);
+        for (int r = 0; r < 2; ++r) {
+            const DeviceScope scope(devs[r]);
+            ranks[r] = std::make_unique<Rank>(devs[r], streams[r]);
         }
     }
 
     ~Graph() {
-        if (!shutdown()) {
-            for (auto& rank : ranks)
-                std::ignore = rank.release();
-        }
+        if (!shutdown())
+            for (auto& r : ranks)
+                std::ignore = r.release();
     }
     Graph(const Graph&) = delete;
     Graph& operator=(const Graph&) = delete;
     Graph(Graph&&) = delete;
     Graph& operator=(Graph&&) = delete;
 
-    bool matches(const std::array<int, 2>& devices,
-                 const std::array<cudaStream_t, 2>& streams) const {
-        const auto selected = current_cuda_execution();
-        if (execution.api != selected.api || execution.context != selected.context)
-            return false;
-        for (int rank = 0; rank < 2; ++rank) {
-            if (ranks[rank]->device != devices[rank] || ranks[rank]->stream != streams[rank]) {
-                return false;
-            }
-        }
-        return true;
+    bool matches(const std::array<int, 2>& devs, const std::array<cudaStream_t, 2>& streams) const {
+        const auto cur = current_cuda_execution();
+        return execution.api == cur.api && execution.context == cur.context &&
+               ranks[0]->device == devs[0] && ranks[1]->device == devs[1] &&
+               ranks[0]->stream == streams[0] && ranks[1]->stream == streams[1];
     }
 
-    bool shutdown(bool device_fenced = false) noexcept {
+    bool shutdown(bool fenced = false) noexcept {
         if (closed)
             return true;
         try {
-            if (in_flight && !device_fenced) {
-                for (const auto& rank : ranks) {
-                    const DeviceScope scope(rank->device);
+            if (in_flight && !fenced) {
+                for (const auto& r : ranks) {
+                    const DeviceScope scope(r->device);
                     check(static_cast<cudaError_t>(
-                              api.synchronize_stream(execution.context, rank->stream)),
+                              api.synchronize_stream(execution.context, r->stream)),
                           "Fence TP verifier replay");
                 }
             }
             in_flight = false;
             const DeviceScope scope(ranks[0]->device);
-            for (auto& entry : entries)
-                destroy(entry);
-            for (const auto& rank : ranks)
-                rank->close();
+            for (auto& e : entries)
+                destroy(e);
+            for (const auto& r : ranks)
+                r->close();
             closed = true;
             return true;
-        } catch (const CudaError& error) {
-            cleanup(error.status, error.what());
+        } catch (const CudaError& err) {
+            warn_cuda(err.status, err.what());
             return false;
         }
     }
 
     template <typename Packet, typename Forward>
-    int replay(const Packet& input, const Layout& layout, const Forward& forward,
-               bool& replicated) {
+    int replay(const Packet& in, const Layout& lay, const Forward& fwd, bool& replicated) {
         if (in_flight) {
             const DeviceScope scope(ranks[0]->device);
-            const auto completed = cudaEventQuery(ranks[0]->edge);
-            if (completed == cudaErrorNotReady)
+            const auto st = cudaEventQuery(ranks[0]->edge);
+            if (st == cudaErrorNotReady)
                 return -1;
-            check(completed, "Check previous TP graph replay");
+            check(st, "Check previous TP graph replay");
             in_flight = false;
         }
-        auto& entry = entry_for(layout);
-        if (entry.rejected)
+        auto& e = entry_for(lay);
+        if (e.rejected)
             return -1;
         try {
-            for (int rank = 0; rank < 2; ++rank) {
-                auto& state = *ranks[rank];
-                const DeviceScope scope(state.device);
-                state.allocate_rows(layout.row_count);
-                if (!state.prepare(input[rank], layout))
+            for (int r = 0; r < 2; ++r) {
+                const DeviceScope scope(ranks[r]->device);
+                ranks[r]->allocate_rows(lay.row_count);
+                if (!ranks[r]->prepare(in[r], lay))
                     return -1;
             }
-            if (!entry.executable && !capture(entry, input, layout, forward)) {
-                reject(entry, "incomplete capture");
+            if (!e.executable && !capture(e, in, lay, fwd)) {
+                reject(e, "incomplete capture");
                 return -1;
             }
-        } catch (const CudaError& error) {
-            if (entry.source != nullptr || entry.executable != nullptr ||
-                !capture_rejected(error.status))
+        } catch (const CudaError& err) {
+            if (e.source || e.executable || !capture_rejected(err.status))
                 throw;
             const auto pending = cudaGetLastError();
-            if (pending != error.status && !capture_rejected(pending)) {
+            if (pending != err.status && !capture_rejected(pending))
                 check(pending, "Check CUDA status before eager TP verification");
-            }
-            reject(entry, error.what());
+            reject(e, err.what());
             return -1;
         }
-        submit(entry.executable, layout);
-        replicated = entry.replicated;
-        return entry.two_shot;
+        submit(e.executable, lay);
+        replicated = e.replicated;
+        return e.two_shot;
     }
 
     void complete() noexcept {
@@ -603,204 +549,175 @@ class Graph {
         SglangCudaGraphExecV1* executable = nullptr;
         SglangCudaGraphV1* source = nullptr;
         std::uint64_t used = 0;
-        bool rejected = false;
+        bool rejected = false, replicated = false;
         int two_shot = 0;
-        bool replicated = false;
     };
 
-    static void reject(Entry& entry, const char* reason) {
-        entry.rejected = true;
-        std::cerr << "sglang decoder: TP verifier graph lanes=" << entry.layout.lane_count
-                  << " rows=" << entry.layout.row_count << " declined: " << reason << '\n';
+    static void reject(Entry& e, const char* reason) {
+        e.rejected = true;
+        std::cerr << "sglang decoder: TP verifier graph lanes=" << e.layout.lane_count
+                  << " rows=" << e.layout.row_count << " declined: " << reason << '\n';
     }
 
-    void destroy_source(Entry& entry) const {
-        if (entry.source != nullptr) {
-            check(static_cast<cudaError_t>(api.destroy_graph(execution.context, entry.source)),
-                  "Destroy TP verifier source graph");
-            entry.source = nullptr;
-        }
-    }
-
-    void destroy(Entry& entry) const {
-        if (entry.executable != nullptr) {
+    void destroy_source(Entry& e) const {
+        if (e.source != nullptr)
             check(static_cast<cudaError_t>(
-                      api.destroy_graph_exec(execution.context, entry.executable)),
-                  "Destroy TP verifier executable");
-            entry.executable = nullptr;
-        }
-        destroy_source(entry);
+                      api.destroy_graph(execution.context, std::exchange(e.source, nullptr))),
+                  "Destroy TP verifier source graph");
     }
 
-    Entry& entry_for(const Layout& layout) {
-        auto* replacement = entries.begin();
+    void destroy(Entry& e) const {
+        if (e.executable != nullptr)
+            check(static_cast<cudaError_t>(api.destroy_graph_exec(
+                      execution.context, std::exchange(e.executable, nullptr))),
+                  "Destroy TP verifier executable");
+        destroy_source(e);
+    }
+
+    Entry& entry_for(const Layout& lay) {
+        auto* rep = entries.begin();
         for (auto* it = entries.begin(); it != entries.end(); ++it) {
-            if (it->used != 0 && it->layout == layout) {
+            if (it->used != 0 && it->layout == lay) {
                 it->used = ++clock;
                 return *it;
             }
-            if (it->used < replacement->used)
-                replacement = it;
+            if (it->used < rep->used)
+                rep = it;
         }
         const DeviceScope scope(ranks[0]->device);
-        destroy(*replacement);
-        *replacement = {.layout = layout, .used = ++clock};
-        return *replacement;
+        destroy(*rep);
+        *rep = {.layout = lay, .used = ++clock};
+        return *rep;
     }
 
-    static HostBinding make_binding(const Rank& rank, const Layout& layout) {
-        HostBinding result{
-            rank.stream,         rank.table,          layout.row_count,   layout.lane_count,
-            layout.max_depth,    layout.short_rows,   layout.short_count, layout.split_rows,
-            layout.splits,       layout.split_groups, layout.long_count,  layout.long_shape,
-            layout.decode_split,
+    static HostBinding make_binding(const Rank& r, const Layout& l) {
+        HostBinding b{
+            r.stream,     r.table,       l.row_count,    l.lane_count, l.max_depth,
+            l.short_rows, l.short_count, l.split_rows,   l.splits,     l.split_groups,
+            l.long_count, l.long_shape,  l.decode_split,
         };
-        result.short_split_rows = layout.short_split_rows;
-        result.short_split_count = layout.short_split_count;
-        return result;
+        b.short_split_rows = l.short_split_rows;
+        b.short_split_count = l.short_split_count;
+        return b;
+    }
+
+    static void copy_rows(const Rank& r, int rows, bool out) {
+        const DeviceScope scope(r.device);
+        check(exchange_rows(r.table, rows, out, r.stream), "Capture TP verifier row copy");
     }
 
     template <typename Forward>
-    bool enqueue_capture(const Input& input, const Layout& layout, const Forward& forward) {
-        std::array<std::array<VerificationRow, max_rows>, 2> resident;
-        for (int rank = 0; rank < 2; ++rank) {
-            for (int index = 0; index < layout.row_count; ++index) {
-                resident[rank][index] = input[rank][index];
-                resident[rank][index].work = &ranks[rank]->work[index];
+    bool enqueue_capture(const Input& in, const Layout& lay, const Forward& fwd) {
+        std::array<std::array<VerificationRow, max_rows>, 2> res;
+        for (int r = 0; r < 2; ++r) {
+            for (int i = 0; i < lay.row_count; ++i) {
+                res[r][i] = in[r][i];
+                res[r][i].work = &ranks[r]->work[i];
             }
-            copy_rows(*ranks[rank], layout.row_count, false);
+            copy_rows(*ranks[r], lay.row_count, false);
         }
-        const bool replicated = forward(Input{resident[0].data(), resident[1].data()});
-        for (const auto& rank : ranks)
-            copy_rows(*rank, layout.row_count, true);
-        return replicated;
+        const bool rep = fwd(Input{res[0].data(), res[1].data()});
+        for (const auto& r : ranks)
+            copy_rows(*r, lay.row_count, true);
+        return rep;
     }
 
     template <typename Forward>
-    bool enqueue_capture([[maybe_unused]] const DecodeInput& input, const Layout& layout,
-                         const Forward& forward) {
-        std::array<std::array<BatchGraphLane, decoder_batch_max_lanes>, 2> resident;
-        for (int rank = 0; rank < 2; ++rank) {
-            for (int index = 0; index < layout.row_count; ++index) {
-                resident[rank][index] = {
-                    &ranks[rank]->work[index],
-                    &ranks[rank]->table->decode[index],
-                };
-            }
-        }
-        const bool replicated = forward(resident[0].data(), resident[1].data());
-        for (const auto& rank : ranks)
-            copy_rows(*rank, layout.row_count, true);
-        return replicated;
-    }
-
-    static void copy_rows(const Rank& rank, int rows, bool output) {
-        const DeviceScope scope(rank.device);
-        check(exchange_rows(rank.table, rows, output, rank.stream), "Capture TP verifier row copy");
+    bool enqueue_capture([[maybe_unused]] const DecodeInput& input, const Layout& lay,
+                         const Forward& fwd) {
+        std::array<std::array<BatchGraphLane, decoder_batch_max_lanes>, 2> res;
+        for (int r = 0; r < 2; ++r)
+            for (int i = 0; i < lay.row_count; ++i)
+                res[r][i] = {&ranks[r]->work[i], &ranks[r]->table->decode[i]};
+        const bool rep = fwd(res[0].data(), res[1].data());
+        for (const auto& r : ranks)
+            copy_rows(*r, lay.row_count, true);
+        return rep;
     }
 
     template <typename Packet, typename Forward>
-    bool capture(Entry& entry, const Packet& input, const Layout& layout, const Forward& forward) {
+    bool capture(Entry& e, const Packet& in, const Layout& lay, const Forward& fwd) {
         const auto& root = *ranks[0];
         const auto& peer = *ranks[1];
         const DeviceScope root_scope(root.device);
         check(cudaGetLastError(), "Check CUDA status before TP verifier capture");
         check(static_cast<cudaError_t>(api.begin_capture(execution.context, root.stream)),
               "Begin TP verifier capture");
-        HostBinding bindings[]{make_binding(root, layout), make_binding(peer, layout)};
+        HostBinding bindings[]{make_binding(root, lay), make_binding(peer, lay)};
         bool joined = false;
-        std::exception_ptr error;
+        std::exception_ptr err;
         try {
-            check(cudaEventRecord(root.edge, root.stream), "Fork TP verifier capture");
-            {
-                const DeviceScope scope(peer.device);
-                check(cudaStreamWaitEvent(peer.stream, root.edge), "Join TP verifier capture");
-                joined = true;
-            }
+            sync_edge(root, peer, "Fork TP verifier capture", "Join TP verifier capture");
+            joined = true;
             active_bindings() = {&bindings[0], &bindings[1]};
-            entry.replicated = enqueue_capture(input, layout, forward);
+            e.replicated = enqueue_capture(in, lay, fwd);
         } catch (...) {
-            error = std::current_exception();
+            err = std::current_exception();
         }
         active_bindings() = {};
         if (joined) {
             try {
-                {
-                    const DeviceScope scope(peer.device);
-                    check(cudaEventRecord(peer.edge, peer.stream),
-                          "Record TP verifier capture tail");
-                }
-                check(cudaStreamWaitEvent(root.stream, peer.edge), "Merge TP verifier capture");
+                sync_edge(peer, root, "Record TP verifier capture tail",
+                          "Merge TP verifier capture");
             } catch (...) {
-                if (!error)
-                    error = std::current_exception();
+                if (!err)
+                    err = std::current_exception();
             }
         }
-        const auto ended = static_cast<cudaError_t>(
-            api.end_capture(execution.context, root.stream, &entry.source));
+        const auto ended =
+            static_cast<cudaError_t>(api.end_capture(execution.context, root.stream, &e.source));
         if (!streams_available({root.device, peer.device}, {root.stream, peer.stream})) {
-            destroy_source(entry);
+            destroy_source(e);
             throw std::runtime_error("TP verifier stream remains in capture");
         }
         const bool complete =
-            std::all_of(std::begin(bindings), std::end(bindings), [&](const HostBinding& binding) {
-                return binding.gqa_calls == full_attention_layers &&
-                       binding.gdn_calls == gdn_layers &&
-                       binding.collectives == collectives_per_forward;
+            std::all_of(std::begin(bindings), std::end(bindings), [](const HostBinding& b) {
+                return b.gqa_calls == full_attention_layers && b.gdn_calls == gdn_layers &&
+                       b.collectives == collectives_per_forward;
             });
-        if (ended != cudaSuccess || error || !complete) {
-            destroy_source(entry);
+        if (ended != cudaSuccess || err || !complete) {
+            destroy_source(e);
             if (CudaError::terminal(ended))
                 check(ended, "End TP verifier capture");
-            if (error)
-                std::rethrow_exception(error);
+            if (err)
+                std::rethrow_exception(err);
             check(ended, "End TP verifier capture");
             return false;
         }
-        const auto instantiated = static_cast<cudaError_t>(
-            api.instantiate_graph(execution.context, entry.source, &entry.executable));
-        destroy_source(entry);
-        if (instantiated == cudaErrorInvalidValue) {
-            const auto pending = cudaGetLastError();
-            if (pending != instantiated)
+        const auto inst = static_cast<cudaError_t>(
+            api.instantiate_graph(execution.context, e.source, &e.executable));
+        destroy_source(e);
+        if (inst == cudaErrorInvalidValue) {
+            if (const auto pending = cudaGetLastError(); pending != inst)
                 check(pending, "Check rejected TP verifier executable");
             return false;
         }
-        entry.two_shot = bindings[0].two_shot;
-        check(instantiated, "Instantiate TP verifier graph");
+        e.two_shot = bindings[0].two_shot;
+        check(inst, "Instantiate TP verifier graph");
         return true;
     }
 
-    void submit(SglangCudaGraphExecV1* executable, const Layout& layout) {
+    void submit(SglangCudaGraphExecV1* exec, const Layout& lay) {
         const auto& root = *ranks[0];
         const auto& peer = *ranks[1];
-        const std::size_t bytes =
-            layout.ordinary
-                ? offsetof(DeviceBinding, decode) + (layout.row_count * sizeof(BatchDecodeBinding))
-                : sizeof(DeviceBinding);
+        const std::size_t bytes = lay.ordinary ? offsetof(DeviceBinding, decode) +
+                                                     (lay.row_count * sizeof(BatchDecodeBinding))
+                                               : sizeof(DeviceBinding);
         in_flight = true;
-        for (auto& rank : ranks) {
-            const DeviceScope scope(rank->device);
-            check(cudaMemcpyAsync(rank->table, rank->staging, bytes, cudaMemcpyHostToDevice,
-                                  rank->stream),
+        for (auto& r : ranks) {
+            const DeviceScope scope(r->device);
+            check(cudaMemcpyAsync(r->table, r->staging, bytes, cudaMemcpyHostToDevice, r->stream),
                   "Upload TP verifier binding");
         }
-        {
-            const DeviceScope scope(peer.device);
-            check(cudaEventRecord(peer.edge, peer.stream), "Publish peer TP verifier inputs");
-        }
+        sync_edge(peer, root, "Publish peer TP verifier inputs",
+                  "Wait for peer TP verifier inputs");
         {
             const DeviceScope scope(root.device);
-            check(cudaStreamWaitEvent(root.stream, peer.edge), "Wait for peer TP verifier inputs");
-            check(static_cast<cudaError_t>(
-                      api.launch_graph(execution.context, executable, root.stream)),
+            check(static_cast<cudaError_t>(api.launch_graph(execution.context, exec, root.stream)),
                   "Replay TP verifier graph");
-            check(cudaEventRecord(root.edge, root.stream), "Publish TP verifier completion");
         }
-        {
-            const DeviceScope scope(peer.device);
-            check(cudaStreamWaitEvent(peer.stream, root.edge), "Order peer TP verifier completion");
-        }
+        sync_edge(root, peer, "Publish TP verifier completion",
+                  "Order peer TP verifier completion");
     }
 
     const SglangCapabilityV1 execution;
@@ -808,45 +725,46 @@ class Graph {
     std::array<std::unique_ptr<Rank>, 2> ranks{};
     std::array<Entry, graph_slots> entries{};
     std::uint64_t clock = 0;
-    bool in_flight = false;
-    bool closed = false;
+    bool in_flight = false, closed = false;
 };
 
 namespace {
 
 template <typename Packet, typename Forward>
-bool replay(std::shared_ptr<Graph>& owner, bool& disabled, const Packet& input,
-            const Layout& layout, const std::array<int, 2>& devices,
-            const std::array<cudaStream_t, 2>& streams, TensorParallel& group,
-            const Forward& forward, bool& replicated) {
-    const auto count = static_cast<std::size_t>(layout.row_count) * hidden_size;
+bool try_replay_graph(std::shared_ptr<Graph>& owner, bool& disabled, cudaStream_t& cap_stream,
+                      const Packet& in, const std::optional<Layout>& lay,
+                      const std::array<int, 2>& devs, const std::array<cudaStream_t, 2>& streams,
+                      TensorParallel& group, const Forward& fwd, bool& replicated) {
+    if (!lay)
+        return false;
+    cap_stream = streams[0];
+    const auto count = static_cast<std::size_t>(lay->row_count) * hidden_size;
     if (disabled || !group.fused_graph_eligible() ||
         (!group.supports_mnnvl_oneshot(count) && !group.supports_mnnvl_twoshot(count)) ||
-        !streams_available(devices, streams))
+        !streams_available(devs, streams))
         return false;
     if (!owner) {
         check(cudaGetLastError(), "Check CUDA status before TP verifier allocation");
         try {
-            owner = std::make_shared<Graph>(devices, streams);
-        } catch (const CudaError& error) {
-            if (!capture_rejected(error.status))
+            owner = std::make_shared<Graph>(devs, streams);
+        } catch (const CudaError& err) {
+            if (!capture_rejected(err.status))
                 throw;
-            const auto pending = cudaGetLastError();
-            if (pending != error.status && !capture_rejected(pending)) {
+            if (const auto pending = cudaGetLastError();
+                pending != err.status && !capture_rejected(pending))
                 check(pending, "Check CUDA status after TP verifier allocation");
-            }
             disabled = true;
-            cleanup(error.status, "Disable TP verifier graph scratch allocation");
+            warn_cuda(err.status, "Disable TP verifier graph scratch allocation");
             return false;
         }
     }
-    if (!owner->matches(devices, streams))
+    if (!owner->matches(devs, streams))
         return false;
     try {
-        const int two_shot = owner->replay(input, layout, forward, replicated);
+        const int two_shot = owner->replay(in, *lay, fwd, replicated);
         if (two_shot < 0)
             return false;
-        group.record_fused_graph_replay(layout.row_count, collectives_per_forward, two_shot);
+        group.record_fused_graph_replay(lay->row_count, collectives_per_forward, two_shot);
     } catch (...) {
         if (owner->pending())
             group.fail_fused_graph_replay();
@@ -854,7 +772,6 @@ bool replay(std::shared_ptr<Graph>& owner, bool& disabled, const Packet& input,
     }
     return true;
 }
-
 }
 
 Submission::Submission(TensorParallel& transport, Graph* graph) noexcept
@@ -870,8 +787,8 @@ Submission::~Submission() {
         owner->complete();
 }
 
-bool close(std::shared_ptr<Graph>& owner, TensorParallel& group, bool device_fenced) noexcept {
-    if (auto* graph = owner.get(); graph != nullptr && !graph->shutdown(device_fenced)) {
+bool close(std::shared_ptr<Graph>& owner, TensorParallel& group, bool fenced) noexcept {
+    if (auto* g = owner.get(); (g != nullptr) && !g->shutdown(fenced)) {
         group.fail_fused_graph_replay();
         return false;
     }
@@ -880,26 +797,24 @@ bool close(std::shared_ptr<Graph>& owner, TensorParallel& group, bool device_fen
 }
 
 bool owns_collective(const cudaStream_t streams[], int rows) {
-    const auto& active = active_bindings();
-    return active[0] != nullptr && active[1] != nullptr && active[0]->stream == streams[0] &&
-           active[1]->stream == streams[1] && active[0]->rows == rows && active[1]->rows == rows;
+    const auto& a = active_bindings();
+    return (a[0] != nullptr) && (a[1] != nullptr) && a[0]->stream == streams[0] &&
+           a[1]->stream == streams[1] && a[0]->rows == rows && a[1]->rows == rows;
 }
 
 void record_collective(cudaStream_t stream, bool two_shot) {
-    const auto& active = active_bindings();
-    if (active[0] != nullptr && active[1] != nullptr && active[0]->stream == stream) {
-        for (auto* rank : active) {
-            ++rank->collectives;
-            rank->two_shot += static_cast<int>(two_shot);
+    const auto& a = active_bindings();
+    if ((a[0] != nullptr) && (a[1] != nullptr) && a[0]->stream == stream)
+        for (auto* r : a) {
+            ++r->collectives;
+            r->two_shot += static_cast<int>(two_shot);
         }
-    }
 }
 
 HostBinding* binding(cudaStream_t stream) {
-    for (auto* rank : active_bindings()) {
-        if (rank != nullptr && rank->stream == stream)
-            return rank;
-    }
+    for (auto* r : active_bindings())
+        if ((r != nullptr) && r->stream == stream)
+            return r;
     return nullptr;
 }
 }
@@ -914,27 +829,25 @@ tp_verify_graph::Graph* Decoder::Model::forward_verification_tp(
     std::uint8_t* primary_packed, std::uint8_t* peer_packed, bool greedy, bool capture,
     bool& eager_replicated) const {
     const tp_verify_graph::Input input{rows, peer_rows};
-    const auto forward = [&](const tp_verify_graph::Input& live) {
+    const auto fwd = [&](const tp_verify_graph::Input& live) {
         return forward_layers_tp(peer, live[0], live[1], total, stream, group, peer_stream,
                                  primary_partials, peer_partials, primary_packed, peer_packed,
                                  count == 1 && greedy);
     };
-    if (capture && tp != nullptr &&
-        (tp->verification_capture_stream == nullptr || tp->verification_capture_stream == stream)) {
-        const auto layout =
+    if (capture && (tp != nullptr) &&
+        ((tp->verification_capture_stream == nullptr) ||
+         tp->verification_capture_stream == stream)) {
+        const auto lay =
             tp_verify_graph::plan(input, count, total, {stream, peer_stream},
                                   count == 1 && greedy && total >= 3 && total <= fused_verify_rows,
-                                  primary_packed != nullptr && peer_packed != nullptr);
-        if (layout)
-            tp->verification_capture_stream = stream;
-        if (layout &&
-            tp_verify_graph::replay(tp->verification_capture, tp->verification_capture_disabled,
-                                    input, *layout, {device, peer.device}, {stream, peer_stream},
-                                    group, forward, eager_replicated)) {
+                                  (primary_packed != nullptr) && (peer_packed != nullptr));
+        if (tp_verify_graph::try_replay_graph(
+                tp->verification_capture, tp->verification_capture_disabled,
+                tp->verification_capture_stream, input, lay, {device, peer.device},
+                {stream, peer_stream}, group, fwd, eager_replicated))
             return tp->verification_capture.get();
-        }
     }
-    eager_replicated = forward(input);
+    eager_replicated = fwd(input);
     return nullptr;
 }
 
@@ -943,40 +856,37 @@ bool Decoder::Model::forward_tp(const Model& peer, const ForwardLane* primary_la
                                 cudaStream_t peer_stream, TensorParallel& group,
                                 const TpPartials& primary_partials, const TpPartials& peer_partials,
                                 bool capture) const {
-    if (primary_lanes == nullptr || peer_lanes == nullptr || count < 1 ||
-        count > decoder_batch_max_lanes) {
+    if ((primary_lanes == nullptr) || (peer_lanes == nullptr) || count < 1 ||
+        count > decoder_batch_max_lanes)
         throw std::invalid_argument("Invalid decoder batch width");
-    }
     const tp_verify_graph::DecodeInput input{primary_lanes, peer_lanes};
-    if (capture && tp != nullptr &&
-        (tp->verification_capture_stream == nullptr || tp->verification_capture_stream == stream)) {
-        const auto layout = tp_verify_graph::plan_decode(input, count);
-        const auto forward = [&](const BatchGraphLane* primary, const BatchGraphLane* second) {
-            const Bf16* embeddings[] = {embedding, peer.embedding};
-            const BatchGraphLane* lanes[] = {primary, second};
-            const int devices[] = {device, peer.device};
-            const cudaStream_t streams[] = {stream, peer_stream};
-            for (int rank = 0; rank < 2; ++rank) {
-                const DeviceScope scope(devices[rank]);
-                VerificationCopyRows outputs{};
-                for (int index = 0; index < count; ++index) {
-                    outputs.destination[index] = lanes[rank][index].work->residual;
-                }
-                const auto* table = tp_verify_graph::binding(streams[rank])->device;
-                check(gather_verification_embeddings(embeddings[rank], table->tokens, outputs,
-                                                     count, streams[rank]),
+    if (capture && (tp != nullptr) &&
+        ((tp->verification_capture_stream == nullptr) ||
+         tp->verification_capture_stream == stream)) {
+        const auto lay = tp_verify_graph::plan_decode(input, count);
+        const auto fwd = [&](const BatchGraphLane* p, const BatchGraphLane* s) {
+            const Bf16* embs[] = {embedding, peer.embedding};
+            const BatchGraphLane* ls[] = {p, s};
+            const int devs[] = {device, peer.device};
+            const cudaStream_t strms[] = {stream, peer_stream};
+            for (int r = 0; r < 2; ++r) {
+                const DeviceScope scope(devs[r]);
+                VerificationCopyRows out{};
+                for (int i = 0; i < count; ++i)
+                    out.destination[i] = ls[r][i].work->residual;
+                check(gather_verification_embeddings(
+                          embs[r], tp_verify_graph::binding(strms[r])->device->tokens, out, count,
+                          strms[r]),
                       "Capture TP decode embeddings");
             }
-            return forward_layers_tp(peer, primary, second, count, stream, group, peer_stream,
+            return forward_layers_tp(peer, p, s, count, stream, group, peer_stream,
                                      primary_partials, peer_partials);
         };
         bool replicated = false;
-        if (layout)
-            tp->verification_capture_stream = stream;
-        if (layout &&
-            tp_verify_graph::replay(tp->verification_capture, tp->verification_capture_disabled,
-                                    input, *layout, {device, peer.device}, {stream, peer_stream},
-                                    group, forward, replicated))
+        if (tp_verify_graph::try_replay_graph(
+                tp->verification_capture, tp->verification_capture_disabled,
+                tp->verification_capture_stream, input, lay, {device, peer.device},
+                {stream, peer_stream}, group, fwd, replicated))
             return true;
     }
     using forward_detail::embed_forward_lanes;

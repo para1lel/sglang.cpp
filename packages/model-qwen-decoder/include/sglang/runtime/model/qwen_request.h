@@ -4,10 +4,11 @@
 #include "sglang/decoder.h"
 #include "sglang/decoder_constraint.h"
 #include "sglang/decoder_cuda.cuh"
-#include "sglang/decoder_sampling.h"
+#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
 #include "sglang/runtime/backend/cuda_resources.h"
-#include "sglang/runtime/model/qwen_layers.h"
 #include "sglang/runtime/cache/prefix_residency.h"
+#include "sglang/runtime/cache/prefix_snapshot.h"
+#include "sglang/runtime/model/qwen_layers.h"
 #include "sglang/text/gdn/replay_ssm.h"
 
 #include <array>
@@ -23,8 +24,6 @@ struct TransferBuffers {
     std::vector<std::int32_t> logical_pages;
     int winner = -1;
     std::vector<Bf16> logits;
-    std::vector<float> adjusted_logits;
-    std::vector<DecoderLogit> repetition_logits;
     std::shared_ptr<void> verification_results;
     std::shared_ptr<void> mtp_constraint_inputs;
 };
@@ -103,7 +102,6 @@ struct LogitSelection {
 void select_constrained(LogitSelection work, const ConstraintWorkspace& scratch,
                         ConstraintCandidates allowed, const SamplingParameters* sampling,
                         int position, void* sampling_workspace, cudaStream_t stream);
-
 void select_constrained(const Workspace& work, const ConstraintWorkspace& scratch,
                         const ConstraintCursor& cursor, const SamplingParameters* sampling,
                         int position, void* sampling_workspace, cudaStream_t stream);
@@ -118,21 +116,11 @@ struct RequestKvStorage {
 };
 
 struct Request {
-    struct StorageOptions {
-        int capacity;
-        bool reusable;
-        int kv_limit;
-    };
+    explicit Request(int device, RequestBlockCache* cache = nullptr);
 
-    explicit Request(int device, bool reusable = false, RequestBlockCache* cache = nullptr);
-    Request(int device, StorageOptions storage, std::shared_ptr<const void> owners);
-
-    void initialize(int capacity, cudaStream_t stream, int kv_limit = 0);
     void initialize(int capacity, cudaStream_t stream, RequestKvStorage storage);
     void grow_kv(int positions, int written, cudaStream_t stream);
-    void initialize_kv(int capacity, cudaStream_t stream, RequestKvStorage storage);
     void reset(cudaStream_t stream);
-    void reset();
     void reset_gdn_replay(cudaStream_t stream);
     void materialize_gdn(cudaStream_t stream);
     void prepare_minimum_stops(const DecoderOptions& options, cudaStream_t stream);
@@ -142,7 +130,6 @@ struct Request {
     PrefixPages shared_prefix_pages;
     QwenAllocations memory;
     Workspace work;
-    int* decode_position;
     Mxfp8PageTable pages;
     std::array<Mxfp8KvCache, full_attention_layers> caches;
     int kv_limit = 0;
@@ -160,4 +147,6 @@ struct Request {
     OutputPenalties output_penalties;
 };
 
+void restore_prefill_snapshot(Request& request, const PrefixPrefillSnapshot& snapshot,
+                              cudaStream_t stream);
 }

@@ -12,6 +12,7 @@ inline constexpr int batch_prefill_tile_rows = 1024;
 inline constexpr int min_partial_prefill_rows = 256;
 
 class DeviceArena;
+class PrefixPrefillSnapshot;
 
 void reclaim_prefill_workspaces(int device);
 
@@ -31,8 +32,6 @@ struct PromptLogprobCapture {
 
 void finish_prompt_logprobs(const DecoderOptions& options, DecoderPromptLogprobs& scores,
                             DecoderBatchStep& result);
-
-class PrefixPrefillSnapshot;
 
 struct PrefillCheckpoint {
     int end = 0;
@@ -95,28 +94,21 @@ class PrefillWorkspace {
     PrefillWorkspace(PrefillWorkspace&&) = delete;
     PrefillWorkspace& operator=(PrefillWorkspace&&) = delete;
 
-    std::size_t bytes() const;
     void close();
-
-    cudaStream_t stream() const;
-    int capacity() const;
-    void* data() const;
-    PairedPrefillScratch long_gqa_staging() const;
+    bool allow_peer_access(int peer_device);
     bool resident_gqa_staging() const;
 
-  private:
-    friend class PrefillPeerNorm;
-    bool allow_peer_access(int peer_device);
-    cudaError_t release() noexcept;
+    cudaStream_t stream;
+    int capacity;
+    void* data = nullptr;
+    std::size_t bytes = 0;
+    PairedPrefillScratch staging{};
+    bool resident_staging = false;
 
-    cudaStream_t stream_;
-    int capacity_;
-    void* data_ = nullptr;
-    std::size_t bytes_ = 0;
-    PairedPrefillScratch staging_{};
+  private:
+    cudaError_t release() noexcept;
     cudaError_t release_status_ = cudaSuccess;
     std::shared_ptr<DeviceArena> arena_;
-    bool resident_staging_ = false;
 };
 
 class PrefillPeerNorm {
@@ -144,15 +136,4 @@ class PrefillPeerNorm {
 };
 
 std::size_t prefill_workspace_bytes(int rows);
-
-struct PrefillTileSpan {
-    int offset = 0;
-    int rows = batch_prefill_tile_rows;
-};
-
-PrefillGrant prefill_tile(PrefillGrant grant, PrefillTileSpan span);
-
-bool try_prefill_projection_groups(const DecoderModel& model, const PrefillGrant* grants, int count,
-                                   cudaStream_t stream, DecoderBatchStepStats& stats);
-
 }

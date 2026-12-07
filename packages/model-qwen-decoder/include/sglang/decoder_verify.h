@@ -1,9 +1,27 @@
 #pragma once
 
 #include "sglang/decoder_internal.h"
+#include "sglang/execution/cuda_api.h"
 #include "sglang/text/gqa/gqa_decode_long.cuh"
 
 namespace sglang::decoder {
+
+struct VerificationCopyRows {
+    static constexpr int capacity = SGLANG_CUDA_ROW_CAPACITY;
+    void* destination[capacity];
+};
+
+struct VerificationEmbeddingTokens {
+    int id[VerificationCopyRows::capacity];
+};
+
+cudaError_t gather_verification_embeddings(const __nv_bfloat16* w, int vocab,
+                                           const VerificationEmbeddingTokens& tok,
+                                           const VerificationCopyRows& out, int n, cudaStream_t s);
+cudaError_t gather_verification_embeddings(const __nv_bfloat16* w, const int* dev_tok,
+                                           const VerificationCopyRows& out, int n, cudaStream_t s);
+cudaError_t scatter_verification_hidden(const __nv_bfloat16* src, const VerificationCopyRows& out,
+                                        int n, cudaStream_t s);
 
 struct DraftDepthScratch;
 struct MtpDraftInput;
@@ -50,9 +68,6 @@ inline constexpr int verification_packet_rows =
     decoder_batch_max_mtp_lanes * target_verify_max_rows;
 inline constexpr int wide_mtp_rows = 2 * verification_packet_rows;
 inline constexpr int max_wide_mtp_rows = max_wide_mtp_lanes * target_verify_max_rows;
-
-void project_verification_bf16(Bf16Weight weight, const VerificationRow* rows, int count,
-                               Bf16* Workspace::* output, cudaStream_t stream);
 
 struct VerificationWorkspace {
     VerificationWorkspace(Allocations& memory, int rows, bool rank_local = false,
@@ -161,16 +176,15 @@ struct MtpRound {
     const Bf16* draft_hidden = nullptr;
     int drafted = 0;
     int consumed = 0;
-
     const MediaPrefill* media = nullptr;
     const DecoderOptions* minimum_options = nullptr;
     const AdjustedLogitsWorkspace* adjustment = nullptr;
 
-    int rotary_delta() const;
-    MtpDraftInput draft_input(int row_position, int token, const Bf16* hidden) const;
     using Emit = std::function<bool(int, const Bf16*, bool, int)>;
     using Cancel = std::function<bool()>;
 
+    int rotary_delta() const;
+    MtpDraftInput draft_input(int row_position, int token, const Bf16* hidden) const;
     int rows() const;
     bool masks_stops(int row) const;
     int winner(int row) const;
@@ -186,7 +200,7 @@ struct MtpRound {
 
 class TargetVerification {
   public:
-    TargetVerification(Request& request, int capacity, int prefix, int rows, bool logits,
+    TargetVerification(Request& request, int capacity, int prefix, int rows,
                        cudaStream_t stream = nullptr,
                        std::shared_ptr<TextLogitCandidate> winners = nullptr,
                        int generated_top_logprobs = -1, bool rank_local_gdn = false);
@@ -202,19 +216,15 @@ class TargetVerification {
     void constrain(const MtpConstraintRound& constraint, const ConstraintWorkspace& scratch,
                    const SamplingParameters* sampling, int first_output, void* sampling_scratch);
     void enqueue_generated_logprobs(int row, void* scratch, const float* adjusted);
-    void read();
     static void read_all(TargetVerification* const* verifiers, int count, cudaStream_t stream);
     void commit(int count);
 
     int winner(int index, bool sampled = false, bool constrained = false) const;
-    bool needs_logits() const;
-    const Bf16* logits(int index) const;
     bool needs_generated_logprobs() const;
     std::shared_ptr<const DecoderTokenLogprobs> generated_logprobs(int index) const;
     int pending_rows() const;
     bool rank_local_gdn() const;
     cudaStream_t stream() const;
-
     Bf16* bf16_head_staging() const;
     Bf16* bf16_head_logits_staging() const;
 
@@ -231,12 +241,10 @@ class TargetVerification {
     std::optional<VerificationWorkspace> eager_workspace_;
     VerificationWorkspace* active_workspace_ = nullptr;
     TextLogitCandidate* host_winners_;
-    Bf16* host_logits_;
     GeneratedLogprobReadback* host_generated_logprobs_ = nullptr;
     int generated_top_logprobs_;
     bool rank_local_gdn_ = false;
 };
 
 std::shared_ptr<TextLogitCandidate> prepare_verification_winners(int slots);
-
 }

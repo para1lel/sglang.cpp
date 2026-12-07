@@ -1,4 +1,3 @@
-#include "sglang/decoder_batch.h"
 #include "sglang/decoder_media_internal.h"
 #include "sglang/decoder_prefill.h"
 
@@ -7,152 +6,73 @@
 namespace sglang::decoder {
 namespace {
 
-auto first_span(const MultimodalPrompt& prompt, int position) {
-    return std::lower_bound(prompt.spans.begin(), prompt.spans.end(), position,
-                            [](const DecoderMediaSpan& span, int token) {
-                                return span.token_begin + span.rows <= token;
-                            });
+auto first_span(const MultimodalPrompt& p, int pos) {
+    return std::lower_bound(
+        p.spans.begin(), p.spans.end(), pos,
+        [](const DecoderMediaSpan& s, int t) { return s.token_begin + s.rows <= t; });
 }
 
-const Bf16* feature_at(const MultimodalInput& input, const DecoderMediaSpan& span, int position) {
-    const auto row = static_cast<std::size_t>(span.feature_begin + position - span.token_begin);
-    return input.features[span.media_index].get() + (row * hidden_size);
+const Bf16* feature_at(const MultimodalInput& in, const DecoderMediaSpan& s, int pos) {
+    return in.features[s.media_index].get() +
+           (static_cast<std::size_t>(s.feature_begin + pos - s.token_begin) * hidden_size);
+}
 }
 
+const Bf16* MediaPrefill::feature(int pos) const {
+    const auto s = first_span(input->prompt, pos);
+    return (s == input->prompt.spans.end() || pos < s->token_begin) ? nullptr
+                                                                    : feature_at(*input, *s, pos);
 }
 
-const Bf16* MediaPrefill::feature(int token_position) const {
-    const auto span = first_span(input->prompt, token_position);
-    if (span == input->prompt.spans.end() || token_position < span->token_begin) {
-        return nullptr;
-    }
-    return feature_at(*input, *span, token_position);
-}
-
-void MediaPrefill::substitute(Bf16* embeddings, int position, int rows, cudaStream_t stream) const {
-    const auto& prompt = input->prompt;
-    const int end = position + rows;
-    constexpr auto row_bytes = hidden_size * sizeof(Bf16);
-    for (auto span = first_span(prompt, position);
-         span != prompt.spans.end() && span->token_begin < end; ++span) {
-        const int start = std::max(position, span->token_begin);
-        const int count = std::min(end, span->token_begin + span->rows) - start;
-        auto* destination = embeddings + (static_cast<std::size_t>(start - position) * hidden_size);
-        check(cudaMemcpyAsync(destination, feature_at(*input, *span, start), count * row_bytes,
+void MediaPrefill::substitute(Bf16* emb, int pos, int rows, cudaStream_t stream) const {
+    const auto& p = input->prompt;
+    const int end = pos + rows;
+    for (auto s = first_span(p, pos); s != p.spans.end() && s->token_begin < end; ++s) {
+        const int start = std::max(pos, s->token_begin);
+        const int count = std::min(end, s->token_begin + s->rows) - start;
+        check(cudaMemcpyAsync(emb + (static_cast<std::size_t>(start - pos) * hidden_size),
+                              feature_at(*input, *s, start),
+                              static_cast<std::size_t>(count) * hidden_size * sizeof(Bf16),
                               cudaMemcpyDeviceToDevice, stream),
               "Substitute visual embeddings");
     }
 }
 
-MediaPrefill upload_media_positions(Request& request, const MultimodalInput& input,
-                                    cudaStream_t stream) {
-    const auto& positions = input.prompt.positions;
-    auto* device_positions = request.memory.allocate<MropePosition>(positions.size());
-    const auto bytes = positions.size() * sizeof(MropePosition);
-    check(
-        cudaMemcpyAsync(device_positions, positions.data(), bytes, cudaMemcpyHostToDevice, stream),
-        "Upload multimodal rotary positions");
-    return {&input, device_positions};
+MediaPrefill upload_media_positions(Request& req, const MultimodalInput& in, cudaStream_t stream) {
+    const auto& pos = in.prompt.positions;
+    auto* dev = req.memory.allocate<MropePosition>(pos.size());
+    copy_cuda_async(dev, pos.data(), pos.size() * sizeof(MropePosition), cudaMemcpyHostToDevice,
+                    stream, "Upload multimodal rotary positions");
+    return {&in, dev};
 }
 
 std::shared_ptr<MultimodalInput> prepare_input(const std::vector<int>& template_ids,
                                                const std::vector<DecoderMedia>& media,
                                                std::shared_ptr<const Allocations> model) {
-    auto input = std::make_shared<MultimodalInput>();
-    input->model = std::move(model);
+    auto in = std::make_shared<MultimodalInput>();
+    in->model = std::move(model);
     std::vector<DecoderMediaLayout> layouts;
     layouts.reserve(media.size());
-    input->features.reserve(media.size());
+    in->features.reserve(media.size());
     for (const auto& item : media) {
         const auto rows = decoder_media_feature_rows(item.layout);
-        const auto address = reinterpret_cast<std::uintptr_t>(item.features.get());
-        if (address == 0 || item.features.use_count() == 0 || address % alignof(Bf16) != 0 ||
-            item.feature_elements != static_cast<std::size_t>(rows) * hidden_size) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(item.features.get());
+        if (addr == 0 || item.features.use_count() == 0 || addr % alignof(Bf16) != 0 ||
+            item.feature_elements != static_cast<std::size_t>(rows) * hidden_size)
             throw std::invalid_argument("Visual features must match the grid and model width");
-        }
         layouts.push_back(item.layout);
-        input->features.push_back(std::static_pointer_cast<const Bf16>(item.features));
+        in->features.push_back(std::static_pointer_cast<const Bf16>(item.features));
     }
-    input->prompt = prepare_multimodal_prompt(template_ids, layouts);
-    return input;
+    in->prompt = prepare_multimodal_prompt(template_ids, layouts);
+    return in;
 }
 
-void validate_feature_device(const MultimodalInput& input, int device) {
-    for (const auto& features : input.features) {
-        cudaPointerAttributes attributes{};
-        check(cudaPointerGetAttributes(&attributes, features.get()), "Inspect visual features");
-        if (attributes.type != cudaMemoryTypeDevice || attributes.device != device) {
+void validate_feature_device(const MultimodalInput& in, int device) {
+    for (const auto& f : in.features) {
+        cudaPointerAttributes attr{};
+        check(cudaPointerGetAttributes(&attr, f.get()), "Inspect visual features");
+        if (attr.type != cudaMemoryTypeDevice || attr.device != device)
             throw std::invalid_argument("Visual features must reside on the decoder CUDA device");
-        }
     }
 }
-
-}
-
-namespace sglang {
-
-using namespace decoder;
-
-DecoderResult Decoder::generate_multimodal(const std::vector<int>& template_token_ids,
-                                           const std::vector<DecoderMedia>& media,
-                                           const DecoderOptions& options,
-                                           const DecoderCallbacks& callbacks) const {
-    return generate_multimodal_impl(template_token_ids, media, options, callbacks, nullptr);
-}
-
-DecoderResult Decoder::generate_multimodal_impl(const std::vector<int>& template_token_ids,
-                                                const std::vector<DecoderMedia>& media,
-                                                const DecoderOptions& options,
-                                                const DecoderCallbacks& callbacks,
-                                                const std::vector<int>* teacher) const {
-    if (options.prefix_cache_salt.size() > decoder_prefix_max_salt_bytes) {
-        throw std::invalid_argument("Prefix cache salt is too long");
-    }
-    const int proposals = teacher == nullptr && !options.adjusts_logits(0) ? options.mtp_steps : 0;
-    if (teacher == nullptr &&
-        (options.generated_top_logprobs != -1 || options.score_prompt || options.label_token_ids)) {
-        throw std::invalid_argument("Generated logprobs require the batch decoder");
-    }
-    if (proposals != 0 && !model_->mtp_weights) {
-        throw std::invalid_argument("MTP weights must be enabled when constructing the decoder");
-    }
-    DecoderResult result;
-    result.peak_device_allocation_bytes = model_device_allocation_bytes();
-    const bool cancelled = callbacks.is_cancelled && callbacks.is_cancelled();
-    if (proposals != 0 && options.max_new_tokens > 0 && !cancelled) {
-        DeviceScope selected_device(model_->device);
-        const int tile = batch_prefill_tile_rows;
-        const int limit = options.max_num_batched_tokens > 0
-                              ? std::min(options.max_num_batched_tokens, tile)
-                              : tile;
-        DecoderBatch batch(*this, DecoderBatchOptions{false, 1, 0, limit});
-        SerialOutput output(callbacks, options.top_logits, result);
-        batch.generate_mtp(template_token_ids, options, output, result, &media);
-        selected_device.restore();
-        return result;
-    }
-    const auto input = prepare_input(template_token_ids, media, model_->memory);
-    validate_request(input->prompt.token_ids, options, teacher == nullptr);
-    if (teacher != nullptr &&
-        (options.max_new_tokens < 1 ||
-         teacher->size() != static_cast<std::size_t>(options.max_new_tokens - 1) ||
-         !std::all_of(
-             teacher->begin(), teacher->end(),
-             [](int token) { return token >= 0 && token < vocab_size; }))) {
-        throw std::invalid_argument("Invalid teacher-forced continuation");
-    }
-    if (cancelled) {
-        result.finish_reason = DecoderFinishReason::cancelled;
-    } else if (options.max_new_tokens != 0) {
-        DeviceScope selected_device(model_->device);
-        validate_feature_device(*input, model_->device);
-        reclaim_prefill_workspaces(model_->device);
-        result.output_token_ids.reserve(options.max_new_tokens);
-        model_->generate_serial(input->prompt.token_ids, options, callbacks, result, input,
-                                teacher);
-        selected_device.restore();
-    }
-    return result;
-}
-
 }

@@ -19,101 +19,89 @@ struct ModelPluginState {
 };
 
 SglangCapabilityV1 require(const SglangHostV1& host, const char* name) {
-    SglangCapabilityV1 capability{};
-    SglangErrorV1 error{};
-    if (host.resolve(host.context, name, &capability, &error) != SGLANG_RESOLVE_FOUND ||
-        capability.api == nullptr) {
-        throw std::runtime_error(error.message);
-    }
-    return capability;
+    SglangCapabilityV1 cap{};
+    SglangErrorV1 err{};
+    if (host.resolve(host.context, name, &cap, &err) != SGLANG_RESOLVE_FOUND || cap.api == nullptr)
+        throw std::runtime_error(err.message);
+    return cap;
 }
 
 int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** instance,
           SglangErrorV1* error) {
     try {
-        const auto now = std::chrono::steady_clock::now().time_since_epoch();
-        const auto start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
-        auto config = parse_runtime_settings(*args);
-        const Providers providers{
+        const auto start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        auto cfg = parse_runtime_settings(*args);
+        const Providers prov{
             require(*host, SGLANG_CUDA_EXECUTION_CAPABILITY),
             require(*host, SGLANG_PARALLEL_CAPABILITY),
             require(*host, SGLANG_SEQUENCE_CACHE_CAPABILITY),
         };
-        auto* state = new ModelPluginState{{}, {}};
-        *instance = state;
-        SglangStringV1 accelerator{};
-        const int result = create_decoder_runtime(
-            DecoderRuntimeSettings{
-                config.serving.checkpoint,
-                state,
-                config.device,
-                config.ranks,
-                config.mtp_steps,
-                config.help,
-                config.utilization,
+        auto* st = new ModelPluginState{{}, {}};
+        *instance = st;
+        SglangStringV1 accel{};
+        const int r = create_decoder_runtime(
+            {
+                cfg.serving.checkpoint,
+                st,
+                cfg.device,
+                cfg.ranks,
+                cfg.mtp_steps,
+                cfg.help,
+                cfg.utilization,
             },
-            providers, static_cast<uint64_t>(start_ns), &state->batch, &accelerator, error);
-        if (result != SGLANG_MODEL_OK) {
-            return result;
-        }
-        if (accelerator.size != 0) {
-            config.serving.accelerator = view(accelerator);
-        }
-        state->serving = create_model(std::move(config.serving), {
-                                                                     state->batch.context,
-                                                                     encode_media,
-                                                                     nullptr,
-                                                                     state,
-                                                                 });
+            prov, static_cast<uint64_t>(start_ns), &st->batch, &accel, error);
+        if (r != SGLANG_MODEL_OK)
+            return r;
+        if (accel.size != 0)
+            cfg.serving.accelerator = view(accel);
+        st->serving =
+            create_model(std::move(cfg.serving), {st->batch.context, encode_media, nullptr, st});
         return SGLANG_MODEL_OK;
     } catch (...) {
         return current_exception(error);
     }
 }
 
-int stop(void* instance, SglangErrorV1* error) {
-    const std::unique_ptr<ModelPluginState> state(static_cast<ModelPluginState*>(instance));
-    if (state != nullptr && state->batch.context != nullptr) {
-        const auto result = destroy_decoder_runtime(state->batch.context, error);
-        if (result != SGLANG_MODEL_OK) {
-            return result;
-        }
-    }
+int stop(void* inst, SglangErrorV1* err) {
+    const std::unique_ptr<ModelPluginState> st(static_cast<ModelPluginState*>(inst));
+    if (st != nullptr && st->batch.context != nullptr)
+        return destroy_decoder_runtime(st->batch.context, err);
     return SGLANG_MODEL_OK;
 }
 
-int capability(void* instance, const char* name, SglangCapabilityV1* result, SglangErrorV1* error) {
+int capability(void* inst, const char* name, SglangCapabilityV1* out, SglangErrorV1* err) {
+    auto const* st = static_cast<ModelPluginState*>(inst);
     if (std::strcmp(name, SGLANG_MODEL_CAPABILITY) == 0) {
-        *result = {&model_api(), static_cast<ModelPluginState*>(instance)->serving.get()};
+        *out = {&model_api(), st->serving.get()};
         return 0;
     }
     if (std::strcmp(name, SGLANG_MODEL_BATCH_CAPABILITY) == 0) {
-        *result = static_cast<ModelPluginState*>(instance)->batch;
+        *out = st->batch;
         return 0;
     }
-    return status(error, SGLANG_MODEL_INVALID, "Unknown model capability");
+    return status(err, SGLANG_MODEL_INVALID, "Unknown model capability");
 }
 
-constexpr SglangCapabilitySpecV1 capabilities[]{
+constexpr SglangCapabilitySpecV1 kCaps[]{
     {SGLANG_MODEL_CAPABILITY, SGLANG_MODEL_VERSION},
     {SGLANG_MODEL_BATCH_CAPABILITY, SGLANG_MODEL_BATCH_VERSION},
 };
-
-constexpr SglangDependencyV1 dependencies[]{
+constexpr SglangDependencyV1 kDeps[]{
     {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
     {SGLANG_PARALLEL_CAPABILITY, "^1.0.0"},
     {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^2.0.0"},
 };
-
-const SglangPluginV1 plugin{
+const SglangPluginV1 kPlugin{
     SGLANG_PLUGIN_ABI_V1,
     sizeof(SglangPluginV1),
     "model-qwen",
     SGLANG_MODEL_BATCH_VERSION,
-    capabilities,
-    std::size(capabilities),
-    dependencies,
-    std::size(dependencies),
+    kCaps,
+    std::size(kCaps),
+    kDeps,
+    std::size(kDeps),
     start,
     stop,
     capability,
@@ -124,5 +112,5 @@ const SglangPluginV1 plugin{
 }
 
 extern "C" [[gnu::visibility("default")]] const SglangPluginV1* sglang_plugin_v1() {
-    return &sglang::model_qwen::plugin;
+    return &sglang::model_qwen::kPlugin;
 }

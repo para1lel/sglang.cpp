@@ -5,18 +5,15 @@
 
 namespace sglang::decoder {
 
-bool use_streaming_projection(bool supported, cudaStream_t stream);
-
 struct MtpDraftWeights::State {
-    State(const std::filesystem::path& directory, int device,
-          std::shared_ptr<const Allocations> target_weights, const Bf16* embedding,
-          Bf16Weight lm_head, WeightSharding shard);
+    State(const std::filesystem::path& dir, int dev, std::shared_ptr<const Allocations> tw,
+          const Bf16* emb, Bf16Weight head, WeightSharding sh);
 
     int device;
     WeightSharding shard;
     GqaGeometry geometry;
     int vocab_begin;
-    bool streaming_projection = false;
+    bool streaming = false;
     std::shared_ptr<const Allocations> target_weights;
     QwenAllocations memory;
     const Bf16* embedding;
@@ -36,14 +33,12 @@ struct MtpDraftWeights::State {
     const Bf16* final_norm;
 };
 
-struct DraftWorkspace {
-    static constexpr int score_storage_count = vocab_size * sizeof(Bf16) / sizeof(float);
-    static_assert(score_storage_count * sizeof(float) == vocab_size * sizeof(Bf16));
+struct DraftWork {
+    static constexpr int score_floats = vocab_size * sizeof(Bf16) / sizeof(float);
+    static_assert(score_floats * sizeof(float) == vocab_size * sizeof(Bf16));
 
-    DraftWorkspace(Allocations& memory, WeightSharding shard, int vocab_rows,
-                   const Bf16* target_embedding);
-
-    ExactGqaWorkspace attention_scores(GqaGeometry geometry) const;
+    DraftWork(Allocations& mem, WeightSharding sh, int vrows, const Bf16* emb);
+    ExactGqaWorkspace scores(GqaGeometry g) const;
 
     Bf16* staged_embedding;
     Bf16* concatenated;
@@ -66,37 +61,23 @@ struct DraftWorkspace {
 };
 
 struct MtpDraftRequest::State {
-    State(std::shared_ptr<const MtpDraftWeights> weights, int capacity, RequestBlockCache* cache,
-          PrefixStorage storage);
-    void validate(int position, int token, const Bf16* hidden) const;
-    static bool bind_tp_rows(MtpDraftInput* const (&inputs)[2], int rank, State** states,
-                             int count);
-    void embed(int shifted_token, const Bf16* hidden, cudaStream_t stream,
-               const Bf16* feature = nullptr);
-    void append(int position, bool score, const MropePosition* mrope, int rotary_position,
-                cudaStream_t stream);
-    void append_prefill(int first, int count, const MtpPrefillBuffers& buffers, cudaStream_t stream,
-                        const MediaPrefill* media);
-    DraftAttentionRow attention_row(int position);
-    void gate_attention(cudaStream_t stream);
-    void normalize_output(cudaStream_t stream);
-    void score(cudaStream_t stream, const ConstraintWorkspace* scratch,
-               const ConstraintCandidates* allowed);
-    void select_score(cudaStream_t stream, const ConstraintWorkspace* scratch,
-                      const ConstraintCandidates* allowed);
+    State(std::shared_ptr<const MtpDraftWeights> w, int cap, RequestBlockCache* bc,
+          PrefixStorage st);
+    void validate(int pos, int tok, const Bf16* hidden) const;
+    const MtpDraftWeights::State& model() const;
+    DraftAttentionRow attn_row(int pos);
+    int score_token() const;
+    TextLogitCandidate tp_winner() const;
     bool prepare_mapped_score(cudaStream_t stream);
-    int score_token();
-    static void score_wave(State* const* batch, int count, cudaStream_t stream);
-    static void project_scores(State* const* batch, int count, bool int8, cudaStream_t stream,
-                               int output_offset = 0);
-    static void select_tp_wave(State* const* batch, int count, bool int8, cudaStream_t stream);
-    TextLogitCandidate tp_winner();
-    static void select_wave(State* const* batch, int count, cudaStream_t stream);
+    void embed(int tok, const Bf16* hidden, cudaStream_t stream, const Bf16* feat = nullptr);
+    void append(int pos, bool score, const MropePosition* mrope, int rot, cudaStream_t stream);
+    void append_prefill(int first, int n, const MtpPrefillBuffers& b, cudaStream_t stream,
+                        const MediaPrefill* media);
 
     std::shared_ptr<const MtpDraftWeights> weights;
     PrefixPages resident_pages;
-    QwenAllocations memory;
-    DraftWorkspace work;
+    mutable QwenAllocations memory;
+    DraftWork work;
     int capacity;
     Mxfp8KvCache cache;
     Mxfp8PageTable pages;
@@ -111,4 +92,13 @@ struct MtpDraftRequest::State {
     bool failed = false;
 };
 
+void check_draft(cudaError_t direct, const char* op);
+void interleave_draft_fc(const Bf16* gathered, Bf16* out, int rows, cudaStream_t stream);
+void project_draft_scores(MtpDraftRequest::State* const* batch, int count, bool int8,
+                          cudaStream_t stream, int offset = 0);
+void select_draft_single(MtpDraftRequest::State& st, cudaStream_t stream,
+                         const ConstraintWorkspace* scratch, const ConstraintCandidates* allowed);
+void select_draft_wave(MtpDraftRequest::State* const* batch, int count, cudaStream_t stream);
+void select_draft_tp_wave(MtpDraftRequest::State* const* batch, int count, bool int8,
+                          cudaStream_t stream);
 }

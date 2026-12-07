@@ -49,10 +49,12 @@ class MtpDraftWeights {
     int kv_heads() const;
     std::shared_ptr<const TcVocabWeights> shared_vocab() const;
 
-  private:
     struct State;
+
+  private:
     std::unique_ptr<const State> state_;
     friend class MtpDraftRequest;
+    friend struct DraftBatch;
 };
 
 class MtpDraftRequest {
@@ -98,8 +100,9 @@ class MtpDraftRequest {
                         cudaStream_t stream, cudaStream_t peer_stream);
 
     void seed_prefill(int position, const int* shifted_tokens, const Bf16* hidden,
-                      const Bf16* residual, const Bf16* final_norm, const PrefillProjections& full,
-                      MtpPrefillBuffers buffers, const MediaPrefill* media = nullptr);
+                      const Bf16* residual, const Bf16* final_norm,
+                      const PrefillProjections& projections, MtpPrefillBuffers buffers,
+                      const MediaPrefill* media = nullptr);
     static void seed_prefill_tp(MtpDraftRequest& primary, MtpDraftRequest& peer, int position,
                                 const int* shifted_tokens, const Bf16* (&hidden)[2],
                                 const Bf16* (&residual)[2], const Bf16* (&final_norm)[2],
@@ -108,7 +111,6 @@ class MtpDraftRequest {
 
     int read_token() const;
     bool retry_invalid_int8(cudaStream_t stream);
-
     int valid_prefix() const;
     int kv_elements_per_row() const;
     void rewind(int valid_tokens);
@@ -117,20 +119,10 @@ class MtpDraftRequest {
     const PrefixPages& resident_prefix_pages() const;
     void commit_restored_prefix(int rows);
 
-  private:
-    const Bf16* enqueue_impl(int position, int shifted_token, const Bf16* hidden, bool score,
-                             cudaStream_t stream, const ConstraintWorkspace* scratch,
-                             const ConstraintCandidates* allowed, bool defer_score,
-                             const MropePosition* mrope, int rotary_position, const Bf16* feature);
-    static void enqueue_wave_impl(MtpDraftInput* rows, int count, bool score, cudaStream_t stream,
-                                  bool defer_score, Bf16* packed = nullptr, bool exact = false);
-    static void enqueue_compact_wave(std::span<MtpDraftInput> rows, cudaStream_t stream);
     struct State;
-    static void score_tp(State* const* const (&states)[2], int count,
-                         const cudaStream_t (&streams)[2], std::uint8_t* const (&packed)[2],
-                         TensorParallel& group, const ConstraintWorkspace* scratch,
-                         const ConstraintCandidates* const* allowed);
-    std::unique_ptr<State> state_;
-};
 
+  private:
+    std::unique_ptr<State> state_;
+    friend struct DraftBatch;
+};
 }

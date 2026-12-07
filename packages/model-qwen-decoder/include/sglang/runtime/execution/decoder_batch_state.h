@@ -1,27 +1,67 @@
 #pragma once
 
-#include "sglang/runtime/execution/decoder_tp.h"
-#include "sglang/decoder_internal.h"
 #include "sglang/decoder_batch.h"
-#include "sglang/text/decoder_batch_plan.h"
-#include "sglang/text/label_logprobs.h"
+#include "sglang/decoder_internal.h"
+#include "sglang/decoder_media_internal.h"
 #include "sglang/decoder_mtp.h"
-#include "sglang/decoder_verify.h"
 #include "sglang/decoder_prefill.h"
-#include "sglang/runtime/model/decoder_batch_lane.h"
+#include "sglang/decoder_verify.h"
+#include "sglang/model_qwen_sampling/detail/sampling_kernels.h"
+#include "sglang/mxfp8_gqa.h"
+#include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/runtime/cache/prefix_residency.h"
 #include "sglang/text/mtp/draft_depth.h"
 #include "sglang/text/mtp/tc_vocab.h"
-#include "sglang/mxfp8_gqa.h"
-#include "sglang/decoder_sampling.h"
-#include "sglang/runtime/backend/cuda_resources.h"
-#include <cstdlib>
+
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace sglang {
+namespace decoder {
+
+using PrefillRows = std::array<int, decoder_batch_max_lanes>;
+
+struct Lane {
+    std::unique_ptr<Request> request;
+    std::vector<int> prompt;
+    DecoderOptions options;
+    int prompt_size = static_cast<int>(prompt.size());
+    std::array<int, text_gdn_max_prefill_checkpoints> prefill_endpoints{};
+    int prefill_endpoint_count = -1;
+    int resident_target_end = 0;
+    int resident_draft_end = 0;
+    bool resident_prefix = false;
+    RequestProgress progress{};
+    std::unique_ptr<MtpDraftRequest> draft = nullptr;
+    std::unique_ptr<TargetVerification> verification = nullptr;
+    std::unique_ptr<Request> peer_request = nullptr;
+    std::unique_ptr<MtpDraftRequest> peer_draft = nullptr;
+    std::unique_ptr<TargetVerification> peer_verification = nullptr;
+    std::optional<SamplingParameters> sampling = std::nullopt;
+    std::optional<MtpConstraintRound> constraint_round = std::nullopt;
+    bool restored_prompt = false;
+    std::shared_ptr<const MultimodalInput> media = nullptr;
+    DecoderPromptLogprobs prompt_logprobs;
+    MediaPrefill media_prefill{};
+    std::array<std::size_t, 2> resident_bytes{};
+
+    int remaining_prompt() const;
+    int remaining_output() const;
+    int capacity() const;
+    int prefill_rows() const;
+    int proposals() const;
+    ForwardLane input() const;
+    void record_decode_input(cudaStream_t stream);
+    void finish_round(MtpRound& round, DecoderBatchStep& result, cudaStream_t stream,
+                      const MtpRound::Cancel& cancel, MtpDraftInput* repair);
+};
+}
+
 namespace decoder::batch_detail {
 
 struct BatchStorage {
@@ -43,12 +83,43 @@ using Selection = std::array<bool, decoder_batch_max_lanes>;
 using Steps = std::array<DecoderBatchStep, decoder_batch_max_lanes>;
 static_assert(decoder_batch_max_lanes <= prefill_chunk_rows);
 static_assert(prefill_chunk_rows == mxfp8_page_size);
-
-StepPlan plan_step(const BatchStorage& storage, std::span<const bool> selected,
-                   std::span<const int> priority, int budget, bool chunked, WideMtpCandidates* wide,
-                   bool tensor_parallel);
-
 }
+
+struct DecoderBatch::TpDriver {
+    TpDriver(const Decoder::Model& owner, Decoder::TpRuntime& runtime);
+    void create_peer_request(decoder::Lane& lane, decoder::RequestBlockCache* retired) const;
+    void initialize_peer(decoder::Lane& lane, int cap, int res_lim, const decoder::PrefixSlab* slab,
+                         const decoder::ResidentPrefixRead& reuse, const decoder::PrefixSlab* dslab,
+                         decoder::RequestBlockCache* dcache) const;
+    void grow_peer_kv(decoder::Lane& lane, int positions, int written) const;
+    bool sync_peer_stream() const noexcept;
+    void drain_peer(const decoder::Lane& lane) const;
+    static decoder::ForwardLane mirror_lane(decoder::ForwardLane lane,
+                                            decoder::Request* peer_request);
+    void forward_decode(decoder::ForwardLane* work, decoder::ForwardLane* peer_work, int count,
+                        cudaStream_t stream, bool regular_graph, bool capture,
+                        decoder::DecodeRun& run) const;
+    void forward_single(decoder::ForwardLane* single, decoder::ForwardLane* peer_single, int count,
+                        cudaStream_t stream) const;
+    void prefill(const decoder::PrefillGrant* grants, const decoder::PrefillGrant* peer_grants,
+                 int count, cudaStream_t stream, DecoderBatchStepStats& stats) const;
+    void prepare_peer_verification(decoder::Lane& lane, int prefix, int rows) const;
+    static decoder::MtpRound peer_round(const decoder::Lane& lane, int rows);
+    bool propose(decoder::MtpRound* rounds, decoder::MtpRound* peer_rounds, int count,
+                 cudaStream_t stream, const decoder::ConstraintWorkspace& scratch,
+                 const std::function<bool()>& cancel) const;
+    void repair(const decoder::MtpRound* rounds, const decoder::DraftRepairs* repairs,
+                const decoder::MtpRound* peer_rounds, int count, cudaStream_t stream) const;
+    void seed_draft(decoder::Lane& lane, int position, int token, cudaStream_t stream) const;
+    bool verify(decoder::MtpRound* rounds, decoder::MtpRound* peer_rounds, int count,
+                cudaStream_t stream, decoder::ConstraintWorkspace& constraints,
+                std::byte* sampling_ws, std::byte* logprob_ws, const decoder::TcVocabScratch* vocab,
+                bool capture) const;
+    void commit_peer_round(decoder::Lane& lane, const decoder::MtpRound& round) const;
+
+    const Decoder::Model* model = nullptr;
+    Decoder::TpRuntime* tp = nullptr;
+};
 
 using namespace decoder;
 using namespace decoder::batch_detail;
@@ -62,116 +133,23 @@ struct DecoderBatch::State {
     State(State&&) = delete;
     State& operator=(State&&) = delete;
 
-    struct PrefillCheckpointBatch;
-
-    struct StepLanes {
-        std::array<ForwardLane, decoder_batch_max_lanes> work;
-        std::array<ForwardLane, decoder_batch_max_lanes> single_prefill;
-        std::array<ForwardLane, decoder_batch_max_lanes> peer_work;
-        std::array<ForwardLane, decoder_batch_max_lanes> peer_single;
-        std::array<Request*, decoder_batch_max_lanes> scoring{};
-        std::array<int, decoder_batch_max_lanes> packed_slots{};
-        PrefillRows speculative{};
-        int count = 0;
-        int single_count = 0;
-        bool contains_mtp = false;
-    };
-
-    struct LaneStepRows {
-        int prefill = 0;
-        int decode = 0;
-    };
-
-    struct SpeculativeWave {
-        std::array<MtpRound, max_wide_mtp_lanes> rounds;
-        std::array<MtpRound, max_wide_mtp_lanes> peer_rounds;
-        std::array<int, max_wide_mtp_lanes> slots{};
-        int count = 0;
-        bool joined_replay = false;
-        bool joined_sampled = false;
-        bool depth_scoring = false;
-    };
-
-    void rotate_native_priority(int slot);
-    Steps advance(const Selection& requested, std::span<const int> priority, bool chunked,
-                  DecoderBatchStepStats* stats);
-    Selection prepare_step_selection(const Selection& requested);
-    void submit(const Selection& selected, const PrefillRows& decode, Steps& results,
-                DecoderBatchStepStats& stats, bool& contains_mtp, const WideMtpGroups& wide_groups);
-    void collect_step_lanes(const Selection& selected, const PrefillRows& decode,
-                            const DecoderBatchStepStats& stats, Steps& results, StepLanes& lanes);
-    void collect_step_lane(Lane& lane, int slot, LaneStepRows rows, DecoderBatchStep& result,
-                           StepLanes& lanes) const;
-    void prepare_step_prefill(Lane& lane, cudaStream_t stream) const;
-    void append_step_decode(Lane& lane, int slot, StepLanes& lanes) const;
-    void dispatch_step_lanes(StepLanes& lanes, int max_rows, Steps& results,
-                             DecoderBatchStepStats& stats, const WideMtpGroups& wide_groups,
-                             const PrefillCheckpointBatch& checkpoints);
-    bool score_step_lanes(const StepLanes& lanes, const DecodeRun& run, const Steps& results,
-                          DecoderBatchStepStats& stats);
-    void commit_step_lane(std::optional<Lane>& active, DecoderBatchStep& result, int rows);
-    void prefill(const PrefillRows& rows, DecoderBatchStepStats& stats,
-                 const PrefillCheckpointBatch& checkpoints);
-    void retire(std::optional<Lane>& lane, bool publish_generated_pages = false) const;
-    void finish_lane(std::optional<Lane>& lane, DecoderBatchStep& result) const;
-    void plan_prefill_checkpoints(Lane& lane);
-    void configure_checkpoint_loans(const Lane& lane);
-    ResidentPrefixRead prepare_resident_read(const Lane& lane) const;
-    void apply_resident_read(Lane& lane, const ResidentPrefixRead& hit);
-    void restore_resident_checkpoint(Lane& lane, const PrefixSnapshots& snapshots) const;
-    void publish_resident_pages(Lane& lane, int target_rows, int draft_rows,
-                                bool include_tail) const;
-    void publish_resident_decode_pages(Lane& lane) const;
     struct PrefillCheckpointBatch {
         std::array<PrefillCheckpointList, decoder_batch_max_lanes> local;
         std::array<PrefillCheckpointList, decoder_batch_max_lanes> peer;
         std::array<int, decoder_batch_max_lanes> counts{};
         std::array<int, decoder_batch_max_lanes> retained{};
     };
-    void publish_resident_prefill(const PrefillRows& rows, PrefillCheckpointBatch& entries);
+
+    Steps advance(const Selection& requested, std::span<const int> priority, bool chunked,
+                  DecoderBatchStepStats* stats);
+    void retire(std::optional<Lane>& lane, bool pub_gen = false) const;
+    void plan_prefill_checkpoints(Lane& lane);
     PrefillCheckpointBatch prepare_prefill_checkpoints(PrefillRows& rows);
-    void prepare_lane_checkpoints(const Lane& lane, int slot, PrefillCheckpointBatch& batch,
-                                  int& rows);
-    void finish_restore(Lane& lane, int restored);
-    void score(int slot, Lane& lane, Workspace& work, bool logits_ready, bool decode);
-    void speculate_group(const PrefillRows& verification_rows, int& next_slot, Steps& results,
-                         DecoderBatchStepStats& stats, const WideMtpGroups& wide_groups);
-    int speculative_commit_width(int width, bool depth_scoring) const;
-    void verify_speculative_wave(SpeculativeWave& wave, Steps& results,
-                                 DecoderBatchStepStats& stats, const MtpRound::Cancel& cancel);
-    bool verify_wave_packet(SpeculativeWave& wave, int first, int size, std::uint8_t* activation,
-                            DecoderBatchStepStats& stats);
-    void commit_verification(MtpRound* rounds, const int* slots, MtpRound* peer_rounds, int size,
-                             Steps& results, DecoderBatchStepStats& stats, cudaStream_t stream,
-                             const MtpRound::Cancel& cancel);
-    void repair_verification_group(const DraftRepairs* repairs, int count,
-                                   cudaStream_t stream) const;
-    int collect_rounds(const PrefillRows& verification_rows, int& next_slot,
-                       std::array<MtpRound, max_wide_mtp_lanes>& rounds,
-                       std::array<int, max_wide_mtp_lanes>& slots,
-                       std::array<MtpRound, max_wide_mtp_lanes>& peer_rounds,
-                       const WideMtpGroups& wide_groups);
-    bool prepare_wide_mtp(int lanes);
-    WideMtpGroups prepare_wide_groups(const PrefillRows& decode,
-                                      const WideMtpCandidates& candidates, bool& contains_mtp);
-    void collect_scores(const std::array<Request*, decoder_batch_max_lanes>& scoring,
-                        Steps& results);
-    std::array<std::size_t, 2> reserve(int prompt, DecoderOptions& request,
-                                       std::size_t extra_bytes) const;
-    RequestBlockCache* request_cache();
-    RequestBlockCache* peer_request_cache(const Lane& lane);
-    void validate_admission(DecoderOptions& options, const std::vector<int>& prompt,
-                            bool multimodal) const;
-    void prepare_admission(Lane& lane, int slot);
-    [[noreturn]] void fail_admission(const CudaError& error, std::optional<Lane>& lane);
-    void initialize(Lane& lane, int slot, ResidentPrefixRead& reuse);
-    void initialize_request_workspace(Lane& lane, int slot);
+    void publish_resident_prefill(const PrefillRows& rows, PrefillCheckpointBatch& entries);
+    void publish_resident_decode_pages(Lane& lane) const;
     void drain(const char* operation, std::optional<Lane>* lane = nullptr);
     void fail_step(bool recoverable);
-    std::optional<Lane>& slot_at(int slot);
-
     void require_ready();
-
     void disable(bool retain_unfenced_slots = false) noexcept;
 
     const Decoder::Model& model;
@@ -195,10 +173,9 @@ struct DecoderBatch::State {
     ConstraintWorkspace constraint_workspace;
     AdjustedLogitsWorkspace adjusted_workspace;
     bool failed = false;
-    SerialOutput* output = nullptr;
     MtpRound::Cancel no_cancel;
-    const MtpRound::Cancel& cancel_probe() const;
-    bool cancelled() const;
 };
 
+void collect_label_score(const std::vector<__nv_bfloat16>& logits, const std::vector<int>& labels,
+                         DecoderBatchStep& step);
 }

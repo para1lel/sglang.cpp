@@ -12,5 +12,5 @@ target("sglang-http-transport")
     if has_config("deepseek-v41") then
         add_defines("SGLANG_HTTP_DEEPSEEK_V41")
     end
-    add_files("src/http.cpp", "src/http_control.cpp")
+    add_files("src/http.cpp")
 target_end()

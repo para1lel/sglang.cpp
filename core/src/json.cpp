@@ -1,508 +1,304 @@
 #include "sglang/json.h"
-
 #include "sglang/utf8.h"
-
 #include <algorithm>
-#include <array>
-#include <cassert>
 #include <charconv>
 #include <cmath>
 #include <limits>
 #include <locale>
 #include <sstream>
-#include <type_traits>
-
 namespace sglang::json {
 namespace {
-
-bool digit(char character) {
-    return character >= '0' && character <= '9';
-}
-
-constexpr std::size_t max_depth = 32;
-
-struct CopyNode {
-    const Value* source;
-    Value* target;
+using Sv = std::string_view;
+constexpr std::size_t kMaxDepth = 32;
+constexpr auto chk = [](bool ok, const char* m) {
+    if (!ok)
+        throw ParseError(m);
 };
-
-template <typename Container> struct CopyEntries {
-    Container::const_iterator current{};
-    Container::const_iterator end{};
-    Container* target = nullptr;
-
-    std::optional<CopyNode> next() {
-        if (current == end) {
-            return std::nullopt;
-        }
-        const auto& entry = *current++;
-        if constexpr (std::is_same_v<Container, Array>) {
-            return CopyNode{&entry, &target->emplace_back()};
-        } else if constexpr (std::is_same_v<Container, OrderedObject>) {
-            return CopyNode{&entry.second, &target->emplace_back(entry.first, Value{}).second};
-        } else {
-            const auto added = target->try_emplace(target->end(), entry.first);
-            return CopyNode{&entry.second, &added->second};
-        }
-    }
-};
-
-using CopyFrame = std::variant<CopyEntries<Array>, CopyEntries<Object>, CopyEntries<OrderedObject>>;
-
-template <typename Storage>
-std::optional<CopyFrame> copy_node(const Storage& source, Storage& target) {
-    return std::visit(
-        [&target](const auto& value) -> std::optional<CopyFrame> {
-            using Type = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<Type, Array> || std::is_same_v<Type, Object> ||
-                          std::is_same_v<Type, OrderedObject>) {
-                auto& output = target.template emplace<Type>();
-                if constexpr (!std::is_same_v<Type, Object>) {
-                    output.reserve(value.size());
-                }
-                if (!value.empty()) {
-                    return CopyEntries<Type>{value.begin(), value.end(), &output};
-                }
-            } else {
-                target.template emplace<Type>(value);
-            }
-            return std::nullopt;
-        },
-        source);
+std::optional<double> ranged_number(Sv text) {
+    std::istringstream ss{std::string(text)};
+    ss.imbue(std::locale::classic());
+    double res = 0;
+    ss >> res;
+    if (!ss.eof())
+        return std::nullopt;
+    if (!ss.fail())
+        return res;
+    return std::abs(res) == std::numeric_limits<double>::max()
+               ? std::optional(std::copysign(std::numeric_limits<double>::infinity(), res))
+               : std::nullopt;
 }
-
-struct Frame {
-    Frame(char delimiter, bool ordered_members);
-
-    char closing;
-    bool ordered;
-    Array array;
-    Object object;
-    OrderedObject entries;
-    std::map<std::string, std::size_t, std::less<>> positions;
-    std::string key;
-
-    Value finish();
-    void append(Value&& value, bool last_key_wins);
-};
-
-Frame::Frame(char delimiter, bool ordered_members) : closing(delimiter), ordered(ordered_members) {
-}
-
-Value Frame::finish() {
-    if (closing == ']') {
-        return {std::move(array)};
+struct Parser {
+    Sv in;
+    const ParseOptions* opts;
+    Value document() {
+        auto const v = parse_value(opts->ordered);
+        return ws(), chk(in.empty(), "Unexpected data after JSON document"), v;
     }
-    return ordered ? Value(std::move(entries)) : Value(std::move(object));
-}
-
-void Frame::append(Value&& value, bool last_key_wins) {
-    if (closing == ']') {
-        array.push_back(std::move(value));
-    } else if (ordered) {
-        const auto [position, inserted] = positions.try_emplace(key, entries.size());
-        if (inserted) {
-            entries.emplace_back(std::move(key), std::move(value));
-        } else if (last_key_wins) {
-            entries[position->second].second = std::move(value);
-        } else {
-            throw ParseError("duplicate JSON object key");
-        }
-    } else if (last_key_wins) {
-        object.insert_or_assign(std::move(key), std::move(value));
-    } else if (!object.emplace(std::move(key), std::move(value)).second) {
-        throw ParseError("duplicate JSON object key");
-    }
-}
-
-class Parser {
-  public:
-    Parser(std::string_view input, const ParseOptions& options)
-        : input_(input), options_(&options) {
-    }
-
-    Value document();
-
-  private:
     char peek() const {
-        return input_.empty() ? '\0' : input_.front();
+        return in.empty() ? '\0' : in.front();
     }
-    bool accept(char character);
-    void whitespace();
-    void literal(std::string_view word);
-    [[noreturn]] static void fail(const char* message);
-    Value value(bool ordered);
-    Value scalar();
-    bool next_entry(Frame& frame, std::size_t depth);
-    void close_container(char closing);
-    Value number();
-    bool digits();
-    void strict_number();
-    std::string string();
-    char32_t hex_quad();
-    void unicode(std::string& output);
-
-    std::string_view input_;
-    const ParseOptions* options_;
-};
-
-bool Parser::accept(char character) {
-    if (input_.empty() || peek() != character) {
-        return false;
+    bool accept(char c) {
+        return !in.empty() && in.front() == c && (in.remove_prefix(1), true);
     }
-    input_.remove_prefix(1);
-    return true;
-}
-
-void Parser::whitespace() {
-    const auto next = input_.find_first_not_of(" \t\r\n");
-    input_.remove_prefix(next == std::string_view::npos ? input_.size() : next);
-}
-
-void Parser::literal(std::string_view word) {
-    if (input_.compare(0, word.size(), word) != 0) {
-        fail("Invalid JSON literal");
+    void ws() {
+        const auto p = in.find_first_not_of(" \t\r\n");
+        in.remove_prefix(p == Sv::npos ? in.size() : p);
     }
-    input_.remove_prefix(word.size());
-}
-
-void Parser::fail(const char* message) {
-    throw ParseError(message);
-}
-
-Value Parser::document() {
-    auto result = value(options_->ordered);
-    whitespace();
-    if (!input_.empty()) {
-        fail("Unexpected data after JSON document");
+    void literal(Sv word) {
+        chk(in.starts_with(word), "Invalid JSON literal"), in.remove_prefix(word.size());
     }
-    return result;
-}
-
-Value Parser::scalar() {
-    switch (peek()) {
-    case 'n':
-        literal("null");
-        return {};
-    case 't':
-        literal("true");
-        return true;
-    case 'f':
-        literal("false");
-        return false;
-    case '"':
-        return string();
-    default:
-        return number();
+    bool digits() {
+        const auto n = in.size();
+        while (peek() >= '0' && peek() <= '9')
+            in.remove_prefix(1);
+        return in.size() != n;
     }
-}
-
-bool Parser::next_entry(Frame& frame, std::size_t depth) {
-    whitespace();
-    if (frame.closing == ']') {
-        return frame.ordered;
+    char32_t hex4() {
+        chk(in.size() >= 4, "Incomplete JSON Unicode escape");
+        std::uint32_t v = 0;
+        const auto h = in.substr(0, 4);
+        const auto [p, ec] = std::from_chars(h.begin(), h.end(), v, 16);
+        chk(ec == std::errc{} && p == h.end(), "Invalid hex digit in JSON Unicode escape");
+        return in.remove_prefix(4), v;
     }
-    frame.key = string();
-    whitespace();
-    if (!accept(':')) {
-        fail("Expected a JSON object colon");
-    }
-    whitespace();
-    return frame.ordered || std::ranges::any_of(options_->ordered_members, [&](const auto& member) {
-               return member.key == frame.key && (!member.root_only || depth == 1);
-           });
-}
-
-void Parser::close_container(char closing) {
-    if (!accept(closing)) {
-        fail(closing == ']' ? "Expected a JSON array delimiter"
-                            : "Expected a JSON object delimiter");
-    }
-}
-
-Value Parser::value(bool ordered) {
-    std::array<std::optional<Frame>, max_depth> frames;
-    std::size_t depth = 0;
-    whitespace();
-    for (;;) {
-        Value result;
-        if (const char opening = peek(); opening == '{' || opening == '[') {
-            if (depth == max_depth) {
-                fail("JSON nesting exceeds the limit");
-            }
-            accept(opening);
-            whitespace();
-            auto& frame = frames[depth].emplace(opening == '[' ? ']' : '}', ordered);
-            if (!accept(frame.closing)) {
-                ++depth;
-                ordered = next_entry(frame, depth);
+    std::string parse_string() {
+        chk(accept('"'), "Expected a JSON string");
+        constexpr Sv kEsc = "\"\\/bfnrt";
+        constexpr Sv kOut = "\"\\/\b\f\n\r\t";
+        std::string out;
+        while (!in.empty()) {
+            if (accept('"'))
+                return out;
+            const auto ch = static_cast<unsigned char>(peek());
+            in.remove_prefix(1), chk(ch >= 0x20, "Unescaped control character in JSON string");
+            if (ch != '\\') {
+                out.push_back(static_cast<char>(ch));
                 continue;
             }
-            result = frame.finish();
-            frames[depth].reset();
+            chk(!in.empty(), "Incomplete JSON escape");
+            const char esc = peek();
+            in.remove_prefix(1);
+            if (const auto idx = kEsc.find(esc); idx != Sv::npos) {
+                out.push_back(kOut[idx]);
+            } else if (esc == 'u') {
+                const auto sc = hex4();
+                if (sc >= 0xd800 && sc < 0xdc00 && in.starts_with("\\u")) {
+                    in.remove_prefix(2);
+                    const auto lo = hex4();
+                    chk(lo >= 0xdc00 && lo < 0xe000, "Unpaired surrogate in JSON string");
+                    append_utf8(out, 0x10000 + ((sc - 0xd800) * 1024) + lo - 0xdc00);
+                } else {
+                    chk(sc < 0xd800 || sc >= 0xe000, "Unpaired surrogate in JSON string");
+                    append_utf8(out, sc);
+                }
+            } else {
+                throw ParseError("Invalid JSON escape");
+            }
+        }
+        throw ParseError("Unterminated JSON string");
+    }
+    Value parse_number() {
+        const auto start = in;
+        accept('-');
+        chk(accept('0') || digits(), "Invalid JSON number");
+        chk(!accept('.') || digits(), "Expected a digit after the decimal point");
+        if (accept('e') || accept('E'))
+            accept('+') || accept('-'), chk(digits(), "Expected a digit in the JSON exponent");
+        const auto text = start.substr(0, start.size() - in.size());
+        const auto* b = text.data();
+        const auto* e = b + text.size();
+        if (text.front() == '-') {
+            std::int64_t iv = 0;
+            if (const auto r = std::from_chars(b, e, iv); r.ec == std::errc{} && r.ptr == e)
+                return iv;
         } else {
-            result = scalar();
+            std::uint64_t uv = 0;
+            if (const auto r = std::from_chars(b, e, uv); r.ec == std::errc{} && r.ptr == e)
+                return uv;
         }
-
-        for (;;) {
-            if (depth == 0) {
-                return result;
-            }
-            auto& slot = frames[depth - 1];
-            assert(slot.has_value());
-            auto& frame = *slot;
-            frame.append(std::move(result), options_->last_key_wins);
-            whitespace();
-            if (accept(',')) {
-                ordered = next_entry(frame, depth);
-                break;
-            }
-            close_container(frame.closing);
-            result = frame.finish();
-            frames[--depth].reset();
+        if (opts->wide_integers && text.find_first_of(".eE") == Sv::npos)
+            return chk(text.size() <= 4300 + static_cast<std::size_t>(text.front() == '-'),
+                       "JSON integer exceeds the digit limit"),
+                   WideInteger{std::string(text)};
+        return parse_double(text, b, e);
+    }
+    Value parse_double(Sv text, const char* b, const char* e) const {
+        double dv = 0;
+        const auto r = std::from_chars(b, e, dv);
+        if (r.ec == std::errc{} && r.ptr == e && std::isfinite(dv))
+            return dv;
+        if (r.ec == std::errc::result_out_of_range && r.ptr == e) {
+            if (opts->float_range != FloatRange::reject)
+                if (const auto rng = ranged_number(text);
+                    rng &&
+                    (opts->float_range == FloatRange::allow_underflow_and_overflow || *rng == 0.0))
+                    return *rng;
+            throw NumberRangeError("Invalid JSON number");
         }
+        throw ParseError("Invalid JSON number");
     }
-}
-
-bool Parser::digits() {
-    const auto before = input_.size();
-    while (digit(peek())) {
-        input_.remove_prefix(1);
+    struct Frame {
+        bool is_obj = false;
+        bool ordered = false;
+        Array arr;
+        OrderedObject entries;
+        Object obj;
+        std::map<std::string, std::size_t, std::less<>> pos;
+        std::string key;
+    };
+    bool read_key(Frame& f, std::size_t depth) {
+        f.key = parse_string();
+        ws(), chk(accept(':'), "Expected a JSON object colon"), ws();
+        return f.ordered || std::ranges::any_of(opts->ordered_members, [&](const auto& m) {
+                   return m.key == f.key && (!m.root_only || depth == 0);
+               });
     }
-    return input_.size() != before;
-}
-
-void Parser::strict_number() {
-    accept('-');
-    if (!accept('0') && !digits()) {
-        fail("Invalid JSON number");
-    }
-    if (accept('.') && !digits()) {
-        fail("Expected a digit after the decimal point");
-    }
-    if (accept('e') || accept('E')) {
-        if (!accept('+')) {
-            accept('-');
-        }
-        if (!digits()) {
-            fail("Expected a digit in the JSON exponent");
-        }
-    }
-}
-
-std::optional<double> ranged_number(std::string_view text) {
-    std::istringstream fallback{std::string(text)};
-    fallback.imbue(std::locale::classic());
-    double result = 0;
-    fallback >> result;
-    if (!fallback.eof()) {
-        return std::nullopt;
-    }
-    if (!fallback.fail()) {
-        return result;
-    }
-    if (std::abs(result) == std::numeric_limits<double>::max()) {
-        return std::copysign(std::numeric_limits<double>::infinity(), result);
-    }
-    return std::nullopt;
-}
-
-Value Parser::number() {
-    const auto before = input_;
-    strict_number();
-    const auto text = before.substr(0, before.size() - input_.size());
-    const auto* begin = text.data();
-    const auto* end = begin + text.size();
-    if (text.front() == '-') {
-        std::int64_t integer = 0;
-        const auto parsed = std::from_chars(begin, end, integer);
-        if (parsed.ec == std::errc{} && parsed.ptr == end) {
-            return integer;
-        }
-    } else {
-        std::uint64_t integer = 0;
-        const auto parsed = std::from_chars(begin, end, integer);
-        if (parsed.ec == std::errc{} && parsed.ptr == end) {
-            return integer;
-        }
-    }
-    if (options_->wide_integers && text.find_first_of(".eE") == std::string_view::npos) {
-        if (text.size() > 4300 + static_cast<std::size_t>(text.front() == '-')) {
-            fail("JSON integer exceeds the digit limit");
-        }
-        return WideInteger{std::string(text)};
-    }
-    double result = 0;
-    const auto parsed = std::from_chars(begin, end, result);
-    if (parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(result)) {
-        return result;
-    }
-    if (parsed.ec == std::errc::result_out_of_range && parsed.ptr == end) {
-        if (options_->float_range != FloatRange::reject) {
-            const auto ranged = ranged_number(text);
-            if (ranged && (options_->float_range == FloatRange::allow_underflow_and_overflow ||
-                           *ranged == 0.0)) {
-                return *ranged;
-            }
-        }
-        throw NumberRangeError("Invalid JSON number");
-    }
-    fail("Invalid JSON number");
-}
-
-char32_t Parser::hex_quad() {
-    if (input_.size() < 4) {
-        fail("Incomplete JSON Unicode escape");
-    }
-    std::uint32_t scalar = 0;
-    const auto* begin = input_.data();
-    const auto* end = begin + 4;
-    const auto parsed = std::from_chars(begin, end, scalar, 16);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) {
-        fail("Invalid hex digit in JSON Unicode escape");
-    }
-    input_.remove_prefix(4);
-    return scalar;
-}
-
-void Parser::unicode(std::string& output) {
-    const auto scalar = hex_quad();
-    if (scalar >= 0xd800 && scalar < 0xdc00 && input_.compare(0, 2, "\\u") == 0) {
-        input_.remove_prefix(2);
-        const auto trailing = hex_quad();
-        if (trailing >= 0xdc00 && trailing < 0xe000) {
-            append_utf8(output, 0x10000 + ((scalar - 0xd800) * 1024) + trailing - 0xdc00);
+    void attach(Frame& f, Value val) const {
+        if (!f.is_obj) {
+            f.arr.push_back(std::move(val));
             return;
         }
+        if (f.ordered) {
+            if (const auto [it, ins] = f.pos.try_emplace(f.key, f.entries.size()); ins)
+                f.entries.emplace_back(std::move(f.key), std::move(val));
+            else
+                chk(opts->last_key_wins, "duplicate JSON object key"),
+                    f.entries[it->second].second = std::move(val);
+        } else if (opts->last_key_wins) {
+            f.obj.insert_or_assign(std::move(f.key), std::move(val));
+        } else {
+            chk(f.obj.emplace(std::move(f.key), std::move(val)).second,
+                "duplicate JSON object key");
+        }
     }
-    if (scalar >= 0xd800 && scalar < 0xe000) {
-        fail("Unpaired surrogate in JSON string");
-    }
-    append_utf8(output, scalar);
-}
-
-std::string Parser::string() {
-    if (!accept('"')) {
-        fail("Expected a JSON string");
-    }
-    std::string result;
-    while (!input_.empty()) {
-        if (accept('"')) {
-            return result;
-        }
-        const unsigned char character = peek();
-        input_.remove_prefix(1);
-        if (character < 0x20) {
-            fail("Unescaped control character in JSON string");
-        }
-        if (character != '\\') {
-            result.push_back(static_cast<char>(character));
-            continue;
-        }
-        const char escape = peek();
-        if (input_.empty()) {
-            fail("Incomplete JSON escape");
-        }
-        input_.remove_prefix(1);
-        switch (escape) {
-        case '"':
-        case '\\':
-        case '/':
-            result.push_back(escape);
-            break;
-        case 'b':
-            result.push_back('\b');
-            break;
-        case 'f':
-            result.push_back('\f');
-            break;
+    Value parse_scalar() {
+        switch (peek()) {
         case 'n':
-            result.push_back('\n');
-            break;
-        case 'r':
-            result.push_back('\r');
-            break;
+            return literal("null"), Value{};
         case 't':
-            result.push_back('\t');
-            break;
-        case 'u':
-            unicode(result);
-            break;
+            return literal("true"), Value(true);
+        case 'f':
+            return literal("false"), Value(false);
+        case '"':
+            return parse_string();
         default:
-            fail("Invalid JSON escape");
+            return parse_number();
         }
     }
-    fail("Unterminated JSON string");
+    static Value finish_frame(Frame& f) {
+        if (!f.is_obj)
+            return {std::move(f.arr)};
+        return f.ordered ? Value(std::move(f.entries)) : Value(std::move(f.obj));
+    }
+    bool unwind(std::vector<Frame>& stack, Value& val, bool& ordered) {
+        while (!stack.empty()) {
+            auto& f = stack.back();
+            attach(f, std::move(val)), ws();
+            if (accept(',')) {
+                ws();
+                ordered = f.is_obj ? read_key(f, stack.size() - 1) : f.ordered;
+                return false;
+            }
+            chk(accept(f.is_obj ? '}' : ']'),
+                f.is_obj ? "Expected a JSON object delimiter" : "Expected a JSON array delimiter");
+            val = finish_frame(f);
+            stack.pop_back();
+        }
+        return true;
+    }
+    Value parse_value(bool root_ordered) {
+        std::vector<Frame> stack;
+        bool ordered = root_ordered;
+        for (;;) {
+            ws();
+            Value val;
+            if (peek() == '{') {
+                chk(stack.size() != kMaxDepth, "JSON nesting exceeds the limit"), accept('{'), ws();
+                if (!accept('}')) {
+                    stack.push_back(Frame{true, ordered, {}, {}, {}, {}, {}});
+                    ordered = read_key(stack.back(), stack.size() - 1);
+                    continue;
+                }
+                val = ordered ? Value(OrderedObject{}) : Value(Object{});
+            } else if (peek() == '[') {
+                chk(stack.size() != kMaxDepth, "JSON nesting exceeds the limit"), accept('['), ws();
+                if (!accept(']')) {
+                    stack.push_back(Frame{false, ordered, {}, {}, {}, {}, {}});
+                    continue;
+                }
+                val = Value(Array{});
+            } else {
+                val = parse_scalar();
+            }
+            if (unwind(stack, val, ordered))
+                return val;
+        }
+    }
+};
 }
-
-}
-
 Value::Value() noexcept = default;
 Value::Value(const Value& other) {
-    const auto root = copy_node(other.data_, data_);
-    if (!root.has_value()) {
-        return;
-    }
-
-    std::array<CopyFrame, max_depth> frames;
-    std::vector<CopyFrame> overflow;
-    frames.front() = *root;
-    std::size_t depth = 1;
-    while (depth != 0) {
-        auto& frame = depth <= frames.size() ? frames[depth - 1] : overflow.back();
-        const auto child = std::visit([](auto& entries) { return entries.next(); }, frame);
-        if (!child.has_value()) {
-            if (depth > frames.size()) {
-                overflow.pop_back();
-            }
-            --depth;
-            continue;
-        }
-        if (const auto next = copy_node(child->source->data_, child->target->data_);
-            next.has_value()) {
-            if (depth < frames.size()) {
-                frames[depth] = *next;
-            } else {
-                overflow.push_back(*next);
-            }
-            ++depth;
+    std::vector<std::pair<const Value*, Value*>> todo{{&other, this}};
+    while (!todo.empty()) {
+        const auto [src, dst] = todo.back();
+        todo.pop_back();
+        if (const auto* a = std::get_if<Array>(&src->data_)) {
+            auto& d = dst->data_.emplace<Array>(a->size());
+            for (std::size_t i = 0; i < a->size(); ++i)
+                todo.emplace_back(&(*a)[i], &d[i]);
+        } else if (const auto* o = std::get_if<Object>(&src->data_)) {
+            auto& d = dst->data_.emplace<Object>();
+            for (const auto& [k, v] : *o)
+                todo.emplace_back(&v, &d.emplace(k, Value{}).first->second);
+        } else if (const auto* oo = std::get_if<OrderedObject>(&src->data_)) {
+            auto& d = dst->data_.emplace<OrderedObject>();
+            d.reserve(oo->size());
+            for (const auto& [k, v] : *oo)
+                d.emplace_back(k, Value{}), todo.emplace_back(&v, &d.back().second);
+        } else {
+            std::visit(
+                [&](const auto& v) {
+                    using T = std::decay_t<decltype(v)>;
+                    if constexpr (!std::is_same_v<T, Array> && !std::is_same_v<T, Object> &&
+                                  !std::is_same_v<T, OrderedObject>)
+                        dst->data_ = v;
+                },
+                src->data_);
         }
     }
 }
-
-Value::Value(Value&& other) noexcept = default;
+Value::Value(Value&&) noexcept = default;
 Value& Value::operator=(const Value& other) {
     if (this != &other) {
-        *this = Value(other);
+        Value copy(other);
+        *this = std::move(copy);
     }
     return *this;
 }
-
-Value& Value::operator=(Value&& other) noexcept = default;
+Value& Value::operator=(Value&&) noexcept = default;
 Value::~Value() = default;
-Value::Value(bool value) : data_(value) {
+Value::Value(bool v) : data_(v) {
 }
-Value::Value(int value) : data_(static_cast<std::int64_t>(value)) {
+Value::Value(int v) : data_(static_cast<std::int64_t>(v)) {
 }
-Value::Value(std::int64_t value) : data_(value) {
+Value::Value(std::int64_t v) : data_(v) {
 }
-Value::Value(std::uint64_t value) : data_(value) {
+Value::Value(std::uint64_t v) : data_(v) {
 }
-Value::Value(double value) : data_(value) {
+Value::Value(double v) : data_(v) {
 }
-Value::Value(const char* value) : data_(std::string(value)) {
+Value::Value(const char* v) : data_(std::string(v)) {
 }
-Value::Value(std::string value) : data_(std::move(value)) {
+Value::Value(std::string v) : data_(std::move(v)) {
 }
-Value::Value(Array value) : data_(std::move(value)) {
+Value::Value(Array v) : data_(std::move(v)) {
 }
-Value::Value(Object value) : data_(std::move(value)) {
+Value::Value(Object v) : data_(std::move(v)) {
 }
-Value::Value(OrderedObject value) : data_(std::move(value)) {
+Value::Value(OrderedObject v) : data_(std::move(v)) {
 }
-Value::Value(WideInteger value) : data_(std::move(value)) {
+Value::Value(WideInteger v) : data_(std::move(v)) {
 }
-
 Object* Value::object() {
     return std::get_if<Object>(&data_);
 }
@@ -527,124 +323,80 @@ const WideInteger* Value::wide_integer() const {
 bool Value::is_null() const {
     return std::holds_alternative<std::monostate>(data_);
 }
-
-std::optional<std::string_view> Value::string() const {
-    const auto* value = std::get_if<std::string>(&data_);
-    return value != nullptr ? std::optional<std::string_view>(*value) : std::nullopt;
+std::optional<Sv> Value::string() const {
+    const auto* v = std::get_if<std::string>(&data_);
+    return (v != nullptr) ? std::optional<Sv>(*v) : std::nullopt;
 }
-
 std::optional<std::int64_t> Value::signed_integer() const {
-    const auto* value = std::get_if<std::int64_t>(&data_);
-    return value != nullptr ? std::optional(*value) : std::nullopt;
+    const auto* v = std::get_if<std::int64_t>(&data_);
+    return (v != nullptr) ? std::optional(*v) : std::nullopt;
 }
-
 std::optional<std::uint64_t> Value::unsigned_integer() const {
-    if (const auto* value = std::get_if<std::uint64_t>(&data_)) {
-        return *value;
-    }
-    if (const auto* value = std::get_if<std::int64_t>(&data_); value != nullptr && *value >= 0) {
-        return static_cast<std::uint64_t>(*value);
-    }
+    if (const auto* v = std::get_if<std::uint64_t>(&data_))
+        return *v;
+    if (const auto* v = std::get_if<std::int64_t>(&data_); (v != nullptr) && *v >= 0)
+        return static_cast<std::uint64_t>(*v);
     return std::nullopt;
 }
-
 std::optional<bool> Value::boolean() const {
-    const auto* value = std::get_if<bool>(&data_);
-    return value != nullptr ? std::optional<bool>(*value) : std::nullopt;
+    const auto* v = std::get_if<bool>(&data_);
+    return (v != nullptr) ? std::optional(*v) : std::nullopt;
 }
-
 std::optional<double> Value::number() const {
-    if (const auto* value = std::get_if<double>(&data_)) {
-        return *value;
-    }
-    if (const auto value = signed_integer()) {
-        return static_cast<double>(*value);
-    }
-    if (const auto value = unsigned_integer()) {
-        return static_cast<double>(*value);
-    }
+    if (const auto* v = std::get_if<double>(&data_))
+        return *v;
+    if (const auto v = signed_integer())
+        return static_cast<double>(*v);
+    if (const auto v = unsigned_integer())
+        return static_cast<double>(*v);
     return std::nullopt;
 }
-
-Value parse(std::string_view input) {
+Value parse(Sv input) {
     return parse(input, ParseOptions{});
 }
-
-Value parse(std::string_view input, const ParseOptions& options) {
-    if (!valid_utf8(input)) {
-        throw ParseError("Invalid UTF-8 in JSON document");
-    }
-    return Parser(input, options).document();
+Value parse(Sv input, const ParseOptions& options) {
+    return chk(valid_utf8(input), "Invalid UTF-8 in JSON document"),
+           Parser{input, &options}.document();
 }
-
-const Value* get(const Object& object, std::string_view key) {
-    const auto entry = object.find(key);
-    return entry == object.end() ? nullptr : &entry->second;
+const Value* get(const Object& obj, Sv key) {
+    const auto it = obj.find(key);
+    return it == obj.end() ? nullptr : &it->second;
 }
-
-const Value* get(const OrderedObject& object, std::string_view key) {
-    for (const auto& [name, value] : object) {
-        if (name == key) {
-            return &value;
-        }
-    }
+const Value* get(const OrderedObject& obj, Sv key) {
+    for (const auto& [name, val] : obj)
+        if (name == key)
+            return &val;
     return nullptr;
 }
-
-const Value* get_ordered(const Value& value, std::string_view key) {
-    const auto* object = value.ordered_object();
-    return object != nullptr ? get(*object, key) : nullptr;
+const Value* get_ordered(const Value& value, Sv key) {
+    const auto* obj = value.ordered_object();
+    return (obj != nullptr) ? get(*obj, key) : nullptr;
 }
-
-std::optional<std::string_view> get_string(const Object& object, std::string_view key) {
-    const auto* value = get(object, key);
-    return value != nullptr ? value->string() : std::nullopt;
+std::optional<Sv> get_string(const Object& obj, Sv key) {
+    const auto* v = get(obj, key);
+    return (v != nullptr) ? v->string() : std::nullopt;
 }
-
-std::optional<bool> get_boolean(const Object& object, std::string_view key) {
-    const auto* value = get(object, key);
-    return value != nullptr ? value->boolean() : std::nullopt;
+std::optional<bool> get_boolean(const Object& obj, Sv key) {
+    const auto* v = get(obj, key);
+    return (v != nullptr) ? v->boolean() : std::nullopt;
 }
-
-void append_quoted(std::string& output, std::string_view value) {
-    append_quoted(output, value, false);
+void append_quoted(std::string& out, Sv val) {
+    append_quoted(out, val, false);
 }
-
-void append_quoted(std::string& output, std::string_view value, bool short_control_escapes) {
-    constexpr std::string_view hex = "0123456789abcdef";
-    output += '"';
-    for (const unsigned char character : value) {
-        switch (character) {
-        case '"':
-            output += "\\\"";
-            break;
-        case '\\':
-            output += "\\\\";
-            break;
-        case '\t':
-            output += "\\t";
-            break;
-        case '\n':
-            output += "\\n";
-            break;
-        case '\r':
-            output += "\\r";
-            break;
-        default:
-            if (short_control_escapes && (character == '\b' || character == '\f')) {
-                output += character == '\b' ? "\\b" : "\\f";
-                break;
-            }
-            if (character < 0x20) {
-                output += "\\u00";
-                output += hex[character >> 4];
-                output += hex[character & 0xf];
-            } else {
-                output += static_cast<char>(character);
-            }
-        }
+void append_quoted(std::string& out, Sv val, bool short_ctrl) {
+    constexpr Sv hex = "0123456789abcdef";
+    constexpr Sv kRaw = "\"\\\t\n\r\b\f";
+    constexpr Sv kRep = "\"\\tnrbf";
+    out += '"';
+    for (const unsigned char ch : val) {
+        if (const auto pos = kRaw.find(static_cast<char>(ch));
+            pos != Sv::npos && (pos < 5 || short_ctrl))
+            out += '\\', out += kRep[pos];
+        else if (ch < 0x20)
+            out += "\\u00", out += hex[ch >> 4], out += hex[ch & 0xf];
+        else
+            out += static_cast<char>(ch);
     }
-    output += '"';
+    out += '"';
 }
-
 }

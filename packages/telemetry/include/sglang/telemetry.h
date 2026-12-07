@@ -1,11 +1,8 @@
 #ifndef SGLANG_TELEMETRY_H
 #define SGLANG_TELEMETRY_H
-
 #include "sglang/core/plugin_api.h"
-
 #define SGLANG_TELEMETRY_CAPABILITY "sglang.telemetry"
 #define SGLANG_TELEMETRY_VERSION "1.0.0"
-
 #ifndef __cplusplus
 typedef struct SglangTelemetryWindowV1 SglangTelemetryWindowV1;
 typedef struct SglangTelemetryEpochStatsV1 SglangTelemetryEpochStatsV1;
@@ -13,7 +10,6 @@ typedef struct SglangTelemetrySnapshotV1 SglangTelemetrySnapshotV1;
 typedef struct SglangTelemetryTicketV1 SglangTelemetryTicketV1;
 typedef struct SglangTelemetryV1 SglangTelemetryV1;
 #endif
-
 struct SglangTelemetryWindowV1 {
     uint64_t requests;
     uint64_t errors;
@@ -23,7 +19,6 @@ struct SglangTelemetryWindowV1 {
     double requests_per_second;
     double mean_latency_ms;
 };
-
 struct SglangTelemetryEpochStatsV1 {
     uint64_t generation;
     const SglangPackageVersionV1* packages;
@@ -33,20 +28,17 @@ struct SglangTelemetryEpochStatsV1 {
     SglangTelemetryWindowV1 update;
     SglangTelemetryWindowV1 warm;
 };
-
 struct SglangTelemetrySnapshotV1 {
     void* context;
     const SglangTelemetryEpochStatsV1* epochs;
     size_t epoch_count;
     void (*release)(void* context);
 };
-
 struct SglangTelemetryTicketV1 {
     uint64_t generation;
     uint64_t admitted_ns;
     uint32_t window;
 };
-
 struct SglangTelemetryV1 {
     uint32_t struct_size;
     int (*snapshot)(void* context, SglangTelemetrySnapshotV1* snapshot, SglangErrorV1* error);
@@ -59,5 +51,4 @@ struct SglangTelemetryV1 {
                      int discarded);
     void (*record_rejection)(void* context, uint64_t generation);
 };
-
 #endif

@@ -1,25 +1,19 @@
 #pragma once
-
 #include "sglang/ops/sm100/gqa_records.h"
 #include "sglang/runtime/cache/prefix_payload.h"
-
 #include <cuda_runtime_api.h>
 #include <array>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <vector>
-
 namespace sglang::decoder {
-
 class PrefixPrefillSnapshot;
-
 using PrefixRankKeys = std::vector<std::shared_ptr<PrefixCacheKeys>>;
 using PrefixPage = std::shared_ptr<const int>;
 using PrefixPages = std::vector<PrefixPage>;
 using PrefixSnapshots = std::array<std::shared_ptr<PrefixPrefillSnapshot>, 2>;
 using CacheLoanRestoreRank = SglangCacheLoanRestoreRankV1;
-
 struct ResidentPrefixRead {
     PrefixPages gqa;
     PrefixPages draft;
@@ -31,26 +25,22 @@ struct ResidentPrefixRead {
     int gqa_private_from = 0;
     int draft_private_from = 0;
 };
-
 struct ResidentPrefixPageRange {
     const PrefixPage* pages = nullptr;
     int begin = 0;
     int end = 0;
 };
-
 class PrefixSlab {
   public:
     struct CacheLocation {
         int rank = 0;
         int layer = 0;
     };
-
     struct TailCopy {
         int destination;
         int source;
         int rows;
     };
-
     PrefixSlab(std::shared_ptr<SglangCachePoolV1> pool, const SglangSequenceCacheV1& api,
                bool draft);
     ~PrefixSlab();
@@ -58,7 +48,6 @@ class PrefixSlab {
     PrefixSlab& operator=(const PrefixSlab&) = delete;
     PrefixSlab(PrefixSlab&&) = delete;
     PrefixSlab& operator=(PrefixSlab&&) = delete;
-
     Mxfp8KvCache cache(CacheLocation location) const;
     void copy_tail(int rank, TailCopy tail, cudaStream_t stream) const;
 
@@ -67,25 +56,20 @@ class PrefixSlab {
     const SglangSequenceCacheV1* api_;
     const SglangCacheSlabV1* slab_;
 };
-
 struct PrefixResidencyCapacity {
     int lanes;
     int max_pages;
     int max_checkpoints;
 };
-
 class PrefixCapacityError : public std::runtime_error {
   public:
     PrefixCapacityError(const char* message, bool retryable);
-
     bool retryable;
 };
-
 class CheckpointLoanError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
 };
-
 class PrefixResidency {
   public:
     PrefixResidency(const std::vector<int>& devices, bool enabled, bool draft,
@@ -95,7 +79,6 @@ class PrefixResidency {
     PrefixResidency& operator=(const PrefixResidency&) = delete;
     PrefixResidency(PrefixResidency&&) = delete;
     PrefixResidency& operator=(PrefixResidency&&) = delete;
-
     const std::shared_ptr<PrefixSlab>& target() const;
     const std::shared_ptr<PrefixSlab>& draft() const;
     ResidentPrefixRead lookup(const PrefixRankKeys& keys, int max_restore, bool draft);
@@ -120,5 +103,4 @@ class PrefixResidency {
     struct State;
     std::unique_ptr<State> state_;
 };
-
 }

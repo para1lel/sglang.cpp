@@ -1,898 +1,812 @@
-#include "sglang/server/detail/batch_service_state.h"
-#include "sglang/server/detail/batch_trace.h"
-
+#include "sglang/generation_scheduler/detail/engine.h"
+#include "sglang/runtime/cache/prefix_payload.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <exception>
+#include <future>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
-
-namespace sglang::server::batch_service_detail {
+#include <vector>
+namespace sglang::server {
 namespace {
-
-std::uint32_t slot_mask(int slot) {
-    return std::uint32_t{1} << static_cast<unsigned>(slot);
-}
-
-}
-
-BatchService::State::State(std::unique_ptr<BatchExecutor> owner, bool trace, int mtp_steps,
-                           std::string identity)
-    : trace(trace), cuda_graphs(owner->options().cuda_graphs), mtp_steps(mtp_steps),
-      max_active(owner->options().max_active),
-      max_num_batched_tokens(owner->options().max_num_batched_tokens),
-      resident_prefix_cache(owner->options().resident_prefix_cache),
-      cache_identity(std::move(identity)), admission(max_active), step_order(max_active),
-      executor(std::move(owner)) {
-    if (max_active < 1 || max_active > decoder_batch_max_lanes) {
-        throw std::invalid_argument("Invalid decoder batch service capacity");
+using namespace std::chrono_literals;
+using Clock = SchedulerEngine::Clock;
+using TP = Clock::time_point;
+using Sel = ModelSession::Selection;
+using Steps = ModelSession::Steps;
+using U32 = std::uint32_t;
+using U64 = std::uint64_t;
+using Sz = std::size_t;
+using Lock = std::scoped_lock<std::mutex>;
+using ULock = std::unique_lock<std::mutex>;
+constexpr int kMinLanes = 16;
+constexpr int kWideReady = 25;
+constexpr auto bit = [](int s) noexcept { return U32{1} << static_cast<unsigned>(s); };
+struct Order {
+    std::array<int, decoder_batch_max_lanes> a{};
+    int n = 0;
+    explicit Order(int lanes) : n(lanes) {
+        for (int i = 0; i < n; ++i)
+            a[i] = i;
     }
-}
-
-void BatchService::State::start() {
-    executor->start(
-        [this](BatchSession& batch) {
-            const std::scoped_lock lock(mutex);
-            counters.cache = batch.prefix_cache_stats();
-        },
-        [this](BatchSession& batch) {
-            try {
-                process(batch);
-            } catch (...) {
-                fail_jobs(std::current_exception(), true);
-            }
-            try {
-                batch.release_retired_allocations();
-            } catch (...) {
-                fail_jobs(std::current_exception(), true);
-            }
-            const std::scoped_lock lock(mutex);
-            counters.cache = batch.prefix_cache_stats();
-        });
-}
-
-BatchService::State::~State() {
-    {
-        const std::scoped_lock lock(mutex);
-        closing = true;
-        if (reset_pending) {
-            reset_pending->set_exception(
-                std::make_exception_ptr(CacheResetUnavailable("Prefix cache service is closing")));
-            reset_pending.reset();
-        }
+    void push(int s) {
+        if (auto *e = a.data() + n, *f = std::find(a.data(), e, s); f != e)
+            std::rotate(f, f + 1, e);
     }
-    changed.notify_all();
-    executor->join();
-}
-
-void BatchService::State::fail_jobs(const std::exception_ptr& error, bool permanent) {
-    const std::scoped_lock lock(mutex);
-    if (permanent) {
-        failure = error;
-        failed.store(true);
-        if (reset_pending) {
-            reset_pending->set_exception(error);
-            reset_pending.reset();
-        }
+    std::span<const int> view() const noexcept {
+        return {a.data(), static_cast<Sz>(n)};
     }
-    for (auto& job : jobs) {
-        if (job) {
-            if ((job->request_id != nullptr) && !job->request_id->finish() && !job->cancelled &&
-                job->can_overlap_mtp_output()) {
-                job->request_id->finish_abort();
-                job->finish = DecoderFinishReason::aborted;
-            } else {
-                job->error = error;
-            }
-            job.reset();
-        }
-    }
-    changed.notify_all();
-}
-
-bool BatchService::State::idle_for_health() const {
-    return health_probe && !reset_pending && Clock::now() < health_probe->deadline &&
-           !health_probe->progressed && !health_probe->job->finish && !health_probe->job->error &&
-           std::none_of(
-               jobs.begin(), jobs.end(), [](const auto& job) { return bool(job); }) &&
-           std::none_of(generating.begin(), generating.end(), [](bool active) { return active; });
-}
-
-bool BatchService::State::has_runnable_job(Clock::time_point& retry_at) const {
-    retry_at = Clock::time_point::max();
-    bool capacity_blocked = false;
-    for (const int slot : admission) {
-        const auto& job = jobs[slot];
-        if (!job)
-            continue;
-        if (job->ready(false, capacity_blocked))
-            return true;
-        if (!capacity_blocked && job->awaiting_capacity()) {
-            capacity_blocked = true;
-            retry_at = std::min(retry_at, job->admission_retry_at);
-        }
-    }
-    return false;
-}
-
-std::optional<Work> BatchService::State::wait_for_jobs(BatchSession& batch) {
-    std::unique_lock lock(mutex);
-    const auto* end = jobs.data() + max_active;
-    Clock::time_point retry_at;
-    const auto ready = [&] {
-        return closing || reset_pending || decode_cohort_ready(true) || idle_for_health() ||
-               has_runnable_job(retry_at);
-    };
-    if (std::none_of(jobs.cbegin(), end, [](const auto& job) { return bool(job); }) &&
-        !changed.wait_for(lock, std::chrono::seconds(5), ready)) {
-        lock.unlock();
-        batch.release_retired_allocations();
-        lock.lock();
-        counters.cache = batch.prefix_cache_stats();
-    }
-    while (!ready()) {
-        if (retry_at == Clock::time_point::max()) {
-            changed.wait(lock);
-        } else if (changed.wait_until(lock, retry_at) == std::cv_status::timeout) {
-            lock.unlock();
-            batch.release_retired_allocations();
-            lock.lock();
-        }
-    }
-    wait_for_mailboxes(lock);
-    if (closing)
-        return std::nullopt;
-    if (health_probe && idle_for_health())
-        jobs.front() = health_probe->job;
-    return Work{jobs, admission, decode_cohort_ready(true)};
-}
-
-bool BatchService::State::pending_admission() const {
-    for (const int slot : admission) {
-        const auto& job = jobs[slot];
-        if (!job)
-            continue;
-        if (job->awaiting_capacity())
-            return false;
-        if (!job->admitted && !job->cancelled && !job->aborted() && job->ready())
-            return true;
-    }
-    return false;
-}
-
-void BatchService::State::wait_for_mailboxes(std::unique_lock<std::mutex>& lock) {
-    const bool admitting = pending_admission();
-    const auto* end = jobs.data() + max_active;
-    const bool ready = changed.wait_for(lock, mailbox_grace, [&] {
-        return closing || reset_pending || decode_cohort_ready(true, true) ||
-               decode_cohort_ready(false) ||
-               std::all_of(jobs.cbegin(), end, [admitting](const auto& job) {
-                   return job ? job->pending.empty() || job->output_grace_expired || job->ready()
-                              : !admitting;
-               });
-    });
-    if (ready)
-        return;
-    for (const auto& job : jobs) {
-        if (job && !job->pending.empty() && !job->ready())
-            job->output_grace_expired = true;
-    }
-    ++counters.mailbox_grace_timeouts;
-}
-
-std::uint32_t BatchService::State::refresh_prefill_roster(Work& work, int capacity) {
-    const std::unique_lock lock(mutex, std::try_to_lock);
-    if (!lock || closing || reset_pending)
-        return 0;
-    std::uint32_t added = 0;
-    for (const int slot : admission) {
-        if (capacity == 0)
-            break;
-        const auto& job = jobs[slot];
-        if (job && job != work.jobs[slot] && !job->health_check && !job->admitted &&
-            !job->cancelled && !job->aborted()) {
-            work.jobs[slot] = job;
-            added |= slot_mask(slot);
-            --capacity;
-        }
-    }
-    work.admission = admission;
-    return added;
-}
-bool BatchService::State::prepare(BatchSession& batch, int slot, const std::shared_ptr<Job>& job,
-                                  bool buffered, bool capacity_blocked) {
+};
+struct Waiter {
+    U64 ticket = 0;
+    U32 slots = 0;
+    TP until = TP::max();
+};
+struct Job {
+    std::vector<int> prompt;
+    Sz prompt_tokens = 0;
+    DecoderOptions opt;
+    std::shared_ptr<const SglangModelConstraintV1> constraint;
+    std::shared_ptr<const SglangModelMediaV1> media;
+    ModelCacheKeys cache_keys;
+    std::array<DecoderBatchStep, 2> mb{};
+    Sz head = 0;
+    Sz size = 0;
+    std::optional<DecoderFinishReason> fin;
+    std::exception_ptr err;
+    BatchRequestId* rid = nullptr;
+    TextStopMatch tstop;
+    std::optional<Sz> matched_stop;
+    int cached = 0;
+    bool admitted = false;
     bool cancelled = false;
-    {
-        const std::scoped_lock lock(mutex);
-        if (!job || !job->ready(buffered, capacity_blocked)) {
+    bool claimed = false;
+    bool prefill_done = false;
+    bool buf_decode = false;
+    bool started = false;
+    bool overlapped = false;
+    bool grace_exp = false;
+    bool health = false;
+    TP retry_at;
+    bool aborted() const {
+        return (rid != nullptr) && rid->aborted();
+    }
+    bool active_cap() const {
+        return retry_at != TP{} && !cancelled && !aborted();
+    }
+    bool ready(bool buf = false, bool cap = false) const {
+        return cancelled || aborted() ||
+               ((!cap || admitted) && (retry_at == TP{} || Clock::now() >= retry_at) &&
+                (buf || (opt.mtp_steps > 0 && buf_decode && started) ? size < 2 : size == 0));
+    }
+    bool has_out() const {
+        return size != 0 && !(overlapped && aborted());
+    }
+};
+using JobPtr = std::shared_ptr<Job>;
+using Jobs = std::array<JobPtr, decoder_batch_max_lanes>;
+struct Probe {
+    JobPtr job;
+    TP deadline;
+    bool ok = false;
+};
+struct Work {
+    Jobs jobs;
+    Order order;
+    bool buf = false;
+};
+struct BJob {
+    JobPtr job;
+    Sz idx = 0;
+};
+using BJobs = std::array<BJob, decoder_batch_max_lanes>;
+constexpr auto any_job = [](const Jobs& js) {
+    return std::ranges::any_of(js, [](const auto& j) { return bool(j); });
+};
+struct BatchEngine final : SchedulerEngine {
+    const SchedulerProviders prov;
+    const BatchTopology topo;
+    const ModelSessionOptions sopt;
+    const bool trace;
+    const bool graphs;
+    const int mtp;
+    const int max_act;
+    const int max_tok;
+    BatchEngine(const BatchEngine&) = delete;
+    BatchEngine& operator=(const BatchEngine&) = delete;
+    BatchEngine(BatchEngine&&) = delete;
+    BatchEngine& operator=(BatchEngine&&) = delete;
+    const bool caching;
+    const std::string cid;
+    mutable std::mutex mu;
+    std::condition_variable cv;
+    Jobs jobs{};
+    std::array<bool, decoder_batch_max_lanes> gen{};
+    std::array<bool, decoder_batch_max_lanes> res{};
+    Order adm;
+    Order step_ord;
+    std::array<Waiter, decoder_batch_max_lanes> waiters{};
+    U64 wseq = 0;
+    BatchMetrics cnt;
+    std::optional<BatchProfile> prof;
+    Sz prof_lim = 0;
+    U64 prof_ep = 0;
+    std::optional<Probe> probe;
+    TP last_gen;
+    std::shared_ptr<std::promise<void>> reset_req;
+    bool closing = false;
+    std::exception_ptr fail;
+    std::atomic<bool> failed{false};
+    std::jthread worker;
+    BatchEngine(SchedulerProviders p, BatchTopology t, ModelSessionOptions o, bool tr, int m,
+                std::string id)
+        : prov(p), topo(t), sopt(o), trace(tr), graphs(o.cuda_graphs), mtp(m),
+          max_act(o.max_active), max_tok(o.max_num_batched_tokens),
+          caching(o.resident_prefix_cache), cid(std::move(id)), adm(max_act), step_ord(max_act) {
+        if (max_act < 1 || max_act > decoder_batch_max_lanes)
+            throw std::invalid_argument("Invalid decoder batch service capacity");
+    }
+    ~BatchEngine() override {
+        {
+            const Lock lk(mu);
+            closing = true;
+            if (auto const r = std::exchange(reset_req, nullptr))
+                r->set_exception(std::make_exception_ptr(
+                    CacheResetUnavailable("Prefix cache service is closing")));
+        }
+        cv.notify_all();
+        if (worker.joinable())
+            worker.join();
+    }
+    void start() {
+        std::promise<void> prom;
+        auto fut = prom.get_future();
+        worker = std::jthread(
+            [this](std::promise<void> go) {
+                auto const guard = [&](auto&& fn) {
+                    try {
+                        fn();
+                    } catch (...) {
+                        fail_jobs(std::current_exception(), true);
+                    }
+                };
+                try {
+                    ModelSession b(prov, sopt);
+                    {
+                        const Lock lk(mu);
+                        cnt.cache = b.prefix_cache_stats();
+                    }
+                    go.set_value(), guard([&] { process(b); }),
+                        guard([&] { b.release_retired_allocations(); });
+                    const Lock lk(mu);
+                    cnt.cache = b.prefix_cache_stats();
+                } catch (...) {
+                    try {
+                        go.set_exception(std::current_exception());
+                    } catch (const std::future_error&) {
+                        std::terminate();
+                    }
+                }
+            },
+            std::move(prom));
+        fut.get();
+    }
+    void fail_jobs(const std::exception_ptr& e, bool perm) {
+        const Lock lk(mu);
+        if (perm) {
+            fail = e, failed.store(true);
+            if (auto const r = std::exchange(reset_req, nullptr))
+                r->set_exception(e);
+        }
+        for (auto& j : jobs)
+            if (j) {
+                if ((j->rid != nullptr) && !j->rid->finish() && !j->cancelled &&
+                    j->opt.mtp_steps > 0 && j->buf_decode && j->started)
+                    j->rid->finish_abort(), j->fin = DecoderFinishReason::aborted;
+                else
+                    j->err = e;
+                j.reset();
+            }
+        cv.notify_all();
+    }
+    bool idle_probe() const {
+        return probe && !reset_req && Clock::now() < probe->deadline && !probe->ok &&
+               !probe->job->fin && !probe->job->err && !any_job(jobs) &&
+               std::ranges::none_of(gen, std::identity{});
+    }
+    bool has_run(TP& retry) const {
+        retry = TP::max();
+        bool cap = false;
+        for (const int s : adm.view())
+            if (const auto& j = jobs[s]) {
+                if (j->ready(false, cap))
+                    return true;
+                if (!cap && j->active_cap())
+                    cap = true, retry = std::min(retry, j->retry_at);
+            }
+        return false;
+    }
+    bool cohort(bool buf, bool all = false) const {
+        if (!graphs || mtp != 0 || max_act < kMinLanes)
+            return false;
+        int live = 0;
+        int rdy = 0;
+        for (const auto& j : jobs)
+            if (j) {
+                if (j->cancelled || j->aborted() || !j->prefill_done ||
+                    (buf && (!j->buf_decode || !j->started)))
+                    return false;
+                ++live, rdy += static_cast<int>(j->ready(buf));
+            }
+        return live == decoder_batch_max_lanes
+                   ? rdy >= kWideReady
+                   : buf && live >= kMinLanes && rdy >= (all ? live : 1);
+    }
+    bool has_admitting() const {
+        for (const int s : adm.view())
+            if (const auto& j = jobs[s]) {
+                if (j->active_cap())
+                    return false;
+                if (!j->admitted && !j->cancelled && !j->aborted() && j->ready())
+                    return true;
+            }
+        return false;
+    }
+    void wait_grace(ULock& lk, const JobPtr* end) {
+        const bool admitting = has_admitting();
+        if (cv.wait_for(lk, 1ms, [&] {
+                return closing || reset_req || cohort(true, true) || cohort(false) ||
+                       std::all_of(jobs.cbegin(), end, [admitting](const auto& j) {
+                           return j ? j->size == 0 || j->grace_exp || j->ready() : !admitting;
+                       });
+            }))
+            return;
+        for (const auto& j : jobs)
+            if (j && j->size != 0 && !j->ready())
+                j->grace_exp = true;
+        ++cnt.mailbox_grace_timeouts;
+    }
+    std::optional<Work> wait_jobs(ModelSession& b) {
+        ULock lk(mu);
+        const auto* end = jobs.data() + max_act;
+        TP retry;
+        const auto rdy = [&] {
+            return closing || reset_req || cohort(true) || idle_probe() || has_run(retry);
+        };
+        if (!any_job(jobs) && !cv.wait_for(lk, 5s, rdy))
+            lk.unlock(), b.release_retired_allocations(), lk.lock(),
+                cnt.cache = b.prefix_cache_stats();
+        while (!rdy())
+            if (retry == TP::max())
+                cv.wait(lk);
+            else if (cv.wait_until(lk, retry) == std::cv_status::timeout)
+                lk.unlock(), b.release_retired_allocations(), lk.lock();
+        wait_grace(lk, end);
+        if (closing)
+            return std::nullopt;
+        if (probe && idle_probe())
+            jobs.front() = probe->job;
+        return Work(jobs, adm, cohort(true));
+    }
+    std::optional<U64> begin_iter(ModelSession& b) {
+        ULock lk(mu);
+        if (const auto req = reset_req) {
+            lk.unlock();
+            std::exception_ptr e;
+            try {
+                b.reset_prefix_cache();
+            } catch (...) {
+                e = std::current_exception();
+            }
+            const auto st = b.prefix_cache_stats();
+            lk.lock(), cnt.cache = st;
+            if (reset_req == req)
+                e ? req->set_exception(e) : req->set_value(), reset_req.reset();
+            return cv.notify_all(), std::nullopt;
+        }
+        return prof && prof->steps.size() < prof_lim ? prof_ep : 0;
+    }
+    bool defer_cap(Job& j, std::exception_ptr e) {
+        if (!caching)
+            return false;
+        try {
+            std::rethrow_exception(std::move(e));
+        } catch (const DecoderCapacityError& c) {
+            if (!c.retryable())
+                return false;
+        } catch (...) {
             return false;
         }
-        cancelled = job->cancelled || job->aborted();
+        const Lock lk(mu);
+        if (j.retry_at != TP{} &&
+            std::ranges::none_of(jobs, [](const auto& c) { return c && c->admitted; }))
+            return false;
+        j.retry_at = Clock::now() + 10ms, ++cnt.resident_admission_retries;
+        return true;
     }
-    if (cancelled) {
-        if (job->admitted) {
-            batch.cancel(slot);
-        }
-        const std::scoped_lock lock(mutex);
-        job->admission_retry_at = {};
-        publish(slot, *job, {std::nullopt, DecoderFinishReason::cancelled});
-        changed.notify_all();
-        return false;
-    }
-    return job->admitted || admit(batch, slot, *job);
-}
-
-bool BatchService::State::publish(int slot, Job& job, const DecoderBatchStep& step) {
-    const bool terminal = step.finish_reason || step.sampling_failed || step.constraint_failed;
-    if (terminal && (job.request_id != nullptr) && !job.request_id->finish() && !job.cancelled) {
-        job.request_id->finish_abort();
-        job.finish = DecoderFinishReason::aborted;
-        jobs[slot].reset();
-        return false;
-    }
-    const bool published = (step.token || step.prompt_logprobs || step.label_logprobs) &&
-                           !step.sampling_failed && !job.cancelled && !job.aborted();
-    if (published) {
-        const bool first_token = !std::exchange(job.prefill_completed, true);
-        if (!job.health_check) {
-            if (first_token) {
-                counters.prompt_tokens += job.prompt_tokens;
-                ++counters.prefill_requests;
-            }
-            counters.generation_tokens +=
-                static_cast<int>(step.token.has_value()) + step.extra_token_count;
-        }
-        job.output_overlapped |= !job.pending.empty();
-        job.pending.push(step);
-    }
-    if (step.sampling_failed || step.constraint_failed) {
-        job.error = step.constraint_failed ? std::make_exception_ptr(DecoderConstraintError())
-                                           : std::make_exception_ptr(DecoderSamplingError());
-        jobs[slot].reset();
-        return false;
-    }
-    if (step.finish_reason) {
-        job.finish = step.finish_reason;
-        jobs[slot].reset();
-    }
-    return published;
-}
-void BatchService::State::publish_steps(const Jobs& snapshot, const Selection& selected,
-                                        Steps& steps) {
-    bool generated = false;
-    for (int slot = 0; slot < max_active; ++slot) {
-        if (!selected[slot])
-            continue;
-        auto& job = *snapshot[slot];
-        auto& step = steps[slot];
-        if (publish(slot, job, step)) {
-            generated = true;
-        }
-    }
-    if (generated) {
-        last_generation = Clock::now();
-        if (health_probe && last_generation <= health_probe->deadline) {
-            health_probe->progressed = true;
-        }
-    }
-}
-
-int BatchService::State::select_work(BatchSession& batch, Work& work, Selection& selected) {
-    bool cold = true;
-    bool has_empty_slot = false;
-    bool starts_long_prefill = false;
-    bool capacity_blocked = false;
-    for (const int slot : work.admission) {
-        const auto& job = work.jobs[slot];
-        if (!job) {
-            has_empty_slot = true;
-            continue;
-        }
-        cold &= !job->admitted;
-        selected[slot] = prepare(batch, slot, job, work.buffered, capacity_blocked);
-        capacity_blocked |= job->admission_retry_at != Clock::time_point{};
-        starts_long_prefill |= cold && selected[slot] && !job->health_check &&
-                               job->prompt_tokens >= static_cast<std::size_t>(job->cached_tokens) +
-                                                         max_num_batched_tokens;
-    }
-    int width = static_cast<int>(std::ranges::count(selected, true));
-    const int capacity = std::min(max_active, max_num_batched_tokens) - width;
-    if (!cold || !starts_long_prefill || !has_empty_slot || capacity_blocked || capacity <= 0)
-        return width;
-    const auto added = refresh_prefill_roster(work, capacity);
-    for (const int slot : work.admission) {
-        if ((added & slot_mask(slot)) == 0)
-            continue;
-        const auto& job = work.jobs[slot];
-        selected[slot] = prepare(batch, slot, job, work.buffered, capacity_blocked);
-        capacity_blocked |= job->admission_retry_at != Clock::time_point{};
-        width += static_cast<int>(selected[slot]);
-    }
-    return width;
-}
-
-Steps BatchService::State::advance_work(BatchSession& batch, const Selection& selected,
-                                        std::span<const int> order, std::uint64_t epoch,
-                                        DecoderBatchStepStats& stats,
-                                        std::uint64_t& elapsed) const {
-    const bool profiling = epoch != 0;
-    const auto start = profiling ? Clock::now() : Clock::time_point{};
-    auto steps = batch.advance_chunked(selected, order, trace || profiling ? &stats : nullptr);
-    if (profiling)
-        elapsed =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-    return steps;
-}
-
-void BatchService::State::process(BatchSession& batch) {
-    BatchTrace trace_state(trace && resident_prefix_cache, batch.prefix_cache_stats());
-    while (auto snapshot = wait_for_jobs(batch)) {
-        const auto iteration = begin_iteration(batch);
-        if (!iteration)
-            continue;
-        const auto epoch = *iteration;
-        Selection selected{};
-        const int width = select_work(batch, *snapshot, selected);
-        Steps steps{};
-        DecoderBatchStepStats stats;
-        std::uint64_t elapsed = 0;
+    bool admit(ModelSession& b, int s, Job& j) {
         try {
-            if (width != 0)
-                steps = advance_work(batch, selected, std::span(step_order), epoch, stats, elapsed);
+            if (caching) {
+                if (!j.health && j.opt.prefix_cache_keys.empty()) {
+                    const std::string dom =
+                        std::to_string(cid.size()) + ':' + cid + j.opt.prefix_cache_salt;
+                    j.opt.prefix_cache_keys.reserve(static_cast<Sz>(topo.tp_size));
+                    for (int r = 0; r < topo.tp_size; ++r) {
+                        if (!j.cache_keys)
+                            throw std::logic_error("Missing model cache key factory");
+                        j.opt.prefix_cache_keys.push_back(
+                            j.cache_keys(j.prompt, dom, topo.tp_size, r));
+                    }
+                }
+                j.opt.claim_completion = [this, cur = &j] {
+                    const Lock lk(mu);
+                    if (cur->cancelled || closing)
+                        return false;
+                    cur->claimed = !cur->rid || cur->rid->claim_completion();
+                    return cur->claimed;
+                };
+            }
+            j.cached = b.admit(s, std::move(j.prompt), j.opt, j.constraint.get(), j.media.get()),
+            step_ord.push(s);
+            const Lock lk(mu);
+            return j.retry_at = {}, j.admitted = true, cv.notify_all(), true;
         } catch (...) {
-            if (!batch.available())
+            if (!b.available())
+                throw;
+            const auto e = std::current_exception();
+            if (defer_cap(j, e))
+                return false;
+            const Lock lk(mu);
+            j.retry_at = {};
+            if ((j.rid == nullptr) || j.rid->finish())
+                j.err = e;
+            else
+                j.rid->finish_abort(), j.fin = DecoderFinishReason::aborted;
+            return jobs[s].reset(), cv.notify_all(), false;
+        }
+    }
+    bool prepare(ModelSession& b, int s, const JobPtr& j, bool buf, bool cap) {
+        bool cancel = false;
+        {
+            const Lock lk(mu);
+            if (!j || !j->ready(buf, cap))
+                return false;
+            cancel = j->cancelled || j->aborted();
+        }
+        if (cancel) {
+            if (j->admitted)
+                b.cancel(s);
+            const Lock lk(mu);
+            return j->retry_at = {}, publish(s, *j, {std::nullopt, DecoderFinishReason::cancelled}),
+                   cv.notify_all(), false;
+        }
+        return j->admitted || admit(b, s, *j);
+    }
+    bool publish(int s, Job& j, const DecoderBatchStep& st) {
+        if ((st.finish_reason || st.sampling_failed || st.constraint_failed) &&
+            (j.rid != nullptr) && !j.rid->finish() && !j.cancelled)
+            return j.rid->finish_abort(), j.fin = DecoderFinishReason::aborted, jobs[s].reset(),
+                                          false;
+        const bool pub = (st.token || st.prompt_logprobs || st.label_logprobs) &&
+                         !st.sampling_failed && !j.cancelled && !j.aborted();
+        if (pub) {
+            if (const bool first = !std::exchange(j.prefill_done, true); !j.health)
+                cnt.prompt_tokens += first ? j.prompt_tokens : 0,
+                    cnt.prefill_requests += static_cast<U64>(first),
+                    cnt.generation_tokens +=
+                    static_cast<int>(st.token.has_value()) + st.extra_token_count;
+            j.overlapped |= j.size != 0, j.mb[(j.head + j.size++) % 2] = st;
+        }
+        if (st.sampling_failed || st.constraint_failed)
+            return j.err = st.constraint_failed ? std::make_exception_ptr(DecoderConstraintError())
+                                                : std::make_exception_ptr(DecoderSamplingError()),
+                   jobs[s].reset(), false;
+        if (st.finish_reason)
+            j.fin = st.finish_reason, jobs[s].reset();
+        return pub;
+    }
+    int select_work(ModelSession& b, Work& w, Sel& sel) {
+        bool cold = true;
+        bool has_empty = false;
+        bool long_pre = false;
+        bool cap_blk = false;
+        for (const int s : w.order.view())
+            if (const auto& j = w.jobs[s])
+                cold &= !j->admitted,
+                    sel[s] = prepare(b, s, j, w.buf, cap_blk), cap_blk |= j->retry_at != TP{},
+                    long_pre |= cold && sel[s] && !j->health &&
+                                j->prompt_tokens >= static_cast<Sz>(j->cached) + max_tok;
+            else
+                has_empty = true;
+        int width = static_cast<int>(std::ranges::count(sel, true));
+        int cap = std::min(max_act, max_tok) - width;
+        if (!cold || !long_pre || !has_empty || cap_blk || cap <= 0)
+            return width;
+        U32 added = 0;
+        if (const ULock lk(mu, std::try_to_lock); lk && !closing && !reset_req) {
+            for (const int s : adm.view())
+                if (const auto& j = jobs[s]; cap > 0 && j && j != w.jobs[s] && !j->health &&
+                                             !j->admitted && !j->cancelled && !j->aborted())
+                    w.jobs[s] = j, added |= bit(s), --cap;
+            w.order = adm;
+        }
+        for (const int s : w.order.view())
+            if ((added & bit(s)) != 0)
+                sel[s] = prepare(b, s, w.jobs[s], w.buf, cap_blk),
+                cap_blk |= w.jobs[s]->retry_at != TP{}, width += static_cast<int>(sel[s]);
+        return width;
+    }
+    void finish_step(U64 ep, const Work& snap, U64 ns, int w, const Sel& sel, const Steps& steps,
+                     const DecoderBatchStepStats& stats, const DecoderPrefixCacheStats& cache) {
+        const Lock lk(mu);
+        cnt.cache = cache;
+        if (ep != 0 && prof && ep == prof_ep && prof->steps.size() != prof_lim && w != 0)
+            prof->steps.push_back(batch_profile_step(ns, w, steps, stats));
+        bool g = false;
+        for (int s = 0; s < max_act; ++s)
+            g |= sel[s] && publish(s, *snap.jobs[s], steps[s]);
+        if (g) {
+            last_gen = Clock::now();
+            if (probe && last_gen <= probe->deadline)
+                probe->ok = true;
+        }
+    }
+    bool run_step(ModelSession& b, U64 ep, const Sel& sel, int w, Steps& steps,
+                  DecoderBatchStepStats& stats, U64& ns, BatchTrace& tr) {
+        if (w == 0)
+            return true;
+        try {
+            const auto t0 = ep != 0 ? Clock::now() : TP{};
+            steps = b.advance_chunked(sel, step_ord.view(), trace || ep != 0 ? &stats : nullptr);
+            ns = ep != 0 ? std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0)
+                               .count()
+                         : 0;
+            return true;
+        } catch (...) {
+            if (!b.available())
                 throw;
             fail_jobs(std::current_exception(), false);
             if (trace)
-                trace_state.failed(batch.request_device_allocation_bytes());
-            continue;
-        }
-        if (trace) {
-            trace_state.step(width, steps, stats, batch.request_device_allocation_bytes(),
-                             {max_active, max_num_batched_tokens, mtp_steps});
-        }
-        const auto cache =
-            resident_prefix_cache ? batch.prefix_cache_stats() : DecoderPrefixCacheStats{};
-        trace_state.cache(cache, steps);
-        {
-            const std::scoped_lock lock(mutex);
-            counters.cache = cache;
-            if (epoch != 0 && profile && epoch == profile_epoch &&
-                profile->steps.size() != profile_limit && width != 0) {
-                profile->steps.push_back(batch_profile_step(elapsed, width, steps, stats));
-            }
-            publish_steps(snapshot->jobs, selected, steps);
-        }
-        changed.notify_all();
-    }
-}
-
-void BatchService::State::cancel(std::unique_lock<std::mutex>& lock, int slot, Job& job) {
-    if (jobs[slot].get() != &job) {
-        return;
-    }
-    job.cancelled = !job.completion_claimed;
-    changed.notify_all();
-    changed.wait(lock, [&] { return jobs[slot].get() != &job; });
-}
-
-namespace {
-
-bool scalar_connected(const DecoderCallbacks& callbacks, bool announce, std::size_t cached,
-                      bool poll) {
-    return (!callbacks.is_cancelled || !callbacks.is_cancelled()) &&
-           (!announce || (callbacks.on_prompt_admitted ? callbacks.on_prompt_admitted(cached)
-                                                       : callbacks.on_admitted())) &&
-           (!poll || callbacks.on_stream_poll());
-}
-
-}
-
-DecoderResult BatchService::State::consume(std::unique_lock<std::mutex>& lock, int slot, Job& job,
-                                           const DecoderCallbacks& callbacks) {
-    DecoderResult result;
-    bool announced = false;
-    const bool notify_admission = callbacks.on_admitted || callbacks.on_prompt_admitted;
-    for (;;) {
-        const bool announce = job.admitted && !job.error && notify_admission && !announced;
-        const auto cached = announce ? job.cached_tokens : 0;
-        const bool poll = announced && callbacks.on_stream_poll && !job.error && !job.finish;
-        lock.unlock();
-        const bool connected = scalar_connected(callbacks, announce, cached, poll);
-        lock.lock();
-        announced = announced || announce;
-        if (!connected) {
-            cancel(lock, slot, job);
-            result.finish_reason = DecoderFinishReason::cancelled;
-            return result;
-        }
-        const bool can_emit = announced || !job.admitted || !notify_admission;
-        if (job.has_output() && can_emit) {
-            const auto step = job.pending.front();
-            lock.unlock();
-            const bool accepted = emit_step(step, callbacks, result);
-            lock.lock();
-            if (!accepted) {
-                cancel(lock, slot, job);
-                result.finish_reason = DecoderFinishReason::cancelled;
-                return result;
-            }
-            job.pending.pop();
-            job.output_started = true;
-            job.output_grace_expired = false;
-            changed.notify_all();
-        } else if (job.error) {
-            std::rethrow_exception(job.error);
-        } else if (job.finish && can_emit) {
-            result.finish_reason = *job.finish;
-            return result;
-        } else if (!job.has_output() && !job.finish &&
-                   (announced || !notify_admission || !job.admitted)) {
-            changed.wait_for(lock, disconnect_poll);
-        }
-    }
-}
-
-void BatchService::State::cancel_batch(std::unique_lock<std::mutex>& lock,
-                                       const BatchJobs& active) {
-    const auto owned = [&](int slot) { return active[slot].job && jobs[slot] == active[slot].job; };
-    for (int slot = 0; slot < max_active; ++slot) {
-        if (owned(slot)) {
-            jobs[slot]->cancelled = !jobs[slot]->completion_claimed;
-        }
-    }
-    changed.notify_all();
-    changed.wait(lock, [&] {
-        for (int slot = 0; slot < max_active; ++slot) {
-            if (owned(slot)) {
-                return false;
-            }
-        }
-        return true;
-    });
-}
-
-void BatchService::State::enqueue_batch(int owner, const std::vector<BatchPrompt>& prompts,
-                                        BatchJobs& active, std::size_t& next, bool buffered) {
-    if (reset_pending)
-        return;
-    const bool indexed = prompts.size() > 1;
-    if (indexed && next < prompts.size())
-        wait_for_indexed_slots(owner, active);
-    const int candidate_count = indexed ? max_active : 1;
-    const auto now = indexed ? Clock::now() : Clock::time_point{};
-    for (int offset = 0; offset < candidate_count && next < prompts.size(); ++offset) {
-        while (next < prompts.size() && (prompts[next].request_id != nullptr) &&
-               prompts[next].request_id->aborted_waiting()) {
-            ++next;
-        }
-        if (next == prompts.size()) {
-            break;
-        }
-        const int slot = indexed ? offset : owner;
-        const auto lane = static_cast<IndexedAdmission::Lane>(slot);
-        if (jobs[slot] || active[slot].job || (slot != owner && reserved[slot]) ||
-            (indexed && !indexed_admission.can_claim(owner, lane, now))) {
-            continue;
-        }
-        auto job = make_indexed_job(prompts[next], buffered);
-        if ((job->request_id != nullptr) && !job->request_id->dispatch()) {
-            break;
-        }
-        active[slot] = {job, next++};
-        admission.admitted(slot);
-        jobs[slot] = std::move(job);
-        if (indexed) {
-            indexed_admission.claimed(owner, lane);
-        }
-    }
-    if (next == prompts.size()) {
-        indexed_admission.pause(owner);
-    }
-}
-
-std::shared_ptr<Job> BatchService::State::make_indexed_job(const BatchPrompt& item,
-                                                           bool buffered) const {
-    auto job = std::make_shared<Job>();
-    job->prompt = item.prompt;
-    if (item.legacy_media)
-        job->media = *item.legacy_media;
-    job->prompt_tokens = item.prompt_tokens();
-    job->options = item.options;
-    job->options.mtp_steps = mtp_steps;
-    job->request_id = item.request_id;
-    job->model_constraint = item.model_constraint;
-    job->model_media = item.model_media;
-    job->model_cache_keys = item.model_cache_keys;
-    job->buffer_decode_output = buffered && job->can_buffer();
-    job->set_text_stop(item.native_text_stop);
-    return job;
-}
-
-bool BatchService::State::drain_waiting_aborts(std::unique_lock<std::mutex>& lock, int owner,
-                                               const std::vector<BatchPrompt>& prompts,
-                                               const BatchCallbacks& callbacks,
-                                               std::vector<DecoderResult>& results,
-                                               std::size_t& completed) {
-    for (std::size_t index = 0; index < prompts.size(); ++index) {
-        auto* id = prompts[index].request_id;
-        auto& result = results[index];
-        if ((id == nullptr) || !id->aborted_waiting() ||
-            result.finish_reason == DecoderFinishReason::aborted) {
-            continue;
-        }
-        id->finish_abort();
-        result.finish_reason = DecoderFinishReason::aborted;
-        if (!write_batch_output(lock, owner, callbacks, index, result, true))
-            return false;
-        ++completed;
-    }
-    return true;
-}
-
-bool BatchService::State::drain_batch(std::unique_lock<std::mutex>& lock, int owner,
-                                      BatchJobs& active, const BatchCallbacks& callbacks,
-                                      std::vector<DecoderResult>& results, std::size_t& completed) {
-    const DecoderCallbacks collect;
-    for (auto& item : active) {
-        if (!item.job) {
-            continue;
-        }
-        auto& job = *item.job;
-        if (job.error) {
-            std::rethrow_exception(job.error);
-        }
-        if (job.finish == DecoderFinishReason::cancelled) {
+                tr.failed(b.request_device_allocation_bytes());
             return false;
         }
-        const bool has_step = job.has_output();
-        const auto finish = has_step && job.pending.size > 1 ? std::nullopt : job.finish;
-        if (!has_step && !finish) {
-            continue;
+    }
+    void process(ModelSession& b) {
+        BatchTrace tr(trace && caching, b.prefix_cache_stats());
+        while (auto snap = wait_jobs(b)) {
+            const auto iter = begin_iter(b);
+            if (!iter)
+                continue;
+            const auto ep = *iter;
+            Sel sel{};
+            const int w = select_work(b, *snap, sel);
+            Steps steps{};
+            DecoderBatchStepStats stats;
+            U64 ns = 0;
+            if (!run_step(b, ep, sel, w, steps, stats, ns, tr))
+                continue;
+            if (trace)
+                tr.step(w, steps, stats, b.request_device_allocation_bytes(),
+                        {max_act, max_tok, mtp});
+            const auto cache = caching ? b.prefix_cache_stats() : DecoderPrefixCacheStats{};
+            tr.cache(cache, steps);
+            finish_step(ep, *snap, ns, w, sel, steps, stats, cache);
+            cv.notify_all();
         }
-        auto& result = results[item.index];
-        if (has_step) {
-            emit_step(job.pending.front(), collect, result);
-        }
-        result.cached_prompt_tokens = job.cached_tokens;
-        result.finish_reason = finish.value_or(result.finish_reason);
-        if (finish == DecoderFinishReason::stop)
-            result.matched_text_stop = job.matched_text_stop;
-        if (!write_batch_output(lock, owner, callbacks, item.index, result, finish.has_value()))
+    }
+    JobPtr make_job(const BatchPrompt& item, bool buf, bool per_tok) const {
+        auto j = std::make_shared<Job>();
+        j->prompt = item.prompt, j->prompt_tokens = item.prompt_tokens(), j->opt = item.options,
+        j->opt.mtp_steps = mtp, j->rid = item.request_id, j->constraint = item.model_constraint,
+        j->media = item.model_media, j->cache_keys = item.model_cache_keys;
+        const bool ok =
+            mtp > 0 ? per_tok && !j->opt.requires_target_only() && !j->opt.label_token_ids &&
+                          !j->opt.score_prompt && j->opt.generated_top_logprobs < 0
+                    : j->prompt.size() >= decoder_batch_max_step_tokens && !j->opt.samples();
+        j->buf_decode = buf && ok && !j->media && !j->opt.constraint && !j->constraint &&
+                        !j->opt.eager && j->opt.top_logits == 0;
+        if (item.native_text_stop)
+            j->tstop = item.native_text_stop(),
+            j->opt.text_stop = [p = j.get()](const int* ids, int n, bool term) {
+                return p->tstop(ids, n, term, p->matched_stop);
+            };
+        return j;
+    }
+    void register_waiter(int o, const BJobs& act) {
+        U32 mask = 0;
+        for (int s = 0; s < max_act; ++s)
+            mask |= act[s].job ? 0 : bit(s);
+        auto& e = waiters[o];
+        e.ticket = e.ticket == 0 ? ++wseq : e.ticket, e.slots = mask, e.until = TP::max();
+    }
+    bool slot_free(int o, int s, bool multi, TP now, const BJobs& act) const {
+        const U32 b = bit(s);
+        if (jobs[s] || act[s].job || (s != o && res[s]))
             return false;
-        if (has_step) {
-            job.pending.pop();
-            job.output_started = true;
-            job.output_grace_expired = false;
-            changed.notify_all();
-        }
-        if (finish) {
-            item.job.reset();
-            ++completed;
-        }
+        return !multi || std::ranges::none_of(waiters, [&](const Waiter& e) {
+            return (e.slots & b) != 0 && e.ticket < waiters[o].ticket && now < e.until;
+        });
     }
-    return true;
-}
-
-bool BatchService::State::consume_batch(std::unique_lock<std::mutex>& lock, int owner,
-                                        const std::vector<BatchPrompt>& prompts,
-                                        const BatchCallbacks& callbacks, BatchJobs& active,
-                                        std::vector<DecoderResult>& results) {
-    std::size_t next = 0;
-    std::size_t completed = 0;
-    bool announced = false;
-    const bool buffered = prompts.size() == 1 && callbacks.buffer_decode_output;
-    while (completed < prompts.size()) {
-        if (!poll_batch_connection(lock, owner, callbacks, announced))
+    void enqueue_batch(int o, const std::vector<BatchPrompt>& prompts, BJobs& act, Sz& next,
+                       bool buf, bool per_tok) {
+        if (reset_req)
+            return;
+        const bool multi = prompts.size() > 1;
+        if (multi && next < prompts.size())
+            register_waiter(o, act);
+        const int lim = multi ? max_act : 1;
+        const auto now = multi ? Clock::now() : TP{};
+        for (int off = 0; off < lim && next < prompts.size(); ++off) {
+            while (next < prompts.size() && (prompts[next].request_id != nullptr) &&
+                   prompts[next].request_id->aborted_waiting())
+                ++next;
+            if (next == prompts.size())
+                break;
+            const int s = multi ? off : o;
+            if (!slot_free(o, s, multi, now, act))
+                continue;
+            auto j = make_job(prompts[next], buf, per_tok);
+            if ((j->rid != nullptr) && !j->rid->dispatch())
+                break;
+            act[s] = {j, next++}, adm.push(s), jobs[s] = std::move(j);
+            if (multi)
+                waiters[o].slots &= ~bit(s), waiters[o].ticket = ++wseq;
+        }
+        if (next == prompts.size())
+            waiters[o].slots = 0;
+    }
+    bool emit_output(ULock& lk, int o, const EngineCallbacks& cb, Sz i, const DecoderResult& r,
+                     bool term) {
+        if (!cb.on_output)
+            return true;
+        waiters[o].slots = 0, lk.unlock();
+        const bool ok = cb.on_output(i, r, term);
+        return lk.lock(), ok;
+    }
+    bool drain_one(ULock& lk, int o, BJob& it, const EngineCallbacks& cb,
+                   std::vector<DecoderResult>& out, Sz& done) {
+        if (!it.job)
+            return true;
+        auto& j = *it.job;
+        if (j.err)
+            std::rethrow_exception(j.err);
+        if (j.fin == DecoderFinishReason::cancelled)
             return false;
-        if (failure)
-            std::rethrow_exception(failure);
-        if (!announce_batch(lock, owner, prompts, callbacks, active, announced))
+        const bool has = j.has_out();
+        const auto fin = has && j.size > 1 ? std::nullopt : j.fin;
+        if (!has && !fin)
+            return true;
+        auto& r = out[it.idx];
+        const DecoderCallbacks collect;
+        if (has)
+            emit_step(j.mb[j.head], collect, r);
+        r.cached_prompt_tokens = j.cached, r.finish_reason = fin.value_or(r.finish_reason);
+        if (fin == DecoderFinishReason::stop)
+            r.matched_text_stop = j.matched_stop;
+        if (!emit_output(lk, o, cb, it.idx, r, fin.has_value()))
             return false;
-        if (announced || !callbacks.on_admitted) {
-            if (!drain_batch(lock, owner, active, callbacks, results, completed) ||
-                !drain_waiting_aborts(lock, owner, prompts, callbacks, results, completed)) {
-                return false;
-            }
-        }
-        const auto submitted = next;
-        enqueue_batch(owner, prompts, active, next, buffered);
-        if (next != submitted) {
-            changed.notify_all();
-        }
-        if (completed < prompts.size() &&
-            (!buffered ||
-             std::none_of(
-                 active.begin(), active.end(),
-                 [](const auto& item) { return item.job && item.job->has_output(); }))) {
-            changed.wait_for(lock, disconnect_poll);
-        }
-    }
-    return true;
-}
-
-void BatchService::State::wait_for_indexed_slots(int owner, const BatchJobs& active) {
-    std::uint32_t slots = 0;
-    for (int slot = 0; slot < max_active; ++slot) {
-        if (!active[slot].job)
-            slots |= slot_mask(slot);
-    }
-    indexed_admission.wait(owner, IndexedAdmission::SlotMask{slots});
-}
-
-BatchService::BatchService(std::unique_ptr<BatchExecutor> executor, bool trace, int mtp_steps,
-                           std::string cache_identity) {
-    if (!executor)
-        throw std::invalid_argument("Missing decoder batch executor");
-    state_ =
-        std::make_unique<State>(std::move(executor), trace, mtp_steps, std::move(cache_identity));
-    state_->start();
-}
-
-BatchService::~BatchService() = default;
-
-void BatchService::quiesce() {
-    auto& state = *state_;
-    std::unique_lock lock(state.mutex);
-    state.changed.wait(lock, [&] {
-        return state.failure || (!state.reset_pending && !state.health_probe &&
-                                 std::none_of(state.generating.begin(), state.generating.end(),
-                                              [](bool active) { return active; }) &&
-                                 std::none_of(state.jobs.begin(), state.jobs.end(),
-                                              [](const auto& job) { return job != nullptr; }));
-    });
-}
-
-bool BatchService::ready() const {
-    return !state_->failed.load();
-}
-
-bool BatchService::wait_for_generation(Clock::time_point started, Clock::time_point deadline,
-                                       const std::function<bool()>& cancelled) {
-    auto& state = *state_;
-    std::unique_lock lock(state.mutex);
-    if (state.closing || state.failure || state.health_probe || cancelled()) {
-        return false;
-    }
-    if (state.last_generation > started && state.last_generation <= deadline) {
+        if (has)
+            j.head = (j.head + 1) % 2, --j.size, j.started = true, j.grace_exp = false,
+            cv.notify_all();
+        if (fin)
+            it.job.reset(), ++done;
         return true;
     }
-    if (Clock::now() >= deadline) {
-        return false;
-    }
-
-    const auto job = std::make_shared<Job>();
-    job->prompt = {0};
-    job->health_check = true;
-    state.health_probe.emplace(HealthProbe{job, deadline});
-    state.changed.notify_all();
-    bool healthy = false;
-    try {
-        while (!state.closing && !state.failure && !cancelled()) {
-            if (state.health_probe->progressed) {
-                healthy = true;
-                break;
+    bool drain_batch(ULock& lk, int o, const std::vector<BatchPrompt>& prompts, BJobs& act,
+                     const EngineCallbacks& cb, std::vector<DecoderResult>& out, Sz& done) {
+        for (auto& it : act)
+            if (!drain_one(lk, o, it, cb, out, done))
+                return false;
+        for (Sz i = 0; i < prompts.size(); ++i)
+            if (auto* id = prompts[i].request_id;
+                (id != nullptr) && id->aborted_waiting() &&
+                out[i].finish_reason != DecoderFinishReason::aborted) {
+                id->finish_abort(), out[i].finish_reason = DecoderFinishReason::aborted;
+                if (!emit_output(lk, o, cb, i, out[i], true))
+                    return false;
+                ++done;
             }
-            const auto now = Clock::now();
-            if (now >= deadline || job->error || job->finish) {
-                break;
+        return true;
+    }
+    bool check_admitted(ULock& lk, int o, const std::vector<BatchPrompt>& prompts,
+                        const EngineCallbacks& cb, const BJobs& act, bool& ann) {
+        if (ann)
+            return true;
+        bool a = false;
+        Sz cached = 0;
+        for (const auto& it : act)
+            if (it.job) {
+                if (it.job->err)
+                    std::rethrow_exception(it.job->err);
+                if (it.job->admitted)
+                    a = true, cached = static_cast<Sz>(it.job->cached);
             }
-            state.changed.wait_until(lock, std::min(deadline, now + disconnect_poll));
-        }
-    } catch (...) {
-        job->cancelled = true;
-        state.health_probe.reset();
-        state.changed.notify_all();
-        throw;
+        const bool all_ab = cb.indexed && std::ranges::all_of(prompts, [](const auto& p) {
+                                return p.request_id && p.request_id->aborted();
+                            });
+        if (!a && !all_ab)
+            return true;
+        waiters[o].slots = 0, lk.unlock(), ann = cb.on_admitted(cb.indexed ? 0 : cached), lk.lock();
+        return ann;
     }
-    job->cancelled = true;
-    state.health_probe.reset();
-    state.changed.notify_all();
-    return healthy;
-}
-
-void BatchService::rethrow_failure() const {
-    if (!ready()) {
-        const std::scoped_lock lock(state_->mutex);
-        std::rethrow_exception(state_->failure);
-    }
-}
-
-BatchMetrics BatchService::metrics() const {
-    const std::scoped_lock lock(state_->mutex);
-    auto metrics = state_->counters;
-    for (const auto& job : state_->jobs) {
-        if (!job || job->admitted || job->cancelled || job->aborted())
-            continue;
-        metrics.admission_waiting_for_capacity += static_cast<int>(job->awaiting_capacity());
-    }
-    metrics.tp_ar_present = state_->executor->tp_ar_counters(metrics.tp_ar);
-    return metrics;
-}
-
-bool BatchService::uses_mtp() const noexcept {
-    return state_->mtp_steps > 0;
-}
-
-BatchRuntimeState BatchService::runtime_state() const {
-    const std::scoped_lock lock(state_->mutex);
-    const auto running = static_cast<int>(std::ranges::count_if(
-        state_->jobs, [](const auto& job) { return job && job->admitted && !job->health_check; }));
-    return {ready(), running, state_->counters.generation_tokens};
-}
-
-bool BatchService::reset_prefix_cache() {
-    std::unique_lock lock(state_->mutex);
-    if (state_->failure) {
-        std::rethrow_exception(state_->failure);
-    }
-    if (state_->closing || state_->reset_pending ||
-        std::any_of(state_->jobs.begin(), state_->jobs.end(),
-                    [](const auto& job) { return bool(job); }) ||
-        std::any_of(state_->generating.begin(), state_->generating.end(),
-                    [](bool active) { return active; })) {
-        return false;
-    }
-    state_->reset_pending = std::make_shared<std::promise<void>>();
-    auto completion = state_->reset_pending->get_future();
-    state_->changed.notify_all();
-    lock.unlock();
-    completion.get();
-    return true;
-}
-
-bool BatchService::start_profile(std::string name, std::size_t iterations) {
-    if (iterations == 0 || iterations > 64) {
-        throw std::invalid_argument("Native profile iteration limit must be in [1, 64]");
-    }
-    const std::scoped_lock lock(state_->mutex);
-    if (state_->profile) {
-        return false;
-    }
-    BatchProfile profile{std::move(name), {}};
-    profile.steps.reserve(iterations);
-    state_->profile = std::move(profile);
-    state_->profile_limit = iterations;
-    ++state_->profile_epoch;
-    return true;
-}
-
-std::optional<BatchProfile> BatchService::stop_profile() {
-    const std::scoped_lock lock(state_->mutex);
-    return std::exchange(state_->profile, std::nullopt);
-}
-
-DecoderResult BatchService::generate(int slot, const std::vector<int>& prompt,
-                                     const DecoderOptions& options,
-                                     const DecoderCallbacks& callbacks,
-                                     std::vector<DecoderMedia> media, std::size_t expanded_tokens,
-                                     BatchRequestId* request_id, const BatchPrompt* model_input) {
-    if (slot < 0 || slot >= state_->max_active) {
-        throw std::out_of_range("Invalid decoder batch service slot");
-    }
-    const auto job = std::make_shared<Job>();
-    job->prompt = prompt;
-    job->prompt_tokens = media.empty() ? prompt.size() : expanded_tokens;
-    job->options = options;
-    job->options.mtp_steps = state_->mtp_steps;
-    job->request_id = request_id;
-    job->media = std::move(media);
-    if (model_input != nullptr) {
-        job->prompt_tokens = model_input->prompt_tokens();
-        job->model_constraint = model_input->model_constraint;
-        job->model_media = model_input->model_media;
-        job->model_cache_keys = model_input->model_cache_keys;
-        job->set_text_stop(model_input->native_text_stop);
-    }
-    job->buffer_decode_output = callbacks.buffer_decode_output && job->can_buffer(true);
-    std::unique_lock lock(state_->mutex);
-    state_->changed.wait(lock, [&] { return !state_->reset_pending; });
-    if (state_->failure) {
-        std::rethrow_exception(state_->failure);
-    }
-    auto& queue = state_->jobs.at(slot);
-    auto& generating = state_->generating[slot];
-    if (generating) {
-        throw std::logic_error("Connection already has an active decoder job");
-    }
-    generating = state_->reserved[slot] = true;
-    try {
-        while (queue && !state_->failure && !job->aborted()) {
-            lock.unlock();
-            const bool cancelled = callbacks.is_cancelled && callbacks.is_cancelled();
-            lock.lock();
-            if (cancelled) {
-                generating = state_->reserved[slot] = false;
-                state_->changed.notify_all();
-                DecoderResult result;
-                result.finish_reason = DecoderFinishReason::cancelled;
-                return result;
+    bool consume_batch(ULock& lk, int o, const std::vector<BatchPrompt>& prompts,
+                       const EngineCallbacks& cb, BJobs& act, std::vector<DecoderResult>& out) {
+        Sz next = 0;
+        Sz done = 0;
+        bool ann = !cb.on_admitted;
+        const bool buf = prompts.size() == 1 && cb.buffer_decode;
+        while (done < prompts.size()) {
+            if (cb.is_cancelled) {
+                waiters[o].until = Clock::now() + 10ms, lk.unlock();
+                const bool ok = !cb.is_cancelled();
+                if (lk.lock(); !ok)
+                    return false;
             }
-            if (queue) {
-                state_->changed.wait_for(lock, disconnect_poll);
+            if (fail)
+                std::rethrow_exception(fail);
+            if (!check_admitted(lk, o, prompts, cb, act, ann))
+                return false;
+            if ((ann || (!cb.indexed && (!act[o].job || !act[o].job->admitted))) &&
+                !drain_batch(lk, o, prompts, act, cb, out, done))
+                return false;
+            if (const auto prev = next;
+                enqueue_batch(o, prompts, act, next, buf, cb.per_token), next != prev)
+                cv.notify_all();
+            if (done < prompts.size() &&
+                (!buf || std::ranges::none_of(
+                             act, [](const auto& it) { return it.job && it.job->has_out(); })))
+                cv.wait_for(lk, 10ms);
+        }
+        return true;
+    }
+    void quiesce() override {
+        ULock lk(mu);
+        cv.wait(lk, [&] {
+            return fail || (!reset_req && !probe && std::ranges::none_of(gen, std::identity{}) &&
+                            !any_job(jobs));
+        });
+    }
+    bool ready() const override {
+        return !failed.load();
+    }
+    void rethrow_failure() const override {
+        if (!ready()) {
+            const Lock lk(mu);
+            std::rethrow_exception(fail);
+        }
+    }
+    void notify_abort() noexcept override {
+        const Lock lk(mu);
+        cv.notify_all();
+    }
+    bool wait_for_generation(TP started, TP deadline,
+                             const std::function<bool()>& cancelled) override {
+        ULock lk(mu);
+        if (closing || fail || probe || cancelled())
+            return false;
+        if (last_gen > started && last_gen <= deadline)
+            return true;
+        if (Clock::now() >= deadline)
+            return false;
+        const auto j = std::make_shared<Job>();
+        j->prompt = {0}, j->health = true, probe.emplace(Probe(j, deadline)), cv.notify_all();
+        auto const done = [&] { j->cancelled = true, probe.reset(), cv.notify_all(); };
+        bool ok = false;
+        try {
+            while (!closing && !fail && !cancelled() && !(ok = probe->ok) && !j->err && !j->fin) {
+                const auto now = Clock::now();
+                if (now >= deadline)
+                    break;
+                cv.wait_until(lk, std::min(deadline, now + 10ms));
             }
+        } catch (...) {
+            done();
+            throw;
         }
-        if (state_->failure) {
-            std::rethrow_exception(state_->failure);
-        }
-        if ((request_id != nullptr) && !request_id->dispatch()) {
-            request_id->finish_abort();
-            generating = state_->reserved[slot] = false;
-            state_->changed.notify_all();
-            DecoderResult result;
-            result.finish_reason = DecoderFinishReason::aborted;
-            return result;
-        }
-        state_->admission.admitted(slot);
-        queue = job;
-        state_->changed.notify_all();
-        auto result = state_->consume(lock, slot, *job, callbacks);
-        result.cached_prompt_tokens = job->cached_tokens;
-        if (result.finish_reason == DecoderFinishReason::stop)
-            result.matched_text_stop = job->matched_text_stop;
-        generating = state_->reserved[slot] = false;
-        state_->changed.notify_all();
-        return result;
-    } catch (...) {
-        if (!lock.owns_lock()) {
-            lock.lock();
-        }
-        state_->cancel(lock, slot, *job);
-        generating = state_->reserved[slot] = false;
-        state_->changed.notify_all();
-        throw;
+        return done(), ok;
     }
+    BatchMetrics metrics() const override {
+        const Lock lk(mu);
+        auto m = cnt;
+        for (const auto& j : jobs)
+            m.admission_waiting_for_capacity +=
+                static_cast<int>(j && !j->admitted && j->active_cap());
+        return m.tp_ar_present = read_model_tp_ar(prov, topo.tp_size, m.tp_ar), m;
+    }
+    BatchRuntimeState runtime_state() const override {
+        const Lock lk(mu);
+        return {
+            ready(),
+            static_cast<int>(std::ranges::count_if(
+                jobs, [](const auto& j) { return j && j->admitted && !j->health; })),
+            cnt.generation_tokens,
+        };
+    }
+    bool reset_prefix_cache() override {
+        ULock lk(mu);
+        if (fail)
+            std::rethrow_exception(fail);
+        if (closing || reset_req || any_job(jobs) || std::ranges::any_of(gen, std::identity{}))
+            return false;
+        reset_req = std::make_shared<std::promise<void>>();
+        auto fut = reset_req->get_future();
+        return cv.notify_all(), lk.unlock(), fut.get(), true;
+    }
+    bool start_profile(std::string name, Sz iterations) override {
+        if (iterations == 0 || iterations > 64)
+            throw std::invalid_argument("Native profile iteration limit must be in [1, 64]");
+        const Lock lk(mu);
+        if (prof)
+            return false;
+        return prof.emplace(std::move(name), std::vector<BatchProfileStep>{}),
+               prof->steps.reserve(iterations), prof_lim = iterations, ++prof_ep, true;
+    }
+    std::optional<BatchProfile> stop_profile() override {
+        const Lock lk(mu);
+        return std::exchange(prof, std::nullopt);
+    }
+    bool generate(int slot, std::vector<BatchPrompt>& prompts, const Ticket& ticket,
+                  const EngineCallbacks& cb) override {
+        (void)ticket;
+        if (slot < 0 || slot >= max_act)
+            throw std::out_of_range("Invalid decoder batch service slot");
+        std::vector<DecoderResult> out(prompts.size());
+        BJobs act;
+        ULock lk(mu);
+        cv.wait(lk, [&] { return !reset_req; });
+        if (gen[slot])
+            throw std::logic_error("Connection already has an active decoder job");
+        gen[slot] = true, res[slot] = prompts.size() == 1;
+        auto const cancel = [&] {
+            for (int i = 0; i < max_act; ++i)
+                if (act[i].job && jobs[i] == act[i].job)
+                    jobs[i]->cancelled = !jobs[i]->claimed;
+            cv.notify_all();
+            cv.wait(lk, [&] {
+                for (int i = 0; i < max_act; ++i)
+                    if (act[i].job && jobs[i] == act[i].job)
+                        return false;
+                return true;
+            });
+        };
+        bool ok = false;
+        try {
+            ok = consume_batch(lk, slot, prompts, cb, act, out);
+        } catch (...) {
+            if (!lk.owns_lock())
+                lk.lock();
+            waiters[slot] = {};
+            cancel(), gen[slot] = res[slot] = false, cv.notify_all();
+            throw;
+        }
+        if (waiters[slot] = {}; !ok)
+            cancel();
+        return gen[slot] = res[slot] = false, cv.notify_all(), ok;
+    }
+};
 }
-
-void BatchService::notify_abort() {
-    const std::scoped_lock lock(state_->mutex);
-    state_->changed.notify_all();
-}
-
-std::optional<std::vector<DecoderResult>>
-BatchService::generate_batch(int slot, const std::vector<BatchPrompt>& prompts,
-                             const BatchCallbacks& callbacks) {
-    if (slot < 0 || slot >= state_->max_active) {
-        throw std::out_of_range("Invalid decoder batch service slot");
-    }
-    std::vector<DecoderResult> results(prompts.size());
-    BatchJobs active;
-    std::unique_lock lock(state_->mutex);
-    state_->changed.wait(lock, [&] { return !state_->reset_pending; });
-    auto& generating = state_->generating[slot];
-    if (generating) {
-        throw std::logic_error("Connection already has an active decoder job");
-    }
-    generating = true;
-    state_->reserved[slot] = prompts.size() == 1;
-    bool completed = false;
-    try {
-        completed = state_->consume_batch(lock, slot, prompts, callbacks, active, results);
-    } catch (...) {
-        if (!lock.owns_lock()) {
-            lock.lock();
-        }
-        state_->indexed_admission.finish(slot);
-        state_->cancel_batch(lock, active);
-        generating = state_->reserved[slot] = false;
-        state_->changed.notify_all();
-        throw;
-    }
-    state_->indexed_admission.finish(slot);
-    if (!completed) {
-        state_->cancel_batch(lock, active);
-    }
-    generating = state_->reserved[slot] = false;
-    state_->changed.notify_all();
-    if (completed) {
-        return results;
-    }
-    return std::nullopt;
-}
-
-BatchTopology BatchService::topology() const noexcept {
-    return state_->executor->topology();
+std::unique_ptr<SchedulerEngine> make_batch_engine(SchedulerProviders prov,
+                                                   SglangSchedulerConfigV1& cfg) {
+    const auto b = read_model_backend(prov);
+    cfg.dp_size = b.dp_size, cfg.tp_size = b.tp_size, cfg.pp_size = b.pp_size;
+    const bool c = cfg.prefix_cache_enabled != 0;
+    const ModelSessionOptions o(cfg.eager == 0, cfg.max_active, cfg.max_num_batched_tokens,
+                                cfg.eager == 0, c, cfg.prefix_gqa_pages, cfg.prefix_gdn_slots);
+    auto e = std::make_unique<BatchEngine>(prov, BatchTopology(b.dp_size, b.tp_size, b.pp_size), o,
+                                           cfg.trace_batches != 0, cfg.mtp_steps,
+                                           c ? read_model_cache_identity(prov) : std::string{});
+    e->start();
+    return e;
 }
 }

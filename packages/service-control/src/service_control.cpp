@@ -1,375 +1,280 @@
 #include "sglang/service_control.h"
 #include "sglang/telemetry.h"
-
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <ranges>
 #include <string_view>
-#include <system_error>
 #include <vector>
-
-#ifndef SGLANG_SERVICE_CONTROL_PACKAGE_VERSION
-    #define SGLANG_SERVICE_CONTROL_PACKAGE_VERSION "1.0.0"
-#endif
-
 namespace {
-
+using U32 = std::uint32_t;
+using U64 = std::uint64_t;
+using Sv = std::string_view;
+using Lock = std::scoped_lock<std::mutex>;
+using ULock = std::unique_lock<std::mutex>;
+using Err = SglangErrorV1;
+constexpr U32 kRep = 1;
+constexpr U32 kBad = 2;
+constexpr U32 kDisc = 4;
 struct Hook {
-    std::uint64_t registration;
-    SglangServiceHooksV1 callbacks;
-    void* context;
-    bool pending = false;
-    int close_mode = -1;
+    U64 id = 0;
+    SglangServiceHooksV1 cb{};
+    void* ctx = nullptr;
+    bool pend = false;
+    int cmode = -1;
 };
-
 struct Service {
-    const SglangTelemetryV1& telemetry;
-    void* telemetry_context;
-    std::uint32_t warm_seconds;
-    std::mutex mutex;
+    SglangTelemetryV1 tel;
+    void* tctx;
+    U32 warm_s = 30;
+    std::mutex mu;
     std::condition_variable idle;
     std::vector<Hook> hooks;
-    std::uint64_t registration = 0;
-    std::uint64_t generation = 0;
-    std::uint64_t active = 0;
-    std::size_t readiness_calls = 0;
-    std::uint32_t phase = SGLANG_SERVICE_OFFLINE;
-    bool transitioning = false;
+    U64 gen = 0;
+    U64 nid = 0;
+    U64 act = 0;
+    U64 rdy = 0;
+    U32 phase = SGLANG_SERVICE_OFFLINE;
+    bool trans = false;
 };
-
 struct Receipt {
-    Service& service;
-    SglangTelemetryTicketV1 ticket{};
-    std::atomic<std::uint64_t> references{1};
-    std::atomic<unsigned> result{0};
+    Service& svc;
+    SglangTelemetryTicketV1 tk{};
+    std::atomic<U64> refs{1};
+    std::atomic<U32> fl{0};
 };
-
-constexpr unsigned reported = 1;
-constexpr unsigned failed = 2;
-constexpr unsigned discarded = 4;
-
-int fail(SglangErrorV1* error, std::string_view message) noexcept {
-    if (error != nullptr) {
-        const auto count = std::min(message.size(), sizeof(error->message) - 1);
-        std::copy_n(message.begin(), count, error->message);
-        error->message[count] = '\0';
+int fail(Err* e, Sv m) noexcept {
+    if (e != nullptr) {
+        const auto n = std::min(m.size(), sizeof(e->message) - 1);
+        std::copy_n(m.begin(), n, e->message), e->message[n] = '\0';
     }
     return 1;
 }
-
-void retain(void* context) noexcept {
-    auto& receipt = *static_cast<Receipt*>(context);
-    receipt.references.fetch_add(1, std::memory_order_relaxed);
-}
-
-void release(void* context) noexcept {
-    auto* const receipt = static_cast<Receipt*>(context);
-    if (receipt->references.fetch_sub(1, std::memory_order_acq_rel) != 1)
-        return;
-    auto& service = receipt->service;
-    const auto result = receipt->result.load(std::memory_order_relaxed);
-    const bool error = (result & reported) == 0 || (result & failed) != 0;
-    const std::scoped_lock lock(service.mutex);
-    service.telemetry.complete(service.telemetry_context, &receipt->ticket, static_cast<int>(error),
-                               static_cast<int>((result & discarded) != 0));
-    delete receipt;
-    if (--service.active == 0)
-        service.idle.notify_all();
-}
-
-void record_result(void* context, int failure) noexcept {
-    auto& receipt = *static_cast<Receipt*>(context);
-    receipt.result.fetch_or(reported | (failure != 0 ? failed : 0), std::memory_order_relaxed);
-}
-
-void discard(void* context) noexcept {
-    auto& receipt = *static_cast<Receipt*>(context);
-    receipt.result.fetch_or(discarded, std::memory_order_relaxed);
-}
-
-int admit(void* context, SglangServiceReceiptV1* output, SglangErrorV1* error) noexcept {
-    auto& service = *static_cast<Service*>(context);
-    *output = {};
-    try {
-        const std::scoped_lock lock(service.mutex);
-        if (service.phase != SGLANG_SERVICE_ACTIVE)
-            return SGLANG_SERVICE_UNAVAILABLE;
-        auto receipt = std::make_unique<Receipt>(service);
-        if (service.telemetry.admit(service.telemetry_context, service.generation, &receipt->ticket,
-                                    error) != 0)
-            return SGLANG_SERVICE_ERROR;
-        ++service.active;
-        *output = {receipt.release(), retain, release, record_result, discard};
-        return SGLANG_SERVICE_ADMITTED;
-    } catch (const std::exception& exception) {
-        fail(error, exception.what());
-        return SGLANG_SERVICE_ERROR;
-    }
-}
-
-bool hook_ready(const Hook& hook) noexcept {
-    try {
-        return hook.callbacks.ready == nullptr || hook.callbacks.ready(hook.context) != 0;
-    } catch (...) {
-        return false;
-    }
-}
-
-int ready(void* context) noexcept {
-    auto& service = *static_cast<Service*>(context);
-    std::unique_lock lock(service.mutex);
-    if (service.phase != SGLANG_SERVICE_ACTIVE)
-        return 0;
-    ++service.readiness_calls;
-    lock.unlock();
-    const auto result = std::ranges::all_of(service.hooks, hook_ready);
-    lock.lock();
-    if (--service.readiness_calls == 0)
-        service.idle.notify_all();
-    return static_cast<int>(result && service.phase == SGLANG_SERVICE_ACTIVE);
-}
-
-bool transition_pending(const Service& service) noexcept {
-    return service.transitioning ||
-           std::ranges::any_of(service.hooks, [](const Hook& hook) { return hook.pending; });
-}
-
-int add_hooks(void* context, const SglangServiceHooksV1* hooks, void* hook_context,
-              std::uint64_t* registration, SglangErrorV1* error) noexcept {
-    auto& service = *static_cast<Service*>(context);
-    try {
-        const std::scoped_lock lock(service.mutex);
-        if (hooks->struct_size < sizeof(*hooks) ||
-            (hooks->open == nullptr && hooks->close == nullptr && hooks->quiesce == nullptr &&
-             hooks->ready == nullptr))
-            return fail(error, "Invalid service lifecycle hooks");
-        if (service.phase == SGLANG_SERVICE_ACTIVE || transition_pending(service))
-            return fail(error, "Cannot register service hooks during activity or drain");
-        if (service.registration == std::numeric_limits<std::uint64_t>::max())
-            return fail(error, "Service hook registration space exhausted");
-        service.hooks.push_back({service.registration + 1, *hooks, hook_context});
-        *registration = ++service.registration;
-        return 0;
-    } catch (const std::exception& exception) {
-        return fail(error, exception.what());
-    }
-}
-
-int remove_hooks(void* context, std::uint64_t registration, SglangErrorV1* error) noexcept {
-    auto& service = *static_cast<Service*>(context);
-    const std::scoped_lock lock(service.mutex);
-    if (service.phase == SGLANG_SERVICE_ACTIVE || transition_pending(service))
-        return fail(error, "Cannot remove service hooks during activity or drain");
-    const auto hook = std::ranges::find(service.hooks, registration, &Hook::registration);
-    if (hook == service.hooks.end())
-        return fail(error, "Unknown service lifecycle registration");
-    service.hooks.erase(hook);
-    return 0;
-}
-
-void state(void* context, SglangServiceStateV1* output) noexcept {
-    auto& service = *static_cast<Service*>(context);
-    const std::scoped_lock lock(service.mutex);
-    *output = {service.generation, service.active, service.phase};
-}
-
-void record_rejection(void* context) noexcept {
-    auto& service = *static_cast<Service*>(context);
-    const std::scoped_lock lock(service.mutex);
-    if (service.generation != 0)
-        service.telemetry.record_rejection(service.telemetry_context, service.generation);
-}
-
-void close_hooks(Service& service, int mode) {
-    for (auto& hook : std::views::reverse(service.hooks)) {
-        if (hook.pending && hook.close_mode < mode) {
-            if (hook.callbacks.close != nullptr)
-                hook.callbacks.close(hook.context, mode);
-            hook.close_mode = mode;
-        }
-    }
-}
-
-int quiesce_hooks(Service& service, SglangErrorV1* error) {
-    for (auto& hook : std::views::reverse(service.hooks)) {
-        if (!hook.pending)
-            continue;
-        if (hook.callbacks.quiesce != nullptr && hook.callbacks.quiesce(hook.context, error) != 0)
-            return 1;
-        hook.pending = false;
-    }
-    return 0;
-}
-
-int drain(Service& service, std::unique_lock<std::mutex>& lock, int mode, SglangErrorV1* error) {
-    service.idle.wait(lock, [&service] { return service.readiness_calls == 0; });
-    lock.unlock();
-    close_hooks(service, mode);
-    lock.lock();
-    service.idle.wait(lock, [&service] { return service.active == 0; });
-    lock.unlock();
-    return quiesce_hooks(service, error);
-}
-
-int before_change(void* context, int shutting_down, SglangErrorV1* error) noexcept {
-    auto& service = *static_cast<Service*>(context);
-    std::unique_lock lock(service.mutex);
-    if (service.transitioning)
-        return fail(error, "Service lifecycle transition is already running");
-    service.transitioning = true;
-    service.phase = shutting_down != 0 ? SGLANG_SERVICE_STOPPING : SGLANG_SERVICE_DRAINING;
-    if (service.generation != 0)
-        service.telemetry.begin_update(service.telemetry_context, service.generation);
-    int result = 0;
-    try {
-        result = drain(service, lock, static_cast<int>(shutting_down != 0), error);
-    } catch (...) {
-        result = fail(error, "Service drain callback threw an exception");
-    }
-    if (!lock.owns_lock())
-        lock.lock();
-    service.transitioning = false;
-    if (result == 0 && shutting_down == 0)
-        service.phase = SGLANG_SERVICE_OFFLINE;
-    return result;
-}
-
-int open_hooks(Service& service, const SglangCompositionV1* composition, SglangErrorV1* error) {
-    for (auto& hook : service.hooks) {
-        hook.pending = true;
-        hook.close_mode = -1;
-        if (hook.callbacks.open != nullptr &&
-            hook.callbacks.open(hook.context, composition, error) != 0)
-            return 1;
-    }
-    return 0;
-}
-
-int after_change(void* context, const SglangCompositionV1* composition,
-                 SglangErrorV1* error) noexcept {
-    auto& service = *static_cast<Service*>(context);
-    std::unique_lock lock(service.mutex);
-    if (service.phase == SGLANG_SERVICE_ACTIVE || transition_pending(service))
-        return fail(error, "Service hooks still need quiescence before activation");
-    service.transitioning = true;
-    lock.unlock();
-    int result = 0;
-    try {
-        result = open_hooks(service, composition, error);
-    } catch (...) {
-        result = fail(error, "Service open callback threw an exception");
-    }
-    lock.lock();
-    if (result == 0)
-        result = service.telemetry.publish(service.telemetry_context, composition,
-                                           service.warm_seconds, error);
-    if (result == 0) {
-        service.generation = composition->generation;
-        service.phase = SGLANG_SERVICE_ACTIVE;
-    }
-    service.transitioning = false;
-    return result;
-}
-
-int parse_warm_seconds(const SglangPluginArgsV1& arguments, std::uint32_t& seconds,
-                       SglangErrorV1* error) noexcept {
-    constexpr std::string_view option = "--service-warm-seconds=";
-    bool configured = false;
-    for (int index = 0; index < arguments.argc; ++index) {
-        auto argument = std::string_view(arguments.argv[index]);
-        if (!argument.starts_with(option))
-            continue;
-        argument.remove_prefix(option.size());
-        const auto* const begin = argument.data();
-        const auto* const end = begin + argument.size();
-        const auto parsed = std::from_chars(begin, end, seconds);
-        if (configured || parsed.ec != std::errc{} || parsed.ptr != end)
-            return fail(error, "Expected one unsigned integer in --service-warm-seconds=N");
-        configured = true;
-    }
-    return 0;
-}
-
-int start(const SglangHostV1* host, const SglangPluginArgsV1* arguments, void** instance,
-          SglangErrorV1* error) noexcept {
-    std::uint32_t seconds = 30;
-    if (parse_warm_seconds(*arguments, seconds, error) != 0)
-        return 1;
-    SglangCapabilityV1 capability{};
-    if (host->resolve(host->context, SGLANG_TELEMETRY_CAPABILITY, &capability, error) != 0)
-        return 1;
-    const auto* const api = static_cast<const SglangTelemetryV1*>(capability.api);
-    if (api == nullptr || api->struct_size < sizeof(*api) || api->publish == nullptr ||
-        api->begin_update == nullptr || api->admit == nullptr || api->complete == nullptr ||
-        api->record_rejection == nullptr)
-        return fail(error, "Invalid telemetry function table");
-    try {
-        *instance = new Service{*api, capability.context, seconds, {}, {}, {}};
-        return 0;
-    } catch (const std::exception& exception) {
-        return fail(error, exception.what());
-    }
-}
-
-int stop(void* context, SglangErrorV1* error) noexcept {
-    auto* const service = static_cast<Service*>(context);
-    {
-        const std::scoped_lock lock(service->mutex);
-        if (service->active != 0 || service->readiness_calls != 0 || !service->hooks.empty() ||
-            service->phase == SGLANG_SERVICE_ACTIVE || service->transitioning)
-            return fail(error, "Service still owns activity or registered hooks");
-    }
-    delete service;
-    return 0;
-}
-
-constexpr SglangLifecycleV1 lifecycle{sizeof(SglangLifecycleV1), before_change, after_change};
-constexpr SglangServiceControlV1 api{
-    sizeof(SglangServiceControlV1), admit, ready, add_hooks, remove_hooks, state, record_rejection,
+constexpr auto busy = [](const Service& s) noexcept {
+    return s.trans || std::ranges::any_of(s.hooks, &Hook::pend);
 };
-
-int get_capability(void* context, const char* name, SglangCapabilityV1* capability,
-                   SglangErrorV1* error) noexcept {
-    if (std::string_view(name) == SGLANG_SERVICE_CONTROL_CAPABILITY) {
-        *capability = {&api, context};
-    } else if (std::string_view(name) == SGLANG_LIFECYCLE_CAPABILITY) {
-        *capability = {&lifecycle, context};
-    } else {
-        return fail(error, "Unknown service-control capability");
-    }
-    return 0;
+void rrel(void* p) noexcept {
+    auto* r = static_cast<Receipt*>(p);
+    if (r->refs.fetch_sub(1, std::memory_order_acq_rel) != 1)
+        return;
+    auto& s = r->svc;
+    const auto f = r->fl.load(std::memory_order_relaxed);
+    const Lock lk(s.mu);
+    s.tel.complete(s.tctx, &r->tk, static_cast<int>((f & kRep) == 0 || (f & kBad) != 0),
+                   static_cast<int>((f & kDisc) != 0));
+    delete r;
+    if (--s.act == 0)
+        s.idle.notify_all();
 }
-
-constexpr SglangCapabilitySpecV1 capabilities[]{
+int admit(void* ctx, SglangServiceReceiptV1* out, Err* e) noexcept {
+    auto& s = *static_cast<Service*>(ctx);
+    *out = {};
+    try {
+        const Lock lk(s.mu);
+        if (s.phase != SGLANG_SERVICE_ACTIVE)
+            return SGLANG_SERVICE_UNAVAILABLE;
+        auto r = std::make_unique<Receipt>(s);
+        if (s.tel.admit(s.tctx, s.gen, &r->tk, e) != 0)
+            return SGLANG_SERVICE_ERROR;
+        ++s.act;
+        *out = SglangServiceReceiptV1(
+            r.release(),
+            [](void* p) noexcept {
+                static_cast<Receipt*>(p)->refs.fetch_add(1, std::memory_order_relaxed);
+            },
+            rrel,
+            [](void* p, int bad) noexcept {
+                static_cast<Receipt*>(p)->fl.fetch_or(kRep | (bad ? kBad : 0),
+                                                      std::memory_order_relaxed);
+            },
+            [](void* p) noexcept {
+                static_cast<Receipt*>(p)->fl.fetch_or(kDisc, std::memory_order_relaxed);
+            });
+        return SGLANG_SERVICE_ADMITTED;
+    } catch (const std::exception& ex) {
+        return fail(e, ex.what()), SGLANG_SERVICE_ERROR;
+    }
+}
+int ready(void* ctx) noexcept {
+    auto& s = *static_cast<Service*>(ctx);
+    ULock lk(s.mu);
+    if (s.phase != SGLANG_SERVICE_ACTIVE)
+        return 0;
+    ++s.rdy, lk.unlock();
+    const bool ok = std::ranges::all_of(s.hooks, [](const Hook& h) noexcept {
+        try {
+            return !h.cb.ready || h.cb.ready(h.ctx) != 0;
+        } catch (...) {
+            return false;
+        }
+    });
+    lk.lock();
+    if (--s.rdy == 0)
+        s.idle.notify_all();
+    return static_cast<int>(ok && s.phase == SGLANG_SERVICE_ACTIVE);
+}
+int add_hooks(void* ctx, const SglangServiceHooksV1* hk, void* hctx, U64* reg, Err* e) noexcept {
+    auto& s = *static_cast<Service*>(ctx);
+    try {
+        const Lock lk(s.mu);
+        if (hk->struct_size < sizeof(*hk) || ((hk->open == nullptr) && (hk->close == nullptr) &&
+                                              (hk->quiesce == nullptr) && (hk->ready == nullptr)))
+            return fail(e, "Invalid service lifecycle hooks");
+        if (s.phase == SGLANG_SERVICE_ACTIVE || busy(s))
+            return fail(e, "Cannot register service hooks during activity or drain");
+        if (s.nid == std::numeric_limits<U64>::max())
+            return fail(e, "Service hook registration space exhausted");
+        return s.hooks.push_back({++s.nid, *hk, hctx}), *reg = s.nid, 0;
+    } catch (const std::exception& ex) {
+        return fail(e, ex.what());
+    }
+}
+int rm_hooks(void* ctx, U64 reg, Err* e) noexcept {
+    auto& s = *static_cast<Service*>(ctx);
+    const Lock lk(s.mu);
+    if (s.phase == SGLANG_SERVICE_ACTIVE || busy(s))
+        return fail(e, "Cannot remove service hooks during activity or drain");
+    const auto it = std::ranges::find(s.hooks, reg, &Hook::id);
+    return it == s.hooks.end() ? fail(e, "Unknown service lifecycle registration")
+                               : (s.hooks.erase(it), 0);
+}
+int lc_before(void* ctx, int down, Err* e) noexcept {
+    auto& s = *static_cast<Service*>(ctx);
+    ULock lk(s.mu);
+    if (s.trans)
+        return fail(e, "Service lifecycle transition is already running");
+    s.trans = true, s.phase = (down != 0) ? SGLANG_SERVICE_STOPPING : SGLANG_SERVICE_DRAINING;
+    if (s.gen != 0)
+        s.tel.begin_update(s.tctx, s.gen);
+    int rc = 0;
+    try {
+        const int mode = static_cast<int>(down != 0);
+        s.idle.wait(lk, [&] { return s.rdy == 0; }), lk.unlock();
+        for (auto& h : std::views::reverse(s.hooks))
+            if (h.pend && h.cmode < mode)
+                ((h.cb.close != nullptr) ? h.cb.close(h.ctx, mode) : void()), h.cmode = mode;
+        lk.lock(), s.idle.wait(lk, [&] { return s.act == 0; }), lk.unlock();
+        for (auto& h : std::views::reverse(s.hooks)) {
+            if (!h.pend)
+                continue;
+            if ((h.cb.quiesce != nullptr) && h.cb.quiesce(h.ctx, e) != 0) {
+                rc = 1;
+                break;
+            }
+            h.pend = false;
+        }
+    } catch (...) {
+        rc = fail(e, "Service drain callback threw an exception");
+    }
+    if (!lk.owns_lock())
+        lk.lock();
+    s.trans = false;
+    if (rc == 0 && down == 0)
+        s.phase = SGLANG_SERVICE_OFFLINE;
+    return rc;
+}
+int lc_after(void* ctx, const SglangCompositionV1* comp, Err* e) noexcept {
+    auto& s = *static_cast<Service*>(ctx);
+    ULock lk(s.mu);
+    if (s.phase == SGLANG_SERVICE_ACTIVE || busy(s))
+        return fail(e, "Service hooks still need quiescence before activation");
+    s.trans = true, lk.unlock();
+    int rc = 0;
+    try {
+        for (auto& h : s.hooks) {
+            h.pend = true;
+            h.cmode = -1;
+            if ((h.cb.open != nullptr) && h.cb.open(h.ctx, comp, e) != 0) {
+                rc = 1;
+                break;
+            }
+        }
+    } catch (...) {
+        rc = fail(e, "Service open callback threw an exception");
+    }
+    lk.lock();
+    if (rc == 0)
+        rc = s.tel.publish(s.tctx, comp, s.warm_s, e);
+    if (rc == 0)
+        s.gen = comp->generation, s.phase = SGLANG_SERVICE_ACTIVE;
+    return s.trans = false, rc;
+}
+int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** inst, Err* e) noexcept {
+    U32 warm = 30;
+    bool seen = false;
+    constexpr Sv opt = "--service-warm-seconds=";
+    for (int i = 0; i < args->argc; ++i) {
+        auto a = Sv(args->argv[i]);
+        if (!a.starts_with(opt))
+            continue;
+        a.remove_prefix(opt.size());
+        const auto r = std::from_chars(a.data(), a.data() + a.size(), warm);
+        if (seen || r.ec != std::errc{} || r.ptr != a.data() + a.size())
+            return fail(e, "Expected one unsigned integer in --service-warm-seconds=N");
+        seen = true;
+    }
+    SglangCapabilityV1 cap{};
+    if (host->resolve(host->context, SGLANG_TELEMETRY_CAPABILITY, &cap, e) != 0)
+        return 1;
+    const auto* a = static_cast<const SglangTelemetryV1*>(cap.api);
+    if ((a == nullptr) || a->struct_size < sizeof(*a) || (a->publish == nullptr) ||
+        (a->begin_update == nullptr) || (a->admit == nullptr) || (a->complete == nullptr) ||
+        (a->record_rejection == nullptr))
+        return fail(e, "Invalid telemetry function table");
+    try {
+        return *inst = new Service{*a, cap.context, warm, {}, {}, {}}, 0;
+    } catch (const std::exception& ex) {
+        return fail(e, ex.what());
+    }
+}
+constexpr SglangServiceControlV1 kApi(
+    sizeof(SglangServiceControlV1), admit, ready, add_hooks, rm_hooks,
+    [](void* ctx, SglangServiceStateV1* out) noexcept {
+        auto& s = *static_cast<Service*>(ctx);
+        const Lock lk(s.mu);
+        *out = {s.gen, s.act, s.phase};
+    },
+    [](void* ctx) noexcept {
+        auto& s = *static_cast<Service*>(ctx);
+        const Lock lk(s.mu);
+        if (s.gen != 0)
+            s.tel.record_rejection(s.tctx, s.gen);
+    });
+constexpr SglangLifecycleV1 kLc(sizeof(SglangLifecycleV1), lc_before, lc_after);
+constexpr SglangCapabilitySpecV1 kCaps[]{
     {SGLANG_LIFECYCLE_CAPABILITY, SGLANG_LIFECYCLE_VERSION},
     {SGLANG_SERVICE_CONTROL_CAPABILITY, SGLANG_SERVICE_CONTROL_VERSION},
 };
-constexpr SglangDependencyV1 dependencies[]{
-    {SGLANG_TELEMETRY_CAPABILITY, "^1.0.0"},
-};
-constexpr SglangPluginV1 plugin{
-    SGLANG_PLUGIN_ABI_V1,
-    sizeof(SglangPluginV1),
-    "service-control",
-    SGLANG_SERVICE_CONTROL_PACKAGE_VERSION,
-    capabilities,
-    std::size(capabilities),
-    dependencies,
-    std::size(dependencies),
-    start,
-    stop,
-    get_capability,
-    nullptr,
-    nullptr,
-};
+constexpr SglangDependencyV1 kDeps[]{{SGLANG_TELEMETRY_CAPABILITY, "^1.0.0"}};
+constexpr SglangPluginV1 kPlugin(
+    SGLANG_PLUGIN_ABI_V1, sizeof(SglangPluginV1), "service-control", SGLANG_SERVICE_CONTROL_VERSION,
+    kCaps, 2, kDeps, 1, start,
+    [](void* ctx, Err* e) noexcept {
+        auto* s = static_cast<Service*>(ctx);
+        {
+            const Lock lk(s->mu);
+            if (s->act || s->rdy || !s->hooks.empty() || s->phase == SGLANG_SERVICE_ACTIVE ||
+                s->trans)
+                return fail(e, "Service still owns activity or registered hooks");
+        }
+        return delete s, 0;
+    },
+    [](void* ctx, const char* name, SglangCapabilityV1* cap, Err* e) noexcept {
+        const Sv n(name);
+        if (n == SGLANG_SERVICE_CONTROL_CAPABILITY)
+            return *cap = {&kApi, ctx}, 0;
+        if (n == SGLANG_LIFECYCLE_CAPABILITY)
+            return *cap = {&kLc, ctx}, 0;
+        return fail(e, "Unknown service-control capability");
+    },
+    nullptr, nullptr);
 }
-
 extern "C" const SglangPluginV1* sglang_plugin_v1() {
-    return &plugin;
+    return &kPlugin;
 }

@@ -1,22 +1,17 @@
 #pragma once
-
 #include "sglang/decoder_batch.h"
 #include "sglang/generation_scheduler_api.h"
 #include "sglang/parallel/counters.h"
 #include "sglang/server/batch_runtime.h"
-
 #include <atomic>
 #include <functional>
-
 struct SglangModelConstraintV1;
-
+struct SglangModelMediaV1;
 namespace sglang::server {
-
 struct NativeTextStops;
 using TextStopMatch = std::function<int(const int*, int, bool, std::optional<std::size_t>&)>;
 using TextStopFactory = std::function<TextStopMatch()>;
 TextStopFactory make_native_text_stop(std::shared_ptr<const NativeTextStops> stops);
-
 struct BatchMetrics {
     DecoderPrefixCacheStats cache;
     std::uint64_t prompt_tokens = 0;
@@ -30,13 +25,11 @@ struct BatchMetrics {
     std::optional<SglangSchedulerDepMetricsV1> dep;
     std::optional<std::uint64_t> dep_all_ranks_active_waves;
 };
-
 struct BatchRuntimeState {
     bool ready;
     int running_requests;
     std::uint64_t generation_tokens;
 };
-
 struct BatchProfileStep {
     std::uint64_t elapsed_ns = 0;
     int width = 0;
@@ -45,17 +38,13 @@ struct BatchProfileStep {
     std::uint32_t graph_slots = 0;
     std::uint32_t verification_graph_slots = 0;
 };
-
 struct BatchProfile {
     std::string name;
     std::vector<BatchProfileStep> steps;
 };
-
 class BatchRequestId {
   public:
     explicit BatchRequestId(std::string value);
-    BatchRequestId(void* context, int (*control)(void*, int32_t));
-
     bool dispatch();
     bool abort(bool dispatched_only = false);
     bool claim_completion();
@@ -64,8 +53,6 @@ class BatchRequestId {
     bool finished() const;
     bool aborted() const;
     bool aborted_waiting() const;
-    static int control(void* context, int32_t operation) noexcept;
-
     const std::string value;
 
   private:
@@ -80,13 +67,9 @@ class BatchRequestId {
         finished_running_abort,
     };
     std::atomic<State> state_{State::waiting};
-    void* context_ = nullptr;
-    int (*control_)(void*, int32_t) = nullptr;
 };
-
 using ModelCacheKeys = std::function<std::shared_ptr<decoder::PrefixCacheKeys>(
     const std::vector<int>&, std::string_view, int, int)>;
-
 struct BatchPrompt {
     std::vector<int> prompt;
     DecoderOptions options;
@@ -103,10 +86,8 @@ struct BatchPrompt {
     ModelCacheKeys model_cache_keys;
     int data_parallel_rank = -1;
     std::string session_id;
-
     std::size_t prompt_tokens() const;
 };
-
 struct BatchCallbacks {
     std::function<bool()> is_cancelled;
     std::function<bool()> on_admitted;
@@ -114,5 +95,4 @@ struct BatchCallbacks {
     std::function<bool(std::size_t, const DecoderResult&, bool)> on_output;
     bool buffer_decode_output = false;
 };
-
 }

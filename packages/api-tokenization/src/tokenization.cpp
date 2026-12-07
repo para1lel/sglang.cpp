@@ -1,953 +1,848 @@
-#include "sglang/api_tokenization/detail/tokenization.h"
-
+#include "sglang/api_tokenization.h"
 #include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/json.h"
 #include "sglang/server/anthropic_count.h"
 #include "sglang/server/chat_media.h"
 #include "sglang/server/json_options.h"
+#include "sglang/server/model_client.h"
 #include "sglang/server/tokenization_validation.h"
 #include "sglang/utf8.h"
-
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstring>
+#include <initializer_list>
 #include <iostream>
-
+#include <memory>
+#include <stdexcept>
 namespace sglang::server {
-
-bool boolean_option(const json::Value* value, std::string_view field, bool fallback) {
-    if (value == nullptr) {
-        return fallback;
-    }
-    if (const auto boolean = chat_boolean(*value)) {
-        return *boolean;
-    }
-    throw TokenizationRequestError(std::string(field) + " must be a boolean");
-}
-
-int TokenizationReply::json(std::string_view status, std::string_view body) const {
-    const SglangTokenizationResponseV1 result{bytes(status), bytes(body), {}, {}};
-    return sink(context, &result);
-}
-
-int TokenizationReply::error(std::string_view status, std::string_view type,
-                             std::string_view message) const {
-    const SglangTokenizationResponseV1 result{bytes(status), {}, bytes(type), bytes(message)};
-    return sink(context, &result);
-}
-
 namespace {
-
-constexpr json::ParseOptions chat_tokenization_json{
-    .ordered = true,
-    .wide_integers = true,
-    .float_range = json::FloatRange::allow_underflow,
+using S = std::string;
+using Sv = std::string_view;
+using V = json::Value;
+using O = json::OrderedObject;
+using A = json::Array;
+using Ids = std::vector<TokenId>;
+using IA = std::invalid_argument;
+constexpr Sv kBad = "400 Bad Request";
+constexpr Sv kTag = "CONTINUE_FINAL_MESSAGE_TAG";
+constexpr json::ParseOptions kChatJson{false, true, true, json::FloatRange::allow_underflow};
+struct ReqErr : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
-
-[[noreturn]] void invalid_request(const char* message) {
-    throw TokenizationRequestError(message);
+constexpr auto bad = [](const char* m) { throw ReqErr(m); };
+constexpr auto chk = [](bool ok, const char* m) {
+    if (!ok)
+        throw ReqErr(m);
+};
+constexpr auto chka = [](bool ok, const char* m) {
+    if (!ok)
+        throw IA(m);
+};
+constexpr auto bad_ids = [] { bad("Expected tokens to be integers in a flat or nested array"); };
+constexpr auto in = [](std::optional<Sv> v, std::initializer_list<Sv> xs) {
+    return v && std::ranges::find(xs, *v) != xs.end();
+};
+constexpr auto g = [](const auto& x, Sv k) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(x)>, O>)
+        return json::get(x, k);
+    else
+        return json::get_ordered(x, k);
+};
+constexpr auto obj = [](const O& b, Sv k) {
+    const auto* v = g(b, k);
+    return v ? v->ordered_object() : nullptr;
+};
+constexpr auto fn_name = [](const O* w) {
+    const auto* o = w ? obj(*w, "function") : nullptr;
+    return o ? g(*o, "name") : nullptr;
+};
+constexpr auto bopt = [](const V* v, Sv f, bool fb = true) {
+    if (!v)
+        return fb;
+    if (const auto b = chat_boolean(*v))
+        return *b;
+    throw ReqErr(S(f) + " must be a boolean");
+};
+constexpr auto send_r = [](SglangTokenizationSinkV1 sink, void* ctx, Sv st, Sv b, Sv ty = "",
+                           Sv m = "") {
+    const SglangTokenizationResponseV1 r(bytes(st), bytes(b), bytes(ty), bytes(m));
+    return sink(ctx, &r);
+};
+struct Reply {
+    std::function<int(Sv, Sv, Sv, Sv)> emit;
+    int json(Sv st, Sv b) const {
+        return emit(st, b, {}, {});
+    }
+    int err(Sv st, Sv ty, Sv m) const {
+        return emit(st, {}, ty, m);
+    }
+};
+constexpr auto append_ids = [](S& out, const Ids& toks) {
+    out += '[';
+    for (const auto& t : toks)
+        out += (&t != &toks.front() ? "," : "") + std::to_string(t);
+    out += ']';
+};
+O media_chat_part(const O& p, Sv ty) {
+    const auto* m = g(p, ty);
+    if (ty == "image_url" && (m != nullptr) && m->string())
+        return {{"type", "image"}};
+    const auto* o = (m != nullptr) ? m->ordered_object() : nullptr;
+    const auto* u = (o != nullptr) ? g(*o, "url") : nullptr;
+    chk((u != nullptr) && u->string(), "Expected a string media URL");
+    if (ty == "image_url") {
+        if (const auto* d = supplied(*o, "detail"))
+            chk(in(d->string(), {"auto", "default", "low", "high"}),
+                "image_url.detail must be auto, low, or high");
+        return {{"type", "image"}};
+    }
+    if (const auto* f = supplied(*o, "fps"))
+        if (const auto n = chat_number(*f); !n || !std::isfinite(*n) || *n <= 0)
+            bad("video_url.fps must be a finite positive number");
+    return {{"type", "video"}};
 }
-
-std::string lower_ascii(std::string_view text) {
-    std::string lower(text);
-    for (auto& character : lower) {
-        if (character >= 'A' && character <= 'Z') {
-            character += 'a' - 'A';
-        }
+O chat_part(const V& it) {
+    const auto* k = g(it, "type");
+    const auto ty = (k != nullptr) ? k->string().value_or("") : "";
+    const auto* p = it.ordered_object();
+    if (ty == "text") {
+        const auto* t = g(*p, "text");
+        return chk((t != nullptr) && t->string(), "Expected string text in content part"),
+               O{{"type", "text"}, {"text", *t}};
     }
-    return lower;
+    if (ty == "image_url" || ty == "video_url")
+        return media_chat_part(*p, ty);
+    if (ty == "tool_reference") {
+        const auto* n = supplied(*p, "name");
+        chk((n != nullptr) && n->string(), "Expected a tool reference name");
+    } else if (ty != "audio_url" && ty != "input_audio") {
+        bad("Unsupported chat content part type");
+    }
+    return {{"type", S(ty)}};
 }
-
-void append_tokens(std::string& output, const std::vector<TokenId>& tokens) {
-    output += '[';
-    for (const auto& token : tokens) {
-        if (&token != &tokens.front()) {
-            output += ',';
-        }
-        output += std::to_string(token);
-    }
-    output += ']';
-}
-
-std::string_view media_part(const json::OrderedObject& part, std::string_view type) {
-    const auto* media = json::get(part, type);
-    if (type == "image_url" && (media != nullptr) && media->string()) {
-        return "image";
-    }
-    const auto* media_object = (media != nullptr) ? media->ordered_object() : nullptr;
-    const auto* url = (media_object != nullptr) ? json::get(*media_object, "url") : nullptr;
-    if ((url == nullptr) || !url->string()) {
-        invalid_request("Expected a string media URL");
-    }
-    if (type == "image_url") {
-        if (const auto* detail = supplied(*media_object, "detail");
-            (detail != nullptr) && detail->string() != "auto" && detail->string() != "default" &&
-            detail->string() != "low" && detail->string() != "high") {
-            invalid_request("image_url.detail must be auto, low, or high");
-        }
-        return "image";
-    }
-    if (const auto* fps = supplied(*media_object, "fps")) {
-        const auto number = chat_number(*fps);
-        if (!number || !std::isfinite(*number) || *number <= 0) {
-            invalid_request("video_url.fps must be a finite positive number");
-        }
-    }
-    return "video";
-}
-
-json::OrderedObject chat_part(const json::Value& item) {
-    const auto* kind = json::get_ordered(item, "type");
-    const auto type = kind != nullptr ? kind->string().value_or("") : "";
-    const auto* part = item.ordered_object();
-    if (type == "text") {
-        const auto* text = json::get(*part, "text");
-        if (text == nullptr || !text->string())
-            invalid_request("Expected string text in content part");
-        return {{"type", "text"}, {"text", *text}};
-    }
-    if (type == "image_url" || type == "video_url")
-        return {{"type", std::string(media_part(*part, type))}};
-    if (type == "tool_reference") {
-        const auto* name = supplied(*part, "name");
-        if (name == nullptr || !name->string())
-            invalid_request("Expected a tool reference name");
-    } else if (type != "audio_url" && type != "input_audio") {
-        invalid_request("Unsupported chat content part type");
-    }
-    return {{"type", std::string(type)}};
-}
-
-json::Value chat_content(const json::Value* content, std::string_view role) {
-    if (content == nullptr && role != "user")
+V chat_content(const V* c, Sv role) {
+    if ((c == nullptr) && role != "user")
         return "";
-    if (content != nullptr && content->string())
-        return *content;
-    const auto* parts = content != nullptr ? content->array() : nullptr;
-    if (parts == nullptr)
-        invalid_request("Expected message content to be a string or an array");
-    json::Array normalized;
-    normalized.reserve(parts->size());
-    std::string tool_text;
-    bool join_text = role == "tool";
-    for (const auto& item : *parts) {
-        auto part = chat_part(item);
-        if (join_text) {
-            if (const auto* text = json::get(part, "text"); text != nullptr) {
-                if (!normalized.empty())
-                    tool_text += ' ';
-                tool_text += text->string().value_or("");
-            } else {
-                join_text = false;
-            }
+    if ((c != nullptr) && c->string())
+        return *c;
+    const auto* ps = (c != nullptr) ? c->array() : nullptr;
+    chk(ps != nullptr, "Expected message content to be a string or an array");
+    A norm;
+    S txt;
+    bool join = role == "tool";
+    norm.reserve(ps->size());
+    for (const auto& it : *ps) {
+        auto p = chat_part(it);
+        if (join) {
+            if (const auto* t = g(p, "text"))
+                txt += (norm.empty() ? "" : " ") + S(t->string().value_or(""));
+            else
+                join = false;
         }
-        normalized.emplace_back(std::move(part));
+        norm.emplace_back(std::move(p));
     }
-    if (join_text)
-        return tool_text;
-    return normalized;
+    return join ? V(std::move(txt)) : V(std::move(norm));
 }
-
-bool valid_history_call(const json::Value& call, bool assistant) {
-    const auto* wrapper = call.ordered_object();
-    const auto* function = json::get_ordered(call, "function");
-    if (wrapper == nullptr || function == nullptr || function->ordered_object() == nullptr)
+constexpr auto valid_call = [](const V& call, bool asst) {
+    const auto* w = call.ordered_object();
+    const auto* f = g(call, "function");
+    if (!w || !f || !f->ordered_object())
         return false;
-    const auto* type = json::get(*wrapper, "type");
-    const auto* id = supplied(*wrapper, "id");
-    if ((type != nullptr && type->string() != "function") || (id != nullptr && !id->string()))
+    const auto* t = g(*w, "type");
+    const auto* id = supplied(*w, "id");
+    if ((t && t->string() != "function") || (id && !id->string()))
         return false;
-    if (const auto* index = supplied(*wrapper, "index")) {
-        const auto number = chat_number(*index);
-        if (!number || !std::isfinite(*number) || std::trunc(*number) != *number)
+    if (const auto* i = supplied(*w, "index"))
+        if (const auto n = chat_number(*i); !n || !std::isfinite(*n) || std::trunc(*n) != *n)
             return false;
-    }
-    const auto& fields = *function->ordered_object();
-    const auto* name = supplied(fields, "name");
-    const auto spelling = name != nullptr ? name->string() : std::nullopt;
-    if ((name != nullptr && !spelling) || (assistant && spelling.value_or("").empty()))
-        return false;
-    const auto* args = supplied(fields, "arguments");
-    return args == nullptr || args->string() || args->ordered_object() != nullptr;
-}
-
-void validate_history(const json::Value& value, std::string_view role) {
-    const auto* calls = value.array();
-    if (calls == nullptr)
-        invalid_request("Expected an array of tool calls");
-    for (const auto& call : *calls) {
-        if (!valid_history_call(call, role == "assistant"))
-            invalid_request("Invalid function tool call in message history");
-    }
-}
-
-void validate_turn_fields(const json::OrderedObject& message) {
-    for (const auto* key : {"name", "tool_call_id", "reasoning_content"}) {
-        const auto* field = supplied(message, key);
-        if ((field != nullptr) && !field->string()) {
-            invalid_request((std::string("Expected string ") + key).c_str());
-        }
-    }
-    if (const auto* phase = supplied(message, "phase"); (phase != nullptr) &&
-                                                        phase->string() != "commentary" &&
-                                                        phase->string() != "final_answer") {
-        invalid_request("Invalid message phase");
-    }
-    if (const auto* prefix = supplied(message, "prefix"))
-        boolean_option(prefix, "prefix");
-}
-
-json::OrderedObject chat_turn(const json::Value& value) {
-    const auto* message = value.ordered_object();
-    const auto* field = json::get_ordered(value, "role");
-    const auto spelling = field != nullptr ? field->string() : std::nullopt;
-    if (!spelling)
-        invalid_request("Expected a message with a string role");
-    const auto role = lower_ascii(*spelling);
-    if (role != "system" && role != "assistant" && role != "tool" && role != "function" &&
-        role != "root" && role != "developer" && role != "latest_reminder" && *spelling != "user") {
-        invalid_request("Invalid message role");
-    }
-    const auto* content = supplied(*message, "content");
-    json::OrderedObject turn{{"role", role}, {"content", chat_content(content, role)}};
+    const auto& fs = *f->ordered_object();
+    const auto* nm = supplied(fs, "name");
+    const auto sp = nm ? nm->string() : std::nullopt;
+    const auto* a = supplied(fs, "arguments");
+    return (!nm || sp) && !(asst && sp.value_or("").empty()) &&
+           (!a || a->string() || a->ordered_object() != nullptr);
+};
+O chat_turn(const V& v) {
+    const auto* m = v.ordered_object();
+    const auto* rf = g(v, "role");
+    const auto sp = (rf != nullptr) ? rf->string() : std::nullopt;
+    if (!sp)
+        throw ReqErr("Expected a message with a string role");
+    S role(*sp);
+    for (auto& c : role)
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    chk(*sp == "user" || in(role,
+                            {
+                                "system",
+                                "assistant",
+                                "tool",
+                                "function",
+                                "root",
+                                "developer",
+                                "latest_reminder",
+                            }),
+        "Invalid message role");
+    O turn{{"role", role}, {"content", chat_content(supplied(*m, "content"), role)}};
     if (role == "user")
         return turn;
-    validate_turn_fields(*message);
-    if (const auto* reasoning = supplied(*message, "reasoning_content")) {
-        turn.emplace_back("reasoning_content", *reasoning);
+    for (const auto* k : {"name", "tool_call_id", "reasoning_content"})
+        if (const auto* f = supplied(*m, k); (f != nullptr) && !f->string())
+            bad((S("Expected string ") + k).c_str());
+    if (const auto* ph = supplied(*m, "phase"))
+        chk(in(ph->string(), {"commentary", "final_answer"}), "Invalid message phase");
+    if (const auto* px = supplied(*m, "prefix"))
+        bopt(px, "prefix");
+    if (const auto* r = supplied(*m, "reasoning_content"))
+        turn.emplace_back("reasoning_content", *r);
+    if (const auto* cs = supplied(*m, "tool_calls")) {
+        const auto* a = cs->array();
+        chk(a != nullptr, "Expected an array of tool calls");
+        for (const auto& c : *a)
+            chk(valid_call(c, role == "assistant"),
+                "Invalid function tool call in message history");
+        turn.emplace_back("tool_calls", *cs);
     }
-    if (const auto* calls = supplied(*message, "tool_calls")) {
-        validate_history(*calls, role);
-        turn.emplace_back("tool_calls", *calls);
-    }
-    if (const auto* tools = supplied(*message, "tools")) {
-        if (tools->array() == nullptr)
-            invalid_request("Expected an array of message tools");
-        if (!tools->array()->empty())
-            turn.emplace_back("tools", *tools);
+    if (const auto* ts = supplied(*m, "tools")) {
+        chk(ts->array() != nullptr, "Expected an array of message tools");
+        if (!ts->array()->empty())
+            turn.emplace_back("tools", *ts);
     }
     return turn;
 }
-
-json::OrderedObject tool_function(const json::OrderedObject& function,
-                                  const json::Value* wrapper_defer) {
-    json::OrderedObject fields;
-    for (const auto& [key, value] : function) {
-        if (key == "name" || key == "description" || key == "parameters") {
-            if (key == "description" && !value.is_null() && !value.string()) {
-                invalid_request("Expected string function description");
-            }
-            fields.emplace_back(key, value);
-        } else if (key == "strict" || key == "defer_loading") {
-            if (!value.is_null()) {
-                fields.emplace_back(key, boolean_option(&value, key));
-            } else if (key == "defer_loading" && (wrapper_defer != nullptr)) {
-                fields.emplace_back(key, boolean_option(wrapper_defer, key));
-            }
+O normalize_tool_fn(const O& src, const V* d) {
+    O fn;
+    for (const auto& [k, fv] : src) {
+        if (k == "name" || k == "description" || k == "parameters") {
+            chk(k != "description" || fv.is_null() || fv.string(),
+                "Expected string function description");
+            fn.emplace_back(k, fv);
+        } else if (k == "strict" || k == "defer_loading") {
+            if (!fv.is_null())
+                fn.emplace_back(k, bopt(&fv, k));
+            else if (k == "defer_loading" && (d != nullptr))
+                fn.emplace_back(k, bopt(d, k));
         }
     }
-    for (const auto* key : {"description", "parameters"}) {
-        if (json::get(fields, key) == nullptr)
-            fields.emplace_back(key, json::Value{});
-    }
-    if ((wrapper_defer != nullptr) && (json::get(fields, "defer_loading") == nullptr)) {
-        fields.emplace_back("defer_loading", boolean_option(wrapper_defer, "defer_loading"));
-    }
-    return fields;
+    for (const auto* k : {"description", "parameters"})
+        if (g(fn, k) == nullptr)
+            fn.emplace_back(k, V{});
+    if ((d != nullptr) && (g(fn, "defer_loading") == nullptr))
+        fn.emplace_back("defer_loading", bopt(d, "defer_loading"));
+    return fn;
 }
-
-const json::Value* function_name(const json::OrderedObject* wrapper) {
-    const auto* function = (wrapper != nullptr) ? json::get(*wrapper, "function") : nullptr;
-    const auto* object = (function != nullptr) ? function->ordered_object() : nullptr;
-    return (object != nullptr) ? json::get(*object, "name") : nullptr;
-}
-
-json::Array tokenize_tools(const json::Value* value) {
-    if (value == nullptr)
+A tokenize_tools(const V* v) {
+    if (v == nullptr)
         return {};
-    const auto* tools = value->array();
-    if (tools == nullptr)
-        invalid_request("Expected an array of tools");
-    json::Array normalized;
-    for (const auto& tool : *tools) {
-        const auto* wrapper = tool.ordered_object();
-        const auto* type = (wrapper != nullptr) ? json::get(*wrapper, "type") : nullptr;
-        const auto* name = function_name(wrapper);
-        if (wrapper == nullptr || name == nullptr || !name->string() ||
-            (type != nullptr && !type->string())) {
-            invalid_request("Expected a tool with a string function name and type");
-        }
-        const auto* defer = supplied(*wrapper, "defer_loading");
-        const auto& function = *json::get(*wrapper, "function")->ordered_object();
-        json::OrderedObject fields{
-            {"type", (type != nullptr) ? *type : json::Value("function")},
-            {"function", tool_function(function, defer)},
+    const auto* ts = v->array();
+    chk(ts != nullptr, "Expected an array of tools");
+    A out;
+    for (const auto& t : *ts) {
+        const auto* w = t.ordered_object();
+        const auto* ty = (w != nullptr) ? g(*w, "type") : nullptr;
+        const auto* n = fn_name(w);
+        chk((w != nullptr) && (n != nullptr) && n->string() && ((ty == nullptr) || ty->string()),
+            "Expected a tool with a string function name and type");
+        const auto* d = supplied(*w, "defer_loading");
+        O f{
+            {"type", (ty != nullptr) ? *ty : V("function")},
+            {"function", normalize_tool_fn(*obj(*w, "function"), d)},
         };
-        if (defer != nullptr)
-            fields.emplace_back("defer_loading", boolean_option(defer, "defer_loading"));
-        normalized.emplace_back(std::move(fields));
+        if (d != nullptr)
+            f.emplace_back("defer_loading", bopt(d, "defer_loading"));
+        out.emplace_back(std::move(f));
     }
-    return normalized;
+    return out;
 }
-
-void validate_tool_choice(const json::Value* choice) {
-    if (choice == nullptr)
-        return;
-    const auto text = choice->string();
-    const auto* object = choice->ordered_object();
-    const auto* type = (object != nullptr) ? json::get(*object, "type") : nullptr;
-    const auto* function = (object != nullptr) ? json::get(*object, "function") : nullptr;
-    const auto* name = function_name(object);
-    if (text == "auto" || text == "none" || text == "required")
-        return;
-    if ((function == nullptr) || (function->ordered_object() == nullptr) ||
-        ((type != nullptr) && type->string() != "function") ||
-        ((name != nullptr) && !name->is_null() && !name->string())) {
-        invalid_request("Invalid tool_choice");
+ChatTools select_tools(A tools, const V* ch) {
+    ChatTools sel;
+    chka((ch == nullptr) || ch->string() != "required" || !tools.empty(),
+         "Tools cannot be empty if tool choice is set to required.");
+    std::optional<S> want;
+    if ((ch != nullptr) && (ch->ordered_object() != nullptr)) {
+        chka(!tools.empty(), "Tools cannot be empty if tool choice is set to a specific tool.");
+        const auto* n = fn_name(ch->ordered_object());
+        const auto req = (n != nullptr) ? n->string() : std::nullopt;
+        const auto it = std::ranges::find_if(
+            tools, [&](const auto& t) { return fn_name(t.ordered_object())->string() == req; });
+        if (it == tools.end())
+            throw IA("Tool '" + S(req.value_or("None")) + "' not found in tools list.");
+        want = S(fn_name(it->ordered_object())->string().value_or(""));
     }
+    for (std::size_t i = 0; i < tools.size(); ++i)
+        for (auto& [k, fn] : *tools[i].ordered_object())
+            if (k == "function")
+                for (auto& [fk, fv] : *fn.ordered_object())
+                    if (fk == "parameters" && !fv.is_null())
+                        fv = normalize_tokenization_tool_schema(fv, i);
+    if ((ch != nullptr) && ch->string() == "none")
+        return sel;
+    if (want)
+        std::erase_if(
+            tools, [&](const auto& t) { return fn_name(t.ordered_object())->string() != *want; });
+    return sel.tools = std::move(tools), sel;
 }
-
-void normalize_tool_parameters(json::Array& tools) {
-    for (std::size_t index = 0; index < tools.size(); ++index) {
-        for (auto& [key, function] : *tools[index].ordered_object()) {
-            if (key != "function")
-                continue;
-            for (auto& [field, value] : *function.ordered_object()) {
-                if (field == "parameters" && !value.is_null())
-                    value = normalize_tokenization_tool_schema(value, index);
+constexpr auto norm_hist = [](O& turn) {
+    const auto it =
+        std::ranges::find_if(turn, [](const auto& f) { return f.first == "tool_calls"; });
+    if (it == turn.end() || it->second.is_null())
+        return;
+    A calls;
+    for (const auto& c : *it->second.array()) {
+        const auto& fn = *obj(*c.ordered_object(), "function");
+        const auto* a = supplied(fn, "arguments");
+        V args;
+        if (a && !a->string()) {
+            args = *a;
+        } else if (a) {
+            try {
+                args = parse_chat_arguments(*a->string(), tool_history_json);
+            } catch (const json::ParseError&) {
+                throw IA("Assistant tool call function.arguments must be valid JSON.");
+            } catch (const IA&) {
+                throw IA("Assistant tool call function.arguments must be a JSON object.");
             }
         }
+        calls.emplace_back(O{{"name", *g(fn, "name")}, {"arguments", std::move(args)}});
     }
-}
-
-ChatTools select_tools(json::Array tools, const json::Value* choice) {
-    ChatTools selection;
-    if ((choice != nullptr) && choice->string() == "required" && tools.empty()) {
-        throw std::invalid_argument("Tools cannot be empty if tool choice is set to required.");
-    }
-    auto selected = tools.end();
-    if ((choice != nullptr) && (choice->ordered_object() != nullptr)) {
-        if (tools.empty()) {
-            throw std::invalid_argument(
-                "Tools cannot be empty if tool choice is set to a specific tool.");
-        }
-        const auto* name = function_name(choice->ordered_object());
-        const auto requested = (name != nullptr) ? name->string() : std::nullopt;
-        selected = std::find_if(tools.begin(), tools.end(), [&](const auto& tool) {
-            return function_name(tool.ordered_object())->string() == requested;
-        });
-        if (selected == tools.end()) {
-            throw std::invalid_argument("Tool '" + std::string(requested.value_or("None")) +
-                                        "' not found in tools list.");
-        }
-    }
-    normalize_tool_parameters(tools);
-    if ((choice != nullptr) && choice->string() == "none")
-        return selection;
-    if (selected != tools.end()) {
-        const auto name = function_name(selected->ordered_object())->string();
-        const std::string selected_name(name.value_or(""));
-        tools.erase(std::remove_if(tools.begin(), tools.end(),
-                                   [&](const auto& tool) {
-                                       return function_name(tool.ordered_object())->string() !=
-                                              selected_name;
-                                   }),
-                    tools.end());
-    }
-    selection.tools = std::move(tools);
-    return selection;
-}
-
-json::Value history_arguments(const json::Value& value) {
-    if (!value.string())
-        return value;
-    try {
-        return parse_chat_arguments(*value.string(), tool_history_json);
-    } catch (const json::ParseError&) {
-        throw std::invalid_argument("Assistant tool call function.arguments must be valid JSON.");
-    } catch (const std::invalid_argument&) {
-        throw std::invalid_argument(
-            "Assistant tool call function.arguments must be a JSON object.");
-    }
-}
-
-void normalize_history(json::OrderedObject& turn) {
-    const auto found = std::find_if(turn.begin(), turn.end(),
-                                    [](const auto& field) { return field.first == "tool_calls"; });
-    if (found == turn.end() || found->second.is_null())
-        return;
-    json::Array calls;
-    for (const auto& call : *found->second.array()) {
-        const auto& function = *json::get(*call.ordered_object(), "function")->ordered_object();
-        const auto* args = supplied(function, "arguments");
-        calls.emplace_back(json::OrderedObject{
-            {"name", *json::get(function, "name")},
-            {"arguments", (args != nullptr) ? history_arguments(*args) : json::Value{}},
-        });
-    }
-    found->second = std::move(calls);
-}
-
-std::optional<json::Value> reasoning_effort(const json::Value* value, bool allow_boolean) {
-    if (value == nullptr)
+    it->second = std::move(calls);
+};
+std::optional<V> parse_eff(const V* v, bool abool) {
+    if (v == nullptr)
         return std::nullopt;
-    auto number = value->number();
-    if (allow_boolean && value->boolean() == false)
-        number = 0;
-    if (const auto text = value->string()) {
-        if (*text == "none" || *text == "minimal" || *text == "low" || *text == "medium" ||
-            *text == "high" || *text == "xhigh" || *text == "ultra" || *text == "max") {
-            return *value;
-        }
-        const auto first = text->find_first_not_of(" \t\r\n\f\v");
-        if (first != std::string_view::npos) {
-            const auto last = text->find_last_not_of(" \t\r\n\f\v");
-            auto numeric = text->substr(first, last - first + 1);
-            if (numeric.front() == '+')
-                numeric.remove_prefix(1);
-            double parsed = 0;
-            const auto* begin = numeric.data();
-            const auto* end = begin + numeric.size();
-            const auto result = std::from_chars(begin, end, parsed);
-            if (result.ec == std::errc{} && result.ptr == end)
-                number = parsed;
+    auto num = abool && v->boolean() == false ? std::optional(0.0) : v->number();
+    if (const auto s = v->string()) {
+        if (in(s, {"none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"}))
+            return *v;
+        if (const auto f = s->find_first_not_of(" \t\r\n\f\v"); f != Sv::npos) {
+            auto n = s->substr(f, s->find_last_not_of(" \t\r\n\f\v") - f + 1);
+            if (n.front() == '+')
+                n.remove_prefix(1);
+            double p = 0;
+            if (const auto r = std::from_chars(n.data(), n.data() + n.size(), p);
+                r.ec == std::errc{} && r.ptr == n.data() + n.size())
+                num = p;
         }
     }
-    if (number && *number >= 0 && *number <= 0.99)
-        return json::Value(*number);
-    return std::nullopt;
+    return num && *num >= 0 && *num <= 0.99 ? std::optional(V(*num)) : std::nullopt;
 }
-
-const json::OrderedObject* object_option(const json::OrderedObject& body, std::string_view key) {
-    const auto* value = json::get(body, key);
-    return (value != nullptr) ? value->ordered_object() : nullptr;
-}
-
-std::optional<json::Value> resolved_effort(const json::OrderedObject& body) {
-    auto effort = reasoning_effort(supplied(body, "reasoning_effort"), true);
-    for (const auto* key : {"reasoning", "thinking"}) {
-        const auto* config = object_option(body, key);
-        if (config == nullptr)
-            continue;
-        const auto* nested = supplied(*config, "effort");
-        if ((nested == nullptr) && std::string_view(key) == "reasoning") {
-            nested = supplied(*config, "reasoning_effort");
-        }
-        if (nested != nullptr) {
-            effort = reasoning_effort(nested, false);
-            if (!effort)
-                throw std::invalid_argument(std::string("Invalid ") + key + " effort.");
+std::optional<V> resolved_eff(const O& body) {
+    auto eff = parse_eff(supplied(body, "reasoning_effort"), true);
+    for (const auto* k : {"reasoning", "thinking"}) {
+        const auto* cfg = obj(body, k);
+        const auto* n = (cfg != nullptr) ? supplied(*cfg, "effort") : nullptr;
+        if ((cfg != nullptr) && (n == nullptr) && Sv(k) == "reasoning")
+            n = supplied(*cfg, "reasoning_effort");
+        if (n != nullptr) {
+            eff = parse_eff(n, false);
+            if (!eff)
+                throw IA(S("Invalid ") + k + " effort.");
         }
     }
-    return effort;
+    return eff;
 }
-
-std::string effort_label(const json::Value& value) {
-    if (const auto text = value.string())
-        return std::string(*text);
-    if (value.is_null())
+constexpr auto eff_label = [](const V& v) -> S {
+    if (const auto s = v.string())
+        return S(*s);
+    if (v.is_null())
         return "None";
-    if (const auto boolean = value.boolean())
-        return *boolean ? "True" : "False";
-    if (const auto number = value.number()) {
-        char buffer[32];
-        const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), *number);
-        if (converted.ec == std::errc{}) {
-            std::string label(buffer, converted.ptr);
-            if (!value.signed_integer() && !value.unsigned_integer() &&
-                label.find_first_of(".e") == std::string::npos) {
-                label += ".0";
-            }
-            return label;
+    if (const auto b = v.boolean())
+        return *b ? "True" : "False";
+    if (const auto n = v.number()) {
+        char buf[32];
+        if (const auto r = std::to_chars(buf, buf + sizeof(buf), *n); r.ec == std::errc{}) {
+            S const s(buf, r.ptr);
+            return !v.signed_integer() && !v.unsigned_integer() && s.find_first_of(".e") == S::npos
+                       ? s + ".0"
+                       : s;
         }
     }
     return "value";
-}
-
-void validate_template_kwargs(const json::OrderedObject& kwargs) {
-    if ((json::get(kwargs, "add_generation_prompt") != nullptr) ||
-        (json::get(kwargs, "tools") != nullptr)) {
-        throw std::invalid_argument("Duplicate chat template arguments");
-    }
-    for (const auto* argument : {"tokenize", "return_dict", "conversation"}) {
-        if (json::get(kwargs, argument) != nullptr) {
-            throw std::invalid_argument(
-                "transformers.tokenization_utils_base.PreTrainedTokenizerBase."
-                "apply_chat_template() got multiple values for " +
-                std::string(argument == std::string_view("conversation") ? "" : "keyword ") +
-                "argument '" + argument + "'");
-        }
-    }
-    if (json::get(kwargs, "messages") != nullptr) {
-        throw std::invalid_argument(
-            "jinja2.environment.Template.render() got multiple values for keyword argument "
-            "'messages'");
-    }
-    const auto* mask = json::get(kwargs, "return_assistant_tokens_mask");
-    if ((mask != nullptr) && chat_truthy(*mask)) {
-        throw std::invalid_argument(
-            "`return_assistant_tokens_mask=True` requires `return_dict=True` and `tokenize=True`");
-    }
-}
-
-json::OrderedObject template_options(const json::OrderedObject& kwargs,
-                                     const json::OrderedObject* thinking_config,
-                                     const std::optional<json::Value>& effort, bool generation) {
-    validate_template_kwargs(kwargs);
-    const auto* thinking = json::get(kwargs, "enable_thinking");
-    const auto* preserve = json::get(kwargs, "preserve_thinking");
-    const auto* vision = json::get(kwargs, "add_vision_id");
-    const auto* type = thinking_config != nullptr ? supplied(*thinking_config, "type") : nullptr;
-    const bool default_thinking =
-        (type != nullptr) ? type->string() != "disabled" : !effort || effort->string() != "none";
-    const bool enable =
-        (thinking != nullptr) ? thinking->boolean().value_or(true) : default_thinking;
-    json::OrderedObject options{
-        {"add_generation_prompt", generation},
-        {"enable_thinking", enable},
-        {"preserve_thinking", (preserve == nullptr) || preserve->boolean() == true},
-        {"add_vision_id", (vision != nullptr) && chat_truthy(*vision)},
-    };
-    if ((thinking != nullptr) && !thinking->boolean().has_value()) {
-        options.emplace_back("reasoning_effort", "medium");
-    } else if (enable) {
-        const auto* effective = json::get(kwargs, "reasoning_effort");
-        if ((effective == nullptr) && effort)
-            effective = &*effort;
-        if (effective != nullptr) {
-            const auto tier = effective->string();
-            if (tier != "xhigh" && tier != "medium" && tier != "low") {
-                throw std::invalid_argument(
-                    "Unexpected reasoning effort " + effort_label(*effective) +
-                    ". Supported types are xhigh (default), medium, and low.");
-            }
-            options.emplace_back("reasoning_effort", *effective);
-        }
-    }
-    return options;
-}
-
-constexpr std::string_view continuation_tag = "CONTINUE_FINAL_MESSAGE_TAG";
-
-json::Value* last_continuation_text(json::Value& value) {
-    const auto* parts = value.array();
-    if (parts == nullptr)
-        return nullptr;
-    for (auto index = parts->size(); index > 0; --index) {
-        for (auto& [key, field] : *(*value.array())[index - 1].ordered_object()) {
-            if (key == "text")
-                return &field;
-        }
-    }
-    return nullptr;
-}
-
-std::string mark_continuation(json::Value& value) {
-    for (auto* field = &value; field != nullptr; field = last_continuation_text(*field)) {
-        if (const auto text = field->string()) {
-            std::string original(*text);
-            *field = original + std::string(continuation_tag) + ' ';
-            return original;
-        }
-    }
-    throw std::invalid_argument(
-        "continue_final_message is set but we could not find any text to continue "
-        "in the final message!");
-}
-
-std::optional<std::string> nested_continuation(json::OrderedObject& last,
-                                               const json::OrderedObject& kwargs, bool generation) {
-    const auto* setting = json::get(kwargs, "continue_final_message");
-    if ((setting == nullptr) || !chat_truthy(*setting))
-        return std::nullopt;
-    if (generation) {
-        throw std::invalid_argument(
-            "continue_final_message and add_generation_prompt are not compatible. Use "
-            "continue_final_message when you want the model to continue the final message, "
-            "and add_generation_prompt when you want to add a header that will prompt it "
-            "to start a new assistant message instead.");
-    }
-    const auto requested = setting->string().value_or("content");
-    const auto key = requested == "reasoning" || requested == "thinking"
-                         ? std::string_view("reasoning_content")
-                         : requested;
-    for (auto& [name, value] : last) {
-        if (name != key || value.is_null())
-            continue;
-        if (key == "content" || key == "reasoning_content")
-            return mark_continuation(value);
-        throw std::invalid_argument("continue_final_message is set to \"" + std::string(requested) +
-                                    "\" but this is not an accepted field in the chat_template");
-    }
-    throw std::invalid_argument("continue_final_message is set but the final message has no \"" +
-                                std::string(requested) + "\" to continue!");
-}
-
-void finish_continuation(std::string& prompt, std::string_view original) {
-    const auto tag = prompt.rfind(continuation_tag);
-    const auto trimmed = trim_chat_text(original);
-    if (tag == std::string::npos || prompt.find(trimmed) == std::string::npos) {
-        throw std::invalid_argument(
-            "continue_final_message is set but the final message does not appear in the chat "
-            "after applying the chat template! This can happen if the chat template deletes "
-            "portions of the final message. Please verify the chat template and final message "
-            "in your chat to ensure they are compatible.Final message to continue: " +
-            std::string(trimmed) + "\nRendered chat:\n" + prompt);
-    }
-    const auto next = tag + continuation_tag.size();
-    const bool preserve = next < prompt.size() && prompt[next] == ' ';
-    prompt.resize(tag);
-    if (!preserve) {
-        const auto retained = trim_chat_text(prompt);
-        prompt.resize(retained.empty() ? 0 : retained.data() - prompt.data() + retained.size());
-    }
-}
-
-struct ChatTokenization {
-    std::vector<json::OrderedObject> turns;
-    json::Array tools;
-    std::optional<bool> generation;
-    bool continuation;
 };
-
-ChatTokenization read_chat_tokenization(const json::OrderedObject& body, const json::Value& value) {
-    const auto* messages = value.array();
-    if (messages == nullptr)
-        invalid_request("Expected messages to be an array");
-    const auto* effort = supplied(body, "reasoning_effort");
-    if ((effort != nullptr) && !reasoning_effort(effort, true))
-        invalid_request("Invalid reasoning_effort");
-    const auto* generation = supplied(body, "add_generation_prompt");
-    const auto* kwargs = supplied(body, "chat_template_kwargs");
-    if ((kwargs != nullptr) && (kwargs->ordered_object() == nullptr)) {
-        invalid_request("Expected a chat_template_kwargs object");
-    }
-    validate_tool_choice(supplied(body, "tool_choice"));
-    ChatTokenization chat{
-        {},
-        tokenize_tools(supplied(body, "tools")),
-        (generation != nullptr) ? std::optional(boolean_option(generation, "add_generation_prompt"))
-                                : std::nullopt,
-        boolean_option(json::get(body, "continue_final_message"), "continue_final_message", false),
+O tmpl_opts(const O& kw, const O* tcfg, const std::optional<V>& effort, bool gen) {
+    chka((g(kw, "add_generation_prompt") == nullptr) && (g(kw, "tools") == nullptr),
+         "Duplicate chat template arguments");
+    for (const auto* a : {"tokenize", "return_dict", "conversation"})
+        if (g(kw, a) != nullptr)
+            throw IA("transformers.tokenization_utils_base.PreTrainedTokenizerBase."
+                     "apply_chat_template() got multiple values for " +
+                     S(Sv(a) == "conversation" ? "" : "keyword ") + "argument '" + a + "'");
+    chka(g(kw, "messages") == nullptr,
+         "jinja2.environment.Template.render() got multiple values for keyword "
+         "argument 'messages'");
+    if (const auto* m = g(kw, "return_assistant_tokens_mask"))
+        chka(!chat_truthy(*m), "`return_assistant_tokens_mask=True` requires `return_dict=True` "
+                               "and `tokenize=True`");
+    const auto* th = g(kw, "enable_thinking");
+    const auto* pr = g(kw, "preserve_thinking");
+    const auto* vi = g(kw, "add_vision_id");
+    const auto* ty = (tcfg != nullptr) ? supplied(*tcfg, "type") : nullptr;
+    bool en = !effort || effort->string() != "none";
+    if (th != nullptr)
+        en = th->boolean().value_or(true);
+    else if (ty != nullptr)
+        en = ty->string() != "disabled";
+    O opts{
+        {"add_generation_prompt", gen},
+        {"enable_thinking", en},
+        {"preserve_thinking", (pr == nullptr) || pr->boolean() == true},
+        {"add_vision_id", (vi != nullptr) && chat_truthy(*vi)},
     };
-    chat.turns.reserve(messages->size());
-    for (const auto& message : *messages) {
-        chat.turns.push_back(chat_turn(message));
-    }
-    return chat;
-}
-
-bool has_non_text_content(const std::vector<json::OrderedObject>& turns) {
-    return std::ranges::any_of(turns, [](const auto& turn) {
-        const auto* parts = json::get(turn, "content")->array();
-        return parts != nullptr && std::ranges::any_of(*parts, [](const auto& part) {
-                   return json::get_ordered(part, "type")->string() != "text";
-               });
-    });
-}
-
-void apply_text_chat_flags(json::OrderedObject& options, const json::OrderedObject& body) {
-    for (auto& [key, value] : options) {
-        if (key == "enable_thinking" || key == "preserve_thinking") {
-            const auto* override = json::get(body, key);
-            if (override != nullptr && override->boolean().has_value())
-                value = *override;
+    if ((th != nullptr) && !th->boolean().has_value()) {
+        opts.emplace_back("reasoning_effort", "medium");
+    } else if (en) {
+        const auto* e = g(kw, "reasoning_effort");
+        if ((e == nullptr) && effort)
+            e = &*effort;
+        if (e != nullptr) {
+            if (!in(e->string(), {"xhigh", "medium", "low"}))
+                throw IA("Unexpected reasoning effort " + eff_label(*e) +
+                         ". Supported types are xhigh (default), medium, and low.");
+            opts.emplace_back("reasoning_effort", *e);
         }
     }
+    return opts;
 }
-
-std::vector<TokenId> render_chat_tokens(const Tokenizer& tokenizer, const json::OrderedObject& body,
-                                        ChatTokenization& chat, const json::OrderedObject& kwargs,
-                                        const std::optional<json::Value>& effort,
-                                        const ChatTools& tools, bool native = false) {
-    constexpr auto empty_conversation =
+S tag_last_text(V& val) {
+    for (auto* f = &val; f != nullptr;) {
+        if (const auto s = f->string()) {
+            const S orig(*s);
+            return *f = orig + S(kTag) + ' ', orig;
+        }
+        auto* ps = f->array();
+        f = nullptr;
+        for (auto i = (ps != nullptr) ? ps->size() : 0; i > 0 && (f == nullptr); --i)
+            for (auto& [pk, pv] : *(*ps)[i - 1].ordered_object())
+                if (pk == "text")
+                    f = &pv;
+    }
+    throw IA("continue_final_message is set but we could not find any text to continue "
+             "in the final message!");
+}
+std::optional<S> nested_cont(O& last, const O& kw, bool gen) {
+    const auto* set = g(kw, "continue_final_message");
+    if ((set == nullptr) || !chat_truthy(*set))
+        return std::nullopt;
+    chka(!gen, "continue_final_message and add_generation_prompt are not compatible. Use "
+               "continue_final_message when you want the model to continue the final message, "
+               "and add_generation_prompt when you want to add a header that will prompt it "
+               "to start a new assistant message instead.");
+    const auto req = set->string().value_or("content");
+    const auto key = (req == "reasoning" || req == "thinking") ? Sv("reasoning_content") : req;
+    for (auto& [nm, val] : last) {
+        if (nm != key || val.is_null())
+            continue;
+        if (key != "content" && key != "reasoning_content")
+            throw IA("continue_final_message is set to \"" + S(req) +
+                     "\" but this is not an accepted field in the chat_template");
+        return tag_last_text(val);
+    }
+    throw IA("continue_final_message is set but the final message has no \"" + S(req) +
+             "\" to continue!");
+}
+struct ChatTok {
+    std::vector<O> turns;
+    A tools;
+    std::optional<bool> gen;
+    bool cont = false;
+};
+ChatTok read_chat(const O& body, const V& val) {
+    const auto* ms = val.array();
+    chk(ms != nullptr, "Expected messages to be an array");
+    if (const auto* e = supplied(body, "reasoning_effort"))
+        chk(parse_eff(e, true).has_value(), "Invalid reasoning_effort");
+    const auto* gen = supplied(body, "add_generation_prompt");
+    if (const auto* kw = supplied(body, "chat_template_kwargs"))
+        chk(kw->ordered_object() != nullptr, "Expected a chat_template_kwargs object");
+    if (const auto* c = supplied(body, "tool_choice");
+        (c != nullptr) && !in(c->string(), {"auto", "none", "required"})) {
+        const auto* o = c->ordered_object();
+        const auto* t = (o != nullptr) ? g(*o, "type") : nullptr;
+        const auto* n = fn_name(o);
+        chk((o != nullptr) && (obj(*o, "function") != nullptr) &&
+                ((t == nullptr) || t->string() == "function") &&
+                ((n == nullptr) || n->is_null() || n->string()),
+            "Invalid tool_choice");
+    }
+    ChatTok c({}, tokenize_tools(supplied(body, "tools")),
+              (gen != nullptr) ? std::optional(bopt(gen, "add_generation_prompt")) : std::nullopt,
+              bopt(g(body, "continue_final_message"), "continue_final_message", false));
+    c.turns.reserve(ms->size());
+    for (const auto& m : *ms)
+        c.turns.push_back(chat_turn(m));
+    return c;
+}
+void apply_chat_overrides(O& opts, const O& body) {
+    for (auto& [k, v] : opts)
+        if (k == "enable_thinking" || k == "preserve_thinking")
+            if (const auto* ov = g(body, k); (ov != nullptr) && ov->boolean().has_value())
+                v = *ov;
+}
+void strip_continued_tail(S& pr, Sv cont_text) {
+    const auto tag = pr.rfind(kTag);
+    const auto tr = trim_chat_text(cont_text);
+    if (tag == S::npos || pr.find(tr) == S::npos)
+        throw IA("continue_final_message is set but the final message does not appear in the "
+                 "chat after applying the chat template! This can happen if the chat template "
+                 "deletes portions of the final message. Please verify the chat template and "
+                 "final message in your chat to ensure they are compatible.Final message to "
+                 "continue: " +
+                 S(tr) + "\nRendered chat:\n" + pr);
+    const bool keep = tag + kTag.size() < pr.size() && pr[tag + kTag.size()] == ' ';
+    if (pr.resize(tag); !keep) {
+        const auto r = trim_chat_text(pr);
+        pr.resize(r.empty() ? 0 : r.data() - pr.data() + r.size());
+    }
+}
+Ids render_chat(const Tokenizer& tok, const O& body, ChatTok& chat, const O& kw,
+                const std::optional<V>& eff, const ChatTools& tools, bool nat = false) {
+    constexpr auto kEmpty =
         "Cannot apply chat template to an empty conversation. Provide at least one message.";
-    if (chat.turns.empty())
-        throw std::invalid_argument(empty_conversation);
-    auto& last = chat.turns.back();
-    std::string prefix;
-    for (auto& turn : chat.turns) {
-        if (json::get(turn, "tools") != nullptr) {
-            throw std::invalid_argument("Chat tokenization does not support message-level tools.");
-        }
-        const auto role = json::get(turn, "role")->string();
-        if (role == "assistant")
-            normalize_history(turn);
+    chka(!chat.turns.empty(), kEmpty);
+    S pfx;
+    for (auto& t : chat.turns) {
+        chka(g(t, "tools") == nullptr, "Chat tokenization does not support message-level tools.");
+        if (g(t, "role")->string() == "assistant")
+            norm_hist(t);
     }
-    if ((!chat.generation || chat.continuation) &&
-        json::get(last, "role")->string() == "assistant") {
-        if (const auto text = json::get(last, "content")->string()) {
-            if (chat.continuation) {
-                prefix = *text;
-                chat.turns.pop_back();
-            } else {
-                last = {{"role", "user"}, {"content", std::string(*text)}};
-            }
+    if (auto& last = chat.turns.back();
+        (!chat.gen || chat.cont) && g(last, "role")->string() == "assistant")
+        if (const auto txt = g(last, "content")->string()) {
+            if (chat.cont)
+                pfx = *txt, chat.turns.pop_back();
+            else
+                last = {{"role", "user"}, {"content", S(*txt)}};
         }
-    }
-    if (chat.turns.empty())
-        throw std::invalid_argument(empty_conversation);
-    const bool generation = chat.generation.value_or(true);
-    auto options = template_options(kwargs, object_option(body, "thinking"), effort, generation);
-    const auto continuation = nested_continuation(chat.turns.back(), kwargs, generation);
-    const ChatTemplate renderer(tokenizer);
-    const auto* logprobs = json::get(body, "logprobs");
-    const auto input =
-        native && generation && !chat.continuation && !continuation && tools.tools.empty() &&
-                !has_non_text_content(chat.turns)
-            ? renderer.text_chat_input(body, logprobs != nullptr && logprobs->boolean() == true)
-            : ChatInput::http;
-    if (input != ChatInput::http)
-        apply_text_chat_flags(options, body);
-    json::Array messages;
-    for (auto& turn : chat.turns) {
-        const auto role = json::get(turn, "role")->string();
-        if (role == "root" || role == "developer") {
-            throw std::invalid_argument("Unexpected message role.");
-        }
-        messages.emplace_back(std::move(turn));
-    }
-    options.emplace_back("messages", std::move(messages));
-    std::vector<std::size_t> boundaries;
-    auto prompt = renderer.render(options, input, &tools, &boundaries);
-    if (continuation)
-        finish_continuation(prompt, *continuation);
-    auto ids = tokenizer.encode(prompt, boundaries);
-    if (!prefix.empty()) {
-        const auto tail = tokenizer.encode(prefix);
+    chka(!chat.turns.empty(), kEmpty);
+    const bool gen = chat.gen.value_or(true);
+    auto opts = tmpl_opts(kw, obj(body, "thinking"), eff, gen);
+    const auto cont = nested_cont(chat.turns.back(), kw, gen);
+    const ChatTemplate ren(tok);
+    const auto* lp = g(body, "logprobs");
+    const bool non_t = std::ranges::any_of(chat.turns, [](const auto& t) {
+        const auto* ps = g(t, "content")->array();
+        return ps && std::ranges::any_of(
+                         *ps, [](const auto& p) { return g(p, "type")->string() != "text"; });
+    });
+    const auto inp = nat && gen && !chat.cont && !cont && tools.tools.empty() && !non_t
+                         ? ren.text_chat_input(body, (lp != nullptr) && lp->boolean() == true)
+                         : ChatInput::http;
+    if (inp != ChatInput::http)
+        apply_chat_overrides(opts, body);
+    A msgs;
+    for (auto& t : chat.turns)
+        chka(!in(g(t, "role")->string(), {"root", "developer"}), "Unexpected message role."),
+            msgs.emplace_back(std::move(t));
+    opts.emplace_back("messages", std::move(msgs));
+    std::vector<std::size_t> bnd;
+    auto pr = ren.render(opts, inp, &tools, &bnd);
+    if (cont)
+        strip_continued_tail(pr, *cont);
+    auto ids = tok.encode(pr, bnd);
+    if (!pfx.empty()) {
+        const auto tail = tok.encode(pfx);
         ids.insert(ids.end(), tail.begin(), tail.end());
     }
     return ids;
 }
-
-std::vector<TokenId> tokenize_chat(const Tokenizer& tokenizer, const json::OrderedObject& body,
-                                   ChatTokenization chat) {
-    if (const auto* stream = json::get(body, "stream");
-        (stream != nullptr) && stream->boolean() != false && stream->string() != "0" &&
-        stream->number() != 0) {
-        throw std::invalid_argument("stream must be a boolean");
+Ids tok_ds_chat(const Tokenizer& tok, const O& body) {
+    chka(supplied(body, "input_ids") == nullptr, "Chat tokenization does not support input_ids.");
+    validate_chat_generation(body, tok);
+    const ChatTemplate ren(tok);
+    const auto med = parse_chat_media(body, tok.profile().has_image_understanding != 0, tok);
+    const auto req = ren.normalize(med ? med->chat : body);
+    const auto tools = ren.select_tools(req);
+    std::vector<std::size_t> bnd;
+    std::vector<SglangModelLiteralV1> lits;
+    auto ids =
+        tok.encode(ren.render(req, ChatInput::http, &tools, &bnd, nullptr, &lits), bnd, lits);
+    if (med) {
+        MediaPrompt mp{{ids.begin(), ids.end()}, {}};
+        const auto exp = expand_chat_media(mp, med->parts, tok);
+        return {exp.begin(), exp.end()};
     }
-    const auto effort = resolved_effort(body);
-    if (chat.turns.empty())
-        throw std::invalid_argument("Messages cannot be empty.");
-    validate_chat_generation(body, tokenizer);
-    const json::OrderedObject defaults;
-    const auto* settings = object_option(body, "chat_template_kwargs");
-    const auto& kwargs = (settings != nullptr) ? *settings : defaults;
-    if (json::get(kwargs, "chat_template") != nullptr) {
-        throw std::invalid_argument(
-            "Request-supplied chat_template is not supported by this server.");
-    }
+    return chka(std::ranges::find(ids, deepseek_v41::image_token_id) == ids.end(),
+                "Image placeholders require inline image inputs"),
+           ids;
+}
+Ids tok_std_chat(const Tokenizer& tok, const O& body, ChatTok& chat) {
+    if (const auto* s = g(body, "stream"))
+        chka(s->boolean() == false || s->string() == "0" || s->number() == 0,
+             "stream must be a boolean");
+    const auto eff = resolved_eff(body);
+    chka(!chat.turns.empty(), "Messages cannot be empty.");
+    validate_chat_generation(body, tok);
+    const O defs;
+    const auto* kw = obj(body, "chat_template_kwargs");
+    chka(g((kw != nullptr) ? *kw : defs, "chat_template") == nullptr,
+         "Request-supplied chat_template is not supported by this server.");
     const auto tools = select_tools(std::move(chat.tools), supplied(body, "tool_choice"));
-    if (chat.continuation && chat.generation == false) {
-        throw std::invalid_argument("continue_final_message needs add_generation_prompt "
-                                    "to open the assistant turn.");
-    }
-    if (supplied(body, "input_ids") != nullptr) {
-        throw std::invalid_argument("Chat tokenization does not support input_ids.");
-    }
-    return render_chat_tokens(tokenizer, body, chat, kwargs, effort, tools, true);
+    chka(!(chat.cont && chat.gen == false),
+         "continue_final_message needs add_generation_prompt to open the assistant turn.");
+    chka(supplied(body, "input_ids") == nullptr, "Chat tokenization does not support input_ids.");
+    return render_chat(tok, body, chat, (kw != nullptr) ? *kw : defs, eff, tools, true);
 }
-
-std::vector<TokenId> tokenize_deepseek_chat(const Tokenizer& tokenizer,
-                                            const json::OrderedObject& body) {
-    if (supplied(body, "input_ids") != nullptr) {
-        throw std::invalid_argument("Chat tokenization does not support input_ids.");
+void append_prompt_list(const Tokenizer& tok, const A& txts, S& out, S& cnt) {
+    out += '[', cnt += '[';
+    for (const auto& it : txts) {
+        if (&it != &txts.front())
+            out += ',', cnt += ',';
+        const auto ids = tok.encode(it.string().value_or(""));
+        append_ids(out, ids), cnt += std::to_string(ids.size());
     }
-    validate_chat_generation(body, tokenizer);
-    const ChatTemplate renderer(tokenizer);
-    const auto media =
-        parse_chat_media(body, tokenizer.profile().has_image_understanding != 0, tokenizer);
-    const auto request = renderer.normalize(media ? media->chat : body);
-    const auto tools = renderer.select_tools(request);
-    std::vector<std::size_t> boundaries;
-    std::vector<SglangModelLiteralV1> literals;
-    const auto prompt =
-        renderer.render(request, ChatInput::http, &tools, &boundaries, nullptr, &literals);
-    auto ids = tokenizer.encode(prompt, boundaries, literals);
-    if (media) {
-        MediaPrompt prepared{{ids.begin(), ids.end()}, {}};
-        const auto expanded = expand_chat_media(prepared, media->parts, tokenizer);
-        return {expanded.begin(), expanded.end()};
-    }
-    if (std::ranges::find(ids, deepseek_v41::image_token_id) != ids.end()) {
-        throw std::invalid_argument("Image placeholders require inline image inputs");
-    }
-    return ids;
+    out += ']', cnt += ']';
 }
-
-int anthropic_count(const TokenizationReply& reply, const Tokenizer& tokenizer,
-                    std::string_view body) {
-    try {
-        if (body.empty())
-            throw std::invalid_argument("Field required");
-        const auto request = json::parse(body, python_request_json);
-        const auto converted =
-            anthropic_count_chat(request, tokenizer.profile().reasoning_enabled != 0);
-        ChatTokenization chat{{}, {}, std::nullopt, false};
-        chat.turns.reserve(converted.messages.size());
-        for (const auto& message : converted.messages) {
-            chat.turns.push_back(chat_turn(message));
-        }
-        const auto& options = converted.options;
-        const auto ids = render_chat_tokens(tokenizer, options, chat,
-                                            *object_option(options, "chat_template_kwargs"),
-                                            resolved_effort(options), converted.tools);
-        return reply.json("200 OK", "{\"input_tokens\":" + std::to_string(ids.size()) + '}');
-    } catch (const TokenizationRequestError& error) {
-        return reply.error(tokenization_bad_request, "invalid_request_error", error.what());
-    } catch (const json::ParseError&) {
-        return reply.error(tokenization_bad_request, "invalid_request_error",
-                           "Invalid JSON request body");
-    } catch (const std::invalid_argument& error) {
-        return reply.error(tokenization_bad_request, "invalid_request_error", error.what());
-    } catch (const std::exception& error) {
-        std::cerr << "Anthropic token count failed: " << error.what() << '\n';
-        return reply.error("500 Internal Server Error", "api_error", "Internal server error");
-    }
-}
-
-int tokenize(const TokenizationReply& reply, const Tokenizer& tokenizer,
-             const json::OrderedObject& body) {
-    const auto* prompt = supplied(body, "prompt");
-    const auto* messages = supplied(body, "messages");
-    if ((prompt == nullptr) == (messages == nullptr)) {
-        invalid_request("Exactly one of 'prompt' or 'messages' must be provided.");
-    }
-    const auto text = (prompt != nullptr) ? prompt->string() : std::nullopt;
-    const auto* texts = (prompt != nullptr) ? prompt->array() : nullptr;
-    if ((prompt != nullptr) && !text &&
-        ((texts == nullptr) || !std::all_of(texts->begin(), texts->end(), [](const auto& item) {
-             return item.string().has_value();
-         }))) {
-        invalid_request("Expected prompt to be a string or an array of strings");
-    }
-    boolean_option(json::get(body, "add_special_tokens"), "add_special_tokens");
-    const bool deepseek_chat =
-        messages != nullptr && view(tokenizer.profile().tool_call_parser) == "deepseek_v41";
-    auto chat = (messages != nullptr) && !deepseek_chat
-                    ? std::optional(read_chat_tokenization(body, *messages))
-                    : std::nullopt;
-    if (const auto* stream = json::get(body, "stream");
-        (stream != nullptr) && chat_truthy(*stream)) {
-        constexpr auto message = "OpenAIServingTokenize does not support streaming requests";
-        return reply.error("501 Not Implemented", "NotImplementedError", message);
-    }
-    std::string output = R"({"tokens":)";
-    std::string count;
-    if (texts != nullptr) {
-        output += '[';
-        count += '[';
-        for (const auto& item : *texts) {
-            if (&item != &texts->front()) {
-                output += ',';
-                count += ',';
-            }
-            const auto tokens = tokenizer.encode(item.string().value_or(""));
-            append_tokens(output, tokens);
-            count += std::to_string(tokens.size());
-        }
-        output += ']';
-        count += ']';
+int tokenize(const Reply& rep, const Tokenizer& tok, const O& body) {
+    const auto* pr = supplied(body, "prompt");
+    const auto* ms = supplied(body, "messages");
+    chk((pr == nullptr) != (ms == nullptr),
+        "Exactly one of 'prompt' or 'messages' must be provided.");
+    const auto txt = (pr != nullptr) ? pr->string() : std::nullopt;
+    const auto* txts = (pr != nullptr) ? pr->array() : nullptr;
+    chk((pr == nullptr) || txt ||
+            ((txts != nullptr) &&
+             std::ranges::all_of(*txts, [](const auto& v) { return v.string().has_value(); })),
+        "Expected prompt to be a string or an array of strings");
+    bopt(g(body, "add_special_tokens"), "add_special_tokens");
+    const bool ds = (ms != nullptr) && view(tok.profile().tool_call_parser) == "deepseek_v41";
+    auto chat = (ms != nullptr) && !ds ? std::optional(read_chat(body, *ms)) : std::nullopt;
+    if (const auto* s = g(body, "stream"); (s != nullptr) && chat_truthy(*s))
+        return rep.err("501 Not Implemented", "NotImplementedError",
+                       "OpenAIServingTokenize does not support streaming requests");
+    S out = R"({"tokens":)";
+    S cnt;
+    if (txts != nullptr) {
+        append_prompt_list(tok, *txts, out, cnt);
     } else {
-        std::vector<TokenId> tokens;
-        if (chat || deepseek_chat) {
+        Ids ids;
+        if (chat || ds) {
             try {
-                tokens = deepseek_chat ? tokenize_deepseek_chat(tokenizer, body)
-                                       : tokenize_chat(tokenizer, body, std::move(*chat));
-            } catch (const std::invalid_argument& error) {
-                return reply.error(tokenization_bad_request, "BadRequestError", error.what());
+                ids = ds ? tok_ds_chat(tok, body) : tok_std_chat(tok, body, *chat);
+            } catch (const IA& e) {
+                return rep.err(kBad, "BadRequestError", e.what());
             }
         } else {
-            tokens = tokenizer.encode(text.value_or(""));
+            ids = tok.encode(txt.value_or(""));
         }
-        append_tokens(output, tokens);
-        count = std::to_string(tokens.size());
+        append_ids(out, ids), cnt = std::to_string(ids.size());
     }
-    output += R"(,"count":)" + count;
-    output += R"(,"max_model_len":)" + std::to_string(tokenizer.context_limit()) + '}';
-    return reply.json("200 OK", output);
+    return rep.json("200 OK", out + R"(,"count":)" + cnt + R"(,"max_model_len":)" +
+                                  std::to_string(tok.context_limit()) + '}');
 }
-
-json::Value read_tokenize_body(std::string_view body) {
-    try {
-        return json::parse(body, json::ordered);
-    } catch (const json::NumberRangeError&) {
-        auto value = json::parse(body, chat_tokenization_json);
-        const auto* object = value.ordered_object();
-        if ((object == nullptr) || (supplied(*object, "messages") == nullptr) ||
-            (supplied(*object, "prompt") != nullptr)) {
-            throw;
-        }
-        return value;
+S scan_decimal_text(Sv s) {
+    const auto num = detail::scan_integer_text(s);
+    if (!num || num->digit_count > 4300)
+        throw ReqErr("Expected input_ids to be an array of integers");
+    if (num->digit_count == 0)
+        return "0";
+    S d;
+    d.reserve(num->digit_count + static_cast<std::size_t>(num->negative));
+    if (num->negative)
+        d += '-';
+    for (const char c : num->significant)
+        if (c != '_')
+            d += c;
+    return d;
+}
+TokenId checked_id(const V& v, std::optional<S>& inv, TokenId vocab) {
+    if (const auto u = v.unsigned_integer(); u && *u < vocab)
+        return static_cast<TokenId>(*u);
+    if (const auto b = v.boolean())
+        return static_cast<TokenId>(*b);
+    S d;
+    if (const auto i = v.signed_integer()) {
+        d = std::to_string(*i);
+    } else if (const auto u = v.unsigned_integer()) {
+        d = std::to_string(*u);
+    } else if (const auto* w = v.wide_integer()) {
+        d = w->digits;
+    } else if (const auto s = v.string()) {
+        d = scan_decimal_text(*s);
+    } else if (const auto n = v.number();
+               n && std::trunc(*n) == *n && *n > -0x1p63 && *n < 0x1p63) {
+        const auto i = static_cast<std::int64_t>(*n);
+        if (i >= 0 && static_cast<std::uint64_t>(i) < vocab)
+            return static_cast<TokenId>(i);
+        d = std::to_string(i);
+    } else {
+        bad_ids();
     }
+    TokenId id = 0;
+    if (const auto r = std::from_chars(d.data(), d.data() + d.size(), id);
+        r.ec == std::errc{} && r.ptr == d.data() + d.size() && id < vocab)
+        return id;
+    if (!inv)
+        inv = std::move(d);
+    return 0;
 }
-
-int respond_native(const TokenizationReply& reply, const Tokenizer& tokenizer, bool encode,
-                   std::string_view body) {
+int detokenize(const Reply& rep, const Tokenizer& tok, const json::Object& body) {
+    const auto* ts = json::get(body, "tokens");
+    const auto* vs = (ts != nullptr) ? ts->array() : nullptr;
+    if (vs == nullptr)
+        bad_ids();
+    const bool skip = bopt(json::get(body, "skip_special_tokens"), "skip_special_tokens");
+    if (vs->empty())
+        return rep.json("200 OK", R"({"text":""})");
+    const bool nest = vs->front().array() != nullptr;
+    std::optional<S> inv;
+    const auto vocab = tok.vocab_size();
+    std::vector<Ids> items;
+    auto const rd = [&](const A& a) {
+        Ids ids;
+        ids.reserve(a.size());
+        for (const auto& x : a)
+            ids.push_back(checked_id(x, inv, vocab));
+        return ids;
+    };
+    if (nest) {
+        items.reserve(vs->size());
+        for (const auto& x : *vs)
+            (x.array() != nullptr) ? items.push_back(rd(*x.array())) : bad_ids();
+    } else {
+        items.push_back(rd(*vs));
+    }
+    if (inv)
+        return rep.err(kBad, "BadRequestError",
+                       "Invalid input: token id " + *inv +
+                           " is out of vocabulary; valid range is [0, " + std::to_string(vocab) +
+                           ").");
+    S out = nest ? R"({"text":[)" : R"({"text":)";
+    for (const auto& ids : items) {
+        if (&ids != &items.front())
+            out += ',';
+        Utf8Stream u8;
+        S t;
+        for (const auto id : ids)
+            t += u8.push(tok.piece(id, skip));
+        json::append_quoted(out, t + u8.finish());
+    }
+    return rep.json("200 OK", out + (nest ? "]}" : "}"));
+}
+int respond_native(const Reply& rep, const Tokenizer& tok, bool enc, Sv body) {
     try {
-        const auto value = encode ? read_tokenize_body(body) : json::parse(body, completion_json);
-        if (encode) {
-            const auto* ordered = value.ordered_object();
-            if (ordered == nullptr)
-                invalid_request("Expected a JSON request object");
-            if (const auto* model = json::get(*ordered, "model");
-                model != nullptr && !model->string()) {
-                invalid_request("model must be a string");
+        if (enc) {
+            V val;
+            try {
+                val = json::parse(body, json::ordered);
+            } catch (const json::NumberRangeError&) {
+                val = json::parse(body, kChatJson);
+                const auto* o = val.ordered_object();
+                if ((o == nullptr) || (supplied(*o, "messages") == nullptr) ||
+                    (supplied(*o, "prompt") != nullptr))
+                    throw;
             }
-            return tokenize(reply, tokenizer, *ordered);
+            const auto* o = val.ordered_object();
+            chk(o != nullptr, "Expected a JSON request object");
+            if (const auto* m = g(*o, "model"))
+                chk(m->string().has_value(), "model must be a string");
+            return tokenize(rep, tok, *o);
         }
-        const auto* object = value.object();
-        if (object == nullptr)
-            invalid_request("Expected a JSON request object");
-        if (const auto* model = json::get(*object, "model"); model != nullptr && !model->string()) {
-            invalid_request("model must be a string");
-        }
-        return detokenize(reply, tokenizer, *object);
-    } catch (const TokenizationRequestError& error) {
-        return reply.error(tokenization_bad_request, "Bad Request", error.what());
+        const auto val = json::parse(body, completion_json);
+        const auto* o = val.object();
+        chk(o != nullptr, "Expected a JSON request object");
+        if (const auto* m = json::get(*o, "model"))
+            chk(m->string().has_value(), "model must be a string");
+        return detokenize(rep, tok, *o);
+    } catch (const ReqErr& e) {
+        return rep.err(kBad, "Bad Request", e.what());
     } catch (const json::ParseError&) {
-        return reply.error(tokenization_bad_request, "Bad Request", "Invalid JSON request body");
-    } catch (const std::exception& error) {
-        std::cerr << "Tokenization request failed: " << error.what() << '\n';
-        return reply.error("500 Internal Server Error", "InternalServerError",
-                           "Checkpoint tokenization failed");
+        return rep.err(kBad, "Bad Request", "Invalid JSON request body");
+    } catch (const std::exception& e) {
+        return std::cerr << "Tokenization request failed: " << e.what() << '\n',
+               rep.err("500 Internal Server Error", "InternalServerError",
+                       "Checkpoint tokenization failed");
     }
 }
-
-const void* model_instance(const void* context) noexcept {
-    const auto& tokenizer = *static_cast<const Tokenizer*>(context);
-    const auto identify = tokenizer.api().instance_identity;
-    return identify == nullptr ? nullptr : identify(tokenizer.context());
-}
-
-int respond(const void* context, int32_t route, SglangStringV1 body, SglangTokenizationSinkV1 sink,
-            void* sink_context) noexcept {
-    if (context == nullptr || sink == nullptr || (body.data == nullptr && body.size != 0)) {
-        return 1;
-    }
-    const auto& tokenizer = *static_cast<const Tokenizer*>(context);
-    const TokenizationReply reply{sink, sink_context};
+int anthropic_count(const Reply& rep, const Tokenizer& tok, Sv body) {
     try {
-        switch (route) {
-        case SGLANG_API_TOKENIZE:
-        case SGLANG_API_DETOKENIZE:
-            return respond_native(reply, tokenizer, route == SGLANG_API_TOKENIZE, view(body));
-        case SGLANG_API_ANTHROPIC_COUNT:
-            return anthropic_count(reply, tokenizer, view(body));
-        default:
-            return 1;
-        }
+        chka(!body.empty(), "Field required");
+        const auto conv = anthropic_count_chat(json::parse(body, python_request_json),
+                                               tok.profile().reasoning_enabled != 0);
+        ChatTok chat;
+        chat.turns.reserve(conv.messages.size());
+        for (const auto& m : conv.messages)
+            chat.turns.push_back(chat_turn(m));
+        const auto ids =
+            render_chat(tok, conv.options, chat, *obj(conv.options, "chat_template_kwargs"),
+                        resolved_eff(conv.options), conv.tools);
+        return rep.json("200 OK", "{\"input_tokens\":" + std::to_string(ids.size()) + '}');
+    } catch (const ReqErr& e) {
+        return rep.err(kBad, "invalid_request_error", e.what());
+    } catch (const json::ParseError&) {
+        return rep.err(kBad, "invalid_request_error", "Invalid JSON request body");
+    } catch (const IA& e) {
+        return rep.err(kBad, "invalid_request_error", e.what());
+    } catch (const std::exception& e) {
+        return std::cerr << "Anthropic token count failed: " << e.what() << '\n',
+               rep.err("500 Internal Server Error", "api_error", "Internal server error");
+    }
+}
+constexpr auto fail = [](SglangErrorV1* err, Sv msg) noexcept {
+    if (err) {
+        const auto n = std::min(msg.size(), sizeof(err->message) - 1);
+        std::memcpy(err->message, msg.data(), n), err->message[n] = '\0';
+    }
+    return 1;
+};
+constexpr auto model_inst = [](const void* ctx) noexcept -> const void* {
+    const auto& tok = *static_cast<const Tokenizer*>(ctx);
+    return tok.api().instance_identity ? tok.api().instance_identity(tok.context()) : nullptr;
+};
+int handle_route(const void* ctx, int32_t route, SglangStringV1 body, SglangTokenizationSinkV1 sink,
+                 void* sctx) noexcept {
+    if ((ctx == nullptr) || (sink == nullptr) || ((body.data == nullptr) && body.size != 0))
+        return 1;
+    const auto& tok = *static_cast<const Tokenizer*>(ctx);
+    const Reply rep{
+        [sink, sctx](Sv st, Sv b, Sv ty, Sv m) { return send_r(sink, sctx, st, b, ty, m); },
+    };
+    try {
+        if (route == SGLANG_API_TOKENIZE || route == SGLANG_API_DETOKENIZE)
+            return respond_native(rep, tok, route == SGLANG_API_TOKENIZE, view(body));
+        if (route == SGLANG_API_ANTHROPIC_COUNT)
+            return anthropic_count(rep, tok, view(body));
+        return 1;
     } catch (...) {
         return 1;
     }
 }
-}
-
-const SglangApiTokenizationV1 tokenizer_api{
-    sizeof(SglangApiTokenizationV1),
-    model_instance,
-    respond,
+constexpr SglangApiTokenizationV1 kApi(sizeof(SglangApiTokenizationV1), model_inst, handle_route);
+constexpr SglangCapabilitySpecV1 kCaps[]{
+    {SGLANG_API_TOKENIZATION_CAPABILITY, SGLANG_API_TOKENIZATION_VERSION},
 };
-
+constexpr SglangDependencyV1 kDeps[]{{SGLANG_MODEL_CAPABILITY, "^1.0.0"}};
+constexpr SglangPluginV1 kPlugin(
+    SGLANG_PLUGIN_ABI_V1, sizeof(SglangPluginV1), "api-tokenization", "1.0.0", kCaps,
+    std::size(kCaps), kDeps, std::size(kDeps),
+    [](const SglangHostV1* h, [[maybe_unused]] const SglangPluginArgsV1* a, void** inst,
+       SglangErrorV1* err) noexcept {
+        *inst = nullptr;
+        try {
+            SglangCapabilityV1 model{};
+            if (h->resolve(h->context, SGLANG_MODEL_CAPABILITY, &model, err) != 0)
+                return 1;
+            auto tok = std::make_unique<Tokenizer>(model);
+            chka(model_inst(tok.get()) != nullptr, "Missing tokenization model instance identity");
+            return *inst = tok.release(), 0;
+        } catch (const std::exception& e) {
+            return fail(err, e.what());
+        } catch (...) {
+            return fail(err, "Unknown tokenization error");
+        }
+    },
+    [](void* inst, SglangErrorV1* err) noexcept {
+        return inst ? (delete static_cast<Tokenizer*>(inst), 0)
+                    : fail(err, "Missing tokenization instance");
+    },
+    [](void* inst, const char* name, SglangCapabilityV1* cap, SglangErrorV1* err) noexcept {
+        if (Sv(name) == SGLANG_API_TOKENIZATION_CAPABILITY)
+            return *cap = {&kApi, inst}, 0;
+        return fail(err, "Unknown tokenization capability");
+    },
+    nullptr, nullptr);
+}
+}
+extern "C" const SglangPluginV1* sglang_plugin_v1() {
+    return &sglang::server::kPlugin;
 }

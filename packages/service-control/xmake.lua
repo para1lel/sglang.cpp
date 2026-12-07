@@ -13,5 +13,4 @@ local function service_provider(target_name, version)
         add_files("src/service_control.cpp")
     target_end()
 end
-
 service_provider("sglang-service-control", "1.0.0")

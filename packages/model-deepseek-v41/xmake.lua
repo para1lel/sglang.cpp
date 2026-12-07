@@ -10,7 +10,6 @@ target("sglang_deepseek_v41_kernels")
     else
         add_packages("sglang-cutlass-headers")
     end
-    add_packages("sglang-deepgemm-index-headers")
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
                     "../parallel-runtime/include", "../sequence-cache/include",
                     "../ops-deepseek-v41/include", "../execution-cuda/include",

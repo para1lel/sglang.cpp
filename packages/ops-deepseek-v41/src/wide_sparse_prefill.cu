@@ -8,223 +8,247 @@
 #include <bit>
 namespace sglang::deepseek_v41 {
 namespace {
-constexpr int channels = 512;
-constexpr int threads = 128;
-constexpr int32_t prefill_window = 128;
-constexpr int32_t prefill_top_k = max_index_topk + prefill_window;
-constexpr float fast_prefill_scale = 0.04419417382415922F;
+constexpr int kCh = 512, kT = 128, kGroups = kCh / 8, kRpb = kT / kGroups;
+constexpr int32_t kWin = 128, kTop = max_index_topk + kWin, kLaneRows = 6, kLaneRecs = 136;
+constexpr int32_t kWinTile = 4, kWinBlks = kLaneRecs / kWinTile;
+constexpr float kFastScale = 0.04419417382415922F;
+using u8 = uint8_t;
 using Word = uint32_t;
-__device__ uintptr_t resolve_swa(CacheView cache, QuerySpan span, int offset) {
-    const int pos = span.swa_first + offset;
-    if (pos >= span.swa_end)
+using ull = unsigned long long;
+using i32t = int32_t;
+using i64t = int64_t;
+using PBatch = SglangDeepSeekV41PrefillBatchV1;
+using PCache = SglangDeepSeekV41PrefillCacheV1;
+using RBatch = SglangDeepSeekV41RetainedBatchV1;
+template <class T> __host__ __device__ constexpr i32t i32(T v) {
+    return static_cast<i32t>(v);
+}
+template <class T> __host__ __device__ constexpr i64t i64(T v) {
+    return static_cast<i64t>(v);
+}
+template <class T> __host__ __device__ constexpr size_t sz(T v) {
+    return static_cast<size_t>(v);
+}
+struct FastScratch {
+    i32t *indices, *lengths;
+};
+struct RetScratch {
+    u8* win_rec;
+    i32t *win_ids, *glob_ids;
+};
+__device__ uintptr_t resolve_swa(CacheView c, QuerySpan s, int off) {
+    const int pos = s.swa_first + off;
+    const bool chunk = pos >= s.swa_chunk_first;
+    if (pos >= s.swa_end || (!chunk && s.swa_ring_rows <= 0))
         return 0;
-    const bool chunk = pos >= span.swa_chunk_first;
-    if (!chunk && span.swa_ring_rows <= 0)
-        return 0;
-    const int64_t phys = chunk ? span.swa_chunk_base + pos - span.swa_chunk_first
-                               : span.swa_ring_base + (pos % span.swa_ring_rows);
-    const auto* src = chunk ? cache.swa_chunk : cache.swa_ring;
+    const i64t phys = chunk ? s.swa_chunk_base + pos - s.swa_chunk_first
+                            : s.swa_ring_base + (pos % s.swa_ring_rows);
+    const auto* src = chunk ? c.swa_chunk : c.swa_ring;
     return phys >= 0 && src != nullptr ? reinterpret_cast<uintptr_t>(src + (phys * swa_row_bytes))
                                        : 0;
 }
-__device__ uintptr_t resolve_global(CacheView cache, int pages, QuerySpan span, int logical) {
-    if (logical < 0 || logical >= span.global_visible)
+__device__ uintptr_t resolve_global(CacheView c, int pages, QuerySpan s, int idx) {
+    if (idx < 0 || idx >= s.global_visible)
         return 0;
-    const int page = cache.pages[span.page_offset + (logical / cache.page_rows)];
-    if (page < 0 || page >= pages)
+    const int p = c.pages[s.page_offset + (idx / c.page_rows)];
+    if (p < 0 || p >= pages)
         return 0;
-    const int64_t phys =
-        (static_cast<int64_t>(page) * cache.page_rows) + (logical % cache.page_rows);
-    return reinterpret_cast<uintptr_t>(cache.global + (phys * global_row_bytes)) | uintptr_t{1};
+    const i64t phys = (i64(p) * c.page_rows) + (idx % c.page_rows);
+    return reinterpret_cast<uintptr_t>(c.global + (phys * global_row_bytes)) | uintptr_t{1};
 }
-struct ScaledFp4 {
-    unsigned char data;
-    Word scale;
-};
-struct ScaledFp8 {
-    uint16_t data;
-    uint16_t scale;
-};
-struct EncodedRecord {
-    uintptr_t bits;
-};
-__device__ Word unpack_fp4(ScaledFp4 item) {
-    const auto bits = __nv_cvt_fp4x2_to_bf162raw(item.data, __NV_E2M1);
-    Word out{};
-    asm("mul.rn.bf16x2 %0, %1, %2;"
-        : "=r"(out)
-        : "r"(static_cast<Word>(bits.x) | (static_cast<Word>(bits.y) << 16)), "r"(item.scale));
-    return out;
-}
-__device__ Word unpack_fp8(ScaledFp8 item) {
-    Word out{};
-    asm("cvt.rn.scaled::n2::ue8m0.bf16x2.e4m3x2 %0, %1, %2;"
-        : "=r"(out)
-        : "h"(item.data), "h"(item.scale));
-    return out;
-}
-__device__ uint4 load_record(EncodedRecord encoded, int group) {
-    const auto* rec = reinterpret_cast<const uint8_t*>(encoded.bits & ~uintptr_t{1});
-    if (rec == nullptr) {
+__device__ uint4 load_record(const u8* rec, bool global, int g) {
+    if (rec == nullptr)
         return {};
-    }
-    if ((encoded.bits & 1) != 0) {
-        const auto bits = reinterpret_cast<const uint32_t*>(rec)[group];
-        const uint16_t sp = static_cast<uint16_t>(rec[(channels / 2) + (group / 2)]) * 257;
-        Word scale{};
-        asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(scale) : "h"(sp));
-        return {
-            unpack_fp4({static_cast<uint8_t>(bits), scale}),
-            unpack_fp4({static_cast<uint8_t>(bits >> 8), scale}),
-            unpack_fp4({static_cast<uint8_t>(bits >> 16), scale}),
-            unpack_fp4({static_cast<uint8_t>(bits >> 24), scale}),
+    if (global) {
+        const auto bits = reinterpret_cast<const Word*>(rec)[g];
+        Word sc{};
+        asm("cvt.rn.bf16x2.e4m3x2 %0, %1;"
+            : "=r"(sc)
+            : "h"(static_cast<uint16_t>(rec[(kCh / 2) + (g / 2)] * 257U)));
+        const auto u4 = [sc](Word d) {
+            const auto b = __nv_cvt_fp4x2_to_bf162raw(static_cast<u8>(d), __NV_E2M1);
+            Word o{};
+            asm("mul.rn.bf16x2 %0, %1, %2;"
+                : "=r"(o)
+                : "r"(Word{b.x} | (Word{b.y} << 16)), "r"(sc));
+            return o;
         };
+        return {u4(bits), u4(bits >> 8U), u4(bits >> 16U), u4(bits >> 24U)};
     }
-    const auto bits = reinterpret_cast<const uint2*>(rec)[group];
-    const auto scale = static_cast<uint16_t>(rec[channels + (group / 4)] * 257U);
-    return {
-        unpack_fp8({static_cast<uint16_t>(bits.x), scale}),
-        unpack_fp8({static_cast<uint16_t>(bits.x >> 16), scale}),
-        unpack_fp8({static_cast<uint16_t>(bits.y), scale}),
-        unpack_fp8({static_cast<uint16_t>(bits.y >> 16), scale}),
+    const auto bits = reinterpret_cast<const uint64_t*>(rec)[g];
+    const auto sc = static_cast<uint16_t>(rec[kCh + (g / 4)] * 257U);
+    const auto u8x = [sc](uint64_t d) {
+        Word o{};
+        asm("cvt.rn.scaled::n2::ue8m0.bf16x2.e4m3x2 %0, %1, %2;"
+            : "=r"(o)
+            : "h"(static_cast<uint16_t>(d)), "h"(sc));
+        return o;
     };
+    return {u8x(bits), u8x(bits >> 16U), u8x(bits >> 32U), u8x(bits >> 48U)};
 }
-struct FastPrefillScratch {
-    int32_t* indices;
-    int32_t* lengths;
-};
-size_t padded_rows(int32_t rows) noexcept {
-    return ((static_cast<size_t>(rows) + 3) / 4) * 4;
+size_t padded_rows(i32t rows) noexcept {
+    return ((sz(rows) + 3) / 4) * 4;
 }
-FastPrefillScratch scratch_at(void* ws, int32_t rows) noexcept {
-    auto* indices = static_cast<int32_t*>(ws);
-    return {indices, indices + (padded_rows(rows) * prefill_top_k)};
+FastScratch scratch_at(void* ws, i32t rows) noexcept {
+    auto* idx = static_cast<i32t*>(ws);
+    return {idx, idx + (padded_rows(rows) * kTop)};
 }
-__global__ void prepare_prefill(SglangDeepSeekV41PrefillBatchV1 batch, FastPrefillScratch scratch) {
-    const auto row = static_cast<int32_t>(blockIdx.x);
-    const auto span = batch.spans[row];
-    const auto window = span.swa_end - span.swa_first;
-    const bool valid = span.global_visible >= 0 && span.global_visible <= batch.global_rows &&
-                       span.swa_first >= batch.window_first && window >= 0 &&
-                       window <= prefill_window &&
-                       span.swa_end - batch.window_first <= batch.kv_rows - batch.global_rows;
-    const auto top = valid ? min(batch.top_k, span.global_visible) : 0;
-    const auto count = valid ? top + window : 0;
-    auto* indices = scratch.indices + (static_cast<size_t>(row) * prefill_top_k);
-    const auto* selected = batch.selected + (static_cast<size_t>(row) * batch.top_k);
-    const auto thread = static_cast<int32_t>(threadIdx.x);
-    for (int32_t i = thread; i < top; i += threads) {
-        const auto key = selected[i];
-        indices[i] = resolve_global(batch.source, batch.physical_pages, span, key) != 0 ? key : -1;
-    }
-    for (int32_t i = thread; i < count - top; i += threads) {
-        const auto logical = batch.global_rows + (span.swa_first - batch.window_first) + i;
-        indices[top + i] = resolve_swa(batch.source, span, i) != 0 ? logical : -1;
-    }
-    if (thread == 0)
-        scratch.lengths[row] = count;
+__global__ void prepare_prefill(PBatch b, FastScratch s) {
+    const auto row = i32(blockIdx.x);
+    const auto sp = b.spans[row];
+    const auto win = sp.swa_end - sp.swa_first;
+    const bool ok = sp.global_visible >= 0 && sp.global_visible <= b.global_rows &&
+                    sp.swa_first >= b.window_first && win >= 0 && win <= kWin &&
+                    sp.swa_end - b.window_first <= b.kv_rows - b.global_rows;
+    const auto top = ok ? min(b.top_k, sp.global_visible) : 0;
+    const auto cnt = ok ? top + win : 0;
+    auto* idx = s.indices + (sz(row) * kTop);
+    const auto* sel = b.selected + (sz(row) * b.top_k);
+    const auto t = i32(threadIdx.x);
+    for (i32t i = t; i < top; i += kT)
+        idx[i] = resolve_global(b.source, b.physical_pages, sp, sel[i]) != 0 ? sel[i] : -1;
+    for (i32t i = t; i < cnt - top; i += kT)
+        idx[top + i] = resolve_swa(b.source, sp, i) != 0
+                           ? b.global_rows + (sp.swa_first - b.window_first) + i
+                           : -1;
+    if (t == 0)
+        s.lengths[row] = cnt;
 }
-__device__ int32_t compact_index(uintptr_t record, unsigned long long* addresses, unsigned mask) {
-    if (record == 0)
+__device__ i32t compact_index(uintptr_t rec, ull* addrs, unsigned mask) {
+    if (rec == 0)
         return -1;
-    const auto key = static_cast<unsigned long long>(record);
-    auto hash = static_cast<unsigned>((record >> 4) ^ (record >> 32) ^ (record & 1U));
-    hash ^= hash >> 16;
-    hash *= 0x7feb352dU;
-    hash ^= hash >> 15;
-    for (unsigned slot = hash & mask;; slot = (slot + 1) & mask) {
-        const auto prev = atomicCAS(addresses + slot, 0ULL, key);
+    const auto key = static_cast<ull>(rec);
+    auto h = static_cast<unsigned>((rec >> 4) ^ (rec >> 32) ^ (rec & 1U));
+    h = (h ^ (h >> 16)) * 0x7feb352dU, h ^= h >> 15;
+    for (unsigned slot = h & mask;; slot = (slot + 1) & mask) {
+        const auto prev = atomicCAS(addrs + slot, 0ULL, key);
         if (prev == 0 || prev == key)
-            return static_cast<int32_t>(slot);
+            return i32(slot);
     }
 }
-__global__ void prepare_compact_prefill(SglangDeepSeekV41PrefillBatchV1 batch,
-                                        SglangDeepSeekV41PrefillCacheV1 cache,
-                                        FastPrefillScratch scratch, unsigned long long* addresses,
+__global__ void prepare_compact_prefill(PBatch b, PCache c, FastScratch s, ull* addrs,
                                         unsigned mask) {
-    const auto row = static_cast<int32_t>(blockIdx.x);
-    const auto thread = static_cast<int32_t>(threadIdx.x);
-    const auto span = batch.spans[row];
-    const auto top = min(batch.top_k, max(0, span.global_visible));
-    const auto window =
-        span.swa_first >= 0 && span.swa_chunk_first >= 0 && span.swa_end >= span.swa_first
-            ? min(span.swa_end - span.swa_first, prefill_window)
-            : 0;
-    const auto count = top + window;
-    auto* indices = scratch.indices + (static_cast<size_t>(row) * prefill_top_k);
-    const auto* selected = batch.selected + (static_cast<size_t>(row) * batch.top_k);
-    for (auto i = thread; i < prefill_top_k; i += threads) {
+    const auto row = i32(blockIdx.x);
+    const auto t = i32(threadIdx.x);
+    const auto sp = b.spans[row];
+    const auto top = min(b.top_k, max(0, sp.global_visible));
+    const auto win = sp.swa_first >= 0 && sp.swa_chunk_first >= 0 && sp.swa_end >= sp.swa_first
+                         ? min(sp.swa_end - sp.swa_first, kWin)
+                         : 0;
+    const auto cnt = top + win;
+    auto* idx = s.indices + (sz(row) * kTop);
+    const auto* sel = b.selected + (sz(row) * b.top_k);
+    for (auto i = t; i < kTop; i += kT) {
         uintptr_t rec = 0;
         if (i < top) {
-            const int32_t k = selected[i];
-            if (k >= 0 && k < span.global_visible && span.page_offset >= 0 &&
-                span.page_offset < cache.page_table_rows &&
-                k / cache.source.page_rows < cache.page_table_rows - span.page_offset) {
-                rec = resolve_global(cache.source, cache.physical_pages, span, k);
-            }
-        } else if (i < count) {
-            const int32_t off = i - top;
-            const int32_t pos = span.swa_first + off;
-            const bool ok = pos >= span.swa_chunk_first
-                                ? (span.swa_chunk_base >= 0 &&
-                                   span.swa_chunk_base < static_cast<int64_t>(cache.chunk_rows) -
-                                                             (pos - span.swa_chunk_first))
-                                : (span.swa_ring_rows > 0 && span.swa_ring_base >= 0 &&
-                                   span.swa_ring_base <=
-                                       static_cast<int64_t>(cache.ring_rows) - span.swa_ring_rows);
-            rec = ok ? resolve_swa(cache.source, span, off) : 0;
+            const i32t k = sel[i];
+            if (k >= 0 && k < sp.global_visible && sp.page_offset >= 0 &&
+                sp.page_offset < c.page_table_rows &&
+                k / c.source.page_rows < c.page_table_rows - sp.page_offset)
+                rec = resolve_global(c.source, c.physical_pages, sp, k);
+        } else if (i < cnt) {
+            const i32t off = i - top;
+            const i32t pos = sp.swa_first + off;
+            const bool ok =
+                pos >= sp.swa_chunk_first
+                    ? (sp.swa_chunk_base >= 0 &&
+                       sp.swa_chunk_base < i64(c.chunk_rows) - (pos - sp.swa_chunk_first))
+                    : (sp.swa_ring_rows > 0 && sp.swa_ring_base >= 0 &&
+                       sp.swa_ring_base <= i64(c.ring_rows) - sp.swa_ring_rows);
+            rec = ok ? resolve_swa(c.source, sp, off) : 0;
         }
-        indices[i] = compact_index(rec, addresses, mask);
+        idx[i] = compact_index(rec, addrs, mask);
     }
-    if (thread == 0)
-        scratch.lengths[row] = count;
+    if (t == 0)
+        s.lengths[row] = cnt;
 }
-__global__ void gather_compact_prefill(const unsigned long long* addresses, uint4* kv, int slots) {
-    constexpr int groups = channels / 8;
-    constexpr int rpb = threads / groups;
-    const auto t = static_cast<int>(threadIdx.x);
-    const auto g = t % groups;
-    const auto stride = static_cast<int>(gridDim.x) * rpb;
-    for (auto row = (static_cast<int>(blockIdx.x) * rpb) + (t / groups); row < slots;
-         row += stride) {
-        if (const auto rec = static_cast<uintptr_t>(addresses[row]); rec != 0)
-            kv[(row * groups) + g] = load_record({rec}, g);
-    }
+__global__ void gather_compact_prefill(const ull* addrs, uint4* kv, int slots) {
+    const auto t = i32(threadIdx.x);
+    const auto g = t % kGroups;
+    for (auto row = (i32(blockIdx.x) * kRpb) + (t / kGroups); row < slots;
+         row += i32(gridDim.x) * kRpb)
+        if (const auto r = static_cast<uintptr_t>(addrs[row]); r != 0)
+            kv[(row * kGroups) + g] =
+                load_record(reinterpret_cast<const u8*>(r & ~uintptr_t{1}), (r & 1) != 0, g);
 }
-__global__ void gather_prefill(SglangDeepSeekV41PrefillCacheV1 cache, uint4* output, int32_t rows) {
-    constexpr int groups = channels / 8;
-    constexpr int rpb = threads / groups;
-    const auto t = static_cast<int>(threadIdx.x);
-    const int row = (static_cast<int>(blockIdx.x) * rpb) + (t / groups);
+__global__ void gather_prefill(PCache c, uint4* out, i32t rows) {
+    const auto t = i32(threadIdx.x);
+    const int row = (i32(blockIdx.x) * kRpb) + (t / kGroups);
     if (row >= rows)
         return;
-    auto win = cache.first;
-    win.swa_end = cache.window_end;
-    const auto rec = row < cache.global_rows
-                         ? resolve_global(cache.source, cache.physical_pages, win, row)
-                         : resolve_swa(cache.source, win, row - cache.global_rows);
-    output[(row * groups) + (t % groups)] = load_record({rec}, t % groups);
+    auto win = c.first;
+    win.swa_end = c.window_end;
+    const auto r = row < c.global_rows ? resolve_global(c.source, c.physical_pages, win, row)
+                                       : resolve_swa(c.source, win, row - c.global_rows);
+    out[(row * kGroups) + (t % kGroups)] =
+        load_record(reinterpret_cast<const u8*>(r & ~uintptr_t{1}), (r & 1) != 0, t % kGroups);
 }
-int32_t compact_slots(int32_t rows, int32_t top_k) noexcept {
-    return static_cast<int32_t>(
-        std::bit_ceil(static_cast<unsigned>(((rows * (top_k + prefill_window) * 5) + 3) / 4)));
+i32t compact_slots(i32t rows, i32t top_k) noexcept {
+    return i32(std::bit_ceil(static_cast<unsigned>(((rows * (top_k + kWin) * 5) + 3) / 4)));
 }
-cudaError_t launch_fast(SglangDeepSeekV41PrefillBatchV1 b, FastPrefillScratch s,
-                        cudaStream_t stream) {
-    return launch_mega_prefill({
-        b.query,
-        b.kv,
-        s.indices,
-        s.lengths,
-        b.sink,
-        b.rotary,
-        b.output.values,
-        reinterpret_cast<uint32_t*>(b.output.scales),
-        b.rows,
-        b.kv_rows,
-        prefill_top_k,
-        stream,
-    });
+bool retained_ok(i32t r) noexcept {
+    return r == 6 || r == 12 || r == 48 || r == 64 || r == 72 || r == 96;
+}
+RetScratch ret_scratch(void* ws, i32t rows) noexcept {
+    auto* base = static_cast<u8*>(ws);
+    auto* wids = reinterpret_cast<i32t*>(
+        base + (sz((rows + kLaneRows - 1) / kLaneRows) * kLaneRecs * swa_row_bytes));
+    return {base, wids, wids + (sz(rows) * kWin)};
+}
+__device__ i32t res_ret_global(const RBatch& b, QuerySpan sp, i64t id) {
+    const i32t idx = b.selected[id];
+    const auto& c = b.plan.cache;
+    if (idx < 0 || idx >= sp.global_visible)
+        return -1;
+    const i32t p = c.pages[sp.page_offset + (idx / c.page_rows)];
+    return p >= 0 && p < b.physical_pages ? (p * c.page_rows) + (idx % c.page_rows) : -1;
+}
+__device__ void prep_ret_row(const RBatch& b, RetScratch s, i32t blk) {
+    const auto t = i32(threadIdx.x);
+    const auto sp = b.spans[blk];
+    const bool act = sp.attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
+    for (i32t k = t; k < max_index_topk; k += 256) {
+        const auto id = (i64(blk) * max_index_topk) + k;
+        s.glob_ids[id] = act ? res_ret_global(b, sp, id) : -1;
+    }
+    if (t >= kWin)
+        return;
+    i32t w = -1;
+    if (act) {
+        const i32t lane = blk / kLaneRows;
+        const i32t pos = sp.swa_first + t;
+        const i32t slot = pos - b.spans[i64(lane) * kLaneRows].swa_first;
+        if (pos < sp.swa_end && slot >= 0 && slot < kLaneRecs)
+            w = (lane * kLaneRecs) + slot;
+    }
+    s.win_ids[(i64(blk) * kWin) + t] = w;
+}
+__global__ void prepare_retained(RBatch b, RetScratch s) {
+    const auto blk = i32(blockIdx.x);
+    const auto t = i32(threadIdx.x);
+    const auto rows = b.plan.rows;
+    if (blk < rows) {
+        prep_ret_row(b, s, blk);
+        return;
+    }
+    const i32t wb = blk - rows;
+    const i32t lane = wb / kWinBlks;
+    const i32t first_row = lane * kLaneRows;
+    const auto first = b.spans[first_row];
+    constexpr i32t vpr = swa_row_bytes / sizeof(uint4);
+    if (first.attention_phase != SGLANG_DEEPSEEK_V41_ATTENTION_DECODE || t >= vpr * kWinTile)
+        return;
+    const i32t slot = ((wb % kWinBlks) * kWinTile) + (t / vpr);
+    const i32t pos = first.swa_first + slot;
+    if (pos >= b.spans[min(first_row + kLaneRows, rows) - 1].swa_end)
+        return;
+    const bool ring = pos < first.swa_chunk_first;
+    const u8* src = ring ? b.plan.cache.swa_ring : b.plan.cache.swa_chunk;
+    const i64t rec = ring ? first.swa_ring_base + (pos % first.swa_ring_rows)
+                          : first.swa_chunk_base + pos - first.swa_chunk_first;
+    const i64t dst = (i64(lane) * kLaneRecs) + slot;
+    reinterpret_cast<uint4*>(s.win_rec)[(dst * vpr) + (t % vpr)] =
+        reinterpret_cast<const uint4*>(src)[(rec * vpr) + (t % vpr)];
 }
 }
 int32_t fused_sparse_prefill_shared_kv_limit() {
@@ -233,67 +257,82 @@ int32_t fused_sparse_prefill_shared_kv_limit() {
 cudaError_t gather_sparse_prefill(SglangDeepSeekV41PrefillCacheV1 cache, void* kv,
                                   cudaStream_t stream) {
     const auto& f = cache.first;
-    const int win_rows = cache.window_end - f.swa_first;
-    const int rows = cache.global_rows + win_rows;
+    const int rows = cache.global_rows + (cache.window_end - f.swa_first);
     if (kv == nullptr || f.swa_first < 0 || cache.window_end < f.swa_first ||
         f.swa_chunk_first < 0 || cache.global_rows < 0 || rows <= 0 ||
-        rows > fused_sparse_prefill_shared_kv_limit()) {
+        rows > fused_sparse_prefill_shared_kv_limit())
         return cudaErrorInvalidValue;
-    }
     cache.first.global_visible = cache.global_rows;
-    constexpr int rpb = threads / (channels / 8);
-    gather_prefill<<<(rows + rpb - 1) / rpb, threads, 0, stream>>>(cache, static_cast<uint4*>(kv),
-                                                                   rows);
+    gather_prefill<<<(rows + kRpb - 1) / kRpb, kT, 0, stream>>>(cache, static_cast<uint4*>(kv),
+                                                                rows);
     return cudaGetLastError();
 }
 size_t fast_sparse_prefill_workspace(int32_t rows) {
-    return rows > 0 && rows <= 1024 ? padded_rows(rows) * (prefill_top_k + 1) * sizeof(int32_t) : 0;
+    return rows > 0 && rows <= 1024 ? padded_rows(rows) * (kTop + 1) * sizeof(int32_t) : 0;
 }
 cudaError_t fast_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch, void* workspace,
                                 cudaStream_t stream) {
-    if (fast_sparse_prefill_workspace(batch.rows) == 0 || batch.scale != fast_prefill_scale ||
+    if (fast_sparse_prefill_workspace(batch.rows) == 0 || batch.scale != kFastScale ||
         batch.kv_rows <= 0 || batch.top_k <= 0 || batch.top_k > max_index_topk ||
-        batch.query == nullptr || workspace == nullptr) {
+        batch.query == nullptr || workspace == nullptr)
         return cudaErrorInvalidValue;
-    }
     const auto s = scratch_at(workspace, batch.rows);
-    prepare_prefill<<<batch.rows, threads, 0, stream>>>(batch, s);
-    if (const auto st = cudaGetLastError(); st != cudaSuccess)
-        return st;
-    return launch_fast(batch, s, stream);
+    prepare_prefill<<<batch.rows, kT, 0, stream>>>(batch, s);
+    const auto st = cudaGetLastError();
+    return st != cudaSuccess ? st
+                             : launch_mega_prefill({batch, s.indices, s.lengths, kTop, stream});
 }
 size_t compact_sparse_prefill_workspace(int32_t rows) {
     return rows > 0 && rows <= compact_sparse_prefill_tile_limit
                ? fast_sparse_prefill_workspace(rows) +
-                     (static_cast<size_t>(compact_slots(rows, max_index_topk)) *
-                      sizeof(unsigned long long))
+                     (sz(compact_slots(rows, max_index_topk)) * sizeof(unsigned long long))
                : 0;
 }
 cudaError_t compact_sparse_prefill(SglangDeepSeekV41PrefillBatchV1 batch,
                                    SglangDeepSeekV41PrefillCacheV1 cache, void* workspace,
                                    cudaStream_t stream) {
-    if (compact_sparse_prefill_workspace(batch.rows) == 0 || batch.scale != fast_prefill_scale ||
+    if (compact_sparse_prefill_workspace(batch.rows) == 0 || batch.scale != kFastScale ||
         batch.top_k <= 0 || batch.top_k > max_index_topk || batch.query == nullptr ||
-        workspace == nullptr || cache.physical_pages <= 0 || cache.source.page_rows <= 0) {
+        workspace == nullptr || cache.physical_pages <= 0 || cache.source.page_rows <= 0)
         return cudaErrorInvalidValue;
-    }
     const auto s = scratch_at(workspace, batch.rows);
     const auto slots = compact_slots(batch.rows, batch.top_k);
-    auto* addrs = reinterpret_cast<unsigned long long*>(static_cast<uint8_t*>(workspace) +
-                                                        fast_sparse_prefill_workspace(batch.rows));
-    if (const auto st = cudaMemsetAsync(addrs, 0, slots * sizeof(*addrs), stream);
-        st != cudaSuccess) {
-        return st;
-    }
-    prepare_compact_prefill<<<batch.rows, threads, 0, stream>>>(batch, cache, s, addrs,
-                                                                static_cast<unsigned>(slots - 1));
-    if (const auto st = cudaGetLastError(); st != cudaSuccess)
-        return st;
-    gather_compact_prefill<<<std::max(1, slots / 128), threads, 0, stream>>>(
-        addrs, static_cast<uint4*>(batch.kv), slots);
-    if (const auto st = cudaGetLastError(); st != cudaSuccess)
+    auto* addrs = reinterpret_cast<ull*>(static_cast<u8*>(workspace) +
+                                         fast_sparse_prefill_workspace(batch.rows));
+    auto st = cudaMemsetAsync(addrs, 0, slots * sizeof(*addrs), stream);
+    if (st == cudaSuccess)
+        prepare_compact_prefill<<<batch.rows, kT, 0, stream>>>(batch, cache, s, addrs,
+                                                               static_cast<unsigned>(slots - 1)),
+            st = cudaGetLastError();
+    if (st == cudaSuccess)
+        gather_compact_prefill<<<std::max(1, slots / 128), kT, 0, stream>>>(
+            addrs, static_cast<uint4*>(batch.kv), slots),
+            st = cudaGetLastError();
+    if (st != cudaSuccess)
         return st;
     batch.kv_rows = slots;
-    return launch_fast(batch, s, stream);
+    return launch_mega_prefill({batch, s.indices, s.lengths, kTop, stream});
+}
+uint64_t retained_sparse_workspace(int32_t rows) {
+    return retained_ok(rows)
+               ? (sz((rows + kLaneRows - 1) / kLaneRows) * kLaneRecs * swa_row_bytes) +
+                     (sz(rows) * (kWin + max_index_topk) * 4)
+               : 0;
+}
+cudaError_t retained_sparse_attention(SglangDeepSeekV41RetainedBatchV1 batch, cudaStream_t stream) {
+    const auto rows = batch.plan.rows;
+    const auto& c = batch.plan.cache;
+    if (batch.plan.top_k != max_index_topk || !retained_ok(rows) || batch.physical_pages <= 0 ||
+        (c.page_rows != 128 && c.page_rows != 256) ||
+        batch.physical_pages > INT32_MAX / c.page_rows)
+        return cudaErrorInvalidValue;
+    const auto s = ret_scratch(batch.workspace, rows);
+    const i32t lanes = (rows + kLaneRows - 1) / kLaneRows;
+    prepare_retained<<<rows + (lanes * kWinBlks), 256, 0, stream>>>(batch, s);
+    const auto st = cudaPeekAtLastError();
+    if (st != cudaSuccess)
+        return st;
+    const RetainedMla arg{batch, s.win_rec, s.win_ids, s.glob_ids, lanes, kLaneRecs, stream};
+    return launch_retained_mla(arg);
 }
 }

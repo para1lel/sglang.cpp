@@ -16,17 +16,9 @@ target("sglang_ops_deepseek_v41_kernels")
     add_rpathdirs(path.join(toolkit, "lib"), {interface = true})
     add_syslinks("cudart", "cuda", {public = true})
     set_values("cuda.rdc", false)
-    add_rules("sglang.cuda.device-lto")
-    set_values("sglang.cuda.lto_arch", "100a")
     add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
                 "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
-    local sm100 = "-gencode=arch=compute_100a,code=sm_100a"
-    add_files("src/**.cu|mega_prefill.cu|mega_prefill/intrinsics.cu|retained_sparse/*.cu",
-              {force = {cuflags = sm100}})
-    local lto = {"-rdc=true", "-gencode=arch=compute_100a,code=lto_100a"}
-    add_files("src/mega_prefill.cu", "src/mega_prefill/intrinsics.cu",
-              {force = {cuflags = table.join({sm100}, lto)}})
-    add_files("src/retained_sparse/*.cu", {force = {cuflags = lto}})
+    add_files("src/**.cu", {force = {cuflags = "-gencode=arch=compute_100a,code=sm_100a"}})
 target_end()
 
 target("sglang-ops-deepseek-v41")

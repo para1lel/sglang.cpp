@@ -2,15 +2,20 @@
 #include "sglang/ops/deepseek_v41.h"
 namespace sglang::deepseek_v41 {
 struct MegaPrefill {
-    const void *query, *kv;
+    SglangDeepSeekV41PrefillBatchV1 b;
     const int32_t *indices, *lengths;
-    const float *sink, *rotary;
-    uint8_t* output;
-    uint32_t* scales;
-    int32_t rows, kv_rows, top_k;
+    int32_t top_k;
     cudaStream_t stream;
 };
 cudaError_t launch_mega_prefill(const MegaPrefill& launch) noexcept;
+struct RetainedMla {
+    SglangDeepSeekV41RetainedBatchV1 b;
+    const void* win_rec;
+    const int32_t *win_ids, *glob_ids;
+    int32_t lane_count, lane_records;
+    cudaStream_t stream;
+};
+cudaError_t launch_retained_mla(const RetainedMla& launch) noexcept;
 inline constexpr int32_t fused_sparse_prefill_kv_limit = 65536;
 inline constexpr int32_t fused_sparse_prefill_tile_limit = 256;
 inline constexpr int32_t compact_sparse_prefill_tile_limit = 80;

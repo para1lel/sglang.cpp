@@ -16,7 +16,7 @@ using u32 = uint32_t;
 using i32t = int32_t;
 using bf16 = __nv_bfloat16;
 using bf162 = __nv_bfloat162;
-constexpr i32t kThreads = 256, kSelTile = 4096, kMaxVis = 1048576, kBudget = 16 * kMaxVis,
+constexpr i32t kThreads = 256, kSelTile = 4096, kMaxVis = 1048576, kBudget = 64 * kMaxVis,
                kRestrW = max_candidate_blocks * candidate_block_width, kTileK = 128, kHeads = 32,
                kQTile = 6, kWords = index_width / 8, kWarp = 32, kScCols = kTileK / kWarp,
                kWideWorkers = 592, kTmemCols = 256, kWb = sizeof(unsigned),
@@ -296,7 +296,7 @@ __device__ SegRange seg_range(IndexPlan p, RowSeg rs, bool blk) {
     const i32t b = rs.seg * kSelTile;
     return {w, c, b, min(c, b + kSelTile)};
 }
-__device__ i32t keep_for(IndexPlan p, bool blk) {
+__host__ __device__ i32t keep_for(IndexPlan p, bool blk) {
     return blk ? p.candidate_count : p.top_k;
 }
 __device__ i32t* out_for(IndexPlan p, i32t row, bool blk) {
@@ -466,8 +466,8 @@ __global__ void order_pos_k(IndexPlan p) {
     for (auto i = i32(threadIdx.x); i < p.top_k; i += kThreads)
         out[i] = pos[i] == INT32_MAX ? -1 : pos[i];
 }
-constexpr int kClBlocks = 8, kClWarps = kThreads / 32, kRowsPerBlk = 24576,
-              kClCap = kClBlocks * kRowsPerBlk, kSingleCap = 32768;
+constexpr int kClBlocks = 8, kClWarps = kThreads / 32, kRowsPerBlk = 49152,
+              kClCapLow = kClBlocks * 24576, kClCap = kClBlocks * kRowsPerBlk, kSingleCap = 32768;
 constexpr u32 kMaskKey = 0x007fffffU, kPosInfKey = 0xff800000U, kNoDigit = 256;
 struct ClSel {
     i32t shards[kClWarps][kThreads], hist[kThreads];
@@ -606,107 +606,12 @@ bool valid_plan(const uint8_t* q, const void* w, const IndexPlan& p, float sc) {
              p.score_stride >= p.candidate_count * candidate_block_width));
 }
 #if CUDART_VERSION >= 13000
-namespace cg = cooperative_groups;
-struct ClSpan {
-    i32t first, local, keep;
-};
 struct GraphDeps {
     cudaGraph_t parent;
     const cudaGraphNode_t* deps;
     const cudaGraphEdgeData* edges;
     size_t count;
 };
-__device__ __forceinline__ RadixState cl_cutoff(ClSel& sh, const u32* keys, ClSpan sp) {
-    const auto t = i32(threadIdx.x);
-    RadixState cut{0, sp.keep};
-    for (u32 pass = 0; pass < 4; ++pass) {
-        const u32 sf = 24U - (pass * 8U);
-        cl_hist(sh, keys, sp.local, cut.thr, sf), cg::cluster_group::sync();
-        if (cg::cluster_group::block_rank() == 0) {
-            i32t sum = sh.hist[t];
-            for (i32t o = 1; o < kClBlocks; ++o)
-                sum += *cg::cluster_group::map_shared_rank(sh.hist + t, o);
-            sh.hist[t] = sum, __syncthreads();
-            if (t == 0)
-                sh.cutoff = pick_digit(sh.hist, cut, sf);
-        }
-        cg::cluster_group::sync(), cut = *cg::cluster_group::map_shared_rank(&sh.cutoff, 0),
-                                   cg::cluster_group::sync();
-    }
-    return cut;
-}
-__device__ void cl_emit(const u32* keys, ClSpan sp, int2 wrng, RadixState cut, SegPfx off,
-                        i32t* out) {
-    const u32 lane = threadIdx.x % 32U;
-    const u32 earlier = (1U << lane) - 1U;
-    i32t wr = off.chosen + min(off.ties, cut.ties);
-    for (i32t base = wrng.x; base < wrng.y && wr < sp.keep; base += 32) {
-        const i32t i = base + i32(lane);
-        const u32 k = i < wrng.y ? keys[i] : kMaskKey;
-        const bool ok = valid_key(k);
-        const bool eq = ok && k == cut.thr;
-        const u32 eqs = __ballot_sync(kFull, static_cast<int>(eq));
-        const bool ch = (ok && k > cut.thr) || (eq && off.ties + __popc(eqs & earlier) < cut.ties);
-        const u32 sel = __ballot_sync(kFull, static_cast<int>(ch));
-        if (ch)
-            out[wr + __popc(sel & earlier)] = sp.first + i;
-        off.ties += __popc(eqs), wr += __popc(sel);
-    }
-}
-__global__ void __attribute__((cluster_dims(kClBlocks, 1, 1))) select_cluster_k(IndexPlan p,
-                                                                                bool blk) {
-    __shared__ ClSel sh;
-    extern __shared__ u32 ckeys[];
-    const i32t b = i32(cg::cluster_group::block_rank());
-    const i32t row = i32(blockIdx.x / kClBlocks);
-    const i32t t = i32(threadIdx.x);
-    const i32t wid = sel_wid(p, row);
-    const i32t cnt = max(0, sel_cnt(wid, blk));
-    const i32t keep = keep_for(p, blk);
-    auto* out = out_for(p, row, blk);
-    if (b == 0)
-        for (i32t i = t; i < keep; i += kThreads)
-            out[i] = -1;
-    if (cnt == 0)
-        return;
-    if (cnt > kClCap) {
-        asm volatile("trap;");
-        return;
-    }
-    const i32t ws = ((cnt + (kClBlocks * kClWarps * 32) - 1) / (kClBlocks * kClWarps * 32)) * 32;
-    const ClSpan sp{b * ws * kClWarps, max(0, min(ws * kClWarps, cnt - (b * ws * kClWarps))), keep};
-    const SelScores sc{p.scores + (i64(row) * p.score_stride), wid, blk};
-    for (i32t i = t; i < sp.local; i += kThreads)
-        ckeys[i] = ord_key(sel_score(sc, sp.first + i));
-    __syncthreads();
-    const RadixState cut = cnt > keep ? cl_cutoff(sh, ckeys, sp) : RadixState{kMaskKey, 0};
-    const i32t wb = (t / 32) * ws;
-    const i32t we = min(wb + ws, sp.local);
-    SegPfx cnts{};
-    for (i32t base = wb; base < we; base += 32) {
-        const i32t i = base + (t % 32);
-        const u32 k = i < we ? ckeys[i] : kMaskKey;
-        const bool ok = valid_key(k);
-        cnts.chosen += __popc(__ballot_sync(kFull, static_cast<int>(ok && k > cut.thr)));
-        cnts.ties += __popc(__ballot_sync(kFull, static_cast<int>(ok && k == cut.thr)));
-    }
-    if (t % 32 == 0)
-        sh.warps[t / 32] = cnts;
-    __syncthreads();
-    if (t == 0) {
-        SegPfx tot{};
-        for (const auto& wp : sh.warps)
-            add_pfx(tot, wp);
-        sh.total = tot;
-    }
-    cg::cluster_group::sync();
-    SegPfx off{};
-    for (i32t o = 0; o < b; ++o)
-        add_pfx(off, *cg::cluster_group::map_shared_rank(&sh.total, o));
-    for (i32t o = 0; o < t / 32; ++o)
-        add_pfx(off, sh.warps[o]);
-    cl_emit(ckeys, sp, {wb, we}, cut, off, out), cg::cluster_group::sync();
-}
 __global__ void choose_selector_k(cudaGraphConditionalHandle route, IndexPlan p) {
     __shared__ cub::BlockReduce<i32t, kThreads>::TempStorage tmp;
     const auto t = i32(threadIdx.x);
@@ -714,8 +619,10 @@ __global__ void choose_selector_k(cudaGraphConditionalHandle route, IndexPlan p)
     for (i32t r = t; r < p.rows; r += kThreads)
         len = max(len, min(p.spans[r].global_visible, p.max_visible));
     const i32t peak = cub::BlockReduce<i32t, kThreads>(tmp).Reduce(len, cuda::maximum<i32t>{});
-    if (t == 0)
-        cudaGraphSetConditional(route, peak <= kClCap ? 0U : 1U);
+    if (t == 0) {
+        const u32 branch = peak <= kClCapLow ? 0U : (static_cast<u32>(peak > kClCap) + 1U);
+        cudaGraphSetConditional(route, branch);
+    }
 }
 template <class Fn> cudaError_t cap_branch(cudaStream_t bs, cudaGraph_t body, const Fn& fn) {
     if (const auto r = cudaStreamBeginCaptureToGraph(bs, body, nullptr, nullptr, 0,
@@ -729,9 +636,9 @@ template <class Fn> cudaError_t cap_branch(cudaStream_t bs, cudaGraph_t body, co
         return r;
     return got == body ? l : cudaErrorUnknown;
 }
-template <class Compact, class Stock>
-cudaError_t capture_route(IndexPlan p, cudaStream_t stream, GraphDeps gd, const Compact& compact,
-                          const Stock& stock) {
+template <class Low, class High, class Stock>
+cudaError_t capture_route(IndexPlan p, cudaStream_t stream, GraphDeps gd, const Low& low,
+                          const High& high, const Stock& stock) {
     cudaGraphConditionalHandle handle{};
     if (const auto s = cudaGraphConditionalHandleCreate(&handle, gd.parent, 0, 0); s != cudaSuccess)
         return s;
@@ -747,12 +654,13 @@ cudaError_t capture_route(IndexPlan p, cudaStream_t stream, GraphDeps gd, const 
         s != cudaSuccess)
         return s;
     br.type = cudaGraphNodeTypeConditional, br.conditional.handle = handle,
-    br.conditional.type = cudaGraphCondTypeSwitch, br.conditional.size = 2;
+    br.conditional.type = cudaGraphCondTypeSwitch, br.conditional.size = 3;
     cudaStream_t bs{};
     auto st = cudaGraphAddNode(&disp, gd.parent, &pred, nullptr, 1, &br);
     st = st == cudaSuccess ? cudaStreamCreateWithFlags(&bs, cudaStreamNonBlocking) : st;
-    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[0], compact) : st;
-    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[1], stock) : st;
+    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[0], low) : st;
+    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[1], high) : st;
+    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[2], stock) : st;
     if (bs != nullptr) {
         const auto d = cudaStreamDestroy(bs);
         st = st == cudaSuccess ? d : st;
@@ -779,23 +687,6 @@ bool compact_plan(const IndexPlan& p, float sc) {
                      p.max_visible == kMaxVis
                : p.candidate_count == 0 && p.page_rows == 128 && p.max_visible == kMaxVis / 2;
 }
-bool config_cluster() {
-    static std::atomic<uint64_t> ready{0};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess)
-        return false;
-    const uint64_t bit = dev >= 0 && dev < 64 ? (uint64_t{1} << static_cast<unsigned>(dev)) : 0;
-    if (bit != 0 && (ready.load(std::memory_order_acquire) & bit) != 0)
-        return true;
-    int sup = 0;
-    if (cudaDeviceGetAttribute(&sup, cudaDevAttrClusterLaunch, dev) != cudaSuccess || sup == 0 ||
-        cudaFuncSetAttribute(select_cluster_k, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             kRowsPerBlk * sizeof(u32)) != cudaSuccess)
-        return false;
-    if (bit != 0)
-        ready.fetch_or(bit, std::memory_order_release);
-    return true;
-}
 #endif
 void launch_selection(IndexPlan p, bool blk, cudaStream_t stream) {
     const i32t lim = sel_cnt(p.score_stride, blk);
@@ -806,14 +697,12 @@ void launch_selection(IndexPlan p, bool blk, cudaStream_t stream) {
             order_pos_k<<<p.rows, kThreads, 0, stream>>>(p);
         return;
     }
-#if CUDART_VERSION >= 13000
-    if (lim <= kClCap && p.candidates == nullptr && config_cluster()) {
-        const i32t per = std::min(kRowsPerBlk, ((lim + 2047) / 2048) * 256);
-        select_cluster_k<<<p.rows * kClBlocks, kThreads,
-                           static_cast<size_t>(std::max(1, per)) * sizeof(u32), stream>>>(p, blk);
+    const i32t kp = keep_for(p, blk);
+    if (p.candidates == nullptr && kp > 0 && kp <= 2048 &&
+        (static_cast<u32>(kp) & (static_cast<u32>(kp) - 1U)) == 0U) {
+        static_cast<void>(detail::launch_stream_select(p, blk, stream));
         return;
     }
-#endif
     const i32t segs = std::max(1, (lim + kSelTile - 1) / kSelTile);
     auto* st = static_cast<RadixState*>(p.selection_scratch);
     const ParSel w{st, reinterpret_cast<i32t*>(st + p.rows), segs};
@@ -839,12 +728,14 @@ cudaError_t select_index(const uint8_t* q, const void* w, IndexPlan p, float sc,
                        (p.page_rows == 128 || p.page_rows == 256) && p.top_k == 512;
     const size_t sb = static_cast<size_t>(p.rows) * p.score_stride * sizeof(float);
     if (pg_ok && p.candidates != nullptr && p.candidate_count == max_candidate_blocks &&
-        p.score_stride == kRestrW && p.rows >= 24 && p.rows <= 144 && sc == 1.0F / 64.0F &&
+        p.score_stride == kRestrW && p.rows >= 24 && p.rows <= 1024 && sc == 1.0F / 64.0F &&
         detail::restricted_index_workspace(p.rows) <= sb + scratch &&
         detail::restricted_index_supported())
         return detail::launch_restricted_index(q, w, p, stream);
-    if (pg_ok && p.physical_map_offset >= 0 && p.rows >= 32 && p.rows <= 256 &&
-        p.score_stride >= 16384 && p.candidates == nullptr && p.candidate_output == nullptr &&
+    const bool pg_prefill =
+        p.physical_map_offset >= 0 && p.rows >= 32 && p.rows <= 2048 && p.score_stride >= 4096;
+    const bool pg_decode = p.physical_map_offset < 0 && p.rows <= 256 && p.score_stride >= 4096;
+    if (pg_ok && p.candidates == nullptr && (pg_prefill || pg_decode) &&
         detail::paged_index_score_supported()) {
         if (const auto s = detail::launch_paged_index_score(q, w, p, sc, stream); s != cudaSuccess)
             return s;
@@ -861,7 +752,7 @@ cudaError_t select_index(const uint8_t* q, const void* w, IndexPlan p, float sc,
     return cudaGetLastError();
 }
 cudaError_t launch_bounded(const uint8_t* q, const void* w, IndexPlan p, float sc, void* ws,
-                           cudaStream_t stream, [[maybe_unused]] bool cl_prod) {
+                           cudaStream_t stream) {
     const bool restr = p.candidates != nullptr;
     const i32t stride = restr ? kRestrW : p.max_visible;
     auto bat = std::min(p.rows, kBudget / stride);
@@ -881,19 +772,6 @@ cudaError_t launch_bounded(const uint8_t* q, const void* w, IndexPlan p, float s
             t.candidates += coff;
         else if (t.candidate_output != nullptr)
             t.candidate_output += coff;
-#if CUDART_VERSION >= 13000
-        if (cl_prod) {
-            launch_mxfp4(q + (hoff * index_row_bytes), hw + hoff, t, sc, stream);
-            select_cluster_k<<<t.rows * kClBlocks, kThreads, kRowsPerBlk * sizeof(u32), stream>>>(
-                t, false);
-            select_cluster_k<<<t.rows * kClBlocks, kThreads,
-                               (kRowsPerBlk / candidate_block_width) * sizeof(u32), stream>>>(t,
-                                                                                              true);
-            if (const auto s = cudaGetLastError(); s != cudaSuccess)
-                return s;
-            continue;
-        }
-#endif
         if (const auto s = select_index(q + (hoff * index_row_bytes), hw + hoff, t, sc, sb, stream);
             s != cudaSuccess)
             return s;
@@ -917,7 +795,7 @@ cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, In
         plan.selected == nullptr)
         return cudaErrorInvalidValue;
     const auto stock = [&](cudaStream_t on) {
-        return launch_bounded(queries, weights, plan, weight_scale, workspace, on, false);
+        return launch_bounded(queries, weights, plan, weight_scale, workspace, on);
     };
 #if CUDART_VERSION >= 13000
     if (stream != nullptr && compact_plan(plan, weight_scale)) {
@@ -926,16 +804,19 @@ cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, In
         const auto insp = cudaStreamGetCaptureInfo(stream, &cap, nullptr, &gd.parent, &gd.deps,
                                                    &gd.edges, &gd.count);
         if (insp == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
-            const bool prod = plan.candidate_output != nullptr;
             auto st = cudaErrorNotSupported;
-            if (config_single() && config_cluster()) {
-                auto sp = plan;
-                sp.max_visible = kClCap;
+            if (config_single()) {
+                auto lo = plan;
+                auto hi = plan;
+                lo.max_visible = kClCapLow;
+                hi.max_visible = kClCap;
                 st = capture_route(
                     plan, stream, gd,
                     [&](cudaStream_t on) {
-                        return launch_bounded(queries, weights, sp, weight_scale, workspace, on,
-                                              prod);
+                        return launch_bounded(queries, weights, lo, weight_scale, workspace, on);
+                    },
+                    [&](cudaStream_t on) {
+                        return launch_bounded(queries, weights, hi, weight_scale, workspace, on);
                     },
                     stock);
             }

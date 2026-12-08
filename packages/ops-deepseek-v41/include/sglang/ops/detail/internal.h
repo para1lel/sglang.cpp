@@ -16,7 +16,7 @@ struct RetainedMla {
     cudaStream_t stream;
 };
 cudaError_t launch_retained_mla(const RetainedMla& launch) noexcept;
-inline constexpr int32_t fused_sparse_prefill_kv_limit = 65536,
+inline constexpr int32_t fused_sparse_prefill_kv_limit = 393216,
                          fused_sparse_prefill_tile_limit = 256,
                          compact_sparse_prefill_tile_limit = 80;
 int32_t fused_sparse_prefill_shared_kv_limit();
@@ -32,5 +32,6 @@ cudaError_t launch_restricted_index(const uint8_t* q, const void* w, IndexPlan p
 bool paged_index_score_supported();
 cudaError_t launch_paged_index_score(const uint8_t* q, const void* w, IndexPlan p,
                                      float weight_scale, cudaStream_t s);
+cudaError_t launch_stream_select(IndexPlan p, bool blk, cudaStream_t s);
 }
 }

@@ -4,8 +4,9 @@
 #include <algorithm>
 namespace sglang::deepseek_v41 {
 namespace {
-constexpr int kTileRows = 32;
+constexpr int kTileRows = 64;
 constexpr int kTileK = 64;
+constexpr int kStages = 2;
 constexpr int kMmaRows = 16;
 constexpr int kMmaCols = 8;
 constexpr int kMmaK = 8;
@@ -16,30 +17,103 @@ constexpr int kResWidth = hc_streams * hidden_width;
 constexpr int kSinkhorn = 20;
 constexpr float kMixEps = 1e-6F;
 int tf32_splits(int rows) noexcept {
-    return rows > 512 ? 4 : 16;
+    return rows > 512 ? 8 : 16;
 }
-__device__ void project_tile(const uint32_t (&a)[4], const uint32_t (&b)[2], float (&v)[4]) {
+__device__ __forceinline__ uint32_t smem_addr(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void cp_async16(uint32_t dst_smem, const void* src) {
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" ::"r"(dst_smem), "l"(src)
+                 : "memory");
+}
+__device__ __forceinline__ uint32_t tf32_rne(uint32_t bits) {
+    return (bits + 0xfffU + ((bits >> 13U) & 1U)) & 0xffffe000U;
+}
+__device__ __forceinline__ void project_tile(const uint32_t (&a)[4], const uint32_t (&b)[2],
+                                             float (&v)[4]) {
     asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
-struct ProjTile {
-    int row;
-    int col;
-    int group;
-    int item;
+struct alignas(128) ProjSmem {
+    uint16_t input[kStages][kTileRows][kTileK + 8];
+    uint32_t weight[kStages][hc_coefficients][kTileK + 4];
+    float red[4][kMmaRows][hc_coefficients];
 };
-__device__ ProjTile proj_tile() {
+struct LoadSpan {
+    int block_row;
+    int rows;
+    int start;
+};
+__device__ void stage_load(ProjSmem& sh, int stage, const __nv_bfloat16* residual,
+                           const float* weights, LoadSpan sp) {
     const auto t = static_cast<int>(threadIdx.x);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = t + (i * kThreads);
+        const int r = idx / 8;
+        const int c = (idx % 8) * 8;
+        if (sp.block_row + r < sp.rows)
+            cp_async16(smem_addr(&sh.input[stage][r][c]),
+                       residual + (static_cast<size_t>(sp.block_row + r) * kResWidth) + sp.start +
+                           c);
+        else
+            *reinterpret_cast<uint4*>(&sh.input[stage][r][c]) = uint4{};
+    }
+    for (int idx = t; idx < hc_coefficients * (kTileK / 4); idx += kThreads) {
+        const int r = idx / (kTileK / 4);
+        const int c = (idx % (kTileK / 4)) * 4;
+        cp_async16(smem_addr(&sh.weight[stage][r][c]),
+                   weights + (static_cast<size_t>(r) * kResWidth) + sp.start + c);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+__device__ void stage_compute(const ProjSmem& sh, int stage, float (&accum)[3][4], float& sq_even,
+                              float& sq_odd) {
+    const auto t = static_cast<int>(threadIdx.x);
+    const int in_r = t / 4;
+    const int in_c = (t % 4) * 16;
+    const auto* iv = reinterpret_cast<const uint4*>(&sh.input[stage][in_r][in_c]);
+    const uint4 v0 = iv[0];
+    const uint4 v1 = iv[1];
+    const uint32_t words[8]{v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+    for (const uint32_t w : words) {
+        const float f0 = __uint_as_float(w << 16U);
+        const float f1 = __uint_as_float(w & 0xffff0000U);
+        sq_even = __fmaf_rn(f0, f0, sq_even);
+        sq_odd = __fmaf_rn(f1, f1, sq_odd);
+    }
     const int warp = t / kWarp;
     const int lane = t % kWarp;
-    return {(warp / 3) * kMmaRows, (warp % 3) * kMmaCols, lane / 4, lane % 4};
+    const int a_row = ((warp / 2) * kMmaRows) + (lane / 4);
+    const int k_base = (warp % 2) * (kTileK / 2);
+    const int item = lane % 4;
+    const int grp = lane / 4;
+#pragma unroll
+    for (int ks = 0; ks < kTileK / 2; ks += kMmaK) {
+        const int k = k_base + ks + item;
+        const uint32_t a[]{
+            static_cast<uint32_t>(sh.input[stage][a_row][k]) << 16U,
+            static_cast<uint32_t>(sh.input[stage][a_row + 8][k]) << 16U,
+            static_cast<uint32_t>(sh.input[stage][a_row][k + 4]) << 16U,
+            static_cast<uint32_t>(sh.input[stage][a_row + 8][k + 4]) << 16U,
+        };
+#pragma unroll
+        for (int col = 0; col < 3; ++col) {
+            const int b_row = (col * kMmaCols) + grp;
+            const uint32_t b[]{
+                tf32_rne(sh.weight[stage][b_row][k]),
+                tf32_rne(sh.weight[stage][b_row][k + 4]),
+            };
+            project_tile(a, b, accum[col]);
+        }
+    }
 }
 __global__ void prenorm_project(const __nv_bfloat16* residual, const float* weights, float* dots,
                                 int rows) {
-    __shared__ uint32_t input[kTileRows][kTileK + 4];
-    __shared__ uint32_t weight[hc_coefficients][kTileK + 4];
+    __shared__ ProjSmem sh;
     const auto block_row = static_cast<int>(blockIdx.x) * kTileRows;
     const auto split = static_cast<int>(blockIdx.y);
     const auto splits = static_cast<int>(gridDim.y);
@@ -48,79 +122,67 @@ __global__ void prenorm_project(const __nv_bfloat16* residual, const float* weig
     const int rem = tiles % splits;
     const int first = (count * split) + min(split, rem);
     const int last = first + count + (split < rem ? 1 : 0);
-    const auto thread = static_cast<int>(threadIdx.x);
-    const auto tile = proj_tile();
-    float accum[4]{};
+    float accum[3][4]{};
     float sq_even = 0.0F;
     float sq_odd = 0.0F;
-    const int in_r = thread / 8;
-    const int in_c = (thread % 8) * 8;
+    if (first < last)
+        stage_load(sh, 0, residual, weights, {block_row, rows, first * kTileK});
     for (int kt = first; kt < last; ++kt) {
-        const int start = kt * kTileK;
-        const uint4 v = block_row + in_r < rows
-                            ? reinterpret_cast<const uint4*>(
-                                  residual + (static_cast<size_t>(block_row + in_r) * kResWidth) +
-                                  start + in_c)[0]
-                            : uint4{};
-        const uint32_t words[4]{v.x, v.y, v.z, v.w};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t b0 = words[i] << 16U;
-            const uint32_t b1 = words[i] & 0xffff0000U;
-            input[in_r][in_c + (i * 2)] = b0;
-            input[in_r][in_c + (i * 2) + 1] = b1;
-            const float f0 = __uint_as_float(b0);
-            const float f1 = __uint_as_float(b1);
-            sq_even = __fmaf_rn(f0, f0, sq_even);
-            sq_odd = __fmaf_rn(f1, f1, sq_odd);
-        }
-        for (int item = thread; item < hc_coefficients * (kTileK / 4); item += kThreads) {
-            const int r = item / (kTileK / 4);
-            const int c = (item % (kTileK / 4)) * 4;
-            const float4 fv = reinterpret_cast<const float4*>(
-                weights + (static_cast<size_t>(r) * kResWidth) + start + c)[0];
-            const float vals[4]{fv.x, fv.y, fv.z, fv.w};
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const auto bits = __float_as_uint(vals[i]);
-                weight[r][c + i] = (bits + 0xfffU + ((bits >> 13U) & 1U)) & 0xffffe000U;
-            }
-        }
+        const int cur = (kt - first) % kStages;
+        if (kt + 1 < last)
+            stage_load(sh, (cur + 1) % kStages, residual, weights,
+                       {block_row, rows, (kt + 1) * kTileK});
+        if (kt + 1 < last)
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        else
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        if (tile.row < kTileRows) {
-            const int a_row = tile.row + tile.group;
-            const int b_row = tile.col + tile.group;
-            for (int k = tile.item; k < kTileK; k += kMmaK) {
-                const uint32_t a[]{
-                    input[a_row][k],
-                    input[a_row + 8][k],
-                    input[a_row][k + 4],
-                    input[a_row + 8][k + 4],
-                };
-                const uint32_t b[]{weight[b_row][k], weight[b_row][k + 4]};
-                project_tile(a, b, accum);
-            }
-        }
+        stage_compute(sh, cur, accum, sq_even, sq_odd);
         __syncthreads();
     }
+    const auto t = static_cast<int>(threadIdx.x);
     auto* partial = dots + (static_cast<size_t>(split) * rows * kDirectParts);
+    const int in_r = t / 4;
     float sq = sq_even + sq_odd;
-    sq += __shfl_xor_sync(0xffffffffU, sq, 4);
     sq += __shfl_xor_sync(0xffffffffU, sq, 2);
     sq += __shfl_xor_sync(0xffffffffU, sq, 1);
-    if (in_c == 0 && block_row + in_r < rows)
+    if (t % 4 == 0 && block_row + in_r < rows)
         partial[(static_cast<size_t>(block_row + in_r) * kDirectParts) + hc_coefficients] = sq;
-    if (tile.row >= kTileRows)
-        return;
-    const int row = block_row + tile.row + tile.group;
-    const int col = tile.col + (2 * tile.item);
-    if (row < rows) {
-        partial[(static_cast<size_t>(row) * kDirectParts) + col] = accum[0];
-        partial[(static_cast<size_t>(row) * kDirectParts) + col + 1] = accum[1];
+    const int warp = t / kWarp;
+    const int lane = t % kWarp;
+    const int rg = warp / 2;
+    const int grp = lane / 4;
+    const int item = lane % 4;
+    if (warp % 2 == 1) {
+#pragma unroll
+        for (int col = 0; col < 3; ++col) {
+            const int c = (col * kMmaCols) + (2 * item);
+            sh.red[rg][grp][c] = accum[col][0];
+            sh.red[rg][grp][c + 1] = accum[col][1];
+            sh.red[rg][grp + 8][c] = accum[col][2];
+            sh.red[rg][grp + 8][c + 1] = accum[col][3];
+        }
     }
-    if (row + 8 < rows) {
-        partial[(static_cast<size_t>(row + 8) * kDirectParts) + col] = accum[2];
-        partial[(static_cast<size_t>(row + 8) * kDirectParts) + col + 1] = accum[3];
+    __syncthreads();
+    if (warp % 2 != 0)
+        return;
+    const int r0 = block_row + (rg * kMmaRows) + grp;
+    const int r1 = r0 + 8;
+#pragma unroll
+    for (int col = 0; col < 3; ++col) {
+        const int c = (col * kMmaCols) + (2 * item);
+        if (r0 < rows) {
+            partial[(static_cast<size_t>(r0) * kDirectParts) + c] =
+                accum[col][0] + sh.red[rg][grp][c];
+            partial[(static_cast<size_t>(r0) * kDirectParts) + c + 1] =
+                accum[col][1] + sh.red[rg][grp][c + 1];
+        }
+        if (r1 < rows) {
+            partial[(static_cast<size_t>(r1) * kDirectParts) + c] =
+                accum[col][2] + sh.red[rg][grp + 8][c];
+            partial[(static_cast<size_t>(r1) * kDirectParts) + c + 1] =
+                accum[col][3] + sh.red[rg][grp + 8][c + 1];
+        }
     }
 }
 template <int Stride> __device__ float sinkhorn_sum(float v) {

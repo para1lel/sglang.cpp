@@ -438,7 +438,37 @@ struct DepEngine final : BatchService {
                     rk.cnt.max_active_observed = std::max(rk.cnt.max_active_observed, rk.active());
         }
     }
-    void plan(int r, DepWave& w, bool any_decode) {
+    int prefill_cap(bool any_decode) const noexcept {
+        return std::min(opt.dep.max_target_rows, any_decode ? 2048 : 8192);
+    }
+    void plan_prefill(int r, DepWave& w, int pre_cap) {
+        if (w.rows[r] >= pre_cap)
+            return;
+        std::array<const DepJob*, decoder_batch_max_lanes> pre{};
+        auto* e = pre.begin();
+        for (const auto& j : ranks[r].lanes)
+            if (j && j->pending.size() < 2 && j->pos < j->pend)
+                *e++ = j.get();
+        std::sort(pre.begin(), e, [pre_cap](const DepJob* x, const DepJob* y) {
+            const int rx = x->pend - x->pos;
+            const int ry = y->pend - y->pos;
+            const bool sx = rx <= pre_cap;
+            const bool sy = ry <= pre_cap;
+            if (sx != sy)
+                return sx;
+            if (sx && rx != ry)
+                return rx < ry;
+            return x->seq < y->seq;
+        });
+        for (const auto* it = pre.cbegin(); it != e && w.rows[r] < pre_cap; ++it)
+            w.add(r, **it, SGLANG_MODEL_DEP_PREFILL,
+                  std::min((*it)->pend, (*it)->pos + pre_cap - w.rows[r]));
+    }
+    struct PlanMode {
+        bool any_decode;
+        bool skip_prefill;
+    };
+    void plan(int r, DepWave& w, PlanMode mode) {
         auto& rk = ranks[r];
         const int n = opt.dep.max_lanes;
         const int b = opt.dep.max_target_rows;
@@ -463,18 +493,8 @@ struct DepEngine final : BatchService {
                 ln.end = end, ln.pages = j.lease.pages.data(), ln.page_count = j.lease.pages.size(),
                 w.rows[r] += d;
         }
-        const int pre_cap = any_decode ? std::min(b, 2048) : b;
-        if (w.rows[r] >= pre_cap)
-            return;
-        std::array<const DepJob*, decoder_batch_max_lanes> pre{};
-        auto* e = pre.begin();
-        for (const auto& j : rk.lanes)
-            if (j && j->pending.size() < 2 && j->pos < j->pend)
-                *e++ = j.get();
-        std::sort(pre.begin(), e, [](const DepJob* x, const DepJob* y) { return x->seq < y->seq; });
-        for (const auto* it = pre.cbegin(); it != e && w.rows[r] < pre_cap; ++it)
-            w.add(r, **it, SGLANG_MODEL_DEP_PREFILL,
-                  std::min((*it)->pend, (*it)->pos + pre_cap - w.rows[r]));
+        if (!mode.skip_prefill)
+            plan_prefill(r, w, prefill_cap(mode.any_decode));
     }
     void publish_commit(DepRank& rk, DepJob& j, const DepStep& res) const {
         if (j.rooted)
@@ -598,8 +618,8 @@ struct DepEngine final : BatchService {
         }
         return y;
     }
-    void plan_rank(DepModel& m, int r, DepWave& w, bool any_decode) {
-        admit(m, r), plan(r, w, any_decode);
+    void plan_rank(DepModel& m, int r, DepWave& w, PlanMode mode) {
+        plan(r, w, mode);
         while (w.plans[r].lane_count == 0) {
             DepJob* const y = find_blocked_victim(ranks[r]);
             if (y == nullptr)
@@ -608,7 +628,7 @@ struct DepEngine final : BatchService {
                 y->in.request_id->finish();
             y->err = std::make_exception_ptr(
                 DecoderCapacityError("DEP rank cannot grow its active page leases", true)),
-            ++ranks[r].cnt.capacity_rejections, retire(m, ranks[r], *y), plan(r, w, any_decode);
+            ++ranks[r].cnt.capacity_rejections, retire(m, ranks[r], *y), plan(r, w, mode);
         }
         ranks[r].next = (ranks[r].next + 1) % opt.dep.max_lanes;
     }
@@ -619,6 +639,26 @@ struct DepEngine final : BatchService {
                     return true;
         return false;
     }
+    int ready_prefill_ranks() const noexcept {
+        int n = 0;
+        for (const auto& rk : ranks)
+            for (const auto& j : rk.lanes)
+                if (j && j->pending.size() < 2 && j->pos < j->pend) {
+                    ++n;
+                    break;
+                }
+        return n;
+    }
+    static int planned_prefill_ranks(const DepWave& w) noexcept {
+        int n = 0;
+        for (int r = 0; r < kR; ++r)
+            for (Sz i = 0; i < w.plans[r].lane_count; ++i)
+                if (w.lanes[r][i].phase == SGLANG_MODEL_DEP_PREFILL) {
+                    ++n;
+                    break;
+                }
+        return n;
+    }
     void run() {
         try {
             auto dopt = opt.dep;
@@ -627,14 +667,23 @@ struct DepEngine final : BatchService {
             const int cap = dopt.page_capacity;
             ranks = {DepRank(cap), DepRank(cap), DepRank(cap), DepRank(cap)}, started = true,
             cv.notify_all();
+            bool prev_single_prefill = false;
             for (;;) {
                 sweep_cancelled(m);
                 if (cv.notify_all(); closing)
                     return;
+                for (int r = 0; r < kR; ++r)
+                    admit(m, r);
                 DepWave w;
                 const bool any_decode = has_ready_decode();
+                const bool skip_prefill =
+                    any_decode && ready_prefill_ranks() == 1 && prev_single_prefill;
                 for (int r = 0; r < kR; ++r)
-                    plan_rank(m, r, w, any_decode);
+                    plan_rank(m, r, w, {any_decode, skip_prefill});
+                if (w.width == 0 && skip_prefill)
+                    for (int r = 0; r < kR; ++r)
+                        plan_rank(m, r, w, {any_decode, false});
+                prev_single_prefill = any_decode && planned_prefill_ranks(w) == 1;
                 if (cv.notify_all(); w.width != 0) {
                     DepSteps res;
                     run_wave(lk, m, w, res);

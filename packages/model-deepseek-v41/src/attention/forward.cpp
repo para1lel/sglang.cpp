@@ -17,7 +17,7 @@ template <class T> constexpr int32_t i32(T x) noexcept {
 template <class T, class U> constexpr T as(U x) noexcept {
     return static_cast<T>(x);
 }
-constexpr int32_t kPgMinR = 32, kPgMinV = 16384, kTile = attention_tile_rows,
+constexpr int32_t kPgMinR = 32, kPgMinV = 4096, kTile = attention_tile_rows,
                   kMinP = prefill_projection_min_rows, kWideP = attention_projection_wide_rows,
                   kWideMin = wide_projection_min_rows, kCompLim = compact_sparse_prefill_tile_limit,
                   kW = query_heads * head_width;
@@ -206,7 +206,7 @@ void select_records(TargetAttention& s, const AttLayer& att, const AttTile& b, c
     const float sc = 1.0F / std::sqrt(as<float>(index_width * index_heads));
     const bool cand = att.layer >= candidate_layer;
     const bool pkeys = o.page_rows % index_subpage_rows == 0;
-    const bool ppf = !s.padded_decode && !cand && pkeys &&
+    const bool ppf = !s.padded_decode && att.layer <= candidate_layer && pkeys &&
                      (o.page_rows == 128 || o.page_rows == 256) && att.top_k == max_index_topk &&
                      ub >= kPgMinV;
     auto rng = cand ? std::ranges::upper_bound(qb.candidate_ranges, b.row, {}, &CandidateRange::end)
@@ -251,18 +251,20 @@ bool fast_prefill_fits(const TargetAttention& s, const FusedPrefillRun& run, int
 }
 void gather_fused_prefill(TargetAttention& s, const AttLayer& att, const FusedPrefillRun& run,
                           cudaStream_t st) {
-    const bool loaded = s.gathered_prefill_run == &run && s.gathered_prefill_owner == att.owner;
-    if (loaded && s.gathered_prefill_layer == att.layer)
+    const bool swa_only = att.top_k == 0;
+    const bool loaded =
+        !swa_only && s.gathered_prefill_run == &run && s.gathered_prefill_owner == att.owner;
+    if (s.gathered_prefill_run == &run && s.gathered_prefill_layer == att.layer)
         return;
     const auto& wave = s.queries(att.layer);
-    const int r = cache_ratio(att.owner) - 1;
+    const int r = att.owner >= 0 ? cache_ratio(att.owner) - 1 : 0;
     s.gathered_prefill_layer = att.layer;
     const auto& sp = wave.spans[r].host;
     PrefillCache cache(make_records(s, att, run.begin).cache, sp[run.begin], s.page_capacity,
-                       sp[run.end - 1].global_visible, sp[run.end - 1].swa_end,
+                       swa_only ? 0 : sp[run.end - 1].global_visible, sp[run.end - 1].swa_end,
                        i32(wave.pages.host.size()), i32(s.cursors.size()) * attention_window,
                        wave.rows());
-    auto* dst = as<uint8_t*>(fused_kv_ptr(s, run, r));
+    auto* dst = as<uint8_t*>(swa_only ? s.fused_kv.data() : fused_kv_ptr(s, run, r));
     if (!loaded) {
         ck(gather_sparse_prefill(cache, dst, st));
         s.gathered_prefill_owner = att.owner, s.gathered_prefill_run = &run;
@@ -299,8 +301,11 @@ void dispatch_attention_run(TargetAttention& s, const AttLayer& att, const AttTi
         if (fast) {
             gather_fused_prefill(s, att, *bank, st);
             const auto& g = wave.spans[r].host;
-            req.kv = fused_kv_ptr(s, *bank, r), req.kv_rows = bank->kv_rows[r],
-            req.global_rows = g[bank->end - 1].global_visible,
+            const bool swa_only = att.top_k == 0;
+            req.kv = swa_only ? s.fused_kv.data() : fused_kv_ptr(s, *bank, r),
+            req.kv_rows =
+                swa_only ? g[bank->end - 1].swa_end - g[bank->begin].swa_first : bank->kv_rows[r],
+            req.global_rows = swa_only ? 0 : g[bank->end - 1].global_visible,
             req.window_first = g[bank->begin].swa_first;
             ck(fast_sparse_prefill(req, s.tile_scratch.data(), st));
         } else {
@@ -362,10 +367,12 @@ struct SlicePos {
 SliceDec decide_slice(const TargetAttention& s, const SparsePrefillRun* rp,
                       const FusedPrefillRun* bp, SlicePos pos, bool has_top_k) {
     int32_t rn = rp != nullptr ? std::min(pos.lim, rp->end - pos.row) : pos.lim;
-    const bool wide = has_top_k && rp != nullptr && rp->wide;
+    const bool wide = rp != nullptr && rp->wide;
     const bool banked = wide && bp != nullptr && pos.row >= bp->begin;
-    const bool fast = banked && !bp->compact[pos.ratio] && fast_prefill_fits(s, *bp, rn);
-    const bool compact = (banked && !fast) || (wide && !banked && s.compact_prefill_ready);
+    const bool fast =
+        banked && (!has_top_k || !bp->compact[pos.ratio]) && fast_prefill_fits(s, *bp, rn);
+    const bool compact =
+        has_top_k && ((banked && !fast) || (wide && !banked && s.compact_prefill_ready));
     if (bp != nullptr)
         rn = std::min(rn, (pos.row < bp->begin ? bp->begin : bp->end) - pos.row);
     if (!fast)
@@ -385,14 +392,14 @@ void attend_and_project(TargetAttention& s, const AttLayer& att, const AttTile& 
     const auto& runs = wave.sparse_prefill_runs;
     const auto& fruns = wave.fused_prefill_runs;
     auto run = std::ranges::upper_bound(runs, b.row, {}, &SparsePrefillRun::end);
-    auto bank = att.top_k == 0 ? fruns.end()
-                               : std::ranges::upper_bound(fruns, b.row, {}, &FusedPrefillRun::end);
+    auto bank = std::ranges::upper_bound(fruns, b.row, {}, &FusedPrefillRun::end);
     for (int32_t i = 0; i < b.count;) {
         const auto row = b.row + i;
         const auto otile = s.output_projection_tile_rows(wave.rows(), row);
         const auto brow = row % otile;
         while (bank != fruns.end() &&
-               (row >= bank->end || (bank->kv_rows[ratio] == 0 && !bank->compact[ratio])))
+               (row >= bank->end ||
+                (att.top_k != 0 && bank->kv_rows[ratio] == 0 && !bank->compact[ratio])))
             ++bank;
         const auto* rp = run != runs.end() ? &*run : nullptr;
         const auto* bp = bank != fruns.end() ? &*bank : nullptr;
@@ -488,10 +495,11 @@ void TargetAttention::forward_layer(int32_t layer, ForwardIO io, cudaStream_t st
         if (owner >= 0 && layer == kv_owner_layers[owner])
             append_cache(*this, owner, io.input, st);
     }
-    const bool fast_wide = b.lanes.size() == 1 && !b.fused_prefill_runs.empty() && top_k != 0 &&
-                           owner >= 0 &&
-                           b.fused_prefill_runs.front().kv_rows[cache_ratio(owner) - 1] != 0 &&
-                           fast_prefill_fits(*this, b.fused_prefill_runs.front(), kWideP);
+    const bool fast_wide =
+        b.lanes.size() == 1 && !b.fused_prefill_runs.empty() &&
+        (top_k == 0 ||
+         (owner >= 0 && b.fused_prefill_runs.front().kv_rows[cache_ratio(owner) - 1] != 0)) &&
+        fast_prefill_fits(*this, b.fused_prefill_runs.front(), kWideP);
     run_layer_tiles(*this, {{layer, owner, top_k}, io, tiles, rows, joined, fast_wide, retained},
                     st);
 }

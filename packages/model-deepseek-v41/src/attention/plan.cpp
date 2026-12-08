@@ -221,16 +221,20 @@ void plan_sparse_prefill(AttentionPlan& p) {
 struct FusedPlanCap {
     sz live;
     i32 slim;
+    bool bank_ok;
 };
 void plan_fused_ratio(const TargetAttention& s, FusedPrefillRun& run, int r, FusedPlanCap cap) {
     constexpr auto rb = as<sz>(head_width) * bf16_bytes;
+    constexpr i32 kSmallBankCap = 65536;
     const auto& a = s.plan.spans[r].host[run.begin];
     const auto& b = s.plan.spans[r].host[run.end - 1];
     const auto tot = b.global_visible + b.swa_end - a.swa_first;
     const auto bytes = as<sz>(tot) * rb;
-    if (bytes <= s.fused_kv.size())
+    const auto ratio_cap = as<sz>(r == 0 ? 1024 : 512) * as<sz>(run.end - run.begin);
+    const bool large_ok = tot <= kSmallBankCap || (cap.bank_ok && as<sz>(tot) <= ratio_cap);
+    if (large_ok && bytes <= s.fused_kv.size())
         run.kv_rows[r] = tot;
-    else if (r == 1 && tot <= cap.slim && bytes <= s.tile_scratch.size())
+    else if (r == 1 && large_ok && tot <= cap.slim && bytes <= s.tile_scratch.size())
         if (const auto st = (s.tile_scratch.size() - bytes) & ~sz{255}; st >= cap.live && st != 0)
             run.scratch_offset = st, run.kv_rows[r] = tot;
     if (run.kv_rows[r] == 0 && s.compact_prefill_ready && b.global_visible > max_index_topk + awin)
@@ -239,6 +243,11 @@ void plan_fused_ratio(const TargetAttention& s, FusedPrefillRun& run, int r, Fus
 void plan_fused_prefill(TargetAttention& s, FusedPlanCap cap) {
     if (s.plan.lanes.size() > 1 && cap.slim == 0)
         return;
+    i32 pre_lanes = 0;
+    for (const auto& lane : s.plan.lanes)
+        if (lane.request.prefill &&
+            lane.request.end - std::max(lane.request.begin, lane.request.prefix_hit) >= awin)
+            ++pre_lanes;
     i32 off = 0;
     for (const auto& lane : s.plan.lanes) {
         const auto& req = lane.request;
@@ -247,6 +256,7 @@ void plan_fused_prefill(TargetAttention& s, FusedPlanCap cap) {
         off = end;
         if (!req.prefill || req.end - std::max(req.begin, req.prefix_hit) < awin)
             continue;
+        cap.bank_ok = pre_lanes <= 1 || (end - run.begin) >= 256;
         for (int r = 0; r < 2; ++r)
             plan_fused_ratio(s, run, r, cap);
         if (run.kv_rows[0] != 0 || run.kv_rows[1] != 0 || run.compact[0] || run.compact[1])
@@ -562,7 +572,7 @@ void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t
         const auto cs = compact_sparse_prefill_workspace(compact_sparse_prefill_tile_limit);
         const auto live = std::max(tile_scratch_bytes(*this), fast_sparse_prefill_workspace(atile));
         compact_prefill_ready = fused_kv.size() >= bb && cs != 0 && cs <= tile_scratch.size();
-        plan_fused_prefill(*this, {live, sl}), plan_compact_prefill(upper, plan);
+        plan_fused_prefill(*this, {live, sl, true}), plan_compact_prefill(upper, plan);
     }
     if (wide_projection.enabled(plan.rows()))
         wide_projection.reserve(), wide_projection.prepare(wide_weights, stream);

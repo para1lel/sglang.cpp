@@ -22,7 +22,7 @@ constexpr int32_t pk_stages = 6;
 constexpr int32_t pt_stages = 3;
 constexpr int32_t p_threads = 384;
 constexpr int32_t p_tmem_cols = 512;
-constexpr int32_t p_max_qblocks = 64;
+constexpr int32_t p_max_qblocks = 256;
 struct DeviceInfo {
     bool sm100;
     int32_t sms;
@@ -180,6 +180,11 @@ struct alignas(1024) PagedSmem {
     float weights[pq_stages][pq_halves][4 * heads];
     int32_t vis[pq_stages][pq_block];
     int32_t qb_prefix[p_max_qblocks + 1];
+    int32_t qb_row[p_max_qblocks];
+    int32_t qb_cnt[p_max_qblocks];
+    int32_t qb_poff[p_max_qblocks];
+    int32_t qb_vis[p_max_qblocks];
+    int32_t q_blocks;
     uint64_t q_data_full[pq_stages];
     uint64_t q_ready[pq_stages];
     uint64_t q_empty[pq_stages];
@@ -221,18 +226,21 @@ __device__ void paged_q_loader(PagedSmem& smem, const uint32_t* queries,
             continue;
         const auto [qs, qp] = stage_of<pq_stages>(q_step++);
         bar_wait(&smem.q_empty[qs], qp ^ 1U);
+        const int32_t q_start = smem.qb_row[qb];
+        const int32_t q_cnt = smem.qb_cnt[qb];
+        const int32_t q_last = q_start + q_cnt - 1;
 #pragma unroll
         for (int32_t half = 0; half < pq_halves; ++half) {
-            const int32_t q_base = (qb * pq_block) + (half * 4);
+            const int32_t q_base = q_start + (half * 4);
             for (int32_t r = half_lane; r < 4 * heads; r += 2) {
-                const int32_t qr = min(plan.rows - 1, q_base + (r / heads));
+                const int32_t qr = min(q_last, q_base + (r / heads));
                 const int64_t rec = (static_cast<int64_t>(qr) * heads) + (r % heads);
                 smem.q[qs][half][r][swizzled_word(static_cast<uint32_t>(r), word)] =
                     queries[(rec * (packed_words + 1)) + word];
             }
 #pragma unroll
             for (int32_t i = 0; i < 4; ++i) {
-                const int32_t qr = min(plan.rows - 1, q_base + i);
+                const int32_t qr = min(q_last, q_base + i);
                 const int64_t rec = (static_cast<int64_t>(qr) * heads) + lane;
                 smem.sf_q[qs][half][(lane * 4) + i] =
                     queries[(rec * (packed_words + 1)) + packed_words];
@@ -240,9 +248,10 @@ __device__ void paged_q_loader(PagedSmem& smem, const uint32_t* queries,
             }
         }
         if (lane < pq_block) {
-            const int32_t qr = (qb * pq_block) + lane;
             smem.vis[qs][lane] =
-                qr < plan.rows ? max(0, min(plan.spans[qr].global_visible, plan.score_stride)) : 0;
+                lane < q_cnt
+                    ? max(0, min(plan.spans[q_start + lane].global_visible, plan.score_stride))
+                    : 0;
         }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
@@ -254,8 +263,6 @@ __device__ void paged_kv_producer(PagedSmem& smem, IndexPlan plan, PagedWorkRang
     if (!elect_one())
         return;
     const int32_t sp_per_page = plan.page_rows / subpage_rows;
-    const auto* pages = plan.pages + plan.physical_map_offset;
-    const int32_t max_sp = (plan.score_stride + subpage_rows - 1) / subpage_rows;
     constexpr uint32_t tx_bytes = pk_tile * (val_bytes + sizeof(uint32_t));
     constexpr ptrdiff_t half_kv = ptrdiff_t{subpage_rows} * val_bytes;
     int32_t k_step = 0;
@@ -265,6 +272,8 @@ __device__ void paged_kv_producer(PagedSmem& smem, IndexPlan plan, PagedWorkRang
         const TileRange tr = qblock_span(smem, wr, qb);
         if (tr.k0 >= tr.k1)
             continue;
+        const auto* pages = plan.pages + smem.qb_poff[qb];
+        const int32_t max_sp = (smem.qb_vis[qb] + subpage_rows - 1) / subpage_rows;
         for (int32_t kt = tr.k0; kt < tr.k1; ++kt, ++k_step) {
             const auto [ks, kp] = stage_of<pk_stages>(k_step);
             bar_wait(&smem.kv_empty[ks], kp ^ 1U);
@@ -393,13 +402,14 @@ __device__ void paged_math_wg(PagedSmem& smem, float scale, IndexPlan plan, Page
             continue;
         const auto [qs, qp] = stage_of<pq_stages>(q_step++);
         bar_wait(&smem.q_ready[qs], qp);
-        const int32_t q_base = (qb * pq_block) + (wg * 4);
+        const int32_t q_base = smem.qb_row[qb] + (wg * 4);
         int32_t vis[4];
         float* out[4];
 #pragma unroll
         for (int32_t i = 0; i < 4; ++i) {
             vis[i] = smem.vis[qs][(wg * 4) + i];
-            out[i] = plan.scores + (static_cast<int64_t>(q_base + i) * plan.score_stride);
+            const int32_t qr = min(plan.rows - 1, q_base + i);
+            out[i] = plan.scores + (static_cast<int64_t>(qr) * plan.score_stride);
         }
         const float* w_base = smem.weights[qs][wg];
         for (int32_t kt = tr.k0; kt < tr.k1; ++kt, m_step += pq_halves) {
@@ -431,6 +441,50 @@ __device__ void paged_math_wg(PagedSmem& smem, float scale, IndexPlan plan, Page
         bar_arrive(&smem.q_empty[qs]);
     }
 }
+__device__ void build_qblocks(PagedSmem& smem, IndexPlan plan) {
+    int32_t acc = 0;
+    int32_t qb = 0;
+    smem.qb_prefix[0] = 0;
+    if (plan.physical_map_offset >= 0) {
+        const int32_t total = (plan.rows + pq_block - 1) / pq_block;
+        for (; qb < total; ++qb) {
+            const int32_t r0 = qb * pq_block;
+            const int32_t r1 = min(plan.rows, r0 + pq_block);
+            int32_t mv = 0;
+            for (int32_t r = r0; r < r1; ++r)
+                mv = max(mv, min(plan.spans[r].global_visible, plan.score_stride));
+            smem.qb_row[qb] = r0;
+            smem.qb_cnt[qb] = r1 - r0;
+            smem.qb_poff[qb] = plan.physical_map_offset;
+            smem.qb_vis[qb] = mv;
+            acc += (mv + pk_tile - 1) / pk_tile;
+            smem.qb_prefix[qb + 1] = acc;
+        }
+    } else {
+        for (int32_t r = 0; r < plan.rows;) {
+            if (plan.spans[r].global_visible <= 0 || plan.spans[r].page_offset < 0) {
+                ++r;
+                continue;
+            }
+            const int32_t r0 = r;
+            const int32_t poff = plan.spans[r].page_offset;
+            int32_t mv = 0;
+            while (r < plan.rows && r - r0 < pq_block && plan.spans[r].global_visible > 0 &&
+                   plan.spans[r].page_offset == poff) {
+                mv = max(mv, min(plan.spans[r].global_visible, plan.score_stride));
+                ++r;
+            }
+            smem.qb_row[qb] = r0;
+            smem.qb_cnt[qb] = r - r0;
+            smem.qb_poff[qb] = poff;
+            smem.qb_vis[qb] = mv;
+            acc += (mv + pk_tile - 1) / pk_tile;
+            smem.qb_prefix[qb + 1] = acc;
+            ++qb;
+        }
+    }
+    smem.q_blocks = qb;
+}
 __global__ __launch_bounds__(p_threads, 1) void sm100_paged_mqa_kernel(
     const uint32_t* queries, const __nv_bfloat16* weights, IndexPlan plan, float scale,
     const __grid_constant__ CUtensorMap mk, const __grid_constant__ CUtensorMap mks) {
@@ -439,19 +493,8 @@ __global__ __launch_bounds__(p_threads, 1) void sm100_paged_mqa_kernel(
     const auto tid = static_cast<int32_t>(threadIdx.x);
     const int32_t warp = tid / 32;
     const int32_t wg = tid / 128;
-    const int32_t q_blocks = (plan.rows + pq_block - 1) / pq_block;
     if (tid == 0) {
-        int32_t acc = 0;
-        smem.qb_prefix[0] = 0;
-        for (int32_t qb = 0; qb < q_blocks; ++qb) {
-            int32_t mv = 0;
-            const int32_t r0 = qb * pq_block;
-            const int32_t r1 = min(plan.rows, r0 + pq_block);
-            for (int32_t r = r0; r < r1; ++r)
-                mv = max(mv, min(plan.spans[r].global_visible, plan.score_stride));
-            acc += (mv + pk_tile - 1) / pk_tile;
-            smem.qb_prefix[qb + 1] = acc;
-        }
+        build_qblocks(smem, plan);
         init_bars(smem.q_data_full, 32);
         init_bars(smem.q_ready, 1);
         init_bars(smem.q_empty, 257);
@@ -462,10 +505,15 @@ __global__ __launch_bounds__(p_threads, 1) void sm100_paged_mqa_kernel(
         init_bars(smem.tmem_empty, 128);
     }
     __syncthreads();
+    const int32_t q_blocks = smem.q_blocks;
     const int32_t total_tiles = smem.qb_prefix[q_blocks];
-    const auto cta = static_cast<int32_t>(blockIdx.x);
-    const auto grid = static_cast<int32_t>(gridDim.x);
-    const PagedWorkRange wr{q_blocks, (total_tiles * cta) / grid, (total_tiles * (cta + 1)) / grid};
+    const auto cta = static_cast<int64_t>(blockIdx.x);
+    const auto grid = static_cast<int64_t>(gridDim.x);
+    const PagedWorkRange wr{
+        q_blocks,
+        static_cast<int32_t>((total_tiles * cta) / grid),
+        static_cast<int32_t>((total_tiles * (cta + 1)) / grid),
+    };
     if (wr.t_begin >= wr.t_end)
         return;
     if (warp == 0) {
@@ -546,7 +594,9 @@ bool paged_index_score_supported() {
 }
 cudaError_t launch_paged_index_score(const uint8_t* queries, const void* weights, IndexPlan plan,
                                      float weight_scale, cudaStream_t stream) {
-    if (plan.rows > p_max_qblocks * pq_block)
+    const int32_t max_rows =
+        plan.physical_map_offset >= 0 ? p_max_qblocks * pq_block : p_max_qblocks;
+    if (plan.rows > max_rows)
         return cudaErrorInvalidValue;
     const DeviceInfo info = cached_device();
     if (!info.sm100)

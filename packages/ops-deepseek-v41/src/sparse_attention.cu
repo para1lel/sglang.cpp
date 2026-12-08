@@ -486,9 +486,10 @@ __global__ void prepare_prefill(PrefillBatch b, FastScratch s) {
     const auto t = as<i32t>(threadIdx.x);
     const auto sp = b.spans[row];
     const auto win = sp.swa_end - sp.swa_first;
-    const bool ok = sp.global_visible >= 0 && sp.global_visible <= b.global_rows &&
-                    sp.swa_first >= b.window_first && win >= 0 && win <= kSwa &&
-                    sp.swa_end - b.window_first <= b.kv_rows - b.global_rows;
+    const bool ok =
+        (b.top_k == 0 || (sp.global_visible >= 0 && sp.global_visible <= b.global_rows)) &&
+        sp.swa_first >= b.window_first && win >= 0 && win <= kSwa &&
+        sp.swa_end - b.window_first <= b.kv_rows - b.global_rows;
     const auto top = ok ? min(b.top_k, sp.global_visible) : 0;
     const auto cnt = ok ? top + win : 0;
     auto* idx = s.indices + (as<size_t>(row) * kTop);
@@ -716,7 +717,7 @@ size_t fast_sparse_prefill_workspace(int32_t n) {
 }
 cudaError_t fast_sparse_prefill(PrefillBatch b, void* ws, cudaStream_t s) {
     if (fast_sparse_prefill_workspace(b.rows) == 0 || b.scale != kFastScale || b.kv_rows <= 0 ||
-        b.top_k <= 0 || b.top_k > max_index_topk || b.query == nullptr || ws == nullptr)
+        b.top_k < 0 || b.top_k > max_index_topk || b.query == nullptr || ws == nullptr)
         return cudaErrorInvalidValue;
     const auto sc = scratch_at(ws, b.rows);
     prepare_prefill<<<b.rows, kThreads, 0, s>>>(b, sc);

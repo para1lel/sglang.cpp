@@ -358,6 +358,101 @@ __device__ void apply_post(const ApplyA& a, i64t i, const float (&vals)[hc_strea
         a.out[base + (i64(d) * a.w)] = __float2bfloat16(sum);
     }
 }
+struct VecPos {
+    i64t row;
+    i64t col8;
+    i64t i8;
+    i64t base8;
+};
+template <bool solo>
+__device__ void apply_post_vec8(const ApplyA& a, VecPos p, const uint4 (&rraw)[hc_streams]) {
+    const auto* mix = a.coeff + (p.row * hc_coefficients);
+    const uint4 in_v = reinterpret_cast<const uint4*>(a.in)[p.i8];
+    const auto* iv = reinterpret_cast<const bf16*>(&in_v);
+    float rv[hc_streams][8];
+#pragma unroll
+    for (i32t s = 0; s < hc_streams; ++s) {
+        const auto* sv = reinterpret_cast<const bf16*>(&rraw[s]);
+#pragma unroll
+        for (i32t k = 0; k < 8; ++k)
+            rv[s][k] = __bfloat162float(sv[k]);
+    }
+    float in_f[8];
+#pragma unroll
+    for (i32t k = 0; k < 8; ++k)
+        in_f[k] = __bfloat162float(iv[k]);
+    const i64t w8 = a.w / 8;
+    auto* out8 = reinterpret_cast<uint4*>(a.out);
+#pragma unroll
+    for (i32t d = 0; d < hc_streams; ++d) {
+        const float mp = mix[kPost + d];
+        float mc[hc_streams];
+#pragma unroll
+        for (i32t s = 0; s < hc_streams; ++s)
+            mc[s] = mix[kComb + (s * hc_streams) + d];
+        uint4 ov{};
+        auto* ob = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+        for (i32t k = 0; k < 8; ++k) {
+            float sum = solo ? __fmaf_rn(mp, in_f[k], __fmul_rn(mc[0], rv[0][k])) : mp * in_f[k];
+#pragma unroll
+            for (i32t s = solo ? 1 : 0; s < hc_streams; ++s)
+                sum = fmaf(mc[s], rv[s][k], sum);
+            ob[k] = __float2bfloat16(sum);
+        }
+        out8[p.base8 + (i64(d) * w8)] = ov;
+    }
+}
+template <MixOp op>
+__device__ void apply_mix_vec8(const ApplyA& a, VecPos p, const uint4 (&rraw)[hc_streams]) {
+    float coeff[hc_streams];
+    if constexpr (op == MixOp::pre) {
+        const auto* mix = a.coeff + (p.row * hc_coefficients);
+#pragma unroll
+        for (i32t s = 0; s < hc_streams; ++s)
+            coeff[s] = mix[s];
+    }
+    uint4 ov{};
+    auto* ob = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+    for (i32t k = 0; k < 8; ++k) {
+        float sum = 0.0F;
+#pragma unroll
+        for (i32t s = 0; s < hc_streams; ++s) {
+            const float v = __bfloat162float(reinterpret_cast<const bf16*>(&rraw[s])[k]);
+            sum = op == MixOp::mean ? sum + v : fmaf(coeff[s], v, sum);
+        }
+        ob[k] = __float2bfloat16(op == MixOp::mean ? sum / hc_streams : sum);
+    }
+    const i64t dst = op == MixOp::mean ? (p.row * (a.stride / 8)) + p.col8 : p.i8;
+    reinterpret_cast<uint4*>(a.out)[dst] = ov;
+}
+template <MixOp op> __global__ void apply_vec8_k(ApplyA a) {
+    const i64t w8 = a.w / 8;
+    const i64t n8 = a.n / 8;
+    const auto* res8 = reinterpret_cast<const uint4*>(a.res);
+    auto* out8 = reinterpret_cast<uint4*>(a.out);
+    for (i64t i8 = gid(); i8 < n8; i8 += gstep()) {
+        const i64t row = i8 / w8;
+        const i64t col8 = i8 % w8;
+        const VecPos p{row, col8, i8, (row * hc_streams * w8) + col8};
+        if constexpr (op == MixOp::expand) {
+            const uint4 v = reinterpret_cast<const uint4*>(a.in)[i8];
+#pragma unroll
+            for (i32t s = 0; s < hc_streams; ++s)
+                out8[p.base8 + (i64(s) * w8)] = v;
+        } else {
+            uint4 rraw[hc_streams];
+#pragma unroll
+            for (i32t s = 0; s < hc_streams; ++s)
+                rraw[s] = res8[p.base8 + (i64(s) * w8)];
+            if constexpr (op == MixOp::mean || op == MixOp::pre)
+                apply_mix_vec8<op>(a, p, rraw);
+            else
+                apply_post_vec8<op == MixOp::standalone_post>(a, p, rraw);
+        }
+    }
+}
 template <MixOp op> __global__ void apply_k(ApplyA a) {
     for (i64t i = gid(); i < a.n; i += gstep()) {
         const i64t row = i / a.w;
@@ -401,8 +496,15 @@ cudaError_t apply(const void* in, const void* res, const float* c, void* out, i3
         ((op == MixOp::pre || post) && c == nullptr))
         return cudaErrorInvalidValue;
     const i64t n = i64(rows) * w;
-    apply_k<op><<<grid_for(n), kT, 0, s>>>(
-        {as<const bf16*>(in), as<const bf16*>(res), c, as<bf16*>(out), n, w, st});
+    const ApplyA args{as<const bf16*>(in), as<const bf16*>(res), c, as<bf16*>(out), n, w, st};
+    const bool need_in = post || op == MixOp::expand;
+    const bool aln = (reinterpret_cast<uintptr_t>(out) & 15U) == 0U &&
+                     (op == MixOp::expand || (reinterpret_cast<uintptr_t>(res) & 15U) == 0U) &&
+                     (!need_in || (reinterpret_cast<uintptr_t>(in) & 15U) == 0U);
+    if (w % 8 == 0 && (op != MixOp::mean || st % 8 == 0) && aln)
+        apply_vec8_k<op><<<grid_for(n / 8), kT, 0, s>>>(args);
+    else
+        apply_k<op><<<grid_for(n), kT, 0, s>>>(args);
     return cudaGetLastError();
 }
 }

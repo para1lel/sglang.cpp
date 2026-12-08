@@ -400,10 +400,10 @@ __global__ __launch_bounds__(res_threads,
     auto& smem = *reinterpret_cast<RestrictedSmem*>(storage);
     constexpr int32_t tiles_per_row = width / res_k_tile;
     const int32_t total_tiles = plan.rows * tiles_per_row;
-    const auto cta = static_cast<int32_t>(blockIdx.x);
-    const auto grid = static_cast<int32_t>(gridDim.x);
-    const int32_t t_begin = (total_tiles * cta) / grid;
-    const int32_t t_end = (total_tiles * (cta + 1)) / grid;
+    const auto cta = static_cast<int64_t>(blockIdx.x);
+    const auto grid = static_cast<int64_t>(gridDim.x);
+    const auto t_begin = static_cast<int32_t>((total_tiles * cta) / grid);
+    const auto t_end = static_cast<int32_t>((total_tiles * (cta + 1)) / grid);
     if (t_begin >= t_end)
         return;
     const auto warp = static_cast<int32_t>(threadIdx.x / 32);

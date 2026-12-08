@@ -632,10 +632,18 @@ struct DepEngine final : BatchService {
         }
         ranks[r].next = (ranks[r].next + 1) % opt.dep.max_lanes;
     }
-    bool has_ready_decode() const noexcept {
+    int ready_decode_lanes() const noexcept {
+        int n = 0;
         for (const auto& rk : ranks)
             for (const auto& j : rk.lanes)
                 if (j && j->pending.size() < 2 && j->pos >= j->pend)
+                    ++n;
+        return n;
+    }
+    bool has_short_prefill() const noexcept {
+        for (const auto& rk : ranks)
+            for (const auto& j : rk.lanes)
+                if (j && j->pending.size() < 2 && j->pos < j->pend && j->pend - j->pos <= 2048)
                     return true;
         return false;
     }
@@ -659,6 +667,22 @@ struct DepEngine final : BatchService {
                 }
         return n;
     }
+    struct DebtInput {
+        int debt;
+        int dec_lanes;
+        int pre_ranks;
+    };
+    static int next_decode_debt(DebtInput d) noexcept {
+        if (d.dec_lanes == 0)
+            return 0;
+        if (d.pre_ranks == 1)
+            return d.dec_lanes >= 24 ? 2 : 1;
+        if (d.pre_ranks == 2)
+            return 1;
+        if (d.pre_ranks >= 3)
+            return 0;
+        return d.debt > 0 ? d.debt - 1 : 0;
+    }
     void run() {
         try {
             auto dopt = opt.dep;
@@ -667,7 +691,7 @@ struct DepEngine final : BatchService {
             const int cap = dopt.page_capacity;
             ranks = {DepRank(cap), DepRank(cap), DepRank(cap), DepRank(cap)}, started = true,
             cv.notify_all();
-            bool prev_single_prefill = false;
+            int decode_debt = 0;
             for (;;) {
                 sweep_cancelled(m);
                 if (cv.notify_all(); closing)
@@ -675,15 +699,19 @@ struct DepEngine final : BatchService {
                 for (int r = 0; r < kR; ++r)
                     admit(m, r);
                 DepWave w;
-                const bool any_decode = has_ready_decode();
-                const bool skip_prefill =
-                    any_decode && ready_prefill_ranks() == 1 && prev_single_prefill;
+                const int dec_lanes = ready_decode_lanes();
+                const bool any_decode = dec_lanes > 0;
+                if (ready_prefill_ranks() >= 3)
+                    decode_debt = 0;
+                else if (decode_debt > 1 && has_short_prefill())
+                    decode_debt = 1;
+                const bool skip_prefill = any_decode && decode_debt > 0;
                 for (int r = 0; r < kR; ++r)
                     plan_rank(m, r, w, {any_decode, skip_prefill});
                 if (w.width == 0 && skip_prefill)
                     for (int r = 0; r < kR; ++r)
                         plan_rank(m, r, w, {any_decode, false});
-                prev_single_prefill = any_decode && planned_prefill_ranks(w) == 1;
+                decode_debt = next_decode_debt({decode_debt, dec_lanes, planned_prefill_ranks(w)});
                 if (cv.notify_all(); w.width != 0) {
                     DepSteps res;
                     run_wave(lk, m, w, res);

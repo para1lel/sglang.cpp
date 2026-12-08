@@ -482,8 +482,8 @@ void TargetAttention::forward_layer(int32_t layer, ForwardIO io, cudaStream_t st
         owner < 0 ? 0 : std::min(max_index_topk, b.max_visible[cache_ratio(owner) - 1]);
     const bool retained = ret_flag;
     const bool write_win = layer != candidate_layer || upper.rows() == 0;
-    const bool ret_pair = padded_decode && rows >= retained_projection_pair_min_rows &&
-                          rows <= retained_projection_pair_max_rows;
+    const bool ret_pair =
+        rows >= retained_projection_pair_min_rows && rows <= retained_projection_pair_max_rows;
     const bool joined =
         write_win && !tiles.compact && (rows <= compact_projection_pair_rows || ret_pair) &&
         (rows >= kMinP || plan.rows() < kMinP) && w.query_a.format == WeightFormat::mxfp8 &&

@@ -19,7 +19,7 @@ inline constexpr int32_t attention_prefill = 0, attention_decode = 1, head_width
                          hc_coefficients = 24, max_index_topk = 512, max_candidate_blocks = 2048,
                          candidate_block_width = 8, expert_tensor_min_rows = 8,
                          expert_tile_rows = 32, compact_projection_pair_rows = 32,
-                         retained_projection_pair_min_rows = 48,
+                         retained_projection_pair_min_rows = 33,
                          retained_projection_pair_max_rows = 144, qkv_projection_input_width = 5120,
                          qkv_projection_query_rank = 1280;
 struct Matrix {

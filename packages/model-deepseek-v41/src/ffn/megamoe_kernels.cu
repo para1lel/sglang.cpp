@@ -415,39 +415,47 @@ __global__ void scatter_routed_p2p(PeerTable peers, RankArena arena, int top_k) 
         dst[tid + gather_threads] = v1;
     }
 }
-__global__ void combine_reduce(RankArena arena, uint2* out, CombineConfig cfg) {
-    constexpr size_t vec_cols = hidden_width / 4;
+__global__ void combine_reduce(RankArena arena, uint4* out, CombineConfig cfg) {
+    constexpr size_t vec_cols = hidden_width / 8;
     const size_t row = blockIdx.x;
-    const size_t vcol = (static_cast<size_t>(blockIdx.y) * blockDim.x) + threadIdx.x;
+    const size_t vcol = threadIdx.x;
     if (vcol >= vec_cols)
         return;
     const size_t dst_idx = ((static_cast<size_t>(cfg.out_offset) + row) * vec_cols) + vcol;
     if (cfg.dynamic_rows && row >= static_cast<size_t>(*arena.req_rows)) {
-        out[dst_idx] = make_uint2(0U, 0U);
+        out[dst_idx] = make_uint4(0U, 0U, 0U, 0U);
         return;
     }
-    const uint2 sv = reinterpret_cast<const uint2*>(arena.shared_l2_out)[(row * vec_cols) + vcol];
-    float a0 = __uint_as_float(sv.x << 16U);
-    float a1 = __uint_as_float(sv.x & 0xffff0000U);
-    float a2 = __uint_as_float(sv.y << 16U);
-    float a3 = __uint_as_float(sv.y & 0xffff0000U);
-    const auto* comb = reinterpret_cast<const uint2*>(arena.peer_combine_buf);
+    const uint4 sv = reinterpret_cast<const uint4*>(arena.shared_l2_out)[(row * vec_cols) + vcol];
+    float acc[8]{
+        __uint_as_float(sv.x << 16U), __uint_as_float(sv.x & 0xffff0000U),
+        __uint_as_float(sv.y << 16U), __uint_as_float(sv.y & 0xffff0000U),
+        __uint_as_float(sv.z << 16U), __uint_as_float(sv.z & 0xffff0000U),
+        __uint_as_float(sv.w << 16U), __uint_as_float(sv.w & 0xffff0000U),
+    };
+    const auto* comb = reinterpret_cast<const uint4*>(arena.peer_combine_buf);
     const size_t route_base = row * cfg.top_k;
     for (int k = 0; k < cfg.top_k; ++k) {
         const int ex = arena.peer_topk_idx[route_base + k];
         if (ex >= 0 && ex < cfg.total_experts) {
             const float w = arena.peer_topk_w[route_base + k];
-            const uint2 cv = comb[((route_base + k) * vec_cols) + vcol];
-            a0 = fmaf(w, __uint_as_float(cv.x << 16U), a0);
-            a1 = fmaf(w, __uint_as_float(cv.x & 0xffff0000U), a1);
-            a2 = fmaf(w, __uint_as_float(cv.y << 16U), a2);
-            a3 = fmaf(w, __uint_as_float(cv.y & 0xffff0000U), a3);
+            const uint4 cv = comb[((route_base + k) * vec_cols) + vcol];
+            const uint32_t words[4]{cv.x, cv.y, cv.z, cv.w};
+#pragma unroll
+            for (size_t i = 0; i < 4; ++i) {
+                acc[i * 2] = fmaf(w, __uint_as_float(words[i] << 16U), acc[i * 2]);
+                acc[(i * 2) + 1] =
+                    fmaf(w, __uint_as_float(words[i] & 0xffff0000U), acc[(i * 2) + 1]);
+            }
         }
     }
-    const __nv_bfloat162 p0 = __floats2bfloat162_rn(a0, a1);
-    const __nv_bfloat162 p1 = __floats2bfloat162_rn(a2, a3);
-    out[dst_idx] = make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
-                              *reinterpret_cast<const uint32_t*>(&p1));
+    uint32_t packed[4];
+#pragma unroll
+    for (size_t i = 0; i < 4; ++i) {
+        const __nv_bfloat162 p = __floats2bfloat162_rn(acc[i * 2], acc[(i * 2) + 1]);
+        packed[i] = *reinterpret_cast<const uint32_t*>(&p);
+    }
+    out[dst_idx] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
 }
 }
 void launch_pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_t* out_v,
@@ -498,8 +506,9 @@ void launch_scatter_routed(const PeerTable& peers, const RankArena& arena, int t
 }
 void launch_combine_reduce(const RankArena& arena, void* out, int rows, CombineConfig cfg,
                            cudaStream_t stream) {
-    constexpr unsigned blocks_y = ((hidden_width / 4) + 255) / 256;
-    combine_reduce<<<dim3(rows, blocks_y), 256, 0, stream>>>(arena, static_cast<uint2*>(out), cfg);
+    constexpr unsigned threads = hidden_width / 8;
+    combine_reduce<<<static_cast<unsigned>(rows), threads, 0, stream>>>(
+        arena, static_cast<uint4*>(out), cfg);
     check_cuda(cudaGetLastError());
 }
 }

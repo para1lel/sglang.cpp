@@ -267,6 +267,15 @@ CuErr launch_draft_wave(const DraftAttentionRow* rows, int n, CuSt st) {
             s != cudaSuccess)
             return s;
     }
+    if (on > 0 && on <= draft_wave_rows && online[0].cache.kv_heads == gqa_rank_geometry.kv_heads &&
+        std::all_of(online, online + on, [](const PagedDecodeLane& l) {
+            return l.position >= gqa_decode::long_min_position;
+        })) {
+        gqa_decode::EagerTargetBatch b{{}, text_attention_max_tokens};
+        std::copy_n(online, on, b.lanes);
+        const auto sp = gqa_decode::launch_multistage32(b, on, st);
+        return sp == cudaSuccess ? combine_target_batch32(b, on, st) : sp;
+    }
     return on > 0 ? target_split_gqa(online, on, text_attention_max_tokens, st) : cudaSuccess;
 }
 struct BoundVerifyBatch {

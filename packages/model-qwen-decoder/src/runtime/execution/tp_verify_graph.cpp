@@ -47,7 +47,7 @@ cudaError_t exchange_rows(const DeviceBinding* table, int rows, bool output, cud
 
 namespace {
 
-constexpr int graph_slots = 4;
+constexpr int graph_slots = 32;
 constexpr int collectives_per_forward = 2 * layer_count;
 
 std::array<HostBinding*, 2>& active_bindings() {
@@ -91,7 +91,7 @@ struct Layout {
     std::array<int, max_rows> short_rows{}, split_rows{}, short_split_rows{};
     int row_count = 0, lane_count = 0, max_depth = 0;
     int short_count = 0, split_count = 0, long_count = 0, short_split_count = 0;
-    bool singleton_fused = false, ordinary = false;
+    bool singleton_fused = false, ordinary = false, packed_act = false;
     std::array<SplitGroup, max_rows / verification_packet_rows> splits{};
     int split_groups = 0;
     gqa_decode::LongDecodeShape long_shape{};
@@ -212,6 +212,7 @@ std::optional<Layout> plan(const Input& in, int lanes, int rows,
     lay.lane_count = peer.lane_count = lanes;
     lay.row_count = peer.row_count = rows;
     lay.singleton_fused = peer.singleton_fused = singleton_fused;
+    lay.packed_act = peer.packed_act = packed;
     if (!plan_lanes(in[0], streams[0], lay) || !plan_lanes(in[1], streams[1], peer))
         return std::nullopt;
     for (int r = 0; r < rows; ++r)
@@ -310,10 +311,12 @@ struct Rank {
         w.gdn_a = ga + (row * GdnLocal::value_heads);
     }
 
-    bool prepare(const VerificationRow* pkt, const Layout& lay) {
+    bool prepare(const VerificationRow* pkt, const Layout& lay, std::uint8_t* packed_act) {
         auto* conv = packed + qkv_el;
         auto* gb = conv + qkv_el;
         auto* ga = gb + gate_el;
+        auto* fp8_base =
+            packed_act != nullptr ? packed_act : reinterpret_cast<std::uint8_t*>(work[0].logits);
         std::size_t first = 0;
         for (int l = 0; l < lay.lane_count; ++l) {
             const auto& e = lay.lanes[l];
@@ -328,8 +331,14 @@ struct Rank {
                 attention + val,
                 e.depth,
             };
-            for (int d = 0; d < e.depth; ++d)
-                bind_row(work[e.rows[d]], first + static_cast<std::size_t>(d), gb, ga);
+            for (int d = 0; d < e.depth; ++d) {
+                const int r = e.rows[d];
+                bind_row(work[r], first + static_cast<std::size_t>(d), gb, ga);
+                gdn[l].fp8[d] = {
+                    fp8_base + (static_cast<std::ptrdiff_t>(r) * GdnLocal::value_width),
+                    work[r].activation.scales,
+                };
+            }
             first += e.depth;
         }
         for (int i = 0; i < lay.row_count; ++i) {
@@ -361,7 +370,8 @@ struct Rank {
         return true;
     }
 
-    bool prepare(const ForwardLane* pkt, const Layout& lay) {
+    bool prepare(const ForwardLane* pkt, const Layout& lay, const std::uint8_t* packed_act) {
+        (void)packed_act;
         constexpr std::size_t stride = GdnLocal::qkv_width + GdnLocal::value_width;
         static_assert(decoder_batch_max_lanes * stride <= qkv_el);
         auto* scratch = packed + qkv_el;
@@ -494,7 +504,8 @@ class Graph {
     }
 
     template <typename Packet, typename Forward>
-    int replay(const Packet& in, const Layout& lay, const Forward& fwd, bool& replicated) {
+    int replay(const Packet& in, const Layout& lay, const Forward& fwd, bool& replicated,
+               const std::array<std::uint8_t*, 2>& packed_act) {
         if (in_flight) {
             const DeviceScope scope(ranks[0]->device);
             const auto st = cudaEventQuery(ranks[0]->edge);
@@ -510,7 +521,7 @@ class Graph {
             for (int r = 0; r < 2; ++r) {
                 const DeviceScope scope(ranks[r]->device);
                 ranks[r]->allocate_rows(lay.row_count);
-                if (!ranks[r]->prepare(in[r], lay))
+                if (!ranks[r]->prepare(in[r], lay, packed_act[r]))
                     return -1;
             }
             if (!e.executable && !capture(e, in, lay, fwd)) {
@@ -729,7 +740,8 @@ template <typename Packet, typename Forward>
 bool try_replay_graph(std::shared_ptr<Graph>& owner, bool& disabled, cudaStream_t& cap_stream,
                       const Packet& in, const std::optional<Layout>& lay,
                       const std::array<int, 2>& devs, const std::array<cudaStream_t, 2>& streams,
-                      TensorParallel& group, const Forward& fwd, bool& replicated) {
+                      TensorParallel& group, const Forward& fwd, bool& replicated,
+                      const std::array<std::uint8_t*, 2>& packed_act) {
     if (!lay)
         return false;
     cap_stream = streams[0];
@@ -756,7 +768,7 @@ bool try_replay_graph(std::shared_ptr<Graph>& owner, bool& disabled, cudaStream_
     if (!owner->matches(devs, streams))
         return false;
     try {
-        const int two_shot = owner->replay(in, *lay, fwd, replicated);
+        const int two_shot = owner->replay(in, *lay, fwd, replicated, packed_act);
         if (two_shot < 0)
             return false;
         group.record_fused_graph_replay(lay->row_count, collectives_per_forward, two_shot);
@@ -839,7 +851,7 @@ tp_verify_graph::Graph* Decoder::Model::forward_verification_tp(
         if (tp_verify_graph::try_replay_graph(
                 tp->verification_capture, tp->verification_capture_disabled,
                 tp->verification_capture_stream, input, lay, {device, peer.device},
-                {stream, peer_stream}, group, fwd, eager_replicated))
+                {stream, peer_stream}, group, fwd, eager_replicated, {primary_packed, peer_packed}))
             return tp->verification_capture.get();
     }
     eager_replicated = fwd(input);
@@ -881,7 +893,7 @@ bool Decoder::Model::forward_tp(const Model& peer, const ForwardLane* primary_la
         if (tp_verify_graph::try_replay_graph(
                 tp->verification_capture, tp->verification_capture_disabled,
                 tp->verification_capture_stream, input, lay, {device, peer.device},
-                {stream, peer_stream}, group, fwd, replicated))
+                {stream, peer_stream}, group, fwd, replicated, {nullptr, nullptr}))
             return true;
     }
     using forward_detail::embed_forward_lanes;

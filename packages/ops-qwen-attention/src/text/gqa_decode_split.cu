@@ -463,7 +463,7 @@ __device__ void store_warp(Merge& m, const Running& run, int w, int row, int qua
         m.value[w][ev + 1][ch + 1] = run.out[t][3] * u;
     }
 }
-template <bool CacheWeights, typename State>
+template <bool CacheWeights, int Stride = max_splits, typename State>
 __device__ __forceinline__ void merge_warps(State& m, void* scratch, int kv, int split, int h,
                                             int ch) {
     float mx = -CUDART_INF_F;
@@ -487,7 +487,7 @@ __device__ __forceinline__ void merge_warps(State& m, void* scratch, int kv, int
         if constexpr (!CacheWeights)
             val = fmaf(wt, m.value[w][h][ch], val);
     }
-    auto& out = partials(scratch, (kv * H) + h)[split];
+    auto& out = partials<Stride>(scratch, (kv * H) + h)[split];
     if constexpr (!CacheWeights)
         out.value[ch] = val;
     if (CacheWeights || ch == 0) {
@@ -495,9 +495,10 @@ __device__ __forceinline__ void merge_warps(State& m, void* scratch, int kv, int
         out.mass = mass;
     }
 }
+template <int Stride = max_splits>
 __device__ void write_partials(const Merge& m, void* scratch, int kv, int split) {
     for (int i = static_cast<int>(threadIdx.x); i < H * D; i += threads)
-        merge_warps<false>(m, scratch, kv, split, i / D, i % D);
+        merge_warps<false, Stride>(m, scratch, kv, split, i / D, i % D);
 }
 __device__ void write_weighted_partials(Merge& m, void* scratch, int kv, int split,
                                         int thr = threadIdx.x) {
@@ -518,7 +519,7 @@ __device__ __forceinline__ unsigned char* split_storage() {
     alignas(16) extern __shared__ unsigned char shared_raw[];
     return shared_raw;
 }
-template <typename Input, bool SingleStage = false, bool AllowShort = false>
+template <typename Input, bool SingleStage = false, bool AllowShort = false, int FixedSplits = 0>
 __global__ void __launch_bounds__(threads, SingleStage ? 3 : 2)
     split_kernel(const __grid_constant__ Input input) {
     auto* const raw = split_storage();
@@ -526,11 +527,11 @@ __global__ void __launch_bounds__(threads, SingleStage ? 3 : 2)
     const auto lane = AllowShort ? resolve(input) : resolve_input(input);
     const int split = static_cast<int>(blockIdx.x);
     const int kv = static_cast<int>(blockIdx.y);
-    if (!readable(lane) || !tensor_aligned(lane) || split >= split_count(lane.position) ||
-        kv >= lane.cache.kv_heads)
+    constexpr int stride = FixedSplits ? FixedSplits : max_splits;
+    const int splits = FixedSplits ? FixedSplits : split_count(lane.position);
+    if (!readable(lane) || !tensor_aligned(lane) || split >= splits || kv >= lane.cache.kv_heads)
         return;
     const int chunks = lane.position / chunk_tok + 1;
-    const int splits = split_count(lane.position);
     const int first = split * chunks / splits;
     const int last = (split + 1) * chunks / splits;
     const int fp = first / page_chunks;
@@ -583,7 +584,7 @@ __global__ void __launch_bounds__(threads, SingleStage ? 3 : 2)
     if constexpr (SingleStage)
         write_weighted_partials(m, lane.buffers.scratch, kv, split);
     else
-        write_partials(m, lane.buffers.scratch, kv, split);
+        write_partials<stride>(m, lane.buffers.scratch, kv, split);
 }
 int input_kv_heads(const TargetLane& l) {
     return (l.bound.position != nullptr) ? mxfp8_kv_heads : l.eager.cache.kv_heads;
@@ -594,16 +595,21 @@ int input_kv_heads(const TargetBatch& b) {
 int input_kv_heads(const EagerTargetBatch& b) {
     return b.lanes[0].cache.kv_heads;
 }
-template <bool SingleStage = false, bool AllowShort = false, typename Input>
+template <bool SingleStage = false, bool AllowShort = false, int FixedSplits = 0, typename Input>
 CuErr launch_split(const Input& in, int count, CuSt st) {
     constexpr sz sb = sizeof(Shared < SingleStage ? 1 : stages >);
     if (const auto s = sm100_host::configure_dynamic_smem(
-            reinterpret_cast<const void*>(split_kernel<Input, SingleStage, AllowShort>), sb);
+            reinterpret_cast<const void*>(
+                split_kernel<Input, SingleStage, AllowShort, FixedSplits>),
+            sb);
         s != cudaSuccess)
         return s;
-    const int blks =
-        AllowShort ? split_count(decoder::target_split_first_position + chunk_tok - 1) : max_splits;
-    split_kernel<Input, SingleStage, AllowShort>
+    int blks = max_splits;
+    if constexpr (FixedSplits != 0)
+        blks = FixedSplits;
+    else if constexpr (AllowShort)
+        blks = split_count(decoder::target_split_first_position + chunk_tok - 1);
+    split_kernel<Input, SingleStage, AllowShort, FixedSplits>
         <<<dim3(blks, input_kv_heads(in), count), threads, sb, st>>>(in);
     return cudaGetLastError();
 }
@@ -784,5 +790,8 @@ CuErr launch(const EagerTargetBatch& b, int count, CuSt st) {
 }
 CuErr launch_multistage(const EagerTargetBatch& b, int count, CuSt st) {
     return launch_split(b, count, st);
+}
+CuErr launch_multistage32(const EagerTargetBatch& b, int count, CuSt st) {
+    return launch_split<false, false, 32>(b, count, st);
 }
 }

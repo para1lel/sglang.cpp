@@ -13,12 +13,13 @@ template <typename F> const void* fptr(F fn) {
 struct Bf16Shape {
     int ow, rows, chunks;
 };
-template <int C>
-__global__ __launch_bounds__(threads, 1) void bf16_decode(const __grid_constant__ CUtensorMap wm,
-                                                          const __grid_constant__ CUtensorMap am,
-                                                          Bf16Shape sh, bf16* out) {
+template <int C, int Slots = stages, int MinBlocks = 1>
+__global__ __launch_bounds__(threads,
+                             MinBlocks) void bf16_decode(const __grid_constant__ CUtensorMap wm,
+                                                         const __grid_constant__ CUtensorMap am,
+                                                         Bf16Shape sh, bf16* out) {
     alignas(1024) extern __shared__ unsigned char tiles[];
-    __shared__ Pipeline pipe;
+    __shared__ DecodePipeline<Slots> pipe;
     const auto [ow, rows, ch] = sh;
     const int sp = static_cast<int>(gridDim.x);
     const int first = static_cast<int>(blockIdx.x * ch / sp);
@@ -27,7 +28,7 @@ __global__ __launch_bounds__(threads, 1) void bf16_decode(const __grid_constant_
     const int ar = static_cast<int>(blockIdx.z * C);
     const int act = min(C, rows - ar);
     float res[C];
-    bf16_tile(pipe, tiles, &wm, &am, wr, ar, first, cnt, act, res);
+    bf16_tile<C, Slots>(pipe, tiles, &wm, &am, wr, ar, first, cnt, act, res);
     store_result(res, reinterpret_cast<float*>(tiles), sp, act, wr, ow, ar, out);
 }
 constexpr int scatter_stages = 4;
@@ -77,19 +78,38 @@ OptErr try_text_bf16_decode_sm100(const bf16* w, const bf16* x, int ow, int iw, 
         return p;
     const int ch = iw / bf16_chunk_elements;
     const int rbs = (ow + tile_rows - 1) / tile_rows;
+    const int cols = bf16_columns(rows);
+    const bool split_fc = rbs <= 80 && ch >= 32;
+    const int slots = split_fc ? scatter_stages : stages;
+    const void* k = nullptr;
+    if (split_fc) {
+        if (cols == 16)
+            k = fptr(bf16_decode<16, scatter_stages, 2>);
+        else if (cols == 32)
+            k = fptr(bf16_decode<32, scatter_stages, 2>);
+        else
+            k = fptr(bf16_decode<tile_cols, scatter_stages, 2>);
+    } else {
+        if (cols == 16)
+            k = fptr(bf16_decode<16>);
+        else if (cols == 32)
+            k = fptr(bf16_decode<32>);
+        else
+            k = fptr(bf16_decode<tile_cols>);
+    }
+    const int stage_smem = slots * (weight_bytes + (cols * 128));
     SplitPlan p{};
-    if (const auto s = plan_bf16(t, rbs, ch, p); s != cudaSuccess)
+    if (const auto s = plan_splits(k, t, rbs, ch, stage_smem, 0, p); s != cudaSuccess)
         return s;
     if (p.splits == 0)
         return std::nullopt;
-    const int cols = bf16_columns(rows);
-    const void* k = fptr(bf16_decode<tile_cols>);
-    if (cols != tile_cols) {
-        k = cols == 16 ? fptr(bf16_decode<16>) : fptr(bf16_decode<32>);
-        int lim = 0;
-        if (const auto s = configure(k, t.device, lim); s != cudaSuccess)
-            return s;
-    }
+    int lim = 0;
+    if (const auto s = configure(k, t.device, lim); s != cudaSuccess)
+        return s;
+    const int smem =
+        std::max(stage_smem, p.splits > 1 ? cols * tile_rows * static_cast<int>(sizeof(float)) : 0);
+    if (smem > lim)
+        return std::nullopt;
     CUtensorMap wm;
     CUtensorMap am;
     if (const auto e = encode_bf16(t, wm, w, ow, am, x, rows, cols, iw); !e || *e != cudaSuccess)
@@ -97,7 +117,7 @@ OptErr try_text_bf16_decode_sm100(const bf16* w, const bf16* x, int ow, int iw, 
     Bf16Shape sh{ow, rows, ch};
     void* args[] = {&wm, &am, &sh, static_cast<void*>(&out)};
     const dim3 grid(p.splits, rbs, ((rows - 1) / cols) + 1);
-    return launch_split(k, grid, stages * (weight_bytes + (cols * 128)), args, st, grid.x);
+    return launch_split(k, grid, smem, args, st, grid.x);
 }
 OptErr decode_proj::scatter_bf16_head(const bf16* w, const bf16* x, int ow, int iw, int rows,
                                       bf16* const* out, CuSt st) {

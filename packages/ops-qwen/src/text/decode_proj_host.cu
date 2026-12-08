@@ -148,32 +148,62 @@ bool aligned16(const void* p) {
 namespace {
 struct PlanEntry {
     const void* kernel;
-    int dev, rblks, kblks;
+    int dev, rblks, kblks, fx, pb, cta_threads;
     SplitPlan plan;
 };
-int resident_ctas(const void* k, const LaunchTarget& tgt, SplitPlan p) {
+int resident_ctas(const void* k, const LaunchTarget& tgt, SplitPlan p, int cta_threads) {
     const auto [sp, bytes] = p;
     if (sp == 1) {
         int b = 0;
-        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, k, threads, bytes) == cudaSuccess
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, k, cta_threads, bytes) ==
+                       cudaSuccess
                    ? b * tgt.sm_count
                    : 0;
     }
     cudaLaunchAttribute a{};
     a.id = cudaLaunchAttributeClusterDimension;
     a.val.clusterDim = {static_cast<unsigned>(sp), 1, 1};
-    cudaLaunchConfig_t c{dim3(sp), dim3(threads), static_cast<std::size_t>(bytes), nullptr, &a, 1};
+    cudaLaunchConfig_t c{
+        dim3(sp), dim3(cta_threads), static_cast<std::size_t>(bytes), nullptr, &a, 1,
+    };
     int cl = 0;
     return cudaOccupancyMaxActiveClusters(&cl, k, &c) == cudaSuccess ? cl * sp : 0;
 }
+struct TmaCacheKey {
+    const void* ptr = nullptr;
+    int rows = 0, width = 0, box_rows = 0, element_bytes = 0;
+    CUtensorMapDataType type = CU_TENSOR_MAP_DATA_TYPE_UINT8;
+    CUtensorMapL2promotion pr = CU_TENSOR_MAP_L2_PROMOTION_NONE;
+    bool operator==(const TmaCacheKey& o) const = default;
+};
+struct TmaCacheEntry {
+    TmaCacheKey key{};
+    CUtensorMap map{};
+    bool valid = false;
+};
+constexpr std::size_t tma_cache_sets = 512;
+constexpr std::size_t tma_cache_ways = 4;
+struct TmaCacheSet {
+    TmaCacheEntry ways[tma_cache_ways]{};
+    std::uint8_t next = 0;
+};
+std::size_t tma_cache_hash(const TmaCacheKey& k) {
+    auto h = reinterpret_cast<std::uintptr_t>(k.ptr) >> 4;
+    h ^= static_cast<std::size_t>(k.rows) * 0x9e3779b97f4a7c15ULL;
+    h ^= static_cast<std::size_t>(k.width) * 0xbf58476d1ce4e5b9ULL;
+    h ^= static_cast<std::size_t>(k.box_rows) * 0x94d049bb133111ebULL;
+    h ^= (static_cast<std::size_t>(k.type) << 8) ^ static_cast<std::size_t>(k.pr);
+    return (h ^ (h >> 16) ^ (h >> 32)) & (tma_cache_sets - 1);
+}
 }
 CuErr plan_splits(const void* k, const LaunchTarget& tgt, int rb, int kb, int fx, int pb,
-                  SplitPlan& plan) {
+                  SplitPlan& plan, int cta_threads) {
     static std::mutex mu;
     static std::vector<PlanEntry> cache;
     std::scoped_lock lock(mu);
     for (const auto& e : cache)
-        if (e.kernel == k && e.dev == tgt.device && e.rblks == rb && e.kblks == kb) {
+        if (e.kernel == k && e.dev == tgt.device && e.rblks == rb && e.kblks == kb && e.fx == fx &&
+            e.pb == pb && e.cta_threads == cta_threads) {
             plan = e.plan;
             return cudaSuccess;
         }
@@ -189,42 +219,47 @@ CuErr plan_splits(const void* k, const LaunchTarget& tgt, int rb, int kb, int fx
             continue;
         if (fb.splits == 0)
             fb = {sp, bytes};
-        if (const int ctas = rb * sp; ctas > bctas && ctas <= resident_ctas(k, tgt, {sp, bytes})) {
+        if (const int ctas = rb * sp;
+            ctas > bctas && ctas <= resident_ctas(k, tgt, {sp, bytes}, cta_threads)) {
             best = {sp, bytes};
             bctas = ctas;
         }
     }
     plan = best.splits != 0 ? best : fb;
-    cache.push_back({k, tgt.device, rb, kb, plan});
+    cache.push_back({k, tgt.device, rb, kb, fx, pb, cta_threads, plan});
     return cudaSuccess;
 }
-OptErr prepare_gate_cluster(const void* k, const LaunchTarget& tgt, GateClusterWork work) {
+OptErr prepare_gate_cluster(const void* k, const LaunchTarget& tgt, GateClusterWork work,
+                            int cta_threads) {
     const auto [cl, bytes] = work;
     struct Res {
         const void* kernel;
-        int bytes, active;
+        int bytes, cta_threads, active;
     };
     static std::mutex mu;
-    static Res res[max_devices]{};
+    static std::vector<Res> res[max_devices];
     if (static_cast<unsigned>(tgt.device) >= max_devices)
         return cudaErrorInvalidDevice;
     std::scoped_lock lock(mu);
-    auto& e = res[tgt.device];
-    if (e.kernel != k || e.bytes != bytes) {
-        int ok = 0;
-        if (const auto s = cudaDeviceGetAttribute(&ok, cudaDevAttrClusterLaunch, tgt.device);
-            s != cudaSuccess)
-            return s;
-        if (ok == 0) {
-            e = {k, bytes, -1};
-            return std::nullopt;
-        }
-        int lim = 0;
-        if (const auto s = configure(k, tgt.device, lim); s != cudaSuccess)
-            return s;
-        e = {k, bytes, bytes <= lim ? resident_ctas(k, tgt, {2, bytes}) : 0};
+    auto& entries = res[tgt.device];
+    for (const auto& e : entries)
+        if (e.kernel == k && e.bytes == bytes && e.cta_threads == cta_threads)
+            return e.active < 2 ? std::nullopt : OptErr(cudaSuccess);
+    int ok = 0;
+    if (const auto s = cudaDeviceGetAttribute(&ok, cudaDevAttrClusterLaunch, tgt.device);
+        s != cudaSuccess)
+        return s;
+    if (ok == 0) {
+        entries.push_back({k, bytes, cta_threads, -1});
+        return std::nullopt;
     }
-    return e.active < 2 * cl ? std::nullopt : OptErr(cudaSuccess);
+    int lim = 0;
+    if (const auto s = configure(k, tgt.device, lim); s != cudaSuccess)
+        return s;
+    const int active = bytes <= lim ? resident_ctas(k, tgt, {2, bytes}, cta_threads) : 0;
+    entries.push_back({k, bytes, cta_threads, active});
+    (void)cl;
+    return active < 2 ? std::nullopt : OptErr(cudaSuccess);
 }
 CUresult encode_map(const LaunchTarget& tgt, CUtensorMap& m, const void* d, CUtensorMapDataType t,
                     int eb, int r, int w, int br) {
@@ -237,6 +272,15 @@ CUresult encode_tiled_map(const LaunchTarget& tgt, CUtensorMap& m, const void* d
 }
 CUresult encode_tiled_map(PFN_cuTensorMapEncodeTiled_v12000 enc, CUtensorMap& m, const void* d,
                           TiledMapShape sh, CUtensorMapL2promotion pr) {
+    thread_local TmaCacheSet cache[tma_cache_sets];
+    const TmaCacheKey key{d, sh.rows, sh.width, sh.box_rows, sh.element_bytes, sh.type, pr};
+    auto& set = cache[tma_cache_hash(key)];
+    for (const auto& e : set.ways) {
+        if (e.valid && e.key == key) {
+            m = e.map;
+            return CUDA_SUCCESS;
+        }
+    }
     const cuuint64_t dims[] = {static_cast<cuuint64_t>(sh.width), static_cast<cuuint64_t>(sh.rows)};
     const cuuint64_t str[] = {static_cast<cuuint64_t>(sh.width) * sh.element_bytes};
     const cuuint32_t box[] = {
@@ -244,9 +288,16 @@ CUresult encode_tiled_map(PFN_cuTensorMapEncodeTiled_v12000 enc, CUtensorMap& m,
         static_cast<cuuint32_t>(sh.box_rows),
     };
     const cuuint32_t estr[] = {1, 1};
-    return enc(&m, sh.type, 2, reinterpret_cast<void*>(reinterpret_cast<CUdeviceptr>(d)), dims, str,
-               box, estr, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, pr,
-               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    const auto r = enc(&m, sh.type, 2, reinterpret_cast<void*>(reinterpret_cast<CUdeviceptr>(d)),
+                       dims, str, box, estr, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                       CU_TENSOR_MAP_SWIZZLE_128B, pr, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r == CUDA_SUCCESS) {
+        auto& slot = set.ways[set.next];
+        set.next = static_cast<std::uint8_t>((static_cast<std::size_t>(set.next) + 1U) &
+                                             (tma_cache_ways - 1U));
+        slot = {key, m, true};
+    }
+    return r;
 }
 CuErr launch_split(const void* k, dim3 g, int bytes, void** args, CuSt st, unsigned cl) {
     return launch_split(k, g, bytes, args, st, cl, dim3(threads));

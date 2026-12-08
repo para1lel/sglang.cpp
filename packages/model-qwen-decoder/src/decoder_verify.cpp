@@ -419,6 +419,24 @@ void select_verification_winners(const VerificationRow* rows, int count, cudaStr
     }
 }
 
+void normalize_final_batch(const DecoderModel& model, const VerificationRow* rows, int count,
+                           Bf16* packed, cudaStream_t stream) {
+    if (count == 1) {
+        model.normalize_final(*rows[0].work, stream);
+        if (packed != nullptr)
+            copy_cuda_async(packed, rows[0].work->normalized, hidden_size * sizeof(Bf16),
+                            cudaMemcpyDeviceToDevice, stream, "Pack single final norm row");
+        return;
+    }
+    std::array<TextFinalRmsRow, max_wide_mtp_rows> rms{};
+    for (int i = 0; i < count; ++i) {
+        const auto& w = *rows[i].work;
+        rms[i] = {w.hidden, w.residual, w.normalized};
+    }
+    check(text_final_rms_batch(rms.data(), count, model.final_norm, packed, stream),
+          "Normalize target verification batch");
+}
+
 bool score_wide_bf16_target_rows(const DecoderModel& model, const VerificationRow* rows, int count,
                                  cudaStream_t stream, bool packetized, const MtpRound* rounds) {
     static_assert(bf16_head_wide_rows * hidden_size <=
@@ -432,17 +450,78 @@ bool score_wide_bf16_target_rows(const DecoderModel& model, const VerificationRo
             return false;
         first += sz;
     }
+    auto* staging = head_staging(rows->verification);
+    normalize_final_batch(model, rows, count, staging, stream);
     std::array<Bf16HeadRow, bf16_head_wide_rows> proj{};
-    for (int i = 0; i < count; ++i) {
-        model.normalize_final(*rows[i].work, stream);
-        proj[i] = {rows[i].work->normalized, rows[i].work->logits};
-    }
+    for (int i = 0; i < count; ++i)
+        proj[i] = {staging + (static_cast<std::ptrdiff_t>(i) * hidden_size), rows[i].work->logits};
     const auto st =
         project_bf16_head_wide(model.lm_head.values, model.lm_head.rows, model.lm_head.columns,
-                               proj.data(), count, head_staging(rows->verification), stream);
+                               proj.data(), count, staging, stream);
     if (!st)
         return false;
     check(*st, "Project target verification rows through the BF16 head");
+    select_verification_winners(rows, count, stream, rounds);
+    return true;
+}
+
+bool score_wide_bf16_target_rows_tp(const DecoderModel& model, const DecoderModel& peer,
+                                    const VerificationRow* rows, const VerificationRow* peer_rows,
+                                    int count, cudaStream_t stream, cudaStream_t peer_stream,
+                                    const MtpRound* rounds, Bf16* peer_staging) {
+    if (model.tp == nullptr || !model.tp->peer_logits_p2p || model.tp->peer_head_ready == nullptr ||
+        !peer.mtp_weights || count < 2 || count > bf16_head_wide_rows)
+        return false;
+    const int vbegin = peer.mtp_weights->vocab_begin;
+    const int peer_vrows = peer.mtp_weights->lm_head.rows;
+    if (vbegin <= 0 || peer_vrows <= 0 || vbegin + peer_vrows != model.lm_head.rows ||
+        vbegin % 128 != 0 || peer_vrows % 128 != 0)
+        return false;
+    auto* staging0 = head_staging(rows->verification);
+    auto* staging1 = head_staging(peer_rows->verification);
+    if (staging1 == nullptr)
+        staging1 = peer_staging;
+    if (staging0 == nullptr || staging1 == nullptr)
+        return false;
+    normalize_final_batch(model, rows, count, staging0, stream);
+    {
+        const DeviceScope scope(peer.device);
+        normalize_final_batch(peer, peer_rows, count, staging1, peer_stream);
+    }
+    std::array<Bf16HeadRow, bf16_head_wide_rows> proj0{};
+    std::array<Bf16HeadRow, bf16_head_wide_rows> proj1{};
+    for (int i = 0; i < count; ++i) {
+        const auto off = static_cast<std::ptrdiff_t>(i) * hidden_size;
+        proj0[i] = {staging0 + off, rows[i].work->logits};
+        proj1[i] = {staging1 + off, rows[i].work->logits + vbegin};
+    }
+    const auto st0 = project_bf16_head_wide(model.lm_head.values, vbegin, model.lm_head.columns,
+                                            proj0.data(), count, staging0, stream);
+    if (!st0)
+        return false;
+    check(*st0, "Project primary TP verification rows through sharded BF16 head");
+    {
+        const DeviceScope scope(peer.device);
+        const auto st1 = project_bf16_head_wide(peer.mtp_weights->lm_head.values, peer_vrows,
+                                                peer.mtp_weights->lm_head.columns, proj1.data(),
+                                                count, staging1, peer_stream);
+        if (st1) {
+            check(*st1, "Project peer TP verification rows through sharded BF16 head");
+        } else {
+            std::array<TextBf16Projection, bf16_head_wide_rows> fb{};
+            for (int i = 0; i < count; ++i)
+                fb[i] = {proj1[i].input, proj1[i].output};
+            for (int f = 0; f < count; f += text_fp8_max_batch)
+                check(text_bf16_gemm(peer.mtp_weights->lm_head.values, peer_vrows,
+                                     peer.mtp_weights->lm_head.columns, fb.data() + f,
+                                     std::min(count - f, text_fp8_max_batch), peer_stream),
+                      "Fallback peer TP BF16 head projection");
+        }
+        check(cudaEventRecord(model.tp->peer_head_ready, peer_stream),
+              "Record peer sharded BF16 head completion");
+    }
+    check(cudaStreamWaitEvent(stream, model.tp->peer_head_ready, 0),
+          "Wait for peer sharded BF16 head");
     select_verification_winners(rows, count, stream, rounds);
     return true;
 }
@@ -487,8 +566,7 @@ bool project_bf16_verification_packet(Bf16Weight head, const VerificationRow* ro
 void score_verification_packet(const DecoderModel& model, const VerificationRow* rows, int size,
                                const TcVocabScratch* vocab, cudaStream_t stream, bool short_pkt,
                                const MtpRound* rounds) {
-    for (int i = 0; i < size; ++i)
-        model.normalize_final(*rows[i].work, stream);
+    normalize_final_batch(model, rows, size, nullptr, stream);
     const bool short_rows = short_pkt && size == tc_vocab_short_rows;
     if (vocab != nullptr && (short_rows || size == tc_vocab_rows || size <= tc_vocab_narrow_rows) &&
         score_tc_verification_packet(model, rows, size, *vocab, stream, short_rows))
@@ -810,13 +888,22 @@ bool Decoder::Model::verify_mtp_tp(
                                 peer_stream, group, primary_partials, peer_partials, primary_packed,
                                 peer_packed, vocabulary != nullptr, capture, eager_replicated);
     const tp_verify_graph::Submission submitted(group, captured);
-    if (count <= decoder_batch_max_mtp_lanes) {
+    bool peer_normed = false;
+    if (vocabulary == nullptr &&
+        score_wide_bf16_target_rows_tp(*this, peer, rows.data(), peer_rows.data(), total, stream,
+                                       peer_stream, rounds, reinterpret_cast<Bf16*>(peer_packed))) {
+        peer_normed = true;
+    } else if (count <= decoder_batch_max_mtp_lanes) {
         if (vocabulary != nullptr ||
             !score_wide_bf16_target_rows(*this, rows.data(), total, stream, false, rounds))
             score_verification_packet(*this, rows.data(), total, vocabulary, stream, count == 2,
                                       rounds);
     } else if (!score_paired_target_rows(*this, rows.data(), total, vocabulary, stream)) {
         score_target_rows(*this, rows.data(), total, vocabulary, stream, true, rounds);
+    }
+    if (!peer_normed) {
+        const DeviceScope peer_scope(peer.device);
+        normalize_final_batch(peer, peer_rows.data(), total, nullptr, peer_stream);
     }
     read_round_results(rounds, count, sampling_scratch, scratch, logprob_workspace,
                        verifiers.data(), stream);

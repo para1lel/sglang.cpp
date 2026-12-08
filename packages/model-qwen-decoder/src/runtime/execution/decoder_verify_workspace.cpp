@@ -189,8 +189,7 @@ GraphShape graph_shape(const VerificationRow* rows, int total, int sequences, bo
         first += w;
     }
     if (!packed && wide_forward && sequences == wide_mtp_lanes && total == wide_mtp_rows &&
-        shape.long_decode[0].splits == gqa_decode::max_splits &&
-        shape.long_decode[1] == shape.long_decode[0] &&
+        shape.long_decode[0].splits != 0 && shape.long_decode[1] == shape.long_decode[0] &&
         std::all_of(history.begin(), history.begin() + total, [](bool s) { return s; })) {
         shape.long_decode[1] = {};
     }
@@ -264,8 +263,7 @@ void upload_long_history(const VerificationSequence* seqs, int count, const Grap
         copy_cuda_async(dev->history[dst], host.history[src], sizeof(host.history[0]),
                         cudaMemcpyHostToDevice, stream, "Upload verifier graph tensor maps");
     };
-    if (count >= 3 && count <= decoder_batch_max_mtp_lanes &&
-        shape.long_decode[0].splits == gqa_decode::max_splits) {
+    if (count >= 3 && count <= decoder_batch_max_mtp_lanes && shape.long_decode[0].splits != 0) {
         std::array<int, decoder_batch_max_mtp_lanes> lanes{};
         int n = 0;
         for (int i = 0; i < count; ++i)
@@ -331,6 +329,28 @@ bool upload_graph_scratch(GraphScratch& s, const VerificationSequence* seqs, int
                 seqs[lane].count,
             };
     }
+    const bool wide_fwd = shape.packed || count > decoder_batch_max_mtp_lanes;
+    for (int first = 0, p = 0; first < total;) {
+        const int w = wide_fwd ? total : shape.packet_rows[p++];
+        if (w >= fused_verify_rows) {
+            auto* base = wide_fwd ? s.packed_activation
+                                  : reinterpret_cast<std::uint8_t*>(
+                                        active_ws(s.workspaces[rows[first].binding_lane])
+                                            .work[rows[first].binding_row]
+                                            .logits);
+            for (int i = 0; i < w; ++i) {
+                const auto& r = rows[first + i];
+                const auto& wk = active_ws(s.workspaces[r.binding_lane]).work[r.binding_row];
+                const TextFp8Activation act{
+                    base + (static_cast<std::ptrdiff_t>(i) * GdnFull::value_width),
+                    wk.activation.scales,
+                };
+                for (auto& layer : host.gdn)
+                    layer[r.binding_lane].fp8[r.binding_row] = act;
+            }
+        }
+        first += w;
+    }
     for (int i = 0; i < total; ++i) {
         const auto& row = rows[i];
         const auto& seq = seqs[row.binding_lane];
@@ -381,9 +401,9 @@ bool VerificationGraph::replay(const DecoderModel& model, const VerificationSequ
         if (slot->used != 0)
             g.execution.get().reset_verification_graph(static_cast<int>(slot - g.slots.begin()));
         *slot = {shape, ++g.clock};
-        return false;
+    } else {
+        slot->used = ++g.clock;
     }
-    slot->used = ++g.clock;
     const auto bind_row = [&](VerificationRow r) {
         return bind_verification_row(r, shape, *g.scratch);
     };
@@ -581,7 +601,7 @@ int collect_long_seqs(const VerificationRow* rows, int n, LongSeqs& seqs) {
     return sc;
 }
 
-constexpr int rank_batch_min_pos = 8191;
+constexpr int rank_batch_min_pos = gqa_decode::long_min_position;
 }
 
 bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows,

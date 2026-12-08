@@ -31,9 +31,10 @@ bool aligned16(const void* p);
 OptErr scatter_bf16_head(const CuBf16* w, const CuBf16* x, int ow, int iw, int rows,
                          CuBf16* const* o, CuSt s);
 CuErr configure(const void* k, int dev, int& limit);
-OptErr prepare_gate_cluster(const void* k, const LaunchTarget& tgt, GateClusterWork w);
+OptErr prepare_gate_cluster(const void* k, const LaunchTarget& tgt, GateClusterWork w,
+                            int cta_threads = 192);
 CuErr plan_splits(const void* k, const LaunchTarget& tgt, int rb, int kb, int fx, int pb,
-                  SplitPlan& plan);
+                  SplitPlan& plan, int cta_threads = 192);
 OptErr prepare_bf16_single_split(const LaunchTarget& tgt, int rbs, int chunks);
 CUresult encode_map(const LaunchTarget& tgt, CUtensorMap& m, const void* d, CUtensorMapDataType t,
                     int eb, int rows, int w, int br);

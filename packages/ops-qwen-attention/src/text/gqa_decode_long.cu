@@ -535,7 +535,7 @@ std::optional<cudaError_t> encode_maps(const LongRequest* batch, int reqs, LongT
         CUtensorMap nat{};
         const auto res = enc(&nat, CU_TENSOR_MAP_DATA_TYPE_UINT8, R, d, sh, str, bx, el,
                              CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-                             CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                             CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
         if (res == CUDA_SUCCESS)
             map = std::bit_cast<LongTensorMap>(nat);
         return res;
@@ -572,7 +572,7 @@ std::optional<cudaError_t> long_decode_supported() {
     return info.max_smem_optin >= static_cast<int>(sizeof(Shared)) ? std::optional{cudaSuccess}
                                                                    : std::nullopt;
 }
-template <auto Reg, auto Rank, auto Wide, typename Batch, typename... Extra>
+template <auto Reg, auto Rank, auto Triple, auto Quad, auto Wide, typename Batch, typename... Extra>
 cudaError_t submit_long(const Batch& batch, int reqs, int kvhs, LongDecodeShape shape,
                         cudaStream_t stream, const Extra&... extra) {
     auto k = Reg;
@@ -580,6 +580,10 @@ cudaError_t submit_long(const Batch& batch, int reqs, int kvhs, LongDecodeShape 
         k = Wide;
     else if (shape.splits == long_single_rank_splits)
         k = Rank;
+    else if (shape.splits == long_triple_rank_splits)
+        k = Triple;
+    else if (shape.splits == long_quad_rank_splits)
+        k = Quad;
     auto s = long_decode_status(
         cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared)));
     if (s != cudaSuccess)
@@ -597,19 +601,26 @@ cudaError_t long_decode_status(cudaError_t status) {
     return sm100_host::take_launch_status(status);
 }
 LongDecodeShape long_decode_shape(const LongBatch& batch, int reqs) {
-    bool rw = reqs == long_rank_wide_requests;
+    bool rw = reqs >= decoder::sm100_wide_draft_lanes;
+    bool all_rank = true;
     for (int i = 0; i < reqs; ++i) {
         const auto& r = batch.requests[i];
         if (r.count < 1 || r.count > long_rows)
             return {};
-        rw &= r.count == long_rows && r.cache.kv_heads == gqa_rank_geometry.kv_heads &&
-              r.first >= long_min_position && r.first < long_rank_wide_end;
+        const bool rank = r.cache.kv_heads == gqa_rank_geometry.kv_heads;
+        all_rank &= rank && r.first >= long_min_position;
+        rw &= r.count == long_rows && r.first >= long_min_position && r.first < long_rank_wide_end;
     }
     if (rw)
         return {long_rank_wide_splits};
-    if (reqs == 1 && batch.requests[0].cache.kv_heads == gqa_rank_geometry.kv_heads &&
-        batch.requests[0].first >= long_min_position)
-        return {long_single_rank_splits};
+    if (all_rank) {
+        if (reqs <= 2)
+            return {long_single_rank_splits};
+        if (reqs == 3)
+            return {long_triple_rank_splits};
+        if (reqs == 4)
+            return {long_quad_rank_splits};
+    }
     return {max_splits};
 }
 std::optional<cudaError_t> prepare_long_decode_binding(LongGraphBinding& binding) {
@@ -632,6 +643,7 @@ std::optional<cudaError_t> launch_long_decode(LongBatch& batch, int reqs, cudaSt
     if (!enc || *enc != cudaSuccess)
         return enc;
     return submit_long<decode_long<max_splits>, decode_long<long_single_rank_splits>,
+                       decode_long<long_triple_rank_splits>, decode_long<long_quad_rank_splits>,
                        decode_long<long_rank_wide_splits>>(
         batch, reqs, batch.requests[0].cache.kv_heads, shape, stream, maps);
 }
@@ -640,6 +652,8 @@ std::optional<cudaError_t> launch_long_decode(BoundLongBatch& batch, int reqs, i
     if (reqs < 1 || reqs > long_requests || shape.splits == 0)
         return std::nullopt;
     return submit_long<decode_bound_long<max_splits>, decode_bound_long<long_single_rank_splits>,
+                       decode_bound_long<long_triple_rank_splits>,
+                       decode_bound_long<long_quad_rank_splits>,
                        decode_bound_long<long_rank_wide_splits>>(batch, reqs, kv_heads, shape,
                                                                  stream);
 }

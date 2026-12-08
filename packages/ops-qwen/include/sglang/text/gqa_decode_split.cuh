@@ -35,6 +35,7 @@ CuErr launch(const EagerTargetBatch& b, int count, CuSt s);
 CuErr launch_short(const TargetBatch& b, int count, CuSt s);
 CuErr launch_short(const EagerTargetBatch& b, int count, CuSt s);
 CuErr launch_multistage(const EagerTargetBatch& b, int count, CuSt s);
+CuErr launch_multistage32(const EagerTargetBatch& b, int count, CuSt s);
 OptErr try_launch_reuse(const EagerTargetBatch& b, int count, CuSt s);
 SplitVariant split_variant(const decoder::PagedDecodeLane* l, int count, int end,
                            bool reuse = true);

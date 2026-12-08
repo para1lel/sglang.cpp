@@ -310,6 +310,10 @@ bool use_ragged_tmem(Mxfp8KvCache c, Mxfp8PageTable p, decoder::GqaPrefillRows r
     const int vis = rows.position + rows.count;
     if (vis > max_multirow_visible_tokens)
         return rows.count >= 1 && rows.count < FC && vis <= text_attention_max_tokens;
+    if (rows.count >= 1 && rows.count < FC && vis >= 2048 &&
+        valid_paged_prefill_sequence({c, p, rows.position, rows.count, qs, out}, 1,
+                                     max_multirow_visible_tokens))
+        return true;
     return default_ragged_prefill(c, rows.position, rows.count) ||
            default_ragged_prefill_tail({c, p, rows.position, rows.count, qs, out},
                                        max_multirow_visible_tokens) ||

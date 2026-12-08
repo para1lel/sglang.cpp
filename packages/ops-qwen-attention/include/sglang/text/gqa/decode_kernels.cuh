@@ -49,4 +49,5 @@ CuErr launch_draft_range_scores(Mxfp8KvCache c, const std::int32_t* p, int n, co
 CuErr launch_draft_vector_attention(Mxfp8KvCache c, const std::int32_t* p, int pos, const CuBf16* q,
                                     CuBf16* out, decoder::ExactGqaWorkspace ws, CuSt st);
 CuErr combine_target_batch(const gqa_decode::EagerTargetBatch& b, int n, CuSt st);
+CuErr combine_target_batch32(const gqa_decode::EagerTargetBatch& b, int n, CuSt st);
 }

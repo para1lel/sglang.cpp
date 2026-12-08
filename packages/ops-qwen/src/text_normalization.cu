@@ -94,7 +94,7 @@ __global__ __launch_bounds__(BT) void vector_rms(const bf16* br, bf16* res, cons
     act.values += off;
     act.scales += static_cast<sz>(blockIdx.x) * GR;
     __shared__ alignas(16) bf16 sb[H];
-    alignas(16) bf16 sr[Res ? H : 1];
+    __shared__ alignas(16) bf16 sr[Res ? H : 1];
     const int tid = static_cast<int>(threadIdx.x);
     constexpr int str = BT * VW;
     constexpr int steps = (H + str - 1) / str;
@@ -191,8 +191,8 @@ template <bool HasRes, bool StoreRes, bool Pack = false, bool Emits = false>
 __device__ void rms_norm_vec(RmsIn in, RmsOut out, bf16* pk = nullptr,
                              const TextModelStateRow* st = nullptr) {
     __shared__ alignas(16) bf16 sb[H];
-    alignas(16) bf16 sr[HasRes ? H : 1];
-    alignas(16) bf16 gn[H];
+    __shared__ alignas(16) bf16 sr[HasRes ? H : 1];
+    __shared__ alignas(16) bf16 gn[H];
     constexpr int vw = sizeof(uint4) / sizeof(bf16);
     constexpr int pt = H / BT;
     static_assert(H % BT == 0 && H % vw == 0);
@@ -253,13 +253,23 @@ __global__ void packed_vocab_rms_kernel(const __grid_constant__ decoder::TcVocab
     rms_norm_vec<true, false, true>({r.branch, r.residual, w}, {r.normalized, nullptr},
                                     pk + (static_cast<sz>(blockIdx.x) * H));
 }
+struct FinalRmsBatchArgs {
+    TextFinalRmsRow rows[80];
+};
+template <bool Pack>
+__global__ void final_rms_batch_kernel(const __grid_constant__ FinalRmsBatchArgs args,
+                                       const bf16* w, bf16* pk) {
+    const auto& r = args.rows[blockIdx.x];
+    rms_norm_vec<true, false, Pack>({r.branch, r.residual, w}, {r.normalized, nullptr},
+                                    Pack ? pk + (static_cast<sz>(blockIdx.x) * H) : nullptr);
+}
 template <bool HasRes, bool Pack = false, bool Async = Pack, bool Peer = false>
 __device__ __forceinline__ void rms_quant(const bf16* br, bf16* res, const bf16* w, bf16* norm,
                                           TextFp8Activation act, const bf16* rem = nullptr) {
     constexpr int vw = sizeof(uint4) / sizeof(bf16);
     __shared__ alignas(16) bf16 sb[H];
-    alignas(16) bf16 sr[HasRes ? H : 1];
-    alignas(16) bf16 gn[H];
+    __shared__ alignas(16) bf16 sr[HasRes ? H : 1];
+    __shared__ alignas(16) bf16 gn[H];
     auto st = [](const bf16* src, bf16* dst) {
         if constexpr (Async)
             stage_rms_vector_async(src, dst);
@@ -380,7 +390,7 @@ CuErr verify_quantize_fp8(VerifyQuantizeRows r, int w, CuSt st) {
     return launch_vq(r, fused_verify_rows, w, st);
 }
 CuErr verify_quantize_partial_fp8(VerifyQuantizeRows r, int n, int w, CuSt st) {
-    return (n < 3 || n >= fused_verify_rows || w <= 0 || w % G != 0) ? cudaErrorInvalidValue
+    return (n < 1 || n >= fused_verify_rows || w <= 0 || w % G != 0) ? cudaErrorInvalidValue
                                                                      : launch_vq(r, n, w, st);
 }
 CuErr verify_quantize_fp8_wide(WideVerifyQuantizeRows r, int n, int w, CuSt st) {
@@ -392,7 +402,7 @@ CuErr verify_rms_quantize(VerifyRmsQuantizeRows r, const bf16* w, CuSt st) {
     return launch_vr(r, fused_verify_rows, w, st);
 }
 CuErr verify_rms_quantize_partial(VerifyRmsQuantizeRows r, int n, const bf16* w, CuSt st) {
-    return (n < 3 || n >= fused_verify_rows) ? cudaErrorInvalidValue : launch_vr(r, n, w, st);
+    return (n < 1 || n >= fused_verify_rows) ? cudaErrorInvalidValue : launch_vr(r, n, w, st);
 }
 CuErr verify_rms_quantize_wide(WideVerifyRmsQuantizeRows r, int n, const bf16* w, CuSt st) {
     return (n <= 0 || n > WideVerifyRmsQuantizeRows::capacity)
@@ -453,6 +463,23 @@ CuErr text_rms_norm(const bf16* br, const bf16* res, const bf16* w, int width, b
 CuErr text_final_rms_bound(const bf16* br, const bf16* res, const bf16* w, bf16* out,
                            const TextModelStateRow* dst, CuSt st) {
     final_rms_bound<<<1, BT, 0, st>>>(br, res, w, out, dst);
+    return cudaGetLastError();
+}
+CuErr text_final_rms_batch(const TextFinalRmsRow* rows, int cnt, const bf16* w, bf16* packed,
+                           CuSt st) {
+    if ((rows == nullptr) || (w == nullptr) || cnt <= 0 || cnt > 80 || !al16(w) ||
+        ((packed != nullptr) && !al16(packed)))
+        return cudaErrorInvalidValue;
+    FinalRmsBatchArgs args{};
+    for (int i = 0; i < cnt; ++i) {
+        if (!al16(rows[i].branch) || !al16(rows[i].residual) || !al16(rows[i].normalized))
+            return cudaErrorInvalidValue;
+        args.rows[i] = rows[i];
+    }
+    if (packed != nullptr)
+        final_rms_batch_kernel<true><<<cnt, BT, 0, st>>>(args, w, packed);
+    else
+        final_rms_batch_kernel<false><<<cnt, BT, 0, st>>>(args, w, nullptr);
     return cudaGetLastError();
 }
 CuErr text_rms_norm_rows(const bf16* br, const bf16* res, const bf16* w, int width, int rows,

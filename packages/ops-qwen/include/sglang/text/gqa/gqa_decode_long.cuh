@@ -2,13 +2,18 @@
 #include "sglang/text/gqa_decode_split.cuh"
 namespace sglang::gqa_decode {
 inline constexpr int long_rows = text_gdn_max_verify_rows,
-                     long_requests = decoder::sm100_draft_batch_lanes, long_min_position = 32768,
-                     long_single_rank_splits = 32,
+                     long_requests = decoder::sm100_draft_batch_lanes, long_min_position = 4096,
+                     long_single_rank_splits = 32, long_triple_rank_splits = 24,
+                     long_quad_rank_splits = 18,
                      long_rank_wide_requests = 2 * decoder::sm100_wide_draft_lanes,
-                     long_rank_wide_splits = 9, long_rank_wide_end = long_min_position + 4096;
-static_assert(sizeof(Partial) * long_rank_wide_splits * gqa_rank_geometry.query_heads <=
+                     long_rank_wide_splits = 9, long_rank_wide_end = 36864;
+static_assert(sizeof(Partial) * long_rank_wide_splits * mxfp8_query_heads <=
               decoder::paged_decode_scratch_bytes);
 static_assert(sizeof(Partial) * long_single_rank_splits * gqa_rank_geometry.query_heads <=
+              decoder::paged_decode_scratch_bytes);
+static_assert(sizeof(Partial) * long_triple_rank_splits * gqa_rank_geometry.query_heads <=
+              decoder::paged_decode_scratch_bytes);
+static_assert(sizeof(Partial) * long_quad_rank_splits * gqa_rank_geometry.query_heads <=
               decoder::paged_decode_scratch_bytes);
 struct LongRequest {
     Mxfp8KvCache cache;

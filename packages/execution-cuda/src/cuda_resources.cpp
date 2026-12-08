@@ -374,14 +374,18 @@ struct Allocations::State {
         if (r.idx < 0 || r.idx >= static_cast<int>(slots.size()) || slots[r.idx].disabled)
             return false;
         auto& g = slots[r.idx];
-        if ((g.exec == nullptr && !build_slot(g, r)) || (!r.v && !(*r.bind)()))
+        const bool needs_capture = g.exec == nullptr;
+        if (needs_capture && !build_slot(g, r))
             return false;
+        if ((!needs_capture || !r.v) && !(*r.bind)())
+            return false;
+        check(cudaGetLastError(), "Check CUDA error before batch graph launch");
         const auto s = rt(api->launch_graph(exec.context, g.exec, stream));
-        if (r.v && s != cudaSuccess) {
+        if (r.v && s != cudaSuccess)
             verify_incomplete = true;
-            if (cap_rej(s))
-                return decline(g, r.w, true, {s, "Launch verification graph"});
-        }
+        else if (s == cudaErrorInvalidValue || s == cudaErrorInvalidResourceHandle ||
+                 s == cudaErrorNotSupported)
+            return decline(g, r.w, false, {s, "Launch batch graph"});
         return check(s, r.v ? "Launch verification graph" : "Launch batch graph"), true;
     }
     Err close_stream(std::shared_ptr<const void>* drained, bool fence) {
@@ -408,8 +412,10 @@ struct Allocations::State {
         return stream = nullptr, owner_stream = nullptr, Err{};
     }
     void quarantine_cache() {
+        if (storage != nullptr)
+            storage->reset(storage_buf);
         cache->quarantined_bytes_ += bytes, quarantined = true, arena->quarantine(),
-                                            cache->state_->arena->quarantine();
+                                            cache->state_->arena->quarantine(), cache = nullptr;
     }
     void release_mem(Err& err) {
         if (pinned != nullptr) {
@@ -592,7 +598,7 @@ void Allocations::discard_graph() {
 }
 bool Allocations::replay_batch_graph(int w, const Fn& prep, const Fn& cap, const Pred& bind,
                                      int slot) {
-    return state_->replay({slot < 0 ? w : slot, w, false, &prep, &cap, &bind});
+    return state_->replay({slot < 0 ? w - 1 : slot, w, false, &prep, &cap, &bind});
 }
 void Allocations::reset_batch_graph(int slot) {
     if (slot >= 0 && slot < static_cast<int>(state_->slots.size()))
@@ -606,7 +612,7 @@ void Allocations::reset_verification_graph(int slot) {
     reset_batch_graph(batch_graph_slots + slot);
 }
 bool Allocations::verification_graph_failed() const {
-    return state_->verify_incomplete;
+    return state_->verify_incomplete || state_->uncertain.s != cudaSuccess;
 }
 void Allocations::reclaim_deferred() {
     State::reclaim(std::span{&state_->device, 1});
@@ -638,17 +644,21 @@ void Allocations::close() {
 }
 void Allocations::recycle_after_completion() {
     auto& st = *state_;
-    if (st.cache == nullptr || st.stream != nullptr)
-        throw std::logic_error("Request cache recycle requires a closed stream");
-    auto& dst = *st.cache->state_;
-    for (; !st.blocks.empty(); st.blocks.pop_back()) {
-        const auto b = st.blocks.back();
-        if (st.cache->reusable_ && dst.blocks.size() < kCacheBlocks &&
-            b.bytes <= kCacheBytes - dst.bytes)
-            dst.blocks.push_back(b), dst.bytes += b.bytes;
-        else
-            st.arena->release(b.ptr);
-        st.bytes -= b.bytes;
+    if (st.cache == nullptr || st.stream != nullptr) {
+        close();
+        return;
+    }
+    if (st.uncertain.s == cudaSuccess && st.terminal.s == cudaSuccess) {
+        auto& dst = *st.cache->state_;
+        for (; !st.blocks.empty(); st.blocks.pop_back()) {
+            const auto b = st.blocks.back();
+            if (st.cache->reusable_ && dst.blocks.size() < kCacheBlocks &&
+                b.bytes <= kCacheBytes - dst.bytes)
+                dst.blocks.push_back(b), dst.bytes += b.bytes;
+            else
+                st.arena->release(b.ptr);
+            st.bytes -= b.bytes;
+        }
     }
     const auto err = st.release();
     if (err.s != cudaSuccess && st.owns_cuda())

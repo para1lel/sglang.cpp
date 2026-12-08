@@ -63,9 +63,10 @@ template <int E, int C, bool PS = false, int S>
 __device__ void produce(DecodePipeline<S>& p, unsigned sh, TileOperands op, TileWork w);
 template <unsigned I, bool PS, int C, int S>
 __device__ void multiply(unsigned sh, DecodePipeline<S>& p, int n);
-template <int C>
-__device__ void bf16_tile(Pipeline& p, unsigned char* t, const CUtensorMap* w, const CUtensorMap* x,
-                          int wr, int ar, int first, int n, int act, float (&res)[C]);
+template <int C, int S = stages>
+__device__ void bf16_tile(DecodePipeline<S>& p, unsigned char* t, const CUtensorMap* w,
+                          const CUtensorMap* x, int wr, int ar, int first, int n, int act,
+                          float (&res)[C]);
 template <int C, int S>
 __device__ void bf16_tile_scatter(DecodePipeline<S>& p, unsigned char* t, const CUtensorMap* w,
                                   const CUtensorMap* x, int rb, int n, int act, float (&res)[C]);

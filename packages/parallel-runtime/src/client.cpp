@@ -140,10 +140,11 @@ bool TensorParallel::try_allreduce_rms_quantize_wide(__nv_bfloat16* const b[],
                                                      const MnnvlWideRmsQuantizeRows<W> rows[],
                                                      const __nv_bfloat16* const g[], int cap,
                                                      RecordCapture rec) {
-    if (info_.ranks != 2 || rows == nullptr)
+    if (info_.ranks != 2 || rows == nullptr || rows[0].count != rows[1].count ||
+        rows[0].count <= 0 || rows[0].count > W)
         return false;
     const SglangParallelRmsRowV1* d[]{rows[0].entries, rows[1].entries};
-    return try_rms(b, s, d, W, g, cap, rec);
+    return try_rms(b, s, d, rows[0].count, g, cap, rec);
 }
 template bool TensorParallel::try_allreduce_rms_quantize_wide<40>(
     __nv_bfloat16* const[], const cudaStream_t[], const MnnvlWideRmsQuantizeRows<40>[],

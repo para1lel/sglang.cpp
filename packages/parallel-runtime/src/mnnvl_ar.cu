@@ -427,10 +427,12 @@ void MnnvlAllReduce::allreduce_bf16(void* const bufs[], const cudaStream_t ss[],
 bool MnnvlAllReduce::try_rms_quantize(void* const bufs[], const cudaStream_t ss[],
                                       const SglangParallelRmsRowV1* const rows[],
                                       const void* const gains[], int rc) {
-    if (rc == 40)
-        return launch_rn<40>(*this, bufs, ss, rows, gains, 40);
-    if (rc == 80)
-        return launch_rn<80>(*this, bufs, ss, rows, gains, 80);
-    return rc > 0 && rc <= kNarrow && launch_rn<kNarrow>(*this, bufs, ss, rows, gains, rc);
+    if (rc <= 0 || rc > 80)
+        return false;
+    if (rc <= kNarrow)
+        return launch_rn<kNarrow>(*this, bufs, ss, rows, gains, rc);
+    if (rc <= 40)
+        return launch_rn<40>(*this, bufs, ss, rows, gains, rc);
+    return launch_rn<80>(*this, bufs, ss, rows, gains, rc);
 }
 }

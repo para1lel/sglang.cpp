@@ -21,4 +21,7 @@ CuErr project_draft_depth(const DraftDepthScratch& sc, const float* m, const Dra
                           int cnt, CuSt s, int vr = sm100_vocabulary_rows);
 CuErr score_draft_depth16(const DraftDepthScratch& sc, const float* m, const DraftDepthRows& r,
                           TextLogitCandidate* const* w, CuSt s);
+CuErr score_draft_depth_fused(const DraftDepthScratch& sc, const float* m, const DraftDepthRows& r,
+                              int cnt, TextLogitCandidate* const* w, CuSt s,
+                              int vr = sm100_vocabulary_rows);
 }

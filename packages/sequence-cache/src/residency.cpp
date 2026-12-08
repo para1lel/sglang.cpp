@@ -1,4 +1,5 @@
 #include "sglang/runtime/cache/mxfp8_cache_geometry.h"
+#include "sglang/runtime/cache/prefix_payload.h"
 #include "sglang/sequence_cache/detail/cache.h"
 #include <algorithm>
 #include <array>
@@ -14,7 +15,8 @@
 #include <vector>
 namespace sglang::cache {
 namespace {
-constexpr int kChunk = 512;
+constexpr int kGqaChunk = decoder::prefix_gqa_chunk_tokens;
+constexpr int kCkptChunk = SGLANG_SEQUENCE_CACHE_GDN_CHECKPOINT_TOKENS;
 constexpr int kDefaultPages = 16384;
 constexpr int kDefaultCkpts = 128;
 constexpr std::size_t kTarget = 0;
@@ -149,15 +151,15 @@ struct Family {
         lru.erase(pos);
     }
     void lookup_pages(const PrefixRankKeys& keys, PrefixPages& out, int mx, bool dr, int& cov) {
-        for (int beg = 0; beg < mx; beg += kChunk) {
-            const int lim = std::min(mx, beg + kChunk);
+        for (int beg = 0; beg < mx; beg += kGqaChunk) {
+            const int lim = std::min(mx, beg + kGqaChunk);
             bool full = false;
             for (auto at = endpoints.lower_bound(lim); at != endpoints.end() && at->first > beg;
                  ++at)
                 if (const auto* e = get(keys, at->first + static_cast<int>(dr), true);
                     (e != nullptr) && e->begin == beg) {
                     out.insert(out.end(), e->pages.begin(), e->pages.end()),
-                        cov = at->first, full = (at->first - beg == kChunk);
+                        cov = at->first, full = (at->first - beg == kGqaChunk);
                     break;
                 }
             if (!full)
@@ -200,13 +202,6 @@ struct PoolIdentity {
             {layout.data(), layout.size()},
             storage_owner,
         };
-    }
-    bool compatible(const PoolIdentity& o) const {
-        const auto a = view();
-        const auto b = o.view();
-        return pool_compat(&a, &b) == SGLANG_CACHE_PRESERVE && options == o.options &&
-               ranks == o.ranks &&
-               std::ranges::all_of(ranks, [](const auto& r) { return r.storage_owner != 0; });
     }
 };
 std::vector<PoolRank> make_ranks(const SglangCachePoolOptionsV1& o) {
@@ -534,7 +529,7 @@ int pool_lookup_ckpt(const Pool* p, SglangCacheCheckpointQueryV1 q, void* res, R
             if (!st.loan.owner.context || !st.quarantined) {
                 const Entry* e = nullptr;
                 if (q.exact != 0) {
-                    if (q.maximum > 0 && q.maximum % kChunk == 0 && q.maximum <= lim)
+                    if (q.maximum > 0 && q.maximum % kCkptChunk == 0 && q.maximum <= lim)
                         if (const auto* h = st.fam[kState].get(rk, q.maximum);
                             h && !h->loan.front())
                             e = h;
@@ -589,7 +584,7 @@ int pool_set_loans(const Pool* p, const SglangCacheLoanMemoryV1* m, Err* err) {
         const auto& rks = st.identity.ranks;
         const auto& o = m->owner;
         if (m->struct_size < sizeof(SglangCacheLoanMemoryV1) || m->rank_count != rks.size() ||
-            st.auto_ckpts || !st.checkpoints || st.limits[2] == 0 || !o.context || !o.retain ||
+            !st.auto_ckpts || !st.checkpoints || st.limits[2] == 0 || !o.context || !o.retain ||
             !o.release || !m->enter || !m->leave || !m->set_reclaimer || !m->try_allocate ||
             !m->release || !m->copy_and_wait || !m->quarantine)
             return SGLANG_CACHE_DECLINED;
@@ -660,10 +655,8 @@ int pool_create(void* ctx, const SglangCachePoolOptionsV1* o, Pool** out, Err* e
         std::shared_ptr<PoolStorage> st;
         {
             const Lk lk(p.mutex);
-            if (p.parked && p.parked.use_count() == 1 && p.parked->identity.compatible(id))
-                st = std::move(p.parked);
-            else
-                p.parked.reset(), st = std::make_shared<PoolStorage>(std::move(id), *o);
+            p.parked.reset();
+            st = std::make_shared<PoolStorage>(std::move(id), *o);
         }
         *out = new Pool(p, std::move(st));
     });
@@ -710,7 +703,7 @@ int pool_store_ckpt(const Pool* p, const Keys* const* keys, U n, int32_t end,
             snaps[r] = *c;
         }
         const auto rk = rank_keys(*p, keys, n);
-        if (end <= 0 || end % kChunk != 0 ||
+        if (end <= 0 || end % kCkptChunk != 0 ||
             end > ranked_tokens(rk, static_cast<int>(st.devices.size())))
             return;
         Entry e{rk.front()->key(end), rk, {}, snaps, {}, 0, end};
@@ -742,13 +735,7 @@ void pool_destroy(Pool* pool) {
     const std::unique_ptr<Pool> o(pool);
     const Lk lk(o->provider.mutex);
     o->storage->detach_loans();
-    bool ok = false;
-    {
-        const Lk slk(o->storage->mutex);
-        ok = !o->storage->quarantined;
-    }
-    if (ok && o->storage->identity.compatible(o->storage->identity))
-        o->provider.parked = std::move(o->storage);
+    o->provider.parked.reset();
 }
 int pool_identity(const Pool* p, SglangCacheIdentityV1* id) {
     if ((p == nullptr) || (id == nullptr))
@@ -764,7 +751,7 @@ int pool_record_hit(const Pool* p, const Keys* const* keys, U n, SglangCacheHitV
         auto& st = *p->storage;
         const auto rk = rank_keys(*p, keys, n);
         const Lk lk(st.mutex);
-        if (hit.resident_gdn > 0 && hit.resident_gdn % kChunk == 0 &&
+        if (hit.resident_gdn > 0 && hit.resident_gdn % kCkptChunk == 0 &&
             hit.resident_gdn <= ranked_tokens(rk, static_cast<int>(st.devices.size())))
             st.fam[kState].get(rk, hit.resident_gdn, true);
         st.counters.gqa_resident_hits += static_cast<int>(hit.gqa > 0),

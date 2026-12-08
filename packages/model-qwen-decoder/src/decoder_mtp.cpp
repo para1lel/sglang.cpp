@@ -104,8 +104,8 @@ void project_draft_scores(MtpDraftRequest* const* batch, int count, bool int8, c
         if (count == 1) {
             const auto& w = batch[0]->work;
             check(decode_draft_head_int8(m.quantized_head, m.quantized_head_maxima, w.normalized,
-                                         w.activation.values, w.activation.scales, w.logits,
-                                         stream),
+                                         w.activation.values, w.activation.scales, w.logits, stream,
+                                         m.lm_head.rows),
                   "Run INT8 vocabulary head for MTP");
             return;
         }
@@ -226,8 +226,7 @@ MtpDraftWeights::MtpDraftWeights(const std::filesystem::path& dir, int dev,
     }
     embedding_norm = up.bf16("mtp.pre_fc_norm_embedding.weight", {hidden_size});
     hidden_norm = up.bf16("mtp.pre_fc_norm_hidden.weight", {hidden_size});
-    const int rc = hidden_size / shard.world_size;
-    fc = up.bf16_matrix_rows("mtp.fc.weight", hidden_size, 2 * hidden_size, shard.rank * rc, rc);
+    fc = up.bf16_matrix_rows("mtp.fc.weight", hidden_size, 2 * hidden_size, 0, hidden_size);
     input_norm = up.bf16("mtp.layers.0.input_layernorm.weight", {hidden_size});
     attention_norm = up.bf16("mtp.layers.0.post_attention_layernorm.weight", {hidden_size});
     gqa = load_qwen_gqa(up, shard, "mtp.layers.0.self_attn.");
@@ -555,13 +554,11 @@ void MtpDraftRequest::seed_prefill_tp(MtpDraftRequest& primary, MtpDraftRequest&
         if (st[r]->failed || pos > st[r]->prefix || total > st[r]->capacity - pos ||
             (hidden[r] == nullptr) || (residual[r] == nullptr) || (final_norm[r] == nullptr))
             throw std::invalid_argument("Invalid MTP prefill rank state");
+    (void)group;
     const cudaStream_t streams[] = {projections[0].stream, projections[1].stream};
-    const Bf16* loc[] = {b[0].embedding, b[1].embedding};
-    Bf16* const dst[] = {b[0].layer_input, b[1].layer_input};
     try {
         for (int off = st[0]->prefix - pos; off < total; off += prefill_chunk_rows) {
             const int rows = std::min(prefill_chunk_rows, total - off);
-            const auto elems = static_cast<std::size_t>(rows) * hidden_size;
             const auto hoff = static_cast<std::size_t>(off) * hidden_size;
             for (int r = 0; r < 2; ++r) {
                 const auto& m = *st[r]->weights;
@@ -570,19 +567,10 @@ void MtpDraftRequest::seed_prefill_tp(MtpDraftRequest& primary, MtpDraftRequest&
                 tile.rows = rows;
                 prep_seed_fc(m, tile, b[r], hidden[r] + hoff, residual[r] + hoff, final_norm[r],
                              shifted + off, pos + off, nullptr);
-            }
-            group.allgather_bf16(loc, dst, streams, elems / 2);
-            for (int r = 0; r < 2; ++r) {
-                const auto& m = *st[r]->weights;
-                const DeviceScope scope(m.device);
-                auto tile = projections[r];
-                tile.rows = rows;
-                auto* assembled = b[r].layer_input + elems;
-                interleave_draft_fc(b[r].layer_input, assembled, rows, streams[r]);
-                check(text_rms_norm_rows(assembled, nullptr, m.input_norm, hidden_size, rows,
-                                         b[r].embedding, nullptr, streams[r]),
+                check(text_rms_norm_rows(b[r].embedding, nullptr, m.input_norm, hidden_size, rows,
+                                         b[r].layer_input, nullptr, streams[r]),
                       "Normalize MTP layer input");
-                const auto in = tile.quantize(b[r].embedding, hidden_size);
+                const auto in = tile.quantize(b[r].layer_input, hidden_size);
                 tile.project(m.gqa.key, in, b[r].keys);
                 tile.project(m.gqa.value, in, b[r].values);
                 append_prefill(*st[r], pos + off, rows, b[r], streams[r], nullptr);
@@ -666,18 +654,9 @@ bool DecoderBatch::State::tp_propose(MtpRound* rounds, MtpRound* peer_rounds, in
         const DeviceScope peer(tp->peer_device);
         synchronize_cuda(tp->peer_stream, "Complete peer MTP draft wave");
     };
-    check(cudaEventRecord(tp->draft_input_ready, stream), "Record primary MTP carry readiness");
-    {
-        const DeviceScope peer(tp->peer_device);
-        check(cudaStreamWaitEvent(tp->peer_stream, tp->draft_input_ready, 0), "Wait for MTP carry");
-        for (int l = 0; l < count; ++l) {
-            rounds[l].draft_hidden = rounds[l].request->work.normalized;
-            auto* h = peer_rounds[l].request->work.normalized;
-            check(cudaMemcpyPeerAsync(h, tp->peer_device, rounds[l].draft_hidden, tp->device,
-                                      hidden_size * sizeof(Bf16), tp->peer_stream),
-                  "Replicate MTP carry input");
-            peer_rounds[l].draft_hidden = h;
-        }
+    for (int l = 0; l < count; ++l) {
+        rounds[l].draft_hidden = rounds[l].request->work.normalized;
+        peer_rounds[l].draft_hidden = peer_rounds[l].request->work.normalized;
     }
     MtpDraftInput inputs[2][draft_projection_rows];
     const ConstraintCandidates* allowed[draft_projection_rows];
@@ -705,26 +684,52 @@ void DecoderBatch::State::tp_repair(const MtpRound* rounds, const DraftRepairs* 
                                     const MtpRound* peer_rounds, int count,
                                     cudaStream_t stream) const {
     const cudaStream_t streams[] = {stream, tp->peer_stream};
-    MtpDraftInput inputs[2][draft_projection_rows];
-    MtpDraftInput* const rows[] = {inputs[0], inputs[1]};
     for (int l = 0; l < count; ++l)
         if (peer_rounds[l].draft->prefix > rounds[l].position)
             peer_rounds[l].draft->rewind(rounds[l].position);
+    constexpr int max_flat = draft_projection_rows * decoder_batch_max_mtp_steps;
+    MtpDraftInput flat[2][max_flat];
+    int total = 0;
+    bool can_flat = true;
+    for (int depth = 0; depth < decoder_batch_max_mtp_steps; ++depth) {
+        int depth_rows = 0;
+        for (int l = 0; l < count; ++l) {
+            const auto& in = repairs[l][depth];
+            if (in.request == nullptr)
+                continue;
+            const auto* h = peer_rounds[l].target->checkpoint_row(depth)->normalized;
+            const auto peer_in = peer_rounds[l].draft_input(in.position, in.token, h);
+            can_flat &= in.mrope == nullptr && peer_in.mrope == nullptr &&
+                        (in.rotary_position < 0 ? in.position : in.rotary_position) <
+                            text_attention_max_tokens &&
+                        (peer_in.rotary_position < 0 ? peer_in.position : peer_in.rotary_position) <
+                            text_attention_max_tokens;
+            flat[0][total] = in;
+            flat[1][total++] = peer_in;
+            ++depth_rows;
+        }
+        if (depth_rows == 0)
+            break;
+    }
+    if (total == 0)
+        return;
+    if (can_flat && total >= 2 && total <= max_flat) {
+        MtpDraftInput* const flat_rows[] = {flat[0], flat[1]};
+        MtpDraftRequest::enqueue_tp_repair_flat(flat_rows, total, streams, tp->partials,
+                                                tp->packed);
+        return;
+    }
+    MtpDraftInput inputs[2][draft_projection_rows];
+    MtpDraftInput* const rows[] = {inputs[0], inputs[1]};
     for (int depth = 0; depth < decoder_batch_max_mtp_steps; ++depth) {
         int size = 0;
-        {
-            const DeviceScope peer(tp->peer_device);
-            for (int l = 0; l < count; ++l) {
-                const auto& in = repairs[l][depth];
-                if (in.request == nullptr)
-                    continue;
-                auto* h = peer_rounds[l].target->checkpoint_row(depth)->normalized;
-                check(cudaMemcpyPeerAsync(h, tp->peer_device, in.hidden, tp->device,
-                                          hidden_size * sizeof(Bf16), tp->peer_stream),
-                      "Replicate verified MTP repair input");
-                inputs[0][size] = in;
-                inputs[1][size++] = peer_rounds[l].draft_input(in.position, in.token, h);
-            }
+        for (int l = 0; l < count; ++l) {
+            const auto& in = repairs[l][depth];
+            if (in.request == nullptr)
+                continue;
+            const auto* h = peer_rounds[l].target->checkpoint_row(depth)->normalized;
+            inputs[0][size] = in;
+            inputs[1][size++] = peer_rounds[l].draft_input(in.position, in.token, h);
         }
         if (size == 0)
             break;
@@ -736,16 +741,11 @@ void DecoderBatch::State::tp_repair(const MtpRound* rounds, const DraftRepairs* 
 void DecoderBatch::State::tp_seed_draft(Lane& lane, int position, int token,
                                         cudaStream_t stream) const {
     auto& root = lane.request->work;
-    const auto& peer = lane.peer_request->work;
-    if (lane.progress.position < lane.prompt_size)
+    auto& peer = lane.peer_request->work;
+    if (lane.progress.position < lane.prompt_size) {
         model.normalize_final(root, stream);
-    check(cudaEventRecord(tp->draft_input_ready, stream), "Record primary MTP seed input");
-    {
         const DeviceScope scope(tp->peer_device);
-        check(cudaStreamWaitEvent(tp->peer_stream, tp->draft_input_ready, 0), "Wait for MTP seed");
-        check(cudaMemcpyPeerAsync(peer.normalized, tp->peer_device, root.normalized, tp->device,
-                                  hidden_size * sizeof(Bf16), tp->peer_stream),
-              "Replicate MTP seed input");
+        tp->peer->normalize_final(peer, tp->peer_stream);
     }
     MtpDraftRequest::seed_tp({lane.draft.get(), position, token, root.normalized},
                              {lane.peer_draft.get(), position, token, peer.normalized}, *tp->group,

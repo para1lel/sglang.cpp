@@ -218,10 +218,11 @@ bf16_tile_impl(DecodePipeline<Slots>& pipe, unsigned char* tiles, const CUtensor
     if (warp == mma_warp)
         free_tmem<Columns, acc>(pipe);
 }
-template <int Columns>
-__device__ __inline_hint__ void
-bf16_tile(Pipeline& pipe, unsigned char* tiles, const CUtensorMap* weight, const CUtensorMap* input,
-          int weight_row, int act_row, int first, int count, int active, float (&result)[Columns]) {
+template <int Columns, int Slots>
+__device__ __inline_hint__ void bf16_tile(DecodePipeline<Slots>& pipe, unsigned char* tiles,
+                                          const CUtensorMap* weight, const CUtensorMap* input,
+                                          int weight_row, int act_row, int first, int count,
+                                          int active, float (&result)[Columns]) {
     bf16_tile_impl(pipe, tiles, weight, input, weight_row, act_row, first, count, result, active);
 }
 template <int Columns, int Slots>
@@ -340,10 +341,10 @@ __device__ __inline_hint__ void store_result(const float (&result)[Columns], flo
     SGLANG_PROD(C, true, S);                                                                       \
     template __device__ void multiply<fp8_instruction<C>, true, C, S>(unsigned,                    \
                                                                       DecodePipeline<S>&, int)
-#define SGLANG_BF16_TILE(C)                                                                        \
-    template __device__ void bf16_tile<C>(Pipeline&, unsigned char*, const CUtensorMap*,           \
-                                          const CUtensorMap*, int, int, int, int, int,             \
-                                          float (&)[C])
+#define SGLANG_BF16_TILE(C, S)                                                                     \
+    template __device__ void bf16_tile<C, S>(DecodePipeline<S>&, unsigned char*,                   \
+                                             const CUtensorMap*, const CUtensorMap*, int, int,     \
+                                             int, int, int, float (&)[C])
 #define SGLANG_BF16_SCAT(C)                                                                        \
     template __device__ void bf16_tile_scatter<C>(DecodePipeline<4>&, unsigned char*,              \
                                                   const CUtensorMap*, const CUtensorMap*, int,     \
@@ -386,9 +387,12 @@ SGLANG_PROD(80, false, 4);
 SGLANG_PROD(16, false, 8);
 template __device__ void multiply<bf16_instruction<32>, false, 32, 3>(unsigned, DecodePipeline<3>&,
                                                                       int);
-SGLANG_BF16_TILE(16);
-SGLANG_BF16_TILE(32);
-SGLANG_BF16_TILE(64);
+SGLANG_BF16_TILE(16, 8);
+SGLANG_BF16_TILE(32, 8);
+SGLANG_BF16_TILE(64, 8);
+SGLANG_BF16_TILE(16, 4);
+SGLANG_BF16_TILE(32, 4);
+SGLANG_BF16_TILE(64, 4);
 SGLANG_BF16_SCAT(32);
 SGLANG_BF16_SCAT(64);
 SGLANG_BF16_SCAT(80);

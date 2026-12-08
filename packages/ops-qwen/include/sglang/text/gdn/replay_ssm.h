@@ -1,7 +1,8 @@
 #pragma once
 #include "sglang/text_attention.h"
+#include "sglang/text_ops.h"
 namespace sglang::gdn_replay_ssm {
-inline constexpr int window = 16, capacity = window + (2 * text_gdn_max_verify_rows) - 1,
+inline constexpr int window = 5, capacity = window + (2 * text_gdn_max_verify_rows) - 1,
                      max_device_lanes = 32, max_packed_lanes = 16;
 struct Cursor {
     int32_t first, committed, pending;
@@ -19,6 +20,7 @@ struct Lane {
     SglangOpsSm100Bf16 *observable = nullptr, *output = nullptr;
     int32_t rows = 0;
     bool commit_all = false;
+    TextFp8Activation fp8[text_gdn_max_verify_rows]{};
 };
 struct Lanes {
     Lane lanes[max_packed_lanes];

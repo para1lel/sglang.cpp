@@ -129,6 +129,10 @@ struct MtpDraftRequest {
                            std::uint8_t* const (&packed)[2], TensorParallel& group,
                            const ConstraintWorkspace* scratch = nullptr,
                            const ConstraintCandidates* const* allowed = nullptr);
+    static void enqueue_tp_repair_flat(MtpDraftInput* const (&rows)[2], int count,
+                                       const cudaStream_t (&streams)[2],
+                                       const TpPartials (&partials)[2],
+                                       std::uint8_t* const (&packed)[2]);
     static void seed_tp(MtpDraftInput primary, MtpDraftInput peer, TensorParallel& group,
                         cudaStream_t stream, cudaStream_t peer_stream);
 

@@ -67,8 +67,8 @@ Bf16* lane_output(const LayerBatch<Lane>& b, int i, Bf16* Workspace::* out) {
 }
 
 template <typename Lane> bool fuse_verify_activation(const LayerBatch<Lane>& b) {
-    return std::is_same_v<Lane, VerificationRow> &&
-           (b.count == fused_verify_rows || b.singleton_verify_activation);
+    return std::is_same_v<Lane, VerificationRow> && b.count >= 1 && b.count <= fused_verify_rows &&
+           (b.count == fused_verify_rows || b.singleton_verify_activation || b.tensor_parallel);
 }
 
 template <typename Lane> bool fuse_wide_verify_norm(const LayerBatch<Lane>& b) {
@@ -290,25 +290,32 @@ void project_target(const LayerBatch<Lane>& b, std::initializer_list<LayerProjec
 template <typename Lane> bool project_fused_mlp(const LayerBatch<Lane>& b, const Layer& layer) {
     if constexpr (!std::is_same_v<Lane, VerificationRow>)
         return false;
-    constexpr int rows = text_target_fp8_m10_rows;
-    constexpr int width = intermediate_size / 2;
-    if (!b.tensor_parallel || b.count != rows || b.packed_activation ||
-        layer.mlp_gate.columns != hidden_size || layer.mlp_up.columns != hidden_size ||
-        layer.mlp_down.columns != width)
+    const int rows = b.count;
+    const int width = b.tensor_parallel ? intermediate_size / 2 : intermediate_size;
+    if (rows < 1 || rows > text_target_fp8_m80_rows || layer.mlp_gate.columns != hidden_size ||
+        layer.mlp_up.columns != hidden_size || layer.mlp_down.columns != width ||
+        layer.mlp_gate.rows != width || layer.mlp_up.rows != width)
         return false;
-    auto* logits = workspace(b.lanes[0]).logits;
-    if (!logits)
-        return false;
-    constexpr int groups = width / text_fp8_group_size;
-    constexpr int norm_bytes = rows * hidden_size;
-    constexpr int down_bytes = rows * width;
-    static_assert(norm_bytes % 16 == 0 && down_bytes % 16 == 0);
-    static_assert(norm_bytes + down_bytes + (std::size_t{rows} * groups * sizeof(float)) <=
-                  vocab_size * sizeof(Bf16));
-    auto* dv = reinterpret_cast<std::uint8_t*>(logits) + norm_bytes;
+    const int groups = width / text_fp8_group_size;
+    const auto norm_bytes = static_cast<std::size_t>(rows) * hidden_size;
+    const auto down_bytes = static_cast<std::size_t>(rows) * width;
+    const auto scale_bytes = static_cast<std::size_t>(rows) * groups * sizeof(float);
+    const auto total_bytes = norm_bytes + down_bytes + scale_bytes;
+    std::uint8_t* base = nullptr;
+    if (b.packed_activation != nullptr) {
+        if (total_bytes > static_cast<std::size_t>(max_wide_mtp_rows) * intermediate_size)
+            return false;
+        base = b.packed_activation;
+    } else {
+        auto* logits = workspace(b.lanes[0]).logits;
+        if (logits == nullptr || total_bytes > vocab_size * sizeof(Bf16))
+            return false;
+        base = reinterpret_cast<std::uint8_t*>(logits);
+    }
+    auto* dv = base + norm_bytes;
     auto* ds = reinterpret_cast<float*>(dv + down_bytes);
-    TextFp8Activation down[rows];
-    TextFp8Activation inputs[rows];
+    std::array<TextFp8Activation, text_target_fp8_m80_rows> down{};
+    std::array<TextFp8Activation, text_target_fp8_m80_rows> inputs{};
     for (int r = 0; r < rows; ++r) {
         inputs[r] = projection_activation(b, r, hidden_size);
         down[r] = {
@@ -320,12 +327,13 @@ template <typename Lane> bool project_fused_mlp(const LayerBatch<Lane>& b, const
         {layer.mlp_gate.values, layer.mlp_gate.scales, layer.mlp_gate.rows, nullptr},
         {layer.mlp_up.values, layer.mlp_up.scales, layer.mlp_up.rows, nullptr},
     };
-    const auto res = try_target_fp8_gate_up(targets, hidden_size, {inputs, down}, b.stream);
+    const auto res =
+        try_target_fp8_gate_up(targets, hidden_size, {inputs.data(), down.data()}, rows, b.stream);
     if (!res)
         return false;
     check(*res, "Run fused target FP8 gate, up, and SwiGLU");
     auto proj = b;
-    proj.projection_override = down;
+    proj.projection_override = down.data();
     proj.project(layer.mlp_down, &Workspace::hidden);
     return true;
 }
@@ -333,7 +341,7 @@ template <typename Lane> bool project_fused_mlp(const LayerBatch<Lane>& b, const
 template <typename Lane> void run_mlp(const Layer& layer, const LayerBatch<Lane>& b) {
     const int inter = b.tensor_parallel ? intermediate_size / 2 : intermediate_size;
     if (fuse_verify_activation(b) || fuse_wide_verify_norm(b)) {
-        if (fuse_wide_verify_norm(b) && project_fused_mlp(b, layer))
+        if (project_fused_mlp(b, layer))
             return;
         b.project_group(
             {{layer.mlp_gate, &Workspace::mlp_gate}, {layer.mlp_up, &Workspace::mlp_up}});
@@ -489,8 +497,7 @@ struct TpOutputRows {
 
 template <typename Rows> Rows tp_mnnvl_rows(const LayerBatch<VerificationRow>& b) {
     Rows r{};
-    if constexpr (std::is_same_v<Rows, MnnvlRmsQuantizeRows>)
-        r.count = b.count;
+    r.count = b.count;
     for (int i = 0; i < b.count; ++i) {
         const auto& w = workspace(b.lanes[i]);
         const auto a = projection_activation(b, i, hidden_size);
@@ -548,8 +555,9 @@ template <int Width = 0> struct TpReduceNorm {
             all_replicated &= (count == one_shot && route == TpAllReduceRoute::mnnvl_one_shot) ||
                               (count == 2 * one_shot && route == TpAllReduceRoute::mnnvl_two_shot);
         } else {
-            constexpr auto expected = Width == wide_mtp_rows ? TpAllReduceRoute::mnnvl_one_shot
-                                                             : TpAllReduceRoute::mnnvl_two_shot;
+            const auto expected = count <= static_cast<std::size_t>(wide_mtp_rows) * hidden_size
+                                      ? TpAllReduceRoute::mnnvl_one_shot
+                                      : TpAllReduceRoute::mnnvl_two_shot;
             ordinary_calls += static_cast<int>(route == expected);
         }
         return false;
@@ -559,10 +567,14 @@ template <int Width = 0> struct TpReduceNorm {
 template <int Width, typename Run>
 [[gnu::noinline]] bool tp_run_wide(TensorParallel& group, const LayerBatch<VerificationRow>& a,
                                    const LayerBatch<VerificationRow>& b, const Run& run) {
-    TpReduceNorm<Width> r{&group, {a.stream, b.stream}};
+    TpReduceNorm<Width> r{
+        &group,
+        {a.stream, b.stream},
+        static_cast<std::size_t>(a.count) * hidden_size,
+    };
     r.rows[0] = tp_mnnvl_rows<MnnvlWideRmsQuantizeRows<Width>>(a);
     r.rows[1] = tp_mnnvl_rows<MnnvlWideRmsQuantizeRows<Width>>(b);
-    r.capture = capture_rows(r.streams, Width);
+    r.capture = capture_rows(r.streams, a.count);
     run(r);
     return r.replicated();
 }
@@ -571,12 +583,12 @@ template <typename Lane, typename Run>
 bool tp_run_reductions(TensorParallel& group, const LayerBatch<Lane>& a, const LayerBatch<Lane>& b,
                        const Run& run) {
     if constexpr (std::is_same_v<Lane, VerificationRow>) {
-        if (a.packed_activation && b.packed_activation && packs_activation(a, hidden_size) &&
-            packs_activation(b, hidden_size)) {
-            if (a.count == wide_mtp_rows)
+        if (a.count > MnnvlRmsQuantizeRows::size && a.count <= 2 * wide_mtp_rows &&
+            ((a.packed_activation && b.packed_activation) || a.count <= verification_packet_rows) &&
+            packs_activation(a, hidden_size) && packs_activation(b, hidden_size)) {
+            if (a.count <= wide_mtp_rows)
                 return tp_run_wide<wide_mtp_rows>(group, a, b, run);
-            if (a.count == 2 * wide_mtp_rows)
-                return tp_run_wide<2 * wide_mtp_rows>(group, a, b, run);
+            return tp_run_wide<2 * wide_mtp_rows>(group, a, b, run);
         }
     }
     TpReduceNorm<0> r{
@@ -586,8 +598,7 @@ bool tp_run_reductions(TensorParallel& group, const LayerBatch<Lane>& a, const L
     };
     r.capture = capture_rows(r.streams, a.count);
     if constexpr (std::is_same_v<Lane, VerificationRow>) {
-        r.fused = (a.count == MnnvlRmsQuantizeRows::size ||
-                   (a.singleton_verify_activation && b.singleton_verify_activation)) &&
+        r.fused = a.count >= 1 && a.count <= MnnvlRmsQuantizeRows::size &&
                   packs_activation(a, hidden_size) && packs_activation(b, hidden_size);
         if (r.fused) {
             r.rows[0] = tp_mnnvl_rows<MnnvlRmsQuantizeRows>(a);

@@ -71,8 +71,9 @@ std::uint64_t size_and_alloc(MnnvlAllReduce& m, const SglangCapabilityV1& ex,
     }
     mp.size = m.allocation_size;
     drv(cuMulticastCreate(&m.multicast, &mp), "Create multicast"), m.own_mask |= 1U << 2U;
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < kRanks; ++r)
         drv(cuMulticastAddDevice(m.multicast, m.devices[r]), "Add multicast device");
+    for (int r = 0; r < kRanks; ++r) {
         drv(cuMulticastBindMem(m.multicast, 0, m.physical[r], 0, m.allocation_size, 0),
             "Bind multicast");
         m.bound_mask |= bit(r);

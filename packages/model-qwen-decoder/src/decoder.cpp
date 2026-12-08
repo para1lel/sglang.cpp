@@ -650,6 +650,11 @@ template <typename Tp> void close_tp_gpu(Tp& tp, bool fenced) {
         tp.peer_stream = nullptr;
         scope.restore();
     }
+    if (tp.peer_head_ready != nullptr) {
+        const DeviceScope peer(tp.peer_device);
+        check(cudaEventDestroy(tp.peer_head_ready), "Destroy peer head completion event");
+        tp.peer_head_ready = nullptr;
+    }
     if (tp.draft_input_ready != nullptr) {
         const DeviceScope primary(tp.device);
         check(cudaEventDestroy(tp.draft_input_ready), "Destroy MTP input handoff event");
@@ -818,6 +823,21 @@ Decoder::Decoder(const std::filesystem::path& ckpt, int dev, bool mtp, int tp_si
             const DeviceScope root(dev);
             check(cudaEventCreateWithFlags(&tp_->draft_input_ready, cudaEventDisableTiming),
                   "Create MTP input handoff event");
+            const DeviceScope peer_scope(peer.device);
+            check(cudaEventCreateWithFlags(&tp_->peer_head_ready, cudaEventDisableTiming),
+                  "Create peer head completion event");
+            int can_peer = 0;
+            if (cudaDeviceCanAccessPeer(&can_peer, peer.device, dev) == cudaSuccess &&
+                can_peer != 0) {
+                const auto p2p = cudaDeviceEnablePeerAccess(dev, 0);
+                if (p2p == cudaSuccess || p2p == cudaErrorPeerAccessAlreadyEnabled) {
+                    if (p2p == cudaErrorPeerAccessAlreadyEnabled)
+                        (void)cudaGetLastError();
+                    tp_->peer_logits_p2p = true;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
         }
     }
     commit_arena(*root_arena);

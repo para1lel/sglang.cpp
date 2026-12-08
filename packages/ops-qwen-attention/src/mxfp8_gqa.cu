@@ -457,6 +457,10 @@ template <typename Batch> CuErr combine_long(const Batch& b, int splits, dim3 gr
     static_assert(long_min_position >= (max_splits - 1) * min_split_chunks * split_chunk_tokens);
     if (splits == long_single_rank_splits)
         target_split_combine<Batch, long_single_rank_splits><<<grid, D, 0, st>>>(b);
+    else if (splits == long_triple_rank_splits)
+        target_split_combine<Batch, long_triple_rank_splits><<<grid, D, 0, st>>>(b);
+    else if (splits == long_quad_rank_splits)
+        target_split_combine<Batch, long_quad_rank_splits><<<grid, D, 0, st>>>(b);
     else if (splits == long_rank_wide_splits)
         target_split_combine<Batch, long_rank_wide_splits><<<grid, D, 0, st>>>(b);
     else
@@ -479,6 +483,12 @@ CuErr launch_draft_vector_attention(Mxfp8KvCache c, const i32* pages, int pos, c
 }
 CuErr combine_target_batch(const EagerTargetBatch& b, int n, CuSt st) {
     return launch_target_batch_combine(b, n, st);
+}
+CuErr combine_target_batch32(const EagerTargetBatch& b, int n, CuSt st) {
+    const int kvh = b.lanes[0].cache.kv_heads;
+    target_split_combine<EagerTargetBatch, long_single_rank_splits>
+        <<<dim3(gqa_query_heads(kvh), 1, n), D, 0, st>>>(b);
+    return cudaGetLastError();
 }
 }
 CuErr decoder::vector_decode_gqa_attention(Mxfp8KvCache c, Mxfp8PageTable p, int pos,
@@ -535,7 +545,12 @@ CuErr decoder::target_split_gqa_graph(const BoundPagedDecodeLane* lanes, int n, 
                                       int kvh, CuSt st) {
     if (lanes == nullptr || n < 1 || n > target_split_eager_max_rows)
         return cudaErrorInvalidValue;
-    TargetBatch b{{}, text_attention_max_tokens, var != SplitVariant::multi_stage, kvh};
+    TargetBatch b{
+        .lanes = {},
+        .end = text_attention_max_tokens,
+        .kv_heads = kvh,
+        .single_stage = var != SplitVariant::multi_stage,
+    };
     for (int i = 0; i < n; ++i) {
         if (!valid_binding(lanes[i], false))
             return cudaErrorInvalidValue;
@@ -586,7 +601,12 @@ CuErr decoder::target_short_split_gqa(const PagedDecodeLane* lanes, int n, CuSt 
 CuErr decoder::target_short_split_gqa(const BoundPagedDecodeLane* lanes, int n, int kvh, CuSt st) {
     if (lanes == nullptr || n < 1 || n > target_split_eager_max_rows)
         return cudaErrorInvalidValue;
-    TargetBatch b{{}, text_attention_max_tokens, n >= 2 * text_gdn_max_verify_rows, kvh};
+    TargetBatch b{
+        .lanes = {},
+        .end = text_attention_max_tokens,
+        .kv_heads = kvh,
+        .single_stage = n >= 2 * text_gdn_max_verify_rows,
+    };
     std::copy_n(lanes, n, b.lanes);
     return launch_target_batch<TargetBatch, true>(b, n, st);
 }

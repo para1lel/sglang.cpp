@@ -259,6 +259,12 @@ struct BatchEngine final : BatchService {
         return false;
     }
     void wait_grace(ULock& lk, const JobPtr* end) {
+        const bool live_decode = std::any_of(jobs.cbegin(), end, [](const auto& j) {
+            return j && j->admitted && j->prefill_done && !j->cancelled && !j->aborted() &&
+                   j->ready();
+        });
+        if (live_decode)
+            return;
         const bool admitting = has_admitting();
         if (cv.wait_for(lk, 1ms, [&] {
                 return closing || reset_req || cohort(true, true) || cohort(false) ||

@@ -19,6 +19,8 @@ static_assert(K * 127 * 127 < 2147483647 && K % 128 == 0 && V % tile_rows == 0 &
 struct DraftDepthWinners {
     const unsigned* tiles;
     TextLogitCandidate* rows[draft_depth_winner_rows];
+    int tile_count;
+    int vocab_rows;
 };
 struct HeadMaxima {
     const float* weight;
@@ -42,15 +44,16 @@ __device__ u64 warp_winner(u64 key) {
 __global__ void finish_winners(DraftDepthWinners out) {
     __shared__ u64 wkeys[8];
     const unsigned lane = threadIdx.x % 32;
-    const auto* tiles = out.tiles + (static_cast<sz>(blockIdx.x) * winner_tiles);
+    const auto* tiles = out.tiles + (static_cast<sz>(blockIdx.x) * out.tile_count);
+    const auto vrows = static_cast<unsigned>(out.vocab_rows);
     u64 key = 0;
-    for (unsigned t = threadIdx.x; t < winner_tiles; t += blockDim.x) {
+    for (unsigned t = threadIdx.x; t < static_cast<unsigned>(out.tile_count); t += blockDim.x) {
         const unsigned tk = tiles[t];
         const u64 cand =
             tk == invalid_winner
                 ? ~0ULL
                 : (static_cast<u64>(tk >> 8) << 19) |
-                      (static_cast<u64>(V - 1 - ((t * tile_rows) + 127U - ((tk >> 1) & 127U)))
+                      (static_cast<u64>(vrows - 1U - ((t * tile_rows) + 127U - ((tk >> 1) & 127U)))
                        << 1) |
                       (tk & 1U);
         key = max(key, cand);
@@ -75,7 +78,7 @@ __global__ void finish_winners(DraftDepthWinners out) {
     const auto bits = static_cast<unsigned short>(raw);
     *out.rows[blockIdx.x] = {
         __bfloat162float(__ushort_as_bfloat16(bits)),
-        V - 1 - static_cast<int>((key >> 1) & 0x3ffffU),
+        out.vocab_rows - 1 - static_cast<int>((key >> 1) & 0x3ffffU),
     };
 }
 template <int Threads> __device__ __forceinline__ void quantize_reduce(float& mx, bool& inv) {
@@ -181,12 +184,10 @@ consume_head(unsigned tmem, HeadMaxima maxima, const DraftDepthRows& rows, int c
     fence_before_sync();
 }
 template <int Cols, int Stages, bool Fused = false>
-__global__ __launch_bounds__(threads,
-                             2) void head_tc(const __grid_constant__ CUtensorMap weight,
-                                             const __grid_constant__ CUtensorMap activation,
-                                             HeadMaxima maxima,
-                                             const __grid_constant__ DraftDepthRows rows, int count,
-                                             unsigned* partial = nullptr) {
+__global__ __launch_bounds__(threads, 2) void head_tc(
+    const __grid_constant__ CUtensorMap weight, const __grid_constant__ CUtensorMap activation,
+    HeadMaxima maxima, const __grid_constant__ DraftDepthRows rows, int count,
+    unsigned* partial = nullptr, int tile_stride = winner_tiles) {
     alignas(1024) extern __shared__ unsigned char storage[];
     __shared__ DecodePipeline<Stages> pipe;
     __shared__ unsigned tiles[Fused ? consumer_warps : 1][Fused ? Cols : 1];
@@ -209,12 +210,12 @@ __global__ __launch_bounds__(threads,
     }
     __syncthreads();
     if constexpr (Fused)
-        if (threadIdx.x < Cols) {
+        if (threadIdx.x < static_cast<unsigned>(count)) {
             auto key = tiles[0][threadIdx.x];
 #pragma unroll
             for (int w = 1; w < consumer_warps; ++w)
                 key = max(key, tiles[w][threadIdx.x]);
-            partial[(threadIdx.x * winner_tiles) + blockIdx.x] = key;
+            partial[(threadIdx.x * tile_stride) + blockIdx.x] = key;
         }
     if (warp == mma_warp)
         free_tmem<Cols, 1>(pipe);
@@ -244,8 +245,9 @@ template <int Cols, int Stages = 2, bool Fused = false> OptErr configure() {
 }
 OptErr prepare_draft_depth(DraftDepthScratch& sc, const std::uint8_t* w, bool tp, CuSt st,
                            int vrows) {
+    (void)tp;
     sc.ready = sc.fused_winner = false;
-    if (vrows <= 0 || vrows % tile_rows != 0 || (tp && vrows != V))
+    if (vrows <= 0 || vrows > V || vrows % tile_rows != 0)
         return std::nullopt;
     if (const auto p = cudaGetLastError(); p != cudaSuccess)
         return p;
@@ -267,12 +269,10 @@ OptErr prepare_draft_depth(DraftDepthScratch& sc, const std::uint8_t* w, bool tp
         !ok(map(sc.activation32, sc.activation, rows, 32)) || !ok(configure<16>()) ||
         !ok(configure<32>()))
         return r;
-    if (tp) {
-        const auto f = configure<draft_depth_winner_rows, 4, true>();
-        if (f && *f != cudaSuccess)
-            return f;
-        sc.fused_winner = f.has_value();
-    }
+    const auto f = configure<draft_depth_winner_rows, 4, true>();
+    if (f && *f != cudaSuccess)
+        return f;
+    sc.fused_winner = f.has_value();
     sc.ready = true;
     return cudaSuccess;
 }
@@ -293,21 +293,30 @@ CuErr project_draft_depth(const DraftDepthScratch& sc, const float* mx, const Dr
                                                                        {mx, sc.maxima}, rows, cnt);
     return cudaGetLastError();
 }
-CuErr score_draft_depth16(const DraftDepthScratch& sc, const float* mx, const DraftDepthRows& rows,
-                          TextLogitCandidate* const* winners, CuSt st) {
-    constexpr int cnt = draft_depth_winner_rows;
+CuErr score_draft_depth_fused(const DraftDepthScratch& sc, const float* mx,
+                              const DraftDepthRows& rows, int cnt,
+                              TextLogitCandidate* const* winners, CuSt st, int vrows) {
+    if (cnt < 1 || cnt > draft_depth_winner_rows || vrows <= 0 || vrows > V ||
+        vrows % tile_rows != 0)
+        return cudaErrorInvalidValue;
+    const int tiles = vrows / tile_rows;
     auto* partial = reinterpret_cast<unsigned*>(sc.maxima + sm100_draft_batch_lanes);
     quantize<128>
         <<<cnt, 128, 0, st>>>(rows, cnt, reinterpret_cast<std::int8_t*>(sc.activation), sc.maxima);
     if (const auto r = cudaGetLastError(); r != cudaSuccess)
         return r;
-    head_tc<cnt, 4, true><<<winner_tiles, threads, 4 * sz{stage_bytes<cnt>}, st>>>(
-        sc.weights, sc.activation16, {mx, sc.maxima}, rows, cnt, partial);
+    head_tc<draft_depth_winner_rows, 4, true>
+        <<<tiles, threads, 4 * sz{stage_bytes<draft_depth_winner_rows>}, st>>>(
+            sc.weights, sc.activation16, {mx, sc.maxima}, rows, cnt, partial, tiles);
     if (const auto r = cudaGetLastError(); r != cudaSuccess)
         return r;
-    DraftDepthWinners out{partial, {}};
+    DraftDepthWinners out{partial, {}, tiles, vrows};
     std::copy_n(winners, cnt, out.rows);
     finish_winners<<<cnt, 256, 0, st>>>(out);
     return cudaGetLastError();
+}
+CuErr score_draft_depth16(const DraftDepthScratch& sc, const float* mx, const DraftDepthRows& rows,
+                          TextLogitCandidate* const* winners, CuSt st) {
+    return score_draft_depth_fused(sc, mx, rows, draft_depth_winner_rows, winners, st, V);
 }
 }

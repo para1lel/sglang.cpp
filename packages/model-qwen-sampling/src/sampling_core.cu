@@ -474,6 +474,183 @@ cudaError_t enqueue_lp(const T* logits, int vocab, int top, const TextLogitCandi
                            cudaMemcpyDeviceToHost, stream);
 }
 
+constexpr int kTopKMax = 20;
+constexpr int kMaxTopKRows = 80;
+struct TopKTile {
+    double peak;
+    double mass;
+    int bad;
+    LpKey ranked[kTopKMax];
+};
+static_assert(sizeof(TopKTile) * kBlock <= sizeof(Scratch));
+
+template <int Cap>
+__global__ void topk_tiles(const __grid_constant__ Rows<Cap> rows, int vocab, TopKTile* all_tiles,
+                           int ntiles) {
+    const unsigned row_idx = Cap == 1 ? 0U : blockIdx.y;
+    const auto& row = rows.e[row_idx];
+    const auto* scores = row.scores;
+    const double temp = row.p.temperature;
+    const int top_k = row.p.top_k;
+    const bool need_mass = row.p.top_p < 1.0;
+    __shared__ DblReduce::TempStorage tmp_d;
+    __shared__ LpSort::TempStorage tmp_s;
+    __shared__ double peak_sh;
+    __shared__ int bad_sh;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int base = (static_cast<int>(blockIdx.x) * kLpTile) + tid;
+    double sc[kLpItems];
+    LpKey ks[kLpItems];
+    double lmax = -CUDART_INF;
+    bool bad = false;
+#pragma unroll
+    for (int i = 0; i < kLpItems; ++i) {
+        const int tok = base + (i * kBlock);
+        const int k = tok < vocab ? score_key(scores[tok]) : 0;
+        bad |= k == kKeys;
+        const bool ok = k > 0 && k < kKeys;
+        sc[i] = ok ? key_score(k) : -CUDART_INF;
+        lmax = fmax(lmax, sc[i]);
+        ks[i] = ok ? ((LpKey{static_cast<unsigned>(k)} << kLpBits) |
+                      (kLpMask - static_cast<unsigned>(tok)))
+                   : 0ULL;
+    }
+    const int bc = __syncthreads_count(bad);
+    const double best = DblReduce(tmp_d).Reduce(lmax, cuda::maximum<>{});
+    if (tid == 0) {
+        peak_sh = best;
+        bad_sh = bc;
+    }
+    __syncthreads();
+    double tm = 0.0;
+    if (need_mass && isfinite(peak_sh) && bad_sh == 0) {
+        double m = 0.0;
+#pragma unroll
+        for (const double s : sc)
+            if (s > -CUDART_INF)
+                m += exp((s - peak_sh) / temp);
+        tm = DblReduce(tmp_d).Sum(m);
+    }
+    auto& tile = all_tiles[(static_cast<std::size_t>(row_idx) * ntiles) + blockIdx.x];
+    if (tid == 0) {
+        tile.peak = peak_sh;
+        tile.mass = tm;
+        tile.bad = bad_sh;
+    }
+    __syncthreads();
+    LpSort(tmp_s).SortDescendingBlockedToStriped(ks, 0, static_cast<int>(kLpBits + 16));
+    if (tid < top_k)
+        tile.ranked[tid] = ks[0];
+}
+
+struct TopKDraw {
+    double peak;
+    double cut;
+    double u;
+};
+
+__device__ int pick_topk_token(const LpKey (&picked)[kTopKMax], const SamplingParameters& p,
+                               TopKDraw d) {
+    double weights[kTopKMax];
+    int tokens[kTopKMax];
+    double kept_mass = 0.0;
+    int kept = 0;
+    for (int r = 0; r < p.top_k; ++r) {
+        const LpKey key = picked[r];
+        if (key == 0ULL)
+            break;
+        const double w =
+            exp((key_score(static_cast<int>(key >> kLpBits)) - d.peak) / p.temperature);
+        if (p.min_p > 0.0 && w < p.min_p)
+            break;
+        weights[kept] = w;
+        tokens[kept] = static_cast<int>(kLpMask - (key & kLpMask));
+        kept_mass += w;
+        ++kept;
+        if (kept_mass > d.cut)
+            break;
+    }
+    if (kept == 0 || !(kept_mass > 0.0))
+        return -1;
+    const double draw = min(d.u * kept_mass, nextafter(kept_mass, 0.0));
+    double mass = 0.0;
+    for (int r = 0; r < kept; ++r) {
+        if (mass + weights[r] > draw)
+            return tokens[r];
+        mass += weights[r];
+    }
+    return tokens[kept - 1];
+}
+
+template <int Cap>
+__global__ void topk_finish(const __grid_constant__ Rows<Cap> rows, int ntiles,
+                            const TopKTile* all_tiles) {
+    const unsigned row_idx = Cap == 1 ? 0U : blockIdx.y;
+    const auto& row = rows.e[row_idx];
+    const auto& p = row.p;
+    const auto* row_tiles = all_tiles + (static_cast<std::size_t>(row_idx) * ntiles);
+    __shared__ DblReduce::TempStorage tmp_d;
+    __shared__ IntReduce::TempStorage tmp_i;
+    __shared__ KeyReduce::TempStorage tmp_k;
+    __shared__ double peak_sh;
+    __shared__ double cut_sh;
+    __shared__ int bad_sh;
+    __shared__ LpKey best_sh;
+    __shared__ LpKey picked[kTopKMax];
+    const int tid = static_cast<int>(threadIdx.x);
+    const auto* tile = tid < ntiles ? row_tiles + tid : nullptr;
+    const int b = IntReduce(tmp_i).Sum(tile != nullptr ? tile->bad : 0);
+    __syncthreads();
+    const double tmax = tile != nullptr ? tile->peak : -CUDART_INF;
+    const double gmax = DblReduce(tmp_d).Reduce(tmax, cuda::maximum<>{});
+    if (tid == 0) {
+        bad_sh = b;
+        peak_sh = gmax;
+        cut_sh = CUDART_INF;
+        *row.token = -1;
+    }
+    __syncthreads();
+    if (bad_sh != 0 || !isfinite(peak_sh))
+        return;
+    if (p.top_p < 1.0) {
+        const double contrib = (tile != nullptr && isfinite(tmax))
+                                   ? tile->mass * exp((tmax - peak_sh) / p.temperature)
+                                   : 0.0;
+        const double full = DblReduce(tmp_d).Sum(contrib);
+        if (tid == 0)
+            cut_sh = p.top_p * full;
+    }
+    __syncthreads();
+    const int k = p.top_k;
+    int cur = 0;
+    for (int r = 0; r < k; ++r) {
+        const LpKey cand = (tile != nullptr && cur < k) ? tile->ranked[cur] : 0ULL;
+        const LpKey key = KeyReduce(tmp_k).Reduce(cand, cuda::maximum<>{});
+        if (tid == 0) {
+            best_sh = key;
+            picked[r] = key;
+        }
+        __syncthreads();
+        if (best_sh == 0ULL)
+            break;
+        cur += static_cast<int>(cand == best_sh);
+        __syncthreads();
+    }
+    if (tid == 0)
+        *row.token = pick_topk_token(picked, p, {peak_sh, cut_sh, row.u});
+}
+
+template <int Cap>
+cudaError_t launch_topk_sampling(const Rows<Cap>& rows, int count, int vocab, TopKTile* tiles,
+                                 cudaStream_t stream) {
+    const int ntiles = (vocab + kLpTile - 1) / kLpTile;
+    topk_tiles<Cap><<<dim3(ntiles, count), kBlock, 0, stream>>>(rows, vocab, tiles, ntiles);
+    if (const auto st = cudaGetLastError(); st != cudaSuccess)
+        return st;
+    topk_finish<Cap><<<dim3(1, count), kBlock, 0, stream>>>(rows, ntiles, tiles);
+    return cudaGetLastError();
+}
+
 __global__ void gather_k(const __nv_bfloat16* src, const int* ids, __nv_bfloat16* dst, int n) {
     if (const int i = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x); i < n)
         dst[i] = src[ids[i]];
@@ -492,6 +669,45 @@ __global__ void remap_k(const __nv_bfloat16* logits, const int* ids, int n, int*
         return;
     }
     *tok = ids != nullptr ? ids[i] : i;
+}
+Draw make_draw(const SamplingRow& r) {
+    return {r.scores, r.token, r.parameters, sampling_uniform(r.parameters.seed, r.position)};
+}
+
+bool supports_fast_topk(const SamplingRow* rows, int count, int vocabulary) {
+    return count > 0 && vocabulary <= kBlock * kLpTile &&
+           std::all_of(rows, rows + count, [](const SamplingRow& r) {
+               return r.parameters.top_k >= 1 && r.parameters.top_k <= kTopKMax &&
+                      r.parameters.temperature > 0.0;
+           });
+}
+
+cudaError_t sample_fast_topk_rows(const SamplingRow* rows, int count, void* single_ws,
+                                  int vocabulary, void* batch_ws, std::size_t batch_bytes,
+                                  cudaStream_t stream) {
+    const std::size_t row_bytes =
+        static_cast<std::size_t>((vocabulary + kLpTile - 1) / kLpTile) * sizeof(TopKTile);
+    const int tk_cap =
+        batch_ws != nullptr
+            ? static_cast<int>(std::min<std::size_t>(kMaxTopKRows, batch_bytes / row_bytes))
+            : 0;
+    for (int i = 0; i < count;) {
+        const int n = std::max(1, std::min(tk_cap, count - i));
+        cudaError_t st = cudaSuccess;
+        if (n == 1) {
+            st = launch_topk_sampling(Rows<1>{{make_draw(rows[i])}}, 1, vocabulary,
+                                      static_cast<TopKTile*>(single_ws), stream);
+        } else {
+            Rows<kMaxTopKRows> b{};
+            for (int j = 0; j < n; ++j)
+                b.e[j] = make_draw(rows[i + j]);
+            st = launch_topk_sampling(b, n, vocabulary, static_cast<TopKTile*>(batch_ws), stream);
+        }
+        if (st != cudaSuccess)
+            return st;
+        i += n;
+    }
+    return cudaSuccess;
 }
 }
 
@@ -518,19 +734,19 @@ cudaError_t sample_logits_rows(const SamplingRow* rows, int count, int vocabular
         single_ws = batch_ws;
     if (count > 0 && single_ws == nullptr)
         return cudaErrorInvalidValue;
-    const auto mk = [](const SamplingRow& r) -> Draw {
-        return {r.scores, r.token, r.parameters, sampling_uniform(r.parameters.seed, r.position)};
-    };
+    if (supports_fast_topk(rows, count, vocabulary))
+        return sample_fast_topk_rows(rows, count, single_ws, vocabulary, batch_ws, batch_bytes,
+                                     stream);
     for (int i = 0; i < count;) {
         const int n = std::max(1, std::min(cap, count - i));
         cudaError_t st = cudaSuccess;
         if (n == 1) {
-            st = launch_sampling(Rows<1>{{mk(rows[i])}}, 1, vocabulary,
+            st = launch_sampling(Rows<1>{{make_draw(rows[i])}}, 1, vocabulary,
                                  static_cast<Scratch*>(single_ws), stream);
         } else {
             Rows<kMaxRows> b{};
             for (int j = 0; j < n; ++j)
-                b.e[j] = mk(rows[i + j]);
+                b.e[j] = make_draw(rows[i + j]);
             st = launch_sampling(b, n, vocabulary, static_cast<Scratch*>(batch_ws), stream);
         }
         if (st != cudaSuccess)

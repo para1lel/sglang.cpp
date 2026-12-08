@@ -473,9 +473,18 @@ OptErr project_bf16_head_wide(const bf16* w, int ow, int iw, const Bf16HeadRow* 
     if (const auto s = check_head_args(w, ow, iw, packed, packed); !s || *s != cudaSuccess)
         return s;
     bf16* outs[bf16_head_wide_rows];
-    if (const auto s = pack_head_rows<bf16_head_wide_rows>(rows, n, packed, iw, outs, st);
-        s != cudaSuccess)
-        return s;
+    bool already = true;
+    for (int i = 0; i < n; ++i) {
+        if (rows[i].input == nullptr || rows[i].output == nullptr)
+            return cudaErrorInvalidValue;
+        already &= rows[i].input == packed + (static_cast<pd>(i) * iw);
+        outs[i] = rows[i].output;
+    }
+    if (!already) {
+        if (const auto s = pack_head_rows<bf16_head_wide_rows>(rows, n, packed, iw, outs, st);
+            s != cudaSuccess)
+            return s;
+    }
     return decode_proj::scatter_bf16_head(w, packed, ow, iw, n, outs, st);
 }
 }

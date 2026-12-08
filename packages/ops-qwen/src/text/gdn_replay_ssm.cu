@@ -1,5 +1,7 @@
 #include "sglang/text/gdn/replay_ssm.h"
 #include "sglang/text/gdn_local.h"
+#include "sglang/text/text_cuda_primitives.cuh"
+#include <cuda_fp8.h>
 #include <type_traits>
 namespace sglang::gdn_replay_ssm {
 namespace {
@@ -9,7 +11,8 @@ constexpr int W = 32, D = text_gdn_head_dim, T = text_gdn_history_taps,
               DR = text_gdn_max_verify_rows, MC = window + DR - 1, KP = D / W, VW = 8, VPW = 4,
               TV = VW * VPW, TI = D / TV, FW = 4;
 constexpr float EPS = 1.0e-6F, QS = 0.08838834764831845F;
-static_assert(D == 128 && DR == 5 && MC + DR == capacity && VPW % 2 == 0 && DR * TV <= VW * W);
+static_assert(D == 128 && DR == 5 && window >= DR && MC + DR == capacity && VPW % 2 == 0 &&
+              DR * TV <= VW * W);
 struct SingleLane {
     Lane job;
     const State* dev_state;
@@ -17,9 +20,10 @@ struct SingleLane {
 struct alignas(16) HistTile {
     float keys[MC][D], updates[MC][TV], decay[MC];
 };
-template <int R> struct DraftTile {
+template <int R> struct alignas(16) DraftTile {
     float2 gates[R];
-    float qk[R][2][D], updates[R][TV];
+    alignas(16) float qk[R][2][D];
+    float updates[R][TV];
     bf16 targets[R][TV], observables[R][TV];
 };
 template <int R> struct NormTile {
@@ -216,19 +220,27 @@ __device__ void load_hist(State s, Cursor c, HistCols cols, int cnt, HistTile& h
     }
 }
 __device__ void read_held(float (&held)[VPW][KP], const float* anc, int lane) {
+    const auto loff = static_cast<std::ptrdiff_t>(lane) * KP;
 #pragma unroll
     for (int p = 0; p < VPW; ++p) {
-#pragma unroll
-        for (int k = 0; k < KP; ++k)
-            held[p][k] = anc[(p * VW * D) + (k * W) + lane];
+        const auto v = *reinterpret_cast<const float4*>(
+            anc + (static_cast<std::ptrdiff_t>(p) * VW * D) + loff);
+        held[p][0] = v.x;
+        held[p][1] = v.y;
+        held[p][2] = v.z;
+        held[p][3] = v.w;
     }
 }
 __device__ void write_held(const float (&held)[VPW][KP], float* out, int lane) {
+    const auto loff = static_cast<std::ptrdiff_t>(lane) * KP;
 #pragma unroll
     for (int p = 0; p < VPW; ++p) {
-#pragma unroll
-        for (int k = 0; k < KP; ++k)
-            out[(p * VW * D) + (k * W) + lane] = held[p][k];
+        *reinterpret_cast<float4*>(out + (static_cast<std::ptrdiff_t>(p) * VW * D) + loff) = {
+            held[p][0],
+            held[p][1],
+            held[p][2],
+            held[p][3],
+        };
     }
 }
 __device__ float2 mul2(float2 v, float f) {
@@ -249,9 +261,12 @@ __device__ void replay_com(float (&held)[VPW][KP], int val, const HistTile& h, i
     const int lane = static_cast<int>(threadIdx.x % W);
     for (int r = first; r < cnt; ++r) {
         const float d = h.decay[r];
+        const auto kv =
+            *reinterpret_cast<const float4*>(h.keys[r] + (static_cast<std::ptrdiff_t>(lane) * KP));
+        const float keys[KP] = {kv.x, kv.y, kv.z, kv.w};
 #pragma unroll
         for (int k = 0; k < KP; ++k) {
-            const float key = h.keys[r][(k * W) + lane];
+            const float key = keys[k];
 #pragma unroll
             for (int p = 0; p < VPW; p += 2) {
                 const float2 u =
@@ -294,9 +309,14 @@ __device__ DraftRes solve_row(float (&held)[VPW][KP], const float (&qk)[2][D], i
                               const float (&tgt)[VPW]) {
     DraftRes res{};
     float pred[VPW]{};
+    const auto loff = static_cast<std::ptrdiff_t>(lane) * KP;
+    const auto kv = *reinterpret_cast<const float4*>(qk[1] + loff);
+    const auto qv = *reinterpret_cast<const float4*>(qk[0] + loff);
+    const float keys[KP] = {kv.x, kv.y, kv.z, kv.w};
+    const float qs[KP] = {qv.x, qv.y, qv.z, qv.w};
 #pragma unroll
     for (int k = 0; k < KP; ++k) {
-        const float key = qk[1][(k * W) + lane];
+        const float key = keys[k];
 #pragma unroll
         for (int p = 0; p < VPW; p += 2) {
             const float2 d = mul2({held[p][k], held[p + 1][k]}, g.x);
@@ -313,9 +333,8 @@ __device__ DraftRes solve_row(float (&held)[VPW][KP], const float (&qk)[2][D], i
         res.upd[p] = g.y * (tgt[p] - pred[p]);
 #pragma unroll
     for (int k = 0; k < KP; ++k) {
-        const int ch = (k * W) + lane;
-        const float key = qk[1][ch];
-        const float q = qk[0][ch];
+        const float key = keys[k];
+        const float q = qs[k];
 #pragma unroll
         for (int p = 0; p < VPW; p += 2) {
             const float2 u = fma2({res.upd[p], res.upd[p + 1]}, key, {held[p][k], held[p + 1][k]});
@@ -403,21 +422,76 @@ __global__ void finish(const __grid_constant__ Jobs jobs, int mr, const bf16* no
     const int grp = static_cast<int>((blockIdx.x * FW) + (threadIdx.x / W));
     if (grp >= j.rows * S::value_heads)
         return;
+    const int row = grp / S::value_heads;
+    const int head = grp % S::value_heads;
     const int base = grp * D;
+    const int off = lane * KP;
+    const auto obs = *reinterpret_cast<const uint2*>(j.observable + base + off);
+    const auto z4 = *reinterpret_cast<const uint2*>(j.z + base + off);
+    const auto n4 = *reinterpret_cast<const uint2*>(norm + off);
+    const bf16 ob[KP] = {
+        __ushort_as_bfloat16(obs.x),
+        __ushort_as_bfloat16(obs.x >> 16),
+        __ushort_as_bfloat16(obs.y),
+        __ushort_as_bfloat16(obs.y >> 16),
+    };
+    const bf16 zb[KP] = {
+        __ushort_as_bfloat16(z4.x),
+        __ushort_as_bfloat16(z4.x >> 16),
+        __ushort_as_bfloat16(z4.y),
+        __ushort_as_bfloat16(z4.y >> 16),
+    };
+    const bf16 nb[KP] = {
+        __ushort_as_bfloat16(n4.x),
+        __ushort_as_bfloat16(n4.x >> 16),
+        __ushort_as_bfloat16(n4.y),
+        __ushort_as_bfloat16(n4.y >> 16),
+    };
     float el[KP];
     float sq = 0.0F;
 #pragma unroll
     for (int k = 0; k < KP; ++k) {
-        el[k] = __bfloat162float(j.observable[base + (k * W) + lane]);
-        sq += warp_sum(el[k] * el[k]);
+        el[k] = __bfloat162float(ob[k]);
+        sq += el[k] * el[k];
     }
+    sq = warp_sum(sq);
     const float inv = rsqrtf((sq / D) + EPS);
+    bf16 y[KP];
 #pragma unroll
     for (int k = 0; k < KP; ++k) {
-        const int f = (k * W) + lane;
-        const float g = __bfloat162float(j.z[base + f]);
-        j.output[base + f] =
-            __float2bfloat16(el[k] * inv * __bfloat162float(norm[f]) * (g * sig(g)));
+        const float g = __bfloat162float(zb[k]);
+        y[k] = __float2bfloat16(el[k] * inv * __bfloat162float(nb[k]) * (g * sig(g)));
+    }
+    const auto fp8 = j.fp8[row];
+    if (fp8.values != nullptr) {
+        const float4 vals{
+            __bfloat162float(y[0]),
+            __bfloat162float(y[1]),
+            __bfloat162float(y[2]),
+            __bfloat162float(y[3]),
+        };
+        float amax =
+            fmaxf(fmaxf(fabsf(vals.x), fabsf(vals.y)), fmaxf(fabsf(vals.z), fabsf(vals.w)));
+        for (int delta = W / 2; delta > 0; delta /= 2)
+            amax = fmaxf(amax, __shfl_down_sync(0xffffffffU, amax, delta));
+        float recip = 0.0F;
+        if (lane == 0) {
+            const float sc =
+                __fdiv_rn(fmaxf(text_kernel::quant_epsilon, amax), text_kernel::fp8_max);
+            fp8.scales[head] = sc;
+            recip = __fdiv_rn(1.0F, sc);
+        }
+        recip = __shfl_sync(0xffffffffU, recip, 0);
+        *reinterpret_cast<__nv_fp8x4_storage_t*>(fp8.values + (head * D) + off) =
+            __nv_fp8x4_e4m3(float4{vals.x * recip, vals.y * recip, vals.z * recip, vals.w * recip})
+                .__x;
+    } else {
+        uint2 packed_out{};
+        packed_out.x = static_cast<unsigned>(__bfloat16_as_ushort(y[0])) |
+                       (static_cast<unsigned>(__bfloat16_as_ushort(y[1])) << 16);
+        packed_out.y = static_cast<unsigned>(__bfloat16_as_ushort(y[2])) |
+                       (static_cast<unsigned>(__bfloat16_as_ushort(y[3])) << 16);
+        *reinterpret_cast<uint2*>(j.output + base + off) = packed_out;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         auto c = *j.state.cursor;
@@ -504,13 +578,7 @@ CuErr launch_k(Jobs jobs, int cnt, int mr, TextGdnWeights w, CuSt st) {
     if (const auto s = cudaPeekAtLastError(); s != cudaSuccess)
         return s;
     const dim3 rg(S::value_heads * TI, 1, cnt);
-    if constexpr (std::is_same_v<S, GdnFull> && R == DR && std::is_same_v<Jobs, const Lane*>)
-        if (cnt <= 3 && mr == DR)
-            recurrent<S, R, true><<<rg, VW * W, 0, st>>>(jobs, mr, w);
-        else
-            recurrent<S, R><<<rg, VW * W, 0, st>>>(jobs, mr, w);
-    else
-        recurrent<S, R><<<rg, VW * W, 0, st>>>(jobs, mr, w);
+    recurrent<S, R, true><<<rg, VW * W, 0, st>>>(jobs, mr, w);
     if (const auto s = cudaPeekAtLastError(); s != cudaSuccess)
         return s;
     finish<S><<<dim3(mr * S::value_heads / FW, 1, cnt), FW * W, 0, st>>>(jobs, mr, w.norm);

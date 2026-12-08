@@ -24,6 +24,7 @@ struct MnnvlRmsQuantizeRows {
 template <int Width> struct MnnvlWideRmsQuantizeRows {
     static_assert(Width == 40 || Width == 80);
     static constexpr int size = Width;
+    int count;
     MnnvlRmsQuantizeRows::Row entries[size];
 };
 enum class TpAllReduceRoute {

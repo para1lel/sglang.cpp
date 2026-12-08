@@ -72,6 +72,8 @@ __device__ __inline_hint__ decoder::PagedDecodeLane resolve(const BoundLongBatch
 template SGLANG_GQA_HOST_DEVICE Partial* partials<max_splits>(void*, int);
 template SGLANG_GQA_HOST_DEVICE Partial* partials<long_rank_wide_splits>(void*, int);
 template SGLANG_GQA_HOST_DEVICE Partial* partials<long_single_rank_splits>(void*, int);
+template SGLANG_GQA_HOST_DEVICE Partial* partials<long_triple_rank_splits>(void*, int);
+template SGLANG_GQA_HOST_DEVICE Partial* partials<long_quad_rank_splits>(void*, int);
     #endif
 }
 #endif

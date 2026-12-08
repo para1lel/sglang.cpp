@@ -468,8 +468,8 @@ __device__ __forceinline__ void recur_segment(int count, const Bf16* conv, const
     alignas(32) extern __shared__ unsigned char dynamic_frames[];
     auto* frames = reinterpret_cast<Frame*>(dynamic_frames);
     __shared__ alignas(32) Bf16 sk[rows * KS];
-    alignas(32) Bf16 states[BW][D * C];
-    alignas(32) Bf16 workspace[BW][rows * C];
+    __shared__ alignas(32) Bf16 states[BW][D * C];
+    __shared__ alignas(32) Bf16 workspace[BW][rows * C];
     const int thr = static_cast<int>(threadIdx.x);
     const int warp = thr / 32;
     const int lane = thr % 32;

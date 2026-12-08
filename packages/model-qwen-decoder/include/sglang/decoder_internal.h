@@ -506,6 +506,8 @@ struct Decoder::TpRuntime {
     int peer_device = 0;
     cudaStream_t peer_stream = nullptr;
     cudaEvent_t draft_input_ready = nullptr;
+    cudaEvent_t peer_head_ready = nullptr;
+    bool peer_logits_p2p = false;
     std::unique_ptr<Decoder::Model> peer;
     std::unique_ptr<decoder::TensorParallel> group;
     decoder::TpPartials partials[2]{};

@@ -11,5 +11,5 @@ bool target_fp8_wide_rows(int n);
 OptErr try_target_fp8_tc(const TextFp8DecodeTarget* t, int nt, int iw, const TextFp8Projection* r,
                          int n, CuBf16* sc, CuSt s);
 OptErr try_target_fp8_gate_up(const TextFp8DecodeTarget (&t)[2], int iw, TargetFp8GateActivations a,
-                              CuSt s);
+                              int count, CuSt s);
 }

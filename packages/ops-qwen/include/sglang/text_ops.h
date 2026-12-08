@@ -25,8 +25,15 @@ CuErr text_fp8_gemv_rows(const std::uint8_t* w, const CuBf16* ws, TextFp8Activat
                          int iw, int r, CuBf16* o, CuSt s);
 CuErr text_rms_norm(const CuBf16* b, const CuBf16* res, const CuBf16* w, int width, CuBf16* o,
                     CuBf16* ro, CuSt s);
+struct TextFinalRmsRow {
+    const CuBf16* branch;
+    const CuBf16* residual;
+    CuBf16* normalized;
+};
 CuErr text_final_rms_bound(const CuBf16* b, const CuBf16* res, const CuBf16* w, CuBf16* o,
                            const TextModelStateRow* dst, CuSt s);
+CuErr text_final_rms_batch(const TextFinalRmsRow* r, int cnt, const CuBf16* w, CuBf16* packed,
+                           CuSt s);
 CuErr text_rms_norm_rows(const CuBf16* b, const CuBf16* res, const CuBf16* w, int width, int r,
                          CuBf16* o, CuBf16* ro, CuSt s);
 CuErr text_rms_norm_pair_rows(const CuBf16* f, const CuBf16* sc, const CuBf16* fw, const CuBf16* sw,

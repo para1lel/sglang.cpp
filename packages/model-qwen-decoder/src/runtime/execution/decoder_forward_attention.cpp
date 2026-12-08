@@ -211,7 +211,18 @@ void project_gdn_inputs(const GdnLayer& layer, const LayerBatch<VerificationRow>
           "Join verification GDN input projections");
 }
 
-void run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRow>& batch, int si) {
+void bind_packed_gdn_fp8(gdn_replay_ssm::Lane& job, const LayerBatch<VerificationRow>& batch,
+                         int width, std::uint8_t* pk, int start) {
+    int row_slot = 0;
+    for (int j = start; j < batch.count && row_slot < job.rows; ++j)
+        if (batch.lanes[j].verification == batch.lanes[start].verification)
+            job.fp8[row_slot++] = {
+                pk + (static_cast<std::ptrdiff_t>(j) * width),
+                batch.lanes[j].work->activation.scales,
+            };
+}
+
+bool run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRow>& batch, int si) {
     const auto& first = batch.lanes[0];
     if (first.binding != nullptr) {
         int lanes = 0;
@@ -224,15 +235,27 @@ void run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRo
                                      first.binding->gdn[si] + first.binding_lane, lanes, longest,
                                      layer.recurrent, batch.stream),
               "Advance bound verification GDN history");
-        return;
+        return batch.count >= fused_verify_rows;
     }
     if (tp_verify_graph::run_gdn(batch.stream, si, layer.recurrent))
-        return;
+        return true;
+    const bool fuse = batch.tensor_parallel || batch.count >= fused_verify_rows ||
+                      batch.singleton_verify_activation;
+    const int width = batch.tensor_parallel ? GdnLocal::value_width : GdnFull::value_width;
+    auto* pk = batch.packed_activation != nullptr
+                   ? batch.packed_activation
+                   : reinterpret_cast<std::uint8_t*>(batch.lanes[0].work->logits);
     if (batch.count == first.verification->pending_rows) {
-        check(gdn_replay_ssm::launch(batch.tensor_parallel, first.verification->gdn_lane(si),
-                                     layer.recurrent, batch.stream),
+        auto job = first.verification->gdn_lane(si);
+        if (fuse)
+            for (int r = 0; r < job.rows; ++r)
+                job.fp8[r] = {
+                    pk + (static_cast<std::ptrdiff_t>(r) * width),
+                    batch.lanes[r].work->activation.scales,
+                };
+        check(gdn_replay_ssm::launch(batch.tensor_parallel, job, layer.recurrent, batch.stream),
               "Advance verification GDN history");
-        return;
+        return fuse;
     }
     gdn_replay_ssm::Lanes jobs{};
     int count = 0;
@@ -246,7 +269,9 @@ void run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRo
     for (int i = 0; i < batch.count; ++i) {
         if (!batch.lanes[i].first)
             continue;
-        const auto job = batch.lanes[i].verification->gdn_lane(si);
+        auto job = batch.lanes[i].verification->gdn_lane(si);
+        if (fuse)
+            bind_packed_gdn_fp8(job, batch, width, pk, i);
         jobs.lanes[count++] = job;
         rows = std::max(rows, job.rows);
         if (count == gdn_replay_ssm::max_packed_lanes)
@@ -254,6 +279,7 @@ void run_gdn_verification(const GdnLayer& layer, const LayerBatch<VerificationRo
     }
     if (count != 0)
         submit();
+    return fuse;
 }
 
 cudaError_t read_gqa(const Workspace& w, Mxfp8PageTable pages, Mxfp8KvCache cache, int pos,
@@ -690,20 +716,24 @@ template <typename Lane>
 void run_gdn(const GdnLayer& layer, const LayerBatch<Lane>& batch, int si) {
     if (!fused_verify_input(batch))
         batch.quantize(&Workspace::normalized, hidden_size);
-    if constexpr (std::is_same_v<Lane, VerificationRow>) {
-        project_gdn_inputs(layer, batch);
-        run_gdn_verification(layer, batch, si);
-    } else {
-        if constexpr (std::is_same_v<Lane, BatchGraphLane>) {
-            if (auto* live = tp_verify_graph::binding(batch.stream))
-                ++live->gdn_calls;
+    const bool fused_fp8 = [&] {
+        if constexpr (std::is_same_v<Lane, VerificationRow>) {
+            project_gdn_inputs(layer, batch);
+            return run_gdn_verification(layer, batch, si);
+        } else {
+            if constexpr (std::is_same_v<Lane, BatchGraphLane>) {
+                if (auto* live = tp_verify_graph::binding(batch.stream))
+                    ++live->gdn_calls;
+            }
+            batch.project_group({{layer.qkv, &Workspace::gdn_qkv}, {layer.z, &Workspace::gdn_z}});
+            for (int i = 0; i < batch.count; ++i)
+                advance_gdn_lane(layer, batch, batch.lanes[i], si);
+            return false;
         }
-        batch.project_group({{layer.qkv, &Workspace::gdn_qkv}, {layer.z, &Workspace::gdn_z}});
-        for (int i = 0; i < batch.count; ++i)
-            advance_gdn_lane(layer, batch, batch.lanes[i], si);
-    }
-    batch.quantize(&Workspace::attention,
-                   batch.tensor_parallel ? GdnLocal::value_width : text_gdn_value_width);
+    }();
+    if (!fused_fp8)
+        batch.quantize(&Workspace::attention,
+                       batch.tensor_parallel ? GdnLocal::value_width : text_gdn_value_width);
     batch.project(layer.output, &Workspace::projected_attention);
 }
 

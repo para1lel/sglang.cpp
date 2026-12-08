@@ -18,7 +18,7 @@ struct RetainedMla {
 cudaError_t launch_retained_mla(const RetainedMla& launch) noexcept;
 inline constexpr int32_t fused_sparse_prefill_kv_limit = 393216,
                          fused_sparse_prefill_tile_limit = 256,
-                         compact_sparse_prefill_tile_limit = 80;
+                         compact_sparse_prefill_tile_limit = 128;
 int32_t fused_sparse_prefill_shared_kv_limit();
 cudaError_t gather_sparse_prefill(PrefillCache c, void* kv, cudaStream_t s);
 size_t fast_sparse_prefill_workspace(int32_t n);

@@ -155,6 +155,8 @@ cudaError_t mhc_mix(const void* res, const float* pr, const float* sc, const flo
                     MhcPrecision m = MhcPrecision::fp32);
 cudaError_t mhc_pre(const void* res, const float* c, void* out, int32_t n, int32_t w,
                     cudaStream_t s);
+cudaError_t mhc_pre_rms_norm(const void* res, const float* c, const void* wt, void* out, int32_t n,
+                             int32_t w, float eps, cudaStream_t s);
 cudaError_t mhc_post(const void* in, const void* res, const float* c, void* out, int32_t n,
                      int32_t w, cudaStream_t s, bool solo = false);
 cudaError_t mhc_mean(const void* res, void* out, int32_t n, int32_t w, int32_t st, cudaStream_t s);

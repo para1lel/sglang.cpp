@@ -125,8 +125,9 @@ struct DecodeBucket {
 };
 enum class MhcBranch { attention, ffn };
 struct MhcWeights {
-    const float *projection, *scale, *base;
-    const void* norm;
+    const float *projection = nullptr, *scale = nullptr, *base = nullptr;
+    const void *norm = nullptr, *packed = nullptr;
+    std::shared_ptr<DeviceBuffer> packed_owner;
 };
 MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch br);
 size_t mhc_tf32_scratch_bytes(int rows) noexcept;

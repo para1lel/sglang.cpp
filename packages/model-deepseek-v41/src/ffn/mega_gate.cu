@@ -86,6 +86,29 @@ __device__ uint64_t desc_of(const void* p) {
                             (uint64_t{1} << 16);
     return kB | (smem(p) / 16);
 }
+__device__ __forceinline__ void gate_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+}
+__device__ __forceinline__ void gate_pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+template <typename Kernel, typename... Args>
+void launch_gate_pdl(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    check_cuda(cudaLaunchKernelEx(&cfg, kernel, args...));
+}
 __global__ __launch_bounds__(kThr) void gate_scores(const __grid_constant__ Maps maps, float* out,
                                                     int2 layout) {
     const int r0 = static_cast<int>(blockIdx.y) * kRowT;
@@ -159,6 +182,7 @@ __global__ __launch_bounds__(kThr) void gate_scores(const __grid_constant__ Maps
             out[(((static_cast<size_t>(r0 + i) * layout.y) + sp) * ecnt) + ex] =
                 __uint_as_float(vals[i]);
     __syncthreads();
+    gate_pdl_trigger();
     if (threadIdx.x < kWarp)
         cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, tmem, 32);
 }
@@ -232,6 +256,7 @@ template <int E, int K> __global__ __launch_bounds__(E) void gate_select(SelIn i
     const auto* src = in.scores + (static_cast<size_t>(row) * E * in.splits);
     const auto* bias =
         in.image_mask != nullptr && in.image_mask[row] != 0 ? in.image_bias : in.bias;
+    gate_pdl_wait();
     float v = src[tid];
     for (int s = 1; s < in.splits; ++s)
         v += src[(s * E) + tid];
@@ -326,10 +351,11 @@ void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
     check_cuda(cudaGetLastError());
     const SelIn sel{vals, w.bias, w.image_bias, rank.image_mask, sp};
     if (ex == kTgtE)
-        gate_select<kTgtE, 6><<<rank.rows, kTgtE, 0, rank.stream>>>(sel, routes);
+        launch_gate_pdl(gate_select<kTgtE, 6>, dim3(static_cast<unsigned>(rank.rows)), dim3(kTgtE),
+                        rank.stream, sel, routes);
     else
-        gate_select<kDrfE, 3><<<rank.rows, kDrfE, 0, rank.stream>>>(sel, routes);
-    check_cuda(cudaGetLastError());
+        launch_gate_pdl(gate_select<kDrfE, 3>, dim3(static_cast<unsigned>(rank.rows)), dim3(kDrfE),
+                        rank.stream, sel, routes);
 }
 FfnWeights load_ffn(const RankWeights& w, std::string_view pfx, int rank) {
     if (rank < 0 || rank >= dep_ranks)

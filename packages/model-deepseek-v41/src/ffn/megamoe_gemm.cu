@@ -50,10 +50,11 @@ struct SharedGemmConfig {
     using Kernel = cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, Main, Epi>;
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 };
-using Routed1Sm = RoutedGemmConfig<cute::Shape<cute::_128, cute::_64, cute::_128>,
-                                   cute::Shape<cute::_1, cute::_1, cute::_1>,
-                                   cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmMxf8f6f4Sm100,
-                                   cutlass::epilogue::PtrArrayTmaWarpSpecialized1Sm>;
+using RoutedSmall =
+    RoutedGemmConfig<cute::Shape<cute::_256, cute::_64, cute::_128>,
+                     cute::Shape<cute::_2, cute::_1, cute::_1>,
+                     cutlass::gemm::KernelPtrArrayTmaWarpSpecialized2SmMxf8f6f4Sm100,
+                     cutlass::epilogue::PtrArrayTmaWarpSpecialized2Sm>;
 using Routed2Sm = RoutedGemmConfig<cute::Shape<cute::_256, cute::_128, cute::_128>,
                                    cute::Shape<cute::_2, cute::_1, cute::_1>,
                                    cutlass::gemm::KernelPtrArrayTmaWarpSpecialized2SmMxf8f6f4Sm100,
@@ -228,7 +229,7 @@ Config::Gemm& get_shared(
 }
 }
 struct GemmCache {
-    std::unordered_map<RoutedKey, std::unique_ptr<Routed1Sm::Gemm>, RoutedKeyHash> routed1;
+    std::unordered_map<RoutedKey, std::unique_ptr<RoutedSmall::Gemm>, RoutedKeyHash> routed1;
     std::unordered_map<RoutedKey, std::unique_ptr<Routed2Sm::Gemm>, RoutedKeyHash> routed2;
     std::unordered_map<SharedKey, std::unique_ptr<Shared1Sm::Gemm>, SharedKeyHash> shared1;
     std::unordered_map<SharedKey, std::unique_ptr<Shared2Sm::Gemm>, SharedKeyHash> shared2;
@@ -247,7 +248,7 @@ size_t routed_gemm_workspace_bytes(const RoutedWorkspaceSpec& spec) {
     op.experts = spec.max_experts;
     op.device = spec.device;
     op.sm_count = spec.sm_count;
-    const size_t ws1 = Routed1Sm::Gemm::get_workspace_size(make_routed_args<Routed1Sm, 1>(op));
+    const size_t ws1 = RoutedSmall::Gemm::get_workspace_size(make_routed_args<RoutedSmall, 2>(op));
     const size_t ws2 = Routed2Sm::Gemm::get_workspace_size(make_routed_args<Routed2Sm, 2>(op));
     return std::max(ws1, ws2);
 }
@@ -256,7 +257,7 @@ void prepare_routed_grouped_gemm(GemmCache& cache, const RoutedGemmOp& op) {
     if (op.use_2sm)
         static_cast<void>(get_routed<Routed2Sm, 2>(cache.routed2, op));
     else
-        static_cast<void>(get_routed<Routed1Sm, 1>(cache.routed1, op));
+        static_cast<void>(get_routed<RoutedSmall, 2>(cache.routed1, op));
 #else
     static_cast<void>(cache), static_cast<void>(op);
 #endif
@@ -264,7 +265,7 @@ void prepare_routed_grouped_gemm(GemmCache& cache, const RoutedGemmOp& op) {
 void launch_routed_grouped_gemm(GemmCache& cache, const RoutedGemmOp& op, cudaStream_t stream) {
 #ifdef __NVCC__
     const auto st = op.use_2sm ? get_routed<Routed2Sm, 2>(cache.routed2, op).run(stream)
-                               : get_routed<Routed1Sm, 1>(cache.routed1, op).run(stream);
+                               : get_routed<RoutedSmall, 2>(cache.routed1, op).run(stream);
     if (st != cutlass::Status::kSuccess)
         throw std::runtime_error(std::string("MegaMoE routed GEMM: ") + cutlassGetStatusString(st));
 #else

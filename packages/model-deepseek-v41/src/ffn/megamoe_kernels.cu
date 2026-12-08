@@ -56,6 +56,29 @@ __global__ void pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_
     for (int c = static_cast<int>(threadIdx.x); c < s_cols; c += static_cast<int>(blockDim.x))
         out_s[scale_offset(row, c, s_cols)] = in_s[(static_cast<size_t>(s_row) * s_cols) + c];
 }
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+}
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+template <typename Kernel, typename... Args>
+void launch_pdl(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    check_cuda(cudaLaunchKernelEx(&cfg, kernel, args...));
+}
 __global__ void stage_quantize_tokens(const uint4* input, const int32_t* ids, const float* weights,
                                       RankArena arena, StageSlice slice) {
     const size_t idx = (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
@@ -64,6 +87,7 @@ __global__ void stage_quantize_tokens(const uint4* input, const int32_t* ids, co
     const size_t row = blk / s_cols;
     if (row >= padded_rows(slice.rows))
         return;
+    pdl_wait();
     const int actual = slice.dynamic_rows ? *arena.req_rows : slice.rows;
     const size_t col_blk = blk % s_cols;
     if (row >= static_cast<size_t>(actual)) {
@@ -307,8 +331,11 @@ __global__ void barrier_plan_routed_dispatch(PeerTable peers, RankArena arena, B
     scan_experts(tid, cfg.local_experts, counts, out, arena);
     __syncthreads();
     assign_rank_routes(peers, rr, cfg, smem_ids, out, arena.slot_meta);
+    __syncthreads();
+    pdl_trigger();
 }
 __global__ void gather_dispatched_tokens(PeerTable peers, RankArena arena) {
+    pdl_wait();
     const uint32_t total = *arena.total_assigned;
     const int tid = static_cast<int>(threadIdx.x);
     constexpr int vec_cols = hidden_width / 16;
@@ -331,6 +358,7 @@ __global__ void gather_dispatched_tokens(PeerTable peers, RankArena arena) {
                 src_s4[tid];
         }
     }
+    pdl_trigger();
 }
 __device__ void swiglu_requant_row(const __nv_bfloat16* l1_row, RequantDest dst) {
     constexpr int s_cols = intermediate / scale_width;
@@ -374,6 +402,7 @@ __device__ void swiglu_requant_row(const __nv_bfloat16* l1_row, RequantDest dst)
         dst.sf[scale_offset(dst.row, blk, s_cols)] = static_cast<uint8_t>(exp);
 }
 __global__ void swiglu_requant_routed(RankArena arena) {
+    pdl_wait();
     const uint32_t total = *arena.total_assigned;
     constexpr size_t s_cols = intermediate / scale_width;
     for (uint32_t slot = blockIdx.x; slot < total; slot += gridDim.x) {
@@ -385,21 +414,26 @@ __global__ void swiglu_requant_routed(RankArena arena) {
             arena.grouped_act_sf + (static_cast<size_t>(m.sf_blk_off) * scale_rows * s_cols);
         swiglu_requant_row(l1, {fp8, sf, m.local_row});
     }
+    pdl_trigger();
 }
 __global__ void swiglu_requant_shared(RankArena arena, int rows, bool dynamic_rows) {
     const size_t row = blockIdx.x;
     constexpr int s_cols = intermediate / scale_width;
+    pdl_wait();
     const int actual = dynamic_rows ? *arena.req_rows : rows;
     if (row >= static_cast<size_t>(actual)) {
         if (threadIdx.x < static_cast<unsigned>(s_cols))
             arena.shared_act_sf[scale_offset(row, threadIdx.x, s_cols)] = 0;
+        pdl_trigger();
         return;
     }
     const __nv_bfloat16* l1 = arena.shared_l1_out + (row * 2 * intermediate);
     uint8_t* fp8 = arena.shared_act_fp8 + (row * intermediate);
     swiglu_requant_row(l1, {fp8, arena.shared_act_sf, row});
+    pdl_trigger();
 }
 __global__ void scatter_routed_p2p(PeerTable peers, RankArena arena, int top_k) {
+    pdl_wait();
     const uint32_t total = *arena.total_assigned;
     const int tid = static_cast<int>(threadIdx.x);
     constexpr int vec_cols = (hidden_width * sizeof(__nv_bfloat16)) / 16;
@@ -421,6 +455,7 @@ __global__ void combine_reduce(RankArena arena, uint4* out, CombineConfig cfg) {
     const size_t vcol = threadIdx.x;
     if (vcol >= vec_cols)
         return;
+    pdl_wait();
     const size_t dst_idx = ((static_cast<size_t>(cfg.out_offset) + row) * vec_cols) + vcol;
     if (cfg.dynamic_rows && row >= static_cast<size_t>(*arena.req_rows)) {
         out[dst_idx] = make_uint4(0U, 0U, 0U, 0U);
@@ -468,9 +503,8 @@ void launch_pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_t* o
 void launch_stage_quantize(const void* input, const int32_t* ids, const float* weights,
                            const RankArena& arena, StageSlice slice, cudaStream_t stream) {
     const size_t n = padded_rows(slice.rows) * (hidden_width / 8);
-    stage_quantize_tokens<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
-        static_cast<const uint4*>(input), ids, weights, arena, slice);
-    check_cuda(cudaGetLastError());
+    launch_pdl(stage_quantize_tokens, dim3(static_cast<unsigned>((n + 255) / 256)), dim3(256),
+               stream, static_cast<const uint4*>(input), ids, weights, arena, slice);
 }
 void launch_p2p_barrier(const PeerTable& peers, int self, const RankArena& arena,
                         bool publish_req_rows, int32_t static_rows, cudaStream_t stream) {
@@ -484,31 +518,28 @@ void launch_barrier_plan_gather(const PeerTable& peers, const RankArena& arena, 
     static_cast<void>(small_batch);
     barrier_plan_routed_dispatch<<<1, 512, 0, stream>>>(peers, arena, bar, cfg);
     check_cuda(cudaGetLastError());
-    gather_dispatched_tokens<<<persistent_blocks, gather_threads, 0, stream>>>(peers, arena);
-    check_cuda(cudaGetLastError());
+    launch_pdl(gather_dispatched_tokens, dim3(persistent_blocks), dim3(gather_threads), stream,
+               peers, arena);
 }
 void launch_swiglu_requant_routed(const RankArena& arena, bool small_batch, cudaStream_t stream) {
     static_cast<void>(small_batch);
-    swiglu_requant_routed<<<persistent_blocks, swiglu_threads, 0, stream>>>(arena);
-    check_cuda(cudaGetLastError());
+    launch_pdl(swiglu_requant_routed, dim3(persistent_blocks), dim3(swiglu_threads), stream, arena);
 }
 void launch_swiglu_requant_shared(const RankArena& arena, int rows, bool dynamic_rows,
                                   cudaStream_t stream) {
-    swiglu_requant_shared<<<static_cast<unsigned>(padded_rows(rows)), swiglu_threads, 0, stream>>>(
-        arena, rows, dynamic_rows);
-    check_cuda(cudaGetLastError());
+    launch_pdl(swiglu_requant_shared, dim3(static_cast<unsigned>(padded_rows(rows))),
+               dim3(swiglu_threads), stream, arena, rows, dynamic_rows);
 }
 void launch_scatter_routed(const PeerTable& peers, const RankArena& arena, int top_k,
                            bool small_batch, cudaStream_t stream) {
     static_cast<void>(small_batch);
-    scatter_routed_p2p<<<persistent_blocks, gather_threads, 0, stream>>>(peers, arena, top_k);
-    check_cuda(cudaGetLastError());
+    launch_pdl(scatter_routed_p2p, dim3(persistent_blocks), dim3(gather_threads), stream, peers,
+               arena, top_k);
 }
 void launch_combine_reduce(const RankArena& arena, void* out, int rows, CombineConfig cfg,
                            cudaStream_t stream) {
     constexpr unsigned threads = hidden_width / 8;
-    combine_reduce<<<static_cast<unsigned>(rows), threads, 0, stream>>>(
-        arena, static_cast<uint4*>(out), cfg);
-    check_cuda(cudaGetLastError());
+    launch_pdl(combine_reduce, dim3(static_cast<unsigned>(rows)), dim3(threads), stream, arena,
+               static_cast<uint4*>(out), cfg);
 }
 }

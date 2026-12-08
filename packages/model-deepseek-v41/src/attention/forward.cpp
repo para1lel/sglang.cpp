@@ -83,6 +83,8 @@ void project_prefill(const TargetAttention& s, Matrix ord, const WideProjectionB
                      Matrix pk) {
     if (s.wide_projection.enabled(s.plan.rows()) && b.rows >= kWideMin)
         s.wide_projection.project(pk, b);
+    else if (!s.padded_decode && b.rows >= 17 && s.wide_projection.try_project_1sm(pk, b))
+        return;
     else
         ck(project_mxfp8(s, b.input, ord, b.output, b.rows, b.stream));
 }

@@ -20,8 +20,9 @@ template <class T, class U> __host__ __device__ constexpr T as(U x) noexcept {
 constexpr int kWarp = 32, kThr = 256, kSink = 20, kResW = hc_streams * hidden_width, kSlices = 16,
               kSlice = hidden_width / kSlices, kWarps = 10, kSteps = 8, kToks = 8,
               kChunks = kSlice / 8, kThreads = kWarps * kWarp, kParts = hc_coefficients + 2,
-              kTileT = 4 * kThr, kTiles = (vocabulary + kTileT - 1) / kTileT, kWpb = kThr / kWarp,
-              kFragW = 8, kFragP = kFragW / 2, kFragR = 3, kRowW = kThr * kFragW,
+              kPackElems = kSlices * kSteps * kWarps * 3 * kWarp, kTileT = 4 * kThr,
+              kTiles = (vocabulary + kTileT - 1) / kTileT, kWpb = kThr / kWarp, kFragW = 8,
+              kFragP = kFragW / 2, kFragR = 3, kRowW = kThr * kFragW,
               kProjW = (hc_streams + 1) * hidden_width;
 constexpr unsigned kFull = 0xffffffffU;
 constexpr uint32_t kLocBit = 1U << 31;
@@ -42,11 +43,6 @@ __device__ __forceinline__ float2 shifted_unpack(uint32_t p) {
     asm("cvt.f32.bf16 %0, %1;" : "=f"(r.y) : "h"(as<uint16_t>(p >> 16U)));
     return r;
 }
-__device__ __forceinline__ float2 post_pair(const bf16* p) {
-    const auto* q = reinterpret_cast<const __nv_bfloat162_raw*>(p);
-    return make_float2(__bfloat162float(__ushort_as_bfloat16(q->x)),
-                       __bfloat162float(__ushort_as_bfloat16(q->y)));
-}
 __device__ uint32_t packed_weight(const float* v, bool low) {
     const float a = __uint_as_float(tf32(v[0]));
     const float b = __uint_as_float(tf32(v[1]));
@@ -61,6 +57,38 @@ __device__ void shifted_mma(const uint32_t (&a)[4], const uint32_t (&b)[2], floa
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+struct ShiftedW {
+    const float *scale, *base;
+    const void* norm;
+    const uint4* packed;
+};
+__global__ void pack_mhc_proj_k(const float* w, uint4* out) {
+    const int idx = as<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+    if (idx >= kPackElems)
+        return;
+    int rem = idx;
+    const int lane = rem % kWarp;
+    rem /= kWarp;
+    const int blk = rem % 3;
+    rem /= 3;
+    const int warp = rem % kWarps;
+    rem /= kWarps;
+    const int st = rem % kSteps;
+    const int slice = rem / kSteps;
+    const int grp = lane / 4;
+    const int pair = lane % 4;
+    const int start = slice * kSlice;
+    const int pos = (warp * 32) + ((st % 2) * 4) + (pair * 8);
+    const int s = st / 2;
+    const int k = (s * hidden_width) + start + pos;
+    const int r0 = (blk * 16) + grp;
+    const int r1 = r0 + 8;
+    const auto* w0 = w + as<ptrdiff_t>((r0 % hc_coefficients) * kResW) + k;
+    const auto* w1 = w + as<ptrdiff_t>((r1 % hc_coefficients) * kResW) + k;
+    out[idx] = make_uint4(
+        packed_weight(w0, r0 >= hc_coefficients), packed_weight(w1, r1 >= hc_coefficients),
+        packed_weight(w0 + 2, r0 >= hc_coefficients), packed_weight(w1 + 2, r1 >= hc_coefficients));
 }
 struct ShiftedPos {
     int row, slice, thread;
@@ -80,27 +108,42 @@ __device__ __forceinline__ void load_shifted_post(MhcPrenormBatch b, const bf16*
     const auto* out = branch + as<ptrdiff_t>(pos.row * hidden_width) + col;
     const auto* mix = b.previous + as<ptrdiff_t>(pos.row * hc_coefficients);
     auto* next = post + as<ptrdiff_t>(pos.row * kResW) + col;
+    float2 vals[hc_streams][4];
 #pragma unroll
-    for (int p = 0; p < 8; p += 2) {
-        float2 vals[hc_streams];
+    for (int s = 0; s < hc_streams; ++s) {
+        const uint4 rv = *reinterpret_cast<const uint4*>(res + as<ptrdiff_t>(s * hidden_width));
+        const uint32_t rw[4]{rv.x, rv.y, rv.z, rv.w};
+#pragma unroll
+        for (int p = 0; p < 4; ++p)
+            vals[s][p] = shifted_unpack(rw[p]);
+    }
+    const uint4 bv4 = *reinterpret_cast<const uint4*>(out);
+    const uint32_t bw[4]{bv4.x, bv4.y, bv4.z, bv4.w};
+    float2 bv[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p)
+        bv[p] = shifted_unpack(bw[p]);
+#pragma unroll
+    for (int d = 0; d < hc_streams; ++d) {
+        const float mw = mix[hc_streams + d];
+        float mc[hc_streams];
 #pragma unroll
         for (int s = 0; s < hc_streams; ++s)
-            vals[s] = post_pair(res + as<ptrdiff_t>(s * hidden_width) + p);
-        const auto bv = post_pair(out + p);
+            mc[s] = mix[((2 + s) * hc_streams) + d];
+        uint32_t ow[4];
 #pragma unroll
-        for (int d = 0; d < hc_streams; ++d) {
-            const float w = mix[hc_streams + d];
-            float x = w * bv.x;
-            float y = w * bv.y;
+        for (int p = 0; p < 4; ++p) {
+            float x = mw * bv[p].x;
+            float y = mw * bv[p].y;
 #pragma unroll
-            for (int s = 0; s < hc_streams; ++s) {
-                const float c = mix[((2 + s) * hc_streams) + d];
-                x = __fmaf_rn(c, vals[s].x, x), y = __fmaf_rn(c, vals[s].y, y);
-            }
+            for (int s = 0; s < hc_streams; ++s)
+                x = __fmaf_rn(mc[s], vals[s][p].x, x), y = __fmaf_rn(mc[s], vals[s][p].y, y);
             const auto r = __floats2bfloat162_rn(x, y);
-            *reinterpret_cast<bf162*>(next + as<ptrdiff_t>(d * hidden_width) + p) = r;
-            *reinterpret_cast<bf162*>(tile + as<ptrdiff_t>(d * kSlice) + coff + p) = r;
+            ow[p] = *reinterpret_cast<const uint32_t*>(&r);
         }
+        const uint4 ov = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        *reinterpret_cast<uint4*>(next + as<ptrdiff_t>(d * hidden_width)) = ov;
+        *reinterpret_cast<uint4*>(tile + as<ptrdiff_t>(d * kSlice) + coff) = ov;
     }
 }
 struct CollapseCtx {
@@ -112,88 +155,85 @@ __device__ __forceinline__ void shifted_collapse(const bf16* tile_tok, CollapseC
                                                  float (&dst)[2]) {
     float rsq[2]{};
     float csq[2]{};
+    const auto coff = as<ptrdiff_t>(c.chunk) * 8;
+    uint4 r4[hc_streams];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        float val = 0.F;
+    for (int s = 0; s < hc_streams; ++s)
+        r4[s] = *reinterpret_cast<const uint4*>(tile_tok + (as<ptrdiff_t>(s) * kSlice) + coff);
+    uint32_t ow[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        float v0 = 0.F;
+        float v1 = 0.F;
 #pragma unroll
         for (int s = 0; s < hc_streams; ++s) {
-            const float x = __bfloat162float(tile_tok[(s * kSlice) + (c.chunk * 8) + i]);
-            rsq[i % 2] = __fmaf_rn(x, x, rsq[i % 2]), val = __fmaf_rn(c.pre[s], x, val);
+            const uint32_t rw[4]{r4[s].x, r4[s].y, r4[s].z, r4[s].w};
+            const auto fx = shifted_unpack(rw[p]);
+            rsq[0] = __fmaf_rn(fx.x, fx.x, rsq[0]), rsq[1] = __fmaf_rn(fx.y, fx.y, rsq[1]);
+            v0 = __fmaf_rn(c.pre[s], fx.x, v0), v1 = __fmaf_rn(c.pre[s], fx.y, v1);
         }
-        const auto wd = __float2bfloat16_rn(val);
-        c.out_in[(c.chunk * 8) + i] = wd;
-        const float r = __bfloat162float(wd);
-        csq[i % 2] = __fmaf_rn(r, r, csq[i % 2]);
+        const auto b2 = __floats2bfloat162_rn(v0, v1);
+        ow[p] = *reinterpret_cast<const uint32_t*>(&b2);
+        const auto fr = shifted_unpack(ow[p]);
+        csq[0] = __fmaf_rn(fr.x, fr.x, csq[0]), csq[1] = __fmaf_rn(fr.y, fr.y, csq[1]);
     }
+    *reinterpret_cast<uint4*>(c.out_in + coff) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
     dst[0] = rsq[0] + rsq[1], dst[1] = csq[0] + csq[1];
 }
-template <bool Fused>
-__device__ __forceinline__ void shifted_proj(MhcPrenormBatch b, const float* w, float* parts,
-                                             bf16* col_in, int first, int slice, const bf16* branch,
-                                             bf16* post) {
-    __shared__ alignas(16) bf16 tile[kToks][hc_streams * kSlice];
-    __shared__ float sums[kWarps][hc_coefficients][kToks], sq[kToks][kChunks][2];
+template <int NTile>
+__device__ __forceinline__ void
+shifted_mma_tiles(const bf16 (&tile)[NTile * kToks][hc_streams * kSlice], const uint4* pk,
+                  int slice, float (&sums)[kWarps][hc_coefficients][NTile * kToks]) {
     const int t = as<int>(threadIdx.x);
-    const int start = slice * kSlice;
-    if constexpr (Fused) {
-        load_shifted_post(b, branch, post, {first + (t / kChunks), slice, t % kChunks},
-                          tile[t / kChunks]);
-    } else {
-        const auto* res = as<const bf16*>(b.residual);
-        for (int i = t; i < kToks * hc_streams * kChunks; i += kThreads) {
-            const int tok = i / (hc_streams * kChunks);
-            const int wd = (i % (hc_streams * kChunks)) * 8;
-            const auto* src = res + as<ptrdiff_t>(min(first + tok, b.rows - 1) * kResW) +
-                              as<ptrdiff_t>((wd / kSlice) * hidden_width) + start + (wd % kSlice);
-            *reinterpret_cast<uint4*>(tile[tok] + wd) = *reinterpret_cast<const uint4*>(src);
-        }
-    }
-    __syncthreads();
     const int warp = t / kWarp;
-    const int grp = (t % kWarp) / 4;
-    const int pair = t % 4;
-    float acc[3][4]{};
+    const int lane = t % kWarp;
+    const int grp = lane / 4;
+    const int pair = lane % 4;
+    float acc[NTile][3][4]{};
 #pragma unroll
     for (int st = 0; st < kSteps; ++st) {
         const int pos = (warp * 32) + ((st % 2) * 4) + (pair * 8);
         const int s = st / 2;
-        const int k = (s * hidden_width) + start + pos;
-        const auto* v = tile[grp] + as<ptrdiff_t>(s * kSlice) + pos;
-        const uint32_t bv[]{packed_pair(v), packed_pair(v + 2)};
+        uint32_t bv[NTile][2];
+#pragma unroll
+        for (int nt = 0; nt < NTile; ++nt) {
+            const auto* v = tile[(nt * kToks) + grp] + (as<ptrdiff_t>(s) * kSlice) + pos;
+            bv[nt][0] = packed_pair(v), bv[nt][1] = packed_pair(v + 2);
+        }
+        const auto pk_off =
+            (as<ptrdiff_t>((((slice * kSteps) + st) * kWarps) + warp) * 3 * kWarp) + lane;
+        const uint4* pk_st = pk + pk_off;
 #pragma unroll
         for (int blk = 0; blk < 3; ++blk) {
-            const int r0 = (blk * 16) + grp;
-            const int r1 = r0 + 8;
-            const auto* w0 = w + as<ptrdiff_t>((r0 % hc_coefficients) * kResW) + k;
-            const auto* w1 = w + as<ptrdiff_t>((r1 % hc_coefficients) * kResW) + k;
-            const uint32_t a[]{
-                packed_weight(w0, r0 >= hc_coefficients),
-                packed_weight(w1, r1 >= hc_coefficients),
-                packed_weight(w0 + 2, r0 >= hc_coefficients),
-                packed_weight(w1 + 2, r1 >= hc_coefficients),
-            };
-            shifted_mma(a, bv, acc[blk]);
+            const uint4 av = pk_st[as<ptrdiff_t>(blk) * kWarp];
+            const uint32_t a[]{av.x, av.y, av.z, av.w};
+#pragma unroll
+            for (int nt = 0; nt < NTile; ++nt)
+                shifted_mma(a, bv[nt], acc[nt][blk]);
         }
     }
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int tok = (pair * 2) + j;
-        sums[warp][grp][tok] = acc[0][j] + acc[1][j + 2],
-        sums[warp][grp + 8][tok] = acc[0][j + 2] + acc[2][j],
-        sums[warp][grp + 16][tok] = acc[1][j] + acc[2][j + 2];
+    for (int nt = 0; nt < NTile; ++nt) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int tok = (nt * kToks) + (pair * 2) + j;
+            sums[warp][grp][tok] = acc[nt][0][j] + acc[nt][1][j + 2],
+            sums[warp][grp + 8][tok] = acc[nt][0][j + 2] + acc[nt][2][j],
+            sums[warp][grp + 16][tok] = acc[nt][1][j] + acc[nt][2][j + 2];
+        }
     }
-    const int tok = t / kChunks;
-    const int chunk = t % kChunks;
-    const int row = first + tok;
-    if (row < b.rows)
-        shifted_collapse(tile[tok],
-                         CollapseCtx(b.previous + as<ptrdiff_t>(row * hc_coefficients),
-                                     col_in + as<ptrdiff_t>(tok * kSlice), chunk),
-                         sq[tok][chunk]);
-    __syncthreads();
-    const int r = t / kParts;
-    const int idx = t % kParts;
-    if (t < kToks * kParts && first + r < b.rows) {
+}
+template <int NTile>
+__device__ __forceinline__ void
+shifted_reduce_parts(const float (&sums)[kWarps][hc_coefficients][NTile * kToks],
+                     const float (&sq)[NTile * kToks][kChunks][2], float* parts, int first,
+                     const MhcPrenormBatch& b) {
+    constexpr int kG = NTile * kToks;
+    for (int pt = as<int>(threadIdx.x); pt < kG * kParts; pt += kThreads) {
+        const int r = pt / kParts;
+        const int idx = pt % kParts;
+        if (first + r >= b.rows)
+            continue;
         float val = 0.F;
         if (idx < hc_coefficients) {
 #pragma unroll
@@ -204,8 +244,50 @@ __device__ __forceinline__ void shifted_proj(MhcPrenormBatch b, const float* w, 
             for (int c = 0; c < kChunks; ++c)
                 val += sq[r][c][idx - hc_coefficients];
         }
-        parts[t] = val;
+        parts[pt] = val;
     }
+}
+template <bool Fused, int NTile>
+__device__ __forceinline__ void shifted_proj(MhcPrenormBatch b, const uint4* pk, float* parts,
+                                             bf16* col_in, int first, int slice, const bf16* branch,
+                                             bf16* post) {
+    constexpr int kG = NTile * kToks;
+    __shared__ alignas(16) bf16 tile[kG][hc_streams * kSlice];
+    __shared__ float sums[kWarps][hc_coefficients][kG], sq[kG][kChunks][2];
+    const int t = as<int>(threadIdx.x);
+    const int start = slice * kSlice;
+    const int tk = t / kChunks;
+    const int ck = t % kChunks;
+    if constexpr (Fused) {
+#pragma unroll
+        for (int nt = 0; nt < NTile; ++nt) {
+            const int g = (nt * kToks) + tk;
+            load_shifted_post(b, branch, post, {first + g, slice, ck}, tile[g]);
+        }
+    } else {
+        const auto* res = as<const bf16*>(b.residual);
+        for (int i = t; i < kG * hc_streams * kChunks; i += kThreads) {
+            const int tok = i / (hc_streams * kChunks);
+            const int wd = (i % (hc_streams * kChunks)) * 8;
+            const auto* src = res + as<ptrdiff_t>(min(first + tok, b.rows - 1) * kResW) +
+                              as<ptrdiff_t>((wd / kSlice) * hidden_width) + start + (wd % kSlice);
+            *reinterpret_cast<uint4*>(tile[tok] + wd) = *reinterpret_cast<const uint4*>(src);
+        }
+    }
+    __syncthreads();
+    shifted_mma_tiles<NTile>(tile, pk, slice, sums);
+#pragma unroll
+    for (int nt = 0; nt < NTile; ++nt) {
+        const int g = (nt * kToks) + tk;
+        const int row = first + g;
+        if (row < b.rows)
+            shifted_collapse(tile[g],
+                             CollapseCtx(b.previous + as<ptrdiff_t>(row * hc_coefficients),
+                                         col_in + as<ptrdiff_t>(g * kSlice), ck),
+                             sq[g][ck]);
+    }
+    __syncthreads();
+    shifted_reduce_parts<NTile>(sums, sq, parts, first, b);
 }
 __device__ float2 shifted_exp(float x) {
     const float sat = __saturatef(__fmaf_rn(x, __uint_as_float(0x3bbb989dU), 0.5F));
@@ -244,18 +326,19 @@ __device__ __forceinline__ void shifted_mix(const float* c, float* mix, int lane
 #else
     #define SGLANG_RETAINED_CLUSTER
 #endif
-template <bool Fused>
+template <bool Fused, int NTile>
 __global__ void
-    __attribute__((SGLANG_RETAINED_CLUSTER)) retained_shifted(MhcPrenormBatch b, MhcWeights w,
+    __attribute__((SGLANG_RETAINED_CLUSTER)) retained_shifted(MhcPrenormBatch b, ShiftedW w,
                                                               const bf16* branch, bf16* post) {
-    __shared__ alignas(16) bf16 collapsed[kToks * kSlice];
-    __shared__ float partials[kToks * kParts], coeffs[hc_coefficients], inv0, invs[kToks];
+    constexpr int kG = NTile * kToks;
+    __shared__ alignas(16) bf16 collapsed[kG * kSlice];
+    __shared__ float partials[kG * kParts], coeffs[hc_coefficients], inv0, invs[kG];
     const int slice = as<int>(cg::cluster_group::block_rank());
-    const int first = as<int>(blockIdx.y) * kToks;
+    const int first = as<int>(blockIdx.y) * kG;
     const int lane = as<int>(threadIdx.x);
-    shifted_proj<Fused>(b, w.projection, partials, collapsed, first, slice, branch, post);
+    shifted_proj<Fused, NTile>(b, w.packed, partials, collapsed, first, slice, branch, post);
     cg::cluster_group::sync();
-    if (slice < kToks && first + slice < b.rows && lane < kWarp) {
+    if (slice < kG && first + slice < b.rows && lane < kWarp) {
         float tot = 0.F;
         if (lane < kParts) {
 #pragma unroll
@@ -270,10 +353,10 @@ __global__ void
             inv0 = rsqrtf((tot / hidden_width) + rms_epsilon);
     }
     cg::cluster_group::sync();
-    if (lane < kToks)
+    if (lane < kG)
         invs[lane] = *cg::cluster_group::map_shared_rank(&inv0, lane);
     cg::cluster_group::sync();
-    if (slice < kToks && first + slice < b.rows && lane < 16) {
+    if (slice < kG && first + slice < b.rows && lane < 16) {
         auto* mix = b.current + as<ptrdiff_t>((first + slice) * hc_coefficients);
         if (lane < 8) {
             const auto e = shifted_exp(-coeffs[lane]);
@@ -284,22 +367,27 @@ __global__ void
     }
     const int soff = slice * kSlice;
     const auto* norm = as<const bf16*>(w.norm) + soff;
-    for (int wd = lane - kWarp; lane >= kWarp && wd < kToks * kChunks; wd += kThreads - kWarp) {
+    for (int wd = lane - kWarp; lane >= kWarp && wd < kG * kChunks; wd += kThreads - kWarp) {
         const int tok = wd / kChunks;
         if (first + tok >= b.rows)
             continue;
         const int col = (wd % kChunks) * 8;
-        const auto* src = collapsed + as<ptrdiff_t>(tok * kSlice) + col;
-        auto* pairs = reinterpret_cast<bf162*>(
-            as<bf16*>(b.input) + as<ptrdiff_t>((first + tok) * hidden_width) + soff + col);
+        const uint4 sv =
+            *reinterpret_cast<const uint4*>(collapsed + as<ptrdiff_t>(tok * kSlice) + col);
+        const uint4 nv = *reinterpret_cast<const uint4*>(norm + col);
+        const uint32_t sw[4]{sv.x, sv.y, sv.z, sv.w};
+        const uint32_t nw[4]{nv.x, nv.y, nv.z, nv.w};
         const float inv = invs[tok];
+        uint32_t ow[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const auto off = as<ptrdiff_t>(i) * 2;
-            const auto v = shifted_unpack(packed_pair(src + off));
-            const auto nw = shifted_unpack(packed_pair(norm + col + off));
-            pairs[i] = __floats2bfloat162_rn((v.x * inv) * nw.x, (v.y * inv) * nw.y);
+            const auto v = shifted_unpack(sw[i]);
+            const auto n2 = shifted_unpack(nw[i]);
+            const auto p = __floats2bfloat162_rn((v.x * inv) * n2.x, (v.y * inv) * n2.y);
+            ow[i] = *reinterpret_cast<const uint32_t*>(&p);
         }
+        *reinterpret_cast<uint4*>(as<bf16*>(b.input) + as<ptrdiff_t>((first + tok) * hidden_width) +
+                                  soff + col) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
     }
 }
 #undef SGLANG_RETAINED_CLUSTER
@@ -758,18 +846,30 @@ __global__ void gate(uint4* res, GateIn in, const uint16_t* imask) {
 }
 }
 bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post) {
-    if (!ok_rows(b.rows))
+    if (!ok_rows(b.rows) || w.packed == nullptr)
         return false;
-    retained_shifted<true><<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, b.stream>>>(
-        b, w, as<const bf16*>(br), as<bf16*>(post));
+    const ShiftedW sw{w.scale, w.base, w.norm, as<const uint4*>(w.packed)};
+    if (b.rows <= 96)
+        retained_shifted<true, 1>
+            <<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, b.stream>>>(
+                b, sw, as<const bf16*>(br), as<bf16*>(post));
+    else
+        retained_shifted<true, 2>
+            <<<dim3(kSlices, (b.rows + (2 * kToks) - 1) / (2 * kToks)), kThreads, 0, b.stream>>>(
+                b, sw, as<const bf16*>(br), as<bf16*>(post));
     check_cuda(cudaGetLastError());
     return true;
 }
 void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b) {
-    if (ok_rows(b.rows)) {
-        retained_shifted<false>
-            <<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, b.stream>>>(b, w, nullptr,
-                                                                                     nullptr);
+    if (ok_rows(b.rows) && w.packed != nullptr) {
+        const ShiftedW sw{w.scale, w.base, w.norm, as<const uint4*>(w.packed)};
+        if (b.rows <= 96)
+            retained_shifted<false, 1>
+                <<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, b.stream>>>(
+                    b, sw, nullptr, nullptr);
+        else
+            retained_shifted<false, 2><<<dim3(kSlices, (b.rows + (2 * kToks) - 1) / (2 * kToks)),
+                                         kThreads, 0, b.stream>>>(b, sw, nullptr, nullptr);
         check_cuda(cudaGetLastError());
         return;
     }
@@ -782,11 +882,15 @@ MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch branch
     const bool configure = dev < 0 || dev >= 64 ||
                            (ready.fetch_or(uint64_t{1} << as<unsigned>(dev)) &
                             (uint64_t{1} << as<unsigned>(dev))) == 0;
+    const DeviceGuard guard(dev);
     if (configure) {
-        const DeviceGuard guard(dev);
-        check_cuda(cudaFuncSetAttribute(retained_shifted<false>,
+        check_cuda(cudaFuncSetAttribute(retained_shifted<false, 1>,
                                         cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        check_cuda(cudaFuncSetAttribute(retained_shifted<true>,
+        check_cuda(cudaFuncSetAttribute(retained_shifted<true, 1>,
+                                        cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        check_cuda(cudaFuncSetAttribute(retained_shifted<false, 2>,
+                                        cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        check_cuda(cudaFuncSetAttribute(retained_shifted<true, 2>,
                                         cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
     }
     const bool attn = branch == MhcBranch::attention;
@@ -801,11 +905,19 @@ MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch branch
         base.rows != hc_coefficients || base.cols != 1 || base.format != WeightFormat::fp32 ||
         norm.rows != hidden_width || norm.cols != 1 || norm.format != WeightFormat::bf16)
         throw std::invalid_argument("Invalid DeepSeek mHC tensors at " + hc);
+    auto packed = std::make_shared<DeviceBuffer>(dev, as<size_t>(kPackElems) * sizeof(uint4));
+    pack_mhc_proj_k<<<(kPackElems + kThr - 1) / kThr, kThr>>>(as<const float*>(proj.data),
+                                                              as<uint4*>(packed->data()));
+    check_cuda(cudaGetLastError());
+    check_cuda(cudaStreamSynchronize(nullptr));
+    const void* packed_ptr = packed->data();
     return {
         as<const float*>(proj.data),
         as<const float*>(sc.data),
         as<const float*>(base.data),
         norm.data,
+        packed_ptr,
+        std::move(packed),
     };
 }
 void begin_mhc(const MhcWeights& w, const void* res, const float* prev, float* cur, void* in,
@@ -815,8 +927,8 @@ void begin_mhc(const MhcWeights& w, const void* res, const float* prev, float* c
     else
         check_cuda(mhc_mix(res, w.projection, w.scale, w.base, cur, rows, hidden_width, rms_epsilon,
                            kMixEps, kSink, s, prec));
-    check_cuda(mhc_pre(res, prev != nullptr ? prev : cur, in, rows, hidden_width, s));
-    check_cuda(rms_norm(in, w.norm, in, rows, hidden_width, rms_epsilon, s));
+    check_cuda(mhc_pre_rms_norm(res, prev != nullptr ? prev : cur, w.norm, in, rows, hidden_width,
+                                rms_epsilon, s));
 }
 void finish_mhc(const void* out, void* res, const float* cur, int rows, cudaStream_t s) {
     check_cuda(mhc_post(out, res, cur, res, rows, hidden_width, s));

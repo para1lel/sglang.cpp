@@ -189,8 +189,8 @@ template <int Stride> __device__ float sinkhorn_sum(float v) {
     v += __shfl_xor_sync(0xffffffffU, v, 2 * Stride);
     return v + __shfl_xor_sync(0xffffffffU, v, Stride);
 }
-__global__ void prenorm_coefficients(const float* dots, int rows, MhcWeights weights, int splits,
-                                     float* coefficients) {
+__global__ void prenorm_coefficients(const float* dots, int rows, const float* scale,
+                                     const float* base, int splits, float* coefficients) {
     const int row = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     float dot = 0.0F;
@@ -205,13 +205,13 @@ __global__ void prenorm_coefficients(const float* dots, int rows, MhcWeights wei
     auto* out = coefficients + (static_cast<size_t>(row) * hc_coefficients);
     if (lane < 8) {
         const int group = lane / hc_streams;
-        const float logit = fmaf(norm, weights.scale[group], weights.base[lane]);
+        const float logit = fmaf(norm, scale[group], base[lane]);
         const float sig = 1.0F / (1.0F + expf(-logit));
         out[lane] = group == 0 ? sig + kMixEps : sig * 2.0F;
     }
     const int idx = (lane % (hc_streams * hc_streams)) + (2 * hc_streams);
     const float val = __shfl_sync(0xffffffffU, norm, idx);
-    float logit = fmaf(val, weights.scale[2], weights.base[idx]);
+    float logit = fmaf(val, scale[2], base[idx]);
     float mx = fmaxf(logit, __shfl_xor_sync(0xffffffffU, logit, 2));
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffU, mx, 1));
     logit = expf(logit - mx);
@@ -247,7 +247,8 @@ void mhc_mix_tf32(const MhcWeights& w, const void* res, float* cur, float* dots,
     prenorm_project<<<grid, kThreads, 0, s>>>(static_cast<const __nv_bfloat16*>(res), w.projection,
                                               dots, rows);
     check_cuda(cudaGetLastError());
-    prenorm_coefficients<<<static_cast<unsigned>(rows), kWarp, 0, s>>>(dots, rows, w, splits, cur);
+    prenorm_coefficients<<<static_cast<unsigned>(rows), kWarp, 0, s>>>(dots, rows, w.scale, w.base,
+                                                                       splits, cur);
     check_cuda(cudaGetLastError());
 }
 }

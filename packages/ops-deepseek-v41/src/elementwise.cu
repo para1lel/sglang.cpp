@@ -485,6 +485,77 @@ __global__ void init_coeff_k(float* coeff, i32t rows) {
     for (i64t i = gid(); i < n; i += gstep())
         coeff[i] = i % hc_coefficients == 0 ? 1.0F : 0.0F;
 }
+__global__ void mhc_pre_rms_vec8_k(const uint4* res8, const float* coeff, const uint4* wt8,
+                                   uint4* out8, float eps) {
+    constexpr i32t kPreThr = 320;
+    constexpr i32t kPreWarps = kPreThr / kW;
+    constexpr i32t w8 = kModW / 8;
+    __shared__ float sm[kPreWarps];
+    const i64t row = blockIdx.x;
+    const auto tid = i32(threadIdx.x);
+    const auto* r8 = res8 + (row * hc_streams * w8);
+    auto* o8 = out8 + (row * w8);
+    const float* mix = coeff + (row * hc_coefficients);
+    const float c0 = mix[0];
+    const float c1 = mix[1];
+    const float c2 = mix[2];
+    const float c3 = mix[3];
+    uint4 colv[2];
+    float sum_sq = 0.0F;
+#pragma unroll
+    for (i32t u = 0; u < 2; ++u) {
+        const i32t col = tid + (u * kPreThr);
+        const uint4 s0 = r8[col];
+        const uint4 s1 = r8[w8 + col];
+        const uint4 s2 = r8[(2 * w8) + col];
+        const uint4 s3 = r8[(3 * w8) + col];
+        uint4 ov{};
+        auto* ob = reinterpret_cast<bf16*>(&ov);
+        const auto* b0 = reinterpret_cast<const bf16*>(&s0);
+        const auto* b1 = reinterpret_cast<const bf16*>(&s1);
+        const auto* b2 = reinterpret_cast<const bf16*>(&s2);
+        const auto* b3 = reinterpret_cast<const bf16*>(&s3);
+#pragma unroll
+        for (i32t k = 0; k < 8; ++k) {
+            float s = fmaf(c0, __bfloat162float(b0[k]), 0.0F);
+            s = fmaf(c1, __bfloat162float(b1[k]), s);
+            s = fmaf(c2, __bfloat162float(b2[k]), s);
+            s = fmaf(c3, __bfloat162float(b3[k]), s);
+            const bf16 bv = __float2bfloat16(s);
+            ob[k] = bv;
+            const float fv = __bfloat162float(bv);
+            sum_sq = fmaf(fv, fv, sum_sq);
+        }
+        colv[u] = ov;
+    }
+    const i32t lane = tid % kW;
+    const i32t warp = tid / kW;
+    sum_sq = rsum(sum_sq);
+    if (lane == 0)
+        sm[warp] = sum_sq;
+    __syncthreads();
+    if (warp == 0) {
+        const float tot = rsum(lane < kPreWarps ? sm[lane] : 0.0F);
+        if (lane == 0)
+            sm[0] = rsqrtf((tot / as<float>(kModW)) + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+#pragma unroll
+    for (i32t u = 0; u < 2; ++u) {
+        const i32t col = tid + (u * kPreThr);
+        const uint4 wv = wt8 != nullptr ? wt8[col] : uint4{};
+        const auto* wb = reinterpret_cast<const bf16*>(&wv);
+        const auto* cb = reinterpret_cast<const bf16*>(&colv[u]);
+        uint4 ov{};
+        auto* ob = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+        for (i32t k = 0; k < 8; ++k)
+            ob[k] = __float2bfloat16(__bfloat162float(cb[k]) * inv *
+                                     (wt8 != nullptr ? __bfloat162float(wb[k]) : 1.0F));
+        o8[col] = ov;
+    }
+}
 template <MixOp op>
 cudaError_t apply(const void* in, const void* res, const float* c, void* out, i32t rows, i32t w,
                   i32t st, cudaStream_t s) {
@@ -634,6 +705,23 @@ cudaError_t mhc_mix(const void* res, const float* pr, const float* sc, const flo
 }
 cudaError_t mhc_pre(const void* res, const float* c, void* out, i32t n, i32t w, cudaStream_t s) {
     return apply<MixOp::pre>(nullptr, res, c, out, n, w, w, s);
+}
+cudaError_t mhc_pre_rms_norm(const void* res, const float* c, const void* wt, void* out, i32t n,
+                             i32t w, float eps, cudaStream_t s) {
+    if (n == 0)
+        return cudaSuccess;
+    if (n < 0 || w <= 0 || !(eps > 0.0F) || res == nullptr || c == nullptr || out == nullptr)
+        return cudaErrorInvalidValue;
+    const bool aln = ((reinterpret_cast<uintptr_t>(res) | reinterpret_cast<uintptr_t>(out) |
+                       reinterpret_cast<uintptr_t>(wt)) &
+                      15U) == 0U;
+    if (w == kModW && aln) {
+        mhc_pre_rms_vec8_k<<<n, 320, 0, s>>>(as<const uint4*>(res), c, as<const uint4*>(wt),
+                                             as<uint4*>(out), eps);
+        return cudaGetLastError();
+    }
+    const auto st = mhc_pre(res, c, out, n, w, s);
+    return st != cudaSuccess ? st : rms_norm(out, wt, out, n, w, eps, s);
 }
 cudaError_t mhc_post(const void* in, const void* res, const float* c, void* out, i32t n, i32t w,
                      cudaStream_t s, bool solo) {

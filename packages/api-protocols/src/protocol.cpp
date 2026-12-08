@@ -647,7 +647,7 @@ bool EventStream::write(Sv payload, Opt<Sv> ev) {
 bool EventStream::end() {
     if (ended_ || !start())
         return ended_;
-    return ended_ = fmt_ == Format::ndjson || es_send(*this, "data: [DONE]\n\n");
+    return ended_ = true;
 }
 ModelMedia vision_encode(const Tokenizer& m, const MediaPrompt& pr, const DecoderCallbacks& cb) {
     const MediaViews vs(pr.parts);

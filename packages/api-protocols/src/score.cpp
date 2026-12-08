@@ -32,7 +32,9 @@ template <class T> const T& nv_opt(const Opt<T>& o, Sv m) {
 constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
 constexpr auto jo = [](auto&&... a) { return oo({Val(std::forward<decltype(a)>(a))...}); };
 constexpr auto cat = [](Str& s, const auto&... a) { (s.append(a), ...); };
-constexpr auto is_i = [](const Val& v) { return v.wide_integer() != nullptr; };
+constexpr auto is_i = [](const Val& v) {
+    return v.signed_integer() || v.unsigned_integer() || v.wide_integer() != nullptr;
+};
 constexpr auto is_s = [](const Val& v) { return v.string().has_value(); };
 constexpr auto wso = [](Sv s) { return all_of(read_utf8(s), python_whitespace); };
 constexpr auto blk = [](const Val* v) { return !has(v) || (is_s(*v) && wso(*v->string())); };

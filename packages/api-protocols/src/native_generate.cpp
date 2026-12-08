@@ -109,8 +109,9 @@ struct GenResp {
     Str frame(Opt<Sz> idx, const Dres& r, bool term) {
         decode(r, term);
         const auto& ids = r.output_token_ids;
-        Str ij;
+        Str ij = "[";
         append_ids(ij, ids.data(), ids.size());
+        ij += ']';
         const bool mtp = r.mtp_rounds > 0;
         auto m = jk("id", q->request_id->value, "prompt_tokens", q->prompt.size(),
                     "completion_tokens", ids.size(), "finish_reason", R(finish_json(*q, r, term)),

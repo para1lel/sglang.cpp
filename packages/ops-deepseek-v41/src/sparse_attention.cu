@@ -30,7 +30,7 @@ constexpr i32t kWarps = 4, kWarp = 32, kThreads = kWarps * kWarp, kTile = 16,
                kGroupHeads = 8, kRotary = 64, kQuant = 32, kSwa = 128, kSplit = 64,
                kPartStride = head_width + 2, kElems = sizeof(uint4) / sizeof(u16),
                kGroups = head_width / kElems, kRpb = kThreads / kGroups,
-               kTop = max_index_topk + kSwa, kLaneRows = 6, kLaneRecs = 136, kWinTile = 4,
+               kTop = max_index_topk + kSwa, kMaxRetLanes = 24, kLaneRecs = 136, kWinTile = 4,
                kWinBlks = kLaneRecs / kWinTile;
 constexpr u32 kFull = 0xffffffffU;
 constexpr float kLog2E = 1.4426950408889634F, kFastScale = 0.04419417382415922F;
@@ -572,31 +572,37 @@ i32t compact_slots(i32t rows, i32t top_k) noexcept {
     return as<i32t>(std::bit_ceil(as<unsigned>(((rows * (top_k + kSwa) * 5) + 3) / 4)));
 }
 bool retained_ok(i32t r) noexcept {
-    return r == 6 || r == 12 || r == 48 || r == 64 || r == 72 || r == 96;
+    return r > 0 && r <= 144;
 }
 __device__ void prep_ret_row(const RetainedBatch& b, RetScratch s, i32t blk) {
     const auto t = as<i32t>(threadIdx.x);
     const auto sp = b.spans[blk];
     const auto& c = b.plan.cache;
     const bool act = sp.attention_phase == attention_decode;
-    for (i32t k = t; k < max_index_topk; k += 256) {
-        const auto id = (as<i64t>(blk) * max_index_topk) + k;
-        i32t g = -1;
-        if (act)
-            if (const i32t idx = b.selected[id]; idx >= 0 && idx < sp.global_visible)
-                if (const i32t p = c.pages[sp.page_offset + (idx / c.page_rows)];
-                    p >= 0 && p < b.physical_pages)
-                    g = (p * c.page_rows) + (idx % c.page_rows);
-        s.glob_ids[id] = g;
-    }
+    if (b.plan.top_k != 0)
+        for (i32t k = t; k < max_index_topk; k += 256) {
+            const auto id = (as<i64t>(blk) * max_index_topk) + k;
+            i32t g = -1;
+            if (act && k < b.plan.top_k)
+                if (const i32t idx = b.selected[(as<i64t>(blk) * b.plan.top_k) + k];
+                    idx >= 0 && idx < sp.global_visible)
+                    if (const i32t p = c.pages[sp.page_offset + (idx / c.page_rows)];
+                        p >= 0 && p < b.physical_pages)
+                        g = (p * c.page_rows) + (idx % c.page_rows);
+            s.glob_ids[id] = g;
+        }
     if (t >= kSwa)
         return;
     i32t w = -1;
     if (act) {
-        const i32t lane = blk / kLaneRows;
+        const i32t lane = as<i32t>(sp.swa_ring_base / kSwa);
+        i32t first_row = blk;
+        while (first_row > 0 && b.spans[first_row - 1].attention_phase == attention_decode &&
+               b.spans[first_row - 1].swa_ring_base == sp.swa_ring_base)
+            --first_row;
         const i32t pos = sp.swa_first + t;
-        const i32t slot = pos - b.spans[as<i64t>(lane) * kLaneRows].swa_first;
-        if (pos < sp.swa_end && slot >= 0 && slot < kLaneRecs)
+        const i32t slot = pos - b.spans[first_row].swa_first;
+        if (lane >= 0 && lane < kMaxRetLanes && pos < sp.swa_end && slot >= 0 && slot < kLaneRecs)
             w = (lane * kLaneRecs) + slot;
     }
     s.win_ids[(as<i64t>(blk) * kSwa) + t] = w;
@@ -611,14 +617,30 @@ __global__ void prepare_retained(RetainedBatch b, RetScratch s) {
     }
     const i32t wb = blk - rows;
     const i32t lane = wb / kWinBlks;
-    const i32t first_row = lane * kLaneRows;
-    const auto first = b.spans[first_row];
+    const i64t rbase = as<i64t>(lane) * kSwa;
+    __shared__ i32t first_row;
+    if (t == 0)
+        first_row = -1;
+    __syncthreads();
+    if (t < rows) {
+        const auto s0 = b.spans[t];
+        if (s0.attention_phase == attention_decode && s0.swa_ring_base == rbase &&
+            (t == 0 || b.spans[t - 1].attention_phase != attention_decode ||
+             b.spans[t - 1].swa_ring_base != rbase))
+            first_row = t;
+    }
+    __syncthreads();
     constexpr i32t vpr = swa_row_bytes / sizeof(uint4);
-    if (first.attention_phase != attention_decode || t >= vpr * kWinTile)
+    if (first_row < 0 || t >= vpr * kWinTile)
         return;
+    i32t last_row = first_row;
+    while (last_row + 1 < rows && b.spans[last_row + 1].attention_phase == attention_decode &&
+           b.spans[last_row + 1].swa_ring_base == rbase)
+        ++last_row;
+    const auto first = b.spans[first_row];
     const i32t slot = ((wb % kWinBlks) * kWinTile) + (t / vpr);
     const i32t pos = first.swa_first + slot;
-    if (pos >= b.spans[min(first_row + kLaneRows, rows) - 1].swa_end)
+    if (pos >= b.spans[last_row].swa_end)
         return;
     const bool ring = pos < first.swa_chunk_first;
     const u8* src = ring ? b.plan.cache.swa_ring : b.plan.cache.swa_chunk;
@@ -690,7 +712,7 @@ cudaError_t gather_sparse_prefill(PrefillCache c, void* kv, cudaStream_t s) {
     return cudaGetLastError();
 }
 size_t fast_sparse_prefill_workspace(int32_t n) {
-    return n > 0 && n <= 1024 ? padded_rows(n) * (kTop + 1) * sizeof(int32_t) : 0;
+    return n > 0 && n <= 4096 ? padded_rows(n) * (kTop + 1) * sizeof(int32_t) : 0;
 }
 cudaError_t fast_sparse_prefill(PrefillBatch b, void* ws, cudaStream_t s) {
     if (fast_sparse_prefill_workspace(b.rows) == 0 || b.scale != kFastScale || b.kv_rows <= 0 ||
@@ -731,25 +753,33 @@ cudaError_t compact_sparse_prefill(PrefillBatch b, PrefillCache c, void* ws, cud
     return launch_mega_prefill({b, sc.indices, sc.lengths, kTop, s});
 }
 uint64_t retained_sparse_workspace(int32_t n) {
-    return retained_ok(n)
-               ? (as<size_t>((n + kLaneRows - 1) / kLaneRows) * kLaneRecs * swa_row_bytes) +
-                     (as<size_t>(n) * (kSwa + max_index_topk) * 4)
-               : 0;
+    return retained_ok(n) ? (as<size_t>(kMaxRetLanes) * kLaneRecs * swa_row_bytes) +
+                                (as<size_t>(n) * (kSwa + max_index_topk) * 4)
+                          : 0;
 }
 cudaError_t retained_sparse_attention(RetainedBatch b, cudaStream_t s) {
     const auto n = b.plan.rows;
     const auto& c = b.plan.cache;
-    if (b.plan.top_k != max_index_topk || !retained_ok(n) || b.physical_pages <= 0 ||
-        (c.page_rows != 128 && c.page_rows != 256) || b.physical_pages > INT32_MAX / c.page_rows)
+    const bool has_glob = b.plan.top_k != 0;
+    if (b.plan.top_k < 0 || b.plan.top_k > max_index_topk || !retained_ok(n) ||
+        (has_glob && (b.physical_pages <= 0 || (c.page_rows != 128 && c.page_rows != 256) ||
+                      b.physical_pages > INT32_MAX / c.page_rows)))
         return cudaErrorInvalidValue;
-    const i32t lanes = (n + kLaneRows - 1) / kLaneRows;
     auto* base = static_cast<u8*>(b.workspace);
-    auto* wids = reinterpret_cast<i32t*>(base + (as<size_t>(lanes) * kLaneRecs * swa_row_bytes));
+    auto* wids =
+        reinterpret_cast<i32t*>(base + (as<size_t>(kMaxRetLanes) * kLaneRecs * swa_row_bytes));
     const RetScratch sc{base, wids, wids + (as<size_t>(n) * kSwa)};
-    prepare_retained<<<n + (lanes * kWinBlks), 256, 0, s>>>(b, sc);
+    prepare_retained<<<n + (kMaxRetLanes * kWinBlks), 256, 0, s>>>(b, sc);
     const auto st = cudaPeekAtLastError();
-    return st != cudaSuccess
-               ? st
-               : launch_retained_mla({b, sc.win_rec, sc.win_ids, sc.glob_ids, lanes, kLaneRecs, s});
+    return st != cudaSuccess ? st
+                             : launch_retained_mla({
+                                   b,
+                                   sc.win_rec,
+                                   sc.win_ids,
+                                   sc.glob_ids,
+                                   kMaxRetLanes,
+                                   kLaneRecs,
+                                   s,
+                               });
 }
 }

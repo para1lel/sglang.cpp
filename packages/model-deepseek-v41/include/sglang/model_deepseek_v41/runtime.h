@@ -53,6 +53,12 @@ std::shared_ptr<const TokenConstraint> native_constraint(const SglangModelConstr
 size_t memory_budget(size_t cap, double util) noexcept;
 int exception_status(SglangErrorV1* err) noexcept;
 struct TargetState;
+struct TargetAttentionSpec {
+    std::span<const AttentionLane> lanes;
+    int32_t row_count = 0;
+    bool has_images = false;
+    bool full_verification = false;
+};
 struct TargetRankBatch {
     std::span<const AttentionLane> lanes;
     std::span<const int32_t> tokens;
@@ -83,6 +89,7 @@ struct TargetModel {
     void reserve_workspace(int32_t rows);
     void prepare_transport();
     void prepare_decode_graphs(int32_t max_rows, bool capture = true, bool ret = false);
+    void prepare_attention(const std::array<TargetAttentionSpec, dep_ranks>& s, bool graph = false);
     void forward(const std::array<TargetRankBatch, dep_ranks>& b, bool graph = false);
     std::span<const float> logits(int32_t r, std::span<const int32_t> rows);
     float* launch_logits(int32_t r, std::span<const int32_t> rows,

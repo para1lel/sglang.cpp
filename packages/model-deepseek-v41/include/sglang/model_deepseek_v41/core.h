@@ -120,10 +120,8 @@ struct DecodeGraph {
 struct DecodeBucket {
     int32_t rows = 0;
     bool retained_decode = false;
-    std::array<std::unique_ptr<DecodeGraph>, target_layers + 1> segments;
-    std::array<std::unique_ptr<DecodeGraph>, target_layers> retained;
-    uint32_t capture(int d, cudaStream_t s, int32_t first_global,
-                     const std::function<void(int32_t, bool)>& enqueue);
+    std::unique_ptr<DecodeGraph> graph;
+    std::unique_ptr<DecodeGraph> graph_ret;
 };
 enum class MhcBranch { attention, ffn };
 struct MhcWeights {
@@ -131,8 +129,12 @@ struct MhcWeights {
     const void* norm;
 };
 MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch br);
+size_t mhc_tf32_scratch_bytes(int rows) noexcept;
+void mhc_mix_tf32(const MhcWeights& w, const void* res, float* cur, float* dots, int rows,
+                  cudaStream_t s);
 void begin_mhc(const MhcWeights& w, const void* res, const float* prev, float* cur, void* in,
-               int rows, cudaStream_t s, MhcPrecision prec = MhcPrecision::fp32);
+               int rows, cudaStream_t s, MhcPrecision prec = MhcPrecision::fp32,
+               float* scratch = nullptr);
 void finish_mhc(const void* out, void* res, const float* cur, int rows, cudaStream_t s);
 struct MhcPrenormBatch {
     const void* residual;
@@ -141,6 +143,7 @@ struct MhcPrenormBatch {
     void* input;
     int rows;
     cudaStream_t stream;
+    float* scratch = nullptr;
 };
 void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b);
 bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post);
@@ -200,6 +203,11 @@ struct MegaMoeWorkspace {
               const std::array<int, dep_ranks>& devices, MegaMoePass pass = MegaMoePass::target);
     void forward(int l, const std::array<FfnRank, dep_ranks>& r,
                  MegaMoePass pass = MegaMoePass::target) const;
+    void prepare_capture(int l, int rank, const FfnRank& r,
+                         MegaMoePass pass = MegaMoePass::target) const;
+    void enqueue_rank_capture(int l, int rank, const FfnRank& r,
+                              MegaMoePass pass = MegaMoePass::target) const;
+    void set_req_rows(int rank, cudaStream_t stream, int rows) const;
     static void reserve_routes(const FfnRank& r);
     class State;
     std::unique_ptr<State> state_;
@@ -250,6 +258,14 @@ struct DraftContext {
     std::array<const void*, 3> taps;
     int32_t lane, first, count;
 };
+struct DraftContextEntry {
+    std::array<const void*, 3> taps;
+    int32_t lane, first, count, offset;
+};
+struct DraftContextBatch {
+    DraftContextEntry items[24];
+    int32_t lanes, total_rows;
+};
 struct DraftRequest {
     int32_t lane = 0, anchor = 0, anchor_position = 0;
     double temperature = 0.0;
@@ -293,6 +309,8 @@ struct DeviceVerification {
 cudaError_t draft_sample_bucket(const DraftSamplingBatch& b, int32_t bucket, cudaStream_t s);
 cudaError_t draft_context_inputs(const DraftContext& c, void* context, int32_t* pos, int64_t* sl,
                                  cudaStream_t s);
+cudaError_t draft_context_inputs_batch(const DraftContextBatch& b, void* context, int32_t* pos,
+                                       int64_t* sl, cudaStream_t s);
 cudaError_t draft_verify_device(const DeviceVerification& w, int32_t count, cudaStream_t s);
 struct DraftPlacement {
     int32_t rank = 0, device = 0, lanes = 0;
@@ -309,6 +327,12 @@ struct DraftModel {
     void reserve_workspace();
     void prepare_graphs();
     static void bind_ffn(MegaMoeWorkspace& ws, const std::array<DraftModel*, dep_ranks>& r);
+    static void
+    launch_propose_wave(const std::array<DraftModel*, dep_ranks>& r,
+                        const std::array<std::span<const DraftRequest>, dep_ranks>& reqs,
+                        bool graphs = false);
+    static std::array<std::vector<DraftTokens>, dep_ranks>
+    finish_propose_wave(const std::array<DraftModel*, dep_ranks>& r);
     static std::array<std::vector<DraftTokens>, dep_ranks>
     propose_wave(const std::array<DraftModel*, dep_ranks>& r,
                  const std::array<std::span<const DraftRequest>, dep_ranks>& reqs,
@@ -332,6 +356,7 @@ struct Engram {
            const std::array<int, dep_ranks>& d, int max_rows, const SglangDepV1& dep,
            SglangDepGroupV1* g);
     void apply(int l, const std::array<EngramRankBatch, dep_ranks>& b);
+    void apply_rank_p2p(int l, const EngramRankBatch& b, int rank) const;
     size_t device_bytes() const noexcept;
     struct Storage;
     std::shared_ptr<Storage> storage_;
@@ -354,12 +379,18 @@ struct EngramOffsets {
 struct EngramRoutes {
     uint32_t *requests, *rows, *counts;
 };
+struct EngramPeerTables {
+    const uint64_t* values[dep_ranks];
+    const uint64_t* scales[dep_ranks];
+};
 cudaError_t engram_pack_requests(const int32_t* h, const uint32_t* m, EngramHashLayout l, int n,
                                  int r, EngramRoutes rt, cudaStream_t s);
 cudaError_t engram_pack_responses(const uint32_t* q, Matrix sh, EngramPackedRow* res, int n,
                                   cudaStream_t s);
 cudaError_t engram_unpack(const uint32_t* rt, int st, EngramOffsets off, Matrix sh,
                           const EngramPackedRow* res, void* out, int rows, cudaStream_t s);
+cudaError_t engram_gather_p2p(const int32_t* h, const uint32_t* m, EngramHashLayout l,
+                              EngramPeerTables peers, void* out, int rows, cudaStream_t s);
 cudaError_t engram_gate(void* res, const Matrix& q, const void* pr, const Matrix& k,
                         const uint16_t* imask, int rows, cudaStream_t s);
 struct VisionGrid {

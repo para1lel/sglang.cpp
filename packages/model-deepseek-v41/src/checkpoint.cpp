@@ -232,7 +232,7 @@ Tensor read_scales(const json::Object& hdr, const std::string& name, std::string
     const int srows = fmt == WeightFormat::mxfp4 || name.ends_with(".engram.embed.weight")
                           ? w.rows
                           : (w.rows + 31) / 32;
-    if (sc.dtype != "U8" || sc.rows != srows || sc.cols != (cols + 31) / 32)
+    if (sc.dtype != "F8_E8M0" || sc.rows != srows || sc.cols != (cols + 31) / 32)
         throw std::invalid_argument("Invalid quantized tensor scales: " + name);
     return sc;
 }
@@ -509,21 +509,6 @@ bool DecodeGraph::capture(const std::function<void()>& enqueue) {
 void DecodeGraph::launch() const {
     const DeviceGuard guard(device_);
     check_cuda(cudaGraphLaunch(exec_.get(), stream_));
-}
-uint32_t DecodeBucket::capture(int dev, cudaStream_t s, int32_t first_global,
-                               const std::function<void(int32_t, bool)>& enqueue) {
-    uint32_t cap = 0;
-    for (int32_t i = 0; i <= target_layers; ++i) {
-        auto g = std::make_unique<DecodeGraph>(dev, s);
-        if (!g->capture([&] { enqueue(i, false); }))
-            break;
-        segments[i] = std::move(g), ++cap;
-        if (retained_decode && i > first_global)
-            if (auto rg = std::make_unique<DecodeGraph>(dev, s);
-                rg->capture([&] { enqueue(i, true); }))
-                retained[i - 1] = std::move(rg), ++cap;
-    }
-    return cap;
 }
 class WeightStorage {
   public:

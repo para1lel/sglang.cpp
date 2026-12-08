@@ -9,6 +9,9 @@
 #include <mma.h>
 #include <bit>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <cute/tensor.hpp>
 #include <cutlass/cutlass.h>
 #include <cutlass/epilogue/collective/collective_builder.hpp>
@@ -585,6 +588,35 @@ cudaError_t launch_warp_tiles(const void* in, Matrix w, void* out, int n, cudaSt
         : warp_project<false, Warps><<<g, Warps * 32, 0, s>>>(a, w, out, n);
     return cudaGetLastError();
 }
+__global__ void bf16_skinny_linear_kernel(const bf16* in, Matrix w, void* out, i32t n,
+                                          Scalar out_t) {
+    const i32t row = as<i32t>(blockIdx.x);
+    const i32t col = (as<i32t>(blockIdx.y) * 8) + as<i32t>(threadIdx.x / kWarp);
+    if (row >= n || col >= w.rows)
+        return;
+    const i32t lane = as<i32t>(threadIdx.x % kWarp);
+    const i32t k8 = w.cols / 8;
+    const auto* x4 = reinterpret_cast<const uint4*>(in + (as<i64t>(row) * w.cols));
+    const auto* w4 =
+        reinterpret_cast<const uint4*>(static_cast<const bf16*>(w.data) + (as<i64t>(col) * w.cols));
+    float acc = 0.0F;
+    for (i32t i = lane; i < k8; i += kWarp) {
+        const uint4 xv = x4[i];
+        const uint4 wv = w4[i];
+        const uint32_t xs[4]{xv.x, xv.y, xv.z, xv.w};
+        const uint32_t ws[4]{wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc = fmaf(__uint_as_float(xs[j] << 16U), __uint_as_float(ws[j] << 16U), acc);
+            acc = fmaf(__uint_as_float(xs[j] & 0xffff0000U), __uint_as_float(ws[j] & 0xffff0000U),
+                       acc);
+        }
+    }
+    for (int d = 16; d > 0; d /= 2)
+        acc += __shfl_xor_sync(0xffffffffU, acc, d);
+    if (lane == 0)
+        store_scalar(out, (as<i64t>(row) * w.rows) + col, out_t, acc);
+}
 cudaError_t launch_linear(const void* in, Matrix w, void* out, i32t n, Scalar in_t, i32t grps,
                           Scalar out_t, cudaStream_t s) {
     if (n == 0)
@@ -595,6 +627,12 @@ cudaError_t launch_linear(const void* in, Matrix w, void* out, i32t n, Scalar in
         in_t != Scalar::bf16 || (q && (w.scales == nullptr || w.cols % 32 != 0)))
         return cudaErrorInvalidValue;
     const i32t cols = w.rows / grps;
+    if (grps == 1 && w.format == WeightFormat::bf16 && w.rows <= 64 && w.cols % 8 == 0 &&
+        uptr(in) % 16 == 0 && uptr(w.data) % 16 == 0) {
+        bf16_skinny_linear_kernel<<<dim3(n, ((w.rows - 1) / 8) + 1), 256, 0, s>>>(
+            static_cast<const bf16*>(in), w, out, n, out_t);
+        return cudaGetLastError();
+    }
     if (grps == 1 && n >= expert_tensor_min_rows && n < 128 && warp_supports(in, w, out, out_t))
         return n < 64 ? launch_warp_tiles<1>(in, w, out, n, s)
                       : launch_warp_tiles<2>(in, w, out, n, s);
@@ -632,6 +670,19 @@ int sm100_count() {
     }
     return sms;
 }
+struct Bf16GemmKey {
+    const void *in, *w, *out;
+    int wr, wc, n, sms, dev;
+    bool operator==(const Bf16GemmKey&) const = default;
+};
+struct Bf16GemmHash {
+    size_t operator()(const Bf16GemmKey& k) const noexcept {
+        size_t h = uptr(k.in) ^ (uptr(k.w) * 0x9e3779b97f4a7c15ULL) ^ (uptr(k.out) >> 3);
+        h ^= (static_cast<size_t>(k.wr) << 32) ^ (static_cast<size_t>(k.wc) << 16) ^
+             (static_cast<size_t>(k.n) << 4) ^ static_cast<size_t>(k.dev);
+        return h;
+    }
+};
 template <typename Out, int Align>
 cudaError_t run_bf16_gemm(const void* in, Matrix w, int sms, void* out, i32t n, cudaStream_t s) {
     using namespace cutlass;
@@ -649,36 +700,84 @@ cudaError_t run_bf16_gemm(const void* in, Matrix w, int sms, void* out, i32t n, 
     using K = gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, Ml, Ep,
                                           gemm::PersistentScheduler>;
     using Gemm = gemm::device::GemmUniversalAdapter<K>;
-    typename Gemm::Arguments args{};
-    args.mode = gemm::GemmUniversalMode::kGemm,
-    args.problem_shape = cute::make_shape(w.rows, n, w.cols, 1),
-    args.mainloop.ptr_A = static_cast<const Bf*>(w.data),
-    args.mainloop.dA = cute::make_int_tuple_from<typename K::StrideA>(w.cols, 0),
-    args.mainloop.ptr_B = static_cast<const Bf*>(in),
-    args.mainloop.dB = cute::make_int_tuple_from<typename K::StrideB>(w.cols, 0),
-    args.epilogue.ptr_D = static_cast<Out*>(out),
-    args.epilogue.dC = cute::make_int_tuple_from<typename K::StrideC>(w.rows, 0),
-    args.epilogue.dD = cute::make_int_tuple_from<typename K::StrideD>(w.rows, 0),
-    args.epilogue.thread.alpha = 1.0F, args.epilogue.thread.beta = 0.0F,
-    args.hw_info.sm_count = sms, args.scheduler.max_swizzle_size = 1,
-    args.hw_info.cluster_shape = args.hw_info.cluster_shape_fallback = dim3(2, 1, 1);
-    return Gemm{}.run(args, nullptr, s) == Status::kSuccess ? cudaSuccess : cudaErrorLaunchFailure;
+    int dev = 0;
+    if (const auto e = cudaGetDevice(&dev); e != cudaSuccess)
+        return e;
+    static std::mutex mu;
+    static std::unordered_map<Bf16GemmKey, std::shared_ptr<Gemm>, Bf16GemmHash> cache;
+    const Bf16GemmKey key{in, w.data, out, w.rows, w.cols, n, sms, dev};
+    std::shared_ptr<Gemm> gemm;
+    {
+        const std::scoped_lock lock(mu);
+        if (const auto it = cache.find(key); it != cache.end())
+            gemm = it->second;
+    }
+    if (!gemm) {
+        typename Gemm::Arguments args{};
+        args.mode = gemm::GemmUniversalMode::kGemm,
+        args.problem_shape = cute::make_shape(w.rows, n, w.cols, 1),
+        args.mainloop.ptr_A = static_cast<const Bf*>(w.data),
+        args.mainloop.dA = cute::make_int_tuple_from<typename K::StrideA>(w.cols, 0),
+        args.mainloop.ptr_B = static_cast<const Bf*>(in),
+        args.mainloop.dB = cute::make_int_tuple_from<typename K::StrideB>(w.cols, 0),
+        args.epilogue.ptr_D = static_cast<Out*>(out),
+        args.epilogue.dC = cute::make_int_tuple_from<typename K::StrideC>(w.rows, 0),
+        args.epilogue.dD = cute::make_int_tuple_from<typename K::StrideD>(w.rows, 0),
+        args.epilogue.thread.alpha = 1.0F, args.epilogue.thread.beta = 0.0F,
+        args.hw_info.device_id = dev, args.hw_info.sm_count = sms,
+        args.scheduler.max_swizzle_size = 1,
+        args.hw_info.cluster_shape = args.hw_info.cluster_shape_fallback = dim3(2, 1, 1);
+        auto built = std::make_shared<Gemm>();
+        if (built->initialize(args, nullptr, nullptr) != Status::kSuccess)
+            return cudaErrorLaunchFailure;
+        const std::scoped_lock lock(mu);
+        if (cache.size() >= 1024)
+            cache.clear();
+        gemm = cache.emplace(key, std::move(built)).first->second;
+    }
+    return gemm->run(s) == Status::kSuccess ? cudaSuccess : cudaErrorLaunchFailure;
 }
+struct TmapKey {
+    const void* data;
+    int cols, d1, d2, rows;
+    bool operator==(const TmapKey&) const = default;
+};
+struct TmapHash {
+    size_t operator()(const TmapKey& k) const noexcept {
+        return uptr(k.data) ^ (static_cast<size_t>(k.cols) * 0x9e3779b97f4a7c15ULL) ^
+               (static_cast<size_t>(k.d1) << 20) ^ (static_cast<size_t>(k.d2) << 8) ^
+               static_cast<size_t>(k.rows);
+    }
+};
 template <int Rows> cudaError_t encode_tmap(CUtensorMap& map, MapSpec m) {
+    static std::mutex mu;
+    static std::unordered_map<TmapKey, CUtensorMap, TmapHash> cache;
+    const TmapKey key{m.data, m.cols, m.d1, m.d2, Rows};
+    {
+        const std::scoped_lock lock(mu);
+        if (const auto it = cache.find(key); it != cache.end()) {
+            map = it->second;
+            return cudaSuccess;
+        }
+    }
     const auto w = as<cuuint64_t>(m.cols);
     const bool is3d = m.d2 > 0;
     const cuuint64_t shape[]{w, as<cuuint64_t>(m.d1), as<cuuint64_t>(m.d2)};
     const cuuint64_t stride[]{w, w * as<cuuint64_t>(m.d1)};
     const cuuint32_t tile[]{kDepth, is3d ? 1U : kPCols, as<cuuint32_t>(Rows)};
     const cuuint32_t strides[]{1, 1, 1};
-    return cuTensorMapEncodeTiled(
-               &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, is3d ? 3 : 2,
-               reinterpret_cast<void*>(uptr(m.data)), shape, stride, tile, strides,
-               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-               is3d ? CU_TENSOR_MAP_L2_PROMOTION_NONE : CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS
-               ? cudaSuccess
-               : cudaErrorInvalidValue;
+    if (cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, is3d ? 3 : 2,
+                               reinterpret_cast<void*>(uptr(m.data)), shape, stride, tile, strides,
+                               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                               is3d ? CU_TENSOR_MAP_L2_PROMOTION_NONE
+                                    : CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+        return cudaErrorInvalidValue;
+    const std::scoped_lock lock(mu);
+    if (cache.size() >= 4096)
+        cache.clear();
+    cache.emplace(key, map);
+    return cudaSuccess;
 }
 cudaError_t pack_act(PrefillIn p, i64t vals, cudaStream_t s) {
     quantize_prefill<<<((vals - 1) / (256 * 4LL)) + 1, 256, 0, s>>>(p, vals / kTile);
@@ -809,22 +908,34 @@ cudaError_t quantize_prefill_mxfp8(const void* in, uint8_t* pk, uint8_t* sc, int
 }
 cudaError_t linear_prefill_mxfp8(const void* in, Matrix w, void* out, int32_t n, uint8_t* pk,
                                  uint8_t* sc, cudaStream_t s, int32_t grps, int32_t max_rows) {
-    if (n > 0 && n <= max_rows && grps > 0 && w.rows > 0 && w.rows % grps == 0 && w.cols >= 128 &&
-        w.cols % 128 == 0 && w.format == WeightFormat::mxfp8 && in != nullptr && out != nullptr &&
-        pk != nullptr && sc != nullptr && w.data != nullptr && w.scales != nullptr &&
-        uptr(in) % sizeof(uint2) == 0 && uptr(sc) % sizeof(unsigned) == 0 &&
-        uptr(w.scales) % sizeof(unsigned) == 0) {
-        const Operands op{pk, sc, nullptr, nullptr, static_cast<bf16*>(out)};
-        const PrefillIn src{static_cast<const bf16*>(in), pk, sc};
+    const bool valid = n > 0 && n <= max_rows && grps > 0 && w.rows > 0 && w.rows % grps == 0 &&
+                       w.cols >= 128 && w.cols % 128 == 0 && w.format == WeightFormat::mxfp8 &&
+                       in != nullptr && out != nullptr && pk != nullptr && sc != nullptr &&
+                       w.data != nullptr && w.scales != nullptr && uptr(in) % sizeof(uint2) == 0 &&
+                       uptr(sc) % sizeof(unsigned) == 0 && uptr(w.scales) % sizeof(unsigned) == 0;
+    if (!valid)
+        return launch_linear(in, w, out, n, Scalar::bf16, grps, Scalar::bf16, s);
+    const Operands op{pk, sc, nullptr, nullptr, static_cast<bf16*>(out)};
+    const PrefillIn src{static_cast<const bf16*>(in), pk, sc};
+    if (grps == 1 && w.rows == 5120 && w.cols == 8192) {
         if (n <= 8)
-            return launch_tile<8>(op, w, n, grps, s, src);
+            return launch_tile<8, false, 2>(op, w, n, grps, s, src);
         if (n <= 16)
-            return launch_tile<16>(op, w, n, grps, s, src);
-        if (grps > 1)
-            return launch_tile<32>(op, w, n, grps, s, src);
-        return launch_tile<kPreRows>(op, w, n, grps, s, src);
+            return launch_tile<16, false, 2>(op, w, n, grps, s, src);
+        if (n <= 32)
+            return launch_tile<32, false, 2>(op, w, n, grps, s, src);
+        if (n <= 96)
+            return launch_tile<32, false, 1, kBf16Stages>(op, w, n, grps, s, src);
     }
-    return launch_linear(in, w, out, n, Scalar::bf16, grps, Scalar::bf16, s);
+    if (n <= 8)
+        return launch_tile<8>(op, w, n, grps, s, src);
+    if (n <= 16)
+        return launch_tile<16>(op, w, n, grps, s, src);
+    if (grps > 1)
+        return launch_tile<32>(op, w, n, grps, s, src);
+    if (n > 16 && n <= 128 && w.rows == 5120 && w.cols == 15360)
+        return launch_tile<32, false, 2, kBf16Stages>(op, w, n, grps, s, src);
+    return launch_tile<kPreRows>(op, w, n, grps, s, src);
 }
 cudaError_t linear_pair_mxfp8(const void* in, Bf16Projection f, Bf16Projection g, int32_t n,
                               uint8_t* pk, uint8_t* sc, cudaStream_t s) {
@@ -844,13 +955,13 @@ cudaError_t linear_pair_mxfp8(const void* in, Bf16Projection f, Bf16Projection g
         uptr(sc) % sizeof(unsigned) == 0 && ok(f) && ok(g)) {
         const PrefillIn src{static_cast<const bf16*>(in), pk, sc};
         if (wide)
-            return launch_pair<16, 1, kBf16Stages, true>(src, f, g, n, s);
+            return launch_pair<32, 2, kBf16Stages, true>(src, f, g, n, s);
         if (n <= 8)
-            return launch_pair<8>(src, f, g, n, s);
+            return qkv ? launch_pair<8, 2>(src, f, g, n, s) : launch_pair<8>(src, f, g, n, s);
         if (n <= 16)
-            return launch_pair<16>(src, f, g, n, s);
+            return qkv ? launch_pair<16, 2>(src, f, g, n, s) : launch_pair<16>(src, f, g, n, s);
         if (n <= 32 && qkv)
-            return launch_pair<32, 2>(src, f, g, n, s);
+            return launch_pair<32, 2, kBf16Stages>(src, f, g, n, s);
         return launch_pair<32>(src, f, g, n, s);
     }
     if (const auto st = linear_prefill_mxfp8(in, f.weight, f.output, n, pk, sc, s);

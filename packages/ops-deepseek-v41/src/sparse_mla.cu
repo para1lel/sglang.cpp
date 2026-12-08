@@ -12,7 +12,10 @@
 #include <cutlass/fast_math.h>
 #include <cutlass/float8.h>
 #include <math_constants.h>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
 namespace sglang::deepseek_v41 {
 namespace {
 using namespace cute;
@@ -117,7 +120,7 @@ template <int M> __device__ __forceinline__ void tmem_op(u32 col, void* p) {
 }
 constexpr u32 kHeads = 64, kDepth = 512, kBlockKeys = 64, kKvSlots = 3, kIdxSlots = 4;
 constexpr u32 kScoreSlots = 2, kTileSize = 32, kRopeSize = 64, kGroupHeads = 8, kWinBlocks = 2;
-constexpr u32 kCompKeys = 512, kRetBlocks = 10, kRawGroupBytes = 2176, kQueryCol = 256;
+constexpr u32 kCompKeys = 512, kRawGroupBytes = 2176, kQueryCol = 256;
 constexpr u32 kScoreCol = 384, kElems = 32;
 constexpr float kLog2E = 1.4426950408889634074F,
                 kPrefillScaleLog2 = 0.04419417382415922F * 1.44269504F;
@@ -171,10 +174,13 @@ struct Job {
 template <u32 N> __device__ __forceinline__ uint2 slot_of(u32 b) {
     return {b % N, (b / N) & 1U};
 }
+__device__ __forceinline__ u32 ret_blocks(const MlaParams& p) {
+    return kWinBlocks + ((p.top_k + kBlockKeys - 1) / kBlockKeys);
+}
 template <bool Retained>
 __device__ __forceinline__ Job make_job(const MlaParams& p, u32 row, u32 ph) {
     if constexpr (Retained)
-        return {true, row, ph, kWinBlocks * kBlockKeys, kRetBlocks};
+        return {true, row, ph, kWinBlocks * kBlockKeys, ret_blocks(p)};
     const u32 len = p.lengths != nullptr ? __ldg(p.lengths + row) : p.top_k;
     return {true, row, ph, len, max((len + kBlockKeys - 1) / kBlockKeys, 1U)};
 }
@@ -528,22 +534,23 @@ __device__ __forceinline__ void run_mma_retained(const MlaParams& p, SharedBase&
         u32 qks, svs, qkb, svb, qkj, svj, svp;
         bool qkd, kvarr;
     };
+    const u32 nb = ret_blocks(p);
     Job job = make_job<true>(p, blockIdx.x, 0);
     State s{0, 0, 0, 0, 0, 0, job.phase, false, false};
     while (!s.qkd || s.svs < s.qks) {
         if (s.svs < s.qks && sh.so_full.test_wait(s.svs & 1U) &&
             (s.svb > 0 || sh.o_empty.test_wait(s.svp ^ 1U))) {
-            fire_sv(sh, s.svs++ % kKvSlots, s.svb == 0, s.svb + 1 == kRetBlocks);
-            if (++s.svb == kRetBlocks)
+            fire_sv(sh, s.svs++ % kKvSlots, s.svb == 0, s.svb + 1 == nb);
+            if (++s.svb == nb)
                 s.svb = 0, ++s.svj, s.svp = job.phase;
         } else if (!s.qkd && s.qks <= s.svs + 1 && (s.qkb > 0 || s.svj == s.qkj)) {
             const uint2 kv = slot_of<kKvSlots>(s.qks);
             if (!s.kvarr)
                 s.kvarr = true, sh.kv_full[kv.x].arrive();
             if (sh.kv_full[kv.x].test_wait(kv.y) && (s.qkb > 0 || sh.q_full.test_wait(job.phase))) {
-                fire_qk(sh, {s.qks++, kv.x}, s.qkb + 1 == kRetBlocks);
+                fire_qk(sh, {s.qks++, kv.x}, s.qkb + 1 == nb);
                 s.kvarr = false;
-                if (++s.qkb == kRetBlocks) {
+                if (++s.qkb == nb) {
                     s.qkb = 0, ++s.qkj;
                     job = next_job<true>(p, sh, job);
                     s.qkd = !job.valid;
@@ -721,6 +728,7 @@ __device__ __forceinline__ int decode_coord(const MlaParams& p, bool glob, i32 i
     return ((glob ? p.glob_stride_tok : p.swa_stride_tok) * pb) + po;
 }
 __device__ __forceinline__ void run_retained_meta(const MlaParams& p, Shared<true>& sh, u32 lane) {
+    const u32 nb = ret_blocks(p);
     Job job = make_job<true>(p, blockIdx.x, 0);
     for (u32 step = 0; job.valid; job = next_job<true>(p, sh, job)) {
         const i32* win = p.indices + (i64{job.row} * 128);
@@ -728,11 +736,11 @@ __device__ __forceinline__ void run_retained_meta(const MlaParams& p, Shared<tru
         i32 pref[2];
         load_ret_ids(win, ext, 0, lane, pref);
 #pragma unroll 1
-        for (u32 b = 0; b < kRetBlocks; ++b, ++step) {
+        for (u32 b = 0; b < nb; ++b, ++step) {
             const uint2 ix = slot_of<kIdxSlots>(step);
             sh.idx_empty[ix.x].wait(ix.y ^ 1U);
             const i32 cur[2] = {pref[0], pref[1]};
-            if (b + 1 < kRetBlocks)
+            if (b + 1 < nb)
                 load_ret_ids(win, ext, b + 1, lane, pref);
 #pragma unroll
             for (u32 i = 0; i < 2; ++i) {
@@ -773,19 +781,20 @@ __device__ __forceinline__ void issue_ret_gather(Shared<true>& sh, const MlaTma&
 }
 __device__ __forceinline__ void run_retained_gather(const MlaParams& p, Shared<true>& sh,
                                                     const MlaTma& tma) {
+    const u32 nb = ret_blocks(p);
     u32 step = 0;
     u32 issued = 0;
     Job job = make_job<true>(p, blockIdx.x, 0);
     for (issue_ret_gather(sh, tma, step, 0); job.valid;) {
         Job nxt{};
 #pragma unroll 1
-        for (u32 b = 0; b < kRetBlocks; ++b, ++issued) {
+        for (u32 b = 0; b < nb; ++b, ++issued) {
             if (issued != 0U)
                 sh.past_raw[(issued - 1) % 2].wait(((issued - 1) / 2) & 1U);
-            if (b + 1 == kRetBlocks)
+            if (b + 1 == nb)
                 nxt = next_job<true>(p, sh, job);
-            if (b + 1 < kRetBlocks || nxt.valid)
-                issue_ret_gather(sh, tma, step, b + 1 < kRetBlocks ? b + 1 : 0);
+            if (b + 1 < nb || nxt.valid)
+                issue_ret_gather(sh, tma, step, b + 1 < nb ? b + 1 : 0);
         }
         job = nxt;
     }
@@ -794,16 +803,17 @@ __device__ __forceinline__ void run_retained_dequant(const MlaParams& p, Shared<
                                                      u32 tid) {
     warpgroup_reg_alloc<128>();
     const DequantState dq(tid);
+    const u32 nb = ret_blocks(p);
     u32 step = 0;
     for (Job job = make_job<true>(p, blockIdx.x, 0); job.valid;) {
         Job nxt{};
 #pragma unroll 1
-        for (u32 b = 0; b < kRetBlocks; ++b, ++step) {
+        for (u32 b = 0; b < nb; ++b, ++step) {
             const uint2 rb = slot_of<2>(step);
             sh.raw_full[rb.x].wait(rb.y);
             if (elect_one_sync() != 0U)
                 sh.past_raw[rb.x].arrive();
-            if (b + 1 == kRetBlocks)
+            if (b + 1 == nb)
                 nxt = next_job<true>(p, sh, job);
             const uint2 sl{step % kKvSlots, step % kIdxSlots};
             b < kWinBlocks ? dq.dequant_slot<SwaFmt>(sh, sl) : dq.dequant_slot<GlobFmt>(sh, sl);
@@ -850,29 +860,66 @@ __global__ void __launch_bounds__(512, 1)
             run_prefill_gather(p, sh, tma.primary, warp - 4);
     }
 }
+struct MlaTmaKey {
+    const void* ptr;
+    u64 rows;
+    u32 w, tile;
+    bool bf;
+    bool operator==(const MlaTmaKey&) const = default;
+};
+struct MlaTmaHash {
+    size_t operator()(const MlaTmaKey& k) const noexcept {
+        auto h = static_cast<size_t>(reinterpret_cast<uintptr_t>(k.ptr));
+        h ^= k.rows + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (u64{k.w} << 16) ^ (u64{k.tile} << 1) ^ u64 { k.bf };
+        return h;
+    }
+};
 template <bool Bf, u32 W, u32 Tile>
 cudaError_t encode_tma_2d(CUtensorMap& map, const void* ptr, u64 rows) {
+    static std::mutex mu;
+    static std::unordered_map<MlaTmaKey, CUtensorMap, MlaTmaHash> cache;
+    const MlaTmaKey key{ptr, rows, W, Tile, Bf};
+    {
+        const std::scoped_lock lock(mu);
+        if (const auto it = cache.find(key); it != cache.end()) {
+            map = it->second;
+            return cudaSuccess;
+        }
+    }
     const u64 sz[] = {W, rows};
     const u64 st[] = {W * (Bf ? 2ULL : 4ULL)};
     const u32 tl[] = {Tile, 1};
     const u32 es[] = {1, 1};
-    return cuTensorMapEncodeTiled(
-               &map, Bf ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_UINT32, 2,
-               reinterpret_cast<void*>(reinterpret_cast<CUdeviceptr>(ptr)), sz, st, tl, es,
-               CU_TENSOR_MAP_INTERLEAVE_NONE,
-               Bf ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
-               CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS
-               ? cudaSuccess
-               : cudaErrorInvalidValue;
+    if (cuTensorMapEncodeTiled(
+            &map, Bf ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_UINT32, 2,
+            reinterpret_cast<void*>(reinterpret_cast<CUdeviceptr>(ptr)), sz, st, tl, es,
+            CU_TENSOR_MAP_INTERLEAVE_NONE,
+            Bf ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+        return cudaErrorInvalidValue;
+    const std::scoped_lock lock(mu);
+    if (cache.size() >= 2048)
+        cache.clear();
+    cache.emplace(key, map);
+    return cudaSuccess;
 }
 template <bool Retained>
 cudaError_t launch_sparse_mla(const MlaParams& p, const MlaTma& tma, i32 rows, cudaStream_t s) {
     constexpr size_t smem = sizeof(Shared<Retained>);
-    if (const auto e = cudaFuncSetAttribute(sparse_mla_kernel<Retained>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        e != cudaSuccess)
+    static std::atomic<u64> ready{0};
+    int dev = 0;
+    if (const auto e = cudaGetDevice(&dev); e != cudaSuccess)
         return e;
+    const u64 bit = dev >= 0 && dev < 64 ? (u64{1} << static_cast<unsigned>(dev)) : 0;
+    if (bit == 0 || (ready.load(std::memory_order_acquire) & bit) == 0) {
+        if (const auto e = cudaFuncSetAttribute(sparse_mla_kernel<Retained>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+            e != cudaSuccess)
+            return e;
+        if (bit != 0)
+            ready.fetch_or(bit, std::memory_order_release);
+    }
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeClusterDimension, attr.val.clusterDim = {1, 1, 1};
     cudaLaunchConfig_t cfg{dim3(rows), dim3(512), smem, s, &attr, 1};
@@ -897,21 +944,24 @@ cudaError_t launch_mega_prefill(const MegaPrefill& l) noexcept {
 cudaError_t launch_retained_mla(const RetainedMla& l) noexcept {
     const auto& b = l.b;
     const auto& c = b.plan.cache;
+    const bool has_glob = b.plan.top_k != 0;
     MlaTma tma{};
     if (encode_tma_2d<false, SwaFmt::kTokenBytes / 4, SwaFmt::kRawStride / 4>(
             tma.primary, l.win_rec, u64{static_cast<u32>(l.lane_count)} * l.lane_records) !=
             cudaSuccess ||
-        encode_tma_2d<false, GlobFmt::kTokenBytes / 4, GlobFmt::kRawStride / 4>(
-            tma.secondary, c.global, u64{static_cast<u32>(b.physical_pages)} * c.page_rows) !=
-            cudaSuccess)
+        (has_glob && encode_tma_2d<false, GlobFmt::kTokenBytes / 4, GlobFmt::kRawStride / 4>(
+                         tma.secondary, c.global,
+                         u64{static_cast<u32>(b.physical_pages)} * c.page_rows) != cudaSuccess))
         return cudaErrorInvalidValue;
     MlaParams p{};
     p.query = static_cast<const Bf16*>(b.query), p.indices = l.win_ids,
     p.extra_indices = l.glob_ids, p.spans = b.spans;
     p.sink = b.sink, p.rotary = b.rotary, p.output = b.output.values;
     p.scales = reinterpret_cast<u32*>(b.output.scales), p.scale_log2 = b.plan.scale * kLog2E;
-    p.swa_stride_tok = l.lane_records, p.glob_stride_tok = c.page_rows;
-    p.dm_swa = cutlass::FastDivmod(l.lane_records), p.dm_glob = cutlass::FastDivmod(c.page_rows);
+    p.top_k = static_cast<u32>(b.plan.top_k);
+    p.swa_stride_tok = l.lane_records, p.glob_stride_tok = has_glob ? c.page_rows : 1;
+    p.dm_swa = cutlass::FastDivmod(l.lane_records),
+    p.dm_glob = cutlass::FastDivmod(p.glob_stride_tok);
     return launch_sparse_mla<true>(p, tma, b.plan.rows, l.stream);
 }
 }

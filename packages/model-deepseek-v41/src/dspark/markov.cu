@@ -243,18 +243,52 @@ __global__ void gather_context_kernel(TapSources src, __nv_bfloat16* ctx, int32_
     const auto row = static_cast<int32_t>(blockIdx.x);
     if (row >= rows)
         return;
-    constexpr auto w = static_cast<size_t>(hidden_width);
-    const auto in = static_cast<size_t>(row) * w;
+    constexpr auto vw = static_cast<size_t>(hidden_width / 8);
+    const auto in = static_cast<size_t>(row) * vw;
     const auto out = in * 3;
-    for (auto c = static_cast<int32_t>(threadIdx.x); c < hidden_width;
+    auto* dst = reinterpret_cast<uint4*>(ctx);
+    const auto* t0 = reinterpret_cast<const uint4*>(src.tap0) + in;
+    const auto* t1 = reinterpret_cast<const uint4*>(src.tap1) + in;
+    const auto* t2 = reinterpret_cast<const uint4*>(src.tap2) + in;
+    for (auto c = static_cast<int32_t>(threadIdx.x); c < static_cast<int32_t>(vw);
          c += static_cast<int32_t>(blockDim.x)) {
-        ctx[out + c] = src.tap0[in + c];
-        ctx[out + w + c] = src.tap1[in + c];
-        ctx[out + (w * 2) + c] = src.tap2[in + c];
+        dst[out + c] = t0[c];
+        dst[out + vw + c] = t1[c];
+        dst[out + (vw * 2) + c] = t2[c];
     }
     if (threadIdx.x == 0) {
         const int32_t p = first + row;
         pos[row] = p, slots[row] = (static_cast<int64_t>(lane) * draft_window) + (p % draft_window);
+    }
+}
+__global__ void gather_context_batch_kernel(DraftContextBatch b, uint4* ctx, int32_t* pos,
+                                            int64_t* slots) {
+    const auto global_row = static_cast<int32_t>(blockIdx.x);
+    if (global_row >= b.total_rows)
+        return;
+    int32_t idx = 0;
+    while (idx + 1 < b.lanes && global_row >= b.items[idx + 1].offset)
+        ++idx;
+    const auto& it = b.items[idx];
+    const int32_t local = global_row - it.offset;
+    if (local < 0 || local >= it.count)
+        return;
+    constexpr auto vw = static_cast<size_t>(hidden_width / 8);
+    const auto in = static_cast<size_t>(local) * vw;
+    const auto out = static_cast<size_t>(global_row) * vw * 3;
+    const auto* t0 = reinterpret_cast<const uint4*>(it.taps[0]) + in;
+    const auto* t1 = reinterpret_cast<const uint4*>(it.taps[1]) + in;
+    const auto* t2 = reinterpret_cast<const uint4*>(it.taps[2]) + in;
+    for (auto c = static_cast<int32_t>(threadIdx.x); c < static_cast<int32_t>(vw);
+         c += static_cast<int32_t>(blockDim.x)) {
+        ctx[out + c] = t0[c];
+        ctx[out + vw + c] = t1[c];
+        ctx[out + (vw * 2) + c] = t2[c];
+    }
+    if (threadIdx.x == 0) {
+        const int32_t p = it.first + local;
+        pos[global_row] = p;
+        slots[global_row] = (static_cast<int64_t>(it.lane) * draft_window) + (p % draft_window);
     }
 }
 void add_branch(cudaGraph_t graph, cudaStream_t stream, const int32_t* active, int32_t target,
@@ -359,6 +393,17 @@ cudaError_t draft_context_inputs(const DraftContext& ctx, void* context, int32_t
             static_cast<const __nv_bfloat16*>(ctx.taps[2]),
         },
         static_cast<__nv_bfloat16*>(context), positions, slots, ctx.lane, ctx.first, ctx.count);
+    return cudaGetLastError();
+}
+cudaError_t draft_context_inputs_batch(const DraftContextBatch& b, void* context,
+                                       int32_t* positions, int64_t* slots, cudaStream_t stream) {
+    if (b.total_rows == 0 || b.lanes == 0)
+        return cudaSuccess;
+    if (b.total_rows < 0 || b.lanes < 0 || b.lanes > 24 || context == nullptr ||
+        positions == nullptr || slots == nullptr)
+        return cudaErrorInvalidValue;
+    gather_context_batch_kernel<<<static_cast<uint32_t>(b.total_rows), 256, 0, stream>>>(
+        b, static_cast<uint4*>(context), positions, slots);
     return cudaGetLastError();
 }
 }

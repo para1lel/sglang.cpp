@@ -4,6 +4,9 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
 namespace sglang::deepseek_v41::detail {
 namespace {
 constexpr int32_t heads = 32;
@@ -491,7 +494,27 @@ __global__ __launch_bounds__(p_threads, 1) void sm100_paged_mqa_kernel(
 void* tma_address(const void* data) {
     return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(data));
 }
+struct PagedTmaKey {
+    const uint8_t* keys;
+    uint64_t phys;
+    bool operator==(const PagedTmaKey&) const = default;
+};
+struct PagedTmaHash {
+    size_t operator()(const PagedTmaKey& k) const noexcept {
+        return reinterpret_cast<uintptr_t>(k.keys) ^ (k.phys * 0x9e3779b97f4a7c15ULL);
+    }
+};
 bool encode_paged_tma(CUtensorMap& mk, CUtensorMap& mks, const uint8_t* keys, uint64_t phys) {
+    static std::mutex mu;
+    static std::unordered_map<PagedTmaKey, std::pair<CUtensorMap, CUtensorMap>, PagedTmaHash> cache;
+    const PagedTmaKey key{keys, phys};
+    {
+        const std::scoped_lock lock(mu);
+        if (const auto it = cache.find(key); it != cache.end()) {
+            mk = it->second.first, mks = it->second.second;
+            return true;
+        }
+    }
     const cuuint64_t k_shape[]{128, subpage_rows, phys};
     const cuuint64_t k_str[]{val_bytes, subpage_bytes};
     const cuuint32_t k_tile[]{128, subpage_rows, 1};
@@ -500,15 +523,21 @@ bool encode_paged_tma(CUtensorMap& mk, CUtensorMap& mks, const uint8_t* keys, ui
     const cuuint64_t s_str[]{subpage_bytes};
     const cuuint32_t s_tile[]{subpage_rows, 1};
     constexpr cuuint32_t s_step[]{1, 1};
-    return cuTensorMapEncodeTiled(&mk, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B, 3, tma_address(keys),
-                                  k_shape, k_str, k_tile, k_step, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                                  CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS &&
-           cuTensorMapEncodeTiled(&mks, CU_TENSOR_MAP_DATA_TYPE_INT32, 2,
-                                  tma_address(keys + (subpage_rows * int64_t{val_bytes})), s_shape,
-                                  s_str, s_tile, s_step, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                                  CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+    if (cuTensorMapEncodeTiled(&mk, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B, 3, tma_address(keys),
+                               k_shape, k_str, k_tile, k_step, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                               CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS ||
+        cuTensorMapEncodeTiled(&mks, CU_TENSOR_MAP_DATA_TYPE_INT32, 2,
+                               tma_address(keys + (subpage_rows * int64_t{val_bytes})), s_shape,
+                               s_str, s_tile, s_step, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                               CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+        return false;
+    const std::scoped_lock lock(mu);
+    if (cache.size() >= 1024)
+        cache.clear();
+    cache.emplace(key, std::pair{mk, mks});
+    return true;
 }
 }
 bool paged_index_score_supported() {

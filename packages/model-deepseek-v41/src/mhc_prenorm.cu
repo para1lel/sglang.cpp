@@ -68,6 +68,13 @@ struct ShiftedPos {
 __device__ __forceinline__ void load_shifted_post(MhcPrenormBatch b, const bf16* branch, bf16* post,
                                                   ShiftedPos pos, bf16* tile) {
     const int coff = pos.thread * 8;
+    if (pos.row >= b.rows) {
+#pragma unroll
+        for (int d = 0; d < hc_streams; ++d)
+            *reinterpret_cast<uint4*>(tile + as<ptrdiff_t>(d * kSlice) + coff) =
+                make_uint4(0U, 0U, 0U, 0U);
+        return;
+    }
     const int col = (pos.slice * kSlice) + coff;
     const auto* res = as<const bf16*>(b.residual) + as<ptrdiff_t>(pos.row * kResW) + col;
     const auto* out = branch + as<ptrdiff_t>(pos.row * hidden_width) + col;
@@ -248,7 +255,7 @@ __global__ void
     const int lane = as<int>(threadIdx.x);
     shifted_proj<Fused>(b, w.projection, partials, collapsed, first, slice, branch, post);
     cg::cluster_group::sync();
-    if (slice < kToks && lane < kWarp) {
+    if (slice < kToks && first + slice < b.rows && lane < kWarp) {
         float tot = 0.F;
         if (lane < kParts) {
 #pragma unroll
@@ -266,7 +273,7 @@ __global__ void
     if (lane < kToks)
         invs[lane] = *cg::cluster_group::map_shared_rank(&inv0, lane);
     cg::cluster_group::sync();
-    if (slice < kToks && lane < 16) {
+    if (slice < kToks && first + slice < b.rows && lane < 16) {
         auto* mix = b.current + as<ptrdiff_t>((first + slice) * hc_coefficients);
         if (lane < 8) {
             const auto e = shifted_exp(-coeffs[lane]);
@@ -279,6 +286,8 @@ __global__ void
     const auto* norm = as<const bf16*>(w.norm) + soff;
     for (int wd = lane - kWarp; lane >= kWarp && wd < kToks * kChunks; wd += kThreads - kWarp) {
         const int tok = wd / kChunks;
+        if (first + tok >= b.rows)
+            continue;
         const int col = (wd % kChunks) * 8;
         const auto* src = collapsed + as<ptrdiff_t>(tok * kSlice) + col;
         auto* pairs = reinterpret_cast<bf162*>(
@@ -295,7 +304,7 @@ __global__ void
 }
 #undef SGLANG_RETAINED_CLUSTER
 bool ok_rows(int r) {
-    return r == 48 || r == 64 || r == 72;
+    return r > 0 && r <= 256;
 }
 struct Maximum {
     float val;
@@ -571,6 +580,54 @@ __global__ void unpack(const uint32_t* routes, unsigned stride, EngramOffsets of
     }
     out[(idx * kWarp) + lane] = make_uint4(conv[0], conv[1], conv[2], conv[3]);
 }
+__global__ void gather_p2p(const int32_t* hist, const uint32_t* tmap, unsigned rows,
+                           __grid_constant__ const EngramHashLayout lay, EngramPeerTables peers,
+                           uint4* out) {
+    const unsigned idx = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
+    const unsigned lane = threadIdx.x % kWarp;
+    if (idx >= rows * engram_columns)
+        return;
+    const unsigned row = idx / engram_columns;
+    const unsigned col_i = idx % engram_columns;
+    const unsigned long long prod =
+        lane < engram_lookbacks
+            ? tmap[hist[(row * engram_lookbacks) + lane]] * lay.multipliers[lane]
+            : 0;
+    const auto h2 = __shfl_sync(kFull, prod, 0) ^ __shfl_sync(kFull, prod, 1);
+    const auto h3 = h2 ^ __shfl_sync(kFull, prod, 2);
+    const auto h4 = h3 ^ __shfl_sync(kFull, prod, 3);
+    uint64_t hash = h4;
+    if (col_i < engram_heads)
+        hash = h2;
+    else if (col_i < 2 * engram_heads)
+        hash = h3;
+    const auto col = lay.columns[col_i];
+    const uint64_t rem = hash - (__umul64hi(hash, col.reciprocal) * col.prime);
+    const auto id = as<uint32_t>(rem >= col.prime ? rem - col.prime : rem) + col.offset;
+    const int owner = as<int>(id >= lay.shard_end[0]) + as<int>(id >= lay.shard_end[1]) +
+                      as<int>(id >= lay.shard_end[2]);
+    const uint32_t lrow = id - (owner == 0 ? 0 : lay.shard_end[owner - 1]);
+    const uint64_t vals = peers.values[owner][(as<size_t>(lrow) * kWarp) + lane];
+    unsigned long long scales = lane == 0 ? peers.scales[owner][lrow] : 0;
+    scales = __shfl_sync(kFull, scales, 0);
+    const unsigned b = as<unsigned>(scales >> ((lane / 4) * 8)) & 255U;
+    unsigned sbits = b << 23;
+    if (b == 0)
+        sbits = 0x00400000U;
+    else if (b == 255)
+        sbits = 0x7fc00000U;
+    const float sc = __uint_as_float(sbits);
+    unsigned conv[4];
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto p = __half22float2(
+            __nv_cvt_fp8x2_to_halfraw2(as<__nv_fp8x2_storage_t>(vals >> (16U * i)), __NV_E4M3));
+        const auto bf = __float22bfloat162_rn({p.x * sc, p.y * sc});
+        conv[i] = as<unsigned>(__bfloat16_as_ushort(__low2bfloat16(bf))) |
+                  (as<unsigned>(__bfloat16_as_ushort(__high2bfloat16(bf))) << 16);
+    }
+    out[(idx * kWarp) + lane] = make_uint4(conv[0], conv[1], conv[2], conv[3]);
+}
 struct Pair {
     unsigned long long bits;
     __device__ Pair operator+(Pair r) const {
@@ -703,7 +760,7 @@ __global__ void gate(uint4* res, GateIn in, const uint16_t* imask) {
 bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post) {
     if (!ok_rows(b.rows))
         return false;
-    retained_shifted<true><<<dim3(kSlices, b.rows / kToks), kThreads, 0, b.stream>>>(
+    retained_shifted<true><<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, b.stream>>>(
         b, w, as<const bf16*>(br), as<bf16*>(post));
     check_cuda(cudaGetLastError());
     return true;
@@ -711,17 +768,22 @@ bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void*
 void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b) {
     if (ok_rows(b.rows)) {
         retained_shifted<false>
-            <<<dim3(kSlices, b.rows / kToks), kThreads, 0, b.stream>>>(b, w, nullptr, nullptr);
+            <<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, b.stream>>>(b, w, nullptr,
+                                                                                     nullptr);
         check_cuda(cudaGetLastError());
         return;
     }
-    begin_mhc(w, b.residual, b.previous, b.current, b.input, b.rows, b.stream, MhcPrecision::tf32);
+    begin_mhc(w, b.residual, b.previous, b.current, b.input, b.rows, b.stream, MhcPrecision::tf32,
+              b.scratch);
 }
 MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch branch) {
     static std::atomic<uint64_t> ready{0};
-    int dev = 0;
-    check_cuda(cudaGetDevice(&dev));
-    if (const uint64_t bit = uint64_t{1} << as<unsigned>(dev); (ready.fetch_or(bit) & bit) == 0) {
+    const int dev = w.device();
+    const bool configure = dev < 0 || dev >= 64 ||
+                           (ready.fetch_or(uint64_t{1} << as<unsigned>(dev)) &
+                            (uint64_t{1} << as<unsigned>(dev))) == 0;
+    if (configure) {
+        const DeviceGuard guard(dev);
         check_cuda(cudaFuncSetAttribute(retained_shifted<false>,
                                         cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         check_cuda(cudaFuncSetAttribute(retained_shifted<true>,
@@ -729,16 +791,16 @@ MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch branch
     }
     const bool attn = branch == MhcBranch::attention;
     const std::string p(pfx);
-    const std::string mix = p + (attn ? ".hc_attn_fn" : ".hc_ffn_fn");
-    const Matrix proj = w.at(mix + ".linear_mix.weight");
-    const Matrix sc = w.at(mix + ".scale_factor");
-    const Matrix base = w.at(mix + ".base_mix");
+    const std::string hc = p + (attn ? ".hc_attn" : ".hc_ffn");
+    const Matrix proj = w.at(hc + "_fn");
+    const Matrix sc = w.at(hc + "_scale");
+    const Matrix base = w.at(hc + "_base");
     const Matrix norm = w.at(p + (attn ? ".attn_norm.weight" : ".ffn_norm.weight"));
     if (proj.rows != hc_coefficients || proj.cols != kResW || proj.format != WeightFormat::fp32 ||
         sc.rows != 3 || sc.cols != 1 || sc.format != WeightFormat::fp32 ||
         base.rows != hc_coefficients || base.cols != 1 || base.format != WeightFormat::fp32 ||
         norm.rows != hidden_width || norm.cols != 1 || norm.format != WeightFormat::bf16)
-        throw std::invalid_argument("Invalid DeepSeek mHC tensors at " + mix);
+        throw std::invalid_argument("Invalid DeepSeek mHC tensors at " + hc);
     return {
         as<const float*>(proj.data),
         as<const float*>(sc.data),
@@ -747,9 +809,12 @@ MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch branch
     };
 }
 void begin_mhc(const MhcWeights& w, const void* res, const float* prev, float* cur, void* in,
-               int rows, cudaStream_t s, MhcPrecision prec) {
-    check_cuda(mhc_mix(res, w.projection, w.scale, w.base, cur, rows, hidden_width, rms_epsilon,
-                       kMixEps, kSink, s, prec));
+               int rows, cudaStream_t s, MhcPrecision prec, float* scratch) {
+    if (prec == MhcPrecision::tf32 && scratch != nullptr)
+        mhc_mix_tf32(w, res, cur, scratch, rows, s);
+    else
+        check_cuda(mhc_mix(res, w.projection, w.scale, w.base, cur, rows, hidden_width, rms_epsilon,
+                           kMixEps, kSink, s, prec));
     check_cuda(mhc_pre(res, prev != nullptr ? prev : cur, in, rows, hidden_width, s));
     check_cuda(rms_norm(in, w.norm, in, rows, hidden_width, rms_epsilon, s));
 }
@@ -790,6 +855,15 @@ cudaError_t engram_unpack(const uint32_t* r, int stride, EngramOffsets offs, Mat
     const int n = rows * engram_columns;
     unpack<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(r, as<unsigned>(stride), offs, sh, res,
                                                   as<uint4*>(out), as<unsigned>(n));
+    return cudaGetLastError();
+}
+cudaError_t engram_gather_p2p(const int32_t* h, const uint32_t* tm, EngramHashLayout l,
+                              EngramPeerTables peers, void* out, int rows, cudaStream_t s) {
+    if (rows <= 0)
+        return cudaSuccess;
+    const int n = rows * engram_columns;
+    gather_p2p<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(h, tm, as<unsigned>(rows), l, peers,
+                                                      as<uint4*>(out));
     return cudaGetLastError();
 }
 cudaError_t engram_gate(void* res, const Matrix& qw, const void* proj, const Matrix& kw,

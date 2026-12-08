@@ -12,7 +12,6 @@ namespace sglang::deepseek_v41 {
 namespace {
 using sz = size_t;
 using i32 = int32_t;
-constexpr std::array ret_widths{6, 12, 48, 64, 72, 96};
 constexpr i32 ret_ptok = 256, awin = attention_window, atile = attention_tile_rows,
               pmin = attention_projection_prefill_rows, pwide = attention_projection_wide_rows;
 template <class T, class U> constexpr T as(U x) noexcept {
@@ -89,6 +88,9 @@ sz tile_scratch_bytes(const TargetAttention& s) noexcept {
         index_workspace(rows, vis, true),
         sparse_attention_workspace(leg, std::min(max_index_topk, vis)),
         sparse_attention_workspace(rows, 0),
+        s.retained_workspace_rows > 0
+            ? retained_sparse_workspace(std::min(rows, s.retained_workspace_rows))
+            : sz{0},
     });
 }
 sz plan_bytes(const AttentionPlan& p) noexcept {
@@ -235,8 +237,7 @@ void plan_fused_ratio(const TargetAttention& s, FusedPrefillRun& run, int r, Fus
         run.compact[r] = true;
 }
 void plan_fused_prefill(TargetAttention& s, FusedPlanCap cap) {
-    const bool sole = s.plan.lanes.size() == 1;
-    if (!sole && cap.slim == 0)
+    if (s.plan.lanes.size() > 1 && cap.slim == 0)
         return;
     i32 off = 0;
     for (const auto& lane : s.plan.lanes) {
@@ -244,9 +245,9 @@ void plan_fused_prefill(TargetAttention& s, FusedPlanCap cap) {
         const auto end = off + req.end - req.begin;
         FusedPrefillRun run{off, end, {}, 0, {}};
         off = end;
-        if (!req.prefill || req.end - std::max(req.begin, req.prefix_hit) < pmin)
+        if (!req.prefill || req.end - std::max(req.begin, req.prefix_hit) < awin)
             continue;
-        for (int r = sole ? 0 : 1; r < 2; ++r)
+        for (int r = 0; r < 2; ++r)
             plan_fused_ratio(s, run, r, cap);
         if (run.kv_rows[0] != 0 || run.kv_rows[1] != 0 || run.compact[0] || run.compact[1])
             s.plan.fused_prefill_runs.push_back(run);
@@ -276,6 +277,9 @@ void reserve_attention_buffers(TargetAttention& s) {
     const auto pr = s.plan.pairs.host.empty() && s.plan.tail_sources.host.empty() ? 0 : fr;
     const auto tb = s.plan.tail_sources.host.size() * head_width * 4;
     const auto ot = std::min(rows, as<sz>(s.output_projection_tile_rows(s.plan.rows(), 0)));
+    const bool wide_on = s.wide_projection.enabled(s.plan.rows());
+    const auto pp = wide_on ? std::min(pt, as<sz>(wide_projection_min_rows)) : pt;
+    const auto oa = wide_on ? std::min(ot, as<sz>(wide_projection_min_rows)) : ot;
     constexpr auto aw = as<sz>(query_heads) * head_width;
     constexpr auto ow = as<sz>(output_groups) * output_rank;
     auto& w = s.work;
@@ -283,11 +287,11 @@ void reserve_attention_buffers(TargetAttention& s) {
     res(w.window, rows * swa_row_bytes);
     res(w.staged_window, s.plan.window_sources.host.size() * target_layers * swa_row_bytes);
     res(w.query_a, pt * query_rank * bf16_bytes);
-    res(w.query_b, (s.wide_projection.enabled(s.plan.rows()) ? pt : tile) * aw * bf16_bytes);
-    res(w.projection_packed, pt * hidden_width), res(w.projection_scales, pt * (hidden_width / 32));
+    res(w.query_b, (wide_on ? pt : tile) * aw * bf16_bytes);
+    res(w.projection_packed, pp * hidden_width), res(w.projection_scales, pp * (hidden_width / 32));
     res(w.attended, std::max(rows * head_width * bf16_bytes, ot * aw));
-    res(w.attended_scales, ot * (aw / 32)), res(w.output_a, ot * ow);
-    res(w.output_a_scales, ot * (ow / 32)), res(w.rotary_rows[0], rows * rotary_width * 4);
+    res(w.attended_scales, ot * (aw / 32)), res(w.output_a, oa * ow);
+    res(w.output_a_scales, oa * (ow / 32)), res(w.rotary_rows[0], rows * rotary_width * 4);
     res(w.rotary_rows[1], rows * rotary_width * 4), res(w.latent, fr * head_width * bf16_bytes);
     res(w.compressor_values, fr * head_width * 4), res(w.pair_gates, pr * head_width * 4);
     res(w.index_vectors, std::max(fr, tile * index_heads) * index_width * bf16_bytes);
@@ -517,17 +521,8 @@ void TargetAttention::reserve_workspace(i32 rows, cudaStream_t stream) {
         wide_projection.reserve(), wide_projection.prepare(wide_weights, stream);
 }
 void TargetAttention::reserve_retained_decode(i32 graph_rows) {
-    sz bytes = 0;
-    for (const auto r : ret_widths) {
-        if (r > graph_rows)
-            break;
-        if (supports_retained_decode(r)) {
-            const auto req = retained_sparse_workspace(r);
-            if (req == 0)
-                throw std::runtime_error("Zero retained sparse attention workspace");
-            bytes = std::max(bytes, req);
-        }
-    }
+    const sz bytes =
+        supports_retained_decode(graph_rows) ? retained_sparse_workspace(graph_rows) : sz{0};
     if (bytes != 0)
         tile_scratch.reserve(device, bytes),
             retained_workspace_rows = std::max(retained_workspace_rows, graph_rows);
@@ -606,9 +601,11 @@ void TargetAttention::commit(std::span<const i32> ends, cudaStream_t stream) {
     ws.upload(device, stream), wd.upload(device, stream), ts.upload(device, stream),
         td.upload(device, stream);
     if (!ws.host.empty())
-        for (i32 l = 0; l < target_layers; ++l)
-            check_cuda(copy_cache_rows(staged_window_at(l), ws.data(), wd.data(), ring_at(l),
-                                       as<i32>(ws.host.size()), swa_row_bytes, stream));
+        check_cuda(
+            copy_cache_rows_layers(work.staged_window.data(), ws.data(), wd.data(), ring.data(),
+                                   as<i32>(ws.host.size()), swa_row_bytes, target_layers,
+                                   as<int64_t>(plan.window_sources.host.size()) * swa_row_bytes,
+                                   as<int64_t>(cursors.size()) * awin * swa_row_bytes, stream));
     if (!ts.host.empty()) {
         const auto n = as<i32>(ts.host.size());
         for (sz o = 0; o + 1 < owners.size(); ++o)
@@ -669,19 +666,15 @@ uint64_t TargetAttention::graph_generation() const noexcept {
 }
 bool TargetAttention::supports_retained_decode(i32 rows) const noexcept {
     return retained_decode && page_capacity > 0 &&
-           page_capacity <= std::numeric_limits<i32>::max() / ret_ptok &&
-           std::ranges::binary_search(ret_widths, rows);
+           page_capacity <= std::numeric_limits<i32>::max() / ret_ptok && rows > 0 && rows <= 144 &&
+           cursors.size() <= 24;
 }
 bool TargetAttention::can_replay_retained_decode(
     i32 rows, sz active_rows, std::span<const AttentionLane> lanes) const noexcept {
-    constexpr i32 v = 6;
-    const bool narrow = rows <= 12;
     return active_rows != 0 && std::cmp_less_equal(active_rows, rows) &&
-           (!narrow || std::cmp_equal(active_rows, rows)) && active_rows == lanes.size() * v &&
-           supports_retained_decode(rows) && std::ranges::all_of(lanes, [narrow](const auto& l) {
-               return !l.prefill && l.end - l.begin == v && l.begin > 0 &&
-                      l.begin >= l.prefix_hit &&
-                      (!narrow || (l.begin - l.swa_floor >= 57 && (l.begin + 1) / 2 >= 58));
+           supports_retained_decode(rows) && std::ranges::all_of(lanes, [](const auto& l) {
+               return !l.prefill && l.end - l.begin >= 1 && l.end - l.begin <= 6 && l.begin > 0 &&
+                      l.begin >= l.prefix_hit;
            });
 }
 }

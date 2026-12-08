@@ -5,9 +5,9 @@ namespace sglang::deepseek_v41 {
 inline constexpr int32_t attention_window = 128, query_heads = 64, query_rank = 1280,
                          output_groups = 8, output_rank = 1024, index_heads = 32, rotary_width = 64,
                          attention_tile_rows = 256, prefill_projection_min_rows = 17,
-                         attention_projection_prefill_rows = 4096,
-                         attention_projection_wide_rows = 1024, wide_projection_threshold = 4096,
-                         wide_projection_tile = 1024, wide_projection_min_rows = 512;
+                         attention_projection_prefill_rows = 512,
+                         attention_projection_wide_rows = 2048, wide_projection_threshold = 512,
+                         wide_projection_tile = 2048, wide_projection_min_rows = 512;
 inline constexpr size_t bf16_bytes = 2;
 inline constexpr std::array<int32_t, 4> kv_owner_layers = {2, 8, 14, 20};
 inline constexpr int32_t candidate_layer = kv_owner_layers.back();
@@ -27,7 +27,9 @@ struct WideAttentionProjection {
     void prepare(std::span<WideAttentionWeights> w, cudaStream_t s);
     void reserve();
     void project(Matrix w, const WideProjectionBatch& b) const;
-    bool try_project_packed_output(Matrix w, const uint8_t* sc, const WideProjectionBatch& b) const;
+    bool try_project_1sm(Matrix w, const WideProjectionBatch& b) const;
+    bool try_project_output_1sm(const WideAttentionWeights& w, const uint8_t* sc,
+                                const WideProjectionBatch& b) const;
     void project_output(const WideAttentionWeights& w, const uint8_t* sc,
                         const WideProjectionBatch& b) const;
     size_t device_bytes() const noexcept;

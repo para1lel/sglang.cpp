@@ -92,7 +92,20 @@ struct DraftModelState {
             h[i] =
                 static_cast<float>(std::pow(10000.0, -2.0 * static_cast<double>(i) / rotary_width));
         ck(cudaMemcpy(freqs.data(), h.data(), sizeof(h), cudaMemcpyHostToDevice));
+        ck(cudaEventCreateWithFlags(&prop_done, cudaEventDisableTiming));
     }
+    ~DraftModelState() {
+        if (prop_done != nullptr) {
+            int prev = -1;
+            if (cudaGetDevice(&prev) == cudaSuccess && cudaSetDevice(dev) == cudaSuccess)
+                static_cast<void>(cudaEventDestroy(prop_done)),
+                    static_cast<void>(cudaSetDevice(prev));
+        }
+    }
+    DraftModelState(const DraftModelState&) = delete;
+    DraftModelState& operator=(const DraftModelState&) = delete;
+    DraftModelState(DraftModelState&&) = delete;
+    DraftModelState& operator=(DraftModelState&&) = delete;
     void reserve_ctx(size_t n) {
         constexpr size_t jw = sz(kLayers) * hidden_width;
         cj.reserve(dev, n * jw * 2), cp.reserve(dev, n * hidden_width * 2);
@@ -120,10 +133,25 @@ struct DraftModelState {
     void record_block(std::span<const DraftContext> list, size_t total) {
         reserve_ctx(std::max(size_t{draft_window}, total));
         size_t off = 0;
-        for (const auto& it : list)
-            ck(draft_context_inputs(it, ptr<uint16_t>(cj) + (off * kLayers * hidden_width),
-                                    ptr<int32_t>(cpos) + off, ptr<int64_t>(cslot) + off, stream)),
-                off += it.count;
+        for (size_t i = 0; i < list.size();) {
+            DraftContextBatch batch{};
+            const size_t base = off;
+            while (i < list.size() && batch.lanes < 24) {
+                const auto& it = list[i++];
+                if (it.count == 0)
+                    continue;
+                batch.items[batch.lanes++] = {
+                    it.taps, it.lane, it.first, it.count, batch.total_rows,
+                };
+                batch.total_rows += it.count;
+            }
+            if (batch.total_rows > 0) {
+                ck(draft_context_inputs_batch(
+                    batch, ptr<uint16_t>(cj) + (base * kLayers * hidden_width),
+                    ptr<int32_t>(cpos) + base, ptr<int64_t>(cslot) + base, stream));
+                off += static_cast<size_t>(batch.total_rows);
+            }
+        }
         const auto n = i32(total);
         auto* const p = ptr<uint8_t>(cq);
         auto* const ks = p + (total * hidden_width);
@@ -218,12 +246,9 @@ struct DraftModelState {
         const auto& wb = st.wo_b;
         const bool mxfp8 = wb.format == WeightFormat::mxfp8 && wb.rows == hidden_width &&
                            wb.cols == draft_output_width;
-        if (mxfp8 && (rows == kBlk || rows == 40 || rows == 80))
+        if (mxfp8)
             ck(linear_prefill_mxfp8(w_go.data(), wb, w_out.data(), rows, op,
                                     op + (sz(rows) * draft_output_width), stream));
-        else if (mxfp8 && rows >= 45 && rows <= 75)
-            ck(dspark_output_mxfp8(w_go.data(), wb, w_out.data(), rows, w_q.data(), w_q.size(),
-                                   stream));
         else
             ck(linear(w_go.data(), wb, w_out.data(), rows, Scalar::bf16, Scalar::bf16, stream));
         finish_mhc(w_out.data(), w_res.data(), ptr<float>(w_mix), rows, stream);
@@ -258,6 +283,7 @@ struct DraftModelState {
                                  (e - b) * rb, kBlk, cudaMemcpyDeviceToHost, stream));
         }
         copy_d2h(prop_ids.buf.get(), sz(rows) * 4, w_pr.data(), stream);
+        ck(cudaEventRecord(prop_done, stream));
     }
     void submit_layer(int32_t l) {
         if (l == 0)
@@ -335,6 +361,51 @@ struct DraftModelState {
         }
         rows = saved;
     }
+    struct FusedPropKey {
+        int32_t rank, lanes;
+    };
+    DecodeGraph* get_fused_prop(FusedPropKey k) {
+        const int32_t rank = k.rank;
+        const int32_t n = k.lanes;
+        const DeviceGuard guard(dev);
+        if (n > 0)
+            reserve_ffn_gate({&stages.front().ffn, ffn, dev, stream, n * kBlk, nullptr, nullptr});
+        if (fused_logits != ffn->logits.data()) {
+            fused_prop = {};
+            fused_logits = ffn->logits.data();
+        }
+        auto& slot = fused_prop.at(sz(n));
+        if (slot != nullptr)
+            return slot.get();
+        const int32_t cap_rows = n * kBlk;
+        for (int32_t l = 0; l < kLayers; ++l)
+            mega_ffn->prepare_capture(
+                l, rank,
+                FfnRank(&stages[l].ffn, ffn, dev, stream, cap_rows, w_in.data(), w_out.data()),
+                MegaMoePass::draft);
+        auto g = std::make_unique<DecodeGraph>(dev, stream);
+        const auto saved = rows;
+        rows = cap_rows;
+        const bool ok = g->capture([&] {
+            for (int32_t l = 0; l < kLayers; ++l) {
+                if (n > 0)
+                    submit_layer(l);
+                mega_ffn->enqueue_rank_capture(
+                    l, rank,
+                    FfnRank(&stages[l].ffn, ffn, dev, stream, cap_rows, w_in.data(), w_out.data()),
+                    MegaMoePass::draft);
+            }
+            if (n > 0) {
+                submit_head();
+                ck(draft_sample_bucket(sample_batch(nullptr), n, stream));
+            }
+        });
+        rows = saved;
+        if (!ok)
+            return nullptr;
+        slot = std::move(g);
+        return slot.get();
+    }
     bool prepare_upload(std::span<const DraftRequest> req, bool cuda_graphs) {
         const DeviceGuard guard(dev);
         prepare(req), use_graphs = cuda_graphs && active_lanes.data() != nullptr;
@@ -351,7 +422,7 @@ struct DraftModelState {
         if (rows <= 0)
             return result;
         const DeviceGuard guard(dev);
-        ck(cudaStreamSynchronize(stream));
+        ck(cudaEventSynchronize(prop_done));
         const int32_t n = rows / kBlk;
         for (int32_t k = 0; k < kBlk; ++k)
             for (int32_t i = 0; i < n; ++i) {
@@ -362,8 +433,47 @@ struct DraftModelState {
             }
         return result;
     }
+    static bool try_launch_fused_propose(const std::array<DraftModel*, dep_ranks>& ranks) {
+        std::array<DecodeGraph*, dep_ranks> fused{};
+        for (size_t r = 0; r < dep_ranks; ++r) {
+            auto& s = *ranks[r]->state_;
+            const int32_t n = s.rows / kBlk;
+            if (!s.use_graphs || n > lane_limit || s.rows != n * kBlk)
+                return false;
+            fused[r] = s.get_fused_prop({i32(r), n});
+            if (fused[r] == nullptr)
+                return false;
+        }
+        const auto* const mm = ranks.front()->state_->mega_ffn;
+        for (size_t r = 0; r < dep_ranks; ++r)
+            mm->set_req_rows(i32(r), ranks[r]->state_->stream, ranks[r]->state_->rows);
+        for (size_t r = 0; r < dep_ranks; ++r)
+            fused[r]->launch();
+        for (const auto* d : ranks) {
+            const auto& s = *d->state_;
+            if (s.rows > 0) {
+                const DeviceGuard guard(s.dev);
+                s.read_proposals();
+            }
+        }
+        return true;
+    }
+    static void finish_eager_propose(const std::array<DraftModel*, dep_ranks>& ranks) {
+        for (const auto* d : ranks) {
+            const auto& s = *d->state_;
+            const DeviceGuard guard(s.dev);
+            if (s.rows <= 0)
+                continue;
+            if (!s.launch_prop(kHead))
+                s.submit_head();
+            if (!s.launch_prop(kSample))
+                ck(draft_sample_bucket(s.sample_batch(nullptr), s.rows / kBlk, s.stream));
+            s.read_proposals();
+        }
+    }
     int32_t dev;
     cudaStream_t stream;
+    cudaEvent_t prop_done = nullptr;
     FfnWorkspace* ffn;
     const MegaMoeWorkspace* mega_ffn = nullptr;
     Matrix embed, head, main_proj, main_norm, head_norm, mk_embed, mk_head;
@@ -385,6 +495,8 @@ struct DraftModelState {
     int32_t rows = 0, host_active = 0;
     VerificationGeometry host_geom{};
     std::array<DraftGraphBucket, kBkt> buckets{};
+    const void* fused_logits = nullptr;
+    std::array<std::unique_ptr<DecodeGraph>, lane_limit + 1> fused_prop{};
     bool use_graphs = false;
 };
 DraftModel::DraftModel(const RankWeights& w, DraftPlacement pl, cudaStream_t s, FfnWorkspace& ffn) {
@@ -453,14 +565,18 @@ void DraftModel::bind_ffn(MegaMoeWorkspace& ws, const std::array<DraftModel*, de
         ws.bind(l, pk, devs, MegaMoePass::draft);
     }
 }
-std::array<std::vector<DraftTokens>, dep_ranks>
-DraftModel::propose_wave(const std::array<DraftModel*, dep_ranks>& ranks,
-                         const std::array<std::span<const DraftRequest>, dep_ranks>& reqs,
-                         bool cuda_graphs) {
+void DraftModel::launch_propose_wave(
+    const std::array<DraftModel*, dep_ranks>& ranks,
+    const std::array<std::span<const DraftRequest>, dep_ranks>& reqs, bool cuda_graphs) {
     bool active = false;
     for (size_t r = 0; r < dep_ranks; ++r)
         active |= ranks[r]->state_->prepare_upload(reqs[r], cuda_graphs);
-    for (int32_t l = 0; active && l < kLayers; ++l) {
+    if (!active)
+        return;
+    if (cuda_graphs && ranks.front()->state_->mega_ffn != nullptr &&
+        DraftModelState::try_launch_fused_propose(ranks))
+        return;
+    for (int32_t l = 0; l < kLayers; ++l) {
         std::array<FfnRank, dep_ranks> subs{};
         for (size_t r = 0; r < dep_ranks; ++r) {
             auto& s = *ranks[r]->state_;
@@ -472,21 +588,21 @@ DraftModel::propose_wave(const std::array<DraftModel*, dep_ranks>& ranks,
         }
         ranks.front()->state_->mega_ffn->forward(l, subs, MegaMoePass::draft);
     }
-    for (const auto* d : ranks) {
-        const auto& s = *d->state_;
-        const DeviceGuard guard(s.dev);
-        if (s.rows > 0) {
-            if (!s.launch_prop(kHead))
-                s.submit_head();
-            if (!s.launch_prop(kSample))
-                ck(draft_sample_bucket(s.sample_batch(nullptr), s.rows / kBlk, s.stream));
-            s.read_proposals();
-        }
-    }
+    DraftModelState::finish_eager_propose(ranks);
+}
+std::array<std::vector<DraftTokens>, dep_ranks>
+DraftModel::finish_propose_wave(const std::array<DraftModel*, dep_ranks>& ranks) {
     std::array<std::vector<DraftTokens>, dep_ranks> out;
     for (size_t r = 0; r < dep_ranks; ++r)
         out[r] = ranks[r]->state_->collect_proposals();
     return out;
+}
+std::array<std::vector<DraftTokens>, dep_ranks>
+DraftModel::propose_wave(const std::array<DraftModel*, dep_ranks>& ranks,
+                         const std::array<std::span<const DraftRequest>, dep_ranks>& reqs,
+                         bool cuda_graphs) {
+    launch_propose_wave(ranks, reqs, cuda_graphs);
+    return finish_propose_wave(ranks);
 }
 DraftCommit DraftModel::verify(size_t row, std::span<const float> target_rows,
                                DraftRandom& random) const {

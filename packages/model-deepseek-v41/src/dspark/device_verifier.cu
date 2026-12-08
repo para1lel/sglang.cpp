@@ -1,6 +1,5 @@
 #include "sglang/model_deepseek_v41/attention.h"
 #include <cub/block/block_reduce.cuh>
-#include <cub/block/block_scan.cuh>
 #include <cuda/functional>
 #include <math_constants.h>
 #include <algorithm>
@@ -10,11 +9,8 @@
 namespace sglang::deepseek_v41 {
 namespace {
 constexpr int32_t threads = 256;
-constexpr int32_t partitions = (vocabulary + threads - 1) / threads;
 using FloatRed = cub::BlockReduce<float, threads>;
 using MassRed = cub::BlockReduce<double, threads>;
-using TokRed = cub::BlockReduce<int32_t, threads>;
-using MassScan = cub::BlockScan<double, threads>;
 std::vector<double> normalize_host(std::span<const float> logits) {
     const float mx = *std::max_element(logits.begin(), logits.end());
     std::vector<double> probs(logits.size());
@@ -74,22 +70,33 @@ __global__ void normalize_rows(const DeviceVerification w) {
         FloatRed::TempStorage f;
         MassRed::TempStorage d;
     } sc;
-    __shared__ double smx;
+    __shared__ float smx;
+    constexpr int32_t v4 = vocabulary / 4;
+    auto* t4 = reinterpret_cast<float4*>(t);
+    const auto* p4 = p != nullptr ? reinterpret_cast<const float4*>(p) : nullptr;
     float mx = -CUDART_INF_F;
-    for (auto tok = static_cast<int32_t>(threadIdx.x); tok < vocabulary; tok += threads)
-        mx = fmaxf(mx, t[tok]);
+    for (auto i = static_cast<int32_t>(threadIdx.x); i < v4; i += threads) {
+        const float4 tv = t4[i];
+        mx = fmaxf(mx, fmaxf(fmaxf(tv.x, tv.y), fmaxf(tv.z, tv.w)));
+    }
     const float rmx = FloatRed(sc.f).Reduce(mx, cuda::maximum<>{});
     if (threadIdx.x == 0)
-        smx = static_cast<double>(rmx);
+        smx = rmx;
     __syncthreads();
+    const float m = smx;
     double sum = 0.0;
     double dsum = 0.0;
-    for (auto tok = static_cast<int32_t>(threadIdx.x); tok < vocabulary; tok += threads) {
-        const auto wt = static_cast<float>(exp(static_cast<double>(t[tok]) - smx));
-        t[tok] = wt;
-        sum += wt;
-        if (p != nullptr)
-            dsum += p[tok];
+    for (auto i = static_cast<int32_t>(threadIdx.x); i < v4; i += threads) {
+        const float4 tv = t4[i];
+        const float4 wv{expf(tv.x - m), expf(tv.y - m), expf(tv.z - m), expf(tv.w - m)};
+        t4[i] = wv;
+        sum += static_cast<double>(wv.x) + static_cast<double>(wv.y) + static_cast<double>(wv.z) +
+               static_cast<double>(wv.w);
+        if (p4 != nullptr) {
+            const float4 pv = p4[i];
+            dsum += static_cast<double>(pv.x) + static_cast<double>(pv.y) +
+                    static_cast<double>(pv.z) + static_cast<double>(pv.w);
+        }
     }
     const double mass = MassRed(sc.d).Sum(sum);
     __syncthreads();
@@ -147,9 +154,26 @@ __global__ void evaluate_prefix(const DeviceVerification w) {
         rows[len].proposal_inverse_mass,
         prefix,
     };
+    constexpr int32_t v4 = vocabulary / 4;
+    const auto* t4 = reinterpret_cast<const float4*>(d.target);
+    const auto* p4 = reinterpret_cast<const float4*>(d.proposal);
     double sub = 0.0;
-    for (int32_t tok = tid; tok < vocabulary; tok += threads)
-        sub += residual(d, tok);
+    for (int32_t i = tid; i < v4; i += threads) {
+        const float4 tv = t4[i];
+        const float4 pv = p4[i];
+        sub += fmax(__dsub_rn(__dmul_rn(d.prefix, static_cast<double>(tv.x) * d.t_inv),
+                              static_cast<double>(pv.x) * d.p_inv),
+                    0.0) +
+               fmax(__dsub_rn(__dmul_rn(d.prefix, static_cast<double>(tv.y) * d.t_inv),
+                              static_cast<double>(pv.y) * d.p_inv),
+                    0.0) +
+               fmax(__dsub_rn(__dmul_rn(d.prefix, static_cast<double>(tv.z) * d.t_inv),
+                              static_cast<double>(pv.z) * d.p_inv),
+                    0.0) +
+               fmax(__dsub_rn(__dmul_rn(d.prefix, static_cast<double>(tv.w) * d.t_inv),
+                              static_cast<double>(pv.w) * d.p_inv),
+                    0.0);
+    }
     const double mass = MassRed(sc).Sum(sub);
     if (tid == 0) {
         const double denom = mass + (1.0 - prefix);
@@ -170,17 +194,38 @@ template <typename Row> __device__ int32_t accepted_steps(const Row* rows) {
 __device__ double token_weight(const ResidualDist& d, int32_t tok) {
     return d.proposal != nullptr ? residual(d, tok) : d.target[tok];
 }
+template <int Warps>
+__device__ void pick_winning_warp(const double (&wsum)[Warps], double u, int32_t& win_warp,
+                                  double& win_rem) {
+    double mass = 0.0;
+    for (const double ws : wsum)
+        mass += ws;
+    const double thresh = fmin(u * mass, nextafter(mass, 0.0));
+    double cum = 0.0;
+    int32_t best = -1;
+    double rem = 0.0;
+    for (int i = 0; i < Warps; ++i) {
+        const double prev = cum;
+        cum += wsum[i];
+        if (wsum[i] > 0.0) {
+            best = i, rem = fmin(thresh - prev, nextafter(wsum[i], 0.0));
+            if (thresh < cum)
+                break;
+        }
+    }
+    win_warp = best, win_rem = fmax(rem, 0.0);
+}
 __global__ __launch_bounds__(threads) void select_token(const DeviceVerification w) {
-    const auto lane = static_cast<int32_t>(blockIdx.x);
+    constexpr int32_t kWarps = threads / 32;
+    constexpr int32_t kWarpSpan = vocabulary / kWarps;
+    const auto lane_id = static_cast<int32_t>(blockIdx.x);
     const auto tid = static_cast<int32_t>(threadIdx.x);
-    if (!active_lane(w, lane))
+    if (!active_lane(w, lane_id))
         return;
-    if (tid < 0 || tid >= threads)
-        __builtin_unreachable();
-    const auto& in = w.items[lane];
-    const auto* rows = w.rows + (static_cast<int64_t>(lane) * (draft_block_size + 1));
+    const auto& in = w.items[lane_id];
+    const auto* rows = w.rows + (static_cast<int64_t>(lane_id) * (draft_block_size + 1));
     if (tid == 0)
-        w.results[lane] = {{0, -1}, in.random};
+        w.results[lane_id] = {{0, -1}, in.random};
     const int32_t acc = accepted_steps(rows);
     if (acc < 0)
         return;
@@ -190,36 +235,51 @@ __global__ __launch_bounds__(threads) void select_token(const DeviceVerification
                          acc < draft_block_size ? prop_w(w, in.item.proposal_row, acc) : nullptr,
                          1.0 / ch.target_mass, ch.proposal_inverse_mass,
                          acc == 0 ? 1.0 : ch.prefix);
-    const int32_t first = tid * partitions;
-    const int32_t end = min(first + partitions, vocabulary);
-    __shared__ MassScan::TempStorage scan_sc;
-    __shared__ TokRed::TempStorage tok_sc;
-    __shared__ double cuts[threads];
-    __shared__ int32_t stripe;
+    const int32_t warp = tid / 32;
+    const int32_t wlane = tid % 32;
+    const int32_t first = warp * kWarpSpan;
+    const int32_t end = first + kWarpSpan;
     double sub = 0.0;
-    double cum = 0.0;
-    for (int32_t tok = first; tok < end; ++tok)
-        sub += token_weight(d, tok);
-    MassScan(scan_sc).InclusiveSum(sub, cuts[tid]);
+    for (int32_t base = first; base < end; base += 32)
+        sub += token_weight(d, base + wlane);
+    for (int off = 16; off > 0; off /= 2)
+        sub += __shfl_xor_sync(0xffffffffU, sub, off);
+    __shared__ double wsum[kWarps];
+    __shared__ double win_rem;
+    __shared__ int32_t win_warp;
+    if (wlane == 0)
+        wsum[warp] = sub;
     __syncthreads();
-    const double mass = cuts[threads - 1];
-    const double thresh = fmin(in.uniform[draft_block_size] * mass, nextafter(mass, 0.0));
-    const int32_t win =
-        TokRed(tok_sc).Reduce(sub > 0.0 && thresh < cuts[tid] ? tid : threads, cuda::minimum<>{});
     if (tid == 0)
-        stripe = win;
+        pick_winning_warp(wsum, in.uniform[draft_block_size], win_warp, win_rem);
     __syncthreads();
-    if (tid != stripe)
+    if (warp != win_warp)
         return;
-    const double loc = fmin(thresh - (tid == 0 ? 0.0 : cuts[tid - 1]), nextafter(sub, 0.0));
-    for (int32_t tok = first; tok < end; ++tok) {
-        const double wt = token_weight(d, tok);
-        cum += wt;
-        if (wt > 0.0 && cum > loc) {
-            w.results[lane] = {{acc, tok}, in.random};
+    double cum = 0.0;
+    int32_t last_pos = -1;
+    const double loc = win_rem;
+    for (int32_t base = first; base < end; base += 32) {
+        const double wt = token_weight(d, base + wlane);
+        double inc = wt;
+        for (int off = 1; off < 32; off *= 2) {
+            const double v = __shfl_up_sync(0xffffffffU, inc, off);
+            if (wlane >= off)
+                inc += v;
+        }
+        const unsigned hit =
+            __ballot_sync(0xffffffffU, static_cast<int>(wt > 0.0 && (cum + inc) > loc));
+        if (hit != 0U) {
+            if (wlane == 0)
+                w.results[lane_id] = {{acc, base + (__ffs(static_cast<int>(hit)) - 1)}, in.random};
             return;
         }
+        const unsigned pos = __ballot_sync(0xffffffffU, static_cast<int>(wt > 0.0));
+        if (pos != 0U)
+            last_pos = base + (31 - __clz(static_cast<int>(pos)));
+        cum += __shfl_sync(0xffffffffU, inc, 31);
     }
+    if (wlane == 0 && last_pos >= 0)
+        w.results[lane_id] = {{acc, last_pos}, in.random};
 }
 }
 double DraftRandom::uniform() {

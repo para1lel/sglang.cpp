@@ -20,7 +20,7 @@ inline constexpr int32_t attention_prefill = 0, attention_decode = 1, head_width
                          candidate_block_width = 8, expert_tensor_min_rows = 8,
                          expert_tile_rows = 32, compact_projection_pair_rows = 32,
                          retained_projection_pair_min_rows = 48,
-                         retained_projection_pair_max_rows = 96, qkv_projection_input_width = 5120,
+                         retained_projection_pair_max_rows = 144, qkv_projection_input_width = 5120,
                          qkv_projection_query_rank = 1280;
 struct Matrix {
     const void* data;
@@ -129,6 +129,9 @@ cudaError_t pack_global_nvfp4(const void* in, const float* fq, const int32_t* po
                               const int64_t* sl, uint8_t* out, int32_t n, cudaStream_t s);
 cudaError_t copy_cache_rows(const void* src, const int32_t* sr, const int64_t* dr, void* dst,
                             int32_t n, int32_t rb, cudaStream_t s);
+cudaError_t copy_cache_rows_layers(const void* src, const int32_t* sr, const int64_t* dr, void* dst,
+                                   int32_t n, int32_t rb, int32_t layers, int64_t src_layer_bytes,
+                                   int64_t dst_layer_bytes, cudaStream_t s);
 cudaError_t compress_pairs(const float* p, const float* g, const float* sv, const float* svg,
                            const PairEmission* e, const void* nm, void* lat, int32_t n, float eps,
                            cudaStream_t s);

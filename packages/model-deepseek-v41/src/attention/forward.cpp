@@ -165,7 +165,7 @@ void append_cache(TargetAttention& s, int32_t oid, const void* in, cudaStream_t 
         return;
     void* key = s.work.index_vectors.data();
     const auto* f = s.frequencies(oid);
-    ck(linear(lat, w.index_key, key, n, Scalar::bf16, Scalar::bf16, st));
+    ck(project_mxfp8(s, lat, w.index_key, key, n, st));
     ck(rms_norm(key, w.index_norm, key, n, index_width, rms_epsilon, st));
     ck(rope(key, f, em.positions.data(), n, 1, index_width, rotary_width, false, st));
     ck(pack(key, em.slots.data(), o.keys.bytes(), n,
@@ -193,7 +193,7 @@ void select_records(TargetAttention& s, const AttLayer& att, const AttTile& b, c
     void* q = s.work.index_vectors.data();
     auto* hw = s.work.index_weights.bytes();
     auto* qs = s.work.index_queries.bytes();
-    ck(s.plan.rows() >= 128
+    ck(s.plan.rows() >= kMinP
            ? project_mxfp8(s, b.qrank, w.index_query, q, b.count, st)
            : linear(b.qrank, w.index_query, q, b.count, Scalar::bf16, Scalar::bf16, st));
     ck(rope(q, s.frequencies(att.owner), qb.positions.data() + b.row, b.count, index_heads,
@@ -277,14 +277,14 @@ void project_output_tile(const TargetAttention& s, int32_t layer, const WideProj
         s.wide_projection.project_output(s.wide_weights[layer], sc, b);
         return;
     }
+    if (s.wide_projection.try_project_output_1sm(s.wide_weights[layer], sc, b))
+        return;
     const auto& w = s.layers[layer];
     auto* proj = s.work.output_a.bytes();
     auto* psc = s.work.output_a_scales.bytes();
     ck(grouped_linear_mxfp8(as<const uint8_t*>(b.input), sc, w.output_a, proj, psc, b.rows,
                             output_groups, b.stream));
-    if (!s.wide_projection.try_project_packed_output(s.wide_weights[layer].output_b, psc,
-                                                     {proj, b.output, b.rows, b.stream}))
-        ck(linear_mxfp8(proj, psc, w.output_b, b.output, b.rows, b.stream));
+    ck(linear_mxfp8(proj, psc, w.output_b, b.output, b.rows, b.stream));
 }
 void dispatch_attention_run(TargetAttention& s, const AttLayer& att, const AttTile& b,
                             const FusedPrefillRun* bank, int r, bool fast, bool compact,
@@ -314,13 +314,20 @@ void dispatch_attention_run(TargetAttention& s, const AttLayer& att, const AttTi
     }
     if (b.retained && (row != 0 || rn != wave.rows()))
         throw std::logic_error("Retained target attention requires a single decode tile");
+    const auto& sp_host = wave.spans[r].host;
+    const bool slice_ret =
+        b.retained ||
+        (!s.padded_decode && s.supports_retained_decode(rn) && rn <= s.retained_workspace_rows &&
+         std::ranges::all_of(std::span(sp_host).subspan(row, rn), [](const auto& sp) {
+             return sp.attention_phase == attention_decode && sp.swa_end > sp.swa_first;
+         }));
     const SparseAttentionPlan launch{cache, rn, att.top_k, sc};
-    ck(b.retained ? retained_sparse_attention(RetainedBatch(rq, s.layers[att.layer].sink, spans,
-                                                            sel, rr, pk, launch, s.page_capacity,
-                                                            s.tile_scratch.data()),
-                                              st)
-                  : sparse_attention_mxfp8(rq, s.layers[att.layer].sink, spans, sel, rr, pk, launch,
-                                           s.tile_scratch.data(), st));
+    ck(slice_ret ? retained_sparse_attention(RetainedBatch(rq, s.layers[att.layer].sink, spans, sel,
+                                                           rr, pk, launch, s.page_capacity,
+                                                           s.tile_scratch.data()),
+                                             st)
+                 : sparse_attention_mxfp8(rq, s.layers[att.layer].sink, spans, sel, rr, pk, launch,
+                                          s.tile_scratch.data(), st));
 }
 void prepare_tile_queries(TargetAttention& s, const AttLayer& att, const AttTile& b,
                           cudaStream_t st) {
@@ -340,7 +347,8 @@ void prepare_tile_queries(TargetAttention& s, const AttLayer& att, const AttTile
     if (b.count >= 192 && b.count <= kTile &&
         s.queries(att.layer).rows() < wide_projection_threshold && s.wide_projection.prepared())
         s.wide_projection.project(s.wide_weights[att.layer].query_b, {b.qrank, q, b.count, st});
-    else
+    else if (!s.wide_projection.try_project_1sm(s.wide_weights[att.layer].query_b,
+                                                {b.qrank, q, b.count, st}))
         ck(project_mxfp8(s, b.qrank, s.layers[att.layer].query_b, q, b.count, st));
 }
 struct SliceDec {
@@ -352,9 +360,9 @@ struct SlicePos {
     int32_t row, lim;
 };
 SliceDec decide_slice(const TargetAttention& s, const SparsePrefillRun* rp,
-                      const FusedPrefillRun* bp, SlicePos pos) {
+                      const FusedPrefillRun* bp, SlicePos pos, bool has_top_k) {
     int32_t rn = rp != nullptr ? std::min(pos.lim, rp->end - pos.row) : pos.lim;
-    const bool wide = rp != nullptr && rp->wide;
+    const bool wide = has_top_k && rp != nullptr && rp->wide;
     const bool banked = wide && bp != nullptr && pos.row >= bp->begin;
     const bool fast = banked && !bp->compact[pos.ratio] && fast_prefill_fits(s, *bp, rn);
     const bool compact = (banked && !fast) || (wide && !banked && s.compact_prefill_ready);
@@ -376,8 +384,7 @@ void attend_and_project(TargetAttention& s, const AttLayer& att, const AttTile& 
     auto* obase = as<uint8_t*>(b.output) - (sz(b.row) * hidden_width * bf16_bytes);
     const auto& runs = wave.sparse_prefill_runs;
     const auto& fruns = wave.fused_prefill_runs;
-    auto run = att.top_k == 0 ? runs.end()
-                              : std::ranges::upper_bound(runs, b.row, {}, &SparsePrefillRun::end);
+    auto run = std::ranges::upper_bound(runs, b.row, {}, &SparsePrefillRun::end);
     auto bank = att.top_k == 0 ? fruns.end()
                                : std::ranges::upper_bound(fruns, b.row, {}, &FusedPrefillRun::end);
     for (int32_t i = 0; i < b.count;) {
@@ -389,8 +396,8 @@ void attend_and_project(TargetAttention& s, const AttLayer& att, const AttTile& 
             ++bank;
         const auto* rp = run != runs.end() ? &*run : nullptr;
         const auto* bp = bank != fruns.end() ? &*bank : nullptr;
-        const auto [rn, fast, compact] =
-            decide_slice(s, rp, bp, {ratio, row, std::min(b.count - i, otile - brow)});
+        const auto [rn, fast, compact] = decide_slice(
+            s, rp, bp, {ratio, row, std::min(b.count - i, otile - brow)}, att.top_k != 0);
         dispatch_attention_run(s, att, b, bp, ratio, fast, compact, row, rn,
                                query + (sz(i) * kW * bf16_bytes), rot + (sz(row) * rotary_width),
                                {ab + (sz(brow) * kW), sc + (sz(brow) * (kW / 32))}, st);
@@ -466,7 +473,7 @@ void TargetAttention::forward_layer(int32_t layer, ForwardIO io, cudaStream_t st
     const auto owner = cache_owner(layer);
     const auto top_k =
         owner < 0 ? 0 : std::min(max_index_topk, b.max_visible[cache_ratio(owner) - 1]);
-    const bool retained = ret_flag && owner >= 0;
+    const bool retained = ret_flag;
     const bool write_win = layer != candidate_layer || upper.rows() == 0;
     const bool ret_pair = padded_decode && rows >= retained_projection_pair_min_rows &&
                           rows <= retained_projection_pair_max_rows;
@@ -474,7 +481,7 @@ void TargetAttention::forward_layer(int32_t layer, ForwardIO io, cudaStream_t st
         write_win && !tiles.compact && (rows <= compact_projection_pair_rows || ret_pair) &&
         (rows >= kMinP || plan.rows() < kMinP) && w.query_a.format == WeightFormat::mxfp8 &&
         w.window_kv.format == WeightFormat::mxfp8;
-    if (retained && (!padded_decode || rows > retained_workspace_rows || top_k != max_index_topk))
+    if (retained && (rows > retained_workspace_rows || top_k > max_index_topk))
         throw std::logic_error("Invalid retained target attention decode plan or workspace");
     if (write_win) {
         build_window(*this, layer, b, io.input, st, joined ? work.query_a.bytes() : nullptr);

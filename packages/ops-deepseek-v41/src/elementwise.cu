@@ -208,6 +208,22 @@ __global__ void copy_rows_k(const u32* src, const i32t* sr, const i64t* dr, u32*
         for (auto w = i32(threadIdx.x); w < words; w += kT)
             dst[(d * words) + w] = src[(i64(s) * words) + w];
 }
+struct LayerStrides {
+    i64t src, dst;
+};
+__global__ void copy_rows_layers_k(const u32* src, const i32t* sr, const i64t* dr, u32* dst,
+                                   i32t words, LayerStrides ls) {
+    const auto row = i32(blockIdx.x);
+    const auto layer = i64(blockIdx.y);
+    const i32t s = sr != nullptr ? sr[row] : row;
+    const i64t d = dr != nullptr ? dr[row] : row;
+    if (s >= 0 && d >= 0) {
+        const u32* sp = src + (layer * ls.src) + (i64(s) * words);
+        u32* dp = dst + (layer * ls.dst) + (d * words);
+        for (auto w = i32(threadIdx.x); w < words; w += kT)
+            dp[w] = sp[w];
+    }
+}
 __global__ void compress_k(CompA a) {
     __shared__ float sm[kT / 32];
     const PairEmission e = a.em[blockIdx.x];
@@ -253,27 +269,50 @@ __global__ void proj_mix_k(const bf16* res, const float* wt, float* coeff, i32t 
     if (tok >= rows)
         return;
     const i32t lane = i32(threadIdx.x) % kW;
-    const auto* in = res + (i64(tok) * kModSz);
-    const auto* pr = wt + (i64(blockIdx.y) * kModSz);
+    const auto* in4 = reinterpret_cast<const uint4*>(res + (i64(tok) * kModSz));
+    const auto* pr4 = reinterpret_cast<const float4*>(wt + (i64(blockIdx.y) * kModSz));
+    const auto rnd = [](float v) {
+        return tf32 ? __uint_as_float((__float_as_uint(v) + 0x1000U) & 0xffffe000U) : v;
+    };
     float dot = 0.0F;
-#pragma unroll 16
-    for (i32t c = lane; c < kModSz; c += kW)
-        dot = fmaf(__bfloat162float(in[c]),
-                   tf32 ? __uint_as_float((__float_as_uint(pr[c]) + 0x1000U) & 0xffffe000U) : pr[c],
-                   dot);
+#pragma unroll 4
+    for (i32t c = lane; c < kModSz / 8; c += kW) {
+        const uint4 iv = in4[c];
+        const float4 w0 = pr4[i64(c) * 2];
+        const float4 w1 = pr4[(i64(c) * 2) + 1];
+        dot = fmaf(__uint_as_float(iv.x << 16U), rnd(w0.x), dot);
+        dot = fmaf(__uint_as_float(iv.x & 0xffff0000U), rnd(w0.y), dot);
+        dot = fmaf(__uint_as_float(iv.y << 16U), rnd(w0.z), dot);
+        dot = fmaf(__uint_as_float(iv.y & 0xffff0000U), rnd(w0.w), dot);
+        dot = fmaf(__uint_as_float(iv.z << 16U), rnd(w1.x), dot);
+        dot = fmaf(__uint_as_float(iv.z & 0xffff0000U), rnd(w1.y), dot);
+        dot = fmaf(__uint_as_float(iv.w << 16U), rnd(w1.z), dot);
+        dot = fmaf(__uint_as_float(iv.w & 0xffff0000U), rnd(w1.w), dot);
+    }
     dot = rsum(dot);
     if (lane == 0)
         coeff[(i64(tok) * hc_coefficients) + blockIdx.y] = dot;
 }
 __global__ void fin_mix_k(const bf16* res, MixP p, float* coeff) {
     __shared__ float sm[kT / kW];
-    const auto* in = res + (i64(blockIdx.x) * kModSz);
+    const auto* in4 = reinterpret_cast<const uint4*>(res + (i64(blockIdx.x) * kModSz));
     const auto t = i32(threadIdx.x);
     float sum = 0.0F;
-#pragma unroll 8
-    for (i32t c = t; c < kModSz; c += kT) {
-        const float v = __bfloat162float(in[c]);
-        sum = fmaf(v, v, sum);
+#pragma unroll 4
+    for (i32t c = t; c < kModSz / 8; c += kT) {
+        const uint4 iv = in4[c];
+        const float v0 = __uint_as_float(iv.x << 16U);
+        const float v1 = __uint_as_float(iv.x & 0xffff0000U);
+        const float v2 = __uint_as_float(iv.y << 16U);
+        const float v3 = __uint_as_float(iv.y & 0xffff0000U);
+        const float v4 = __uint_as_float(iv.z << 16U);
+        const float v5 = __uint_as_float(iv.z & 0xffff0000U);
+        const float v6 = __uint_as_float(iv.w << 16U);
+        const float v7 = __uint_as_float(iv.w & 0xffff0000U);
+        sum = fmaf(v0, v0, sum), sum = fmaf(v1, v1, sum);
+        sum = fmaf(v2, v2, sum), sum = fmaf(v3, v3, sum);
+        sum = fmaf(v4, v4, sum), sum = fmaf(v5, v5, sum);
+        sum = fmaf(v6, v6, sum), sum = fmaf(v7, v7, sum);
     }
     const float fac = block_rms(sum, kModSz, p.norm_eps, sm);
     if (t >= kW)
@@ -443,6 +482,21 @@ cudaError_t copy_cache_rows(const void* src, const i32t* sr, const i64t* dr, voi
         (reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) % 4 != 0)
         return cudaErrorInvalidValue;
     copy_rows_k<<<n, kT, 0, s>>>(as<const u32*>(src), sr, dr, as<u32*>(dst), rb / 4);
+    return cudaGetLastError();
+}
+cudaError_t copy_cache_rows_layers(const void* src, const i32t* sr, const i64t* dr, void* dst,
+                                   i32t n, i32t rb, i32t layers, i64t src_layer_bytes,
+                                   i64t dst_layer_bytes, cudaStream_t s) {
+    if (n == 0 || layers == 0)
+        return cudaSuccess;
+    if (n < 0 || layers < 0 || src == nullptr || dst == nullptr || rb <= 0 || rb % 4 != 0 ||
+        src_layer_bytes < 0 || src_layer_bytes % 4 != 0 || dst_layer_bytes < 0 ||
+        dst_layer_bytes % 4 != 0 ||
+        (reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) % 4 != 0)
+        return cudaErrorInvalidValue;
+    copy_rows_layers_k<<<dim3(n, layers), kT, 0, s>>>(
+        as<const u32*>(src), sr, dr, as<u32*>(dst), rb / 4,
+        LayerStrides{src_layer_bytes / 4, dst_layer_bytes / 4});
     return cudaGetLastError();
 }
 cudaError_t compress_pairs(const float* p, const float* g, const float* sv, const float* svg,

@@ -4,9 +4,12 @@
 #include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <algorithm>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 namespace sglang::deepseek_v41 {
 namespace {
 constexpr int kHid = 5120, kCols = 128, kRowT = 16, kDep = 32, kStg = 4, kWarp = 32, kThr = 128,
@@ -40,6 +43,8 @@ int ref_tile(int rows, int w) {
     return std::min(kMaxT, cdiv(rows, waves * w * kRowT) * kRowT);
 }
 int split_count(int rows, bool tgt) {
+    if (tgt && rows >= 48 && rows <= 144)
+        return 8;
     const int ex = tgt ? kTgtE : kDrfE;
     std::tuple<int, int, int, int, int> best{};
     for (const int cl : {1, 2}) {
@@ -185,47 +190,28 @@ __device__ void collect_fin(Ranked (&cands)[PT], Ranked* dst, int lane) {
         }
     }
 }
-template <int E, int K>
-__global__ __launch_bounds__(kThr) void gate_select(SelIn in, FfnRoutes out) {
-    constexpr int kPt = E / kThr;
-    constexpr int kFin = (kThr / kWarp) * K;
+template <int E, int K, int N>
+__device__ void finish_select_warp(Ranked (&wfin)[N], int row, int lane, FfnRoutes out) {
     constexpr Ranked kOff{0, E, 0.F};
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid < 0 || tid >= kThr)
-        __builtin_unreachable();
-    const int lane = tid % kWarp;
-    const int grp = tid / kWarp;
-    const int row = static_cast<int>(blockIdx.x);
-    const auto* src = in.scores + (static_cast<size_t>(row) * E * in.splits);
-    const auto* bias =
-        in.image_mask != nullptr && in.image_mask[row] != 0 ? in.image_bias : in.bias;
-    Ranked cands[kPt];
-#pragma unroll
-    for (int i = 0; i < kPt; ++i) {
-        const int e = (i * kThr) + tid;
-        float v = src[e];
-        for (int s = 1; s < in.splits; ++s)
-            v += src[(s * E) + e];
-        const float w = sqrtf(v > 20.F ? v : log1pf(expf(v)));
-        const float sc = w + bias[e];
-        cands[i] = {isnan(sc) ? 0U : score_key(sc), e, w};
-    }
-    __shared__ Ranked fin[kFin];
-    collect_fin<E, K>(cands, fin + (grp * K), lane);
-    __syncthreads();
-    if (grp != 0)
-        return;
-    Ranked loc = lane < kFin ? fin[lane] : kOff;
     float sel = 0.F;
 #pragma unroll
     for (int sl = 0; sl < K; ++sl) {
+        Ranked loc = kOff;
+#pragma unroll
+        for (const Ranked c : wfin)
+            if (c.key > loc.key)
+                loc = c;
         const int e = best_ex<E>(loc);
         const int own = __reduce_min_sync(kFull, loc.expert == e ? lane : kWarp);
-        const float w = __shfl_sync(kFull, loc.weight, own);
+        const float wt = __shfl_sync(kFull, loc.weight, own);
         if (lane == sl)
-            out.ids[(row * K) + sl] = min(e, E - 1), sel = w;
-        if (lane == own)
-            loc = kOff;
+            out.ids[(row * K) + sl] = min(e, E - 1), sel = wt;
+        if (lane == own) {
+#pragma unroll
+            for (auto& c : wfin)
+                if (c.expert == e)
+                    c = kOff;
+        }
     }
     float sum = sel;
     for (int d = 4; d != 0; d /= 2)
@@ -233,7 +219,61 @@ __global__ __launch_bounds__(kThr) void gate_select(SelIn in, FfnRoutes out) {
     if (lane < K)
         out.weights[(row * K) + lane] = (sel / (sum + 1.e-20F)) * 1.5F;
 }
+template <int E, int K> __global__ __launch_bounds__(E) void gate_select(SelIn in, FfnRoutes out) {
+    constexpr int kFin = (E / kWarp) * K;
+    constexpr int kFinPt = (kFin + kWarp - 1) / kWarp;
+    constexpr Ranked kOff{0, E, 0.F};
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < 0 || tid >= E)
+        __builtin_unreachable();
+    const int lane = tid % kWarp;
+    const int grp = tid / kWarp;
+    const int row = static_cast<int>(blockIdx.x);
+    const auto* src = in.scores + (static_cast<size_t>(row) * E * in.splits);
+    const auto* bias =
+        in.image_mask != nullptr && in.image_mask[row] != 0 ? in.image_bias : in.bias;
+    float v = src[tid];
+    for (int s = 1; s < in.splits; ++s)
+        v += src[(s * E) + tid];
+    const float w = sqrtf(v > 20.F ? v : log1pf(expf(v)));
+    const float sc = w + bias[tid];
+    Ranked cands[1] = {{isnan(sc) ? 0U : score_key(sc), tid, w}};
+    __shared__ Ranked fin[kFin];
+    collect_fin<E, K>(cands, fin + (grp * K), lane);
+    __syncthreads();
+    if (grp != 0)
+        return;
+    Ranked wfin[kFinPt];
+#pragma unroll
+    for (int i = 0; i < kFinPt; ++i) {
+        const int idx = (i * kWarp) + lane;
+        wfin[i] = idx < kFin ? fin[idx] : kOff;
+    }
+    finish_select_warp<E, K>(wfin, row, lane, out);
+}
+struct MapKey {
+    const void* data;
+    int h;
+    int w;
+    bool operator==(const MapKey&) const = default;
+};
+struct MapKeyHash {
+    size_t operator()(const MapKey& k) const noexcept {
+        size_t h = std::hash<const void*>{}(k.data);
+        h ^= static_cast<size_t>(k.h) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.w) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
 CUtensorMap encode_map(const void* data, int2 sh) {
+    static std::mutex mu;
+    static std::unordered_map<MapKey, CUtensorMap, MapKeyHash> cache;
+    const MapKey key{data, sh.x, sh.y};
+    {
+        const std::scoped_lock lock(mu);
+        if (const auto it = cache.find(key); it != cache.end())
+            return it->second;
+    }
     static const auto enc = [] {
         void* e = nullptr;
         check_cuda(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &e, 12000,
@@ -250,6 +290,10 @@ CUtensorMap encode_map(const void* data, int2 sh) {
             units, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
             CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
         check_cuda(cudaErrorInvalidValue);
+    const std::scoped_lock lock(mu);
+    if (cache.size() >= 1024)
+        cache.clear();
+    cache.emplace(key, out);
     return out;
 }
 }
@@ -282,9 +326,9 @@ void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
     check_cuda(cudaGetLastError());
     const SelIn sel{vals, w.bias, w.image_bias, rank.image_mask, sp};
     if (ex == kTgtE)
-        gate_select<kTgtE, 6><<<rank.rows, kThr, 0, rank.stream>>>(sel, routes);
+        gate_select<kTgtE, 6><<<rank.rows, kTgtE, 0, rank.stream>>>(sel, routes);
     else
-        gate_select<kDrfE, 3><<<rank.rows, kThr, 0, rank.stream>>>(sel, routes);
+        gate_select<kDrfE, 3><<<rank.rows, kDrfE, 0, rank.stream>>>(sel, routes);
     check_cuda(cudaGetLastError());
 }
 FfnWeights load_ffn(const RankWeights& w, std::string_view pfx, int rank) {

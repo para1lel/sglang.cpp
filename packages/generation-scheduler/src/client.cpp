@@ -137,10 +137,9 @@ void BatchService::validate_args(int argc, const char* const* argv) {
 }
 std::unique_ptr<BatchService> BatchService::create(int argc, const char* const* argv,
                                                    SglangCapabilityV1 model_cap,
-                                                   SglangCapabilityV1 cache_cap,
                                                    const void* model_instance) {
     auto o = parse_options(argc, argv);
-    const SchedulerProviders p{model_cap, cache_cap, model_instance};
+    const SchedulerProviders p{model_cap, model_instance};
     const auto* api = static_cast<const SglangModelBatchV1*>(p.model.api);
     chk((api != nullptr) && api->struct_size >= sizeof(SglangModelBatchV1) &&
             (p.model.context != nullptr),
@@ -169,8 +168,7 @@ std::unique_ptr<BatchService> BatchService::create(int argc, const char* const* 
         o.dep.cuda_graphs = static_cast<int32_t>(o.config.eager == 0), dep = true;
         svc = make_dep_engine(p, o);
     }
-    svc->cfg_ = o.config, svc->model_ = model_cap, svc->cache_ = cache_cap,
-    svc->inst_ = model_instance, svc->dep_ = dep,
+    svc->cfg_ = o.config, svc->model_ = model_cap, svc->inst_ = model_instance, svc->dep_ = dep,
     svc->active_.assign(static_cast<Sz>(o.config.max_active), false);
     return svc;
 }
@@ -198,9 +196,6 @@ bool BatchService::run(int slot, std::span<const BatchPrompt> prompts, const Eng
                     };
                 };
         }
-        if (!dep_ && cfg_.prefix_cache_enabled != 0)
-            p.model_cache_keys =
-                make_model_cache_keys({model_, cache_, inst_}, p.model_media.get());
     }
     chk(slot >= 0 && slot < cfg_.max_active, "Invalid generation scheduler slot");
     {

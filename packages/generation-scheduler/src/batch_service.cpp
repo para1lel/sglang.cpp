@@ -1,5 +1,4 @@
 #include "sglang/generation_scheduler/detail/engine.h"
-#include "sglang/runtime/cache/prefix_payload.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -59,7 +58,6 @@ struct Job {
     DecoderOptions opt;
     std::shared_ptr<const SglangModelConstraintV1> constraint;
     std::shared_ptr<const SglangModelMediaV1> media;
-    ModelCacheKeys cache_keys;
     std::array<DecoderBatchStep, 2> mb{};
     Sz head = 0;
     Sz size = 0;
@@ -121,7 +119,6 @@ struct BatchEngine final : BatchService {
     const bool trace, graphs;
     const int mtp, max_act, max_tok;
     const bool caching;
-    const std::string cid;
     mutable std::mutex mu;
     std::condition_variable cv;
     Jobs jobs{};
@@ -140,11 +137,10 @@ struct BatchEngine final : BatchService {
     std::exception_ptr fail;
     std::atomic<bool> failed{false};
     std::jthread worker;
-    BatchEngine(SchedulerProviders p, BatchTopology t, ModelSessionOptions o, bool tr, int m,
-                std::string id)
+    BatchEngine(SchedulerProviders p, BatchTopology t, ModelSessionOptions o, bool tr, int m)
         : prov(p), topo(t), sopt(o), trace(tr), graphs(o.cuda_graphs), mtp(m),
           max_act(o.max_active), max_tok(o.max_num_batched_tokens),
-          caching(o.resident_prefix_cache), cid(std::move(id)), adm(max_act), step_ord(max_act) {
+          caching(o.resident_prefix_cache), adm(max_act), step_ord(max_act) {
         if (max_act < 1 || max_act > decoder_batch_max_lanes)
             throw std::invalid_argument("Invalid decoder batch service capacity");
     }
@@ -339,17 +335,6 @@ struct BatchEngine final : BatchService {
     bool admit(ModelSession& b, int s, Job& j) {
         try {
             if (caching) {
-                if (!j.health && j.opt.prefix_cache_keys.empty()) {
-                    const std::string dom =
-                        std::to_string(cid.size()) + ':' + cid + j.opt.prefix_cache_salt;
-                    j.opt.prefix_cache_keys.reserve(static_cast<Sz>(topo.tp_size));
-                    for (int r = 0; r < topo.tp_size; ++r) {
-                        if (!j.cache_keys)
-                            throw std::logic_error("Missing model cache key factory");
-                        j.opt.prefix_cache_keys.push_back(
-                            j.cache_keys(j.prompt, dom, topo.tp_size, r));
-                    }
-                }
                 j.opt.claim_completion = [this, cur = &j] {
                     const Lock lk(mu);
                     if (cur->cancelled || closing)
@@ -510,7 +495,7 @@ struct BatchEngine final : BatchService {
         auto j = std::make_shared<Job>();
         j->prompt = item.prompt, j->prompt_tokens = item.prompt_tokens(), j->opt = item.options,
         j->opt.mtp_steps = mtp, j->rid = item.request_id, j->constraint = item.model_constraint,
-        j->media = item.model_media, j->cache_keys = item.model_cache_keys;
+        j->media = item.model_media;
         const bool ok =
             mtp > 0 ? per_tok && !j->opt.requires_target_only() && !j->opt.label_token_ids &&
                           !j->opt.score_prompt && j->opt.generated_top_logprobs < 0
@@ -701,7 +686,8 @@ struct BatchEngine final : BatchService {
         if (Clock::now() >= deadline)
             return false;
         const auto j = std::make_shared<Job>();
-        j->prompt = {0}, j->health = true, probe.emplace(Probe(j, deadline)), cv.notify_all();
+        j->prompt = {0}, j->health = true, j->opt.publish_prefix_checkpoints = false,
+        probe.emplace(Probe(j, deadline)), cv.notify_all();
         auto const done = [&] { j->cancelled = true, probe.reset(), cv.notify_all(); };
         bool ok = false;
         try {
@@ -805,8 +791,7 @@ std::unique_ptr<BatchService> make_batch_engine(SchedulerProviders prov,
     const ModelSessionOptions o(cfg.eager == 0, cfg.max_active, cfg.max_num_batched_tokens,
                                 cfg.eager == 0, c, cfg.prefix_gqa_pages, cfg.prefix_gdn_slots);
     auto e = std::make_unique<BatchEngine>(prov, BatchTopology(b.dp_size, b.tp_size, b.pp_size), o,
-                                           cfg.trace_batches != 0, cfg.mtp_steps,
-                                           c ? read_model_cache_identity(prov) : std::string{});
+                                           cfg.trace_batches != 0, cfg.mtp_steps);
     e->start();
     return e;
 }

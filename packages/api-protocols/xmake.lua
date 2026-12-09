@@ -26,12 +26,11 @@ target("sglang-api-protocols")
     set_targetdir("$(builddir)/lib")
     add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     add_deps("sglang_protocol_chat_media", "sglang-generation-scheduler", "sglang-api-tokenization",
-             "sglang-http-transport", "sglang-sequence-cache", "sglang-service-control",
-             "sglang-telemetry", "sglang_runtime")
+             "sglang-http-transport", "sglang-service-control", "sglang-telemetry",
+             "sglang_runtime")
     add_includedirs("include", "../http-transport/include", "../service-control/include",
-                    "../telemetry/include", "../sequence-cache/include",
-                    "../api-tokenization/include", "../generation-scheduler/include",
-                    "../model-qwen/include", "../model-qwen-decoder/include", {public = true})
+                    "../telemetry/include", "../api-tokenization/include",
+                    "../generation-scheduler/include", "../model-qwen/include", {public = true})
     add_files("src/*.cpp|chat_media.cpp|anthropic_count.cpp")
     add_links("crypto", "icuuc", {public = true})
     add_syslinks("pthread", {public = true})

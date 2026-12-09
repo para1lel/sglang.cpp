@@ -15,7 +15,6 @@ class BatchService {
     using Ticket = std::shared_ptr<void>;
     static std::unique_ptr<BatchService> create(int argc, const char* const* argv,
                                                 SglangCapabilityV1 model_cap,
-                                                SglangCapabilityV1 cache_cap,
                                                 const void* model_instance);
     static void validate_args(int argc, const char* const* argv);
     virtual ~BatchService();
@@ -60,7 +59,7 @@ class BatchService {
   private:
     bool run(int slot, std::span<const BatchPrompt> prompts, const EngineCallbacks& ecb);
     SglangSchedulerConfigV1 cfg_{};
-    SglangCapabilityV1 model_{}, cache_{};
+    SglangCapabilityV1 model_{};
     const void* inst_ = nullptr;
     bool dep_ = false, accepting_ = false;
     std::mutex mu_;

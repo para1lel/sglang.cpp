@@ -83,8 +83,7 @@ end
 if qwen or deepseek then
     includes("core/cuda_rules.lua")
     includes("core/cutlass.lua")
-    table.join2(static_packages, {"sequence-cache", "generation-scheduler", "api-tokenization",
-                                  "api-protocols"})
+    table.join2(static_packages, {"generation-scheduler", "api-tokenization", "api-protocols"})
 end
 if qwen then
     if not prefix then
@@ -92,10 +91,7 @@ if qwen then
     end
     set_config("cuda", prefix, {force = true})
     includes("tools/xmake.lua")
-    includes("packages/ops-qwen-attention", "packages/ops-qwen",
-             "packages/model-qwen-vision", "packages/model-qwen-sampling",
-             "packages/model-qwen-decoder")
-    table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda", "model-qwen"})
+    table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda", "ops-qwen", "model-qwen"})
 elseif deepseek then
     includes("packages/model-qwen")
     table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda", "model-deepseek-v41"})

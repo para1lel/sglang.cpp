@@ -89,8 +89,6 @@ class BatchRequestId {
     };
     std::atomic<State> state_{State::waiting};
 };
-using ModelCacheKeys = std::function<std::shared_ptr<decoder::PrefixCacheKeys>(
-    const std::vector<int>&, std::string_view, int, int)>;
 struct BatchPrompt {
     std::vector<int> prompt;
     DecoderOptions options;
@@ -102,7 +100,6 @@ struct BatchPrompt {
     std::shared_ptr<const SglangModelConstraintV1> model_constraint;
     std::shared_ptr<const SglangModelMediaV1> model_media;
     TextStopFactory native_text_stop;
-    ModelCacheKeys model_cache_keys;
     int data_parallel_rank = -1;
     std::string session_id;
     std::size_t prompt_tokens() const;

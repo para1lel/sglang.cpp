@@ -15,7 +15,7 @@ namespace sglang::server {
 bool emit_step(const DecoderBatchStep& step, const DecoderCallbacks& cb, DecoderResult& res);
 void check_model_status(int status, const SglangErrorV1& error);
 struct SchedulerProviders {
-    SglangCapabilityV1 model{}, cache{};
+    SglangCapabilityV1 model{};
     const void* model_instance = nullptr;
 };
 struct SchedulerOptions {
@@ -104,8 +104,6 @@ class DepModel {
 };
 SglangModelBackendV1 read_model_backend(SchedulerProviders providers);
 bool read_model_tp_ar(SchedulerProviders providers, int tp_size, decoder::TpArCounters& counters);
-std::string read_model_cache_identity(SchedulerProviders providers);
-ModelCacheKeys make_model_cache_keys(SchedulerProviders providers, const SglangModelMediaV1* media);
 struct EngineCallbacks {
     std::function<bool()> is_cancelled;
     std::function<bool(std::size_t)> on_admitted;

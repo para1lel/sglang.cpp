@@ -1,6 +1,4 @@
 #include "sglang/generation_scheduler/detail/engine.h"
-#include "sglang/runtime/cache/prefix_payload.h"
-#include "sglang/sequence_cache_api.h"
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -77,7 +75,6 @@ void read_step(const SglangModelStepV1& in, DecoderBatchStep& out) {
 struct ReqView {
     std::vector<int> stops;
     std::vector<SglangModelLogitBiasV1> bias;
-    std::vector<const SglangCacheKeysV1*> keys;
     SglangModelRequestV1 value{};
     ReqView(const std::vector<int>& p, const SglangModelConstraintV1* c,
             const SglangModelMediaV1* m, const ModelReqCb& cb)
@@ -87,8 +84,6 @@ struct ReqView {
         if (o.logit_bias)
             for (const auto& e : *o.logit_bias)
                 bias.push_back({e.token_id, e.bias});
-        for (const auto& k : o.prefix_cache_keys)
-            keys.push_back(k->handle());
         int32_t pub = 0;
         if (o.publish_prefix_checkpoints)
             pub = o.prompt_retention_end > 0 &&
@@ -131,7 +126,7 @@ struct ReqView {
         };
         value = SglangModelRequestV1(SglangModelTokensV1(p.data(), p.size()), opt, m, &cb,
                                      o.text_stop ? ts : nullptr, o.claim_completion ? cc : nullptr,
-                                     keys.data(), keys.size(), cb.model_instance);
+                                     nullptr, 0, cb.model_instance);
     }
 };
 void read_dep_output(const SglangModelStepV1& in, DepStep& res) {
@@ -501,33 +496,5 @@ bool read_model_tp_ar(SchedulerProviders p, int tp, decoder::TpArCounters& c) {
     };
     return mcall([&](SglangErrorV1* e) { return api.ar_counters(p.model.context, cb, &c, e); }),
            true;
-}
-std::string read_model_cache_identity(SchedulerProviders p) {
-    const auto& api = *static_cast<const SglangModelBatchV1*>(p.model.api);
-    if ((api.cache_keys == nullptr) || (api.cache_identity == nullptr))
-        throw std::invalid_argument("Model batch provider does not export prefix cache support");
-    std::string id;
-    const auto cb = +[](void* ctx, SglangStringV1 s) noexcept {
-        return trap([&] { static_cast<std::string*>(ctx)->assign(s.data, s.size); });
-    };
-    return mcall([&](SglangErrorV1* e) { return api.cache_identity(p.model.context, cb, &id, e); }),
-           id;
-}
-ModelCacheKeys make_model_cache_keys(SchedulerProviders p, const SglangModelMediaV1* m) {
-    return [p, m](const std::vector<int>& tok, std::string_view dom, int world, int rank) {
-        const auto [model, cache, inst] = p;
-        const auto& api = *static_cast<const SglangModelBatchV1*>(model.api);
-        const auto& capi = *static_cast<const SglangSequenceCacheV1*>(cache.api);
-        const SglangCacheKeysV1* keys = nullptr;
-        mcall([&](SglangErrorV1* e) {
-            return api.cache_keys(model.context, {tok.data(), tok.size()}, {dom.data(), dom.size()},
-                                  m, inst, world, rank, &keys, e);
-        });
-        if (!keys)
-            throw std::runtime_error("Model batch provider returned no cache keys");
-        const std::unique_ptr<const SglangCacheKeysV1, decltype(capi.release_keys)> own(
-            keys, capi.release_keys);
-        return std::make_shared<decoder::PrefixCacheKeys>(keys, cache);
-    };
 }
 }

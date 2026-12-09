@@ -499,9 +499,7 @@ bool write_http(int fd, Sv status, Sv ctype, Sv body, Sv extra, bool close_conn,
         out.append(body);
     return send_all(fd, out, stop);
 }
-int run_transport_server(int argc, const char* const* argv, HttpApp* app,
-                         SglangCapabilityV1 extra_cap, const char* extra_name,
-                         const char* extra_ver) {
+int run_transport_server(int argc, const char* const* argv, HttpApp* app) {
     (void)signal(SIGPIPE, SIG_IGN);
     const auto cli = parse_cli(argc, argv);
     const Str manifest =
@@ -529,8 +527,6 @@ int run_transport_server(int argc, const char* const* argv, HttpApp* app,
     core::PluginRuntime rt;
     rt.add_builtin(SGLANG_SERVICE_CONTROL_CAPABILITY, SGLANG_SERVICE_CONTROL_VERSION,
                    svc.capability());
-    if (extra_name != nullptr && extra_cap.api != nullptr)
-        rt.add_builtin(extra_name, extra_ver != nullptr ? extra_ver : "1.0.0", extra_cap);
     Transport tr(cli.port, svc, cli.max_body, tel, app);
     int code = 0;
     try {

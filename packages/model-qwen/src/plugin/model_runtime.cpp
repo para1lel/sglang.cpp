@@ -1,10 +1,10 @@
 #include "sglang/abi/gpu_runtime.h"
 #include "sglang/abi/tokenizer.h"
 #include "sglang/decoder.h"
+#include "sglang/model_qwen/detail/ops_qwen_client.h"
 #include "sglang/model_qwen/detail/plugin/model_state.h"
 #include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 #include "sglang/model_qwen_decoder/detail/plugin/model_runtime.h"
-#include "sglang/sequence_cache_api.h"
 
 #include <charconv>
 #include <chrono>
@@ -96,6 +96,19 @@ SglangCapabilityV1 require(const SglangHostV1& host, const char* name) {
     return cap;
 }
 
+struct OpsBindGuard {
+    bool active = true;
+    OpsBindGuard() = default;
+    ~OpsBindGuard() {
+        if (active)
+            unbind_ops_qwen();
+    }
+    OpsBindGuard(const OpsBindGuard&) = delete;
+    OpsBindGuard& operator=(const OpsBindGuard&) = delete;
+    OpsBindGuard(OpsBindGuard&&) = delete;
+    OpsBindGuard& operator=(OpsBindGuard&&) = delete;
+};
+
 int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** instance,
           SglangErrorV1* error) {
     try {
@@ -105,16 +118,17 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
         auto cfg = parse_runtime_settings(*args);
         const Providers prov{
             require(*host, SGLANG_GPU_RUNTIME_CAPABILITY),
-            require(*host, SGLANG_SEQUENCE_CACHE_CAPABILITY),
+            require(*host, SGLANG_OPS_QWEN_CAPABILITY),
         };
+        bind_ops_qwen(static_cast<const SglangOpsQwenV1*>(prov.ops_qwen.api));
+        OpsBindGuard ops_guard{};
         const auto tokenizer_cap = require(*host, SGLANG_TOKENIZER_CAPABILITY);
-        auto* st = new ModelPluginState{{}, {}};
-        *instance = st;
+        auto st = std::make_unique<ModelPluginState>();
         SglangStringV1 accel{};
         const int r = create_decoder_runtime(
             {
                 cfg.serving.checkpoint,
-                st,
+                st.get(),
                 cfg.device,
                 cfg.ranks,
                 cfg.mtp_steps,
@@ -126,8 +140,23 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
             return r;
         if (accel.size != 0)
             cfg.serving.accelerator = view(accel);
-        st->serving = create_model(std::move(cfg.serving),
-                                   {st->batch.context, encode_media, nullptr, st, tokenizer_cap});
+        try {
+            st->serving = create_model(std::move(cfg.serving), {
+                                                                   st->batch.context,
+                                                                   encode_media,
+                                                                   nullptr,
+                                                                   st.get(),
+                                                                   tokenizer_cap,
+                                                               });
+        } catch (...) {
+            if (st->batch.context != nullptr) {
+                SglangErrorV1 ignored{};
+                (void)destroy_decoder_runtime(st->batch.context, &ignored);
+            }
+            throw;
+        }
+        *instance = st.release();
+        ops_guard.active = false;
         return SGLANG_MODEL_OK;
     } catch (...) {
         return current_exception(error);
@@ -135,10 +164,15 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
 }
 
 int stop(void* inst, SglangErrorV1* err) {
-    const std::unique_ptr<ModelPluginState> st(static_cast<ModelPluginState*>(inst));
-    return st != nullptr && st->batch.context != nullptr
-               ? destroy_decoder_runtime(st->batch.context, err)
-               : SGLANG_MODEL_OK;
+    std::unique_ptr<ModelPluginState> st(static_cast<ModelPluginState*>(inst));
+    if (st != nullptr)
+        st->serving.reset();
+    const int rc = st != nullptr && st->batch.context != nullptr
+                       ? destroy_decoder_runtime(st->batch.context, err)
+                       : SGLANG_MODEL_OK;
+    st.reset();
+    unbind_ops_qwen();
+    return rc;
 }
 
 int capability(void* inst, const char* name, SglangCapabilityV1* out, SglangErrorV1* err) {
@@ -160,7 +194,7 @@ constexpr SglangCapabilitySpecV1 kCaps[]{
 };
 constexpr SglangDependencyV1 kDeps[]{
     {SGLANG_GPU_RUNTIME_CAPABILITY, "^1.0.0"},
-    {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^2.0.0"},
+    {SGLANG_OPS_QWEN_CAPABILITY, "^1.0.0"},
     {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0"},
 };
 const SglangPluginV1 kPlugin{

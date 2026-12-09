@@ -48,7 +48,5 @@ bool send_all(int fd, std::string_view data, const std::atomic<bool>* stop = nul
 bool write_http(int fd, std::string_view status, std::string_view ctype, std::string_view body,
                 std::string_view extra = "", bool close = true, bool head = false,
                 const std::atomic<bool>* stop = nullptr);
-int run_transport_server(int argc, const char* const* argv, HttpApp* app,
-                         SglangCapabilityV1 extra_cap = SglangCapabilityV1(),
-                         const char* extra_name = nullptr, const char* extra_ver = nullptr);
+int run_transport_server(int argc, const char* const* argv, HttpApp* app);
 }

@@ -1,6 +1,5 @@
 #include "sglang/api_tokenization.h"
 #include "sglang/model_batch_api.h"
-#include "sglang/sequence_cache_api.h"
 #include "sglang/server/endpoints.h"
 #include <array>
 #include <cerrno>
@@ -210,9 +209,9 @@ struct ProtocolApp final : http::HttpApp {
         std::shared_ptr<ResponseStore> rs;
         std::shared_ptr<ServingConnections> conns;
         State(Args a, int argc, const char* const* argv, SglangCapabilityV1 mc,
-              SglangCapabilityV1 bc, SglangCapabilityV1 cc, const void* mi, Clock::time_point t0)
+              SglangCapabilityV1 bc, const void* mi, Clock::time_point t0)
             : args(std::move(a)), tok(mc), mapi(static_cast<const SglangModelBatchV1*>(bc.api)),
-              mctx(bc.context), svc(BatchService::create(argc, argv, bc, cc, mi)),
+              mctx(bc.context), svc(BatchService::create(argc, argv, bc, mi)),
               up(std::chrono::duration<double>(Clock::now() - t0).count()),
               ng(make_native_generate(*svc, tok)),
               rs(make_response_store(args.enable_response_store)) {
@@ -266,8 +265,7 @@ struct ProtocolApp final : http::HttpApp {
         const void* mi = m->instance_identity(mc->context);
         req(mi != nullptr && mi == mb->instance_identity(bc->context),
             "Model capabilities must belong to the same model instance");
-        s = std::make_unique<State>(parse_args(argc, argv, true), argc, argv, *mc, *bc,
-                                    cache::builtin(), mi, t0);
+        s = std::make_unique<State>(parse_args(argc, argv, true), argc, argv, *mc, *bc, mi, t0);
     }
     bool ready() const noexcept override {
         try {
@@ -688,8 +686,6 @@ Dres vision_generate(const Tokenizer& m, Bsvc& svc, int slot, const MediaPrompt&
 namespace sglang::core {
 int run_server(int argc, const char* const* argv) {
     sglang::server::ProtocolApp app;
-    return sglang::http::run_transport_server(argc, argv, &app, sglang::cache::builtin(),
-                                              SGLANG_SEQUENCE_CACHE_CAPABILITY,
-                                              SGLANG_SEQUENCE_CACHE_VERSION);
+    return sglang::http::run_transport_server(argc, argv, &app);
 }
 }

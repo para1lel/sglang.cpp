@@ -298,8 +298,6 @@ def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
 def cutlass_spec(root: Path) -> re.Match[str] | None:
     recipes = (
         "core/cutlass.lua",
-        "packages/ops-qwen/xmake.lua",
-        "packages/qwen/xmake.lua",
         "xmake.lua",
     )
     for name in recipes:

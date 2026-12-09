@@ -1,6 +1,5 @@
 #include "sglang/model_deepseek_v41/core.h"
-#include "sglang/tokenizer/digest.h"
-#include "sglang/tokenizer/tokenizer.h"
+#include "sglang/sha256.h"
 #include "sglang/utf8.h"
 #include <unicode/normalizer2.h>
 #include <unicode/uchar.h>
@@ -92,8 +91,9 @@ LayerWeights layer_weights(int layer, const RankWeights& w, int rows) {
     chk(o.key_gain, hc_streams, hidden_width, WeightFormat::bf16);
     return o;
 }
-std::vector<u32> engram_token_map(const Tokenizer& tok) {
-    if (tok.vocab_size() != vocabulary)
+std::vector<u32> engram_token_map(TokenizerBinding tok) {
+    if (tok.api == nullptr || tok.handle == nullptr ||
+        tok.api->vocab_size(tok.handle) != vocabulary)
         throw std::invalid_argument("DeepSeek V4.1 Engram needs the checkpoint tokenizer");
     UErrorCode err = U_ZERO_ERROR;
     const auto* nfkd = icu::Normalizer2::getNFKDInstance(err);
@@ -107,7 +107,14 @@ std::vector<u32> engram_token_map(const Tokenizer& tok) {
     comp.reserve(kCompVocab);
     std::vector<u32> map(vocabulary);
     for (u32 id = 0; id < map.size(); ++id) {
-        const auto piece = tok.piece(id);
+        SglangStringV1 raw{};
+        SglangErrorV1 terr{};
+        if (tok.api->decode_piece(tok.handle, static_cast<int32_t>(id), 0, &raw, &terr) !=
+            SGLANG_TOKENIZER_OK)
+            throw std::runtime_error(terr.message[0] != '\0' ? terr.message
+                                                             : "Cannot decode Engram token piece");
+        const std::string_view piece =
+            raw.size == 0 ? std::string_view{} : std::string_view(raw.data, raw.size);
         std::string key;
         if (!valid_utf8(piece) || piece.find("\xef\xbf\xbd") != std::string_view::npos)
             for (const unsigned char b : piece)
@@ -117,7 +124,7 @@ std::vector<u32> engram_token_map(const Tokenizer& tok) {
         map[id] = comp.try_emplace(std::move(key), static_cast<u32>(comp.size())).first->second;
     }
     if (comp.size() != kCompVocab ||
-        tokenizer::sha256({reinterpret_cast<const char*>(map.data()), map.size() * 4}) != kSha)
+        sha256({reinterpret_cast<const char*>(map.data()), map.size() * 4}) != kSha)
         throw std::runtime_error("DeepSeek V4.1 Engram compressed tokenizer map differs");
     return map;
 }
@@ -168,7 +175,7 @@ struct Engram::Storage {
     std::array<EngramPeerTables, engram_layers.size()> peers{};
     int max_rows = 0, tile_rows = 0;
 };
-Engram::Engram(const Tokenizer& tok, const std::array<const RankWeights*, kR>& w,
+Engram::Engram(TokenizerBinding tok, const std::array<const RankWeights*, kR>& w,
                const std::array<int, kR>& devs, int max_rows, const SglangDepV1& dep,
                SglangDepGroupV1* group)
     : storage_(std::make_shared<Storage>()) {

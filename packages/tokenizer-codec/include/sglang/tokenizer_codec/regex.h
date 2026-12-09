@@ -4,7 +4,7 @@
 #include <string_view>
 #include <vector>
 
-namespace sglang::tokenizer::regex {
+namespace sglang::tokenizer_codec::regex {
 
 inline constexpr int max_dfa_states = 256;
 inline constexpr int max_tool_dfa_states = 1024;

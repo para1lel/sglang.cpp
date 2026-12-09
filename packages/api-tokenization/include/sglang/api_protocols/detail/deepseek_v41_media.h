@@ -16,7 +16,6 @@ inline constexpr int image_max_source_dimension = 16384;
 inline constexpr std::size_t image_max_source_pixels = 16 * std::size_t{1024} * 1024;
 
 std::size_t image_span_tokens(int patch_height, int patch_width);
-extern const decltype(SglangModelV1::prepare_rgb) prepare_rgb;
 int expand_media(const void* model, SglangModelTokensV1 input, const SglangModelMediaPartV1* parts,
                  std::size_t count, SglangModelTokenSinkV1 sink, void* output,
                  SglangErrorV1* error);

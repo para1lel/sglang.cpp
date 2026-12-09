@@ -1,7 +1,7 @@
 #include "sglang/decoder_media.h"
 #include "sglang/runtime/cache/prefix_cache_layout.h"
 #include "sglang/runtime/cache/prefix_payload.h"
-#include "sglang/tokenizer/digest.h"
+#include "sglang/sha256.h"
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -19,7 +19,7 @@ std::string media_digest(const DecoderMedia& m) {
     for (int const v : {static_cast<int>(l.kind), l.temporal_pairs, l.patch_height, l.patch_width})
         for (unsigned sh = 0; sh < 32; sh += 8)
             mat.push_back(static_cast<char>(static_cast<std::uint32_t>(v) >> sh));
-    return mat.append(m.cache_identity->patches_digest()), tokenizer::sha256(mat);
+    return mat.append(m.cache_identity->patches_digest()), sha256(mat);
 }
 }
 PrefixCacheLayout tp2_prefix_cache_layout(int rank) {

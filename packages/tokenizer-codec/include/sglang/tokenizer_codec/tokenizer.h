@@ -1,8 +1,5 @@
 #pragma once
 
-#include "sglang/runtime/model/qwen_text_model.h"
-#include "sglang/runtime/model/qwen_tokenizer.h"
-
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -13,15 +10,16 @@
 #include <utility>
 #include <vector>
 
-namespace sglang {
+namespace sglang::tokenizer_codec {
 
 using TokenId = std::uint32_t;
-inline constexpr TokenId model_vocab_size = decoder::qwen_text_model.vocab_size;
-inline constexpr TokenId end_of_text = model::qwen_end_of_text;
-inline constexpr TokenId end_of_message = model::qwen_end_of_message;
-inline constexpr std::size_t checkpoint_context = decoder::QwenTextModel::max_position_embeddings;
-inline constexpr TokenId checkpoint_base_vocab_size = model::qwen_tokenizer_base_vocab;
-inline constexpr std::string_view model_name = model::qwen_served_name;
+inline constexpr TokenId qwen_vocab_size = 248320;
+inline constexpr TokenId qwen_mapped_vocab = 248077;
+inline constexpr TokenId qwen_end_of_text = 248044;
+inline constexpr TokenId qwen_end_of_message = 248046;
+inline constexpr std::size_t qwen_tokenizer_size = 12809320;
+inline constexpr std::string_view qwen_tokenizer_sha256 =
+    "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3";
 
 enum class TokenizerProfile { qwen, deepseek_v41 };
 
@@ -35,6 +33,7 @@ class Tokenizer {
     Tokenizer(Tokenizer&&) = delete;
     Tokenizer& operator=(Tokenizer&&) = delete;
 
+    TokenizerProfile profile() const noexcept;
     std::vector<TokenId> encode(std::string_view input,
                                 std::size_t limit = std::numeric_limits<std::size_t>::max(),
                                 bool split_special = false) const;

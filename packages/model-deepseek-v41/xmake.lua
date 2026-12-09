@@ -29,9 +29,9 @@ target("sglang-model-deepseek-v41")
     set_targetdir("$(builddir)/packages/model-deepseek-v41")
     add_rules("sglang.plugin")
     set_values("cuda.rdc", false)
-    add_deps("sglang_json", "sglang_tokenizer", "sglang_deepseek_v41_protocol",
+    add_deps("sglang_json", "sglang_deepseek_v41_protocol",
              "sglang_deepseek_v41_kernels", "sglang-ops-deepseek-v41")
-    add_deps("sglang-execution-cuda", {inherit = false})
+    add_deps("sglang-tokenizer-codec", "sglang-execution-cuda", {inherit = false})
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
                     "../parallel-runtime/include", "../sequence-cache/include",
                     "../ops-deepseek-v41/include", "../execution-cuda/include",

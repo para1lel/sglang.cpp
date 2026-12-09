@@ -1,11 +1,13 @@
 #pragma once
 
+#include "sglang/abi/tokenizer.h"
 #include "sglang/decoder_constraint.h"
 #include "sglang/decoder_media.h"
 #include "sglang/model_api.h"
 #include "sglang/model_qwen/detail/plugin/chat_output.h"
 #include "sglang/model_qwen/detail/plugin/chat_template.h"
 
+#include <filesystem>
 #include <list>
 #include <mutex>
 
@@ -33,19 +35,19 @@ struct RuntimeCalls {
                         SglangModelMediaV1**, SglangErrorV1*) = nullptr;
     int (*run_generate)(const void*, const SglangPluginArgsV1*, SglangErrorV1*) = nullptr;
     const void* identity = nullptr;
+    SglangCapabilityV1 tokenizer{};
 };
 
 class QwenToolConstraints {
   public:
-    std::shared_ptr<const TokenConstraint>
-    compile(const Tokenizer& tokenizer, const ChatTools& tools, bool prompt_has_open_think);
+    std::shared_ptr<const TokenConstraint> compile(const SglangTokenizerV2& api,
+                                                   SglangTokenizerHandleV2* tokenizer,
+                                                   const ChatTools& tools,
+                                                   bool prompt_has_open_think);
 
   private:
     struct Entry {
-        std::string pattern;
-        TriggeredConstraintMode mode;
-        bool parallel;
-        bool prompt_has_open_think;
+        std::string spec;
         std::shared_ptr<const TokenConstraint> constraint;
     };
     std::mutex mutex_;
@@ -54,7 +56,14 @@ class QwenToolConstraints {
 
 struct State {
     State(Settings settings, RuntimeCalls calls);
-    const Tokenizer& tokenizer() const;
+    ~State();
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
+    State(State&&) = delete;
+    State& operator=(State&&) = delete;
+
+    const SglangTokenizerV2& tokenizer_api() const;
+    SglangTokenizerHandleV2* tokenizer_handle() const;
     const ChatTemplate& chat_template() const;
     const std::string& generation_config() const;
 
@@ -63,7 +72,7 @@ struct State {
     SglangModelProfileV1 profile;
     QwenToolConstraints tool_constraints;
     mutable std::once_flag tokenizer_loaded;
-    mutable std::unique_ptr<const Tokenizer> tokens;
+    mutable SglangTokenizerHandleV2* tok_handle = nullptr;
     mutable std::once_flag template_loaded;
     mutable std::unique_ptr<const ChatTemplate> chat;
     mutable std::once_flag generation_config_loaded;

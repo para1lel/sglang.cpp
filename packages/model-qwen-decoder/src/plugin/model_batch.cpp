@@ -13,7 +13,7 @@
 #include "sglang/runtime/cache/prefix_cache_layout.h"
 #include "sglang/runtime/cache/prefix_payload.h"
 #include "sglang/runtime/cache/sequence_cache_binding.h"
-#include "sglang/tokenizer/digest.h"
+#include "sglang/sha256.h"
 #include "sglang/vision.h"
 
 #include <algorithm>
@@ -80,7 +80,7 @@ class VisionRuntime {
                 DecoderMedia{std::move(layout), {storage, features}, elements, {}});
             const auto bytes_n = part.patch_count * sizeof(float);
             item.cache_identity.reset(new DecoderMediaCacheIdentity(
-                item, tokenizer::sha256({reinterpret_cast<const char*>(part.patches), bytes_n})));
+                item, sha256({reinterpret_cast<const char*>(part.patches), bytes_n})));
             auto& ts = result->timestamps[result->metadata.size()];
             ts.reserve(item.layout.video_timestamp_tokens.size());
             for (const auto& t : item.layout.video_timestamp_tokens)
@@ -138,7 +138,7 @@ struct Runtime {
                     id += ':' + std::to_string(f);
                 id += '\n';
             }
-            checkpoint_identity = tokenizer::sha256(id);
+            checkpoint_identity = sha256(id);
         });
         return checkpoint_identity;
     }
@@ -200,11 +200,8 @@ DecoderOptions request_options(const SglangModelRequestV1& req, const SglangCapa
     out.top_k = in.top_k;
     if (in.has_seed != 0)
         out.seed = in.seed;
-    if (in.constraint != nullptr) {
-        SglangQwenConstraintV1 c{};
-        in.constraint->borrow(in.constraint, &c);
-        out.constraint = std::make_shared<const TokenConstraint>(c);
-    }
+    if (in.constraint != nullptr)
+        out.constraint = borrow_qwen_constraint(in.constraint);
     out.prefix_cache_salt = view(in.prefix_cache_salt);
     out.min_p = in.min_p;
     out.max_num_batched_tokens = in.max_num_batched_tokens;

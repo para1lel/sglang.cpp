@@ -1,0 +1,21 @@
+local prefix = not has_config("deepseek-v41") and os.getenv("CONDA_PREFIX")
+local core_headers = path.join(os.projectdir(), "core/include")
+
+target("sglang-tokenizer-codec")
+    set_kind("shared")
+    set_version("1.0.0")
+    set_values("sglang.plugin.name", "tokenizer-codec")
+    set_values("sglang.plugin.version", "1.0.0")
+    set_targetdir("$(builddir)/packages/tokenizer-codec")
+    add_rules("sglang.plugin.v2")
+    add_deps("sglang_json")
+    add_includedirs("include", core_headers)
+    if prefix then
+        add_sysincludedirs(path.join(prefix, "include"))
+        add_linkdirs(path.join(prefix, "lib"))
+        add_rpathdirs(path.join(prefix, "lib"))
+    end
+    add_links("icuuc", "icudata", "crypto")
+    add_files("src/tokenizer.cpp", "src/constraint.cpp", "src/plugin.cpp")
+    add_files("src/media_preprocess.cpp", {cxxflags = "-ffp-contract=off"})
+target_end()

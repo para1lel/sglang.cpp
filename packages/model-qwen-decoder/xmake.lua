@@ -18,7 +18,7 @@ end
 
 target("sglang_decoder")
     cuda_archive()
-    add_deps("sglang_checkpoint", "sglang_tokenizer", "sglang_model_qwen_options",
+    add_deps("sglang_checkpoint", "sglang_model_qwen_options",
              "sglang_model_qwen_text", "sglang_cuda_support", "sglang_ops_qwen_kernels",
              "sglang_ops_qwen_attention_kernels", "sglang_qwen_sampling", "sglang_vision",
              "sglang_sequence_cache_client", "sglang_sequence_cache_qwen", "sglang_parallel_client")

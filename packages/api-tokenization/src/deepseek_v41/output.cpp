@@ -1,10 +1,7 @@
 #include "sglang/api_protocols/detail/deepseek_v41_chat.h"
 #include "sglang/api_protocols/detail/deepseek_v41_media.h"
-#include "sglang/media_resize.h"
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <cmath>
 #include <memory>
 #include <set>
 #include <span>
@@ -16,11 +13,7 @@ using S = std::string;
 using Sv = std::string_view;
 using Sz = std::size_t;
 using IA = std::invalid_argument;
-using media_detail::Size;
-constexpr int kMinPx = 295936;
-constexpr int kCell = image_patch_edge * image_downsample_ratio;
 constexpr int kPVal = 3 * image_patch_edge * image_patch_edge;
-constexpr auto kMaxBuf = 128 * Sz{1024} * 1024;
 constexpr Sv kCallsPre = "\n\n<｜DSML｜ calls>";
 constexpr Sv kAltOpen = "<｜DSML｜ tool_calls>";
 constexpr Sv kAltPre = "\n\n<｜DSML｜ tool_calls>";
@@ -33,11 +26,6 @@ constexpr auto chk = [](bool ok, const char* m) {
 constexpr auto mext = [](int p) {
     return (p + image_downsample_ratio - 1) / image_downsample_ratio;
 };
-constexpr auto r_even = [](double v) {
-    const int w = static_cast<int>(v);
-    const double f = v - w;
-    return w + static_cast<int>(f > 0.5 || (f == 0.5 && w % 2 != 0));
-};
 constexpr auto guard = [](SglangErrorV1* err, auto&& fn) noexcept -> int {
     try {
         return delivered(err, fn());
@@ -45,89 +33,6 @@ constexpr auto guard = [](SglangErrorV1* err, auto&& fn) noexcept -> int {
         return current_exception(err);
     }
 };
-Size target_size(Size src) {
-    if (const auto px = static_cast<Sz>(src.height) * src.width; px < kMinPx) {
-        const double s = std::sqrt(kMinPx / static_cast<double>(px));
-        src = {static_cast<int>(src.height * s), static_cast<int>(src.width * s)};
-    }
-    const int pe = image_patch_edge;
-    const Size al((src.height + pe - 1) / pe * pe, (src.width + pe - 1) / pe * pe);
-    if (image_span_tokens(al.height / pe, al.width / pe) <= image_max_span_tokens)
-        return al;
-    const double r = static_cast<double>(src.height) / src.width;
-    const double w = std::sqrt(((image_max_span_tokens - 2) / r) + 0.25) - 0.5;
-    const double h = w * r;
-    if (w < 1.0)
-        return {(image_max_span_tokens - 2) / 2 * kCell, kCell};
-    if (h < 1.0)
-        return {kCell, (image_max_span_tokens - 3) * kCell};
-    const double s =
-        std::min(std::floor(w) * kCell / src.width, std::floor(h) * kCell / src.height);
-    return {static_cast<int>(src.height * s / pe) * pe, static_cast<int>(src.width * s / pe) * pe};
-}
-constexpr auto kNorm = [] {
-    std::array<float, 256> v{};
-    for (Sz b = 0; b < v.size(); ++b) {
-        const auto bits =
-            std::bit_cast<std::uint32_t>(((static_cast<float>(b) / 255.0F) - 0.5F) / 0.5F);
-        v[b] = std::bit_cast<float>((bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U);
-    }
-    return v;
-}();
-std::vector<float> img_patches(const std::uint8_t* px, Size src, Size tgt) {
-    Size cont = tgt;
-    const double ir = static_cast<double>(src.width) / src.height;
-    const double tr = static_cast<double>(tgt.width) / tgt.height;
-    if (ir > tr)
-        cont.height = r_even(static_cast<double>(src.height) / src.width * tgt.width);
-    else if (ir < tr)
-        cont.width = r_even(static_cast<double>(src.width) / src.height * tgt.height);
-    chk(cont.height >= 1 && cont.width >= 1, "Image aspect ratio is too extreme to resize");
-    const auto top = r_even((tgt.height - cont.height) * 0.5);
-    const auto left = r_even((tgt.width - cont.width) * 0.5);
-    media_detail::Resize rsz(src, cont, media_detail::ResizeFilter::PillowBicubic, kMaxBuf);
-    const auto* rgb = rsz.apply(px);
-    std::vector<float> out(media_detail::rgb_bytes(tgt), kNorm[127]);
-    const int pe = image_patch_edge;
-    const int pw = tgt.width / pe;
-    for (int r = 0; r < cont.height; ++r)
-        for (int c = 0; c < cont.width; ++c) {
-            const int y = r + top;
-            const int x = c + left;
-            const auto off =
-                (((static_cast<Sz>(y / pe) * static_cast<Sz>(pw)) + static_cast<Sz>(x / pe)) *
-                 kPVal) +
-                (static_cast<Sz>(y % pe) * static_cast<Sz>(pe)) + static_cast<Sz>(x % pe);
-            const auto p = ((static_cast<Sz>(r) * cont.width) + c) * 3;
-            for (Sz ch = 0; ch < 3; ++ch)
-                out[off + (ch * pe * pe)] = kNorm[rgb[p + ch]];
-        }
-    return out;
-}
-template <class M>
-int prep_rgb([[maybe_unused]] M* m, const SglangModelRgbV1* in, SglangModelPreparedMediaSinkV1 sink,
-             void* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        chk(in && in->kind == SGLANG_MODEL_IMAGE && in->pixels && in->height >= 1 &&
-                in->height <= image_max_source_dimension && in->width >= 1 &&
-                in->width <= image_max_source_dimension && in->source_frame_count == 0 &&
-                in->source_fps == 0 && in->source_indices.size == 0,
-            "Expected a bounded RGB8 image for DeepSeek-V4.1");
-        const auto px = static_cast<Sz>(in->height) * in->width;
-        chk(px <= image_max_source_pixels && in->pixel_bytes == px * 3,
-            "Expected a bounded RGB8 image for DeepSeek-V4.1");
-        const Size src(in->height, in->width);
-        const auto tgt = target_size(src);
-        const int h = tgt.height / image_patch_edge;
-        const int w = tgt.width / image_patch_edge;
-        chk(h >= 1 && w >= 1 && image_span_tokens(h, w) <= image_max_span_tokens,
-            "Image dimensions do not fit the DeepSeek-V4.1 token grid");
-        const auto ps = img_patches(in->pixels, src, tgt);
-        const SglangModelMediaPartV1 pt(SGLANG_MODEL_IMAGE, 1, h, w, nullptr, 0, ps.data(),
-                                        ps.size());
-        return sink(out, &pt);
-    });
-}
 struct NamedTool {
     S name;
     Sz index;
@@ -394,7 +299,6 @@ struct Parser {
 Sz image_span_tokens(int ph, int pw) {
     return (static_cast<Sz>(mext(ph)) * (mext(pw) + 1)) + 2;
 }
-constinit const decltype(SglangModelV1::prepare_rgb) prepare_rgb = prep_rgb<void>;
 int expand_media([[maybe_unused]] const void* m, SglangModelTokensV1 in,
                  const SglangModelMediaPartV1* parts, Sz count, SglangModelTokenSinkV1 sink,
                  void* out, SglangErrorV1* err) {

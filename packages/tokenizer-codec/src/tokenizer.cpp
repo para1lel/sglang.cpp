@@ -1,9 +1,8 @@
-#include "sglang/tokenizer/tokenizer.h"
+#include "sglang/tokenizer_codec/tokenizer.h"
 
 #include "sglang/json.h"
-#include "sglang/tokenizer/digest.h"
-#include "sglang/tokenizer/regex.h"
-#include "sglang/tokenizer/unicode.h"
+#include "sglang/tokenizer_codec/digest.h"
+#include "sglang/tokenizer_codec/regex.h"
 #include "sglang/utf8.h"
 
 #include <openssl/evp.h>
@@ -17,6 +16,7 @@
 #include <bit>
 #include <bitset>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,7 +27,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace sglang {
+namespace sglang::tokenizer_codec {
 namespace {
 using Str = std::string;
 using Sv = std::string_view;
@@ -63,19 +63,22 @@ constexpr auto skip = [](Sz e, Sz n, auto p) {
         ++e;
     return e;
 };
-const icu::FilteredNormalizer2& nfc9() {
-    static const icu::UnicodeSet flt = [] {
+struct Nfc9 {
+    icu::UnicodeSet flt;
+    icu::FilteredNormalizer2 norm;
+    static icu::UnicodeSet make_filter() {
         UErrorCode s = U_ZERO_ERROR;
         icu::UnicodeSet u(icu::UnicodeString(u"[:age=9.0:]"), s);
         return icu_ok(s), u.freeze(), u;
-    }();
-    static const auto norm = [] {
+    }
+    static const icu::Normalizer2& base_nfc() {
         UErrorCode s = U_ZERO_ERROR;
         const auto* base = icu::Normalizer2::getNFCInstance(s);
-        return icu_ok(s), icu::FilteredNormalizer2(*base, flt);
-    }();
-    return norm;
-}
+        return icu_ok(s), *base;
+    }
+    Nfc9() : flt(make_filter()), norm(base_nfc(), flt) {
+    }
+};
 template <bool P = false> unsigned props(char32_t c) {
     if (c < 128) {
         if ((c | 32U) >= U'a' && (c | 32U) <= U'z')
@@ -98,9 +101,8 @@ template <bool P = false> unsigned props(char32_t c) {
             return ms[i].second;
     return u_isUWhiteSpace(p) != 0 ? kSp : 0;
 }
-U32 norm_large(U32 in) {
+U32 norm_large(U32 in, const icu::FilteredNormalizer2& n) {
     using Sc = std::pair<char32_t, unsigned>;
-    const auto& n = nfc9();
     Vec<Sc> dec;
     icu::UnicodeString m;
     for (const auto pt : in)
@@ -133,13 +135,13 @@ U32 norm_large(U32 in) {
     }
     return in;
 }
-Str norm_checked(Sv bytes) {
+Str norm_checked(Sv bytes, const icu::FilteredNormalizer2& n) {
     if (!valid_utf8(bytes))
         throw Inv("Invalid UTF-8 input");
     Str out;
     icu::StringByteSink<Str> sink(&out);
     UErrorCode s = U_ZERO_ERROR;
-    nfc9().normalizeUTF8(0, {bytes.data(), static_cast<int32_t>(bytes.size())}, sink, nullptr, s);
+    n.normalizeUTF8(0, {bytes.data(), static_cast<int32_t>(bytes.size())}, sink, nullptr, s);
     return icu_ok(s), out;
 }
 Sz match_apos(U32v t, Sz s) {
@@ -182,22 +184,86 @@ template <bool Ds> Sz piece_end(U32v t, Flags f, Sz s) {
         return le;
     return e == n || e <= s + 1 ? e : e - 1;
 }
+void split_qwen_pieces(const icu::FilteredNormalizer2& n, Sv bytes,
+                       const std::function<void(Sv)>& consume) {
+    auto text =
+        !is_asc(bytes) && fits(bytes) ? read_utf8(norm_checked(bytes, n)) : read_utf8(bytes);
+    if (!is_asc(bytes) && !fits(bytes))
+        text = norm_large(std::move(text), n);
+    Vec<U8> f(text.size());
+    for (Sz i = 0; i < text.size(); ++i)
+        f[i] = u8(props(text[i]));
+    Str p;
+    for (Sz s = 0; s < text.size(); consume(p)) {
+        const auto e = piece_end<false>(text, f, s);
+        for (p.clear(); s < e;)
+            append_utf8(p, text[s++]);
+    }
+}
+void split_deepseek_pieces([[maybe_unused]] const icu::FilteredNormalizer2& norm, Sv bytes,
+                           const std::function<void(Sv)>& consume) {
+    const auto text = read_utf8(bytes);
+    Vec<U8> f(text.size());
+    for (Sz i = 0; i < text.size(); ++i) {
+        const auto c = text[i];
+        f[i] = u8(props<true>(c) |
+                  ((c >= U'一' && c <= U'龥') || (c >= 0x3040 && c <= 0x30ff) ? kCjk : 0));
+    }
+    Sz cur = 0;
+    const auto emit = [&](Sz end) {
+        Sz len = 0;
+        for (; cur < end; ++cur)
+            len += 1U + sz(text[cur] >= 0x80) + sz(text[cur] >= 0x800) + sz(text[cur] >= 0x10000);
+        if (len != 0)
+            consume(bytes.substr(0, len)), bytes.remove_prefix(len);
+    };
+    for (Sz s = 0, e = 0; s < text.size(); s = e) {
+        const auto k = f[s] & (kNum | kCjk);
+        e = skip(s + 1, k == kNum ? std::min(s + 3, text.size()) : text.size(),
+                 [&](Sz i) { return (f[i] & (kNum | kCjk)) == k; });
+        if (k != kNum) {
+            const auto st = U32v(text).substr(s, e - s);
+            const auto sf = Flags(f).subspan(s, e - s);
+            for (Sz c = 0; c < st.size();)
+                if (const auto me = piece_end<true>(st, sf, c); me == c)
+                    ++c;
+                else
+                    emit(s + c), emit(s + me), c = me;
+        }
+        emit(e);
+    }
+}
 struct Profile {
+    TokenizerProfile id;
     Sz file_size;
-    Sv sha256, added_starts;
+    Sv sha256_hex, added_starts;
     TokenId vocab, mapped;
     std::span<const TokenId> eos;
-    decltype(&tokenizer::split_pieces) split;
+    void (*split)(const icu::FilteredNormalizer2&, Sv, const std::function<void(Sv)>&);
 };
 const Profile& profile_for(TokenizerProfile p) {
-    static constexpr std::array q_eos{end_of_text, end_of_message};
+    static constexpr std::array q_eos{qwen_end_of_text, qwen_end_of_message};
     static constexpr std::array<TokenId, 1> d_eos{1};
-    static constexpr Profile q(model::qwen_tokenizer_size, model::qwen_tokenizer_sha256, "<",
-                               model_vocab_size, model::qwen_tokenizer_mapped_vocab, q_eos,
-                               tokenizer::split_pieces);
-    static constexpr Profile d(
-        6367257, "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b", "<\xef",
-        129280, 129280, d_eos, tokenizer::split_deepseek_v41_pieces);
+    static constexpr Profile q{
+        TokenizerProfile::qwen,
+        qwen_tokenizer_size,
+        qwen_tokenizer_sha256,
+        "<",
+        qwen_vocab_size,
+        qwen_mapped_vocab,
+        q_eos,
+        split_qwen_pieces,
+    };
+    static constexpr Profile d{
+        TokenizerProfile::deepseek_v41,
+        6367257,
+        "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+        "<\xef",
+        129280,
+        129280,
+        d_eos,
+        split_deepseek_pieces,
+    };
     if (p == TokenizerProfile::qwen || p == TokenizerProfile::deepseek_v41)
         return p == TokenizerProfile::qwen ? q : d;
     throw Inv("Unknown tokenizer profile");
@@ -206,7 +272,7 @@ json::Value read_cp(const std::filesystem::path& path, const Profile& pf) {
     std::ifstream in(path, std::ios::binary);
     Str b(pf.file_size, '\0');
     if (!in.read(b.data(), static_cast<std::streamsize>(b.size())) ||
-        in.peek() != std::char_traits<char>::eof() || in.bad() || tokenizer::sha256(b) != pf.sha256)
+        in.peek() != std::char_traits<char>::eof() || in.bad() || sha256(b) != pf.sha256_hex)
         throw std::runtime_error("Cannot read pinned tokenizer.json or SHA-256 differs");
     return json::parse(b);
 }
@@ -218,7 +284,7 @@ constexpr auto req = [](auto v) {
         throw std::bad_optional_access();
     return *v;
 };
-using namespace tokenizer::regex;
+using namespace regex;
 using Kind = Expression::Kind;
 using Utf8 = std::array<unsigned, 4>;
 using VR = Vec<Range>;
@@ -460,21 +526,18 @@ struct Nfa {
                     byte_range(enc(lo), enc(hi), ep, len);
     }
     void xml_text(Ep ep) {
-        static const auto t = [] {
-            Vec<std::array<int, 128>> tr(1);
-            for (const Sv mk : {"</parameter>", "<parameter=", "</function>", "</tool_call>"})
-                for (Sz p = 0, i = 0; i < mk.size(); ++i) {
-                    const auto b = u8(mk[i]);
-                    if (i + 1 == mk.size()) {
-                        tr[p][b] = dead_state;
-                        break;
-                    }
-                    if (tr[p][b] == 0)
-                        tr[p][b] = i32(tr.size()), tr.emplace_back();
-                    p = sz(tr[p][b]);
+        Vec<std::array<int, 128>> t(1);
+        for (const Sv mk : {"</parameter>", "<parameter=", "</function>", "</tool_call>"})
+            for (Sz p = 0, i = 0; i < mk.size(); ++i) {
+                const auto b = u8(mk[i]);
+                if (i + 1 == mk.size()) {
+                    t[p][b] = dead_state;
+                    break;
                 }
-            return tr;
-        }();
+                if (t[p][b] == 0)
+                    t[p][b] = i32(t.size()), t.emplace_back();
+                p = sz(t[p][b]);
+            }
         const int root = add();
         nodes[ep.first].first.push_back(root);
         for (Sz i = 1; i < t.size(); ++i)
@@ -609,24 +672,19 @@ VS minimize(const VS& sts, Sz lim) {
     }
 }
 }
-tokenizer::Sha256Digest tokenizer::sha256_digest(Sv bytes) {
-    thread_local const auto ctx = [] {
-        const std::unique_ptr<EVP_MD, decltype(&EVP_MD_free)> alg(
-            EVP_MD_fetch(nullptr, "SHA256", nullptr), EVP_MD_free);
-        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> c(EVP_MD_CTX_new(),
-                                                                  EVP_MD_CTX_free);
-        if (!alg || !c || EVP_DigestInit_ex2(c.get(), alg.get(), nullptr) != 1)
-            throw std::runtime_error("Cannot initialize SHA-256 digest");
-        return c;
-    }();
-    Sha256Digest d;
-    if (EVP_DigestInit_ex2(ctx.get(), nullptr, nullptr) != 1 ||
+Sha256Digest sha256_digest(Sv bytes) {
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
+                                                                      &EVP_MD_CTX_free);
+    Sha256Digest d{};
+    unsigned int len = 0;
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1 ||
         EVP_DigestUpdate(ctx.get(), bytes.data(), bytes.size()) != 1 ||
-        EVP_DigestFinal_ex(ctx.get(), reinterpret_cast<U8*>(d.data()), nullptr) != 1)
+        EVP_DigestFinal_ex(ctx.get(), reinterpret_cast<U8*>(d.data()), &len) != 1 ||
+        len != d.size())
         throw std::runtime_error("Cannot compute SHA-256 digest");
     return d;
 }
-Str tokenizer::format_sha256(const Sha256Digest& digest) {
+Str format_sha256(const Sha256Digest& digest) {
     constexpr Sv h = "0123456789abcdef";
     Str out(2 * digest.size(), '\0');
     Sz o = 0;
@@ -634,100 +692,27 @@ Str tokenizer::format_sha256(const Sha256Digest& digest) {
         out[o++] = h[b >> 4], out[o++] = h[b & 0xf];
     return out;
 }
-Str tokenizer::sha256(Sv bytes) {
+Str sha256(Sv bytes) {
     return format_sha256(sha256_digest(bytes));
 }
-Str tokenizer::normalize_nfc(Sv bytes) {
-    if (is_asc(bytes))
-        return Str(bytes);
-    if (fits(bytes))
-        return norm_checked(bytes);
-    Str out;
-    for (const auto s : norm_large(read_utf8(bytes)))
-        append_utf8(out, s);
-    return out;
-}
-U32 tokenizer::casefold(U32v text) {
-    U32 out;
-    for (const auto pt : text)
-        if (pt < 128) {
-            out += pt >= U'A' && pt <= U'Z' ? pt + 32 : pt;
-        } else if (pt > 0x10ffff || U_IS_SURROGATE(pt) || !age_le(uc(pt), 15)) {
-            out += pt;
-        } else {
-            icu::UnicodeString s(uc(pt));
-            s.foldCase();
-            for (int32_t i = 0; i < s.length();) {
-                const auto sc = s.char32At(i);
-                out += c32(sc), i += 1 + static_cast<int32_t>(sc > 0xffff);
-            }
-        }
-    return out;
-}
-void tokenizer::split_pieces(Sv bytes, const std::function<void(Sv)>& consume) {
-    auto text = !is_asc(bytes) && fits(bytes) ? read_utf8(norm_checked(bytes)) : read_utf8(bytes);
-    if (!is_asc(bytes) && !fits(bytes))
-        text = norm_large(std::move(text));
-    Vec<U8> f(text.size());
-    for (Sz i = 0; i < text.size(); ++i)
-        f[i] = u8(props(text[i]));
-    Str p;
-    for (Sz s = 0; s < text.size(); consume(p)) {
-        const auto e = piece_end<false>(text, f, s);
-        for (p.clear(); s < e;)
-            append_utf8(p, text[s++]);
-    }
-}
-void tokenizer::split_deepseek_v41_pieces(Sv bytes, const std::function<void(Sv)>& consume) {
-    const auto text = read_utf8(bytes);
-    Vec<U8> f(text.size());
-    for (Sz i = 0; i < text.size(); ++i) {
-        const auto c = text[i];
-        f[i] = u8(props<true>(c) |
-                  ((c >= U'一' && c <= U'龥') || (c >= 0x3040 && c <= 0x30ff) ? kCjk : 0));
-    }
-    Sz cur = 0;
-    const auto emit = [&](Sz end) {
-        Sz len = 0;
-        for (; cur < end; ++cur)
-            len += 1U + sz(text[cur] >= 0x80) + sz(text[cur] >= 0x800) + sz(text[cur] >= 0x10000);
-        if (len != 0)
-            consume(bytes.substr(0, len)), bytes.remove_prefix(len);
-    };
-    for (Sz s = 0, e = 0; s < text.size(); s = e) {
-        const auto k = f[s] & (kNum | kCjk);
-        e = skip(s + 1, k == kNum ? std::min(s + 3, text.size()) : text.size(),
-                 [&](Sz i) { return (f[i] & (kNum | kCjk)) == k; });
-        if (k != kNum) {
-            const auto st = U32v(text).substr(s, e - s);
-            const auto sf = Flags(f).subspan(s, e - s);
-            for (Sz c = 0; c < st.size();)
-                if (const auto me = piece_end<true>(st, sf, c); me == c)
-                    ++c;
-                else
-                    emit(s + c), emit(s + me), c = me;
-        }
-        emit(e);
-    }
-}
-Expression tokenizer::regex::parse(Sv p) {
+Expression regex::parse(Sv p) {
     if (p.empty() || p.size() > 1024)
         throw Inv("regex must contain 1 to 1024 UTF-8 bytes");
     return parse_generated(p);
 }
-Expression tokenizer::regex::parse_generated(Sv p) {
+Expression regex::parse_generated(Sv p) {
     return Parser{read_utf8(p), false}.pattern();
 }
-Expression tokenizer::regex::parse_tool_pattern(Sv p) {
+Expression regex::parse_tool_pattern(Sv p) {
     return Parser{read_utf8(p), true}.pattern();
 }
-VS tokenizer::regex::determinize(const Expression& e) {
+VS regex::determinize(const Expression& e) {
     return build_dfa(e, max_dfa_states);
 }
-VS tokenizer::regex::determinize_schema(const Expression& e) {
+VS regex::determinize_schema(const Expression& e) {
     return minimize(build_dfa(e, 1024), max_dfa_states);
 }
-VS tokenizer::regex::determinize_tool(const Expression& e) {
+VS regex::determinize_tool(const Expression& e) {
     return minimize(build_dfa(e, 4096), max_tool_dfa_states);
 }
 struct Tokenizer::Model {
@@ -737,6 +722,7 @@ struct Tokenizer::Model {
         TokenId res{};
     };
     const Profile& pf;
+    Nfc9 nfc;
     Vec<Str> pieces;
     Vec<bool> special;
     std::array<TokenId, 256> byte_ids{};
@@ -843,6 +829,9 @@ Tokenizer::Tokenizer(const std::filesystem::path& path, TokenizerProfile profile
                                      profile_for(profile))) {
 }
 Tokenizer::~Tokenizer() = default;
+TokenizerProfile Tokenizer::profile() const noexcept {
+    return model_->pf.id;
+}
 Vec<TokenId> Tokenizer::encode(Sv in, Sz lim, bool split_sp) const {
     return encode_impl(in, lim, split_sp, {});
 }
@@ -854,7 +843,7 @@ Vec<TokenId> Tokenizer::encode_impl(Sv in, Sz lim, bool split_sp,
                                     std::span<const std::pair<Sz, Sz>> lit) const {
     Vec<TokenId> out;
     const auto ord = [&](Sv span) {
-        model_->pf.split(span, [&](Sv b) { model_->bpe(b, out, lim); });
+        model_->pf.split(model_->nfc.norm, span, [&](Sv b) { model_->bpe(b, out, lim); });
     };
     Sz start = 0;
     const auto marks = model_->pf.added_starts;

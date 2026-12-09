@@ -1,13 +1,16 @@
-#include "sglang/media_preprocess.h"
-#include "sglang/media_resize.h"
+#include "sglang/tokenizer_codec/media_preprocess.h"
+
+#include "sglang/tokenizer_codec/media_resize.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
 
-namespace sglang {
+namespace sglang::tokenizer_codec {
 namespace {
 
 using media_detail::Resize;
@@ -22,6 +25,16 @@ constexpr int kMaxDim = 16384;
 constexpr int kMaxSrcFrames = 1000000000;
 constexpr int kMaxSelFrames = 768;
 constexpr std::size_t kByteLimit = std::size_t{256} << 20;
+
+constexpr int kDsPatch = 14;
+constexpr int kDsDown = 3;
+constexpr int kDsMaxSpan = 1024;
+constexpr int kDsMaxDim = 16384;
+constexpr std::size_t kDsMaxPx = std::size_t{16} * 1024 * 1024;
+constexpr int kDsMinPx = 295936;
+constexpr int kDsCell = kDsPatch * kDsDown;
+constexpr int kDsPVal = 3 * kDsPatch * kDsPatch;
+constexpr std::size_t kDsMaxBuf = std::size_t{128} * 1024 * 1024;
 
 void validate_rgb(const DecodedRgb& rgb) {
     if (rgb.height <= 0 || rgb.width <= 0 || rgb.height > kMaxDim || rgb.width > kMaxDim ||
@@ -44,6 +57,87 @@ int round_mult(int v, int u) {
     const int q = v / u;
     const int r = v % u;
     return u * (q + static_cast<int>((2 * r) > u || ((2 * r) == u && q % 2 != 0)));
+}
+
+int ds_mext(int p) {
+    return (p + kDsDown - 1) / kDsDown;
+}
+
+std::size_t ds_span_tokens(int ph, int pw) {
+    return (static_cast<std::size_t>(ds_mext(ph)) * (ds_mext(pw) + 1)) + 2;
+}
+
+int ds_r_even(double v) {
+    const int w = static_cast<int>(v);
+    const double f = v - w;
+    return w + static_cast<int>(f > 0.5 || (f == 0.5 && w % 2 != 0));
+}
+
+Size ds_target_size(Size src) {
+    if (const auto px = static_cast<std::size_t>(src.height) * src.width; px < kDsMinPx) {
+        const double s = std::sqrt(kDsMinPx / static_cast<double>(px));
+        src = {static_cast<int>(src.height * s), static_cast<int>(src.width * s)};
+    }
+    const Size al((src.height + kDsPatch - 1) / kDsPatch * kDsPatch,
+                  (src.width + kDsPatch - 1) / kDsPatch * kDsPatch);
+    if (ds_span_tokens(al.height / kDsPatch, al.width / kDsPatch) <= kDsMaxSpan)
+        return al;
+    const double r = static_cast<double>(src.height) / src.width;
+    const double w = std::sqrt(((kDsMaxSpan - 2) / r) + 0.25) - 0.5;
+    const double h = w * r;
+    if (w < 1.0)
+        return {(kDsMaxSpan - 2) / 2 * kDsCell, kDsCell};
+    if (h < 1.0)
+        return {kDsCell, (kDsMaxSpan - 3) * kDsCell};
+    const double s =
+        std::min(std::floor(w) * kDsCell / src.width, std::floor(h) * kDsCell / src.height);
+    return {
+        static_cast<int>(src.height * s / kDsPatch) * kDsPatch,
+        static_cast<int>(src.width * s / kDsPatch) * kDsPatch,
+    };
+}
+
+constexpr auto kDsNorm = [] {
+    std::array<float, 256> v{};
+    for (std::size_t b = 0; b < v.size(); ++b) {
+        const auto bits =
+            std::bit_cast<std::uint32_t>(((static_cast<float>(b) / 255.0F) - 0.5F) / 0.5F);
+        v[b] = std::bit_cast<float>((bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U);
+    }
+    return v;
+}();
+
+std::vector<float> ds_img_patches(const std::uint8_t* px, Size src, Size tgt) {
+    Size cont = tgt;
+    const double ir = static_cast<double>(src.width) / src.height;
+    const double tr = static_cast<double>(tgt.width) / tgt.height;
+    if (ir > tr)
+        cont.height = ds_r_even(static_cast<double>(src.height) / src.width * tgt.width);
+    else if (ir < tr)
+        cont.width = ds_r_even(static_cast<double>(src.width) / src.height * tgt.height);
+    if (cont.height < 1 || cont.width < 1)
+        throw std::invalid_argument("Image aspect ratio is too extreme to resize");
+    const auto top = ds_r_even((tgt.height - cont.height) * 0.5);
+    const auto left = ds_r_even((tgt.width - cont.width) * 0.5);
+    Resize rsz(src, cont, ResizeFilter::PillowBicubic, kDsMaxBuf);
+    const auto* rgb = rsz.apply(px);
+    std::vector<float> out(rgb_bytes(tgt), kDsNorm[127]);
+    const int pw = tgt.width / kDsPatch;
+    for (int r = 0; r < cont.height; ++r)
+        for (int c = 0; c < cont.width; ++c) {
+            const int y = r + top;
+            const int x = c + left;
+            const auto off =
+                (((static_cast<std::size_t>(y / kDsPatch) * static_cast<std::size_t>(pw)) +
+                  static_cast<std::size_t>(x / kDsPatch)) *
+                 kDsPVal) +
+                (static_cast<std::size_t>(y % kDsPatch) * static_cast<std::size_t>(kDsPatch)) +
+                static_cast<std::size_t>(x % kDsPatch);
+            const auto p = ((static_cast<std::size_t>(r) * cont.width) + c) * 3;
+            for (std::size_t ch = 0; ch < 3; ++ch)
+                out[off + (ch * kDsPatch * kDsPatch)] = kDsNorm[rgb[p + ch]];
+        }
+    return out;
 }
 
 struct ResizeSpec {
@@ -217,6 +311,22 @@ MediaPatches preprocess_video(const DecodedRgb& vid, const VideoMetadata& md,
     }
     res.frame_indices = std::move(sel);
     return res;
+}
+
+DeepSeekMediaPatches preprocess_deepseek_image(const DecodedRgb& img) {
+    if (img.data == nullptr || img.height < 1 || img.height > kDsMaxDim || img.width < 1 ||
+        img.width > kDsMaxDim || img.frame_count != 1)
+        throw std::invalid_argument("Expected a bounded RGB8 image for DeepSeek-V4.1");
+    const auto px = static_cast<std::size_t>(img.height) * img.width;
+    if (px > kDsMaxPx || img.size_bytes != px * 3)
+        throw std::invalid_argument("Expected a bounded RGB8 image for DeepSeek-V4.1");
+    const Size src{img.height, img.width};
+    const auto tgt = ds_target_size(src);
+    const int h = tgt.height / kDsPatch;
+    const int w = tgt.width / kDsPatch;
+    if (h < 1 || w < 1 || ds_span_tokens(h, w) > kDsMaxSpan)
+        throw std::invalid_argument("Image dimensions do not fit the DeepSeek-V4.1 token grid");
+    return {h, w, ds_img_patches(img.data, src, tgt)};
 }
 
 namespace media_detail {

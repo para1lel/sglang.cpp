@@ -1,6 +1,6 @@
 #pragma once
+#include "sglang/abi/tokenizer.h"
 #include "sglang/decoder.h"
-#include "sglang/decoder_constraint.h"
 #include "sglang/model_deepseek_v41/attention.h"
 #include <atomic>
 #include <mutex>
@@ -33,15 +33,45 @@ struct Settings {
     double utilization = decoder_default_gpu_memory_utilization;
     bool model_sampling = true;
 };
+struct DeepSeekConstraint {
+    DeepSeekConstraint(const SglangTokenizerV2* api, SglangConstraintHandleV2* handle,
+                       SglangConstraintInfoV2 info);
+    ~DeepSeekConstraint();
+    DeepSeekConstraint(const DeepSeekConstraint&) = delete;
+    DeepSeekConstraint& operator=(const DeepSeekConstraint&) = delete;
+    DeepSeekConstraint(DeepSeekConstraint&&) = delete;
+    DeepSeekConstraint& operator=(DeepSeekConstraint&&) = delete;
+    int minimum_tokens() const;
+    const char* budget_error() const;
+    void candidates(int32_t state, int remaining, std::vector<int32_t>& out) const;
+    bool commit(int32_t& state, int32_t token, int remaining) const;
+
+  private:
+    const SglangTokenizerV2* api_ = nullptr;
+    SglangConstraintHandleV2* handle_ = nullptr;
+    SglangConstraintInfoV2 info_{};
+    std::string budget_error_;
+};
+struct RuntimeCapabilities {
+    SglangCapabilityV1 transport{};
+    SglangCapabilityV1 execution{};
+    SglangCapabilityV1 tokenizer{};
+};
 struct Runtime {
-    Runtime(Settings cfg, SglangCapabilityV1 transport, uint64_t startup_time,
-            SglangCapabilityV1 exec);
+    Runtime(Settings cfg, RuntimeCapabilities caps, uint64_t startup_time);
+    ~Runtime();
+    Runtime(const Runtime&) = delete;
+    Runtime& operator=(const Runtime&) = delete;
+    Runtime(Runtime&&) = delete;
+    Runtime& operator=(Runtime&&) = delete;
+    TokenizerBinding tokenizer() const noexcept;
     Settings settings;
     const SglangDepV1& dep;
     void* dep_context;
     const SglangCapabilityV1 execution;
+    const SglangTokenizerV2& tok_api;
+    std::unique_ptr<SglangTokenizerHandleV2, void (*)(SglangTokenizerHandleV2*)> tok_handle;
     std::array<int, dep_ranks> devices;
-    Tokenizer tokenizer;
     Checkpoint checkpoint;
     std::string checkpoint_path, generation_defaults;
     SglangModelProfileV1 profile{};
@@ -49,7 +79,8 @@ struct Runtime {
     std::mutex session_mutex;
     std::vector<const Session*> sessions;
 };
-std::shared_ptr<const TokenConstraint> native_constraint(const SglangModelConstraintV1* h) noexcept;
+std::shared_ptr<const DeepSeekConstraint>
+native_constraint(const SglangModelConstraintV1* h) noexcept;
 size_t memory_budget(size_t cap, double util) noexcept;
 int exception_status(SglangErrorV1* err) noexcept;
 struct TargetState;
@@ -83,7 +114,7 @@ struct MediaRootRestore {
     int32_t rank = 0, lane = 0, slot = 0, replay = 0, hit = 0;
 };
 struct TargetModel {
-    TargetModel(const Checkpoint& ckpt, const Tokenizer& tok, const SglangDepV1& api,
+    TargetModel(const Checkpoint& ckpt, TokenizerBinding tok, const SglangDepV1& api,
                 SglangDepGroupV1* g, TargetModelConfig cfg);
     void allocate_pages(int32_t cap);
     void reserve_workspace(int32_t rows);

@@ -1,4 +1,3 @@
-local prefix = not has_config("deepseek-v41") and os.getenv("CONDA_PREFIX")
 local core_headers = path.join(os.projectdir(), "core/include")
 
 local function model_archive()
@@ -13,29 +12,11 @@ target("sglang_model_qwen_options")
     add_files("src/runtime/execution/decoder_options.cpp")
 target_end()
 
-target("sglang_tokenizer")
-    model_archive()
-    add_deps("sglang_json")
-    if prefix then
-        add_sysincludedirs(path.join(prefix, "include"))
-        add_linkdirs(path.join(prefix, "lib"), {public = true})
-        add_rpathdirs(path.join(prefix, "lib"), {interface = true})
-    end
-    add_links("icuuc", "icudata", "crypto", {public = true})
-    add_files("src/tokenizer/*.cpp")
-target_end()
-
 target("sglang_checkpoint")
     model_archive()
     add_cflags("-fPIC", {force = true})
     add_deps("sglang_json")
     add_files("src/checkpoint.cpp", "src/checkpoint_file.c")
-target_end()
-
-target("sglang_media_preprocess")
-    model_archive()
-    add_cxxflags("-ffp-contract=off")
-    add_files("src/media_preprocess.cpp")
 target_end()
 
 target("sglang_model_qwen_media_identity")
@@ -46,9 +27,10 @@ target_end()
 
 target("sglang_model_qwen_text")
     model_archive()
-    add_deps("sglang_model_qwen_options", "sglang_tokenizer", "sglang_media_preprocess")
+    add_deps("sglang_model_qwen_options", "sglang_json")
     add_includedirs("../ops-qwen/include")
-    add_files("src/plugin/model_state.cpp", "apps/server/qwen/*.cpp")
+    add_files("src/plugin/constraint_client.cpp", "src/plugin/model_state.cpp",
+              "apps/server/qwen/*.cpp")
 target_end()
 
 if not has_config("qwen") then
@@ -62,8 +44,8 @@ target("sglang-model-qwen")
     set_targetdir("$(builddir)/packages/model-qwen")
     add_rules("sglang.plugin")
     add_deps("sglang_model_qwen_text", "sglang_decoder")
-    add_deps("sglang-execution-cuda", "sglang-parallel-runtime", "sglang-sequence-cache",
-             {inherit = false})
+    add_deps("sglang-tokenizer-codec", "sglang-execution-cuda", "sglang-parallel-runtime",
+             "sglang-sequence-cache", {inherit = false})
     add_includedirs("../model-qwen-decoder/include", "../ops-qwen/include",
                     "../model-qwen-vision/include", "../execution-cuda/include",
                     "../parallel-runtime/include", "../sequence-cache/include")

@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace sglang {
+namespace sglang::tokenizer_codec {
 
 struct DecodedRgb {
     const std::uint8_t* data = nullptr;
@@ -32,9 +32,15 @@ struct MediaPatches {
     std::vector<double> timestamps_seconds;
 };
 
-std::vector<int> sample_video_frames(int source_frame_count, double source_fps);
-MediaPatches preprocess_image(const DecodedRgb& image);
-MediaPatches preprocess_video(const DecodedRgb& video, const VideoMetadata& metadata,
-                              VideoPreprocess profile);
+struct DeepSeekMediaPatches {
+    int patch_height = 0;
+    int patch_width = 0;
+    std::vector<float> pixels;
+};
+
+std::vector<int> sample_video_frames(int count, double fps);
+MediaPatches preprocess_image(const DecodedRgb& img);
+MediaPatches preprocess_video(const DecodedRgb& vid, const VideoMetadata& md, VideoPreprocess prof);
+DeepSeekMediaPatches preprocess_deepseek_image(const DecodedRgb& img);
 
 }

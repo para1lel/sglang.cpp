@@ -153,7 +153,7 @@ struct Request {
                           tok == options.stop_token_id ||
                           std::ranges::find(stops, tok) != stops.end();
         i32 fin = kFNone;
-        if (constraint && cursor.commit(tok, *constraint, remaining()))
+        if (constraint && constraint->commit(constraint_state, tok, remaining()))
             fin = kFCons;
         else if (stop)
             fin = kFStop;
@@ -169,8 +169,8 @@ struct Request {
     std::vector<i32> prompt, generated, stops, labels;
     std::vector<RequestImage> images;
     std::vector<SglangModelLogitBiasV1> biases;
-    std::shared_ptr<const TokenConstraint> constraint;
-    ConstraintCursor cursor;
+    std::shared_ptr<const DeepSeekConstraint> constraint;
+    int32_t constraint_state = 0;
     DraftRandom random;
     i32 committed, prefix_hit, replay_begin;
     const void* callbacks;
@@ -203,7 +203,7 @@ struct Sampler {
         if (r.has_penalties() || !r.biases.empty() || r.generated.size() < as<sz>(o.min_new_tokens))
             adj.assign(lg.begin(), lg.end()), adjust_logits(r, adj), lg = adj;
         if (r.constraint)
-            r.cursor.candidates(*r.constraint, r.remaining()), ord = r.cursor.ids();
+            r.constraint->candidates(r.constraint_state, r.remaining(), ord);
         else
             ord.resize(kV), std::iota(ord.begin(), ord.end(), 0);
         const auto ranked = [lg](i32 a, i32 b) {
@@ -369,7 +369,7 @@ TargetModel make_target(const Runtime& rt, const Opts& o, SglangDepGroupV1* g,
                         const DevicePools& pools) {
     const DevicePoolScope scope(pools);
     return {rt.checkpoint,
-            rt.tokenizer,
+            rt.tokenizer(),
             rt.dep,
             g,
             {o.max_lanes, o.page_tokens, 1, o.max_target_rows, o.mtp_steps != 0}};

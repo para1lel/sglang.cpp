@@ -1,3 +1,4 @@
+#include "sglang/abi/tokenizer.h"
 #include "sglang/decoder.h"
 #include "sglang/execution/cuda_api.h"
 #include "sglang/model_qwen/detail/plugin/model_state.h"
@@ -108,6 +109,7 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
             require(*host, SGLANG_PARALLEL_CAPABILITY),
             require(*host, SGLANG_SEQUENCE_CACHE_CAPABILITY),
         };
+        const auto tokenizer_cap = require(*host, SGLANG_TOKENIZER_CAPABILITY);
         auto* st = new ModelPluginState{{}, {}};
         *instance = st;
         SglangStringV1 accel{};
@@ -126,8 +128,8 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
             return r;
         if (accel.size != 0)
             cfg.serving.accelerator = view(accel);
-        st->serving =
-            create_model(std::move(cfg.serving), {st->batch.context, encode_media, nullptr, st});
+        st->serving = create_model(std::move(cfg.serving),
+                                   {st->batch.context, encode_media, nullptr, st, tokenizer_cap});
         return SGLANG_MODEL_OK;
     } catch (...) {
         return current_exception(error);
@@ -162,6 +164,7 @@ constexpr SglangDependencyV1 kDeps[]{
     {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
     {SGLANG_PARALLEL_CAPABILITY, "^1.0.0"},
     {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^2.0.0"},
+    {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0"},
 };
 const SglangPluginV1 kPlugin{
     SGLANG_PLUGIN_ABI_V1,

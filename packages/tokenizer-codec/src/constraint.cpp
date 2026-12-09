@@ -1,7 +1,8 @@
-#include "sglang/decoder_constraint.h"
+#include "sglang/tokenizer_codec/constraint.h"
+
 #include "sglang/json.h"
-#include "sglang/tokenizer/json_schema_pattern.h"
-#include "sglang/tokenizer/regex.h"
+#include "sglang/tokenizer_codec/json_schema_pattern.h"
+#include "sglang/tokenizer_codec/regex.h"
 #include "sglang/utf8.h"
 
 #include <algorithm>
@@ -12,12 +13,12 @@
 #include <map>
 #include <ranges>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 #include <variant>
 
-namespace sglang {
+namespace sglang::tokenizer_codec {
 namespace {
-namespace regex = tokenizer::regex;
 template <class T> using Vec = std::vector<T>;
 using Ptr = std::shared_ptr<const TokenConstraint>;
 using Val = json::Value;
@@ -31,7 +32,6 @@ using SSet = std::bitset<regex::max_tool_dfa_states>;
 using Inv = std::invalid_argument;
 using Piece = std::pair<TokenId, Sv>;
 using Trig = std::pair<Sv, int>;
-constexpr std::array kEos{end_of_text, end_of_message};
 constexpr int kInf = std::numeric_limits<int>::max();
 constexpr int kDead = regex::dead_state;
 constexpr Sz kMaxC = constraint_max_candidates;
@@ -45,6 +45,12 @@ constexpr Sv kStr = R"json("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u(?:[0-9a-ce-fA-
                     R"json([0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})))*")json";
 constexpr auto* kGE = "Expected ebnf with one root rule and nonempty double-quoted string "
                       "alternatives";
+constexpr json::ParseOptions kPythonJson{
+    .ordered = true,
+    .last_key_wins = true,
+    .wide_integers = true,
+    .float_range = json::FloatRange::allow_underflow_and_overflow,
+};
 constexpr auto arr = [](auto... xs) { return std::array{xs...}; };
 constexpr auto i32 = [](auto x) { return static_cast<int>(x); };
 constexpr auto u8 = [](char c) { return static_cast<U8>(c); };
@@ -138,14 +144,13 @@ std::pair<Vec<int>, int> tok_tgts(const Vec<RSt>& sts, const RSt& st,
     return {std::move(tgts), *m > i32(kMaxC) ? i32(m - cnts.begin()) : kDead};
 }
 }
-Str tokenizer::regex_literal(Sv value) {
+Str regex_literal(Sv value) {
     Str p;
     for (const char c : value)
         p += Sv(R"(\.^$|?*+()[]{})").find(c) != Sv::npos ? Str{'\\', c} : Str(1, c);
     return p;
 }
 namespace {
-using tokenizer::regex_literal;
 constexpr auto jlit = [](Sv v) {
     Str j;
     return json::append_quoted(j, v, true), regex_literal(j);
@@ -361,7 +366,7 @@ struct Compiler {
             return sreq(lo <= hi, "minItems exceeds maxItems"), Arr{it, lo, hi};
         }
         if (tp == "string")
-            return Str(xml ? tokenizer::xml_string_pattern : kStr);
+            return Str(xml ? xml_string_pattern : kStr);
         for (const auto& [k, pat] :
              arr(std::pair<Sv, Sv>{"boolean", "(?:true|false)"}, std::pair<Sv, Sv>{"null", "null"},
                  std::pair<Sv, Sv>{"integer", kInt}, std::pair<Sv, Sv>{"number", kNum}))
@@ -424,49 +429,20 @@ Vec<int> min_dists(const Vec<RSt>& sts, const Vec<SSet>& prev) {
 TokenConstraint::TokenConstraint(const Tokenizer& tok)
     : nodes_(1), vocab_size_(tok.vocab_size()), eos_ids_(tok.eos_ids()) {
 }
-TokenConstraint::TokenConstraint(const SglangQwenConstraintV1& view) : view_(view), eos_ids_(kEos) {
-    view_.retain(view_.context);
-}
-TokenConstraint::~TokenConstraint() {
-    if (has(view_.release))
-        view_.release(view_.context);
-}
-SglangQwenConstraintNodeV1 TokenConstraint::node(int idx) const noexcept {
-    if (has(view_.node))
-        return view_.node(view_.context, idx);
-    const auto& e = nodes_[idx];
-    return {e.edges.data(), e.edges.size(), i32(e.accepting), e.minimum, e.fallback};
-}
-const U8* TokenConstraint::minimums() const noexcept {
-    return reinterpret_cast<const U8*>(std::as_bytes(std::span(nodes_)).data()) +
-           offsetof(Node, minimum);
-}
-size_t TokenConstraint::minimum_stride() noexcept {
-    return sizeof(Node);
-}
-int TokenConstraint::node_minimum(int idx) const noexcept {
-    if (!has(view_.minimums))
-        return nodes_[idx].minimum;
-    int32_t res{};
-    return std::memcpy(&res, view_.minimums + (sz(idx) * view_.minimum_stride), 4), res;
-}
+TokenConstraint::~TokenConstraint() = default;
 int TokenConstraint::minimum_tokens() const {
-    if (has(view_.node))
-        return view_.minimum_tokens;
     return is_triggered() && nodes_[0].minimum != kInf ? 0 : nodes_[0].minimum;
 }
 bool TokenConstraint::is_triggered() const {
-    return has(view_.node) ? view_.triggered != 0 : kind_ == Kind::triggered;
+    return kind_ == Kind::triggered;
 }
 bool TokenConstraint::uses_wide_mask() const {
-    return has(view_.node) ? view_.wide_mask != 0 : uses_wide_mask_;
+    return uses_wide_mask_;
 }
 bool TokenConstraint::is_regex() const {
-    return has(view_.node) ? view_.regex != 0 : kind_ == Kind::regex;
+    return kind_ == Kind::regex;
 }
 const char* TokenConstraint::budget_error() const {
-    if (has(view_.node))
-        return view_.budget_error;
     if (kind_ == Kind::regex)
         return "max_tokens is too small to complete the regex";
     if (kind_ == Kind::json_schema)
@@ -477,65 +453,67 @@ const char* TokenConstraint::budget_error() const {
         return "max_tokens is too small to complete a tool call";
     throw std::logic_error("Unknown output constraint");
 }
-int TokenConstraint::target(const SglangQwenConstraintNodeV1& nd, int tok) {
-    const std::span es(nd.edges, nd.edge_count);
+int TokenConstraint::target(const Node& nd, int tok) {
     const auto it =
-        std::ranges::lower_bound(es, tok, {}, [](const auto& e) { return i32(e.token); });
-    return it != es.end() && i32(it->token) == tok ? it->next : nd.fallback;
+        std::ranges::lower_bound(nd.edges, tok, {}, [](const auto& e) { return i32(e.token); });
+    return it != nd.edges.end() && i32(it->token) == tok ? it->next : nd.fallback;
 }
-bool constraint_eos(int tok) {
-    return std::ranges::contains(kEos, static_cast<TokenId>(tok));
+namespace {
+void append_wide_mask(ConstraintMaskOutput& out, TokenId vocab_size, bool force_mask) {
+    if (!force_mask && out.ids.size() <= kMaxC)
+        return;
+    out.mask.assign((vocab_size + 31) / 32, 0);
+    for (const int id : out.ids)
+        out.mask[static_cast<unsigned>(id) / 32] |= std::uint32_t{1}
+                                                    << (static_cast<unsigned>(id) % 32);
 }
-void ConstraintCursor::candidates(const TokenConstraint& c, int rem, bool force_mask) {
-    candidates_.clear();
-    const auto nd = c.node(node_);
-    const std::span es(nd.edges, nd.edge_count);
-    const int lim = c.is_triggered() ? kInf : rem;
-    const auto ok = [&](int nx) { return nx >= 0 && c.node_minimum(nx) < lim; };
+}
+ConstraintMaskOutput TokenConstraint::candidates(ConstraintMaskQuery query) const {
+    if (query.state < 0 || static_cast<Sz>(query.state) >= nodes_.size())
+        throw Inv("Invalid output constraint state");
+    ConstraintMaskOutput out;
+    const auto& nd = nodes_[query.state];
+    const int lim = is_triggered() ? kInf : query.remaining;
+    const auto ok = [&](int nx) { return nx >= 0 && nodes_[nx].minimum < lim; };
     if (nd.fallback < 0) {
-        for (const auto& e : es)
+        for (const auto& e : nd.edges)
             if (ok(e.next))
-                candidates_.push_back(i32(e.token));
+                out.ids.push_back(i32(e.token));
     } else {
-        auto it = es.begin();
-        for (int t = 0; t < i32(c.vocab_size_); ++t)
-            if (ok(it != es.end() && i32(it->token) == t ? (it++)->next : nd.fallback))
-                candidates_.push_back(t);
+        auto it = nd.edges.begin();
+        for (int t = 0; t < i32(vocab_size_); ++t) {
+            const int nx =
+                (it != nd.edges.end() && i32(it->token) == t) ? (it++)->next : nd.fallback;
+            if (ok(nx))
+                out.ids.push_back(t);
+        }
     }
-    if (nd.accepting != 0)
-        for (const auto id : c.eos_ids_)
-            candidates_.insert(std::ranges::lower_bound(candidates_, i32(id)), i32(id));
-    if (mask_.clear(); force_mask || candidates_.size() > kMaxC) {
-        mask_.assign((c.vocab_size_ + 31) / 32, 0);
-        for (const int id : candidates_)
-            mask_[static_cast<unsigned>(id) / 32] |= std::uint32_t{1}
-                                                     << (static_cast<unsigned>(id) % 32);
+    if (nd.accepting) {
+        out.allow_eos = true;
+        for (const auto id : eos_ids_)
+            out.ids.insert(std::ranges::lower_bound(out.ids, i32(id)), i32(id));
     }
+    append_wide_mask(out, vocab_size_, query.force_mask);
+    return out;
 }
-const Vec<int>& ConstraintCursor::ids() const {
-    return candidates_;
-}
-const Vec<std::uint32_t>& ConstraintCursor::mask() const {
-    return mask_;
-}
-void ConstraintCursor::reset_to(const ConstraintCursor& o) {
-    node_ = o.node_;
-}
-bool ConstraintCursor::commit(int tok, const TokenConstraint& c, int rem) {
-    const auto nd = c.node(node_);
-    if (nd.accepting != 0 && std::ranges::contains(c.eos_ids_, static_cast<TokenId>(tok)))
-        return true;
-    const int dst = TokenConstraint::target(nd, tok);
-    if (dst < 0 || c.node_minimum(dst) > (c.is_triggered() ? kInf - 1 : rem))
+ConstraintAdvanceOutput TokenConstraint::advance(ConstraintStep step) const {
+    if (step.state < 0 || static_cast<Sz>(step.state) >= nodes_.size())
+        throw Inv("Invalid output constraint state");
+    const auto& nd = nodes_[step.state];
+    if (nd.accepting && std::ranges::contains(eos_ids_, static_cast<TokenId>(step.token)))
+        return {step.state, true};
+    const int dst = target(nd, step.token);
+    if (dst < 0 || nodes_[dst].minimum > (is_triggered() ? kInf - 1 : step.remaining))
         throw std::logic_error("Selected token violates the output constraint");
-    const auto nx = c.node(node_ = dst);
-    return !c.is_triggered() && nx.accepting != 0 &&
-           (rem == 0 || (nx.edge_count == 0 && nx.fallback < 0));
+    const auto& nx = nodes_[dst];
+    const bool fin = !is_triggered() && nx.accepting &&
+                     (step.remaining == 0 || (nx.edges.empty() && nx.fallback < 0));
+    return {dst, fin};
 }
 void TokenConstraint::finalize_choice(Node& nd) {
     auto& es = nd.edges;
-    std::ranges::sort(es, {}, &Edge::token);
-    es.erase(std::ranges::unique(es, {}, &Edge::token).begin(), es.end());
+    std::ranges::sort(es, {}, &ConstraintEdge::token);
+    es.erase(std::ranges::unique(es, {}, &ConstraintEdge::token).begin(), es.end());
     req(es.size() <= kMaxC - eos_ids_.size(), "ebnf has too many next-token choices");
     if (nd.accepting)
         nd.minimum = 0;
@@ -611,12 +589,54 @@ Ptr TokenConstraint::compile_triggered(const Tokenizer& tok, Sv cont, TriggeredC
                 nx = 0;
     return compile_states(tok, sts, Kind::triggered);
 }
+Ptr TokenConstraint::compile_qwen_tools(const Tokenizer& tok, Sv spec_json) {
+    const auto parsed = json::parse(spec_json, kPythonJson);
+    const auto* obj = parsed.ordered_object();
+    req(has(obj), "Expected a Qwen tool constraint spec object");
+    const auto* tools_v = jget(*obj, "tools");
+    const auto* tools = has(tools_v) ? tools_v->array() : nullptr;
+    const auto* mode_v = jget(*obj, "mode");
+    const auto* par_v = jget(*obj, "parallel");
+    const auto* open_v = jget(*obj, "open_think");
+    req(has(tools) && !tools->empty() && has(mode_v) && has(par_v) && has(open_v),
+        "Invalid Qwen tool constraint specification");
+    const auto mode_u = mode_v->unsigned_integer();
+    const auto par = par_v->boolean();
+    const auto open_think = open_v->boolean();
+    if (!mode_u.has_value() || *mode_u > 2 || !par.has_value() || !open_think.has_value())
+        throw Inv("Invalid Qwen tool constraint specification");
+    Str pat = "(?:";
+    for (Sz i = 0; i < tools->size(); ++i) {
+        const auto* to = (*tools)[i].ordered_object();
+        const auto* fn_v = has(to) ? jget(*to, "function") : nullptr;
+        const auto* fn = has(fn_v) ? fn_v->ordered_object() : nullptr;
+        const auto* nm_v = has(fn) ? jget(*fn, "name") : nullptr;
+        const auto nm = has(nm_v) ? nm_v->string() : std::optional<Sv>{};
+        if (!nm.has_value())
+            throw Inv("Expected unique function tools with valid names");
+        const auto* st = jget(*fn, "strict");
+        pat += (i != 0 ? "|" : "") + regex_literal("\n<function=" + Str(*nm) + ">\n");
+        try {
+            pat += has(st) && st->boolean().value_or(false)
+                       ? xml_parameters_pattern(jget(*fn, "parameters"))
+                       : "(?:\n|(?:<parameter=[^<>\\x00-\\x1f]+>\n" + Str(xml_string_pattern) +
+                             "\n</parameter>\n)+)";
+        } catch (const Inv& e) {
+            throw Inv("Strict tool " + Str(*nm) + ": " + e.what());
+        }
+        pat += regex_literal("</function>\n</tool_call>");
+    }
+    pat += ')';
+    return compile_triggered(tok, pat, static_cast<TriggeredConstraintMode>(*mode_u), "<tool_call>",
+                             *par, *open_think ? Sv{"</think>"} : Sv{});
+}
 void TokenConstraint::prune_regex_node(Sz idx, const Vec<int>& min) {
     auto& nd = nodes_[idx];
     nd.minimum = min[idx];
     const auto live = [&](int nx) { return nx != kDead && min[nx] != kInf; };
     if (!live(nd.fallback))
-        nd.fallback = kDead, std::erase_if(nd.edges, [&](const Edge& e) { return !live(e.next); });
+        nd.fallback = kDead,
+        std::erase_if(nd.edges, [&](const ConstraintEdge& e) { return !live(e.next); });
     else
         for (auto& e : nd.edges)
             e.next = live(e.next) ? e.next : kDead;
@@ -663,7 +683,7 @@ Ptr TokenConstraint::compile_states(const Tokenizer& tok, const Vec<RSt>& sts, K
         res->prune_regex_node(i, min);
     return req(res->minimum_tokens() != kInf, "regex cannot be represented by the tokenizer"), res;
 }
-Str tokenizer::xml_parameters_pattern(const Val* schema) {
+Str xml_parameters_pattern(const Val* schema) {
     if (!has(schema) || schema->is_null())
         return "\n";
     const auto& s = flds(*schema);

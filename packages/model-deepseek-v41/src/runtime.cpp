@@ -3,7 +3,7 @@
 #include "sglang/json.h"
 #include "sglang/qwen_model_handles.h"
 #include "sglang/server/deepseek_v41_protocol.h"
-#include "sglang/tokenizer/digest.h"
+#include "sglang/sha256.h"
 #include <openssl/evp.h>
 #include <algorithm>
 #include <bit>
@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -35,6 +36,9 @@ using Cons = SglangModelConstraintV1;
 constexpr int kOk = SGLANG_MODEL_OK, kInv = SGLANG_MODEL_INVALID, kErr = SGLANG_MODEL_ERROR;
 auto& rt_of(void* p) noexcept {
     return *static_cast<Runtime*>(p);
+}
+const auto& crt_of(const void* p) noexcept {
+    return *static_cast<const Runtime*>(p);
 }
 Str bytes(std::string_view v) noexcept {
     return {v.data(), v.size()};
@@ -66,7 +70,7 @@ template <class F> int guard_ok(Err* err, F&& fn) noexcept {
 }
 struct NativeConstraint {
     Cons handle{};
-    std::shared_ptr<const TokenConstraint> value;
+    std::shared_ptr<const DeepSeekConstraint> value;
 };
 static_assert(std::is_standard_layout_v<NativeConstraint>);
 struct NativeMedia {
@@ -114,8 +118,7 @@ std::shared_ptr<const ImageInput> prepare_image(const SglangModelMediaPartV1& p)
         EVP_DigestUpdate(ctx.get(), img->patches.data(), img->patches.size() * 4) != 1 ||
         EVP_DigestFinal_ex(ctx.get(), img->digest.data(), &len) != 1 || len != img->digest.size())
         throw std::runtime_error("Cannot compute DeepSeek image digest");
-    img->digest_text =
-        tokenizer::format_sha256(std::bit_cast<tokenizer::Sha256Digest>(img->digest));
+    img->digest_text = format_sha256(std::bit_cast<Sha256Digest>(img->digest));
     img->info = {
         SGLANG_MODEL_IMAGE, 1, p.patch_height, p.patch_width, nullptr, 0, bytes(img->digest_text),
     };
@@ -269,23 +272,103 @@ std::string read_gen_defaults(const std::filesystem::path& checkpoint) {
         throw std::runtime_error("Cannot read " + path.string());
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
-int send_tokens(TokSink sink, void* out, std::span<const TokenId> toks, Err* err) {
-    return deliver(sink(out, {reinterpret_cast<const i32*>(toks.data()), toks.size()}), err);
+const SglangTokenizerV2& tokenizer_api(SglangCapabilityV1 tok) {
+    const auto* api = static_cast<const SglangTokenizerV2*>(tok.api);
+    if (api == nullptr || api->struct_size < sizeof(*api) || api->open == nullptr ||
+        api->close == nullptr || api->encode == nullptr || api->decode_piece == nullptr ||
+        api->vocab_size == nullptr || api->constraint_compile == nullptr ||
+        api->constraint_mask == nullptr || api->constraint_advance == nullptr ||
+        api->constraint_release == nullptr || api->preprocess_media == nullptr)
+        throw std::invalid_argument("Incompatible DeepSeek tokenizer capability");
+    return *api;
+}
+std::unique_ptr<SglangTokenizerHandleV2, void (*)(SglangTokenizerHandleV2*)>
+open_tokenizer(const SglangTokenizerV2& api, void* ctx, const std::filesystem::path& path) {
+    SglangTokenizerHandleV2* h = nullptr;
+    Err err{};
+    const auto& native = path.native();
+    if (api.open(ctx, bytes(native), SGLANG_TOKENIZER_PROFILE_DEEPSEEK_V41, &h, &err) !=
+            SGLANG_TOKENIZER_OK ||
+        h == nullptr)
+        throw std::runtime_error(err.message[0] != '\0' ? err.message
+                                                        : "Cannot open DeepSeek tokenizer");
+    return {h, api.close};
+}
+struct TokenBridge {
+    TokSink sink = nullptr;
+    void* out = nullptr;
+    int last_rc = 0;
+    int emit(SglangTokenSpanV2 toks) {
+        return last_rc = sink(out, {toks.data, toks.size});
+    }
+};
+int forward_tokens(void* ctx, SglangTokenSpanV2 toks) {
+    return static_cast<TokenBridge*>(ctx)->emit(toks);
+}
+struct MediaBridge {
+    SglangModelPreparedMediaSinkV1 sink = nullptr;
+    void* out = nullptr;
+    int last_rc = 0;
+    int emit(const SglangMediaPartV2* part) {
+        const SglangModelMediaPartV1 out_part{
+            part->kind, part->temporal_pairs, part->patch_height, part->patch_width, nullptr,
+            0,          part->patches,        part->patch_count,
+        };
+        return last_rc = sink(out, &out_part);
+    }
+};
+int forward_media(void* ctx, const SglangMediaPartV2* part) {
+    return static_cast<MediaBridge*>(ctx)->emit(part);
+}
+int map_tok_rc(i32 rc, Err* err) noexcept {
+    if (rc == SGLANG_TOKENIZER_OK)
+        return kOk;
+    if (rc == SGLANG_TOKENIZER_CANCELLED)
+        return deliver(1, err);
+    if (rc == SGLANG_TOKENIZER_LENGTH)
+        return SGLANG_MODEL_LENGTH;
+    if (rc == SGLANG_TOKENIZER_INVALID)
+        return kInv;
+    return kErr;
+}
+int rt_prepare_rgb(void* p, const SglangModelRgbV1* in, SglangModelPreparedMediaSinkV1 sink,
+                   void* out, Err* err) {
+    if (in == nullptr)
+        return set_err(err, kInv, "Expected a bounded RGB8 image for DeepSeek-V4.1");
+    return guarded(err, [&] {
+        const auto& rt = crt_of(p);
+        const SglangMediaRgbV2 rgb{
+            in->kind,        in->height,
+            in->width,       in->pixels,
+            in->pixel_bytes, in->source_frame_count,
+            in->source_fps,  {in->source_indices.data, in->source_indices.size},
+        };
+        MediaBridge bridge{sink, out};
+        return map_tok_rc(
+            rt.tok_api.preprocess_media(rt.tok_handle.get(), &rgb, forward_media, &bridge, err),
+            err);
+    });
 }
 int rt_compile(void* p, i32 kind, Str src, Cons** out, Err* err) {
-    return guard_ok(err, [&] {
-        const auto& tok = rt_of(p).tokenizer;
-        const auto s = view(src);
-        std::shared_ptr<const TokenConstraint> c;
+    return guarded(err, [&] {
+        const auto& rt = crt_of(p);
+        i32 k = SGLANG_CONSTRAINT_EBNF;
         if (kind == SGLANG_MODEL_EBNF)
-            c = TokenConstraint::compile(tok, s);
+            k = SGLANG_CONSTRAINT_EBNF;
         else if (kind == SGLANG_MODEL_REGEX)
-            c = TokenConstraint::compile_regex(tok, s);
+            k = SGLANG_CONSTRAINT_REGEX;
         else if (kind == SGLANG_MODEL_JSON_SCHEMA)
-            c = TokenConstraint::compile_json_schema(tok, json::parse(s));
+            k = SGLANG_CONSTRAINT_JSON_SCHEMA;
         else
             throw std::invalid_argument("Invalid DeepSeek output constraint kind");
+        SglangConstraintHandleV2* h = nullptr;
+        SglangConstraintInfoV2 info{};
+        const i32 rc = rt.tok_api.constraint_compile(rt.tok_handle.get(), k, src, &h, &info, err);
+        if (rc != SGLANG_TOKENIZER_OK)
+            return map_tok_rc(rc, err);
+        auto c = std::make_shared<const DeepSeekConstraint>(&rt.tok_api, h, info);
         *out = &(new NativeConstraint{{}, std::move(c)})->handle;
+        return kOk;
     });
 }
 int device_info(void* ctx, i32 rank, SglangModelDeviceV1* out, Err* err) {
@@ -322,8 +405,14 @@ int create_planned(void* ctx, SglangModelDepOptionsV1* opt, Sess** out, Err* err
     });
 }
 int rt_encode(void* p, Str s, sz l, i32 sp, TokSink k, void* o, Err* e) {
-    return guarded(
-        e, [&] { return send_tokens(k, o, rt_of(p).tokenizer.encode(view(s), l, sp != 0), e); });
+    return guarded(e, [&] {
+        const auto& rt = crt_of(p);
+        TokenBridge bridge{k, o};
+        const uint32_t flags = sp != 0 ? SGLANG_TOKENIZE_SPLIT_SPECIAL : SGLANG_TOKENIZE_NONE;
+        return map_tok_rc(rt.tok_api.encode(rt.tok_handle.get(), flags, s, l, nullptr, 0,
+                                            forward_tokens, &bridge, e),
+                          e);
+    });
 }
 int rt_admit_rank(Sess* s, i32 r, i32 l, const Req* q, i32 h, i32 rp, Err* e) {
     return guard_ok(e, [&] { s->session.admit(r, l, *q, h, rp); });
@@ -347,14 +436,21 @@ SglangModelV1 make_serving_api() noexcept {
     t.encode = rt_encode,
     t.piece =
         [](void* p, i32 tk, i32 sk, Str* o, Err* e) {
-            return guard_ok(e, [&] { *o = bytes(rt_of(p).tokenizer.piece(tk, sk != 0)); });
+            return guarded(e, [&] {
+                const auto& rt = crt_of(p);
+                return map_tok_rc(rt.tok_api.decode_piece(rt.tok_handle.get(), tk, sk, o, e), e);
+            });
         },
     t.matching_pieces =
         [](void* p, Str in, TokSink s, void* o, Err* e) {
             return guarded(e, [&] {
-                std::vector<TokenId> toks;
-                rt_of(p).tokenizer.matching_pieces(view(in), toks);
-                return send_tokens(s, o, toks, e);
+                const auto& rt = crt_of(p);
+                TokenBridge bridge{s, o};
+                return map_tok_rc(rt.tok_api.encode(rt.tok_handle.get(),
+                                                    SGLANG_TOKENIZE_MATCHING_PIECES, in,
+                                                    std::numeric_limits<sz>::max(), nullptr, 0,
+                                                    forward_tokens, &bridge, e),
+                                  e);
             });
         },
     t.normalize_chat = normalize_chat, t.is_chat_template_option = is_chat_template_option,
@@ -368,7 +464,7 @@ SglangModelV1 make_serving_api() noexcept {
     t.constraint_budget_error =
         [](const Cons* c) { return bytes(native_constraint(c)->budget_error()); },
     t.constraint_release = [](Cons* c) { delete reinterpret_cast<NativeConstraint*>(c); },
-    t.prepare_rgb = prepare_rgb, t.expand_media = expand_media, t.encode_media = encode_media,
+    t.prepare_rgb = rt_prepare_rgb, t.expand_media = expand_media, t.encode_media = encode_media,
     t.media_count = [](const Media* m) { return m != nullptr ? m->count(m) : sz{}; },
     t.media_info = [](const Media* m, sz i) { return m != nullptr ? m->info(m, i) : nullptr; },
     t.media_release =
@@ -383,12 +479,16 @@ SglangModelV1 make_serving_api() noexcept {
     t.encode_excluding = [](void* p, Str txt, sz lim, const SglangModelLiteralV1* lit, sz cnt,
                             TokSink sink, void* out, Err* err) {
         return guarded(err, [&] {
-            std::vector<std::pair<sz, sz>> ranges;
+            const auto& rt = crt_of(p);
+            std::vector<SglangTokenLiteralV2> ranges;
             ranges.reserve(cnt);
             for (const auto& r : std::span(lit, cnt))
-                ranges.emplace_back(r.begin, r.end);
-            return send_tokens(sink, out,
-                               rt_of(p).tokenizer.encode_excluding(view(txt), lim, ranges), err);
+                ranges.push_back({r.begin, r.end});
+            TokenBridge bridge{sink, out};
+            return map_tok_rc(rt.tok_api.encode(rt.tok_handle.get(), SGLANG_TOKENIZE_NONE, txt, lim,
+                                                ranges.data(), ranges.size(), forward_tokens,
+                                                &bridge, err),
+                              err);
         });
     };
     return t;
@@ -449,6 +549,7 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 constexpr SglangDependencyV1 dependencies[]{
     {SGLANG_DEP_CAPABILITY, "^1.0.0"},
     {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
+    {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0"},
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
                          " [--tp 1] [--dp 4] [--ep 4] [--dep-mtp-steps 0|5]\n";
@@ -459,12 +560,13 @@ int plugin_create(const SglangHostV1* host, const SglangPluginArgsV1* args, void
                            std::chrono::steady_clock::now().time_since_epoch())
                            .count();
         auto settings = read_settings(*args);
-        std::array<SglangCapabilityV1, 2> caps{};
-        for (sz i = 0; i < 2; ++i)
+        std::array<SglangCapabilityV1, 3> caps{};
+        for (sz i = 0; i < caps.size(); ++i)
             if (host->resolve(host->context, dependencies[i].name, &caps[i], err) !=
                 SGLANG_RESOLVE_FOUND)
                 return kErr;
-        *out = new Runtime(std::move(settings), caps[0], static_cast<uint64_t>(t), caps[1]);
+        *out =
+            new Runtime(std::move(settings), {caps[0], caps[1], caps[2]}, static_cast<uint64_t>(t));
         return kOk;
     });
 }
@@ -513,17 +615,61 @@ std::vector<RequestImage> request_images(const void* inst, const Media* h,
     }
     return images;
 }
-std::shared_ptr<const TokenConstraint> native_constraint(const Cons* h) noexcept {
+DeepSeekConstraint::DeepSeekConstraint(const SglangTokenizerV2* api,
+                                       SglangConstraintHandleV2* handle,
+                                       SglangConstraintInfoV2 info)
+    : api_(api), handle_(handle), info_(info),
+      budget_error_(info.budget_error.data != nullptr
+                        ? std::string(info.budget_error.data, info.budget_error.size)
+                        : std::string{}) {
+}
+DeepSeekConstraint::~DeepSeekConstraint() {
+    if (api_ != nullptr && handle_ != nullptr)
+        api_->constraint_release(handle_);
+}
+int DeepSeekConstraint::minimum_tokens() const {
+    return info_.minimum_tokens;
+}
+const char* DeepSeekConstraint::budget_error() const {
+    return budget_error_.c_str();
+}
+void DeepSeekConstraint::candidates(i32 state, int remaining, std::vector<i32>& out) const {
+    out.clear();
+    const auto sink = [](void* ctx, const SglangConstraintNodeV2* node) -> int {
+        auto& dst = *static_cast<std::vector<i32>*>(ctx);
+        dst.assign(node->allowed_tokens, node->allowed_tokens + node->allowed_count);
+        return 0;
+    };
+    Err err{};
+    if (api_->constraint_mask(handle_, state, remaining, 0, sink, &out, &err) !=
+        SGLANG_TOKENIZER_OK)
+        throw std::logic_error(err.message[0] != '\0' ? err.message
+                                                      : "Failed to evaluate DeepSeek constraint");
+}
+bool DeepSeekConstraint::commit(i32& state, i32 token, int remaining) const {
+    i32 next_state = -1;
+    i32 finished = 0;
+    Err err{};
+    if (api_->constraint_advance(handle_, state, token, remaining, &next_state, &finished, &err) !=
+        SGLANG_TOKENIZER_OK)
+        throw std::logic_error(
+            err.message[0] != '\0' ? err.message : "Selected token violates the output constraint");
+    state = next_state;
+    return finished != 0;
+}
+std::shared_ptr<const DeepSeekConstraint> native_constraint(const Cons* h) noexcept {
     return reinterpret_cast<const NativeConstraint*>(h)->value;
 }
 sz memory_budget(sz capacity, double utilization) noexcept {
     return static_cast<sz>(static_cast<double>(capacity) * utilization);
 }
-Runtime::Runtime(Settings cfg, SglangCapabilityV1 transport, uint64_t startup_time,
-                 SglangCapabilityV1 cuda_exec)
-    : settings(std::move(cfg)), dep(transport_api(transport)), dep_context(transport.context),
-      execution(cuda_exec), devices(placement(dep, dep_context, settings.device)),
-      tokenizer(settings.checkpoint / "tokenizer.json", TokenizerProfile::deepseek_v41),
+Runtime::Runtime(Settings cfg, RuntimeCapabilities caps, uint64_t startup_time)
+    : settings(std::move(cfg)), dep(transport_api(caps.transport)),
+      dep_context(caps.transport.context), execution(caps.execution),
+      tok_api(tokenizer_api(caps.tokenizer)),
+      tok_handle(
+          open_tokenizer(tok_api, caps.tokenizer.context, settings.checkpoint / "tokenizer.json")),
+      devices(placement(dep, dep_context, settings.device)),
       checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, execution,
                  settings.utilization),
       checkpoint_path(settings.checkpoint.native()),
@@ -540,6 +686,10 @@ Runtime::Runtime(Settings cfg, SglangCapabilityV1 transport, uint64_t startup_ti
     profile.video_pad = -1, profile.has_image_understanding = 1, profile.supports_inline_system = 1,
     profile.reasoning_enabled = 1, profile.tool_calls_enabled = 1,
     profile.use_model_sampling_defaults = static_cast<i32>(settings.model_sampling);
+}
+Runtime::~Runtime() = default;
+TokenizerBinding Runtime::tokenizer() const noexcept {
+    return {&tok_api, tok_handle.get()};
 }
 int exception_status(Err* error) noexcept {
     try {

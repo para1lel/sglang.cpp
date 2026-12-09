@@ -57,8 +57,6 @@ if has_config("deepseek-v41") then
         set_targetdir("$(builddir)/lib")
         add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
         add_deps("sglang_protocol_model_client")
-        add_deps("sglang_media_preprocess")
-        add_cxxflags("-ffp-contract=off")
         add_includedirs("include", {public = true})
         add_files("src/deepseek_v41/*.cpp")
     target_end()

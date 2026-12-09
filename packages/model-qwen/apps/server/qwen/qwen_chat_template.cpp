@@ -2,8 +2,7 @@
 #include "sglang/model_qwen/detail/plugin/model_state.h"
 #include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 #include "sglang/model_qwen/detail/server/qwen/qwen_tool_syntax.h"
-#include "sglang/tokenizer/digest.h"
-#include "sglang/tokenizer/json_schema_pattern.h"
+#include "sglang/sha256.h"
 #include "sglang/utf8.h"
 
 #include <algorithm>
@@ -59,7 +58,7 @@ Str checked_file(const std::filesystem::path& p, Sz sz, Sv dig) {
     std::ifstream s(p, std::ios::binary);
     Str d(sz, '\0');
     if (!s.read(d.data(), static_cast<std::streamsize>(sz)) ||
-        s.peek() != std::char_traits<char>::eof() || tokenizer::sha256(d) != dig)
+        s.peek() != std::char_traits<char>::eof() || sha256(d) != dig)
         throw std::runtime_error("Missing or incompatible checkpoint file: " + p.string());
     return d;
 }
@@ -527,45 +526,42 @@ std::unique_ptr<const ChatTemplate> load_qwen_chat_template(const std::filesyste
 bool tool_constraint_applies(const ChatTools& t) {
     return (t.forced() || (t.choice == ChatToolChoice::automatic && t.strict)) && !t.tools.empty();
 }
-std::shared_ptr<const TokenConstraint>
-QwenToolConstraints::compile(const Tokenizer& tok, const ChatTools& tools, bool open_think) {
+std::shared_ptr<const TokenConstraint> QwenToolConstraints::compile(const SglangTokenizerV2& api,
+                                                                    SglangTokenizerHandleV2* tok,
+                                                                    const ChatTools& tools,
+                                                                    bool open_think) {
     if (!tool_constraint_applies(tools))
         return nullptr;
-    Str pat = "(?:";
-    for (Sz i = 0; i < tools.tools.size(); ++i) {
-        const auto& fn = *fld(tools.tools[i], "function");
-        const auto nm = fld(fn, "name")->string();
-        req(nm.has_value(), "Expected unique function tools with valid names");
-        const auto* st = fld(fn, "strict");
-        pat += (i != 0 ? "|" : "") +
-               tokenizer::regex_literal("\n<function=" + Str(nm.value_or("")) + ">\n");
-        try {
-            pat += has(st) && st->boolean().value_or(false)
-                       ? tokenizer::xml_parameters_pattern(fld(fn, "parameters"))
-                       : "(?:\n|(?:<parameter=[^<>\\x00-\\x1f]+>\n" +
-                             Str(tokenizer::xml_string_pattern) + "\n</parameter>\n)+)";
-        } catch (const Inv& e) {
-            throw Inv("Strict tool " + Str(nm.value_or("")) + ": " + e.what());
-        }
-        pat += tokenizer::regex_literal("</function>\n</tool_call>");
-    }
-    pat += ')';
-    auto mode = TriggeredConstraintMode::optional;
+    int mode = 0;
     if (tools.choice == ChatToolChoice::named)
-        mode = TriggeredConstraintMode::single;
+        mode = 2;
     else if (tools.choice == ChatToolChoice::required)
-        mode = TriggeredConstraintMode::required;
+        mode = 1;
+    Str spec = "{\"tools\":";
+    spec += model_wire_json(tools.tools);
+    spec += ",\"mode\":";
+    spec += std::to_string(mode);
+    spec += ",\"parallel\":";
+    spec += tools.parallel ? "true" : "false";
+    spec += ",\"open_think\":";
+    spec += open_think ? "true" : "false";
+    spec += '}';
     const std::scoped_lock lock(mutex_);
-    const auto it = std::ranges::find_if(entries_, [&](const Entry& e) {
-        return e.mode == mode && e.parallel == tools.parallel &&
-               e.prompt_has_open_think == open_think && e.pattern == pat;
-    });
+    const auto it = std::ranges::find(entries_, spec, &Entry::spec);
     if (it != entries_.end())
         return entries_.splice(entries_.begin(), entries_, it), it->constraint;
-    auto c = TokenConstraint::compile_triggered(tok, pat, mode, "<tool_call>", tools.parallel,
-                                                open_think ? Sv{"</think>"} : Sv{});
-    if (entries_.push_front({std::move(pat), mode, tools.parallel, open_think, c});
-        entries_.size() > 8)
+    SglangConstraintHandleV2* h = nullptr;
+    SglangConstraintInfoV2 info{};
+    SglangErrorV1 err{};
+    const int32_t rc =
+        api.constraint_compile(tok, SGLANG_CONSTRAINT_QWEN_TOOLS, bytes(spec), &h, &info, &err);
+    if (rc == SGLANG_TOKENIZER_INVALID)
+        throw Inv(err.message);
+    if (rc != SGLANG_TOKENIZER_OK)
+        throw std::runtime_error(err.message[0] != '\0' ? err.message
+                                                        : "Failed to compile Qwen tool constraint");
+    auto c = std::make_shared<const TokenConstraint>(&api, h, info);
+    if (entries_.push_front({std::move(spec), c}); entries_.size() > 8)
         entries_.pop_back();
     return c;
 }

@@ -1,6 +1,5 @@
 #include "sglang/model_qwen/detail/plugin/model_state.h"
 
-#include "sglang/media_preprocess.h"
 #include "sglang/model_qwen/detail/plugin/qwen_parser.h"
 #include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 #include "sglang/multimodal_prompt.h"
@@ -9,7 +8,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -34,39 +32,23 @@ struct OwnedConstraint {
     explicit OwnedConstraint(std::shared_ptr<const TokenConstraint> v)
         : handle{borrow}, constraint(std::move(v)) {
     }
-    static void retain(const void* c) {
-        static_cast<const OwnedConstraint*>(c)->references.fetch_add(1, std::memory_order_relaxed);
-    }
     static void release(const void* c) {
         const auto* o = static_cast<const OwnedConstraint*>(c);
         if (o->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete o;
     }
-    static SglangQwenConstraintNodeV1 node(const void* c, int32_t i) {
-        return static_cast<const OwnedConstraint*>(c)->constraint->node(i);
-    }
-    static void borrow(const SglangModelConstraintV1* h, SglangQwenConstraintV1* v) {
-        const auto* o = reinterpret_cast<const OwnedConstraint*>(h);
-        const auto& c = *o->constraint;
-        *v = {
-            o,
-            retain,
-            c.minimums(),
-            TokenConstraint::minimum_stride(),
-            release,
-            node,
-            c.budget_error(),
-            c.minimum_tokens(),
-            static_cast<int32_t>(c.is_triggered()),
-            static_cast<int32_t>(c.uses_wide_mask()),
-            static_cast<int32_t>(c.is_regex()),
-        };
+    static const void* borrow(const SglangModelConstraintV1* h) {
+        return &reinterpret_cast<const OwnedConstraint*>(h)->constraint;
     }
     SglangModelConstraintV1 handle;
     mutable std::atomic_size_t references{1};
     std::shared_ptr<const TokenConstraint> constraint;
 };
 static_assert(std::is_standard_layout_v<OwnedConstraint>);
+
+const TokenConstraint& owned_constraint(const SglangModelConstraintV1* c) noexcept {
+    return *reinterpret_cast<const OwnedConstraint*>(c)->constraint;
+}
 
 void release_constraint(const SglangModelConstraintV1* c) noexcept {
     if (c != nullptr)
@@ -108,11 +90,6 @@ template <typename F> int guard(SglangErrorV1* err, F&& fn) noexcept {
     } catch (...) {
         return current_exception(err);
     }
-}
-
-SglangModelTokensV1 ids(const std::vector<TokenId>& t) noexcept {
-    static_assert(std::is_same_v<std::make_signed_t<TokenId>, int32_t>);
-    return {reinterpret_cast<const int32_t*>(t.data()), t.size()};
 }
 
 json::OrderedObject chat_object(SglangStringV1 v) {
@@ -192,28 +169,82 @@ ChatOutputSink output_sink(SglangModelEventSinkV1 sink, void* ctx) {
     };
 }
 
+struct TokenSinkBridge {
+    SglangModelTokenSinkV1 sink = nullptr;
+    void* out = nullptr;
+    int last_rc = 0;
+    int emit(SglangTokenSpanV2 tokens) {
+        return last_rc = sink(out, {tokens.data, tokens.size});
+    }
+};
+
+int on_tokens_v2(void* ctx, SglangTokenSpanV2 tokens) {
+    return static_cast<TokenSinkBridge*>(ctx)->emit(tokens);
+}
+
+struct MediaSinkBridge {
+    SglangModelPreparedMediaSinkV1 sink = nullptr;
+    void* out = nullptr;
+    int last_rc = 0;
+    int emit(const SglangMediaPartV2* part) {
+        std::vector<SglangModelTokensV1> times;
+        times.reserve(part->video_timestamp_count);
+        for (std::size_t i = 0; i < part->video_timestamp_count; ++i)
+            times.push_back({part->video_timestamps[i].data, part->video_timestamps[i].size});
+        const SglangModelMediaPartV1 out_part{
+            part->kind,   part->temporal_pairs, part->patch_height, part->patch_width,
+            times.data(), times.size(),         part->patches,      part->patch_count,
+        };
+        return last_rc = sink(out, &out_part);
+    }
+};
+
+int on_media_v2(void* ctx, const SglangMediaPartV2* part) {
+    return static_cast<MediaSinkBridge*>(ctx)->emit(part);
+}
+
+int map_tok_status(int32_t rc, SglangErrorV1* err) noexcept {
+    if (rc == SGLANG_TOKENIZER_OK)
+        return SGLANG_MODEL_OK;
+    if (rc == SGLANG_TOKENIZER_CANCELLED)
+        return delivery(1, err);
+    if (rc == SGLANG_TOKENIZER_LENGTH)
+        return SGLANG_MODEL_LENGTH;
+    if (rc == SGLANG_TOKENIZER_INVALID)
+        return SGLANG_MODEL_INVALID;
+    return SGLANG_MODEL_ERROR;
+}
+
 int encode(void* inst, SglangStringV1 text, size_t limit, int32_t split,
            SglangModelTokenSinkV1 sink, void* out, SglangErrorV1* err) {
     return guard(err, [&] {
-        return delivery(sink(out, ids(static_cast<State*>(inst)->tokenizer().encode(
-                                      view(text), limit, split != 0))),
-                        err);
+        const auto& st = *static_cast<const State*>(inst);
+        TokenSinkBridge bridge{sink, out};
+        const uint32_t flags = split != 0 ? SGLANG_TOKENIZE_SPLIT_SPECIAL : SGLANG_TOKENIZE_NONE;
+        return map_tok_status(st.tokenizer_api().encode(st.tokenizer_handle(), flags, text, limit,
+                                                        nullptr, 0, on_tokens_v2, &bridge, err),
+                              err);
     });
 }
 
 int matching_pieces(void* inst, SglangStringV1 text, SglangModelTokenSinkV1 sink, void* out,
                     SglangErrorV1* err) {
     return guard(err, [&] {
-        std::vector<TokenId> m;
-        static_cast<State*>(inst)->tokenizer().matching_pieces(view(text), m);
-        return delivery(sink(out, ids(m)), err);
+        const auto& st = *static_cast<const State*>(inst);
+        TokenSinkBridge bridge{sink, out};
+        return map_tok_status(st.tokenizer_api().encode(st.tokenizer_handle(),
+                                                        SGLANG_TOKENIZE_MATCHING_PIECES, text,
+                                                        std::numeric_limits<size_t>::max(), nullptr,
+                                                        0, on_tokens_v2, &bridge, err),
+                              err);
     });
 }
 
 int token_piece(void* i, int32_t tok, int32_t skip, SglangStringV1* out, SglangErrorV1* err) {
     return guard(err, [&] {
-        *out = bytes(static_cast<State*>(i)->tokenizer().piece(tok, skip != 0));
-        return SGLANG_MODEL_OK;
+        const auto& st = *static_cast<const State*>(i);
+        return map_tok_status(
+            st.tokenizer_api().decode_piece(st.tokenizer_handle(), tok, skip, out, err), err);
     });
 }
 
@@ -286,7 +317,8 @@ int prepare_output(void* inst, const SglangModelOutputRequestV1* req, SglangMode
                 opt.tools = tool_view(tools, storage);
                 if (tool_constraint_applies(tools)) {
                     compiled.reset(&(new OwnedConstraint(st.tool_constraints.compile(
-                                         st.tokenizer(), tools, opt.prompt_has_open_think != 0)))
+                                         st.tokenizer_api(), st.tokenizer_handle(), tools,
+                                         opt.prompt_has_open_think != 0)))
                                         ->handle);
                     opt.complete_truncated_calls = 1;
                 }
@@ -360,17 +392,23 @@ int parse_tool_calls([[maybe_unused]] const void* unused, const SglangModelToolP
 int compile_constraint(void* inst, int32_t kind, SglangStringV1 src, SglangModelConstraintV1** out,
                        SglangErrorV1* err) {
     return guard(err, [&] {
-        const auto& tok = static_cast<State*>(inst)->tokenizer();
-        std::shared_ptr<const TokenConstraint> c;
+        const auto& st = *static_cast<const State*>(inst);
+        const auto& api = st.tokenizer_api();
+        int32_t k = SGLANG_CONSTRAINT_EBNF;
         if (kind == SGLANG_MODEL_EBNF)
-            c = TokenConstraint::compile(tok, view(src));
+            k = SGLANG_CONSTRAINT_EBNF;
         else if (kind == SGLANG_MODEL_REGEX)
-            c = TokenConstraint::compile_regex(tok, view(src));
+            k = SGLANG_CONSTRAINT_REGEX;
         else if (kind == SGLANG_MODEL_JSON_SCHEMA)
-            c = TokenConstraint::compile_json_schema(tok,
-                                                     json::parse(view(src), python_request_json));
+            k = SGLANG_CONSTRAINT_JSON_SCHEMA;
         else
             throw std::invalid_argument("Invalid model constraint kind");
+        SglangConstraintHandleV2* h = nullptr;
+        SglangConstraintInfoV2 info{};
+        const int32_t rc = api.constraint_compile(st.tokenizer_handle(), k, src, &h, &info, err);
+        if (rc != SGLANG_TOKENIZER_OK)
+            return map_tok_status(rc, err);
+        auto c = std::make_shared<const TokenConstraint>(&api, h, info);
         *out = &(new OwnedConstraint(std::move(c)))->handle;
         return SGLANG_MODEL_OK;
     });
@@ -379,44 +417,17 @@ int compile_constraint(void* inst, int32_t kind, SglangStringV1 src, SglangModel
 int prepare_rgb(void* inst, const SglangModelRgbV1* in, SglangModelPreparedMediaSinkV1 sink,
                 void* out, SglangErrorV1* err) {
     return guard(err, [&] {
-        DecodedRgb rgb{in->pixels, in->pixel_bytes, in->height, in->width, 1};
-        MediaPatches patches;
-        if (in->kind == SGLANG_MODEL_IMAGE) {
-            patches = preprocess_image(rgb);
-        } else {
-            if (in->kind != SGLANG_MODEL_VIDEO ||
-                in->source_indices.size > std::numeric_limits<int>::max())
-                throw std::invalid_argument("Invalid model media source");
-            const std::span idx(in->source_indices.data, in->source_indices.size);
-            rgb.frame_count = static_cast<int>(idx.size());
-            patches = preprocess_video(
-                rgb, {in->source_frame_count, in->source_fps, {idx.begin(), idx.end()}},
-                VideoPreprocess::Checkpoint);
-        }
-        std::vector<std::vector<TokenId>> timestamps;
-        std::vector<SglangModelTokensV1> times;
-        timestamps.reserve(patches.timestamps_seconds.size());
-        times.reserve(patches.timestamps_seconds.size());
-        if (!patches.timestamps_seconds.empty()) {
-            const auto& tok = static_cast<State*>(inst)->tokenizer();
-            for (const double sec : patches.timestamps_seconds) {
-                char buf[128];
-                const auto r =
-                    std::to_chars(buf, buf + sizeof(buf), sec, std::chars_format::fixed, 1);
-                if (r.ec != std::errc{})
-                    throw std::invalid_argument("Invalid media timestamp");
-                std::string s(1, '<');
-                s.append(buf, r.ptr);
-                s += " seconds>";
-                timestamps.push_back(tok.encode(s));
-                times.push_back(ids(timestamps.back()));
-            }
-        }
-        const SglangModelMediaPartV1 part{
-            in->kind,     patches.grid_thw[0], patches.grid_thw[1],   patches.grid_thw[2],
-            times.data(), times.size(),        patches.pixels.data(), patches.pixels.size(),
+        const auto& st = *static_cast<const State*>(inst);
+        const SglangMediaRgbV2 rgb{
+            in->kind,        in->height,
+            in->width,       in->pixels,
+            in->pixel_bytes, in->source_frame_count,
+            in->source_fps,  {in->source_indices.data, in->source_indices.size},
         };
-        return delivery(sink(out, &part), err);
+        MediaSinkBridge bridge{sink, out};
+        return map_tok_status(st.tokenizer_api().preprocess_media(st.tokenizer_handle(), &rgb,
+                                                                  on_media_v2, &bridge, err),
+                              err);
     });
 }
 
@@ -439,15 +450,34 @@ State::State(Settings s, RuntimeCalls calls)
     : config(std::move(s)), runtime(calls), profile(make_profile(config)) {
 }
 
+State::~State() {
+    if (tok_handle != nullptr && runtime.tokenizer.api != nullptr)
+        static_cast<const SglangTokenizerV2*>(runtime.tokenizer.api)->close(tok_handle);
+}
+
 std::unique_ptr<State> create_model(Settings c, RuntimeCalls r) {
     return std::make_unique<State>(std::move(c), r);
 }
 
-const Tokenizer& State::tokenizer() const {
+const SglangTokenizerV2& State::tokenizer_api() const {
+    const auto* api = static_cast<const SglangTokenizerV2*>(runtime.tokenizer.api);
+    if (api == nullptr || api->struct_size < sizeof(SglangTokenizerV2))
+        throw std::runtime_error("Tokenizer capability is unavailable");
+    return *api;
+}
+
+SglangTokenizerHandleV2* State::tokenizer_handle() const {
     std::call_once(tokenizer_loaded, [this] {
-        tokens = std::make_unique<const Tokenizer>(config.checkpoint / model::qwen_tokenizer_file);
+        const auto& api = tokenizer_api();
+        const auto path = (config.checkpoint / model::qwen_tokenizer_file).native();
+        SglangErrorV1 err{};
+        if (api.open(runtime.tokenizer.context, bytes(path), SGLANG_TOKENIZER_PROFILE_QWEN,
+                     &tok_handle, &err) != SGLANG_TOKENIZER_OK ||
+            tok_handle == nullptr)
+            throw std::runtime_error(err.message[0] != '\0' ? err.message
+                                                            : "Cannot open Qwen tokenizer");
     });
-    return *tokens;
+    return tok_handle;
 }
 
 const ChatTemplate& State::chat_template() const {
@@ -568,16 +598,8 @@ const SglangModelV1& model_api() noexcept {
         separate_reasoning,
         parse_tool_calls,
         compile_constraint,
-        [](const SglangModelConstraintV1* c) {
-            SglangQwenConstraintV1 info{};
-            c->borrow(c, &info);
-            return info.minimum_tokens;
-        },
-        [](const SglangModelConstraintV1* c) {
-            SglangQwenConstraintV1 info{};
-            c->borrow(c, &info);
-            return bytes(info.budget_error);
-        },
+        [](const SglangModelConstraintV1* c) { return owned_constraint(c).minimum_tokens(); },
+        [](const SglangModelConstraintV1* c) { return bytes(owned_constraint(c).budget_error()); },
         [](SglangModelConstraintV1* c) {
             if (c != nullptr)
                 c->borrow = nullptr;

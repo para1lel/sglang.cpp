@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace sglang::media_detail {
+namespace sglang::tokenizer_codec::media_detail {
 
 struct Size {
     int height;
@@ -31,9 +31,8 @@ class Resize {
     static int make_fixed_weights(int input, int output, ResizeFilter filter,
                                   std::vector<Tap<int>>& axis);
     template <typename Input, typename Output, typename Weight, typename Accumulate>
-    static void apply_axis(const Input* input, Size source, Output* output, Size target,
-                           const std::vector<Tap<Weight>>& axis, bool horizontal,
-                           Accumulate accumulate);
+    static void apply_axis(const Input* in, Size src, Output* out, Size dst,
+                           const std::vector<Tap<Weight>>& axis, bool horiz, Accumulate acc);
 
     Size input_;
     Size middle_;

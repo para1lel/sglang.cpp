@@ -2,16 +2,23 @@
 #define SGLANG_ABI_TOKENIZER_H
 #include "sglang/core/plugin_api.h"
 #define SGLANG_TOKENIZER_CAPABILITY "sglang.tokenizer"
-#define SGLANG_TOKENIZER_VERSION "2.0.0"
+#define SGLANG_TOKENIZER_VERSION "1.0.0"
+#define SGLANG_TOKENIZER_OK INT32_C(0)
+#define SGLANG_TOKENIZER_ERROR INT32_C(1)
+#define SGLANG_TOKENIZER_INVALID INT32_C(2)
+#define SGLANG_TOKENIZER_CANCELLED INT32_C(5)
+#define SGLANG_TOKENIZER_LENGTH INT32_C(8)
 #define SGLANG_TOKENIZER_PROFILE_DEFAULT INT32_C(0)
 #define SGLANG_TOKENIZER_PROFILE_QWEN INT32_C(1)
 #define SGLANG_TOKENIZER_PROFILE_DEEPSEEK_V41 INT32_C(2)
 #define SGLANG_TOKENIZE_NONE UINT32_C(0)
 #define SGLANG_TOKENIZE_ADD_SPECIAL UINT32_C(1)
 #define SGLANG_TOKENIZE_MATCHING_PIECES UINT32_C(2)
+#define SGLANG_TOKENIZE_SPLIT_SPECIAL UINT32_C(4)
 #define SGLANG_CONSTRAINT_EBNF INT32_C(0)
 #define SGLANG_CONSTRAINT_REGEX INT32_C(1)
 #define SGLANG_CONSTRAINT_JSON_SCHEMA INT32_C(2)
+#define SGLANG_CONSTRAINT_QWEN_TOOLS INT32_C(3)
 #define SGLANG_MEDIA_KIND_IMAGE INT32_C(0)
 #define SGLANG_MEDIA_KIND_VIDEO INT32_C(1)
 struct SglangTokenizerHandleV2;
@@ -72,10 +79,12 @@ struct SglangMediaPartV2 {
 #ifdef __cplusplus
 extern "C" {
 using SglangTokenSinkV2 = int (*)(void* ctx, SglangTokenSpanV2 tokens);
+using SglangConstraintMaskSinkV2 = int (*)(void* ctx, const SglangConstraintNodeV2* node);
 using SglangPreparedMediaSinkV2 = int (*)(void* ctx, const SglangMediaPartV2* part);
 }
 #else
 typedef int (*SglangTokenSinkV2)(void* ctx, SglangTokenSpanV2 tokens);
+typedef int (*SglangConstraintMaskSinkV2)(void* ctx, const SglangConstraintNodeV2* node);
 typedef int (*SglangPreparedMediaSinkV2)(void* ctx, const SglangMediaPartV2* part);
 #endif
 struct SglangTokenizerV2 {
@@ -83,8 +92,8 @@ struct SglangTokenizerV2 {
     int32_t (*open)(void* ctx, SglangStringV1 path, int32_t profile, SglangTokenizerHandleV2** out,
                     SglangErrorV1* error);
     void (*close)(SglangTokenizerHandleV2* handle);
-    int32_t (*encode)(SglangTokenizerHandleV2* handle, SglangStringV1 text, size_t max_tokens,
-                      uint32_t flags, const SglangTokenLiteralV2* literals, size_t literal_count,
+    int32_t (*encode)(SglangTokenizerHandleV2* handle, uint32_t flags, SglangStringV1 text,
+                      size_t max_tokens, const SglangTokenLiteralV2* literals, size_t literal_count,
                       SglangTokenSinkV2 sink, void* sink_ctx, SglangErrorV1* error);
     int32_t (*decode_piece)(const SglangTokenizerHandleV2* handle, int32_t token_id,
                             int32_t skip_special, SglangStringV1* out, SglangErrorV1* error);
@@ -93,11 +102,14 @@ struct SglangTokenizerV2 {
                                   SglangStringV1 spec, SglangConstraintHandleV2** out,
                                   SglangConstraintInfoV2* info, SglangErrorV1* error);
     int32_t (*constraint_mask)(const SglangConstraintHandleV2* constraint, int32_t state,
-                               SglangConstraintNodeV2* out, SglangErrorV1* error);
+                               int32_t remaining, int32_t force_mask,
+                               SglangConstraintMaskSinkV2 sink, void* sink_ctx,
+                               SglangErrorV1* error);
     int32_t (*constraint_advance)(const SglangConstraintHandleV2* constraint, int32_t state,
-                                  int32_t token_id, int32_t* next_state, SglangErrorV1* error);
+                                  int32_t token_id, int32_t remaining, int32_t* next_state,
+                                  int32_t* finished, SglangErrorV1* error);
     void (*constraint_release)(SglangConstraintHandleV2* constraint);
-    int32_t (*preprocess_media)(void* ctx, const SglangMediaRgbV2* input,
+    int32_t (*preprocess_media)(SglangTokenizerHandleV2* handle, const SglangMediaRgbV2* input,
                                 SglangPreparedMediaSinkV2 sink, void* sink_ctx,
                                 SglangErrorV1* error);
 };

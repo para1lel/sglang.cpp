@@ -482,7 +482,7 @@ struct TargetState {
         }
     }
 };
-TargetModel::TargetModel(const Checkpoint& ckpt, const Tokenizer& tok, const SglangDepV1& api,
+TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok, const SglangDepV1& api,
                          SglangDepGroupV1* group, TargetModelConfig cfg)
     : state_(std::make_shared<TargetState>()) {
     state_->dep = &api, state_->group = group;

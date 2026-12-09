@@ -2,7 +2,10 @@
 
 #include "sglang/json.h"
 
-namespace sglang::tokenizer {
+#include <string>
+#include <string_view>
+
+namespace sglang::tokenizer_codec {
 
 std::string regex_literal(std::string_view value);
 inline constexpr std::string_view xml_string_pattern = "(?x)";

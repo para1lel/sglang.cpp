@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-namespace sglang::tokenizer {
+namespace sglang {
 
 using Sha256Digest = std::array<char, 32>;
 Sha256Digest sha256_digest(std::string_view bytes);

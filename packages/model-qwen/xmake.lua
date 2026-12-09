@@ -44,11 +44,10 @@ target("sglang-model-qwen")
     set_targetdir("$(builddir)/packages/model-qwen")
     add_rules("sglang.plugin")
     add_deps("sglang_model_qwen_text", "sglang_decoder")
-    add_deps("sglang-tokenizer-codec", "sglang-execution-cuda", "sglang-parallel-runtime",
-             "sglang-sequence-cache", {inherit = false})
+    add_deps("sglang-tokenizer-codec", "sglang-runtime-cuda", "sglang-sequence-cache",
+             {inherit = false})
     add_includedirs("../model-qwen-decoder/include", "../ops-qwen/include",
-                    "../model-qwen-vision/include", "../execution-cuda/include",
-                    "../parallel-runtime/include", "../sequence-cache/include")
+                    "../model-qwen-vision/include", "../sequence-cache/include")
     add_files("src/plugin/model_runtime.cpp")
     add_headerfiles("include/(sglang/model_api.h)", "include/(sglang/model_batch_api.h)")
 target_end()

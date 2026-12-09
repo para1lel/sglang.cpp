@@ -38,8 +38,8 @@ target("sglang_sequence_cache_qwen")
     add_includedirs("../ops-qwen/include")
     add_files("src/client/qwen_common.cpp")
     if has_config("qwen") then
-        add_deps("sglang_cuda_support", "sglang_sequence_cache_client")
-        add_includedirs("../execution-cuda/include")
+        add_deps("sglang_qwen_cuda_client", "sglang_sequence_cache_client")
+        add_includedirs("../model-qwen-decoder/include")
         add_sysincludedirs(path.join(prefix, "targets/x86_64-linux/include"))
         add_files("src/client/qwen_residency.cpp")
     end

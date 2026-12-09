@@ -1,12 +1,16 @@
 #pragma once
 
-#include "sglang/execution/cuda_api.h"
+#include "sglang/abi/gpu_runtime.h"
 
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
+
+struct SglangCacheMemoryV1;
+struct SglangCacheLoanMemoryV1;
 
 namespace sglang::decoder {
 
@@ -14,7 +18,7 @@ inline constexpr double default_gpu_memory_utilization = 0.92;
 
 class DeviceArena {
   public:
-    static std::shared_ptr<DeviceArena> start(int dev, double util);
+    static std::shared_ptr<DeviceArena> start(const SglangCapabilityV1& gpu, int dev, double util);
     static std::shared_ptr<DeviceArena> current(int dev);
     static bool active(int dev);
     static bool checkpoint_loan_memory(std::span<const std::shared_ptr<DeviceArena>> arenas,
@@ -41,12 +45,15 @@ class DeviceArena {
     std::size_t cache_capacity() const;
     std::size_t cache_available_bytes();
     SglangCacheMemoryV1 cache_memory() const;
-    uint64_t identity() const;
+    std::uint64_t identity() const;
 
   private:
-    DeviceArena(const SglangCudaArenaApiV1& api, SglangCudaArenaV1* o);
-    const SglangCudaArenaApiV1& api_;
-    SglangCudaArenaV1* owner_;
+    DeviceArena(const SglangCapabilityV1& gpu, const SglangGpuArenaV2& api, int dev,
+                SglangGpuArenaHandleV2* o);
+    SglangCapabilityV1 gpu_;
+    const SglangGpuArenaV2& api_;
+    int device_;
+    std::shared_ptr<SglangGpuArenaHandleV2> owner_;
 };
 
 }

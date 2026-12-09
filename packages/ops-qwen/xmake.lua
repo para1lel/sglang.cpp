@@ -60,7 +60,8 @@ target_end()
 target("sglang_ops_qwen_kernels")
     cuda_kernels("100")
     add_deps("sglang_ops_qwen_arch", "sglang_ops_qwen_cuda_support")
-    add_files("src/vision/attention.cu", "src/text/gdn_chunk.cu", "src/text/gdn_replay_ssm.cu")
+    add_files("src/vision/attention.cu", "src/text/gdn_chunk.cu", "src/text/gdn_replay_ssm.cu",
+              "src/text/row_copy.cu")
     add_cuda_device_lto("100", {
         "src/text_normalization.cu",
         "src/text_ops.cu",

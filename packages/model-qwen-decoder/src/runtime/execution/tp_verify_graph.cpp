@@ -1,6 +1,6 @@
 #include "sglang/decoder_verify.h"
 
-#include "sglang/parallel/client.h"
+#include "sglang/runtime/backend/tensor_parallel.h"
 
 #include <exception>
 #include <iostream>
@@ -38,11 +38,9 @@ cudaError_t read(const GqaBinding* live, const std::array<int, max_rows>& indice
 }
 
 cudaError_t exchange_rows(const DeviceBinding* table, int rows, bool output, cudaStream_t stream) {
-    const auto& api = cuda_execution_api(current_cuda_execution());
     const auto* src = output ? table->resident : table->request;
     const auto* dst = output ? table->request : table->resident;
-    return static_cast<cudaError_t>(api.rows->copy_paired_device(
-        src, dst, rows, hidden_size * sizeof(Bf16), static_cast<int32_t>(output), stream));
+    return row_copy_paired_device(src, dst, rows, hidden_size * sizeof(Bf16), output, stream);
 }
 
 namespace {
@@ -452,8 +450,7 @@ void sync_edge(const Rank& src, const Rank& dst, const char* rec_op, const char*
 
 class Graph {
   public:
-    Graph(const std::array<int, 2>& devs, const std::array<cudaStream_t, 2>& streams)
-        : execution(current_cuda_execution()), api(cuda_execution_api(execution)) {
+    Graph(const std::array<int, 2>& devs, const std::array<cudaStream_t, 2>& streams) {
         for (int r = 0; r < 2; ++r) {
             const DeviceScope scope(devs[r]);
             ranks[r] = std::make_unique<Rank>(devs[r], streams[r]);
@@ -471,9 +468,7 @@ class Graph {
     Graph& operator=(Graph&&) = delete;
 
     bool matches(const std::array<int, 2>& devs, const std::array<cudaStream_t, 2>& streams) const {
-        const auto cur = current_cuda_execution();
-        return execution.api == cur.api && execution.context == cur.context &&
-               ranks[0]->device == devs[0] && ranks[1]->device == devs[1] &&
+        return ranks[0]->device == devs[0] && ranks[1]->device == devs[1] &&
                ranks[0]->stream == streams[0] && ranks[1]->stream == streams[1];
     }
 
@@ -484,9 +479,7 @@ class Graph {
             if (in_flight && !fenced) {
                 for (const auto& r : ranks) {
                     const DeviceScope scope(r->device);
-                    check(static_cast<cudaError_t>(
-                              api.synchronize_stream(execution.context, r->stream)),
-                          "Fence TP verifier replay");
+                    check(cudaStreamSynchronize(r->stream), "Fence TP verifier replay");
                 }
             }
             in_flight = false;
@@ -552,8 +545,8 @@ class Graph {
   private:
     struct Entry {
         Layout layout{};
-        SglangCudaGraphExecV1* executable = nullptr;
-        SglangCudaGraphV1* source = nullptr;
+        cudaGraphExec_t executable = nullptr;
+        cudaGraph_t source = nullptr;
         std::uint64_t used = 0;
         bool rejected = false, replicated = false;
         int two_shot = 0;
@@ -565,17 +558,15 @@ class Graph {
                   << " rows=" << e.layout.row_count << " declined: " << reason << '\n';
     }
 
-    void destroy_source(Entry& e) const {
+    static void destroy_source(Entry& e) {
         if (e.source != nullptr)
-            check(static_cast<cudaError_t>(
-                      api.destroy_graph(execution.context, std::exchange(e.source, nullptr))),
+            check(cudaGraphDestroy(std::exchange(e.source, nullptr)),
                   "Destroy TP verifier source graph");
     }
 
-    void destroy(Entry& e) const {
+    static void destroy(Entry& e) {
         if (e.executable != nullptr)
-            check(static_cast<cudaError_t>(api.destroy_graph_exec(
-                      execution.context, std::exchange(e.executable, nullptr))),
+            check(cudaGraphExecDestroy(std::exchange(e.executable, nullptr)),
                   "Destroy TP verifier executable");
         destroy_source(e);
     }
@@ -647,7 +638,7 @@ class Graph {
         const auto& peer = *ranks[1];
         const DeviceScope root_scope(root.device);
         check(cudaGetLastError(), "Check CUDA status before TP verifier capture");
-        check(static_cast<cudaError_t>(api.begin_capture(execution.context, root.stream)),
+        check(cudaStreamBeginCapture(root.stream, cudaStreamCaptureModeThreadLocal),
               "Begin TP verifier capture");
         HostBinding bindings[]{make_binding(root, lay), make_binding(peer, lay)};
         bool joined = false;
@@ -670,8 +661,7 @@ class Graph {
                     err = std::current_exception();
             }
         }
-        const auto ended =
-            static_cast<cudaError_t>(api.end_capture(execution.context, root.stream, &e.source));
+        const auto ended = cudaStreamEndCapture(root.stream, &e.source);
         if (!streams_available({root.device, peer.device}, {root.stream, peer.stream})) {
             destroy_source(e);
             throw std::runtime_error("TP verifier stream remains in capture");
@@ -690,8 +680,7 @@ class Graph {
             check(ended, "End TP verifier capture");
             return false;
         }
-        const auto inst = static_cast<cudaError_t>(
-            api.instantiate_graph(execution.context, e.source, &e.executable));
+        const auto inst = cudaGraphInstantiate(&e.executable, e.source, 0);
         destroy_source(e);
         if (inst == cudaErrorInvalidValue) {
             if (const auto pending = cudaGetLastError(); pending != inst)
@@ -703,7 +692,7 @@ class Graph {
         return true;
     }
 
-    void submit(SglangCudaGraphExecV1* exec, const Layout& lay) {
+    void submit(cudaGraphExec_t exec, const Layout& lay) {
         const auto& root = *ranks[0];
         const auto& peer = *ranks[1];
         const std::size_t bytes = lay.ordinary ? offsetof(DeviceBinding, decode) +
@@ -719,15 +708,12 @@ class Graph {
                   "Wait for peer TP verifier inputs");
         {
             const DeviceScope scope(root.device);
-            check(static_cast<cudaError_t>(api.launch_graph(execution.context, exec, root.stream)),
-                  "Replay TP verifier graph");
+            check(cudaGraphLaunch(exec, root.stream), "Replay TP verifier graph");
         }
         sync_edge(root, peer, "Publish TP verifier completion",
                   "Order peer TP verifier completion");
     }
 
-    const SglangCapabilityV1 execution;
-    const SglangCudaExecutionV1& api;
     std::array<std::unique_ptr<Rank>, 2> ranks{};
     std::array<Entry, graph_slots> entries{};
     std::uint64_t clock = 0;

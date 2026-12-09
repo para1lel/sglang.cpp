@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sglang/core/plugin_api.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,7 +28,7 @@ std::size_t vision_feature_rows(VisionGrid grid);
 
 class VisionEncoder {
   public:
-    explicit VisionEncoder(const Checkpoint& checkpoint);
+    VisionEncoder(const Checkpoint& checkpoint, SglangCapabilityV1 gpu_runtime);
     ~VisionEncoder();
 
     VisionEncoder(const VisionEncoder&) = delete;

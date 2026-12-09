@@ -53,8 +53,7 @@ struct DeepSeekConstraint {
     std::string budget_error_;
 };
 struct RuntimeCapabilities {
-    SglangCapabilityV1 transport{};
-    SglangCapabilityV1 execution{};
+    SglangCapabilityV1 gpu_runtime{};
     SglangCapabilityV1 tokenizer{};
 };
 struct Runtime {
@@ -66,9 +65,9 @@ struct Runtime {
     Runtime& operator=(Runtime&&) = delete;
     TokenizerBinding tokenizer() const noexcept;
     Settings settings;
-    const SglangDepV1& dep;
-    void* dep_context;
-    const SglangCapabilityV1 execution;
+    const SglangGpuRuntimeV2& gpu;
+    void* gpu_context;
+    const SglangCapabilityV1 gpu_runtime;
     const SglangTokenizerV2& tok_api;
     std::unique_ptr<SglangTokenizerHandleV2, void (*)(SglangTokenizerHandleV2*)> tok_handle;
     std::array<int, dep_ranks> devices;
@@ -114,8 +113,8 @@ struct MediaRootRestore {
     int32_t rank = 0, lane = 0, slot = 0, replay = 0, hit = 0;
 };
 struct TargetModel {
-    TargetModel(const Checkpoint& ckpt, TokenizerBinding tok, const SglangDepV1& api,
-                SglangDepGroupV1* g, TargetModelConfig cfg);
+    TargetModel(const Checkpoint& ckpt, TokenizerBinding tok, const SglangGpuRuntimeV2& api,
+                void* gpu_ctx, SglangGpuCommGroupV2* g, TargetModelConfig cfg);
     void allocate_pages(int32_t cap);
     void reserve_workspace(int32_t rows);
     void prepare_transport();

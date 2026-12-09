@@ -2,9 +2,9 @@
 
 #include "sglang/decoder_batch.h"
 #include "sglang/decoder_internal.h"
-#include "sglang/execution/cuda_api.h"
 #include "sglang/text/gdn_local.h"
 #include "sglang/text/gqa/gqa_decode_long.cuh"
+#include "sglang/text/row_copy.h"
 #include "sglang/text/target_fp8.h"
 
 #include <initializer_list>
@@ -12,7 +12,7 @@
 namespace sglang::decoder {
 
 struct VerificationCopyRows {
-    static constexpr int capacity = SGLANG_CUDA_ROW_CAPACITY;
+    static constexpr int capacity = row_copy_capacity;
     void* destination[capacity];
 };
 
@@ -263,8 +263,8 @@ bool close(std::shared_ptr<Graph>& owner, TensorParallel& group,
 
 struct DeviceBinding {
     int tokens[decoder_batch_max_lanes]{};
-    SglangCudaRowPairV1 resident[max_rows]{};
-    SglangCudaRowPairV1 request[max_rows]{};
+    RowCopyPair resident[max_rows]{};
+    RowCopyPair request[max_rows]{};
     BatchDecodeBinding decode[decoder_batch_max_lanes];
     int rotary[max_rows]{};
     GqaBinding gqa[full_attention_layers];

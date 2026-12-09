@@ -395,8 +395,9 @@ struct ForwardPrep {
 };
 }
 struct TargetState {
-    const SglangDepV1* dep{};
-    SglangDepGroupV1* group{};
+    const SglangGpuRuntimeV2* gpu{};
+    void* gpu_ctx{};
+    SglangGpuCommGroupV2* group{};
     std::array<std::unique_ptr<RankState>, kRanks> ranks;
     std::unique_ptr<Engram> engram;
     std::unique_ptr<MegaMoeWorkspace> mega_ffn;
@@ -482,10 +483,11 @@ struct TargetState {
         }
     }
 };
-TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok, const SglangDepV1& api,
-                         SglangDepGroupV1* group, TargetModelConfig cfg)
+TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok,
+                         const SglangGpuRuntimeV2& api, void* gpu_ctx, SglangGpuCommGroupV2* group,
+                         TargetModelConfig cfg)
     : state_(std::make_shared<TargetState>()) {
-    state_->dep = &api, state_->group = group;
+    state_->gpu = &api, state_->gpu_ctx = gpu_ctx, state_->group = group;
     std::array<const RankWeights*, kRanks> weights{};
     std::array<int, kRanks> devs{};
     std::array<cudaStream_t, kRanks> st{};
@@ -493,7 +495,7 @@ TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok, const Sgl
         weights[r] = &ckpt.rank(r), devs[r] = weights[r]->device(),
         state_->ranks[r] = std::make_unique<RankState>(*weights[r], r, cfg),
         st[r] = state_->ranks[r]->stream.get();
-    state_->engram = std::make_unique<Engram>(tok, weights, devs, cfg.max_rows, api, group);
+    state_->engram = std::make_unique<Engram>(tok, weights, devs, cfg.max_rows, *api.comm, group);
     state_->mega_ffn = std::make_unique<MegaMoeWorkspace>(devs, st, cfg.draft);
     for (int r = 0; r < kRanks; ++r)
         state_->ranks[r]->mega_ffn = state_->mega_ffn.get(),
@@ -543,7 +545,7 @@ void TargetModel::reserve_workspace(i32 rows) {
     }
 }
 void TargetModel::prepare_transport() {
-    std::array<SglangDepRankExchangeV1, kRanks> xfer{};
+    std::array<SglangGpuDepRankExchangeV2, kRanks> xfer{};
     for (int r = 0; r < kRanks; ++r) {
         const auto& s = *state_->ranks[r];
         const DeviceGuard g(s.dev);
@@ -553,8 +555,9 @@ void TargetModel::prepare_transport() {
                 xfer[r].peers[p] = {s.work.in.data(), 1, s.work.out.bytes() + p, 1};
     }
     SglangErrorV1 err{};
-    if (state_->dep->exchange(state_->group, xfer.data(), &err) != 0 ||
-        state_->dep->quiesce(state_->group, &err) != 0)
+    if (state_->gpu->comm->dep_exchange(state_->group, xfer.data(), kRanks, &err) != 0 ||
+        state_->gpu->control(state_->gpu_ctx, state_->group, SGLANG_GPU_CTRL_QUIESCE_GROUP, nullptr,
+                             0, nullptr, nullptr, nullptr, &err) != 0)
         throw std::runtime_error(err.message);
 }
 void TargetModel::prepare_decode_graphs(i32 max_rows, bool capture, bool ret_verify) {

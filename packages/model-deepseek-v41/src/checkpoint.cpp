@@ -328,24 +328,25 @@ std::string finish_digest(EVP_MD_CTX* ctx) {
 }
 }
 struct DevicePool {
-    const SglangCudaArenaApiV1* api;
-    std::unique_ptr<SglangCudaArenaV1, std::function<void(SglangCudaArenaV1*)>> owner;
+    const SglangGpuArenaV2* api;
+    std::unique_ptr<SglangGpuArenaHandleV2, std::function<void(SglangGpuArenaHandleV2*)>> owner;
     int device;
     cudaStream_t stream = nullptr;
-    DevicePool(int ord, const SglangCudaArenaApiV1* a, void* ctx, double util)
-        : api(a), device(ord) {
-        SglangCudaArenaV1* raw = nullptr;
+    DevicePool(int ord, const SglangGpuArenaV2* a, void* ctx, double util) : api(a), device(ord) {
+        SglangGpuArenaHandleV2* raw = nullptr;
         SglangErrorV1 e{};
-        check_arena(api->start_isolated(ctx, device, util, &raw, &e), e);
-        owner = {raw, [a](SglangCudaArenaV1* o) { a->release_owner(o); }};
+        check_arena(api->open(ctx, device, util, SGLANG_GPU_ARENA_OPEN_ISOLATED, &raw, &e), e);
+        owner = {raw, [a](SglangGpuArenaHandleV2* o) { a->close(o); }};
     }
 };
 DevicePools::DevicePools(SglangCapabilityV1 exec, std::span<const int> devs, double util) {
-    const auto* api = as<const SglangCudaExecutionV1*>(exec.api);
-    if (api == nullptr || api->struct_size < offsetof(SglangCudaExecutionV1, rows) ||
-        api->arena == nullptr || api->arena->struct_size < sizeof(SglangCudaArenaApiV1) ||
-        api->arena->start_isolated == nullptr || api->arena->commit_workspace == nullptr)
-        throw std::runtime_error("DeepSeek requires the CUDA execution arena workspace API");
+    const auto* api = as<const SglangGpuRuntimeV2*>(exec.api);
+    if (api == nullptr || api->struct_size < sizeof(SglangGpuRuntimeV2) || api->arena == nullptr ||
+        api->arena->struct_size < sizeof(SglangGpuArenaV2) || api->arena->open == nullptr ||
+        api->arena->close == nullptr || api->arena->budget_op == nullptr ||
+        api->arena->allocate == nullptr || api->arena->release == nullptr ||
+        api->arena->reclaim == nullptr || api->arena->stats == nullptr)
+        throw std::runtime_error("DeepSeek requires the GPU runtime arena workspace API");
     pools_.reserve(devs.size());
     for (const auto d : devs)
         pools_.push_back(std::make_shared<DevicePool>(d, api->arena, exec.context, util));
@@ -353,19 +354,24 @@ DevicePools::DevicePools(SglangCapabilityV1 exec, std::span<const int> devs, dou
 void DevicePools::commit(size_t bytes, std::span<const cudaStream_t> streams) {
     for (size_t r = 0; r < pools_.size(); ++r) {
         SglangErrorV1 e{};
-        check_arena(pools_[r]->api->commit_workspace(pools_[r]->owner.get(), bytes, &e), e);
+        check_arena(pools_[r]->api->budget_op(pools_[r]->owner.get(),
+                                              SGLANG_GPU_ARENA_BUDGET_COMMIT_WORKSPACE,
+                                              as<int64_t>(bytes), &e),
+                    e);
         pools_[r]->stream = streams[r];
     }
 }
 size_t DevicePools::available(size_t rank) const {
     const auto& p = *pools_.at(rank);
-    size_t bytes = 0;
+    SglangGpuArenaStatsV2 st{};
     SglangErrorV1 e{};
-    return check_arena(p.api->available(p.owner.get(), &bytes, &e), e), bytes;
+    return check_arena(p.api->stats(p.owner.get(), &st, &e), e), st.available;
 }
 void DevicePools::quarantine() const noexcept {
-    for (const auto& p : pools_)
-        p->api->quarantine(p->owner.get());
+    for (const auto& p : pools_) {
+        SglangErrorV1 e{};
+        static_cast<void>(p->api->reclaim(p->owner.get(), SGLANG_GPU_RECLAIM_QUARANTINE, &e));
+    }
 }
 const std::shared_ptr<DevicePool>& DevicePools::for_device(int dev) const {
     const auto it = std::ranges::find(pools_, dev, &DevicePool::device);
@@ -380,7 +386,7 @@ DevicePoolScope::~DevicePoolScope() {
     active_pools() = previous_;
 }
 size_t workspace_backing_bytes(size_t bytes) noexcept {
-    constexpr size_t a = SGLANG_CUDA_ARENA_BACKING_ALIGNMENT;
+    constexpr size_t a = SGLANG_GPU_ARENA_ALIGNMENT;
     return ((bytes + a - 1) / a) * a;
 }
 void check_cuda(cudaError_t result) {
@@ -450,13 +456,13 @@ void DeviceBuffer::reserve(int dev, size_t n) {
     }
     void* next = nullptr;
     SglangErrorV1 e{};
-    check_arena(pool->api->allocate(pool->owner.get(), n, 0, &next, &e), e);
+    check_arena(pool->api->allocate(pool->owner.get(), n, SGLANG_GPU_ALLOC_GENERAL, &next, &e), e);
     release(), data_ = next, size_ = n, pool_ = pool;
 }
 void DeviceBuffer::release() noexcept {
     if (data_ == nullptr)
         return;
-    pool_->api->release(pool_->owner.get(), data_);
+    static_cast<void>(pool_->api->release(pool_->owner.get(), data_, nullptr));
     data_ = nullptr, size_ = 0, pool_.reset();
 }
 DeviceStream::DeviceStream(int dev) : device_(dev) {

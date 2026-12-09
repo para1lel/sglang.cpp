@@ -1,5 +1,5 @@
 #include "sglang/decoder_mtp.h"
-#include "sglang/parallel/client.h"
+#include "sglang/runtime/backend/tensor_parallel.h"
 #include "sglang/text/decode_proj.h"
 #include "sglang/text/mtp/draft_stream.h"
 #include "sglang/text/target_fp8.h"
@@ -748,7 +748,8 @@ bool fuse_tp_draft_ar(MtpDraftRequest* const (&states)[2][draft_projection_rows]
                 r[k].entries[l] = {
                     partials[k].attention + off,
                     wk.normalized,
-                    {packed[k] + off, wk.activation.scales},
+                    packed[k] + off,
+                    wk.activation.scales,
                 };
             }
         }

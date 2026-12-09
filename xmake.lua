@@ -95,11 +95,10 @@ if qwen then
     includes("packages/ops-qwen-attention", "packages/ops-qwen",
              "packages/model-qwen-vision", "packages/model-qwen-sampling",
              "packages/model-qwen-decoder")
-    table.join2(plugin_packages, {"tokenizer-codec", "execution-cuda", "parallel-runtime",
-                                  "model-qwen"})
+    table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda", "model-qwen"})
 elseif deepseek then
     includes("packages/model-qwen")
-    table.join2(plugin_packages, {"tokenizer-codec", "execution-cuda", "parallel-runtime",
+    table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda",
                                   "ops-deepseek-v41", "model-deepseek-v41"})
 end
 

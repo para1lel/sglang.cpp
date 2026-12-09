@@ -1,24 +1,23 @@
 #include "sglang/runtime/backend/cuda_resources.h"
 #include "sglang/runtime/backend/device_arena.h"
 #include "sglang/sequence_cache_api.h"
-
 #include <cuda_bf16.h>
-
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <new>
-#include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
-
 namespace sglang::decoder {
 namespace {
-
-constexpr std::size_t kCacheBytes = std::size_t{3} << 30, kCacheBlocks = 1024;
+constexpr std::size_t kCacheBytes = std::size_t{3} << 30;
+constexpr std::size_t kCacheBlocks = 1024;
 struct Block {
     void* ptr;
     std::size_t bytes;
@@ -29,10 +28,6 @@ struct Err {
     const char* op = "";
     bool restore = false;
 };
-SglangCapabilityV1& active_exec() noexcept {
-    thread_local SglangCapabilityV1 binding{};
-    return binding;
-}
 cudaError_t rt(int32_t s) noexcept {
     return static_cast<cudaError_t>(s);
 }
@@ -54,9 +49,10 @@ template <typename Fn> void arena_call(const char* op, const Fn& fn) {
         throw std::invalid_argument(e.message);
     check(rt(s), e.message[0] != '\0' ? e.message : op);
 }
-SglangCudaArenaStatsV1 arena_stats(const SglangCudaArenaApiV1& api, SglangCudaArenaV1* o) {
-    SglangCudaArenaStatsV1 st{};
-    return arena_call("Arena stats", [&](SglangErrorV1* e) { return api.stats(o, &st, e); }), st;
+SglangGpuArenaStatsV2 arena_stats(const SglangGpuArenaV2& api, SglangGpuArenaHandleV2* o) {
+    SglangGpuArenaStatsV2 st{};
+    arena_call("Arena stats", [&](SglangErrorV1* e) { return api.stats(o, &st, e); });
+    return st;
 }
 void finish_retired(Err e) {
     if (e.s == cudaSuccess)
@@ -74,41 +70,150 @@ int cur_device() {
     int prev = 0;
     return check(cudaGetDevice(&prev), "Get CUDA device"), prev;
 }
-auto open_owner(int dev, std::optional<double> u) {
-    const auto b = current_cuda_execution();
-    const auto& api = *cuda_execution_api(b).arena;
-    SglangCudaArenaV1* o = nullptr;
-    arena_call(u ? "Start arena" : "Get arena", [&](SglangErrorV1* e) {
-        return u ? api.start(b.context, dev, *u, &o, e) : api.current(b.context, dev, &o, e);
-    });
-    return std::pair{&api, o};
+struct ArenaRegistry {
+    std::mutex mutex;
+    std::unordered_map<int, std::weak_ptr<DeviceArena>> by_device;
+};
+ArenaRegistry& arena_registry() {
+    static auto& r = *new ArenaRegistry;
+    return r;
+}
+struct CacheMemOwner {
+    const SglangGpuArenaV2* api;
+    std::shared_ptr<SglangGpuArenaHandleV2> handle;
+    int device;
+    std::atomic_size_t refs{1};
+};
+void retain_cm(void* c) noexcept {
+    ++static_cast<CacheMemOwner*>(c)->refs;
+}
+void release_cm(void* c) noexcept {
+    if (auto* p = static_cast<CacheMemOwner*>(c); p != nullptr && --p->refs == 0)
+        delete p;
+}
+int set_cm_err(SglangErrorV1* e, const char* m, cudaError_t s) noexcept {
+    if (e != nullptr) {
+        std::string t(m);
+        if (s != cudaSuccess)
+            t += ": ", t += cudaGetErrorString(s);
+        const auto n = std::min(t.size(), sizeof(e->message) - 1);
+        std::memcpy(e->message, t.data(), n), e->message[n] = '\0';
+    }
+    return static_cast<int>(s);
+}
+struct LoanAdapter {
+    std::mutex coord;
+    const SglangGpuArenaV2* api = nullptr;
+    std::array<std::shared_ptr<DeviceArena>, SGLANG_SEQUENCE_CACHE_MAX_RANKS> keep;
+    std::array<SglangGpuArenaHandleV2*, SGLANG_SEQUENCE_CACHE_MAX_RANKS> handles{};
+    std::size_t rank_count = 0;
+    void* cache_ctx = nullptr;
+    SglangCacheLoanEvictV1 cache_evict = nullptr;
+    std::atomic_size_t refs{1};
+};
+LoanAdapter& la_of(void* c) noexcept {
+    return *static_cast<LoanAdapter*>(c);
+}
+void la_enter(void* c) noexcept {
+    la_of(c).coord.lock();
+}
+void la_leave(void* c) noexcept {
+    la_of(c).coord.unlock();
+}
+void la_evict(void* c, size_t rank, const void* addr, size_t bytes) noexcept {
+    const auto& a = la_of(c);
+    if (a.cache_evict != nullptr)
+        a.cache_evict(a.cache_ctx, rank, addr, bytes);
+}
+void la_retain(void* c) noexcept {
+    ++la_of(c).refs;
+}
+void la_release(void* c) noexcept {
+    auto* a = static_cast<LoanAdapter*>(c);
+    if (a == nullptr || --a->refs != 0)
+        return;
+    int32_t done = 0;
+    SglangGpuLoanRequestV2 req{};
+    req.op = SGLANG_GPU_LOAN_OP_SET_HOOKS;
+    req.complete = &done;
+    SglangErrorV1 e{};
+    (void)a->api->loan_control(a->handles.data(), a->rank_count, &req, &e);
+    delete a;
+}
+void la_set_reclaimer(void* const c, void* cache, SglangCacheLoanEvictV1 evict) noexcept {
+    auto& a = la_of(c);
+    a.cache_ctx = cache;
+    a.cache_evict = evict;
+    if (evict == nullptr) {
+        SglangGpuLoanRequestV2 req{};
+        req.op = SGLANG_GPU_LOAN_OP_SET_HOOKS;
+        SglangErrorV1 e{};
+        (void)a.api->loan_control(a.handles.data(), a.rank_count, &req, &e);
+    }
+}
+int la_try_alloc(void* c, const size_t* bytes, void** ptrs, SglangErrorV1* e) noexcept {
+    auto& a = la_of(c);
+    int32_t ok_flag = 0;
+    SglangGpuLoanRequestV2 req{};
+    req.op = SGLANG_GPU_LOAN_OP_ALLOC;
+    req.sizes = bytes;
+    req.pointers = ptrs;
+    req.complete = &ok_flag;
+    const auto st = a.api->loan_control(a.handles.data(), a.rank_count, &req, e);
+    return st == 0 ? static_cast<int>(ok_flag) : -1;
+}
+void la_rel_loan(void* c, void* const* ptrs) noexcept {
+    auto& a = la_of(c);
+    SglangGpuLoanRequestV2 req{};
+    req.op = SGLANG_GPU_LOAN_OP_RELEASE;
+    req.pointers = const_cast<void**>(ptrs);
+    SglangErrorV1 e{};
+    (void)a.api->loan_control(a.handles.data(), a.rank_count, &req, &e);
+}
+int la_copy_wait(void* c, const SglangCacheLoanCopyRankV1* cp, int32_t* done,
+                 SglangErrorV1* e) noexcept {
+    auto& a = la_of(c);
+    if (cp == nullptr || done == nullptr)
+        return -1;
+    std::array<SglangGpuLoanCopyRankV2, SGLANG_SEQUENCE_CACHE_MAX_RANKS> v2{};
+    for (std::size_t r = 0; r < a.rank_count; ++r) {
+        for (std::size_t p = 0; p < 4; ++p) {
+            v2[r].destinations[p] = cp[r].destinations[p];
+            v2[r].sources[p] = cp[r].sources[p];
+            v2[r].bytes[p] = cp[r].bytes[p];
+        }
+        v2[r].stream = static_cast<SglangGpuStreamV2>(cp[r].stream);
+    }
+    SglangGpuLoanRequestV2 req{};
+    req.op = SGLANG_GPU_LOAN_OP_COPY_AND_WAIT;
+    req.copies = v2.data();
+    req.complete = done;
+    return a.api->loan_control(a.handles.data(), a.rank_count, &req, e) == 0 ? 0 : -1;
+}
+void la_quarantine(void* c, void* const* ptrs) noexcept {
+    auto& a = la_of(c);
+    SglangGpuLoanRequestV2 req{};
+    req.op = SGLANG_GPU_LOAN_OP_QUARANTINE;
+    req.pointers = const_cast<void**>(ptrs);
+    SglangErrorV1 e{};
+    (void)a.api->loan_control(a.handles.data(), a.rank_count, &req, &e);
 }
 }
-CudaExecutionScope::CudaExecutionScope(const SglangCapabilityV1& b) : previous_(active_exec()) {
-    static_cast<void>(cuda_execution_api(b)), active_exec() = b;
-}
-CudaExecutionScope::~CudaExecutionScope() {
-    active_exec() = previous_;
-}
-SglangCapabilityV1 current_cuda_execution() noexcept {
-    return active_exec();
-}
-const SglangCudaExecutionV1& cuda_execution_api(const SglangCapabilityV1& b) {
-    const auto* a = static_cast<const SglangCudaExecutionV1*>(b.api);
-    if (a == nullptr || a->struct_size < sizeof(*a) || a->create_stream == nullptr ||
-        a->synchronize_stream == nullptr || a->destroy_stream == nullptr ||
-        a->begin_capture == nullptr || a->end_capture == nullptr ||
-        a->instantiate_graph == nullptr || a->launch_graph == nullptr ||
-        a->destroy_graph == nullptr || a->destroy_graph_exec == nullptr ||
-        a->quiesce_device == nullptr || a->arena == nullptr ||
-        a->arena->struct_size < sizeof(*a->arena) || a->rows == nullptr ||
-        a->rows->struct_size < sizeof(*a->rows))
-        throw std::invalid_argument("CUDA execution provider unavailable");
+const SglangGpuRuntimeV2& gpu_runtime_api(const SglangCapabilityV1& b) {
+    const auto* a = static_cast<const SglangGpuRuntimeV2*>(b.api);
+    if (a == nullptr || a->struct_size < sizeof(*a) || a->arena == nullptr ||
+        a->arena->struct_size < sizeof(*a->arena) || a->comm == nullptr ||
+        a->comm->struct_size < sizeof(*a->comm) || a->control == nullptr)
+        throw std::invalid_argument("GPU runtime provider unavailable");
     return *a;
 }
-void quiesce_cuda_device(int dev) {
-    const auto b = current_cuda_execution();
-    check(rt(cuda_execution_api(b).quiesce_device(b.context, dev)), "Quiesce CUDA device");
+void quiesce_cuda_device(const SglangCapabilityV1& gpu, int dev) {
+    const auto& api = gpu_runtime_api(gpu);
+    const std::int64_t arg = dev;
+    SglangErrorV1 e{};
+    const auto s = api.control(gpu.context, nullptr, SGLANG_GPU_CTRL_QUIESCE_DEVICE, &arg, 1,
+                               nullptr, nullptr, nullptr, &e);
+    check(rt(s), e.message[0] != '\0' ? e.message : "Quiesce CUDA device");
 }
 void check(cudaError_t s, const char* op) {
     if (s != cudaSuccess)
@@ -134,24 +239,43 @@ bool CudaError::terminal(cudaError_t e) {
     };
     return std::ranges::find(kErrs, e) != std::end(kErrs);
 }
-
-DeviceArena::DeviceArena(const SglangCudaArenaApiV1& api, SglangCudaArenaV1* o)
-    : api_(api), owner_(o) {
+DeviceArena::DeviceArena(const SglangCapabilityV1& gpu, const SglangGpuArenaV2& api, int dev,
+                         SglangGpuArenaHandleV2* o)
+    : gpu_(gpu), api_(api), device_(dev),
+      owner_(o, [&api](SglangGpuArenaHandleV2* h) noexcept { api.close(h); }) {
 }
-DeviceArena::~DeviceArena() {
-    api_.release_owner(owner_);
-}
-std::shared_ptr<DeviceArena> DeviceArena::start(int dev, double util) {
-    const auto [a, o] = open_owner(dev, util);
-    return std::shared_ptr<DeviceArena>(new DeviceArena(*a, o));
+DeviceArena::~DeviceArena() = default;
+std::shared_ptr<DeviceArena> DeviceArena::start(const SglangCapabilityV1& gpu, int dev,
+                                                double util) {
+    const auto& api = *gpu_runtime_api(gpu).arena;
+    SglangGpuArenaHandleV2* h = nullptr;
+    arena_call("Start arena", [&](SglangErrorV1* e) {
+        return api.open(gpu.context, dev, util, SGLANG_GPU_ARENA_OPEN_START, &h, e);
+    });
+    auto& reg = arena_registry();
+    const std::scoped_lock l(reg.mutex);
+    if (auto existing = reg.by_device[dev].lock();
+        existing && existing->gpu_.api == gpu.api && existing->gpu_.context == gpu.context) {
+        api.close(h);
+        return existing;
+    }
+    std::shared_ptr<DeviceArena> created(new DeviceArena(gpu, api, dev, h));
+    reg.by_device[dev] = created;
+    return created;
 }
 std::shared_ptr<DeviceArena> DeviceArena::current(int dev) {
-    const auto [a, o] = open_owner(dev, std::nullopt);
-    return std::shared_ptr<DeviceArena>(new DeviceArena(*a, o));
+    auto& reg = arena_registry();
+    const std::scoped_lock l(reg.mutex);
+    const auto it = reg.by_device.find(dev);
+    if (auto st = it != reg.by_device.end() ? it->second.lock() : nullptr)
+        return st;
+    throw std::logic_error("No startup arena");
 }
 bool DeviceArena::active(int dev) {
-    const auto b = current_cuda_execution();
-    return cuda_execution_api(b).arena->active(b.context, dev) != 0;
+    auto& reg = arena_registry();
+    const std::scoped_lock l(reg.mutex);
+    const auto it = reg.by_device.find(dev);
+    return it != reg.by_device.end() && !it->second.expired();
 }
 bool DeviceArena::checkpoint_loan_memory(std::span<const std::shared_ptr<DeviceArena>> arenas,
                                          SglangCacheLoanMemoryV1& mem) {
@@ -159,92 +283,161 @@ bool DeviceArena::checkpoint_loan_memory(std::span<const std::shared_ptr<DeviceA
     if (arenas.empty() || arenas.size() > SGLANG_SEQUENCE_CACHE_MAX_RANKS)
         return false;
     const auto& api = arenas[0]->api_;
-    std::array<SglangCudaArenaV1*, SGLANG_SEQUENCE_CACHE_MAX_RANKS> owners{};
+    auto adapter = std::make_unique<LoanAdapter>();
+    adapter->api = &api;
+    adapter->rank_count = arenas.size();
     for (std::size_t i = 0; i < arenas.size(); ++i) {
         if (!arenas[i] || &arenas[i]->api_ != &api)
             return false;
-        owners[i] = arenas[i]->owner_;
+        adapter->keep[i] = arenas[i];
+        adapter->handles[i] = arenas[i]->owner_.get();
     }
+    SglangGpuLoanRequestV2 req{};
+    req.op = SGLANG_GPU_LOAN_OP_SET_HOOKS;
+    req.hooks = {adapter.get(), la_enter, la_leave, la_evict};
     bool ok_loan = false;
     arena_call("Loan memory", [&](SglangErrorV1* e) {
-        const auto s = api.checkpoint_loan_memory(owners.data(), arenas.size(), &mem, e);
+        const auto s = api.loan_control(adapter->handles.data(), adapter->rank_count, &req, e);
         return ok_loan = s == 0, s == cudaErrorNotSupported ? 0 : s;
     });
-    return ok_loan;
+    if (!ok_loan)
+        return false;
+    auto* raw = adapter.release();
+    mem = {
+        sizeof(mem),      {raw, la_retain, la_release},
+        la_enter,         la_leave,
+        la_set_reclaimer, la_try_alloc,
+        la_rel_loan,      la_copy_wait,
+        la_quarantine,    {},
+        arenas.size(),
+    };
+    for (std::size_t i = 0; i < arenas.size(); ++i)
+        mem.storage_owners[i] = arenas[i]->identity();
+    return true;
 }
 std::size_t DeviceArena::startup_remaining_bytes() const {
-    return arena_stats(api_, owner_).startup_remaining;
+    return arena_stats(api_, owner_.get()).startup_remaining;
 }
 bool DeviceArena::committed() const {
-    return arena_stats(api_, owner_).committed != 0;
+    return arena_stats(api_, owner_.get()).committed != 0;
 }
 void DeviceArena::commit(std::size_t n) {
-    arena_call("Commit arena", [&](SglangErrorV1* e) { return api_.commit(owner_, n, e); });
+    arena_call("Commit arena", [&](SglangErrorV1* e) {
+        return api_.budget_op(owner_.get(), SGLANG_GPU_ARENA_BUDGET_COMMIT, static_cast<int64_t>(n),
+                              e);
+    });
 }
 void DeviceArena::enable_peer_access(int r) {
-    arena_call("Enable peer", [&](SglangErrorV1* e) { return api_.enable_peer(owner_, r, e); });
+    arena_call("Enable peer",
+               [&](SglangErrorV1* e) { return api_.peer(owner_.get(), r, 0, nullptr, e); });
 }
 bool DeviceArena::allows_peer_access(int r) const {
-    return api_.allows_peer(owner_, r) != 0;
+    int32_t allowed = 0;
+    SglangErrorV1 e{};
+    return api_.peer(owner_.get(), r, 1, &allowed, &e) == 0 && allowed != 0;
 }
 void* DeviceArena::allocate(std::size_t n) {
     void* p = nullptr;
-    return arena_call("Alloc",
-                      [&](SglangErrorV1* e) { return api_.allocate(owner_, n, 0, &p, e); }),
-           p;
+    arena_call("Alloc", [&](SglangErrorV1* e) {
+        return api_.allocate(owner_.get(), n, SGLANG_GPU_ALLOC_GENERAL, &p, e);
+    });
+    return p;
 }
 void* DeviceArena::allocate_cache(std::size_t n) {
     void* p = nullptr;
-    return arena_call("Cache",
-                      [&](SglangErrorV1* e) { return api_.allocate(owner_, n, 1, &p, e); }),
-           p;
+    arena_call("Cache", [&](SglangErrorV1* e) {
+        return api_.allocate(owner_.get(), n, SGLANG_GPU_ALLOC_CACHE, &p, e);
+    });
+    return p;
 }
 void DeviceArena::release(void* p) noexcept {
-    api_.release(owner_, p);
+    (void)api_.release(owner_.get(), p, nullptr);
 }
 cudaError_t DeviceArena::release_after(void* p, cudaStream_t s) noexcept {
-    return rt(api_.release_after(owner_, p, s));
+    return rt(api_.release(owner_.get(), p, s));
 }
 void DeviceArena::quarantine() noexcept {
-    api_.quarantine(owner_);
+    SglangErrorV1 e{};
+    (void)api_.reclaim(owner_.get(), SGLANG_GPU_RECLAIM_QUARANTINE, &e);
 }
 void DeviceArena::reclaim() {
-    arena_call("Reclaim arena", [&](SglangErrorV1* e) { return api_.reclaim(owner_, e); });
+    arena_call("Reclaim arena", [&](SglangErrorV1* e) {
+        return api_.reclaim(owner_.get(), SGLANG_GPU_RECLAIM_NORMAL, e);
+    });
 }
 std::size_t DeviceArena::capacity() const {
-    return arena_stats(api_, owner_).capacity;
+    return arena_stats(api_, owner_.get()).capacity;
 }
 std::size_t DeviceArena::budget_bytes() const {
-    return arena_stats(api_, owner_).budget;
+    return arena_stats(api_, owner_.get()).budget;
 }
 std::size_t DeviceArena::available_bytes() {
-    return arena_stats(api_, owner_).available;
+    return arena_stats(api_, owner_.get()).available;
 }
 std::size_t DeviceArena::cache_capacity() const {
-    return arena_stats(api_, owner_).cache_capacity;
+    return arena_stats(api_, owner_.get()).cache_capacity;
 }
 std::size_t DeviceArena::cache_available_bytes() {
-    return arena_stats(api_, owner_).cache_available;
+    return arena_stats(api_, owner_.get()).cache_available;
 }
 SglangCacheMemoryV1 DeviceArena::cache_memory() const {
+    auto* own = new CacheMemOwner{&api_, owner_, device_};
     SglangCacheMemoryV1 m{};
-    return api_.cache_memory(owner_, &m, nullptr), m;
+    m.owner = {own, retain_cm, release_cm};
+    m.available = [](void* c, uint64_t* b, SglangErrorV1* e) noexcept -> int {
+        const auto& o = *static_cast<CacheMemOwner*>(c);
+        SglangGpuArenaStatsV2 st{};
+        const auto s = o.api->stats(o.handle.get(), &st, e);
+        if (s == 0 && b != nullptr)
+            *b = st.cache_available;
+        return static_cast<int>(s);
+    };
+    m.allocate = [](void* c, size_t b, void** p, SglangErrorV1* e) noexcept -> int {
+        const auto& o = *static_cast<CacheMemOwner*>(c);
+        return static_cast<int>(o.api->allocate(o.handle.get(), b, SGLANG_GPU_ALLOC_CACHE, p, e));
+    };
+    m.deallocate = [](void* const c, void* p) noexcept {
+        const auto& o = *static_cast<CacheMemOwner*>(c);
+        (void)o.api->release(o.handle.get(), p, nullptr);
+    };
+    m.quarantine = [](void* c) noexcept {
+        const auto& o = *static_cast<CacheMemOwner*>(c);
+        SglangErrorV1 e{};
+        (void)o.api->reclaim(o.handle.get(), SGLANG_GPU_RECLAIM_QUARANTINE, &e);
+    };
+    m.copy = [](void* const c, void* to, size_t tp, const void* fr, const size_t fp, size_t w,
+                const size_t h, void* s, SglangErrorV1* e) noexcept -> int {
+        const auto& o = *static_cast<CacheMemOwner*>(c);
+        int prev = -1;
+        auto rc = cudaGetDevice(&prev);
+        if (rc == cudaSuccess && prev != o.device)
+            rc = cudaSetDevice(o.device);
+        else
+            prev = -1;
+        if (rc == cudaSuccess)
+            rc = cudaMemcpy2DAsync(to, tp, fr, fp, w, h, cudaMemcpyDeviceToDevice,
+                                   static_cast<cudaStream_t>(s));
+        if (prev >= 0)
+            (void)cudaSetDevice(prev);
+        return rc == cudaSuccess ? 0 : set_cm_err(e, "Copy cache", rc);
+    };
+    return m;
 }
-uint64_t DeviceArena::identity() const {
-    uint64_t v = 0;
-    return api_.cache_memory(owner_, nullptr, &v), v;
+std::uint64_t DeviceArena::identity() const {
+    return arena_stats(api_, owner_.get()).storage_owner;
 }
-
 struct Allocations::State {
     struct Graph {
-        SglangCudaGraphV1* cap = nullptr;
-        SglangCudaGraphExecV1* exec = nullptr;
+        cudaGraph_t cap = nullptr;
+        cudaGraphExec_t exec = nullptr;
         bool disabled = false;
     };
     struct ReplayArgs {
-        int idx, w;
+        int idx;
+        int w;
         bool v;
-        const Fn *prep, *cap;
+        const Fn* prep;
+        const Fn* cap;
         const Pred* bind;
     };
     static auto& deferred() {
@@ -252,7 +445,6 @@ struct Allocations::State {
         return q;
     }
     static void reclaim(std::span<const int> devs, bool fence = false) {
-        const auto b = current_cuda_execution();
         auto& [m, list] = deferred();
         for (;;) {
             std::shared_ptr<const void> drained;
@@ -261,8 +453,7 @@ struct Allocations::State {
             {
                 const std::scoped_lock l(m);
                 const auto it = std::ranges::find_if(list, [&](const auto& p) {
-                    return !p->quarantined && p->exec.context == b.context &&
-                           p->exec.api == b.api && std::ranges::find(devs, p->device) != devs.end();
+                    return !p->quarantined && std::ranges::find(devs, p->device) != devs.end();
                 });
                 if (it == list.end())
                     return;
@@ -279,8 +470,7 @@ struct Allocations::State {
     }
     explicit State(int dev, RequestBlockCache* c = nullptr, bool retired = false,
                    const StreamStorage* stor = nullptr)
-        : device(dev), cache(c), arena(DeviceArena::current(dev)), exec(current_cuda_execution()),
-          api(&cuda_execution_api(exec)), storage(stor) {
+        : device(dev), cache(c), arena(DeviceArena::current(dev)), storage(stor) {
         if (cache != nullptr && cache->state_->device != dev)
             throw std::invalid_argument("Decoder request cache device mismatch");
         if (!retired)
@@ -307,30 +497,31 @@ struct Allocations::State {
     template <typename H, typename D> Err drop_h(H& h, D fn, const char* op) {
         if (h == nullptr)
             return {};
-        if (const auto s = rt(fn(exec.context, h)); s != cudaSuccess)
+        if (const auto s = fn(h); s != cudaSuccess)
             return fail(uncertain = {s, op});
         return h = nullptr, Err{};
     }
     Err drop_graph(Graph& g) {
-        const auto e = drop_h(g.exec, api->destroy_graph_exec, "Destroy graph exec");
-        return e.s != cudaSuccess ? e : drop_h(g.cap, api->destroy_graph, "Destroy capture graph");
+        const auto e = drop_h(g.exec, cudaGraphExecDestroy, "Destroy graph exec");
+        return e.s != cudaSuccess ? e : drop_h(g.cap, cudaGraphDestroy, "Destroy capture graph");
     }
     Err capture(Graph& g, const Fn& fn) const {
-        if (const auto s = rt(api->begin_capture(exec.context, stream)); s != cudaSuccess)
+        if (const auto s = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            s != cudaSuccess)
             return {s, "Begin graph capture"};
         cudaError_t enq = cudaSuccess;
         try {
             fn();
         } catch (const CudaError& e) {
             if (enq = e.status; !cap_rej(enq)) {
-                report(rt(api->end_capture(exec.context, stream, &g.cap)), "End graph capture");
+                report(cudaStreamEndCapture(stream, &g.cap), "End graph capture");
                 throw;
             }
         } catch (...) {
-            report(rt(api->end_capture(exec.context, stream, &g.cap)), "End graph capture");
+            report(cudaStreamEndCapture(stream, &g.cap), "End graph capture");
             throw;
         }
-        const auto s = rt(api->end_capture(exec.context, stream, &g.cap));
+        const auto s = cudaStreamEndCapture(stream, &g.cap);
         return s != cudaSuccess ? Err{s, "End graph capture"} : Err{enq, "Record graph"};
     }
     bool decline(Graph& g, int w, bool v, Err rej) {
@@ -340,7 +531,7 @@ struct Allocations::State {
         check(cudaStreamIsCapturing(stream, &st), "Check capture ended");
         if (st != cudaStreamCaptureStatusNone)
             ok(rej);
-        check(rt(api->synchronize_stream(exec.context, stream)), "Drain stream for fallback");
+        check(cudaStreamSynchronize(stream), "Drain stream for fallback");
         ok(drop_graph(g)), g.disabled = true, verify_incomplete = v ? false : verify_incomplete;
         std::cerr << "sglang decoder: " << rej.op << " at width " << w << ": "
                   << cudaGetErrorString(rej.s) << ", using eager "
@@ -363,11 +554,11 @@ struct Allocations::State {
         }
         if (const auto rec = capture(g, *r.cap); rec.s != cudaSuccess)
             return cap_rej(rec.s) ? decline(g, r.w, r.v, rec) : (ok(rec), false);
-        const auto s = rt(api->instantiate_graph(exec.context, g.cap, &g.exec));
+        const auto s = cudaGraphInstantiate(&g.exec, g.cap, 0);
         if (cap_rej(s) || s == cudaErrorInvalidValue)
             return decline(g, r.w, r.v, {s, "Instantiate graph"});
         check(s, "Instantiate graph");
-        ok(drop_h(g.cap, api->destroy_graph, "Destroy capture graph"));
+        ok(drop_h(g.cap, cudaGraphDestroy, "Destroy capture graph"));
         return verify_incomplete = r.v ? false : verify_incomplete, true;
     }
     bool replay(const ReplayArgs& r) {
@@ -380,7 +571,7 @@ struct Allocations::State {
         if ((!needs_capture || !r.v) && !(*r.bind)())
             return false;
         check(cudaGetLastError(), "Check CUDA error before batch graph launch");
-        const auto s = rt(api->launch_graph(exec.context, g.exec, stream));
+        const auto s = cudaGraphLaunch(g.exec, stream);
         if (r.v && s != cudaSuccess)
             verify_incomplete = true;
         else if (s == cudaErrorInvalidValue || s == cudaErrorInvalidResourceHandle ||
@@ -393,7 +584,7 @@ struct Allocations::State {
             uncertain.s != cudaSuccess || stream == nullptr)
             return terminal.s != cudaSuccess ? terminal : uncertain;
         if (!fence)
-            if (const auto s = rt(api->synchronize_stream(exec.context, stream)); s != cudaSuccess)
+            if (const auto s = cudaStreamSynchronize(stream); s != cudaSuccess)
                 return failed_fence =
                            fail({s, "Sync stream"}).s != cudaSuccess && terminal.s != cudaSuccess,
                        Err{s, "Sync stream"};
@@ -407,9 +598,9 @@ struct Allocations::State {
         if (storage != nullptr)
             storage->reset(storage_buf);
         drained != nullptr ? void(*drained = std::move(owners)) : owners.reset();
-        if (const auto s = rt(api->destroy_stream(exec.context, owner_stream)); s != cudaSuccess)
+        if (const auto s = cudaStreamDestroy(stream); s != cudaSuccess)
             return fail(uncertain = {s, "Destroy decoder stream"});
-        return stream = nullptr, owner_stream = nullptr, Err{};
+        return stream = nullptr, Err{};
     }
     void quarantine_cache() {
         if (storage != nullptr)
@@ -477,26 +668,25 @@ struct Allocations::State {
             throw;
         }
     }
-
     int device;
     RequestBlockCache* cache;
     std::shared_ptr<DeviceArena> arena;
-    SglangCapabilityV1 exec;
-    const SglangCudaExecutionV1* api;
-    SglangCudaStreamV1* owner_stream = nullptr;
     cudaStream_t stream = nullptr;
     Graph graph;
     std::array<Graph, batch_graph_slots + verification_graph_slots> slots{};
-    bool verify_incomplete = false, failed_fence = false, quarantined = false;
+    bool verify_incomplete = false;
+    bool failed_fence = false;
+    bool quarantined = false;
     std::vector<Block> blocks;
     std::size_t bytes = 0;
-    Err uncertain, terminal;
+    Err uncertain;
+    Err terminal;
     const StreamStorage* storage;
-    void *storage_buf = nullptr, *pinned = nullptr;
+    void* storage_buf = nullptr;
+    void* pinned = nullptr;
     const char* release_pinned_op = nullptr;
     std::shared_ptr<const void> owners;
 };
-
 std::size_t available_device_bytes() {
     return DeviceArena::current(cur_device())->available_bytes();
 }
@@ -570,7 +760,7 @@ cudaStream_t Allocations::stream() const {
 void* Allocations::stream_storage() noexcept {
     return state_->storage_buf;
 }
-const SglangCudaGraphExecV1* Allocations::graph() const {
+cudaGraphExec_t Allocations::graph() const {
     return state_->graph.exec;
 }
 void* Allocations::prepare_pinned_readback(std::size_t n, const PinnedReadbackOperations& ops) {
@@ -585,13 +775,11 @@ void Allocations::capture_graph(const Fn& enqueue) {
     discard_graph();
     auto& st = *state_;
     ok(st.capture(st.graph, enqueue));
-    check(rt(st.api->instantiate_graph(st.exec.context, st.graph.cap, &st.graph.exec)),
-          "Instantiate decode graph");
-    ok(st.drop_h(st.graph.cap, st.api->destroy_graph, "Destroy capture graph"));
+    check(cudaGraphInstantiate(&st.graph.exec, st.graph.cap, 0), "Instantiate decode graph");
+    ok(st.drop_h(st.graph.cap, cudaGraphDestroy, "Destroy capture graph"));
 }
 void Allocations::launch_graph(cudaStream_t s) const {
-    check(rt(state_->api->launch_graph(state_->exec.context, state_->graph.exec, s)),
-          "Launch decode graph");
+    check(cudaGraphLaunch(state_->graph.exec, s), "Launch decode graph");
 }
 void Allocations::discard_graph() {
     ok(state_->drop_graph(state_->graph));
@@ -625,10 +813,8 @@ void Allocations::open_stream(std::shared_ptr<const void> owners, unsigned int f
     if (st.stream != nullptr)
         return;
     const DeviceScope s(st.device);
-    void* native = nullptr;
-    check(rt(st.api->create_stream(st.exec.context, flags, &st.owner_stream, &native)),
-          "Create decoder CUDA stream");
-    st.stream = static_cast<cudaStream_t>(native), st.owners = std::move(owners);
+    check(cudaStreamCreateWithFlags(&st.stream, flags), "Create decoder CUDA stream");
+    st.owners = std::move(owners);
 }
 void Allocations::retain_stream_owner(std::shared_ptr<const void> owner) {
     state_->owners = std::move(owner);

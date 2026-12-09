@@ -1,6 +1,6 @@
 #include "sglang/decoder_mtp.h"
-#include "sglang/parallel/client.h"
 #include "sglang/runtime/backend/device_arena.h"
+#include "sglang/runtime/backend/tensor_parallel.h"
 
 #include <cmath>
 #include <cstdio>
@@ -776,31 +776,33 @@ Decoder::Decoder(const std::filesystem::path& ckpt, int dev, bool mtp)
 }
 
 Decoder::Decoder(const std::filesystem::path& ckpt, int dev, bool mtp, int tp_size,
-                 DecoderMemoryOptions mem) {
+                 DecoderMemoryOptions mem)
+    : gpu_runtime_(mem.gpu_runtime) {
     if (tp_size != 1 && tp_size != 2)
         throw std::invalid_argument("Tensor parallel size must be 1 or 2");
-    const auto devs = ((mem.parallel.api != nullptr) || tp_size == 2)
-                          ? TensorParallel::place(mem.parallel, dev, tp_size)
+    const auto devs = ((mem.gpu_runtime.api != nullptr) || tp_size == 2)
+                          ? TensorParallel::place(mem.gpu_runtime, dev, tp_size)
                           : std::array{dev, -1};
     static std::mutex startup_mutex;
     const std::scoped_lock lock(startup_mutex);
-    const auto root_arena = DeviceArena::start(dev, mem.gpu_memory_utilization);
+    const auto root_arena = DeviceArena::start(mem.gpu_runtime, dev, mem.gpu_memory_utilization);
     std::shared_ptr<DeviceArena> peer_arena;
     if (tp_size == 2) {
         tp_ = std::make_unique<TpRuntime>();
         tp_->device = devs[0];
         tp_->peer_device = devs[1];
-        peer_arena = DeviceArena::start(tp_->peer_device, mem.gpu_memory_utilization);
+        peer_arena =
+            DeviceArena::start(mem.gpu_runtime, tp_->peer_device, mem.gpu_memory_utilization);
         const std::size_t limits[]{
             root_arena->startup_remaining_bytes(),
             peer_arena->startup_remaining_bytes(),
         };
-        tp_->group = TensorParallel::create(mem.parallel, devs.data(), tp_size, limits,
+        tp_->group = TensorParallel::create(mem.gpu_runtime, devs.data(), tp_size, limits,
                                             throw_parallel_cuda_error);
         root_arena->enable_peer_access(tp_->peer_device);
         peer_arena->enable_peer_access(dev);
-    } else if (mem.parallel.api != nullptr) {
-        auto g = TensorParallel::create(mem.parallel, devs.data(), 1, nullptr,
+    } else if (mem.gpu_runtime.api != nullptr) {
+        auto g = TensorParallel::create(mem.gpu_runtime, devs.data(), 1, nullptr,
                                         throw_parallel_cuda_error);
         single_rank_group_ = {g.release(), [](TensorParallel* v) { delete v; }};
     }
@@ -860,7 +862,7 @@ void Decoder::quiesce() const {
     if (single_rank_group_)
         single_rank_group_->quiesce();
     for (const int dev : ranks)
-        quiesce_cuda_device(dev);
+        quiesce_cuda_device(gpu_runtime_, dev);
     if (tp_)
         close_tp_gpu(*tp_, true);
     reclaim_deferred_after_quiesce(ranks);

@@ -1,7 +1,7 @@
 #include "sglang/decoder_verify.h"
 
-#include "sglang/parallel/client.h"
 #include "sglang/runtime/backend/cuda_resources.h"
+#include "sglang/runtime/backend/tensor_parallel.h"
 
 #include <algorithm>
 #include <array>
@@ -501,7 +501,7 @@ template <typename Rows> Rows tp_mnnvl_rows(const LayerBatch<VerificationRow>& b
     for (int i = 0; i < b.count; ++i) {
         const auto& w = workspace(b.lanes[i]);
         const auto a = projection_activation(b, i, hidden_size);
-        r.entries[i] = {w.residual, w.normalized, {a.values, a.scales}};
+        r.entries[i] = {w.residual, w.normalized, a.values, a.scales};
     }
     return r;
 }

@@ -11,7 +11,7 @@ namespace sglang::deepseek_v41 {
 namespace {
 using sz = size_t;
 using u32 = uint32_t;
-constexpr int kR = SGLANG_DEP_RANKS, kCols = engram_columns, kInW = kCols * engram_row_width,
+constexpr int kR = dep_ranks, kCols = engram_columns, kInW = kCols * engram_row_width,
               kPrW = (hc_streams + 1) * hidden_width, kTile = 2048, kPMin = 17, kPMax = 256,
               kScW = kCols * engram_scale_width;
 constexpr u32 kBucket0 = 16000000, kCompVocab = 99092;
@@ -176,10 +176,10 @@ struct Engram::Storage {
     int max_rows = 0, tile_rows = 0;
 };
 Engram::Engram(TokenizerBinding tok, const std::array<const RankWeights*, kR>& w,
-               const std::array<int, kR>& devs, int max_rows, const SglangDepV1& dep,
-               SglangDepGroupV1* group)
+               const std::array<int, kR>& devs, int max_rows, const SglangGpuCommV2& comm,
+               SglangGpuCommGroupV2* group)
     : storage_(std::make_shared<Storage>()) {
-    if (group == nullptr || dep.exchange == nullptr || max_rows <= 0 ||
+    if (group == nullptr || comm.dep_exchange == nullptr || max_rows <= 0 ||
         max_rows > std::numeric_limits<int>::max() / kR / kCols)
         throw std::invalid_argument("Invalid DeepSeek V4.1 Engram DEP4 configuration");
     enable_mega_moe_peers(devs);

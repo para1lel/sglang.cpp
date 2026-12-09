@@ -248,18 +248,20 @@ Settings read_settings(const SglangPluginArgsV1& args) {
     }
     return s;
 }
-const SglangDepV1& transport_api(SglangCapabilityV1 transport) {
-    const auto* api = static_cast<const SglangDepV1*>(transport.api);
-    if (api == nullptr || api->struct_size < sizeof(*api) || api->place == nullptr ||
-        api->create == nullptr || api->exchange == nullptr || api->quiesce == nullptr ||
-        api->destroy == nullptr)
-        throw std::invalid_argument("Incompatible DeepSeek DEP transport capability");
+const SglangGpuRuntimeV2& gpu_api(SglangCapabilityV1 cap) {
+    const auto* api = static_cast<const SglangGpuRuntimeV2*>(cap.api);
+    if (api == nullptr || api->struct_size < sizeof(*api) || api->arena == nullptr ||
+        api->comm == nullptr || api->comm->struct_size < sizeof(*api->comm) ||
+        api->comm->place == nullptr || api->comm->create == nullptr ||
+        api->comm->destroy == nullptr || api->comm->dep_exchange == nullptr ||
+        api->control == nullptr)
+        throw std::invalid_argument("Incompatible DeepSeek GPU runtime capability");
     return *api;
 }
-std::array<int, dep_ranks> placement(const SglangDepV1& dep, void* ctx, int primary) {
+std::array<int, dep_ranks> placement(const SglangGpuCommV2& comm, void* ctx, int primary) {
     std::array<int, dep_ranks> devs{};
     Err err{};
-    if (dep.place(ctx, primary, devs.data(), &err) != 0)
+    if (comm.place(ctx, SGLANG_GPU_COMM_DEP, primary, dep_ranks, devs.data(), &err) != 0)
         throw std::runtime_error(err.message);
     return enable_mega_moe_peers(devs), devs;
 }
@@ -547,8 +549,7 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
     {SGLANG_MODEL_BATCH_CAPABILITY, SGLANG_MODEL_BATCH_VERSION},
 };
 constexpr SglangDependencyV1 dependencies[]{
-    {SGLANG_DEP_CAPABILITY, "^1.0.0"},
-    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
+    {SGLANG_GPU_RUNTIME_CAPABILITY, "^1.0.0"},
     {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0"},
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
@@ -560,13 +561,12 @@ int plugin_create(const SglangHostV1* host, const SglangPluginArgsV1* args, void
                            std::chrono::steady_clock::now().time_since_epoch())
                            .count();
         auto settings = read_settings(*args);
-        std::array<SglangCapabilityV1, 3> caps{};
+        std::array<SglangCapabilityV1, 2> caps{};
         for (sz i = 0; i < caps.size(); ++i)
             if (host->resolve(host->context, dependencies[i].name, &caps[i], err) !=
                 SGLANG_RESOLVE_FOUND)
                 return kErr;
-        *out =
-            new Runtime(std::move(settings), {caps[0], caps[1], caps[2]}, static_cast<uint64_t>(t));
+        *out = new Runtime(std::move(settings), {caps[0], caps[1]}, static_cast<uint64_t>(t));
         return kOk;
     });
 }
@@ -664,13 +664,13 @@ sz memory_budget(sz capacity, double utilization) noexcept {
     return static_cast<sz>(static_cast<double>(capacity) * utilization);
 }
 Runtime::Runtime(Settings cfg, RuntimeCapabilities caps, uint64_t startup_time)
-    : settings(std::move(cfg)), dep(transport_api(caps.transport)),
-      dep_context(caps.transport.context), execution(caps.execution),
+    : settings(std::move(cfg)), gpu(gpu_api(caps.gpu_runtime)),
+      gpu_context(caps.gpu_runtime.context), gpu_runtime(caps.gpu_runtime),
       tok_api(tokenizer_api(caps.tokenizer)),
       tok_handle(
           open_tokenizer(tok_api, caps.tokenizer.context, settings.checkpoint / "tokenizer.json")),
-      devices(placement(dep, dep_context, settings.device)),
-      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, execution,
+      devices(placement(*gpu.comm, gpu_context, settings.device)),
+      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, gpu_runtime,
                  settings.utilization),
       checkpoint_path(settings.checkpoint.native()),
       generation_defaults(read_gen_defaults(settings.checkpoint)), startup(startup_time) {

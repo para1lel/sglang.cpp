@@ -12,10 +12,6 @@ namespace {
 
 constexpr auto verify_row_bytes = hidden_size * sizeof(__nv_bfloat16);
 
-const SglangCudaRowsV1& row_api() {
-    return *cuda_execution_api(current_cuda_execution()).rows;
-}
-
 struct LaneShape {
     int rows = 0;
     int short_split_begin = 0;
@@ -57,20 +53,17 @@ struct GraphScratch {
 cudaError_t gather_verification_embeddings(const __nv_bfloat16* w, int vocab,
                                            const VerificationEmbeddingTokens& tok,
                                            const VerificationCopyRows& out, int n, cudaStream_t s) {
-    return static_cast<cudaError_t>(
-        row_api().gather(w, vocab, tok.id, out.destination, n, verify_row_bytes, s));
+    return row_copy_gather(w, vocab, tok.id, out.destination, n, verify_row_bytes, s);
 }
 
 cudaError_t gather_verification_embeddings(const __nv_bfloat16* w, const int* dev_tok,
                                            const VerificationCopyRows& out, int n, cudaStream_t s) {
-    return static_cast<cudaError_t>(
-        row_api().gather_device(w, dev_tok, out.destination, n, verify_row_bytes, s));
+    return row_copy_gather_device(w, dev_tok, out.destination, n, verify_row_bytes, s);
 }
 
 cudaError_t scatter_verification_hidden(const __nv_bfloat16* src, const VerificationCopyRows& out,
                                         int n, cudaStream_t s) {
-    return static_cast<cudaError_t>(
-        row_api().scatter(src, out.destination, n, verify_row_bytes, s));
+    return row_copy_scatter(src, out.destination, n, verify_row_bytes, s);
 }
 
 VerificationWorkspace::VerificationWorkspace(Allocations& memory, int rows, bool rank_local,

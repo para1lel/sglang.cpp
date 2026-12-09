@@ -1,5 +1,5 @@
 #include "sglang/decoder_mtp.h"
-#include "sglang/parallel/client.h"
+#include "sglang/runtime/backend/tensor_parallel.h"
 #include "sglang/prefill_fp8.h"
 #include "sglang/runtime/backend/device_arena.h"
 #include "sglang/runtime/cache/prefix_cache_layout.h"

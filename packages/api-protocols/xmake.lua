@@ -31,8 +31,7 @@ target("sglang-api-protocols")
     add_includedirs("include", "../http-transport/include", "../service-control/include",
                     "../telemetry/include", "../sequence-cache/include",
                     "../api-tokenization/include", "../generation-scheduler/include",
-                    "../model-qwen/include", "../model-qwen-decoder/include",
-                    "../parallel-runtime/include", {public = true})
+                    "../model-qwen/include", "../model-qwen-decoder/include", {public = true})
     add_files("src/*.cpp|chat_media.cpp|anthropic_count.cpp")
     add_links("crypto", "icuuc", {public = true})
     add_syslinks("pthread", {public = true})

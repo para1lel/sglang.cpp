@@ -310,7 +310,7 @@ def cutlass_spec(root: Path) -> re.Match[str] | None:
 
 
 def package_source(name: str) -> str:
-    if name == "packages/parallel-runtime/src/mnnvl_ar.cu":
+    if name == "packages/runtime-cuda/src/mnnvl_ar.cu":
         return "src/runtime/backend/mnnvl_ar.cu"
     if name.startswith("packages/"):
         return name.split("/", 2)[-1]

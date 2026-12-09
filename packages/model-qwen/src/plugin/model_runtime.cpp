@@ -1,10 +1,9 @@
+#include "sglang/abi/gpu_runtime.h"
 #include "sglang/abi/tokenizer.h"
 #include "sglang/decoder.h"
-#include "sglang/execution/cuda_api.h"
 #include "sglang/model_qwen/detail/plugin/model_state.h"
 #include "sglang/model_qwen/detail/plugin/qwen_serving_profile.h"
 #include "sglang/model_qwen_decoder/detail/plugin/model_runtime.h"
-#include "sglang/parallel/api.h"
 #include "sglang/sequence_cache_api.h"
 
 #include <charconv>
@@ -105,8 +104,7 @@ int start(const SglangHostV1* host, const SglangPluginArgsV1* args, void** insta
                                   .count();
         auto cfg = parse_runtime_settings(*args);
         const Providers prov{
-            require(*host, SGLANG_CUDA_EXECUTION_CAPABILITY),
-            require(*host, SGLANG_PARALLEL_CAPABILITY),
+            require(*host, SGLANG_GPU_RUNTIME_CAPABILITY),
             require(*host, SGLANG_SEQUENCE_CACHE_CAPABILITY),
         };
         const auto tokenizer_cap = require(*host, SGLANG_TOKENIZER_CAPABILITY);
@@ -161,8 +159,7 @@ constexpr SglangCapabilitySpecV1 kCaps[]{
     {SGLANG_MODEL_BATCH_CAPABILITY, SGLANG_MODEL_BATCH_VERSION},
 };
 constexpr SglangDependencyV1 kDeps[]{
-    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
-    {SGLANG_PARALLEL_CAPABILITY, "^1.0.0"},
+    {SGLANG_GPU_RUNTIME_CAPABILITY, "^1.0.0"},
     {SGLANG_SEQUENCE_CACHE_CAPABILITY, "^2.0.0"},
     {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0"},
 };

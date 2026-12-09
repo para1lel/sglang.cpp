@@ -1,20 +1,24 @@
-#include "sglang/execution/cuda_api.h"
+#include "sglang/text/row_copy.h"
 
 #include <cuda_runtime.h>
 
 #include <cstring>
 #include <type_traits>
 
-namespace sglang::execution {
+namespace sglang::decoder {
 namespace {
+
 constexpr unsigned int kThreads = 128;
 constexpr std::size_t kBlk = kThreads * sizeof(uint4);
+
 struct Rows {
-    void* dst[SGLANG_CUDA_ROW_CAPACITY];
+    void* dst[row_copy_capacity];
 };
+
 struct Toks {
-    int32_t id[SGLANG_CUDA_ROW_CAPACITY];
+    std::int32_t id[row_copy_capacity];
 };
+
 template <typename Src>
 __global__ void row_k(const uint4* src, const __grid_constant__ Src t,
                       const __grid_constant__ Rows out) {
@@ -26,8 +30,9 @@ __global__ void row_k(const uint4* src, const __grid_constant__ Src t,
         row = static_cast<std::size_t>(t.id[blockIdx.x]);
     static_cast<uint4*>(out.dst[blockIdx.x])[col] = src[((row * gridDim.y) * blockDim.x) + col];
 }
-__global__ void copy_paired_k(const SglangCudaRowPairV1* src, const SglangCudaRowPairV1* dst,
-                              std::size_t n, bool first) {
+
+__global__ void copy_paired_k(const RowCopyPair* src, const RowCopyPair* dst, std::size_t n,
+                              bool first) {
     for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
         if (first)
             static_cast<uint4*>(dst[blockIdx.x].first)[i] =
@@ -36,21 +41,25 @@ __global__ void copy_paired_k(const SglangCudaRowPairV1* src, const SglangCudaRo
             static_cast<const uint4*>(src[blockIdx.x].second)[i];
     }
 }
+
 template <typename Src>
-int32_t launch_rows(const void* src, Src t, void* const* d, int32_t n, std::size_t b, void* s) {
-    if (src == nullptr || d == nullptr || n < 1 || n > SGLANG_CUDA_ROW_CAPACITY || b < kBlk ||
+cudaError_t launch_rows(const void* src, Src t, void* const* d, std::int32_t n, std::size_t b,
+                        cudaStream_t s) {
+    if (src == nullptr || d == nullptr || n < 1 || n > row_copy_capacity || b < kBlk ||
         (b % kBlk) != 0 || (b / kBlk) > 65535)
         return cudaErrorInvalidValue;
     Rows o{};
     std::memcpy(static_cast<void*>(o.dst), static_cast<const void*>(d),
                 sizeof(void*) * static_cast<std::size_t>(n));
-    row_k<<<dim3(n, b / kBlk), kThreads, 0, static_cast<cudaStream_t>(s)>>>(
-        static_cast<const uint4*>(src), t, o);
+    row_k<<<dim3(n, b / kBlk), kThreads, 0, s>>>(static_cast<const uint4*>(src), t, o);
     return cudaGetLastError();
 }
-int32_t c_gather(const void* w, int32_t v, const int32_t* t, void* const* d, int32_t n,
-                 std::size_t b, void* s) {
-    if (t == nullptr || d == nullptr || n < 1 || n > SGLANG_CUDA_ROW_CAPACITY)
+
+}
+
+cudaError_t row_copy_gather(const void* w, std::int32_t v, const std::int32_t* t, void* const* d,
+                            std::int32_t n, std::size_t b, cudaStream_t s) {
+    if (t == nullptr || d == nullptr || n < 1 || n > row_copy_capacity)
         return cudaErrorInvalidValue;
     Toks k{};
     for (int i = 0; i < n; ++i) {
@@ -60,24 +69,24 @@ int32_t c_gather(const void* w, int32_t v, const int32_t* t, void* const* d, int
     }
     return launch_rows(w, k, d, n, b, s);
 }
-int32_t c_gather_dev(const void* w, const int32_t* t, void* const* d, int32_t n, std::size_t b,
-                     void* s) {
+
+cudaError_t row_copy_gather_device(const void* w, const std::int32_t* t, void* const* d,
+                                   std::int32_t n, std::size_t b, cudaStream_t s) {
     return t != nullptr ? launch_rows(w, t, d, n, b, s) : cudaErrorInvalidValue;
 }
-int32_t c_scatter(const void* src, void* const* d, int32_t n, std::size_t b, void* s) {
+
+cudaError_t row_copy_scatter(const void* src, void* const* d, std::int32_t n, std::size_t b,
+                             cudaStream_t s) {
     return launch_rows(src, 0, d, n, b, s);
 }
-int32_t c_paired(const SglangCudaRowPairV1* src, const SglangCudaRowPairV1* dst, int32_t n,
-                 std::size_t b, int32_t first, void* s) {
-    if (src == nullptr || dst == nullptr || n < 1 || n > SGLANG_CUDA_ROW_CAPACITY || b == 0 ||
+
+cudaError_t row_copy_paired_device(const RowCopyPair* src, const RowCopyPair* dst, std::int32_t n,
+                                   std::size_t b, bool first, cudaStream_t s) {
+    if (src == nullptr || dst == nullptr || n < 1 || n > row_copy_capacity || b == 0 ||
         (b % sizeof(uint4)) != 0)
         return cudaErrorInvalidValue;
-    copy_paired_k<<<n, kThreads, 0, static_cast<cudaStream_t>(s)>>>(src, dst, b / sizeof(uint4),
-                                                                    first != 0);
+    copy_paired_k<<<n, kThreads, 0, s>>>(src, dst, b / sizeof(uint4), first);
     return cudaPeekAtLastError();
 }
-}
-extern "C" const SglangCudaRowsV1 sglang_row_copy_api_v1{
-    sizeof(SglangCudaRowsV1), c_gather, c_gather_dev, c_scatter, c_paired,
-};
+
 }

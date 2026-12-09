@@ -1,6 +1,6 @@
 #include "sglang/decoder_mtp.h"
 
-#include "sglang/parallel/client.h"
+#include "sglang/runtime/backend/tensor_parallel.h"
 #include "sglang/text/mtp/draft_stream.h"
 
 #include <cmath>

@@ -253,10 +253,10 @@ int validated_device(const Checkpoint& checkpoint) {
     return device;
 }
 
-std::shared_ptr<decoder::DeviceArena> vision_arena(int device) {
+std::shared_ptr<decoder::DeviceArena> vision_arena(int device, const SglangCapabilityV1& gpu) {
     if (decoder::DeviceArena::active(device))
         return decoder::DeviceArena::current(device);
-    auto arena = decoder::DeviceArena::start(device, decoder::default_gpu_memory_utilization);
+    auto arena = decoder::DeviceArena::start(gpu, device, decoder::default_gpu_memory_utilization);
     arena->commit();
     return arena;
 }
@@ -267,8 +267,8 @@ std::size_t vision_feature_rows(VisionGrid grid) {
 }
 
 struct VisionEncoder::Impl {
-    explicit Impl(const Checkpoint& checkpoint)
-        : device(validated_device(checkpoint)), arena(vision_arena(device)),
+    Impl(const Checkpoint& checkpoint, const SglangCapabilityV1& gpu)
+        : device(validated_device(checkpoint)), arena(vision_arena(device, gpu)),
           memory(arena, weight_bytes), weights(upload(checkpoint)) {
     }
     Weights upload(const Checkpoint& checkpoint) {
@@ -286,8 +286,8 @@ struct VisionEncoder::Impl {
     const Weights weights;
 };
 
-VisionEncoder::VisionEncoder(const Checkpoint& checkpoint)
-    : impl_(std::make_unique<Impl>(checkpoint)) {
+VisionEncoder::VisionEncoder(const Checkpoint& checkpoint, SglangCapabilityV1 gpu_runtime)
+    : impl_(std::make_unique<Impl>(checkpoint, gpu_runtime)) {
 }
 
 VisionEncoder::~VisionEncoder() = default;

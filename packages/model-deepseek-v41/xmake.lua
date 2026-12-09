@@ -11,8 +11,7 @@ target("sglang_deepseek_v41_kernels")
         add_packages("sglang-cutlass-headers")
     end
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
-                    "../parallel-runtime/include", "../sequence-cache/include",
-                    "../ops-deepseek-v41/include", "../execution-cuda/include",
+                    "../sequence-cache/include", "../ops-deepseek-v41/include",
                     "../api-tokenization/include", "../../core/include")
     add_sysincludedirs(path.join(toolkit, "include"), path.join(toolkit, "include/cccl"))
     set_values("cuda.rdc", false)
@@ -31,10 +30,9 @@ target("sglang-model-deepseek-v41")
     set_values("cuda.rdc", false)
     add_deps("sglang_json", "sglang_deepseek_v41_protocol",
              "sglang_deepseek_v41_kernels", "sglang-ops-deepseek-v41")
-    add_deps("sglang-tokenizer-codec", "sglang-execution-cuda", {inherit = false})
+    add_deps("sglang-tokenizer-codec", "sglang-runtime-cuda", {inherit = false})
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
-                    "../parallel-runtime/include", "../sequence-cache/include",
-                    "../ops-deepseek-v41/include", "../execution-cuda/include",
+                    "../sequence-cache/include", "../ops-deepseek-v41/include",
                     "../api-tokenization/include")
     add_sysincludedirs(path.join(toolkit, "include"))
     add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"))

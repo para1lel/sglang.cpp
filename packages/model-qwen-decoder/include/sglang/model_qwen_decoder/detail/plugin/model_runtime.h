@@ -19,8 +19,7 @@ struct DecoderRuntimeSettings {
 };
 
 struct Providers {
-    SglangCapabilityV1 execution;
-    SglangCapabilityV1 parallel;
+    SglangCapabilityV1 gpu_runtime;
     SglangCapabilityV1 cache;
 };
 

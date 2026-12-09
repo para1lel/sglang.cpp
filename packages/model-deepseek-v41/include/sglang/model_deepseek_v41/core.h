@@ -1,8 +1,7 @@
 #pragma once
+#include "sglang/abi/gpu_runtime.h"
 #include "sglang/abi/tokenizer.h"
-#include "sglang/execution/cuda_api.h"
 #include "sglang/ops/deepseek_v41.h"
-#include "sglang/parallel/dep_api.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 #include <array>
@@ -357,8 +356,8 @@ struct EngramRankBatch {
 };
 struct Engram {
     Engram(TokenizerBinding t, const std::array<const RankWeights*, dep_ranks>& w,
-           const std::array<int, dep_ranks>& d, int max_rows, const SglangDepV1& dep,
-           SglangDepGroupV1* g);
+           const std::array<int, dep_ranks>& d, int max_rows, const SglangGpuCommV2& comm,
+           SglangGpuCommGroupV2* g);
     void apply(int l, const std::array<EngramRankBatch, dep_ranks>& b);
     void apply_rank_p2p(int l, const EngramRankBatch& b, int rank) const;
     size_t device_bytes() const noexcept;

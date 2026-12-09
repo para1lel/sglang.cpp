@@ -1,7 +1,7 @@
 #pragma once
 #include "sglang/core/plugin_api.h"
 #include "sglang/decoder_batch.h"
-#include "sglang/parallel/counters.h"
+#include "sglang/tp_ar_counters.h"
 #include <atomic>
 #include <cstdint>
 #include <functional>

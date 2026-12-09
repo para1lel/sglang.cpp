@@ -309,15 +309,16 @@ struct Output {
     std::vector<const TokLp*> prompt_scores;
     std::vector<double> labels;
 };
-std::shared_ptr<SglangDepGroupV1> make_group(const Runtime& rt) {
-    SglangDepGroupV1* ptr = nullptr;
+std::shared_ptr<SglangGpuCommGroupV2> make_group(const Runtime& rt) {
+    SglangGpuCommGroupV2* ptr = nullptr;
     SglangErrorV1 e{};
-    if (rt.dep.create(rt.dep_context, rt.devices.data(), &ptr, &e) != 0)
+    if (rt.gpu.comm->create(rt.gpu_context, SGLANG_GPU_COMM_DEP, rt.devices.data(), dep_ranks,
+                            nullptr, &ptr, &e) != 0)
         throw std::runtime_error(e.message);
-    return {ptr, [&rt](SglangDepGroupV1* p) {
+    return {ptr, [&rt](SglangGpuCommGroupV2* p) {
                 SglangErrorV1 err{};
                 if (p != nullptr)
-                    static_cast<void>(rt.dep.destroy(rt.dep_context, p, &err));
+                    static_cast<void>(rt.gpu.comm->destroy(rt.gpu_context, p, &err));
             }};
 }
 Opts check_opts(const Runtime& rt, const Opts& o) {
@@ -365,12 +366,13 @@ int emit(const WaveLane& lane, const Output& res, int rank, SglangModelDepStepSi
     const SglangModelDepStepV1 step{res.committed, res.drafted, res.present ? &out : nullptr};
     return sink(ctx, rank, lane.plan->lane, &step);
 }
-TargetModel make_target(const Runtime& rt, const Opts& o, SglangDepGroupV1* g,
+TargetModel make_target(const Runtime& rt, const Opts& o, SglangGpuCommGroupV2* g,
                         const DevicePools& pools) {
     const DevicePoolScope scope(pools);
     return {rt.checkpoint,
             rt.tokenizer(),
-            rt.dep,
+            rt.gpu,
+            rt.gpu_context,
             g,
             {o.max_lanes, o.page_tokens, 1, o.max_target_rows, o.mtp_steps != 0}};
 }
@@ -470,7 +472,7 @@ Output finish_prefill(Sampler& sampler, const WaveLane& l, SpanF lg, std::option
 struct SessionState {
     SessionState(Runtime& r, const Opts& o)
         : rt(r), opts(check_opts(r, o)), group(make_group(r)),
-          pools(r.execution, r.devices, r.settings.utilization),
+          pools(r.gpu_runtime, r.devices, r.settings.utilization),
           model(make_target(r, opts, group.get(), pools)), seed(std::random_device{}()), bytes(0) {
         for (auto& rk : reqs)
             rk.resize(opts.max_lanes);
@@ -478,7 +480,8 @@ struct SessionState {
     }
     void quiesce() {
         SglangErrorV1 e{};
-        if (rt.dep.quiesce(group.get(), &e) != 0)
+        if (rt.gpu.control(rt.gpu_context, group.get(), SGLANG_GPU_CTRL_QUIESCE_GROUP, nullptr, 0,
+                           nullptr, nullptr, nullptr, &e) != 0)
             throw std::runtime_error(e.message);
         model.synchronize();
     }
@@ -794,7 +797,7 @@ struct SessionState {
     }
     Runtime& rt;
     Opts opts;
-    std::shared_ptr<SglangDepGroupV1> group;
+    std::shared_ptr<SglangGpuCommGroupV2> group;
     DevicePools pools;
     TargetModel model;
     std::array<std::vector<std::optional<Request>>, kRanks> reqs;

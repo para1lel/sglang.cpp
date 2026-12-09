@@ -1,5 +1,5 @@
 #include "sglang/decoder_mtp.h"
-#include "sglang/parallel/client.h"
+#include "sglang/runtime/backend/tensor_parallel.h"
 #include "sglang/text/prefill_attn_sm100.h"
 
 #include <bitset>

@@ -67,3 +67,9 @@ DeepSeek vision patch projection uses 588 BF16 elements/row (1,176 B pitch), lea
 
 ## L022 · Width guards hid slower operators
 Narrow width guards sent DeepSeek DSpark W60 WO-B to a slow generic path (788 µs) and caused target W64/W72 buckets to miss retained attention; reusing padded W96 cut median cycle time 9.6–11.8%. Trace producer, consumer, and stream dispatch, compare padded graph reuse before adding widths, and remove confirmed slow fallthroughs.
+
+## L023 · Codebase compression introduced silent kernel and cache regressions
+Compressing kernels and cache helpers dropped `__shared__` before `alignas(...)` (16-byte shared-memory OOB writes in `text_normalization.cu` and `gdn_chunk.cu`), inverted the `!st.auto_ckpts` GDN checkpoint loan guard, and risked `ReplaySSM` `window < DR` ring overruns alongside HTTP wire regressions (duplicate `[DONE]`, unbracketed `output_ids`, narrow `/v1/score` integer parsing). Enforce ring geometry with `static_assert(window >= DR)`, run `compute-sanitizer --tool memcheck` after kernel refactors, and run `tests/test_http_api_contract.py` against live servers before qualification (`e916eea9`, `a675249c`).
+
+## L024 · Single-rank DEP4 prefills stalled decode behind EP barriers
+In lock-step DEP4 waves, one rank running a long prefill stalled all other ranks' decode lanes behind EP collective barriers; full-60m C64 output also hit AgentX's `~13.53 s` closed-loop client think-time ceiling (`avg_active_concurrency ~ 21/64`). Cap per-rank prefill chunks (`prefill_cap` 2,048 mixed / 8,192 pure), schedule short prefills first, and pace 1–2-rank prefills with `decode_debt` pure-decode waves (`0d05732f`, `0f2a85e0`, `187cc6f3`), separating wave efficiency from client think-time bounds.

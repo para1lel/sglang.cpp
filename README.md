@@ -83,4 +83,4 @@ Wait for HTTP 200 on `GET /ready`, verify `DeepSeek-V4.1-Flash` on `GET /v1/mode
 - [Development guide](docs/development.md) — Isolated builds, pre-commit rules, header placement, fixtures, and plugin size limits.
 - [Performance standard](docs/performance.md) — AgentX rules, short comparisons, streaming metrics, and operator qualification.
 - [Qwen AgentX 256k](packages/model-qwen/docs/agentx-256k.md) · [DeepSeek AgentX DEP4](docs/deepseek-v41-agentx.md) · [Pinned vLLM environment](benchmarks/vllm/README.md)
-- [Development lessons](docs/lessons.md) — Active lessons L001–L022.
+- [Development lessons](docs/lessons.md) — Active lessons L001–L024.

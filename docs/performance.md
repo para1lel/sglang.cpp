@@ -15,7 +15,7 @@ Report P90 normalized interactivity, input and output tokens/s per physical chip
 
 Use matched short replays to screen candidates while holding scheduler settings, TP, draft depth, cache capacity, GPU UUIDs, rank order, and CPU sets constant. Verify effective settings in `GET /server_info`, capacity in `GET /metrics`, and a single active epoch in `GET /_runtime` before and after replay. Start with empty resident pools (send idle `POST /reset_prefix_cache` with `{}` and require `200 {"success":true}` after probes).
 
-Copy `benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock}` into an ignored directory under `artifacts/`, set an identical shorter `--benchmark-duration` across arms (adding `--unsafe-override` below 900 s, which sets `submission_valid=false`), and keep trace, tokenizer, seed, warmup, and drain fixed:
+Copy `benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock}` into an ignored directory under `artifacts/` (symlinking `benchmarks/agentx/.pixi` for offline `pixi run --no-config --locked` reuse, and copying `deepseek-v41.sh`, `capture-deepseek-v41-memory.py`, and `score.py` for DeepSeek modes; use `deepseek-v41-screen` directly for standard 1,200 s DeepSeek screens), set an identical shorter `--benchmark-duration` across arms (adding `--unsafe-override` below 900 s, which sets `submission_valid=false`), and keep trace, tokenizer, seed, warmup, and drain fixed:
 
 ```bash
 taskset --cpu-list "$CLIENT_CPUS" bash "$CLIENT_DIR/run-agentx.sh" \

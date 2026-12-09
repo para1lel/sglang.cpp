@@ -44,13 +44,15 @@ Score finalized profiling turns with transport success, finish choice, `[DONE]`,
 - **Input / output tok/s/chip**: Server-reported prompt (including cached) or completion tokens divided by observation span and chip count.
 - **Actual / theoretical KV hit (%)**: Sum of `cached_tokens / prompt_tokens` (counted once logically at TP2) vs. replay hit / total 64-token trace blocks over finalized turns.
 
-## Latest verified native results (`4c6ca420`)
+## Latest verified native results (`a675249c`)
 
-Both runs used native Release `4c6ca420574f5336bdce32fa78033832ae30fe9a`, `gpu_memory_utilization=0.92`, 1,800 s dispatch + 30 s drain, full coverage, `submission_valid=true`, and zero errors, cancellations, overflows, or exclusions. TP1 ran on B200 6 (16,384 GQA pages, 126 GDN slots, 87 warmups); TP2 ran on NV18 B200 2 & 3 on NUMA 0 (`GPU-7e25f95a-...`, `GPU-ceeff2f7-...`, 176 warmups; GPU 1 was occupied).
+Both formal 1,800 s (+ 30 s drain) runs used native Release `a675249c`, `gpu_memory_utilization=0.92`, full coverage, `submission_valid=true`, and zero errors, cancellations, overflows, or exclusions. TP1 ran on B200 6, raising P90 interactivity by **`+17.6%`** over `4c6ca420`. TP2 ran on NV18 B200 2 & 3 on NUMA 0 (`99.88%` MNNVL one-shot; GPU 1 was occupied), raising output throughput by **`+4.1%`** over `4c6ca420`.
 
 | Arm | Finalized / sent | P90 tok/s/user | Input tok/s/chip | Output tok/s/chip | Actual / theo KV | Output tokens | Span (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | TP1 (`4c6ca420`) | 839 / 839 | 50.21 | 40,542.38 | 367.658 | 92.58% / 95.96% | 662,226 | 1,801.20 |
+| TP1 (`a675249c`) | 838 / 838 | 59.05 | 40,090.89 | 366.91 | 92.96% / 95.95% | 666,936 | 1,817.69 |
 | TP2 (`4c6ca420`) | 1,267 / 1,267 | 53.81 | 36,507.87 | 330.23 | 95.03% / 96.35% | 1,197,746 | 1,813.51 |
+| TP2 (`a675249c`) | 1,320 / 1,320 | 51.28 | 37,708.27 | 343.70 | 94.49% / 96.24% | 1,248,334 | 1,816.04 |
 
-Evidence receipts live under `artifacts/agentx-256k/pr10-4c6ca420-tp1/` and `artifacts/agentx-256k/pr10-4c6ca420-tp2/` (matching server cache-hit counter deltas).
+Reproduce these qualified baselines from Git commits `a675249c` and `4c6ca420` using the frozen inputs and commands above.

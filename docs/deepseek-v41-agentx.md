@@ -65,8 +65,15 @@ python3 benchmarks/agentx/score.py "$run/replay" --chips 4 \
 
 ## Latest verified results (auto 0.92 KV)
 
-- **Formal pinned vLLM (3,600 s)**: 10,852 finalized, **756.492 output tok/s/B200**, **44.704 tok/s/user**, **95.676% KV hit** (PR #11). Its first 1,200 s profiling cohort (finalized by 1,230 s; 4 right-censored) provides the matched screen baseline below.
-- **Native 1,200 s screens**: Real K5 graphs, auto 0.92, full WEKA, 1M context, C64, zero errors/overflows. Control used compact prefill; composite added tiled verifier and direct Q; adaptive index added compact graph indexing and vectorized draft WO-B.
+- **Formal 3,600 s comparison**: Both arms ran four NV18 B200s (`1,4,5,7`), full WEKA trace, 1M context, C64, real K5 DSpark, auto `0.92` KV (`page_capacity=123,146` on native), `submission_valid=true`, `issues=[]`, zero errors, and zero skipped turns. Native zero-DeepGEMM (`187cc6f3`) finalized `10,966` turns (`1,510,022,763` input / `11,057,357` output tokens over `3,620.62 s`), ahead of pinned vLLM (PR #11) by **`+0.93%` in output throughput** and **`+77.1%` (`1.77x`) in P90 interactivity**.
+
+| Formal 3,600 s arm | Finalized | Input tok/s/B200 | Output tok/s/B200 | P90 tok/s/user | P90 TTFT / ITL (ms) | KV hit actual / theo |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pinned vLLM (PR #11) | 10,852 | — | 756.492 | 44.704 | — | 95.676% / — |
+| Native zero-DeepGEMM (`187cc6f3`) | 10,966 | 104,265.41 | 763.50 | 79.18 | 554.47 / 10.63 | 96.36% / 97.18% |
+
+- **Formal steady-state and wave telemetry (`187cc6f3`)**: Second-half steady state (`S4–S6`) sustained `837.9` output tok/s/B200 (`803.7 / 829.1 / 881.0`); latency medians were `191.5 ms` TTFT and `7.53 ms` ITL (`1/TPOT` p50/p90/p99 = `132.8 / 173.3 / 220.2` tok/s). The run executed `155,733` waves (`23.25 ms/w` average; `19.50 ms/w` pure decode at `95.8%` GPU busy; `2,898.6` peak-Q2 output tok/s/B200). Full-60m C64 output is bounded by AgentX's `~13.53 s` closed-loop client think time (`avg_active_concurrency ~ 21/64`; see [L024](lessons.md#l024--single-rank-dep4-prefills-stalled-decode-behind-ep-barriers)).
+- **1,200 s diagnostic screens**: Matched 1,200 s cohorts compare the first 1,200 s of pinned vLLM (finalized by 1,230 s; 4 right-censored) against prior native DeepGEMM screens and native zero-DeepGEMM (`187cc6f3`, `submission_valid=true`, 0 errors, `21.71 ms/w`).
 
 | 1,200 s diagnostic | Finalized | Input tok/s/B200 | Output tok/s/B200 | P90 tok/s/user | P90 TTFT / ITL (ms) | KV hit actual / theo |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -74,5 +81,6 @@ python3 benchmarks/agentx/score.py "$run/replay" --chips 4 \
 | Native control | 2,698 | 70,490.59 | 550.50 | 37.77 | 814.15 / 23.39 | 96.38% / 96.88% |
 | Native composite | 2,688 | 69,416.08 | 548.33 | 38.58 | 737.85 / 23.01 | 96.21% / 96.81% |
 | Native composite + adaptive index | 2,710 | 70,383.27 | 550.39 | 40.24 | 764.05 / 21.91 | 96.42% / 96.84% |
+| Native zero-DeepGEMM (`187cc6f3`) | 3,228 | 88,352.50 | 672.89 | 77.33 | 661.11 / 10.87 | 95.98% / 96.86% |
 
-The latest native screen trails vLLM by **18.41% in output throughput** and **15.12% in P90 interactivity**. Formal 3,600 s native qualification remains open.
+In the 1,200 s screen, `187cc6f3` gains **`+22.3%` in output throughput** and **`+92.2%` in P90 interactivity** over the prior native baseline (`+63.1%` P90 interactivity over the vLLM first cohort).

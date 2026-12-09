@@ -1,8 +1,0 @@
-target("sglang-telemetry")
-    set_kind("static")
-    set_default(false)
-    set_targetdir("$(builddir)/lib")
-    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
-    add_includedirs("include", {public = true})
-    add_files("src/telemetry.cpp")
-target_end()

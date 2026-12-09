@@ -1,7 +1,6 @@
 #pragma once
 
 #include "sglang/abi/tokenizer.h"
-#include "sglang/qwen_model_handles.h"
 #include "sglang/runtime/model/qwen_text_model.h"
 #include "sglang/runtime/model/qwen_tokenizer.h"
 
@@ -52,7 +51,8 @@ class TokenConstraint {
 };
 
 bool constraint_eos(int token);
-std::shared_ptr<const TokenConstraint> borrow_qwen_constraint(const SglangModelConstraintV1* h);
+std::shared_ptr<const TokenConstraint> borrow_qwen_constraint(const SglangConstraintHandleV2* h,
+                                                              const void* owner);
 
 class ConstraintCursor {
   public:

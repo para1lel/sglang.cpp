@@ -25,10 +25,6 @@ struct ManifestEntry {
     std::vector<std::string> args;
     bool optional = false;
 };
-struct Builtin {
-    std::string version;
-    SglangCapabilityV1 cap{};
-};
 struct DepSpec {
     std::string name;
     std::string range;
@@ -41,9 +37,6 @@ struct CapSpec {
 struct HostBinding {
     PluginRuntime::Impl* impl = nullptr;
     std::string plugin_name;
-    std::mutex cleanups_mu;
-    std::vector<std::pair<SglangCleanupV1, void*>> cleanups;
-    SglangHostV1 v1{};
     SglangHostV2 v2{};
 };
 struct QueuedControl {
@@ -52,8 +45,7 @@ struct QueuedControl {
 };
 struct Plugin {
     DlHandle lib;
-    std::uint32_t abi = SGLANG_PLUGIN_ABI_V1;
-    const SglangPluginV1* v1 = nullptr;
+    std::uint32_t abi = SGLANG_PLUGIN_ABI_V2;
     const SglangPluginV2* v2 = nullptr;
     std::string name;
     std::string version;
@@ -76,11 +68,13 @@ using ResolvedMap = std::unordered_map<std::string, std::set<std::string>>;
 class OpLockGuard {
   public:
     explicit OpLockGuard(PluginRuntime::Impl& impl);
+    OpLockGuard(PluginRuntime::Impl& impl, std::try_to_lock_t tag);
     ~OpLockGuard();
     OpLockGuard(const OpLockGuard&) = delete;
     OpLockGuard& operator=(const OpLockGuard&) = delete;
     OpLockGuard(OpLockGuard&&) = delete;
     OpLockGuard& operator=(OpLockGuard&&) = delete;
+    bool owns_lock() const noexcept;
 
   private:
     PluginRuntime::Impl* impl_;
@@ -97,8 +91,7 @@ Plugin open_plugin(const ManifestEntry& entry);
 SglangPluginArgsV1 make_plugin_args(const Plugin& plugin,
                                     const std::vector<std::string>& global_args,
                                     std::vector<const char*>& storage);
-std::vector<std::size_t> topo_sort(const std::vector<Plugin>& plugins,
-                                   const std::unordered_map<std::string, Builtin>& builtins);
+std::vector<std::size_t> topo_sort(const std::vector<Plugin>& plugins);
 std::vector<std::size_t> reverse_teardown_order(const std::vector<Plugin>& plugins,
                                                 const std::vector<std::size_t>& base_order,
                                                 const ResolvedMap& resolved_edges);
@@ -110,7 +103,6 @@ struct PluginRuntime::Impl {
     mutable std::mutex op_mu;
     std::atomic<std::thread::id> op_owner;
     mutable std::mutex cap_mu;
-    std::unordered_map<std::string, detail::Builtin> builtins;
     std::unordered_map<std::string, SglangCapabilityV1> caps;
     std::unordered_map<std::string, std::string> cap_owner;
     std::unordered_map<std::string, std::string> cap_version;
@@ -121,6 +113,9 @@ struct PluginRuntime::Impl {
     std::vector<std::string> global_args;
     std::atomic<std::int32_t> host_state{SGLANG_HOST_STATE_STARTING};
     std::uint64_t current_epoch = 0;
+    mutable std::mutex status_mu;
+    std::string status_plugins_json = "[]";
+    std::uint64_t status_epoch = 0;
     int fail_fd = -1;
     int ctrl_fd = -1;
     mutable std::mutex fmu;
@@ -134,6 +129,8 @@ struct PluginRuntime::Impl {
     Impl(Impl&&) = delete;
     Impl& operator=(Impl&&) = delete;
     void report_fatal(const char* message) noexcept;
+    void refresh_status_snapshot_locked();
+    std::string read_status_snapshot() const;
     void enqueue_control(std::string op, std::string payload);
     void drain_control_queue();
     std::shared_ptr<detail::HostBinding> make_binding(const std::string& plugin_name);

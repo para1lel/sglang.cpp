@@ -91,26 +91,6 @@ void populate_v2(Plugin& out, const SglangPluginV2* d, const fs::path& path) {
         });
     }
 }
-void populate_v1(Plugin& out, const SglangPluginV1* d, const fs::path& path) {
-    if (d == nullptr || d->abi_version != SGLANG_PLUGIN_ABI_V1 ||
-        d->struct_size < sizeof(SglangPluginV1) || d->name == nullptr || d->version == nullptr ||
-        d->start == nullptr || d->stop == nullptr || d->get_capability == nullptr)
-        throw std::runtime_error("Invalid plugin descriptor: " + path.string());
-    out.abi = SGLANG_PLUGIN_ABI_V1, out.v1 = d, out.name = d->name, out.version = d->version,
-    out.usage = d->usage;
-    for (std::size_t i = 0; i < d->capability_count; ++i) {
-        if (d->capabilities == nullptr || d->capabilities[i].name == nullptr ||
-            d->capabilities[i].version == nullptr)
-            throw std::runtime_error("Invalid capability spec in " + out.name);
-        out.provides.push_back({d->capabilities[i].name, d->capabilities[i].version});
-    }
-    for (std::size_t i = 0; i < d->dependency_count; ++i) {
-        if (d->dependencies == nullptr || d->dependencies[i].name == nullptr ||
-            d->dependencies[i].version_range == nullptr)
-            throw std::runtime_error("Invalid dependency in " + out.name);
-        out.deps.push_back({d->dependencies[i].name, d->dependencies[i].version_range, false});
-    }
-}
 ManifestEntry parse_manifest_entry(const json::Value& item, const fs::path& base) {
     const auto* po = item.object();
     const auto ps = po != nullptr ? json::get_string(*po, "path") : std::nullopt;
@@ -135,31 +115,23 @@ ManifestEntry parse_manifest_entry(const json::Value& item, const fs::path& base
     return e;
 }
 using ProvMap = std::unordered_map<Str, std::pair<std::size_t, Str>>;
-ProvMap collect_providers(const std::vector<Plugin>& ps,
-                          const std::unordered_map<Str, Builtin>& builtins) {
+ProvMap collect_providers(const std::vector<Plugin>& ps) {
     ProvMap prov;
     std::set<Str> names;
     for (std::size_t i = 0; i < ps.size(); ++i) {
         if (!names.insert(ps[i].name).second)
             throw std::runtime_error("Duplicate plugin name: " + ps[i].name);
         for (const auto& cs : ps[i].provides) {
-            if (builtins.contains(cs.name) ||
-                !prov.emplace(cs.name, std::pair{i, cs.version}).second)
+            if (!prov.emplace(cs.name, std::pair{i, cs.version}).second)
                 throw std::runtime_error("Duplicate capability: " + cs.name);
         }
     }
     return prov;
 }
-void add_dep_edges(const std::vector<Plugin>& ps, const std::unordered_map<Str, Builtin>& builtins,
-                   const ProvMap& prov, std::vector<std::vector<std::size_t>>& adj,
-                   std::vector<std::size_t>& indeg) {
+void add_dep_edges(const std::vector<Plugin>& ps, const ProvMap& prov,
+                   std::vector<std::vector<std::size_t>>& adj, std::vector<std::size_t>& indeg) {
     for (std::size_t i = 0; i < ps.size(); ++i)
         for (const auto& dep : ps[i].deps) {
-            if (const auto bi = builtins.find(dep.name); bi != builtins.end()) {
-                if (!match_semver_range(bi->second.version, dep.range.c_str()))
-                    throw std::runtime_error("Builtin version mismatch for " + dep.name);
-                continue;
-            }
             const auto pi = prov.find(dep.name);
             if (pi == prov.end()) {
                 if (dep.optional)
@@ -196,8 +168,17 @@ void add_teardown_edges(const std::vector<Plugin>& plugins, const ResolvedMap& r
 OpLockGuard::OpLockGuard(PluginRuntime::Impl& impl) : impl_(&impl), lock_(impl.op_mu) {
     impl_->op_owner.store(std::this_thread::get_id());
 }
+OpLockGuard::OpLockGuard(PluginRuntime::Impl& impl, std::try_to_lock_t tag)
+    : impl_(&impl), lock_(impl.op_mu, tag) {
+    if (lock_.owns_lock())
+        impl_->op_owner.store(std::this_thread::get_id());
+}
 OpLockGuard::~OpLockGuard() {
-    impl_->op_owner.store(std::thread::id{});
+    if (lock_.owns_lock())
+        impl_->op_owner.store(std::thread::id{});
+}
+bool OpLockGuard::owns_lock() const noexcept {
+    return lock_.owns_lock();
 }
 void DlClose::operator()(void* handle) const noexcept {
     if (handle != nullptr)
@@ -261,15 +242,10 @@ Plugin open_plugin(const ManifestEntry& entry) {
     Plugin out;
     out.lib = std::move(h), out.manifest_path = entry.path, out.canonical_path = canon,
     out.sha256 = digest, out.args = entry.args;
-    if (auto e2 = reinterpret_cast<SglangPluginEntryV2>(dlsym(out.lib.get(), "sglang_plugin_v2"));
-        e2 != nullptr) {
-        populate_v2(out, e2(), entry.path);
-        if ((out.flags & SGLANG_PLUGIN_FLAG_PIN_CUDA) != 0U)
-            pin_cuda_runtime_libs();
-        return out;
-    }
-    auto e1 = reinterpret_cast<SglangPluginEntryV1>(dlsym(out.lib.get(), "sglang_plugin_v1"));
-    populate_v1(out, e1 != nullptr ? e1() : nullptr, entry.path);
+    auto e2 = reinterpret_cast<SglangPluginEntryV2>(dlsym(out.lib.get(), "sglang_plugin_v2"));
+    populate_v2(out, e2 != nullptr ? e2() : nullptr, entry.path);
+    if ((out.flags & SGLANG_PLUGIN_FLAG_PIN_CUDA) != 0U)
+        pin_cuda_runtime_libs();
     return out;
 }
 SglangPluginArgsV1 make_plugin_args(const Plugin& plugin,
@@ -282,12 +258,11 @@ SglangPluginArgsV1 make_plugin_args(const Plugin& plugin,
         storage.push_back(s.c_str());
     return SglangPluginArgsV1{static_cast<int>(storage.size()), storage.data()};
 }
-std::vector<std::size_t> topo_sort(const std::vector<Plugin>& plugins,
-                                   const std::unordered_map<Str, Builtin>& builtins) {
-    const auto prov = collect_providers(plugins, builtins);
+std::vector<std::size_t> topo_sort(const std::vector<Plugin>& plugins) {
+    const auto prov = collect_providers(plugins);
     std::vector<std::vector<std::size_t>> adj(plugins.size());
     std::vector<std::size_t> indeg(plugins.size(), 0);
-    add_dep_edges(plugins, builtins, prov, adj, indeg);
+    add_dep_edges(plugins, prov, adj, indeg);
     std::vector<std::size_t> ord;
     for (std::size_t i = 0; i < plugins.size(); ++i)
         if (indeg[i] == 0)
@@ -358,13 +333,6 @@ int host_resolve_cb(void* ctx, const char* name, SglangCapabilityV1* out, Sglang
     impl->resolved_edges[binding.plugin_name].insert(name);
     *out = it->second;
     return SGLANG_RESOLVE_FOUND;
-}
-int host_track_cb(void* ctx, SglangCleanupV1 fn, void* cctx, SglangErrorV1* err) {
-    if (ctx == nullptr || fn == nullptr)
-        return detail::set_err(err, "Invalid track_cleanup call"), -1;
-    auto& binding = *static_cast<detail::HostBinding*>(ctx);
-    const std::scoped_lock lk(binding.cleanups_mu);
-    return binding.cleanups.emplace_back(fn, cctx), 0;
 }
 void host_fatal_cb(void* ctx, const char* msg) {
     if (ctx == nullptr)
@@ -461,10 +429,6 @@ PluginRuntime::Impl::make_binding(const std::string& plugin_name) {
     auto b = std::make_shared<detail::HostBinding>();
     b->impl = this;
     b->plugin_name = plugin_name;
-    b->v1 = {
-        SGLANG_PLUGIN_ABI_V1, sizeof(SglangHostV1), b.get(),
-        &host_resolve_cb,     &host_track_cb,       &host_fatal_cb,
-    };
     b->v2 = {
         SGLANG_PLUGIN_ABI_V2, sizeof(SglangHostV2), b.get(),        &host_resolve_cb,
         &host_fatal_cb,       &host_control_cb,     &host_state_cb,
@@ -478,18 +442,13 @@ detail::ResolvedMap PluginRuntime::Impl::snapshot_resolved_edges() const {
 void PluginRuntime::Impl::rebuild_cap_maps() {
     const std::scoped_lock lk(cap_mu);
     caps.clear(), cap_owner.clear(), cap_version.clear(), resolved_edges.clear();
-    for (const auto& [k, b] : builtins)
-        caps.emplace(k, b.cap), cap_version.emplace(k, b.version);
 }
 void PluginRuntime::Impl::start_plugin_locked(detail::Plugin& plugin) {
     std::vector<const char*> av;
     const auto pa = detail::make_plugin_args(plugin, global_args, av);
     plugin.binding = make_binding(plugin.name);
     SglangErrorV1 err{};
-    const int rc = plugin.abi == SGLANG_PLUGIN_ABI_V2
-                       ? plugin.v2->start(&plugin.binding->v2, &pa, &plugin.instance, &err)
-                       : plugin.v1->start(&plugin.binding->v1, &pa, &plugin.instance, &err);
-    if (rc != 0) {
+    if (plugin.v2->start(&plugin.binding->v2, &pa, &plugin.instance, &err) != 0) {
         plugin.binding.reset();
         const std::scoped_lock lk(cap_mu);
         resolved_edges.erase(plugin.name);
@@ -501,11 +460,7 @@ void PluginRuntime::Impl::start_plugin_locked(detail::Plugin& plugin) {
         for (const auto& cs : plugin.provides) {
             SglangCapabilityV1 cap{};
             SglangErrorV1 gerr{};
-            const int grc =
-                plugin.abi == SGLANG_PLUGIN_ABI_V2
-                    ? plugin.v2->get_capability(plugin.instance, cs.name.c_str(), &cap, &gerr)
-                    : plugin.v1->get_capability(plugin.instance, cs.name.c_str(), &cap, &gerr);
-            if (grc != 0)
+            if (plugin.v2->get_capability(plugin.instance, cs.name.c_str(), &cap, &gerr) != 0)
                 throw std::runtime_error("Plugin " + plugin.name + " capability " + cs.name + ": " +
                                          detail::err_str(gerr, "get_capability failed"));
             const std::scoped_lock lk(cap_mu);
@@ -521,7 +476,7 @@ void PluginRuntime::Impl::start_plugin_locked(detail::Plugin& plugin) {
 void PluginRuntime::Impl::activate_plugin_locked(detail::Plugin& plugin) {
     if (!plugin.started || plugin.activated)
         return;
-    if (plugin.abi == SGLANG_PLUGIN_ABI_V2 && plugin.v2->activate != nullptr) {
+    if (plugin.v2->activate != nullptr) {
         SglangErrorV1 err{};
         if (plugin.v2->activate(plugin.instance, &err) != 0)
             throw std::runtime_error("Plugin " + plugin.name + ": " +
@@ -532,7 +487,7 @@ void PluginRuntime::Impl::activate_plugin_locked(detail::Plugin& plugin) {
 void PluginRuntime::Impl::quiesce_plugin_locked(detail::Plugin& plugin) {
     if (!plugin.started || plugin.quiesced)
         return;
-    if (plugin.abi == SGLANG_PLUGIN_ABI_V2 && plugin.v2->quiesce != nullptr) {
+    if (plugin.v2->quiesce != nullptr) {
         SglangErrorV1 err{};
         if (plugin.v2->quiesce(plugin.instance, &err) != 0)
             std::cerr << "Plugin quiesce error (" << plugin.name
@@ -550,29 +505,14 @@ void PluginRuntime::Impl::stop_plugin_locked(detail::Plugin& plugin) {
         resolved_edges.erase(plugin.name);
     }
     SglangErrorV1 err{};
-    const int rc = plugin.abi == SGLANG_PLUGIN_ABI_V2 ? plugin.v2->stop(plugin.instance, &err)
-                                                      : plugin.v1->stop(plugin.instance, &err);
-    if (rc != 0) {
+    if (plugin.v2->stop(plugin.instance, &err) != 0) {
         const auto msg =
             "Plugin stop error (" + plugin.name + "): " + detail::err_str(err, "stop failed");
         std::cerr << msg << "\n";
         plugin.skip_dlclose = true;
         report_fatal(msg.c_str());
     }
-    if (plugin.binding) {
-        std::vector<std::pair<SglangCleanupV1, void*>> cleanups;
-        {
-            const std::scoped_lock lk(plugin.binding->cleanups_mu);
-            cleanups.swap(plugin.binding->cleanups);
-        }
-        for (const auto& [fn, cctx] : std::views::reverse(cleanups)) {
-            SglangErrorV1 cerr{};
-            if (fn(cctx, &cerr) != 0)
-                std::cerr << "Plugin cleanup error (" << plugin.name
-                          << "): " << detail::err_str(cerr, "cleanup failed") << "\n";
-        }
-        plugin.binding.reset();
-    }
+    plugin.binding.reset();
     plugin.instance = nullptr, plugin.started = false, plugin.activated = false;
 }
 void PluginRuntime::Impl::close_plugin_handle(detail::Plugin& plugin) noexcept {
@@ -599,18 +539,11 @@ void PluginRuntime::Impl::stop_all_locked() {
         close_plugin_handle(p);
     rebuild_cap_maps();
     order.clear(), plugins.clear();
+    refresh_status_snapshot_locked();
 }
 PluginRuntime::PluginRuntime() : impl_(std::make_unique<Impl>()) {
 }
 PluginRuntime::~PluginRuntime() = default;
-void PluginRuntime::add_builtin(std::string capability, std::string version,
-                                SglangCapabilityV1 cap) {
-    const detail::OpLockGuard lk(*impl_);
-    const std::scoped_lock clk(impl_->cap_mu);
-    impl_->builtins[capability] = {version, cap};
-    impl_->caps[capability] = cap;
-    impl_->cap_version[std::move(capability)] = std::move(version);
-}
 void PluginRuntime::load(const std::string& manifest_path, const std::vector<std::string>& args) {
     const detail::OpLockGuard lk(*impl_);
     impl_->stop_all_locked();
@@ -622,17 +555,15 @@ void PluginRuntime::load(const std::string& manifest_path, const std::vector<std
                 continue;
             impl_->plugins.push_back(detail::open_plugin(e));
         }
-        impl_->order = detail::topo_sort(impl_->plugins, impl_->builtins);
+        impl_->order = detail::topo_sort(impl_->plugins);
         std::vector<const char*> av;
         for (const auto idx : impl_->order) {
             const auto& p = impl_->plugins[idx];
-            const auto validate =
-                p.abi == SGLANG_PLUGIN_ABI_V2 ? p.v2->validate_args : p.v1->validate_args;
-            if (validate == nullptr)
+            if (p.v2->validate_args == nullptr)
                 continue;
             const auto pa = detail::make_plugin_args(p, impl_->global_args, av);
             SglangErrorV1 err{};
-            if (validate(&pa, &err) != 0)
+            if (p.v2->validate_args(&pa, &err) != 0)
                 throw std::runtime_error(detail::err_str(err, "Invalid plugin arguments"));
         }
         for (const auto idx : impl_->order)
@@ -641,6 +572,7 @@ void PluginRuntime::load(const std::string& manifest_path, const std::vector<std
             PluginRuntime::Impl::activate_plugin_locked(impl_->plugins[idx]);
         ++impl_->current_epoch;
         impl_->host_state.store(SGLANG_HOST_STATE_ACTIVE);
+        impl_->refresh_status_snapshot_locked();
     } catch (...) {
         impl_->stop_all_locked();
         throw;
@@ -687,8 +619,7 @@ bool PluginRuntime::ready() const noexcept {
     const detail::OpLockGuard lk(*impl_);
     return std::ranges::all_of(impl_->order, [&](std::size_t idx) {
         const auto& p = impl_->plugins[idx];
-        return p.started && (p.abi != SGLANG_PLUGIN_ABI_V2 || p.v2->ready == nullptr ||
-                             p.v2->ready(p.instance) != 0);
+        return p.started && (p.v2->ready == nullptr || p.v2->ready(p.instance) != 0);
     });
 }
 int PluginRuntime::control_fd() const noexcept {

@@ -1,18 +1,18 @@
 local toolkit = path.join(get_config("cuda"), "targets/x86_64-linux")
 local cutlass = get_config("cutlass-prefix")
+local core_headers = path.join(os.projectdir(), "core/include")
 
 target("sglang_deepseek_v41_kernels")
     set_kind("static")
     set_default(false)
     set_languages("cxx20")
-    set_targetdir("$(builddir)/lib")
+    set_targetdir("$(builddir)/packages/model-deepseek-v41/internal")
     if cutlass then
         add_sysincludedirs(path.join(cutlass, "include"))
     else
         add_packages("sglang-cutlass-headers")
     end
-    add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
-                    "../../core/include")
+    add_includedirs("include", core_headers)
     add_sysincludedirs(path.join(toolkit, "include"), path.join(toolkit, "include/cccl"))
     set_values("cuda.rdc", false)
     add_cugencodes("sm_100a")
@@ -23,14 +23,14 @@ target_end()
 
 target("sglang-model-deepseek-v41")
     set_kind("shared")
-    set_version("1.1.0")
+    set_version("2.0.0")
     set_values("sglang.plugin.name", "model-deepseek-v41")
     set_targetdir("$(builddir)/packages/model-deepseek-v41")
     add_rules("sglang.plugin")
     set_values("cuda.rdc", false)
     add_deps("sglang_json", "sglang_deepseek_v41_kernels")
     add_deps("sglang-tokenizer-codec", "sglang-runtime-cuda", {inherit = false})
-    add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include")
+    add_includedirs("include", core_headers)
     add_sysincludedirs(path.join(toolkit, "include"))
     add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"))
     add_rpathdirs(path.join(toolkit, "lib"))
@@ -41,7 +41,5 @@ target("sglang-model-deepseek-v41")
     add_links("icuuc", "icudata", "crypto")
     add_files("src/*.cpp", "src/attention/*.cpp", "src/engram/*.cpp", "src/dspark/*.cpp",
               "src/protocol/*.cpp")
-    add_headerfiles("../model-qwen/include/(sglang/model_api.h)",
-                    "../model-qwen/include/(sglang/model_batch_api.h)")
     add_installfiles("licenses/*", {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
 target_end()

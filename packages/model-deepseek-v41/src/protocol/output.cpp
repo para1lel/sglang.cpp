@@ -53,13 +53,23 @@ std::vector<NamedTool> read_tools(SglangStringV1 defs) {
     return out;
 }
 struct Recv {
-    SglangModelEventSinkV1 sink;
+    SglangModelEventSinkV2 sink;
     void* ctx;
     bool emit(int32_t k, Sv t, Sz i = 0, Sv nm = "") const {
-        const SglangModelEventV1 ev(k, bytes(t), i, bytes(nm));
+        const SglangModelEventV2 ev(k, bytes(t), i, bytes(nm));
         return sink(ctx, &ev) == 0;
     }
 };
+struct ChatEventBridge {
+    SglangModelChatSinkV2 sink = nullptr;
+    void* ctx = nullptr;
+    int last_rc = 0;
+};
+int forward_chat_event(void* ctx, const SglangModelEventV2* ev) {
+    auto* b = static_cast<ChatEventBridge*>(ctx);
+    b->last_rc = b->sink(b->ctx, SGLANG_MODEL_CHANNEL_EVENT, {}, nullptr, 0, ev);
+    return b->last_rc;
+}
 constexpr auto take = [](Sv& s, Sv pre) {
     return s.starts_with(pre) ? (s.remove_prefix(pre.size()), true) : false;
 };
@@ -167,22 +177,23 @@ struct Parser {
         }
     }
     bool finish(const Recv& r) {
-        return ph == Phase::reason
-                   ? emit_r(pend, r) && flush_r(r)
-                   : (ph != Phase::text || pend.empty() || r.emit(SGLANG_MODEL_CONTENT, pend));
+        return ph == Phase::reason ? emit_r(pend, r) && flush_r(r)
+                                   : (ph != Phase::text || pend.empty() ||
+                                      r.emit(SGLANG_MODEL_EVENT_CONTENT, pend));
     }
     bool emit_r(Sv s, const Recv& r) {
         if (s.empty())
             return true;
         if (!sep)
-            return r.emit(SGLANG_MODEL_CONTENT, s);
+            return r.emit(SGLANG_MODEL_EVENT_CONTENT, s);
         if (strm)
-            return r.emit(SGLANG_MODEL_REASONING, s);
+            return r.emit(SGLANG_MODEL_EVENT_REASONING, s);
         return rbuf += s, true;
     }
     bool flush_r(const Recv& r) {
-        return (!rbuf.empty() && !r.emit(SGLANG_MODEL_REASONING, rbuf)) ? false
-                                                                        : (rbuf.clear(), true);
+        return (!rbuf.empty() && !r.emit(SGLANG_MODEL_EVENT_REASONING, rbuf))
+                   ? false
+                   : (rbuf.clear(), true);
     }
     bool reason(const Recv& r) {
         while (true) {
@@ -205,7 +216,8 @@ struct Parser {
                 return pend.erase(0, n), ok;
             }
             if (!emit_r(Sv(pend).substr(0, st), r) ||
-                (end == st && !sep && !r.emit(SGLANG_MODEL_CONTENT, think_close)) || !flush_r(r))
+                (end == st && !sep && !r.emit(SGLANG_MODEL_EVENT_CONTENT, think_close)) ||
+                !flush_r(r))
                 return false;
             return pend.erase(0, end == st ? end + think_close.size() : tl.skip),
                    ph = end == st ? Phase::text : Phase::calls, true;
@@ -219,7 +231,7 @@ struct Parser {
             sep ? pmark(pend, think_close) : 0,
         });
         const auto n = pend.size() - k;
-        const bool ok = n == 0 || r.emit(SGLANG_MODEL_CONTENT, Sv(pend).substr(0, n));
+        const bool ok = n == 0 || r.emit(SGLANG_MODEL_EVENT_CONTENT, Sv(pend).substr(0, n));
         return pend.erase(0, n), ok;
     }
     bool content(const Recv& r) {
@@ -231,7 +243,7 @@ struct Parser {
             const auto st = std::min({tl.beg, ea, bt, et});
             if (st == S::npos)
                 return flush_content_tail(r);
-            if (st != 0 && !r.emit(SGLANG_MODEL_CONTENT, Sv(pend).substr(0, st)))
+            if (st != 0 && !r.emit(SGLANG_MODEL_EVENT_CONTENT, Sv(pend).substr(0, st)))
                 return false;
             if (st == ea)
                 pend.erase(0, st + eos.size()), ph = Phase::done;
@@ -261,7 +273,7 @@ struct Parser {
             idx = sidx ? f->index : ncalls;
         if (!idx)
             return true;
-        return r.emit(SGLANG_MODEL_TOOL_CALL, c.second, *idx, sidx ? sp.name : c.first)
+        return r.emit(SGLANG_MODEL_EVENT_TOOL_CALL, c.second, *idx, sidx ? sp.name : c.first)
                    ? (++ncalls, true)
                    : false;
     }
@@ -298,21 +310,23 @@ struct Parser {
 Sz image_span_tokens(int patch_height, int patch_width) {
     return (static_cast<Sz>(mext(patch_height)) * (mext(patch_width) + 1)) + 2;
 }
-int expand_media([[maybe_unused]] const void* m, SglangModelTokensV1 in,
-                 const SglangModelMediaPartV1* parts, Sz count, SglangModelTokenSinkV1 sink,
-                 void* out, SglangErrorV1* err) {
+int32_t expand_media([[maybe_unused]] const void* m, SglangTokenSpanV2 in,
+                     const SglangMediaPartV2* parts, Sz count, SglangModelMediaPrepSinkV2 sink,
+                     void* out, SglangErrorV1* err) {
+    if (sink == nullptr)
+        return status(err, SGLANG_MODEL_V2_INVALID, "Missing media prepare sink");
     return guard(err, [&] {
         const std::span ids(in.data, in.size);
         chk(static_cast<Sz>(std::ranges::count(ids, image_token_id)) == count,
             "Image placeholders do not match DeepSeek-V4.1 image inputs");
         if (count == 0)
-            return sink(out, in);
+            return sink(out, nullptr, in, nullptr);
         constexpr int kMaxP = image_max_span_tokens * image_downsample_ratio;
         std::vector<Sz> spans;
         spans.reserve(count);
         Sz total = ids.size() - count;
         for (const auto& p : std::span(parts, count)) {
-            chk(p.kind == SGLANG_MODEL_IMAGE && p.temporal_pairs == 1 && p.patch_height >= 1 &&
+            chk(p.kind == SGLANG_MEDIA_KIND_IMAGE && p.temporal_pairs == 1 && p.patch_height >= 1 &&
                     p.patch_height <= kMaxP && p.patch_width >= 1 && p.patch_width <= kMaxP &&
                     p.video_timestamp_count == 0 && p.patches != nullptr,
                 "Invalid DeepSeek-V4.1 image patch layout");
@@ -330,16 +344,18 @@ int expand_media([[maybe_unused]] const void* m, SglangModelTokensV1 in,
                 exp.insert(exp.end(), spans[next++], id);
             else
                 exp.push_back(id);
-        return sink(out, {exp.data(), exp.size()});
+        return sink(out, nullptr, {exp.data(), exp.size()}, nullptr);
     });
 }
-int parser_create([[maybe_unused]] const void* m, const SglangModelOutputOptionsV1* o,
-                  SglangModelParserV1** out, SglangErrorV1* err) {
+int32_t parser_create([[maybe_unused]] const void* m, const SglangModelOutputOptionsV2* o,
+                      SglangModelParserV2** out, SglangErrorV1* err) {
+    if (o == nullptr || out == nullptr)
+        return status(err, SGLANG_MODEL_V2_INVALID, "Invalid parser create arguments");
     *out = nullptr;
     return guard(err, [&] {
-        auto ts = read_tools(o->tools.tools);
+        auto ts = read_tools(o->tools.tools_json);
         const bool pt = !ts.empty();
-        return *out = reinterpret_cast<SglangModelParserV1*>(
+        return *out = reinterpret_cast<SglangModelParserV2*>(
                    std::make_unique<Parser>(std::move(ts), pt, o->separate_reasoning != 0,
                                             o->stream_reasoning != 0, o->prompt_has_open_think != 0,
                                             o->tools.parallel != 0, false)
@@ -347,29 +363,37 @@ int parser_create([[maybe_unused]] const void* m, const SglangModelOutputOptions
                0;
     });
 }
-int parser_push(SglangModelParserV1* opaque, SglangStringV1 text, SglangModelEventSinkV1 sink,
-                void* context, SglangErrorV1* error) {
-    return guard(error, [&] {
-        return reinterpret_cast<Parser*>(opaque)->push(view(text), {sink, context}) ? 0 : 1;
+int32_t parser_push(SglangModelParserV2* opaque, SglangStringV1 chunk, int32_t finish_mode,
+                    SglangModelEventSinkV2 sink, void* context, size_t* calls_out,
+                    SglangErrorV1* error) {
+    if (opaque == nullptr)
+        return status(error, SGLANG_MODEL_V2_INVALID, "Missing parser");
+    auto* p = reinterpret_cast<Parser*>(opaque);
+    if (finish_mode == SGLANG_MODEL_PARSER_FINISH_CANCEL) {
+        if (calls_out != nullptr)
+            *calls_out = p->ncalls;
+        return SGLANG_MODEL_V2_OK;
+    }
+    const int32_t rc = guard(error, [&] {
+        if (finish_mode == SGLANG_MODEL_PARSER_PUSH)
+            return p->push(view(chunk), {sink, context}) ? 0 : 1;
+        if (finish_mode == SGLANG_MODEL_PARSER_FINISH_STOP ||
+            finish_mode == SGLANG_MODEL_PARSER_FINISH_LENGTH)
+            return p->finish({sink, context}) ? 0 : 1;
+        throw IA("Invalid parser finish mode");
     });
+    if (calls_out != nullptr)
+        *calls_out = p->ncalls;
+    return rc;
 }
-int parser_finish(SglangModelParserV1* opaque, int32_t end, SglangModelEventSinkV1 sink,
-                  void* context, SglangErrorV1* error) {
-    return end == SGLANG_MODEL_PARSER_CANCEL ? SGLANG_MODEL_OK : guard(error, [&] {
-        return reinterpret_cast<Parser*>(opaque)->finish({sink, context}) ? 0 : 1;
-    });
-}
-size_t parser_calls(const SglangModelParserV1* op) {
-    return reinterpret_cast<const Parser*>(op)->ncalls;
-}
-void parser_release(SglangModelParserV1* op) {
+void parser_release(SglangModelParserV2* op) {
     delete reinterpret_cast<Parser*>(op);
 }
-int separate_reasoning([[maybe_unused]] const void* model, SglangStringV1 text,
-                       const SglangStringV1 name, const SglangModelReasoningSinksV1* sinks,
-                       SglangErrorV1* error) {
-    if (view(name) != parser_name)
-        return status(error, SGLANG_MODEL_INVALID);
+int32_t separate_reasoning([[maybe_unused]] const void* model, SglangStringV1 text,
+                           const SglangStringV1 name, SglangModelChatSinkV2 sink, void* context,
+                           SglangErrorV1* error) {
+    if (sink == nullptr || view(name) != parser_name)
+        return status(error, SGLANG_MODEL_V2_INVALID);
     auto b = view(text);
     const bool open = take(b, think_open);
     auto r = until(b, think_close);
@@ -377,17 +401,22 @@ int separate_reasoning([[maybe_unused]] const void* model, SglangStringV1 text,
         r = std::exchange(b, {});
     if (b.ends_with(eos))
         b.remove_suffix(eos.size());
-    const auto rc = sinks->reasoning(sinks->context, bytes(r.value_or("")));
-    return delivered(error, rc == 0 ? sinks->content(sinks->context, bytes(b)) : rc);
+    const auto rc =
+        sink(context, SGLANG_MODEL_CHANNEL_REASONING, bytes(r.value_or("")), nullptr, 0, nullptr);
+    return delivered(
+        error,
+        rc == 0 ? sink(context, SGLANG_MODEL_CHANNEL_CONTENT, bytes(b), nullptr, 0, nullptr) : rc);
 }
-int parse_tool_calls([[maybe_unused]] const void* model, const SglangModelToolParseV1* request,
-                     SglangModelEventSinkV1 sink, void* context, SglangErrorV1* error) {
-    if (view(request->parser) != parser_name)
-        return status(error, SGLANG_MODEL_INVALID);
+int32_t parse_tool_calls([[maybe_unused]] const void* model, const SglangModelChatOpV2* req,
+                         SglangModelChatSinkV2 sink, void* context, SglangErrorV1* error) {
+    if (req == nullptr || sink == nullptr || view(req->secondary) != parser_name)
+        return status(error, SGLANG_MODEL_V2_INVALID);
     return guard(error, [&] {
-        Parser p(read_tools(request->tools), true, false, true, false, true, true);
-        const Recv r(sink, context);
-        return (r.emit(SGLANG_MODEL_CONTENT, {}) && p.push(view(request->text), r) && p.finish(r))
+        Parser p(read_tools(req->tools.tools_json), true, false, true, false, true, true);
+        ChatEventBridge bridge{sink, context};
+        const Recv r{forward_chat_event, &bridge};
+        return (r.emit(SGLANG_MODEL_EVENT_CONTENT, {}) && p.push(view(req->primary), r) &&
+                p.finish(r))
                    ? 0
                    : 1;
     });

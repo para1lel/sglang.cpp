@@ -2,7 +2,6 @@
 #define SGLANG_CORE_PLUGIN_API_H
 #include <stddef.h>
 #include <stdint.h>
-#define SGLANG_PLUGIN_ABI_V1 UINT32_C(1)
 #define SGLANG_PLUGIN_ABI_V2 UINT32_C(2)
 #define SGLANG_RESOLVE_FOUND INT32_C(0)
 #define SGLANG_RESOLVE_NOT_FOUND INT32_C(1)
@@ -32,16 +31,10 @@ typedef struct SglangErrorV1 SglangErrorV1;
 typedef struct SglangStringV1 SglangStringV1;
 typedef struct SglangPluginArgsV1 SglangPluginArgsV1;
 typedef struct SglangCapabilitySpecV1 SglangCapabilitySpecV1;
-typedef struct SglangDependencyV1 SglangDependencyV1;
 typedef struct SglangCapabilityV1 SglangCapabilityV1;
-typedef struct SglangHostV1 SglangHostV1;
-typedef struct SglangPluginV1 SglangPluginV1;
-typedef struct SglangCompositionV1 SglangCompositionV1;
 typedef struct SglangDepV2 SglangDepV2;
 typedef struct SglangHostV2 SglangHostV2;
 typedef struct SglangPluginV2 SglangPluginV2;
-#else
-struct SglangCompositionV1;
 #endif
 struct SglangErrorV1 {
     char message[512];
@@ -58,10 +51,6 @@ struct SglangCapabilitySpecV1 {
     const char* name;
     const char* version;
 };
-struct SglangDependencyV1 {
-    const char* name;
-    const char* version_range;
-};
 struct SglangCapabilityV1 {
     const void* api;
     void* context;
@@ -73,40 +62,11 @@ struct SglangDepV2 {
 };
 #ifdef __cplusplus
 extern "C" {
-using SglangCleanupV1 = int (*)(void* context, SglangErrorV1* error);
 using SglangByteSinkV2 = int (*)(void* context, SglangStringV1 data);
 }
 #else
-typedef int (*SglangCleanupV1)(void* context, SglangErrorV1* error);
 typedef int (*SglangByteSinkV2)(void* context, SglangStringV1 data);
 #endif
-struct SglangHostV1 {
-    uint32_t abi_version;
-    uint32_t struct_size;
-    void* context;
-    int (*resolve)(void* context, const char* name, SglangCapabilityV1* capability,
-                   SglangErrorV1* error);
-    int (*track_cleanup)(void* context, SglangCleanupV1 cleanup, void* cleanup_context,
-                         SglangErrorV1* error);
-    void (*report_fatal)(void* context, const char* message);
-};
-struct SglangPluginV1 {
-    uint32_t abi_version;
-    uint32_t struct_size;
-    const char* name;
-    const char* version;
-    const SglangCapabilitySpecV1* capabilities;
-    size_t capability_count;
-    const SglangDependencyV1* dependencies;
-    size_t dependency_count;
-    int (*start)(const SglangHostV1* host, const SglangPluginArgsV1* args, void** instance,
-                 SglangErrorV1* error);
-    int (*stop)(void* instance, SglangErrorV1* error);
-    int (*get_capability)(void* instance, const char* name, SglangCapabilityV1* capability,
-                          SglangErrorV1* error);
-    int (*validate_args)(const SglangPluginArgsV1* args, SglangErrorV1* error);
-    const char* usage;
-};
 struct SglangHostV2 {
     uint32_t abi_version;
     uint32_t struct_size;
@@ -144,14 +104,10 @@ struct SglangPluginV2 {
 #endif
 #ifdef __cplusplus
 extern "C" {
-typedef const SglangPluginV1* (*SglangPluginEntryV1)();
-const SglangPluginV1* sglang_plugin_v1();
 typedef const SglangPluginV2* (*SglangPluginEntryV2)();
 const SglangPluginV2* sglang_plugin_v2();
 }
 #else
-typedef const SglangPluginV1* (*SglangPluginEntryV1)(void);
-const SglangPluginV1* sglang_plugin_v1(void);
 typedef const SglangPluginV2* (*SglangPluginEntryV2)(void);
 const SglangPluginV2* sglang_plugin_v2(void);
 #endif

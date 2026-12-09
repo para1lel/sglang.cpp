@@ -12,13 +12,12 @@
 namespace sglang::core::detail {
 namespace {
 void validate_plugin_args(const Plugin& p, const std::vector<std::string>& global_args) {
-    const auto fn = p.abi == SGLANG_PLUGIN_ABI_V2 ? p.v2->validate_args : p.v1->validate_args;
-    if (fn == nullptr)
+    if (p.v2->validate_args == nullptr)
         return;
     std::vector<const char*> av;
     const auto pa = make_plugin_args(p, global_args, av);
     SglangErrorV1 err{};
-    if (fn(&pa, &err) != 0)
+    if (p.v2->validate_args(&pa, &err) != 0)
         throw std::runtime_error(err_str(err, "Invalid plugin arguments"));
 }
 bool consumer_uses_caps(const Plugin& consumer, const std::vector<CapSpec>& provider_caps,
@@ -95,8 +94,7 @@ const Plugin& plan_plugin(const CandidatePlan& cp, const std::vector<Plugin>& ol
 }
 using PlanProvMap = std::unordered_map<std::string, std::pair<std::size_t, std::string>>;
 PlanProvMap collect_plan_providers(const std::vector<CandidatePlan>& plans,
-                                   const std::vector<Plugin>& old_plugins,
-                                   const std::unordered_map<std::string, Builtin>& builtins) {
+                                   const std::vector<Plugin>& old_plugins) {
     PlanProvMap prov;
     std::set<std::string> names;
     for (std::size_t i = 0; i < plans.size(); ++i) {
@@ -104,24 +102,17 @@ PlanProvMap collect_plan_providers(const std::vector<CandidatePlan>& plans,
         if (!names.insert(p.name).second)
             throw std::runtime_error("Duplicate plugin name: " + p.name);
         for (const auto& cs : p.provides)
-            if (builtins.contains(cs.name) ||
-                !prov.emplace(cs.name, std::pair{i, cs.version}).second)
+            if (!prov.emplace(cs.name, std::pair{i, cs.version}).second)
                 throw std::runtime_error("Duplicate capability: " + cs.name);
     }
     return prov;
 }
 void add_plan_edges(const std::vector<CandidatePlan>& plans, const std::vector<Plugin>& old_plugins,
-                    const std::unordered_map<std::string, Builtin>& builtins,
                     const PlanProvMap& prov, std::vector<std::vector<std::size_t>>& adj,
                     std::vector<std::size_t>& indeg) {
     for (std::size_t i = 0; i < plans.size(); ++i) {
         const auto& p = plan_plugin(plans[i], old_plugins);
         for (const auto& dep : p.deps) {
-            if (const auto bi = builtins.find(dep.name); bi != builtins.end()) {
-                if (!match_semver_range(bi->second.version, dep.range.c_str()))
-                    throw std::runtime_error("Builtin version mismatch for " + dep.name);
-                continue;
-            }
             const auto pi = prov.find(dep.name);
             if (pi == prov.end()) {
                 if (dep.optional)
@@ -137,12 +128,11 @@ void add_plan_edges(const std::vector<CandidatePlan>& plans, const std::vector<P
     }
 }
 std::vector<std::size_t> topo_sort_plans(const std::vector<CandidatePlan>& plans,
-                                         const std::vector<Plugin>& old_plugins,
-                                         const std::unordered_map<std::string, Builtin>& builtins) {
-    const auto prov = collect_plan_providers(plans, old_plugins, builtins);
+                                         const std::vector<Plugin>& old_plugins) {
+    const auto prov = collect_plan_providers(plans, old_plugins);
     std::vector<std::vector<std::size_t>> adj(plans.size());
     std::vector<std::size_t> indeg(plans.size(), 0);
-    add_plan_edges(plans, old_plugins, builtins, prov, adj, indeg);
+    add_plan_edges(plans, old_plugins, prov, adj, indeg);
     std::vector<std::size_t> ord;
     for (std::size_t i = 0; i < plans.size(); ++i)
         if (indeg[i] == 0)
@@ -156,7 +146,6 @@ std::vector<std::size_t> topo_sort_plans(const std::vector<CandidatePlan>& plans
     return ord;
 }
 bool old_plugin_dirty(const Plugin& op, const std::unordered_map<std::string, bool>& cap_dirty,
-                      const std::unordered_map<std::string, Builtin>& builtins,
                       const ResolvedMap& resolved_edges) {
     for (const auto& dep : op.deps)
         if (const auto it = cap_dirty.find(dep.name); it != cap_dirty.end() && it->second)
@@ -165,22 +154,18 @@ bool old_plugin_dirty(const Plugin& op, const std::unordered_map<std::string, bo
     if (rit == resolved_edges.end())
         return false;
     return std::ranges::any_of(rit->second, [&](const std::string& rc) {
-        if (builtins.contains(rc))
-            return false;
         const auto it = cap_dirty.find(rc);
         return it == cap_dirty.end() || it->second;
     });
 }
 void propagate_dirty(std::vector<CandidatePlan>& plans, const std::vector<std::size_t>& ord,
-                     const std::vector<Plugin>& old_plugins,
-                     const std::unordered_map<std::string, Builtin>& builtins,
-                     const ResolvedMap& resolved_edges) {
+                     const std::vector<Plugin>& old_plugins, const ResolvedMap& resolved_edges) {
     std::unordered_map<std::string, bool> cap_dirty;
     for (const auto idx : ord) {
         auto& cp = plans[idx];
         bool dirty = !cp.matched_old.has_value();
-        if (!dirty && old_plugin_dirty(old_plugins[cp.matched_old.value()], cap_dirty, builtins,
-                                       resolved_edges)) {
+        if (!dirty &&
+            old_plugin_dirty(old_plugins[cp.matched_old.value()], cap_dirty, resolved_edges)) {
             dirty = true;
             cp.reopen_old = cp.matched_old;
             cp.matched_old.reset();
@@ -307,13 +292,14 @@ void rollback_reload(PluginRuntime::Impl& impl, const std::vector<CandidatePlan>
     }
     impl.plugins = std::move(restored);
     try {
-        impl.order = topo_sort(impl.plugins, impl.builtins);
+        impl.order = topo_sort(impl.plugins);
     } catch (...) {
         impl.order.clear();
         for (std::size_t i = 0; i < impl.plugins.size(); ++i)
             impl.order.push_back(i);
     }
     impl.host_state.store(SGLANG_HOST_STATE_ACTIVE);
+    impl.refresh_status_snapshot_locked();
 }
 bool payload_wants_async(std::string_view payload) {
     if (payload.empty())
@@ -384,13 +370,6 @@ int run_unplug_control(PluginRuntime::Impl& impl, std::string_view payload, Cont
 }
 int run_control_op(PluginRuntime::Impl& impl, const ControlRequest& request, ControlResult& result,
                    std::string_view caller_name) {
-    if (request.op == "status" || request.op == "runtime")
-        return result.response = format_status_json(impl), SGLANG_CONTROL_OK;
-    if ((request.op == "reload" || request.op == "unplug") &&
-        payload_wants_async(request.payload)) {
-        impl.enqueue_control(std::string(request.op), strip_async_payload(request));
-        return result.response = R"({"queued":true})", SGLANG_CONTROL_OK;
-    }
     if (request.op == "reload")
         return run_reload_control(impl, request.payload, result, caller_name);
     if (request.op == "plug")
@@ -403,8 +382,8 @@ int run_control_op(PluginRuntime::Impl& impl, const ControlRequest& request, Con
 void preflight_reload_plans(std::vector<CandidatePlan>& plans, std::vector<std::size_t>& target_ord,
                             const PluginRuntime::Impl& impl, const ResolvedMap& resolved) {
     try {
-        target_ord = topo_sort_plans(plans, impl.plugins, impl.builtins);
-        propagate_dirty(plans, target_ord, impl.plugins, impl.builtins, resolved);
+        target_ord = topo_sort_plans(plans, impl.plugins);
+        propagate_dirty(plans, target_ord, impl.plugins, resolved);
         for (const auto idx : target_ord) {
             if (const auto& opened = plans[idx].opened; opened.has_value())
                 validate_plugin_args(*opened, impl.global_args);
@@ -441,11 +420,9 @@ void check_caller_not_dirty(const std::vector<Plugin>& plugins,
             throw PluginBusyError("Cannot synchronously reload calling plugin; use async");
         }
 }
-}
-std::string format_status_json(const PluginRuntime::Impl& impl) {
+std::string format_plugins_json(const PluginRuntime::Impl& impl) {
     std::ostringstream o;
-    o << R"({"state":")" << state_name(impl.host_state.load()) << R"(","epoch":)"
-      << impl.current_epoch << R"(,"plugins":[)";
+    o << '[';
     for (std::size_t i = 0; i < impl.order.size(); ++i) {
         const auto& p = impl.plugins[impl.order[i]];
         if (i != 0)
@@ -465,11 +442,38 @@ std::string format_status_json(const PluginRuntime::Impl& impl) {
         }
         o << "]}";
     }
-    o << "]}";
+    o << ']';
+    return o.str();
+}
+}
+std::string format_status_json(const PluginRuntime::Impl& impl) {
+    std::ostringstream o;
+    o << R"({"state":")" << state_name(impl.host_state.load()) << R"(","epoch":)"
+      << impl.current_epoch << R"(,"plugins":)" << format_plugins_json(impl) << '}';
     return o.str();
 }
 }
 namespace sglang::core {
+void PluginRuntime::Impl::refresh_status_snapshot_locked() {
+    auto plugins_json = detail::format_plugins_json(*this);
+    const auto ep = current_epoch;
+    const std::scoped_lock lk(status_mu);
+    status_plugins_json = std::move(plugins_json);
+    status_epoch = ep;
+}
+std::string PluginRuntime::Impl::read_status_snapshot() const {
+    std::string plugins_json;
+    std::uint64_t ep = 0;
+    {
+        const std::scoped_lock lk(status_mu);
+        plugins_json = status_plugins_json;
+        ep = status_epoch;
+    }
+    std::ostringstream o;
+    o << R"({"state":")" << detail::state_name(host_state.load()) << R"(","epoch":)" << ep
+      << R"(,"plugins":)" << plugins_json << '}';
+    return o.str();
+}
 void PluginRuntime::Impl::plug_locked(const std::string& path,
                                       const std::vector<std::string>& args) {
     auto p = detail::open_plugin(detail::ManifestEntry{std::filesystem::path(path), args, false});
@@ -509,6 +513,7 @@ void PluginRuntime::Impl::plug_locked(const std::string& path,
         order.push_back(idx);
         ++current_epoch;
         host_state.store(SGLANG_HOST_STATE_ACTIVE);
+        refresh_status_snapshot_locked();
     } catch (...) {
         detail::teardown_subset(*this, plugins, {idx});
         plugins.pop_back();
@@ -551,6 +556,7 @@ void PluginRuntime::Impl::unplug_locked(std::string_view name, bool cascade,
     plugins = std::move(kept), order = std::move(new_order), ++current_epoch;
     host_state.store(prev_state == SGLANG_HOST_STATE_STOPPING ? SGLANG_HOST_STATE_STOPPING
                                                               : SGLANG_HOST_STATE_ACTIVE);
+    refresh_status_snapshot_locked();
 }
 void PluginRuntime::Impl::reload_locked(const std::string& path, std::string_view caller_name) {
     const std::string target_manifest = path.empty() ? manifest_path : path;
@@ -579,7 +585,7 @@ void PluginRuntime::Impl::reload_locked(const std::string& path, std::string_vie
     std::vector<detail::Plugin> next_plugins(plans.size());
     try {
         detail::assemble_next_plugins(plans, plugins, next_plugins);
-        target_ord = detail::topo_sort(next_plugins, builtins);
+        target_ord = detail::topo_sort(next_plugins);
         for (const auto idx : target_ord)
             if (!next_plugins[idx].started)
                 detail::validate_plugin_args(next_plugins[idx], global_args);
@@ -591,6 +597,7 @@ void PluginRuntime::Impl::reload_locked(const std::string& path, std::string_vie
         plugins = std::move(next_plugins), order = target_ord, manifest_path = target_manifest;
         ++current_epoch;
         host_state.store(SGLANG_HOST_STATE_ACTIVE);
+        refresh_status_snapshot_locked();
     } catch (...) {
         detail::rollback_reload(*this, plans, next_plugins, target_ord, rollback_specs);
         throw;
@@ -599,6 +606,19 @@ void PluginRuntime::Impl::reload_locked(const std::string& path, std::string_vie
 int PluginRuntime::Impl::control_dispatch(const ControlRequest& request, ControlResult& result,
                                           std::string_view caller_name) {
     try {
+        if (request.op == "status" || request.op == "runtime")
+            return result.response = read_status_snapshot(), SGLANG_CONTROL_OK;
+        if ((request.op == "reload" || request.op == "unplug") &&
+            detail::payload_wants_async(request.payload)) {
+            enqueue_control(std::string(request.op), detail::strip_async_payload(request));
+            return result.response = R"({"queued":true})", SGLANG_CONTROL_OK;
+        }
+        if (!caller_name.empty()) {
+            const detail::OpLockGuard lk(*this, std::try_to_lock);
+            if (!lk.owns_lock())
+                throw PluginBusyError("Runtime operation in progress");
+            return detail::run_control_op(*this, request, result, caller_name);
+        }
         const detail::OpLockGuard lk(*this);
         return detail::run_control_op(*this, request, result, caller_name);
     } catch (const PluginBusyError& e) {
@@ -630,8 +650,7 @@ void PluginRuntime::reload_manifest(const std::string& manifest_path) {
     impl_->reload_locked(manifest_path, {});
 }
 std::string PluginRuntime::status_json() const {
-    const detail::OpLockGuard lk(*impl_);
-    return detail::format_status_json(*impl_);
+    return impl_->read_status_snapshot();
 }
 int PluginRuntime::control(const ControlRequest& request, ControlResult& result) {
     return impl_->control_dispatch(request, result, {});

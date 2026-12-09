@@ -7,17 +7,15 @@
 #include "sglang/runtime/model/qwen_tokenizer.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <span>
-#include <type_traits>
 #include <utility>
 
-struct SglangModelParserV1 {
-    explicit SglangModelParserV1(sglang::model_qwen::ChatOutputOptions settings)
+struct SglangModelParserV2 {
+    explicit SglangModelParserV2(sglang::model_qwen::ChatOutputOptions settings)
         : options(std::move(settings)), parser(options) {
     }
     sglang::model_qwen::ChatOutputOptions options;
@@ -25,66 +23,55 @@ struct SglangModelParserV1 {
 };
 
 namespace sglang::model_qwen {
-
 namespace {
 
+constexpr uint64_t kConstraintMagic = 0x5157454E434E5354ULL;
+
 struct OwnedConstraint {
-    explicit OwnedConstraint(std::shared_ptr<const TokenConstraint> v)
-        : handle{borrow}, constraint(std::move(v)) {
-    }
-    static void release(const void* c) {
-        const auto* o = static_cast<const OwnedConstraint*>(c);
-        if (o->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            delete o;
-    }
-    static const void* borrow(const SglangModelConstraintV1* h) {
-        return &reinterpret_cast<const OwnedConstraint*>(h)->constraint;
-    }
-    SglangModelConstraintV1 handle;
-    mutable std::atomic_size_t references{1};
+    uint64_t magic = kConstraintMagic;
+    const void* owner = nullptr;
     std::shared_ptr<const TokenConstraint> constraint;
 };
-static_assert(std::is_standard_layout_v<OwnedConstraint>);
 
-const TokenConstraint& owned_constraint(const SglangModelConstraintV1* c) noexcept {
-    return *reinterpret_cast<const OwnedConstraint*>(c)->constraint;
+SglangConstraintHandleV2* wrap_constraint(std::shared_ptr<const TokenConstraint> c,
+                                          const void* owner, SglangConstraintInfoV2& info) {
+    info = {
+        c->minimum_tokens(),
+        static_cast<int32_t>(c->is_triggered()),
+        static_cast<int32_t>(c->uses_wide_mask()),
+        static_cast<int32_t>(c->is_regex()),
+        bytes(c->budget_error()),
+    };
+    return reinterpret_cast<SglangConstraintHandleV2*>(
+        new OwnedConstraint{kConstraintMagic, owner, std::move(c)});
 }
 
-void release_constraint(const SglangModelConstraintV1* c) noexcept {
-    if (c != nullptr)
-        OwnedConstraint::release(reinterpret_cast<const OwnedConstraint*>(c));
-}
-
-SglangModelProfileV1 make_profile(const Settings& c) {
+SglangModelScalarProfileV2 make_profile(const Settings& c) {
     static constexpr int32_t kEos[] = {end_of_text, end_of_message};
+    uint64_t feats = SGLANG_MODEL_FEAT_IMAGE | SGLANG_MODEL_FEAT_DECODE_GRAPHS;
+    if (c.use_model_sampling)
+        feats |= SGLANG_MODEL_FEAT_MODEL_SAMPLING;
+    if (c.reasoning)
+        feats |= SGLANG_MODEL_FEAT_REASONING;
+    if (c.tool_calls)
+        feats |= SGLANG_MODEL_FEAT_TOOL_CALLS;
+    if (c.text_chat_reasoning)
+        feats |= SGLANG_MODEL_FEAT_TEXT_CHAT_REASONING;
     return {
-        bytes(c.checkpoint.native()),
-        bytes(model::qwen_served_name),
-        bytes(decoder::QwenTextModel::model_type),
-        bytes(decoder::QwenTextModel::architecture),
-        bytes(qwen_reasoning_parser),
-        bytes(qwen_tool_call_parser),
-        bytes("safetensors"),
-        bytes("default"),
-        bytes(c.accelerator),
-        model_vocab_size,
-        checkpoint_base_vocab_size,
-        checkpoint_context,
+        SGLANG_MODEL_KIND_STANDARD,
+        static_cast<int32_t>(model_vocab_size),
+        static_cast<int32_t>(checkpoint_base_vocab_size),
+        static_cast<int32_t>(checkpoint_context),
         {kEos, std::size(kEos)},
         model::vision_start,
         model::vision_end,
         model::image_pad,
         model::video_pad,
-        1,
-        0,
-        0,
-        static_cast<int32_t>(c.use_model_sampling),
-        static_cast<int32_t>(c.reasoning),
-        static_cast<int32_t>(c.tool_calls),
+        feats,
     };
 }
 
-template <typename F> int guard(SglangErrorV1* err, F&& fn) noexcept {
+template <typename F> int32_t guard(SglangErrorV1* err, F&& fn) noexcept {
     try {
         return std::forward<F>(fn)();
     } catch (...) {
@@ -99,27 +86,17 @@ json::OrderedObject chat_object(SglangStringV1 v) {
     return std::move(*p.ordered_object());
 }
 
-ChatTools read_tools(const SglangModelToolsV1& t) {
-    if (t.choice < SGLANG_MODEL_TOOLS_NONE || t.choice > SGLANG_MODEL_TOOLS_NAMED)
+ChatTools read_tools(const SglangModelToolsV2& t) {
+    if (t.choice < SGLANG_MODEL_TOOLS_NONE_V2 || t.choice > SGLANG_MODEL_TOOLS_NAMED_V2)
         throw std::invalid_argument("Invalid chat tool choice");
     ChatTools r{{}, static_cast<ChatToolChoice>(t.choice), t.parallel != 0, t.strict != 0};
-    if (t.tools.size != 0) {
-        auto p = json::parse(view(t.tools), python_request_json);
+    if (t.tools_json.size != 0) {
+        auto p = json::parse(view(t.tools_json), python_request_json);
         if (p.array() == nullptr)
             throw std::invalid_argument("Expected a list of chat tools");
         r.tools = std::move(*p.array());
     }
     return r;
-}
-
-SglangModelToolsV1 tool_view(const ChatTools& t, std::string& storage) {
-    storage = model_wire_json(t.tools);
-    return {
-        bytes(storage),
-        static_cast<int32_t>(t.choice),
-        static_cast<int32_t>(t.parallel),
-        static_cast<int32_t>(t.strict),
-    };
 }
 
 bool chat_flag(const json::OrderedObject& chat, std::string_view key) {
@@ -131,16 +108,19 @@ bool chat_flag(const json::OrderedObject& chat, std::string_view key) {
     throw std::invalid_argument("Expected a boolean for " + std::string(key));
 }
 
-void check_tool_constraint(const SglangModelOutputRequestV1& req, const ChatTools& tools,
-                           bool parser_enabled) {
+void check_tool_constraint(uint32_t flags, const ChatTools& tools, bool parser_enabled) {
+    const bool has_media = (flags & SGLANG_MODEL_CHAT_FLAG_HAS_MEDIA) != 0U;
+    const bool has_constraint = (flags & SGLANG_MODEL_CHAT_FLAG_HAS_CONSTRAINT) != 0U;
+    const bool model_eos = (flags & SGLANG_MODEL_CHAT_FLAG_MODEL_EOS_STOPS) != 0U;
+    const bool has_stops = (flags & SGLANG_MODEL_CHAT_FLAG_HAS_TEXT_STOPS) != 0U;
     const bool forced = tools.forced();
-    if (!forced && (!tool_constraint_applies(tools) || req.has_media != 0 ||
-                    req.has_constraint != 0 || !parser_enabled))
+    if (!forced &&
+        (!tool_constraint_applies(tools) || has_media || has_constraint || !parser_enabled))
         return;
-    if (req.has_media != 0)
+    if (has_media)
         throw std::invalid_argument(
             "Decoded media chat does not support tool_choice required or a named tool");
-    if (req.has_constraint != 0)
+    if (has_constraint)
         throw std::invalid_argument(
             "tool_choice 'required' or a named tool cannot be combined with "
             "response_format, regex, or ebnf: the tool-call constraint and the output "
@@ -150,317 +130,184 @@ void check_tool_constraint(const SglangModelOutputRequestV1& req, const ChatTool
             "tool_choice 'required' or a named tool needs --tool-call-parser qwen3_coder");
     const std::string subj =
         forced ? "tool_choice 'required' or a named tool" : "A strict tool with tool_choice auto";
-    if (req.model_eos_stops == 0)
+    if (!model_eos)
         throw std::invalid_argument(
             subj + " requires model EOS stops without ignore_eos or stop_token_ids overrides");
-    if (req.has_text_stops != 0)
+    if (has_stops)
         throw std::invalid_argument(subj + " cannot be combined with text stops");
 }
 
-ChatOutputSink output_sink(SglangModelEventSinkV1 sink, void* ctx) {
+int32_t map_tok_status(int32_t rc, SglangErrorV1* err) noexcept {
+    if (rc == SGLANG_TOKENIZER_OK)
+        return SGLANG_MODEL_V2_OK;
+    if (rc == SGLANG_TOKENIZER_CANCELLED)
+        return delivery(1, err);
+    if (rc == SGLANG_TOKENIZER_LENGTH)
+        return SGLANG_MODEL_V2_LENGTH;
+    if (rc == SGLANG_TOKENIZER_INVALID)
+        return SGLANG_MODEL_V2_INVALID;
+    return SGLANG_MODEL_V2_ERROR;
+}
+
+ChatOutputSink event_sink(SglangModelEventSinkV2 sink, void* ctx) {
     return [sink, ctx](const ChatOutputEvent& e) {
-        const SglangModelEventV1 r{
+        const SglangModelEventV2 ev{
             static_cast<int32_t>(e.kind),
             bytes(e.text),
             e.index,
             bytes(e.name),
         };
-        return sink(ctx, &r) == 0;
+        return sink(ctx, &ev) == 0;
     };
 }
 
-struct TokenSinkBridge {
-    SglangModelTokenSinkV1 sink = nullptr;
-    void* out = nullptr;
-    int last_rc = 0;
-    int emit(SglangTokenSpanV2 tokens) {
-        return last_rc = sink(out, {tokens.data, tokens.size});
+int32_t op_render(const State& st, const SglangModelChatOpV2& req, SglangModelChatSinkV2 sink,
+                  void* sink_ctx, SglangModelChatResultV2* out, SglangErrorV1* err) {
+    if (req.mode < SGLANG_MODEL_CHAT_TEMPLATE_V2 || req.mode > SGLANG_MODEL_CHAT_OPENAI_RAW_V2)
+        throw std::invalid_argument("Invalid model chat input");
+    const auto chat = chat_object(req.primary);
+    const auto& fmt = st.chat_template();
+    const auto kind = static_cast<ChatInput>(req.mode);
+    const auto sel = (req.flags & SGLANG_MODEL_CHAT_FLAG_HAS_TOOLS) != 0U
+                         ? read_tools(req.tools)
+                         : select_qwen_chat_tools(chat);
+    size_t ret = 0;
+    size_t* ret_ptr = (req.flags & SGLANG_MODEL_CHAT_FLAG_WITH_RETENTION) != 0U && out != nullptr
+                          ? &ret
+                          : nullptr;
+    if (kind != ChatInput::openai && kind != ChatInput::openai_raw) {
+        const auto rendered = fmt.render(chat, kind, sel, nullptr, ret_ptr);
+        if (ret_ptr != nullptr)
+            out->retention_end = ret;
+        return delivery(
+            sink(sink_ctx, SGLANG_MODEL_CHANNEL_TEXT, bytes(rendered), nullptr, 0, nullptr), err);
     }
-};
-
-int on_tokens_v2(void* ctx, SglangTokenSpanV2 tokens) {
-    return static_cast<TokenSinkBridge*>(ctx)->emit(tokens);
-}
-
-struct MediaSinkBridge {
-    SglangModelPreparedMediaSinkV1 sink = nullptr;
-    void* out = nullptr;
-    int last_rc = 0;
-    int emit(const SglangMediaPartV2* part) {
-        std::vector<SglangModelTokensV1> times;
-        times.reserve(part->video_timestamp_count);
-        for (std::size_t i = 0; i < part->video_timestamp_count; ++i)
-            times.push_back({part->video_timestamps[i].data, part->video_timestamps[i].size});
-        const SglangModelMediaPartV1 out_part{
-            part->kind,   part->temporal_pairs, part->patch_height, part->patch_width,
-            times.data(), times.size(),         part->patches,      part->patch_count,
-        };
-        return last_rc = sink(out, &out_part);
+    std::vector<std::size_t> bounds;
+    const auto rendered = fmt.render(chat, kind, sel, &bounds, ret_ptr);
+    if (ret_ptr != nullptr)
+        out->retention_end = ret;
+    std::string_view rem(rendered);
+    std::size_t off = 0;
+    for (const std::size_t b : bounds) {
+        if (sink(sink_ctx, SGLANG_MODEL_CHANNEL_TEXT, bytes(rem.substr(0, b - off)), nullptr, 0,
+                 nullptr) != 0)
+            return delivery(1, err);
+        rem.remove_prefix(b - off);
+        off = b;
     }
-};
-
-int on_media_v2(void* ctx, const SglangMediaPartV2* part) {
-    return static_cast<MediaSinkBridge*>(ctx)->emit(part);
+    return delivery(sink(sink_ctx, SGLANG_MODEL_CHANNEL_TEXT, bytes(rem), nullptr, 0, nullptr),
+                    err);
 }
 
-int map_tok_status(int32_t rc, SglangErrorV1* err) noexcept {
-    if (rc == SGLANG_TOKENIZER_OK)
-        return SGLANG_MODEL_OK;
-    if (rc == SGLANG_TOKENIZER_CANCELLED)
-        return delivery(1, err);
-    if (rc == SGLANG_TOKENIZER_LENGTH)
-        return SGLANG_MODEL_LENGTH;
-    if (rc == SGLANG_TOKENIZER_INVALID)
-        return SGLANG_MODEL_INVALID;
-    return SGLANG_MODEL_ERROR;
-}
-
-int encode(void* inst, SglangStringV1 text, size_t limit, int32_t split,
-           SglangModelTokenSinkV1 sink, void* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        const auto& st = *static_cast<const State*>(inst);
-        TokenSinkBridge bridge{sink, out};
-        const uint32_t flags = split != 0 ? SGLANG_TOKENIZE_SPLIT_SPECIAL : SGLANG_TOKENIZE_NONE;
-        return map_tok_status(st.tokenizer_api().encode(st.tokenizer_handle(), flags, text, limit,
-                                                        nullptr, 0, on_tokens_v2, &bridge, err),
-                              err);
-    });
-}
-
-int matching_pieces(void* inst, SglangStringV1 text, SglangModelTokenSinkV1 sink, void* out,
-                    SglangErrorV1* err) {
-    return guard(err, [&] {
-        const auto& st = *static_cast<const State*>(inst);
-        TokenSinkBridge bridge{sink, out};
-        return map_tok_status(st.tokenizer_api().encode(st.tokenizer_handle(),
-                                                        SGLANG_TOKENIZE_MATCHING_PIECES, text,
-                                                        std::numeric_limits<size_t>::max(), nullptr,
-                                                        0, on_tokens_v2, &bridge, err),
-                              err);
-    });
-}
-
-int token_piece(void* i, int32_t tok, int32_t skip, SglangStringV1* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        const auto& st = *static_cast<const State*>(i);
-        return map_tok_status(
-            st.tokenizer_api().decode_piece(st.tokenizer_handle(), tok, skip, out, err), err);
-    });
-}
-
-int normalize_chat([[maybe_unused]] const void* unused, SglangStringV1 text,
-                   SglangModelByteSinkV1 sink, void* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        auto chat = chat_object(text);
-        normalize_template_options(chat);
-        return delivery(sink(out, bytes(model_wire_json(std::move(chat)))), err);
-    });
-}
-
-int select_chat_tools([[maybe_unused]] const void* unused, SglangStringV1 text,
-                      SglangModelToolsSinkV1 sink, void* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        std::string storage;
-        const auto r = tool_view(select_qwen_chat_tools(chat_object(text)), storage);
-        return delivery(sink(out, &r), err);
-    });
-}
-
-int render_chat_with_retention(void* inst, SglangStringV1 text, int32_t input,
-                               const SglangModelToolsV1* tools, SglangModelByteSinkV1 sink,
-                               void* out, size_t* ret, SglangErrorV1* err) {
-    return guard(err, [&] {
-        if (input < SGLANG_MODEL_CHAT_TEMPLATE || input > SGLANG_MODEL_CHAT_OPENAI_RAW)
-            throw std::invalid_argument("Invalid model chat input");
-        const auto chat = chat_object(text);
-        const auto& fmt = static_cast<State*>(inst)->chat_template();
-        const auto kind = static_cast<ChatInput>(input);
-        const auto sel = tools == nullptr ? select_qwen_chat_tools(chat) : read_tools(*tools);
-        if (kind != ChatInput::openai && kind != ChatInput::openai_raw)
-            return delivery(sink(out, bytes(fmt.render(chat, kind, sel, nullptr, ret))), err);
-        std::vector<std::size_t> bounds;
-        const auto rendered = fmt.render(chat, kind, sel, &bounds, ret);
-        std::string_view rem(rendered);
-        std::size_t off = 0;
-        for (const std::size_t b : bounds) {
-            if (sink(out, bytes(rem.substr(0, b - off))) != 0)
-                return delivery(1, err);
-            rem.remove_prefix(b - off);
-            off = b;
-        }
-        return delivery(sink(out, bytes(rem)), err);
-    });
-}
-
-int prepare_output(void* inst, const SglangModelOutputRequestV1* req, SglangModelOutputSinkV1 sink,
-                   void* ctx, SglangModelConstraintV1** constraint, SglangErrorV1* err) {
-    *constraint = nullptr;
-    return guard(err, [&] {
-        auto& st = *static_cast<State*>(inst);
-        const auto chat = chat_object(req->chat);
-        const bool sep = chat_flag(chat, "separate_reasoning");
-        const bool stream = chat_flag(chat, "stream_reasoning");
-        const auto tools = read_tools(req->tools);
-        check_tool_constraint(*req, tools, st.config.tool_calls);
-        SglangModelOutputOptionsV1 opt{};
-        std::string storage;
-        std::unique_ptr<SglangModelConstraintV1, decltype(&release_constraint)> compiled(
-            nullptr, release_constraint);
-        if (req->has_media == 0 && req->has_constraint == 0) {
-            opt.separate_reasoning = static_cast<int32_t>(st.config.reasoning && sep);
-            opt.stream_reasoning = static_cast<int32_t>(stream);
-            opt.prompt_has_open_think = static_cast<int32_t>(
-                view(req->prompt).ends_with("<|im_start|>assistant\n<think>\n"));
-            if (st.config.tool_calls) {
-                ChatOutputOptions schemas;
-                read_chat_tools(schemas, tools.tools);
-                opt.tools = tool_view(tools, storage);
-                if (tool_constraint_applies(tools)) {
-                    compiled.reset(&(new OwnedConstraint(st.tool_constraints.compile(
-                                         st.tokenizer_api(), st.tokenizer_handle(), tools,
-                                         opt.prompt_has_open_think != 0)))
-                                        ->handle);
-                    opt.complete_truncated_calls = 1;
-                }
+int32_t op_prepare_output(State& st, const SglangModelChatOpV2& req, SglangModelChatSinkV2 sink,
+                          void* sink_ctx, SglangModelChatResultV2* out, SglangErrorV1* err) {
+    if (out == nullptr)
+        throw std::invalid_argument("Missing prepare_output result");
+    *out = {};
+    const auto chat = chat_object(req.primary);
+    const bool sep = chat_flag(chat, "separate_reasoning");
+    const bool stream = chat_flag(chat, "stream_reasoning");
+    const auto tools = read_tools(req.tools);
+    check_tool_constraint(req.flags, tools, st.config.tool_calls);
+    const bool has_media = (req.flags & SGLANG_MODEL_CHAT_FLAG_HAS_MEDIA) != 0U;
+    const bool has_constraint = (req.flags & SGLANG_MODEL_CHAT_FLAG_HAS_CONSTRAINT) != 0U;
+    std::string tools_json;
+    if (!has_media && !has_constraint) {
+        auto& opt = out->output_options;
+        opt.separate_reasoning = static_cast<int32_t>(st.config.reasoning && sep);
+        opt.stream_reasoning = static_cast<int32_t>(stream);
+        opt.prompt_has_open_think =
+            static_cast<int32_t>(view(req.secondary).ends_with("<|im_start|>assistant\n<think>\n"));
+        if (st.config.tool_calls) {
+            ChatOutputOptions schemas;
+            read_chat_tools(schemas, tools.tools);
+            tools_json = model_wire_json(tools.tools);
+            opt.tools = {
+                {},
+                static_cast<int32_t>(tools.choice),
+                static_cast<int32_t>(tools.parallel),
+                static_cast<int32_t>(tools.strict),
+            };
+            if (tool_constraint_applies(tools)) {
+                auto compiled =
+                    st.tool_constraints.compile(st.tokenizer_api(), st.tokenizer_handle(), tools,
+                                                opt.prompt_has_open_think != 0);
+                out->constraint =
+                    wrap_constraint(std::move(compiled), st.owner, out->constraint_info);
+                opt.complete_truncated_calls = 1;
             }
         }
-        const int r = delivery(sink(ctx, &opt), err);
-        if (r == SGLANG_MODEL_OK)
-            *constraint = compiled.release();
-        return r;
-    });
-}
-
-int parser_create([[maybe_unused]] const void* unused, const SglangModelOutputOptionsV1* req,
-                  SglangModelParserV1** out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        const auto tools = read_tools(req->tools);
-        ChatOutputOptions opt{
-            req->separate_reasoning != 0,
-            req->stream_reasoning != 0,
-            req->prompt_has_open_think != 0,
-            req->complete_truncated_calls != 0,
-            tools.parallel && tools.choice != ChatToolChoice::named,
-            {},
-        };
-        read_chat_tools(opt, tools.tools);
-        *out = new SglangModelParserV1(std::move(opt));
-        return SGLANG_MODEL_OK;
-    });
-}
-
-int parser_finish(SglangModelParserV1* p, int32_t end, SglangModelEventSinkV1 sink, void* ctx,
-                  SglangErrorV1* err) {
-    return guard(err, [&] {
-        if (end < SGLANG_MODEL_PARSER_STOP || end > SGLANG_MODEL_PARSER_CANCEL)
-            throw std::invalid_argument("Invalid chat termination reason");
-        return delivery(
-            static_cast<int>(!p->parser.finish(static_cast<ChatEnd>(end), output_sink(sink, ctx))),
-            err);
-    });
-}
-
-int separate_reasoning([[maybe_unused]] const void* unused, SglangStringV1 text,
-                       SglangStringV1 name, const SglangModelReasoningSinksV1* sinks,
-                       SglangErrorV1* err) {
-    return guard(err, [&] {
-        const auto parsed =
-            separate_qwen_reasoning({.text = view(text), .parser_name = view(name)});
-        if (!parsed)
-            return status(err, SGLANG_MODEL_INVALID, {});
-        const int r = sinks->reasoning(sinks->context, bytes(parsed->reasoning));
-        return delivery(r == 0 ? sinks->content(sinks->context, bytes(parsed->text)) : r, err);
-    });
-}
-
-int parse_tool_calls([[maybe_unused]] const void* unused, const SglangModelToolParseV1* req,
-                     SglangModelEventSinkV1 sink, void* ctx, SglangErrorV1* err) {
-    return guard(err, [&] {
-        json::Value schemas;
-        if (req->tools.size != 0) {
-            schemas = json::parse(view(req->tools), python_request_json);
-            if (schemas.array() == nullptr)
-                throw std::invalid_argument("Expected a list of chat tools");
+    }
+    if (!tools_json.empty() && sink != nullptr) {
+        if (sink(sink_ctx, SGLANG_MODEL_CHANNEL_TOOLS, bytes(tools_json), nullptr, 0, nullptr) !=
+            0) {
+            qwen_constraint_release(out->constraint);
+            out->constraint = nullptr;
+            return delivery(1, err);
         }
-        const auto parsed = parse_qwen_tool_calls(view(req->text), schemas.array(),
-                                                  view(req->parser), output_sink(sink, ctx));
-        return parsed ? delivery(static_cast<int>(!*parsed), err)
-                      : status(err, SGLANG_MODEL_INVALID, {});
-    });
+    }
+    return SGLANG_MODEL_V2_OK;
 }
 
-int compile_constraint(void* inst, int32_t kind, SglangStringV1 src, SglangModelConstraintV1** out,
-                       SglangErrorV1* err) {
-    return guard(err, [&] {
-        const auto& st = *static_cast<const State*>(inst);
-        const auto& api = st.tokenizer_api();
-        int32_t k = SGLANG_CONSTRAINT_EBNF;
-        if (kind == SGLANG_MODEL_EBNF)
-            k = SGLANG_CONSTRAINT_EBNF;
-        else if (kind == SGLANG_MODEL_REGEX)
-            k = SGLANG_CONSTRAINT_REGEX;
-        else if (kind == SGLANG_MODEL_JSON_SCHEMA)
-            k = SGLANG_CONSTRAINT_JSON_SCHEMA;
-        else
-            throw std::invalid_argument("Invalid model constraint kind");
-        SglangConstraintHandleV2* h = nullptr;
-        SglangConstraintInfoV2 info{};
-        const int32_t rc = api.constraint_compile(st.tokenizer_handle(), k, src, &h, &info, err);
-        if (rc != SGLANG_TOKENIZER_OK)
-            return map_tok_status(rc, err);
-        auto c = std::make_shared<const TokenConstraint>(&api, h, info);
-        *out = &(new OwnedConstraint(std::move(c)))->handle;
-        return SGLANG_MODEL_OK;
-    });
+int32_t op_compile_constraint(const State& st, const SglangModelChatOpV2& req,
+                              SglangModelChatResultV2* out, SglangErrorV1* err) {
+    if (out == nullptr)
+        throw std::invalid_argument("Missing compile_constraint result");
+    *out = {};
+    if (req.mode != SGLANG_CONSTRAINT_EBNF && req.mode != SGLANG_CONSTRAINT_REGEX &&
+        req.mode != SGLANG_CONSTRAINT_JSON_SCHEMA)
+        throw std::invalid_argument("Invalid model constraint kind");
+    const auto& api = st.tokenizer_api();
+    SglangConstraintHandleV2* h = nullptr;
+    SglangConstraintInfoV2 info{};
+    const int32_t rc =
+        api.constraint_compile(st.tokenizer_handle(), req.mode, req.primary, &h, &info, err);
+    if (rc != SGLANG_TOKENIZER_OK)
+        return map_tok_status(rc, err);
+    auto c = std::make_shared<const TokenConstraint>(&api, h, info);
+    out->constraint = wrap_constraint(std::move(c), st.owner, out->constraint_info);
+    return SGLANG_MODEL_V2_OK;
 }
 
-int prepare_rgb(void* inst, const SglangModelRgbV1* in, SglangModelPreparedMediaSinkV1 sink,
-                void* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        const auto& st = *static_cast<const State*>(inst);
-        const SglangMediaRgbV2 rgb{
-            in->kind,        in->height,
-            in->width,       in->pixels,
-            in->pixel_bytes, in->source_frame_count,
-            in->source_fps,  {in->source_indices.data, in->source_indices.size},
-        };
-        MediaSinkBridge bridge{sink, out};
-        return map_tok_status(st.tokenizer_api().preprocess_media(st.tokenizer_handle(), &rgb,
-                                                                  on_media_v2, &bridge, err),
-                              err);
-    });
+struct PrepRgbBridge {
+    SglangModelMediaPrepSinkV2 sink = nullptr;
+    void* ctx = nullptr;
+    int emit(const SglangMediaPartV2* part) const {
+        return sink(ctx, part, {}, nullptr);
+    }
+};
+
+int on_prep_rgb(void* ctx, const SglangMediaPartV2* part) {
+    return static_cast<PrepRgbBridge*>(ctx)->emit(part);
 }
 
-int expand_media([[maybe_unused]] const void* unused, SglangModelTokensV1 prompt,
-                 const SglangModelMediaPartV1* media, size_t n, SglangModelTokenSinkV1 sink,
-                 void* out, SglangErrorV1* err) {
-    return guard(err, [&] {
-        std::vector<DecoderMediaLayout> layouts;
-        layouts.reserve(n);
-        for (const auto& part : std::span(media, n))
-            layouts.push_back(media_layout(part));
-        const auto exp =
-            prepare_multimodal_prompt({prompt.data, prompt.data + prompt.size}, layouts);
-        return delivery(sink(out, {exp.token_ids.data(), exp.token_ids.size()}), err);
-    });
+void append_kv_str(std::string& out, bool& first, const char* k, std::string_view v) {
+    if (!first)
+        out += ',';
+    first = false;
+    json::append_quoted(out, k);
+    out += ':';
+    json::append_quoted(out, v);
 }
 }
 
-State::State(Settings s, RuntimeCalls calls)
-    : config(std::move(s)), runtime(calls), profile(make_profile(config)) {
+State::State(Settings s, SglangCapabilityV1 tokenizer_cap, const void* owner_ptr)
+    : config(std::move(s)), tokenizer(tokenizer_cap), owner(owner_ptr),
+      profile(make_profile(config)) {
 }
 
 State::~State() {
-    if (tok_handle != nullptr && runtime.tokenizer.api != nullptr)
-        static_cast<const SglangTokenizerV2*>(runtime.tokenizer.api)->close(tok_handle);
+    if (tok_handle != nullptr && tokenizer.api != nullptr)
+        static_cast<const SglangTokenizerV2*>(tokenizer.api)->close(tok_handle);
 }
 
-std::unique_ptr<State> create_model(Settings c, RuntimeCalls r) {
-    return std::make_unique<State>(std::move(c), r);
+std::unique_ptr<State> create_model(Settings c, SglangCapabilityV1 tokenizer_cap,
+                                    const void* owner_ptr) {
+    return std::make_unique<State>(std::move(c), tokenizer_cap, owner_ptr);
 }
 
 const SglangTokenizerV2& State::tokenizer_api() const {
-    const auto* api = static_cast<const SglangTokenizerV2*>(runtime.tokenizer.api);
+    const auto* api = static_cast<const SglangTokenizerV2*>(tokenizer.api);
     if (api == nullptr || api->struct_size < sizeof(SglangTokenizerV2))
         throw std::runtime_error("Tokenizer capability is unavailable");
     return *api;
@@ -471,8 +318,8 @@ SglangTokenizerHandleV2* State::tokenizer_handle() const {
         const auto& api = tokenizer_api();
         const auto path = (config.checkpoint / model::qwen_tokenizer_file).native();
         SglangErrorV1 err{};
-        if (api.open(runtime.tokenizer.context, bytes(path), SGLANG_TOKENIZER_PROFILE_QWEN,
-                     &tok_handle, &err) != SGLANG_TOKENIZER_OK ||
+        if (api.open(tokenizer.context, bytes(path), SGLANG_TOKENIZER_PROFILE_QWEN, &tok_handle,
+                     &err) != SGLANG_TOKENIZER_OK ||
             tok_handle == nullptr)
             throw std::runtime_error(err.message[0] != '\0' ? err.message
                                                             : "Cannot open Qwen tokenizer");
@@ -503,6 +350,22 @@ const std::string& State::generation_config() const {
     return config_json;
 }
 
+std::string State::profile_json() const {
+    std::string out = "{";
+    bool first = true;
+    append_kv_str(out, first, "checkpoint", config.checkpoint.native());
+    append_kv_str(out, first, "served_name", model::qwen_served_name);
+    append_kv_str(out, first, "model_type", decoder::QwenTextModel::model_type);
+    append_kv_str(out, first, "architecture", decoder::QwenTextModel::architecture);
+    append_kv_str(out, first, "reasoning_parser", qwen_reasoning_parser);
+    append_kv_str(out, first, "tool_call_parser", qwen_tool_call_parser);
+    append_kv_str(out, first, "load_format", "safetensors");
+    append_kv_str(out, first, "weight_version", "default");
+    append_kv_str(out, first, "accelerator", config.accelerator);
+    out += '}';
+    return out;
+}
+
 std::string_view view(SglangStringV1 v) noexcept {
     return v.size == 0 ? std::string_view{} : std::string_view(v.data, v.size);
 }
@@ -511,38 +374,39 @@ SglangStringV1 bytes(std::string_view v) noexcept {
     return {v.data(), v.size()};
 }
 
-int status(SglangErrorV1* e, int code, std::string_view msg) noexcept {
-    if (e != nullptr) {
-        const auto n = std::min(msg.size(), sizeof(e->message) - 1);
+int32_t status(SglangErrorV1* error, int32_t code, std::string_view message) noexcept {
+    if (error != nullptr) {
+        const auto n = std::min(message.size(), sizeof(error->message) - 1);
         if (n != 0)
-            std::memcpy(e->message, msg.data(), n);
-        e->message[n] = '\0';
+            std::memcpy(error->message, message.data(), n);
+        error->message[n] = '\0';
     }
     return code;
 }
 
-int current_exception(SglangErrorV1* e) noexcept {
+int32_t current_exception(SglangErrorV1* e) noexcept {
     try {
         throw;
     } catch (const std::length_error& x) {
-        return status(e, SGLANG_MODEL_LENGTH, x.what());
+        return status(e, SGLANG_MODEL_V2_LENGTH, x.what());
     } catch (const std::invalid_argument& x) {
-        return status(e, SGLANG_MODEL_INVALID, x.what());
+        return status(e, SGLANG_MODEL_V2_INVALID, x.what());
     } catch (const json::ParseError& x) {
-        return status(e, SGLANG_MODEL_INVALID, x.what());
+        return status(e, SGLANG_MODEL_V2_INVALID, x.what());
     } catch (const std::exception& x) {
-        return status(e, SGLANG_MODEL_ERROR, x.what());
+        return status(e, SGLANG_MODEL_V2_ERROR, x.what());
     } catch (...) {
-        return status(e, SGLANG_MODEL_ERROR, "Unknown model error");
+        return status(e, SGLANG_MODEL_V2_ERROR, "Unknown model error");
     }
 }
 
-int delivery(int r, SglangErrorV1* e) noexcept {
-    return r == 0 ? SGLANG_MODEL_OK : status(e, SGLANG_MODEL_CANCELLED, "Model output rejected");
+int32_t delivery(int r, SglangErrorV1* e) noexcept {
+    return r == 0 ? SGLANG_MODEL_V2_OK
+                  : status(e, SGLANG_MODEL_V2_CANCELLED, "Model output rejected");
 }
 
-DecoderMediaLayout media_layout(const SglangModelMediaPartV1& part) {
-    if (part.kind != SGLANG_MODEL_IMAGE && part.kind != SGLANG_MODEL_VIDEO)
+DecoderMediaLayout media_layout(const SglangMediaPartV2& part) {
+    if (part.kind != SGLANG_MEDIA_KIND_IMAGE && part.kind != SGLANG_MEDIA_KIND_VIDEO)
         throw std::invalid_argument("Invalid media kind");
     DecoderMediaLayout out{
         static_cast<DecoderMediaKind>(part.kind),
@@ -557,93 +421,197 @@ DecoderMediaLayout media_layout(const SglangModelMediaPartV1& part) {
     return out;
 }
 
-const SglangModelV1& model_api() noexcept {
-    static constexpr SglangModelV1 api{
-        sizeof(SglangModelV1),
-        [](void* i) -> const SglangModelProfileV1* { return &static_cast<State*>(i)->profile; },
-        [](void* i, SglangModelByteSinkV1 sink, void* out, SglangErrorV1* err) {
-            return guard(err, [&] {
-                return delivery(sink(out, bytes(static_cast<State*>(i)->generation_config())), err);
-            });
-        },
-        encode,
-        token_piece,
-        matching_pieces,
-        normalize_chat,
-        []([[maybe_unused]] const void* unused, SglangStringV1 k) {
-            return static_cast<int>(is_template_option(view(k)));
-        },
-        select_chat_tools,
-        [](void* i, SglangStringV1 t, int32_t in, const SglangModelToolsV1* tools,
-           SglangModelByteSinkV1 sink, void* out, SglangErrorV1* err) {
-            return render_chat_with_retention(i, t, in, tools, sink, out, nullptr, err);
-        },
-        prepare_output,
-        parser_create,
-        [](SglangModelParserV1* p, SglangStringV1 t, SglangModelEventSinkV1 sink, void* ctx,
-           SglangErrorV1* err) {
-            return guard(err, [&] {
-                return delivery(static_cast<int>(!p->parser.push(view(t), output_sink(sink, ctx))),
-                                err);
-            });
-        },
-        parser_finish,
-        [](const SglangModelParserV1* p) { return p->parser.calls(); },
-        [](SglangModelParserV1* p) {
-            if (p != nullptr) {
-                p->options = {};
-                delete p;
+int32_t qwen_tokenize(State& st, SglangStringV1 text, size_t max_tokens, uint32_t flags,
+                      const SglangTokenLiteralV2* literals, size_t literal_count,
+                      SglangTokenSinkV2 sink, void* sink_ctx, SglangErrorV1* err) {
+    return guard(err, [&] {
+        const size_t lim = max_tokens == 0 && (flags & SGLANG_TOKENIZE_MATCHING_PIECES) != 0U
+                               ? std::numeric_limits<size_t>::max()
+                               : max_tokens;
+        return map_tok_status(st.tokenizer_api().encode(st.tokenizer_handle(), flags, text, lim,
+                                                        literals, literal_count, sink, sink_ctx,
+                                                        err),
+                              err);
+    });
+}
+
+int32_t qwen_detokenize_piece(State& st, int32_t token_id, int32_t skip_special,
+                              SglangStringV1* out, SglangErrorV1* err) {
+    return guard(err, [&] {
+        return map_tok_status(st.tokenizer_api().decode_piece(st.tokenizer_handle(), token_id,
+                                                              skip_special, out, err),
+                              err);
+    });
+}
+
+int32_t qwen_chat_op(State& st, int32_t op, const SglangModelChatOpV2* req,
+                     SglangModelChatSinkV2 sink, void* sink_ctx, SglangModelChatResultV2* out,
+                     SglangErrorV1* err) {
+    if (req == nullptr)
+        return status(err, SGLANG_MODEL_V2_INVALID, "Missing chat operation request");
+    return guard(err, [&] {
+        switch (op) {
+        case SGLANG_MODEL_CHAT_OP_NORMALIZE: {
+            auto chat = chat_object(req->primary);
+            normalize_template_options(chat);
+            const auto norm = model_wire_json(std::move(chat));
+            return delivery(
+                sink(sink_ctx, SGLANG_MODEL_CHANNEL_TEXT, bytes(norm), nullptr, 0, nullptr), err);
+        }
+        case SGLANG_MODEL_CHAT_OP_IS_TEMPLATE_OPTION:
+            if (out != nullptr)
+                out->flag = static_cast<int32_t>(is_template_option(view(req->primary)));
+            return SGLANG_MODEL_V2_OK;
+        case SGLANG_MODEL_CHAT_OP_SELECT_TOOLS: {
+            const auto sel = select_qwen_chat_tools(chat_object(req->primary));
+            if (out != nullptr)
+                out->output_options.tools = {
+                    {},
+                    static_cast<int32_t>(sel.choice),
+                    static_cast<int32_t>(sel.parallel),
+                    static_cast<int32_t>(sel.strict),
+                };
+            const auto tj = model_wire_json(sel.tools);
+            return delivery(
+                sink(sink_ctx, SGLANG_MODEL_CHANNEL_TOOLS, bytes(tj), nullptr, 0, nullptr), err);
+        }
+        case SGLANG_MODEL_CHAT_OP_RENDER:
+            return op_render(st, *req, sink, sink_ctx, out, err);
+        case SGLANG_MODEL_CHAT_OP_PREPARE_OUTPUT:
+            return op_prepare_output(st, *req, sink, sink_ctx, out, err);
+        case SGLANG_MODEL_CHAT_OP_SEPARATE_REASONING: {
+            const auto parsed = separate_qwen_reasoning(
+                {.text = view(req->primary), .parser_name = view(req->secondary)});
+            if (!parsed)
+                return status(err, SGLANG_MODEL_V2_INVALID, {});
+            const int r1 = sink(sink_ctx, SGLANG_MODEL_CHANNEL_REASONING, bytes(parsed->reasoning),
+                                nullptr, 0, nullptr);
+            return delivery(r1 == 0 ? sink(sink_ctx, SGLANG_MODEL_CHANNEL_CONTENT,
+                                           bytes(parsed->text), nullptr, 0, nullptr)
+                                    : r1,
+                            err);
+        }
+        case SGLANG_MODEL_CHAT_OP_PARSE_TOOL_CALLS: {
+            json::Value schemas;
+            if (req->tools.tools_json.size != 0) {
+                schemas = json::parse(view(req->tools.tools_json), python_request_json);
+                if (schemas.array() == nullptr)
+                    throw std::invalid_argument("Expected a list of chat tools");
             }
-        },
-        separate_reasoning,
-        parse_tool_calls,
-        compile_constraint,
-        [](const SglangModelConstraintV1* c) { return owned_constraint(c).minimum_tokens(); },
-        [](const SglangModelConstraintV1* c) { return bytes(owned_constraint(c).budget_error()); },
-        [](SglangModelConstraintV1* c) {
-            if (c != nullptr)
-                c->borrow = nullptr;
-            release_constraint(c);
-        },
-        prepare_rgb,
-        expand_media,
-        [](void* i, const SglangModelMediaPartV1* m, size_t n, int (*canc)(void*), void* ctx,
-           SglangModelMediaV1** out, SglangErrorV1* err) {
-            const auto& rt = static_cast<State*>(i)->runtime;
-            return rt.encode_media != nullptr
-                       ? rt.encode_media(rt.context, m, n, canc, ctx, out, err)
-                       : status(err, SGLANG_MODEL_ERROR, "Model vision encoder is unavailable");
-        },
-        [](const SglangModelMediaV1* m) { return m->count(m); },
-        [](const SglangModelMediaV1* m, size_t i) { return m->info(m, i); },
-        [](SglangModelMediaV1* m) {
-            if (m != nullptr)
-                m->release(m);
-        },
-        [](void* i, const SglangPluginArgsV1* args, SglangErrorV1* err) {
-            const auto& rt = static_cast<State*>(i)->runtime;
-            return rt.run_generate != nullptr
-                       ? rt.run_generate(rt.context, args, err)
-                       : status(err, SGLANG_MODEL_ERROR, "Model generation is unavailable");
-        },
-        [](const void* i) {
-            const void* id = static_cast<const State*>(i)->runtime.identity;
-            return id != nullptr ? id : i;
-        },
-        [](const void* i) -> int32_t {
-            return static_cast<const State*>(i)->config.text_chat_reasoning;
-        },
-        render_chat_with_retention,
-        nullptr,
-        nullptr,
-    };
-    return api;
+            const auto cb = [sink, sink_ctx](const ChatOutputEvent& e) {
+                const SglangModelEventV2 ev{
+                    static_cast<int32_t>(e.kind),
+                    bytes(e.text),
+                    e.index,
+                    bytes(e.name),
+                };
+                return sink(sink_ctx, SGLANG_MODEL_CHANNEL_EVENT, {}, nullptr, 0, &ev) == 0;
+            };
+            const auto parsed = parse_qwen_tool_calls(view(req->primary), schemas.array(),
+                                                      view(req->secondary), cb);
+            return parsed ? delivery(static_cast<int>(!*parsed), err)
+                          : status(err, SGLANG_MODEL_V2_INVALID, {});
+        }
+        case SGLANG_MODEL_CHAT_OP_COMPILE_CONSTRAINT:
+            return op_compile_constraint(st, *req, out, err);
+        default:
+            return status(err, SGLANG_MODEL_V2_INVALID, "Unknown chat operation");
+        }
+    });
+}
+
+void qwen_constraint_release(SglangConstraintHandleV2* constraint) noexcept {
+    if (constraint == nullptr)
+        return;
+    delete reinterpret_cast<OwnedConstraint*>(constraint);
+}
+
+int32_t qwen_parser_create(const SglangModelOutputOptionsV2* options, SglangModelParserV2** out,
+                           SglangErrorV1* err) {
+    return guard(err, [&] {
+        const auto tools = read_tools(options->tools);
+        ChatOutputOptions opt{
+            options->separate_reasoning != 0,
+            options->stream_reasoning != 0,
+            options->prompt_has_open_think != 0,
+            options->complete_truncated_calls != 0,
+            tools.parallel && tools.choice != ChatToolChoice::named,
+            {},
+        };
+        read_chat_tools(opt, tools.tools);
+        *out = new SglangModelParserV2(std::move(opt));
+        return SGLANG_MODEL_V2_OK;
+    });
+}
+
+int32_t qwen_parser_push(SglangModelParserV2* p, SglangStringV1 chunk, int32_t finish_mode,
+                         SglangModelEventSinkV2 sink, void* sink_ctx, size_t* calls_out,
+                         SglangErrorV1* err) {
+    return guard(err, [&] {
+        bool ok = false;
+        if (finish_mode == SGLANG_MODEL_PARSER_PUSH) {
+            ok = p->parser.push(view(chunk), event_sink(sink, sink_ctx));
+        } else {
+            if (finish_mode < SGLANG_MODEL_PARSER_FINISH_STOP ||
+                finish_mode > SGLANG_MODEL_PARSER_FINISH_CANCEL)
+                throw std::invalid_argument("Invalid chat termination reason");
+            ok = p->parser.finish(static_cast<ChatEnd>(finish_mode), event_sink(sink, sink_ctx));
+        }
+        if (calls_out != nullptr)
+            *calls_out = p->parser.calls();
+        return delivery(static_cast<int>(!ok), err);
+    });
+}
+
+void qwen_parser_release(SglangModelParserV2* p) noexcept {
+    if (p != nullptr) {
+        p->options.separate_reasoning = false;
+        delete p;
+    }
+}
+
+int32_t qwen_media_prepare(State& st, int32_t op, const SglangModelMediaPrepV2* req,
+                           SglangModelMediaPrepSinkV2 sink, void* sink_ctx, SglangErrorV1* err) {
+    if (req == nullptr || sink == nullptr)
+        return status(err, SGLANG_MODEL_V2_INVALID, "Invalid media_prepare request");
+    return guard(err, [&] {
+        if (op == SGLANG_MODEL_MEDIA_OP_PREPARE_RGB) {
+            if (req->rgb == nullptr)
+                throw std::invalid_argument("Missing RGB image input");
+            PrepRgbBridge bridge{sink, sink_ctx};
+            return map_tok_status(st.tokenizer_api().preprocess_media(
+                                      st.tokenizer_handle(), req->rgb, on_prep_rgb, &bridge, err),
+                                  err);
+        }
+        if (op == SGLANG_MODEL_MEDIA_OP_EXPAND) {
+            std::vector<DecoderMediaLayout> layouts;
+            layouts.reserve(req->part_count);
+            for (const auto& part : std::span(req->parts, req->part_count))
+                layouts.push_back(media_layout(part));
+            const auto exp = prepare_multimodal_prompt(
+                {req->tokens.data, req->tokens.data + req->tokens.size}, layouts);
+            return delivery(
+                sink(sink_ctx, nullptr, {exp.token_ids.data(), exp.token_ids.size()}, nullptr),
+                err);
+        }
+        return status(err, SGLANG_MODEL_V2_INVALID, "Unsupported media_prepare operation");
+    });
 }
 }
 
 namespace sglang {
-namespace {
 
+std::shared_ptr<const TokenConstraint> borrow_qwen_constraint(const SglangConstraintHandleV2* h,
+                                                              const void* owner) {
+    if (h == nullptr)
+        return nullptr;
+    const auto* owned = reinterpret_cast<const model_qwen::OwnedConstraint*>(h);
+    if (owned->magic != model_qwen::kConstraintMagic || owned->owner != owner)
+        throw std::invalid_argument("Model constraint belongs to another instance");
+    return owned->constraint;
+}
+
+namespace {
 constexpr int kContext = decoder::QwenTextModel::max_position_embeddings;
 
 bool valid_tok(int id) {

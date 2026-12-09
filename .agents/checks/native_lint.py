@@ -46,7 +46,7 @@ GQA_DEVICE_SOURCES = {
     "src/text/gqa/device_geometry.cu",
     "src/text/gqa/prefill_common.cu",
 }
-MEDIA_SOURCES = {"media_mp4.cpp", "media_png.cpp"}
+MEDIA_SOURCES = {"mp4.cpp", "png.cpp", "jpeg.cpp"}
 PROBES = ("tools/toolchain-probe.cpp", "tools/toolchain-probe.cu")
 BLOCK_COMMENT = rb"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/"
 INCLUDE_SPACE = rb"(?:[ \t\v\f]|" + BLOCK_COMMENT + rb")*"
@@ -287,9 +287,9 @@ def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
         flags.append("-DSGLANG_MNNVL_AR=1")
     filename = Path(name).name
     if filename == "chat_media.cpp":
-        return flags, [*flags, "-DSGLANG_MEDIA_CODECS"]
+        return flags, [*flags, "-DSGLANG_IMAGE_PNG", "-DSGLANG_IMAGE_JPEG", "-DSGLANG_VIDEO_MP4"]
     if filename in MEDIA_SOURCES:
-        flags.append("-DSGLANG_MEDIA_CODECS")
+        flags.extend(("-DSGLANG_IMAGE_PNG", "-DSGLANG_IMAGE_JPEG", "-DSGLANG_VIDEO_MP4"))
     if name in {"src/media_preprocess.cpp", "src/media_resize.cpp"}:
         flags.append("-ffp-contract=off")
     return (flags,)

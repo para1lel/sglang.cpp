@@ -69,12 +69,6 @@ bool constraint_eos(int token) {
     return token == static_cast<int>(end_of_text) || token == static_cast<int>(end_of_message);
 }
 
-std::shared_ptr<const TokenConstraint> borrow_qwen_constraint(const SglangModelConstraintV1* h) {
-    if (h == nullptr || h->borrow == nullptr)
-        return nullptr;
-    return *static_cast<const std::shared_ptr<const TokenConstraint>*>(h->borrow(h));
-}
-
 void ConstraintCursor::candidates(const TokenConstraint& constraint, int remaining,
                                   bool force_mask) {
     candidates_.clear();

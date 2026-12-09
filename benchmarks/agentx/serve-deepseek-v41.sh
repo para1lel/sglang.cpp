@@ -60,7 +60,8 @@ reserve_devices() {
 validate_native_manifest() {
     jq -e '
         . as $manifest
-        | all(["model-deepseek-v41", "runtime-cuda"][];
+        | all(["model-deepseek-v41", "runtime-cuda", "tokenizer-codec",
+               "inference-engine", "serving-http"][];
               . as $name | any($manifest.plugins[]; .name == $name and (has("args") | not)))
     ' "$1" >/dev/null
 }

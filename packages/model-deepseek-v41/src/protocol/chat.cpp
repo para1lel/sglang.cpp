@@ -102,10 +102,10 @@ bool think_on(const O& c) {
            m == "thinking";
 }
 enum class ToolChoice : int32_t {
-    none = SGLANG_MODEL_TOOLS_NONE,
-    automatic = SGLANG_MODEL_TOOLS_AUTO,
-    required = SGLANG_MODEL_TOOLS_REQUIRED,
-    named = SGLANG_MODEL_TOOLS_NAMED,
+    none = SGLANG_MODEL_TOOLS_NONE_V2,
+    automatic = SGLANG_MODEL_TOOLS_AUTO_V2,
+    required = SGLANG_MODEL_TOOLS_REQUIRED_V2,
+    named = SGLANG_MODEL_TOOLS_NAMED_V2,
 };
 struct ChatTools {
     A tools;
@@ -227,7 +227,7 @@ struct Turn {
 };
 struct Prompt {
     S text;
-    std::vector<SglangModelLiteralV1>* ranges = nullptr;
+    std::vector<SglangTokenLiteralV2>* ranges = nullptr;
     Prompt& operator+=(Sv s) {
         return text += s, *this;
     }
@@ -514,9 +514,9 @@ void append_turn_suffix(Prompt& p, const Turn& t, std::size_t i, bool last, Turn
             (o.th && (!o.drop || static_cast<int>(i) >= o.lu)) ? think_open : think_close;
     }
 }
-S render_body(SglangStringV1 text, int32_t in_kind, const SglangModelToolsV1* tools,
-              std::size_t* ret, std::vector<SglangModelLiteralV1>* lits) {
-    chk(in_kind >= SGLANG_MODEL_CHAT_TEMPLATE && in_kind <= SGLANG_MODEL_CHAT_OPENAI_RAW,
+S render_body(SglangStringV1 text, int32_t in_kind, const SglangModelToolsV2* tools,
+              std::size_t* ret, std::vector<SglangTokenLiteralV2>* lits) {
+    chk(in_kind >= SGLANG_MODEL_CHAT_TEMPLATE_V2 && in_kind <= SGLANG_MODEL_CHAT_OPENAI_RAW_V2,
         "Invalid model chat input");
     if (ret != nullptr)
         *ret = 0;
@@ -527,13 +527,13 @@ S render_body(SglangStringV1 text, int32_t in_kind, const SglangModelToolsV1* to
     V sel(A{});
     if (tools == nullptr)
         sel = V(pick_tools(chat).tools);
-    else if (tools->tools.size != 0)
-        sel = parse_json(view(tools->tools));
+    else if (tools->tools_json.size != 0)
+        sel = parse_json(view(tools->tools_json));
     const auto* defs = sel.array();
     chk(defs != nullptr, "Expected an array of selected function tools");
     const bool th = think_on(chat);
     const int bg = budget(chat);
-    const bool gen = flg(chat, "add_generation_prompt", in_kind != SGLANG_MODEL_CHAT_TEMPLATE);
+    const bool gen = flg(chat, "add_generation_prompt", in_kind != SGLANG_MODEL_CHAT_TEMPLATE_V2);
     const bool cont = flg(chat, "continue_final_message", false);
     auto ts = chat_turns(chat, *defs);
     chk(!cont || (ts.back().role == "assistant" && !flg(chat, "add_generation_prompt", false)),
@@ -561,49 +561,13 @@ S render_body(SglangStringV1 text, int32_t in_kind, const SglangModelToolsV1* to
     }
     return std::move(p.text);
 }
-constexpr auto guard = [](SglangErrorV1* err, auto&& fn) noexcept -> int {
+constexpr auto guard = [](SglangErrorV1* err, auto&& fn) noexcept -> int32_t {
     try {
         return delivered(err, fn());
     } catch (const std::exception&) {
         return current_exception(err);
     }
 };
-template <class M>
-int render_ret([[maybe_unused]] M m, SglangStringV1 t, int32_t i, const SglangModelToolsV1* tl,
-               SglangModelByteSinkV1 s, void* o, size_t* r, SglangErrorV1* e) {
-    return guard(e, [&] { return s(o, bytes(render_body(t, i, tl, r, nullptr))); });
-}
-template <class M>
-int render_lits([[maybe_unused]] M m, SglangStringV1 t, int32_t i, const SglangModelToolsV1* tl,
-                SglangModelPromptSinkV1 s, void* o, size_t* r, SglangErrorV1* e) {
-    return guard(e, [&] {
-        std::vector<SglangModelLiteralV1> ls;
-        const auto p = render_body(t, i, tl, r, &ls);
-        return s(o, bytes(p), ls.data(), ls.size());
-    });
-}
-template <class M>
-int prepare_out([[maybe_unused]] M m, const SglangModelOutputRequestV1* req,
-                SglangModelOutputSinkV1 s, void* o, SglangModelConstraintV1** con,
-                SglangErrorV1* e) {
-    *con = nullptr;
-    return guard(e, [&] {
-        const auto src = parse_json(view(req->chat));
-        const auto& c = object(src, "chat request");
-        chk(req->tools.choice != SGLANG_MODEL_TOOLS_REQUIRED &&
-                req->tools.choice != SGLANG_MODEL_TOOLS_NAMED && req->tools.strict == 0,
-            "DeepSeek-V4.1 supports tool_choice auto and none with non-strict function tools");
-        const auto pr = view(req->prompt);
-        const bool ot = think_on(c) && ((flg(c, "add_generation_prompt", true) &&
-                                         !flg(c, "continue_final_message", false) &&
-                                         pr.ends_with("<｜Assistant｜><think>")) ||
-                                        pr.ends_with("<｜Assistant｜><think><｜action｜>"));
-        const SglangModelOutputOptionsV1 opts(
-            req->tools, static_cast<int32_t>(flg(c, "separate_reasoning", true)),
-            static_cast<int32_t>(flg(c, "stream_reasoning", true)), static_cast<int32_t>(ot), 0);
-        return s(o, &opts);
-    });
-}
 }
 SglangStringV1 bytes(Sv text) noexcept {
     return SglangStringV1(text.data(), text.size());
@@ -654,24 +618,26 @@ int status(SglangErrorV1* err, int code, Sv msg) noexcept {
     return code;
 }
 int delivered(SglangErrorV1* err, int r) noexcept {
-    return r == 0 ? SGLANG_MODEL_OK
-                  : status(err, SGLANG_MODEL_ERROR, "Model output receiver failed");
+    return r == 0 ? SGLANG_MODEL_V2_OK
+                  : status(err, SGLANG_MODEL_V2_ERROR, "Model output receiver failed");
 }
 int current_exception(SglangErrorV1* err) noexcept {
     try {
         throw;
     } catch (const json::ParseError& e) {
-        return status(err, SGLANG_MODEL_INVALID, e.what());
+        return status(err, SGLANG_MODEL_V2_INVALID, e.what());
     } catch (const IA& e) {
-        return status(err, SGLANG_MODEL_INVALID, e.what());
+        return status(err, SGLANG_MODEL_V2_INVALID, e.what());
     } catch (const std::length_error& e) {
-        return status(err, SGLANG_MODEL_LENGTH, e.what());
+        return status(err, SGLANG_MODEL_V2_LENGTH, e.what());
     } catch (const std::exception& e) {
-        return status(err, SGLANG_MODEL_ERROR, e.what());
+        return status(err, SGLANG_MODEL_V2_ERROR, e.what());
     }
 }
-int normalize_chat([[maybe_unused]] const void* m, SglangStringV1 text, SglangModelByteSinkV1 sink,
-                   void* out, SglangErrorV1* err) {
+int32_t normalize_chat([[maybe_unused]] const void* m, SglangStringV1 text,
+                       SglangModelChatSinkV2 sink, void* out, SglangErrorV1* err) {
+    if (sink == nullptr)
+        return status(err, SGLANG_MODEL_V2_INVALID, "Missing chat sink");
     return guard(err, [&] {
         auto v = parse_json(view(text));
         object(v, "chat request");
@@ -685,42 +651,94 @@ int normalize_chat([[maybe_unused]] const void* m, SglangStringV1 text, SglangMo
                 else
                     f->second = opt;
             }
-        return sink(out, bytes(model_json(c)));
+        return sink(out, SGLANG_MODEL_CHANNEL_TEXT, bytes(model_json(c)), nullptr, 0, nullptr);
     });
 }
-int is_chat_template_option([[maybe_unused]] const void* m, SglangStringV1 key) {
-    return static_cast<int>(in(view(key), {
-                                              "thinking_mode",
-                                              "enable_thinking",
-                                              "drop_thinking",
-                                              "reasoning_effort",
-                                              "chat_template_kwargs",
-                                              "continue_final_message",
-                                              "thinking",
-                                          }));
+int32_t is_chat_template_option([[maybe_unused]] const void* m, SglangStringV1 key) {
+    return static_cast<int32_t>(in(view(key), {
+                                                  "thinking_mode",
+                                                  "enable_thinking",
+                                                  "drop_thinking",
+                                                  "reasoning_effort",
+                                                  "chat_template_kwargs",
+                                                  "continue_final_message",
+                                                  "thinking",
+                                              }));
 }
-int select_chat_tools([[maybe_unused]] const void* m, SglangStringV1 text,
-                      SglangModelToolsSinkV1 sink, void* out, SglangErrorV1* err) {
+int32_t select_chat_tools([[maybe_unused]] const void* m, SglangStringV1 text,
+                          SglangModelChatSinkV2 sink, void* out, SglangModelChatResultV2* result,
+                          SglangErrorV1* err) {
+    if (sink == nullptr)
+        return status(err, SGLANG_MODEL_V2_INVALID, "Missing chat sink");
     return guard(err, [&] {
         const auto src = parse_json(view(text));
         const auto tl = pick_tools(object(src, "chat request"));
+        if (result != nullptr) {
+            result->output_options.tools = {
+                {},
+                static_cast<int32_t>(tl.choice),
+                static_cast<int32_t>(tl.parallel),
+                static_cast<int32_t>(tl.strict),
+            };
+        }
         const auto wire = model_json(tl.tools);
-        const SglangModelToolsV1 opts(bytes(wire), static_cast<int32_t>(tl.choice),
-                                      static_cast<int32_t>(tl.parallel),
-                                      static_cast<int32_t>(tl.strict));
-        return sink(out, &opts);
+        return sink(out, SGLANG_MODEL_CHANNEL_TOOLS, bytes(wire), nullptr, 0, nullptr);
     });
 }
-constinit const decltype(SglangModelV1::render_chat_with_retention) render_chat_with_retention =
-    render_ret<void*>;
-constinit const decltype(SglangModelV1::render_chat_with_literals) render_chat_with_literals =
-    render_lits<void*>;
-constinit const decltype(SglangModelV1::prepare_output) prepare_output = prepare_out<void*>;
-int render_chat(void* context, SglangStringV1 text, int32_t input, const SglangModelToolsV1* tools,
-                SglangModelByteSinkV1 sink, void* output, SglangErrorV1* error) {
-    return render_chat_with_retention(context, text, input, tools, sink, output, nullptr, error);
+int32_t render_chat([[maybe_unused]] const void* model, const SglangModelChatOpV2* req,
+                    SglangModelChatSinkV2 sink, void* output, SglangModelChatResultV2* result,
+                    SglangErrorV1* error) {
+    if (req == nullptr || sink == nullptr)
+        return status(error, SGLANG_MODEL_V2_INVALID, "Invalid render_chat request");
+    return guard(error, [&] {
+        const SglangModelToolsV2* tl =
+            (req->flags & SGLANG_MODEL_CHAT_FLAG_HAS_TOOLS) != 0U ? &req->tools : nullptr;
+        std::size_t ret = 0;
+        std::size_t* ret_ptr =
+            (req->flags & SGLANG_MODEL_CHAT_FLAG_WITH_RETENTION) != 0U && result != nullptr
+                ? &ret
+                : nullptr;
+        if ((req->flags & SGLANG_MODEL_CHAT_FLAG_WITH_LITERALS) != 0U) {
+            std::vector<SglangTokenLiteralV2> ls;
+            const auto p = render_body(req->primary, req->mode, tl, ret_ptr, &ls);
+            if (ret_ptr != nullptr)
+                result->retention_end = ret;
+            return sink(output, SGLANG_MODEL_CHANNEL_TEXT, bytes(p), ls.data(), ls.size(), nullptr);
+        }
+        const auto p = render_body(req->primary, req->mode, tl, ret_ptr, nullptr);
+        if (ret_ptr != nullptr)
+            result->retention_end = ret;
+        return sink(output, SGLANG_MODEL_CHANNEL_TEXT, bytes(p), nullptr, 0, nullptr);
+    });
 }
-int32_t text_chat_reasoning([[maybe_unused]] const void* m) {
-    return 1;
+int32_t prepare_output([[maybe_unused]] const void* model, const SglangModelChatOpV2* req,
+                       SglangModelChatSinkV2 sink, void* output, SglangModelChatResultV2* result,
+                       SglangErrorV1* error) {
+    if (req == nullptr || result == nullptr)
+        return status(error, SGLANG_MODEL_V2_INVALID, "Invalid prepare_output request");
+    *result = {};
+    return guard(error, [&] {
+        const auto src = parse_json(view(req->primary));
+        const auto& c = object(src, "chat request");
+        chk(req->tools.choice != SGLANG_MODEL_TOOLS_REQUIRED_V2 &&
+                req->tools.choice != SGLANG_MODEL_TOOLS_NAMED_V2 && req->tools.strict == 0,
+            "DeepSeek-V4.1 supports tool_choice auto and none with non-strict function tools");
+        const auto pr = view(req->secondary);
+        const bool ot = think_on(c) && ((flg(c, "add_generation_prompt", true) &&
+                                         !flg(c, "continue_final_message", false) &&
+                                         pr.ends_with("<｜Assistant｜><think>")) ||
+                                        pr.ends_with("<｜Assistant｜><think><｜action｜>"));
+        result->output_options = {
+            {{}, req->tools.choice, req->tools.parallel, req->tools.strict},
+            static_cast<int32_t>(flg(c, "separate_reasoning", true)),
+            static_cast<int32_t>(flg(c, "stream_reasoning", true)),
+            static_cast<int32_t>(ot),
+            0,
+        };
+        if (sink != nullptr && req->tools.tools_json.size != 0)
+            return sink(output, SGLANG_MODEL_CHANNEL_TOOLS, req->tools.tools_json, nullptr, 0,
+                        nullptr);
+        return 0;
+    });
 }
 }

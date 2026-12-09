@@ -11,7 +11,7 @@ namespace sglang::core {
 struct LoadedPlugin {
     std::string name;
     std::string version;
-    std::uint32_t abi_version = SGLANG_PLUGIN_ABI_V1;
+    std::uint32_t abi_version = SGLANG_PLUGIN_ABI_V2;
 };
 struct ControlRequest {
     std::string_view op;
@@ -38,7 +38,6 @@ class PluginRuntime {
     PluginRuntime& operator=(const PluginRuntime&) = delete;
     PluginRuntime(PluginRuntime&&) = delete;
     PluginRuntime& operator=(PluginRuntime&&) = delete;
-    void add_builtin(std::string capability, std::string version, SglangCapabilityV1 cap);
     void load(const std::string& manifest_path, const std::vector<std::string>& args);
     void activate();
     void quiesce();
@@ -66,6 +65,5 @@ class PluginRuntime {
   private:
     std::unique_ptr<Impl> impl_;
 };
-int run_server(int argc, const char* const* argv);
 int run_dynamic_host(int argc, const char* const* argv);
 }

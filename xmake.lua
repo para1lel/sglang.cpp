@@ -34,7 +34,7 @@ local deepseek = has_config("deepseek-v41")
 local cc = os.getenv("CC")
 local cxx = os.getenv("CXX")
 local prefix = os.getenv("CONDA_PREFIX")
-local cuda = deepseek and (get_config("cuda") or "/usr/local/cuda") or prefix
+local cuda = deepseek and (get_config("cuda") or "/usr/local/cuda") or (qwen and prefix or nil)
 if deepseek then
     cuda = path.absolute(cuda)
     if not os.isfile(path.join(cuda, "bin/nvcc")) then
@@ -75,15 +75,14 @@ target_end()
 
 includes("core")
 
-local static_packages = {"telemetry", "service-control", "http-transport"}
-local plugin_packages = {}
 if qwen and deepseek then
     raise("--deepseek-v41=y requires --qwen=n")
 end
+
+local plugin_packages = {}
 if qwen or deepseek then
     includes("core/cuda_rules.lua")
     includes("core/cutlass.lua")
-    table.join2(static_packages, {"generation-scheduler", "api-tokenization", "api-protocols"})
 end
 if qwen then
     if not prefix then
@@ -91,15 +90,17 @@ if qwen then
     end
     set_config("cuda", prefix, {force = true})
     includes("tools/xmake.lua")
-    table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda", "ops-qwen", "model-qwen"})
+    table.join2(plugin_packages,
+                {"runtime-cuda", "tokenizer-codec", "ops-qwen", "model-qwen", "inference-engine",
+                 "serving-http"})
 elseif deepseek then
-    includes("packages/model-qwen")
-    table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda", "model-deepseek-v41"})
+    table.join2(plugin_packages,
+                {"runtime-cuda", "tokenizer-codec", "model-deepseek-v41", "inference-engine",
+                 "serving-http"})
+else
+    table.join2(plugin_packages, {"serving-http"})
 end
 
-for _, package in ipairs(static_packages) do
-    includes(path.join("packages", package))
-end
 local plugins = {}
 for _, package in ipairs(plugin_packages) do
     includes(path.join("packages", package))
@@ -109,8 +110,8 @@ end
 target("sglang-server")
     set_kind("binary")
     set_targetdir("$(builddir)/bin")
-    add_deps("sglang_runtime",
-             (qwen or deepseek) and "sglang-api-protocols" or "sglang-http-transport")
+    add_cxxflags("-fno-gnu-unique", {force = true})
+    add_deps("sglang_runtime")
     if #plugins > 0 then
         add_deps(plugins, {inherit = false})
     end

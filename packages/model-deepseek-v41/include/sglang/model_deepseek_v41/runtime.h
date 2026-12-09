@@ -1,6 +1,5 @@
 #pragma once
-#include "sglang/abi/tokenizer.h"
-#include "sglang/decoder.h"
+#include "sglang/abi/model.h"
 #include "sglang/model_deepseek_v41/attention.h"
 #include <atomic>
 #include <mutex>
@@ -8,13 +7,14 @@ namespace sglang::deepseek_v41 {
 struct Session;
 inline constexpr int32_t eos_id = 1, padding_id = 2, row_limit = 32768, lane_limit = 24,
                          target_prompt_score_rows = 128;
+inline constexpr double default_gpu_memory_utilization = 0.92;
 struct ImageInput {
     VisionGrid grid{};
     int32_t rows = 0;
     std::vector<float> patches;
     std::array<uint8_t, 32> digest{};
     std::string digest_text;
-    SglangModelMediaInfoV1 info{};
+    SglangModelMediaInfoV2 info{};
 };
 struct RequestImage {
     std::shared_ptr<const ImageInput> input;
@@ -25,12 +25,12 @@ struct ImageSlice {
     RequestImage* image;
     int32_t source, target, rows;
 };
-std::vector<RequestImage> request_images(const void* inst, const SglangModelMediaV1* h,
+std::vector<RequestImage> request_images(const void* inst, const SglangModelMediaV2* h,
                                          std::span<const int32_t> tok);
 struct Settings {
     std::filesystem::path checkpoint = "/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash";
     int32_t device = 0, draft_steps = 5;
-    double utilization = decoder_default_gpu_memory_utilization;
+    double utilization = default_gpu_memory_utilization;
     bool model_sampling = true;
 };
 struct DeepSeekConstraint {
@@ -43,6 +43,7 @@ struct DeepSeekConstraint {
     DeepSeekConstraint& operator=(DeepSeekConstraint&&) = delete;
     int minimum_tokens() const;
     const char* budget_error() const;
+    SglangConstraintInfoV2 info() const noexcept;
     void candidates(int32_t state, int remaining, std::vector<int32_t>& out) const;
     bool commit(int32_t& state, int32_t token, int remaining) const;
 
@@ -73,13 +74,14 @@ struct Runtime {
     std::array<int, dep_ranks> devices;
     Checkpoint checkpoint;
     std::string checkpoint_path, generation_defaults;
-    SglangModelProfileV1 profile{};
+    SglangModelScalarProfileV2 profile{};
     uint64_t startup;
     std::mutex session_mutex;
-    std::vector<const Session*> sessions;
+    std::vector<Session*> sessions;
+    bool active = false;
 };
-std::shared_ptr<const DeepSeekConstraint>
-native_constraint(const SglangModelConstraintV1* h) noexcept;
+std::shared_ptr<const DeepSeekConstraint> native_constraint(const void* inst,
+                                                            const SglangConstraintHandleV2* h);
 size_t memory_budget(size_t cap, double util) noexcept;
 int exception_status(SglangErrorV1* err) noexcept;
 struct TargetState;
@@ -139,12 +141,12 @@ struct TargetModel {
 };
 struct SessionState;
 struct Session {
-    Session(Runtime& rt, const SglangModelDepOptionsV1& o);
-    void admit(int32_t r, int32_t l, const SglangModelRequestV1& req, int32_t hit, int32_t replay,
-               const SglangModelDepMediaReplayV1* m = nullptr);
+    Session(Runtime& rt, const SglangModelSessionOptionsV2& o);
+    void admit(int32_t r, int32_t l, const SglangModelRequestV2& req,
+               const SglangModelDepAdmitV2& dep);
     void cancel(int32_t r, int32_t l);
-    int advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1> p,
-                SglangModelDepStepSinkV1 sink, void* ctx, SglangErrorV1* err);
+    int advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2> p,
+                SglangModelStepSinkV2 sink, void* ctx, SglangErrorV1* err);
     int32_t page_capacity() const noexcept;
     size_t device_bytes() const noexcept;
     size_t workspace_available(size_t r) const;

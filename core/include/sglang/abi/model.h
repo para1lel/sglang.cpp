@@ -37,6 +37,9 @@
 #define SGLANG_MODEL_CHAT_FLAG_HAS_TEXT_STOPS UINT32_C(8)
 #define SGLANG_MODEL_CHAT_FLAG_WITH_RETENTION UINT32_C(16)
 #define SGLANG_MODEL_CHAT_FLAG_WITH_LITERALS UINT32_C(32)
+#define SGLANG_MODEL_CHAT_FLAG_HAS_TOOLS UINT32_C(64)
+#define SGLANG_MODEL_ADVANCE_NONE UINT32_C(0)
+#define SGLANG_MODEL_ADVANCE_COLLECT_STATS UINT32_C(1)
 #define SGLANG_MODEL_CHANNEL_TEXT INT32_C(0)
 #define SGLANG_MODEL_CHANNEL_REASONING INT32_C(1)
 #define SGLANG_MODEL_CHANNEL_CONTENT INT32_C(2)
@@ -80,6 +83,11 @@
 #define SGLANG_MODEL_SESS_OP_DEVICE_BYTES INT32_C(2)
 #define SGLANG_MODEL_SESS_OP_AVAILABLE INT32_C(3)
 #define SGLANG_MODEL_DEP_CAPTURES_V2 INT32_C(2)
+#define SGLANG_MODEL_DEP_RANKS_V2 INT32_C(4)
+#define SGLANG_MODEL_DEP_PAGE_TOKENS_V2 INT32_C(256)
+#define SGLANG_MODEL_DEP_PAGE_BYTES_V2 INT32_C(227840)
+#define SGLANG_MODEL_DEP_MAX_PAGES_V2 INT32_C(262144)
+#define SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 INT32_C(32)
 struct SglangModelParserV2;
 struct SglangModelMediaV2;
 struct SglangModelSessionV2;
@@ -231,6 +239,7 @@ struct SglangModelDepMediaCaptureV2 {
 struct SglangModelDepAdmitV2 {
     int32_t hit;
     int32_t replay_begin;
+    int32_t has_media_replay;
     int32_t restore_slot;
     SglangModelDepMediaCaptureV2 captures[SGLANG_MODEL_DEP_CAPTURES_V2];
 };
@@ -267,6 +276,7 @@ struct SglangModelAdvancePlanV2 {
     size_t lane_count;
     const SglangModelDepRankPlanV2* dep_ranks;
     size_t dep_rank_count;
+    uint32_t flags;
 };
 struct SglangModelStepV2 {
     int32_t rank;

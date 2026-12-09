@@ -458,7 +458,7 @@ TargetAttention::TargetAttention(const RankWeights& w, i32 slots, i32 ptoks, i32
     }
     allocate_pages(pcap);
     ring.reserve(device, cursors.size() * target_layers * awin * swa_row_bytes);
-    media_roots.reserve(device, sz{SGLANG_MODEL_DEP_MEDIA_ROOTS} * target_layers * (awin - 1) *
+    media_roots.reserve(device, sz{SGLANG_MODEL_DEP_MEDIA_ROOTS_V2} * target_layers * (awin - 1) *
                                     swa_row_bytes);
     const auto coeffs = rotary_frequencies();
     rope_frequencies.reserve(device, sizeof(coeffs));
@@ -477,12 +477,12 @@ void TargetAttention::allocate_pages(i32 cap) {
     }
     page_capacity = cap;
 }
-void TargetAttention::restore_media_root(i32 lane, SglangModelDepMediaCaptureV1 root, i32 hit,
+void TargetAttention::restore_media_root(i32 lane, SglangModelDepMediaCaptureV2 root, i32 hit,
                                          cudaStream_t stream) {
     const auto rep = root.replay_begin;
     const auto first = std::max(0, rep - (awin - 1));
     if (lane < 0 || as<sz>(lane) >= cursors.size() || root.slot < 0 ||
-        root.slot >= SGLANG_MODEL_DEP_MEDIA_ROOTS || rep <= 0 || hit < 0 || hit > rep)
+        root.slot >= SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 || rep <= 0 || hit < 0 || hit > rep)
         throw std::invalid_argument("Invalid media prefix sliding window restore");
     const DeviceGuard guard(device);
     for (i32 l = 0; l < target_layers; ++l) {

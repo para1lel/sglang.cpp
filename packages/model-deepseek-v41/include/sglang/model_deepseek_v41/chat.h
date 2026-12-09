@@ -1,12 +1,10 @@
 #pragma once
-#include "sglang/server/deepseek_v41_protocol.h"
-#include "sglang/server/model_client.h"
+#include "sglang/json.h"
+#include "sglang/model_deepseek_v41/protocol.h"
 namespace sglang::deepseek_v41 {
 using json::Array;
 using json::OrderedObject;
 using json::Value;
-using server::bytes;
-using server::view;
 inline constexpr std::string_view parser_name = "deepseek_v41";
 inline constexpr std::string_view eos = "<｜end▁of▁sentence｜>";
 inline constexpr std::string_view think_open = "<think>";
@@ -21,6 +19,8 @@ struct ToolName {
     std::string_view space;
     std::string_view name;
 };
+SglangStringV1 bytes(std::string_view text) noexcept;
+std::string_view view(SglangStringV1 value) noexcept;
 Value parse_json(std::string_view text);
 const OrderedObject& object(const Value& value, std::string_view field);
 const Value* supplied(const OrderedObject& value, std::string_view key);

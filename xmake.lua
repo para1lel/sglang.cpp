@@ -98,8 +98,7 @@ if qwen then
     table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda", "model-qwen"})
 elseif deepseek then
     includes("packages/model-qwen")
-    table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda",
-                                  "ops-deepseek-v41", "model-deepseek-v41"})
+    table.join2(plugin_packages, {"tokenizer-codec", "runtime-cuda", "model-deepseek-v41"})
 end
 
 for _, package in ipairs(static_packages) do

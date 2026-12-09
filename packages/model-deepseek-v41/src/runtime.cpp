@@ -1,8 +1,7 @@
 #include "sglang/model_deepseek_v41/runtime.h"
-#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/json.h"
+#include "sglang/model_deepseek_v41/protocol.h"
 #include "sglang/qwen_model_handles.h"
-#include "sglang/server/deepseek_v41_protocol.h"
 #include "sglang/sha256.h"
 #include <openssl/evp.h>
 #include <algorithm>

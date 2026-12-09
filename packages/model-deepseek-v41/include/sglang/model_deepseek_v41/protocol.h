@@ -2,8 +2,21 @@
 
 #include "sglang/model_api.h"
 
+#include <cstddef>
+#include <string_view>
+
 namespace sglang::deepseek_v41 {
 
+inline constexpr int image_token_id = 129264;
+inline constexpr std::string_view image_placeholder = "<｜deepseek_image｜>";
+inline constexpr int image_patch_edge = 14;
+inline constexpr int image_downsample_ratio = 3;
+inline constexpr int image_max_span_tokens = 1024;
+
+std::size_t image_span_tokens(int patch_height, int patch_width);
+int expand_media(const void* model, SglangModelTokensV1 input, const SglangModelMediaPartV1* parts,
+                 std::size_t count, SglangModelTokenSinkV1 sink, void* output,
+                 SglangErrorV1* error);
 int normalize_chat(const void* model, SglangStringV1 text, SglangModelByteSinkV1 sink, void* output,
                    SglangErrorV1* error);
 int is_chat_template_option(const void* model, SglangStringV1 key);

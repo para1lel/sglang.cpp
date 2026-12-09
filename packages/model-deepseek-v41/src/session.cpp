@@ -1,5 +1,5 @@
 #include "sglang/model_deepseek_v41/runtime.h"
-#include "sglang/api_protocols/detail/deepseek_v41_media.h"
+#include "sglang/model_deepseek_v41/protocol.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>

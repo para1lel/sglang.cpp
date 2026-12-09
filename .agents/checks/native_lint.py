@@ -277,7 +277,7 @@ def cuda_flags(name: str, prefix: Path, *, sm100a: bool = False) -> tuple[list[s
 def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
     suffix = Path(name).suffix.lower()
     if suffix in CUDA_SUFFIXES:
-        sm100a = name.startswith(("packages/model-deepseek-v41/", "packages/ops-deepseek-v41/"))
+        sm100a = name.startswith("packages/model-deepseek-v41/")
         return cuda_flags(package_source(name), prefix, sm100a=sm100a)
     if suffix == ".c":
         return (["-std=c11", "-x", "c"],)

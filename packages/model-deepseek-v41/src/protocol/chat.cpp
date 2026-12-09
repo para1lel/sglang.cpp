@@ -1,10 +1,12 @@
-#include "sglang/api_protocols/detail/deepseek_v41_chat.h"
-#include "sglang/api_protocols/detail/deepseek_v41_media.h"
+#include "sglang/model_deepseek_v41/chat.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <initializer_list>
 #include <map>
 #include <stdexcept>
+#include <vector>
 namespace sglang::deepseek_v41 {
 namespace {
 using S = std::string;
@@ -99,27 +101,114 @@ bool think_on(const O& c) {
     return chk(m == "chat" || m == "thinking", "Expected thinking_mode to be chat or thinking"),
            m == "thinking";
 }
-server::ChatTools pick_tools(const O& c) {
+enum class ToolChoice : int32_t {
+    none = SGLANG_MODEL_TOOLS_NONE,
+    automatic = SGLANG_MODEL_TOOLS_AUTO,
+    required = SGLANG_MODEL_TOOLS_REQUIRED,
+    named = SGLANG_MODEL_TOOLS_NAMED,
+};
+struct ChatTools {
+    A tools;
+    ToolChoice choice = ToolChoice::automatic;
+    bool parallel = true;
+    bool strict = false;
+};
+void put_flt(S& out, double v, bool wire) {
+    if (std::isnan(v)) {
+        out += std::signbit(v) ? "-n.n" : "n.n";
+        return;
+    }
+    if (std::isinf(v)) {
+        out += S(v < 0 ? "-" : "") + (wire ? "1e999" : "Infinity");
+        return;
+    }
+    char b[64];
+    const auto a = std::abs(v);
+    const auto fmt = a == 0 || (a >= 1e-4 && a < 1e16) ? std::chars_format::fixed
+                                                       : std::chars_format::scientific;
+    const Sv sp(b, static_cast<std::size_t>(std::to_chars(b, b + sizeof(b), v, fmt).ptr - b));
+    out += sp, out += sp.find_first_of(".eE") == Sv::npos ? ".0" : "";
+}
+void put_scalar(S& out, const V& v, bool wire) {
+    if (const auto s = v.string())
+        json::append_quoted(out, *s, true);
+    else if (const auto i = v.signed_integer())
+        out += std::to_string(*i);
+    else if (const auto u = v.unsigned_integer())
+        out += std::to_string(*u);
+    else if (const auto* w = v.wide_integer())
+        out += w->digits;
+    else if (const auto n = v.number())
+        put_flt(out, *n, wire);
+    else if (const auto b = v.boolean())
+        out += *b ? "true" : "false";
+    else if (v.is_null())
+        out += "null";
+    else
+        throw std::logic_error("Expected a value from ordered JSON");
+}
+struct JsonFrame {
+    const O* o;
+    const A* a;
+    std::size_t i = 0;
+};
+const V* next_json_frame(std::vector<JsonFrame>& st, S& out, bool cmp) {
+    while (!st.empty()) {
+        auto& f = st.back();
+        const bool is_o = f.o != nullptr;
+        if (f.i == (is_o ? f.o->size() : f.a->size())) {
+            out += is_o ? '}' : ']', st.pop_back();
+            continue;
+        }
+        if (f.i != 0)
+            out += cmp ? "," : ", ";
+        if (!is_o)
+            return &(*f.a)[f.i++];
+        const auto& [k, v] = (*f.o)[f.i++];
+        return json::append_quoted(out, k, true), out += cmp ? ":" : ": ", &v;
+    }
+    return nullptr;
+}
+S ser_json(const V& root, bool cmp, bool wire) {
+    S out;
+    std::vector<JsonFrame> st;
+    for (const auto* cur = &root; cur != nullptr; cur = next_json_frame(st, out, cmp)) {
+        if (const auto* o = cur->ordered_object())
+            out += '{', st.emplace_back(o, nullptr, 0);
+        else if (const auto* a = cur->array())
+            out += '[', st.emplace_back(nullptr, a, 0);
+        else
+            put_scalar(out, *cur, wire);
+    }
+    return out;
+}
+S chat_template_json(const V& v) {
+    return ser_json(v, false, false);
+}
+S model_json(const V& v) {
+    return ser_json(v, true, true);
+}
+ChatTools pick_tools(const O& c) {
     const auto& defs = arr(c, "tools");
     const auto* ch = supplied(c, "tool_choice");
     const auto mode = (ch != nullptr) ? ch->string() : std::optional<Sv>{"auto"};
-    server::ChatTools res;
+    ChatTools res;
     res.parallel = flg(c, "parallel_tool_calls", true);
     if (mode == "none")
-        return res.choice = server::ChatToolChoice::none, res;
+        return res.choice = ToolChoice::none, res;
     S sel;
     if (!mode)
         sel = qualified_name(tool_name(object(*ch, "tool_choice"), fn_def(*ch))),
-        res.choice = server::ChatToolChoice::named, res.parallel = false;
+        res.choice = ToolChoice::named, res.parallel = false;
     else if (*mode == "required")
-        res.choice = server::ChatToolChoice::required;
+        res.choice = ToolChoice::required;
     else
         chk(*mode == "auto", "Expected tool_choice auto, none, required, or a named tool");
     for (const auto& d : defs)
         if (const auto& fn = fn_def(d);
             sel.empty() || qualified_name(tool_name(object(d, "tool"), fn)) == sel)
             res.tools.push_back(d), res.strict |= flg(fn, "strict", false);
-    return chk(!res.tools.empty() || res.choice == server::ChatToolChoice::automatic,
+    return chk(!res.tools.empty() || res.choice == ToolChoice::automatic,
                "tool_choice must select a supplied function tool"),
            res;
 }
@@ -319,7 +408,7 @@ void put_schemas(Prompt& p, const A& tools) {
             }
         if (&v != &tools.front())
             p += '\n';
-        p.lit(server::chat_template_json(std::move(sc)));
+        p.lit(chat_template_json(std::move(sc)));
     }
     p += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke "
          "tool calls.\n";
@@ -356,7 +445,7 @@ void put_calls(Prompt& p, const A& calls) {
             const auto s = a.string();
             (p += param_open) += " name=\"", p.lit(nm),
                 p += s ? R"(" string="true">)" : R"(" string="false">)",
-                p.lit(s ? S(*s) : server::chat_template_json(a)), p += param_close;
+                p.lit(s ? S(*s) : chat_template_json(a)), p += param_close;
         }
         (p += '\n') += invoke_close;
     }
@@ -372,7 +461,7 @@ void put_turn(Prompt& p, const Turn& t, std::size_t idx, bool rsn, bool cont) {
         if (const auto* sc = (t.src != nullptr) ? supplied(*t.src, "response_format") : nullptr)
             p += "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to "
                  "reply:\n",
-                p.lit(server::chat_template_json(*sc));
+                p.lit(chat_template_json(*sc));
     } else if (t.role == "user" || t.role == "latest_reminder") {
         p += t.role == "user" ? kUser : kRem, put_blocks(p, t.blocks);
     } else {
@@ -516,6 +605,12 @@ int prepare_out([[maybe_unused]] M m, const SglangModelOutputRequestV1* req,
     });
 }
 }
+SglangStringV1 bytes(Sv text) noexcept {
+    return SglangStringV1(text.data(), text.size());
+}
+Sv view(SglangStringV1 value) noexcept {
+    return value.size == 0 ? Sv{} : Sv(value.data, value.size);
+}
 Value parse_json(Sv text) {
     return json::parse(text, json::ordered_last_key_wins);
 }
@@ -590,7 +685,7 @@ int normalize_chat([[maybe_unused]] const void* m, SglangStringV1 text, SglangMo
                 else
                     f->second = opt;
             }
-        return sink(out, bytes(server::model_json(c)));
+        return sink(out, bytes(model_json(c)));
     });
 }
 int is_chat_template_option([[maybe_unused]] const void* m, SglangStringV1 key) {
@@ -609,7 +704,7 @@ int select_chat_tools([[maybe_unused]] const void* m, SglangStringV1 text,
     return guard(err, [&] {
         const auto src = parse_json(view(text));
         const auto tl = pick_tools(object(src, "chat request"));
-        const auto wire = server::model_json(tl.tools);
+        const auto wire = model_json(tl.tools);
         const SglangModelToolsV1 opts(bytes(wire), static_cast<int32_t>(tl.choice),
                                       static_cast<int32_t>(tl.parallel),
                                       static_cast<int32_t>(tl.strict));
@@ -621,9 +716,9 @@ constinit const decltype(SglangModelV1::render_chat_with_retention) render_chat_
 constinit const decltype(SglangModelV1::render_chat_with_literals) render_chat_with_literals =
     render_lits<void*>;
 constinit const decltype(SglangModelV1::prepare_output) prepare_output = prepare_out<void*>;
-int render_chat(void* ctx, SglangStringV1 text, int32_t i, const SglangModelToolsV1* tl,
-                SglangModelByteSinkV1 sink, void* out, SglangErrorV1* err) {
-    return render_chat_with_retention(ctx, text, i, tl, sink, out, nullptr, err);
+int render_chat(void* context, SglangStringV1 text, int32_t input, const SglangModelToolsV1* tools,
+                SglangModelByteSinkV1 sink, void* output, SglangErrorV1* error) {
+    return render_chat_with_retention(context, text, input, tools, sink, output, nullptr, error);
 }
 int32_t text_chat_reasoning([[maybe_unused]] const void* m) {
     return 1;

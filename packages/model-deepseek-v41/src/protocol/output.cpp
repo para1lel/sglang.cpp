@@ -1,5 +1,4 @@
-#include "sglang/api_protocols/detail/deepseek_v41_chat.h"
-#include "sglang/api_protocols/detail/deepseek_v41_media.h"
+#include "sglang/model_deepseek_v41/chat.h"
 #include <algorithm>
 #include <array>
 #include <memory>
@@ -296,8 +295,8 @@ struct Parser {
     }
 };
 }
-Sz image_span_tokens(int ph, int pw) {
-    return (static_cast<Sz>(mext(ph)) * (mext(pw) + 1)) + 2;
+Sz image_span_tokens(int patch_height, int patch_width) {
+    return (static_cast<Sz>(mext(patch_height)) * (mext(patch_width) + 1)) + 2;
 }
 int expand_media([[maybe_unused]] const void* m, SglangModelTokensV1 in,
                  const SglangModelMediaPartV1* parts, Sz count, SglangModelTokenSinkV1 sink,
@@ -348,15 +347,16 @@ int parser_create([[maybe_unused]] const void* m, const SglangModelOutputOptions
                0;
     });
 }
-int parser_push(SglangModelParserV1* op, SglangStringV1 t, SglangModelEventSinkV1 s, void* ctx,
-                SglangErrorV1* err) {
-    return guard(err,
-                 [&] { return reinterpret_cast<Parser*>(op)->push(view(t), {s, ctx}) ? 0 : 1; });
+int parser_push(SglangModelParserV1* opaque, SglangStringV1 text, SglangModelEventSinkV1 sink,
+                void* context, SglangErrorV1* error) {
+    return guard(error, [&] {
+        return reinterpret_cast<Parser*>(opaque)->push(view(text), {sink, context}) ? 0 : 1;
+    });
 }
-int parser_finish(SglangModelParserV1* op, int32_t end, SglangModelEventSinkV1 s, void* ctx,
-                  SglangErrorV1* err) {
-    return end == SGLANG_MODEL_PARSER_CANCEL ? SGLANG_MODEL_OK : guard(err, [&] {
-        return reinterpret_cast<Parser*>(op)->finish({s, ctx}) ? 0 : 1;
+int parser_finish(SglangModelParserV1* opaque, int32_t end, SglangModelEventSinkV1 sink,
+                  void* context, SglangErrorV1* error) {
+    return end == SGLANG_MODEL_PARSER_CANCEL ? SGLANG_MODEL_OK : guard(error, [&] {
+        return reinterpret_cast<Parser*>(opaque)->finish({sink, context}) ? 0 : 1;
     });
 }
 size_t parser_calls(const SglangModelParserV1* op) {
@@ -365,29 +365,31 @@ size_t parser_calls(const SglangModelParserV1* op) {
 void parser_release(SglangModelParserV1* op) {
     delete reinterpret_cast<Parser*>(op);
 }
-int separate_reasoning([[maybe_unused]] const void* m, SglangStringV1 t, const SglangStringV1 nm,
-                       const SglangModelReasoningSinksV1* s, SglangErrorV1* err) {
-    if (view(nm) != parser_name)
-        return status(err, SGLANG_MODEL_INVALID);
-    auto b = view(t);
+int separate_reasoning([[maybe_unused]] const void* model, SglangStringV1 text,
+                       const SglangStringV1 name, const SglangModelReasoningSinksV1* sinks,
+                       SglangErrorV1* error) {
+    if (view(name) != parser_name)
+        return status(error, SGLANG_MODEL_INVALID);
+    auto b = view(text);
     const bool open = take(b, think_open);
     auto r = until(b, think_close);
     if (open && !r)
         r = std::exchange(b, {});
     if (b.ends_with(eos))
         b.remove_suffix(eos.size());
-    const auto rc = s->reasoning(s->context, bytes(r.value_or("")));
-    return delivered(err, rc == 0 ? s->content(s->context, bytes(b)) : rc);
+    const auto rc = sinks->reasoning(sinks->context, bytes(r.value_or("")));
+    return delivered(error, rc == 0 ? sinks->content(sinks->context, bytes(b)) : rc);
 }
-int parse_tool_calls([[maybe_unused]] const void* m, const SglangModelToolParseV1* req,
-                     SglangModelEventSinkV1 s, void* ctx, SglangErrorV1* err) {
-    if (view(req->parser) != parser_name)
-        return status(err, SGLANG_MODEL_INVALID);
-    return guard(err, [&] {
-        Parser p(read_tools(req->tools), true, false, true, false, true, true);
-        const Recv r(s, ctx);
-        return (r.emit(SGLANG_MODEL_CONTENT, {}) && p.push(view(req->text), r) && p.finish(r)) ? 0
-                                                                                               : 1;
+int parse_tool_calls([[maybe_unused]] const void* model, const SglangModelToolParseV1* request,
+                     SglangModelEventSinkV1 sink, void* context, SglangErrorV1* error) {
+    if (view(request->parser) != parser_name)
+        return status(error, SGLANG_MODEL_INVALID);
+    return guard(error, [&] {
+        Parser p(read_tools(request->tools), true, false, true, false, true, true);
+        const Recv r(sink, context);
+        return (r.emit(SGLANG_MODEL_CONTENT, {}) && p.push(view(request->text), r) && p.finish(r))
+                   ? 0
+                   : 1;
     });
 }
 }

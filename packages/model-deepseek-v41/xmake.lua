@@ -3,6 +3,7 @@ local cutlass = get_config("cutlass-prefix")
 
 target("sglang_deepseek_v41_kernels")
     set_kind("static")
+    set_default(false)
     set_languages("cxx20")
     set_targetdir("$(builddir)/lib")
     if cutlass then
@@ -11,8 +12,7 @@ target("sglang_deepseek_v41_kernels")
         add_packages("sglang-cutlass-headers")
     end
     add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
-                    "../sequence-cache/include", "../ops-deepseek-v41/include",
-                    "../api-tokenization/include", "../../core/include")
+                    "../../core/include")
     add_sysincludedirs(path.join(toolkit, "include"), path.join(toolkit, "include/cccl"))
     set_values("cuda.rdc", false)
     add_cugencodes("sm_100a")
@@ -28,12 +28,9 @@ target("sglang-model-deepseek-v41")
     set_targetdir("$(builddir)/packages/model-deepseek-v41")
     add_rules("sglang.plugin")
     set_values("cuda.rdc", false)
-    add_deps("sglang_json", "sglang_deepseek_v41_protocol",
-             "sglang_deepseek_v41_kernels", "sglang-ops-deepseek-v41")
+    add_deps("sglang_json", "sglang_deepseek_v41_kernels")
     add_deps("sglang-tokenizer-codec", "sglang-runtime-cuda", {inherit = false})
-    add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include",
-                    "../sequence-cache/include", "../ops-deepseek-v41/include",
-                    "../api-tokenization/include")
+    add_includedirs("include", "../generation-scheduler/include", "../model-qwen/include")
     add_sysincludedirs(path.join(toolkit, "include"))
     add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"))
     add_rpathdirs(path.join(toolkit, "lib"))
@@ -42,9 +39,9 @@ target("sglang-model-deepseek-v41")
                 {force = true})
     add_syslinks("cudart", "cuda")
     add_links("icuuc", "icudata", "crypto")
-    add_files("src/*.cpp", "src/attention/*.cpp", "src/engram/*.cpp", "src/dspark/*.cpp")
+    add_files("src/*.cpp", "src/attention/*.cpp", "src/engram/*.cpp", "src/dspark/*.cpp",
+              "src/protocol/*.cpp")
     add_headerfiles("../model-qwen/include/(sglang/model_api.h)",
                     "../model-qwen/include/(sglang/model_batch_api.h)")
-    add_installfiles("licenses/*.LICENSE", "../ops-deepseek-v41/LICENSE.*",
-                     {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
+    add_installfiles("licenses/*", {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
 target_end()

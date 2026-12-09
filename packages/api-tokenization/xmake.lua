@@ -50,17 +50,6 @@ target("sglang_media_codecs")
         add_links("png16", {public = true})
     end
 target_end()
-if has_config("deepseek-v41") then
-    target("sglang_deepseek_v41_protocol")
-        set_kind("static")
-        set_default(false)
-        set_targetdir("$(builddir)/lib")
-        add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
-        add_deps("sglang_protocol_model_client")
-        add_includedirs("include", {public = true})
-        add_files("src/deepseek_v41/*.cpp")
-    target_end()
-end
 target("sglang-api-tokenization")
     set_kind("static")
     set_default(false)

@@ -1,52 +1,100 @@
-# Versioned plugins
+# Dynamic plugin architecture and governance
 
-`sglang.cpp` links its serving stack statically into `sglang-server` and loads GPU runtime and model packages as versioned shared libraries selected by a trusted local manifest (`runtime.json`). Each package stays within the [30,000-line plugin code limit](development.md#plugin-code-size). Dynamic plugins exchange named SemVer C function tables with opaque contexts (`core/include/sglang/core/plugin_api.h`).
+`sglang.cpp` splits its inference runtime into a thin, business-logic-free host (`core/`, building `sglang-server`) and **7 all-dynamic V2 `.so` plugins** under `packages/`. The host links only `sglang_runtime`, `sglang_json`, `dl`, and `pthread`—never CUDA, NCCL, ICU, OpenSSL, HTTP, scheduler, or model libraries—and loads plugins selected by a trusted local manifest (`--plugin-manifest`, defaulting to `runtime.json` beside `sglang-server`).
 
-## Package map
+Built-in manifests compose subsets without recompiling the host:
 
-### Static serving libraries (linked into `sglang-server`)
+| Composition | Build flags | Manifest plugins |
+| --- | --- | --- |
+| Standalone CPU | `--qwen=n --deepseek-v41=n` | `serving-http` |
+| Qwen (default) | `--qwen=y` | `runtime-cuda`, `tokenizer-codec`, `ops-qwen`, `model-qwen`, `inference-engine`, `serving-http` |
+| DeepSeek DEP4 | `--qwen=n --deepseek-v41=y` | `runtime-cuda`, `tokenizer-codec`, `model-deepseek-v41`, `inference-engine`, `serving-http` |
 
-| Package | Role |
+## Seven-plugin tiered map (Tiers 0–4)
+
+Dependencies form a strict acyclic DAG from higher tiers to lower tiers. Sibling plugins never depend on each other.
+
+| Tier | Package | Capability provided | DAG dependencies | Responsibilities |
+| --- | --- | --- | --- | --- |
+| 0 | `core/` (`sglang-server`, host) | Host control plane (`SglangHostV2`) | None | `dlopen`/`dlclose`, manifest diffing, SemVer topo-sort, `signalfd`, async control queue, CUDA DSO pinning. |
+| 1 | `runtime-cuda` (`1.0.0`) | `sglang.runtime.gpu` `1.0.0` | None | CUDA arenas, stream-ordered loans, TP2 MNNVL/NCCL collectives, DEP4 placement/exchange, graph recovery. |
+| 1 | `tokenizer-codec` (`1.0.0`) | `sglang.tokenizer` `1.0.0` | None | BPE/ICU tokenization, EBNF/regex/JSON-Schema/Qwen-tools constraints, CPU RGB image/video preprocessing. |
+| 1 | `ops-qwen` (`1.0.0`) | `sglang.ops.qwen` `1.0.0` | None | Qwen SM100 `.cu` kernels (FP8/BF16 GEMM, MXFP8 GQA, GDN/ReplaySSM, MTP vocab, sampling, vision, rows). |
+| 2 | `model-qwen` (`2.0.0`) | `sglang.model` `2.0.0` | `sglang.runtime.gpu ^1.0.0`, `sglang.ops.qwen ^1.0.0`, `sglang.tokenizer ^1.0.0` | Pure-C++ Qwen3.8-27B-FP8 weights, TP1/TP2 sessions, prefix/GDN cache, MTP4 graphs, templates, parsers. |
+| 2 | `model-deepseek-v41` (`2.0.0`) | `sglang.model` `2.0.0` | `sglang.runtime.gpu ^1.0.0`, `sglang.tokenizer ^1.0.0` | DeepSeek-V4.1-Flash weights, DEP4 sessions, private zero-DeepGEMM SM100 kernels, Engram/mHC, DSpark K0/K5, parsers. |
+| 3 | `inference-engine` (`1.0.0`) | `sglang.engine` `1.0.0` | `sglang.model ^2.0.0` | Model-agnostic request admission, batch/DEP4 wave scheduler, generic page cache directory, profiling, cancellation. |
+| 4 | `serving-http` (`1.0.0`) | `sglang.serving.http` `1.0.0` | Optional `sglang.engine ^1.0.0`, optional `sglang.model ^2.0.0` | Loopback HTTP/1.1 listener, OpenAI/Anthropic/Ollama/Decisions/native APIs, media codecs, telemetry, `/_runtime` endpoints. |
+
+## Narrow C11 ABI and ownership contract
+
+Every plugin exports only `sglang_plugin_v2` returning `const SglangPluginV2*` (`abi_version = SGLANG_PLUGIN_ABI_V2`, `struct_size = sizeof(SglangPluginV2)`). Five pure-C11 headers define the public ABI:
+
+- `core/include/sglang/core/plugin_api.h`: `SglangPluginV2`, `SglangHostV2` (`resolve`, `report_fatal`, `control`, `state`), `SglangDepV2`, `SglangCapabilityV1`, `SglangErrorV1`.
+- `core/include/sglang/abi/gpu_runtime.h`: `sglang.runtime.gpu` (`SglangGpuRuntimeV2`, arena and collective tables).
+- `core/include/sglang/abi/tokenizer.h`: `sglang.tokenizer` (`SglangTokenizerV2`, tokenization, constraints, media prep).
+- `core/include/sglang/abi/model.h`: `sglang.model` (`SglangModelV2`, scalar profile, chat/parser/media/session lifecycle).
+- `core/include/sglang/abi/engine.h`: `sglang.engine` (`SglangEngineV2`, submit, cancel, control, status, ready).
+
+Model-private kernel splits may use a private flat POD launcher table between one `ops-<family>` and one `model-<family>` (for example, `sglang.ops.qwen` in `packages/ops-qwen/include/sglang/ops_qwen/abi.h`). Private kernel ABIs are not shipped in the core SDK and must not be consumed by other packages.
+
+| Object / mechanism | Ownership and contract |
 | --- | --- |
-| `api-protocols` | Maps OpenAI, Anthropic, Ollama, Decisions, and native routes to model and scheduler services. |
-| `api-tokenization` | Serves native tokenize/detokenize requests, Anthropic prompt token counts, and media codecs. |
-| `generation-scheduler` | Admits requests, plans batch waves and graph steps, and publishes outputs. |
-| `http-transport` | Runs loopback HTTP/1.1 listener, framing, `/ready`, `/_runtime`, and response receipts. |
-| `sequence-cache` | Owns GPU-resident prefix storage, checkpoint loans, and request memory accounting (also exposed to model plugins as built-in `sglang.sequence-cache`). |
-| `service-control` | Coordinates request admission, shutdown drain, and quiesce hooks (also exposed to runtime plugins as built-in `sglang.service.control`). |
-| `telemetry` | Records request outcomes and timing for `/_runtime`. |
+| `SglangPluginArgsV1`, `SglangHostV2` | Host-owned. Copy retained arguments; keep descriptor strings and tables valid while loaded. |
+| `instance` | Plugin-owned opaque pointer allocated in `start` and released in `stop`. |
+| `SglangCapabilityV1` | Borrowed `api` table + `context`, valid while the provider runs and dependents drain. |
+| `SglangErrorV1` | Caller-owned 512-byte buffer. Catch all C++ exceptions at the C boundary; return `0` on success or nonzero with a NUL-terminated error. |
+| `SGLANG_DEP_OPTIONAL` | Allows optional resolution (`SGLANG_RESOLVE_NOT_FOUND`), enabling standalone `serving-http` without a model or engine. |
+| `SGLANG_PLUGIN_FLAG_PIN_CUDA` | Host pins loaded CUDA/NCCL/cuBLAS DSOs with `RTLD_LAZY \| RTLD_NOLOAD \| RTLD_NODELETE` on load and before `dlclose`, keeping CUDA context alive while plugin `.so` files unload safely. |
+| `SGLANG_PLUGIN_FLAG_NO_DLCLOSE` | Intentionally skips `dlclose` on teardown. A failed `stop` also skips `dlclose` and calls `report_fatal`. |
 
-### Dynamic `.so` plugins (loaded from `runtime.json`) and model/operator libraries
+Plugins load with `RTLD_NOW | RTLD_LOCAL` and unload in reverse-topological order (respecting both declared dependencies and runtime `resolve` edges). Because `dlclose` unmaps plugin code, non-trivial `thread_local` destructors (`__cxa_thread_atexit`), `atexit` handlers, and `STB_GNU_UNIQUE` symbols (`-fno-gnu-unique`) are forbidden in all plugins.
 
-| Package | Role |
+## Dynamic plug, unplug, and incremental hot-reload
+
+Startup executes `dlopen -> topo-sort -> validate_args -> start -> get_capability -> activate`, then increments `epoch` and sets `SGLANG_HOST_STATE_ACTIVE`. Teardown executes reverse-topological `quiesce -> unpublish -> stop -> pin CUDA libs -> dlclose`. `--help` prints host flags and each manifest plugin's `usage` string without starting plugins.
+
+Incremental hot-reload (`SIGHUP` or `POST /_runtime/reload`) diffs each target manifest entry by canonical path, SHA-256 digest, and per-plugin arguments:
+
+1. Unchanged plugins with clean dependencies stay resident (reloading `serving-http` or `inference-engine` keeps `runtime-cuda`, `ops-qwen`, and loaded `model-*` weights untouched).
+2. Dirty plugins and their transitive dependents pass preflight topo-sort and `validate_args` before live plugins are touched, then quiesce, stop, and reload cleanly with rollback on start failure.
+
+Local loopback HTTP control endpoints exposed by `serving-http`:
+
+- `GET /ready`: `200 {"ready":true}` when active and healthy, else `503` (`offline`, `draining`, or `worker_failed`).
+- `GET /_runtime`: host state, monotonic `epoch`, loaded plugin metadata (`name`, `version`, `abi`, canonical `path`, `capabilities`), `active_requests`, and per-epoch telemetry.
+- `POST /_runtime/plug`: `{"path": "...", "args": [...]}` synchronously plugs and activates a plugin (`200` + runtime JSON).
+- `POST /_runtime/unplug`: `{"name": "...", "cascade": false|true}` unplugs a leaf (`200`), or queues asynchronously (`202 {"accepted":true}`) when targeting `serving-http` or `cascade: true`.
+- `POST /_runtime/reload`: `{}` or `{"manifest": "..."}` always queues asynchronously on the host control queue (`202 {"accepted":true}`) so `serving-http` can safely self-reload without unmapping its active call stack.
+
+## Plugin partitioning and extension rules
+
+Use these rules when adding features so the framework stays modular, hot-swappable, and within the [30,000-line plugin code limit](development.md#plugin-code-size).
+
+### When to add to an existing plugin
+
+Add a feature to an existing plugin when **all three** hold: (1) it shares the same lifecycle and state boundary, (2) it introduces no heavy optional external runtime, and (3) the plugin stays at or below a **24,000 physical LOC soft buffer** (keeping 6,000 lines of headroom under the hard 30,000-line cap).
+
+| Feature area | Target plugin |
 | --- | --- |
-| `execution-cuda` | Dynamic `.so` plugin owning CUDA device arena, row-copy helpers, prefill workspaces, and graph recovery. |
-| `parallel-runtime` | Dynamic `.so` plugin owning TP2 MNNVL/NCCL collective transport and four-rank DEP placement/exchange (`sglang.parallel.dep`). |
-| `model-qwen` | Dynamic `.so` plugin providing Qwen `sglang.model`, `sglang.model.batch`, checkpoint metadata, tokenizer, and prompt prep. |
-| `model-qwen-decoder` | Static library linked into `model-qwen` for Qwen CUDA prefill, decode, decoder state, and multimodal orchestration. |
-| `model-qwen-sampling` | Static library linked into `model-qwen` for CUDA sampling, grammar constraints, and log-probability operators. |
-| `model-qwen-vision` | Static library linked into `model-qwen` for Qwen CUDA vision encoder weights, workspace, and inference. |
-| `ops-qwen` | Static library linked into `model-qwen` implementing SM100 FP8 projections, GDN/ReplaySSM, and shared CUDA operators. |
-| `ops-qwen-attention` | Static library linked into `model-qwen` implementing SM100 MXFP8 grouped-query attention for prefill and decode. |
-| `model-deepseek-v41` | Dynamic `.so` plugin loading DeepSeek-V4.1-Flash weights and providing DEP4 `sglang.model` and `sglang.model.batch`. |
-| `ops-deepseek-v41` | Static library linked into `model-deepseek-v41` implementing DeepSeek native CUDA operators. |
+| HTTP/API routes, framing, OpenAI/Anthropic/Ollama schemas, image/video container codecs, metrics, control endpoints | `serving-http` |
+| Admission control, batch/DEP4 wave scheduling, cancellation, generic prefix/page cache coordination, profiling hooks | `inference-engine` |
+| CUDA memory arenas, stream-ordered loans, TP/DEP collectives, GPU placement, graph capture/recovery | `runtime-cuda` |
+| Tokenizers, constrained decoding grammars (EBNF/regex/JSON Schema), CPU RGB media preprocessing | `tokenizer-codec` |
+| Model weights, layer execution, KV/SSM cache layout, chat templates, reasoning/tool parsers, model-specific kernels | `model-<family>` (or `ops-<family>` if kernel-split) |
 
-Qwen is the default composition (`runtime.json` lists `execution-cuda`, `parallel-runtime`, and `model-qwen`). `--qwen=n --deepseek-v41=y` builds the DeepSeek composition (`runtime.json` lists `execution-cuda`, `parallel-runtime`, and `model-deepseek-v41`), where `model-deepseek-v41` resolves `sglang.parallel.dep` `^1.0.0` and `sglang.execution.cuda` `^2.0.0`.
+### When to create a new plugin
 
-## ABI, resolution, and lifetimes
+Create a new dynamic `.so` plugin under `packages/<name>/` whenever **any** of these four triggers applies:
 
-Each dynamic plugin exports `sglang_plugin_v1` with `abi_version = SGLANG_PLUGIN_ABI_V1` and `struct_size = sizeof(SglangPluginV1)`, keeping descriptors, strings, and tables valid while loaded. Built-in host capabilities (`sglang.service.control` and `sglang.sequence-cache`) are registered before loading manifest plugins. Capability dependencies use exact versions, `*`, caret ranges, or whitespace-separated comparisons; the host topologically sorts plugins and rejects duplicate capabilities, missing dependencies, and cycles.
+1. **Swappable implementation variant**: adding a new model family (`model-<family>`), accelerator backend (`runtime-<backend>`, e.g., ROCm or CPU), serving transport (`serving-<proto>`, e.g., gRPC or offline CLI), or scheduler architecture (`inference-engine-<variant>`, e.g., disaggregated prefill/decode) behind a narrow C11 ABI.
+2. **Optional or heavy external runtime**: isolating large or optional runtimes (e.g., NIXL/Mooncake KV transfer, audio codecs, external tracers) so default builds stay lean and failures remain contained.
+3. **Shared multi-consumer Tier-1 leaf**: extracting an infrastructure capability needed by two or more sibling plugins, preventing horizontal sibling-to-sibling dependencies.
+4. **30,000-line cap split**: splitting a model family strictly along the host/device boundary—pure-C++ orchestration in `model-<family>` and CUDA `.cu` kernels in `ops-<family>` communicating via a model-private flat POD launcher table (`sglang.ops.<family>`).
 
-| Value | Ownership and lifetime |
-| --- | --- |
-| `SglangPluginArgsV1` | Host-owned; copy retained arguments. |
-| `SglangHostV1` | Host-owned; call `resolve` and `track_cleanup` synchronously inside `start`. |
-| Instance | Package-owned; returned by `start`, passed to `get_capability` and `stop`. |
-| `SglangCapabilityV1` | Borrowed table + context; valid while the consumer runs and admitted work drains. |
-| `SglangErrorV1` | Caller-owned 512-byte buffer; callbacks return `0` on success or nonzero with a NUL-terminated diagnostic. |
+### Enforced mechanical invariants
 
-Contain C++ exceptions at the C ABI boundary and release resources inside their owning package. Register external side effects via `track_cleanup` in acquisition order (including partial failed starts); cleanup runs in reverse order after `stop`. Optional `validate_args` runs side-effect-free in dependency order before startup; optional `usage` serves `--help` without starting packages. Live workers may call `report_fatal` (guarded by host `struct_size`) and exit so the launcher shuts down with status 1.
+Pre-commit and `tests/test_plugin_architecture_contract.py` enforce these structural rules on every change:
 
-## Startup, readiness, and shutdown
-
-Select a trusted local manifest with `--plugin-manifest PATH` (defaulting to `runtime.json` beside the binary); relative library paths resolve from the manifest. `sglang-server` opens its loopback HTTP listener before loading plugins and weights so `GET /ready` returns `503` (`"offline"`) during startup and `200` (`{"ready":true}`) once active. Inspect `GET /ready` and `GET /_runtime` before sending traffic. On `SIGINT`, `SIGTERM`, or fatal worker failure, the server enters shutdown, runs registered quiesce hooks and scheduler drain, stops the HTTP listener, waits for in-flight requests to finish, and tears down plugins in reverse dependency order.
+- **100% dynamic plugins**: every directory in `packages/*` builds a shared V2 plugin (`set_kind("shared")` + `sglang.plugin` or `sglang.plugin.v2`), with zero cross-package `.a` exports.
+- **Strict isolation**: zero cross-package `detail/` includes, zero `.cu` symlinks, and zero model compile macros (such as `SGLANG_HTTP_DEEPSEEK_V41` or `SGLANG_HTTP_STANDALONE`) in shared plugins—branch at runtime on `SglangModelScalarProfileV2::feature_flags`.
+- **Clean ABI and binary hygiene**: pure-C11 public ABI headers under `core/include/sglang/`, `sglang_plugin_v2` as the sole exported symbol, zero `STB_GNU_UNIQUE` symbols, zero `atexit` / `__cxa_thread_atexit` imports, and `<= 30,000` physical lines per plugin.

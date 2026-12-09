@@ -1,0 +1,125 @@
+#pragma once
+#include "sglang/decoder.h"
+#include "sglang/decoder_constraint.h"
+#include "sglang/model_deepseek_v41/attention.h"
+#include <atomic>
+#include <mutex>
+namespace sglang::deepseek_v41 {
+struct Session;
+inline constexpr int32_t eos_id = 1, padding_id = 2, row_limit = 32768, lane_limit = 24,
+                         target_prompt_score_rows = 128;
+struct ImageInput {
+    VisionGrid grid{};
+    int32_t rows = 0;
+    std::vector<float> patches;
+    std::array<uint8_t, 32> digest{};
+    std::string digest_text;
+    SglangModelMediaInfoV1 info{};
+};
+struct RequestImage {
+    std::shared_ptr<const ImageInput> input;
+    int32_t offset;
+    DeviceBuffer embedding;
+};
+struct ImageSlice {
+    RequestImage* image;
+    int32_t source, target, rows;
+};
+std::vector<RequestImage> request_images(const void* inst, const SglangModelMediaV1* h,
+                                         std::span<const int32_t> tok);
+struct Settings {
+    std::filesystem::path checkpoint = "/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash";
+    int32_t device = 0, draft_steps = 5;
+    double utilization = decoder_default_gpu_memory_utilization;
+    bool model_sampling = true;
+};
+struct Runtime {
+    Runtime(Settings cfg, SglangCapabilityV1 transport, uint64_t startup_time,
+            SglangCapabilityV1 exec);
+    Settings settings;
+    const SglangDepV1& dep;
+    void* dep_context;
+    const SglangCapabilityV1 execution;
+    std::array<int, dep_ranks> devices;
+    Tokenizer tokenizer;
+    Checkpoint checkpoint;
+    std::string checkpoint_path, generation_defaults;
+    SglangModelProfileV1 profile{};
+    uint64_t startup;
+    std::mutex session_mutex;
+    std::vector<const Session*> sessions;
+};
+std::shared_ptr<const TokenConstraint> native_constraint(const SglangModelConstraintV1* h) noexcept;
+size_t memory_budget(size_t cap, double util) noexcept;
+int exception_status(SglangErrorV1* err) noexcept;
+struct TargetState;
+struct TargetAttentionSpec {
+    std::span<const AttentionLane> lanes;
+    int32_t row_count = 0;
+    bool has_images = false;
+    bool full_verification = false;
+};
+struct TargetRankBatch {
+    std::span<const AttentionLane> lanes;
+    std::span<const int32_t> tokens;
+    std::span<const std::array<int32_t, 4>> history;
+    std::span<const ImageSlice> images;
+    bool full_verification = false;
+};
+struct TargetScoreRange {
+    size_t offset = 0, count = 0;
+};
+struct TargetContext {
+    int32_t lane = 0, row = 0, position = 0, count = 0;
+};
+struct TargetModelConfig {
+    int32_t lanes = 0, page_tokens = 0, page_capacity = 0, max_rows = 0;
+    bool draft = false;
+};
+struct SampleLogitSlice {
+    int32_t rank = 0, offset = 0;
+};
+struct MediaRootRestore {
+    int32_t rank = 0, lane = 0, slot = 0, replay = 0, hit = 0;
+};
+struct TargetModel {
+    TargetModel(const Checkpoint& ckpt, const Tokenizer& tok, const SglangDepV1& api,
+                SglangDepGroupV1* g, TargetModelConfig cfg);
+    void allocate_pages(int32_t cap);
+    void reserve_workspace(int32_t rows);
+    void prepare_transport();
+    void prepare_decode_graphs(int32_t max_rows, bool capture = true, bool ret = false);
+    void prepare_attention(const std::array<TargetAttentionSpec, dep_ranks>& s, bool graph = false);
+    void forward(const std::array<TargetRankBatch, dep_ranks>& b, bool graph = false);
+    std::span<const float> logits(int32_t r, std::span<const int32_t> rows);
+    float* launch_logits(int32_t r, std::span<const int32_t> rows,
+                         std::span<const TargetScoreRange> ranges,
+                         std::span<const OrdinarySample> ord, bool verify);
+    std::span<const float> read_logits(int32_t r);
+    std::span<const int32_t> read_samples(int32_t r) const;
+    std::span<const float> read_sample_logits(SampleLogitSlice s);
+    void commit(int32_t r, std::span<const int32_t> ends, std::span<const TargetContext> contexts);
+    void restore_media_root(MediaRootRestore rr);
+    std::array<DraftModel*, dep_ranks> draft() const noexcept;
+    size_t index_page_bytes(int32_t r) const noexcept;
+    size_t device_bytes() const noexcept;
+    std::array<cudaStream_t, dep_ranks> streams() const noexcept;
+    void synchronize() const;
+    std::shared_ptr<TargetState> state_;
+};
+struct SessionState;
+struct Session {
+    Session(Runtime& rt, const SglangModelDepOptionsV1& o);
+    void admit(int32_t r, int32_t l, const SglangModelRequestV1& req, int32_t hit, int32_t replay,
+               const SglangModelDepMediaReplayV1* m = nullptr);
+    void cancel(int32_t r, int32_t l);
+    int advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV1> p,
+                SglangModelDepStepSinkV1 sink, void* ctx, SglangErrorV1* err);
+    int32_t page_capacity() const noexcept;
+    size_t device_bytes() const noexcept;
+    size_t workspace_available(size_t r) const;
+    bool available() const noexcept;
+    void quiesce();
+    std::shared_ptr<SessionState> state_;
+};
+}

@@ -1,0 +1,79 @@
+#include "sglang/text/quantization/quantize_warp.cuh"
+#if defined(__CUDA_ARCH__) || !defined(SGLANG_TEXT_DEVICE_ONLY)
+namespace sglang::text_kernel {
+__device__ __inline_hint__ float warp_sum(float value) {
+    for (int offset = warp_width / 2; offset > 0; offset /= 2)
+        value += __shfl_down_sync(warp_mask, value, offset);
+    return value;
+}
+__device__ __inline_hint__ float warp_max(float value) {
+    for (int offset = warp_width / 2; offset > 0; offset /= 2)
+        value = fmaxf(value, __shfl_down_sync(warp_mask, value, offset));
+    return value;
+}
+__device__ __inline_hint__ uint4 load_128(const void* address) {
+    uint4 bits;
+    asm("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(bits.x), "=r"(bits.y), "=r"(bits.z), "=r"(bits.w)
+        : "l"(__cvta_generic_to_global(address))
+        : "memory");
+    return bits;
+}
+__device__ __inline_hint__ __nv_bfloat16 swiglu(const __nv_bfloat162& gate_up) {
+    const float value = __bfloat162float(gate_up.x);
+    const auto activated = __float2bfloat16_rn(value / (1.0F + expf(-value)));
+    return __float2bfloat16_rn(__bfloat162float(activated) * __bfloat162float(gate_up.y));
+}
+__device__ __inline_hint__ void quantize_warp_pairs(const __nv_bfloat162 (&pairs)[2],
+                                                    QuantizeWarpPosition position,
+                                                    TextFp8Activation output) {
+    const float4 values{
+        __bfloat162float(pairs[0].x),
+        __bfloat162float(pairs[0].y),
+        __bfloat162float(pairs[1].x),
+        __bfloat162float(pairs[1].y),
+    };
+    const float warp_maximum = warp_max(
+        fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)), fmaxf(fabsf(values.z), fabsf(values.w))));
+    float reciprocal = 0.0F;
+    if (position.lane == 0) {
+        const float scale = __fdiv_rn(fmaxf(quant_epsilon, warp_maximum), fp8_max);
+        output.scales[position.group] = scale;
+        reciprocal = __fdiv_rn(1.0F, scale);
+    }
+    reciprocal = __shfl_sync(warp_mask, reciprocal, 0);
+    *reinterpret_cast<__nv_fp8x4_storage_t*>(output.values + position.offset) =
+        __nv_fp8x4_e4m3(float4{
+                            values.x * reciprocal,
+                            values.y * reciprocal,
+                            values.z * reciprocal,
+                            values.w * reciprocal,
+                        })
+            .__x;
+}
+template <bool ApplySwiglu>
+__device__ __inline_hint__ void quantize_warp(QuantizeWarpInputs inputs, int width,
+                                              TextFp8Activation output) {
+    static_assert(text_fp8_group_size == warp_width * 4);
+    const int group = static_cast<int>((blockIdx.x * block_warps) + (threadIdx.x / warp_width));
+    if (group >= width / text_fp8_group_size)
+        return;
+    const int lane = static_cast<int>(threadIdx.x % warp_width);
+    const auto offset = (group * text_fp8_group_size) + (lane * 4);
+    const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(inputs.input + offset);
+    auto first = pairs[0];
+    auto second = pairs[1];
+    if constexpr (ApplySwiglu) {
+        const auto* up_pairs = reinterpret_cast<const __nv_bfloat162*>(inputs.up + offset);
+        first = __halves2bfloat162(swiglu({__low2bfloat16(first), __low2bfloat16(up_pairs[0])}),
+                                   swiglu({__high2bfloat16(first), __high2bfloat16(up_pairs[0])}));
+        second =
+            __halves2bfloat162(swiglu({__low2bfloat16(second), __low2bfloat16(up_pairs[1])}),
+                               swiglu({__high2bfloat16(second), __high2bfloat16(up_pairs[1])}));
+    }
+    quantize_warp_pairs({first, second}, {group, offset, lane}, output);
+}
+template __device__ void quantize_warp<false>(QuantizeWarpInputs, int, TextFp8Activation);
+template __device__ void quantize_warp<true>(QuantizeWarpInputs, int, TextFp8Activation);
+}
+#endif

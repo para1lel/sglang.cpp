@@ -1,9 +1,32 @@
 #pragma once
 
+#include "sglang/decoder_batch.h"
 #include "sglang/decoder_internal.h"
+#include "sglang/execution/cuda_api.h"
+#include "sglang/text/gdn_local.h"
 #include "sglang/text/gqa/gqa_decode_long.cuh"
+#include "sglang/text/target_fp8.h"
+
+#include <initializer_list>
 
 namespace sglang::decoder {
+
+struct VerificationCopyRows {
+    static constexpr int capacity = SGLANG_CUDA_ROW_CAPACITY;
+    void* destination[capacity];
+};
+
+struct VerificationEmbeddingTokens {
+    int id[VerificationCopyRows::capacity];
+};
+
+cudaError_t gather_verification_embeddings(const __nv_bfloat16* w, int vocab,
+                                           const VerificationEmbeddingTokens& tok,
+                                           const VerificationCopyRows& out, int n, cudaStream_t s);
+cudaError_t gather_verification_embeddings(const __nv_bfloat16* w, const int* dev_tok,
+                                           const VerificationCopyRows& out, int n, cudaStream_t s);
+cudaError_t scatter_verification_hidden(const __nv_bfloat16* src, const VerificationCopyRows& out,
+                                        int n, cudaStream_t s);
 
 struct DraftDepthScratch;
 struct MtpDraftInput;
@@ -51,9 +74,6 @@ inline constexpr int verification_packet_rows =
 inline constexpr int wide_mtp_rows = 2 * verification_packet_rows;
 inline constexpr int max_wide_mtp_rows = max_wide_mtp_lanes * target_verify_max_rows;
 
-void project_verification_bf16(Bf16Weight weight, const VerificationRow* rows, int count,
-                               Bf16* Workspace::* output, cudaStream_t stream);
-
 struct VerificationWorkspace {
     VerificationWorkspace(Allocations& memory, int rows, bool rank_local = false,
                           const VerificationWorkspace* shared_head = nullptr);
@@ -78,73 +98,30 @@ struct VerificationGraphBinding {
 template <>
 VerificationGraphBinding* Allocations::allocate<VerificationGraphBinding>(std::size_t count);
 
-struct VerificationGraphLaneShape {
-    int rows = 0;
-    int short_split_begin = 0;
-    int split_begin = 0;
-    int long_begin = 0;
-    bool operator==(const VerificationGraphLaneShape& other) const;
-};
-
-struct VerificationGraphShape {
-    std::array<VerificationGraphLaneShape, max_wide_mtp_lanes> lanes;
-    static constexpr int packets = max_wide_mtp_rows / verification_packet_rows;
-    std::array<int, packets> packet_rows{};
-    std::array<gqa_decode::SplitVariant, packets> split{};
-    std::array<gqa_decode::LongDecodeShape, packets> long_decode{};
-    bool packed = false;
-    bool operator==(const VerificationGraphShape& other) const;
-};
-
-struct VerificationGraphScratch {
-    explicit VerificationGraphScratch(int device);
-    void prepare(const DecoderModel& model, int lanes, bool packed);
-    bool upload(const VerificationSequence* sequences, int count, const VerificationRow* rows,
-                int total, const VerificationGraphShape& shape, cudaStream_t stream);
-
-    Allocations memory;
-    std::array<std::unique_ptr<Allocations>, max_wide_mtp_lanes> workspace_allocations;
-    int prepared_lanes = 0;
-    std::array<std::optional<VerificationWorkspace>, max_wide_mtp_lanes> workspaces;
-    std::uint8_t* packed_activation = nullptr;
-    VerificationGraphBinding* device_binding;
-    std::shared_ptr<VerificationGraphBinding> host_binding;
-};
-
 struct VerificationGraph {
+    struct Impl;
     explicit VerificationGraph(Allocations& owner);
+    ~VerificationGraph();
     bool replay(const DecoderModel& model, const VerificationSequence* sequences, int count,
                 VerificationRow* rows, int total, bool packed, cudaStream_t stream);
 
-    std::reference_wrapper<Allocations> execution;
-    struct Slot {
-        VerificationGraphShape shape{};
-        std::uint64_t used = 0;
-    };
-    std::array<Slot, Allocations::verification_graph_slots> slots{};
-    std::uint64_t clock = 0;
-    std::unique_ptr<VerificationGraphScratch> scratch;
+    std::unique_ptr<Impl> impl;
 };
 
-class MtpConstraintRound {
-  public:
+struct MtpConstraintRound {
     MtpConstraintRound(Request& request, const TokenConstraint& constraint, int rows);
 
     void begin(const ConstraintCursor& committed, int remaining);
     bool advance(int token);
-    const ConstraintCandidates& candidates(int row) const;
-    int rows() const;
-
-  private:
     void prepare(int row);
 
-    const TokenConstraint* constraint_;
-    ConstraintCursor cursor_;
-    std::byte* staging_;
-    std::size_t stride_;
-    int remaining_ = 0;
-    int prepared_rows_ = 0;
-    std::array<ConstraintCandidates, target_verify_max_rows> rows_{};
+    const TokenConstraint* constraint;
+    ConstraintCursor cursor;
+    std::byte* staging;
+    std::size_t stride;
+    int remaining = 0;
+    int prepared_rows = 0;
+    std::array<ConstraintCandidates, target_verify_max_rows> rows{};
 };
 
 struct MtpRound {
@@ -161,21 +138,16 @@ struct MtpRound {
     const Bf16* draft_hidden = nullptr;
     int drafted = 0;
     int consumed = 0;
-
     const MediaPrefill* media = nullptr;
     const DecoderOptions* minimum_options = nullptr;
     const AdjustedLogitsWorkspace* adjustment = nullptr;
 
-    int rotary_delta() const;
-    MtpDraftInput draft_input(int row_position, int token, const Bf16* hidden) const;
     using Emit = std::function<bool(int, const Bf16*, bool, int)>;
     using Cancel = std::function<bool()>;
 
+    MtpDraftInput draft_input(int row_position, int token, const Bf16* hidden) const;
     int rows() const;
-    bool masks_stops(int row) const;
     int winner(int row) const;
-    static bool propose_all(MtpRound* rounds, int count, const ConstraintWorkspace& scratch,
-                            cudaStream_t stream, const Cancel& cancel);
     static bool propose_packets(MtpRound* rounds, int count, const ConstraintWorkspace& scratch,
                                 cudaStream_t stream, const Cancel& cancel);
     static void propose_depth(MtpRound* rounds, int count, const DraftDepthScratch& scratch,
@@ -184,59 +156,197 @@ struct MtpRound {
     bool commit(const Emit& emit, cudaStream_t stream, const Cancel& cancel, MtpDraftInput* repair);
 };
 
-class TargetVerification {
-  public:
-    TargetVerification(Request& request, int capacity, int prefix, int rows, bool logits,
+struct TargetVerification {
+    TargetVerification(Request& request, int capacity, int prefix, int rows,
                        cudaStream_t stream = nullptr,
                        std::shared_ptr<TextLogitCandidate> winners = nullptr,
                        int generated_top_logprobs = -1, bool rank_local_gdn = false);
 
     void begin(int position, int count, cudaStream_t stream);
-    void cancel_unlaunched();
-    bool can_begin(int position, int count, cudaStream_t stream) const;
     VerificationRow row(int index);
     const Workspace* checkpoint_row(int index);
     bool graph_eligible(const VerificationSequence& sequence, bool split_attention) const;
-    void use_graph_workspace(VerificationWorkspace& workspace);
     gdn_replay_ssm::Lane gdn_lane(int layer);
     void constrain(const MtpConstraintRound& constraint, const ConstraintWorkspace& scratch,
                    const SamplingParameters* sampling, int first_output, void* sampling_scratch);
     void enqueue_generated_logprobs(int row, void* scratch, const float* adjusted);
-    void read();
     static void read_all(TargetVerification* const* verifiers, int count, cudaStream_t stream);
     void commit(int count);
 
     int winner(int index, bool sampled = false, bool constrained = false) const;
-    bool needs_logits() const;
-    const Bf16* logits(int index) const;
-    bool needs_generated_logprobs() const;
     std::shared_ptr<const DecoderTokenLogprobs> generated_logprobs(int index) const;
-    int pending_rows() const;
-    bool rank_local_gdn() const;
-    cudaStream_t stream() const;
 
-    Bf16* bf16_head_staging() const;
-    Bf16* bf16_head_logits_staging() const;
-
-  private:
-    void enqueue_results();
-    VerificationWorkspace& workspace();
-
-    std::reference_wrapper<Request> request_;
-    cudaStream_t stream_;
-    int capacity_;
-    int valid_prefix_;
-    int pending_rows_ = 0;
-    bool ready_ = false;
-    std::optional<VerificationWorkspace> eager_workspace_;
-    VerificationWorkspace* active_workspace_ = nullptr;
-    TextLogitCandidate* host_winners_;
-    Bf16* host_logits_;
-    GeneratedLogprobReadback* host_generated_logprobs_ = nullptr;
-    int generated_top_logprobs_;
-    bool rank_local_gdn_ = false;
+    std::reference_wrapper<Request> request;
+    cudaStream_t stream;
+    int capacity;
+    int valid_prefix;
+    int pending_rows = 0;
+    bool ready = false;
+    std::optional<VerificationWorkspace> eager_workspace;
+    VerificationWorkspace* active_workspace = nullptr;
+    TextLogitCandidate* host_winners;
+    GeneratedLogprobReadback* host_generated_logprobs = nullptr;
+    int generated_top_logprobs;
+    bool rank_local_gdn = false;
 };
 
+void free_pinned_verifier(void* results);
 std::shared_ptr<TextLogitCandidate> prepare_verification_winners(int slots);
 
+PagedDecodeBuffers paged_gqa_buffers(const Workspace& work);
+bool short_split_verify_position(const VerificationRow& row);
+
+struct GqaVerifyRowsRange {
+    int count;
+    int cache_index;
+};
+
+using GqaVerifySelection = std::array<bool, max_wide_mtp_rows>;
+
+struct GqaVerifyRemainder {
+    const void* context;
+    void (*attend)(const void*, const GqaVerifySelection&);
+};
+
+bool try_gqa_verify_batch(const GqaLayer& layer, const VerificationRow* rows,
+                          GqaVerifyRowsRange range, cudaStream_t stream, bool short_split = false);
+bool try_gqa_verify_short(const GqaLayer& layer, const VerificationRow* rows,
+                          GqaVerifyRowsRange range, cudaStream_t stream, bool share_kv = false);
+int plan_gqa_verify_long(const VerificationRow* rows, GqaVerifyRowsRange range,
+                         gqa_decode::LongBatch& read, GqaVerifySelection& sel);
+bool try_gqa_verify_long(const GqaLayer& layer, const VerificationRow* rows, int count, int ci,
+                         cudaStream_t stream, GqaVerifyRemainder remainder);
+
+class TensorParallel;
+
+namespace tp_verify_graph {
+
+inline constexpr int max_lanes = 2 * wide_mtp_lanes;
+inline constexpr int max_rows = max_lanes * target_verify_max_rows;
+inline constexpr int short_capacity = target_split_first_position;
+
+int packet_rows(const VerificationRow* rows, int remaining);
+
+struct SplitGroup {
+    int first;
+    int count;
+    gqa_decode::SplitVariant variant;
+    bool operator==(const SplitGroup& other) const;
+};
+
+struct GqaBinding {
+    PagedDecodeLane reads[max_rows];
+    gqa_decode::LongGraphBinding long_reads[max_lanes];
+};
+
+class Graph;
+
+struct Submission {
+    Submission(TensorParallel& transport, Graph* graph) noexcept;
+    ~Submission();
+    Submission(const Submission&) = delete;
+    Submission& operator=(const Submission&) = delete;
+    Submission(Submission&&) = delete;
+    Submission& operator=(Submission&&) = delete;
+
+  private:
+    TensorParallel& group;
+    Graph* owner;
+    int uncaught;
+};
+
+bool owns_collective(const cudaStream_t streams[], int rows);
+void record_collective(cudaStream_t stream, bool two_shot = false);
+bool run_gdn(cudaStream_t stream, int layer, TextGdnWeights weights);
+bool close(std::shared_ptr<Graph>& owner, TensorParallel& group,
+           bool device_fenced = false) noexcept;
+
+struct DeviceBinding {
+    int tokens[decoder_batch_max_lanes]{};
+    SglangCudaRowPairV1 resident[max_rows]{};
+    SglangCudaRowPairV1 request[max_rows]{};
+    BatchDecodeBinding decode[decoder_batch_max_lanes];
+    int rotary[max_rows]{};
+    GqaBinding gqa[full_attention_layers];
+    gdn_replay_ssm::Lane gdn[gdn_layers][max_lanes];
+};
+
+bool short_split_readable(const DeviceBinding& staging, const std::array<int, max_rows>& rows,
+                          int count);
+
+struct HostBinding {
+    cudaStream_t stream = nullptr;
+    DeviceBinding* device = nullptr;
+    int rows = 0;
+    int lanes = 0;
+    int depth = 0;
+    std::array<int, max_rows> short_rows{};
+    int short_count = 0;
+    std::array<int, max_rows> split_rows{};
+    std::array<SplitGroup, max_rows / verification_packet_rows> splits{};
+    int split_groups = 0;
+    int long_count = 0;
+    gqa_decode::LongDecodeShape long_shape{};
+    std::uint32_t decode_split = 0;
+    int gqa_calls = 0;
+    int gdn_calls = 0;
+    int collectives = 0;
+    int two_shot = 0;
+    std::array<int, max_rows> short_split_rows{};
+    int short_split_count = 0;
+};
+
+HostBinding* binding(cudaStream_t stream);
+cudaError_t read(const GqaBinding* live, const std::array<int, max_rows>& indices, int rows,
+                 int query_heads, cudaStream_t stream);
+}
+
+template <>
+tp_verify_graph::DeviceBinding*
+Allocations::allocate<tp_verify_graph::DeviceBinding>(std::size_t count);
+
+namespace forward_detail {
+
+void project(Bf16Weight weight, const Bf16* input, Bf16* output, cudaStream_t stream);
+
+struct LayerProjection {
+    Fp8Weight weight;
+    decltype(&Workspace::hidden) output = nullptr;
+};
+
+template <typename Lane> Workspace& workspace(const Lane& lane);
+Workspace& workspace(const VerificationRow& row);
+Workspace& workspace(const BatchGraphLane& lane);
+
+void embed_forward_lanes(const Bf16* embedding, const ForwardLane* lanes, int count,
+                         cudaStream_t stream, const char* operation);
+
+static_assert(wide_mtp_rows == text_target_fp8_m40_rows);
+static_assert(2 * wide_mtp_rows == text_target_fp8_m80_rows);
+static_assert(max_wide_mtp_rows == text_target_fp8_m160_rows);
+
+template <typename Lane> struct LayerBatch {
+    const Lane* lanes;
+    int count = 0;
+    cudaStream_t stream = nullptr;
+    std::uint8_t* packed_activation = nullptr;
+    Bf16* const* attention_output = nullptr;
+    Bf16* const* hidden_output = nullptr;
+    bool tensor_parallel = false;
+    bool singleton_verify_activation = false;
+    const TextFp8Activation* projection_override = nullptr;
+
+    GqaGeometry gqa_geometry() const;
+    bool single_decode() const;
+    int projection_rows(int group) const;
+    void normalize(const Bf16* weight, const char* operation,
+                   Bf16* Workspace::* branch = nullptr) const;
+    void quantize(Bf16* Workspace::* src, int width) const;
+    void project(Fp8Weight weight, Bf16* Workspace::* output) const;
+    void project_group(std::initializer_list<LayerProjection> ls) const;
+};
+
+template <typename Lane> void run_gdn(const GdnLayer& layer, const LayerBatch<Lane>& batch, int si);
+template <typename Lane> void run_gqa(const GqaLayer& layer, const LayerBatch<Lane>& batch, int ci);
+}
 }

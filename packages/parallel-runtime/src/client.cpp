@@ -6,261 +6,179 @@
 
 namespace sglang::decoder {
 namespace {
-
-const SglangParallelV1& parallel_api(const SglangCapabilityV1& capability) {
-    const auto* api = static_cast<const SglangParallelV1*>(capability.api);
-    if (api == nullptr || api->struct_size < sizeof(*api) || api->place == nullptr ||
-        api->create == nullptr || api->quiesce == nullptr || api->destroy == nullptr ||
-        api->warm_nccl == nullptr || api->allreduce_bf16 == nullptr ||
-        api->allgather_bf16 == nullptr || api->broadcast_int32 == nullptr ||
-        api->try_allreduce_rms_quantize == nullptr || api->graph_flags == nullptr ||
-        api->record_fused_graph_replay == nullptr || api->fail_fused_graph_replay == nullptr ||
-        api->snapshot_transport == nullptr)
+const SglangParallelV1& api_of(const SglangCapabilityV1& c) {
+    const auto* a = static_cast<const SglangParallelV1*>(c.api);
+    if (a == nullptr || a->struct_size < sizeof(*a) || a->place == nullptr ||
+        a->create == nullptr || a->destroy == nullptr || a->exec == nullptr)
         throw std::invalid_argument("Invalid tensor-parallel capability.");
-    return *api;
+    return *a;
 }
-
-void check_result(int result, const SglangErrorV1& error,
-                  TensorParallel::ThrowCudaError cuda_error) {
-    if (result == 0)
+void check_res(int rc, const SglangErrorV1& e, TensorParallel::ThrowCudaError ce) {
+    if (rc == 0)
         return;
-    if (result == SGLANG_PARALLEL_INVALID_ARGUMENT)
-        throw std::invalid_argument(error.message);
-    if (result > 0 && cuda_error != nullptr)
-        cuda_error(result, error.message);
-    throw std::runtime_error(error.message);
+    if (rc == SGLANG_PARALLEL_INVALID_ARGUMENT)
+        throw std::invalid_argument(e.message);
+    if (rc > 0 && ce != nullptr)
+        ce(rc, e.message);
+    throw std::runtime_error(e.message);
 }
-
-template <typename Value, typename Pointer>
-std::array<Value*, SGLANG_PARALLEL_MAX_RANKS> rank_pointers(Pointer* const* source, int ranks) {
-    if (source == nullptr)
+template <typename V, typename P> std::array<V*, 2> ptrs(P* const* s, int n) {
+    if (s == nullptr)
         throw std::invalid_argument("Missing tensor-parallel rank buffers");
-    std::array<Value*, SGLANG_PARALLEL_MAX_RANKS> result{};
-    for (int rank = 0; rank < ranks; ++rank)
-        result[rank] = source[rank];
-    return result;
+    return {n > 0 ? s[0] : nullptr, n > 1 ? s[1] : nullptr};
 }
-
-struct CaptureTarget {
-    const cudaStream_t* streams;
-    TensorParallel::RecordCapture record;
+struct CapCtx {
+    const cudaStream_t* s;
+    TensorParallel::RecordCapture r;
 };
-
-void record_capture(const void* context, int32_t two_shot) noexcept {
-    const auto& target = *static_cast<const CaptureTarget*>(context);
-    target.record(target.streams[0], two_shot != 0);
+void note_cap(const void* c, int32_t ts) noexcept {
+    const auto& t = *static_cast<const CapCtx*>(c);
+    t.r(t.s[0], ts != 0);
 }
-
-SglangParallelCaptureV1 capture_binding(int rows, const CaptureTarget& target) {
-    return {rows, &target, target.record != nullptr ? record_capture : nullptr};
+SglangParallelOpV1 mk_op(int32_t kind, std::size_t count = 0) noexcept {
+    SglangParallelOpV1 op{};
+    return op.kind = kind, op.count = count, op;
 }
-
-int start_snapshot(void* context, const SglangParallelCounterInfoV1* info,
-                   const SglangParallelRankCountersV1* counters) noexcept {
-    try {
-        auto& out = *static_cast<TpArCounters*>(context);
-        if (info->ranks < 1 || info->ranks > SGLANG_PARALLEL_MAX_RANKS || counters == nullptr)
-            return 1;
-        out.ranks = info->ranks;
-        out.mnnvl_built = info->mnnvl_built != 0;
-        out.mnnvl_active = info->mnnvl_active != 0;
-        out.per_rank.assign(counters, counters + info->ranks);
-        out.widths.reserve(info->widths);
-        return 0;
-    } catch (...) {
-        return 1;
-    }
+bool flag_of(const SglangParallelV1* api, unsigned mask, SglangParallelGroupV1* g,
+             std::size_t n) noexcept {
+    int32_t o = 0;
+    SglangErrorV1 e{};
+    const auto op = mk_op(SGLANG_PAR_OP_GRAPH_FLAGS, n);
+    return api->exec(g, &op, &o, &e) == 0 && (static_cast<unsigned>(o) & mask) != 0;
 }
-
-int add_width(void* context, const SglangParallelWidthCountersV1* counters) noexcept {
-    try {
-        auto& out = *static_cast<TpArCounters*>(context);
-        auto& entry = out.widths.emplace_back();
-        entry.width = counters->width;
-        entry.mnnvl_calls_total.assign(counters->mnnvl_calls_total,
-                                       counters->mnnvl_calls_total + out.ranks);
-        entry.nccl_calls_total.assign(counters->nccl_calls_total,
-                                      counters->nccl_calls_total + out.ranks);
-        entry.bytes_payload_total.assign(counters->bytes_payload_total,
-                                         counters->bytes_payload_total + out.ranks);
-        return 0;
-    } catch (...) {
-        return 1;
-    }
 }
-
+bool MnnvlRmsQuantizeRows::supports(int count) {
+    return count > 0 && count <= size;
 }
-
-std::array<int, 2> TensorParallel::place(const SglangCapabilityV1& capability, int primary,
-                                         int ranks) {
-    std::array<int, SGLANG_PARALLEL_MAX_RANKS> placement{-1, -1};
-    SglangErrorV1 error{};
-    const int result = parallel_api(capability)
-                           .place(capability.context, primary, ranks, placement.data(), &error);
-    check_result(result, error, nullptr);
-    return placement;
+std::array<int, 2> TensorParallel::place(const SglangCapabilityV1& cap, int pri, int ranks) {
+    std::array<int, 2> o{-1, -1};
+    SglangErrorV1 e{};
+    return check_res(api_of(cap).place(cap.context, pri, ranks, o.data(), &e), e, nullptr), o;
 }
-
-TensorParallel::TensorParallel(const SglangCapabilityV1& capability, ThrowCudaError cuda_error)
-    : api_(&parallel_api(capability)), context_(capability.context), cuda_error_(cuda_error) {
+TensorParallel::TensorParallel(const SglangCapabilityV1& cap, ThrowCudaError ce)
+    : api_(&api_of(cap)), context_(cap.context), cuda_error_(ce) {
 }
-
-std::unique_ptr<TensorParallel> TensorParallel::create(const SglangCapabilityV1& capability,
-                                                       const int* devices, int ranks,
-                                                       const std::size_t* workspace_limits,
-                                                       ThrowCudaError cuda_error) {
-    auto group = std::unique_ptr<TensorParallel>(new TensorParallel(capability, cuda_error));
-    SglangErrorV1 error{};
-    const int result = group->api_->create(group->context_, devices, ranks, workspace_limits,
-                                           &group->group_, &group->info_, &error);
-    group->require(result, error);
-    return group;
+std::unique_ptr<TensorParallel> TensorParallel::create(const SglangCapabilityV1& cap,
+                                                       const int* devs, int ranks,
+                                                       const std::size_t* lim, ThrowCudaError ce) {
+    std::unique_ptr<TensorParallel> g(new TensorParallel(cap, ce));
+    SglangErrorV1 e{};
+    check_res(g->api_->create(g->context_, devs, ranks, lim, &g->group_, &g->info_, &e), e, ce);
+    return g;
 }
-
 TensorParallel::~TensorParallel() {
-    if (group_ == nullptr)
-        return;
-    SglangErrorV1 error{};
-    if (api_->destroy(context_, group_, &error) != 0)
-        std::cerr << "Tensor-parallel teardown retained resources: " << error.message << '\n';
+    SglangErrorV1 e{};
+    if (group_ != nullptr && api_->destroy(context_, std::exchange(group_, nullptr), &e) != 0)
+        std::cerr << "sglang parallel destroy failed: " << e.message << '\n';
 }
-
-void TensorParallel::require(int result, const SglangErrorV1& error) const {
-    check_result(result, error, cuda_error_);
+std::int32_t TensorParallel::exec(const SglangParallelOpV1& op) const {
+    std::int32_t o = 0;
+    SglangErrorV1 e{};
+    return check_res(api_->exec(group_, &op, &o, &e), e, cuda_error_), o;
 }
-
 int TensorParallel::rank_count() const noexcept {
     return info_.ranks;
 }
-
 int TensorParallel::device(int rank) const {
-    if (rank < 0 || rank >= rank_count())
-        throw std::invalid_argument("TensorParallel::device requires a rank of the group.");
+    if (rank < 0 || rank >= info_.ranks)
+        throw std::out_of_range("Tensor-parallel rank out of range");
     return info_.devices[rank];
 }
-
 void TensorParallel::quiesce() {
-    SglangErrorV1 error{};
-    require(api_->quiesce(group_, &error), error);
+    (void)exec(mk_op(SGLANG_PAR_OP_QUIESCE));
 }
-
-void TensorParallel::warm_nccl(__nv_bfloat16* const buffers[], const cudaStream_t streams[],
-                               std::size_t count) {
-    const auto values = rank_pointers<void>(buffers, rank_count());
-    SglangErrorV1 error{};
-    require(api_->warm_nccl(group_, values.data(), streams, count, &error), error);
+void TensorParallel::warm_nccl(__nv_bfloat16* const b[], const cudaStream_t s[], std::size_t n) {
+    const auto bp = ptrs<void>(b, info_.ranks);
+    auto op = mk_op(SGLANG_PAR_OP_WARM_NCCL, n);
+    op.buffers = bp.data(), op.streams = s, (void)exec(op);
 }
-
-TpAllReduceRoute TensorParallel::allreduce_bf16(__nv_bfloat16* const buffers[],
-                                                const cudaStream_t streams[], std::size_t count,
-                                                std::optional<int> capture_rows,
-                                                RecordCapture record) {
-    const auto values = rank_pointers<void>(buffers, rank_count());
-    const CaptureTarget target{streams, record};
-    const auto capture = capture_binding(capture_rows.value_or(0), target);
-    SglangErrorV1 error{};
-    int32_t route = 0;
-    require(api_->allreduce_bf16(group_, values.data(), streams, count, &capture, &route, &error),
-            error);
-    return static_cast<TpAllReduceRoute>(route);
+TpAllReduceRoute TensorParallel::allreduce_bf16(__nv_bfloat16* const b[], const cudaStream_t s[],
+                                                std::size_t n, std::optional<int> cap_rows,
+                                                RecordCapture rec) {
+    const auto bp = ptrs<void>(b, info_.ranks);
+    const CapCtx t{s, rec};
+    const SglangParallelCaptureV1 c{cap_rows.value_or(0), &t, rec != nullptr ? note_cap : nullptr};
+    auto op = mk_op(SGLANG_PAR_OP_ALLREDUCE, n);
+    op.buffers = bp.data(), op.streams = s, op.capture = &c;
+    const auto r = exec(op);
+    if (r == SGLANG_PARALLEL_MNNVL_ONESHOT)
+        return TpAllReduceRoute::mnnvl_one_shot;
+    return r == SGLANG_PARALLEL_MNNVL_TWOSHOT ? TpAllReduceRoute::mnnvl_two_shot
+                                              : TpAllReduceRoute::nccl;
 }
-
-void TensorParallel::allgather_bf16(const __nv_bfloat16* const input[],
-                                    __nv_bfloat16* const output[], const cudaStream_t streams[],
-                                    std::size_t rank_elements) {
-    const auto sources = rank_pointers<const void>(input, rank_count());
-    const auto destinations = rank_pointers<void>(output, rank_count());
-    SglangErrorV1 error{};
-    require(api_->allgather_bf16(group_, sources.data(), destinations.data(), streams,
-                                 rank_elements, &error),
-            error);
+void TensorParallel::allgather_bf16(const __nv_bfloat16* const in[], __nv_bfloat16* const out[],
+                                    const cudaStream_t s[], std::size_t n) {
+    const auto ip = ptrs<const void>(in, info_.ranks);
+    const auto ob = ptrs<void>(out, info_.ranks);
+    auto op = mk_op(SGLANG_PAR_OP_ALLGATHER, n);
+    op.buffers = ob.data(), op.inputs = ip.data(), op.streams = s, (void)exec(op);
 }
-
-void TensorParallel::broadcast_int32(std::int32_t* const buffers[], const cudaStream_t streams[],
-                                     std::size_t count, int root) {
-    SglangErrorV1 error{};
-    require(api_->broadcast_int32(group_, buffers, streams, count, root, &error), error);
+bool TensorParallel::try_rms(__nv_bfloat16* const b[], const cudaStream_t s[],
+                             const SglangParallelRmsRowV1* const rows[], int n,
+                             const __nv_bfloat16* const gains[], int cap_rows, RecordCapture rec) {
+    const auto bp = ptrs<void>(b, info_.ranks);
+    const auto gp = ptrs<const void>(gains, info_.ranks);
+    const CapCtx t{s, rec};
+    const SglangParallelCaptureV1 c{cap_rows, &t, rec != nullptr ? note_cap : nullptr};
+    auto op = mk_op(SGLANG_PAR_OP_RMS_QUANTIZE, static_cast<std::size_t>(n));
+    op.buffers = bp.data(), op.streams = s, op.rows = rows, op.gains = gp.data(), op.capture = &c;
+    return exec(op) != 0;
 }
-
-bool TensorParallel::try_rms(__nv_bfloat16* const buffers[], const cudaStream_t streams[],
-                             const SglangParallelRmsRowV1* const rows[], int row_count,
-                             const __nv_bfloat16* const gains[], int capture_rows,
-                             RecordCapture record) {
-    const auto values = rank_pointers<void>(buffers, rank_count());
-    const auto weights = rank_pointers<const void>(gains, rank_count());
-    const CaptureTarget target{streams, record};
-    const auto capture = capture_binding(capture_rows, target);
-    int32_t submitted = 0;
-    SglangErrorV1 error{};
-    require(api_->try_allreduce_rms_quantize(group_, values.data(), streams, rows, weights.data(),
-                                             row_count, &capture, &submitted, &error),
-            error);
-    return submitted != 0;
-}
-
-bool TensorParallel::try_allreduce_rms_quantize(__nv_bfloat16* const buffers[],
-                                                const cudaStream_t streams[],
+bool TensorParallel::try_allreduce_rms_quantize(__nv_bfloat16* const b[], const cudaStream_t s[],
                                                 const MnnvlRmsQuantizeRows rows[],
-                                                const __nv_bfloat16* const gains[],
-                                                int capture_rows, RecordCapture record) {
-    if (rank_count() != 2 || rows == nullptr || rows[0].count != rows[1].count ||
+                                                const __nv_bfloat16* const g[], int cap,
+                                                RecordCapture rec) {
+    if (info_.ranks != 2 || rows == nullptr || rows[0].count != rows[1].count ||
         rows[0].count > MnnvlRmsQuantizeRows::size)
         return false;
-    const SglangParallelRmsRowV1* descriptors[]{rows[0].entries, rows[1].entries};
-    return try_rms(buffers, streams, descriptors, rows[0].count, gains, capture_rows, record);
+    const SglangParallelRmsRowV1* d[]{rows[0].entries, rows[1].entries};
+    return try_rms(b, s, d, rows[0].count, g, cap, rec);
 }
-
-template <int Width>
-bool TensorParallel::try_allreduce_rms_quantize_wide(__nv_bfloat16* const buffers[],
-                                                     const cudaStream_t streams[],
-                                                     const MnnvlWideRmsQuantizeRows<Width> rows[],
-                                                     const __nv_bfloat16* const gains[],
-                                                     int capture_rows, RecordCapture record) {
-    if (rank_count() != 2 || rows == nullptr)
+template <int W>
+bool TensorParallel::try_allreduce_rms_quantize_wide(__nv_bfloat16* const b[],
+                                                     const cudaStream_t s[],
+                                                     const MnnvlWideRmsQuantizeRows<W> rows[],
+                                                     const __nv_bfloat16* const g[], int cap,
+                                                     RecordCapture rec) {
+    if (info_.ranks != 2 || rows == nullptr || rows[0].count != rows[1].count ||
+        rows[0].count <= 0 || rows[0].count > W)
         return false;
-    const SglangParallelRmsRowV1* descriptors[]{rows[0].entries, rows[1].entries};
-    return try_rms(buffers, streams, descriptors, Width, gains, capture_rows, record);
+    const SglangParallelRmsRowV1* d[]{rows[0].entries, rows[1].entries};
+    return try_rms(b, s, d, rows[0].count, g, cap, rec);
 }
-
 template bool TensorParallel::try_allreduce_rms_quantize_wide<40>(
     __nv_bfloat16* const[], const cudaStream_t[], const MnnvlWideRmsQuantizeRows<40>[],
     const __nv_bfloat16* const[], int, RecordCapture);
 template bool TensorParallel::try_allreduce_rms_quantize_wide<80>(
     __nv_bfloat16* const[], const cudaStream_t[], const MnnvlWideRmsQuantizeRows<80>[],
     const __nv_bfloat16* const[], int, RecordCapture);
-
-bool TensorParallel::supports_mnnvl_oneshot(std::size_t count) const noexcept {
-    return (api_->graph_flags(group_, count) & SGLANG_PARALLEL_ONESHOT) != 0;
+bool TensorParallel::supports_mnnvl_oneshot(std::size_t n) const noexcept {
+    return flag_of(api_, SGLANG_PARALLEL_ONESHOT, group_, n);
 }
-
-bool TensorParallel::supports_mnnvl_twoshot(std::size_t count) const noexcept {
-    return (api_->graph_flags(group_, count) & SGLANG_PARALLEL_TWOSHOT) != 0;
+bool TensorParallel::supports_mnnvl_twoshot(std::size_t n) const noexcept {
+    return flag_of(api_, SGLANG_PARALLEL_TWOSHOT, group_, n);
 }
-
 bool TensorParallel::graph_eligible() const noexcept {
-    return (api_->graph_flags(group_, 0) & SGLANG_PARALLEL_GRAPH) != 0;
+    return flag_of(api_, SGLANG_PARALLEL_GRAPH, group_, 0);
 }
-
 bool TensorParallel::fused_graph_eligible() const noexcept {
-    return (api_->graph_flags(group_, 0) & SGLANG_PARALLEL_FUSED_GRAPH) != 0;
+    return flag_of(api_, SGLANG_PARALLEL_FUSED_GRAPH, group_, 0);
 }
-
 void TensorParallel::record_fused_graph_replay(int rows, int collectives, int two_shot) {
-    SglangErrorV1 error{};
-    require(api_->record_fused_graph_replay(group_, rows, collectives, two_shot, &error), error);
+    const std::array<int, 3> a{rows, collectives, two_shot};
+    auto op = mk_op(SGLANG_PAR_OP_RECORD_REPLAY, static_cast<std::size_t>(a[0]));
+    op.arg1 = a[1], op.arg2 = a[2], (void)exec(op);
 }
-
 void TensorParallel::fail_fused_graph_replay() noexcept {
-    api_->fail_fused_graph_replay(group_);
+    SglangErrorV1 e{};
+    const auto op = mk_op(SGLANG_PAR_OP_FAIL_REPLAY);
+    (void)api_->exec(group_, &op, nullptr, &e);
 }
-
 void TensorParallel::snapshot_transport(TpArCounters& out) const {
-    TpArCounters snapshot;
-    const SglangParallelCounterSinkV1 sink{&snapshot, start_snapshot, add_width};
-    SglangErrorV1 error{};
-    if (api_->snapshot_transport(group_, &sink, &error) != 0)
-        throw std::runtime_error(error.message);
-    out = std::move(snapshot);
+    SglangParallelCounterInfoV1 info{};
+    SglangParallelRankCountersV1 raw[SGLANG_PARALLEL_MAX_RANKS]{};
+    auto op = mk_op(SGLANG_PAR_OP_SNAPSHOT);
+    op.info = &info, op.ranks = raw, (void)exec(op);
+    out = {info.ranks, info.mnnvl_built != 0, info.mnnvl_active != 0, {raw, raw + info.ranks}, {}};
 }
-
 }

@@ -1,90 +1,75 @@
 # Development lessons
 
-Record verified failures from [session review](../.agents/skills/main-mode/references/session-review.md#dispatch-the-batch-review). Capture a reusable mistake as soon as checks establish its cause and consequence. Keep shared lessons here and package-specific lessons with their owners. Merge recurrences under the same identifier. Keep exact inputs, commands, and results in the review record.
-
-- [API protocols](../packages/api-protocols/docs/lessons.md)
-- [HTTP transport](../packages/http-transport/docs/lessons.md)
-- [Qwen model](../packages/model-qwen/docs/lessons.md)
-- [SM100 operators](../packages/ops-sm100/docs/lessons.md)
-- [Sequence cache](../packages/sequence-cache/docs/lessons.md)
+Active engineering lessons consolidated from root and package reviews. Merge recurrences under the existing ID and keep raw run records under `artifacts/`.
 
 ## L001 · Header placement
+Local includes hid nine headers outside `include/sglang/`. Keep all native headers under `core/include/` or `packages/<name>/include/` and declaration-only (including `.ipp`/`.tpp`); pre-commit checks every indexed header path ([rules](development.md#native-header-placement)).
 
-Local includes hid nine project headers outside `include/sglang/`. The original placement gate missed unchanged files. The declarations gate checks indexed project headers at every path, including `.ipp` and `.tpp` files. [Original placement regression](https://github.com/para1lel/sglang.cpp/blob/572627c81b89b1c75c7bcda1c2e9c23a4c8e95f6/docs/lessons.md#l001--header-placement) · [Current rules](../AGENTS.md#integrating-changes)
+## L002 · Remapped KV pages
+Prefix store/restore previously assumed identity logical-to-physical page maps and failed when logical page 0 sat at physical page 1. Gather on store and scatter on restore through one physical page-map reader; test independent source/destination permutations across all four KV planes and untouched tails.
 
 ## L003 · Patch and anchor provenance
+Composed patches left stale and blank code anchors after layout edits. Record base commit, ordered patch digests, and resulting tree before qualification; prefer plain backticked paths over fragile line anchors in docs.
 
-A composed patch left stale and blank code anchors after source and layout changes. Record base, ordered patch digests, and resulting tree. Compare the composed tree before qualification and recheck incoming anchors after overlapping source edits. [Frozen review](https://github.com/para1lel/sglang.cpp/blob/a5974ba4eb99bd8e8f890c2e7262a27dbc3aace1/docs/lessons.md#l003--patch-and-anchor-provenance)
+## L004 · Finite-input NaNs in page-parallel GQA
+At 1,536 visible tokens, finite inputs overflowed FP32 QK scores or page-local value sums in eager and graph modes while ordered/FP64 replay stayed finite. Keep merge guards routing affected head/channel tiles to ordered replay in both eager and graph regressions.
+
+## L005 · HTTP request parsing on the accept thread
+A stalled HTTP body previously blocked `/health` and completions on the accept thread. Drive incomplete readers from a single non-blocking poll loop, verify HTTP 200 replies while one reader stalls, and confirm shutdown joins and discards incomplete readers.
+
+## L006 · FP16 operand loss in split GQA
+FP16 narrowing lost small Q channels against large K values and dropped weighted V operands. Keep BF16 Q and decoded KV, FP32 accumulation, and per-head FP64 replay on unsafe range; verify with `gqa-split-fp64-check` on B200.
+
+## L007 · Singleton route parity
+Singleton graph attention diverged from eager when capture selected a different operator. Keep identical singleton dispatch before and after eligible launch rejection, and verify slot 31, replacement, rejection, and width-2 replay bitwise against eager.
+
+## L008 · Buffered tokens suppress SSE keepalives
+Pending decode steps can buffer tokens without writing SSE bytes, stalling clients past 15 s. Measure the 15 s keepalive deadline from the last successful socket write and verify with `check_stream_keepalive_cpu.py`.
+
+## L009 · Terminal error during first packed decode setup
+Packed decode setup previously swallowed terminal CUDA failures and fell back to legacy dispatch. Only clean allocation OOM may retry after error checks and cleanup; select an eligible bucket before requesting packed scratch.
+
+## L010 · Rejected packed winner pin release
+A deleter that only logged a failed `cudaFreeHost` leaked the pinned winner buffer. Transfer ownership to batch execution, drain the stream and destroy graphs before freeing, and keep failed releases eligible for deferred retry.
 
 ## L011 · Saved benchmark counts concealed mismatched controls
+Aggregate numbers hid differences in GPUs, inputs, draft policy, and actual dispatch routes. Bind every benchmark result to physical GPU UUIDs, executable/dependency hashes, effective `/server_info` settings, dispatch counters, and exact scored cohorts ([performance standard](performance.md#agentx-performance-standard)).
 
-Saved counts and medians hid differences in device, inputs, and draft policy. An altered receipt could also claim a different route. Bind results to the physical GPU UUIDs, executable and dependency hashes, observed arguments, resolved policy, actual dispatch, and scored request cohort. Use route checks before interpreting missing activity. [Execution identity](../.agents/skills/coding-mode/references/execution-identity.md) · [AgentX evidence](../packages/model-qwen/docs/agentx-256k.md#scoring-and-evidence)
+## L012 · Manual CUDA launch arguments drifted from the kernel signature
+Adding `split_end` to `exact_scores_kernel` left a manual 5-argument launch in chunked drafting that crashed at runtime. Derive host argument packs directly from the typed kernel function pointer so signature drift fails at compile time.
 
 ## L013 · Shared HTTP cache fixture changes missed public runners
+Changing `server_policy` in a shared HTTP fixture from an integer to a Boolean broke the batch lifecycle runner before its first request. Trace all imports and callers when altering shared fixtures and test every affected public entry point.
 
-A shared HTTP fixture changed `server_policy` from an entry count to a Boolean. The batch lifecycle runner still passed the former entry count `4`. The Boolean identity check rejected that value before the first request. Later assertions also used the former per-step store events. [Lifecycle call at the reviewed revision](https://github.com/para1lel/sglang.cpp/blob/7e349bb224fbb5715a2c5ff937d513d860fe6d01/tests/batch/checkpoint_lifecycle.py#L246)<!-- prefix: "http.server_" --> · [Review finding](https://github.com/para1lel/sglang.cpp/pull/1#discussion_r4694496532)
+## L014 · Score scratch limits hid graph fallback
+TP1 MTP verification silently fell back to eager above 5,120 rows (40 pages in the 248,320-element logits buffer), and TP2 had a separate 256-position gate and independent `tp_verification_graphs` flag. Test graph capture and warm replay below, at, and above every scratch limit through 262,144 tokens, verifying actual launch masks.
 
-When a shared fixture changes, trace its imports and calls across test directories. Exercise each affected public entry point in its documented cache mode. Compare recovered continuation IDs with cold output when a runner depends on prefix reuse. [Cache verification](../packages/sequence-cache/docs/prefix-cache.md#verification)
+## L015 · Target parallelism hid rank 0 drafting
+TP2 previously ran target layers on both ranks while keeping MTP weights, draft KV, and proposals on rank 0. Verify weight ownership, proposal, acceptance/repair, and committed KV on every rank separately from target topology.
+
+## L016 · A sampled packet tail needed scalar scratch
+A 13-row mixed MTP packet with 12 staging slots and no scalar scratch passed a null pointer to `cudaMemsetAsync`. Reuse one complete staging slot on the same stream for tail rows, reject missing scratch before enqueue, and verify with `sampling-check`.
 
 ## L017 · Golden generation missed held-out score failures
-
-The C15 DeepSeek composition passed the pinned vLLM golden comparison and the 34-row work check. It failed all four held-out cases. The arithmetic case matched all 24 generated token IDs. Its logprob errors exceeded tolerance at 18 steps. Independent changes had corrected global cache packing and Engram gate reductions. [Cache packing correction](https://github.com/para1lel/sglang.cpp/commit/268581c639c737a5a9acf55a4c2ab7f008b220cb) · [Engram reduction correction](https://github.com/para1lel/sglang.cpp/commit/8a72b8ac4baafb446029db33d9f0f60aa302d014)
-
-A later compressor test matched 9.55 million FP32 words from earlier native runs. Two distinct payloads also matched between graph replay and eager execution of the same kernel. Those checks established native regression and graph stability. Pinned vLLM numerical equivalence remained untested at that projection boundary.
-
-In a held-out prefill, byte 196 of the first layer 8 compressed KV record changed from 73 to 74. Substituting that byte alone reproduced 342–1,033 downstream attention-code changes per affected row.
-
-When a kernel replacement can change quantization bins or routing decisions, pin independent expected values at the affected tensor or route boundary. Check shapes on both sides of a changed dispatch threshold. Keep held-out cases separate from tuning inputs. Teacher-force identical token histories for model-level numerical comparisons. [DeepSeek numerical acceptance](deepseek-v41-agentx.md#numerical-acceptance)
-
-Capture identical operator inputs and compare against independent high-precision math or the matching public upstream operator. Use its established metric and applicable tolerance. Record input and output digests, revisions, dtype, shape, layout and tolerance. Check the first quantized consumer when rounding changes a stored code. Keep exact replay checks for equivalent arithmetic. Continue to performance checks after the operator and fixed-history checks pass.
-
-The W488 B200 attention check used the slower native stock path as its numerical oracle. The installed vLLM FlashMLA reference exposed why that oracle was wrong. On the same captured operands, stock differed by one FP8 code, zero scales and 1,576 output-projection BF16 values. Fused differed by zero at all three boundaries. Exact agreement with the slow path would reject the improvement even though it matched the installed reference on this case. The receipt is `artifacts/deepseek-v41-takeover-mla-native/w488-stock-shadow/arithmetic/exact-installed-01/receipt.json`, SHA-256 `e2050a9fb26ef8200fb95f2219ac8443926ee8a4f318762dd483cde5d4b0a0bd`.
-
-The tracked target-only fixture uses its pinned checkpoint and vLLM revision with four cold inputs. It reads 24 greedy IDs and the top 20 raw logprobs per step. This fixture requires at least 12 shared tokens per step, peak error at most 0.5 nats and mean absolute error at most 0.25 nats. Set both URL variables to running servers and the launch variables to their JSON receipts. Set `evidence` to a new output directory. Launch the reference without speculation and pass `--logprobs-mode raw_logprobs`, `--enable-prefix-caching`, and `--enable-prompt-tokens-details`. Use `--dep-mtp-steps 0` on native. [Frozen token IDs and tolerances](https://github.com/para1lel/sglang.cpp/blob/f499ae2ae3812a86c96bc2a302a8de9334134caf/packages/model-deepseek-v41/tests/production_fixtures.json#L20-L34)<!-- prefix: "\"tolerances\"" --> · [Native score tap](https://github.com/para1lel/sglang.cpp/blob/f499ae2ae3812a86c96bc2a302a8de9334134caf/packages/model-deepseek-v41/tests/production_oracle.py#L145-L172)<!-- prefix: "def native_r" --> · [Launch checks](https://github.com/para1lel/sglang.cpp/blob/f499ae2ae3812a86c96bc2a302a8de9334134caf/packages/model-deepseek-v41/tests/production_oracle.py#L376-L398)<!-- prefix: "def load_lau" -->
-
-```bash
-mkdir "$evidence"
-oracle=packages/model-deepseek-v41/tests/production_oracle.py
-python3 -IB "$oracle" reference --url "$reference_url" --launch "$reference_launch" \
-    --namespace lesson-017 --out "$evidence/reference.json"
-python3 -IB "$oracle" target --url "$native_url" --launch "$native_launch" \
-    --namespace lesson-017 --reference "$evidence/reference.json" --out "$evidence/target.json"
-```
-
-The historical C15 failure used a live server with five draft steps and source receipt SHA-256 `d600b9ae821e56fba2c56aa942997bd228930228e873360394f66b88318f3d31`. The review record preserves its launch and the raw comparisons.
+A DeepSeek build passed golden generation yet failed held-out logprobs because a single byte flip in layer-8 compressed KV cascaded into 342–1,033 attention changes; comparing against a slow native path instead of vLLM FlashMLA also misled audits. Pin independent high-precision or upstream references at quantized/routing boundaries and teacher-force held-out top-20 logprob checks (`production_oracle.py`, [acceptance](deepseek-v41-agentx.md#numerical-acceptance)).
 
 ## L018 · Eager decode tuning preceded graph qualification
-
-DeepSeek DEP4 used `--eager` for correctness checks and debugging. End-to-end decode tuning continued before fixed-size graph buckets were qualified. The reference used `FULL_AND_PIECEWISE`, and the Qwen server already had decode and verifier graph paths. [Historical native launch](https://github.com/para1lel/sglang.cpp/blob/919a51ea04b4322b6762952c8caa6838f8eac11f/benchmarks/agentx/serve-deepseek-v41.sh#L89)<!-- prefix: "--dep-prefix" --> · [Reference graph policy](https://github.com/para1lel/sglang.cpp/blob/919a51ea04b4322b6762952c8caa6838f8eac11f/benchmarks/agentx/serve-deepseek-v41.sh#L146)<!-- prefix: "local graph=" --> · [Qwen graph checks](https://github.com/para1lel/sglang.cpp/blob/919a51ea04b4322b6762952c8caa6838f8eac11f/packages/generation-scheduler/docs/batch-graphs.md#capture-and-replay-diagnostics)
-
-At the start of decode performance work, inspect both execution modes. Keep an eager correctness baseline. To evaluate graphs, start with a small set of capture shapes at initialization. Pad to the smallest fitting shape. Use stable addresses and update live request metadata before replay. Keep inactive rows cheap. Only live rows may update request KV, advance RNG state, or dispatch expert-parallel work. Keep an eager path for each phase that can decline replay.
-
-Compare short runs of the same binary with graphs enabled and with `--eager`, using matched inputs and live row counts. Exclude graph capture and warmup from replay timing. Check for `cudaGraphLaunch` and record launch counts, live rows, padded rows, and padding cost by phase. Give cross-engine performance claims their own matched serving measurements. [AgentX scoring and evidence](deepseek-v41-agentx.md#score-and-retain-evidence)
+DeepSeek DEP4 tuned `--eager` before qualifying fixed-size CUDA graph buckets while vLLM ran `FULL_AND_PIECEWISE`. Qualify small capture buckets early with stable addresses, live-row-only KV/RNG/EP updates, eager fallback, and matched `cudaGraphLaunch` replay vs. eager comparisons.
 
 ## L019 · Native serving hid build and link dependencies
-
-DeepSeek served requests in C++ but still ran Python and CuTe DSL during the shifted mHC build. Its accelerated attention built external operator sources, and the model plugin linked cuBLAS directly. Checking the server process alone missed those dependencies. [Shifted mHC build](https://github.com/para1lel/sglang.cpp/blob/6a818a004e53b19184c396e61e5721e1de6b3a39/packages/model-deepseek-v41/xmake.lua#L113-L122)<!-- prefix: "os.vrunv(uv," --> · [External attention target](https://github.com/para1lel/sglang.cpp/blob/6a818a004e53b19184c396e61e5721e1de6b3a39/packages/ops-deepseek-v41/xmake.lua#L23-L31)<!-- prefix: "if has_confi" --> · [cuBLAS link](https://github.com/para1lel/sglang.cpp/blob/6a818a004e53b19184c396e61e5721e1de6b3a39/packages/model-deepseek-v41/xmake.lua#L191)<!-- prefix: "add_syslinks" -->
-
-Check configure, build, link, install, and runtime dependencies before qualifying a native model. Follow the Qwen plugin and native CUDA operator build patterns. Compile maintained C++ and CUDA source with the pinned CUTLASS and CuTe C++ headers where needed. Keep required license notices with derived code. Check the dependency graph and installed libraries from a clean, independent build. Run serving qualification against that install and keep vLLM in the external reference environment. [Qwen model plugin](https://github.com/para1lel/sglang.cpp/blob/6a818a004e53b19184c396e61e5721e1de6b3a39/packages/model-qwen/xmake.lua#L84-L94)<!-- prefix: "target(\"sgla" --> · [Native CUDA build](https://github.com/para1lel/sglang.cpp/blob/6a818a004e53b19184c396e61e5721e1de6b3a39/packages/ops-sm100/xmake.lua#L67-L76)<!-- prefix: "cuda_kernels" -->
+DeepSeek served in C++ while still invoking Python/CuTe DSL at build time, building external attention sources, and linking cuBLAS directly in the model plugin. Audit configure, build, link, install, and runtime dependencies from a clean independent install before qualification.
 
 ## L020 · A profiler session held GPU leases after timeout
-
-A warm Nsight Systems run timed out during startup. Its standalone session inherited all eight GPU ordinal and UUID lease descriptors, so serving requalification stopped at lease acquisition. All four GPUs showed zero allocated memory and utilization.
-
-Keep the active workload's leases in its parent process. Close unneeded lease descriptors when starting profiler subprocesses. After a timeout, match the surviving process and named session to the original run. Then shut down only that session. Here, `nsys shutdown --session=profile-1965097 --kill=none` exited successfully and the owning process disappeared.
-
-Before declaring release, record successful nonblocking reacquisition of every ordinal and UUID lease. Record device occupancy as a separate check. All eight leases were reacquired, and all four GPUs showed 0 MiB and 0% utilization.
-
-The requalification refusal receipt has SHA-256 `fa6e7d84d71fbe6a40c36faa8b8d629f3e43e2398e43f277e7384af39df3b434`. The owner cleanup receipt has SHA-256 `5dd24140d838cd2068e338de157e6173f37212433a14e3b1fb4886549ecd4cf1`.
+A timed-out `nsys` session inherited all eight GPU ordinal/UUID lease FDs, blocking requalification even at 0 MiB / 0% GPU utilization. Close unneeded lease FDs in profiler children, shut down leaked sessions (`nsys shutdown --session=... --kill=none`), and verify nonblocking lease reacquisition separately from device occupancy.
 
 ## L021 · Row pitch limited operator alignment
-
-DeepSeek V4.1 vision patch projection uses 588 BF16 values per row, a 1,176-byte pitch. A 16-byte-aligned base leaves every other row only 8-byte aligned. The frozen projection uses four-element alignment for both operands. A physical pitch of 592 BF16 elements (1,184 bytes) is a candidate for 16-byte alignment. Its benefit remains unmeasured. [Patch width](https://github.com/para1lel/sglang.cpp/blob/0dd84130c28f69c626181b3b127258e4a6d00ee0/packages/model-deepseek-v41/include/sglang/model_deepseek_v41/detail/vision/kernels.h#L12-L13)<!-- prefix: "inline const" --> · [GEMM strides and dispatch](https://github.com/para1lel/sglang.cpp/blob/0dd84130c28f69c626181b3b127258e4a6d00ee0/packages/model-deepseek-v41/src/vision/projection.cu#L30-L53)<!-- prefix: "const typena" -->
-
-Choose producer layout, base offsets and physical row pitch to meet the alignment of the fastest suitable operator. When the producer cannot emit that layout, prepack reusable operands once. Preserve logical dimensions and the serialized format. Zero-fill padding the computation reads and mask padded rows. Compare end-to-end work with identical inputs. Include layout preparation, transfers and peak memory in the comparison.
+DeepSeek vision patch projection uses 588 BF16 elements/row (1,176 B pitch), leaving odd rows 8-byte aligned. Choose producer row pitch (e.g., 592 BF16 / 1,184 B) or prepack reusable operands to match the fastest aligned operator while zero-filling and masking padding.
 
 ## L022 · Width guards hid slower operators
+Narrow width guards sent DeepSeek DSpark W60 WO-B to a slow generic path (788 µs) and caused target W64/W72 buckets to miss retained attention; reusing padded W96 cut median cycle time 9.6–11.8%. Trace producer, consumer, and stream dispatch, compare padded graph reuse before adding widths, and remove confirmed slow fallthroughs.
 
-DeepSeek DSpark W60 WO-B used generic projection. Target W64/W72 buckets missed retained attention. On wave 5885, W60 WO-B took 788.152 µs. The 38.592 µs kernel was shared FFN down. Reusing padded W96 reduced median cycle time 9.6–11.8% in four geometry-matched comparisons. [WO-B dispatch](https://github.com/para1lel/sglang.cpp/blob/ab9eeec9539823dc81b1f8ff67f271aa6559f124/packages/model-deepseek-v41/src/dspark/model.cpp#L548-L563)<!-- prefix: "if (rows == " --> · [Retained widths](https://github.com/para1lel/sglang.cpp/blob/ab9eeec9539823dc81b1f8ff67f271aa6559f124/packages/ops-deepseek-v41/src/retained_sparse/retained_decode.cu#L53-L55)<!-- prefix: "bool support" -->
+## L023 · Codebase compression introduced silent kernel and cache regressions
+Compressing kernels and cache helpers dropped `__shared__` before `alignas(...)` (16-byte shared-memory OOB writes in `text_normalization.cu` and `gdn_chunk.cu`), inverted the `!st.auto_ckpts` GDN checkpoint loan guard, and risked `ReplaySSM` `window < DR` ring overruns alongside HTTP wire regressions (duplicate `[DONE]`, unbracketed `output_ids`, narrow `/v1/score` integer parsing). Enforce ring geometry with `static_assert(window >= DR)`, run `compute-sanitizer --tool memcheck` after kernel refactors, and run `tests/test_http_api_contract.py` against live servers before qualification (`e916eea9`, `a675249c`).
 
-Trace the producer, consumer and CUDA stream. Compare full legal inputs and padded graph reuse before adding widths. Remove confirmed slow fallthroughs at dispatch. Keep faster narrow variants and required numerical and feature behavior.
+## L024 · Single-rank DEP4 prefills stalled decode behind EP barriers
+In lock-step DEP4 waves, one rank running a long prefill stalled all other ranks' decode lanes behind EP collective barriers; full-60m C64 output also hit AgentX's `~13.53 s` closed-loop client think-time ceiling (`avg_active_concurrency ~ 21/64`). Cap per-rank prefill chunks (`prefill_cap` 2,048 mixed / 8,192 pure), schedule short prefills first, and pace 1–2-rank prefills with `decode_debt` pure-decode waves (`0d05732f`, `0f2a85e0`, `187cc6f3`), separating wave efficiency from client think-time bounds.

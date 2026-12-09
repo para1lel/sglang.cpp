@@ -1,572 +1,775 @@
-#include "sglang/runtime/execution/decoder_forward_layers.h"
-#include "sglang/runtime/execution/tp_verify_graph.h"
+#include "sglang/decoder_verify.h"
+
+#include "sglang/parallel/client.h"
+#include "sglang/runtime/backend/cuda_resources.h"
+
 #include <algorithm>
+#include <array>
 #include <type_traits>
 
 namespace sglang::decoder::forward_detail {
 
-void project(Bf16Weight weight, const Bf16* input, Bf16* output, cudaStream_t stream) {
-    check(text_bf16_gemv(weight.values, input, weight.rows, weight.columns, output, stream),
-          "Run BF16 projection");
+namespace {
+struct LayerResidual {
+    const Bf16* branch;
+    Bf16* residual;
+};
 }
 
-DecodeFp8Projection decode_projection(Fp8Weight weight, Bf16* output) {
-    return {weight.values, weight.scales, output, weight.rows};
+void project(Bf16Weight w, const Bf16* in, Bf16* out, cudaStream_t s) {
+    check(text_bf16_gemv(w.values, in, w.rows, w.columns, out, s), "Run BF16 projection");
 }
 
-template <typename Lane> Workspace& workspace(const Lane& lane) {
-    return lane.request->work;
+template <typename Lane> Workspace& workspace(const Lane& l) {
+    return l.request->work;
+}
+Workspace& workspace(const VerificationRow& r) {
+    return *r.work;
+}
+Workspace& workspace(const BatchGraphLane& l) {
+    return *l.work;
 }
 
-Workspace& workspace(const VerificationRow& row) {
-    return *row.work;
-}
-
-Workspace& workspace(const BatchGraphLane& lane) {
-    return *lane.work;
-}
-
-void embed_forward_lanes(const Bf16* embedding, const ForwardLane* lanes, int count,
-                         cudaStream_t stream, const char* operation) {
-    for (int index = 0; index < count; ++index) {
-        const auto& lane = lanes[index];
-        auto* residual = workspace(lane).residual;
-        if (lane.feature != nullptr) {
-            copy_cuda_async(residual, lane.feature, hidden_size * sizeof(Bf16),
-                            cudaMemcpyDeviceToDevice, stream, "Substitute visual embedding");
-        } else {
-            check(
-                text_embedding(embedding, vocab_size, hidden_size, lane.token_id, residual, stream),
-                operation);
-        }
+void embed_forward_lanes(const Bf16* emb, const ForwardLane* lanes, int count, cudaStream_t s,
+                         const char* op) {
+    for (int i = 0; i < count; ++i) {
+        const auto& l = lanes[i];
+        auto* res = workspace(l).residual;
+        if (l.feature != nullptr)
+            copy_cuda_async(res, l.feature, hidden_size * sizeof(Bf16), cudaMemcpyDeviceToDevice, s,
+                            "Substitute visual embedding");
+        else
+            check(text_embedding(emb, vocab_size, hidden_size, l.token_id, res, s), op);
     }
-}
-
-template <typename Lane> int LayerBatch<Lane>::gqa_attention_width() const {
-    return tensor_parallel ? gqa_rank_geometry.query_heads * mxfp8_head_dim : text_gqa_q_width;
-}
-
-template <typename Lane> int LayerBatch<Lane>::gdn_attention_width() const {
-    return tensor_parallel ? GdnLocal::value_width : text_gdn_value_width;
-}
-
-template <typename Lane> int LayerBatch<Lane>::gdn_gate_heads() const {
-    return tensor_parallel ? GdnLocal::value_heads : text_gdn_value_heads;
-}
-
-template <typename Lane> int LayerBatch<Lane>::intermediate_width() const {
-    return tensor_parallel ? intermediate_size / 2 : intermediate_size;
-}
-
-template <typename Lane> GqaGeometry LayerBatch<Lane>::gqa_geometry() const {
-    return tensor_parallel ? gqa_rank_geometry : gqa_full_geometry;
-}
-
-template <typename Lane>
-Bf16* const* LayerBatch<Lane>::output_override(Bf16* Workspace::* output) const {
-    if (output == &Workspace::projected_attention) {
-        return attention_output;
-    }
-    return output == &Workspace::hidden ? hidden_output : nullptr;
-}
-
-template <typename Lane>
-Bf16* LayerBatch<Lane>::lane_output(int index, Bf16* Workspace::* output) const {
-    const auto* overrides = output_override(output);
-    return overrides ? overrides[index] : workspace(lanes[index]).*output;
-}
-
-template <typename Lane> LayerBatch<Lane> LayerBatch<Lane>::verification_packet(int first) const {
-    auto packet = *this;
-    packet.lanes += first;
-    packet.count = std::min(verification_packet_rows, count - first);
-    if constexpr (std::is_same_v<Lane, VerificationRow>) {
-        if (packet.lanes->binding != nullptr || tensor_parallel)
-            packet.count = tp_verify_graph::packet_rows(packet.lanes, count - first);
-    }
-    return packet;
-}
-
-template <typename Lane> bool LayerBatch<Lane>::tensor_core_lane(int index) const {
-    if constexpr (std::is_same_v<Lane, ForwardLane>) {
-        return target_tc && lanes[index].mode == TextGdnMode::decode;
-    }
-    return target_tc;
-}
-
-template <typename Lane> bool LayerBatch<Lane>::single_decode() const {
-    if constexpr (std::is_same_v<Lane, BatchGraphLane>) {
-        return count == 1;
-    } else {
-        return count == 1 && lanes[0].mode == TextGdnMode::decode;
-    }
-}
-
-template <typename Lane> bool LayerBatch<Lane>::batch_decode() const {
-    if (count < 2 || count > decoder_batch_max_lanes)
-        return false;
-    if constexpr (std::is_same_v<Lane, ForwardLane>) {
-        return std::all_of(lanes, lanes + count,
-                           [](const auto& lane) { return lane.mode == TextGdnMode::decode; });
-    }
-    return std::is_same_v<Lane, BatchGraphLane>;
-}
-
-template <typename Lane> bool LayerBatch<Lane>::fuse_verify_activation() const {
-    return std::is_same_v<Lane, VerificationRow> &&
-           (count == fused_verify_rows || singleton_verify_activation);
-}
-
-template <typename Lane> bool LayerBatch<Lane>::fuse_wide_verify_norm() const {
-    static_assert(WideVerifyRmsQuantizeRows::capacity == max_wide_mtp_rows);
-    return std::is_same_v<Lane, VerificationRow> && count > fused_verify_rows;
-}
-
-template <typename Lane> bool LayerBatch<Lane>::packs_projection_activation(int width) const {
-    return target_tc && (fuse_verify_activation() || fuse_wide_verify_norm()) && width > 0 &&
-           width <= intermediate_size && width % text_fp8_group_size == 0;
-}
-
-template <typename Lane>
-TextFp8Activation LayerBatch<Lane>::projection_activation(int index, int width) const {
-    if (projection_override != nullptr)
-        return projection_override[index];
-    auto activation = workspace(lanes[index]).activation;
-    if (packs_projection_activation(width)) {
-        static_assert(std::size_t{verification_packet_rows} * intermediate_size <=
-                      vocab_size * sizeof(Bf16));
-
-        auto* packed = (packed_activation != nullptr)
-                           ? packed_activation
-                           : reinterpret_cast<std::uint8_t*>(workspace(lanes[0]).logits);
-        activation.values = packed + (static_cast<std::ptrdiff_t>(index) * width);
-    }
-    return activation;
-}
-
-template <typename Lane> int LayerBatch<Lane>::projection_rows(int group) const {
-    const int groups = (count + text_fp8_max_batch - 1) / text_fp8_max_batch;
-    return (count / groups) + static_cast<int>(group < count % groups);
-}
-
-template <typename Lane>
-void LayerBatch<Lane>::normalize(const Bf16* weight, const char* operation,
-                                 Bf16* Workspace::* branch) const {
-    const auto* overrides = output_override(branch);
-    const auto residuals = [&](int index, const Workspace& work) {
-        return branch ? LayerResidual{overrides ? overrides[index] : work.*branch, work.residual}
-                      : LayerResidual{work.residual, nullptr};
-    };
-    const auto rms_row = [&](int index) -> VerifyRmsQuantizeRow {
-        const auto& work = workspace(lanes[index]);
-        const auto [input, residual] = residuals(index, work);
-        return {input, residual, work.normalized, projection_activation(index, hidden_size)};
-    };
-    if (fuse_verify_activation()) {
-        if (count == fused_verify_rows) {
-            static_assert(fused_verify_rows == 5);
-            const VerifyRmsQuantizeRows rows{
-                {rms_row(0), rms_row(1), rms_row(2), rms_row(3), rms_row(4)},
-            };
-            check(verify_rms_quantize(rows, weight, stream), operation);
-        } else {
-            VerifyRmsQuantizeRows rows{};
-            for (int index = 0; index < count; ++index) {
-                rows.entries[index] = rms_row(index);
-            }
-            check(verify_rms_quantize_partial(rows, count, weight, stream), operation);
-        }
-        return;
-    }
-    if (fuse_wide_verify_norm()) {
-        const int capacity = packed_activation != nullptr ? WideVerifyRmsQuantizeRows::capacity
-                                                          : verification_packet_rows;
-        for (int first = 0; first < count; first += capacity) {
-            WideVerifyRmsQuantizeRows rows{};
-            const int size = std::min(count - first, capacity);
-            for (int index = 0; index < size; ++index) {
-                rows.entries[index] = rms_row(first + index);
-            }
-            check(verify_rms_quantize_wide(rows, size, weight, stream), operation);
-        }
-        return;
-    }
-    for (int index = 0; index < count; ++index) {
-        const auto& work = workspace(lanes[index]);
-        const auto [input, residual] = residuals(index, work);
-        check(
-            text_rms_norm(input, residual, weight, hidden_size, work.normalized, residual, stream),
-            operation);
-    }
-}
-
-template <typename Lane>
-void LayerBatch<Lane>::quantize(Bf16* Workspace::* source, int width) const {
-    if (fuse_verify_activation() && width % text_fp8_group_size == 0) {
-        quantize_verification(source, width);
-        return;
-    }
-    if (fuse_wide_verify_norm() && width % text_fp8_group_size == 0) {
-        quantize_wide_verification(source, width);
-        return;
-    }
-    if constexpr (!std::is_same_v<Lane, VerificationRow>) {
-        if (single_decode()) {
-            auto const& work = workspace(lanes[0]);
-            check(decode_quantize_fp8(work.*source, width, work.activation, stream),
-                  "Quantize decode projection input");
-            return;
-        }
-    }
-    if (batch_decode()) {
-        TextFp8QuantizeRow rows[decoder_batch_max_lanes];
-        for (int index = 0; index < count; ++index) {
-            const auto& work = workspace(lanes[index]);
-            rows[index] = {work.*source, work.activation};
-        }
-        check(text_quantize_fp8(rows, count, width, stream), "Quantize decode projection inputs");
-        return;
-    }
-    for (int index = 0; index < count; ++index) {
-        auto const& work = workspace(lanes[index]);
-        check(text_quantize_fp8(work.*source, width, work.activation, stream),
-              "Quantize projection input");
-    }
-}
-
-template <typename Lane>
-void LayerBatch<Lane>::quantize_verification(Bf16* Workspace::* source, int width,
-                                             Bf16* Workspace::* up) const {
-    VerifyQuantizeRows rows{};
-    for (int index = 0; index < count; ++index) {
-        auto const& work = workspace(lanes[index]);
-        rows.entries[index] = {
-            work.*source,
-            (up != nullptr) ? work.*up : nullptr,
-            projection_activation(index, width),
-        };
-    }
-    const auto status = count == fused_verify_rows
-                            ? verify_quantize_fp8(rows, width, stream)
-                            : verify_quantize_partial_fp8(rows, count, width, stream);
-    check(status, "Quantize verification activation");
-}
-
-template <typename Lane>
-void LayerBatch<Lane>::quantize_wide_verification(Bf16* Workspace::* source, int width,
-                                                  Bf16* Workspace::* up) const {
-    const int capacity = (packed_activation != nullptr) ? WideVerifyQuantizeRows::capacity
-                                                        : verification_packet_rows;
-    for (int first = 0; first < count; first += capacity) {
-        WideVerifyQuantizeRows rows{};
-        const int size = std::min(count - first, capacity);
-        for (int index = 0; index < size; ++index) {
-            auto const& work = workspace(lanes[first + index]);
-            rows.entries[index] = {
-                work.*source,
-                (up != nullptr) ? work.*up : nullptr,
-                projection_activation(first + index, width),
-            };
-        }
-        check(verify_quantize_fp8_wide(rows, size, width, stream),
-              "Quantize wide verification rows");
-    }
-}
-
-template <typename Lane> bool LayerBatch<Lane>::project_fused_mlp(const Layer& layer) const {
-    if constexpr (!std::is_same_v<Lane, VerificationRow>)
-        return false;
-    constexpr int rows = text_target_fp8_m10_rows;
-    constexpr int width = intermediate_size / 2;
-    if (!tensor_parallel || !target_tc || count != rows || (packed_activation != nullptr) ||
-        layer.mlp_gate.columns != hidden_size || layer.mlp_up.columns != hidden_size ||
-        layer.mlp_down.columns != width)
-        return false;
-    auto* logits = workspace(lanes[0]).logits;
-    if (logits == nullptr)
-        return false;
-    constexpr int groups = width / text_fp8_group_size;
-    constexpr int norm_value_bytes = rows * hidden_size;
-    constexpr int down_bytes = rows * width;
-    static_assert(norm_value_bytes % 16 == 0 && down_bytes % 16 == 0);
-    static_assert(norm_value_bytes + down_bytes + (std::size_t{rows} * groups * sizeof(float)) <=
-                  vocab_size * sizeof(Bf16));
-    auto* down_values = reinterpret_cast<std::uint8_t*>(logits) + norm_value_bytes;
-    auto* down_scales = reinterpret_cast<float*>(down_values + down_bytes);
-    TextFp8Activation down[rows];
-    TextFp8Activation inputs[rows];
-    for (int row = 0; row < rows; ++row) {
-        inputs[row] = projection_activation(row, hidden_size);
-        const auto row_index = static_cast<std::ptrdiff_t>(row);
-        down[row] = {down_values + (row_index * width), down_scales + (row_index * groups)};
-    }
-    const TextFp8DecodeTarget targets[] = {
-        {layer.mlp_gate.values, layer.mlp_gate.scales, layer.mlp_gate.rows, nullptr},
-        {layer.mlp_up.values, layer.mlp_up.scales, layer.mlp_up.rows, nullptr},
-    };
-    const auto result = try_target_fp8_gate_up(targets, hidden_size, {inputs, down}, stream);
-    if (!result)
-        return false;
-    check(*result, "Run fused target FP8 gate, up, and SwiGLU");
-    auto projection = *this;
-    projection.projection_override = down;
-    projection.project(layer.mlp_down, &Workspace::hidden);
-    return true;
-}
-
-template <typename Lane>
-void LayerBatch<Lane>::project(Fp8Weight weight, Bf16* Workspace::* output) const {
-    if (target_tc && (count > 1 || tensor_core_lane(0)) && target_shape(weight)) {
-        project_target({{weight, output}});
-        return;
-    }
-    if (count == 1) {
-        const auto& work = workspace(lanes[0]);
-        const TextFp8ActivationView input{work.activation.values, work.activation.scales};
-        Bf16* output_row = lane_output(0, output);
-        const auto status = single_decode()
-                                ? decode_fp8_project(input, decode_projection(weight, output_row),
-                                                     weight.columns, stream)
-                                : text_fp8_gemv(weight.values, weight.scales, input, weight.rows,
-                                                weight.columns, output_row, stream);
-        check(status, "Run FP8 projection");
-        return;
-    }
-    std::array<TextFp8Projection, text_fp8_max_batch> projections{};
-    for (int first = 0, group = 0; first < count; ++group) {
-        const int rows = projection_rows(group);
-        for (int index = 0; index < rows; ++index) {
-            const auto activation = projection_activation(first + index, weight.columns);
-            projections[index] = {
-                {activation.values, activation.scales},
-                lane_output(first + index, output),
-            };
-        }
-        check(text_fp8_gemm(weight.values, weight.scales, weight.rows, weight.columns,
-                            projections.data(), rows, stream),
-              "Run batched FP8 projection");
-        first += rows;
-    }
-}
-
-template <typename Lane> bool LayerBatch<Lane>::target_shape(Fp8Weight weight) {
-    return weight.rows > 0 && weight.rows <= intermediate_size && weight.columns > 0 &&
-           weight.columns <= intermediate_size && weight.rows % text_fp8_group_size == 0 &&
-           weight.columns % text_fp8_group_size == 0;
-}
-
-template <typename Lane>
-void LayerBatch<Lane>::project_group(std::initializer_list<LayerProjection> layers) const {
-    const int columns = layers.begin()->weight.columns;
-    if (target_tc && (count > 1 || tensor_core_lane(0)) &&
-        std::all_of(layers.begin(), layers.end(), [columns](const auto& layer) {
-            return target_shape(layer.weight) && layer.weight.columns == columns;
-        })) {
-        project_target(layers);
-        return;
-    }
-    for (const auto& layer : layers) {
-        project(layer.weight, layer.output);
-    }
-}
-
-template <typename Lane>
-template <int Capacity>
-bool LayerBatch<Lane>::project_target_chunk(std::initializer_list<LayerProjection> layers,
-                                            int first, int rows, bool allow_fallback) const {
-    std::array<TextFp8Projection, std::size_t{text_decode_max_targets} * Capacity> operands{};
-    std::array<TextFp8DecodeTarget, text_decode_max_targets> targets{};
-    const int columns = layers.begin()->weight.columns;
-    int target = 0;
-    for (const auto& layer : layers) {
-        auto* entries = operands.data() + target * rows;
-        for (int index = 0; index < rows; ++index) {
-            const auto activation = projection_activation(first + index, columns);
-            entries[index] = {
-                {activation.values, activation.scales},
-                lane_output(first + index, layer.output),
-            };
-        }
-        const auto weight = layer.weight;
-        targets[target++] = {weight.values, weight.scales, weight.rows, entries[0].output};
-    }
-    auto* scratch = packs_projection_activation(columns)
-                        ? reinterpret_cast<Bf16*>(projection_activation(first, columns).values)
-                        : workspace(lanes[first]).logits;
-    static_assert(std::size_t{text_target_fp8_max_rows} * intermediate_size <=
-                  vocab_size * sizeof(Bf16));
-    constexpr bool verification = std::is_same_v<Lane, VerificationRow>;
-    const bool ragged =
-        verification && packed_activation &&
-        (!tensor_parallel || (rows > text_target_fp8_max_rows && rows < text_target_fp8_m80_rows));
-    const bool supported_rows =
-        rows <= text_target_fp8_max_rows || ragged || rows == text_target_fp8_m40_rows ||
-        rows == text_target_fp8_m80_rows || rows == text_target_fp8_m160_rows;
-    const auto status = tensor_core_lane(first) && supported_rows
-                            ? try_target_fp8_tc(targets.data(), target, columns, operands.data(),
-                                                rows, scratch, stream)
-                            : std::nullopt;
-    if (status) {
-        check(*status, "Run target FP8 projection");
-        return true;
-    }
-    if (!allow_fallback) {
-        return false;
-    }
-    for (int index = 0; index < target; ++index) {
-        const auto& split = targets[index];
-        check(text_fp8_gemm(split.weight, split.weight_scales, split.out_width, columns,
-                            operands.data() + index * rows, rows, stream),
-              "Run fallback target FP8 projection");
-    }
-    return true;
 }
 
 namespace {
 
-bool project_packed_verification(const LayerBatch<VerificationRow>& batch,
-                                 std::initializer_list<LayerProjection> layers) {
-    if (batch.packed_activation == nullptr) {
-        return false;
+int balanced_groups(int total, int cap) {
+    return (total + cap - 1) / cap;
+}
+
+int balanced_chunk(int total, int grps, int g) {
+    return (total / grps) + static_cast<int>(g < total % grps);
+}
+
+template <typename Lane>
+Bf16* const* output_override(const LayerBatch<Lane>& b, Bf16* Workspace::* out) {
+    if (out == &Workspace::projected_attention)
+        return b.attention_output;
+    return out == &Workspace::hidden ? b.hidden_output : nullptr;
+}
+
+template <typename Lane>
+Bf16* lane_output(const LayerBatch<Lane>& b, int i, Bf16* Workspace::* out) {
+    const auto* ov = output_override(b, out);
+    return ov ? ov[i] : workspace(b.lanes[i]).*out;
+}
+
+template <typename Lane> bool fuse_verify_activation(const LayerBatch<Lane>& b) {
+    return std::is_same_v<Lane, VerificationRow> && b.count >= 1 && b.count <= fused_verify_rows &&
+           (b.count == fused_verify_rows || b.singleton_verify_activation || b.tensor_parallel);
+}
+
+template <typename Lane> bool fuse_wide_verify_norm(const LayerBatch<Lane>& b) {
+    static_assert(WideVerifyRmsQuantizeRows::capacity == max_wide_mtp_rows);
+    return std::is_same_v<Lane, VerificationRow> && b.count > fused_verify_rows;
+}
+
+template <typename Lane> int verification_packet_count(const LayerBatch<Lane>& b, int first) {
+    if constexpr (std::is_same_v<Lane, VerificationRow>) {
+        if (b.lanes[first].binding || b.tensor_parallel)
+            return tp_verify_graph::packet_rows(b.lanes + first, b.count - first);
     }
-    const int count = batch.count;
-    if (batch.tensor_parallel && count > text_target_fp8_max_rows &&
-        count < text_target_fp8_m40_rows &&
-        batch.project_target_chunk<text_target_fp8_m40_rows>(layers, 0, count, false)) {
-        return true;
+    return std::min(verification_packet_rows, b.count - first);
+}
+
+template <typename Lane> bool packs_activation(const LayerBatch<Lane>& b, int width) {
+    return (fuse_verify_activation(b) || fuse_wide_verify_norm(b)) && width > 0 &&
+           width <= intermediate_size && width % text_fp8_group_size == 0;
+}
+
+template <typename Lane>
+TextFp8Activation projection_activation(const LayerBatch<Lane>& b, int i, int width) {
+    if (b.projection_override != nullptr)
+        return b.projection_override[i];
+    auto act = workspace(b.lanes[i]).activation;
+    if (packs_activation(b, width)) {
+        static_assert(std::size_t{verification_packet_rows} * intermediate_size <=
+                      vocab_size * sizeof(Bf16));
+        auto* pk = b.packed_activation
+                       ? b.packed_activation
+                       : reinterpret_cast<std::uint8_t*>(workspace(b.lanes[0]).logits);
+        act.values = pk + (static_cast<std::ptrdiff_t>(i) * width);
     }
-    if (batch.tensor_parallel && count > text_target_fp8_m40_rows &&
-        count < text_target_fp8_m80_rows &&
-        batch.project_target_chunk<text_target_fp8_m80_rows>(layers, 0, count, false)) {
-        return true;
-    }
-    if (batch.tensor_parallel && count % verification_packet_rows != 0) {
-        return false;
-    }
-    if (batch.project_target_chunk<max_wide_mtp_rows>(layers, 0, count, false)) {
-        return true;
-    }
-    if (count % wide_mtp_rows == 0 && count > wide_mtp_rows) {
-        for (int first = 0; first < count; first += wide_mtp_rows) {
-            if (!batch.project_target_chunk<wide_mtp_rows>(layers, first, wide_mtp_rows, false)) {
-                batch.project_verification_packets(layers, first, wide_mtp_rows);
-            }
-        }
-    } else {
-        batch.project_verification_packets(layers, 0, count);
-    }
+    return act;
+}
+
+template <typename Lane> bool tensor_core_lane(const LayerBatch<Lane>& b, int i) {
+    if constexpr (std::is_same_v<Lane, ForwardLane>)
+        return b.lanes[i].mode == TextGdnMode::decode;
     return true;
 }
 
+template <typename Lane> bool batch_decode(const LayerBatch<Lane>& b) {
+    if (b.count < 2 || b.count > decoder_batch_max_lanes)
+        return false;
+    if constexpr (std::is_same_v<Lane, ForwardLane>)
+        return std::all_of(b.lanes, b.lanes + b.count,
+                           [](const auto& l) { return l.mode == TextGdnMode::decode; });
+    return std::is_same_v<Lane, BatchGraphLane>;
 }
 
-template <typename Lane>
-void LayerBatch<Lane>::project_target(std::initializer_list<LayerProjection> layers) const {
-    constexpr bool verification = std::is_same_v<Lane, VerificationRow>;
-    int first = 0;
-    if constexpr (verification) {
-        if (project_packed_verification(*this, layers)) {
-            return;
-        }
-    } else if (batch_decode()) {
-        constexpr int capacity = text_target_fp8_single_tile_rows;
-        const int groups = (count + capacity - 1) / capacity;
-        const int group_rows = count / groups;
-        const int larger_groups = count % groups;
-        for (int group = 0; group < groups; ++group) {
-            const int rows = group < larger_groups ? group_rows + 1 : group_rows;
-            if (!project_target_chunk<capacity>(layers, first, rows, false))
-                break;
-            first += rows;
-        }
+bool target_shape(Fp8Weight w) {
+    return w.rows > 0 && w.rows <= intermediate_size && w.columns > 0 &&
+           w.columns <= intermediate_size && w.rows % text_fp8_group_size == 0 &&
+           w.columns % text_fp8_group_size == 0;
+}
+
+template <typename NarrowRows, typename WideRows, typename Lane, typename MakeRow,
+          typename CallNarrow, typename CallWide>
+void run_verify_rows(const LayerBatch<Lane>& b, const MakeRow& make_row,
+                     const CallNarrow& call_narrow, const char* narrow_op,
+                     const CallWide& call_wide, const char* wide_op) {
+    if (fuse_verify_activation(b)) {
+        NarrowRows rows{};
+        for (int i = 0; i < b.count; ++i)
+            rows.entries[i] = make_row(i);
+        check(call_narrow(rows), narrow_op);
+        return;
     }
-    if constexpr (verification) {
-        const int groups = ((count - 1) / text_target_fp8_max_rows) + 1;
-        for (int group = 0; group < groups && count > text_fp8_max_batch; ++group) {
-            const int rows = (count / groups) + static_cast<int>(group < count % groups);
-            if (!project_target_chunk(layers, first, rows, false)) {
-                break;
-            }
-            first += rows;
-        }
-    }
-    const int remaining = count - first;
-    const int groups = (remaining + text_fp8_max_batch - 1) / text_fp8_max_batch;
-    for (int group = 0; first < count; ++group) {
-        const int rows =
-            verification ? (remaining / groups) + static_cast<int>(group < remaining % groups) : 1;
-        project_target_chunk(layers, first, rows, true);
-        first += rows;
+    const int cap = b.packed_activation ? WideRows::capacity : verification_packet_rows;
+    for (int f = 0; f < b.count; f += cap) {
+        WideRows rows{};
+        const int sz = std::min(b.count - f, cap);
+        for (int i = 0; i < sz; ++i)
+            rows.entries[i] = make_row(f + i);
+        check(call_wide(rows, sz), wide_op);
     }
 }
 
 template <typename Lane>
-void LayerBatch<Lane>::project_verification_packets(std::initializer_list<LayerProjection> layers,
-                                                    int first, int size) const {
+void quantize_verify_rows(const LayerBatch<Lane>& b, Bf16* Workspace::* src, int width,
+                          Bf16* Workspace::* up = nullptr) {
+    run_verify_rows<VerifyQuantizeRows, WideVerifyQuantizeRows>(
+        b,
+        [&](int i) -> VerifyQuantizeRow {
+            const auto& w = workspace(b.lanes[i]);
+            return {w.*src, up ? w.*up : nullptr, projection_activation(b, i, width)};
+        },
+        [&](const VerifyQuantizeRows& r) {
+            return b.count == fused_verify_rows
+                       ? verify_quantize_fp8(r, width, b.stream)
+                       : verify_quantize_partial_fp8(r, b.count, width, b.stream);
+        },
+        "Quantize verification activation",
+        [&](const WideVerifyQuantizeRows& r, int sz) {
+            return verify_quantize_fp8_wide(r, sz, width, b.stream);
+        },
+        "Quantize wide verification rows");
+}
+
+template <typename Lane, int Cap = text_target_fp8_max_rows>
+bool project_target_chunk(const LayerBatch<Lane>& b, std::initializer_list<LayerProjection> ls,
+                          int first, int rows, bool allow_fb) {
+    std::array<TextFp8Projection, std::size_t{text_decode_max_targets} * Cap> ops{};
+    std::array<TextFp8DecodeTarget, text_decode_max_targets> targets{};
+    const int cols = ls.begin()->weight.columns;
+    int t = 0;
+    for (const auto& l : ls) {
+        auto* entries = ops.data() + t * rows;
+        for (int i = 0; i < rows; ++i) {
+            const auto act = projection_activation(b, first + i, cols);
+            entries[i] = {{act.values, act.scales}, lane_output(b, first + i, l.output)};
+        }
+        targets[t++] = {l.weight.values, l.weight.scales, l.weight.rows, entries[0].output};
+    }
+    auto* scratch = packs_activation(b, cols)
+                        ? reinterpret_cast<Bf16*>(projection_activation(b, first, cols).values)
+                        : workspace(b.lanes[first]).logits;
+    static_assert(std::size_t{text_target_fp8_max_rows} * intermediate_size <=
+                  vocab_size * sizeof(Bf16));
+    const bool ragged = std::is_same_v<Lane, VerificationRow> && b.packed_activation &&
+                        (!b.tensor_parallel ||
+                         (rows > text_target_fp8_max_rows && rows < text_target_fp8_m80_rows));
+    const bool ok_rows = rows <= text_target_fp8_max_rows || ragged ||
+                         rows == text_target_fp8_m40_rows || rows == text_target_fp8_m80_rows ||
+                         rows == text_target_fp8_m160_rows;
+    if (tensor_core_lane(b, first) && ok_rows) {
+        if (const auto st =
+                try_target_fp8_tc(targets.data(), t, cols, ops.data(), rows, scratch, b.stream)) {
+            check(*st, "Run target FP8 projection");
+            return true;
+        }
+    }
+    if (!allow_fb)
+        return false;
+    for (int i = 0; i < t; ++i)
+        check(text_fp8_gemm(targets[i].weight, targets[i].weight_scales, targets[i].out_width, cols,
+                            ops.data() + i * rows, rows, b.stream),
+              "Run fallback target FP8 projection");
+    return true;
+}
+
+template <typename Lane>
+void project_verify_packets(const LayerBatch<Lane>& b, std::initializer_list<LayerProjection> ls,
+                            int first, int size) {
     for (const int end = first + size; first < end;) {
-        const int width = std::min(verification_packet(first).count, end - first);
-        if (!project_target_chunk(layers, first, width, false)) {
-            const int groups = (width + text_fp8_max_batch - 1) / text_fp8_max_batch;
-            for (int group = 0, row = first; group < groups; ++group) {
-                const int rows = (width / groups) + static_cast<int>(group < width % groups);
-                project_target_chunk(layers, row, rows, true);
-                row += rows;
+        const int width = std::min(verification_packet_count(b, first), end - first);
+        if (!project_target_chunk(b, ls, first, width, false)) {
+            const int grps = balanced_groups(width, text_fp8_max_batch);
+            for (int g = 0, r = first; g < grps; ++g) {
+                const int rows = balanced_chunk(width, grps, g);
+                project_target_chunk(b, ls, r, rows, true);
+                r += rows;
             }
         }
         first += width;
     }
 }
 
-template <typename Lane> void run_mlp(const Layer& layer, const LayerBatch<Lane>& batch) {
-    const bool narrow = batch.fuse_verify_activation();
-    const bool wide = batch.fuse_wide_verify_norm();
-    if (narrow || wide) {
-        if (wide && batch.project_fused_mlp(layer))
+bool project_packed_verify(const LayerBatch<VerificationRow>& b,
+                           std::initializer_list<LayerProjection> ls) {
+    if (b.packed_activation == nullptr)
+        return false;
+    const int n = b.count;
+    if (b.tensor_parallel && n > text_target_fp8_max_rows && n < text_target_fp8_m40_rows &&
+        project_target_chunk<VerificationRow, text_target_fp8_m40_rows>(b, ls, 0, n, false))
+        return true;
+    if (b.tensor_parallel && n > text_target_fp8_m40_rows && n < text_target_fp8_m80_rows &&
+        project_target_chunk<VerificationRow, text_target_fp8_m80_rows>(b, ls, 0, n, false))
+        return true;
+    if (b.tensor_parallel && n % verification_packet_rows != 0)
+        return false;
+    if (project_target_chunk<VerificationRow, max_wide_mtp_rows>(b, ls, 0, n, false))
+        return true;
+    if (n % wide_mtp_rows == 0 && n > wide_mtp_rows) {
+        for (int f = 0; f < n; f += wide_mtp_rows)
+            if (!project_target_chunk<VerificationRow, wide_mtp_rows>(b, ls, f, wide_mtp_rows,
+                                                                      false))
+                project_verify_packets(b, ls, f, wide_mtp_rows);
+    } else {
+        project_verify_packets(b, ls, 0, n);
+    }
+    return true;
+}
+
+template <typename Lane, int Cap>
+void try_balanced_chunks(const LayerBatch<Lane>& b, std::initializer_list<LayerProjection> ls,
+                         int& first) {
+    const int grps = balanced_groups(b.count, Cap);
+    for (int g = 0; g < grps; ++g) {
+        const int rows = balanced_chunk(b.count, grps, g);
+        if (!project_target_chunk<Lane, Cap>(b, ls, first, rows, false))
+            break;
+        first += rows;
+    }
+}
+
+template <typename Lane>
+void project_target(const LayerBatch<Lane>& b, std::initializer_list<LayerProjection> ls) {
+    constexpr bool ver = std::is_same_v<Lane, VerificationRow>;
+    int first = 0;
+    if constexpr (ver) {
+        if (project_packed_verify(b, ls))
             return;
-        batch.project_group(
+        if (b.count > text_fp8_max_batch)
+            try_balanced_chunks<Lane, text_target_fp8_max_rows>(b, ls, first);
+    } else if (batch_decode(b)) {
+        try_balanced_chunks<Lane, text_target_fp8_single_tile_rows>(b, ls, first);
+    }
+    const int rem = b.count - first;
+    const int grps = balanced_groups(rem, text_fp8_max_batch);
+    for (int g = 0; first < b.count; ++g) {
+        const int rows = ver ? balanced_chunk(rem, grps, g) : 1;
+        project_target_chunk(b, ls, first, rows, true);
+        first += rows;
+    }
+}
+
+template <typename Lane> bool project_fused_mlp(const LayerBatch<Lane>& b, const Layer& layer) {
+    if constexpr (!std::is_same_v<Lane, VerificationRow>)
+        return false;
+    const int rows = b.count;
+    const int width = b.tensor_parallel ? intermediate_size / 2 : intermediate_size;
+    if (rows < 1 || rows > text_target_fp8_m80_rows || layer.mlp_gate.columns != hidden_size ||
+        layer.mlp_up.columns != hidden_size || layer.mlp_down.columns != width ||
+        layer.mlp_gate.rows != width || layer.mlp_up.rows != width)
+        return false;
+    const int groups = width / text_fp8_group_size;
+    const auto norm_bytes = static_cast<std::size_t>(rows) * hidden_size;
+    const auto down_bytes = static_cast<std::size_t>(rows) * width;
+    const auto scale_bytes = static_cast<std::size_t>(rows) * groups * sizeof(float);
+    const auto total_bytes = norm_bytes + down_bytes + scale_bytes;
+    std::uint8_t* base = nullptr;
+    if (b.packed_activation != nullptr) {
+        if (total_bytes > static_cast<std::size_t>(max_wide_mtp_rows) * intermediate_size)
+            return false;
+        base = b.packed_activation;
+    } else {
+        auto* logits = workspace(b.lanes[0]).logits;
+        if (logits == nullptr || total_bytes > vocab_size * sizeof(Bf16))
+            return false;
+        base = reinterpret_cast<std::uint8_t*>(logits);
+    }
+    auto* dv = base + norm_bytes;
+    auto* ds = reinterpret_cast<float*>(dv + down_bytes);
+    std::array<TextFp8Activation, text_target_fp8_m80_rows> down{};
+    std::array<TextFp8Activation, text_target_fp8_m80_rows> inputs{};
+    for (int r = 0; r < rows; ++r) {
+        inputs[r] = projection_activation(b, r, hidden_size);
+        down[r] = {
+            dv + (static_cast<std::ptrdiff_t>(r) * width),
+            ds + (static_cast<std::ptrdiff_t>(r) * groups),
+        };
+    }
+    const TextFp8DecodeTarget targets[] = {
+        {layer.mlp_gate.values, layer.mlp_gate.scales, layer.mlp_gate.rows, nullptr},
+        {layer.mlp_up.values, layer.mlp_up.scales, layer.mlp_up.rows, nullptr},
+    };
+    const auto res =
+        try_target_fp8_gate_up(targets, hidden_size, {inputs.data(), down.data()}, rows, b.stream);
+    if (!res)
+        return false;
+    check(*res, "Run fused target FP8 gate, up, and SwiGLU");
+    auto proj = b;
+    proj.projection_override = down.data();
+    proj.project(layer.mlp_down, &Workspace::hidden);
+    return true;
+}
+
+template <typename Lane> void run_mlp(const Layer& layer, const LayerBatch<Lane>& b) {
+    const int inter = b.tensor_parallel ? intermediate_size / 2 : intermediate_size;
+    if (fuse_verify_activation(b) || fuse_wide_verify_norm(b)) {
+        if (project_fused_mlp(b, layer))
+            return;
+        b.project_group(
             {{layer.mlp_gate, &Workspace::mlp_gate}, {layer.mlp_up, &Workspace::mlp_up}});
-        if (narrow) {
-            batch.quantize_verification(&Workspace::mlp_gate, batch.intermediate_width(),
-                                        &Workspace::mlp_up);
-        } else {
-            batch.quantize_wide_verification(&Workspace::mlp_gate, batch.intermediate_width(),
-                                             &Workspace::mlp_up);
-        }
-        batch.project(layer.mlp_down, &Workspace::hidden);
+        quantize_verify_rows(b, &Workspace::mlp_gate, inter, &Workspace::mlp_up);
+        b.project(layer.mlp_down, &Workspace::hidden);
         return;
     }
-    batch.quantize(&Workspace::normalized, hidden_size);
-    if (!batch.tensor_core_lane(0) && batch.single_decode() &&
-        layer.mlp_gate.columns == hidden_size && layer.mlp_up.columns == hidden_size) {
-        const auto& work = workspace(batch.lanes[0]);
-        check(decode_fp8_gate_up({work.activation.values, work.activation.scales},
-                                 decode_projection(layer.mlp_gate, work.mlp_gate),
-                                 decode_projection(layer.mlp_up, work.mlp_up), hidden_size,
-                                 batch.stream),
-              "Run decode gate and up projections with SwiGLU");
-    } else {
-        batch.project_group(
-            {{layer.mlp_gate, &Workspace::mlp_gate}, {layer.mlp_up, &Workspace::mlp_up}});
-        for (int index = 0; index < batch.count; ++index) {
-            auto const& work = workspace(batch.lanes[index]);
-            check(text_swiglu(work.mlp_gate, work.mlp_up, batch.intermediate_width(), work.mlp_gate,
-                              batch.stream),
-                  "Apply SwiGLU");
+    b.quantize(&Workspace::normalized, hidden_size);
+    b.project_group({{layer.mlp_gate, &Workspace::mlp_gate}, {layer.mlp_up, &Workspace::mlp_up}});
+    for (int i = 0; i < b.count; ++i) {
+        const auto& w = workspace(b.lanes[i]);
+        check(text_swiglu(w.mlp_gate, w.mlp_up, inter, w.mlp_gate, b.stream), "Apply SwiGLU");
+    }
+    b.quantize(&Workspace::mlp_gate, inter);
+    b.project(layer.mlp_down, &Workspace::hidden);
+}
+}
+
+template <typename Lane> GqaGeometry LayerBatch<Lane>::gqa_geometry() const {
+    return tensor_parallel ? gqa_rank_geometry : gqa_full_geometry;
+}
+
+template <typename Lane> bool LayerBatch<Lane>::single_decode() const {
+    if constexpr (std::is_same_v<Lane, BatchGraphLane>)
+        return count == 1;
+    else
+        return count == 1 && lanes[0].mode == TextGdnMode::decode;
+}
+
+template <typename Lane> int LayerBatch<Lane>::projection_rows(int group) const {
+    return balanced_chunk(count, balanced_groups(count, text_fp8_max_batch), group);
+}
+
+template <typename Lane>
+void LayerBatch<Lane>::normalize(const Bf16* weight, const char* op,
+                                 Bf16* Workspace::* branch) const {
+    const auto* ov = output_override(*this, branch);
+    const auto residuals = [&](int i, const Workspace& w) {
+        return branch ? LayerResidual{ov ? ov[i] : w.*branch, w.residual}
+                      : LayerResidual{w.residual, nullptr};
+    };
+    if (fuse_verify_activation(*this) || fuse_wide_verify_norm(*this)) {
+        run_verify_rows<VerifyRmsQuantizeRows, WideVerifyRmsQuantizeRows>(
+            *this,
+            [&](int i) -> VerifyRmsQuantizeRow {
+                const auto& w = workspace(lanes[i]);
+                const auto [in, res] = residuals(i, w);
+                return {in, res, w.normalized, projection_activation(*this, i, hidden_size)};
+            },
+            [&](const VerifyRmsQuantizeRows& r) {
+                return count == fused_verify_rows
+                           ? verify_rms_quantize(r, weight, stream)
+                           : verify_rms_quantize_partial(r, count, weight, stream);
+            },
+            op,
+            [&](const WideVerifyRmsQuantizeRows& r, int sz) {
+                return verify_rms_quantize_wide(r, sz, weight, stream);
+            },
+            op);
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        const auto& w = workspace(lanes[i]);
+        const auto [in, res] = residuals(i, w);
+        check(text_rms_norm(in, res, weight, hidden_size, w.normalized, res, stream), op);
+    }
+}
+
+template <typename Lane> void LayerBatch<Lane>::quantize(Bf16* Workspace::* src, int width) const {
+    if ((fuse_verify_activation(*this) || fuse_wide_verify_norm(*this)) &&
+        width % text_fp8_group_size == 0) {
+        quantize_verify_rows(*this, src, width);
+        return;
+    }
+    if constexpr (!std::is_same_v<Lane, VerificationRow>) {
+        if (single_decode()) {
+            const auto& w = workspace(lanes[0]);
+            check(decode_quantize_fp8(w.*src, width, w.activation, stream),
+                  "Quantize decode projection input");
+            return;
         }
     }
-    batch.quantize(&Workspace::mlp_gate, batch.intermediate_width());
-    batch.project(layer.mlp_down, &Workspace::hidden);
+    if (batch_decode(*this)) {
+        TextFp8QuantizeRow rows[decoder_batch_max_lanes];
+        for (int i = 0; i < count; ++i)
+            rows[i] = {workspace(lanes[i]).*src, workspace(lanes[i]).activation};
+        check(text_quantize_fp8(rows, count, width, stream), "Quantize decode projection inputs");
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        const auto& w = workspace(lanes[i]);
+        check(text_quantize_fp8(w.*src, width, w.activation, stream), "Quantize projection input");
+    }
+}
+
+template <typename Lane> void LayerBatch<Lane>::project(Fp8Weight w, Bf16* Workspace::* out) const {
+    if ((count > 1 || tensor_core_lane(*this, 0)) && target_shape(w)) {
+        project_target(*this, {{w, out}});
+        return;
+    }
+    if (count == 1) {
+        const auto& wk = workspace(lanes[0]);
+        check(text_fp8_gemv(w.values, w.scales, {wk.activation.values, wk.activation.scales},
+                            w.rows, w.columns, lane_output(*this, 0, out), stream),
+              "Run FP8 projection");
+        return;
+    }
+    std::array<TextFp8Projection, text_fp8_max_batch> projs{};
+    for (int f = 0, g = 0; f < count; ++g) {
+        const int rows = projection_rows(g);
+        for (int i = 0; i < rows; ++i) {
+            const auto a = projection_activation(*this, f + i, w.columns);
+            projs[i] = {{a.values, a.scales}, lane_output(*this, f + i, out)};
+        }
+        check(text_fp8_gemm(w.values, w.scales, w.rows, w.columns, projs.data(), rows, stream),
+              "Run batched FP8 projection");
+        f += rows;
+    }
+}
+
+template <typename Lane>
+void LayerBatch<Lane>::project_group(std::initializer_list<LayerProjection> ls) const {
+    const int cols = ls.begin()->weight.columns;
+    if ((count > 1 || tensor_core_lane(*this, 0)) &&
+        std::all_of(ls.begin(), ls.end(), [cols](const auto& l) {
+            return target_shape(l.weight) && l.weight.columns == cols;
+        })) {
+        project_target(*this, ls);
+        return;
+    }
+    for (const auto& l : ls)
+        project(l.weight, l.output);
 }
 
 template struct LayerBatch<ForwardLane>;
-template void run_mlp(const Layer&, const LayerBatch<ForwardLane>&);
-template Workspace& workspace(const ForwardLane&);
-template struct LayerBatch<GraphLane>;
-template void run_mlp(const Layer&, const LayerBatch<GraphLane>&);
-template Workspace& workspace(const GraphLane&);
-template struct LayerBatch<VerificationRow>;
-template void run_mlp(const Layer&, const LayerBatch<VerificationRow>&);
+template Workspace& workspace<ForwardLane>(const ForwardLane&);
 template struct LayerBatch<BatchGraphLane>;
-template void run_mlp(const Layer&, const LayerBatch<BatchGraphLane>&);
+template struct LayerBatch<VerificationRow>;
 
+namespace {
+
+struct TpOutputRows {
+    std::array<Bf16*, tp_max_forward_lanes> attention{};
+    std::array<Bf16*, tp_max_forward_lanes> hidden{};
+    TpOutputRows(const TpPartials& p, int n) {
+        for (int i = 0; i < n; ++i) {
+            const auto off = static_cast<std::ptrdiff_t>(i) * hidden_size;
+            attention[i] = p.attention + off;
+            hidden[i] = p.hidden + off;
+        }
+    }
+};
+
+template <typename Rows> Rows tp_mnnvl_rows(const LayerBatch<VerificationRow>& b) {
+    Rows r{};
+    r.count = b.count;
+    for (int i = 0; i < b.count; ++i) {
+        const auto& w = workspace(b.lanes[i]);
+        const auto a = projection_activation(b, i, hidden_size);
+        r.entries[i] = {w.residual, w.normalized, {a.values, a.scales}};
+    }
+    return r;
+}
+
+int capture_rows(const cudaStream_t streams[], int rows) {
+    if (tp_verify_graph::binding(streams[0]) == nullptr)
+        return 0;
+    return tp_verify_graph::owns_collective(streams, rows) ? rows : -1;
+}
+
+template <int Width = 0> struct TpReduceNorm {
+    using Rows =
+        std::conditional_t<Width == 0, MnnvlRmsQuantizeRows, MnnvlWideRmsQuantizeRows<Width>>;
+    TensorParallel* group = nullptr;
+    cudaStream_t streams[2]{};
+    std::size_t count = Width == 0 ? 0 : std::size_t{Width} * hidden_size;
+    int capture = 0;
+    bool fused = Width != 0;
+    bool all_replicated = true;
+    int fused_calls = 0;
+    int ordinary_calls = 0;
+    Rows rows[2]{};
+
+    bool replicated() const {
+        if constexpr (Width == 0)
+            return all_replicated;
+        constexpr int total = 2 * layer_count;
+        return (fused_calls == total - 1 && ordinary_calls == 1) ||
+               (fused_calls == 0 && ordinary_calls == total);
+    }
+
+    bool operator()(Bf16* const bufs[], const Bf16* g0, const Bf16* g1) {
+        if (fused && g0 != nullptr) {
+            const Bf16* gains[] = {g0, g1};
+            if constexpr (Width == 0)
+                fused = group->try_allreduce_rms_quantize(bufs, streams, rows, gains, capture,
+                                                          tp_verify_graph::record_collective);
+            else
+                fused = group->try_allreduce_rms_quantize_wide(bufs, streams, rows, gains, capture,
+                                                               tp_verify_graph::record_collective);
+            if (fused) {
+                all_replicated = false;
+                ++fused_calls;
+                return true;
+            }
+        }
+        const auto route = group->allreduce_bf16(bufs, streams, count, capture,
+                                                 tp_verify_graph::record_collective);
+        if constexpr (Width == 0) {
+            constexpr auto one_shot = static_cast<std::size_t>(tc_vocab_wide_rows) * hidden_size;
+            all_replicated &= (count == one_shot && route == TpAllReduceRoute::mnnvl_one_shot) ||
+                              (count == 2 * one_shot && route == TpAllReduceRoute::mnnvl_two_shot);
+        } else {
+            const auto expected = count <= static_cast<std::size_t>(wide_mtp_rows) * hidden_size
+                                      ? TpAllReduceRoute::mnnvl_one_shot
+                                      : TpAllReduceRoute::mnnvl_two_shot;
+            ordinary_calls += static_cast<int>(route == expected);
+        }
+        return false;
+    }
+};
+
+template <int Width, typename Run>
+[[gnu::noinline]] bool tp_run_wide(TensorParallel& group, const LayerBatch<VerificationRow>& a,
+                                   const LayerBatch<VerificationRow>& b, const Run& run) {
+    TpReduceNorm<Width> r{
+        &group,
+        {a.stream, b.stream},
+        static_cast<std::size_t>(a.count) * hidden_size,
+    };
+    r.rows[0] = tp_mnnvl_rows<MnnvlWideRmsQuantizeRows<Width>>(a);
+    r.rows[1] = tp_mnnvl_rows<MnnvlWideRmsQuantizeRows<Width>>(b);
+    r.capture = capture_rows(r.streams, a.count);
+    run(r);
+    return r.replicated();
+}
+
+template <typename Lane, typename Run>
+bool tp_run_reductions(TensorParallel& group, const LayerBatch<Lane>& a, const LayerBatch<Lane>& b,
+                       const Run& run) {
+    if constexpr (std::is_same_v<Lane, VerificationRow>) {
+        if (a.count > MnnvlRmsQuantizeRows::size && a.count <= 2 * wide_mtp_rows &&
+            ((a.packed_activation && b.packed_activation) || a.count <= verification_packet_rows) &&
+            packs_activation(a, hidden_size) && packs_activation(b, hidden_size)) {
+            if (a.count <= wide_mtp_rows)
+                return tp_run_wide<wide_mtp_rows>(group, a, b, run);
+            return tp_run_wide<2 * wide_mtp_rows>(group, a, b, run);
+        }
+    }
+    TpReduceNorm<0> r{
+        &group,
+        {a.stream, b.stream},
+        static_cast<std::size_t>(a.count) * hidden_size,
+    };
+    r.capture = capture_rows(r.streams, a.count);
+    if constexpr (std::is_same_v<Lane, VerificationRow>) {
+        r.fused = a.count >= 1 && a.count <= MnnvlRmsQuantizeRows::size &&
+                  packs_activation(a, hidden_size) && packs_activation(b, hidden_size);
+        if (r.fused) {
+            r.rows[0] = tp_mnnvl_rows<MnnvlRmsQuantizeRows>(a);
+            r.rows[1] = tp_mnnvl_rows<MnnvlRmsQuantizeRows>(b);
+        }
+    }
+    run(r);
+    return r.replicated();
+}
+
+template <typename Lane>
+void tp_scatter(LayerBatch<Lane>& b, int n, cudaStream_t s, const Bf16* reduced) {
+    if constexpr (std::is_same_v<Lane, VerificationRow>) {
+        static_assert(tp_max_forward_lanes <= VerificationCopyRows::capacity);
+        VerificationCopyRows dst{};
+        for (int i = 0; i < n; ++i)
+            dst.destination[i] = workspace(b.lanes[i]).hidden;
+        check(scatter_verification_hidden(reduced, dst, n, s),
+              "Scatter tensor-parallel verification hidden states");
+    } else {
+        for (int i = 0; i < n; ++i)
+            copy_cuda_async(workspace(b.lanes[i]).hidden,
+                            reduced + (static_cast<std::ptrdiff_t>(i) * hidden_size),
+                            hidden_size * sizeof(Bf16), cudaMemcpyDeviceToDevice, s,
+                            "Scatter tensor-parallel hidden state");
+    }
+}
+
+template <typename Lane>
+void run_attention(const Layer& layer, const LayerBatch<Lane>& b, bool full, int bank) {
+    if (full)
+        run_gqa(layer.gqa, b, bank);
+    else
+        run_gdn(layer.gdn, b, bank);
+}
+
+template <typename Lane, typename Reduce>
+void tp_forward_layers(const Layer* layers0, const LayerBatch<Lane>& b0, const Layer* layers1,
+                       int peer_device, const LayerBatch<Lane>& b1, const TpPartials& p0,
+                       const TpPartials& p1, Reduce& reduce) {
+    Bf16* const att[] = {p0.attention, p1.attention};
+    Bf16* const hid[] = {p0.hidden, p1.hidden};
+    bool in_fused = false;
+    for (int i = 0; i < layer_count; ++i) {
+        const auto [full, bank] = qwen_text_model.layer_mapping(i);
+        const auto& l0 = layers0[i];
+        const auto& l1 = layers1[i];
+        const auto br = i == 0 ? nullptr : &Workspace::hidden;
+        if (!in_fused)
+            b0.normalize(l0.input_norm, "Normalize layer input", br);
+        {
+            const DeviceScope peer_scope(peer_device);
+            if (!in_fused)
+                b1.normalize(l1.input_norm, "Normalize peer layer input", br);
+            run_attention(l1, b1, full, bank);
+        }
+        run_attention(l0, b0, full, bank);
+        const bool att_fused = reduce(att, l0.attention_norm, l1.attention_norm);
+        if (!att_fused)
+            b0.normalize(l0.attention_norm, "Normalize attention output",
+                         &Workspace::projected_attention);
+        {
+            const DeviceScope peer_scope(peer_device);
+            if (!att_fused)
+                b1.normalize(l1.attention_norm, "Normalize peer attention output",
+                             &Workspace::projected_attention);
+            run_mlp(l1, b1);
+        }
+        run_mlp(l0, b0);
+        const bool last = i + 1 == layer_count;
+        in_fused = reduce(hid, last ? nullptr : layers0[i + 1].input_norm,
+                          last ? nullptr : layers1[i + 1].input_norm);
+    }
+}
+}
+}
+
+namespace sglang {
+using namespace decoder;
+using namespace decoder::forward_detail;
+
+namespace {
+
+template <typename Lane>
+void run_forward_layers(const DecoderModel& m, const Lane* lanes, int count, cudaStream_t stream,
+                        std::uint8_t* packed_activation = nullptr) {
+    LayerBatch<Lane> b{lanes, count, stream, packed_activation};
+    b.tensor_parallel = m.tp != nullptr;
+    for (int i = 0; i < layer_count; ++i) {
+        const auto& l = m.layers[i];
+        const auto [full, bank] = qwen_text_model.layer_mapping(i);
+        b.normalize(l.input_norm, "Normalize layer input", i == 0 ? nullptr : &Workspace::hidden);
+        run_attention(l, b, full, bank);
+        b.normalize(l.attention_norm, "Normalize post-attention residual",
+                    &Workspace::projected_attention);
+        run_mlp(l, b);
+    }
+}
+}
+
+void Decoder::Model::forward(const ForwardLane* lanes, int count, cudaStream_t stream) const {
+    if (lanes == nullptr || count < 1 || count > decoder_batch_max_lanes)
+        throw std::invalid_argument("Invalid decoder batch width");
+    embed_forward_lanes(embedding, lanes, count, stream, "Look up token embedding");
+    run_forward_layers(*this, lanes, count, stream);
+}
+
+void Decoder::Model::forward_verification_layers(const VerificationRow* rows, int count,
+                                                 cudaStream_t stream,
+                                                 std::uint8_t* packed_activation) const {
+    run_forward_layers(*this, rows, count, stream, packed_activation);
+}
+
+void Decoder::Model::capture_batch_decode(const BatchGraphLane* lanes, int count,
+                                          cudaStream_t stream) const {
+    VerificationCopyRows embs{};
+    for (int i = 0; i < count; ++i)
+        embs.destination[i] = lanes[i].work->residual;
+    check(gather_verification_embeddings(embedding, lanes[0].batch->tokens, embs, count, stream),
+          "Look up bound decode embeddings");
+    run_forward_layers(*this, lanes, count, stream);
+    for (int i = 0; i < count; ++i)
+        compute_logits(*lanes[i].work, stream, true, &lanes[i].binding->final_state);
+}
+
+template <typename Lane>
+bool Decoder::Model::forward_layers_tp(const Model& peer, const Lane* primary_lanes,
+                                       const Lane* peer_lanes, int count, cudaStream_t stream,
+                                       TensorParallel& group, cudaStream_t peer_stream,
+                                       const TpPartials& primary_partials,
+                                       const TpPartials& peer_partials,
+                                       std::uint8_t* primary_packed, std::uint8_t* peer_packed,
+                                       bool singleton_verify) const {
+    if (!primary_lanes || !peer_lanes || count < 1 || count > tp_max_forward_lanes)
+        throw std::invalid_argument("Invalid tensor-parallel batch width");
+    static_assert(tp_max_forward_lanes >= verification_packet_rows);
+    const TpOutputRows p_out(primary_partials, count);
+    const TpOutputRows q_out(peer_partials, count);
+    LayerBatch<Lane> b0{
+        primary_lanes,       count,         stream, primary_packed, p_out.attention.data(),
+        p_out.hidden.data(), tp != nullptr,
+    };
+    LayerBatch<Lane> b1{
+        peer_lanes,          count,         peer_stream, peer_packed, q_out.attention.data(),
+        q_out.hidden.data(), tp != nullptr,
+    };
+    if constexpr (std::is_same_v<Lane, VerificationRow>) {
+        b0.singleton_verify_activation = b1.singleton_verify_activation =
+            singleton_verify && count >= 3 && count <= fused_verify_rows && b0.tensor_parallel &&
+            b1.tensor_parallel && !primary_packed && !peer_packed && !primary_lanes[0].binding &&
+            !peer_lanes[0].binding;
+    }
+    const bool rep = tp_run_reductions(group, b0, b1, [&](auto& red) {
+        tp_forward_layers(layers.data(), b0, peer.layers.data(), peer.device, b1, primary_partials,
+                          peer_partials, red);
+    });
+    tp_scatter(b0, count, stream, primary_partials.hidden);
+    DeviceScope peer_scope(peer.device);
+    tp_scatter(b1, count, peer_stream, peer_partials.hidden);
+    peer_scope.restore();
+    return rep;
+}
+
+template bool Decoder::Model::forward_layers_tp<ForwardLane>(
+    const Model&, const ForwardLane*, const ForwardLane*, int, cudaStream_t, TensorParallel&,
+    cudaStream_t, const TpPartials&, const TpPartials&, std::uint8_t*, std::uint8_t*, bool) const;
+template bool Decoder::Model::forward_layers_tp<BatchGraphLane>(
+    const Model&, const BatchGraphLane*, const BatchGraphLane*, int, cudaStream_t, TensorParallel&,
+    cudaStream_t, const TpPartials&, const TpPartials&, std::uint8_t*, std::uint8_t*, bool) const;
+template bool Decoder::Model::forward_layers_tp<VerificationRow>(
+    const Model&, const VerificationRow*, const VerificationRow*, int, cudaStream_t,
+    TensorParallel&, cudaStream_t, const TpPartials&, const TpPartials&, std::uint8_t*,
+    std::uint8_t*, bool) const;
 }

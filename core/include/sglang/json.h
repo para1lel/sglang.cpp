@@ -1,5 +1,4 @@
 #pragma once
-
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -10,27 +9,20 @@
 #include <utility>
 #include <variant>
 #include <vector>
-
 namespace sglang::json {
-
 class Value;
 using Array = std::vector<Value>;
 using Object = std::map<std::string, Value, std::less<>>;
 using OrderedObject = std::vector<std::pair<std::string, Value>>;
-
 struct WideInteger {
     std::string digits;
 };
-
 enum class FloatRange { reject, allow_underflow, allow_underflow_and_overflow };
-
 struct OrderedMember {
     std::string_view key;
     bool root_only = false;
 };
-
 inline constexpr std::span<const OrderedMember> no_ordered_members;
-
 struct ParseOptions {
     bool ordered = false;
     bool last_key_wins = false;
@@ -38,7 +30,6 @@ struct ParseOptions {
     FloatRange float_range = FloatRange::reject;
     std::span<const OrderedMember> ordered_members = no_ordered_members;
 };
-
 inline constexpr ParseOptions ordered{.ordered = true, .wide_integers = true};
 inline constexpr ParseOptions last_key_wins{.last_key_wins = true};
 inline constexpr ParseOptions ordered_last_key_wins{
@@ -46,7 +37,6 @@ inline constexpr ParseOptions ordered_last_key_wins{
     .last_key_wins = true,
     .wide_integers = true,
 };
-
 class Value {
   public:
     Value() noexcept;
@@ -66,7 +56,6 @@ class Value {
     explicit(false) Value(Object value);
     explicit(false) Value(OrderedObject value);
     explicit(false) Value(WideInteger value);
-
     Object* object();
     const Object* object() const;
     OrderedObject* ordered_object();
@@ -86,17 +75,14 @@ class Value {
                  Object, OrderedObject, WideInteger>
         data_;
 };
-
 class ParseError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
 };
-
 class NumberRangeError : public ParseError {
   public:
     using ParseError::ParseError;
 };
-
 Value parse(std::string_view input);
 Value parse(std::string_view input, const ParseOptions& options);
 const Value* get(const Object& object, std::string_view key);
@@ -106,5 +92,4 @@ std::optional<std::string_view> get_string(const Object& object, std::string_vie
 std::optional<bool> get_boolean(const Object& object, std::string_view key);
 void append_quoted(std::string& output, std::string_view value);
 void append_quoted(std::string& output, std::string_view value, bool short_control_escapes);
-
 }

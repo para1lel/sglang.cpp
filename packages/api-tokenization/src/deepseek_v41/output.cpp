@@ -1,539 +1,489 @@
 #include "sglang/api_protocols/detail/deepseek_v41_chat.h"
-
+#include "sglang/api_protocols/detail/deepseek_v41_media.h"
+#include "sglang/media_resize.h"
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
 #include <memory>
 #include <set>
+#include <span>
 #include <stdexcept>
-
+#include <utility>
 namespace sglang::deepseek_v41 {
 namespace {
-
-constexpr std::string_view calls_prefix = "\n\n<｜DSML｜ calls>";
-constexpr std::string_view alternate_open = "<｜DSML｜ tool_calls>";
-constexpr std::string_view alternate_prefix = "\n\n<｜DSML｜ tool_calls>";
-constexpr std::string_view invoke_prefix = "<｜DSML｜ invoke name=\"";
-constexpr std::string_view direct_prefix = "\n\n<｜DSML｜ invoke name=\"";
-
+using S = std::string;
+using Sv = std::string_view;
+using Sz = std::size_t;
+using IA = std::invalid_argument;
+using media_detail::Size;
+constexpr int kMinPx = 295936;
+constexpr int kCell = image_patch_edge * image_downsample_ratio;
+constexpr int kPVal = 3 * image_patch_edge * image_patch_edge;
+constexpr auto kMaxBuf = 128 * Sz{1024} * 1024;
+constexpr Sv kCallsPre = "\n\n<｜DSML｜ calls>";
+constexpr Sv kAltOpen = "<｜DSML｜ tool_calls>";
+constexpr Sv kAltPre = "\n\n<｜DSML｜ tool_calls>";
+constexpr Sv kInvPre = "<｜DSML｜ invoke name=\"";
+constexpr Sv kDirPre = "\n\n<｜DSML｜ invoke name=\"";
+constexpr auto chk = [](bool ok, const char* m) {
+    if (!ok)
+        throw IA(m);
+};
+constexpr auto mext = [](int p) {
+    return (p + image_downsample_ratio - 1) / image_downsample_ratio;
+};
+constexpr auto r_even = [](double v) {
+    const int w = static_cast<int>(v);
+    const double f = v - w;
+    return w + static_cast<int>(f > 0.5 || (f == 0.5 && w % 2 != 0));
+};
+constexpr auto guard = [](SglangErrorV1* err, auto&& fn) noexcept -> int {
+    try {
+        return delivered(err, fn());
+    } catch (const std::exception&) {
+        return current_exception(err);
+    }
+};
+Size target_size(Size src) {
+    if (const auto px = static_cast<Sz>(src.height) * src.width; px < kMinPx) {
+        const double s = std::sqrt(kMinPx / static_cast<double>(px));
+        src = {static_cast<int>(src.height * s), static_cast<int>(src.width * s)};
+    }
+    const int pe = image_patch_edge;
+    const Size al((src.height + pe - 1) / pe * pe, (src.width + pe - 1) / pe * pe);
+    if (image_span_tokens(al.height / pe, al.width / pe) <= image_max_span_tokens)
+        return al;
+    const double r = static_cast<double>(src.height) / src.width;
+    const double w = std::sqrt(((image_max_span_tokens - 2) / r) + 0.25) - 0.5;
+    const double h = w * r;
+    if (w < 1.0)
+        return {(image_max_span_tokens - 2) / 2 * kCell, kCell};
+    if (h < 1.0)
+        return {kCell, (image_max_span_tokens - 3) * kCell};
+    const double s =
+        std::min(std::floor(w) * kCell / src.width, std::floor(h) * kCell / src.height);
+    return {static_cast<int>(src.height * s / pe) * pe, static_cast<int>(src.width * s / pe) * pe};
+}
+constexpr auto kNorm = [] {
+    std::array<float, 256> v{};
+    for (Sz b = 0; b < v.size(); ++b) {
+        const auto bits =
+            std::bit_cast<std::uint32_t>(((static_cast<float>(b) / 255.0F) - 0.5F) / 0.5F);
+        v[b] = std::bit_cast<float>((bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U);
+    }
+    return v;
+}();
+std::vector<float> img_patches(const std::uint8_t* px, Size src, Size tgt) {
+    Size cont = tgt;
+    const double ir = static_cast<double>(src.width) / src.height;
+    const double tr = static_cast<double>(tgt.width) / tgt.height;
+    if (ir > tr)
+        cont.height = r_even(static_cast<double>(src.height) / src.width * tgt.width);
+    else if (ir < tr)
+        cont.width = r_even(static_cast<double>(src.width) / src.height * tgt.height);
+    chk(cont.height >= 1 && cont.width >= 1, "Image aspect ratio is too extreme to resize");
+    const auto top = r_even((tgt.height - cont.height) * 0.5);
+    const auto left = r_even((tgt.width - cont.width) * 0.5);
+    media_detail::Resize rsz(src, cont, media_detail::ResizeFilter::PillowBicubic, kMaxBuf);
+    const auto* rgb = rsz.apply(px);
+    std::vector<float> out(media_detail::rgb_bytes(tgt), kNorm[127]);
+    const int pe = image_patch_edge;
+    const int pw = tgt.width / pe;
+    for (int r = 0; r < cont.height; ++r)
+        for (int c = 0; c < cont.width; ++c) {
+            const int y = r + top;
+            const int x = c + left;
+            const auto off =
+                (((static_cast<Sz>(y / pe) * static_cast<Sz>(pw)) + static_cast<Sz>(x / pe)) *
+                 kPVal) +
+                (static_cast<Sz>(y % pe) * static_cast<Sz>(pe)) + static_cast<Sz>(x % pe);
+            const auto p = ((static_cast<Sz>(r) * cont.width) + c) * 3;
+            for (Sz ch = 0; ch < 3; ++ch)
+                out[off + (ch * pe * pe)] = kNorm[rgb[p + ch]];
+        }
+    return out;
+}
+template <class M>
+int prep_rgb([[maybe_unused]] M* m, const SglangModelRgbV1* in, SglangModelPreparedMediaSinkV1 sink,
+             void* out, SglangErrorV1* err) {
+    return guard(err, [&] {
+        chk(in && in->kind == SGLANG_MODEL_IMAGE && in->pixels && in->height >= 1 &&
+                in->height <= image_max_source_dimension && in->width >= 1 &&
+                in->width <= image_max_source_dimension && in->source_frame_count == 0 &&
+                in->source_fps == 0 && in->source_indices.size == 0,
+            "Expected a bounded RGB8 image for DeepSeek-V4.1");
+        const auto px = static_cast<Sz>(in->height) * in->width;
+        chk(px <= image_max_source_pixels && in->pixel_bytes == px * 3,
+            "Expected a bounded RGB8 image for DeepSeek-V4.1");
+        const Size src(in->height, in->width);
+        const auto tgt = target_size(src);
+        const int h = tgt.height / image_patch_edge;
+        const int w = tgt.width / image_patch_edge;
+        chk(h >= 1 && w >= 1 && image_span_tokens(h, w) <= image_max_span_tokens,
+            "Image dimensions do not fit the DeepSeek-V4.1 token grid");
+        const auto ps = img_patches(in->pixels, src, tgt);
+        const SglangModelMediaPartV1 pt(SGLANG_MODEL_IMAGE, 1, h, w, nullptr, 0, ps.data(),
+                                        ps.size());
+        return sink(out, &pt);
+    });
+}
 struct NamedTool {
-    std::string name;
-    std::size_t index;
+    S name;
+    Sz index;
 };
-
-std::vector<NamedTool> read_tools(SglangStringV1 definitions) {
-    if (definitions.size == 0) {
+std::vector<NamedTool> read_tools(SglangStringV1 defs) {
+    if (defs.size == 0)
         return {};
+    const auto src = parse_json(view(defs));
+    const auto* sc = src.array();
+    chk(sc != nullptr, "Expected a list of function tools");
+    std::vector<NamedTool> out;
+    out.reserve(sc->size());
+    for (Sz i = 0; i < sc->size(); ++i) {
+        const auto& t = object((*sc)[i], "function tool");
+        const auto* fn = supplied(t, "function");
+        chk(fn != nullptr, "Expected a function tool definition");
+        out.emplace_back(qualified_name(tool_name(t, object(*fn, "function tool"))), i);
     }
-    const auto source = parse_json(view(definitions));
-    const auto* schemas = source.array();
-    if (schemas == nullptr) {
-        throw std::invalid_argument("Expected a list of function tools");
-    }
-    std::vector<NamedTool> names;
-    names.reserve(schemas->size());
-    for (std::size_t i = 0; i < schemas->size(); ++i) {
-        const auto& tool = object((*schemas)[i], "function tool");
-        const auto* function = supplied(tool, "function");
-        if (function == nullptr) {
-            throw std::invalid_argument("Expected a function tool definition");
-        }
-        auto name = qualified_name(tool_name(tool, object(*function, "function tool")));
-        names.push_back({std::move(name), i});
-    }
-    return names;
+    return out;
 }
-
-struct Receiver {
+struct Recv {
     SglangModelEventSinkV1 sink;
-    void* context;
-
-    bool emit(int32_t kind, std::string_view text, std::size_t index = 0,
-              std::string_view name = std::string_view{}) const {
-        const SglangModelEventV1 event{kind, bytes(text), index, bytes(name)};
-        return sink(context, &event) == 0;
+    void* ctx;
+    bool emit(int32_t k, Sv t, Sz i = 0, Sv nm = "") const {
+        const SglangModelEventV1 ev(k, bytes(t), i, bytes(nm));
+        return sink(ctx, &ev) == 0;
     }
 };
-
-bool take(std::string_view& text, std::string_view prefix) {
-    if (!text.starts_with(prefix)) {
-        return false;
-    }
-    text.remove_prefix(prefix.size());
-    return true;
-}
-
-std::optional<std::string_view> take_until(std::string_view& text, std::string_view delimiter) {
-    const auto end = text.find(delimiter);
-    if (end == std::string_view::npos) {
-        return std::nullopt;
-    }
-    const auto result = text.substr(0, end);
-    text.remove_prefix(end + delimiter.size());
-    return result;
-}
-
-std::optional<std::string_view> take_name(std::string_view& text) {
-    return take(text, " name=\"") ? take_until(text, "\"") : std::nullopt;
-}
-
-bool json_argument(std::string_view value) {
-    try {
-        static_cast<void>(parse_json(value));
-        return true;
-    } catch (const json::ParseError&) {
-        return false;
-    }
-}
-
-bool append_parameter(std::string_view& text, std::set<std::string_view>& names,
-                      std::string& json) {
-    const auto name = take_name(text);
-    if (!name || !names.insert(*name).second || !take(text, " string=\"")) {
-        return false;
-    }
-    const bool is_string = take(text, "true\">");
-    if (!is_string && !take(text, "false\">")) {
-        return false;
-    }
-    const auto value = take_until(text, param_close);
-    if (!value || !take(text, "\n") || (!is_string && !json_argument(*value))) {
-        return false;
-    }
-    if (json.size() > 1) {
-        json += ", ";
-    }
-    json::append_quoted(json, *name, true);
-    json += ": ";
-    if (is_string) {
-        json::append_quoted(json, *value, true);
-    } else {
-        json += *value;
-    }
-    return true;
-}
-
-struct Invocation {
-    std::string_view name;
-    std::string arguments;
+constexpr auto take = [](Sv& s, Sv pre) {
+    return s.starts_with(pre) ? (s.remove_prefix(pre.size()), true) : false;
 };
-
-std::optional<Invocation> decode_invoke(std::string_view text) {
-    const auto name = take_name(text);
-    if (!name || !take(text, ">\n")) {
+constexpr auto until = [](Sv& s, Sv d) -> std::optional<Sv> {
+    const auto e = s.find(d);
+    if (e == Sv::npos)
         return std::nullopt;
-    }
-    std::string arguments{"{"};
-    std::set<std::string_view> names;
-    while (take(text, param_open)) {
-        if (!append_parameter(text, names, arguments)) {
+    const auto r = s.substr(0, e);
+    return s.remove_prefix(e + d.size()), r;
+};
+constexpr auto tname = [](Sv& s) { return take(s, " name=\"") ? until(s, "\"") : std::nullopt; };
+std::optional<std::pair<Sv, S>> decode_inv(Sv s) {
+    const auto nm = tname(s);
+    if (!nm || !take(s, ">\n"))
+        return std::nullopt;
+    S args{"{"};
+    std::set<Sv> seen;
+    while (take(s, param_open)) {
+        const auto pn = tname(s);
+        if (!pn || !seen.insert(*pn).second || !take(s, " string=\""))
             return std::nullopt;
-        }
+        const bool is_s = take(s, "true\">");
+        if (!is_s && !take(s, "false\">"))
+            return std::nullopt;
+        const auto val = until(s, param_close);
+        if (!val || !take(s, "\n"))
+            return std::nullopt;
+        if (!is_s)
+            try {
+                static_cast<void>(parse_json(*val));
+            } catch (const json::ParseError&) {
+                return std::nullopt;
+            }
+        if (args.size() > 1)
+            args += ", ";
+        json::append_quoted(args, *pn, true), args += ": ";
+        if (is_s)
+            json::append_quoted(args, *val, true);
+        else
+            args += *val;
     }
-    if (!text.empty() && text != "\n") {
-        return std::nullopt;
-    }
-    arguments += '}';
-    return Invocation{*name, std::move(arguments)};
+    return (!s.empty() && s != "\n") ? std::nullopt : std::optional{std::pair{*nm, args + '}'}};
 }
-
-std::size_t partial_marker(std::string_view text, std::string_view marker) {
-    auto length = std::min(text.size(), marker.size() - 1);
-    while (length != 0 && !marker.starts_with(text.substr(text.size() - length))) {
-        --length;
-    }
-    return length;
-}
-
-struct ToolStart {
-    std::size_t begin = std::string::npos;
-    std::size_t consume = 0;
+constexpr auto pmark = [](Sv s, Sv m) {
+    auto n = std::min(s.size(), m.size() - 1);
+    while (n != 0 && !m.starts_with(s.substr(s.size() - n)))
+        --n;
+    return n;
 };
-
-ToolStart tool_start(std::string_view text) {
-    auto result = ToolStart{};
-    for (const auto marker : {calls_open, alternate_open, invoke_prefix}) {
-        const auto start = text.find(marker);
-        if (start < result.begin) {
-            result = {start, marker == invoke_prefix ? start : start + marker.size()};
-        }
-    }
-    if (result.begin != std::string::npos && result.begin >= 2 &&
-        text.substr(result.begin - 2, 2) == "\n\n") {
-        result.begin -= 2;
-    }
-    return result;
-}
-
-std::size_t partial_tool_start(std::string_view text) {
+struct TStart {
+    Sz beg = S::npos;
+    Sz skip = 0;
+};
+constexpr auto tstart = [](Sv s) {
+    TStart r{};
+    for (const auto m : {calls_open, kAltOpen, kInvPre})
+        if (const auto p = s.find(m); p < r.beg)
+            r = {p, m == kInvPre ? p : p + m.size()};
+    if (r.beg != S::npos && r.beg >= 2 && s.substr(r.beg - 2, 2) == "\n\n")
+        r.beg -= 2;
+    return r;
+};
+constexpr auto ptstart = [](Sv s) {
     return std::max({
-        partial_marker(text, calls_open),
-        partial_marker(text, alternate_open),
-        partial_marker(text, invoke_prefix),
-        partial_marker(text, calls_prefix),
-        partial_marker(text, alternate_prefix),
-        partial_marker(text, direct_prefix),
+        pmark(s, calls_open),
+        pmark(s, kAltOpen),
+        pmark(s, kInvPre),
+        pmark(s, kCallsPre),
+        pmark(s, kAltPre),
+        pmark(s, kDirPre),
     });
-}
-
-class Parser {
-  public:
-    Parser(std::vector<NamedTool> tools, bool recognize_tools, bool separate, bool stream,
-           bool open_think, bool parallel, bool schema_indices);
-    bool push(std::string_view text, const Receiver& receiver);
-    bool finish(const Receiver& receiver);
-    std::size_t calls() const noexcept;
-
-  private:
-    enum class Phase { reasoning, text, calls, after_calls };
-    struct ContentBoundary {
-        std::size_t begin;
-        std::size_t consume;
-        Phase next;
-    };
-    ContentBoundary content_boundary() const;
-    std::size_t partial_content_marker() const;
-    bool reasoning(const Receiver& receiver);
-    bool content(const Receiver& receiver);
-    bool emit_content(std::size_t size, const Receiver& receiver);
-    bool tools(const Receiver& receiver);
-    bool emit_reasoning(std::string_view text, const Receiver& receiver);
-    bool flush_reasoning(const Receiver& receiver);
-    bool emit_call(const Invocation& call, const Receiver& receiver);
-    std::optional<std::size_t> tool_index(ToolName name) const;
-
-    std::string pending_;
-    std::string buffered_reasoning_;
-    std::vector<NamedTool> tools_;
-    bool recognize_tools_;
-    bool separate_;
-    bool stream_;
-    bool parallel_;
-    bool schema_indices_;
-    Phase phase_;
-    std::size_t calls_ = 0;
-    std::size_t invoke_search_ = 0;
 };
-
-Parser::Parser(std::vector<NamedTool> tools, bool recognize_tools, bool separate, bool stream,
-               bool open_think, bool parallel, bool schema_indices)
-    : tools_(std::move(tools)), recognize_tools_(recognize_tools), separate_(separate),
-      stream_(stream), parallel_(parallel), schema_indices_(schema_indices),
-      phase_(open_think ? Phase::reasoning : Phase::text) {
-}
-
-bool Parser::emit_reasoning(std::string_view text, const Receiver& receiver) {
-    if (text.empty()) {
-        return true;
+struct Parser {
+    enum class Phase { reason, text, calls, done };
+    S pend;
+    S rbuf;
+    std::vector<NamedTool> ts;
+    bool rec;
+    bool sep;
+    bool strm;
+    bool par;
+    bool sidx;
+    Phase ph;
+    Sz ncalls = 0;
+    Sz isrch = 0;
+    Parser(std::vector<NamedTool> t, bool r, bool sp, bool st, bool ot, bool p, bool si)
+        : ts(std::move(t)), rec(r), sep(sp), strm(st), par(p), sidx(si),
+          ph(ot ? Phase::reason : Phase::text) {
     }
-    if (!separate_) {
-        return receiver.emit(SGLANG_MODEL_CONTENT, text);
+    bool push(Sv text, const Recv& r) {
+        pend += text;
+        while (true) {
+            const auto prev = ph;
+            if (ph == Phase::done)
+                return pend.clear(), true;
+            bool ok = false;
+            if (ph == Phase::reason)
+                ok = reason(r);
+            else if (ph == Phase::text)
+                ok = content(r);
+            else
+                ok = tools(r);
+            if (!ok || prev == ph)
+                return ok;
+        }
     }
-    if (stream_) {
-        return receiver.emit(SGLANG_MODEL_REASONING, text);
+    bool finish(const Recv& r) {
+        return ph == Phase::reason
+                   ? emit_r(pend, r) && flush_r(r)
+                   : (ph != Phase::text || pend.empty() || r.emit(SGLANG_MODEL_CONTENT, pend));
     }
-    buffered_reasoning_ += text;
-    return true;
-}
-
-bool Parser::flush_reasoning(const Receiver& receiver) {
-    if (!buffered_reasoning_.empty() &&
-        !receiver.emit(SGLANG_MODEL_REASONING, buffered_reasoning_)) {
-        return false;
+    bool emit_r(Sv s, const Recv& r) {
+        if (s.empty())
+            return true;
+        if (!sep)
+            return r.emit(SGLANG_MODEL_CONTENT, s);
+        if (strm)
+            return r.emit(SGLANG_MODEL_REASONING, s);
+        return rbuf += s, true;
     }
-    buffered_reasoning_.clear();
-    return true;
-}
-
-bool Parser::reasoning(const Receiver& receiver) {
-    while (true) {
-        const auto end = pending_.find(think_close);
-        const auto duplicate = pending_.find(think_open);
-        const auto tool = recognize_tools_ ? tool_start(pending_) : ToolStart{};
-        if (duplicate < std::min(end, tool.begin)) {
-            if (!emit_reasoning(std::string_view(pending_).substr(0, duplicate), receiver)) {
+    bool flush_r(const Recv& r) {
+        return (!rbuf.empty() && !r.emit(SGLANG_MODEL_REASONING, rbuf)) ? false
+                                                                        : (rbuf.clear(), true);
+    }
+    bool reason(const Recv& r) {
+        while (true) {
+            const auto end = pend.find(think_close);
+            const auto dup = pend.find(think_open);
+            const auto tl = rec ? tstart(pend) : TStart{};
+            if (dup < std::min(end, tl.beg)) {
+                if (!emit_r(Sv(pend).substr(0, dup), r))
+                    return false;
+                pend.erase(0, dup + think_open.size());
+                continue;
+            }
+            const auto st = std::min(end, tl.beg);
+            if (st == S::npos) {
+                auto k = std::max(pmark(pend, think_close), pmark(pend, think_open));
+                if (rec)
+                    k = std::max(k, ptstart(pend));
+                const auto n = pend.size() - k;
+                const bool ok = emit_r(Sv(pend).substr(0, n), r);
+                return pend.erase(0, n), ok;
+            }
+            if (!emit_r(Sv(pend).substr(0, st), r) ||
+                (end == st && !sep && !r.emit(SGLANG_MODEL_CONTENT, think_close)) || !flush_r(r))
                 return false;
-            }
-            pending_.erase(0, duplicate + think_open.size());
-            continue;
+            return pend.erase(0, end == st ? end + think_close.size() : tl.skip),
+                   ph = end == st ? Phase::text : Phase::calls, true;
         }
-        const auto stop = std::min(end, tool.begin);
-        if (stop == std::string::npos) {
-            auto keep = std::max(partial_marker(pending_, think_close),
-                                 partial_marker(pending_, think_open));
-            if (recognize_tools_) {
-                keep = std::max(keep, partial_tool_start(pending_));
-            }
-            const auto size = pending_.size() - keep;
-            const bool ok = emit_reasoning(std::string_view(pending_).substr(0, size), receiver);
-            pending_.erase(0, size);
-            return ok;
+    }
+    bool flush_content_tail(const Recv& r) {
+        const auto k = std::max({
+            pmark(pend, eos),
+            rec ? ptstart(pend) : 0,
+            sep ? pmark(pend, think_open) : 0,
+            sep ? pmark(pend, think_close) : 0,
+        });
+        const auto n = pend.size() - k;
+        const bool ok = n == 0 || r.emit(SGLANG_MODEL_CONTENT, Sv(pend).substr(0, n));
+        return pend.erase(0, n), ok;
+    }
+    bool content(const Recv& r) {
+        while (ph == Phase::text) {
+            const auto tl = rec ? tstart(pend) : TStart{};
+            const auto ea = pend.find(eos);
+            const auto bt = sep ? pend.find(think_open) : S::npos;
+            const auto et = sep ? pend.find(think_close) : S::npos;
+            const auto st = std::min({tl.beg, ea, bt, et});
+            if (st == S::npos)
+                return flush_content_tail(r);
+            if (st != 0 && !r.emit(SGLANG_MODEL_CONTENT, Sv(pend).substr(0, st)))
+                return false;
+            if (st == ea)
+                pend.erase(0, st + eos.size()), ph = Phase::done;
+            else if (st == bt)
+                pend.erase(0, st + think_open.size()), ph = Phase::reason;
+            else if (st == et)
+                pend.erase(0, st + think_close.size());
+            else
+                pend.erase(0, tl.skip), ph = Phase::calls;
         }
-        if (!emit_reasoning(std::string_view(pending_).substr(0, stop), receiver)) {
-            return false;
-        }
-        if (end == stop && !separate_ && !receiver.emit(SGLANG_MODEL_CONTENT, think_close)) {
-            return false;
-        }
-        if (!flush_reasoning(receiver)) {
-            return false;
-        }
-        pending_.erase(0, end == stop ? end + think_close.size() : tool.consume);
-        phase_ = end == stop ? Phase::text : Phase::calls;
         return true;
     }
+    bool emit_call(const std::pair<Sv, S>& c, const Recv& r) {
+        if (!par && ncalls != 0)
+            return true;
+        ToolName sp;
+        try {
+            sp = split_name(c.first);
+        } catch (const IA&) {
+            return true;
+        }
+        std::optional<Sz> idx;
+        if (ts.empty())
+            idx = sidx ? std::optional<Sz>{ncalls} : std::nullopt;
+        else if (const auto f = std::ranges::find(ts, qualified_name(sp), &NamedTool::name);
+                 f != ts.end())
+            idx = sidx ? f->index : ncalls;
+        if (!idx)
+            return true;
+        return r.emit(SGLANG_MODEL_TOOL_CALL, c.second, *idx, sidx ? sp.name : c.first)
+                   ? (++ncalls, true)
+                   : false;
+    }
+    bool tools(const Recv& r) {
+        while (!pend.empty()) {
+            const auto nl = pend.starts_with('\n') ? Sz{1} : 0;
+            const auto b = Sv(pend).substr(nl);
+            if (b.starts_with(calls_close))
+                return pend.erase(0, nl + calls_close.size()), ph = Phase::done, true;
+            if (invoke_open.starts_with(b) || calls_close.starts_with(b))
+                return true;
+            if (!b.starts_with(invoke_open))
+                return ph = Phase::done, true;
+            const auto bs = nl + invoke_open.size();
+            const auto sr = std::max(bs, isrch);
+            const auto ie = pend.find(invoke_close, sr);
+            const auto we = pend.find(calls_close, sr);
+            const auto end = std::min(ie, we);
+            if (end == S::npos) {
+                const auto ov = std::max(invoke_close.size(), calls_close.size());
+                return isrch = pend.size() > ov ? pend.size() - ov : 0, true;
+            }
+            if (const auto inv = decode_inv(Sv(pend).substr(bs, end - bs));
+                inv && !emit_call(*inv, r))
+                return false;
+            if (end == we)
+                return pend.erase(0, we + calls_close.size()), ph = Phase::done, true;
+            pend.erase(0, ie + invoke_close.size()), isrch = 0;
+        }
+        return true;
+    }
+};
 }
-
-bool Parser::emit_content(std::size_t size, const Receiver& receiver) {
-    return size == 0 ||
-           receiver.emit(SGLANG_MODEL_CONTENT, std::string_view(pending_).substr(0, size));
+Sz image_span_tokens(int ph, int pw) {
+    return (static_cast<Sz>(mext(ph)) * (mext(pw) + 1)) + 2;
 }
-
-Parser::ContentBoundary Parser::content_boundary() const {
-    const auto tool = recognize_tools_ ? tool_start(pending_) : ToolStart{};
-    const auto eos_at = pending_.find(eos);
-    const auto begin_think = separate_ ? pending_.find(think_open) : std::string::npos;
-    const auto end_think = separate_ ? pending_.find(think_close) : std::string::npos;
-    const auto stop = std::min({tool.begin, eos_at, begin_think, end_think});
-    if (stop == std::string::npos) {
-        return {stop, 0, Phase::text};
-    }
-    if (stop == eos_at) {
-        return {stop, stop + eos.size(), Phase::after_calls};
-    }
-    if (stop == begin_think) {
-        return {stop, stop + think_open.size(), Phase::reasoning};
-    }
-    if (stop == end_think) {
-        return {stop, stop + think_close.size(), Phase::text};
-    }
-    return {stop, tool.consume, Phase::calls};
-}
-
-std::size_t Parser::partial_content_marker() const {
-    return std::max({
-        partial_marker(pending_, eos),
-        recognize_tools_ ? partial_tool_start(pending_) : 0,
-        separate_ ? partial_marker(pending_, think_open) : 0,
-        separate_ ? partial_marker(pending_, think_close) : 0,
+constinit const decltype(SglangModelV1::prepare_rgb) prepare_rgb = prep_rgb<void>;
+int expand_media([[maybe_unused]] const void* m, SglangModelTokensV1 in,
+                 const SglangModelMediaPartV1* parts, Sz count, SglangModelTokenSinkV1 sink,
+                 void* out, SglangErrorV1* err) {
+    return guard(err, [&] {
+        const std::span ids(in.data, in.size);
+        chk(static_cast<Sz>(std::ranges::count(ids, image_token_id)) == count,
+            "Image placeholders do not match DeepSeek-V4.1 image inputs");
+        if (count == 0)
+            return sink(out, in);
+        constexpr int kMaxP = image_max_span_tokens * image_downsample_ratio;
+        std::vector<Sz> spans;
+        spans.reserve(count);
+        Sz total = ids.size() - count;
+        for (const auto& p : std::span(parts, count)) {
+            chk(p.kind == SGLANG_MODEL_IMAGE && p.temporal_pairs == 1 && p.patch_height >= 1 &&
+                    p.patch_height <= kMaxP && p.patch_width >= 1 && p.patch_width <= kMaxP &&
+                    p.video_timestamp_count == 0 && p.patches != nullptr,
+                "Invalid DeepSeek-V4.1 image patch layout");
+            const auto sp = image_span_tokens(p.patch_height, p.patch_width);
+            chk(sp <= image_max_span_tokens &&
+                    p.patch_count == static_cast<Sz>(p.patch_height) * p.patch_width * kPVal,
+                "Invalid DeepSeek-V4.1 image patch layout");
+            total += spans.emplace_back(sp);
+        }
+        std::vector<std::int32_t> exp;
+        exp.reserve(total);
+        Sz next = 0;
+        for (const auto id : ids)
+            if (id == image_token_id)
+                exp.insert(exp.end(), spans[next++], id);
+            else
+                exp.push_back(id);
+        return sink(out, {exp.data(), exp.size()});
     });
 }
-
-bool Parser::content(const Receiver& receiver) {
-    while (phase_ == Phase::text) {
-        const auto boundary = content_boundary();
-        if (boundary.begin == std::string::npos) {
-            const auto size = pending_.size() - partial_content_marker();
-            const bool ok = emit_content(size, receiver);
-            pending_.erase(0, size);
-            return ok;
-        }
-        if (!emit_content(boundary.begin, receiver)) {
-            return false;
-        }
-        pending_.erase(0, boundary.consume);
-        phase_ = boundary.next;
-    }
-    return true;
+int parser_create([[maybe_unused]] const void* m, const SglangModelOutputOptionsV1* o,
+                  SglangModelParserV1** out, SglangErrorV1* err) {
+    *out = nullptr;
+    return guard(err, [&] {
+        auto ts = read_tools(o->tools.tools);
+        const bool pt = !ts.empty();
+        return *out = reinterpret_cast<SglangModelParserV1*>(
+                   std::make_unique<Parser>(std::move(ts), pt, o->separate_reasoning != 0,
+                                            o->stream_reasoning != 0, o->prompt_has_open_think != 0,
+                                            o->tools.parallel != 0, false)
+                       .release()),
+               0;
+    });
 }
-
-std::optional<std::size_t> Parser::tool_index(ToolName name) const {
-    if (tools_.empty()) {
-        return schema_indices_ ? std::optional<std::size_t>{calls_} : std::nullopt;
-    }
-    const auto qualified = qualified_name(name);
-    const auto found = std::ranges::find(tools_, qualified, &NamedTool::name);
-    if (found == tools_.end()) {
-        return std::nullopt;
-    }
-    return schema_indices_ ? found->index : calls_;
+int parser_push(SglangModelParserV1* op, SglangStringV1 t, SglangModelEventSinkV1 s, void* ctx,
+                SglangErrorV1* err) {
+    return guard(err,
+                 [&] { return reinterpret_cast<Parser*>(op)->push(view(t), {s, ctx}) ? 0 : 1; });
 }
-
-bool Parser::emit_call(const Invocation& call, const Receiver& receiver) {
-    if (!parallel_ && calls_ != 0) {
-        return true;
-    }
-    ToolName split;
-    try {
-        split = split_name(call.name);
-    } catch (const std::invalid_argument&) {
-        return true;
-    }
-    const auto index = tool_index(split);
-    if (!index) {
-        return true;
-    }
-    const auto name = schema_indices_ ? split.name : call.name;
-    if (!receiver.emit(SGLANG_MODEL_TOOL_CALL, call.arguments, *index, name)) {
-        return false;
-    }
-    ++calls_;
-    return true;
+int parser_finish(SglangModelParserV1* op, int32_t end, SglangModelEventSinkV1 s, void* ctx,
+                  SglangErrorV1* err) {
+    return end == SGLANG_MODEL_PARSER_CANCEL ? SGLANG_MODEL_OK : guard(err, [&] {
+        return reinterpret_cast<Parser*>(op)->finish({s, ctx}) ? 0 : 1;
+    });
 }
-
-bool Parser::tools(const Receiver& receiver) {
-    while (!pending_.empty()) {
-        const auto newline = pending_.starts_with('\n') ? std::size_t{1} : 0;
-        const auto body = std::string_view(pending_).substr(newline);
-        if (body.starts_with(calls_close)) {
-            pending_.erase(0, newline + calls_close.size());
-            phase_ = Phase::after_calls;
-            return true;
-        }
-        if (invoke_open.starts_with(body) || calls_close.starts_with(body)) {
-            return true;
-        }
-        if (!body.starts_with(invoke_open)) {
-            phase_ = Phase::after_calls;
-            return true;
-        }
-        const auto body_start = newline + invoke_open.size();
-        const auto search = std::max(body_start, invoke_search_);
-        const auto invoke_end = pending_.find(invoke_close, search);
-        const auto wrapper_end = pending_.find(calls_close, search);
-        const auto end = std::min(invoke_end, wrapper_end);
-        if (end == std::string::npos) {
-            const auto overlap = std::max(invoke_close.size(), calls_close.size());
-            invoke_search_ = pending_.size() > overlap ? pending_.size() - overlap : 0;
-            return true;
-        }
-        const auto invocation =
-            decode_invoke(std::string_view(pending_).substr(body_start, end - body_start));
-        if (invocation && !emit_call(*invocation, receiver)) {
-            return false;
-        }
-        if (end == wrapper_end) {
-            pending_.erase(0, wrapper_end + calls_close.size());
-            phase_ = Phase::after_calls;
-            return true;
-        }
-        pending_.erase(0, invoke_end + invoke_close.size());
-        invoke_search_ = 0;
-    }
-    return true;
+size_t parser_calls(const SglangModelParserV1* op) {
+    return reinterpret_cast<const Parser*>(op)->ncalls;
 }
-
-bool Parser::push(std::string_view text, const Receiver& receiver) {
-    pending_ += text;
-    while (true) {
-        const auto before = phase_;
-        bool ok = true;
-        switch (phase_) {
-        case Phase::reasoning:
-            ok = reasoning(receiver);
-            break;
-        case Phase::text:
-            ok = content(receiver);
-            break;
-        case Phase::calls:
-            ok = tools(receiver);
-            break;
-        case Phase::after_calls:
-            pending_.clear();
-            return true;
-        }
-        if (!ok || before == phase_) {
-            return ok;
-        }
-    }
+void parser_release(SglangModelParserV1* op) {
+    delete reinterpret_cast<Parser*>(op);
 }
-
-bool Parser::finish(const Receiver& receiver) {
-    if (phase_ == Phase::reasoning) {
-        if (!emit_reasoning(pending_, receiver)) {
-            return false;
-        }
-        return flush_reasoning(receiver);
-    }
-    return phase_ != Phase::text || pending_.empty() ||
-           receiver.emit(SGLANG_MODEL_CONTENT, pending_);
+int separate_reasoning([[maybe_unused]] const void* m, SglangStringV1 t, const SglangStringV1 nm,
+                       const SglangModelReasoningSinksV1* s, SglangErrorV1* err) {
+    if (view(nm) != parser_name)
+        return status(err, SGLANG_MODEL_INVALID);
+    auto b = view(t);
+    const bool open = take(b, think_open);
+    auto r = until(b, think_close);
+    if (open && !r)
+        r = std::exchange(b, {});
+    if (b.ends_with(eos))
+        b.remove_suffix(eos.size());
+    const auto rc = s->reasoning(s->context, bytes(r.value_or("")));
+    return delivered(err, rc == 0 ? s->content(s->context, bytes(b)) : rc);
 }
-
-std::size_t Parser::calls() const noexcept {
-    return calls_;
+int parse_tool_calls([[maybe_unused]] const void* m, const SglangModelToolParseV1* req,
+                     SglangModelEventSinkV1 s, void* ctx, SglangErrorV1* err) {
+    if (view(req->parser) != parser_name)
+        return status(err, SGLANG_MODEL_INVALID);
+    return guard(err, [&] {
+        Parser p(read_tools(req->tools), true, false, true, false, true, true);
+        const Recv r(s, ctx);
+        return (r.emit(SGLANG_MODEL_CONTENT, {}) && p.push(view(req->text), r) && p.finish(r)) ? 0
+                                                                                               : 1;
+    });
 }
-
-}
-
-int parser_create([[maybe_unused]] const void* model, const SglangModelOutputOptionsV1* options,
-                  SglangModelParserV1** output, SglangErrorV1* error) {
-    *output = nullptr;
-    try {
-        auto tools = read_tools(options->tools.tools);
-        const bool parse_tools = !tools.empty();
-        auto parser = std::make_unique<Parser>(
-            std::move(tools), parse_tools, options->separate_reasoning != 0,
-            options->stream_reasoning != 0, options->prompt_has_open_think != 0,
-            options->tools.parallel != 0, false);
-        *output = reinterpret_cast<SglangModelParserV1*>(parser.release());
-        return SGLANG_MODEL_OK;
-    } catch (const std::exception&) {
-        return current_exception(error);
-    }
-}
-
-int parser_push(SglangModelParserV1* opaque, SglangStringV1 text, SglangModelEventSinkV1 sink,
-                void* context, SglangErrorV1* error) {
-    try {
-        auto& parser = *reinterpret_cast<Parser*>(opaque);
-        return delivered(error, parser.push(view(text), {sink, context}) ? 0 : 1);
-    } catch (const std::exception&) {
-        return current_exception(error);
-    }
-}
-
-int parser_finish(SglangModelParserV1* opaque, int32_t end, SglangModelEventSinkV1 sink,
-                  void* context, SglangErrorV1* error) {
-    if (end == SGLANG_MODEL_PARSER_CANCEL) {
-        return SGLANG_MODEL_OK;
-    }
-    try {
-        auto& parser = *reinterpret_cast<Parser*>(opaque);
-        return delivered(error, parser.finish({sink, context}) ? 0 : 1);
-    } catch (const std::exception&) {
-        return current_exception(error);
-    }
-}
-
-size_t parser_calls(const SglangModelParserV1* opaque) {
-    return reinterpret_cast<const Parser*>(opaque)->calls();
-}
-
-void parser_release(SglangModelParserV1* opaque) {
-    delete reinterpret_cast<Parser*>(opaque);
-}
-
-int separate_reasoning([[maybe_unused]] const void* model, SglangStringV1 text,
-                       const SglangStringV1 name, const SglangModelReasoningSinksV1* sinks,
-                       SglangErrorV1* error) {
-    if (view(name) != parser_name) {
-        return status(error, SGLANG_MODEL_INVALID);
-    }
-    auto content = view(text);
-    const bool explicit_open = take(content, think_open);
-    auto reasoning = take_until(content, think_close);
-    if (explicit_open && !reasoning) {
-        reasoning = std::exchange(content, {});
-    }
-    if (content.ends_with(eos)) {
-        content.remove_suffix(eos.size());
-    }
-    const auto result = sinks->reasoning(sinks->context, bytes(reasoning.value_or("")));
-    return delivered(error, result == 0 ? sinks->content(sinks->context, bytes(content)) : result);
-}
-
-int parse_tool_calls([[maybe_unused]] const void* model, const SglangModelToolParseV1* request,
-                     SglangModelEventSinkV1 sink, void* context, SglangErrorV1* error) {
-    if (view(request->parser) != parser_name) {
-        return status(error, SGLANG_MODEL_INVALID);
-    }
-    try {
-        Parser parser(read_tools(request->tools), true, false, true, false, true, true);
-        const Receiver receiver{sink, context};
-        const bool ok = receiver.emit(SGLANG_MODEL_CONTENT, {}) &&
-                        parser.push(view(request->text), receiver) && parser.finish(receiver);
-        return delivered(error, ok ? 0 : 1);
-    } catch (const std::exception&) {
-        return current_exception(error);
-    }
-}
-
 }

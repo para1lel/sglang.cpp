@@ -1,48 +1,54 @@
-#ifndef SGLANG_HTTP_TRANSPORT_H
-#define SGLANG_HTTP_TRANSPORT_H
-
+#pragma once
 #include "sglang/core/plugin_api.h"
-
-#define SGLANG_HTTP_CAPABILITY "sglang.http"
-#define SGLANG_HTTP_VERSION "1.0.0"
-
-#ifndef __cplusplus
-typedef struct SglangHttpReceiptV1 SglangHttpReceiptV1;
-typedef struct SglangHttpRequestV1 SglangHttpRequestV1;
-typedef struct SglangHttpV1 SglangHttpV1;
-#endif
-
-struct SglangHttpReceiptV1 {
-    void* context;
-    void (*retain)(void* context);
-    void (*release)(void* context);
-    void (*record_response)(void* context, int status, int failed);
+#include "sglang/core/plugin_runtime.h"
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string_view>
+namespace sglang::http {
+struct HttpReceipt {
+    int fd = -1;
+    std::function<void(int, bool, bool)> done;
+    bool finished = false;
+    HttpReceipt();
+    ~HttpReceipt() noexcept;
+    HttpReceipt(const HttpReceipt&) = delete;
+    HttpReceipt& operator=(const HttpReceipt&) = delete;
+    HttpReceipt(HttpReceipt&&) = delete;
+    HttpReceipt& operator=(HttpReceipt&&) = delete;
+    void complete(int status, bool failed, bool discard) noexcept;
 };
-
-struct SglangHttpRequestV1 {
-    SglangStringV1 method;
-    SglangStringV1 path;
-    SglangStringV1 body;
-    SglangStringV1 host;
-    SglangStringV1 query;
-    SglangStringV1 content_type;
-    size_t content_length;
-    int content_type_present;
-    int content_length_present;
-    int socket_fd;
-    SglangHttpReceiptV1 receipt;
+struct HttpRequestView {
+    int fd = -1;
+    std::string_view method, path, query, host, body, header_error;
+    std::optional<std::string_view> content_type;
+    std::optional<std::size_t> content_length;
+    bool header_too_large = false, bad_header = false, body_too_large = false;
+    std::shared_ptr<HttpReceipt> receipt;
 };
-
-struct SglangHttpV1 {
-    uint32_t struct_size;
-    int (*validate_headers)(void* context, const SglangHttpRequestV1* request);
-    void (*dispatch)(void* context, const SglangHttpRequestV1* request);
-    int (*ready)(void* context);
-    int (*reader_capacity)(void* context);
-    void (*shutdown)(void* context);
-    void (*usage)(void* context);
-    void (*write_framing_error)(void* context, const SglangHttpRequestV1* request,
-                                const char* status, const char* message);
+class HttpApp {
+  public:
+    HttpApp();
+    virtual ~HttpApp();
+    HttpApp(const HttpApp&) = delete;
+    HttpApp& operator=(const HttpApp&) = delete;
+    HttpApp(HttpApp&&) = delete;
+    HttpApp& operator=(HttpApp&&) = delete;
+    virtual void validate_args(int argc, const char* const* argv) const = 0;
+    virtual std::string_view usage() const noexcept = 0;
+    virtual void start(core::PluginRuntime& runtime, int argc, const char* const* argv) = 0;
+    virtual void stop() noexcept = 0;
+    virtual void quiesce() = 0;
+    virtual bool ready() const noexcept = 0;
+    virtual void handle(const HttpRequestView& request) = 0;
 };
-
-#endif
+bool send_all(int fd, std::string_view data, const std::atomic<bool>* stop = nullptr);
+bool write_http(int fd, std::string_view status, std::string_view ctype, std::string_view body,
+                std::string_view extra = "", bool close = true, bool head = false,
+                const std::atomic<bool>* stop = nullptr);
+int run_transport_server(int argc, const char* const* argv, HttpApp* app,
+                         SglangCapabilityV1 extra_cap = SglangCapabilityV1(),
+                         const char* extra_name = nullptr, const char* extra_ver = nullptr);
+}

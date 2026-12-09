@@ -1,97 +1,72 @@
 #include "sglang/api_protocols/detail/media_codec.h"
-
 #include <algorithm>
 #include <array>
 #include <stdexcept>
-
 namespace sglang::server {
 namespace {
-
 int exif_orientation(std::span<const std::uint8_t> exif) {
-    if (exif.size() < 8) {
+    if (exif.size() < 8)
         return 1;
-    }
-    const bool little = exif[0] == 'I' && exif[1] == 'I';
-    if (!little && (exif[0] != 'M' || exif[1] != 'M')) {
+    const bool le = exif[0] == 'I' && exif[1] == 'I';
+    if (!le && (exif[0] != 'M' || exif[1] != 'M'))
         return 1;
-    }
-    const auto u16 = [little, exif](std::size_t offset) {
-        return static_cast<std::uint32_t>(exif[offset + little]) << 8 | exif[offset + !little];
+    const auto u16 = [le, exif](std::size_t o) {
+        return static_cast<std::uint32_t>(exif[o + le]) << 8 | exif[o + !le];
     };
-    const auto u32 = [little, u16](std::size_t offset) {
-        const std::size_t high = little ? offset + 2 : offset;
-        const std::size_t low = little ? offset : offset + 2;
-        return (u16(high) << 16) | u16(low);
+    const auto u32 = [le, u16](std::size_t o) {
+        return (u16(le ? o + 2 : o) << 16) | u16(le ? o : o + 2);
     };
-    if (u16(2) != 42) {
+    if (u16(2) != 42)
         return 1;
-    }
-    const std::size_t directory = u32(4);
-    if (directory < 8 || directory > exif.size() - 2) {
+    const std::size_t dir = u32(4);
+    if (dir < 8 || dir > exif.size() - 2)
         return 1;
-    }
-    const auto entries = u16(directory);
-    if (entries > (exif.size() - directory - 2) / 12) {
+    const auto n = u16(dir);
+    if (n > (exif.size() - dir - 2) / 12)
         return 1;
-    }
-    for (std::size_t i = 0; i < entries; ++i) {
-        const auto entry = directory + 2 + (i * 12);
-        if (u16(entry) == 0x112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
-            const auto orientation = u16(entry + 8);
-            return orientation >= 1 && orientation <= 8 ? static_cast<int>(orientation) : 1;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto e = dir + 2 + (i * 12);
+        if (u16(e) == 0x112 && u16(e + 2) == 3 && u32(e + 4) == 1) {
+            const auto o = u16(e + 8);
+            return o >= 1 && o <= 8 ? static_cast<int>(o) : 1;
         }
     }
     return 1;
 }
-
 }
-
-void validate_image_dimensions(std::uint32_t height, std::uint32_t width,
-                               ImageDecodeLimits limits) {
-    if (height < limits.min_dimension || height > limits.max_dimension ||
-        width < limits.min_dimension || width > limits.max_dimension ||
-        static_cast<std::size_t>(height) * width > limits.max_pixels) {
+void validate_image_dimensions(std::uint32_t h, std::uint32_t w, ImageDecodeLimits lim) {
+    if (h < lim.min_dimension || h > lim.max_dimension || w < lim.min_dimension ||
+        w > lim.max_dimension || static_cast<std::size_t>(h) * w > lim.max_pixels)
         throw std::invalid_argument("Image dimensions exceed the decoded image limits");
-    }
 }
-
 void normalize_image_orientation(DecodedMedia& image, std::span<const std::uint8_t> exif) {
-    const int orientation = exif_orientation(exif);
-    if (orientation == 1) {
+    const int o = exif_orientation(exif);
+    if (o == 1)
         return;
-    }
-    const bool transposed = orientation >= 5;
-    constexpr std::array flip_horizontal{false, false, true, true, false, false, true, true, false};
-    constexpr std::array flip_vertical{false, false, false, true, true, false, false, true, true};
-    const bool flip_x = flip_horizontal[orientation];
-    const bool flip_y = flip_vertical[orientation];
-    const int width = transposed ? image.height : image.width;
-    const int height = transposed ? image.width : image.height;
-    std::vector<std::uint8_t> transposed_rgb;
-    if (transposed) {
-        transposed_rgb.resize(image.rgb.size());
-    }
-    for (int y = 0; y < image.height; ++y) {
+    const bool tr = o >= 5;
+    constexpr std::array kFx{false, false, true, true, false, false, true, true, false};
+    constexpr std::array kFy{false, false, false, true, true, false, false, true, true};
+    const int w = tr ? image.height : image.width;
+    const int h = tr ? image.width : image.height;
+    std::vector<std::uint8_t> dst(tr ? image.rgb.size() : 0);
+    for (int y = 0; y < image.height; ++y)
         for (int x = 0; x < image.width; ++x) {
-            const int tx = transposed ? y : x;
-            const int ty = transposed ? x : y;
-            const auto source = ((static_cast<std::size_t>(y) * image.width) + x) * 3;
-            const auto row = static_cast<std::size_t>(flip_y ? height - 1 - ty : ty);
-            const auto column = flip_x ? width - 1 - tx : tx;
-            const auto destination = ((row * width) + column) * 3;
-            if (transposed) {
-                std::copy_n(image.rgb.data() + source, 3, transposed_rgb.data() + destination);
-            } else if (source < destination) {
-                std::swap_ranges(image.rgb.data() + source, image.rgb.data() + source + 3,
-                                 image.rgb.data() + destination);
-            }
+            const int tx = tr ? y : x;
+            const int ty = tr ? x : y;
+            const auto s = ((static_cast<std::size_t>(y) * image.width) + x) * 3;
+            const auto d = ((static_cast<std::size_t>(kFy[o] ? h - 1 - ty : ty) * w) +
+                            (kFx[o] ? w - 1 - tx : tx)) *
+                           3;
+            if (tr)
+                std::copy_n(image.rgb.data() + s, 3, dst.data() + d);
+            else if (s < d)
+                std::swap_ranges(image.rgb.data() + s, image.rgb.data() + s + 3,
+                                 image.rgb.data() + d);
         }
-    }
-    if (transposed) {
-        image.rgb = std::move(transposed_rgb);
-        image.width = width;
-        image.height = height;
+    if (tr) {
+        image.rgb = std::move(dst);
+        image.width = w;
+        image.height = h;
     }
 }
-
 }

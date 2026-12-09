@@ -3,7 +3,6 @@ local function add_codec_prefix(codecs)
     add_linkdirs(path.join(codecs, "lib"), {public = true})
     add_rpathdirs(path.join(codecs, "lib"), {interface = true})
 end
-
 local function add_image_codec_prefixes()
     local codecs = get_config("image-codec-prefix")
     if codecs and #codecs > 0 then
@@ -25,7 +24,6 @@ local function add_image_codec_prefixes()
         add_codec_prefix(jpeg)
     end
 end
-
 target("sglang_media_codecs")
     set_kind("static")
     set_default(false)
@@ -52,8 +50,7 @@ target("sglang_media_codecs")
         add_links("png16", {public = true})
     end
 target_end()
-
-if has_config("deepseek-v41") or has_config("chat-cpu-clock") then
+if has_config("deepseek-v41") then
     target("sglang_deepseek_v41_protocol")
         set_kind("static")
         set_default(false)
@@ -66,15 +63,13 @@ if has_config("deepseek-v41") or has_config("chat-cpu-clock") then
         add_files("src/deepseek_v41/*.cpp")
     target_end()
 end
-
 target("sglang-api-tokenization")
-    set_kind("shared")
-    set_version("1.0.0")
-    set_values("sglang.plugin.name", "api-tokenization")
-    set_targetdir("$(builddir)/packages/api-tokenization")
-    add_rules("sglang.plugin")
+    set_kind("static")
+    set_default(false)
+    set_targetdir("$(builddir)/lib")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     add_deps("sglang_protocol_chat_media")
-    add_includedirs("include", "../api-protocols/include", "../model-qwen/include")
-    add_headerfiles("include/(sglang/api_tokenization.h)")
+    add_includedirs("include", {public = true})
+    add_includedirs("../api-protocols/include", "../model-qwen/include", "../../core/include")
     add_files("src/*.cpp")
 target_end()

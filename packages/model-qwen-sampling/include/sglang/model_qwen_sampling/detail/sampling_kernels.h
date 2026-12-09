@@ -1,11 +1,9 @@
 #pragma once
 
-#include "sglang/qwen_sampling_api.h"
+#include "sglang/qwen_sampling.h"
 #include "sglang/text_ops.h"
 
-namespace sglang::decoder::sampling_kernels {
-
-inline constexpr int decoder_max_generated_top_logprobs = SGLANG_QWEN_MAX_TOP_LOGPROBS;
+namespace sglang::decoder {
 
 size_t sampling_workspace_bytes();
 double sampling_uniform(uint64_t seed, int position);
@@ -33,7 +31,7 @@ size_t generated_logprob_workspace_bytes();
 cudaError_t enqueue_generated_logprobs(const __nv_bfloat16* logits, int vocabulary,
                                        const TextLogitCandidate* winner, int top, void* workspace,
                                        GeneratedLogprobReadback* host, cudaStream_t stream,
-                                       const float* biased_logits);
+                                       const float* biased_logits = nullptr);
 cudaError_t enqueue_prompt_logprobs(const __nv_bfloat16* logits, int vocabulary, int token, int top,
                                     void* workspace, GeneratedLogprobReadback* host,
                                     cudaStream_t stream);
@@ -43,5 +41,4 @@ cudaError_t remap_constrained_token(const __nv_bfloat16* logits, const int* ids,
                                     int* token, cudaStream_t stream);
 cudaError_t gather_constrained_logits(const __nv_bfloat16* source, const int* ids,
                                       __nv_bfloat16* logits, int count, cudaStream_t stream);
-
 }

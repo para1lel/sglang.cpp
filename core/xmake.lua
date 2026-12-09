@@ -26,7 +26,6 @@ rule("sglang.plugin")
         install_artifacts.package(target)
     end)
 rule_end()
-
 target("sglang_runtime")
     set_kind("static")
     set_default(false)
@@ -35,17 +34,15 @@ target("sglang_runtime")
     add_includedirs("include", {public = true})
     add_headerfiles("include/(sglang/core/plugin_api.h)")
     add_syslinks("dl", "pthread", {public = true})
-    add_files("src/plugin_*.cpp", "src/semver.cpp")
+    add_files("src/plugin_runtime.cpp")
     on_install(function (target)
         import("install_artifacts", {rootdir = path.join(os.projectdir(), "core")})
         install_artifacts.package(target)
     end)
 target_end()
-
 rule("sglang.composition")
     after_build(function (target)
         import("core.base.json")
-
         local directory = target:targetdir()
         local plugins = {}
         for _, dependency in ipairs(target:orderdeps()) do
@@ -56,8 +53,7 @@ rule("sglang.composition")
             end
         end
         table.sort(plugins, function (left, right) return left.name < right.name end)
-        local coordinator = target:values("sglang.composition.coordinator")
-        local manifest = json.encode({coordinator = coordinator, plugins = plugins})
+        local manifest = json.encode({plugins = plugins})
         local filename = target:values("sglang.composition.manifest")
                          or path.filename(target:targetfile()) .. ".runtime.json"
         io.writefile(path.join(directory, filename), manifest .. "\n")
@@ -67,4 +63,3 @@ rule("sglang.composition")
         install_artifacts.composition(target)
     end)
 rule_end()
-

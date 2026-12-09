@@ -1,637 +1,575 @@
-#include "sglang/http_transport/detail/http.h"
-
+#include "sglang/http_transport.h"
 #include "sglang/json.h"
+#include "sglang/service_control.h"
+#include "sglang/telemetry.h"
 #include "sglang/utf8.h"
-
 #include <algorithm>
 #include <arpa/inet.h>
-#include <atomic>
 #include <cerrno>
 #include <charconv>
-#include <list>
+#include <condition_variable>
+#include <csignal>
+#include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <iomanip>
+#include <iostream>
 #include <memory>
-#include <netinet/tcp.h>
-#include <optional>
+#include <mutex>
+#include <netinet/in.h>
 #include <poll.h>
+#include <sstream>
 #include <stdexcept>
+#include <sys/eventfd.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
-#include <system_error>
+#include <thread>
 #include <unistd.h>
-#include <utility>
-#include <vector>
-
-namespace sglang::http_transport {
+namespace sglang::http {
 namespace {
-
-constexpr std::size_t max_header_bytes = 8192;
-constexpr auto io_timeout = std::chrono::seconds(5);
-constexpr auto reader_idle_grace = std::chrono::milliseconds(250);
-constexpr unsigned terminal_events = POLLHUP | POLLERR | POLLNVAL;
-constexpr std::size_t poll_controls = 2;
-
-struct ErrorResponse {
-    const char* status;
-    const char* message;
-};
-
-class FramingError : public std::exception {
-  public:
-    explicit FramingError(ErrorResponse response) : response(response) {
-    }
-
-    ErrorResponse response;
-};
-
-struct Request {
-    std::string_view method;
-    std::string path;
-    std::string_view host;
-    std::string_view query;
-    std::string body;
-    std::optional<std::string_view> content_type;
+using Str = std::string;
+using Sv = std::string_view;
+using server::ServiceControl;
+using server::ServicePhase;
+using server::Telemetry;
+using server::TelemetrySnapshot;
+constexpr Sv kJson = "application/json";
+constexpr std::size_t kMaxHdr = 65536;
+constexpr std::size_t kMaxConns = 128;
+constexpr int kHdrMs = 5000;
+constexpr int kBodyMs = 10000;
+struct Req {
+    Str method, path, query, host, body, err;
+    std::optional<Str> content_type;
     std::optional<std::size_t> content_length;
+    bool hdr_large = false, bad_hdr = false, body_large = false;
 };
-
-class Receipt {
-  public:
-    Receipt(FileDescriptor&& fd, Admission&& admission);
-    ~Receipt();
-    Receipt(const Receipt&) = delete;
-    Receipt& operator=(const Receipt&) = delete;
-    Receipt(Receipt&&) = delete;
-    Receipt& operator=(Receipt&&) = delete;
-
-    static void retain(void* context);
-    static void release(void* context);
-    static void record_response(void* context, int status, int failed);
-
-    int fd() const;
-
-  private:
-    Admission admission_;
-    FileDescriptor fd_;
-    std::atomic<unsigned> references_{1};
-    std::atomic<int> status_{0};
-    std::atomic<bool> failed_{false};
-};
-
-Receipt::Receipt(FileDescriptor&& fd, Admission&& admission)
-    : admission_(std::move(admission)), fd_(std::move(fd)) {
+enum class ReadSt { ok, eof, timeout, bad };
+bool low_eq(Sv a, Sv b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) ==
+                      std::tolower(static_cast<unsigned char>(y));
+           });
 }
-
-Receipt::~Receipt() {
-    const int status = status_.load(std::memory_order_relaxed);
-    admission_.finish(failed_.load(std::memory_order_relaxed) || status < 200 || status >= 400);
+bool tok_char(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           Sv("!#$%&'*+-.^_`|~").contains(c);
 }
-
-void Receipt::retain(void* context) {
-    auto* receipt = static_cast<Receipt*>(context);
-    receipt->references_.fetch_add(1, std::memory_order_relaxed);
+Sv trim(Sv v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
+        v.remove_prefix(1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
+        v.remove_suffix(1);
+    return v;
 }
-
-void Receipt::release(void* context) {
-    auto* receipt = static_cast<Receipt*>(context);
-    if (receipt->references_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete receipt;
-    }
-}
-
-void Receipt::record_response(void* context, int status, int failed) {
-    auto* receipt = static_cast<Receipt*>(context);
-    if (status >= 200) {
-        int expected = 0;
-        receipt->status_.compare_exchange_strong(expected, status, std::memory_order_relaxed);
-    }
-    if (failed != 0 || status >= 400) {
-        receipt->failed_.store(true, std::memory_order_relaxed);
-    }
-}
-
-int Receipt::fd() const {
-    return fd_.get();
-}
-
-[[noreturn]] void socket_error(const char* operation) {
-    throw std::system_error(errno, std::generic_category(), operation);
-}
-
-bool has_event(short returned_events, unsigned mask) {
-    return (static_cast<unsigned short>(returned_events) & mask) != 0;
-}
-
-int poll_timeout(HttpClock::time_point deadline) {
-    if (deadline == HttpClock::time_point::max()) {
-        return -1;
-    }
-    const auto remaining =
-        std::chrono::ceil<std::chrono::milliseconds>(deadline - HttpClock::now());
-    return static_cast<int>(std::max<std::int64_t>(0, remaining.count()));
-}
-
-bool send_all(int fd, std::string_view bytes) {
-    const auto deadline = HttpClock::now() + io_timeout;
-    while (!bytes.empty()) {
-        const auto count = send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
-        if (count > 0) {
-            bytes.remove_prefix(static_cast<std::size_t>(count));
-        } else if (count == 0 || (errno != EINTR && errno != EAGAIN)) {
-            return false;
-        } else if (errno == EAGAIN) {
-            pollfd ready{fd, POLLOUT, 0};
-            const int result = poll(&ready, 1, poll_timeout(deadline));
-            if (result == 0 || (result < 0 && errno != EINTR) ||
-                has_event(ready.revents, terminal_events)) {
-                return false;
-            }
-        }
-        if (!bytes.empty() && HttpClock::now() >= deadline) {
-            return false;
-        }
-    }
-    return true;
-}
-
-void write_error(int fd, ErrorResponse error, bool head_only) {
-    std::string body = R"({"error":{"message":)";
-    json::append_quoted(body, error.message);
-    body += "}}";
-    write_http_json(fd, error.status, body, head_only);
-}
-
-std::string_view take_line(std::string_view& headers) {
-    const auto end = headers.find("\r\n");
-    if (end == std::string_view::npos) {
-        throw FramingError({"400 Bad Request", "Expected CRLF in HTTP headers"});
-    }
-    const auto line = headers.substr(0, end);
-    headers.remove_prefix(end + 2);
-    return line;
-}
-
-std::string_view trim(std::string_view text) {
-    const auto begin = text.find_first_not_of(" \t");
-    return begin == std::string_view::npos
-               ? std::string_view{}
-               : text.substr(begin, text.find_last_not_of(" \t") - begin + 1);
-}
-
-bool token_character(char character) {
-    return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
-           (character >= '0' && character <= '9') ||
-           std::string_view("!#$%&'*+-.^_`|~").find(character) != std::string_view::npos;
-}
-
-bool ascii_case_equal(std::string_view left, std::string_view right) {
-    const auto lower = [](char character) {
-        return character >= 'A' && character <= 'Z' ? character + ('a' - 'A') : character;
-    };
-    return std::equal(left.begin(), left.end(), right.begin(), right.end(),
-                      [&](char first, char second) { return lower(first) == lower(second); });
-}
-
-std::string decode_path(std::string_view text) {
-    std::string decoded;
-    decoded.reserve(text.size());
-    while (!text.empty()) {
-        if (text.front() == '%' && text.size() >= 3) {
-            unsigned byte = 0;
-            const auto* const end = text.data() + 3;
-            const auto parsed = std::from_chars(text.data() + 1, end, byte, 16);
-            if (parsed.ec == std::errc{} && parsed.ptr == end) {
-                decoded += static_cast<char>(byte);
-                text.remove_prefix(3);
-                continue;
-            }
-        }
-        decoded += text.front();
-        text.remove_prefix(1);
-    }
-    if (valid_utf8(decoded)) {
-        return decoded;
-    }
-    return repair_utf8(decoded);
-}
-
-std::string_view route_path(std::string_view path) {
-    if (!path.empty() && path.back() == '\n') {
-        path.remove_suffix(1);
-    }
-    return path;
-}
-
-Request parse_request_line(std::string_view line) {
-    const auto first = line.find(' ');
-    const auto last = line.rfind(' ');
-    const auto method = line.substr(0, first);
-    if (first == last || method.empty() || line.substr(last + 1) != "HTTP/1.1" ||
-        !std::all_of(method.begin(), method.end(), token_character)) {
-        throw FramingError({"400 Bad Request", "Expected an HTTP/1.1 request line"});
-    }
-    const auto target = line.substr(first + 1, last - first - 1);
-    if (target.empty() || target.front() != '/' ||
-        std::any_of(target.begin(), target.end(),
-                    [](unsigned char character) { return character <= 32 || character >= 127; })) {
-        throw FramingError({"400 Bad Request", "Expected an HTTP origin-form request target"});
-    }
-    const auto separator = target.find('?');
-    const auto query =
-        separator == std::string_view::npos ? std::string_view{} : target.substr(separator + 1);
-    return {method, decode_path(target.substr(0, separator)), {}, query, {}, {}, {}};
-}
-
-struct Header {
-    std::string_view name;
-    std::string_view value;
-};
-
-void set_header(Request& request, Header header) {
-    const auto [name, value] = header;
-    if (ascii_case_equal(name, "Host")) {
-        if (!request.host.empty() || value.empty()) {
-            throw FramingError({"400 Bad Request", "Expected one nonempty Host header"});
-        }
-        request.host = value;
-    } else if (ascii_case_equal(name, "Content-Length")) {
-        if (request.content_length || value.empty()) {
-            throw FramingError({"400 Bad Request", "Invalid Content-Length"});
-        }
-        std::size_t size = 0;
-        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), size);
-        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) {
-            throw FramingError({"400 Bad Request", "Invalid Content-Length"});
-        }
-        request.content_length = size;
-    } else if (ascii_case_equal(name, "Content-Type")) {
-        if (request.content_type) {
-            throw FramingError({"400 Bad Request", "Expected one Content-Type header"});
-        }
-        request.content_type = value;
-    } else if (ascii_case_equal(name, "Transfer-Encoding") ||
-               ascii_case_equal(name, "Content-Encoding") || ascii_case_equal(name, "Expect")) {
-        throw FramingError({"400 Bad Request", "Unsupported HTTP request encoding or expectation"});
-    }
-}
-
-void parse_headers(std::string_view headers, Request& request) {
-    while (!headers.empty()) {
-        const auto line = take_line(headers);
-        const auto colon = line.find(':');
-        const auto name = line.substr(0, colon);
-        if (colon == std::string_view::npos || name.empty() ||
-            !std::all_of(name.begin(), name.end(), token_character)) {
-            throw FramingError({"400 Bad Request", "Invalid HTTP header"});
-        }
-        const auto value = trim(line.substr(colon + 1));
-        if (std::any_of(value.begin(), value.end(), [](unsigned char character) {
-                return (character < 32 && character != '\t') || character == 127;
-            })) {
-            throw FramingError({"400 Bad Request", "Invalid HTTP header value"});
-        }
-        set_header(request, {name, value});
-    }
-    if (request.host.empty()) {
-        throw FramingError({"400 Bad Request", "Missing Host header"});
-    }
-}
-
-class IncomingRequest {
-  public:
-    IncomingRequest(FileDescriptor connection, bool control_only, Transport& transport);
-    int fd() const;
-    HttpClock::time_point deadline() const;
-    HttpClock::time_point replace_after(bool update_pending) const;
-    bool read(short events, Transport& transport);
-
-  private:
-    bool read_headers(Transport& transport);
-    void framing_error(const FramingError& error);
-    void prepare_receipt();
-    SglangHttpRequestV1 view(const Request& request) const;
-
-    Admission admission_;
-    FileDescriptor connection_;
-    bool control_only_;
-    std::unique_ptr<Receipt, decltype(&Receipt::release)> receipt_{nullptr, Receipt::release};
-    HttpClock::time_point last_read_ = HttpClock::now();
-    HttpClock::time_point deadline_ = last_read_ + io_timeout;
-    std::string headers_;
-    std::optional<Request> request_;
-    const SglangHttpV1* api_ = nullptr;
-    void* context_ = nullptr;
-};
-
-IncomingRequest::IncomingRequest(FileDescriptor connection, bool control_only, Transport& transport)
-    : admission_(control_only ? Admission() : Admission(transport)),
-      connection_(std::move(connection)), control_only_(control_only) {
-}
-
-int IncomingRequest::fd() const {
-    return receipt_ ? receipt_->fd() : connection_.get();
-}
-
-HttpClock::time_point IncomingRequest::deadline() const {
-    return deadline_;
-}
-
-HttpClock::time_point IncomingRequest::replace_after(bool update_pending) const {
-    if (update_pending && (admission_ || receipt_)) {
-        return HttpClock::time_point::max();
-    }
-    return last_read_ + reader_idle_grace;
-}
-
-SglangStringV1 view_string(std::string_view value) {
-    return {value.empty() ? "" : value.data(), value.size()};
-}
-
-SglangHttpRequestV1 IncomingRequest::view(const Request& request) const {
-    return {
-        view_string(request.method),
-        view_string(request.path),
-        view_string(request.body),
-        view_string(request.host),
-        view_string(request.query),
-        view_string(request.content_type.value_or(std::string_view{})),
-        request.content_length.value_or(0),
-        static_cast<int>(request.content_type.has_value()),
-        static_cast<int>(request.content_length.has_value()),
-        fd(),
-        {receipt_.get(), Receipt::retain, Receipt::release, Receipt::record_response},
-    };
-}
-
-void IncomingRequest::prepare_receipt() {
-    api_ = &admission_.api();
-    context_ = admission_.context();
-    receipt_.reset(new Receipt(std::move(connection_), std::move(admission_)));
-}
-
-void IncomingRequest::framing_error(const FramingError& error) {
-    if (!request_) {
-        write_error(fd(), error.response, false);
-        return;
-    }
-    const auto& request = *request_;
-    if (is_probe(request.method, request.content_length.value_or(0), route_path(request.path))) {
-        admission_.discard();
-    } else if (admission_) {
-        prepare_receipt();
-        if (api_->write_framing_error != nullptr) {
-            const auto framed = view(request);
-            api_->write_framing_error(context_, &framed, error.response.status,
-                                      error.response.message);
-            return;
-        }
-    }
-    write_error(fd(), error.response, request.method == "HEAD");
-}
-
-bool IncomingRequest::read_headers(Transport& transport) {
-    const auto end = headers_.find("\r\n\r\n");
-    if (end == std::string::npos) {
-        if (headers_.size() == max_header_bytes) {
-            throw FramingError(
-                {"431 Request Header Fields Too Large", "HTTP headers exceed 8 KiB"});
-        }
-        return true;
-    }
-    std::string_view fields(headers_.data(), end + 2);
-    request_.emplace(parse_request_line(take_line(fields)));
-    auto& request = *request_;
-    parse_headers(fields, request);
-    const auto length = request.content_length.value_or(0);
-    if (length > transport.max_body_bytes()) {
-        const auto maximum = transport.max_body_bytes();
-        const auto reason = maximum == 2 * std::size_t{1024} * 1024
-                                ? std::string("Request body exceeds 2 MiB")
-                                : "Request body exceeds " + std::to_string(maximum) + " bytes";
-        framing_error(FramingError({"413 Content Too Large", reason.c_str()}));
+template <typename T> bool parse_num(Sv t, T& o, T lo, T hi) {
+    T v{};
+    const auto r = std::from_chars(t.begin(), t.end(), v);
+    if (r.ec != std::errc{} || r.ptr != t.end() || v < lo || v > hi)
         return false;
-    }
-    if (is_probe(request.method, length, route_path(request.path))) {
-        admission_.discard();
-    } else {
-        if (!admission_) {
-            transport.reject();
-            const char* const message =
-                control_only_ ? "HTTP readers are occupied" : "No HTTP package is ready";
-            write_error(fd(), {"503 Service Unavailable", message}, request.method == "HEAD");
-            return false;
-        }
-        prepare_receipt();
-        if (api_->validate_headers != nullptr) {
-            const auto request_headers = view(request);
-            if (api_->validate_headers(context_, &request_headers) == 0) {
-                return false;
-            }
-        }
-    }
-    request.body.assign(std::string_view(headers_).substr(end + 4, length));
-    return true;
+    return o = v, true;
 }
-
-bool IncomingRequest::read(short events, Transport& transport) {
-    if (deadline_ <= HttpClock::now() || has_event(events, terminal_events)) {
-        return false;
+std::int64_t now_ms() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (static_cast<std::int64_t>(ts.tv_sec) * 1000) + (ts.tv_nsec / 1000000);
+}
+Str decode_path(Sv s) {
+    Str out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();) {
+        unsigned b = 0;
+        if (s[i] == '%' && i + 3 <= s.size() &&
+            std::from_chars(s.data() + i + 1, s.data() + i + 3, b, 16).ptr == s.data() + i + 3)
+            out += static_cast<char>(b), i += 3;
+        else
+            out += s[i++];
     }
-    if (!has_event(events, POLLIN)) {
-        return true;
+    return valid_utf8(out) ? out : repair_utf8(out);
+}
+struct Cli {
+    int port = 17384;
+    std::size_t max_body = 67108864;
+    Str manifest;
+    bool help = false;
+    std::vector<Str> passthrough;
+};
+bool take_opt(int argc, const char* const* argv, int& i, Sv flag, Sv& val) {
+    const Sv a = argv[i];
+    if (a == flag) {
+        if (i + 1 >= argc)
+            throw std::invalid_argument("Missing value for " + Str(flag));
+        return val = argv[++i], true;
     }
-    char buffer[16 * 1024];
-    auto& bytes = request_ ? request_->body : headers_;
-    const auto limit = request_ ? request_->content_length.value_or(0) : max_header_bytes;
-    const auto count = recv(fd(), buffer, std::min(sizeof(buffer), limit - bytes.size()), 0);
-    if (count <= 0) {
-        return count < 0 && (errno == EAGAIN || errno == EINTR);
-    }
-    last_read_ = HttpClock::now();
-    bytes.append(buffer, static_cast<std::size_t>(count));
-    try {
-        if (!request_ && !read_headers(transport)) {
-            return false;
-        }
-    } catch (const FramingError& error) {
-        framing_error(error);
-        return false;
-    }
-    if (!request_ || request_->body.size() != request_->content_length.value_or(0)) {
-        return true;
-    }
-    if (receipt_) {
-        const auto request = view(*request_);
-        api_->dispatch(context_, &request);
-    } else {
-        transport.respond(fd(), request_->method, request_->body.size(),
-                          route_path(request_->path));
-    }
+    if (a.size() > flag.size() + 1 && a.starts_with(flag) && a[flag.size()] == '=')
+        return val = a.substr(flag.size() + 1), true;
     return false;
 }
-
-FileDescriptor accept_connection(int listener) {
-    FileDescriptor client(accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
-    if (client.get() < 0) {
-        if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED) {
-            socket_error("Accept connection");
+Cli parse_cli(int argc, const char* const* argv) {
+    Cli c;
+    c.passthrough.emplace_back(argc > 0 && argv[0] != nullptr ? argv[0] : "sglang-server");
+    for (int i = 1; i < argc; ++i) {
+        Sv v;
+        const Sv a = argv[i];
+        if (a == "--help" || a == "-h") {
+            c.help = true;
+        } else if (take_opt(argc, argv, i, "--plugin-manifest", v)) {
+            c.manifest = Str(v);
+        } else if (take_opt(argc, argv, i, "--port", v)) {
+            if (!parse_num<int>(v, c.port, 1, 65535))
+                throw std::invalid_argument("Expected --port in 1..65535");
+            c.passthrough.emplace_back("--port"), c.passthrough.emplace_back(v);
+        } else if (take_opt(argc, argv, i, "--http-max-body-bytes", v)) {
+            if (!parse_num<std::size_t>(v, c.max_body, 1, 67108864))
+                throw std::invalid_argument("Expected --http-max-body-bytes in [1, 67108864]");
+            c.passthrough.emplace_back("--http-max-body-bytes=" + Str(v));
+        } else {
+            c.passthrough.emplace_back(a);
         }
-        return client;
     }
-    const int enable = 1;
-    if (setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable)) < 0) {
-        return FileDescriptor(-1);
-    }
-    return client;
+    return c;
 }
-
-void accept_next(int listener, std::list<IncomingRequest>& incoming, std::size_t capacity,
-                 Transport& transport) {
-    const bool draining = transport.draining();
-    const auto limit = capacity + static_cast<std::size_t>(draining);
-    if (incoming.size() > limit) {
-        return;
+int bind_listen(int port) {
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        throw std::runtime_error("Create loopback listener: " + Str(std::strerror(errno)));
+    constexpr int kOne = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &kOne, sizeof(kOne));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET, addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    addr.sin_port = htons(static_cast<std::uint16_t>(port));
+    if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(fd, 128) != 0) {
+        const int err = errno;
+        close(fd);
+        throw std::runtime_error("Failed to bind 127.0.0.1:" + std::to_string(port) + ": " +
+                                 std::strerror(err));
     }
-    auto replace = incoming.end();
-    if (incoming.size() == limit) {
-        const auto now = HttpClock::now();
-        replace = std::find_if(incoming.begin(), incoming.end(), [&](const auto& request) {
-            if (request.replace_after(draining) > now) {
-                return false;
+    return fd;
+}
+ReadSt read_more(int fd, Str& buf, std::size_t cap, const std::atomic<bool>& stop,
+                 std::int64_t dl) {
+    char tmp[8192];
+    while (!stop.load()) {
+        const auto n = recv(fd, tmp, std::min(sizeof(tmp), cap - buf.size()), 0);
+        if (n > 0)
+            return buf.append(tmp, static_cast<std::size_t>(n)), ReadSt::ok;
+        if (n == 0)
+            return ReadSt::eof;
+        if (errno == EINTR)
+            continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return ReadSt::bad;
+        const auto rem = dl - now_ms();
+        if (rem <= 0)
+            return ReadSt::timeout;
+        pollfd p{fd, POLLIN, 0};
+        if (poll(&p, 1, static_cast<int>(std::min<std::int64_t>(rem, 100))) < 0 && errno != EINTR)
+            return ReadSt::bad;
+    }
+    return ReadSt::eof;
+}
+bool bad_hdr(Req& r, Sv m) {
+    return r.bad_hdr = true, r.err = Str(m), false;
+}
+bool apply_hdr(Sv h, Req& r) {
+    const auto col = h.find(':');
+    const Sv k = h.substr(0, col);
+    if (col == Sv::npos || k.empty() || !std::all_of(k.begin(), k.end(), tok_char))
+        return bad_hdr(r, "Invalid HTTP header");
+    const Sv v = trim(h.substr(col + 1));
+    if (std::any_of(v.begin(), v.end(),
+                    [](unsigned char c) { return (c < 32 && c != '\t') || c == 127; }))
+        return bad_hdr(r, "Invalid HTTP header value");
+    if (low_eq(k, "host")) {
+        if (!r.host.empty() || v.empty())
+            return bad_hdr(r, "Expected one nonempty Host header");
+        r.host = Str(v);
+    } else if (low_eq(k, "content-length")) {
+        std::size_t n = 0;
+        if (r.content_length || v.empty() || !parse_num(v, n, std::size_t{0}, std::size_t{1} << 30))
+            return bad_hdr(r, "Invalid Content-Length");
+        r.content_length = n;
+    } else if (low_eq(k, "content-type")) {
+        if (r.content_type)
+            return bad_hdr(r, "Expected one Content-Type header");
+        r.content_type = Str(v);
+    } else if (low_eq(k, "transfer-encoding") || low_eq(k, "content-encoding") ||
+               low_eq(k, "expect")) {
+        return bad_hdr(r, "Unsupported HTTP request encoding or expectation");
+    }
+    return true;
+}
+bool parse_hdrs(Sv blk, Req& r) {
+    const auto rl = blk.find("\r\n");
+    const Sv line = rl == Sv::npos ? blk : blk.substr(0, rl);
+    const auto s1 = line.find(' ');
+    const auto s2 = line.rfind(' ');
+    const Sv meth = line.substr(0, s1);
+    if (s1 == s2 || meth.empty() || line.substr(s2 + 1) != "HTTP/1.1" ||
+        !std::all_of(meth.begin(), meth.end(), tok_char))
+        return bad_hdr(r, "Expected an HTTP/1.1 request line");
+    const Sv tgt = line.substr(s1 + 1, s2 - s1 - 1);
+    if (tgt.empty() || tgt.front() != '/' ||
+        std::any_of(tgt.begin(), tgt.end(), [](unsigned char c) { return c <= 32 || c >= 127; }))
+        return bad_hdr(r, "Expected an HTTP origin-form request target");
+    const auto q = tgt.find('?');
+    r.method = Str(meth), r.path = decode_path(tgt.substr(0, q));
+    if (q != Sv::npos)
+        r.query = Str(tgt.substr(q + 1));
+    for (std::size_t p = rl == Sv::npos ? blk.size() : rl + 2; p < blk.size();) {
+        const auto nl = std::min(blk.find("\r\n", p), blk.size());
+        const Sv h = blk.substr(p, nl - p);
+        p = nl + 2;
+        if (!h.empty() && !apply_hdr(h, r))
+            return false;
+    }
+    return !r.host.empty() || bad_hdr(r, "Missing Host header");
+}
+ReadSt read_req(int fd, Req& r, std::size_t max_body, const std::atomic<bool>& stop) {
+    Str buf;
+    const auto hdl = now_ms() + kHdrMs;
+    auto hend = buf.find("\r\n\r\n");
+    while (hend == Str::npos) {
+        if (buf.size() >= kMaxHdr)
+            return r.hdr_large = true, ReadSt::ok;
+        if (const auto st = read_more(fd, buf, kMaxHdr, stop, hdl); st != ReadSt::ok)
+            return st;
+        hend = buf.find("\r\n\r\n");
+    }
+    if (!parse_hdrs(Sv(buf).substr(0, hend), r) || !r.content_length)
+        return ReadSt::ok;
+    const std::size_t clen = *r.content_length;
+    if (clen > max_body)
+        return r.body_large = true, ReadSt::ok;
+    const std::size_t off = hend + 4;
+    const auto bdl = now_ms() + kBodyMs;
+    while (buf.size() - off < clen)
+        if (const auto st = read_more(fd, buf, off + clen, stop, bdl); st != ReadSt::ok)
+            return st;
+    return r.body.assign(buf, off, clen), ReadSt::ok;
+}
+const char* phase_name(ServicePhase p) {
+    if (p == ServicePhase::active)
+        return "active";
+    return p == ServicePhase::draining ? "draining" : "offline";
+}
+void write_win(std::ostringstream& o, const TelemetrySnapshot& sn, bool zero = false) {
+    o << "\"requests\":" << (zero ? 0 : sn.requests) << ",\"errors\":" << (zero ? 0 : sn.errors)
+      << ",\"active_requests\":" << (zero ? 0 : sn.active)
+      << ",\"rejected_requests\":" << (zero ? 0 : sn.rejected)
+      << ",\"duration_seconds\":" << (zero ? 0.0 : sn.duration_s)
+      << ",\"requests_per_second\":" << (zero ? 0.0 : sn.rps)
+      << ",\"mean_latency_ms\":" << (zero ? 0.0 : sn.mean_ms);
+}
+Str runtime_json(const ServiceControl& svc, const Telemetry& tel) {
+    const auto st = svc.state();
+    const auto sn = tel.snapshot();
+    Str plugs = "[";
+    for (std::size_t i = 0; i < sn.plugins.size(); ++i) {
+        plugs += i != 0 ? ",{\"name\":" : "{\"name\":";
+        json::append_quoted(plugs, sn.plugins[i].first), plugs += R"(,"version":)",
+            json::append_quoted(plugs, sn.plugins[i].second), plugs += '}';
+    }
+    plugs += ']';
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(3) << R"({"state":")" << phase_name(st.phase)
+      << R"(","epoch":)";
+    if (st.generation == 0)
+        o << "null";
+    else
+        o << st.generation;
+    o << ",\"plugins\":" << plugs << ",\"active_requests\":" << st.active_requests
+      << ",\"epochs\":[";
+    if (sn.generation != 0) {
+        o << "{\"epoch\":" << sn.generation << ",\"plugins\":" << plugs << ",";
+        write_win(o, sn), o << ",\"steady\":{", write_win(o, sn), o << "},\"update\":{",
+            write_win(o, sn, true), o << "},\"warm\":{", write_win(o, sn, true), o << "}}";
+    }
+    return o << "]}", o.str();
+}
+Sv frame_status(const Req& r) {
+    if (r.hdr_large)
+        return "431 Request Header Fields Too Large";
+    return r.body_large ? "413 Payload Too Large" : "400 Bad Request";
+}
+struct Transport {
+    int port;
+    std::size_t max_body;
+    ServiceControl* svc;
+    Telemetry* tel;
+    HttpApp* app;
+    int lfd = -1, wake_fd = -1;
+    std::atomic<bool> stop_{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::size_t active_conns = 0;
+    std::thread accept_th;
+    Transport(int p, ServiceControl& s, std::size_t mb, Telemetry& t, HttpApp* a)
+        : port(p), max_body(mb), svc(&s), tel(&t), app(a) {
+    }
+    void reply(int fd, Sv st, Sv body, Sv extra = "", bool head = false) const {
+        write_http(fd, st, kJson, body, extra, true, head, &stop_);
+    }
+    void start() {
+        lfd = bind_listen(port);
+        if (wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); wake_fd < 0)
+            throw std::runtime_error("eventfd failed");
+        accept_th = std::thread([this] { accept_loop(); });
+    }
+    void stop() noexcept {
+        stop_.store(true);
+        if (wake_fd >= 0) {
+            constexpr std::uint64_t kOne = 1;
+            const auto ignored = write(wake_fd, &kOne, sizeof(kOne));
+            (void)ignored;
+        }
+        if (accept_th.joinable())
+            accept_th.join();
+        if (lfd >= 0)
+            close(lfd), lfd = -1;
+        if (wake_fd >= 0)
+            close(wake_fd), wake_fd = -1;
+        std::unique_lock lk(mu);
+        cv.wait(lk, [this] { return active_conns == 0; });
+    }
+    void accept_loop() {
+        while (!stop_.load()) {
+            pollfd pfds[2] = {{lfd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
+            if (poll(pfds, 2, 100) <= 0 ||
+                (static_cast<unsigned>(pfds[0].revents) & static_cast<unsigned>(POLLIN)) == 0U)
+                continue;
+            for (int cfd = accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC); cfd >= 0;
+                 cfd = accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC)) {
+                bool ok = false;
+                {
+                    const std::scoped_lock lk(mu);
+                    if (active_conns < kMaxConns)
+                        ++active_conns, ok = true;
+                }
+                if (!ok) {
+                    svc->record_rejection();
+                    reply(cfd, "503 Service Unavailable", R"({"error":"Too many connections"})");
+                    close(cfd);
+                    continue;
+                }
+                std::thread([this, cfd] { handle_conn(cfd); }).detach();
             }
-            pollfd ready{request.fd(), POLLIN, 0};
-            return poll(&ready, 1, 0) == 0;
-        });
-        if (replace == incoming.end()) {
+        }
+    }
+    void handle_ctrl(int fd, const Req& r) const {
+        if (r.path == "/ready") {
+            const auto st = svc->state();
+            if (st.phase != ServicePhase::active)
+                reply(fd, "503 Service Unavailable",
+                      Str(R"({"ready":false,"reason":")") + phase_name(st.phase) + "\"}");
+            else if (app != nullptr && !app->ready())
+                reply(fd, "503 Service Unavailable", R"({"ready":false,"reason":"worker_failed"})");
+            else
+                reply(fd, "200 OK", R"({"ready":true})");
             return;
         }
+        if (r.method != "GET")
+            reply(fd, "405 Method Not Allowed", R"({"detail":"Method Not Allowed"})",
+                  "Allow: GET\r\n", r.method == "HEAD");
+        else if (!r.body.empty())
+            reply(fd, "400 Bad Request", R"({"detail":"Expected an empty runtime request"})");
+        else
+            reply(fd, "200 OK", runtime_json(*svc, *tel));
     }
-    auto connection = accept_connection(listener);
-    if (connection.get() >= 0) {
-        if (replace != incoming.end()) {
-            incoming.erase(replace);
+    void dispatch(int& fd, const Req& r) const {
+        if (r.path == "/_runtime" || (r.path == "/ready" && r.method == "GET" && r.body.empty())) {
+            handle_ctrl(fd, r);
+            return;
         }
-        incoming.emplace_back(std::move(connection), incoming.size() >= capacity, transport);
-    }
-}
-
-HttpClock::time_point prepare_readers(std::vector<pollfd>& sockets,
-                                      const std::list<IncomingRequest>& incoming,
-                                      const Transport& transport) {
-    const auto capacity = static_cast<std::size_t>(transport.reader_capacity());
-    const bool draining = transport.draining();
-    const auto limit = capacity + static_cast<std::size_t>(draining);
-    const auto now = HttpClock::now();
-    auto deadline = HttpClock::time_point::max();
-    short accept_events = incoming.size() < limit ? POLLIN : 0;
-    for (const auto& request : incoming) {
-        sockets.push_back({request.fd(), POLLIN, 0});
-        deadline = std::min(deadline, request.deadline());
-        if (incoming.size() == limit) {
-            const auto replace = request.replace_after(draining);
-            if (replace <= now) {
-                accept_events = POLLIN;
-            } else {
-                deadline = std::min(deadline, replace);
-            }
+        std::uint64_t admitted_ns = 0;
+        if (!svc->admit(admitted_ns)) {
+            svc->record_rejection(),
+                reply(fd, "503 Service Unavailable", R"({"error":"Service unavailable"})");
+            return;
         }
-    }
-    sockets.front().events = accept_events;
-    return deadline;
-}
-
-}
-
-FileDescriptor::FileDescriptor(int fd) : fd_(fd) {
-}
-
-FileDescriptor::~FileDescriptor() {
-    if (fd_ >= 0) {
-        close(fd_);
-    }
-}
-
-FileDescriptor::FileDescriptor(FileDescriptor&& other) noexcept
-    : fd_(std::exchange(other.fd_, -1)) {
-}
-
-int FileDescriptor::get() const {
-    return fd_;
-}
-
-const SglangHttpV1* http_api(const SglangCapabilityV1& capability) {
-    const auto* api = static_cast<const SglangHttpV1*>(capability.api);
-    return api != nullptr && api->struct_size >= sizeof(SglangHttpV1) && api->dispatch != nullptr
-               ? api
-               : nullptr;
-}
-
-void write_http_json(int fd, std::string_view status, std::string_view body, bool head_only,
-                     std::string_view extra_headers) {
-    std::string response = "HTTP/1.1 ";
-    response += status;
-    response += "\r\nConnection: close\r\nContent-Type: application/json";
-    response += extra_headers;
-    response += "\r\nContent-Length: ";
-    response += std::to_string(body.size());
-    response += "\r\n\r\n";
-    if (!head_only) {
-        response += body;
-    }
-    send_all(fd, response);
-}
-
-FileDescriptor listen_http(int port) {
-    FileDescriptor listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-    const int enable = 1;
-    if (listener.get() < 0 ||
-        setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable)) < 0) {
-        socket_error("Create loopback listener");
-    }
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<std::uint16_t>(port));
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
-        listen(listener.get(), minimum_listen_backlog) < 0) {
-        socket_error("Listen on 127.0.0.1");
-    }
-    return listener;
-}
-
-void serve_http(const FileDescriptor& listener, const FileDescriptor& notification,
-                Transport& transport) {
-    std::list<IncomingRequest> incoming;
-    std::vector<pollfd> sockets;
-    while (!transport.stopping()) {
-        sockets.clear();
-        sockets.push_back({listener.get(), 0, 0});
-        sockets.push_back({notification.get(), POLLIN, 0});
-        const auto deadline = prepare_readers(sockets, incoming, transport);
-        if (poll(sockets.data(), sockets.size(), poll_timeout(deadline)) < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            socket_error("Poll HTTP connections");
+        if (app == nullptr) {
+            svc->complete(admitted_ns, true, false),
+                reply(fd, "404 Not Found", R"({"error":"Not found"})");
+            return;
         }
-        if (has_event(sockets[0].revents, terminal_events) ||
-            has_event(sockets[1].revents, terminal_events)) {
-            throw std::runtime_error("HTTP listener or control descriptor closed unexpectedly");
+        const auto rec = std::make_shared<HttpReceipt>();
+        rec->fd = fd, fd = -1;
+        rec->done = [s = this->svc, admitted_ns](int st, bool fail, bool disc) {
+            s->complete(admitted_ns, fail || st >= 500, disc);
+        };
+        const std::optional<Sv> ct =
+            r.content_type ? std::optional<Sv>(*r.content_type) : std::nullopt;
+        app->handle({
+            rec->fd,
+            r.method,
+            r.path,
+            r.query,
+            r.host,
+            r.body,
+            r.err,
+            ct,
+            r.content_length,
+            r.hdr_large,
+            r.bad_hdr,
+            r.body_large,
+            rec,
+        });
+    }
+    void handle_conn(int fd) {
+        Req r;
+        const auto st = read_req(fd, r, max_body, stop_);
+        if (st == ReadSt::timeout) {
+            reply(fd, "408 Request Timeout", R"({"error":"Request timeout"})");
+        } else if (st == ReadSt::ok) {
+            if (app == nullptr && (r.hdr_large || r.bad_hdr || r.body_large))
+                reply(fd, frame_status(r), R"({"error":"Bad request"})");
+            else
+                dispatch(fd, r);
         }
-        if (has_event(sockets[1].revents, POLLIN)) {
-            transport.consume_notification();
+        if (fd >= 0)
+            close(fd);
+        const std::scoped_lock lk(mu);
+        if (--active_conns == 0)
+            cv.notify_all();
+    }
+};
+void try_run(const char* label, const std::function<void()>& fn) {
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        std::cerr << label << ": " << e.what() << "\n";
+    }
+}
+}
+HttpApp::HttpApp() = default;
+HttpApp::~HttpApp() = default;
+HttpReceipt::HttpReceipt() = default;
+HttpReceipt::~HttpReceipt() noexcept {
+    if (!finished)
+        complete(500, true, false);
+    if (fd >= 0)
+        close(fd);
+}
+void HttpReceipt::complete(int status, bool failed, bool discard) noexcept {
+    if (finished)
+        return;
+    finished = true;
+    if (done)
+        done(status, failed, discard);
+}
+bool send_all(int fd, Sv data, const std::atomic<bool>* stop) {
+    std::size_t sent = 0;
+    while (sent < data.size()) {
+        if (stop != nullptr && stop->load())
+            return false;
+        const auto n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<std::size_t>(n);
             continue;
         }
-        std::size_t index = poll_controls;
-        for (auto it = incoming.begin(); it != incoming.end();) {
-            if (it->read(sockets[index++].revents, transport)) {
-                ++it;
-            } else {
-                it = incoming.erase(it);
-            }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd p{fd, POLLOUT, 0};
+            if (poll(&p, 1, 100) < 0 && errno != EINTR)
+                return false;
+            continue;
         }
-        if (has_event(sockets.front().revents, POLLIN)) {
-            accept_next(listener.get(), incoming,
-                        static_cast<std::size_t>(transport.reader_capacity()), transport);
-        }
+        return false;
     }
+    return true;
 }
-
+bool write_http(int fd, Sv status, Sv ctype, Sv body, Sv extra, bool close_conn, bool head,
+                const std::atomic<bool>* stop) {
+    Str out;
+    out.reserve(128 + extra.size() + (head ? 0 : body.size()));
+    out.append("HTTP/1.1 ")
+        .append(status)
+        .append("\r\nContent-Type: ")
+        .append(ctype)
+        .append("\r\nContent-Length: ")
+        .append(std::to_string(body.size()))
+        .append("\r\nConnection: ")
+        .append(close_conn ? "close" : "keep-alive")
+        .append("\r\n")
+        .append(extra)
+        .append("\r\n");
+    if (!head)
+        out.append(body);
+    return send_all(fd, out, stop);
 }
+int run_transport_server(int argc, const char* const* argv, HttpApp* app,
+                         SglangCapabilityV1 extra_cap, const char* extra_name,
+                         const char* extra_ver) {
+    (void)signal(SIGPIPE, SIG_IGN);
+    const auto cli = parse_cli(argc, argv);
+    const Str manifest =
+        cli.manifest.empty() ? core::PluginRuntime::default_manifest_path() : cli.manifest;
+    if (cli.help) {
+        std::cout << "Usage: sglang-server [options]\n"
+                  << "  --plugin-manifest <path>  Plugin manifest JSON\n"
+                  << "  --port PORT               Listen on 127.0.0.1 (default 17384)\n";
+        if (app != nullptr && !app->usage().empty())
+            std::cout << app->usage();
+        return core::PluginRuntime::print_plugin_usage(manifest), 0;
+    }
+    std::vector<const char*> pargv;
+    pargv.reserve(cli.passthrough.size());
+    for (const auto& s : cli.passthrough)
+        pargv.push_back(s.c_str());
+    if (app != nullptr)
+        app->validate_args(static_cast<int>(pargv.size()), pargv.data());
+    sigset_t mask;
+    sigemptyset(&mask), sigaddset(&mask, SIGINT), sigaddset(&mask, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+    const int sfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    Telemetry tel;
+    ServiceControl svc(tel);
+    core::PluginRuntime rt;
+    rt.add_builtin(SGLANG_SERVICE_CONTROL_CAPABILITY, SGLANG_SERVICE_CONTROL_VERSION,
+                   svc.capability());
+    if (extra_name != nullptr && extra_cap.api != nullptr)
+        rt.add_builtin(extra_name, extra_ver != nullptr ? extra_ver : "1.0.0", extra_cap);
+    Transport tr(cli.port, svc, cli.max_body, tel, app);
+    int code = 0;
+    try {
+        tr.start();
+        std::cerr << "Listening on http://127.0.0.1:" << cli.port << "\n";
+        rt.load(manifest, {cli.passthrough.begin() + 1, cli.passthrough.end()});
+        if (app != nullptr)
+            app->start(rt, static_cast<int>(pargv.size()), pargv.data());
+        std::vector<std::pair<Str, Str>> plugs;
+        for (const auto& p : rt.plugins())
+            plugs.emplace_back(p.name, p.version);
+        svc.activate(std::move(plugs));
+        pollfd pfds[2] = {{sfd, POLLIN, 0}, {rt.failure_fd(), POLLIN, 0}};
+        while (poll(pfds, 2, -1) >= 0 || errno == EINTR)
+            if (((static_cast<unsigned>(pfds[0].revents) | static_cast<unsigned>(pfds[1].revents)) &
+                 static_cast<unsigned>(POLLIN)) != 0U)
+                break;
+        if (const auto msg = rt.failure_message(); msg && !msg->empty())
+            std::cerr << "Fatal runtime error: " << *msg << "\n", code = 1;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n", code = 1;
+    }
+    svc.begin_shutdown();
+    try_run("Quiesce error", [&] { svc.quiesce_hooks(); });
+    if (app != nullptr)
+        try_run("App quiesce error", [&] { app->quiesce(); });
+    tr.stop(), svc.wait_idle();
+    if (app != nullptr)
+        app->stop();
+    rt.stop();
+    if (sfd >= 0)
+        close(sfd);
+    return code;
+}
+}
+#ifdef SGLANG_HTTP_STANDALONE
+namespace sglang::core {
+int run_server(int argc, const char* const* argv) {
+    return http::run_transport_server(argc, argv, nullptr);
+}
+}
+#endif

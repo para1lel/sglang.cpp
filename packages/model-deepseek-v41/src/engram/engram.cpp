@@ -1,367 +1,253 @@
-#include "sglang/model_deepseek_v41/engram/engram.h"
-
-#include "sglang/model_deepseek_v41/checkpoint.h"
-#include "sglang/model_deepseek_v41/detail/operators.h"
-#include "sglang/model_deepseek_v41/device.h"
-#include "sglang/model_deepseek_v41/engram/kernels.h"
-
+#include "sglang/model_deepseek_v41/core.h"
+#include "sglang/tokenizer/digest.h"
+#include "sglang/tokenizer/tokenizer.h"
+#include "sglang/utf8.h"
+#include <unicode/normalizer2.h>
+#include <unicode/uchar.h>
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
-#include <string>
-
+#include <unordered_map>
 namespace sglang::deepseek_v41 {
 namespace {
-
-constexpr int projection_width = (hc_streams + 1) * hidden_width;
-constexpr int projection_tile_rows = 2048;
-constexpr int packed_projection_min_rows = 17;
-constexpr int packed_projection_max_rows = 256;
-constexpr int projection_scale_columns = engram_columns * engram_scale_width;
-constexpr size_t bf16_bytes = sizeof(uint16_t);
-
-using RankCounts = std::array<uint32_t, SGLANG_DEP_RANKS>;
-using WaveCounts = std::array<RankCounts, SGLANG_DEP_RANKS>;
-using WaveBatches = std::array<EngramRankBatch, SGLANG_DEP_RANKS>;
-using Exchange = std::array<SglangDepRankExchangeV1, SGLANG_DEP_RANKS>;
-
-struct LayerWeights {
-    Matrix table;
-    Matrix projection;
-    Matrix query_gain;
-    Matrix key_gain;
+using sz = size_t;
+using u32 = uint32_t;
+constexpr int kR = SGLANG_DEP_RANKS, kCols = engram_columns, kInW = kCols * engram_row_width,
+              kPrW = (hc_streams + 1) * hidden_width, kTile = 2048, kPMin = 17, kPMax = 256,
+              kScW = kCols * engram_scale_width;
+constexpr u32 kBucket0 = 16000000, kCompVocab = 99092;
+constexpr std::string_view kSha =
+    "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481";
+constexpr std::array<u32, engram_layers.size()> kRowsExp{384006168, 384016682};
+constexpr uint64_t kMult[engram_layers.size()][engram_lookbacks]{
+    {76632096046245, 4839876093313, 35959672319349, 73987337458391},
+    {67716810739261, 51510806800915, 30921347202721, 82619226485591},
 };
-
+void ck(cudaError_t e) {
+    check_cuda(e);
+}
+template <typename T> T* ptr(const DeviceBuffer& b) noexcept {
+    return static_cast<T*>(b.data());
+}
+struct LayerWeights {
+    Matrix table, projection, query_gain, key_gain;
+};
 struct RankScratch {
     int device;
-    DeviceBuffer token_map;
-    DeviceBuffer counts;
-    DeviceBuffer routes;
-    DeviceBuffer requests;
-    DeviceBuffer incoming_ids;
-    DeviceBuffer outgoing_rows;
-    DeviceBuffer incoming_rows;
-    DeviceBuffer gathered;
-    DeviceBuffer projection_packed;
-    DeviceBuffer projected;
+    DeviceBuffer token_map, gathered, projection_packed, projected;
     std::array<LayerWeights, engram_layers.size()> layers;
 };
-
-struct ExchangeLayout {
-    EngramOffsets requests;
-    EngramOffsets responses;
-    int received_requests;
+std::string normalize_piece(std::string_view piece, const icu::Normalizer2& nfkd) {
+    UErrorCode err = U_ZERO_ERROR;
+    const auto dec = nfkd.normalize(
+        icu::UnicodeString::fromUTF8({piece.data(), static_cast<int32_t>(piece.size())}), err);
+    if (U_FAILURE(err) != 0)
+        throw std::runtime_error("Cannot normalize Engram token");
+    icu::UnicodeString flt;
+    bool sp = false;
+    for (int32_t i = 0; i < dec.length();) {
+        const auto c = dec.char32At(i);
+        i += U16_LENGTH(c);
+        if (const auto cat = u_charType(c);
+            cat == U_NON_SPACING_MARK || cat == U_COMBINING_SPACING_MARK || cat == U_ENCLOSING_MARK)
+            continue;
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            flt.append(u_tolower(c)), sp = false;
+        else if (!sp)
+            flt.append(static_cast<UChar32>(' ')), sp = true;
+    }
+    if (flt.length() == 1 && flt.char32At(0) == ' ')
+        return " ";
+    int32_t lo = 0;
+    int32_t hi = flt.length();
+    while (lo < hi && u_isUWhiteSpace(flt.char32At(lo)) != 0)
+        lo = flt.moveIndex32(lo, 1);
+    while (lo < hi) {
+        const auto prev = flt.moveIndex32(hi, -1);
+        if (u_isUWhiteSpace(flt.char32At(prev)) == 0)
+            break;
+        hi = prev;
+    }
+    if (lo == hi)
+        return std::string(piece);
+    std::string out;
+    for (int32_t i = lo; i < hi;) {
+        const auto c = flt.char32At(i);
+        i += U16_LENGTH(c), append_utf8(out, c == 0xe000 ? U' ' : static_cast<char32_t>(c));
+    }
+    return out;
+}
+LayerWeights layer_weights(int layer, const RankWeights& w, int rows) {
+    const std::string p = "layers." + std::to_string(layer) + ".engram.";
+    LayerWeights o(w.at(p + "embed.weight"), w.at(p + "wkv.weight"), w.at(p + "q_weight"),
+                   w.at(p + "k_weight"));
+    const auto chk = [](Matrix m, int a, int b, WeightFormat f) {
+        if (m.rows != a || m.cols != b || m.data == nullptr || m.format != f ||
+            (f == WeightFormat::mxfp8 && m.scales == nullptr))
+            throw std::runtime_error("Invalid DeepSeek V4.1 Engram checkpoint tensor");
+    };
+    chk(o.table, rows, engram_row_width, WeightFormat::mxfp8);
+    chk(o.projection, kPrW, kInW, WeightFormat::mxfp8);
+    chk(o.query_gain, hc_streams, hidden_width, WeightFormat::bf16);
+    chk(o.key_gain, hc_streams, hidden_width, WeightFormat::bf16);
+    return o;
+}
+std::vector<u32> engram_token_map(const Tokenizer& tok) {
+    if (tok.vocab_size() != vocabulary)
+        throw std::invalid_argument("DeepSeek V4.1 Engram needs the checkpoint tokenizer");
+    UErrorCode err = U_ZERO_ERROR;
+    const auto* nfkd = icu::Normalizer2::getNFKDInstance(err);
+    if (U_FAILURE(err) != 0)
+        throw std::runtime_error("Cannot initialize Engram Unicode normalization");
+    std::array<char32_t, 256> alpha{};
+    char32_t extra = 256;
+    for (char32_t b = 0; b < 256; ++b)
+        alpha[b] = ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174) ? b : extra++;
+    std::unordered_map<std::string, u32> comp;
+    comp.reserve(kCompVocab);
+    std::vector<u32> map(vocabulary);
+    for (u32 id = 0; id < map.size(); ++id) {
+        const auto piece = tok.piece(id);
+        std::string key;
+        if (!valid_utf8(piece) || piece.find("\xef\xbf\xbd") != std::string_view::npos)
+            for (const unsigned char b : piece)
+                append_utf8(key, alpha[b]);
+        else
+            key = normalize_piece(piece, *nfkd);
+        map[id] = comp.try_emplace(std::move(key), static_cast<u32>(comp.size())).first->second;
+    }
+    if (comp.size() != kCompVocab ||
+        tokenizer::sha256({reinterpret_cast<const char*>(map.data()), map.size() * 4}) != kSha)
+        throw std::runtime_error("DeepSeek V4.1 Engram compressed tokenizer map differs");
+    return map;
+}
+std::array<EngramHashLayout, engram_layers.size()> engram_hash_layouts() {
+    std::array<EngramHashLayout, engram_layers.size()> ls{};
+    u32 prime = kBucket0 - 1;
+    const auto is_p = [](u32 v) {
+        for (u32 d = 3; d * d <= v; d += 2)
+            if (v % d == 0)
+                return false;
+        return true;
+    };
+    for (sz l = 0; l < ls.size(); ++l) {
+        auto& x = ls[l];
+        u32 off = 0;
+        for (auto& col : x.columns) {
+            for (prime += 2; !is_p(prime); prime += 2) {
+            }
+            col = {std::numeric_limits<uint64_t>::max() / prime, prime, off}, off += prime;
+        }
+        if (off != kRowsExp[l])
+            throw std::logic_error("DeepSeek V4.1 Engram hash layout differs from checkpoint");
+        for (int i = 0; i < engram_lookbacks; ++i)
+            x.multipliers[i] = kMult[l][i];
+        for (sz r = 0; r < kR; ++r)
+            x.shard_end[r] = off * (r + 1) / kR;
+    }
+    return ls;
+}
+struct ScratchSpec {
+    int dev;
+    sz rank;
+    int max_rows;
 };
-
-void validate_matrix(Matrix matrix, int rows, int columns, WeightFormat format) {
-    if (matrix.rows != rows || matrix.cols != columns || matrix.data == nullptr ||
-        matrix.format != format || (format == WeightFormat::mxfp8 && matrix.scales == nullptr)) {
-        throw std::runtime_error("Invalid DeepSeek V4.1 Engram checkpoint tensor");
-    }
-}
-
-LayerWeights layer_weights(int layer, const RankWeights& weights, int table_rows) {
-    const std::string prefix = "layers." + std::to_string(layer) + ".engram.";
-    LayerWeights result{
-        weights.at(prefix + "embed.weight"),
-        weights.at(prefix + "wkv.weight"),
-        weights.at(prefix + "q_weight"),
-        weights.at(prefix + "k_weight"),
-    };
-    validate_matrix(result.table, table_rows, engram_row_width, WeightFormat::mxfp8);
-    validate_matrix(result.projection, projection_width, engram_input_width, WeightFormat::mxfp8);
-    validate_matrix(result.query_gain, hc_streams, hidden_width, WeightFormat::bf16);
-    validate_matrix(result.key_gain, hc_streams, hidden_width, WeightFormat::bf16);
-    return result;
-}
-
-void allocate_scratch(RankScratch& scratch, int device, const std::vector<uint32_t>& map,
-                      int max_rows) {
-    const auto max_ids = static_cast<size_t>(max_rows) * engram_columns;
-    const auto tile_rows = static_cast<size_t>(std::min(max_rows, projection_tile_rows));
-    scratch.device = device;
-    scratch.token_map.reserve(device, map.size() * sizeof(uint32_t));
-    scratch.counts.reserve(device, sizeof(RankCounts));
-    scratch.routes.reserve(device, max_ids * sizeof(uint32_t));
-    scratch.requests.reserve(device, SGLANG_DEP_RANKS * max_ids * sizeof(uint32_t));
-    scratch.gathered.reserve(device, tile_rows * engram_input_width * bf16_bytes);
-    const auto packed_rows = std::min(tile_rows, size_t{packed_projection_max_rows});
-    const size_t packed_bytes = packed_rows * (engram_input_width + projection_scale_columns);
-    scratch.projection_packed.reserve(device, packed_bytes);
-    scratch.projected.reserve(device, tile_rows * projection_width * bf16_bytes);
-    const DeviceGuard guard(device);
-    check_cuda(cudaMemcpy(scratch.token_map.data(), map.data(), scratch.token_map.size(),
-                          cudaMemcpyHostToDevice),
-               "upload DeepSeek V4.1 Engram token map");
-}
-
-void submit_exchange(const SglangDepV1& dep, SglangDepGroupV1* group, const Exchange& exchange) {
-    SglangErrorV1 error{};
-    if (dep.exchange(group, exchange.data(), &error) != 0) {
-        throw std::runtime_error(error.message);
-    }
-}
-
-ExchangeLayout exchange_layout(int rank, const WaveCounts& counts) {
-    ExchangeLayout layout{};
-    int sending = 0;
-    for (int peer = 0; peer < SGLANG_DEP_RANKS; ++peer) {
-        layout.requests.start[peer] = layout.received_requests;
-        layout.responses.start[peer] = sending;
-        layout.received_requests += static_cast<int>(counts[peer][rank]);
-        sending += static_cast<int>(counts[rank][peer]);
-    }
-    return layout;
-}
-
-void reserve_exchange(int rank, RankScratch& scratch,
-                      const std::array<EngramHashLayout, engram_layers.size()>& layouts,
-                      int max_rows) {
-    size_t incoming_columns = 0;
-    size_t outgoing_columns = 0;
-    for (const auto& layout : layouts) {
-        const uint32_t first = rank == 0 ? 0 : layout.shard_end[rank - 1];
-        const uint32_t last = layout.shard_end[rank];
-        size_t incoming = 0;
-        size_t outgoing = 0;
-        for (const auto& column : layout.columns) {
-            const uint32_t end = column.offset + column.prime;
-            incoming += static_cast<size_t>(column.offset < last && end > first);
-            outgoing += static_cast<size_t>(column.offset < first || end > last);
-        }
-        incoming_columns = std::max(incoming_columns, incoming);
-        outgoing_columns = std::max(outgoing_columns, outgoing);
-    }
-    const auto rows = static_cast<size_t>(max_rows);
-    const size_t received = rows * (SGLANG_DEP_RANKS - 1) * incoming_columns;
-    const size_t sent = rows * outgoing_columns;
-    scratch.incoming_ids.reserve(scratch.device, received * sizeof(uint32_t));
-    scratch.outgoing_rows.reserve(scratch.device, received * sizeof(EngramPackedRow));
-    scratch.incoming_rows.reserve(scratch.device, sent * sizeof(EngramPackedRow));
-}
-
-void set_request_peers(SglangDepRankExchangeV1& exchange, const RankScratch& scratch,
-                       const ExchangeLayout& layout, const WaveCounts& counts,
-                       const EngramRankBatch& batch, int rank) {
-    const auto stride = static_cast<size_t>(batch.rows) * engram_columns;
-    const auto* requests = static_cast<const uint32_t*>(scratch.requests.data());
-    auto* incoming = static_cast<uint32_t*>(scratch.incoming_ids.data());
-    for (int peer = 0; peer < SGLANG_DEP_RANKS; ++peer) {
-        const auto send = counts[rank][peer];
-        const auto receive = counts[peer][rank];
-        exchange.peers[peer] = {
-            send != 0 ? requests + (static_cast<size_t>(peer) * stride) : nullptr,
-            send * sizeof(uint32_t),
-            receive != 0 ? incoming + layout.requests.start[peer] : nullptr,
-            receive * sizeof(uint32_t),
-        };
-    }
-}
-
-void set_response_peers(SglangDepRankExchangeV1& exchange, const RankScratch& scratch,
-                        const ExchangeLayout& layout, const WaveCounts& counts, int rank) {
-    const auto* outgoing = static_cast<const EngramPackedRow*>(scratch.outgoing_rows.data());
-    auto* incoming = static_cast<EngramPackedRow*>(scratch.incoming_rows.data());
-    for (int peer = 0; peer < SGLANG_DEP_RANKS; ++peer) {
-        const auto send = counts[peer][rank];
-        const auto receive = counts[rank][peer];
-        exchange.peers[peer] = {
-            send != 0 ? outgoing + layout.requests.start[peer] : nullptr,
-            send * sizeof(EngramPackedRow),
-            receive != 0 ? incoming + layout.responses.start[peer] : nullptr,
-            receive * sizeof(EngramPackedRow),
-        };
-    }
-}
-
-void hash_requests(const RankScratch& scratch, const EngramRankBatch& batch,
-                   EngramHashLayout layout, RankCounts& counts, int rank) {
-    if (batch.rows == 0) {
-        counts.fill(0);
-        return;
-    }
-    const DeviceGuard guard(scratch.device);
-    const EngramRoutes routes{
-        static_cast<uint32_t*>(scratch.requests.data()),
-        static_cast<uint32_t*>(scratch.routes.data()),
-        static_cast<uint32_t*>(scratch.counts.data()),
-    };
-    const auto* map = static_cast<const uint32_t*>(scratch.token_map.data());
-    check_cuda(cudaMemsetAsync(routes.counts, 0, sizeof(counts), batch.stream),
-               "reset DeepSeek V4.1 Engram request counts");
-    check_cuda(engram_pack_requests(batch.ids_history, map, layout, batch.rows, rank, routes,
-                                    batch.stream),
-               "hash DeepSeek V4.1 Engram n-grams");
-    check_cuda(cudaMemcpyAsync(counts.data(), routes.counts, sizeof(counts), cudaMemcpyDeviceToHost,
-                               batch.stream),
-               "read DeepSeek V4.1 Engram request counts");
-}
-
-void pack_responses(const RankScratch& scratch, Matrix shard, int count, cudaStream_t stream) {
-    if (count == 0) {
-        return;
-    }
-    const DeviceGuard guard(scratch.device);
-    const auto* ids = static_cast<const uint32_t*>(scratch.incoming_ids.data());
-    auto* outgoing = static_cast<EngramPackedRow*>(scratch.outgoing_rows.data());
-    check_cuda(engram_pack_responses(ids, shard, outgoing, count, stream),
-               "gather DeepSeek V4.1 Engram packed shard rows");
-}
-
-cudaError_t project_engram(const Operators& operators, const RankScratch& scratch,
-                           Matrix projection, int rows, cudaStream_t stream) {
-    const auto* input = static_cast<const uint16_t*>(scratch.gathered.data());
-    auto* output = static_cast<uint16_t*>(scratch.projected.data());
-    auto* packed = static_cast<uint8_t*>(scratch.projection_packed.data());
-    for (int first = 0; first < rows;) {
-        const int remaining = rows - first;
-        int count = std::min(remaining, packed_projection_max_rows);
-        if (remaining > count && remaining - count < packed_projection_min_rows) {
-            count = remaining - packed_projection_min_rows;
-        }
-        const auto offset = static_cast<size_t>(first);
-        auto* scales = packed + (static_cast<size_t>(count) * engram_input_width);
-        const auto status = operators.linear_prefill_mxfp8(
-            input + (offset * engram_input_width), projection, output + (offset * projection_width),
-            count, packed, scales, stream);
-        if (status != cudaSuccess) {
-            return status;
-        }
-        first += count;
-    }
-    return cudaSuccess;
-}
-
-void apply_rank(const Operators& operators, const RankScratch& scratch,
-                const EngramRankBatch& batch, const LayerWeights& weights, EngramOffsets offsets,
-                int tile_rows) {
-    const DeviceGuard guard(scratch.device);
-    const auto* routes = static_cast<const uint32_t*>(scratch.routes.data());
-    const auto* incoming = static_cast<const EngramPackedRow*>(scratch.incoming_rows.data());
-    auto* residual = static_cast<uint16_t*>(batch.residual);
-    for (int first = 0; first < batch.rows; first += tile_rows) {
-        const int rows = std::min(tile_rows, batch.rows - first);
-        const auto first_route = static_cast<size_t>(first) * engram_columns;
-        check_cuda(engram_unpack(routes + first_route, batch.rows * engram_columns, offsets,
-                                 weights.table, incoming, scratch.gathered.data(), rows,
-                                 batch.stream),
-                   "unpack DeepSeek V4.1 Engram rows in hash-column order");
-        check_cuda(project_engram(operators, scratch, weights.projection, rows, batch.stream),
-                   "project DeepSeek V4.1 Engram keys and value");
-        const auto first_residual = static_cast<size_t>(first) * hc_streams * hidden_width;
-        const auto* mask = batch.image_mask == nullptr ? nullptr : batch.image_mask + first;
-        check_cuda(engram_gate(residual + first_residual, scratch.projected.data(),
-                               weights.query_gain, weights.key_gain, mask, rows, batch.stream),
-                   "apply DeepSeek V4.1 Engram residual gate");
-    }
+void allocate_scratch(RankScratch& s, ScratchSpec spec, const std::vector<u32>& map) {
+    const auto tile = static_cast<sz>(std::min(spec.max_rows, kTile));
+    const auto res = [&](DeviceBuffer& b, sz n) { b.reserve(spec.dev, n); };
+    s.device = spec.dev, res(s.token_map, map.size() * 4), res(s.gathered, tile * kInW * 2);
+    res(s.projection_packed, std::min(tile, sz{kPMax}) * (kInW + kScW));
+    res(s.projected, tile * kPrW * 2);
+    const DeviceGuard guard(spec.dev);
+    ck(cudaMemcpy(s.token_map.data(), map.data(), s.token_map.size(), cudaMemcpyHostToDevice));
 }
 }
-
 struct Engram::Storage {
-    Operators operators;
-    std::array<RankScratch, SGLANG_DEP_RANKS> scratch{};
+    std::array<RankScratch, kR> scratch{};
     std::array<EngramHashLayout, engram_layers.size()> layouts = engram_hash_layouts();
-    std::unique_ptr<WaveCounts, decltype(&cudaFreeHost)> counts{nullptr, &cudaFreeHost};
-    const SglangDepV1* dep = nullptr;
-    SglangDepGroupV1* group = nullptr;
-    int max_rows = 0;
-    int tile_rows = 0;
+    std::array<EngramPeerTables, engram_layers.size()> peers{};
+    int max_rows = 0, tile_rows = 0;
 };
-
-Engram::Engram(const Operators& operators, const Tokenizer& tokenizer,
-               const std::array<const RankWeights*, SGLANG_DEP_RANKS>& weights,
-               const std::array<int, SGLANG_DEP_RANKS>& devices, int max_rows,
-               const SglangDepV1& dep, SglangDepGroupV1* group)
-    : storage_(new Storage{operators}) {
+Engram::Engram(const Tokenizer& tok, const std::array<const RankWeights*, kR>& w,
+               const std::array<int, kR>& devs, int max_rows, const SglangDepV1& dep,
+               SglangDepGroupV1* group)
+    : storage_(std::make_shared<Storage>()) {
     if (group == nullptr || dep.exchange == nullptr || max_rows <= 0 ||
-        max_rows > std::numeric_limits<int>::max() / SGLANG_DEP_RANKS / engram_columns) {
+        max_rows > std::numeric_limits<int>::max() / kR / kCols)
         throw std::invalid_argument("Invalid DeepSeek V4.1 Engram DEP4 configuration");
-    }
-    auto& state = *storage_;
-    state.dep = &dep;
-    state.group = group;
-    state.max_rows = max_rows;
-    state.tile_rows = std::min(max_rows, projection_tile_rows);
-    void* counts = nullptr;
-    check_cuda(cudaMallocHost(&counts, sizeof(WaveCounts)), "allocate Engram pinned counts");
-    state.counts.reset(std::construct_at(static_cast<WaveCounts*>(counts)));
-    const auto map = engram_token_map(tokenizer);
-    for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank) {
-        auto& scratch = state.scratch[rank];
-        for (size_t l = 0; l < engram_layers.size(); ++l) {
-            const auto& layout = state.layouts[l];
-            const auto begin = rank == 0 ? 0 : layout.shard_end[rank - 1];
-            const auto table_rows = static_cast<int>(layout.shard_end[rank] - begin);
-            scratch.layers[l] = layer_weights(engram_layers[l], *weights[rank], table_rows);
+    enable_mega_moe_peers(devs);
+    auto& st = *storage_;
+    st.max_rows = max_rows, st.tile_rows = std::min(max_rows, kTile);
+    const auto map = engram_token_map(tok);
+    for (int r = 0; r < kR; ++r) {
+        auto& s = st.scratch[r];
+        for (sz l = 0; l < engram_layers.size(); ++l) {
+            const auto& lay = st.layouts[l];
+            s.layers[l] = layer_weights(
+                engram_layers[l], *w[r],
+                static_cast<int>(lay.shard_end[r] - (r == 0 ? 0 : lay.shard_end[r - 1])));
+            st.peers[l].values[r] = static_cast<const uint64_t*>(s.layers[l].table.data);
+            st.peers[l].scales[r] = reinterpret_cast<const uint64_t*>(s.layers[l].table.scales);
         }
-        allocate_scratch(scratch, devices[rank], map, max_rows);
-        reserve_exchange(rank, scratch, state.layouts, max_rows);
+        allocate_scratch(s, {devs[r], static_cast<sz>(r), max_rows}, map);
     }
 }
-
-Engram::~Engram() = default;
-
-void Engram::apply(int layer, const WaveBatches& batches) {
-    const auto* const layer_id = std::ranges::find(engram_layers, layer);
-    if (layer_id == engram_layers.end()) {
-        throw std::invalid_argument("DeepSeek V4.1 Engram layer is not present");
-    }
-    const size_t index = layer_id - engram_layers.begin();
-    auto& state = *storage_;
-    auto& counts = *state.counts;
-    for (const auto& batch : batches) {
-        if (batch.rows < 0 || batch.rows > state.max_rows || batch.stream == nullptr ||
-            (batch.rows != 0 && (batch.ids_history == nullptr || batch.residual == nullptr))) {
-            throw std::invalid_argument("Invalid DeepSeek V4.1 Engram rank batch");
-        }
-    }
-    if (std::ranges::none_of(batches, [](const auto& batch) { return batch.rows != 0; })) {
+void Engram::apply_rank_p2p(int layer, const EngramRankBatch& b, int rank) const {
+    const auto* const id = std::ranges::find(engram_layers, layer);
+    if (id == engram_layers.end() || rank < 0 || rank >= kR)
+        throw std::invalid_argument("DeepSeek V4.1 Engram layer or rank is not present");
+    if (b.rows == 0)
         return;
-    }
-    for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank) {
-        hash_requests(state.scratch[rank], batches[rank], state.layouts[index], counts[rank], rank);
-    }
-    for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank) {
-        const DeviceGuard guard(state.scratch[rank].device);
-        check_cuda(cudaStreamSynchronize(batches[rank].stream),
-                   "synchronize DeepSeek V4.1 Engram request counts");
-    }
-    std::array<ExchangeLayout, SGLANG_DEP_RANKS> layouts{};
-    Exchange exchanges{};
-    for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank) {
-        auto& scratch = state.scratch[rank];
-        const auto& batch = batches[rank];
-        auto& transfer = exchanges[rank];
-        layouts[rank] = exchange_layout(rank, counts);
-        transfer.stream = batch.stream;
-        set_request_peers(transfer, scratch, layouts[rank], counts, batch, rank);
-    }
-    submit_exchange(*state.dep, state.group, exchanges);
-    for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank) {
-        auto& scratch = state.scratch[rank];
-        pack_responses(scratch, scratch.layers[index].table, layouts[rank].received_requests,
-                       batches[rank].stream);
-        set_response_peers(exchanges[rank], scratch, layouts[rank], counts, rank);
-    }
-    submit_exchange(*state.dep, state.group, exchanges);
-    for (int rank = 0; rank < SGLANG_DEP_RANKS; ++rank) {
-        if (batches[rank].rows != 0) {
-            const auto& scratch = state.scratch[rank];
-            apply_rank(state.operators, scratch, batches[rank], scratch.layers[index],
-                       layouts[rank].responses, state.tile_rows);
+    const auto& st = *storage_;
+    if (b.rows < 0 || b.rows > st.max_rows || b.stream == nullptr || b.ids_history == nullptr ||
+        b.residual == nullptr)
+        throw std::invalid_argument("Invalid DeepSeek V4.1 Engram rank batch");
+    const sz idx = id - engram_layers.begin();
+    const auto& s = st.scratch[rank];
+    const auto& w = s.layers[idx];
+    const DeviceGuard guard(s.device);
+    const auto* in = ptr<const uint16_t>(s.gathered);
+    auto* res = static_cast<uint16_t*>(b.residual);
+    auto* out = ptr<uint16_t>(s.projected);
+    auto* pk = ptr<uint8_t>(s.projection_packed);
+    for (int f = 0; f < b.rows; f += st.tile_rows) {
+        const int n = std::min(st.tile_rows, b.rows - f);
+        ck(engram_gather_p2p(b.ids_history + (static_cast<sz>(f) * engram_lookbacks),
+                             ptr<const u32>(s.token_map), st.layouts[idx], st.peers[idx],
+                             s.gathered.data(), n, b.stream));
+        for (int p0 = 0; p0 < n;) {
+            const int rem = n - p0;
+            int c = std::min(rem, kPMax);
+            if (rem > c && rem - c < kPMin)
+                c = rem - kPMin;
+            const auto o = static_cast<sz>(p0);
+            ck(linear_prefill_mxfp8(in + (o * kInW), w.projection, out + (o * kPrW), c, pk,
+                                    pk + (static_cast<sz>(c) * kInW), b.stream));
+            p0 += c;
         }
+        ck(engram_gate(res + (static_cast<sz>(f) * hc_streams * hidden_width), w.query_gain,
+                       s.projected.data(), w.key_gain,
+                       b.image_mask == nullptr ? nullptr : b.image_mask + f, n, b.stream));
     }
 }
-
-size_t Engram::device_bytes() const noexcept {
-    size_t bytes = 0;
-    for (const auto& rank : storage_->scratch) {
-        bytes += rank.token_map.size() + rank.counts.size() + rank.routes.size() +
-                 rank.requests.size() + rank.incoming_ids.size() + rank.outgoing_rows.size() +
-                 rank.incoming_rows.size() + rank.gathered.size() + rank.projection_packed.size() +
-                 rank.projected.size();
-    }
-    return bytes;
+void Engram::apply(int layer, const std::array<EngramRankBatch, kR>& bs) {
+    const auto* const id = std::ranges::find(engram_layers, layer);
+    if (id == engram_layers.end())
+        throw std::invalid_argument("DeepSeek V4.1 Engram layer is not present");
+    const auto& st = *storage_;
+    for (const auto& b : bs)
+        if (b.rows < 0 || b.rows > st.max_rows || b.stream == nullptr ||
+            (b.rows != 0 && (b.ids_history == nullptr || b.residual == nullptr)))
+            throw std::invalid_argument("Invalid DeepSeek V4.1 Engram rank batch");
+    for (int r = 0; r < kR; ++r)
+        if (bs[r].rows != 0)
+            apply_rank_p2p(layer, bs[r], r);
 }
-
+sz Engram::device_bytes() const noexcept {
+    sz n = 0;
+    for (const auto& r : storage_->scratch)
+        n += r.token_map.size() + r.gathered.size() + r.projection_packed.size() +
+             r.projected.size();
+    return n;
+}
 }

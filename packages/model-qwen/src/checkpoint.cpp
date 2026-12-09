@@ -1,9 +1,8 @@
 #include "sglang/checkpoint.h"
 
-#include "sglang/model_qwen/detail/checkpoint_file.h"
-
 #include "sglang/json.h"
-#include "sglang/runtime/model/qwen_checkpoint.h"
+#include "sglang/model_qwen/detail/checkpoint_file.h"
+#include "sglang/runtime/model/qwen_text_model.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -21,320 +20,342 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+namespace sglang::decoder {
+
+bool QwenTextModel::is_full_attention(int layer_index) const {
+    return (layer_index + 1) % full_attention_interval == 0;
+}
+
+int QwenTextModel::full_attention_layers() const {
+    return layer_count / full_attention_interval;
+}
+
+int QwenTextModel::gdn_layers() const {
+    return layer_count - full_attention_layers();
+}
+
+QwenTextModel::LayerMapping QwenTextModel::layer_mapping(int layer_index) const {
+    const int full_before = layer_index / full_attention_interval;
+    const bool full = is_full_attention(layer_index);
+    return {full, full ? full_before : layer_index - full_before};
+}
+}
+
 namespace sglang {
 namespace {
 
 using Path = std::filesystem::path;
+using TensorNames = std::set<std::string, std::less<>>;
+using TensorMap = std::map<std::string, HostTensorView, std::less<>>;
 
-constexpr std::size_t max_metadata_bytes = std::size_t{8} * 1024 * 1024;
-constexpr std::size_t max_mapping_bytes = std::numeric_limits<std::ptrdiff_t>::max();
-constexpr std::size_t shard_prefix_bytes = 8;
+constexpr std::size_t kMaxMeta = std::size_t{8} << 20;
+constexpr std::size_t kMaxMap = std::numeric_limits<std::ptrdiff_t>::max();
+constexpr std::size_t kPrefix = 8;
+constexpr std::string_view kVisionPrefix = "model.visual.";
+constexpr int kVisionTensorCount = 333;
 
-[[noreturn]] void invalid(const Path& path, const std::string& reason) {
-    throw std::runtime_error(path.string() + ": " + reason);
+[[noreturn]] void bad(const Path& p, const std::string& msg) {
+    throw std::runtime_error(p.string() + ": " + msg);
+}
+[[noreturn]] void syserr(const Path& p, const char* op) {
+    throw std::system_error(errno, std::generic_category(), op + (" " + p.string()));
 }
 
-[[noreturn]] void file_error(const Path& path, const char* operation) {
-    const int error = errno;
-    throw std::system_error(error, std::generic_category(), operation + (" " + path.string()));
+const json::Object& require_object(const json::Object& parent, const char* name, const Path& path) {
+    const auto* value = json::get(parent, name);
+    const auto* object = value != nullptr ? value->object() : nullptr;
+    if (object == nullptr)
+        bad(path, std::string("expected a JSON object at ") + name);
+    return *object;
+}
+
+bool matches_config(const json::Value& a, const json::Value& e) {
+    if (const auto* ea = e.array()) {
+        const auto* aa = a.array();
+        return aa != nullptr &&
+               std::equal(aa->begin(), aa->end(), ea->begin(), ea->end(), matches_config);
+    }
+    if (const auto s = e.string())
+        return a.string() == s;
+    if (const auto b = e.boolean())
+        return a.boolean() == b;
+    const auto n = e.number();
+    return n && a.number() == n;
+}
+
+void check_fields(const json::Object& actual,
+                  std::initializer_list<std::pair<const char*, json::Value>> expected,
+                  const Path& path, const std::string& prefix, const char* model = "text") {
+    for (const auto& [name, val] : expected) {
+        const auto* v = json::get(actual, name);
+        if (v == nullptr || !matches_config(*v, val))
+            bad(path, prefix + name + " differs from the pinned " + model + " model");
+    }
+}
+
+const decoder::QwenTextModel& validate_text_config(const json::Object& config, const Path& path) {
+    using M = decoder::QwenTextModel;
+    const auto& m = decoder::qwen_text_model;
+    check_fields(config,
+                 {
+                     {"architectures", json::Array{std::string(M::architecture)}},
+                     {"model_type", std::string(M::model_type)},
+                     {"tie_word_embeddings", false},
+                 },
+                 path, "");
+    const auto& text = require_object(config, "text_config", path);
+    json::Array layers;
+    layers.reserve(m.layer_count);
+    for (int i = 0; i < m.layer_count; ++i)
+        layers.emplace_back(m.is_full_attention(i) ? "full_attention" : "linear_attention");
+    check_fields(text,
+                 {
+                     {"model_type", std::string(M::text_model_type)},
+                     {"dtype", "bfloat16"},
+                     {"hidden_act", "silu"},
+                     {"hidden_size", m.hidden_size},
+                     {"intermediate_size", m.intermediate_size},
+                     {"vocab_size", m.vocab_size},
+                     {"tie_word_embeddings", false},
+                     {"num_hidden_layers", m.layer_count},
+                     {"full_attention_interval", m.full_attention_interval},
+                     {"layer_types", std::move(layers)},
+                     {"rms_norm_eps", 1e-6},
+                     {"num_attention_heads", M::query_heads},
+                     {"num_key_value_heads", M::kv_heads},
+                     {"head_dim", M::attention_head_dim},
+                     {"attention_bias", false},
+                     {"attention_dropout", 0.0},
+                     {"attn_output_gate", true},
+                     {"linear_conv_kernel_dim", M::gdn_conv_kernel_dim},
+                     {"linear_key_head_dim", M::gdn_head_dim},
+                     {"linear_value_head_dim", M::gdn_head_dim},
+                     {"linear_num_key_heads", M::gdn_key_heads},
+                     {"linear_num_value_heads", M::gdn_value_heads},
+                     {"output_gate_type", "swish"},
+                     {"mamba_ssm_dtype", "float32"},
+                     {"max_position_embeddings", M::max_position_embeddings},
+                     {"partial_rotary_factor", 0.25},
+                 },
+                 path, "text_config.");
+    check_fields(require_object(text, "rope_parameters", path),
+                 {
+                     {"rope_type", "default"},
+                     {"rope_theta", 10000000},
+                     {"partial_rotary_factor", 0.25},
+                     {"mrope_interleaved", true},
+                     {"mrope_section", json::Array{11, 11, 10}},
+                 },
+                 path, "text_config.rope_parameters.");
+    check_fields(
+        require_object(config, "quantization_config", path),
+        {
+            {"quant_method", "fp8"},
+            {"fmt", "e4m3"},
+            {"activation_scheme", "dynamic"},
+            {"weight_block_size", json::Array{M::fp8_weight_block_size, M::fp8_weight_block_size}},
+        },
+        path, "quantization_config.");
+    return m;
 }
 
 class Mapping {
   public:
-    explicit Mapping(const Path& path, std::size_t limit = max_mapping_bytes) {
-        struct FileDescriptor {
-            explicit FileDescriptor(int descriptor) : handle(descriptor) {
-            }
-            FileDescriptor(const FileDescriptor&) = delete;
-            FileDescriptor& operator=(const FileDescriptor&) = delete;
-            FileDescriptor(FileDescriptor&&) = delete;
-            FileDescriptor& operator=(FileDescriptor&&) = delete;
-
-            int handle;
-            ~FileDescriptor() {
-                if (handle >= 0) {
-                    close(handle);
-                }
-            }
-        };
-        const FileDescriptor file(
-            sglang_qwen_open_checkpoint_file(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        if (file.handle < 0) {
-            file_error(path, "open");
+    explicit Mapping(const Path& p, std::size_t limit = kMaxMap) {
+        const int fd =
+            sglang_qwen_open_checkpoint_file(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0)
+            syserr(p, "open");
+        struct stat st{};
+        if (fstat(fd, &st) < 0) {
+            close(fd);
+            syserr(p, "fstat");
         }
-        struct stat status{};
-        if (fstat(file.handle, &status) < 0) {
-            file_error(path, "fstat");
+        if (!S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            static_cast<std::uint64_t>(st.st_size) > limit) {
+            close(fd);
+            bad(p, "invalid checkpoint file type or size");
         }
-        if (!S_ISREG(status.st_mode) || status.st_size <= 0 ||
-            static_cast<std::uint64_t>(status.st_size) > limit) {
-            invalid(path, "invalid checkpoint file type or size");
-        }
-        size = static_cast<std::size_t>(status.st_size);
-        address_ = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, file.handle, 0);
-        if (address_ == MAP_FAILED) {
-            file_error(path, "mmap");
-        }
+        size = static_cast<std::size_t>(st.st_size);
+        addr_ = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (addr_ == MAP_FAILED)
+            syserr(p, "mmap");
     }
-
     ~Mapping() {
-        munmap(address_, size);
+        munmap(addr_, size);
     }
-
     Mapping(const Mapping&) = delete;
     Mapping& operator=(const Mapping&) = delete;
     Mapping(Mapping&&) = delete;
     Mapping& operator=(Mapping&&) = delete;
-
     const std::byte* data() const {
-        return static_cast<const std::byte*>(address_);
+        return static_cast<const std::byte*>(addr_);
     }
     std::size_t size;
 
   private:
-    void* address_;
+    void* addr_;
 };
 
-json::Object parse_object(const Path& path, const std::byte* data, std::size_t size) {
+json::Object parse_obj(const Path& p, const std::byte* data, std::size_t n) {
     try {
-        auto value = json::parse({reinterpret_cast<const char*>(data), size},
-                                 {.float_range = json::FloatRange::allow_underflow_and_overflow});
-        if (auto* object = value.object()) {
-            return std::move(*object);
-        }
-    } catch (const json::ParseError& error) {
-        invalid(path, error.what());
+        auto v = json::parse({reinterpret_cast<const char*>(data), n},
+                             {.float_range = json::FloatRange::allow_underflow_and_overflow});
+        if (auto* o = v.object())
+            return std::move(*o);
+    } catch (const json::ParseError& e) {
+        bad(p, e.what());
     }
-    invalid(path, "expected a JSON object");
+    bad(p, "expected a JSON object");
 }
 
-json::Object read_json_file(const Path& path) {
-    const Mapping file(path, max_metadata_bytes);
-    return parse_object(path, file.data(), file.size);
+json::Object read_json(const Path& p) {
+    const Mapping f(p, kMaxMeta);
+    return parse_obj(p, f.data(), f.size);
 }
 
-using TensorNames = std::set<std::string, std::less<>>;
-using ShardIndex = std::map<std::string, TensorNames>;
-using TensorMap = std::map<std::string, HostTensorView, std::less<>>;
-
-bool valid_shard_name(std::string_view name) {
-    constexpr std::string_view extension = ".safetensors";
-    return name.size() > extension.size() &&
-           name.substr(name.size() - extension.size()) == extension &&
-           name.find_first_not_of(
-               "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") ==
-               std::string_view::npos;
-}
-
-ShardIndex read_index(const Path& path) {
-    const auto index = read_json_file(path);
-    const auto* weight_map = json::get(index, "weight_map");
-    const auto* weights = weight_map != nullptr ? weight_map->object() : nullptr;
-    if (weights == nullptr) {
-        invalid(path, "expected a JSON object at weight_map");
-    }
-    if (weights->empty()) {
-        invalid(path, "empty weight_map");
-    }
-    ShardIndex shards;
-    for (const auto& [name, value] : *weights) {
-        const auto shard = value.string();
-        if (name.empty() || name.find('\0') != std::string::npos || name == "__metadata__" ||
-            !shard || !valid_shard_name(*shard)) {
-            invalid(path, "invalid weight_map entry for " + name);
-        }
-        shards[std::string(*shard)].insert(name);
+auto read_index(const Path& p) {
+    const auto idx = read_json(p);
+    const auto& ws = require_object(idx, "weight_map", p);
+    if (ws.empty())
+        bad(p, "empty weight_map");
+    std::map<std::string, TensorNames> shards;
+    constexpr std::string_view kExt = ".safetensors";
+    constexpr std::string_view kChars =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+    for (const auto& [name, val] : ws) {
+        const auto s = val.string();
+        if (name.empty() || name.find('\0') != std::string::npos || name == "__metadata__" || !s ||
+            s->size() <= kExt.size() || !s->ends_with(kExt) ||
+            s->find_first_not_of(kChars) != std::string_view::npos)
+            bad(p, "invalid weight_map entry for " + name);
+        shards[std::string(*s)].insert(name);
     }
     return shards;
 }
 
-struct TensorType {
-    TensorDtype dtype;
-    std::uint64_t width;
-};
-
-TensorType tensor_type(const json::Object& spec, const Path& path, const std::string& name) {
-    const auto dtype = json::get_string(spec, "dtype");
-    if (dtype == "BF16") {
-        return {TensorDtype::BF16, 2};
-    }
-    if (dtype == "F8_E4M3") {
-        return {TensorDtype::F8_E4M3, 1};
-    }
-    invalid(path, "unsupported dtype for " + name);
-}
-
-std::vector<std::uint64_t> tensor_shape(const json::Object& spec, const Path& path,
-                                        const std::string& name) {
-    const auto* field = json::get(spec, "shape");
-    const auto* dimensions = field != nullptr ? field->array() : nullptr;
-    if (dimensions == nullptr) {
-        invalid(path, "missing or invalid shape for " + name);
-    }
+std::vector<std::uint64_t> parse_shape(const Path& p, const std::string& name,
+                                       const json::Object& spec) {
+    const auto* sf = json::get(spec, "shape");
+    const auto* dims = sf != nullptr ? sf->array() : nullptr;
+    if (dims == nullptr)
+        bad(p, "missing or invalid shape for " + name);
     std::vector<std::uint64_t> shape;
-    shape.reserve(dimensions->size());
-    for (const auto& entry : *dimensions) {
-        const auto dimension = entry.unsigned_integer();
-        if (!dimension) {
-            invalid(path, "invalid dimension for " + name);
-        }
-        shape.push_back(*dimension);
+    shape.reserve(dims->size());
+    for (const auto& e : *dims) {
+        const auto d = e.unsigned_integer();
+        if (!d)
+            bad(p, "invalid dimension for " + name);
+        shape.push_back(*d);
     }
     return shape;
 }
 
-struct ByteRange {
-    std::uint64_t begin;
-    std::uint64_t end;
-};
-
-ByteRange tensor_range(const json::Object& spec, std::uint64_t payload_size, const Path& path,
-                       const std::string& name) {
-    const auto* field = json::get(spec, "data_offsets");
-    const auto* offsets = field != nullptr ? field->array() : nullptr;
-    if (offsets == nullptr || offsets->size() != 2) {
-        invalid(path, "invalid data_offsets for " + name);
-    }
-    const auto begin = (*offsets)[0].unsigned_integer();
-    const auto end = (*offsets)[1].unsigned_integer();
-    if (!begin || !end || *end < *begin || *end > payload_size) {
-        invalid(path, "data_offsets out of bounds for " + name);
-    }
-    return {*begin, *end};
-}
-
-void check_tensor_size(const std::vector<std::uint64_t>& shape, TensorType type,
-                       std::uint64_t available, const Path& path, const std::string& name) {
-    std::uint64_t bytes = 0;
+std::pair<std::uint64_t, std::uint64_t> parse_tensor_entry(const Path& p, const std::string& name,
+                                                           const json::Value& val,
+                                                           const std::byte* payload,
+                                                           std::size_t psz, TensorMap& tensors) {
+    const auto* spec = val.object();
+    if (spec == nullptr)
+        bad(p, "invalid tensor metadata for " + name);
+    const auto dt = json::get_string(*spec, "dtype");
+    const bool fp8 = dt == "F8_E4M3";
+    if (!fp8 && dt != "BF16")
+        bad(p, "unsupported dtype for " + name);
+    auto shape = parse_shape(p, name, *spec);
+    const auto* of = json::get(*spec, "data_offsets");
+    const auto* offs = of != nullptr ? of->array() : nullptr;
+    if (offs == nullptr || offs->size() != 2)
+        bad(p, "invalid data_offsets for " + name);
+    const auto b = (*offs)[0].unsigned_integer();
+    const auto e = (*offs)[1].unsigned_integer();
+    if (!b || !e || *e < *b || *e > psz)
+        bad(p, "data_offsets out of bounds for " + name);
+    const std::uint64_t avail = *e - *b;
+    std::uint64_t need = 0;
     if (std::find(shape.begin(), shape.end(), 0) == shape.end()) {
-        bytes = type.width;
-        for (const auto dimension : shape) {
-            if (dimension > available / bytes) {
-                invalid(path, "shape and dtype exceed the byte range for " + name);
-            }
-            bytes *= dimension;
+        need = fp8 ? 1 : 2;
+        for (const auto d : shape) {
+            if (d > avail / need)
+                bad(p, "shape and dtype exceed the byte range for " + name);
+            need *= d;
         }
     }
-    if (bytes != available) {
-        invalid(path, "shape and dtype do not match the byte range for " + name);
-    }
+    if (need != avail)
+        bad(p, "shape and dtype do not match the byte range for " + name);
+    const HostTensorView view{
+        fp8 ? TensorDtype::F8_E4M3 : TensorDtype::BF16,
+        std::move(shape),
+        payload + *b,
+        static_cast<std::size_t>(avail),
+    };
+    if (!tensors.emplace(name, view).second)
+        bad(p, "duplicate tensor name: " + name);
+    return {*b, *e};
 }
 
-std::size_t shard_header_size(const Mapping& file, const Path& path) {
-    if (file.size <= shard_prefix_bytes) {
-        invalid(path, "missing safetensors header");
-    }
-    std::uint64_t size = 0;
-    for (std::size_t byte = 0; byte < shard_prefix_bytes; ++byte) {
-        size |= std::to_integer<std::uint64_t>(file.data()[byte]) << (8 * byte);
-    }
-    if (size == 0 || size > max_metadata_bytes || size > file.size - shard_prefix_bytes ||
-        file.data()[shard_prefix_bytes] != std::byte{'{'}) {
-        invalid(path, "invalid safetensors header size or prefix");
-    }
-    return static_cast<std::size_t>(size);
-}
-
-void validate_shard_metadata(const json::Value& value, const Path& path) {
-    const auto* metadata = value.object();
-    if (metadata == nullptr) {
-        invalid(path, "invalid __metadata__ object");
-    }
-    for (const auto& entry : *metadata) {
-        if (!entry.second.string()) {
-            invalid(path, "non-string value in __metadata__");
-        }
-    }
-}
-
-void validate_coverage(std::vector<ByteRange>& ranges, std::uint64_t payload_size,
-                       const Path& path) {
-    std::sort(ranges.begin(), ranges.end(), [](const ByteRange& left, const ByteRange& right) {
-        return left.begin != right.begin ? left.begin < right.begin : left.end < right.end;
-    });
-    std::uint64_t cursor = 0;
-    for (const auto& range : ranges) {
-        if (range.begin != cursor) {
-            invalid(path, "tensor byte ranges overlap or leave a gap");
-        }
-        cursor = range.end;
-    }
-    if (cursor != payload_size) {
-        invalid(path, "tensor byte ranges do not reach the end of the payload");
-    }
-}
-
-void load_shard(const Path& path, const Mapping& file, TensorNames& missing, TensorMap& tensors) {
-    const auto header_size = shard_header_size(file, path);
-    const auto payload_offset = shard_prefix_bytes + header_size;
-    const auto payload_size = file.size - payload_offset;
-    const auto header = parse_object(path, file.data() + shard_prefix_bytes, header_size);
-    std::vector<ByteRange> ranges;
+void load_shard(const Path& p, const Mapping& f, TensorNames& missing, TensorMap& tensors) {
+    if (f.size <= kPrefix)
+        bad(p, "missing safetensors header");
+    std::uint64_t hsz = 0;
+    for (std::size_t i = 0; i < kPrefix; ++i)
+        hsz |= std::to_integer<std::uint64_t>(f.data()[i]) << (8 * i);
+    if (hsz == 0 || hsz > kMaxMeta || hsz > f.size - kPrefix || f.data()[kPrefix] != std::byte{'{'})
+        bad(p, "invalid safetensors header size or prefix");
+    const std::size_t off = kPrefix + static_cast<std::size_t>(hsz);
+    const std::size_t psz = f.size - off;
+    const auto hdr = parse_obj(p, f.data() + kPrefix, static_cast<std::size_t>(hsz));
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     ranges.reserve(missing.size());
-
-    for (const auto& [name, value] : header) {
+    for (const auto& [name, val] : hdr) {
         if (name == "__metadata__") {
-            validate_shard_metadata(value, path);
+            const auto* m = val.object();
+            if (m == nullptr || std::any_of(m->begin(), m->end(),
+                                            [](const auto& kv) { return !kv.second.string(); }))
+                bad(p, "invalid __metadata__ object");
             continue;
         }
-        const auto expected = missing.find(name);
-        if (expected == missing.end()) {
-            invalid(path, "tensor is not indexed to this shard: " + name);
-        }
-        const auto* spec = value.object();
-        if (spec == nullptr) {
-            invalid(path, "invalid tensor metadata for " + name);
-        }
-        const auto type = tensor_type(*spec, path, name);
-        auto shape = tensor_shape(*spec, path, name);
-        const auto range = tensor_range(*spec, payload_size, path, name);
-        const auto bytes = range.end - range.begin;
-        check_tensor_size(shape, type, bytes, path, name);
-        ranges.push_back(range);
-        const auto* data = file.data() + payload_offset + range.begin;
-        if (!tensors
-                 .emplace(*expected,
-                          HostTensorView{
-                              type.dtype,
-                              std::move(shape),
-                              data,
-                              static_cast<std::size_t>(bytes),
-                          })
-                 .second) {
-            invalid(path, "duplicate tensor name: " + name);
-        }
-        missing.erase(expected);
+        const auto exp = missing.find(name);
+        if (exp == missing.end())
+            bad(p, "tensor is not indexed to this shard: " + name);
+        ranges.push_back(parse_tensor_entry(p, *exp, val, f.data() + off, psz, tensors));
+        missing.erase(exp);
     }
-    if (!missing.empty()) {
-        invalid(path, "indexed tensor missing from shard: " + *missing.begin());
+    if (!missing.empty())
+        bad(p, "indexed tensor missing from shard: " + *missing.begin());
+    std::sort(ranges.begin(), ranges.end());
+    std::uint64_t cur = 0;
+    for (const auto& [b, e] : ranges) {
+        if (b != cur)
+            bad(p, "tensor byte ranges overlap or leave a gap");
+        cur = e;
     }
-    validate_coverage(ranges, payload_size, path);
+    if (cur != psz)
+        bad(p, "tensor byte ranges do not reach the end of the payload");
 }
-
 }
 
 struct Checkpoint::Storage {
-    explicit Storage(const decoder::QwenTextModel& model) : model(&model) {
+    explicit Storage(const decoder::QwenTextModel& m) : model(&m) {
     }
-
     const decoder::QwenTextModel* model;
     Path config;
     std::list<Mapping> shards;
     TensorMap tensors;
 };
 
-Checkpoint::Checkpoint(const std::filesystem::path& directory) {
-    const auto config = directory / "config.json";
-    const auto& model = decoder::validate_qwen_text_config(read_json_file(config), config);
-    auto index = read_index(directory / "model.safetensors.index.json");
-    auto storage = std::make_unique<Storage>(model);
-    storage->config = std::filesystem::absolute(config);
-    for (auto& [shard, missing] : index) {
-        const auto path = directory / shard;
-        const auto& file = storage->shards.emplace_back(path);
-        load_shard(path, file, missing, storage->tensors);
+Checkpoint::Checkpoint(const std::filesystem::path& dir) {
+    const auto cfg = dir / "config.json";
+    const auto& model = validate_text_config(read_json(cfg), cfg);
+    auto idx = read_index(dir / "model.safetensors.index.json");
+    auto s = std::make_unique<Storage>(model);
+    s->config = std::filesystem::absolute(cfg);
+    for (auto& [shard, missing] : idx) {
+        const auto p = dir / shard;
+        load_shard(p, s->shards.emplace_back(p), missing, s->tensors);
     }
-    storage_ = std::move(storage);
+    storage_ = std::move(s);
 }
 
 Checkpoint::~Checkpoint() = default;
@@ -344,38 +365,46 @@ const decoder::QwenTextModel& Checkpoint::text_model() const {
 }
 
 const HostTensorView& Checkpoint::tensor(std::string_view name) const {
-    const auto tensor = storage_->tensors.find(name);
-    if (tensor == storage_->tensors.end()) {
+    const auto it = storage_->tensors.find(name);
+    if (it == storage_->tensors.end())
         throw std::runtime_error("missing checkpoint tensor: " + std::string(name));
-    }
-    return tensor->second;
+    return it->second;
 }
 
 const HostTensorView& Checkpoint::tensor(std::string_view name, TensorDtype dtype,
                                          std::initializer_list<std::uint64_t> shape) const {
-    const auto& view = tensor(name);
-    if (view.dtype != dtype ||
-        !std::equal(shape.begin(), shape.end(), view.shape.begin(), view.shape.end())) {
+    const auto& v = tensor(name);
+    if (v.dtype != dtype || !std::equal(shape.begin(), shape.end(), v.shape.begin(), v.shape.end()))
         throw std::runtime_error("unexpected checkpoint tensor dtype or shape: " +
                                  std::string(name));
-    }
-    return view;
+    return v;
 }
 
 void Checkpoint::validate_vision() const {
-    const auto& path = storage_->config;
-    decoder::validate_qwen_vision_config(read_json_file(path), path, text_model());
-    constexpr auto prefix = decoder::qwen_vision_tensor_prefix;
-    auto tensor = storage_->tensors.lower_bound(prefix);
-    int count = 0;
-    for (; tensor != storage_->tensors.end() &&
-           std::string_view(tensor->first).substr(0, prefix.size()) == prefix;
-         ++tensor) {
-        ++count;
-    }
-    if (count != decoder::qwen_vision_tensor_count) {
-        invalid(path, "expected 333 indexed vision tensors");
-    }
+    const auto& p = storage_->config;
+    check_fields(require_object(read_json(p), "vision_config", p),
+                 {
+                     {"model_type", std::string(decoder::QwenTextModel::model_type)},
+                     {"depth", 27},
+                     {"hidden_size", 1152},
+                     {"intermediate_size", 4304},
+                     {"out_hidden_size", text_model().hidden_size},
+                     {"num_heads", 16},
+                     {"num_position_embeddings", 2304},
+                     {"in_channels", 3},
+                     {"patch_size", 16},
+                     {"temporal_patch_size", 2},
+                     {"spatial_merge_size", 2},
+                     {"hidden_act", "gelu_pytorch_tanh"},
+                     {"deepstack_visual_indexes", json::Array{}},
+                 },
+                 p, "vision_config.", "vision");
+    int n = 0;
+    for (auto it = storage_->tensors.lower_bound(kVisionPrefix);
+         it != storage_->tensors.end() && std::string_view(it->first).starts_with(kVisionPrefix);
+         ++it)
+        ++n;
+    if (n != kVisionTensorCount)
+        bad(p, "expected 333 indexed vision tensors");
 }
-
 }

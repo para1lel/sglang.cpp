@@ -19,10 +19,8 @@
 namespace sglang {
 
 struct DecoderMedia;
-class MediaDecoderCheck;
 
 namespace decoder {
-struct CudaBackendPolicy;
 class TensorParallel;
 class PrefixCacheKeys;
 struct TpRuntimeInfo;
@@ -46,7 +44,6 @@ struct TpRuntimeInfo {
     int world_size = 0;
     Rank ranks[2]{};
 };
-
 }
 
 inline constexpr int decoder_max_mtp_steps = 4;
@@ -182,34 +179,18 @@ class Decoder {
     Decoder(Decoder&&) = delete;
     Decoder& operator=(Decoder&&) = delete;
 
-    DecoderResult generate(const std::vector<int>& prompt_token_ids,
-                           const DecoderOptions& options = DecoderOptions(),
-                           const DecoderCallbacks& callbacks = DecoderCallbacks()) const;
-    DecoderResult generate_multimodal(const std::vector<int>& template_token_ids,
-                                      const std::vector<DecoderMedia>& media,
-                                      const DecoderOptions& options = DecoderOptions(),
-                                      const DecoderCallbacks& callbacks = DecoderCallbacks()) const;
-    std::size_t model_device_allocation_bytes() const;
     std::string_view accelerator_name() const;
     std::optional<int> cuda_device_for_rank(int rank) const;
-    const decoder::CudaBackendPolicy& backend_policy() const;
-    bool uses_b200_operators() const;
     bool has_int8_draft_head() const;
     bool has_certified_vocab() const;
-    int paired_prefill_threshold() const;
+    static int paired_prefill_threshold();
     const decoder::TpRuntimeInfo* tensor_parallel_info() const;
     decoder::TpArCounters tp_ar_counters() const;
     void quiesce() const;
 
   private:
     friend class DecoderBatch;
-    friend class MediaDecoderCheck;
     friend struct DecoderModelAccess;
-    DecoderResult generate_multimodal_impl(const std::vector<int>& template_token_ids,
-                                           const std::vector<DecoderMedia>& media,
-                                           const DecoderOptions& options,
-                                           const DecoderCallbacks& callbacks,
-                                           const std::vector<int>* teacher) const;
     struct Model;
     struct TpRuntime;
     std::unique_ptr<Model> model_;
@@ -224,7 +205,5 @@ namespace decoder {
 inline constexpr int wmma_seed_min_prompt_tokens = 4096;
 inline constexpr int wmma_seed_min_rows = 64;
 inline constexpr int wmma_seed_max_rows = 128;
-
 }
-
 }

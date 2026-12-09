@@ -9,10 +9,6 @@
 
 namespace sglang {
 
-namespace decoder {
-class SerialOutput;
-}
-
 inline constexpr int decoder_batch_max_lanes = 32;
 inline constexpr int decoder_default_max_running_requests = 8;
 inline constexpr int decoder_batch_max_step_tokens = 32768;
@@ -105,7 +101,6 @@ struct DecoderPrefixCacheStats {
 
 class DecoderBatch {
   public:
-    explicit DecoderBatch(const Decoder& decoder);
     DecoderBatch(const Decoder& decoder, DecoderBatchOptions options);
     ~DecoderBatch();
     DecoderBatch(const DecoderBatch&) = delete;
@@ -113,20 +108,10 @@ class DecoderBatch {
     DecoderBatch(DecoderBatch&&) = delete;
     DecoderBatch& operator=(DecoderBatch&&) = delete;
 
-    int admit(int slot, const std::vector<int>& prompt, const DecoderOptions& options);
     int admit(int slot, std::vector<int>&& prompt, const DecoderOptions& options);
-    int admit_multimodal(int slot, const std::vector<int>& prompt, const DecoderOptions& options,
-                         const std::vector<DecoderMedia>& media);
     int admit_multimodal(int slot, std::vector<int>&& prompt, const DecoderOptions& options,
                          const std::vector<DecoderMedia>& media);
     void cancel(int slot);
-
-    std::array<DecoderBatchStep, decoder_batch_max_lanes>
-    advance(const std::array<bool, decoder_batch_max_lanes>& selected);
-
-    std::array<DecoderBatchStep, decoder_batch_max_lanes>
-    advance_chunked(const std::array<bool, decoder_batch_max_lanes>& selected,
-                    DecoderBatchStepStats* stats = nullptr);
 
     std::array<DecoderBatchStep, decoder_batch_max_lanes>
     advance_chunked(const std::array<bool, decoder_batch_max_lanes>& selected,
@@ -138,16 +123,11 @@ class DecoderBatch {
     void reset_prefix_cache();
     bool available() const;
 
+    struct State;
+
   private:
-    friend class Decoder;
-    void generate_mtp(const std::vector<int>& prompt, const DecoderOptions& options,
-                      decoder::SerialOutput& output, DecoderResult& result,
-                      const std::vector<DecoderMedia>* media = nullptr);
     int admit_impl(int slot, std::vector<int>&& original, const DecoderOptions& requested,
                    const std::vector<DecoderMedia>* media);
-    struct TpDriver;
-    struct State;
     std::unique_ptr<State> state_;
 };
-
 }

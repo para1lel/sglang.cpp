@@ -19,10 +19,8 @@ template <class T, class U> constexpr T as(U x) noexcept {
 }
 constexpr i32 upper_begin(const AttentionLane& l) noexcept {
     const auto b = l.end - awin;
-    return !l.allow_upper_trim || !l.prefill || l.earliest_commit != l.end ||
-                   b <= std::max(l.begin, l.prefix_hit)
-               ? l.begin
-               : b;
+    return !l.allow_upper_trim || !l.prefill || l.earliest_commit != l.end || b <= l.begin ? l.begin
+                                                                                           : b;
 }
 AttentionWeights load_attention(const RankWeights& rank, i32 layer) {
     const auto p = "layers." + std::to_string(layer) + ".attn.";
@@ -219,8 +217,9 @@ void append_retained(AttentionPlan& up, const AttentionPlan& full,
                 up.retained_rows.push_back(r);
         };
         auto lane = orig;
-        if (suf != orig.begin && orig.prefix_hit > orig.begin)
-            lane.end = orig.prefix_hit, emit(lane);
+        const auto p_end = std::min(orig.prefix_hit, suf);
+        if (suf != orig.begin && p_end > orig.begin)
+            lane.end = p_end, emit(lane);
         lane = orig, lane.begin = suf;
         if (suf != orig.begin)
             lane.swa_floor = suf;

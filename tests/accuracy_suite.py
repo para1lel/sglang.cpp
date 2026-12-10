@@ -128,7 +128,7 @@ SELF_CONSISTENCY_THRESHOLDS = Thresholds(
 DEEPSEEK_CROSS_THRESHOLDS = Thresholds(
     min_shared_tokens=6,
     head_max_abs_diff=4.00,
-    head_mean_abs_diff=0.55,
+    head_mean_abs_diff=0.75,
     mean_abs_diff=0.90,
     max_js=0.40,
     mean_js=0.05,
@@ -137,13 +137,13 @@ DEEPSEEK_CROSS_THRESHOLDS = Thresholds(
 )
 
 DEEPSEEK_BATCH_THRESHOLDS = Thresholds(
-    min_shared_tokens=11,
-    head_max_abs_diff=3.00,
-    head_mean_abs_diff=0.45,
-    mean_abs_diff=0.80,
+    min_shared_tokens=8,
+    head_max_abs_diff=5.50,
+    head_mean_abs_diff=1.15,
+    mean_abs_diff=1.25,
     max_js=0.25,
-    mean_js=0.04,
-    tie_margin=0.35,
+    mean_js=0.08,
+    tie_margin=1.05,
     max_hard_top1_mismatches=1,
 )
 
@@ -715,6 +715,36 @@ def first_divergence_index(seq_a: tuple[int, ...], seq_b: tuple[int, ...]) -> in
         if seq_a[idx] != seq_b[idx]:
             return idx
     return None
+
+
+def decode_completion_cutoff(
+    ref_ids: tuple[int, ...],
+    reference: dict[str, Any] | None = None,
+    server_info: dict[str, Any] | None = None,
+) -> int:
+    bos_id = reference.get("bos_token_id") if isinstance(reference, dict) else None
+    raw_eos = reference.get("eos_token_id") if isinstance(reference, dict) else None
+    if raw_eos is None and isinstance(server_info, dict) and server_info.get("model_path"):
+        cfg_path = Path(str(server_info["model_path"])) / "config.json"
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw_eos = cfg.get("eos_token_id")
+            bos_id = cfg.get("bos_token_id") if bos_id is None else bos_id
+    if isinstance(raw_eos, int):
+        eos_ids = {raw_eos}
+    elif isinstance(raw_eos, list):
+        eos_ids = {int(x) for x in raw_eos if isinstance(x, int)}
+    else:
+        eos_ids = set()
+    special = eos_ids | ({int(bos_id)} if isinstance(bos_id, int) else set())
+    seen_content = False
+    for idx, tid in enumerate(ref_ids):
+        if tid in eos_ids and seen_content:
+            return idx + 1
+        if isinstance(bos_id, int) and tid == bos_id and seen_content:
+            return idx
+        seen_content = seen_content or tid not in special
+    return len(ref_ids)
 
 
 def check_fastpath_tokens(

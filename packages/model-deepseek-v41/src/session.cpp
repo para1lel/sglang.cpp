@@ -629,8 +629,11 @@ struct SessionState {
     static bool should_trim(const std::array<RankWave, kRanks>& waves, int dp) {
         for (int r = 0; r < dp; ++r) {
             i32 rows = 0;
-            for (const auto& l : waves[r].lanes)
+            for (const auto& l : waves[r].lanes) {
+                if (l.plan->phase == kPre && l.end > 512)
+                    return true;
                 rows += l.end - l.plan->begin;
+            }
             if (rows > 512)
                 return true;
         }
@@ -649,8 +652,8 @@ struct SessionState {
             const auto& r = *l.request;
             const auto& o = r.options;
             const bool pre = p.phase == kPre;
-            const bool up = r.images.empty() && !r.score_prompt() && o.top_logits == 0 &&
-                            o.generated_top_logprobs < 0 && r.labels.empty();
+            const bool up =
+                r.images.empty() && !r.score_prompt() && o.top_logits == 0 && r.labels.empty();
             const i32 rb = l.media->restore_slot < 0
                                ? p.replay_begin
                                : std::max(0, p.replay_begin - (attention_window - 1));

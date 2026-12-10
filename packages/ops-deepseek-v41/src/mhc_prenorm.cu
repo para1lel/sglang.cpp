@@ -117,10 +117,10 @@ __device__ __forceinline__ void load_shifted_post(MhcPrenormBatch b, const bf16*
         return;
     }
     const int col = (pos.slice * kSlice) + coff;
-    const auto* res = as<const bf16*>(b.residual) + as<ptrdiff_t>(pos.row * kResW) + col;
-    const auto* out = branch + as<ptrdiff_t>(pos.row * hidden_width) + col;
-    const auto* mix = b.previous + as<ptrdiff_t>(pos.row * hc_coefficients);
-    auto* next = post + as<ptrdiff_t>(pos.row * kResW) + col;
+    const auto* res = as<const bf16*>(b.residual) + (as<ptrdiff_t>(pos.row) * kResW) + col;
+    const auto* out = branch + (as<ptrdiff_t>(pos.row) * hidden_width) + col;
+    const auto* mix = b.previous + (as<ptrdiff_t>(pos.row) * hc_coefficients);
+    auto* next = post + (as<ptrdiff_t>(pos.row) * kResW) + col;
     float2 vals[hc_streams][4];
 #pragma unroll
     for (int s = 0; s < hc_streams; ++s) {
@@ -282,8 +282,8 @@ __device__ __forceinline__ void shifted_proj(MhcPrenormBatch b, const uint4* pk,
         for (int i = t; i < kG * hc_streams * kChunks; i += kThreads) {
             const int tok = i / (hc_streams * kChunks);
             const int wd = (i % (hc_streams * kChunks)) * 8;
-            const auto* src = res + as<ptrdiff_t>(min(first + tok, b.rows - 1) * kResW) +
-                              as<ptrdiff_t>((wd / kSlice) * hidden_width) + start + (wd % kSlice);
+            const auto* src = res + (as<ptrdiff_t>(min(first + tok, b.rows - 1)) * kResW) +
+                              (as<ptrdiff_t>(wd / kSlice) * hidden_width) + start + (wd % kSlice);
             *reinterpret_cast<uint4*>(tile[tok] + wd) = *reinterpret_cast<const uint4*>(src);
         }
     }
@@ -295,8 +295,8 @@ __device__ __forceinline__ void shifted_proj(MhcPrenormBatch b, const uint4* pk,
         const int row = first + g;
         if (row < b.rows)
             shifted_collapse(tile[g],
-                             CollapseCtx(b.previous + as<ptrdiff_t>(row * hc_coefficients),
-                                         col_in + as<ptrdiff_t>(g * kSlice), ck),
+                             CollapseCtx(b.previous + (as<ptrdiff_t>(row) * hc_coefficients),
+                                         col_in + (as<ptrdiff_t>(g) * kSlice), ck),
                              sq[g][ck]);
     }
     __syncthreads();
@@ -370,7 +370,7 @@ __global__ void
         invs[lane] = *cg::cluster_group::map_shared_rank(&inv0, lane);
     cg::cluster_group::sync();
     if (slice < kG && first + slice < b.rows && lane < 16) {
-        auto* mix = b.current + as<ptrdiff_t>((first + slice) * hc_coefficients);
+        auto* mix = b.current + (as<ptrdiff_t>(first + slice) * hc_coefficients);
         if (lane < 8) {
             const auto e = shifted_exp(-coeffs[lane]);
             const float sig = shifted_rcp(fminf(__fmaf_rn(e.x, e.y, 1.F), 0x1p126F));
@@ -399,13 +399,13 @@ __global__ void
             const auto p = __floats2bfloat162_rn((v.x * inv) * n2.x, (v.y * inv) * n2.y);
             ow[i] = *reinterpret_cast<const uint32_t*>(&p);
         }
-        *reinterpret_cast<uint4*>(as<bf16*>(b.input) + as<ptrdiff_t>((first + tok) * hidden_width) +
+        *reinterpret_cast<uint4*>(as<bf16*>(b.input) + (as<ptrdiff_t>(first + tok) * hidden_width) +
                                   soff + col) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
     }
 }
 #undef SGLANG_RETAINED_CLUSTER
 bool ok_rows(int r) {
-    return r > 0 && r <= 384;
+    return r > 0;
 }
 struct Maximum {
     float val;

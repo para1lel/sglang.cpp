@@ -474,6 +474,7 @@ __device__ void project_tile(const CUtensorMap* am, const CUtensorMap* wm, Opera
     if (threadIdx.x < kWarp)
         cuda::ptx::tcgen05_alloc(cuda::ptx::cta_group_1, &pl.tmem, tcols),
             cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
+    __syncthreads();
     bool phase = false;
     const int sw = w.cols / Slices;
     const int beg = slice * sw;

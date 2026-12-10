@@ -1,3 +1,4 @@
+#include "sglang/model_deepseek_v41/detail/ops_client.h"
 #include "sglang/model_deepseek_v41/detail/target_state.h"
 #include <algorithm>
 #include <cstring>
@@ -40,7 +41,7 @@ template <class... B> sz total_bytes(const B&... b) noexcept {
 bool target_can_fuse_ffn_post(TargetFfnFuseCtx c) noexcept {
     const i32 nxt = c.layer + 1;
     return nxt < kLayers && nxt != 1 && nxt != 14 && (!c.has_draft || nxt < kTap0) &&
-           (c.pad || nxt != kUpper) && c.rows > 0 && c.rows <= 384;
+           (c.pad || nxt != kUpper) && ops_deepseek_v41().mhc.mhc_shifted_supported(c.rows) != 0;
 }
 sz TargetWork::bytes() const noexcept {
     return total_bytes(tok_hist, res, in, out, amix, fmix, mhc_dots, taps[0], taps[1], taps[2]);

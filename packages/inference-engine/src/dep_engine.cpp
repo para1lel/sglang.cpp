@@ -138,9 +138,7 @@ using DepTicket = std::vector<std::shared_ptr<DepJob>>;
 struct DepRank {
     static constexpr int kPart = SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 / SGLANG_MODEL_DEP_CAPTURES_V2;
     static constexpr int kRoots = SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 + kPart;
-    DepRank() : cache(0) {
-    }
-    explicit DepRank(int cap) : cache(cap) {
+    explicit DepRank(int cap = 0) : cache(cap) {
     }
     int active() const {
         return static_cast<int>(
@@ -339,7 +337,7 @@ struct DepEngine final : EngineService {
             }
         if (j.in.data_parallel_rank >= 0)
             return j.in.data_parallel_rank;
-        int aff = 0;
+        int aff = static_cast<int>(j.seq % static_cast<U64>(dp_ranks));
         if (!sid.empty()) {
             U64 h = 14695981039346656037ULL;
             for (const unsigned char b : sid)
@@ -360,16 +358,16 @@ struct DepEngine final : EngineService {
                 if (c)
                     out += std::max(0, c->pend - c->pos) + opt.dep.mtp_steps + 1;
             const U64 pre = j.pre_rows(h.pages * kPT, opt);
-            const U64 score = out + pre + (U64{8192} * load);
-            const Sc sc{
-                cur.q.size() >= static_cast<Sz>(opt.dep_max_waiting),
-                ipg - h.pages + h.unpinned > pg.capacity - pg.pinned_pages,
-                score,
-                load,
-                out,
-                (r + dp_ranks - aff) % dp_ranks,
-                r,
-            };
+            const auto cap_l = static_cast<Sz>(opt.dep.max_lanes);
+            const U64 over = load >= cap_l ? U64{32768} * (load - cap_l + 1) : U64{0};
+            const U64 score = (U64{4} * pre) + out + (U64{2048} * load) + over;
+            const Sc sc{cur.q.size() >= static_cast<Sz>(opt.dep_max_waiting),
+                        ipg - h.pages + h.unpinned > pg.capacity - pg.pinned_pages,
+                        score,
+                        load,
+                        out,
+                        (r + dp_ranks - aff) % dp_ranks,
+                        r};
             if (!best || sc < *best)
                 best = sc, pick = r;
         }
@@ -464,8 +462,10 @@ struct DepEngine final : EngineService {
                     rk.cnt.max_active_observed = std::max(rk.cnt.max_active_observed, rk.active());
         }
     }
-    int prefill_cap(bool any_decode) const noexcept {
-        return std::min(opt.dep.max_target_rows, any_decode ? 2048 : 8192);
+    int prefill_cap(bool any_decode, int pre_ranks) const noexcept {
+        static constexpr std::array<int, 5> kCaps{2048, 2048, 3072, 4096, 6144};
+        const int idx = dp_ranks == 1 ? 0 : std::clamp(pre_ranks, 0, 4);
+        return std::min(opt.dep.max_target_rows, any_decode ? kCaps[static_cast<Sz>(idx)] : 8192);
     }
     void plan_prefill(int r, DepWave& w, int pre_cap) {
         if (w.rows[r] >= pre_cap)
@@ -476,23 +476,19 @@ struct DepEngine final : EngineService {
             if (j && j->has_room() && j->pos < j->pend)
                 *e++ = j.get();
         std::sort(pre.begin(), e, [pre_cap](const DepJob* x, const DepJob* y) {
-            const int rx = x->pend - x->pos;
-            const int ry = y->pend - y->pos;
-            const bool sx = rx <= pre_cap;
-            const bool sy = ry <= pre_cap;
-            if (sx != sy)
-                return sx;
-            if (sx && rx != ry)
-                return rx < ry;
-            return x->seq < y->seq;
+            const auto key = [pre_cap](const DepJob* j) {
+                const int rem = j->pend - j->pos;
+                return std::tuple{rem > pre_cap, rem <= pre_cap ? rem : 0, j->seq};
+            };
+            return key(x) < key(y);
         });
         for (const auto* it = pre.cbegin(); it != e && w.rows[r] < pre_cap; ++it)
             w.add(r, **it, SGLANG_MODEL_DEP_PHASE_PREFILL,
                   std::min((*it)->pend, (*it)->pos + pre_cap - w.rows[r]));
     }
     struct PlanMode {
-        bool any_decode;
-        bool skip_prefill;
+        bool any_decode, skip_prefill;
+        int pre_ranks;
     };
     void plan(int r, DepWave& w, PlanMode mode) {
         auto& rk = ranks[r];
@@ -518,7 +514,7 @@ struct DepEngine final : EngineService {
                 w.rows[r] += d;
         }
         if (!mode.skip_prefill)
-            plan_prefill(r, w, prefill_cap(mode.any_decode));
+            plan_prefill(r, w, prefill_cap(mode.any_decode, mode.pre_ranks));
     }
     void publish_commit(DepRank& rk, DepJob& j, const DepStep& res) const {
         if (j.rooted)
@@ -673,48 +669,57 @@ struct DepEngine final : EngineService {
                 n += static_cast<int>(j && j->has_room() && j->pos >= j->pend);
         return n;
     }
-    bool has_short_prefill() const noexcept {
-        for (const auto& rk : ranks)
-            for (const auto& j : rk.lanes)
-                if (j && j->has_room() && j->pos < j->pend && j->pend - j->pos <= 2048)
-                    return true;
-        return false;
-    }
-    int ready_prefill_ranks() const noexcept {
+    std::pair<int, bool> prefill_ready_state() const noexcept {
         int n = 0;
-        for (const auto& rk : ranks)
+        bool has_short = false;
+        for (const auto& rk : ranks) {
+            bool any = false;
             for (const auto& j : rk.lanes)
-                if (j && j->has_room() && j->pos < j->pend) {
-                    ++n;
-                    break;
-                }
-        return n;
+                if (j && j->has_room() && j->pos < j->pend)
+                    any = true, has_short |= (j->pend - j->pos <= 2048);
+            n += static_cast<int>(any);
+        }
+        return {n, has_short};
     }
-    static int planned_prefill_ranks(const DepWave& w) noexcept {
+    static std::pair<int, int> planned_prefill_stats(const DepWave& w) noexcept {
         int n = 0;
-        for (int r = 0; r < w.rank_count; ++r)
+        int mx = 0;
+        for (int r = 0; r < w.rank_count; ++r) {
+            int pr = 0;
             for (Sz i = 0; i < w.plans[r].lane_count; ++i)
-                if (w.lanes[r][i].phase == SGLANG_MODEL_DEP_PHASE_PREFILL) {
-                    ++n;
-                    break;
-                }
-        return n;
+                pr += w.lanes[r][i].phase == SGLANG_MODEL_DEP_PHASE_PREFILL
+                          ? w.lanes[r][i].end - w.lanes[r][i].begin
+                          : 0;
+            if (pr > 0)
+                ++n, mx = std::max(mx, pr);
+        }
+        return {n, mx};
     }
     struct DebtInput {
-        int debt;
-        int dec_lanes;
-        int pre_ranks;
+        int debt, dec_lanes, pre_ranks, max_pre_rows;
     };
     static int next_decode_debt(DebtInput d) noexcept {
-        if (d.dec_lanes == 0)
+        if (d.dec_lanes == 0 || d.pre_ranks >= 4)
             return 0;
         if (d.pre_ranks == 1)
-            return d.dec_lanes >= 24 ? 2 : 1;
+            return d.max_pre_rows > 1024 && d.dec_lanes >= 16 ? 2 : 1;
         if (d.pre_ranks == 2)
-            return 1;
-        if (d.pre_ranks >= 3)
-            return 0;
-        return d.debt > 0 ? d.debt - 1 : 0;
+            return d.dec_lanes >= 32 ? 2 : 1;
+        return d.pre_ranks == 3 ? static_cast<int>(d.dec_lanes >= 24) : std::max(0, d.debt - 1);
+    }
+    bool decide_skip_prefill(int dec_lanes, int ready_pre, bool has_short, int& debt,
+                             int& hold) const noexcept {
+        if (dp_ranks <= 1)
+            return debt = 0, hold = 0, false;
+        if (ready_pre >= 3)
+            debt = 0, hold = 0;
+        else if (debt > 1 && has_short)
+            debt = 1;
+        if (dec_lanes > 0 && debt > 0)
+            return true;
+        const bool do_hold = dec_lanes >= 12 && ready_pre == 1 && hold == 0 && !has_short;
+        hold = static_cast<int>(do_hold);
+        return do_hold;
     }
     void run() {
         try {
@@ -727,6 +732,7 @@ struct DepEngine final : EngineService {
                 ranks.emplace_back(cap);
             started = true, cv.notify_all();
             int decode_debt = 0;
+            int pre_hold = 0;
             for (;;) {
                 sweep_cancelled(m);
                 if (closing)
@@ -735,25 +741,20 @@ struct DepEngine final : EngineService {
                     admit(m, r);
                 DepWave w(dp_ranks);
                 const int dec_lanes = ready_decode_lanes();
-                const bool any_decode = dec_lanes > 0;
-                bool skip_prefill = false;
-                if (dp_ranks > 1) {
-                    if (ready_prefill_ranks() >= 3)
-                        decode_debt = 0;
-                    else if (decode_debt > 1 && has_short_prefill())
-                        decode_debt = 1;
-                    skip_prefill = any_decode && decode_debt > 0;
-                } else {
-                    decode_debt = 0;
-                }
+                const auto [ready_pre, has_short] =
+                    dp_ranks > 1 ? prefill_ready_state() : std::pair<int, bool>{0, false};
+                const bool skip_prefill =
+                    decide_skip_prefill(dec_lanes, ready_pre, has_short, decode_debt, pre_hold);
                 for (int r = 0; r < dp_ranks; ++r)
-                    plan_rank(m, r, w, {any_decode, skip_prefill});
+                    plan_rank(m, r, w, {dec_lanes > 0, skip_prefill, ready_pre});
                 if (w.width == 0 && skip_prefill)
                     for (int r = 0; r < dp_ranks; ++r)
-                        plan_rank(m, r, w, {any_decode, false});
-                if (dp_ranks > 1)
-                    decode_debt =
-                        next_decode_debt({decode_debt, dec_lanes, planned_prefill_ranks(w)});
+                        plan_rank(m, r, w, {dec_lanes > 0, false, ready_pre});
+                if (dp_ranks > 1) {
+                    const auto [ppr, pmx] = planned_prefill_stats(w);
+                    pre_hold = ppr > 0 ? 0 : pre_hold;
+                    decode_debt = next_decode_debt({decode_debt, dec_lanes, ppr, pmx});
+                }
                 if (w.width != 0) {
                     DepSteps res;
                     run_wave(lk, m, w, res);

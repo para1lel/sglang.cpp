@@ -527,11 +527,7 @@ class MegaMoeWorkspace::State {
             launch_ffn_gate(cap_r, {a.peer_topk_idx, a.peer_topk_w});
             check_cuda(cudaStreamWaitEvent(r.stream, buf.quant_done, 0));
         }
-        int est_active = capacity * parallel.dp;
-        if (local_only())
-            est_active = std::max(1, bucket);
-        else if (bucket <= 240)
-            est_active = std::max(bucket, 64) * parallel.dp;
+        const int est_active = local_only() ? std::max(1, bucket) : capacity * parallel.dp;
         launch_routed_rank<TopK>(rank, w, cap_r, peers, {true, -1}, false, est_active);
         if (!local_only())
             megamoe_detail::launch_p2p_barrier(peers, rank, a, false, -1, r.stream);

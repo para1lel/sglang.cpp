@@ -25,6 +25,7 @@ typedef struct SglangOpsDeepSeekIndexPlanV1 SglangOpsDeepSeekIndexPlanV1;
 typedef struct SglangOpsDeepSeekBf16ProjectionV1 SglangOpsDeepSeekBf16ProjectionV1;
 typedef struct SglangOpsDeepSeekWideProjV1 SglangOpsDeepSeekWideProjV1;
 typedef struct SglangOpsDeepSeekMhcShiftedV1 SglangOpsDeepSeekMhcShiftedV1;
+typedef struct SglangOpsDeepSeekArPeersV1 SglangOpsDeepSeekArPeersV1;
 typedef struct SglangOpsDeepSeekOrdinarySampleV1 SglangOpsDeepSeekOrdinarySampleV1;
 typedef struct SglangOpsDeepSeekOrdinarySamplingV1 SglangOpsDeepSeekOrdinarySamplingV1;
 typedef struct SglangOpsDeepSeekEngramHashColumnV1 SglangOpsDeepSeekEngramHashColumnV1;
@@ -60,6 +61,7 @@ typedef struct SglangOpsDeepSeekVerificationDrawsV1 SglangOpsDeepSeekVerificatio
 typedef struct SglangOpsDeepSeekVerificationRowV1 SglangOpsDeepSeekVerificationRowV1;
 typedef struct SglangOpsDeepSeekVerificationGeometryV1 SglangOpsDeepSeekVerificationGeometryV1;
 typedef struct SglangOpsDeepSeekDeviceVerificationV1 SglangOpsDeepSeekDeviceVerificationV1;
+typedef struct SglangOpsDeepSeekDraftHandoffV1 SglangOpsDeepSeekDraftHandoffV1;
 typedef struct SglangOpsDeepSeekVisionBoundsV1 SglangOpsDeepSeekVisionBoundsV1;
 typedef struct SglangOpsDeepSeekVocabShardsV1 SglangOpsDeepSeekVocabShardsV1;
 typedef struct SglangOpsDeepSeekLinearV1 SglangOpsDeepSeekLinearV1;
@@ -204,6 +206,12 @@ struct SglangOpsDeepSeekMhcShiftedV1 {
     const void* branch_out;
     void* post_out;
     int32_t rows;
+};
+struct SglangOpsDeepSeekArPeersV1 {
+    uint64_t uc_ptrs[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    void* flags[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t rank;
+    uint32_t buffer_size_bytes;
 };
 struct SglangOpsDeepSeekOrdinarySampleV1 {
     double uniform;
@@ -433,12 +441,14 @@ struct SglangOpsDeepSeekVerificationDrawsV1 {
     SglangOpsDeepSeekDraftVerificationV1 item;
     double uniform[SGLANG_OPS_DEEPSEEK_DRAFT_BLOCK_SIZE + 1];
     SglangOpsDeepSeekDraftRandomV1 random;
+    uint8_t greedy;
 };
 struct SglangOpsDeepSeekVerificationRowV1 {
     double target_mass;
     double proposal_inverse_mass;
     double prefix;
     uint8_t accepted;
+    int32_t greedy_token;
 };
 struct SglangOpsDeepSeekVerificationGeometryV1 {
     float* target_logits;
@@ -454,6 +464,15 @@ struct SglangOpsDeepSeekDeviceVerificationV1 {
     SglangOpsDeepSeekDraftVerificationResultV1* results;
     int32_t proposal_count;
     const SglangOpsDeepSeekVerificationGeometryV1* geometry;
+};
+struct SglangOpsDeepSeekDraftHandoffV1 {
+    const int32_t* anchors4;
+    const int32_t* draft_tokens;
+    void* dst_tok_hist[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    size_t hist_off;
+    int32_t lanes;
+    int32_t padded_rows;
+    int32_t num_dsts;
 };
 struct SglangOpsDeepSeekVisionBoundsV1 {
     const void* start;
@@ -573,6 +592,9 @@ struct SglangOpsDeepSeekMhcV1 {
     int32_t (*mhc_shifted_supported)(int32_t rows);
     cudaError_t (*mhc_launch_shifted)(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t with_post,
                                       cudaStream_t s);
+    int32_t (*mhc_ar_shifted_supported)(int32_t rows);
+    cudaError_t (*mhc_launch_ar_shifted)(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                         const SglangOpsDeepSeekArPeersV1* ar, cudaStream_t s);
 };
 struct SglangOpsDeepSeekSamplingEngramV1 {
     cudaError_t (*widen_target_scores)(const void* in, float* out, int32_t rows, cudaStream_t s);
@@ -654,8 +676,12 @@ struct SglangOpsDeepSeekDsparkV1 {
     cudaError_t (*draft_context_inputs_batch)(const SglangOpsDeepSeekDraftContextBatchV1* b,
                                               void* context, int32_t* pos, int64_t* sl,
                                               cudaStream_t s);
+    cudaError_t (*draft_context_inputs_batch_dev)(const SglangOpsDeepSeekDraftContextBatchV1* b_dev,
+                                                  int32_t bucket, void* context, int32_t* pos,
+                                                  int64_t* sl, cudaStream_t s);
     cudaError_t (*draft_verify_device)(const SglangOpsDeepSeekDeviceVerificationV1* w,
                                        int32_t count, cudaStream_t s);
+    cudaError_t (*draft_handoff_tokens)(const SglangOpsDeepSeekDraftHandoffV1* h, cudaStream_t s);
 };
 struct SglangOpsDeepSeekVisionV1 {
     cudaError_t (*cast_patches)(const float* in, void* out, int32_t n, cudaStream_t s);

@@ -35,9 +35,15 @@ static_assert(sizeof(DraftVerification) == sizeof(SglangOpsDeepSeekDraftVerifica
 static_assert(sizeof(DraftVerificationResult) ==
               sizeof(SglangOpsDeepSeekDraftVerificationResultV1));
 static_assert(sizeof(VerificationDraws) == sizeof(SglangOpsDeepSeekVerificationDrawsV1));
+static_assert(offsetof(VerificationDraws, greedy) ==
+              offsetof(SglangOpsDeepSeekVerificationDrawsV1, greedy));
 static_assert(sizeof(VerificationRow) == sizeof(SglangOpsDeepSeekVerificationRowV1));
 static_assert(offsetof(VerificationRow, accepted) ==
               offsetof(SglangOpsDeepSeekVerificationRowV1, accepted));
+static_assert(offsetof(VerificationRow, greedy_token) ==
+              offsetof(SglangOpsDeepSeekVerificationRowV1, greedy_token));
+static_assert(sizeof(DraftContextBatch) == sizeof(SglangOpsDeepSeekDraftContextBatchV1));
+static_assert(alignof(DraftContextBatch) == alignof(SglangOpsDeepSeekDraftContextBatchV1));
 static_assert(sizeof(VerificationGeometry) == sizeof(SglangOpsDeepSeekVerificationGeometryV1));
 SglangOpsDeepSeekMatrixV1 to_abi(Matrix m) noexcept {
     return {m.data, m.scales, m.rows, m.cols, static_cast<uint8_t>(m.format)};
@@ -453,6 +459,13 @@ cudaError_t draft_context_inputs_batch(const DraftContextBatch& b, void* context
         };
     return ops().dspark.draft_context_inputs_batch(&req, context, pos, sl, s);
 }
+cudaError_t draft_context_inputs_batch_dev(const DraftContextBatch* b_dev, int32_t bucket,
+                                           void* context, int32_t* pos, int64_t* sl,
+                                           cudaStream_t s) {
+    return ops().dspark.draft_context_inputs_batch_dev(
+        reinterpret_cast<const SglangOpsDeepSeekDraftContextBatchV1*>(b_dev), bucket, context, pos,
+        sl, s);
+}
 cudaError_t draft_verify_device(const DeviceVerification& w, int32_t count, cudaStream_t s) {
     const SglangOpsDeepSeekDeviceVerificationV1 req{
         w.target_logits,
@@ -465,6 +478,18 @@ cudaError_t draft_verify_device(const DeviceVerification& w, int32_t count, cuda
         reinterpret_cast<const SglangOpsDeepSeekVerificationGeometryV1*>(w.geometry),
     };
     return ops().dspark.draft_verify_device(&req, count, s);
+}
+cudaError_t draft_handoff_tokens(const DraftHandoff& h, cudaStream_t s) {
+    SglangOpsDeepSeekDraftHandoffV1 req{};
+    req.anchors4 = h.anchors4;
+    req.draft_tokens = h.draft_tokens;
+    for (int i = 0; i < dep_ranks; ++i)
+        req.dst_tok_hist[i] = h.dst_tok_hist[i];
+    req.hist_off = h.hist_off;
+    req.lanes = h.lanes;
+    req.padded_rows = h.padded_rows;
+    req.num_dsts = h.num_dsts;
+    return ops().dspark.draft_handoff_tokens(&req, s);
 }
 namespace megamoe_detail {
 GemmCache* create_gemm_cache() {

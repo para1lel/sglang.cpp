@@ -29,6 +29,11 @@ struct TpGraphExec {
     std::shared_ptr<std::remove_pointer_t<cudaGraphExec_t>> exec;
     int64_t ar_total = 0, ar_twoshot = 0;
 };
+struct TpCommitGraph {
+    std::shared_ptr<std::remove_pointer_t<cudaGraphExec_t>> exec;
+    int32_t rows = 0;
+    size_t gen = 0;
+};
 struct TpDecodeBucket {
     int32_t rows = 0;
     bool retained_decode = false;
@@ -79,7 +84,7 @@ struct TargetRankState {
     std::unique_ptr<DraftModel> draft;
     std::vector<TargetLayer> layers;
     DeviceBuffer img_rows, ret_idx, samp_in, samp_tok, samp_tile, s_idx, s_res, s_hid, s_mix,
-        s_bf16, s_bf16_shard, s_log;
+        s_bf16, s_bf16_shard, s_log, handoff_anc, tp_commit_dev;
     PinnedStaging tok_staging;
     std::shared_ptr<void> host_scores, fb_scores, host_samples;
     size_t host_cap = 0, score_count = 0, sample_count = 0;
@@ -111,12 +116,18 @@ struct TargetState {
     std::unique_ptr<Engram> engram;
     std::unique_ptr<MegaMoeWorkspace> mega_ffn;
     std::vector<TpDecodeBucket> tp_graphs;
+    std::vector<TpCommitGraph> tp_commit_graphs;
+    SglangGpuMnnvlHandlesV2 mnnvl{};
     TargetForwardPrep prep{};
+    void query_mnnvl_handles();
+    bool can_fuse_ar_mhc(int32_t n) const noexcept;
     void apply_engram(int32_t l) const;
     static FfnRank run_layer_attn(TargetRankState& r, TargetLayerSlot slot);
     bool try_launch_fused_graph(const TargetForwardPrep& p) const;
     void run_eager_layers(const TargetForwardPrep& p) const;
     void tp_allreduce(int32_t n, const SglangGpuCaptureV2* cap) const;
+    bool try_tp_ar_ffn_prep(int32_t l, int32_t n, const SglangGpuCaptureV2* cap) const;
+    bool try_tp_ar_attn_prep(int32_t l, int32_t n, const SglangGpuCaptureV2* cap) const;
     void enqueue_tp_body(int32_t n, bool ret, const SglangGpuCaptureV2* cap) const;
     TpGraphExec capture_tp_full(int32_t n, bool ret) const;
     void prepare_tp_graphs(int32_t max_rows, bool capture, bool ret_verify);
@@ -127,6 +138,12 @@ struct TargetState {
     float* launch_tp_logits(std::span<const int32_t> sel, std::span<const TargetScoreRange> ranges,
                             std::span<const OrdinarySample> ord, bool verify);
     void prepare_tp_attention(const TargetAttentionSpec& b, bool pure_graph);
+    bool can_device_handoff() const noexcept;
+    void
+    forward_from_draft(const std::array<DraftModel*, dep_ranks>& drafts,
+                       const std::array<std::span<const std::array<int32_t, 4>>, dep_ranks>& a);
+    bool try_tp_attn_commit_graph(std::span<const int32_t> ends,
+                                  cudaGraphExec_t extra_exec = nullptr);
 };
 constexpr std::array target_graph_widths{
     1, 2, 4, 6, 12, 18, 24, 36, 48, 72, 96, 120, 144, 192, 240, 288, 336, 384,

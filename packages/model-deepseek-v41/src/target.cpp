@@ -150,8 +150,15 @@ void TargetRankState::embed_tokens(i32 n, std::span<const ImageSlice> imgs) {
     }
     ck(mhc_expand(work.in.data(), work.res.data(), ptr<float>(work.fmix), n, kH, s));
     const auto& w = layers.front().attention;
-    mhc_mix_tf32(w, work.res.data(), ptr<float>(work.amix), ptr<float>(work.mhc_dots), n, s);
-    ck(rms_norm(work.in.data(), w.norm, work.in.data(), n, kH, kEps, s));
+    mhc_shifted(w, {
+                       work.res.data(),
+                       ptr<float>(work.fmix),
+                       ptr<float>(work.amix),
+                       work.in.data(),
+                       n,
+                       s,
+                       ptr<float>(work.mhc_dots),
+                   });
 }
 void TargetRankState::prepare_tokens(const TargetRankBatch& b, i32 pad, bool skip_embed) {
     const DeviceGuard g(dev);
@@ -413,7 +420,7 @@ float* TargetRankState::launch_logits(std::span<const i32> sel,
 sz TargetRankState::device_bytes() const noexcept {
     return attn.device_bytes() + work.bytes() + alt.bytes() + ffn.device_bytes() +
            total_bytes(img_rows, ret_idx, samp_in, samp_tok, samp_tile, s_idx, s_res, s_hid, s_mix,
-                       s_bf16, s_bf16_shard, s_log) +
+                       s_bf16, s_bf16_shard, s_log, handoff_anc) +
            (vision ? vision->device_bytes() : 0) + (draft ? draft->device_bytes() : 0);
 }
 void TargetState::apply_engram(i32 l) const {
@@ -526,6 +533,10 @@ TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok,
             drafts[r] = state_->ranks[r]->draft.get();
         DraftModel::bind_ffn(*state_->mega_ffn, drafts);
     }
+    state_->query_mnnvl_handles();
+    for (auto& r : state_->ranks)
+        if (r->draft)
+            r->draft->set_mnnvl(&state_->mnnvl);
 }
 void TargetModel::allocate_pages(i32 cap) {
     for (const auto& r : state_->ranks)
@@ -538,7 +549,8 @@ void TargetModel::reserve_workspace(i32 rows) {
         const int d = r->dev;
         auto* s = r->stream.get();
         r->select_work(false), r->reserve_compute(rows, {}), r->img_rows.reserve(d, n * 2),
-            r->ret_idx.reserve(d, n * 4), r->samp_in.reserve(d, sizeof(PinnedSamples::inputs)),
+            r->ret_idx.reserve(d, n * 4), r->handoff_anc.reserve(d, as<sz>(kLanes) * 16),
+            r->samp_in.reserve(d, sizeof(PinnedSamples::inputs)),
             r->samp_tok.reserve(d, sizeof(PinnedSamples::tokens)),
             r->samp_tile.reserve(d, ordinary_sampling_tile_bytes(kLanes)),
             r->vision = std::make_unique<VisionEncoder>(*r->rw), r->vision->reserve_workspace(),
@@ -573,6 +585,10 @@ void TargetModel::prepare_transport() {
     if (state_->gpu->comm->dep_exchange(state_->group, xfer.data(), kRanks, &err) != 0)
         throw std::runtime_error(err.message);
     if (state_->parallel.tp > 1) {
+        state_->query_mnnvl_handles();
+        for (auto& r : state_->ranks)
+            if (r->draft)
+                r->draft->set_mnnvl(&state_->mnnvl);
         for (const auto& s : state_->ranks) {
             const DeviceGuard g(s->dev);
             fill_async(s->work.out.data(), 0, kRow, s->stream.get());
@@ -720,28 +736,67 @@ std::span<const float> TargetModel::read_sample_logits(SampleLogitSlice slice) {
 }
 void TargetModel::commit(i32 rank, std::span<const i32> ends,
                          std::span<const TargetContext> contexts) {
-    const int b = state_->parallel.tp > 1 ? 0 : rank;
-    const int e = state_->parallel.tp > 1 ? kRanks : rank + 1;
-    for (int rk = b; rk < e; ++rk) {
-        auto& r = *state_->ranks[rk];
-        const DeviceGuard g(r.dev);
-        r.attn.commit(ends, r.stream.get());
-        if (!r.draft)
-            continue;
-        std::array<DraftContext, lane_limit> pending{};
-        sz count = 0;
-        for (const auto& c : contexts) {
-            if (c.count == 0)
-                continue;
-            const i32 skip = std::max(c.count - draft_window, 0);
-            const auto ret = r.attn.upper.retained_row(c.row + skip);
-            std::array<const void*, 3> views{};
-            for (sz t = 0; t < 3; ++t)
-                views[t] = r.work.taps[t].bytes() + (as<sz>(ret) * kRow);
-            pending[count++] = {views, c.lane, c.position + skip, c.count - skip};
+    if (state_->parallel.tp > 1) {
+        std::array<std::array<DraftContext, lane_limit>, kRanks> pending{};
+        std::array<std::span<const DraftContext>, kRanks> spans{};
+        std::array<DraftModel*, kRanks> drafts{};
+        const bool has_draft = state_->ranks[0]->draft != nullptr;
+        cudaGraphExec_t ctx_exec = nullptr;
+        if (has_draft) {
+            for (int rk = 0; rk < kRanks; ++rk) {
+                auto& r = *state_->ranks[rk];
+                sz count = 0;
+                for (const auto& c : contexts) {
+                    if (c.count == 0)
+                        continue;
+                    const i32 skip = std::max(c.count - draft_window, 0);
+                    const auto ret = r.attn.upper.retained_row(c.row + skip);
+                    std::array<const void*, 3> views{};
+                    for (sz t = 0; t < 3; ++t)
+                        views[t] = r.work.taps[t].bytes() + (as<sz>(ret) * kRow);
+                    pending[rk][count++] = {views, c.lane, c.position + skip, c.count - skip};
+                }
+                spans[rk] = {pending[rk].data(), count}, drafts[rk] = r.draft.get();
+            }
+            ctx_exec = DraftModel::prepare_tp_record_context(
+                drafts, spans, state_->ranks[0]->gstorage.has_value());
         }
-        r.draft->record_context({pending.data(), count});
+        if (state_->try_tp_attn_commit_graph(ends, ctx_exec)) {
+            if (has_draft && ctx_exec == nullptr)
+                DraftModel::record_context_tp(drafts, spans, false);
+            return;
+        }
+        for (int rk = 0; rk < kRanks; ++rk) {
+            auto& r = *state_->ranks[rk];
+            const DeviceGuard g(r.dev);
+            r.attn.commit(ends, r.stream.get());
+        }
+        if (has_draft) {
+            if (ctx_exec != nullptr)
+                DraftModel::launch_tp_record_context(drafts, ctx_exec);
+            else
+                DraftModel::record_context_tp(drafts, spans, false);
+        }
+        return;
     }
+    auto& r = *state_->ranks[rank];
+    const DeviceGuard g(r.dev);
+    r.attn.commit(ends, r.stream.get());
+    if (!r.draft)
+        return;
+    std::array<DraftContext, lane_limit> pending{};
+    sz count = 0;
+    for (const auto& c : contexts) {
+        if (c.count == 0)
+            continue;
+        const i32 skip = std::max(c.count - draft_window, 0);
+        const auto ret = r.attn.upper.retained_row(c.row + skip);
+        std::array<const void*, 3> views{};
+        for (sz t = 0; t < 3; ++t)
+            views[t] = r.work.taps[t].bytes() + (as<sz>(ret) * kRow);
+        pending[count++] = {views, c.lane, c.position + skip, c.count - skip};
+    }
+    r.draft->record_context({pending.data(), count});
 }
 void TargetModel::restore_media_root(MediaRootRestore rr) {
     const int b = state_->parallel.tp > 1 ? 0 : rr.rank;

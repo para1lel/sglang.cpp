@@ -678,8 +678,13 @@ uint8_t* PinnedStaging::acquire(PinnedAlloc req) {
     auto& s = slots[cur];
     cur ^= 1U;
     if (s.busy && s.done != nullptr) {
-        const DeviceGuard guard(s.dev);
-        check_cuda(cudaEventSynchronize(s.done));
+        const cudaError_t q = cudaEventQuery(s.done);
+        if (q == cudaErrorNotReady) {
+            const DeviceGuard guard(s.dev);
+            check_cuda(cudaEventSynchronize(s.done));
+        } else {
+            check_cuda(q);
+        }
         s.busy = false;
     }
     if (req.bytes > s.cap) {

@@ -30,6 +30,16 @@ inline constexpr int dep_ranks = 4, hidden_width = 5120, vocabulary = 129280,
 inline constexpr float rms_epsilon = 1e-20F;
 namespace detail {
 inline constexpr int32_t draft_layers = 3;
+inline constexpr std::array<int32_t, 12> kFusedBkts{0, 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64};
+inline constexpr std::array<int32_t, 10> kCtxBkts{8, 16, 24, 32, 48, 64, 96, 144, 256, 384};
+struct DraftMetaLayout {
+    size_t act, dr, an, pos, sp, ho, total;
+};
+DraftMetaLayout draft_meta_layout(size_t cap) noexcept;
+size_t fused_bkt_idx(int32_t n) noexcept;
+size_t ctx_bkt_idx(int32_t n) noexcept;
+std::shared_ptr<CUgraphExec_st> capture_tp_exec(int32_t dev, cudaStream_t s,
+                                                const std::function<void()>& fn);
 }
 inline constexpr std::array engram_layers{1, 14};
 void check_cuda(cudaError_t r);
@@ -183,6 +193,9 @@ struct MhcPrenormBatch {
 };
 void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b);
 bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post);
+bool mhc_ar_shifted_supported(int rows) noexcept;
+bool mhc_ar_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post,
+                         const SglangGpuMnnvlHandlesV2& ar, int rank);
 struct FfnWeights {
     Matrix router{};
     const float *bias{}, *image_bias{};
@@ -306,6 +319,7 @@ struct DraftContextBatch {
     DraftContextEntry items[64];
     int32_t lanes, total_rows;
 };
+DraftContextBatch make_draft_ctx_batch(std::span<const DraftContext> list) noexcept;
 struct DraftRequest {
     int32_t lane = 0, anchor = 0, anchor_position = 0;
     double temperature = 0.0;
@@ -327,10 +341,12 @@ struct VerificationDraws {
     DraftVerification item{};
     double uniform[draft_block_size + 1]{};
     DraftRandom random;
+    bool greedy = false;
 };
 struct VerificationRow {
     double target_mass, proposal_inverse_mass, prefix;
     bool accepted;
+    int32_t greedy_token;
 };
 struct VerificationGeometry {
     float* target_logits;
@@ -346,12 +362,51 @@ struct DeviceVerification {
     int32_t proposal_count{};
     const VerificationGeometry* geometry = nullptr;
 };
+struct DraftHandoff {
+    const int32_t* anchors4{};
+    const int32_t* draft_tokens{};
+    std::array<void*, dep_ranks> dst_tok_hist{};
+    size_t hist_off = 0;
+    int32_t lanes = 0, padded_rows = 0, num_dsts = 0;
+};
 cudaError_t draft_sample_bucket(const DraftSamplingBatch& b, int32_t bucket, cudaStream_t s);
 cudaError_t draft_context_inputs(const DraftContext& c, void* context, int32_t* pos, int64_t* sl,
                                  cudaStream_t s);
 cudaError_t draft_context_inputs_batch(const DraftContextBatch& b, void* context, int32_t* pos,
                                        int64_t* sl, cudaStream_t s);
+cudaError_t draft_context_inputs_batch_dev(const DraftContextBatch* b_dev, int32_t bucket,
+                                           void* context, int32_t* pos, int64_t* sl,
+                                           cudaStream_t s);
 cudaError_t draft_verify_device(const DeviceVerification& w, int32_t count, cudaStream_t s);
+cudaError_t draft_handoff_tokens(const DraftHandoff& h, cudaStream_t s);
+namespace detail {
+void fill_draft_rotary_freqs(std::span<float> h) noexcept;
+void unpack_draft_proposals(const int32_t* prop_ids, int32_t n, std::span<DraftTokens> result);
+void fill_verification_draws(std::span<const DraftVerification> items,
+                             std::span<const DraftTokens> result, std::span<const DraftDraws> draws,
+                             std::span<const int32_t> fb_rows, VerificationDraws* out);
+size_t validate_tp_ctx_rows(std::span<const DraftContext> list);
+struct DraftMetaSrc {
+    int32_t n;
+    std::span<const DraftDraws> dr;
+    std::span<const int32_t> an, pos, ho;
+    std::span<const QuerySpan> sp;
+};
+void pack_draft_meta(uint8_t* dst, const DraftMetaLayout& lay, const DraftMetaSrc& src) noexcept;
+struct DraftReqOut {
+    std::vector<DraftTokens>* result;
+    std::vector<DraftDraws>* draws;
+    std::vector<int32_t>* anchors;
+    std::vector<int32_t>* positions;
+    std::vector<int32_t>* head_order;
+    std::vector<int32_t>* fb_ids;
+    std::vector<int32_t>* fb_rows;
+    std::vector<QuerySpan>* spans;
+    std::vector<uint8_t>* used;
+};
+size_t prepare_draft_wave(std::span<const DraftRequest> reqs,
+                          std::span<const std::pair<int32_t, int32_t>> ctx, DraftReqOut out);
+}
 struct DraftPlacement {
     int32_t rank = 0, device = 0, lanes = 0, tp_size = 1;
     const SglangGpuRuntimeV2* gpu = nullptr;
@@ -367,6 +422,17 @@ struct DraftModel {
     void reset(int32_t lane);
     bool ready(DraftPosition target) const;
     void record_context(std::span<const DraftContext> list);
+    static void record_context_tp(const std::array<DraftModel*, dep_ranks>& r,
+                                  const std::array<std::span<const DraftContext>, dep_ranks>& lists,
+                                  bool cuda_graphs);
+    static cudaGraphExec_t
+    prepare_tp_record_context(const std::array<DraftModel*, dep_ranks>& r,
+                              const std::array<std::span<const DraftContext>, dep_ranks>& lists,
+                              bool cuda_graphs);
+    static void launch_tp_record_context(const std::array<DraftModel*, dep_ranks>& r,
+                                         cudaGraphExec_t exec);
+    void set_mnnvl(const SglangGpuMnnvlHandlesV2* ar) noexcept;
+    const int32_t* proposal_tokens_device() const noexcept;
     void reserve_workspace();
     void prepare_graphs();
     static void bind_ffn(MegaMoeWorkspace& ws, const std::array<DraftModel*, dep_ranks>& r);

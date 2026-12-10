@@ -25,6 +25,25 @@ bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void*
     check_cuda(ops_deepseek_v41().mhc.mhc_launch_shifted(&req, 1, b.stream));
     return true;
 }
+bool mhc_ar_shifted_supported(int rows) noexcept {
+    return ops_deepseek_v41().mhc.mhc_ar_shifted_supported(rows) != 0;
+}
+bool mhc_ar_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post,
+                         const SglangGpuMnnvlHandlesV2& ar, int rank) {
+    if (ar.num_ranks != dep_ranks || rank < 0 || rank >= dep_ranks || w.packed == nullptr ||
+        ops_deepseek_v41().mhc.mhc_ar_shifted_supported(b.rows) == 0)
+        return false;
+    const SglangOpsDeepSeekMhcShiftedV1 req{
+        w.scale,   w.base,  w.norm, w.packed, b.residual, b.previous,
+        b.current, b.input, br,     post,     b.rows,
+    };
+    SglangOpsDeepSeekArPeersV1 peers{};
+    for (int r = 0; r < dep_ranks; ++r)
+        peers.uc_ptrs[r] = ar.uc_ptrs[r], peers.flags[r] = ar.flags[r];
+    peers.rank = rank, peers.buffer_size_bytes = ar.buffer_size_bytes;
+    check_cuda(ops_deepseek_v41().mhc.mhc_launch_ar_shifted(&req, &peers, b.stream));
+    return true;
+}
 void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b) {
     if (ops_deepseek_v41().mhc.mhc_shifted_supported(b.rows) != 0 && w.packed != nullptr) {
         const SglangOpsDeepSeekMhcShiftedV1 req{

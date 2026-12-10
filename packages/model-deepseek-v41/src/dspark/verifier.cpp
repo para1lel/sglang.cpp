@@ -2,6 +2,7 @@
 #include "sglang/model_deepseek_v41/detail/ops_client.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 namespace sglang::deepseek_v41 {
@@ -141,5 +142,173 @@ DraftCommit verify_draft(const std::array<int32_t, draft_block_size>& draft_toke
     for (int32_t v = 0; v < vocab; ++v)
         res[v] = std::max((acc_pref * tgt[acc][v]) - prop[acc][v], 0.0);
     return {acc, sample_host(res, random)};
+}
+namespace detail {
+namespace {
+constexpr size_t align16(size_t n) noexcept {
+    return (n + 15U) & ~size_t{15};
+}
+}
+DraftMetaLayout draft_meta_layout(size_t cap) noexcept {
+    DraftMetaLayout l{};
+    size_t off = 0;
+    const auto next = [&](size_t bytes) {
+        const size_t r = off;
+        off += align16(bytes);
+        return r;
+    };
+    const size_t n = cap * draft_block_size;
+    l.act = next(sizeof(int32_t)), l.dr = next(cap * sizeof(DraftDraws)),
+    l.an = next(cap * sizeof(int32_t)), l.pos = next(n * sizeof(int32_t)),
+    l.sp = next(n * sizeof(QuerySpan)), l.ho = next(n * sizeof(int32_t)), l.total = off;
+    return l;
+}
+size_t fused_bkt_idx(int32_t n) noexcept {
+    for (size_t i = 0; i < kFusedBkts.size(); ++i)
+        if (n <= kFusedBkts[i])
+            return i;
+    return kFusedBkts.size();
+}
+size_t ctx_bkt_idx(int32_t n) noexcept {
+    for (size_t i = 0; i < kCtxBkts.size(); ++i)
+        if (n <= kCtxBkts[i])
+            return i;
+    return kCtxBkts.size();
+}
+std::shared_ptr<CUgraphExec_st> capture_tp_exec(int32_t dev, cudaStream_t s,
+                                                const std::function<void()>& fn) {
+    const DeviceGuard g0(dev);
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+        return {};
+    std::exception_ptr fail;
+    try {
+        fn();
+    } catch (...) {
+        fail = std::current_exception();
+    }
+    cudaGraph_t graph = nullptr;
+    const auto end = cudaStreamEndCapture(s, &graph);
+    if (fail) {
+        if (graph != nullptr)
+            static_cast<void>(cudaGraphDestroy(graph));
+        std::rethrow_exception(fail);
+    }
+    if (end != cudaSuccess)
+        return {};
+    cudaGraphExec_t raw = nullptr;
+    const auto inst = cudaGraphInstantiateWithFlags(&raw, graph, 0);
+    check_cuda(cudaGraphDestroy(graph));
+    if (inst != cudaSuccess)
+        return {};
+    return {raw, [dev](cudaGraphExec_t e) {
+                int prev = -1;
+                if (cudaGetDevice(&prev) == cudaSuccess && cudaSetDevice(dev) == cudaSuccess)
+                    static_cast<void>(cudaGraphExecDestroy(e)),
+                        static_cast<void>(cudaSetDevice(prev));
+            }};
+}
+void fill_draft_rotary_freqs(std::span<float> h) noexcept {
+    const auto w = static_cast<double>(h.size() * 2);
+    for (size_t i = 0; i < h.size(); ++i)
+        h[i] = static_cast<float>(std::pow(10000.0, -2.0 * static_cast<double>(i) / w));
+}
+void unpack_draft_proposals(const int32_t* prop_ids, int32_t n, std::span<DraftTokens> result) {
+    for (int32_t k = 0; k < draft_block_size; ++k)
+        for (int32_t i = 0; i < n; ++i) {
+            const int32_t t = prop_ids[(static_cast<size_t>(k) * static_cast<size_t>(n)) + i];
+            if (t < 0 || t >= vocabulary)
+                throw std::runtime_error("DSpark produced an invalid proposal token");
+            result[i].tokens[k] = t;
+        }
+}
+void fill_verification_draws(std::span<const DraftVerification> items,
+                             std::span<const DraftTokens> result, std::span<const DraftDraws> draws,
+                             std::span<const int32_t> fb_rows, VerificationDraws* out) {
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto it = items[i];
+        const auto& prop = result[it.proposal_row];
+        const double temp = draws[it.proposal_row].temperature;
+        if (it.score_offset < 0 || (temp != 1.0 && temp != 0.0) || fb_rows[it.proposal_row] >= 0)
+            throw std::logic_error("invalid DSpark device verification request");
+        auto& in = out[i];
+        in.item = it, in.random = prop.random, in.greedy = temp == 0.0;
+        if (!in.greedy)
+            for (auto& u : in.uniform)
+                u = in.random.uniform();
+    }
+}
+size_t validate_tp_ctx_rows(std::span<const DraftContext> list) {
+    size_t tot = 0;
+    for (const auto& it : list)
+        if (it.count != 0) {
+            if (it.count < 0 || it.count > draft_window || it.first < 0 ||
+                it.first > max_positions - it.count)
+                throw std::invalid_argument("invalid DSpark committed context range");
+            if (it.count >= 8)
+                return 0;
+            tot += static_cast<size_t>(it.count);
+        }
+    return tot;
+}
+void pack_draft_meta(uint8_t* dst, const DraftMetaLayout& lay, const DraftMetaSrc& src) noexcept {
+    std::memset(dst, 0, lay.total);
+    std::memcpy(dst + lay.act, &src.n, sizeof(src.n));
+    std::memcpy(dst + lay.dr, src.dr.data(), src.dr.size_bytes());
+    std::memcpy(dst + lay.an, src.an.data(), src.an.size_bytes());
+    std::memcpy(dst + lay.pos, src.pos.data(), src.pos.size_bytes());
+    std::memcpy(dst + lay.sp, src.sp.data(), src.sp.size_bytes());
+    std::memcpy(dst + lay.ho, src.ho.data(), src.ho.size_bytes());
+}
+size_t prepare_draft_wave(std::span<const DraftRequest> reqs,
+                          std::span<const std::pair<int32_t, int32_t>> ctx, DraftReqOut out) {
+    constexpr int32_t kBlk = draft_block_size;
+    const auto n = static_cast<int32_t>(reqs.size());
+    const int32_t rows = n * kBlk;
+    size_t dev_cnt = 0;
+    std::ranges::fill(*out.used, uint8_t{0});
+    out.draws->resize(n), out.anchors->resize(n), out.positions->resize(rows),
+        out.spans->resize(rows), out.head_order->resize(rows);
+    for (int32_t r = 0; r < n; ++r) {
+        const auto& it = reqs[r];
+        const auto [first, end] = ctx[it.lane];
+        const bool ok = it.anchor_position >= 0 && it.anchor_position < max_positions &&
+                        ((it.anchor_position == 0 && end < 0) ||
+                         (end == it.anchor_position &&
+                          first <= std::max(0, it.anchor_position - draft_window)));
+        if ((*out.used)[it.lane] != 0 || !std::isfinite(it.temperature) || it.temperature < 0.0 ||
+            it.anchor < 0 || it.anchor >= vocabulary ||
+            (it.device_verify && it.temperature != 1.0 && it.temperature != 0.0) || !ok)
+            throw std::invalid_argument("invalid DSpark draft request or missing taps");
+        (*out.used)[it.lane] = 1, (*out.anchors)[r] = it.anchor,
+        (*out.result)[r].random = it.random;
+        (*out.draws)[r] = {it.temperature, {}};
+        if (it.device_verify)
+            ++dev_cnt;
+        if (it.temperature > 0.0) {
+            if (!it.device_verify)
+                (*out.fb_rows)[r] = static_cast<int32_t>(out.fb_ids->size()),
+                out.fb_ids->push_back(r);
+            for (auto& u : (*out.draws)[r].uniform)
+                u = (*out.result)[r].random.uniform();
+        }
+        const int32_t blk = r * kBlk;
+        const QuerySpan sp(static_cast<int64_t>(it.lane) * draft_window, blk, draft_window, first,
+                           it.anchor_position + kBlk, it.anchor_position, -1, 0, attention_prefill);
+        for (int32_t s = 0; s < kBlk; ++s)
+            (*out.positions)[blk + s] = it.anchor_position + s, (*out.spans)[blk + s] = sp,
+                                   (*out.head_order)[(static_cast<size_t>(s) * n) + r] = blk + s;
+    }
+    return dev_cnt;
+}
+}
+DraftContextBatch make_draft_ctx_batch(std::span<const DraftContext> list) noexcept {
+    DraftContextBatch batch{};
+    for (const auto& it : list) {
+        if (it.count == 0)
+            continue;
+        batch.items[batch.lanes++] = {it.taps, it.lane, it.first, it.count, batch.total_rows};
+        batch.total_rows += it.count;
+    }
+    return batch;
 }
 }

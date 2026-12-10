@@ -17,6 +17,9 @@ cudaError_t mhc_pack_proj(const float* proj, void* packed, cudaStream_t s);
 int32_t mhc_shifted_supported(int32_t rows) noexcept;
 cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t with_post,
                                cudaStream_t s);
+int32_t mhc_ar_shifted_supported(int32_t rows) noexcept;
+cudaError_t mhc_launch_ar_shifted(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                  const SglangOpsDeepSeekArPeersV1* ar, cudaStream_t s);
 cudaError_t widen_target_scores(const void* in, float* out, int32_t rows, cudaStream_t s);
 size_t ordinary_sampling_tile_bytes(int32_t rows) noexcept;
 cudaError_t sample_ordinary(const SglangOpsDeepSeekOrdinarySamplingV1* b, int32_t rows,
@@ -88,8 +91,12 @@ cudaError_t draft_context_inputs(const SglangOpsDeepSeekDraftContextV1* c, void*
                                  int32_t* pos, int64_t* sl, cudaStream_t s);
 cudaError_t draft_context_inputs_batch(const SglangOpsDeepSeekDraftContextBatchV1* b, void* context,
                                        int32_t* pos, int64_t* sl, cudaStream_t s);
+cudaError_t draft_context_inputs_batch_dev(const SglangOpsDeepSeekDraftContextBatchV1* b_dev,
+                                           int32_t bucket, void* context, int32_t* pos, int64_t* sl,
+                                           cudaStream_t s);
 cudaError_t draft_verify_device(const SglangOpsDeepSeekDeviceVerificationV1* w, int32_t count,
                                 cudaStream_t s);
+cudaError_t draft_handoff_tokens(const SglangOpsDeepSeekDraftHandoffV1* h, cudaStream_t s);
 cudaError_t vision_cast_patches(const float* in, void* out, int32_t n, cudaStream_t s);
 int32_t vision_project(const void* in, SglangOpsDeepSeekMatrixV1 w, const void* bias, void* out,
                        int32_t rows, cudaStream_t s, SglangErrorV1* err);

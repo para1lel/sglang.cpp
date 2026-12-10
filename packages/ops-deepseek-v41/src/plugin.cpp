@@ -265,6 +265,8 @@ constexpr SglangOpsDeepSeekV41V1 kOpsApi{
             .mhc_pack_proj = mhc_pack_proj,
             .mhc_shifted_supported = mhc_shifted_supported,
             .mhc_launch_shifted = mhc_launch_shifted,
+            .mhc_ar_shifted_supported = mhc_ar_shifted_supported,
+            .mhc_launch_ar_shifted = mhc_launch_ar_shifted,
         },
     .sampling_engram =
         {
@@ -303,7 +305,9 @@ constexpr SglangOpsDeepSeekV41V1 kOpsApi{
             .draft_sample_bucket = draft_sample_bucket,
             .draft_context_inputs = draft_context_inputs,
             .draft_context_inputs_batch = draft_context_inputs_batch,
+            .draft_context_inputs_batch_dev = draft_context_inputs_batch_dev,
             .draft_verify_device = draft_verify_device,
+            .draft_handoff_tokens = draft_handoff_tokens,
         },
     .vision =
         {

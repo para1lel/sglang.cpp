@@ -1,8 +1,7 @@
 #include "sglang/ops_deepseek_v41/detail/kernels.h"
+#include <algorithm>
 #include <atomic>
 #include <cooperative_groups.h>
-#include <cub/block/block_reduce.cuh>
-#include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <math_constants.h>
@@ -11,7 +10,6 @@ namespace {
 using namespace sglang::deepseek_v41;
 using bf16 = __nv_bfloat16;
 using bf162 = __nv_bfloat162;
-using OrdinarySampling = SglangOpsDeepSeekOrdinarySamplingV1;
 using EngramHashLayout = SglangOpsDeepSeekEngramHashLayoutV1;
 using EngramPackedRow = SglangOpsDeepSeekEngramPackedRowV1;
 using EngramOffsets = SglangOpsDeepSeekEngramOffsetsV1;
@@ -25,7 +23,7 @@ struct MhcPrenormBatch {
     void* input;
     int rows;
 };
-constexpr int engram_heads = 8, ordinary_sample_host = -2;
+constexpr int engram_heads = 8;
 namespace cg = cooperative_groups;
 template <class T, class U> __host__ __device__ constexpr T as(U x) noexcept {
     return static_cast<T>(x);
@@ -33,16 +31,13 @@ template <class T, class U> __host__ __device__ constexpr T as(U x) noexcept {
 constexpr int kWarp = 32, kThr = 256, kSink = 20, kResW = hc_streams * hidden_width, kSlices = 16,
               kSlice = hidden_width / kSlices, kWarps = 10, kSteps = 8, kToks = 8,
               kChunks = kSlice / 8, kThreads = kWarps * kWarp, kParts = hc_coefficients + 2,
-              kPackElems = kSlices * kSteps * kWarps * 3 * kWarp, kTileT = 4 * kThr,
-              kTiles = (vocabulary + kTileT - 1) / kTileT, kWpb = kThr / kWarp, kFragW = 8,
-              kFragP = kFragW / 2, kFragR = 3, kRowW = kThr * kFragW,
-              kProjW = (hc_streams + 1) * hidden_width;
+              kPackElems = kSlices * kSteps * kWarps * 3 * kWarp, kWpb = kThr / kWarp,
+              kArRowPacks = hidden_width / 8, kArMaxRows = 144;
 constexpr unsigned kFull = 0xffffffffU;
-constexpr uint32_t kLocBit = 1U << 31;
-constexpr float kMixEps = 1e-6F, kInvSqrt = 0x1.c9f25cp-7F, kLog2E = 0x1.715476p+0F;
-constexpr double kCumErr = 0x1p-20;
-static_assert(kTiles <= kThr && vocabulary % 2 == 0 &&
-              sizeof(EngramPackedRow) == engram_row_width + engram_scale_width &&
+constexpr uint32_t kLocBit = 1U << 31, kArSentinel = 0x80000000U, kArRowBytes = hidden_width * 2U,
+                   kArNumBufs = 3U;
+constexpr float kMixEps = 1e-6F;
+static_assert(sizeof(EngramPackedRow) == engram_row_width + engram_scale_width &&
               hidden_width == 5120);
 __device__ uint32_t tf32(float v) {
     return (__float_as_uint(v) + 0x1000U) & 0xffffe000U;
@@ -334,22 +329,12 @@ __device__ __forceinline__ void shifted_mix(const float* c, float* mix, int lane
         n *= shifted_rcp(rsum(n) + kMixEps), n *= shifted_rcp(csum(n) + kMixEps);
     mix[8 + lane] = n;
 }
-#ifdef __NVCC__
-    #define SGLANG_RETAINED_CLUSTER cluster_dims(kSlices, 1, 1)
-#else
-    #define SGLANG_RETAINED_CLUSTER
-#endif
-template <bool Fused, int NTile>
-__global__ void
-    __attribute__((SGLANG_RETAINED_CLUSTER)) retained_shifted(MhcPrenormBatch b, ShiftedW w,
-                                                              const bf16* branch, bf16* post) {
+template <int NTile>
+__device__ __forceinline__ void shifted_finish(MhcPrenormBatch b, ShiftedW w, int first, int slice,
+                                               const bf16* collapsed, float* partials) {
     constexpr int kG = NTile * kToks;
-    __shared__ alignas(16) bf16 collapsed[kG * kSlice];
-    __shared__ float partials[kG * kParts], coeffs[hc_coefficients], inv0, invs[kG];
-    const int slice = as<int>(cg::cluster_group::block_rank());
-    const int first = as<int>(blockIdx.y) * kG;
+    __shared__ float coeffs[hc_coefficients], inv0, invs[kG];
     const int lane = as<int>(threadIdx.x);
-    shifted_proj<Fused, NTile>(b, w.packed, partials, collapsed, first, slice, branch, post);
     cg::cluster_group::sync();
     if (slice < kG && first + slice < b.rows && lane < kWarp) {
         float tot = 0.F;
@@ -403,187 +388,346 @@ __global__ void
                                   soff + col) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
     }
 }
+struct alignas(16) ArLamportState {
+    uint4 layout;
+    uint2 dirty_bytes;
+    uint32_t arrivals;
+};
+static_assert(sizeof(ArLamportState) == 32);
+__device__ __forceinline__ uint32_t ar_sanitize_pair(uint32_t w) {
+    const uint32_t nz = w & 0x7FFF7FFFU;
+    const uint32_t keep = (nz + 0x7FFF7FFFU) & 0x80008000U;
+    return nz | (w & keep);
+}
+__device__ __forceinline__ uint4 ar_sanitize_u4(uint4 v) {
+    return {
+        ar_sanitize_pair(v.x),
+        ar_sanitize_pair(v.y),
+        ar_sanitize_pair(v.z),
+        ar_sanitize_pair(v.w),
+    };
+}
+__device__ __forceinline__ uint32_t ar_add_pair4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    const float lo =
+        (((__uint_as_float(a << 16) + __uint_as_float(b << 16)) + __uint_as_float(c << 16)) +
+         __uint_as_float(d << 16));
+    const float hi = (((__uint_as_float(a & 0xFFFF0000U) + __uint_as_float(b & 0xFFFF0000U)) +
+                       __uint_as_float(c & 0xFFFF0000U)) +
+                      __uint_as_float(d & 0xFFFF0000U));
+    uint32_t out = 0;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+__device__ __forceinline__ uint4 ar_add_u4_4(uint4 p0, uint4 p1, uint4 p2, uint4 p3) {
+    return {
+        ar_add_pair4(p0.x, p1.x, p2.x, p3.x),
+        ar_add_pair4(p0.y, p1.y, p2.y, p3.y),
+        ar_add_pair4(p0.z, p1.z, p2.z, p3.z),
+        ar_add_pair4(p0.w, p1.w, p2.w, p3.w),
+    };
+}
+__device__ __forceinline__ uint4 ar_ld_vol(const uint4* a) {
+    uint4 p{};
+    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(p.x), "=r"(p.y), "=r"(p.z), "=r"(p.w)
+                 : "l"(a)
+                 : "memory");
+    return p;
+}
+__device__ __forceinline__ bool ar_ready(uint4 p) {
+    return p.x != kArSentinel && p.y != kArSentinel && p.z != kArSentinel && p.w != kArSentinel;
+}
+__device__ __forceinline__ void ar_poll3(const uint4* a1, const uint4* a2, const uint4* a3,
+                                         uint4& p1, uint4& p2, uint4& p3) {
+    p1 = ar_ld_vol(a1), p2 = ar_ld_vol(a2), p3 = ar_ld_vol(a3);
+    while (!ar_ready(p1))
+        p1 = ar_ld_vol(a1);
+    while (!ar_ready(p2))
+        p2 = ar_ld_vol(a2);
+    while (!ar_ready(p3))
+        p3 = ar_ld_vol(a3);
+}
+__device__ __forceinline__ void ar_clear_stage(uint4* base, uint4 lay, uint2 dirty, unsigned st) {
+    if (st >= lay.w)
+        return;
+    const size_t cap = lay.z / sizeof(uint4);
+    auto* d = base + (as<size_t>(lay.y) * cap) + (st * (cap / 2));
+    const unsigned n = (st == 0 ? dirty.x : dirty.y) / sizeof(uint4);
+    const unsigned tid = (((blockIdx.y * gridDim.x) + blockIdx.x) * blockDim.x) + threadIdx.x;
+    const unsigned stride = gridDim.x * gridDim.y * blockDim.x;
+    if ((reinterpret_cast<uintptr_t>(d) & 31U) == 0U && (n & 1U) == 0U) {
+        const unsigned n2 = n >> 1;
+        const uint32_t s = kArSentinel;
+        for (unsigned i = tid; i < n2; i += stride)
+            asm volatile(
+                "st.global.v8.u32 [%0], {%1, %1, %1, %1, %1, %1, %1, %1};" ::"l"(d + (i << 1)),
+                "r"(s)
+                : "memory");
+    } else {
+        constexpr uint4 s{kArSentinel, kArSentinel, kArSentinel, kArSentinel};
+        for (unsigned i = tid; i < n; i += stride)
+            d[i] = s;
+    }
+}
+struct ArSrcPeers {
+    const uint4 *s1, *s2, *s3;
+};
+template <int R>
+__device__ __forceinline__ void load_shifted_post_ar(MhcPrenormBatch b, const uint4* branch4,
+                                                     bf16* post, ShiftedPos pos, bf16* tile,
+                                                     ArSrcPeers src, uint4 v_loc, bool use_cached) {
+    const int coff = pos.thread * 8;
+    if (pos.row >= b.rows) {
+#pragma unroll
+        for (int d = 0; d < hc_streams; ++d)
+            *reinterpret_cast<uint4*>(tile + as<ptrdiff_t>(d * kSlice) + coff) =
+                make_uint4(0U, 0U, 0U, 0U);
+        return;
+    }
+    const int col = (pos.slice * kSlice) + coff;
+    const auto* res = as<const bf16*>(b.residual) + (as<ptrdiff_t>(pos.row) * kResW) + col;
+    const auto* mix = b.previous + (as<ptrdiff_t>(pos.row) * hc_coefficients);
+    auto* next = post + (as<ptrdiff_t>(pos.row) * kResW) + col;
+    float2 vals[hc_streams][4];
+#pragma unroll
+    for (int s = 0; s < hc_streams; ++s) {
+        const uint4 rv = *reinterpret_cast<const uint4*>(res + as<ptrdiff_t>(s * hidden_width));
+        const uint32_t rw[4]{rv.x, rv.y, rv.z, rv.w};
+#pragma unroll
+        for (int p = 0; p < 4; ++p)
+            vals[s][p] = shifted_unpack(rw[p]);
+    }
+    const size_t idx = (as<size_t>(pos.row) * kArRowPacks) + (as<size_t>(pos.slice) * kChunks) +
+                       as<size_t>(pos.thread);
+    constexpr int p1 = (R + 1) % 4;
+    constexpr int p2 = (R + 2) % 4;
+    constexpr int p3 = (R + 3) % 4;
+    uint4 pk[4];
+    pk[R] = use_cached ? v_loc : ar_sanitize_u4(branch4[idx]);
+    ar_poll3(src.s1 + idx, src.s2 + idx, src.s3 + idx, pk[p1], pk[p2], pk[p3]);
+    const uint4 bv4 = ar_add_u4_4(pk[0], pk[1], pk[2], pk[3]);
+    const uint32_t bw[4]{bv4.x, bv4.y, bv4.z, bv4.w};
+    float2 bv[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p)
+        bv[p] = shifted_unpack(bw[p]);
+#pragma unroll
+    for (int d = 0; d < hc_streams; ++d) {
+        const float mw = mix[hc_streams + d];
+        float mc[hc_streams];
+#pragma unroll
+        for (int s = 0; s < hc_streams; ++s)
+            mc[s] = mix[((2 + s) * hc_streams) + d];
+        uint32_t ow[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            float x = mw * bv[p].x;
+            float y = mw * bv[p].y;
+#pragma unroll
+            for (int s = 0; s < hc_streams; ++s)
+                x = __fmaf_rn(mc[s], vals[s][p].x, x), y = __fmaf_rn(mc[s], vals[s][p].y, y);
+            const auto r = __floats2bfloat162_rn(x, y);
+            ow[p] = *reinterpret_cast<const uint32_t*>(&r);
+        }
+        const uint4 ov = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        *reinterpret_cast<uint4*>(next + as<ptrdiff_t>(d * hidden_width)) = ov;
+        *reinterpret_cast<uint4*>(tile + as<ptrdiff_t>(d * kSlice) + coff) = ov;
+    }
+}
+#ifdef __NVCC__
+    #define SGLANG_RETAINED_CLUSTER cluster_dims(kSlices, 1, 1)
+#else
+    #define SGLANG_RETAINED_CLUSTER
+#endif
+template <bool Fused, int NTile>
+__global__ void
+    __attribute__((SGLANG_RETAINED_CLUSTER)) retained_shifted(MhcPrenormBatch b, ShiftedW w,
+                                                              const bf16* branch, bf16* post) {
+    constexpr int kG = NTile * kToks;
+    __shared__ alignas(16) bf16 collapsed[kG * kSlice];
+    __shared__ float partials[kG * kParts];
+    const int slice = as<int>(cg::cluster_group::block_rank());
+    const int first = as<int>(blockIdx.y) * kG;
+    shifted_proj<Fused, NTile>(b, w.packed, partials, collapsed, first, slice, branch, post);
+    shifted_finish<NTile>(b, w, first, slice, collapsed, partials);
+}
+struct ArScatterSpec {
+    size_t cur_off, tot;
+    int rows, num_y, slice, tk, ck;
+    bool single;
+};
+template <int R, int NTile>
+__device__ __forceinline__ void ar_scatter_tiles(const uint4* branch4,
+                                                 const SglangOpsDeepSeekArPeersV1& ar,
+                                                 ArScatterSpec sp, uint4 (&cached)[NTile]) {
+    constexpr int kG = NTile * kToks;
+    constexpr int p1 = (R + 1) % 4;
+    constexpr int p2 = (R + 2) % 4;
+    constexpr int p3 = (R + 3) % 4;
+    constexpr unsigned s1 = R < p1 ? R : R - 1;
+    constexpr unsigned s2 = R < p2 ? R : R - 1;
+    constexpr unsigned s3 = R < p3 ? R : R - 1;
+    auto* const d1 =
+        reinterpret_cast<uint4*>(ar.uc_ptrs[p1]) + sp.cur_off + (as<size_t>(s1) * sp.tot);
+    auto* const d2 =
+        reinterpret_cast<uint4*>(ar.uc_ptrs[p2]) + sp.cur_off + (as<size_t>(s2) * sp.tot);
+    auto* const d3 =
+        reinterpret_cast<uint4*>(ar.uc_ptrs[p3]) + sp.cur_off + (as<size_t>(s3) * sp.tot);
+    for (int ty = as<int>(blockIdx.y); ty < sp.num_y; ty += as<int>(gridDim.y)) {
+        const int first = ty * kG;
+#pragma unroll
+        for (int nt = 0; nt < NTile; ++nt) {
+            const int row = first + (nt * kToks) + sp.tk;
+            if (row < sp.rows) {
+                const size_t idx =
+                    (as<size_t>(row) * kArRowPacks) + (as<size_t>(sp.slice) * kChunks) + sp.ck;
+                const uint4 v = ar_sanitize_u4(branch4[idx]);
+                if (sp.single)
+                    cached[nt] = v;
+                d1[idx] = v, d2[idx] = v, d3[idx] = v;
+            }
+        }
+    }
+}
+__device__ __forceinline__ void ar_rotate_state(ArLamportState* state, uint4 lay, int rows) {
+    __syncthreads();
+    if (threadIdx.x != 0)
+        return;
+    const unsigned total_ctas = gridDim.x * gridDim.y;
+    unsigned prev = 0;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(prev)
+                 : "l"(&state->arrivals)
+                 : "memory");
+    if (prev + 1U == total_ctas) {
+        state->layout = {(lay.x + 1U) % kArNumBufs, lay.x, lay.z, 1U};
+        state->dirty_bytes = {as<uint32_t>(rows) * 3U * kArRowBytes, 0U};
+        state->arrivals = 0U;
+    }
+}
+template <int R, int NTile>
+__global__ __launch_bounds__(kThreads, 2) void __attribute__((SGLANG_RETAINED_CLUSTER))
+ar_retained_shifted(MhcPrenormBatch b, ShiftedW w, const bf16* branch, bf16* post,
+                    SglangOpsDeepSeekArPeersV1 ar) {
+    constexpr int kG = NTile * kToks;
+    constexpr int p1 = (R + 1) % 4;
+    constexpr int p2 = (R + 2) % 4;
+    constexpr int p3 = (R + 3) % 4;
+    constexpr unsigned rs1 = p1 < R ? p1 : p1 - 1;
+    constexpr unsigned rs2 = p2 < R ? p2 : p2 - 1;
+    constexpr unsigned rs3 = p3 < R ? p3 : p3 - 1;
+    __shared__ alignas(16) bf16 tile[kG][hc_streams * kSlice];
+    __shared__ alignas(16) bf16 collapsed[kG * kSlice];
+    __shared__ float sums[kWarps][hc_coefficients][kG];
+    __shared__ float sq[kG][kChunks][2];
+    __shared__ float partials[kG * kParts];
+    auto* const state = static_cast<ArLamportState*>(ar.flags[R]);
+    const uint4 lay = state->layout;
+    const uint2 dirty = state->dirty_bytes;
+    const size_t cur_off = as<size_t>(lay.x) * (lay.z / sizeof(uint4));
+    const size_t tot = as<size_t>(b.rows) * kArRowPacks;
+    const int slice = as<int>(cg::cluster_group::block_rank());
+    const int t = as<int>(threadIdx.x);
+    const int tk = t / kChunks;
+    const int ck = t % kChunks;
+    const int num_y = (b.rows + kG - 1) / kG;
+    const bool single = num_y <= as<int>(gridDim.y);
+    const auto* branch4 = reinterpret_cast<const uint4*>(branch);
+    uint4 cached[NTile]{};
+    ar_scatter_tiles<R, NTile>(branch4, ar, {cur_off, tot, b.rows, num_y, slice, tk, ck, single},
+                               cached);
+    ar_clear_stage(reinterpret_cast<uint4*>(ar.uc_ptrs[R]), lay, dirty, 0U);
+    ar_clear_stage(reinterpret_cast<uint4*>(ar.uc_ptrs[R]), lay, dirty, 1U);
+    auto* const loc_cur = reinterpret_cast<uint4*>(ar.uc_ptrs[R]) + cur_off;
+    const ArSrcPeers src{
+        loc_cur + (as<size_t>(rs1) * tot),
+        loc_cur + (as<size_t>(rs2) * tot),
+        loc_cur + (as<size_t>(rs3) * tot),
+    };
+    for (int ty = as<int>(blockIdx.y); ty < num_y; ty += as<int>(gridDim.y)) {
+        const int first = ty * kG;
+#pragma unroll
+        for (int nt = 0; nt < NTile; ++nt) {
+            const int g = (nt * kToks) + tk;
+            load_shifted_post_ar<R>(b, branch4, post, {first + g, slice, ck}, tile[g], src,
+                                    cached[nt], single);
+        }
+        __syncthreads();
+        shifted_mma_tiles<NTile>(tile, w.packed, slice, sums);
+#pragma unroll
+        for (int nt = 0; nt < NTile; ++nt) {
+            const int g = (nt * kToks) + tk;
+            if (first + g < b.rows)
+                shifted_collapse(
+                    tile[g],
+                    CollapseCtx(b.previous + (as<ptrdiff_t>(first + g) * hc_coefficients),
+                                collapsed + (as<ptrdiff_t>(g) * kSlice), ck),
+                    sq[g][ck]);
+        }
+        __syncthreads();
+        shifted_reduce_parts<NTile>(sums, sq, partials, first, b);
+        shifted_finish<NTile>(b, w, first, slice, collapsed, partials);
+        if (ty + as<int>(gridDim.y) < num_y)
+            cg::cluster_group::sync();
+    }
+    ar_rotate_state(state, lay, b.rows);
+}
 #undef SGLANG_RETAINED_CLUSTER
 bool ok_rows(int r) {
     return r > 0;
 }
-struct Maximum {
-    float val;
-    int tok;
-    unsigned nan;
-};
-struct ReadMax {
-    __device__ Maximum operator()(Maximum l, Maximum r) const {
-        const unsigned nan = l.nan | r.nan;
-        if (r.val > l.val || (r.val == l.val && r.tok < l.tok))
-            l = r;
-        return {l.val, l.tok, nan};
-    }
-};
-struct Tile {
-    Maximum mx;
-    double wsum, mass, norm;
-};
-using MaxRed = cub::BlockReduce<Maximum, kThr>;
-using MassRed = cub::BlockReduce<double, kThr>;
-using MassScan = cub::BlockScan<double, kThr>;
-using TokRed = cub::BlockReduce<int32_t, kThr>;
-__device__ float score(const uint16_t* row, int t) {
-    return __uint_as_float(as<uint32_t>(row[t]) << 16U);
+std::atomic<int>& ar_max_clusters_slot(int dev, int idx) noexcept {
+    static std::atomic<int> table[64][2]{};
+    return table[dev][idx];
 }
-__device__ Tile* row_tiles(const OrdinarySampling& b, int lane) {
-    return as<Tile*>(b.tiles) + (as<size_t>(lane) * kTiles);
-}
-__device__ const uint16_t* logits(const OrdinarySampling& b, int lane) {
-    return b.logits + (as<size_t>(b.inputs[lane].score_offset) * vocabulary);
-}
-__device__ Maximum tile_max(const Tile* tiles, int tid) {
-    return tid < kTiles ? tiles[tid].mx : Maximum{-CUDART_INF_F, vocabulary, 0};
-}
-__global__ void widen(const ushort2* in, float2* out, int pairs) {
-    if (const auto i = as<int>((blockIdx.x * blockDim.x) + threadIdx.x); i < pairs) {
-        const auto b = in[i];
-        out[i] = make_float2(__uint_as_float(as<uint32_t>(b.x) << 16U),
-                             __uint_as_float(as<uint32_t>(b.y) << 16U));
+template <int NTile>
+cudaError_t launch_ar_rank(int rank, dim3 grid, MhcPrenormBatch b, ShiftedW sw, const bf16* br,
+                           bf16* post, SglangOpsDeepSeekArPeersV1 ar, cudaStream_t s) {
+    switch (rank) {
+    case 0:
+        ar_retained_shifted<0, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        break;
+    case 1:
+        ar_retained_shifted<1, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        break;
+    case 2:
+        ar_retained_shifted<2, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        break;
+    case 3:
+        ar_retained_shifted<3, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        break;
+    default:
+        return cudaErrorInvalidValue;
     }
+    return cudaGetLastError();
 }
-__global__ void find_maximum(OrdinarySampling b) {
-    const int lane = as<int>(blockIdx.y);
-    const int tile = as<int>(blockIdx.x);
-    const int first = tile * kTileT;
-    const auto* row = logits(b, lane);
-    Maximum loc{-CUDART_INF_F, vocabulary, 0};
-    for (int t = first + as<int>(threadIdx.x); t < min(first + kTileT, vocabulary); t += kThr) {
-        const float v = score(row, t);
-        const bool nan = isnan(v);
-        loc = ReadMax{}(loc, {nan ? -CUDART_INF_F : v, t, nan ? 1U : 0U});
+template <int NTile> cudaError_t prep_ar_ntile(int32_t dev) {
+    for (const auto* k : {
+             reinterpret_cast<const void*>(ar_retained_shifted<0, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<1, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<2, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<3, NTile>),
+         })
+        if (const auto e =
+                cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+            e != cudaSuccess)
+            return e;
+    if (dev >= 0 && dev < 64) {
+        cudaLaunchConfig_t cfg{};
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeClusterDimension;
+        attr.val.clusterDim = {kSlices, 1, 1};
+        cfg.gridDim = dim3(kSlices, 1, 1);
+        cfg.blockDim = dim3(kThreads, 1, 1);
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        int ncl = 0;
+        if (cudaOccupancyMaxActiveClusters(&ncl, ar_retained_shifted<0, NTile>, &cfg) ==
+                cudaSuccess &&
+            ncl > 0)
+            ar_max_clusters_slot(dev, NTile - 1).store(ncl, std::memory_order_relaxed);
     }
-    __shared__ MaxRed::TempStorage s;
-    const Maximum mx = MaxRed(s).Reduce(loc, ReadMax{});
-    if (threadIdx.x == 0)
-        row_tiles(b, lane)[tile].mx = mx;
-}
-__global__ void calc_weights(OrdinarySampling b) {
-    const int lane = as<int>(blockIdx.y);
-    const int tile = as<int>(blockIdx.x);
-    const int tid = as<int>(threadIdx.x);
-    if (b.inputs[lane].greedy != 0)
-        return;
-    auto* tiles = row_tiles(b, lane);
-    __shared__ union {
-        MaxRed::TempStorage m;
-        MassRed::TempStorage s;
-    } tmp;
-    __shared__ Maximum mx;
-    const auto sel = MaxRed(tmp.m).Reduce(tile_max(tiles, tid), ReadMax{});
-    if (tid == 0)
-        mx = sel;
-    __syncthreads();
-    if (mx.nan != 0 || !isfinite(mx.val)) {
-        if (tid == 0)
-            tiles[tile].wsum = 0;
-        return;
-    }
-    const auto* row = logits(b, lane);
-    auto* wts = b.weights + (as<size_t>(lane) * vocabulary);
-    const int first = tile * kTileT;
-    double loc = 0;
-    for (int t = first + tid; t < min(first + kTileT, vocabulary); t += kThr) {
-        const auto w = as<float>(exp(as<double>(score(row, t)) - mx.val));
-        wts[t] = w, loc += w;
-    }
-    const double sum = MassRed(tmp.s).Sum(loc);
-    if (tid == 0)
-        tiles[tile].wsum = sum;
-}
-__global__ void calc_masses(OrdinarySampling b) {
-    const int lane = as<int>(blockIdx.y);
-    const int tile = as<int>(blockIdx.x);
-    const int tid = as<int>(threadIdx.x);
-    if (b.inputs[lane].greedy != 0)
-        return;
-    auto* tiles = row_tiles(b, lane);
-    __shared__ MassRed::TempStorage s;
-    __shared__ double norm;
-    const double tot = MassRed(s).Sum(tid < kTiles ? tiles[tid].wsum : 0);
-    if (tid == 0) {
-        norm = tot;
-        if (tile == 0)
-            tiles[0].norm = tot;
-    }
-    __syncthreads();
-    if (norm == 0)
-        return;
-    const auto* wts = b.weights + (as<size_t>(lane) * vocabulary);
-    const int first = tile * kTileT;
-    double loc = 0;
-    for (int t = first + tid; t < min(first + kTileT, vocabulary); t += kThr)
-        loc += as<float>(as<double>(wts[t]) / norm);
-    const double mass = MassRed(s).Sum(loc);
-    if (tid == 0)
-        tiles[tile].mass = mass;
-}
-struct StripeQ {
-    const float* weights;
-    double norm, pfx, u;
-    int stripe;
-};
-__device__ int32_t scan_stripe(StripeQ q, int tid, MassScan::TempStorage& sc,
-                               TokRed::TempStorage& r) {
-    int32_t cand = vocabulary;
-    for (int f = q.stripe * kTileT; f < (q.stripe + 1) * kTileT; f += kThr) {
-        const int t = f + tid;
-        const double m = t < vocabulary ? as<float>(as<double>(q.weights[t]) / q.norm) : 0;
-        double b0 = 0;
-        double tot = 0;
-        MassScan(sc).ExclusiveSum(m, b0, tot);
-        if (q.u > (q.pfx + b0) + kCumErr && q.u < (q.pfx + b0 + m) - kCumErr)
-            cand = t;
-        q.pfx += tot, __syncthreads();
-    }
-    return TokRed(r).Reduce(cand, cuda::minimum<>{});
-}
-__global__ void select_token(OrdinarySampling b) {
-    const int lane = as<int>(blockIdx.x);
-    const int tid = as<int>(threadIdx.x);
-    const auto* tiles = row_tiles(b, lane);
-    __shared__ union {
-        MaxRed::TempStorage m;
-        MassScan::TempStorage sc;
-        TokRed::TempStorage r;
-    } tmp;
-    if (b.inputs[lane].greedy != 0) {
-        const auto mx = MaxRed(tmp.m).Reduce(tile_max(tiles, tid), ReadMax{});
-        if (tid == 0)
-            b.tokens[lane] = isfinite(mx.val) && !isnan(score(logits(b, lane), 0)) ? mx.tok : -1;
-        return;
-    }
-    if (tiles[0].norm == 0) {
-        if (tid == 0)
-            b.tokens[lane] = -1;
-        return;
-    }
-    __shared__ int stripe;
-    __shared__ double pfx_tbl[kTiles];
-    const double u = b.inputs[lane].uniform;
-    const double mass = tid < kTiles ? tiles[tid].mass : 0;
-    double before = 0;
-    MassScan(tmp.sc).ExclusiveSum(mass, before);
-    __syncthreads();
-    const int win =
-        TokRed(tmp.r).Reduce(mass > 0 && u <= before + mass ? tid : kTiles, cuda::minimum<>{});
-    if (tid == 0)
-        stripe = win;
-    if (tid < kTiles)
-        pfx_tbl[tid] = before;
-    __syncthreads();
-    const int32_t tok = stripe == kTiles
-                            ? vocabulary
-                            : scan_stripe(StripeQ(b.weights + (as<size_t>(lane) * vocabulary),
-                                                  tiles[0].norm, pfx_tbl[stripe], u, stripe),
-                                          tid, tmp.sc, tmp.r);
-    if (tid == 0)
-        b.tokens[lane] = tok == vocabulary ? ordinary_sample_host : tok;
+    return cudaSuccess;
 }
 __global__ void pack_requests(const int32_t* hist, const uint32_t* tmap, unsigned rows,
                               __grid_constant__ const EngramHashLayout lay, int rank,
@@ -729,134 +873,6 @@ __global__ void gather_p2p(const int32_t* hist, const uint32_t* tmap, unsigned r
     }
     out[(idx * kWarp) + lane] = make_uint4(conv[0], conv[1], conv[2], conv[3]);
 }
-struct Pair {
-    unsigned long long bits;
-    __device__ Pair operator+(Pair r) const {
-        Pair o{};
-        asm("add.f32x2 %0, %1, %2;" : "=l"(o.bits) : "l"(bits), "l"(r.bits));
-        return o;
-    }
-    __device__ Pair operator*(Pair r) const {
-        Pair o{};
-        asm("mul.f32x2 %0, %1, %2;" : "=l"(o.bits) : "l"(bits), "l"(r.bits));
-        return o;
-    }
-};
-__device__ Pair fma_pair(Pair a, Pair b, Pair c) {
-    Pair o{};
-    asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(o.bits) : "l"(a.bits), "l"(b.bits), "l"(c.bits));
-    return o;
-}
-__device__ void to_frag(Pair (&out)[kFragP], uint4 f) {
-    const uint32_t v[4]{f.x, f.y, f.z, f.w};
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        out[i] = {((as<unsigned long long>(v[i]) & 0xffff0000ULL) << 32) | (v[i] << 16)};
-}
-__device__ float reg_sum(const Pair (&a)[kFragR][kFragP], const Pair (&b)[kFragR][kFragP]) {
-    Pair s[kFragR];
-#pragma unroll
-    for (int r = 0; r < kFragR; ++r)
-        s[r] = fma_pair(a[r][0], b[r][0], a[r][1] * b[r][1]) +
-               fma_pair(a[r][2], b[r][2], a[r][3] * b[r][3]);
-    const Pair tot = (s[0] + s[1]) + s[2];
-    return __uint_as_float(as<uint32_t>(tot.bits)) + __uint_as_float(as<uint32_t>(tot.bits >> 32));
-}
-struct GateSums {
-    float hsq, ksq, dot;
-};
-__device__ GateSums warp_sum(GateSums s, int st) {
-#pragma unroll
-    for (; st > 0; st /= 2)
-        s.hsq += __shfl_xor_sync(kFull, s.hsq, st), s.ksq += __shfl_xor_sync(kFull, s.ksq, st),
-            s.dot += __shfl_xor_sync(kFull, s.dot, st);
-    return s;
-}
-__device__ float div_f32(float2 p) {
-    float r{};
-    asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(p.x), "f"(p.y));
-    return r;
-}
-struct GateIn {
-    const uint4 *proj, *qw, *kw;
-};
-__device__ __forceinline__ float gate_coeff(GateSums sums) {
-    float rh{};
-    float rk{};
-    float root{};
-    float ex{};
-    asm("rsqrt.approx.ftz.f32 %0, %1;"
-        : "=f"(rh)
-        : "f"(div_f32({sums.hsq, hidden_width}) + rms_epsilon));
-    asm("rsqrt.approx.ftz.f32 %0, %1;"
-        : "=f"(rk)
-        : "f"(div_f32({sums.ksq, hidden_width}) + rms_epsilon));
-    const float sc = (rh * rk) * kInvSqrt * sums.dot;
-    asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(root) : "f"(fmaxf(fabsf(sc), kMixEps)));
-    asm("ex2.approx.f32 %0, %1;" : "=f"(ex) : "f"((sc < 0.0F ? root : -root) * kLog2E));
-    return div_f32({1.0F, 1.0F + ex});
-}
-__global__ void gate(uint4* res, GateIn in, const uint16_t* imask) {
-    const auto row = as<size_t>(blockIdx.x / hc_streams);
-    if (imask != nullptr && imask[row] != 0)
-        return;
-    const auto st = as<size_t>(blockIdx.x % hc_streams);
-    const auto woff = st * (hidden_width / kFragW);
-    const int tid = as<int>(threadIdx.x);
-    const int lane = tid % kWarp;
-    const int warp = tid / kWarp;
-    auto* hid = res + (row * hc_streams * hidden_width / kFragW) + woff;
-    const auto* proj = in.proj + (row * kProjW / kFragW);
-    const auto* key = proj + woff;
-    const auto* val = proj + (hc_streams * hidden_width / kFragW);
-    Pair x[kFragR][kFragP];
-    Pair k[kFragR][kFragP];
-    Pair q[kFragR][kFragP];
-#pragma unroll
-    for (int i = 0; i < kFragR; ++i) {
-        const int f = tid + (i * kThr);
-        const bool ok = (i * kRowW) + (tid * kFragW) < hidden_width;
-        const uint4 z{};
-        Pair g[kFragP];
-        to_frag(x[i], ok ? hid[f] : z), to_frag(k[i], ok ? key[f] : z),
-            to_frag(q[i], ok ? in.qw[woff + f] : z), to_frag(g, ok ? in.kw[woff + f] : z);
-#pragma unroll
-        for (int p = 0; p < kFragP; ++p)
-            q[i][p] = (x[i][p] * q[i][p]) * g[p];
-    }
-    GateSums sums = warp_sum({reg_sum(x, x), reg_sum(k, k), reg_sum(q, k)}, kWarp / 2);
-    __shared__ GateSums wsums[kWpb];
-    __shared__ float gval;
-    if (lane == 0)
-        wsums[warp] = sums;
-    __syncthreads();
-    if (warp == 0) {
-        sums = warp_sum(wsums[lane % kWpb], kWpb / 2);
-        if (lane == 0)
-            gval = gate_coeff(sums);
-    }
-    __syncthreads();
-    const auto bits = as<unsigned long long>(__float_as_uint(gval));
-    const Pair gp{(bits << 32) | bits};
-#pragma unroll
-    for (int i = 0; i < kFragR; ++i) {
-        const int f = tid + (i * kThr);
-        if ((i * kRowW) + (tid * kFragW) < hidden_width) {
-            Pair v[kFragP];
-            to_frag(v, val[f]);
-            uint32_t out[kFragP];
-#pragma unroll
-            for (int p = 0; p < kFragP; ++p) {
-                const Pair r = fma_pair(gp, v[p], x[i][p]);
-                asm("cvt.rn.bf16x2.f32 %0, %1, %2;"
-                    : "=r"(out[p])
-                    : "f"(__uint_as_float(as<uint32_t>(r.bits >> 32))),
-                      "f"(__uint_as_float(as<uint32_t>(r.bits))));
-            }
-            hid[f] = make_uint4(out[0], out[1], out[2], out[3]);
-        }
-    }
-}
 }
 size_t mhc_packed_proj_bytes() noexcept {
     return as<size_t>(kPackElems) * sizeof(uint4);
@@ -880,8 +896,13 @@ cudaError_t mhc_prepare_shifted(int32_t dev) {
                                             cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
         e != cudaSuccess)
         return e;
-    return cudaFuncSetAttribute(retained_shifted<true, 2>,
-                                cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    if (const auto e = cudaFuncSetAttribute(retained_shifted<true, 2>,
+                                            cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+        e != cudaSuccess)
+        return e;
+    if (const auto e = prep_ar_ntile<1>(dev); e != cudaSuccess)
+        return e;
+    return prep_ar_ntile<2>(dev);
 }
 cudaError_t mhc_pack_proj(const float* proj, void* packed, cudaStream_t s) {
     pack_mhc_proj_k<<<(kPackElems + kThr - 1) / kThr, kThr, 0, s>>>(proj, as<uint4*>(packed));
@@ -889,6 +910,38 @@ cudaError_t mhc_pack_proj(const float* proj, void* packed, cudaStream_t s) {
 }
 int32_t mhc_shifted_supported(int32_t rows) noexcept {
     return ok_rows(rows) ? 1 : 0;
+}
+int32_t mhc_ar_shifted_supported(int32_t rows) noexcept {
+    return rows > 0 && rows <= kArMaxRows ? 1 : 0;
+}
+cudaError_t mhc_launch_ar_shifted(const SglangOpsDeepSeekMhcShiftedV1* req,
+                                  const SglangOpsDeepSeekArPeersV1* ar, cudaStream_t s) {
+    if (req == nullptr || ar == nullptr || req->packed == nullptr || req->branch_out == nullptr ||
+        req->post_out == nullptr || req->rows <= 0 || req->rows > kArMaxRows || ar->rank < 0 ||
+        ar->rank >= SGLANG_OPS_DEEPSEEK_DEP_RANKS)
+        return cudaErrorInvalidValue;
+    if (as<size_t>(req->rows) * 3U * kArRowBytes > ar->buffer_size_bytes)
+        return cudaErrorInvalidValue;
+    for (int r = 0; r < SGLANG_OPS_DEEPSEEK_DEP_RANKS; ++r)
+        if (ar->uc_ptrs[r] == 0 || ar->flags[r] == nullptr)
+            return cudaErrorInvalidValue;
+    int dev = -1;
+    if (const auto e = cudaGetDevice(&dev); e != cudaSuccess)
+        return e;
+    const MhcPrenormBatch b{req->residual, req->previous, req->current, req->input, req->rows};
+    const ShiftedW sw{req->scale, req->base, req->norm, as<const uint4*>(req->packed)};
+    const int nt = b.rows <= 96 ? 1 : 2;
+    const int ncl = dev >= 0 && dev < 64
+                        ? ar_max_clusters_slot(dev, nt - 1).load(std::memory_order_relaxed)
+                        : 0;
+    const int lim = ncl > 0 ? ncl : 8;
+    const int ny = (b.rows + (nt * kToks) - 1) / (nt * kToks);
+    const dim3 grid(kSlices, std::min(ny, lim));
+    if (nt == 1)
+        return launch_ar_rank<1>(ar->rank, grid, b, sw, as<const bf16*>(req->branch_out),
+                                 as<bf16*>(req->post_out), *ar, s);
+    return launch_ar_rank<2>(ar->rank, grid, b, sw, as<const bf16*>(req->branch_out),
+                             as<bf16*>(req->post_out), *ar, s);
 }
 cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t with_post,
                                cudaStream_t s) {
@@ -917,27 +970,6 @@ cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t
     }
     return cudaGetLastError();
 }
-cudaError_t widen_target_scores(const void* in, float* out, int32_t rows, cudaStream_t s) {
-    const int pairs = rows * (vocabulary / 2);
-    widen<<<(pairs + kThr - 1) / kThr, kThr, 0, s>>>(as<const ushort2*>(in),
-                                                     reinterpret_cast<float2*>(out), pairs);
-    return cudaGetLastError();
-}
-size_t ordinary_sampling_tile_bytes(int32_t rows) noexcept {
-    return as<size_t>(rows) * kTiles * sizeof(Tile);
-}
-cudaError_t sample_ordinary(const OrdinarySampling* b, int32_t rows, cudaStream_t s) {
-    if (rows == 0)
-        return cudaSuccess;
-    if (b == nullptr)
-        return cudaErrorInvalidValue;
-    const dim3 g(kTiles, as<unsigned>(rows));
-    find_maximum<<<g, kThr, 0, s>>>(*b);
-    if (b->weights != nullptr)
-        calc_weights<<<g, kThr, 0, s>>>(*b), calc_masses<<<g, kThr, 0, s>>>(*b);
-    select_token<<<rows, kThr, 0, s>>>(*b);
-    return cudaGetLastError();
-}
 cudaError_t engram_pack_requests(const int32_t* h, const uint32_t* tm, EngramHashLayout l,
                                  int32_t n, int32_t rank, EngramRoutes r, cudaStream_t s) {
     pack_requests<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(h, tm, as<unsigned>(n), l, rank, r);
@@ -962,13 +994,6 @@ cudaError_t engram_gather_p2p(const int32_t* h, const uint32_t* tm, EngramHashLa
     const int n = rows * engram_columns;
     gather_p2p<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(h, tm, as<unsigned>(rows), l, peers,
                                                       as<uint4*>(out));
-    return cudaGetLastError();
-}
-cudaError_t engram_gate(void* res, const void* qw, const void* proj, const void* kw,
-                        const uint16_t* imask, int32_t rows, cudaStream_t s) {
-    gate<<<rows * hc_streams, kThr, 0, s>>>(
-        as<uint4*>(res), {as<const uint4*>(proj), as<const uint4*>(qw), as<const uint4*>(kw)},
-        imask);
     return cudaGetLastError();
 }
 }

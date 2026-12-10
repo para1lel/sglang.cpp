@@ -3,6 +3,7 @@
 #include <cuda/atomic>
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,7 @@ constexpr float kQuantEpsilon = 1.0e-10F;
 constexpr float kRmsEpsilon = 1.0e-6F;
 
 constexpr int kTsThreads = 128;
+constexpr int kTp4TsThreads = 320;
 constexpr int kNarrow = 10;
 constexpr int kPack = sizeof(uint4) / kElementSize;
 constexpr std::uint32_t kSentinel = 0x80000000U;
@@ -31,7 +33,8 @@ constexpr int kRowPacks = kTokenDim / kPack;
 constexpr int kTsBlocks = kRowPacks / kTsThreads;
 constexpr int kTsGrid = kTwoshotRows * kTsBlocks;
 constexpr int kPerThread = (kRowPacks + kBlockThreads - 1) / kBlockThreads;
-static_assert(kTwoshotRows % kTpRanks == 0 && kRowPacks % kTsThreads == 0 &&
+static_assert(kTwoshotRows % kTp2Ranks == 0 && kRowPacks % kTsThreads == 0 &&
+              kRowPacks % kTp4TsThreads == 0 && kTp4TwoshotRows % kMaxTpRanks == 0 &&
               kTokenDim % kBlockThreads == 0 && kTokenDim % kFp8GroupSize == 0);
 
 __device__ __forceinline__ float warp_sum(float value) {
@@ -252,12 +255,24 @@ __device__ Pack add_packs(const Pack& a, const Pack& b) {
     return o;
 }
 
+__device__ Pack add_packs4(const Pack& p0, const Pack& p1, const Pack& p2, const Pack& p3) {
+    Pack o{};
+#pragma unroll
+    for (int i = 0; i < kPack; ++i) {
+        const float s01 = __bfloat162float(p0.e[i]) + __bfloat162float(p1.e[i]);
+        const float s012 = s01 + __bfloat162float(p2.e[i]);
+        o.e[i] = __float2bfloat16_rn(s012 + __bfloat162float(p3.e[i]));
+    }
+    return o;
+}
+
 struct ArArgs {
     uint4* vals;
     void* loc;
-    void* peer;
+    void* peers[kMaxTpRanks];
     void* mc;
     LamportState* flags;
+    unsigned num_rows;
 };
 
 template <int R> __global__ __launch_bounds__(1024) void oneshot_ar(ArArgs a) {
@@ -268,31 +283,31 @@ template <int R> __global__ __launch_bounds__(1024) void oneshot_ar(ArArgs a) {
     Pack v{a.vals[idx]};
     Pack rem{};
     sanitize(v);
-    store_mc(f.cur(a.mc) + ((((std::size_t{row} * kTpRanks) + R) * kRowPacks) + off), v.u);
+    store_mc(f.cur(a.mc) + ((((std::size_t{row} * kTp2Ranks) + R) * kRowPacks) + off), v.u);
     __cluster_barrier_arrive();
     __cluster_barrier_wait();
     if (blockIdx.y == 0 && threadIdx.x == 0)
         f.inc();
     f.clear(a.loc, 0), f.clear(a.loc, 1);
-    const auto poff = ((((std::size_t{row} * kTpRanks) + (1 - R)) * kRowPacks) + off);
+    const auto poff = ((((std::size_t{row} * kTp2Ranks) + (1 - R)) * kRowPacks) + off);
     while (!poll_pack(f.cur(a.loc) + poff, rem)) {
     }
     a.vals[idx] = (R == 0 ? add_packs(v, rem) : add_packs(rem, v)).u;
-    f.rotate(gridDim.x, {gridDim.x * kTpRanks * kRowBytes, 0});
+    f.rotate(gridDim.x, {gridDim.x * kTp2Ranks * kRowBytes, 0});
 }
 
 __global__ __launch_bounds__(kTsThreads) void twoshot_ar(ArArgs a, int r) {
     const unsigned row = blockIdx.x;
     const unsigned off = (blockIdx.y * kTsThreads) + threadIdx.x;
     const unsigned idx = (row * kRowPacks) + off;
-    const unsigned soff = ((row / kTpRanks) * kTpRanks * kRowPacks) + off;
-    const bool own = (row % kTpRanks) == static_cast<unsigned>(r);
+    const unsigned soff = ((row / kTp2Ranks) * kTp2Ranks * kRowPacks) + off;
+    const bool own = (row % kTp2Ranks) == static_cast<unsigned>(r);
     Lamport<2> f(a.flags);
     auto* sloc = f.cur(a.loc);
     Pack v{a.vals[idx]};
     Pack res{};
     sanitize(v);
-    (own ? sloc : f.cur(a.peer))[soff + (static_cast<unsigned>(r) * kRowPacks)] = v.u;
+    (own ? sloc : f.cur(a.peers[1 - r]))[soff + (static_cast<unsigned>(r) * kRowPacks)] = v.u;
     f.clear(a.loc, 0);
     if (own) {
         Pack r0{};
@@ -307,7 +322,105 @@ __global__ __launch_bounds__(kTsThreads) void twoshot_ar(ArArgs a, int r) {
     }
     a.vals[idx] = res.u;
     f.rotate(gridDim.x * gridDim.y,
-             {(gridDim.x + (gridDim.x % kTpRanks)) * kRowBytes, gridDim.x * kRowBytes});
+             {(gridDim.x + (gridDim.x % kTp2Ranks)) * kRowBytes, gridDim.x * kRowBytes});
+}
+
+template <int R> __global__ __launch_bounds__(kRowPacks) void oneshot_ar_tp4(ArArgs a) {
+    const unsigned num_rows = a.num_rows;
+    const unsigned off = (blockIdx.y * blockDim.x) + threadIdx.x;
+    Lamport<1> f(a.flags);
+    auto* mc_cur = f.cur(a.mc);
+    auto* loc_cur = f.cur(a.loc);
+    Pack v0{};
+    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
+        const unsigned idx = (row * kRowPacks) + off;
+        Pack v{a.vals[idx]};
+        sanitize(v);
+        if (row == blockIdx.x)
+            v0 = v;
+        store_mc(mc_cur + ((((std::size_t{row} * kMaxTpRanks) + R) * kRowPacks) + off), v.u);
+    }
+    __cluster_barrier_arrive();
+    __cluster_barrier_wait();
+    if (blockIdx.y == 0 && threadIdx.x == 0)
+        f.inc();
+    f.clear(a.loc, 0), f.clear(a.loc, 1);
+    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
+        const unsigned idx = (row * kRowPacks) + off;
+        Pack p[kMaxTpRanks]{};
+        if (row == blockIdx.x) {
+            p[R] = v0;
+        } else {
+            p[R].u = a.vals[idx];
+            sanitize(p[R]);
+        }
+#pragma unroll
+        for (int k = 0; k < kMaxTpRanks; ++k) {
+            if (k != R) {
+                const auto poff = ((((std::size_t{row} * kMaxTpRanks) + k) * kRowPacks) + off);
+                while (!poll_pack(loc_cur + poff, p[k])) {
+                }
+            }
+        }
+        a.vals[idx] = add_packs4(p[0], p[1], p[2], p[3]).u;
+    }
+    f.rotate(gridDim.x, {num_rows * kMaxTpRanks * kRowBytes, 0});
+}
+
+__global__ __launch_bounds__(kTp4TsThreads) void twoshot_ar_tp4(ArArgs a, int r) {
+    constexpr unsigned kPacksPerThread = kRowPacks / kTp4TsThreads;
+    const unsigned num_rows = a.num_rows;
+    Lamport<2> f(a.flags);
+    auto* sloc = f.cur(a.loc);
+    auto* mc_s1 = f.cur(a.mc, 1);
+    auto* loc_s1 = f.cur(a.loc, 1);
+    const std::size_t r_off = static_cast<std::size_t>(r) * kRowPacks;
+    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
+        const unsigned owner = row % kMaxTpRanks;
+        const std::size_t soff = std::size_t{row / kMaxTpRanks} * kMaxTpRanks * kRowPacks;
+        auto* dst = f.cur(a.peers[owner]) + soff + r_off;
+#pragma unroll
+        for (unsigned p = 0; p < kPacksPerThread; ++p) {
+            const unsigned off = threadIdx.x + (p * kTp4TsThreads);
+            Pack v{a.vals[(std::size_t{row} * kRowPacks) + off]};
+            sanitize(v);
+            dst[off] = v.u;
+        }
+    }
+    f.clear(a.loc, 0);
+    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
+        if ((row % kMaxTpRanks) != static_cast<unsigned>(r))
+            continue;
+        const std::size_t soff = std::size_t{row / kMaxTpRanks} * kMaxTpRanks * kRowPacks;
+#pragma unroll
+        for (unsigned p = 0; p < kPacksPerThread; ++p) {
+            const unsigned off = threadIdx.x + (p * kTp4TsThreads);
+            Pack vals[kMaxTpRanks]{};
+#pragma unroll
+            for (int k = 0; k < kMaxTpRanks; ++k) {
+                const std::size_t koff = static_cast<std::size_t>(k) * kRowPacks;
+                while (!poll_pack(sloc + soff + koff + off, vals[k])) {
+                }
+            }
+            auto red = add_packs4(vals[0], vals[1], vals[2], vals[3]);
+            sanitize(red);
+            store_mc(mc_s1 + (std::size_t{row} * kRowPacks) + off, red.u);
+        }
+    }
+    f.clear(a.loc, 1), f.arrive();
+    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
+#pragma unroll
+        for (unsigned p = 0; p < kPacksPerThread; ++p) {
+            const unsigned off = threadIdx.x + (p * kTp4TsThreads);
+            const std::size_t idx = (std::size_t{row} * kRowPacks) + off;
+            Pack res{};
+            while (!poll_pack(loc_s1 + idx, res)) {
+            }
+            a.vals[idx] = res.u;
+        }
+    }
+    const unsigned s0_rows = ((num_rows + kMaxTpRanks - 1U) / kMaxTpRanks) * kMaxTpRanks;
+    f.rotate(gridDim.x, {s0_rows * kRowBytes, num_rows * kRowBytes});
 }
 
 __global__ void init_lamport_k(std::uint32_t* t, std::size_t n, LamportState* f, std::uint32_t bs) {
@@ -387,7 +500,7 @@ __launch_bounds__(kBlockThreads) void rn_kernel(const __grid_constant__ RnArgs<M
         if (pk < kRowPacks) {
             vals[i].u = reinterpret_cast<const uint4*>(branch)[pk];
             sanitize(vals[i]);
-            store_mc(f.cur(p.mc) + ((((row * kTpRanks) + R) * kRowPacks) + pk), vals[i].u);
+            store_mc(f.cur(p.mc) + ((((row * kTp2Ranks) + R) * kRowPacks) + pk), vals[i].u);
             const auto lane = std::size_t{pk} * kPack;
             stage_rms_vector_async(static_cast<const Bf16*>(out.residual) + lane, rval + lane);
             stage_rms_vector_async(p.gain + lane, gval + lane);
@@ -395,11 +508,11 @@ __launch_bounds__(kBlockThreads) void rn_kernel(const __grid_constant__ RnArgs<M
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     f.arrive(), f.clear(p.loc, 0), f.clear(p.loc, 1);
-    const auto* const peer = f.cur(p.loc) + (((row * kTpRanks) + (1 - R)) * kRowPacks);
+    const auto* const peer = f.cur(p.loc) + (((row * kTp2Ranks) + (1 - R)) * kRowPacks);
     if (!finish_rn_poll<R, cancel>(peer, vals, bval, branch, p.rej, p.epoch))
         return;
     rms_quantize_staged_packed({reinterpret_cast<Bf16*>(bval), rval, gval}, out);
-    f.rotate(gridDim.x, {gridDim.x * kTpRanks * kRowBytes, 0});
+    f.rotate(gridDim.x, {gridDim.x * kTp2Ranks * kRowBytes, 0});
 }
 
 bool aln(const void* p, std::size_t a) {
@@ -423,9 +536,9 @@ template <typename K> bool rn_ready(int mps, K k, int rows) {
 bool preflight(MnnvlAllReduce& m, void* const bufs[], const cudaStream_t st[]) {
     if (m.failed)
         throw std::runtime_error("MNNVL failed earlier.");
-    cudaStreamCaptureStatus cap[kTpRanks];
-    unsigned long long cid[kTpRanks]{};
-    for (int r = 0; r < kTpRanks; ++r) {
+    cudaStreamCaptureStatus cap[kMaxTpRanks];
+    unsigned long long cid[kMaxTpRanks]{};
+    for (int r = 0; r < m.num_ranks; ++r) {
         int dev = -1;
         if (cudaStreamGetDevice(st[r], &dev) != cudaSuccess || dev != m.devices[r] ||
             !aln(bufs[r], 16))
@@ -440,14 +553,15 @@ bool preflight(MnnvlAllReduce& m, void* const bufs[], const cudaStream_t st[]) {
         }
     }
     const bool active = cap[0] == cudaStreamCaptureStatusActive;
-    if (cap[0] != cap[1] || (active && (cid[0] == 0 || cid[0] != cid[1])))
-        throw std::invalid_argument("MNNVL requires one capture across both ranks.");
+    for (int r = 1; r < m.num_ranks; ++r)
+        if (cap[0] != cap[r] || (active && (cid[0] == 0 || cid[0] != cid[r])))
+            throw std::invalid_argument("MNNVL requires one capture across all ranks.");
     return active;
 }
 
 bool valid_rn(void* const bufs[], const cudaStream_t st[], const SglangGpuRmsRowV2* const rows[],
               const void* const gains[], int w) {
-    for (int r = 0; r < kTpRanks; ++r) {
+    for (int r = 0; r < kTp2Ranks; ++r) {
         if (st[r] == nullptr || rows[r] == nullptr || !aln(bufs[r], 16) || !aln(gains[r], 16))
             return false;
         for (int i = 0; i < w; ++i) {
@@ -467,7 +581,7 @@ bool valid_rn(void* const bufs[], const cudaStream_t st[], const SglangGpuRmsRow
     m.failed = true;
     if (ep != 0 && r > 0) {
         PairAtomic(*m.wide_rejected).store(ep, cuda::memory_order_release);
-        for (int p = 0; p < kTpRanks; ++p)
+        for (int p = 0; p < kTp2Ranks; ++p)
             (void)cudaStreamSynchronize(st[p]);
     }
     throw std::runtime_error(cudaGetErrorString(err));
@@ -492,7 +606,7 @@ bool launch_rn(MnnvlAllReduce& m, void* const bufs[], const cudaStream_t st[],
     }
     constexpr auto ks = std::array{rn_kernel<0, MaxRows>, rn_kernel<1, MaxRows>};
     const CallerDevice scope;
-    for (int r = 0; r < kTpRanks; ++r) {
+    for (int r = 0; r < kTp2Ranks; ++r) {
         RnArgs<MaxRows> a{};
         a.branch = static_cast<Bf16*>(bufs[r]), a.gain = static_cast<const Bf16*>(gains[r]);
         a.loc = reinterpret_cast<void*>(m.uc_ptrs[r]), a.mc = reinterpret_cast<void*>(m.mc_va);
@@ -509,11 +623,23 @@ bool launch_rn(MnnvlAllReduce& m, void* const bufs[], const cudaStream_t st[],
     return true;
 }
 
+cudaError_t launch_tp4_oneshot(const cudaLaunchConfig_t& cfg, const ArArgs& a, int r) {
+    switch (r) {
+    case 0:
+        return cudaLaunchKernelEx(&cfg, oneshot_ar_tp4<0>, a);
+    case 1:
+        return cudaLaunchKernelEx(&cfg, oneshot_ar_tp4<1>, a);
+    case 2:
+        return cudaLaunchKernelEx(&cfg, oneshot_ar_tp4<2>, a);
+    default:
+        return cudaLaunchKernelEx(&cfg, oneshot_ar_tp4<3>, a);
+    }
+}
 }
 
 bool MnnvlAllReduce::supports_twoshot(std::size_t elements) const noexcept {
-    return !failed && twoshot_supported && elements > max_elements && elements <= kTwoshotCount &&
-           elements % kTokenDim == 0;
+    return !failed && twoshot_supported && elements > max_elements &&
+           elements <= twoshot_max_elements && elements % kTokenDim == 0;
 }
 
 void MnnvlAllReduce::init_lamport() {
@@ -521,64 +647,120 @@ void MnnvlAllReduce::init_lamport() {
     const std::uint64_t per = usable / kNumLamportBuffers / kBufferAlignment * kBufferAlignment;
     if (per > 0xFFFFFFFFULL)
         throw std::runtime_error("Workspace exceeds Lamport width.");
-    buffer_size_bytes = static_cast<std::uint32_t>(per),
-    twoshot_supported = per >= kTwoshotBufferBytes;
+    buffer_size_bytes = static_cast<std::uint32_t>(per);
+    const std::size_t ts_req =
+        num_ranks == kTp2Ranks ? kTwoshotBufferBytes : kTp4TwoshotBufferBytes;
+    twoshot_supported = per >= ts_req;
     const auto foff = round_up(usable, kBufferAlignment);
     const CallerDevice scope;
-    for (int r = 0; r < kTpRanks; ++r) {
+    for (int r = 0; r < num_ranks; ++r) {
         select_device(devices[r], "Select rank device");
         flags[r] = reinterpret_cast<LamportState*>(uc_ptrs[r] + foff);
         init_lamport_k<<<256, 256>>>(reinterpret_cast<std::uint32_t*>(uc_ptrs[r]),
                                      usable / sizeof(std::uint32_t), flags[r], buffer_size_bytes);
         check_cuda(cudaGetLastError(), "Init Lamport");
     }
-    for (int r = 0; r < kTpRanks; ++r) {
+    max_oneshot_blocks = 0;
+    max_twoshot_blocks = 0;
+    for (int r = 0; r < num_ranks; ++r) {
         select_device(devices[r], "Select rank device");
         check_cuda(cudaDeviceSynchronize(), "Sync");
-        int act = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&act, twoshot_ar, kTsThreads, 0) !=
-            cudaSuccess)
-            (void)cudaGetLastError(), twoshot_supported = false;
-        else
-            twoshot_supported &= act * multiprocessors[r] >= kTsGrid;
-        rn_ok[0] &= rn_ready(multiprocessors[r], r == 0 ? rn_kernel<0, 10> : rn_kernel<1, 10>, 10);
-        rn_ok[1] &= rn_ready(multiprocessors[r], r == 0 ? rn_kernel<0, 40> : rn_kernel<1, 40>, 40);
-        rn_ok[2] &= rn_ready(multiprocessors[r], r == 0 ? rn_kernel<0, 80> : rn_kernel<1, 80>, 80);
+        if (num_ranks == kTp2Ranks) {
+            int act = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&act, twoshot_ar, kTsThreads, 0) !=
+                cudaSuccess)
+                (void)cudaGetLastError(), twoshot_supported = false;
+            else
+                twoshot_supported &= act * multiprocessors[r] >= kTsGrid;
+            rn_ok[0] &=
+                rn_ready(multiprocessors[r], r == 0 ? rn_kernel<0, 10> : rn_kernel<1, 10>, 10);
+            rn_ok[1] &=
+                rn_ready(multiprocessors[r], r == 0 ? rn_kernel<0, 40> : rn_kernel<1, 40>, 40);
+            rn_ok[2] &=
+                rn_ready(multiprocessors[r], r == 0 ? rn_kernel<0, 80> : rn_kernel<1, 80>, 80);
+        } else {
+            int os_act = 0;
+            int ts_act = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&os_act, oneshot_ar_tp4<0>, kRowPacks,
+                                                              0) != cudaSuccess ||
+                os_act <= 0)
+                throw std::runtime_error("TP4 oneshot occupancy unavailable.");
+            const int os_blk = os_act * multiprocessors[r];
+            max_oneshot_blocks = r == 0 ? os_blk : std::min(max_oneshot_blocks, os_blk);
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ts_act, twoshot_ar_tp4,
+                                                              kTp4TsThreads, 0) != cudaSuccess ||
+                ts_act <= 0) {
+                (void)cudaGetLastError(), twoshot_supported = false;
+            } else {
+                const int ts_blk = ts_act * multiprocessors[r];
+                max_twoshot_blocks = r == 0 ? ts_blk : std::min(max_twoshot_blocks, ts_blk);
+            }
+        }
+    }
+    if (num_ranks == kMaxTpRanks) {
+        if (per < kTp4OneshotBufferBytes)
+            throw std::runtime_error("TP4 Lamport workspace too small for oneshot.");
+        twoshot_supported &= max_twoshot_blocks > 0;
     }
 }
 
 void MnnvlAllReduce::allreduce_bf16(void* const bufs[], const cudaStream_t ss[], std::size_t n,
                                     bool two_shot) {
     if (n == 0 || n % kTokenDim != 0 || (!two_shot && n > max_elements) ||
-        (two_shot && !supports_twoshot(n)) || bufs[0] == nullptr || bufs[1] == nullptr ||
-        ss[0] == nullptr || ss[1] == nullptr)
+        (two_shot && !supports_twoshot(n)) || bufs == nullptr || ss == nullptr)
         throw std::invalid_argument("Invalid MNNVL allreduce arguments.");
+    for (int r = 0; r < num_ranks; ++r)
+        if (bufs[r] == nullptr || ss[r] == nullptr)
+            throw std::invalid_argument("Invalid MNNVL allreduce arguments.");
     const bool cap = preflight(*this, bufs, ss);
     const int toks = static_cast<int>(n / kTokenDim);
     const CallerDevice scope;
-    for (int r = 0; r < kTpRanks; ++r) {
+    for (int r = 0; r < num_ranks; ++r) {
         auto err = cudaSetDevice(devices[r]);
         if (err == cudaSuccess) {
             ArArgs a{};
             a.vals = reinterpret_cast<uint4*>(bufs[r]), a.loc = reinterpret_cast<void*>(uc_ptrs[r]);
-            a.peer = reinterpret_cast<void*>(uc_ptrs[1 - r]);
+            for (int k = 0; k < num_ranks; ++k)
+                a.peers[k] = reinterpret_cast<void*>(uc_ptrs[k]);
             a.mc = reinterpret_cast<void*>(mc_va), a.flags = flags[r];
+            a.num_rows = static_cast<unsigned>(toks);
             cudaLaunchConfig_t cfg{};
             cfg.stream = ss[r];
-            if (two_shot) {
-                cfg.gridDim = dim3(toks, kTsBlocks), cfg.blockDim = dim3(kTsThreads);
-                err = cudaLaunchKernelEx(&cfg, twoshot_ar, a, r);
+            if (num_ranks == kTp2Ranks) {
+                if (two_shot) {
+                    cfg.gridDim = dim3(toks, kTsBlocks), cfg.blockDim = dim3(kTsThreads);
+                    err = cudaLaunchKernelEx(&cfg, twoshot_ar, a, r);
+                } else {
+                    int cl = 8;
+                    while (toks * cl > min_mps && cl > 1)
+                        cl /= 2;
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeClusterDimension;
+                    attr.val.clusterDim = {1, static_cast<unsigned>(cl), 1};
+                    cfg.gridDim = dim3(toks, cl), cfg.blockDim = dim3(kRowPacks / cl);
+                    cfg.attrs = &attr, cfg.numAttrs = 1;
+                    err = r == 0 ? cudaLaunchKernelEx(&cfg, oneshot_ar<0>, a)
+                                 : cudaLaunchKernelEx(&cfg, oneshot_ar<1>, a);
+                }
+            } else if (two_shot) {
+                const int gx = std::min(toks, max_twoshot_blocks);
+                cfg.gridDim = dim3(gx, 1), cfg.blockDim = dim3(kTp4TsThreads);
+                err = cudaLaunchKernelEx(&cfg, twoshot_ar_tp4, a, r);
             } else {
-                int cl = 8;
-                while (toks * cl > multiprocessors[r] && cl > 1)
-                    cl /= 2;
+                int cl = 1;
+                int gx = std::min(toks, max_oneshot_blocks);
+                if (toks <= min_mps) {
+                    cl = 8;
+                    while (toks * cl > min_mps && cl > 1)
+                        cl /= 2;
+                    gx = toks;
+                }
                 cudaLaunchAttribute attr{};
                 attr.id = cudaLaunchAttributeClusterDimension;
                 attr.val.clusterDim = {1, static_cast<unsigned>(cl), 1};
-                cfg.gridDim = dim3(toks, cl), cfg.blockDim = dim3(kRowPacks / cl);
+                cfg.gridDim = dim3(gx, cl), cfg.blockDim = dim3(kRowPacks / cl);
                 cfg.attrs = &attr, cfg.numAttrs = 1;
-                err = r == 0 ? cudaLaunchKernelEx(&cfg, oneshot_ar<0>, a)
-                             : cudaLaunchKernelEx(&cfg, oneshot_ar<1>, a);
+                err = launch_tp4_oneshot(cfg, a, r);
             }
         }
         if (err != cudaSuccess) {
@@ -592,7 +774,7 @@ void MnnvlAllReduce::allreduce_bf16(void* const bufs[], const cudaStream_t ss[],
 bool MnnvlAllReduce::try_rms_quantize(void* const bufs[], const cudaStream_t ss[],
                                       const SglangGpuRmsRowV2* const rows[],
                                       const void* const gains[], int rc) {
-    if (rc <= 0 || rc > 80)
+    if (num_ranks != kTp2Ranks || rc <= 0 || rc > 80)
         return false;
     if (rc <= kNarrow)
         return launch_rn<kNarrow>(*this, bufs, ss, rows, gains, rc);

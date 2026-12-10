@@ -119,6 +119,7 @@ struct DecoderCallbacks {
     bool buffer_decode_output = false;
     std::function<bool(std::size_t)> on_prompt_admitted;
     std::function<bool(int, const std::shared_ptr<const DecoderTokenLogprobs>&)> on_scored_token;
+    std::function<bool(int)> on_wave_batch;
 };
 
 struct DecoderResult {
@@ -210,6 +211,7 @@ struct SchedulerConfig {
     int32_t dp_size = 1;
     int32_t tp_size = 1;
     int32_t pp_size = 1;
+    int32_t ep_size = 1;
 };
 
 struct DepRankMetrics {

@@ -701,6 +701,7 @@ void complete_openai(const Socket& c, TextCompletionRequest comp, const Tok& tok
                                     term);
         },
         false,
+        wave_batch(st, r.stream),
     };
     try {
         if (const auto res = svc.generate_batch(slot, comp.batch, cb); res && !disconnected(c)) {
@@ -838,6 +839,7 @@ void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& 
     cb.is_cancelled = [&] { return rp.cancelled(); };
     cb.on_admitted = [&] { return rp.start(); };
     cb.on_stream_poll = [&] { return bg ? !rp.cancelled() : st.poll(); };
+    cb.on_wave_batch = wave_batch(st, r.stream && !bg);
     cb.buffer_decode_output = r.stream && !r.anthropic && rp.re == nullptr && !r.media &&
                               r.stop_text.empty() && svc.uses_mtp();
     if (r.options.generated_top_logprobs >= 0)
@@ -906,6 +908,7 @@ void complete_api(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body,
     cb.is_cancelled = [&] { return disconnected(c); };
     cb.on_admitted = [&] { return st.start(); };
     cb.on_stream_poll = [&] { return st.poll(); };
+    cb.on_wave_batch = wave_batch(st);
     cb.buffer_decode_output = true;
     cb.on_token = [&](int id) {
         return st.start() &&

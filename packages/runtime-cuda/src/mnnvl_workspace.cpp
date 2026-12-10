@@ -1,5 +1,6 @@
 #include "sglang/runtime_cuda/detail/runtime.h"
 
+#include <algorithm>
 #include <iostream>
 #include <new>
 #include <stdexcept>
@@ -8,6 +9,11 @@
 
 namespace sglang::runtime_cuda {
 namespace {
+
+constexpr unsigned kOwnMulticastBit = 1U << 8U;
+constexpr unsigned kUcBaseBit = 1U << 8U;
+constexpr unsigned kMcReserveBit = 1U << 9U;
+constexpr unsigned kMcMapBit = 1U << 10U;
 
 void drv(CUresult s, const char* op) {
     if (s == CUDA_SUCCESS)
@@ -28,7 +34,10 @@ CUmemAllocationProp alloc_prop(int dev) noexcept {
 }
 
 void probe_devices(MnnvlAllReduce& m) {
-    for (int r = 0; r < kTpRanks; ++r) {
+    if (m.num_ranks != kTp2Ranks && m.num_ranks != kMaxTpRanks)
+        throw std::runtime_error("MNNVL requires 2 or 4 ranks.");
+    m.min_mps = 0;
+    for (int r = 0; r < m.num_ranks; ++r) {
         int maj = 0;
         int min = 0;
         const auto attr = [&](cudaDeviceAttr a, int& o) {
@@ -38,25 +47,37 @@ void probe_devices(MnnvlAllReduce& m) {
         if (maj != 10 || min != 0)
             throw std::runtime_error("MNNVL requires SM100a devices.");
         attr(cudaDevAttrMultiProcessorCount, m.multiprocessors[r]);
+        m.min_mps = r == 0 ? m.multiprocessors[r] : std::min(m.min_mps, m.multiprocessors[r]);
     }
 }
 
 std::uint64_t size_and_alloc(MnnvlAllReduce& m, RuntimeState& rt, const std::size_t* lims) {
-    m.max_elements = kOneshotMaxBytes / (kElementSize * kTpRanks);
+    std::size_t target_bytes = 0;
+    if (m.num_ranks == kTp2Ranks) {
+        m.max_elements = kOneshotMaxBytes / (kElementSize * kTp2Ranks);
+        m.twoshot_max_elements = kTwoshotCount;
+        target_bytes =
+            (round_up(kOneshotMaxBytes, kBufferAlignment) * kNumLamportBuffers) + kSignalPad;
+    } else {
+        m.max_elements = kTp4OneshotRows * kTokenDim;
+        m.twoshot_max_elements = kTp4TwoshotRows * kTokenDim;
+        const std::size_t per_buf =
+            round_up(std::max(kTp4OneshotBufferBytes, kTp4TwoshotBufferBytes), kBufferAlignment);
+        target_bytes = std::max(kTp4WorkspaceMinBytes, (per_buf * kNumLamportBuffers) + kSignalPad);
+    }
     auto ap = alloc_prop(m.devices[0]);
     std::size_t g = 0;
     drv(cuMemGetAllocationGranularity(&g, &ap, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED), "Alloc gran");
-    m.allocation_size = round_up(
-        (round_up(kOneshotMaxBytes, kBufferAlignment) * kNumLamportBuffers) + kSignalPad, g);
+    m.allocation_size = round_up(target_bytes, g);
     CUmulticastObjectProp mp{};
-    mp.numDevices = kTpRanks;
+    mp.numDevices = static_cast<unsigned>(m.num_ranks);
     std::size_t mg = 0;
     for (int q = 0; q < 2; ++q) {
         mp.size = m.allocation_size;
         drv(cuMulticastGetGranularity(&mg, &mp, CU_MULTICAST_GRANULARITY_RECOMMENDED), "MC gran");
         m.allocation_size = round_up(m.allocation_size, mg);
     }
-    for (int r = 0; r < kTpRanks; ++r) {
+    for (int r = 0; r < m.num_ranks; ++r) {
         if (lims != nullptr && m.allocation_size > lims[r])
             throw std::runtime_error("MNNVL workspace exceeds limit.");
         SglangErrorV1 e{};
@@ -66,16 +87,16 @@ std::uint64_t size_and_alloc(MnnvlAllReduce& m, RuntimeState& rt, const std::siz
             m.charge_mask |= bit(r);
     }
     const CallerDevice scope;
-    for (int r = 0; r < kTpRanks; ++r) {
+    for (int r = 0; r < m.num_ranks; ++r) {
         select_device(m.devices[r], "Select rank"), ap.location.id = m.devices[r];
         drv(cuMemCreate(&m.physical[r], m.allocation_size, &ap, 0), "Create rank buffer");
         m.own_mask |= bit(r);
     }
     mp.size = m.allocation_size;
-    drv(cuMulticastCreate(&m.multicast, &mp), "Create multicast"), m.own_mask |= 1U << 2U;
-    for (int r = 0; r < kTpRanks; ++r)
+    drv(cuMulticastCreate(&m.multicast, &mp), "Create multicast"), m.own_mask |= kOwnMulticastBit;
+    for (int r = 0; r < m.num_ranks; ++r)
         drv(cuMulticastAddDevice(m.multicast, m.devices[r]), "Add multicast device");
-    for (int r = 0; r < kTpRanks; ++r) {
+    for (int r = 0; r < m.num_ranks; ++r) {
         drv(cuMulticastBindMem(m.multicast, 0, m.physical[r], 0, m.allocation_size, 0),
             "Bind multicast");
         m.bound_mask |= bit(r);
@@ -85,20 +106,27 @@ std::uint64_t size_and_alloc(MnnvlAllReduce& m, RuntimeState& rt, const std::siz
 
 void map_all(MnnvlAllReduce& m, std::uint64_t mg) {
     const auto b = m.allocation_size;
-    drv(cuMemAddressReserve(&m.uc_base, b * kTpRanks, mg, 0, 0), "Reserve unicast"),
-        m.uc_mask |= 1U << 2;
-    CUmemAccessDesc acc[kTpRanks]{};
-    for (int r = 0; r < kTpRanks; ++r) {
+    const auto n = static_cast<std::uint64_t>(m.num_ranks);
+    drv(cuMemAddressReserve(&m.uc_base, b * n, mg, 0, 0), "Reserve unicast"),
+        m.uc_mask |= kUcBaseBit;
+    CUmemAccessDesc acc[kMaxTpRanks]{};
+    for (int r = 0; r < m.num_ranks; ++r) {
         m.uc_ptrs[r] = m.uc_base + (static_cast<std::uint64_t>(r) * b);
         drv(cuMemMap(m.uc_ptrs[r], b, 0, m.physical[r], 0), "Map unicast");
         m.uc_mask |= bit(r);
         acc[r].location.type = CU_MEM_LOCATION_TYPE_DEVICE, acc[r].location.id = m.devices[r];
         acc[r].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
-    drv(cuMemSetAccess(m.uc_base, b * kTpRanks, acc, kTpRanks), "Unicast access");
-    drv(cuMemAddressReserve(&m.mc_va, b, mg, 0, 0), "Reserve multicast"), m.uc_mask |= 1U << 3;
-    drv(cuMemMap(m.mc_va, b, 0, m.multicast, 0), "Map multicast"), m.uc_mask |= 1U << 4;
-    drv(cuMemSetAccess(m.mc_va, b, acc, kTpRanks), "Multicast access");
+    drv(cuMemSetAccess(m.uc_base, b * n, acc, static_cast<std::size_t>(m.num_ranks)),
+        "Unicast access");
+    drv(cuMemAddressReserve(&m.mc_va, b, mg, 0, 0), "Reserve multicast"),
+        m.uc_mask |= kMcReserveBit;
+    drv(cuMemMap(m.mc_va, b, 0, m.multicast, 0), "Map multicast"), m.uc_mask |= kMcMapBit;
+    drv(cuMemSetAccess(m.mc_va, b, acc, static_cast<std::size_t>(m.num_ranks)), "Multicast access");
+    if (m.num_ranks != kTp2Ranks) {
+        m.rn_ok[0] = m.rn_ok[1] = m.rn_ok[2] = false;
+        return;
+    }
     void* mem = nullptr;
     void* dev = nullptr;
     const CallerDevice scope;
@@ -115,7 +143,8 @@ void map_all(MnnvlAllReduce& m, std::uint64_t mg) {
 
 }
 
-MnnvlAllReduce::MnnvlAllReduce(const std::vector<int>& devs) : devices(devs) {
+MnnvlAllReduce::MnnvlAllReduce(const std::vector<int>& devs)
+    : devices(devs), num_ranks(static_cast<int>(devs.size())) {
 }
 
 MnnvlAllReduce::~MnnvlAllReduce() {
@@ -123,17 +152,17 @@ MnnvlAllReduce::~MnnvlAllReduce() {
 }
 
 void MnnvlAllReduce::release() {
-    if ((uc_mask & (1U << 4)) != 0U)
+    if ((uc_mask & kMcMapBit) != 0U)
         (void)cuMemUnmap(mc_va, allocation_size);
-    if ((uc_mask & (1U << 3)) != 0U)
+    if ((uc_mask & kMcReserveBit) != 0U)
         (void)cuMemAddressFree(mc_va, allocation_size);
-    for (int r = kTpRanks - 1; r >= 0; --r)
+    for (int r = num_ranks - 1; r >= 0; --r)
         if ((uc_mask & bit(r)) != 0U)
             (void)cuMemUnmap(uc_ptrs[r], allocation_size);
-    if ((uc_mask & (1U << 2U)) != 0U)
-        (void)cuMemAddressFree(uc_base, allocation_size * kTpRanks);
+    if ((uc_mask & kUcBaseBit) != 0U)
+        (void)cuMemAddressFree(uc_base, allocation_size * static_cast<std::uint64_t>(num_ranks));
     uc_mask = 0;
-    for (int r = kTpRanks - 1; r >= 0; --r) {
+    for (int r = num_ranks - 1; r >= 0; --r) {
         if ((bound_mask & bit(r)) != 0U)
             (void)cuMulticastUnbind(multicast, devices[r], 0, allocation_size);
         if ((own_mask & bit(r)) != 0U)
@@ -143,7 +172,7 @@ void MnnvlAllReduce::release() {
             arenas[r] = nullptr;
         }
     }
-    if ((own_mask & (1U << 2)) != 0U)
+    if ((own_mask & kOwnMulticastBit) != 0U)
         (void)cuMemRelease(multicast);
     own_mask = bound_mask = charge_mask = 0;
     if (wide_rejected != nullptr)
@@ -168,9 +197,13 @@ bool MnnvlAllReduce::initialize(RuntimeState& rt, const std::size_t* lims) {
     const bool ready = std::string_view(reason) == "ok";
     if (!ready)
         release();
-    std::cout << "tp2_transport status=" << (ready ? "mnnvl" : "nccl") << " ranks=" << kTpRanks
-              << " devices=" << devices[0] << ',' << devices[1]
-              << " oneshot_max_bytes=" << kOneshotMaxBytes
+    std::cout << (num_ranks == kTp2Ranks ? "tp2_transport" : "tp4_transport")
+              << " status=" << (ready ? "mnnvl" : "nccl") << " ranks=" << num_ranks << " devices=";
+    for (int r = 0; r < num_ranks; ++r)
+        std::cout << (r != 0 ? "," : "") << devices[r];
+    const std::uint64_t os_bytes =
+        num_ranks == kTp2Ranks ? kOneshotMaxBytes : kTp4OneshotBufferBytes;
+    std::cout << " oneshot_max_bytes=" << os_bytes
               << " workspace_bytes_per_rank=" << allocation_size << " reason=" << reason << '\n';
     return ready;
 }

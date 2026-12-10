@@ -78,13 +78,13 @@ void req(bool ok, const char* msg) {
         throw std::invalid_argument(msg);
 }
 
-void check_dep(const DepGroup& g, const SglangGpuDepRankExchangeV2* ranks, std::size_t n) {
+void check_dep(const int* devs, const SglangGpuDepRankExchangeV2* ranks, std::size_t n) {
     req(ranks != nullptr && n == kDepRanks, "DEP exchange descriptor is invalid.");
     for (int r = 0; r < kDepRanks; ++r) {
         int dev = -1;
         req(ranks[r].stream != nullptr, "DEP rank stream is null.");
         check_cuda(cudaStreamGetDevice(ranks[r].stream, &dev), "Query DEP stream device");
-        req(dev == g.devices[r], "DEP stream belongs to another CUDA device.");
+        req(dev == devs[r], "DEP stream belongs to another CUDA device.");
         for (int p = 0; p < kDepRanks; ++p) {
             const auto& x = ranks[r].peers[p];
             req((x.send_bytes == 0 || x.send != nullptr) &&
@@ -95,30 +95,17 @@ void check_dep(const DepGroup& g, const SglangGpuDepRankExchangeV2* ranks, std::
         }
     }
 }
-
 }
 
-DepGroup::DepGroup(const int* devs, std::size_t n) {
-    req(n == kDepRanks, "DEP requires 4 devices.");
-    const auto v = validate_devices(devs, n, "DEP");
-    std::copy_n(v.begin(), kDepRanks, devices.begin());
-    const CallerDevice scope;
-    if (const auto s = ncclCommInitAll(comms.data(), kDepRanks, devices.data()); s != ncclSuccess)
-        comms.fill(nullptr), check_nccl(s, "Initialize DEP NCCL communicators");
-}
-
-DepGroup::~DepGroup() {
-    close();
-}
-
-void DepGroup::exchange(const SglangGpuDepRankExchangeV2* ranks, std::size_t rank_count) {
+void dep_exchange_comms(const int* devs, const ncclComm_t* comms, bool& failed,
+                        const SglangGpuDepRankExchangeV2* ranks, std::size_t rank_count) {
     if (failed)
         throw std::runtime_error("DEP group failed earlier.");
-    check_dep(*this, ranks, rank_count);
+    check_dep(devs, ranks, rank_count);
     const CallerDevice scope;
     for (int r = 0; r < kDepRanks; ++r)
         if (const auto& s = ranks[r].peers[r]; s.send_bytes != 0 && s.send != s.receive)
-            select_device(devices[r], "Select DEP rank"),
+            select_device(devs[r], "Select DEP rank"),
                 check_cuda(cudaMemcpyAsync(s.receive, s.send, s.send_bytes,
                                            cudaMemcpyDeviceToDevice, ranks[r].stream),
                            "Copy DEP local partition");
@@ -126,7 +113,7 @@ void DepGroup::exchange(const SglangGpuDepRankExchangeV2* ranks, std::size_t ran
     try {
         check_nccl(ncclGroupStart(), "Start DEP NCCL group"), in = true;
         for (int r = 0; r < kDepRanks; ++r) {
-            select_device(devices[r], "Select DEP rank for NCCL");
+            select_device(devs[r], "Select DEP rank for NCCL");
             for (int p = 0; p < kDepRanks; ++p) {
                 if (p == r)
                     continue;
@@ -148,6 +135,23 @@ void DepGroup::exchange(const SglangGpuDepRankExchangeV2* ranks, std::size_t ran
         failed = true;
         throw;
     }
+}
+
+DepGroup::DepGroup(const int* devs, std::size_t n) {
+    req(n == kDepRanks, "DEP requires 4 devices.");
+    const auto v = validate_devices(devs, n, "DEP");
+    std::copy_n(v.begin(), kDepRanks, devices.begin());
+    const CallerDevice scope;
+    if (const auto s = ncclCommInitAll(comms.data(), kDepRanks, devices.data()); s != ncclSuccess)
+        comms.fill(nullptr), check_nccl(s, "Initialize DEP NCCL communicators");
+}
+
+DepGroup::~DepGroup() {
+    close();
+}
+
+void DepGroup::exchange(const SglangGpuDepRankExchangeV2* ranks, std::size_t rank_count) {
+    dep_exchange_comms(devices.data(), comms.data(), failed, ranks, rank_count);
 }
 
 void DepGroup::quiesce() {

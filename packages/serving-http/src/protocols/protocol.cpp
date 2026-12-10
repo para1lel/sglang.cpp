@@ -56,6 +56,7 @@ struct BackendInfo {
     int tp_size = 1;
     int dp_size = 1;
     int pp_size = 1;
+    int ep_size = 1;
     double gpu_memory_utilization = 0.0;
     bool has_int8_draft_head = false;
     bool has_certified_vocab = false;
@@ -121,6 +122,7 @@ BackendInfo read_backend(const Tokenizer& tok) {
     b.tp_size = j_int(*o, "tp_size", 1);
     b.dp_size = j_int(*o, "dp_size", 1);
     b.pp_size = j_int(*o, "pp_size", 1);
+    b.ep_size = j_int(*o, "ep_size", 1);
     b.gpu_memory_utilization = j_num(*o, "gpu_memory_utilization", 0.0);
     b.has_int8_draft_head = j_bool(*o, "has_int8_draft_head");
     b.has_certified_vocab = j_bool(*o, "has_certified_vocab");
@@ -164,7 +166,7 @@ Str model_info(const Tokenizer& tok) {
 Str server_info(const ServingAppOptions& a, double up, const Bsvc& svc, const Tokenizer& tok) {
     const auto& p = tok.profile();
     const auto& c = svc.config();
-    const auto dep = c.dp_size > 1 ? svc.metrics().dep : kNo;
+    const auto dep = svc.metrics().dep;
     const auto b = read_backend(tok);
     const Str pools = tok.query_json("devices");
     if (json::parse(pools, json::ParseOptions{}).array() == nullptr)
@@ -175,7 +177,7 @@ Str server_info(const ServingAppOptions& a, double up, const Bsvc& svc, const To
     const auto dm = dep.value_or(DepMetrics{});
     Vec<Str> ist;
     const auto st = svc.runtime_state();
-    for (int r = 0, n = hd ? dm.rank_count : 1; r < n; ++r)
+    for (int r = 0, n = hd ? std::clamp(dm.rank_count, 1, 4) : 1; r < n; ++r)
         ist.push_back(jk("dp_rank", r, "world_size", n, "effective_max_running_requests_per_dp",
                          hd ? dm.max_active_per_rank : c.max_active, "ready", st.ready,
                          "num_running_reqs", hd ? dm.ranks[r].active : st.running_requests,
@@ -191,34 +193,33 @@ Str server_info(const ServingAppOptions& a, double up, const Bsvc& svc, const To
                         b.draft_seed_min_prompt_tokens, "min_rows", b.draft_seed_min_rows,
                         "max_rows", b.draft_seed_max_rows);
     const auto J = [](bool ok, auto v) { return j_if(ok, v); };
-    return jk("frontend", "cpp", "version", nullptr, "supports_inline_system",
-              p.supports_inline_system(), "enable_multimodal", p.has_image_understanding(), "host",
-              "127.0.0.1", "dp_size", c.dp_size, "tp_size", c.tp_size, "pp_size", c.pp_size,
-              "launch_command", a.launch_command, "model_path", p.checkpoint, "tokenizer_path",
-              p.checkpoint, "served_model_name", p.served_name, "port", a.port, "device", b.device,
-              "tensor_parallel", b.tp_size, "gpu_memory_utilization",
-              R(std::to_string(b.gpu_memory_utilization)), "prefix_gqa_pages", c.prefix_gqa_pages,
-              "prefix_gdn_slots", c.prefix_gdn_slots, "resident_prefix_cache",
-              c.prefix_cache_enabled != 0, "device_memory_pools", R(pools), "max_running_requests",
-              c.max_active, "max_num_batched_tokens", c.max_num_batched_tokens, "mtp_steps",
-              c.mtp_steps, "mtp_int8_head", b.has_int8_draft_head, "mtp_online_gqa",
-              b.draft_online_attention && de && c.max_active >= 2, "certified_int8_verify_head",
-              b.has_certified_vocab, "prefix_cache_entries", 0, "fp8_prefill",
-              b.tensor_core_prefill ? "tensor-core" : "exact", "target_gqa",
-              b.grouped_target_attention ? "grouped-split" : "exact", "paired_prefill",
-              b.paired_prefill && c.max_active >= 2 &&
-                  c.max_num_batched_tokens >= b.paired_prefill_threshold,
-              "sampling_defaults", p.use_model_sampling_defaults() ? "model" : "openai",
-              "reasoning_parser", opt_s(re, p.reasoning_parser), "tool_call_parser",
-              opt_s(p.tool_calls_enabled(), p.tool_call_parser), "eager", c.eager != 0,
-              "trace_batches", c.trace_batches != 0, "batch_cuda_graphs", c.eager == 0,
-              "startup_time", R(jk("server_e2e", R(std::to_string(up)))), "ep_size",
-              J(hd, dm.rank_count), "dep_prefix_rewind_rows", J(hd, dm.rewind_rows),
-              "dep_page_tokens", J(hd, dm.page_tokens), "dep_page_bytes", J(hd, dm.page_bytes),
-              "dep_cache_pages_per_rank", J(hd, dm.page_capacity_per_rank),
-              "dep_max_target_rows_per_rank", J(hd, dm.max_target_rows_per_rank),
-              "dep_max_waiting_per_rank", J(hd, dm.max_waiting_per_rank), "internal_states",
-              R(join_raw(ist)), "mtp_seed_fc", J(!hd, R(seed)));
+    return jk(
+        "frontend", "cpp", "version", nullptr, "supports_inline_system", p.supports_inline_system(),
+        "enable_multimodal", p.has_image_understanding(), "host", "127.0.0.1", "dp_size", c.dp_size,
+        "tp_size", c.tp_size, "pp_size", c.pp_size, "launch_command", a.launch_command,
+        "model_path", p.checkpoint, "tokenizer_path", p.checkpoint, "served_model_name",
+        p.served_name, "port", a.port, "device", b.device, "tensor_parallel", b.tp_size,
+        "gpu_memory_utilization", R(std::to_string(b.gpu_memory_utilization)), "prefix_gqa_pages",
+        c.prefix_gqa_pages, "prefix_gdn_slots", c.prefix_gdn_slots, "resident_prefix_cache",
+        c.prefix_cache_enabled != 0, "device_memory_pools", R(pools), "max_running_requests",
+        c.max_active, "max_num_batched_tokens", c.max_num_batched_tokens, "mtp_steps", c.mtp_steps,
+        "mtp_int8_head", b.has_int8_draft_head, "mtp_online_gqa",
+        b.draft_online_attention && de && c.max_active >= 2, "certified_int8_verify_head",
+        b.has_certified_vocab, "prefix_cache_entries", 0, "fp8_prefill",
+        b.tensor_core_prefill ? "tensor-core" : "exact", "target_gqa",
+        b.grouped_target_attention ? "grouped-split" : "exact", "paired_prefill",
+        b.paired_prefill && c.max_active >= 2 &&
+            c.max_num_batched_tokens >= b.paired_prefill_threshold,
+        "sampling_defaults", p.use_model_sampling_defaults() ? "model" : "openai",
+        "reasoning_parser", opt_s(re, p.reasoning_parser), "tool_call_parser",
+        opt_s(p.tool_calls_enabled(), p.tool_call_parser), "eager", c.eager != 0, "trace_batches",
+        c.trace_batches != 0, "batch_cuda_graphs", c.eager == 0, "startup_time",
+        R(jk("server_e2e", R(std::to_string(up)))), "ep_size", b.ep_size, "dep_prefix_rewind_rows",
+        J(hd, dm.rewind_rows), "dep_page_tokens", J(hd, dm.page_tokens), "dep_page_bytes",
+        J(hd, dm.page_bytes), "dep_cache_pages_per_rank", J(hd, dm.page_capacity_per_rank),
+        "dep_max_target_rows_per_rank", J(hd, dm.max_target_rows_per_rank),
+        "dep_max_waiting_per_rank", J(hd, dm.max_waiting_per_rank), "internal_states",
+        R(join_raw(ist)), "mtp_seed_fc", J(!hd, R(seed)));
 }
 bool check_req_headers(const HttpRequestView& in, const Socket& c, const NGen* ng) {
     const auto p = matchable_route_path(in.path);
@@ -635,6 +636,8 @@ bool EventStream::start() {
     return conn_->record_response(ok ? 200 : 499, !ok), ok;
 }
 bool EventStream::poll() {
+    if (!buf_.empty() && !flush())
+        return false;
     if (disconnected(*conn_))
         return conn_->record_response(last_ ? 200 : 499, true), false;
     return !last_ || fmt_ != Format::sse || Clock::now() - *last_ < 15s ||
@@ -650,12 +653,47 @@ bool EventStream::write(Sv payload, Opt<Sv> ev) {
         cat(f, "event: ", *ev, "\ndata: ", payload, "\n\n");
     else
         cat(f, "data: ", payload, "\n\n");
+    if (corked_) {
+        buf_ += f;
+        return true;
+    }
     return es_send(*this, f);
 }
+void EventStream::begin_batch() {
+    corked_ = true;
+}
+bool EventStream::flush() {
+    corked_ = false;
+    if (buf_.empty())
+        return true;
+    Str tmp;
+    tmp.swap(buf_);
+    return es_send(*this, tmp);
+}
+void EventStream::cancel_batch() noexcept {
+    corked_ = false;
+    buf_.clear();
+}
 bool EventStream::end() {
+    if (!flush())
+        return false;
     if (ended_ || !start())
         return ended_;
     return ended_ = true;
+}
+std::function<bool(int)> wave_batch(EventStream& st, bool enabled) {
+    return [&st, enabled](int op) {
+        if (!enabled)
+            return true;
+        if (op > 0) {
+            st.begin_batch();
+            return true;
+        }
+        if (op == 0)
+            return st.flush();
+        st.cancel_batch();
+        return true;
+    };
 }
 ModelMedia vision_encode(const Tokenizer& m, const MediaPrompt& pr, const DecoderCallbacks& cb) {
     const MediaViews vs(pr.parts);

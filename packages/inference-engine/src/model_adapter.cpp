@@ -419,7 +419,12 @@ ModelBackendInfo read_model_backend(ModelProvider prov) {
     const auto* o = v.object();
     if (o == nullptr)
         return {};
-    return {j_int(*o, "dp_size", 1), j_int(*o, "tp_size", 1), j_int(*o, "pp_size", 1)};
+    return {
+        j_int(*o, "dp_size", 1),
+        j_int(*o, "tp_size", 1),
+        j_int(*o, "pp_size", 1),
+        j_int(*o, "ep_size", 1),
+    };
 }
 std::string read_model_tp_ar_json(ModelProvider prov, int tp_size) {
     if (tp_size <= 1)
@@ -434,7 +439,8 @@ std::string format_config_json(const EngineConfig& cfg) {
       << (cfg.eager != 0 ? "true" : "false") << R"(,"prefix_gqa_pages":)" << cfg.prefix_gqa_pages
       << R"(,"prefix_gdn_slots":)" << cfg.prefix_gdn_slots << R"(,"prefix_cache_enabled":)"
       << (cfg.prefix_cache_enabled != 0 ? "true" : "false") << R"(,"dp_size":)" << cfg.dp_size
-      << R"(,"tp_size":)" << cfg.tp_size << R"(,"pp_size":)" << cfg.pp_size << '}';
+      << R"(,"tp_size":)" << cfg.tp_size << R"(,"pp_size":)" << cfg.pp_size << R"(,"ep_size":)"
+      << cfg.ep_size << '}';
     return o.str();
 }
 std::string format_state_json(const EngineRuntimeState& st) {
@@ -647,7 +653,7 @@ namespace {
 int dep_step_cb(void* ctx, const SglangModelStepV2* in) noexcept {
     return trap([&] {
         if (in == nullptr || in->rank < 0 || in->rank >= SGLANG_MODEL_DEP_RANKS_V2 ||
-            in->lane < 0 || in->lane >= kMaxLanes || in->committed_end < 0)
+            in->lane < 0 || in->lane >= kMaxDepLanes || in->committed_end < 0)
             throw std::runtime_error("Invalid DEP step");
         auto& res = static_cast<DepSteps*>(ctx)->at(in->rank).at(in->lane);
         if (res.committed_end != -1)
@@ -658,12 +664,56 @@ int dep_step_cb(void* ctx, const SglangModelStepV2* in) noexcept {
     });
 }
 }
-void DepModel::advance(std::uint64_t seq, const DepPlans& plans, DepSteps& steps) {
+void DepModel::advance(std::uint64_t seq, const DepPlans& plans, int rank_count, DepSteps& steps) {
     const SglangModelAdvancePlanV2 plan{
-        nullptr, 0, plans.data(), plans.size(), SGLANG_MODEL_ADVANCE_NONE,
+        nullptr, 0, plans.data(), static_cast<std::size_t>(rank_count), SGLANG_MODEL_ADVANCE_NONE,
     };
     mcall([&](SglangErrorV1* e) {
         return prov_.api->advance(session_, seq, &plan, dep_step_cb, &steps, e);
     });
+}
+namespace {
+struct MediaCtx {
+    int end;
+    std::vector<cache::DepMediaSpan> spans;
+    std::exception_ptr err;
+};
+int add_dep_span(void* ctx, const SglangMediaPartV2* part, SglangTokenSpanV2 tokens,
+                 const SglangModelDepMediaSpanV2* sp) noexcept {
+    (void)part;
+    (void)tokens;
+    auto& o = *static_cast<MediaCtx*>(ctx);
+    const int prev = o.spans.empty() ? 0 : o.spans.back().offset + o.spans.back().length;
+    try {
+        if (sp == nullptr || sp->offset < prev || sp->offset >= o.end || sp->length <= 0 ||
+            sp->length > o.end - sp->offset)
+            throw std::invalid_argument("Invalid DEP prepared media span");
+        auto& item = o.spans.emplace_back(cache::DepMediaSpan{sp->offset, sp->length, {}});
+        return std::ranges::copy(sp->digest, item.digest.begin()), SGLANG_MODEL_V2_OK;
+    } catch (...) {
+        return o.err = std::current_exception(), SGLANG_MODEL_V2_ERROR;
+    }
+}
+}
+void read_dep_media(ModelProvider prov, const EnginePrompt& p, int end,
+                    std::vector<cache::DepMediaSpan>& spans, bool& rooted) {
+    if (p.media == nullptr)
+        return;
+    if (p.expanded_tokens != 0 && p.expanded_tokens != p.prompt.size())
+        throw std::invalid_argument("Expected expanded DEP prompt tokens with prepared media");
+    SglangErrorV1 err{};
+    MediaCtx out{end, {}, {}};
+    const SglangModelMediaPrepV2 req{
+        nullptr, {p.prompt.data(), p.prompt.size()}, nullptr, 0, p.media,
+    };
+    const int32_t st = prov.api->media_prepare(prov.ctx, SGLANG_MODEL_MEDIA_OP_DEP_SPANS, &req,
+                                               add_dep_span, &out, &err);
+    if (out.err)
+        std::rethrow_exception(out.err);
+    check_model_status(st, err);
+    if (out.spans.empty())
+        throw std::invalid_argument("Model DEP provider returned no prepared media spans");
+    spans = std::move(out.spans);
+    rooted = true;
 }
 }

@@ -15,6 +15,7 @@
 #include <iostream>
 #include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -31,7 +32,7 @@ using Sv = std::string_view;
 
 constexpr Sv kJson = "application/json";
 constexpr std::size_t kMaxHdr = 65536;
-constexpr std::size_t kMaxConns = 128;
+constexpr std::size_t kMaxConns = 512;
 constexpr int kHdrMs = 5000;
 constexpr int kBodyMs = 10000;
 
@@ -108,12 +109,13 @@ int bind_listen(int port) {
         throw std::runtime_error("Create loopback listener: " + Str(std::strerror(errno)));
     constexpr int kOne = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &kOne, sizeof(kOne));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &kOne, sizeof(kOne));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(static_cast<std::uint16_t>(port));
     if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(fd, 128) != 0) {
+        listen(fd, 512) != 0) {
         const int err = errno;
         close(fd);
         throw std::runtime_error("Failed to bind 127.0.0.1:" + std::to_string(port) + ": " +

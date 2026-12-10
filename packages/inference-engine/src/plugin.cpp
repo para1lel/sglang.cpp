@@ -99,9 +99,22 @@ struct DeltaEmitter {
             h.lbl_cnt = r.label_logprobs->size();
         }
     }
+    static SglangEngineDeltaV2 make_wave_ctrl(std::size_t idx, int32_t code) noexcept {
+        return {
+            idx,     code, SGLANG_MODEL_FINISH_NONE_V2, 0, -1, -1, -1, -1, nullptr, nullptr, 0,
+            nullptr, 0,
+        };
+    }
     bool emit_tokens(std::size_t idx, const EngineResult& r, bool is_final, std::size_t prev,
                      const HeaderData& h) const {
         const std::size_t total = r.output_token_ids.size();
+        const bool batch = total - prev > 1U;
+        if (batch) {
+            const auto beg = make_wave_ctrl(idx, -2);
+            if (cbs->on_delta(cbs->ctx, &beg) != 0)
+                return false;
+        }
+        bool ok = true;
         for (std::size_t k = prev; k < total; ++k) {
             const bool fin = (k + 1 == total) && is_final;
             const bool first = k == prev;
@@ -124,10 +137,17 @@ struct DeltaEmitter {
                 first ? h.lbl_data : nullptr,
                 first ? h.lbl_cnt : 0,
             };
-            if (cbs->on_delta(cbs->ctx, &d) != 0)
-                return false;
+            if (cbs->on_delta(cbs->ctx, &d) != 0) {
+                ok = false;
+                break;
+            }
         }
-        return true;
+        if (batch) {
+            const auto end = make_wave_ctrl(idx, ok ? -3 : -4);
+            if (cbs->on_delta(cbs->ctx, &end) != 0)
+                ok = false;
+        }
+        return ok;
     }
     bool deliver(std::size_t idx, const EngineResult& r, bool is_final) {
         if (cbs == nullptr || cbs->on_delta == nullptr)

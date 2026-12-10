@@ -828,7 +828,8 @@ struct BatchEngine final : EngineService {
 }
 std::unique_ptr<EngineService> make_batch_engine(ModelProvider prov, EngineConfig& cfg) {
     const auto b = read_model_backend(prov);
-    cfg.dp_size = b.dp_size, cfg.tp_size = b.tp_size, cfg.pp_size = b.pp_size;
+    cfg.dp_size = b.dp_size, cfg.tp_size = b.tp_size, cfg.pp_size = b.pp_size,
+    cfg.ep_size = b.ep_size;
     const ModelSessionOptions o{
         cfg.eager == 0,
         cfg.max_active,

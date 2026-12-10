@@ -44,6 +44,24 @@ __device__ uint64_t load_acquire_sys(const uint64_t* ptr) {
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
 }
+__device__ __forceinline__ uint4 ld_global_nc_256b(const uint4* ptr) {
+    uint4 v{};
+    asm volatile("ld.global.nc.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+__device__ __forceinline__ uint32_t ld_global_nc_u32(const uint32_t* ptr) {
+    uint32_t v = 0;
+    asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+}
+__device__ __forceinline__ void st_global_wt_v4(uint4* ptr, uint4 v) {
+    asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :
+                 : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
 __device__ __forceinline__ float swiglu_val(float2 p) {
     const float g = fminf(p.x, swiglu_limit);
     const float u = fminf(fmaxf(p.y, -swiglu_limit), swiglu_limit);
@@ -379,7 +397,7 @@ __global__ void gather_dispatched_tokens(PeerTable peers, RankArena arena) {
                             (static_cast<size_t>(m.src_row) * vec_cols);
         auto* dst_v =
             reinterpret_cast<uint4*>(arena.grouped_x_fp8) + (static_cast<size_t>(slot) * vec_cols);
-        dst_v[tid] = src_v[tid];
+        dst_v[tid] = ld_global_nc_256b(src_v + tid);
         if (tid < s_vec_l1) {
             const auto* src_s4 = reinterpret_cast<const uint32_t*>(
                 peers.x_sf[m.src_rank] + (static_cast<size_t>(m.src_row) * s_cols_l1));
@@ -387,7 +405,7 @@ __global__ void gather_dispatched_tokens(PeerTable peers, RankArena arena) {
                 arena.grouped_x_sf + (static_cast<size_t>(m.sf_blk_off) * scale_rows * s_cols_l1);
             *reinterpret_cast<uint32_t*>(
                 dst_s + scale_offset(m.local_row, static_cast<size_t>(tid) * 4, s_cols_l1)) =
-                src_s4[tid];
+                ld_global_nc_u32(src_s4 + tid);
         }
     }
     pdl_trigger();
@@ -480,10 +498,10 @@ __global__ void scatter_routed_p2p(PeerTable peers, RankArena arena, int top_k) 
                           (static_cast<size_t>(slot) * vec_cols);
         const size_t dst_row = (static_cast<size_t>(m.src_row) * top_k) + m.src_k;
         auto* dst = reinterpret_cast<uint4*>(peers.combine_buf[m.src_rank]) + (dst_row * vec_cols);
-        const uint4 v0 = src[tid];
-        const uint4 v1 = src[tid + gather_threads];
-        dst[tid] = v0;
-        dst[tid + gather_threads] = v1;
+        const uint4 v0 = ld_global_nc_256b(src + tid);
+        const uint4 v1 = ld_global_nc_256b(src + tid + gather_threads);
+        st_global_wt_v4(dst + tid, v0);
+        st_global_wt_v4(dst + tid + gather_threads, v1);
     }
 }
 __global__ void combine_reduce(RankArena arena, uint4* out, CombineConfig cfg) {

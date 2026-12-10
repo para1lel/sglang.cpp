@@ -141,7 +141,7 @@ Config::Gemm::Arguments make_routed_args(const RoutedGemmOp& op) {
     typename Gemm::Arguments args{};
     args.mode = cutlass::gemm::GemmUniversalMode::kGrouped;
     args.problem_shape = {
-        op.m, op.max_n, op.k, op.experts, op.tokens_per_expert,
+        op.m, std::max(op.max_n, 4096), op.k, op.experts, op.tokens_per_expert,
     };
     args.mainloop.ptr_A = reinterpret_cast<const Fp4*>(op.weight);
     args.mainloop.ptr_B = reinterpret_cast<const Fp8**>(op.act_ptrs);
@@ -278,6 +278,8 @@ int32_t prepare_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const R
     try {
         if (op->use_2sm != 0)
             return get_routed<Routed2Sm, 2>(cache->routed2, *op, err) != nullptr ? 0 : -1;
+        if (routed_small_n_eligible(*op) && prepare_routed_small_n(*op, err) != 0)
+            return -1;
         return get_routed<RoutedSmall, 2>(cache->routed1, *op, err) != nullptr ? 0 : -1;
     } catch (...) {
         return set_err(err, "MegaMoE routed GEMM prepare failed");
@@ -298,6 +300,8 @@ int32_t launch_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const Ro
             if (g == nullptr)
                 return -1;
             st = g->run(stream);
+        } else if (const int32_t mode = routed_small_n_mode(*op); mode != 0) {
+            return launch_routed_small_n(*op, mode, stream, err);
         } else {
             auto* g = get_routed<RoutedSmall, 2>(cache->routed1, *op, err);
             if (g == nullptr)

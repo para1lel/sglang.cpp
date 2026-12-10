@@ -45,6 +45,11 @@ int32_t prepare_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache,
 int32_t launch_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache,
                                    const SglangOpsDeepSeekRoutedGemmOpV1* op, cudaStream_t s,
                                    SglangErrorV1* err);
+bool routed_small_n_eligible(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept;
+int32_t routed_small_n_mode(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept;
+int32_t prepare_routed_small_n(const SglangOpsDeepSeekRoutedGemmOpV1& op, SglangErrorV1* err);
+int32_t launch_routed_small_n(const SglangOpsDeepSeekRoutedGemmOpV1& op, int32_t mode,
+                              cudaStream_t s, SglangErrorV1* err);
 int32_t prepare_shared_dense_gemm(SglangOpsDeepSeekGemmCacheV1* cache,
                                   const SglangOpsDeepSeekSharedGemmOpV1* op, SglangErrorV1* err);
 int32_t launch_shared_dense_gemm(SglangOpsDeepSeekGemmCacheV1* cache,

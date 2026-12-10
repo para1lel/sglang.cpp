@@ -400,8 +400,10 @@ class MegaMoeWorkspace::State {
         return pt;
     }
     std::pair<megamoe_detail::RoutedGemmOp, megamoe_detail::RoutedGemmOp>
-    routed_ops(int rank, const LayerBinding& w, int device, bool use_2sm) const {
-        const int max_n = capacity * parallel.dp;
+    routed_ops(int rank, const LayerBinding& w, int device, bool use_2sm,
+               int est_active_rows = -1) const {
+        const int cap_n = capacity * parallel.dp;
+        const int max_n = est_active_rows > 0 ? std::clamp(est_active_rows, 1, cap_n) : cap_n;
         const auto& a = buffers[rank].arena;
         return {
             {
@@ -472,10 +474,10 @@ class MegaMoeWorkspace::State {
     }
     template <int TopK>
     void launch_routed_rank(int rank, const LayerBinding& w, const FfnRank& r,
-                            const PeerTable& peers, megamoe_detail::BarrierSpec bar,
-                            bool use_2sm) const {
+                            const PeerTable& peers, megamoe_detail::BarrierSpec bar, bool use_2sm,
+                            int est_active_rows) const {
         const auto& a = buffers[rank].arena;
-        const auto [l1, l2] = routed_ops(rank, w, r.device, use_2sm);
+        const auto [l1, l2] = routed_ops(rank, w, r.device, use_2sm, est_active_rows);
         const int base_ex = parallel.ep == 1 ? 0 : rank * w.local_experts;
         megamoe_detail::launch_barrier_plan_gather(
             peers, a, bar, {rank, w.local_experts, TopK, base_ex, w.routed_inter, local_only()},
@@ -525,7 +527,12 @@ class MegaMoeWorkspace::State {
             launch_ffn_gate(cap_r, {a.peer_topk_idx, a.peer_topk_w});
             check_cuda(cudaStreamWaitEvent(r.stream, buf.quant_done, 0));
         }
-        launch_routed_rank<TopK>(rank, w, cap_r, peers, {true, -1}, false);
+        int est_active = capacity * parallel.dp;
+        if (local_only())
+            est_active = std::max(1, bucket);
+        else if (bucket <= 240)
+            est_active = std::max(bucket, 64) * parallel.dp;
+        launch_routed_rank<TopK>(rank, w, cap_r, peers, {true, -1}, false, est_active);
         if (!local_only())
             megamoe_detail::launch_p2p_barrier(peers, rank, a, false, -1, r.stream);
         if (bucket > 0) {
@@ -636,7 +643,8 @@ class MegaMoeWorkspace::State {
         for (int i = 0; i < dep_ranks; ++i) {
             const DeviceGuard guard(ranks[i].device);
             const auto& buf = buffers[i];
-            launch_routed_rank<TopK>(i, desc[i], ranks[i], peers, {false, slices[i].rows}, use_2sm);
+            launch_routed_rank<TopK>(i, desc[i], ranks[i], peers, {false, slices[i].rows}, use_2sm,
+                                     active);
             if (!local_only())
                 megamoe_detail::launch_p2p_barrier(peers, i, buf.arena, false, -1, ranks[i].stream);
         }

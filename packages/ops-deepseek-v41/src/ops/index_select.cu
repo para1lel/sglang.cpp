@@ -11,9 +11,10 @@ namespace cg = cooperative_groups;
 using u32 = uint32_t;
 using i32t = int32_t;
 using i64t = int64_t;
-constexpr i32t kThr = 256, kBins = 2048, kGrps = 256, kCandCap = 2048, kMaxKeep = 2048, kCl = 8;
+constexpr i32t kThr = 256, kBins = 4096, kGrps = 256, kBinsPerGrp = kBins / kGrps, kCandCap = 2048,
+               kMaxKeep = 2048;
 constexpr u32 kFull = 0xffffffffU, kMaskKey = 0x007fffffU, kPosInfKey = 0xff800000U,
-              kZeroKey = 0x80000000U;
+              kZeroKey = 0x80000000U, kShift1 = 20U, kShift2 = 8U, kMask1 = 0xfff00000U;
 struct StreamView {
     const float* sc;
     i32t wid;
@@ -91,13 +92,13 @@ struct HistFilter {
     u32 match;
     u32 shift;
 };
-__device__ __forceinline__ void hist_add_z(StreamSmem& sh, u32 k, HistFilter flt, i32t& zcnt) {
+__device__ __forceinline__ void hist_add(StreamSmem& sh, u32 k, HistFilter flt, i32t& zcnt) {
     if (k == kZeroKey) {
         ++zcnt;
         return;
     }
     if (valid_key(k) && (k & flt.mask) == flt.match)
-        atomicAdd(&sh.hist[(k >> flt.shift) & 2047U], 1);
+        atomicAdd(&sh.hist[(k >> flt.shift) & static_cast<u32>(kBins - 1)], 1);
 }
 __device__ void flush_zero_cnt(StreamSmem& sh, HistFilter flt, i32t zcnt) {
     if ((kZeroKey & flt.mask) != flt.match)
@@ -105,7 +106,7 @@ __device__ void flush_zero_cnt(StreamSmem& sh, HistFilter flt, i32t zcnt) {
     for (int d = 16; d > 0; d /= 2)
         zcnt += __shfl_down_sync(kFull, zcnt, d);
     if (threadIdx.x % 32U == 0U && zcnt > 0)
-        atomicAdd(&sh.hist[(kZeroKey >> flt.shift) & 2047U], zcnt);
+        atomicAdd(&sh.hist[(kZeroKey >> flt.shift) & static_cast<u32>(kBins - 1)], zcnt);
 }
 __device__ void hist_vec4_range(StreamSmem& sh, const float* sc, ElemRange rng, HistFilter flt,
                                 i32t& zcnt) {
@@ -115,13 +116,13 @@ __device__ void hist_vec4_range(StreamSmem& sh, const float* sc, ElemRange rng, 
     const i32t e4 = rng.end / 4;
     for (i32t idx = b4 + t; idx < e4; idx += kThr) {
         const float4 f = v4[idx];
-        hist_add_z(sh, ord_key(f.x), flt, zcnt);
-        hist_add_z(sh, ord_key(f.y), flt, zcnt);
-        hist_add_z(sh, ord_key(f.z), flt, zcnt);
-        hist_add_z(sh, ord_key(f.w), flt, zcnt);
+        hist_add(sh, ord_key(f.x), flt, zcnt);
+        hist_add(sh, ord_key(f.y), flt, zcnt);
+        hist_add(sh, ord_key(f.z), flt, zcnt);
+        hist_add(sh, ord_key(f.w), flt, zcnt);
     }
     for (i32t i = (e4 * 4) + t; i < rng.end; i += kThr)
-        hist_add_z(sh, ord_key(sc[i]), flt, zcnt);
+        hist_add(sh, ord_key(sc[i]), flt, zcnt);
 }
 __device__ void build_hist_range(StreamSmem& sh, StreamView v, HistFilter flt, ElemRange rng) {
     const auto t = static_cast<i32t>(threadIdx.x);
@@ -133,7 +134,7 @@ __device__ void build_hist_range(StreamSmem& sh, StreamView v, HistFilter flt, E
         hist_vec4_range(sh, v.sc, rng, flt, zcnt);
     } else {
         for (i32t i = rng.beg + t; i < rng.end; i += kThr)
-            hist_add_z(sh, ord_key(read_score(v, i)), flt, zcnt);
+            hist_add(sh, ord_key(read_score(v, i)), flt, zcnt);
     }
     flush_zero_cnt(sh, flt, zcnt);
     __syncthreads();
@@ -142,28 +143,28 @@ __device__ void find_hist_cut(StreamSmem& sh, i32t target, u32 shift) {
     const auto t = static_cast<i32t>(threadIdx.x);
     i32t gsum = 0;
 #pragma unroll
-    for (i32t j = 0; j < 8; ++j)
-        gsum += sh.hist[(t * 8) + j];
+    for (i32t j = 0; j < kBinsPerGrp; ++j)
+        gsum += sh.hist[(t * kBinsPerGrp) + j];
     sh.grp[t] = gsum;
     __syncthreads();
     if (t == 0) {
         i32t tot = 0;
         for (const i32t gv : sh.grp)
             tot += gv;
-        if (shift == 21U)
+        if (shift == kShift1)
             sh.tot_valid = tot;
-        if (shift == 21U && tot <= target) {
-            sh.pfx_cut = 0U, sh.pfx_shift = 21U, sh.need_cut = 0;
+        if (shift == kShift1 && tot <= target) {
+            sh.pfx_cut = 0U, sh.pfx_shift = kShift1, sh.need_cut = 0;
         } else {
             i32t rem = target;
             i32t g = kGrps - 1;
             while (g > 0 && rem > sh.grp[g])
                 rem -= sh.grp[g--];
-            i32t b = (g * 8) + 7;
-            while (b > g * 8 && rem > sh.hist[b])
+            i32t b = (g * kBinsPerGrp) + kBinsPerGrp - 1;
+            while (b > g * kBinsPerGrp && rem > sh.hist[b])
                 rem -= sh.hist[b--];
             sh.pfx_cut =
-                shift == 21U ? static_cast<u32>(b) : (sh.pfx_cut << 11U) | static_cast<u32>(b);
+                shift == kShift1 ? static_cast<u32>(b) : (sh.pfx_cut << 12U) | static_cast<u32>(b);
             sh.pfx_shift = shift, sh.need_cut = rem;
         }
     }
@@ -227,18 +228,17 @@ __device__ void finish_small_cut(StreamSmem& sh) {
     if (t == 0)
         sh.cut_thr = sh.pfx_cut << sh.pfx_shift, sh.cut_ties = sh.need_cut, sh.tie_n = 0;
     __syncthreads();
-    constexpr SubPass p11[3]{
-        {13U, 256, 0xffe00000U},
-        {5U, 256, 0xffffe000U},
-        {0U, 32, 0xffffffe0U},
+    constexpr SubPass p12[3]{
+        {12U, 256, 0xfff00000U},
+        {4U, 256, 0xfffff000U},
+        {0U, 16, 0xfffffff0U},
     };
-    constexpr SubPass p22[2]{
-        {5U, 32, 0xfffffc00U},
-        {0U, 32, 0xffffffe0U},
+    constexpr SubPass p24[1]{
+        {0U, 256, 0xffffff00U},
     };
     const i32t n = sh.cand_n;
-    const SubPass* passes = sh.pfx_shift == 21U ? p11 : p22;
-    const int np = sh.pfx_shift == 21U ? 3 : 2;
+    const SubPass* passes = sh.pfx_shift == kShift1 ? p12 : p24;
+    const int np = sh.pfx_shift == kShift1 ? 3 : 1;
     for (int p = 0; p < np; ++p) {
         const auto sp = passes[p];
         sh.grp[t] = 0;
@@ -327,9 +327,8 @@ __device__ void finish_large_cut(StreamSmem& sh, StreamView v, i32t keep, i32t* 
     if (t == 0)
         sh.cut_thr = sh.pfx_cut << sh.pfx_shift, sh.cut_ties = sh.need_cut;
     __syncthreads();
-    constexpr SubPass passes[2]{
-        {5U, 32, 0xfffffc00U},
-        {0U, 32, 0xffffffe0U},
+    constexpr SubPass passes[1]{
+        {0U, 256, 0xffffff00U},
     };
     for (const auto sp : passes) {
         sh.grp[t] = 0;
@@ -362,7 +361,8 @@ __device__ void sort_and_store(StreamSmem& sh, i32t keep, i32t* out) {
         out[i] = sh.out[i] == INT32_MAX ? -1 : sh.out[i];
 }
 __global__ void select_stream_k(IndexPlan p, bool blk) {
-    __shared__ StreamSmem sh;
+    extern __shared__ uint4 smem_s1[];
+    auto& sh = *reinterpret_cast<StreamSmem*>(smem_s1);
     const auto row = static_cast<i32t>(blockIdx.x);
     const auto t = static_cast<u32>(threadIdx.x);
     const i32t wid = min(p.spans[row].global_visible, p.score_stride);
@@ -381,18 +381,18 @@ __global__ void select_stream_k(IndexPlan p, bool blk) {
     if (cnt <= keep) {
         emit_all_valid(sh, v);
     } else {
-        build_hist_range(sh, v, {0U, 0U, 21U}, {0, cnt});
-        find_hist_cut(sh, keep, 21U);
+        build_hist_range(sh, v, {0U, 0U, kShift1}, {0, cnt});
+        find_hist_cut(sh, keep, kShift1);
         if (sh.tot_valid <= keep) {
             emit_all_valid(sh, v);
         } else {
             const bool need_l2 = sh.hist[sh.pfx_cut] > kCandCap;
             __syncthreads();
             if (need_l2) {
-                build_hist_range(sh, v, {0xffe00000U, sh.pfx_cut << 21U, 10U}, {0, cnt});
-                find_hist_cut(sh, sh.need_cut, 10U);
+                build_hist_range(sh, v, {kMask1, sh.pfx_cut << kShift1, kShift2}, {0, cnt});
+                find_hist_cut(sh, sh.need_cut, kShift2);
             }
-            const bool small_cut = sh.hist[sh.pfx_cut & 2047U] <= kCandCap;
+            const bool small_cut = sh.hist[sh.pfx_cut & static_cast<u32>(kBins - 1)] <= kCandCap;
             __syncthreads();
             if (small_cut) {
                 collect_pass_range(sh, v, {sh.pfx_cut, sh.pfx_shift}, {0, cnt});
@@ -405,39 +405,61 @@ __global__ void select_stream_k(IndexPlan p, bool blk) {
     }
     sort_and_store(sh, keep, out);
 }
+template <auto Kernel> bool ensure_stream_smem() {
+    static std::atomic<uint64_t> ready{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess)
+        return false;
+    const uint64_t bit = dev >= 0 && dev < 64 ? (uint64_t{1} << static_cast<unsigned>(dev)) : 0;
+    if (bit != 0 && (ready.load(std::memory_order_acquire) & bit) != 0)
+        return true;
+    constexpr auto bytes = static_cast<int>(sizeof(StreamSmem));
+    int max_smem = 0;
+    if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
+            cudaSuccess ||
+        max_smem < bytes ||
+        cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+            cudaSuccess)
+        return false;
+    if (bit != 0)
+        ready.fetch_or(bit, std::memory_order_release);
+    return true;
+}
 #if CUDART_VERSION >= 13000
-__device__ void cluster_reduce_hist(StreamSmem& sh, i32t rank) {
+template <i32t Cl> __device__ void cluster_reduce_hist(StreamSmem& sh, i32t rank) {
     cg::cluster_group::sync();
     if (rank == 0) {
         const auto t = static_cast<i32t>(threadIdx.x);
         for (i32t i = t; i < kBins; i += kThr) {
             i32t sum = sh.hist[i];
     #pragma unroll
-            for (i32t o = 1; o < kCl; ++o)
+            for (i32t o = 1; o < Cl; ++o)
                 sum += *cg::cluster_group::map_shared_rank(sh.hist + i, o);
             sh.hist[i] = sum;
         }
         __syncthreads();
     }
 }
-__device__ ElemRange cluster_slice(StreamView v, i32t rank) {
+template <i32t Cl> __device__ ElemRange cluster_slice(StreamView v, i32t rank) {
     if (!v.blk && v.aln) {
         const i32t n4 = v.cnt / 4;
-        const i32t beg = static_cast<i32t>((i64t{n4} * rank) / kCl) * 4;
+        const i32t beg = static_cast<i32t>((i64t{n4} * rank) / Cl) * 4;
         const i32t end =
-            rank + 1 == kCl ? v.cnt : static_cast<i32t>((i64t{n4} * (rank + 1)) / kCl) * 4;
+            rank + 1 == Cl ? v.cnt : static_cast<i32t>((i64t{n4} * (rank + 1)) / Cl) * 4;
         return {beg, end};
     }
     return {
-        static_cast<i32t>((i64t{v.cnt} * rank) / kCl),
-        static_cast<i32t>((i64t{v.cnt} * (rank + 1)) / kCl),
+        static_cast<i32t>((i64t{v.cnt} * rank) / Cl),
+        static_cast<i32t>((i64t{v.cnt} * (rank + 1)) / Cl),
     };
 }
-__global__ void __attribute__((cluster_dims(kCl, 1, 1))) select_stream_cluster_k(IndexPlan p,
-                                                                                 bool blk) {
-    __shared__ StreamSmem sh;
+template <i32t Cl>
+__global__ void __attribute__((cluster_dims(Cl, 1, 1))) select_stream_cluster_k(IndexPlan p,
+                                                                                bool blk) {
+    extern __shared__ uint4 smem_cl[];
+    auto& sh = *reinterpret_cast<StreamSmem*>(smem_cl);
     const auto b = static_cast<i32t>(cg::cluster_group::block_rank());
-    const auto row = static_cast<i32t>(blockIdx.x / kCl);
+    const auto row = static_cast<i32t>(blockIdx.x / Cl);
     const auto t = static_cast<u32>(threadIdx.x);
     const i32t wid = min(p.spans[row].global_visible, p.score_stride);
     const i32t cnt = max(0, blk ? (wid + candidate_block_width - 1) / candidate_block_width : wid);
@@ -460,11 +482,11 @@ __global__ void __attribute__((cluster_dims(kCl, 1, 1))) select_stream_cluster_k
         cg::cluster_group::sync();
         return;
     }
-    const ElemRange rng = cluster_slice(v, b);
-    build_hist_range(sh, v, {0U, 0U, 21U}, rng);
-    cluster_reduce_hist(sh, b);
+    const ElemRange rng = cluster_slice<Cl>(v, b);
+    build_hist_range(sh, v, {0U, 0U, kShift1}, rng);
+    cluster_reduce_hist<Cl>(sh, b);
     if (b == 0)
-        find_hist_cut(sh, keep, 21U);
+        find_hist_cut(sh, keep, kShift1);
     cg::cluster_group::sync();
     auto* r0 = cg::cluster_group::map_shared_rank(&sh, 0);
     const i32t tot_valid = r0->tot_valid;
@@ -479,14 +501,14 @@ __global__ void __attribute__((cluster_dims(kCl, 1, 1))) select_stream_cluster_k
         return;
     }
     if (need_l2) {
-        build_hist_range(sh, v, {0xffe00000U, pfx1 << 21U, 10U}, rng);
-        cluster_reduce_hist(sh, b);
+        build_hist_range(sh, v, {kMask1, pfx1 << kShift1, kShift2}, rng);
+        cluster_reduce_hist<Cl>(sh, b);
         if (b == 0)
-            find_hist_cut(sh, need1, 10U);
+            find_hist_cut(sh, need1, kShift2);
         cg::cluster_group::sync();
     }
     const PushCfg cfg{r0->pfx_cut, r0->pfx_shift};
-    const bool small_cut = r0->hist[r0->pfx_cut & 2047U] <= kCandCap;
+    const bool small_cut = r0->hist[r0->pfx_cut & static_cast<u32>(kBins - 1)] <= kCandCap;
     cg::cluster_group::sync();
     if (small_cut) {
         collect_pass_range(*r0, v, cfg, rng);
@@ -522,15 +544,28 @@ cudaError_t launch_stream_select(IndexPlan p, bool blk, cudaStream_t s) {
     const auto kp = static_cast<u32>(keep);
     if ((kp & (kp - 1U)) != 0U)
         return cudaErrorInvalidValue;
+    constexpr auto smem = static_cast<size_t>(sizeof(StreamSmem));
 #if CUDART_VERSION >= 13000
     const i32t lim =
         blk ? (p.score_stride + candidate_block_width - 1) / candidate_block_width : p.score_stride;
-    if (p.rows <= 8191 && lim >= 32768 && cluster_supported()) {
-        select_stream_cluster_k<<<p.rows * kCl, kThr, 0, s>>>(p, blk);
-        return cudaGetLastError();
+    if (lim >= 32768 && cluster_supported()) {
+        if (p.rows < 48 && ensure_stream_smem<select_stream_cluster_k<8>>()) {
+            select_stream_cluster_k<8><<<p.rows * 8, kThr, smem, s>>>(p, blk);
+            return cudaGetLastError();
+        }
+        if (p.rows < 96 && ensure_stream_smem<select_stream_cluster_k<4>>()) {
+            select_stream_cluster_k<4><<<p.rows * 4, kThr, smem, s>>>(p, blk);
+            return cudaGetLastError();
+        }
+        if (ensure_stream_smem<select_stream_cluster_k<2>>()) {
+            select_stream_cluster_k<2><<<p.rows * 2, kThr, smem, s>>>(p, blk);
+            return cudaGetLastError();
+        }
     }
 #endif
-    select_stream_k<<<p.rows, kThr, 0, s>>>(p, blk);
+    if (!ensure_stream_smem<select_stream_k>())
+        return cudaErrorNotSupported;
+    select_stream_k<<<p.rows, kThr, smem, s>>>(p, blk);
     return cudaGetLastError();
 }
 }

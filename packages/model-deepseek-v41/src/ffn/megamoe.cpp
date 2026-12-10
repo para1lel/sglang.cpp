@@ -26,7 +26,7 @@ constexpr int scale_width = 32;
 constexpr int scale_rows = 128;
 constexpr int max_graph_rows = 384;
 constexpr size_t output_row_bytes = size_t{hidden_width} * sizeof(__nv_bfloat16);
-constexpr std::array target_graph_buckets{0, 8, 16, 32, 64, 96, 144, 192, 240, 288, 336, 384};
+constexpr std::array target_graph_buckets{0, 8, 16, 32, 64, 96, 144, 168, 192, 240, 288, 336, 384};
 constexpr std::array draft_graph_buckets{0, 5, 10, 20, 40, 60, 120, 160, 240, 320};
 constexpr size_t up_elems(int inter) noexcept {
     return size_t{2} * static_cast<size_t>(inter) * hidden_width;
@@ -591,7 +591,7 @@ class MegaMoeWorkspace::State {
             total += r.rows;
         }
         const int active = local_only() ? ranks[0].rows : total;
-        if (active == 0 || (active * TopK) >= (32 * Experts))
+        if (active == 0 || (active * TopK) >= (56 * Experts))
             return false;
         const PeerTable peers = make_peers();
         std::array<cudaGraphExec_t, dep_ranks> execs{};
@@ -621,7 +621,7 @@ class MegaMoeWorkspace::State {
         if (total == 0)
             return;
         const int active = local_only() ? slices[0].rows : total;
-        const bool use_2sm = (active * TopK) >= (32 * Experts);
+        const bool use_2sm = (active * TopK) >= (56 * Experts);
         const PeerTable peers = make_peers();
         for (int i = 0; i < dep_ranks; ++i) {
             const auto& sl = slices[i];

@@ -25,11 +25,9 @@ using Bar = ClusterTransactionBarrier;
 using Bf16 = cutlass::bfloat16_t;
 using bf2 = __nv_bfloat162;
 using u8 = uint8_t;
-using u16 = uint16_t;
 using u32 = uint32_t;
 using u64 = uint64_t;
 using i32 = int32_t;
-using i64 = int64_t;
 using sz = size_t;
 template <class T, class U> __host__ __device__ __forceinline__ T as(U x) {
     return static_cast<T>(x);
@@ -51,7 +49,8 @@ template <int N, UMMA::Major Mb> __device__ __forceinline__ u32 mma_idesc() {
     auto d = UMMA::make_instr_desc<Bf16, Bf16, float, 64, N, UMMA::Major::K, Mb>();
     return as<u32>(UMMA::make_runtime_instr_desc<>(d) >> 32U);
 }
-__device__ __forceinline__ void tma_gather4(const void* d, Bar& b, void* p, int c, int4 r, i64 h) {
+__device__ __forceinline__ void tma_gather4(const void* d, Bar& b, void* p, int c, int4 r,
+                                            int64_t h) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4."
                  "mbarrier::complete_tx::bytes.cta_group::1.L2::cache_hint "
                  "[%0],[%1,{%2,%3,%4,%5,%6}],[%7],%8;" ::"r"(smu(p)),
@@ -94,15 +93,14 @@ template <int Op> __device__ float2 f2_op(float2 a, float2 b, float2 c = float2{
 }
 template <bool KeepL2 = false> __device__ __forceinline__ Words256 ld_g256(const void* p) {
     Words256 v{};
-    auto& w = v.w;
     if constexpr (KeepL2)
         asm volatile("ld.global.nc.L2::256B.v4.u64 {%0,%1,%2,%3},[%4];"
-                     : "=l"(w[0]), "=l"(w[1]), "=l"(w[2]), "=l"(w[3])
+                     : "=l"(v.w[0]), "=l"(v.w[1]), "=l"(v.w[2]), "=l"(v.w[3])
                      : "l"(p));
     else
         asm volatile("ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v4.u64 "
                      "{%0,%1,%2,%3},[%4];"
-                     : "=l"(w[0]), "=l"(w[1]), "=l"(w[2]), "=l"(w[3])
+                     : "=l"(v.w[0]), "=l"(v.w[1]), "=l"(v.w[2]), "=l"(v.w[3])
                      : "l"(p));
     return v;
 }
@@ -159,38 +157,47 @@ template <> struct Shared<true> : SharedBase {
 static_assert(sizeof(Shared<false>) <= sz{227} * 1024 && sizeof(Shared<true>) <= sz{227} * 1024);
 struct Job {
     bool valid;
-    u32 row, phase, length, blocks, blk_begin, split;
+    u32 row, phase, wph, length, blocks, blk_begin, split;
 };
 template <u32 N> __device__ __forceinline__ uint2 slot_of(u32 b) {
     return {b % N, (b / N) & 1U};
 }
-__device__ __forceinline__ __nv_fp8x2_storage_t to_fp8x2(float2 v, float m) {
-    return __nv_cvt_float2_to_fp8x2(f2_op<1>(v, {m, m}), __NV_SATFINITE, __NV_E4M3);
-}
 template <u32 H> __device__ __forceinline__ sz out_off(u32 row, u32 hd, u32 dim) {
     return (sz{row} * H * kD) + (sz{hd / kGH} * kGH * kD) + (sz{hd % kGH} * kTS) + (sz{dim} * kGH);
 }
-template <bool R, bool S = false> __device__ Job make_job(const MlaParams& p, u32 id, u32 ph) {
+template <bool R, bool S = false>
+__device__ Job make_job(const MlaParams& p, u32 id, u32 ph, u32 wph = 0U) {
     if constexpr (S) {
         const u32 nb = kWB + ((p.top_k + kBK - 1) / kBK);
         const u32 sp = id % p.num_splits;
         const u32 b0 = (nb * sp) / p.num_splits;
         const u32 b1 = (nb * (sp + 1)) / p.num_splits;
-        return {true, id / p.num_splits, ph, kWB * kBK, b1 - b0, b0, sp};
+        return {true, id / p.num_splits, ph, wph, kWB * kBK, b1 - b0, b0, sp};
     }
-    if constexpr (R)
-        return {true, id, ph, kWB * kBK, kWB + ((p.top_k + kBK - 1) / kBK), 0U, 0U};
+    if constexpr (R) {
+        const u32 nb = p.spans[id].attention_phase == kDec ? kWB + ((p.top_k + kBK - 1) / kBK) : 0U;
+        return {true, id, ph, wph, kWB * kBK, nb, 0U, 0U};
+    }
     const u32 len = p.lengths != nullptr ? __ldg(p.lengths + id) : p.top_k;
-    return {true, id, ph, len, max((len + kBK - 1) / kBK, 1U), 0U, 0U};
+    return {true, id, ph, wph, len, max((len + kBK - 1) / kBK, 1U), 0U, 0U};
 }
-template <bool R, bool S = false>
+template <bool R, bool S = false, bool Skip = true>
 __device__ Job next_job(const MlaParams& p, SharedBase& s, Job c) {
     if constexpr (S)
         return Job{};
-    s.clc_full.wait(c.phase);
-    const int2 r = clc_query(s.clc_resp);
-    s.clc_empty.arrive();
-    return r.x != 0 ? make_job<R>(p, as<u32>(r.y), c.phase ^ 1U) : Job{};
+    else
+        for (const u32 wph = c.wph ^ as<u32>(c.blocks != 0U);;) {
+            s.clc_full.wait(c.phase);
+            const int2 r = clc_query(s.clc_resp);
+            if (s.clc_empty.arrive(); r.x == 0)
+                return Job{};
+            if (c = make_job<R>(p, as<u32>(r.y), c.phase ^ 1U, wph); !Skip || !R || c.blocks != 0U)
+                return c;
+        }
+}
+template <bool R, bool S = false> __device__ Job first_job(const MlaParams& p, SharedBase& s) {
+    const Job j = make_job<R, S>(p, blockIdx.x, 0U, 0U);
+    return R && !S && j.blocks == 0U ? next_job<R, S, true>(p, s, j) : j;
 }
 template <bool R> __device__ void setup_shared(Shared<R>& sh, const CUtensorMap& map, u32 w) {
     constexpr u32 kC[3] = {R ? 288 : 128, R ? 129 : 1, R ? 450 : 294};
@@ -202,8 +209,8 @@ template <bool R> __device__ void setup_shared(Shared<R>& sh, const CUtensorMap&
         for (u32 i = 0; i < kKvS; ++i)
             sh.kv_full[i].init(kC[1]), sh.kv_empty[i].init(1);
         if constexpr (R)
-            for (u32 i = 0; i < 2; ++i)
-                sh.raw_full[i].init(1), sh.past_raw[i].init(4);
+            sh.raw_full[0].init(1), sh.raw_full[1].init(1), sh.past_raw[0].init(4),
+                sh.past_raw[1].init(4);
         for (Bar* b : {&sh.p_full[0], &sh.p_full[1], &sh.clc_full, &sh.o_full, &sh.so_empty})
             b->init(1);
         for (Bar* b : {&sh.q_full, &sh.o_empty, &sh.so_full, &sh.stat_full, &sh.stat_empty})
@@ -211,8 +218,7 @@ template <bool R> __device__ void setup_shared(Shared<R>& sh, const CUtensorMap&
         sh.q_empty.init(129), sh.clc_empty.init(kC[2]), fence_barrier_init();
     } else if (w == 3) {
         TMEM::Allocator1Sm alloc;
-        alloc.allocate(512, sh.tmem_addr), alloc.release_allocation_lock();
-        if (sh.tmem_addr[0] != 0U)
+        if (alloc.allocate(512, sh.tmem_addr), alloc.release_allocation_lock(); sh.tmem_addr[0])
             asm("trap;");
     }
     __syncthreads();
@@ -232,9 +238,6 @@ __device__ void run_scheduler(SharedBase& sh) {
 __device__ __forceinline__ float2 rot_f2(float2 x, float c, float s) {
     return f2_op<2>({x.x, x.x}, {c, s}, {-x.y * s, x.y * c});
 }
-__device__ __forceinline__ float2 rot_shfl(float2 x, float2 r, u32 sl) {
-    return rot_f2(x, __shfl_sync(kFM, r.x, as<int>(sl)), __shfl_sync(kFM, r.y, as<int>(sl)));
-}
 template <bool Abs = false> __device__ __forceinline__ float reduce_max32(const float* v) {
     float a = -CUDART_INF_F;
 #pragma unroll
@@ -247,7 +250,7 @@ __device__ float2 load_query(const MlaParams& p, SharedBase& sh, const Job& j, u
     alignas(32) Bf16 q[kD / 2];
     const u32 hd = tid % kH;
     const bool act = !R || p.spans[j.row].attention_phase == kDec;
-    const float* trig = p.rotary + (i64{act ? j.row : 0U} * kRope);
+    const float* trig = p.rotary + (int64_t{act ? j.row : 0U} * kRope);
     const float2 rot{__ldg(trig + (tid % 32)), __ldg(trig + 32 + (tid % 32))};
     const Bf16* tok = p.query + (sz{j.row} * H * kD) + (sz{hd < H ? hd : 0U} * kD);
     u32 dep = 0;
@@ -264,11 +267,13 @@ __device__ float2 load_query(const MlaParams& p, SharedBase& sh, const Job& j, u
 #pragma unroll
             for (u32 k = 0; k < 64; k += 2) {
                 auto& pr = *rc<bf2*>(dst + k);
-                pr = __float22bfloat162_rn(rot_shfl(__bfloat1622float2(pr), rot, k / 2));
+                pr = __float22bfloat162_rn(rot_f2(__bfloat1622float2(pr),
+                                                  __shfl_sync(kFM, rot.x, as<int>(k / 2)),
+                                                  __shfl_sync(kFM, rot.y, as<int>(k / 2))));
             }
         }
     }
-    sh.q_empty.wait(j.phase ^ 1U), tcg_fence<false>(), tmem_op<2>(kQCol, q),
+    sh.q_empty.wait(j.wph ^ 1U), tcg_fence<false>(), tmem_op<2>(kQCol, q),
         tmem_op<2>(kQCol + 64, q + 128);
     fence_view_async_tmem_store(), tcg_fence<true>(), sh.q_full.arrive();
     return rot;
@@ -281,7 +286,9 @@ __device__ void cast_out(const MlaParams& p, u32 row, uint2 ti, float sc, float2
 #pragma unroll
         for (u32 j = 0; j < kTS; j += 2)
             *rc<float2*>(v + j) =
-                rot_shfl(*rc<float2*>(v + j), rot, (j / 2) + (tile == 3 ? 16U : 0U));
+                rot_f2(*rc<float2*>(v + j),
+                       __shfl_sync(kFM, rot.x, as<int>((j / 2) + (tile == 3 ? 16U : 0U))),
+                       __shfl_sync(kFM, rot.y, as<int>((j / 2) + (tile == 3 ? 16U : 0U))));
     }
     const int exp =
         as<int>((__float_as_uint(fmaxf(1e-4F, reduce_max32<true>(v) * sc) / 448.0F) - 1U) >> 23) -
@@ -290,7 +297,8 @@ __device__ void cast_out(const MlaParams& p, u32 row, uint2 ti, float sc, float2
     Words256 pk{};
 #pragma unroll
     for (u32 j = 0; j < kTS / 2; ++j)
-        rc<__nv_fp8x2_storage_t*>(&pk)[j] = to_fp8x2(*rc<float2*>(v + (sz{j} * 2)), mul);
+        rc<__nv_fp8x2_storage_t*>(&pk)[j] = __nv_cvt_float2_to_fp8x2(
+            f2_op<1>(*rc<float2*>(v + (sz{j} * 2)), {mul, mul}), __NV_SATFINITE, __NV_E4M3);
     const u32 hd = ti.x % kH;
     if (hd >= H)
         return;
@@ -308,7 +316,6 @@ __device__ void store_p(const MlaParams& p, SharedBase& sh, const Job& j, u32 ti
     const float sum = sh.row_sum[tid] + sh.row_sum[tid ^ 64];
     sh.stat_empty.arrive();
     const u32 slot = (j.row * p.num_splits) + j.split;
-    const u32 l = tid % 32;
     const u32 hb0 = ((tid / 32) & 1U) * 32;
     const u32 hcnt = hb0 < H ? min(32U, H - hb0) : 0U;
     const bool has = sum > 0.0F && off > -CUDART_INF_F;
@@ -323,11 +330,11 @@ __device__ void store_p(const MlaParams& p, SharedBase& sh, const Job& j, u32 ti
             constexpr u32 t = decltype(cur)::value;
             tmem_op<0>(t * kTS, vals), fence_view_async_tmem_load();
             for (u32 k = 0; k < kTS; ++k)
-                buf[l][k] = vals[k] * sc;
+                buf[tid % 32][k] = vals[k] * sc;
             __syncwarp();
-            const u32 c = (l & 7U) * 4;
+            const u32 c = (tid & 7U) * 4;
             for (u32 hb = 0; hb < hcnt; hb += 4)
-                if (const u32 r = hb + (l >> 3); r < hcnt && ((hm >> r) & 1U) != 0U)
+                if (const u32 r = hb + ((tid % 32) >> 3); r < hcnt && ((hm >> r) & 1U) != 0U)
                     *rc<float4*>(p.part_o + (sz{(slot * H) + hb0 + r} * kD) +
                                  sz{((t / 4) * 256) + ((tid / 64) * 128) + ((t % 4) * kTS) + c}) =
                         make_float4(buf[r][c], buf[r][c + 1], buf[r][c + 2], buf[r][c + 3]);
@@ -339,14 +346,14 @@ __device__ void store_p(const MlaParams& p, SharedBase& sh, const Job& j, u32 ti
 template <bool R, u32 H>
 __device__ void store_o(const MlaParams& p, SharedBase& sh, const Job& j, u32 t, float2 rot,
                         bool last) {
-    sh.stat_full.wait(j.phase);
+    sh.stat_full.wait(j.wph);
     const u32 hd = t % kH;
     const float off = sh.row_off[hd];
     const float sum = sh.row_sum[t] + sh.row_sum[t ^ 64];
     sh.stat_empty.arrive();
     const float sk = (p.sink != nullptr && hd < H) ? __ldg(p.sink + hd) * kL2E : -CUDART_INF_F;
     const float sc = sum == 0.0F ? 0.0F : __fdividef(1.0F, sum + exp2f(sk - off));
-    sh.o_full.wait(j.phase), tcg_fence<false>();
+    sh.o_full.wait(j.wph), tcg_fence<false>();
     constexpr u32 kPipe = R ? 1 : 6;
     alignas(16) float vals[kPipe][kTS];
     if constexpr (kPipe > 1)
@@ -368,12 +375,18 @@ __device__ void store_o(const MlaParams& p, SharedBase& sh, const Job& j, u32 t,
 template <bool R, u32 H, bool S = false>
 __device__ void run_qo(const MlaParams& p, SharedBase& s, u32 tid) {
     warpgroup_reg_alloc<R ? 184 : 256>();
+    auto skip_z = [&](Job j) {
+        for (float z[kTS]{}; j.valid && j.blocks == 0U; j = next_job<R, false, false>(p, s, j))
+            for (u32 i = 0; i < 8; ++i)
+                cast_out<H>(p, j.row, {tid, i}, 0.0F, {}, z);
+        return j;
+    };
     Job job = make_job<R, S>(p, blockIdx.x, 0);
     if constexpr (S)
         load_query<R, H, true>(p, s, job, tid), store_p<H>(p, s, job, tid);
-    else
+    else if (job = skip_z(job); job.valid)
         for (float2 rot = load_query<R, H, false>(p, s, job, tid); job.valid;) {
-            const Job nxt = next_job<R, false>(p, s, job);
+            const Job nxt = skip_z(next_job<R, false, false>(p, s, job));
             const float2 nr = nxt.valid ? load_query<R, H, false>(p, s, nxt, tid) : float2{};
             store_o<R, H>(p, s, job, tid, {rot.x, -rot.y}, !nxt.valid), rot = nr, job = nxt;
         }
@@ -450,13 +463,13 @@ __device__ void run_soft(const MlaParams& p, SharedBase& sh, u32 tid) {
     warpgroup_reg_alloc<128>();
     Bf16* pdst = sh.prob + (sz{tid / 64} * kH * kEl) + (sz{tid % kH} * 8);
     u32 blk = 0;
-    for (Job job = make_job<R, S>(p, blockIdx.x, 0); job.valid; job = next_job<R, S>(p, sh, job)) {
+    for (Job job = first_job<R, S>(p, sh); job.valid; job = next_job<R, S>(p, sh, job)) {
         float3 st{-1e30F, 0.0F, -CUDART_INF_F};
         sh.q_empty.arrive();
 #pragma unroll 1
         for (u32 k = 0; k < job.blocks; ++k, ++blk)
             softmax_step(sh, pdst, {tid, blk}, k == 0, p.scale_log2, st);
-        sh.stat_empty.wait(job.phase ^ 1U);
+        sh.stat_empty.wait(job.wph ^ 1U);
         if (tid < kH)
             sh.row_off[tid] = st.z == -CUDART_INF_F ? -CUDART_INF_F : st.x;
         sh.row_sum[tid] = st.z == -CUDART_INF_F ? 0.0F : st.y, sh.stat_full.arrive();
@@ -522,27 +535,31 @@ __device__ void run_mma_prefill(const MlaParams& p, SharedBase& sh) {
     }
 }
 struct MmaSt {
-    u32 qks, svs, qkb, svb, qkj, svj, svp;
+    u32 qks, svs, qkb, svb, qkj, svj;
     bool qkd, kvarr;
 };
 template <bool S = false> __device__ void run_mma_retained(const MlaParams& p, SharedBase& sh) {
-    Job job = make_job<true, S>(p, blockIdx.x, 0);
+    Job job = first_job<true, S>(p, sh);
     const u32 nb = job.blocks;
-    MmaSt m{0, 0, 0, 0, 0, 0, job.phase, false, false};
+    MmaSt m{0, 0, 0, 0, 0, 0, !job.valid, false};
     while (!m.qkd || m.svs < m.qks) {
         if (m.svs < m.qks && sh.so_full.test_wait(m.svs & 1U) &&
-            (m.svb > 0 || sh.o_empty.test_wait(m.svp ^ 1U))) {
+            (m.svb > 0 || sh.o_empty.test_wait((m.svj & 1U) ^ 1U))) {
             fire_sv(sh, m.svs++ % kKvS, m.svb == 0, m.svb + 1 == nb);
             if (++m.svb == nb)
-                m.svb = 0, ++m.svj, m.svp = job.phase;
+                m.svb = 0, ++m.svj;
+        } else if (!m.qkd && job.blocks == 0U) {
+            if (sh.clc_full.test_wait(job.phase))
+                job = next_job<true, S, false>(p, sh, job), m.qkd = !job.valid;
         } else if (!m.qkd && m.qks <= m.svs + 1 && (m.qkb > 0 || m.svj == m.qkj)) {
             const uint2 kv = slot_of<kKvS>(m.qks);
             if (!m.kvarr)
                 m.kvarr = true, sh.kv_full[kv.x].arrive();
-            if (sh.kv_full[kv.x].test_wait(kv.y) && (m.qkb > 0 || sh.q_full.test_wait(job.phase))) {
+            if (sh.kv_full[kv.x].test_wait(kv.y) && (m.qkb > 0 || sh.q_full.test_wait(job.wph))) {
                 fire_qk(sh, {m.qks++, kv.x}, m.qkb + 1 == nb), m.kvarr = false;
                 if (++m.qkb == nb)
-                    m.qkb = 0, ++m.qkj, job = next_job<true, S>(p, sh, job), m.qkd = !job.valid;
+                    m.qkb = 0, ++m.qkj, job = next_job<true, S, false>(p, sh, job),
+                    m.qkd = !job.valid;
             }
         }
     }
@@ -571,18 +588,19 @@ __device__ void run_pre_gather(const MlaParams& p, SharedBase& s, const CUtensor
         const i32* r = p.indices + (sz{job.row} * p.top_k);
         for (u32 k = 0; k < job.blocks; ++k, ++blk) {
             int4 idx[4];
-            for (u32 i = 0; i < 4; ++i) {
-                const u32 pos = (k * kBK) + (i * 16) + (w * 4);
-                idx[i] = pos < job.length ? __ldg(rc<const int4*>(r + pos)) : int4{-1, -1, -1, -1};
-            }
+            for (u32 i = 0; i < 4; ++i)
+                idx[i] =
+                    (k * kBK) + (i * 16) + (w * 4) < job.length
+                        ? __ldg(rc<const int4*>(r + (sz{k} * kBK) + (sz{i} * 16) + (sz{w} * 4)))
+                        : int4{-1, -1, -1, -1};
             const uint2 kv = slot_of<kKvS>(blk);
             s.kv_empty[kv.x].wait(kv.y ^ 1U);
             for (u32 i = 0; i < 4; ++i) {
 #pragma unroll
                 for (u32 t = 0; t < kD / 64; ++t)
-                    tma_gather4(&m, s.kv_full[kv.x],
-                                s.kv[kv.x] + (sz{(t * kBK) + (i * 16) + (w * 4)} * 64),
-                                as<int>(t * 64), idx[i], as<i64>(TMA::CacheHintSm90::EVICT_LAST));
+                    tma_gather4(
+                        &m, s.kv_full[kv.x], s.kv[kv.x] + (sz{(t * kBK) + (i * 16) + (w * 4)} * 64),
+                        as<int>(t * 64), idx[i], as<int64_t>(TMA::CacheHintSm90::EVICT_LAST));
             }
         }
     }
@@ -604,10 +622,12 @@ __device__ void dequant_quad(const u32* in, u32 j, u32 c, const bf2* fs, const u
         u32 s = 0;
         asm("cvt.rn.bf16x2.ue8m0x2 %0,%1;"
             : "=r"(s)
-            : "h"(as<u16>(as<u16>(rc<const u8*>(sc)[c / 2]) * 0x0101U)));
+            : "h"(as<uint16_t>(as<uint16_t>(rc<const u8*>(sc)[c / 2]) * 0x0101U)));
         for (u32 k = 0; k < 4; ++k) {
             u32 o = 0;
-            asm("cvt.rn.bf16x2.e4m3x2 %0,%1;" : "=r"(o) : "h"(rc<const u16*>(in)[(j * 4) + k]));
+            asm("cvt.rn.bf16x2.e4m3x2 %0,%1;"
+                : "=r"(o)
+                : "h"(rc<const uint16_t*>(in)[(j * 4) + k]));
             q[k] = __hmul2(*rc<bf2*>(&o), *rc<bf2*>(&s));
         }
     }
@@ -616,7 +636,7 @@ struct DequantState {
     u32 lw, rw, ir, cr, sts[8];
     __device__ explicit DequantState(u32 tid)
         : lw(tid / 32), rw(tid % 8), ir((tid % 32) / 8), cr(((tid % 8) / 4) * 4) {
-        const u32 r = (lw * 16) + rw;
+        u32 r = (lw * 16) + rw;
 #pragma unroll
         for (u32 p = 0; p < 8; ++p)
             sts[p] = (r * 128U) + ((p ^ (r % 8)) * 16U);
@@ -665,28 +685,20 @@ struct DequantState {
         fence_view_async_shared(), sh.kv_full[sl.x].arrive();
     }
 };
-__device__ void load_ret_ids(const i32* w, const i32* e, u32 b, u32 l, i32 (&d)[2]) {
-    for (u32 i = 0; i < 2; ++i) {
-        const u32 pos = (b * kBK) + (i * 32) + l;
-        const bool ex = pos >= 128;
-        const u32 idx = ex ? pos - 128 : pos;
-        d[i] = idx < (ex ? kCK : 128U) ? __ldg((ex ? e : w) + idx) : -1;
-    }
-}
-__device__ int decode_coord(const MlaParams& p, bool glob, i32 id) {
-    if (id < 0)
-        return -1;
-    int2 pp{0, 0};
-    (glob ? p.dm_glob : p.dm_swa).fast_divmod(pp.x, pp.y, id);
-    return ((glob ? p.glob_stride_tok : p.swa_stride_tok) * pp.x) + pp.y;
-}
 template <bool S = false> __device__ void run_ret_meta(const MlaParams& p, Shared<true>& s, u32 l) {
-    Job job = make_job<true, S>(p, blockIdx.x, 0);
-    for (u32 step = 0; job.valid; job = next_job<true, S>(p, s, job)) {
-        const i32* win = p.indices + (i64{job.row} * 128);
-        const i32* ext = p.extra_indices + (i64{job.row} * kCK);
+    u32 step = 0;
+    for (Job job = first_job<true, S>(p, s); job.valid; job = next_job<true, S>(p, s, job)) {
+        const i32* win = p.indices + (int64_t{job.row} * 128);
+        const i32* ext = p.extra_indices + (int64_t{job.row} * kCK);
+        auto ld = [&](u32 b, i32(&d)[2]) {
+            for (u32 i = 0; i < 2; ++i)
+                if (const u32 q = (b * kBK) + (i * 32) + l; q < 128U)
+                    d[i] = __ldg(win + q);
+                else
+                    d[i] = q < 128U + kCK ? __ldg(ext + q - 128U) : -1;
+        };
         i32 pref[2];
-        load_ret_ids(win, ext, job.blk_begin, l, pref);
+        ld(job.blk_begin, pref);
 #pragma unroll 1
         for (u32 k = 0; k < job.blocks; ++k, ++step) {
             const u32 b = job.blk_begin + k;
@@ -694,9 +706,14 @@ template <bool S = false> __device__ void run_ret_meta(const MlaParams& p, Share
             s.idx_empty[ix.x].wait(ix.y ^ 1U);
             const i32 cur[2] = {pref[0], pref[1]};
             if (k + 1 < job.blocks)
-                load_ret_ids(win, ext, b + 1, l, pref);
+                ld(b + 1, pref);
             for (u32 i = 0; i < 2; ++i) {
-                s.decode_coords[ix.x][(i * 32) + l] = decode_coord(p, b >= kWB, cur[i]);
+                int2 pp{0, 0};
+                if (cur[i] >= 0)
+                    (b >= kWB ? p.dm_glob : p.dm_swa).fast_divmod(pp.x, pp.y, cur[i]);
+                const i32 str = b >= kWB ? p.glob_stride_tok : p.swa_stride_tok;
+                s.decode_coords[ix.x % kIxS][(i * 32) + (l % 32)] =
+                    cur[i] < 0 ? -1 : ((str * pp.x) + pp.y);
                 if (const u32 m = __ballot_sync(kFM, as<int>(cur[i] >= 0)); l == 0)
                     s.valid[ix.x][i] = m;
             }
@@ -720,7 +737,7 @@ __device__ void issue_ret_gather(Shared<true>& s, const MlaTma& t, u32& st, u32 
 #pragma unroll
             for (u32 i = 0; i < 8; ++i)
                 tma_gather4(&t[win ? 0 : 1], bar, rc<u8*>(s.kv[kv.x]) + (sz{(br * 8) + i} * kRGB),
-                            0, c[i], as<i64>(TMA::CacheHintSm90::EVICT_FIRST));
+                            0, c[i], as<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
         }
         bar.arrive_and_expect_tx(kBK * (win ? KvFmt<false>::kRS : KvFmt<true>::kRS));
     }
@@ -729,9 +746,10 @@ __device__ void issue_ret_gather(Shared<true>& s, const MlaTma& t, u32& st, u32 
 template <bool S = false>
 __device__ void run_rg(const MlaParams& p, Shared<true>& s, const MlaTma& t) {
     uint2 st{0, 0};
-    Job job = make_job<true, S>(p, blockIdx.x, 0);
     Job nxt{};
-    for (issue_ret_gather(s, t, st.x, job.blk_begin); job.valid; job = nxt) {
+    for (Job job = first_job<true, S>(p, s); job.valid; job = nxt) {
+        if (st.x == 0U)
+            issue_ret_gather(s, t, st.x, job.blk_begin);
         nxt = {};
 #pragma unroll 1
         for (u32 k = 0; k < job.blocks; ++k, ++st.y) {
@@ -750,21 +768,16 @@ __device__ void run_ret_dequant(const MlaParams& p, Shared<true>& s, u32 tid) {
     warpgroup_reg_alloc<128>();
     const DequantState dq(tid);
     u32 step = 0;
-    Job nxt{};
-    for (Job job = make_job<true, S>(p, blockIdx.x, 0); job.valid; job = nxt) {
-        const u32 nb = S ? job.blocks : (kWB + ((p.top_k + kBK - 1) / kBK));
-        nxt = {};
+    for (Job job = first_job<true, S>(p, s); job.valid; job = next_job<true, S>(p, s, job)) {
 #pragma unroll 1
-        for (u32 k = 0; k < nb; ++k, ++step) {
+        for (u32 k = 0; k < job.blocks; ++k, ++step) {
             const uint2 rb = slot_of<2>(step);
             s.raw_full[rb.x].wait(rb.y);
             if (elect_one_sync() != 0U)
                 s.past_raw[rb.x].arrive();
-            if (k + 1 == nb)
-                nxt = next_job<true, S>(p, s, job);
-            const uint2 sl{step % kKvS, step % kIxS};
-            ((S ? job.blk_begin : 0U) + k) < kWB ? dq.dequant_slot<KvFmt<false>>(s, sl)
-                                                 : dq.dequant_slot<KvFmt<true>>(s, sl);
+            ((S ? job.blk_begin : 0U) + k) < kWB
+                ? dq.dequant_slot<KvFmt<false>>(s, {step % kKvS, step % kIxS})
+                : dq.dequant_slot<KvFmt<true>>(s, {step % kKvS, step % kIxS});
         }
     }
 }
@@ -775,34 +788,32 @@ __global__ void __launch_bounds__(512, 1)
     auto& sh = *rc<Shared<R>*>(mem);
     const u32 warp = cutlass::canonical_warp_idx_sync();
     const u32 wg = __shfl_sync(kFM, threadIdx.x / 128, 0);
-    const u32 tid = threadIdx.x % 128;
     setup_shared<R>(sh, tma[0], warp);
     if (wg == 0)
-        run_qo<R, H, S>(p, sh, tid);
+        run_qo<R, H, S>(p, sh, threadIdx.x % 128);
     if (wg == 3)
-        run_soft<R, S>(p, sh, tid);
+        run_soft<R, S>(p, sh, threadIdx.x % 128);
     if (wg == 2) {
         warpgroup_reg_dealloc<72>();
-        if (warp == 8 && elect_one_sync() != 0U) {
+        if (warp == 8 && elect_one_sync() != 0U)
             if constexpr (R)
                 run_mma_retained<S>(p, sh);
             else
                 run_mma_prefill(p, sh);
-        } else if (warp == 9 && elect_one_sync() != 0U && !S) {
+        else if (warp == 9 && elect_one_sync() != 0U && !S)
             run_scheduler(sh);
-        } else if (warp == 10) {
+        else if (warp == 10)
             if constexpr (R)
-                run_ret_meta<S>(p, sh, tid % 32);
+                run_ret_meta<S>(p, sh, threadIdx.x % 32);
             else
-                run_prefill_masks(p, sh, tid % 32);
-        } else if constexpr (R) {
+                run_prefill_masks(p, sh, threadIdx.x % 32);
+        else if constexpr (R)
             if (warp == 11)
                 run_rg<S>(p, sh, tma);
-        }
     }
     if (wg == 1) {
         if constexpr (R)
-            run_ret_dequant<S>(p, sh, tid);
+            run_ret_dequant<S>(p, sh, threadIdx.x % 128);
         else if (warpgroup_reg_dealloc<56>(), elect_one_sync() != 0U)
             run_pre_gather(p, sh, tma[0], warp - 4);
     }
@@ -810,46 +821,43 @@ __global__ void __launch_bounds__(512, 1)
 template <u32 H>
 __device__ void comb_w(const MlaParams& p, uint2 rh, float (&w)[2][8], u32 (&ok)[2]) {
     const u32 tx = threadIdx.x;
-    const u32 hd = rh.y + tx;
-    const u32 ns = p.num_splits;
     float m = -CUDART_INF_F;
-    for (u32 s = 0; s < ns; ++s)
-        w[tx][s] = __ldg(p.part_lse + (((sz{rh.x} * ns) + s) * H) + hd), m = fmaxf(m, w[tx][s]);
-    ok[tx] = as<u32>(m > -CUDART_INF_F);
-    if (m <= -CUDART_INF_F)
+    for (u32 s = 0; s < p.num_splits; ++s)
+        w[tx][s] = __ldg(p.part_lse + (((sz{rh.x} * p.num_splits) + s) * H) + rh.y + tx),
+        m = fmaxf(m, w[tx][s]);
+    if (ok[tx] = as<u32>(m > -CUDART_INF_F); m <= -CUDART_INF_F)
         return;
-    const float sk = p.sink != nullptr ? __ldg(p.sink + hd) * kL2E : -CUDART_INF_F;
+    const float sk = p.sink != nullptr ? __ldg(p.sink + rh.y + tx) * kL2E : -CUDART_INF_F;
     const float ma = fmaxf(m, sk);
     float den = sk > -CUDART_INF_F ? exp2f(sk - ma) : 0.0F;
-    for (u32 s = 0; s < ns; ++s)
+    for (u32 s = 0; s < p.num_splits; ++s)
         w[tx][s] = w[tx][s] > -CUDART_INF_F ? exp2f(w[tx][s] - ma) : 0.0F, den += w[tx][s];
-    for (u32 s = 0; s < ns; ++s)
+    for (u32 s = 0; s < p.num_splits; ++s)
         w[tx][s] *= den > 0.0F ? __fdividef(1.0F, den) : 0.0F;
 }
 template <u32 H>
 __global__ void __launch_bounds__(256) combine_kern(__grid_constant__ const MlaParams p) {
     __shared__ float sw[2][8];
     __shared__ u32 shas[2];
-    const u32 row = blockIdx.x;
     if (threadIdx.x < 2)
-        comb_w<H>(p, {row, blockIdx.y * 2}, sw, shas);
+        comb_w<H>(p, {blockIdx.x, blockIdx.y * 2}, sw, shas);
     __syncthreads();
-    const u32 lh = threadIdx.x / 128;
-    const u32 hd = (blockIdx.y * 2) + lh;
+    const u32 hd = (blockIdx.y * 2) + (threadIdx.x / 128);
     const u32 dt = (threadIdx.x % 128) / 8;
-    const u32 t4 = threadIdx.x % 8;
     float2 a[2] = {{0.0F, 0.0F}, {0.0F, 0.0F}};
-    if (shas[lh] != 0U) {
-        const sz o0 = (((sz{row} * p.num_splits * H) + hd) * kD) + (sz{dt} * kTS) + (sz{t4} * 4);
+    if (shas[threadIdx.x / 128] != 0U) {
+        const sz o0 = (((sz{blockIdx.x} * p.num_splits * H) + hd) * kD) + (sz{dt} * kTS) +
+                      (sz{threadIdx.x % 8} * 4);
         for (u32 s = 0; s < p.num_splits; ++s)
-            if (const float ws = sw[lh][s]; ws != 0.0F) {
+            if (const float ws = sw[threadIdx.x / 128][s]; ws != 0.0F) {
                 const float4 v = *rc<const float4*>(p.part_o + o0 + (sz{s} * H * kD));
                 a[0] = f2_op<2>({v.x, v.y}, {ws, ws}, a[0]),
                 a[1] = f2_op<2>({v.z, v.w}, {ws, ws}, a[1]);
             }
         if (dt >= 14) {
-            const float* t = p.rotary + (((dt - 14) * 16) + (t4 * 2)) +
-                             (sz{p.spans[row].attention_phase == kDec ? row : 0U} * kRope);
+            const float* t =
+                p.rotary + (((dt - 14) * 16) + ((threadIdx.x % 8) * 2)) +
+                (sz{p.spans[blockIdx.x].attention_phase == kDec ? blockIdx.x : 0U} * kRope);
             a[0] = rot_f2(a[0], __ldg(t), -__ldg(t + 32)),
             a[1] = rot_f2(a[1], __ldg(t + 1), -__ldg(t + 33));
         }
@@ -859,21 +867,19 @@ __global__ void __launch_bounds__(256) combine_kern(__grid_constant__ const MlaP
         am = fmaxf(am, __shfl_xor_sync(kFM, am, as<int>(off)));
     const int exp = as<int>((__float_as_uint(fmaxf(1e-4F, am) / 448.0F) - 1U) >> 23) - 126;
     const float mul = __uint_as_float(as<u32>(127 - exp) << 23);
-    *rc<u32*>(p.output + out_off<H>(row, hd, dt * kTS) + (sz{t4} * 4)) =
-        to_fp8x2(a[0], mul) | (u32{to_fp8x2(a[1], mul)} << 16U);
-    if (t4 == 0)
-        rc<u8*>(p.scales + (sz{row} * H * 4) + (sz{hd / kGH} * 32))[(hd % kGH) + (dt * kGH)] =
-            as<u8>(exp + 127);
+    *rc<u32*>(p.output + out_off<H>(blockIdx.x, hd, dt * kTS) + (sz{threadIdx.x % 8} * 4)) =
+        __nv_cvt_float2_to_fp8x2(f2_op<1>(a[0], {mul, mul}), __NV_SATFINITE, __NV_E4M3) |
+        (u32{__nv_cvt_float2_to_fp8x2(f2_op<1>(a[1], {mul, mul}), __NV_SATFINITE, __NV_E4M3)}
+         << 16U);
+    if (threadIdx.x % 8 == 0)
+        rc<u8*>(p.scales + (sz{blockIdx.x} * H * 4) +
+                (sz{hd / kGH} * 32))[(hd % kGH) + (dt * kGH)] = as<u8>(exp + 127);
 }
 constexpr sz kSplitO = sz{kSplitMax} * kH * kD, kSplitL = sz{kSplitMax} * kH;
-struct DevFree {
-    void operator()(float* p) const noexcept {
-        as<void>(cudaFree(p));
-    }
-};
 cudaError_t get_split_scratch(int dev, float*& po, float*& pl) {
     static std::mutex mu;
-    static std::array<std::unique_ptr<float, DevFree>, 64> pool;
+    static std::array<std::unique_ptr<float, decltype([](float* p) { as<void>(cudaFree(p)); })>, 64>
+        pool;
     if (dev < 0 || dev >= 64)
         return cudaErrorInvalidDevice;
     const std::scoped_lock lock(mu);
@@ -902,9 +908,9 @@ template <bool Bf, u32 W, u32 T> cudaError_t enc_tma(CUtensorMap& m, const void*
     static std::mutex mu;
     static std::unordered_map<MlaTmaKey, CUtensorMap, MlaTmaKey> cache;
     const MlaTmaKey key{as<u64>(rc<uintptr_t>(p)), r, (u64{W} << 16) | (u64{T} << 1) | u64{Bf}};
-    if (const std::scoped_lock lock(mu); true)
-        if (const auto it = cache.find(key); it != cache.end())
-            return m = it->second, cudaSuccess;
+    const std::scoped_lock lock(mu);
+    if (const auto it = cache.find(key); it != cache.end())
+        return m = it->second, cudaSuccess;
     const u64 ss[] = {W, r, W * (Bf ? 2ULL : 4ULL)};
     const u32 te[2][2] = {{T, 1}, {1, 1}};
     if (cuTensorMapEncodeTiled(
@@ -913,7 +919,6 @@ template <bool Bf, u32 W, u32 T> cudaError_t enc_tma(CUtensorMap& m, const void*
             Bf ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
             CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
         return cudaErrorInvalidValue;
-    const std::scoped_lock lock(mu);
     if (cache.size() >= 2048)
         cache.clear();
     return cache.emplace(key, m), cudaSuccess;
@@ -948,51 +953,48 @@ template <bool R> cudaError_t dispatch_mla(MlaParams p, const MlaTma& t, int2 d,
     const i32 h = d.y == 0 ? as<i32>(kH) : d.y;
     if (h != 16 && h != as<i32>(kH))
         return cudaErrorInvalidValue;
-    if constexpr (R) {
-        const u32 nb = kWB + ((p.top_k + kBK - 1) / kBK);
-        if (d.x > 0 && d.x <= (h == 16 ? 74 : 40) && nb >= 4) {
-            const u32 ms = std::min({nb, 8U, kSplitMax / as<u32>(d.x)});
-            const u32 bpc = (nb + ms - 1) / ms;
+    if constexpr (R)
+        if (const u32 nb = kWB + ((p.top_k + kBK - 1) / kBK);
+            d.x > 0 && d.x <= (h == 16 ? 74 : 40) && nb >= 4) {
+            const u32 bpc = (nb + std::min({nb, 8U, kSplitMax / as<u32>(d.x)}) - 1) /
+                            std::min({nb, 8U, kSplitMax / as<u32>(d.x)});
             if (const u32 sp = (nb + bpc - 1) / bpc; sp > 1U)
                 return p.num_splits = sp, h == 16 ? run_mla<true, 16, true>(p, t, d.x, s)
                                                   : run_mla<true, kH, true>(p, t, d.x, s);
         }
-    }
     return p.num_splits = 1U, h == 16 ? run_mla<R, 16>(p, t, d.x, s) : run_mla<R, kH>(p, t, d.x, s);
 }
 }
 cudaError_t launch_mega_prefill(const MegaPrefill& l) noexcept {
-    const auto& b = l.b;
-    if (b.rows <= 0 || b.kv_rows <= 0 || l.top_k <= 0 || l.top_k % 8 != 0)
+    if (l.b.rows <= 0 || l.b.kv_rows <= 0 || l.top_k <= 0 || l.top_k % 8 != 0)
         return cudaErrorInvalidValue;
     MlaTma tma{};
-    if (const auto s = enc_tma<true, kD, 64>(tma[0], b.kv, b.kv_rows); s != cudaSuccess)
+    if (const auto s = enc_tma<true, kD, 64>(tma[0], l.b.kv, l.b.kv_rows); s != cudaSuccess)
         return s;
     MlaParams p{};
-    p.query = as<const Bf16*>(b.query), p.indices = l.indices, p.lengths = l.lengths,
-    p.sink = b.sink, p.rotary = b.rotary, p.output = b.output.values,
-    p.scales = rc<u32*>(b.output.scales), p.scale_log2 = kPreSc, p.kv_rows = as<u32>(b.kv_rows),
+    p.query = as<const Bf16*>(l.b.query), p.indices = l.indices, p.lengths = l.lengths,
+    p.sink = l.b.sink, p.rotary = l.b.rotary, p.output = l.b.output.values,
+    p.scales = rc<u32*>(l.b.output.scales), p.scale_log2 = kPreSc, p.kv_rows = as<u32>(l.b.kv_rows),
     p.top_k = as<u32>(l.top_k);
-    return dispatch_mla<false>(p, tma, {b.rows, b.heads}, l.stream);
+    return dispatch_mla<false>(p, tma, {l.b.rows, l.b.heads}, l.stream);
 }
 cudaError_t launch_retained_mla(const RetainedMla& l) noexcept {
-    const auto& b = l.b;
-    const bool hg = b.plan.top_k != 0;
     MlaTma tma{};
     if (enc_tma<false, KvFmt<false>::kTW, KvFmt<false>::kRW>(
             tma[0], l.win_rec, u64{as<u32>(l.lane_count)} * l.lane_records) != cudaSuccess ||
-        (hg && enc_tma<false, KvFmt<true>::kTW, KvFmt<true>::kRW>(
-                   tma[1], b.plan.cache.global,
-                   u64{as<u32>(b.physical_pages)} * b.plan.cache.page_rows) != cudaSuccess))
+        (l.b.plan.top_k != 0 &&
+         enc_tma<false, KvFmt<true>::kTW, KvFmt<true>::kRW>(
+             tma[1], l.b.plan.cache.global,
+             u64{as<u32>(l.b.physical_pages)} * l.b.plan.cache.page_rows) != cudaSuccess))
         return cudaErrorInvalidValue;
     MlaParams p{};
-    p.query = as<const Bf16*>(b.query), p.indices = l.win_ids, p.extra_indices = l.glob_ids,
-    p.spans = b.spans, p.sink = b.sink, p.rotary = b.rotary, p.output = b.output.values,
-    p.scales = rc<u32*>(b.output.scales), p.scale_log2 = b.plan.scale * kL2E,
-    p.top_k = as<u32>(b.plan.top_k), p.swa_stride_tok = l.lane_records,
-    p.glob_stride_tok = hg ? b.plan.cache.page_rows : 1,
+    p.query = as<const Bf16*>(l.b.query), p.indices = l.win_ids, p.extra_indices = l.glob_ids,
+    p.spans = l.b.spans, p.sink = l.b.sink, p.rotary = l.b.rotary, p.output = l.b.output.values,
+    p.scales = rc<u32*>(l.b.output.scales), p.scale_log2 = l.b.plan.scale * kL2E,
+    p.top_k = as<u32>(l.b.plan.top_k), p.swa_stride_tok = l.lane_records,
+    p.glob_stride_tok = l.b.plan.top_k != 0 ? l.b.plan.cache.page_rows : 1,
     p.dm_swa = cutlass::FastDivmod(l.lane_records),
     p.dm_glob = cutlass::FastDivmod(p.glob_stride_tok);
-    return dispatch_mla<true>(p, tma, {b.plan.rows, b.plan.heads}, l.stream);
+    return dispatch_mla<true>(p, tma, {l.b.plan.rows, l.b.plan.heads}, l.stream);
 }
 }

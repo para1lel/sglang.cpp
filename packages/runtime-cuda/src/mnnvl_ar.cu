@@ -24,7 +24,8 @@ constexpr float kQuantEpsilon = 1.0e-10F;
 constexpr float kRmsEpsilon = 1.0e-6F;
 
 constexpr int kTsThreads = 128;
-constexpr int kTp4TsThreads = 320;
+constexpr int kTp4OsMaxBlock = 512;
+constexpr int kTp4TsMaxBlock = 256;
 constexpr int kNarrow = 10;
 constexpr int kPack = sizeof(uint4) / kElementSize;
 constexpr std::uint32_t kSentinel = 0x80000000U;
@@ -34,7 +35,7 @@ constexpr int kTsBlocks = kRowPacks / kTsThreads;
 constexpr int kTsGrid = kTwoshotRows * kTsBlocks;
 constexpr int kPerThread = (kRowPacks + kBlockThreads - 1) / kBlockThreads;
 static_assert(kTwoshotRows % kTp2Ranks == 0 && kRowPacks % kTsThreads == 0 &&
-              kRowPacks % kTp4TsThreads == 0 && kTp4TwoshotRows % kMaxTpRanks == 0 &&
+              kRowPacks % kMaxTpRanks == 0 && kTp4TwoshotRows % kMaxTpRanks == 0 &&
               kTokenDim % kBlockThreads == 0 && kTokenDim % kFp8GroupSize == 0);
 
 __device__ __forceinline__ float warp_sum(float value) {
@@ -213,8 +214,13 @@ template <int Stages> struct Lamport {
             if (a >= groups)
                 break;
         }
-        const auto nx = static_cast<unsigned>((lay.x + 1) % kNumLamportBuffers);
-        state->layout = {nx, lay.x, lay.z, Stages}, state->dirty_bytes = next_dirty;
+        state->layout = {
+            static_cast<unsigned>((lay.x + 1U) % kNumLamportBuffers),
+            lay.x,
+            lay.z,
+            Stages,
+        };
+        state->dirty_bytes = next_dirty;
         state->arrivals = 0;
     }
 };
@@ -252,17 +258,6 @@ __device__ Pack add_packs(const Pack& a, const Pack& b) {
 #pragma unroll
     for (int i = 0; i < kPack; ++i)
         o.e[i] = __float2bfloat16_rn((0.F + __bfloat162float(a.e[i])) + __bfloat162float(b.e[i]));
-    return o;
-}
-
-__device__ Pack add_packs4(const Pack& p0, const Pack& p1, const Pack& p2, const Pack& p3) {
-    Pack o{};
-#pragma unroll
-    for (int i = 0; i < kPack; ++i) {
-        const float s01 = __bfloat162float(p0.e[i]) + __bfloat162float(p1.e[i]);
-        const float s012 = s01 + __bfloat162float(p2.e[i]);
-        o.e[i] = __float2bfloat16_rn(s012 + __bfloat162float(p3.e[i]));
-    }
     return o;
 }
 
@@ -325,102 +320,226 @@ __global__ __launch_bounds__(kTsThreads) void twoshot_ar(ArArgs a, int r) {
              {(gridDim.x + (gridDim.x % kTp2Ranks)) * kRowBytes, gridDim.x * kRowBytes});
 }
 
-template <int R> __global__ __launch_bounds__(kRowPacks) void oneshot_ar_tp4(ArArgs a) {
-    const unsigned num_rows = a.num_rows;
-    const unsigned off = (blockIdx.y * blockDim.x) + threadIdx.x;
-    Lamport<1> f(a.flags);
-    auto* mc_cur = f.cur(a.mc);
-    auto* loc_cur = f.cur(a.loc);
-    Pack v0{};
-    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
-        const unsigned idx = (row * kRowPacks) + off;
-        Pack v{a.vals[idx]};
-        sanitize(v);
-        if (row == blockIdx.x)
-            v0 = v;
-        store_mc(mc_cur + ((((std::size_t{row} * kMaxTpRanks) + R) * kRowPacks) + off), v.u);
-    }
-    __cluster_barrier_arrive();
-    __cluster_barrier_wait();
-    if (blockIdx.y == 0 && threadIdx.x == 0)
-        f.inc();
-    f.clear(a.loc, 0), f.clear(a.loc, 1);
-    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
-        const unsigned idx = (row * kRowPacks) + off;
-        Pack p[kMaxTpRanks]{};
-        if (row == blockIdx.x) {
-            p[R] = v0;
-        } else {
-            p[R].u = a.vals[idx];
-            sanitize(p[R]);
-        }
-#pragma unroll
-        for (int k = 0; k < kMaxTpRanks; ++k) {
-            if (k != R) {
-                const auto poff = ((((std::size_t{row} * kMaxTpRanks) + k) * kRowPacks) + off);
-                while (!poll_pack(loc_cur + poff, p[k])) {
-                }
-            }
-        }
-        a.vals[idx] = add_packs4(p[0], p[1], p[2], p[3]).u;
-    }
-    f.rotate(gridDim.x, {num_rows * kMaxTpRanks * kRowBytes, 0});
+__device__ __forceinline__ std::uint32_t sanitize_pair(std::uint32_t w) {
+    const std::uint32_t nz = w & 0x7FFF7FFFU;
+    const std::uint32_t keep = (nz + 0x7FFF7FFFU) & 0x80008000U;
+    return nz | (w & keep);
 }
 
-__global__ __launch_bounds__(kTp4TsThreads) void twoshot_ar_tp4(ArArgs a, int r) {
-    constexpr unsigned kPacksPerThread = kRowPacks / kTp4TsThreads;
-    const unsigned num_rows = a.num_rows;
+__device__ __forceinline__ uint4 sanitize_u4(uint4 v) {
+    return {sanitize_pair(v.x), sanitize_pair(v.y), sanitize_pair(v.z), sanitize_pair(v.w)};
+}
+
+__device__ __forceinline__ std::uint32_t add_pair4(std::uint32_t a, std::uint32_t b,
+                                                   std::uint32_t c, std::uint32_t d) {
+    const float lo =
+        (((__uint_as_float(a << 16) + __uint_as_float(b << 16)) + __uint_as_float(c << 16)) +
+         __uint_as_float(d << 16));
+    const float hi = (((__uint_as_float(a & 0xFFFF0000U) + __uint_as_float(b & 0xFFFF0000U)) +
+                       __uint_as_float(c & 0xFFFF0000U)) +
+                      __uint_as_float(d & 0xFFFF0000U));
+    std::uint32_t out = 0;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+
+__device__ __forceinline__ uint4 add_u4_4(uint4 p0, uint4 p1, uint4 p2, uint4 p3) {
+    return {
+        add_pair4(p0.x, p1.x, p2.x, p3.x),
+        add_pair4(p0.y, p1.y, p2.y, p3.y),
+        add_pair4(p0.z, p1.z, p2.z, p3.z),
+        add_pair4(p0.w, p1.w, p2.w, p3.w),
+    };
+}
+
+__device__ __forceinline__ uint4 ld_vol_u4(const uint4* a) {
+    uint4 p{};
+    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(p.x), "=r"(p.y), "=r"(p.z), "=r"(p.w)
+                 : "l"(a)
+                 : "memory");
+    return p;
+}
+
+__device__ __forceinline__ bool ready_u4(uint4 p) {
+    return p.x != kSentinel && p.y != kSentinel && p.z != kSentinel && p.w != kSentinel;
+}
+
+__device__ __forceinline__ void poll3_parallel(const uint4* a1, const uint4* a2, const uint4* a3,
+                                               uint4& p1, uint4& p2, uint4& p3) {
+    p1 = ld_vol_u4(a1);
+    p2 = ld_vol_u4(a2);
+    p3 = ld_vol_u4(a3);
+    while (!ready_u4(p1))
+        p1 = ld_vol_u4(a1);
+    while (!ready_u4(p2))
+        p2 = ld_vol_u4(a2);
+    while (!ready_u4(p3))
+        p3 = ld_vol_u4(a3);
+}
+
+template <int Stages>
+__device__ __forceinline__ void tp4_clear_stage(const Lamport<Stages>& f, void* base, unsigned st) {
+    if (st >= f.lay.w)
+        return;
+    const std::size_t cap = f.lay.z / sizeof(uint4);
+    auto* d = static_cast<uint4*>(base) + (f.lay.y * cap) + (st * (cap / 2));
+    const unsigned n = (st == 0 ? f.dirty.x : f.dirty.y) / sizeof(uint4);
+    const unsigned tid = (blockIdx.x * blockDim.x) + threadIdx.x;
+    const unsigned stride = gridDim.x * blockDim.x;
+    if ((reinterpret_cast<std::uintptr_t>(d) & 31U) == 0U && (n & 1U) == 0U) {
+        const unsigned n2 = n >> 1;
+        const std::uint32_t s = kSentinel;
+        for (unsigned i = tid; i < n2; i += stride)
+            asm volatile(
+                "st.global.v8.u32 [%0], {%1, %1, %1, %1, %1, %1, %1, %1};" ::"l"(d + (i << 1)),
+                "r"(s)
+                : "memory");
+    } else {
+        constexpr uint4 s{kSentinel, kSentinel, kSentinel, kSentinel};
+        for (unsigned i = tid; i < n; i += stride)
+            d[i] = s;
+    }
+}
+
+__device__ __forceinline__ void tp4_arrive(LamportState* state) {
+    const unsigned t = (blockDim.x + 31U) & ~31U;
+    if (t <= 32U) {
+        __syncwarp();
+        if (threadIdx.x == 0)
+            asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" ::"l"(&state->arrivals),
+                         "r"(1)
+                         : "memory");
+        return;
+    }
+    if (threadIdx.x < 32U) {
+        asm volatile("barrier.cta.sync 1, %0;" ::"r"(t) : "memory");
+        if (threadIdx.x == 0)
+            asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" ::"l"(&state->arrivals),
+                         "r"(1)
+                         : "memory");
+    } else {
+        asm volatile("barrier.cta.arrive 1, %0;" ::"r"(t) : "memory");
+    }
+}
+
+template <int R> __global__ __launch_bounds__(kTp4OsMaxBlock) void oneshot_ar_tp4(ArArgs a) {
+    asm volatile("griddepcontrol.wait;");
+    const unsigned total = a.num_rows * kRowPacks;
+    const unsigned tid = (blockIdx.x * blockDim.x) + threadIdx.x;
+    const unsigned stride = gridDim.x * blockDim.x;
+    Lamport<1> f(a.flags);
+    auto* loc_cur = f.cur(a.loc);
+
+    constexpr int p1 = (R + 1) % kMaxTpRanks;
+    constexpr int p2 = (R + 2) % kMaxTpRanks;
+    constexpr int p3 = (R + 3) % kMaxTpRanks;
+    constexpr unsigned s1 = R < p1 ? R : R - 1;
+    constexpr unsigned s2 = R < p2 ? R : R - 1;
+    constexpr unsigned s3 = R < p3 ? R : R - 1;
+    constexpr unsigned rs1 = p1 < R ? p1 : p1 - 1;
+    constexpr unsigned rs2 = p2 < R ? p2 : p2 - 1;
+    constexpr unsigned rs3 = p3 < R ? p3 : p3 - 1;
+
+    uint4 v0{};
+    auto* dst1 = f.cur(a.peers[p1]) + (std::size_t{s1} * total);
+    auto* dst2 = f.cur(a.peers[p2]) + (std::size_t{s2} * total);
+    auto* dst3 = f.cur(a.peers[p3]) + (std::size_t{s3} * total);
+    for (unsigned idx = tid; idx < total; idx += stride) {
+        const uint4 v = sanitize_u4(a.vals[idx]);
+        if (idx == tid)
+            v0 = v;
+        dst1[idx] = v;
+        dst2[idx] = v;
+        dst3[idx] = v;
+    }
+    tp4_arrive(a.flags);
+    tp4_clear_stage(f, a.loc, 0);
+    tp4_clear_stage(f, a.loc, 1);
+
+    const auto* src1 = loc_cur + (std::size_t{rs1} * total);
+    const auto* src2 = loc_cur + (std::size_t{rs2} * total);
+    const auto* src3 = loc_cur + (std::size_t{rs3} * total);
+    for (unsigned idx = tid; idx < total; idx += stride) {
+        uint4 p[kMaxTpRanks];
+        p[R] = idx == tid ? v0 : sanitize_u4(a.vals[idx]);
+        poll3_parallel(src1 + idx, src2 + idx, src3 + idx, p[p1], p[p2], p[p3]);
+        a.vals[idx] = add_u4_4(p[0], p[1], p[2], p[3]);
+    }
+    f.rotate(gridDim.x, {a.num_rows * 3U * kRowBytes, 0U});
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;");
+}
+
+template <int R> __global__ __launch_bounds__(kTp4TsMaxBlock) void twoshot_ar_tp4(ArArgs a) {
+    asm volatile("griddepcontrol.wait;");
+    const unsigned total = a.num_rows * kRowPacks;
+    const unsigned slice = total >> 2;
+    const unsigned tid = (blockIdx.x * blockDim.x) + threadIdx.x;
+    const unsigned stride = gridDim.x * blockDim.x;
     Lamport<2> f(a.flags);
-    auto* sloc = f.cur(a.loc);
-    auto* mc_s1 = f.cur(a.mc, 1);
+    auto* sloc = f.cur(a.loc, 0);
     auto* loc_s1 = f.cur(a.loc, 1);
-    const std::size_t r_off = static_cast<std::size_t>(r) * kRowPacks;
-    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
-        const unsigned owner = row % kMaxTpRanks;
-        const std::size_t soff = std::size_t{row / kMaxTpRanks} * kMaxTpRanks * kRowPacks;
-        auto* dst = f.cur(a.peers[owner]) + soff + r_off;
-#pragma unroll
-        for (unsigned p = 0; p < kPacksPerThread; ++p) {
-            const unsigned off = threadIdx.x + (p * kTp4TsThreads);
-            Pack v{a.vals[(std::size_t{row} * kRowPacks) + off]};
-            sanitize(v);
-            dst[off] = v.u;
-        }
+
+    constexpr int p1 = (R + 1) % kMaxTpRanks;
+    constexpr int p2 = (R + 2) % kMaxTpRanks;
+    constexpr int p3 = (R + 3) % kMaxTpRanks;
+    constexpr unsigned s1 = R < p1 ? R : R - 1;
+    constexpr unsigned s2 = R < p2 ? R : R - 1;
+    constexpr unsigned s3 = R < p3 ? R : R - 1;
+    constexpr unsigned rs1 = p1 < R ? p1 : p1 - 1;
+    constexpr unsigned rs2 = p2 < R ? p2 : p2 - 1;
+    constexpr unsigned rs3 = p3 < R ? p3 : p3 - 1;
+
+    auto* dst1 = f.cur(a.peers[p1], 0) + (std::size_t{s1} * slice);
+    auto* dst2 = f.cur(a.peers[p2], 0) + (std::size_t{s2} * slice);
+    auto* dst3 = f.cur(a.peers[p3], 0) + (std::size_t{s3} * slice);
+    const unsigned base1 = p1 * slice;
+    const unsigned base2 = p2 * slice;
+    const unsigned base3 = p3 * slice;
+    for (unsigned i = tid; i < slice; i += stride) {
+        dst1[i] = sanitize_u4(a.vals[base1 + i]);
+        dst2[i] = sanitize_u4(a.vals[base2 + i]);
+        dst3[i] = sanitize_u4(a.vals[base3 + i]);
     }
-    f.clear(a.loc, 0);
-    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
-        if ((row % kMaxTpRanks) != static_cast<unsigned>(r))
-            continue;
-        const std::size_t soff = std::size_t{row / kMaxTpRanks} * kMaxTpRanks * kRowPacks;
-#pragma unroll
-        for (unsigned p = 0; p < kPacksPerThread; ++p) {
-            const unsigned off = threadIdx.x + (p * kTp4TsThreads);
-            Pack vals[kMaxTpRanks]{};
-#pragma unroll
-            for (int k = 0; k < kMaxTpRanks; ++k) {
-                const std::size_t koff = static_cast<std::size_t>(k) * kRowPacks;
-                while (!poll_pack(sloc + soff + koff + off, vals[k])) {
-                }
-            }
-            auto red = add_packs4(vals[0], vals[1], vals[2], vals[3]);
-            sanitize(red);
-            store_mc(mc_s1 + (std::size_t{row} * kRowPacks) + off, red.u);
-        }
+    tp4_arrive(a.flags);
+    tp4_clear_stage(f, a.loc, 0);
+
+    const unsigned my_base = R * slice;
+    auto* b1 = f.cur(a.peers[p1], 1) + (std::size_t{s1} * slice);
+    auto* b2 = f.cur(a.peers[p2], 1) + (std::size_t{s2} * slice);
+    auto* b3 = f.cur(a.peers[p3], 1) + (std::size_t{s3} * slice);
+    const auto* s0_1 = sloc + (std::size_t{rs1} * slice);
+    const auto* s0_2 = sloc + (std::size_t{rs2} * slice);
+    const auto* s0_3 = sloc + (std::size_t{rs3} * slice);
+    for (unsigned i = tid; i < slice; i += stride) {
+        uint4 p[kMaxTpRanks];
+        p[R] = sanitize_u4(a.vals[my_base + i]);
+        poll3_parallel(s0_1 + i, s0_2 + i, s0_3 + i, p[p1], p[p2], p[p3]);
+        const uint4 red = sanitize_u4(add_u4_4(p[0], p[1], p[2], p[3]));
+        a.vals[my_base + i] = red;
+        b1[i] = red;
+        b2[i] = red;
+        b3[i] = red;
     }
-    f.clear(a.loc, 1), f.arrive();
-    for (unsigned row = blockIdx.x; row < num_rows; row += gridDim.x) {
-#pragma unroll
-        for (unsigned p = 0; p < kPacksPerThread; ++p) {
-            const unsigned off = threadIdx.x + (p * kTp4TsThreads);
-            const std::size_t idx = (std::size_t{row} * kRowPacks) + off;
-            Pack res{};
-            while (!poll_pack(loc_s1 + idx, res)) {
-            }
-            a.vals[idx] = res.u;
-        }
+    tp4_clear_stage(f, a.loc, 1);
+
+    const auto* s1_1 = loc_s1 + (std::size_t{rs1} * slice);
+    const auto* s1_2 = loc_s1 + (std::size_t{rs2} * slice);
+    const auto* s1_3 = loc_s1 + (std::size_t{rs3} * slice);
+    for (unsigned i = tid; i < slice; i += stride) {
+        uint4 r1{};
+        uint4 r2{};
+        uint4 r3{};
+        poll3_parallel(s1_1 + i, s1_2 + i, s1_3 + i, r1, r2, r3);
+        a.vals[base1 + i] = r1;
+        a.vals[base2 + i] = r2;
+        a.vals[base3 + i] = r3;
     }
-    const unsigned s0_rows = ((num_rows + kMaxTpRanks - 1U) / kMaxTpRanks) * kMaxTpRanks;
-    f.rotate(gridDim.x, {s0_rows * kRowBytes, num_rows * kRowBytes});
+    const unsigned bytes = 3U * slice * static_cast<unsigned>(sizeof(uint4));
+    f.rotate(gridDim.x, {bytes, bytes});
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;");
 }
 
 __global__ void init_lamport_k(std::uint32_t* t, std::size_t n, LamportState* f, std::uint32_t bs) {
@@ -623,6 +742,16 @@ bool launch_rn(MnnvlAllReduce& m, void* const bufs[], const cudaStream_t st[],
     return true;
 }
 
+int tp4_os_block_dim(int toks) {
+    if (toks <= 6)
+        return 64;
+    if (toks <= 12)
+        return 128;
+    if (toks <= 24)
+        return 256;
+    return kTp4OsMaxBlock;
+}
+
 cudaError_t launch_tp4_oneshot(const cudaLaunchConfig_t& cfg, const ArArgs& a, int r) {
     switch (r) {
     case 0:
@@ -633,6 +762,19 @@ cudaError_t launch_tp4_oneshot(const cudaLaunchConfig_t& cfg, const ArArgs& a, i
         return cudaLaunchKernelEx(&cfg, oneshot_ar_tp4<2>, a);
     default:
         return cudaLaunchKernelEx(&cfg, oneshot_ar_tp4<3>, a);
+    }
+}
+
+cudaError_t launch_tp4_twoshot(const cudaLaunchConfig_t& cfg, const ArArgs& a, int r) {
+    switch (r) {
+    case 0:
+        return cudaLaunchKernelEx(&cfg, twoshot_ar_tp4<0>, a);
+    case 1:
+        return cudaLaunchKernelEx(&cfg, twoshot_ar_tp4<1>, a);
+    case 2:
+        return cudaLaunchKernelEx(&cfg, twoshot_ar_tp4<2>, a);
+    default:
+        return cudaLaunchKernelEx(&cfg, twoshot_ar_tp4<3>, a);
     }
 }
 }
@@ -681,14 +823,14 @@ void MnnvlAllReduce::init_lamport() {
         } else {
             int os_act = 0;
             int ts_act = 0;
-            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&os_act, oneshot_ar_tp4<0>, kRowPacks,
-                                                              0) != cudaSuccess ||
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&os_act, oneshot_ar_tp4<0>,
+                                                              kTp4OsMaxBlock, 0) != cudaSuccess ||
                 os_act <= 0)
                 throw std::runtime_error("TP4 oneshot occupancy unavailable.");
             const int os_blk = os_act * multiprocessors[r];
             max_oneshot_blocks = r == 0 ? os_blk : std::min(max_oneshot_blocks, os_blk);
-            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ts_act, twoshot_ar_tp4,
-                                                              kTp4TsThreads, 0) != cudaSuccess ||
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ts_act, twoshot_ar_tp4<0>,
+                                                              kTp4TsMaxBlock, 0) != cudaSuccess ||
                 ts_act <= 0) {
                 (void)cudaGetLastError(), twoshot_supported = false;
             } else {
@@ -743,22 +885,26 @@ void MnnvlAllReduce::allreduce_bf16(void* const bufs[], const cudaStream_t ss[],
                                  : cudaLaunchKernelEx(&cfg, oneshot_ar<1>, a);
                 }
             } else if (two_shot) {
-                const int gx = std::min(toks, max_twoshot_blocks);
-                cfg.gridDim = dim3(gx, 1), cfg.blockDim = dim3(kTp4TsThreads);
-                err = cudaLaunchKernelEx(&cfg, twoshot_ar_tp4, a, r);
-            } else {
-                int cl = 1;
-                int gx = std::min(toks, max_oneshot_blocks);
-                if (toks <= min_mps) {
-                    cl = 8;
-                    while (toks * cl > min_mps && cl > 1)
-                        cl /= 2;
-                    gx = toks;
-                }
+                const int slice = (toks * kRowPacks) / kMaxTpRanks;
+                const int bdim = toks <= 192 ? 128 : kTp4TsMaxBlock;
+                const int gcap =
+                    std::min(max_twoshot_blocks, toks <= 288 ? min_mps : (2 * min_mps));
+                const int gx = std::min(gcap, std::max(1, (slice + bdim - 1) / bdim));
                 cudaLaunchAttribute attr{};
-                attr.id = cudaLaunchAttributeClusterDimension;
-                attr.val.clusterDim = {1, static_cast<unsigned>(cl), 1};
-                cfg.gridDim = dim3(gx, cl), cfg.blockDim = dim3(kRowPacks / cl);
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cfg.gridDim = dim3(gx, 1), cfg.blockDim = dim3(bdim);
+                cfg.attrs = &attr, cfg.numAttrs = 1;
+                err = launch_tp4_twoshot(cfg, a, r);
+            } else {
+                const int total = toks * kRowPacks;
+                const int bdim = tp4_os_block_dim(toks);
+                const int gcap = std::min(min_mps, max_oneshot_blocks);
+                const int gx = std::min(gcap, std::max(1, (total + bdim - 1) / bdim));
+                cudaLaunchAttribute attr{};
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cfg.gridDim = dim3(gx, 1), cfg.blockDim = dim3(bdim);
                 cfg.attrs = &attr, cfg.numAttrs = 1;
                 err = launch_tp4_oneshot(cfg, a, r);
             }

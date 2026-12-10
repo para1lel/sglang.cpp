@@ -350,11 +350,12 @@ void prepare_tile_queries(TargetAttention& s, const AttLayer& att, const AttTile
     if (b.pquery != nullptr)
         return;
     auto* q = s.work.query_b.data();
+    const auto& wq = s.wide_weights[att.layer].query_b;
+    const int32_t min_1sm = wq.rows >= 32768 ? 128 : 24;
     if (b.count >= 192 && b.count <= kTile &&
         s.queries(att.layer).rows() < wide_projection_threshold && s.wide_projection.prepared())
-        s.wide_projection.project(s.wide_weights[att.layer].query_b, {b.qrank, q, b.count, st});
-    else if (!s.wide_projection.try_project_1sm(s.wide_weights[att.layer].query_b,
-                                                {b.qrank, q, b.count, st}))
+        s.wide_projection.project(wq, {b.qrank, q, b.count, st});
+    else if (b.count < min_1sm || !s.wide_projection.try_project_1sm(wq, {b.qrank, q, b.count, st}))
         ck(project_mxfp8(s, b.qrank, s.layers[att.layer].query_b, q, b.count, st));
 }
 struct SliceDec {

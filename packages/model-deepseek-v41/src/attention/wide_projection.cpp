@@ -74,7 +74,12 @@ void WideAttentionProjection::project(Matrix w, const WideProjectionBatch& b) co
     run_wide_gemm({in, sc, to_abi(w), b.output, b.rows, 1, sm_count_, device_}, false, b.stream);
 }
 bool WideAttentionProjection::try_project_1sm(Matrix w, const WideProjectionBatch& b) const {
-    if (b.rows <= 0 || b.rows >= wide_projection_min_rows || !prepared())
+    int32_t min_rows = 1;
+    if (w.rows >= 32768)
+        min_rows = 128;
+    else if (w.rows >= 8192)
+        min_rows = 24;
+    if (b.rows < min_rows || b.rows >= wide_projection_min_rows || !prepared())
         return false;
     auto* in = static_cast<uint8_t*>(input_.data());
     auto* sc = static_cast<uint8_t*>(scales_.data());

@@ -39,9 +39,9 @@ echo "Build directory: $work"
 cached_cutlass_archive() (
     set -e
 
-    version=4.9.0dev
-    commit=f8acf1aa78f96ff2f1ba7662fe495e5535c461bf
-    checksum=773d01d7a901646dd9efff90c6bff183399e7330eefb03684ef0c7a984cb42f2
+    version=4.9.0
+    commit=0383f97e16189dd5872503395e2f9be7dcf26c3f
+    checksum=d8aae2b68038c3d5b125c0ffbf7fbe5588b1576f36590c855b748395ef848c29
     directory="$base/cache/cutlass/$checksum"
     archive=${SGLANG_CUTLASS_ARCHIVE:-$directory/cutlass-$version.tar.gz}
     if [[ "$offline" == y ]]; then
@@ -64,6 +64,7 @@ cached_cutlass_archive() (
             "https://codeload.github.com/NVIDIA/cutlass/tar.gz/$commit" \
             --output "$temporary"
         printf '%s  %s\n' "$checksum" "$temporary" | sha256sum --check --strict >&2
+        chmod 0644 -- "$temporary"
         mv -fT -- "$temporary" "$archive"
     fi
     printf '%s\n' "$archive"

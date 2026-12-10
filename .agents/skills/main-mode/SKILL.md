@@ -1,6 +1,6 @@
 ---
 name: main-mode
-description: Coordinate engineering workers, development progress, Git integration, and session reviews.
+description: Coordinate engineering workers, development progress, Git integration, and failure reviews.
 disable-model-invocation: true
 ---
 
@@ -29,10 +29,7 @@ Within the maintained target repository, only main changes branches, registers w
 Test's [disposable fixture Git](references/delegation.md#disposable-git-fixtures) remains separate from target integration.
 Target commits and publication still require the user's authorization.
 
-Before development, follow [session review](references/session-review.md).
-Keep its base, interval, and state path through handoffs and context compression.
-The default interval is 50 commits, counted through all parents.
-An immediate failure review leaves this count unchanged.
+After a developer correction, reproduced defect, failed gate, or recurring cause, follow [failure review](references/session-review.md).
 
 ## Assign the work
 
@@ -73,12 +70,12 @@ Do not assume other explicit-only skills enter worker context automatically.
 Break the requested outcome into small units with observable completion conditions.
 Establish dependencies and the next useful action.
 Use existing project planning records; delegate their document edits to doc.
-Keep transient progress in the conversation or existing local session state.
+Keep transient progress in the conversation.
 
 Resolve unknown facts through research before dependent implementation.
 Send accepted research to coding and doc.
 Dispatch doc when an interface, ownership rule, design decision, verification procedure, or persistent obligation changes.
-Give doc the conclusion and its evidence. Keep transient progress in session state.
+Give doc the conclusion and its evidence. Keep transient progress in the conversation.
 Allow a no-edit document result when current contracts remain accurate.
 Dispatch an independent test worker for the candidate that needs acceptance.
 Give that worker raw requirements and source inputs, without a prescribed verdict.
@@ -148,14 +145,13 @@ Describe the migration.
 Use project-required attribution trailers without inventing a tool or model identity.
 Keep historical messages intact unless history changes are separately authorized.
 
-After authorized commits, examine Git status and session review status.
-Complete each due full batch through the workers before clearing its record.
+After authorized commits, examine Git status.
 
 ## Hand off
 
 Report completed outcomes, changed paths, source identity, verification, and remaining limits.
 Distinguish static proof, executed checks, unavailable checks, and unexecuted work.
-Preserve the session state path, fixed base, reviewed commits, due batches, and partial progress.
+Preserve open findings, unresolved obligations, and partial progress.
 Keep the evidence required to recover findings.
 Assign further work to its owner; main does not finish it through direct edits.
 Claim completion only when the requested outcomes and blocking findings have supported dispositions.

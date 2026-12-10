@@ -112,7 +112,7 @@ Repeated independent evidence can support promotion.
 A serious verified incident can justify a proposal from one occurrence.
 Acceptance still requires review of applicability and adverse effects.
 Change or remove a rule when its evidence or context changes.
-Use [main's session procedure](../main-mode/references/session-review.md) for finding closure and review scheduling.
+Use [main's failure review procedure](../main-mode/references/session-review.md) for finding closure and immediate failure review.
 
 A new instruction or increased test total does not close a defect.
 Keep open, corrected, deferred, and rejected findings distinguishable.

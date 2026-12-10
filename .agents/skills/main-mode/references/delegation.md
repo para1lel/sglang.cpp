@@ -63,13 +63,13 @@ Resume only after both owners know the boundary.
 ## Disposable Git fixtures
 
 Test can create and manipulate independent repositories within explicitly assigned disposable fixture paths.
-This includes fixture initialization, configuration, branches, indexes, commits, and history changes for gate or session verification.
+This includes fixture initialization, configuration, branches, indexes, commits, and history changes for gate verification.
 Test can create an ordinary `TemporaryDirectory` fixture without main preparing its contents.
 Fixture repositories must have independent Git metadata, even when seeded from a target snapshot.
 Use fixture-local Git paths and environment so inherited target variables cannot redirect writes.
-Keep the target's Git metadata, indexes, branches, registered worktrees, and session records unchanged.
+Keep the target's Git metadata, indexes, branches, and registered worktrees unchanged.
 Only main registers target-linked worktrees and performs integration Git.
-Fixture commits remain verification artifacts outside target history and target session counts.
+Fixture commits remain verification artifacts outside target history.
 
 ## Worker contract
 

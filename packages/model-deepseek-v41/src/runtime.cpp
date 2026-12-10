@@ -1,9 +1,7 @@
 #include "sglang/model_deepseek_v41/runtime.h"
-#include "sglang/api_protocols/detail/deepseek_v41_media.h"
 #include "sglang/json.h"
-#include "sglang/qwen_model_handles.h"
-#include "sglang/server/deepseek_v41_protocol.h"
-#include "sglang/tokenizer/digest.h"
+#include "sglang/model_deepseek_v41/protocol.h"
+#include "sglang/sha256.h"
 #include <openssl/evp.h>
 #include <algorithm>
 #include <bit>
@@ -13,36 +11,44 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <sstream>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
-struct SglangModelBatchSessionV1 {
+struct SglangModelSessionV2 {
     sglang::deepseek_v41::Runtime* runtime;
     sglang::deepseek_v41::Session session;
+};
+struct SglangModelMediaV2 {
+    uint64_t magic = UINT64_C(0x44535634314D4544);
+    const sglang::deepseek_v41::Runtime* instance = nullptr;
+    std::vector<std::shared_ptr<const sglang::deepseek_v41::ImageInput>> images;
+    std::vector<SglangModelMediaInfoV2> infos;
 };
 namespace sglang::deepseek_v41 {
 namespace {
 using sz = size_t;
 using i32 = int32_t;
-using Sess = SglangModelBatchSessionV1;
+using Sess = SglangModelSessionV2;
 using Err = SglangErrorV1;
 using Str = SglangStringV1;
-using TokSink = SglangModelTokenSinkV1;
-using ByteSink = SglangModelByteSinkV1;
-using Req = SglangModelRequestV1;
-using Media = SglangModelMediaV1;
-using Cons = SglangModelConstraintV1;
-constexpr int kOk = SGLANG_MODEL_OK, kInv = SGLANG_MODEL_INVALID, kErr = SGLANG_MODEL_ERROR;
+using Req = SglangModelRequestV2;
+using Media = SglangModelMediaV2;
+using Cons = SglangConstraintHandleV2;
+constexpr int32_t kOk = SGLANG_MODEL_V2_OK, kInv = SGLANG_MODEL_V2_INVALID,
+                  kErr = SGLANG_MODEL_V2_ERROR;
+constexpr uint64_t kConstraintMagic = UINT64_C(0x4453563431434E53);
+constexpr uint64_t kMediaMagic = UINT64_C(0x44535634314D4544);
 auto& rt_of(void* p) noexcept {
     return *static_cast<Runtime*>(p);
+}
+const auto& crt_of(const void* p) noexcept {
+    return *static_cast<const Runtime*>(p);
 }
 Str bytes(std::string_view v) noexcept {
     return {v.data(), v.size()};
 }
-std::string_view view(Str v) noexcept {
-    return v.size == 0 ? std::string_view{} : std::string_view(v.data, v.size);
-}
-int set_err(Err* e, int r, std::string_view m) noexcept {
+int32_t set_err(Err* e, int32_t r, std::string_view m) noexcept {
     if (e != nullptr) {
         const sz n = std::min(m.size(), sizeof(e->message) - 1);
         if (n != 0)
@@ -51,49 +57,37 @@ int set_err(Err* e, int r, std::string_view m) noexcept {
     }
     return r;
 }
-int deliver(int r, Err* e) noexcept {
+int32_t deliver(int r, Err* e) noexcept {
     return r == 0 ? kOk : set_err(e, kErr, "DeepSeek output consumer failed");
 }
-template <class F> int guarded(Err* err, F&& fn) noexcept {
+template <class F> int32_t guarded(Err* err, F&& fn) noexcept {
     try {
         return std::forward<F>(fn)();
     } catch (...) {
         return exception_status(err);
     }
 }
-template <class F> int guard_ok(Err* err, F&& fn) noexcept {
+template <class F> int32_t guard_ok(Err* err, F&& fn) noexcept {
     return guarded(err, [&] { return std::forward<F>(fn)(), kOk; });
 }
 struct NativeConstraint {
-    Cons handle{};
-    std::shared_ptr<const TokenConstraint> value;
-};
-static_assert(std::is_standard_layout_v<NativeConstraint>);
-struct NativeMedia {
-    Media handle{};
+    uint64_t magic = kConstraintMagic;
     const Runtime* instance = nullptr;
-    std::vector<std::shared_ptr<const ImageInput>> images;
+    std::shared_ptr<const DeepSeekConstraint> value;
 };
-static_assert(std::is_standard_layout_v<NativeMedia>);
-const NativeMedia& native_media(const Media* h) {
-    return *reinterpret_cast<const NativeMedia*>(h);
-}
-void release_media(Media* h) {
-    delete reinterpret_cast<NativeMedia*>(h);
-}
-const NativeMedia* checked_media(const void* instance, const Media* h) {
+const Media* checked_media(const void* instance, const Media* h) {
     if (h == nullptr)
         return nullptr;
-    if (h->release != release_media || native_media(h).instance != instance)
+    if (h->magic != kMediaMagic || h->instance != instance)
         throw std::invalid_argument("DeepSeek image receipt belongs to another model");
-    return &native_media(h);
+    return h;
 }
-std::shared_ptr<const ImageInput> prepare_image(const SglangModelMediaPartV1& p) {
+std::shared_ptr<const ImageInput> prepare_image(const SglangMediaPartV2& p) {
     constexpr int max_ext = image_max_span_tokens * image_downsample_ratio;
     constexpr sz patch_elems = sz{3} * image_patch_edge * image_patch_edge;
-    if (p.kind != SGLANG_MODEL_IMAGE || p.temporal_pairs != 1 || p.video_timestamp_count != 0 ||
-        p.patch_height <= 0 || p.patch_height > max_ext || p.patch_width <= 0 ||
-        p.patch_width > max_ext)
+    if (p.kind != SGLANG_MEDIA_KIND_IMAGE || p.temporal_pairs != 1 ||
+        p.video_timestamp_count != 0 || p.patch_height <= 0 || p.patch_height > max_ext ||
+        p.patch_width <= 0 || p.patch_width > max_ext)
         throw std::invalid_argument("Invalid DeepSeek image part geometry");
     const auto rows = image_span_tokens(p.patch_height, p.patch_width);
     const auto elems = static_cast<sz>(p.patch_height) * p.patch_width * patch_elems;
@@ -114,15 +108,15 @@ std::shared_ptr<const ImageInput> prepare_image(const SglangModelMediaPartV1& p)
         EVP_DigestUpdate(ctx.get(), img->patches.data(), img->patches.size() * 4) != 1 ||
         EVP_DigestFinal_ex(ctx.get(), img->digest.data(), &len) != 1 || len != img->digest.size())
         throw std::runtime_error("Cannot compute DeepSeek image digest");
-    img->digest_text =
-        tokenizer::format_sha256(std::bit_cast<tokenizer::Sha256Digest>(img->digest));
+    img->digest_text = format_sha256(std::bit_cast<Sha256Digest>(img->digest));
     img->info = {
-        SGLANG_MODEL_IMAGE, 1, p.patch_height, p.patch_width, nullptr, 0, bytes(img->digest_text),
+        SGLANG_MEDIA_KIND_IMAGE, 1, p.patch_height, p.patch_width, nullptr, 0,
+        bytes(img->digest_text),
     };
     return img;
 }
 template <typename Visit>
-int visit_images(const NativeMedia& media, std::span<const i32> tokens, Visit visit) {
+int visit_images(const Media& media, std::span<const i32> tokens, Visit visit) {
     if (tokens.size() > max_positions)
         throw std::invalid_argument("DeepSeek image prompt exceeds the model context");
     auto cur = tokens.begin();
@@ -131,61 +125,54 @@ int visit_images(const NativeMedia& media, std::span<const i32> tokens, Visit vi
         if (tokens.end() - cur < img->rows ||
             !std::all_of(cur, cur + img->rows, [](i32 t) { return t == image_token_id; }))
             throw std::invalid_argument("DeepSeek image receipt does not match expanded prompt");
-        if (const int r = visit(img, static_cast<i32>(cur - tokens.begin())); r != kOk)
+        if (const int r = visit(img, static_cast<i32>(cur - tokens.begin())); r != 0)
             return r;
         cur += img->rows;
     }
     if (std::find(cur, tokens.end(), image_token_id) != tokens.end())
         throw std::invalid_argument("DeepSeek expanded prompt contains an unbound image span");
-    return kOk;
+    return 0;
 }
-int encode_media(void* inst, const SglangModelMediaPartV1* parts, sz count, int (*cancel)(void*),
-                 void* ctx, Media** out, Err* err) {
+int32_t rt_media_encode(void* inst, const SglangMediaPartV2* parts, sz count, int (*cancel)(void*),
+                        void* ctx, Media** out, SglangModelMediaViewV2* view_out, Err* err) {
     if (out == nullptr)
         return set_err(err, kInv, "Missing DeepSeek image receipt output");
-    if (*out = nullptr; count == 0)
+    *out = nullptr;
+    if (view_out != nullptr)
+        *view_out = {};
+    if (count == 0)
         return kOk;
     if (inst == nullptr || parts == nullptr || count > max_positions / 4)
         return set_err(err, kInv, "Invalid DeepSeek image parts");
     return guarded(err, [&] {
-        auto media = std::make_unique<NativeMedia>();
-        media->handle = {
-            [](const Media* h) { return native_media(h).images.size(); },
-            [](const Media* h, sz i) -> const SglangModelMediaInfoV1* {
-                const auto& imgs = native_media(h).images;
-                return i < imgs.size() ? &imgs[i]->info : nullptr;
-            },
-            release_media,
-        };
-        media->instance = static_cast<Runtime*>(inst), media->images.reserve(count);
+        auto media = std::make_unique<Media>();
+        media->instance = static_cast<Runtime*>(inst);
+        media->images.reserve(count);
+        media->infos.reserve(count);
         sz rows = 0;
         for (const auto& part : std::span(parts, count)) {
             if (cancel != nullptr && cancel(ctx) != 0)
-                return set_err(err, SGLANG_MODEL_CANCELLED, "DeepSeek image input cancelled");
+                return set_err(err, SGLANG_MODEL_V2_CANCELLED, "DeepSeek image input cancelled");
             auto img = prepare_image(part);
             rows += img->rows;
             if (rows > max_positions)
                 throw std::invalid_argument("DeepSeek images exceed the model context");
+            media->infos.push_back(img->info);
             media->images.push_back(std::move(img));
         }
         if (cancel != nullptr && cancel(ctx) != 0)
-            return set_err(err, SGLANG_MODEL_CANCELLED, "DeepSeek image input cancelled");
-        return *out = &media.release()->handle, kOk;
+            return set_err(err, SGLANG_MODEL_V2_CANCELLED, "DeepSeek image input cancelled");
+        if (view_out != nullptr)
+            *view_out = {media->infos.data(), media->infos.size()};
+        *out = media.release();
+        return kOk;
     });
 }
-int media_spans(void* inst, const Media* h, SglangModelTokensV1 tokens,
-                SglangModelDepMediaSpanSinkV1 sink, void* ctx, Err* err) {
-    return guarded(err, [&] {
-        const auto* media = checked_media(static_cast<Runtime*>(inst), h);
-        if (media == nullptr)
-            return kOk;
-        if (sink == nullptr || tokens.data == nullptr || tokens.size == 0)
-            throw std::invalid_argument("Missing DeepSeek expanded image prompt or span sink");
-        return visit_images(*media, {tokens.data, tokens.size}, [&](const auto& img, i32 off) {
-            SglangModelDepMediaSpanV1 span{.offset = off, .length = img->rows, .digest = {}};
-            return std::ranges::copy(img->digest, span.digest), sink(ctx, &span);
-        });
-    });
+void rt_media_release(Media* m) {
+    if (m != nullptr) {
+        m->images.clear();
+        delete m;
+    }
 }
 template <class T> T numeric(std::string_view text) {
     T r{};
@@ -236,27 +223,37 @@ void apply_setting(std::string_view k, Settings& s, std::string_view v) {
 Settings read_settings(const SglangPluginArgsV1& args) {
     Settings s;
     for (int i = 1; i < args.argc; ++i) {
-        const std::string_view k(args.argv[i]);
+        const std::string_view arg(args.argv[i]);
+        const auto eq = arg.find('=');
+        const auto k = eq == std::string_view::npos ? arg : arg.substr(0, eq);
         if (!std::ranges::contains(kKeys, k))
             continue;
-        if (++i == args.argc)
-            throw std::invalid_argument("Missing value for " + std::string(k));
-        apply_setting(k, s, args.argv[i]);
+        std::string_view val;
+        if (eq != std::string_view::npos) {
+            val = arg.substr(eq + 1);
+        } else {
+            if (++i == args.argc)
+                throw std::invalid_argument("Missing value for " + std::string(k));
+            val = args.argv[i];
+        }
+        apply_setting(k, s, val);
     }
     return s;
 }
-const SglangDepV1& transport_api(SglangCapabilityV1 transport) {
-    const auto* api = static_cast<const SglangDepV1*>(transport.api);
-    if (api == nullptr || api->struct_size < sizeof(*api) || api->place == nullptr ||
-        api->create == nullptr || api->exchange == nullptr || api->quiesce == nullptr ||
-        api->destroy == nullptr)
-        throw std::invalid_argument("Incompatible DeepSeek DEP transport capability");
+const SglangGpuRuntimeV2& gpu_api(SglangCapabilityV1 cap) {
+    const auto* api = static_cast<const SglangGpuRuntimeV2*>(cap.api);
+    if (api == nullptr || api->struct_size < sizeof(*api) || api->arena == nullptr ||
+        api->comm == nullptr || api->comm->struct_size < sizeof(*api->comm) ||
+        api->comm->place == nullptr || api->comm->create == nullptr ||
+        api->comm->destroy == nullptr || api->comm->dep_exchange == nullptr ||
+        api->control == nullptr)
+        throw std::invalid_argument("Incompatible DeepSeek GPU runtime capability");
     return *api;
 }
-std::array<int, dep_ranks> placement(const SglangDepV1& dep, void* ctx, int primary) {
+std::array<int, dep_ranks> placement(const SglangGpuCommV2& comm, void* ctx, int primary) {
     std::array<int, dep_ranks> devs{};
     Err err{};
-    if (dep.place(ctx, primary, devs.data(), &err) != 0)
+    if (comm.place(ctx, SGLANG_GPU_COMM_DEP, primary, dep_ranks, devs.data(), &err) != 0)
         throw std::runtime_error(err.message);
     return enable_mega_moe_peers(devs), devs;
 }
@@ -269,35 +266,186 @@ std::string read_gen_defaults(const std::filesystem::path& checkpoint) {
         throw std::runtime_error("Cannot read " + path.string());
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
-int send_tokens(TokSink sink, void* out, std::span<const TokenId> toks, Err* err) {
-    return deliver(sink(out, {reinterpret_cast<const i32*>(toks.data()), toks.size()}), err);
+const SglangTokenizerV2& tokenizer_api(SglangCapabilityV1 tok) {
+    const auto* api = static_cast<const SglangTokenizerV2*>(tok.api);
+    if (api == nullptr || api->struct_size < sizeof(*api) || api->open == nullptr ||
+        api->close == nullptr || api->encode == nullptr || api->decode_piece == nullptr ||
+        api->vocab_size == nullptr || api->constraint_compile == nullptr ||
+        api->constraint_mask == nullptr || api->constraint_advance == nullptr ||
+        api->constraint_release == nullptr || api->preprocess_media == nullptr)
+        throw std::invalid_argument("Incompatible DeepSeek tokenizer capability");
+    return *api;
 }
-int rt_compile(void* p, i32 kind, Str src, Cons** out, Err* err) {
-    return guard_ok(err, [&] {
-        const auto& tok = rt_of(p).tokenizer;
-        const auto s = view(src);
-        std::shared_ptr<const TokenConstraint> c;
-        if (kind == SGLANG_MODEL_EBNF)
-            c = TokenConstraint::compile(tok, s);
-        else if (kind == SGLANG_MODEL_REGEX)
-            c = TokenConstraint::compile_regex(tok, s);
-        else if (kind == SGLANG_MODEL_JSON_SCHEMA)
-            c = TokenConstraint::compile_json_schema(tok, json::parse(s));
-        else
+std::unique_ptr<SglangTokenizerHandleV2, void (*)(SglangTokenizerHandleV2*)>
+open_tokenizer(const SglangTokenizerV2& api, void* ctx, const std::filesystem::path& path) {
+    SglangTokenizerHandleV2* h = nullptr;
+    Err err{};
+    const auto& native = path.native();
+    if (api.open(ctx, bytes(native), SGLANG_TOKENIZER_PROFILE_DEEPSEEK_V41, &h, &err) !=
+            SGLANG_TOKENIZER_OK ||
+        h == nullptr)
+        throw std::runtime_error(err.message[0] != '\0' ? err.message
+                                                        : "Cannot open DeepSeek tokenizer");
+    return {h, api.close};
+}
+struct MediaBridge {
+    SglangModelMediaPrepSinkV2 sink = nullptr;
+    void* out = nullptr;
+    int emit(const SglangMediaPartV2* part) {
+        return sink(out, part, {}, nullptr);
+    }
+};
+int forward_media(void* ctx, const SglangMediaPartV2* part) {
+    return static_cast<MediaBridge*>(ctx)->emit(part);
+}
+int32_t map_tok_rc(i32 rc, Err* err) noexcept {
+    if (rc == SGLANG_TOKENIZER_OK)
+        return kOk;
+    if (rc == SGLANG_TOKENIZER_CANCELLED)
+        return deliver(1, err);
+    if (rc == SGLANG_TOKENIZER_LENGTH)
+        return SGLANG_MODEL_V2_LENGTH;
+    if (rc == SGLANG_TOKENIZER_INVALID)
+        return kInv;
+    return kErr;
+}
+int32_t rt_media_prepare(void* inst, i32 op, const SglangModelMediaPrepV2* req,
+                         SglangModelMediaPrepSinkV2 sink, void* ctx, Err* err) {
+    if (req == nullptr || sink == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek media prepare request");
+    if (op == SGLANG_MODEL_MEDIA_OP_PREPARE_RGB) {
+        if (req->rgb == nullptr)
+            return set_err(err, kInv, "Expected a bounded RGB8 image for DeepSeek-V4.1");
+        return guarded(err, [&] {
+            const auto& rt = crt_of(inst);
+            MediaBridge bridge{sink, ctx};
+            return map_tok_rc(rt.tok_api.preprocess_media(rt.tok_handle.get(), req->rgb,
+                                                          forward_media, &bridge, err),
+                              err);
+        });
+    }
+    if (op == SGLANG_MODEL_MEDIA_OP_EXPAND)
+        return expand_media(inst, req->tokens, req->parts, req->part_count, sink, ctx, err);
+    if (op == SGLANG_MODEL_MEDIA_OP_DEP_SPANS) {
+        return guarded(err, [&] {
+            const auto* media = checked_media(static_cast<Runtime*>(inst), req->media);
+            if (media == nullptr)
+                return kOk;
+            if (req->tokens.data == nullptr || req->tokens.size == 0)
+                throw std::invalid_argument("Missing DeepSeek expanded image prompt");
+            return deliver(visit_images(*media, {req->tokens.data, req->tokens.size},
+                                        [&](const auto& img, i32 off) {
+                                            SglangModelDepMediaSpanV2 span{off, img->rows, {}};
+                                            std::ranges::copy(img->digest, span.digest);
+                                            return sink(ctx, nullptr, {}, &span);
+                                        }),
+                           err);
+        });
+    }
+    return set_err(err, kInv, "Invalid DeepSeek media prepare operation");
+}
+int32_t rt_compile_constraint(void* p, const SglangModelChatOpV2& req, SglangModelChatResultV2* out,
+                              Err* err) {
+    if (out == nullptr)
+        return set_err(err, kInv, "Missing DeepSeek constraint compile result");
+    *out = {};
+    return guarded(err, [&] {
+        const auto& rt = crt_of(p);
+        if (req.mode != SGLANG_CONSTRAINT_EBNF && req.mode != SGLANG_CONSTRAINT_REGEX &&
+            req.mode != SGLANG_CONSTRAINT_JSON_SCHEMA)
             throw std::invalid_argument("Invalid DeepSeek output constraint kind");
-        *out = &(new NativeConstraint{{}, std::move(c)})->handle;
+        SglangConstraintHandleV2* h = nullptr;
+        SglangConstraintInfoV2 info{};
+        const i32 rc = rt.tok_api.constraint_compile(rt.tok_handle.get(), req.mode, req.primary, &h,
+                                                     &info, err);
+        if (rc != SGLANG_TOKENIZER_OK)
+            return map_tok_rc(rc, err);
+        auto c = std::make_shared<const DeepSeekConstraint>(&rt.tok_api, h, info);
+        auto* nc = new NativeConstraint{kConstraintMagic, &rt, std::move(c)};
+        out->constraint = reinterpret_cast<Cons*>(nc);
+        out->constraint_info = nc->value->info();
+        return kOk;
     });
 }
-int device_info(void* ctx, i32 rank, SglangModelDeviceV1* out, Err* err) {
-    return guard_ok(err, [&] {
-        if (rank < 0 || rank >= dep_ranks)
-            throw std::invalid_argument("Invalid DeepSeek model device rank");
-        auto& rt = rt_of(ctx);
-        const std::scoped_lock lock(rt.session_mutex);
-        const int ord = rt.devices[rank];
+int32_t rt_chat_op(void* ctx, i32 op, const SglangModelChatOpV2* req, SglangModelChatSinkV2 sink,
+                   void* sink_ctx, SglangModelChatResultV2* out, Err* err) {
+    if (req == nullptr)
+        return set_err(err, kInv, "Missing DeepSeek chat operation request");
+    switch (op) {
+    case SGLANG_MODEL_CHAT_OP_NORMALIZE:
+        return normalize_chat(ctx, req->primary, sink, sink_ctx, err);
+    case SGLANG_MODEL_CHAT_OP_IS_TEMPLATE_OPTION:
+        if (out == nullptr)
+            return set_err(err, kInv, "Missing DeepSeek template option result");
+        *out = {};
+        out->flag = is_chat_template_option(ctx, req->primary);
+        return kOk;
+    case SGLANG_MODEL_CHAT_OP_SELECT_TOOLS:
+        return select_chat_tools(ctx, req->primary, sink, sink_ctx, out, err);
+    case SGLANG_MODEL_CHAT_OP_RENDER:
+        return render_chat(ctx, req, sink, sink_ctx, out, err);
+    case SGLANG_MODEL_CHAT_OP_PREPARE_OUTPUT:
+        return prepare_output(ctx, req, sink, sink_ctx, out, err);
+    case SGLANG_MODEL_CHAT_OP_SEPARATE_REASONING:
+        return separate_reasoning(ctx, req->primary, req->secondary, sink, sink_ctx, err);
+    case SGLANG_MODEL_CHAT_OP_PARSE_TOOL_CALLS:
+        return parse_tool_calls(ctx, req, sink, sink_ctx, err);
+    case SGLANG_MODEL_CHAT_OP_COMPILE_CONSTRAINT:
+        return rt_compile_constraint(ctx, *req, out, err);
+    default:
+        return set_err(err, kInv, "Unknown DeepSeek chat operation");
+    }
+}
+void rt_constraint_release(void* ctx, Cons* h) {
+    if (ctx != nullptr)
+        static_cast<void>(rt_of(ctx));
+    delete reinterpret_cast<NativeConstraint*>(h);
+}
+void append_kv_str(std::string& out, bool& first, const char* k, std::string_view v) {
+    if (!first)
+        out += ',';
+    first = false;
+    json::append_quoted(out, k);
+    out += ':';
+    json::append_quoted(out, v);
+}
+std::string format_profile_json(const Runtime& rt) {
+    std::string out = "{";
+    bool first = true;
+    append_kv_str(out, first, "checkpoint", rt.checkpoint_path);
+    append_kv_str(out, first, "served_name", "DeepSeek-V4.1-Flash");
+    append_kv_str(out, first, "model_type", "deepseek_v41");
+    append_kv_str(out, first, "architecture", "DeepseekV41ForCausalLM");
+    append_kv_str(out, first, "reasoning_parser", "deepseek_v41");
+    append_kv_str(out, first, "tool_call_parser", "deepseek_v41");
+    append_kv_str(out, first, "load_format", "safetensors");
+    append_kv_str(out, first, "weight_version", rt.checkpoint.identity());
+    append_kv_str(out, first, "accelerator", "cuda");
+    out += '}';
+    return out;
+}
+std::string format_backend_json(const Runtime& rt) {
+    std::ostringstream o;
+    std::string cid;
+    json::append_quoted(cid, rt.checkpoint.identity());
+    o << R"({"device":)" << rt.devices.front() << R"(,"tp_size":1,"dp_size":)" << dep_ranks
+      << R"(,"pp_size":1,"gpu_memory_utilization":)" << rt.settings.utilization
+      << R"(,"has_int8_draft_head":false,"has_certified_vocab":false)"
+      << R"(,"tensor_core_prefill":true,"grouped_target_attention":true)"
+      << R"(,"paired_prefill":false,"paired_prefill_threshold":0)"
+      << R"(,"draft_online_attention":false,"draft_wmma_seed_fc":false)"
+      << R"(,"draft_seed_min_prompt_tokens":0,"draft_seed_min_rows":0)"
+      << R"(,"draft_seed_max_rows":0,"startup_monotonic_ns":)" << rt.startup
+      << R"(,"cache_identity":)" << cid << '}';
+    return o.str();
+}
+std::string format_devices_json(Runtime& rt) {
+    const std::scoped_lock lock(rt.session_mutex);
+    std::ostringstream o;
+    o << '[';
+    for (int r = 0; r < dep_ranks; ++r) {
+        const int ord = rt.devices[r];
         const DeviceGuard g(ord);
-        cudaDeviceProp props{};
-        check_cuda(cudaGetDeviceProperties(&props, ord));
         sz fb = 0;
         sz cap = 0;
         check_cuda(cudaMemGetInfo(&fb, &cap));
@@ -305,154 +453,160 @@ int device_info(void* ctx, i32 rank, SglangModelDeviceV1* out, Err* err) {
         sz cache = 0;
         sz avail = budget - std::min(cap - fb, budget);
         for (const auto* s : rt.sessions)
-            cache += sz{SGLANG_MODEL_DEP_PAGE_BYTES} * static_cast<sz>(s->page_capacity()),
-                avail += s->workspace_available(rank);
-        *out = {ord, {}, cap, budget, cache, avail, 0};
-        std::memcpy(out->uuid, props.uuid.bytes, sizeof(out->uuid));
+            cache += sz{SGLANG_MODEL_DEP_PAGE_BYTES_V2} * static_cast<sz>(s->page_capacity()),
+                avail += s->workspace_available(r);
+        if (r != 0)
+            o << ',';
+        o << R"({"device":)" << ord << R"(,"capacity_bytes":)" << cap << R"(,"budget_bytes":)"
+          << budget << R"(,"cache_bytes":)" << cache << R"(,"available_bytes":)" << avail
+          << R"(,"cache_available_bytes":0})";
+    }
+    o << ']';
+    return o.str();
+}
+int32_t rt_query_json(void* ctx, const Sess* session, const char* topic, SglangByteSinkV2 sink,
+                      void* sink_ctx, Err* err) {
+    static_cast<void>(session);
+    if (ctx == nullptr || topic == nullptr || sink == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek query_json arguments");
+    return guarded(err, [&] {
+        const std::string_view t(topic);
+        if (t == "profile")
+            return deliver(sink(sink_ctx, bytes(format_profile_json(crt_of(ctx)))), err);
+        if (t == "generation_config")
+            return deliver(sink(sink_ctx, bytes(crt_of(ctx).generation_defaults)), err);
+        if (t == "backend")
+            return deliver(sink(sink_ctx, bytes(format_backend_json(crt_of(ctx)))), err);
+        if (t == "devices")
+            return deliver(sink(sink_ctx, bytes(format_devices_json(rt_of(ctx)))), err);
+        if (t == "prefix_cache_stats" || t == "tp_ar_counters" || t == "step_stats")
+            return deliver(sink(sink_ctx, bytes("{}")), err);
+        return set_err(err, kInv, "Unknown DeepSeek query_json topic");
     });
 }
-int create_planned(void* ctx, SglangModelDepOptionsV1* opt, Sess** out, Err* err) {
+int32_t rt_tokenize(void* p, Str text, sz max_tokens, uint32_t flags,
+                    const SglangTokenLiteralV2* literals, sz literal_count, SglangTokenSinkV2 sink,
+                    void* sink_ctx, Err* err) {
+    return guarded(err, [&] {
+        const auto& rt = crt_of(p);
+        const sz lim = max_tokens == 0 && (flags & SGLANG_TOKENIZE_MATCHING_PIECES) != 0U
+                           ? std::numeric_limits<sz>::max()
+                           : max_tokens;
+        return map_tok_rc(rt.tok_api.encode(rt.tok_handle.get(), flags, text, lim, literals,
+                                            literal_count, sink, sink_ctx, err),
+                          err);
+    });
+}
+int32_t rt_detokenize_piece(void* p, i32 tk, i32 sk, Str* out, Err* err) {
+    return guarded(err, [&] {
+        const auto& rt = crt_of(p);
+        return map_tok_rc(rt.tok_api.decode_piece(rt.tok_handle.get(), tk, sk, out, err), err);
+    });
+}
+int32_t rt_session_create(void* ctx, SglangModelSessionOptionsV2* opt, Sess** out, Err* err) {
+    if (ctx == nullptr || opt == nullptr || out == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek session_create arguments");
     *out = nullptr;
     return guard_ok(err, [&] {
         auto& rt = rt_of(ctx);
         const std::scoped_lock lock(rt.session_mutex);
         auto s = std::make_unique<Sess>(&rt, Session(rt, *opt));
         rt.sessions.push_back(&s->session);
-        opt->page_capacity = s->session.page_capacity(), *out = s.release();
+        opt->dep_page_capacity = s->session.page_capacity();
+        *out = s.release();
     });
 }
-int rt_encode(void* p, Str s, sz l, i32 sp, TokSink k, void* o, Err* e) {
-    return guarded(
-        e, [&] { return send_tokens(k, o, rt_of(p).tokenizer.encode(view(s), l, sp != 0), e); });
+void rt_session_destroy(Sess* s) {
+    if (s == nullptr)
+        return;
+    {
+        const std::scoped_lock lock(s->runtime->session_mutex);
+        std::erase(s->runtime->sessions, &s->session);
+    }
+    s->runtime = nullptr;
+    delete s;
 }
-int rt_admit_rank(Sess* s, i32 r, i32 l, const Req* q, i32 h, i32 rp, Err* e) {
-    return guard_ok(e, [&] { s->session.admit(r, l, *q, h, rp); });
+int32_t rt_session_control(Sess* s, i32 op, int64_t* value_inout, Err* err) {
+    if (s == nullptr)
+        return set_err(err, kInv, "Missing DeepSeek session");
+    if (op == SGLANG_MODEL_SESS_OP_RESET_PREFIX_CACHE)
+        return set_err(err, kOk, {});
+    if (op == SGLANG_MODEL_SESS_OP_RELEASE_RETIRED)
+        return guard_ok(err, [&] { s->session.quiesce(); });
+    if (op == SGLANG_MODEL_SESS_OP_DEVICE_BYTES) {
+        if (value_inout == nullptr)
+            return set_err(err, kInv, "Missing DeepSeek device bytes output");
+        *value_inout = static_cast<int64_t>(s->session.device_bytes());
+        return set_err(err, kOk, {});
+    }
+    if (op == SGLANG_MODEL_SESS_OP_AVAILABLE) {
+        if (value_inout == nullptr)
+            return set_err(err, kInv, "Missing DeepSeek availability output");
+        *value_inout = s->session.available() ? 1 : 0;
+        return set_err(err, kOk, {});
+    }
+    return set_err(err, kInv, "Unknown DeepSeek session control operation");
 }
-int rt_cancel_rank(Sess* s, i32 r, i32 l, Err* e) {
-    return guard_ok(e, [&] { s->session.cancel(r, l); });
+int32_t rt_admit(Sess* s, i32 rank, i32 lane, const Req* req, const SglangModelDepAdmitV2* dep,
+                 i32* cached_out, Err* err) {
+    if (s == nullptr || req == nullptr || dep == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek admit arguments");
+    return guard_ok(err, [&] {
+        s->session.admit(rank, lane, *req, *dep);
+        if (cached_out != nullptr)
+            *cached_out = dep->hit;
+    });
 }
-int rt_admit_media_rank(Sess* s, i32 r, i32 l, const Req* q, i32 h, i32 rp,
-                        const SglangModelDepMediaReplayV1* m, Err* e) {
-    return guard_ok(e, [&] { s->session.admit(r, l, *q, h, rp, m); });
+int32_t rt_cancel(Sess* s, i32 rank, i32 lane, Err* err) {
+    if (s == nullptr)
+        return set_err(err, kInv, "Missing DeepSeek session");
+    return guard_ok(err, [&] { s->session.cancel(rank, lane); });
 }
-SglangModelV1 make_serving_api() noexcept {
-    SglangModelV1 t{};
-    t.struct_size = sizeof(SglangModelV1),
-    t.profile = [](void* p) -> const SglangModelProfileV1* { return &rt_of(p).profile; },
-    t.generation_config =
-        [](void* p, ByteSink s, void* o, Err* e) {
-            return guarded(e,
-                           [&] { return deliver(s(o, bytes(rt_of(p).generation_defaults)), e); });
-        },
-    t.encode = rt_encode,
-    t.piece =
-        [](void* p, i32 tk, i32 sk, Str* o, Err* e) {
-            return guard_ok(e, [&] { *o = bytes(rt_of(p).tokenizer.piece(tk, sk != 0)); });
-        },
-    t.matching_pieces =
-        [](void* p, Str in, TokSink s, void* o, Err* e) {
-            return guarded(e, [&] {
-                std::vector<TokenId> toks;
-                rt_of(p).tokenizer.matching_pieces(view(in), toks);
-                return send_tokens(s, o, toks, e);
-            });
-        },
-    t.normalize_chat = normalize_chat, t.is_chat_template_option = is_chat_template_option,
-    t.select_chat_tools = select_chat_tools, t.render_chat = render_chat,
-    t.prepare_output = prepare_output, t.parser_create = parser_create, t.parser_push = parser_push,
-    t.parser_finish = parser_finish, t.parser_calls = parser_calls,
-    t.parser_release = parser_release, t.separate_reasoning = separate_reasoning,
-    t.parse_tool_calls = parse_tool_calls, t.compile_constraint = rt_compile,
-    t.constraint_minimum_tokens =
-        [](const Cons* c) { return static_cast<i32>(native_constraint(c)->minimum_tokens()); },
-    t.constraint_budget_error =
-        [](const Cons* c) { return bytes(native_constraint(c)->budget_error()); },
-    t.constraint_release = [](Cons* c) { delete reinterpret_cast<NativeConstraint*>(c); },
-    t.prepare_rgb = prepare_rgb, t.expand_media = expand_media, t.encode_media = encode_media,
-    t.media_count = [](const Media* m) { return m != nullptr ? m->count(m) : sz{}; },
-    t.media_info = [](const Media* m, sz i) { return m != nullptr ? m->info(m, i) : nullptr; },
-    t.media_release =
-        [](Media* m) {
-            if (m != nullptr)
-                m->release(m);
-        },
-    t.instance_identity = [](const void* p) noexcept { return p; },
-    t.text_chat_reasoning = text_chat_reasoning,
-    t.render_chat_with_retention = render_chat_with_retention,
-    t.render_chat_with_literals = render_chat_with_literals,
-    t.encode_excluding = [](void* p, Str txt, sz lim, const SglangModelLiteralV1* lit, sz cnt,
-                            TokSink sink, void* out, Err* err) {
-        return guarded(err, [&] {
-            std::vector<std::pair<sz, sz>> ranges;
-            ranges.reserve(cnt);
-            for (const auto& r : std::span(lit, cnt))
-                ranges.emplace_back(r.begin, r.end);
-            return send_tokens(sink, out,
-                               rt_of(p).tokenizer.encode_excluding(view(txt), lim, ranges), err);
-        });
-    };
-    return t;
+int32_t rt_advance(Sess* s, uint64_t step_id, const SglangModelAdvancePlanV2* plan,
+                   SglangModelStepSinkV2 sink, void* sink_ctx, Err* err) {
+    if (s == nullptr || plan == nullptr || sink == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek advance arguments");
+    return guarded(err, [&] {
+        return s->session.advance(step_id, {plan->dep_ranks, plan->dep_rank_count}, sink, sink_ctx,
+                                  err);
+    });
 }
-SglangModelDepBatchV1 make_batch_api() noexcept {
-    SglangModelDepBatchV1 t{};
-    auto& b = t.base;
-    b.struct_size = sizeof(SglangModelDepBatchV1), b.device = device_info,
-    b.backend =
-        [](void* ctx, SglangModelBackendV1* out, Err* err) {
-            const auto& rt = rt_of(ctx);
-            *out = {}, out->device = rt.devices.front(), out->tp_size = 1, out->dp_size = dep_ranks,
-            out->pp_size = 1, out->gpu_memory_utilization = rt.settings.utilization,
-            out->tensor_core_prefill = 1, out->grouped_target_attention = 1,
-            out->startup_monotonic_ns = rt.startup;
-            return set_err(err, kOk, {});
-        },
-    b.cache_identity =
-        [](void* c, ByteSink s, void* o, Err* e) {
-            return deliver(s(o, bytes(rt_of(c).checkpoint.identity())), e);
-        },
-    b.session_release =
-        [](Sess* s) {
-            if (s == nullptr)
-                return;
-            const std::scoped_lock lock(s->runtime->session_mutex);
-            std::erase(s->runtime->sessions, &s->session), delete s;
-        },
-    b.request_device_allocation_bytes =
-        [](const Sess* s, sz* o, Err* e) {
-            return *o = s->session.device_bytes(), set_err(e, kOk, {});
-        },
-    b.release_retired_allocations =
-        [](Sess* s, Err* e) { return guard_ok(e, [&] { s->session.quiesce(); }); },
-    b.available = [](const Sess* s) { return static_cast<int>(s->session.available()); },
-    b.instance_identity = [](const void* p) noexcept { return p; },
-    t.session_create_dep =
-        [](void* ctx, const SglangModelDepOptionsV1* opt, Sess** out, Err* err) {
-            if (opt->page_capacity <= 0)
-                return *out = nullptr, set_err(err, kInv, "Expected a positive DEP page count");
-            auto planned = *opt;
-            return create_planned(ctx, &planned, out, err);
-        },
-    t.admit_rank = rt_admit_rank, t.cancel_rank = rt_cancel_rank,
-    t.advance_wave =
-        [](Sess* s, uint64_t id, const SglangModelDepRankPlanV1* pl, sz cnt,
-           SglangModelDepStepSinkV1 sk, void* o, Err* e) {
-            return guarded(e, [&] { return s->session.advance(id, {pl, cnt}, sk, o, e); });
-        },
-    t.capabilities = SGLANG_MODEL_DEP_DECODE_GRAPHS, t.media_spans = media_spans,
-    t.session_create_dep_planned = create_planned, t.admit_media_rank = rt_admit_media_rank;
-    return t;
+const SglangModelScalarProfileV2* rt_profile(void* p) {
+    return &rt_of(p).profile;
 }
-constexpr SglangCapabilitySpecV1 capabilities[]{
-    {SGLANG_MODEL_CAPABILITY, SGLANG_MODEL_VERSION},
-    {SGLANG_MODEL_BATCH_CAPABILITY, SGLANG_MODEL_BATCH_VERSION},
+constexpr SglangModelV2 kModelApi{
+    sizeof(SglangModelV2),
+    rt_profile,
+    rt_query_json,
+    rt_tokenize,
+    rt_detokenize_piece,
+    rt_chat_op,
+    rt_constraint_release,
+    parser_create,
+    parser_push,
+    parser_release,
+    rt_media_prepare,
+    rt_media_encode,
+    rt_media_release,
+    rt_session_create,
+    rt_session_destroy,
+    rt_session_control,
+    rt_admit,
+    rt_cancel,
+    rt_advance,
 };
-constexpr SglangDependencyV1 dependencies[]{
-    {SGLANG_DEP_CAPABILITY, "^1.0.0"},
-    {SGLANG_CUDA_EXECUTION_CAPABILITY, "^2.0.0"},
+constexpr SglangCapabilitySpecV1 capabilities[]{
+    {SGLANG_MODEL_CAPABILITY_V2, SGLANG_MODEL_VERSION_V2},
+};
+constexpr SglangDepV2 dependencies[]{
+    {SGLANG_GPU_RUNTIME_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
+    {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
                          " [--tp 1] [--dp 4] [--ep 4] [--dep-mtp-steps 0|5]\n";
-int plugin_create(const SglangHostV1* host, const SglangPluginArgsV1* args, void** out, Err* err) {
+int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void** out, Err* err) {
+    if (host == nullptr || args == nullptr || out == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek plugin start arguments");
     *out = nullptr;
     return guarded(err, [&] {
         const auto t = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -460,46 +614,70 @@ int plugin_create(const SglangHostV1* host, const SglangPluginArgsV1* args, void
                            .count();
         auto settings = read_settings(*args);
         std::array<SglangCapabilityV1, 2> caps{};
-        for (sz i = 0; i < 2; ++i)
-            if (host->resolve(host->context, dependencies[i].name, &caps[i], err) !=
+        for (sz i = 0; i < caps.size(); ++i)
+            if (host->resolve(host->ctx, dependencies[i].name, &caps[i], err) !=
                 SGLANG_RESOLVE_FOUND)
                 return kErr;
-        *out = new Runtime(std::move(settings), caps[0], static_cast<uint64_t>(t), caps[1]);
+        *out = new Runtime(std::move(settings), {caps[0], caps[1]}, static_cast<uint64_t>(t));
         return kOk;
     });
 }
-int plugin_destroy(void* p, Err* e) {
-    return delete static_cast<Runtime*>(p), set_err(e, kOk, {});
+int plugin_activate(void* p, Err* e) {
+    if (p == nullptr)
+        return set_err(e, kInv, "Missing DeepSeek runtime");
+    rt_of(p).active = true;
+    return set_err(e, kOk, {});
 }
-int plugin_query(void* p, const char* name, SglangCapabilityV1* out, Err* err) {
-    static const SglangModelV1 serving = make_serving_api();
-    static const SglangModelDepBatchV1 batch = make_batch_api();
-    const std::string_view key(name);
-    if (key == SGLANG_MODEL_CAPABILITY)
-        *out = {&serving, p};
-    else if (key == SGLANG_MODEL_BATCH_CAPABILITY)
-        *out = {&batch.base, p};
-    else
+int plugin_quiesce(void* p, Err* e) {
+    if (p == nullptr)
+        return set_err(e, kOk, {});
+    return guard_ok(e, [&] {
+        auto& rt = rt_of(p);
+        rt.active = false;
+        const std::scoped_lock lock(rt.session_mutex);
+        for (auto* s : rt.sessions)
+            s->quiesce();
+    });
+}
+int plugin_stop(void* p, Err* e) {
+    delete static_cast<Runtime*>(p);
+    return set_err(e, kOk, {});
+}
+int plugin_ready(void* p) {
+    return p != nullptr && rt_of(p).active ? 1 : 0;
+}
+int plugin_get_capability(void* p, const char* name, SglangCapabilityV1* out, Err* err) {
+    if (p == nullptr || name == nullptr || out == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek capability request");
+    if (std::string_view(name) != SGLANG_MODEL_CAPABILITY_V2)
         return set_err(err, kInv, "Unknown DeepSeek model capability");
+    *out = {&kModelApi, p};
     return kOk;
 }
 int plugin_validate(const SglangPluginArgsV1* a, Err* e) {
-    return guard_ok(e, [&] { static_cast<void>(read_settings(*a)); });
+    return guard_ok(e, [&] {
+        if (a != nullptr)
+            static_cast<void>(read_settings(*a));
+    });
 }
-constexpr SglangPluginV1 plugin{
-    SGLANG_PLUGIN_ABI_V1,
-    sizeof(SglangPluginV1),
+constexpr SglangPluginV2 plugin{
+    SGLANG_PLUGIN_ABI_V2,
+    sizeof(SglangPluginV2),
     "model-deepseek-v41",
-    "1.1.0",
-    capabilities,
-    std::size(capabilities),
+    SGLANG_MODEL_VERSION_V2,
+    SGLANG_PLUGIN_FLAG_PIN_CUDA,
     dependencies,
     std::size(dependencies),
-    &plugin_create,
-    &plugin_destroy,
-    &plugin_query,
-    &plugin_validate,
+    capabilities,
+    std::size(capabilities),
     usage,
+    &plugin_validate,
+    &plugin_start,
+    &plugin_activate,
+    &plugin_quiesce,
+    &plugin_stop,
+    &plugin_ready,
+    &plugin_get_capability,
 };
 }
 std::vector<RequestImage> request_images(const void* inst, const Media* h,
@@ -507,39 +685,99 @@ std::vector<RequestImage> request_images(const void* inst, const Media* h,
     std::vector<RequestImage> images;
     if (const auto* media = checked_media(inst, h); media != nullptr) {
         images.reserve(media->images.size());
-        visit_images(*media, tokens, [&](const auto& img, i32 off) {
-            return images.push_back({img, off, {}}), kOk;
-        });
+        visit_images(*media, tokens,
+                     [&](const auto& img, i32 off) { return images.push_back({img, off, {}}), 0; });
     }
     return images;
 }
-std::shared_ptr<const TokenConstraint> native_constraint(const Cons* h) noexcept {
-    return reinterpret_cast<const NativeConstraint*>(h)->value;
+DeepSeekConstraint::DeepSeekConstraint(const SglangTokenizerV2* api,
+                                       SglangConstraintHandleV2* handle,
+                                       SglangConstraintInfoV2 info)
+    : api_(api), handle_(handle), info_(info),
+      budget_error_(info.budget_error.data != nullptr
+                        ? std::string(info.budget_error.data, info.budget_error.size)
+                        : std::string{}) {
+}
+DeepSeekConstraint::~DeepSeekConstraint() {
+    if (api_ != nullptr && handle_ != nullptr)
+        api_->constraint_release(handle_);
+}
+int DeepSeekConstraint::minimum_tokens() const {
+    return info_.minimum_tokens;
+}
+const char* DeepSeekConstraint::budget_error() const {
+    return budget_error_.c_str();
+}
+SglangConstraintInfoV2 DeepSeekConstraint::info() const noexcept {
+    auto out = info_;
+    out.budget_error = bytes(budget_error_);
+    return out;
+}
+void DeepSeekConstraint::candidates(i32 state, int remaining, std::vector<i32>& out) const {
+    out.clear();
+    const auto sink = [](void* ctx, const SglangConstraintNodeV2* node) -> int {
+        auto& dst = *static_cast<std::vector<i32>*>(ctx);
+        dst.assign(node->allowed_tokens, node->allowed_tokens + node->allowed_count);
+        return 0;
+    };
+    Err err{};
+    if (api_->constraint_mask(handle_, state, remaining, 0, sink, &out, &err) !=
+        SGLANG_TOKENIZER_OK)
+        throw std::logic_error(err.message[0] != '\0' ? err.message
+                                                      : "Failed to evaluate DeepSeek constraint");
+}
+bool DeepSeekConstraint::commit(i32& state, i32 token, int remaining) const {
+    i32 next_state = -1;
+    i32 finished = 0;
+    Err err{};
+    if (api_->constraint_advance(handle_, state, token, remaining, &next_state, &finished, &err) !=
+        SGLANG_TOKENIZER_OK)
+        throw std::logic_error(
+            err.message[0] != '\0' ? err.message : "Selected token violates the output constraint");
+    state = next_state;
+    return finished != 0;
+}
+std::shared_ptr<const DeepSeekConstraint> native_constraint(const void* inst, const Cons* h) {
+    if (h == nullptr)
+        return nullptr;
+    const auto* nc = reinterpret_cast<const NativeConstraint*>(h);
+    if (nc->magic != kConstraintMagic || nc->instance != inst)
+        throw std::invalid_argument("DeepSeek constraint belongs to another model");
+    return nc->value;
 }
 sz memory_budget(sz capacity, double utilization) noexcept {
     return static_cast<sz>(static_cast<double>(capacity) * utilization);
 }
-Runtime::Runtime(Settings cfg, SglangCapabilityV1 transport, uint64_t startup_time,
-                 SglangCapabilityV1 cuda_exec)
-    : settings(std::move(cfg)), dep(transport_api(transport)), dep_context(transport.context),
-      execution(cuda_exec), devices(placement(dep, dep_context, settings.device)),
-      tokenizer(settings.checkpoint / "tokenizer.json", TokenizerProfile::deepseek_v41),
-      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, execution,
+Runtime::Runtime(Settings cfg, RuntimeCapabilities caps, uint64_t startup_time)
+    : settings(std::move(cfg)), gpu(gpu_api(caps.gpu_runtime)),
+      gpu_context(caps.gpu_runtime.context), gpu_runtime(caps.gpu_runtime),
+      tok_api(tokenizer_api(caps.tokenizer)),
+      tok_handle(
+          open_tokenizer(tok_api, caps.tokenizer.context, settings.checkpoint / "tokenizer.json")),
+      devices(placement(*gpu.comm, gpu_context, settings.device)),
+      checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, gpu_runtime,
                  settings.utilization),
       checkpoint_path(settings.checkpoint.native()),
       generation_defaults(read_gen_defaults(settings.checkpoint)), startup(startup_time) {
-    profile = {}, profile.checkpoint = bytes(checkpoint_path),
-    profile.served_name = bytes("DeepSeek-V4.1-Flash"), profile.model_type = bytes("deepseek_v41"),
-    profile.architecture = bytes("DeepseekV41ForCausalLM"),
-    profile.reasoning_parser = bytes("deepseek_v41"),
-    profile.tool_call_parser = bytes("deepseek_v41"), profile.load_format = bytes("safetensors"),
-    profile.weight_version = bytes(checkpoint.identity()), profile.accelerator = bytes("cuda"),
-    profile.vocab_size = vocabulary, profile.base_vocab_size = vocabulary,
-    profile.context_limit = max_positions, profile.eos_tokens = {&eos_id, 1},
-    profile.vision_start = -1, profile.vision_end = -1, profile.image_pad = image_token_id,
-    profile.video_pad = -1, profile.has_image_understanding = 1, profile.supports_inline_system = 1,
-    profile.reasoning_enabled = 1, profile.tool_calls_enabled = 1,
-    profile.use_model_sampling_defaults = static_cast<i32>(settings.model_sampling);
+    profile = {};
+    profile.model_kind = SGLANG_MODEL_KIND_DEP4;
+    profile.vocab_size = vocabulary;
+    profile.base_vocab_size = vocabulary;
+    profile.context_limit = max_positions;
+    profile.eos_tokens = {&eos_id, 1};
+    profile.vision_start = -1;
+    profile.vision_end = -1;
+    profile.image_pad = image_token_id;
+    profile.video_pad = -1;
+    profile.feature_flags = SGLANG_MODEL_FEAT_IMAGE | SGLANG_MODEL_FEAT_INLINE_SYSTEM |
+                            SGLANG_MODEL_FEAT_REASONING | SGLANG_MODEL_FEAT_TOOL_CALLS |
+                            SGLANG_MODEL_FEAT_TEXT_CHAT_REASONING |
+                            SGLANG_MODEL_FEAT_DECODE_GRAPHS |
+                            (settings.model_sampling ? SGLANG_MODEL_FEAT_MODEL_SAMPLING : 0);
+}
+Runtime::~Runtime() = default;
+TokenizerBinding Runtime::tokenizer() const noexcept {
+    return {&tok_api, tok_handle.get()};
 }
 int exception_status(Err* error) noexcept {
     try {
@@ -553,6 +791,6 @@ int exception_status(Err* error) noexcept {
     }
 }
 }
-extern "C" const SglangPluginV1* sglang_plugin_v1() {
+extern "C" const SglangPluginV2* sglang_plugin_v2() {
     return &sglang::deepseek_v41::plugin;
 }

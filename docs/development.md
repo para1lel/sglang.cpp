@@ -1,10 +1,22 @@
 # Development guide
 
-`sglang.cpp` builds C++23 and CUDA C++ (`sm_100` / `sm_100a`) versioned plugin packages under `packages/<name>/`. Keep each package's headers, implementation, and tests self-contained, verify every C ABI at its production call site, and retain raw evidence in ignored `artifacts/`. See [Versioned plugins](plugins.md) and [Performance standard](performance.md).
+`sglang.cpp` builds a thin C++23 host (`core/`, `sglang-server`) and all-dynamic V2 `.so` plugin packages (C++23 and `sm_100` / `sm_100a` CUDA C++) under `packages/<name>/`. Keep each package's headers, implementation, and tests self-contained, verify every C11 ABI at its production call site, and retain raw evidence in ignored `artifacts/`. See [Dynamic plugin architecture](plugins.md) and [Performance standard](performance.md).
 
 ## Isolated builds
 
-For host checks, run `bash tools/build.sh` (`--build-dir` reuses a build keyed by checkout, toolchain, and lockfile; `--offline` requires a verified `SGLANG_CUTLASS_ARCHIVE` archive). For a read-only Release build from a private canonical `$snapshot` and `$work` inside locked Pixi:
+Use `bash tools/build.sh` for repeatable host builds (`--build-dir` reuses incremental output; `--offline` requires a local `SGLANG_CUTLASS_ARCHIVE` or `--cutlass-prefix`):
+
+```bash
+# Default Qwen composition (Pixi environment)
+bash tools/build.sh --offline --build-dir artifacts/build-qwen
+
+# Offline DeepSeek DEP4 composition (standalone CUDA + NCCL + CUTLASS archive)
+SGLANG_CUTLASS_ARCHIVE=/data1/shared/dongwu.chen/cache/cutlass/<sha256>/cutlass-4.9.0dev.tar.gz \
+bash tools/build.sh --deepseek-v41 --offline --build-dir artifacts/build-deepseek \
+    --install-dir artifacts/install-deepseek --cuda /usr/local/cuda --nccl-prefix /path/to/nccl
+```
+
+For a read-only Release build (Qwen `--qwen=y`, DeepSeek `--qwen=n --deepseek-v41=y`, or standalone CPU `--qwen=n --deepseek-v41=n`) from a private canonical `$snapshot` and `$work`:
 
 ```bash
 export XMAKE_CONFIGDIR="$work/config" XMAKE_GLOBALDIR="$work/global"
@@ -14,10 +26,11 @@ cd -- "$snapshot" && test "$(pwd -P)" = "$snapshot"
 xmake f -y -P "$snapshot" -F "$snapshot/xmake.lua" -o "$work/build" -m release \
     -p linux -a x86_64 --qwen=y --cuda="$CONDA_PREFIX"
 xmake build -P "$snapshot" -F "$snapshot/xmake.lua" -v sglang-server
-sha256sum "$snapshot/xmake.lua" "$work/build/bin/sglang-server" "$work/build/bin/runtime.json"
+xmake install -P "$snapshot" -F "$snapshot/xmake.lua" -y -o "$work/install" sglang-server
+sha256sum "$snapshot/xmake.lua" "$work/install/bin/sglang-server" "$work/install/bin/runtime.json"
 ```
 
-Keep `bin/` and `packages/` together when installing or relocating artifacts. After applying patches to `$snapshot`, verify added/modified files with `sha256sum --check` and confirm deletions before configuring.
+Keep `bin/` and `packages/` together when installing or relocating artifacts (`runtime.json` resolves relative plugin `.so` paths from its own directory). After applying patches to `$snapshot`, verify added/modified files with `sha256sum --check` and confirm deletions before configuring.
 
 For DeepSeek production builds, compile maintained C++ and CUDA sources with pinned CUTLASS/CuTe headers, keep third-party license notices (`share/licenses/`), and qualify from a clean, independent install without runtime Python or external vLLM dependencies. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
 
@@ -29,11 +42,20 @@ Keep maintained fixtures (including the four `compact-c16.*.sqlite` databases) i
 
 ### Native header placement
 
-Place every native header under `core/include/` or `packages/<name>/include/` (`sglang/<owner>/detail/` for private headers, `sglang/<owner>/testing/` for test headers; use underscores in `<owner>`). Pre-commit requires an `include` path component on all added/modified native headers and enforces declaration-only headers (including `.ipp`/`.tpp`): put function bodies, lambdas, and `= default` definitions in `.cpp`/`.cu` files (`= delete` on first declaration is the sole exception). Installed SDKs ship only declared public ABI headers (`core/install_artifacts.lua`).
+Place every native header under `core/include/` or `packages/<name>/include/` (`sglang/<owner>/detail/` for private headers, `sglang/<owner>/testing/` for test headers; use underscores in `<owner>`). Pre-commit requires an `include` path component on all added/modified native headers and enforces declaration-only headers (including `.ipp`/`.tpp`): put function bodies, lambdas, and `= default` definitions in `.cpp`/`.cu` files (`= delete` on first declaration is the sole exception). Installed SDKs ship only the pure-C11 core ABI headers `core/include/sglang/core/plugin_api.h` and `core/include/sglang/abi/*.h` (`core/xmake.lua`, `core/install_artifacts.lua`).
+
+### Plugin boundaries and verification
+
+Every directory under `packages/` must build a dynamic V2 `.so` plugin (`set_kind("shared")`, exporting only `sglang_plugin_v2`, with zero cross-package static `.a` exports, zero cross-package `detail/` includes, zero `.cu` symlinks, zero `STB_GNU_UNIQUE`, and zero `atexit`/`__cxa_thread_atexit`). Run the plugin and accuracy suites when touching host, ABI, runtime, or serving layers:
+
+- `tests/test_plugin_runtime_v2.py`: pure-C11 ABI compilation, lifecycle, DAG resolution, hot-plug/unplug, incremental reload, and rollback tests.
+- `tests/test_plugin_architecture_contract.py`: static repository invariants, standalone CPU `serving-http` live plug/unplug/SIGHUP/self-reload tests, and ELF binary audits.
+- `tests/test_http_api_contract.py`: opt-in 19-test black-box HTTP contract suite (`SGLANG_TEST_BASE_URL`).
+- `tests/test_inference_accuracy.py`: opt-in first-principles accuracy regression suite comparing live servers against pinned vLLM or baseline references (`SGLANG_TEST_BASE_URL`, `SGLANG_ACCURACY_REF`).
 
 ### Plugin code size
 
-Each plugin under `packages/<name>/` may contain at most **30,000 physical lines of code** (checked against the selected Git index; 30,000 passes). The classifier (`.agents/checks/plugin_lines.py`) counts UTF-8 implementation, headers, tests, benchmarks, tools, build/config scripts, and `sglang-code` markdown fences, including blank lines and comments, while excluding binary data, prose, licenses, and data-only fixtures. Symbolic links and Git submodules under `packages/` are rejected. Measure staged sizes with:
+Each plugin under `packages/<name>/` may contain at most **30,000 physical lines of code** (checked against the selected Git index; 30,000 passes; keep a 24,000-line soft buffer per [Plugin partitioning rules](plugins.md#plugin-partitioning-and-extension-rules)). The classifier (`.agents/checks/plugin_lines.py`) counts UTF-8 implementation, headers, tests, benchmarks, tools, build/config scripts, and `sglang-code` markdown fences, including blank lines and comments, while excluding binary data, prose, licenses, and data-only fixtures. Symbolic links and Git submodules under `packages/` are rejected. Measure staged sizes with:
 
 ```bash
 python -IB .agents/checks/staged_check.py --plugin-lines

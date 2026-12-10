@@ -1,7 +1,7 @@
 #pragma once
-#include "sglang/execution/cuda_api.h"
+#include "sglang/abi/gpu_runtime.h"
+#include "sglang/abi/tokenizer.h"
 #include "sglang/ops/deepseek_v41.h"
-#include "sglang/parallel/dep_api.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 #include <array>
@@ -16,9 +16,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
-namespace sglang {
-class Tokenizer;
-namespace deepseek_v41 {
+namespace sglang::deepseek_v41 {
+struct TokenizerBinding {
+    const SglangTokenizerV2* api = nullptr;
+    SglangTokenizerHandleV2* handle = nullptr;
+};
 inline constexpr int dep_ranks = 4, hidden_width = 5120, vocabulary = 129280,
                      max_positions = 1048576, target_layers = 40, target_mega_sms = 148,
                      engram_lookbacks = 4, engram_heads = 8, engram_columns = 24,
@@ -353,9 +355,9 @@ struct EngramRankBatch {
     const uint16_t* image_mask = nullptr;
 };
 struct Engram {
-    Engram(const Tokenizer& t, const std::array<const RankWeights*, dep_ranks>& w,
-           const std::array<int, dep_ranks>& d, int max_rows, const SglangDepV1& dep,
-           SglangDepGroupV1* g);
+    Engram(TokenizerBinding t, const std::array<const RankWeights*, dep_ranks>& w,
+           const std::array<int, dep_ranks>& d, int max_rows, const SglangGpuCommV2& comm,
+           SglangGpuCommGroupV2* g);
     void apply(int l, const std::array<EngramRankBatch, dep_ranks>& b);
     void apply_rank_p2p(int l, const EngramRankBatch& b, int rank) const;
     size_t device_bytes() const noexcept;
@@ -408,6 +410,5 @@ struct VisionEncoder {
 namespace vision {
 inline constexpr int patch_edge = 14, model_width = 1024, heads = 16, layers = 32, mlp_width = 2816,
                      merge_edge = 3, max_image_rows = 1024;
-}
 }
 }

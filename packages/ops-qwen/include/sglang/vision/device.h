@@ -14,13 +14,13 @@ struct Affine {
 struct LinearWidths {
     int input, output;
 };
-void cast_patches(const float* in, Bf16* o, int n, CuSt s);
-void linear(const Bf16* in, Affine w, Bf16* o, int r, LinearWidths ws, CuSt s);
-void positions(const Bf16* tbl, Bf16* o, Grid g, CuSt s);
-void add(Bf16* dst, const Bf16* v, int n, CuSt s);
-void normalize(const Bf16* in, Affine w, Bf16* o, int r, CuSt s);
-void gelu(Bf16* d, int n, bool approx, CuSt s);
-void make_rotary(float2* tbl, Grid g, CuSt s);
-void rotate(const Bf16* qkv, const float2* tbl, Bf16* qk, Grid g, CuSt s);
-void attend(const Bf16* qk, const Bf16* qkv, Bf16* ctx, Grid g, CuSt s);
+CuErr cast_patches(const float* in, Bf16* o, int n, CuSt s);
+CuErr linear(const Bf16* in, Affine w, Bf16* o, int r, LinearWidths ws, CuSt s);
+CuErr positions(const Bf16* tbl, Bf16* o, Grid g, CuSt s);
+CuErr add(Bf16* dst, const Bf16* v, int n, CuSt s);
+CuErr normalize(const Bf16* in, Affine w, Bf16* o, int r, CuSt s);
+CuErr gelu(Bf16* d, int n, bool approx, CuSt s);
+CuErr make_rotary(float2* tbl, Grid g, CuSt s);
+CuErr rotate(const Bf16* qkv, const float2* tbl, Bf16* qk, Grid g, CuSt s);
+CuErr attend(const Bf16* qk, const Bf16* qkv, Bf16* ctx, Grid g, CuSt s);
 }

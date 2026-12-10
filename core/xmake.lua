@@ -1,40 +1,47 @@
-rule("sglang.plugin")
-    on_load(function (target)
-        local filename = "lib" .. target:name() .. ".so." .. target:version()
-        local exports = path.absolute(path.join(target:autogendir(), "plugin.exports"),
-                                      os.projectdir())
-        target:set("filename", filename)
-        target:add("includedirs", path.join(os.projectdir(), "core/include"))
-        target:add("headerfiles", path.join(os.projectdir(),
-                                            "core/include/(sglang/core/plugin_api.h)"))
-        target:add("cxxflags", "-fno-gnu-unique", {force = true})
-        target:add("shflags", "-Wl,-soname," .. filename, "-Wl,--no-undefined",
-                   "-Wl,--version-script=" .. exports, {force = true})
-        target:data_set("linkdepfiles", {exports})
-        target:data_set("sglang.plugin.exports", exports)
-    end)
-    before_build(function (target)
-        local exports = target:data("sglang.plugin.exports")
-        local contents = "{ global: sglang_plugin_v1; local: *; };\n"
-        if not os.isfile(exports) or io.readfile(exports) ~= contents then
-            os.mkdir(path.directory(exports))
-            io.writefile(exports, contents)
-        end
-    end)
-    on_install(function (target)
-        import("install_artifacts", {rootdir = path.join(os.projectdir(), "core")})
-        install_artifacts.package(target)
-    end)
-rule_end()
+local function define_plugin_rule(rule_name)
+    rule(rule_name)
+        on_load(function (target)
+            local filename = "lib" .. target:name() .. ".so." .. target:version()
+            local exports = path.absolute(path.join(target:autogendir(), "plugin_v2.exports"),
+                                          os.projectdir())
+            target:set("filename", filename)
+            target:add("includedirs", path.join(os.projectdir(), "core/include"))
+            target:add("headerfiles",
+                       path.join(os.projectdir(), "core/include/(sglang/core/plugin_api.h)"),
+                       path.join(os.projectdir(), "core/include/(sglang/abi/*.h)"))
+            target:add("cxxflags", "-fno-gnu-unique", {force = true})
+            target:add("shflags", "-Wl,-soname," .. filename, "-Wl,--no-undefined",
+                       "-Wl,--version-script=" .. exports, {force = true})
+            target:data_set("linkdepfiles", {exports})
+            target:data_set("sglang.plugin.exports", exports)
+        end)
+        before_build(function (target)
+            local exports = target:data("sglang.plugin.exports")
+            local contents = "{ global: sglang_plugin_v2; local: *; };\n"
+            if not os.isfile(exports) or io.readfile(exports) ~= contents then
+                os.mkdir(path.directory(exports))
+                io.writefile(exports, contents)
+            end
+        end)
+        on_install(function (target)
+            import("install_artifacts", {rootdir = path.join(os.projectdir(), "core")})
+            install_artifacts.package(target)
+        end)
+    rule_end()
+end
+define_plugin_rule("sglang.plugin")
+define_plugin_rule("sglang.plugin.v2")
 target("sglang_runtime")
     set_kind("static")
     set_default(false)
     set_targetdir("$(builddir)/lib")
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
     add_deps("sglang_json")
     add_includedirs("include", {public = true})
-    add_headerfiles("include/(sglang/core/plugin_api.h)")
+    add_headerfiles("include/(sglang/core/plugin_api.h)", "include/(sglang/abi/*.h)")
     add_syslinks("dl", "pthread", {public = true})
-    add_files("src/plugin_runtime.cpp")
+    add_files("src/plugin_sha256.cpp", "src/plugin_runtime.cpp", "src/plugin_lifecycle.cpp",
+              "src/host_runner.cpp")
     on_install(function (target)
         import("install_artifacts", {rootdir = path.join(os.projectdir(), "core")})
         install_artifacts.package(target)

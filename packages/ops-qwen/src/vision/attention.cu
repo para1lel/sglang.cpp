@@ -1,14 +1,8 @@
 #include "sglang/vision/device.h"
 #include <math_constants.h>
-#include <stdexcept>
-#include <string>
 namespace sglang::vision_detail {
 namespace {
 constexpr int RW = head_width / 2, WS = 32, OPB = threads / WS, H = hidden, HW = head_width;
-void check_launch(const char* name) {
-    if (const auto s = cudaGetLastError(); s != cudaSuccess)
-        throw std::runtime_error(std::string(name) + ": " + cudaGetErrorString(s));
-}
 int blocks(int n) {
     return (n + threads - 1) / threads;
 }
@@ -184,38 +178,37 @@ __global__ void norm_kernel(const Bf16* in, Affine w, Bf16* out) {
             __fma_rn(v, __bfloat162float(w.weight[c]), __bfloat162float(w.bias[c]))));
     }
 }
-template <auto K, typename... A> void run(dim3 g, cudaStream_t st, const char* name, A... a) {
+template <auto K, typename... A> CuErr run(dim3 g, cudaStream_t st, A... a) {
     K<<<g, threads, 0, st>>>(a...);
-    check_launch(name);
+    return cudaGetLastError();
 }
 }
-void positions(const Bf16* tbl, Bf16* out, Grid g, cudaStream_t st) {
-    run<position_kernel>(blocks(g.rows * H), st, "vision positions", tbl, out, g);
+CuErr positions(const Bf16* tbl, Bf16* out, Grid g, cudaStream_t st) {
+    return run<position_kernel>(blocks(g.rows * H), st, tbl, out, g);
 }
-void make_rotary(float2* tbl, Grid g, cudaStream_t st) {
-    run<rotary_kernel>(blocks(g.frame * RW), st, "vision make_rotary", tbl, g);
+CuErr make_rotary(float2* tbl, Grid g, cudaStream_t st) {
+    return run<rotary_kernel>(blocks(g.frame * RW), st, tbl, g);
 }
-void rotate(const Bf16* qkv, const float2* tbl, Bf16* qk, Grid g, cudaStream_t st) {
-    run<rotate_kernel>(blocks(g.rows * 2 * H), st, "vision rotate", qkv, tbl, qk, g);
+CuErr rotate(const Bf16* qkv, const float2* tbl, Bf16* qk, Grid g, cudaStream_t st) {
+    return run<rotate_kernel>(blocks(g.rows * 2 * H), st, qkv, tbl, qk, g);
 }
-void attend(const Bf16* qk, const Bf16* qkv, Bf16* ctx, Grid g, cudaStream_t st) {
-    run<attention_kernel>(dim3(g.rows, heads), st, "vision attend", qk, qkv, ctx, g.frame);
+CuErr attend(const Bf16* qk, const Bf16* qkv, Bf16* ctx, Grid g, cudaStream_t st) {
+    return run<attention_kernel>(dim3(g.rows, heads), st, qk, qkv, ctx, g.frame);
 }
-void cast_patches(const float* in, Bf16* out, int n, cudaStream_t st) {
-    run<cast_kernel>(blocks(n), st, "vision cast_patches", in, out, n);
+CuErr cast_patches(const float* in, Bf16* out, int n, cudaStream_t st) {
+    return run<cast_kernel>(blocks(n), st, in, out, n);
 }
-void linear(const Bf16* in, Affine w, Bf16* out, int rows, LinearWidths ws, cudaStream_t st) {
-    run<linear_kernel>(dim3((ws.output + OPB - 1) / OPB, rows), st, "vision linear", in, w, out,
-                       ws);
+CuErr linear(const Bf16* in, Affine w, Bf16* out, int rows, LinearWidths ws, cudaStream_t st) {
+    return run<linear_kernel>(dim3((ws.output + OPB - 1) / OPB, rows), st, in, w, out, ws);
 }
-void add(Bf16* dst, const Bf16* v, int n, cudaStream_t st) {
-    run<add_kernel>(blocks(n), st, "vision add", dst, v, n);
+CuErr add(Bf16* dst, const Bf16* v, int n, cudaStream_t st) {
+    return run<add_kernel>(blocks(n), st, dst, v, n);
 }
-void normalize(const Bf16* in, Affine w, Bf16* out, int rows, cudaStream_t st) {
-    run<norm_kernel>(rows, st, "vision normalize", in, w, out);
+CuErr normalize(const Bf16* in, Affine w, Bf16* out, int rows, cudaStream_t st) {
+    return run<norm_kernel>(rows, st, in, w, out);
 }
-void gelu(Bf16* d, int n, bool approx, cudaStream_t st) {
-    approx ? run<gelu_kernel<true>>(blocks(n), st, "vision gelu", d, n)
-           : run<gelu_kernel<false>>(blocks(n), st, "vision gelu", d, n);
+CuErr gelu(Bf16* d, int n, bool approx, cudaStream_t st) {
+    return approx ? run<gelu_kernel<true>>(blocks(n), st, d, n)
+                  : run<gelu_kernel<false>>(blocks(n), st, d, n);
 }
 }

@@ -89,7 +89,7 @@ A failed command followed by a successful unrelated command is still a failed re
 
 For a gate change, run an actual failing staged case and a valid staged control.
 Include staged and unstaged disagreement, alternate indexes, changed link targets, and child-command failure when those contracts change.
-For gate and session verification, test can create [assigned disposable Git fixtures](../../main-mode/references/delegation.md#disposable-git-fixtures).
+For gate verification, test can create [assigned disposable Git fixtures](../../main-mode/references/delegation.md#disposable-git-fixtures).
 Independent temporary fixtures require no preparation by main.
 Workers do not stage fixtures in the shared development index.
 Prefer a small copyable check to a new orchestration runtime.
@@ -119,7 +119,7 @@ Distinguish pass, failure, timeout, skipped, unavailable, and unexecuted states.
 Zero collected or all-skipped cases provide no passing evidence for a selected run.
 Record reasoned static results separately.
 
-Keep original bytes and hashes for evidence referenced by findings or session records.
+Keep original bytes and hashes for evidence referenced by findings or review reports.
 If evidence moves, retain an exact recovery location.
 Another checkout needs an approved archive or recoverable Git revision, not only a local ignored path.
 Send reusable conclusions, reproduction commands, and current verification procedures to doc through main.

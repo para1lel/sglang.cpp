@@ -46,7 +46,7 @@ GQA_DEVICE_SOURCES = {
     "src/text/gqa/device_geometry.cu",
     "src/text/gqa/prefill_common.cu",
 }
-MEDIA_SOURCES = {"media_mp4.cpp", "media_png.cpp"}
+MEDIA_SOURCES = {"mp4.cpp", "png.cpp", "jpeg.cpp"}
 PROBES = ("tools/toolchain-probe.cpp", "tools/toolchain-probe.cu")
 BLOCK_COMMENT = rb"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/"
 INCLUDE_SPACE = rb"(?:[ \t\v\f]|" + BLOCK_COMMENT + rb")*"
@@ -277,7 +277,7 @@ def cuda_flags(name: str, prefix: Path, *, sm100a: bool = False) -> tuple[list[s
 def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
     suffix = Path(name).suffix.lower()
     if suffix in CUDA_SUFFIXES:
-        sm100a = name.startswith(("packages/model-deepseek-v41/", "packages/ops-deepseek-v41/"))
+        sm100a = name.startswith("packages/model-deepseek-v41/")
         return cuda_flags(package_source(name), prefix, sm100a=sm100a)
     if suffix == ".c":
         return (["-std=c11", "-x", "c"],)
@@ -287,9 +287,9 @@ def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
         flags.append("-DSGLANG_MNNVL_AR=1")
     filename = Path(name).name
     if filename == "chat_media.cpp":
-        return flags, [*flags, "-DSGLANG_MEDIA_CODECS"]
+        return flags, [*flags, "-DSGLANG_IMAGE_PNG", "-DSGLANG_IMAGE_JPEG", "-DSGLANG_VIDEO_MP4"]
     if filename in MEDIA_SOURCES:
-        flags.append("-DSGLANG_MEDIA_CODECS")
+        flags.extend(("-DSGLANG_IMAGE_PNG", "-DSGLANG_IMAGE_JPEG", "-DSGLANG_VIDEO_MP4"))
     if name in {"src/media_preprocess.cpp", "src/media_resize.cpp"}:
         flags.append("-ffp-contract=off")
     return (flags,)
@@ -298,8 +298,6 @@ def source_flags(name: str, prefix: Path) -> tuple[list[str], ...]:
 def cutlass_spec(root: Path) -> re.Match[str] | None:
     recipes = (
         "core/cutlass.lua",
-        "packages/ops-qwen/xmake.lua",
-        "packages/qwen/xmake.lua",
         "xmake.lua",
     )
     for name in recipes:
@@ -310,7 +308,7 @@ def cutlass_spec(root: Path) -> re.Match[str] | None:
 
 
 def package_source(name: str) -> str:
-    if name == "packages/parallel-runtime/src/mnnvl_ar.cu":
+    if name == "packages/runtime-cuda/src/mnnvl_ar.cu":
         return "src/runtime/backend/mnnvl_ar.cu"
     if name.startswith("packages/"):
         return name.split("/", 2)[-1]

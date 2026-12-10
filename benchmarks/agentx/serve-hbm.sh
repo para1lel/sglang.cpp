@@ -46,7 +46,9 @@ check_native_manifest() {
              "--tool-call-parser"];
         def takes_value($name; $key):
             if $name == "model-qwen" then model_keys | index($key) != null
-            elif $name == "http-transport" then $key == "--port"
+            elif $name == "serving-http" then
+                (["--port", "--max-body-bytes", "--http-max-body-bytes", "--drain-timeout-s"]
+                 | index($key) != null)
             else
                 (["--trace-batches", "--eager", "--batch-cuda-graphs", "--enable-response-store"]
                  | index($key) == null) and ($key | startswith("--service-warm-seconds=") | not)
@@ -66,7 +68,7 @@ check_native_manifest() {
                 and same_number("--tp"; 1; $tp)
                 and same_number("--mtp-steps"; 4; 4)
                 and same_number("--gpu-memory-utilization"; 0.92; 0.92)
-            elif $name == "generation-scheduler" then
+            elif $name == "inference-engine" then
                 same_number("--max-active"; 8; $lanes)
                 and same_number("--max-num-batched-tokens"; 32768; 32768)
                 and same_number("--mtp-steps"; 4; 4)
@@ -75,10 +77,10 @@ check_native_manifest() {
             else same_number("--port"; 17384; $port)
             end;
         [.plugins[] | select(has("args")) | .name as $name
-         | select(["model-qwen", "generation-scheduler", "api-protocols", "http-transport"]
+         | select(["model-qwen", "inference-engine", "serving-http"]
                   | index($name) != null)
          | .args | select(
-             ($name == "generation-scheduler"
+             ($name == "inference-engine"
               and any(.[]; test("^--(prefix-cache-entries|eager)(=|$)")))
              or ($name == "model-qwen" and any(.[]; . == "--help" or . == "-h"))
              or (values($name) | compatible($name) | not))] | length == 0

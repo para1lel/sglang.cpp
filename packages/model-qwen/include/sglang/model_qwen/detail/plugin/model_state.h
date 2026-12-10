@@ -1,11 +1,12 @@
 #pragma once
 
+#include "sglang/abi/model.h"
 #include "sglang/decoder_constraint.h"
 #include "sglang/decoder_media.h"
-#include "sglang/model_api.h"
 #include "sglang/model_qwen/detail/plugin/chat_output.h"
 #include "sglang/model_qwen/detail/plugin/chat_template.h"
 
+#include <filesystem>
 #include <list>
 #include <mutex>
 
@@ -27,25 +28,16 @@ struct Settings {
     bool text_chat_reasoning = true;
 };
 
-struct RuntimeCalls {
-    void* context = nullptr;
-    int (*encode_media)(void*, const SglangModelMediaPartV1*, size_t, int (*)(void*), void*,
-                        SglangModelMediaV1**, SglangErrorV1*) = nullptr;
-    int (*run_generate)(const void*, const SglangPluginArgsV1*, SglangErrorV1*) = nullptr;
-    const void* identity = nullptr;
-};
-
 class QwenToolConstraints {
   public:
-    std::shared_ptr<const TokenConstraint>
-    compile(const Tokenizer& tokenizer, const ChatTools& tools, bool prompt_has_open_think);
+    std::shared_ptr<const TokenConstraint> compile(const SglangTokenizerV2& api,
+                                                   SglangTokenizerHandleV2* tokenizer,
+                                                   const ChatTools& tools,
+                                                   bool prompt_has_open_think);
 
   private:
     struct Entry {
-        std::string pattern;
-        TriggeredConstraintMode mode;
-        bool parallel;
-        bool prompt_has_open_think;
+        std::string spec;
         std::shared_ptr<const TokenConstraint> constraint;
     };
     std::mutex mutex_;
@@ -53,32 +45,59 @@ class QwenToolConstraints {
 };
 
 struct State {
-    State(Settings settings, RuntimeCalls calls);
-    const Tokenizer& tokenizer() const;
+    State(Settings settings, SglangCapabilityV1 tokenizer_cap, const void* owner);
+    ~State();
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
+    State(State&&) = delete;
+    State& operator=(State&&) = delete;
+
+    const SglangTokenizerV2& tokenizer_api() const;
+    SglangTokenizerHandleV2* tokenizer_handle() const;
     const ChatTemplate& chat_template() const;
     const std::string& generation_config() const;
+    std::string profile_json() const;
 
     Settings config;
-    RuntimeCalls runtime;
-    SglangModelProfileV1 profile;
+    SglangCapabilityV1 tokenizer;
+    const void* owner;
+    SglangModelScalarProfileV2 profile;
     QwenToolConstraints tool_constraints;
     mutable std::once_flag tokenizer_loaded;
-    mutable std::unique_ptr<const Tokenizer> tokens;
+    mutable SglangTokenizerHandleV2* tok_handle = nullptr;
     mutable std::once_flag template_loaded;
     mutable std::unique_ptr<const ChatTemplate> chat;
     mutable std::once_flag generation_config_loaded;
     mutable std::string config_json;
 };
 
-std::unique_ptr<State> create_model(Settings config, RuntimeCalls runtime = RuntimeCalls{});
-const SglangModelV1& model_api() noexcept;
+std::unique_ptr<State> create_model(Settings config, SglangCapabilityV1 tokenizer_cap,
+                                    const void* owner);
 std::string_view view(SglangStringV1 value) noexcept;
 SglangStringV1 bytes(std::string_view value) noexcept;
-int status(SglangErrorV1* error, int code, std::string_view message) noexcept;
-int current_exception(SglangErrorV1* error) noexcept;
-int delivery(int result, SglangErrorV1* error) noexcept;
+int32_t status(SglangErrorV1* error, int32_t code, std::string_view message) noexcept;
+int32_t current_exception(SglangErrorV1* error) noexcept;
+int32_t delivery(int result, SglangErrorV1* error) noexcept;
 bool tool_constraint_applies(const ChatTools& tools);
 void normalize_template_options(json::OrderedObject& chat);
 bool is_template_option(std::string_view key);
-DecoderMediaLayout media_layout(const SglangModelMediaPartV1& part);
+DecoderMediaLayout media_layout(const SglangMediaPartV2& part);
+
+int32_t qwen_tokenize(State& st, SglangStringV1 text, size_t max_tokens, uint32_t flags,
+                      const SglangTokenLiteralV2* literals, size_t literal_count,
+                      SglangTokenSinkV2 sink, void* sink_ctx, SglangErrorV1* err);
+int32_t qwen_detokenize_piece(State& st, int32_t token_id, int32_t skip_special,
+                              SglangStringV1* out, SglangErrorV1* err);
+int32_t qwen_chat_op(State& st, int32_t op, const SglangModelChatOpV2* req,
+                     SglangModelChatSinkV2 sink, void* sink_ctx, SglangModelChatResultV2* out,
+                     SglangErrorV1* err);
+void qwen_constraint_release(SglangConstraintHandleV2* constraint) noexcept;
+int32_t qwen_parser_create(const SglangModelOutputOptionsV2* options, SglangModelParserV2** out,
+                           SglangErrorV1* err);
+int32_t qwen_parser_push(SglangModelParserV2* parser, SglangStringV1 chunk, int32_t finish_mode,
+                         SglangModelEventSinkV2 sink, void* sink_ctx, size_t* calls_out,
+                         SglangErrorV1* err);
+void qwen_parser_release(SglangModelParserV2* parser) noexcept;
+int32_t qwen_media_prepare(State& st, int32_t op, const SglangModelMediaPrepV2* req,
+                           SglangModelMediaPrepSinkV2 sink, void* sink_ctx, SglangErrorV1* err);
 }

@@ -163,7 +163,7 @@ struct DecoderResult {
 
 struct DecoderMemoryOptions {
     double gpu_memory_utilization = decoder_default_gpu_memory_utilization;
-    SglangCapabilityV1 parallel{};
+    SglangCapabilityV1 gpu_runtime{};
 };
 
 class Decoder {
@@ -197,6 +197,7 @@ class Decoder {
     std::unique_ptr<TpRuntime> tp_;
     std::unique_ptr<decoder::TensorParallel, void (*)(decoder::TensorParallel*)> single_rank_group_{
         nullptr, nullptr};
+    SglangCapabilityV1 gpu_runtime_{};
     decoder::TpRuntimeInfo tp_info_{};
 };
 

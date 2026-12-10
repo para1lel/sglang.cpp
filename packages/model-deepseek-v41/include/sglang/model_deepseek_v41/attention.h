@@ -1,6 +1,6 @@
 #pragma once
 #include "sglang/model_deepseek_v41/core.h"
-#include "sglang/model_dep_batch_api.h"
+#include "sglang/abi/model.h"
 namespace sglang::deepseek_v41 {
 inline constexpr int32_t attention_window = 128, query_heads = 64, query_rank = 1280,
                          output_groups = 8, output_rank = 1024, index_heads = 32, rotary_width = 64,
@@ -41,7 +41,7 @@ struct AttentionLane {
     std::span<const int32_t> pages;
     int32_t earliest_commit = -1;
     bool prefill = false, allow_upper_trim = false;
-    std::span<const SglangModelDepMediaCaptureV1> media_captures;
+    std::span<const SglangModelDepMediaCaptureV2> media_captures;
 };
 struct AttentionWeights {
     Matrix query_a, query_b, window_kv, output_a, output_b, compressor, gate, index_key,
@@ -137,7 +137,7 @@ struct TargetAttention {
     WideAttentionProjection wide_projection;
     TargetAttention(const RankWeights& w, int32_t sl, int32_t pt, int32_t pc);
     void allocate_pages(int32_t cap);
-    void restore_media_root(int32_t lane, SglangModelDepMediaCaptureV1 root, int32_t hit,
+    void restore_media_root(int32_t lane, SglangModelDepMediaCaptureV2 root, int32_t hit,
                             cudaStream_t s);
     void reserve_workspace(int32_t rows, cudaStream_t s);
     void reserve_retained_decode(int32_t graph_rows);

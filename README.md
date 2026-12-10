@@ -1,6 +1,6 @@
 # sglang.cpp
 
-`sglang.cpp` is a C++23 and CUDA C++ inference engine that loads versioned native plugin packages to serve `Qwen3.8-27B-FP8` on one or two NVIDIA B200 GPUs and `DeepSeek-V4.1-Flash` on four B200s. The Qwen build also supports offline token-ID generation.
+`sglang.cpp` is a C++23 and CUDA C++ inference engine for `Qwen3.8-27B-FP8` on one or two NVIDIA B200 GPUs and `DeepSeek-V4.1-Flash` on four B200s. A single thin `sglang-server` host binary loads all-dynamic V2 `.so` plugins from a trusted local `runtime.json` manifest (`--plugin-manifest`). The repository provides seven dynamic plugins (`runtime-cuda`, `tokenizer-codec`, `ops-qwen`, `model-qwen`, `model-deepseek-v41`, `inference-engine`, and `serving-http`) composed per build target.
 
 ## Build Qwen3.8-27B-FP8 on the project host
 
@@ -16,23 +16,39 @@ host() {
 bash tools/toolchain-xmake.sh --install
 host bash -c 'xmake f -P . -y -p linux -a x86_64 -m release -o build \
     --qwen=y --cuda="$CONDA_PREFIX"'
-host xmake build -P . -y sglang-server sglang-generate
+host xmake build -P . -y sglang-server
 ```
 
-XMake writes `build/bin/runtime.json` with pinned package versions and relative library paths under `build/packages/`. Pass `--plugin-manifest PATH` to load another manifest, or install an executable with its manifest, libraries, and public C headers:
+XMake writes `build/bin/runtime.json` with pinned plugin versions and relative `.so` paths under `build/packages/`. Pass `--plugin-manifest PATH` to select another manifest, or install `sglang-server`, its manifest, dynamic plugins, and public C headers:
 
 ```bash
 host xmake install -P . -o "$install_prefix" sglang-server
-host xmake install -P . -o "$install_prefix" sglang-generate
 ```
 
-For a CPU-only build (HTTP transport, service control, telemetry, and lifecycle checks):
+## CPU-only minimal build and tests
+
+Configure `--qwen=n --deepseek-v41=n` to build `sglang-server` with a minimal `[serving-http]` manifest:
 
 ```bash
-xmake f -P . -y -p linux -a x86_64 -m release -o build/core --qwen=n
-xmake build -P . sglang-server
-xmake run -P . composition-lifecycle-check
-xmake run -P . plugin-lifecycle-check
+xmake f -P . -y -p linux -a x86_64 -m release -o build/core \
+    --qwen=n --deepseek-v41=n
+xmake build -P . -y sglang-server
+```
+
+Run the V2 plugin runtime and architecture contract suites against the CPU build:
+
+```bash
+SGLANG_BUILD_DIR=build/core host pytest \
+    tests/test_plugin_runtime_v2.py \
+    tests/test_plugin_architecture_contract.py
+```
+
+Run the live HTTP API contract and inference accuracy suites against a running server:
+
+```bash
+SGLANG_TEST_BASE_URL=http://127.0.0.1:17384 host pytest \
+    tests/test_http_api_contract.py \
+    tests/test_inference_accuracy.py
 ```
 
 ## Serve Qwen3.8-27B-FP8
@@ -50,7 +66,11 @@ curl --fail-with-body -N http://127.0.0.1:17384/v1/chat/completions \
     --data-binary '{"model":"Qwen3.8-27B-FP8","messages":[{"role":"user","content":"Say hello in one sentence."}],"max_tokens":64,"stream":true}'
 ```
 
-Inspect effective settings on `GET /server_info` and readiness on `GET /ready`.
+Inspect effective settings on `GET /server_info`, readiness on `GET /ready`, and loaded plugins on `GET /_runtime`.
+
+## Runtime control and hot-reload
+
+Send `SIGHUP` to reload the active `runtime.json` manifest incrementally while unchanged plugins stay resident. Use `POST /_runtime/reload`, `POST /_runtime/plug`, and `POST /_runtime/unplug` for local manifest reloads and dynamic plugin plug or unplug. See [Versioned plugins](docs/plugins.md) for the seven-plugin map, C11 ABI contract, plugin partitioning rules, and extension governance.
 
 ## Build and serve DeepSeek-V4.1-Flash
 
@@ -74,12 +94,12 @@ CUDA_VISIBLE_DEVICES="${GPU_UUIDS:?set four B200 UUIDs}" \
     --tp 1 --dp 4 --ep 4 --dep-mtp-steps 5
 ```
 
-Wait for HTTP 200 on `GET /ready`, verify `DeepSeek-V4.1-Flash` on `GET /v1/models`, and stream `POST /v1/chat/completions` with `"stream": true` and `"stream_options": {"include_usage": true}`.
+Wait for HTTP 200 on `GET /ready` and verify `DeepSeek-V4.1-Flash` on `GET /v1/models`. Then stream `POST /v1/chat/completions` with `"stream": true` and `"stream_options": {"include_usage": true}`.
 
 ## Documentation
 
 - [Architecture invariants](docs/architecture.md) — Qwen3.8, DeepSeek-V4.1 DEP4, prefix cache, graphs, and HTTP contracts.
-- [Versioned plugins](docs/plugins.md) — Package map, C ABI lifetimes, and `SIGHUP` drain/reload.
+- [Versioned plugins](docs/plugins.md) — Seven-plugin V2 map, C11 ABI, hot-reload, partitioning, and extension governance.
 - [Development guide](docs/development.md) — Isolated builds, pre-commit rules, header placement, fixtures, and plugin size limits.
 - [Performance standard](docs/performance.md) — AgentX rules, short comparisons, streaming metrics, and operator qualification.
 - [Qwen AgentX 256k](packages/model-qwen/docs/agentx-256k.md) · [DeepSeek AgentX DEP4](docs/deepseek-v41-agentx.md) · [Pinned vLLM environment](benchmarks/vllm/README.md)

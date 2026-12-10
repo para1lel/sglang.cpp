@@ -24,6 +24,8 @@ TOKEN_ID_RE = re.compile(r"^token_id:(\d+)$")
 HEAD_LOGPROB_FLOOR = -5.0
 LONG_2K_RECORDS = 84
 LONG_4K_RECORDS = 172
+LONG_65K_RECORDS = 2400
+LONG_65K_MIN_TOKENS = 65536
 PREFIX_SHORT_RECORDS = 38
 PREFIX_LONG_RECORDS = 68
 PREFIX_4K_RECORDS = 132
@@ -793,6 +795,16 @@ def build_prompt_specs() -> dict[str, str]:
     }
 
 
+def build_long_context_specs() -> dict[str, str]:
+    long_65k = (
+        "Long-context sparse audit log:\n"
+        + _long_records(LONG_65K_RECORDS, "OMEGA-65536", "SIGMA-41029", "REC65K")
+        + "\nQuestion: State the exact PRIMARY_KEY and SECONDARY_KEY separated by a comma.\n"
+        "Answer:"
+    )
+    return {"long_65k": long_65k}
+
+
 def build_prefix_pair_specs() -> dict[str, tuple[str, str, str]]:
     specs: dict[str, tuple[str, str, str]] = {}
     for name, count, needle in (
@@ -823,6 +835,46 @@ class CaptureOptions:
     top_k: int = DEFAULT_TOP_K
     dp_rank: int | None = None
     bos_token_id: int | None = None
+    include_long_65k: bool = False
+
+
+def _capture_case(
+    adapter: EngineAdapter,
+    name: str,
+    text: str,
+    cfg: CaptureOptions,
+    salt_base: str,
+) -> dict[str, Any]:
+    prompt_ids = adapter.tokenize(text, prepend_bos=cfg.bos_token_id)
+    dec = adapter.decode_greedy(
+        prompt_ids,
+        cfg.decode_tokens,
+        RequestOptions(
+            with_logprobs=True,
+            top_k=cfg.top_k,
+            cache_salt=f"{salt_base}-dec-{name}",
+            dp_rank=cfg.dp_rank,
+        ),
+    )
+    continuation = list(dec.output_ids[: cfg.prefill_score_tokens])
+    pre = adapter.score_prefill(
+        prompt_ids + continuation,
+        len(prompt_ids),
+        RequestOptions(
+            top_k=cfg.top_k,
+            cache_salt=f"{salt_base}-pre-{name}",
+            dp_rank=cfg.dp_rank,
+        ),
+    )
+    return {
+        "prompt_tokens": len(prompt_ids),
+        "prompt_sha256": token_ids_sha256(prompt_ids),
+        "prompt_ids": prompt_ids,
+        "continuation_ids": continuation,
+        "decode_output_ids": list(dec.output_ids),
+        "prefill_steps": [step.to_dict() for step in pre.prefill_steps],
+        "decode_steps": [step.to_dict() for step in dec.decode_steps],
+    }
 
 
 def capture_reference(
@@ -831,38 +883,15 @@ def capture_reference(
 ) -> dict[str, Any]:
     cfg = opts or CaptureOptions()
     salt_base = f"ref-{time.time_ns()}"
-    cases: dict[str, Any] = {}
-    for name, text in build_prompt_specs().items():
-        prompt_ids = adapter.tokenize(text, prepend_bos=cfg.bos_token_id)
-        dec = adapter.decode_greedy(
-            prompt_ids,
-            cfg.decode_tokens,
-            RequestOptions(
-                with_logprobs=True,
-                top_k=cfg.top_k,
-                cache_salt=f"{salt_base}-dec-{name}",
-                dp_rank=cfg.dp_rank,
-            ),
-        )
-        continuation = list(dec.output_ids[: cfg.prefill_score_tokens])
-        full_ids = prompt_ids + continuation
-        pre = adapter.score_prefill(
-            full_ids,
-            len(prompt_ids),
-            RequestOptions(
-                top_k=cfg.top_k,
-                cache_salt=f"{salt_base}-pre-{name}",
-                dp_rank=cfg.dp_rank,
-            ),
-        )
-        cases[name] = {
-            "prompt_tokens": len(prompt_ids),
-            "prompt_sha256": token_ids_sha256(prompt_ids),
-            "prompt_ids": prompt_ids,
-            "continuation_ids": continuation,
-            "decode_output_ids": list(dec.output_ids),
-            "prefill_steps": [step.to_dict() for step in pre.prefill_steps],
-            "decode_steps": [step.to_dict() for step in dec.decode_steps],
+    cases = {
+        name: _capture_case(adapter, name, text, cfg, salt_base)
+        for name, text in build_prompt_specs().items()
+    }
+    long_context_cases: dict[str, Any] = {}
+    if cfg.include_long_65k:
+        long_context_cases = {
+            name: _capture_case(adapter, name, text, cfg, salt_base)
+            for name, text in build_long_context_specs().items()
         }
     prefix_pairs: dict[str, Any] = {}
     for name, (shared, primer_sfx, recall_sfx) in build_prefix_pair_specs().items():
@@ -885,7 +914,7 @@ def capture_reference(
             "recall_ids": recall_ids,
             "recall_continuation_ids": list(dec.output_ids),
         }
-    return {
+    payload: dict[str, Any] = {
         "schema": 1,
         "engine": adapter.engine,
         "model": adapter.model,
@@ -896,6 +925,9 @@ def capture_reference(
         "cases": cases,
         "prefix_pairs": prefix_pairs,
     }
+    if long_context_cases:
+        payload["long_context_cases"] = long_context_cases
+    return payload
 
 
 def _main() -> None:
@@ -906,21 +938,30 @@ def _main() -> None:
     parser.add_argument("--tokenizer-url", default="")
     parser.add_argument("--dp-rank", type=int, default=None)
     parser.add_argument("--bos-token-id", type=int, default=None)
+    parser.add_argument("--include-long-65k", action="store_true")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     adapter = EngineAdapter(
         args.url,
         engine=args.engine,
         model=args.model,
+        timeout=args.timeout,
         tokenizer_url=args.tokenizer_url,
     )
     payload = capture_reference(
         adapter,
-        CaptureOptions(dp_rank=args.dp_rank, bos_token_id=args.bos_token_id),
+        CaptureOptions(
+            dp_rank=args.dp_rank,
+            bos_token_id=args.bos_token_id,
+            include_long_65k=args.include_long_65k,
+        ),
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     summary = {name: case["prompt_tokens"] for name, case in payload["cases"].items()}
+    for name, case in payload.get("long_context_cases", {}).items():
+        summary[name] = case["prompt_tokens"]
     print(f"Captured reference to {args.out}: {summary}")
 
 

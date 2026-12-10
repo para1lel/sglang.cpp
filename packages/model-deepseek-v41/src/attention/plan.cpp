@@ -1,6 +1,7 @@
 #include "sglang/model_deepseek_v41/attention.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numbers>
 #include <ranges>
@@ -93,14 +94,42 @@ sz tile_scratch_bytes(const TargetAttention& s) noexcept {
     });
 }
 sz plan_bytes(const AttentionPlan& p) noexcept {
-    auto b = p.positions.device.size() + p.pages.device.size() + p.pairs.device.size() +
-             p.window_sources.device.size() + p.tail_sources.device.size() +
-             p.window_commit_sources.device.size() + p.window_commit_slots.device.size() +
-             p.tail_commit_sources.device.size() + p.tail_commit_slots.device.size();
+    auto b = p.packed_dev.size() + p.commit_dev.size() + p.positions.device.size() +
+             p.pages.device.size() + p.pairs.device.size() + p.window_sources.device.size() +
+             p.tail_sources.device.size() + p.window_commit_sources.device.size() +
+             p.window_commit_slots.device.size() + p.tail_commit_sources.device.size() +
+             p.tail_commit_slots.device.size();
     for (sz i = 0; i < 2; ++i)
         b += p.spans[i].device.size() + p.emissions[i].slots.device.size() +
              p.emissions[i].positions.device.size();
     return b;
+}
+constexpr sz align16(sz n) noexcept {
+    return (n + 15U) & ~sz{15};
+}
+struct PackedLayout {
+    sz pos, win, tail, sp0, sp1, e0s, e0p, e1s, e1p, pair, pages;
+};
+PackedLayout packed_layout(sz cap) noexcept {
+    PackedLayout l{};
+    sz off = 0;
+    const auto next = [&](sz bytes) {
+        const sz r = off;
+        off += align16(bytes);
+        return r;
+    };
+    l.pos = next(cap * sizeof(i32));
+    l.win = next(cap * sizeof(i32));
+    l.tail = next(cap * sizeof(i32));
+    l.sp0 = next(cap * sizeof(QuerySpan));
+    l.sp1 = next(cap * sizeof(QuerySpan));
+    l.e0s = next(cap * sizeof(int64_t));
+    l.e0p = next(cap * sizeof(i32));
+    l.e1s = next(cap * sizeof(int64_t));
+    l.e1p = next(cap * sizeof(i32));
+    l.pair = next(cap * sizeof(PairEmission));
+    l.pages = off;
+    return l;
 }
 sz work_bytes(const AttentionWorkspace& w) noexcept {
     auto b = w.window.size() + w.staged_window.size() + w.query_a.size() + w.query_b.size() +
@@ -289,8 +318,8 @@ void reserve_attention_buffers(TargetAttention& s) {
     const bool wide_on = s.wide_projection.enabled(s.plan.rows());
     const auto pp = wide_on ? std::min(pt, as<sz>(wide_projection_min_rows)) : pt;
     const auto oa = wide_on ? std::min(ot, as<sz>(wide_projection_min_rows)) : ot;
-    constexpr auto aw = as<sz>(query_heads) * head_width;
-    constexpr auto ow = as<sz>(output_groups) * output_rank;
+    const auto aw = as<sz>(s.local_heads) * head_width;
+    const auto ow = as<sz>(s.local_groups) * output_rank;
     auto& w = s.work;
     const auto res = [&](DeviceBuffer& b, sz n) { b.reserve(s.device, n); };
     res(w.window, rows * swa_row_bytes);
@@ -374,9 +403,10 @@ void append_lane(TargetAttention& s, AttentionLane l) {
 }
 }
 template <typename T> const T* AttentionMetadata<T>::data() const noexcept {
-    return as<const T*>(device.data());
+    return view != nullptr ? view : as<const T*>(device.data());
 }
 template <typename T> void AttentionMetadata<T>::upload(int dev, cudaStream_t stream) {
+    view = nullptr;
     if (host.empty())
         return;
     const sz n = host.size() * sizeof(T);
@@ -402,7 +432,7 @@ i32 attention_projection_tile_rows(i32 rows) noexcept {
     return rows >= pmin ? pwide : atile;
 }
 bool decode_graph_eligible(std::span<const AttentionLane> lanes, i32 rows) noexcept {
-    if (rows <= 0 || rows > 144)
+    if (rows <= 0 || rows > 384)
         return false;
     auto rem = rows;
     for (const auto& l : lanes) {
@@ -432,9 +462,53 @@ void AttentionPlan::upload(int dev, cudaStream_t stream) {
             emissions[i].positions.upload(dev, stream);
     pairs.upload(dev, stream);
 }
-TargetAttention::TargetAttention(const RankWeights& w, i32 slots, i32 ptoks, i32 pcap)
-    : device(w.device()), page_tokens(ptoks), page_capacity(pcap), wide_projection(device) {
-    if (slots <= 0 || ptoks <= 0 || ptoks % 2 != 0 || pcap <= 0)
+void AttentionPlan::upload_packed(int dev, PinnedStaging& stage, sz row_cap, cudaStream_t stream) {
+    const sz cap = std::max({
+        packed_row_cap,
+        row_cap,
+        positions.host.size(),
+        window_sources.host.size(),
+        tail_sources.host.size(),
+        spans[0].host.size(),
+        spans[1].host.size(),
+        emissions[0].slots.host.size(),
+        emissions[1].slots.host.size(),
+        pairs.host.size(),
+    });
+    packed_row_cap = cap;
+    const auto l = packed_layout(cap);
+    const sz pbytes = pages.host.size() * sizeof(i32);
+    const sz total = l.pages + pbytes;
+    if (total == 0)
+        return;
+    packed_dev.reserve(dev, total);
+    uint8_t* h = stage.acquire({dev, total});
+    uint8_t* d = packed_dev.bytes();
+    const auto bind = [&](auto& m, sz off) {
+        using E = std::decay_t<decltype(m.host)>::value_type;
+        m.view = reinterpret_cast<const E*>(d + off);
+        if (!m.host.empty())
+            std::memcpy(h + off, m.host.data(), m.host.size() * sizeof(E));
+    };
+    bind(positions, l.pos);
+    bind(window_sources, l.win);
+    bind(tail_sources, l.tail);
+    bind(spans[0], l.sp0);
+    bind(spans[1], l.sp1);
+    bind(emissions[0].slots, l.e0s);
+    bind(emissions[0].positions, l.e0p);
+    bind(emissions[1].slots, l.e1s);
+    bind(emissions[1].positions, l.e1p);
+    bind(pairs, l.pair);
+    bind(pages, l.pages);
+    copy_h2d(d, total, h, stream);
+    stage.record(dev, stream);
+}
+TargetAttention::TargetAttention(const RankWeights& w, i32 slots, i32 ptoks, i32 pcap, i32 tp_size)
+    : device(w.device()), page_tokens(ptoks), page_capacity(pcap),
+      local_heads(query_heads / tp_size), local_groups(output_groups / tp_size),
+      wide_projection({device, output_groups / tp_size}) {
+    if (slots <= 0 || ptoks <= 0 || ptoks % 2 != 0 || pcap <= 0 || (tp_size != 1 && tp_size != 4))
         throw std::invalid_argument("Invalid target attention cache geometry");
     const DeviceGuard guard(device);
     cudaDeviceProp props{};
@@ -511,21 +585,14 @@ void TargetAttention::reserve_workspace(i32 rows, cudaStream_t stream) {
         fused_kv.reserve(device, as<sz>(fused_sparse_prefill_kv_limit) * head_width * bf16_bytes),
             fast_prefill_tile_bytes = fast_sparse_prefill_workspace(pwide);
     reserve_attention_buffers(*this), reset_plan(plan);
-    const auto res = [&](DeviceBuffer& b, sz n) { b.reserve(device, n); };
-    res(plan.positions.device, cap * 4), res(plan.pages.device, lanes * pages * 4),
-        res(plan.pairs.device, cap * sizeof(PairEmission)),
-        res(plan.window_sources.device, wins * 4), res(plan.tail_sources.device, tails * 4),
-        res(plan.window_commit_sources.device, wins * 4),
-        res(plan.window_commit_slots.device, wins * 8),
-        res(plan.tail_commit_sources.device, lanes * 4),
-        res(plan.tail_commit_slots.device, lanes * 8),
-        res(cut_spans.device, cap * sizeof(QuerySpan)), res(upper.positions.device, cap * 4),
-        res(upper.spans[0].device, cap * sizeof(QuerySpan)),
-        res(upper.window_sources.device, wins * 4);
-    for (sz i = 0; i < 2; ++i)
-        res(plan.spans[i].device, cap * sizeof(QuerySpan)),
-            res(plan.emissions[i].positions.device, cap * 4),
-            res(plan.emissions[i].slots.device, cap * 8);
+    const auto l = packed_layout(cap);
+    plan.packed_row_cap = cap;
+    plan.packed_dev.reserve(device, l.pages + (lanes * pages * 4));
+    plan.commit_dev.reserve(device, align16(wins * 4) + align16(wins * 8) + align16(lanes * 4) +
+                                        align16(lanes * 8));
+    upper.packed_row_cap = cap;
+    upper.packed_dev.reserve(device, l.pages);
+    cut_spans.device.reserve(device, cap * sizeof(QuerySpan));
     if (wide_projection.enabled(rows))
         wide_projection.reserve(), wide_projection.prepare(wide_weights, stream);
 }
@@ -553,13 +620,13 @@ void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t
     if (padded_decode)
         pad_decode_plan(plan, padded_rows);
     if (graph_workspace) {
-        const auto cap = as<sz>(padded_rows);
+        const auto cap = std::max(plan.packed_row_cap, as<sz>(padded_rows));
+        plan.packed_row_cap = cap;
         const auto ppl = (as<sz>(max_positions - 1) / page_tokens) + 1;
-        const auto res = [&](DeviceBuffer& b, sz n) { b.reserve(device, n); };
-        res(plan.pages.device, cap * ppl * 4), res(plan.window_commit_sources.device, cap * 4),
-            res(plan.window_commit_slots.device, cap * 8),
-            res(plan.tail_commit_sources.device, cap * 4),
-            res(plan.tail_commit_slots.device, cap * 8);
+        const auto l = packed_layout(cap);
+        plan.packed_dev.reserve(device, l.pages + (cursors.size() * ppl * 4));
+        plan.commit_dev.reserve(device, align16(cap * 4) + align16(cap * 8) + align16(cap * 4) +
+                                            align16(cap * 8));
     }
     if (!padded_decode && banked_prefill)
         plan_sparse_prefill(plan), plan_sparse_prefill(upper);
@@ -575,7 +642,8 @@ void TargetAttention::prepare(std::span<const AttentionLane> lanes, cudaStream_t
     }
     if (wide_projection.enabled(plan.rows()))
         wide_projection.reserve(), wide_projection.prepare(wide_weights, stream);
-    plan.upload(device, stream), prepare_rotary(plan, stream);
+    plan.upload_packed(device, staging, as<sz>(padded_decode ? padded_rows : plan.rows()), stream);
+    prepare_rotary(plan, stream);
 }
 void TargetAttention::prepare_rotary(const AttentionPlan& batch, cudaStream_t stream) {
     if (batch.rows() == 0)
@@ -607,8 +675,25 @@ void TargetAttention::commit(std::span<const i32> ends, cudaStream_t stream) {
             ts.host.push_back(l.tail_base + ((end - 1 - l.tail_first) / 2)),
                 td.host.push_back(l.request.slot);
     }
-    ws.upload(device, stream), wd.upload(device, stream), ts.upload(device, stream),
-        td.upload(device, stream);
+    const sz o0 = 0;
+    const sz o1 = o0 + align16(ws.host.size() * sizeof(i32));
+    const sz o2 = o1 + align16(wd.host.size() * sizeof(int64_t));
+    const sz o3 = o2 + align16(ts.host.size() * sizeof(i32));
+    const sz total = o3 + align16(td.host.size() * sizeof(int64_t));
+    if (total != 0) {
+        plan.commit_dev.reserve(device, total);
+        uint8_t* h = staging.acquire({device, total});
+        uint8_t* d = plan.commit_dev.bytes();
+        const auto bind = [&](auto& m, sz off) {
+            using E = std::decay_t<decltype(m.host)>::value_type;
+            m.view = reinterpret_cast<const E*>(d + off);
+            if (!m.host.empty())
+                std::memcpy(h + off, m.host.data(), m.host.size() * sizeof(E));
+        };
+        bind(ws, o0), bind(wd, o1), bind(ts, o2), bind(td, o3);
+        copy_h2d(d, total, h, stream);
+        staging.record(device, stream);
+    }
     if (!ws.host.empty())
         check_cuda(
             copy_cache_rows_layers(work.staged_window.data(), ws.data(), wd.data(), ring.data(),
@@ -675,8 +760,8 @@ uint64_t TargetAttention::graph_generation() const noexcept {
 }
 bool TargetAttention::supports_retained_decode(i32 rows) const noexcept {
     return retained_decode && page_capacity > 0 &&
-           page_capacity <= std::numeric_limits<i32>::max() / ret_ptok && rows > 0 && rows <= 144 &&
-           cursors.size() <= 24;
+           page_capacity <= std::numeric_limits<i32>::max() / ret_ptok && rows > 0 && rows <= 384 &&
+           cursors.size() <= 64;
 }
 bool TargetAttention::can_replay_retained_decode(
     i32 rows, sz active_rows, std::span<const AttentionLane> lanes) const noexcept {

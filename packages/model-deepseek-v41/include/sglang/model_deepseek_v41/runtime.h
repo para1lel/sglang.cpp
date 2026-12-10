@@ -5,7 +5,7 @@
 #include <mutex>
 namespace sglang::deepseek_v41 {
 struct Session;
-inline constexpr int32_t eos_id = 1, padding_id = 2, row_limit = 32768, lane_limit = 24,
+inline constexpr int32_t eos_id = 1, padding_id = 2, row_limit = 32768, lane_limit = 64,
                          target_prompt_score_rows = 128;
 inline constexpr double default_gpu_memory_utilization = 0.92;
 struct ImageInput {
@@ -19,7 +19,7 @@ struct ImageInput {
 struct RequestImage {
     std::shared_ptr<const ImageInput> input;
     int32_t offset;
-    DeviceBuffer embedding;
+    std::array<DeviceBuffer, dep_ranks> embeddings;
 };
 struct ImageSlice {
     RequestImage* image;
@@ -29,7 +29,7 @@ std::vector<RequestImage> request_images(const void* inst, const SglangModelMedi
                                          std::span<const int32_t> tok);
 struct Settings {
     std::filesystem::path checkpoint = "/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash";
-    int32_t device = 0, draft_steps = 5;
+    int32_t device = 0, draft_steps = 5, tp_size = 1, dp_size = dep_ranks, ep_size = dep_ranks;
     double utilization = default_gpu_memory_utilization;
     bool model_sampling = true;
 };
@@ -107,6 +107,7 @@ struct TargetContext {
 struct TargetModelConfig {
     int32_t lanes = 0, page_tokens = 0, page_capacity = 0, max_rows = 0;
     bool draft = false;
+    ParallelConfig parallel{};
 };
 struct SampleLogitSlice {
     int32_t rank = 0, offset = 0;
@@ -152,6 +153,7 @@ struct Session {
     size_t workspace_available(size_t r) const;
     bool available() const noexcept;
     void quiesce();
+    SglangGpuCommGroupV2* comm_group() const noexcept;
     std::shared_ptr<SessionState> state_;
 };
 }

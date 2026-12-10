@@ -145,36 +145,41 @@ int expert_index(std::string_view name) {
 }
 struct PackedExpertCopy {
     std::string_view layer;
-    int local_expert, local_experts;
+    int local_expert, local_experts, routed_inter, shared_inter;
     ExpertProjection projection;
 };
-std::optional<PackedExpertCopy> packed_expert(std::string_view name, int expert, int local) {
+int parse_layer_idx(std::string_view name) noexcept {
+    std::string_view s;
+    if (name.starts_with("layers."))
+        s = name.substr(7);
+    else if (name.starts_with("mtp."))
+        s = name.substr(4);
+    else
+        return -1;
+    int id = -1;
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), id);
+    return (ec == std::errc{} && end != s.data() + s.size() && *end == '.') ? id : -1;
+}
+std::optional<PackedExpertCopy> packed_expert(std::string_view name, int expert, int local,
+                                              int routed_inter, int shared_inter) {
     if ((!name.starts_with("layers.") && !name.starts_with("mtp.")) || !name.ends_with(".weight"))
         return {};
     const auto at = name.find(".ffn.");
     if (at == std::string_view::npos ||
         (expert < 0 && !name.substr(at).starts_with(".ffn.shared_experts.")))
         return {};
+    const int loc = expert < 0 ? -1 : expert % local;
     if (name.ends_with(".w3.weight"))
         return PackedExpertCopy{
-            name.substr(0, at),
-            expert < 0 ? -1 : expert % local,
-            local,
-            ExpertProjection::up,
+            name.substr(0, at), loc, local, routed_inter, shared_inter, ExpertProjection::up,
         };
     if (name.ends_with(".w2.weight"))
         return PackedExpertCopy{
-            name.substr(0, at),
-            expert < 0 ? -1 : expert % local,
-            local,
-            ExpertProjection::down,
+            name.substr(0, at), loc, local, routed_inter, shared_inter, ExpertProjection::down,
         };
     if (name.ends_with(".w1.weight"))
         return PackedExpertCopy{
-            name.substr(0, at),
-            expert < 0 ? -1 : expert % local,
-            local,
-            ExpertProjection::gate,
+            name.substr(0, at), loc, local, routed_inter, shared_inter, ExpertProjection::gate,
         };
     throw std::invalid_argument("Invalid packed expert: " + std::string(name));
 }
@@ -210,9 +215,30 @@ size_t alloc_off(size_t& total, size_t bytes) {
     const size_t off = (total + 255) & ~size_t{255};
     return total = off + bytes, off;
 }
-std::string_view slice_rows(Tensor t, size_t lo, size_t hi) {
-    const size_t stride = t.data.size() / as<size_t>(t.rows);
-    return t.data.substr(lo * stride, (hi - lo) * stride);
+struct RowSliceSpec {
+    size_t total_rows, lo, hi;
+};
+struct ColSliceSpec {
+    size_t rows, byte_off, byte_len;
+};
+std::string_view slice_rows_raw(std::string_view data, RowSliceSpec spec) {
+    if (data.empty())
+        return {};
+    const size_t stride = data.size() / spec.total_rows;
+    return data.substr(spec.lo * stride, (spec.hi - spec.lo) * stride);
+}
+std::string_view slice_cols_raw(std::string_view data, ColSliceSpec spec,
+                                std::vector<std::unique_ptr<char[]>>& keep) {
+    if (data.empty())
+        return {};
+    const size_t stride = data.size() / spec.rows;
+    auto buf = std::make_unique_for_overwrite<char[]>(spec.rows * spec.byte_len);
+    for (size_t r = 0; r < spec.rows; ++r)
+        std::memcpy(buf.get() + (r * spec.byte_len), data.data() + (r * stride) + spec.byte_off,
+                    spec.byte_len);
+    const std::string_view view{buf.get(), spec.rows * spec.byte_len};
+    keep.push_back(std::move(buf));
+    return view;
 }
 template <size_t B> void transpose_tiles(std::string_view in, char* out) {
     constexpr size_t g = 8;
@@ -252,8 +278,86 @@ std::pair<std::string_view, std::string_view> transpose_wo_a(ShardTransfer& xfer
     xfer.output_weights.push_back(std::move(buf));
     return views;
 }
+struct RankSlice {
+    std::string_view d, s;
+    int32_t rows, cols;
+};
+struct ExpertShardPos {
+    int ex, lid, rank;
+};
+struct TensorShardPos {
+    int cols, rank;
+};
+RankSlice shard_expert_slice(ShardTransfer& xfer, const Tensor& w, const Tensor& sc,
+                             std::string_view data, std::string_view scale_data,
+                             const PackedExpertCopy& pk, ExpertShardPos pos, ParallelConfig par) {
+    const bool dn = pk.projection == ExpertProjection::down;
+    const bool sh = pos.ex < 0 ? (par.tp > 1) : (par.tp > 1 && par.ep == 1);
+    const int cols = pos.ex < 0 ? w.cols : w.cols * 2;
+    if (!sh)
+        return {data, scale_data, w.rows, cols};
+    const auto off = as<size_t>(tp_layer_inter_offset({pos.lid, pos.rank}));
+    const auto wd = as<size_t>(tp_layer_inter({pos.lid, pos.rank}));
+    if (!dn) {
+        const auto d = slice_rows_raw(data, {as<size_t>(w.rows), off, off + wd});
+        const auto s =
+            pos.ex < 0
+                ? slice_rows_raw(scale_data, {as<size_t>(sc.rows), off / 32, (off + wd) / 32})
+                : slice_rows_raw(scale_data, {as<size_t>(sc.rows), off, off + wd});
+        return {d, s, as<int32_t>(wd), cols};
+    }
+    const size_t d_off = pos.ex < 0 ? off : off / 2;
+    const size_t d_len = pos.ex < 0 ? wd : wd / 2;
+    const auto d = slice_cols_raw(data, {as<size_t>(w.rows), d_off, d_len}, xfer.output_weights);
+    const auto s =
+        slice_cols_raw(scale_data, {as<size_t>(sc.rows), off / 32, wd / 32}, xfer.output_weights);
+    return {d, s, w.rows, as<int32_t>(wd)};
+}
+RankSlice shard_tensor_slice(ShardTransfer& xfer, const std::string& name, const Tensor& w,
+                             const Tensor& sc, std::string_view data, std::string_view scale_data,
+                             TensorShardPos pos, ParallelConfig par) {
+    if (name.ends_with(".engram.embed.weight")) {
+        const size_t lo = size_t{as<uint32_t>(w.rows)} * pos.rank / dep_ranks;
+        const size_t hi = size_t{as<uint32_t>(w.rows)} * (pos.rank + 1) / dep_ranks;
+        return {
+            slice_rows_raw(data, {as<size_t>(w.rows), lo, hi}),
+            slice_rows_raw(scale_data, {as<size_t>(sc.rows), lo, hi}),
+            as<int32_t>(hi - lo),
+            pos.cols,
+        };
+    }
+    if (par.tp <= 1)
+        return {data, scale_data, w.rows, pos.cols};
+    const bool row_sh = name.ends_with(".attn.wq_b.weight") || name.ends_with(".attn.attn_sink") ||
+                        name.ends_with(".attn.wo_a.weight") || name == "head.weight";
+    if (row_sh) {
+        const size_t lo = as<size_t>(w.rows) * pos.rank / par.tp;
+        const size_t hi = as<size_t>(w.rows) * (pos.rank + 1) / par.tp;
+        const size_t slo = sc.rows != 0 ? as<size_t>(sc.rows) * pos.rank / par.tp : 0;
+        const size_t shi = sc.rows != 0 ? as<size_t>(sc.rows) * (pos.rank + 1) / par.tp : 0;
+        return {
+            slice_rows_raw(data, {as<size_t>(w.rows), lo, hi}),
+            slice_rows_raw(scale_data, {as<size_t>(sc.rows), slo, shi}),
+            as<int32_t>(hi - lo),
+            pos.cols,
+        };
+    }
+    if (name.ends_with(".attn.wo_b.weight")) {
+        const size_t c_len = as<size_t>(w.cols) / par.tp;
+        const size_t sc_len = as<size_t>(sc.cols) / par.tp;
+        return {
+            slice_cols_raw(data, {as<size_t>(w.rows), c_len * pos.rank, c_len},
+                           xfer.output_weights),
+            slice_cols_raw(scale_data, {as<size_t>(sc.rows), sc_len * pos.rank, sc_len},
+                           xfer.output_weights),
+            w.rows,
+            as<int32_t>(c_len),
+        };
+    }
+    return {data, scale_data, w.rows, pos.cols};
+}
 void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string& name,
-                 std::string_view payload) {
+                 std::string_view payload, ParallelConfig par) {
     if (name.ends_with(".scale") && hdr.contains(name.substr(0, name.size() - 6) + ".weight"))
         return;
     const Tensor w = read_tensor(hdr, name, payload);
@@ -262,28 +366,31 @@ void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string
     const Tensor sc = read_scales(hdr, name, payload, w, fmt, cols);
     const auto [data, scale_data] = transpose_wo_a(xfer, name, w, fmt, sc);
     const int ex = expert_index(name);
-    const int exs = (name.starts_with("mtp.") ? 128 : 384) / dep_ranks;
-    const auto pk = packed_expert(name, ex, exs);
-    if (pk) {
-        const bool dn = pk->projection == ExpertProjection::down;
+    const int exs = (name.starts_with("mtp.") ? 128 : 384) / par.ep;
+    const int lid = parse_layer_idx(name);
+    const auto pk0 = packed_expert(name, ex, exs, 2304, 2304);
+    if (pk0) {
+        const bool dn = pk0->projection == ExpertProjection::down;
         if (fmt != (ex < 0 ? WeightFormat::mxfp8 : WeightFormat::mxfp4) ||
             w.rows != (dn ? hidden_width : 2304) || cols != (dn ? 2304 : hidden_width))
             throw std::invalid_argument("Invalid DeepSeek expert tensor: " + name);
     }
-    const int owner = ex < 0 ? -1 : ex / exs;
-    const bool eng = name.ends_with(".engram.embed.weight");
+    const int owner = (ex < 0 || par.ep == 1) ? -1 : ex / exs;
     for (int r = 0; r < dep_ranks; ++r) {
         if (owner >= 0 && owner != r)
             continue;
-        const size_t lo = eng ? size_t{as<uint32_t>(w.rows)} * r / dep_ranks : 0;
-        const size_t hi =
-            eng ? size_t{as<uint32_t>(w.rows)} * (r + 1) / dep_ranks : as<size_t>(w.rows);
         auto& plan = xfer.ranks[r];
-        const auto d = eng ? slice_rows(w, lo, hi) : data;
-        const auto s = eng ? slice_rows(sc, lo, hi) : scale_data;
-        const size_t off = pk ? 0 : alloc_off(plan.bytes, d.size());
-        const size_t soff = pk ? 0 : alloc_off(plan.bytes, s.size());
-        plan.tensors.emplace_back(name, d, s, off, soff, as<int32_t>(hi - lo), cols, fmt, pk);
+        auto pk = pk0;
+        if (pk) {
+            pk->routed_inter = (par.tp > 1 && par.ep == 1) ? tp_layer_inter({lid, r}) : 2304;
+            pk->shared_inter = par.tp > 1 ? tp_layer_inter({lid, r}) : 2304;
+        }
+        const auto sl =
+            pk ? shard_expert_slice(xfer, w, sc, data, scale_data, *pk, {ex, lid, r}, par)
+               : shard_tensor_slice(xfer, name, w, sc, data, scale_data, {cols, r}, par);
+        const size_t off = pk ? 0 : alloc_off(plan.bytes, sl.d.size());
+        const size_t soff = pk ? 0 : alloc_off(plan.bytes, sl.s.size());
+        plan.tensors.emplace_back(name, sl.d, sl.s, off, soff, sl.rows, sl.cols, fmt, pk);
     }
 }
 template <typename Storage, typename Map>
@@ -296,8 +403,9 @@ void upload_rank_plan(Storage& st, Map& tensors, DeviceBuffer& staging,
                                  : nullptr;
     for (const auto& c : plan.tensors) {
         if (c.packed) {
-            const auto [bank, ins] = st.packed.try_emplace(std::string(c.packed->layer), st.device,
-                                                           c.packed->local_experts);
+            const auto [bank, ins] = st.packed.try_emplace(
+                std::string(c.packed->layer), st.device, c.packed->local_experts,
+                c.packed->routed_inter, c.packed->shared_inter);
             if (ins)
                 st.bytes += bank->second.bytes();
             bank->second.upload(staging, c.packed->local_expert, c.packed->projection, c.data,
@@ -538,8 +646,65 @@ size_t RankWeights::bytes() const noexcept {
 int RankWeights::device() const noexcept {
     return storage_->device;
 }
+int32_t tp_layer_inter(TpShardKey key) noexcept {
+    const bool even = (key.layer % 2) == 0;
+    const bool wide = even ? (key.rank < 2) : (key.rank >= 2);
+    return wide ? 640 : 512;
+}
+int32_t tp_layer_inter_offset(TpShardKey key) noexcept {
+    int32_t off = 0;
+    for (int32_t r = 0; r < key.rank; ++r)
+        off += tp_layer_inter({key.layer, r});
+    return off;
+}
+PinnedStaging::PinnedStaging() = default;
+PinnedStaging::~PinnedStaging() {
+    for (const auto& s : slots) {
+        if (s.done != nullptr && s.dev >= 0)
+            on_device_noexcept(s.dev, [e = s.done] { static_cast<void>(cudaEventDestroy(e)); });
+        if (s.ptr != nullptr)
+            static_cast<void>(cudaFreeHost(s.ptr));
+    }
+}
+PinnedStaging::PinnedStaging(PinnedStaging&& other) noexcept
+    : slots(std::exchange(other.slots, {})), cur(std::exchange(other.cur, 0U)) {
+}
+PinnedStaging& PinnedStaging::operator=(PinnedStaging&& other) noexcept {
+    std::swap(slots, other.slots);
+    std::swap(cur, other.cur);
+    return *this;
+}
+uint8_t* PinnedStaging::acquire(PinnedAlloc req) {
+    auto& s = slots[cur];
+    cur ^= 1U;
+    if (s.busy && s.done != nullptr) {
+        const DeviceGuard guard(s.dev);
+        check_cuda(cudaEventSynchronize(s.done));
+        s.busy = false;
+    }
+    if (req.bytes > s.cap) {
+        if (s.ptr != nullptr)
+            static_cast<void>(cudaFreeHost(s.ptr)), s.ptr = nullptr, s.cap = 0;
+        const size_t alloc = std::max(req.bytes, size_t{65536});
+        check_cuda(cudaMallocHost(&s.ptr, alloc));
+        s.cap = alloc;
+    }
+    if (s.done == nullptr) {
+        const DeviceGuard guard(req.dev);
+        check_cuda(cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming));
+        s.dev = req.dev;
+    }
+    return as<uint8_t*>(s.ptr);
+}
+void PinnedStaging::record(int dev, cudaStream_t st) {
+    auto& s = slots[cur ^ 1U];
+    const DeviceGuard guard(dev);
+    check_cuda(cudaEventRecord(s.done, st));
+    s.busy = true;
+}
 Checkpoint::Checkpoint(const std::filesystem::path& dir, const std::array<int, dep_ranks>& devs,
-                       bool load_draft, SglangCapabilityV1 exec, double util) {
+                       bool load_draft, SglangCapabilityV1 exec, double util, ParallelConfig par)
+    : parallel_(par) {
     const auto cfg = map_file(dir / "config.json");
     const auto idx = map_file(dir / "model.safetensors.index.json");
     validate_config(cfg.second);
@@ -574,7 +739,7 @@ Checkpoint::Checkpoint(const std::filesystem::path& dir, const std::array<int, d
         const auto& hdr = obj(data);
         ShardTransfer xfer;
         for (const auto& key : keys)
-            plan_tensor(xfer, hdr, key, payload);
+            plan_tensor(xfer, hdr, key, payload, parallel_);
         for (int r = 0; r < dep_ranks; ++r)
             upload_rank_plan(*ranks_[r].storage_, ranks_[r].tensors_, staging[r], xfer.ranks[r]);
     }
@@ -585,5 +750,8 @@ const RankWeights& Checkpoint::rank(size_t rank) const {
 }
 const std::string& Checkpoint::identity() const noexcept {
     return identity_;
+}
+ParallelConfig Checkpoint::parallel() const noexcept {
+    return parallel_;
 }
 }

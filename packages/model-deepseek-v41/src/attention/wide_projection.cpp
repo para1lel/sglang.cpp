@@ -6,14 +6,14 @@
 #include <utility>
 namespace sglang::deepseek_v41 {
 namespace {
-constexpr int kScW = 32, kScR = 128, kOutG = 8, kInterW = 8192;
+constexpr int kScW = 32, kScR = 128;
 constexpr int pad_rows(int r) noexcept {
     return (r + kScR - 1) / kScR * kScR;
 }
-auto projs(WideAttentionWeights& w) {
+auto projs(WideAttentionWeights& w, int out_g) {
     return std::array{
         std::pair{&w.query_a, 1},      std::pair{&w.query_b, 1},  std::pair{&w.window_kv, 1},
-        std::pair{&w.output_a, kOutG}, std::pair{&w.output_b, 1},
+        std::pair{&w.output_a, out_g}, std::pair{&w.output_b, 1},
     };
 }
 size_t sc_bytes(Matrix m, int g) {
@@ -29,9 +29,10 @@ void run_wide_gemm(const SglangOpsDeepSeekWideProjV1& op, bool use_1sm, cudaStre
                                                         : "Wide projection GEMM failed");
 }
 }
-WideAttentionProjection::WideAttentionProjection(int dev) : device_(dev) {
+WideAttentionProjection::WideAttentionProjection(WideProjectionConfig cfg)
+    : device_(cfg.device), out_groups_(cfg.out_groups) {
     cudaDeviceProp p{};
-    check_cuda(cudaGetDeviceProperties(&p, dev));
+    check_cuda(cudaGetDeviceProperties(&p, cfg.device));
     if (p.major == 10 && p.minor == 0 && p.multiProcessorCount == 148)
         sm_count_ = p.multiProcessorCount;
 }
@@ -46,12 +47,12 @@ void WideAttentionProjection::prepare(std::span<WideAttentionWeights> weights, c
         return;
     size_t bytes = 0;
     for (auto& l : weights)
-        for (const auto [m, g] : projs(l))
+        for (const auto [m, g] : projs(l, out_groups_))
             bytes += sc_bytes(*m, g);
     weight_scales_.reserve(device_, bytes);
     auto* dst = static_cast<uint8_t*>(weight_scales_.data());
     for (auto& l : weights)
-        for (const auto [m, g] : projs(l)) {
+        for (const auto [m, g] : projs(l, out_groups_)) {
             check_cuda(ops_deepseek_v41().linear.wide_swizzle_scales(m->scales, dst, m->rows / g,
                                                                      m->cols / kScW, g, 1, s));
             m->scales = dst;
@@ -60,8 +61,11 @@ void WideAttentionProjection::prepare(std::span<WideAttentionWeights> weights, c
 }
 void WideAttentionProjection::reserve() {
     const auto r = static_cast<size_t>(wide_projection_tile);
-    input_.reserve(device_, r * kInterW), scales_.reserve(device_, r * (4096 * kOutG / kScW)),
-        intermediate_.reserve(device_, r * kInterW * bf16_bytes);
+    const size_t inter_w = static_cast<size_t>(out_groups_) * output_rank;
+    const size_t in_w = std::max(static_cast<size_t>(hidden_width), inter_w);
+    const size_t sc_w = std::max(static_cast<size_t>(4096) * out_groups_, in_w) / kScW;
+    input_.reserve(device_, r * in_w), scales_.reserve(device_, r * sc_w),
+        intermediate_.reserve(device_, r * inter_w * bf16_bytes);
 }
 void WideAttentionProjection::project(Matrix w, const WideProjectionBatch& b) const {
     auto* in = static_cast<uint8_t*>(input_.data());
@@ -86,7 +90,7 @@ bool WideAttentionProjection::try_project_output_1sm(const WideAttentionWeights&
     auto* in = static_cast<uint8_t*>(input_.data());
     auto* sc = static_cast<uint8_t*>(scales_.data());
     check_cuda(ops_deepseek_v41().linear.wide_swizzle_scales(
-        in_sc, sc, b.rows, w.output_a.cols / kScW, kOutG, 0, b.stream));
+        in_sc, sc, b.rows, w.output_a.cols / kScW, out_groups_, 0, b.stream));
     run_wide_gemm(
         {
             static_cast<const uint8_t*>(b.input),
@@ -94,7 +98,7 @@ bool WideAttentionProjection::try_project_output_1sm(const WideAttentionWeights&
             to_abi(w.output_a),
             intermediate_.data(),
             b.rows,
-            kOutG,
+            out_groups_,
             sm_count_,
             device_,
         },
@@ -110,7 +114,7 @@ void WideAttentionProjection::project_output(const WideAttentionWeights& w, cons
     auto* in = static_cast<uint8_t*>(input_.data());
     auto* sc = static_cast<uint8_t*>(scales_.data());
     check_cuda(ops_deepseek_v41().linear.wide_swizzle_scales(
-        in_sc, sc, b.rows, w.output_a.cols / kScW, kOutG, 0, b.stream));
+        in_sc, sc, b.rows, w.output_a.cols / kScW, out_groups_, 0, b.stream));
     run_wide_gemm(
         {
             static_cast<const uint8_t*>(b.input),
@@ -118,7 +122,7 @@ void WideAttentionProjection::project_output(const WideAttentionWeights& w, cons
             to_abi(w.output_a),
             intermediate_.data(),
             b.rows,
-            kOutG,
+            out_groups_,
             sm_count_,
             device_,
         },

@@ -45,7 +45,7 @@ int ref_tile(int rows, int w) {
     return std::min(kMaxT, cdiv(rows, waves * w * kRowT) * kRowT);
 }
 int split_count(int rows, bool tgt) {
-    if (tgt && rows >= 48 && rows <= 144)
+    if (tgt && rows >= 48 && rows <= 384)
         return 8;
     const int ex = tgt ? kTgtE : kDrfE;
     std::tuple<int, int, int, int, int> best{};

@@ -728,6 +728,34 @@ cudaError_t mhc_post(const void* in, const void* res, const float* c, void* out,
     return solo ? apply<MixOp::standalone_post>(in, res, c, out, n, w, w, s)
                 : apply<MixOp::post>(in, res, c, out, n, w, w, s);
 }
+namespace {
+__global__ void gather_vocab_shards_k(VocabShards shards, uint4* out, i32t u4_shard) {
+    const i32t row = as<i32t>(blockIdx.y);
+    const i32t total = u4_shard * dep_ranks;
+    const i32t idx = as<i32t>((blockIdx.x * kT) + threadIdx.x);
+    if (idx >= total)
+        return;
+    const i32t r = idx / u4_shard;
+    const i32t col = idx % u4_shard;
+    const auto* src = as<const uint4*>(shards.ptr[r]);
+    out[(i64(row) * total) + idx] = src[(i64(row) * u4_shard) + col];
+}
+}
+cudaError_t gather_vocab_shards(VocabShards shards, void* out, i32t rows, i32t shard_bytes,
+                                cudaStream_t s) {
+    if (rows == 0)
+        return cudaSuccess;
+    if (rows < 0 || shard_bytes <= 0 || shard_bytes % 16 != 0 || out == nullptr)
+        return cudaErrorInvalidValue;
+    for (const void* p : shards.ptr)
+        if (p == nullptr)
+            return cudaErrorInvalidValue;
+    const i32t u4_shard = shard_bytes / 16;
+    const i32t total = u4_shard * dep_ranks;
+    gather_vocab_shards_k<<<dim3((total + kT - 1) / kT, rows), kT, 0, s>>>(shards, as<uint4*>(out),
+                                                                           u4_shard);
+    return cudaGetLastError();
+}
 cudaError_t mhc_mean(const void* res, void* out, i32t n, i32t w, i32t st, cudaStream_t s) {
     return apply<MixOp::mean>(nullptr, res, nullptr, out, n, w, st, s);
 }

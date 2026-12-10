@@ -246,15 +246,18 @@ template <bool Abs = false> __device__ __forceinline__ float reduce_max32(const 
         a = max(a, Abs ? fabsf(v[i]) : v[i]);
     return a;
 }
-template <bool Retained>
+template <bool Retained, u32 Heads>
 __device__ __forceinline__ float2 load_query(const MlaParams& p, SharedBase& sh, const Job& job,
                                              u32 tid) {
     alignas(32) Bf16 q[kDepth / 2];
+    const u32 hd = tid % kHeads;
+    const bool live_h = hd < Heads;
     const bool act =
         !Retained || p.spans[job.row].attention_phase == SGLANG_DEEPSEEK_V41_ATTENTION_DECODE;
     const float* trig = p.rotary + (i64{act ? job.row : 0U} * kRopeSize);
     const float2 rot{__ldg(trig + (tid % 32)), __ldg(trig + 32 + (tid % 32))};
-    const Bf16* tok = p.query + (u64{job.row} * kHeads * kDepth) + (size_t{tid % kHeads} * kDepth);
+    const Bf16* tok =
+        p.query + (u64{job.row} * Heads * kDepth) + (size_t{live_h ? hd : 0U} * kDepth);
     u32 dep = 0;
 #pragma unroll
     for (u32 loc = 3; loc != UINT32_MAX; --loc) {
@@ -264,7 +267,8 @@ __device__ __forceinline__ float2 load_query(const MlaParams& p, SharedBase& sh,
 #pragma unroll
         for (u32 i = 0; i < 4; ++i) {
             *reinterpret_cast<Words256*>(dst + (size_t{i} * 16)) =
-                act ? ld_g256(tok + (size_t{tile} * 64) + (size_t{i} * 16) + dep) : Words256{};
+                act && live_h ? ld_g256(tok + (size_t{tile} * 64) + (size_t{i} * 16) + dep)
+                              : Words256{};
             w ^= *reinterpret_cast<const u32*>(dst + (size_t{i} * 16) + 14);
         }
         dep = w & (job.length >> 31);
@@ -289,6 +293,7 @@ struct TileOut {
     float sc;
     float2 rot;
 };
+template <u32 Heads>
 __device__ __forceinline__ void cast_output_tile(const MlaParams& p, const Job& job, TileOut o,
                                                  float (&vals)[kTileSize]) {
     const u32 atom = o.idx / 4;
@@ -313,26 +318,30 @@ __device__ __forceinline__ void cast_output_tile(const MlaParams& p, const Job& 
             f2_op<1>(*reinterpret_cast<float2*>(vals + (size_t{j} * 2)), {mul, mul}),
             __NV_SATFINITE, __NV_E4M3);
     const u32 hd = o.tid % kHeads;
+    if (hd >= Heads)
+        return;
     const u32 dim = (atom * 256) + ((o.tid / 64) * 128) + (tile * kTileSize);
     const u32 sb = (hd % kGroupHeads) + ((dim / kTileSize) * kGroupHeads);
-    reinterpret_cast<u8*>(p.scales + (size_t{job.row} * 256) + (size_t{hd / kGroupHeads} * 32) +
-                          (sb / 4))[sb % 4] = static_cast<u8>(exp + 127);
-    void* dst = p.output + (u64{job.row} * kHeads * kDepth) +
+    reinterpret_cast<u8*>(p.scales + (size_t{job.row} * (size_t{Heads} * 4)) +
+                          (size_t{hd / kGroupHeads} * 32) + (sb / 4))[sb % 4] =
+        static_cast<u8>(exp + 127);
+    void* dst = p.output + (u64{job.row} * Heads * kDepth) +
                 (size_t{hd / kGroupHeads} * kGroupHeads * kDepth) +
                 (size_t{hd % kGroupHeads} * kTileSize) + (size_t{dim} * kGroupHeads);
     asm volatile(
         "st.global.L1::no_allocate.L2::evict_first.v4.u64 [%0], {%1, %2, %3, %4};" ::"l"(dst),
         "l"(pk.w[0]), "l"(pk.w[1]), "l"(pk.w[2]), "l"(pk.w[3]));
 }
-template <bool Retained>
+template <bool Retained, u32 Heads>
 __device__ __forceinline__ void store_output(const MlaParams& p, SharedBase& sh, const Job& job,
                                              u32 tid, float2 rot, bool last) {
     sh.stat_full.wait(job.phase);
-    const float off = sh.row_off[tid % kHeads];
+    const u32 hd = tid % kHeads;
+    const float off = sh.row_off[hd];
     const float sum = sh.row_sum[tid] + sh.row_sum[tid ^ 64];
     sh.stat_empty.arrive();
     const float sink =
-        p.sink != nullptr ? __ldg(p.sink + (tid % kHeads)) * CUDART_L2E_F : -CUDART_INF_F;
+        (p.sink != nullptr && hd < Heads) ? __ldg(p.sink + hd) * CUDART_L2E_F : -CUDART_INF_F;
     const float sc = sum == 0.0F ? 0.0F : __fdividef(1.0F, sum + exp2f(sink - off));
     sh.o_full.wait(job.phase), tcg_fence<false>();
     constexpr u32 kPipe = Retained ? 1 : 6;
@@ -350,21 +359,21 @@ __device__ __forceinline__ void store_output(const MlaParams& p, SharedBase& sh,
             if (!last)
                 sh.o_empty.arrive();
         }
-        cast_output_tile(p, job, {tid, t, sc, rot}, vals[t % kPipe]);
+        cast_output_tile<Heads>(p, job, {tid, t, sc, rot}, vals[t % kPipe]);
         if constexpr (kPipe > 1 && t + kPipe < 8)
             tmem_op<0>((t + kPipe) * kTileSize, vals[t % kPipe]);
     });
 }
-template <bool Retained>
+template <bool Retained, u32 Heads>
 __device__ __forceinline__ void run_query_output(const MlaParams& p, SharedBase& sh, u32 tid) {
     warpgroup_reg_alloc<Retained ? 184 : 256>();
     Job job = make_job<Retained>(p, blockIdx.x, 0);
-    for (float2 rot = load_query<Retained>(p, sh, job, tid); job.valid;) {
+    for (float2 rot = load_query<Retained, Heads>(p, sh, job, tid); job.valid;) {
         const Job nxt = next_job<Retained>(p, sh, job);
         const float2 inv{rot.x, -rot.y};
         if (nxt.valid)
-            rot = load_query<Retained>(p, sh, nxt, tid);
-        store_output<Retained>(p, sh, job, tid, inv, !nxt.valid);
+            rot = load_query<Retained, Heads>(p, sh, nxt, tid);
+        store_output<Retained, Heads>(p, sh, job, tid, inv, !nxt.valid);
         job = nxt;
     }
     NamedBarrier::arrive_and_wait(128, 0);
@@ -821,7 +830,7 @@ __device__ __forceinline__ void run_retained_dequant(const MlaParams& p, Shared<
         job = nxt;
     }
 }
-template <bool Retained>
+template <bool Retained, u32 Heads>
 __global__ void __launch_bounds__(512, 1)
     sparse_mla_kernel(__grid_constant__ const MlaParams p, __grid_constant__ const MlaTma tma) {
     extern __shared__ char mem[];
@@ -831,7 +840,7 @@ __global__ void __launch_bounds__(512, 1)
     const u32 tid = threadIdx.x % 128;
     setup_shared<Retained>(sh, tma.primary, warp);
     if (wg == 0) {
-        run_query_output<Retained>(p, sh, tid);
+        run_query_output<Retained, Heads>(p, sh, tid);
     } else if (wg == 3) {
         run_softmax<Retained>(p, sh, tid);
     } else if (wg == 2) {
@@ -904,7 +913,7 @@ cudaError_t encode_tma_2d(CUtensorMap& map, const void* ptr, u64 rows) {
     cache.emplace(key, map);
     return cudaSuccess;
 }
-template <bool Retained>
+template <bool Retained, u32 Heads>
 cudaError_t launch_sparse_mla(const MlaParams& p, const MlaTma& tma, i32 rows, cudaStream_t s) {
     constexpr size_t smem = sizeof(Shared<Retained>);
     static std::atomic<u64> ready{0};
@@ -913,7 +922,7 @@ cudaError_t launch_sparse_mla(const MlaParams& p, const MlaTma& tma, i32 rows, c
         return e;
     const u64 bit = dev >= 0 && dev < 64 ? (u64{1} << static_cast<unsigned>(dev)) : 0;
     if (bit == 0 || (ready.load(std::memory_order_acquire) & bit) == 0) {
-        if (const auto e = cudaFuncSetAttribute(sparse_mla_kernel<Retained>,
+        if (const auto e = cudaFuncSetAttribute(sparse_mla_kernel<Retained, Heads>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
             e != cudaSuccess)
             return e;
@@ -923,7 +932,19 @@ cudaError_t launch_sparse_mla(const MlaParams& p, const MlaTma& tma, i32 rows, c
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeClusterDimension, attr.val.clusterDim = {1, 1, 1};
     cudaLaunchConfig_t cfg{dim3(rows), dim3(512), smem, s, &attr, 1};
-    return cudaLaunchKernelEx(&cfg, sparse_mla_kernel<Retained>, p, tma);
+    return cudaLaunchKernelEx(&cfg, sparse_mla_kernel<Retained, Heads>, p, tma);
+}
+struct MlaLaunchDims {
+    i32 rows, heads;
+};
+template <bool Retained>
+cudaError_t dispatch_sparse_mla(const MlaParams& p, const MlaTma& tma, MlaLaunchDims dims,
+                                cudaStream_t s) {
+    const i32 h = dims.heads == 0 ? static_cast<i32>(kHeads) : dims.heads;
+    if (h == 16)
+        return launch_sparse_mla<Retained, 16>(p, tma, dims.rows, s);
+    return h == static_cast<i32>(kHeads) ? launch_sparse_mla<Retained, kHeads>(p, tma, dims.rows, s)
+                                         : cudaErrorInvalidValue;
 }
 }
 cudaError_t launch_mega_prefill(const MegaPrefill& l) noexcept {
@@ -939,7 +960,7 @@ cudaError_t launch_mega_prefill(const MegaPrefill& l) noexcept {
     p.sink = b.sink, p.rotary = b.rotary, p.output = b.output.values;
     p.scales = reinterpret_cast<u32*>(b.output.scales), p.scale_log2 = kPrefillScaleLog2;
     p.kv_rows = static_cast<u32>(b.kv_rows), p.top_k = static_cast<u32>(l.top_k);
-    return launch_sparse_mla<false>(p, tma, b.rows, l.stream);
+    return dispatch_sparse_mla<false>(p, tma, {b.rows, b.heads}, l.stream);
 }
 cudaError_t launch_retained_mla(const RetainedMla& l) noexcept {
     const auto& b = l.b;
@@ -962,6 +983,6 @@ cudaError_t launch_retained_mla(const RetainedMla& l) noexcept {
     p.swa_stride_tok = l.lane_records, p.glob_stride_tok = has_glob ? c.page_rows : 1;
     p.dm_swa = cutlass::FastDivmod(l.lane_records),
     p.dm_glob = cutlass::FastDivmod(p.glob_stride_tok);
-    return launch_sparse_mla<true>(p, tma, b.plan.rows, l.stream);
+    return dispatch_sparse_mla<true>(p, tma, {b.plan.rows, b.plan.heads}, l.stream);
 }
 }

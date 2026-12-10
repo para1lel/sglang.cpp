@@ -850,7 +850,8 @@ cudaError_t launch_mxfp8_impl(const u8* in, const u8* in_sc, Matrix w, u8* out, 
         (bf16_out == nullptr && (out == nullptr || out_sc == nullptr)))
         return cudaErrorInvalidValue;
     const Operands op{in, in_sc, out, out_sc, static_cast<bf16*>(bf16_out)};
-    if (n <= 32 && grps == 1 && op.bf16_out != nullptr && w.rows == 5120 && w.cols == 8192)
+    if (n <= 32 && grps == 1 && op.bf16_out != nullptr && w.rows == 5120 &&
+        (w.cols == 8192 || w.cols == 2048))
         return launch_decode_wo(op, w, n, s);
     const int ct = ((w.rows - 1) / kPCols) + 1;
     const int rt = ((n - 1) / 32) + 1;
@@ -860,7 +861,8 @@ cudaError_t launch_mxfp8_impl(const u8* in, const u8* in_sc, Matrix w, u8* out, 
         return launch_tile<32, false, 1, kBf16Stages>(op, w, n, grps, s);
     if (n >= 512 && n <= 1024)
         return launch_tile<kPreRows>(op, w, n, grps, s);
-    if (n <= 16 && grps == 8 && w.rows == 8192 && w.cols == 4096 && op.bf16_out == nullptr)
+    if (n <= 16 && (grps == 8 || grps == 2) && w.rows == grps * 1024 && w.cols == 4096 &&
+        op.bf16_out == nullptr)
         return n <= 8 ? launch_tile<8, true>(op, w, n, grps, s)
                       : launch_tile<16, true>(op, w, n, grps, s);
     if (n <= 8)
@@ -917,7 +919,7 @@ cudaError_t linear_prefill_mxfp8(const void* in, Matrix w, void* out, int32_t n,
         return launch_linear(in, w, out, n, Scalar::bf16, grps, Scalar::bf16, s);
     const Operands op{pk, sc, nullptr, nullptr, static_cast<bf16*>(out)};
     const PrefillIn src{static_cast<const bf16*>(in), pk, sc};
-    if (grps == 1 && w.rows == 5120 && w.cols == 8192) {
+    if (grps == 1 && w.rows == 5120 && (w.cols == 8192 || w.cols == 2048)) {
         if (n <= 8)
             return launch_tile<8, false, 2>(op, w, n, grps, s, src);
         if (n <= 16)

@@ -384,7 +384,7 @@ cudaError_t draft_context_inputs_batch(const DraftContextBatch* b_ptr, void* con
     const auto& b = *b_ptr;
     if (b.total_rows == 0 || b.lanes == 0)
         return cudaSuccess;
-    if (b.total_rows < 0 || b.lanes < 0 || b.lanes > 24 || context == nullptr ||
+    if (b.total_rows < 0 || b.lanes < 0 || b.lanes > 64 || context == nullptr ||
         positions == nullptr || slots == nullptr)
         return cudaErrorInvalidValue;
     gather_context_batch_kernel<<<static_cast<uint32_t>(b.total_rows), 256, 0, stream>>>(

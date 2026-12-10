@@ -30,7 +30,7 @@ constexpr i32t kWarps = 4, kWarp = 32, kThreads = kWarps * kWarp, kTile = 16,
                kGroupHeads = 8, kRotary = 64, kQuant = 32, kSwa = 128, kSplit = 64,
                kPartStride = head_width + 2, kElems = sizeof(uint4) / sizeof(u16),
                kGroups = head_width / kElems, kRpb = kThreads / kGroups,
-               kTop = max_index_topk + kSwa, kMaxRetLanes = 24, kLaneRecs = 136, kWinTile = 4,
+               kTop = max_index_topk + kSwa, kMaxRetLanes = 64, kLaneRecs = 136, kWinTile = 4,
                kWinBlks = kLaneRecs / kWinTile;
 constexpr u32 kFull = 0xffffffffU;
 constexpr float kLog2E = 1.4426950408889634F, kFastScale = 0.04419417382415922F;
@@ -49,7 +49,7 @@ struct PackedInputs {
     const float* rotary;
 };
 struct PackedPart {
-    i32t row, head, split, splits;
+    i32t row, head, split, splits, heads;
 };
 struct FastScratch {
     i32t *indices, *lengths;
@@ -181,7 +181,7 @@ __device__ uint4 unpack_kv(const u8* rec, i32t grp, bool global) {
     return {p[0], p[1], p[2], p[3]};
 }
 __device__ float* partial_at(float* ws, PackedPart p) {
-    return ws + (((((as<i64t>(p.row) * p.splits) + p.split) * kHeads) + p.head) * kPartStride);
+    return ws + (((((as<i64t>(p.row) * p.splits) + p.split) * p.heads) + p.head) * kPartStride);
 }
 __device__ bool single_swa_prefill(QuerySpan s) {
     return s.attention_phase == attention_prefill && s.swa_end - s.swa_first <= kSplit;
@@ -234,18 +234,23 @@ __device__ void stage_kv(AttentionTile& tile, CacheView c, QuerySpan span, const
     }
     __syncthreads();
 }
+struct DraftAttnSpec {
+    i32t heads;
+    float scale;
+};
 __global__ void draft_window_kernel(const bf16* query, const float* sink, const QuerySpan* spans,
-                                    CacheView cache, bf16* output, float scale) {
+                                    CacheView cache, bf16* output, DraftAttnSpec spec) {
     __shared__ AttentionTile tile;
     const i32t row = as<i32t>(blockIdx.x);
     const i32t first_head = as<i32t>(blockIdx.y) * kTile;
-    const i64t off = ((as<i64t>(row) * kHeads) + first_head) * head_width;
+    const i64t off = ((as<i64t>(row) * spec.heads) + first_head) * head_width;
     const QuerySpan span = spans[row];
     Numerator acc[kValFrags]{};
     stage_query(tile, query + off, nullptr), __syncthreads();
     for (i32t first = 0; first < span.swa_end - span.swa_first; first += kTile)
-        stage_kv(tile, cache, span, nullptr, 0, first), score_tile(tile, scale), __syncthreads(),
-            normalize_tile(tile), __syncthreads(), accumulate_tile(tile, acc), __syncthreads();
+        stage_kv(tile, cache, span, nullptr, 0, first), score_tile(tile, spec.scale),
+            __syncthreads(), normalize_tile(tile), __syncthreads(), accumulate_tile(tile, acc),
+            __syncthreads();
     const i32t lane = as<i32t>(threadIdx.x) % kWarp;
     const i32t warp = as<i32t>(threadIdx.x) / kWarp;
     for (i32t half = 0; half < 2; ++half) {
@@ -291,10 +296,9 @@ __global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, 
     __shared__ AttentionTile tile;
     __shared__ float scores[kTile][kSplit];
     const PackedPart part{
-        as<i32t>(blockIdx.x),
-        as<i32t>(blockIdx.y) * kTile,
-        as<i32t>(blockIdx.z),
-        as<i32t>(gridDim.z),
+        as<i32t>(blockIdx.x), as<i32t>(blockIdx.y) * kTile,
+        as<i32t>(blockIdx.z), as<i32t>(gridDim.z),
+        plan.heads,
     };
     const i32t t = as<i32t>(threadIdx.x);
     const QuerySpan span = in.spans[part.row];
@@ -303,11 +307,16 @@ __global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, 
     const i32t end = min(begin + kSplit, top + span.swa_end - span.swa_first);
     if (begin >= end) {
         if (t < kTile)
-            partial_at(ws, {part.row, part.head + t, part.split, part.splits})[head_width + 1] =
-                0.0F;
+            partial_at(ws, {
+                               part.row,
+                               part.head + t,
+                               part.split,
+                               part.splits,
+                               part.heads,
+                           })[head_width + 1] = 0.0F;
         return;
     }
-    const i64t off = ((as<i64t>(part.row) * kHeads) + part.head) * head_width;
+    const i64t off = ((as<i64t>(part.row) * part.heads) + part.head) * head_width;
     const i32t* ids = top == 0 ? nullptr : in.selected + (as<i64t>(part.row) * plan.top_k);
     Numerator acc[kValFrags]{};
     const bool single = !Mixed && single_swa_prefill(span);
@@ -335,7 +344,7 @@ __global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, 
 #pragma unroll
     for (i32t half = 0; half < 2; ++half) {
         const i32t h = (lane / 4) + (half * 8);
-        auto* out = partial_at(ws, {part.row, part.head + h, part.split, part.splits});
+        auto* out = partial_at(ws, {part.row, part.head + h, part.split, part.splits, part.heads});
         if (t < 32 && lane % 4 == 0)
             out[head_width] = tile.maxima[h], out[head_width + 1] = tile.mass[h];
 #pragma unroll
@@ -349,14 +358,15 @@ __global__ void sparse_packed_kernel(PackedInputs in, SparseAttentionPlan plan, 
 __device__ float2 combine_splits(float* ws, float sink, PackedPart p, i32t col) {
     float m = sink;
     for (i32t s = 0; s < p.splits; ++s)
-        if (const auto* d = partial_at(ws, {p.row, p.head, s, p.splits}); d[head_width + 1] > 0.0F)
+        if (const auto* d = partial_at(ws, {p.row, p.head, s, p.splits, p.heads});
+            d[head_width + 1] > 0.0F)
             m = fmaxf(m, d[head_width]);
     if (m == -CUDART_INF_F)
         return {0.0F, 0.0F};
     float mass = expf(sink - m);
     float num = 0.0F;
     for (i32t s = 0; s < p.splits; ++s)
-        if (const auto* d = partial_at(ws, {p.row, p.head, s, p.splits});
+        if (const auto* d = partial_at(ws, {p.row, p.head, s, p.splits, p.heads});
             d[head_width + 1] > 0.0F) {
             const float ret = expf(d[head_width] - m);
             mass = fmaf(d[head_width + 1], ret, mass), num = fmaf(d[col], ret, num);
@@ -365,7 +375,7 @@ __device__ float2 combine_splits(float* ws, float sink, PackedPart p, i32t col) 
 }
 template <bool Mixed = false>
 __global__ void pack_packed_output(float* ws, const float* sink, PackedInputs in,
-                                   SparseAttentionOutput out, i32t splits) {
+                                   SparseAttentionOutput out, i32t splits, i32t heads) {
     constexpr i32t chunks = head_width / kQuant;
     const i32t row = as<i32t>(blockIdx.x);
     const i32t t = as<i32t>(threadIdx.x);
@@ -373,7 +383,7 @@ __global__ void pack_packed_output(float* ws, const float* sink, PackedInputs in
     const i32t grp = (as<i32t>(blockIdx.y) * kWarps) + (t / kWarp);
     const i32t head = ((grp / (kGroupHeads * chunks)) * kGroupHeads) + (grp % kGroupHeads);
     const i32t col = (((grp / kGroupHeads) % chunks) * kQuant) + lane;
-    const PackedPart part{row, head, 0, splits};
+    const PackedPart part{row, head, 0, splits, heads};
     const bool single = !Mixed && single_swa_prefill(in.spans[row]);
     float2 red{0.0F, 0.0F};
     if (single) {
@@ -396,7 +406,7 @@ __global__ void pack_packed_output(float* ws, const float* sink, PackedInputs in
     }
     const float maxv = shfl_red<true, kWarp>(fabsf(number));
     const u32 exp = ((__float_as_uint(fmaxf(maxv * red.y, 1.0e-4F) / 448.0F) - 1U) >> 23U) + 1U;
-    const i64t off = (as<i64t>(row) * kHeads * chunks) + grp;
+    const i64t off = (as<i64t>(row) * heads * chunks) + grp;
     out.values[(off * kQuant) + lane] = __nv_cvt_float_to_fp8(
         number * (red.y * __uint_as_float((254U - exp) << 23U)), __NV_SATFINITE, __NV_E4M3);
     if (lane == 0)
@@ -416,12 +426,12 @@ template <bool Mixed>
 cudaError_t run_packed(PackedInputs in, const float* sink, SparseAttentionOutput out,
                        SparseAttentionPlan plan, float* ws, i32t splits, cudaStream_t s) {
     sparse_packed_kernel<Mixed>
-        <<<dim3(plan.rows, kHeads / kTile, splits), kThreads, 0, s>>>(in, plan, ws);
+        <<<dim3(plan.rows, plan.heads / kTile, splits), kThreads, 0, s>>>(in, plan, ws);
     if (const auto st = cudaGetLastError(); st != cudaSuccess)
         return st;
     pack_packed_output<Mixed>
-        <<<dim3(plan.rows, kHeads * (head_width / kQuant) / kWarps), kThreads, 0, s>>>(ws, sink, in,
-                                                                                       out, splits);
+        <<<dim3(plan.rows, plan.heads * (head_width / kQuant) / kWarps), kThreads, 0, s>>>(
+            ws, sink, in, out, splits, plan.heads);
     return cudaGetLastError();
 }
 __device__ uintptr_t resolve_swa(CacheView c, QuerySpan s, int off) {
@@ -573,7 +583,7 @@ i32t compact_slots(i32t rows, i32t top_k) noexcept {
     return as<i32t>(std::bit_ceil(as<unsigned>(((rows * (top_k + kSwa) * 5) + 3) / 4)));
 }
 bool retained_ok(i32t r) noexcept {
-    return r > 0 && r <= 144;
+    return r > 0 && r <= 384;
 }
 __device__ void prep_ret_row(const RetainedBatch& b, RetScratch s, i32t blk) {
     const auto t = as<i32t>(threadIdx.x);
@@ -623,12 +633,12 @@ __global__ void prepare_retained(RetainedBatch b, RetScratch s) {
     if (t == 0)
         first_row = -1;
     __syncthreads();
-    if (t < rows) {
-        const auto s0 = b.spans[t];
+    for (i32t idx = t; idx < rows; idx += 256) {
+        const auto s0 = b.spans[idx];
         if (s0.attention_phase == attention_decode && s0.swa_ring_base == rbase &&
-            (t == 0 || b.spans[t - 1].attention_phase != attention_decode ||
-             b.spans[t - 1].swa_ring_base != rbase))
-            first_row = t;
+            (idx == 0 || b.spans[idx - 1].attention_phase != attention_decode ||
+             b.spans[idx - 1].swa_ring_base != rbase))
+            first_row = idx;
     }
     __syncthreads();
     constexpr i32t vpr = swa_row_bytes / sizeof(uint4);
@@ -657,12 +667,12 @@ cudaError_t sparse_attention(const void* q, const float* sk, const QuerySpan* sp
                              float sc, cudaStream_t s) {
     if (n == 0)
         return cudaSuccess;
-    if (n < 0 || h != kHeads || k != 0 || sel != nullptr || !(sc > 0.0F) || q == nullptr ||
-        sk == nullptr || sp == nullptr || out == nullptr || c.swa_ring == nullptr ||
+    if (n < 0 || (h != kHeads && h != kTile) || k != 0 || sel != nullptr || !(sc > 0.0F) ||
+        q == nullptr || sk == nullptr || sp == nullptr || out == nullptr || c.swa_ring == nullptr ||
         c.swa_chunk == nullptr)
         return cudaErrorInvalidValue;
-    draft_window_kernel<<<dim3(n, kHeads / kTile), kThreads, 0, s>>>(
-        static_cast<const bf16*>(q), sk, sp, c, static_cast<bf16*>(out), sc);
+    draft_window_kernel<<<dim3(n, h / kTile), kThreads, 0, s>>>(
+        static_cast<const bf16*>(q), sk, sp, c, static_cast<bf16*>(out), DraftAttnSpec{h, sc});
     return cudaGetLastError();
 }
 size_t sparse_attention_workspace(int32_t n, int32_t k) {
@@ -676,7 +686,10 @@ cudaError_t sparse_attention_mxfp8(const void* q, const float* sk, const QuerySp
     if (p.rows == 0)
         return cudaSuccess;
     const auto& c = p.cache;
-    if (sparse_attention_workspace(p.rows, p.top_k) == 0 || !(p.scale > 0.0F) || q == nullptr ||
+    if (p.heads == 0)
+        p.heads = kHeads;
+    if ((p.heads != kHeads && p.heads != kTile) ||
+        sparse_attention_workspace(p.rows, p.top_k) == 0 || !(p.scale > 0.0F) || q == nullptr ||
         sk == nullptr || sp == nullptr || rot == nullptr || out.values == nullptr ||
         out.scales == nullptr || ws == nullptr ||
         (c.swa_ring == nullptr && c.swa_chunk == nullptr) ||

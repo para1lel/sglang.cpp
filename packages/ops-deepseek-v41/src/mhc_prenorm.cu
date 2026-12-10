@@ -405,7 +405,7 @@ __global__ void
 }
 #undef SGLANG_RETAINED_CLUSTER
 bool ok_rows(int r) {
-    return r > 0 && r <= 256;
+    return r > 0 && r <= 384;
 }
 struct Maximum {
     float val;

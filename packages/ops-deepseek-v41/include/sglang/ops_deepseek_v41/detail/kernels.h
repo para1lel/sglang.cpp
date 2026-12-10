@@ -51,7 +51,7 @@ int32_t launch_shared_dense_gemm(SglangOpsDeepSeekGemmCacheV1* cache,
                                  const SglangOpsDeepSeekSharedGemmOpV1* op, cudaStream_t s,
                                  SglangErrorV1* err);
 cudaError_t launch_pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_t* out_v,
-                                   uint8_t* out_s, int32_t proj, int32_t shared);
+                                   uint8_t* out_s, int32_t proj, int32_t shared, int32_t inter);
 cudaError_t launch_stage_quantize(const void* input, const int32_t* ids, const float* weights,
                                   const SglangOpsDeepSeekRankArenaV1* arena,
                                   SglangOpsDeepSeekStageSliceV1 slice, cudaStream_t s);
@@ -63,10 +63,10 @@ cudaError_t launch_barrier_plan_gather(const SglangOpsDeepSeekPeerTableV1* peers
                                        SglangOpsDeepSeekBarrierSpecV1 bar,
                                        SglangOpsDeepSeekDispatchConfigV1 cfg, int32_t small_batch,
                                        cudaStream_t s);
-cudaError_t launch_swiglu_requant_routed(const SglangOpsDeepSeekRankArenaV1* arena,
-                                         int32_t small_batch, cudaStream_t s);
+cudaError_t launch_swiglu_requant_routed(const SglangOpsDeepSeekRankArenaV1* arena, int32_t inter,
+                                         cudaStream_t s, int32_t small_batch);
 cudaError_t launch_swiglu_requant_shared(const SglangOpsDeepSeekRankArenaV1* arena, int32_t rows,
-                                         int32_t dynamic_rows, cudaStream_t s);
+                                         int32_t inter, int32_t dynamic_rows, cudaStream_t s);
 cudaError_t launch_scatter_routed(const SglangOpsDeepSeekPeerTableV1* peers,
                                   const SglangOpsDeepSeekRankArenaV1* arena,
                                   SglangOpsDeepSeekScatterConfigV1 cfg, cudaStream_t s);

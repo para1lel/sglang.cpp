@@ -61,6 +61,7 @@ typedef struct SglangOpsDeepSeekVerificationRowV1 SglangOpsDeepSeekVerificationR
 typedef struct SglangOpsDeepSeekVerificationGeometryV1 SglangOpsDeepSeekVerificationGeometryV1;
 typedef struct SglangOpsDeepSeekDeviceVerificationV1 SglangOpsDeepSeekDeviceVerificationV1;
 typedef struct SglangOpsDeepSeekVisionBoundsV1 SglangOpsDeepSeekVisionBoundsV1;
+typedef struct SglangOpsDeepSeekVocabShardsV1 SglangOpsDeepSeekVocabShardsV1;
 typedef struct SglangOpsDeepSeekLinearV1 SglangOpsDeepSeekLinearV1;
 typedef struct SglangOpsDeepSeekElementwiseV1 SglangOpsDeepSeekElementwiseV1;
 typedef struct SglangOpsDeepSeekAttentionV1 SglangOpsDeepSeekAttentionV1;
@@ -76,7 +77,7 @@ typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_COLUMNS INT32_C(24)
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_ROW_U64 INT32_C(32)
 #define SGLANG_OPS_DEEPSEEK_DRAFT_BLOCK_SIZE INT32_C(5)
-#define SGLANG_OPS_DEEPSEEK_DRAFT_CTX_MAX_LANES INT32_C(24)
+#define SGLANG_OPS_DEEPSEEK_DRAFT_CTX_MAX_LANES INT32_C(64)
 struct SglangOpsDeepSeekGemmCacheV1;
 struct SglangOpsDeepSeekMatrixV1 {
     const void* data;
@@ -107,6 +108,7 @@ struct SglangOpsDeepSeekSparseAttentionPlanV1 {
     SglangOpsDeepSeekCacheViewV1 cache;
     int32_t rows;
     int32_t top_k;
+    int32_t heads;
     float scale;
 };
 struct SglangOpsDeepSeekSparseAttentionOutputV1 {
@@ -149,6 +151,7 @@ struct SglangOpsDeepSeekPrefillBatchV1 {
     int32_t kv_rows;
     SglangOpsDeepSeekCacheViewV1 source;
     int32_t physical_pages;
+    int32_t heads;
     float scale;
 };
 struct SglangOpsDeepSeekPairEmissionV1 {
@@ -347,6 +350,9 @@ struct SglangOpsDeepSeekDispatchConfigV1 {
     int32_t self;
     int32_t local_experts;
     int32_t top_k;
+    int32_t base_expert;
+    int32_t routed_inter;
+    int32_t local_only;
 };
 struct SglangOpsDeepSeekScatterConfigV1 {
     int32_t top_k;
@@ -355,7 +361,8 @@ struct SglangOpsDeepSeekScatterConfigV1 {
 struct SglangOpsDeepSeekCombineConfigV1 {
     int32_t out_offset;
     int32_t top_k;
-    int32_t total_experts;
+    int32_t expert_begin;
+    int32_t expert_end;
     int32_t dynamic_rows;
 };
 struct SglangOpsDeepSeekGateLaunchV1 {
@@ -453,6 +460,9 @@ struct SglangOpsDeepSeekVisionBoundsV1 {
     const void* nl;
     const void* end;
 };
+struct SglangOpsDeepSeekVocabShardsV1 {
+    const void* ptr[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+};
 struct SglangOpsDeepSeekLinearV1 {
     cudaError_t (*linear)(const void* in, SglangOpsDeepSeekMatrixV1 w, void* out, int32_t n,
                           uint8_t in_t, uint8_t out_t, cudaStream_t s);
@@ -508,6 +518,8 @@ struct SglangOpsDeepSeekElementwiseV1 {
                                   void* lat, int32_t n, float eps, cudaStream_t s);
     cudaError_t (*attention_rotary_rows)(const int32_t* p, const float* f, float* rot, int32_t n,
                                          cudaStream_t s);
+    cudaError_t (*gather_vocab_shards)(SglangOpsDeepSeekVocabShardsV1 shards, void* out,
+                                       int32_t rows, int32_t shard_bytes, cudaStream_t s);
 };
 struct SglangOpsDeepSeekAttentionV1 {
     uint64_t (*retained_sparse_workspace)(int32_t n);
@@ -603,7 +615,8 @@ struct SglangOpsDeepSeekMegaMoeV1 {
                                         const SglangOpsDeepSeekSharedGemmOpV1* op, cudaStream_t s,
                                         SglangErrorV1* err);
     cudaError_t (*launch_pack_projection)(const uint8_t* in_v, const uint8_t* in_s, uint8_t* out_v,
-                                          uint8_t* out_s, int32_t proj, int32_t shared);
+                                          uint8_t* out_s, int32_t proj, int32_t shared,
+                                          int32_t inter);
     cudaError_t (*launch_stage_quantize)(const void* input, const int32_t* ids,
                                          const float* weights,
                                          const SglangOpsDeepSeekRankArenaV1* arena,
@@ -618,9 +631,10 @@ struct SglangOpsDeepSeekMegaMoeV1 {
                                               SglangOpsDeepSeekDispatchConfigV1 cfg,
                                               int32_t small_batch, cudaStream_t s);
     cudaError_t (*launch_swiglu_requant_routed)(const SglangOpsDeepSeekRankArenaV1* arena,
-                                                int32_t small_batch, cudaStream_t s);
+                                                int32_t inter, int32_t small_batch, cudaStream_t s);
     cudaError_t (*launch_swiglu_requant_shared)(const SglangOpsDeepSeekRankArenaV1* arena,
-                                                int32_t rows, int32_t dynamic_rows, cudaStream_t s);
+                                                int32_t rows, int32_t inter, int32_t dynamic_rows,
+                                                cudaStream_t s);
     cudaError_t (*launch_scatter_routed)(const SglangOpsDeepSeekPeerTableV1* peers,
                                          const SglangOpsDeepSeekRankArenaV1* arena,
                                          SglangOpsDeepSeekScatterConfigV1 cfg, cudaStream_t s);

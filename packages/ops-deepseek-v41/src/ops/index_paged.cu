@@ -22,7 +22,7 @@ constexpr int32_t pk_stages = 6;
 constexpr int32_t pt_stages = 3;
 constexpr int32_t p_threads = 384;
 constexpr int32_t p_tmem_cols = 512;
-constexpr int32_t p_max_qblocks = 256;
+constexpr int32_t p_max_qblocks = 384;
 struct DeviceInfo {
     bool sm100;
     int32_t sms;

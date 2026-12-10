@@ -38,7 +38,7 @@ ds::CacheView to_cache(SglangOpsDeepSeekCacheViewV1 c) noexcept {
     return {c.swa_ring, c.swa_chunk, c.global, c.pages, c.page_rows};
 }
 ds::SparseAttentionPlan to_plan(SglangOpsDeepSeekSparseAttentionPlanV1 p) noexcept {
-    return {to_cache(p.cache), p.rows, p.top_k, p.scale};
+    return {to_cache(p.cache), p.rows, p.top_k, p.heads, p.scale};
 }
 ds::SparseAttentionOutput to_out(SglangOpsDeepSeekSparseAttentionOutputV1 o) noexcept {
     return {o.values, o.scales};
@@ -71,6 +71,7 @@ ds::PrefillBatch to_prefill_batch(SglangOpsDeepSeekPrefillBatchV1 b) noexcept {
         b.kv_rows,
         to_cache(b.source),
         b.physical_pages,
+        b.heads,
         b.scale,
     };
 }
@@ -179,6 +180,13 @@ cudaError_t w_index_select_bounded(const uint8_t* q, const void* w, SglangOpsDee
                                    float weight_scale, void* workspace, cudaStream_t s) {
     return ds::index_select_bounded(q, w, to_index_plan(pl), weight_scale, workspace, s);
 }
+cudaError_t w_gather_vocab_shards(SglangOpsDeepSeekVocabShardsV1 shards, void* out, int32_t rows,
+                                  int32_t shard_bytes, cudaStream_t s) {
+    ds::VocabShards sh{};
+    for (int i = 0; i < SGLANG_OPS_DEEPSEEK_DEP_RANKS; ++i)
+        sh.ptr[i] = shards.ptr[i];
+    return ds::gather_vocab_shards(sh, out, rows, shard_bytes, s);
+}
 cudaError_t w_mhc_mix(const void* res, const float* pr, const float* sc, const float* bs, float* c,
                       int32_t n, int32_t w, float ne, float me, int32_t it, cudaStream_t s,
                       int32_t prec) {
@@ -188,6 +196,10 @@ cudaError_t w_mhc_mix(const void* res, const float* pr, const float* sc, const f
 cudaError_t w_mhc_post(const void* in, const void* res, const float* c, void* out, int32_t n,
                        int32_t w, cudaStream_t s, int32_t solo) {
     return ds::mhc_post(in, res, c, out, n, w, s, solo != 0);
+}
+cudaError_t w_launch_swiglu_requant_routed(const SglangOpsDeepSeekRankArenaV1* arena, int32_t inter,
+                                           int32_t small_batch, cudaStream_t s) {
+    return launch_swiglu_requant_routed(arena, inter, s, small_batch);
 }
 constexpr SglangOpsDeepSeekV41V1 kOpsApi{
     .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V1,
@@ -220,6 +232,7 @@ constexpr SglangOpsDeepSeekV41V1 kOpsApi{
             .copy_cache_rows_layers = ds::copy_cache_rows_layers,
             .compress_pairs = w_compress_pairs,
             .attention_rotary_rows = ds::attention_rotary_rows,
+            .gather_vocab_shards = w_gather_vocab_shards,
         },
     .attention =
         {
@@ -277,7 +290,7 @@ constexpr SglangOpsDeepSeekV41V1 kOpsApi{
             .launch_stage_quantize = launch_stage_quantize,
             .launch_p2p_barrier = launch_p2p_barrier,
             .launch_barrier_plan_gather = launch_barrier_plan_gather,
-            .launch_swiglu_requant_routed = launch_swiglu_requant_routed,
+            .launch_swiglu_requant_routed = w_launch_swiglu_requant_routed,
             .launch_swiglu_requant_shared = launch_swiglu_requant_shared,
             .launch_scatter_routed = launch_scatter_routed,
             .launch_combine_reduce = launch_combine_reduce,

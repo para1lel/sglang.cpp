@@ -678,7 +678,7 @@ bool compact_plan(const IndexPlan& p, float sc) {
         int d = 0;
         return cudaDriverGetVersion(&d) == cudaSuccess && d >= 13000;
     }();
-    if (!ok || p.rows < 6 || p.rows > 144 || p.heads != kHeads || p.top_k != 512 ||
+    if (!ok || p.rows < 6 || p.rows > 384 || p.heads != kHeads || p.top_k != 512 ||
         p.candidates != nullptr || p.physical_map_offset >= 0 || p.paged64_keys == 0 ||
         p.physical_page_count <= 0 || p.keys == nullptr || p.pages == nullptr || sc != 1.0F / 64.0F)
         return false;
@@ -734,7 +734,7 @@ cudaError_t select_index(const uint8_t* q, const void* w, IndexPlan p, float sc,
         return detail::launch_restricted_index(q, w, p, stream);
     const bool pg_prefill =
         p.physical_map_offset >= 0 && p.rows >= 32 && p.rows <= 2048 && p.score_stride >= 4096;
-    const bool pg_decode = p.physical_map_offset < 0 && p.rows <= 256 && p.score_stride >= 4096;
+    const bool pg_decode = p.physical_map_offset < 0 && p.rows <= 384 && p.score_stride >= 4096;
     if (pg_ok && p.candidates == nullptr && (pg_prefill || pg_decode) &&
         detail::paged_index_score_supported()) {
         if (const auto s = detail::launch_paged_index_score(q, w, p, sc, stream); s != cudaSuccess)

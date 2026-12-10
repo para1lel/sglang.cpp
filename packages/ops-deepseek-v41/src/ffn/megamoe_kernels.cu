@@ -13,8 +13,7 @@ using DispatchConfig = SglangOpsDeepSeekDispatchConfigV1;
 using CombineConfig = SglangOpsDeepSeekCombineConfigV1;
 constexpr int kProjUp = 1;
 constexpr int kProjDown = 2;
-constexpr int intermediate = 2304;
-constexpr int max_local_experts = 384 / dep_ranks;
+constexpr int max_local_experts = 384;
 constexpr int scale_width = 32;
 constexpr int scale_rows = 128;
 constexpr int scale_tile_cols = 4;
@@ -22,7 +21,6 @@ constexpr int dispatch_smem_cap = 4096;
 constexpr float swiglu_limit = 10.0F;
 constexpr unsigned persistent_blocks = 592;
 constexpr unsigned gather_threads = 320;
-constexpr unsigned swiglu_threads = 288;
 struct RequantDest {
     uint8_t* fp8;
     uint8_t* sf;
@@ -52,11 +50,11 @@ __device__ __forceinline__ float swiglu_val(float2 p) {
     return (g / (1.0F + __expf(-g))) * u;
 }
 __global__ void pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_t* out_v,
-                                uint8_t* out_s, int32_t proj, bool shared) {
+                                uint8_t* out_s, int32_t proj, bool shared, int32_t inter) {
     const int src_row = static_cast<int>(blockIdx.x);
     const bool down = proj == kProjDown;
-    const int cols = down ? intermediate : hidden_width;
-    const int row = down ? src_row : (src_row + (proj == kProjUp ? intermediate : 0));
+    const int cols = down ? inter : hidden_width;
+    const int row = down ? src_row : (src_row + (proj == kProjUp ? inter : 0));
     const int bytes = shared ? cols : cols / 2;
     for (int c = static_cast<int>(threadIdx.x); c < bytes; c += static_cast<int>(blockDim.x))
         out_v[(static_cast<size_t>(row) * bytes) + c] =
@@ -204,10 +202,12 @@ __device__ void assign_route(RouteSlot s, const DispatchConfig& cfg, ScanOut out
         };
     }
 }
-__device__ void scan_experts(int tid, int local_experts, const uint32_t* counts, ScanOut out,
-                             const RankArena& arena) {
-    __shared__ uint32_t warp_tok[3];
-    __shared__ uint32_t warp_sf[3];
+__device__ void scan_experts(int tid, const DispatchConfig& cfg, const uint32_t* counts,
+                             ScanOut out, const RankArena& arena) {
+    const int local_experts = cfg.local_experts;
+    const int routed_inter = cfg.routed_inter;
+    __shared__ uint32_t warp_tok[12];
+    __shared__ uint32_t warp_sf[12];
     const uint32_t c = tid < local_experts ? counts[tid] : 0U;
     const uint32_t s = (c + scale_rows - 1) / scale_rows;
     uint32_t t_inc = c;
@@ -229,10 +229,8 @@ __device__ void scan_experts(int tid, int local_experts, const uint32_t* counts,
         const int warp = tid / 32;
         uint32_t t_pre = 0;
         uint32_t s_pre = 0;
-        if (warp >= 1)
-            t_pre += warp_tok[0], s_pre += warp_sf[0];
-        if (warp >= 2)
-            t_pre += warp_tok[1], s_pre += warp_sf[1];
+        for (int w = 0; w < warp; ++w)
+            t_pre += warp_tok[w], s_pre += warp_sf[w];
         const uint32_t tok = t_pre + t_inc - c;
         const uint32_t sf = s_pre + s_inc - s;
         out.offsets[tid] = tok;
@@ -244,10 +242,10 @@ __device__ void scan_experts(int tid, int local_experts, const uint32_t* counts,
         arena.ptr_sfb_l1[tid] = arena.grouped_x_sf + (static_cast<size_t>(sf) * scale_rows *
                                                       (hidden_width / scale_width));
         arena.ptr_d_l1[tid] = static_cast<__nv_bfloat16*>(arena.grouped_l1_out) +
-                              (static_cast<size_t>(tok) * 2 * intermediate);
-        arena.ptr_b_l2[tid] = arena.grouped_act_fp8 + (static_cast<size_t>(tok) * intermediate);
+                              (static_cast<size_t>(tok) * 2 * routed_inter);
+        arena.ptr_b_l2[tid] = arena.grouped_act_fp8 + (static_cast<size_t>(tok) * routed_inter);
         arena.ptr_sfb_l2[tid] = arena.grouped_act_sf + (static_cast<size_t>(sf) * scale_rows *
-                                                        (intermediate / scale_width));
+                                                        (routed_inter / scale_width));
         arena.ptr_d_l2[tid] = static_cast<__nv_bfloat16*>(arena.grouped_l2_out) +
                               (static_cast<size_t>(tok) * hidden_width);
         if (tid == local_experts - 1) {
@@ -316,11 +314,34 @@ __global__ void barrier_plan_routed_dispatch(PeerTable peers, RankArena arena, B
     __shared__ int rank_off[dep_ranks + 1];
     __shared__ int32_t smem_ids[dispatch_smem_cap];
     const int tid = static_cast<int>(threadIdx.x);
-    run_p2p_barrier(peers, cfg.self, arena.local_epoch, arena.staged_rows,
-                    bar.publish_req_rows != 0 ? arena.req_rows : nullptr, bar.static_rows, ep);
+    if (cfg.local_only == 0)
+        run_p2p_barrier(peers, cfg.self, arena.local_epoch, arena.staged_rows,
+                        bar.publish_req_rows != 0 ? arena.req_rows : nullptr, bar.static_rows, ep);
     if (tid < cfg.local_experts)
         counts[tid] = 0;
     __syncthreads();
+    if (cfg.local_only != 0) {
+        if (tid == 0) {
+            const int rows = bar.static_rows >= 0 ? bar.static_rows : *arena.req_rows;
+            rank_n[0] = rows * cfg.top_k;
+            rank_off[0] = 0;
+            rank_off[dep_ranks] = rank_n[0];
+        }
+        __syncthreads();
+        const bool use_cache = rank_off[dep_ranks] <= dispatch_smem_cap;
+        const RankRange rr{
+            cfg.self, tid, static_cast<int>(blockDim.x), rank_n[0], 0, cfg.base_expert, use_cache,
+        };
+        const ScanOut out{offsets, sf_offs, cursors};
+        count_rank_routes(peers, rr, cfg.local_experts, smem_ids, counts);
+        __syncthreads();
+        scan_experts(tid, cfg, counts, out, arena);
+        __syncthreads();
+        assign_rank_routes(peers, rr, cfg, smem_ids, out, arena.slot_meta);
+        __syncthreads();
+        pdl_trigger();
+        return;
+    }
     if (tid < dep_ranks)
         rank_n[tid] = (*peers.staged_rows[tid]) * cfg.top_k;
     __syncthreads();
@@ -331,16 +352,15 @@ __global__ void barrier_plan_routed_dispatch(PeerTable peers, RankArena arena, B
         rank_off[dep_ranks] = sum;
     }
     __syncthreads();
-    const int base_expert = cfg.self * cfg.local_experts;
     const bool use_cache = rank_off[dep_ranks] <= dispatch_smem_cap;
     const int stride = static_cast<int>(blockDim.x) / dep_ranks;
     const int pr = tid / stride;
     const int ltid = tid % stride;
-    const RankRange rr{pr, ltid, stride, rank_n[pr], rank_off[pr], base_expert, use_cache};
+    const RankRange rr{pr, ltid, stride, rank_n[pr], rank_off[pr], cfg.base_expert, use_cache};
     const ScanOut out{offsets, sf_offs, cursors};
     count_rank_routes(peers, rr, cfg.local_experts, smem_ids, counts);
     __syncthreads();
-    scan_experts(tid, cfg.local_experts, counts, out, arena);
+    scan_experts(tid, cfg, counts, out, arena);
     __syncthreads();
     assign_rank_routes(peers, rr, cfg, smem_ids, out, arena.slot_meta);
     __syncthreads();
@@ -372,13 +392,13 @@ __global__ void gather_dispatched_tokens(PeerTable peers, RankArena arena) {
     }
     pdl_trigger();
 }
-__device__ void swiglu_requant_row(const __nv_bfloat16* l1_row, RequantDest dst) {
-    constexpr int s_cols = intermediate / scale_width;
+__device__ void swiglu_requant_row(const __nv_bfloat16* l1_row, RequantDest dst, int inter) {
+    const int s_cols = inter / scale_width;
     const int blk = static_cast<int>(threadIdx.x / 4);
     const int sub = static_cast<int>(threadIdx.x % 4);
     const unsigned mask = 0xfU << (threadIdx.x & 28U);
     const auto* gate_v = reinterpret_cast<const uint4*>(l1_row);
-    const auto* up_v = reinterpret_cast<const uint4*>(l1_row + intermediate);
+    const auto* up_v = reinterpret_cast<const uint4*>(l1_row + inter);
     auto* out64 = reinterpret_cast<uint2*>(dst.fp8);
     const int vec = (blk * 4) + sub;
     const uint4 gv = gate_v[vec];
@@ -413,26 +433,30 @@ __device__ void swiglu_requant_row(const __nv_bfloat16* l1_row, RequantDest dst)
     if (sub == 0)
         dst.sf[scale_offset(dst.row, blk, s_cols)] = static_cast<uint8_t>(exp);
 }
-__global__ void swiglu_requant_routed(RankArena arena) {
+__global__ void swiglu_requant_routed(RankArena arena, int inter) {
     pdl_wait();
     const uint32_t total = *arena.total_assigned;
-    constexpr size_t s_cols = intermediate / scale_width;
+    const auto s_cols = static_cast<size_t>(inter / scale_width);
     for (uint32_t slot = blockIdx.x; slot < total; slot += gridDim.x) {
         const SlotMeta m = arena.slot_meta[slot];
         const __nv_bfloat16* l1 = static_cast<const __nv_bfloat16*>(arena.grouped_l1_out) +
-                                  (static_cast<size_t>(slot) * 2 * intermediate);
-        uint8_t* fp8 = arena.grouped_act_fp8 + (static_cast<size_t>(slot) * intermediate);
+                                  (static_cast<size_t>(slot) * 2 * inter);
+        uint8_t* fp8 = arena.grouped_act_fp8 + (static_cast<size_t>(slot) * inter);
         uint8_t* sf =
             arena.grouped_act_sf + (static_cast<size_t>(m.sf_blk_off) * scale_rows * s_cols);
-        swiglu_requant_row(l1, {fp8, sf, m.local_row});
+        swiglu_requant_row(l1, {fp8, sf, m.local_row}, inter);
     }
     pdl_trigger();
 }
-__global__ void swiglu_requant_shared(RankArena arena, int rows, bool dynamic_rows) {
+struct SharedSwigluArgs {
+    int rows, inter;
+    bool dynamic_rows;
+};
+__global__ void swiglu_requant_shared(RankArena arena, SharedSwigluArgs args) {
     const size_t row = blockIdx.x;
-    constexpr int s_cols = intermediate / scale_width;
+    const int s_cols = args.inter / scale_width;
     pdl_wait();
-    const int actual = dynamic_rows ? *arena.req_rows : rows;
+    const int actual = args.dynamic_rows ? *arena.req_rows : args.rows;
     if (row >= static_cast<size_t>(actual)) {
         if (threadIdx.x < static_cast<unsigned>(s_cols))
             arena.shared_act_sf[scale_offset(row, threadIdx.x, s_cols)] = 0;
@@ -440,9 +464,9 @@ __global__ void swiglu_requant_shared(RankArena arena, int rows, bool dynamic_ro
         return;
     }
     const __nv_bfloat16* l1 =
-        static_cast<const __nv_bfloat16*>(arena.shared_l1_out) + (row * 2 * intermediate);
-    uint8_t* fp8 = arena.shared_act_fp8 + (row * intermediate);
-    swiglu_requant_row(l1, {fp8, arena.shared_act_sf, row});
+        static_cast<const __nv_bfloat16*>(arena.shared_l1_out) + (row * 2 * args.inter);
+    uint8_t* fp8 = arena.shared_act_fp8 + (row * args.inter);
+    swiglu_requant_row(l1, {fp8, arena.shared_act_sf, row}, args.inter);
     pdl_trigger();
 }
 __global__ void scatter_routed_p2p(PeerTable peers, RankArena arena, int top_k) {
@@ -485,7 +509,7 @@ __global__ void combine_reduce(RankArena arena, uint4* out, CombineConfig cfg) {
     const size_t route_base = row * cfg.top_k;
     for (int k = 0; k < cfg.top_k; ++k) {
         const int ex = arena.peer_topk_idx[route_base + k];
-        if (ex >= 0 && ex < cfg.total_experts) {
+        if (ex >= cfg.expert_begin && ex < cfg.expert_end) {
             const float w = arena.peer_topk_w[route_base + k];
             const uint4 cv = comb[((route_base + k) * vec_cols) + vcol];
             const uint32_t words[4]{cv.x, cv.y, cv.z, cv.w};
@@ -507,10 +531,10 @@ __global__ void combine_reduce(RankArena arena, uint4* out, CombineConfig cfg) {
 }
 }
 cudaError_t launch_pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_t* out_v,
-                                   uint8_t* out_s, int32_t proj, int32_t shared) {
+                                   uint8_t* out_s, int32_t proj, int32_t shared, int32_t inter) {
     const bool down = proj == kProjDown;
-    pack_projection<<<down ? hidden_width : intermediate, 128>>>(in_v, in_s, out_v, out_s, proj,
-                                                                 shared != 0);
+    pack_projection<<<down ? hidden_width : inter, 128>>>(in_v, in_s, out_v, out_s, proj,
+                                                          shared != 0, inter);
     return cudaGetLastError();
 }
 cudaError_t launch_stage_quantize(const void* input, const int32_t* ids, const float* weights,
@@ -543,20 +567,21 @@ cudaError_t launch_barrier_plan_gather(const PeerTable* peers, const RankArena* 
     return launch_pdl(gather_dispatched_tokens, dim3(persistent_blocks), dim3(gather_threads),
                       stream, *peers, *arena);
 }
-cudaError_t launch_swiglu_requant_routed(const RankArena* arena, int32_t small_batch,
-                                         cudaStream_t stream) {
+cudaError_t launch_swiglu_requant_routed(const RankArena* arena, int32_t inter, cudaStream_t stream,
+                                         int32_t small_batch) {
     static_cast<void>(small_batch);
-    if (arena == nullptr)
+    if (arena == nullptr || inter <= 0 || inter % 32 != 0)
         return cudaErrorInvalidValue;
-    return launch_pdl(swiglu_requant_routed, dim3(persistent_blocks), dim3(swiglu_threads), stream,
-                      *arena);
+    return launch_pdl(swiglu_requant_routed, dim3(persistent_blocks),
+                      dim3(static_cast<unsigned>(inter / 8)), stream, *arena, inter);
 }
-cudaError_t launch_swiglu_requant_shared(const RankArena* arena, int32_t rows, int32_t dynamic_rows,
-                                         cudaStream_t stream) {
-    if (arena == nullptr)
+cudaError_t launch_swiglu_requant_shared(const RankArena* arena, int32_t rows, int32_t inter,
+                                         int32_t dynamic_rows, cudaStream_t stream) {
+    if (arena == nullptr || inter <= 0 || inter % 32 != 0)
         return cudaErrorInvalidValue;
     return launch_pdl(swiglu_requant_shared, dim3(static_cast<unsigned>(padded_rows(rows))),
-                      dim3(swiglu_threads), stream, *arena, rows, dynamic_rows != 0);
+                      dim3(static_cast<unsigned>(inter / 8)), stream, *arena,
+                      SharedSwigluArgs{rows, inter, dynamic_rows != 0});
 }
 cudaError_t launch_scatter_routed(const PeerTable* peers, const RankArena* arena,
                                   SglangOpsDeepSeekScatterConfigV1 cfg, cudaStream_t stream) {

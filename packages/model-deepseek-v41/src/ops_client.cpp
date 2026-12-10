@@ -55,7 +55,7 @@ SglangOpsDeepSeekCacheViewV1 to_abi(CacheView c) noexcept {
     return {c.swa_ring, c.swa_chunk, c.global, c.pages, c.page_rows};
 }
 SglangOpsDeepSeekSparseAttentionPlanV1 to_abi(SparseAttentionPlan p) noexcept {
-    return {to_abi(p.cache), p.rows, p.top_k, p.scale};
+    return {to_abi(p.cache), p.rows, p.top_k, p.heads, p.scale};
 }
 SglangOpsDeepSeekSparseAttentionOutputV1 to_abi(SparseAttentionOutput o) noexcept {
     return {o.values, o.scales};
@@ -76,7 +76,8 @@ SglangOpsDeepSeekPrefillBatchV1 to_abi(PrefillBatch b) noexcept {
     return {
         b.query,        b.sink,           to_abi(b.spans),  b.selected,       b.rotary,
         b.kv,           to_abi(b.output), b.rows,           b.top_k,          b.global_rows,
-        b.window_first, b.kv_rows,        to_abi(b.source), b.physical_pages, b.scale,
+        b.window_first, b.kv_rows,        to_abi(b.source), b.physical_pages, b.heads,
+        b.scale,
     };
 }
 SglangOpsDeepSeekIndexPlanV1 to_abi(IndexPlan p) noexcept {
@@ -301,6 +302,13 @@ cudaError_t attention_rotary_rows(const int32_t* p, const float* f, float* rot, 
                                   cudaStream_t s) {
     return ops().elementwise.attention_rotary_rows(p, f, rot, n, s);
 }
+cudaError_t gather_vocab_shards(VocabShards shards, void* out, int32_t rows, int32_t shard_bytes,
+                                cudaStream_t s) {
+    SglangOpsDeepSeekVocabShardsV1 sh{};
+    for (int i = 0; i < dep_ranks; ++i)
+        sh.ptr[i] = shards.ptr[i];
+    return ops().elementwise.gather_vocab_shards(sh, out, rows, shard_bytes, s);
+}
 uint64_t retained_sparse_workspace(int32_t n) {
     return ops().attention.retained_sparse_workspace(n);
 }
@@ -507,9 +515,9 @@ void launch_shared_dense_gemm(GemmCache& cache, const SharedGemmOp& op, cudaStre
         throw_abi_err(err, "MegaMoE shared GEMM failed");
 }
 void launch_pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_t* out_v,
-                            uint8_t* out_s, ExpertProjection proj, bool shared) {
-    check_cuda(ops().megamoe.launch_pack_projection(in_v, in_s, out_v, out_s,
-                                                    static_cast<int32_t>(proj), shared ? 1 : 0));
+                            uint8_t* out_s, ExpertProjection proj, bool shared, int inter) {
+    check_cuda(ops().megamoe.launch_pack_projection(
+        in_v, in_s, out_v, out_s, static_cast<int32_t>(proj), shared ? 1 : 0, inter));
 }
 void launch_stage_quantize(const void* input, const int32_t* ids, const float* weights,
                            const RankArena& arena, StageSlice slice, cudaStream_t stream) {
@@ -531,17 +539,22 @@ void launch_barrier_plan_gather(const PeerTable& peers, const RankArena& arena, 
     const auto p = to_abi(peers);
     const auto a = to_abi(arena);
     const SglangOpsDeepSeekBarrierSpecV1 b{bar.publish_req_rows ? 1 : 0, bar.static_rows};
-    const SglangOpsDeepSeekDispatchConfigV1 c{cfg.self, cfg.local_experts, cfg.top_k};
+    const SglangOpsDeepSeekDispatchConfigV1 c{
+        cfg.self,        cfg.local_experts, cfg.top_k,
+        cfg.base_expert, cfg.routed_inter,  cfg.local_only ? 1 : 0,
+    };
     check_cuda(ops().megamoe.launch_barrier_plan_gather(&p, &a, b, c, small_batch ? 1 : 0, stream));
 }
-void launch_swiglu_requant_routed(const RankArena& arena, bool small_batch, cudaStream_t stream) {
-    const auto a = to_abi(arena);
-    check_cuda(ops().megamoe.launch_swiglu_requant_routed(&a, small_batch ? 1 : 0, stream));
-}
-void launch_swiglu_requant_shared(const RankArena& arena, int rows, bool dynamic_rows,
+void launch_swiglu_requant_routed(const RankArena& arena, int inter, bool small_batch,
                                   cudaStream_t stream) {
     const auto a = to_abi(arena);
-    check_cuda(ops().megamoe.launch_swiglu_requant_shared(&a, rows, dynamic_rows ? 1 : 0, stream));
+    check_cuda(ops().megamoe.launch_swiglu_requant_routed(&a, inter, small_batch ? 1 : 0, stream));
+}
+void launch_swiglu_requant_shared(const RankArena& arena, int rows, int inter, bool dynamic_rows,
+                                  cudaStream_t stream) {
+    const auto a = to_abi(arena);
+    check_cuda(
+        ops().megamoe.launch_swiglu_requant_shared(&a, rows, inter, dynamic_rows ? 1 : 0, stream));
 }
 void launch_scatter_routed(const PeerTable& peers, const RankArena& arena, int top_k,
                            bool small_batch, cudaStream_t stream) {
@@ -554,10 +567,7 @@ void launch_combine_reduce(const RankArena& arena, void* out, int rows, CombineC
                            cudaStream_t stream) {
     const auto a = to_abi(arena);
     const SglangOpsDeepSeekCombineConfigV1 c{
-        cfg.out_offset,
-        cfg.top_k,
-        cfg.total_experts,
-        cfg.dynamic_rows ? 1 : 0,
+        cfg.out_offset, cfg.top_k, cfg.expert_begin, cfg.expert_end, cfg.dynamic_rows ? 1 : 0,
     };
     check_cuda(ops().megamoe.launch_combine_reduce(&a, out, rows, c, stream));
 }

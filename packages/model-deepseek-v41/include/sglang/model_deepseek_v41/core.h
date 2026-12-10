@@ -101,13 +101,46 @@ struct RankWeights {
     std::map<std::string, Matrix, std::less<>> tensors_;
     std::shared_ptr<WeightStorage> storage_;
 };
+struct ParallelConfig {
+    int32_t tp = 1, dp = dep_ranks, ep = dep_ranks;
+};
+struct TpShardKey {
+    int32_t layer, rank;
+};
+int32_t tp_layer_inter(TpShardKey key) noexcept;
+int32_t tp_layer_inter_offset(TpShardKey key) noexcept;
+struct PinnedAlloc {
+    int dev;
+    size_t bytes;
+};
+struct PinnedStaging {
+    PinnedStaging();
+    ~PinnedStaging();
+    PinnedStaging(const PinnedStaging&) = delete;
+    PinnedStaging& operator=(const PinnedStaging&) = delete;
+    PinnedStaging(PinnedStaging&& other) noexcept;
+    PinnedStaging& operator=(PinnedStaging&& other) noexcept;
+    uint8_t* acquire(PinnedAlloc req);
+    void record(int dev, cudaStream_t s);
+    struct Slot {
+        void* ptr = nullptr;
+        size_t cap = 0;
+        cudaEvent_t done = nullptr;
+        int dev = -1;
+        bool busy = false;
+    };
+    std::array<Slot, 2> slots{};
+    unsigned cur = 0;
+};
 struct Checkpoint {
     Checkpoint(const std::filesystem::path& dir, const std::array<int, dep_ranks>& devs, bool draft,
-               SglangCapabilityV1 exec, double util);
+               SglangCapabilityV1 exec, double util, ParallelConfig parallel);
     const RankWeights& rank(size_t r) const;
     const std::string& identity() const noexcept;
+    ParallelConfig parallel() const noexcept;
     std::array<RankWeights, dep_ranks> ranks_;
     std::string identity_;
+    ParallelConfig parallel_{};
 };
 struct DecodeGraph {
     DecodeGraph(int d, cudaStream_t s);
@@ -182,20 +215,23 @@ void enable_mega_moe_peers(const std::array<int, dep_ranks>& devices);
 enum class ExpertProjection { gate, up, down };
 enum class MegaMoePass { target, draft };
 struct MegaMoeWeights {
-    MegaMoeWeights(int d, int local_experts);
+    MegaMoeWeights(int d, int local_experts, int routed_inter = 2304, int shared_inter = 2304);
     size_t bytes() const noexcept;
     int experts() const noexcept;
+    int routed_inter() const noexcept;
+    int shared_inter() const noexcept;
     void upload(DeviceBuffer& staging, int exp, ExpertProjection p, std::string_view v,
                 std::string_view s);
     const DeviceBuffer& data(bool shared) const noexcept;
     bool complete() const noexcept;
-    int device_, experts_;
+    int device_, experts_, routed_inter_, shared_inter_;
     DeviceBuffer routed_, shared_;
-    std::bitset<size_t{3} * ((384 / dep_ranks) + 1)> uploaded_;
+    std::bitset<size_t{3} * (384 + 1)> uploaded_;
 };
 struct MegaMoeWorkspace {
     MegaMoeWorkspace(const std::array<int, dep_ranks>& devices,
-                     const std::array<cudaStream_t, dep_ranks>& st, bool draft);
+                     const std::array<cudaStream_t, dep_ranks>& st, bool draft,
+                     ParallelConfig parallel);
     ~MegaMoeWorkspace();
     MegaMoeWorkspace(const MegaMoeWorkspace&) = delete;
     MegaMoeWorkspace& operator=(const MegaMoeWorkspace&) = delete;
@@ -267,7 +303,7 @@ struct DraftContextEntry {
     int32_t lane, first, count, offset;
 };
 struct DraftContextBatch {
-    DraftContextEntry items[24];
+    DraftContextEntry items[64];
     int32_t lanes, total_rows;
 };
 struct DraftRequest {
@@ -317,7 +353,10 @@ cudaError_t draft_context_inputs_batch(const DraftContextBatch& b, void* context
                                        int64_t* sl, cudaStream_t s);
 cudaError_t draft_verify_device(const DeviceVerification& w, int32_t count, cudaStream_t s);
 struct DraftPlacement {
-    int32_t rank = 0, device = 0, lanes = 0;
+    int32_t rank = 0, device = 0, lanes = 0, tp_size = 1;
+    const SglangGpuRuntimeV2* gpu = nullptr;
+    void* gpu_ctx = nullptr;
+    SglangGpuCommGroupV2* group = nullptr;
 };
 struct DraftPosition {
     int32_t lane = 0, pos = 0;

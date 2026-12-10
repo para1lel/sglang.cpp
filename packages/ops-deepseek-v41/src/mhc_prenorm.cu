@@ -1,5 +1,4 @@
-#include "sglang/model_deepseek_v41/core.h"
-#include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops_deepseek_v41/detail/kernels.h"
 #include <atomic>
 #include <cooperative_groups.h>
 #include <cub/block/block_reduce.cuh>
@@ -7,12 +6,26 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <math_constants.h>
-#include <stdexcept>
-#include <string>
-namespace sglang::deepseek_v41 {
+namespace sglang::ops_deepseek_v41 {
 namespace {
+using namespace sglang::deepseek_v41;
 using bf16 = __nv_bfloat16;
 using bf162 = __nv_bfloat162;
+using OrdinarySampling = SglangOpsDeepSeekOrdinarySamplingV1;
+using EngramHashLayout = SglangOpsDeepSeekEngramHashLayoutV1;
+using EngramPackedRow = SglangOpsDeepSeekEngramPackedRowV1;
+using EngramOffsets = SglangOpsDeepSeekEngramOffsetsV1;
+using EngramRoutes = SglangOpsDeepSeekEngramRoutesV1;
+using EngramPeerTables = SglangOpsDeepSeekEngramPeerTablesV1;
+using AbiMatrix = SglangOpsDeepSeekMatrixV1;
+struct MhcPrenormBatch {
+    const void* residual;
+    const float* previous;
+    float* current;
+    void* input;
+    int rows;
+};
+constexpr int engram_heads = 8, ordinary_sample_host = -2;
 namespace cg = cooperative_groups;
 template <class T, class U> __host__ __device__ constexpr T as(U x) noexcept {
     return static_cast<T>(x);
@@ -454,7 +467,7 @@ __global__ void calc_weights(OrdinarySampling b) {
     const int lane = as<int>(blockIdx.y);
     const int tile = as<int>(blockIdx.x);
     const int tid = as<int>(threadIdx.x);
-    if (b.inputs[lane].greedy)
+    if (b.inputs[lane].greedy != 0)
         return;
     auto* tiles = row_tiles(b, lane);
     __shared__ union {
@@ -487,7 +500,7 @@ __global__ void calc_masses(OrdinarySampling b) {
     const int lane = as<int>(blockIdx.y);
     const int tile = as<int>(blockIdx.x);
     const int tid = as<int>(threadIdx.x);
-    if (b.inputs[lane].greedy)
+    if (b.inputs[lane].greedy != 0)
         return;
     auto* tiles = row_tiles(b, lane);
     __shared__ MassRed::TempStorage s;
@@ -539,7 +552,7 @@ __global__ void select_token(OrdinarySampling b) {
         MassScan::TempStorage sc;
         TokRed::TempStorage r;
     } tmp;
-    if (b.inputs[lane].greedy) {
+    if (b.inputs[lane].greedy != 0) {
         const auto mx = MaxRed(tmp.m).Reduce(tile_max(tiles, tid), ReadMax{});
         if (tid == 0)
             b.tokens[lane] = isfinite(mx.val) && !isnan(score(logits(b, lane), 0)) ? mx.tok : -1;
@@ -617,7 +630,7 @@ __global__ void pack_requests(const int32_t* hist, const uint32_t* tmap, unsigne
                        as<unsigned>(__popc(same & ((1U << lane) - 1U)));
     routes.requests[route] = lrow, routes.rows[out] = route;
 }
-__global__ void pack_responses(const uint32_t* reqs, Matrix shard, EngramPackedRow* res,
+__global__ void pack_responses(const uint32_t* reqs, AbiMatrix shard, EngramPackedRow* res,
                                unsigned cnt) {
     const unsigned idx = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
     const unsigned lane = threadIdx.x % kWarp;
@@ -628,7 +641,7 @@ __global__ void pack_responses(const uint32_t* reqs, Matrix shard, EngramPackedR
     if (lane == 0)
         res[idx].scales = reinterpret_cast<const uint64_t*>(shard.scales)[row];
 }
-__global__ void unpack(const uint32_t* routes, unsigned stride, EngramOffsets offs, Matrix shard,
+__global__ void unpack(const uint32_t* routes, unsigned stride, EngramOffsets offs, AbiMatrix shard,
                        const EngramPackedRow* res, uint4* out, unsigned cnt) {
     const unsigned idx = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
     const unsigned lane = threadIdx.x % kWarp;
@@ -845,93 +858,64 @@ __global__ void gate(uint4* res, GateIn in, const uint16_t* imask) {
     }
 }
 }
-bool mhc_shifted_post(const MhcWeights& w, const MhcPrenormBatch& b, const void* br, void* post) {
-    if (!ok_rows(b.rows) || w.packed == nullptr)
-        return false;
-    const ShiftedW sw{w.scale, w.base, w.norm, as<const uint4*>(w.packed)};
-    if (b.rows <= 96)
-        retained_shifted<true, 1>
-            <<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, b.stream>>>(
-                b, sw, as<const bf16*>(br), as<bf16*>(post));
-    else
-        retained_shifted<true, 2>
-            <<<dim3(kSlices, (b.rows + (2 * kToks) - 1) / (2 * kToks)), kThreads, 0, b.stream>>>(
-                b, sw, as<const bf16*>(br), as<bf16*>(post));
-    check_cuda(cudaGetLastError());
-    return true;
+size_t mhc_packed_proj_bytes() noexcept {
+    return as<size_t>(kPackElems) * sizeof(uint4);
 }
-void mhc_shifted(const MhcWeights& w, const MhcPrenormBatch& b) {
-    if (ok_rows(b.rows) && w.packed != nullptr) {
-        const ShiftedW sw{w.scale, w.base, w.norm, as<const uint4*>(w.packed)};
-        if (b.rows <= 96)
-            retained_shifted<false, 1>
-                <<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, b.stream>>>(
-                    b, sw, nullptr, nullptr);
-        else
-            retained_shifted<false, 2><<<dim3(kSlices, (b.rows + (2 * kToks) - 1) / (2 * kToks)),
-                                         kThreads, 0, b.stream>>>(b, sw, nullptr, nullptr);
-        check_cuda(cudaGetLastError());
-        return;
-    }
-    begin_mhc(w, b.residual, b.previous, b.current, b.input, b.rows, b.stream, MhcPrecision::tf32,
-              b.scratch);
-}
-MhcWeights load_mhc(const RankWeights& w, std::string_view pfx, MhcBranch branch) {
+cudaError_t mhc_prepare_shifted(int32_t dev) {
     static std::atomic<uint64_t> ready{0};
-    const int dev = w.device();
     const bool configure = dev < 0 || dev >= 64 ||
                            (ready.fetch_or(uint64_t{1} << as<unsigned>(dev)) &
                             (uint64_t{1} << as<unsigned>(dev))) == 0;
-    const DeviceGuard guard(dev);
-    if (configure) {
-        check_cuda(cudaFuncSetAttribute(retained_shifted<false, 1>,
-                                        cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        check_cuda(cudaFuncSetAttribute(retained_shifted<true, 1>,
-                                        cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        check_cuda(cudaFuncSetAttribute(retained_shifted<false, 2>,
-                                        cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        check_cuda(cudaFuncSetAttribute(retained_shifted<true, 2>,
-                                        cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+    if (!configure)
+        return cudaSuccess;
+    if (const auto e = cudaFuncSetAttribute(retained_shifted<false, 1>,
+                                            cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+        e != cudaSuccess)
+        return e;
+    if (const auto e = cudaFuncSetAttribute(retained_shifted<true, 1>,
+                                            cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+        e != cudaSuccess)
+        return e;
+    if (const auto e = cudaFuncSetAttribute(retained_shifted<false, 2>,
+                                            cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+        e != cudaSuccess)
+        return e;
+    return cudaFuncSetAttribute(retained_shifted<true, 2>,
+                                cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+}
+cudaError_t mhc_pack_proj(const float* proj, void* packed, cudaStream_t s) {
+    pack_mhc_proj_k<<<(kPackElems + kThr - 1) / kThr, kThr, 0, s>>>(proj, as<uint4*>(packed));
+    return cudaGetLastError();
+}
+int32_t mhc_shifted_supported(int32_t rows) noexcept {
+    return ok_rows(rows) ? 1 : 0;
+}
+cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t with_post,
+                               cudaStream_t s) {
+    if (req == nullptr || !ok_rows(req->rows) || req->packed == nullptr)
+        return cudaErrorInvalidValue;
+    const MhcPrenormBatch b{req->residual, req->previous, req->current, req->input, req->rows};
+    const ShiftedW sw{req->scale, req->base, req->norm, as<const uint4*>(req->packed)};
+    if (with_post != 0) {
+        if (b.rows <= 96)
+            retained_shifted<true, 1>
+                <<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, s>>>(
+                    b, sw, as<const bf16*>(req->branch_out), as<bf16*>(req->post_out));
+        else
+            retained_shifted<true, 2>
+                <<<dim3(kSlices, (b.rows + (2 * kToks) - 1) / (2 * kToks)), kThreads, 0, s>>>(
+                    b, sw, as<const bf16*>(req->branch_out), as<bf16*>(req->post_out));
+    } else {
+        if (b.rows <= 96)
+            retained_shifted<false, 1>
+                <<<dim3(kSlices, (b.rows + kToks - 1) / kToks), kThreads, 0, s>>>(b, sw, nullptr,
+                                                                                  nullptr);
+        else
+            retained_shifted<false, 2>
+                <<<dim3(kSlices, (b.rows + (2 * kToks) - 1) / (2 * kToks)), kThreads, 0, s>>>(
+                    b, sw, nullptr, nullptr);
     }
-    const bool attn = branch == MhcBranch::attention;
-    const std::string p(pfx);
-    const std::string hc = p + (attn ? ".hc_attn" : ".hc_ffn");
-    const Matrix proj = w.at(hc + "_fn");
-    const Matrix sc = w.at(hc + "_scale");
-    const Matrix base = w.at(hc + "_base");
-    const Matrix norm = w.at(p + (attn ? ".attn_norm.weight" : ".ffn_norm.weight"));
-    if (proj.rows != hc_coefficients || proj.cols != kResW || proj.format != WeightFormat::fp32 ||
-        sc.rows != 3 || sc.cols != 1 || sc.format != WeightFormat::fp32 ||
-        base.rows != hc_coefficients || base.cols != 1 || base.format != WeightFormat::fp32 ||
-        norm.rows != hidden_width || norm.cols != 1 || norm.format != WeightFormat::bf16)
-        throw std::invalid_argument("Invalid DeepSeek mHC tensors at " + hc);
-    auto packed = std::make_shared<DeviceBuffer>(dev, as<size_t>(kPackElems) * sizeof(uint4));
-    pack_mhc_proj_k<<<(kPackElems + kThr - 1) / kThr, kThr>>>(as<const float*>(proj.data),
-                                                              as<uint4*>(packed->data()));
-    check_cuda(cudaGetLastError());
-    check_cuda(cudaStreamSynchronize(nullptr));
-    const void* packed_ptr = packed->data();
-    return {
-        as<const float*>(proj.data),
-        as<const float*>(sc.data),
-        as<const float*>(base.data),
-        norm.data,
-        packed_ptr,
-        std::move(packed),
-    };
-}
-void begin_mhc(const MhcWeights& w, const void* res, const float* prev, float* cur, void* in,
-               int rows, cudaStream_t s, MhcPrecision prec, float* scratch) {
-    if (prec == MhcPrecision::tf32 && scratch != nullptr)
-        mhc_mix_tf32(w, res, cur, scratch, rows, s);
-    else
-        check_cuda(mhc_mix(res, w.projection, w.scale, w.base, cur, rows, hidden_width, rms_epsilon,
-                           kMixEps, kSink, s, prec));
-    check_cuda(mhc_pre_rms_norm(res, prev != nullptr ? prev : cur, w.norm, in, rows, hidden_width,
-                                rms_epsilon, s));
-}
-void finish_mhc(const void* out, void* res, const float* cur, int rows, cudaStream_t s) {
-    check_cuda(mhc_post(out, res, cur, res, rows, hidden_width, s));
+    return cudaGetLastError();
 }
 cudaError_t widen_target_scores(const void* in, float* out, int32_t rows, cudaStream_t s) {
     const int pairs = rows * (vocabulary / 2);
@@ -942,35 +926,37 @@ cudaError_t widen_target_scores(const void* in, float* out, int32_t rows, cudaSt
 size_t ordinary_sampling_tile_bytes(int32_t rows) noexcept {
     return as<size_t>(rows) * kTiles * sizeof(Tile);
 }
-cudaError_t sample_ordinary(const OrdinarySampling& b, int32_t rows, cudaStream_t s) {
+cudaError_t sample_ordinary(const OrdinarySampling* b, int32_t rows, cudaStream_t s) {
     if (rows == 0)
         return cudaSuccess;
+    if (b == nullptr)
+        return cudaErrorInvalidValue;
     const dim3 g(kTiles, as<unsigned>(rows));
-    find_maximum<<<g, kThr, 0, s>>>(b);
-    if (b.weights != nullptr)
-        calc_weights<<<g, kThr, 0, s>>>(b), calc_masses<<<g, kThr, 0, s>>>(b);
-    select_token<<<rows, kThr, 0, s>>>(b);
+    find_maximum<<<g, kThr, 0, s>>>(*b);
+    if (b->weights != nullptr)
+        calc_weights<<<g, kThr, 0, s>>>(*b), calc_masses<<<g, kThr, 0, s>>>(*b);
+    select_token<<<rows, kThr, 0, s>>>(*b);
     return cudaGetLastError();
 }
-cudaError_t engram_pack_requests(const int32_t* h, const uint32_t* tm, EngramHashLayout l, int n,
-                                 int rank, EngramRoutes r, cudaStream_t s) {
+cudaError_t engram_pack_requests(const int32_t* h, const uint32_t* tm, EngramHashLayout l,
+                                 int32_t n, int32_t rank, EngramRoutes r, cudaStream_t s) {
     pack_requests<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(h, tm, as<unsigned>(n), l, rank, r);
     return cudaGetLastError();
 }
-cudaError_t engram_pack_responses(const uint32_t* req, Matrix sh, EngramPackedRow* res, int n,
-                                  cudaStream_t s) {
+cudaError_t engram_pack_responses(const uint32_t* req, AbiMatrix sh, EngramPackedRow* res,
+                                  int32_t n, cudaStream_t s) {
     pack_responses<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(req, sh, res, as<unsigned>(n));
     return cudaGetLastError();
 }
-cudaError_t engram_unpack(const uint32_t* r, int stride, EngramOffsets offs, Matrix sh,
-                          const EngramPackedRow* res, void* out, int rows, cudaStream_t s) {
+cudaError_t engram_unpack(const uint32_t* r, int32_t stride, EngramOffsets offs, AbiMatrix sh,
+                          const EngramPackedRow* res, void* out, int32_t rows, cudaStream_t s) {
     const int n = rows * engram_columns;
     unpack<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(r, as<unsigned>(stride), offs, sh, res,
                                                   as<uint4*>(out), as<unsigned>(n));
     return cudaGetLastError();
 }
 cudaError_t engram_gather_p2p(const int32_t* h, const uint32_t* tm, EngramHashLayout l,
-                              EngramPeerTables peers, void* out, int rows, cudaStream_t s) {
+                              EngramPeerTables peers, void* out, int32_t rows, cudaStream_t s) {
     if (rows <= 0)
         return cudaSuccess;
     const int n = rows * engram_columns;
@@ -978,11 +964,11 @@ cudaError_t engram_gather_p2p(const int32_t* h, const uint32_t* tm, EngramHashLa
                                                       as<uint4*>(out));
     return cudaGetLastError();
 }
-cudaError_t engram_gate(void* res, const Matrix& qw, const void* proj, const Matrix& kw,
-                        const uint16_t* imask, int rows, cudaStream_t s) {
+cudaError_t engram_gate(void* res, const void* qw, const void* proj, const void* kw,
+                        const uint16_t* imask, int32_t rows, cudaStream_t s) {
     gate<<<rows * hc_streams, kThr, 0, s>>>(
-        as<uint4*>(res),
-        {as<const uint4*>(proj), as<const uint4*>(qw.data), as<const uint4*>(kw.data)}, imask);
+        as<uint4*>(res), {as<const uint4*>(proj), as<const uint4*>(qw), as<const uint4*>(kw)},
+        imask);
     return cudaGetLastError();
 }
 }

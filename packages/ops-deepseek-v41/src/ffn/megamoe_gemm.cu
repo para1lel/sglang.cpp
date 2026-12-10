@@ -1,4 +1,4 @@
-#include "sglang/model_deepseek_v41/megamoe_gemm.h"
+#include "sglang/ops_deepseek_v41/detail/kernels.h"
 #include <cutlass/cutlass.h>
 #include <cutlass/epilogue/collective/collective_builder.hpp>
 #include <cutlass/gemm/collective/collective_builder.hpp>
@@ -6,12 +6,12 @@
 #include <cutlass/gemm/group_array_problem_shape.hpp>
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <memory>
-#include <stdexcept>
+#include <new>
 #include <string>
 #include <unordered_map>
-namespace sglang::deepseek_v41::megamoe_detail {
 namespace {
 using Fp4 = cutlass::float_e2m1_t;
 using Fp8 = cutlass::float_e4m3_t;
@@ -20,6 +20,17 @@ using Output = cutlass::bfloat16_t;
 using Row = cutlass::layout::RowMajor;
 using Column = cutlass::layout::ColumnMajor;
 using MoeProblemShape = cutlass::gemm::MoEProblemShape<cute::Shape<int, int, int>>;
+using RoutedGemmOp = SglangOpsDeepSeekRoutedGemmOpV1;
+using SharedGemmOp = SglangOpsDeepSeekSharedGemmOpV1;
+using RoutedWorkspaceSpec = SglangOpsDeepSeekRoutedWorkspaceSpecV1;
+int32_t set_err(SglangErrorV1* err, const std::string& msg) noexcept {
+    if (err != nullptr) {
+        const size_t n = std::min(msg.size(), sizeof(err->message) - 1);
+        std::memcpy(err->message, msg.data(), n);
+        err->message[n] = '\0';
+    }
+    return -1;
+}
 template <typename TileShape, typename ClusterShape, typename MainSchedule, typename EpiSchedule>
 struct RoutedGemmConfig {
     using Epi = cutlass::epilogue::collective::CollectiveBuilder<
@@ -177,9 +188,9 @@ Config::Gemm::Arguments make_shared_args(const SharedGemmOp& op) {
     return args;
 }
 template <typename Config, unsigned ClusterX>
-Config::Gemm& get_routed(
+Config::Gemm* get_routed(
     std::unordered_map<RoutedKey, std::unique_ptr<typename Config::Gemm>, RoutedKeyHash>& map,
-    const RoutedGemmOp& op) {
+    const RoutedGemmOp& op, SglangErrorV1* err) {
     const RoutedKey key{
         op.weight,
         op.weight_scales,
@@ -192,100 +203,156 @@ Config::Gemm& get_routed(
         op.device,
     };
     if (const auto it = map.find(key); it != map.end())
-        return *it->second;
+        return it->second.get();
     const auto args = make_routed_args<Config, ClusterX>(op);
-    if (Config::Gemm::get_workspace_size(args) > op.workspace_bytes)
-        throw std::runtime_error("MegaMoE CUTLASS workspace overflow");
+    if (Config::Gemm::get_workspace_size(args) > op.workspace_bytes) {
+        set_err(err, "MegaMoE CUTLASS workspace overflow");
+        return nullptr;
+    }
     auto gemm = std::make_unique<typename Config::Gemm>();
     const auto st = gemm->initialize(args, op.workspace, nullptr);
-    if (st != cutlass::Status::kSuccess)
-        throw std::runtime_error(std::string("MegaMoE routed GEMM init: ") +
-                                 cutlassGetStatusString(st));
+    if (st != cutlass::Status::kSuccess) {
+        set_err(err, std::string("MegaMoE routed GEMM init: ") + cutlassGetStatusString(st));
+        return nullptr;
+    }
     auto* ptr = gemm.get();
     map.emplace(key, std::move(gemm));
-    return *ptr;
+    return ptr;
 }
 template <typename Config, unsigned ClusterX>
-Config::Gemm& get_shared(
+Config::Gemm* get_shared(
     std::unordered_map<SharedKey, std::unique_ptr<typename Config::Gemm>, SharedKeyHash>& map,
-    const SharedGemmOp& op) {
+    const SharedGemmOp& op, SglangErrorV1* err) {
     const SharedKey key{
         op.weight, op.weight_scales, op.act, op.act_scales, op.output, op.rows, op.n,
         op.k,      op.device,
     };
     if (const auto it = map.find(key); it != map.end())
-        return *it->second;
+        return it->second.get();
     if (map.size() >= 16384)
         map.clear();
     const auto args = make_shared_args<Config, ClusterX>(op);
     auto gemm = std::make_unique<typename Config::Gemm>();
     const auto st = gemm->initialize(args, nullptr, nullptr);
-    if (st != cutlass::Status::kSuccess)
-        throw std::runtime_error(std::string("MegaMoE shared GEMM init: ") +
-                                 cutlassGetStatusString(st));
+    if (st != cutlass::Status::kSuccess) {
+        set_err(err, std::string("MegaMoE shared GEMM init: ") + cutlassGetStatusString(st));
+        return nullptr;
+    }
     auto* ptr = gemm.get();
     map.emplace(key, std::move(gemm));
-    return *ptr;
+    return ptr;
 }
 }
-struct GemmCache {
+struct SglangOpsDeepSeekGemmCacheV1 {
     std::unordered_map<RoutedKey, std::unique_ptr<RoutedSmall::Gemm>, RoutedKeyHash> routed1;
     std::unordered_map<RoutedKey, std::unique_ptr<Routed2Sm::Gemm>, RoutedKeyHash> routed2;
     std::unordered_map<SharedKey, std::unique_ptr<Shared1Sm::Gemm>, SharedKeyHash> shared1;
     std::unordered_map<SharedKey, std::unique_ptr<Shared2Sm::Gemm>, SharedKeyHash> shared2;
 };
-GemmCache* create_gemm_cache() {
-    return new GemmCache();
+namespace sglang::ops_deepseek_v41 {
+SglangOpsDeepSeekGemmCacheV1* create_gemm_cache() {
+    return new (std::nothrow) SglangOpsDeepSeekGemmCacheV1();
 }
-void destroy_gemm_cache(GemmCache* cache) noexcept {
+void destroy_gemm_cache(SglangOpsDeepSeekGemmCacheV1* cache) noexcept {
     delete cache;
 }
-size_t routed_gemm_workspace_bytes(const RoutedWorkspaceSpec& spec) {
+size_t routed_gemm_workspace_bytes(const RoutedWorkspaceSpec* spec) {
+    if (spec == nullptr)
+        return 0;
     RoutedGemmOp op{};
     op.m = 5120;
-    op.max_n = spec.max_n;
+    op.max_n = spec->max_n;
     op.k = 5120;
-    op.experts = spec.max_experts;
-    op.device = spec.device;
-    op.sm_count = spec.sm_count;
+    op.experts = spec->max_experts;
+    op.device = spec->device;
+    op.sm_count = spec->sm_count;
     const size_t ws1 = RoutedSmall::Gemm::get_workspace_size(make_routed_args<RoutedSmall, 2>(op));
     const size_t ws2 = Routed2Sm::Gemm::get_workspace_size(make_routed_args<Routed2Sm, 2>(op));
     return std::max(ws1, ws2);
 }
-void prepare_routed_grouped_gemm(GemmCache& cache, const RoutedGemmOp& op) {
+int32_t prepare_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const RoutedGemmOp* op,
+                                    SglangErrorV1* err) {
+    if (cache == nullptr || op == nullptr)
+        return set_err(err, "Missing MegaMoE routed GEMM state");
 #ifdef __NVCC__
-    if (op.use_2sm)
-        static_cast<void>(get_routed<Routed2Sm, 2>(cache.routed2, op));
-    else
-        static_cast<void>(get_routed<RoutedSmall, 2>(cache.routed1, op));
+    try {
+        if (op->use_2sm != 0)
+            return get_routed<Routed2Sm, 2>(cache->routed2, *op, err) != nullptr ? 0 : -1;
+        return get_routed<RoutedSmall, 2>(cache->routed1, *op, err) != nullptr ? 0 : -1;
+    } catch (...) {
+        return set_err(err, "MegaMoE routed GEMM prepare failed");
+    }
 #else
-    static_cast<void>(cache), static_cast<void>(op);
+    return 0;
 #endif
 }
-void launch_routed_grouped_gemm(GemmCache& cache, const RoutedGemmOp& op, cudaStream_t stream) {
+int32_t launch_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const RoutedGemmOp* op,
+                                   cudaStream_t stream, SglangErrorV1* err) {
+    if (cache == nullptr || op == nullptr)
+        return set_err(err, "Missing MegaMoE routed GEMM state");
 #ifdef __NVCC__
-    const auto st = op.use_2sm ? get_routed<Routed2Sm, 2>(cache.routed2, op).run(stream)
-                               : get_routed<RoutedSmall, 2>(cache.routed1, op).run(stream);
-    if (st != cutlass::Status::kSuccess)
-        throw std::runtime_error(std::string("MegaMoE routed GEMM: ") + cutlassGetStatusString(st));
+    try {
+        cutlass::Status st = cutlass::Status::kSuccess;
+        if (op->use_2sm != 0) {
+            auto* g = get_routed<Routed2Sm, 2>(cache->routed2, *op, err);
+            if (g == nullptr)
+                return -1;
+            st = g->run(stream);
+        } else {
+            auto* g = get_routed<RoutedSmall, 2>(cache->routed1, *op, err);
+            if (g == nullptr)
+                return -1;
+            st = g->run(stream);
+        }
+        if (st != cutlass::Status::kSuccess)
+            return set_err(err, std::string("MegaMoE routed GEMM: ") + cutlassGetStatusString(st));
+        return 0;
+    } catch (...) {
+        return set_err(err, "MegaMoE routed GEMM launch failed");
+    }
 #else
-    static_cast<void>(cache), static_cast<void>(op), static_cast<void>(stream);
+    static_cast<void>(stream);
+    return 0;
 #endif
 }
-void prepare_shared_dense_gemm(GemmCache& cache, const SharedGemmOp& op) {
-    if (op.rows <= 0)
-        return;
-    if (op.rows <= 256)
-        static_cast<void>(get_shared<Shared1Sm, 1>(cache.shared1, op));
-    else
-        static_cast<void>(get_shared<Shared2Sm, 2>(cache.shared2, op));
+int32_t prepare_shared_dense_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const SharedGemmOp* op,
+                                  SglangErrorV1* err) {
+    if (cache == nullptr || op == nullptr)
+        return set_err(err, "Missing MegaMoE shared GEMM state");
+    if (op->rows <= 0)
+        return 0;
+    try {
+        if (op->rows <= 256)
+            return get_shared<Shared1Sm, 1>(cache->shared1, *op, err) != nullptr ? 0 : -1;
+        return get_shared<Shared2Sm, 2>(cache->shared2, *op, err) != nullptr ? 0 : -1;
+    } catch (...) {
+        return set_err(err, "MegaMoE shared GEMM prepare failed");
+    }
 }
-void launch_shared_dense_gemm(GemmCache& cache, const SharedGemmOp& op, cudaStream_t stream) {
-    if (op.rows <= 0)
-        return;
-    const auto st = op.rows <= 256 ? get_shared<Shared1Sm, 1>(cache.shared1, op).run(stream)
-                                   : get_shared<Shared2Sm, 2>(cache.shared2, op).run(stream);
-    if (st != cutlass::Status::kSuccess)
-        throw std::runtime_error(std::string("MegaMoE shared GEMM: ") + cutlassGetStatusString(st));
+int32_t launch_shared_dense_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const SharedGemmOp* op,
+                                 cudaStream_t stream, SglangErrorV1* err) {
+    if (cache == nullptr || op == nullptr)
+        return set_err(err, "Missing MegaMoE shared GEMM state");
+    if (op->rows <= 0)
+        return 0;
+    try {
+        cutlass::Status st = cutlass::Status::kSuccess;
+        if (op->rows <= 256) {
+            auto* g = get_shared<Shared1Sm, 1>(cache->shared1, *op, err);
+            if (g == nullptr)
+                return -1;
+            st = g->run(stream);
+        } else {
+            auto* g = get_shared<Shared2Sm, 2>(cache->shared2, *op, err);
+            if (g == nullptr)
+                return -1;
+            st = g->run(stream);
+        }
+        if (st != cutlass::Status::kSuccess)
+            return set_err(err, std::string("MegaMoE shared GEMM: ") + cutlassGetStatusString(st));
+        return 0;
+    } catch (...) {
+        return set_err(err, "MegaMoE shared GEMM launch failed");
+    }
 }
 }

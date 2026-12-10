@@ -1,4 +1,4 @@
-#include "sglang/model_deepseek_v41/core.h"
+#include "sglang/ops_deepseek_v41/detail/kernels.h"
 #include <cuda.h>
 #include <cuda/ptx>
 #include <cudaTypedefs.h>
@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <functional>
 #include <mutex>
-#include <stdexcept>
-#include <string>
 #include <tuple>
 #include <unordered_map>
-namespace sglang::deepseek_v41 {
+namespace sglang::ops_deepseek_v41 {
 namespace {
+struct FfnRoutes {
+    int32_t* ids;
+    float* weights;
+};
 constexpr int kHid = 5120, kCols = 128, kRowT = 16, kDep = 32, kStg = 4, kWarp = 32, kThr = 128,
               kSms = 148, kTgtE = 384, kDrfE = 128;
 constexpr unsigned kFull = 0xffffffffU;
@@ -97,7 +99,8 @@ __device__ __forceinline__ void gate_pdl_trigger() {
 #endif
 }
 template <typename Kernel, typename... Args>
-void launch_gate_pdl(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+cudaError_t launch_gate_pdl(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream,
+                            Args... args) {
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr.val.programmaticStreamSerializationAllowed = 1;
@@ -107,7 +110,7 @@ void launch_gate_pdl(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, 
     cfg.stream = stream;
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
-    check_cuda(cudaLaunchKernelEx(&cfg, kernel, args...));
+    return cudaLaunchKernelEx(&cfg, kernel, args...);
 }
 __global__ __launch_bounds__(kThr) void gate_scores(const __grid_constant__ Maps maps, float* out,
                                                     int2 layout) {
@@ -290,22 +293,24 @@ struct MapKeyHash {
         return h;
     }
 };
-CUtensorMap encode_map(const void* data, int2 sh) {
+cudaError_t encode_map(const void* data, int2 sh, CUtensorMap& out) {
     static std::mutex mu;
     static std::unordered_map<MapKey, CUtensorMap, MapKeyHash> cache;
     const MapKey key{data, sh.x, sh.y};
     {
         const std::scoped_lock lock(mu);
-        if (const auto it = cache.find(key); it != cache.end())
-            return it->second;
+        if (const auto it = cache.find(key); it != cache.end()) {
+            out = it->second;
+            return cudaSuccess;
+        }
     }
-    static const auto enc = [] {
-        void* e = nullptr;
-        check_cuda(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &e, 12000,
-                                                    cudaEnableDefault, nullptr));
-        return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(e);
-    }();
-    CUtensorMap out{};
+    void* raw = nullptr;
+    if (const auto e = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &raw, 12000,
+                                                        cudaEnableDefault, nullptr);
+        e != cudaSuccess || raw == nullptr)
+        return e != cudaSuccess ? e : cudaErrorInvalidValue;
+    const auto enc = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(raw);
+    out = {};
     const cuuint64_t dims[]{kHid, static_cast<cuuint64_t>(sh.x)};
     const cuuint64_t strides[]{kHid * sizeof(__nv_bfloat16)};
     const cuuint32_t tile[]{kDep, static_cast<cuuint32_t>(sh.y)};
@@ -314,71 +319,36 @@ CUtensorMap encode_map(const void* data, int2 sh) {
             reinterpret_cast<void*>(reinterpret_cast<CUdeviceptr>(data)), dims, strides, tile,
             units, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
             CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-        check_cuda(cudaErrorInvalidValue);
+        return cudaErrorInvalidValue;
     const std::scoped_lock lock(mu);
     if (cache.size() >= 1024)
         cache.clear();
     cache.emplace(key, out);
-    return out;
+    return cudaSuccess;
 }
 }
-size_t FfnWorkspace::device_bytes() const noexcept {
-    return logits.size() + routing.size();
+int32_t gate_split_count(int32_t rows, int32_t is_target) noexcept {
+    return split_count(rows, is_target != 0);
 }
-void reserve_ffn_gate(const FfnRank& rank) {
-    const int ex = rank.weights->router.rows;
-    int slots = rank.rows * 8;
-    if (ex == kTgtE) {
-        slots = 0;
-        for (int r = 1; r <= rank.rows; ++r)
-            slots = std::max(slots, r * split_count(r, true));
-    }
-    rank.workspace->logits.reserve(rank.device, static_cast<size_t>(slots) * ex * 4U);
-}
-void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
-    const auto& w = *rank.weights;
-    const int ex = w.router.rows;
-    const int sp = split_count(rank.rows, ex == kTgtE);
-    auto& scores = rank.workspace->logits;
-    scores.reserve(rank.device, static_cast<size_t>(rank.rows) * ex * sp * sizeof(float));
-    const Maps maps{
-        encode_map(rank.input, {rank.rows, kRowT}),
-        encode_map(w.router.data, {ex, kCols}),
-    };
-    auto* vals = static_cast<float*>(scores.data());
-    gate_scores<<<dim3(ex / kCols, cdiv(rank.rows, kRowT), sp), kThr, 0, rank.stream>>>(
-        maps, vals, {rank.rows, sp});
-    check_cuda(cudaGetLastError());
-    const SelIn sel{vals, w.bias, w.image_bias, rank.image_mask, sp};
-    if (ex == kTgtE)
-        launch_gate_pdl(gate_select<kTgtE, 6>, dim3(static_cast<unsigned>(rank.rows)), dim3(kTgtE),
-                        rank.stream, sel, routes);
-    else
-        launch_gate_pdl(gate_select<kDrfE, 3>, dim3(static_cast<unsigned>(rank.rows)), dim3(kDrfE),
-                        rank.stream, sel, routes);
-}
-FfnWeights load_ffn(const RankWeights& w, std::string_view pfx, int rank) {
-    if (rank < 0 || rank >= dep_ranks)
-        throw std::invalid_argument("Invalid DeepSeek expert rank");
-    const std::string p = std::string(pfx) + ".ffn";
-    const Matrix r = w.at(p + ".gate.weight");
-    const Matrix b = w.at(p + ".gate.bias");
-    const Matrix ib = w.at(p + ".gate.bias_vl");
-    if ((r.rows != kTgtE && r.rows != kDrfE) || r.cols != hidden_width ||
-        r.format != WeightFormat::bf16 || b.rows != r.rows || b.cols != 1 ||
-        b.format != WeightFormat::fp32 || ib.rows != r.rows || ib.cols != 1 ||
-        ib.format != WeightFormat::fp32)
-        throw std::invalid_argument("Invalid DeepSeek routing tensors at " + p);
-    const auto* packed = w.packed_ffn(pfx);
-    if (packed == nullptr)
-        throw std::runtime_error("Missing packed MegaMoE weights at " + p);
-    return {
-        r,
-        static_cast<const float*>(b.data),
-        static_cast<const float*>(ib.data),
-        r.rows / dep_ranks,
-        r.rows == kTgtE ? 6 : 3,
-        packed,
-    };
+cudaError_t gate_launch(const SglangOpsDeepSeekGateLaunchV1* req, cudaStream_t stream) {
+    if (req == nullptr)
+        return cudaErrorInvalidValue;
+    Maps maps{};
+    if (const auto e = encode_map(req->input, {req->rows, kRowT}, maps.input); e != cudaSuccess)
+        return e;
+    if (const auto e = encode_map(req->router_data, {req->experts, kCols}, maps.weight);
+        e != cudaSuccess)
+        return e;
+    gate_scores<<<dim3(req->experts / kCols, cdiv(req->rows, kRowT), req->splits), kThr, 0,
+                  stream>>>(maps, req->scores, {req->rows, req->splits});
+    if (const auto e = cudaGetLastError(); e != cudaSuccess)
+        return e;
+    const SelIn sel{req->scores, req->bias, req->image_bias, req->image_mask, req->splits};
+    const FfnRoutes routes{req->ids, req->weights};
+    if (req->experts == kTgtE)
+        return launch_gate_pdl(gate_select<kTgtE, 6>, dim3(static_cast<unsigned>(req->rows)),
+                               dim3(kTgtE), stream, sel, routes);
+    return launch_gate_pdl(gate_select<kDrfE, 3>, dim3(static_cast<unsigned>(req->rows)),
+                           dim3(kDrfE), stream, sel, routes);
 }
 }

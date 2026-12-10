@@ -1,5 +1,5 @@
 #pragma once
-#include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops_deepseek_v41/detail/ops.h"
 namespace sglang::deepseek_v41 {
 struct MegaPrefill {
     PrefillBatch b;

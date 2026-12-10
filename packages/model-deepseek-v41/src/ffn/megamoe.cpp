@@ -1,4 +1,5 @@
 #include "sglang/model_deepseek_v41/attention.h"
+#include "sglang/model_deepseek_v41/detail/ops_client.h"
 #include "sglang/model_deepseek_v41/megamoe_gemm.h"
 #include <algorithm>
 #include <array>
@@ -65,9 +66,9 @@ constexpr size_t padded_rows(size_t rows) noexcept {
 RankArena layout_arena(void* base_ptr, size_t cutlass_ws_bytes) {
     auto* base = static_cast<uint8_t*>(base_ptr);
     size_t off = 0;
-    auto alloc = [&](size_t bytes) -> uint8_t* {
+    const auto alloc = [&](size_t bytes) -> uint8_t* {
         off = align256(off);
-        auto* p = base + off;
+        auto* p = base != nullptr ? base + off : nullptr;
         off += bytes;
         return p;
     };
@@ -97,7 +98,8 @@ RankArena layout_arena(void* base_ptr, size_t cutlass_ws_bytes) {
     const size_t l2_out_bytes = size_t{max_slots} * hidden_width * sizeof(__nv_bfloat16);
     if (off - stage_off < l2_out_bytes)
         off = stage_off + l2_out_bytes;
-    a.grouped_l2_out = reinterpret_cast<__nv_bfloat16*>(base + stage_off);
+    a.grouped_l2_out =
+        reinterpret_cast<__nv_bfloat16*>(base != nullptr ? base + stage_off : nullptr);
     a.grouped_x_sf_bytes = size_t{max_sf_blocks} * scale_rows * (hidden_width / scale_width);
     a.grouped_x_sf = alloc(a.grouped_x_sf_bytes);
     a.grouped_act_fp8 = alloc(size_t{max_slots} * intermediate);
@@ -205,7 +207,7 @@ struct GraphKey {
 };
 struct GraphKeyHash {
     size_t operator()(const GraphKey& k) const noexcept {
-        auto mix = [](size_t& h, size_t v) {
+        const auto mix = [](size_t& h, size_t v) {
             h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         };
         size_t h = 0;
@@ -735,7 +737,7 @@ MegaMoeWorkspace::MegaMoeWorkspace(const std::array<int, dep_ranks>& devices,
 }
 MegaMoeWorkspace::~MegaMoeWorkspace() = default;
 void MegaMoeWorkspace::bind(int layer, const std::array<const MegaMoeWeights*, dep_ranks>& weights,
-                            const std::array<int, dep_ranks>& devices, MegaMoePass pass) {
+                            const std::array<int, dep_ranks>& devices, MegaMoePass pass) const {
     if (pass == MegaMoePass::draft)
         state_->bind<draft_experts>(state_->draft_desc.at(layer), weights, devices, false);
     else
@@ -816,5 +818,64 @@ void enable_mega_moe_peers(const std::array<int, dep_ranks>& devices) {
                 check_cuda(st);
         }
     }
+}
+size_t FfnWorkspace::device_bytes() const noexcept {
+    return logits.size() + routing.size();
+}
+void reserve_ffn_gate(const FfnRank& rank) {
+    const int ex = rank.weights->router.rows;
+    int slots = rank.rows * 8;
+    if (ex == target_experts) {
+        slots = 0;
+        for (int r = 1; r <= rank.rows; ++r)
+            slots = std::max(slots, r * ops_deepseek_v41().megamoe.gate_split_count(r, 1));
+    }
+    rank.workspace->logits.reserve(rank.device, static_cast<size_t>(slots) * ex * 4U);
+}
+void launch_ffn_gate(const FfnRank& rank, FfnRoutes routes) {
+    const auto& w = *rank.weights;
+    const int ex = w.router.rows;
+    const int sp =
+        ops_deepseek_v41().megamoe.gate_split_count(rank.rows, ex == target_experts ? 1 : 0);
+    auto& scores = rank.workspace->logits;
+    scores.reserve(rank.device, static_cast<size_t>(rank.rows) * ex * sp * sizeof(float));
+    const SglangOpsDeepSeekGateLaunchV1 req{
+        rank.input,
+        w.router.data,
+        w.bias,
+        w.image_bias,
+        rank.image_mask,
+        static_cast<float*>(scores.data()),
+        routes.ids,
+        routes.weights,
+        rank.rows,
+        ex,
+        sp,
+    };
+    check_cuda(ops_deepseek_v41().megamoe.gate_launch(&req, rank.stream));
+}
+FfnWeights load_ffn(const RankWeights& w, std::string_view pfx, int rank) {
+    if (rank < 0 || rank >= dep_ranks)
+        throw std::invalid_argument("Invalid DeepSeek expert rank");
+    const std::string p = std::string(pfx) + ".ffn";
+    const Matrix r = w.at(p + ".gate.weight");
+    const Matrix b = w.at(p + ".gate.bias");
+    const Matrix ib = w.at(p + ".gate.bias_vl");
+    if ((r.rows != target_experts && r.rows != draft_experts) || r.cols != hidden_width ||
+        r.format != WeightFormat::bf16 || b.rows != r.rows || b.cols != 1 ||
+        b.format != WeightFormat::fp32 || ib.rows != r.rows || ib.cols != 1 ||
+        ib.format != WeightFormat::fp32)
+        throw std::invalid_argument("Invalid DeepSeek routing tensors at " + p);
+    const auto* packed = w.packed_ffn(pfx);
+    if (packed == nullptr)
+        throw std::runtime_error("Missing packed MegaMoE weights at " + p);
+    return {
+        r,
+        static_cast<const float*>(b.data),
+        static_cast<const float*>(ib.data),
+        r.rows / dep_ranks,
+        r.rows == target_experts ? target_top_k : draft_top_k,
+        packed,
+    };
 }
 }

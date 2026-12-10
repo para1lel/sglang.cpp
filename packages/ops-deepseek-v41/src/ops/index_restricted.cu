@@ -1,4 +1,4 @@
-#include "sglang/ops/detail/internal.h"
+#include "sglang/ops_deepseek_v41/detail/internal.h"
 #include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda/ptx>

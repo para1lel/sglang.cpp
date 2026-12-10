@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/runtime.h"
 #include "sglang/json.h"
+#include "sglang/model_deepseek_v41/detail/ops_client.h"
 #include "sglang/model_deepseek_v41/protocol.h"
 #include "sglang/sha256.h"
 #include <openssl/evp.h>
@@ -600,7 +601,20 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 constexpr SglangDepV2 dependencies[]{
     {SGLANG_GPU_RUNTIME_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
+    {SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
     {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
+};
+struct OpsBindGuard {
+    bool active = true;
+    OpsBindGuard() = default;
+    ~OpsBindGuard() {
+        if (active)
+            unbind_ops_deepseek_v41();
+    }
+    OpsBindGuard(const OpsBindGuard&) = delete;
+    OpsBindGuard& operator=(const OpsBindGuard&) = delete;
+    OpsBindGuard(OpsBindGuard&&) = delete;
+    OpsBindGuard& operator=(OpsBindGuard&&) = delete;
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
                          " [--tp 1] [--dp 4] [--ep 4] [--dep-mtp-steps 0|5]\n";
@@ -613,12 +627,15 @@ int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void*
                            std::chrono::steady_clock::now().time_since_epoch())
                            .count();
         auto settings = read_settings(*args);
-        std::array<SglangCapabilityV1, 2> caps{};
+        std::array<SglangCapabilityV1, 3> caps{};
         for (sz i = 0; i < caps.size(); ++i)
             if (host->resolve(host->ctx, dependencies[i].name, &caps[i], err) !=
                 SGLANG_RESOLVE_FOUND)
                 return kErr;
-        *out = new Runtime(std::move(settings), {caps[0], caps[1]}, static_cast<uint64_t>(t));
+        bind_ops_deepseek_v41(static_cast<const SglangOpsDeepSeekV41V1*>(caps[1].api));
+        OpsBindGuard ops_guard{};
+        *out = new Runtime(std::move(settings), {caps[0], caps[2]}, static_cast<uint64_t>(t));
+        ops_guard.active = false;
         return kOk;
     });
 }
@@ -641,6 +658,7 @@ int plugin_quiesce(void* p, Err* e) {
 }
 int plugin_stop(void* p, Err* e) {
     delete static_cast<Runtime*>(p);
+    unbind_ops_deepseek_v41();
     return set_err(e, kOk, {});
 }
 int plugin_ready(void* p) {

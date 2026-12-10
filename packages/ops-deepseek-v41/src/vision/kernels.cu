@@ -1,44 +1,43 @@
-#include "sglang/model_deepseek_v41/core.h"
+#include "sglang/ops_deepseek_v41/detail/kernels.h"
 #include <cute/arch/copy_sm100.hpp>
 #include <cutlass/gemm/device/gemm.h>
+#include <cuda_bf16.h>
 #include <math_constants.h>
 #include <algorithm>
-#include <array>
 #include <bit>
-#include <stdexcept>
+#include <cstring>
 #include <utility>
-namespace sglang::deepseek_v41 {
+namespace sglang::ops_deepseek_v41 {
 namespace {
+using namespace sglang::deepseek_v41;
 using Bf16 = __nv_bfloat16;
 using Element = cutlass::bfloat16_t;
 using Word = uint32_t;
-constexpr int thr = 256, pw = 3 * vision::patch_edge * vision::patch_edge, mw = vision::model_width,
-              hw = 64, nheads = vision::heads, mlpw = vision::mlp_width, me = vision::merge_edge,
-              ma = me * me, mgw = mw * ma, qkvw = 3 * mw, guw = 2 * mlpw, rp = hw / 2, rap = rp / 2,
-              rpos = (vision::max_image_rows - 3) * me, tr = 128, kt = 128, md = 16, tcol = 256,
-              wsz = 32;
+struct VisionGrid {
+    int32_t height, width;
+};
+constexpr int thr = 256, patch_edge = 14, mw = 1024, hw = 64, nheads = 16, mlpw = 2816, me = 3,
+              max_image_rows = 1024, pw = 3 * patch_edge * patch_edge, ma = me * me, mgw = mw * ma,
+              qkvw = 3 * mw, rp = hw / 2, rap = rp / 2, rpos = (max_image_rows - 3) * me, tr = 128,
+              kt = 128, md = 16, tcol = 256, wsz = 32;
 constexpr float slog2 = 0.125F * 1.4426950408889634F;
 #include "rotary_rounding.inc"
 static_assert(sizeof(rotary_rounding) == rpos * sizeof(uint64_t));
 struct Proj {
-    Matrix w{};
+    SglangOpsDeepSeekMatrixV1 w{};
     const Bf16* b = nullptr;
 };
 struct Bounds {
     const Bf16 *s, *nl, *e;
 };
-struct Geom {
-    VisionGrid mg;
-    int p, c, out;
-};
-struct Layer {
-    const Bf16 *n1 = nullptr, *n2 = nullptr;
-    Proj qkv, attn, gu, dn;
-};
-struct Ws {
-    Bf16 *res, *mid, *prj;
-    float2* rot;
-};
+int32_t set_err(SglangErrorV1* err, const char* msg) noexcept {
+    if (err != nullptr && msg != nullptr) {
+        const size_t n = std::min(std::strlen(msg), sizeof(err->message) - 1);
+        std::memcpy(err->message, msg, n);
+        err->message[n] = '\0';
+    }
+    return -1;
+}
 template <int A, int M, int N>
 using Gemm = cutlass::gemm::device::Gemm<
     Element, cutlass::layout::RowMajor, Element, cutlass::layout::ColumnMajor, Element,
@@ -48,7 +47,8 @@ using Gemm = cutlass::gemm::device::Gemm<
     cutlass::epilogue::thread::LinearCombination<Element, 8, float, float>,
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 3, A, A>;
 template <typename K>
-void run_gemm(const Bf16* in, const Proj& p, Bf16* out, int rows, cudaStream_t s) {
+int32_t run_gemm(const Bf16* in, const Proj& p, Bf16* out, int rows, cudaStream_t s,
+                 SglangErrorV1* err) {
     const auto& w = p.w;
     const auto* b = reinterpret_cast<const Element*>(p.b);
     auto* o = reinterpret_cast<Element*>(out);
@@ -61,19 +61,20 @@ void run_gemm(const Bf16* in, const Proj& p, Bf16* out, int rows, cudaStream_t s
         {1.0F, b != nullptr ? 1.0F : 0.0F},
     };
     if (const auto st = K{}(args, nullptr, s); st != cutlass::Status::kSuccess)
-        throw std::runtime_error(std::string("Project vision rows: ") + cutlassGetStatusString(st));
+        return set_err(err, cutlassGetStatusString(st));
+    return 0;
 }
-void project(const Bf16* in, const Proj& p, Bf16* out, int rows, cudaStream_t s) {
+int32_t project(const Bf16* in, const Proj& p, Bf16* out, int rows, cudaStream_t s,
+                SglangErrorV1* err) {
     if (p.w.cols == pw)
-        run_gemm<Gemm<4, 64, 64>>(in, p, out, rows, s);
-    else if (rows <= 32)
-        run_gemm<Gemm<8, 32, 128>>(in, p, out, rows, s);
-    else
-        run_gemm<Gemm<8, 64, 64>>(in, p, out, rows, s);
+        return run_gemm<Gemm<4, 64, 64>>(in, p, out, rows, s, err);
+    if (rows <= 32)
+        return run_gemm<Gemm<8, 32, 128>>(in, p, out, rows, s, err);
+    return run_gemm<Gemm<8, 64, 64>>(in, p, out, rows, s, err);
 }
-template <typename K, typename... A> void launch_1d(K k, int n, cudaStream_t s, A... a) {
+template <typename K, typename... A> cudaError_t launch_1d(K k, int n, cudaStream_t s, A... a) {
     k<<<(n + thr - 1) / thr, thr, 0, s>>>(a..., n);
-    check_cuda(cudaGetLastError());
+    return cudaGetLastError();
 }
 __device__ int tid1d() {
     return static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
@@ -115,10 +116,10 @@ __global__ void rms_k(const Bf16* in, Bf16* out, const Bf16* w) {
         out[row + c] =
             __float2bfloat16(__bfloat162float(in[row + c]) * part[0] * __bfloat162float(w[c]));
 }
-void rms(const Bf16* in, const Bf16* w, Bf16* out, int rows, cudaStream_t s) {
+cudaError_t rms(const Bf16* in, const Bf16* w, Bf16* out, int rows, cudaStream_t s) {
     const auto sp = std::min(std::bit_floor(static_cast<unsigned>(rows)), 512U / wsz);
     rms_k<<<rows, std::min(static_cast<unsigned>(thr), 512U / sp), 0, s>>>(in, out, w);
-    check_cuda(cudaGetLastError());
+    return cudaGetLastError();
 }
 __global__ void rope_k(float2* coeff, VisionGrid g, int n) {
     const int i = tid1d();
@@ -357,134 +358,53 @@ __global__ __launch_bounds__(tr, 2) void attn_k(const Bf16* qkv, Bf16* out, int 
                      "n"(tcol)
                      : "memory");
 }
-Geom geometry(VisionGrid g) {
-    if (g.height <= 0 || g.width <= 0)
-        throw std::invalid_argument("DeepSeek vision grid dimensions must be positive");
-    const int h = ((g.height - 1) / me) + 1;
-    const int w = ((g.width - 1) / me) + 1;
-    const auto out = (static_cast<int64_t>(h) * (w + 1)) + 2;
-    if (out > vision::max_image_rows)
-        throw std::invalid_argument("DeepSeek vision grid exceeds the per-image token limit");
-    return {{h, w}, g.height * g.width, h * w, static_cast<int>(out)};
 }
-const Matrix& bw(const RankWeights& w, std::string_view n, int2 d) {
-    const Matrix& m = w.at(n);
-    if (m.format != WeightFormat::bf16 || m.rows != d.x || m.cols != d.y)
-        throw std::invalid_argument("Invalid DeepSeek vision tensor: " + std::string(n));
-    return m;
+cudaError_t vision_cast_patches(const float* in, void* out, int32_t n, cudaStream_t s) {
+    return launch_1d(cvt_k, n, s, in, static_cast<Bf16*>(out));
 }
-const Bf16* vec(const RankWeights& w, std::string_view n, int d) {
-    return static_cast<const Bf16*>(bw(w, n, {d, 1}).data);
+int32_t vision_project(const void* in, SglangOpsDeepSeekMatrixV1 w, const void* bias, void* out,
+                       int32_t rows, cudaStream_t s, SglangErrorV1* err) {
+    return project(static_cast<const Bf16*>(in), {w, static_cast<const Bf16*>(bias)},
+                   static_cast<Bf16*>(out), rows, s, err);
 }
-Proj proj(const RankWeights& w, const std::string& n, int2 io, bool b = false) {
-    return {bw(w, n + ".weight", {io.y, io.x}), b ? vec(w, n + ".bias", io.y) : nullptr};
+cudaError_t vision_rms_norm(const void* in, const void* w, void* out, int32_t rows,
+                            cudaStream_t s) {
+    return rms(static_cast<const Bf16*>(in), static_cast<const Bf16*>(w), static_cast<Bf16*>(out),
+               rows, s);
 }
-Ws reserve(DeviceBuffer& s, int dev, Geom g) {
-    const auto p = static_cast<size_t>(g.p);
-    const auto c = static_cast<size_t>(g.c);
-    const size_t r = p * mw;
-    const size_t m = (std::max(p * mlpw, c * mgw) + 127U) & ~size_t{127};
-    const size_t j = (std::max(p * guw, c * hidden_width) + 127U) & ~size_t{127};
-    const size_t o = r + m + j;
-    s.reserve(dev, (o * sizeof(Bf16)) + (p * rp * sizeof(float2)));
-    auto* b = static_cast<Bf16*>(s.data());
-    return {b, b + r, b + r + m, reinterpret_cast<float2*>(b + o)};
+cudaError_t vision_make_rotary(void* coeff, int32_t height, int32_t width, int32_t n,
+                               cudaStream_t s) {
+    return launch_1d(rope_k, n, s, static_cast<float2*>(coeff), VisionGrid{height, width});
 }
+cudaError_t vision_rotate(void* qkv, const void* coeff, int32_t n, cudaStream_t s) {
+    return launch_1d(rot_k, n, s, static_cast<Bf16*>(qkv), static_cast<const float2*>(coeff));
 }
-class VisionEncoder::State {
-  public:
-    explicit State(const RankWeights& w)
-        : dev(w.device()), patch(proj(w, "vision.patch_embed.proj", {pw, mw}, true)),
-          a1(proj(w, "aligner.w1", {mgw, hidden_width}, true)),
-          a2(proj(w, "aligner.w2", {hidden_width, hidden_width}, true)),
-          fnorm(vec(w, "vision.norm.weight", mw)), b{
-                                                       vec(w, "image_start", hidden_width),
-                                                       vec(w, "image_newline", hidden_width),
-                                                       vec(w, "image_end", hidden_width),
-                                                   } {
-        for (int i = 0; i < vision::layers; ++i) {
-            const auto n = "vision.blocks." + std::to_string(i);
-            layers[i] = {
-                vec(w, n + ".norm1.weight", mw),
-                vec(w, n + ".norm2.weight", mw),
-                proj(w, n + ".attn.wqkv", {mw, qkvw}, true),
-                proj(w, n + ".attn.wo", {mw, mw}, true),
-                proj(w, n + ".mlp.w1", {mw, guw}),
-                proj(w, n + ".mlp.w2", {mlpw, mw}),
-            };
-        }
-    }
-    int dev;
-    Proj patch, a1, a2;
-    std::array<Layer, vision::layers> layers;
-    const Bf16* fnorm;
-    Bounds b;
-    DeviceBuffer storage;
-};
-VisionEncoder::VisionEncoder(const RankWeights& w) : state_(std::make_shared<State>(w)) {
+cudaError_t vision_attend(const void* qkv, void* out, int32_t rows, cudaStream_t s) {
+    attn_k<<<dim3((rows + tr - 1) / tr, nheads), tr, 0, s>>>(static_cast<const Bf16*>(qkv),
+                                                             static_cast<Bf16*>(out), rows);
+    return cudaGetLastError();
 }
-void VisionEncoder::reserve_workspace() {
-    constexpr int c = vision::max_image_rows - 2;
-    reserve(state_->storage, state_->dev, {{}, c * ma, c, 0});
+cudaError_t vision_add(void* r, const void* b, int32_t n, cudaStream_t s) {
+    return launch_1d(add_k, n, s, static_cast<Bf16*>(r), static_cast<const Bf16*>(b));
 }
-size_t VisionEncoder::device_bytes() const noexcept {
-    return state_->storage.size();
+cudaError_t vision_gate(const void* gu, void* out, int32_t n, cudaStream_t s) {
+    return launch_1d(gate_k, n, s, static_cast<const Bf16*>(gu), static_cast<Bf16*>(out));
 }
-void VisionEncoder::encode(std::span<const float> patches, std::span<const VisionGrid> grids,
-                           void* out_ptr, cudaStream_t s) {
-    size_t rows = 0;
-    size_t elems = 0;
-    for (const auto g : grids) {
-        const auto img = geometry(g);
-        rows += img.out;
-        if (rows > max_positions)
-            throw std::invalid_argument("DeepSeek vision spans exceed the context limit");
-        elems += static_cast<size_t>(img.p) * pw;
-    }
-    if (patches.size() != elems || (rows != 0 && out_ptr == nullptr))
-        throw std::invalid_argument("Invalid DeepSeek vision encoder buffers");
-    if (rows == 0)
-        return;
-    const DeviceGuard guard(state_->dev);
-    auto* out = static_cast<Bf16*>(out_ptr);
-    auto& st = *state_;
-    try {
-        for (const auto g : grids) {
-            const auto img = geometry(g);
-            const size_t el = static_cast<size_t>(img.p) * pw;
-            const auto ws = reserve(st.storage, st.dev, img);
-            auto* in = reinterpret_cast<float*>(ws.prj);
-            copy_h2d(in, el * sizeof(float), patches.data(), s);
-            launch_1d(cvt_k, img.p * pw, s, in, ws.mid);
-            project(ws.mid, st.patch, ws.res, img.p, s);
-            launch_1d(rope_k, img.p * rp, s, ws.rot, g);
-            for (const auto& l : st.layers) {
-                rms(ws.res, l.n1, ws.mid, img.p, s);
-                project(ws.mid, l.qkv, ws.prj, img.p, s);
-                launch_1d(rot_k, img.p * nheads * rp, s, ws.prj, ws.rot);
-                attn_k<<<dim3((img.p + tr - 1) / tr, nheads), tr, 0, s>>>(ws.prj, ws.mid, img.p);
-                check_cuda(cudaGetLastError());
-                project(ws.mid, l.attn, ws.prj, img.p, s);
-                launch_1d(add_k, img.p * mw, s, ws.res, ws.prj);
-                rms(ws.res, l.n2, ws.mid, img.p, s);
-                project(ws.mid, l.gu, ws.prj, img.p, s);
-                launch_1d(gate_k, img.p * mlpw, s, ws.prj, ws.mid);
-                project(ws.mid, l.dn, ws.prj, img.p, s);
-                launch_1d(add_k, img.p * mw, s, ws.res, ws.prj);
-            }
-            rms(ws.res, st.fnorm, ws.res, img.p, s);
-            launch_1d(merge_k, img.c * mgw, s, ws.res, ws.mid, g, img.mg);
-            project(ws.mid, st.a1, ws.prj, img.c, s);
-            launch_1d(gelu_k, img.c * hidden_width, s, ws.prj);
-            project(ws.prj, st.a2, ws.mid, img.c, s);
-            launch_1d(pack_k, img.out * hidden_width, s, ws.mid, st.b, img.mg.width, out);
-            check_cuda(cudaStreamSynchronize(s));
-            patches = patches.subspan(el);
-            out += static_cast<size_t>(img.out) * hidden_width;
-        }
-    } catch (...) {
-        static_cast<void>(cudaStreamSynchronize(s));
-        throw;
-    }
+cudaError_t vision_merge(const void* in, void* out, int32_t gh, int32_t gw, int32_t mh, int32_t mw_,
+                         int32_t n, cudaStream_t s) {
+    return launch_1d(merge_k, n, s, static_cast<const Bf16*>(in), static_cast<Bf16*>(out),
+                     VisionGrid{gh, gw}, VisionGrid{mh, mw_});
+}
+cudaError_t vision_gelu(void* in, int32_t n, cudaStream_t s) {
+    return launch_1d(gelu_k, n, s, static_cast<Bf16*>(in));
+}
+cudaError_t vision_pack(const void* in, SglangOpsDeepSeekVisionBoundsV1 bounds, int32_t mw_,
+                        void* out, int32_t n, cudaStream_t s) {
+    const Bounds b{
+        static_cast<const Bf16*>(bounds.start),
+        static_cast<const Bf16*>(bounds.nl),
+        static_cast<const Bf16*>(bounds.end),
+    };
+    return launch_1d(pack_k, n, s, static_cast<const Bf16*>(in), b, mw_, static_cast<Bf16*>(out));
 }
 }

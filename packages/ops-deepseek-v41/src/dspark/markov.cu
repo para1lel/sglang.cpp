@@ -1,13 +1,17 @@
-#include "sglang/model_deepseek_v41/attention.h"
+#include "sglang/ops_deepseek_v41/detail/kernels.h"
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cuda/functional>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
-#include <stdexcept>
-namespace sglang::deepseek_v41 {
+namespace sglang::ops_deepseek_v41 {
 namespace {
+using namespace sglang::deepseek_v41;
+using DraftDraws = SglangOpsDeepSeekDraftDrawsV1;
+using DraftSamplingBatch = SglangOpsDeepSeekDraftSamplingBatchV1;
+using DraftContext = SglangOpsDeepSeekDraftContextV1;
+using DraftContextBatch = SglangOpsDeepSeekDraftContextBatchV1;
 constexpr int32_t threads = 256, warp_w = 32, m_rank = 256, m_rows = 16, m_cols = 8, m_copy = 8;
 constexpr int32_t m_tile_cols = (threads / warp_w) * m_cols, tok_per_tile = 4096;
 constexpr int32_t tiles = (vocabulary + tok_per_tile - 1) / tok_per_tile;
@@ -291,67 +295,42 @@ __global__ void gather_context_batch_kernel(DraftContextBatch b, uint4* ctx, int
         slots[global_row] = (static_cast<int64_t>(it.lane) * draft_window) + (p % draft_window);
     }
 }
-void add_branch(cudaGraph_t graph, cudaStream_t stream, const int32_t* active, int32_t target,
-                const std::function<void(int32_t)>& enqueue) {
+}
+cudaError_t add_graph_switch_branch(cudaGraph_t graph, const int32_t* active, int32_t target,
+                                    cudaGraph_t* body_graph_out) {
+    if (body_graph_out == nullptr)
+        return cudaErrorInvalidValue;
     cudaGraphConditionalHandle handle{};
-    check_cuda(cudaGraphConditionalHandleCreate(&handle, graph, 0, cudaGraphCondAssignDefault));
+    if (const auto e =
+            cudaGraphConditionalHandleCreate(&handle, graph, 0, cudaGraphCondAssignDefault);
+        e != cudaSuccess)
+        return e;
     cudaGraphNodeParams br{};
     br.type = cudaGraphNodeTypeConditional, br.conditional.handle = handle,
     br.conditional.type = cudaGraphCondTypeIf, br.conditional.size = 1;
     cudaGraphNode_t cond = nullptr;
     cudaGraphNode_t sel = nullptr;
-    check_cuda(cudaGraphAddNode(&cond, graph, nullptr, nullptr, 0, &br));
+    if (const auto e = cudaGraphAddNode(&cond, graph, nullptr, nullptr, 0, &br); e != cudaSuccess)
+        return e;
     auto active_ptr = reinterpret_cast<uintptr_t>(active);
     void* args[] = {&active_ptr, &target, &handle};
     cudaKernelNodeParams kern{};
     kern.func = reinterpret_cast<void*>(select_branch), kern.gridDim = kern.blockDim = dim3(1),
     kern.kernelParams = args;
-    check_cuda(cudaGraphAddKernelNode(&sel, graph, nullptr, 0, &kern));
-    check_cuda(cudaGraphAddDependencies(graph, &sel, &cond, nullptr, 1));
-    check_cuda(cudaStreamBeginCaptureToGraph(stream, br.conditional.phGraph_out[0], nullptr,
-                                             nullptr, 0, cudaStreamCaptureModeRelaxed));
-    try {
-        enqueue(target);
-    } catch (...) {
-        cudaGraph_t disc = nullptr;
-        static_cast<void>(cudaStreamEndCapture(stream, &disc));
-        throw;
-    }
-    cudaGraph_t cap = nullptr;
-    check_cuda(cudaStreamEndCapture(stream, &cap));
+    if (const auto e = cudaGraphAddKernelNode(&sel, graph, nullptr, 0, &kern); e != cudaSuccess)
+        return e;
+    if (const auto e = cudaGraphAddDependencies(graph, &sel, &cond, nullptr, 1); e != cudaSuccess)
+        return e;
+    *body_graph_out = br.conditional.phGraph_out[0];
+    return cudaSuccess;
 }
-}
-bool DecodeGraph::capture_switch(const int32_t* active, int32_t first, int32_t last,
-                                 const std::function<void(int32_t)>& enqueue) {
-    if (exec_)
-        return false;
-    const DeviceGuard guard(device_);
-    cudaGraph_t graph = nullptr;
-    check_cuda(cudaGraphCreate(&graph, 0));
-    cudaGraphExec_t raw = nullptr;
-    try {
-        for (int32_t t = first; t <= last; ++t)
-            add_branch(graph, stream_, active, t, enqueue);
-        check_cuda(cudaGraphInstantiate(&raw, graph, 0));
-    } catch (...) {
-        static_cast<void>(cudaGraphDestroy(graph));
-        throw;
-    }
-    static_cast<void>(cudaGraphDestroy(graph));
-    const int dev = device_;
-    exec_ = {raw, [dev](cudaGraphExec_t e) {
-                 int prev = -1;
-                 if (cudaGetDevice(&prev) == cudaSuccess && cudaSetDevice(dev) == cudaSuccess) {
-                     static_cast<void>(cudaGraphExecDestroy(e));
-                     static_cast<void>(cudaSetDevice(prev));
-                 }
-             }};
-    return true;
-}
-cudaError_t draft_sample_bucket(const DraftSamplingBatch& batch, int32_t bucket,
+cudaError_t draft_sample_bucket(const DraftSamplingBatch* batch_ptr, int32_t bucket,
                                 cudaStream_t stream) {
     if (bucket <= 0)
         return bucket == 0 ? cudaSuccess : cudaErrorInvalidValue;
+    if (batch_ptr == nullptr)
+        return cudaErrorInvalidValue;
+    const auto& batch = *batch_ptr;
     const auto n = static_cast<int64_t>(bucket);
     auto* cum = static_cast<double*>(batch.scratch);
     auto* maxv = reinterpret_cast<float*>(cum + (n * threads * prefixes));
@@ -379,8 +358,11 @@ cudaError_t draft_sample_bucket(const DraftSamplingBatch& batch, int32_t bucket,
     }
     return cudaSuccess;
 }
-cudaError_t draft_context_inputs(const DraftContext& ctx, void* context, int32_t* positions,
+cudaError_t draft_context_inputs(const DraftContext* ctx_ptr, void* context, int32_t* positions,
                                  int64_t* slots, cudaStream_t stream) {
+    if (ctx_ptr == nullptr)
+        return cudaErrorInvalidValue;
+    const auto& ctx = *ctx_ptr;
     if (ctx.count == 0)
         return cudaSuccess;
     if (ctx.count < 0 || ctx.taps[0] == nullptr || ctx.taps[1] == nullptr ||
@@ -395,8 +377,11 @@ cudaError_t draft_context_inputs(const DraftContext& ctx, void* context, int32_t
         static_cast<__nv_bfloat16*>(context), positions, slots, ctx.lane, ctx.first, ctx.count);
     return cudaGetLastError();
 }
-cudaError_t draft_context_inputs_batch(const DraftContextBatch& b, void* context,
+cudaError_t draft_context_inputs_batch(const DraftContextBatch* b_ptr, void* context,
                                        int32_t* positions, int64_t* slots, cudaStream_t stream) {
+    if (b_ptr == nullptr)
+        return cudaErrorInvalidValue;
+    const auto& b = *b_ptr;
     if (b.total_rows == 0 || b.lanes == 0)
         return cudaSuccess;
     if (b.total_rows < 0 || b.lanes < 0 || b.lanes > 24 || context == nullptr ||

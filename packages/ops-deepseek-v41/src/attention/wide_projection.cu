@@ -1,4 +1,4 @@
-#include "sglang/model_deepseek_v41/attention.h"
+#include "sglang/ops_deepseek_v41/detail/kernels.h"
 #include <cutlass/cutlass.h>
 #include <cutlass/epilogue/collective/collective_builder.hpp>
 #include <cutlass/gemm/collective/collective_builder.hpp>
@@ -6,29 +6,31 @@
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-#include <array>
+#include <algorithm>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <unordered_map>
 #include <utility>
-namespace sglang::deepseek_v41 {
+namespace sglang::ops_deepseek_v41 {
 namespace {
 using Input = cutlass::float_e4m3_t;
 using Scale = cutlass::float_ue8m0_t;
 using Output = cutlass::bfloat16_t;
 using Row = cutlass::layout::RowMajor;
 using Column = cutlass::layout::ColumnMajor;
-constexpr int kScW = 32, kScR = 128, kScTc = 4, kOutG = 8, kInterW = 8192;
+constexpr int kScW = 32, kScR = 128, kScTc = 4;
 constexpr unsigned kThr = 256;
 constexpr size_t kWideGemmCacheCap = 32768;
-struct PackedProj {
-    const uint8_t *in, *sc;
-    Matrix w;
-    void* out;
-    int rows, groups, sms, device;
-};
+int32_t set_err(SglangErrorV1* err, const char* msg) noexcept {
+    if (err != nullptr && msg != nullptr) {
+        const size_t n = std::min(std::strlen(msg), sizeof(err->message) - 1);
+        std::memcpy(err->message, msg, n);
+        err->message[n] = '\0';
+    }
+    return -1;
+}
 struct WideGemmKey {
     const void *in, *sc, *wd, *ws, *out;
     int rows, wrows, wcols, groups, sms, device;
@@ -48,7 +50,7 @@ struct WideGemmKeyHash {
     }
 };
 template <typename Cols = cute::_256, bool Use1Sm = false>
-void launch(const PackedProj& op, cudaStream_t s) {
+int32_t launch(const SglangOpsDeepSeekWideProjV1& op, cudaStream_t s, SglangErrorV1* err) {
     using Rows = cute::conditional_t<Use1Sm, cute::_128, cute::_256>;
     using Tile = cute::Shape<Rows, Cols, cute::_128>;
     using Cl = cute::Shape<cute::conditional_t<Use1Sm, cute::_1, cute::_2>, cute::_1, cute::_1>;
@@ -107,14 +109,15 @@ void launch(const PackedProj& op, cudaStream_t s) {
         auto built = std::make_shared<Gemm>();
         if (const auto st = built->initialize(args, nullptr, nullptr);
             st != cutlass::Status::kSuccess)
-            throw std::runtime_error(cutlassGetStatusString(st));
+            return set_err(err, cutlassGetStatusString(st));
         const std::scoped_lock lock(mu);
         if (cache.size() >= kWideGemmCacheCap)
             cache.clear();
         gemm = cache.emplace(key, std::move(built)).first->second;
     }
     if (const auto st = gemm->run(s); st != cutlass::Status::kSuccess)
-        throw std::runtime_error(cutlassGetStatusString(st));
+        return set_err(err, cutlassGetStatusString(st));
+    return 0;
 }
 __host__ __device__ int pad_rows(int r) {
     return (r + kScR - 1) / kScR * kScR;
@@ -140,10 +143,10 @@ __global__ void pack_scales(ScalePack p) {
     const int src = p.weight ? (((g * p.rows) + r) / kScW) : ((r * p.groups) + g);
     p.out[(g * gs) + sc_off(r, c, p.cols)] = r < p.rows ? p.in[(src * p.cols) + c] : 0;
 }
-void swizzle(const ScalePack& p, cudaStream_t s) {
+cudaError_t swizzle(const ScalePack& p, cudaStream_t s) {
     const auto n = static_cast<unsigned>(pad_rows(p.rows) * p.cols * p.groups);
     pack_scales<<<(n + kThr - 1) / kThr, kThr, 0, s>>>(p);
-    check_cuda(cudaGetLastError());
+    return cudaGetLastError();
 }
 __global__ void quantize(const uint2* in, uint32_t* out, uint8_t* sc, int2 sh) {
     const auto idx = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
@@ -176,114 +179,26 @@ __global__ void quantize(const uint2* in, uint32_t* out, uint8_t* sc, int2 sh) {
     if (idx % 8 == 0)
         sc[off] = static_cast<uint8_t>(exp);
 }
-void pack_bf16(const void* in, uint8_t* out, uint8_t* sc, int2 sh, cudaStream_t s) {
-    const auto n = static_cast<unsigned>(pad_rows(sh.x) * sh.y / 4);
+}
+cudaError_t wide_swizzle_scales(const uint8_t* in, uint8_t* out, int32_t rows, int32_t cols,
+                                int32_t groups, int32_t weight, cudaStream_t s) {
+    return swizzle({in, out, rows, cols, groups, weight != 0}, s);
+}
+cudaError_t wide_pack_bf16(const void* in, uint8_t* out, uint8_t* sc, int32_t rows, int32_t cols,
+                           cudaStream_t s) {
+    const auto n = static_cast<unsigned>(pad_rows(rows) * cols / 4);
     quantize<<<(n + kThr - 1) / kThr, kThr, 0, s>>>(
-        static_cast<const uint2*>(in), reinterpret_cast<uint32_t*>(out), sc, {sh.x, sh.y / kScW});
-    check_cuda(cudaGetLastError());
+        static_cast<const uint2*>(in), reinterpret_cast<uint32_t*>(out), sc, {rows, cols / kScW});
+    return cudaGetLastError();
 }
-auto projs(WideAttentionWeights& w) {
-    return std::array{
-        std::pair{&w.query_a, 1},      std::pair{&w.query_b, 1},  std::pair{&w.window_kv, 1},
-        std::pair{&w.output_a, kOutG}, std::pair{&w.output_b, 1},
-    };
-}
-size_t sc_bytes(Matrix m, int g) {
-    return static_cast<size_t>(pad_rows(m.rows / g)) * m.cols / kScW * g;
-}
-}
-WideAttentionProjection::WideAttentionProjection(int dev) : device_(dev) {
-    cudaDeviceProp p{};
-    check_cuda(cudaGetDeviceProperties(&p, dev));
-    if (p.major == 10 && p.minor == 0 && p.multiProcessorCount == 148)
-        sm_count_ = p.multiProcessorCount;
-}
-bool WideAttentionProjection::enabled(int32_t rows) const noexcept {
-    return sm_count_ != 0 && rows >= wide_projection_threshold;
-}
-bool WideAttentionProjection::prepared() const noexcept {
-    return weight_scales_.size() != 0;
-}
-void WideAttentionProjection::prepare(std::span<WideAttentionWeights> weights, cudaStream_t s) {
-    if (prepared())
-        return;
-    size_t bytes = 0;
-    for (auto& l : weights)
-        for (const auto [m, g] : projs(l))
-            bytes += sc_bytes(*m, g);
-    weight_scales_.reserve(device_, bytes);
-    auto* dst = static_cast<uint8_t*>(weight_scales_.data());
-    for (auto& l : weights)
-        for (const auto [m, g] : projs(l))
-            swizzle({m->scales, dst, m->rows / g, m->cols / kScW, g, true}, s),
-                m->scales = dst, dst += sc_bytes(*m, g);
-}
-void WideAttentionProjection::reserve() {
-    const auto r = static_cast<size_t>(wide_projection_tile);
-    input_.reserve(device_, r * kInterW), scales_.reserve(device_, r * (4096 * kOutG / kScW)),
-        intermediate_.reserve(device_, r * kInterW * sizeof(Output));
-}
-void WideAttentionProjection::project(Matrix w, const WideProjectionBatch& b) const {
-    auto* in = static_cast<uint8_t*>(input_.data());
-    auto* sc = static_cast<uint8_t*>(scales_.data());
-    pack_bf16(b.input, in, sc, {b.rows, w.cols}, b.stream),
-        launch({in, sc, w, b.output, b.rows, 1, sm_count_, device_}, b.stream);
-}
-bool WideAttentionProjection::try_project_1sm(Matrix w, const WideProjectionBatch& b) const {
-    if (b.rows <= 0 || b.rows >= wide_projection_min_rows || !prepared())
-        return false;
-    auto* in = static_cast<uint8_t*>(input_.data());
-    auto* sc = static_cast<uint8_t*>(scales_.data());
-    pack_bf16(b.input, in, sc, {b.rows, w.cols}, b.stream),
-        launch<cute::_64, true>({in, sc, w, b.output, b.rows, 1, sm_count_, device_}, b.stream);
-    return true;
-}
-bool WideAttentionProjection::try_project_output_1sm(const WideAttentionWeights& w,
-                                                     const uint8_t* in_sc,
-                                                     const WideProjectionBatch& b) const {
-    if (b.rows <= 0 || b.rows >= wide_projection_min_rows || !prepared())
-        return false;
-    auto* in = static_cast<uint8_t*>(input_.data());
-    auto* sc = static_cast<uint8_t*>(scales_.data());
-    swizzle({in_sc, sc, b.rows, w.output_a.cols / kScW, kOutG, false}, b.stream);
-    launch<cute::_64, true>(
-        {
-            static_cast<const uint8_t*>(b.input),
-            sc,
-            w.output_a,
-            intermediate_.data(),
-            b.rows,
-            kOutG,
-            sm_count_,
-            device_,
-        },
-        b.stream);
-    pack_bf16(intermediate_.data(), in, sc, {b.rows, w.output_b.cols}, b.stream),
-        launch<cute::_64, true>({in, sc, w.output_b, b.output, b.rows, 1, sm_count_, device_},
-                                b.stream);
-    return true;
-}
-void WideAttentionProjection::project_output(const WideAttentionWeights& w, const uint8_t* in_sc,
-                                             const WideProjectionBatch& b) const {
-    auto* in = static_cast<uint8_t*>(input_.data());
-    auto* sc = static_cast<uint8_t*>(scales_.data());
-    swizzle({in_sc, sc, b.rows, w.output_a.cols / kScW, kOutG, false}, b.stream);
-    launch(
-        {
-            static_cast<const uint8_t*>(b.input),
-            sc,
-            w.output_a,
-            intermediate_.data(),
-            b.rows,
-            kOutG,
-            sm_count_,
-            device_,
-        },
-        b.stream);
-    pack_bf16(intermediate_.data(), in, sc, {b.rows, w.output_b.cols}, b.stream),
-        launch({in, sc, w.output_b, b.output, b.rows, 1, sm_count_, device_}, b.stream);
-}
-size_t WideAttentionProjection::device_bytes() const noexcept {
-    return input_.size() + scales_.size() + intermediate_.size() + weight_scales_.size();
+int32_t wide_gemm(const SglangOpsDeepSeekWideProjV1* op, int32_t use_1sm, cudaStream_t s,
+                  SglangErrorV1* err) {
+    if (op == nullptr)
+        return set_err(err, "Missing wide projection request");
+    try {
+        return use_1sm != 0 ? launch<cute::_64, true>(*op, s, err) : launch(*op, s, err);
+    } catch (...) {
+        return set_err(err, "Wide projection GEMM failed");
+    }
 }
 }

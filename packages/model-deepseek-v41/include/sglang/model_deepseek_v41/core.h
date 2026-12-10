@@ -203,7 +203,8 @@ struct MegaMoeWorkspace {
     MegaMoeWorkspace& operator=(MegaMoeWorkspace&&) = delete;
     size_t bytes() const noexcept;
     void bind(int l, const std::array<const MegaMoeWeights*, dep_ranks>& w,
-              const std::array<int, dep_ranks>& devices, MegaMoePass pass = MegaMoePass::target);
+              const std::array<int, dep_ranks>& devices,
+              MegaMoePass pass = MegaMoePass::target) const;
     void forward(int l, const std::array<FfnRank, dep_ranks>& r,
                  MegaMoePass pass = MegaMoePass::target) const;
     void prepare_capture(int l, int rank, const FfnRank& r,

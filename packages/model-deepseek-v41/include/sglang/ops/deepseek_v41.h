@@ -149,6 +149,15 @@ cudaError_t attention_rotary_rows(const int32_t* p, const float* f, float* rot, 
 size_t index_workspace(int32_t r, int32_t max_visible, bool res);
 cudaError_t index_select_bounded(const uint8_t* q, const void* w, IndexPlan pl, float weight_scale,
                                  void* workspace, cudaStream_t s);
+inline constexpr int32_t fused_sparse_prefill_kv_limit = 393216,
+                         fused_sparse_prefill_tile_limit = 256,
+                         compact_sparse_prefill_tile_limit = 128;
+int32_t fused_sparse_prefill_shared_kv_limit();
+cudaError_t gather_sparse_prefill(PrefillCache c, void* kv, cudaStream_t s);
+size_t fast_sparse_prefill_workspace(int32_t n);
+cudaError_t fast_sparse_prefill(PrefillBatch b, void* ws, cudaStream_t s);
+size_t compact_sparse_prefill_workspace(int32_t n);
+cudaError_t compact_sparse_prefill(PrefillBatch b, PrefillCache c, void* ws, cudaStream_t s);
 cudaError_t mhc_expand(const void* in, void* res, float* pre, int32_t n, int32_t w, cudaStream_t s);
 cudaError_t mhc_mix(const void* res, const float* pr, const float* sc, const float* bs, float* c,
                     int32_t n, int32_t w, float ne, float me, int32_t it, cudaStream_t s,

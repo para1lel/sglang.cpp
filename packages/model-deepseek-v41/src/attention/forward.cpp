@@ -1,5 +1,4 @@
 #include "sglang/model_deepseek_v41/attention.h"
-#include "sglang/ops/detail/internal.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>

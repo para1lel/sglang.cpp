@@ -1,5 +1,5 @@
-#include "sglang/ops/deepseek_v41.h"
-#include "sglang/ops/detail/internal.h"
+#include "sglang/ops_deepseek_v41/detail/ops.h"
+#include "sglang/ops_deepseek_v41/detail/internal.h"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>

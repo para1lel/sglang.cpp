@@ -1,9 +1,9 @@
-#include "sglang/model_deepseek_v41/core.h"
-#include "sglang/ops/deepseek_v41.h"
+#include "sglang/ops_deepseek_v41/detail/kernels.h"
 #include <cuda_bf16.h>
 #include <algorithm>
-namespace sglang::deepseek_v41 {
+namespace sglang::ops_deepseek_v41 {
 namespace {
+using namespace sglang::deepseek_v41;
 constexpr int kTileRows = 64;
 constexpr int kTileK = 64;
 constexpr int kStages = 2;
@@ -225,30 +225,29 @@ __global__ void prenorm_coefficients(const float* dots, int rows, const float* s
         out[idx] = logit;
 }
 }
-size_t mhc_tf32_scratch_bytes(int rows) noexcept {
+size_t mhc_tf32_scratch_bytes(int32_t rows) noexcept {
     if (rows <= 0)
         return 0;
     const auto n = static_cast<size_t>(rows);
     const auto s = static_cast<size_t>(tf32_splits(rows));
     return std::max(s * n, size_t{16} * std::min(n, size_t{512})) * kDirectParts * sizeof(float);
 }
-void mhc_mix_tf32(const MhcWeights& w, const void* res, float* cur, float* dots, int rows,
-                  cudaStream_t s) {
+cudaError_t mhc_mix_tf32(const float* proj, const float* scale, const float* base, const void* res,
+                         float* cur, float* dots, int32_t rows, cudaStream_t s) {
     if (rows <= 0)
-        return;
-    if (dots == nullptr || rows <= 256) {
-        check_cuda(mhc_mix(res, w.projection, w.scale, w.base, cur, rows, hidden_width, rms_epsilon,
-                           kMixEps, kSinkhorn, s, MhcPrecision::tf32));
-        return;
-    }
+        return cudaSuccess;
+    if (dots == nullptr || rows <= 256)
+        return deepseek_v41::mhc_mix(res, proj, scale, base, cur, rows, hidden_width, rms_epsilon,
+                                     kMixEps, kSinkhorn, s, MhcPrecision::tf32);
     const int splits = tf32_splits(rows);
     const dim3 grid(static_cast<unsigned>((rows + kTileRows - 1) / kTileRows),
                     static_cast<unsigned>(splits));
-    prenorm_project<<<grid, kThreads, 0, s>>>(static_cast<const __nv_bfloat16*>(res), w.projection,
-                                              dots, rows);
-    check_cuda(cudaGetLastError());
-    prenorm_coefficients<<<static_cast<unsigned>(rows), kWarp, 0, s>>>(dots, rows, w.scale, w.base,
+    prenorm_project<<<grid, kThreads, 0, s>>>(static_cast<const __nv_bfloat16*>(res), proj, dots,
+                                              rows);
+    if (const auto e = cudaGetLastError(); e != cudaSuccess)
+        return e;
+    prenorm_coefficients<<<static_cast<unsigned>(rows), kWarp, 0, s>>>(dots, rows, scale, base,
                                                                        splits, cur);
-    check_cuda(cudaGetLastError());
+    return cudaGetLastError();
 }
 }

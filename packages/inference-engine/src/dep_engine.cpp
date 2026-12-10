@@ -464,7 +464,7 @@ struct DepEngine final : EngineService {
         }
     }
     int prefill_cap(bool any_decode, int pre_ranks) const noexcept {
-        static constexpr std::array<int, 5> kCaps{2048, 2048, 3072, 4096, 4608};
+        static constexpr std::array<int, 5> kCaps{2048, 2048, 3072, 4096, 4096};
         const int idx = dp_ranks == 1 ? 0 : std::clamp(pre_ranks, 0, 4);
         return std::min(opt.dep.max_target_rows, any_decode ? kCaps[static_cast<Sz>(idx)] : 8192);
     }
@@ -701,11 +701,11 @@ struct DepEngine final : EngineService {
             return std::max(0, d.debt - 1);
         const bool big = d.max_pre_rows > 1024;
         if (d.dec_lanes >= 76)
-            return big ? 5 : 3;
+            return big ? 6 : 4;
         if (d.dec_lanes >= 56)
-            return big ? 3 : 2;
+            return big ? 4 : 3;
         if (d.dec_lanes >= 36)
-            return big ? 2 : 1;
+            return big ? 3 : 1;
         return static_cast<int>(d.dec_lanes >= 16 && d.pre_ranks <= 2 && big);
     }
     bool decide_skip_prefill(int dec_lanes, int ready_pre, int& debt, int& hold) const noexcept {
@@ -715,11 +715,10 @@ struct DepEngine final : EngineService {
             return hold = 0, true;
         if (ready_pre <= 0 || ready_pre >= 3 || dec_lanes < 36)
             return hold = 0, false;
-        int lim = dec_lanes >= 56 ? 4 : 2;
-        if (dec_lanes >= 76)
-            lim = 5;
-        if (ready_pre == 2)
-            lim = dec_lanes >= 76 ? 2 : static_cast<int>(dec_lanes >= 56);
+        const int tier = static_cast<int>(dec_lanes >= 56) + static_cast<int>(dec_lanes >= 76);
+        static constexpr std::array<int, 3> kLim1{3, 5, 6};
+        static constexpr std::array<int, 3> kLim2{1, 2, 3};
+        const int lim = (ready_pre == 2 ? kLim2 : kLim1)[static_cast<Sz>(tier)];
         const bool skip = hold < lim;
         return hold = skip ? hold + 1 : 0, skip;
     }

@@ -384,6 +384,141 @@ __global__ void barrier_plan_routed_dispatch(PeerTable peers, RankArena arena, B
     __syncthreads();
     pdl_trigger();
 }
+struct MultiPlanScratch {
+    uint32_t* offsets;
+    uint32_t* cursors;
+    int32_t* rank_n;
+};
+__device__ __forceinline__ MultiPlanScratch plan_scratch(const RankArena& arena) {
+    auto* p = reinterpret_cast<uint32_t*>(arena.grouped_act_fp8);
+    return {p, p + 512, reinterpret_cast<int32_t*>(p + 1024)};
+}
+struct MultiSlice {
+    int pr, n, n4, beg4, end4;
+    bool is_last;
+};
+__device__ __forceinline__ MultiSlice make_multi_slice(const DispatchConfig& cfg,
+                                                       const int32_t* rank_n) {
+    const int nblks =
+        cfg.local_only != 0 ? static_cast<int>(gridDim.x) : static_cast<int>(gridDim.x) / dep_ranks;
+    const int pr = cfg.local_only != 0 ? cfg.self : static_cast<int>(blockIdx.x) / nblks;
+    const int lblk =
+        cfg.local_only != 0 ? static_cast<int>(blockIdx.x) : static_cast<int>(blockIdx.x) % nblks;
+    const int n = cfg.local_only != 0 ? rank_n[0] : rank_n[pr];
+    const int n4 = n / 4;
+    const int chunk4 = (n4 + nblks - 1) / nblks;
+    const int beg4 = min(n4, lblk * chunk4);
+    const int end4 = min(n4, beg4 + chunk4);
+    return {pr, n, n4, beg4, end4, lblk == nblks - 1};
+}
+__global__ void barrier_zero_multi(PeerTable peers, RankArena arena, BarrierSpec bar,
+                                   DispatchConfig cfg) {
+    __shared__ uint64_t ep;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (cfg.local_only == 0)
+        run_p2p_barrier(peers, cfg.self, arena.local_epoch, arena.staged_rows,
+                        bar.publish_req_rows != 0 ? arena.req_rows : nullptr, bar.static_rows, ep);
+    if (tid < cfg.local_experts)
+        arena.tokens_per_expert[tid] = 0;
+    const auto sc = plan_scratch(arena);
+    if (cfg.local_only != 0) {
+        if (tid == 0) {
+            const int rows = bar.static_rows >= 0 ? bar.static_rows : *arena.req_rows;
+            sc.rank_n[0] = rows * cfg.top_k;
+        }
+    } else if (tid < dep_ranks) {
+        sc.rank_n[tid] = (*peers.staged_rows[tid]) * cfg.top_k;
+    }
+    __syncthreads();
+    pdl_trigger();
+}
+__global__ void count_routed_multi(PeerTable peers, RankArena arena, DispatchConfig cfg) {
+    pdl_wait();
+    __shared__ uint32_t s_cnt[max_local_experts];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    for (int e = tid; e < cfg.local_experts; e += bdim)
+        s_cnt[e] = 0U;
+    __syncthreads();
+    const auto sc = plan_scratch(arena);
+    const auto sl = make_multi_slice(cfg, sc.rank_n);
+    const int32_t* ids = peers.topk_idx[sl.pr];
+    const auto* v4 = reinterpret_cast<const int4*>(ids);
+    for (int i = sl.beg4 + tid; i < sl.end4; i += bdim) {
+        const int4 v = v4[i];
+        count_route(v.x, cfg.base_expert, cfg.local_experts, s_cnt);
+        count_route(v.y, cfg.base_expert, cfg.local_experts, s_cnt);
+        count_route(v.z, cfg.base_expert, cfg.local_experts, s_cnt);
+        count_route(v.w, cfg.base_expert, cfg.local_experts, s_cnt);
+    }
+    if (sl.is_last)
+        for (int i = (sl.n4 * 4) + tid; i < sl.n; i += bdim)
+            count_route(ids[i], cfg.base_expert, cfg.local_experts, s_cnt);
+    __syncthreads();
+    for (int e = tid; e < cfg.local_experts; e += bdim)
+        if (s_cnt[e] != 0U)
+            atomicAdd(reinterpret_cast<uint32_t*>(&arena.tokens_per_expert[e]), s_cnt[e]);
+    __syncthreads();
+    pdl_trigger();
+}
+__global__ void scan_routed_multi(RankArena arena, DispatchConfig cfg) {
+    pdl_wait();
+    __shared__ uint32_t counts[max_local_experts];
+    __shared__ uint32_t sf_offs[max_local_experts + 1];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < cfg.local_experts)
+        counts[tid] = static_cast<uint32_t>(arena.tokens_per_expert[tid]);
+    __syncthreads();
+    const auto sc = plan_scratch(arena);
+    scan_experts(tid, cfg, counts, {sc.offsets, sf_offs, sc.cursors}, arena);
+    __syncthreads();
+    pdl_trigger();
+}
+__global__ void assign_routed_multi(PeerTable peers, RankArena arena, DispatchConfig cfg) {
+    pdl_wait();
+    __shared__ uint32_t s_cnt[max_local_experts];
+    __shared__ uint32_t s_base[max_local_experts];
+    __shared__ uint32_t s_off[max_local_experts];
+    __shared__ uint32_t s_sf[max_local_experts];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    const auto sc = plan_scratch(arena);
+    for (int e = tid; e < cfg.local_experts; e += bdim)
+        s_cnt[e] = 0U, s_off[e] = sc.offsets[e], s_sf[e] = arena.expert_sf_off[e];
+    __syncthreads();
+    const auto sl = make_multi_slice(cfg, sc.rank_n);
+    const int32_t* ids = peers.topk_idx[sl.pr];
+    const auto* v4 = reinterpret_cast<const int4*>(ids);
+    for (int i = sl.beg4 + tid; i < sl.end4; i += bdim) {
+        const int4 v = v4[i];
+        count_route(v.x, cfg.base_expert, cfg.local_experts, s_cnt);
+        count_route(v.y, cfg.base_expert, cfg.local_experts, s_cnt);
+        count_route(v.z, cfg.base_expert, cfg.local_experts, s_cnt);
+        count_route(v.w, cfg.base_expert, cfg.local_experts, s_cnt);
+    }
+    if (sl.is_last)
+        for (int i = (sl.n4 * 4) + tid; i < sl.n; i += bdim)
+            count_route(ids[i], cfg.base_expert, cfg.local_experts, s_cnt);
+    __syncthreads();
+    for (int e = tid; e < cfg.local_experts; e += bdim)
+        if (s_cnt[e] != 0U)
+            s_base[e] = atomicAdd(&sc.cursors[e], s_cnt[e]);
+    __syncthreads();
+    const ScanOut out{s_off, s_sf, s_base};
+    for (int i = sl.beg4 + tid; i < sl.end4; i += bdim) {
+        const int4 v = v4[i];
+        const int b = i * 4;
+        assign_route({v.x, sl.pr, b, cfg.base_expert}, cfg, out, arena.slot_meta);
+        assign_route({v.y, sl.pr, b + 1, cfg.base_expert}, cfg, out, arena.slot_meta);
+        assign_route({v.z, sl.pr, b + 2, cfg.base_expert}, cfg, out, arena.slot_meta);
+        assign_route({v.w, sl.pr, b + 3, cfg.base_expert}, cfg, out, arena.slot_meta);
+    }
+    if (sl.is_last)
+        for (int i = (sl.n4 * 4) + tid; i < sl.n; i += bdim)
+            assign_route({ids[i], sl.pr, i, cfg.base_expert}, cfg, out, arena.slot_meta);
+    __syncthreads();
+    pdl_trigger();
+}
 __global__ void gather_dispatched_tokens(PeerTable peers, RankArena arena) {
     pdl_wait();
     const uint32_t total = *arena.total_assigned;
@@ -576,9 +711,26 @@ cudaError_t launch_p2p_barrier(const PeerTable* peers, int32_t self, const RankA
 cudaError_t launch_barrier_plan_gather(const PeerTable* peers, const RankArena* arena,
                                        BarrierSpec bar, DispatchConfig cfg, int32_t small_batch,
                                        cudaStream_t stream) {
-    static_cast<void>(small_batch);
     if (peers == nullptr || arena == nullptr)
         return cudaErrorInvalidValue;
+    if (small_batch == 0) {
+        barrier_zero_multi<<<1, 512, 0, stream>>>(*peers, *arena, bar, cfg);
+        if (const auto e = cudaGetLastError(); e != cudaSuccess)
+            return e;
+        if (const auto e =
+                launch_pdl(count_routed_multi, dim3(128), dim3(256), stream, *peers, *arena, cfg);
+            e != cudaSuccess)
+            return e;
+        if (const auto e = launch_pdl(scan_routed_multi, dim3(1), dim3(512), stream, *arena, cfg);
+            e != cudaSuccess)
+            return e;
+        if (const auto e =
+                launch_pdl(assign_routed_multi, dim3(128), dim3(256), stream, *peers, *arena, cfg);
+            e != cudaSuccess)
+            return e;
+        return launch_pdl(gather_dispatched_tokens, dim3(persistent_blocks), dim3(gather_threads),
+                          stream, *peers, *arena);
+    }
     barrier_plan_routed_dispatch<<<1, 512, 0, stream>>>(*peers, *arena, bar, cfg);
     if (const auto e = cudaGetLastError(); e != cudaSuccess)
         return e;

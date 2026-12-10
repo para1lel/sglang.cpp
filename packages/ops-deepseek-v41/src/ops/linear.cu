@@ -775,7 +775,7 @@ template <int Rows> cudaError_t encode_tmap(CUtensorMap& map, MapSpec m) {
                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
         return cudaErrorInvalidValue;
     const std::scoped_lock lock(mu);
-    if (cache.size() >= 4096)
+    if (cache.size() >= 32768)
         cache.clear();
     cache.emplace(key, map);
     return cudaSuccess;

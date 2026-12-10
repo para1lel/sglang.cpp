@@ -7,13 +7,17 @@ if [[ $# == 1 && $1 == fetch-deepseek-v41 ]]; then
     exit
 fi
 
+is_deepseek_mode() {
+    [[ $1 =~ ^deepseek-v41(-c[1-9][0-9]*)?(-screen)?$ ]]
+}
+
 if [[ $# != 4 ||
-      ( $1 != 1 && $1 != 2 && $1 != deepseek-v41 && $1 != deepseek-v41-screen ) ||
+      ( $1 != 1 && $1 != 2 && ! $1 =~ ^deepseek-v41(-c[1-9][0-9]*)?(-screen)?$ ) ||
       $2 != http*://* || -z $3 || -z $4 ]]; then
     printf 'Usage: bash %s %s <url> <served-model> <new-output-dir>\n' \
-        "$0" '<1|2|deepseek-v41|deepseek-v41-screen>' >&2
+        "$0" '<1|2|deepseek-v41|deepseek-v41-screen|deepseek-v41-cN[-screen]>' >&2
     printf '       bash %s fetch-deepseek-v41\n' "$0" >&2
-    printf 'Both DeepSeek modes require AGENTX_SERVER_LOG.\n' >&2
+    printf 'DeepSeek modes require AGENTX_SERVER_LOG.\n' >&2
     exit 2
 fi
 
@@ -29,7 +33,35 @@ trace_source="$cache/traces.jsonl"
 runner=()
 replay_options=(--benchmark-duration 1800)
 export_outputs=(--no-export-outputs-json)
-if [[ $mode == deepseek-v41* ]]; then
+topology=
+duration=1800
+metrics_pid=
+
+cleanup_scraper() {
+    if [[ -n ${metrics_pid:-} ]]; then
+        kill -TERM "$metrics_pid" 2>/dev/null || true
+        wait "$metrics_pid" 2>/dev/null || true
+        metrics_pid=
+    fi
+}
+
+resolve_deepseek_topology() {
+    local detected=${AGENTX_DEEPSEEK_TOPOLOGY:-}
+    if [[ -z $detected && -f ${AGENTX_SERVER_LOG:-} ]]; then
+        detected=$(sed -n 's/^topology=//p' "$AGENTX_SERVER_LOG" | head -n 1 || true)
+    fi
+    topology=${detected:-dep4}
+    case $topology in
+        tp4|tep4|dep4) ;;
+        *)
+            printf 'Unsupported DeepSeek topology %s; expected tp4, tep4, or dep4.\n' \
+                "$topology" >&2
+            exit 2
+            ;;
+    esac
+}
+
+if is_deepseek_mode "$mode"; then
     source "$client_dir/deepseek-v41.sh"
     if [[ $3 != "$deepseek_model" ]]; then
         printf 'Expected served model %s.\n' "$deepseek_model" >&2
@@ -42,14 +74,29 @@ if [[ $mode == deepseek-v41* ]]; then
     trace_sha256=$deepseek_trace_sha256
     trace_source=$deepseek_trace
     selector=semianalysis_cc_traces_weka_062126
-    concurrency=64
+    mode_concurrency=64
+    if [[ $mode =~ ^deepseek-v41-c([1-9][0-9]*)(-screen)?$ ]]; then
+        mode_concurrency=${BASH_REMATCH[1]}
+    fi
+    concurrency=${AGENTX_CONCURRENCY:-$mode_concurrency}
+    if [[ ! $concurrency =~ ^[1-9][0-9]*$ ]]; then
+        printf 'AGENTX_CONCURRENCY must be a positive integer, got %s.\n' "$concurrency" >&2
+        exit 2
+    fi
     duration=3600
-    if [[ $mode == deepseek-v41-screen ]]; then
-        duration=1200
+    if [[ $mode == *-screen ]]; then
+        duration=${AGENTX_SCREEN_SECONDS:-1200}
+        if [[ ! $duration =~ ^[1-9][0-9]*$ ]]; then
+            printf 'AGENTX_SCREEN_SECONDS must be a positive integer, got %s.\n' "$duration" >&2
+            exit 2
+        fi
         export_outputs=(--export-outputs-json)
     fi
     replay_options=(--max-context-length "$deepseek_context" --benchmark-duration "$duration"
         --benchmark-grace-period 30)
+    if (( duration < 900 )); then
+        replay_options+=(--unsafe-override)
+    fi
     runner=(taskset --cpu-list "${AGENTX_CLIENT_CPUS:-84-95}")
     verify_deepseek_checkpoint
 else
@@ -58,13 +105,15 @@ fi
 url=${2%/}
 model=$3
 output=$(realpath -m -- "$4")
-if [[ $mode == deepseek-v41* ]]; then
+if is_deepseek_mode "$mode"; then
     if [[ -z ${AGENTX_SERVER_LOG:-} ]]; then
         printf 'Set AGENTX_SERVER_LOG to the current DeepSeek launch log.\n' >&2
         exit 2
     fi
+    resolve_deepseek_topology
     collector=$client_dir/capture-deepseek-v41-memory.py
-    memory_receipt=$(python3 -B "$collector" "$AGENTX_SERVER_LOG" "$url")
+    memory_receipt=$(python3 -B "$collector" "$AGENTX_SERVER_LOG" "$url" \
+        --topology "$topology" --concurrency "$concurrency")
 fi
 
 work_dir="$cache/replay"
@@ -85,7 +134,7 @@ export XDG_CACHE_HOME="$cache/xdg" HF_HOME="$cache/huggingface"
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 tokenizer_digest=$(sha256sum "$tokenizer/tokenizer.json")
 mmap_dir="$cache/mmap/$trace_sha256/${tokenizer_digest%% *}"
-if [[ $mode == deepseek-v41* ]]; then
+if is_deepseek_mode "$mode"; then
     if ! printf '%s  %s\n' "$deepseek_client_lock" "$client_dir/pixi.lock" |
             sha256sum --check --status; then
         printf 'Expected the pinned AgentX client lock at %s/pixi.lock.\n' "$client_dir" >&2
@@ -98,7 +147,7 @@ export CUDA_VISIBLE_DEVICES='' NO_PROXY='*' no_proxy='*'
 
 mkdir -p -- "$(dirname -- "$output")"
 mkdir -- "$output"
-if [[ $mode == deepseek-v41* ]]; then
+if is_deepseek_mode "$mode"; then
     printf '%s\n' "$memory_receipt" > "$output/server-memory.json"
 fi
 command=(
@@ -113,13 +162,16 @@ command=(
 {
     printf 'trace_dataset=%s\ntrace_revision=%s\ntrace_sha256=%s\n' \
         "$trace_dataset" "$trace_revision" "$trace_sha256"
-    if [[ $mode == deepseek-v41* ]]; then
-        printf 'replay_mode=%s\n' "$mode"
+    printf 'configured_concurrency=%s\n' "$concurrency"
+    if is_deepseek_mode "$mode"; then
+        printf 'replay_mode=%s\ntopology=%s\nconfigured_duration=%s\n' \
+            "$mode" "$topology" "$duration"
         printf 'resolved_checkpoint=%q\n' "$(realpath -- "$tokenizer")"
         printf 'agentx_harness=%s\nagentx_wheel_sha256=%s\n' \
             "$deepseek_client_version" "$deepseek_client_wheel"
         sha256sum "$tokenizer/config.json" "$client_dir/score.py" "$client_dir/run-agentx.sh"
-        sha256sum "$client_dir/capture-deepseek-v41-memory.py" "$output/server-memory.json"
+        sha256sum "$client_dir/capture-deepseek-v41-memory.py" "$client_dir/scrape_metrics.py" \
+            "$output/server-memory.json"
         printf 'mmap_dir=%q\n' "$mmap_dir"
         printf '%s\n' 'HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1'
     fi
@@ -132,10 +184,17 @@ command=(
 
 cd "$work_dir"
 printf 'client_start_utc=%s\n' "$(date -u +%FT%TZ)" > "$output/client-status.txt"
+trap cleanup_scraper EXIT
+if is_deepseek_mode "$mode"; then
+    python3 -B "$client_dir/scrape_metrics.py" "$url" "$output/server_metrics.jsonl" \
+        --interval "${AGENTX_METRICS_INTERVAL_S:-2}" >/dev/null 2>&1 &
+    metrics_pid=$!
+fi
 set +e
 "${command[@]}" 2>&1 | tee "$output/client-console.log"
 status=("${PIPESTATUS[@]}")
 set -e
+cleanup_scraper
 printf 'client_end_utc=%s\nclient_exit_code=%s\ntee_exit_code=%s\n' \
     "$(date -u +%FT%TZ)" "${status[0]}" "${status[1]}" >> "$output/client-status.txt"
 mmap_event='(?:Populated mmap cache entry [^ ]+/|'
@@ -153,7 +212,7 @@ fi
 if (( status[0] != 0 )); then
     exit "${status[0]}"
 fi
-if [[ $mode == deepseek-v41* && $manifest_captured == false ]]; then
+if is_deepseek_mode "$mode" && [[ $manifest_captured == false ]]; then
     printf 'Expected one replay mmap key and its manifest, found %d key(s).\n' \
         "${#cache_keys[@]}" >&2
     exit 1

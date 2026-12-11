@@ -10,8 +10,8 @@ Use `bash tools/build.sh` for repeatable host builds (`--build-dir` reuses incre
 # Default Qwen composition (Pixi environment)
 bash tools/build.sh --offline --build-dir artifacts/build-qwen
 
-# Offline DeepSeek DEP4 composition (standalone CUDA + NCCL + CUTLASS archive)
-SGLANG_CUTLASS_ARCHIVE=/data1/shared/dongwu.chen/cache/cutlass/<sha256>/cutlass-4.9.0dev.tar.gz \
+# Offline DeepSeek composition (standalone CUDA + NCCL + official CUTLASS v4.9.0 archive; builds ops-deepseek-v41 + model-deepseek-v41)
+SGLANG_CUTLASS_ARCHIVE=/data1/shared/dongwu.chen/cache/cutlass/<sha256>/cutlass-4.9.0.tar.gz \
 bash tools/build.sh --deepseek-v41 --offline --build-dir artifacts/build-deepseek \
     --install-dir artifacts/install-deepseek --cuda /usr/local/cuda --nccl-prefix /path/to/nccl
 ```
@@ -32,7 +32,7 @@ sha256sum "$snapshot/xmake.lua" "$work/install/bin/sglang-server" "$work/install
 
 Keep `bin/` and `packages/` together when installing or relocating artifacts (`runtime.json` resolves relative plugin `.so` paths from its own directory). After applying patches to `$snapshot`, verify added/modified files with `sha256sum --check` and confirm deletions before configuring.
 
-For DeepSeek production builds, compile maintained C++ and CUDA sources with pinned CUTLASS/CuTe headers, keep third-party license notices (`share/licenses/`), and qualify from a clean, independent install without runtime Python or external vLLM dependencies. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
+For DeepSeek production builds, compile `ops-deepseek-v41` (SM100a CUDA kernels) and `model-deepseek-v41` (pure-C++23 orchestration) with pinned CUTLASS `v4.9.0`/CuTe headers, keep third-party license notices (`share/licenses/`), and qualify from a clean, independent install without runtime Python or external vLLM dependencies. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
 
 ## Repository constraints
 

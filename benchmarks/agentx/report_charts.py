@@ -230,7 +230,7 @@ function renderLineChart(host, cfg) {
 
 function renderLogHist(host, hist, cfg) {
   const W = cfg.width || 620, H = cfg.height || 260;
-  const m = { l: 52, r: 18, t: 22, b: 30 };
+  const m = { l: 52, r: 18, t: 30, b: 30 };
   const pw = W - m.l - m.r, ph = H - m.t - m.b;
   if (!hist || !hist.counts || !hist.counts.length) {
     renderEmpty(host, "\\u6682\\u65e0\\u5206\\u5e03\\u6570\\u636e");
@@ -280,7 +280,8 @@ function renderLogHist(host, hist, cfg) {
     ["p90", hist.p90, "#f87171"],
     ["p95", hist.p95, "#e879f9"]
   ];
-  let lastLblX = -999;
+  const rowRight = [-999, -999];
+  const rowY = [11, 23];
   for (const [name, val, color] of pSpecs) {
     if (!val || val <= 0) continue;
     const px = sx(Math.log10(val));
@@ -289,12 +290,16 @@ function renderLogHist(host, hist, cfg) {
       x1: px, x2: px, y1: m.t, y2: m.t + ph,
       stroke: color, "stroke-width": 1.35, "stroke-dasharray": "4 3"
     }));
-    const lx = px - lastLblX < 34 ? lastLblX + 34 : px;
-    lastLblX = lx;
+    const txt = `${name} ${fmtNum(val, 0)}`;
+    const hw = txt.length * 3.1 + 4;
+    let row = px - hw >= rowRight[0] ? 0 : (px - hw >= rowRight[1] ? 1 : -1);
+    if (row < 0) row = rowRight[0] <= rowRight[1] ? 0 : 1;
+    const lx = Math.min(W - 4 - hw, Math.max(px, rowRight[row] + hw));
+    rowRight[row] = lx + hw;
     svg.appendChild(svgEl("text", {
-      x: Math.min(W - m.r - 12, lx), y: m.t - 6, fill: color,
+      x: lx, y: rowY[row], fill: color,
       "text-anchor": "middle", class: "pct-lbl"
-    }, `${name} ${fmtNum(val, 0)}`));
+    }, txt));
   }
   host.innerHTML = "";
   host.appendChild(svg);

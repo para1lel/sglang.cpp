@@ -36,6 +36,7 @@ struct BatchCallbacks {
     std::function<bool()> on_stream_poll;
     std::function<bool(std::size_t, const DecoderResult&, bool)> on_output;
     bool buffer_decode_output = false;
+    std::function<bool(int)> on_wave_batch;
 };
 
 class EngineClient {

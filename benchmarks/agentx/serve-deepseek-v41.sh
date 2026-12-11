@@ -5,9 +5,10 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$here/deepseek-v41.sh"
 
 usage() {
-    printf 'Usage: bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest> [--eager]\n' \
+    printf 'Usage: bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest> ' "$0" >&2
+    printf '[--topology <tp4|tep4|dep4>] [--eager]\n' >&2
+    printf '       bash %s vllm-deepseek-v41 [--topology <tp4|tep4|dep4> | tp4|tep4|dep4]\n' \
         "$0" >&2
-    printf '       bash %s vllm-deepseek-v41\n' "$0" >&2
     exit 2
 }
 
@@ -16,6 +17,27 @@ record_command() {
     shift
     printf '%q ' "$@"
     printf '\n'
+}
+
+configure_topology() {
+    case $1 in
+        tp4)
+            topology=tp4 tp_size=4 dp_size=1 ep_size=1
+            max_active=64 dep_max_active=64 dep_max_waiting=128
+            ;;
+        tep4)
+            topology=tep4 tp_size=4 dp_size=1 ep_size=4
+            max_active=64 dep_max_active=64 dep_max_waiting=128
+            ;;
+        dep4)
+            topology=dep4 tp_size=1 dp_size=4 ep_size=4
+            max_active=256 dep_max_active=64 dep_max_waiting=128
+            ;;
+        *)
+            printf 'Unsupported topology %s; expected tp4, tep4, or dep4.\n' "$1" >&2
+            exit 2
+            ;;
+    esac
 }
 
 reserve_devices() {
@@ -81,9 +103,10 @@ serve_native() {
     local -a command=(taskset --cpu-list "$server_cpus" env
         CUDA_VISIBLE_DEVICES="$ordered_uuids" CUDA_DEVICE_ORDER=PCI_BUS_ID
         "$server" --plugin-manifest "$manifest" --checkpoint "$deepseek_checkpoint"
-        --device 0 --port "$port" --tp 1 --dp 4 --ep 4 --dep-mtp-steps 5
-        --max-active 64 --dep-max-active 24 --dep-max-target-rows 32768
-        --dep-prefix-rewind 140 --dep-max-waiting 64 "${memory_override[@]}" "$@")
+        --device 0 --port "$port" --tp "$tp_size" --dp "$dp_size" --ep "$ep_size"
+        --dep-mtp-steps 5 --max-active "$max_active" --dep-max-active "$dep_max_active"
+        --dep-max-target-rows 32768 --dep-prefix-rewind 140
+        --dep-max-waiting "$dep_max_waiting" "${memory_override[@]}" "$@")
     record_command server "${command[@]}"
     exec "${command[@]}"
 }
@@ -129,17 +152,33 @@ cleanup_reference() {
     wait || true
 }
 
+build_reference_topology_flags() {
+    engine_port=8000
+    use_router=0
+    engram_config='{"cpu_offload":false}'
+    kernel_config='{"enable_flashinfer_autotune":true,"sparse_indexer_topk_backend":"deep_select"}'
+    parallel_flags=(--tensor-parallel-size 4)
+    if [[ $topology == tep4 ]]; then
+        parallel_flags+=(--enable-expert-parallel --enable-ep-weight-filter)
+        kernel_config='{"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe",'
+        kernel_config+='"sparse_indexer_topk_backend":"deep_select"}'
+    elif [[ $topology == dep4 ]]; then
+        engine_port=8100
+        use_router=1
+        parallel_flags=(--enable-expert-parallel --data-parallel-size 4 --enable-ep-weight-filter)
+        engram_config='{"cpu_offload":false,"embedding_across_dp":true}'
+        kernel_config='{"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe",'
+        kernel_config+='"sparse_indexer_topk_backend":"deep_select"}'
+    fi
+}
+
 serve_reference() {
     local revision=08c86d27333cce0d8ac73c587e562394bf1ae0be
     local installation=$deepseek_host/environments/vllm-${revision:0:12}
-    local venv=$installation/venv
-    local cache=$deepseek_cache cuda=/usr/local/cuda-13.2
+    local venv=$installation/venv cache=$deepseek_cache cuda=/usr/local/cuda-13.2
     local compat=$deepseek_host/software/cuda-compat-13.4/usr/local/cuda-13.4/compat
-    local engine_url=http://127.0.0.1:8100 router_url=http://127.0.0.1:8000
     local attention='{"backend":"FLASHMLA_MEGA_ATTN_DSV41","indexer_kv_dtype":"mxfp4",'
     attention+='"indexer_sparse_logits":true,"sparse_mla_prefill_workspace_factor":4}'
-    local kernel='{"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe",'
-    kernel+='"sparse_indexer_topk_backend":"deep_select"}'
     local graph='{"mode":"VLLM_COMPILE","cudagraph_mode":"FULL_AND_PIECEWISE",'
     graph+='"cudagraph_capture_sizes":[6,12,18,24,30,36,48,60,72,96,120,144,192,240,288,384,480,'
     graph+='576,768,1020,1536,2046,3072,4092,6144,8190],'
@@ -148,15 +187,19 @@ serve_reference() {
     local spec='{"method":"dspark","num_speculative_tokens":5,'
     spec+='"draft_sample_method":"probabilistic","rejection_sample_method":"block",'
     spec+='"enable_adaptive_verification":false}'
-    if [[ ! -x $venv/bin/vllm || ! -x $venv/bin/vllm-router || ! -x $cuda/bin/nvcc ]]; then
-        printf 'Expected pinned vLLM and vllm-router in %s and CUDA 13.2 in %s.\n' \
-            "$venv" "$cuda" >&2
+    build_reference_topology_flags
+    local engine_url=http://127.0.0.1:$engine_port router_url=http://127.0.0.1:8000
+    if [[ ! -x $venv/bin/vllm || ( $use_router == 1 && ! -x $venv/bin/vllm-router ) ||
+          ! -x $cuda/bin/nvcc ]]; then
+        printf 'Expected pinned vLLM in %s and CUDA 13.2 in %s.\n' "$venv" "$cuda" >&2
         exit 2
     fi
     check_reference_packages "$installation"
     printf 'vllm_revision=%s\n' "$revision"
-    if [[ -n $(ss -H -ltn '( sport = :8000 or sport = :8100 )') ]]; then
-        printf 'A service already listens on port 8000 or 8100.\n' >&2
+    local port_filter='( sport = :8000 )'
+    if (( use_router == 1 )); then port_filter='( sport = :8000 or sport = :8100 )'; fi
+    if [[ -n $(ss -H -ltn "$port_filter") ]]; then
+        printf 'A service already listens on the required port(s).\n' >&2
         exit 1
     fi
     mkdir -p "$cache"/{home,xdg,hub,torch,triton,vllm,flashinfer,cuda,tmp}
@@ -173,12 +216,12 @@ serve_reference() {
         VLLM_RPC_TIMEOUT=600000 VLLM_ALLREDUCE_USE_SYMM_MEM=0 VLLM_RANDOMIZE_DP_DUMMY_INPUTS=1
         NCCL_CUMEM_ENABLE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
         VLLM_USE_RUST_FRONTEND=1
-        "$venv/bin/vllm" serve "$deepseek_checkpoint" --host 127.0.0.1 --port 8100
+        "$venv/bin/vllm" serve "$deepseek_checkpoint" --host 127.0.0.1 --port "$engine_port"
         --served-model-name "$deepseek_model" --max-model-len "$deepseek_context"
-        --tokenizer-mode deepseek_v41 --enable-expert-parallel --data-parallel-size 4
+        --tokenizer-mode deepseek_v41 "${parallel_flags[@]}"
         --kv-cache-dtype fp8 --enable-cumem-allocator
-        --enable-ep-weight-filter --attention-config "$attention" --kernel-config "$kernel"
-        --engram-config '{"cpu_offload":false,"embedding_across_dp":true}'
+        --attention-config "$attention" --kernel-config "$kernel_config"
+        --engram-config "$engram_config"
         --gpu-memory-utilization "$memory_utilization" --max-num-seqs 128
         --prefill-schedule-interval 96
         --compilation-config "$graph" --max-cudagraph-capture-size 8190
@@ -186,12 +229,7 @@ serve_reference() {
         --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 --enable-auto-tool-choice
         --speculative-config "$spec" --language-model-only --enable-prefix-caching
         --enable-prompt-tokens-details)
-    local -a router=(setsid taskset --cpu-list "$server_cpus" env -i "${environment[@]}"
-        CUDA_VISIBLE_DEVICES= "$venv/bin/vllm-router" --host 127.0.0.1 --port 8000
-        --policy consistent_hash --intra-node-data-parallel-size 4 --worker-urls "$engine_url"
-        --worker-startup-timeout-secs 1800)
     record_command engine "${engine[@]}"
-    record_command router "${router[@]}"
     trap cleanup_reference EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -199,40 +237,78 @@ serve_reference() {
     engine_pid=$!
     wait_for_url "$engine_pid" "$engine_url/health" 7200
     check_reference_model "$engine_url"
-    "${router[@]}" &
-    router_pid=$!
-    wait_for_url "$router_pid" "$router_url/v1/models" 1800
-    check_reference_model "$router_url"
-    printf 'server_ready=%s\n' "$router_url"
-    wait -n "$engine_pid" "$router_pid"
+    if (( use_router == 1 )); then
+        local -a router=(setsid taskset --cpu-list "$server_cpus" env -i "${environment[@]}"
+            CUDA_VISIBLE_DEVICES= "$venv/bin/vllm-router" --host 127.0.0.1 --port 8000
+            --policy consistent_hash --intra-node-data-parallel-size 4 --worker-urls "$engine_url"
+            --worker-startup-timeout-secs 1800)
+        record_command router "${router[@]}"
+        "${router[@]}" &
+        router_pid=$!
+        wait_for_url "$router_pid" "$router_url/v1/models" 1800
+        check_reference_model "$router_url"
+        printf 'server_ready=%s\n' "$router_url"
+        wait -n "$engine_pid" "$router_pid"
+    else
+        printf 'server_ready=%s\n' "$engine_url"
+        wait "$engine_pid"
+    fi
 }
 
-case ${1:-} in
-    native-deepseek-v41)
-        [[ ( $# == 4 || ( $# == 5 && $5 == --eager ) ) && $2 =~ ^[1-9][0-9]{0,4}$ &&
-           $2 -le 65535 && -x $3 && -f $4 ]] || usage
-        server=$(realpath -- "$3")
-        manifest=$(realpath -- "$4")
-        if ! validate_native_manifest "$manifest"; then
-            printf 'Use the generated DeepSeek runtime manifest with shared CLI arguments.\n' >&2
-            exit 2
-        fi
-        ;;
-    vllm-deepseek-v41) [[ $# == 1 ]] || usage ;;
+parse_native_args() {
+    [[ $# -ge 3 && $1 =~ ^[1-9][0-9]{0,4}$ && $1 -le 65535 && -x $2 && -f $3 ]] || usage
+    native_port=$1
+    server=$(realpath -- "$2")
+    manifest=$(realpath -- "$3")
+    shift 3
+    native_extra=()
+    while (( $# > 0 )); do
+        case $1 in
+            --eager) native_extra+=(--eager); shift ;;
+            --topology) [[ $# -ge 2 ]] || usage; requested_topology=$2; shift 2 ;;
+            --topology=*) requested_topology=${1#*=}; shift ;;
+            *) usage ;;
+        esac
+    done
+    if ! validate_native_manifest "$manifest"; then
+        printf 'Use the generated DeepSeek runtime manifest with shared CLI arguments.\n' >&2
+        exit 2
+    fi
+}
+
+parse_reference_args() {
+    while (( $# > 0 )); do
+        case $1 in
+            tp4|tep4|dep4) requested_topology=$1; shift ;;
+            --topology) [[ $# -ge 2 ]] || usage; requested_topology=$2; shift 2 ;;
+            --topology=*) requested_topology=${1#*=}; shift ;;
+            *) usage ;;
+        esac
+    done
+}
+
+requested_topology=${AGENTX_DEEPSEEK_TOPOLOGY:-dep4}
+mode=${1:-}
+case $mode in
+    native-deepseek-v41) parse_native_args "${@:2}" ;;
+    vllm-deepseek-v41) parse_reference_args "${@:2}" ;;
     *) usage ;;
 esac
+configure_topology "$requested_topology"
 memory_utilization=${AGENTX_GPU_MEMORY_UTILIZATION:-0.92}
 if [[ ! $memory_utilization =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]]; then
     printf 'AGENTX_GPU_MEMORY_UTILIZATION must be in (0, 1].\n' >&2
     exit 2
 fi
+printf 'topology=%s\ntp_size=%s\ndp_size=%s\nep_size=%s\n' \
+    "$topology" "$tp_size" "$dp_size" "$ep_size"
 printf 'gpu_memory_utilization=%s\nkv_cache_memory_policy=automatic\n' "$memory_utilization"
 server_cpus=${AGENTX_SERVER_CPUS:-0-17,48-65}
 engine_pid= router_pid=
 verify_deepseek_checkpoint
 printf 'checkpoint=%q\nserver_cpus=%s\n' "$(realpath -- "$deepseek_checkpoint")" "$server_cpus"
 reserve_devices
-case $1 in
-    native-deepseek-v41) serve_native "$2" "$server" "$manifest" "${@:5}" ;;
+case $mode in
+    native-deepseek-v41) serve_native "$native_port" "$server" "$manifest" "${native_extra[@]}" ;;
     vllm-deepseek-v41) serve_reference ;;
 esac

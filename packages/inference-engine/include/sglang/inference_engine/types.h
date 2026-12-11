@@ -12,7 +12,9 @@
 #include <unordered_set>
 #include <vector>
 namespace sglang::engine {
-inline constexpr int kMaxLanes = 32;
+inline constexpr int kMaxBatchLanes = 32;
+inline constexpr int kMaxDepLanes = 64;
+inline constexpr int kMaxLanes = kMaxBatchLanes;
 inline constexpr int kDefaultMaxRunning = 8;
 inline constexpr int kMaxStepTokens = 32768;
 inline constexpr int kMaxMtpLanes = 4;
@@ -185,6 +187,7 @@ struct EngineConfig {
     int32_t dp_size = 1;
     int32_t tp_size = 1;
     int32_t pp_size = 1;
+    int32_t ep_size = 1;
 };
 struct DepRankMetrics {
     uint64_t routed = 0, admitted = 0, queue_wait_ns = 0, cache_hits = 0, cache_misses = 0,

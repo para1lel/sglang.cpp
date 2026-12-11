@@ -792,6 +792,7 @@ bool complete_generate(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok
             cb.on_output = [&](Sz i, const Dres& r, bool term) {
                 return s.write(gs[i].frame(in.indexed() ? Opt<Sz>(i) : kNo, r, term));
             };
+            cb.on_wave_batch = wave_batch(s);
         }
         const auto res = svc.generate_batch(*slot, items, cb);
         if (!res)

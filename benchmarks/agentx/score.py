@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 from collections import Counter
+from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,12 +19,20 @@ DEEPSEEK_CHIPS = 4
 DEEPSEEK_PROFILE_SECONDS = 3_600
 DEEPSEEK_SCREEN_SECONDS = 1_200
 DEEPSEEK_CONCURRENCY = 64
+ALLOWED_CONCURRENCIES = (1, 4, 8, 16, 24, 48, 64, 96, 128, 192, 256)
 DEEPSEEK_DRAIN_SECONDS = 30
 DEEPSEEK_CONTEXT = 1_048_576
 DEEPSEEK_TRACE_ENTRIES = 393
 MIN_DURATION_COVERAGE = 0.95
 MAX_FAILURE_FRACTION = 0.10
 DEEPSEEK_TRACE = "semianalysis_cc_traces_weka_062126"
+
+
+@dataclass(frozen=True)
+class DeepseekPolicy:
+    concurrency: int = DEEPSEEK_CONCURRENCY
+    screen: bool = False
+    diagnostic_seconds: int | None = None
 
 
 def records(path: Path) -> Iterator[Row]:
@@ -200,6 +209,8 @@ def request_coverage(
     unmatched: int,
     coverage: Counter[str],
     chip_seconds: float | None,
+    *,
+    allow_harness_invalid: bool = False,
 ) -> list[str]:
     finalized = coverage["finalized"]
     issues = []
@@ -215,7 +226,7 @@ def request_coverage(
     if not chip_seconds or any(coverage[name] != finalized for name in required):
         issues.append("Some required usage, trace blocks or timestamps are unavailable")
     submission_valid = aggregate.get("metadata", {}).get("submission_valid")
-    if aggregate.get("was_cancelled") or submission_valid is False:
+    if aggregate.get("was_cancelled") or (not allow_harness_invalid and submission_valid is False):
         issues.append("The harness marked this run cancelled or an invalid submission")
     return issues
 
@@ -234,7 +245,12 @@ def duration_coverage(metadata: Row, issues: list[str], profile_seconds: int) ->
     return phase
 
 
-def deepseek_workload(aggregate: Row, metadata: Row, issues: list[str]) -> float | None:
+def deepseek_workload(
+    aggregate: Row,
+    metadata: Row,
+    issues: list[str],
+    concurrency: int,
+) -> float | None:
     provenance = metadata.get("dataset") or {}
     config = aggregate.get("input_config") or {}
     datasets = config.get("datasets") or []
@@ -249,11 +265,33 @@ def deepseek_workload(aggregate: Row, metadata: Row, issues: list[str]) -> float
         issues.append("Expected all 393 entries of the full AgentX June 21 WEKA replay at 1M")
     if (
         len(phases) != 1
-        or phases[0].get("concurrency") != DEEPSEEK_CONCURRENCY
+        or phases[0].get("concurrency") != concurrency
         or phases[0].get("grace_period") != DEEPSEEK_DRAIN_SECONDS
     ):
-        issues.append("Expected profiling concurrency 64 and a 30-second grace period")
+        issues.append(f"Expected profiling concurrency {concurrency} and a 30-second grace period")
     return phases[0].get("duration") if len(phases) == 1 else None
+
+
+def check_deepseek_duration(
+    configured_duration: float | None,
+    policy: DeepseekPolicy,
+    issues: list[str],
+) -> int:
+    if policy.diagnostic_seconds is not None:
+        if configured_duration != policy.diagnostic_seconds:
+            issues.append(
+                f"Expected a configured profiling duration of {policy.diagnostic_seconds} seconds"
+            )
+        return policy.diagnostic_seconds
+    if policy.screen:
+        if configured_duration != DEEPSEEK_SCREEN_SECONDS:
+            issues.append("Expected a configured profiling duration of 1200 seconds for the screen")
+        return DEEPSEEK_SCREEN_SECONDS
+    if configured_duration == DEEPSEEK_SCREEN_SECONDS:
+        issues.append("The 1200-second screen is ineligible for formal scoring")
+    elif configured_duration != DEEPSEEK_PROFILE_SECONDS:
+        issues.append("Expected a configured profiling duration of 3600 seconds for formal scoring")
+    return DEEPSEEK_PROFILE_SECONDS
 
 
 def deepseek_coverage(
@@ -262,16 +300,13 @@ def deepseek_coverage(
     issues: list[str],
     *,
     has_denominators: bool,
-    screen: bool,
+    policy: DeepseekPolicy,
 ) -> tuple[Row, Row]:
     metadata = aggregate.get("metadata") or {}
-    if metadata.get("submission_valid") is not True:
+    if policy.diagnostic_seconds is None and metadata.get("submission_valid") is not True:
         issues.append("A valid AgentX submission verdict is required")
-    configured_duration = deepseek_workload(aggregate, metadata, issues)
-    if configured_duration == DEEPSEEK_SCREEN_SECONDS and not screen:
-        issues.append("The 1200-second screen is ineligible for formal scoring")
-    if screen and configured_duration != DEEPSEEK_SCREEN_SECONDS:
-        issues.append("Expected a configured profiling duration of 1200 seconds for the screen")
+    configured_duration = deepseek_workload(aggregate, metadata, issues, policy.concurrency)
+    profile_seconds = check_deepseek_duration(configured_duration, policy, issues)
     completed = aggregate.get("completed_request_count", {}).get("avg")
     if not completed:
         completed = counts["request_count"] + counts["error_request_count"]
@@ -287,17 +322,25 @@ def deepseek_coverage(
         for value in timings.values()
     ):
         issues.append("The harness is missing profiling p90 TTFT or ITL")
-    profile_seconds = DEEPSEEK_SCREEN_SECONDS if screen else DEEPSEEK_PROFILE_SECONDS
     phase = duration_coverage(metadata, issues, profile_seconds)
     if not has_denominators:
         issues.append("Required cache hit or interactivity metrics have no denominator")
     coverage = {
+        "configured_concurrency": policy.concurrency,
         "submission_valid": metadata.get("submission_valid"),
         "submission_invalid_reasons": metadata.get("submission_invalid_reasons", []),
         "failure_fraction": failures,
         "metric_duration_coverage": phase,
     }
-    if screen or configured_duration == DEEPSEEK_SCREEN_SECONDS:
+    if policy.diagnostic_seconds is not None:
+        coverage.update(
+            run_mode=f"deepseek-v41-diagnostic-{policy.diagnostic_seconds}s",
+            harness_submission_valid=coverage["submission_valid"],
+            harness_submission_invalid_reasons=coverage["submission_invalid_reasons"],
+            submission_valid=False,
+            submission_invalid_reasons=["diagnostic_run"],
+        )
+    elif policy.screen or configured_duration == DEEPSEEK_SCREEN_SECONDS:
         coverage.update(
             run_mode="deepseek-v41-screen",
             harness_submission_valid=coverage["submission_valid"],
@@ -308,7 +351,58 @@ def deepseek_coverage(
     return timings, coverage
 
 
-def score(run: Path, manifest: Path, chips: int, *, screen: bool = False) -> Row:
+@dataclass
+class ProfilingSamples:
+    excluded: Counter[str]
+    coverage: Counter[str]
+    totals: Counter[str]
+    ratios: list[float]
+    raw_ids: set[str]
+    first: int | None = None
+    last: int | None = None
+
+
+def collect_profiling_samples(
+    paths: list[Path],
+    profiles: dict[str, Row],
+    trace: dict[tuple[str, int], tuple[int, int] | None],
+) -> ProfilingSamples:
+    samples = ProfilingSamples(Counter(), Counter(), Counter(), [], set())
+    for path in paths:
+        for request_id, raw in profiling_rows(path, samples.raw_ids):
+            metadata = raw["metadata"]
+            profile = profiles.pop(request_id, None)
+            if profile is not None and profile["metadata"] != metadata:
+                raise ValueError(f"Raw and profile metadata differ for request {request_id}")
+            problem, usage = final_usage(raw, profile)
+            if problem:
+                samples.excluded[problem] += 1
+                continue
+            samples.coverage["finalized"] += 1
+            samples.coverage["profile"] += profile is not None
+            start = nonnegative_int(metadata.get("request_start_ns"))
+            end = nonnegative_int(metadata.get("request_end_ns"))
+            if start is not None and end is not None and 0 < start <= end:
+                samples.first = start if samples.first is None else min(samples.first, start)
+                samples.last = end if samples.last is None else max(samples.last, end)
+                samples.coverage["timestamps"] += 1
+            blocks = trace.get((metadata.get("conversation_id"), metadata.get("turn_index")))
+            if blocks is not None:
+                samples.totals["hit_blocks"] += blocks[0]
+                samples.totals["total_blocks"] += blocks[1]
+                samples.coverage["trace_blocks"] += 1
+            collect_usage(usage, profile, samples.coverage, samples.totals, samples.ratios)
+    return samples
+
+
+def score(
+    run: Path,
+    manifest: Path,
+    chips: int,
+    *,
+    policy: DeepseekPolicy | None = None,
+) -> Row:
+    active_policy = policy or DeepseekPolicy()
     merged = run / "profile_export_raw.jsonl"
     shards = run / "raw_records"
     paths = [merged] if merged.is_file() else sorted(shards.glob("raw_records_*.jsonl"))
@@ -316,51 +410,37 @@ def score(run: Path, manifest: Path, chips: int, *, screen: bool = False) -> Row
         raise ValueError(f"No raw SSE exports in {run}")
     aggregate = json.loads((run / "profile_export_aiperf.json").read_bytes())
     profiles = dict(profiling_rows(run / "profile_export.jsonl", set()))
-    trace = trace_blocks(manifest)
-    excluded, coverage, totals = Counter(), Counter(), Counter()
-    ratios, raw_ids = [], set()
-    first, last = None, None
-    for path in paths:
-        for request_id, raw in profiling_rows(path, raw_ids):
-            metadata = raw["metadata"]
-            profile = profiles.pop(request_id, None)
-            if profile is not None and profile["metadata"] != metadata:
-                raise ValueError(f"Raw and profile metadata differ for request {request_id}")
-            problem, usage = final_usage(raw, profile)
-            if problem:
-                excluded[problem] += 1
-                continue
-            coverage["finalized"] += 1
-            coverage["profile"] += profile is not None
-            start = nonnegative_int(metadata.get("request_start_ns"))
-            end = nonnegative_int(metadata.get("request_end_ns"))
-            if start is not None and end is not None and 0 < start <= end:
-                first = start if first is None else min(first, start)
-                last = end if last is None else max(last, end)
-                coverage["timestamps"] += 1
-            blocks = trace.get((metadata.get("conversation_id"), metadata.get("turn_index")))
-            if blocks is not None:
-                totals["hit_blocks"] += blocks[0]
-                totals["total_blocks"] += blocks[1]
-                coverage["trace_blocks"] += 1
-            collect_usage(usage, profile, coverage, totals, ratios)
-
-    finalized = coverage["finalized"]
+    samples = collect_profiling_samples(paths, profiles, trace_blocks(manifest))
+    finalized = samples.coverage["finalized"]
     if not finalized:
-        raise ValueError(f"No finalized profiling SSE streams in {run}: {dict(excluded)}")
-    seconds = (last - first) / 1e9 if coverage["timestamps"] == finalized else None
+        raise ValueError(f"No finalized profiling SSE streams in {run}: {dict(samples.excluded)}")
+    seconds = (
+        (samples.last - samples.first) / 1e9
+        if samples.coverage["timestamps"] == finalized
+        and samples.first is not None
+        and samples.last is not None
+        else None
+    )
     chip_seconds = seconds * chips if seconds else None
-    trace_total = (totals["hit_blocks"], totals["total_blocks"])
+    trace_total = (samples.totals["hit_blocks"], samples.totals["total_blocks"])
     counts, issues = harness_coverage(
         aggregate,
-        len(raw_ids) - excluded["overflow_skip"],
+        len(samples.raw_ids) - samples.excluded["overflow_skip"],
         finalized,
-        trace_total if coverage["trace_blocks"] == finalized else None,
+        trace_total if samples.coverage["trace_blocks"] == finalized else None,
     )
-    issues.extend(request_coverage(aggregate, len(profiles), coverage, chip_seconds))
-    token_seconds = chip_seconds if coverage["final_token_usage"] == finalized else None
-    cached = totals["cached_input_tokens"]
-    inputs, outputs = totals["input_tokens"], totals["output_tokens"]
+    issues.extend(
+        request_coverage(
+            aggregate,
+            len(profiles),
+            samples.coverage,
+            chip_seconds,
+            allow_harness_invalid=active_policy.diagnostic_seconds is not None,
+        )
+    )
+    token_seconds = chip_seconds if samples.coverage["final_token_usage"] == finalized else None
+    cached = samples.totals["cached_input_tokens"]
+    inputs, outputs = samples.totals["input_tokens"], samples.totals["output_tokens"]
     hits, blocks = trace_total
     timing_metrics, deepseek = {}, {}
     if chips == DEEPSEEK_CHIPS:
@@ -368,38 +448,40 @@ def score(run: Path, manifest: Path, chips: int, *, screen: bool = False) -> Row
             aggregate,
             counts,
             issues,
-            has_denominators=bool(inputs and blocks and ratios),
-            screen=screen,
+            has_denominators=bool(inputs and blocks and samples.ratios),
+            policy=active_policy,
         )
     return {
         "metrics": {
             **timing_metrics,
             "p90_e2e_normalized_interactivity_output_tokens_per_s_per_user": (
-                reciprocal_p90(ratios) if ratios else None
+                reciprocal_p90(samples.ratios) if samples.ratios else None
             ),
             "input_tokens_per_s_per_chip": inputs / token_seconds if token_seconds else None,
             "output_tokens_per_s_per_chip": outputs / token_seconds if token_seconds else None,
             "actual_kv_hit_pct": (
                 100 * cached / inputs
-                if coverage["final_cache_usage"] == finalized and inputs
+                if samples.coverage["final_cache_usage"] == finalized and inputs
                 else None
             ),
             "theoretical_kv_hit_pct": (
-                100 * hits / blocks if coverage["trace_blocks"] == finalized and blocks else None
+                100 * hits / blocks
+                if samples.coverage["trace_blocks"] == finalized and blocks
+                else None
             ),
         },
         "observation": {
-            "first_start_ns": first,
-            "last_response_end_ns": last,
+            "first_start_ns": samples.first,
+            "last_response_end_ns": samples.last,
             "seconds": seconds,
             "physical_chips": chips,
-            "e2e_sample_count": len(ratios),
-            **totals,
+            "e2e_sample_count": len(samples.ratios),
+            **samples.totals,
         },
         "coverage": {
-            "raw_profiling_rows": len(raw_ids),
-            "excluded": dict(excluded),
-            "finalized": dict(coverage),
+            "raw_profiling_rows": len(samples.raw_ids),
+            "excluded": dict(samples.excluded),
+            "finalized": dict(samples.coverage),
             "profiling_metric_rows_without_raw": len(profiles),
             "harness_profiling_counts": counts,
             **deepseek,
@@ -413,6 +495,13 @@ def main() -> None:
     parser.add_argument("run", type=Path, help="AgentX artifact directory")
     parser.add_argument("--chips", type=int, choices=(1, 2, DEEPSEEK_CHIPS), required=True)
     parser.add_argument(
+        "--concurrency",
+        type=int,
+        choices=ALLOWED_CONCURRENCIES,
+        default=DEEPSEEK_CONCURRENCY,
+        help="Configured DeepSeek profiling concurrency",
+    )
+    parser.add_argument(
         "--manifest", type=Path, required=True, help="The exact run's dataset mmap manifest"
     )
     validity = parser.add_mutually_exclusive_group()
@@ -422,15 +511,33 @@ def main() -> None:
     validity.add_argument(
         "--screen", action="store_true", help="Check coverage for the 1200-second DeepSeek screen"
     )
+    validity.add_argument(
+        "--diagnostic-seconds",
+        type=int,
+        default=None,
+        help="Check coverage for a <1200-second DeepSeek diagnostic run",
+    )
     args = parser.parse_args()
     if args.screen and args.chips != DEEPSEEK_CHIPS:
         parser.error("--screen requires --chips 4")
+    if args.diagnostic_seconds is not None:
+        if args.chips != DEEPSEEK_CHIPS:
+            parser.error("--diagnostic-seconds requires --chips 4")
+        if not 0 < args.diagnostic_seconds < DEEPSEEK_SCREEN_SECONDS:
+            parser.error("--diagnostic-seconds must be in (0, 1200)")
+    policy = DeepseekPolicy(
+        concurrency=args.concurrency,
+        screen=args.screen,
+        diagnostic_seconds=args.diagnostic_seconds,
+    )
     try:
-        result = score(args.run, args.manifest, args.chips, screen=args.screen)
+        result = score(args.run, args.manifest, args.chips, policy=policy)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"Scoring failed: {error}\n")
     print(json.dumps(result, indent=2, allow_nan=False))
-    if (args.require_valid or args.screen) and result["coverage"]["issues"]:
+    if (args.require_valid or args.screen or args.diagnostic_seconds is not None) and result[
+        "coverage"
+    ]["issues"]:
         parser.exit(1, "Scoring coverage failed. See coverage.issues in the JSON output.\n")
 
 

@@ -110,11 +110,15 @@ struct DispatchConfig {
     int self;
     int local_experts;
     int top_k;
+    int base_expert;
+    int routed_inter;
+    bool local_only;
 };
 struct CombineConfig {
     int out_offset;
     int top_k;
-    int total_experts;
+    int expert_begin;
+    int expert_end;
     bool dynamic_rows;
 };
 GemmCache* create_gemm_cache();
@@ -125,15 +129,16 @@ void launch_routed_grouped_gemm(GemmCache& cache, const RoutedGemmOp& op, cudaSt
 void prepare_shared_dense_gemm(GemmCache& cache, const SharedGemmOp& op);
 void launch_shared_dense_gemm(GemmCache& cache, const SharedGemmOp& op, cudaStream_t stream);
 void launch_pack_projection(const uint8_t* in_v, const uint8_t* in_s, uint8_t* out_v,
-                            uint8_t* out_s, ExpertProjection proj, bool shared);
+                            uint8_t* out_s, ExpertProjection proj, bool shared, int inter);
 void launch_stage_quantize(const void* input, const int32_t* ids, const float* weights,
                            const RankArena& arena, StageSlice slice, cudaStream_t stream);
 void launch_p2p_barrier(const PeerTable& peers, int self, const RankArena& arena,
                         bool publish_req_rows, int32_t static_rows, cudaStream_t stream);
 void launch_barrier_plan_gather(const PeerTable& peers, const RankArena& arena, BarrierSpec bar,
                                 DispatchConfig cfg, bool small_batch, cudaStream_t stream);
-void launch_swiglu_requant_routed(const RankArena& arena, bool small_batch, cudaStream_t stream);
-void launch_swiglu_requant_shared(const RankArena& arena, int rows, bool dynamic_rows,
+void launch_swiglu_requant_routed(const RankArena& arena, int inter, bool small_batch,
+                                  cudaStream_t stream);
+void launch_swiglu_requant_shared(const RankArena& arena, int rows, int inter, bool dynamic_rows,
                                   cudaStream_t stream);
 void launch_scatter_routed(const PeerTable& peers, const RankArena& arena, int top_k,
                            bool small_batch, cudaStream_t stream);

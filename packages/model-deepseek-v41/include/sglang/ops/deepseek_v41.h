@@ -20,7 +20,7 @@ inline constexpr int32_t attention_prefill = 0, attention_decode = 1, head_width
                          candidate_block_width = 8, expert_tensor_min_rows = 8,
                          expert_tile_rows = 32, compact_projection_pair_rows = 32,
                          retained_projection_pair_min_rows = 33,
-                         retained_projection_pair_max_rows = 144, qkv_projection_input_width = 5120,
+                         retained_projection_pair_max_rows = 384, qkv_projection_input_width = 5120,
                          qkv_projection_query_rank = 1280;
 struct Matrix {
     const void* data;
@@ -40,7 +40,7 @@ struct CacheView {
 };
 struct SparseAttentionPlan {
     CacheView cache;
-    int32_t rows, top_k;
+    int32_t rows, top_k, heads;
     float scale;
 };
 struct SparseAttentionOutput {
@@ -72,7 +72,7 @@ struct PrefillBatch {
     SparseAttentionOutput output;
     int32_t rows, top_k, global_rows, window_first, kv_rows;
     CacheView source;
-    int32_t physical_pages;
+    int32_t physical_pages, heads;
     float scale;
 };
 struct PairEmission {
@@ -94,6 +94,9 @@ struct Bf16Projection {
     Matrix weight;
     void* output;
 };
+struct VocabShards {
+    const void* ptr[4];
+};
 cudaError_t linear(const void* in, Matrix w, void* out, int32_t n, Scalar in_t, Scalar out_t,
                    cudaStream_t s);
 cudaError_t linear_bf16(const void* in, Matrix w, void* out, int32_t n, Scalar out_t,
@@ -106,7 +109,7 @@ cudaError_t quantize_prefill_mxfp8(const void* in, uint8_t* pk, uint8_t* sc, int
                                    cudaStream_t s);
 cudaError_t linear_prefill_mxfp8(const void* in, Matrix w, void* out, int32_t n, uint8_t* pk,
                                  uint8_t* sc, cudaStream_t s, int32_t g = 1,
-                                 int32_t max_rows = 256);
+                                 int32_t max_rows = 384);
 cudaError_t linear_pair_mxfp8(const void* in, Bf16Projection f, Bf16Projection g, int32_t n,
                               uint8_t* pk, uint8_t* sc, cudaStream_t s);
 cudaError_t dspark_output_mxfp8(const void* in, Matrix w, void* out, int32_t n, void* ws,
@@ -146,9 +149,20 @@ cudaError_t sparse_attention_mxfp8(const void* q, const float* sk, const QuerySp
                                    SparseAttentionPlan pl, void* ws, cudaStream_t s);
 cudaError_t attention_rotary_rows(const int32_t* p, const float* f, float* rot, int32_t n,
                                   cudaStream_t s);
+cudaError_t gather_vocab_shards(VocabShards shards, void* out, int32_t rows, int32_t shard_bytes,
+                                cudaStream_t s);
 size_t index_workspace(int32_t r, int32_t max_visible, bool res);
 cudaError_t index_select_bounded(const uint8_t* q, const void* w, IndexPlan pl, float weight_scale,
                                  void* workspace, cudaStream_t s);
+inline constexpr int32_t fused_sparse_prefill_kv_limit = 393216,
+                         fused_sparse_prefill_tile_limit = 256,
+                         compact_sparse_prefill_tile_limit = 128;
+int32_t fused_sparse_prefill_shared_kv_limit();
+cudaError_t gather_sparse_prefill(PrefillCache c, void* kv, cudaStream_t s);
+size_t fast_sparse_prefill_workspace(int32_t n);
+cudaError_t fast_sparse_prefill(PrefillBatch b, void* ws, cudaStream_t s);
+size_t compact_sparse_prefill_workspace(int32_t n);
+cudaError_t compact_sparse_prefill(PrefillBatch b, PrefillCache c, void* ws, cudaStream_t s);
 cudaError_t mhc_expand(const void* in, void* res, float* pre, int32_t n, int32_t w, cudaStream_t s);
 cudaError_t mhc_mix(const void* res, const float* pr, const float* sc, const float* bs, float* c,
                     int32_t n, int32_t w, float ne, float me, int32_t it, cudaStream_t s,

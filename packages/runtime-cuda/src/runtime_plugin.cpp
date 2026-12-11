@@ -30,7 +30,8 @@ struct TpGroup {
     bool failed = false;
 
     TpGroup(const int* devs, std::size_t n, RuntimeState& rt, const std::size_t* limits) {
-        req(devs != nullptr && (n == 1 || n == kTpRanks), "TP requires 1 or 2 devices.");
+        req(devs != nullptr && (n == 1 || n == kTp2Ranks || n == kMaxTpRanks),
+            "TP requires 1, 2, or 4 devices.");
         devices = validate_devices(devs, n, "Tensor parallel");
         counters.resize(n);
         if (n <= 1)
@@ -203,7 +204,8 @@ int try_mnnvl_ar(TpGroup& g, void* const* buffers, const SglangGpuStreamV2* stre
 int32_t graph_flags(const TpGroup& g, std::size_t n) noexcept {
     unsigned f = (g.devices.size() <= 1 || kNcclGraphs) ? SGLANG_GPU_GRAPH_FLAG_GRAPH : 0U;
     if (!g.failed && g.mnnvl && !g.mnnvl->failed) {
-        f |= SGLANG_GPU_GRAPH_FLAG_FUSED;
+        if (g.devices.size() == kTp2Ranks)
+            f |= SGLANG_GPU_GRAPH_FLAG_FUSED;
         f |= (n != 0 && n % kTokenDim == 0 && n <= g.mnnvl->max_elements)
                  ? SGLANG_GPU_GRAPH_FLAG_ONESHOT
                  : 0U;
@@ -249,7 +251,8 @@ int32_t comm_place(void* ctx, const int32_t kind, int32_t primary, const int32_t
     return run(e, [&] {
         req(ctx != nullptr && devices != nullptr, "Missing placement arguments");
         if (kind == SGLANG_GPU_COMM_TP)
-            req(ranks == 1 || ranks == kTpRanks, "Placement requires 1 or 2 ranks.");
+            req(ranks == 1 || ranks == kTp2Ranks || ranks == kMaxTpRanks,
+                "Placement requires 1, 2, or 4 ranks.");
         else if (kind == SGLANG_GPU_COMM_DEP)
             req(ranks == kDepRanks, "DEP placement requires 4 ranks.");
         else
@@ -361,7 +364,7 @@ int32_t comm_allreduce_rms_quantize(SglangGpuCommGroupV2* group, void* const* bu
         auto& g = *grp.tp;
         int32_t fused = 0;
         if (hidden_size == static_cast<int32_t>(kTokenDim) && row_count > 0 &&
-            row_count <= kTwoshotRows && g.devices.size() == kTpRanks && g.mnnvl &&
+            row_count <= kTwoshotRows && g.devices.size() == kTp2Ranks && g.mnnvl &&
             !g.mnnvl->failed && buffers != nullptr && streams != nullptr && rows != nullptr &&
             gains != nullptr &&
             g.mnnvl->try_rms_quantize(buffers, streams, rows, gains, static_cast<int>(row_count))) {
@@ -399,8 +402,14 @@ int32_t comm_allgather(SglangGpuCommGroupV2* group, const void* const* inputs, v
 int32_t comm_dep_exchange(SglangGpuCommGroupV2* group, const SglangGpuDepRankExchangeV2* ranks,
                           size_t rank_count, SglangErrorV1* e) noexcept {
     return use_group(group, e, [&](SglangGpuCommGroupV2& grp) {
-        req(grp.dep != nullptr, "DEP exchange requires DEP group");
-        grp.dep->exchange(ranks, rank_count);
+        if (grp.dep != nullptr) {
+            grp.dep->exchange(ranks, rank_count);
+            return;
+        }
+        req(grp.tp != nullptr && grp.tp->devices.size() == kDepRanks,
+            "DEP exchange requires a 4-rank DEP or TP group");
+        dep_exchange_comms(grp.tp->devices.data(), grp.tp->comms.data(), grp.tp->failed, ranks,
+                           rank_count);
     });
 }
 
@@ -441,6 +450,31 @@ void tp_control(TpGroup& g, int32_t op, const int64_t* args, size_t arg_count,
         const auto payload = serialize_counters(g);
         if (sink(sink_ctx, {payload.data(), payload.size()}) != 0)
             throw std::runtime_error("Counters sink failed");
+        return;
+    }
+    if (op == SGLANG_GPU_CTRL_MNNVL_HANDLES) {
+        req(sink != nullptr, "Missing MNNVL handles sink");
+        SglangGpuMnnvlHandlesV2 h{};
+        h.struct_size = sizeof(SglangGpuMnnvlHandlesV2);
+        if (!g.failed && g.mnnvl && !g.mnnvl->failed) {
+            h.num_ranks = g.mnnvl->num_ranks;
+            h.buffer_size_bytes = g.mnnvl->buffer_size_bytes;
+            h.max_oneshot_rows = static_cast<uint32_t>(g.mnnvl->max_elements / kTokenDim);
+            h.max_twoshot_rows =
+                g.mnnvl->twoshot_supported
+                    ? static_cast<uint32_t>(g.mnnvl->twoshot_max_elements / kTokenDim)
+                    : 0U;
+            h.allocation_size = g.mnnvl->allocation_size;
+            h.mc_va = static_cast<uint64_t>(g.mnnvl->mc_va);
+            for (int r = 0; r < g.mnnvl->num_ranks; ++r) {
+                h.uc_ptrs[r] = static_cast<uint64_t>(g.mnnvl->uc_ptrs[r]);
+                h.flags[r] = g.mnnvl->flags[r];
+            }
+        }
+        if (sink(sink_ctx, {reinterpret_cast<const char*>(&h), sizeof(h)}) != 0)
+            throw std::runtime_error("MNNVL handles sink failed");
+        if (out != nullptr)
+            *out = h.num_ranks > 0 ? 1 : 0;
         return;
     }
     throw std::invalid_argument("Unknown GPU runtime control op");

@@ -1,5 +1,6 @@
 #include "sglang/model_deepseek_v41/runtime.h"
 #include "sglang/json.h"
+#include "sglang/model_deepseek_v41/detail/ops_client.h"
 #include "sglang/model_deepseek_v41/protocol.h"
 #include "sglang/sha256.h"
 #include <openssl/evp.h>
@@ -204,9 +205,12 @@ void apply_setting(std::string_view k, Settings& s, std::string_view v) {
         chk(!v.empty(), "Empty DeepSeek checkpoint path"), s.checkpoint = v;
     else if (k == "--device")
         chk((s.device = numeric<int>(v)) >= 0, "Expected a nonnegative CUDA device ordinal");
-    else if (k == "--tp" || k == "--dp" || k == "--ep")
-        chk(numeric<int>(v) == (k == "--tp" ? 1 : dep_ranks),
-            "DeepSeek-V4.1-Flash requires TP1, DP4 and EP4");
+    else if (k == "--tp")
+        s.tp_size = numeric<int>(v);
+    else if (k == "--dp")
+        s.dp_size = numeric<int>(v);
+    else if (k == "--ep")
+        s.ep_size = numeric<int>(v);
     else if (k == "--mtp-steps" || k == "--mtp-k" || k == "--dep-mtp-steps")
         s.draft_steps = numeric<int>(v),
         chk(s.draft_steps == 0 || s.draft_steps == 5, "DeepSeek DSpark steps must be 0 or 5");
@@ -238,6 +242,12 @@ Settings read_settings(const SglangPluginArgsV1& args) {
         }
         apply_setting(k, s, val);
     }
+    const bool dep4 = s.tp_size == 1 && s.dp_size == dep_ranks && s.ep_size == dep_ranks;
+    const bool tp4 = s.tp_size == dep_ranks && s.dp_size == 1 && s.ep_size == 1;
+    const bool tep4 = s.tp_size == dep_ranks && s.dp_size == 1 && s.ep_size == dep_ranks;
+    if (!dep4 && !tp4 && !tep4)
+        throw std::invalid_argument(
+            "DeepSeek-V4.1-Flash requires (tp=1,dp=4,ep=4), (tp=4,dp=1,ep=1), or (tp=4,dp=1,ep=4)");
     return s;
 }
 const SglangGpuRuntimeV2& gpu_api(SglangCapabilityV1 cap) {
@@ -245,15 +255,17 @@ const SglangGpuRuntimeV2& gpu_api(SglangCapabilityV1 cap) {
     if (api == nullptr || api->struct_size < sizeof(*api) || api->arena == nullptr ||
         api->comm == nullptr || api->comm->struct_size < sizeof(*api->comm) ||
         api->comm->place == nullptr || api->comm->create == nullptr ||
-        api->comm->destroy == nullptr || api->comm->dep_exchange == nullptr ||
+        api->comm->destroy == nullptr || api->comm->allreduce_bf16 == nullptr ||
+        api->comm->allgather == nullptr || api->comm->dep_exchange == nullptr ||
         api->control == nullptr)
         throw std::invalid_argument("Incompatible DeepSeek GPU runtime capability");
     return *api;
 }
-std::array<int, dep_ranks> placement(const SglangGpuCommV2& comm, void* ctx, int primary) {
+std::array<int, dep_ranks> placement(const SglangGpuCommV2& comm, void* ctx, const Settings& cfg) {
     std::array<int, dep_ranks> devs{};
     Err err{};
-    if (comm.place(ctx, SGLANG_GPU_COMM_DEP, primary, dep_ranks, devs.data(), &err) != 0)
+    const int32_t kind = cfg.tp_size > 1 ? SGLANG_GPU_COMM_TP : SGLANG_GPU_COMM_DEP;
+    if (comm.place(ctx, kind, cfg.device, dep_ranks, devs.data(), &err) != 0)
         throw std::runtime_error(err.message);
     return enable_mega_moe_peers(devs), devs;
 }
@@ -428,7 +440,8 @@ std::string format_backend_json(const Runtime& rt) {
     std::ostringstream o;
     std::string cid;
     json::append_quoted(cid, rt.checkpoint.identity());
-    o << R"({"device":)" << rt.devices.front() << R"(,"tp_size":1,"dp_size":)" << dep_ranks
+    o << R"({"device":)" << rt.devices.front() << R"(,"tp_size":)" << rt.settings.tp_size
+      << R"(,"dp_size":)" << rt.settings.dp_size << R"(,"ep_size":)" << rt.settings.ep_size
       << R"(,"pp_size":1,"gpu_memory_utilization":)" << rt.settings.utilization
       << R"(,"has_int8_draft_head":false,"has_certified_vocab":false)"
       << R"(,"tensor_core_prefill":true,"grouped_target_attention":true)"
@@ -466,7 +479,6 @@ std::string format_devices_json(Runtime& rt) {
 }
 int32_t rt_query_json(void* ctx, const Sess* session, const char* topic, SglangByteSinkV2 sink,
                       void* sink_ctx, Err* err) {
-    static_cast<void>(session);
     if (ctx == nullptr || topic == nullptr || sink == nullptr)
         return set_err(err, kInv, "Invalid DeepSeek query_json arguments");
     return guarded(err, [&] {
@@ -479,7 +491,37 @@ int32_t rt_query_json(void* ctx, const Sess* session, const char* topic, SglangB
             return deliver(sink(sink_ctx, bytes(format_backend_json(crt_of(ctx)))), err);
         if (t == "devices")
             return deliver(sink(sink_ctx, bytes(format_devices_json(rt_of(ctx)))), err);
-        if (t == "prefix_cache_stats" || t == "tp_ar_counters" || t == "step_stats")
+        if (t == "tp_ar_counters") {
+            auto& rt = rt_of(ctx);
+            if (rt.settings.tp_size > 1) {
+                SglangGpuCommGroupV2* grp =
+                    session != nullptr ? session->session.comm_group() : nullptr;
+                if (grp == nullptr) {
+                    const std::scoped_lock lock(rt.session_mutex);
+                    if (!rt.sessions.empty())
+                        grp = rt.sessions.front()->comm_group();
+                }
+                if (grp != nullptr) {
+                    std::string raw;
+                    const auto collect = +[](void* c, Str data) noexcept -> int {
+                        try {
+                            static_cast<std::string*>(c)->append(data.data, data.size);
+                            return 0;
+                        } catch (...) {
+                            return -1;
+                        }
+                    };
+                    if (rt.gpu.control(rt.gpu_context, grp, SGLANG_GPU_CTRL_COUNTERS_JSON, nullptr,
+                                       0, collect, &raw, nullptr, err) != 0)
+                        return kErr;
+                    if (!raw.empty() && raw.front() == '{')
+                        raw.insert(1, R"("present":true,)");
+                    return deliver(sink(sink_ctx, bytes(raw)), err);
+                }
+            }
+            return deliver(sink(sink_ctx, bytes(R"({"present":false})")), err);
+        }
+        if (t == "prefix_cache_stats" || t == "step_stats")
             return deliver(sink(sink_ctx, bytes("{}")), err);
         return set_err(err, kInv, "Unknown DeepSeek query_json topic");
     });
@@ -600,10 +642,23 @@ constexpr SglangCapabilitySpecV1 capabilities[]{
 };
 constexpr SglangDepV2 dependencies[]{
     {SGLANG_GPU_RUNTIME_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
+    {SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
     {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
 };
+struct OpsBindGuard {
+    bool active = true;
+    OpsBindGuard() = default;
+    ~OpsBindGuard() {
+        if (active)
+            unbind_ops_deepseek_v41();
+    }
+    OpsBindGuard(const OpsBindGuard&) = delete;
+    OpsBindGuard& operator=(const OpsBindGuard&) = delete;
+    OpsBindGuard(OpsBindGuard&&) = delete;
+    OpsBindGuard& operator=(OpsBindGuard&&) = delete;
+};
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
-                         " [--tp 1] [--dp 4] [--ep 4] [--dep-mtp-steps 0|5]\n";
+                         " [--tp 1|4] [--dp 1|4] [--ep 1|4] [--dep-mtp-steps 0|5]\n";
 int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void** out, Err* err) {
     if (host == nullptr || args == nullptr || out == nullptr)
         return set_err(err, kInv, "Invalid DeepSeek plugin start arguments");
@@ -613,12 +668,15 @@ int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void*
                            std::chrono::steady_clock::now().time_since_epoch())
                            .count();
         auto settings = read_settings(*args);
-        std::array<SglangCapabilityV1, 2> caps{};
+        std::array<SglangCapabilityV1, 3> caps{};
         for (sz i = 0; i < caps.size(); ++i)
             if (host->resolve(host->ctx, dependencies[i].name, &caps[i], err) !=
                 SGLANG_RESOLVE_FOUND)
                 return kErr;
-        *out = new Runtime(std::move(settings), {caps[0], caps[1]}, static_cast<uint64_t>(t));
+        bind_ops_deepseek_v41(static_cast<const SglangOpsDeepSeekV41V1*>(caps[1].api));
+        OpsBindGuard ops_guard{};
+        *out = new Runtime(std::move(settings), {caps[0], caps[2]}, static_cast<uint64_t>(t));
+        ops_guard.active = false;
         return kOk;
     });
 }
@@ -641,6 +699,7 @@ int plugin_quiesce(void* p, Err* e) {
 }
 int plugin_stop(void* p, Err* e) {
     delete static_cast<Runtime*>(p);
+    unbind_ops_deepseek_v41();
     return set_err(e, kOk, {});
 }
 int plugin_ready(void* p) {
@@ -754,9 +813,9 @@ Runtime::Runtime(Settings cfg, RuntimeCapabilities caps, uint64_t startup_time)
       tok_api(tokenizer_api(caps.tokenizer)),
       tok_handle(
           open_tokenizer(tok_api, caps.tokenizer.context, settings.checkpoint / "tokenizer.json")),
-      devices(placement(*gpu.comm, gpu_context, settings.device)),
+      devices(placement(*gpu.comm, gpu_context, settings)),
       checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, gpu_runtime,
-                 settings.utilization),
+                 settings.utilization, {settings.tp_size, settings.dp_size, settings.ep_size}),
       checkpoint_path(settings.checkpoint.native()),
       generation_defaults(read_gen_defaults(settings.checkpoint)), startup(startup_time) {
     profile = {};

@@ -356,7 +356,7 @@ RouteMatch match_route(const Req& r, Sv p, const ServingConfig& cfg) {
         (cfg.tokenize && p == "/v1/messages/count_tokens"))
         return {"POST", m == "POST", true};
     if (is_mget(p) || has_w("/health /health_generate /ready /v1/models /v1/loads", p) ||
-        ((cfg.prefix_controls || cfg.service->config().dp_size > 1) && p == "/metrics") ||
+        (p == "/metrics" && (cfg.prefix_controls || cfg.service->metrics().dep.has_value())) ||
         (cfg.server_info && has_w("/server_info /get_server_info", p)) ||
         (!cfg.model_info.empty() && has_w("/model_info /get_model_info", p)))
         return {"GET", m == "GET", false};
@@ -631,7 +631,7 @@ struct ServingConnections {
         if (cfg.ng != nullptr && is_sess(p))
             return ng_session(*cfg.ng, c, r), true;
         if (p == "/v1/loads") {
-            const auto dep = cfg.service->config().dp_size > 1 ? cfg.service->metrics().dep : kNo;
+            const auto dep = cfg.service->metrics().dep;
             return serve_loads(c, r, snapshot(), dep ? &*dep : nullptr);
         }
         if (p == "/separate_reasoning" || p == "/parse_function_call")
@@ -696,10 +696,13 @@ struct ServingConnections {
             return wjson(c, kOk,
                          jk("object", "list", "data", R("[" + model_card(cfg.tok->get()) + "]"))),
                    true;
-        return ((cfg.prefix_controls || cfg.service->config().dp_size > 1) && p == "/metrics")
-                   ? wraw(c, kOk, fmt_metrics(cfg.service->metrics(), snapshot()),
-                          "text/plain; version=0.0.4; charset=utf-8")
-                   : false;
+        if (p == "/metrics") {
+            const auto m = cfg.service->metrics();
+            if (cfg.prefix_controls || m.dep.has_value())
+                return wraw(c, kOk, fmt_metrics(m, snapshot()),
+                            "text/plain; version=0.0.4; charset=utf-8");
+        }
+        return false;
     }
     bool serve_flush(Socket& c, const Req& r) {
         if (r.method != "GET" && r.method != "POST")

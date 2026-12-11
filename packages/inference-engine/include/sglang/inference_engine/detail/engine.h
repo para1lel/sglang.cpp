@@ -1,5 +1,6 @@
 #pragma once
 #include "sglang/abi/model.h"
+#include "sglang/inference_engine/dep_page_cache.h"
 #include "sglang/inference_engine/types.h"
 #include <array>
 #include <chrono>
@@ -22,7 +23,7 @@ struct ModelProvider {
 struct DepOptions {
     int32_t page_tokens = SGLANG_MODEL_DEP_PAGE_TOKENS_V2;
     int32_t page_capacity = 0;
-    int32_t max_lanes = 24;
+    int32_t max_lanes = kMaxDepLanes;
     int32_t max_target_rows = 32768;
     int32_t mtp_steps = 5;
     int32_t cuda_graphs = 0;
@@ -31,7 +32,7 @@ struct SchedulerOptions {
     EngineConfig config{};
     DepOptions dep{};
     int dep_prefix_rewind = 140;
-    int dep_max_waiting = 64;
+    int dep_max_waiting = 128;
     bool frontend_explicit = false;
 };
 struct ModelSessionOptions {
@@ -47,11 +48,14 @@ struct ModelBackendInfo {
     int dp_size = 1;
     int tp_size = 1;
     int pp_size = 1;
+    int ep_size = 1;
 };
 struct ReqCallbackBox {
     const RequestOptions* options = nullptr;
 };
 void check_model_status(int32_t status, const SglangErrorV1& error);
+void read_dep_media(ModelProvider prov, const EnginePrompt& prompt, int end,
+                    std::vector<cache::DepMediaSpan>& spans, bool& rooted);
 int32_t finish_to_abi(std::optional<FinishReason> reason) noexcept;
 bool emit_step(const EngineStep& step, EngineResult& res);
 ModelBackendInfo read_model_backend(ModelProvider prov);
@@ -114,7 +118,7 @@ struct DepStep {
     EngineStep overflow;
 };
 using DepPlans = std::array<SglangModelDepRankPlanV2, SGLANG_MODEL_DEP_RANKS_V2>;
-using DepSteps = std::array<std::array<DepStep, kMaxLanes>, SGLANG_MODEL_DEP_RANKS_V2>;
+using DepSteps = std::array<std::array<DepStep, kMaxDepLanes>, SGLANG_MODEL_DEP_RANKS_V2>;
 class DepModel {
   public:
     DepModel(ModelProvider prov, DepOptions& options);
@@ -125,12 +129,12 @@ class DepModel {
     DepModel& operator=(DepModel&&) = delete;
     void admit(int rank, int lane, const EnginePrompt& prompt, const SglangModelDepAdmitV2& dep);
     void retire(int rank, int lane);
-    void advance(std::uint64_t sequence, const DepPlans& plans, DepSteps& steps);
+    void advance(std::uint64_t sequence, const DepPlans& plans, int rank_count, DepSteps& steps);
 
   private:
     ModelProvider prov_;
     SglangModelSessionV2* session_ = nullptr;
-    std::array<std::array<ReqCallbackBox, kMaxLanes>, SGLANG_MODEL_DEP_RANKS_V2> cb_{};
+    std::array<std::array<ReqCallbackBox, kMaxDepLanes>, SGLANG_MODEL_DEP_RANKS_V2> cb_{};
 };
 class EngineService {
   public:

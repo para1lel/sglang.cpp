@@ -40,7 +40,9 @@
 #define SGLANG_GPU_CTRL_RECORD_REPLAY INT32_C(3)
 #define SGLANG_GPU_CTRL_FAIL_REPLAY INT32_C(4)
 #define SGLANG_GPU_CTRL_COUNTERS_JSON INT32_C(5)
+#define SGLANG_GPU_CTRL_MNNVL_HANDLES INT32_C(6)
 #define SGLANG_GPU_DEP_MAX_RANKS INT32_C(4)
+#define SGLANG_GPU_TP_MAX_RANKS INT32_C(4)
 #define SGLANG_GPU_ARENA_ALIGNMENT UINT64_C(2097152)
 struct CUstream_st;
 struct SglangGpuArenaHandleV2;
@@ -58,6 +60,7 @@ typedef struct SglangGpuCaptureV2 SglangGpuCaptureV2;
 typedef struct SglangGpuRmsRowV2 SglangGpuRmsRowV2;
 typedef struct SglangGpuDepPeerExchangeV2 SglangGpuDepPeerExchangeV2;
 typedef struct SglangGpuDepRankExchangeV2 SglangGpuDepRankExchangeV2;
+typedef struct SglangGpuMnnvlHandlesV2 SglangGpuMnnvlHandlesV2;
 typedef struct SglangGpuCommV2 SglangGpuCommV2;
 typedef struct SglangGpuRuntimeV2 SglangGpuRuntimeV2;
 #else
@@ -132,6 +135,18 @@ struct SglangGpuDepPeerExchangeV2 {
 struct SglangGpuDepRankExchangeV2 {
     SglangGpuStreamV2 stream;
     SglangGpuDepPeerExchangeV2 peers[SGLANG_GPU_DEP_MAX_RANKS];
+};
+struct SglangGpuMnnvlHandlesV2 {
+    uint32_t struct_size;
+    int32_t num_ranks;
+    uint32_t buffer_size_bytes;
+    uint32_t max_oneshot_rows;
+    uint32_t max_twoshot_rows;
+    uint32_t reserved;
+    uint64_t allocation_size;
+    uint64_t mc_va;
+    uint64_t uc_ptrs[SGLANG_GPU_TP_MAX_RANKS];
+    void* flags[SGLANG_GPU_TP_MAX_RANKS];
 };
 struct SglangGpuCommV2 {
     uint32_t struct_size;

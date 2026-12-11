@@ -1,25 +1,5 @@
 local toolkit = path.join(get_config("cuda"), "targets/x86_64-linux")
-local cutlass = get_config("cutlass-prefix")
 local core_headers = path.join(os.projectdir(), "core/include")
-
-target("sglang_deepseek_v41_kernels")
-    set_kind("static")
-    set_default(false)
-    set_languages("cxx20")
-    set_targetdir("$(builddir)/packages/model-deepseek-v41/internal")
-    if cutlass then
-        add_sysincludedirs(path.join(cutlass, "include"))
-    else
-        add_packages("sglang-cutlass-headers")
-    end
-    add_includedirs("include", core_headers)
-    add_sysincludedirs(path.join(toolkit, "include"), path.join(toolkit, "include/cccl"))
-    set_values("cuda.rdc", false)
-    add_cugencodes("sm_100a")
-    add_cuflags("--expt-relaxed-constexpr", "--dependency-target-name=",
-                "-Xcompiler=-fPIC,-fno-gnu-unique", {force = true})
-    add_files("src/**.cu")
-target_end()
 
 target("sglang-model-deepseek-v41")
     set_kind("shared")
@@ -27,19 +7,16 @@ target("sglang-model-deepseek-v41")
     set_values("sglang.plugin.name", "model-deepseek-v41")
     set_targetdir("$(builddir)/packages/model-deepseek-v41")
     add_rules("sglang.plugin")
-    set_values("cuda.rdc", false)
-    add_deps("sglang_json", "sglang_deepseek_v41_kernels")
-    add_deps("sglang-tokenizer-codec", "sglang-runtime-cuda", {inherit = false})
-    add_includedirs("include", core_headers)
+    add_cxxflags("-fPIC", "-fno-gnu-unique", {force = true})
+    add_deps("sglang_json")
+    add_deps("sglang-tokenizer-codec", "sglang-runtime-cuda", "sglang-ops-deepseek-v41",
+             {inherit = false})
+    add_includedirs("include", core_headers, "../ops-deepseek-v41/include")
     add_sysincludedirs(path.join(toolkit, "include"))
     add_linkdirs(path.join(toolkit, "lib"), path.join(toolkit, "lib/stubs"))
     add_rpathdirs(path.join(toolkit, "lib"))
-    add_cugencodes("sm_100a")
-    add_cuflags("--dependency-target-name=", "-Xcompiler=-fPIC,-fno-gnu-unique",
-                {force = true})
     add_syslinks("cudart", "cuda")
     add_links("icuuc", "icudata", "crypto")
     add_files("src/*.cpp", "src/attention/*.cpp", "src/engram/*.cpp", "src/dspark/*.cpp",
-              "src/protocol/*.cpp")
-    add_installfiles("licenses/*", {prefixdir = "share/licenses/sglang-model-deepseek-v41"})
+              "src/ffn/*.cpp", "src/protocol/*.cpp", "src/vision/*.cpp")
 target_end()

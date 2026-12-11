@@ -145,6 +145,8 @@ struct EventStream {
     Format fmt_;
     Opt<std::chrono::steady_clock::time_point> last_;
     bool ended_ = false;
+    bool corked_ = false;
+    Str buf_;
     explicit EventStream(const Socket& c, Format f = Format::sse);
     ~EventStream();
     EventStream(const EventStream&) = delete;
@@ -154,8 +156,12 @@ struct EventStream {
     bool start();
     bool poll();
     bool write(Sv payload, Opt<Sv> ev = kNo);
+    void begin_batch();
+    bool flush();
+    void cancel_batch() noexcept;
     bool end();
 };
+std::function<bool(int)> wave_batch(EventStream& st, bool enabled = true);
 
 struct CompletionTokenizer {
     Tokenizer tokenizer_;

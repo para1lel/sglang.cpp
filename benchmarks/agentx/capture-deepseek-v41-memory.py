@@ -15,11 +15,13 @@ if TYPE_CHECKING:
 
 RANKS = range(4)
 DEFAULT_FRACTION = 0.92
+DEFAULT_CONCURRENCY = 64
+TOPOLOGIES = ("tp4", "tep4", "dep4")
 MODEL = "DeepSeek-V4.1-Flash"
 CONTEXT = 1_048_576
 T = TypeVar("T")
 NATIVE_PLAN = re.compile(rf"^{re.escape(MODEL)} rank=(\d+) phase=cache-plan (.+)$", re.MULTILINE)
-WORKER = r"^\(Worker_DP(\d+)_EP\d+ pid=\d+\)[^\n]*?"
+WORKER = r"^\(Worker_(?:DP|TP)(\d+)(?:_EP\d+)? pid=\d+\)[^\n]*?"
 VLLM_FIT = re.compile(
     WORKER + r"(\d+) KV cache blocks \([\d.]+ GiB\) fit within the requested ([\d.]+) GiB\.",
     re.MULTILINE,
@@ -41,10 +43,20 @@ def unique_field(log: str, name: str) -> str:
     return values[0]
 
 
-def by_rank(entries: Iterable[tuple[int, T]], description: str) -> dict[int, T]:
+def optional_field(log: str, name: str) -> str | None:
+    values = re.findall(rf"^{name}=(.+)$", log, re.MULTILINE)
+    if not values:
+        return None
+    require(len(values) == 1, f"Expected at most one {name} in the launch log")
+    return values[0]
+
+
+def by_expected_ranks(
+    entries: Iterable[tuple[int, T]], expected: range, description: str
+) -> dict[int, T]:
     pairs = list(entries)
     ranks = dict(pairs)
-    require(len(pairs) == len(RANKS) and ranks.keys() == set(RANKS), description)
+    require(len(pairs) == len(expected) and ranks.keys() == set(expected), description)
     return ranks
 
 
@@ -52,6 +64,19 @@ def request(url: str, path: str) -> str:
     opener = build_opener(ProxyHandler({}))
     with opener.open(url + path, timeout=10) as response:
         return response.read().decode()
+
+
+def resolve_topology(log: str, requested: str | None) -> tuple[str, int]:
+    logged_topology = optional_field(log, "topology")
+    topology = requested or logged_topology or "dep4"
+    require(topology in TOPOLOGIES, f"Unsupported topology {topology}")
+    if requested and logged_topology:
+        require(requested == logged_topology, "Requested topology differs from launch log")
+    expected_dp = 4 if topology == "dep4" else 1
+    logged_dp = optional_field(log, "dp_size")
+    if logged_dp is not None:
+        require(int(logged_dp) == expected_dp, "Launch log dp_size disagrees with topology")
+    return topology, expected_dp
 
 
 def native_memory(log: str, url: str, fraction: float) -> list[dict[str, Any]]:
@@ -68,11 +93,12 @@ def native_memory(log: str, url: str, fraction: float) -> list[dict[str, Any]]:
         math.isclose(float(info["gpu_memory_utilization"]), fraction, abs_tol=5e-7),
         "Native effective memory fraction differs from the launch",
     )
-    plans = by_rank(
+    plans = by_expected_ranks(
         (
             (int(rank), {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", plan)})
             for rank, plan in NATIVE_PLAN.findall(log)
         ),
+        RANKS,
         "Expected one native cache plan per rank",
     )
     pools = info["device_memory_pools"]
@@ -100,9 +126,9 @@ def native_memory(log: str, url: str, fraction: float) -> list[dict[str, Any]]:
     return [plans[rank] for rank in RANKS]
 
 
-def vllm_memory(log: str, url: str, fraction: float) -> list[dict[str, Any]]:
+def vllm_memory(log: str, url: str, fraction: float, dp_size: int) -> list[dict[str, Any]]:
     command = shlex.split(unique_field(log, "engine"))
-    require(url == unique_field(log, "server_ready"), "Replay URL differs from the vLLM router")
+    require(url == unique_field(log, "server_ready"), "Replay URL differs from the vLLM server")
     require(
         not any(flag.partition("=")[0] == "--kv-cache-memory-bytes" for flag in command),
         "vLLM AgentX requires automatic cache bytes",
@@ -113,21 +139,25 @@ def vllm_memory(log: str, url: str, fraction: float) -> list[dict[str, Any]]:
         for line in metrics.splitlines()
         if line.startswith("vllm:cache_config_info{")
     ]
-    settings = by_rank(
+    engine_ranks = range(dp_size)
+    settings = by_expected_ranks(
         ((int(config["engine"]), config) for config in configurations),
-        "Expected one live vLLM cache configuration per rank",
+        engine_ranks,
+        f"Expected {dp_size} live vLLM cache configuration(s)",
     )
-    plans = by_rank(
+    plans = by_expected_ranks(
         ((int(rank), (int(count), float(gib))) for rank, count, gib in VLLM_FIT.findall(log)),
+        RANKS,
         "Expected one measured vLLM memory budget per rank",
     )
-    committed = by_rank(
+    committed = by_expected_ranks(
         ((int(rank), (int(count), float(gib))) for rank, count, gib in VLLM_COMMIT.findall(log)),
+        RANKS,
         "Expected one committed vLLM cache per rank",
     )
     result = []
     for rank in RANKS:
-        config = settings[rank]
+        config = settings[rank if dp_size == len(RANKS) else 0]
         require(
             float(config["gpu_memory_utilization"]) == fraction
             and config["kv_cache_memory_bytes"] == "None"
@@ -155,11 +185,19 @@ def vllm_memory(log: str, url: str, fraction: float) -> list[dict[str, Any]]:
     return result
 
 
-def capture(path: Path, url: str) -> dict[str, Any]:
+def capture(
+    path: Path,
+    url: str,
+    *,
+    requested_topology: str | None = None,
+    concurrency: int = DEFAULT_CONCURRENCY,
+) -> dict[str, Any]:
     source = path.read_bytes()
     log = source.decode(errors="replace")
+    topology, dp_size = resolve_topology(log, requested_topology)
     fraction = float(unique_field(log, "gpu_memory_utilization"))
     require(0 < fraction <= 1, "Expected a memory fraction in (0, 1]")
+    require(concurrency > 0, "Expected a positive concurrency")
     require(
         unique_field(log, "kv_cache_memory_policy") == "automatic",
         "Expected an automatic-memory AgentX launch",
@@ -172,12 +210,18 @@ def capture(path: Path, url: str) -> dict[str, Any]:
         "Expected the pinned DeepSeek model and context length",
     )
     native = log.startswith("server=") or "\nserver=" in log
-    ranks = native_memory(log, url, fraction) if native else vllm_memory(log, url, fraction)
+    ranks = (
+        native_memory(log, url, fraction) if native else vllm_memory(log, url, fraction, dp_size)
+    )
     for rank, values in enumerate(ranks):
         values.update(rank=rank, gpu_uuid=uuids[rank])
+    suffix = "auto-092" if fraction == DEFAULT_FRACTION else "custom"
     return {
         "engine": "native" if native else "vllm",
-        "benchmark": "agentx-c64-auto-092" if fraction == DEFAULT_FRACTION else "agentx-c64-custom",
+        "topology": topology,
+        "dp_size": dp_size,
+        "concurrency": concurrency,
+        "benchmark": f"agentx-{topology}-c{concurrency}-{suffix}",
         "url": url,
         "gpu_memory_utilization": fraction,
         "kv_cache_memory_policy": "automatic",
@@ -192,9 +236,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Capture live DeepSeek AgentX cache capacity")
     parser.add_argument("startup_log", type=Path)
     parser.add_argument("url")
+    parser.add_argument("--topology", choices=TOPOLOGIES, default=None)
+    parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
     args = parser.parse_args()
     try:
-        receipt = capture(args.startup_log, args.url)
+        receipt = capture(
+            args.startup_log,
+            args.url,
+            requested_topology=args.topology,
+            concurrency=args.concurrency,
+        )
     except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
         parser.exit(1, f"DeepSeek AgentX memory preflight failed: {error}\n")
     print(json.dumps(receipt, indent=2, allow_nan=False))

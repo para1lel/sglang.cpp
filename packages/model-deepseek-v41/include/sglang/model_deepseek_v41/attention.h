@@ -4,7 +4,7 @@
 namespace sglang::deepseek_v41 {
 inline constexpr int32_t attention_window = 128, query_heads = 64, query_rank = 1280,
                          output_groups = 8, output_rank = 1024, index_heads = 32, rotary_width = 64,
-                         attention_tile_rows = 256, prefill_projection_min_rows = 17,
+                         attention_tile_rows = 384, prefill_projection_min_rows = 17,
                          attention_projection_prefill_rows = 512,
                          attention_projection_wide_rows = 2048, wide_projection_threshold = 512,
                          wide_projection_tile = 2048, wide_projection_min_rows = 512;
@@ -20,8 +20,12 @@ struct WideProjectionBatch {
 struct WideAttentionWeights {
     Matrix query_a, query_b, window_kv, output_a, output_b;
 };
+struct WideProjectionConfig {
+    int device = 0;
+    int out_groups = output_groups;
+};
 struct WideAttentionProjection {
-    explicit WideAttentionProjection(int d);
+    explicit WideAttentionProjection(WideProjectionConfig cfg);
     bool enabled(int32_t rows) const noexcept;
     bool prepared() const noexcept;
     void prepare(std::span<WideAttentionWeights> w, cudaStream_t s);
@@ -33,7 +37,7 @@ struct WideAttentionProjection {
     void project_output(const WideAttentionWeights& w, const uint8_t* sc,
                         const WideProjectionBatch& b) const;
     size_t device_bytes() const noexcept;
-    int device_, sm_count_ = 0;
+    int device_, sm_count_ = 0, out_groups_ = output_groups;
     DeviceBuffer input_, weight_scales_, scales_, intermediate_;
 };
 struct AttentionLane {
@@ -79,6 +83,7 @@ struct MediaWindowCopy {
 template <typename T> struct AttentionMetadata {
     std::vector<T> host;
     DeviceBuffer device;
+    const T* view = nullptr;
     const T* data() const noexcept;
     void upload(int d, cudaStream_t s);
 };
@@ -102,10 +107,12 @@ struct AttentionPlan {
     std::array<EmissionPlan, 2> emissions;
     std::array<int32_t, 2> max_visible{};
     int32_t fresh_rows{}, legacy_sparse_rows{};
-    size_t candidate_elements{};
+    size_t candidate_elements{}, packed_row_cap{};
+    DeviceBuffer packed_dev, commit_dev;
     int32_t rows() const noexcept;
     int32_t retained_row(int32_t r) const;
     void upload(int d, cudaStream_t s);
+    void upload_packed(int d, PinnedStaging& stage, size_t row_cap, cudaStream_t s);
 };
 struct AttentionWorkspace {
     DeviceBuffer window, staged_window, query_a, query_b, projection_packed, projection_scales,
@@ -120,7 +127,8 @@ struct OwnerCache {
 };
 struct TargetAttention {
     int device;
-    int32_t page_tokens, page_capacity, retained_workspace_rows = 0, gathered_prefill_owner = -1,
+    int32_t page_tokens, page_capacity, local_heads = query_heads, local_groups = output_groups,
+                                        retained_workspace_rows = 0, gathered_prefill_owner = -1,
                                         gathered_prefill_layer = -1;
     std::array<AttentionWeights, target_layers> layers{};
     std::array<WideAttentionWeights, target_layers> wide_weights{};
@@ -135,7 +143,8 @@ struct TargetAttention {
     AttentionMetadata<QuerySpan> cut_spans;
     AttentionWorkspace work, inactive_work;
     WideAttentionProjection wide_projection;
-    TargetAttention(const RankWeights& w, int32_t sl, int32_t pt, int32_t pc);
+    PinnedStaging staging;
+    TargetAttention(const RankWeights& w, int32_t sl, int32_t pt, int32_t pc, int32_t tp_size = 1);
     void allocate_pages(int32_t cap);
     void restore_media_root(int32_t lane, SglangModelDepMediaCaptureV2 root, int32_t hit,
                             cudaStream_t s);

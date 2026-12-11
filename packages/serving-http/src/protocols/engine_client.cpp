@@ -120,6 +120,7 @@ SchedulerConfig parse_config(Sv raw) {
     c.dp_size = j_i32(*o, "dp_size", 1);
     c.tp_size = j_i32(*o, "tp_size", 1);
     c.pp_size = j_i32(*o, "pp_size", 1);
+    c.ep_size = j_i32(*o, "ep_size", 1);
     return c;
 }
 
@@ -422,6 +423,18 @@ I32 submit_on_delta(void* ctx, const SglangEngineDeltaV2* delta) noexcept {
     if (delta == nullptr || delta->item_index >= st.results->size())
         return 1;
     try {
+        if (delta->token_id <= -2) {
+            int op = -1;
+            if (delta->token_id == -2)
+                op = 1;
+            else if (delta->token_id == -3)
+                op = 0;
+            if (st.single_cb != nullptr && st.single_cb->on_wave_batch)
+                return st.single_cb->on_wave_batch(op) ? 0 : 1;
+            if (st.batch_cb != nullptr && st.batch_cb->on_wave_batch)
+                return st.batch_cb->on_wave_batch(op) ? 0 : 1;
+            return 0;
+        }
         auto& res = (*st.results)[delta->item_index];
         const auto& prep = (*st.prepared)[delta->item_index];
         std::shared_ptr<const DecoderTokenLogprobs> tok_lp;

@@ -21,19 +21,27 @@ struct SglangGpuCommGroupV2;
 
 namespace sglang::runtime_cuda {
 
-inline constexpr int kTpRanks = 2;
+inline constexpr int kTp2Ranks = 2;
+inline constexpr int kMaxTpRanks = SGLANG_GPU_TP_MAX_RANKS;
 inline constexpr int kDepRanks = SGLANG_GPU_DEP_MAX_RANKS;
 inline constexpr int kInvalidArgument = -2;
 inline constexpr int kRuntimeError = -1;
 inline constexpr std::size_t kTokenDim = 5120;
 inline constexpr std::size_t kOneshotMaxBytes = 1024ULL * 1024;
 inline constexpr std::size_t kTwoshotRows = 80;
+inline constexpr std::size_t kTp4OneshotRows = 64;
+inline constexpr std::size_t kTp4TwoshotRows = 384;
 inline constexpr std::size_t kElementSize = sizeof(__nv_bfloat16);
 inline constexpr std::size_t kSignalPad = 2048;
 inline constexpr std::size_t kNumLamportBuffers = 3;
 inline constexpr std::size_t kBufferAlignment = 32;
 inline constexpr std::size_t kTwoshotCount = kTwoshotRows * kTokenDim;
 inline constexpr std::size_t kTwoshotBufferBytes = 2 * kTwoshotCount * kElementSize;
+inline constexpr std::size_t kTp4WorkspaceMinBytes = 24ULL * 1024 * 1024;
+inline constexpr std::size_t kTp4OneshotBufferBytes =
+    kTp4OneshotRows * kMaxTpRanks * kTokenDim * kElementSize;
+inline constexpr std::size_t kTp4TwoshotBufferBytes =
+    2 * kTp4TwoshotRows * kTokenDim * kElementSize;
 
 struct alignas(16) LamportState {
     uint4 layout;
@@ -70,6 +78,8 @@ std::size_t round_up(std::size_t v, std::size_t a);
 std::vector<int> validate_devices(const int* devs, std::size_t n, const char* label);
 void destroy_comms(const int* devs, ncclComm_t* comms, std::size_t n, bool abort_comm,
                    bool sync_before) noexcept;
+void dep_exchange_comms(const int* devs, const ncclComm_t* comms, bool& failed,
+                        const SglangGpuDepRankExchangeV2* ranks, std::size_t rank_count);
 
 struct CallerDevice {
     CallerDevice() noexcept;
@@ -127,16 +137,21 @@ struct MnnvlAllReduce {
                           const SglangGpuRmsRowV2* const rows[], const void* const gains[], int rc);
 
     std::vector<int> devices;
-    int multiprocessors[kTpRanks]{};
-    SglangGpuArenaHandleV2* arenas[kTpRanks]{};
-    CUmemGenericAllocationHandle physical[kTpRanks]{};
+    int num_ranks = 0;
+    int min_mps = 0;
+    int max_oneshot_blocks = 0;
+    int max_twoshot_blocks = 0;
+    int multiprocessors[kMaxTpRanks]{};
+    SglangGpuArenaHandleV2* arenas[kMaxTpRanks]{};
+    CUmemGenericAllocationHandle physical[kMaxTpRanks]{};
     CUmemGenericAllocationHandle multicast{};
     CUdeviceptr uc_base{};
-    CUdeviceptr uc_ptrs[kTpRanks]{};
+    CUdeviceptr uc_ptrs[kMaxTpRanks]{};
     CUdeviceptr mc_va{};
-    LamportState* flags[kTpRanks]{};
+    LamportState* flags[kMaxTpRanks]{};
     std::uint64_t allocation_size = 0;
     std::uint64_t max_elements = 0;
+    std::uint64_t twoshot_max_elements = 0;
     std::uint64_t wide_epoch = 0;
     std::uint64_t* wide_rejected = nullptr;
     std::uint64_t* wide_device_word = nullptr;

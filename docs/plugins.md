@@ -1,6 +1,6 @@
 # Dynamic plugin architecture and governance
 
-`sglang.cpp` splits its inference runtime into a thin, business-logic-free host (`core/`, building `sglang-server`) and **7 all-dynamic V2 `.so` plugins** under `packages/`. The host links only `sglang_runtime`, `sglang_json`, `dl`, and `pthread`—never CUDA, NCCL, ICU, OpenSSL, HTTP, scheduler, or model libraries—and loads plugins selected by a trusted local manifest (`--plugin-manifest`, defaulting to `runtime.json` beside `sglang-server`).
+`sglang.cpp` splits its inference runtime into a thin, business-logic-free host (`core/`, building `sglang-server`) and **8 all-dynamic V2 `.so` plugins** under `packages/`. The host links only `sglang_runtime`, `sglang_json`, `dl`, and `pthread`—never CUDA, NCCL, ICU, OpenSSL, HTTP, scheduler, or model libraries—and loads plugins selected by a trusted local manifest (`--plugin-manifest`, defaulting to `runtime.json` beside `sglang-server`).
 
 Built-in manifests compose subsets without recompiling the host:
 
@@ -8,20 +8,21 @@ Built-in manifests compose subsets without recompiling the host:
 | --- | --- | --- |
 | Standalone CPU | `--qwen=n --deepseek-v41=n` | `serving-http` |
 | Qwen (default) | `--qwen=y` | `runtime-cuda`, `tokenizer-codec`, `ops-qwen`, `model-qwen`, `inference-engine`, `serving-http` |
-| DeepSeek DEP4 | `--qwen=n --deepseek-v41=y` | `runtime-cuda`, `tokenizer-codec`, `model-deepseek-v41`, `inference-engine`, `serving-http` |
+| DeepSeek (TP4/TEP4/DEP4) | `--qwen=n --deepseek-v41=y` | `runtime-cuda`, `tokenizer-codec`, `ops-deepseek-v41`, `model-deepseek-v41`, `inference-engine`, `serving-http` |
 
-## Seven-plugin tiered map (Tiers 0–4)
+## Eight-plugin tiered map (Tiers 0–4)
 
 Dependencies form a strict acyclic DAG from higher tiers to lower tiers. Sibling plugins never depend on each other.
 
 | Tier | Package | Capability provided | DAG dependencies | Responsibilities |
 | --- | --- | --- | --- | --- |
 | 0 | `core/` (`sglang-server`, host) | Host control plane (`SglangHostV2`) | None | `dlopen`/`dlclose`, manifest diffing, SemVer topo-sort, `signalfd`, async control queue, CUDA DSO pinning. |
-| 1 | `runtime-cuda` (`1.0.0`) | `sglang.runtime.gpu` `1.0.0` | None | CUDA arenas, stream-ordered loans, TP2 MNNVL/NCCL collectives, DEP4 placement/exchange, graph recovery. |
+| 1 | `runtime-cuda` (`1.0.0`) | `sglang.runtime.gpu` `1.0.0` | None | CUDA arenas, stream-ordered loans, TP2/4-GPU MNNVL/NCCL collectives, TP4/TEP4/DEP4 placement/exchange, graph recovery. |
 | 1 | `tokenizer-codec` (`1.0.0`) | `sglang.tokenizer` `1.0.0` | None | BPE/ICU tokenization, EBNF/regex/JSON-Schema/Qwen-tools constraints, CPU RGB image/video preprocessing. |
 | 1 | `ops-qwen` (`1.0.0`) | `sglang.ops.qwen` `1.0.0` | None | Qwen SM100 `.cu` kernels (FP8/BF16 GEMM, MXFP8 GQA, GDN/ReplaySSM, MTP vocab, sampling, vision, rows). |
+| 1 | `ops-deepseek-v41` (`1.0.0`) | `sglang.ops.deepseek_v41` `1.0.0` | None | DeepSeek-V4.1-Flash SM100 `.cu` kernels (zero-DeepGEMM FP8/FP4 GEMM, MegaMoE, sparse MLA, mHC, DSpark, vision) via pure-C11 `include/sglang/ops_deepseek_v41/abi.h`. |
 | 2 | `model-qwen` (`2.0.0`) | `sglang.model` `2.0.0` | `sglang.runtime.gpu ^1.0.0`, `sglang.ops.qwen ^1.0.0`, `sglang.tokenizer ^1.0.0` | Pure-C++ Qwen3.8-27B-FP8 weights, TP1/TP2 sessions, prefix/GDN cache, MTP4 graphs, templates, parsers. |
-| 2 | `model-deepseek-v41` (`2.0.0`) | `sglang.model` `2.0.0` | `sglang.runtime.gpu ^1.0.0`, `sglang.tokenizer ^1.0.0` | DeepSeek-V4.1-Flash weights, DEP4 sessions, private zero-DeepGEMM SM100 kernels, Engram/mHC, DSpark K0/K5, parsers. |
+| 2 | `model-deepseek-v41` (`2.0.0`) | `sglang.model` `2.0.0` | `sglang.runtime.gpu ^1.0.0`, `sglang.ops.deepseek_v41 ^1.0.0`, `sglang.tokenizer ^1.0.0` | Pure-C++23 DeepSeek-V4.1-Flash weights, TP4/TEP4/DEP4 sessions, Engram/mHC, DSpark K0/K5, templates, parsers (split from `ops-deepseek-v41`). |
 | 3 | `inference-engine` (`1.0.0`) | `sglang.engine` `1.0.0` | `sglang.model ^2.0.0` | Model-agnostic request admission, batch/DEP4 wave scheduler, generic page cache directory, profiling, cancellation. |
 | 4 | `serving-http` (`1.0.0`) | `sglang.serving.http` `1.0.0` | Optional `sglang.engine ^1.0.0`, optional `sglang.model ^2.0.0` | Loopback HTTP/1.1 listener, OpenAI/Anthropic/Ollama/Decisions/native APIs, media codecs, telemetry, `/_runtime` endpoints. |
 
@@ -35,7 +36,7 @@ Every plugin exports only `sglang_plugin_v2` returning `const SglangPluginV2*` (
 - `core/include/sglang/abi/model.h`: `sglang.model` (`SglangModelV2`, scalar profile, chat/parser/media/session lifecycle).
 - `core/include/sglang/abi/engine.h`: `sglang.engine` (`SglangEngineV2`, submit, cancel, control, status, ready).
 
-Model-private kernel splits may use a private flat POD launcher table between one `ops-<family>` and one `model-<family>` (for example, `sglang.ops.qwen` in `packages/ops-qwen/include/sglang/ops_qwen/abi.h`). Private kernel ABIs are not shipped in the core SDK and must not be consumed by other packages.
+Model-private kernel splits may use a private flat POD launcher table between one `ops-<family>` and one `model-<family>` (for example, `sglang.ops.qwen` in `packages/ops-qwen/include/sglang/ops_qwen/abi.h` and `sglang.ops.deepseek_v41` in `packages/ops-deepseek-v41/include/sglang/ops_deepseek_v41/abi.h`). Private kernel ABIs are not shipped in the core SDK and must not be consumed by other packages.
 
 | Object / mechanism | Ownership and contract |
 | --- | --- |
@@ -55,7 +56,7 @@ Startup executes `dlopen -> topo-sort -> validate_args -> start -> get_capabilit
 
 Incremental hot-reload (`SIGHUP` or `POST /_runtime/reload`) diffs each target manifest entry by canonical path, SHA-256 digest, and per-plugin arguments:
 
-1. Unchanged plugins with clean dependencies stay resident (reloading `serving-http` or `inference-engine` keeps `runtime-cuda`, `ops-qwen`, and loaded `model-*` weights untouched).
+1. Unchanged plugins with clean dependencies stay resident (reloading `serving-http` or `inference-engine` keeps `runtime-cuda`, `ops-*`, and loaded `model-*` weights untouched).
 2. Dirty plugins and their transitive dependents pass preflight topo-sort and `validate_args` before live plugins are touched, then quiesce, stop, and reload cleanly with rollback on start failure.
 
 Local loopback HTTP control endpoints exposed by `serving-http`:

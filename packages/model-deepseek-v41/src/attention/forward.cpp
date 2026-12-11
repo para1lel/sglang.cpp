@@ -1,7 +1,7 @@
 #include "sglang/model_deepseek_v41/attention.h"
-#include "sglang/ops/detail/internal.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 namespace sglang::deepseek_v41 {
 namespace {
@@ -19,8 +19,7 @@ template <class T, class U> constexpr T as(U x) noexcept {
 }
 constexpr int32_t kPgMinR = 32, kPgMinV = 4096, kTile = attention_tile_rows,
                   kMinP = prefill_projection_min_rows, kWideP = attention_projection_wide_rows,
-                  kWideMin = wide_projection_min_rows, kCompLim = compact_sparse_prefill_tile_limit,
-                  kW = query_heads * head_width;
+                  kWideMin = wide_projection_min_rows, kCompLim = compact_sparse_prefill_tile_limit;
 struct ProjTiles {
     int32_t width, packed, tail;
     bool compact;
@@ -76,7 +75,7 @@ cudaError_t project_mxfp8(const TargetAttention& s, const void* in, Matrix w, vo
     if (w.format == WeightFormat::mxfp8 && (n >= kMinP || s.plan.rows() < kMinP))
         return linear_prefill_mxfp8(in, w, out, n, s.work.projection_packed.bytes(),
                                     s.work.projection_scales.bytes(), st, 1,
-                                    n > kTile ? 2048 : 256);
+                                    n > kTile ? 2048 : kTile);
     return linear(in, w, out, n, Scalar::bf16, Scalar::bf16, st);
 }
 void project_prefill(const TargetAttention& s, Matrix ord, const WideProjectionBatch& b,
@@ -287,7 +286,7 @@ void project_output_tile(const TargetAttention& s, int32_t layer, const WideProj
     auto* proj = s.work.output_a.bytes();
     auto* psc = s.work.output_a_scales.bytes();
     ck(grouped_linear_mxfp8(as<const uint8_t*>(b.input), sc, w.output_a, proj, psc, b.rows,
-                            output_groups, b.stream));
+                            s.local_groups, b.stream));
     ck(linear_mxfp8(proj, psc, w.output_b, b.output, b.rows, b.stream));
 }
 void dispatch_attention_run(TargetAttention& s, const AttLayer& att, const AttTile& b,
@@ -299,7 +298,7 @@ void dispatch_attention_run(TargetAttention& s, const AttLayer& att, const AttTi
     const float sc = 1.0F / std::sqrt(as<float>(head_width));
     if (fast || compact) {
         PrefillBatch req(rq, s.layers[att.layer].sink, spans, sel, rr, s.fused_kv.data(), pk, rn,
-                         att.top_k, 0, 0, 0, cache, s.page_capacity, sc);
+                         att.top_k, 0, 0, 0, cache, s.page_capacity, s.local_heads, sc);
         if (fast) {
             gather_fused_prefill(s, att, *bank, st);
             const auto& g = wave.spans[r].host;
@@ -328,7 +327,7 @@ void dispatch_attention_run(TargetAttention& s, const AttLayer& att, const AttTi
          std::ranges::all_of(std::span(sp_host).subspan(row, rn), [](const auto& sp) {
              return sp.attention_phase == attention_decode && sp.swa_end > sp.swa_first;
          }));
-    const SparseAttentionPlan launch{cache, rn, att.top_k, sc};
+    const SparseAttentionPlan launch{cache, rn, att.top_k, s.local_heads, sc};
     ck(slice_ret ? retained_sparse_attention(RetainedBatch(rq, s.layers[att.layer].sink, spans, sel,
                                                            rr, pk, launch, s.page_capacity,
                                                            s.tile_scratch.data()),
@@ -351,11 +350,12 @@ void prepare_tile_queries(TargetAttention& s, const AttLayer& att, const AttTile
     if (b.pquery != nullptr)
         return;
     auto* q = s.work.query_b.data();
+    const auto& wq = s.wide_weights[att.layer].query_b;
+    const int32_t min_1sm = wq.rows >= 32768 ? 128 : 24;
     if (b.count >= 192 && b.count <= kTile &&
         s.queries(att.layer).rows() < wide_projection_threshold && s.wide_projection.prepared())
-        s.wide_projection.project(s.wide_weights[att.layer].query_b, {b.qrank, q, b.count, st});
-    else if (!s.wide_projection.try_project_1sm(s.wide_weights[att.layer].query_b,
-                                                {b.qrank, q, b.count, st}))
+        s.wide_projection.project(wq, {b.qrank, q, b.count, st});
+    else if (b.count < min_1sm || !s.wide_projection.try_project_1sm(wq, {b.qrank, q, b.count, st}))
         ck(project_mxfp8(s, b.qrank, s.layers[att.layer].query_b, q, b.count, st));
 }
 struct SliceDec {
@@ -395,6 +395,7 @@ void attend_and_project(TargetAttention& s, const AttLayer& att, const AttTile& 
     const auto& fruns = wave.fused_prefill_runs;
     auto run = std::ranges::upper_bound(runs, b.row, {}, &SparsePrefillRun::end);
     auto bank = std::ranges::upper_bound(fruns, b.row, {}, &FusedPrefillRun::end);
+    const int32_t aw = s.local_heads * head_width;
     for (int32_t i = 0; i < b.count;) {
         const auto row = b.row + i;
         const auto otile = s.output_projection_tile_rows(wave.rows(), row);
@@ -408,8 +409,8 @@ void attend_and_project(TargetAttention& s, const AttLayer& att, const AttTile& 
         const auto [rn, fast, compact] = decide_slice(
             s, rp, bp, {ratio, row, std::min(b.count - i, otile - brow)}, att.top_k != 0);
         dispatch_attention_run(s, att, b, bp, ratio, fast, compact, row, rn,
-                               query + (sz(i) * kW * bf16_bytes), rot + (sz(row) * rotary_width),
-                               {ab + (sz(brow) * kW), sc + (sz(brow) * (kW / 32))}, st);
+                               query + (sz(i) * aw * bf16_bytes), rot + (sz(row) * rotary_width),
+                               {ab + (sz(brow) * aw), sc + (sz(brow) * (aw / 32))}, st);
         if (i += rn; run != runs.end() && row + rn == run->end)
             ++run;
         if (brow + rn == otile || row + rn == wave.rows())
@@ -441,6 +442,7 @@ void run_layer_tiles(TargetAttention& s, const LayerRun& r, cudaStream_t st) {
         if (wide_q)
             s.wide_projection.project(s.wide_weights[r.att.layer].query_b, {norm, q, pn, st});
         const auto tn = wide_q && pn == kWideP && r.fast_wide ? kWideP : kTile;
+        const int32_t aw = s.local_heads * head_width;
         for (int32_t at = 0; at < pn; at += tn) {
             const auto roff = sz(at) * bf16_bytes;
             attend_and_project(s, r.att,
@@ -448,7 +450,7 @@ void run_layer_tiles(TargetAttention& s, const LayerRun& r, cudaStream_t st) {
                                        as<uint8_t*>(r.io.output) + off + (roff * hidden_width),
                                        first + at, std::min(tn, pn - at),
                                        norm + (roff * query_rank),
-                                       wide_q ? q + (roff * kW) : nullptr, r.retained),
+                                       wide_q ? q + (roff * aw) : nullptr, r.retained),
                                st);
         }
         first += pn;
@@ -467,7 +469,16 @@ void TargetAttention::write_upper_prefill_cache(const void* in, cudaStream_t st)
     const DeviceGuard guard(device);
     build_window(*this, candidate_layer, plan, in, st);
     append_cache(*this, cache_owner(candidate_layer), in, st);
-    upper.upload(device, st), cut_spans.upload(device, st), prepare_rotary(upper, st);
+    upper.upload_packed(device, staging, sz(upper.rows()), st);
+    if (!cut_spans.host.empty()) {
+        const size_t n = cut_spans.host.size() * sizeof(QuerySpan);
+        cut_spans.device.reserve(device, n), cut_spans.view = nullptr;
+        uint8_t* h = staging.acquire({device, n});
+        std::memcpy(h, cut_spans.host.data(), n);
+        copy_h2d(cut_spans.device.data(), n, h, st);
+        staging.record(device, st);
+    }
+    prepare_rotary(upper, st);
 }
 void TargetAttention::forward_layer(int32_t layer, ForwardIO io, cudaStream_t st, bool ret_flag) {
     const auto& b = queries(layer);

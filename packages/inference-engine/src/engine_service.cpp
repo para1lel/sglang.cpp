@@ -39,7 +39,7 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
         int hi;
     };
     const std::array specs{
-        Spec{"--max-active", &o.config.max_active, 1, 96},
+        Spec{"--max-active", &o.config.max_active, 1, 512},
         Spec{"--max-num-batched-tokens", &o.config.max_num_batched_tokens, 1, kMaxStepTokens},
         Spec{"--mtp-steps", &o.config.mtp_steps, 0, 5},
         Spec{"--mtp-k", &o.config.mtp_steps, 0, 5},
@@ -47,9 +47,9 @@ SchedulerOptions parse_options(int argc, const char* const* argv) {
         Spec{"--prefix-gdn-slots", &o.config.prefix_gdn_slots, 0, INT_MAX},
         Spec{"--prefix-cache-entries", &o.config.prefix_cache_enabled, 0, 0},
         Spec{"--dep-cache-pages", &o.dep.page_capacity, 0, SGLANG_MODEL_DEP_MAX_PAGES_V2},
-        Spec{"--dep-max-active", &o.dep.max_lanes, 1, 24},
+        Spec{"--dep-max-active", &o.dep.max_lanes, 1, kMaxDepLanes},
         Spec{"--dep-max-target-rows", &o.dep.max_target_rows, 1, 32768},
-        Spec{"--dep-max-waiting", &o.dep_max_waiting, 1, 96},
+        Spec{"--dep-max-waiting", &o.dep_max_waiting, 1, 512},
         Spec{"--dep-prefix-rewind", &o.dep_prefix_rewind, 0, 1048576},
         Spec{"--dep-mtp-steps", &o.dep.mtp_steps, 0, 5},
     };
@@ -109,18 +109,24 @@ std::unique_ptr<EngineService> EngineService::create(int argc, const char* const
     std::unique_ptr<EngineService> svc;
     bool dep = false;
     if (prof->model_kind == SGLANG_MODEL_KIND_STANDARD) {
-        chk(o.config.max_active <= kMaxLanes && o.config.mtp_steps <= kMaxMtpSteps,
+        chk(o.config.max_active <= kMaxBatchLanes && o.config.mtp_steps <= kMaxMtpSteps,
             "Invalid model batch scheduler limits");
         svc = make_batch_engine(prov, o.config);
     } else {
         const auto b = read_model_backend(prov);
-        chk(b.dp_size == SGLANG_MODEL_DEP_RANKS_V2 && b.tp_size == 1 && b.pp_size == 1,
-            "DEP requires TP1, DP4 and PP1");
+        const bool valid_dep =
+            b.pp_size == 1 && ((b.tp_size == 1 && b.dp_size == SGLANG_MODEL_DEP_RANKS_V2 &&
+                                (b.ep_size == 1 || b.ep_size == SGLANG_MODEL_DEP_RANKS_V2)) ||
+                               (b.tp_size == SGLANG_MODEL_DEP_RANKS_V2 && b.dp_size == 1 &&
+                                (b.ep_size == 1 || b.ep_size == SGLANG_MODEL_DEP_RANKS_V2)));
+        chk(valid_dep, "DEP requires PP1 with (TP1,DP4,EP4), (TP4,DP1,EP1), or (TP4,DP1,EP4)");
         const bool graphs = (prof->feature_flags & SGLANG_MODEL_FEAT_DECODE_GRAPHS) != 0U;
         o.config.dp_size = b.dp_size;
         o.config.tp_size = b.tp_size;
         o.config.pp_size = b.pp_size;
-        o.config.max_active = o.frontend_explicit ? o.config.max_active : 64;
+        o.config.ep_size = b.ep_size;
+        o.config.max_active =
+            o.frontend_explicit ? o.config.max_active : (o.dep.max_lanes * b.dp_size);
         o.config.max_num_batched_tokens = o.dep.max_target_rows;
         o.config.eager = static_cast<int32_t>(o.config.eager != 0 || !graphs);
         o.config.mtp_steps = o.dep.mtp_steps;
@@ -140,7 +146,8 @@ void EngineService::open() {
 }
 bool EngineService::run(int slot, std::span<const EnginePrompt> prompts,
                         const EngineCallbacks& ecb) {
-    chk(!prompts.empty() && prompts.size() <= kMaxLanes && (ecb.indexed || prompts.size() == 1),
+    const auto lane_cap = static_cast<Sz>(dep_ ? kMaxDepLanes : kMaxBatchLanes);
+    chk(!prompts.empty() && prompts.size() <= lane_cap && (ecb.indexed || prompts.size() == 1),
         "Invalid generation scheduler submission");
     std::vector<EnginePrompt> reqs(prompts.begin(), prompts.end());
     for (const auto& p : reqs) {

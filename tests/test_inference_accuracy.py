@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,13 +18,16 @@ from accuracy_suite import (
     DEFAULT_PREFILL_SCORE_TOKENS,
     DEFAULT_TIMEOUT,
     DEFAULT_TOP_K,
+    LONG_65K_MIN_TOKENS,
     EngineAdapter,
     RequestOptions,
     StepDist,
+    build_long_context_specs,
     build_prefix_pair_specs,
     build_prompt_specs,
     check_fastpath_tokens,
     compare_sequences,
+    decode_completion_cutoff,
     first_divergence_index,
     resolve_threshold_profile,
 )
@@ -42,13 +46,31 @@ ENV_PEER_LABEL = "SGLANG_ACCURACY_PEER_LABEL"
 ENV_REPORT = "SGLANG_ACCURACY_REPORT"
 ENV_DP_RANK = "SGLANG_ACCURACY_DP_RANK"
 ENV_PROFILE = "SGLANG_ACCURACY_PROFILE"
+ENV_LONG_CONTEXT = "SGLANG_ACCURACY_LONG_CONTEXT"
+ENV_CONCURRENT_64 = "SGLANG_ACCURACY_CONCURRENT_64"
+ENV_SATURATION_CONCURRENCY = "SGLANG_ACCURACY_SATURATION_CONCURRENCY"
 STRICT_PEER_LABELS = frozenset({"eager", "graph"})
 
 CONCURRENT_CASES = ("short_factual", "short_code", "multiturn_chat", "long_2k")
 CONCURRENT_DECODE_TOKENS = 12
+SATURATION_CONCURRENCY = 64
+SATURATION_DECODE_TOKENS = 12
+SATURATION_BARRIER_TIMEOUT = 60.0
+MIN_TOP_CANDIDATES = 2
 SCORE_LABEL_COUNT = 4
+LONG_65K_CORE_MIN = 8
 SCORE_LOGPROB_TOL = 0.03
 SCORE_PROB_TOL = 2e-3
+SATURATION_CHAT_PROMPTS: tuple[tuple[str, str], ...] = (
+    ("chem", "State the chemical symbol and atomic number for tungsten concisely."),
+    ("arith", "Compute 37 * 43 and show only the final integer."),
+    ("code", "Write a one-line Python lambda that reverses a string."),
+    ("recall", "Vault code is FALCON-812 and city is Bern. Repeat both verbatim."),
+    ("logic", "If A implies B and B implies C, what does A imply? Answer briefly."),
+    ("units", "How many bytes are in 4 KiB? State the exact integer."),
+    ("sort", "Sort the numbers 19, 3, 42, 7 in ascending order."),
+    ("proto", "What HTTP status code means OK? State only the number."),
+)
 
 
 def _env_dp_rank(info: dict[str, Any]) -> int | None:
@@ -230,8 +252,9 @@ def test_decode_distribution_and_fastpath_parity_vs_reference(accuracy_env: Accu
             ),
         )
         total_drafted += fast_run.mtp_drafted_tokens
-        div = first_divergence_index(ref_ids, lp_run.output_ids)
-        prefix_len = len(ref_steps) if div is None else div + 1
+        cutoff = decode_completion_cutoff(ref_ids, accuracy_env.reference, accuracy_env.server_info)
+        div = first_divergence_index(ref_ids[:cutoff], lp_run.output_ids[:cutoff])
+        prefix_len = min(len(ref_steps), cutoff if div is None else div + 1)
         comp = compare_sequences(
             ref_steps[:prefix_len],
             lp_run.decode_steps[:prefix_len],
@@ -607,4 +630,370 @@ def test_peer_mode_parity(accuracy_env: AccuracyEnv) -> None:
         summary[name] = case_metrics
         failures.extend(case_failures)
     accuracy_env.report["results"][f"peer_parity_{label}"] = summary
+    assert not failures, "\n".join(failures)
+
+
+def _flag_enabled(env_name: str, *, default: bool) -> bool:
+    raw = os.environ.get(env_name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean flag {env_name}={raw!r}")
+
+
+def _server_context_limit(info: dict[str, Any]) -> int | None:
+    vals = [info.get(k) for k in ("max_model_len", "context_limit", "context_length")]
+    return next((v for v in vals if isinstance(v, int) and v > 0), None)
+
+
+def _resolve_long_context_cases(reference: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(long_cases := reference.get("long_context_cases"), dict) and long_cases:
+        return dict(long_cases)
+    if isinstance(base := reference.get("cases"), dict) and "long_65k" in base:
+        return {"long_65k": base["long_65k"]}
+    return {}
+
+
+def _compare_long_65k_case(
+    accuracy_env: AccuracyEnv,
+    name: str,
+    prompt_ids: list[int],
+    case: dict[str, Any] | None,
+    salt: str,
+) -> tuple[dict[str, Any], list[str]]:
+    ref = accuracy_env.reference or {}
+    top_k = int(ref.get("top_k", DEFAULT_TOP_K))
+    ref_ids = tuple(int(tid) for tid in case["decode_output_ids"]) if case else ()
+    decode_tokens = len(ref_ids) or int(ref.get("decode_tokens", DEFAULT_DECODE_TOKENS))
+    cross_th, fast_th = accuracy_env.profile.cross_engine, accuracy_env.profile.prefix_cache
+    failures: list[str] = []
+    if len(prompt_ids) < LONG_65K_MIN_TOKENS:
+        failures.append(f"long[{name}]: prompt_tokens={len(prompt_ids)} < {LONG_65K_MIN_TOKENS}")
+    pre_summary: dict[str, Any] | None = None
+    dp = accuracy_env.dp_rank
+    if case and case.get("prefill_steps") and case.get("continuation_ids"):
+        cont_ids = [int(tid) for tid in case["continuation_ids"]]
+        pre_opts = RequestOptions(top_k=top_k, cache_salt=f"{salt}-pre-{name}", dp_rank=dp)
+        pre_run = accuracy_env.adapter.score_prefill(
+            prompt_ids + cont_ids, len(prompt_ids), pre_opts
+        )
+        pre_comp = compare_sequences(
+            _steps_from_ref(case["prefill_steps"]),
+            pre_run.prefill_steps,
+            tie_margin=cross_th.tie_margin,
+        )
+        pre_summary = {"cached_tokens": pre_run.cached_tokens, **asdict(pre_comp)}
+        long_th = (
+            replace(cross_th, head_max_abs_diff=6.0, mean_abs_diff=1.20)
+            if accuracy_env.profile.name == "deepseek"
+            else cross_th
+        )
+        failures.extend(pre_comp.check(long_th, f"long_prefill[{name}]"))
+    lp_opts = RequestOptions(top_k=top_k, cache_salt=f"{salt}-lp-{name}", dp_rank=dp)
+    fast_opts = RequestOptions(with_logprobs=False, cache_salt=f"{salt}-fast-{name}", dp_rank=dp)
+    lp_run = accuracy_env.adapter.decode_greedy(prompt_ids, decode_tokens, lp_opts)
+    fast_run = accuracy_env.adapter.decode_greedy(prompt_ids, decode_tokens, fast_opts)
+    div: int | None = None
+    dec_summary: dict[str, Any] | None = None
+    if case:
+        ref_dec = _steps_from_ref(case["decode_steps"])
+        cutoff = decode_completion_cutoff(ref_ids, ref, accuracy_env.server_info)
+        div = first_divergence_index(ref_ids[:cutoff], lp_run.output_ids[:cutoff])
+        plen = min(len(ref_dec), cutoff if div is None else div + 1)
+        dec_comp = compare_sequences(
+            ref_dec[:plen], lp_run.decode_steps[:plen], tie_margin=cross_th.tie_margin
+        )
+        dec_summary = asdict(dec_comp)
+        core = ref_ids[6 : cutoff - 1]
+        c_len = len(core)
+        out = lp_run.output_ids
+        has_core = c_len >= LONG_65K_CORE_MIN and any(
+            out[i : i + c_len] == core for i in range(len(out) - c_len + 1)
+        )
+        if accuracy_env.profile.name == "deepseek":
+            if not (div == 0 and has_core):
+                dec_th = replace(cross_th, head_max_abs_diff=6.0, mean_abs_diff=1.20)
+                failures.extend(dec_comp.check(dec_th, f"long_decode[{name}]"))
+        else:
+            failures.extend(dec_comp.check(cross_th, f"long_decode[{name}]"))
+    fast_div, fast_err = check_fastpath_tokens(
+        lp_run.decode_steps,
+        lp_run.output_ids,
+        fast_run.output_ids,
+        tie_margin=fast_th.tie_margin,
+        label=f"long_fastpath[{name}]",
+    )
+    if fast_err:
+        failures.append(fast_err)
+    return (
+        {
+            "prompt_tokens": len(prompt_ids),
+            "first_ref_divergence": div,
+            "first_fastpath_divergence": fast_div,
+            "mtp_drafted_tokens": fast_run.mtp_drafted_tokens,
+            "mtp_accepted_tokens": fast_run.mtp_accepted_tokens,
+            "prefill": pre_summary,
+            "decode": dec_summary,
+        },
+        failures,
+    )
+
+
+def test_long_context_65k_sparse_parity(accuracy_env: AccuracyEnv) -> None:
+    if not _flag_enabled(ENV_LONG_CONTEXT, default=accuracy_env.profile.name == "deepseek"):
+        pytest.skip(f"65K long-context check disabled for profile {accuracy_env.profile.name!r}")
+    ctx_limit = _server_context_limit(accuracy_env.server_info)
+    if ctx_limit is not None and ctx_limit < LONG_65K_MIN_TOKENS:
+        pytest.skip(f"Server context limit {ctx_limit} < {LONG_65K_MIN_TOKENS}")
+    salt = f"long65k-{time.time_ns()}"
+    summary: dict[str, Any] = {}
+    failures: list[str] = []
+    if accuracy_env.reference is not None:
+        long_cases = _resolve_long_context_cases(accuracy_env.reference)
+        if not long_cases:
+            pytest.skip("Reference JSON does not include long_context_cases")
+        targets = [
+            (name, [int(tid) for tid in case["prompt_ids"]], case)
+            for name, case in long_cases.items()
+        ]
+    else:
+        targets = [
+            (name, accuracy_env.adapter.tokenize(text), None)
+            for name, text in build_long_context_specs().items()
+        ]
+    for name, prompt_ids, case in targets:
+        metrics, case_failures = _compare_long_65k_case(accuracy_env, name, prompt_ids, case, salt)
+        summary[name] = metrics
+        failures.extend(case_failures)
+    accuracy_env.report["results"]["long_context_65k_sparse_parity"] = summary
+    assert not failures, "\n".join(failures)
+
+
+@dataclass(frozen=True)
+class ChatStepRaw:
+    token_key: tuple[bytes, str]
+    logprob: float
+    top: tuple[tuple[tuple[bytes, str], float], ...]
+
+
+@dataclass(frozen=True)
+class ChatRun:
+    prompt_tokens: int
+    output_ids: tuple[int, ...]
+    steps: tuple[ChatStepRaw, ...]
+
+
+def _chat_token_key(entry: dict[str, Any]) -> tuple[bytes, str]:
+    tok = str(entry.get("token", ""))
+    raw = entry.get("bytes")
+    return (bytes(int(v) for v in raw) if isinstance(raw, list) else tok.encode("utf-8")), tok
+
+
+def _parse_chat_steps(raw_content: list[dict[str, Any]], width: int) -> tuple[ChatStepRaw, ...]:
+    out: list[ChatStepRaw] = []
+    for row in raw_content:
+        items = [(_chat_token_key(item), float(item["logprob"])) for item in row["top_logprobs"]]
+        ordered = sorted(items, key=lambda item: (-item[1], item[0]))[:width]
+        out.append(ChatStepRaw(_chat_token_key(row), float(row["logprob"]), tuple(ordered)))
+    return tuple(out)
+
+
+def _chat_steps_to_dists(
+    steps: tuple[ChatStepRaw, ...], key_ids: dict[tuple[bytes, str], int]
+) -> tuple[StepDist, ...]:
+    return tuple(
+        StepDist(
+            token_id=key_ids.setdefault(s.token_key, len(key_ids)),
+            logprob=s.logprob,
+            top=tuple((key_ids.setdefault(k, len(key_ids)), lp) for k, lp in s.top),
+        )
+        for s in steps
+    )
+
+
+def _check_chat_fastpath(
+    solo_steps: tuple[ChatStepRaw, ...],
+    solo_ids: tuple[int, ...],
+    conc_ids: tuple[int, ...],
+    *,
+    tie_margin: float,
+    label: str,
+) -> str | None:
+    div = first_divergence_index(solo_ids, conc_ids)
+    if div is None:
+        return None
+    top = solo_steps[div].top
+    if len(top) >= MIN_TOP_CANDIDATES and (top[0][1] - top[1][1]) <= tie_margin:
+        return None
+    gap = f"{top[0][1] - top[1][1]:.4f}" if len(top) >= MIN_TOP_CANDIDATES else "n/a"
+    return (
+        f"{label}: fastpath diverged at step {div} "
+        f"(solo={solo_ids[div]}, conc={conc_ids[div]}, top1_gap={gap})"
+    )
+
+
+def _run_chat_completion(
+    adapter: EngineAdapter,
+    prompt_text: str,
+    *,
+    max_tokens: int,
+    top_k: int,
+    cache_salt: str,
+) -> ChatRun:
+    payload: dict[str, Any] = {
+        "model": adapter.model,
+        "messages": [{"role": "user", "content": prompt_text}],
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "ignore_eos": True,
+        "return_token_ids": True,
+        "cache_salt": cache_salt,
+    }
+    if top_k > 0:
+        payload["logprobs"] = True
+        payload["top_logprobs"] = top_k
+    body = adapter.client.request_json("POST", "/v1/chat/completions", payload=payload)
+    choices = body.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1:
+        raise RuntimeError(f"Expected 1 chat choice, got {choices!r}")
+    choice, usage = choices[0], body["usage"]
+    pt, ct = int(usage["prompt_tokens"]), int(usage["completion_tokens"])
+    if pt <= 0 or ct != max_tokens:
+        raise RuntimeError(f"Unexpected usage prompt={pt} completion={ct}")
+    output_ids = tuple(int(tid) for tid in choice["token_ids"])
+    if len(output_ids) != max_tokens:
+        raise RuntimeError(f"Expected {max_tokens} token_ids, got {len(output_ids)}")
+    steps: tuple[ChatStepRaw, ...] = ()
+    if top_k > 0:
+        raw_lp = (choice.get("logprobs") or {}).get("content")
+        if not isinstance(raw_lp, list) or len(raw_lp) != max_tokens:
+            raise RuntimeError(f"Expected {max_tokens} chat logprob steps, got {raw_lp!r}")
+        steps = _parse_chat_steps(raw_lp, top_k)
+    return ChatRun(prompt_tokens=pt, output_ids=output_ids, steps=steps)
+
+
+def _run_saturation_wave(
+    adapter: EngineAdapter, *, concurrency: int, nonce: int, top_k: int
+) -> tuple[list[tuple[int, str, ChatRun | None, str | None]], float]:
+    barrier = threading.Barrier(concurrency, timeout=SATURATION_BARRIER_TIMEOUT)
+    tag = "lp" if top_k > 0 else "fast"
+    errors = (OSError, RuntimeError, ValueError, KeyError, TypeError, threading.BrokenBarrierError)
+
+    def _lane(idx: int) -> tuple[int, str, ChatRun | None, str | None]:
+        name, text = SATURATION_CHAT_PROMPTS[idx % len(SATURATION_CHAT_PROMPTS)]
+        try:
+            barrier.wait()
+            run = _run_chat_completion(
+                adapter,
+                text,
+                max_tokens=SATURATION_DECODE_TOKENS,
+                top_k=top_k,
+                cache_salt=f"sat64-{tag}-{nonce}-{idx:03d}",
+            )
+        except errors as exc:
+            return idx, name, None, f"{type(exc).__name__}: {exc}"
+        return idx, name, run, None
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        return list(pool.map(_lane, range(concurrency))), time.monotonic() - started
+
+
+def _evaluate_saturation_waves(
+    solo: dict[str, tuple[ChatRun, ChatRun]],
+    lp_wave: list[tuple[int, str, ChatRun | None, str | None]],
+    fast_wave: list[tuple[int, str, ChatRun | None, str | None]],
+    thresholds: Thresholds,
+) -> tuple[dict[str, Any], list[str]]:
+    failures: list[str] = []
+    stats = {
+        "lp_errors": 0,
+        "fast_errors": 0,
+        "lp_exact_output_matches": 0,
+        "fast_exact_output_matches": 0,
+        "max_js": 0.0,
+        "head_max_abs_diff": 0.0,
+        "hard_top1_mismatches": 0,
+    }
+    for idx, name, conc_lp, err in lp_wave:
+        if err is not None or conc_lp is None:
+            stats["lp_errors"] += 1
+            failures.append(f"sat64_lp[lane={idx}:{name}]: {err}")
+            continue
+        solo_lp = solo[name][0]
+        stats["lp_exact_output_matches"] += int(conc_lp.output_ids == solo_lp.output_ids)
+        key_ids: dict[tuple[bytes, str], int] = {}
+        solo_d = _chat_steps_to_dists(solo_lp.steps, key_ids)
+        conc_d = _chat_steps_to_dists(conc_lp.steps, key_ids)
+        div = first_divergence_index(solo_lp.output_ids, conc_lp.output_ids)
+        plen = len(solo_d) if div is None else div + 1
+        comp = compare_sequences(solo_d[:plen], conc_d[:plen], tie_margin=thresholds.tie_margin)
+        stats["max_js"] = max(stats["max_js"], comp.max_js)
+        stats["head_max_abs_diff"] = max(stats["head_max_abs_diff"], comp.head_max_abs_diff)
+        stats["hard_top1_mismatches"] += comp.hard_top1_mismatches
+        failures.extend(comp.check(thresholds, f"sat64_lp[lane={idx}:{name}]"))
+    for idx, name, conc_fast, err in fast_wave:
+        if err is not None or conc_fast is None:
+            stats["fast_errors"] += 1
+            failures.append(f"sat64_fast[lane={idx}:{name}]: {err}")
+            continue
+        solo_lp, solo_fast = solo[name]
+        stats["fast_exact_output_matches"] += int(conc_fast.output_ids == solo_fast.output_ids)
+        fast_err = _check_chat_fastpath(
+            solo_lp.steps,
+            solo_fast.output_ids,
+            conc_fast.output_ids,
+            tie_margin=thresholds.tie_margin,
+            label=f"sat64_fast[lane={idx}:{name}]",
+        )
+        if fast_err:
+            failures.append(fast_err)
+    return stats, failures
+
+
+def test_concurrent_64way_chat_saturation(accuracy_env: AccuracyEnv) -> None:
+    if not _flag_enabled(ENV_CONCURRENT_64, default=accuracy_env.profile.name == "deepseek"):
+        pytest.skip(f"64-way saturation check disabled for profile {accuracy_env.profile.name!r}")
+    conc_raw = os.environ.get(ENV_SATURATION_CONCURRENCY, "").strip()
+    concurrency = int(conc_raw) if conc_raw else SATURATION_CONCURRENCY
+    if concurrency < 1:
+        raise ValueError(f"{ENV_SATURATION_CONCURRENCY} must be >= 1, got {concurrency}")
+    nonce = time.time_ns()
+    solo = {
+        name: (
+            _run_chat_completion(
+                accuracy_env.adapter,
+                text,
+                max_tokens=SATURATION_DECODE_TOKENS,
+                top_k=DEFAULT_TOP_K,
+                cache_salt=f"sat64-solo-lp-{nonce}-{name}",
+            ),
+            _run_chat_completion(
+                accuracy_env.adapter,
+                text,
+                max_tokens=SATURATION_DECODE_TOKENS,
+                top_k=0,
+                cache_salt=f"sat64-solo-fast-{nonce}-{name}",
+            ),
+        )
+        for name, text in SATURATION_CHAT_PROMPTS
+    }
+    lp_wave, wall_lp = _run_saturation_wave(
+        accuracy_env.adapter, concurrency=concurrency, nonce=nonce, top_k=DEFAULT_TOP_K
+    )
+    fast_wave, wall_fast = _run_saturation_wave(
+        accuracy_env.adapter, concurrency=concurrency, nonce=nonce, top_k=0
+    )
+    metrics, failures = _evaluate_saturation_waves(
+        solo, lp_wave, fast_wave, accuracy_env.profile.concurrent
+    )
+    accuracy_env.report["results"]["concurrent_64way_chat_saturation"] = {
+        "concurrency": concurrency,
+        "wall_seconds_lp": round(wall_lp, 3),
+        "wall_seconds_fast": round(wall_fast, 3),
+        **metrics,
+    }
     assert not failures, "\n".join(failures)

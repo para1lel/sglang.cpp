@@ -27,6 +27,7 @@ EXPECTED_PACKAGES = {
     "inference-engine",
     "model-deepseek-v41",
     "model-qwen",
+    "ops-deepseek-v41",
     "ops-qwen",
     "runtime-cuda",
     "serving-http",

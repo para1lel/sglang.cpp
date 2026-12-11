@@ -212,6 +212,7 @@ struct SchedulerConfig {
     int32_t tp_size = 1;
     int32_t pp_size = 1;
     int32_t ep_size = 1;
+    std::optional<std::string> lmcache_json;
 };
 
 struct DepRankMetrics {
@@ -255,6 +256,21 @@ struct DepMetrics {
     DepRankMetrics ranks[4]{};
 };
 
+struct LmcacheMetrics {
+    bool enabled = false;
+    bool ready = false;
+    std::uint64_t disk_capacity_bytes = 0;
+    std::uint64_t staging_capacity_bytes = 0;
+    std::uint64_t directory_entries = 0;
+    std::uint64_t offload_pages = 0;
+    std::uint64_t offload_skipped = 0;
+    std::uint64_t load_hit_pages = 0;
+    std::uint64_t load_miss_pages = 0;
+    std::uint64_t load_errors = 0;
+    std::int32_t staging_active = 0;
+    std::string raw_json;
+};
+
 struct BatchMetrics {
     PrefixCacheStats cache;
     std::uint64_t prompt_tokens = 0;
@@ -267,6 +283,7 @@ struct BatchMetrics {
     int admission_waiting_for_capacity = 0;
     std::optional<DepMetrics> dep;
     std::optional<std::uint64_t> dep_all_ranks_active_waves;
+    std::optional<LmcacheMetrics> lmcache;
 };
 
 struct BatchRuntimeState {

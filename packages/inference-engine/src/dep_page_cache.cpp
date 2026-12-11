@@ -1,6 +1,7 @@
 #include "sglang/inference_engine/dep_page_cache.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <numeric>
 #include <set>
 #include <string>
@@ -13,6 +14,151 @@ using Spans = std::span<const DepMediaSpan>;
 constexpr int kTok = dep_page_tokens;
 constexpr uint64_t kInit = 14695981039346656037ULL;
 constexpr uint64_t kPrime = 1099511628211ULL;
+constexpr Sv kExtLayout = "ds-v41-kv256-v1";
+constexpr std::array<uint32_t, 64> kShaK{
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U,
+    0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU,
+    0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU,
+    0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+    0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU,
+    0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU,
+    0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U,
+    0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U,
+    0xc67178f2U,
+};
+constexpr uint32_t rotr32(uint32_t x, unsigned n) noexcept {
+    return (x >> n) | (x << (32U - n));
+}
+struct Sha256 {
+    std::array<uint32_t, 8> state{
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
+    };
+    std::array<uint8_t, 64> buf{};
+    std::size_t buf_len = 0;
+    uint64_t total_bytes = 0;
+    void compress(const uint8_t* blk) noexcept {
+        std::array<uint32_t, 64> w{};
+        for (std::size_t i = 0; i < 16; ++i)
+            w[i] = (static_cast<uint32_t>(blk[i * 4]) << 24U) |
+                   (static_cast<uint32_t>(blk[(i * 4) + 1]) << 16U) |
+                   (static_cast<uint32_t>(blk[(i * 4) + 2]) << 8U) |
+                   static_cast<uint32_t>(blk[(i * 4) + 3]);
+        for (std::size_t i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3U);
+            const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10U);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0];
+        uint32_t b = state[1];
+        uint32_t c = state[2];
+        uint32_t d = state[3];
+        uint32_t e = state[4];
+        uint32_t f = state[5];
+        uint32_t g = state[6];
+        uint32_t h = state[7];
+        for (std::size_t i = 0; i < 64; ++i) {
+            const uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + s1 + ch + kShaK[i] + w[i];
+            const uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = s0 + maj;
+            h = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
+        }
+        state[0] += a, state[1] += b, state[2] += c, state[3] += d;
+        state[4] += e, state[5] += f, state[6] += g, state[7] += h;
+    }
+    void update(const uint8_t* data, std::size_t len) noexcept {
+        total_bytes += len;
+        std::size_t off = 0;
+        if (buf_len != 0) {
+            const std::size_t take = std::min(len, 64 - buf_len);
+            std::memcpy(buf.data() + buf_len, data, take);
+            buf_len += take;
+            off += take;
+            if (buf_len == 64) {
+                compress(buf.data());
+                buf_len = 0;
+            }
+        }
+        while (off + 64 <= len) {
+            compress(data + off);
+            off += 64;
+        }
+        if (off < len) {
+            buf_len = len - off;
+            std::memcpy(buf.data(), data + off, buf_len);
+        }
+    }
+    void update_u32_le(uint32_t v) noexcept {
+        const std::array<uint8_t, 4> b{
+            static_cast<uint8_t>(v & 0xffU),
+            static_cast<uint8_t>((v >> 8U) & 0xffU),
+            static_cast<uint8_t>((v >> 16U) & 0xffU),
+            static_cast<uint8_t>((v >> 24U) & 0xffU),
+        };
+        update(b.data(), b.size());
+    }
+    void update_str(Sv s) noexcept {
+        update_u32_le(static_cast<uint32_t>(s.size()));
+        if (!s.empty())
+            update(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    }
+    void update_tokens(Toks toks) noexcept {
+        std::array<uint8_t, static_cast<std::size_t>(kTok) * 4> raw{};
+        for (std::size_t i = 0; i < toks.size(); ++i) {
+            const auto v = static_cast<uint32_t>(toks[i]);
+            raw[i * 4] = static_cast<uint8_t>(v & 0xffU);
+            raw[(i * 4) + 1] = static_cast<uint8_t>((v >> 8U) & 0xffU);
+            raw[(i * 4) + 2] = static_cast<uint8_t>((v >> 16U) & 0xffU);
+            raw[(i * 4) + 3] = static_cast<uint8_t>((v >> 24U) & 0xffU);
+        }
+        update(raw.data(), toks.size() * 4);
+    }
+    SglangKvKeyV1 finish() noexcept {
+        const uint64_t bits = total_bytes * 8ULL;
+        const uint8_t pad_one = 0x80U;
+        update(&pad_one, 1);
+        const std::array<uint8_t, 64> zeros{};
+        if (buf_len > 56)
+            update(zeros.data(), 64 - buf_len);
+        if (buf_len < 56)
+            update(zeros.data(), 56 - buf_len);
+        std::array<uint8_t, 8> len_be{};
+        for (std::size_t i = 0; i < 8; ++i)
+            len_be[i] = static_cast<uint8_t>((bits >> (56U - (i * 8U))) & 0xffU);
+        update(len_be.data(), len_be.size());
+        SglangKvKeyV1 out{};
+        for (std::size_t i = 0; i < 8; ++i) {
+            out.bytes[i * 4] = static_cast<uint8_t>((state[i] >> 24U) & 0xffU);
+            out.bytes[(i * 4) + 1] = static_cast<uint8_t>((state[i] >> 16U) & 0xffU);
+            out.bytes[(i * 4) + 2] = static_cast<uint8_t>((state[i] >> 8U) & 0xffU);
+            out.bytes[(i * 4) + 3] = static_cast<uint8_t>(state[i] & 0xffU);
+        }
+        return out;
+    }
+};
+struct Page0Seed {
+    Sv cache_id;
+    Sv salt;
+};
+SglangKvKeyV1 hash_page0(Page0Seed seed, Toks toks) noexcept {
+    Sha256 h;
+    h.update_str(kExtLayout);
+    h.update_u32_le(static_cast<uint32_t>(kTok));
+    h.update_str(seed.cache_id);
+    h.update_str(seed.salt);
+    h.update_tokens(toks);
+    return h.finish();
+}
+SglangKvKeyV1 hash_next_page(const SglangKvKeyV1& parent, Toks toks) noexcept {
+    Sha256 h;
+    h.update(parent.bytes, SGLANG_KVCACHE_KEY_BYTES);
+    h.update_tokens(toks);
+    return h.finish();
+}
 struct Block {
     Toks tokens;
     Sv salt;
@@ -28,6 +174,8 @@ struct Record {
     int parent = -1;
     uint64_t gen = 0;
     bool detached = false;
+    bool has_ext_key = false;
+    SglangKvKeyV1 ext_key{};
     std::string salt;
     std::array<int, kTok> tokens{};
     std::vector<MediaKey> media;
@@ -83,6 +231,7 @@ constexpr auto matches = [](const Record& r, const Block& b) {
 };
 }
 struct DepPageCache::Impl {
+    std::string cache_identity;
     std::vector<Page> pages;
     std::vector<int> free;
     std::unordered_multimap<uint64_t, int> index;
@@ -134,6 +283,15 @@ struct DepPageCache::Impl {
         std::ranges::copy(b.tokens, r->tokens.begin()), r->media.reserve(b.media.size());
         for (const auto& s : b.media)
             r->media.push_back({s.offset - b.begin, s.digest});
+        if (!det && b.media.empty()) {
+            if (par == -1) {
+                r->ext_key = hash_page0({cache_identity, b.salt}, b.tokens);
+                r->has_ext_key = true;
+            } else if (pages[par].rec && pages[par].rec->has_ext_key) {
+                r->ext_key = hash_next_page(pages[par].rec->ext_key, b.tokens);
+                r->has_ext_key = true;
+            }
+        }
         if (!det)
             index.emplace(h, id);
         if (par != -1)
@@ -154,7 +312,8 @@ struct DepPageCache::Impl {
         }
         return pf;
     }
-    void pub(DepPageLease& l, Toks pr, Toks out, Sv salt, int end, Spans m, bool det) {
+    void pub(DepPageLease& l, Toks pr, Toks out, Sv salt, int end, Spans m, bool det,
+             std::vector<DepPublishedPage>* newly_created) {
         const int n = end / kTok;
         l.canonical_pages.reserve(n);
         int par = l.canonical_pages.empty() ? -1 : l.canonical_pages.back();
@@ -169,7 +328,13 @@ struct DepPageCache::Impl {
             };
             const auto h = key(par, b);
             int id = det ? -1 : lookup(par, b, h);
-            id = id == -1 ? insert(l.pages[i], par, b, h, det) : (pin(id), id);
+            if (id == -1) {
+                id = insert(l.pages[i], par, b, h, det);
+                if (!det && newly_created != nullptr && pages[id].rec->has_ext_key)
+                    newly_created->push_back({id, pages[id].rec->ext_key});
+            } else {
+                pin(id);
+            }
             par = id, l.canonical_pages.push_back(id), ++l.published;
         }
     }
@@ -181,6 +346,9 @@ DepPageCache::DepPageCache(int cap) : impl_(std::make_unique<Impl>()) {
 DepPageCache::~DepPageCache() = default;
 DepPageCache::DepPageCache(DepPageCache&&) noexcept = default;
 DepPageCache& DepPageCache::operator=(DepPageCache&&) noexcept = default;
+void DepPageCache::set_cache_identity(Sv identity) {
+    impl_->cache_identity.assign(identity.data(), identity.size());
+}
 DepPrefix DepPageCache::probe(Toks toks, Sv salt, int lim, Spans m) const {
     DepPrefix pf;
     for (int row = 0; row <= lim - kTok; row += kTok) {
@@ -255,16 +423,116 @@ bool DepPageCache::reserve(DepPageLease& l, int n) {
     }
     return true;
 }
+bool DepPageCache::reserve_for_staging(int need, int decode_headroom,
+                                       std::vector<int32_t>& out_pages) {
+    out_pages.clear();
+    if (need <= 0)
+        return true;
+    auto& d = *impl_;
+    const int64_t avail =
+        static_cast<int64_t>(d.stats.capacity) - static_cast<int64_t>(d.stats.pinned_pages);
+    const int64_t req = static_cast<int64_t>(need) + std::max<int64_t>(0, decode_headroom);
+    if (avail < req)
+        return false;
+    out_pages.reserve(static_cast<std::size_t>(need));
+    while (static_cast<int>(d.free.size()) < need)
+        d.evict();
+    for (int i = 0; i < need; ++i) {
+        const int id = d.free.back();
+        d.free.pop_back(), d.pin(id), out_pages.push_back(id);
+    }
+    return true;
+}
+void DepPageCache::free_staging_pages(std::span<const int32_t> pages) {
+    for (const int32_t id : pages)
+        impl_->unpin(id);
+}
+void DepPageCache::pin_chain(int id) {
+    auto& d = *impl_;
+    for (int cur = id; cur >= 0 && cur < static_cast<int>(d.pages.size());) {
+        d.pin(cur);
+        cur = d.pages[cur].rec ? d.pages[cur].rec->parent : -1;
+    }
+}
+void DepPageCache::unpin_chain(int id) {
+    auto& d = *impl_;
+    for (int cur = id; cur >= 0 && cur < static_cast<int>(d.pages.size());) {
+        const int par = d.pages[cur].rec ? d.pages[cur].rec->parent : -1;
+        d.unpin(cur);
+        cur = par;
+    }
+}
+void DepPageCache::compute_suffix_keys(DepPrefix base, Toks toks, Sv salt, int start_page,
+                                       int page_count, std::vector<SglangKvKeyV1>& out_keys) const {
+    out_keys.clear();
+    if (page_count <= 0)
+        return;
+    const auto& d = *impl_;
+    out_keys.reserve(static_cast<std::size_t>(page_count));
+    SglangKvKeyV1 cur{};
+    int idx = 0;
+    if (start_page > 0 && base.pages == start_page && base.tail >= 0 &&
+        base.tail < static_cast<int>(d.pages.size()) && d.pages[base.tail].rec &&
+        d.pages[base.tail].rec->has_ext_key) {
+        cur = d.pages[base.tail].rec->ext_key;
+        idx = start_page;
+    }
+    const int end_page = start_page + page_count;
+    for (; idx < end_page; ++idx) {
+        const auto slice = toks.subspan(static_cast<std::size_t>(idx) * kTok, kTok);
+        cur = idx == 0 ? hash_page0({d.cache_identity, salt}, slice) : hash_next_page(cur, slice);
+        if (idx >= start_page)
+            out_keys.push_back(cur);
+    }
+}
+DepPrefix DepPageCache::install_external_pages(DepPrefix base, Toks toks, Sv salt,
+                                               std::span<const int32_t> phys_ids,
+                                               std::vector<int32_t>& installed_chain) {
+    auto& d = *impl_;
+    const int k = static_cast<int>(phys_ids.size());
+    installed_chain.assign(static_cast<std::size_t>(base.pages) + static_cast<std::size_t>(k), -1);
+    int t = base.tail;
+    for (int i = base.pages; i-- > 0;) {
+        installed_chain[static_cast<std::size_t>(i)] = t;
+        t = d.pages[t].rec->parent;
+    }
+    int par = base.pages > 0 ? base.tail : -1;
+    for (int i = 0; i < k; ++i) {
+        const int pg_idx = base.pages + i;
+        const int beg = pg_idx * kTok;
+        const Block b{
+            toks.subspan(static_cast<std::size_t>(beg), kTok),
+            pg_idx == 0 ? salt : Sv{},
+            {},
+            beg,
+        };
+        const uint64_t h = d.key(par, b);
+        const int existing = d.lookup(par, b, h);
+        int chosen = -1;
+        if (existing != -1) {
+            d.unpin(phys_ids[static_cast<std::size_t>(i)]);
+            d.pin(existing);
+            chosen = existing;
+        } else {
+            chosen = d.insert(phys_ids[static_cast<std::size_t>(i)], par, b, h, false);
+            d.pages[chosen].used = ++d.clock;
+        }
+        installed_chain[static_cast<std::size_t>(pg_idx)] = chosen;
+        par = chosen;
+    }
+    return DepPrefix{par, base.pages + k, 0};
+}
 void DepPageCache::trim(DepPageLease& l, int n) {
     n = std::max(n, l.published);
     while (static_cast<int>(l.pages.size()) > n)
         impl_->unpin(l.pages.back()), l.pages.pop_back();
 }
-void DepPageCache::publish(DepPageLease& l, Toks pr, Toks out, Sv salt, int end, Spans m) {
-    impl_->pub(l, pr, out, salt, end, m, false);
+void DepPageCache::publish(DepPageLease& l, Toks pr, Toks out, Sv salt, int end, Spans m,
+                           std::vector<DepPublishedPage>* newly_created) {
+    impl_->pub(l, pr, out, salt, end, m, false, newly_created);
 }
 void DepPageCache::publish_media(DepPageLease& l, Toks pr, Sv salt, int end, Spans m) {
-    impl_->pub(l, pr, {}, salt, end, m, true);
+    impl_->pub(l, pr, {}, salt, end, m, true, nullptr);
 }
 void DepPageCache::release(DepPageLease& l) {
     for (int i = 0; i < l.published; ++i)

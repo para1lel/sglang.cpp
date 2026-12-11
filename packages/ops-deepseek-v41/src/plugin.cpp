@@ -11,6 +11,10 @@ namespace {
 namespace ds = sglang::deepseek_v41;
 static_assert(std::is_standard_layout_v<SglangOpsDeepSeekV41V1>);
 static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekV41V1>);
+static_assert(std::is_standard_layout_v<SglangOpsDeepSeekKvGatherV1>);
+static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekKvGatherV1>);
+static_assert(std::is_standard_layout_v<SglangOpsDeepSeekKvScatterV1>);
+static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekKvScatterV1>);
 static_assert(sizeof(SglangOpsDeepSeekQuerySpanV1) == sizeof(ds::QuerySpan));
 static_assert(alignof(SglangOpsDeepSeekQuerySpanV1) == alignof(ds::QuerySpan));
 static_assert(sizeof(SglangOpsDeepSeekPairEmissionV1) == sizeof(ds::PairEmission));
@@ -323,6 +327,8 @@ constexpr SglangOpsDeepSeekV41V1 kOpsApi{
             .gelu = vision_gelu,
             .pack = vision_pack,
         },
+    .gather_kv_pages_256 = gather_kv_pages_256,
+    .scatter_kv_pages_256 = scatter_kv_pages_256,
 };
 int fail(SglangErrorV1* e, const char* msg) noexcept {
     if (e != nullptr) {

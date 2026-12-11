@@ -1,4 +1,6 @@
 #include "sglang/inference_engine/dep_page_cache.h"
+#include "sglang/inference_engine/detail/dep_lmcache.h"
+#include "sglang/inference_engine/detail/dep_state.h"
 #include "sglang/inference_engine/detail/engine.h"
 #include <algorithm>
 #include <array>
@@ -7,18 +9,15 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <iostream>
 #include <iterator>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -31,218 +30,27 @@ using U64 = std::uint64_t;
 using Sz = std::size_t;
 using Lock = std::scoped_lock<std::mutex>;
 using ULock = std::unique_lock<std::mutex>;
-constexpr int kR = SGLANG_MODEL_DEP_RANKS_V2;
-constexpr int kPT = cache::dep_page_tokens;
-constexpr int kCtx = 1048576;
-constexpr auto pages_for = [](int tok) { return (tok + kPT - 1) / kPT; };
-constexpr auto step_toks = [](const EngineStep& s) {
-    return static_cast<int>(s.token.has_value()) + s.extra_token_count;
-};
-constexpr auto push_hist = [](std::vector<int>& dst, const EngineStep& s) {
-    if (s.token)
-        dst.push_back(*s.token), dst.insert(dst.end(), s.extra_tokens.begin(),
-                                            s.extra_tokens.begin() + s.extra_token_count);
-};
-constexpr auto ns_since = [](Clock::time_point t) {
-    return static_cast<U64>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count());
-};
-constexpr auto chk_arg = [](bool ok, const char* m) {
-    if (!ok)
-        throw std::invalid_argument(m);
-};
-std::string exception_message(const std::exception_ptr& e) {
-    if (!e)
-        return {};
-    try {
-        std::rethrow_exception(e);
-    } catch (const std::exception& ex) {
-        return ex.what();
-    } catch (...) {
-        return "Unknown DEP engine error";
-    }
-}
-struct JobSignal {
-    std::mutex mu;
-    std::condition_variable cv;
-};
-struct DepJob {
-    DepJob(U64 id, EnginePrompt p, int draft, bool h, std::shared_ptr<JobSignal> s)
-        : in(std::move(p)), pend(static_cast<int>(in.prompt.size())), seq(id), health(h),
-          queued(Clock::now()), sig(std::move(s)) {
-        in.options.mtp_steps = draft;
-    }
-    bool aborted() const {
-        return in.abort_ctl && in.abort_ctl(SGLANG_ENGINE_ABORT_QUERY) != 0;
-    }
-    int rewind(const SchedulerOptions& o) const {
-        return rooted ? std::max(128, o.dep_prefix_rewind) : o.dep_prefix_rewind;
-    }
-    int pre_rows(int m, const SchedulerOptions& o) const {
-        return pend - m + std::min(m, rewind(o));
-    }
-    bool has_room() const noexcept {
-        return pending_count.load(std::memory_order_acquire) < 2;
-    }
-    template <class F> void notify_sig(bool all, const F& fn) {
-        {
-            const Lock lk(sig->mu);
-            fn();
-        }
-        all ? sig->cv.notify_all() : sig->cv.notify_one();
-    }
-    void mark_admitted(int h) {
-        notify_sig(false, [&] { hit = h, admitted = true; });
-    }
-    void push_step(DepStep&& s) {
-        notify_sig(false, [&] {
-            pending.push_back(std::move(s));
-            pending_count.store(static_cast<int>(pending.size()), std::memory_order_release);
-        });
-    }
-    void set_fin(FinishReason f, bool ret, bool clr = false) {
-        notify_sig(true, [&] {
-            if (clr)
-                pending.clear(), pending_count.store(0, std::memory_order_release);
-            fin = f, retired |= ret;
-        });
-    }
-    void set_err(std::exception_ptr e, bool clr = false) {
-        notify_sig(true, [&] {
-            if (clr)
-                pending.clear(), pending_count.store(0, std::memory_order_release);
-            err = std::move(e), retired = true;
-        });
-    }
-    EnginePrompt in;
-    int pend;
-    U64 seq;
-    bool health;
-    Clock::time_point queued;
-    std::shared_ptr<JobSignal> sig;
-    std::vector<cache::DepMediaSpan> spans;
-    cache::DepPageLease lease;
-    SglangModelDepAdmitV2 dep_admit{0, 0, 0, -1, {{-1, 0}, {-1, 0}}};
-    std::array<int, SGLANG_MODEL_DEP_CAPTURES_V2> mends{};
-    std::vector<int> hist;
-    std::deque<DepStep> pending;
-    std::atomic<int> pending_count{0};
-    std::optional<FinishReason> fin;
-    std::exception_ptr err;
-    int anc_slot = -1, anc_end = 0, rank = -1, lane = -1, hit = 0, rbegin = 0, pos = 0, emitted = 0;
-    U64 est = 0;
-    bool rooted = false, admitted = false, cancelled = false, blocked = false, claimed = false,
-         retired = false;
-};
-using DepTicket = std::vector<std::shared_ptr<DepJob>>;
-struct DepRank {
-    static constexpr int kPart = SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 / SGLANG_MODEL_DEP_CAPTURES_V2;
-    static constexpr int kRoots = SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 + kPart;
-    explicit DepRank(int cap = 0) : cache(cap) {
-    }
-    int active() const {
-        return static_cast<int>(
-            std::ranges::count_if(lanes, [](const auto& j) { return bool(j); }));
-    }
-    cache::DepMediaMatch probe(const DepJob& j, bool on, int lim = -1) const {
-        if (!on)
-            return {};
-        int cap = lim;
-        if (cap < 0)
-            cap = j.in.options.score_prompt
-                      ? std::clamp(j.in.options.prompt_logprob_start, 1, j.pend) - 1
-                      : j.pend - 1;
-        const auto& salt = j.in.options.prefix_cache_salt;
-        return j.rooted ? cache.probe_media(j.in.prompt, salt, cap, j.spans, roots)
-                        : cache::DepMediaMatch{cache.probe(j.in.prompt, salt, cap, j.spans), -1};
-    }
-    int reserve_root(const DepJob& j, int end, int kind) {
-        if (const auto f = probe(j, true, end); f.prefix.pages * kPT == end)
-            return ruses[f.slot] = std::max(ruses[f.slot], j.seq), -1;
-        int pick = -1;
-        for (int s = kind * kPart; s < (kind + 1) * kPart; ++s) {
-            if (rpend[s] || s == j.dep_admit.restore_slot)
-                continue;
-            if (!cache.live(roots[s])) {
-                pick = s;
-                break;
-            }
-            if (pick < 0 || ruses[s] < ruses[pick])
-                pick = s;
-        }
-        if (pick >= 0) {
-            roots[pick] = {};
-            rpend[pick] = true;
-        }
-        return pick;
-    }
-    void reserve_media(DepJob& j, int rw) {
-        const int first = j.spans.front().offset;
-        const std::array ends{first / kPT * kPT, (j.pend - 1) / kPT * kPT};
-        for (int t = 0; t < SGLANG_MODEL_DEP_CAPTURES_V2; ++t) {
-            if (const int end = ends[t]; end > j.hit && (t == 0 || end != ends.front()))
-                if (const int s = reserve_root(j, end, t); s >= 0)
-                    j.mends[t] = end, j.dep_admit.captures[t] = {s, end - std::min(end, rw)};
-        }
-        if (const int anc = j.spans.back().offset / kPT * kPT;
-            anc > first && anc > j.hit && anc < ends.back())
-            j.anc_slot = reserve_root(j, anc, 2), j.anc_end = anc;
-    }
-    void pub_root(DepJob& j, int& slot, int end) {
-        if (slot < 0 || j.pos < end)
-            return;
-        const int pg = end / kPT;
-        if (const auto f = probe(j, true, end); f.prefix.pages == pg)
-            ruses[f.slot] = std::max(ruses[f.slot], j.seq);
-        else
-            cache.publish_media(j.lease, j.in.prompt, j.in.options.prefix_cache_salt, end, j.spans),
-                roots[slot] = cache.media_root(j.lease, pg), ruses[slot] = j.seq;
-        rpend[slot] = false, slot = -1;
-    }
-    void rel_media(const DepJob& j) {
-        if (j.anc_slot >= 0)
-            rpend[j.anc_slot] = false;
-        for (const auto& c : j.dep_admit.captures)
-            if (c.slot >= 0)
-                rpend[c.slot] = false;
-    }
-    std::list<std::shared_ptr<DepJob>> q;
-    std::array<std::shared_ptr<DepJob>, kMaxDepLanes> lanes;
-    cache::DepPageCache cache;
-    std::array<cache::DepMediaRoot, kRoots> roots{};
-    std::array<U64, kRoots> ruses{};
-    std::array<bool, kRoots> rpend{};
-    DepRankMetrics cnt{};
-    U64 qrows = 0;
-    int next = 0;
-};
-struct DepWave {
-    explicit DepWave(int n) : rank_count(n) {
-        for (int r = 0; r < n; ++r)
-            plans[r] = {r, lanes[r].data(), 0};
-    }
-    void add(int r, const DepJob& j, int ph, int end) {
-        const auto& pg = j.lease.pages;
-        lanes[r][plans[r].lane_count++] = SglangModelDepLanePlanV2{
-            j.lane, ph, j.pos, end, j.hit, j.rbegin, pg.data(), pg.size(),
-        };
-        ++width, rows[r] += end - j.pos,
-            ph == SGLANG_MODEL_DEP_PHASE_PREFILL ? (pre += end - j.pos) : ++dec;
-    }
-    std::array<std::array<SglangModelDepLanePlanV2, kMaxDepLanes>, kR> lanes{};
-    DepPlans plans{};
-    std::array<int, kR> rows{};
-    int rank_count = kR, width = 0, pre = 0, dec = 0;
-};
+using detail::DepJob;
+using detail::DepRank;
+using detail::DepTicket;
+using detail::DepWave;
+using detail::JobSignal;
+using detail::kDepCtx;
+using detail::kDepPageToks;
+constexpr int kPT = kDepPageToks;
+constexpr int kMaxStagedPerRank = 2;
 struct DepEngine final : EngineService {
     ModelProvider prov;
+    KvCacheProvider kv_prov;
+    std::string cache_identity;
     const SchedulerOptions opt;
     const int dp_ranks;
     std::vector<DepRank> ranks;
     mutable std::mutex mu;
     mutable std::condition_variable cv;
+    std::shared_ptr<DepLmcache> lmcache;
     std::exception_ptr fail_err;
-    bool closing = false, resetting = false, started = false;
+    bool closing = false, resetting = false, started = false, lmcache_wakeup = false;
     int idle_waiters = 0, health_waiters = 0;
     U64 waves = 0, all_waves = 0, epoch = 0, prof_ep = 0, seq = 0;
     EngineMetrics cnt;
@@ -250,8 +58,9 @@ struct DepEngine final : EngineService {
     std::optional<EngineProfile> prof;
     Sz prof_lim = 0;
     std::jthread worker;
-    DepEngine(ModelProvider p, const SchedulerOptions& o)
-        : prov(p), opt(o), dp_ranks(o.config.dp_size), worker([this] { run(); }) {
+    DepEngine(ModelProvider p, KvCacheProvider kv, std::string cid, const SchedulerOptions& o)
+        : prov(p), kv_prov(kv), cache_identity(std::move(cid)), opt(o), dp_ranks(o.config.dp_size),
+          worker([this] { run(); }) {
     }
     ~DepEngine() override {
         {
@@ -266,54 +75,101 @@ struct DepEngine final : EngineService {
     DepEngine& operator=(const DepEngine&) = delete;
     DepEngine(DepEngine&&) = delete;
     DepEngine& operator=(DepEngine&&) = delete;
+    void wake_from_lmcache() noexcept {
+        {
+            const Lock lk(mu);
+            lmcache_wakeup = true;
+        }
+        cv.notify_all();
+    }
+    static void fail_rank(DepRank& r, const std::exception_ptr& e) {
+        for (const auto& j : r.q) {
+            if (j->aborted())
+                j->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
+            j->set_err(e, false);
+        }
+        r.q.clear(), r.qrows = 0;
+        for (const auto& j : r.staged_ready) {
+            if (j->aborted())
+                j->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
+            r.cache.release(j->lease), j->set_err(e, false);
+        }
+        r.staged_ready.clear();
+        for (const auto& j : r.staging) {
+            j->mark_cancelled();
+            if (j->aborted())
+                j->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
+            j->set_err(e, false);
+        }
+        for (auto& j : r.lanes) {
+            if (!j)
+                continue;
+            const auto job = j;
+            if (job->in.abort_ctl && job->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH) == 0)
+                job->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
+            r.rel_media(*job), r.cache.release(job->lease), job->lane = -1, j.reset();
+            job->set_err(e, true);
+        }
+    }
     void fail(const std::exception_ptr& e) {
         fail_err = e;
-        for (auto& r : ranks) {
-            for (const auto& j : r.q) {
-                if (j->aborted())
-                    j->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
-                j->set_err(e, false);
-            }
-            r.q.clear(), r.qrows = 0;
-            for (auto& j : r.lanes)
-                if (j) {
-                    const auto job = j;
-                    if (job->in.abort_ctl && job->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH) == 0)
-                        job->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
-                    r.rel_media(*job), r.cache.release(job->lease), job->lane = -1, j.reset();
-                    job->set_err(e, true);
-                }
-        }
+        for (auto& r : ranks)
+            fail_rank(r, e);
         cv.notify_all();
     }
     static void retire(DepModel& m, DepRank& r, DepJob& j) {
         m.retire(j.rank, j.lane), r.rel_media(j), r.cache.release(j.lease),
             r.lanes[std::exchange(j.lane, -1)].reset();
     }
+    static void finish_cancelled_waiter(DepRank& r, DepJob& j) {
+        const bool ab = j.aborted();
+        if (ab)
+            j.in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
+        ++r.cnt.cancelled_waiters;
+        j.set_fin(ab ? FinishReason::aborted : FinishReason::cancelled, true);
+    }
+    static void remove_rank_waiters(DepRank& r) {
+        for (auto it = r.q.begin(); it != r.q.end();) {
+            auto& j = **it;
+            if (!j.cancelled && !j.aborted()) {
+                ++it;
+            } else {
+                r.qrows -= j.est;
+                finish_cancelled_waiter(r, j);
+                it = r.q.erase(it);
+            }
+        }
+        for (auto it = r.staged_ready.begin(); it != r.staged_ready.end();) {
+            auto& j = **it;
+            if (!j.cancelled && !j.aborted()) {
+                ++it;
+            } else {
+                r.cache.release(j.lease);
+                finish_cancelled_waiter(r, j);
+                it = r.staged_ready.erase(it);
+            }
+        }
+        for (const auto& j : r.staging)
+            if (j->cancelled || j->aborted())
+                j->mark_cancelled();
+    }
     void remove_waiters() {
         for (auto& r : ranks)
-            for (auto it = r.q.begin(); it != r.q.end();) {
-                auto& j = **it;
-                const bool ab = j.aborted();
-                if (!j.cancelled && !ab) {
-                    ++it;
-                } else {
-                    if (ab)
-                        j.in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
-                    r.qrows -= j.est, ++r.cnt.cancelled_waiters;
-                    j.set_fin(ab ? FinishReason::aborted : FinishReason::cancelled, true);
-                    it = r.q.erase(it);
-                }
-            }
+            remove_rank_waiters(r);
     }
     void cancel_jobs(const DepTicket& t) {
         for (const auto& j : t)
             if (!j->fin && !j->err && !j->claimed)
-                j->cancelled = true;
+                j->mark_cancelled();
         remove_waiters();
     }
     bool idle() const {
-        return std::ranges::all_of(ranks, [](const auto& r) { return r.q.empty() && !r.active(); });
+        return std::ranges::all_of(ranks,
+                                   [](const auto& r) {
+                                       return r.q.empty() && r.staging.empty() &&
+                                              r.staged_ready.empty() && !r.active();
+                                   }) &&
+               (!lmcache || lmcache->is_idle());
     }
     bool ready_locked() const {
         return started && !closing && !fail_err;
@@ -322,72 +178,69 @@ struct DepEngine final : EngineService {
         if (idle_waiters > 0 && idle())
             cv.notify_all();
     }
-    int choose_rank(const DepJob& j) {
-        if (dp_ranks == 1)
-            return 0;
-        const auto& sid = j.in.session_id;
-        if (!sid.empty())
-            for (int r = 0; r < dp_ranks; ++r) {
-                const auto hit = [&](const auto& c) {
-                    return c && !c->cancelled && c->in.session_id == sid;
-                };
-                if (std::ranges::any_of(ranks[r].lanes, hit) ||
-                    std::ranges::any_of(ranks[r].q, hit))
-                    return r;
-            }
-        if (j.in.data_parallel_rank >= 0)
-            return j.in.data_parallel_rank;
-        int aff = static_cast<int>(j.seq % static_cast<U64>(dp_ranks));
-        if (!sid.empty()) {
-            U64 h = 14695981039346656037ULL;
-            for (const unsigned char b : sid)
-                h = (h ^ b) * 1099511628211ULL;
-            aff = static_cast<int>(h % static_cast<U64>(dp_ranks));
+    void handle_completed_load(DepLoadDone& ld) {
+        auto& rk = ranks[static_cast<Sz>(ld.rank)];
+        auto j = std::static_pointer_cast<DepJob>(ld.job);
+        rk.staging.remove(j);
+        if (j->cancelled || j->aborted() || closing || fail_err) {
+            rk.cache.free_staging_pages(ld.phys_ids);
+            if (ld.base.pages > 0)
+                rk.cache.unpin_chain(ld.base.tail);
+            if (!j->fin && !j->err)
+                finish_cancelled_waiter(rk, *j);
+            return;
         }
-        const int ipg = pages_for(j.pend + static_cast<int>(j.in.options.max_new_tokens > 0));
-        using Sc = std::tuple<bool, bool, U64, Sz, U64, int, int>;
-        std::optional<Sc> best;
-        int pick = 0;
-        for (int r = 0; r < dp_ranks; ++r) {
-            const auto& cur = ranks[r];
-            const auto pg = cur.cache.stats();
-            const auto h = cur.probe(j, opt.config.prefix_cache_enabled != 0).prefix;
-            const Sz load = static_cast<Sz>(cur.active()) + cur.q.size();
-            U64 out = cur.qrows;
-            for (const auto& c : cur.lanes)
-                if (c)
-                    out += std::max(0, c->pend - c->pos) + opt.dep.mtp_steps + 1;
-            const U64 pre = j.pre_rows(h.pages * kPT, opt);
-            const auto cap_l = static_cast<Sz>(opt.dep.max_lanes);
-            const U64 over = load >= cap_l ? U64{32768} * (load - cap_l + 1) : U64{0};
-            const U64 score = (U64{4} * pre) + out + (U64{2048} * load) + over +
-                              (static_cast<U64>(pg.resident_pages) / 64);
-            const Sc sc{cur.q.size() >= static_cast<Sz>(opt.dep_max_waiting),
-                        ipg - h.pages + h.unpinned > pg.capacity - pg.pinned_pages,
-                        score,
-                        load,
-                        out,
-                        (r + dp_ranks - aff) % dp_ranks,
-                        r};
-            if (!best || sc < *best)
-                best = sc, pick = r;
+        if (ld.loaded_pages <= 0) {
+            rk.cache.free_staging_pages(ld.phys_ids);
+            if (ld.base.pages > 0)
+                rk.cache.unpin_chain(ld.base.tail);
+            rk.q.push_front(j), rk.qrows += j->est;
+            return;
         }
-        return pick;
+        if (ld.loaded_pages < static_cast<int>(ld.phys_ids.size()))
+            rk.cache.free_staging_pages(
+                std::span<const int32_t>(ld.phys_ids).subspan(static_cast<Sz>(ld.loaded_pages)));
+        std::vector<int32_t> chain;
+        rk.cache.install_external_pages(
+            ld.base, j->in.prompt, j->in.options.prefix_cache_salt,
+            std::span<const int32_t>(ld.phys_ids).first(static_cast<Sz>(ld.loaded_pages)), chain);
+        j->lease.pages = chain;
+        j->lease.canonical_pages = std::move(chain);
+        j->lease.published = ld.base.pages + ld.loaded_pages;
+        j->hit = j->lease.published * kPT;
+        rk.staged_ready.push_back(std::move(j));
+    }
+    void drain_lmcache() {
+        lmcache_wakeup = false;
+        if (!lmcache)
+            return;
+        std::vector<DepOffloadDone> offloads;
+        std::vector<DepLoadDone> loads;
+        lmcache->drain_completions(offloads, loads);
+        for (const auto& d : offloads)
+            for (const int32_t leaf : d.pin_leaves)
+                ranks[static_cast<Sz>(d.rank)].cache.unpin_chain(leaf);
+        for (auto& ld : loads)
+            handle_completed_load(ld);
+        if (!offloads.empty() || !loads.empty())
+            notify_idle();
     }
     void enqueue(const std::shared_ptr<DepJob>& j) {
         const auto& in = j->in;
-        chk_arg(in.data_parallel_rank >= -1 && in.data_parallel_rank < dp_ranks,
-                "Invalid DEP data parallel rank");
-        chk_arg(in.options.max_new_tokens >= 0 && j->pend > 0, "Invalid DEP target token count");
+        detail::dep_chk_arg(in.data_parallel_rank >= -1 && in.data_parallel_rank < dp_ranks,
+                            "Invalid DEP data parallel rank");
+        detail::dep_chk_arg(in.options.max_new_tokens >= 0 && j->pend > 0,
+                            "Invalid DEP target token count");
         read_dep_media(prov, in, j->pend, j->spans, j->rooted);
-        const int r = choose_rank(*j);
+        const int r = detail::dep_choose_rank(*j, ranks, dp_ranks, opt);
         auto& o = ranks[r];
-        if (j->pend > kCtx || in.options.max_new_tokens > kCtx - j->pend ||
-            pages_for(j->pend + in.options.max_new_tokens) > o.cache.stats().capacity) {
+        if (j->pend > kDepCtx || in.options.max_new_tokens > kDepCtx - j->pend ||
+            detail::dep_pages_for(j->pend + in.options.max_new_tokens) > o.cache.stats().capacity) {
             ++o.cnt.capacity_rejections;
             throw CapacityError("DEP request exceeds context or empty-rank page capacity", false);
         }
-        if (o.q.size() >= static_cast<Sz>(opt.dep_max_waiting)) {
+        if (o.q.size() + static_cast<Sz>(o.staging_count()) >=
+            static_cast<Sz>(opt.dep_max_waiting)) {
             ++o.cnt.queue_rejections;
             throw CapacityError("DEP rank admission queue is full", true);
         }
@@ -429,18 +282,103 @@ struct DepEngine final : EngineService {
             return false;
         }
     }
+    void finish_admit(DepRank& rk, const std::shared_ptr<DepJob>& j, std::shared_ptr<DepJob>*& slot,
+                      std::shared_ptr<DepJob>* end) {
+        j->mark_admitted(j->hit), *slot = j, slot = std::find(std::next(slot), end, nullptr);
+        if (!j->health)
+            ++rk.cnt.admitted, rk.cnt.queue_wait_ns += detail::dep_ns_since(j->queued),
+                rk.cnt.cache_hits += static_cast<U64>(j->hit != 0),
+                rk.cnt.cache_misses += static_cast<U64>(j->hit == 0), rk.cnt.matched_rows += j->hit,
+                cnt.cache.hits += static_cast<U64>(j->hit != 0), cnt.cache.cached_tokens += j->hit,
+                rk.cnt.max_active_observed = std::max(rk.cnt.max_active_observed, rk.active());
+    }
+    bool try_stage_lmcache(int r, DepRank& rk, const std::shared_ptr<DepJob>& j,
+                           const cache::DepPrefix& local, bool c) {
+        if (!lmcache || !lmcache->active() || !c || j->rooted || j->lmcache_attempted ||
+            rk.staging_count() >= kMaxStagedPerRank)
+            return false;
+        const int max_full = DepRank::probe_limit(*j) / kPT;
+        if (max_full <= local.pages)
+            return false;
+        const int suffix_cnt = max_full - local.pages;
+        std::vector<SglangKvKeyV1> keys;
+        rk.cache.compute_suffix_keys(local, j->in.prompt, j->in.options.prefix_cache_salt,
+                                     local.pages, suffix_cnt, keys);
+        const uint32_t hint = lmcache->lookup_prefix_hint(keys);
+        const uint32_t min_pg = lmcache->min_load_pages();
+        if (hint < min_pg) {
+            lmcache->record_hint_miss_pages(static_cast<U64>(suffix_cnt));
+            return false;
+        }
+        const auto st = rk.cache.stats();
+        const int64_t avail =
+            static_cast<int64_t>(st.capacity) - static_cast<int64_t>(st.pinned_pages) -
+            static_cast<int64_t>(lmcache->decode_headroom()) - static_cast<int64_t>(local.unpinned);
+        const int load_pages =
+            static_cast<int>(std::min<int64_t>(hint, std::max<int64_t>(0, avail)));
+        if (load_pages < static_cast<int>(min_pg)) {
+            lmcache->record_hint_miss_pages(static_cast<U64>(suffix_cnt));
+            return false;
+        }
+        if (local.pages > 0)
+            rk.cache.pin_chain(local.tail);
+        std::vector<int32_t> phys_ids;
+        if (!rk.cache.reserve_for_staging(load_pages, lmcache->decode_headroom(), phys_ids)) {
+            if (local.pages > 0)
+                rk.cache.unpin_chain(local.tail);
+            lmcache->record_hint_miss_pages(static_cast<U64>(suffix_cnt));
+            return false;
+        }
+        if (suffix_cnt > load_pages)
+            lmcache->record_hint_miss_pages(static_cast<U64>(suffix_cnt - load_pages));
+        keys.resize(static_cast<Sz>(load_pages));
+        j->lmcache_attempted = true;
+        rk.qrows -= j->est, rk.q.pop_front(), rk.staging.push_back(j);
+        lmcache->submit_load(DepLoadRequest{
+            r,
+            local,
+            std::move(keys),
+            std::move(phys_ids),
+            j,
+            [j] { return j->staging_cancelled.load(std::memory_order_acquire) || j->aborted(); },
+        });
+        return true;
+    }
     void admit(DepModel& m, int r) {
         auto& rk = ranks[r];
         auto* const end = rk.lanes.begin() + opt.dep.max_lanes;
         auto* slot = std::find(rk.lanes.begin(), end, nullptr);
+        while (!rk.staged_ready.empty() && slot != end) {
+            const auto j = rk.staged_ready.front();
+            const auto& p = j->in;
+            const bool c = opt.config.prefix_cache_enabled != 0 && !j->health;
+            if (!rk.cache.reserve(j->lease,
+                                  detail::dep_pages_for(
+                                      j->pend + static_cast<int>(p.options.max_new_tokens > 0)))) {
+                ++cnt.resident_admission_retries;
+                return;
+            }
+            rk.staged_ready.pop_front();
+            if (p.abort_ctl && p.abort_ctl(SGLANG_ENGINE_ABORT_DISPATCH) == 0) {
+                rk.cache.release(j->lease), p.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT),
+                    j->set_fin(FinishReason::aborted, true), ++rk.cnt.cancelled_waiters;
+                continue;
+            }
+            const cache::DepMediaMatch empty_match{};
+            if (!admit_job(m, r, rk, j, empty_match, c, static_cast<int>(slot - rk.lanes.begin())))
+                continue;
+            finish_admit(rk, j, slot, end);
+        }
         while (!rk.q.empty() && slot != end) {
             const auto j = rk.q.front();
             const auto& p = j->in;
             const bool c = opt.config.prefix_cache_enabled != 0 && !j->health;
             const auto match = rk.probe(*j, c);
+            if (try_stage_lmcache(r, rk, j, match.prefix, c))
+                continue;
             if (!rk.cache.acquire(
                     match.prefix,
-                    pages_for(j->pend + static_cast<int>(p.options.max_new_tokens > 0)),
+                    detail::dep_pages_for(j->pend + static_cast<int>(p.options.max_new_tokens > 0)),
                     j->lease)) {
                 ++cnt.resident_admission_retries;
                 break;
@@ -453,39 +391,8 @@ struct DepEngine final : EngineService {
             }
             if (!admit_job(m, r, rk, j, match, c, static_cast<int>(slot - rk.lanes.begin())))
                 continue;
-            j->mark_admitted(j->hit), *slot = j, slot = std::find(std::next(slot), end, nullptr);
-            if (!j->health)
-                ++rk.cnt.admitted, rk.cnt.queue_wait_ns += ns_since(j->queued),
-                    rk.cnt.cache_hits += static_cast<U64>(j->hit != 0),
-                    rk.cnt.cache_misses += static_cast<U64>(j->hit == 0),
-                    rk.cnt.matched_rows += j->hit, cnt.cache.hits += static_cast<U64>(j->hit != 0),
-                    cnt.cache.cached_tokens += j->hit,
-                    rk.cnt.max_active_observed = std::max(rk.cnt.max_active_observed, rk.active());
+            finish_admit(rk, j, slot, end);
         }
-    }
-    int prefill_cap(bool any_decode, int pre_ranks) const noexcept {
-        static constexpr std::array<int, 5> kCaps{2048, 2048, 3072, 4096, 4096};
-        const int idx = dp_ranks == 1 ? 0 : std::clamp(pre_ranks, 0, 4);
-        return std::min(opt.dep.max_target_rows, any_decode ? kCaps[static_cast<Sz>(idx)] : 8192);
-    }
-    void plan_prefill(int r, DepWave& w, int pre_cap) {
-        if (w.rows[r] >= pre_cap)
-            return;
-        std::array<const DepJob*, kMaxDepLanes> pre{};
-        auto* e = pre.begin();
-        for (const auto& j : ranks[r].lanes)
-            if (j && j->has_room() && j->pos < j->pend)
-                *e++ = j.get();
-        std::sort(pre.begin(), e, [pre_cap](const DepJob* x, const DepJob* y) {
-            const auto key = [pre_cap](const DepJob* j) {
-                const int rem = j->pend - j->pos;
-                return std::tuple{rem > pre_cap, rem <= pre_cap ? rem : 0, j->seq};
-            };
-            return key(x) < key(y);
-        });
-        for (const auto* it = pre.cbegin(); it != e && w.rows[r] < pre_cap; ++it)
-            w.add(r, **it, SGLANG_MODEL_DEP_PHASE_PREFILL,
-                  std::min((*it)->pend, (*it)->pos + pre_cap - w.rows[r]));
     }
     struct PlanMode {
         bool any_decode, skip_prefill;
@@ -501,7 +408,7 @@ struct DepEngine final : EngineService {
         for (int i = 0; i < n && w.rows[r] < b; ++i)
             if (const auto& j = rk.lanes[(rk.next + i) % n];
                 j && j->has_room() && j->pos >= j->pend)
-                rk.cache.reserve(j->lease, pages_for(j->pos + 1))
+                rk.cache.reserve(j->lease, detail::dep_pages_for(j->pos + 1))
                     ? w.add(r, *j, SGLANG_MODEL_DEP_PHASE_DECODE, j->pos + 1)
                     : (void)(j->blocked = true);
         for (Sz i = 0; i < w.plans[r].lane_count; ++i) {
@@ -509,32 +416,50 @@ struct DepEngine final : EngineService {
             auto& j = *rk.lanes[ln.lane];
             const int d = opt.dep.mtp_steps;
             const int end = ln.end + d;
-            if (d != 0 && j.in.options.max_new_tokens - j.emitted >= 2 && end <= kCtx &&
-                w.rows[r] + d <= b && rk.cache.reserve(j.lease, pages_for(end)))
+            if (d != 0 && j.in.options.max_new_tokens - j.emitted >= 2 && end <= kDepCtx &&
+                w.rows[r] + d <= b && rk.cache.reserve(j.lease, detail::dep_pages_for(end)))
                 ln.end = end, ln.pages = j.lease.pages.data(), ln.page_count = j.lease.pages.size(),
                 w.rows[r] += d;
         }
         if (!mode.skip_prefill)
-            plan_prefill(r, w, prefill_cap(mode.any_decode, mode.pre_ranks));
+            detail::dep_plan_prefill(rk, r, w,
+                                     detail::dep_prefill_cap({
+                                         dp_ranks,
+                                         opt.dep.max_target_rows,
+                                         mode.any_decode,
+                                         mode.pre_ranks,
+                                     }));
     }
-    void publish_commit(DepRank& rk, DepJob& j, const DepStep& res) const {
-        if (j.rooted)
-            rk.pub_root(j, j.dep_admit.captures[0].slot, j.mends[0]),
-                rk.pub_root(j, j.anc_slot, j.anc_end),
-                rk.pub_root(j, j.dep_admit.captures[1].slot, j.mends[1]);
-        else if (opt.config.prefix_cache_enabled != 0 && j.in.options.publish_prefix_checkpoints &&
-                 !j.health)
-            push_hist(j.hist, res.output), push_hist(j.hist, res.overflow),
-                rk.cache.publish(j.lease, j.in.prompt, j.hist, j.in.options.prefix_cache_salt,
-                                 std::min(j.pos, j.pend + j.emitted), j.spans);
+    void publish_commit(DepRank& rk, DepJob& j, const DepStep& res,
+                        std::vector<cache::DepPublishedPage>* wave_new,
+                        std::vector<Sz>* wave_ends) const {
+        if (j.rooted) {
+            rk.pub_root(j, j.dep_admit.captures[0].slot, j.mends[0]);
+            rk.pub_root(j, j.anc_slot, j.anc_end);
+            rk.pub_root(j, j.dep_admit.captures[1].slot, j.mends[1]);
+        } else if (opt.config.prefix_cache_enabled != 0 &&
+                   j.in.options.publish_prefix_checkpoints && !j.health) {
+            detail::dep_push_hist(j.hist, res.output);
+            detail::dep_push_hist(j.hist, res.overflow);
+            const Sz before = wave_new != nullptr ? wave_new->size() : 0;
+            rk.cache.publish(j.lease, j.in.prompt, j.hist, j.in.options.prefix_cache_salt,
+                             std::min(j.pos, j.pend + j.emitted), j.spans, wave_new);
+            if (wave_new != nullptr && wave_ends != nullptr && wave_new->size() > before)
+                wave_ends->push_back(wave_new->size());
+        }
     }
-    void commit(DepModel& m, int r, const SglangModelDepLanePlanV2& ln, DepStep& res) {
+    static void validate_commit(const SglangModelDepLanePlanV2& ln, const DepStep& res) {
+        const int span = ln.end - ln.begin;
+        if (res.committed_end < ln.begin || res.committed_end > ln.end || res.draft_rows < 0 ||
+            res.draft_rows >= span + 1 ||
+            (ln.phase == SGLANG_MODEL_DEP_PHASE_DECODE && res.draft_rows + 1 > span))
+            throw std::runtime_error("Invalid model DEP wave result");
+    }
+    void commit(DepModel& m, int r, const SglangModelDepLanePlanV2& ln, DepStep& res,
+                std::vector<cache::DepPublishedPage>* wave_new, std::vector<Sz>* wave_ends) {
         auto& rk = ranks[r];
         const auto j = rk.lanes[ln.lane];
-        if (res.committed_end < ln.begin || res.committed_end > ln.end || res.draft_rows < 0 ||
-            res.draft_rows >= ln.end - ln.begin + 1 ||
-            (ln.phase == SGLANG_MODEL_DEP_PHASE_DECODE && res.draft_rows + 1 > ln.end - ln.begin))
-            throw std::runtime_error("Invalid model DEP wave result");
+        validate_commit(ln, res);
         auto& c = rk.cnt;
         if (ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL && !j->health) {
             const int rp = std::max(0, std::min(ln.end, ln.prefix_hit) - ln.begin);
@@ -549,7 +474,7 @@ struct DepEngine final : EngineService {
             return;
         const auto fin =
             res.overflow.finish_reason ? res.overflow.finish_reason : res.output.finish_reason;
-        const int em = step_toks(res.output) + step_toks(res.overflow);
+        const int em = detail::dep_step_toks(res.output) + detail::dep_step_toks(res.overflow);
         const auto& in = j->in;
         if (res.output.sampling_failed || res.output.constraint_failed) {
             const auto err = res.output.sampling_failed
@@ -562,7 +487,8 @@ struct DepEngine final : EngineService {
         }
         if (res.committed_end == ln.begin && !fin)
             throw std::runtime_error("Model DEP wave made no progress");
-        j->pos = res.committed_end, j->emitted += em, publish_commit(rk, *j, res);
+        j->pos = res.committed_end, j->emitted += em;
+        publish_commit(rk, *j, res, wave_new, wave_ends);
         if (em != 0) {
             last_gen = Clock::now(), cnt.generation_tokens += j->health ? 0 : em;
             if (health_waiters > 0)
@@ -575,17 +501,18 @@ struct DepEngine final : EngineService {
                 in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH);
             retire(m, rk, *j), j->set_fin(*fin, true);
         } else if (ln.phase == SGLANG_MODEL_DEP_PHASE_DECODE) {
-            rk.cache.trim(j->lease, pages_for(j->pos + 1));
+            rk.cache.trim(j->lease, detail::dep_pages_for(j->pos + 1));
         }
     }
     void run_wave(ULock& lk, DepModel& m, DepWave& w, DepSteps& res) {
         const auto t0 = Clock::now();
         const auto ep = prof_ep;
         lk.unlock(), m.advance(waves + 1, w.plans, dp_ranks, res), lk.lock();
-        const auto ns = ns_since(t0);
+        const auto ns = detail::dep_ns_since(t0);
         if (++waves; prof && prof_ep == ep && prof->steps.size() < prof_lim)
             prof->steps.push_back({ns, w.width, w.pre, w.dec, 0, 0});
         const bool tr = opt.config.trace_batches != 0;
+        const bool offload_on = lmcache && lmcache->active();
         for (int idx = 0; idx < w.rank_count; ++idx) {
             const auto& p = w.plans[idx];
             auto& c = ranks[p.rank].cnt;
@@ -593,12 +520,17 @@ struct DepEngine final : EngineService {
             if (p.lane_count == 0)
                 ++c.dummy_waves, c.dummy_wave_ns += ns;
             int rows = 0;
+            std::vector<cache::DepPublishedPage> wave_new;
+            std::vector<Sz> wave_ends;
             for (const auto& ln : std::span(p.lanes, p.lane_count)) {
                 auto& r = res[p.rank][ln.lane];
-                commit(m, p.rank, ln, r), rows += ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL
-                                                      ? ln.end - ln.begin
-                                                      : 1 + r.draft_rows;
+                commit(m, p.rank, ln, r, offload_on ? &wave_new : nullptr,
+                       offload_on ? &wave_ends : nullptr);
+                rows += ln.phase == SGLANG_MODEL_DEP_PHASE_PREFILL ? ln.end - ln.begin
+                                                                   : 1 + r.draft_rows;
             }
+            if (offload_on && !wave_new.empty())
+                lmcache->submit_offload_wave(p.rank, ranks[p.rank].cache, wave_new, wave_ends);
             c.max_target_rows_observed = std::max(c.max_target_rows_observed, rows);
             if (tr)
                 std::cerr << ("verification result wave=" + std::to_string(waves) +
@@ -612,10 +544,14 @@ struct DepEngine final : EngineService {
     void cancel_closing() {
         for (const auto& r : ranks) {
             for (const auto& j : r.q)
-                j->cancelled = true;
+                j->mark_cancelled();
+            for (const auto& j : r.staging)
+                j->mark_cancelled();
+            for (const auto& j : r.staged_ready)
+                j->mark_cancelled();
             for (const auto& j : r.lanes)
                 if (j)
-                    j->cancelled = true;
+                    j->mark_cancelled();
         }
     }
     void sweep_cancelled(DepModel& m) {
@@ -634,22 +570,10 @@ struct DepEngine final : EngineService {
                 }
         notify_idle();
     }
-    static DepJob* find_blocked_victim(const DepRank& rk) {
-        DepJob* y = nullptr;
-        for (const auto& j : rk.lanes) {
-            if (!j)
-                continue;
-            if (!j->blocked)
-                return nullptr;
-            if ((y == nullptr) || y->seq < j->seq)
-                y = j.get();
-        }
-        return y;
-    }
     void plan_rank(DepModel& m, int r, DepWave& w, PlanMode mode) {
         plan(r, w, mode);
         while (w.plans[r].lane_count == 0) {
-            DepJob* const y = find_blocked_victim(ranks[r]);
+            DepJob* const y = detail::dep_find_blocked_victim(ranks[r]);
             if (y == nullptr)
                 break;
             const auto victim = ranks[r].lanes[y->lane];
@@ -677,50 +601,38 @@ struct DepEngine final : EngineService {
                 rk.lanes, [](const auto& j) { return j && j->has_room() && j->pos < j->pend; }));
         return n;
     }
-    static std::pair<int, int> planned_prefill_stats(const DepWave& w) noexcept {
-        int n = 0;
-        int mx = 0;
-        for (int r = 0; r < w.rank_count; ++r) {
-            int pr = 0;
-            for (Sz i = 0; i < w.plans[r].lane_count; ++i)
-                pr += w.lanes[r][i].phase == SGLANG_MODEL_DEP_PHASE_PREFILL
-                          ? w.lanes[r][i].end - w.lanes[r][i].begin
-                          : 0;
-            if (pr > 0)
-                ++n, mx = std::max(mx, pr);
+    bool run_iteration(ULock& lk, DepModel& m, int& decode_debt, int& pre_hold) {
+        drain_lmcache();
+        sweep_cancelled(m);
+        if (closing)
+            return false;
+        for (int r = 0; r < dp_ranks; ++r)
+            admit(m, r);
+        DepWave w(dp_ranks);
+        const int dec_lanes = ready_decode_lanes();
+        const int ready_pre = dp_ranks > 1 ? ready_prefill_ranks() : 0;
+        const bool skip_prefill =
+            detail::dep_decide_skip_prefill(dp_ranks, dec_lanes, ready_pre, decode_debt, pre_hold);
+        for (int r = 0; r < dp_ranks; ++r)
+            plan_rank(m, r, w, {dec_lanes > 0, skip_prefill, ready_pre});
+        if (w.width == 0 && skip_prefill)
+            for (int r = 0; r < dp_ranks; ++r)
+                plan_rank(m, r, w, {dec_lanes > 0, false, ready_pre});
+        if (dp_ranks > 1) {
+            const auto [ppr, pmx] = detail::dep_planned_prefill_stats(w);
+            pre_hold = ppr > 0 ? 0 : pre_hold;
+            decode_debt = detail::dep_next_decode_debt({decode_debt, dec_lanes, ppr, pmx});
         }
-        return {n, mx};
-    }
-    struct DebtInput {
-        int debt, dec_lanes, pre_ranks, max_pre_rows;
-    };
-    static int next_decode_debt(DebtInput d) noexcept {
-        if (d.dec_lanes == 0)
-            return 0;
-        if (d.pre_ranks == 0)
-            return std::max(0, d.debt - 1);
-        const bool big = d.max_pre_rows > 1024;
-        if (d.dec_lanes >= 76)
-            return big ? 6 : 4;
-        if (d.dec_lanes >= 56)
-            return big ? 4 : 3;
-        if (d.dec_lanes >= 36)
-            return big ? 3 : 1;
-        return static_cast<int>(d.dec_lanes >= 16 && d.pre_ranks <= 2 && big);
-    }
-    bool decide_skip_prefill(int dec_lanes, int ready_pre, int& debt, int& hold) const noexcept {
-        if (dp_ranks <= 1 || dec_lanes == 0)
-            return debt = 0, hold = 0, false;
-        if (debt > 0)
-            return hold = 0, true;
-        if (ready_pre <= 0 || ready_pre >= 3 || dec_lanes < 36)
-            return hold = 0, false;
-        const int tier = static_cast<int>(dec_lanes >= 56) + static_cast<int>(dec_lanes >= 76);
-        static constexpr std::array<int, 3> kLim1{3, 5, 6};
-        static constexpr std::array<int, 3> kLim2{1, 2, 3};
-        const int lim = (ready_pre == 2 ? kLim2 : kLim1)[static_cast<Sz>(tier)];
-        const bool skip = hold < lim;
-        return hold = skip ? hold + 1 : 0, skip;
+        const bool lm_idle = !lmcache || lmcache->is_idle();
+        if (w.width != 0) {
+            DepSteps res;
+            run_wave(lk, m, w, res);
+        } else if (!lmcache_wakeup && (!lm_idle || std::ranges::none_of(ranks, [](const auto& r) {
+                       return !r.q.empty() && !r.active() && r.staging.empty();
+                   }))) {
+            notify_idle(), cv.wait(lk);
+        }
+        return true;
     }
     void run() {
         try {
@@ -729,39 +641,47 @@ struct DepEngine final : EngineService {
             ULock lk(mu);
             const int cap = dopt.page_capacity;
             ranks.reserve(static_cast<Sz>(dp_ranks));
-            for (int r = 0; r < dp_ranks; ++r)
+            for (int r = 0; r < dp_ranks; ++r) {
                 ranks.emplace_back(cap);
+                ranks.back().cache.set_cache_identity(cache_identity);
+            }
+            std::shared_ptr<DepLmcache> lm;
+            if (kv_prov.api != nullptr && kv_prov.ctx != nullptr) {
+                lm = std::make_shared<DepLmcache>(kv_prov, m,
+                                                  DepLmcacheOptions{
+                                                      dp_ranks,
+                                                      opt.dep.max_lanes,
+                                                      opt.config.prefix_cache_enabled != 0,
+                                                  },
+                                                  [this] { wake_from_lmcache(); });
+                lmcache = lm;
+            }
+            struct LmGuard {
+                DepEngine* eng;
+                std::shared_ptr<DepLmcache>& lm;
+                ULock& lk;
+                LmGuard(DepEngine* e, std::shared_ptr<DepLmcache>& l, ULock& u)
+                    : eng(e), lm(l), lk(u) {
+                }
+                ~LmGuard() {
+                    if (!lm)
+                        return;
+                    if (lk.owns_lock())
+                        lk.unlock();
+                    lm->shutdown();
+                    lk.lock();
+                    eng->drain_lmcache();
+                    eng->lmcache.reset();
+                }
+                LmGuard(const LmGuard&) = delete;
+                LmGuard& operator=(const LmGuard&) = delete;
+                LmGuard(LmGuard&&) = delete;
+                LmGuard& operator=(LmGuard&&) = delete;
+            } const lm_guard{this, lm, lk};
             started = true, cv.notify_all();
             int decode_debt = 0;
             int pre_hold = 0;
-            for (;;) {
-                sweep_cancelled(m);
-                if (closing)
-                    return;
-                for (int r = 0; r < dp_ranks; ++r)
-                    admit(m, r);
-                DepWave w(dp_ranks);
-                const int dec_lanes = ready_decode_lanes();
-                const int ready_pre = dp_ranks > 1 ? ready_prefill_ranks() : 0;
-                const bool skip_prefill =
-                    decide_skip_prefill(dec_lanes, ready_pre, decode_debt, pre_hold);
-                for (int r = 0; r < dp_ranks; ++r)
-                    plan_rank(m, r, w, {dec_lanes > 0, skip_prefill, ready_pre});
-                if (w.width == 0 && skip_prefill)
-                    for (int r = 0; r < dp_ranks; ++r)
-                        plan_rank(m, r, w, {dec_lanes > 0, false, ready_pre});
-                if (dp_ranks > 1) {
-                    const auto [ppr, pmx] = planned_prefill_stats(w);
-                    pre_hold = ppr > 0 ? 0 : pre_hold;
-                    decode_debt = next_decode_debt({decode_debt, dec_lanes, ppr, pmx});
-                }
-                if (w.width != 0) {
-                    DepSteps res;
-                    run_wave(lk, m, w, res);
-                } else if (std::ranges::none_of(
-                               ranks, [](const auto& r) { return !r.q.empty() && !r.active(); })) {
-                    notify_idle(), cv.wait(lk);
-                }
+            while (run_iteration(lk, m, decode_debt, pre_hold)) {
             }
         } catch (...) {
             const Lock lk(mu);
@@ -887,8 +807,14 @@ struct DepEngine final : EngineService {
         remove_waiters(), cv.notify_one();
     }
     void quiesce_engine() override {
-        ULock lk(mu);
-        ++idle_waiters, cv.wait(lk, [&] { return fail_err || idle(); }), --idle_waiters;
+        std::shared_ptr<DepLmcache> lm;
+        {
+            ULock lk(mu);
+            ++idle_waiters, cv.wait(lk, [&] { return fail_err || idle(); }), --idle_waiters;
+            lm = lmcache;
+        }
+        if (lm && lm->active())
+            lm->drain_external(false);
     }
     bool ready() const override {
         const Lock lk(mu);
@@ -906,13 +832,26 @@ struct DepEngine final : EngineService {
         for (const auto& r : ranks)
             n += static_cast<int>(
                 std::ranges::count_if(r.lanes, [](const auto& j) { return j && !j->health; }));
-        return {ready_locked(), n, cnt.generation_tokens, exception_message(fail_err)};
+        return {ready_locked(), n, cnt.generation_tokens, detail::dep_exception_message(fail_err)};
+    }
+    std::string lmcache_config_json() const override {
+        std::shared_ptr<DepLmcache> lm;
+        {
+            const Lock lk(mu);
+            lm = lmcache;
+        }
+        if (!lm || !lm->present() || opt.config.prefix_cache_enabled == 0)
+            return {};
+        return lm->query_config_json();
     }
     EngineMetrics metrics() const override {
         EngineMetrics out;
+        std::shared_ptr<DepLmcache> lm;
+        int staging_active = 0;
         {
             const Lock lk(mu);
             out = cnt;
+            lm = lmcache;
             out.dep = DepMetrics{
                 dp_ranks,
                 opt.dep.max_lanes,
@@ -931,7 +870,9 @@ struct DepEngine final : EngineService {
                 const auto& r = ranks[i];
                 const auto pg = r.cache.stats();
                 auto& rs = out.dep->ranks[i];
-                rs = r.cnt, rs.active = r.active(), rs.waiting = static_cast<int>(r.q.size()),
+                staging_active += r.staging_count();
+                rs = r.cnt, rs.active = r.active(),
+                rs.waiting = static_cast<int>(r.q.size()) + r.staging_count(),
                 rs.resident_pages = pg.resident_pages, rs.pinned_pages = pg.pinned_pages,
                 rs.evictions = pg.evictions,
                 out.cache.device_bytes += static_cast<Sz>(pg.capacity) * cache::dep_page_bytes,
@@ -939,22 +880,34 @@ struct DepEngine final : EngineService {
                 out.cache.stores += pg.stores, out.cache.evictions += pg.evictions;
             }
         }
-        return out.tp_ar_json = read_model_tp_ar_json(prov, opt.config.tp_size), out;
+        out.tp_ar_json = read_model_tp_ar_json(prov, opt.config.tp_size);
+        if (lm && lm->present() && opt.config.prefix_cache_enabled != 0)
+            out.lmcache_json = lm->query_metrics_json(staging_active);
+        return out;
     }
     bool reset_prefix_cache() override {
         ULock lk(mu);
         if (closing || resetting)
             return false;
         resetting = true, ++idle_waiters, cv.wait(lk, [&] { return fail_err || idle(); }),
-        --idle_waiters, resetting = false;
-        if (fail_err)
+        --idle_waiters;
+        if (fail_err) {
+            resetting = false, cv.notify_all();
             std::rethrow_exception(fail_err);
+        }
+        const auto lm = lmcache;
+        if (lm && lm->active()) {
+            lk.unlock();
+            lm->drain_external(true);
+            lk.lock();
+        }
         for (auto& r : ranks) {
             r.cache.reset();
             r.roots = {};
             r.ruses = {};
             r.rpend = {};
         }
+        resetting = false;
         return ++epoch, cv.notify_all(), true;
     }
     bool wait_for_generation(Clock::time_point since, Clock::time_point deadline,
@@ -992,8 +945,10 @@ struct DepEngine final : EngineService {
     }
 };
 }
-std::unique_ptr<EngineService> make_dep_engine(ModelProvider p, const SchedulerOptions& o) {
-    auto e = std::make_unique<DepEngine>(p, o);
+std::unique_ptr<EngineService> make_dep_engine(ModelProvider p, KvCacheProvider kv,
+                                               std::string cache_identity,
+                                               const SchedulerOptions& o) {
+    auto e = std::make_unique<DepEngine>(p, kv, std::move(cache_identity), o);
     return e->rethrow_failure(), std::move(e);
 }
 }

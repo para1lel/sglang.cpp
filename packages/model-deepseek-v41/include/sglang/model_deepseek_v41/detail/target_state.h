@@ -119,6 +119,7 @@ struct TargetState {
     std::vector<TpCommitGraph> tp_commit_graphs;
     SglangGpuMnnvlHandlesV2 mnnvl{};
     TargetForwardPrep prep{};
+    std::shared_ptr<KvTransferPool> kv_xfer;
     void query_mnnvl_handles();
     bool can_fuse_ar_mhc(int32_t n) const noexcept;
     void apply_engram(int32_t l) const;

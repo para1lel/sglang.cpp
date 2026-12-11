@@ -1,4 +1,5 @@
 #include "sglang/abi/engine.h"
+#include "sglang/abi/kvcache.h"
 #include "sglang/inference_engine/detail/engine.h"
 #include "sglang/json.h"
 #include <algorithm>
@@ -392,7 +393,7 @@ int32_t api_query_json(void* ctx, const char* topic, SglangByteSinkV2 sink, void
         const std::string_view t(topic);
         std::string payload;
         if (t == "config")
-            payload = format_config_json(st.service->config());
+            payload = format_config_json(st.service->config(), st.service->lmcache_config_json());
         else if (t == "state")
             payload = format_state_json(st.service->runtime_state());
         else if (t == "metrics")
@@ -439,10 +440,17 @@ int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void*
             throw std::runtime_error(error != nullptr && error->message[0] != '\0'
                                          ? error->message
                                          : "Missing sglang.model capability");
+        KvCacheProvider kv_prov{};
+        SglangCapabilityV1 kv_cap{};
+        SglangErrorV1 kv_err{};
+        if (host->resolve(host->ctx, SGLANG_KVCACHE_EXTERNAL_CAPABILITY, &kv_cap, &kv_err) ==
+                SGLANG_RESOLVE_FOUND &&
+            kv_cap.api != nullptr && kv_cap.context != nullptr)
+            kv_prov = {static_cast<const SglangKvCacheExternalV1*>(kv_cap.api), kv_cap.context};
         auto st = std::make_unique<PluginState>();
         st->service = EngineService::create(
             args->argc, args->argv,
-            {static_cast<const SglangModelV2*>(model_cap.api), model_cap.context});
+            {static_cast<const SglangModelV2*>(model_cap.api), model_cap.context}, kv_prov);
         *instance = st.release();
         return 0;
     } catch (...) {
@@ -489,6 +497,7 @@ int plugin_get_cap(void* instance, const char* name, SglangCapabilityV1* out,
 }
 constexpr SglangDepV2 kDeps[]{
     {SGLANG_MODEL_CAPABILITY_V2, "^2.0.0", SGLANG_DEP_REQUIRED},
+    {SGLANG_KVCACHE_EXTERNAL_CAPABILITY, "^1.0.0", SGLANG_DEP_OPTIONAL},
 };
 constexpr SglangCapabilitySpecV1 kProvides[]{
     {SGLANG_ENGINE_CAPABILITY, SGLANG_ENGINE_VERSION},

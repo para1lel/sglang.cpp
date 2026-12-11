@@ -95,8 +95,8 @@ if qwen then
                  "serving-http"})
 elseif deepseek then
     table.join2(plugin_packages,
-                {"runtime-cuda", "tokenizer-codec", "ops-deepseek-v41", "model-deepseek-v41",
-                 "inference-engine", "serving-http"})
+                {"runtime-cuda", "tokenizer-codec", "kvcache-lmcache", "ops-deepseek-v41",
+                 "model-deepseek-v41", "inference-engine", "serving-http"})
 else
     table.join2(plugin_packages, {"serving-http"})
 end

@@ -424,6 +424,7 @@ ModelBackendInfo read_model_backend(ModelProvider prov) {
         j_int(*o, "tp_size", 1),
         j_int(*o, "pp_size", 1),
         j_int(*o, "ep_size", 1),
+        std::string(json::get_string(*o, "cache_identity").value_or("")),
     };
 }
 std::string read_model_tp_ar_json(ModelProvider prov, int tp_size) {
@@ -431,8 +432,10 @@ std::string read_model_tp_ar_json(ModelProvider prov, int tp_size) {
         return R"({"present":false})";
     return query_model_json(prov, nullptr, "tp_ar_counters");
 }
-std::string format_config_json(const EngineConfig& cfg) {
+std::string format_config_json(const EngineConfig& cfg, std::string_view lmcache_json) {
     std::ostringstream o;
+    const std::string_view lm =
+        lmcache_json.empty() ? std::string_view(cfg.lmcache_json) : lmcache_json;
     o << R"({"max_active":)" << cfg.max_active << R"(,"max_num_batched_tokens":)"
       << cfg.max_num_batched_tokens << R"(,"mtp_steps":)" << cfg.mtp_steps << R"(,"trace_batches":)"
       << (cfg.trace_batches != 0 ? "true" : "false") << R"(,"eager":)"
@@ -440,7 +443,10 @@ std::string format_config_json(const EngineConfig& cfg) {
       << R"(,"prefix_gdn_slots":)" << cfg.prefix_gdn_slots << R"(,"prefix_cache_enabled":)"
       << (cfg.prefix_cache_enabled != 0 ? "true" : "false") << R"(,"dp_size":)" << cfg.dp_size
       << R"(,"tp_size":)" << cfg.tp_size << R"(,"pp_size":)" << cfg.pp_size << R"(,"ep_size":)"
-      << cfg.ep_size << '}';
+      << cfg.ep_size;
+    if (!lm.empty())
+        o << R"(,"lmcache":)" << lm;
+    o << '}';
     return o.str();
 }
 std::string format_state_json(const EngineRuntimeState& st) {
@@ -467,6 +473,8 @@ std::string format_metrics_json(const EngineMetrics& m) {
         write_dep_json(o, *m.dep, m.dep_all_ranks_active_waves);
     else
         o << "null";
+    if (!m.lmcache_json.empty())
+        o << R"(,"lmcache":)" << m.lmcache_json;
     o << '}';
     return o.str();
 }
@@ -671,6 +679,45 @@ void DepModel::advance(std::uint64_t seq, const DepPlans& plans, int rank_count,
     mcall([&](SglangErrorV1* e) {
         return prov_.api->advance(session_, seq, &plan, dep_step_cb, &steps, e);
     });
+}
+bool DepModel::has_kv_transfer() const noexcept {
+    return session_ != nullptr && prov_.api != nullptr &&
+           prov_.api->struct_size >= sizeof(SglangModelV2) &&
+           prov_.api->kv_staging_acquire != nullptr && prov_.api->kv_staging_release != nullptr &&
+           prov_.api->kv_pages_export_async != nullptr &&
+           prov_.api->kv_pages_import_async != nullptr && prov_.api->kv_transfer_wait != nullptr;
+}
+int32_t DepModel::kv_staging_acquire(int rank, uint32_t page_count, SglangModelKvStagingV2& out,
+                                     SglangErrorV1* error) const noexcept {
+    if (!has_kv_transfer())
+        return SGLANG_MODEL_V2_INVALID;
+    return prov_.api->kv_staging_acquire(session_, rank, page_count, &out, error);
+}
+void DepModel::kv_staging_release(uint64_t handle) const noexcept {
+    if (has_kv_transfer())
+        prov_.api->kv_staging_release(session_, handle);
+}
+int32_t DepModel::kv_pages_export_async(int rank, const uint32_t* page_ids, uint32_t page_count,
+                                        uint64_t staging_handle,
+                                        SglangErrorV1* error) const noexcept {
+    if (!has_kv_transfer())
+        return SGLANG_MODEL_V2_INVALID;
+    return prov_.api->kv_pages_export_async(session_, rank, page_ids, page_count, staging_handle,
+                                            error);
+}
+int32_t DepModel::kv_pages_import_async(int rank, const uint32_t* page_ids, uint32_t page_count,
+                                        uint64_t staging_handle,
+                                        SglangErrorV1* error) const noexcept {
+    if (!has_kv_transfer())
+        return SGLANG_MODEL_V2_INVALID;
+    return prov_.api->kv_pages_import_async(session_, rank, page_ids, page_count, staging_handle,
+                                            error);
+}
+int32_t DepModel::kv_transfer_wait(uint64_t staging_handle, int64_t timeout_ns, int32_t* ready_out,
+                                   SglangErrorV1* error) const noexcept {
+    if (!has_kv_transfer())
+        return SGLANG_MODEL_V2_INVALID;
+    return prov_.api->kv_transfer_wait(session_, staging_handle, timeout_ns, ready_out, error);
 }
 namespace {
 struct MediaCtx {

@@ -166,7 +166,9 @@ Str model_info(const Tokenizer& tok) {
 Str server_info(const ServingAppOptions& a, double up, const Bsvc& svc, const Tokenizer& tok) {
     const auto& p = tok.profile();
     const auto& c = svc.config();
-    const auto dep = svc.metrics().dep;
+    const auto bm = svc.metrics();
+    const auto& dep = bm.dep;
+    const auto& lmc = bm.lmcache;
     const auto b = read_backend(tok);
     const Str pools = tok.query_json("devices");
     if (json::parse(pools, json::ParseOptions{}).array() == nullptr)
@@ -219,7 +221,8 @@ Str server_info(const ServingAppOptions& a, double up, const Bsvc& svc, const To
         J(hd, dm.page_bytes), "dep_cache_pages_per_rank", J(hd, dm.page_capacity_per_rank),
         "dep_max_target_rows_per_rank", J(hd, dm.max_target_rows_per_rank),
         "dep_max_waiting_per_rank", J(hd, dm.max_waiting_per_rank), "internal_states",
-        R(join_raw(ist)), "mtp_seed_fc", J(!hd, R(seed)));
+        R(join_raw(ist)), "mtp_seed_fc", J(!hd, R(seed)), "lmcache",
+        J(lmc.has_value(), R(lmc ? lmc->raw_json : Str{})));
 }
 bool check_req_headers(const HttpRequestView& in, const Socket& c, const NGen* ng) {
     const auto p = matchable_route_path(in.path);

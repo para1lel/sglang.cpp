@@ -112,4 +112,6 @@ cudaError_t vision_merge(const void* in, void* out, int32_t gh, int32_t gw, int3
 cudaError_t vision_gelu(void* in, int32_t n, cudaStream_t s);
 cudaError_t vision_pack(const void* in, SglangOpsDeepSeekVisionBoundsV1 bounds, int32_t mw,
                         void* out, int32_t n, cudaStream_t s);
+cudaError_t gather_kv_pages_256(const SglangOpsDeepSeekKvGatherV1* req, cudaStream_t s);
+cudaError_t scatter_kv_pages_256(const SglangOpsDeepSeekKvScatterV1* req, cudaStream_t s);
 }

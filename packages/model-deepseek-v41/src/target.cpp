@@ -537,6 +537,7 @@ TargetModel::TargetModel(const Checkpoint& ckpt, TokenizerBinding tok,
     for (auto& r : state_->ranks)
         if (r->draft)
             r->draft->set_mnnvl(&state_->mnnvl);
+    state_->kv_xfer = std::make_shared<KvTransferPool>(*state_);
 }
 void TargetModel::allocate_pages(i32 cap) {
     for (const auto& r : state_->ranks)
@@ -817,6 +818,8 @@ sz TargetModel::index_page_bytes(i32 rank) const noexcept {
 }
 sz TargetModel::device_bytes() const noexcept {
     sz b = state_->engram->device_bytes() + state_->mega_ffn->bytes();
+    if (state_->kv_xfer)
+        b += state_->kv_xfer->device_bytes();
     for (const auto& r : state_->ranks)
         b += r->device_bytes();
     return b;
@@ -826,6 +829,10 @@ std::array<cudaStream_t, kRanks> TargetModel::streams() const noexcept {
     for (sz r = 0; r < kRanks; ++r)
         out[r] = state_->ranks[r]->stream.get();
     return out;
+}
+void TargetModel::quiesce_kv_transfer() const {
+    if (state_->kv_xfer)
+        state_->kv_xfer->quiesce();
 }
 void TargetModel::synchronize() const {
     for (const auto& r : state_->ranks)

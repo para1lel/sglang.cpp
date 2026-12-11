@@ -1,4 +1,5 @@
 #pragma once
+#include "sglang/abi/kvcache.h"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -35,6 +36,10 @@ struct DepPageLease {
     std::vector<int32_t> canonical_pages;
     int published = 0;
 };
+struct DepPublishedPage {
+    int32_t page_id = -1;
+    SglangKvKeyV1 ext_key{};
+};
 struct DepCacheStats {
     int capacity = 0;
     int resident_pages = 0;
@@ -51,6 +56,7 @@ class DepPageCache {
     DepPageCache& operator=(const DepPageCache&) = delete;
     DepPageCache(DepPageCache&&) noexcept;
     DepPageCache& operator=(DepPageCache&&) noexcept;
+    void set_cache_identity(std::string_view identity);
     DepPrefix probe(std::span<const int> toks, std::string_view salt, int limit,
                     std::span<const DepMediaSpan> media) const;
     DepMediaRoot media_root(const DepPageLease& lease, int n) const;
@@ -60,9 +66,20 @@ class DepPageCache {
                               std::span<const DepMediaRoot> rts) const;
     bool acquire(DepPrefix pf, int n, DepPageLease& lease);
     bool reserve(DepPageLease& lease, int n);
+    bool reserve_for_staging(int need, int decode_headroom, std::vector<int32_t>& out_pages);
+    void free_staging_pages(std::span<const int32_t> pages);
+    void pin_chain(int id);
+    void unpin_chain(int id);
+    void compute_suffix_keys(DepPrefix base, std::span<const int> toks, std::string_view salt,
+                             int start_page, int page_count,
+                             std::vector<SglangKvKeyV1>& out_keys) const;
+    DepPrefix install_external_pages(DepPrefix base, std::span<const int> toks,
+                                     std::string_view salt, std::span<const int32_t> phys_ids,
+                                     std::vector<int32_t>& installed_chain);
     void trim(DepPageLease& lease, int n);
     void publish(DepPageLease& lease, std::span<const int> prompt, std::span<const int> output,
-                 std::string_view salt, int end, std::span<const DepMediaSpan> media);
+                 std::string_view salt, int end, std::span<const DepMediaSpan> media,
+                 std::vector<DepPublishedPage>* newly_created = nullptr);
     void publish_media(DepPageLease& lease, std::span<const int> prompt, std::string_view salt,
                        int end, std::span<const DepMediaSpan> media);
     void release(DepPageLease& lease);

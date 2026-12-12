@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
 from pathlib import Path
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 RANKS = range(4)
+PROXY_CPUS = 2
 MAX_PORT = 65535
 DEFAULT_FRACTION = 0.92
 DEFAULT_CONCURRENCY = 64
@@ -81,16 +83,44 @@ def resolve_topology(log: str, requested: str | None) -> tuple[str, int]:
     return topology, expected_dp
 
 
-def _process(log: str, name: str) -> dict[str, Any]:
+def _process(log: str, name: str, launcher: int, cpus: list[int]) -> dict[str, Any]:
     pid = int(unique_field(log, f"{name}_pid"))
     proc = Path(f"/proc/{pid}")
+    status = (proc / "status").read_text(encoding="ascii")
+    require(
+        re.search(rf"^PPid:\s+{launcher}$", status, re.MULTILINE) and os.getpgid(pid) == pid,
+        f"Unexpected {name} parent or process group",
+    )
+    allowed = set(cpus)
+    require(
+        unique_field(log, f"{name}_cpus") == ",".join(map(str, cpus))
+        and os.sched_getaffinity(pid) == allowed,
+        f"Unexpected {name} CPU allocation, expected {cpus}",
+    )
+    for task in (proc / "task").iterdir():
+        with contextlib.suppress(ProcessLookupError):
+            require(
+                os.sched_getaffinity(int(task.name)) <= allowed,
+                f"{name} thread {task.name} outside CPU allocation {cpus}",
+            )
     digest = hashlib.sha256()
     with (proc / "exe").open("rb") as executable:
         while block := executable.read(1 << 20):
             digest.update(block)
     sha = digest.hexdigest()
     require(sha == unique_field(log, f"{name}_sha256"), f"Unexpected live {name} executable")
-    return {"pid": pid, "sha256": sha}
+    return {"pid": pid, "sha256": sha, "cpus": cpus}
+
+
+def _processes(log: str, launcher: int) -> dict[str, dict[str, Any]]:
+    cpus = sorted(os.sched_getaffinity(launcher))
+    reserved = 2 * PROXY_CPUS
+    split = len(cpus) >= len(RANKS) + reserved
+    return {
+        "native": _process(log, "native", launcher, cpus[:-reserved] if split else cpus),
+        "envoy": _process(log, "envoy", launcher, cpus[-reserved:-PROXY_CPUS] if split else cpus),
+        "epp": _process(log, "epp", launcher, cpus[-PROXY_CPUS:] if split else cpus),
+    }
 
 
 def _argv(pid: int) -> list[str]:
@@ -134,7 +164,7 @@ def _picker(log: str, runtime: Path, pid: int, port: int) -> None:
     command = _argv(pid)
     require(
         command == shlex.split(unique_field(log, "epp_command"))
-        and Path(command[0]).name == "llm-d-epp-1.1.0-loopback"
+        and Path(command[0]).name == "llm-d-epp-1.1.0-loopback-trailers"
         and Path(command[0]).samefile(f"/proc/{pid}/exe"),
         "Expected the live loopback build of llm-d EPP 1.1.0",
     )
@@ -146,8 +176,13 @@ def _picker(log: str, runtime: Path, pid: int, port: int) -> None:
         "--secure-serving=true",
         f"--cert-path={runtime}",
         f"--client-ca-file={runtime}/ca.crt",
+        "--drain-timeout=1s",
     }
-    require(expected.issubset(command), "Unexpected EPP ports, configuration or mTLS settings")
+    flags = {option.partition("=")[0] for option in command[1:]}
+    require(
+        expected.issubset(command) and len(flags) == len(command) - 1,
+        "Unexpected EPP ports, configuration, drain or mTLS settings",
+    )
 
 
 def _gateway(log: str, url: str, command: list[str]) -> dict[str, Any]:
@@ -174,7 +209,8 @@ def _gateway(log: str, url: str, command: list[str]) -> dict[str, Any]:
     logs = Path(unique_field(log, "gateway_logs"))
     require(runtime.is_absolute() and (runtime / "admin.sock").is_socket(), "Missing Envoy admin")
     require(logs.is_absolute() and logs.is_dir(), "Missing gateway log directory")
-    processes = {name: _process(log, name) for name in ("native", "epp", "envoy")}
+    launcher = int(unique_field(log, "gateway_pid"))
+    processes = _processes(log, launcher)
     native = processes["native"]["pid"]
     require(
         command[command.index("--plugin-manifest") - 1 :] == _argv(native),
@@ -193,6 +229,7 @@ def _gateway(log: str, url: str, command: list[str]) -> dict[str, Any]:
     listeners.update(dict.fromkeys(range(backend, epp), native))
     _listeners(listeners, native)
     return {
+        "gateway_pid": launcher,
         "gateway_port": gateway,
         "backend_port": backend,
         "epp_port": epp,

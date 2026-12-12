@@ -14,6 +14,8 @@ _RANKS = 4
 _PREFILL_PATH = "/metrics/dep_prefill"
 _TYPE = "type.googleapis.com/envoy.extensions."
 _EXT_PROC = "envoy.filters.http.ext_proc"
+_EXT_PROC_MARKER = "x-sglang-ext-proc"
+_STREAM_STATUS = "x-sglang-stream-status"
 _DESTINATION = "x-gateway-destination-endpoint"
 _HTTP_OPTIONS = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
 
@@ -46,7 +48,7 @@ def _prefill_plugins() -> list[_Config]:
                 "attributeKey": attribute,
                 "algorithm": {
                     "type": "linear_lower_is_better",
-                    "normalization": {"fixedRange": {"min": 0, "max": 8192}},
+                    "normalization": {"fixedRange": {"min": 0, "max": 131072}},
                 },
             },
         },
@@ -109,7 +111,7 @@ def _picker(inventory: Path) -> _Config:
                     {"pluginRef": "session-affinity-filter"},
                     {"pluginRef": "concurrency-detector"},
                     {"pluginRef": "active-request-scorer", "weight": 1},
-                    {"pluginRef": "endpoint-attribute-scorer", "weight": 0.13},
+                    {"pluginRef": "endpoint-attribute-scorer", "weight": 0.03125},
                     {"pluginRef": "max-score-picker"},
                 ],
             },
@@ -122,11 +124,12 @@ def _address(port: int) -> _Config:
 
 
 def _cluster(name: str, port: int | None = None) -> _Config:
-    protocol = (
-        {"http2_protocol_options": {"connection_keepalive": {"interval": "15s", "timeout": "3s"}}}
-        if name == "epp"
-        else {"http_protocol_options": {}}
-    )
+    if name == "epp":
+        keepalive = {"interval": "15s", "timeout": "3s"}
+        protocol = {"http2_protocol_options": {"connection_keepalive": keepalive}}
+    else:
+        options = {"enable_trailers": True} if name == "inference" else {}
+        protocol = {"http_protocol_options": options}
     cluster: _Config = {
         "name": name,
         "connect_timeout": "2s",
@@ -179,13 +182,13 @@ def _tls(runtime: Path) -> _Config:
     }
 
 
-def _processing_mode(response: str) -> _Config:
+def _processing_mode() -> _Config:
     return {
         "request_header_mode": "SEND",
         "request_body_mode": "FULL_DUPLEX_STREAMED",
         "request_trailer_mode": "SEND",
         "response_header_mode": "SEND",
-        "response_body_mode": response,
+        "response_body_mode": "NONE",
         "response_trailer_mode": "SEND",
     }
 
@@ -199,6 +202,7 @@ def _processor() -> _Config:
         "content-length",
         "x-request-id",
         "x-correlation-id",
+        _STREAM_STATUS,
     )
     return {
         "name": _EXT_PROC,
@@ -209,7 +213,8 @@ def _processor() -> _Config:
             "status_on_error": {"code": 503},
             "forward_rules": {"allowed_headers": {"patterns": [{"exact": h} for h in headers]}},
             "metadata_options": {"receiving_namespaces": {"untyped": ["envoy.lb"]}},
-            "processing_mode": _processing_mode("FULL_DUPLEX_STREAMED"),
+            "processing_mode": _processing_mode(),
+            "message_timeout": "5s",
             "allow_content_length_header": True,
         },
     }
@@ -226,30 +231,41 @@ def _strip_internal_headers() -> _Config:
                 *({"remove_on_match": {"key_matcher": {"prefix": f"x-{p}"}}} for p in prefixes),
                 {"remove": "x-prefiller-host-port"},
                 {"remove": "x-encoder-hosts-ports"},
+                {"remove": _EXT_PROC_MARKER},
+                {"remove": _STREAM_STATUS},
             ],
         },
     }
 
 
-def _route(name: str, method: str, pattern: str) -> _Config:
+def _route(name: str, method: str = "", pattern: str = "/") -> _Config:
     control = name == "control"
     route: _Config = {
         "name": name,
-        "match": {
-            "safe_regex": {"regex": pattern},
-            "headers": [{"name": ":method", "string_match": {"safe_regex": {"regex": method}}}],
-        },
         "route": {"cluster": "control" if control else "inference", "timeout": "0s"},
     }
-    if name != "inference":
-        mode = (
-            {"disabled": True}
-            if control
-            else {"overrides": {"processing_mode": _processing_mode("NONE")}}
-        )
-        route["typed_per_filter_config"] = {
-            _EXT_PROC: {"@type": f"{_TYPE}filters.http.ext_proc.v3.ExtProcPerRoute", **mode},
+    if method:
+        route["match"] = {
+            "safe_regex": {"regex": pattern},
+            "headers": [{"name": ":method", "string_match": {"safe_regex": {"regex": method}}}],
         }
+    else:
+        route["match"] = {"prefix": pattern}
+    if control:
+        route["typed_per_filter_config"] = {
+            _EXT_PROC: {
+                "@type": f"{_TYPE}filters.http.ext_proc.v3.ExtProcPerRoute",
+                "disabled": True,
+            },
+        }
+    else:
+        route["request_headers_to_add"] = [
+            {
+                "header": {"key": _EXT_PROC_MARKER, "value": "trailers"},
+                "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+            },
+        ]
+        route["response_headers_to_remove"] = ["trailer"]
     return route
 
 
@@ -258,9 +274,35 @@ def _ollama_path(path: str) -> str:
     return re.escape(prefix) + (".*" if template else "/*")
 
 
+def _ollama_control(path: str) -> str:
+    if path == "/":
+        return "/+"
+    converters = {
+        "str": "[^/]+",
+        "path": ".*",
+        "int": "[0-9]+",
+        "float": r"[0-9]+(?:\.[0-9]+)?",
+        "uuid": "[0-9a-fA-F]{8}(?:-?[0-9a-fA-F]{4}){3}-?[0-9a-fA-F]{12}",
+    }
+    parameter = r"\{[a-zA-Z_][a-zA-Z0-9_]*(?::([a-zA-Z_][a-zA-Z0-9_]*))?\}"
+    parts = []
+    start = 0
+    for match in re.finditer(parameter, path):
+        parts.append(re.escape(path[start : match.start()]))
+        parts.append(converters[match[1] or "str"])
+        start = match.end()
+    parts.append(re.escape(path[start:]))
+    if not path.endswith("/"):
+        parts.append("/*")
+    return "".join(parts)
+
+
 def _routes() -> list[_Config]:
     chat = os.environ.get("SGLANG_OLLAMA_CHAT_ROUTE", "/api/chat")
     generate = os.environ.get("SGLANG_OLLAMA_GENERATE_ROUTE", "/api/generate")
+    root = os.environ.get("SGLANG_OLLAMA_ROOT_ROUTE", "/")
+    tags = os.environ.get("SGLANG_OLLAMA_TAGS_ROUTE", "/api/tags")
+    show = os.environ.get("SGLANG_OLLAMA_SHOW_ROUTE", "/api/show")
     routes = [
         _route("control", "GET", "/(?:ready|health|_runtime)"),
         _route("control", "POST", "/_runtime/(?:reload|plug|unplug)"),
@@ -285,18 +327,15 @@ def _routes() -> list[_Config]:
         _route("control", "POST", "/(?:start_profile|stop_profile|reset_prefix_cache)/*"),
         _route("control", "POST", "/v1/messages/count_tokens/*"),
     ]
-    if os.environ.get("SGLANG_OLLAMA_ROOT_ROUTE", "/") == "/":
-        routes.append(_route("control", "GET|HEAD", "/+"))
-    if os.environ.get("SGLANG_OLLAMA_TAGS_ROUTE", "/api/tags") == "/api/tags":
-        routes.append(_route("control", "GET", "/api/tags/*"))
-    if os.environ.get("SGLANG_OLLAMA_SHOW_ROUTE", "/api/show") == "/api/show":
-        routes.append(_route("control", "POST", "/api/show/*"))
-    routes.append(
-        {
-            "name": "inference",
-            "match": {"prefix": "/"},
-            "route": {"cluster": "inference", "timeout": "0s"},
-        }
+    if root != "/" or tags != "/api/tags":
+        routes.append(_route("inference", "GET", "/(?:health_generate/*|.*%[0-9a-fA-F]{2}.*)"))
+    routes.extend(
+        [
+            _route("control", "GET|HEAD", _ollama_control(root)),
+            _route("control", "GET", _ollama_control(tags)),
+            _route("control", "POST", _ollama_control(show)),
+            _route("inference"),
+        ],
     )
     return routes
 

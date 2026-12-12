@@ -16,15 +16,15 @@ from contextlib import ExitStack, closing, suppress
 from ctypes import CDLL, get_errno
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from llmd_config import write_configs
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from types import FrameType
+    from collections.abc import Callable, Container, Iterator
+    from types import FrameType, TracebackType
 
 LOOPBACK = "127.0.0.1"
 RANKS = 4
@@ -32,8 +32,9 @@ EPP_OFFSET = RANKS + 1
 HEALTH_OFFSET = EPP_OFFSET + 1
 METRICS_OFFSET = HEALTH_OFFSET + 1
 MAX_PORT = 65535 - METRICS_OFFSET
-EPP = "llm-d-epp-1.1.0-loopback"
+EPP = "llm-d-epp-1.1.0-loopback-trailers"
 ENVOY = "envoy-1.40.2"
+PROXY_CPUS = 2
 DRAIN_SECONDS = 30
 LIBC = CDLL(None, use_errno=True)
 
@@ -130,6 +131,7 @@ def epp_command(host: Path, runtime: Path, port: int) -> list[str]:
         f"--cert-path={runtime}",
         f"--client-ca-file={runtime}/ca.crt",
         "--enable-cert-reload=false",
+        "--drain-timeout=1s",
         "--max-request-body-size=64MiB",
         "--request-body-memory-limit=512MiB",
         "--plugin-state-staleness-threshold=2h",
@@ -148,7 +150,7 @@ def envoy_command(host: Path, runtime: Path) -> list[str]:
         str(runtime / "envoy.yaml"),
         "--disable-hot-restart",
         "--concurrency",
-        "2",
+        str(PROXY_CPUS),
         "--drain-strategy",
         "immediate",
         "--drain-time-s",
@@ -172,43 +174,72 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def _role_cpus() -> dict[str, str]:
+    cpus = [str(cpu) for cpu in sorted(os.sched_getaffinity(0))]
+    reserved = 2 * PROXY_CPUS
+    if len(cpus) < RANKS + reserved:
+        return dict.fromkeys(("native", "envoy", "epp"), ",".join(cpus))
+    return {
+        "native": ",".join(cpus[:-reserved]),
+        "envoy": ",".join(cpus[-reserved:-PROXY_CPUS]),
+        "epp": ",".join(cpus[-PROXY_CPUS:]),
+    }
+
+
+def _listeners(ports: Container[int]) -> Iterator[tuple[int, str, str]]:
+    for family in ("tcp", "tcp6"):
+        with Path(f"/proc/net/{family}").open(encoding="ascii") as rows:
+            next(rows)
+            for row in rows:
+                fields = row.split()
+                if fields[3] == "0A":
+                    address, hex_port = fields[1].split(":")
+                    number = int(hex_port, 16)
+                    if number in ports:
+                        yield number, address, fields[9]
+
+
 def check_ports(port: int) -> None:
     if not 1 <= port <= MAX_PORT:
         raise ValueError(f"Expected a gateway port in 1..{MAX_PORT}")
-    for number in range(port, port + METRICS_OFFSET + 1):
-        with socket.socket() as probe:
+    ports = range(port, port + METRICS_OFFSET + 1)
+    for number, _, _ in _listeners(ports):
+        raise OSError(f"Conflicting listener on port {number}")
+    with ExitStack() as probes:
+        for number in ports:
+            probe = probes.enter_context(socket.socket())
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((LOOPBACK, number))
+                probe.listen()
             except OSError as error:
-                raise OSError(f"Cannot bind {LOOPBACK}:{number}: {error}") from error
+                raise OSError(f"Cannot listen on {LOOPBACK}:{number}: {error}") from error
+
+
+def _verify_sockets(pid: int, sockets: set[str]) -> None:
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        with suppress(FileNotFoundError):
+            sockets.discard(str(fd.readlink()))
+        if not sockets:
+            return
+    raise RuntimeError(f"PID {pid} does not own listening sockets {sockets}")
+
+
+def _owns_ports(owners: dict[int, int]) -> bool:
+    listening = set()
+    sockets: dict[int, set[str]] = {}
+    for number, address, inode in _listeners(owners):
+        if number in listening or address != "0100007F":
+            raise RuntimeError(f"Conflicting listener on port {number}")
+        listening.add(number)
+        sockets.setdefault(owners[number], set()).add(f"socket:[{inode}]")
+    for pid, expected in sockets.items():
+        _verify_sockets(pid, expected)
+    return listening == owners.keys()
 
 
 def owns_listeners(pid: int, ports: set[int]) -> bool:
-    process = Path(f"/proc/{pid}")
-    listening: dict[int, str] = {}
-    with (process / "net/tcp").open(encoding="ascii") as rows:
-        next(rows)
-        for row in rows:
-            fields = row.split()
-            if fields[3] != "0A":
-                continue
-            address, hex_port = fields[1].split(":")
-            number = int(hex_port, 16)
-            if number not in ports:
-                continue
-            if number in listening or address != "0100007F":
-                raise RuntimeError(f"Conflicting listener on port {number}")
-            listening[number] = f"socket:[{fields[9]}]"
-    if not listening:
-        return False
-    sockets = set()
-    for fd in (process / "fd").iterdir():
-        with suppress(FileNotFoundError):
-            sockets.add(str(fd.readlink()))
-    if not sockets.issuperset(listening.values()):
-        raise RuntimeError(f"PID {pid} does not own listeners {listening}")
-    return listening.keys() == ports
+    return _owns_ports(dict.fromkeys(ports, pid))
 
 
 def verify_picker(runtime: Path, port: int) -> None:
@@ -300,6 +331,7 @@ class Gateway:
     runtime: Path
     logs: Path
     stack: ExitStack
+    cpus: dict[str, str] = field(default_factory=_role_cpus, init=False)
     poller: select.poll = field(default_factory=select.poll)
     watched: dict[int, tuple[str, int]] = field(default_factory=dict)
     stopping: int = 0
@@ -342,9 +374,14 @@ class Gateway:
         self.monitor()
         if self.stopping:
             raise SystemExit(128 + self.stopping)
+        cpus = self.cpus[name]
+        print(f"{name}_cpus={cpus}")
+        task = ["/usr/bin/taskset", "--cpu-list", cpus, *command]
         actions = []
         environment = os.environ
-        if log is not None:
+        if log is None:
+            print(f"server={shlex.join(task)}")
+        else:
             print(f"{name}_command={shlex.join(command)}")
             environment = gateway_environment(self.runtime)
             flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL
@@ -356,7 +393,7 @@ class Gateway:
         wrapper = ["/usr/bin/setsid", "/usr/bin/setpriv", "--pdeathsig", death_signal, "--"]
         pid = os.posix_spawn(
             wrapper[0],
-            [*wrapper, *command],
+            [*wrapper, *task],
             environment,
             file_actions=actions,
             setsigdef=(signal.SIGPIPE, signal.SIGINT, signal.SIGTERM, signal.SIGHUP),
@@ -365,33 +402,57 @@ class Gateway:
         self.watch(name, pid)
         return pid
 
-    def start_picker(self) -> None:
+    def start_picker(self) -> dict[int, int]:
         command = epp_command(self.host, self.runtime, self.port)
         pid = self.start("epp", command, "epp.log")
-        ports = set(range(self.port + EPP_OFFSET, self.port + METRICS_OFFSET + 1))
-        self.wait_for("EPP listeners", lambda: owns_listeners(pid, ports))
+        owners = dict.fromkeys(range(self.port + EPP_OFFSET, self.port + METRICS_OFFSET + 1), pid)
+        self.wait_for("EPP listeners", lambda: _owns_ports(owners))
         check_inventory(self.logs, self.port)
         verify_picker(self.runtime, self.port + EPP_OFFSET)
+        return owners
 
     def snapshot(self, phase: str) -> None:
-        self.monitor()
-        (self.logs / f"epp.{phase}.prom").write_bytes(epp_snapshot(self.port, "/metrics"))
-        stats = admin(self.runtime, "/stats?format=json")
-        (self.logs / f"envoy.{phase}.json").write_bytes(stats)
+        failures: list[str] = []
+
+        def save(name: str, fetch: Callable[[], bytes]) -> None:
+            try:
+                (self.logs / name).write_bytes(fetch())
+            except (HTTPException, OSError, RuntimeError, ValueError) as error:
+                failures.append(f"{name}: {error}")
+
+        save(f"epp.{phase}.prom", lambda: epp_snapshot(self.port, "/metrics"))
+        save(f"envoy.{phase}.json", lambda: admin(self.runtime, "/stats?format=json"))
+        if failures:
+            raise RuntimeError("Gateway snapshot failed: " + "; ".join(failures))
+
+    def _final_snapshot(
+        self,
+        _exc_type: type[BaseException] | None,
+        error: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        try:
+            self.snapshot("final")
+        except RuntimeError as snapshot_error:
+            if error is None:
+                raise
+            print(snapshot_error, file=sys.stderr)
 
     def drain(self) -> None:
         admin(self.runtime, "/drain_listeners", "POST")
         deadline = time.monotonic() + DRAIN_SECONDS
-        while time.monotonic() < deadline:
+        while True:
             stats = admin(self.runtime, "/stats?filter=http.gateway.downstream_rq_active")
             if stats.strip() == b"http.gateway.downstream_rq_active: 0":
                 return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Envoy drain timed out: {stats!r}")
             self.monitor(100)
-        raise TimeoutError(f"Envoy drain timed out: {stats!r}")
 
     def serve(self, command: list[str]) -> int:
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(signum, self.handle_signal)
+        print(f"gateway_pid={os.getpid()}")
         print(f"gateway_runtime={self.runtime}\ngateway_logs={self.logs}")
         print(f"gateway_port={self.port}\nbackend_port={self.port + 1}")
         print(f"epp_port={self.port + EPP_OFFSET}")
@@ -408,11 +469,13 @@ class Gateway:
         write_configs(self.runtime, self.port, self.logs)
         for path in sorted(self.runtime.glob("*.yaml")):
             print(f"{path.stem}_config_sha256={sha256(path)}")
-        self.start_picker()
+        owners = self.start_picker()
+        owners.update(dict.fromkeys(ports, native))
         argv = envoy_command(self.host, self.runtime)
-        envoy = self.start("envoy", argv, "envoy.log")
-        self.wait_for("Envoy listener", lambda: owns_listeners(envoy, {self.port}))
+        owners[self.port] = self.start("envoy", argv, "envoy.log")
+        self.wait_for("gateway listeners", lambda: _owns_ports(owners))
         self.wait_for("Envoy admin readiness", lambda: _envoy_ready(self.runtime))
+        self.stack.push(self._final_snapshot)
         for name in ("tls.key", "client.key"):
             (self.runtime / name).unlink()
         self.wait_for("gateway readiness", lambda: ready(self.port))
@@ -429,7 +492,6 @@ class Gateway:
                 os.kill(native, signal.SIGHUP)
             self.monitor(500)
         self.drain()
-        self.snapshot("final")
         return 128 + self.stopping
 
 

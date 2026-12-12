@@ -3,8 +3,8 @@ set -euo pipefail
 
 root=${SGLANG_HOST_ROOT:-/data1/shared/dongwu.chen}
 proxy=http://127.0.0.1:7890
-epp=llm-d-epp-1.1.0-loopback
-epp_sha256=e2fdedf1bcc32f9b7dce3a9533c6437711e625edc0f476e87bd5c6e34f1871b6
+epp=llm-d-epp-1.1.0-loopback-trailers
+epp_sha256=df915ab1c84ba416be2bdf8ae2c8d9fe4fce6a5aa201a424f68a02e21e7dadf0
 envoy=envoy-1.40.2
 envoy_sha256=1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc
 
@@ -44,11 +44,65 @@ fcd21cc61ddc9d9ddc0ab1a718d4712440a13fc22ddb8477aec4016aea495be9  go.mod
 SUMS
 }
 
-loopback_overlay() {
+response_overlay() {
+    cat > ../completion.go <<'GO'
+			if v.ResponseHeaders.GetEndOfStream() {
+				code := reqCtx.Response.Headers[reqcommon.PseudoHeaderStatus]
+				informational := len(code) == 3 && code[0] == '1'
+				if !headRequest && !informational && code != "204" && code != "304" {
+					err = status.Error(codes.InvalidArgument, "missing completion trailer")
+					return err
+				}
+				s.finishResponse(ctx, reqCtx, nil, true, false, span)
+			}
+
+		case *extProcPb.ProcessingRequest_ResponseBody:
+			err = status.Error(codes.InvalidArgument, "unexpected response body")
+			return err
+		case *extProcPb.ProcessingRequest_ResponseTrailers:
+			const marker = "x-sglang-stream-status"
+			present := false
+			for _, header := range v.ResponseTrailers.GetTrailers().GetHeaders() {
+				if !strings.EqualFold(header.Key, marker) {
+					continue
+				}
+				if present || envoy.GetHeaderValue(header) != "complete" {
+					err = status.Error(codes.InvalidArgument, "invalid completion trailer")
+					return err
+				}
+				present = true
+			}
+			if !present || reqCtx.requestState != headerResponseResponseComplete {
+				err = status.Error(codes.InvalidArgument, "expected one completion trailer")
+				return err
+			}
+GO
+    sed -f - pkg/epp/handlers/server.go > ../server.go <<'SED'
+s/var respBody \[\]byte/var headRequest bool/
+/headersReceived = true/a\
+			headRequest = envoy.ExtractHeaderValue(v, ":method") == "HEAD"
+/case .*ProcessingRequest_ResponseBody:/r ../completion.go
+/case .*ProcessingRequest_ResponseBody:/,/case .*ProcessingRequest_ResponseTrailers:/d
+/reqCtx.modelServerStreaming, false, span)/i\
+			s.finishResponse(ctx, reqCtx, nil, true, false, span)\
+			reqCtx.respTrailerResp = &extProcPb.ProcessingResponse{
+/reqCtx.modelServerStreaming, false, span)/,/reqCtx.respTrailerResp =/d
+/ResponseTrailers: &extProcPb.TrailersResponse{},/c\
+					ResponseTrailers: &extProcPb.TrailersResponse{\
+						HeaderMutation: &extProcPb.HeaderMutation{\
+							RemoveHeaders: []string{marker},\
+						},\
+					},
+SED
+}
+
+prepare_overlay() {
     sha256sum --check <<'SUMS'
 9279ccbf52fee458e3acc2836064895f53c8802eec5542593f62be9946e358ab  internal/runnable/grpc.go
 a913a9740f16c1dbde6a3480ad59fe04b268acc9fe751415a55fddd3cde4a8dc  cmd/epp/runner/runner.go
+9e900a714bd50d684e15a3db944832ccedc6e7fe7e9ec02a8f1c7e3990fc1e35  pkg/epp/handlers/server.go
 SUMS
+    response_overlay
     sed 's/fmt.Sprintf(":%d", port)/fmt.Sprintf("127.0.0.1:%d", port)/' \
         internal/runnable/grpc.go > ../grpc.go
     sed 's/Addr: fmt.Sprintf(":%d", port)/Addr: fmt.Sprintf("127.0.0.1:%d", port)/' \
@@ -56,9 +110,14 @@ SUMS
     sha256sum --check <<'SUMS'
 7bbe87deae50edc2a696fada8a71cc5315a167eb3d1372c470ce2de78f214c39  ../grpc.go
 9b0fd980c6a4b648b6de026c65d44512b6b05bc46584d9779705653852092173  ../runner.go
+3dc79abf5ade87f97a154be9ec6c2726bbfd146f25f2d7c5aa845670e6e72710  ../server.go
 SUMS
     cat > ../overlay.json <<'JSON'
-{"Replace":{"internal/runnable/grpc.go":"../grpc.go","cmd/epp/runner/runner.go":"../runner.go"}}
+{"Replace":{
+    "internal/runnable/grpc.go":"../grpc.go",
+    "cmd/epp/runner/runner.go":"../runner.go",
+    "pkg/epp/handlers/server.go":"../server.go"
+}}
 JSON
 }
 
@@ -79,12 +138,12 @@ SUMS
     cd "llm-d-router-$commit"
     verify_modules
     chmod a-w go.mod go.sum
-    loopback_overlay
+    prepare_overlay
     "${go[@]}" GOPROXY=https://proxy.golang.org HTTPS_PROXY="$proxy" go mod download
     verify_modules
     "${go[@]}" GOPROXY=off go mod verify
     version=github.com/llm-d/llm-d-router/version
-    ldflags="-s -w -X $version.CommitSHA=$commit -X $version.BuildRef=v1.1.0-loopback"
+    ldflags="-s -w -X $version.CommitSHA=$commit -X $version.BuildRef=v${epp#llm-d-epp-}"
     "${go[@]}" GOPROXY=off go build -mod=readonly -trimpath -buildvcs=false \
         -overlay ../overlay.json -ldflags "$ldflags" -o "../runtime/bin/$epp" cmd/epp/main.go
     verify_modules

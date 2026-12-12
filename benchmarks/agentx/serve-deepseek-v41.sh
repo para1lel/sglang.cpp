@@ -108,18 +108,19 @@ serve_native() {
     if [[ $topology == dep4 ]]; then
         port=$((port + 1))
     fi
-    local -a command=(taskset --cpu-list "$server_cpus" env
+    local -a command=(env
         CUDA_VISIBLE_DEVICES="$ordered_uuids" CUDA_DEVICE_ORDER=PCI_BUS_ID
         "$server" --plugin-manifest "$manifest" --checkpoint "$deepseek_checkpoint"
         --device 0 --port "$port" --tp "$tp_size" --dp "$dp_size" --ep "$ep_size"
         --dep-mtp-steps 5 --max-active "$max_active" --dep-max-active "$dep_max_active"
         --dep-max-target-rows 32768 --dep-prefix-rewind 140
         --dep-max-waiting "$dep_max_waiting" "${memory_override[@]}" "$@")
-    record_command server "${command[@]}"
     if [[ $topology == dep4 ]]; then
         exec taskset --cpu-list "$server_cpus" "$deepseek_host/.pixi/envs/default/bin/python" \
             -EBsu "$here/llmd_gateway.py" "$native_port" "$deepseek_host" "${command[@]}"
     fi
+    command=(taskset --cpu-list "$server_cpus" "${command[@]}")
+    record_command server "${command[@]}"
     exec "${command[@]}"
 }
 
@@ -273,6 +274,7 @@ set_native_port() {
 }
 
 parse_native_args() {
+    local engram_bool='^(true|false|1|0|on|off)$'
     native_port= server= manifest=
     native_extra=()
     if [[ ${1:-} =~ ^[0-9]+$ ]]; then
@@ -290,11 +292,12 @@ parse_native_args() {
             --engram-host-offload|--engram-host-offload=*)
                 local option=$1
                 shift
-                if [[ $option == --engram-host-offload && $# -gt 0 && $1 != --* ]]; then
+                if [[ $option == *=* ]]; then
+                    [[ ${option#*=} =~ $engram_bool ]] || usage
+                elif [[ ${1:-} =~ $engram_bool ]]; then
                     option+="=$1"
                     shift
                 fi
-                [[ $option =~ ^--engram-host-offload(=(true|false|1|0|on|off))?$ ]] || usage
                 native_extra+=("$option")
                 ;;
             --topology) [[ $# -ge 2 ]] || usage; requested_topology=$2; shift 2 ;;

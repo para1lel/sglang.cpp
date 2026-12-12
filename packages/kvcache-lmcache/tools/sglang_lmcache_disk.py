@@ -18,7 +18,7 @@ from lmcache.lmcache_fs import LMCacheFSClient
 from lmcache.v1.distributed.key_codec import encode_fs_filename, encode_storage_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Generator
 
     from lmcache.v1.distributed.api import ObjectKey
 
@@ -26,6 +26,8 @@ LOGGER = logging.getLogger(__name__)
 _ALIGNMENT = 4096
 _USE_ODIRECT = True
 _DELETE_BATCH = 256
+_MAX_DISK_SLOTS = 262144
+_COMPLETION_TIMEOUT_MS = 30000
 
 
 def _open_directory(path: str, resources: contextlib.ExitStack) -> int:
@@ -55,14 +57,66 @@ def _absent(path: Path) -> bool:
     return False
 
 
+class _DiskLane:
+    def __init__(
+        self,
+        path: Path,
+        workers: int,
+        resources: contextlib.ExitStack,
+        on_fatal: Callable[[], None],
+    ) -> None:
+        self.lock = threading.Lock()
+        self._on_fatal = on_fatal
+        self.client = LMCacheFSClient(str(path), num_workers=workers, use_odirect=_USE_ODIRECT)
+        resources.callback(self.client.close)
+        self._poller = select.poll()
+        self._poller.register(self.client.event_fd(), select.POLLIN)
+
+    def submit(
+        self,
+        submit: Callable[..., int],
+        keys: list[ObjectKey],
+        views: list[memoryview] | None = None,
+    ) -> tuple[bool, list[bool] | None]:
+        names = [encode_storage_key(key) for key in keys]
+        completed = False
+        try:
+            ticket = submit(names) if views is None else submit(names, views)
+            events = self._poller.poll(_COMPLETION_TIMEOUT_MS)
+            if not events:
+                raise TimeoutError("Missing LMCache disk completion")
+            if events[0][1] != select.POLLIN:
+                raise OSError("Lost LMCache disk completion descriptor")
+            results = self.client.drain_completions()
+            if len(results) != 1 or results[0][0] != ticket:
+                raise RuntimeError("Mismatched LMCache disk completion")
+            _, ok, error, bits = results[0]
+            completed = True
+            if not ok:
+                LOGGER.error("LMCache disk batch failed: %s", error)
+            return ok, bits
+        finally:
+            if not completed:
+                self._on_fatal()
+
+
 class DiskTier:
-    def __init__(self, disk_dir: str, capacity_bytes: int, slot_bytes: int) -> None:
+    def __init__(
+        self,
+        disk_dir: str,
+        capacity_bytes: int,
+        slot_bytes: int,
+        *,
+        on_fatal: Callable[[], None] | None = None,
+    ) -> None:
         if slot_bytes <= 0 or slot_bytes % _ALIGNMENT or capacity_bytes < slot_bytes:
             raise ValueError("Expected at least one aligned LMCache disk slot")
         self._capacity = capacity_bytes // slot_bytes
+        if self._capacity > _MAX_DISK_SLOTS:
+            raise ValueError("LMCache disk capacity exceeds the flat directory limit")
         self._slot_bytes = slot_bytes
         self._buffer_type = ctypes.c_ubyte * slot_bytes
-        self._io = threading.Lock()
+        self._on_fatal = on_fatal
         self._lock = threading.Lock()
         self._entries: OrderedDict[ObjectKey, int] = OrderedDict()
         self._pins: Counter[ObjectKey] = Counter()
@@ -76,27 +130,29 @@ class DiskTier:
         self._evicted_pages = 0
         self._delete_errors = 0
         self._closed = False
+        self._clearing = False
         with contextlib.ExitStack() as setup:
             fd = _open_directory(disk_dir, setup)
             self._path = Path(f"/proc/self/fd/{fd}")
-            self._client = LMCacheFSClient(str(self._path), num_workers=4, use_odirect=_USE_ODIRECT)
-            setup.callback(self._client.close)
-            self._poller = select.poll()
-            self._poller.register(self._client.event_fd(), select.POLLIN)
+            self._writer = _DiskLane(self._path, 4, setup, self._fail)
+            self._reader = _DiskLane(self._path, 1, setup, self._fail)
             self._resources = setup.pop_all()
 
     def present(self, key: ObjectKey) -> bool | None:
         with self._lock:
-            if self._closed or key in self._busy:
+            if self._closed or self._clearing or key in self._busy:
                 return None
             return key in self._entries
 
     def pin(self, keys: list[ObjectKey]) -> bool | None:
         with self._lock:
-            if self._closed or not self._busy.isdisjoint(keys):
+            if self._closed or self._clearing:
                 return None
-            if not all(key in self._entries for key in keys):
-                return False
+            for key in keys:
+                if key in self._busy:
+                    return None
+                if key not in self._entries:
+                    return False
             self._pins.update(keys)
             return True
 
@@ -119,7 +175,7 @@ class DiskTier:
             return {
                 "l2_adapter_count": int(not self._closed),
                 "l2_backend": "fs_native",
-                "l2_client": type(self._client).__name__,
+                "l2_client": type(self._writer.client).__name__,
                 "l2_use_odirect": _USE_ODIRECT,
                 "l2_capacity_bytes": self._capacity * self._slot_bytes,
                 "l2_used_bytes": (len(self._entries) + len(self._quarantine)) * self._slot_bytes,
@@ -140,36 +196,28 @@ class DiskTier:
             raise ValueError("Unaligned LMCache disk buffer")
         return [memoryview(self._buffer_type.from_address(address)) for address in addresses]
 
-    def _check_open(self) -> None:
-        if self._closed:
-            raise RuntimeError("LMCache disk client is closed")
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
-    def _submit(
-        self,
-        submit: Callable[..., int],
-        keys: list[ObjectKey],
-        views: list[memoryview] | None = None,
-    ) -> tuple[bool, list[bool] | None]:
-        names = [encode_storage_key(key) for key in keys]
-        completed = False
+    def _fail(self) -> None:
+        with self._lock:
+            self._closed = True
+            notify, self._on_fatal = self._on_fatal, None
+        if notify is not None:
+            notify()
+
+    @contextlib.contextmanager
+    def _operation(self, lane: _DiskLane) -> Generator[None, None, None]:
         try:
-            ticket = submit(names) if views is None else submit(names, views)
-            while True:
-                if not self._poller.poll()[0][1] & select.POLLIN:
-                    raise OSError("Lost LMCache disk completion descriptor")
-                results = self._client.drain_completions()
-                if results:
-                    break
-            if len(results) != 1 or results[0][0] != ticket:
-                raise RuntimeError("Mismatched LMCache disk completion")
-            _, ok, error, bits = results[0]
-            completed = True
-            if not ok:
-                LOGGER.error("LMCache disk batch failed: %s", error)
-            return ok, bits
+            with lane.lock:
+                if self.closed:
+                    raise RuntimeError("LMCache disk client is closed")
+                yield
         finally:
-            if not completed:
-                self._shutdown()
+            if self.closed:
+                self.close()
 
     def _remove_temporary(self, key: ObjectKey) -> bool:
         try:
@@ -179,28 +227,30 @@ class DiskTier:
             return False
         return True
 
-    def _delete_batch(self, keys: list[ObjectKey]) -> list[bool]:
-        _, bits = self._submit(self._client.submit_batch_delete, keys)
+    @staticmethod
+    def _delete_batch(lane: _DiskLane, keys: list[ObjectKey]) -> tuple[bool, list[bool]]:
+        ok, bits = lane.submit(lane.client.submit_batch_delete, keys)
         if bits is None or len(bits) != len(keys):
-            return [False] * len(keys)
-        return bits
+            return False, [False] * len(keys)
+        return ok, bits
 
-    def _discard(self, keys: Iterable[ObjectKey], *, partial: bool = False) -> None:
-        remaining = iter(keys)
-        while batch := list(islice(remaining, _DELETE_BATCH)):
-            deleted = self._delete_batch(batch)
-            failed = {key for key, gone in zip(batch, deleted, strict=True) if not gone}
-            if partial:
-                failed.update(key for key in batch if not self._remove_temporary(key))
-            with self._lock:
-                self._quarantine.difference_update(batch)
-                self._quarantine.update(failed)
-                self._delete_errors += len(failed)
+    def _discard(self, lane: _DiskLane, keys: list[ObjectKey], *, partial: bool = False) -> bool:
+        ok, deleted = self._delete_batch(lane, keys)
+        failed = {key for key, gone in zip(keys, deleted, strict=True) if not gone}
+        if partial:
+            failed.update(key for key in keys if not self._remove_temporary(key))
+        with self._lock:
+            self._quarantine.difference_update(keys)
+            self._quarantine.update(failed)
+            self._delete_errors += len(failed)
+        return ok and not failed
 
     def _reclaim(self) -> None:
         with self._lock:
-            retry = list(self._quarantine)
-        self._discard(retry, partial=True)
+            retry = [key for key in self._quarantine if key not in self._pins]
+        remaining = iter(retry)
+        while batch := list(islice(remaining, _DELETE_BATCH)):
+            self._discard(self._writer, batch, partial=True)
 
     def _evict(self, incoming: int) -> bool:
         with self._lock:
@@ -212,17 +262,22 @@ class DiskTier:
             if len(victims) < count:
                 return False
             self._busy.update(victims)
-        deleted = self._delete_batch(victims)
+        return self._delete_entries(victims, evicting=True)
+
+    def _delete_entries(self, keys: list[ObjectKey], *, evicting: bool) -> bool:
+        ok, deleted = self._delete_batch(self._writer, keys)
         with self._lock:
-            for key, gone in zip(victims, deleted, strict=True):
+            for key, gone in zip(keys, deleted, strict=True):
                 if gone:
                     del self._entries[key]
                     self._removed.append(key)
-                    self._evicted_pages += 1
+                    if evicting:
+                        self._evicted_pages += 1
                 else:
                     self._delete_errors += 1
-            self._busy.difference_update(victims)
-        return all(deleted)
+            if evicting:
+                self._busy.difference_update(keys)
+        return ok and all(deleted)
 
     def _fresh(self, keys: list[ObjectKey]) -> bool:
         with self._lock:
@@ -235,10 +290,9 @@ class DiskTier:
         return True
 
     def store(self, keys: list[ObjectKey], addresses: list[int]) -> bool:
-        if not keys:
-            return True
-        with self._io:
-            self._check_open()
+        with self._operation(self._writer):
+            if not keys:
+                return True
             views = self._buffers(keys, addresses)
             with self._lock:
                 if len(keys) > self._capacity:
@@ -257,9 +311,9 @@ class DiskTier:
                 if not self._evict(len(keys)):
                     return False
                 checksums = [crc32(view) for view in views]
-                ok, _ = self._submit(self._client.submit_batch_set, keys, views)
+                ok, _ = self._writer.submit(self._writer.client.submit_batch_set, keys, views)
                 if not ok:
-                    self._discard(keys, partial=True)
+                    self._discard(self._writer, keys, partial=True)
                 with self._lock:
                     if ok:
                         self._entries.update(zip(keys, checksums, strict=True))
@@ -287,8 +341,8 @@ class DiskTier:
         positions = [i for i, key in enumerate(keys) if self._readable(key)]
         valid = [False] * len(keys)
         if positions:
-            ok, bits = self._submit(
-                self._client.submit_batch_get,
+            ok, bits = self._reader.submit(
+                self._reader.client.submit_batch_get,
                 [keys[i] for i in positions],
                 [views[i] for i in positions],
             )
@@ -300,8 +354,7 @@ class DiskTier:
     def read(self, keys: list[ObjectKey], addresses: list[int]) -> list[bool]:
         if len(set(addresses)) != len(addresses):
             raise ValueError("LMCache disk read destinations must be distinct")
-        with self._io:
-            self._check_open()
+        with self._operation(self._reader):
             views = self._buffers(keys, addresses)
             with self._lock:
                 if not all(self._pins[key] for key in keys):
@@ -313,48 +366,68 @@ class DiskTier:
                 for hit, view, expected in zip(hits, views, checksums, strict=True)
             ]
             corrupt = []
+            prefix = len(keys)
             with self._lock:
-                for key, success in zip(keys, valid, strict=True):
+                for i, (key, success) in enumerate(zip(keys, valid, strict=True)):
                     if success:
-                        self._entries.move_to_end(key)
                         self._read_pages += 1
                     else:
+                        prefix = min(prefix, i)
                         self._read_errors += 1
                         if key in self._entries:
                             del self._entries[key]
+                            self._quarantine.add(key)
                             self._removed.append(key)
                             corrupt.append(key)
-            self._discard(corrupt)
+                for i in reversed(range(prefix)):
+                    self._entries.move_to_end(keys[i])
+            if corrupt:
+                self._discard(self._reader, corrupt)
             return valid
 
     def delete(self, keys: list[ObjectKey]) -> None:
-        with self._io:
-            self._check_open()
+        with self._operation(self._writer):
+            if not keys:
+                return
             with self._lock:
                 if any(self._pins[key] for key in keys):
                     raise RuntimeError("Cannot roll back pinned LMCache disk pages")
                 for key in keys:
                     del self._entries[key]
+                self._quarantine.update(keys)
                 self._spill_pages -= len(keys)
                 self._spill_errors += 1
-            self._discard(keys)
+            self._discard(self._writer, keys)
 
-    def clear(self) -> None:
-        with self._io:
-            self._check_open()
+    def clear(self, progress: Callable[[int, int], None] | None = None) -> None:
+        with self._operation(self._writer):
             with self._lock:
                 if self._pins:
                     raise RuntimeError("Cannot clear pinned LMCache disk pages")
-                old, self._entries = self._entries, OrderedDict()
-                self._removed.clear()
-            self._reclaim()
-            self._discard(old)
-
-    def _shutdown(self) -> None:
-        with self._lock:
-            self._closed = True
-        self._resources.close()
+                retry = list(self._quarantine)
+                total = len(retry) + len(self._entries)
+                self._clearing = True
+            try:
+                done = 0
+                while done < total:
+                    if done < len(retry):
+                        batch = retry[done : done + _DELETE_BATCH]
+                        success = self._discard(self._writer, batch, partial=True)
+                    else:
+                        with self._lock:
+                            batch = list(islice(self._entries, _DELETE_BATCH))
+                        success = self._delete_entries(batch, evicting=False)
+                    if not success:
+                        raise OSError("Cannot clear LMCache disk pages")
+                    done += len(batch)
+                    if progress is not None:
+                        progress(done, total)
+            finally:
+                with self._lock:
+                    self._clearing = False
 
     def close(self) -> None:
-        with self._io:
-            self._shutdown()
+        with self._lock:
+            self._closed = True
+        with self._reader.lock, self._writer.lock:
+            self._resources.close()

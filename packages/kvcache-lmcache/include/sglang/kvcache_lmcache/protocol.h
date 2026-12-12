@@ -34,8 +34,16 @@ struct StorePrepareReply {
 };
 struct LoadPrepareReply {
     uint64_t txn_id = 0;
+    bool terminal_miss = false;
     std::vector<ShmSlot> slots;
 };
+struct ClearRequest {
+    uint64_t generation;
+    uint64_t disk_slots;
+    uint64_t dram_slots;
+    uint32_t timeout_ms;
+};
+enum class ClearResult { cleared, retry, uncertain };
 class UnixClient {
   public:
     UnixClient() noexcept;
@@ -56,7 +64,7 @@ class UnixClient {
                       uint32_t count, LoadPrepareReply& out, int32_t& status_out, std::string& err);
     bool load_commit(uint64_t txn_id, RpcDeadline deadline, uint32_t& released_out,
                      std::string& err);
-    bool clear(uint64_t& new_salt_gen_out, std::string& err);
+    ClearResult clear(ClearRequest req, std::string& err);
     std::optional<std::string> stats_json(std::string& err);
 
   private:

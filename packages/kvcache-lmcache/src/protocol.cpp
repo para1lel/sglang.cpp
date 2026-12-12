@@ -14,7 +14,7 @@
 namespace sglang::kvcache_lmcache {
 namespace {
 constexpr uint32_t kMagic = 0x34434C53U;
-constexpr uint16_t kVersion = 3U;
+constexpr uint16_t kVersion = 4U;
 constexpr size_t kHeaderSize = 16;
 constexpr uint16_t kOpHello = 1U;
 constexpr uint16_t kOpStorePrepare = 2U;
@@ -24,12 +24,19 @@ constexpr uint16_t kOpLoadCommit = 5U;
 constexpr uint16_t kOpClear = 6U;
 constexpr uint16_t kOpStats = 7U;
 constexpr uint32_t kStatusOk = 0U;
+constexpr uint32_t kClearDiskProgress = 256U;
+constexpr uint32_t kClearRetry = 257U;
+constexpr uint32_t kClearDramProgress = 258U;
+constexpr int kClearMaxIntervals = 20;
 
-void append_u16(std::vector<uint8_t>& buf, uint16_t v) {
-    const size_t pos = buf.size();
-    buf.resize(pos + sizeof(v));
-    std::memcpy(buf.data() + pos, &v, sizeof(v));
-}
+struct FrameHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t op;
+    uint32_t status;
+    uint32_t length;
+};
+static_assert(sizeof(FrameHeader) == kHeaderSize);
 
 void append_u32(std::vector<uint8_t>& buf, uint32_t v) {
     const size_t pos = buf.size();
@@ -41,14 +48,6 @@ void append_u64(std::vector<uint8_t>& buf, uint64_t v) {
     const size_t pos = buf.size();
     buf.resize(pos + sizeof(v));
     std::memcpy(buf.data() + pos, &v, sizeof(v));
-}
-
-bool read_u16(const uint8_t* data, size_t size, size_t& off, uint16_t& out) {
-    if (off + sizeof(out) > size)
-        return false;
-    std::memcpy(&out, data + off, sizeof(out));
-    off += sizeof(out);
-    return true;
 }
 
 bool read_u32(const uint8_t* data, size_t size, size_t& off, uint32_t& out) {
@@ -78,6 +77,27 @@ struct FrameIO {
     std::reference_wrapper<std::string> err;
     std::reference_wrapper<bool> timed_out;
 
+    bool send_request(uint16_t op, const std::vector<uint8_t>& req) const {
+        const FrameHeader hdr{kMagic, kVersion, op, kStatusOk, static_cast<uint32_t>(req.size())};
+        return send_all(reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr)) &&
+               send_all(req.data(), req.size());
+    }
+
+    bool receive(uint16_t op, uint32_t& status, std::vector<uint8_t>& resp) const {
+        FrameHeader hdr{};
+        if (!recv_all(reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr)))
+            return false;
+        const auto limit = op == kOpClear ? 16U : kProtoMaxPayloadBytes;
+        if (hdr.magic != kMagic || hdr.version != kVersion || hdr.op != op || hdr.length > limit) {
+            err.get() = "Protocol mismatch in RPC response header";
+            return false;
+        }
+        status = hdr.status;
+        resp.resize(hdr.length);
+        return recv_all(resp.data(), resp.size());
+    }
+
+  private:
     bool send_all(const uint8_t* data, size_t size) const {
         return transfer<POLLOUT>(size, [&](size_t pos, int flags) {
             const auto send_flags =
@@ -91,7 +111,6 @@ struct FrameIO {
             size, [&](size_t pos, int flags) { return ::recv(fd, data + pos, size - pos, flags); });
     }
 
-  private:
     bool wait(short events) const {
         pollfd descriptor{fd, events, 0};
         for (;;) {
@@ -116,7 +135,7 @@ struct FrameIO {
         while (pos < size) {
             if (bounded && std::chrono::steady_clock::now() >= deadline) {
                 timed_out.get() = true;
-                err.get() = "LMCache load timed out";
+                err.get() = "LMCache RPC timed out";
                 return false;
             }
             const ssize_t n = operation(pos, bounded ? MSG_DONTWAIT : 0);
@@ -146,26 +165,54 @@ std::string resp_error_text(const std::vector<uint8_t>& resp, uint32_t status) {
     return {reinterpret_cast<const char*>(resp.data()), resp.size()};
 }
 
-template <typename Slot>
-bool parse_slots(const std::vector<uint8_t>& resp, uint64_t& txn_id, std::vector<Slot>& slots,
+struct ClearProgress {
+    uint64_t completed = 0;
+    uint64_t total = 0;
+
+    bool advance(const std::vector<uint8_t>& resp, uint64_t limit) {
+        size_t off = 0;
+        uint64_t next = 0;
+        uint64_t bound = 0;
+        if (!read_u64(resp.data(), resp.size(), off, next) ||
+            !read_u64(resp.data(), resp.size(), off, bound) || off != resp.size() ||
+            next <= completed || next > bound || bound > limit || (total != 0 && total != bound))
+            return false;
+        completed = next;
+        total = bound;
+        return true;
+    }
+};
+
+template <typename Reply>
+bool parse_slots(const std::vector<uint8_t>& resp, uint32_t requested, Reply& out,
                  std::string& err) {
     size_t off = 0;
     uint32_t count = 0;
-    if (!read_u64(resp.data(), resp.size(), off, txn_id) ||
+    if (!read_u64(resp.data(), resp.size(), off, out.txn_id) ||
         !read_u32(resp.data(), resp.size(), off, count)) {
         err = "Truncated slot header in RPC response";
         return false;
     }
-    constexpr bool store = std::is_same_v<Slot, StoreSlot>;
+    constexpr bool store = std::is_same_v<Reply, StorePrepareReply>;
+    if constexpr (!store) {
+        uint32_t terminal = 0;
+        if (!read_u32(resp.data(), resp.size(), off, terminal) || terminal > 1 ||
+            (count == 0) != (out.txn_id == 0) || (count == 0 && terminal == 0) ||
+            (terminal != 0 && count >= requested)) {
+            err = "Invalid LMCache read transaction";
+            return false;
+        }
+        out.terminal_miss = terminal != 0;
+    }
     constexpr size_t slot_bytes = store ? 24U : 16U;
-    if (resp.size() != off + (static_cast<size_t>(count) * slot_bytes)) {
+    if (count > requested || resp.size() != off + (static_cast<size_t>(count) * slot_bytes)) {
         err = "Invalid slot payload size in RPC response";
         return false;
     }
-    slots.clear();
-    slots.reserve(count);
+    out.slots.clear();
+    out.slots.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-        auto& slot = slots.emplace_back();
+        auto& slot = out.slots.emplace_back();
         (void)read_u64(resp.data(), resp.size(), off, slot.offset);
         (void)read_u32(resp.data(), resp.size(), off, slot.length);
         (void)read_u32(resp.data(), resp.size(), off, slot.flags);
@@ -256,46 +303,20 @@ int32_t UnixClient::call(uint16_t op, const std::vector<uint8_t>& req, std::vect
         err = "AF_UNIX client is not connected";
         return SGLANG_KVCACHE_ERROR;
     }
-    std::vector<uint8_t> hdr;
-    hdr.reserve(kHeaderSize);
-    append_u32(hdr, kMagic);
-    append_u16(hdr, kVersion);
-    append_u16(hdr, op);
-    append_u32(hdr, kStatusOk);
-    append_u32(hdr, static_cast<uint32_t>(req.size()));
-    uint8_t rhdr[kHeaderSize]{};
     const FrameIO io{fd_, deadline, err, timed_out_};
-    if (!io.send_all(hdr.data(), hdr.size()) || !io.send_all(req.data(), req.size()) ||
-        !io.recv_all(rhdr, kHeaderSize)) {
-        close();
-        return timed_out_ ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
-    }
-    size_t off = 0;
-    uint32_t magic = 0;
-    uint16_t ver = 0;
-    uint16_t rop = 0;
     uint32_t status = 0;
-    uint32_t len = 0;
-    if (!read_u32(rhdr, kHeaderSize, off, magic) || !read_u16(rhdr, kHeaderSize, off, ver) ||
-        !read_u16(rhdr, kHeaderSize, off, rop) || !read_u32(rhdr, kHeaderSize, off, status) ||
-        !read_u32(rhdr, kHeaderSize, off, len) || magic != kMagic || ver != kVersion || rop != op ||
-        len > kProtoMaxPayloadBytes) {
-        err = "Protocol mismatch in RPC response header";
-        close();
-        return SGLANG_KVCACHE_ERROR;
-    }
-    resp.resize(len);
-    if (!io.recv_all(resp.data(), resp.size())) {
+    if (!io.send_request(op, req) || !io.receive(op, status, resp)) {
         close();
         return timed_out_ ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
     }
-    if (status != kStatusOk) {
-        err = resp_error_text(resp, status);
-        timed_out_ = status == SGLANG_KVCACHE_TIMEOUT;
-        if (op != kOpLoadPrepare || status != SGLANG_KVCACHE_BUSY)
-            close();
-    }
-    return static_cast<int32_t>(status);
+    if (status == kStatusOk)
+        return SGLANG_KVCACHE_OK;
+    err = resp_error_text(resp, status);
+    if (op == kOpLoadPrepare && status == SGLANG_KVCACHE_BUSY && resp.empty())
+        return SGLANG_KVCACHE_BUSY;
+    timed_out_ = status == SGLANG_KVCACHE_TIMEOUT;
+    close();
+    return timed_out_ ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
 }
 
 bool UnixClient::hello(HelloInfo& out, std::string& err) {
@@ -335,7 +356,7 @@ bool UnixClient::store_prepare(uint32_t page_bytes, const SglangKvKeyV1* keys, u
     std::vector<uint8_t> resp;
     if (call(kOpStorePrepare, req, resp, err) != SGLANG_KVCACHE_OK)
         return false;
-    if (!parse_slots(resp, out.txn_id, out.slots, err))
+    if (!parse_slots(resp, count, out, err))
         return close(), false;
     return true;
 }
@@ -383,12 +404,9 @@ bool UnixClient::load_prepare(uint32_t page_bytes, RpcDeadline deadline, const S
     }
     std::vector<uint8_t> resp;
     status_out = call(kOpLoadPrepare, req, resp, err, deadline);
-    if (status_out != SGLANG_KVCACHE_OK) {
-        if (status_out != SGLANG_KVCACHE_BUSY && status_out != SGLANG_KVCACHE_TIMEOUT)
-            status_out = SGLANG_KVCACHE_ERROR;
+    if (status_out != SGLANG_KVCACHE_OK)
         return false;
-    }
-    if (!parse_slots(resp, out.txn_id, out.slots, err)) {
+    if (!parse_slots(resp, count, out, err)) {
         status_out = SGLANG_KVCACHE_ERROR;
         return close(), false;
     }
@@ -411,16 +429,50 @@ bool UnixClient::load_commit(uint64_t txn_id, RpcDeadline deadline, uint32_t& re
     return true;
 }
 
-bool UnixClient::clear(uint64_t& new_salt_gen_out, std::string& err) {
+ClearResult UnixClient::clear(ClearRequest req, std::string& err) {
+    timed_out_ = false;
+    const auto start = std::chrono::steady_clock::now();
+    const auto idle = std::chrono::milliseconds(req.timeout_ms);
+    const auto limit = start + kClearMaxIntervals * idle;
+    FrameIO io{fd_, start + idle, err, timed_out_};
+    if (!io.send_request(kOpClear, {}))
+        return close(), ClearResult::uncertain;
+    ClearProgress disk;
+    ClearProgress dram;
     std::vector<uint8_t> resp;
-    if (call(kOpClear, {}, resp, err) != SGLANG_KVCACHE_OK)
-        return false;
-    size_t off = 0;
-    if (!read_u64(resp.data(), resp.size(), off, new_salt_gen_out) || off != resp.size()) {
-        err = "Malformed OP_CLEAR response";
-        return false;
+    uint32_t status = 0;
+    for (;;) {
+        if (!io.receive(kOpClear, status, resp))
+            return close(), ClearResult::uncertain;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= io.deadline) {
+            err = "LMCache clear timed out";
+            timed_out_ = true;
+            return close(), ClearResult::uncertain;
+        }
+        bool progress = false;
+        if (status == kClearDiskProgress && dram.total == 0)
+            progress = disk.advance(resp, req.disk_slots);
+        else if (status == kClearDramProgress && disk.completed == disk.total)
+            progress = dram.advance(resp, req.dram_slots);
+        if (!progress)
+            break;
+        io.deadline = std::min(limit, now + idle);
     }
-    return true;
+    size_t off = 0;
+    uint64_t generation = 0;
+    if (read_u64(resp.data(), resp.size(), off, generation) && off == resp.size()) {
+        if (status == kStatusOk && disk.completed == disk.total && dram.completed == dram.total &&
+            generation != 0 && generation - 1 == req.generation)
+            return ClearResult::cleared;
+        if (status == kClearRetry && dram.total == 0 && generation == req.generation &&
+            (disk.total == 0 || disk.completed < disk.total)) {
+            err = "LMCache disk deletion failed during clear";
+            return ClearResult::retry;
+        }
+    }
+    err = "Invalid LMCache clear progress or generation";
+    return close(), ClearResult::uncertain;
 }
 
 std::optional<std::string> UnixClient::stats_json(std::string& err) {

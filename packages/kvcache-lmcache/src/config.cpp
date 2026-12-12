@@ -14,6 +14,7 @@
 namespace sglang::kvcache_lmcache {
 namespace {
 constexpr uint64_t kGiB = uint64_t{1} << 30;
+constexpr uint64_t kMaxDiskSlots = 262144;
 namespace fs = std::filesystem;
 constexpr uint32_t kMaxIoThreads = 16;
 
@@ -244,22 +245,33 @@ uint64_t shm_available_bytes() {
     return space.f_bavail * space.f_frsize;
 }
 
-DramBudget startup_dram_budget(const LmcacheConfig& cfg) {
-    DramBudget budget;
-    budget.mem_available_bytes = available_ram();
-    budget.shm_available_bytes = shm_available_bytes();
-    const auto limit = std::min(
-        {budget.mem_available_bytes / 2, budget.shm_available_bytes, cfg.dram_limit_bytes});
-    budget.capacity_bytes = limit / kLmcacheAlignment * kLmcacheAlignment;
-    if (budget.capacity_bytes < cfg.page_bytes)
+DramBudget dram_budget(const LmcacheConfig& cfg, uint64_t mem_bytes, uint64_t shm_bytes) {
+    const auto reserve = std::min(kGiB, shm_bytes / 20);
+    const auto limit = std::min({mem_bytes / 2, shm_bytes - reserve, cfg.dram_limit_bytes});
+    const auto capacity = limit / kLmcacheAlignment * kLmcacheAlignment;
+    const auto slot = lmcache_slot_bytes(cfg.page_bytes);
+    if (slot == 0 || capacity < slot)
         throw std::runtime_error(
             "LMCache has insufficient RAM or /dev/shm for one aligned KV page");
-    return budget;
+    return {mem_bytes, shm_bytes, capacity};
+}
+
+DramBudget startup_dram_budget(const LmcacheConfig& cfg) {
+    const auto mem_bytes = available_ram();
+    return dram_budget(cfg, mem_bytes, shm_available_bytes());
 }
 
 uint64_t lmcache_slot_bytes(uint32_t page_bytes) noexcept {
     const uint64_t bytes = page_bytes;
     return (bytes + kLmcacheAlignment - 1) / kLmcacheAlignment * kLmcacheAlignment;
+}
+
+DiskBudget disk_budget(const LmcacheConfig& cfg, uint64_t available_bytes) {
+    const auto limit = std::min(available_bytes / 2, cfg.disk_limit_bytes);
+    const auto slot = lmcache_slot_bytes(cfg.page_bytes);
+    if (slot == 0 || limit < slot)
+        throw std::runtime_error("LMCache has insufficient disk space for one aligned KV page");
+    return {available_bytes, std::min(limit / slot, kMaxDiskSlots) * slot};
 }
 
 DiskBudget startup_disk_budget(const LmcacheConfig& cfg, int directory_fd) {
@@ -269,22 +281,16 @@ DiskBudget startup_disk_budget(const LmcacheConfig& cfg, int directory_fd) {
         fs_info.f_type == RAMFS_MAGIC || ::fstatvfs(directory_fd, &space) != 0 ||
         space.f_frsize == 0 || space.f_bavail > UINT64_MAX / space.f_frsize)
         throw std::runtime_error("LMCache requires a disk filesystem at " + cfg.disk_dir);
-    DiskBudget budget;
-    budget.available_bytes = space.f_bavail * space.f_frsize;
-    const auto limit = std::min(budget.available_bytes / 2, cfg.disk_limit_bytes);
-    const auto slot = lmcache_slot_bytes(cfg.page_bytes);
-    if (slot == 0 || limit < slot)
-        throw std::runtime_error("LMCache has insufficient disk space for one aligned KV page");
-    budget.capacity_bytes = limit / slot * slot;
-    return budget;
+    return disk_budget(cfg, space.f_bavail * space.f_frsize);
 }
 
 const char* lmcache_plugin_usage() noexcept {
     return "  --lmcache-disable             Disable standalone LMCache external KV pool\n"
-           "  --lmcache-dram-gb <float>     Limit the DRAM pool in GiB (default half available "
-           "RAM, capped by /dev/shm)\n"
+           "  --lmcache-dram-gb <float>     Limit DRAM in GiB (at most half available RAM, "
+           "reserving 5% of free /dev/shm up to 1 GiB)\n"
            "  --lmcache-disk-dir <path>     Disk root (default /data0/shared/dongwu.chen/tmp)\n"
-           "  --lmcache-disk-gb <float>     Limit disk GiB (default half available disk space)\n"
+           "  --lmcache-disk-gb <float>     Limit disk in GiB (at most half available disk "
+           "space and 262144 slots)\n"
            "  --lmcache-python <path>       Python binary for standalone LMCache v0.5.9\n"
            "  --lmcache-socket <path>       Override AF_UNIX control socket path\n"
            "  --lmcache-min-load-pages <n>  Minimum prefix pages to load (default 4)\n"

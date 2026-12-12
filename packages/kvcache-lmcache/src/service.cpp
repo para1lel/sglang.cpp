@@ -159,6 +159,13 @@ class HintDirectory {
         }
     }
 
+    void unpublish_all() {
+        const std::unique_lock lk(mu_);
+        for (auto& item : keys_)
+            item.second.published = false;
+        published_ = 0;
+    }
+
     void clear() {
         const std::unique_lock lk(mu_);
         keys_.clear();
@@ -222,6 +229,7 @@ struct Telemetry {
     std::atomic_uint64_t pages_not_admitted{0};
     std::atomic_uint64_t shm_population_failures{0};
     std::atomic_int last_shm_errno{0};
+    std::atomic_uint64_t load_prepares{0};
     std::atomic_uint64_t loads_ok{0};
     std::atomic_uint64_t loads_miss{0};
     std::atomic_uint64_t loads_busy{0};
@@ -260,9 +268,12 @@ struct LmcacheService::Impl {
     std::vector<Connection> load_clients;
     Telemetry stats;
 
+    bool daemon_healthy() const noexcept {
+        return healthy.load(std::memory_order_acquire) && supervisor.alive();
+    }
+
     bool ready_locked() const noexcept {
-        return !stopping && !clearing && healthy.load(std::memory_order_acquire) &&
-               supervisor.alive();
+        return !stopping && !clearing && daemon_healthy();
     }
 
     bool connect(Connection& conn, uint32_t timeout, std::string& err) {
@@ -393,9 +404,7 @@ struct LmcacheService::Impl {
         return SGLANG_KVCACHE_OK;
     }
 
-    bool valid_load(const LoadPrepareReply& prep, uint32_t count) const noexcept {
-        if (prep.slots.size() > count || prep.slots.empty() != (prep.txn_id == 0))
-            return false;
+    bool valid_load(const LoadPrepareReply& prep) const noexcept {
         return std::ranges::all_of(prep.slots, [this](const ShmSlot& slot) {
             return (slot.flags == kProtoSlotHitL1 || slot.flags == kProtoSlotHitL2) &&
                    valid_slot(slot);
@@ -435,22 +444,25 @@ struct LmcacheService::Impl {
             const auto count = static_cast<uint32_t>(remaining);
             const auto before = directory.revision();
             int32_t status = SGLANG_KVCACHE_OK;
+            stats.load_prepares.fetch_add(1, std::memory_order_relaxed);
             if (!conn.client.load_prepare(req.page_bytes, deadline, req.keys + loaded, count, prep,
                                           status, err)) {
                 if (status == SGLANG_KVCACHE_BUSY && loaded != 0)
                     break;
                 return status;
             }
-            if (!valid_load(prep, count))
-                return err = "Invalid LMCache read transaction", SGLANG_KVCACHE_ERROR;
-            if (prep.slots.empty()) {
+            if (!valid_load(prep))
+                return err = "Invalid LMCache read slot", SGLANG_KVCACHE_ERROR;
+            if (!prep.slots.empty()) {
+                status = copy_load(conn.client, prep, deadline, dst, loaded, err);
+                if (status != SGLANG_KVCACHE_OK)
+                    return status;
+                dst += prep.slots.size() * req.page_bytes;
+            }
+            if (prep.terminal_miss) {
                 directory.miss(req.keys[loaded], before);
                 break;
             }
-            status = copy_load(conn.client, prep, deadline, dst, loaded, err);
-            if (status != SGLANG_KVCACHE_OK)
-                return status;
-            dst += prep.slots.size() * req.page_bytes;
         }
         return loaded == 0 ? SGLANG_KVCACHE_NOT_FOUND : SGLANG_KVCACHE_OK;
     }
@@ -604,7 +616,7 @@ bool LmcacheService::activate(std::string& err) {
         return false;
     }
     try {
-        if (!state.healthy.load(std::memory_order_acquire) || !state.supervisor.alive()) {
+        if (!state.daemon_healthy()) {
             state.directory.clear();
             state.salt_gen.store(0, std::memory_order_release);
             if (!state.supervisor.start(state.cfg, err)) {
@@ -789,16 +801,31 @@ int32_t LmcacheService::clear(std::string& err) {
     const ClearGuard guard{*impl_};
     if (const auto rc = drain(impl_->cfg.rpc_timeout_ms, err); rc != SGLANG_KVCACHE_OK)
         return rc;
+    if (!impl_->daemon_healthy())
+        return err = "LMCache daemon is unavailable", SGLANG_KVCACHE_ERROR;
     Connection conn;
     if (!impl_->connect(conn, impl_->cfg.rpc_timeout_ms, err))
-        return SGLANG_KVCACHE_ERROR;
-    impl_->directory.clear();
-    uint64_t new_gen = 0;
-    if (!conn.client.clear(new_gen, err)) {
-        impl_->healthy.store(false, std::memory_order_release);
         return conn.client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
-    }
-    impl_->salt_gen.store(new_gen, std::memory_order_release);
+    const ClearRequest request{
+        impl_->salt_gen.load(std::memory_order_acquire),
+        impl_->supervisor.disk_capacity_bytes() / impl_->slot_bytes,
+        impl_->supervisor.shm_size() / impl_->slot_bytes,
+        impl_->cfg.rpc_timeout_ms,
+    };
+    impl_->healthy.store(false, std::memory_order_release);
+    const auto result = conn.client.clear(request, err);
+    if (result == ClearResult::retry)
+        impl_->directory.unpublish_all();
+    else
+        impl_->directory.clear();
+    if (result == ClearResult::uncertain)
+        return conn.client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
+    if (!impl_->supervisor.alive())
+        return err = "LMCache daemon exited during clear", SGLANG_KVCACHE_ERROR;
+    impl_->healthy.store(true, std::memory_order_release);
+    if (result == ClearResult::retry)
+        return SGLANG_KVCACHE_ERROR;
+    impl_->salt_gen.store(request.generation + 1, std::memory_order_release);
     impl_->stats.clears.fetch_add(1, std::memory_order_relaxed);
     return SGLANG_KVCACHE_OK;
 }
@@ -868,6 +895,8 @@ std::string LmcacheService::query_json(const char* topic) const {
     out += std::to_string(s.shm_population_failures.load(std::memory_order_relaxed));
     out += ",\"last_shm_errno\":";
     out += std::to_string(s.last_shm_errno.load(std::memory_order_relaxed));
+    out += ",\"load_prepares\":";
+    out += std::to_string(s.load_prepares.load(std::memory_order_relaxed));
     out += ",\"loads_ok\":";
     out += std::to_string(s.loads_ok.load(std::memory_order_relaxed));
     out += ",\"loads_miss\":";

@@ -36,6 +36,7 @@ PAGE_BYTES = 227840
 ALIGN_BYTES = 4096
 SLOT_BYTES = (PAGE_BYTES + ALIGN_BYTES - 1) // ALIGN_BYTES * ALIGN_BYTES
 GIB = 1 << 30
+MAX_DISK_SLOTS = 262144
 SMALL_CAP = 10 * SLOT_BYTES
 SMALL_DISK_CAP = 2 * SLOT_BYTES
 HIGH_PAGES = 8
@@ -322,7 +323,7 @@ class _Probe:
 @contextlib.contextmanager
 def _probe(binary: Path, *args: str, activate: bool = True) -> Generator[_Probe, None, None]:
     so = _require_kvcache_so()
-    if "--lmcache-disable" not in args and "--lmcache-python" not in args:
+    if "--lmcache-disable" not in args and (activate or "--lmcache-python" not in args):
         if not DEFAULT_LMCACHE_PYTHON.is_file():
             pytest.skip(f"LMCache Python venv missing: {DEFAULT_LMCACHE_PYTHON}")
         for script in (BRIDGE_SCRIPT, DISK_SCRIPT):
@@ -360,7 +361,7 @@ def _assert_empty(pid: int) -> None:
 
 def _assert_disk(data: dict[str, Any], pages: int, limit: int | None) -> None:
     stats = data["stats"]
-    capacity = stats["startup_disk_available_bytes"] // 2
+    capacity = min(stats["startup_disk_available_bytes"] // 2, MAX_DISK_SLOTS * SLOT_BYTES)
     if limit is not None:
         capacity = min(capacity, limit)
     capacity -= capacity % SLOT_BYTES
@@ -369,6 +370,7 @@ def _assert_disk(data: dict[str, Any], pages: int, limit: int | None) -> None:
     assert stats["disk_capacity_bytes"] == capacity
     daemon = stats["daemon"]
     assert daemon["l2_backend"] == "fs_native"
+    assert daemon["l2_use_odirect"] is True
     assert daemon["l2_adapter_count"] == 1
     assert daemon["l2_used_bytes"] == pages * SLOT_BYTES
     assert daemon["l2_capacity_bytes"] == capacity
@@ -401,7 +403,7 @@ def _assert_pool(
     _assert_disk(data, disk_pages, disk_limit)
     memory = stats["startup_mem_available_bytes"]
     shm = stats["startup_shm_available_bytes"]
-    capacity = min(memory // 2, shm)
+    capacity = min(memory // 2, shm - min(GIB, shm // 20))
     if limit is not None:
         capacity = min(capacity, limit)
     capacity -= capacity % ALIGN_BYTES
@@ -613,9 +615,11 @@ def test_roundtrip_prefix_duplicate_and_clear(
         p.store(*keys)
         p.store(*repeated)
         p.load(*repeated)
+        prepares = p.call("snapshot")["stats"]["load_prepares"]
         p.load(*partial, hits=len(prefix))
         p.load(*partial, hits=len(prefix), asynchronous=True)
         snapshot = p.call("snapshot")
+        assert snapshot["stats"]["load_prepares"] == prepares + 2
         _assert_pool(snapshot, unique)
         assert snapshot["stats"]["pages_stored"] == unique
         assert snapshot["stats"]["directory_entries"] == unique
@@ -792,7 +796,7 @@ def test_shm_reuse_preserves_long_prefix_across_disk_reads(
         assert stats["daemon"]["disk_evicted_pages"] == 0
 
 
-def test_full_dram_reports_busy_without_forgetting_disk_page(
+def test_saturated_stores_preserve_disk_reads_during_spill_denial(
     kvcache_probe_binary: Path, disk_args: tuple[str, ...]
 ) -> None:
     disk_limit = 4 * SLOT_BYTES
@@ -805,47 +809,68 @@ def test_full_dram_reports_busy_without_forgetting_disk_page(
         try:
             if os.access(data, os.W_OK):
                 pytest.skip("Spill denial requires an account subject to directory permissions")
-            p.store(9, 10, 11)
+            denied = (10, 11, 12)
+            p.store(9, *denied[:-1], completed=1)
             deadline = time.monotonic() + DEAD_POLL_TIMEOUT_S
             while not p.call("snapshot")["stats"]["daemon"]["spill_errors"]:
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
-            p.store(12, completed=0, status=KVCACHE_STATUS_BUSY)
-            result = p.call("load", 1)["results"][0]
-            assert result["status"] == KVCACHE_STATUS_BUSY
-            assert result["completed"] == 0
-            assert result["exact"] == 1
+            p.store(denied[-1], completed=0, status=KVCACHE_STATUS_BUSY)
+            assert p.call("hint", 9, 10)["matched"] == 1
+            p.load(1)
             assert p.call("hint", 1)["matched"] == 1
-            p.load(*range(2, 12))
+            p.load(*range(2, 10))
+            blocked = p.call("snapshot")["stats"]
+            assert blocked["daemon"]["healthy"]
+            assert blocked["daemon"]["l1_entries"] == HIGH_PAGES
+            assert blocked["daemon"]["disk_read_pages"] == 1
+            assert blocked["stores_partial"] == 1
+            assert blocked["pages_not_admitted"] == len(denied)
         finally:
             data.chmod(SESSION_DIR_MODE)
-        recovered = _wait_resident(p, LOW_PAGES, 4, disk_limit=disk_limit)
+        recovered = _wait_resident(p, LOW_PAGES, 2, disk_limit=disk_limit)
         assert recovered["daemon"]["spill_errors"] > 0
         assert recovered["daemon"]["disk_read_errors"] == 0
-        assert recovered["loads_busy"] == 1
-        p.load(*range(1, 12))
+        assert recovered["loads_busy"] == 0
+        p.load(*range(1, 12), hits=9)
 
 
-def test_missing_disk_page_invalidates_only_failed_key(
-    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+@pytest.mark.parametrize("damage", ["missing", "padding"])
+def test_damaged_disk_page_invalidates_only_failed_key(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...], damage: str
 ) -> None:
     with _probe(kvcache_probe_binary, *cache_args) as p:
         stats = _spill_first(p, 1)
         (file,) = Path(stats["disk_dir"]).iterdir()
         assert file.resolve().parents[2] == Path(cache_args[1]).resolve()
-        file.unlink()
-        p.load(8, 1, 7, hits=1)
-        p.load(1, hits=0)
+        if damage == "missing":
+            file.unlink()
+        else:
+            with file.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                assert stream.read(1) == b"\0"
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"\x01")
+                stream.flush()
+                os.fsync(stream.fileno())
+        mixed = (8, 1, 7)
+        resident = (8, 7)
+        assert p.call("hint", *mixed)["matched"] == len(mixed)
+        p.load(*mixed, hits=1)
+        assert p.call("snapshot")["stats"]["load_prepares"] == stats["load_prepares"] + 1
         assert p.call("hint", 1)["matched"] == 0
+        assert p.call("hint", *resident)["matched"] == len(resident)
+        p.load(1, hits=0)
         assert _wait_resident(p, LOW_PAGES)["daemon"]["disk_read_errors"] == 1
-        p.load(8, 7)
+        p.load(*resident)
         p.store(1)
         _wait_resident(p, LOW_PAGES, 1)
         p.load(1, 7, 8)
 
 
+@pytest.mark.parametrize("touch", [(1,), (1, 2)])
 def test_lru_touch_eviction_and_readmission(
-    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...], touch: tuple[int, ...]
 ) -> None:
     with _probe(kvcache_probe_binary, *cache_args) as p:
         _spill_first(p, 1)
@@ -853,12 +878,12 @@ def test_lru_touch_eviction_and_readmission(
         full = _wait_resident(p, LOW_PAGES, 2)["daemon"]
         assert full["disk_evicted_pages"] == 0
         assert full["spill_pages"] == SMALL_DISK_CAP // SLOT_BYTES
-        p.load(1)
+        p.load(*touch)
         p.store(10)
         evicted = _wait_resident(p, LOW_PAGES, 2)["daemon"]
         assert evicted["disk_evicted_pages"] == 1
         assert evicted["spill_pages"] == full["spill_pages"] + 1
-        assert evicted["disk_read_pages"] == 1
+        assert evicted["disk_read_pages"] == len(touch)
         p.load(2, hits=0)
         assert p.call("hint", 2)["matched"] == 0
         disk_keys = (1, 3)

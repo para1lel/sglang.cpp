@@ -28,6 +28,8 @@ struct LmcacheConfig {
     uint32_t rpc_timeout_ms = 30000;
 };
 LmcacheConfig parse_lmcache_config(const SglangPluginArgsV1* args);
+DramBudget dram_budget(const LmcacheConfig& cfg, uint64_t mem_bytes, uint64_t shm_bytes);
+DiskBudget disk_budget(const LmcacheConfig& cfg, uint64_t available_bytes);
 DramBudget startup_dram_budget(const LmcacheConfig& cfg);
 DiskBudget startup_disk_budget(const LmcacheConfig& cfg, int directory_fd);
 uint64_t lmcache_slot_bytes(uint32_t page_bytes) noexcept;

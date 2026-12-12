@@ -1,3 +1,17 @@
+from __future__ import annotations
+
+import os
+import runpy
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from types import FrameType
+
+
 PROBE_C = r"""
 #define _POSIX_C_SOURCE 200809L
 #include "sglang/abi/kvcache.h"
@@ -47,15 +61,18 @@ static int json_sink(void* unused, SglangStringV1 chunk) {
     return fwrite(chunk.data, 1, chunk.size, stdout) == chunk.size ? 0 : -1;
 }
 
-static int snapshot(void) {
+static int snapshot(int include_stats) {
     SglangKvCacheInfoV1 info = {0};
     if (api->info(ctx, &info) != 0) return -1;
     printf("{\"plugin_ready\":%d,\"api_ready\":%d,\"enabled\":%d,\"info_ready\":%d,"
-           "\"page_bytes\":%u,\"disk\":%llu,\"staging\":%llu,\"stats\":",
+           "\"page_bytes\":%u,\"disk\":%llu,\"staging\":%llu",
            plugin->ready(instance), api->ready(ctx), info.enabled, info.ready, info.page_bytes,
            (unsigned long long)info.disk_capacity_bytes,
            (unsigned long long)info.staging_capacity_bytes);
-    if (api->query_json(ctx, "stats", json_sink, NULL, &err) != 0) return -1;
+    if (include_stats) {
+        printf(",\"stats\":");
+        if (api->query_json(ctx, "stats", json_sink, NULL, &err) != 0) return -1;
+    }
     puts("}");
     return 0;
 }
@@ -205,8 +222,8 @@ static int serve(void) {
     char command[16];
     uint32_t count;
     while (scanf("%15s %u", command, &count) == 2) {
-        if (strcmp(command, "snapshot") == 0) {
-            if (snapshot()) return 1;
+        if (strcmp(command, "snapshot") == 0 || strcmp(command, "ready") == 0) {
+            if (snapshot(strcmp(command, "snapshot") == 0)) return 1;
         } else if (strcmp(command, "activate") == 0) {
             int status = plugin->activate(instance, &err);
             if (status) fprintf(stderr, "activate failed: %s\n", err.message);
@@ -249,3 +266,76 @@ int main(int argc, const char* const* argv) {
     return rc;
 }
 """
+
+
+def wait_for_marker(path: Path) -> None:
+    deadline = time.monotonic() + 10.0
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Missing spill barrier {path}")
+        time.sleep(0.01)
+
+
+class _SpillBarrier:
+    def __init__(self, script: Path) -> None:
+        self.mode = script.name
+        self.root = script.parent
+        self.finished = False
+
+    def _pin(self, name: str, event: str, arg: object) -> None:
+        if name == "_evict" and event == "call":
+            (self.root / "paused").touch()
+            wait_for_marker(self.root / "pinning")
+        elif name == "_evict" and event == "return" and self.mode == "evicted":
+            (self.root / "deleted").touch()
+        elif name == "poll" and self.mode == "busy":
+            (self.root / "deleting").touch()
+            wait_for_marker(self.root / "release")
+        elif name == "pin" and event == "call":
+            (self.root / "pinning").touch()
+            wait_for_marker(self.root / ("deleted" if self.mode == "evicted" else "deleting"))
+        elif name == "pin" and event == "return":
+            (self.root / "pin-result").write_text(str(arg), encoding="ascii")
+            self.finished = True
+
+    def _operation(self, frame: FrameType, event: str, arg: object) -> str | None:
+        code = frame.f_code
+        if not code.co_filename.endswith(("sglang_lmcache_disk.py", "sglang_lmcache_v059.py")):
+            return None
+        name = code.co_name
+        if event == "c_return" and getattr(arg, "__name__", None) == "poll":
+            name = "poll"
+        elif name not in {"_spill", "_evict", "pin"} or event not in {"call", "return"}:
+            return None
+        lane = "sglang-kv-client" if self.mode == "reader" else "sglang-kv-spill"
+        if name != "pin" and threading.current_thread().name != lane:
+            return None
+        return name
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if self.finished:
+            return
+        name = self._operation(frame, event, arg)
+        if name is None or not (self.root / "armed").exists():
+            return
+        if self.mode in {"evicted", "busy"}:
+            self._pin(name, event, arg)
+            return
+        if self.mode == "worker":
+            if name != "_spill" or event != "call":
+                return
+        elif name != "poll":
+            return
+        self.finished = True
+        (self.root / "paused").touch()
+        wait_for_marker(self.root / "release")
+        if self.mode in {"worker", "completion", "reader"}:
+            raise RuntimeError(f"Interrupted LMCache {self.mode}")
+
+
+def run_observed_daemon() -> None:
+    script = Path(sys.argv[0])
+    (script.parent / "pid").write_text(str(os.getpid()), encoding="ascii")
+    threading.setprofile(_SpillBarrier(script))
+    sys.argv = sys.argv[sys.argv.index("-m") + 1 :]
+    runpy.run_module(sys.argv[0], run_name="__main__", alter_sys=True)

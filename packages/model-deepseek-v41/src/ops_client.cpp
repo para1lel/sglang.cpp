@@ -211,7 +211,7 @@ SglangOpsDeepSeekSharedGemmOpV1 to_abi(const megamoe_detail::SharedGemmOp& op) n
 }
 }
 void bind_ops_deepseek_v41(const SglangOpsDeepSeekV41V1* api) {
-    if (api == nullptr || api->abi_version != SGLANG_OPS_DEEPSEEK_V41_ABI_V2 ||
+    if (api == nullptr || api->abi_version != SGLANG_OPS_DEEPSEEK_V41_ABI_V3 ||
         api->struct_size != sizeof(SglangOpsDeepSeekV41V1) ||
         api->sampling_engram.engram_gather_host == nullptr)
         throw std::invalid_argument("Incompatible sglang.ops.deepseek_v41 capability");

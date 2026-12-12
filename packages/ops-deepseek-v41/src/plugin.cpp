@@ -13,6 +13,8 @@ static_assert(std::is_standard_layout_v<SglangOpsDeepSeekV41V1>);
 static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekV41V1>);
 static_assert(std::is_standard_layout_v<SglangOpsDeepSeekEngramHostTableV1>);
 static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekEngramHostTableV1>);
+static_assert(std::is_standard_layout_v<SglangOpsDeepSeekKvPageIds>);
+static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekKvPageIds>);
 static_assert(std::is_standard_layout_v<SglangOpsDeepSeekKvGatherV1>);
 static_assert(std::is_trivially_copyable_v<SglangOpsDeepSeekKvGatherV1>);
 static_assert(std::is_standard_layout_v<SglangOpsDeepSeekKvScatterV1>);
@@ -208,7 +210,7 @@ cudaError_t w_launch_swiglu_requant_routed(const SglangOpsDeepSeekRankArenaV1* a
     return launch_swiglu_requant_routed(arena, inter, s, small_batch);
 }
 constexpr SglangOpsDeepSeekV41V1 kOpsApi{
-    .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V2,
+    .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V3,
     .struct_size = sizeof(SglangOpsDeepSeekV41V1),
     .linear =
         {

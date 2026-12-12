@@ -505,7 +505,7 @@ void exercise_plugin(std::string_view expected_path, const SglangPluginArgsV1& a
         plugin->get_capability(state, SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, &capability, &error) == 0,
         error.message);
     const auto* ops = static_cast<const SglangOpsDeepSeekV41V1*>(capability.api);
-    require(ops != nullptr && ops->abi_version == SGLANG_OPS_DEEPSEEK_V41_ABI_V2 &&
+    require(ops != nullptr && ops->abi_version == SGLANG_OPS_DEEPSEEK_V41_ABI_V3 &&
                 ops->struct_size == sizeof(*ops),
             "incompatible DeepSeek ops ABI");
     const auto& api = ops->sampling_engram;

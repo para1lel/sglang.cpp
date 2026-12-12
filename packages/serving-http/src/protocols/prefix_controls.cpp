@@ -263,6 +263,16 @@ void emit_tp_dep(Str& t, const BatchMetrics& m) {
     }
     if (m.dep_all_ranks_active_waves)
         ep(t, "", " ", "sglang_dep_all_ranks_active_waves_total", *m.dep_all_ranks_active_waves);
+    if (m.lmcache) {
+        const auto& l = *m.lmcache;
+        ep(t, "sglang_cpp:lmcache_", " ", "enabled", static_cast<int>(l.enabled), "ready",
+           static_cast<int>(l.ready), "disk_capacity_bytes", l.disk_capacity_bytes,
+           "staging_capacity_bytes", l.staging_capacity_bytes, "directory_entries",
+           l.directory_entries, "staging_active", l.staging_active);
+        ept(t, "sglang_cpp:lmcache_", " ", "offload_pages", l.offload_pages, "offload_skipped",
+            l.offload_skipped, "load_hit_pages", l.load_hit_pages, "load_miss_pages",
+            l.load_miss_pages, "load_errors", l.load_errors);
+    }
 }
 Str fmt_metrics(const BatchMetrics& m, const LoadSnap& snap) {
     Str t = "# Native sglang.cpp metrics\n";

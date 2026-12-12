@@ -1,6 +1,5 @@
 #include "sglang/model_deepseek_v41/detail/target_state.h"
 #include "sglang/model_deepseek_v41/protocol.h"
-#include "sglang/model_deepseek_v41/runtime.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -506,7 +505,7 @@ struct SessionState {
         if (rt.gpu.control(rt.gpu_context, group.get(), SGLANG_GPU_CTRL_QUIESCE_GROUP, nullptr, 0,
                            nullptr, nullptr, nullptr, &e) != 0)
             throw std::runtime_error(e.message);
-        model.synchronize();
+        model.quiesce_kv_transfer(), model.synchronize();
     }
     void prep_graphs() {
         const i32 rows = std::min(opts.max_target_rows, opts.max_lanes * (opts.mtp_steps + 1));
@@ -857,15 +856,17 @@ struct SessionState {
     std::atomic<bool> ok{true};
 };
 Session::Session(Runtime& rt, const SglangModelSessionOptionsV2& opts)
-    : state_(new SessionState(rt, opts), [](SessionState* st) {
-          try {
-              st->quiesce();
-          } catch (const std::exception& e) {
-              st->pools.quarantine();
-              std::cerr << "DeepSeek-V4.1-Flash shutdown: " << e.what() << '\n';
-          }
-          delete st;
-      }) {
+    : state_(new SessionState(rt, opts),
+             [](SessionState* st) {
+                 try {
+                     st->quiesce();
+                 } catch (const std::exception& e) {
+                     st->pools.quarantine();
+                     std::cerr << "DeepSeek-V4.1-Flash shutdown: " << e.what() << '\n';
+                 }
+                 delete st;
+             }),
+      kv_xfer_(state_->model.state_->kv_xfer) {
 }
 void Session::admit(i32 rank, i32 lane, const SglangModelRequestV2& req,
                     const SglangModelDepAdmitV2& dep) {

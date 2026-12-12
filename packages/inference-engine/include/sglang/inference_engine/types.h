@@ -188,6 +188,7 @@ struct EngineConfig {
     int32_t tp_size = 1;
     int32_t pp_size = 1;
     int32_t ep_size = 1;
+    std::string lmcache_json;
 };
 struct DepRankMetrics {
     uint64_t routed = 0, admitted = 0, queue_wait_ns = 0, cache_hits = 0, cache_misses = 0,
@@ -215,6 +216,7 @@ struct EngineMetrics {
     int admission_waiting_for_capacity = 0;
     std::optional<DepMetrics> dep;
     std::optional<std::uint64_t> dep_all_ranks_active_waves;
+    std::string lmcache_json;
 };
 struct EngineRuntimeState {
     bool ready = false;

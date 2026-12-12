@@ -1,6 +1,7 @@
 #pragma once
 #include "sglang/abi/model.h"
 #include "sglang/model_deepseek_v41/attention.h"
+#include "sglang/model_deepseek_v41/detail/kv_transfer.h"
 #include <atomic>
 #include <mutex>
 namespace sglang::deepseek_v41 {
@@ -137,6 +138,7 @@ struct TargetModel {
     size_t index_page_bytes(int32_t r) const noexcept;
     size_t device_bytes() const noexcept;
     std::array<cudaStream_t, dep_ranks> streams() const noexcept;
+    void quiesce_kv_transfer() const;
     void synchronize() const;
     std::shared_ptr<TargetState> state_;
 };
@@ -153,7 +155,13 @@ struct Session {
     size_t workspace_available(size_t r) const;
     bool available() const noexcept;
     void quiesce();
+    int32_t kv_staging_acquire(KvAcquireSpec spec, SglangModelKvStagingV2* out, SglangErrorV1* err);
+    void kv_staging_release(uint64_t handle) noexcept;
+    int32_t kv_pages_export_async(KvTransferSpec spec, SglangErrorV1* err);
+    int32_t kv_pages_import_async(KvTransferSpec spec, SglangErrorV1* err);
+    int32_t kv_transfer_wait(KvWaitSpec spec, int32_t* ready_out, SglangErrorV1* err);
     SglangGpuCommGroupV2* comm_group() const noexcept;
     std::shared_ptr<SessionState> state_;
+    std::shared_ptr<KvTransferPool> kv_xfer_;
 };
 }

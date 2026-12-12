@@ -29,6 +29,7 @@ CORE_SOURCES = [
 ABI_HEADERS = [
     CORE_INC / "sglang/core/plugin_api.h",
     CORE_INC / "sglang/abi/gpu_runtime.h",
+    CORE_INC / "sglang/abi/kvcache.h",
     CORE_INC / "sglang/abi/tokenizer.h",
     CORE_INC / "sglang/abi/model.h",
     CORE_INC / "sglang/abi/engine.h",
@@ -469,18 +470,26 @@ def test_c11_abi_headers_compile_cleanly(tmp_path: Path) -> None:
         """
 #include "sglang/abi/engine.h"
 #include "sglang/abi/gpu_runtime.h"
+#include "sglang/abi/kvcache.h"
 #include "sglang/abi/model.h"
 #include "sglang/abi/tokenizer.h"
 #include "sglang/core/plugin_api.h"
 size_t abi_probe_sizes(void) {
     SglangPluginV2 p = {0}; SglangHostV2 h = {0}; SglangGpuRuntimeV2 g = {0};
     SglangGpuCommV2 c = {0}; SglangTokenizerV2 t = {0}; SglangModelV2 m = {0};
-    SglangEngineV2 e = {0};
+    SglangEngineV2 e = {0}; SglangKvCacheExternalV1 k = {0}; SglangKvCacheInfoV1 ki = {0};
+    SglangKvKeyV1 kk = {{0}}; SglangKvStoreReqV1 ks = {0}; SglangKvLoadReqV1 kl = {0};
+    SglangModelKvStagingV2 ms = {0};
     uint32_t flags = SGLANG_GPU_AR_FORCE_NCCL | SGLANG_GPU_GRAPH_FLAG_FUSED
                      | SGLANG_MODEL_REQ_FLAG_EAGER | SGLANG_MODEL_CHAT_FLAG_WITH_RETENTION;
     return sizeof(p) + sizeof(h) + sizeof(g) + sizeof(c) + sizeof(t) + sizeof(m) + sizeof(e)
+           + sizeof(k) + sizeof(ki) + sizeof(kk) + sizeof(ks) + sizeof(kl) + sizeof(ms)
            + (size_t)SGLANG_GPU_ARENA_ALIGNMENT + (size_t)flags
-           + (size_t)(m.constraint_release != NULL);
+           + (size_t)SGLANG_KVCACHE_KEY_BYTES + (size_t)SGLANG_KVCACHE_NOT_FOUND
+           + (size_t)(m.constraint_release != NULL)
+           + (size_t)(m.kv_staging_acquire != NULL)
+           + (size_t)(m.kv_transfer_wait != NULL)
+           + (size_t)(k.lookup_prefix_hint != NULL);
 }
 """,
         encoding="utf-8",

@@ -116,6 +116,7 @@ typedef struct SglangModelDepLanePlanV2 SglangModelDepLanePlanV2;
 typedef struct SglangModelDepRankPlanV2 SglangModelDepRankPlanV2;
 typedef struct SglangModelAdvancePlanV2 SglangModelAdvancePlanV2;
 typedef struct SglangModelStepV2 SglangModelStepV2;
+typedef struct SglangModelKvStagingV2 SglangModelKvStagingV2;
 typedef struct SglangModelV2 SglangModelV2;
 #endif
 struct SglangModelScalarProfileV2 {
@@ -301,6 +302,13 @@ struct SglangModelStepV2 {
     const double* label_logprobs;
     size_t label_logprob_count;
 };
+struct SglangModelKvStagingV2 {
+    uint64_t handle;
+    void* host_ptr;
+    size_t byte_capacity;
+    uint32_t max_pages;
+    int32_t rank;
+};
 #ifdef __cplusplus
 extern "C" {
 using SglangModelEventSinkV2 = int (*)(void* ctx, const SglangModelEventV2* event);
@@ -361,5 +369,16 @@ struct SglangModelV2 {
     int32_t (*advance)(SglangModelSessionV2* session, uint64_t step_id,
                        const SglangModelAdvancePlanV2* plan, SglangModelStepSinkV2 sink,
                        void* sink_ctx, SglangErrorV1* error);
+    int32_t (*kv_staging_acquire)(SglangModelSessionV2* session, int32_t rank, uint32_t page_count,
+                                  SglangModelKvStagingV2* out, SglangErrorV1* error);
+    void (*kv_staging_release)(SglangModelSessionV2* session, uint64_t handle);
+    int32_t (*kv_pages_export_async)(SglangModelSessionV2* session, int32_t rank,
+                                     const uint32_t* page_ids, uint32_t page_count,
+                                     uint64_t staging_handle, SglangErrorV1* error);
+    int32_t (*kv_pages_import_async)(SglangModelSessionV2* session, int32_t rank,
+                                     const uint32_t* page_ids, uint32_t page_count,
+                                     uint64_t staging_handle, SglangErrorV1* error);
+    int32_t (*kv_transfer_wait)(SglangModelSessionV2* session, uint64_t staging_handle,
+                                int64_t timeout_ns, int32_t* ready_out, SglangErrorV1* error);
 };
 #endif

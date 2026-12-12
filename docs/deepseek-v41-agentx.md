@@ -11,6 +11,7 @@ Formal local qualification: `/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash`, fou
 | Reference recipe | `b200_agentx_dep` / `dep4_c66` (local run uses real K5 DSpark, not published InferenceX C66 synthetic 3.51 acceptance) |
 | Replay harness | `agentx-harness==1.0.14` (`benchmarks/agentx/pixi.lock`) |
 | CUTLASS headers | Official NVIDIA CUTLASS `v4.9.0` (`0383f97e16189dd5872503395e2f9be7dcf26c3f`, `cutlass-4.9.0.tar.gz`) |
+| LMCache L2 pool | Standalone CPU-only LMCache `v0.5.9` (`1f3b3a4732d912fb91d93828f83f2e374a234671`, `/data1/shared/dongwu.chen/environments/lmcache-0.5.9`) |
 | Trace | `semianalysis_cc_traces_weka_062126`, rev `23f152f6f0f9399a85901b89a6458def0ef16729`, SHA-256 `29b6a19e751ff5230771519aab755f80a0f43a4ba9cf96b72d3a6a437ec99276` |
 
 ## Runtime and coverage invariants
@@ -41,7 +42,7 @@ export AGENTX_SERVER_CPUS=0-47 AGENTX_CLIENT_CPUS=48-63
 bash benchmarks/agentx/run-agentx.sh fetch-deepseek-v41
 ```
 
-Start either the vLLM reference (ports 8000/8100; wait for `server_ready=http://127.0.0.1:8000`) or the installed native Release server (port 17384, selecting `--topology tp4|tep4|dep4`; require `/ready` 200 and verify `/server_info` reports matching `tensor_parallel`/`ep_size`, `mtp_steps=5`, `resident_prefix_cache=true`, `dep_prefix_rewind_rows=140`, `max_running_requests` (`64` for TP4/TEP4, `256` for DEP4), `effective_max_running_requests_per_dp=64`, `eager=false`, `batch_cuda_graphs=true`):
+Start either the vLLM reference (ports 8000/8100; wait for `server_ready=http://127.0.0.1:8000`) or the installed native Release server (port 17384, selecting `--topology tp4|tep4|dep4`; native enables the standalone CPU-only LMCache `v0.5.9` shared disk KV pool by default—pass `--lmcache-disable` for HBM-only runs; require `/ready` 200 and verify `/server_info` reports matching `tensor_parallel`/`ep_size`, `mtp_steps=5`, `resident_prefix_cache=true`, `dep_prefix_rewind_rows=140`, `max_running_requests` (`64` for TP4/TEP4, `256` for DEP4), `effective_max_running_requests_per_dp=64`, `eager=false`, `batch_cuda_graphs=true`, and `lmcache.enabled=true`/`lmcache.ready=true` when enabled):
 
 ```bash
 # Reference arm
@@ -73,7 +74,9 @@ python3 benchmarks/agentx/score.py "$run/replay" --chips 4 \
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `TP4 · c=8` (`ac085115`) | 105.78 | 14,357.9 | 168.66 | 328.2 / 4.88 | 97.43% / 97.73% | 1,367 (0) | 144,558 |
 | `TEP4 · c=24` (`1cf85aea`) | 263.55 | 42,508.9 | 128.68 | 373.8 / 6.20 | 97.32% / 97.80% | 3,821 (0) | 144,147 |
-| `DEP4 · c=128` (`d2984cd6`) | 1,333.65 | 166,219.5 | 66.04 | 846.1 / 12.25 | 96.45% / 96.93% | 18,404 (1) | 112,989 |
+| `DEP4 · c=128` HBM-only (`d2984cd6`) | 1,333.65 | 166,219.5 | 66.04 | 846.1 / 12.25 | 96.45% / 96.93% | 18,404 (1) | 112,989 |
+| `DEP4 · c=128` LMCache `v0.5.9` (`082c5b54`) | **1,338.29** | **167,273.28** | **68.44** | **785.78 / 11.88** | **96.57% / 96.94%** | **18,522 (0)** | 112,920 |
 
-- **Qualification notes**: On `TP4 · c=8`, the closed-loop trace spends `79.63%` in client think time, capping even a `0 ms` GPU at `132.83` out tok/s/chip; native reaches `79.6%` of that ceiling at `95.5–96.2%` GPU busy. On `DEP4 · c=128`, the peak 10-minute slice reached `1,471.77` out tok/s/chip, `1/ITL90 = 81.63` tok/s, and the single transport error (`0.0054%`) stayed far below the `10%` validity limit.
+- **LMCache `v0.5.9` `DEP4 · c=128` qualification (`082c5b54`, NUMA0 GPUs `0,1,2,3`, auto `0.92` KV, `112,920` pages/rank)**: Passed `submission_valid=true` with `0` errors across `18,522` finalized turns, improving every headline metric over the sealed HBM-only baseline (`d2984cd6`): `+0.35%` output throughput (`1,338.29` tok/s/chip), `+0.63%` input throughput (`167,273.28` tok/s/chip), `+3.63%` P90 E2E interactivity (`68.44` tok/s/user), `−7.13%` P90 TTFT (`785.78 ms`), `−3.00%` P90 ITL (`11.88 ms`), and `96.57% / 96.94%` KV hit (`99.62%` of theoretical). Runtime telemetry recorded `543,237` pages offloaded (`113.55 GiB` on `/data0` NVMe against the `2.765 TiB` cap), `16,672` pages (`4.27M` tokens) asynchronously reloaded across `108,646` HBM evictions and cross-DP misses, `l1_used_bytes=0`, `0 MiB` GPU memory in the LMCache daemon, `0` offload/load errors, and clean `16 s` exit deletion.
+- **Qualification notes**: On `TP4 · c=8`, the closed-loop trace spends `79.63%` in client think time, capping even a `0 ms` GPU at `132.83` out tok/s/chip; native reaches `79.6%` of that ceiling at `95.5–96.2%` GPU busy. On HBM-only `DEP4 · c=128` (`d2984cd6`), the peak 10-minute slice reached `1,471.77` out tok/s/chip, `1/ITL90 = 81.63` tok/s, and the single transport error (`0.0054%`) stayed far below the `10%` validity limit.
 - **Prior C64 DEP4 vs. pinned vLLM (3,600 s, GPUs `1,4,5,7`, auto `0.92` KV)**: Both arms passed `submission_valid=true` with zero errors (`page_capacity=123,146` native). Native zero-DeepGEMM (`187cc6f3`) finalized `10,966` turns (`104,265.41` in / `763.50` out tok/s/B200, P90 `79.18` tok/s/user, `554.47 / 10.63 ms` TTFT/ITL, `96.36% / 97.18%` KV hit), ahead of pinned vLLM PR #11 (`10,852` turns, `756.492` out tok/s/B200, P90 `44.704` tok/s/user, `95.676%` KV hit) by **`+0.93%` output throughput** and **`+77.1%` (`1.77x`) P90 interactivity** (see [L024](lessons.md#l024--single-rank-dep4-prefills-stalled-decode-behind-ep-barriers)).

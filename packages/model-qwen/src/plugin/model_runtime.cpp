@@ -227,6 +227,11 @@ constexpr SglangModelV2 kModelApi{
     api_admit,
     api_cancel,
     qwen_advance,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
 };
 
 int validate_args(const SglangPluginArgsV1* args, SglangErrorV1* error) {

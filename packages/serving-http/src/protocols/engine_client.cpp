@@ -1,6 +1,8 @@
 #include "sglang/serving_http/engine_client.h"
 #include "sglang/json.h"
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <condition_variable>
 #include <mutex>
 #include <span>
@@ -103,6 +105,87 @@ std::vector<U64> j_u64_vec(const JObj& o, Sv k) {
     return out;
 }
 
+void append_json_scalar(const json::Value& v, Str& out) {
+    if (v.is_null()) {
+        out += "null";
+    } else if (const auto b = v.boolean()) {
+        out += *b ? "true" : "false";
+    } else if (const auto u = v.unsigned_integer()) {
+        out += std::to_string(*u);
+    } else if (const auto i = v.signed_integer()) {
+        out += std::to_string(*i);
+    } else if (const auto d = v.number()) {
+        std::array<char, 64> buf{};
+        const auto [p, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), *d);
+        out += ec == std::errc{} ? Sv(buf.data(), static_cast<Sz>(p - buf.data())) : Sv("0");
+    } else if (const auto s = v.string()) {
+        json::append_quoted(out, *s);
+    }
+}
+
+void append_json_value(const json::Value& root, Str& out) {
+    struct Item {
+        const json::Value* val = nullptr;
+        Sv key;
+        char delim = '\0';
+        bool has_key = false;
+    };
+    std::vector<Item> stk;
+    stk.push_back({&root, {}, '\0', false});
+    while (!stk.empty()) {
+        const Item cur = stk.back();
+        stk.pop_back();
+        if (cur.delim != '\0') {
+            out += cur.delim;
+            continue;
+        }
+        if (cur.has_key) {
+            json::append_quoted(out, cur.key);
+            out += ':';
+        }
+        if (const auto* arr = cur.val->array()) {
+            out += '[';
+            stk.push_back({nullptr, {}, ']', false});
+            for (Sz idx = arr->size(); idx-- > 0;) {
+                stk.push_back({&(*arr)[idx], {}, '\0', false});
+                if (idx != 0)
+                    stk.push_back({nullptr, {}, ',', false});
+            }
+        } else if (const auto* obj = cur.val->object()) {
+            out += '{';
+            stk.push_back({nullptr, {}, '}', false});
+            Sz rem = obj->size();
+            for (auto it = obj->rbegin(); it != obj->rend(); ++it, --rem) {
+                stk.push_back({&it->second, it->first, '\0', true});
+                if (rem > 1)
+                    stk.push_back({nullptr, {}, ',', false});
+            }
+        } else {
+            append_json_scalar(*cur.val, out);
+        }
+    }
+}
+
+LmcacheMetrics parse_lmcache_metrics(const json::Value& v) {
+    LmcacheMetrics l{};
+    const auto* o = v.object();
+    if (o == nullptr)
+        return l;
+    l.enabled = j_bool(*o, "enabled", false);
+    l.ready = j_bool(*o, "ready", false);
+    l.disk_capacity_bytes = j_u64(*o, "disk_capacity_bytes");
+    l.staging_capacity_bytes = j_u64(*o, "staging_capacity_bytes");
+    l.directory_entries = j_u64(*o, "directory_entries");
+    l.offload_pages = j_u64(*o, "lmcache_offload_pages");
+    l.offload_skipped = j_u64(*o, "lmcache_offload_skipped");
+    l.load_hit_pages = j_u64(*o, "lmcache_load_hit_pages");
+    l.load_miss_pages = j_u64(*o, "lmcache_load_miss_pages");
+    l.load_errors = j_u64(*o, "lmcache_load_errors");
+    l.staging_active = j_i32(*o, "lmcache_staging_active");
+    append_json_value(v, l.raw_json);
+    return l;
+}
+
 SchedulerConfig parse_config(Sv raw) {
     const auto root = json::parse(raw);
     const auto* o = root.object();
@@ -121,6 +204,11 @@ SchedulerConfig parse_config(Sv raw) {
     c.tp_size = j_i32(*o, "tp_size", 1);
     c.pp_size = j_i32(*o, "pp_size", 1);
     c.ep_size = j_i32(*o, "ep_size", 1);
+    if (const auto* lm = json::get(*o, "lmcache"); lm != nullptr && lm->object() != nullptr) {
+        Str raw_lm;
+        append_json_value(*lm, raw_lm);
+        c.lmcache_json = std::move(raw_lm);
+    }
     return c;
 }
 
@@ -418,46 +506,50 @@ void apply_delta(const SglangEngineDeltaV2& d, const ItemPrepared& prep, Decoder
     }
 }
 
+I32 dispatch_wave_ctrl(const SubmitState& st, I32 token_id) {
+    int op = -1;
+    if (token_id == -2)
+        op = 1;
+    else if (token_id == -3)
+        op = 0;
+    if (st.single_cb != nullptr && st.single_cb->on_wave_batch)
+        return st.single_cb->on_wave_batch(op) ? 0 : 1;
+    if (st.batch_cb != nullptr && st.batch_cb->on_wave_batch)
+        return st.batch_cb->on_wave_batch(op) ? 0 : 1;
+    return 0;
+}
+
+I32 deliver_delta_cb(const SubmitState& st, const SglangEngineDeltaV2& delta,
+                     const DecoderResult& res,
+                     const std::shared_ptr<const DecoderTokenLogprobs>& tok_lp) {
+    if (st.single_cb != nullptr) {
+        if (delta.token_id < 0)
+            return 0;
+        const bool ok = tok_lp && st.single_cb->on_scored_token
+                            ? st.single_cb->on_scored_token(delta.token_id, tok_lp)
+                            : (!st.single_cb->on_token || st.single_cb->on_token(delta.token_id));
+        return ok ? 0 : 1;
+    }
+    if (st.batch_cb == nullptr || !st.batch_cb->on_output)
+        return 0;
+    const bool meaningful = delta.token_id >= 0 || delta.is_final != 0 ||
+                            delta.prompt_logprobs != nullptr || delta.label_logprobs != nullptr;
+    return !meaningful || st.batch_cb->on_output(delta.item_index, res, delta.is_final != 0) ? 0
+                                                                                             : 1;
+}
+
 I32 submit_on_delta(void* ctx, const SglangEngineDeltaV2* delta) noexcept {
     auto& st = *static_cast<SubmitState*>(ctx);
     if (delta == nullptr || delta->item_index >= st.results->size())
         return 1;
     try {
-        if (delta->token_id <= -2) {
-            int op = -1;
-            if (delta->token_id == -2)
-                op = 1;
-            else if (delta->token_id == -3)
-                op = 0;
-            if (st.single_cb != nullptr && st.single_cb->on_wave_batch)
-                return st.single_cb->on_wave_batch(op) ? 0 : 1;
-            if (st.batch_cb != nullptr && st.batch_cb->on_wave_batch)
-                return st.batch_cb->on_wave_batch(op) ? 0 : 1;
-            return 0;
-        }
+        if (delta->token_id <= -2)
+            return dispatch_wave_ctrl(st, delta->token_id);
         auto& res = (*st.results)[delta->item_index];
         const auto& prep = (*st.prepared)[delta->item_index];
         std::shared_ptr<const DecoderTokenLogprobs> tok_lp;
         apply_delta(*delta, prep, res, tok_lp);
-        if (st.single_cb != nullptr) {
-            if (delta->token_id >= 0) {
-                const bool ok =
-                    tok_lp && st.single_cb->on_scored_token
-                        ? st.single_cb->on_scored_token(delta->token_id, tok_lp)
-                        : (!st.single_cb->on_token || st.single_cb->on_token(delta->token_id));
-                if (!ok)
-                    return 1;
-            }
-            return 0;
-        }
-        if (st.batch_cb != nullptr && st.batch_cb->on_output) {
-            const bool meaningful = delta->token_id >= 0 || delta->is_final != 0 ||
-                                    delta->prompt_logprobs != nullptr ||
-                                    delta->label_logprobs != nullptr;
-            if (meaningful && !st.batch_cb->on_output(delta->item_index, res, delta->is_final != 0))
-                return 1;
-        }
-        return 0;
+        return deliver_delta_cb(st, *delta, res, tok_lp);
     } catch (...) {
         const std::scoped_lock lk(st.mu);
         if (!st.callback_err)
@@ -723,6 +815,8 @@ BatchMetrics EngineClient::metrics() const {
     m.admission_waiting_for_capacity = j_i32(*o, "admission_waiting_for_capacity");
     if (const auto* d = json::get(*o, "dep"); d != nullptr && d->object() != nullptr)
         parse_dep_metrics(*d->object(), m);
+    if (const auto* lm = json::get(*o, "lmcache"); lm != nullptr && lm->object() != nullptr)
+        m.lmcache = parse_lmcache_metrics(*lm);
     return m;
 }
 

@@ -95,11 +95,14 @@ void EngineService::cancel_ticket(const Ticket& ticket) noexcept {
 void EngineService::drain_ticket(const Ticket& ticket) noexcept {
     (void)ticket;
 }
+std::string EngineService::lmcache_config_json() const {
+    return {};
+}
 void EngineService::validate_args(int argc, const char* const* argv) {
     (void)parse_options(argc, argv);
 }
 std::unique_ptr<EngineService> EngineService::create(int argc, const char* const* argv,
-                                                     ModelProvider prov) {
+                                                     ModelProvider prov, KvCacheProvider kv_prov) {
     auto o = parse_options(argc, argv);
     chk(prov.api != nullptr && prov.api->struct_size >= sizeof(SglangModelV2) &&
             prov.ctx != nullptr,
@@ -132,7 +135,7 @@ std::unique_ptr<EngineService> EngineService::create(int argc, const char* const
         o.config.mtp_steps = o.dep.mtp_steps;
         o.dep.cuda_graphs = static_cast<int32_t>(o.config.eager == 0);
         dep = true;
-        svc = make_dep_engine(prov, o);
+        svc = make_dep_engine(prov, kv_prov, b.cache_identity, o);
     }
     svc->cfg_ = o.config;
     svc->dep_ = dep;

@@ -72,6 +72,8 @@ typedef struct SglangOpsDeepSeekSamplingEngramV1 SglangOpsDeepSeekSamplingEngram
 typedef struct SglangOpsDeepSeekMegaMoeV1 SglangOpsDeepSeekMegaMoeV1;
 typedef struct SglangOpsDeepSeekDsparkV1 SglangOpsDeepSeekDsparkV1;
 typedef struct SglangOpsDeepSeekVisionV1 SglangOpsDeepSeekVisionV1;
+typedef struct SglangOpsDeepSeekKvGatherV1 SglangOpsDeepSeekKvGatherV1;
+typedef struct SglangOpsDeepSeekKvScatterV1 SglangOpsDeepSeekKvScatterV1;
 typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #endif
 #define SGLANG_OPS_DEEPSEEK_DEP_RANKS INT32_C(4)
@@ -80,6 +82,8 @@ typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_ROW_U64 INT32_C(32)
 #define SGLANG_OPS_DEEPSEEK_DRAFT_BLOCK_SIZE INT32_C(5)
 #define SGLANG_OPS_DEEPSEEK_DRAFT_CTX_MAX_LANES INT32_C(64)
+#define SGLANG_OPS_DEEPSEEK_KV_OWNERS INT32_C(4)
+#define SGLANG_OPS_DEEPSEEK_KV_PAGE_BYTES UINT32_C(227840)
 struct SglangOpsDeepSeekGemmCacheV1;
 struct SglangOpsDeepSeekMatrixV1 {
     const void* data;
@@ -482,6 +486,22 @@ struct SglangOpsDeepSeekVisionBoundsV1 {
 struct SglangOpsDeepSeekVocabShardsV1 {
     const void* ptr[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
 };
+struct SglangOpsDeepSeekKvGatherV1 {
+    const void* global_ptrs[SGLANG_OPS_DEEPSEEK_KV_OWNERS];
+    const void* key_ptrs[SGLANG_OPS_DEEPSEEK_KV_OWNERS];
+    const uint32_t* d_page_ids;
+    void* flat_buf;
+    uint32_t num_pages;
+    uint32_t page_capacity;
+};
+struct SglangOpsDeepSeekKvScatterV1 {
+    void* global_ptrs[SGLANG_OPS_DEEPSEEK_KV_OWNERS];
+    void* key_ptrs[SGLANG_OPS_DEEPSEEK_KV_OWNERS];
+    const uint32_t* d_page_ids;
+    const void* flat_buf;
+    uint32_t num_pages;
+    uint32_t page_capacity;
+};
 struct SglangOpsDeepSeekLinearV1 {
     cudaError_t (*linear)(const void* in, SglangOpsDeepSeekMatrixV1 w, void* out, int32_t n,
                           uint8_t in_t, uint8_t out_t, cudaStream_t s);
@@ -711,6 +731,8 @@ struct SglangOpsDeepSeekV41V1 {
     SglangOpsDeepSeekMegaMoeV1 megamoe;
     SglangOpsDeepSeekDsparkV1 dspark;
     SglangOpsDeepSeekVisionV1 vision;
+    cudaError_t (*gather_kv_pages_256)(const SglangOpsDeepSeekKvGatherV1* req, cudaStream_t s);
+    cudaError_t (*scatter_kv_pages_256)(const SglangOpsDeepSeekKvScatterV1* req, cudaStream_t s);
 };
 #undef SGLANG_OPS_DS_VOID
 #endif

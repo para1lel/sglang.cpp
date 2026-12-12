@@ -25,6 +25,7 @@ CORE_INC = ROOT / "core/include"
 DEFAULT_PIXI = Path("/data1/shared/dongwu.chen/.pixi/envs/default/bin")
 EXPECTED_PACKAGES = {
     "inference-engine",
+    "kvcache-lmcache",
     "model-deepseek-v41",
     "model-qwen",
     "ops-deepseek-v41",

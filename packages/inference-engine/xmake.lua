@@ -10,6 +10,7 @@ target("sglang-inference-engine")
     add_deps("sglang_json")
     add_includedirs("include", core_headers)
     add_syslinks("pthread")
-    add_files("src/dep_page_cache.cpp", "src/model_adapter.cpp", "src/batch_engine.cpp",
-              "src/dep_engine.cpp", "src/engine_service.cpp", "src/plugin.cpp")
+    add_files("src/dep_page_cache.cpp", "src/dep_lmcache.cpp", "src/dep_state.cpp",
+              "src/model_adapter.cpp", "src/batch_engine.cpp", "src/dep_engine.cpp",
+              "src/engine_service.cpp", "src/plugin.cpp")
 target_end()

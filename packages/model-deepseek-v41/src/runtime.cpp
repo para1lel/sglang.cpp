@@ -616,6 +616,34 @@ int32_t rt_advance(Sess* s, uint64_t step_id, const SglangModelAdvancePlanV2* pl
 const SglangModelScalarProfileV2* rt_profile(void* p) {
     return &rt_of(p).profile;
 }
+int32_t rt_kv_staging_acquire(Sess* s, i32 rank, uint32_t page_count, SglangModelKvStagingV2* out,
+                              Err* err) {
+    if (s == nullptr || out == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek KV staging acquire arguments");
+    return s->session.kv_staging_acquire({rank, page_count}, out, err);
+}
+void rt_kv_staging_release(Sess* s, uint64_t handle) {
+    if (s != nullptr)
+        s->session.kv_staging_release(handle);
+}
+int32_t rt_kv_pages_export_async(Sess* s, i32 rank, const uint32_t* page_ids, uint32_t page_count,
+                                 uint64_t staging_handle, Err* err) {
+    if (s == nullptr || page_ids == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek KV export arguments");
+    return s->session.kv_pages_export_async({rank, page_ids, page_count, staging_handle}, err);
+}
+int32_t rt_kv_pages_import_async(Sess* s, i32 rank, const uint32_t* page_ids, uint32_t page_count,
+                                 uint64_t staging_handle, Err* err) {
+    if (s == nullptr || page_ids == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek KV import arguments");
+    return s->session.kv_pages_import_async({rank, page_ids, page_count, staging_handle}, err);
+}
+int32_t rt_kv_transfer_wait(Sess* s, uint64_t staging_handle, int64_t timeout_ns, i32* ready_out,
+                            Err* err) {
+    if (s == nullptr || ready_out == nullptr)
+        return set_err(err, kInv, "Invalid DeepSeek KV transfer wait arguments");
+    return s->session.kv_transfer_wait({staging_handle, timeout_ns}, ready_out, err);
+}
 constexpr SglangModelV2 kModelApi{
     sizeof(SglangModelV2),
     rt_profile,
@@ -636,6 +664,11 @@ constexpr SglangModelV2 kModelApi{
     rt_admit,
     rt_cancel,
     rt_advance,
+    rt_kv_staging_acquire,
+    rt_kv_staging_release,
+    rt_kv_pages_export_async,
+    rt_kv_pages_import_async,
+    rt_kv_transfer_wait,
 };
 constexpr SglangCapabilitySpecV1 capabilities[]{
     {SGLANG_MODEL_CAPABILITY_V2, SGLANG_MODEL_VERSION_V2},

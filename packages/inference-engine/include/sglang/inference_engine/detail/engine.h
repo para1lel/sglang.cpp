@@ -1,4 +1,5 @@
 #pragma once
+#include "sglang/abi/kvcache.h"
 #include "sglang/abi/model.h"
 #include "sglang/inference_engine/dep_page_cache.h"
 #include "sglang/inference_engine/types.h"
@@ -18,6 +19,10 @@
 namespace sglang::engine {
 struct ModelProvider {
     const SglangModelV2* api = nullptr;
+    void* ctx = nullptr;
+};
+struct KvCacheProvider {
+    const SglangKvCacheExternalV1* api = nullptr;
     void* ctx = nullptr;
 };
 struct DepOptions {
@@ -49,6 +54,7 @@ struct ModelBackendInfo {
     int tp_size = 1;
     int pp_size = 1;
     int ep_size = 1;
+    std::string cache_identity;
 };
 struct ReqCallbackBox {
     const RequestOptions* options = nullptr;
@@ -60,7 +66,7 @@ int32_t finish_to_abi(std::optional<FinishReason> reason) noexcept;
 bool emit_step(const EngineStep& step, EngineResult& res);
 ModelBackendInfo read_model_backend(ModelProvider prov);
 std::string read_model_tp_ar_json(ModelProvider prov, int tp_size);
-std::string format_config_json(const EngineConfig& cfg);
+std::string format_config_json(const EngineConfig& cfg, std::string_view lmcache_json);
 std::string format_state_json(const EngineRuntimeState& st);
 std::string format_metrics_json(const EngineMetrics& m);
 std::string format_profile_json(const EngineProfile& p);
@@ -130,6 +136,16 @@ class DepModel {
     void admit(int rank, int lane, const EnginePrompt& prompt, const SglangModelDepAdmitV2& dep);
     void retire(int rank, int lane);
     void advance(std::uint64_t sequence, const DepPlans& plans, int rank_count, DepSteps& steps);
+    bool has_kv_transfer() const noexcept;
+    int32_t kv_staging_acquire(int rank, uint32_t page_count, SglangModelKvStagingV2& out,
+                               SglangErrorV1* error) const noexcept;
+    void kv_staging_release(uint64_t handle) const noexcept;
+    int32_t kv_pages_export_async(int rank, const uint32_t* page_ids, uint32_t page_count,
+                                  uint64_t staging_handle, SglangErrorV1* error) const noexcept;
+    int32_t kv_pages_import_async(int rank, const uint32_t* page_ids, uint32_t page_count,
+                                  uint64_t staging_handle, SglangErrorV1* error) const noexcept;
+    int32_t kv_transfer_wait(uint64_t staging_handle, int64_t timeout_ns, int32_t* ready_out,
+                             SglangErrorV1* error) const noexcept;
 
   private:
     ModelProvider prov_;
@@ -141,7 +157,7 @@ class EngineService {
     using Clock = std::chrono::steady_clock;
     using Ticket = std::shared_ptr<void>;
     static std::unique_ptr<EngineService> create(int argc, const char* const* argv,
-                                                 ModelProvider prov);
+                                                 ModelProvider prov, KvCacheProvider kv_prov);
     static void validate_args(int argc, const char* const* argv);
     virtual ~EngineService();
     EngineService(const EngineService&) = delete;
@@ -157,6 +173,7 @@ class EngineService {
     virtual void rethrow_failure() const = 0;
     virtual EngineRuntimeState runtime_state() const = 0;
     virtual EngineMetrics metrics() const = 0;
+    virtual std::string lmcache_config_json() const;
     virtual bool reset_prefix_cache() = 0;
     virtual bool start_profile(std::string name, std::size_t iterations) = 0;
     virtual std::optional<EngineProfile> stop_profile() = 0;
@@ -181,5 +198,7 @@ class EngineService {
     std::vector<bool> active_;
 };
 std::unique_ptr<EngineService> make_batch_engine(ModelProvider prov, EngineConfig& cfg);
-std::unique_ptr<EngineService> make_dep_engine(ModelProvider prov, const SchedulerOptions& options);
+std::unique_ptr<EngineService> make_dep_engine(ModelProvider prov, KvCacheProvider kv_prov,
+                                               std::string cache_identity,
+                                               const SchedulerOptions& options);
 }

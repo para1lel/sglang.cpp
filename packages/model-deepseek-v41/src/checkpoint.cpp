@@ -1,4 +1,5 @@
 #include "sglang/model_deepseek_v41/core.h"
+#include "sglang/model_deepseek_v41/detail/engram_host.h"
 #include "sglang/json.h"
 #include <openssl/evp.h>
 #include <sys/mman.h>
@@ -356,6 +357,26 @@ RankSlice shard_tensor_slice(ShardTransfer& xfer, const std::string& name, const
     }
     return {data, scale_data, w.rows, pos.cols};
 }
+bool load_host_embedding(std::array<RankWeights, dep_ranks>& ranks,
+                         const std::array<int, dep_ranks>& devs, const json::Object& hdr,
+                         const std::string& name, std::string_view payload) {
+    if (!name.ends_with(".engram.embed.weight"))
+        return false;
+    for (size_t l = 0; l < engram_layers.size(); ++l) {
+        if (name != "layers." + std::to_string(engram_layers[l]) + ".engram.embed.weight")
+            continue;
+        const auto w = read_tensor(hdr, name, payload);
+        if (w.dtype != "F8_E4M3" || w.rows != as<int32_t>(engram_rows[l]) ||
+            w.cols != engram_row_width)
+            throw std::invalid_argument("Invalid DeepSeek Engram embedding: " + name);
+        const auto sc = read_scales(hdr, name, payload, w, WeightFormat::mxfp8, w.cols);
+        const auto table = detail::load_engram_host_table(devs, {engram_rows[l], w.data, sc.data});
+        for (auto& rank : ranks)
+            rank.engram_host_[l] = table;
+        return true;
+    }
+    return false;
+}
 void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string& name,
                  std::string_view payload, ParallelConfig par) {
     if (name.ends_with(".scale") && hdr.contains(name.substr(0, name.size() - 6) + ".weight"))
@@ -708,7 +729,8 @@ void PinnedStaging::record(int dev, cudaStream_t st) {
     s.busy = true;
 }
 Checkpoint::Checkpoint(const std::filesystem::path& dir, const std::array<int, dep_ranks>& devs,
-                       bool load_draft, SglangCapabilityV1 exec, double util, ParallelConfig par)
+                       bool load_draft, SglangCapabilityV1 exec, double util, ParallelConfig par,
+                       bool engram_host_offload)
     : parallel_(par) {
     const auto cfg = map_file(dir / "config.json");
     const auto idx = map_file(dir / "model.safetensors.index.json");
@@ -743,12 +765,45 @@ Checkpoint::Checkpoint(const std::filesystem::path& dir, const std::array<int, d
         const auto data = json::parse(raw.substr(8));
         const auto& hdr = obj(data);
         ShardTransfer xfer;
-        for (const auto& key : keys)
+        for (const auto& key : keys) {
+            if (engram_host_offload && load_host_embedding(ranks_, devs, hdr, key, payload))
+                continue;
             plan_tensor(xfer, hdr, key, payload, parallel_);
+        }
         for (int r = 0; r < dep_ranks; ++r)
             upload_rank_plan(*ranks_[r].storage_, ranks_[r].tensors_, staging[r], xfer.ranks[r]);
     }
+    if (engram_host_offload &&
+        std::ranges::any_of(ranks_.front().engram_host_, [](const auto& table) { return !table; }))
+        throw std::invalid_argument("Missing DeepSeek Engram embedding");
     identity_ = finish_digest(dig.get());
+}
+EngramOffloadInfo Checkpoint::engram_offload() const noexcept {
+    const auto& tables = ranks_.front().engram_host_;
+    if (!tables.front())
+        return {};
+    EngramOffloadInfo info;
+    info.enabled = true;
+    info.numa_node = tables.front()->numa_node;
+    info.vmm_alignment_bytes = tables.front()->vmm_alignment_bytes;
+    info.backing = info.vmm_alignment_bytes != 0 ? "cumem_host_numa" : "mmap_thp_pinned";
+    size_t mapped = 0;
+    size_t huge = 0;
+    for (const auto& table : tables) {
+        if (info.numa_node != table->numa_node)
+            info.numa_node = -1;
+        if ((tables.front()->vmm_alignment_bytes != 0) != (table->vmm_alignment_bytes != 0))
+            info.backing = "mixed";
+        info.vmm_alignment_bytes = std::min(info.vmm_alignment_bytes, table->vmm_alignment_bytes);
+        info.host_bytes += sizeof(EngramPackedRow) * table->total_rows;
+        mapped += table->mapped_bytes;
+        huge += table->huge_page_bytes;
+    }
+    info.huge_pages = huge == mapped;
+    info.huge_page_evidence = huge != 0 ? "host_smaps_partial" : "unknown";
+    if (info.huge_pages)
+        info.huge_page_evidence = "host_smaps_full";
+    return info;
 }
 const RankWeights& Checkpoint::rank(size_t rank) const {
     return ranks_.at(rank);

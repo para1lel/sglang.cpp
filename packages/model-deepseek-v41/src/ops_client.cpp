@@ -211,10 +211,13 @@ SglangOpsDeepSeekSharedGemmOpV1 to_abi(const megamoe_detail::SharedGemmOp& op) n
 }
 }
 void bind_ops_deepseek_v41(const SglangOpsDeepSeekV41V1* api) {
-    if (api == nullptr || api->abi_version != SGLANG_OPS_DEEPSEEK_V41_ABI_V1 ||
-        api->struct_size < sizeof(SglangOpsDeepSeekV41V1))
+    if (api == nullptr || api->abi_version != SGLANG_OPS_DEEPSEEK_V41_ABI_V3 ||
+        api->struct_size != sizeof(SglangOpsDeepSeekV41V1) ||
+        api->sampling_engram.engram_gather_host == nullptr)
         throw std::invalid_argument("Incompatible sglang.ops.deepseek_v41 capability");
-    slot().store(api, std::memory_order_release);
+    const SglangOpsDeepSeekV41V1* expected = nullptr;
+    if (!slot().compare_exchange_strong(expected, api, std::memory_order_release))
+        throw std::runtime_error("sglang.ops.deepseek_v41 capability already bound");
 }
 void unbind_ops_deepseek_v41() noexcept {
     slot().store(nullptr, std::memory_order_release);
@@ -417,6 +420,16 @@ cudaError_t engram_unpack(const uint32_t* rt, int st, EngramOffsets off, Matrix 
 cudaError_t engram_gather_p2p(const int32_t* h, const uint32_t* m, EngramHashLayout l,
                               EngramPeerTables peers, void* out, int rows, cudaStream_t s) {
     return ops().sampling_engram.engram_gather_p2p(h, m, to_abi(l), to_abi(peers), out, rows, s);
+}
+cudaError_t engram_gather_host(const int32_t* h, const uint32_t* tm, EngramHashLayout l,
+                               EngramHostTableView table, void* out, int32_t rows, int32_t max_ctas,
+                               cudaStream_t s) {
+    const SglangOpsDeepSeekEngramHostTableV1 t{
+        table.packed_rows,
+        table.total_rows,
+        table.row_stride_bytes,
+    };
+    return ops().sampling_engram.engram_gather_host(h, tm, to_abi(l), t, out, rows, max_ctas, s);
 }
 cudaError_t engram_gate(void* res, const Matrix& q, const void* pr, const Matrix& k,
                         const uint16_t* imask, int rows, cudaStream_t s) {

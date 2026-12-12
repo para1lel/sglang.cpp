@@ -6,7 +6,10 @@ source "$here/deepseek-v41.sh"
 
 usage() {
     printf 'Usage: bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest> ' "$0" >&2
-    printf '[--topology <tp4|tep4|dep4>] [--eager]\n' >&2
+    printf '[--topology <tp4|tep4|dep4>] [--eager] [--lmcache-disable[=BOOL]] ' >&2
+    printf '[--engram-host-offload [BOOL] | --engram-host-offload=BOOL ' >&2
+    printf '| --no-engram-host-offload]\n' >&2
+    printf '       Engram BOOL: true|false|1|0|on|off (default on)\n' >&2
     printf '       bash %s vllm-deepseek-v41 [--topology <tp4|tep4|dep4> | tp4|tep4|dep4]\n' \
         "$0" >&2
     exit 2
@@ -264,7 +267,20 @@ parse_native_args() {
     native_extra=()
     while (( $# > 0 )); do
         case $1 in
-            --eager) native_extra+=(--eager); shift ;;
+            --eager|--lmcache-disable|--lmcache-disable=*|--no-engram-host-offload)
+                native_extra+=("$1")
+                shift
+                ;;
+            --engram-host-offload|--engram-host-offload=*)
+                local option=$1
+                shift
+                if [[ $option == --engram-host-offload && $# -gt 0 && $1 != --* ]]; then
+                    option+="=$1"
+                    shift
+                fi
+                [[ $option =~ ^--engram-host-offload(=(true|false|1|0|on|off))?$ ]] || usage
+                native_extra+=("$option")
+                ;;
             --topology) [[ $# -ge 2 ]] || usage; requested_topology=$2; shift 2 ;;
             --topology=*) requested_topology=${1#*=}; shift ;;
             *) usage ;;

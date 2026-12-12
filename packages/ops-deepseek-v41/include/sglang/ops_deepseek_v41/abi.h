@@ -6,7 +6,7 @@
 #include <stdint.h>
 #define SGLANG_OPS_DEEPSEEK_V41_CAPABILITY "sglang.ops.deepseek_v41"
 #define SGLANG_OPS_DEEPSEEK_V41_VERSION "1.0.0"
-#define SGLANG_OPS_DEEPSEEK_V41_ABI_V1 UINT32_C(1)
+#define SGLANG_OPS_DEEPSEEK_V41_ABI_V3 UINT32_C(3)
 #ifdef __cplusplus
     #define SGLANG_OPS_DS_VOID
 #else
@@ -34,6 +34,7 @@ typedef struct SglangOpsDeepSeekEngramPackedRowV1 SglangOpsDeepSeekEngramPackedR
 typedef struct SglangOpsDeepSeekEngramOffsetsV1 SglangOpsDeepSeekEngramOffsetsV1;
 typedef struct SglangOpsDeepSeekEngramRoutesV1 SglangOpsDeepSeekEngramRoutesV1;
 typedef struct SglangOpsDeepSeekEngramPeerTablesV1 SglangOpsDeepSeekEngramPeerTablesV1;
+typedef struct SglangOpsDeepSeekEngramHostTableV1 SglangOpsDeepSeekEngramHostTableV1;
 typedef struct SglangOpsDeepSeekSlotMetaV1 SglangOpsDeepSeekSlotMetaV1;
 typedef struct SglangOpsDeepSeekRankArenaV1 SglangOpsDeepSeekRankArenaV1;
 typedef struct SglangOpsDeepSeekPeerTableV1 SglangOpsDeepSeekPeerTableV1;
@@ -72,6 +73,7 @@ typedef struct SglangOpsDeepSeekSamplingEngramV1 SglangOpsDeepSeekSamplingEngram
 typedef struct SglangOpsDeepSeekMegaMoeV1 SglangOpsDeepSeekMegaMoeV1;
 typedef struct SglangOpsDeepSeekDsparkV1 SglangOpsDeepSeekDsparkV1;
 typedef struct SglangOpsDeepSeekVisionV1 SglangOpsDeepSeekVisionV1;
+typedef struct SglangOpsDeepSeekKvPageIds SglangOpsDeepSeekKvPageIds;
 typedef struct SglangOpsDeepSeekKvGatherV1 SglangOpsDeepSeekKvGatherV1;
 typedef struct SglangOpsDeepSeekKvScatterV1 SglangOpsDeepSeekKvScatterV1;
 typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
@@ -83,6 +85,7 @@ typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #define SGLANG_OPS_DEEPSEEK_DRAFT_BLOCK_SIZE INT32_C(5)
 #define SGLANG_OPS_DEEPSEEK_DRAFT_CTX_MAX_LANES INT32_C(64)
 #define SGLANG_OPS_DEEPSEEK_KV_OWNERS INT32_C(4)
+#define SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES UINT32_C(64)
 #define SGLANG_OPS_DEEPSEEK_KV_PAGE_BYTES UINT32_C(227840)
 struct SglangOpsDeepSeekGemmCacheV1;
 struct SglangOpsDeepSeekMatrixV1 {
@@ -254,6 +257,11 @@ struct SglangOpsDeepSeekEngramRoutesV1 {
 struct SglangOpsDeepSeekEngramPeerTablesV1 {
     const uint64_t* values[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const uint64_t* scales[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+};
+struct SglangOpsDeepSeekEngramHostTableV1 {
+    const void* packed_rows;
+    uint32_t total_rows;
+    uint32_t row_stride_bytes;
 };
 struct SglangOpsDeepSeekSlotMetaV1 {
 #ifdef __cplusplus
@@ -486,10 +494,13 @@ struct SglangOpsDeepSeekVisionBoundsV1 {
 struct SglangOpsDeepSeekVocabShardsV1 {
     const void* ptr[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
 };
+struct SglangOpsDeepSeekKvPageIds {
+    uint32_t ids[SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES];
+};
 struct SglangOpsDeepSeekKvGatherV1 {
     const void* global_ptrs[SGLANG_OPS_DEEPSEEK_KV_OWNERS];
     const void* key_ptrs[SGLANG_OPS_DEEPSEEK_KV_OWNERS];
-    const uint32_t* d_page_ids;
+    SglangOpsDeepSeekKvPageIds page_ids;
     void* flat_buf;
     uint32_t num_pages;
     uint32_t page_capacity;
@@ -497,7 +508,7 @@ struct SglangOpsDeepSeekKvGatherV1 {
 struct SglangOpsDeepSeekKvScatterV1 {
     void* global_ptrs[SGLANG_OPS_DEEPSEEK_KV_OWNERS];
     void* key_ptrs[SGLANG_OPS_DEEPSEEK_KV_OWNERS];
-    const uint32_t* d_page_ids;
+    SglangOpsDeepSeekKvPageIds page_ids;
     const void* flat_buf;
     uint32_t num_pages;
     uint32_t page_capacity;
@@ -639,6 +650,10 @@ struct SglangOpsDeepSeekSamplingEngramV1 {
                                      int32_t rows, cudaStream_t s);
     cudaError_t (*engram_gate)(void* res, const void* qw, const void* proj, const void* kw,
                                const uint16_t* imask, int32_t rows, cudaStream_t s);
+    cudaError_t (*engram_gather_host)(const int32_t* h, const uint32_t* tm,
+                                      SglangOpsDeepSeekEngramHashLayoutV1 l,
+                                      SglangOpsDeepSeekEngramHostTableV1 table, void* out,
+                                      int32_t rows, int32_t max_ctas, cudaStream_t s);
 };
 struct SglangOpsDeepSeekMegaMoeV1 {
     SglangOpsDeepSeekGemmCacheV1* (*create_gemm_cache)(SGLANG_OPS_DS_VOID);

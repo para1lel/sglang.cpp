@@ -13,10 +13,8 @@ class LmcacheService {
     LmcacheService& operator=(const LmcacheService&) = delete;
     LmcacheService(LmcacheService&&) = delete;
     LmcacheService& operator=(LmcacheService&&) = delete;
-    bool start(std::string& err);
-    void activate() noexcept;
+    bool activate(std::string& err);
     void quiesce() noexcept;
-    void stop() noexcept;
     void info(SglangKvCacheInfoV1* out) const noexcept;
     bool ready() const noexcept;
     uint32_t lookup_prefix_hint(const SglangKvKeyV1* keys, uint32_t key_count) const noexcept;

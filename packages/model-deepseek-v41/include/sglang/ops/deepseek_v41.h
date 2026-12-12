@@ -22,6 +22,15 @@ inline constexpr int32_t attention_prefill = 0, attention_decode = 1, head_width
                          retained_projection_pair_min_rows = 33,
                          retained_projection_pair_max_rows = 384, qkv_projection_input_width = 5120,
                          qkv_projection_query_rank = 1280;
+struct EngramHashLayout;
+struct EngramHostTableView {
+    const void* packed_rows;
+    uint32_t total_rows;
+    uint32_t row_stride_bytes;
+};
+cudaError_t engram_gather_host(const int32_t* h, const uint32_t* tm, EngramHashLayout l,
+                               EngramHostTableView table, void* out, int32_t rows, int32_t max_ctas,
+                               cudaStream_t s);
 struct Matrix {
     const void* data;
     const uint8_t* scales;

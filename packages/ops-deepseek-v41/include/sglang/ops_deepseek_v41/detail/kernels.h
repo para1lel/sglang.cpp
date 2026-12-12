@@ -40,6 +40,10 @@ cudaError_t engram_gather_p2p(const int32_t* h, const uint32_t* tm,
                               cudaStream_t s);
 cudaError_t engram_gate(void* res, const void* qw, const void* proj, const void* kw,
                         const uint16_t* imask, int32_t rows, cudaStream_t s);
+cudaError_t engram_gather_host(const int32_t* h, const uint32_t* tm,
+                               SglangOpsDeepSeekEngramHashLayoutV1 l,
+                               SglangOpsDeepSeekEngramHostTableV1 table, void* out, int32_t rows,
+                               int32_t max_ctas, cudaStream_t s);
 SglangOpsDeepSeekGemmCacheV1* create_gemm_cache();
 void destroy_gemm_cache(SglangOpsDeepSeekGemmCacheV1* cache) noexcept;
 size_t routed_gemm_workspace_bytes(const SglangOpsDeepSeekRoutedWorkspaceSpecV1* spec);

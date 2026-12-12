@@ -33,6 +33,7 @@ struct Settings {
     int32_t device = 0, draft_steps = 5, tp_size = 1, dp_size = dep_ranks, ep_size = dep_ranks;
     double utilization = default_gpu_memory_utilization;
     bool model_sampling = true;
+    bool engram_host_offload = true;
 };
 struct DeepSeekConstraint {
     DeepSeekConstraint(const SglangTokenizerV2* api, SglangConstraintHandleV2* handle,
@@ -79,6 +80,7 @@ struct Runtime {
     uint64_t startup;
     std::mutex session_mutex;
     std::vector<Session*> sessions;
+    SglangModelSessionV2* retired_sessions = nullptr;
     bool active = false;
 };
 std::shared_ptr<const DeepSeekConstraint> native_constraint(const void* inst,

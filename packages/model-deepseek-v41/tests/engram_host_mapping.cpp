@@ -1,10 +1,15 @@
 #include "sglang/model_deepseek_v41/detail/engram_host.h"
 #include <cuda.h>
+#include <linux/mempolicy.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -21,9 +26,20 @@ constexpr unsigned rows = 8193;
 constexpr size_t stride = 264;
 static_assert(sizeof(model::EngramPackedRow) == stride);
 
-enum class Path { vmm, fallback, partial };
+#ifdef MADV_COLLAPSE
+constexpr int collapse = MADV_COLLAPSE;
+#else
+constexpr int collapse = 25;
+#endif
+constexpr size_t node_count = 4096;
+constexpr size_t word_bits = std::numeric_limits<unsigned long>::digits;
+using NodeMask = std::array<unsigned long, node_count / word_bits>;
+
+enum class Path { vmm, fallback, collapse_failure, partial };
 struct Observation {
     Path path = Path::vmm;
+    int requested_node = -1;
+    bool collapse_before_pin = false, injected = false;
     CUdeviceptr base = 0;
     CUmemGenericAllocationHandle handle{};
     size_t extent = 0;
@@ -62,6 +78,8 @@ void driver(CUresult result, const char* operation) {
 }
 
 extern "C" {
+decltype(cuDeviceGetAttribute) real_attribute asm("__real_cuDeviceGetAttribute");
+decltype(cuDeviceGetAttribute) get_attribute asm("__wrap_cuDeviceGetAttribute");
 decltype(cuMemMap) real_map asm("__real_cuMemMap");
 decltype(cuMemMap) map_chunk asm("__wrap_cuMemMap");
 decltype(cuMemSetAccess) real_access asm("__real_cuMemSetAccess");
@@ -79,8 +97,26 @@ AliasLookup real_alias asm("__real_cudaHostGetDevicePointer");
 AliasLookup get_alias asm("__wrap_cudaHostGetDevicePointer");
 decltype(cudaHostUnregister) real_unregister asm("__real_cudaHostUnregister");
 decltype(cudaHostUnregister) unregister_host asm("__wrap_cudaHostUnregister");
+decltype(madvise) real_advise asm("__real_madvise");
+decltype(madvise) advise_host asm("__wrap_madvise");
 decltype(munmap) real_munmap asm("__real_munmap");
 decltype(munmap) unmap_host asm("__wrap_munmap");
+
+CUresult get_attribute(int* value, CUdevice_attribute attr, CUdevice device) {
+    auto& s = observed();
+    if (s.requested_node >= 0 && device == devices.front()) {
+        if (attr == CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID) {
+            *value = s.requested_node;
+            return CUDA_SUCCESS;
+        }
+        if (attr == CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) {
+            s.denied = true;
+            *value = 0;
+            return CUDA_SUCCESS;
+        }
+    }
+    return real_attribute(value, attr, device);
+}
 
 CUresult map_chunk(CUdeviceptr ptr, size_t size, size_t offset, CUmemGenericAllocationHandle handle,
                    unsigned long long flags) {
@@ -104,7 +140,7 @@ CUresult set_access(CUdeviceptr ptr, size_t size, const CUmemAccessDesc* desc, s
     auto& s = observed();
     if (!s.mapped || ptr != s.base || size != s.extent)
         s.invalid = true;
-    if (s.path == Path::fallback) {
+    if (s.path == Path::fallback || s.path == Path::collapse_failure) {
         s.denied = true;
         return CUDA_ERROR_NOT_SUPPORTED;
     }
@@ -141,8 +177,24 @@ CUresult free_address(CUdeviceptr ptr, size_t size) {
         s.reserved = false;
     return result;
 }
+int advise_host(void* ptr, size_t size, int advice) noexcept {
+    auto& s = observed();
+    if (advice != collapse)
+        return real_advise(ptr, size, advice);
+    if (s.host != nullptr || s.registered)
+        s.invalid = true;
+    s.host = ptr;
+    s.host_bytes = size;
+    if (s.path == Path::collapse_failure) {
+        s.injected = true;
+        errno = EAGAIN;
+        return -1;
+    }
+    return real_advise(ptr, size, advice);
+}
 cudaError_t register_host(void* ptr, size_t size, unsigned flags) {
     auto& s = observed();
+    s.collapse_before_pin = s.host == ptr && s.host_bytes == size;
     constexpr unsigned required = cudaHostRegisterMapped | cudaHostRegisterPortable;
     if (!released_vmm() || !current(devices.front()) || (flags & required) != required)
         s.invalid = true;
@@ -287,10 +339,35 @@ void check_vmm(const detail::EngramHostTable& table) {
                 "missing shared read/write VMM alias");
     }
 }
+NodeMask single_node(size_t node) {
+    NodeMask mask{};
+    mask[node / word_bits] = 1UL << (node % word_bits);
+    return mask;
+}
+void check_binding(const detail::EngramHostTable& table) {
+    const auto& s = observed();
+    require(table.numa_node == s.requested_node, "fallback did not report the allowed NUMA node");
+    const auto expected = single_node(static_cast<size_t>(s.requested_node));
+    for (size_t offset = 0; offset < s.host_bytes; offset += huge_page) {
+        auto* address = static_cast<char*>(s.host) + offset;
+        int mode = -1;
+        NodeMask actual{};
+        require(std::invoke(::syscall, SYS_get_mempolicy, &mode, actual.data(), node_count, address,
+                            MPOL_F_ADDR) == 0,
+                "cannot read fallback NUMA policy");
+        require(mode == MPOL_BIND && actual == expected, "fallback has the wrong NUMA policy");
+    }
+    std::cout << "fallback MPOL_BIND node=" << table.numa_node << '\n';
+}
 void check_fallback(const detail::EngramHostTable& table) {
     const auto& s = observed();
     require(s.denied && released_vmm(), "failed VMM setup was not unwound before fallback");
     require(s.registered && s.anonymous && s.ranks == devices.size(), "missing registered region");
+    require(s.collapse_before_pin, "MADV_COLLAPSE did not cover the region before registration");
+    if (s.path == Path::collapse_failure)
+        require(s.injected, "MADV_COLLAPSE fault was not injected");
+    if (s.requested_node >= 0)
+        check_binding(table);
     const auto address = reinterpret_cast<uintptr_t>(s.host);
     require(table.vmm_alignment_bytes == 0 && table.mapped_bytes == s.host_bytes &&
                 s.host_bytes % huge_page == 0 && address % huge_page == 0,
@@ -316,8 +393,8 @@ void check_deferred() {
     s.hold = false;
     require(detail::retry_engram_host_releases(), "deferred cleanup failed after clearing fault");
 }
-void shared_release(Path path, std::string_view expected, bool defer) {
-    observed() = {.path = path};
+void shared_release(Path path, std::string_view expected, bool defer, int node = -1) {
+    observed() = {.path = path, .requested_node = node};
     auto owner = load(expected);
     const std::weak_ptr weak(owner);
     require(owner && current(caller), "load failed to publish a table or restore caller device");
@@ -344,7 +421,10 @@ void shared_release(Path path, std::string_view expected, bool defer) {
         const auto* backing = path == Path::vmm ? "cumem_host_numa" : "mmap_thp_pinned";
         std::cout << backing << " rows=" << rows << " aliases=" << devices.size()
                   << " mapped_bytes=" << last->mapped_bytes
-                  << " huge_page_bytes=" << last->huge_page_bytes << '\n';
+                  << " huge_page_bytes=" << last->huge_page_bytes;
+        if (path != Path::vmm)
+            std::cout << " collapse_before_pin=1 injected_eagain=" << observed().injected;
+        std::cout << '\n';
     }
     observed().hold = defer;
     last.reset();
@@ -352,6 +432,39 @@ void shared_release(Path path, std::string_view expected, bool defer) {
     if (defer)
         check_deferred();
     check_released();
+}
+void allowed_nodes(std::string_view expected) {
+    NodeMask allowed{};
+    if (std::invoke(::syscall, SYS_get_mempolicy, nullptr, allowed.data(), node_count, nullptr,
+                    MPOL_F_MEMS_ALLOWED) != 0) {
+        const int error = errno;
+        require(error == EPERM || error == EACCES || error == ENOSYS,
+                "cannot enumerate allowed NUMA nodes");
+        std::cout << "NUMA policy unavailable get_mempolicy errno=" << error << '\n';
+        return;
+    }
+    unsigned tested = 0;
+    for (size_t node = 0; node < node_count && tested < 2; ++node) {
+        if ((allowed[node / word_bits] & (1UL << (node % word_bits))) == 0)
+            continue;
+        auto* probe =
+            mmap(nullptr, huge_page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        require(probe != MAP_FAILED, "cannot allocate NUMA control region");
+        const auto mask = single_node(node);
+        const auto result = std::invoke(::syscall, SYS_mbind, probe, huge_page, MPOL_BIND,
+                                        mask.data(), node_count, 0UL);
+        const int error = errno;
+        require(munmap(probe, huge_page) == 0, "cannot release NUMA control region");
+        if (result != 0) {
+            require(error == EPERM || error == EACCES || error == ENOSYS || error == EINVAL,
+                    "unexpected NUMA control bind failure");
+            std::cout << "NUMA binding unavailable node=" << node << " errno=" << error << '\n';
+            continue;
+        }
+        shared_release(Path::fallback, expected, false, static_cast<int>(node));
+        ++tested;
+    }
+    std::cout << "NUMA bindings checked=" << tested << '\n';
 }
 void partial_setup(std::string_view expected) {
     observed() = {.path = Path::partial};
@@ -382,6 +495,8 @@ int main(int argc, char* const* argv) {
             shared_release(path, expected, false);
             shared_release(path, expected, true);
         }
+        shared_release(Path::collapse_failure, expected, false);
+        allowed_nodes(expected);
         partial_setup(expected);
         for (const auto device : devices) {
             check_cuda(cudaSetDevice(device));

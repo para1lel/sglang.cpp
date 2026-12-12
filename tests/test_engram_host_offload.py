@@ -45,6 +45,7 @@ LINK = [
     "-ldl",
 ]
 WRAPPED = (
+    "cuDeviceGetAttribute",
     "cuMemMap",
     "cuMemSetAccess",
     "cuMemUnmap",
@@ -53,6 +54,7 @@ WRAPPED = (
     "cudaHostRegister",
     "cudaHostGetDevicePointer",
     "cudaHostUnregister",
+    "madvise",
     "munmap",
 )
 

@@ -281,10 +281,11 @@ bool bind_node(const Allocation& alloc) {
         return false;
     constexpr size_t bits = std::numeric_limits<unsigned long>::digits;
     const auto id = static_cast<size_t>(alloc.table.numa_node);
-    std::vector<unsigned long> mask((id / bits) + 1);
-    mask.back() = 1UL << (id % bits);
+    const auto maxnode = id + 2;
+    std::vector<unsigned long> mask((maxnode + bits - 1) / bits);
+    mask[id / bits] = 1UL << (id % bits);
     return std::invoke(::syscall, SYS_mbind, alloc.host, alloc.table.mapped_bytes, MPOL_BIND,
-                       mask.data(), id + 1, 0UL) == 0;
+                       mask.data(), maxnode, 0UL) == 0;
 }
 void prefault(void* address, size_t bytes) {
     const long page = sysconf(_SC_PAGESIZE);
@@ -318,17 +319,17 @@ void allocate_anonymous(Allocation& alloc, const Devices& devices, size_t bytes)
         alloc.table.numa_node = -1;
     static_cast<void>(madvise(alloc.host, extent, MADV_HUGEPAGE));
     prefault(alloc.host, extent);
-    check_headroom(0);
-    check_cuda(
-        cudaHostRegister(alloc.host, extent, cudaHostRegisterMapped | cudaHostRegisterPortable),
-        "Register Engram host table");
-    alloc.registered_on = devices.front();
 #ifdef MADV_COLLAPSE
     constexpr int collapse = MADV_COLLAPSE;
 #else
     constexpr int collapse = 25;
 #endif
     static_cast<void>(madvise(alloc.host, extent, collapse));
+    check_headroom(0);
+    check_cuda(
+        cudaHostRegister(alloc.host, extent, cudaHostRegisterMapped | cudaHostRegisterPortable),
+        "Register Engram host table");
+    alloc.registered_on = devices.front();
     for (size_t rank = 0; rank < devices.size(); ++rank) {
         const DeviceGuard guard(devices[rank]);
         void* alias = nullptr;

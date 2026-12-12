@@ -240,15 +240,18 @@ Settings read_settings(const SglangPluginArgsV1& args) {
         const std::string_view arg(args.argv[i]);
         const auto eq = arg.find('=');
         const auto k = arg.substr(0, eq);
-        if (k == "--engram-host-offload") {
-            s.engram_host_offload =
-                eq == std::string_view::npos || engram_host_offload_value(arg.substr(eq + 1));
-            continue;
-        }
-        if (k == "--no-engram-host-offload") {
-            if (eq != std::string_view::npos)
+        const bool positive = k == "--engram-host-offload";
+        if (positive || k == "--no-engram-host-offload") {
+            const bool attached = eq != std::string_view::npos;
+            if (!attached &&
+                (i + 1 == args.argc || std::string_view(args.argv[i + 1]).starts_with("--"))) {
+                s.engram_host_offload = positive;
+                continue;
+            }
+            if (!positive)
                 throw std::invalid_argument("--no-engram-host-offload takes no value");
-            s.engram_host_offload = false;
+            s.engram_host_offload =
+                engram_host_offload_value(attached ? arg.substr(eq + 1) : args.argv[++i]);
             continue;
         }
         if (!std::ranges::contains(kKeys, k))
@@ -754,8 +757,9 @@ struct OpsBindGuard {
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
                          " [--tp 1|4] [--dp 1|4] [--ep 1|4] [--dep-mtp-steps 0|5]"
-                         " [--engram-host-offload[=true|false|1|0|on|off]"
-                         " | --no-engram-host-offload] (default on)\n";
+                         " [--engram-host-offload [BOOL] | --engram-host-offload=BOOL"
+                         " | --no-engram-host-offload]"
+                         " (BOOL: true|false|1|0|on|off, default on)\n";
 int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void** out, Err* err) {
     if (host == nullptr || args == nullptr || out == nullptr)
         return set_err(err, kInv, "Invalid DeepSeek plugin start arguments");

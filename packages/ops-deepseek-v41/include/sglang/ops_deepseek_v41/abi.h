@@ -6,7 +6,7 @@
 #include <stdint.h>
 #define SGLANG_OPS_DEEPSEEK_V41_CAPABILITY "sglang.ops.deepseek_v41"
 #define SGLANG_OPS_DEEPSEEK_V41_VERSION "1.0.0"
-#define SGLANG_OPS_DEEPSEEK_V41_ABI_V1 UINT32_C(1)
+#define SGLANG_OPS_DEEPSEEK_V41_ABI_V2 UINT32_C(2)
 #ifdef __cplusplus
     #define SGLANG_OPS_DS_VOID
 #else
@@ -34,6 +34,7 @@ typedef struct SglangOpsDeepSeekEngramPackedRowV1 SglangOpsDeepSeekEngramPackedR
 typedef struct SglangOpsDeepSeekEngramOffsetsV1 SglangOpsDeepSeekEngramOffsetsV1;
 typedef struct SglangOpsDeepSeekEngramRoutesV1 SglangOpsDeepSeekEngramRoutesV1;
 typedef struct SglangOpsDeepSeekEngramPeerTablesV1 SglangOpsDeepSeekEngramPeerTablesV1;
+typedef struct SglangOpsDeepSeekEngramHostTableV1 SglangOpsDeepSeekEngramHostTableV1;
 typedef struct SglangOpsDeepSeekSlotMetaV1 SglangOpsDeepSeekSlotMetaV1;
 typedef struct SglangOpsDeepSeekRankArenaV1 SglangOpsDeepSeekRankArenaV1;
 typedef struct SglangOpsDeepSeekPeerTableV1 SglangOpsDeepSeekPeerTableV1;
@@ -254,6 +255,11 @@ struct SglangOpsDeepSeekEngramRoutesV1 {
 struct SglangOpsDeepSeekEngramPeerTablesV1 {
     const uint64_t* values[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const uint64_t* scales[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+};
+struct SglangOpsDeepSeekEngramHostTableV1 {
+    const void* packed_rows;
+    uint32_t total_rows;
+    uint32_t row_stride_bytes;
 };
 struct SglangOpsDeepSeekSlotMetaV1 {
 #ifdef __cplusplus
@@ -639,6 +645,10 @@ struct SglangOpsDeepSeekSamplingEngramV1 {
                                      int32_t rows, cudaStream_t s);
     cudaError_t (*engram_gate)(void* res, const void* qw, const void* proj, const void* kw,
                                const uint16_t* imask, int32_t rows, cudaStream_t s);
+    cudaError_t (*engram_gather_host)(const int32_t* h, const uint32_t* tm,
+                                      SglangOpsDeepSeekEngramHashLayoutV1 l,
+                                      SglangOpsDeepSeekEngramHostTableV1 table, void* out,
+                                      int32_t rows, int32_t max_ctas, cudaStream_t s);
 };
 struct SglangOpsDeepSeekMegaMoeV1 {
     SglangOpsDeepSeekGemmCacheV1* (*create_gemm_cache)(SGLANG_OPS_DS_VOID);

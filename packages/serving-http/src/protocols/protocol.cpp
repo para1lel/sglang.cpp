@@ -70,6 +70,7 @@ struct BackendInfo {
     int draft_seed_min_rows = 0;
     int draft_seed_max_rows = 0;
     U64 startup_monotonic_ns = 0;
+    Str engram_offload;
 };
 int j_int(const JObj& o, Sv k, int def = 0) {
     const auto* v = json::get(o, k);
@@ -112,8 +113,9 @@ bool j_bool(const JObj& o, Sv k, bool def = false) {
     return def;
 }
 BackendInfo read_backend(const Tokenizer& tok) {
+    constexpr json::OrderedMember members[]{{"engram_offload", true}};
     const auto raw = tok.query_json("backend");
-    const auto parsed = json::parse(raw, json::ParseOptions{});
+    const auto parsed = json::parse(raw, {.ordered_members = members});
     const auto* o = parsed.object();
     if (o == nullptr)
         throw Run("Model returned invalid backend JSON");
@@ -136,6 +138,9 @@ BackendInfo read_backend(const Tokenizer& tok) {
     b.draft_seed_min_rows = j_int(*o, "draft_seed_min_rows", 0);
     b.draft_seed_max_rows = j_int(*o, "draft_seed_max_rows", 0);
     b.startup_monotonic_ns = j_u64(*o, "startup_monotonic_ns", 0);
+    if (const auto* v = json::get(*o, "engram_offload");
+        v != nullptr && v->ordered_object() != nullptr)
+        b.engram_offload = model_json(*v);
     return b;
 }
 double startup_seconds(const Tokenizer& tok, Clock::time_point started_at) {
@@ -222,7 +227,8 @@ Str server_info(const ServingAppOptions& a, double up, const Bsvc& svc, const To
         "dep_max_target_rows_per_rank", J(hd, dm.max_target_rows_per_rank),
         "dep_max_waiting_per_rank", J(hd, dm.max_waiting_per_rank), "internal_states",
         R(join_raw(ist)), "mtp_seed_fc", J(!hd, R(seed)), "lmcache",
-        J(lmc.has_value(), R(lmc ? lmc->raw_json : Str{})));
+        J(lmc.has_value(), R(lmc ? lmc->raw_json : Str{})), "engram_offload",
+        J(!b.engram_offload.empty(), R(b.engram_offload)));
 }
 bool check_req_headers(const HttpRequestView& in, const Socket& c, const NGen* ng) {
     const auto p = matchable_route_path(in.path);

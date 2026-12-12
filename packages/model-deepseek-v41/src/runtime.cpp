@@ -1,6 +1,8 @@
 #include "sglang/model_deepseek_v41/runtime.h"
 #include "sglang/json.h"
+#include "sglang/model_deepseek_v41/detail/engram_host.h"
 #include "sglang/model_deepseek_v41/detail/ops_client.h"
+#include "sglang/model_deepseek_v41/detail/target_cleanup.h"
 #include "sglang/model_deepseek_v41/protocol.h"
 #include "sglang/sha256.h"
 #include <openssl/evp.h>
@@ -19,6 +21,7 @@
 struct SglangModelSessionV2 {
     sglang::deepseek_v41::Runtime* runtime;
     sglang::deepseek_v41::Session session;
+    SglangModelSessionV2* next = nullptr;
 };
 struct SglangModelMediaV2 {
     uint64_t magic = UINT64_C(0x44535634314D4544);
@@ -224,12 +227,30 @@ void apply_setting(std::string_view k, Settings& s, std::string_view v) {
     else if (v != "deepseek_v41")
         throw std::invalid_argument("Expected deepseek_v41 for " + std::string(k));
 }
+bool engram_host_offload_value(std::string_view value) {
+    if (value == "true" || value == "1" || value == "on")
+        return true;
+    if (value == "false" || value == "0" || value == "off")
+        return false;
+    throw std::invalid_argument("Expected --engram-host-offload=true|false|1|0|on|off");
+}
 Settings read_settings(const SglangPluginArgsV1& args) {
     Settings s;
     for (int i = 1; i < args.argc; ++i) {
         const std::string_view arg(args.argv[i]);
         const auto eq = arg.find('=');
-        const auto k = eq == std::string_view::npos ? arg : arg.substr(0, eq);
+        const auto k = arg.substr(0, eq);
+        if (k == "--engram-host-offload") {
+            s.engram_host_offload =
+                eq == std::string_view::npos || engram_host_offload_value(arg.substr(eq + 1));
+            continue;
+        }
+        if (k == "--no-engram-host-offload") {
+            if (eq != std::string_view::npos)
+                throw std::invalid_argument("--no-engram-host-offload takes no value");
+            s.engram_host_offload = false;
+            continue;
+        }
         if (!std::ranges::contains(kKeys, k))
             continue;
         std::string_view val;
@@ -438,8 +459,9 @@ std::string format_profile_json(const Runtime& rt) {
 }
 std::string format_backend_json(const Runtime& rt) {
     std::ostringstream o;
-    std::string cid;
-    json::append_quoted(cid, rt.checkpoint.identity());
+    const auto offload = rt.checkpoint.engram_offload();
+    std::string quoted;
+    json::append_quoted(quoted, rt.checkpoint.identity());
     o << R"({"device":)" << rt.devices.front() << R"(,"tp_size":)" << rt.settings.tp_size
       << R"(,"dp_size":)" << rt.settings.dp_size << R"(,"ep_size":)" << rt.settings.ep_size
       << R"(,"pp_size":1,"gpu_memory_utilization":)" << rt.settings.utilization
@@ -449,7 +471,17 @@ std::string format_backend_json(const Runtime& rt) {
       << R"(,"draft_online_attention":false,"draft_wmma_seed_fc":false)"
       << R"(,"draft_seed_min_prompt_tokens":0,"draft_seed_min_rows":0)"
       << R"(,"draft_seed_max_rows":0,"startup_monotonic_ns":)" << rt.startup
-      << R"(,"cache_identity":)" << cid << '}';
+      << R"(,"cache_identity":)" << quoted;
+    quoted.clear();
+    json::append_quoted(quoted, offload.backing);
+    o << std::boolalpha << R"(,"engram_offload":{"enabled":)" << offload.enabled << R"(,"backing":)"
+      << quoted << R"(,"numa_node":)" << offload.numa_node << R"(,"host_bytes":)"
+      << offload.host_bytes << R"(,"huge_pages":)" << offload.huge_pages;
+    quoted.clear();
+    json::append_quoted(quoted, offload.huge_page_evidence);
+    o << R"(,"huge_page_evidence":)" << quoted << R"(,"vmm_alignment_bytes":)"
+      << offload.vmm_alignment_bytes << R"(,"prefetch_overlap":)" << offload.enabled
+      << R"(,"background_ctas":)" << (offload.enabled ? engram_background_ctas : 0) << "}}";
     return o.str();
 }
 std::string format_devices_json(Runtime& rt) {
@@ -545,6 +577,27 @@ int32_t rt_detokenize_piece(void* p, i32 tk, i32 sk, Str* out, Err* err) {
         return map_tok_rc(rt.tok_api.decode_piece(rt.tok_handle.get(), tk, sk, out, err), err);
     });
 }
+bool release_session(Sess* s) noexcept {
+    try {
+        s->session.quiesce();
+    } catch (...) {
+        return false;
+    }
+    delete s;
+    return true;
+}
+void drain_retired(Runtime& rt) {
+    auto** link = &rt.retired_sessions;
+    while (auto* s = *link) {
+        auto* next = s->next;
+        if (release_session(s))
+            *link = next;
+        else
+            link = &s->next;
+    }
+    if (!detail::drain_retired_targets() || rt.retired_sessions != nullptr)
+        throw std::runtime_error("DeepSeek session or target cleanup failed");
+}
 int32_t rt_session_create(void* ctx, SglangModelSessionOptionsV2* opt, Sess** out, Err* err) {
     if (ctx == nullptr || opt == nullptr || out == nullptr)
         return set_err(err, kInv, "Invalid DeepSeek session_create arguments");
@@ -552,6 +605,7 @@ int32_t rt_session_create(void* ctx, SglangModelSessionOptionsV2* opt, Sess** ou
     return guard_ok(err, [&] {
         auto& rt = rt_of(ctx);
         const std::scoped_lock lock(rt.session_mutex);
+        drain_retired(rt);
         auto s = std::make_unique<Sess>(&rt, Session(rt, *opt));
         rt.sessions.push_back(&s->session);
         opt->dep_page_capacity = s->session.page_capacity();
@@ -561,12 +615,13 @@ int32_t rt_session_create(void* ctx, SglangModelSessionOptionsV2* opt, Sess** ou
 void rt_session_destroy(Sess* s) {
     if (s == nullptr)
         return;
-    {
-        const std::scoped_lock lock(s->runtime->session_mutex);
-        std::erase(s->runtime->sessions, &s->session);
+    auto& rt = *s->runtime;
+    const std::scoped_lock lock(rt.session_mutex);
+    std::erase(rt.sessions, &s->session);
+    if (!release_session(s)) {
+        s->next = rt.retired_sessions;
+        rt.retired_sessions = s;
     }
-    s->runtime = nullptr;
-    delete s;
 }
 int32_t rt_session_control(Sess* s, i32 op, int64_t* value_inout, Err* err) {
     if (s == nullptr)
@@ -679,11 +734,18 @@ constexpr SglangDepV2 dependencies[]{
     {SGLANG_TOKENIZER_CAPABILITY, "^1.0.0", SGLANG_DEP_REQUIRED},
 };
 struct OpsBindGuard {
+    const SglangHostV2& host;
     bool active = true;
-    OpsBindGuard() = default;
+    explicit OpsBindGuard(const SglangHostV2& h) : host(h) {
+    }
     ~OpsBindGuard() {
-        if (active)
+        if (!active)
+            return;
+        const bool drained = detail::drain_retired_targets();
+        if (detail::retry_engram_host_releases() && drained)
             unbind_ops_deepseek_v41();
+        else if (host.report_fatal != nullptr)
+            host.report_fatal(host.ctx, "DeepSeek resource cleanup failed during startup unwind");
     }
     OpsBindGuard(const OpsBindGuard&) = delete;
     OpsBindGuard& operator=(const OpsBindGuard&) = delete;
@@ -691,7 +753,9 @@ struct OpsBindGuard {
     OpsBindGuard& operator=(OpsBindGuard&&) = delete;
 };
 constexpr char usage[] = "DeepSeek-V4.1-Flash: [--checkpoint PATH] [--device ORDINAL]"
-                         " [--tp 1|4] [--dp 1|4] [--ep 1|4] [--dep-mtp-steps 0|5]\n";
+                         " [--tp 1|4] [--dp 1|4] [--ep 1|4] [--dep-mtp-steps 0|5]"
+                         " [--engram-host-offload[=true|false|1|0|on|off]"
+                         " | --no-engram-host-offload] (default on)\n";
 int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void** out, Err* err) {
     if (host == nullptr || args == nullptr || out == nullptr)
         return set_err(err, kInv, "Invalid DeepSeek plugin start arguments");
@@ -707,7 +771,7 @@ int plugin_start(const SglangHostV2* host, const SglangPluginArgsV1* args, void*
                 SGLANG_RESOLVE_FOUND)
                 return kErr;
         bind_ops_deepseek_v41(static_cast<const SglangOpsDeepSeekV41V1*>(caps[1].api));
-        OpsBindGuard ops_guard{};
+        OpsBindGuard ops_guard{*host};
         *out = new Runtime(std::move(settings), {caps[0], caps[2]}, static_cast<uint64_t>(t));
         ops_guard.active = false;
         return kOk;
@@ -726,12 +790,28 @@ int plugin_quiesce(void* p, Err* e) {
         auto& rt = rt_of(p);
         rt.active = false;
         const std::scoped_lock lock(rt.session_mutex);
+        drain_retired(rt);
         for (auto* s : rt.sessions)
             s->quiesce();
     });
 }
 int plugin_stop(void* p, Err* e) {
-    delete static_cast<Runtime*>(p);
+    const auto rc = guard_ok(e, [&] {
+        if (p == nullptr)
+            return;
+        auto& rt = rt_of(p);
+        const std::scoped_lock lock(rt.session_mutex);
+        drain_retired(rt);
+        if (!rt.sessions.empty())
+            throw std::runtime_error("DeepSeek sessions still in use at stop");
+    });
+    if (rc == kOk)
+        delete static_cast<Runtime*>(p);
+    const bool released = detail::retry_engram_host_releases();
+    if (rc != kOk)
+        return rc;
+    if (!released)
+        return set_err(e, kErr, "DeepSeek Engram host table cleanup failed");
     unbind_ops_deepseek_v41();
     return set_err(e, kOk, {});
 }
@@ -848,7 +928,8 @@ Runtime::Runtime(Settings cfg, RuntimeCapabilities caps, uint64_t startup_time)
           open_tokenizer(tok_api, caps.tokenizer.context, settings.checkpoint / "tokenizer.json")),
       devices(placement(*gpu.comm, gpu_context, settings)),
       checkpoint(settings.checkpoint, devices, settings.draft_steps != 0, gpu_runtime,
-                 settings.utilization, {settings.tp_size, settings.dp_size, settings.ep_size}),
+                 settings.utilization, {settings.tp_size, settings.dp_size, settings.ep_size},
+                 settings.engram_host_offload),
       checkpoint_path(settings.checkpoint.native()),
       generation_defaults(read_gen_defaults(settings.checkpoint)), startup(startup_time) {
     profile = {};

@@ -29,6 +29,7 @@ inline constexpr int dep_ranks = 4, hidden_width = 5120, vocabulary = 129280,
                      draft_output_reduction = 4096, draft_output_width = 8192;
 inline constexpr float rms_epsilon = 1e-20F;
 namespace detail {
+struct EngramHostTable;
 inline constexpr int32_t draft_layers = 3;
 inline constexpr std::array<int32_t, 12> kFusedBkts{0, 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64};
 inline constexpr std::array<int32_t, 10> kCtxBkts{8, 16, 24, 32, 48, 64, 96, 144, 256, 384};
@@ -42,6 +43,8 @@ std::shared_ptr<CUgraphExec_st> capture_tp_exec(int32_t dev, cudaStream_t s,
                                                 const std::function<void()>& fn);
 }
 inline constexpr std::array engram_layers{1, 14};
+inline constexpr std::array<uint32_t, engram_layers.size()> engram_rows{384006168, 384016682};
+inline constexpr int engram_background_ctas = 24;
 void check_cuda(cudaError_t r);
 void check_cuda(cudaError_t r, std::string_view op);
 void copy_h2d(void* d, size_t n, const void* s, cudaStream_t st);
@@ -110,6 +113,7 @@ struct RankWeights {
     int device() const noexcept;
     std::map<std::string, Matrix, std::less<>> tensors_;
     std::shared_ptr<WeightStorage> storage_;
+    std::array<std::shared_ptr<const detail::EngramHostTable>, engram_layers.size()> engram_host_;
 };
 struct ParallelConfig {
     int32_t tp = 1, dp = dep_ranks, ep = dep_ranks;
@@ -142,9 +146,20 @@ struct PinnedStaging {
     std::array<Slot, 2> slots{};
     unsigned cur = 0;
 };
+struct EngramOffloadInfo {
+    bool enabled = false;
+    std::string_view backing = "hbm";
+    int numa_node = -1;
+    size_t host_bytes = 0;
+    bool huge_pages = false;
+    std::string_view huge_page_evidence = "disabled";
+    size_t vmm_alignment_bytes = 0;
+};
 struct Checkpoint {
     Checkpoint(const std::filesystem::path& dir, const std::array<int, dep_ranks>& devs, bool draft,
-               SglangCapabilityV1 exec, double util, ParallelConfig parallel);
+               SglangCapabilityV1 exec, double util, ParallelConfig parallel,
+               bool engram_host_offload = true);
+    EngramOffloadInfo engram_offload() const noexcept;
     const RankWeights& rank(size_t r) const;
     const std::string& identity() const noexcept;
     ParallelConfig parallel() const noexcept;
@@ -464,7 +479,12 @@ struct Engram {
     Engram(TokenizerBinding t, const std::array<const RankWeights*, dep_ranks>& w,
            const std::array<int, dep_ranks>& d, int max_rows, const SglangGpuCommV2& comm,
            SglangGpuCommGroupV2* g);
-    void apply(int l, const std::array<EngramRankBatch, dep_ranks>& b);
+    void prefetch_rank(int layer, const int32_t* hist, int rows, cudaStream_t main_stream,
+                       int rank) const;
+    void apply_prefetched_rank(int layer, const EngramRankBatch& b, int rank) const;
+    bool host_offload() const noexcept;
+    void synchronize() const;
+    void join_rank(cudaStream_t main_stream, int rank) const;
     void apply_rank_p2p(int l, const EngramRankBatch& b, int rank) const;
     size_t device_bytes() const noexcept;
     struct Storage;

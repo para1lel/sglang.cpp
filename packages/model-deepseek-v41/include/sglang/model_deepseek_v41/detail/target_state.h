@@ -1,4 +1,5 @@
 #pragma once
+#include "sglang/model_deepseek_v41/detail/target_cleanup.h"
 #include "sglang/model_deepseek_v41/runtime.h"
 #include <array>
 #include <memory>
@@ -51,6 +52,9 @@ struct TargetRankState {
     void reserve_compute(int32_t cap, std::span<const int32_t> ret);
     void select_work(bool dec) noexcept;
     size_t graph_size() const noexcept;
+    void prefetch_engram(int32_t n) const;
+    void apply_engram(int32_t layer, const uint16_t* image_mask, int32_t n) const;
+    void join_engram() const noexcept;
     void embed_tokens(int32_t n, std::span<const ImageSlice> imgs);
     void prepare_tokens(const TargetRankBatch& b, int32_t pad, bool skip_embed);
     FfnRank make_ffn(int32_t l, int32_t n);
@@ -92,6 +96,7 @@ struct TargetRankState {
     std::unique_ptr<DecodeGraph> empty_graph;
     int32_t gcap = 0;
     std::optional<size_t> gstorage;
+    detail::TargetEventOwner events;
     cudaEvent_t ev_sync = nullptr, ev_fork = nullptr, ev_join = nullptr, ev_done = nullptr,
                 ev_vocab = nullptr, ev_vocab_done = nullptr;
 };
@@ -108,6 +113,7 @@ struct TargetForwardPrep {
     bool valid = false;
 };
 struct TargetState {
+    TargetState* next_retired = nullptr;
     const SglangGpuRuntimeV2* gpu{};
     void* gpu_ctx{};
     SglangGpuCommGroupV2* group{};
@@ -120,6 +126,7 @@ struct TargetState {
     SglangGpuMnnvlHandlesV2 mnnvl{};
     TargetForwardPrep prep{};
     std::shared_ptr<KvTransferPool> kv_xfer;
+    void synchronize() const;
     void query_mnnvl_handles();
     bool can_fuse_ar_mhc(int32_t n) const noexcept;
     void apply_engram(int32_t l) const;

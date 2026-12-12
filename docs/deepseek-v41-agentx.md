@@ -110,16 +110,19 @@ python3 benchmarks/agentx/score.py "$run/replay" --chips 4 --concurrency 128 \
 
 ## DEP4 gateway screen
 
-The screen and formal results below predate prefill scoring and the mixed DEP4 wave order above. The 1,200 s c=128 screens used 333,538 pages/rank. CPU overlap occurred in both tiered runs. The archived LMCache-disabled control also saw GPU contention.
+The 1,200 s c=128 screens used 333,538 pages/rank. Only `68345b85a1` used prefill scoring and the new wave order. CPU overlap in all tiered runs limits attribution. The archived control also saw GPU contention.
 
 | Configuration | Output / input tok/s/chip | P90 TTFT / ITL (ms) | P90 tok/s/user | KV hit |
 | --- | ---: | ---: | ---: | ---: |
 | Archived, LMCache disabled `c2412f82` | 1,375.21 / 146,262.95 | 1,108.22 / 12.934 | 61.36 | 95.446% |
 | Tiered direct `52101754da` | 1,372.11 / 145,473.62 | 1,081.55 / 13.279 | 59.99 | 95.554% |
 | Tiered gateway `bbbb555a28` | 1,357.47 / 142,603.12 | 1,131.15 / 13.236 | 59.26 | 95.475% |
-| Gateway vs. direct | −1.07% / −1.97% | +4.59% / −0.32% | −1.22% | −0.079 pp |
+| `bbbb555a28` vs. direct | −1.07% / −1.97% | +4.59% / −0.32% | −1.22% | −0.079 pp |
+| Tuned gateway `68345b85a1` (diagnostic) | 1,351.27 / 141,456.02 | 837.65 / 13.558 | 60.29 | 95.488% |
 
-The gateway finalized 6,738 profiling turns without errors. All 8,164 EPP assignments matched Envoy counts by rank. None of 1,521 sessions switched ranks.
+The `bbbb555a28` gateway finalized 6,738 profiling turns without errors. All 8,164 EPP assignments matched Envoy counts by rank. None of 1,521 sessions switched ranks.
+
+Compared with `bbbb555a28`, P90 TTFT fell 25.95% on `68345b85a1`, but P90 ITL rose 2.43%. Turns with TTFT above 20 s increased from 1 to 7. Among 325 matched turns with equal cached and output counts and 8,193–16,384 uncached control tokens, P90 TTFT rose from 4,428 to 6,176 ms.
 
 ## Formal DEP4 result
 

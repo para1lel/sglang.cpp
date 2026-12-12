@@ -8,11 +8,13 @@ import re
 import select
 import signal
 import stat
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from kvcache_probe import PROBE_C
 
 if TYPE_CHECKING:
     import subprocess
@@ -23,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE_INC = ROOT / "core/include"
 PKG_DIR = ROOT / "packages/kvcache-lmcache"
 BRIDGE_SCRIPT = PKG_DIR / "tools/sglang_lmcache_v059.py"
+DISK_SCRIPT = BRIDGE_SCRIPT.with_name("sglang_lmcache_disk.py")
+DEFAULT_DISK_ROOT = Path("/data0/shared/dongwu.chen/tmp")
 DEFAULT_PIXI = Path("/data1/shared/dongwu.chen/.pixi/envs/default/bin")
 DEFAULT_LMCACHE_PYTHON = Path("/data1/shared/dongwu.chen/environments/lmcache-0.5.9/bin/python")
 SESSION_ROOT = Path("/") / "tmp"
@@ -32,8 +36,15 @@ PAGE_BYTES = 227840
 ALIGN_BYTES = 4096
 SLOT_BYTES = (PAGE_BYTES + ALIGN_BYTES - 1) // ALIGN_BYTES * ALIGN_BYTES
 GIB = 1 << 30
-SMALL_CAP = 14 * SLOT_BYTES
-SMALL_ARGS = ("--lmcache-dram-gb", str((SMALL_CAP + ALIGN_BYTES - 1) / GIB))
+SMALL_CAP = 10 * SLOT_BYTES
+SMALL_DISK_CAP = 2 * SLOT_BYTES
+HIGH_PAGES = 8
+LOW_PAGES = 7
+SMALL_DRAM_ARGS = ("--lmcache-dram-gb", str((SMALL_CAP + ALIGN_BYTES - 1) / GIB))
+SMALL_DISK_ARGS = ("--lmcache-disk-gb", str((SMALL_DISK_CAP + SLOT_BYTES - 1) / GIB))
+SMALL_ARGS = (*SMALL_DRAM_ARGS, *SMALL_DISK_ARGS)
+HIGH_WATERMARK = 0.8
+LOW_WATERMARK = 0.7
 SESSION_DIR_MODE = 0o700
 PRIVATE_MODE = 0o600
 DEAD_POLL_TIMEOUT_S = 8.0
@@ -158,257 +169,18 @@ def _wait_pid_dead(pid: int, timeout_s: float = DEAD_POLL_TIMEOUT_S) -> bool:
     return not _pid_alive(pid)
 
 
-PROBE_C = r"""
-#define _POSIX_C_SOURCE 200809L
-#include "sglang/abi/kvcache.h"
-#include "sglang/core/plugin_api.h"
-#include <dlfcn.h>
-#include <pthread.h>
-#include <signal.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/wait.h>
-#include <time.h>
+@pytest.fixture
+def disk_args() -> Generator[tuple[str, ...], None, None]:
+    parent = DEFAULT_DISK_ROOT if DEFAULT_DISK_ROOT.is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="sglang-kv-test-", dir=parent) as temp:
+        root = Path(temp) / "cache"
+        yield "--lmcache-disk-dir", str(root)
+        assert not list(root.glob("*"))
 
-#define PAGE_BYTES 227840U
-#define MAX_PAGES 8U
-#define TIMEOUT_MS 15000U
 
-typedef struct {
-    int submit;
-    int status;
-    uint32_t completed;
-    int callbacks;
-    int waits;
-    int inline_callback;
-    int fail;
-    int overlap;
-    uint32_t count;
-    uint32_t seeds[MAX_PAGES];
-    SglangKvKeyV1 keys[MAX_PAGES];
-    uint8_t pages[MAX_PAGES][PAGE_BYTES];
-} Request;
-
-static const SglangPluginV2* plugin;
-static void* instance;
-static const SglangKvCacheExternalV1* api;
-static void* ctx;
-static SglangErrorV1 err;
-static pthread_t submitter;
-static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-static int arrived;
-static Request requests[2];
-
-static int json_sink(void* unused, SglangStringV1 chunk) {
-    (void)unused;
-    return fwrite(chunk.data, 1, chunk.size, stdout) == chunk.size ? 0 : -1;
-}
-
-static int snapshot(void) {
-    SglangKvCacheInfoV1 info = {0};
-    if (api->info(ctx, &info) != 0) return -1;
-    printf("{\"plugin_ready\":%d,\"api_ready\":%d,\"enabled\":%d,\"info_ready\":%d,"
-           "\"page_bytes\":%u,\"disk\":%llu,\"staging\":%llu,\"stats\":",
-           plugin->ready(instance), api->ready(ctx), info.enabled, info.ready, info.page_bytes,
-           (unsigned long long)info.disk_capacity_bytes,
-           (unsigned long long)info.staging_capacity_bytes);
-    if (api->query_json(ctx, "stats", json_sink, NULL, &err) != 0) return -1;
-    puts("}");
-    return 0;
-}
-
-static void make_key(SglangKvKeyV1* key, uint32_t seed) {
-    for (uint32_t i = 0U; i < SGLANG_KVCACHE_KEY_BYTES; ++i) {
-        key->bytes[i] = (uint8_t)(seed >> (8U * (i % 4U)));
-    }
-}
-
-static void fill_page(uint8_t* dst, uint32_t seed) {
-    uint64_t x = ((uint64_t)seed + 1ULL) * 0x9E3779B97F4A7C15ULL;
-    for (uint32_t i = 0U; i < PAGE_BYTES; ++i) {
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        dst[i] = (uint8_t)((x * 0x2545F4914F6CDD1DULL) >> 56);
-    }
-}
-
-static void fill_request(Request* r) {
-    for (uint32_t i = 0; i < r->count; ++i) fill_page(r->pages[i], r->seeds[i]);
-}
-
-static int32_t wait_ready(void* user, SglangErrorV1* error) {
-    (void)error;
-    Request* r = user;
-    ++r->waits;
-    if (r->fail || pthread_equal(pthread_self(), submitter)) return SGLANG_KVCACHE_ERROR;
-    if (r->overlap) {
-        struct timespec deadline;
-        clock_gettime(CLOCK_REALTIME, &deadline);
-        deadline.tv_sec += 5;
-        pthread_mutex_lock(&mu);
-        ++arrived;
-        pthread_cond_broadcast(&cv);
-        int rc = 0;
-        while (arrived < 2 && rc == 0) rc = pthread_cond_timedwait(&cv, &mu, &deadline);
-        pthread_mutex_unlock(&mu);
-        if (rc != 0) return SGLANG_KVCACHE_TIMEOUT;
-    }
-    fill_request(r);
-    return SGLANG_KVCACHE_OK;
-}
-
-static void done(void* user, int32_t status, uint32_t completed) {
-    Request* r = user;
-    r->inline_callback = pthread_equal(pthread_self(), submitter);
-    ++r->callbacks;
-    r->status = status;
-    r->completed = completed;
-}
-
-static int exact_load(const Request* r) {
-    uint8_t expected[PAGE_BYTES];
-    if (r->completed > r->count) return 0;
-    for (uint32_t i = 0; i < r->count; ++i) {
-        if (i < r->completed) fill_page(expected, r->seeds[i]);
-        else memset(expected, 0xa5, PAGE_BYTES);
-        if (memcmp(expected, r->pages[i], PAGE_BYTES) != 0) return 0;
-    }
-    return 1;
-}
-
-static int unpublished(Request* r) {
-    if (api->drain(ctx, 20, &err) != SGLANG_KVCACHE_TIMEOUT) return 0;
-    uint32_t count = UINT32_MAX;
-    if (api->lookup_prefix_hint(ctx, r->keys, 1, &count) || count != 0) return 0;
-    uint8_t bytes[PAGE_BYTES];
-    SglangKvLoadReqV1 req = {r->keys, bytes, 1, PAGE_BYTES, 2000, 0};
-    return api->load_sync(ctx, &req, &count, &err) == SGLANG_KVCACHE_NOT_FOUND && count == 0;
-}
-
-static int transfer(const char* op, uint32_t count) {
-    const int pair = strcmp(op, "pair") == 0;
-    const int timed = strcmp(op, "timed") == 0;
-    const int sync = timed || strcmp(op, "load") == 0;
-    const int load = sync || strcmp(op, "async") == 0;
-    const int wait = strcmp(op, "store") != 0;
-    const int total = pair ? 2 : 1;
-    if (count == 0 || count > MAX_PAGES || (pair && count != 2)) return -1;
-    arrived = 0;
-    for (int i = 0; i < total; ++i) {
-        Request* r = &requests[i];
-        r->count = pair ? 1U : count;
-        r->overlap = pair;
-        r->fail = strcmp(op, "fail") == 0;
-        r->status = -1;
-        r->completed = r->callbacks = r->waits = r->inline_callback = 0;
-        for (uint32_t j = 0; j < r->count; ++j) {
-            if (scanf("%u", &r->seeds[j]) != 1) return -1;
-            make_key(&r->keys[j], r->seeds[j]);
-        }
-        if (strcmp(op, "hint") == 0) {
-            uint32_t matched = UINT32_MAX;
-            if (api->lookup_prefix_hint(ctx, r->keys, count, &matched) != 0) return -1;
-            printf("{\"matched\":%u}\n", matched);
-            return 0;
-        }
-        if (load || wait) memset(r->pages, 0xa5, r->count * PAGE_BYTES);
-        else fill_request(r);
-        if (load) {
-            const uint32_t timeout_ms = timed ? 100U : TIMEOUT_MS;
-            SglangKvLoadReqV1 req = {r->keys, r->pages, r->count, PAGE_BYTES, timeout_ms, 0};
-            if (sync) {
-                r->submit = api->load_sync(ctx, &req, &r->completed, &err);
-                r->status = r->submit;
-            } else {
-                r->submit = api->load_async(ctx, &req, done, r, &err);
-            }
-        } else {
-            SglangKvStoreReqV1 req = {r->keys, r->pages, r->count, PAGE_BYTES,
-                                       wait ? wait_ready : NULL, r};
-            r->submit = api->store_async(ctx, &req, done, r, &err);
-            if (pair && (r->submit != 0 || (i == 0 && !unpublished(r)))) return -1;
-        }
-    }
-    if (!sync && requests[0].submit == 0 && api->drain(ctx, TIMEOUT_MS, &err) != 0) return -1;
-    printf("{\"results\":[");
-    for (int i = 0; i < total; ++i) {
-        const Request* r = &requests[i];
-        printf("%s{\"submit\":%d,\"status\":%d,\"completed\":%u,\"callbacks\":%d,"
-               "\"inline\":%d,\"waits\":%d,\"exact\":%d}",
-               i ? "," : "", r->submit, r->status, r->completed, r->callbacks,
-               r->inline_callback, r->waits, !load || exact_load(r));
-    }
-    puts("]}");
-    return 0;
-}
-
-static int signal_daemon(uint32_t count) {
-    pid_t pid;
-    int sig;
-    if (count != 2 || scanf("%d %d", &pid, &sig) != 2 || pid <= 1) return -1;
-    if (sig != SIGSTOP && sig != SIGCONT && sig != SIGKILL) return -1;
-    siginfo_t status = {0};
-    if (waitid(P_PID, (id_t)pid, &status, WEXITED | WNOHANG | WNOWAIT) != 0 || status.si_pid)
-        return -1;
-    return kill(pid, sig);
-}
-
-static int serve(void) {
-    SglangCapabilityV1 cap = {NULL, NULL};
-    if (plugin->get_capability(instance, SGLANG_KVCACHE_EXTERNAL_CAPABILITY, &cap, &err)) return 1;
-    api = cap.api;
-    ctx = cap.context;
-    char command[16];
-    uint32_t count;
-    while (scanf("%15s %u", command, &count) == 2) {
-        if (strcmp(command, "snapshot") == 0) {
-            if (snapshot()) return 1;
-        } else if (strcmp(command, "activate") == 0) {
-            int status = plugin->activate(instance, &err);
-            if (status) fprintf(stderr, "activate failed: %s\n", err.message);
-            printf("{\"status\":%d}\n", status);
-        } else if (strcmp(command, "quiesce") == 0) {
-            printf("{\"status\":%d}\n", plugin->quiesce(instance, &err));
-        } else if (strcmp(command, "clear") == 0) {
-            printf("{\"status\":%d}\n", api->clear(ctx, &err));
-        } else if (strcmp(command, "signal") == 0) {
-            printf("{\"status\":%d}\n", signal_daemon(count));
-        } else if (transfer(command, count)) {
-            return 1;
-        }
-        fflush(stdout);
-    }
-    return 0;
-}
-
-int main(int argc, const char* const* argv) {
-    if (argc < 2) return 1;
-    submitter = pthread_self();
-    void* dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!dl) {
-        fprintf(stderr, "dlopen failed: %s\n", dlerror());
-        return 1;
-    }
-    SglangPluginEntryV2 entry = dlsym(dl, "sglang_plugin_v2");
-    if (!entry) return 1;
-    plugin = entry();
-    SglangPluginArgsV1 args = {argc - 2, argv + 2};
-    int rc = plugin->validate_args(&args, &err);
-    if (!rc) rc = plugin->start(NULL, &args, &instance, &err);
-    if (!rc) rc = serve();
-    if (rc) fprintf(stderr, "probe failed: %s\n", err.message);
-    if (instance) {
-        if (plugin->quiesce(instance, &err)) rc = 1;
-        if (plugin->stop(instance, &err)) rc = 1;
-    }
-    dlclose(dl);
-    return rc;
-}
-"""
+@pytest.fixture
+def cache_args(disk_args: tuple[str, ...]) -> tuple[str, ...]:
+    return (*disk_args, *SMALL_ARGS)
 
 
 @pytest.fixture(scope="module")
@@ -553,7 +325,8 @@ def _probe(binary: Path, *args: str, activate: bool = True) -> Generator[_Probe,
     if "--lmcache-disable" not in args and "--lmcache-python" not in args:
         if not DEFAULT_LMCACHE_PYTHON.is_file():
             pytest.skip(f"LMCache Python venv missing: {DEFAULT_LMCACHE_PYTHON}")
-        assert so.with_name(BRIDGE_SCRIPT.name).read_bytes() == BRIDGE_SCRIPT.read_bytes()
+        for script in (BRIDGE_SCRIPT, DISK_SCRIPT):
+            assert so.with_name(script.name).read_bytes() == script.read_bytes()
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     with TOOL_PROCESS.start_executable(
@@ -585,17 +358,47 @@ def _assert_empty(pid: int) -> None:
     assert not list(SHM_DIR.glob(f"lmcache_l1_pool_sglang_lmcache_{pid}_*"))
 
 
-def _assert_pool(data: dict[str, Any], pages: int, limit: int | None = SMALL_CAP) -> int:
+def _assert_disk(data: dict[str, Any], pages: int, limit: int | None) -> None:
+    stats = data["stats"]
+    capacity = stats["startup_disk_available_bytes"] // 2
+    if limit is not None:
+        capacity = min(capacity, limit)
+    capacity -= capacity % SLOT_BYTES
+    assert capacity >= SLOT_BYTES
+    assert data["disk"] == capacity
+    assert stats["disk_capacity_bytes"] == capacity
+    daemon = stats["daemon"]
+    assert daemon["l2_backend"] == "fs_native"
+    assert daemon["l2_adapter_count"] == 1
+    assert daemon["l2_used_bytes"] == pages * SLOT_BYTES
+    assert daemon["l2_capacity_bytes"] == capacity
+    assert daemon["l2_entries"] == pages
+    assert daemon["high_watermark"] == HIGH_WATERMARK
+    assert daemon["low_watermark"] == LOW_WATERMARK
+    assert daemon["pending_spills"] == 0
+    files = list(Path(stats["disk_dir"]).iterdir())
+    assert len(files) == pages
+    for file in files:
+        assert file.suffix == ".data"
+        assert file.stat().st_size == SLOT_BYTES
+
+
+def _assert_pool(
+    data: dict[str, Any],
+    pages: int,
+    limit: int | None = SMALL_CAP,
+    *,
+    disk_pages: int = 0,
+    disk_limit: int | None = SMALL_DISK_CAP,
+) -> int:
     assert data["enabled"] == 1
     assert data["plugin_ready"] == 1
     assert data["api_ready"] == 1
     assert data["info_ready"] == 1
     assert data["page_bytes"] == PAGE_BYTES
-    assert data["disk"] == 0
     stats = data["stats"]
-    assert stats["storage"] == "dram"
-    assert stats["disk_capacity_bytes"] == 0
-    assert "disk_dir" not in stats
+    assert stats["storage"] == "dram_disk"
+    _assert_disk(data, disk_pages, disk_limit)
     memory = stats["startup_mem_available_bytes"]
     shm = stats["startup_shm_available_bytes"]
     capacity = min(memory // 2, shm)
@@ -606,20 +409,30 @@ def _assert_pool(data: dict[str, Any], pages: int, limit: int | None = SMALL_CAP
     assert stats["dram_capacity_bytes"] == capacity
     assert stats["staging_capacity_bytes"] == capacity
     assert data["staging"] == capacity
-    assert stats["directory_entries"] <= capacity // SLOT_BYTES
+    assert stats["directory_entries"] <= (capacity + data["disk"]) // SLOT_BYTES
     assert stats["queue_depth"] == 0
     assert stats["active_tasks"] == 0
     daemon = stats["daemon"]
     assert daemon["healthy"]
     assert daemon["l1_backend"] == "dram"
-    assert daemon["l2_adapter_count"] == 0
+    assert daemon["l1_entries"] == pages
     assert daemon["l1_total_bytes"] == capacity
     assert daemon["l1_used_bytes"] == pages * SLOT_BYTES
-    assert daemon["l2_used_bytes"] == 0
-    assert daemon["l2_capacity_bytes"] == 0
     assert daemon["pending_stores"] == 0
     assert daemon["pending_loads"] == 0
     return capacity
+
+
+def _assert_disk_session(owner: int, data: Path) -> None:
+    assert data.is_absolute()
+    assert data.name == "data"
+    assert re.fullmatch(rf"sglang-lmcache-{owner}-[a-f0-9]{{12}}", data.parent.name)
+    assert {p.name for p in data.parent.iterdir()} == {"pid.lock", "data"}
+    assert stat.S_IMODE((data.parent / "pid.lock").stat().st_mode) == PRIVATE_MODE
+    for directory in (data.parent, data):
+        info = directory.stat()
+        assert info.st_uid == os.getuid()
+        assert stat.S_IMODE(info.st_mode) == SESSION_DIR_MODE
 
 
 def _assert_live(probe: _Probe, stats: dict[str, Any]) -> Path:
@@ -652,14 +465,16 @@ def _assert_live(probe: _Probe, stats: dict[str, Any]) -> Path:
     argv = (process_dir / "cmdline").read_text(encoding="utf-8").split("\0")
     assert argv[0] == str(DEFAULT_LMCACHE_PYTHON)
     assert "lmcache.v1.multiprocess.server" in argv
-    assert argv[argv.index("--eviction-policy") + 1] == "LRU"
+    assert argv[argv.index("--eviction-policy") + 1] == "noop"
     assert int(float(argv[argv.index("--l1-size-gb") + 1]) * GIB) == info.st_size
     assert not any(arg.startswith("--l2-adapter") for arg in argv)
     assert all("skip_l1" not in arg for arg in argv)
     module = json.loads(argv[argv.index("--server-module") + 1])
     assert module["module_path"] == BRIDGE_SCRIPT.stem
     assert module["config"]["socket_path"] == str(sock)
-    assert "disk_dir" not in module["config"]
+    assert module["config"]["disk_dir"] == stats["disk_dir"]
+    assert module["config"]["disk_capacity_bytes"] == stats["disk_capacity_bytes"]
+    _assert_disk_session(owner, Path(stats["disk_dir"]))
     env = (process_dir / "environ").read_bytes().split(b"\0")
     assert b"CUDA_VISIBLE_DEVICES=" in env
     assert os.fsencode(f"PYTHONPATH={probe.plugin_dir}") in env
@@ -669,8 +484,15 @@ def _assert_live(probe: _Probe, stats: dict[str, Any]) -> Path:
 @pytest.mark.parametrize(
     "args",
     [
-        ("--lmcache-disk-dir", "."),
-        ("--lmcache-disk-gb=1",),
+        ("--lmcache-disk-dir",),
+        ("--lmcache-disk-dir=",),
+        ("--lmcache-disk-gb",),
+        ("--lmcache-disk-gb=-1",),
+        ("--lmcache-disk-gb", "0"),
+        ("--lmcache-disk-gb=nan",),
+        ("--lmcache-disk-gb=inf",),
+        ("--lmcache-disk-gb=0.5GiB",),
+        (f"--lmcache-disk-gb={(SLOT_BYTES - 1) / GIB}",),
         ("--lmcache-staging-gb", "1"),
         ("--lmcache-dram-gb",),
         ("--lmcache-dram-gb=-1",),
@@ -687,8 +509,12 @@ def test_reject_invalid_options(kvcache_probe_binary: Path, args: tuple[str, ...
     assert args[0].split("=")[0] in proc.stderr
 
 
-def test_lmcache_disable_starts_cleanly_without_spawning(kvcache_probe_binary: Path) -> None:
-    with _probe(kvcache_probe_binary, "--lmcache-disable", "--lmcache-python", "missing") as p:
+def test_lmcache_disable_starts_cleanly_without_spawning(
+    kvcache_probe_binary: Path, disk_args: tuple[str, ...]
+) -> None:
+    with _probe(
+        kvcache_probe_binary, *disk_args, "--lmcache-disable", "--lmcache-python", "missing"
+    ) as p:
         data = p.call("snapshot")
         assert data["plugin_ready"] == 1
         assert data["api_ready"] == 0
@@ -699,6 +525,7 @@ def test_lmcache_disable_starts_cleanly_without_spawning(kvcache_probe_binary: P
         assert data["stats"]["daemon_pid"] == -1
         assert data["stats"]["session_dir"] == ""
         assert data["stats"]["shm_name"] == ""
+        assert not Path(disk_args[1]).exists()
         for op in ("store", "load", "async"):
             result = p.call(op, 1)["results"][0]
             assert result["submit"] == KVCACHE_STATUS_DISABLED
@@ -708,28 +535,38 @@ def test_lmcache_disable_starts_cleanly_without_spawning(kvcache_probe_binary: P
         _assert_empty(p.proc.pid)
 
 
-def test_failed_daemon_activation_releases_session(kvcache_probe_binary: Path) -> None:
+def test_failed_daemon_activation_releases_session(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
     with _probe(
-        kvcache_probe_binary, *SMALL_ARGS, "--lmcache-python", "/bin/false", activate=False
+        kvcache_probe_binary, *cache_args, "--lmcache-python", "/bin/false", activate=False
     ) as p:
         assert p.call("activate")["status"] != KVCACHE_STATUS_OK
         assert p.call("snapshot")["api_ready"] == 0
         _assert_empty(p.proc.pid)
 
 
-@pytest.mark.parametrize("args", [(), ("--lmcache-dram-gb=1048576",)])
-def test_half_memory_cap_and_clean_stop(kvcache_probe_binary: Path, args: tuple[str, ...]) -> None:
-    with _probe(kvcache_probe_binary, *args, activate=False) as p:
+@pytest.mark.parametrize("args", [(), ("--lmcache-dram-gb=1048576", "--lmcache-disk-gb=1048576")])
+def test_half_memory_cap_and_clean_stop(
+    kvcache_probe_binary: Path, disk_args: tuple[str, ...], args: tuple[str, ...]
+) -> None:
+    with _probe(kvcache_probe_binary, *disk_args, *args, activate=False) as p:
         inactive = p.call("snapshot")
         assert inactive["enabled"] == 1
         assert inactive["api_ready"] == 0
         assert inactive["staging"] == 0
+        assert inactive["disk"] == 0
+        assert not Path(disk_args[1]).exists()
         assert inactive["stats"]["daemon_pid"] == -1
         _assert_empty(p.proc.pid)
         assert p.call("activate")["status"] == KVCACHE_STATUS_OK
         before = p.call("snapshot")
-        capacity = _assert_pool(before, 0, None)
+        capacity = _assert_pool(before, 0, None, disk_limit=None)
         stats = before["stats"]
+        disk = Path(stats["disk_dir"])
+        assert disk.parent.parent == Path(disk_args[1]).resolve()
+        volume = os.statvfs(disk)
+        assert stats["startup_disk_available_bytes"] <= volume.f_blocks * volume.f_frsize
         space = os.statvfs(SHM_DIR)
         assert stats["startup_shm_available_bytes"] <= space.f_blocks * space.f_frsize
         assert stats["startup_mem_available_bytes"] <= os.sysconf("SC_PHYS_PAGES") * os.sysconf(
@@ -739,26 +576,33 @@ def test_half_memory_cap_and_clean_stop(kvcache_probe_binary: Path, args: tuple[
         pool = _assert_live(p, stats)
         p.store(100, 101)
         after = p.call("snapshot")
-        assert _assert_pool(after, 2, None) == capacity
+        assert _assert_pool(after, 2, None, disk_limit=None) == capacity
         assert _assert_live(p, after["stats"]) == pool
         p.load(100, 101)
         loaded = p.call("snapshot")
-        assert _assert_pool(loaded, 2, None) == capacity
-        for field in ("startup_mem_available_bytes", "startup_shm_available_bytes"):
+        assert _assert_pool(loaded, 2, None, disk_limit=None) == capacity
+        for field in (
+            "startup_mem_available_bytes",
+            "startup_shm_available_bytes",
+            "startup_disk_available_bytes",
+        ):
             assert after["stats"][field] == stats[field]
             assert loaded["stats"][field] == stats[field]
     assert _wait_pid_dead(pid)
     assert not pool.exists()
+    assert not disk.parent.exists()
     _assert_empty(p.proc.pid)
 
 
-def test_roundtrip_prefix_duplicate_and_clear(kvcache_probe_binary: Path) -> None:
+def test_roundtrip_prefix_duplicate_and_clear(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
     keys = (1, 2, 3, 4)
     repeated = (4, 5, 5, 6)
     prefix = (1, 2)
     partial = (*prefix, 99, 4)
     unique = len(set(keys + repeated))
-    with _probe(kvcache_probe_binary, *SMALL_ARGS) as p:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
         assert p.call("hint", *keys)["matched"] == 0
         p.store(*keys, op="wait")
         assert p.call("hint", *keys)["matched"] == len(keys)
@@ -791,8 +635,10 @@ def test_roundtrip_prefix_duplicate_and_clear(kvcache_probe_binary: Path) -> Non
     _assert_empty(p.proc.pid)
 
 
-def test_concurrent_writers_and_failed_source(kvcache_probe_binary: Path) -> None:
-    with _probe(kvcache_probe_binary, *SMALL_ARGS, "--lmcache-io-threads=2") as p:
+def test_concurrent_writers_and_failed_source(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
+    with _probe(kvcache_probe_binary, *cache_args, "--lmcache-io-threads=2") as p:
         p.store(1, 2, op="pair")
         p.load(2, 1, asynchronous=True)
         p.store(3, op="fail", status=KVCACHE_STATUS_ERROR, completed=0)
@@ -803,30 +649,50 @@ def test_concurrent_writers_and_failed_source(kvcache_probe_binary: Path) -> Non
         _assert_pool(p.call("snapshot"), 3)
 
 
-def test_pressure_reports_only_admitted_pages(kvcache_probe_binary: Path) -> None:
+def test_pressure_reports_only_admitted_pages(
+    kvcache_probe_binary: Path, disk_args: tuple[str, ...]
+) -> None:
     limit = 3 * SLOT_BYTES
-    with _probe(kvcache_probe_binary, f"--lmcache-dram-gb={limit / GIB}") as p:
+    args = (*disk_args, *SMALL_DISK_ARGS, f"--lmcache-dram-gb={limit / GIB}")
+    with _probe(kvcache_probe_binary, *args) as p:
         p.store(1, 2)
-        p.store(3, 4, completed=0, status=KVCACHE_STATUS_BUSY)
-        p.store(2, 3, 4, completed=1)
-        p.load(1, 2, 3, 4, hits=2)
-        assert _assert_pool(p.call("snapshot"), 2, limit) == limit
+        p.store(3, 4, completed=1)
+        _wait_resident(p, 2, 1, limit=limit)
+        p.load(1, 2, 3, 4, hits=3)
+        p.store(2, 3, 4)
+        _wait_resident(p, 2, 2, limit=limit)
+        p.load(1, 2, 3, 4)
 
 
-def _wait_resident(probe: _Probe, pages: int) -> None:
+def _wait_resident(
+    probe: _Probe,
+    pages: int,
+    disk_pages: int = 0,
+    *,
+    limit: int = SMALL_CAP,
+    disk_limit: int = SMALL_DISK_CAP,
+) -> dict[str, Any]:
     deadline = time.monotonic() + DEAD_POLL_TIMEOUT_S
     while True:
         data = probe.call("snapshot")
         daemon = data["stats"]["daemon"]
-        if daemon["l1_used_bytes"] == pages * SLOT_BYTES and not daemon["pending_loads"]:
+        if (
+            daemon["l1_entries"] == pages
+            and daemon["l2_entries"] == disk_pages
+            and not daemon["pending_loads"]
+            and not daemon["pending_spills"]
+        ):
             break
         assert time.monotonic() < deadline, data
-        time.sleep(0.05)
-    _assert_pool(data, pages)
+        time.sleep(0.01)
+    _assert_pool(data, pages, limit, disk_pages=disk_pages, disk_limit=disk_limit)
+    return data["stats"]
 
 
-def test_load_timeout_releases_read_and_recovers(kvcache_probe_binary: Path) -> None:
-    with _probe(kvcache_probe_binary, *SMALL_ARGS) as p:
+def test_load_timeout_releases_read_and_recovers(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
         p.store(42)
         stats = p.call("snapshot")["stats"]
         _assert_live(p, stats)
@@ -852,32 +718,163 @@ def test_load_timeout_releases_read_and_recovers(kvcache_probe_binary: Path) -> 
         _assert_pool(p.call("snapshot"), 0)
 
 
-def test_lru_touch_eviction_and_readmission(kvcache_probe_binary: Path) -> None:
-    with _probe(kvcache_probe_binary, *SMALL_ARGS) as p:
-        for key in range(1, 12):
+def _spill_first(p: _Probe, first: int, *, disk_limit: int = SMALL_DISK_CAP) -> dict[str, Any]:
+    p.store(first)
+    for key in range(2, HIGH_PAGES + 1):
+        p.store(key)
+    return _wait_resident(p, LOW_PAGES, 1, disk_limit=disk_limit)
+
+
+def test_watermark_lru_and_nonpromoting_prefix(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
+        for key in range(1, HIGH_PAGES):
             p.store(key)
-        _assert_pool(p.call("snapshot"), 11)
         p.load(1)
-        p.store(12)
-        _wait_resident(p, 10)
+        cold = _wait_resident(p, HIGH_PAGES - 1)
+        assert cold["daemon"]["spill_pages"] == 0
+        assert cold["daemon"]["disk_read_pages"] == 0
+        p.store(HIGH_PAGES)
+        spilled = _wait_resident(p, LOW_PAGES, 1)
+        assert spilled["daemon"]["spill_pages"] == 1
+        assert spilled["daemon"]["spill_errors"] == 0
+        (file,) = Path(spilled["disk_dir"]).iterdir()
+        original = file.stat()
+        p.load(1)
+        assert _wait_resident(p, LOW_PAGES, 1)["daemon"]["disk_read_pages"] == 0
+        p.load(1, 2, 8, 99, 3, hits=3)
+        assert _wait_resident(p, LOW_PAGES, 1)["daemon"]["disk_read_pages"] == 1
         p.store(2)
-        _assert_pool(p.call("snapshot"), 11)
-        p.load(3, hits=0)
-        assert p.call("hint", 3)["matched"] == 0
-        p.load(1, 2, 11, 12)
-        p.load(2, asynchronous=True)
-        _assert_pool(p.call("snapshot"), 11)
-        for key in (13, 15, 17):
+        p.store(8, 2, 2, 8)
+        repeated = _wait_resident(p, LOW_PAGES, 1)
+        assert repeated["pages_stored"] == HIGH_PAGES
+        assert repeated["directory_entries"] == HIGH_PAGES
+        assert repeated["daemon"]["spill_pages"] == 1
+        assert repeated["daemon"]["disk_read_pages"] == 1
+        assert file.stat().st_ino == original.st_ino
+        assert file.stat().st_mtime_ns == original.st_mtime_ns
+        p.load(2, 1, 2, 8, 99, 7, hits=4, asynchronous=True)
+        loaded = _wait_resident(p, LOW_PAGES, 1)
+        assert loaded["daemon"]["disk_read_pages"] > repeated["daemon"]["disk_read_pages"]
+        assert loaded["daemon"]["disk_read_errors"] == 0
+        assert p.call("clear")["status"] == KVCACHE_STATUS_OK
+        assert p.call("hint", 2, 1)["matched"] == 0
+        p.load(2, hits=0)
+        p.load(1, hits=0)
+        _assert_pool(p.call("snapshot"), 0)
+        p.store(2, 1)
+        p.load(2, 1)
+
+
+def test_shm_reuse_preserves_long_prefix_across_disk_reads(
+    kvcache_probe_binary: Path, disk_args: tuple[str, ...]
+) -> None:
+    keys = tuple(range(1, 65))
+    disk_limit = len(keys) * SLOT_BYTES
+    args = (*disk_args, *SMALL_DRAM_ARGS, f"--lmcache-disk-gb={disk_limit / GIB}")
+    with _probe(kvcache_probe_binary, *args) as p:
+        for key in keys:
             p.store(key)
-            _wait_resident(p, 10)
-            p.store(key + 1)
-            p.load(key, key + 1)
-            _assert_pool(p.call("snapshot"), 11)
+            if key >= HIGH_PAGES:
+                _wait_resident(p, LOW_PAGES, key - LOW_PAGES, disk_limit=disk_limit)
+        spilled = len(keys) - LOW_PAGES
+        assert p.call("hint", *keys)["matched"] == len(keys)
+        p.load(*keys)
+        stats = _wait_resident(p, LOW_PAGES, spilled, disk_limit=disk_limit)
+        assert stats["daemon"]["disk_read_pages"] == spilled
+        assert stats["directory_entries"] == len(keys)
+        p.load(*reversed(keys), asynchronous=True)
+        assert p.call("hint", *keys)["matched"] == len(keys)
+        stats = _wait_resident(p, LOW_PAGES, spilled, disk_limit=disk_limit)
+        assert stats["daemon"]["disk_read_pages"] == 2 * spilled
+        assert stats["daemon"]["spill_pages"] == spilled
+        assert stats["daemon"]["disk_evicted_pages"] == 0
 
 
-def test_no_cross_restart_reuse(kvcache_probe_binary: Path) -> None:
-    with _probe(kvcache_probe_binary, *SMALL_ARGS) as p:
-        p.store(77)
+def test_full_dram_reports_busy_without_forgetting_disk_page(
+    kvcache_probe_binary: Path, disk_args: tuple[str, ...]
+) -> None:
+    disk_limit = 4 * SLOT_BYTES
+    args = (*disk_args, *SMALL_DRAM_ARGS, f"--lmcache-disk-gb={disk_limit / GIB}")
+    with _probe(kvcache_probe_binary, *args) as p:
+        stats = _spill_first(p, 1, disk_limit=disk_limit)
+        data = Path(stats["disk_dir"])
+        assert data.resolve().parent.parent == Path(disk_args[1]).resolve()
+        data.chmod(0o500)
+        try:
+            if os.access(data, os.W_OK):
+                pytest.skip("Spill denial requires an account subject to directory permissions")
+            p.store(9, 10, 11)
+            deadline = time.monotonic() + DEAD_POLL_TIMEOUT_S
+            while not p.call("snapshot")["stats"]["daemon"]["spill_errors"]:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            p.store(12, completed=0, status=KVCACHE_STATUS_BUSY)
+            result = p.call("load", 1)["results"][0]
+            assert result["status"] == KVCACHE_STATUS_BUSY
+            assert result["completed"] == 0
+            assert result["exact"] == 1
+            assert p.call("hint", 1)["matched"] == 1
+            p.load(*range(2, 12))
+        finally:
+            data.chmod(SESSION_DIR_MODE)
+        recovered = _wait_resident(p, LOW_PAGES, 4, disk_limit=disk_limit)
+        assert recovered["daemon"]["spill_errors"] > 0
+        assert recovered["daemon"]["disk_read_errors"] == 0
+        assert recovered["loads_busy"] == 1
+        p.load(*range(1, 12))
+
+
+def test_missing_disk_page_invalidates_only_failed_key(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
+        stats = _spill_first(p, 1)
+        (file,) = Path(stats["disk_dir"]).iterdir()
+        assert file.resolve().parents[2] == Path(cache_args[1]).resolve()
+        file.unlink()
+        p.load(8, 1, 7, hits=1)
+        p.load(1, hits=0)
+        assert p.call("hint", 1)["matched"] == 0
+        assert _wait_resident(p, LOW_PAGES)["daemon"]["disk_read_errors"] == 1
+        p.load(8, 7)
+        p.store(1)
+        _wait_resident(p, LOW_PAGES, 1)
+        p.load(1, 7, 8)
+
+
+def test_lru_touch_eviction_and_readmission(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
+        _spill_first(p, 1)
+        p.store(9)
+        full = _wait_resident(p, LOW_PAGES, 2)["daemon"]
+        assert full["disk_evicted_pages"] == 0
+        assert full["spill_pages"] == SMALL_DISK_CAP // SLOT_BYTES
+        p.load(1)
+        p.store(10)
+        evicted = _wait_resident(p, LOW_PAGES, 2)["daemon"]
+        assert evicted["disk_evicted_pages"] == 1
+        assert evicted["spill_pages"] == full["spill_pages"] + 1
+        assert evicted["disk_read_pages"] == 1
+        p.load(2, hits=0)
+        assert p.call("hint", 2)["matched"] == 0
+        disk_keys = (1, 3)
+        p.load(*disk_keys, 4, 10)
+        loaded = _wait_resident(p, LOW_PAGES, 2)["daemon"]
+        assert loaded["disk_read_pages"] == evicted["disk_read_pages"] + len(disk_keys)
+        p.store(2)
+        readmitted = _wait_resident(p, LOW_PAGES, 2)["daemon"]
+        assert readmitted["disk_evicted_pages"] == evicted["disk_evicted_pages"] + 1
+        p.load(2, asynchronous=True)
+        p.load(4, 10, 2)
+
+
+def test_no_cross_restart_reuse(kvcache_probe_binary: Path, cache_args: tuple[str, ...]) -> None:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
+        _spill_first(p, 77)
         assert p.call("hint", 77)["matched"] == 1
         p.load(77)
         first = p.call("snapshot")["stats"]
@@ -888,19 +885,21 @@ def test_no_cross_restart_reuse(kvcache_probe_binary: Path) -> None:
         assert p.call("snapshot")["stats"]["daemon_pid"] == first["daemon_pid"]
         p.load(77)
     _assert_empty(p.proc.pid)
-    with _probe(kvcache_probe_binary, *SMALL_ARGS) as p:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
         assert p.call("hint", 77)["matched"] == 0
         p.load(77, hits=0)
         second = p.call("snapshot")["stats"]
         assert second["session_dir"] != first["session_dir"]
         assert second["shm_name"] != first["shm_name"]
+        assert second["disk_dir"] != first["disk_dir"]
     _assert_empty(p.proc.pid)
 
 
-def test_daemon_death_invalidates_readiness(kvcache_probe_binary: Path) -> None:
-    with _probe(kvcache_probe_binary, *SMALL_ARGS) as p:
-        p.store(1)
-        stats = p.call("snapshot")["stats"]
+def test_daemon_death_invalidates_readiness(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
+        stats = _spill_first(p, 1)
         _assert_live(p, stats)
         pid = stats["daemon_pid"]
         p.signal_daemon(pid, signal.SIGKILL)
@@ -915,10 +914,12 @@ def test_daemon_death_invalidates_readiness(kvcache_probe_binary: Path) -> None:
     _assert_empty(p.proc.pid)
 
 
-def test_sigkill_crash_recovery_pdeathsig_and_orphan_sweep(kvcache_probe_binary: Path) -> None:
-    with _probe(kvcache_probe_binary, *SMALL_ARGS) as p:
-        p.store(88)
-        stats = p.call("snapshot")["stats"]
+def test_sigkill_crash_recovery_pdeathsig_and_orphan_sweep(
+    kvcache_probe_binary: Path, cache_args: tuple[str, ...]
+) -> None:
+    with _probe(kvcache_probe_binary, *cache_args) as p:
+        stats = _spill_first(p, 88)
+        disk = Path(stats["disk_dir"]).parent
         pool = _assert_live(p, stats)
         pid = stats["daemon_pid"]
         assert os.getpgid(pid) == p.proc.pid
@@ -930,13 +931,14 @@ def test_sigkill_crash_recovery_pdeathsig_and_orphan_sweep(kvcache_probe_binary:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(p.proc.pid, signal.SIGKILL)
             p.proc.wait(timeout=10)
-    with _probe(kvcache_probe_binary, *SMALL_ARGS) as restarted:
+    with _probe(kvcache_probe_binary, *cache_args) as restarted:
         assert restarted.call("hint", 88)["matched"] == 0
         restarted.load(88, hits=0)
         _assert_empty(p.proc.pid)
         assert not pool.exists()
-        restarted.store(88)
-        with _probe(kvcache_probe_binary, *SMALL_ARGS) as parallel:
+        assert not disk.exists()
+        _spill_first(restarted, 88)
+        with _probe(kvcache_probe_binary, *cache_args) as parallel:
             parallel.load(88, hits=0)
             restarted.load(88)
         _assert_empty(parallel.proc.pid)

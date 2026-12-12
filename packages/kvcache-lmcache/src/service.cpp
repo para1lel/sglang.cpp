@@ -2,6 +2,7 @@
 #include "sglang/json.h"
 #include "sglang/kvcache_lmcache/protocol.h"
 #include "sglang/kvcache_lmcache/supervisor.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -44,7 +45,7 @@ uint64_t elapsed_ns(SteadyClock::time_point start) noexcept {
 
 class HintDirectory {
     struct Entry {
-        uint64_t offset;
+        uint64_t logical_id;
         uint64_t revision;
         bool published;
     };
@@ -60,7 +61,7 @@ class HintDirectory {
             return;
         if (it->second.published)
             --published_;
-        slots_.erase(it->second.offset);
+        slots_.erase(it->second.logical_id);
         keys_.erase(it);
     }
 
@@ -96,27 +97,31 @@ class HintDirectory {
         }
     }
 
-    uint64_t reserve(const SglangKvKeyV1* keys, const std::vector<ShmSlot>& slots) {
+    uint64_t reserve(const SglangKvKeyV1* keys, const std::vector<StoreSlot>& slots) {
         const std::unique_lock lk(mu_);
         const auto claim = revision_.fetch_add(1, std::memory_order_release) + 1;
         for (size_t i = 0; i < slots.size(); ++i) {
             if (slots[i].flags != kProtoSlotReserved)
                 continue;
-            const auto offset = slots[i].offset;
+            const auto id = slots[i].logical_id;
             const auto key = to_key_array(keys[i]);
-            if (const auto old = slots_.find(offset); old != slots_.end())
+            if (const auto old = slots_.find(id); old != slots_.end())
                 forget(old->second);
             forget(key);
-            slots_.insert_or_assign(offset, key);
-            keys_.emplace(key, Entry{offset, claim, false});
+            slots_.insert_or_assign(id, key);
+            keys_.emplace(key, Entry{id, claim, false});
         }
         return claim;
     }
 
-    uint32_t abort(const SglangKvKeyV1* keys, const std::vector<ShmSlot>& slots, uint64_t claim) {
+    uint32_t abort(const SglangKvKeyV1* keys, const std::vector<StoreSlot>& slots, uint64_t claim) {
         const std::unique_lock lk(mu_);
         uint32_t resident = 0;
         for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].flags == kProtoSlotPresentL2) {
+                ++resident;
+                continue;
+            }
             if (slots[i].flags != kProtoSlotPresent)
                 continue;
             const auto it = keys_.find(to_key_array(keys[i]));
@@ -134,7 +139,7 @@ class HintDirectory {
         return resident;
     }
 
-    void publish(const SglangKvKeyV1* keys, const std::vector<ShmSlot>& slots, uint64_t before,
+    void publish(const SglangKvKeyV1* keys, const std::vector<StoreSlot>& slots, uint64_t before,
                  uint64_t claim) {
         const std::unique_lock lk(mu_);
         const auto published_at = revision_.fetch_add(1, std::memory_order_release) + 1;
@@ -143,14 +148,14 @@ class HintDirectory {
             if (slot.flags == 0)
                 continue;
             const auto it = keys_.find(to_key_array(keys[i]));
-            if (it == keys_.end() || it->second.offset != slot.offset)
+            if (it == keys_.end() || it->second.logical_id != slot.logical_id)
                 continue;
             auto& entry = it->second;
             if (entry.revision > (slot.flags == kProtoSlotReserved ? claim : before))
                 continue;
             if (!entry.published)
                 ++published_;
-            entry = {slot.offset, published_at, true};
+            entry = {slot.logical_id, published_at, true};
         }
     }
 
@@ -183,6 +188,7 @@ struct AsyncTask {
     void* dst_pages = nullptr;
     uint32_t page_bytes = 0;
     uint32_t timeout_ms = 0;
+    SteadyClock::time_point submitted;
     SglangKvWaitFnV1 wait_ready = nullptr;
     void* wait_ctx = nullptr;
     SglangKvDoneFnV1 on_done = nullptr;
@@ -193,6 +199,19 @@ struct StoreCounts {
     uint32_t reserved = 0;
     uint32_t present = 0;
 };
+
+void append_daemon(std::string& out, const std::string& socket_path) {
+    UnixClient probe;
+    std::string err;
+    if (!socket_path.empty() && probe.connect(socket_path, 1000, err)) {
+        const auto raw = probe.stats_json(err);
+        if (raw && !raw->empty()) {
+            out += *raw;
+            return;
+        }
+    }
+    out += "null";
+}
 
 struct Telemetry {
     std::atomic_uint64_t stores_ok{0};
@@ -205,6 +224,7 @@ struct Telemetry {
     std::atomic_int last_shm_errno{0};
     std::atomic_uint64_t loads_ok{0};
     std::atomic_uint64_t loads_miss{0};
+    std::atomic_uint64_t loads_busy{0};
     std::atomic_uint64_t loads_err{0};
     std::atomic_uint64_t pages_stored{0};
     std::atomic_uint64_t pages_loaded{0};
@@ -221,6 +241,7 @@ struct LmcacheService::Impl {
     }
 
     const LmcacheConfig cfg;
+    const size_t slot_bytes = lmcache_slot_bytes(cfg.page_bytes);
     DaemonSupervisor supervisor;
     HintDirectory directory;
     std::mutex lifecycle_mu;
@@ -252,23 +273,28 @@ struct LmcacheService::Impl {
         return false;
     }
 
-    size_t slot_bytes() const noexcept {
-        const size_t bytes = cfg.page_bytes;
-        return ((bytes + kLmcacheAlignment - 1) / kLmcacheAlignment) * kLmcacheAlignment;
-    }
-
     bool valid_slot(const ShmSlot& slot) const noexcept {
         const size_t total = supervisor.shm_size();
         return slot.length == cfg.page_bytes && slot.offset % kLmcacheAlignment == 0 &&
-               slot.offset <= total && slot_bytes() <= total - slot.offset;
+               slot.offset <= total && slot_bytes <= total - slot.offset;
     }
 
     bool valid_store(const StorePrepareReply& prep, uint32_t count, StoreCounts& counts) const {
         if (prep.slots.size() != count)
             return false;
+        const auto capacity =
+            (supervisor.shm_size() / slot_bytes) + (supervisor.disk_capacity_bytes() / slot_bytes);
         for (const auto& slot : prep.slots) {
+            if (slot.logical_id > capacity || (slot.logical_id == 0) != (slot.flags == 0))
+                return false;
             if (slot.flags == 0)
                 continue;
+            if (slot.flags == kProtoSlotPresentL2) {
+                if (slot.offset != 0 || slot.length != cfg.page_bytes)
+                    return false;
+                ++counts.present;
+                continue;
+            }
             if (!valid_slot(slot))
                 return false;
             if (slot.flags == kProtoSlotReserved)
@@ -281,28 +307,27 @@ struct LmcacheService::Impl {
         return (counts.reserved != 0) == (prep.txn_id != 0);
     }
 
-    int populate_reserved(const std::vector<ShmSlot>& slots) const noexcept {
+    int populate_reserved(const std::vector<StoreSlot>& slots) const noexcept {
 #ifdef MADV_POPULATE_WRITE
         constexpr int populate_write = MADV_POPULATE_WRITE;
 #else
         constexpr int populate_write = 23;
 #endif
         auto* base = supervisor.shm_data();
-        const size_t stride = slot_bytes();
         size_t begin = 0;
         size_t end = 0;
         for (const auto& slot : slots) {
             if (slot.flags != kProtoSlotReserved)
                 continue;
             if (slot.offset == end) {
-                end += stride;
-            } else if (slot.offset + stride == begin) {
+                end += slot_bytes;
+            } else if (slot.offset + slot_bytes == begin) {
                 begin = slot.offset;
             } else {
                 if (begin != end && ::madvise(base + begin, end - begin, populate_write) != 0)
                     return errno;
                 begin = slot.offset;
-                end = begin + stride;
+                end = begin + slot_bytes;
             }
         }
         if (::madvise(base + begin, end - begin, populate_write) != 0)
@@ -310,7 +335,7 @@ struct LmcacheService::Impl {
         return 0;
     }
 
-    void copy_reserved(const AsyncTask& task, const std::vector<ShmSlot>& slots) const noexcept {
+    void copy_reserved(const AsyncTask& task, const std::vector<StoreSlot>& slots) const noexcept {
         const auto* src = static_cast<const uint8_t*>(task.src_pages);
         for (size_t i = 0; i < slots.size(); ++i) {
             const auto& slot = slots[i];
@@ -368,48 +393,82 @@ struct LmcacheService::Impl {
         return SGLANG_KVCACHE_OK;
     }
 
-    int32_t load_pages(Connection& conn, const SglangKvLoadReqV1& req, uint32_t& loaded,
-                       std::string& err) {
-        const uint32_t timeout = req.timeout_ms != 0 ? req.timeout_ms : cfg.rpc_timeout_ms;
-        if (!connect(conn, timeout, err))
-            return conn.client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
-        const auto before = directory.revision();
-        LoadPrepareReply prep;
-        int32_t status = SGLANG_KVCACHE_OK;
-        if (!conn.client.load_prepare(req.page_bytes, timeout, req.keys, req.page_count, prep,
-                                      status, err))
-            return status == SGLANG_KVCACHE_TIMEOUT ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
-        const auto hits = static_cast<uint32_t>(prep.slots.size());
-        bool valid = hits <= req.page_count && ((hits != 0) == (prep.txn_id != 0));
-        auto* dst = static_cast<uint8_t*>(req.host_pages);
-        for (size_t i = 0; valid && i < hits; ++i) {
-            const auto& slot = prep.slots[i];
-            valid = slot.flags == kProtoSlotHitL1 && valid_slot(slot);
-            if (valid)
-                std::memcpy(dst + (i * req.page_bytes), supervisor.shm_data() + slot.offset,
-                            req.page_bytes);
-        }
-        uint32_t released = 0;
-        if (prep.txn_id != 0 && !conn.client.load_commit(prep.txn_id, released, err))
-            return conn.client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
-        if (!valid || released != hits)
-            return err = "Invalid LMCache DRAM read transaction", SGLANG_KVCACHE_ERROR;
-        if (hits < req.page_count)
-            directory.miss(req.keys[hits], before);
-        loaded = hits;
-        return hits == 0 ? SGLANG_KVCACHE_NOT_FOUND : SGLANG_KVCACHE_OK;
+    bool valid_load(const LoadPrepareReply& prep, uint32_t count) const noexcept {
+        if (prep.slots.size() > count || prep.slots.empty() != (prep.txn_id == 0))
+            return false;
+        return std::ranges::all_of(prep.slots, [this](const ShmSlot& slot) {
+            return (slot.flags == kProtoSlotHitL1 || slot.flags == kProtoSlotHitL2) &&
+                   valid_slot(slot);
+        });
     }
 
-    int32_t execute_load(Connection& conn, const SglangKvLoadReqV1& req, uint32_t& loaded,
-                         std::string& err) {
+    int32_t copy_load(UnixClient& client, const LoadPrepareReply& prep, RpcDeadline deadline,
+                      uint8_t* dst, uint32_t& loaded, std::string& err) const {
+        for (const auto& slot : prep.slots) {
+            if (SteadyClock::now() >= deadline)
+                return err = "LMCache load timed out", SGLANG_KVCACHE_TIMEOUT;
+            std::memcpy(dst, supervisor.shm_data() + slot.offset, cfg.page_bytes);
+            ++loaded;
+            dst += cfg.page_bytes;
+        }
+        uint32_t released = 0;
+        if (!client.load_commit(prep.txn_id, deadline, released, err))
+            return client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
+        if (released != prep.slots.size())
+            return err = "Invalid LMCache read release count", SGLANG_KVCACHE_ERROR;
+        return SGLANG_KVCACHE_OK;
+    }
+
+    int32_t load_pages(Connection& conn, const SglangKvLoadReqV1& req, RpcDeadline deadline,
+                       uint32_t& loaded, std::string& err) {
+        const auto left =
+            std::chrono::ceil<std::chrono::milliseconds>(deadline - SteadyClock::now());
+        if (left.count() <= 0)
+            return err = "LMCache load timed out", SGLANG_KVCACHE_TIMEOUT;
+        if (!conn.client.connected() && !connect(conn, static_cast<uint32_t>(left.count()), err))
+            return conn.client.timed_out() ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
+        const auto window = supervisor.shm_size() / slot_bytes;
+        auto* dst = static_cast<uint8_t*>(req.host_pages);
+        LoadPrepareReply prep;
+        while (loaded < req.page_count) {
+            const auto remaining = std::min<size_t>(req.page_count - loaded, window);
+            const auto count = static_cast<uint32_t>(remaining);
+            const auto before = directory.revision();
+            int32_t status = SGLANG_KVCACHE_OK;
+            if (!conn.client.load_prepare(req.page_bytes, deadline, req.keys + loaded, count, prep,
+                                          status, err)) {
+                if (status == SGLANG_KVCACHE_BUSY && loaded != 0)
+                    break;
+                return status;
+            }
+            if (!valid_load(prep, count))
+                return err = "Invalid LMCache read transaction", SGLANG_KVCACHE_ERROR;
+            if (prep.slots.empty()) {
+                directory.miss(req.keys[loaded], before);
+                break;
+            }
+            status = copy_load(conn.client, prep, deadline, dst, loaded, err);
+            if (status != SGLANG_KVCACHE_OK)
+                return status;
+            dst += prep.slots.size() * req.page_bytes;
+        }
+        return loaded == 0 ? SGLANG_KVCACHE_NOT_FOUND : SGLANG_KVCACHE_OK;
+    }
+
+    int32_t execute_load(Connection& conn, const SglangKvLoadReqV1& req,
+                         SteadyClock::time_point submitted, uint32_t& loaded, std::string& err) {
         const auto t0 = SteadyClock::now();
-        const int32_t rc = load_pages(conn, req, loaded, err);
+        const uint32_t timeout = req.timeout_ms != 0 ? req.timeout_ms : cfg.rpc_timeout_ms;
+        const auto deadline = submitted + std::chrono::milliseconds(timeout);
+        const int32_t rc = load_pages(conn, req, deadline, loaded, err);
         if (rc == SGLANG_KVCACHE_OK) {
             stats.loads_ok.fetch_add(1, std::memory_order_relaxed);
             stats.pages_loaded.fetch_add(loaded, std::memory_order_relaxed);
             stats.load_total_ns.fetch_add(elapsed_ns(t0), std::memory_order_relaxed);
         } else if (rc == SGLANG_KVCACHE_NOT_FOUND) {
             stats.loads_miss.fetch_add(1, std::memory_order_relaxed);
+        } else if (rc == SGLANG_KVCACHE_BUSY) {
+            stats.loads_busy.fetch_add(1, std::memory_order_relaxed);
         } else {
             conn.client.close();
             stats.loads_err.fetch_add(1, std::memory_order_relaxed);
@@ -436,7 +495,7 @@ struct LmcacheService::Impl {
                     task.keys.data(), task.dst_pages,  static_cast<uint32_t>(task.keys.size()),
                     task.page_bytes,  task.timeout_ms, 0,
                 };
-                rc = execute_load(conn, req, completed, err);
+                rc = execute_load(conn, req, task.submitted, completed, err);
             }
         } catch (...) {
             conn.client.close();
@@ -585,7 +644,7 @@ void LmcacheService::info(SglangKvCacheInfoV1* out) const noexcept {
     out->min_load_pages = impl_->cfg.min_load_pages;
     out->io_threads = impl_->cfg.io_threads;
     out->reserved = 0;
-    out->disk_capacity_bytes = 0;
+    out->disk_capacity_bytes = impl_->supervisor.disk_capacity_bytes();
     out->staging_capacity_bytes = impl_->supervisor.dram_capacity_bytes();
 }
 
@@ -635,6 +694,7 @@ int32_t LmcacheService::load_sync(const SglangKvLoadReqV1* req, uint32_t* loaded
         req->page_count == 0 || req->page_count > kProtoMaxPages ||
         req->page_bytes != impl_->cfg.page_bytes)
         return err = "Invalid load_sync request", SGLANG_KVCACHE_INVALID;
+    const auto submitted = SteadyClock::now();
     auto& state = *impl_;
     Connection conn;
     {
@@ -650,8 +710,10 @@ int32_t LmcacheService::load_sync(const SglangKvLoadReqV1* req, uint32_t* loaded
     uint32_t loaded = 0;
     int32_t rc = SGLANG_KVCACHE_ERROR;
     try {
-        rc = state.execute_load(conn, *req, loaded, err);
+        rc = state.execute_load(conn, *req, submitted, loaded, err);
     } catch (...) {
+        if (loaded_pages_out != nullptr)
+            *loaded_pages_out = loaded;
         state.stats.loads_err.fetch_add(1, std::memory_order_relaxed);
         const std::scoped_lock lk(state.q_mu);
         state.finish_locked();
@@ -676,6 +738,7 @@ int32_t LmcacheService::load_async(const SglangKvLoadReqV1* req, SglangKvDoneFnV
         return err = "Invalid load_async request", SGLANG_KVCACHE_INVALID;
     AsyncTask task;
     task.kind = TaskKind::load;
+    task.submitted = SteadyClock::now();
     task.dst_pages = req->host_pages;
     task.page_bytes = req->page_bytes;
     task.timeout_ms = req->timeout_ms;
@@ -744,14 +807,14 @@ std::string LmcacheService::query_json(const char* topic) const {
     (void)topic;
     std::string socket_path;
     std::string out;
-    out.reserve(1024);
+    out.reserve(2048);
     {
         const std::scoped_lock lk(impl_->q_mu);
         const auto& daemon = impl_->supervisor;
         const bool available = impl_->ready_locked();
         if (available)
             socket_path = daemon.socket_path();
-        out += R"({"storage":"dram","enabled":)";
+        out += R"({"storage":"dram_disk","enabled":)";
         out += impl_->cfg.disabled ? "false" : "true";
         out += ",\"ready\":";
         out += available ? "true" : "false";
@@ -759,15 +822,21 @@ std::string LmcacheService::query_json(const char* topic) const {
         out += std::to_string(daemon.child_pid());
         out += ",\"session_dir\":";
         json::append_quoted(out, daemon.session_dir());
+        out += ",\"disk_dir\":";
+        json::append_quoted(out, daemon.disk_dir());
         out += ",\"shm_name\":";
         json::append_quoted(out, daemon.shm_name());
         out += ",\"startup_mem_available_bytes\":";
         out += std::to_string(daemon.startup_mem_available_bytes());
         out += ",\"startup_shm_available_bytes\":";
         out += std::to_string(daemon.startup_shm_available_bytes());
+        out += ",\"startup_disk_available_bytes\":";
+        out += std::to_string(daemon.startup_disk_available_bytes());
         out += ",\"dram_capacity_bytes\":";
         out += std::to_string(daemon.dram_capacity_bytes());
-        out += R"(,"disk_capacity_bytes":0,"staging_capacity_bytes":)";
+        out += ",\"disk_capacity_bytes\":";
+        out += std::to_string(daemon.disk_capacity_bytes());
+        out += ",\"staging_capacity_bytes\":";
         out += std::to_string(daemon.dram_capacity_bytes());
         out += ",\"queue_depth\":";
         out += std::to_string(impl_->queued());
@@ -803,6 +872,8 @@ std::string LmcacheService::query_json(const char* topic) const {
     out += std::to_string(s.loads_ok.load(std::memory_order_relaxed));
     out += ",\"loads_miss\":";
     out += std::to_string(s.loads_miss.load(std::memory_order_relaxed));
+    out += ",\"loads_busy\":";
+    out += std::to_string(s.loads_busy.load(std::memory_order_relaxed));
     out += ",\"loads_err\":";
     out += std::to_string(s.loads_err.load(std::memory_order_relaxed));
     out += ",\"pages_stored\":";
@@ -820,17 +891,7 @@ std::string LmcacheService::query_json(const char* topic) const {
     out += ",\"load_total_ns\":";
     out += std::to_string(s.load_total_ns.load(std::memory_order_relaxed));
     out += ",\"daemon\":";
-    UnixClient probe;
-    std::string err;
-    if (!socket_path.empty() && probe.connect(socket_path, 1000, err)) {
-        const auto raw = probe.stats_json(err);
-        if (raw && !raw->empty())
-            out += *raw;
-        else
-            out += "null";
-    } else {
-        out += "null";
-    }
+    append_daemon(out, socket_path);
     out += '}';
     return out;
 }

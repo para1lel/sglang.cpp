@@ -42,16 +42,17 @@ struct U32Bounds {
     uint32_t hi;
 };
 
-uint64_t parse_dram_limit(std::string_view raw, uint32_t page_bytes) {
+uint64_t parse_limit(FlagArg flag, uint32_t page_bytes) {
+    const auto raw = flag.raw;
     double gib = 0;
     const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), gib);
     if (ec != std::errc{} || ptr != raw.data() + raw.size() || !std::isfinite(gib) || gib <= 0)
-        throw std::invalid_argument("--lmcache-dram-gb requires a positive finite GiB value");
+        throw std::invalid_argument(std::string(flag.name) + " requires positive finite GiB");
     if (gib >= 0x1p34)
         return UINT64_MAX;
     const auto bytes = static_cast<uint64_t>(gib * kGiB);
-    if (bytes / kLmcacheAlignment * kLmcacheAlignment < page_bytes)
-        throw std::invalid_argument("--lmcache-dram-gb is too small for one aligned KV page");
+    if (bytes < lmcache_slot_bytes(page_bytes))
+        throw std::invalid_argument(std::string(flag.name) + " must fit one aligned KV page");
     return bytes;
 }
 
@@ -207,13 +208,17 @@ LmcacheConfig parse_lmcache_config(const SglangPluginArgsV1* args) {
             cfg.disabled = true;
         } else if (arg.starts_with("--lmcache-disable=")) {
             cfg.disabled = parse_bool_str({"--lmcache-disable", arg.substr(18)});
-        } else if (const auto flag = arg.substr(0, arg.find('=')); flag == "--lmcache-disk-dir" ||
-                                                                   flag == "--lmcache-disk-gb" ||
-                                                                   flag == "--lmcache-staging-gb") {
-            throw std::invalid_argument(std::string(flag) +
-                                        " is retired. Use --lmcache-dram-gb for the DRAM pool");
+        } else if (arg.substr(0, arg.find('=')) == "--lmcache-staging-gb") {
+            throw std::invalid_argument(
+                "--lmcache-staging-gb is retired. Use --lmcache-dram-gb for the DRAM pool");
         } else if (match_flag(arg, "--lmcache-dram-gb", i, args->argc, args->argv, val)) {
-            cfg.dram_limit_bytes = parse_dram_limit(val, cfg.page_bytes);
+            cfg.dram_limit_bytes = parse_limit({"--lmcache-dram-gb", val}, cfg.page_bytes);
+        } else if (match_flag(arg, "--lmcache-disk-gb", i, args->argc, args->argv, val)) {
+            cfg.disk_limit_bytes = parse_limit({"--lmcache-disk-gb", val}, cfg.page_bytes);
+        } else if (match_flag(arg, "--lmcache-disk-dir", i, args->argc, args->argv, val)) {
+            if (val.empty())
+                throw std::invalid_argument("--lmcache-disk-dir must not be empty");
+            cfg.disk_dir = std::string(val);
         } else if (match_flag(arg, "--lmcache-python", i, args->argc, args->argv, val)) {
             if (val.empty())
                 throw std::invalid_argument("--lmcache-python must not be empty");
@@ -252,13 +257,37 @@ DramBudget startup_dram_budget(const LmcacheConfig& cfg) {
     return budget;
 }
 
+uint64_t lmcache_slot_bytes(uint32_t page_bytes) noexcept {
+    const uint64_t bytes = page_bytes;
+    return (bytes + kLmcacheAlignment - 1) / kLmcacheAlignment * kLmcacheAlignment;
+}
+
+DiskBudget startup_disk_budget(const LmcacheConfig& cfg, int directory_fd) {
+    struct statfs fs_info{};
+    struct statvfs space{};
+    if (::fstatfs(directory_fd, &fs_info) != 0 || fs_info.f_type == TMPFS_MAGIC ||
+        fs_info.f_type == RAMFS_MAGIC || ::fstatvfs(directory_fd, &space) != 0 ||
+        space.f_frsize == 0 || space.f_bavail > UINT64_MAX / space.f_frsize)
+        throw std::runtime_error("LMCache requires a disk filesystem at " + cfg.disk_dir);
+    DiskBudget budget;
+    budget.available_bytes = space.f_bavail * space.f_frsize;
+    const auto limit = std::min(budget.available_bytes / 2, cfg.disk_limit_bytes);
+    const auto slot = lmcache_slot_bytes(cfg.page_bytes);
+    if (slot == 0 || limit < slot)
+        throw std::runtime_error("LMCache has insufficient disk space for one aligned KV page");
+    budget.capacity_bytes = limit / slot * slot;
+    return budget;
+}
+
 const char* lmcache_plugin_usage() noexcept {
     return "  --lmcache-disable             Disable standalone LMCache external KV pool\n"
            "  --lmcache-dram-gb <float>     Limit the DRAM pool in GiB (default half available "
            "RAM, capped by /dev/shm)\n"
+           "  --lmcache-disk-dir <path>     Disk root (default /data0/shared/dongwu.chen/tmp)\n"
+           "  --lmcache-disk-gb <float>     Limit disk GiB (default half available disk space)\n"
            "  --lmcache-python <path>       Python binary for standalone LMCache v0.5.9\n"
            "  --lmcache-socket <path>       Override AF_UNIX control socket path\n"
-           "  --lmcache-min-load-pages <n>  Minimum prefix pages to load from DRAM (default 4)\n"
+           "  --lmcache-min-load-pages <n>  Minimum prefix pages to load (default 4)\n"
            "  --lmcache-io-threads <n>      Async store/load worker threads (default 2)\n";
 }
 }

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import logging
 import os
 import socket
 import struct
 import threading
-from dataclasses import dataclass
+import time
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,9 +19,13 @@ import lmcache
 import torch
 from lmcache.v1.distributed.api import L1BackendType, MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
 from lmcache.v1.multiprocess.engine_module import DiscoverableModule
+from sglang_lmcache_disk import DiskTier
 
 if TYPE_CHECKING:
+    from collections.abc import Generator, Mapping
+
     from lmcache.v1.distributed.internal_api import L1OperationResult
     from lmcache.v1.memory_management import MemoryObj
     from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -26,7 +34,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 MAGIC = 0x34434C53
-PROTO_VERSION = 2
+PROTO_VERSION = 3
 HEADER = struct.Struct("<IHHII")
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 KEY = struct.Struct("<32s")
@@ -40,6 +48,13 @@ LOAD_PREP = struct.Struct("<III")
 LOAD_COMMIT = struct.Struct("<Q")
 SLOT_HEADER = struct.Struct("<QI")
 SLOT = struct.Struct("<QII")
+STORE_SLOT = struct.Struct("<QIIQ")
+HIGH_PERCENT = 80
+LOW_PERCENT = 70
+MAX_IO_PAGES = 64
+MADV_POPULATE_WRITE = 23
+_MADVISE = ctypes.CDLL(None, use_errno=True).madvise
+_MADVISE.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
 
 OP_HELLO = 1
 OP_STORE_PREPARE = 2
@@ -52,10 +67,23 @@ OP_STATS = 7
 STATUS_OK = 0
 STATUS_ERROR = 1
 STATUS_INVALID = 2
+STATUS_BUSY = 4
 
 SLOT_RESERVED = 1
 SLOT_PRESENT = 2
+SLOT_ON_DISK = 3
 SLOT_HIT_L1 = 1
+SLOT_HIT_L2 = 2
+
+
+class _PressureError(Exception):
+    pass
+
+
+def _populate(address: int, size: int) -> None:
+    if _MADVISE(address, size, MADV_POPULATE_WRITE):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
 
 
 def _recv_exact(conn: socket.socket, size: int) -> bytearray | None:
@@ -76,9 +104,17 @@ def _send_frame(conn: socket.socket, op: int, status: int, payload: bytes | byte
 
 
 @dataclass(slots=True)
+class _Location:
+    slot_id: int
+    offset: int | None
+
+
+@dataclass(slots=True)
 class _Pending:
     keys: list[ObjectKey]
     salt_gen: int
+    transient: list[ObjectKey] = field(default_factory=list)
+    count: int = 0
 
 
 class _ConnTxns:
@@ -96,27 +132,17 @@ class SglangKvBridgeModule(DiscoverableModule):
         socket_path = str(cfg.get("socket_path", ""))
         if not socket_path:
             raise ValueError("sglang_kv_bridge requires non-empty socket_path in config")
-        return cls(
-            build_ctx.engine_context,
-            socket_path=socket_path,
-            model_name=str(cfg.get("model_name", "deepseek-v41")),
-            page_bytes=int(cfg.get("page_bytes", DEFAULT_PAGE_BYTES)),
-        )
+        return cls(build_ctx.engine_context, socket_path, cfg)
 
-    def __init__(
-        self,
-        ctx: MPCacheServerContext,
-        *,
-        socket_path: str,
-        model_name: str,
-        page_bytes: int,
-    ) -> None:
+    def __init__(self, ctx: MPCacheServerContext, socket_path: str, cfg: Mapping[str, Any]) -> None:
         if lmcache.__version__ != "0.5.9":
             raise ValueError(f"Expected LMCache 0.5.9, found {lmcache.__version__}")
         self._ctx = ctx
         self._socket_path = Path(socket_path)
-        self._model_name = model_name
-        self._page_bytes = page_bytes
+        self._model_name = str(cfg.get("model_name", "deepseek-v41"))
+        self._page_bytes = page_bytes = int(cfg.get("page_bytes", DEFAULT_PAGE_BYTES))
+        self._slot_bytes = (page_bytes + ALIGN_BYTES - 1) // ALIGN_BYTES * ALIGN_BYTES
+        disk_capacity = int(cfg["disk_capacity_bytes"])
         self._layout = MemoryLayoutDesc(shapes=[torch.Size([page_bytes])], dtypes=[torch.uint8])
         (self._l1,) = ctx.storage_manager.l1_managers()
         info = ctx.shm_pool_info
@@ -131,27 +157,57 @@ class SglangKvBridgeModule(DiscoverableModule):
             or not 0 < page_bytes <= self._pool_size
         ):
             raise ValueError("Expected one usable 4096-byte aligned LMCache DRAM SHM pool")
-        self._hello = struct.pack("<QII", self._pool_size, ALIGN_BYTES, len(name)) + name
-        self._lock = threading.Lock()
+        if disk_capacity < self._slot_bytes or disk_capacity % self._slot_bytes:
+            raise ValueError("Expected whole LMCache disk slots")
+        self._hello = (
+            struct.pack("<QII", self._pool_size, ALIGN_BYTES, len(name))
+            + name
+            + struct.pack("<Q", disk_capacity)
+        )
+        slots = self._pool_size // self._slot_bytes
+        self._high = (slots * HIGH_PERCENT + 99) // 100
+        self._low = slots * LOW_PERCENT // 100
+        self._draining = False
+        self._spill_limit = min(MAX_IO_PAGES, disk_capacity // self._slot_bytes)
+        self._id_limit = slots + disk_capacity // self._slot_bytes
+        self._locations: dict[ObjectKey, _Location] = {}
+        self._free_ids: deque[int] = deque()
+        self._lru = LRUEvictionPolicy()
+        self._lock = threading.Condition(threading.Lock())
         self._salt_gen = 0
         self._next_txn_id = 1
         self._writing: set[ObjectKey] = set()
+        self._staging: set[ObjectKey] = set()
+        self._held: Counter[ObjectKey] = Counter()
+        self._spilling: set[ObjectKey] = set()
+        self._inflight = 0
+        self._clearing = False
         self._stop_event = threading.Event()
+        self._spill_thread = threading.Thread(
+            target=self._spill_loop, name="sglang-kv-spill", daemon=True
+        )
         self._clients: dict[threading.Thread, tuple[socket.socket, _ConnTxns]] = {}
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
             name="sglang-kv-accept",
             daemon=True,
         )
+        self._start(str(cfg["disk_dir"]), disk_capacity)
+
+    def _start(self, disk_dir: str, disk_capacity: int) -> None:
         with contextlib.ExitStack() as setup:
+            self._disk = DiskTier(disk_dir, disk_capacity, self._slot_bytes)
+            setup.callback(self._disk.close)
             self._server_sock = setup.enter_context(
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             )
-            self._server_sock.bind(socket_path)
+            self._server_sock.bind(str(self._socket_path))
             self._socket_stat = self._socket_path.lstat()
             setup.callback(self._unlink_socket)
             self._socket_path.chmod(0o600)
             self._server_sock.listen(SOCKET_BACKLOG)
+            self._spill_thread.start()
+            setup.callback(self._stop_spills)
             self._accept_thread.start()
             setup.pop_all()
 
@@ -164,6 +220,11 @@ class SglangKvBridgeModule(DiscoverableModule):
             "salt_gen": self._salt_gen,
             "pending_stores": sum(len(c.stores) for _, c in self._clients.values()),
             "pending_loads": sum(len(c.loads) for _, c in self._clients.values()),
+            "pending_spills": len(self._spilling),
+            "l1_entries": self._lru.get_num_tracked_keys(),
+            "high_watermark": HIGH_PERCENT / 100,
+            "low_watermark": LOW_PERCENT / 100,
+            **self._disk.stats(),
         }
 
     def report_status(self) -> dict[str, Any]:
@@ -177,6 +238,12 @@ class SglangKvBridgeModule(DiscoverableModule):
             if os.path.samestat(self._socket_stat, self._socket_path.lstat()):
                 self._socket_path.unlink()
 
+    def _stop_spills(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._lock.notify_all()
+        self._spill_thread.join()
+
     def close(self) -> None:
         self._stop_event.set()
         with contextlib.suppress(OSError):
@@ -188,9 +255,11 @@ class SglangKvBridgeModule(DiscoverableModule):
         for conn, _ in clients.values():
             with contextlib.suppress(OSError):
                 conn.shutdown(socket.SHUT_RDWR)
+        self._stop_spills()
         for worker in clients:
             worker.join()
         self._unlink_socket()
+        self._disk.close()
 
     def _accept_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -253,7 +322,7 @@ class SglangKvBridgeModule(DiscoverableModule):
                         return
                     status, body = self._dispatch(op, payload, txns)
                     _send_frame(conn, op, status, body)
-                    if status != STATUS_OK:
+                    if status not in (STATUS_OK, STATUS_BUSY):
                         return
         except OSError:
             return
@@ -271,6 +340,7 @@ class SglangKvBridgeModule(DiscoverableModule):
     ) -> tuple[int, bytes | bytearray]:
         try:
             with self._lock:
+                self._lock.wait_for(lambda: not self._clearing)
                 if op == OP_STORE_PREPARE:
                     body = self._store_prepare(payload, txns)
                 elif op == OP_STORE_COMMIT:
@@ -281,6 +351,8 @@ class SglangKvBridgeModule(DiscoverableModule):
                     body = self._load_commit(payload, txns)
                 else:
                     body = self._control(op, payload)
+        except _PressureError:
+            return STATUS_BUSY, b""
         except (ValueError, struct.error) as exc:
             return STATUS_INVALID, str(exc).encode("utf-8")
         except Exception as exc:
@@ -294,12 +366,97 @@ class SglangKvBridgeModule(DiscoverableModule):
         if op == OP_HELLO:
             return self._hello
         if op == OP_CLEAR:
-            self._l1.clear(force=False)
-            self._salt_gen += 1
-            return struct.pack("<Q", self._salt_gen)
+            return self._clear()
         if op == OP_STATS:
             return self._stats()
         raise ValueError("Unknown operation")
+
+    @contextlib.contextmanager
+    def _outside_lock(self) -> Generator[None, None, None]:
+        self._inflight += 1
+        self._lock.release()
+        try:
+            yield
+        finally:
+            self._lock.acquire()
+            self._inflight -= 1
+            self._lock.notify_all()
+
+    def _clear(self) -> bytes:
+        self._clearing = True
+        try:
+            self._lock.wait_for(lambda: self._inflight == 0)
+            with self._outside_lock():
+                self._disk.clear()
+            for action in self._lru.get_eviction_actions(1.0, self._eligible):
+                self._l1.delete(action.keys, force=False)
+            self._salt_gen += 1
+            self._draining = False
+            self._lru = LRUEvictionPolicy()
+            self._locations.clear()
+            self._free_ids.clear()
+            return struct.pack("<Q", self._salt_gen)
+        finally:
+            self._clearing = False
+            self._lock.notify_all()
+
+    def _eligible(self, key: ObjectKey) -> bool:
+        return key not in self._held and self._l1.is_key_evictable(key)
+
+    def _victims(self, entries: int) -> list[ObjectKey]:
+        target = min(entries - self._low, self._spill_limit)
+        actions = self._lru.get_eviction_actions((target + 0.5) / entries, self._eligible)
+        return actions[0].keys if actions else []
+
+    def _spill_loop(self) -> None:
+        with self._lock:
+            while not self._stop_event.is_set():
+                entries = self._lru.get_num_tracked_keys()
+                self._draining = entries >= self._high or (self._draining and entries > self._low)
+                if self._clearing or not self._draining:
+                    self._lock.wait()
+                    continue
+                keys = self._victims(entries)
+                if not keys:
+                    self._lock.wait()
+                    continue
+                if not self._spill(keys):
+                    with self._outside_lock():
+                        self._stop_event.wait(0.1)
+
+    def _store_disk(self, keys: list[ObjectKey], reads: dict[ObjectKey, L1OperationResult]) -> bool:
+        addresses = [self._address(reads[key]) for key in keys]
+        padding = self._slot_bytes - self._page_bytes
+        with self._outside_lock():
+            if padding:
+                for address in addresses:
+                    ctypes.memset(address + self._page_bytes, 0, padding)
+            return self._disk.store(keys, addresses)
+
+    def _spill(self, keys: list[ObjectKey]) -> bool:
+        reads = self._l1.reserve_read(keys)
+        self._spilling.update(keys)
+        try:
+            try:
+                success = self._store_disk(keys, reads)
+            finally:
+                self._l1.finish_read(keys)
+                self._forget(self._disk.take_removed())
+            if not success:
+                return False
+            result = self._l1.delete(keys, force=False)
+            moved = [key for key in keys if result[key] == L1Error.SUCCESS]
+            for key in moved:
+                self._locations[key].offset = None
+            self._lru.on_keys_removed(moved)
+            if len(moved) != len(keys):
+                rollback = [key for key in keys if result[key] != L1Error.SUCCESS]
+                with self._outside_lock():
+                    self._disk.delete(rollback)
+            return bool(moved)
+        finally:
+            self._spilling.clear()
+            self._lock.notify_all()
 
     def _make_keys(self, payload: bytearray, header: struct.Struct) -> list[ObjectKey]:
         page_bytes, *_, count = header.unpack_from(payload)
@@ -317,61 +474,120 @@ class SglangKvBridgeModule(DiscoverableModule):
             for (raw,) in KEY.iter_unpack(memoryview(payload)[header.size :])
         ]
 
-    def _remember(self, pending: dict[int, _Pending], keys: list[ObjectKey]) -> int:
-        if not keys:
-            return 0
+    def _remember(self, pending: dict[int, _Pending], txn: _Pending) -> int:
         txn_id = self._next_txn_id
         self._next_txn_id += 1
-        pending[txn_id] = _Pending(keys, self._salt_gen)
+        pending[txn_id] = txn
         return txn_id
 
-    def _pack_slot(self, body: bytearray, index: int, obj: MemoryObj | None, flag: int) -> None:
+    def _offset(self, obj: MemoryObj | None) -> int:
         if obj is None or obj.shm_byte_length != self._page_bytes:
             raise RuntimeError("Invalid LMCache DRAM object length")
         offset = obj.shm_offset
-        if offset % ALIGN_BYTES or not 0 <= offset <= self._pool_size - self._page_bytes:
+        if offset % ALIGN_BYTES or not 0 <= offset <= self._pool_size - self._slot_bytes:
             raise RuntimeError("Invalid LMCache DRAM object offset")
-        pos = SLOT_HEADER.size + index * SLOT.size
-        SLOT.pack_into(body, pos, offset, self._page_bytes, flag)
+        return offset
+
+    def _address(self, result: L1OperationResult) -> int:
+        err, obj = result
+        if err != L1Error.SUCCESS or obj is None or obj.get_physical_size() < self._slot_bytes:
+            raise RuntimeError("Invalid LMCache physical reservation")
+        self._offset(obj)
+        address = obj.data_ptr
+        if address <= 0 or address % ALIGN_BYTES:
+            raise RuntimeError("Unaligned LMCache shared memory")
+        return address
+
+    def _free_slots(self) -> int:
+        used, total = self._l1.get_memory_usage()
+        return (total - used) // self._slot_bytes
+
+    def _forget(self, keys: list[ObjectKey]) -> None:
+        for key in keys:
+            self._free_ids.append(self._locations.pop(key).slot_id)
+
+    def _admit(self, key: ObjectKey, obj: MemoryObj | None) -> None:
+        offset = self._offset(obj)
+        slot_id = self._free_ids.popleft() if self._free_ids else len(self._locations) + 1
+        if slot_id > self._id_limit:
+            raise RuntimeError("LMCache logical slot capacity exceeded")
+        self._locations[key] = _Location(slot_id, offset)
+
+    def _store_candidates(self, first: dict[ObjectKey, int]) -> list[ObjectKey]:
+        self._forget(self._disk.take_removed())
+        free = self._free_slots()
+        if not free:
+            return []
+        missing = []
+        for key in first:
+            if key in self._writing or key in self._staging:
+                continue
+            loc = self._locations.get(key)
+            if loc is not None and (loc.offset is not None or self._disk.present(key) is not False):
+                continue
+            missing.append(key)
+            if len(missing) == free:
+                break
+        self._forget(self._disk.take_removed())
+        return missing
+
+    def _reserve_store(
+        self, missing: list[ObjectKey], txns: _ConnTxns
+    ) -> tuple[int, set[ObjectKey]]:
+        if not missing:
+            return 0, set()
+        writes = self._l1.reserve_write(missing, [False] * len(missing), self._layout)
+        new = [key for key, (err, _) in writes.items() if err == L1Error.SUCCESS]
+        if not new:
+            return 0, set()
+        txn_id = self._remember(txns.stores, _Pending(new, self._salt_gen))
+        self._writing.update(new)
+        for key in new:
+            self._admit(key, writes[key][1])
+        return txn_id, set(new)
 
     def _store_prepare(self, payload: bytearray, txns: _ConnTxns) -> bytearray:
         keys = self._make_keys(payload, STORE_PREP)
         first: dict[ObjectKey, int] = {}
         for index, key in enumerate(keys):
-            if key not in self._writing:
-                first.setdefault(key, index)
-        body = bytearray(SLOT_HEADER.size + len(keys) * SLOT.size)
-        writes = self._l1.reserve_write(list(first), [False] * len(first), self._layout)
-        reserved = [key for key, (err, _) in writes.items() if err == L1Error.SUCCESS]
-        txn_id = self._remember(txns.stores, reserved)
-        self._writing.update(reserved)
+            first.setdefault(key, index)
+        body = bytearray(SLOT_HEADER.size + len(keys) * STORE_SLOT.size)
+        txn_id, reserved = self._reserve_store(self._store_candidates(first), txns)
         SLOT_HEADER.pack_into(body, 0, txn_id, len(keys))
-        blocked = [key for key, (err, _) in writes.items() if err == L1Error.KEY_NOT_WRITABLE]
-        reads, lease = self._reserve_reads(txns, blocked)
-        try:
-            for index, key in enumerate(keys):
-                result = writes.get(key)
-                if result is not None and result[0] == L1Error.SUCCESS:
-                    flag = SLOT_RESERVED if index == first[key] else SLOT_PRESENT
-                    self._pack_slot(body, index, result[1], flag)
-                elif key in reads and reads[key][0] == L1Error.SUCCESS:
-                    self._pack_slot(body, index, reads[key][1], SLOT_PRESENT)
-        finally:
-            if lease:
-                self._finish_load(txns, lease, commit=False)
+        for index, key in enumerate(keys):
+            loc = self._locations.get(key)
+            if loc is None or (key in self._writing and key not in reserved):
+                continue
+            if loc.offset is None:
+                if not self._disk.present(key):
+                    continue
+                flag = SLOT_ON_DISK
+            else:
+                flag = SLOT_RESERVED if key in reserved and first[key] == index else SLOT_PRESENT
+            pos = SLOT_HEADER.size + index * STORE_SLOT.size
+            STORE_SLOT.pack_into(body, pos, loc.offset or 0, self._page_bytes, flag, loc.slot_id)
         return body
+
+    def _expire(self, result: dict[ObjectKey, L1Error]) -> None:
+        expired = [key for key, err in result.items() if err == L1Error.KEY_IN_WRONG_STATE]
+        if expired:
+            self._l1.delete(expired, force=False)
 
     def _finish_store(self, txns: _ConnTxns, txn_id: int, *, commit: bool) -> int:
         pending = txns.stores[txn_id]
         keys = pending.keys
-        publish = commit and pending.salt_gen == self._salt_gen
+        current = pending.salt_gen == self._salt_gen
+        publish = commit and current
         result = self._l1.finish_write(keys) if publish else self._l1.finish_write_and_delete(keys)
         del txns.stores[txn_id]
         self._writing.difference_update(keys)
-        expired = [key for key, err in result.items() if err == L1Error.KEY_IN_WRONG_STATE]
-        if expired:
-            self._l1.delete(expired, force=False)
-        return sum(err == L1Error.SUCCESS for err in result.values()) if publish else 0
+        self._expire(result)
+        admitted = [key for key in keys if publish and result[key] == L1Error.SUCCESS]
+        if current:
+            self._forget([key for key in keys if not publish or result[key] != L1Error.SUCCESS])
+            self._lru.on_keys_created(admitted)
+        self._lock.notify_all()
+        return len(admitted)
 
     def _store_commit(self, payload: bytearray, txns: _ConnTxns) -> bytes:
         txn_id, ok = STORE_COMMIT.unpack(payload)
@@ -380,55 +596,170 @@ class SglangKvBridgeModule(DiscoverableModule):
         count = self._finish_store(txns, txn_id, commit=bool(ok))
         return struct.pack("<I", count)
 
-    def _reserve_reads(
-        self, txns: _ConnTxns, keys: list[ObjectKey]
-    ) -> tuple[dict[ObjectKey, L1OperationResult], int]:
-        if not keys:
-            return {}, 0
-        reads = self._l1.reserve_read(keys)
-        locked = [key for key in keys if reads[key][0] == L1Error.SUCCESS]
-        return reads, self._remember(txns.loads, locked)
+    def _tier(self, key: ObjectKey, free: int) -> int | None:
+        if key in self._writing or key in self._spilling or key in self._staging:
+            return None
+        loc = self._locations.get(key)
+        if loc is None:
+            return 0
+        if loc.offset is not None:
+            return SLOT_HIT_L1
+        present = self._disk.present(key)
+        if present is False:
+            return 0
+        if present is None or free <= 0:
+            return None
+        return SLOT_HIT_L2
+
+    def _window(self, keys: list[ObjectKey]) -> _Pending | None:
+        pending = _Pending([], self._salt_gen)
+        seen: set[ObjectKey] = set()
+        free = min(self._free_slots(), MAX_IO_PAGES)
+        for key in keys:
+            if key not in seen:
+                tier = self._tier(key, free)
+                if tier is None and not pending.count:
+                    return None
+                if not tier:
+                    break
+                if tier == SLOT_HIT_L1:
+                    pending.keys.append(key)
+                else:
+                    pending.transient.append(key)
+                    free -= 1
+                seen.add(key)
+            pending.count += 1
+        return pending
+
+    def _stage(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
+        writes = self._l1.reserve_write(keys, [True] * len(keys), self._layout, tag="disk_read")
+        if any(err != L1Error.SUCCESS for err, _ in writes.values()):
+            allocated = [key for key in keys if writes[key][0] == L1Error.SUCCESS]
+            if allocated:
+                self._l1.finish_write_and_delete(allocated, tag="disk_read")
+            raise _PressureError
+        self._staging.update(keys)
+        return writes
+
+    def _read_disk(
+        self, keys: list[ObjectKey], staged: dict[ObjectKey, L1OperationResult]
+    ) -> set[ObjectKey]:
+        addresses = [self._address(staged[key]) for key in keys]
+        with self._outside_lock():
+            try:
+                for address in addresses:
+                    _populate(address, self._slot_bytes)
+            except OSError as exc:
+                raise _PressureError from exc
+            hits = self._disk.read(keys, addresses)
+        return {key for key, hit in zip(keys, hits, strict=True) if not hit}
+
+    def _release(self, pending: _Pending) -> None:
+        expired = False
+        if pending.transient:
+            result = self._l1.finish_write_and_delete(pending.transient, tag="disk_read")
+            self._staging.difference_update(pending.transient)
+            self._expire(result)
+            expired = any(err != L1Error.SUCCESS for err in result.values())
+        if pending.keys:
+            result = self._l1.finish_read(pending.keys)
+            for key in pending.keys:
+                self._held[key] -= 1
+                if not self._held[key]:
+                    del self._held[key]
+            if pending.salt_gen != self._salt_gen:
+                retired = [key for key in pending.keys if key not in self._held]
+                self._l1.delete(retired, force=False)
+            expired = expired or any(err != L1Error.SUCCESS for err in result.values())
+        self._lock.notify_all()
+        if expired:
+            raise RuntimeError("LMCache read reservation expired")
+
+    def _trim(self, pending: _Pending, keys: list[ObjectKey], failed: set[ObjectKey]) -> None:
+        pending.count = next(i for i, key in enumerate(keys) if key in failed)
+        keep = set(islice(keys, pending.count))
+        suffix = _Pending(
+            [key for key in pending.keys if key not in keep],
+            pending.salt_gen,
+            [key for key in pending.transient if key not in keep],
+        )
+        pending.keys = [key for key in pending.keys if key in keep]
+        pending.transient = [key for key in pending.transient if key in keep]
+        self._release(suffix)
+
+    def _prepare_window(self, keys: list[ObjectKey], txns: _ConnTxns) -> bytes | bytearray | None:
+        pending = self._window(keys)
+        if pending is None:
+            return None
+        if not pending.count:
+            return SLOT_HEADER.pack(0, 0)
+        cold = pending.transient
+        if cold and not self._disk.pin(cold):
+            return None
+        try:
+            staged = self._stage(cold) if cold else {}
+            txn_id = self._remember(txns.loads, pending)
+            reads = self._l1.reserve_read(pending.keys) if pending.keys else {}
+            self._held.update(pending.keys)
+            if cold:
+                try:
+                    failed = self._read_disk(cold, staged)
+                except _PressureError:
+                    self._finish_load(txns, txn_id, commit=False)
+                    raise
+                if failed:
+                    self._trim(pending, keys, failed)
+        finally:
+            if cold:
+                self._disk.unpin(cold)
+                self._forget(self._disk.take_removed())
+        if not pending.count:
+            self._finish_load(txns, txn_id, commit=False)
+            return SLOT_HEADER.pack(0, 0)
+        return self._load_slots(keys, (txn_id, pending.count), reads, staged)
+
+    def _load_slots(
+        self,
+        keys: list[ObjectKey],
+        header: tuple[int, int],
+        reads: dict[ObjectKey, L1OperationResult],
+        staged: dict[ObjectKey, L1OperationResult],
+    ) -> bytearray:
+        txn_id, count = header
+        body = bytearray(SLOT_HEADER.size + count * SLOT.size)
+        SLOT_HEADER.pack_into(body, 0, txn_id, count)
+        for index in range(count):
+            key = keys[index]
+            if key in staged:
+                tier, obj = SLOT_HIT_L2, staged[key][1]
+            else:
+                tier, obj = SLOT_HIT_L1, reads[key][1]
+            pos = SLOT_HEADER.size + index * SLOT.size
+            SLOT.pack_into(body, pos, self._offset(obj), self._page_bytes, tier)
+        return body
 
     def _load_prepare(self, payload: bytearray, txns: _ConnTxns) -> bytes | bytearray:
         keys = self._make_keys(payload, LOAD_PREP)
-        reads, txn_id = self._reserve_reads(txns, keys)
-        if not txn_id:
-            return SLOT_HEADER.pack(0, 0)
-        locked = txns.loads[txn_id].keys
-        count = len(locked)
-        if count != len(keys):
-            count = next(i for i, key in enumerate(keys) if reads[key][0] != L1Error.SUCCESS)
-            if not count:
-                self._finish_load(txns, txn_id, commit=False)
-                return SLOT_HEADER.pack(0, 0)
-            if count < len(locked):
-                result = self._l1.finish_read(locked[count:])
-                del locked[count:]
-                self._check_release(result)
-        body = bytearray(SLOT_HEADER.size + count * SLOT.size)
-        SLOT_HEADER.pack_into(body, 0, txn_id, count)
-        for index, key in enumerate(locked):
-            self._pack_slot(body, index, reads[key][1], SLOT_HIT_L1)
-        return body
-
-    @staticmethod
-    def _check_release(result: dict[ObjectKey, L1Error]) -> None:
-        if any(err != L1Error.SUCCESS for err in result.values()):
-            raise RuntimeError("LMCache read reservation expired")
+        _, timeout_ms, _ = LOAD_PREP.unpack_from(payload)
+        deadline = time.monotonic() + min(timeout_ms / 2000, 1.0)
+        salt_gen = self._salt_gen
+        while (reply := self._prepare_window(keys, txns)) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._stop_event.is_set():
+                raise _PressureError
+            self._lock.wait(remaining)
+            if self._clearing or self._salt_gen != salt_gen:
+                raise _PressureError
+        return reply
 
     def _finish_load(self, txns: _ConnTxns, txn_id: int, *, commit: bool) -> int:
-        pending = txns.loads[txn_id]
-        current = pending.salt_gen == self._salt_gen
+        pending = txns.loads.pop(txn_id)
         try:
-            if commit and current:
-                self._ctx.storage_manager.touch_cached_keys(pending.keys)
+            if commit and pending.salt_gen == self._salt_gen and pending.keys:
+                self._lru.on_keys_touched(pending.keys)
         finally:
-            result = self._l1.finish_read(pending.keys)
-            del txns.loads[txn_id]
-            if not current:
-                self._l1.delete(pending.keys, force=False)
-            self._check_release(result)
-        return len(pending.keys)
+            self._release(pending)
+        return pending.count
 
     def _load_commit(self, payload: bytearray, txns: _ConnTxns) -> bytes:
         (txn_id,) = LOAD_COMMIT.unpack(payload)
@@ -438,23 +769,14 @@ class SglangKvBridgeModule(DiscoverableModule):
         return struct.pack("<I", count)
 
     def _stats(self) -> bytes:
-        sm = self._ctx.storage_manager
-        l1_used, l1_total = sm.get_l1_usage()
-        l2_used = 0
-        l2_cap = 0
-        for usages in sm.get_l2_usages_by_type().values():
-            for usage in usages:
-                l2_used += int(usage.total_bytes_used)
-                l2_cap += int(usage.total_capacity_bytes)
-        adapters = sm.l2_adapters()
+        l1_used, l1_total = self._l1.get_memory_usage()
+        status = self._status()
+        healthy = self._spill_thread.is_alive() and not self._stop_event.is_set()
         data = {
-            **self._status(),
-            "healthy": not adapters,
+            **status,
+            "healthy": healthy and status["l2_adapter_count"] == 1,
             "l1_backend": self._l1.backend_type.value,
-            "l2_adapter_count": len(adapters),
             "l1_used_bytes": int(l1_used),
             "l1_total_bytes": int(l1_total),
-            "l2_used_bytes": l2_used,
-            "l2_capacity_bytes": l2_cap,
         }
         return json.dumps(data, separators=(",", ":")).encode("utf-8")

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <sys/types.h>
 namespace sglang::kvcache_lmcache {
@@ -24,10 +25,14 @@ class DaemonSupervisor {
     const std::string& shm_name() const noexcept;
     pid_t child_pid() const noexcept;
     uint64_t dram_capacity_bytes() const noexcept;
+    uint64_t disk_capacity_bytes() const noexcept;
+    const std::string& disk_dir() const noexcept;
+    uint64_t startup_disk_available_bytes() const noexcept;
     uint64_t startup_mem_available_bytes() const noexcept;
     uint64_t startup_shm_available_bytes() const noexcept;
 
   private:
+    struct DiskSession;
     void launch(const LmcacheConfig& cfg);
     void create_session(const std::string& socket_override);
     void map_shm();
@@ -39,6 +44,9 @@ class DaemonSupervisor {
     uint8_t* shm_ptr_ = nullptr;
     size_t shm_size_ = 0;
     DramBudget budget_;
+    DiskBudget disk_budget_;
+    std::unique_ptr<DiskSession> disk_;
+    std::string disk_dir_;
     std::string session_dir_;
     std::string socket_path_;
     std::string shm_name_;

@@ -9,6 +9,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
@@ -27,6 +28,7 @@
 #include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -38,6 +40,8 @@ constexpr double kGiB = 1073741824.0;
 constexpr const char* kSessionRoot = "/tmp";
 constexpr std::string_view kPrefix = "sglang-lmcache-";
 constexpr const char* kBridgeFile = "sglang_lmcache_v059.py";
+constexpr const char* kDiskFile = "sglang_lmcache_disk.py";
+constexpr int kDirectoryFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 constexpr uint32_t kStopTimeoutMs = 5000;
 constexpr uint32_t kPollIntervalMs = 25;
 
@@ -56,6 +60,12 @@ struct ScopedFd {
             (void)::close(value);
     }
     int value;
+};
+
+struct DiskHandles {
+    ScopedFd session{-1};
+    ScopedFd lock{-1};
+    ScopedFd data{-1};
 };
 
 struct WaitTarget {
@@ -87,6 +97,10 @@ std::string random_hex(size_t num_bytes) {
         out.push_back(kHex[b & 0x0FU]);
     }
     return out;
+}
+
+std::string session_name() {
+    return std::string(kPrefix) + std::to_string(::getpid()) + "-" + random_hex(6);
 }
 
 std::string format_gb(uint64_t bytes) {
@@ -210,20 +224,189 @@ void sweep_dead_sessions(const std::string& socket_override) {
     }
 }
 
+template <typename Callback> bool visit_entries(int fd, Callback callback) {
+    const int scan = std::invoke(::openat, fd, ".", kDirectoryFlags);
+    if (scan < 0)
+        return false;
+    const std::unique_ptr<DIR, int (*)(DIR*)> dir(::fdopendir(scan), ::closedir);
+    if (!dir) {
+        (void)::close(scan);
+        return false;
+    }
+    for (;;) {
+        errno = 0;
+        const auto* entry = ::readdir(dir.get());
+        if (entry == nullptr)
+            return errno == 0;
+        callback(entry->d_name);
+    }
+}
+
+bool disk_page_name(std::string_view name) noexcept {
+    constexpr std::string_view prefix = "deepseek-v41@0x00000000@0@";
+    if (!name.starts_with(prefix))
+        return false;
+    name.remove_prefix(prefix.size());
+    constexpr size_t hash_chars = size_t{2} * SGLANG_KVCACHE_KEY_BYTES;
+    if (name.find_first_not_of("0123456789abcdef") != hash_chars ||
+        name.substr(hash_chars, 2) != "@g")
+        return false;
+    name.remove_prefix(hash_chars + 2);
+    const auto end = name.find_first_not_of("0123456789");
+    return end > 0 && end != std::string_view::npos &&
+           (name.substr(end) == ".data" || name.substr(end) == ".tmp");
+}
+
+bool same_entry(int parent, const char* name, int fd) noexcept {
+    struct stat actual{};
+    struct stat expected{};
+    return ::fstat(fd, &expected) == 0 &&
+           ::fstatat(parent, name, &actual, AT_SYMLINK_NOFOLLOW) == 0 &&
+           actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino;
+}
+
+bool clear_disk_data(const DiskHandles& files, uint64_t slot) noexcept {
+    const int fd = files.data.value;
+    if (!same_entry(files.session.value, "data", fd) || ::flock(fd, LOCK_EX | LOCK_NB) != 0)
+        return false;
+    if (::unlinkat(files.session.value, "data", AT_REMOVEDIR) == 0)
+        return true;
+    if (errno != ENOTEMPTY && errno != EEXIST)
+        return false;
+    const auto remove_page = [fd, slot](const char* name) {
+        struct stat info{};
+        if (disk_page_name(name) && ::fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+            private_file(info) && static_cast<uint64_t>(info.st_size) <= slot)
+            (void)::unlinkat(fd, name, 0);
+    };
+    return visit_entries(fd, remove_page) && same_entry(files.session.value, "data", fd) &&
+           ::unlinkat(files.session.value, "data", AT_REMOVEDIR) == 0;
+}
+
+void remove_disk_session(int root, const char* name, const DiskHandles& files,
+                         uint64_t slot) noexcept {
+    const int session = files.session.value;
+    if (session < 0 || !same_entry(root, name, session))
+        return;
+    if (files.lock.value >= 0 && !same_entry(session, "pid.lock", files.lock.value))
+        return;
+    if (files.data.value >= 0 && !clear_disk_data(files, slot))
+        return;
+    if (files.lock.value >= 0)
+        (void)::unlinkat(session, "pid.lock", 0);
+    if (same_entry(root, name, session))
+        (void)::unlinkat(root, name, AT_REMOVEDIR);
+}
+
+std::string disk_marker(const char* name, const DiskHandles& files) {
+    std::string marker = "sglang-disk-v3 ";
+    marker += name;
+    for (const int fd : {files.session.value, files.data.value, files.lock.value}) {
+        struct stat info{};
+        if (::fstat(fd, &info) != 0 || info.st_uid != ::geteuid())
+            return {};
+        if (fd == files.lock.value) {
+            if (!private_file(info))
+                return {};
+        } else if (!S_ISDIR(info.st_mode) || (info.st_mode & 0777) != 0700) {
+            return {};
+        }
+        marker += ' ';
+        marker += std::to_string(info.st_dev);
+        marker += ' ';
+        marker += std::to_string(info.st_ino);
+    }
+    return marker + "\n";
+}
+
+void sweep_disk_session(int root, const char* name, uint64_t slot) {
+    if (!dead_session_owner(name))
+        return;
+    DiskHandles files;
+    files.session.value = std::invoke(::openat, root, name, kDirectoryFlags);
+    const int session = files.session.value;
+    if (session < 0)
+        return;
+    struct stat info{};
+    if (::fstat(session, &info) != 0 || info.st_uid != ::geteuid() ||
+        (info.st_mode & 0777) != 0700 ||
+        ::fstatat(session, "pid.lock", &info, AT_SYMLINK_NOFOLLOW) != 0 || !private_file(info))
+        return;
+    files.data.value = std::invoke(::openat, session, "data", kDirectoryFlags);
+    if (files.data.value < 0)
+        return;
+    constexpr int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    files.lock.value = std::invoke(::openat, session, "pid.lock", flags);
+    if (files.lock.value < 0 || ::flock(files.lock.value, LOCK_EX | LOCK_NB) != 0)
+        return;
+    const auto marker = disk_marker(name, files);
+    std::array<char, 256> buffer{};
+    if (marker.empty() || marker.size() >= buffer.size() ||
+        ::read(files.lock.value, buffer.data(), buffer.size()) !=
+            static_cast<ssize_t>(marker.size()) ||
+        marker != std::string_view(buffer.data(), marker.size()))
+        return;
+    remove_disk_session(root, name, files, slot);
+}
+
+fs::path disk_root(const LmcacheConfig& cfg) {
+    const auto root = fs::weakly_canonical(fs::absolute(cfg.disk_dir));
+    if (!cfg.socket_path.empty()) {
+        const auto socket = fs::weakly_canonical(fs::absolute(cfg.socket_path));
+        for (auto dir = root; dir.has_relative_path(); dir = dir.parent_path()) {
+            if (dir == socket)
+                throw std::invalid_argument("LMCache disk root would create the socket path");
+        }
+    }
+    fs::create_directories(root);
+    return root;
+}
+
+bool daemon_owns_disk_dir(pid_t pid, const std::string& path, int fd) {
+    struct stat expected{};
+    if (!same_entry(AT_FDCWD, path.c_str(), fd) || ::fstat(fd, &expected) != 0)
+        return false;
+    const auto descriptors = "/proc/" + std::to_string(pid) + "/fd";
+    for (const auto& entry : fs::directory_iterator(descriptors)) {
+        struct stat info{};
+        if (::stat(entry.path().c_str(), &info) == 0 && info.st_dev == expected.st_dev &&
+            info.st_ino == expected.st_ino)
+            return true;
+    }
+    return false;
+}
+
+void create_disk_directory(int parent, const char* name, ScopedFd& dir) {
+    if (::mkdirat(parent, name, 0700) != 0)
+        throw std::runtime_error("Cannot create LMCache disk directory");
+    dir.value = std::invoke(::openat, parent, name, kDirectoryFlags);
+    if (dir.value < 0) {
+        (void)::unlinkat(parent, name, AT_REMOVEDIR);
+        throw std::runtime_error("Cannot open LMCache disk directory");
+    }
+    if (::fchmod(dir.value, 0700) != 0)
+        throw std::runtime_error("Cannot secure LMCache disk directory");
+}
+
 std::string resolve_tools_dir() {
     Dl_info dl_info{};
     if (::dladdr(reinterpret_cast<const void*>(&resolve_tools_dir), &dl_info) == 0 ||
         dl_info.dli_fname == nullptr)
         throw std::runtime_error("Cannot locate LMCache plugin");
     const auto dir = fs::canonical(dl_info.dli_fname).parent_path();
-    if (!fs::is_regular_file(dir / kBridgeFile) || dir.native().find(':') != std::string::npos)
-        throw std::runtime_error("Cannot load sglang_lmcache_v059.py beside the LMCache plugin");
+    if (!fs::is_regular_file(dir / kBridgeFile) || !fs::is_regular_file(dir / kDiskFile) ||
+        dir.native().find(':') != std::string::npos)
+        throw std::runtime_error("Cannot load bridge and disk modules beside the LMCache plugin");
     return dir.string();
 }
 
-std::string build_server_module_json(const std::string& socket_path, uint32_t page_bytes) {
+std::string build_server_module_json(const DaemonSupervisor& supervisor, uint32_t page_bytes) {
     std::string out = R"({"module_path":"sglang_lmcache_v059","config":{"socket_path":)";
-    json::append_quoted(out, socket_path);
+    json::append_quoted(out, supervisor.socket_path());
+    out += R"(,"disk_dir":)";
+    json::append_quoted(out, supervisor.disk_dir());
+    out += R"(,"disk_capacity_bytes":)";
+    out += std::to_string(supervisor.disk_capacity_bytes());
     out += R"(,"model_name":"deepseek-v41","page_bytes":)";
     out += std::to_string(page_bytes);
     out += "}}";
@@ -274,7 +457,7 @@ std::vector<std::string> build_child_argv(const LmcacheConfig& cfg, const std::s
         "--l1-align-bytes",
         std::to_string(kLmcacheAlignment),
         "--eviction-policy",
-        "LRU",
+        "noop",
         "--server-module",
         mod_json,
     };
@@ -436,6 +619,51 @@ bool daemon_maps_pool(pid_t pid, const std::string& posix_name, const struct sta
 }
 }
 
+struct DaemonSupervisor::DiskSession {
+    ScopedFd root{-1};
+    DiskHandles files;
+    std::string name;
+    uint64_t slot = 0;
+
+    DiskSession() = default;
+    DiskSession(const DiskSession&) = delete;
+    DiskSession& operator=(const DiskSession&) = delete;
+    DiskSession(DiskSession&&) = delete;
+    DiskSession& operator=(DiskSession&&) = delete;
+
+    ~DiskSession() {
+        remove_disk_session(root.value, name.c_str(), files, slot);
+    }
+
+    std::string create(const LmcacheConfig& cfg) {
+        const auto path = disk_root(cfg);
+        root.value = std::invoke(::open, path.c_str(), kDirectoryFlags);
+        slot = lmcache_slot_bytes(cfg.page_bytes);
+        const auto sweep = [this](const char* entry) {
+            sweep_disk_session(root.value, entry, slot);
+        };
+        if (root.value < 0 || !visit_entries(root.value, sweep))
+            throw std::runtime_error("Cannot scan LMCache disk root " + cfg.disk_dir);
+        name = session_name();
+        create_disk_directory(root.value, name.c_str(), files.session);
+        const int session = files.session.value;
+        constexpr int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+        files.lock.value = std::invoke(::openat, session, "pid.lock", flags, 0600);
+        if (files.lock.value < 0 || ::fchmod(files.lock.value, 0600) != 0 ||
+            ::flock(files.lock.value, LOCK_EX | LOCK_NB) != 0)
+            throw std::runtime_error("Cannot lock LMCache disk session");
+        create_disk_directory(session, "data", files.data);
+        const auto marker = disk_marker(name.c_str(), files);
+        if (marker.empty())
+            throw std::runtime_error("Cannot verify private LMCache disk session");
+        if (::fremovexattr(files.data.value, "system.posix_acl_default") != 0 && errno != ENODATA &&
+            errno != ENOTSUP)
+            throw std::runtime_error("Cannot remove inherited LMCache disk directory ACL");
+        write_marker(files.lock.value, marker);
+        return (path / name / "data").string();
+    }
+};
+
 DaemonSupervisor::DaemonSupervisor() = default;
 
 DaemonSupervisor::~DaemonSupervisor() {
@@ -457,7 +685,7 @@ bool DaemonSupervisor::start(const LmcacheConfig& cfg, std::string& err) {
 }
 
 void DaemonSupervisor::create_session(const std::string& socket_override) {
-    const auto name = std::string(kPrefix) + std::to_string(::getpid()) + "-" + random_hex(6);
+    const auto name = session_name();
     auto dir = (fs::path(kSessionRoot) / name).string();
     if (::mkdir(dir.c_str(), 0700) != 0)
         throw std::runtime_error("Cannot create LMCache control directory " + dir);
@@ -481,8 +709,11 @@ void DaemonSupervisor::launch(const LmcacheConfig& cfg) {
     const auto tools_dir = resolve_tools_dir();
     sweep_dead_sessions(cfg.socket_path);
     create_session(cfg.socket_path);
+    disk_ = std::make_unique<DiskSession>();
+    disk_dir_ = disk_->create(cfg);
+    disk_budget_ = startup_disk_budget(cfg, disk_->files.data.value);
     const auto log_path = session_dir_ + "/lmcache.log";
-    const auto mod_json = build_server_module_json(socket_path_, cfg.page_bytes);
+    const auto mod_json = build_server_module_json(*this, cfg.page_bytes);
     auto env = build_child_env(tools_dir, random_hex(16));
     budget_ = startup_dram_budget(cfg);
     auto argv = build_child_argv(cfg, shm_name_, budget_.capacity_bytes, mod_json);
@@ -498,10 +729,13 @@ void DaemonSupervisor::launch(const LmcacheConfig& cfg) {
         throw std::runtime_error("LMCache control socket is not private");
     socket_inode_ = socket_info.st_ino;
     socket_device_ = socket_info.st_dev;
-    if (hello.shm_name != shm_name_ || hello.pool_size != budget_.capacity_bytes ||
-        hello.align_bytes != kLmcacheAlignment)
-        throw std::runtime_error("LMCache HELLO differs from the requested DRAM pool");
     map_shm();
+    if (hello.shm_name != shm_name_ || hello.pool_size != budget_.capacity_bytes ||
+        hello.align_bytes != kLmcacheAlignment ||
+        hello.disk_capacity_bytes != disk_budget_.capacity_bytes)
+        throw std::runtime_error("LMCache HELLO differs from the requested DRAM or disk pool");
+    if (!daemon_owns_disk_dir(pid_, disk_dir_, disk_->files.data.value))
+        throw std::runtime_error("LMCache daemon does not hold the private disk directory");
     write_marker(::fileno(lock_fp_),
                  std::to_string(shm_device_) + " " + std::to_string(shm_inode_) + " " +
                      std::to_string(socket_device_) + " " + std::to_string(socket_inode_) + "\n" +
@@ -571,6 +805,9 @@ void DaemonSupervisor::cleanup_files() noexcept {
     socket_path_.clear();
     session_dir_.clear();
     budget_ = {};
+    disk_.reset();
+    disk_dir_.clear();
+    disk_budget_ = {};
 }
 
 void DaemonSupervisor::stop() noexcept {
@@ -609,6 +846,18 @@ pid_t DaemonSupervisor::child_pid() const noexcept {
 
 uint64_t DaemonSupervisor::dram_capacity_bytes() const noexcept {
     return shm_size_;
+}
+
+uint64_t DaemonSupervisor::disk_capacity_bytes() const noexcept {
+    return disk_budget_.capacity_bytes;
+}
+
+const std::string& DaemonSupervisor::disk_dir() const noexcept {
+    return disk_dir_;
+}
+
+uint64_t DaemonSupervisor::startup_disk_available_bytes() const noexcept {
+    return disk_budget_.available_bytes;
 }
 
 uint64_t DaemonSupervisor::startup_mem_available_bytes() const noexcept {

@@ -9,9 +9,15 @@ struct DramBudget {
     uint64_t shm_available_bytes = 0;
     uint64_t capacity_bytes = 0;
 };
+struct DiskBudget {
+    uint64_t available_bytes = 0;
+    uint64_t capacity_bytes = 0;
+};
 struct LmcacheConfig {
     bool disabled = false;
     uint64_t dram_limit_bytes = UINT64_MAX;
+    std::string disk_dir = "/data0/shared/dongwu.chen/tmp";
+    uint64_t disk_limit_bytes = UINT64_MAX;
     std::string python_bin = "/data1/shared/dongwu.chen/environments/lmcache-0.5.9/bin/python";
     std::string socket_path;
     uint32_t min_load_pages = 4;
@@ -23,6 +29,8 @@ struct LmcacheConfig {
 };
 LmcacheConfig parse_lmcache_config(const SglangPluginArgsV1* args);
 DramBudget startup_dram_budget(const LmcacheConfig& cfg);
+DiskBudget startup_disk_budget(const LmcacheConfig& cfg, int directory_fd);
+uint64_t lmcache_slot_bytes(uint32_t page_bytes) noexcept;
 uint64_t shm_available_bytes();
 const char* lmcache_plugin_usage() noexcept;
 }

@@ -96,11 +96,13 @@ struct ProtocolError {
 };
 
 struct Socket {
+    enum class Wire { idle, streaming, complete, reusable, failed };
     int fd_ = -1;
     std::shared_ptr<HttpReceipt> receipt_;
     const std::atomic<bool>* stop_ = nullptr;
     mutable int status_ = 0;
     mutable bool failed_ = false;
+    mutable Wire wire_ = Wire::idle;
     Socket(int fd, std::shared_ptr<HttpReceipt> r, const std::atomic<bool>& s);
     ~Socket();
     Socket(const Socket&) = delete;
@@ -144,17 +146,13 @@ bool want(const Socket& s, Sv st, Sv ty, Sv m);
 struct EventStream {
     enum class Format { sse, ndjson };
     const Socket* conn_;
-    Format fmt_;
-    Opt<std::chrono::steady_clock::time_point> last_;
-    bool ended_ = false;
-    bool corked_ = false;
-    Str buf_;
     explicit EventStream(const Socket& c, Format f = Format::sse);
     ~EventStream();
     EventStream(const EventStream&) = delete;
     EventStream& operator=(const EventStream&) = delete;
     EventStream(EventStream&&) = delete;
     EventStream& operator=(EventStream&&) = delete;
+    bool started() const;
     bool start();
     bool poll();
     bool write(Sv payload, Opt<Sv> ev = kNo);
@@ -162,6 +160,15 @@ struct EventStream {
     bool flush();
     void cancel_batch() noexcept;
     bool end();
+
+  private:
+    bool fail_wire() const;
+    bool send(Sv data);
+    Format fmt_;
+    Opt<std::chrono::steady_clock::time_point> last_;
+    bool corked_ = false;
+    bool discarded_ = false;
+    Str buf_;
 };
 std::function<bool(int)> wave_batch(EventStream& st, bool enabled = true);
 

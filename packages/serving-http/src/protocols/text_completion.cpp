@@ -722,7 +722,7 @@ void handle_text_err(const Socket& c, EventStream& st, TextResponse& rp, bool bg
                      const std::exception& err) {
     const bool inv = dynamic_cast<const Inv*>(&err) != nullptr;
     if (rp.re != nullptr) {
-        if (!bg && !st.last_ && inv) {
+        if (!bg && !st.started() && inv) {
             responses_error(c, 400, err.what());
         } else {
             std::cerr << "Responses generation failed: " << err.what() << '\n';
@@ -763,7 +763,7 @@ void append_score(Str& out, float v) {
 }
 
 void completion_failure(EventStream& st, const std::exception& err, bool nat) {
-    if (!st.last_)
+    if (!st.started())
         throw;
     st.conn_->record_response(200, true);
     std::cerr << (nat ? "/generate" : "Completion") << " failed: " << err.what() << '\n';

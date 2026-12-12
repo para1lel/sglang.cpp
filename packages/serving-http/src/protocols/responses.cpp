@@ -626,8 +626,12 @@ struct ResponsesOutput {
                cat(body, R"(,"type":)", qstr(full), R"(,"sequence_number":)", ts(seq++), "}"),
                strm->write(body, full);
     }
-    bool life(Sv ty, const char* st, Sv usage = "null", Sv err = "null") {
-        return ev(ty, jk("response", R(env(st, usage, err))));
+    bool life(Sv ty, Sv envelope) {
+        return ev(ty, jk("response", R(envelope)));
+    }
+    void terminal(Sv ty, Sv envelope) {
+        if (life(ty, envelope))
+            strm->end();
     }
     Str pev(const Item& it, Sv k1, const JVal& v1, Sv k2 = "",
             const JVal& v2 = j_if(false, JVal(nullptr))) const {
@@ -689,13 +693,15 @@ struct ResponsesOutput {
     void fail_with(const char* code, const char* msg, unsigned st) {
         const auto err = jk("code", code, "message", msg);
         output.clear();
-        if (entry != nullptr)
-            conn->record_response(0, true),
-                rq->store->update(entry, false, env("failed", "null", err));
-        else if (!strm->last_)
+        if (entry != nullptr) {
+            conn->record_response(0, true);
+            rq->store->update(entry, false, env("failed", "null", err));
+        } else if (!strm->started()) {
             responses_error(*conn, st, msg);
-        else if (strm->conn_->record_response(200, true), life("failed", "failed", "null", err))
-            strm->end();
+        } else {
+            conn->record_response(200, true);
+            terminal("failed", env("failed", "null", err));
+        }
     }
     bool store_final(const Str& ser) {
         if (rq->store == nullptr)
@@ -733,9 +739,12 @@ bool ro_ctl(ROut& o, int op) {
     if (op == 2) {
         if (o.entry != nullptr)
             o.rq->store->update(o.entry, true, o.env("in_progress"));
-        return !o.txt->stream || o.strm->last_.has_value() ||
-               (o.strm->start() && o.life("created", "in_progress") &&
-                o.life("in_progress", "in_progress"));
+        if (!o.txt->stream || o.strm->started())
+            return true;
+        if (!o.strm->start())
+            return false;
+        const auto ser = o.env("in_progress");
+        return o.life("created", ser) && o.life("in_progress", ser);
     }
     if (op == 3) {
         const auto ser = o.env("queued");
@@ -797,9 +806,9 @@ void ro_finish(ROut& o, const char* reason, Sz tokens, const Dres& res, const To
     const auto ser = o.env(st, usage);
     if (!o.store_final(ser))
         return;
-    if (o.txt->stream && o.life(st, st, usage))
-        o.strm->end();
-    else if (!o.txt->stream)
+    if (o.txt->stream)
+        o.terminal(st, ser);
+    else
         wjson(*o.conn, kOk, ser);
 }
 }

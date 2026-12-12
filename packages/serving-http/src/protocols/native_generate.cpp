@@ -126,8 +126,10 @@ struct GenResp {
             if (term)
                 sb->push(u8.finish());
             txt += sb->take(term, r.matched_text_stop, q->no_stop_trim);
+        } else if (term) {
+            txt += u8.finish();
         }
-        return term ? (txt += u8.finish()) : txt;
+        return txt;
     }
 
     Str frame(Opt<Sz> idx, const Dres& r, bool term) {
@@ -462,7 +464,7 @@ bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, 
                 if (r.finish_reason == DecoderFinishReason::aborted)
                     return false;
                 if (term)
-                    return s.write(ol_frame(q.chat, "", true, tk->model_name()));
+                    return true;
                 const auto cur = dec.decode(r, false);
                 if (dec.sb && dec.sb->pending())
                     return true;
@@ -471,13 +473,17 @@ bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, 
                 return s.write(ol_frame(q.chat, d, false, tk->model_name()));
             };
         const auto res = svc.generate_batch(*slot, items, cb, c.dp_rank());
-        if (!res)
+        if (!res || disconnected(c))
             return false;
-        if (q.stream)
-            return s.end();
         const auto& r = res->front();
         completion_reason(items[0].options, r, r.matched_text_stop.has_value(), true,
                           items[0].model_constraint != nullptr);
+        if (q.stream) {
+            const auto suffix = dec.decode(r, true).substr(em);
+            if (!suffix.empty() && !s.write(ol_frame(q.chat, suffix, false, tk->model_name())))
+                return false;
+            return s.write(ol_frame(q.chat, "", true, tk->model_name())) && s.end();
+        }
         const auto ns = static_cast<Sz>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(Cl::now() - t0).count());
         return wjson(
@@ -486,7 +492,7 @@ bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, 
                      std::array<Sz, 3>{ns, items[0].prompt.size(), r.output_token_ids.size()}));
     } catch (const std::exception& e) {
         std::cerr << "Ollama generation failed: " << e.what() << '\n';
-        return !s.last_ && !disconnected(c) && wjson(c, kErr, R"({"error":"Internal error"})");
+        return !s.started() && !disconnected(c) && wjson(c, kErr, R"({"error":"Internal error"})");
     }
 }
 
@@ -737,6 +743,7 @@ bool complete_generate(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok
             cb.on_output = [&](Sz i, const Dres& r, bool term) {
                 return s.write(gs[i].frame(in.indexed() ? Opt<Sz>(i) : kNo, r, term));
             };
+            cb.on_stream_poll = [&] { return s.poll(); };
             cb.on_wave_batch = wave_batch(s);
         }
         const auto res = svc.generate_batch(*slot, items, cb, c.dp_rank());

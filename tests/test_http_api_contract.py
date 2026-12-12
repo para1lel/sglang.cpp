@@ -730,7 +730,37 @@ def test_separate_reasoning_and_parse_function_call(
         assert parsed_args["city"] == "Paris"
 
 
-def test_ollama_compatibility_endpoints(client: ApiClient, model_id: str) -> None:
+def _assert_ollama_last_token(client: ApiClient, model_id: str, path: str) -> None:
+    session = client.conversation()
+    payload: dict[str, Any] = {"model": model_id, "options": {"num_predict": 1, "temperature": 0}}
+    chat = path == "/api/chat"
+    if chat:
+        payload["messages"] = [{"role": "user", "content": "Reply with the number 4."}]
+    else:
+        payload["prompt"] = "The capital of France is"
+
+    def text(frame: dict[str, Any]) -> str:
+        return frame["message"]["content"] if chat else frame["response"]
+
+    sync = session.ok_json("POST", path, {**payload, "stream": False})
+    assert sync["eval_count"] == 1
+    if not chat:
+        assert text(sync)
+    stream = session.request("POST", path, payload={**payload, "stream": True})
+    assert stream.status == HTTP_OK, stream.body
+    assert stream.headers["content-type"].startswith("application/x-ndjson")
+    assert stream.body.endswith("\n")
+    frames = [json.loads(line) for line in stream.body.splitlines()]
+    assert frames[-1]["done"] is True
+    assert all(frame["done"] is False for frame in frames[:-1])
+    assert "".join(map(text, frames)) == text(sync)
+
+
+def test_ollama_compatibility_endpoints(
+    client: ApiClient,
+    model_id: str,
+    server_info: dict[str, Any],
+) -> None:
     root = client.request("GET", "/")
     assert root.status == HTTP_OK, root.body
     assert "running" in root.body.lower()
@@ -767,6 +797,9 @@ def test_ollama_compatibility_endpoints(client: ApiClient, model_id: str) -> Non
     assert chat["done"] is True
     assert chat["message"]["role"] == "assistant"
     assert chat["prompt_eval_count"] > 0
+    if server_info.get("frontend") == "cpp":
+        for path in ("/api/generate", "/api/chat"):
+            _assert_ollama_last_token(client, model_id, path)
 
 
 def test_prefix_cache_reuses_long_shared_prefix(

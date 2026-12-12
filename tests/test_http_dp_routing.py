@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -62,15 +63,49 @@ def _snapshot(client: ApiClient) -> Counters:
     return {key: [values[rank] for rank in RANKS] for key, values in metrics.items()}
 
 
-def _expect_decode_only(gateway: Gateway) -> None:
+def _expect_empty_prefill(body: str) -> None:
     metric = "sglang_cpp:dep_pending_prefill_rows"
     expected = [f'{metric}{{dp_rank="{rank}"}} 0' for rank in RANKS]
+    lines = body.splitlines()
+    assert f"# TYPE {metric} gauge" in lines
+    assert sorted(line for line in lines if not line.startswith("#")) == expected
+
+
+def _expect_decode_only(gateway: Gateway) -> None:
     for client in (gateway.client, *gateway.backends):
         response = client.request("GET", "/metrics/dep_prefill")
         assert response.status == HTTP_OK, response.body
-        lines = response.body.splitlines()
-        assert f"# TYPE {metric} gauge" in lines
-        assert sorted(line for line in lines if not line.startswith("#")) == expected
+        _expect_empty_prefill(response.body)
+
+
+def test_idle_prefill_connections_release_admission(gateway: Gateway) -> None:
+    with ExitStack() as scope:
+        connections = []
+        for backend in gateway.backends:
+            address = backend.base_url.removeprefix("http://")
+            conn = scope.enter_context(closing(http.client.HTTPConnection(address, timeout=5)))
+            conn.connect()
+            connections.append((conn, conn.sock))
+        for _ in range(3):
+            for conn, peer in connections:
+                conn.request("GET", "/metrics/dep_prefill")
+                with conn.getresponse() as response:
+                    assert response.status == HTTP_OK
+                    assert not response.will_close
+                    _expect_empty_prefill(response.read().decode())
+                assert conn.sock is peer
+            time.sleep(0.1)
+        deadline = time.monotonic() + DRAIN_SECONDS
+        while gateway.client.ok_json("GET", "/_runtime")["active_requests"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        for conn, peer in connections:
+            conn.request("GET", "/ready")
+            with conn.getresponse() as response:
+                assert response.status == HTTP_OK
+                assert json.loads(response.read())["ready"] is True
+                assert response.will_close
+            assert peer.fileno() == -1
 
 
 def _delta(before: Counters, after: Counters, metric: str) -> list[int]:
@@ -200,6 +235,7 @@ def test_cross_port_abort_and_busy_cache_control(gateway: Gateway) -> None:
         assert aborted.status == HTTP_OK, aborted.body
         rest = [event.data for event in events]
         assert rest[-1] == "[DONE]"
+        assert rest.count("[DONE]") == 1
         assert json.loads(rest[-2])["meta_info"]["finish_reason"]["type"] == "abort"
     _expect_cancelled(gateway.client, before, {0})
     assert gateway.client.ok_json("POST", "/reset_prefix_cache", {})["reset"] is True

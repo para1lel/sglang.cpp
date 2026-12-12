@@ -165,7 +165,7 @@ class EngineService {
     EngineService(EngineService&&) = delete;
     EngineService& operator=(EngineService&&) = delete;
     void open();
-    bool run(int slot, std::span<const EnginePrompt> prompts, const EngineCallbacks& ecb);
+    bool run(int slot, std::vector<EnginePrompt>& prompts, int dp_rank, const EngineCallbacks& ecb);
     const EngineConfig& config() const noexcept;
     void quiesce();
     virtual bool ready() const = 0;
@@ -177,9 +177,10 @@ class EngineService {
     virtual bool reset_prefix_cache() = 0;
     virtual bool start_profile(std::string name, std::size_t iterations) = 0;
     virtual std::optional<EngineProfile> stop_profile() = 0;
-    virtual bool wait_for_generation(Clock::time_point since, Clock::time_point deadline,
+    virtual bool wait_for_generation(int dp_rank, Clock::time_point since,
+                                     Clock::time_point deadline,
                                      const std::function<bool()>& cancelled) = 0;
-    virtual Ticket submit(std::vector<EnginePrompt>& prompts);
+    virtual Ticket submit(int dp_rank, std::vector<EnginePrompt>& prompts);
     virtual void cancel_ticket(const Ticket& ticket) noexcept;
     virtual void drain_ticket(const Ticket& ticket) noexcept;
     virtual bool run_engine(int slot, std::vector<EnginePrompt>& prompts, const Ticket& ticket,

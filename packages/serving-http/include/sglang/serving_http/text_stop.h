@@ -72,7 +72,5 @@ class TokenTextStop {
 };
 
 using TextStopMatch = std::function<int(const int*, int, bool, std::optional<std::size_t>&)>;
-using TextStopFactory = std::function<TextStopMatch()>;
-TextStopFactory make_native_text_stop(std::shared_ptr<const NativeTextStops> stops);
-
+TextStopMatch make_native_text_stop(const std::shared_ptr<const NativeTextStops>& stops);
 }

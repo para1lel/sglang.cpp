@@ -31,6 +31,7 @@ from accuracy_suite import (
     first_divergence_index,
     resolve_threshold_profile,
 )
+from live_http import ApiClient
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -73,20 +74,17 @@ SATURATION_CHAT_PROMPTS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _env_dp_rank(info: dict[str, Any]) -> int | None:
-    raw = os.environ.get(ENV_DP_RANK, "").strip()
-    if raw:
-        return int(raw)
-    if int(info.get("dp_size", 1)) > 1:
-        return 0
-    return None
+def _native_adapter(url: str, model: str = "") -> EngineAdapter:
+    timeout_raw = os.environ.get(ENV_TIMEOUT, "").strip()
+    timeout = float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT
+    rank = os.environ.get(ENV_DP_RANK, "").strip()
+    return EngineAdapter(ApiClient(url, timeout), model=model, dp_rank=int(rank) if rank else None)
 
 
 @dataclass(frozen=True)
 class AccuracyEnv:
     adapter: EngineAdapter
     server_info: dict[str, Any]
-    dp_rank: int | None
     reference: dict[str, Any] | None
     profile: ThresholdProfile
     report: dict[str, Any]
@@ -97,12 +95,8 @@ def accuracy_env() -> Iterator[AccuracyEnv]:
     url = os.environ.get(ENV_BASE_URL, "").strip().rstrip("/")
     if not url:
         pytest.skip(f"{ENV_BASE_URL} is not set")
-    timeout_raw = os.environ.get(ENV_TIMEOUT, "").strip()
-    timeout = float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT
-    model = os.environ.get(ENV_MODEL, "").strip()
-    adapter = EngineAdapter(url, engine="sglang", model=model, timeout=timeout)
-    info = adapter.server_info()
-    rank = _env_dp_rank(info)
+    adapter = _native_adapter(url, os.environ.get(ENV_MODEL, "").strip())
+    info = adapter.info
     ref_raw = os.environ.get(ENV_REF, "").strip()
     ref_data: dict[str, Any] | None = None
     if ref_raw:
@@ -115,6 +109,7 @@ def accuracy_env() -> Iterator[AccuracyEnv]:
     profile = resolve_threshold_profile(adapter.model, info, os.environ.get(ENV_PROFILE, ""))
     report: dict[str, Any] = {
         "base_url": adapter.client.base_url,
+        "generate_url": adapter.generate_client.base_url,
         "model": adapter.model,
         "profile": profile.name,
         "server_info": info,
@@ -126,7 +121,6 @@ def accuracy_env() -> Iterator[AccuracyEnv]:
     yield AccuracyEnv(
         adapter=adapter,
         server_info=info,
-        dp_rank=rank,
         reference=ref_data,
         profile=profile,
         report=report,
@@ -157,7 +151,6 @@ def _prompt_tokens_map(
 def _prefix_pairs_map(
     adapter: EngineAdapter,
     reference: dict[str, Any] | None,
-    dp_rank: int | None,
 ) -> dict[str, dict[str, Any]]:
     if reference is not None and "prefix_pairs" in reference:
         return dict(reference["prefix_pairs"])
@@ -170,7 +163,7 @@ def _prefix_pairs_map(
         dec = adapter.decode_greedy(
             recall_ids,
             DEFAULT_PREFILL_SCORE_TOKENS,
-            RequestOptions(with_logprobs=True, cache_salt=f"{salt}-{name}", dp_rank=dp_rank),
+            RequestOptions(with_logprobs=True, cache_salt=f"{salt}-{name}"),
         )
         pairs[name] = {
             "shared_len": len(shared_ids),
@@ -200,7 +193,7 @@ def test_teacher_forced_prefill_parity_vs_reference(accuracy_env: AccuracyEnv) -
         run = accuracy_env.adapter.score_prefill(
             prompt_ids + cont_ids,
             len(prompt_ids),
-            RequestOptions(top_k=top_k, cache_salt=f"{salt}-{name}", dp_rank=accuracy_env.dp_rank),
+            RequestOptions(top_k=top_k, cache_salt=f"{salt}-{name}"),
         )
         comp = compare_sequences(
             ref_steps,
@@ -239,7 +232,6 @@ def test_decode_distribution_and_fastpath_parity_vs_reference(accuracy_env: Accu
                 with_logprobs=True,
                 top_k=top_k,
                 cache_salt=f"{salt}-lp-{name}",
-                dp_rank=accuracy_env.dp_rank,
             ),
         )
         fast_run = accuracy_env.adapter.decode_greedy(
@@ -248,7 +240,6 @@ def test_decode_distribution_and_fastpath_parity_vs_reference(accuracy_env: Accu
             RequestOptions(
                 with_logprobs=False,
                 cache_salt=f"{salt}-fast-{name}",
-                dp_rank=accuracy_env.dp_rank,
             ),
         )
         total_drafted += fast_run.mtp_drafted_tokens
@@ -288,7 +279,7 @@ def test_decode_distribution_and_fastpath_parity_vs_reference(accuracy_env: Accu
 def test_prefix_cache_cold_vs_warm_consistency(accuracy_env: AccuracyEnv) -> None:
     if not accuracy_env.server_info.get("resident_prefix_cache"):
         pytest.skip("resident_prefix_cache is disabled on this server")
-    pairs = _prefix_pairs_map(accuracy_env.adapter, accuracy_env.reference, accuracy_env.dp_rank)
+    pairs = _prefix_pairs_map(accuracy_env.adapter, accuracy_env.reference)
     nonce = time.time_ns()
     thresholds = accuracy_env.profile.prefix_cache
     summary: dict[str, Any] = {}
@@ -303,38 +294,32 @@ def test_prefix_cache_cold_vs_warm_consistency(accuracy_env: AccuracyEnv) -> Non
         cold_pre = accuracy_env.adapter.score_prefill(
             full_recall,
             len(recall_ids),
-            RequestOptions(cache_salt=cold_salt, dp_rank=accuracy_env.dp_rank),
+            RequestOptions(cache_salt=cold_salt),
         )
         cold_fast = accuracy_env.adapter.decode_greedy(
             recall_ids,
             len(cont_ids),
-            RequestOptions(
-                with_logprobs=False, cache_salt=f"{cold_salt}-fast", dp_rank=accuracy_env.dp_rank
-            ),
+            RequestOptions(with_logprobs=False, cache_salt=f"{cold_salt}-fast"),
         )
         accuracy_env.adapter.decode_greedy(
             primer_ids,
             1,
-            RequestOptions(with_logprobs=False, cache_salt=warm_salt, dp_rank=accuracy_env.dp_rank),
+            RequestOptions(with_logprobs=False, cache_salt=warm_salt),
         )
         warm_pre = accuracy_env.adapter.score_prefill(
             full_recall,
             len(recall_ids),
-            RequestOptions(cache_salt=warm_salt, dp_rank=accuracy_env.dp_rank),
+            RequestOptions(cache_salt=warm_salt),
         )
         accuracy_env.adapter.decode_greedy(
             primer_ids,
             1,
-            RequestOptions(
-                with_logprobs=False, cache_salt=f"{warm_salt}-fast", dp_rank=accuracy_env.dp_rank
-            ),
+            RequestOptions(with_logprobs=False, cache_salt=f"{warm_salt}-fast"),
         )
         warm_fast = accuracy_env.adapter.decode_greedy(
             recall_ids,
             len(cont_ids),
-            RequestOptions(
-                with_logprobs=False, cache_salt=f"{warm_salt}-fast", dp_rank=accuracy_env.dp_rank
-            ),
+            RequestOptions(with_logprobs=False, cache_salt=f"{warm_salt}-fast"),
         )
         comp = compare_sequences(
             cold_pre.prefill_steps,
@@ -344,9 +329,7 @@ def test_prefix_cache_cold_vs_warm_consistency(accuracy_env: AccuracyEnv) -> Non
         cold_dec = accuracy_env.adapter.decode_greedy(
             recall_ids,
             len(cont_ids),
-            RequestOptions(
-                with_logprobs=True, cache_salt=f"{cold_salt}-dec", dp_rank=accuracy_env.dp_rank
-            ),
+            RequestOptions(with_logprobs=True, cache_salt=f"{cold_salt}-dec"),
         )
         fast_div, fast_err = check_fastpath_tokens(
             cold_dec.decode_steps,
@@ -391,7 +374,6 @@ def test_concurrent_batch_isolation(accuracy_env: AccuracyEnv) -> None:
             RequestOptions(
                 with_logprobs=True,
                 cache_salt=f"solo-lp-{nonce}-{name}",
-                dp_rank=accuracy_env.dp_rank,
             ),
         )
         fast_run = accuracy_env.adapter.decode_greedy(
@@ -400,7 +382,6 @@ def test_concurrent_batch_isolation(accuracy_env: AccuracyEnv) -> None:
             RequestOptions(
                 with_logprobs=False,
                 cache_salt=f"solo-fast-{nonce}-{name}",
-                dp_rank=accuracy_env.dp_rank,
             ),
         )
         solo[name] = (lp_run, fast_run)
@@ -413,7 +394,6 @@ def test_concurrent_batch_isolation(accuracy_env: AccuracyEnv) -> None:
             RequestOptions(
                 with_logprobs=True,
                 cache_salt=f"conc-lp-{nonce}-{name}",
-                dp_rank=accuracy_env.dp_rank,
             ),
         )
         fast_run = accuracy_env.adapter.decode_greedy(
@@ -422,7 +402,6 @@ def test_concurrent_batch_isolation(accuracy_env: AccuracyEnv) -> None:
             RequestOptions(
                 with_logprobs=False,
                 cache_salt=f"conc-fast-{nonce}-{name}",
-                dp_rank=accuracy_env.dp_rank,
             ),
         )
         return name, lp_run, fast_run
@@ -468,13 +447,12 @@ def test_score_endpoint_numerical_parity(accuracy_env: AccuracyEnv) -> None:
         RequestOptions(
             with_logprobs=True,
             cache_salt=f"score-gen-{time.time_ns()}",
-            dp_rank=accuracy_env.dp_rank,
         ),
     )
     top_pairs = gen.decode_steps[0].top[:SCORE_LABEL_COUNT]
     label_ids = [tid for tid, _ in top_pairs]
     expected_lps = [lp for _, lp in top_pairs]
-    raw_resp = accuracy_env.adapter.client.request_json(
+    raw_resp = accuracy_env.adapter.client.ok_json(
         "POST",
         "/v1/score",
         payload={
@@ -486,7 +464,7 @@ def test_score_endpoint_numerical_parity(accuracy_env: AccuracyEnv) -> None:
             "return_token_logprobs": True,
         },
     )
-    sm_resp = accuracy_env.adapter.client.request_json(
+    sm_resp = accuracy_env.adapter.client.ok_json(
         "POST",
         "/v1/score",
         payload={
@@ -522,7 +500,6 @@ class PeerCompareContext:
     primary: EngineAdapter
     peer: EngineAdapter
     salt: str
-    dp_rank: int | None
     thresholds: Thresholds
     label: str
 
@@ -537,22 +514,22 @@ def _compare_pair_on_case(
     a_lp = ctx.primary.decode_greedy(
         prompt_ids,
         decode_n,
-        RequestOptions(with_logprobs=True, cache_salt=f"{ctx.salt}-a-lp", dp_rank=ctx.dp_rank),
+        RequestOptions(with_logprobs=True, cache_salt=f"{ctx.salt}-a-lp"),
     )
     b_lp = ctx.peer.decode_greedy(
         prompt_ids,
         decode_n,
-        RequestOptions(with_logprobs=True, cache_salt=f"{ctx.salt}-b-lp", dp_rank=ctx.dp_rank),
+        RequestOptions(with_logprobs=True, cache_salt=f"{ctx.salt}-b-lp"),
     )
     a_fast = ctx.primary.decode_greedy(
         prompt_ids,
         decode_n,
-        RequestOptions(with_logprobs=False, cache_salt=f"{ctx.salt}-a-f", dp_rank=ctx.dp_rank),
+        RequestOptions(with_logprobs=False, cache_salt=f"{ctx.salt}-a-f"),
     )
     b_fast = ctx.peer.decode_greedy(
         prompt_ids,
         decode_n,
-        RequestOptions(with_logprobs=False, cache_salt=f"{ctx.salt}-b-f", dp_rank=ctx.dp_rank),
+        RequestOptions(with_logprobs=False, cache_salt=f"{ctx.salt}-b-f"),
     )
     div = first_divergence_index(a_lp.output_ids, b_lp.output_ids)
     prefix_len = len(a_lp.decode_steps) if div is None else div + 1
@@ -575,12 +552,12 @@ def _compare_pair_on_case(
     a_pre = ctx.primary.score_prefill(
         prompt_ids + cont,
         len(prompt_ids),
-        RequestOptions(cache_salt=f"{ctx.salt}-a-pre", dp_rank=ctx.dp_rank),
+        RequestOptions(cache_salt=f"{ctx.salt}-a-pre"),
     )
     b_pre = ctx.peer.score_prefill(
         prompt_ids + cont,
         len(prompt_ids),
-        RequestOptions(cache_salt=f"{ctx.salt}-b-pre", dp_rank=ctx.dp_rank),
+        RequestOptions(cache_salt=f"{ctx.salt}-b-pre"),
     )
     pre_comp = compare_sequences(
         a_pre.prefill_steps, b_pre.prefill_steps, tie_margin=ctx.thresholds.tie_margin
@@ -605,9 +582,7 @@ def test_peer_mode_parity(accuracy_env: AccuracyEnv) -> None:
     if not peer_url:
         pytest.skip(f"{ENV_PEER_URL} is not set")
     label = os.environ.get(ENV_PEER_LABEL, "peer").strip() or "peer"
-    timeout_raw = os.environ.get(ENV_TIMEOUT, "").strip()
-    timeout = float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT
-    peer = EngineAdapter(peer_url, engine="sglang", timeout=timeout)
+    peer = _native_adapter(peer_url)
     thresholds = (
         accuracy_env.profile.strict_peer
         if label.lower() in STRICT_PEER_LABELS
@@ -622,7 +597,6 @@ def test_peer_mode_parity(accuracy_env: AccuracyEnv) -> None:
             primary=accuracy_env.adapter,
             peer=peer,
             salt=f"peer-{label}-{nonce}-{name}",
-            dp_rank=accuracy_env.dp_rank,
             thresholds=thresholds,
             label=f"peer({label})[{name}]",
         )
@@ -673,10 +647,9 @@ def _compare_long_65k_case(
     if len(prompt_ids) < LONG_65K_MIN_TOKENS:
         failures.append(f"long[{name}]: prompt_tokens={len(prompt_ids)} < {LONG_65K_MIN_TOKENS}")
     pre_summary: dict[str, Any] | None = None
-    dp = accuracy_env.dp_rank
     if case and case.get("prefill_steps") and case.get("continuation_ids"):
         cont_ids = [int(tid) for tid in case["continuation_ids"]]
-        pre_opts = RequestOptions(top_k=top_k, cache_salt=f"{salt}-pre-{name}", dp_rank=dp)
+        pre_opts = RequestOptions(top_k=top_k, cache_salt=f"{salt}-pre-{name}")
         pre_run = accuracy_env.adapter.score_prefill(
             prompt_ids + cont_ids, len(prompt_ids), pre_opts
         )
@@ -692,8 +665,8 @@ def _compare_long_65k_case(
             else cross_th
         )
         failures.extend(pre_comp.check(long_th, f"long_prefill[{name}]"))
-    lp_opts = RequestOptions(top_k=top_k, cache_salt=f"{salt}-lp-{name}", dp_rank=dp)
-    fast_opts = RequestOptions(with_logprobs=False, cache_salt=f"{salt}-fast-{name}", dp_rank=dp)
+    lp_opts = RequestOptions(top_k=top_k, cache_salt=f"{salt}-lp-{name}")
+    fast_opts = RequestOptions(with_logprobs=False, cache_salt=f"{salt}-fast-{name}")
     lp_run = accuracy_env.adapter.decode_greedy(prompt_ids, decode_tokens, lp_opts)
     fast_run = accuracy_env.adapter.decode_greedy(prompt_ids, decode_tokens, fast_opts)
     div: int | None = None
@@ -855,7 +828,7 @@ def _run_chat_completion(
     if top_k > 0:
         payload["logprobs"] = True
         payload["top_logprobs"] = top_k
-    body = adapter.client.request_json("POST", "/v1/chat/completions", payload=payload)
+    body = adapter.client.ok_json("POST", "/v1/chat/completions", payload=payload)
     choices = body.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
         raise RuntimeError(f"Expected 1 chat choice, got {choices!r}")

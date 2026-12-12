@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-import http.client
 import json
 import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from typing import Any
-from urllib.parse import quote, urlsplit
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import pytest
+from live_http import HTTP_OK, ApiClient
+
+if TYPE_CHECKING:
+    from live_http import HttpResponse
 
 ENV_BASE_URL = "SGLANG_TEST_BASE_URL"
 ENV_MODEL = "SGLANG_TEST_MODEL"
@@ -20,7 +22,6 @@ ENV_TIMEOUT = "SGLANG_TEST_TIMEOUT"
 ENV_PROFILE = "SGLANG_TEST_PROFILE"
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
-HTTP_OK = 200
 HTTP_BAD_REQUEST = 400
 HTTP_NOT_FOUND = 404
 HTTP_CONFLICT = 409
@@ -47,115 +48,6 @@ WEATHER_TOOL: dict[str, Any] = {
         },
     },
 }
-
-
-@dataclass(frozen=True)
-class HttpResponse:
-    status: int
-    headers: dict[str, str]
-    body: str
-
-    def json(self) -> dict[str, Any]:
-        parsed = json.loads(self.body)
-        assert isinstance(parsed, dict)
-        return parsed
-
-    def json_value(self) -> object:
-        return json.loads(self.body)
-
-
-@dataclass(frozen=True)
-class SseEvent:
-    event: str | None
-    data: str
-
-
-class ApiClient:
-    def __init__(self, base_url: str, timeout: float) -> None:
-        parsed = urlsplit(base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError(f"Unsupported {ENV_BASE_URL}: {base_url!r}")
-        self._scheme = parsed.scheme
-        self._host = parsed.hostname
-        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        self._base_path = parsed.path.rstrip("/")
-        self._timeout = timeout
-
-    def _connect(self) -> http.client.HTTPConnection:
-        cls = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
-        return cls(self._host, self._port, timeout=self._timeout)
-
-    def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        raw_body: str | None = None,
-    ) -> HttpResponse:
-        headers: dict[str, str] = {}
-        body: bytes | None = None
-        if raw_body is not None:
-            body = raw_body.encode("utf-8")
-        elif payload is not None:
-            body = json.dumps(payload).encode("utf-8")
-        if body is not None:
-            headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
-        conn = self._connect()
-        try:
-            conn.request(method, f"{self._base_path}{path}", body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8", errors="replace")
-            return HttpResponse(resp.status, {k.lower(): v for k, v in resp.getheaders()}, raw)
-        finally:
-            conn.close()
-
-    def ok_json(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        resp = self.request(method, path, payload=payload)
-        assert resp.status == HTTP_OK, resp.body
-        return resp.json()
-
-    def stream_sse(self, method: str, path: str, payload: dict[str, Any]) -> list[SseEvent]:
-        body = json.dumps(payload).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Content-Length": str(len(body)),
-            "Accept": "text/event-stream",
-        }
-        conn = self._connect()
-        try:
-            conn.request(method, f"{self._base_path}{path}", body=body, headers=headers)
-            resp = conn.getresponse()
-            assert resp.status == HTTP_OK, resp.read().decode("utf-8", errors="replace")
-            return _read_sse_events(resp)
-        finally:
-            conn.close()
-
-
-def _read_sse_events(resp: http.client.HTTPResponse) -> list[SseEvent]:
-    events: list[SseEvent] = []
-    event_name: str | None = None
-    data_lines: list[str] = []
-    while raw_line := resp.readline():
-        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-        if not line:
-            if data_lines:
-                events.append(SseEvent(event_name, "\n".join(data_lines)))
-                event_name = None
-                data_lines = []
-            continue
-        if line.startswith("event:"):
-            event_name = line[6:].strip()
-        elif line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
-    if data_lines:
-        events.append(SseEvent(event_name, "\n".join(data_lines)))
-    return events
 
 
 def _assert_json_client_error(resp: HttpResponse) -> None:
@@ -251,23 +143,22 @@ def _synthetic_tool_call_text(parser: str) -> str:
     return "No tool call required."
 
 
-@pytest.fixture(scope="session")
-def base_url() -> str:
+def live_client() -> ApiClient:
     url = os.environ.get(ENV_BASE_URL, "").strip().rstrip("/")
     if not url:
         pytest.skip(f"{ENV_BASE_URL} is not set")
-    return url
-
-
-@pytest.fixture(scope="session")
-def client(base_url: str) -> ApiClient:
     timeout_raw = os.environ.get(ENV_TIMEOUT, "").strip()
-    return ApiClient(base_url, float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT_SECONDS)
+    return ApiClient(url, float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT_SECONDS)
 
 
 @pytest.fixture(scope="session")
+def client() -> ApiClient:
+    return live_client()
+
+
+@pytest.fixture(scope="session", autouse=True)
 def server_info(client: ApiClient) -> dict[str, Any]:
-    return client.ok_json("GET", "/server_info")
+    return client.native_info()
 
 
 @pytest.fixture(scope="session")
@@ -421,6 +312,7 @@ def test_openai_chat_completions_sync_and_stream(client: ApiClient, model_id: st
 
 
 def test_openai_chat_deterministic_greedy(client: ApiClient, model_id: str) -> None:
+    client = client.conversation()
     payload = {
         "model": model_id,
         "messages": [{"role": "user", "content": "What is 2 + 2? Answer with just the number."}],
@@ -443,6 +335,7 @@ def test_openai_chat_deterministic_greedy(client: ApiClient, model_id: str) -> N
 
 
 def test_openai_chat_multiturn_context_retention(client: ApiClient, model_id: str) -> None:
+    client = client.conversation()
     code = f"ORBIT-{time.time_ns() % 100000:05d}"
     turn1_messages = [
         {"role": "user", "content": f"Remember the project tag {code}. Reply with: stored."}
@@ -883,6 +776,7 @@ def test_prefix_cache_reuses_long_shared_prefix(
 ) -> None:
     if not server_info.get("resident_prefix_cache"):
         pytest.skip("resident_prefix_cache is disabled on this server")
+    client = client.conversation()
     nonce = time.time_ns()
     needle = f"NEEDLE-{nonce % 1000000:06d}"
     half = LONG_PREFIX_REPEATS // 2

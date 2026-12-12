@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -52,9 +51,6 @@ bool DepJob::aborted() const {
 }
 int DepJob::rewind(const SchedulerOptions& o) const noexcept {
     return rooted ? std::max(128, o.dep_prefix_rewind) : o.dep_prefix_rewind;
-}
-int DepJob::pre_rows(int m, const SchedulerOptions& o) const noexcept {
-    return pend - m + std::min(m, rewind(o));
 }
 bool DepJob::has_room() const noexcept {
     return pending_count.load(std::memory_order_acquire) < 2;
@@ -188,65 +184,6 @@ void DepWave::add(int r, const DepJob& j, int ph, int end) {
     ++width;
     rows[r] += end - j.pos;
     ph == SGLANG_MODEL_DEP_PHASE_PREFILL ? (pre += end - j.pos) : ++dec;
-}
-int dep_choose_rank(const DepJob& j, const std::vector<DepRank>& ranks, int dp_ranks,
-                    const SchedulerOptions& opt) {
-    if (dp_ranks == 1)
-        return 0;
-    const auto& sid = j.in.session_id;
-    if (!sid.empty())
-        for (int r = 0; r < dp_ranks; ++r) {
-            const auto hit = [&](const auto& c) {
-                return c && !c->cancelled && c->in.session_id == sid;
-            };
-            if (std::ranges::any_of(ranks[r].lanes, hit) || std::ranges::any_of(ranks[r].q, hit) ||
-                std::ranges::any_of(ranks[r].staging, hit) ||
-                std::ranges::any_of(ranks[r].staged_ready, hit))
-                return r;
-        }
-    if (j.in.data_parallel_rank >= 0)
-        return j.in.data_parallel_rank;
-    int aff = static_cast<int>(j.seq % static_cast<std::uint64_t>(dp_ranks));
-    if (!sid.empty()) {
-        std::uint64_t h = 14695981039346656037ULL;
-        for (const unsigned char b : sid)
-            h = (h ^ b) * 1099511628211ULL;
-        aff = static_cast<int>(h % static_cast<std::uint64_t>(dp_ranks));
-    }
-    const int ipg = dep_pages_for(j.pend + static_cast<int>(j.in.options.max_new_tokens > 0));
-    using Sc = std::tuple<bool, bool, std::uint64_t, std::size_t, std::uint64_t, int, int>;
-    std::optional<Sc> best;
-    int pick = 0;
-    for (int r = 0; r < dp_ranks; ++r) {
-        const auto& cur = ranks[r];
-        const auto pg = cur.cache.stats();
-        const auto h = cur.probe(j, opt.config.prefix_cache_enabled != 0).prefix;
-        const std::size_t load = static_cast<std::size_t>(cur.active()) + cur.q.size() +
-                                 static_cast<std::size_t>(cur.staging_count());
-        std::uint64_t out = cur.qrows;
-        for (const auto& c : cur.lanes)
-            if (c)
-                out += std::max(0, c->pend - c->pos) + opt.dep.mtp_steps + 1;
-        const std::uint64_t pre = j.pre_rows(h.pages * kDepPageToks, opt);
-        const auto cap_l = static_cast<std::size_t>(opt.dep.max_lanes);
-        const std::uint64_t over =
-            load >= cap_l ? std::uint64_t{32768} * (load - cap_l + 1) : std::uint64_t{0};
-        const std::uint64_t score = (std::uint64_t{4} * pre) + out + (std::uint64_t{2048} * load) +
-                                    over + (static_cast<std::uint64_t>(pg.resident_pages) / 64);
-        const Sc sc{
-            cur.q.size() + static_cast<std::size_t>(cur.staging_count()) >=
-                static_cast<std::size_t>(opt.dep_max_waiting),
-            ipg - h.pages + h.unpinned > pg.capacity - pg.pinned_pages,
-            score,
-            load,
-            out,
-            (r + dp_ranks - aff) % dp_ranks,
-            r,
-        };
-        if (!best || sc < *best)
-            best = sc, pick = r;
-    }
-    return pick;
 }
 int dep_prefill_cap(PrefillCapArgs args) noexcept {
     static constexpr std::array<int, 5> kCaps{2048, 2048, 3072, 4096, 4096};

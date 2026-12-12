@@ -20,7 +20,6 @@ using std::ranges::any_of;
 
 constexpr Sz kMaxSess = 256;
 constexpr Sz kMaxSessTok = Sz{4} * 1024 * 1024;
-constexpr Sz kMaxL = decoder_batch_max_lanes;
 
 constexpr auto jk = [](auto&&... a) { return j_kv({JVal(std::forward<decltype(a)>(a))...}); };
 constexpr auto cat = [](Str& s, const auto&... a) { (s.append(a), ...); };
@@ -93,11 +92,12 @@ Str finish_json(const BatchPrompt& q, const Dres& r, bool term) {
                    : R"({"type":"abort","message":"Aborted","status_code":null,"err_type":null})";
     const Sv ty = completion_reason(q.options, r, r.matched_text_stop.has_value(), true,
                                     q.model_constraint != nullptr);
+    if (ty != "stop")
+        return jk("type", ty, "length", r.output_token_ids.size());
     const auto mat = r.matched_text_stop
                          ? JVal(q.text_stops->stops.patterns[*r.matched_text_stop].text)
                          : JVal(r.output_token_ids.back());
-    return ty != "stop" ? jk("type", ty, "length", r.output_token_ids.size())
-                        : jk("type", ty, "matched", mat);
+    return jk("type", ty, "matched", mat);
 }
 
 struct GenResp {
@@ -202,64 +202,6 @@ Vec<Opt<Str>> parse_rids(const GenerateInput& in) {
     for (Sz i = 0; i < in.count; ++i)
         ids[i] = Str(need_sv((*ls)[i], "Expected a rid string for every batch item"));
     return ids;
-}
-
-constexpr auto parse_n = [](const Val* q) -> Sz {
-    const auto* uo = as_obj(q);
-    const auto* v = uo != nullptr ? get(*uo, "n") : nullptr;
-    if (v == nullptr || v->is_null())
-        return 1;
-    const auto n = need_u64(*v, "Expected an integer sampling_params.n in [1, 32]");
-    req(n > 0 && n <= kMaxL, "Expected an integer sampling_params.n in [1, 32]");
-    return static_cast<Sz>(n);
-};
-
-GenerateInput parse_generate_input(Sv body) {
-    auto p = pjson(body, "Invalid JSON request body", native_generate_json);
-    auto* op = p.object();
-    if (op == nullptr)
-        bad("Expected a JSON object for /generate");
-    auto& o = *op;
-    constexpr Sv ok = "text input_ids sampling_params stream cache_salt rid session_params "
-                      "return_logprob logprob_start_len top_logprobs_num return_text_in_logprobs "
-                      "data_parallel_rank";
-    for (const auto& [k, v] : o)
-        req(has_w(ok, k) ||
-                (k == "return_routed_experts" && (v.is_null() || v.boolean() == false)) ||
-                ((k == "lora_path" || k == "token_ids_logprob") && v.is_null()),
-            "Unsupported /generate field: " + k);
-    GenerateInput in;
-    if (const auto* st = get(o, "stream"); has(st)) {
-        const auto b = st->boolean();
-        chk(b.has_value(), "Expected boolean stream");
-        in.stream = b.value_or(false);
-    }
-    const auto [tx, ids] = std::pair{get(o, "text"), get(o, "input_ids")};
-    const bool ht = has(tx);
-    chk(ht != has(ids), kBad, "Provide exactly one of text or input_ids");
-    const auto* val = ht ? tx : ids;
-    const auto* ls = val != nullptr ? val->array() : nullptr;
-    in.data_parallel_rank = parse_data_parallel_rank(o);
-    in.text = ht;
-    in.batch = ls != nullptr && (ht || (!ls->empty() && ls->front().array() != nullptr));
-    if (in.batch) {
-        chk(!ls->empty() && ls->size() <= kMaxL, kBad, "Expected 1 to 32 /generate batch items");
-        in.count = ls->size();
-    }
-    in.fields = std::move(o);
-    const auto* sp = get(in.fields, "sampling_params");
-    const auto* pl = generate_parameter_list(sp, in.count, false);
-    const auto s = parse_n(pl != nullptr ? &pl->front() : sp);
-    req(pl == nullptr || all_of(*pl, [&](const auto& it) { return parse_n(&it) == s; }),
-        "sampling_params.n must be the same for all batch items");
-    req(s <= kMaxL / in.count, "Expanded /generate batch must have at most 32 items");
-    if (s > 1)
-        for (const auto* k : arr("return_logprob", "logprob_start_len", "top_logprobs_num"))
-            chk(as_arr(get(in.fields, k)) == nullptr,
-                Str(k) + " must be a scalar when sampling_params.n > 1");
-    chk(pl == nullptr || in.indexed(), kBad, "Expected one sampling_params object");
-    in.samples = s;
-    return in;
 }
 
 Sv ol_conv_re(Sv nm) {
@@ -395,9 +337,10 @@ constexpr auto chk_imgs = [](const Obj& o) {
             invalid("images", "Input should be a list of strings");
 };
 
-OlReq parse_ol(Sv body, bool chat) {
+OlReq parse_ol(const Socket& c, Sv body, bool chat) {
     auto p = json::parse(body, python_request_json);
     const auto& o = inv_p(p.ordered_object(), "body", "Input should be a valid dictionary");
+    c.check_dp_rank(get(o, "data_parallel_rank"));
     req_txt(o, "model");
     OlReq r;
     r.chat = chat;
@@ -441,6 +384,7 @@ OlReq parse_ol(Sv body, bool chat) {
     r.stream = optional_bool(get(o, "stream"), "stream", true);
     if (const auto* ov = supplied(o, "options"))
         r.options = inv_p(ov->ordered_object(), "options", "Input should be a valid dictionary");
+    c.check_dp_rank(get(r.options, "data_parallel_rank"));
     return r;
 }
 
@@ -526,7 +470,7 @@ bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, 
                 em = cur.size();
                 return s.write(ol_frame(q.chat, d, false, tk->model_name()));
             };
-        const auto res = svc.generate_batch(*slot, items, cb);
+        const auto res = svc.generate_batch(*slot, items, cb, c.dp_rank());
         if (!res)
             return false;
         if (q.stream)
@@ -561,42 +505,72 @@ struct NativeGenerate {
         bool closed = false;
     };
     struct STurn {
-        NativeGenerate* st;
-        std::shared_ptr<Session> sess;
-        Str id;
+        NativeGenerate& st;
+        Session& sess;
+        const Str& id;
         Vec<int> history;
-        std::shared_ptr<void> guard;
-
+        bool reserved = false;
+        STurn(NativeGenerate& ng, Session& s, const Str& rid, const GenerateInput& in)
+            : st(ng), sess(s), id(rid) {
+            const auto& p = *get(in.fields, "session_params")->object();
+            const auto pid = s_fld(p, "rid", &Val::string);
+            const auto off = s_int(p, "offset").value_or(0);
+            req(!s_fld(p, "replace_err", &Val::boolean).value_or(false),
+                "Unsupported session_params.replace_err");
+            const Lk lk(st.smx);
+            st.expire();
+            req(!sess.closed, "Session closed before turn admission");
+            if (!pid)
+                return;
+            const auto e = sess.turns.find(*pid);
+            req(e != sess.turns.end() && e->second.complete,
+                "Invalid session_params.rid: parent turn does not exist");
+            const auto& tk = e->second.tokens;
+            auto n = static_cast<I64>(tk.size());
+            if (off > 0)
+                n = std::min(n, off);
+            else if (off < 0)
+                n = std::max<I64>(0, n + off);
+            history.assign(tk.begin(), tk.begin() + n);
+        }
+        STurn(const STurn&) = delete;
+        STurn& operator=(const STurn&) = delete;
+        STurn(STurn&&) = delete;
+        STurn& operator=(STurn&&) = delete;
+        ~STurn() {
+            if (!reserved)
+                return;
+            const Lk lk(st.smx);
+            if (!sess.closed) {
+                const auto e = sess.turns.find(id);
+                st.stok -= e->second.charged;
+                sess.turns.erase(e);
+            }
+        }
         void reserve(const BatchPrompt& q) {
             const Sz chg = q.prompt.size() + static_cast<Sz>(q.options.max_new_tokens);
-            const Lk lk(st->smx);
-            st->expire();
-            req(!sess->closed, "Session closed before turn admission");
-            req(chg <= kMaxSessTok && st->stok <= kMaxSessTok - chg,
+            const Lk lk(st.smx);
+            st.expire();
+            req(!sess.closed, "Session closed before turn admission");
+            req(chg <= kMaxSessTok && st.stok <= kMaxSessTok - chg,
                 "Native session token limit exceeded");
-            req(!sess->turns.contains(id), "Duplicate turn rid within session");
-            sess->turns.emplace(id, Turn{q.prompt, chg, false});
-            sess->last_admitted = Cl::now();
-            st->stok += chg;
-            guard = std::shared_ptr<void>(nullptr, [this](const void*) {
-                const Lk glk(st->smx);
-                if (const auto e = sess->turns.find(id);
-                    e != sess->turns.end() && !e->second.complete) {
-                    st->stok -= e->second.charged;
-                    sess->turns.erase(e);
-                }
-            });
+            req(!sess.turns.contains(id), "Duplicate turn rid within session");
+            sess.turns.emplace(id, Turn{q.prompt, chg, false});
+            sess.last_admitted = Cl::now();
+            st.stok += chg;
+            reserved = true;
         }
-
         void finish(const DecoderResult& r) {
-            const Lk lk(st->smx);
-            if (!sess->closed) {
-                auto& t = sess->turns.at(id);
+            if (r.finish_reason == DecoderFinishReason::aborted)
+                return;
+            const Lk lk(st.smx);
+            if (!sess.closed) {
+                auto& t = sess.turns.at(id);
                 t.tokens.insert(t.tokens.end(), r.output_token_ids.begin(),
                                 r.output_token_ids.end());
                 t.complete = true;
             }
-            guard.reset();
+            reserved = false;
         }
     };
 
@@ -653,19 +627,16 @@ struct NativeGenerate {
         });
         reg->reserve(rids.size());
         const Lk lk(mx);
-        std::set<Str, std::less<>> norm;
         for (auto& rid : rids) {
             Str id;
             if (rid) {
-                req(!rid->empty() && !ids.contains(*rid) && !norm.contains(*rid),
-                    "Duplicate or empty /generate rid");
+                req(!rid->empty() && !ids.contains(*rid), "Duplicate or empty /generate rid");
                 id = std::move(*rid);
             } else {
-                while (id.empty() || ids.contains(id) || norm.contains(id))
+                while (id.empty() || ids.contains(id))
                     id = in.samples > 1 ? random_request_id("") : "gen-" + ts(next_id++);
             }
-            auto e = std::make_unique<BatchRequestId>(id);
-            norm.insert(std::move(id));
+            auto e = std::make_unique<BatchRequestId>(std::move(id));
             ids.emplace(e->value, e.get());
             reg->push_back(std::move(e));
         }
@@ -687,32 +658,6 @@ struct NativeGenerate {
         const auto e = sessions.find(*id);
         chk(e != sessions.end(), "Invalid request: session id " + Str(*id) + " does not exist");
         return e->second;
-    }
-
-    std::unique_ptr<STurn> begin_session(const GenerateInput& in, const Str& rid,
-                                         std::shared_ptr<Session> sess) {
-        const auto& p = *get(in.fields, "session_params")->object();
-        const auto [pid, off] =
-            std::pair{s_fld(p, "rid", &Val::string), s_int(p, "offset").value_or(0)};
-        req(!s_fld(p, "replace_err", &Val::boolean).value_or(false),
-            "Unsupported session_params.replace_err");
-        auto turn = std::make_unique<STurn>(STurn{this, std::move(sess), rid, {}, {}});
-        const Lk lk(smx);
-        expire();
-        req(!turn->sess->closed, "Session closed before turn admission");
-        if (pid) {
-            const auto e = turn->sess->turns.find(*pid);
-            req(e != turn->sess->turns.end() && e->second.complete,
-                "Invalid session_params.rid: parent turn does not exist");
-            const auto& tk = e->second.tokens;
-            auto n = static_cast<I64>(tk.size());
-            if (off > 0)
-                n = std::min(n, off);
-            else if (off < 0)
-                n = std::max<I64>(0, n + off);
-            turn->history.assign(tk.begin(), tk.begin() + n);
-        }
-        return turn;
     }
 
     Sv apply_session(bool open, const Opt<Str>& sid, Opt<double> to, Str& id) {
@@ -794,11 +739,14 @@ bool complete_generate(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok
             };
             cb.on_wave_batch = wave_batch(s);
         }
-        const auto res = svc.generate_batch(*slot, items, cb);
+        const auto res = svc.generate_batch(*slot, items, cb, c.dp_rank());
         if (!res)
             return false;
-        return in.stream ? (s.write("[DONE]") && s.end())
-                         : emit_gen(c, in, items, *res, tok.get(), turn);
+        if (!in.stream)
+            return emit_gen(c, in, items, *res, tok.get(), turn);
+        if (turn != nullptr)
+            turn->finish(res->front());
+        return s.write("[DONE]") && s.end();
     } catch (const std::exception& e) {
         completion_failure(s, e, true);
         return false;
@@ -810,7 +758,7 @@ int ol_gen(NGen& d, const Socket& c, const Req& r, bool chat, Opt<QueuedGenerate
     OlReq q;
     try {
         req(r.body_is_json.value_or(!chat), "body: Input should be a valid dictionary");
-        q = parse_ol(r.body, chat);
+        q = parse_ol(c, r.body, chat);
     } catch (const std::exception& e) {
         if (ae)
             want(c, kBad, "invalid_request_error", e.what());
@@ -843,12 +791,8 @@ std::shared_ptr<NGen> make_native_generate(Bsvc& svc, const Tok& tok) {
     return std::make_shared<NGen>(svc, tok);
 }
 
-QueuedGenerate ng_prepare(NGen& ng, Sv body) {
-    auto in = parse_generate_input(body);
-    req(in.data_parallel_rank < 0 || ng.tok->get().profile().tool_call_parser == "deepseek_v41",
-        "Unsupported /generate field: data_parallel_rank");
-    chk(in.data_parallel_rank < ng.svc->config().dp_size, kBad,
-        "data_parallel_rank must identify a configured rank");
+QueuedGenerate ng_prepare(NGen& ng, const Socket& conn, Sv body) {
+    auto in = parse_generate_input(conn, body, ng.tok->get());
     auto sess = ng.bind_session(in);
     const auto reg = ng.register_ids(in);
     return QueuedGenerate{
@@ -856,11 +800,14 @@ QueuedGenerate ng_prepare(NGen& ng, Sv body) {
                                                                     Opt<int> slot) {
             if (disconnected(c))
                 return;
-            auto turn = sess ? st->begin_session(in, reg->front()->value, sess) : nullptr;
+            Opt<NGen::STurn> turn;
+            if (sess)
+                turn.emplace(*st, *sess, reg->front()->value, in);
             auto items = parse_generate_prompts(in, *st->tok, turn ? &turn->history : nullptr);
             if (turn && slot)
                 turn->reserve(items.front());
-            complete_generate(c, *st->svc, slot, *st->tok, in, items, *reg, turn.get());
+            complete_generate(c, *st->svc, slot, *st->tok, in, items, *reg,
+                              turn ? &*turn : nullptr);
         },
         [reg] { return all_of(*reg, [](const auto& it) { return it->aborted_waiting(); }); },
     };

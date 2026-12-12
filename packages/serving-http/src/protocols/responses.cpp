@@ -397,9 +397,10 @@ int parse_inc_lp(const Obj& f, bool stream) {
                ? -1
                : (bad4(!stream, "logprobs are not supported in streaming mode"), w.value_or(-1));
 }
-RReq parse_req(Sv body, RSt& store, const Tokenizer& tok) {
+RReq parse_req(const Socket& c, Sv body, RSt& store, const Tokenizer& tok) {
     const auto parsed = json::parse(body, python_request_json);
     const auto& f = rqo(parsed, "body");
+    c.check_dp_rank(get(f, "data_parallel_rank"));
     const auto [bg, persist, stream] =
         std::tuple{flg(f, "background", false), flg(f, "store", get(f, "store") == nullptr),
                    flg(f, "stream", false)};
@@ -546,7 +547,7 @@ bool serve_responses_state(RSt& st, const Socket& c, const Req& rq) {
 }
 void complete_responses(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body, RSt& store) {
     try {
-        const auto env = parse_req(body, store, tok.get());
+        const auto env = parse_req(c, body, store, tok.get());
         auto rq =
             parse_chat_request(env.chat, tok, tok.get().profile().has_image_understanding(), true);
         if (env.top_logprobs >= 0)
@@ -724,8 +725,11 @@ std::shared_ptr<ROut> make_responses_output(const Socket& c, EventStream& s, con
     return std::make_shared<ROut>(c, s, rq, t);
 }
 bool ro_ctl(ROut& o, int op) {
-    if (op < 2)
-        return op == 0 ? o.rq->background : o.entry != nullptr && o.entry->cancelled;
+    if (op == 0)
+        return o.rq->background;
+    if (op == 1)
+        return o.entry != nullptr ? o.conn->stop_->load() || o.entry->cancelled.load()
+                                  : disconnected(*o.conn);
     if (op == 2) {
         if (o.entry != nullptr)
             o.rq->store->update(o.entry, true, o.env("in_progress"));

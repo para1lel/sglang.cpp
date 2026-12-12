@@ -95,8 +95,6 @@ struct EnginePrompt {
     const SglangConstraintHandleV2* constraint = nullptr;
     const SglangModelMediaV2* media = nullptr;
     std::size_t expanded_tokens = 0;
-    int data_parallel_rank = -1;
-    std::string session_id;
     std::function<int32_t(int32_t)> abort_ctl;
     std::size_t prompt_tokens() const noexcept;
 };

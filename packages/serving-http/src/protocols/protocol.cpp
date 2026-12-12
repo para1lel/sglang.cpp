@@ -332,6 +332,9 @@ ServingApp::ServingApp(ServingAppOptions opts, SglangCapabilityV1 model_cap,
 ServingApp::~ServingApp() {
     stop();
 }
+int ServingApp::dp_size() const noexcept {
+    return state_->svc->config().dp_size;
+}
 bool ServingApp::ready() const noexcept {
     try {
         return state_ && !serving_cancelled(*state_->conns).load() && state_->svc->ready();
@@ -346,13 +349,14 @@ void ServingApp::quiesce(std::chrono::milliseconds timeout) {
     if (!state_)
         return;
     serving_ctl_wait(*state_->conns, timeout);
+    serving_ctl(*state_->conns, false);
     state_->svc->quiesce();
 }
 void ServingApp::stop() noexcept {
     if (!state_)
         return;
     try {
-        serving_ctl(*state_->conns, 2);
+        serving_ctl(*state_->conns, true);
     } catch (const std::exception& e) {
         (void)e;
     }
@@ -548,6 +552,13 @@ Socket::Socket(Socket&& o) noexcept
     : fd_(std::exchange(o.fd_, -1)), receipt_(std::move(o.receipt_)), stop_(o.stop_),
       status_(o.status_), failed_(o.failed_) {
 }
+int Socket::dp_rank() const noexcept {
+    return static_cast<int>(receipt_->dp_rank);
+}
+void Socket::check_dp_rank(const Val* pin) const {
+    req(!has(pin) || pin->unsigned_integer() == static_cast<U64>(dp_rank()),
+        "data_parallel_rank must match the listener rank");
+}
 void Socket::record_response(int s, bool f) const {
     status_ = s, failed_ = f;
 }
@@ -737,7 +748,6 @@ Dres vision_generate(const Tokenizer& m, Bsvc& svc, int slot, const MediaPrompt&
         return cb.is_cancelled && cb.is_cancelled() ? canc : Dres{};
     const auto md = vision_encode(m, pr, cb);
     const auto& ids = m.profile().tool_call_parser == "deepseek_v41" ? exp : pr.template_ids;
-    return md ? svc.generate(slot, ids, opt, cb, md, pr.expanded_tokens, nullptr, con, {}, dp)
-              : canc;
+    return md ? svc.generate(slot, ids, opt, cb, dp, con, md, pr.expanded_tokens) : canc;
 }
 }

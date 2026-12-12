@@ -398,9 +398,9 @@ struct ServingConnections {
         workers.emplace_back(&ServingConnections::run_aborted, this);
         workers.emplace_back([this] {
             loop_q(healths, health_cv, [&](const Socket& cn, Clock::time_point t0) {
-                wgh(cn, cfg.service->wait_for_generation(t0 + 20s, [&] {
-                    return disconnected(cn);
-                }) && cfg.service->ready());
+                const auto cancelled_probe = [&] { return disconnected(cn); };
+                wgh(cn, cfg.service->wait_for_generation(t0 + 20s, cancelled_probe, cn.dp_rank()) &&
+                            cfg.service->ready());
             });
         });
         workers.emplace_back([this] {
@@ -444,8 +444,14 @@ struct ServingConnections {
     }
     void stop(bool join_all) {
         if (!cancelled.exchange(true)) {
-            locked(
-                [&] { closing = true, pend.clear(), aux.clear(), flushes.clear(), rsock.reset(); });
+            locked([&] {
+                closing = true;
+                pend.clear();
+                aux.clear();
+                healths.clear();
+                flushes.clear();
+                rsock.reset();
+            });
             for (auto* cv : {&changed, &aux_cv, &abort_cv, &health_cv, &cache_cv})
                 cv->notify_all();
         }
@@ -463,7 +469,7 @@ struct ServingConnections {
             cache_cv.notify_one();
     }
     bool idle_reset() {
-        return disc(), run == 0 && !prep && !rst && pend.empty();
+        return disc(), run == 0 && prep == 0 && !rst && pend.empty();
     }
     template <class T> bool push_q(std::list<std::pair<Socket, T>>& q, Cv& cv, Socket& c, T v) {
         return locked([&] {
@@ -497,11 +503,11 @@ struct ServingConnections {
                 ULk lk(mu);
                 changed.wait(lk, [&] {
                     return closing ||
-                           (disc(), (rsock && run == 0 && !prep) || (!rst && !pend.empty()));
+                           (disc(), (rsock && run == 0 && prep == 0) || (!rst && !pend.empty()));
                 });
                 if (closing)
                     return;
-                if (rsock && run == 0 && !prep) {
+                if (rsock && run == 0 && prep == 0) {
                     rs.emplace(std::move(*rsock)), rsock.reset(), ++act;
                 } else {
                     work.emplace(std::move(pend.front())), pend.pop_front(), ++run, ++act;
@@ -548,10 +554,14 @@ struct ServingConnections {
             const bool idle = idle_reset();
             if (idle) {
                 rst = true, lk.unlock();
-                const auto r = defer([&] { rel(nullptr, &rst, nullptr); });
+                const auto r = defer([&] {
+                    lk.lock();
+                    rst = false;
+                    changed.notify_all();
+                    cache_cv.notify_one();
+                });
                 if (cfg.service->reset_prefix_cache())
                     return 0;
-                lk.lock();
             }
             if (timeout == 0.0)
                 return 1;
@@ -592,7 +602,8 @@ struct ServingConnections {
         if (closing || disconnected(c))
             return;
         disc();
-        if (pend.size() >= static_cast<Sz>(rst ? 0 : cap - run) + static_cast<Sz>(cap)) {
+        if (pend.size() + static_cast<Sz>(prep) >=
+            static_cast<Sz>(rst ? 0 : cap - run) + static_cast<Sz>(cap)) {
             lk.unlock();
             if (!tok_err)
                 fail(kUnavail, "Native completion queue is full");
@@ -600,15 +611,18 @@ struct ServingConnections {
             return;
         }
         if (gen) {
-            prep = true, lk.unlock();
-            const auto done = defer([&] {
-                if (prep)
-                    rel(nullptr, &prep, nullptr);
-            });
-            pr = ng_prepare(*cfg.ng, r.body);
-            if (pr.complete)
+            ++prep;
+            lk.unlock();
+            {
+                const auto done = defer([&] {
+                    lk.lock();
+                    --prep;
+                    changed.notify_all();
+                    cache_cv.notify_one();
+                });
+                pr = ng_prepare(*cfg.ng, c, r.body);
                 r.body.clear();
-            lk.lock(), prep = false, changed.notify_all(), cache_cv.notify_one();
+            }
             if (closing || disconnected(c))
                 return;
         }
@@ -794,8 +808,8 @@ struct ServingConnections {
     std::list<std::pair<Socket, Clock::time_point>> healths;
     std::list<std::pair<Socket, double>> flushes;
     Opt<Socket> rsock;
-    int run = 0, act = 0;
-    bool prep = false, rst = false, closing = false;
+    int run = 0, act = 0, prep = 0;
+    bool rst = false, closing = false;
     Vec<std::thread> workers;
 };
 std::shared_ptr<SvcC> make_serving_connections(ServingConfig cfg) {
@@ -804,13 +818,8 @@ std::shared_ptr<SvcC> make_serving_connections(ServingConfig cfg) {
 const std::atomic<bool>& serving_cancelled(const SvcC& sc) {
     return sc.cancelled;
 }
-void serving_ctl(SvcC& sc, int op) {
-    if (op != 1) {
-        sc.stop(op == 2);
-        return;
-    }
-    ULk lk(sc.mu);
-    sc.idle_cv.wait(lk, [&] { return sc.act == 0; });
+void serving_ctl(SvcC& sc, bool join_all) {
+    sc.stop(join_all);
 }
 void serving_ctl_wait(SvcC& sc, std::chrono::milliseconds timeout) {
     ULk lk(sc.mu);

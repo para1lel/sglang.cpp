@@ -5,15 +5,13 @@
 #include "sglang/utf8.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
-#include <condition_variable>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
-#include <iostream>
-#include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -21,8 +19,11 @@
 #include <stdexcept>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace sglang::serving_http {
 namespace {
@@ -103,7 +104,7 @@ Str decode_path(Sv s) {
     return valid_utf8(out) ? out : repair_utf8(out);
 }
 
-int bind_listen(int port) {
+int bind_loopback(int port) {
     const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0)
         throw std::runtime_error("Create loopback listener: " + Str(std::strerror(errno)));
@@ -114,8 +115,7 @@ int bind_listen(int port) {
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(static_cast<std::uint16_t>(port));
-    if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(fd, 512) != 0) {
+    if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
         const int err = errno;
         close(fd);
         throw std::runtime_error("Failed to bind 127.0.0.1:" + std::to_string(port) + ": " +
@@ -414,13 +414,12 @@ bool is_control_path(Sv path) {
 
 struct HttpTransport::Impl {
     struct ConnJob {
-        int fd = -1;
-        std::uint64_t id = 0;
+        int fd;
+        std::uint32_t dp_rank;
     };
     struct ConnEntry {
-        std::uint64_t id = 0;
         std::thread th;
-        bool done = false;
+        std::atomic<bool> done{false};
     };
     int port = 17384;
     std::size_t max_body = std::size_t{2} * 1024U * 1024U;
@@ -428,14 +427,9 @@ struct HttpTransport::Impl {
     ServiceControl* svc = nullptr;
     Telemetry* tel = nullptr;
     HttpApp* app = nullptr;
-    int lfd = -1;
-    int wake_fd = -1;
+    std::vector<pollfd> pfds;
     std::atomic<bool> stop_{false};
-    std::mutex mu;
-    std::condition_variable cv;
-    std::size_t active_conns = 0;
-    std::uint64_t next_conn_id = 1;
-    std::vector<ConnEntry> conn_threads;
+    std::array<ConnEntry, kMaxConns> readers;
     std::thread accept_th;
 
     Impl(const SglangHostV2* h, int p, ServiceControl& s, std::size_t mb, Telemetry& t, HttpApp* a)
@@ -446,97 +440,80 @@ struct HttpTransport::Impl {
         write_http(fd, st, kJson, body, extra, true, head, &stop_);
     }
 
-    void start() {
-        lfd = bind_listen(port);
-        wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (wake_fd < 0) {
-            close(lfd);
-            lfd = -1;
+    void start(int dp_size) {
+        if (port < 1 || dp_size < 1 || port > 65536 - dp_size)
+            throw std::invalid_argument("Expected --port through --port + dp_size - 1 in 1..65535");
+        pfds.resize(static_cast<std::size_t>(dp_size) + 1, pollfd{-1, POLLIN, 0});
+        for (int rank = 0; rank < dp_size; ++rank)
+            pfds[static_cast<std::size_t>(rank)].fd = bind_loopback(port + rank);
+        pfds.back().fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (pfds.back().fd < 0)
             throw std::runtime_error("eventfd failed");
+        for (int rank = 0; rank < dp_size; ++rank) {
+            if (listen(pfds[static_cast<std::size_t>(rank)].fd, 512) != 0) {
+                const int err = errno;
+                throw std::runtime_error("Failed to listen on 127.0.0.1:" +
+                                         std::to_string(port + rank) + ": " + std::strerror(err));
+            }
         }
         accept_th = std::thread([this] { accept_loop(); });
     }
 
-    void reap_done() {
-        std::vector<std::thread> finished;
-        {
-            const std::scoped_lock lk(mu);
-            std::size_t keep = 0;
-            for (std::size_t i = 0; i < conn_threads.size(); ++i) {
-                if (conn_threads[i].done) {
-                    finished.push_back(std::move(conn_threads[i].th));
-                } else {
-                    if (keep != i)
-                        conn_threads[keep] = std::move(conn_threads[i]);
-                    ++keep;
-                }
-            }
-            conn_threads.resize(keep);
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&) = delete;
+    Impl& operator=(Impl&&) = delete;
+
+    ~Impl() {
+        stop_.store(true);
+        if (accept_th.joinable()) {
+            constexpr std::uint64_t kOne = 1;
+            const auto ignored = write(pfds.back().fd, &kOne, sizeof(kOne));
+            (void)ignored;
+            accept_th.join();
         }
-        for (auto& t : finished)
-            if (t.joinable())
-                t.join();
+        for (const auto& p : pfds)
+            if (p.fd >= 0)
+                close(p.fd);
+        for (auto& reader : readers)
+            if (reader.th.joinable())
+                reader.th.join();
     }
 
-    void stop() noexcept {
-        stop_.store(true);
-        if (wake_fd >= 0) {
-            constexpr std::uint64_t kOne = 1;
-            const auto ignored = write(wake_fd, &kOne, sizeof(kOne));
-            (void)ignored;
+    void accept_one(std::uint32_t rank) {
+        const int fd = accept4(pfds[rank].fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0)
+            return;
+        for (auto& reader : readers) {
+            if (reader.th.joinable())
+                continue;
+            reader.done.store(false);
+            try {
+                reader.th = std::thread([this, fd, rank, &reader] {
+                    handle_conn({fd, rank});
+                    reader.done.store(true);
+                });
+                return;
+            } catch (const std::system_error&) {
+                break;
+            }
         }
-        if (accept_th.joinable())
-            accept_th.join();
-        if (lfd >= 0) {
-            close(lfd);
-            lfd = -1;
-        }
-        if (wake_fd >= 0) {
-            close(wake_fd);
-            wake_fd = -1;
-        }
-        std::vector<ConnEntry> remaining;
-        {
-            const std::scoped_lock lk(mu);
-            remaining = std::move(conn_threads);
-            conn_threads.clear();
-        }
-        for (auto& e : remaining)
-            if (e.th.joinable())
-                e.th.join();
+        svc->record_rejection();
+        reply(fd, "503 Service Unavailable", R"({"error":"Too many connections"})");
+        close(fd);
     }
 
     void accept_loop() {
         while (!stop_.load()) {
-            reap_done();
-            pollfd pfds[2] = {{lfd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
-            if (poll(pfds, 2, 100) <= 0 ||
-                (static_cast<unsigned>(pfds[0].revents) & static_cast<unsigned>(POLLIN)) == 0U)
+            const int ready = poll(pfds.data(), pfds.size(), 100);
+            for (auto& reader : readers)
+                if (reader.th.joinable() && reader.done.load())
+                    reader.th.join();
+            if (ready <= 0)
                 continue;
-            for (int cfd = accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC); cfd >= 0;
-                 cfd = accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC)) {
-                reap_done();
-                bool ok = false;
-                {
-                    const std::scoped_lock lk(mu);
-                    if (active_conns < kMaxConns) {
-                        const auto cid = next_conn_id++;
-                        conn_threads.push_back({
-                            cid,
-                            std::thread([this, cfd, cid] { handle_conn({cfd, cid}); }),
-                            false,
-                        });
-                        ++active_conns;
-                        ok = true;
-                    }
-                }
-                if (!ok) {
-                    svc->record_rejection();
-                    reply(cfd, "503 Service Unavailable", R"({"error":"Too many connections"})");
-                    close(cfd);
-                    continue;
-                }
-            }
+            for (std::size_t i = 0; i + 1 < pfds.size() && !stop_.load(); ++i)
+                if ((static_cast<unsigned>(pfds[i].revents) & static_cast<unsigned>(POLLIN)) != 0U)
+                    accept_one(static_cast<std::uint32_t>(i));
         }
     }
 
@@ -748,11 +725,12 @@ struct HttpTransport::Impl {
             reply(fd, "200 OK", runtime_json(host, *svc, *tel));
     }
 
-    void dispatch(int& fd, const ParsedHttpReq& r) const {
+    void dispatch(int& fd, const ParsedHttpReq& r, std::uint32_t rank) const {
         if (!r.hdr_large && !r.bad_hdr && !r.body_large && is_control_path(r.path)) {
             handle_ctrl(fd, r);
             return;
         }
+        const auto rec = app != nullptr ? std::make_shared<HttpReceipt>(rank) : nullptr;
         std::uint64_t admitted_ns = 0;
         if (!svc->admit(admitted_ns)) {
             svc->record_rejection();
@@ -767,12 +745,9 @@ struct HttpTransport::Impl {
             reply(fd, "404 Not Found", R"({"error":"Not found"})");
             return;
         }
-        const auto rec = std::make_shared<HttpReceipt>();
-        rec->fd = fd;
-        fd = -1;
-        rec->done = [s = this->svc, admitted_ns](int st, bool fail, bool disc) {
-            s->complete(admitted_ns, fail || st >= 500, disc);
-        };
+        rec->fd = std::exchange(fd, -1);
+        rec->service = svc;
+        rec->admitted_ns = admitted_ns;
         const std::optional<Sv> ct =
             r.content_type ? std::optional<Sv>(*r.content_type) : std::nullopt;
         app->handle({
@@ -792,47 +767,37 @@ struct HttpTransport::Impl {
         });
     }
 
-    void handle_conn(ConnJob job) {
+    void handle_conn(const ConnJob job) const {
+        int fd = job.fd;
         ParsedHttpReq r;
-        const auto st = read_req(job.fd, r, max_body, stop_);
+        const auto st = read_req(fd, r, max_body, stop_);
         if (st == ReadSt::timeout) {
-            reply(job.fd, "408 Request Timeout", R"({"error":"Request timeout"})");
+            reply(fd, "408 Request Timeout", R"({"error":"Request timeout"})");
         } else if (st == ReadSt::ok) {
             if (app == nullptr && (r.hdr_large || r.bad_hdr || r.body_large))
-                reply(job.fd, frame_status(r), R"({"error":"Bad request"})");
+                reply(fd, frame_status(r), R"({"error":"Bad request"})");
             else
-                dispatch(job.fd, r);
+                dispatch(fd, r, job.dp_rank);
         }
-        if (job.fd >= 0)
-            close(job.fd);
-        const std::scoped_lock lk(mu);
-        for (auto& e : conn_threads)
-            if (e.id == job.id) {
-                e.done = true;
-                break;
-            }
-        if (--active_conns == 0)
-            cv.notify_all();
+        if (fd >= 0)
+            close(fd);
     }
 };
 
 HttpApp::HttpApp() = default;
 HttpApp::~HttpApp() = default;
-HttpReceipt::HttpReceipt() = default;
+HttpReceipt::HttpReceipt(std::uint32_t rank) noexcept : dp_rank(rank) {
+}
 
 HttpReceipt::~HttpReceipt() noexcept {
-    if (!finished)
-        complete(500, true, false);
+    complete(500, true, false);
     if (fd >= 0)
         close(fd);
 }
 
 void HttpReceipt::complete(int status, bool failed, bool discard) noexcept {
-    if (finished)
-        return;
-    finished = true;
-    if (done)
-        done(status, failed, discard);
+    if (auto* svc = std::exchange(service, nullptr))
+        svc->complete(admitted_ns, failed || status >= 500, discard);
 }
 
 bool send_all(int fd, Sv data, const std::atomic<bool>* stop) {
@@ -879,22 +844,10 @@ bool write_http(int fd, Sv status, Sv ctype, Sv body, Sv extra, bool close_conn,
 }
 
 HttpTransport::HttpTransport(int port, std::size_t max_body_bytes, const SglangHostV2* host,
-                             ServiceControl& svc, Telemetry& tel, HttpApp* app)
+                             ServiceControl& svc, Telemetry& tel, HttpApp* app, int dp_size)
     : impl_(std::make_unique<Impl>(host, port, svc, max_body_bytes, tel, app)) {
+    impl_->start(dp_size);
 }
 
-HttpTransport::~HttpTransport() {
-    if (impl_)
-        impl_->stop();
-}
-
-void HttpTransport::start() {
-    impl_->start();
-}
-
-void HttpTransport::stop() noexcept {
-    if (impl_)
-        impl_->stop();
-}
-
+HttpTransport::~HttpTransport() = default;
 }

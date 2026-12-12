@@ -402,10 +402,8 @@ void build_model_request(const BatchPrompt& bp, ItemPrepared& dst) {
         for (const auto& b : *o.logit_bias)
             dst.bias.push_back({b.token_id, b.bias});
     }
-    if (bp.native_text_stop)
-        dst.matcher = bp.native_text_stop();
-    else if (bp.text_stops != nullptr)
-        dst.matcher = make_native_text_stop(bp.text_stops)();
+    if (bp.text_stops != nullptr)
+        dst.matcher = make_native_text_stop(bp.text_stops);
     else if (o.text_stop)
         dst.simple_stop = o.text_stop;
     std::uint32_t flags = SGLANG_MODEL_REQ_FLAG_NONE;
@@ -457,9 +455,9 @@ void build_model_request(const BatchPrompt& bp, ItemPrepared& dst) {
 }
 
 struct SubmitState {
-    const std::vector<BatchPrompt>* prompts = nullptr;
-    std::vector<ItemPrepared>* prepared = nullptr;
-    std::vector<DecoderResult>* results = nullptr;
+    std::span<const BatchPrompt> prompts;
+    std::span<const ItemPrepared> prepared;
+    std::span<DecoderResult> results;
     const DecoderCallbacks* single_cb = nullptr;
     const BatchCallbacks* batch_cb = nullptr;
     std::atomic<bool> announced{false};
@@ -540,13 +538,13 @@ I32 deliver_delta_cb(const SubmitState& st, const SglangEngineDeltaV2& delta,
 
 I32 submit_on_delta(void* ctx, const SglangEngineDeltaV2* delta) noexcept {
     auto& st = *static_cast<SubmitState*>(ctx);
-    if (delta == nullptr || delta->item_index >= st.results->size())
+    if (delta == nullptr || delta->item_index >= st.results.size())
         return 1;
     try {
         if (delta->token_id <= -2)
             return dispatch_wave_ctrl(st, delta->token_id);
-        auto& res = (*st.results)[delta->item_index];
-        const auto& prep = (*st.prepared)[delta->item_index];
+        auto& res = st.results[delta->item_index];
+        const auto& prep = st.prepared[delta->item_index];
         std::shared_ptr<const DecoderTokenLogprobs> tok_lp;
         apply_delta(*delta, prep, res, tok_lp);
         return deliver_delta_cb(st, *delta, res, tok_lp);
@@ -609,9 +607,9 @@ I32 submit_on_admitted(void* ctx, Sz cached_tokens) noexcept {
 }
 
 I32 run_item_abort(const SubmitState& st, SglangEngineAbortOpV2 op) noexcept {
-    if (st.prompts == nullptr || op.item_index >= st.prompts->size())
+    if (op.item_index >= st.prompts.size())
         return 0;
-    auto* rid = (*st.prompts)[op.item_index].request_id;
+    auto* rid = st.prompts[op.item_index].request_id;
     if (rid == nullptr) {
         if (op.action == SGLANG_ENGINE_ABORT_QUERY ||
             op.action == SGLANG_ENGINE_ABORT_QUERY_WAITING ||
@@ -660,17 +658,15 @@ bool wait_submit(const SglangEngineV2& api, void* engine_ctx, uint64_t ticket, S
 }
 
 bool run_submit(const SglangEngineV2& api, void* engine_ctx, int slot,
-                const std::vector<BatchPrompt>& prompts, std::vector<DecoderResult>& results,
-                const DecoderCallbacks* single_cb, const BatchCallbacks* batch_cb) {
+                std::span<const BatchPrompt> prompts, std::span<DecoderResult> results,
+                const DecoderCallbacks* single_cb, const BatchCallbacks* batch_cb, int dp_rank) {
     std::vector<ItemPrepared> prep(prompts.size());
     std::vector<SglangModelRequestV2> items(prompts.size());
     std::vector<Sz> exp_tokens(prompts.size());
-    std::vector<I32> dp_ranks(prompts.size());
     for (Sz i = 0; i < prompts.size(); ++i) {
         build_model_request(prompts[i], prep[i]);
         items[i] = prep[i].req;
         exp_tokens[i] = prompts[i].expanded_tokens;
-        dp_ranks[i] = prompts[i].data_parallel_rank;
     }
     std::uint32_t flags = SGLANG_ENGINE_REQ_FLAG_NONE;
     if (single_cb != nullptr) {
@@ -684,20 +680,16 @@ bool run_submit(const SglangEngineV2& api, void* engine_ctx, int slot,
     }
     SglangEngineRequestV2 req{};
     req.slot = slot;
-    req.dp_rank_hint = prompts.empty() ? -1 : prompts.front().data_parallel_rank;
-    req.health_probe = 0;
+    req.dp_rank_hint = dp_rank;
     req.flags = flags;
-    if (!prompts.empty() && !prompts.front().session_id.empty())
-        req.session_id = bytes(prompts.front().session_id);
     req.expanded_tokens = exp_tokens.data();
-    req.item_dp_ranks = dp_ranks.data();
     req.items = items.data();
     req.item_count = items.size();
 
     SubmitState st;
-    st.prompts = &prompts;
-    st.prepared = &prep;
-    st.results = &results;
+    st.prompts = prompts;
+    st.prepared = prep;
+    st.results = results;
     st.single_cb = single_cb;
     st.batch_cb = batch_cb;
     const SglangEngineCallbacksV2 cbs{
@@ -723,7 +715,6 @@ bool run_submit(const SglangEngineV2& api, void* engine_ctx, int slot,
     check_engine_err(rc, err);
     return wait_submit(api, engine_ctx, ticket, st);
 }
-
 }
 
 EngineClient::EngineClient(SglangCapabilityV1 cap)
@@ -882,26 +873,12 @@ std::optional<BatchProfile> EngineClient::stop_profile() {
 }
 
 bool EngineClient::wait_for_generation(Clock::time_point deadline,
-                                       const std::function<bool()>& cancelled) {
+                                       const std::function<bool()>& cancelled, int dp_rank) {
     if ((cancelled && cancelled()) || Clock::now() >= deadline)
         return false;
-    static constexpr I32 kProbeToken = 0;
-    SglangModelRequestV2 item{};
-    item.prompt = {&kProbeToken, 1};
-    item.max_new_tokens = 1;
-    item.stop_token_id = -1;
-    item.generated_top_logprobs = -1;
-    item.top_p = 1.0;
-    item.top_k = -1;
-    item.repetition_penalty = 1.0;
-    item.flags = SGLANG_MODEL_REQ_FLAG_NONE;
     SglangEngineRequestV2 req{};
-    req.slot = 0;
-    req.dp_rank_hint = -1;
+    req.dp_rank_hint = dp_rank;
     req.health_probe = 1;
-    req.flags = SGLANG_ENGINE_REQ_FLAG_NONE;
-    req.items = &item;
-    req.item_count = 1;
     struct ProbeState {
         const std::function<bool()>* cancelled = nullptr;
         Clock::time_point deadline;
@@ -957,35 +934,29 @@ bool EngineClient::wait_for_generation(Clock::time_point deadline,
 
 DecoderResult EngineClient::generate(int slot, const std::vector<int>& prompt,
                                      const DecoderOptions& options,
-                                     const DecoderCallbacks& callbacks, ModelMedia media,
-                                     Sz expanded_tokens, BatchRequestId* request_id,
-                                     ModelConstraint constraint, const TextStopFactory& text_stop,
-                                     int data_parallel_rank, Sv session_id) {
+                                     const DecoderCallbacks& callbacks, int dp_rank,
+                                     ModelConstraint constraint, ModelMedia media,
+                                     Sz expanded_tokens) {
     BatchPrompt in;
     in.prompt = prompt;
     in.options = options;
-    in.request_id = request_id;
     in.expanded_tokens = expanded_tokens;
     in.model_constraint = std::move(constraint);
     in.model_media = std::move(media);
-    in.native_text_stop = text_stop;
-    in.data_parallel_rank = data_parallel_rank;
-    in.session_id = Str(session_id);
-    std::vector<BatchPrompt> one;
-    one.push_back(std::move(in));
-    std::vector<DecoderResult> results(1);
-    if (!run_submit(*api_, capability_.context, slot, one, results, &callbacks, nullptr))
-        results[0].finish_reason = DecoderFinishReason::cancelled;
-    return std::move(results[0]);
+    DecoderResult result;
+    if (!run_submit(*api_, capability_.context, slot, {&in, 1}, {&result, 1}, &callbacks, nullptr,
+                    dp_rank))
+        result.finish_reason = DecoderFinishReason::cancelled;
+    return result;
 }
 
 std::optional<std::vector<DecoderResult>>
 EngineClient::generate_batch(int slot, const std::vector<BatchPrompt>& prompts,
-                             const BatchCallbacks& callbacks) {
+                             const BatchCallbacks& callbacks, int dp_rank) {
     std::vector<DecoderResult> results(prompts.size());
-    if (!run_submit(*api_, capability_.context, slot, prompts, results, nullptr, &callbacks))
+    if (!run_submit(*api_, capability_.context, slot, prompts, results, nullptr, &callbacks,
+                    dp_rank))
         return std::nullopt;
     return results;
 }
-
 }

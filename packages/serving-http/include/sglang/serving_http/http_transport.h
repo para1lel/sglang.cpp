@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,10 +14,11 @@ class ServiceControl;
 class Telemetry;
 
 struct HttpReceipt {
+    const std::uint32_t dp_rank;
     int fd = -1;
-    std::function<void(int, bool, bool)> done;
-    bool finished = false;
-    HttpReceipt();
+    ServiceControl* service = nullptr;
+    std::uint64_t admitted_ns = 0;
+    explicit HttpReceipt(std::uint32_t rank) noexcept;
     ~HttpReceipt() noexcept;
     HttpReceipt(const HttpReceipt&) = delete;
     HttpReceipt& operator=(const HttpReceipt&) = delete;
@@ -65,14 +65,12 @@ class HttpTransport {
   public:
     struct Impl;
     HttpTransport(int port, std::size_t max_body_bytes, const SglangHostV2* host,
-                  ServiceControl& svc, Telemetry& tel, HttpApp* app);
+                  ServiceControl& svc, Telemetry& tel, HttpApp* app, int dp_size);
     ~HttpTransport();
     HttpTransport(const HttpTransport&) = delete;
     HttpTransport& operator=(const HttpTransport&) = delete;
     HttpTransport(HttpTransport&&) = delete;
     HttpTransport& operator=(HttpTransport&&) = delete;
-    void start();
-    void stop() noexcept;
 
   private:
     std::unique_ptr<Impl> impl_;

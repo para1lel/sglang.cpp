@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import http.client
 import json
 import math
 import re
@@ -12,9 +11,9 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
-HTTP_OK = 200
+from live_http import ApiClient
+
 DEFAULT_TOP_K = 20
 DEFAULT_DECODE_TOKENS = 24
 DEFAULT_PREFILL_SCORE_TOKENS = 16
@@ -55,7 +54,6 @@ class RequestOptions:
     with_logprobs: bool = True
     top_k: int = DEFAULT_TOP_K
     cache_salt: str = ""
-    dp_rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -263,52 +261,6 @@ class SequenceComparison:
         return failures
 
 
-class JsonHttpClient:
-    def __init__(self, base_url: str, timeout: float = DEFAULT_TIMEOUT) -> None:
-        parsed = urlsplit(base_url.rstrip("/"))
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError(f"Unsupported URL: {base_url!r}")
-        self.base_url = base_url.rstrip("/")
-        self._scheme = parsed.scheme
-        self._host = parsed.hostname
-        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        self._prefix = parsed.path.rstrip("/")
-        self._timeout = timeout
-
-    def _connect(self) -> http.client.HTTPConnection:
-        if self._scheme == "https":
-            return http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout)
-        return http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
-
-    def request_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        req_headers = dict(headers or {})
-        body: bytes | None = None
-        if payload is not None:
-            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            req_headers["Content-Type"] = "application/json"
-            req_headers["Content-Length"] = str(len(body))
-        conn = self._connect()
-        try:
-            conn.request(method, f"{self._prefix}{path}", body=body, headers=req_headers)
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8", errors="replace")
-            if resp.status != HTTP_OK:
-                raise RuntimeError(f"{method} {path} -> HTTP {resp.status}: {raw[:512]}")
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                raise TypeError(f"{method} {path} returned non-object JSON")
-            return parsed
-        finally:
-            conn.close()
-
-
 def _parse_vllm_token_id(label: str) -> int:
     match = TOKEN_ID_RE.fullmatch(label)
     if match is None:
@@ -345,38 +297,44 @@ def _vllm_step(
 class EngineAdapter:
     def __init__(
         self,
-        url: str,
+        client: ApiClient,
         *,
         engine: str = "sglang",
         model: str = "",
-        timeout: float = DEFAULT_TIMEOUT,
         tokenizer_url: str = "",
+        dp_rank: int | None = None,
     ) -> None:
         if engine not in {"sglang", "vllm"}:
             raise ValueError(f"Unsupported engine kind: {engine!r}")
-        self.client = JsonHttpClient(url, timeout=timeout)
-        self.tok_client = JsonHttpClient(tokenizer_url, timeout=timeout) if tokenizer_url else None
+        self.client = client
+        self.tok_client = ApiClient(tokenizer_url, client.timeout) if tokenizer_url else None
         self.engine = engine
         self.model = model or self._discover_model()
+        self.info = client.native_info() if engine == "sglang" else {}
+        self.generate_client = client
+        self._vllm_headers = None
+        if dp_rank is not None:
+            if engine == "sglang":
+                self.generate_client = client.backend(dp_rank, self.info["dp_size"])
+            else:
+                self._vllm_headers = {"X-data-parallel-rank": str(dp_rank)}
 
     def _discover_model(self) -> str:
-        models = self.client.request_json("GET", "/v1/models")["data"]
+        models = self.client.ok_json("GET", "/v1/models")["data"]
         if not models:
             raise RuntimeError(f"No models reported by {self.client.base_url}")
         return str(models[0]["id"])
 
-    def server_info(self) -> dict[str, Any]:
-        if self.engine != "sglang":
-            return {"engine": "vllm", "served_model_name": self.model}
-        return self.client.request_json("GET", "/server_info")
-
-    def reset_prefix_cache(self) -> None:
-        if self.engine == "sglang":
-            self.client.request_json("POST", "/reset_prefix_cache", payload={})
+    def _generate(self, payload: dict[str, Any], cfg: RequestOptions) -> dict[str, Any]:
+        headers = None
+        if cfg.cache_salt:
+            payload["cache_salt"] = cfg.cache_salt
+            headers = {"X-Correlation-ID": cfg.cache_salt}
+        return self.generate_client.ok_json("POST", "/generate", payload, headers=headers)
 
     def tokenize(self, text: str, *, prepend_bos: int | None = None) -> list[int]:
         target = self.tok_client or self.client
-        resp = target.request_json(
+        resp = target.ok_json(
             "POST",
             "/tokenize",
             payload={"model": self.model, "prompt": text},
@@ -423,11 +381,7 @@ class EngineAdapter:
             "logprob_start_len": start_pos - 1,
             "sampling_params": {"temperature": 0.0, "ignore_eos": True, "max_new_tokens": 1},
         }
-        if cfg.cache_salt:
-            payload["cache_salt"] = cfg.cache_salt
-        if cfg.dp_rank is not None:
-            payload["data_parallel_rank"] = cfg.dp_rank
-        body = self.client.request_json("POST", "/generate", payload=payload)
+        body = self._generate(payload, cfg)
         meta = body["meta_info"]
         in_sel = meta["input_token_logprobs"]
         in_top = meta["input_top_logprobs"]
@@ -473,11 +427,7 @@ class EngineAdapter:
         if cfg.with_logprobs:
             payload["return_logprob"] = True
             payload["top_logprobs_num"] = cfg.top_k
-        if cfg.cache_salt:
-            payload["cache_salt"] = cfg.cache_salt
-        if cfg.dp_rank is not None:
-            payload["data_parallel_rank"] = cfg.dp_rank
-        body = self.client.request_json("POST", "/generate", payload=payload)
+        body = self._generate(payload, cfg)
         meta = body["meta_info"]
         decode_steps: tuple[StepDist, ...] = ()
         if cfg.with_logprobs:
@@ -517,8 +467,7 @@ class EngineAdapter:
         }
         if cfg.cache_salt:
             payload["cache_salt"] = cfg.cache_salt
-        headers = {"X-data-parallel-rank": str(cfg.dp_rank)} if cfg.dp_rank is not None else None
-        body = self.client.request_json("POST", "/v1/completions", payload=payload, headers=headers)
+        body = self.client.ok_json("POST", "/v1/completions", payload, headers=self._vllm_headers)
         choice = body["choices"][0]
         lp = choice["logprobs"]
         tokens = lp["tokens"]
@@ -562,8 +511,7 @@ class EngineAdapter:
             payload["logprobs"] = cfg.top_k
         if cfg.cache_salt:
             payload["cache_salt"] = cfg.cache_salt
-        headers = {"X-data-parallel-rank": str(cfg.dp_rank)} if cfg.dp_rank is not None else None
-        body = self.client.request_json("POST", "/v1/completions", payload=payload, headers=headers)
+        body = self.client.ok_json("POST", "/v1/completions", payload, headers=self._vllm_headers)
         choice = body["choices"][0]
         output_ids = tuple(int(tid) for tid in choice["token_ids"])
         decode_steps: tuple[StepDist, ...] = ()
@@ -863,7 +811,6 @@ class CaptureOptions:
     decode_tokens: int = DEFAULT_DECODE_TOKENS
     prefill_score_tokens: int = DEFAULT_PREFILL_SCORE_TOKENS
     top_k: int = DEFAULT_TOP_K
-    dp_rank: int | None = None
     bos_token_id: int | None = None
     include_long_65k: bool = False
 
@@ -883,7 +830,6 @@ def _capture_case(
             with_logprobs=True,
             top_k=cfg.top_k,
             cache_salt=f"{salt_base}-dec-{name}",
-            dp_rank=cfg.dp_rank,
         ),
     )
     continuation = list(dec.output_ids[: cfg.prefill_score_tokens])
@@ -893,7 +839,6 @@ def _capture_case(
         RequestOptions(
             top_k=cfg.top_k,
             cache_salt=f"{salt_base}-pre-{name}",
-            dp_rank=cfg.dp_rank,
         ),
     )
     return {
@@ -935,7 +880,6 @@ def capture_reference(
                 with_logprobs=True,
                 top_k=cfg.top_k,
                 cache_salt=f"{salt_base}-pfx-{name}",
-                dp_rank=cfg.dp_rank,
             ),
         )
         prefix_pairs[name] = {
@@ -973,16 +917,15 @@ def _main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     adapter = EngineAdapter(
-        args.url,
+        ApiClient(args.url, args.timeout),
         engine=args.engine,
         model=args.model,
-        timeout=args.timeout,
         tokenizer_url=args.tokenizer_url,
+        dp_rank=args.dp_rank,
     )
     payload = capture_reference(
         adapter,
         CaptureOptions(
-            dp_rank=args.dp_rank,
             bos_token_id=args.bos_token_id,
             include_long_65k=args.include_long_65k,
         ),

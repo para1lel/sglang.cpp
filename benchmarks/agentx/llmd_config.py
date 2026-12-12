@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+_Config = dict[str, object]
+_LOOPBACK = "127.0.0.1"
+_RANKS = 4
+_TYPE = "type.googleapis.com/envoy.extensions."
+_EXT_PROC = "envoy.filters.http.ext_proc"
+_DESTINATION = "x-gateway-destination-endpoint"
+_HTTP_OPTIONS = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+
+
+def _picker(inventory: Path) -> _Config:
+    return {
+        "apiVersion": "llm-d.ai/v1",
+        "kind": "EndpointPickerConfig",
+        "plugins": [
+            {
+                "type": "file-discovery",
+                "parameters": {"path": str(inventory), "watchFile": False},
+            },
+            {"type": "passthrough-parser"},
+            {
+                "type": "session-affinity-filter",
+                "parameters": {
+                    "strategy": "session_id",
+                    "sessionIdConfig": {
+                        "sources": [{"header": "x-correlation-id"}],
+                        "evictionTtlSeconds": 7200,
+                    },
+                },
+            },
+            {"type": "inflight-load-producer"},
+            {
+                "type": "concurrency-detector",
+                "parameters": {
+                    "concurrencyMode": "requests",
+                    "maxConcurrency": 64,
+                    "failOpen": True,
+                },
+            },
+            {"type": "active-request-scorer"},
+            {"type": "max-score-picker"},
+        ],
+        "dataLayer": {
+            "injectDefaults": False,
+            "discovery": {"endpoints": {"pluginRef": "file-discovery"}},
+        },
+        "requestHandler": {
+            "parsers": [{"pluginRef": "passthrough-parser"}],
+            "requestStreamUsage": False,
+            "propagatePriority": False,
+        },
+        "flowControl": {"saturationDetector": {"pluginRef": "concurrency-detector"}},
+        "schedulingProfiles": [
+            {
+                "name": "default",
+                "plugins": [
+                    {"pluginRef": "session-affinity-filter"},
+                    {"pluginRef": "concurrency-detector"},
+                    {"pluginRef": "active-request-scorer", "weight": 1},
+                    {"pluginRef": "max-score-picker"},
+                ],
+            },
+        ],
+    }
+
+
+def _address(port: int) -> _Config:
+    return {"socket_address": {"address": _LOOPBACK, "port_value": port}}
+
+
+def _cluster(name: str, port: int | None = None) -> _Config:
+    protocol = (
+        {"http2_protocol_options": {"connection_keepalive": {"interval": "15s", "timeout": "3s"}}}
+        if name == "epp"
+        else {"http_protocol_options": {}}
+    )
+    cluster: _Config = {
+        "name": name,
+        "connect_timeout": "2s",
+        "typed_extension_protocol_options": {
+            _HTTP_OPTIONS: {
+                "@type": f"type.googleapis.com/{_HTTP_OPTIONS}",
+                "explicit_http_config": protocol,
+            },
+        },
+    }
+    if port is None:
+        cluster.update(
+            type="ORIGINAL_DST",
+            lb_policy="CLUSTER_PROVIDED",
+            original_dst_lb_config={
+                "metadata_key": {"key": "envoy.lb", "path": [{"key": _DESTINATION}]},
+            },
+        )
+    else:
+        endpoint = {"endpoint": {"address": _address(port)}}
+        cluster.update(
+            type="STATIC",
+            load_assignment={"cluster_name": name, "endpoints": [{"lb_endpoints": [endpoint]}]},
+        )
+    return cluster
+
+
+def _tls(runtime: Path) -> _Config:
+    return {
+        "name": "envoy.transport_sockets.tls",
+        "typed_config": {
+            "@type": f"{_TYPE}transport_sockets.tls.v3.UpstreamTlsContext",
+            "sni": "epp",
+            "common_tls_context": {
+                "alpn_protocols": ["h2"],
+                "tls_certificates": [
+                    {
+                        "certificate_chain": {"filename": str(runtime / "client.crt")},
+                        "private_key": {"filename": str(runtime / "client.key")},
+                    },
+                ],
+                "validation_context": {
+                    "trusted_ca": {"filename": str(runtime / "ca.crt")},
+                    "match_typed_subject_alt_names": [
+                        {"san_type": "DNS", "matcher": {"exact": "epp"}},
+                    ],
+                },
+            },
+        },
+    }
+
+
+def _processing_mode(response: str) -> _Config:
+    return {
+        "request_header_mode": "SEND",
+        "request_body_mode": "FULL_DUPLEX_STREAMED",
+        "request_trailer_mode": "SEND",
+        "response_header_mode": "SEND",
+        "response_body_mode": response,
+        "response_trailer_mode": "SEND",
+    }
+
+
+def _processor() -> _Config:
+    headers = (
+        ":method",
+        ":path",
+        ":status",
+        "content-type",
+        "content-length",
+        "x-request-id",
+        "x-correlation-id",
+    )
+    return {
+        "name": _EXT_PROC,
+        "typed_config": {
+            "@type": f"{_TYPE}filters.http.ext_proc.v3.ExternalProcessor",
+            "grpc_service": {"envoy_grpc": {"cluster_name": "epp", "authority": "epp"}},
+            "failure_mode_allow": False,
+            "status_on_error": {"code": 503},
+            "forward_rules": {"allowed_headers": {"patterns": [{"exact": h} for h in headers]}},
+            "metadata_options": {"receiving_namespaces": {"untyped": ["envoy.lb"]}},
+            "processing_mode": _processing_mode("FULL_DUPLEX_STREAMED"),
+            "allow_content_length_header": True,
+        },
+    }
+
+
+def _strip_internal_headers() -> _Config:
+    extension = "http.early_header_mutation.header_mutation"
+    prefixes = ("envoy-", "gateway-", "llm-d-", "data-parallel-", "kv-cache-", "slo-")
+    return {
+        "name": f"envoy.{extension}",
+        "typed_config": {
+            "@type": f"{_TYPE}{extension}.v3.HeaderMutation",
+            "mutations": [
+                *({"remove_on_match": {"key_matcher": {"prefix": f"x-{p}"}}} for p in prefixes),
+                {"remove": "x-prefiller-host-port"},
+                {"remove": "x-encoder-hosts-ports"},
+            ],
+        },
+    }
+
+
+def _route(name: str, method: str, pattern: str) -> _Config:
+    control = name == "control"
+    route: _Config = {
+        "name": name,
+        "match": {
+            "safe_regex": {"regex": pattern},
+            "headers": [{"name": ":method", "string_match": {"safe_regex": {"regex": method}}}],
+        },
+        "route": {"cluster": "control" if control else "inference", "timeout": "0s"},
+    }
+    if name != "inference":
+        mode = (
+            {"disabled": True}
+            if control
+            else {"overrides": {"processing_mode": _processing_mode("NONE")}}
+        )
+        route["typed_per_filter_config"] = {
+            _EXT_PROC: {"@type": f"{_TYPE}filters.http.ext_proc.v3.ExtProcPerRoute", **mode},
+        }
+    return route
+
+
+def _ollama_path(path: str) -> str:
+    prefix, template, _ = path.partition("{")
+    return re.escape(prefix) + (".*" if template else "/*")
+
+
+def _routes() -> list[_Config]:
+    chat = os.environ.get("SGLANG_OLLAMA_CHAT_ROUTE", "/api/chat")
+    generate = os.environ.get("SGLANG_OLLAMA_GENERATE_ROUTE", "/api/generate")
+    routes = [
+        _route("control", "GET", "/(?:ready|health|_runtime)"),
+        _route("control", "POST", "/_runtime/(?:reload|plug|unplug)"),
+        _route("control", "GET", "/(?:metrics|(?:get_)?(?:model|server)_info)/*"),
+        _route("control", "GET", "/v1/(?:loads|models(?:/[^/%]+)?|responses/[^/%]+)/*"),
+        _route("control", "GET|POST", "/(?:flush_cache|open_session|close_session)/*"),
+        _route("control", "POST", "/(?:v1/responses/[^/%]+/cancel|abort_request)/*"),
+        _route(
+            "control",
+            "POST",
+            "/(?:(?:v1/)?(?:de)?tokenize|separate_reasoning|parse_function_call)/*",
+        ),
+        _route(
+            "inference",
+            "POST",
+            "/(?:generate|v1/(?:(?:chat/)?completions|responses|score|decisions))/*",
+        ),
+        _route("ollama", "POST", _ollama_path(chat)),
+        _route("ollama", "POST", _ollama_path(generate)),
+        _route("ollama", "POST", "/.*%[0-9a-fA-F]{2}.*"),
+        _route("control", "POST", "/(?:start_profile|stop_profile|reset_prefix_cache)/*"),
+        _route("control", "POST", "/v1/messages/count_tokens/*"),
+    ]
+    if os.environ.get("SGLANG_OLLAMA_ROOT_ROUTE", "/") == "/":
+        routes.append(_route("control", "GET|HEAD", "/+"))
+    if os.environ.get("SGLANG_OLLAMA_TAGS_ROUTE", "/api/tags") == "/api/tags":
+        routes.append(_route("control", "GET", "/api/tags/*"))
+    if os.environ.get("SGLANG_OLLAMA_SHOW_ROUTE", "/api/show") == "/api/show":
+        routes.append(_route("control", "POST", "/api/show/*"))
+    routes.append(
+        {
+            "name": "inference",
+            "match": {"prefix": "/"},
+            "route": {"cluster": "inference", "timeout": "0s"},
+        }
+    )
+    return routes
+
+
+def _access_log(log_dir: Path) -> _Config:
+    fields = {
+        "start_time": "%START_TIME%",
+        "request_id": "%REQ(X-REQUEST-ID)%",
+        "correlation_id": "%REQ(X-CORRELATION-ID)%",
+        "route": "%ROUTE_NAME%",
+        "upstream": "%UPSTREAM_HOST%",
+        "destination": f"%DYNAMIC_METADATA(envoy.lb:{_DESTINATION})%",
+        "status": "%RESPONSE_CODE%",
+        "flags": "%RESPONSE_FLAGS%",
+        "duration_ms": "%DURATION%",
+    }
+    return {
+        "name": "envoy.access_loggers.file",
+        "typed_config": {
+            "@type": f"{_TYPE}access_loggers.file.v3.FileAccessLog",
+            "path": str(log_dir / "access.jsonl"),
+            "log_format": {"json_format": fields},
+        },
+    }
+
+
+def _listener(port: int, log_dir: Path) -> _Config:
+    manager = {
+        "@type": f"{_TYPE}filters.network.http_connection_manager.v3.HttpConnectionManager",
+        "stat_prefix": "gateway",
+        "stream_idle_timeout": "7200s",
+        "normalize_path": False,
+        "preserve_external_request_id": True,
+        "request_id_extension": {
+            "typed_config": {
+                "@type": f"{_TYPE}request_id.uuid.v3.UuidRequestIdConfig",
+                "pack_trace_reason": False,
+            },
+        },
+        "early_header_mutation_extensions": [_strip_internal_headers()],
+        "route_config": {
+            "name": "gateway",
+            "virtual_hosts": [{"name": "native", "domains": ["*"], "routes": _routes()}],
+        },
+        "http_filters": [
+            _processor(),
+            {
+                "name": "envoy.filters.http.router",
+                "typed_config": {
+                    "@type": f"{_TYPE}filters.http.router.v3.Router",
+                    "suppress_envoy_headers": True,
+                },
+            },
+        ],
+        "access_log": [_access_log(log_dir)],
+    }
+    http = {"name": "envoy.filters.network.http_connection_manager", "typed_config": manager}
+    return {
+        "name": "gateway",
+        "address": _address(port),
+        "enable_reuse_port": False,
+        "filter_chains": [{"filters": [http]}],
+    }
+
+
+def write_configs(runtime_dir: Path, gateway_port: int, log_dir: Path | None = None) -> None:
+    runtime = runtime_dir.resolve()
+    inventory = runtime / "endpoints.yaml"
+    endpoints = [
+        {
+            "name": f"dp-{rank}",
+            "address": _LOOPBACK,
+            "port": str(gateway_port + 1 + rank),
+            "rankIndex": rank,
+        }
+        for rank in range(_RANKS)
+    ]
+    epp = _cluster("epp", gateway_port + 1 + _RANKS)
+    epp["transport_socket"] = _tls(runtime)
+    envoy = {
+        "admin": {"address": {"pipe": {"path": str(runtime / "admin.sock")}}},
+        "static_resources": {
+            "listeners": [_listener(gateway_port, (log_dir or runtime).resolve())],
+            "clusters": [_cluster("control", gateway_port + 1), _cluster("inference"), epp],
+        },
+    }
+    for path, config in (
+        (inventory, {"endpoints": endpoints}),
+        (runtime / "epp.yaml", _picker(inventory)),
+        (runtime / "envoy.yaml", envoy),
+    ):
+        with path.open("x", encoding="utf-8") as output:
+            json.dump(config, output, indent=2)
+            output.write("\n")

@@ -241,10 +241,11 @@ Vec<int> enc_pair(const ScoreIn& it, const Val& iv, bool first, const Tokenizer&
     return p;
 }
 
-ScoreReq parse_score(Sv body, const Tokenizer& tk) {
+ScoreReq parse_score(const Socket& c, Sv body, const Tokenizer& tk) {
     const auto root = json::parse(body);
     const auto* f = root.object();
     nv(f != nullptr, "Score request must be a JSON object");
+    c.check_dp_rank(get(*f, "data_parallel_rank"));
     ScoreReq r;
     if (const auto* m = nn(*f, "model"))
         r.model = Str(nv_opt(m->string(), "model must be a string"));
@@ -506,9 +507,10 @@ void parse_dec_imgs(const Obj& r, DecisionReq& o) {
     }
 }
 
-DecisionReq parse_decisions(Sv body, Opt<Sv> s1_model) {
+DecisionReq parse_decisions(const Socket& c, Sv body, Opt<Sv> s1_model) {
     const auto root = json::parse(body, json::ordered_last_key_wins);
     const auto& r = dobj(&root, "request");
+    c.check_dp_rank(get(r, "data_parallel_rank"));
     DecisionReq o;
     if (s1_model.has_value()) {
         for (const auto* k : {"temperature", "prompt_format_version", "return_prompt_token_ids"})
@@ -939,22 +941,23 @@ void do_parse(const Socket& c, Sv body, const Tokenizer& tok, bool fn) {
 
 void serve_score(const Socket& c, Bsvc& svc, int slot, const Tokenizer& tok, Sv body) {
     run_scored(c, false, "Score request failed", [&](const BatchCallbacks& cb) {
-        auto r = parse_score(body, tok);
+        auto r = parse_score(c, body, tok);
         if (r.model.empty())
             r.model = Str(tok.model_name());
-        if (const auto res = r.prompts.empty() ? Opt<Vec<Dres>>(Vec<Dres>{})
-                                               : svc.generate_batch(slot, r.prompts, cb))
+        if (const auto res = r.prompts.empty()
+                                 ? Opt<Vec<Dres>>(Vec<Dres>{})
+                                 : svc.generate_batch(slot, r.prompts, cb, c.dp_rank()))
             wjson(c, kOk, format_score(r, *res));
     });
 }
 
 void serve_decisions(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body, Opt<Sv> s1) {
     run_scored(c, s1.has_value(), "Decision request failed", [&](const BatchCallbacks& cb) {
-        auto r = parse_decisions(body, s1);
+        auto r = parse_decisions(c, body, s1);
         if (r.model.empty())
             r.model = Str(tok.get().model_name());
         if (const auto batch = prepare_decisions(r, tok, cb); !batch.empty())
-            if (const auto res = svc.generate_batch(slot, batch, cb))
+            if (const auto res = svc.generate_batch(slot, batch, cb, c.dp_rank()))
                 wjson(c, kOk, fmt_decisions(r, batch, *res, s1.has_value()));
     });
 }

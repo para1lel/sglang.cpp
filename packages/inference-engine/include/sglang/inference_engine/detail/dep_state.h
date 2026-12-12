@@ -32,7 +32,6 @@ struct DepJob {
     DepJob(std::uint64_t id, EnginePrompt p, int draft, bool h, std::shared_ptr<JobSignal> s);
     bool aborted() const;
     int rewind(const SchedulerOptions& o) const noexcept;
-    int pre_rows(int m, const SchedulerOptions& o) const noexcept;
     bool has_room() const noexcept;
     void mark_cancelled() noexcept;
     void mark_admitted(int h);
@@ -57,13 +56,11 @@ struct DepJob {
     std::exception_ptr err;
     int anc_slot = -1;
     int anc_end = 0;
-    int rank = -1;
     int lane = -1;
     int hit = 0;
     int rbegin = 0;
     int pos = 0;
     int emitted = 0;
-    std::uint64_t est = 0;
     bool rooted = false;
     bool admitted = false;
     bool cancelled = false;
@@ -94,7 +91,8 @@ struct DepRank {
     std::array<std::uint64_t, kRoots> ruses{};
     std::array<bool, kRoots> rpend{};
     DepRankMetrics cnt{};
-    std::uint64_t qrows = 0;
+    EngineService::Clock::time_point last_gen;
+    int health_waiters = 0;
     int next = 0;
 };
 struct DepWave {
@@ -120,8 +118,6 @@ struct PrefillCapArgs {
     bool any_decode;
     int pre_ranks;
 };
-int dep_choose_rank(const DepJob& j, const std::vector<DepRank>& ranks, int dp_ranks,
-                    const SchedulerOptions& opt);
 int dep_prefill_cap(PrefillCapArgs args) noexcept;
 void dep_plan_prefill(const DepRank& rk, int r, DepWave& w, int pre_cap);
 DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept;

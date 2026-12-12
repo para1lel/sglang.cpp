@@ -5,11 +5,13 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$here/deepseek-v41.sh"
 
 usage() {
-    printf 'Usage: bash %s native-deepseek-v41 <port> <server-bin> <runtime-manifest> ' "$0" >&2
+    printf 'Usage: bash %s native-deepseek-v41 [<port>] <server-bin> <runtime-manifest> ' "$0" >&2
     printf '[--topology <tp4|tep4|dep4>] [--eager] [--lmcache-disable[=BOOL]] ' >&2
     printf '[--engram-host-offload [BOOL] | --engram-host-offload=BOOL ' >&2
     printf '| --no-engram-host-offload]\n' >&2
     printf '       Engram BOOL: true|false|1|0|on|off (default on)\n' >&2
+    printf '       Port defaults to 17384, also accepts --port N or --port=N.\n' >&2
+    printf '       Native DEP4 uses loopback ports N through N+7.\n' >&2
     printf '       bash %s vllm-deepseek-v41 [--topology <tp4|tep4|dep4> | tp4|tep4|dep4]\n' \
         "$0" >&2
     exit 2
@@ -103,6 +105,9 @@ serve_native() {
     if [[ -n ${AGENTX_GPU_MEMORY_UTILIZATION:-} ]]; then
         memory_override=(--gpu-memory-utilization "$memory_utilization")
     fi
+    if [[ $topology == dep4 ]]; then
+        port=$((port + 1))
+    fi
     local -a command=(taskset --cpu-list "$server_cpus" env
         CUDA_VISIBLE_DEVICES="$ordered_uuids" CUDA_DEVICE_ORDER=PCI_BUS_ID
         "$server" --plugin-manifest "$manifest" --checkpoint "$deepseek_checkpoint"
@@ -111,6 +116,10 @@ serve_native() {
         --dep-max-target-rows 32768 --dep-prefix-rewind 140
         --dep-max-waiting "$dep_max_waiting" "${memory_override[@]}" "$@")
     record_command server "${command[@]}"
+    if [[ $topology == dep4 ]]; then
+        exec taskset --cpu-list "$server_cpus" "$deepseek_host/.pixi/envs/default/bin/python" \
+            -EBsu "$here/llmd_gateway.py" "$native_port" "$deepseek_host" "${command[@]}"
+    fi
     exec "${command[@]}"
 }
 
@@ -258,15 +267,22 @@ serve_reference() {
     fi
 }
 
-parse_native_args() {
-    [[ $# -ge 3 && $1 =~ ^[1-9][0-9]{0,4}$ && $1 -le 65535 && -x $2 && -f $3 ]] || usage
+set_native_port() {
+    [[ -z $native_port && $1 =~ ^[1-9][0-9]{0,4}$ && $1 -le 65535 ]] || usage
     native_port=$1
-    server=$(realpath -- "$2")
-    manifest=$(realpath -- "$3")
-    shift 3
+}
+
+parse_native_args() {
+    native_port= server= manifest=
     native_extra=()
+    if [[ ${1:-} =~ ^[0-9]+$ ]]; then
+        set_native_port "$1"
+        shift
+    fi
     while (( $# > 0 )); do
         case $1 in
+            --port) [[ $# -ge 2 ]] || usage; set_native_port "$2"; shift 2 ;;
+            --port=*) set_native_port "${1#*=}"; shift ;;
             --eager|--lmcache-disable|--lmcache-disable=*|--no-engram-host-offload)
                 native_extra+=("$1")
                 shift
@@ -283,9 +299,17 @@ parse_native_args() {
                 ;;
             --topology) [[ $# -ge 2 ]] || usage; requested_topology=$2; shift 2 ;;
             --topology=*) requested_topology=${1#*=}; shift ;;
-            *) usage ;;
+            -*) usage ;;
+            *)
+                [[ -z $server && $# -ge 2 && -f $1 && -x $1 && -f $2 ]] || usage
+                server=$(realpath -- "$1")
+                manifest=$(realpath -- "$2")
+                shift 2
+                ;;
         esac
     done
+    [[ -n $server ]] || usage
+    native_port=${native_port:-17384}
     if ! validate_native_manifest "$manifest"; then
         printf 'Use the generated DeepSeek runtime manifest with shared CLI arguments.\n' >&2
         exit 2
@@ -311,6 +335,13 @@ case $mode in
     *) usage ;;
 esac
 configure_topology "$requested_topology"
+if [[ $mode == native-deepseek-v41 && $topology == dep4 ]]; then
+    if (( native_port > 65528 )); then
+        printf 'Native DEP4 requires eight consecutive ports starting at 1..65528.\n' >&2
+        exit 2
+    fi
+    bash "$here/install-llmd.sh" --check
+fi
 memory_utilization=${AGENTX_GPU_MEMORY_UTILIZATION:-0.92}
 if [[ ! $memory_utilization =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]]; then
     printf 'AGENTX_GPU_MEMORY_UTILIZATION must be in (0, 1].\n' >&2

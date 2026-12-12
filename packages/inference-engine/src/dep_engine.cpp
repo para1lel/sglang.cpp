@@ -51,10 +51,9 @@ struct DepEngine final : EngineService {
     std::shared_ptr<DepLmcache> lmcache;
     std::exception_ptr fail_err;
     bool closing = false, resetting = false, started = false, lmcache_wakeup = false;
-    int idle_waiters = 0, health_waiters = 0;
+    int idle_waiters = 0;
     U64 waves = 0, all_waves = 0, epoch = 0, prof_ep = 0, seq = 0;
     EngineMetrics cnt;
-    Clock::time_point last_gen;
     std::optional<EngineProfile> prof;
     Sz prof_lim = 0;
     std::jthread worker;
@@ -88,7 +87,7 @@ struct DepEngine final : EngineService {
                 j->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
             j->set_err(e, false);
         }
-        r.q.clear(), r.qrows = 0;
+        r.q.clear();
         for (const auto& j : r.staged_ready) {
             if (j->aborted())
                 j->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
@@ -117,8 +116,9 @@ struct DepEngine final : EngineService {
             fail_rank(r, e);
         cv.notify_all();
     }
-    static void retire(DepModel& m, DepRank& r, DepJob& j) {
-        m.retire(j.rank, j.lane), r.rel_media(j), r.cache.release(j.lease),
+    void retire(DepModel& m, int rank, DepJob& j) {
+        auto& r = ranks[rank];
+        m.retire(rank, j.lane), r.rel_media(j), r.cache.release(j.lease),
             r.lanes[std::exchange(j.lane, -1)].reset();
     }
     static void finish_cancelled_waiter(DepRank& r, DepJob& j) {
@@ -134,7 +134,6 @@ struct DepEngine final : EngineService {
             if (!j.cancelled && !j.aborted()) {
                 ++it;
             } else {
-                r.qrows -= j.est;
                 finish_cancelled_waiter(r, j);
                 it = r.q.erase(it);
             }
@@ -157,7 +156,7 @@ struct DepEngine final : EngineService {
         for (auto& r : ranks)
             remove_rank_waiters(r);
     }
-    void cancel_jobs(const DepTicket& t) {
+    void cancel_jobs(std::span<const std::shared_ptr<DepJob>> t) {
         for (const auto& j : t)
             if (!j->fin && !j->err && !j->claimed)
                 j->mark_cancelled();
@@ -194,7 +193,7 @@ struct DepEngine final : EngineService {
             rk.cache.free_staging_pages(ld.phys_ids);
             if (ld.base.pages > 0)
                 rk.cache.unpin_chain(ld.base.tail);
-            rk.q.push_front(j), rk.qrows += j->est;
+            rk.q.push_front(std::move(j));
             return;
         }
         if (ld.loaded_pages < static_cast<int>(ld.phys_ids.size()))
@@ -225,15 +224,17 @@ struct DepEngine final : EngineService {
         if (!offloads.empty() || !loads.empty())
             notify_idle();
     }
-    void enqueue(const std::shared_ptr<DepJob>& j) {
+    DepRank& request_rank(int rank) {
+        if (dp_ranks == 1 && rank == -1)
+            return ranks.front();
+        detail::dep_chk_arg(rank >= 0 && rank < dp_ranks, "Invalid DEP data parallel rank");
+        return ranks[rank];
+    }
+    void enqueue(DepRank& o, const std::shared_ptr<DepJob>& j) const {
         const auto& in = j->in;
-        detail::dep_chk_arg(in.data_parallel_rank >= -1 && in.data_parallel_rank < dp_ranks,
-                            "Invalid DEP data parallel rank");
         detail::dep_chk_arg(in.options.max_new_tokens >= 0 && j->pend > 0,
                             "Invalid DEP target token count");
         read_dep_media(prov, in, j->pend, j->spans, j->rooted);
-        const int r = detail::dep_choose_rank(*j, ranks, dp_ranks, opt);
-        auto& o = ranks[r];
         if (j->pend > kDepCtx || in.options.max_new_tokens > kDepCtx - j->pend ||
             detail::dep_pages_for(j->pend + in.options.max_new_tokens) > o.cache.stats().capacity) {
             ++o.cnt.capacity_rejections;
@@ -244,9 +245,7 @@ struct DepEngine final : EngineService {
             ++o.cnt.queue_rejections;
             throw CapacityError("DEP rank admission queue is full", true);
         }
-        const auto h = o.probe(*j, opt.config.prefix_cache_enabled != 0).prefix;
-        j->est = j->pre_rows(h.pages * kPT, opt), o.q.push_back(j), o.qrows += j->est, j->rank = r,
-        o.cnt.routed += static_cast<U64>(!j->health);
+        o.q.push_back(j);
     }
     bool admit_job(DepModel& m, int r, DepRank& rk, const std::shared_ptr<DepJob>& j,
                    const cache::DepMediaMatch& match, bool c, int lane) {
@@ -333,7 +332,7 @@ struct DepEngine final : EngineService {
             lmcache->record_hint_miss_pages(static_cast<U64>(suffix_cnt - load_pages));
         keys.resize(static_cast<Sz>(load_pages));
         j->lmcache_attempted = true;
-        rk.qrows -= j->est, rk.q.pop_front(), rk.staging.push_back(j);
+        rk.staging.splice(rk.staging.end(), rk.q, rk.q.begin());
         lmcache->submit_load(DepLoadRequest{
             r,
             local,
@@ -383,7 +382,7 @@ struct DepEngine final : EngineService {
                 ++cnt.resident_admission_retries;
                 break;
             }
-            j->hit = match.prefix.pages * kPT, rk.qrows -= j->est, rk.q.pop_front();
+            j->hit = match.prefix.pages * kPT, rk.q.pop_front();
             if (p.abort_ctl && p.abort_ctl(SGLANG_ENGINE_ABORT_DISPATCH) == 0) {
                 rk.cache.release(j->lease), p.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT),
                     j->set_fin(FinishReason::aborted, true), ++rk.cnt.cancelled_waiters;
@@ -482,7 +481,7 @@ struct DepEngine final : EngineService {
                                  : std::make_exception_ptr(ConstraintError{});
             if (in.abort_ctl)
                 in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH);
-            retire(m, rk, *j), j->set_err(err, false);
+            retire(m, r, *j), j->set_err(err, false);
             return;
         }
         if (res.committed_end == ln.begin && !fin)
@@ -490,8 +489,8 @@ struct DepEngine final : EngineService {
         j->pos = res.committed_end, j->emitted += em;
         publish_commit(rk, *j, res, wave_new, wave_ends);
         if (em != 0) {
-            last_gen = Clock::now(), cnt.generation_tokens += j->health ? 0 : em;
-            if (health_waiters > 0)
+            rk.last_gen = Clock::now(), cnt.generation_tokens += j->health ? 0 : em;
+            if (rk.health_waiters > 0)
                 cv.notify_all();
         }
         if (res.output.token || res.output.prompt_logprobs || res.output.label_logprobs)
@@ -499,7 +498,7 @@ struct DepEngine final : EngineService {
         if (fin) {
             if (in.abort_ctl)
                 in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH);
-            retire(m, rk, *j), j->set_fin(*fin, true);
+            retire(m, r, *j), j->set_fin(*fin, true);
         } else if (ln.phase == SGLANG_MODEL_DEP_PHASE_DECODE) {
             rk.cache.trim(j->lease, detail::dep_pages_for(j->pos + 1));
         }
@@ -558,14 +557,14 @@ struct DepEngine final : EngineService {
         if (closing)
             cancel_closing();
         remove_waiters();
-        for (auto& r : ranks)
-            for (const auto& j : r.lanes)
+        for (int r = 0; r < dp_ranks; ++r)
+            for (const auto& j : ranks[r].lanes)
                 if (j && (j->cancelled || j->aborted())) {
                     const auto job = j;
                     const bool ab = job->aborted();
                     if (ab)
                         job->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH_ABORT);
-                    ++r.cnt.cancelled_active, retire(m, r, *job);
+                    ++ranks[r].cnt.cancelled_active, retire(m, r, *job);
                     job->set_fin(ab ? FinishReason::aborted : FinishReason::cancelled, true, true);
                 }
         notify_idle();
@@ -579,7 +578,7 @@ struct DepEngine final : EngineService {
             const auto victim = ranks[r].lanes[y->lane];
             if (victim->in.abort_ctl)
                 victim->in.abort_ctl(SGLANG_ENGINE_ABORT_FINISH);
-            ++ranks[r].cnt.capacity_rejections, retire(m, ranks[r], *victim);
+            ++ranks[r].cnt.capacity_rejections, retire(m, r, *victim);
             victim->set_err(std::make_exception_ptr(
                                 CapacityError("DEP rank cannot grow its active page leases", true)),
                             false);
@@ -688,13 +687,15 @@ struct DepEngine final : EngineService {
             fail(std::current_exception());
         }
     }
-    Ticket submit(std::vector<EnginePrompt>& prompts) override {
+    Ticket submit(int dp_rank, std::vector<EnginePrompt>& prompts) override {
         const Lock lk(mu);
         if (fail_err)
             std::rethrow_exception(fail_err);
         if (closing || resetting)
             throw CacheResetUnavailable("DEP scheduler is quiescing");
+        auto& rk = request_rank(dp_rank);
         remove_waiters();
+        const auto queued = rk.q.size();
         auto const sig = std::make_shared<JobSignal>();
         auto const t = std::make_shared<DepTicket>();
         t->reserve(prompts.size());
@@ -702,19 +703,19 @@ struct DepEngine final : EngineService {
             for (auto& p : prompts) {
                 auto j =
                     std::make_shared<DepJob>(++seq, std::move(p), opt.dep.mtp_steps, false, sig);
-                enqueue(j), t->push_back(std::move(j));
+                enqueue(rk, j), t->push_back(std::move(j));
             }
         } catch (...) {
-            for (const auto& j : *t)
-                ranks[j->rank].q.remove(j), ranks[j->rank].qrows -= j->est,
-                    --ranks[j->rank].cnt.routed;
+            while (rk.q.size() > queued)
+                rk.q.pop_back();
             throw;
         }
-        return cv.notify_one(), t;
+        rk.cnt.routed += t->size();
+        return cv.notify_all(), t;
     }
     void cancel_ticket(const Ticket& tk) noexcept override {
         const Lock lk(mu);
-        cancel_jobs(*static_cast<const DepTicket*>(tk.get())), cv.notify_one();
+        cancel_jobs(*static_cast<const DepTicket*>(tk.get())), cv.notify_all();
     }
     void drain_ticket(const Ticket& tk) noexcept override {
         const auto& t = *static_cast<const DepTicket*>(tk.get());
@@ -751,7 +752,7 @@ struct DepEngine final : EngineService {
         jlk.unlock();
         if (wake_sched) {
             const Lock slk(mu);
-            cv.notify_one();
+            cv.notify_all();
         }
         if (st)
             emit_step(st->output, out), emit_step(st->overflow, out);
@@ -804,7 +805,7 @@ struct DepEngine final : EngineService {
     }
     void notify_abort() noexcept override {
         const Lock lk(mu);
-        remove_waiters(), cv.notify_one();
+        remove_waiters(), cv.notify_all();
     }
     void quiesce_engine() override {
         std::shared_ptr<DepLmcache> lm;
@@ -910,28 +911,31 @@ struct DepEngine final : EngineService {
         resetting = false;
         return ++epoch, cv.notify_all(), true;
     }
-    bool wait_for_generation(Clock::time_point since, Clock::time_point deadline,
+    bool wait_for_generation(int dp_rank, Clock::time_point since, Clock::time_point deadline,
                              const std::function<bool()>& cancelled) override {
         ULock lk(mu);
+        auto& rk = request_rank(dp_rank);
         if (!ready_locked() || resetting || cancelled() || Clock::now() >= deadline)
             return false;
-        if (last_gen > since && last_gen <= deadline)
+        if (rk.last_gen > since && rk.last_gen <= deadline)
             return true;
         EnginePrompt p;
         p.prompt = {0};
         const auto probe =
             std::make_shared<DepJob>(++seq, std::move(p), 0, true, std::make_shared<JobSignal>());
         try {
-            enqueue(probe);
+            enqueue(rk, probe);
         } catch (const CapacityError&) {
             return false;
         }
-        ++health_waiters, cv.notify_one();
+        ++rk.health_waiters, cv.notify_all();
         while (ready_locked() && !cancelled() && !probe->fin && !probe->err &&
-               Clock::now() < deadline && last_gen <= since)
+               Clock::now() < deadline && rk.last_gen <= since)
             cv.wait_until(lk, std::min(deadline, Clock::now() + 10ms));
-        --health_waiters;
-        return cancel_jobs({probe}), cv.notify_one(), last_gen > since && last_gen <= deadline;
+        --rk.health_waiters;
+        cancel_jobs({&probe, 1});
+        cv.notify_all();
+        return rk.last_gen > since && rk.last_gen <= deadline;
     }
     bool start_profile(std::string name, Sz iterations) override {
         const Lock lk(mu);

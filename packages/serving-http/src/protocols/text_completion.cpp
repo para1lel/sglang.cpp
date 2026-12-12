@@ -629,7 +629,6 @@ void prep_batch(TextCompletionRequest& comp, Sz lim, bool single) {
         auto& p = comp.batch.emplace_back();
         p.prompt = r.prompt;
         p.options = r.options;
-        p.data_parallel_rank = r.data_parallel_rank;
         if (!single) {
             p.model_constraint = r.model_constraint;
             if (auto& s = p.options.seed; p.options.samples() && s && i != 0U)
@@ -665,8 +664,6 @@ bool handle_batch_out(TextResponse& rp, Sz& cnt, Str& fin_slot, const Dres& res,
 void complete_openai(const Socket& c, TextCompletionRequest comp, const Tok& tok, Bsvc& svc,
                      int slot) {
     const auto& r = comp.request;
-    req(r.data_parallel_rank < svc.config().dp_size,
-        "data_parallel_rank must identify a configured rank");
     const bool single = comp.batch.empty() && r.choices == 1U;
     if (single && (r.chat || r.options.generated_top_logprobs < 0)) {
         complete_text(c, r, tok, svc, slot);
@@ -704,7 +701,8 @@ void complete_openai(const Socket& c, TextCompletionRequest comp, const Tok& tok
         wave_batch(st, r.stream),
     };
     try {
-        if (const auto res = svc.generate_batch(slot, comp.batch, cb); res && !disconnected(c)) {
+        if (const auto res = svc.generate_batch(slot, comp.batch, cb, c.dp_rank());
+            res && !disconnected(c)) {
             if (single) {
                 resps.front().finish(res->front(), cnts.front());
             } else if (r.stream) {
@@ -743,12 +741,7 @@ void complete_chat_req(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv 
     svc.rethrow_failure();
     if (disconnected(c))
         return;
-    const bool med = tok.get().profile().has_image_understanding();
-    auto r =
-        ant ? parse_chat_request(anthropic_messages_chat(json::parse(body, python_request_json),
-                                                         tok.chat_parsers()),
-                                 tok, med, true)
-            : parse_chat_request(body, tok, med);
+    auto r = parse_chat_request(c, body, tok, ant);
     r.anthropic = ant;
     if (ant)
         r.chat_output.complete_truncated_calls = false;
@@ -827,8 +820,6 @@ const char* completion_reason(const Dopt& opt, const Dres& res, bool matched_sto
 void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& svc, int slot) {
     if (disconnected(c))
         return;
-    req(r.data_parallel_rank < svc.config().dp_size,
-        "data_parallel_rank must identify a configured rank");
     EventStream st(c);
     TextResponse rp(c, st, tok, r, r.prompt);
     const bool bg = rp.re != nullptr && ro_ctl(*rp.re, 0);
@@ -858,10 +849,10 @@ void complete_text(const Socket& c, const TextRequest& r, const Tok& tok, Bsvc& 
             opt->text_stop = rp.text_stop();
         }
         const auto& eff = opt ? *opt : r.options;
-        const auto res = r.media ? vision_generate(tok.get(), svc, slot, *r.media, r.prompt, eff,
-                                                   cb, r.model_constraint, r.data_parallel_rank)
-                                 : svc.generate(slot, r.prompt, eff, cb, {}, 0, nullptr,
-                                                r.model_constraint, {}, r.data_parallel_rank);
+        const auto res =
+            r.media ? vision_generate(tok.get(), svc, slot, *r.media, r.prompt, eff, cb,
+                                      r.model_constraint, c.dp_rank())
+                    : svc.generate(slot, r.prompt, eff, cb, c.dp_rank(), r.model_constraint);
         if (res.finish_reason != DecoderFinishReason::cancelled && !rp.cancelled())
             rp.finish(res, res.output_token_ids.size());
     } catch (const std::exception& err) {
@@ -898,6 +889,7 @@ void complete_api(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body,
         bad("Invalid JSON request body");
     }
     if (const auto* t = native_text_body(parsed, tok.get().model_name()); t != nullptr) {
+        c.check_dp_rank(get(*t, "data_parallel_rank"));
         complete_openai(c, parse_text_request(*t, tok), tok, svc, slot);
         return;
     }
@@ -915,7 +907,7 @@ void complete_api(const Socket& c, Bsvc& svc, int slot, const Tok& tok, Sv body,
                st.write(bench_ev(id, std::exchange(first, false) ? &r.prompt : nullptr, nullptr));
     };
     try {
-        const auto res = svc.generate(slot, r.prompt, r.options, cb);
+        const auto res = svc.generate(slot, r.prompt, r.options, cb, c.dp_rank());
         if (res.finish_reason == DecoderFinishReason::cancelled)
             return;
         const Sz n = res.output_token_ids.size();

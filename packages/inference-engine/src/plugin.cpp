@@ -396,8 +396,14 @@ int32_t api_query_json(void* ctx, const char* topic, SglangByteSinkV2 sink, void
             payload = format_state_json(st.service->runtime_state());
         else if (t == "metrics")
             payload = format_metrics_json(st.service->metrics());
-        else
+        else if (t == "dep_prefill") {
+            const auto state = st.service->runtime_state();
+            if (!state.ready)
+                return set_err(error, SGLANG_MODEL_V2_RETRY, "Engine is not ready");
+            payload = format_dep_prefill_json(state);
+        } else {
             return set_err(error, SGLANG_MODEL_V2_INVALID, "Unknown engine query topic");
+        }
         return sink(sink_ctx, {payload.data(), payload.size()}) == 0
                    ? SGLANG_MODEL_V2_OK
                    : set_err(error, SGLANG_MODEL_V2_CANCELLED, "Engine query sink failed");

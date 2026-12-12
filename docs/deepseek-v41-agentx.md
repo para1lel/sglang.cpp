@@ -44,7 +44,18 @@ Reserve eight consecutive ports on `127.0.0.1` starting at `G` (`--port`, defaul
 | `G+5` | 17389 | EPP gRPC with mutual TLS |
 | `G+6`, `G+7` | 17390, 17391 | Local plaintext EPP health and metrics, respectively |
 
-EPP uses `X-Correlation-ID` affinity, concurrency and active request counts. Envoy forwards shared controls and `/metrics` to rank 0. Omit `data_parallel_rank` for gateway requests. Direct `sglang-server --port B` starts rank listeners at `B` without a gateway. TP4 and TEP4 keep one endpoint.
+Reuse `X-Correlation-ID` across turns. Omit `data_parallel_rank` for gateway requests. EPP keeps strict affinity to an eligible session rank (7,200 s TTL). The 64-request concurrency filter fails open. Among eligible ranks, EPP maximizes the weighted sum of two scores.
+
+| Scorer | Weight | Preference |
+| --- | ---: | --- |
+| `active-request-scorer` | 1 | Fewer active requests relative to the busiest candidate |
+| `endpoint-attribute-scorer` | 0.13 | `PendingPrefillRows` with `linear_lower_is_better` over a fixed 0–8,192 rows. Zero rows score 1. Missing values and counts ≥8,192 score 0. |
+
+Every 100 ms, `metrics-data-source` polls `GET /metrics/dep_prefill` directly on each native listener. Each response contains one Prometheus gauge `sglang_cpp:dep_pending_prefill_rows` per `dp_rank`, including zeros, without an aggregate. With `filterByRank=true`, `core-metrics-extractor` matches `dp_rank` to the file discovery `rankIndex` for `PendingPrefillRows`.
+
+The gauge sums remaining admitted prefill rows, including rewind and in-flight rows until wave commit. It excludes queued, staging, cancelled, health and decode requests. The snapshot skips full metrics collection, LMCache queries and GPU synchronization. See [wave order](architecture.md#deepseek-v41-flash).
+
+Envoy forwards shared controls, `/metrics` and `GET /metrics/dep_prefill` to rank 0 without EPP. The gateway returns all four labelled gauges. Direct `sglang-server --port B` starts rank listeners at `B` without a gateway. TP4 and TEP4 keep one endpoint.
 
 Wait for `gateway_ready=1` and `server_ready` in the launch log. Use the reported gateway URL for [replay preflight](performance.md#short-agentx-plugin-comparisons) and [live tests](development.md#plugin-boundaries-and-verification). Preserve `gateway_logs`. Send `SIGTERM` to the launcher to drain all services.
 
@@ -99,7 +110,7 @@ python3 benchmarks/agentx/score.py "$run/replay" --chips 4 --concurrency 128 \
 
 ## DEP4 gateway screen
 
-The 1,200 s c=128 screens used 333,538 pages/rank. CPU overlap occurred in both tiered runs. The archived LMCache-disabled control also saw GPU contention.
+The screen and formal results below predate prefill scoring and the mixed DEP4 wave order above. The 1,200 s c=128 screens used 333,538 pages/rank. CPU overlap occurred in both tiered runs. The archived LMCache-disabled control also saw GPU contention.
 
 | Configuration | Output / input tok/s/chip | P90 TTFT / ITL (ms) | P90 tok/s/user | KV hit |
 | --- | ---: | ---: | ---: | ---: |

@@ -68,6 +68,7 @@ ModelBackendInfo read_model_backend(ModelProvider prov);
 std::string read_model_tp_ar_json(ModelProvider prov, int tp_size);
 std::string format_config_json(const EngineConfig& cfg, std::string_view lmcache_json);
 std::string format_state_json(const EngineRuntimeState& st);
+std::string format_dep_prefill_json(const EngineRuntimeState& st);
 std::string format_metrics_json(const EngineMetrics& m);
 std::string format_profile_json(const EngineProfile& p);
 class ModelSession {

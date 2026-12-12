@@ -11,10 +11,46 @@ if TYPE_CHECKING:
 _Config = dict[str, object]
 _LOOPBACK = "127.0.0.1"
 _RANKS = 4
+_PREFILL_PATH = "/metrics/dep_prefill"
 _TYPE = "type.googleapis.com/envoy.extensions."
 _EXT_PROC = "envoy.filters.http.ext_proc"
 _DESTINATION = "x-gateway-destination-endpoint"
 _HTTP_OPTIONS = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+
+
+def _prefill_plugins() -> list[_Config]:
+    attribute = "PendingPrefillRows"
+    engine = "native-dep"
+    metric = {
+        "attributeKey": attribute,
+        "metricSpec": "sglang_cpp:dep_pending_prefill_rows",
+    }
+    return [
+        {
+            "type": "metrics-data-source",
+            "parameters": {"path": _PREFILL_PATH, "interval": "100ms"},
+        },
+        {
+            "type": "core-metrics-extractor",
+            "parameters": {
+                "defaultEngine": engine,
+                "filterByRank": True,
+                "engineConfigs": [
+                    {"name": engine, "rankLabelName": "dp_rank", "customMetrics": [metric]},
+                ],
+            },
+        },
+        {
+            "type": "endpoint-attribute-scorer",
+            "parameters": {
+                "attributeKey": attribute,
+                "algorithm": {
+                    "type": "linear_lower_is_better",
+                    "normalization": {"fixedRange": {"min": 0, "max": 8192}},
+                },
+            },
+        },
+    ]
 
 
 def _picker(inventory: Path) -> _Config:
@@ -47,11 +83,18 @@ def _picker(inventory: Path) -> _Config:
                 },
             },
             {"type": "active-request-scorer"},
+            *_prefill_plugins(),
             {"type": "max-score-picker"},
         ],
         "dataLayer": {
             "injectDefaults": False,
             "discovery": {"endpoints": {"pluginRef": "file-discovery"}},
+            "sources": [
+                {
+                    "pluginRef": "metrics-data-source",
+                    "extractors": [{"pluginRef": "core-metrics-extractor"}],
+                },
+            ],
         },
         "requestHandler": {
             "parsers": [{"pluginRef": "passthrough-parser"}],
@@ -66,6 +109,7 @@ def _picker(inventory: Path) -> _Config:
                     {"pluginRef": "session-affinity-filter"},
                     {"pluginRef": "concurrency-detector"},
                     {"pluginRef": "active-request-scorer", "weight": 1},
+                    {"pluginRef": "endpoint-attribute-scorer", "weight": 0.13},
                     {"pluginRef": "max-score-picker"},
                 ],
             },
@@ -221,6 +265,7 @@ def _routes() -> list[_Config]:
         _route("control", "GET", "/(?:ready|health|_runtime)"),
         _route("control", "POST", "/_runtime/(?:reload|plug|unplug)"),
         _route("control", "GET", "/(?:metrics|(?:get_)?(?:model|server)_info)/*"),
+        _route("control", "GET", f"{_PREFILL_PATH}/*"),
         _route("control", "GET", "/v1/(?:loads|models(?:/[^/%]+)?|responses/[^/%]+)/*"),
         _route("control", "GET|POST", "/(?:flush_cache|open_session|close_session)/*"),
         _route("control", "POST", "/(?:v1/responses/[^/%]+/cancel|abort_request)/*"),

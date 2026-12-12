@@ -420,14 +420,10 @@ struct DepEngine final : EngineService {
                 ln.end = end, ln.pages = j.lease.pages.data(), ln.page_count = j.lease.pages.size(),
                 w.rows[r] += d;
         }
-        if (!mode.skip_prefill)
-            detail::dep_plan_prefill(rk, r, w,
-                                     detail::dep_prefill_cap({
-                                         dp_ranks,
-                                         opt.dep.max_target_rows,
-                                         mode.any_decode,
-                                         mode.pre_ranks,
-                                     }));
+        if (!mode.skip_prefill) {
+            const int cap = detail::dep_prefill_cap({dp_ranks, b, mode.any_decode, mode.pre_ranks});
+            detail::dep_plan_prefill(rk, r, w, cap, mode.any_decode);
+        }
     }
     void publish_commit(DepRank& rk, DepJob& j, const DepStep& res,
                         std::vector<cache::DepPublishedPage>* wave_new,
@@ -829,11 +825,22 @@ struct DepEngine final : EngineService {
     }
     EngineRuntimeState runtime_state() const override {
         const Lock lk(mu);
-        int n = 0;
-        for (const auto& r : ranks)
-            n += static_cast<int>(
-                std::ranges::count_if(r.lanes, [](const auto& j) { return j && !j->health; }));
-        return {ready_locked(), n, cnt.generation_tokens, detail::dep_exception_message(fail_err)};
+        EngineRuntimeState out{
+            ready_locked(),
+            0,
+            cnt.generation_tokens,
+            detail::dep_exception_message(fail_err),
+        };
+        out.dep_rank_count = static_cast<int>(ranks.size());
+        for (Sz r = 0; r < ranks.size(); ++r)
+            for (const auto& j : ranks[r].lanes) {
+                if (!j || j->health)
+                    continue;
+                ++out.running_requests;
+                if (j->pos < j->pend && !j->cancelled && !j->aborted())
+                    out.dep_pending_prefill_rows[r] += j->pend - j->pos;
+            }
+        return out;
     }
     std::string lmcache_config_json() const override {
         std::shared_ptr<DepLmcache> lm;

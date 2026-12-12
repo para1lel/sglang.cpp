@@ -3,7 +3,6 @@
 #include <array>
 #include <chrono>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 namespace sglang::engine::detail {
 namespace {
@@ -191,24 +190,50 @@ int dep_prefill_cap(PrefillCapArgs args) noexcept {
     return std::min(args.max_target_rows,
                     args.any_decode ? kCaps[static_cast<std::size_t>(idx)] : 8192);
 }
-void dep_plan_prefill(const DepRank& rk, int r, DepWave& w, int pre_cap) {
+void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode) {
     if (w.rows[r] >= pre_cap)
         return;
-    std::array<const DepJob*, kMaxDepLanes> pre{};
-    auto* e = pre.begin();
-    for (const auto& j : rk.lanes)
-        if (j && j->has_room() && j->pos < j->pend)
-            *e++ = j.get();
-    std::sort(pre.begin(), e, [pre_cap](const DepJob* x, const DepJob* y) {
-        const auto key = [pre_cap](const DepJob* j) {
-            const int rem = j->pend - j->pos;
-            return std::tuple{rem > pre_cap, rem <= pre_cap ? rem : 0, j->seq};
-        };
-        return key(x) < key(y);
-    });
-    for (const auto* it = pre.cbegin(); it != e && w.rows[r] < pre_cap; ++it)
+    constexpr int kBypassLimit = 8192;
+    const bool mixed = any_decode && w.rank_count == kDepRanks;
+    const auto shorter = [](const DepJob* a, const DepJob* b) {
+        return std::pair{a->pend - a->pos, a->seq} < std::pair{b->pend - b->pos, b->seq};
+    };
+    std::array<const DepJob*, kMaxDepLanes> short_jobs{};
+    auto* end = short_jobs.begin();
+    const DepJob* oldest = nullptr;
+    const DepJob* preferred = nullptr;
+    for (const auto& j : rk.lanes) {
+        if (!j || j->pos >= j->pend || !j->has_room())
+            continue;
+        const int remaining = j->pend - j->pos;
+        if (remaining <= pre_cap) {
+            *end++ = j.get();
+            continue;
+        }
+        if (oldest == nullptr || j->seq < oldest->seq)
+            oldest = j.get();
+        if (mixed && remaining <= kBypassLimit &&
+            (preferred == nullptr || shorter(j.get(), preferred)))
+            preferred = j.get();
+    }
+    auto& bypass = rk.prefill_bypass;
+    if (oldest == nullptr || oldest->seq != bypass.seq)
+        bypass = {};
+    std::sort(short_jobs.begin(), end, shorter);
+    for (const auto* it = short_jobs.cbegin(); it != end && w.rows[r] < pre_cap; ++it)
         w.add(r, **it, SGLANG_MODEL_DEP_PHASE_PREFILL,
               std::min((*it)->pend, (*it)->pos + pre_cap - w.rows[r]));
+    const int residual = pre_cap - w.rows[r];
+    if (oldest == nullptr || residual == 0)
+        return;
+    const DepJob* chosen = oldest;
+    if (preferred != nullptr && preferred != oldest && bypass.rows + residual <= kBypassLimit) {
+        chosen = preferred;
+        bypass = {oldest->seq, bypass.rows + residual};
+    } else {
+        bypass = {};
+    }
+    w.add(r, *chosen, SGLANG_MODEL_DEP_PHASE_PREFILL, chosen->pos + residual);
 }
 DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept {
     DepJob* y = nullptr;

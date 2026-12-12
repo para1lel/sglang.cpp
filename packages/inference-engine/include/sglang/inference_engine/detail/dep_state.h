@@ -71,6 +71,10 @@ struct DepJob {
 };
 using DepTicket = std::vector<std::shared_ptr<DepJob>>;
 struct DepRank {
+    struct PrefillBypass {
+        std::uint64_t seq = 0;
+        int rows = 0;
+    };
     static constexpr int kPart = SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 / SGLANG_MODEL_DEP_CAPTURES_V2;
     static constexpr int kRoots = SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 + kPart;
     explicit DepRank(int cap = 0);
@@ -92,6 +96,7 @@ struct DepRank {
     std::array<bool, kRoots> rpend{};
     DepRankMetrics cnt{};
     EngineService::Clock::time_point last_gen;
+    PrefillBypass prefill_bypass;
     int health_waiters = 0;
     int next = 0;
 };
@@ -119,7 +124,7 @@ struct PrefillCapArgs {
     int pre_ranks;
 };
 int dep_prefill_cap(PrefillCapArgs args) noexcept;
-void dep_plan_prefill(const DepRank& rk, int r, DepWave& w, int pre_cap);
+void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode);
 DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept;
 std::pair<int, int> dep_planned_prefill_stats(const DepWave& w) noexcept;
 int dep_next_decode_debt(DebtInput d) noexcept;

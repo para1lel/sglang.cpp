@@ -110,7 +110,7 @@ CUDA_VISIBLE_DEVICES="${GPU_UUIDS:?set four B200 UUIDs}" \
     ./build/deepseek-v41/install/bin/runtime.json --topology dep4
 ```
 
-Wait for `server_ready=http://127.0.0.1:17384`. Use this Envoy URL for AgentX. Keep the next seven loopback ports private. One `sglang-server` process serves ranks 0–3 on ports 17385–17388. The picker uses ports 17389–17391 for gRPC, health, and metrics. Reuse the same `x-correlation-id` header value across turns for session affinity. The picker uses active request counts to select among eligible ranks.
+Wait for `server_ready=http://127.0.0.1:17384`. Use this Envoy URL for AgentX. Keep the next seven loopback ports private. One `sglang-server` process serves ranks 0–3 on ports 17385–17388. The picker uses ports 17389–17391 for gRPC, health, and metrics. Reuse the same `x-correlation-id` header value across turns for session affinity. For new sessions, the picker weighs each eligible rank’s active request count and remaining admitted prefill rows.
 
 Starting `sglang-server` directly bypasses the gateway. Each DEP4 port selects one rank, starting with rank 0 at `--port`. Direct serving can run without Python with `--lmcache-disable`. The [native DEP4 gateway launcher](docs/deepseek-v41-agentx.md#native-dep4-gateway) still requires Python.
 

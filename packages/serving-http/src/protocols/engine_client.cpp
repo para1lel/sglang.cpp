@@ -787,6 +787,25 @@ BatchRuntimeState EngineClient::runtime_state() const {
     };
 }
 
+DepPrefillRows EngineClient::dep_prefill_rows() const {
+    const auto root = json::parse(query_json("dep_prefill"));
+    const auto* ranks = root.array();
+    DepPrefillRows out;
+    if (ranks == nullptr || ranks->size() > out.rows.size())
+        throw std::runtime_error("Invalid engine DEP prefill snapshot");
+    if (ranks->empty() && cfg_.dp_size == 1)
+        return out;
+    if (ranks->size() != static_cast<Sz>(cfg_.dp_size))
+        throw std::runtime_error("Unexpected engine DEP prefill rank count");
+    for (const auto& rank : *ranks) {
+        const auto rows = rank.unsigned_integer();
+        if (!rows)
+            throw std::runtime_error("Invalid engine DEP prefill row count");
+        out.rows[out.rank_count++] = *rows;
+    }
+    return out;
+}
+
 BatchMetrics EngineClient::metrics() const {
     const auto raw = query_json("metrics");
     const auto root = json::parse(raw);

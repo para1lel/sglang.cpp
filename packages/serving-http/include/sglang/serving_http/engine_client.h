@@ -48,6 +48,7 @@ class EngineClient {
     const SchedulerConfig& config() const noexcept;
     bool uses_mtp() const noexcept;
     BatchRuntimeState runtime_state() const;
+    DepPrefillRows dep_prefill_rows() const;
     BatchMetrics metrics() const;
     bool reset_prefix_cache();
     bool start_profile(std::string_view name, std::size_t iterations);

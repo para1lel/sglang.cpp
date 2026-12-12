@@ -62,6 +62,17 @@ def _snapshot(client: ApiClient) -> Counters:
     return {key: [values[rank] for rank in RANKS] for key, values in metrics.items()}
 
 
+def _expect_decode_only(gateway: Gateway) -> None:
+    metric = "sglang_cpp:dep_pending_prefill_rows"
+    expected = [f'{metric}{{dp_rank="{rank}"}} 0' for rank in RANKS]
+    for client in (gateway.client, *gateway.backends):
+        response = client.request("GET", "/metrics/dep_prefill")
+        assert response.status == HTTP_OK, response.body
+        lines = response.body.splitlines()
+        assert f"# TYPE {metric} gauge" in lines
+        assert sorted(line for line in lines if not line.startswith("#")) == expected
+
+
 def _delta(before: Counters, after: Counters, metric: str) -> list[int]:
     return [after[metric][rank] - before[metric][rank] for rank in RANKS]
 
@@ -229,5 +240,6 @@ def test_gateway_inflight_placement_affinity_and_disconnect(gateway: Gateway) ->
             )
             assert reply["usage"]["completion_tokens"] == 1
             _expect_routed(active, _snapshot(client), rank)
+        _expect_decode_only(gateway)
         assert _snapshot(client)["active"] == [1] * len(RANKS)
     _expect_cancelled(client, before, set(RANKS))

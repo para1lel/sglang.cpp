@@ -9,9 +9,8 @@
 namespace sglang::kvcache_lmcache {
 namespace {
 constexpr uint32_t kMagic = 0x34434C53U;
-constexpr uint16_t kVersion = 1U;
+constexpr uint16_t kVersion = 2U;
 constexpr size_t kHeaderSize = 16;
-constexpr uint32_t kMaxPayloadBytes = 16U * 1024U * 1024U;
 constexpr uint16_t kOpHello = 1U;
 constexpr uint16_t kOpStorePrepare = 2U;
 constexpr uint16_t kOpStoreCommit = 3U;
@@ -63,14 +62,16 @@ bool read_u64(const uint8_t* data, size_t size, size_t& off, uint64_t& out) {
     return true;
 }
 
-bool send_all(int fd, const uint8_t* data, size_t size, std::string& err) {
+bool send_all(int fd, const uint8_t* data, size_t size, std::string& err, bool& timed_out) {
     size_t sent = 0;
     while (sent < size) {
         const ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            err = std::string("AF_UNIX send failed: ") + std::strerror(errno);
+            const int code = errno;
+            timed_out = code == EAGAIN || code == EWOULDBLOCK;
+            err = std::string("AF_UNIX send failed: ") + std::strerror(code);
             return false;
         }
         if (n == 0) {
@@ -82,14 +83,16 @@ bool send_all(int fd, const uint8_t* data, size_t size, std::string& err) {
     return true;
 }
 
-bool recv_all(int fd, uint8_t* data, size_t size, std::string& err) {
+bool recv_all(int fd, uint8_t* data, size_t size, std::string& err, bool& timed_out) {
     size_t got = 0;
     while (got < size) {
         const ssize_t n = ::recv(fd, data + got, size - got, 0);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            err = std::string("AF_UNIX recv failed: ") + std::strerror(errno);
+            const int code = errno;
+            timed_out = code == EAGAIN || code == EWOULDBLOCK;
+            err = std::string("AF_UNIX recv failed: ") + std::strerror(code);
             return false;
         }
         if (n == 0) {
@@ -99,56 +102,6 @@ bool recv_all(int fd, uint8_t* data, size_t size, std::string& err) {
         got += static_cast<size_t>(n);
     }
     return true;
-}
-
-struct RpcReq {
-    int fd = -1;
-    uint16_t op = 0;
-    const uint8_t* data = nullptr;
-    size_t size = 0;
-};
-
-bool rpc_call(const RpcReq& call, uint32_t& status_out, std::vector<uint8_t>& resp,
-              std::string& err) {
-    if (call.fd < 0) {
-        err = "AF_UNIX client is not connected";
-        return false;
-    }
-    if (call.size > kMaxPayloadBytes) {
-        err = "RPC request payload exceeds maximum limit";
-        return false;
-    }
-    std::vector<uint8_t> hdr;
-    hdr.reserve(kHeaderSize);
-    append_u32(hdr, kMagic);
-    append_u16(hdr, kVersion);
-    append_u16(hdr, call.op);
-    append_u32(hdr, kStatusOk);
-    append_u32(hdr, static_cast<uint32_t>(call.size));
-    if (!send_all(call.fd, hdr.data(), hdr.size(), err))
-        return false;
-    if (call.size > 0 && !send_all(call.fd, call.data, call.size, err))
-        return false;
-    uint8_t rhdr[kHeaderSize]{};
-    if (!recv_all(call.fd, rhdr, kHeaderSize, err))
-        return false;
-    size_t off = 0;
-    uint32_t magic = 0;
-    uint16_t ver = 0;
-    uint16_t rop = 0;
-    uint32_t len = 0;
-    if (!read_u32(rhdr, kHeaderSize, off, magic) || !read_u16(rhdr, kHeaderSize, off, ver) ||
-        !read_u16(rhdr, kHeaderSize, off, rop) || !read_u32(rhdr, kHeaderSize, off, status_out) ||
-        !read_u32(rhdr, kHeaderSize, off, len)) {
-        err = "Malformed RPC response header";
-        return false;
-    }
-    if (magic != kMagic || ver != kVersion || rop != call.op || len > kMaxPayloadBytes) {
-        err = "Protocol mismatch in RPC response header";
-        return false;
-    }
-    resp.resize(len);
-    return len == 0 || recv_all(call.fd, resp.data(), len, err);
 }
 
 std::string resp_error_text(const std::vector<uint8_t>& resp, uint32_t status) {
@@ -189,19 +142,22 @@ UnixClient::~UnixClient() {
     close();
 }
 
-UnixClient::UnixClient(UnixClient&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {
+UnixClient::UnixClient(UnixClient&& other) noexcept
+    : fd_(std::exchange(other.fd_, -1)), timed_out_(other.timed_out_) {
 }
 
 UnixClient& UnixClient::operator=(UnixClient&& other) noexcept {
     if (this != &other) {
         close();
         fd_ = std::exchange(other.fd_, -1);
+        timed_out_ = other.timed_out_;
     }
     return *this;
 }
 
 bool UnixClient::connect(const std::string& socket_path, uint32_t timeout_ms, std::string& err) {
     close();
+    timed_out_ = false;
     if (socket_path.empty() || socket_path.size() >= sizeof(sockaddr_un{}.sun_path)) {
         err = "AF_UNIX socket path is empty or too long";
         return false;
@@ -214,8 +170,12 @@ bool UnixClient::connect(const std::string& socket_path, uint32_t timeout_ms, st
     timeval tv{};
     tv.tv_sec = static_cast<time_t>(timeout_ms / 1000U);
     tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000U) * 1000U);
-    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        err = std::string("AF_UNIX timeout setup failed: ") + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, socket_path.data(), socket_path.size());
@@ -224,7 +184,9 @@ bool UnixClient::connect(const std::string& socket_path, uint32_t timeout_ms, st
             break;
         if (errno == EINTR)
             continue;
-        err = std::string("connect(") + socket_path + ") failed: " + std::strerror(errno);
+        const int code = errno;
+        timed_out_ = code == EAGAIN || code == EWOULDBLOCK;
+        err = std::string("connect(") + socket_path + ") failed: " + std::strerror(code);
         ::close(fd);
         return false;
     }
@@ -243,36 +205,81 @@ bool UnixClient::connected() const noexcept {
     return fd_ >= 0;
 }
 
-bool UnixClient::hello(HelloInfo& out, std::string& err) {
-    uint32_t status = 0;
-    std::vector<uint8_t> resp;
-    if (!rpc_call({fd_, kOpHello, nullptr, 0}, status, resp, err))
-        return close(), false;
-    if (status != kStatusOk) {
-        err = resp_error_text(resp, status);
-        return false;
+bool UnixClient::timed_out() const noexcept {
+    return timed_out_;
+}
+
+int32_t UnixClient::call(uint16_t op, const std::vector<uint8_t>& req, std::vector<uint8_t>& resp,
+                         std::string& err) {
+    timed_out_ = false;
+    if (fd_ < 0) {
+        err = "AF_UNIX client is not connected";
+        return SGLANG_KVCACHE_ERROR;
+    }
+    std::vector<uint8_t> hdr;
+    hdr.reserve(kHeaderSize);
+    append_u32(hdr, kMagic);
+    append_u16(hdr, kVersion);
+    append_u16(hdr, op);
+    append_u32(hdr, kStatusOk);
+    append_u32(hdr, static_cast<uint32_t>(req.size()));
+    uint8_t rhdr[kHeaderSize]{};
+    if (!send_all(fd_, hdr.data(), hdr.size(), err, timed_out_) ||
+        !send_all(fd_, req.data(), req.size(), err, timed_out_) ||
+        !recv_all(fd_, rhdr, kHeaderSize, err, timed_out_)) {
+        close();
+        return timed_out_ ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
     }
     size_t off = 0;
+    uint32_t magic = 0;
+    uint16_t ver = 0;
+    uint16_t rop = 0;
+    uint32_t status = 0;
+    uint32_t len = 0;
+    if (!read_u32(rhdr, kHeaderSize, off, magic) || !read_u16(rhdr, kHeaderSize, off, ver) ||
+        !read_u16(rhdr, kHeaderSize, off, rop) || !read_u32(rhdr, kHeaderSize, off, status) ||
+        !read_u32(rhdr, kHeaderSize, off, len) || magic != kMagic || ver != kVersion || rop != op ||
+        len > kProtoMaxPayloadBytes) {
+        err = "Protocol mismatch in RPC response header";
+        close();
+        return SGLANG_KVCACHE_ERROR;
+    }
+    resp.resize(len);
+    if (!recv_all(fd_, resp.data(), resp.size(), err, timed_out_)) {
+        close();
+        return timed_out_ ? SGLANG_KVCACHE_TIMEOUT : SGLANG_KVCACHE_ERROR;
+    }
+    if (status != kStatusOk) {
+        err = resp_error_text(resp, status);
+        timed_out_ = status == SGLANG_KVCACHE_TIMEOUT;
+        close();
+    }
+    return static_cast<int32_t>(status);
+}
+
+bool UnixClient::hello(HelloInfo& out, std::string& err) {
+    std::vector<uint8_t> resp;
+    if (call(kOpHello, {}, resp, err) != SGLANG_KVCACHE_OK)
+        return false;
+    size_t off = 0;
     uint32_t shm_len = 0;
-    uint32_t dir_len = 0;
     if (!read_u64(resp.data(), resp.size(), off, out.pool_size) ||
         !read_u32(resp.data(), resp.size(), off, out.align_bytes) ||
-        !read_u32(resp.data(), resp.size(), off, shm_len) || off + shm_len > resp.size()) {
+        !read_u32(resp.data(), resp.size(), off, shm_len) || shm_len == 0 ||
+        off + shm_len != resp.size()) {
         err = "Malformed OP_HELLO response";
-        return false;
+        return close(), false;
     }
     out.shm_name.assign(reinterpret_cast<const char*>(resp.data() + off), shm_len);
-    off += shm_len;
-    if (!read_u32(resp.data(), resp.size(), off, dir_len) || off + dir_len != resp.size()) {
-        err = "Malformed disk_dir in OP_HELLO response";
-        return false;
-    }
-    out.disk_dir.assign(reinterpret_cast<const char*>(resp.data() + off), dir_len);
     return true;
 }
 
 bool UnixClient::store_prepare(uint32_t page_bytes, const SglangKvKeyV1* keys, uint32_t count,
                                StorePrepareReply& out, std::string& err) {
+    if (count > kProtoMaxPages) {
+        err = "Store request exceeds maximum number of pages";
+        return false;
+    }
     std::vector<uint8_t> req;
     req.reserve(8U + (static_cast<size_t>(count) * SGLANG_KVCACHE_KEY_BYTES));
     append_u32(req, page_bytes);
@@ -283,15 +290,12 @@ bool UnixClient::store_prepare(uint32_t page_bytes, const SglangKvKeyV1* keys, u
         req.resize(pos + bytes);
         std::memcpy(req.data() + pos, keys, bytes);
     }
-    uint32_t status = 0;
     std::vector<uint8_t> resp;
-    if (!rpc_call({fd_, kOpStorePrepare, req.data(), req.size()}, status, resp, err))
-        return close(), false;
-    if (status != kStatusOk) {
-        err = resp_error_text(resp, status);
+    if (call(kOpStorePrepare, req, resp, err) != SGLANG_KVCACHE_OK)
         return false;
-    }
-    return parse_slots(resp, out.txn_id, out.slots, err);
+    if (!parse_slots(resp, out.txn_id, out.slots, err))
+        return close(), false;
+    return true;
 }
 
 bool UnixClient::store_commit(uint64_t txn_id, bool ok, uint32_t& committed_out, std::string& err) {
@@ -299,18 +303,13 @@ bool UnixClient::store_commit(uint64_t txn_id, bool ok, uint32_t& committed_out,
     req.reserve(12);
     append_u64(req, txn_id);
     append_u32(req, ok ? 1U : 0U);
-    uint32_t status = 0;
     std::vector<uint8_t> resp;
-    if (!rpc_call({fd_, kOpStoreCommit, req.data(), req.size()}, status, resp, err))
-        return close(), false;
-    if (status != kStatusOk) {
-        err = resp_error_text(resp, status);
+    if (call(kOpStoreCommit, req, resp, err) != SGLANG_KVCACHE_OK)
         return false;
-    }
     size_t off = 0;
     if (!read_u32(resp.data(), resp.size(), off, committed_out) || off != resp.size()) {
         err = "Malformed OP_STORE_COMMIT response";
-        return false;
+        return close(), false;
     }
     return true;
 }
@@ -318,6 +317,11 @@ bool UnixClient::store_commit(uint64_t txn_id, bool ok, uint32_t& committed_out,
 bool UnixClient::load_prepare(uint32_t page_bytes, uint32_t timeout_ms, const SglangKvKeyV1* keys,
                               uint32_t count, LoadPrepareReply& out, int32_t& status_out,
                               std::string& err) {
+    if (count > kProtoMaxPages) {
+        err = "Load request exceeds maximum number of pages";
+        status_out = SGLANG_KVCACHE_INVALID;
+        return false;
+    }
     std::vector<uint8_t> req;
     req.reserve(12U + (static_cast<size_t>(count) * SGLANG_KVCACHE_KEY_BYTES));
     append_u32(req, page_bytes);
@@ -329,49 +333,36 @@ bool UnixClient::load_prepare(uint32_t page_bytes, uint32_t timeout_ms, const Sg
         req.resize(pos + bytes);
         std::memcpy(req.data() + pos, keys, bytes);
     }
-    uint32_t status = 0;
     std::vector<uint8_t> resp;
-    if (!rpc_call({fd_, kOpLoadPrepare, req.data(), req.size()}, status, resp, err)) {
+    status_out = call(kOpLoadPrepare, req, resp, err);
+    if (status_out != SGLANG_KVCACHE_OK)
+        return false;
+    if (!parse_slots(resp, out.txn_id, out.slots, err)) {
         status_out = SGLANG_KVCACHE_ERROR;
         return close(), false;
     }
-    status_out = static_cast<int32_t>(status);
-    if (status != kStatusOk) {
-        err = resp_error_text(resp, status);
-        return false;
-    }
-    return parse_slots(resp, out.txn_id, out.slots, err);
+    return true;
 }
 
 bool UnixClient::load_commit(uint64_t txn_id, uint32_t& released_out, std::string& err) {
     std::vector<uint8_t> req;
     req.reserve(8);
     append_u64(req, txn_id);
-    uint32_t status = 0;
     std::vector<uint8_t> resp;
-    if (!rpc_call({fd_, kOpLoadCommit, req.data(), req.size()}, status, resp, err))
-        return close(), false;
-    if (status != kStatusOk) {
-        err = resp_error_text(resp, status);
+    if (call(kOpLoadCommit, req, resp, err) != SGLANG_KVCACHE_OK)
         return false;
-    }
     size_t off = 0;
     if (!read_u32(resp.data(), resp.size(), off, released_out) || off != resp.size()) {
         err = "Malformed OP_LOAD_COMMIT response";
-        return false;
+        return close(), false;
     }
     return true;
 }
 
 bool UnixClient::clear(uint64_t& new_salt_gen_out, std::string& err) {
-    uint32_t status = 0;
     std::vector<uint8_t> resp;
-    if (!rpc_call({fd_, kOpClear, nullptr, 0}, status, resp, err))
-        return close(), false;
-    if (status != kStatusOk) {
-        err = resp_error_text(resp, status);
+    if (call(kOpClear, {}, resp, err) != SGLANG_KVCACHE_OK)
         return false;
-    }
     size_t off = 0;
     if (!read_u64(resp.data(), resp.size(), off, new_salt_gen_out) || off != resp.size()) {
         err = "Malformed OP_CLEAR response";
@@ -381,16 +372,9 @@ bool UnixClient::clear(uint64_t& new_salt_gen_out, std::string& err) {
 }
 
 std::optional<std::string> UnixClient::stats_json(std::string& err) {
-    uint32_t status = 0;
     std::vector<uint8_t> resp;
-    if (!rpc_call({fd_, kOpStats, nullptr, 0}, status, resp, err)) {
-        close();
+    if (call(kOpStats, {}, resp, err) != SGLANG_KVCACHE_OK)
         return std::nullopt;
-    }
-    if (status != kStatusOk) {
-        err = resp_error_text(resp, status);
-        return std::nullopt;
-    }
     return std::string(reinterpret_cast<const char*>(resp.data()), resp.size());
 }
 }

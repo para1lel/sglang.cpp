@@ -2,35 +2,41 @@
 #include "sglang/json.h"
 #include "sglang/kvcache_lmcache/protocol.h"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
-#include <iterator>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <random>
 #include <sstream>
+#include <stdexcept>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 namespace sglang::kvcache_lmcache {
 namespace {
 namespace fs = std::filesystem;
 constexpr double kGiB = 1073741824.0;
-constexpr const char* kPrefix = "sglang-lmcache-";
+constexpr const char* kSessionRoot = "/tmp";
+constexpr std::string_view kPrefix = "sglang-lmcache-";
 constexpr const char* kBridgeFile = "sglang_lmcache_v059.py";
 constexpr uint32_t kStopTimeoutMs = 5000;
 constexpr uint32_t kPollIntervalMs = 25;
@@ -38,18 +44,26 @@ constexpr uint32_t kPollIntervalMs = 25;
 using PrctlFn = int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long);
 using CloseRangeFn = int (*)(unsigned int, unsigned int, unsigned int);
 
-struct SessionPaths {
-    std::string session_dir;
-    std::string data_dir;
-    std::string shm_name;
-    std::FILE* lock_fp = nullptr;
+struct ScopedFd {
+    explicit ScopedFd(int fd) noexcept : value(fd) {
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&&) = delete;
+    ScopedFd& operator=(ScopedFd&&) = delete;
+    ~ScopedFd() {
+        if (value >= 0)
+            (void)::close(value);
+    }
+    int value;
 };
 
 struct WaitTarget {
     pid_t pid = -1;
-    std::string socket_path;
-    std::string log_path;
-    uint32_t timeout_ms = 0;
+    std::reference_wrapper<const std::string> socket_path;
+    std::reference_wrapper<const std::string> log_path;
+    uint32_t timeout_ms;
+    uint64_t capacity_bytes;
 };
 
 std::string random_hex(size_t num_bytes) {
@@ -76,93 +90,140 @@ std::string random_hex(size_t num_bytes) {
 }
 
 std::string format_gb(uint64_t bytes) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(4) << (static_cast<double>(bytes) / kGiB);
-    return oss.str();
+    std::array<char, 48> text{};
+    const auto [ptr, ec] =
+        std::to_chars(text.data(), text.data() + text.size(), static_cast<double>(bytes) / kGiB,
+                      std::chars_format::general, std::numeric_limits<double>::max_digits10);
+    if (ec != std::errc{})
+        throw std::runtime_error("Cannot encode LMCache DRAM capacity");
+    return {text.data(), ptr};
 }
 
-bool parse_session_pid(std::string_view name, pid_t& pid_out) {
-    const std::string_view pfx(kPrefix);
-    if (!name.starts_with(pfx))
-        return false;
-    const std::string_view rest = name.substr(pfx.size());
-    const size_t dash = rest.find('-');
-    if (dash == std::string_view::npos || dash == 0)
-        return false;
-    const std::string_view num = rest.substr(0, dash);
-    int64_t val = 0;
-    const auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), val);
-    if (ec != std::errc{} || ptr != num.data() + num.size() || val <= 1)
-        return false;
-    pid_out = static_cast<pid_t>(val);
-    return true;
+std::string pool_name(std::string_view session_name) {
+    std::string name = "lmcache_l1_pool_";
+    name += session_name;
+    std::replace(name.begin(), name.end(), '-', '_');
+    return name;
 }
 
-void sweep_dead_sessions(const fs::path& root) {
-    std::error_code ec;
-    if (!fs::is_directory(root, ec))
+bool dead_session_owner(std::string_view name) {
+    if (!name.starts_with(kPrefix))
+        return false;
+    name.remove_prefix(kPrefix.size());
+    const auto dash = name.find('-');
+    if (dash == std::string_view::npos || name.size() - dash != 13 ||
+        name.find_first_not_of("0123456789abcdef", dash + 1) != std::string_view::npos)
+        return false;
+    const auto digits = name.substr(0, dash);
+    pid_t pid = 0;
+    const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), pid);
+    return ec == std::errc{} && ptr == digits.data() + digits.size() && pid > 1 &&
+           ::kill(pid, 0) == -1 && errno == ESRCH;
+}
+
+bool private_file(const struct stat& info) noexcept {
+    return S_ISREG(info.st_mode) && info.st_uid == ::geteuid() && info.st_nlink == 1 &&
+           (info.st_mode & 0777) == 0600;
+}
+
+void unlink_pool(const std::string& posix_name, dev_t device, ino_t inode) noexcept {
+    if (inode == 0)
         return;
-    for (const auto& entry : fs::directory_iterator(root, ec)) {
-        if (!entry.is_directory(ec))
-            continue;
-        const std::string name = entry.path().filename().string();
-        pid_t owner_pid = -1;
-        if (!parse_session_pid(name, owner_pid))
-            continue;
-        if (::kill(owner_pid, 0) == 0 || errno != ESRCH)
-            continue;
-        const fs::path lock_path = entry.path() / "pid.lock";
-        if (FILE* fp = std::fopen(lock_path.c_str(), "r+be"); fp != nullptr) {
-            const bool locked = (::flock(::fileno(fp), LOCK_EX | LOCK_NB) == 0);
-            (void)std::fclose(fp);
-            if (!locked)
-                continue;
-        }
-        std::string shm_tag = name;
-        std::replace(shm_tag.begin(), shm_tag.end(), '-', '_');
-        (void)::shm_unlink(("/" + shm_tag).c_str());
-        fs::remove_all(entry.path(), ec);
+    const ScopedFd fd(::shm_open(posix_name.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0));
+    struct stat info{};
+    if (fd.value >= 0 && ::fstat(fd.value, &info) == 0 && private_file(info) &&
+        info.st_dev == device && info.st_ino == inode)
+        (void)::shm_unlink(posix_name.c_str());
+}
+
+void unlink_socket(const std::string& path, dev_t device, ino_t inode) noexcept {
+    struct stat info{};
+    if (inode != 0 && ::lstat(path.c_str(), &info) == 0 && S_ISSOCK(info.st_mode) &&
+        info.st_uid == ::geteuid() && info.st_dev == device && info.st_ino == inode)
+        (void)::unlink(path.c_str());
+}
+
+void remove_controls(const std::string& dir, int lock_fd, bool had_socket) noexcept {
+    if (lock_fd < 0) {
+        (void)::rmdir(dir.c_str());
+        return;
+    }
+    const ScopedFd fd(
+        std::invoke(::open, dir.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY));
+    struct stat lock{};
+    struct stat file{};
+    if (fd.value < 0 || ::fstat(lock_fd, &lock) != 0 ||
+        ::fstatat(fd.value, "pid.lock", &file, AT_SYMLINK_NOFOLLOW) != 0 ||
+        file.st_dev != lock.st_dev || file.st_ino != lock.st_ino)
+        return;
+    if (!had_socket && ::fstatat(fd.value, "ctrl.sock", &file, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISSOCK(file.st_mode) && file.st_uid == ::geteuid())
+        (void)::unlinkat(fd.value, "ctrl.sock", 0);
+    (void)::unlinkat(fd.value, "lmcache.log", 0);
+    (void)::unlinkat(fd.value, "pid.lock", 0);
+    (void)::rmdir(dir.c_str());
+}
+
+void sweep_session(const fs::path& path, const std::string& name,
+                   const std::string& socket_override) {
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() ||
+        (info.st_mode & 0777) != 0700)
+        return;
+    const ScopedFd lock(std::invoke(::open, (path / "pid.lock").c_str(),
+                                    O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    if (lock.value < 0 || ::fstat(lock.value, &info) != 0 || !private_file(info) ||
+        ::flock(lock.value, LOCK_EX | LOCK_NB) != 0)
+        return;
+    std::array<char, 512> contents{};
+    const auto bytes = ::read(lock.value, contents.data(), contents.size());
+    if (bytes <= 0)
+        return;
+    std::istringstream marker(std::string(contents.data(), static_cast<size_t>(bytes)));
+    std::string tag;
+    if (!(marker >> tag) || tag != name)
+        return;
+    dev_t shm_dev = 0;
+    ino_t shm_ino = 0;
+    dev_t sock_dev = 0;
+    ino_t sock_ino = 0;
+    if (marker >> shm_dev >> shm_ino >> sock_dev >> sock_ino) {
+        unlink_pool("/" + pool_name(name), shm_dev, shm_ino);
+        unlink_socket((path / "ctrl.sock").string(), sock_dev, sock_ino);
+        std::string original_path;
+        if (!socket_override.empty() && std::getline(marker >> std::ws, original_path) &&
+            original_path == socket_override)
+            unlink_socket(socket_override, sock_dev, sock_ino);
+    }
+    remove_controls(path.string(), lock.value, sock_ino != 0);
+}
+
+void sweep_dead_sessions(const std::string& socket_override) {
+    struct stat root{};
+    if (::lstat(kSessionRoot, &root) != 0 || !S_ISDIR(root.st_mode) || root.st_uid != 0 ||
+        (root.st_mode & S_ISVTX) == 0)
+        throw std::runtime_error("LMCache requires a root-owned sticky /tmp directory");
+    for (const auto& entry : fs::directory_iterator(kSessionRoot)) {
+        const auto name = entry.path().filename().string();
+        if (dead_session_owner(name))
+            sweep_session(entry.path(), name, socket_override);
     }
 }
 
 std::string resolve_tools_dir() {
-    std::vector<fs::path> candidates;
     Dl_info dl_info{};
-    if (::dladdr(reinterpret_cast<const void*>(&resolve_tools_dir), &dl_info) != 0 &&
-        dl_info.dli_fname != nullptr) {
-        const fs::path so_dir = fs::path(dl_info.dli_fname).parent_path();
-        candidates.push_back(so_dir);
-        candidates.push_back(so_dir / "tools");
-        candidates.push_back(so_dir / "../packages/kvcache-lmcache");
-        candidates.push_back(so_dir / "../share/sglang/kvcache-lmcache");
-        candidates.push_back(so_dir / "../../../packages/kvcache-lmcache/tools");
-    }
-    std::error_code ec;
-    const fs::path cwd = fs::current_path(ec);
-    if (!ec)
-        candidates.push_back(cwd / "packages/kvcache-lmcache/tools");
-    for (const auto& dir : candidates) {
-        if (fs::is_regular_file(dir / kBridgeFile, ec))
-            return fs::weakly_canonical(dir, ec).string();
-    }
-    return {};
+    if (::dladdr(reinterpret_cast<const void*>(&resolve_tools_dir), &dl_info) == 0 ||
+        dl_info.dli_fname == nullptr)
+        throw std::runtime_error("Cannot locate LMCache plugin");
+    const auto dir = fs::canonical(dl_info.dli_fname).parent_path();
+    if (!fs::is_regular_file(dir / kBridgeFile) || dir.native().find(':') != std::string::npos)
+        throw std::runtime_error("Cannot load sglang_lmcache_v059.py beside the LMCache plugin");
+    return dir.string();
 }
 
-std::string build_l2_adapter_json(const std::string& data_dir, uint64_t disk_cap_bytes) {
-    std::string out = R"({"type":"fs_native","base_path":)";
-    json::append_quoted(out, data_dir);
-    out += R"(,"use_odirect":true,"num_workers":4,"num_read_workers":64,"max_capacity_gb":)";
-    out += format_gb(disk_cap_bytes);
-    out += R"(,"eviction":{"eviction_policy":"LRU"}})";
-    return out;
-}
-
-std::string build_server_module_json(const std::string& socket_path, const std::string& data_dir,
-                                     uint32_t page_bytes) {
+std::string build_server_module_json(const std::string& socket_path, uint32_t page_bytes) {
     std::string out = R"({"module_path":"sglang_lmcache_v059","config":{"socket_path":)";
     json::append_quoted(out, socket_path);
-    out += R"(,"disk_dir":)";
-    json::append_quoted(out, data_dir);
     out += R"(,"model_name":"deepseek-v41","page_bytes":)";
     out += std::to_string(page_bytes);
     out += "}}";
@@ -171,31 +232,26 @@ std::string build_server_module_json(const std::string& socket_path, const std::
 
 std::vector<std::string> build_child_env(const std::string& tools_dir, const std::string& api_key) {
     std::vector<std::string> env;
-    std::string old_pypath;
     if (environ != nullptr) {
         for (const char* const* p = environ; *p != nullptr; ++p) {
             const std::string_view item(*p);
-            if (item.starts_with("CUDA_VISIBLE_DEVICES=") || item.starts_with("LMCACHE_API_KEY="))
+            if (item.starts_with("CUDA_VISIBLE_DEVICES=") || item.starts_with("LMCACHE_API_KEY=") ||
+                item.starts_with("PYTHONPATH=") || item.starts_with("PYTHONHOME="))
                 continue;
-            if (item.starts_with("PYTHONPATH=")) {
-                old_pypath = std::string(item.substr(11));
-                continue;
-            }
             env.emplace_back(item);
         }
     }
     env.emplace_back("CUDA_VISIBLE_DEVICES=");
     env.emplace_back("LMCACHE_API_KEY=" + api_key);
-    env.emplace_back(old_pypath.empty() ? ("PYTHONPATH=" + tools_dir)
-                                        : ("PYTHONPATH=" + tools_dir + ":" + old_pypath));
+    env.emplace_back("PYTHONPATH=" + tools_dir);
     return env;
 }
 
 std::vector<std::string> build_child_argv(const LmcacheConfig& cfg, const std::string& shm_name,
-                                          uint64_t staging_bytes, const std::string& l2_json,
-                                          const std::string& mod_json) {
+                                          uint64_t capacity_bytes, const std::string& mod_json) {
     return {
         cfg.python_bin,
+        "-sBP",
         "-m",
         "lmcache.v1.multiprocess.server",
         "--transport",
@@ -214,30 +270,25 @@ std::vector<std::string> build_child_argv(const LmcacheConfig& cfg, const std::s
         "--shm-name",
         shm_name,
         "--l1-size-gb",
-        format_gb(staging_bytes),
+        format_gb(capacity_bytes),
         "--l1-align-bytes",
-        "4096",
-        "--l2-store-policy",
-        "skip_l1",
-        "--l2-prefetch-policy",
-        "skip_l1",
+        std::to_string(kLmcacheAlignment),
         "--eviction-policy",
         "LRU",
-        "--l2-adapter",
-        l2_json,
         "--server-module",
         mod_json,
     };
 }
 
 std::string read_log_tail(const std::string& log_path) {
-    std::ifstream in(log_path);
+    std::ifstream in(log_path, std::ios::ate);
     if (!in)
         return {};
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (text.size() > 360)
-        text = text.substr(text.size() - 360);
-    return text;
+    std::array<char, 360> text{};
+    const std::streamoff size = in.tellg();
+    in.seekg(std::max<std::streamoff>(0, size - static_cast<std::streamoff>(text.size())));
+    in.read(text.data(), text.size());
+    return {text.data(), static_cast<size_t>(in.gcount())};
 }
 
 void close_fds_from(int min_fd, CloseRangeFn close_range_fn, int max_fd) noexcept {
@@ -246,6 +297,19 @@ void close_fds_from(int min_fd, CloseRangeFn close_range_fn, int max_fd) noexcep
         return;
     for (int fd = min_fd; fd < max_fd; ++fd)
         ::close(fd);
+}
+
+using ControlFile = std::unique_ptr<std::FILE, int (*)(std::FILE*)>;
+
+ControlFile create_control_file(const std::string& path) {
+    ControlFile stream(std::fopen(path.c_str(), "wbxe"), std::fclose);
+    if (!stream)
+        throw std::runtime_error("Cannot create " + path);
+    if (::fchmod(::fileno(stream.get()), 0600) != 0) {
+        (void)::unlink(path.c_str());
+        throw std::runtime_error("Cannot secure " + path);
+    }
+    return stream;
 }
 
 pid_t spawn_child(const std::string& python_bin, std::vector<std::string>& argv_s,
@@ -263,10 +327,14 @@ pid_t spawn_child(const std::string& python_bin, std::vector<std::string>& argv_
     const auto prctl_fn = reinterpret_cast<PrctlFn>(::dlsym(RTLD_DEFAULT, "prctl"));
     const auto close_range_fn =
         reinterpret_cast<CloseRangeFn>(::dlsym(RTLD_DEFAULT, "close_range"));
-    long raw_max_fd = ::sysconf(_SC_OPEN_MAX);
-    if (raw_max_fd < 3 || raw_max_fd > 65536)
-        raw_max_fd = 4096;
+    const long raw_max_fd = ::sysconf(_SC_OPEN_MAX);
+    if (raw_max_fd < 3 || raw_max_fd > std::numeric_limits<int>::max()) {
+        err = "Cannot determine LMCache child descriptor limit";
+        return -1;
+    }
     const int max_fd = static_cast<int>(raw_max_fd);
+    const auto log = create_control_file(log_path);
+    const int log_fd = ::fileno(log.get());
     const pid_t parent_pid = ::getpid();
     const pid_t child = ::fork();
     if (child < 0) {
@@ -281,17 +349,13 @@ pid_t spawn_child(const std::string& python_bin, std::vector<std::string>& argv_
         (void)::signal(SIGINT, SIG_DFL);
         (void)::signal(SIGHUP, SIG_DFL);
         (void)::signal(SIGPIPE, SIG_DFL);
-        if (prctl_fn != nullptr)
-            (void)prctl_fn(PR_SET_PDEATHSIG, static_cast<unsigned long>(SIGTERM), 0UL, 0UL, 0UL);
-        if (::getppid() != parent_pid)
+        if (prctl_fn == nullptr ||
+            prctl_fn(PR_SET_PDEATHSIG, static_cast<unsigned long>(SIGTERM), 0UL, 0UL, 0UL) != 0 ||
+            ::getppid() != parent_pid)
             ::_exit(127);
-        const int log_fd = ::creat(log_path.c_str(), 0600);
-        if (log_fd >= 0) {
-            (void)::dup2(log_fd, STDOUT_FILENO);
-            (void)::dup2(log_fd, STDERR_FILENO);
-            if (log_fd > STDERR_FILENO)
-                ::close(log_fd);
-        }
+        (void)::umask(0077);
+        if (::dup2(log_fd, STDOUT_FILENO) < 0 || ::dup2(log_fd, STDERR_FILENO) < 0)
+            ::_exit(127);
         close_fds_from(3, close_range_fn, max_fd);
         ::execve(python_bin.c_str(), argv_p.data(), env_p.data());
         ::_exit(127);
@@ -299,65 +363,75 @@ pid_t spawn_child(const std::string& python_bin, std::vector<std::string>& argv_
     return child;
 }
 
-bool create_session_dir(const std::string& root, SessionPaths& out, std::string& err) {
-    std::error_code ec;
-    fs::create_directories(root, ec);
-    if (ec) {
-        err = "Failed to create LMCache disk root " + root + ": " + ec.message();
+bool child_running(pid_t pid) noexcept {
+    if (pid <= 0)
         return false;
+    siginfo_t status{};
+    while (::waitid(P_PID, static_cast<id_t>(pid), &status, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        if (errno != EINTR)
+            return false;
     }
-    sweep_dead_sessions(root);
-    const pid_t self = ::getpid();
-    const std::string tag = std::to_string(self) + "-" + random_hex(6);
-    out.session_dir = (fs::path(root) / (std::string(kPrefix) + tag)).string();
-    out.data_dir = (fs::path(out.session_dir) / "data").string();
-    if (::mkdir(out.session_dir.c_str(), 0700) != 0) {
-        err = "mkdir(" + out.session_dir + ") failed: " + std::strerror(errno);
-        return false;
-    }
-    if (::mkdir(out.data_dir.c_str(), 0700) != 0) {
-        err = "mkdir(" + out.data_dir + ") failed: " + std::strerror(errno);
-        return false;
-    }
-    const std::string lock_path = (fs::path(out.session_dir) / "pid.lock").string();
-    std::FILE* fp = std::fopen(lock_path.c_str(), "wbe");
-    if (fp == nullptr) {
-        err = "Failed to create session PID file: " + std::string(std::strerror(errno));
-        return false;
-    }
-    (void)::chmod(lock_path.c_str(), 0600);
-    if (::flock(::fileno(fp), LOCK_EX | LOCK_NB) != 0) {
-        (void)std::fclose(fp);
-        err = "Failed to lock session PID file: " + std::string(std::strerror(errno));
-        return false;
-    }
-    const std::string pid_str = std::to_string(self) + "\n";
-    (void)std::fwrite(pid_str.data(), 1, pid_str.size(), fp);
-    (void)std::fflush(fp);
-    out.lock_fp = fp;
-    out.shm_name = "sglang_lmcache_" + tag;
-    std::replace(out.shm_name.begin(), out.shm_name.end(), '-', '_');
-    return true;
+    return status.si_pid == 0;
 }
 
-bool wait_for_daemon(const WaitTarget& target, HelloInfo& hello_out, std::string& err) {
+void check_absent(const std::string& path) {
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) == 0 || errno != ENOENT)
+        throw std::runtime_error("LMCache requires an unused path at " + path);
+}
+
+void write_marker(int fd, const std::string& text) {
+    const auto written = ::write(fd, text.data(), text.size());
+    if (written != static_cast<ssize_t>(text.size()))
+        throw std::runtime_error("Failed to record LMCache session ownership");
+}
+
+HelloInfo wait_for_daemon(const WaitTarget& target) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(target.timeout_ms);
     std::string last_err = "Timed out waiting for LMCache daemon";
     while (std::chrono::steady_clock::now() < deadline) {
-        int wstatus = 0;
-        const pid_t r = ::waitpid(target.pid, &wstatus, WNOHANG);
-        if (r == target.pid) {
-            err = "LMCache daemon exited during startup (status=" + std::to_string(wstatus) +
-                  "): " + read_log_tail(target.log_path);
-            return false;
-        }
+        if (!child_running(target.pid))
+            throw std::runtime_error("LMCache daemon exited during startup: " +
+                                     read_log_tail(target.log_path.get()));
+        if (shm_available_bytes() < target.capacity_bytes)
+            throw std::runtime_error("LMCache lost /dev/shm capacity during startup");
         UnixClient probe;
-        if (probe.connect(target.socket_path, 500, last_err) && probe.hello(hello_out, last_err))
-            return true;
+        if (probe.connect(target.socket_path.get(), 500, last_err)) {
+            HelloInfo hello;
+            if (probe.hello(hello, last_err))
+                return hello;
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
     }
-    err = last_err + " | log: " + read_log_tail(target.log_path);
+    throw std::runtime_error(last_err + " | log: " + read_log_tail(target.log_path.get()));
+}
+
+bool daemon_maps_pool(pid_t pid, const std::string& posix_name, const struct stat& info) {
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    const auto path = "/dev/shm" + posix_name;
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (!line.ends_with(path))
+            continue;
+        std::istringstream mapping(line);
+        uintptr_t start = 0;
+        uintptr_t end = 0;
+        uint64_t offset = 0;
+        unsigned major_id = 0;
+        unsigned minor_id = 0;
+        ino_t inode = 0;
+        char dash = 0;
+        char colon = 0;
+        std::string permissions;
+        if (mapping >> std::hex >> start >> dash >> end >> permissions >> offset >> major_id >>
+                colon >> minor_id >> std::dec >> inode &&
+            dash == '-' && colon == ':' && permissions == "rw-s" && offset == 0 && end > start &&
+            end - start == static_cast<uint64_t>(info.st_size) && major_id == major(info.st_dev) &&
+            minor_id == minor(info.st_dev) && inode == info.st_ino)
+            return true;
+    }
     return false;
 }
 }
@@ -370,82 +444,87 @@ DaemonSupervisor::~DaemonSupervisor() {
 
 bool DaemonSupervisor::start(const LmcacheConfig& cfg, std::string& err) {
     stop();
-    if (::access(cfg.python_bin.c_str(), X_OK) != 0) {
-        err = "LMCache Python executable not found or not executable: " + cfg.python_bin;
-        return false;
-    }
-    const std::string tools_dir = resolve_tools_dir();
-    if (tools_dir.empty()) {
-        err = "Could not locate sglang_lmcache_v059.py";
-        return false;
-    }
+    if (cfg.disabled)
+        return true;
     try {
-        disk_cap_bytes_ = compute_disk_capacity_bytes(cfg.disk_dir, cfg.disk_gb);
-        staging_cap_bytes_ = compute_staging_capacity_bytes(cfg.staging_gb);
+        launch(cfg);
+        return true;
     } catch (const std::exception& e) {
+        stop();
         err = e.what();
         return false;
     }
-    SessionPaths paths;
-    if (!create_session_dir(cfg.disk_dir, paths, err)) {
-        session_dir_ = std::move(paths.session_dir);
-        lock_fp_ = paths.lock_fp;
-        stop();
-        return false;
-    }
-    session_dir_ = std::move(paths.session_dir);
-    data_dir_ = std::move(paths.data_dir);
-    shm_name_ = std::move(paths.shm_name);
-    lock_fp_ = paths.lock_fp;
-    socket_path_ =
-        cfg.socket_path.empty() ? (fs::path(session_dir_) / "ctrl.sock").string() : cfg.socket_path;
-    if (socket_path_.empty() || socket_path_.size() >= sizeof(sockaddr_un{}.sun_path)) {
-        err = "LMCache AF_UNIX socket path is empty or exceeds sun_path limit: " + socket_path_;
-        stop();
-        return false;
-    }
-    owns_socket_ = true;
-    const std::string log_path = (fs::path(session_dir_) / "lmcache.log").string();
-    const std::string l2_json = build_l2_adapter_json(data_dir_, disk_cap_bytes_);
-    const std::string mod_json = build_server_module_json(socket_path_, data_dir_, cfg.page_bytes);
-    auto argv_s = build_child_argv(cfg, shm_name_, staging_cap_bytes_, l2_json, mod_json);
-    auto env_s = build_child_env(tools_dir, random_hex(16));
-    pid_ = spawn_child(cfg.python_bin, argv_s, env_s, log_path, err);
-    if (pid_ < 0) {
-        stop();
-        return false;
-    }
-    HelloInfo hello;
-    if (!wait_for_daemon({pid_, socket_path_, log_path, cfg.startup_timeout_ms}, hello, err)) {
-        stop();
-        return false;
-    }
-    if (hello.shm_name.empty() || hello.pool_size == 0) {
-        err = "LMCache daemon reported empty POSIX SHM pool";
-        stop();
-        return false;
-    }
-    std::string posix_shm = hello.shm_name;
-    if (!posix_shm.starts_with('/'))
-        posix_shm.insert(posix_shm.begin(), '/');
-    shm_name_ = posix_shm;
-    const int shm_fd = ::shm_open(shm_name_.c_str(), O_RDWR | O_CLOEXEC, 0);
-    if (shm_fd < 0) {
-        err = "shm_open(" + shm_name_ + ") failed: " + std::strerror(errno);
-        stop();
-        return false;
-    }
-    void* mapped = ::mmap(nullptr, static_cast<size_t>(hello.pool_size), PROT_READ | PROT_WRITE,
-                          MAP_SHARED, shm_fd, 0);
-    ::close(shm_fd);
-    if (mapped == MAP_FAILED) {
-        err = std::string("mmap POSIX SHM failed: ") + std::strerror(errno);
-        stop();
-        return false;
-    }
+}
+
+void DaemonSupervisor::create_session(const std::string& socket_override) {
+    const auto name = std::string(kPrefix) + std::to_string(::getpid()) + "-" + random_hex(6);
+    auto dir = (fs::path(kSessionRoot) / name).string();
+    if (::mkdir(dir.c_str(), 0700) != 0)
+        throw std::runtime_error("Cannot create LMCache control directory " + dir);
+    session_dir_ = std::move(dir);
+    lock_fp_ = create_control_file(session_dir_ + "/pid.lock").release();
+    if (::flock(::fileno(lock_fp_), LOCK_EX | LOCK_NB) != 0)
+        throw std::runtime_error("Cannot lock the LMCache control directory");
+    write_marker(::fileno(lock_fp_), name + "\n");
+    shm_name_ = pool_name(name);
+    posix_name_ = "/" + shm_name_;
+    check_absent("/dev/shm" + posix_name_);
+    socket_path_ = socket_override.empty() ? session_dir_ + "/ctrl.sock" : socket_override;
+    if (socket_path_.size() >= sizeof(sockaddr_un{}.sun_path))
+        throw std::runtime_error("LMCache AF_UNIX socket path exceeds sun_path limit");
+    check_absent(socket_path_);
+}
+
+void DaemonSupervisor::launch(const LmcacheConfig& cfg) {
+    if (::access(cfg.python_bin.c_str(), X_OK) != 0)
+        throw std::runtime_error("Invalid LMCache Python executable: " + cfg.python_bin);
+    const auto tools_dir = resolve_tools_dir();
+    sweep_dead_sessions(cfg.socket_path);
+    create_session(cfg.socket_path);
+    const auto log_path = session_dir_ + "/lmcache.log";
+    const auto mod_json = build_server_module_json(socket_path_, cfg.page_bytes);
+    auto env = build_child_env(tools_dir, random_hex(16));
+    budget_ = startup_dram_budget(cfg);
+    auto argv = build_child_argv(cfg, shm_name_, budget_.capacity_bytes, mod_json);
+    std::string err;
+    pid_ = spawn_child(cfg.python_bin, argv, env, log_path, err);
+    if (pid_ < 0)
+        throw std::runtime_error(err);
+    const auto hello = wait_for_daemon(
+        {pid_, socket_path_, log_path, cfg.startup_timeout_ms, budget_.capacity_bytes});
+    struct stat socket_info{};
+    if (::lstat(socket_path_.c_str(), &socket_info) != 0 || !S_ISSOCK(socket_info.st_mode) ||
+        socket_info.st_uid != ::geteuid() || (socket_info.st_mode & 0777) != 0600)
+        throw std::runtime_error("LMCache control socket is not private");
+    socket_inode_ = socket_info.st_ino;
+    socket_device_ = socket_info.st_dev;
+    if (hello.shm_name != shm_name_ || hello.pool_size != budget_.capacity_bytes ||
+        hello.align_bytes != kLmcacheAlignment)
+        throw std::runtime_error("LMCache HELLO differs from the requested DRAM pool");
+    map_shm();
+    write_marker(::fileno(lock_fp_),
+                 std::to_string(shm_device_) + " " + std::to_string(shm_inode_) + " " +
+                     std::to_string(socket_device_) + " " + std::to_string(socket_inode_) + "\n" +
+                     cfg.socket_path + "\n");
+    if (!alive())
+        throw std::runtime_error("LMCache daemon exited before activation");
+}
+
+void DaemonSupervisor::map_shm() {
+    const ScopedFd fd(::shm_open(posix_name_.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK, 0));
+    struct stat info{};
+    if (fd.value < 0 || ::fstat(fd.value, &info) != 0 || !private_file(info) || info.st_size <= 0 ||
+        static_cast<uint64_t>(info.st_size) != budget_.capacity_bytes ||
+        !daemon_maps_pool(pid_, posix_name_, info))
+        throw std::runtime_error("LMCache daemon does not map the expected private SHM pool");
+    shm_device_ = info.st_dev;
+    shm_inode_ = info.st_ino;
+    const auto size = static_cast<size_t>(info.st_size);
+    void* mapped = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.value, 0);
+    if (mapped == MAP_FAILED)
+        throw std::runtime_error("LMCache cannot map the DRAM pool");
     shm_ptr_ = static_cast<uint8_t*>(mapped);
-    shm_size_ = static_cast<size_t>(hello.pool_size);
-    return true;
+    shm_size_ = size;
 }
 
 void DaemonSupervisor::unmap_shm() noexcept {
@@ -458,60 +537,50 @@ void DaemonSupervisor::unmap_shm() noexcept {
 void DaemonSupervisor::terminate_child() noexcept {
     if (pid_ <= 0)
         return;
-    int wstatus = 0;
-    if (::waitpid(pid_, &wstatus, WNOHANG) == pid_) {
-        pid_ = -1;
-        return;
+    if (alive()) {
+        (void)::kill(pid_, SIGTERM);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(kStopTimeoutMs);
+        while (alive() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
+        if (alive())
+            (void)::kill(pid_, SIGKILL);
     }
-    (void)::kill(pid_, SIGTERM);
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(kStopTimeoutMs);
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (::waitpid(pid_, &wstatus, WNOHANG) == pid_) {
-            pid_ = -1;
-            return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
+    while (::waitpid(pid_, nullptr, 0) < 0) {
+        if (errno != EINTR)
+            break;
     }
-    (void)::kill(pid_, SIGKILL);
-    (void)::waitpid(pid_, &wstatus, 0);
     pid_ = -1;
 }
 
 void DaemonSupervisor::cleanup_files() noexcept {
-    if (!shm_name_.empty()) {
-        std::string posix_shm = shm_name_;
-        if (!posix_shm.starts_with('/'))
-            posix_shm.insert(posix_shm.begin(), '/');
-        (void)::shm_unlink(posix_shm.c_str());
-        shm_name_.clear();
-    }
-    if (owns_socket_ && !socket_path_.empty())
-        (void)::unlink(socket_path_.c_str());
-    owns_socket_ = false;
-    socket_path_.clear();
-    if (lock_fp_ != nullptr) {
+    unlink_pool(posix_name_, shm_device_, shm_inode_);
+    unlink_socket(socket_path_, socket_device_, socket_inode_);
+    if (!session_dir_.empty())
+        remove_controls(session_dir_, lock_fp_ == nullptr ? -1 : ::fileno(lock_fp_),
+                        socket_inode_ != 0);
+    if (lock_fp_ != nullptr)
         (void)std::fclose(lock_fp_);
-        lock_fp_ = nullptr;
-    }
-    if (!session_dir_.empty()) {
-        std::error_code ec;
-        fs::remove_all(session_dir_, ec);
-        session_dir_.clear();
-    }
-    data_dir_.clear();
+    lock_fp_ = nullptr;
+    socket_device_ = 0;
+    socket_inode_ = 0;
+    shm_device_ = 0;
+    shm_inode_ = 0;
+    shm_name_.clear();
+    posix_name_.clear();
+    socket_path_.clear();
+    session_dir_.clear();
+    budget_ = {};
 }
 
 void DaemonSupervisor::stop() noexcept {
-    unmap_shm();
     terminate_child();
     cleanup_files();
+    unmap_shm();
 }
 
 bool DaemonSupervisor::alive() const noexcept {
-    if (pid_ <= 0)
-        return false;
-    return ::kill(pid_, 0) == 0;
+    return child_running(pid_);
 }
 
 uint8_t* DaemonSupervisor::shm_data() const noexcept {
@@ -530,10 +599,6 @@ const std::string& DaemonSupervisor::session_dir() const noexcept {
     return session_dir_;
 }
 
-const std::string& DaemonSupervisor::disk_data_dir() const noexcept {
-    return data_dir_;
-}
-
 const std::string& DaemonSupervisor::shm_name() const noexcept {
     return shm_name_;
 }
@@ -542,11 +607,15 @@ pid_t DaemonSupervisor::child_pid() const noexcept {
     return pid_;
 }
 
-uint64_t DaemonSupervisor::disk_capacity_bytes() const noexcept {
-    return disk_cap_bytes_;
+uint64_t DaemonSupervisor::dram_capacity_bytes() const noexcept {
+    return shm_size_;
 }
 
-uint64_t DaemonSupervisor::staging_capacity_bytes() const noexcept {
-    return staging_cap_bytes_;
+uint64_t DaemonSupervisor::startup_mem_available_bytes() const noexcept {
+    return budget_.mem_available_bytes;
+}
+
+uint64_t DaemonSupervisor::startup_shm_available_bytes() const noexcept {
+    return budget_.shm_available_bytes;
 }
 }

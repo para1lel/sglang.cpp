@@ -2,25 +2,25 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <linux/magic.h>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 namespace sglang::kvcache_lmcache {
 namespace {
 constexpr uint64_t kGiB = uint64_t{1} << 30;
-constexpr uint64_t kAlignBytes = uint64_t{4096};
-constexpr uint64_t kMinStagingBytes = uint64_t{64} << 20;
-constexpr uint64_t kMinDiskBytes = uint64_t{64} << 20;
+namespace fs = std::filesystem;
 constexpr uint32_t kMaxIoThreads = 16;
 
 bool match_flag(std::string_view arg, std::string_view name, int& i, int argc,
                 const char* const* argv, std::string_view& out) {
     if (arg == name) {
-        if (i + 1 >= argc)
+        if (i + 1 >= argc || std::string_view(argv[i + 1]).starts_with("--"))
             throw std::invalid_argument(std::string("Missing value for ") + std::string(name));
         out = argv[++i];
         return true;
@@ -42,15 +42,17 @@ struct U32Bounds {
     uint32_t hi;
 };
 
-double parse_double(FlagArg flag, bool allow_zero) {
-    const std::string s(flag.raw);
-    char* end = nullptr;
-    const double val = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || *end != '\0' || !std::isfinite(val) ||
-        (allow_zero ? val < 0.0 : val <= 0.0))
-        throw std::invalid_argument(std::string("Invalid numeric value for ") +
-                                    std::string(flag.name));
-    return val;
+uint64_t parse_dram_limit(std::string_view raw, uint32_t page_bytes) {
+    double gib = 0;
+    const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), gib);
+    if (ec != std::errc{} || ptr != raw.data() + raw.size() || !std::isfinite(gib) || gib <= 0)
+        throw std::invalid_argument("--lmcache-dram-gb requires a positive finite GiB value");
+    if (gib >= 0x1p34)
+        return UINT64_MAX;
+    const auto bytes = static_cast<uint64_t>(gib * kGiB);
+    if (bytes / kLmcacheAlignment * kLmcacheAlignment < page_bytes)
+        throw std::invalid_argument("--lmcache-dram-gb is too small for one aligned KV page");
+    return bytes;
 }
 
 uint32_t parse_u32(FlagArg flag, U32Bounds bounds) {
@@ -71,38 +73,126 @@ bool parse_bool_str(FlagArg flag) {
     throw std::invalid_argument(std::string("Invalid boolean value for ") + std::string(flag.name));
 }
 
-uint64_t statvfs_available(const std::filesystem::path& target) {
-    std::error_code ec;
-    auto probe = target;
-    while (!probe.empty() && !std::filesystem::exists(probe, ec)) {
-        auto parent = probe.parent_path();
-        if (parent == probe)
-            break;
-        probe = std::move(parent);
-    }
-    if (probe.empty())
-        probe = "/";
-    struct statvfs st{};
-    if (statvfs(probe.c_str(), &st) != 0)
-        throw std::runtime_error("statvfs failed for " + probe.string());
-    return static_cast<uint64_t>(st.f_bavail) * static_cast<uint64_t>(st.f_frsize);
-}
-
 uint64_t read_mem_available_bytes() {
     std::ifstream in("/proc/meminfo");
     std::string line;
+    constexpr std::string_view label = "MemAvailable:";
     while (std::getline(in, line)) {
-        if (!line.starts_with("MemAvailable:"))
+        if (!line.starts_with(label))
             continue;
-        const std::size_t pos = line.find_first_of("0123456789");
-        if (pos == std::string::npos)
+        const auto start = line.find_first_not_of(" \t", label.size());
+        if (start == std::string::npos)
             break;
-        uint64_t kb = 0;
-        const auto [ptr, ec] = std::from_chars(line.data() + pos, line.data() + line.size(), kb);
-        if (ec == std::errc{})
-            return kb * uint64_t{1024};
+        uint64_t kib = 0;
+        const auto* end = line.data() + line.size();
+        const auto [ptr, ec] = std::from_chars(line.data() + start, end, kib);
+        if (ec == std::errc{} && std::string_view(ptr, end) == " kB" && kib <= UINT64_MAX / 1024)
+            return kib * 1024;
+        break;
     }
-    return uint64_t{0};
+    throw std::runtime_error("LMCache cannot determine MemAvailable from /proc/meminfo");
+}
+
+uint64_t read_cgroup_bytes(const fs::path& path, bool allow_max = false) {
+    std::ifstream input(path);
+    std::string value;
+    if (std::getline(input, value)) {
+        if (allow_max && value == "max")
+            return UINT64_MAX;
+        uint64_t bytes = 0;
+        const auto* end = value.data() + value.size();
+        const auto [ptr, ec] = std::from_chars(value.data(), end, bytes);
+        if (ec == std::errc{} && ptr == end)
+            return bytes;
+    }
+    throw std::runtime_error("LMCache cannot read memory accounting from " + path.string());
+}
+
+bool has_memory_controller(std::string_view names) {
+    for (;;) {
+        const size_t sep = names.find(',');
+        if (names.substr(0, sep) == "memory")
+            return true;
+        if (sep == std::string_view::npos)
+            return false;
+        names.remove_prefix(sep + 1);
+    }
+}
+
+struct CgroupMount {
+    fs::path root;
+    fs::path directory;
+};
+
+CgroupMount memory_mount(bool unified) {
+    std::ifstream mounts("/proc/self/mountinfo");
+    std::string line;
+    while (std::getline(mounts, line)) {
+        const auto sep = line.find(" - cgroup");
+        if (sep == std::string::npos)
+            continue;
+        std::istringstream fields(line.substr(sep + 3));
+        std::string type;
+        std::string source;
+        std::string options;
+        if (!(fields >> type >> source >> options) || type != (unified ? "cgroup2" : "cgroup") ||
+            (!unified && !has_memory_controller(options)))
+            continue;
+        std::istringstream paths(line);
+        std::string ignored;
+        std::string root;
+        std::string directory;
+        if (paths >> ignored >> ignored >> ignored >> root >> directory)
+            return {root, directory};
+    }
+    throw std::runtime_error("LMCache cannot locate the memory cgroup mount");
+}
+
+uint64_t cgroup_headroom(const fs::path& group, bool unified) {
+    const auto mount = memory_mount(unified);
+    const auto relative = group.lexically_relative(mount.root);
+    if (relative.empty() || *relative.begin() == "..")
+        throw std::runtime_error("LMCache cannot resolve the memory cgroup path");
+    auto dir = relative == "." ? mount.directory : mount.directory / relative;
+    if (!fs::is_directory(dir))
+        throw std::runtime_error("LMCache cannot access " + dir.string());
+    const char* limit_name = unified ? "memory.max" : "memory.limit_in_bytes";
+    const char* usage_name = unified ? "memory.current" : "memory.usage_in_bytes";
+    uint64_t headroom = UINT64_MAX;
+    for (;;) {
+        const auto limit_path = dir / limit_name;
+        if (!unified || fs::exists(limit_path)) {
+            const auto limit = read_cgroup_bytes(limit_path, unified);
+            if (limit != UINT64_MAX) {
+                const auto usage = read_cgroup_bytes(dir / usage_name);
+                headroom = std::min(headroom, limit > usage ? limit - usage : uint64_t{0});
+            }
+        }
+        if (dir == mount.directory)
+            return headroom;
+        dir = dir.parent_path();
+    }
+}
+
+uint64_t available_ram() {
+    uint64_t available = read_mem_available_bytes();
+    std::ifstream cgroups("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(cgroups, line)) {
+        const std::string_view entry(line);
+        const auto first = entry.find(':');
+        const auto last = entry.find(':', first + 1);
+        if (first == std::string_view::npos || last == std::string_view::npos)
+            throw std::runtime_error("LMCache cannot parse /proc/self/cgroup");
+        const auto names = entry.substr(first + 1, last - first - 1);
+        if (names.empty() || has_memory_controller(names)) {
+            const auto headroom = cgroup_headroom(entry.substr(last + 1), names.empty());
+            available = std::min(available, headroom);
+        }
+    }
+    if (!cgroups.eof())
+        throw std::runtime_error("LMCache cannot read /proc/self/cgroup");
+    return available;
 }
 }
 
@@ -117,14 +207,13 @@ LmcacheConfig parse_lmcache_config(const SglangPluginArgsV1* args) {
             cfg.disabled = true;
         } else if (arg.starts_with("--lmcache-disable=")) {
             cfg.disabled = parse_bool_str({"--lmcache-disable", arg.substr(18)});
-        } else if (match_flag(arg, "--lmcache-disk-dir", i, args->argc, args->argv, val)) {
-            if (val.empty())
-                throw std::invalid_argument("--lmcache-disk-dir must not be empty");
-            cfg.disk_dir = std::string(val);
-        } else if (match_flag(arg, "--lmcache-disk-gb", i, args->argc, args->argv, val)) {
-            cfg.disk_gb = parse_double({"--lmcache-disk-gb", val}, true);
-        } else if (match_flag(arg, "--lmcache-staging-gb", i, args->argc, args->argv, val)) {
-            cfg.staging_gb = parse_double({"--lmcache-staging-gb", val}, false);
+        } else if (const auto flag = arg.substr(0, arg.find('=')); flag == "--lmcache-disk-dir" ||
+                                                                   flag == "--lmcache-disk-gb" ||
+                                                                   flag == "--lmcache-staging-gb") {
+            throw std::invalid_argument(std::string(flag) +
+                                        " is retired. Use --lmcache-dram-gb for the DRAM pool");
+        } else if (match_flag(arg, "--lmcache-dram-gb", i, args->argc, args->argv, val)) {
+            cfg.dram_limit_bytes = parse_dram_limit(val, cfg.page_bytes);
         } else if (match_flag(arg, "--lmcache-python", i, args->argc, args->argv, val)) {
             if (val.empty())
                 throw std::invalid_argument("--lmcache-python must not be empty");
@@ -140,51 +229,36 @@ LmcacheConfig parse_lmcache_config(const SglangPluginArgsV1* args) {
     return cfg;
 }
 
-uint64_t compute_disk_capacity_bytes(const std::string& disk_root, double override_gb) {
-    const uint64_t avail = statvfs_available(disk_root);
-    const uint64_t half_avail = avail / uint64_t{2};
-    uint64_t cap = half_avail;
-    if (override_gb > 0.0) {
-        const double raw = std::floor(override_gb * static_cast<double>(kGiB));
-        const auto req = static_cast<uint64_t>(std::max(0.0, raw));
-        cap = std::min(req, avail);
-        cap = (cap / kAlignBytes) * kAlignBytes;
-        constexpr uint64_t kFloorBytes = uint64_t{1} << 20;
-        if (cap < kFloorBytes && avail >= kFloorBytes)
-            cap = kFloorBytes;
-        return cap;
-    }
-    cap = (cap / kAlignBytes) * kAlignBytes;
-    if (cap < kMinDiskBytes && avail >= kMinDiskBytes)
-        cap = kMinDiskBytes;
-    return cap;
+uint64_t shm_available_bytes() {
+    struct statfs fs_info{};
+    struct statvfs space{};
+    if (::statfs("/dev/shm", &fs_info) != 0 || fs_info.f_type != TMPFS_MAGIC ||
+        ::statvfs("/dev/shm", &space) != 0 || space.f_frsize == 0 ||
+        space.f_bavail > UINT64_MAX / space.f_frsize)
+        throw std::runtime_error("LMCache requires an accessible tmpfs at /dev/shm");
+    return space.f_bavail * space.f_frsize;
 }
 
-uint64_t compute_staging_capacity_bytes(double requested_gb) {
-    const double req_raw = std::floor(requested_gb * static_cast<double>(kGiB));
-    uint64_t cap = static_cast<uint64_t>(std::max(0.0, req_raw));
-    const uint64_t shm_avail = statvfs_available("/dev/shm");
-    const uint64_t shm_limit = shm_avail / uint64_t{4};
-    cap = std::min(cap, shm_limit);
-    const uint64_t mem_avail = read_mem_available_bytes();
-    if (mem_avail > 0) {
-        const uint64_t mem_limit = mem_avail / uint64_t{10};
-        cap = std::min(cap, mem_limit);
-    }
-    cap = (cap / kAlignBytes) * kAlignBytes;
-    if (cap < kMinStagingBytes && shm_limit >= kMinStagingBytes)
-        cap = kMinStagingBytes;
-    return cap;
+DramBudget startup_dram_budget(const LmcacheConfig& cfg) {
+    DramBudget budget;
+    budget.mem_available_bytes = available_ram();
+    budget.shm_available_bytes = shm_available_bytes();
+    const auto limit = std::min(
+        {budget.mem_available_bytes / 2, budget.shm_available_bytes, cfg.dram_limit_bytes});
+    budget.capacity_bytes = limit / kLmcacheAlignment * kLmcacheAlignment;
+    if (budget.capacity_bytes < cfg.page_bytes)
+        throw std::runtime_error(
+            "LMCache has insufficient RAM or /dev/shm for one aligned KV page");
+    return budget;
 }
 
 const char* lmcache_plugin_usage() noexcept {
     return "  --lmcache-disable             Disable standalone LMCache external KV pool\n"
-           "  --lmcache-disk-dir <path>     Parent dir for per-run L2 disk cache\n"
-           "  --lmcache-disk-gb <float>     Override L2 disk cap in GiB (0 = free/2)\n"
-           "  --lmcache-staging-gb <float>  Transient POSIX SHM bounce buffer in GiB (default 2)\n"
+           "  --lmcache-dram-gb <float>     Limit the DRAM pool in GiB (default half available "
+           "RAM, capped by /dev/shm)\n"
            "  --lmcache-python <path>       Python binary for standalone LMCache v0.5.9\n"
            "  --lmcache-socket <path>       Override AF_UNIX control socket path\n"
-           "  --lmcache-min-load-pages <n>  Minimum prefix pages to load from L2 (default 4)\n"
+           "  --lmcache-min-load-pages <n>  Minimum prefix pages to load from DRAM (default 4)\n"
            "  --lmcache-io-threads <n>      Async store/load worker threads (default 2)\n";
 }
 }

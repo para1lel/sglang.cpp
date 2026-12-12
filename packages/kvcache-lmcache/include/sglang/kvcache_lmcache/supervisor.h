@@ -21,13 +21,16 @@ class DaemonSupervisor {
     size_t shm_size() const noexcept;
     const std::string& socket_path() const noexcept;
     const std::string& session_dir() const noexcept;
-    const std::string& disk_data_dir() const noexcept;
     const std::string& shm_name() const noexcept;
     pid_t child_pid() const noexcept;
-    uint64_t disk_capacity_bytes() const noexcept;
-    uint64_t staging_capacity_bytes() const noexcept;
+    uint64_t dram_capacity_bytes() const noexcept;
+    uint64_t startup_mem_available_bytes() const noexcept;
+    uint64_t startup_shm_available_bytes() const noexcept;
 
   private:
+    void launch(const LmcacheConfig& cfg);
+    void create_session(const std::string& socket_override);
+    void map_shm();
     void unmap_shm() noexcept;
     void cleanup_files() noexcept;
     void terminate_child() noexcept;
@@ -35,12 +38,14 @@ class DaemonSupervisor {
     std::FILE* lock_fp_ = nullptr;
     uint8_t* shm_ptr_ = nullptr;
     size_t shm_size_ = 0;
-    uint64_t disk_cap_bytes_ = 0;
-    uint64_t staging_cap_bytes_ = 0;
+    DramBudget budget_;
     std::string session_dir_;
-    std::string data_dir_;
     std::string socket_path_;
     std::string shm_name_;
-    bool owns_socket_ = false;
+    std::string posix_name_;
+    ino_t socket_inode_ = 0;
+    dev_t socket_device_ = 0;
+    ino_t shm_inode_ = 0;
+    dev_t shm_device_ = 0;
 };
 }

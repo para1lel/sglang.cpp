@@ -1,5 +1,13 @@
 # DeepSeek-V4.1-Flash Engram Host Offload Plan
 
+## Current amendments
+
+These amendments take precedence. Stage 3 accepts driver-selected pages including 4 KiB (`huge_pages=false`). Scope includes `kvcache-lmcache` for [tiered storage](plugins.md#deepseek-external-kv-storage) and `inference-engine`, `serving-http`, AgentX and tests for [llm-d routing](deepseek-v41-agentx.md#native-dep4-gateway). Record minor external GPU activity and continue. The user authorized formal replay after two 1,200 s tiered screens reusing the archived disabled control. Parity remained mandatory.
+
+**[Stage 5 parity failed](deepseek-v41-agentx.md#formal-dep4-result).** Valid submission `bbbb555a28` trailed sealed baseline `082c5b54`.
+
+## All remaining sections are historical
+
 Status: planned implementation contract (not yet implemented or executed).
 Owner: DeepSeek-V4.1-Flash (`ops-deepseek-v41`, `model-deepseek-v41`, minimal `serving-http` telemetry).
 

@@ -32,7 +32,7 @@ sha256sum "$snapshot/xmake.lua" "$work/install/bin/sglang-server" "$work/install
 
 Keep `bin/` and `packages/` together when installing or relocating artifacts (`runtime.json` resolves relative plugin `.so` paths from its own directory). After applying patches to `$snapshot`, verify added/modified files with `sha256sum --check` and confirm deletions before configuring.
 
-For DeepSeek production builds, compile `ops-deepseek-v41` (SM100a CUDA kernels) and `model-deepseek-v41` (pure-C++23 orchestration) with pinned CUTLASS `v4.9.0`/CuTe headers, keep third-party license notices (`share/licenses/`), and qualify from a clean, independent install without runtime Python or external vLLM dependencies. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
+Build DeepSeek `ops-deepseek-v41` (SM100a CUDA) and `model-deepseek-v41` (C++23) with pinned CUTLASS `v4.9.0`/CuTe headers. Keep notices in `share/licenses/`. Qualify from an independent install without external vLLM dependencies. Only direct `sglang-server --lmcache-disable` supports Python-free serving. The default LMCache daemon and [DEP4 launcher](deepseek-v41-agentx.md#native-dep4-gateway) require Python independently. See [L019](lessons.md#l019--native-serving-hid-build-and-link-dependencies).
 
 ## Repository constraints
 
@@ -52,6 +52,12 @@ Every directory under `packages/` must build a dynamic V2 `.so` plugin (`set_kin
 - `tests/test_plugin_architecture_contract.py`: static repository invariants, standalone CPU `serving-http` live plug/unplug/SIGHUP/self-reload tests, and ELF binary audits.
 - `tests/test_http_api_contract.py`: opt-in 19-test black-box HTTP contract suite (`SGLANG_TEST_BASE_URL`).
 - `tests/test_inference_accuracy.py`: opt-in first-principles accuracy regression suite comparing live servers against pinned vLLM or baseline references (`SGLANG_TEST_BASE_URL`, `SGLANG_ACCURACY_REF`).
+
+For native DEP4, set `SGLANG_TEST_BASE_URL` to the [gateway URL](deepseek-v41-agentx.md#native-dep4-gateway), for example `http://127.0.0.1:17384`. The live client requires `Server: envoy` on `/server_info`. Run `tests/test_http_api_contract.py` and `tests/test_http_dp_routing.py` without other traffic. The routing suite checks listener rank, shared session history, cross-port cancellation, conflicting rank assertions and stream cleanup. For accuracy checks, `SGLANG_ACCURACY_DP_RANK=R` sends native `/generate` requests directly to port `G+1+R` for rank `R` (0–3). Keep the gateway base URL and leave the rank unset for normal routing.
+
+For the gateway control, verify that replay preflight accepts the gateway and rejects all four backend URLs. Reconcile EPP assignments with Envoy upstreams and per-rank admission counters after shutdown. Count drain cancellations separately. In the `bbbb555a28` control, pausing the picker returned HTTP 503 without backend admission. Generation resumed after recovery.
+
+Check disk reads separately when [AgentX](deepseek-v41-agentx.md#formal-dep4-result) stays within DRAM capacity. The tiered DEP4 control used a 25-slot DRAM pool. With 24 unique pages, occupancy settled at 17 DRAM pages and seven disk pages. The probe read 24 disk pages through temporary DRAM without persistent duplication. Five resets cleared both tiers.
 
 ### Plugin code size
 

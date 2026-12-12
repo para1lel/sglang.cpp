@@ -74,7 +74,7 @@ Send `SIGHUP` to reload the active `runtime.json` manifest incrementally while u
 
 ## Build and serve DeepSeek-V4.1-Flash
 
-Build with CUDA 13.4, standalone NCCL, a pinned CUTLASS prefix or archive, and libpng/libjpeg (pass `--lmcache-disable` for Python-free serving):
+Build with CUDA 13.4, standalone NCCL, a pinned CUTLASS prefix or archive, and libpng/libjpeg.
 
 ```bash
 bash tools/build.sh --deepseek-v41 --offline \
@@ -84,19 +84,39 @@ bash tools/build.sh --deepseek-v41 --offline \
     --build-dir build/deepseek-v41 --install-dir build/deepseek-v41/install
 ```
 
-Reserve four locally connected B200s in rank order and launch TP1/DP4/EP4 with K5 DSpark:
+DEP4, TP4, and TEP4 enable two independent uses of host memory by default.
+
+- **Engram weights.** All four GPUs share two tables in host memory (about 189 GiB total). The loader requires 32 GiB of additional available RAM. The driver selects the page size for CUDA virtual memory mappings. Use `--no-engram-host-offload` or `--engram-host-offload=false` to shard the tables across GPU memory. Use `--engram-host-offload` to select host memory explicitly.
+- **Prefix KV cache.** Standalone CPU-only LMCache `v0.5.9` stores reusable KV pages directly in shared DRAM. At 80% DRAM occupancy, LMCache moves the least recently used pages to disk until occupancy falls to 70%. On a disk hit, LMCache reads the page through a temporary DRAM buffer and keeps the cached copy on disk. Pass `--lmcache-disable` to disable the LMCache daemon and both tiers. This leaves Engram placement unchanged.
+
+LMCache requires Python and a tmpfs at `/dev/shm`. It sets both capacity limits at startup.
+
+| Tier | Default capacity | `sglang-server` options |
+| --- | --- | --- |
+| DRAM | Half the smaller of Linux `MemAvailable` and remaining cgroup memory, capped by free space in `/dev/shm` | Use `--lmcache-dram-gb N` to reduce the cap in GiB. |
+| Disk | Half the free space on the filesystem containing `/data0/shared/dongwu.chen/tmp`, rounded down to whole 229,376-byte slots | Use `--lmcache-disk-dir PATH` to select the directory. Use `--lmcache-disk-gb N` to reduce the cap in GiB. |
+
+Remove `--lmcache-staging-gb` from existing launch commands. The server rejects this retired option.
+
+### Launch DEP4 through the llm-d gateway
+
+Set `GPU_UUIDS` to four locally connected B200 UUIDs in rank order, separated by commas. Install the pinned loopback build of the llm-d endpoint picker `1.1.0` and Envoy `1.40.2` once. The launcher verifies both binaries before starting TP1/DP4/EP4 with K5 DSpark.
 
 ```bash
+bash benchmarks/agentx/install-llmd.sh
 CUDA_VISIBLE_DEVICES="${GPU_UUIDS:?set four B200 UUIDs}" \
+    bash benchmarks/agentx/serve-deepseek-v41.sh native-deepseek-v41 \
     ./build/deepseek-v41/install/bin/sglang-server \
-    --plugin-manifest ./build/deepseek-v41/install/bin/runtime.json \
-    --checkpoint /data1/shared/dongwu.chen/DeepSeek-V4.1-Flash \
-    --tp 1 --dp 4 --ep 4 --dep-mtp-steps 5
+    ./build/deepseek-v41/install/bin/runtime.json --topology dep4
 ```
 
-DeepSeek-V4.1 launches enable the standalone CPU-only LMCache `v0.5.9` shared disk KV pool by default. It writes asynchronously to a per-run directory under `/data0/shared/dongwu.chen/tmp` capped at `free_data0 / 2`, removes the directory on exit, and never reuses it across restarts. Pass `--lmcache-disable` to run HBM-only.
+Wait for `server_ready=http://127.0.0.1:17384`. Use this Envoy URL for AgentX. Keep the next seven loopback ports private. One `sglang-server` process serves ranks 0–3 on ports 17385–17388. The picker uses ports 17389–17391 for gRPC, health, and metrics. Reuse the same `x-correlation-id` header value across turns for session affinity. The picker uses active request counts to select among eligible ranks.
 
-Wait for HTTP 200 on `GET /ready` and verify `DeepSeek-V4.1-Flash` on `GET /v1/models`. Then stream `POST /v1/chat/completions` with `"stream": true` and `"stream_options": {"include_usage": true}`.
+Starting `sglang-server` directly bypasses the gateway. Each DEP4 port selects one rank, starting with rank 0 at `--port`. Direct serving can run without Python with `--lmcache-disable`. The [native DEP4 gateway launcher](docs/deepseek-v41-agentx.md#native-dep4-gateway) still requires Python.
+
+Wait for HTTP 200 on `GET /ready`. Verify `DeepSeek-V4.1-Flash` on `GET /v1/models`. With the defaults, check `GET /server_info` for `engram_offload.enabled=true`, `lmcache.storage="dram_disk"`, and `lmcache.ready=true`. Read `lmcache.dram_capacity_bytes` and `lmcache.disk_capacity_bytes` for the effective capacities. Then stream `POST /v1/chat/completions` with `"stream": true` and `"stream_options": {"include_usage": true}`.
+
+The [DeepSeek AgentX results](docs/deepseek-v41-agentx.md) detail the valid 3,600-second run. It missed strict parity with `082c5b54`, which remains the baseline.
 
 ## Documentation
 

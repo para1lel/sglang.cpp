@@ -13,9 +13,20 @@ Report P90 normalized interactivity, input and output tokens/s per physical chip
 
 ## Short AgentX plugin comparisons
 
-Use matched short replays to screen candidates while holding scheduler settings, TP, draft depth, cache capacity, GPU UUIDs, rank order, and CPU sets constant. Verify effective settings in `GET /server_info`, capacity in `GET /metrics`, and a single active epoch in `GET /_runtime` before and after replay. Start with empty resident pools (send idle `POST /reset_prefix_cache` with `{}` and require `200 {"success":true}` after probes).
+Match scheduler settings, TP, draft depth, cache capacity, GPU UUIDs, rank order and CPU sets across short replays. Before and after replay, check `GET /server_info` settings, `GET /metrics` capacity and a single active epoch in `GET /_runtime`. After probes, send `POST /reset_prefix_cache` with `{}` while idle. Require `200 {"reset":true}`.
 
-Copy `benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock}` into an ignored directory under `artifacts/` (symlinking `benchmarks/agentx/.pixi` for offline `pixi run --no-config --locked` reuse, and copying `deepseek-v41.sh`, `capture-deepseek-v41-memory.py`, and `score.py` for DeepSeek modes; use `deepseek-v41-screen` directly for standard 1,200 s DeepSeek screens), set an identical shorter `--benchmark-duration` across arms (adding `--unsafe-override` below 900 s, which sets `submission_valid=false`), and keep trace, tokenizer, seed, warmup, and drain fixed:
+For native DeepSeek DEP4, use the [gateway runbook](deepseek-v41-agentx.md#native-dep4-gateway). Set `AGENTX_SERVER_LOG` to the matching launch log. Use its `server_ready` URL. Before replay, `capture-deepseek-v41-memory.py` checks the live commands, executable hashes, EPP mutual TLS settings, admin socket and eight loopback listeners. It rejects backend URLs, incorrect port owners and extra Envoy or EPP listeners. The native process may own unrelated sockets outside the reserved range.
+
+Leave `AGENTX_CONCURRENCY` and `AGENTX_SCREEN_SECONDS` unset. Use `--chips 4` and the matching `--concurrency` in `score.py`.
+
+| DEP4 comparison | Lanes | 1,200 s mode (`--screen`) | 3,600 s mode (`--require-valid`) |
+| --- | ---: | --- | --- |
+| Standard | 64 | `deepseek-v41-screen` | `deepseek-v41` |
+| Engram with both LMCache tiers | 128 | `deepseek-v41-c128-screen` | `deepseek-v41-c128` |
+
+Review [gateway diagnostics](deepseek-v41-agentx.md#dep4-gateway-screen) before formal qualification. A screen is ineligible for submission. Follow the [DEP4 client commands](deepseek-v41-agentx.md#host-setup-launch-and-replay) for this topology. The numeric TP example below applies to other comparisons.
+
+Copy `benchmarks/agentx/{run-agentx.sh,pixi.toml,pixi.lock}` into an ignored directory under `artifacts/`. Symlink `benchmarks/agentx/.pixi` for offline `pixi run --no-config --locked` reuse. For DeepSeek copies, include `deepseek-v41.sh`, `capture-deepseek-v41-memory.py`, `scrape_metrics.py` and `score.py`. Use `deepseek-v41-screen` directly for standard 1,200 s DeepSeek screens. Match `--benchmark-duration`, trace, tokenizer, seed, warmup and drain across arms. Below 900 s add `--unsafe-override`, which sets `submission_valid=false`.
 
 ```bash
 taskset --cpu-list "$CLIENT_CPUS" bash "$CLIENT_DIR/run-agentx.sh" \

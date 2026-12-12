@@ -8,6 +8,7 @@
 #include <deque>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -405,7 +406,7 @@ int DepLmcache::decode_headroom() const noexcept {
     return impl_->decode_headroom;
 }
 uint32_t DepLmcache::lookup_prefix_hint(std::span<const SglangKvKeyV1> keys) const noexcept {
-    if (!impl_->active || keys.empty() || impl_->kv.api->ready(impl_->kv.ctx) == 0)
+    if (!impl_->active || keys.empty())
         return 0;
     uint32_t matched = 0;
     if (impl_->kv.api->lookup_prefix_hint(impl_->kv.ctx, keys.data(),
@@ -466,10 +467,13 @@ void DepLmcache::drain_external(bool clear_external) {
     if (!impl_->active)
         return;
     SglangErrorV1 err{};
-    (void)impl_->kv.api->drain(impl_->kv.ctx, kDrainTimeoutMs, &err);
+    if (impl_->kv.api->drain(impl_->kv.ctx, kDrainTimeoutMs, &err) != SGLANG_KVCACHE_OK)
+        throw std::runtime_error(err.message[0] != '\0' ? err.message : "LMCache drain failed");
     if (clear_external) {
-        SglangErrorV1 cerr{};
-        (void)impl_->kv.api->clear(impl_->kv.ctx, &cerr);
+        SglangErrorV1 clear_err{};
+        if (impl_->kv.api->clear(impl_->kv.ctx, &clear_err) != SGLANG_KVCACHE_OK)
+            throw std::runtime_error(clear_err.message[0] != '\0' ? clear_err.message
+                                                                  : "LMCache clear failed");
     }
 }
 void DepLmcache::shutdown() noexcept {

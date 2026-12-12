@@ -33,6 +33,7 @@ struct DepJob {
     bool aborted() const;
     int rewind(const SchedulerOptions& o) const noexcept;
     bool has_room() const noexcept;
+    void commit_position(int end) noexcept;
     void mark_cancelled() noexcept;
     void mark_admitted(int h);
     void push_step(DepStep&& s);
@@ -57,9 +58,11 @@ struct DepJob {
     int anc_slot = -1;
     int anc_end = 0;
     int lane = -1;
+    int staging_hit = 0;
     int hit = 0;
     int rbegin = 0;
     int pos = 0;
+    int bypass_debt = 0;
     int emitted = 0;
     bool rooted = false;
     bool admitted = false;
@@ -71,15 +74,12 @@ struct DepJob {
 };
 using DepTicket = std::vector<std::shared_ptr<DepJob>>;
 struct DepRank {
-    struct PrefillBypass {
-        std::uint64_t seq = 0;
-        int rows = 0;
-    };
     static constexpr int kPart = SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 / SGLANG_MODEL_DEP_CAPTURES_V2;
     static constexpr int kRoots = SGLANG_MODEL_DEP_MEDIA_ROOTS_V2 + kPart;
     explicit DepRank(int cap = 0);
     int active() const;
     int staging_count() const noexcept;
+    int pending_prefill_rows(const SchedulerOptions& opt, int& running_requests) const;
     static int probe_limit(const DepJob& j) noexcept;
     cache::DepMediaMatch probe(const DepJob& j, bool on, int lim = -1) const;
     int reserve_root(const DepJob& j, int end, int kind);
@@ -96,7 +96,6 @@ struct DepRank {
     std::array<bool, kRoots> rpend{};
     DepRankMetrics cnt{};
     EngineService::Clock::time_point last_gen;
-    PrefillBypass prefill_bypass;
     int health_waiters = 0;
     int next = 0;
 };
@@ -117,17 +116,22 @@ struct DebtInput {
     int pre_ranks;
     int max_pre_rows;
 };
+struct PrefillPressure {
+    int ready = 0;
+    int heavy = 0;
+    void add(const DepRank& rk);
+};
 struct PrefillCapArgs {
     int dp_ranks;
     int max_target_rows;
     bool any_decode;
-    int pre_ranks;
+    int heavy_ranks;
 };
 int dep_prefill_cap(PrefillCapArgs args) noexcept;
 void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode);
 DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept;
 std::pair<int, int> dep_planned_prefill_stats(const DepWave& w) noexcept;
 int dep_next_decode_debt(DebtInput d) noexcept;
-bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, int ready_pre, int& debt,
+bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressure, int& debt,
                              int& hold) noexcept;
 }

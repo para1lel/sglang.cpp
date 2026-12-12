@@ -332,6 +332,7 @@ struct DepEngine final : EngineService {
             lmcache->record_hint_miss_pages(static_cast<U64>(suffix_cnt - load_pages));
         keys.resize(static_cast<Sz>(load_pages));
         j->lmcache_attempted = true;
+        j->staging_hit = local.pages * kPT;
         rk.staging.splice(rk.staging.end(), rk.q, rk.q.begin());
         lmcache->submit_load(DepLoadRequest{
             r,
@@ -394,8 +395,8 @@ struct DepEngine final : EngineService {
         }
     }
     struct PlanMode {
-        bool any_decode, skip_prefill;
-        int pre_ranks;
+        bool any_decode;
+        int prefill_cap;
     };
     void plan(int r, DepWave& w, PlanMode mode) {
         auto& rk = ranks[r];
@@ -420,10 +421,8 @@ struct DepEngine final : EngineService {
                 ln.end = end, ln.pages = j.lease.pages.data(), ln.page_count = j.lease.pages.size(),
                 w.rows[r] += d;
         }
-        if (!mode.skip_prefill) {
-            const int cap = detail::dep_prefill_cap({dp_ranks, b, mode.any_decode, mode.pre_ranks});
-            detail::dep_plan_prefill(rk, r, w, cap, mode.any_decode);
-        }
+        if (mode.prefill_cap > 0)
+            detail::dep_plan_prefill(rk, r, w, mode.prefill_cap, mode.any_decode);
     }
     void publish_commit(DepRank& rk, DepJob& j, const DepStep& res,
                         std::vector<cache::DepPublishedPage>* wave_new,
@@ -482,7 +481,7 @@ struct DepEngine final : EngineService {
         }
         if (res.committed_end == ln.begin && !fin)
             throw std::runtime_error("Model DEP wave made no progress");
-        j->pos = res.committed_end, j->emitted += em;
+        j->commit_position(res.committed_end), j->emitted += em;
         publish_commit(rk, *j, res, wave_new, wave_ends);
         if (em != 0) {
             rk.last_gen = Clock::now(), cnt.generation_tokens += j->health ? 0 : em;
@@ -589,13 +588,6 @@ struct DepEngine final : EngineService {
                 n += static_cast<int>(j && j->has_room() && j->pos >= j->pend);
         return n;
     }
-    int ready_prefill_ranks() const noexcept {
-        int n = 0;
-        for (const auto& rk : ranks)
-            n += static_cast<int>(std::ranges::any_of(
-                rk.lanes, [](const auto& j) { return j && j->has_room() && j->pos < j->pend; }));
-        return n;
-    }
     bool run_iteration(ULock& lk, DepModel& m, int& decode_debt, int& pre_hold) {
         drain_lmcache();
         sweep_cancelled(m);
@@ -605,14 +597,20 @@ struct DepEngine final : EngineService {
             admit(m, r);
         DepWave w(dp_ranks);
         const int dec_lanes = ready_decode_lanes();
-        const int ready_pre = dp_ranks > 1 ? ready_prefill_ranks() : 0;
+        const bool any_decode = dec_lanes > 0;
+        detail::PrefillPressure pressure;
+        if (dp_ranks > 1 && any_decode)
+            for (const auto& rk : ranks)
+                pressure.add(rk);
         const bool skip_prefill =
-            detail::dep_decide_skip_prefill(dp_ranks, dec_lanes, ready_pre, decode_debt, pre_hold);
+            detail::dep_decide_skip_prefill(dp_ranks, dec_lanes, pressure, decode_debt, pre_hold);
+        const int cap = detail::dep_prefill_cap(
+            {dp_ranks, opt.dep.max_target_rows, any_decode, pressure.heavy});
         for (int r = 0; r < dp_ranks; ++r)
-            plan_rank(m, r, w, {dec_lanes > 0, skip_prefill, ready_pre});
+            plan_rank(m, r, w, {any_decode, skip_prefill ? 0 : cap});
         if (w.width == 0 && skip_prefill)
             for (int r = 0; r < dp_ranks; ++r)
-                plan_rank(m, r, w, {dec_lanes > 0, false, ready_pre});
+                plan_rank(m, r, w, {any_decode, cap});
         if (dp_ranks > 1) {
             const auto [ppr, pmx] = detail::dep_planned_prefill_stats(w);
             pre_hold = ppr > 0 ? 0 : pre_hold;
@@ -782,7 +780,8 @@ struct DepEngine final : EngineService {
                            (cb.indexed && std::ranges::all_of(t, [](const auto& j) {
                                 return j->fin.has_value();
                             })));
-            const auto cached = show && !cb.indexed ? static_cast<Sz>(t.front()->hit) : 0;
+            const auto cached =
+                show && !cb.indexed && t.front()->admitted ? static_cast<Sz>(t.front()->hit) : 0;
             jlk.unlock();
             if ((cb.is_cancelled && cb.is_cancelled()) || (show && !cb.on_admitted(cached)))
                 return false;
@@ -833,13 +832,8 @@ struct DepEngine final : EngineService {
         };
         out.dep_rank_count = static_cast<int>(ranks.size());
         for (Sz r = 0; r < ranks.size(); ++r)
-            for (const auto& j : ranks[r].lanes) {
-                if (!j || j->health)
-                    continue;
-                ++out.running_requests;
-                if (j->pos < j->pend && !j->cancelled && !j->aborted())
-                    out.dep_pending_prefill_rows[r] += j->pend - j->pos;
-            }
+            out.dep_pending_prefill_rows[r] =
+                ranks[r].pending_prefill_rows(opt, out.running_requests);
         return out;
     }
     std::string lmcache_config_json() const override {
@@ -897,14 +891,29 @@ struct DepEngine final : EngineService {
         ULock lk(mu);
         if (closing || resetting)
             return false;
-        resetting = true, ++idle_waiters, cv.wait(lk, [&] { return fail_err || idle(); }),
-        --idle_waiters;
-        if (fail_err) {
-            resetting = false, cv.notify_all();
+        struct ResetGuard {
+            DepEngine& eng;
+            ULock& lock;
+            ResetGuard(DepEngine& e, ULock& l) : eng(e), lock(l) {
+                eng.resetting = true;
+                ++eng.idle_waiters;
+            }
+            ResetGuard(const ResetGuard&) = delete;
+            ResetGuard& operator=(const ResetGuard&) = delete;
+            ResetGuard(ResetGuard&&) = delete;
+            ResetGuard& operator=(ResetGuard&&) = delete;
+            ~ResetGuard() {
+                if (!lock.owns_lock())
+                    lock.lock();
+                --eng.idle_waiters;
+                eng.resetting = false;
+                eng.cv.notify_all();
+            }
+        } const guard{*this, lk};
+        cv.wait(lk, [&] { return fail_err || idle(); });
+        if (fail_err)
             std::rethrow_exception(fail_err);
-        }
-        const auto lm = lmcache;
-        if (lm && lm->active()) {
+        if (const auto lm = lmcache; lm && lm->active()) {
             lk.unlock();
             lm->drain_external(true);
             lk.lock();
@@ -915,8 +924,8 @@ struct DepEngine final : EngineService {
             r.ruses = {};
             r.rpend = {};
         }
-        resetting = false;
-        return ++epoch, cv.notify_all(), true;
+        ++epoch;
+        return true;
     }
     bool wait_for_generation(int dp_rank, Clock::time_point since, Clock::time_point deadline,
                              const std::function<bool()>& cancelled) override {

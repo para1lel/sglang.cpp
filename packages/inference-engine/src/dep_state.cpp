@@ -2,12 +2,16 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
+#include <span>
 #include <stdexcept>
 #include <utility>
 namespace sglang::engine::detail {
 namespace {
 using Clock = EngineService::Clock;
 using Lock = std::scoped_lock<std::mutex>;
+constexpr int kBasePrefillRows = 2048;
+constexpr int kBypassDebtLimit = 16384;
 }
 int dep_pages_for(int tok) noexcept {
     return (tok + kDepPageToks - 1) / kDepPageToks;
@@ -53,6 +57,11 @@ int DepJob::rewind(const SchedulerOptions& o) const noexcept {
 }
 bool DepJob::has_room() const noexcept {
     return pending_count.load(std::memory_order_acquire) < 2;
+}
+void DepJob::commit_position(int end) noexcept {
+    if (pos < pend)
+        bypass_debt = std::max(0, bypass_debt - (end - pos));
+    pos = end;
 }
 void DepJob::mark_cancelled() noexcept {
     cancelled = true;
@@ -105,6 +114,25 @@ int DepRank::active() const {
 }
 int DepRank::staging_count() const noexcept {
     return static_cast<int>(staging.size() + staged_ready.size());
+}
+int DepRank::pending_prefill_rows(const SchedulerOptions& opt, int& running_requests) const {
+    int rows = 0;
+    const auto count = [&rows](const DepJob& j, int start) {
+        if (start < j.pend && !j.health && !j.cancelled && !j.aborted())
+            rows += j.pend - start;
+    };
+    for (const auto& j : q)
+        count(*j, 0);
+    for (const auto& j : staging)
+        count(*j, std::max(0, j->staging_hit - j->rewind(opt)));
+    for (const auto& j : staged_ready)
+        count(*j, std::max(0, j->hit - j->rewind(opt)));
+    for (const auto& j : lanes)
+        if (j) {
+            running_requests += static_cast<int>(!j->health);
+            count(*j, j->pos);
+        }
+    return rows;
 }
 int DepRank::probe_limit(const DepJob& j) noexcept {
     return j.in.options.score_prompt ? std::clamp(j.in.options.prompt_logprob_start, 1, j.pend) - 1
@@ -184,56 +212,81 @@ void DepWave::add(int r, const DepJob& j, int ph, int end) {
     rows[r] += end - j.pos;
     ph == SGLANG_MODEL_DEP_PHASE_PREFILL ? (pre += end - j.pos) : ++dec;
 }
+namespace {
+bool runnable_prefill(const DepJob& j) {
+    return j.pos < j.pend && !j.cancelled && j.has_room() && !j.aborted();
+}
+void plan_mixed(std::span<DepJob*> jobs, DepWave& w, int r, int cap) {
+    std::ranges::sort(jobs, {}, &DepJob::seq);
+    while (!jobs.empty() && w.rows[r] < cap) {
+        const int available = cap - w.rows[r];
+        int allowed = available;
+        std::size_t pick = 0;
+        int shortest = jobs.front()->pend - jobs.front()->pos;
+        for (std::size_t i = 1; i < jobs.size() && shortest > 1; ++i) {
+            allowed = std::min(allowed, (kBypassDebtLimit - jobs[i - 1]->bypass_debt) / 2);
+            if (allowed == 0)
+                break;
+            const int remaining = jobs[i]->pend - jobs[i]->pos;
+            if (remaining < shortest && std::min(remaining, available) <= allowed)
+                pick = i, shortest = remaining;
+        }
+        const int rows = std::min(shortest, available);
+        w.add(r, *jobs[pick], SGLANG_MODEL_DEP_PHASE_PREFILL, jobs[pick]->pos + rows);
+        while (pick > 0) {
+            jobs[pick] = jobs[pick - 1];
+            jobs[pick]->bypass_debt += 2 * rows;
+            --pick;
+        }
+        jobs = jobs.subspan(1);
+    }
+}
+}
+void PrefillPressure::add(const DepRank& rk) {
+    int rows = 0;
+    for (const auto& j : rk.lanes) {
+        if (!j || !runnable_prefill(*j))
+            continue;
+        rows += j->pend - j->pos;
+        if (rows > kBasePrefillRows)
+            break;
+    }
+    ready += static_cast<int>(rows > 0);
+    heavy += static_cast<int>(rows > kBasePrefillRows);
+}
 int dep_prefill_cap(PrefillCapArgs args) noexcept {
-    static constexpr std::array<int, 5> kCaps{2048, 2048, 3072, 4096, 4096};
-    const int idx = args.dp_ranks == 1 ? 0 : std::clamp(args.pre_ranks, 0, 4);
+    static constexpr std::array<int, 5> kCaps{kBasePrefillRows, kBasePrefillRows, 3072, 4096, 4096};
+    const int idx = args.dp_ranks == 1 ? 0 : std::clamp(args.heavy_ranks, 0, 4);
     return std::min(args.max_target_rows,
                     args.any_decode ? kCaps[static_cast<std::size_t>(idx)] : 8192);
 }
 void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode) {
     if (w.rows[r] >= pre_cap)
         return;
-    constexpr int kBypassLimit = 8192;
     const bool mixed = any_decode && w.rank_count == kDepRanks;
-    const auto shorter = [](const DepJob* a, const DepJob* b) {
-        return std::pair{a->pend - a->pos, a->seq} < std::pair{b->pend - b->pos, b->seq};
-    };
-    std::array<const DepJob*, kMaxDepLanes> short_jobs{};
-    auto* end = short_jobs.begin();
+    std::array<DepJob*, kMaxDepLanes> jobs{};
+    auto* end = jobs.begin();
     const DepJob* oldest = nullptr;
-    const DepJob* preferred = nullptr;
     for (const auto& j : rk.lanes) {
-        if (!j || j->pos >= j->pend || !j->has_room())
+        if (!j || !runnable_prefill(*j))
             continue;
-        const int remaining = j->pend - j->pos;
-        if (remaining <= pre_cap) {
+        if (mixed || j->pend - j->pos <= pre_cap)
             *end++ = j.get();
-            continue;
-        }
-        if (oldest == nullptr || j->seq < oldest->seq)
+        else if (oldest == nullptr || j->seq < oldest->seq)
             oldest = j.get();
-        if (mixed && remaining <= kBypassLimit &&
-            (preferred == nullptr || shorter(j.get(), preferred)))
-            preferred = j.get();
     }
-    auto& bypass = rk.prefill_bypass;
-    if (oldest == nullptr || oldest->seq != bypass.seq)
-        bypass = {};
-    std::sort(short_jobs.begin(), end, shorter);
-    for (const auto* it = short_jobs.cbegin(); it != end && w.rows[r] < pre_cap; ++it)
+    if (mixed) {
+        plan_mixed({jobs.begin(), end}, w, r, pre_cap);
+        return;
+    }
+    std::sort(jobs.begin(), end, [](const DepJob* a, const DepJob* b) {
+        return std::pair{a->pend - a->pos, a->seq} < std::pair{b->pend - b->pos, b->seq};
+    });
+    for (const auto* it = jobs.cbegin(); it != end && w.rows[r] < pre_cap; ++it)
         w.add(r, **it, SGLANG_MODEL_DEP_PHASE_PREFILL,
               std::min((*it)->pend, (*it)->pos + pre_cap - w.rows[r]));
-    const int residual = pre_cap - w.rows[r];
-    if (oldest == nullptr || residual == 0)
-        return;
-    const DepJob* chosen = oldest;
-    if (preferred != nullptr && preferred != oldest && bypass.rows + residual <= kBypassLimit) {
-        chosen = preferred;
-        bypass = {oldest->seq, bypass.rows + residual};
-    } else {
-        bypass = {};
-    }
-    w.add(r, *chosen, SGLANG_MODEL_DEP_PHASE_PREFILL, chosen->pos + residual);
+    if (oldest != nullptr && w.rows[r] < pre_cap)
+        w.add(r, *oldest, SGLANG_MODEL_DEP_PHASE_PREFILL, oldest->pos + pre_cap - w.rows[r]);
 }
 DepJob* dep_find_blocked_victim(const DepRank& rk) noexcept {
     DepJob* y = nullptr;
@@ -273,20 +326,20 @@ int dep_next_decode_debt(DebtInput d) noexcept {
         return big ? 4 : 3;
     if (d.dec_lanes >= 36)
         return big ? 3 : 1;
-    return static_cast<int>(d.dec_lanes >= 16 && d.pre_ranks <= 2 && big);
+    return static_cast<int>(d.dec_lanes >= 16 && big);
 }
-bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, int ready_pre, int& debt,
+bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressure, int& debt,
                              int& hold) noexcept {
     if (dp_ranks <= 1 || dec_lanes == 0)
         return debt = 0, hold = 0, false;
     if (debt > 0)
         return hold = 0, true;
-    if (ready_pre <= 0 || ready_pre >= 3 || dec_lanes < 36)
+    if (pressure.ready <= 0 || pressure.heavy >= 3 || dec_lanes < 36)
         return hold = 0, false;
     const int tier = static_cast<int>(dec_lanes >= 56) + static_cast<int>(dec_lanes >= 76);
     static constexpr std::array<int, 3> kLim1{3, 5, 6};
     static constexpr std::array<int, 3> kLim2{1, 2, 3};
-    const int lim = (ready_pre == 2 ? kLim2 : kLim1)[static_cast<std::size_t>(tier)];
+    const int lim = (pressure.ready >= 2 ? kLim2 : kLim1)[static_cast<std::size_t>(tier)];
     const bool skip = hold < lim;
     return hold = skip ? hold + 1 : 0, skip;
 }

@@ -1,4 +1,6 @@
 #include "sglang/inference_engine/detail/dep_state.h"
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -8,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 namespace detail = sglang::engine::detail;
@@ -17,6 +20,18 @@ constexpr detail::PrefillCapArgs wide{4, 32768, true, 3};
 constexpr int decoder = sglang::engine::kMaxDepLanes - 1;
 constexpr int decode_phase = SGLANG_MODEL_DEP_PHASE_DECODE;
 constexpr int prefill_phase = SGLANG_MODEL_DEP_PHASE_PREFILL;
+
+void expect(bool ok, const char* message, Location caller = Location::current()) {
+    if (!ok)
+        throw std::runtime_error(std::to_string(caller.line()) + ": " + message);
+}
+void fill_output(detail::DepJob& job) {
+    job.push_step({});
+    job.push_step({});
+}
+std::int32_t aborted(std::int32_t op) {
+    return static_cast<std::int32_t>(op == SGLANG_ENGINE_ABORT_QUERY);
+}
 
 struct Prompt {
     int lane;
@@ -32,14 +47,17 @@ struct Scenario {
     detail::DepRank rank{512};
     std::uint64_t sequence = 0;
 
-    detail::DepJob& admit(Prompt p) {
+    std::shared_ptr<detail::DepJob> request(int length, bool health = false) {
         sglang::engine::EnginePrompt input;
-        input.prompt.resize(p.length);
-        input.options.max_new_tokens = p.lane == decoder ? 128 : 1;
-        auto& slot = rank.lanes[p.lane];
-        slot = std::make_shared<detail::DepJob>(++sequence, std::move(input), 5, false,
+        input.prompt.resize(length);
+        return std::make_shared<detail::DepJob>(++sequence, std::move(input), 5, health,
                                                 std::make_shared<detail::JobSignal>());
+    }
+    detail::DepJob& admit(Prompt p) {
+        auto& slot = rank.lanes[p.lane];
+        slot = request(p.length);
         auto& job = *slot;
+        job.in.options.max_new_tokens = p.lane == decoder ? 128 : 1;
         job.lane = p.lane;
         job.mark_admitted(p.hit);
         constexpr sglang::engine::cache::DepPrefix cold{};
@@ -59,10 +77,7 @@ struct Scenario {
     }
     void wave(std::initializer_list<Span> expected, detail::PrefillCapArgs mode = mixed,
               Location caller = Location::current()) {
-        const auto require = [line = caller.line()](bool ok, const char* message) {
-            if (!ok)
-                throw std::runtime_error(std::to_string(line) + ": " + message);
-        };
+        const auto require = [caller](bool ok, const char* msg) { expect(ok, msg, caller); };
         detail::DepWave w(mode.dp_ranks);
         if (const auto& job = rank.lanes[decoder])
             w.add(0, *job, decode_phase, job->pos + 6);
@@ -87,7 +102,7 @@ struct Scenario {
             require(lane.pages == pages.data() && lane.page_count == pages.size(),
                     "Wrong page lease");
             rows += span.end - span.begin;
-            job.pos = lane.end;
+            job.commit_position(lane.end);
             if (!decode) {
                 prefill += span.end - span.begin;
                 if (job.pos == job.pend)
@@ -104,8 +119,6 @@ struct Scenario {
 
 void remaining_work_and_replay() {
     Scenario s;
-    s.admit({5, 30000});
-    s.admit({7, 5100});
     s.admit({8, 13052, 8192});
     s.admit({1, 5000});
     s.admit({6, 4920});
@@ -115,20 +128,58 @@ void remaining_work_and_replay() {
     s.wave({{8, 9276, 11324}});
     s.wave({{8, 11324, 13052}, {1, 0, 320}});
 }
-void oldest_after_exact_limit() {
+void no_size_cliff() {
+    for (const int length : {8192, 8193}) {
+        Scenario s;
+        s.admit({9, 32000});
+        s.wave({{9, 0, 4096}}, wide);
+        s.admit({3, length});
+        s.wave({{3, 0, 4096}}, wide);
+        s.wave({{3, 4096, 8192}}, wide);
+        s.admit({1, 1});
+        s.wave({{9, 4096, 8192}}, wide);
+    }
+}
+void fitting_oldest() {
     Scenario s;
-    s.admit({9, 32000});
-    s.admit({3, 8193});
+    s.admit({9, 4096});
+    for (int wave = 0; wave < 2; ++wave) {
+        s.admit({2, 2048});
+        s.admit({1, 2048});
+        s.wave({{2, 0, 2048}, {1, 0, 2048}}, wide);
+    }
+    s.admit({1, 2048});
     s.wave({{9, 0, 4096}}, wide);
-    s.admit({7, 8192});
-    s.admit({5, 8192});
-    s.admit({1, 8192});
-    s.wave({{7, 0, 4096}}, wide);
-    s.wave({{7, 4096, 8192}}, wide);
-    s.wave({{5, 0, 4096}}, wide);
-    s.wave({{5, 4096, 8192}}, wide);
-    s.wave({{9, 4096, 8192}}, wide);
-    s.wave({{1, 0, 4096}}, wide);
+}
+void continuous_fitting_arrivals() {
+    Scenario s;
+    s.admit({9, 60000});
+    s.admit({3, 24000});
+    std::array<int, sglang::engine::kMaxDepLanes> served{};
+    int arrival = 10;
+    for (const int lane : {10, 11, 9, 9, 3, 9, 9, 3, 9, 9, 12, 9}) {
+        s.admit({arrival++, 4096});
+        s.wave({{lane, served[lane], served[lane] + 4096}}, wide);
+        served[lane] += 4096;
+    }
+}
+void one_row_refund() {
+    Scenario s;
+    auto& oldest = s.admit({9, 32000});
+    s.admit({3, 4096});
+    s.wave({{3, 0, 4096}}, wide);
+    s.admit({4, 4095});
+    s.wave({{4, 0, 4095}, {9, 0, 1}}, wide);
+    s.admit({5, 2});
+    detail::DepWave w(4);
+    detail::dep_plan_prefill(s.rank, 0, w, 4096, true);
+    const auto& first = w.lanes[0][0];
+    expect(w.width == 1 && first.lane == 9 && first.begin == 1 && first.end == 4097,
+           "One residual row allowed a two-row bypass");
+    expect(oldest.bypass_debt == 16381, "Uncommitted work repaid bypass debt");
+    oldest.commit_position(2);
+    expect(oldest.bypass_debt == 16380, "Partial commit repaid the full plan");
+    s.wave({{5, 0, 2}, {9, 2, 4096}}, wide);
 }
 void decode_and_short_prefill_residual() {
     Scenario s;
@@ -140,21 +191,37 @@ void decode_and_short_prefill_residual() {
     s.admit({6, 1000});
     s.wave({{decoder, 64, 70}, {6, 0, 1000}, {5, 0, 1034}, {3, 0, 2056}}, wide);
     s.wave({{decoder, 70, 76}, {3, 2056, 6146}}, wide);
-    s.wave({{decoder, 76, 82}, {3, 6146, 8192}, {4, 0, 2044}}, wide);
-    s.wave({{decoder, 82, 88}, {2, 0, 4090}}, wide);
-    s.wave({{decoder, 88, 94}, {4, 2044, 6134}}, wide);
+    s.wave({{decoder, 76, 82}, {2, 0, 4090}}, wide);
+    s.wave({{decoder, 82, 88}, {3, 6146, 8192}, {2, 4090, 6134}}, wide);
+    s.wave({{decoder, 88, 94}, {2, 6134, 10224}}, wide);
+}
+void available_after_decode() {
+    Scenario s;
+    s.admit({2, 30000});
+    s.admit({3, 8193});
+    s.wave({{3, 0, 4096}}, wide);
+    s.wave({{3, 4096, 6150}}, {4, 2054, true, 3});
+    s.admit({decoder, 64});
+    s.wave({{decoder, 64, 70}, {3, 6150, 8192}});
+    s.wave({{decoder, 70, 76}, {2, 0, 2042}});
+    s.wave({{decoder, 76, 82}, {3, 8192, 8193}, {2, 2042, 4083}});
 }
 void cancellation_and_slot_reuse() {
     Scenario s;
     auto& oldest = s.admit({2, 30000});
     s.admit({3, 8192});
-    s.admit({4, 8192});
     s.wave({{3, 0, 4096}}, wide);
     s.wave({{3, 4096, 8192}}, wide);
-    s.wave({{4, 0, 4096}}, wide);
-    s.wave({{4, 4096, 8192}}, wide);
+    fill_output(oldest);
+    s.admit({4, 2048});
+    s.wave({{4, 0, 2048}});
+    oldest.pending.pop_front();
+    oldest.pending_count.store(1);
+    s.admit({1, 2048});
+    s.wave({{2, 0, 2048}});
     oldest.mark_cancelled();
     s.retire(2);
+    s.wave({{1, 0, 2048}});
     s.admit({2, 30000});
     s.admit({1, 5000});
     s.wave({{1, 0, 4096}}, wide);
@@ -164,11 +231,8 @@ void tiny_cap_and_backpressure() {
     s.admit({decoder, 64});
     s.admit({4, 30000});
     s.admit({3, 12});
-    for (const auto prompt : {Prompt{2, 1}, Prompt{1, 8}}) {
-        auto& full = s.admit(prompt);
-        full.push_step({});
-        full.push_step({});
-    }
+    for (const auto prompt : {Prompt{2, 1}, Prompt{1, 8}})
+        fill_output(s.admit(prompt));
     s.wave({{decoder, 64, 70}}, {4, 6, true, 1});
     s.wave({{decoder, 70, 76}, {3, 0, 1}}, {4, 7, true, 1});
 }
@@ -184,16 +248,214 @@ void legacy_order() {
     single.admit({1, 5000});
     single.wave({{decoder, 64, 70}, {2, 0, 2042}}, {1, 32768, true, 1});
 }
+
+struct PressureCase {
+    std::array<int, 3> rows;
+    int heavy;
+    int cap;
+    int debt;
+};
+void mixed_pressure(PressureCase input, Location caller = Location::current()) {
+    std::array<Scenario, 4> group;
+    detail::DepWave w(4);
+    for (int i = 0; i < 20; ++i) {
+        auto& job = group[3].admit({i, 64});
+        job.in.options.max_new_tokens = 128;
+        job.pos = job.pend;
+        w.add(3, job, decode_phase, job.pos + 6);
+    }
+    for (int r = 0; r < 3; ++r) {
+        group[r].admit({1, 1});
+        if (input.rows[r] > 1)
+            group[r].admit({2, 8052 + input.rows[r] - 1, 8192});
+    }
+    group[3].admit({21, 2048}).mark_cancelled();
+    group[3].admit({22, 1}).in.abort_ctl = aborted;
+    fill_output(group[1].admit({30, 4096}));
+    fill_output(group[3].admit({30, 4096}));
+    detail::PrefillPressure pressure;
+    for (const auto& s : group)
+        pressure.add(s.rank);
+    expect(pressure.ready == 3 && pressure.heavy == input.heavy, "Wrong rank pressure", caller);
+    int debt = 0;
+    int hold = 0;
+    expect(!detail::dep_decide_skip_prefill(4, w.dec, pressure, debt, hold),
+           "Initial mixed wave held below 36 decodes", caller);
+    const int cap = detail::dep_prefill_cap({4, 32768, true, pressure.heavy});
+    expect(cap == input.cap, "Light ranks changed the mixed cap", caller);
+    for (int r = 0; r < 4; ++r)
+        detail::dep_plan_prefill(group[r].rank, r, w, cap, true);
+    for (int r = 0; r < 3; ++r)
+        expect(w.rows[r] == std::min(input.rows[r], input.cap), "Wrong rank budget", caller);
+    expect(w.rows[3] == 120, "Unavailable prefills scheduled with decode", caller);
+    const auto [ranks, maximum] = detail::dep_planned_prefill_stats(w);
+    expect(ranks == 3 && maximum == std::min(input.rows[0], input.cap),
+           "Wrong planned prefill rows across ranks", caller);
+    debt = detail::dep_next_decode_debt({debt, w.dec, ranks, maximum});
+    expect(debt == input.debt, "Wrong decode debt for a three-rank prefill", caller);
+    expect(detail::dep_decide_skip_prefill(4, w.dec, pressure, debt, hold) == (input.debt > 0),
+           "Mixed wave ignored decode debt", caller);
+    debt = 0;
+    expect(detail::dep_decide_skip_prefill(4, 36, pressure, debt, hold) == (input.heavy < 3),
+           "Light ranks defeated initial decode hold", caller);
+    expect(!detail::dep_decide_skip_prefill(4, 36, pressure, debt, hold),
+           "Three ready ranks held longer than one wave", caller);
+}
+void pressure_boundaries() {
+    mixed_pressure({{30000, 1, 1}, 1, 2048, 1});
+    mixed_pressure({{30000, 30000, 1}, 2, 3072, 1});
+    mixed_pressure({{30000, 30000, 30000}, 3, 4096, 1});
+    mixed_pressure({{30000, 2048, 2048}, 1, 2048, 1});
+    mixed_pressure({{30000, 2049, 2049}, 3, 4096, 1});
+    mixed_pressure({{1024, 1, 1}, 0, 2048, 0});
+    mixed_pressure({{1025, 1, 1}, 0, 2048, 1});
+}
+void pacing_transitions() {
+    struct Tier {
+        int decodes;
+        int small;
+        int big;
+    };
+    for (const auto t : {
+             Tier{15, 0, 0},
+             Tier{16, 0, 1},
+             Tier{35, 0, 1},
+             Tier{36, 1, 3},
+             Tier{55, 1, 3},
+             Tier{56, 3, 4},
+             Tier{75, 3, 4},
+             Tier{76, 4, 6},
+         }) {
+        expect(detail::dep_next_decode_debt({0, t.decodes, 4, 1024}) == t.small,
+               "Wrong decode tier at 1024 rows");
+        expect(detail::dep_next_decode_debt({0, t.decodes, 1, 1025}) == t.big,
+               "Wrong decode tier above 1024 rows");
+    }
+    int debt = 3;
+    int hold = 0;
+    for (int remaining = 2; remaining >= 0; --remaining) {
+        expect(detail::dep_decide_skip_prefill(4, 20, {4, 4}, debt, hold),
+               "Heavy ranks bypassed existing decode debt");
+        debt = detail::dep_next_decode_debt({debt, 20, 0, 0});
+        expect(debt == remaining, "Decode-only wave did not repay one debt");
+    }
+    expect(detail::dep_decide_skip_prefill(4, 36, {1, 1}, debt, hold), "Missing initial hold");
+    expect(detail::dep_decide_skip_prefill(4, 56, {1, 1}, debt, hold), "Missing increased hold");
+    expect(!detail::dep_decide_skip_prefill(4, 36, {2, 1}, debt, hold) && hold == 0,
+           "Lower tier did not release held work");
+    debt = 4;
+    hold = 2;
+    expect(!detail::dep_decide_skip_prefill(4, 0, {1, 1}, debt, hold) && debt == 0 && hold == 0,
+           "Pure prefill retained decode pacing");
+    expect(detail::dep_next_decode_debt({4, 0, 1, 8192}) == 0, "Pure wave incurred decode debt");
+    debt = 1;
+    expect(!detail::dep_decide_skip_prefill(1, 76, {1, 1}, debt, hold) && debt == 0,
+           "Single rank inherited DEP4 decode pacing");
+}
+
+void pending_stages(bool loaded) {
+    Scenario s;
+    auto& rank = s.rank;
+    auto& cache = rank.cache;
+    sglang::engine::SchedulerOptions opt;
+    opt.dep_prefix_rewind = 140;
+    const auto pending = [&](int rows, bool live = false, Location caller = Location::current()) {
+        int running = 0;
+        expect(rank.pending_prefill_rows(opt, running) == rows, "Wrong pending rows", caller);
+        expect(running == static_cast<int>(live), "Wrong admission count", caller);
+    };
+    s.admit({0, 5000, 4096});
+    s.retire(0);
+    const auto j = s.request(16384);
+    rank.q.push_back(j);
+    pending(16384);
+    const auto local = rank.probe(*j, true).prefix;
+    cache.pin_chain(local.tail);
+    std::vector<std::int32_t> pages;
+    expect(cache.reserve_for_staging(16, 0, pages), "Cannot reserve staging pages");
+    j->staging_hit = local.pages * detail::kDepPageToks;
+    rank.staging.splice(rank.staging.end(), rank.q, rank.q.begin());
+    pending(12428);
+    if (!loaded) {
+        cache.free_staging_pages(pages);
+        cache.unpin_chain(local.tail);
+        rank.q.splice(rank.q.begin(), rank.staging, rank.staging.begin());
+        pending(16384);
+        j->mark_cancelled();
+        pending(0);
+        return;
+    }
+    auto& lease = j->lease;
+    const auto prefix = cache.install_external_pages(local, j->in.prompt, {}, pages, lease.pages);
+    lease.canonical_pages = lease.pages;
+    lease.published = prefix.pages;
+    j->hit = prefix.pages * detail::kDepPageToks;
+    rank.staged_ready.splice(rank.staged_ready.end(), rank.staging, rank.staging.begin());
+    pending(8332);
+    opt.dep_prefix_rewind = 0;
+    pending(8192);
+    opt.dep_prefix_rewind = 140;
+    expect(cache.reserve(lease, detail::dep_pages_for(j->pend + 1)), "Cannot admit ready job");
+    rank.staged_ready.pop_front();
+    rank.lanes[0] = j;
+    j->lane = 0;
+    j->mark_admitted(j->hit);
+    j->rbegin = 8052;
+    j->pos = j->rbegin;
+    pending(8332, true);
+    detail::DepWave w(4);
+    detail::dep_plan_prefill(rank, 0, w, 2048, true);
+    expect(w.width == 1 && w.lanes[0][0].end == 10100, "Wrong first post-load interval");
+    pending(8332, true);
+    j->commit_position(w.lanes[0][0].end);
+    pending(6284, true);
+    s.retire(0);
+    pending(0);
+}
+void pending_exclusions() {
+    Scenario s;
+    auto& rank = s.rank;
+    sglang::engine::SchedulerOptions opt;
+    opt.dep_prefix_rewind = 140;
+    rank.q.push_back(s.request(300));
+    rank.q.push_back(s.request(128, true));
+    rank.staging.push_back(s.request(500));
+    rank.staged_ready.push_back(s.request(1000));
+    rank.staged_ready.front()->hit = 512;
+    rank.lanes[0] = s.request(256, true);
+    rank.lanes[0]->lane = 0;
+    rank.lanes[0]->mark_admitted(0);
+    s.admit({decoder, 64});
+    auto& active = s.admit({3, 800});
+    int running = 3;
+    expect(rank.pending_prefill_rows(opt, running) == 2228, "Pending owners not summed once");
+    expect(running == 5, "Running count lost other ranks or included non-lane work");
+    rank.staging.front()->mark_cancelled();
+    rank.staged_ready.front()->in.abort_ctl = aborted;
+    active.mark_cancelled();
+    running = 0;
+    expect(rank.pending_prefill_rows(opt, running) == 300, "Cancelled or aborted work counted");
+    expect(running == 2, "Cancelled active lane retired before release");
+}
 }
 
 int main() {
     try {
         remaining_work_and_replay();
-        oldest_after_exact_limit();
+        no_size_cliff();
+        fitting_oldest();
+        continuous_fitting_arrivals();
+        one_row_refund();
         decode_and_short_prefill_residual();
+        available_after_decode();
         cancellation_and_slot_reuse();
         tiny_cap_and_backpressure();
         legacy_order();
+        pressure_boundaries();
+        pacing_transitions();
+        pending_stages(true);
+        pending_stages(false);
+        pending_exclusions();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "dep_wave.cpp:" << error.what() << '\n';

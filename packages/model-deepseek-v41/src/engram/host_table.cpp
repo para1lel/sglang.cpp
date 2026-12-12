@@ -13,7 +13,9 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -23,33 +25,89 @@ using Devices = std::array<int, dep_ranks>;
 constexpr size_t huge_page = 2UL << 20U;
 constexpr size_t chunk_size = 2UL << 30U;
 constexpr size_t host_reserve = 32UL << 30U;
+constexpr size_t max_kib = std::numeric_limits<size_t>::max() / 1024;
 static_assert(sizeof(size_t) >= 8);
 size_t round_up(size_t bytes, size_t alignment) noexcept {
     return (bytes + alignment - 1) & ~(alignment - 1);
 }
-size_t kib(std::string_view value) noexcept {
+std::optional<size_t> kib(std::string_view value) noexcept {
     const auto pos = value.find_first_not_of(" \t");
     if (pos == std::string_view::npos)
-        return 0;
+        return std::nullopt;
     size_t count = 0;
     const auto* end = value.data() + value.size();
     const auto [tail, ec] = std::from_chars(value.data() + pos, end, count);
-    if (ec != std::errc{} || std::string_view(tail, end) != " kB")
-        return 0;
+    if (ec != std::errc{} || count > max_kib || std::string_view(tail, end) != " kB")
+        return std::nullopt;
     return count;
 }
-void check_headroom(size_t bytes) {
+std::optional<size_t> host_available_kib() {
     std::ifstream meminfo("/proc/meminfo");
     std::string line;
     constexpr std::string_view key = "MemAvailable:";
     while (std::getline(meminfo, line)) {
-        if (!line.starts_with(key))
-            continue;
-        if (kib(std::string_view(line).substr(key.size())) < (host_reserve + bytes) / 1024)
-            throw std::runtime_error("Engram host allocation requires 32 GiB spare MemAvailable");
-        return;
+        if (line.starts_with(key))
+            return kib(std::string_view(line).substr(key.size()));
     }
-    throw std::runtime_error("Cannot verify MemAvailable for Engram host allocation");
+    return std::nullopt;
+}
+std::optional<size_t> node_available_kib(const std::string& id) {
+    std::ifstream meminfo("/sys/devices/system/node/node" + id + "/meminfo");
+    const auto prefix = "Node " + id + " ";
+    constexpr std::array<std::string_view, 4> keys{
+        "MemFree:",
+        "Inactive(file):",
+        "Dirty:",
+        "Writeback:",
+    };
+    std::array<std::optional<size_t>, keys.size()> fields{};
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        std::string_view text(line);
+        if (!text.starts_with(prefix))
+            continue;
+        text.remove_prefix(prefix.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (!text.starts_with(keys[i]))
+                continue;
+            if (fields[i])
+                return std::nullopt;
+            fields[i] = kib(text.substr(keys[i].size()));
+            if (!fields[i])
+                return std::nullopt;
+            break;
+        }
+    }
+    const auto& [free, inactive, dirty, writeback] = fields;
+    if (meminfo.bad() || !free || !inactive || !dirty || !writeback)
+        return std::nullopt;
+    const size_t reclaimable = *inactive - std::min(*inactive, *dirty + *writeback);
+    if (*free > max_kib - reclaimable)
+        return std::nullopt;
+    return *free + reclaimable;
+}
+struct MemoryRequirement {
+    size_t bytes = 0;
+    int node = -1;
+};
+void check_headroom(MemoryRequirement request) {
+    const auto fits = [bytes = request.bytes](size_t available_kib) {
+        const size_t available = available_kib * 1024;
+        return available >= bytes && available - bytes >= host_reserve;
+    };
+    const auto global = host_available_kib();
+    if (!global)
+        throw std::runtime_error("Cannot verify MemAvailable for Engram host allocation");
+    if (!fits(*global))
+        throw std::runtime_error("Engram host allocation requires 32 GiB spare MemAvailable");
+    if (request.node < 0)
+        return;
+    const auto id = std::to_string(request.node);
+    const auto local = node_available_kib(id);
+    if (!local)
+        throw std::runtime_error("Cannot verify Engram host memory on NUMA node " + id);
+    if (!fits(*local))
+        throw std::runtime_error("Engram host allocation requires 32 GiB spare on NUMA node " + id);
 }
 struct Region {
     uintptr_t low = 0, high = 0;
@@ -91,11 +149,11 @@ size_t host_huge_bytes(const void* address, size_t bytes) {
         const auto key = text.substr(0, pos);
         const auto value = text.substr(pos + 1);
         if (key == "KernelPageSize") {
-            region.page_kib = kib(value);
+            region.page_kib = kib(value).value_or(0);
         } else if (key == "AnonHugePages") {
-            region.anon_huge_kib = kib(value);
+            region.anon_huge_kib = kib(value).value_or(0);
         } else if (key == "Rss") {
-            region.rss_kib = kib(value);
+            region.rss_kib = kib(value).value_or(0);
         } else if (key == "VmFlags" && !value.contains(" pf ")) {
             const auto extent_kib = (region.high - region.low) / 1024;
             if (region.anon_huge_kib == extent_kib ||
@@ -243,6 +301,7 @@ bool allocate_vmm(Allocation& alloc, const Devices& devices, size_t bytes) {
         return false;
     const size_t alignment = std::max(huge_page, gran);
     const size_t extent = round_up(bytes, alignment);
+    check_headroom({.bytes = extent, .node = node});
     alloc.table.mapped_bytes = extent;
     alloc.chunks.resize((extent + chunk_size - 1) / chunk_size);
     if (cuMemAddressReserve(&alloc.base, extent, alignment, 0, 0) != CUDA_SUCCESS)
@@ -251,7 +310,8 @@ bool allocate_vmm(Allocation& alloc, const Devices& devices, size_t bytes) {
     size_t offset = 0;
     for (auto& chunk : alloc.chunks) {
         const size_t len = std::min(chunk_size, extent - offset);
-        check_headroom(len);
+        if (offset != 0)
+            check_headroom({.bytes = extent - offset, .node = node});
         if (cuMemCreate(&chunk.handle, len, &prop, 0) != CUDA_SUCCESS)
             return false;
         chunk.owned = true;
@@ -287,7 +347,7 @@ bool bind_node(const Allocation& alloc) {
     return std::invoke(::syscall, SYS_mbind, alloc.host, alloc.table.mapped_bytes, MPOL_BIND,
                        mask.data(), maxnode, 0UL) == 0;
 }
-void prefault(void* address, size_t bytes) {
+void prefault(void* address, size_t bytes, int node) {
     const long page = sysconf(_SC_PAGESIZE);
     if (page <= 0)
         throw std::runtime_error("Cannot determine Engram host page size");
@@ -295,7 +355,7 @@ void prefault(void* address, size_t bytes) {
     auto* base = static_cast<char*>(address);
     for (size_t offset = 0; offset < bytes; offset += chunk_size) {
         const size_t len = std::min(chunk_size, bytes - offset);
-        check_headroom(len);
+        check_headroom({.bytes = bytes - offset, .node = node});
         parallel_ranges(len / stride, [=](size_t begin, size_t end) {
             for (size_t i = begin; i < end; ++i)
                 base[offset + (i * stride)] = 0;
@@ -308,6 +368,7 @@ void allocate_anonymous(Allocation& alloc, const Devices& devices, size_t bytes)
             attribute(dev, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY) != 1)
             throw std::runtime_error("Engram host registration unavailable on a rank device");
     const size_t extent = round_up(bytes, huge_page);
+    check_headroom({.bytes = extent});
     alloc.table.mapped_bytes = extent;
     alloc.anonymous = mmap(nullptr, extent + huge_page, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -318,14 +379,8 @@ void allocate_anonymous(Allocation& alloc, const Devices& devices, size_t bytes)
     if (!bind_node(alloc))
         alloc.table.numa_node = -1;
     static_cast<void>(madvise(alloc.host, extent, MADV_HUGEPAGE));
-    prefault(alloc.host, extent);
-#ifdef MADV_COLLAPSE
-    constexpr int collapse = MADV_COLLAPSE;
-#else
-    constexpr int collapse = 25;
-#endif
-    static_cast<void>(madvise(alloc.host, extent, collapse));
-    check_headroom(0);
+    prefault(alloc.host, extent, alloc.table.numa_node);
+    check_headroom({.bytes = 0, .node = alloc.table.numa_node});
     check_cuda(
         cudaHostRegister(alloc.host, extent, cudaHostRegisterMapped | cudaHostRegisterPortable),
         "Register Engram host table");
@@ -362,16 +417,15 @@ std::shared_ptr<const EngramHostTable> load_engram_host_table(const Devices& dev
     if (!retry_engram_host_releases())
         throw std::runtime_error("Previous Engram host cleanup still pending");
     const size_t bytes = rows * sizeof(EngramPackedRow);
-    check_headroom(round_up(bytes, huge_page));
     std::shared_ptr<Allocation> alloc(new Allocation(), dispose);
     if (!allocate_vmm(*alloc, devices, bytes)) {
         if (!release_vmm(*alloc))
             throw std::runtime_error("Cannot unwind Engram host VMM allocation");
         allocate_anonymous(*alloc, devices, bytes);
     }
-    check_headroom(0);
+    check_headroom({.bytes = 0, .node = alloc->table.numa_node});
     pack(alloc->host, source);
-    check_headroom(0);
+    check_headroom({.bytes = 0, .node = alloc->table.numa_node});
     auto& table = alloc->table;
     table.total_rows = source.rows;
     table.huge_page_bytes = host_huge_bytes(alloc->host, table.mapped_bytes);

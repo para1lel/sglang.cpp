@@ -46,6 +46,7 @@ LINK = [
 ]
 WRAPPED = (
     "cuDeviceGetAttribute",
+    "cuMemAddressReserve",
     "cuMemMap",
     "cuMemSetAccess",
     "cuMemUnmap",
@@ -54,6 +55,8 @@ WRAPPED = (
     "cudaHostRegister",
     "cudaHostGetDevicePointer",
     "cudaHostUnregister",
+    "_ZNSt13basic_filebufIcSt11char_traitsIcEE4openEPKcSt13_Ios_Openmode",
+    "mmap",
     "madvise",
     "munmap",
 )

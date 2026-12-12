@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -14,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 namespace model = sglang::deepseek_v41;
@@ -35,11 +38,27 @@ constexpr size_t node_count = 4096;
 constexpr size_t word_bits = std::numeric_limits<unsigned long>::digits;
 using NodeMask = std::array<unsigned long, node_count / word_bits>;
 
-enum class Path { vmm, fallback, collapse_failure, partial };
+constexpr int unavailable_node = 65535;
+enum class Path { vmm, fallback, advice_failure, partial };
+enum class Memory {
+    system,
+    low_global,
+    low,
+    cached,
+    dirty,
+    after_map,
+    malformed,
+    missing,
+    overflow,
+    unavailable,
+};
 struct Observation {
     Path path = Path::vmm;
     int requested_node = -1;
-    bool collapse_before_pin = false, injected = false;
+    Memory memory = Memory::system;
+    int allocation_node = -1;
+    bool read_global = false, read_node = false;
+    bool advised = false, injected = false, pin_attempted = false, hidden_smaps = false;
     CUdeviceptr base = 0;
     CUmemGenericAllocationHandle handle{};
     size_t extent = 0;
@@ -48,7 +67,8 @@ struct Observation {
     std::array<void*, devices.size()> aliases{};
     size_t ranks = 0;
     bool mapped = false, owned = false, reserved = false;
-    bool registered = false, anonymous = false;
+    bool registered = false;
+    void* anonymous = MAP_FAILED;
     bool denied = false, alias_failed = false, hold = false, invalid = false;
     unsigned blocked = 0;
 };
@@ -75,9 +95,38 @@ void driver(CUresult result, const char* operation) {
     static_cast<void>(cuGetErrorName(result, &name));
     throw std::runtime_error(std::string(operation) + ": " + (name != nullptr ? name : "unknown"));
 }
+std::string node_info(int node, Memory memory) {
+    const auto prefix = "Node " + std::to_string(node) + " ";
+    std::string free = "67108864 kB";
+    std::string inactive = "0 kB";
+    if (memory == Memory::low)
+        free = "33558527 kB";
+    if (memory == Memory::after_map && observed().mapped)
+        free = "33554431 kB";
+    if (memory == Memory::cached || memory == Memory::dirty) {
+        free = "1048576 kB";
+        inactive = observed().path == Path::vmm ? "67108864 kB" : "33558528 kB";
+        if (memory == Memory::dirty)
+            inactive = "33554432 kB";
+    }
+    if (memory == Memory::malformed)
+        inactive = "67108864 MB";
+    if (memory == Memory::overflow)
+        inactive = "18014398509481984 kB";
+    auto text = prefix + "MemFree:    " + free + "\n" + prefix + "Inactive(file): " + inactive +
+                "\n" + prefix + "Dirty: 524288 kB\n";
+    if (memory != Memory::missing)
+        text += prefix + "Writeback: 524288 kB\n";
+    return text;
+}
 }
 
 extern "C" {
+using Open = std::filebuf*(std::filebuf*, const char*, std::ios::openmode);
+Open real_open asm("__real__ZNSt13basic_filebufIcSt11char_traitsIcEE4openEPKcSt13_Ios_Openmode");
+Open open_file asm("__wrap__ZNSt13basic_filebufIcSt11char_traitsIcEE4openEPKcSt13_Ios_Openmode");
+decltype(cuMemAddressReserve) real_reserve asm("__real_cuMemAddressReserve");
+decltype(cuMemAddressReserve) reserve_address asm("__wrap_cuMemAddressReserve");
 decltype(cuDeviceGetAttribute) real_attribute asm("__real_cuDeviceGetAttribute");
 decltype(cuDeviceGetAttribute) get_attribute asm("__wrap_cuDeviceGetAttribute");
 decltype(cuMemMap) real_map asm("__real_cuMemMap");
@@ -97,37 +146,82 @@ AliasLookup real_alias asm("__real_cudaHostGetDevicePointer");
 AliasLookup get_alias asm("__wrap_cudaHostGetDevicePointer");
 decltype(cudaHostUnregister) real_unregister asm("__real_cudaHostUnregister");
 decltype(cudaHostUnregister) unregister_host asm("__wrap_cudaHostUnregister");
+decltype(mmap) real_mmap asm("__real_mmap");
+decltype(mmap) map_host asm("__wrap_mmap");
 decltype(madvise) real_advise asm("__real_madvise");
 decltype(madvise) advise_host asm("__wrap_madvise");
 decltype(munmap) real_munmap asm("__real_munmap");
 decltype(munmap) unmap_host asm("__wrap_munmap");
 
+std::filebuf* open_file(std::filebuf* file, const char* name, std::ios::openmode mode) {
+    auto& s = observed();
+    const std::string_view path = name;
+    constexpr std::string_view nodes = "/sys/devices/system/node/node";
+    if (s.path == Path::advice_failure && path == "/proc/self/smaps") {
+        s.hidden_smaps = true;
+        return nullptr;
+    }
+    if (s.memory == Memory::system || (path != "/proc/meminfo" && !path.starts_with(nodes)))
+        return real_open(file, name, mode);
+    std::string text;
+    if (path == "/proc/meminfo") {
+        s.read_global = true;
+        text = s.memory == Memory::low_global ? "MemAvailable: 33558527 kB\n"
+                                              : "MemAvailable: 268435456 kB\n";
+    } else {
+        require(path == std::string(nodes) + std::to_string(s.allocation_node) + "/meminfo",
+                "read headroom for the wrong NUMA node");
+        s.read_node = true;
+        if (s.memory == Memory::unavailable)
+            return nullptr;
+        text = node_info(s.allocation_node, s.memory);
+    }
+    const std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), std::fclose);
+    require(input && std::fwrite(text.data(), 1, text.size(), input.get()) == text.size() &&
+                std::fflush(input.get()) == 0,
+            "cannot prepare memory information");
+    const auto source = "/proc/self/fd/" + std::to_string(fileno(input.get()));
+    return real_open(file, source.c_str(), mode);
+}
 CUresult get_attribute(int* value, CUdevice_attribute attr, CUdevice device) {
     auto& s = observed();
-    if (s.requested_node >= 0 && device == devices.front()) {
-        if (attr == CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID) {
+    if (device == devices.front() && attr == CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID) {
+        if (s.requested_node >= 0)
             *value = s.requested_node;
-            return CUDA_SUCCESS;
-        }
-        if (attr == CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) {
-            s.denied = true;
-            *value = 0;
-            return CUDA_SUCCESS;
-        }
+        else if (const auto result = real_attribute(value, attr, device); result != CUDA_SUCCESS)
+            return result;
+        s.allocation_node = *value;
+        return CUDA_SUCCESS;
+    }
+    if (s.requested_node >= 0 && device == devices.front() &&
+        attr == CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) {
+        s.denied = true;
+        *value = 0;
+        return CUDA_SUCCESS;
     }
     return real_attribute(value, attr, device);
+}
+CUresult reserve_address(CUdeviceptr* ptr, size_t size, size_t alignment, CUdeviceptr address,
+                         unsigned long long flags) {
+    auto& s = observed();
+    const auto result = real_reserve(ptr, size, alignment, address, flags);
+    if (result == CUDA_SUCCESS) {
+        if (!released_vmm())
+            s.invalid = true;
+        s.base = *ptr;
+        s.extent = size;
+        s.reserved = true;
+    }
+    return result;
 }
 
 CUresult map_chunk(CUdeviceptr ptr, size_t size, size_t offset, CUmemGenericAllocationHandle handle,
                    unsigned long long flags) {
     auto& s = observed();
-    if (s.owned || s.reserved)
+    if (s.owned || !s.reserved || ptr != s.base || size != s.extent)
         s.invalid = true;
-    s.base = ptr;
-    s.extent = size;
     s.handle = handle;
     s.owned = true;
-    s.reserved = true;
     if (s.path == Path::partial) {
         s.denied = true;
         return CUDA_ERROR_NOT_SUPPORTED;
@@ -140,7 +234,7 @@ CUresult set_access(CUdeviceptr ptr, size_t size, const CUmemAccessDesc* desc, s
     auto& s = observed();
     if (!s.mapped || ptr != s.base || size != s.extent)
         s.invalid = true;
-    if (s.path == Path::fallback || s.path == Path::collapse_failure) {
+    if (s.path == Path::fallback || s.path == Path::advice_failure) {
         s.denied = true;
         return CUDA_ERROR_NOT_SUPPORTED;
     }
@@ -177,15 +271,32 @@ CUresult free_address(CUdeviceptr ptr, size_t size) {
         s.reserved = false;
     return result;
 }
+void* map_host(void* ptr, size_t size, int prot, int flags, int fd, off_t offset) noexcept {
+    auto& s = observed();
+    auto* region = real_mmap(ptr, size, prot, flags, fd, offset);
+    if (region != MAP_FAILED && s.denied && size > huge_page) {
+        if (s.anonymous != MAP_FAILED || !released_vmm())
+            s.invalid = true;
+        s.anonymous = region;
+        s.host_bytes = size - huge_page;
+    }
+    return region;
+}
 int advise_host(void* ptr, size_t size, int advice) noexcept {
     auto& s = observed();
-    if (advice != collapse)
+    if (advice == collapse) {
+        s.invalid = true;
+        errno = EINVAL;
+        return -1;
+    }
+    if (advice != MADV_HUGEPAGE)
         return real_advise(ptr, size, advice);
-    if (s.host != nullptr || s.registered)
+    const auto offset = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(s.anonymous);
+    if (s.advised || s.pin_attempted || offset >= huge_page || s.host_bytes != size)
         s.invalid = true;
     s.host = ptr;
-    s.host_bytes = size;
-    if (s.path == Path::collapse_failure) {
+    s.advised = true;
+    if (s.path == Path::advice_failure) {
         s.injected = true;
         errno = EAGAIN;
         return -1;
@@ -194,13 +305,17 @@ int advise_host(void* ptr, size_t size, int advice) noexcept {
 }
 cudaError_t register_host(void* ptr, size_t size, unsigned flags) {
     auto& s = observed();
-    s.collapse_before_pin = s.host == ptr && s.host_bytes == size;
+    s.pin_attempted = true;
+    const auto page = sysconf(_SC_PAGESIZE);
+    require(page > 0 && size % static_cast<size_t>(page) == 0, "invalid prefault granularity");
+    std::vector<unsigned char> resident(size / static_cast<size_t>(page));
+    require(s.advised && s.host == ptr && s.host_bytes == size &&
+                mincore(ptr, size, resident.data()) == 0 &&
+                std::ranges::all_of(resident, [](unsigned char bit) { return (bit & 1U) != 0; }),
+            "missing MADV_HUGEPAGE or prefault before registration");
     constexpr unsigned required = cudaHostRegisterMapped | cudaHostRegisterPortable;
     if (!released_vmm() || !current(devices.front()) || (flags & required) != required)
         s.invalid = true;
-    s.host = ptr;
-    s.host_bytes = size;
-    s.anonymous = true;
     const auto result = real_register(ptr, size, flags);
     s.registered = result == cudaSuccess;
     return result;
@@ -233,17 +348,21 @@ cudaError_t unregister_host(void* host) {
 }
 int unmap_host(void* ptr, size_t size) noexcept {
     auto& s = observed();
-    if (!s.anonymous)
+    if (s.anonymous == MAP_FAILED)
         return real_munmap(ptr, size);
-    const auto offset = reinterpret_cast<uintptr_t>(s.host) - reinterpret_cast<uintptr_t>(ptr);
-    if (s.registered || offset >= huge_page || size != s.host_bytes + huge_page)
+    if (s.registered || ptr != s.anonymous || size != s.host_bytes + huge_page)
         s.invalid = true;
+    if (s.memory == Memory::low && s.host != nullptr && !s.pin_attempted) {
+        unsigned char resident = 0;
+        if (mincore(s.host, 1, &resident) != 0 || (resident & 1U) != 0)
+            s.invalid = true;
+    }
     const int result = real_munmap(ptr, size);
     if (result == 0) {
         unsigned char resident = 0;
         if (mincore(ptr, 1, &resident) != -1 || errno != ENOMEM)
             s.invalid = true;
-        s.anonymous = false;
+        s.anonymous = MAP_FAILED;
     }
     return result;
 }
@@ -313,7 +432,8 @@ auto load(std::string_view packed) {
 }
 void check_vmm(const detail::EngramHostTable& table) {
     const auto& s = observed();
-    require(s.mapped && s.owned && s.reserved && !s.anonymous, "missing live VMM backing");
+    require(s.mapped && s.owned && s.reserved && s.anonymous == MAP_FAILED,
+            "missing live VMM backing");
     CUmemAllocationProp prop{};
     driver(cuMemGetAllocationPropertiesFromHandle(&prop, s.handle), "VMM allocation properties");
     int node = -1;
@@ -362,11 +482,15 @@ void check_binding(const detail::EngramHostTable& table) {
 void check_fallback(const detail::EngramHostTable& table) {
     const auto& s = observed();
     require(s.denied && released_vmm(), "failed VMM setup was not unwound before fallback");
-    require(s.registered && s.anonymous && s.ranks == devices.size(), "missing registered region");
-    require(s.collapse_before_pin, "MADV_COLLAPSE did not cover the region before registration");
-    if (s.path == Path::collapse_failure)
-        require(s.injected, "MADV_COLLAPSE fault was not injected");
-    if (s.requested_node >= 0)
+    require(s.registered && s.anonymous != MAP_FAILED && s.ranks == devices.size(),
+            "missing registered region");
+    if (s.path == Path::advice_failure) {
+        require(s.injected, "MADV_HUGEPAGE fault was not injected");
+        require(s.hidden_smaps && table.huge_page_bytes == 0, "claimed unobserved huge pages");
+    }
+    if (s.requested_node == unavailable_node)
+        require(table.numa_node == -1 && !s.read_node, "failed bind retained a node constraint");
+    else if (s.requested_node >= 0)
         check_binding(table);
     const auto address = reinterpret_cast<uintptr_t>(s.host);
     require(table.vmm_alignment_bytes == 0 && table.mapped_bytes == s.host_bytes &&
@@ -377,7 +501,8 @@ void check_fallback(const detail::EngramHostTable& table) {
 }
 void check_released() {
     const auto& s = observed();
-    require(released_vmm() && !s.registered && !s.anonymous, "mapping resources still live");
+    require(released_vmm() && !s.registered && s.anonymous == MAP_FAILED,
+            "mapping resources still live");
     require(!s.invalid && current(caller), "invalid mapping transition or device change");
     require(detail::retry_engram_host_releases(), "unexpected pending release");
 }
@@ -389,13 +514,17 @@ void check_deferred() {
     if (s.path == Path::vmm)
         require(s.mapped && s.reserved, "freed reservation before successful unmap");
     else
-        require(s.registered && s.anonymous, "unmapped memory while still registered");
+        require(s.registered && s.anonymous != MAP_FAILED, "unmapped memory while registered");
     s.hold = false;
     require(detail::retry_engram_host_releases(), "deferred cleanup failed after clearing fault");
 }
-void shared_release(Path path, std::string_view expected, bool defer, int node = -1) {
-    observed() = {.path = path, .requested_node = node};
+void shared_release(Path path, std::string_view expected, bool defer, int node = -1,
+                    Memory memory = Memory::system) {
+    observed() = {.path = path, .requested_node = node, .memory = memory};
     auto owner = load(expected);
+    if (memory != Memory::system)
+        require(observed().read_global && observed().read_node == (node != unavailable_node),
+                "wrong headroom checks for the selected memory policy");
     const std::weak_ptr weak(owner);
     require(owner && current(caller), "load failed to publish a table or restore caller device");
     std::array<model::RankWeights, devices.size()> ranks{};
@@ -423,7 +552,8 @@ void shared_release(Path path, std::string_view expected, bool defer, int node =
                   << " mapped_bytes=" << last->mapped_bytes
                   << " huge_page_bytes=" << last->huge_page_bytes;
         if (path != Path::vmm)
-            std::cout << " collapse_before_pin=1 injected_eagain=" << observed().injected;
+            std::cout << " madv_hugepage=1 injected_eagain=" << observed().injected
+                      << " smaps_unavailable=" << observed().hidden_smaps;
         std::cout << '\n';
     }
     observed().hold = defer;
@@ -432,6 +562,29 @@ void shared_release(Path path, std::string_view expected, bool defer, int node =
     if (defer)
         check_deferred();
     check_released();
+}
+void refused_memory(std::string_view expected, Memory memory, int node = -1) {
+    auto& s = observed();
+    s = {.path = node < 0 ? Path::vmm : Path::fallback, .requested_node = node, .memory = memory};
+    try {
+        static_cast<void>(load(expected));
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        const bool global = memory == Memory::low_global;
+        const auto id = std::to_string(s.allocation_node);
+        const auto field = global ? "MemAvailable" : "NUMA node " + id;
+        const bool shortage = global || memory == Memory::low || memory == Memory::dirty ||
+                              memory == Memory::after_map;
+        require(s.read_global && (global || s.read_node) && message.contains(field) &&
+                    message.contains(shortage ? "32 GiB spare" : "Cannot verify"),
+                "wrong memory rejection");
+        require((s.base != 0) == (memory == Memory::after_map) && !s.pin_attempted &&
+                    s.denied == (node >= 0),
+                "rejected memory at the wrong allocation boundary");
+        check_released();
+        return;
+    }
+    throw std::runtime_error("published a table with insufficient or invalid node headroom");
 }
 void allowed_nodes(std::string_view expected) {
     NodeMask allowed{};
@@ -461,7 +614,8 @@ void allowed_nodes(std::string_view expected) {
             std::cout << "NUMA binding unavailable node=" << node << " errno=" << error << '\n';
             continue;
         }
-        shared_release(Path::fallback, expected, false, static_cast<int>(node));
+        refused_memory(expected, Memory::low, static_cast<int>(node));
+        shared_release(Path::fallback, expected, false, static_cast<int>(node), Memory::cached);
         ++tested;
     }
     std::cout << "NUMA bindings checked=" << tested << '\n';
@@ -495,7 +649,15 @@ int main(int argc, char* const* argv) {
             shared_release(path, expected, false);
             shared_release(path, expected, true);
         }
-        shared_release(Path::collapse_failure, expected, false);
+        shared_release(Path::advice_failure, expected, false);
+        constexpr std::array rejected{
+            Memory::low_global, Memory::low,     Memory::dirty,    Memory::after_map,
+            Memory::malformed,  Memory::missing, Memory::overflow, Memory::unavailable,
+        };
+        for (const auto memory : rejected)
+            refused_memory(expected, memory);
+        shared_release(Path::vmm, expected, false, -1, Memory::cached);
+        shared_release(Path::fallback, expected, false, unavailable_node, Memory::low);
         allowed_nodes(expected);
         partial_setup(expected);
         for (const auto device : devices) {

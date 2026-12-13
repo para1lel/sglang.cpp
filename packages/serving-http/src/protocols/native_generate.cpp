@@ -442,15 +442,35 @@ Vec<BatchPrompt> build_ol_items(const Tok& tok, OlReq& q, BatchRequestId& id) {
     return items;
 }
 
+struct Registration {
+    NGen* owner;
+    RidVec ids;
+    explicit Registration(NGen& ng) : owner(&ng) {
+    }
+    Registration(const Registration&) = delete;
+    Registration& operator=(const Registration&) = delete;
+    Registration(Registration&&) = delete;
+    Registration& operator=(Registration&&) = delete;
+    ~Registration() {
+        release();
+    }
+    void release();
+};
+
 bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, OlReq& q,
-                     BatchRequestId& id) {
+                     Registration& reg) {
     EventStream s(c, EventStream::Format::ndjson);
-    if (disconnected(c))
+    if (disconnected(c)) {
+        reg.release();
         return false;
+    }
     try {
+        auto& id = *reg.ids.front();
         auto items = build_ol_items(tok, q, id);
-        if (q.stream && !s.start())
+        if (q.stream && !s.start()) {
+            reg.release();
             return false;
+        }
         if (!slot) {
             id.finish_abort();
             throw Run("Request aborted in waiting queue");
@@ -473,6 +493,7 @@ bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, 
                 return s.write(ol_frame(q.chat, d, false, tk->model_name()));
             };
         const auto res = svc.generate_batch(*slot, items, cb, c.dp_rank());
+        reg.release();
         if (!res || disconnected(c))
             return false;
         const auto& r = res->front();
@@ -491,11 +512,11 @@ bool complete_ollama(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok, 
             ol_frame(q.chat, dec.decode(r, true), true, tk->model_name(), true,
                      std::array<Sz, 3>{ns, items[0].prompt.size(), r.output_token_ids.size()}));
     } catch (const std::exception& e) {
+        reg.release();
         std::cerr << "Ollama generation failed: " << e.what() << '\n';
         return !s.started() && !disconnected(c) && wjson(c, kErr, R"({"error":"Internal error"})");
     }
 }
-
 }
 
 struct NativeGenerate {
@@ -620,18 +641,10 @@ struct NativeGenerate {
             }
     }
 
-    std::shared_ptr<RidVec> register_ids(const GenerateInput& in) {
+    std::shared_ptr<Registration> register_ids(const GenerateInput& in) {
         auto rids = parse_rids(in);
-        auto reg = std::shared_ptr<RidVec>(new RidVec(), [this](RidVec* p) {
-            {
-                const Lk lk(mx);
-                for (const auto& it : *p)
-                    if (const auto e = ids.find(it->value); e != ids.end() && e->second == it.get())
-                        ids.erase(e);
-            }
-            delete p;
-        });
-        reg->reserve(rids.size());
+        auto reg = std::make_shared<Registration>(*this);
+        reg->ids.reserve(rids.size());
         const Lk lk(mx);
         for (auto& rid : rids) {
             Str id;
@@ -644,7 +657,7 @@ struct NativeGenerate {
             }
             auto e = std::make_unique<BatchRequestId>(std::move(id));
             ids.emplace(e->value, e.get());
-            reg->push_back(std::move(e));
+            reg->ids.push_back(std::move(e));
         }
         return reg;
     }
@@ -691,49 +704,68 @@ struct NativeGenerate {
 
 namespace {
 
-bool emit_gen(const Socket& c, const GenerateInput& in, const Vec<BatchPrompt>& items,
-              const Vec<Dres>& res, const Tokenizer& tok, NativeGenerate::STurn* turn) {
+void Registration::release() {
+    if (owner == nullptr)
+        return;
+    const Lk lk(owner->mx);
+    for (const auto& id : ids) {
+        const auto it = owner->ids.find(id->value);
+        if (it != owner->ids.end() && it->second == id.get())
+            owner->ids.erase(it);
+    }
+    owner = nullptr;
+}
+
+Str generate_body(const GenerateInput& in, const Vec<BatchPrompt>& items, const Vec<Dres>& res,
+                  const Tokenizer& tok) {
     if (in.indexed()) {
         Vec<Str> o(items.size());
         for (Sz i = 0; i < items.size(); ++i)
             o[i] = GenResp(items[i], tok).frame(i, res[i], true);
-        return wjson(c, kOk, join_raw(o));
+        return join_raw(o);
     }
-    if (disconnected(c))
-        return false;
-    const auto o = GenResp(items[0], tok).frame({}, res.front(), true);
-    if (turn != nullptr)
-        turn->finish(res.front());
-    return wjson(c, kOk, o);
+    return GenResp(items[0], tok).frame({}, res.front(), true);
 }
 
 bool abort_gen(EventStream& s, const Socket& c, const GenerateInput& in,
-               const Vec<BatchPrompt>& items, const RidVec& rids, const Tokenizer& tok) {
-    for (const auto& r : rids)
+               const Vec<BatchPrompt>& items, Registration& reg, const Tokenizer& tok) {
+    for (const auto& r : reg.ids)
         r->finish_abort();
+    reg.release();
     Dres ab{};
     ab.finish_reason = DecoderFinishReason::aborted;
     if (!in.stream)
-        return emit_gen(c, in, items, Vec<Dres>(items.size(), ab), tok, nullptr);
+        return wjson(c, kOk, generate_body(in, items, Vec<Dres>(items.size(), ab), tok));
     for (Sz i = 0; i < items.size(); ++i)
         if (!s.write(GenResp(items[i], tok).frame(in.indexed() ? Opt<Sz>(i) : kNo, ab, true)))
             return false;
     return s.write("[DONE]") && s.end();
 }
 
-bool complete_generate(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok,
-                       const GenerateInput& in, Vec<BatchPrompt>& items, const RidVec& rids,
-                       NativeGenerate::STurn* turn) {
+bool complete_generate(const Socket& c, NGen& ng, Opt<int> slot, const GenerateInput& in,
+                       Registration& reg, NGen::Session* sess) {
     EventStream s(c);
-    if (disconnected(c))
+    if (disconnected(c)) {
+        reg.release();
         return false;
+    }
     try {
+        const auto& tok = *ng.tok;
+        Opt<NGen::STurn> turn;
+        if (sess != nullptr)
+            turn.emplace(ng, *sess, reg.ids.front()->value, in);
+        auto items = parse_generate_prompts(in, tok, turn ? &turn->history : nullptr);
+        if (turn && slot)
+            turn->reserve(items.front());
         for (Sz i = 0; i < items.size(); ++i)
-            items[i].request_id = rids[i].get();
-        if (in.stream && !s.start())
+            items[i].request_id = reg.ids[i].get();
+        if (in.stream && !s.start()) {
+            turn.reset();
+            reg.release();
             return false;
+        }
         if (!slot)
-            return abort_gen(s, c, in, items, rids, tok.get());
+            return abort_gen(s, c, in, items, reg, tok.get());
         BatchCallbacks cb{[&] { return disconnected(c); }, {}, {}, {}, false};
         Vec<GenResp> gs;
         if (in.stream) {
@@ -746,15 +778,21 @@ bool complete_generate(const Socket& c, Bsvc& svc, Opt<int> slot, const Tok& tok
             cb.on_stream_poll = [&] { return s.poll(); };
             cb.on_wave_batch = wave_batch(s);
         }
-        const auto res = svc.generate_batch(*slot, items, cb, c.dp_rank());
-        if (!res)
+        const auto res = ng.svc->generate_batch(*slot, items, cb, c.dp_rank());
+        if (!res || (!in.stream && disconnected(c))) {
+            turn.reset();
+            reg.release();
             return false;
-        if (!in.stream)
-            return emit_gen(c, in, items, *res, tok.get(), turn);
-        if (turn != nullptr)
+        }
+        const auto body = in.stream ? Str{} : generate_body(in, items, *res, tok.get());
+        if (turn) {
             turn->finish(res->front());
-        return s.write("[DONE]") && s.end();
+            turn.reset();
+        }
+        reg.release();
+        return in.stream ? s.write("[DONE]") && s.end() : wjson(c, kOk, body);
     } catch (const std::exception& e) {
+        reg.release();
         completion_failure(s, e, true);
         return false;
     }
@@ -782,12 +820,11 @@ int ol_gen(NGen& d, const Socket& c, const Req& r, bool chat, Opt<QueuedGenerate
         return 1;
     }
     const auto reg = d.register_ids(GenerateInput());
-    const std::shared_ptr<BatchRequestId> id(reg, (*reg)[0].get());
     out.emplace(QueuedGenerate{
-        [svc = d.svc, tok = d.tok, q = std::move(q), id](const Socket& s, Opt<int> slot) mutable {
-            complete_ollama(s, *svc, slot, *tok, q, *id);
+        [svc = d.svc, tok = d.tok, q = std::move(q), reg](const Socket& s, Opt<int> slot) mutable {
+            complete_ollama(s, *svc, slot, *tok, q, *reg);
         },
-        [id] { return id->aborted_waiting(); },
+        [reg] { return reg->ids.front()->aborted_waiting(); },
     });
     return 2;
 }
@@ -805,18 +842,9 @@ QueuedGenerate ng_prepare(NGen& ng, const Socket& conn, Sv body) {
     return QueuedGenerate{
         [st = &ng, in = std::move(in), sess = std::move(sess), reg](const Socket& c,
                                                                     Opt<int> slot) {
-            if (disconnected(c))
-                return;
-            Opt<NGen::STurn> turn;
-            if (sess)
-                turn.emplace(*st, *sess, reg->front()->value, in);
-            auto items = parse_generate_prompts(in, *st->tok, turn ? &turn->history : nullptr);
-            if (turn && slot)
-                turn->reserve(items.front());
-            complete_generate(c, *st->svc, slot, *st->tok, in, items, *reg,
-                              turn ? &*turn : nullptr);
+            complete_generate(c, *st, slot, in, *reg, sess.get());
         },
-        [reg] { return all_of(*reg, [](const auto& it) { return it->aborted_waiting(); }); },
+        [reg] { return all_of(reg->ids, [](const auto& it) { return it->aborted_waiting(); }); },
     };
 }
 

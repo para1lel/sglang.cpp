@@ -105,10 +105,10 @@ struct TargetLayerSlot {
     bool ret_dec;
 };
 struct TargetForwardPrep {
-    std::array<const DecodeBucket*, dep_ranks> bkts{};
+    std::array<const DecodeBucket*, max_ranks> bkts{};
     const TpDecodeBucket* tp_bkt = nullptr;
-    std::array<bool, dep_ranks> ret_dec{};
-    std::array<int32_t, dep_ranks> brows{};
+    std::array<bool, max_ranks> ret_dec{};
+    std::array<int32_t, max_ranks> brows{};
     bool all_fused = false;
     bool valid = false;
 };
@@ -118,7 +118,8 @@ struct TargetState {
     void* gpu_ctx{};
     SglangGpuCommGroupV2* group{};
     ParallelConfig parallel{};
-    std::array<std::unique_ptr<TargetRankState>, dep_ranks> ranks;
+    int32_t world_size = 0;
+    std::array<std::unique_ptr<TargetRankState>, max_ranks> ranks;
     std::unique_ptr<Engram> engram;
     std::unique_ptr<MegaMoeWorkspace> mega_ffn;
     std::vector<TpDecodeBucket> tp_graphs;
@@ -147,9 +148,8 @@ struct TargetState {
                             std::span<const OrdinarySample> ord, bool verify);
     void prepare_tp_attention(const TargetAttentionSpec& b, bool pure_graph);
     bool can_device_handoff() const noexcept;
-    void
-    forward_from_draft(const std::array<DraftModel*, dep_ranks>& drafts,
-                       const std::array<std::span<const std::array<int32_t, 4>>, dep_ranks>& a);
+    void forward_from_draft(std::span<DraftModel* const> drafts,
+                            std::span<const std::span<const std::array<int32_t, 4>>> a);
     bool try_tp_attn_commit_graph(std::span<const int32_t> ends,
                                   cudaGraphExec_t extra_exec = nullptr);
 };

@@ -207,7 +207,7 @@ struct ShardTransfer {
         std::vector<Copy> tensors;
         size_t bytes = 0;
     };
-    std::array<Transfer, dep_ranks> ranks;
+    std::array<Transfer, max_ranks> ranks;
     std::vector<std::unique_ptr<char[]>> output_weights;
 };
 size_t alloc_off(size_t& total, size_t bytes) {
@@ -297,8 +297,8 @@ RankSlice shard_expert_slice(ShardTransfer& xfer, const Tensor& w, const Tensor&
     const int cols = pos.ex < 0 ? w.cols : w.cols * 2;
     if (!sh)
         return {data, scale_data, w.rows, cols};
-    const auto off = as<size_t>(tp_layer_inter_offset({pos.lid, pos.rank}));
-    const auto wd = as<size_t>(tp_layer_inter({pos.lid, pos.rank}));
+    const auto off = as<size_t>(tp_layer_inter_offset({pos.lid, pos.rank, par.tp}));
+    const auto wd = as<size_t>(tp_layer_inter({pos.lid, pos.rank, par.tp}));
     if (!dn) {
         const auto d = slice_rows_raw(data, {as<size_t>(w.rows), off, off + wd});
         const auto s =
@@ -318,8 +318,9 @@ RankSlice shard_tensor_slice(ShardTransfer& xfer, const std::string& name, const
                              const Tensor& sc, std::string_view data, std::string_view scale_data,
                              TensorShardPos pos, ParallelConfig par) {
     if (name.ends_with(".engram.embed.weight")) {
-        const size_t lo = size_t{as<uint32_t>(w.rows)} * pos.rank / dep_ranks;
-        const size_t hi = size_t{as<uint32_t>(w.rows)} * (pos.rank + 1) / dep_ranks;
+        const auto world = as<size_t>(world_size(par));
+        const size_t lo = size_t{as<uint32_t>(w.rows)} * pos.rank / world;
+        const size_t hi = size_t{as<uint32_t>(w.rows)} * (pos.rank + 1) / world;
         return {
             slice_rows_raw(data, {as<size_t>(w.rows), lo, hi}),
             slice_rows_raw(scale_data, {as<size_t>(sc.rows), lo, hi}),
@@ -357,9 +358,9 @@ RankSlice shard_tensor_slice(ShardTransfer& xfer, const std::string& name, const
     }
     return {data, scale_data, w.rows, pos.cols};
 }
-bool load_host_embedding(std::array<RankWeights, dep_ranks>& ranks,
-                         const std::array<int, dep_ranks>& devs, const json::Object& hdr,
-                         const std::string& name, std::string_view payload) {
+bool load_host_embedding(std::span<RankWeights> ranks, std::span<const int> devs,
+                         const json::Object& hdr, const std::string& name,
+                         std::string_view payload) {
     if (!name.ends_with(".engram.embed.weight"))
         return false;
     for (size_t l = 0; l < engram_layers.size(); ++l) {
@@ -397,14 +398,16 @@ void plan_tensor(ShardTransfer& xfer, const json::Object& hdr, const std::string
             throw std::invalid_argument("Invalid DeepSeek expert tensor: " + name);
     }
     const int owner = (ex < 0 || par.ep == 1) ? -1 : ex / exs;
-    for (int r = 0; r < dep_ranks; ++r) {
+    const int world = world_size(par);
+    for (int r = 0; r < world; ++r) {
         if (owner >= 0 && owner != r)
             continue;
         auto& plan = xfer.ranks[r];
         auto pk = pk0;
         if (pk) {
-            pk->routed_inter = (par.tp > 1 && par.ep == 1) ? tp_layer_inter({lid, r}) : 2304;
-            pk->shared_inter = par.tp > 1 ? tp_layer_inter({lid, r}) : 2304;
+            pk->routed_inter =
+                (par.tp > 1 && par.ep == 1) ? tp_layer_inter({lid, r, par.tp}) : 2304;
+            pk->shared_inter = par.tp > 1 ? tp_layer_inter({lid, r, par.tp}) : 2304;
         }
         const auto sl =
             pk ? shard_expert_slice(xfer, w, sc, data, scale_data, *pk, {ex, lid, r}, par)
@@ -667,7 +670,12 @@ size_t RankWeights::bytes() const noexcept {
 int RankWeights::device() const noexcept {
     return storage_->device;
 }
+int32_t world_size(ParallelConfig par) noexcept {
+    return par.tp * par.dp;
+}
 int32_t tp_layer_inter(TpShardKey key) noexcept {
+    if (key.tp_size == 2)
+        return 1152;
     const bool even = (key.layer % 2) == 0;
     const bool wide = even ? (key.rank < 2) : (key.rank >= 2);
     return wide ? 640 : 512;
@@ -675,7 +683,7 @@ int32_t tp_layer_inter(TpShardKey key) noexcept {
 int32_t tp_layer_inter_offset(TpShardKey key) noexcept {
     int32_t off = 0;
     for (int32_t r = 0; r < key.rank; ++r)
-        off += tp_layer_inter({key.layer, r});
+        off += tp_layer_inter({key.layer, r, key.tp_size});
     return off;
 }
 PinnedStaging::PinnedStaging() = default;
@@ -728,35 +736,43 @@ void PinnedStaging::record(int dev, cudaStream_t st) {
     check_cuda(cudaEventRecord(s.done, st));
     s.busy = true;
 }
-Checkpoint::Checkpoint(const std::filesystem::path& dir, const std::array<int, dep_ranks>& devs,
-                       bool load_draft, SglangCapabilityV1 exec, double util, ParallelConfig par,
+namespace {
+std::pair<std::string_view, std::string_view> parse_shard_frame(std::string_view f) {
+    if (f.size() < 8)
+        throw std::invalid_argument("Truncated checkpoint shard");
+    uint64_t len = 0;
+    for (unsigned int i = 0; i < 8; ++i)
+        len |= uint64_t{as<uint8_t>(f[i])} << (i * 8);
+    if (len == 0 || len > f.size() - 8 || len > 100000000)
+        throw std::invalid_argument("Invalid checkpoint shard header length");
+    return {f.substr(0, 8 + len), f.substr(8 + len)};
+}
+}
+Checkpoint::Checkpoint(const std::filesystem::path& dir, std::span<const int> devs, bool load_draft,
+                       SglangCapabilityV1 exec, double util, ParallelConfig par,
                        bool engram_host_offload)
     : parallel_(par) {
+    const int world = world_size(par);
+    if (world <= 0 || world > max_ranks || devs.size() != as<size_t>(world))
+        throw std::invalid_argument("Invalid DeepSeek device placement count");
     const auto cfg = map_file(dir / "config.json");
     const auto idx = map_file(dir / "model.safetensors.index.json");
     validate_config(cfg.second);
     const auto shards = read_index(idx.second, load_draft);
     const DevicePools pools(exec, devs, util);
     const DevicePoolScope scope(pools);
-    std::array<DeviceBuffer, dep_ranks> staging;
+    std::array<DeviceBuffer, max_ranks> staging;
     const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> dig{EVP_MD_CTX_new(),
                                                                       &EVP_MD_CTX_free};
     if (!dig || EVP_DigestInit_ex(dig.get(), EVP_sha256(), nullptr) != 1)
         throw std::runtime_error("Initialize checkpoint identity");
-    for (int r = 0; r < dep_ranks; ++r)
+    for (int r = 0; r < world; ++r)
         ranks_[r].storage_ = std::make_shared<WeightStorage>(),
         ranks_[r].storage_->device = devs[r];
+    const auto active_ranks = std::span(ranks_).first(as<size_t>(world));
     for (const auto& [name, keys] : shards) {
         const auto [_, f] = map_file(dir / name);
-        if (f.size() < 8)
-            throw std::invalid_argument("Truncated checkpoint shard");
-        uint64_t len = 0;
-        for (unsigned int i = 0; i < 8; ++i)
-            len |= uint64_t{as<uint8_t>(f[i])} << (i * 8);
-        if (len == 0 || len > f.size() - 8 || len > 100000000)
-            throw std::invalid_argument("Invalid checkpoint shard header length");
-        const auto raw = f.substr(0, 8 + len);
-        const auto payload = f.substr(8 + len);
+        const auto [raw, payload] = parse_shard_frame(f);
         for (const std::string_view v : {std::string_view{name}, std::string_view{"\0", 1}, raw})
             if (EVP_DigestUpdate(dig.get(), v.data(), v.size()) != 1)
                 throw std::runtime_error("Update checkpoint identity");
@@ -766,11 +782,11 @@ Checkpoint::Checkpoint(const std::filesystem::path& dir, const std::array<int, d
         const auto& hdr = obj(data);
         ShardTransfer xfer;
         for (const auto& key : keys) {
-            if (engram_host_offload && load_host_embedding(ranks_, devs, hdr, key, payload))
+            if (engram_host_offload && load_host_embedding(active_ranks, devs, hdr, key, payload))
                 continue;
             plan_tensor(xfer, hdr, key, payload, parallel_);
         }
-        for (int r = 0; r < dep_ranks; ++r)
+        for (int r = 0; r < world; ++r)
             upload_rank_plan(*ranks_[r].storage_, ranks_[r].tensors_, staging[r], xfer.ranks[r]);
     }
     if (engram_host_offload &&
@@ -785,6 +801,8 @@ EngramOffloadInfo Checkpoint::engram_offload() const noexcept {
     EngramOffloadInfo info;
     info.enabled = true;
     info.numa_node = tables.front()->numa_node;
+    info.numa_copies = tables.front()->numa_copies;
+    info.numa_nodes = tables.front()->numa_nodes;
     info.vmm_alignment_bytes = tables.front()->vmm_alignment_bytes;
     info.backing = info.vmm_alignment_bytes != 0 ? "cumem_host_numa" : "mmap_thp_pinned";
     size_t mapped = 0;
@@ -795,18 +813,21 @@ EngramOffloadInfo Checkpoint::engram_offload() const noexcept {
         if ((tables.front()->vmm_alignment_bytes != 0) != (table->vmm_alignment_bytes != 0))
             info.backing = "mixed";
         info.vmm_alignment_bytes = std::min(info.vmm_alignment_bytes, table->vmm_alignment_bytes);
-        info.host_bytes += sizeof(EngramPackedRow) * table->total_rows;
+        const auto copies = as<size_t>(std::max(1, table->numa_copies));
+        info.host_bytes += sizeof(EngramPackedRow) * table->total_rows * copies;
         mapped += table->mapped_bytes;
         huge += table->huge_page_bytes;
     }
-    info.huge_pages = huge == mapped;
+    info.huge_pages = mapped != 0 && huge == mapped;
     info.huge_page_evidence = huge != 0 ? "host_smaps_partial" : "unknown";
     if (info.huge_pages)
         info.huge_page_evidence = "host_smaps_full";
     return info;
 }
 const RankWeights& Checkpoint::rank(size_t rank) const {
-    return ranks_.at(rank);
+    if (rank >= as<size_t>(world_size(parallel_)))
+        throw std::out_of_range("DeepSeek checkpoint rank out of range");
+    return ranks_[rank];
 }
 const std::string& Checkpoint::identity() const noexcept {
     return identity_;

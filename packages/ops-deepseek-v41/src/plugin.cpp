@@ -191,6 +191,7 @@ cudaError_t w_index_select_bounded(const uint8_t* q, const void* w, SglangOpsDee
 cudaError_t w_gather_vocab_shards(SglangOpsDeepSeekVocabShardsV1 shards, void* out, int32_t rows,
                                   int32_t shard_bytes, cudaStream_t s) {
     ds::VocabShards sh{};
+    sh.num_shards = shards.num_shards;
     for (int i = 0; i < SGLANG_OPS_DEEPSEEK_DEP_RANKS; ++i)
         sh.ptr[i] = shards.ptr[i];
     return ds::gather_vocab_shards(sh, out, rows, shard_bytes, s);
@@ -210,7 +211,7 @@ cudaError_t w_launch_swiglu_requant_routed(const SglangOpsDeepSeekRankArenaV1* a
     return launch_swiglu_requant_routed(arena, inter, s, small_batch);
 }
 constexpr SglangOpsDeepSeekV41V1 kOpsApi{
-    .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V3,
+    .abi_version = SGLANG_OPS_DEEPSEEK_V41_ABI_V4,
     .struct_size = sizeof(SglangOpsDeepSeekV41V1),
     .linear =
         {

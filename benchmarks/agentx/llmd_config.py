@@ -11,6 +11,9 @@ if TYPE_CHECKING:
 _Config = dict[str, object]
 _LOOPBACK = "127.0.0.1"
 _RANKS = 4
+_DEP8_RANKS = 8
+_SUPPORTED_RANKS = (4, _DEP8_RANKS)
+_CIRCUIT_BREAKER_LIMIT = 2048
 _PREFILL_PATH = "/metrics/dep_prefill"
 _TYPE = "type.googleapis.com/envoy.extensions."
 _EXT_PROC = "envoy.filters.http.ext_proc"
@@ -55,7 +58,8 @@ def _prefill_plugins() -> list[_Config]:
     ]
 
 
-def _picker(inventory: Path) -> _Config:
+def _picker(inventory: Path, ranks: int = _RANKS) -> _Config:
+    prefill_weight = 0.015625 if ranks >= _DEP8_RANKS else 0.03125
     return {
         "apiVersion": "llm-d.ai/v1",
         "kind": "EndpointPickerConfig",
@@ -111,7 +115,7 @@ def _picker(inventory: Path) -> _Config:
                     {"pluginRef": "session-affinity-filter"},
                     {"pluginRef": "concurrency-detector"},
                     {"pluginRef": "active-request-scorer", "weight": 1},
-                    {"pluginRef": "endpoint-attribute-scorer", "weight": 0.03125},
+                    {"pluginRef": "endpoint-attribute-scorer", "weight": prefill_weight},
                     {"pluginRef": "max-score-picker"},
                 ],
             },
@@ -126,13 +130,28 @@ def _address(port: int) -> _Config:
 def _cluster(name: str, port: int | None = None) -> _Config:
     if name == "epp":
         keepalive = {"interval": "15s", "timeout": "3s"}
-        protocol = {"http2_protocol_options": {"connection_keepalive": keepalive}}
+        protocol = {
+            "http2_protocol_options": {
+                "connection_keepalive": keepalive,
+                "max_concurrent_streams": _CIRCUIT_BREAKER_LIMIT,
+            },
+        }
     else:
         options = {"enable_trailers": True} if name == "inference" else {}
         protocol = {"http_protocol_options": options}
     cluster: _Config = {
         "name": name,
         "connect_timeout": "2s",
+        "circuit_breakers": {
+            "thresholds": [
+                {
+                    "max_connections": _CIRCUIT_BREAKER_LIMIT,
+                    "max_pending_requests": _CIRCUIT_BREAKER_LIMIT,
+                    "max_requests": _CIRCUIT_BREAKER_LIMIT,
+                    "max_retries": 3,
+                },
+            ],
+        },
         "typed_extension_protocol_options": {
             _HTTP_OPTIONS: {
                 "@type": f"type.googleapis.com/{_HTTP_OPTIONS}",
@@ -401,7 +420,14 @@ def _listener(port: int, log_dir: Path) -> _Config:
     }
 
 
-def write_configs(runtime_dir: Path, gateway_port: int, log_dir: Path | None = None) -> None:
+def write_configs(
+    runtime_dir: Path,
+    gateway_port: int,
+    log_dir: Path | None = None,
+    ranks: int = _RANKS,
+) -> None:
+    if ranks not in _SUPPORTED_RANKS:
+        raise ValueError(f"Unsupported DP ranks {ranks}; expected {_SUPPORTED_RANKS}")
     runtime = runtime_dir.resolve()
     inventory = runtime / "endpoints.yaml"
     endpoints = [
@@ -411,9 +437,9 @@ def write_configs(runtime_dir: Path, gateway_port: int, log_dir: Path | None = N
             "port": str(gateway_port + 1 + rank),
             "rankIndex": rank,
         }
-        for rank in range(_RANKS)
+        for rank in range(ranks)
     ]
-    epp = _cluster("epp", gateway_port + 1 + _RANKS)
+    epp = _cluster("epp", gateway_port + 1 + ranks)
     epp["transport_socket"] = _tls(runtime)
     envoy = {
         "admin": {"address": {"pipe": {"path": str(runtime / "admin.sock")}}},
@@ -424,7 +450,7 @@ def write_configs(runtime_dir: Path, gateway_port: int, log_dir: Path | None = N
     }
     for path, config in (
         (inventory, {"endpoints": endpoints}),
-        (runtime / "epp.yaml", _picker(inventory)),
+        (runtime / "epp.yaml", _picker(inventory, ranks=ranks)),
         (runtime / "envoy.yaml", envoy),
     ):
         with path.open("x", encoding="utf-8") as output:

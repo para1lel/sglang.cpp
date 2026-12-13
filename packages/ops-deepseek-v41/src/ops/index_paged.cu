@@ -485,6 +485,11 @@ __device__ void build_qblocks(PagedSmem& smem, IndexPlan plan) {
     }
     smem.q_blocks = qb;
 }
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
 __global__ __launch_bounds__(p_threads, 1) void sm100_paged_mqa_kernel(
     const uint32_t* queries, const __nv_bfloat16* weights, IndexPlan plan, float scale,
     const __grid_constant__ CUtensorMap mk, const __grid_constant__ CUtensorMap mks) {
@@ -514,8 +519,10 @@ __global__ __launch_bounds__(p_threads, 1) void sm100_paged_mqa_kernel(
         static_cast<int32_t>((total_tiles * cta) / grid),
         static_cast<int32_t>((total_tiles * (cta + 1)) / grid),
     };
-    if (wr.t_begin >= wr.t_end)
+    if (wr.t_begin >= wr.t_end) {
+        pdl_trigger();
         return;
+    }
     if (warp == 0) {
         cuda::ptx::tcgen05_alloc(cuda::ptx::cta_group_1, &smem.tmem_base, p_tmem_cols);
         cuda::ptx::tcgen05_relinquish_alloc_permit(cuda::ptx::cta_group_1);
@@ -538,6 +545,7 @@ __global__ __launch_bounds__(p_threads, 1) void sm100_paged_mqa_kernel(
     __syncthreads();
     if (warp == 0)
         cuda::ptx::tcgen05_dealloc(cuda::ptx::cta_group_1, smem.tmem_base, p_tmem_cols);
+    pdl_trigger();
 }
 void* tma_address(const void* data) {
     return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(data));

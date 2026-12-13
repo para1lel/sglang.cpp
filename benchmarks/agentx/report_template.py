@@ -228,7 +228,7 @@ const state = {
 
 function sortedRuns() {
   const arr = [...REPORT_DATA.runs];
-  const topoRank = { tp4: 1, tep4: 2, dep4: 3 };
+  const topoRank = { tp2: 1, tep2: 2, tp4: 3, tep4: 4, dep4: 5, dep8: 6 };
   if (state.sortBy === "conc_asc") {
     arr.sort((a, b) => a.concurrency - b.concurrency || a.order - b.order);
   } else if (state.sortBy === "topology") {
@@ -270,20 +270,22 @@ function renderPillsAndStepper() {
 
 function renderKpis(run) {
   const k = run.kpis;
+  const tier = cacheTierLabel(run);
   const theo = k.theo_kv_hit_pct !== null
-    ? `理论上限 ${k.theo_kv_hit_pct.toFixed(2)}%` : "HBM 实际命中";
+    ? `理论上限 ${k.theo_kv_hit_pct.toFixed(2)}%` : `${tier} 实际命中`;
   const latSub = k.p90_ttft_ms !== null && k.p90_itl_ms !== null
     ? `P90 TTFT ${fmtLatency(k.p90_ttft_ms)} · ITL ${k.p90_itl_ms.toFixed(1)}ms`
     : "E2E 归一化交互速率";
   const stCls = k.status === "VALID" ? "status-ok" : "status-diag";
   const inSub = `输入 ${fmtNum(k.input_tps_per_chip, 0)} tok/s/chip`;
+  const hitLbl = run.lmcache_enabled ? "Prefix 命中率 (HBM + LMCache)" : "芯片 HBM Prefix 命中率";
   const items = [
     {
       lbl: "并行配置 (TP / DP / EP)", val: k.topology_text,
       sub: `${run.chips}x B200 · ${run.engine}`
     },
     { lbl: "并发数 (Concurrency)", val: `c = ${k.concurrency}`, sub: run.label },
-    { lbl: "芯片 HBM Prefix 命中率", val: `${k.kv_hit_pct.toFixed(2)}%`, sub: theo },
+    { lbl: hitLbl, val: `${k.kv_hit_pct.toFixed(2)}%`, sub: theo },
     { lbl: "单芯片输出吞吐", val: `${fmtNum(k.output_tps_per_chip, 1)} tok/s`, sub: inSub },
     { lbl: "P90 E2E 交互性", val: `${fmtNum(k.p90_e2e_tok_s_user, 1)} tok/s/u`, sub: latSub },
     {

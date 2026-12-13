@@ -623,12 +623,10 @@ bool routed_small_n_eligible(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept
 int32_t routed_small_n_mode(const SglangOpsDeepSeekRoutedGemmOpV1& op) noexcept {
     if (!routed_small_n_eligible(op) || op.max_n <= 0 || op.max_n > kSmallNMaxN)
         return 0;
-    int global_experts = op.experts;
-    if (op.experts == 96)
-        global_experts = 384;
-    else if (op.experts == 32)
-        global_experts = 128;
-    const int top_k = global_experts <= 128 ? 3 : 6;
+    const int global_experts = op.global_experts > 0 ? op.global_experts : op.experts;
+    int top_k = op.top_k;
+    if (top_k <= 0)
+        top_k = global_experts <= 128 ? 3 : 6;
     const int64_t avg_x16 =
         (static_cast<int64_t>(op.max_n) * top_k * 16) / static_cast<int64_t>(global_experts);
     if (avg_x16 <= 48)

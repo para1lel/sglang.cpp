@@ -121,7 +121,7 @@ int32_t launch(const SglangOpsDeepSeekWideProjV1& op, cudaStream_t s, SglangErro
             cache.clear();
         gemm = cache.emplace(key, std::move(built)).first->second;
     }
-    if (const auto st = gemm->run(s); st != cutlass::Status::kSuccess)
+    if (const auto st = gemm->run(s, nullptr, true); st != cutlass::Status::kSuccess)
         return set_err(err, cutlassGetStatusString(st));
     return 0;
 }
@@ -139,7 +139,7 @@ template <int Rows> struct SplitStage {
     alignas(128) uint32_t w_sc[32][4];
     alignas(128) uint32_t a_sc[32][4];
 };
-template <int Rows> constexpr int kSplitStages = 5;
+template <int Rows> constexpr int kSplitStages = Rows <= 40 ? 5 : 4;
 template <int Rows> struct SplitShared {
     union {
         SplitStage<Rows> st[kSplitStages<Rows>];
@@ -430,7 +430,9 @@ int32_t dispatch_splitk_rows(const SglangOpsDeepSeekWideProjV1& op, cudaStream_t
         return launch_splitk<16, Slices>(op, s, err);
     if (op.rows <= 32)
         return launch_splitk<32, Slices>(op, s, err);
-    return launch_splitk<40, Slices>(op, s, err);
+    if (op.rows <= 40)
+        return launch_splitk<40, Slices>(op, s, err);
+    return launch_splitk<48, Slices>(op, s, err);
 }
 __device__ int sc_off(int r, int c, int cols) {
     return ((((r / kScR) * (cols / kScTc)) + (c / kScTc)) * 512) + (r % 32 * 16) +
@@ -535,7 +537,7 @@ int32_t wide_gemm(const SglangOpsDeepSeekWideProjV1* op, int32_t use_1sm, cudaSt
             return launch(*op, s, err);
         const int n_per_g = op->w.rows / op->groups;
         const int k_tiles = op->w.cols / kTileK;
-        if (op->rows > 0 && op->rows <= 36 && (n_per_g % kTileN) == 0 &&
+        if (op->rows > 0 && op->rows <= 48 && (n_per_g % kTileN) == 0 &&
             (op->w.cols % kTileK) == 0 && k_tiles >= 16) {
             const int tiles = (n_per_g / kTileN) * op->groups;
             if (tiles <= 24 && (k_tiles % 8) == 0)
@@ -543,8 +545,7 @@ int32_t wide_gemm(const SglangOpsDeepSeekWideProjV1* op, int32_t use_1sm, cudaSt
             if (tiles <= 48 && (k_tiles % 4) == 0 && (op->rows <= 32 || op->w.cols >= 4096))
                 return dispatch_splitk_rows<4>(*op, s, err);
         }
-        if (op->rows > 128 && op->rows <= 256 && op->w.cols >= 2048 &&
-            (op->groups > 2 || op->w.rows >= 4096))
+        if (op->rows > 128 && op->w.cols >= 2048 && (op->groups > 2 || op->w.rows >= 4096))
             return launch<cute::_128, false>(*op, s, err);
         return launch<cute::_64, true>(*op, s, err);
     } catch (...) {

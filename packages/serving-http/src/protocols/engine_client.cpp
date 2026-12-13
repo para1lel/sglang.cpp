@@ -294,7 +294,7 @@ void parse_tp_ar(const JObj& o, BatchMetrics& m) {
 
 void parse_dep_metrics(const JObj& o, BatchMetrics& m) {
     DepMetrics d{};
-    d.rank_count = std::clamp(j_i32(o, "rank_count"), 0, 4);
+    d.rank_count = std::clamp(j_i32(o, "rank_count"), 0, SGLANG_MODEL_DEP_RANKS_V2);
     d.max_active_per_rank = j_i32(o, "max_active_per_rank");
     d.max_target_rows_per_rank = j_i32(o, "max_target_rows_per_rank");
     d.rewind_rows = j_i32(o, "rewind_rows");
@@ -308,7 +308,7 @@ void parse_dep_metrics(const JObj& o, BatchMetrics& m) {
         m.dep_all_ranks_active_waves = j_u64(o, "all_ranks_active_waves");
     if (const auto* rs = json::get(o, "ranks"); rs != nullptr && rs->array() != nullptr) {
         const auto& arr = *rs->array();
-        const Sz cnt = std::min<Sz>(arr.size(), 4);
+        const Sz cnt = std::min<Sz>(arr.size(), static_cast<Sz>(SGLANG_MODEL_DEP_RANKS_V2));
         for (Sz i = 0; i < cnt; ++i) {
             const auto* ro = arr[i].object();
             if (ro == nullptr)

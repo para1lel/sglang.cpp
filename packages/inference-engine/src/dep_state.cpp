@@ -264,8 +264,10 @@ int dep_prefill_cap(PrefillCapArgs args) noexcept {
     int cap = kBasePrefillRows;
     if (!args.any_decode)
         cap = 8192;
-    else if (args.dp_ranks > 1 && args.pressure.ready >= 2)
-        cap = args.pressure.heavy >= 3 ? 4096 : 3072;
+    else if (args.mixed_prefill_cap > 0)
+        cap = args.mixed_prefill_cap;
+    else if (args.dp_ranks > 1 && args.pressure.ready * 2 >= args.dp_ranks)
+        cap = args.pressure.heavy * 4 >= 3 * args.dp_ranks ? 4096 : 3072;
     return std::min(args.max_target_rows, cap);
 }
 void dep_plan_decode(DepRank& rk, int r, DepWave& w, const DepOptions& opt) {
@@ -302,7 +304,7 @@ void dep_plan_decode(DepRank& rk, int r, DepWave& w, const DepOptions& opt) {
 void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode) {
     if (w.rows[r] >= pre_cap)
         return;
-    const bool mixed = any_decode && w.rank_count == kDepRanks;
+    const bool mixed = any_decode && w.rank_count > 1;
     std::array<DepJob*, kMaxDepLanes> jobs{};
     auto* end = jobs.begin();
     const DepJob* oldest = nullptr;
@@ -360,14 +362,15 @@ int dep_next_decode_debt(DebtInput d) noexcept {
         return 0;
     if (d.pre_ranks == 0)
         return std::max(0, d.debt - 1);
+    const int ranks = std::max(1, d.dp_ranks);
     const bool big = d.max_pre_rows > 1024;
-    if (d.dec_lanes >= 76)
+    if (d.dec_lanes >= 19 * ranks)
         return big ? 6 : 4;
-    if (d.dec_lanes >= 56)
+    if (d.dec_lanes >= 14 * ranks)
         return big ? 4 : 3;
-    if (d.dec_lanes >= 36)
+    if (d.dec_lanes >= 9 * ranks)
         return big ? 3 : 1;
-    return static_cast<int>(d.dec_lanes >= 16 && big);
+    return static_cast<int>(d.dec_lanes >= 4 * ranks && big);
 }
 bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressure, int& debt,
                              int& hold) noexcept {
@@ -375,12 +378,14 @@ bool dep_decide_skip_prefill(int dp_ranks, int dec_lanes, PrefillPressure pressu
         return debt = 0, hold = 0, false;
     if (debt > 0)
         return hold = 0, true;
-    if (pressure.ready <= 0 || pressure.heavy >= 2 || dec_lanes < 36)
+    if (pressure.ready <= 0 || pressure.heavy * 2 >= dp_ranks || dec_lanes < 9 * dp_ranks)
         return hold = 0, false;
-    const int tier = static_cast<int>(dec_lanes >= 56) + static_cast<int>(dec_lanes >= 76);
+    const int tier =
+        static_cast<int>(dec_lanes >= 14 * dp_ranks) + static_cast<int>(dec_lanes >= 19 * dp_ranks);
     static constexpr std::array<int, 3> kLim1{3, 5, 6};
     static constexpr std::array<int, 3> kLim2{1, 2, 3};
-    const int lim = (pressure.ready >= 2 ? kLim2 : kLim1)[static_cast<std::size_t>(tier)];
+    const int lim =
+        (pressure.ready * 2 >= dp_ranks ? kLim2 : kLim1)[static_cast<std::size_t>(tier)];
     const bool skip = hold < lim;
     return hold = skip ? hold + 1 : 0, skip;
 }
@@ -393,7 +398,8 @@ void dep_complete_plan(std::span<DepRank> ranks, DepWave& w, const DepOptions& o
             pressure.add(rk);
     if (!any_decode ||
         !dep_decide_skip_prefill(w.rank_count, w.dec, pressure, decode_debt, pre_hold)) {
-        const int cap = dep_prefill_cap({w.rank_count, opt.max_target_rows, any_decode, pressure});
+        const int cap = dep_prefill_cap(
+            {w.rank_count, opt.max_target_rows, any_decode, pressure, opt.mixed_prefill_cap});
         for (int r = 0; r < w.rank_count; ++r)
             dep_plan_prefill(ranks[r], r, w, cap, any_decode);
     }
@@ -405,7 +411,7 @@ void dep_complete_plan(std::span<DepRank> ranks, DepWave& w, const DepOptions& o
         pre_hold = 0;
     } else if (w.rank_count > 1) {
         const auto [count, maximum] = dep_planned_prefill_stats(w);
-        decode_debt = dep_next_decode_debt({decode_debt, w.dec, count, maximum});
+        decode_debt = dep_next_decode_debt({decode_debt, w.dec, count, maximum, w.rank_count});
     }
     if (w.width != 0)
         for (auto& rk : ranks)

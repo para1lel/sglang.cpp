@@ -6,7 +6,7 @@
 #include <stdint.h>
 #define SGLANG_OPS_DEEPSEEK_V41_CAPABILITY "sglang.ops.deepseek_v41"
 #define SGLANG_OPS_DEEPSEEK_V41_VERSION "1.0.0"
-#define SGLANG_OPS_DEEPSEEK_V41_ABI_V3 UINT32_C(3)
+#define SGLANG_OPS_DEEPSEEK_V41_ABI_V4 UINT32_C(4)
 #ifdef __cplusplus
     #define SGLANG_OPS_DS_VOID
 #else
@@ -78,7 +78,7 @@ typedef struct SglangOpsDeepSeekKvGatherV1 SglangOpsDeepSeekKvGatherV1;
 typedef struct SglangOpsDeepSeekKvScatterV1 SglangOpsDeepSeekKvScatterV1;
 typedef struct SglangOpsDeepSeekV41V1 SglangOpsDeepSeekV41V1;
 #endif
-#define SGLANG_OPS_DEEPSEEK_DEP_RANKS INT32_C(4)
+#define SGLANG_OPS_DEEPSEEK_DEP_RANKS INT32_C(8)
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_LOOKBACKS INT32_C(4)
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_COLUMNS INT32_C(24)
 #define SGLANG_OPS_DEEPSEEK_ENGRAM_ROW_U64 INT32_C(32)
@@ -217,6 +217,7 @@ struct SglangOpsDeepSeekMhcShiftedV1 {
 struct SglangOpsDeepSeekArPeersV1 {
     uint64_t uc_ptrs[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     void* flags[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t num_ranks;
     int32_t rank;
     uint32_t buffer_size_bytes;
 };
@@ -241,6 +242,7 @@ struct SglangOpsDeepSeekEngramHashLayoutV1 {
     uint64_t multipliers[SGLANG_OPS_DEEPSEEK_ENGRAM_LOOKBACKS];
     SglangOpsDeepSeekEngramHashColumnV1 columns[SGLANG_OPS_DEEPSEEK_ENGRAM_COLUMNS];
     uint32_t shard_end[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t num_shards;
 };
 struct SglangOpsDeepSeekEngramPackedRowV1 {
     uint64_t values[SGLANG_OPS_DEEPSEEK_ENGRAM_ROW_U64];
@@ -319,12 +321,15 @@ struct SglangOpsDeepSeekPeerTableV1 {
     void* combine_buf[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     uint64_t* barrier_flags[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
     const int32_t* staged_rows[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t ep_ranks;
 };
 struct SglangOpsDeepSeekRoutedGemmOpV1 {
     int32_t m;
     int32_t max_n;
     int32_t k;
     int32_t experts;
+    int32_t global_experts;
+    int32_t top_k;
     int32_t device;
     int32_t sm_count;
     int32_t use_2sm;
@@ -493,6 +498,7 @@ struct SglangOpsDeepSeekVisionBoundsV1 {
 };
 struct SglangOpsDeepSeekVocabShardsV1 {
     const void* ptr[SGLANG_OPS_DEEPSEEK_DEP_RANKS];
+    int32_t num_shards;
 };
 struct SglangOpsDeepSeekKvPageIds {
     uint32_t ids[SGLANG_OPS_DEEPSEEK_KV_MAX_PAGES];

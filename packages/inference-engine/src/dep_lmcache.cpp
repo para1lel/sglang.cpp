@@ -135,7 +135,7 @@ struct DepLmcache::Impl {
                  model.has_kv_transfer() &&
                  info.page_bytes == static_cast<uint32_t>(cache::dep_page_bytes);
         if (active) {
-            const int nthreads = std::min(2, std::max(1, dp_ranks));
+            const int nthreads = std::min(SGLANG_MODEL_DEP_RANKS_V2, std::max(1, dp_ranks));
             load_workers.reserve(static_cast<std::size_t>(nthreads));
             for (int i = 0; i < nthreads; ++i)
                 load_workers.emplace_back([this] { run_load_worker(); });

@@ -54,10 +54,12 @@ void probe_devices(MnnvlAllReduce& m) {
 std::uint64_t size_and_alloc(MnnvlAllReduce& m, RuntimeState& rt, const std::size_t* lims) {
     std::size_t target_bytes = 0;
     if (m.num_ranks == kTp2Ranks) {
-        m.max_elements = kOneshotMaxBytes / (kElementSize * kTp2Ranks);
-        m.twoshot_max_elements = kTwoshotCount;
-        target_bytes =
-            (round_up(kOneshotMaxBytes, kBufferAlignment) * kNumLamportBuffers) + kSignalPad;
+        m.max_elements = kTp2OneshotRows * kTokenDim;
+        m.twoshot_max_elements = kTp2TwoshotRows * kTokenDim;
+        const std::size_t per_buf =
+            round_up(std::max({kTp2OneshotBufferBytes, kTp2TwoshotBufferBytes, kRnMaxBufferBytes}),
+                     kBufferAlignment);
+        target_bytes = std::max(kTp2WorkspaceMinBytes, (per_buf * kNumLamportBuffers) + kSignalPad);
     } else {
         m.max_elements = kTp4OneshotRows * kTokenDim;
         m.twoshot_max_elements = kTp4TwoshotRows * kTokenDim;
@@ -202,7 +204,7 @@ bool MnnvlAllReduce::initialize(RuntimeState& rt, const std::size_t* lims) {
     for (int r = 0; r < num_ranks; ++r)
         std::cout << (r != 0 ? "," : "") << devices[r];
     const std::uint64_t os_bytes =
-        num_ranks == kTp2Ranks ? kOneshotMaxBytes : kTp4OneshotBufferBytes;
+        num_ranks == kTp2Ranks ? kTp2OneshotBufferBytes : kTp4OneshotBufferBytes;
     std::cout << " oneshot_max_bytes=" << os_bytes
               << " workspace_bytes_per_rank=" << allocation_size << " reason=" << reason << '\n';
     return ready;

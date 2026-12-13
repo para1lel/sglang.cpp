@@ -10,6 +10,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -750,6 +751,102 @@ void pending_exclusions() {
     expect(rank.pending_prefill_rows(opt, running) == 300, "Cancelled or aborted work counted");
     expect(running == 2, "Cancelled active lane retired before release");
 }
+void dep8_cap_and_pacing() {
+    expect(detail::dep_prefill_cap({8, 32768, true, {3, 3}}) == 2048, "DEP8 cap below half ready");
+    expect(detail::dep_prefill_cap({8, 32768, true, {4, 3}}) == 3072, "DEP8 cap at half ready");
+    expect(detail::dep_prefill_cap({8, 32768, true, {6, 5}}) == 3072, "DEP8 cap below 3/4 heavy");
+    expect(detail::dep_prefill_cap({8, 32768, true, {6, 6}}) == 4096, "DEP8 cap at 3/4 heavy");
+    expect(detail::dep_prefill_cap({8, 32768, true, {8, 8}}) == 4096, "DEP8 cap at full heavy");
+    expect(detail::dep_prefill_cap({8, 32768, false, {1, 1}, 1024}) == 8192,
+           "Pure prefill must ignore mixed_prefill_cap");
+    expect(detail::dep_prefill_cap({1, 32768, true, {1, 1}, 1024}) == 1024,
+           "Single-rank mixed cap override failed");
+    expect(detail::dep_prefill_cap({1, 512, true, {1, 1}, 1024}) == 512,
+           "Mixed cap override must respect max_target_rows");
+    expect(detail::dep_prefill_cap({8, 32768, true, {8, 8}, 3072}) == 3072,
+           "DEP8 mixed cap override failed");
+    struct Tier {
+        int decodes;
+        int small;
+        int big;
+    };
+    for (const auto t : {
+             Tier{31, 0, 0},
+             Tier{32, 0, 1},
+             Tier{71, 0, 1},
+             Tier{72, 1, 3},
+             Tier{111, 1, 3},
+             Tier{112, 3, 4},
+             Tier{151, 3, 4},
+             Tier{152, 4, 6},
+         }) {
+        expect(detail::dep_next_decode_debt({0, t.decodes, 8, 1024, 8}) == t.small,
+               "DEP8 wrong decode tier at 1024 rows");
+        expect(detail::dep_next_decode_debt({0, t.decodes, 1, 1025, 8}) == t.big,
+               "DEP8 wrong decode tier above 1024 rows");
+    }
+    int debt = 0;
+    int hold = 0;
+    expect(!detail::dep_decide_skip_prefill(8, 71, {1, 1}, debt, hold),
+           "DEP8 held below 72 decodes");
+    expect(!detail::dep_decide_skip_prefill(8, 152, {4, 4}, debt, hold),
+           "DEP8 held with 4 heavy ranks");
+    for (const auto& [decodes, ready, lim] : {
+             std::tuple{72, 3, 3},
+             std::tuple{112, 3, 5},
+             std::tuple{152, 3, 6},
+             std::tuple{72, 4, 1},
+             std::tuple{112, 4, 2},
+             std::tuple{152, 4, 3},
+         }) {
+        debt = 0;
+        hold = 0;
+        for (int i = 0; i < lim; ++i)
+            expect(detail::dep_decide_skip_prefill(8, decodes, {ready, 3}, debt, hold),
+                   "DEP8 released prefill hold early");
+        expect(!detail::dep_decide_skip_prefill(8, decodes, {ready, 3}, debt, hold) && hold == 0,
+               "DEP8 held prefill longer than limit");
+    }
+}
+void dep8_wave_and_override() {
+    Requests req;
+    std::vector<detail::DepRank> ranks;
+    ranks.reserve(8);
+    for (int r = 0; r < 8; ++r)
+        ranks.emplace_back(512);
+    sglang::engine::DepOptions opt;
+    opt.page_capacity = 512;
+    for (int r = 0; r < 8; ++r)
+        for (int i = 0; i < 9; ++i) {
+            auto& job = req.attach(ranks[r], {i, 64});
+            job.in.options.max_new_tokens = 128;
+            job.pos = job.pend;
+            job.emitted = 1;
+        }
+    for (int r = 0; r < 3; ++r)
+        req.attach(ranks[r], {10, 30000});
+    int debt = 0;
+    int hold = 0;
+    for (int step = 0; step < 3; ++step) {
+        detail::DepWave w(8);
+        for (int r = 0; r < 8; ++r)
+            detail::dep_plan_decode(ranks[r], r, w, opt);
+        detail::dep_complete_plan(ranks, w, opt, debt, hold);
+        expect(w.dec == 72 && w.pre == 0 && debt == 0 && hold == step + 1,
+               "DEP8 3 heavy ranks did not coalesce on hold");
+    }
+    opt.mixed_prefill_cap = 1536;
+    detail::DepWave released(8);
+    for (int r = 0; r < 8; ++r)
+        detail::dep_plan_decode(ranks[r], r, released, opt);
+    detail::dep_complete_plan(ranks, released, opt, debt, hold);
+    expect(released.dec == 72 && hold == 0 && debt == 3,
+           "DEP8 released wave did not incur scaled decode debt");
+    for (int r = 0; r < 3; ++r)
+        expect(released.rows[r] == 1536, "DEP8 mixed_prefill_cap override not applied");
+    for (int r = 3; r < 8; ++r)
+        expect(released.rows[r] == 54, "DEP8 decode-only rank rows mismatch");
+}
 }
 
 int main() {
@@ -787,6 +884,8 @@ int main() {
         pending_stages(true);
         pending_stages(false);
         pending_exclusions();
+        dep8_cap_and_pacing();
+        dep8_wave_and_override();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "dep_wave.cpp:" << error.what() << '\n';

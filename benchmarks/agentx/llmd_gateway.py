@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
 LOOPBACK = "127.0.0.1"
 RANKS = 4
+DEP8_RANKS = 8
+SUPPORTED_RANKS = (4, DEP8_RANKS)
 EPP_OFFSET = RANKS + 1
 HEALTH_OFFSET = EPP_OFFSET + 1
 METRICS_OFFSET = HEALTH_OFFSET + 1
@@ -35,9 +37,24 @@ MAX_PORT = 65535 - METRICS_OFFSET
 EPP = "llm-d-epp-1.1.0-loopback-trailers"
 ENVOY = "envoy-1.40.2"
 PROXY_CPUS = 2
+DEP8_PROXY_CPUS = 4
 CPU_ROOT = Path("/sys/devices/system/cpu")
 DRAIN_SECONDS = 30
 LIBC = CDLL(None, use_errno=True)
+
+
+def proxy_cpus_for(ranks: int = RANKS) -> int:
+    return DEP8_PROXY_CPUS if ranks >= DEP8_RANKS else PROXY_CPUS
+
+
+def port_offsets(ranks: int = RANKS) -> tuple[int, int, int]:
+    epp = ranks + 1
+    return epp, epp + 1, epp + 2
+
+
+def max_port_for(ranks: int = RANKS) -> int:
+    _, _, metrics = port_offsets(ranks)
+    return 65535 - metrics
 
 
 def gateway_environment(runtime: Path) -> dict[str, str]:
@@ -118,23 +135,25 @@ def issue_certificates(runtime_dir: Path) -> None:
         key.unlink()
 
 
-def epp_command(host: Path, runtime: Path, port: int) -> list[str]:
+def epp_command(host: Path, runtime: Path, port: int, ranks: int = RANKS) -> list[str]:
+    epp_off, health_off, metrics_off = port_offsets(ranks)
+    body_limit = "2GiB" if ranks >= DEP8_RANKS else "512MiB"
     return [
         str(host / "bin" / EPP),
         f"--config-file={runtime}/epp.yaml",
         "--pool-name=file-discovery",
         "--pool-namespace=default",
         "--allow-experimental-plugins=true",
-        f"--grpc-port={port + EPP_OFFSET}",
-        f"--grpc-health-port={port + HEALTH_OFFSET}",
-        f"--metrics-port={port + METRICS_OFFSET}",
+        f"--grpc-port={port + epp_off}",
+        f"--grpc-health-port={port + health_off}",
+        f"--metrics-port={port + metrics_off}",
         "--secure-serving=true",
         f"--cert-path={runtime}",
         f"--client-ca-file={runtime}/ca.crt",
         "--enable-cert-reload=false",
         "--drain-timeout=1s",
         "--max-request-body-size=64MiB",
-        "--request-body-memory-limit=512MiB",
+        f"--request-body-memory-limit={body_limit}",
         "--plugin-state-staleness-threshold=2h",
         "--enable-endpoints-api=true",
         "--enable-grpc-stream-metrics=true",
@@ -144,14 +163,14 @@ def epp_command(host: Path, runtime: Path, port: int) -> list[str]:
     ]
 
 
-def envoy_command(host: Path, runtime: Path) -> list[str]:
+def envoy_command(host: Path, runtime: Path, ranks: int = RANKS) -> list[str]:
     return [
         str(host / "bin" / ENVOY),
         "-c",
         str(runtime / "envoy.yaml"),
         "--disable-hot-restart",
         "--concurrency",
-        str(PROXY_CPUS),
+        str(proxy_cpus_for(ranks)),
         "--drain-strategy",
         "immediate",
         "--drain-time-s",
@@ -201,17 +220,18 @@ def _physical_cores(allowed: set[int]) -> list[set[int]]:
     return cores
 
 
-def _role_cpus() -> dict[str, str]:
+def _role_cpus(ranks: int = RANKS) -> dict[str, str]:
     allowed = os.sched_getaffinity(0)
-    reserved = 2 * PROXY_CPUS
+    per_proxy = proxy_cpus_for(ranks)
+    reserved = 2 * per_proxy
     try:
         cores = _physical_cores(allowed)
     except (OSError, ValueError):
         print("cpu_sharing=topology_unavailable")
     else:
-        if len(cores) >= RANKS + reserved:
-            envoy = set().union(*cores[-reserved:-PROXY_CPUS])
-            epp = set().union(*cores[-PROXY_CPUS:])
+        if len(cores) >= ranks + reserved:
+            envoy = set().union(*cores[-reserved:-per_proxy])
+            epp = set().union(*cores[-per_proxy:])
             return {
                 "native": ",".join(map(str, sorted(allowed - envoy - epp))),
                 "envoy": ",".join(map(str, sorted(envoy))),
@@ -234,10 +254,14 @@ def _listeners(ports: Container[int]) -> Iterator[tuple[int, str, str]]:
                         yield number, address, fields[9]
 
 
-def check_ports(port: int) -> None:
-    if not 1 <= port <= MAX_PORT:
-        raise ValueError(f"Expected a gateway port in 1..{MAX_PORT}")
-    ports = range(port, port + METRICS_OFFSET + 1)
+def check_ports(port: int, ranks: int = RANKS) -> None:
+    if ranks not in SUPPORTED_RANKS:
+        raise ValueError(f"Expected DP ranks in {SUPPORTED_RANKS}, got {ranks}")
+    limit = max_port_for(ranks)
+    if not 1 <= port <= limit:
+        raise ValueError(f"Expected a gateway port in 1..{limit}")
+    _, _, metrics_off = port_offsets(ranks)
+    ports = range(port, port + metrics_off + 1)
     for number, _, _ in _listeners(ports):
         raise OSError(f"Conflicting listener on port {number}")
     with ExitStack() as probes:
@@ -289,8 +313,9 @@ def verify_picker(runtime: Path, port: int) -> None:
             raise RuntimeError("EPP did not negotiate HTTP/2")
 
 
-def epp_snapshot(port: int, path: str) -> bytes:
-    with closing(HTTPConnection(LOOPBACK, port + METRICS_OFFSET, timeout=5)) as connection:
+def epp_snapshot(port: int, path: str, ranks: int = RANKS) -> bytes:
+    _, _, metrics_off = port_offsets(ranks)
+    with closing(HTTPConnection(LOOPBACK, port + metrics_off, timeout=5)) as connection:
         connection.request("GET", path)
         with connection.getresponse() as response:
             if response.status != HTTPStatus.OK:
@@ -298,12 +323,12 @@ def epp_snapshot(port: int, path: str) -> bytes:
             return response.read()
 
 
-def check_inventory(logs: Path, port: int) -> None:
-    payload = epp_snapshot(port, "/v1/endpoints")
+def check_inventory(logs: Path, port: int, ranks: int = RANKS) -> None:
+    payload = epp_snapshot(port, "/v1/endpoints", ranks=ranks)
     (logs / "epp.endpoints.json").write_bytes(payload)
     endpoints = json.loads(payload)["endpoints"]
     actual = sorted((item["rank"], item["address"], int(item["port"])) for item in endpoints)
-    expected = [(rank, LOOPBACK, port + 1 + rank) for rank in range(RANKS)]
+    expected = [(rank, LOOPBACK, port + 1 + rank) for rank in range(ranks)]
     if actual != expected:
         raise RuntimeError(f"Unexpected EPP inventory: {actual}")
 
@@ -366,11 +391,17 @@ class Gateway:
     runtime: Path
     logs: Path
     stack: ExitStack
-    cpus: dict[str, str] = field(default_factory=_role_cpus, init=False)
+    ranks: int = RANKS
+    cpus: dict[str, str] = field(init=False)
     poller: select.poll = field(default_factory=select.poll)
     watched: dict[int, tuple[str, int]] = field(default_factory=dict)
     stopping: int = 0
     reload_pending: bool = False
+
+    def __post_init__(self) -> None:
+        if self.ranks not in SUPPORTED_RANKS:
+            raise ValueError(f"Unsupported DP ranks {self.ranks}; expected {SUPPORTED_RANKS}")
+        self.cpus = _role_cpus(self.ranks)
 
     def handle_signal(self, signum: int, _frame: FrameType | None) -> None:
         if signum == signal.SIGHUP:
@@ -438,12 +469,13 @@ class Gateway:
         return pid
 
     def start_picker(self) -> dict[int, int]:
-        command = epp_command(self.host, self.runtime, self.port)
+        epp_off, _, metrics_off = port_offsets(self.ranks)
+        command = epp_command(self.host, self.runtime, self.port, ranks=self.ranks)
         pid = self.start("epp", command, "epp.log")
-        owners = dict.fromkeys(range(self.port + EPP_OFFSET, self.port + METRICS_OFFSET + 1), pid)
+        owners = dict.fromkeys(range(self.port + epp_off, self.port + metrics_off + 1), pid)
         self.wait_for("EPP listeners", lambda: _owns_ports(owners))
-        check_inventory(self.logs, self.port)
-        verify_picker(self.runtime, self.port + EPP_OFFSET)
+        check_inventory(self.logs, self.port, ranks=self.ranks)
+        verify_picker(self.runtime, self.port + epp_off)
         return owners
 
     def snapshot(self, phase: str) -> None:
@@ -455,7 +487,7 @@ class Gateway:
             except (HTTPException, OSError, RuntimeError, ValueError) as error:
                 failures.append(f"{name}: {error}")
 
-        save(f"epp.{phase}.prom", lambda: epp_snapshot(self.port, "/metrics"))
+        save(f"epp.{phase}.prom", lambda: epp_snapshot(self.port, "/metrics", ranks=self.ranks))
         save(f"envoy.{phase}.json", lambda: admin(self.runtime, "/stats?format=json"))
         if failures:
             raise RuntimeError("Gateway snapshot failed: " + "; ".join(failures))
@@ -485,28 +517,29 @@ class Gateway:
             self.monitor(100)
 
     def serve(self, command: list[str]) -> int:
+        epp_off, health_off, metrics_off = port_offsets(self.ranks)
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(signum, self.handle_signal)
         print(f"gateway_pid={os.getpid()}")
         print(f"gateway_runtime={self.runtime}\ngateway_logs={self.logs}")
         print(f"gateway_port={self.port}\nbackend_port={self.port + 1}")
-        print(f"epp_port={self.port + EPP_OFFSET}")
-        print(f"epp_health_port={self.port + HEALTH_OFFSET}")
-        print(f"epp_metrics_port={self.port + METRICS_OFFSET}")
+        print(f"epp_port={self.port + epp_off}")
+        print(f"epp_health_port={self.port + health_off}")
+        print(f"epp_metrics_port={self.port + metrics_off}")
         native = self.start("native", command)
         for entry in Path("/proc/self/fd").iterdir():
             if int(entry.name) > sys.stderr.fileno() and entry.is_symlink():
                 fcntl.fcntl(int(entry.name), fcntl.F_SETFD, fcntl.FD_CLOEXEC)
-        ports = set(range(self.port + 1, self.port + EPP_OFFSET))
+        ports = set(range(self.port + 1, self.port + epp_off))
         self.wait_for("native listeners", lambda: owns_listeners(native, ports), timeout=1800)
         self.wait_for("native readiness", lambda: all(ready(port) for port in sorted(ports)))
         issue_certificates(self.runtime)
-        write_configs(self.runtime, self.port, self.logs)
+        write_configs(self.runtime, self.port, self.logs, ranks=self.ranks)
         for path in sorted(self.runtime.glob("*.yaml")):
             print(f"{path.stem}_config_sha256={sha256(path)}")
         owners = self.start_picker()
         owners.update(dict.fromkeys(ports, native))
-        argv = envoy_command(self.host, self.runtime)
+        argv = envoy_command(self.host, self.runtime, ranks=self.ranks)
         owners[self.port] = self.start("envoy", argv, "envoy.log")
         self.wait_for("gateway listeners", lambda: _owns_ports(owners))
         self.wait_for("Envoy admin readiness", lambda: _envoy_ready(self.runtime))
@@ -530,14 +563,40 @@ class Gateway:
         return 128 + self.stopping
 
 
+def _infer_ranks(command: list[str]) -> int:
+    for idx, arg in enumerate(command):
+        if arg == "--dp" and idx + 1 < len(command) and command[idx + 1].isdecimal():
+            return int(command[idx + 1])
+        if arg.startswith("--dp=") and arg[5:].isdecimal():
+            return int(arg[5:])
+    return RANKS
+
+
+def parse_cli(argv: list[str]) -> tuple[int, int, Path, list[str]]:
+    ranks: int | None = None
+    index = 0
+    if index < len(argv) and argv[index] == "--ranks":
+        ranks = int(argv[index + 1])
+        index += 2
+    elif index < len(argv) and argv[index].startswith("--ranks="):
+        ranks = int(argv[index].split("=", 1)[1])
+        index += 1
+    port = int(argv[index])
+    host = Path(argv[index + 1])
+    command = argv[index + 2 :]
+    return ranks if ranks is not None else _infer_ranks(command), port, host, command
+
+
 def main() -> int:
-    port, host = int(sys.argv[1]), Path(sys.argv[2])
-    check_ports(port)
+    ranks, port, host, command = parse_cli(sys.argv[1:])
+    check_ports(port, ranks=ranks)
     os.umask(0o077)
     with ExitStack() as stack:
         runtime = tempfile.TemporaryDirectory(prefix="llmd-", dir=os.getenv("XDG_RUNTIME_DIR"))
-        gateway = Gateway(port, host, Path(stack.enter_context(runtime)), private_logs(host), stack)
-        return gateway.serve(sys.argv[3:])
+        gateway = Gateway(
+            port, host, Path(stack.enter_context(runtime)), private_logs(host), stack, ranks=ranks
+        )
+        return gateway.serve(command)
 
 
 if __name__ == "__main__":

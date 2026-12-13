@@ -3,19 +3,12 @@
 #include <atomic>
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
 #include <math_constants.h>
 namespace sglang::ops_deepseek_v41 {
 namespace {
 using namespace sglang::deepseek_v41;
 using bf16 = __nv_bfloat16;
 using bf162 = __nv_bfloat162;
-using EngramHashLayout = SglangOpsDeepSeekEngramHashLayoutV1;
-using EngramPackedRow = SglangOpsDeepSeekEngramPackedRowV1;
-using EngramOffsets = SglangOpsDeepSeekEngramOffsetsV1;
-using EngramRoutes = SglangOpsDeepSeekEngramRoutesV1;
-using EngramPeerTables = SglangOpsDeepSeekEngramPeerTablesV1;
-using AbiMatrix = SglangOpsDeepSeekMatrixV1;
 struct MhcPrenormBatch {
     const void* residual;
     const float* previous;
@@ -23,7 +16,6 @@ struct MhcPrenormBatch {
     void* input;
     int rows;
 };
-constexpr int engram_heads = 8;
 namespace cg = cooperative_groups;
 template <class T, class U> __host__ __device__ constexpr T as(U x) noexcept {
     return static_cast<T>(x);
@@ -31,14 +23,12 @@ template <class T, class U> __host__ __device__ constexpr T as(U x) noexcept {
 constexpr int kWarp = 32, kThr = 256, kSink = 20, kResW = hc_streams * hidden_width, kSlices = 16,
               kSlice = hidden_width / kSlices, kWarps = 10, kSteps = 8, kToks = 8,
               kChunks = kSlice / 8, kThreads = kWarps * kWarp, kParts = hc_coefficients + 2,
-              kPackElems = kSlices * kSteps * kWarps * 3 * kWarp, kWpb = kThr / kWarp,
-              kArRowPacks = hidden_width / 8, kArMaxRows = 144;
+              kPackElems = kSlices * kSteps * kWarps * 3 * kWarp, kArRowPacks = hidden_width / 8,
+              kArMaxRows = 144;
 constexpr unsigned kFull = 0xffffffffU;
-constexpr uint32_t kLocBit = 1U << 31, kArSentinel = 0x80000000U, kArRowBytes = hidden_width * 2U,
-                   kArNumBufs = 3U;
+constexpr uint32_t kArSentinel = 0x80000000U, kArRowBytes = hidden_width * 2U, kArNumBufs = 3U;
 constexpr float kMixEps = 1e-6F;
-static_assert(sizeof(EngramPackedRow) == engram_row_width + engram_scale_width &&
-              hidden_width == 5120);
+static_assert(hidden_width == 5120);
 __device__ uint32_t tf32(float v) {
     return (__float_as_uint(v) + 0x1000U) & 0xffffe000U;
 }
@@ -407,6 +397,21 @@ __device__ __forceinline__ uint4 ar_sanitize_u4(uint4 v) {
         ar_sanitize_pair(v.w),
     };
 }
+__device__ __forceinline__ uint32_t ar_add_pair2(uint32_t a, uint32_t b) {
+    const float lo = __uint_as_float(a << 16) + __uint_as_float(b << 16);
+    const float hi = __uint_as_float(a & 0xFFFF0000U) + __uint_as_float(b & 0xFFFF0000U);
+    uint32_t out = 0;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+__device__ __forceinline__ uint4 ar_add_u4_2(uint4 p0, uint4 p1) {
+    return {
+        ar_add_pair2(p0.x, p1.x),
+        ar_add_pair2(p0.y, p1.y),
+        ar_add_pair2(p0.z, p1.z),
+        ar_add_pair2(p0.w, p1.w),
+    };
+}
 __device__ __forceinline__ uint32_t ar_add_pair4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     const float lo =
         (((__uint_as_float(a << 16) + __uint_as_float(b << 16)) + __uint_as_float(c << 16)) +
@@ -436,6 +441,11 @@ __device__ __forceinline__ uint4 ar_ld_vol(const uint4* a) {
 }
 __device__ __forceinline__ bool ar_ready(uint4 p) {
     return p.x != kArSentinel && p.y != kArSentinel && p.z != kArSentinel && p.w != kArSentinel;
+}
+__device__ __forceinline__ void ar_poll1(const uint4* a1, uint4& p1) {
+    p1 = ar_ld_vol(a1);
+    while (!ar_ready(p1))
+        p1 = ar_ld_vol(a1);
 }
 __device__ __forceinline__ void ar_poll3(const uint4* a1, const uint4* a2, const uint4* a3,
                                          uint4& p1, uint4& p2, uint4& p3) {
@@ -472,7 +482,7 @@ __device__ __forceinline__ void ar_clear_stage(uint4* base, uint4 lay, uint2 dir
 struct ArSrcPeers {
     const uint4 *s1, *s2, *s3;
 };
-template <int R>
+template <int World, int R>
 __device__ __forceinline__ void load_shifted_post_ar(MhcPrenormBatch b, const uint4* branch4,
                                                      bf16* post, ShiftedPos pos, bf16* tile,
                                                      ArSrcPeers src, uint4 v_loc, bool use_cached) {
@@ -499,13 +509,22 @@ __device__ __forceinline__ void load_shifted_post_ar(MhcPrenormBatch b, const ui
     }
     const size_t idx = (as<size_t>(pos.row) * kArRowPacks) + (as<size_t>(pos.slice) * kChunks) +
                        as<size_t>(pos.thread);
-    constexpr int p1 = (R + 1) % 4;
-    constexpr int p2 = (R + 2) % 4;
-    constexpr int p3 = (R + 3) % 4;
-    uint4 pk[4];
-    pk[R] = use_cached ? v_loc : ar_sanitize_u4(branch4[idx]);
-    ar_poll3(src.s1 + idx, src.s2 + idx, src.s3 + idx, pk[p1], pk[p2], pk[p3]);
-    const uint4 bv4 = ar_add_u4_4(pk[0], pk[1], pk[2], pk[3]);
+    uint4 bv4{};
+    if constexpr (World == 2) {
+        constexpr int p1 = 1 - R;
+        uint4 pk[2];
+        pk[R] = use_cached ? v_loc : ar_sanitize_u4(branch4[idx]);
+        ar_poll1(src.s1 + idx, pk[p1]);
+        bv4 = ar_add_u4_2(pk[0], pk[1]);
+    } else {
+        constexpr int p1 = (R + 1) % 4;
+        constexpr int p2 = (R + 2) % 4;
+        constexpr int p3 = (R + 3) % 4;
+        uint4 pk[4];
+        pk[R] = use_cached ? v_loc : ar_sanitize_u4(branch4[idx]);
+        ar_poll3(src.s1 + idx, src.s2 + idx, src.s3 + idx, pk[p1], pk[p2], pk[p3]);
+        bv4 = ar_add_u4_4(pk[0], pk[1], pk[2], pk[3]);
+    }
     const uint32_t bw[4]{bv4.x, bv4.y, bv4.z, bv4.w};
     float2 bv[4];
 #pragma unroll
@@ -556,11 +575,30 @@ struct ArScatterSpec {
     int rows, num_y, slice, tk, ck;
     bool single;
 };
-template <int R, int NTile>
+template <int World, int R, int NTile>
 __device__ __forceinline__ void ar_scatter_tiles(const uint4* branch4,
                                                  const SglangOpsDeepSeekArPeersV1& ar,
                                                  ArScatterSpec sp, uint4 (&cached)[NTile]) {
     constexpr int kG = NTile * kToks;
+    if constexpr (World == 2) {
+        auto* const d1 = reinterpret_cast<uint4*>(ar.uc_ptrs[1 - R]) + sp.cur_off;
+        for (int ty = as<int>(blockIdx.y); ty < sp.num_y; ty += as<int>(gridDim.y)) {
+            const int first = ty * kG;
+#pragma unroll
+            for (int nt = 0; nt < NTile; ++nt) {
+                const int row = first + (nt * kToks) + sp.tk;
+                if (row < sp.rows) {
+                    const size_t idx =
+                        (as<size_t>(row) * kArRowPacks) + (as<size_t>(sp.slice) * kChunks) + sp.ck;
+                    const uint4 v = ar_sanitize_u4(branch4[idx]);
+                    if (sp.single)
+                        cached[nt] = v;
+                    d1[idx] = v;
+                }
+            }
+        }
+        return;
+    }
     constexpr int p1 = (R + 1) % 4;
     constexpr int p2 = (R + 2) % 4;
     constexpr int p3 = (R + 3) % 4;
@@ -589,6 +627,7 @@ __device__ __forceinline__ void ar_scatter_tiles(const uint4* branch4,
         }
     }
 }
+template <int World>
 __device__ __forceinline__ void ar_rotate_state(ArLamportState* state, uint4 lay, int rows) {
     __syncthreads();
     if (threadIdx.x != 0)
@@ -601,21 +640,15 @@ __device__ __forceinline__ void ar_rotate_state(ArLamportState* state, uint4 lay
                  : "memory");
     if (prev + 1U == total_ctas) {
         state->layout = {(lay.x + 1U) % kArNumBufs, lay.x, lay.z, 1U};
-        state->dirty_bytes = {as<uint32_t>(rows) * 3U * kArRowBytes, 0U};
+        state->dirty_bytes = {as<uint32_t>(rows) * as<uint32_t>(World - 1) * kArRowBytes, 0U};
         state->arrivals = 0U;
     }
 }
-template <int R, int NTile>
+template <int World, int R, int NTile>
 __global__ __launch_bounds__(kThreads, 2) void __attribute__((SGLANG_RETAINED_CLUSTER))
 ar_retained_shifted(MhcPrenormBatch b, ShiftedW w, const bf16* branch, bf16* post,
                     SglangOpsDeepSeekArPeersV1 ar) {
     constexpr int kG = NTile * kToks;
-    constexpr int p1 = (R + 1) % 4;
-    constexpr int p2 = (R + 2) % 4;
-    constexpr int p3 = (R + 3) % 4;
-    constexpr unsigned rs1 = p1 < R ? p1 : p1 - 1;
-    constexpr unsigned rs2 = p2 < R ? p2 : p2 - 1;
-    constexpr unsigned rs3 = p3 < R ? p3 : p3 - 1;
     __shared__ alignas(16) bf16 tile[kG][hc_streams * kSlice];
     __shared__ alignas(16) bf16 collapsed[kG * kSlice];
     __shared__ float sums[kWarps][hc_coefficients][kG];
@@ -634,23 +667,32 @@ ar_retained_shifted(MhcPrenormBatch b, ShiftedW w, const bf16* branch, bf16* pos
     const bool single = num_y <= as<int>(gridDim.y);
     const auto* branch4 = reinterpret_cast<const uint4*>(branch);
     uint4 cached[NTile]{};
-    ar_scatter_tiles<R, NTile>(branch4, ar, {cur_off, tot, b.rows, num_y, slice, tk, ck, single},
-                               cached);
+    ar_scatter_tiles<World, R, NTile>(branch4, ar,
+                                      {cur_off, tot, b.rows, num_y, slice, tk, ck, single}, cached);
     ar_clear_stage(reinterpret_cast<uint4*>(ar.uc_ptrs[R]), lay, dirty, 0U);
     ar_clear_stage(reinterpret_cast<uint4*>(ar.uc_ptrs[R]), lay, dirty, 1U);
     auto* const loc_cur = reinterpret_cast<uint4*>(ar.uc_ptrs[R]) + cur_off;
-    const ArSrcPeers src{
-        loc_cur + (as<size_t>(rs1) * tot),
-        loc_cur + (as<size_t>(rs2) * tot),
-        loc_cur + (as<size_t>(rs3) * tot),
-    };
+    ArSrcPeers src{loc_cur, nullptr, nullptr};
+    if constexpr (World == 4) {
+        constexpr int p1 = (R + 1) % 4;
+        constexpr int p2 = (R + 2) % 4;
+        constexpr int p3 = (R + 3) % 4;
+        constexpr unsigned rs1 = p1 < R ? p1 : p1 - 1;
+        constexpr unsigned rs2 = p2 < R ? p2 : p2 - 1;
+        constexpr unsigned rs3 = p3 < R ? p3 : p3 - 1;
+        src = {
+            loc_cur + (as<size_t>(rs1) * tot),
+            loc_cur + (as<size_t>(rs2) * tot),
+            loc_cur + (as<size_t>(rs3) * tot),
+        };
+    }
     for (int ty = as<int>(blockIdx.y); ty < num_y; ty += as<int>(gridDim.y)) {
         const int first = ty * kG;
 #pragma unroll
         for (int nt = 0; nt < NTile; ++nt) {
             const int g = (nt * kToks) + tk;
-            load_shifted_post_ar<R>(b, branch4, post, {first + g, slice, ck}, tile[g], src,
-                                    cached[nt], single);
+            load_shifted_post_ar<World, R>(b, branch4, post, {first + g, slice, ck}, tile[g], src,
+                                           cached[nt], single);
         }
         __syncthreads();
         shifted_mma_tiles<NTile>(tile, w.packed, slice, sums);
@@ -670,31 +712,40 @@ ar_retained_shifted(MhcPrenormBatch b, ShiftedW w, const bf16* branch, bf16* pos
         if (ty + as<int>(gridDim.y) < num_y)
             cg::cluster_group::sync();
     }
-    ar_rotate_state(state, lay, b.rows);
+    ar_rotate_state<World>(state, lay, b.rows);
 }
 #undef SGLANG_RETAINED_CLUSTER
 bool ok_rows(int r) {
     return r > 0;
 }
-std::atomic<int>& ar_max_clusters_slot(int dev, int idx) noexcept {
-    static std::atomic<int> table[64][2]{};
-    return table[dev][idx];
+std::atomic<int>& ar_max_clusters_slot(int dev, int widx, int idx) noexcept {
+    static std::atomic<int> table[64][2][2]{};
+    return table[dev][widx][idx];
 }
 template <int NTile>
-cudaError_t launch_ar_rank(int rank, dim3 grid, MhcPrenormBatch b, ShiftedW sw, const bf16* br,
-                           bf16* post, SglangOpsDeepSeekArPeersV1 ar, cudaStream_t s) {
-    switch (rank) {
+cudaError_t launch_ar_rank(dim3 grid, MhcPrenormBatch b, ShiftedW sw, const bf16* br, bf16* post,
+                           SglangOpsDeepSeekArPeersV1 ar, cudaStream_t s) {
+    if (ar.num_ranks == 2) {
+        if (ar.rank == 0)
+            ar_retained_shifted<2, 0, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        else if (ar.rank == 1)
+            ar_retained_shifted<2, 1, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        else
+            return cudaErrorInvalidValue;
+        return cudaGetLastError();
+    }
+    switch (ar.rank) {
     case 0:
-        ar_retained_shifted<0, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        ar_retained_shifted<4, 0, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
         break;
     case 1:
-        ar_retained_shifted<1, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        ar_retained_shifted<4, 1, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
         break;
     case 2:
-        ar_retained_shifted<2, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        ar_retained_shifted<4, 2, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
         break;
     case 3:
-        ar_retained_shifted<3, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
+        ar_retained_shifted<4, 3, NTile><<<grid, kThreads, 0, s>>>(b, sw, br, post, ar);
         break;
     default:
         return cudaErrorInvalidValue;
@@ -703,10 +754,12 @@ cudaError_t launch_ar_rank(int rank, dim3 grid, MhcPrenormBatch b, ShiftedW sw, 
 }
 template <int NTile> cudaError_t prep_ar_ntile(int32_t dev) {
     for (const auto* k : {
-             reinterpret_cast<const void*>(ar_retained_shifted<0, NTile>),
-             reinterpret_cast<const void*>(ar_retained_shifted<1, NTile>),
-             reinterpret_cast<const void*>(ar_retained_shifted<2, NTile>),
-             reinterpret_cast<const void*>(ar_retained_shifted<3, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<2, 0, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<2, 1, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<4, 0, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<4, 1, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<4, 2, NTile>),
+             reinterpret_cast<const void*>(ar_retained_shifted<4, 3, NTile>),
          })
         if (const auto e =
                 cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
@@ -722,156 +775,17 @@ template <int NTile> cudaError_t prep_ar_ntile(int32_t dev) {
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
         int ncl = 0;
-        if (cudaOccupancyMaxActiveClusters(&ncl, ar_retained_shifted<0, NTile>, &cfg) ==
+        if (cudaOccupancyMaxActiveClusters(&ncl, ar_retained_shifted<2, 0, NTile>, &cfg) ==
                 cudaSuccess &&
             ncl > 0)
-            ar_max_clusters_slot(dev, NTile - 1).store(ncl, std::memory_order_relaxed);
+            ar_max_clusters_slot(dev, 0, NTile - 1).store(ncl, std::memory_order_relaxed);
+        ncl = 0;
+        if (cudaOccupancyMaxActiveClusters(&ncl, ar_retained_shifted<4, 0, NTile>, &cfg) ==
+                cudaSuccess &&
+            ncl > 0)
+            ar_max_clusters_slot(dev, 1, NTile - 1).store(ncl, std::memory_order_relaxed);
     }
     return cudaSuccess;
-}
-__global__ void pack_requests(const int32_t* hist, const uint32_t* tmap, unsigned rows,
-                              __grid_constant__ const EngramHashLayout lay, int rank,
-                              EngramRoutes routes) {
-    const unsigned row = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
-    const unsigned lane = threadIdx.x % kWarp;
-    if (row >= rows)
-        return;
-    const unsigned long long prod =
-        lane < engram_lookbacks
-            ? tmap[hist[(row * engram_lookbacks) + lane]] * lay.multipliers[lane]
-            : 0;
-    const auto h2 = __shfl_sync(kFull, prod, 0) ^ __shfl_sync(kFull, prod, 1);
-    const auto h3 = h2 ^ __shfl_sync(kFull, prod, 2);
-    const auto h4 = h3 ^ __shfl_sync(kFull, prod, 3);
-    int owner = rank;
-    uint32_t lrow = 0;
-    if (lane < engram_columns) {
-        uint64_t hash = h4;
-        if (lane < engram_heads)
-            hash = h2;
-        else if (lane < 2 * engram_heads)
-            hash = h3;
-        const auto col = lay.columns[lane];
-        const uint64_t rem = hash - (__umul64hi(hash, col.reciprocal) * col.prime);
-        const auto id = as<uint32_t>(rem >= col.prime ? rem - col.prime : rem) + col.offset;
-        owner = as<int>(id >= lay.shard_end[0]) + as<int>(id >= lay.shard_end[1]) +
-                as<int>(id >= lay.shard_end[2]);
-        lrow = id - (owner == 0 ? 0 : lay.shard_end[owner - 1]);
-    }
-    const unsigned remote = __ballot_sync(kFull, as<int>(owner != rank));
-    if (lane >= engram_columns)
-        return;
-    const unsigned out = (row * engram_columns) + lane;
-    if (owner == rank) {
-        routes.rows[out] = kLocBit | lrow;
-        return;
-    }
-    const unsigned same = __match_any_sync(remote, owner);
-    const int ldr = __ffs(as<int>(same)) - 1;
-    unsigned first = as<unsigned>(ldr) == lane ? atomicAdd(&routes.counts[owner], __popc(same)) : 0;
-    first = __shfl_sync(same, first, ldr);
-    const auto route = (as<unsigned>(owner) * rows * engram_columns) + first +
-                       as<unsigned>(__popc(same & ((1U << lane) - 1U)));
-    routes.requests[route] = lrow, routes.rows[out] = route;
-}
-__global__ void pack_responses(const uint32_t* reqs, AbiMatrix shard, EngramPackedRow* res,
-                               unsigned cnt) {
-    const unsigned idx = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
-    const unsigned lane = threadIdx.x % kWarp;
-    if (idx >= cnt)
-        return;
-    const auto row = reqs[idx];
-    res[idx].values[lane] = as<const uint64_t*>(shard.data)[(as<size_t>(row) * kWarp) + lane];
-    if (lane == 0)
-        res[idx].scales = reinterpret_cast<const uint64_t*>(shard.scales)[row];
-}
-__global__ void unpack(const uint32_t* routes, unsigned stride, EngramOffsets offs, AbiMatrix shard,
-                       const EngramPackedRow* res, uint4* out, unsigned cnt) {
-    const unsigned idx = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
-    const unsigned lane = threadIdx.x % kWarp;
-    if (idx >= cnt)
-        return;
-    const auto route = routes[idx];
-    unsigned long long scales = 0;
-    uint64_t vals = 0;
-    if ((route & kLocBit) != 0) {
-        const auto row = route & ~kLocBit;
-        vals = as<const uint64_t*>(shard.data)[(as<size_t>(row) * kWarp) + lane];
-        if (lane == 0)
-            scales = reinterpret_cast<const uint64_t*>(shard.scales)[row];
-    } else {
-        const unsigned own = route / stride;
-        const auto& r = res[offs.start[own] + route - (own * stride)];
-        vals = r.values[lane];
-        if (lane == 0)
-            scales = r.scales;
-    }
-    scales = __shfl_sync(kFull, scales, 0);
-    const unsigned b = as<unsigned>(scales >> ((lane / 4) * 8)) & 255U;
-    unsigned sbits = b << 23;
-    if (b == 0)
-        sbits = 0x00400000U;
-    else if (b == 255)
-        sbits = 0x7fc00000U;
-    const float sc = __uint_as_float(sbits);
-    unsigned conv[4];
-#pragma unroll
-    for (unsigned i = 0; i < 4; ++i) {
-        const auto p = __half22float2(
-            __nv_cvt_fp8x2_to_halfraw2(as<__nv_fp8x2_storage_t>(vals >> (16U * i)), __NV_E4M3));
-        const auto bf = __float22bfloat162_rn({p.x * sc, p.y * sc});
-        conv[i] = as<unsigned>(__bfloat16_as_ushort(__low2bfloat16(bf))) |
-                  (as<unsigned>(__bfloat16_as_ushort(__high2bfloat16(bf))) << 16);
-    }
-    out[(idx * kWarp) + lane] = make_uint4(conv[0], conv[1], conv[2], conv[3]);
-}
-__global__ void gather_p2p(const int32_t* hist, const uint32_t* tmap, unsigned rows,
-                           __grid_constant__ const EngramHashLayout lay, EngramPeerTables peers,
-                           uint4* out) {
-    const unsigned idx = (blockIdx.x * kWpb) + (threadIdx.x / kWarp);
-    const unsigned lane = threadIdx.x % kWarp;
-    if (idx >= rows * engram_columns)
-        return;
-    const unsigned row = idx / engram_columns;
-    const unsigned col_i = idx % engram_columns;
-    const unsigned long long prod =
-        lane < engram_lookbacks
-            ? tmap[hist[(row * engram_lookbacks) + lane]] * lay.multipliers[lane]
-            : 0;
-    const auto h2 = __shfl_sync(kFull, prod, 0) ^ __shfl_sync(kFull, prod, 1);
-    const auto h3 = h2 ^ __shfl_sync(kFull, prod, 2);
-    const auto h4 = h3 ^ __shfl_sync(kFull, prod, 3);
-    uint64_t hash = h4;
-    if (col_i < engram_heads)
-        hash = h2;
-    else if (col_i < 2 * engram_heads)
-        hash = h3;
-    const auto col = lay.columns[col_i];
-    const uint64_t rem = hash - (__umul64hi(hash, col.reciprocal) * col.prime);
-    const auto id = as<uint32_t>(rem >= col.prime ? rem - col.prime : rem) + col.offset;
-    const int owner = as<int>(id >= lay.shard_end[0]) + as<int>(id >= lay.shard_end[1]) +
-                      as<int>(id >= lay.shard_end[2]);
-    const uint32_t lrow = id - (owner == 0 ? 0 : lay.shard_end[owner - 1]);
-    const uint64_t vals = peers.values[owner][(as<size_t>(lrow) * kWarp) + lane];
-    unsigned long long scales = lane == 0 ? peers.scales[owner][lrow] : 0;
-    scales = __shfl_sync(kFull, scales, 0);
-    const unsigned b = as<unsigned>(scales >> ((lane / 4) * 8)) & 255U;
-    unsigned sbits = b << 23;
-    if (b == 0)
-        sbits = 0x00400000U;
-    else if (b == 255)
-        sbits = 0x7fc00000U;
-    const float sc = __uint_as_float(sbits);
-    unsigned conv[4];
-#pragma unroll
-    for (unsigned i = 0; i < 4; ++i) {
-        const auto p = __half22float2(
-            __nv_cvt_fp8x2_to_halfraw2(as<__nv_fp8x2_storage_t>(vals >> (16U * i)), __NV_E4M3));
-        const auto bf = __float22bfloat162_rn({p.x * sc, p.y * sc});
-        conv[i] = as<unsigned>(__bfloat16_as_ushort(__low2bfloat16(bf))) |
-                  (as<unsigned>(__bfloat16_as_ushort(__high2bfloat16(bf))) << 16);
-    }
-    out[(idx * kWarp) + lane] = make_uint4(conv[0], conv[1], conv[2], conv[3]);
 }
 }
 size_t mhc_packed_proj_bytes() noexcept {
@@ -917,12 +831,12 @@ int32_t mhc_ar_shifted_supported(int32_t rows) noexcept {
 cudaError_t mhc_launch_ar_shifted(const SglangOpsDeepSeekMhcShiftedV1* req,
                                   const SglangOpsDeepSeekArPeersV1* ar, cudaStream_t s) {
     if (req == nullptr || ar == nullptr || req->packed == nullptr || req->branch_out == nullptr ||
-        req->post_out == nullptr || req->rows <= 0 || req->rows > kArMaxRows || ar->rank < 0 ||
-        ar->rank >= SGLANG_OPS_DEEPSEEK_DEP_RANKS)
+        req->post_out == nullptr || req->rows <= 0 || req->rows > kArMaxRows ||
+        (ar->num_ranks != 2 && ar->num_ranks != 4) || ar->rank < 0 || ar->rank >= ar->num_ranks)
         return cudaErrorInvalidValue;
-    if (as<size_t>(req->rows) * 3U * kArRowBytes > ar->buffer_size_bytes)
+    if (as<size_t>(req->rows) * as<size_t>(ar->num_ranks - 1) * kArRowBytes > ar->buffer_size_bytes)
         return cudaErrorInvalidValue;
-    for (int r = 0; r < SGLANG_OPS_DEEPSEEK_DEP_RANKS; ++r)
+    for (int r = 0; r < ar->num_ranks; ++r)
         if (ar->uc_ptrs[r] == 0 || ar->flags[r] == nullptr)
             return cudaErrorInvalidValue;
     int dev = -1;
@@ -931,16 +845,17 @@ cudaError_t mhc_launch_ar_shifted(const SglangOpsDeepSeekMhcShiftedV1* req,
     const MhcPrenormBatch b{req->residual, req->previous, req->current, req->input, req->rows};
     const ShiftedW sw{req->scale, req->base, req->norm, as<const uint4*>(req->packed)};
     const int nt = b.rows <= 96 ? 1 : 2;
+    const int widx = ar->num_ranks == 2 ? 0 : 1;
     const int ncl = dev >= 0 && dev < 64
-                        ? ar_max_clusters_slot(dev, nt - 1).load(std::memory_order_relaxed)
+                        ? ar_max_clusters_slot(dev, widx, nt - 1).load(std::memory_order_relaxed)
                         : 0;
     const int lim = ncl > 0 ? ncl : 8;
     const int ny = (b.rows + (nt * kToks) - 1) / (nt * kToks);
     const dim3 grid(kSlices, std::min(ny, lim));
     if (nt == 1)
-        return launch_ar_rank<1>(ar->rank, grid, b, sw, as<const bf16*>(req->branch_out),
+        return launch_ar_rank<1>(grid, b, sw, as<const bf16*>(req->branch_out),
                                  as<bf16*>(req->post_out), *ar, s);
-    return launch_ar_rank<2>(ar->rank, grid, b, sw, as<const bf16*>(req->branch_out),
+    return launch_ar_rank<2>(grid, b, sw, as<const bf16*>(req->branch_out),
                              as<bf16*>(req->post_out), *ar, s);
 }
 cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t with_post,
@@ -968,32 +883,6 @@ cudaError_t mhc_launch_shifted(const SglangOpsDeepSeekMhcShiftedV1* req, int32_t
                 <<<dim3(kSlices, (b.rows + (2 * kToks) - 1) / (2 * kToks)), kThreads, 0, s>>>(
                     b, sw, nullptr, nullptr);
     }
-    return cudaGetLastError();
-}
-cudaError_t engram_pack_requests(const int32_t* h, const uint32_t* tm, EngramHashLayout l,
-                                 int32_t n, int32_t rank, EngramRoutes r, cudaStream_t s) {
-    pack_requests<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(h, tm, as<unsigned>(n), l, rank, r);
-    return cudaGetLastError();
-}
-cudaError_t engram_pack_responses(const uint32_t* req, AbiMatrix sh, EngramPackedRow* res,
-                                  int32_t n, cudaStream_t s) {
-    pack_responses<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(req, sh, res, as<unsigned>(n));
-    return cudaGetLastError();
-}
-cudaError_t engram_unpack(const uint32_t* r, int32_t stride, EngramOffsets offs, AbiMatrix sh,
-                          const EngramPackedRow* res, void* out, int32_t rows, cudaStream_t s) {
-    const int n = rows * engram_columns;
-    unpack<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(r, as<unsigned>(stride), offs, sh, res,
-                                                  as<uint4*>(out), as<unsigned>(n));
-    return cudaGetLastError();
-}
-cudaError_t engram_gather_p2p(const int32_t* h, const uint32_t* tm, EngramHashLayout l,
-                              EngramPeerTables peers, void* out, int32_t rows, cudaStream_t s) {
-    if (rows <= 0)
-        return cudaSuccess;
-    const int n = rows * engram_columns;
-    gather_p2p<<<(n + kWpb - 1) / kWpb, kThr, 0, s>>>(h, tm, as<unsigned>(rows), l, peers,
-                                                      as<uint4*>(out));
     return cudaGetLastError();
 }
 }

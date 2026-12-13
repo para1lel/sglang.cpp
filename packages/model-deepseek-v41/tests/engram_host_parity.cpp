@@ -24,7 +24,7 @@ using Layout = SglangOpsDeepSeekEngramHashLayoutV1;
 using Peers = SglangOpsDeepSeekEngramPeerTablesV1;
 using Row = SglangOpsDeepSeekEngramPackedRowV1;
 using View = SglangOpsDeepSeekEngramHostTableV1;
-constexpr std::array<int, model::dep_ranks> devices{0, 1, 2, 3};
+constexpr std::array<int, 4> devices{0, 1, 2, 3};
 constexpr std::array sizes{1, 6, 48, 96, 384, 2048, 2500, 4097};
 constexpr size_t width = model::engram_row_width;
 constexpr size_t columns = model::engram_columns;
@@ -95,6 +95,7 @@ Layout make_layout(size_t layer) {
         layout.columns[i] = {UINT64_MAX / p, p, offset};
         offset += p;
     }
+    layout.num_shards = static_cast<int32_t>(devices.size());
     for (size_t r = 0; r < devices.size(); ++r)
         layout.shard_end[r] = static_cast<uint32_t>(offset * (r + 1) / devices.size());
     require(layout.columns[15].offset == 7943 && offset < (1U << 15U), "invalid compact geometry");
@@ -505,7 +506,7 @@ void exercise_plugin(std::string_view expected_path, const SglangPluginArgsV1& a
         plugin->get_capability(state, SGLANG_OPS_DEEPSEEK_V41_CAPABILITY, &capability, &error) == 0,
         error.message);
     const auto* ops = static_cast<const SglangOpsDeepSeekV41V1*>(capability.api);
-    require(ops != nullptr && ops->abi_version == SGLANG_OPS_DEEPSEEK_V41_ABI_V3 &&
+    require(ops != nullptr && ops->abi_version == SGLANG_OPS_DEEPSEEK_V41_ABI_V4 &&
                 ops->struct_size == sizeof(*ops),
             "incompatible DeepSeek ops ABI");
     const auto& api = ops->sampling_engram;

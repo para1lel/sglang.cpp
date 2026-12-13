@@ -117,19 +117,20 @@ SglangOpsDeepSeekEngramHashLayoutV1 to_abi(const EngramHashLayout& l) noexcept {
         out.multipliers[i] = l.multipliers[i];
     for (int i = 0; i < engram_columns; ++i)
         out.columns[i] = {l.columns[i].reciprocal, l.columns[i].prime, l.columns[i].offset};
-    for (int i = 0; i < dep_ranks; ++i)
+    for (int i = 0; i < max_ranks; ++i)
         out.shard_end[i] = l.shard_end[i];
+    out.num_shards = l.num_shards;
     return out;
 }
 SglangOpsDeepSeekEngramOffsetsV1 to_abi(EngramOffsets o) noexcept {
     SglangOpsDeepSeekEngramOffsetsV1 out{};
-    for (int i = 0; i < dep_ranks; ++i)
+    for (int i = 0; i < max_ranks; ++i)
         out.start[i] = o.start[i];
     return out;
 }
 SglangOpsDeepSeekEngramPeerTablesV1 to_abi(EngramPeerTables p) noexcept {
     SglangOpsDeepSeekEngramPeerTablesV1 out{};
-    for (int i = 0; i < dep_ranks; ++i)
+    for (int i = 0; i < max_ranks; ++i)
         out.values[i] = p.values[i], out.scales[i] = p.scales[i];
     return out;
 }
@@ -174,7 +175,7 @@ SglangOpsDeepSeekRankArenaV1 to_abi(const megamoe_detail::RankArena& a) noexcept
 }
 SglangOpsDeepSeekPeerTableV1 to_abi(const megamoe_detail::PeerTable& p) noexcept {
     SglangOpsDeepSeekPeerTableV1 out{};
-    for (int i = 0; i < dep_ranks; ++i) {
+    for (int i = 0; i < max_ranks; ++i) {
         out.x_fp8[i] = p.x_fp8[i];
         out.x_sf[i] = p.x_sf[i];
         out.topk_idx[i] = p.topk_idx[i];
@@ -182,6 +183,7 @@ SglangOpsDeepSeekPeerTableV1 to_abi(const megamoe_detail::PeerTable& p) noexcept
         out.barrier_flags[i] = p.barrier_flags[i];
         out.staged_rows[i] = p.staged_rows[i];
     }
+    out.ep_ranks = p.ep_ranks;
     return out;
 }
 SglangOpsDeepSeekRoutedGemmOpV1 to_abi(const megamoe_detail::RoutedGemmOp& op) noexcept {
@@ -190,6 +192,8 @@ SglangOpsDeepSeekRoutedGemmOpV1 to_abi(const megamoe_detail::RoutedGemmOp& op) n
         op.max_n,
         op.k,
         op.experts,
+        op.global_experts,
+        op.top_k,
         op.device,
         op.sm_count,
         op.use_2sm ? 1 : 0,
@@ -211,7 +215,7 @@ SglangOpsDeepSeekSharedGemmOpV1 to_abi(const megamoe_detail::SharedGemmOp& op) n
 }
 }
 void bind_ops_deepseek_v41(const SglangOpsDeepSeekV41V1* api) {
-    if (api == nullptr || api->abi_version != SGLANG_OPS_DEEPSEEK_V41_ABI_V3 ||
+    if (api == nullptr || api->abi_version != SGLANG_OPS_DEEPSEEK_V41_ABI_V4 ||
         api->struct_size != sizeof(SglangOpsDeepSeekV41V1) ||
         api->sampling_engram.engram_gather_host == nullptr)
         throw std::invalid_argument("Incompatible sglang.ops.deepseek_v41 capability");
@@ -314,8 +318,9 @@ cudaError_t attention_rotary_rows(const int32_t* p, const float* f, float* rot, 
 cudaError_t gather_vocab_shards(VocabShards shards, void* out, int32_t rows, int32_t shard_bytes,
                                 cudaStream_t s) {
     SglangOpsDeepSeekVocabShardsV1 sh{};
-    for (int i = 0; i < dep_ranks; ++i)
+    for (int i = 0; i < max_ranks; ++i)
         sh.ptr[i] = shards.ptr[i];
+    sh.num_shards = shards.num_shards;
     return ops().elementwise.gather_vocab_shards(sh, out, rows, shard_bytes, s);
 }
 uint64_t retained_sparse_workspace(int32_t n) {
@@ -496,7 +501,7 @@ cudaError_t draft_handoff_tokens(const DraftHandoff& h, cudaStream_t s) {
     SglangOpsDeepSeekDraftHandoffV1 req{};
     req.anchors4 = h.anchors4;
     req.draft_tokens = h.draft_tokens;
-    for (int i = 0; i < dep_ranks; ++i)
+    for (int i = 0; i < max_ranks; ++i)
         req.dst_tok_hist[i] = h.dst_tok_hist[i];
     req.hist_off = h.hist_off;
     req.lanes = h.lanes;

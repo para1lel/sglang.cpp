@@ -507,7 +507,8 @@ TargetAttention::TargetAttention(const RankWeights& w, i32 slots, i32 ptoks, i32
     : device(w.device()), page_tokens(ptoks), page_capacity(pcap),
       local_heads(query_heads / tp_size), local_groups(output_groups / tp_size),
       wide_projection({device, output_groups / tp_size}) {
-    if (slots <= 0 || ptoks <= 0 || ptoks % 2 != 0 || pcap <= 0 || (tp_size != 1 && tp_size != 4))
+    if (slots <= 0 || ptoks <= 0 || ptoks % 2 != 0 || pcap <= 0 ||
+        (tp_size != 1 && tp_size != 2 && tp_size != 4))
         throw std::invalid_argument("Invalid target attention cache geometry");
     const DeviceGuard guard(device);
     cudaDeviceProp props{};

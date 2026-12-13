@@ -23,7 +23,7 @@ struct LmcacheConfig {
     uint32_t min_load_pages = 4;
     uint32_t io_threads = 2;
     uint32_t page_bytes = 227840;
-    uint32_t max_queue_depth = 64;
+    uint32_t max_queue_depth = 128;
     uint32_t startup_timeout_ms = 30000;
     uint32_t rpc_timeout_ms = 30000;
 };

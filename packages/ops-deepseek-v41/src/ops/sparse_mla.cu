@@ -878,8 +878,7 @@ __global__ void __launch_bounds__(256) combine_kern(__grid_constant__ const MlaP
 constexpr sz kSplitO = sz{kSplitMax} * kH * kD, kSplitL = sz{kSplitMax} * kH;
 cudaError_t get_split_scratch(int dev, float*& po, float*& pl) {
     static std::mutex mu;
-    static std::array<std::unique_ptr<float, decltype([](float* p) { as<void>(cudaFree(p)); })>, 64>
-        pool;
+    static std::array<std::unique_ptr<float, decltype([](float* p) { cudaFree(p); })>, 64> pool;
     if (dev < 0 || dev >= 64)
         return cudaErrorInvalidDevice;
     const std::scoped_lock lock(mu);
@@ -949,52 +948,53 @@ cudaError_t run_mla(MlaParams p, const MlaTma& tma, i32 r, cudaStream_t s) {
     return S ? (combine_kern<H><<<dim3(r, H / 2), 256, 0, s>>>(p), cudaGetLastError())
              : cudaSuccess;
 }
-template <bool R> cudaError_t dispatch_mla(MlaParams p, const MlaTma& t, int2 d, cudaStream_t s) {
-    const i32 h = d.y == 0 ? as<i32>(kH) : d.y;
-    if (h != 16 && h != as<i32>(kH))
-        return cudaErrorInvalidValue;
+template <bool R, u32 H, i32 Cap = 40>
+cudaError_t dispatch_h(MlaParams p, const MlaTma& t, i32 r, cudaStream_t s) {
     if constexpr (R)
-        if (const u32 nb = kWB + ((p.top_k + kBK - 1) / kBK);
-            d.x > 0 && d.x <= (h == 16 ? 74 : 40) && nb >= 4) {
-            const u32 bpc = (nb + std::min({nb, 8U, kSplitMax / as<u32>(d.x)}) - 1) /
-                            std::min({nb, 8U, kSplitMax / as<u32>(d.x)});
-            if (const u32 sp = (nb + bpc - 1) / bpc; sp > 1U)
-                return p.num_splits = sp, h == 16 ? run_mla<true, 16, true>(p, t, d.x, s)
-                                                  : run_mla<true, kH, true>(p, t, d.x, s);
-        }
-    return p.num_splits = 1U, h == 16 ? run_mla<R, 16>(p, t, d.x, s) : run_mla<R, kH>(p, t, d.x, s);
+        if (const u32 nb = kWB + ((p.top_k + kBK - 1) / kBK),
+            l = std::min({nb, 8U, kSplitMax / as<u32>(std::clamp(r, 1, Cap))}),
+            b = (nb + l - 1) / l, sp = (nb + b - 1) / b;
+            r > 0 && r <= Cap && nb >= 4 && sp > 1U)
+            return p.num_splits = sp, run_mla<true, H, true>(p, t, r, s);
+    return p.num_splits = 1U, run_mla<R, H>(p, t, r, s);
+}
+template <bool R> cudaError_t run_disp(MlaParams p, const MlaTma& t, int2 d, cudaStream_t s) {
+    const i32 h = d.y == 0 ? as<i32>(kH) : d.y;
+    if (h == 16)
+        return dispatch_h<R, 16, 74>(p, t, d.x, s);
+    if (h == 32)
+        return dispatch_h<R, 32, 64>(p, t, d.x, s);
+    return h == as<i32>(kH) ? dispatch_h<R, kH>(p, t, d.x, s) : cudaErrorInvalidValue;
 }
 }
 cudaError_t launch_mega_prefill(const MegaPrefill& l) noexcept {
     if (l.b.rows <= 0 || l.b.kv_rows <= 0 || l.top_k <= 0 || l.top_k % 8 != 0)
         return cudaErrorInvalidValue;
     MlaTma tma{};
+    MlaParams p{};
     if (const auto s = enc_tma<true, kD, 64>(tma[0], l.b.kv, l.b.kv_rows); s != cudaSuccess)
         return s;
-    MlaParams p{};
     p.query = as<const Bf16*>(l.b.query), p.indices = l.indices, p.lengths = l.lengths,
     p.sink = l.b.sink, p.rotary = l.b.rotary, p.output = l.b.output.values,
-    p.scales = rc<u32*>(l.b.output.scales), p.scale_log2 = kPreSc, p.kv_rows = as<u32>(l.b.kv_rows),
-    p.top_k = as<u32>(l.top_k);
-    return dispatch_mla<false>(p, tma, {l.b.rows, l.b.heads}, l.stream);
+    p.scales = rc<u32*>(l.b.output.scales), p.scale_log2 = kPreSc, p.kv_rows = as<u32>(l.b.kv_rows);
+    return p.top_k = as<u32>(l.top_k), run_disp<false>(p, tma, {l.b.rows, l.b.heads}, l.stream);
 }
 cudaError_t launch_retained_mla(const RetainedMla& l) noexcept {
+    const auto& pl = l.b.plan;
     MlaTma tma{};
     if (enc_tma<false, KvFmt<false>::kTW, KvFmt<false>::kRW>(
             tma[0], l.win_rec, u64{as<u32>(l.lane_count)} * l.lane_records) != cudaSuccess ||
-        (l.b.plan.top_k != 0 &&
+        (pl.top_k != 0 &&
          enc_tma<false, KvFmt<true>::kTW, KvFmt<true>::kRW>(
-             tma[1], l.b.plan.cache.global,
-             u64{as<u32>(l.b.physical_pages)} * l.b.plan.cache.page_rows) != cudaSuccess))
+             tma[1], pl.cache.global, u64{as<u32>(l.b.physical_pages)} * pl.cache.page_rows) !=
+             cudaSuccess))
         return cudaErrorInvalidValue;
     MlaParams p{};
     p.query = as<const Bf16*>(l.b.query), p.indices = l.win_ids, p.extra_indices = l.glob_ids,
     p.spans = l.b.spans, p.sink = l.b.sink, p.rotary = l.b.rotary, p.output = l.b.output.values,
-    p.scales = rc<u32*>(l.b.output.scales), p.scale_log2 = l.b.plan.scale * kL2E,
-    p.top_k = as<u32>(l.b.plan.top_k), p.swa_stride_tok = l.lane_records,
-    p.glob_stride_tok = l.b.plan.top_k != 0 ? l.b.plan.cache.page_rows : 1,
-    p.dm_swa = cutlass::FastDivmod(l.lane_records),
-    p.dm_glob = cutlass::FastDivmod(p.glob_stride_tok);
-    return dispatch_mla<true>(p, tma, {l.b.plan.rows, l.b.plan.heads}, l.stream);
+    p.scales = rc<u32*>(l.b.output.scales), p.scale_log2 = pl.scale * kL2E,
+    p.top_k = as<u32>(pl.top_k), p.swa_stride_tok = l.lane_records,
+    p.glob_stride_tok = pl.top_k != 0 ? pl.cache.page_rows : 1, p.dm_swa = {l.lane_records};
+    return p.dm_glob = {p.glob_stride_tok}, run_disp<true>(p, tma, {pl.rows, pl.heads}, l.stream);
 }
 }

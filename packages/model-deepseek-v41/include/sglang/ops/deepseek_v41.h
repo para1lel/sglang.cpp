@@ -104,7 +104,8 @@ struct Bf16Projection {
     void* output;
 };
 struct VocabShards {
-    const void* ptr[4];
+    const void* ptr[8];
+    int32_t num_shards;
 };
 cudaError_t linear(const void* in, Matrix w, void* out, int32_t n, Scalar in_t, Scalar out_t,
                    cudaStream_t s);

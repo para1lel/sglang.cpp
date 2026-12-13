@@ -451,12 +451,13 @@ struct DraftModelState {
         copy_h2d(w_meta.data(), meta_lay.total, h, stream), staging.record(dev, stream);
         return true;
     }
-    static void tp_allreduce(const std::array<DraftModel*, dep_ranks>& ranks, int32_t nrows,
+    static void tp_allreduce(std::span<DraftModel* const> ranks, int32_t nrows,
                              const SglangGpuCaptureV2* cap) {
         const auto& r0 = *ranks[0]->state_;
-        std::array<void*, dep_ranks> bufs{};
-        std::array<SglangGpuStreamV2, dep_ranks> sts{};
-        for (int r = 0; r < dep_ranks; ++r)
+        const int world = i32(ranks.size());
+        std::array<void*, max_ranks> bufs{};
+        std::array<SglangGpuStreamV2, max_ranks> sts{};
+        for (int r = 0; r < world; ++r)
             bufs[r] = ranks[r]->state_->w_out.data(), sts[r] = ranks[r]->state_->stream;
         SglangErrorV1 err{};
         if (r0.gpu->comm->allreduce_bf16(r0.group, bufs.data(), sts.data(),
@@ -464,35 +465,36 @@ struct DraftModelState {
                                          &err) != 0)
             throw std::runtime_error(err.message);
     }
-    static void tp_gather_head(const std::array<DraftModel*, dep_ranks>& ranks, int32_t nrows) {
+    static void tp_gather_head(std::span<DraftModel* const> ranks, int32_t nrows) {
         const auto& r0 = *ranks[0]->state_;
+        const int world = i32(ranks.size());
         VocabShards sh{};
-        sh.ptr[0] = r0.w_pb_shard.data();
-        for (int r = 1; r < dep_ranks; ++r) {
+        sh.num_shards = world, sh.ptr[0] = r0.w_pb_shard.data();
+        for (int r = 1; r < world; ++r) {
             const auto& sr = *ranks[r]->state_;
             sh.ptr[r] = sr.w_pb_shard.data();
             const DeviceGuard g(sr.dev);
             ck(cudaEventRecord(sr.ev_vocab, sr.stream));
         }
         const DeviceGuard g0(r0.dev);
-        for (int r = 1; r < dep_ranks; ++r)
+        for (int r = 1; r < world; ++r)
             ck(cudaStreamWaitEvent(r0.stream, ranks[r]->state_->ev_vocab, 0));
-        ck(gather_vocab_shards(sh, r0.w_pb.data(), nrows, (vocabulary / dep_ranks) * 4, r0.stream));
+        ck(gather_vocab_shards(sh, r0.w_pb.data(), nrows, (vocabulary / world) * 4, r0.stream));
     }
     struct TpFusedShape {
         int32_t cap_rows, bkt;
     };
-    static void tp_fork(const std::array<DraftModel*, dep_ranks>& ranks) {
+    static void tp_fork(std::span<DraftModel* const> ranks) {
         const auto& r0 = *ranks[0]->state_;
         ck(cudaEventRecord(r0.ev_sync, r0.stream));
-        for (int r = 1; r < dep_ranks; ++r) {
+        for (size_t r = 1; r < ranks.size(); ++r) {
             const DeviceGuard gr(ranks[r]->state_->dev);
             ck(cudaStreamWaitEvent(ranks[r]->state_->stream, r0.ev_sync, 0));
         }
     }
-    static void tp_join(const std::array<DraftModel*, dep_ranks>& ranks) {
+    static void tp_join(std::span<DraftModel* const> ranks) {
         const auto& r0 = *ranks[0]->state_;
-        for (int r = 1; r < dep_ranks; ++r) {
+        for (size_t r = 1; r < ranks.size(); ++r) {
             const auto& sr = *ranks[r]->state_;
             {
                 const DeviceGuard gr(sr.dev);
@@ -502,10 +504,9 @@ struct DraftModelState {
             ck(cudaStreamWaitEvent(r0.stream, sr.ev_join, 0));
         }
     }
-    static void tp_launch_exec(const std::array<DraftModel*, dep_ranks>& ranks,
-                               cudaGraphExec_t exec) {
+    static void tp_launch_exec(std::span<DraftModel* const> ranks, cudaGraphExec_t exec) {
         const auto& r0 = *ranks[0]->state_;
-        for (int r = 1; r < dep_ranks; ++r) {
+        for (size_t r = 1; r < ranks.size(); ++r) {
             const auto& sr = *ranks[r]->state_;
             {
                 const DeviceGuard gr(sr.dev);
@@ -518,16 +519,16 @@ struct DraftModelState {
         ck(cudaGraphLaunch(exec, r0.stream)), tp_fork(ranks);
     }
     static bool can_tp_ar_mhc(const DraftModelState& r0, int32_t nrows) noexcept {
-        return r0.mnnvl != nullptr && r0.mnnvl->num_ranks == dep_ranks &&
+        return r0.mnnvl != nullptr && r0.mnnvl->num_ranks == r0.tp_size &&
                mhc_ar_shifted_supported(nrows) &&
-               sz(nrows) * 3U * hidden_width * 2U <= r0.mnnvl->buffer_size_bytes;
+               sz(nrows) * sz(r0.tp_size - 1) * hidden_width * 2U <= r0.mnnvl->buffer_size_bytes;
     }
-    static bool try_tp_ar_mhc(const std::array<DraftModel*, dep_ranks>& ranks, int32_t l,
-                              bool is_attn, int32_t nrows, const SglangGpuCaptureV2* cap) {
+    static bool try_tp_ar_mhc(std::span<DraftModel* const> ranks, int32_t l, bool is_attn,
+                              int32_t nrows, const SglangGpuCaptureV2* cap) {
         const auto& r0 = *ranks[0]->state_;
         if (!can_tp_ar_mhc(r0, nrows))
             return false;
-        for (int r = 0; r < dep_ranks; ++r) {
+        for (int r = 0; r < i32(ranks.size()); ++r) {
             const auto& sr = *ranks[r]->state_;
             const auto& mw = is_attn ? sr.stages[l].amhc : sr.stages[l].fmhc;
             const DeviceGuard gr(sr.dev);
@@ -539,15 +540,16 @@ struct DraftModelState {
             cap->record(cap->ctx, 0);
         return true;
     }
-    static void enqueue_tp_fused_body(const std::array<DraftModel*, dep_ranks>& ranks,
-                                      TpFusedShape sh, const SglangGpuCaptureV2* cap) {
+    static void enqueue_tp_fused_body(std::span<DraftModel* const> ranks, TpFusedShape sh,
+                                      const SglangGpuCaptureV2* cap) {
         const auto& r0 = *ranks[0]->state_;
+        const int world = i32(ranks.size());
         tp_fork(ranks);
         bool defer = false;
         for (int32_t l = 0; l < kLayers; ++l) {
             if (defer && !try_tp_ar_mhc(ranks, l, true, sh.cap_rows, cap))
                 throw std::logic_error("Deferred DSpark fused AR+mHC unavailable");
-            for (int r = 0; r < dep_ranks; ++r) {
+            for (int r = 0; r < world; ++r) {
                 const DeviceGuard gr(ranks[r]->state_->dev);
                 ranks[r]->state_->submit_layer_pre_ar(l, defer);
             }
@@ -555,7 +557,7 @@ struct DraftModelState {
             const bool fused_f = try_tp_ar_mhc(ranks, l, false, sh.cap_rows, cap);
             if (!fused_f)
                 tp_allreduce(ranks, sh.cap_rows, cap);
-            for (int r = 0; r < dep_ranks; ++r) {
+            for (int r = 0; r < world; ++r) {
                 auto& sr = *ranks[r]->state_;
                 const DeviceGuard gr(sr.dev);
                 if (!fused_f)
@@ -571,7 +573,7 @@ struct DraftModelState {
             else
                 tp_allreduce(ranks, sh.cap_rows, cap);
         }
-        for (int r = 0; r < dep_ranks; ++r) {
+        for (int r = 0; r < world; ++r) {
             const DeviceGuard gr(ranks[r]->state_->dev);
             ranks[r]->state_->submit_head();
         }
@@ -580,28 +582,26 @@ struct DraftModelState {
                                    r0.stream)),
             tp_join(ranks);
     }
-    static TpGraphRec* get_tp_fused_prop(const std::array<DraftModel*, dep_ranks>& ranks,
-                                         int32_t n) {
+    static TpGraphRec* get_tp_fused_prop(std::span<DraftModel* const> ranks, int32_t n) {
         auto& r0 = *ranks[0]->state_;
+        const int world = i32(ranks.size());
         const size_t idx = fused_bkt_idx(n);
         if (idx == 0 || idx >= kFusedBkts.size())
             return nullptr;
         const int32_t bkt = kFusedBkts[idx];
         const int32_t cap_rows = bkt * kBlk;
-        for (int r = 0; r < dep_ranks; ++r) {
+        for (int r = 0; r < world; ++r) {
             auto& sr = *ranks[r]->state_;
             const DeviceGuard g(sr.dev);
             reserve_ffn_gate(
                 {&sr.stages.front().ffn, sr.ffn, sr.dev, sr.stream, cap_rows, nullptr, nullptr});
         }
-        if (r0.fused_logits != r0.ffn->logits.data()) {
-            r0.tp_fused_prop = {};
-            r0.fused_logits = r0.ffn->logits.data();
-        }
+        if (r0.fused_logits != r0.ffn->logits.data())
+            r0.fused_logits = r0.ffn->logits.data(), r0.tp_fused_prop = {};
         auto& slot = r0.tp_fused_prop.at(idx);
         if (slot.exec != nullptr)
             return &slot;
-        for (int r = 0; r < dep_ranks; ++r) {
+        for (int r = 0; r < world; ++r) {
             const auto& sr = *ranks[r]->state_;
             for (int32_t l = 0; l < kLayers; ++l)
                 sr.mega_ffn->prepare_capture(l, r,
@@ -609,38 +609,35 @@ struct DraftModelState {
                                                      cap_rows, sr.w_in.data(), sr.w_out.data()),
                                              MegaMoePass::draft);
         }
-        std::array<int32_t, dep_ranks> saved{};
-        for (int r = 0; r < dep_ranks; ++r)
+        std::array<int32_t, max_ranks> saved{};
+        for (int r = 0; r < world; ++r)
             saved[r] = ranks[r]->state_->rows, ranks[r]->state_->rows = cap_rows;
         CaptureCounter cnt{};
         const SglangGpuCaptureV2 cap{cap_rows, &cnt, &record_ar_cb};
         slot.exec = capture_tp_exec(r0.dev, r0.stream,
                                     [&] { enqueue_tp_fused_body(ranks, {cap_rows, bkt}, &cap); });
-        for (int r = 0; r < dep_ranks; ++r)
+        for (int r = 0; r < world; ++r)
             ranks[r]->state_->rows = saved[r];
         if (!slot.exec)
             return nullptr;
         return slot.ar_total = cnt.total, slot.ar_twoshot = cnt.twoshot, &slot;
     }
     static cudaGraphExec_t
-    prepare_tp_record_ctx(const std::array<DraftModel*, dep_ranks>& ranks,
-                          const std::array<std::span<const DraftContext>, dep_ranks>& lists,
-                          size_t total) {
+    prepare_tp_record_ctx(std::span<DraftModel* const> ranks,
+                          std::span<const std::span<const DraftContext>> lists, size_t total) {
         auto& r0 = *ranks[0]->state_;
+        const int world = i32(ranks.size());
         const size_t idx = ctx_bkt_idx(i32(total));
         if (idx >= kCtxBkts.size() || lists[0].size() > lane_limit)
             return nullptr;
         const int32_t bkt = kCtxBkts[idx];
         bool reset = false;
-        for (int r = 0; r < dep_ranks; ++r) {
+        for (int r = 0; r < world; ++r) {
             auto& sr = *ranks[r]->state_;
             const DeviceGuard g(sr.dev);
             sr.reserve_ctx(std::max(size_t{draft_window}, sz(bkt)));
-            if (sr.ctx_cap_ptr != sr.cj.data()) {
-                sr.ctx_graphs = {};
-                sr.ctx_cap_ptr = sr.cj.data();
-                reset = true;
-            }
+            if (sr.ctx_cap_ptr != sr.cj.data())
+                sr.ctx_cap_ptr = sr.cj.data(), reset = true, sr.ctx_graphs = {};
         }
         if (reset)
             r0.tp_ctx_graphs = {};
@@ -648,7 +645,7 @@ struct DraftModelState {
         if (!slot) {
             slot = capture_tp_exec(r0.dev, r0.stream, [&] {
                 tp_fork(ranks);
-                for (int r = 0; r < dep_ranks; ++r) {
+                for (int r = 0; r < world; ++r) {
                     const auto& sr = *ranks[r]->state_;
                     const DeviceGuard gr(sr.dev);
                     ck(draft_context_inputs_batch_dev(ptr<DraftContextBatch>(sr.d_ctx_batch), bkt,
@@ -661,14 +658,14 @@ struct DraftModelState {
             if (!slot)
                 return nullptr;
         }
-        for (int r = 0; r < dep_ranks; ++r) {
+        for (int r = 0; r < world; ++r) {
             const DeviceGuard g(ranks[r]->state_->dev);
             ranks[r]->state_->upload_ctx_batch(make_draft_ctx_batch(lists[r])),
                 ranks[r]->state_->update_ctx_ranges(lists[r]);
         }
         return slot.get();
     }
-    static bool try_launch_tp_fused(const std::array<DraftModel*, dep_ranks>& ranks) {
+    static bool try_launch_tp_fused(std::span<DraftModel* const> ranks) {
         const auto& r0 = *ranks[0]->state_;
         const int32_t n = r0.rows / kBlk;
         if (!r0.use_graphs || n <= 0 || n > lane_limit)
@@ -677,7 +674,7 @@ struct DraftModelState {
         if (rec == nullptr)
             return false;
         const auto* const mm = r0.mega_ffn;
-        for (int r = 0; r < dep_ranks; ++r)
+        for (int r = 0; r < i32(ranks.size()); ++r)
             mm->set_req_rows(r, ranks[r]->state_->stream, r0.rows);
         tp_launch_exec(ranks, rec->exec.get());
         if (rec->ar_total > 0) {
@@ -693,25 +690,27 @@ struct DraftModelState {
         }
         return r0.read_proposals(), true;
     }
-    static void launch_tp_eager(const std::array<DraftModel*, dep_ranks>& ranks) {
+    static void launch_tp_eager(std::span<DraftModel* const> ranks) {
         const auto& r0 = *ranks[0]->state_;
+        const int world = i32(ranks.size());
         const int32_t nrows = r0.rows;
         for (int32_t l = 0; l < kLayers; ++l) {
-            for (int r = 0; r < dep_ranks; ++r) {
+            for (int r = 0; r < world; ++r) {
                 const DeviceGuard g(ranks[r]->state_->dev);
                 ranks[r]->state_->submit_layer_pre_ar(l);
             }
             tp_allreduce(ranks, nrows, nullptr);
-            std::array<FfnRank, dep_ranks> subs{};
-            for (int r = 0; r < dep_ranks; ++r) {
+            std::array<FfnRank, max_ranks> subs{};
+            for (int r = 0; r < world; ++r) {
                 auto& sr = *ranks[r]->state_;
                 const DeviceGuard g(sr.dev);
                 sr.attend_finish(l), subs[r] = FfnRank(&sr.stages[l].ffn, sr.ffn, sr.dev, sr.stream,
                                                        nrows, sr.w_in.data(), sr.w_out.data());
             }
-            r0.mega_ffn->forward(l, subs, MegaMoePass::draft), tp_allreduce(ranks, nrows, nullptr);
+            r0.mega_ffn->forward(l, std::span(subs).first(sz(world)), MegaMoePass::draft),
+                tp_allreduce(ranks, nrows, nullptr);
         }
-        for (int r = 0; r < dep_ranks; ++r) {
+        for (int r = 0; r < world; ++r) {
             const DeviceGuard g(ranks[r]->state_->dev);
             ranks[r]->state_->submit_head();
         }
@@ -731,9 +730,9 @@ struct DraftModelState {
         }
         return unpack_draft_proposals(prop_ids.buf.get(), rows / kBlk, result), result;
     }
-    static bool try_launch_fused_propose(const std::array<DraftModel*, dep_ranks>& ranks) {
-        std::array<DecodeGraph*, dep_ranks> fused{};
-        for (size_t r = 0; r < dep_ranks; ++r) {
+    static bool try_launch_fused_propose(std::span<DraftModel* const> ranks) {
+        std::array<DecodeGraph*, max_ranks> fused{};
+        for (size_t r = 0; r < ranks.size(); ++r) {
             auto& s = *ranks[r]->state_;
             const int32_t n = s.rows / kBlk;
             if (!s.use_graphs || n > lane_limit || s.rows != n * kBlk)
@@ -743,9 +742,9 @@ struct DraftModelState {
                 return false;
         }
         const auto* const mm = ranks.front()->state_->mega_ffn;
-        for (size_t r = 0; r < dep_ranks; ++r)
+        for (size_t r = 0; r < ranks.size(); ++r)
             mm->set_req_rows(i32(r), ranks[r]->state_->stream, ranks[r]->state_->rows);
-        for (size_t r = 0; r < dep_ranks; ++r)
+        for (size_t r = 0; r < ranks.size(); ++r)
             fused[r]->launch();
         for (const auto* d : ranks)
             if (const auto& s = *d->state_; s.rows > 0) {
@@ -754,7 +753,7 @@ struct DraftModelState {
             }
         return true;
     }
-    static void finish_eager_propose(const std::array<DraftModel*, dep_ranks>& ranks) {
+    static void finish_eager_propose(std::span<DraftModel* const> ranks) {
         for (const auto* d : ranks)
             if (const auto& s = *d->state_; s.rows > 0) {
                 const DeviceGuard guard(s.dev);
@@ -834,15 +833,16 @@ void DraftModel::record_context(std::span<const DraftContext> list) {
     if (cnt != 0)
         s.record_block({pending.data(), cnt}, tot);
 }
-cudaGraphExec_t DraftModel::prepare_tp_record_context(
-    const std::array<DraftModel*, dep_ranks>& ranks,
-    const std::array<std::span<const DraftContext>, dep_ranks>& lists, bool cuda_graphs) {
+cudaGraphExec_t
+DraftModel::prepare_tp_record_context(std::span<DraftModel* const> ranks,
+                                      std::span<const std::span<const DraftContext>> lists,
+                                      bool cuda_graphs) {
     if (!cuda_graphs || lists[0].empty())
         return nullptr;
     const size_t tot = validate_tp_ctx_rows(lists[0]);
     if (tot == 0)
         return nullptr;
-    for (int r = 0; r < dep_ranks; ++r)
+    for (size_t r = 0; r < ranks.size(); ++r)
         for (const auto& it : lists[r])
             if (const auto& rec = ranks[r]->state_->ctx.at(it.lane);
                 it.count != 0 && rec.second >= 0 && rec.second != it.first &&
@@ -850,19 +850,19 @@ cudaGraphExec_t DraftModel::prepare_tp_record_context(
                 throw std::invalid_argument("invalid DSpark committed context range");
     return DraftModelState::prepare_tp_record_ctx(ranks, lists, tot);
 }
-void DraftModel::launch_tp_record_context(const std::array<DraftModel*, dep_ranks>& ranks,
+void DraftModel::launch_tp_record_context(std::span<DraftModel* const> ranks,
                                           cudaGraphExec_t exec) {
     if (exec != nullptr)
         DraftModelState::tp_launch_exec(ranks, exec);
 }
-void DraftModel::record_context_tp(
-    const std::array<DraftModel*, dep_ranks>& ranks,
-    const std::array<std::span<const DraftContext>, dep_ranks>& lists, bool cuda_graphs) {
+void DraftModel::record_context_tp(std::span<DraftModel* const> ranks,
+                                   std::span<const std::span<const DraftContext>> lists,
+                                   bool cuda_graphs) {
     if (auto* exec = prepare_tp_record_context(ranks, lists, cuda_graphs); exec != nullptr) {
         launch_tp_record_context(ranks, exec);
         return;
     }
-    for (int r = 0; r < dep_ranks; ++r)
+    for (size_t r = 0; r < ranks.size(); ++r)
         ranks[r]->record_context(lists[r]);
 }
 void DraftModel::set_mnnvl(const SglangGpuMnnvlHandlesV2* ar) noexcept {
@@ -894,23 +894,26 @@ size_t DraftModel::device_bytes() const noexcept {
                            s.w_out, s.w_res, s.w_pre, s.w_mix, s.w_ql, s.w_q, s.w_at, s.w_kv,
                            s.w_pk, s.w_go, s.w_pb, s.w_pb_shard);
 }
-void DraftModel::bind_ffn(MegaMoeWorkspace& ws, const std::array<DraftModel*, dep_ranks>& ranks) {
-    std::array<int, dep_ranks> devs{};
-    for (int r = 0; r < dep_ranks; ++r)
+void DraftModel::bind_ffn(MegaMoeWorkspace& ws, std::span<DraftModel* const> ranks) {
+    const size_t world = ranks.size();
+    std::array<int, max_ranks> devs{};
+    for (size_t r = 0; r < world; ++r)
         ranks[r]->state_->mega_ffn = &ws, devs[r] = ranks[r]->state_->dev;
+    const auto d_span = std::span(devs).first(world);
     for (int l = 0; l < kLayers; ++l) {
-        std::array<const MegaMoeWeights*, dep_ranks> pk{};
-        for (int r = 0; r < dep_ranks; ++r)
+        std::array<const MegaMoeWeights*, max_ranks> pk{};
+        for (size_t r = 0; r < world; ++r)
             pk[r] = ranks[r]->state_->stages[l].ffn.packed;
-        ws.bind(l, pk, devs, MegaMoePass::draft);
+        ws.bind(l, std::span(pk).first(world), d_span, MegaMoePass::draft);
     }
 }
-void DraftModel::launch_propose_wave(
-    const std::array<DraftModel*, dep_ranks>& ranks,
-    const std::array<std::span<const DraftRequest>, dep_ranks>& reqs, bool cuda_graphs) {
+void DraftModel::launch_propose_wave(std::span<DraftModel* const> ranks,
+                                     std::span<const std::span<const DraftRequest>> reqs,
+                                     bool cuda_graphs) {
+    const size_t world = ranks.size();
     const bool tp = ranks.front()->state_->tp_size > 1;
     bool active = false;
-    for (size_t r = 0; r < dep_ranks; ++r)
+    for (size_t r = 0; r < world; ++r)
         active |= ranks[r]->state_->prepare_upload(tp ? reqs[0] : reqs[r], cuda_graphs);
     if (!active)
         return;
@@ -923,8 +926,8 @@ void DraftModel::launch_propose_wave(
     if (fused && DraftModelState::try_launch_fused_propose(ranks))
         return;
     for (int32_t l = 0; l < kLayers; ++l) {
-        std::array<FfnRank, dep_ranks> subs{};
-        for (size_t r = 0; r < dep_ranks; ++r) {
+        std::array<FfnRank, max_ranks> subs{};
+        for (size_t r = 0; r < world; ++r) {
             auto& s = *ranks[r]->state_;
             const DeviceGuard guard(s.dev);
             if (s.rows > 0 && !s.launch_prop(l))
@@ -932,22 +935,22 @@ void DraftModel::launch_propose_wave(
             subs[r] = FfnRank(&s.stages[l].ffn, s.ffn, s.dev, s.stream, s.rows, s.w_in.data(),
                               s.w_out.data());
         }
-        ranks.front()->state_->mega_ffn->forward(l, subs, MegaMoePass::draft);
+        ranks.front()->state_->mega_ffn->forward(l, std::span(subs).first(world),
+                                                 MegaMoePass::draft);
     }
     DraftModelState::finish_eager_propose(ranks);
 }
-std::array<std::vector<DraftTokens>, dep_ranks>
-DraftModel::finish_propose_wave(const std::array<DraftModel*, dep_ranks>& ranks) {
-    std::array<std::vector<DraftTokens>, dep_ranks> out;
-    const size_t n = ranks.front()->state_->tp_size > 1 ? 1 : dep_ranks;
+std::array<std::vector<DraftTokens>, max_ranks>
+DraftModel::finish_propose_wave(std::span<DraftModel* const> ranks) {
+    std::array<std::vector<DraftTokens>, max_ranks> out;
+    const size_t n = ranks.front()->state_->tp_size > 1 ? 1 : ranks.size();
     for (size_t r = 0; r < n; ++r)
         out[r] = ranks[r]->state_->collect_proposals();
     return out;
 }
-std::array<std::vector<DraftTokens>, dep_ranks>
-DraftModel::propose_wave(const std::array<DraftModel*, dep_ranks>& ranks,
-                         const std::array<std::span<const DraftRequest>, dep_ranks>& reqs,
-                         bool cuda_graphs) {
+std::array<std::vector<DraftTokens>, max_ranks>
+DraftModel::propose_wave(std::span<DraftModel* const> ranks,
+                         std::span<const std::span<const DraftRequest>> reqs, bool cuda_graphs) {
     launch_propose_wave(ranks, reqs, cuda_graphs);
     return finish_propose_wave(ranks);
 }

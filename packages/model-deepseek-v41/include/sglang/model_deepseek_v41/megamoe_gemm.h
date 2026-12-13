@@ -12,6 +12,8 @@ struct RoutedGemmOp {
     int max_n;
     int k;
     int experts;
+    int global_experts;
+    int top_k;
     int device;
     int sm_count;
     bool use_2sm;
@@ -88,12 +90,13 @@ struct RankArena {
     size_t total_bytes;
 };
 struct PeerTable {
-    std::array<const uint8_t*, dep_ranks> x_fp8;
-    std::array<const uint8_t*, dep_ranks> x_sf;
-    std::array<const int32_t*, dep_ranks> topk_idx;
-    std::array<__nv_bfloat16*, dep_ranks> combine_buf;
-    std::array<uint64_t*, dep_ranks> barrier_flags;
-    std::array<const int32_t*, dep_ranks> staged_rows;
+    std::array<const uint8_t*, max_ranks> x_fp8;
+    std::array<const uint8_t*, max_ranks> x_sf;
+    std::array<const int32_t*, max_ranks> topk_idx;
+    std::array<__nv_bfloat16*, max_ranks> combine_buf;
+    std::array<uint64_t*, max_ranks> barrier_flags;
+    std::array<const int32_t*, max_ranks> staged_rows;
+    int ep_ranks;
 };
 struct StageSlice {
     int rows;

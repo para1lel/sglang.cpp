@@ -16,10 +16,12 @@ if TYPE_CHECKING:
 
 Row = dict[str, Any]
 DEEPSEEK_CHIPS = 4
+DEEPSEEK_CHIP_COUNTS = (2, 4, 8)
+ALLOWED_CHIP_COUNTS = (1, *DEEPSEEK_CHIP_COUNTS)
 DEEPSEEK_PROFILE_SECONDS = 3_600
 DEEPSEEK_SCREEN_SECONDS = 1_200
 DEEPSEEK_CONCURRENCY = 64
-ALLOWED_CONCURRENCIES = (1, 4, 8, 16, 24, 48, 64, 96, 128, 192, 256)
+ALLOWED_CONCURRENCIES = (1, 4, 8, 16, 24, 48, 64, 96, 128, 192, 256, 512)
 DEEPSEEK_DRAIN_SECONDS = 30
 DEEPSEEK_CONTEXT = 1_048_576
 DEEPSEEK_TRACE_ENTRIES = 393
@@ -395,6 +397,16 @@ def collect_profiling_samples(
     return samples
 
 
+def is_deepseek_run(aggregate: Row, chips: int, policy: DeepseekPolicy) -> bool:
+    loader = (aggregate.get("metadata") or {}).get("dataset", {}).get("loader")
+    return (
+        loader == DEEPSEEK_TRACE
+        or chips in (4, 8)
+        or policy.screen
+        or policy.diagnostic_seconds is not None
+    )
+
+
 def score(
     run: Path,
     manifest: Path,
@@ -443,7 +455,7 @@ def score(
     inputs, outputs = samples.totals["input_tokens"], samples.totals["output_tokens"]
     hits, blocks = trace_total
     timing_metrics, deepseek = {}, {}
-    if chips == DEEPSEEK_CHIPS:
+    if is_deepseek_run(aggregate, chips, active_policy):
         timing_metrics, deepseek = deepseek_coverage(
             aggregate,
             counts,
@@ -493,7 +505,7 @@ def score(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="AgentX artifact directory")
-    parser.add_argument("--chips", type=int, choices=(1, 2, DEEPSEEK_CHIPS), required=True)
+    parser.add_argument("--chips", type=int, choices=ALLOWED_CHIP_COUNTS, required=True)
     parser.add_argument(
         "--concurrency",
         type=int,
@@ -518,11 +530,11 @@ def main() -> None:
         help="Check coverage for a <1200-second DeepSeek diagnostic run",
     )
     args = parser.parse_args()
-    if args.screen and args.chips != DEEPSEEK_CHIPS:
-        parser.error("--screen requires --chips 4")
+    if args.screen and args.chips not in DEEPSEEK_CHIP_COUNTS:
+        parser.error("--screen requires --chips in {2, 4, 8}")
     if args.diagnostic_seconds is not None:
-        if args.chips != DEEPSEEK_CHIPS:
-            parser.error("--diagnostic-seconds requires --chips 4")
+        if args.chips not in DEEPSEEK_CHIP_COUNTS:
+            parser.error("--diagnostic-seconds requires --chips in {2, 4, 8}")
         if not 0 < args.diagnostic_seconds < DEEPSEEK_SCREEN_SECONDS:
             parser.error("--diagnostic-seconds must be in (0, 1200)")
     policy = DeepseekPolicy(

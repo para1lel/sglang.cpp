@@ -466,7 +466,7 @@ __global__ void order_pos_k(IndexPlan p) {
     for (auto i = i32(threadIdx.x); i < p.top_k; i += kThreads)
         out[i] = pos[i] == INT32_MAX ? -1 : pos[i];
 }
-constexpr int kClBlocks = 8, kClWarps = kThreads / 32, kRowsPerBlk = 49152,
+constexpr int kClBlocks = 8, kClWarps = kThreads / 32, kRowsPerBlk = 49152, kClCapMini = 65536,
               kClCapLow = kClBlocks * 24576, kClCap = kClBlocks * kRowsPerBlk, kSingleCap = 32768;
 constexpr u32 kMaskKey = 0x007fffffU, kPosInfKey = 0xff800000U, kNoDigit = 256;
 struct ClSel {
@@ -620,7 +620,13 @@ __global__ void choose_selector_k(cudaGraphConditionalHandle route, IndexPlan p)
         len = max(len, min(p.spans[r].global_visible, p.max_visible));
     const i32t peak = cub::BlockReduce<i32t, kThreads>(tmp).Reduce(len, cuda::maximum<i32t>{});
     if (t == 0) {
-        const u32 branch = peak <= kClCapLow ? 0U : (static_cast<u32>(peak > kClCap) + 1U);
+        u32 branch = 3U;
+        if (peak <= kClCapMini)
+            branch = 0U;
+        else if (peak <= kClCapLow)
+            branch = 1U;
+        else if (peak <= kClCap)
+            branch = 2U;
         cudaGraphSetConditional(route, branch);
     }
 }
@@ -636,9 +642,9 @@ template <class Fn> cudaError_t cap_branch(cudaStream_t bs, cudaGraph_t body, co
         return r;
     return got == body ? l : cudaErrorUnknown;
 }
-template <class Low, class High, class Stock>
-cudaError_t capture_route(IndexPlan p, cudaStream_t stream, GraphDeps gd, const Low& low,
-                          const High& high, const Stock& stock) {
+template <class Mini, class Low, class High, class Stock>
+cudaError_t capture_route(IndexPlan p, cudaStream_t stream, GraphDeps gd, const Mini& mini,
+                          const Low& low, const High& high, const Stock& stock) {
     cudaGraphConditionalHandle handle{};
     if (const auto s = cudaGraphConditionalHandleCreate(&handle, gd.parent, 0, 0); s != cudaSuccess)
         return s;
@@ -654,13 +660,14 @@ cudaError_t capture_route(IndexPlan p, cudaStream_t stream, GraphDeps gd, const 
         s != cudaSuccess)
         return s;
     br.type = cudaGraphNodeTypeConditional, br.conditional.handle = handle,
-    br.conditional.type = cudaGraphCondTypeSwitch, br.conditional.size = 3;
+    br.conditional.type = cudaGraphCondTypeSwitch, br.conditional.size = 4;
     cudaStream_t bs{};
     auto st = cudaGraphAddNode(&disp, gd.parent, &pred, nullptr, 1, &br);
     st = st == cudaSuccess ? cudaStreamCreateWithFlags(&bs, cudaStreamNonBlocking) : st;
-    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[0], low) : st;
-    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[1], high) : st;
-    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[2], stock) : st;
+    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[0], mini) : st;
+    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[1], low) : st;
+    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[2], high) : st;
+    st = st == cudaSuccess ? cap_branch(bs, br.conditional.phGraph_out[3], stock) : st;
     if (bs != nullptr) {
         const auto d = cudaStreamDestroy(bs);
         st = st == cudaSuccess ? d : st;
@@ -806,12 +813,17 @@ cudaError_t index_select_bounded(const uint8_t* queries, const void* weights, In
         if (insp == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
             auto st = cudaErrorNotSupported;
             if (config_single()) {
+                auto mi = plan;
                 auto lo = plan;
                 auto hi = plan;
+                mi.max_visible = kClCapMini;
                 lo.max_visible = kClCapLow;
                 hi.max_visible = kClCap;
                 st = capture_route(
                     plan, stream, gd,
+                    [&](cudaStream_t on) {
+                        return launch_bounded(queries, weights, mi, weight_scale, workspace, on);
+                    },
                     [&](cudaStream_t on) {
                         return launch_bounded(queries, weights, lo, weight_scale, workspace, on);
                     },

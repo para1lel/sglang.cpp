@@ -116,6 +116,7 @@ struct DebtInput {
     int dec_lanes;
     int pre_ranks;
     int max_pre_rows;
+    int dp_ranks = 4;
 };
 struct PrefillPressure {
     int ready = 0;
@@ -127,6 +128,7 @@ struct PrefillCapArgs {
     int max_target_rows;
     bool any_decode;
     PrefillPressure pressure;
+    int mixed_prefill_cap = 0;
 };
 int dep_prefill_cap(PrefillCapArgs args) noexcept;
 void dep_plan_decode(DepRank& rk, int r, DepWave& w, const DepOptions& opt);

@@ -190,7 +190,8 @@ Str server_info(const ServingAppOptions& a, double up, const Bsvc& svc, const To
     const auto dm = dep.value_or(DepMetrics{});
     Vec<Str> ist;
     const auto st = svc.runtime_state();
-    for (int r = 0, n = hd ? std::clamp(dm.rank_count, 1, 4) : 1; r < n; ++r)
+    for (int r = 0, n = hd ? std::clamp(dm.rank_count, 1, SGLANG_MODEL_DEP_RANKS_V2) : 1; r < n;
+         ++r)
         ist.push_back(jk("dp_rank", r, "world_size", n, "effective_max_running_requests_per_dp",
                          hd ? dm.max_active_per_rank : c.max_active, "ready", st.ready,
                          "num_running_reqs", hd ? dm.ranks[r].active : st.running_requests,

@@ -7,15 +7,17 @@ if [[ $# == 1 && $1 == fetch-deepseek-v41 ]]; then
     exit
 fi
 
+deepseek_mode_regex='^deepseek-v41(-(tp2|tep2|tp4|tep4|dep4|dep8))?(-c[1-9][0-9]*)?(-screen)?$'
+
 is_deepseek_mode() {
-    [[ $1 =~ ^deepseek-v41(-c[1-9][0-9]*)?(-screen)?$ ]]
+    [[ $1 =~ $deepseek_mode_regex ]]
 }
 
 if [[ $# != 4 ||
-      ( $1 != 1 && $1 != 2 && ! $1 =~ ^deepseek-v41(-c[1-9][0-9]*)?(-screen)?$ ) ||
+      ( $1 != 1 && $1 != 2 && ! $1 =~ $deepseek_mode_regex ) ||
       $2 != http*://* || -z $3 || -z $4 ]]; then
     printf 'Usage: bash %s %s <url> <served-model> <new-output-dir>\n' \
-        "$0" '<1|2|deepseek-v41|deepseek-v41-screen|deepseek-v41-cN[-screen]>' >&2
+        "$0" '<1|2|deepseek-v41[-<topology>][-cN][-screen]>' >&2
     printf '       bash %s fetch-deepseek-v41\n' "$0" >&2
     printf 'DeepSeek modes require AGENTX_SERVER_LOG.\n' >&2
     exit 2
@@ -46,21 +48,39 @@ cleanup_scraper() {
 }
 
 resolve_deepseek_topology() {
-    local detected=${AGENTX_DEEPSEEK_TOPOLOGY:-}
+    local detected=${AGENTX_DEEPSEEK_TOPOLOGY:-${mode_topology:-}}
     if [[ -z $detected && -f ${AGENTX_SERVER_LOG:-} ]]; then
         detected=$(sed -n 's/^topology=//p' "$AGENTX_SERVER_LOG" | head -n 1 || true)
     fi
     topology=${detected:-dep4}
     case $topology in
-        tp4|tep4|dep4) ;;
+        tp2|tep2|tp4|tep4|dep4|dep8) ;;
         *)
-            printf 'Unsupported DeepSeek topology %s; expected tp4, tep4, or dep4.\n' \
+            printf 'Unsupported DeepSeek topology %s; expected tp2/tep2/tp4/tep4/dep4/dep8.\n' \
                 "$topology" >&2
             exit 2
             ;;
     esac
 }
 
+default_client_cpus() {
+    case $1 in
+        tp2|tep2) printf '48-63' ;;
+        dep8) printf '80-95' ;;
+        *) printf '84-95' ;;
+    esac
+}
+
+default_topology_concurrency() {
+    case $1 in
+        tp2) printf '8' ;;
+        tep2) printf '24' ;;
+        dep8) printf '512' ;;
+        *) printf '64' ;;
+    esac
+}
+
+mode_topology=
 if is_deepseek_mode "$mode"; then
     source "$client_dir/deepseek-v41.sh"
     if [[ $3 != "$deepseek_model" ]]; then
@@ -74,9 +94,16 @@ if is_deepseek_mode "$mode"; then
     trace_sha256=$deepseek_trace_sha256
     trace_source=$deepseek_trace
     selector=semianalysis_cc_traces_weka_062126
-    mode_concurrency=64
-    if [[ $mode =~ ^deepseek-v41-c([1-9][0-9]*)(-screen)?$ ]]; then
-        mode_concurrency=${BASH_REMATCH[1]}
+    mode_concurrency=
+    if [[ $mode =~ $deepseek_mode_regex ]]; then
+        mode_topology=${BASH_REMATCH[2]:-}
+        if [[ -n ${BASH_REMATCH[3]:-} ]]; then
+            mode_concurrency=${BASH_REMATCH[3]#-c}
+        fi
+    fi
+    resolve_deepseek_topology
+    if [[ -z $mode_concurrency ]]; then
+        mode_concurrency=$(default_topology_concurrency "$topology")
     fi
     concurrency=${AGENTX_CONCURRENCY:-$mode_concurrency}
     if [[ ! $concurrency =~ ^[1-9][0-9]*$ ]]; then
@@ -97,7 +124,8 @@ if is_deepseek_mode "$mode"; then
     if (( duration < 900 )); then
         replay_options+=(--unsafe-override)
     fi
-    runner=(taskset --cpu-list "${AGENTX_CLIENT_CPUS:-84-95}")
+    client_cpus=${AGENTX_CLIENT_CPUS:-$(default_client_cpus "$topology")}
+    runner=(taskset --cpu-list "$client_cpus")
     verify_deepseek_checkpoint
 else
     concurrency=$(($1 * 8))
@@ -110,7 +138,6 @@ if is_deepseek_mode "$mode"; then
         printf 'Set AGENTX_SERVER_LOG to the current DeepSeek launch log.\n' >&2
         exit 2
     fi
-    resolve_deepseek_topology
     collector=$client_dir/capture-deepseek-v41-memory.py
     memory_receipt=$(python3 -B "$collector" "$AGENTX_SERVER_LOG" "$url" \
         --topology "$topology" --concurrency "$concurrency")

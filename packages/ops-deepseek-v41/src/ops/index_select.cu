@@ -360,6 +360,11 @@ __device__ void sort_and_store(StreamSmem& sh, i32t keep, i32t* out) {
     for (u32 i = t; i < static_cast<u32>(keep); i += static_cast<u32>(kThr))
         out[i] = sh.out[i] == INT32_MAX ? -1 : sh.out[i];
 }
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+}
 __global__ void select_stream_k(IndexPlan p, bool blk) {
     extern __shared__ uint4 smem_s1[];
     auto& sh = *reinterpret_cast<StreamSmem*>(smem_s1);
@@ -378,6 +383,7 @@ __global__ void select_stream_k(IndexPlan p, bool blk) {
     if (t == 0U)
         sh.emit_pos = 0, sh.cand_n = 0;
     __syncthreads();
+    pdl_wait();
     if (cnt <= keep) {
         emit_all_valid(sh, v);
     } else {
@@ -474,6 +480,7 @@ __global__ void __attribute__((cluster_dims(Cl, 1, 1))) select_stream_cluster_k(
     }
     if (cnt == 0 || keep <= 0 || keep > kMaxKeep)
         return;
+    pdl_wait();
     const float* sc = p.scores + (i64t{row} * p.score_stride);
     const StreamView v{sc, wid, cnt, blk, (reinterpret_cast<uintptr_t>(sc) & 15U) == 0U};
     if (cnt <= keep) {
@@ -536,6 +543,21 @@ bool cluster_supported() {
     return true;
 }
 #endif
+template <typename Kernel>
+cudaError_t launch_pdl_select(Kernel kernel, dim3 grid, size_t smem, cudaStream_t s, IndexPlan p,
+                              bool blk) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(static_cast<unsigned>(kThr));
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = s;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, kernel, p, blk);
+}
 }
 cudaError_t launch_stream_select(IndexPlan p, bool blk, cudaStream_t s) {
     const i32t keep = blk ? p.candidate_count : p.top_k;
@@ -549,23 +571,19 @@ cudaError_t launch_stream_select(IndexPlan p, bool blk, cudaStream_t s) {
     const i32t lim =
         blk ? (p.score_stride + candidate_block_width - 1) / candidate_block_width : p.score_stride;
     if (lim >= 32768 && cluster_supported()) {
-        if (p.rows < 48 && ensure_stream_smem<select_stream_cluster_k<8>>()) {
-            select_stream_cluster_k<8><<<p.rows * 8, kThr, smem, s>>>(p, blk);
-            return cudaGetLastError();
-        }
-        if (p.rows < 96 && ensure_stream_smem<select_stream_cluster_k<4>>()) {
-            select_stream_cluster_k<4><<<p.rows * 4, kThr, smem, s>>>(p, blk);
-            return cudaGetLastError();
-        }
-        if (ensure_stream_smem<select_stream_cluster_k<2>>()) {
-            select_stream_cluster_k<2><<<p.rows * 2, kThr, smem, s>>>(p, blk);
-            return cudaGetLastError();
-        }
+        if (p.rows < 48 && ensure_stream_smem<select_stream_cluster_k<8>>())
+            return launch_pdl_select(select_stream_cluster_k<8>,
+                                     dim3(static_cast<unsigned>(p.rows * 8)), smem, s, p, blk);
+        if (p.rows < 96 && ensure_stream_smem<select_stream_cluster_k<4>>())
+            return launch_pdl_select(select_stream_cluster_k<4>,
+                                     dim3(static_cast<unsigned>(p.rows * 4)), smem, s, p, blk);
+        if (p.rows < 148 && ensure_stream_smem<select_stream_cluster_k<2>>())
+            return launch_pdl_select(select_stream_cluster_k<2>,
+                                     dim3(static_cast<unsigned>(p.rows * 2)), smem, s, p, blk);
     }
 #endif
     if (!ensure_stream_smem<select_stream_k>())
         return cudaErrorNotSupported;
-    select_stream_k<<<p.rows, kThr, smem, s>>>(p, blk);
-    return cudaGetLastError();
+    return launch_pdl_select(select_stream_k, dim3(static_cast<unsigned>(p.rows)), smem, s, p, blk);
 }
 }

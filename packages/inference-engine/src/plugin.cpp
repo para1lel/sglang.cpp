@@ -511,7 +511,7 @@ constexpr char kUsage[] =
     "                  [--trace-batches] [--prefix-gqa-pages N] [--prefix-gdn-slots N]\n"
     "                  [--prefix-cache-entries 0] [--dep-max-active N] [--dep-max-waiting N]\n"
     "                  [--dep-max-target-rows N] [--dep-cache-pages N] [--dep-prefix-rewind N]\n"
-    "                  [--dep-mtp-steps 0|5]\n";
+    "                  [--dep-mtp-steps 0|5] [--dep-mixed-prefill-cap N]\n";
 constexpr SglangPluginV2 kPlugin{
     SGLANG_PLUGIN_ABI_V2,
     sizeof(SglangPluginV2),

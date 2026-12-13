@@ -299,14 +299,14 @@ int32_t launch_routed_grouped_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const Ro
             auto* g = get_routed<Routed2Sm, 2>(cache->routed2, *op, err);
             if (g == nullptr)
                 return -1;
-            st = g->run(stream);
+            st = g->run(stream, nullptr, true);
         } else if (const int32_t mode = routed_small_n_mode(*op); mode != 0) {
             return launch_routed_small_n(*op, mode, stream, err);
         } else {
             auto* g = get_routed<RoutedSmall, 2>(cache->routed1, *op, err);
             if (g == nullptr)
                 return -1;
-            st = g->run(stream);
+            st = g->run(stream, nullptr, true);
         }
         if (st != cutlass::Status::kSuccess)
             return set_err(err, std::string("MegaMoE routed GEMM: ") + cutlassGetStatusString(st));
@@ -345,12 +345,12 @@ int32_t launch_shared_dense_gemm(SglangOpsDeepSeekGemmCacheV1* cache, const Shar
             auto* g = get_shared<Shared1Sm, 1>(cache->shared1, *op, err);
             if (g == nullptr)
                 return -1;
-            st = g->run(stream);
+            st = g->run(stream, nullptr, true);
         } else {
             auto* g = get_shared<Shared2Sm, 2>(cache->shared2, *op, err);
             if (g == nullptr)
                 return -1;
-            st = g->run(stream);
+            st = g->run(stream, nullptr, true);
         }
         if (st != cutlass::Status::kSuccess)
             return set_err(err, std::string("MegaMoE shared GEMM: ") + cutlassGetStatusString(st));

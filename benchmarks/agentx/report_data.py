@@ -12,9 +12,12 @@ from typing import Any
 
 Row = dict[str, Any]
 TOPOLOGY_META: dict[str, tuple[int, int, int]] = {
+    "tp2": (2, 1, 1),
+    "tep2": (2, 1, 2),
     "tp4": (4, 1, 1),
     "tep4": (4, 1, 4),
     "dep4": (1, 4, 4),
+    "dep8": (1, 8, 8),
 }
 ROLL_WINDOW = 50
 MIN_METRICS_SAMPLES = 2
@@ -31,7 +34,7 @@ class RunSpec:
     topology: str | None = None
     concurrency: int | None = None
     score_path: Path | None = None
-    chips: int = 4
+    chips: int | None = None
     engine: str = "sglang.cpp"
 
 
@@ -80,7 +83,7 @@ def parse_run_spec(raw: str, order: int) -> RunSpec:
         topology=kv.get("topology"),
         concurrency=int(kv["concurrency"]) if "concurrency" in kv else None,
         score_path=Path(kv["score"]) if "score" in kv else None,
-        chips=int(kv.get("chips", "4")),
+        chips=int(kv["chips"]) if "chips" in kv else None,
         engine=kv.get("engine", "sglang.cpp"),
     )
 
@@ -794,6 +797,7 @@ def load_run_payload(spec: RunSpec) -> tuple[Row, str | None]:
         spec.topology or (memory_doc or {}).get("topology") or inv.get("topology") or "dep4"
     ).lower()
     tp, dp, ep = TOPOLOGY_META.get(topology, (1, 4, 4))
+    chips = spec.chips if spec.chips is not None else (tp * dp)
     concurrency = (
         spec.concurrency
         or int((memory_doc or {}).get("concurrency") or 0)
@@ -808,7 +812,9 @@ def load_run_payload(spec: RunSpec) -> tuple[Row, str | None]:
         "profiling": build_stage(reqs_by_phase["profiling"], metrics_samples, kv_pool_tokens),
         "warmup": build_stage(reqs_by_phase["warmup"], metrics_samples, kv_pool_tokens),
     }
-    kpis = resolve_kpis(topology, concurrency, spec.chips, score_doc, reqs_by_phase["profiling"])
+    kpis = resolve_kpis(topology, concurrency, chips, score_doc, reqs_by_phase["profiling"])
+    lmcache_enabled = bool((memory_doc or {}).get("lmcache_enabled", False))
+    engram_offload = (memory_doc or {}).get("engram_offload")
     run_date = None
     if "client_start_utc" in status_kv:
         run_date = status_kv["client_start_utc"][:10]
@@ -824,9 +830,11 @@ def load_run_payload(spec: RunSpec) -> tuple[Row, str | None]:
         "tp": tp,
         "dp": dp,
         "ep": ep,
-        "chips": spec.chips,
+        "chips": chips,
         "concurrency": concurrency,
         "engine": spec.engine,
+        "lmcache_enabled": lmcache_enabled,
+        "engram_offload": engram_offload,
         "kv_pool_tokens": kv_pool_tokens,
         "kpis": kpis,
         "stages": stages,

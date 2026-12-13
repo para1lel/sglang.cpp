@@ -667,9 +667,9 @@ cudaError_t sparse_attention(const void* q, const float* sk, const QuerySpan* sp
                              float sc, cudaStream_t s) {
     if (n == 0)
         return cudaSuccess;
-    if (n < 0 || (h != kHeads && h != kTile) || k != 0 || sel != nullptr || !(sc > 0.0F) ||
-        q == nullptr || sk == nullptr || sp == nullptr || out == nullptr || c.swa_ring == nullptr ||
-        c.swa_chunk == nullptr)
+    if (n < 0 || (h != kHeads && h != 32 && h != kTile) || k != 0 || sel != nullptr ||
+        !(sc > 0.0F) || q == nullptr || sk == nullptr || sp == nullptr || out == nullptr ||
+        c.swa_ring == nullptr || c.swa_chunk == nullptr)
         return cudaErrorInvalidValue;
     draft_window_kernel<<<dim3(n, h / kTile), kThreads, 0, s>>>(
         static_cast<const bf16*>(q), sk, sp, c, static_cast<bf16*>(out), DraftAttnSpec{h, sc});
@@ -688,7 +688,7 @@ cudaError_t sparse_attention_mxfp8(const void* q, const float* sk, const QuerySp
     const auto& c = p.cache;
     if (p.heads == 0)
         p.heads = kHeads;
-    if ((p.heads != kHeads && p.heads != kTile) ||
+    if ((p.heads != kHeads && p.heads != 32 && p.heads != kTile) ||
         sparse_attention_workspace(p.rows, p.top_k) == 0 || !(p.scale > 0.0F) || q == nullptr ||
         sk == nullptr || sp == nullptr || rot == nullptr || out.values == nullptr ||
         out.scales == nullptr || ws == nullptr ||

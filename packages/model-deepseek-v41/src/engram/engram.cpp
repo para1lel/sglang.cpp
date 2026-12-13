@@ -15,7 +15,7 @@ namespace sglang::deepseek_v41 {
 namespace {
 using sz = size_t;
 using u32 = uint32_t;
-constexpr int kR = dep_ranks, kCols = engram_columns, kInW = kCols * engram_row_width,
+constexpr int kMaxR = max_ranks, kCols = engram_columns, kInW = kCols * engram_row_width,
               kPrW = (hc_streams + 1) * hidden_width, kTile = 2048, kPMin = 17, kPMax = 256,
               kScW = kCols * engram_scale_width;
 constexpr u32 kBucket0 = 16000000, kCompVocab = 99092;
@@ -144,7 +144,7 @@ std::vector<u32> engram_token_map(TokenizerBinding tok) {
         throw std::runtime_error("DeepSeek V4.1 Engram compressed tokenizer map differs");
     return map;
 }
-std::array<EngramHashLayout, engram_layers.size()> engram_hash_layouts() {
+std::array<EngramHashLayout, engram_layers.size()> engram_hash_layouts(int world) {
     std::array<EngramHashLayout, engram_layers.size()> ls{};
     u32 prime = kBucket0 - 1;
     const auto is_p = [](u32 v) {
@@ -165,8 +165,10 @@ std::array<EngramHashLayout, engram_layers.size()> engram_hash_layouts() {
             throw std::logic_error("DeepSeek V4.1 Engram hash layout differs from checkpoint");
         for (int i = 0; i < engram_lookbacks; ++i)
             x.multipliers[i] = kMult[l][i];
-        for (sz r = 0; r < kR; ++r)
-            x.shard_end[r] = off * (r + 1) / kR;
+        x.num_shards = world;
+        for (int r = 0; r < world; ++r)
+            x.shard_end[r] = static_cast<u32>((uint64_t{off} * static_cast<uint64_t>(r + 1)) /
+                                              static_cast<uint64_t>(world));
     }
     return ls;
 }
@@ -221,14 +223,15 @@ void project_tile(const RankScratch& s, const LayerWeights& w, const EngramRankB
 }
 }
 struct Engram::Storage {
-    std::array<std::shared_ptr<WeightStorage>, kR> weights{};
-    std::array<RankScratch, kR> scratch{};
-    std::array<EngramHashLayout, engram_layers.size()> layouts = engram_hash_layouts();
+    int world = 0;
+    std::array<std::shared_ptr<WeightStorage>, kMaxR> weights{};
+    std::array<RankScratch, kMaxR> scratch{};
+    std::array<EngramHashLayout, engram_layers.size()> layouts{};
     std::array<EngramPeerTables, engram_layers.size()> peers{};
     std::array<std::shared_ptr<const detail::EngramHostTable>, engram_layers.size()> host{};
     int max_rows = 0, tile_rows = 0;
     RankScratch& for_rank(int rank) {
-        if (rank < 0 || rank >= kR)
+        if (rank < 0 || rank >= world)
             throw std::invalid_argument("Invalid DeepSeek V4.1 Engram rank");
         return scratch[rank];
     }
@@ -269,19 +272,23 @@ struct Engram::Storage {
         ck(cudaEventRecord(p.ready[tile.slot], p.stream));
     }
 };
-Engram::Engram(TokenizerBinding tok, const std::array<const RankWeights*, kR>& w,
-               const std::array<int, kR>& devs, int max_rows, const SglangGpuCommV2& comm,
+Engram::Engram(TokenizerBinding tok, std::span<const RankWeights* const> w,
+               std::span<const int> devs, int max_rows, const SglangGpuCommV2& comm,
                SglangGpuCommGroupV2* group)
     : storage_(std::make_shared<Storage>()) {
-    if (group == nullptr || comm.dep_exchange == nullptr || max_rows <= 0 ||
-        max_rows > std::numeric_limits<int>::max() / kR / kCols)
-        throw std::invalid_argument("Invalid DeepSeek V4.1 Engram DEP4 configuration");
+    const int world = static_cast<int>(w.size());
+    if (group == nullptr || comm.dep_exchange == nullptr || world <= 0 || world > kMaxR ||
+        devs.size() != w.size() || max_rows <= 0 ||
+        max_rows > std::numeric_limits<int>::max() / world / kCols)
+        throw std::invalid_argument("Invalid DeepSeek V4.1 Engram configuration");
     enable_mega_moe_peers(devs);
     auto& st = *storage_;
+    st.world = world;
+    st.layouts = engram_hash_layouts(world);
     st.max_rows = max_rows, st.tile_rows = std::min(max_rows, kTile);
     const auto map = engram_token_map(tok);
     st.host = w[0]->engram_host_;
-    for (int r = 0; r < kR; ++r) {
+    for (int r = 0; r < world; ++r) {
         st.weights[r] = w[r]->storage_;
         for (sz l = 0; l < engram_layers.size(); ++l)
             st.bind(*w[r], r, l);
@@ -354,7 +361,8 @@ void Engram::join_rank(cudaStream_t main_stream, int rank) const {
 }
 void Engram::synchronize() const {
     std::exception_ptr failure;
-    for (const auto& s : storage_->scratch) {
+    for (int r = 0; r < storage_->world; ++r) {
+        const auto& s = storage_->scratch[r];
         if (!s.prefetch)
             continue;
         try {
@@ -388,9 +396,11 @@ void Engram::apply_rank_p2p(int layer, const EngramRankBatch& b, int rank) const
 }
 sz Engram::device_bytes() const noexcept {
     sz n = 0;
-    for (const auto& r : storage_->scratch)
+    for (int i = 0; i < storage_->world; ++i) {
+        const auto& r = storage_->scratch[i];
         n += r.token_map.size() + r.gathered[0].size() + r.gathered[1].size() +
              r.projection_packed.size() + r.projected.size();
+    }
     return n;
 }
 }

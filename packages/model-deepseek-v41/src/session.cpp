@@ -26,7 +26,7 @@ using Opts = DepOptions;
 using LanePlan = SglangModelDepLanePlanV2;
 using MediaCap = SglangModelDepMediaCaptureV2;
 using TokLp = SglangModelTokenLogprobsV2;
-constexpr int kVer = draft_block_size + 1, kV = vocabulary, kRanks = dep_ranks;
+constexpr int kVer = draft_block_size + 1, kV = vocabulary, kRanks = max_ranks;
 constexpr sz kPage = SGLANG_MODEL_DEP_PAGE_BYTES_V2;
 constexpr float kForbid = -std::numeric_limits<float>::infinity();
 constexpr auto kPre = SGLANG_MODEL_DEP_PHASE_PREFILL, kDec = SGLANG_MODEL_DEP_PHASE_DECODE;
@@ -326,8 +326,8 @@ std::shared_ptr<SglangGpuCommGroupV2> make_group(const Runtime& rt) {
     SglangGpuCommGroupV2* ptr = nullptr;
     SglangErrorV1 e{};
     const int32_t kind = rt.settings.tp_size > 1 ? SGLANG_GPU_COMM_TP : SGLANG_GPU_COMM_DEP;
-    if (rt.gpu.comm->create(rt.gpu_context, kind, rt.devices.data(), dep_ranks, nullptr, &ptr,
-                            &e) != 0)
+    if (rt.gpu.comm->create(rt.gpu_context, kind, rt.devices.data(), as<int32_t>(rt.devices.size()),
+                            nullptr, &ptr, &e) != 0)
         throw std::runtime_error(e.message);
     return {ptr, [&rt](SglangGpuCommGroupV2* p) {
                 SglangErrorV1 err{};
@@ -493,7 +493,8 @@ Output finish_prefill(Sampler& sampler, const WaveLane& l, SpanF lg, std::option
 }
 struct SessionState {
     SessionState(Runtime& r, const SglangModelSessionOptionsV2& o)
-        : rt(r), dp_ranks(r.settings.dp_size), opts(check_opts(r, o)), group(make_group(r)),
+        : rt(r), dp_ranks(r.settings.dp_size), world(as<int>(r.devices.size())),
+          opts(check_opts(r, o)), group(make_group(r)),
           pools(r.gpu_runtime, r.devices, r.settings.utilization),
           model(make_target(r, opts, group.get(), pools)), seed(std::random_device{}()), bytes(0) {
         for (int rk = 0; rk < dp_ranks; ++rk)
@@ -529,7 +530,7 @@ struct SessionState {
             hidden_width * 2);
         std::array<sz, kRanks> rank_pages{};
         sz safe = SGLANG_MODEL_DEP_MAX_PAGES_V2;
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < world; ++r) {
             const auto [cap, fb] = device_memory(rt.devices[r]);
             const sz c = ceiling_of(cap, u);
             const sz room = c - std::min(c, cap - fb - kPage);
@@ -548,7 +549,7 @@ struct SessionState {
             if (opts.cuda_graphs != 0)
                 prep_graphs(), bytes.store(model.device_bytes());
             sz excess = 0;
-            for (int r = 0; r < kRanks; ++r) {
+            for (int r = 0; r < world; ++r) {
                 const auto [cap, fb] = device_memory(rt.devices[r]);
                 const auto c = ceiling_of(cap, u);
                 const auto used = cap - fb + ws + margin;
@@ -566,7 +567,7 @@ struct SessionState {
     }
     void report_cache_plan(i32 req, const std::array<sz, kRanks>& rank_pages, sz ws) const {
         const double u = rt.settings.utilization;
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < world; ++r) {
             const auto [cap, fb] = device_memory(rt.devices[r]);
             const sz budget = memory_budget(cap, u);
             const sz c = ceiling_of(cap, u);
@@ -665,21 +666,21 @@ struct SessionState {
         for (const auto& l : w.lanes)
             append_lane_tokens(w, l, l.proposal ? &w.proposals[*l.proposal] : nullptr);
     }
-    static std::array<TargetAttentionSpec, kRanks>
+    static std::vector<TargetAttentionSpec>
     make_attention_specs(std::array<RankWave, kRanks>& waves, int dp) {
         const bool trim = should_trim(waves, dp);
-        std::array<TargetAttentionSpec, kRanks> specs{};
+        std::vector<TargetAttentionSpec> specs(as<sz>(dp));
         for (int r = 0; r < dp; ++r) {
             auto& w = waves[r];
-            const i32 rows = build_attention_rows(w, trim);
-            specs[r] = {w.attention, rows, !w.images.empty(), is_full_verification(w)};
+            const i32 n = build_attention_rows(w, trim);
+            specs[r] = {w.attention, n, !w.images.empty(), is_full_verification(w)};
         }
         return specs;
     }
-    static std::array<TargetRankBatch, kRanks> make_batches(std::array<RankWave, kRanks>& waves,
-                                                            int dp, bool attention_ready = false) {
+    static std::vector<TargetRankBatch> make_batches(std::array<RankWave, kRanks>& waves, int dp,
+                                                     bool attention_ready = false) {
         const bool trim = attention_ready ? false : should_trim(waves, dp);
-        std::array<TargetRankBatch, kRanks> batches{};
+        std::vector<TargetRankBatch> batches(as<sz>(dp));
         for (int r = 0; r < dp; ++r) {
             auto& w = waves[r];
             if (!attention_ready)
@@ -811,7 +812,7 @@ struct SessionState {
                 }
         return total;
     }
-    bool try_device_handoff(const std::array<DraftModel*, kRanks>& drafts) {
+    bool try_device_handoff(std::span<DraftModel* const> drafts) {
         if (!model.state_->can_device_handoff())
             return false;
         std::array<std::array<std::array<i32, 4>, lane_limit>, kRanks> abuf{};
@@ -833,15 +834,15 @@ struct SessionState {
             }
             asp[r] = {abuf[r].data(), w.lanes.size()};
         }
-        return model.state_->forward_from_draft(drafts, asp), true;
+        return model.state_->forward_from_draft(drafts, {asp.data(), as<sz>(dp_ranks)}), true;
     }
-    void collect_proposals(const std::array<DraftModel*, kRanks>& drafts) {
+    void collect_proposals(std::span<DraftModel* const> drafts) {
         auto props = DraftModel::finish_propose_wave(drafts);
         for (int r = 0; r < dp_ranks; ++r)
             waves[r].proposals = std::move(props[r]);
     }
     Runtime& rt;
-    int dp_ranks = kRanks;
+    int dp_ranks = 4, world = 4;
     Opts opts;
     std::shared_ptr<SglangGpuCommGroupV2> group;
     DevicePools pools;
@@ -895,13 +896,9 @@ void Session::admit(i32 rank, i32 lane, const SglangModelRequestV2& req,
         s.media[rank][lane] = {dep.restore_slot, {dep.captures[0], dep.captures[1]}};
     }
     const auto drafts = s.model.draft();
-    if (s.rt.settings.tp_size > 1) {
-        for (auto* d : drafts)
-            if (d != nullptr)
-                d->reset(lane);
-    } else if (auto* d = drafts[rank]; d != nullptr) {
-        d->reset(lane);
-    }
+    for (int r = 0; r < s.world; ++r)
+        if ((s.rt.settings.tp_size > 1 || r == rank) && drafts[r] != nullptr)
+            drafts[r]->reset(lane);
     s.reqs[rank][lane].emplace(std::move(admitted));
 }
 void Session::cancel(i32 rank, i32 lane) {
@@ -936,18 +933,17 @@ int Session::advance(uint64_t wave_id, std::span<const SglangModelDepRankPlanV2>
     for (int r = 0; r < s.dp_ranks; ++r) {
         if (plans[r].rank != r)
             throw std::invalid_argument("DeepSeek wave rank plans must be in rank order");
-        s.prepare_rank(s.waves[r], plans[r], drafts[r]);
-        dreqs[r] = s.waves[r].drafts, propose |= !dreqs[r].empty(),
-        has_rows |= !s.waves[r].lanes.empty();
+        s.prepare_rank(s.waves[r], plans[r], drafts[r]), dreqs[r] = s.waves[r].drafts;
+        propose |= !dreqs[r].empty(), has_rows |= !s.waves[r].lanes.empty();
     }
     const bool graphs = s.opts.cuda_graphs != 0 && has_rows;
     try {
         const DevicePoolScope scope(s.pools);
         bool dev_handoff = false;
         if (propose) {
-            DraftModel::launch_propose_wave(drafts, dreqs, graphs),
-                s.model.prepare_attention(SessionState::make_attention_specs(s.waves, s.dp_ranks),
-                                          graphs);
+            DraftModel::launch_propose_wave(drafts, {dreqs.data(), as<sz>(s.world)}, graphs);
+            s.model.prepare_attention(SessionState::make_attention_specs(s.waves, s.dp_ranks),
+                                      graphs);
             dev_handoff = s.try_device_handoff(drafts);
             if (!dev_handoff)
                 s.collect_proposals(drafts);

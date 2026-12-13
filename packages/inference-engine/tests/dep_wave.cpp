@@ -15,8 +15,8 @@
 namespace {
 namespace detail = sglang::engine::detail;
 using Location = std::source_location;
-constexpr detail::PrefillCapArgs mixed{4, 32768, true, 1};
-constexpr detail::PrefillCapArgs wide{4, 32768, true, 3};
+constexpr detail::PrefillCapArgs mixed{4, 32768, true, {1, 1}};
+constexpr detail::PrefillCapArgs wide{4, 32768, true, {3, 3}};
 constexpr int decoder = sglang::engine::kMaxDepLanes - 1;
 constexpr int decode_phase = SGLANG_MODEL_DEP_PHASE_DECODE;
 constexpr int prefill_phase = SGLANG_MODEL_DEP_PHASE_PREFILL;
@@ -115,6 +115,12 @@ struct Scenario {
         require(ranks == static_cast<int>(prefill > 0) && maximum == prefill,
                 "Wrong prefill input to decode pacing");
     }
+    void fitting_arrivals(int count, Location caller = Location::current()) {
+        for (int i = 0; i < count; ++i) {
+            admit({0, 4096});
+            wave({{0, 0, 4096}}, wide, caller);
+        }
+    }
 };
 
 void remaining_work_and_replay() {
@@ -133,6 +139,7 @@ void no_size_cliff() {
         Scenario s;
         s.admit({9, 32000});
         s.wave({{9, 0, 4096}}, wide);
+        s.fitting_arrivals(6);
         s.admit({3, length});
         s.wave({{3, 0, 4096}}, wide);
         s.wave({{3, 4096, 8192}}, wide);
@@ -143,7 +150,7 @@ void no_size_cliff() {
 void fitting_oldest() {
     Scenario s;
     s.admit({9, 4096});
-    for (int wave = 0; wave < 2; ++wave) {
+    for (int wave = 0; wave < 8; ++wave) {
         s.admit({2, 2048});
         s.admit({1, 2048});
         s.wave({{2, 0, 2048}, {1, 0, 2048}}, wide);
@@ -151,23 +158,65 @@ void fitting_oldest() {
     s.admit({1, 2048});
     s.wave({{9, 0, 4096}}, wide);
 }
-void continuous_fitting_arrivals() {
-    Scenario s;
-    s.admit({9, 60000});
-    s.admit({3, 24000});
-    std::array<int, sglang::engine::kMaxDepLanes> served{};
-    int arrival = 10;
-    for (const int lane : {10, 11, 9, 9, 3, 9, 9, 3, 9, 9, 12, 9}) {
-        s.admit({arrival++, 4096});
-        s.wave({{lane, served[lane], served[lane] + 4096}}, wide);
-        served[lane] += 4096;
+void short_after_two_predecessors() {
+    for (const int length : {512, 6144}) {
+        Scenario s{detail::DepRank{1024}};
+        s.admit({9, 65536});
+        s.admit({4, 81920});
+        s.admit({2, 8192});
+        s.wave({{2, 0, 4096}}, wide);
+        s.wave({{2, 4096, 8192}}, wide);
+        s.admit({1, length});
+        if (length == 512) {
+            s.wave({{1, 0, 512}, {9, 0, 3584}}, wide);
+        } else {
+            s.wave({{1, 0, 4096}}, wide);
+            s.wave({{1, 4096, 6144}, {9, 0, 2048}}, wide);
+        }
     }
+}
+struct ArrivalCase {
+    int first;
+    int second;
+    int first_by;
+    int both_by;
+};
+void continuous_fitting_arrivals(ArrivalCase input) {
+    Scenario s{detail::DepRank{1536}};
+    constexpr std::array<int, 2> lanes{decoder - 1, decoder - 2};
+    s.admit({lanes[0], input.first});
+    s.admit({lanes[1], input.second});
+    std::array<int, 2> bypassed{};
+    for (int wave = 1; wave <= input.both_by; ++wave) {
+        s.admit({wave - 1, 4096});
+        detail::DepWave w(4);
+        detail::dep_plan_prefill(s.rank, 0, w, 4096, true);
+        expect(w.plans[0].lane_count == 1 && w.pre == 4096, "Lost a mixed service opportunity");
+        const auto& span = w.lanes[0][0];
+        auto& job = *s.rank.lanes.at(span.lane);
+        expect(span.phase == prefill_phase && span.begin == job.pos && span.end == job.pos + 4096,
+               "Discontinuous mixed prefill");
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto& older = s.rank.lanes[lanes[i]];
+            if (older && job.seq > older->seq) {
+                bypassed[i] += span.end - span.begin;
+                expect(2 * bypassed[i] <= 65536 + older->pos, "Younger arrivals exceeded bound");
+            }
+        }
+        job.commit_position(span.end);
+        if (job.pos == job.pend)
+            s.retire(span.lane);
+        if (wave == input.first_by)
+            expect(!s.rank.lanes[lanes[0]], "Oldest missed completion bound");
+        if (!s.rank.lanes[lanes[0]] && !s.rank.lanes[lanes[1]])
+            return;
+    }
+    throw std::runtime_error("Both predecessors must finish under sustained arrivals");
 }
 void one_row_refund() {
     Scenario s;
     auto& oldest = s.admit({9, 32000});
-    s.admit({3, 4096});
-    s.wave({{3, 0, 4096}}, wide);
+    s.fitting_arrivals(7);
     s.admit({4, 4095});
     s.wave({{4, 0, 4095}, {9, 0, 1}}, wide);
     s.admit({5, 2});
@@ -176,15 +225,16 @@ void one_row_refund() {
     const auto& first = w.lanes[0][0];
     expect(w.width == 1 && first.lane == 9 && first.begin == 1 && first.end == 4097,
            "One residual row allowed a two-row bypass");
-    expect(oldest.bypass_debt == 16381, "Uncommitted work repaid bypass debt");
+    expect(oldest.bypass_debt == 65533, "Uncommitted work repaid bypass debt");
     oldest.commit_position(2);
-    expect(oldest.bypass_debt == 16380, "Partial commit repaid the full plan");
+    s.admit({1, 3});
     s.wave({{5, 0, 2}, {9, 2, 4096}}, wide);
 }
 void decode_and_short_prefill_residual() {
     Scenario s;
-    s.admit({decoder, 64});
     s.admit({2, 30000});
+    s.fitting_arrivals(6);
+    s.admit({decoder, 64});
     s.admit({3, 8192});
     s.admit({4, 8192});
     s.admit({5, 1034});
@@ -198,20 +248,20 @@ void decode_and_short_prefill_residual() {
 void available_after_decode() {
     Scenario s;
     s.admit({2, 30000});
+    s.fitting_arrivals(6);
     s.admit({3, 8193});
     s.wave({{3, 0, 4096}}, wide);
-    s.wave({{3, 4096, 6150}}, {4, 2054, true, 3});
+    s.wave({{3, 4096, 6150}}, {4, 2054, true, {3, 3}});
     s.admit({decoder, 64});
     s.wave({{decoder, 64, 70}, {3, 6150, 8192}});
-    s.wave({{decoder, 70, 76}, {2, 0, 2042}});
-    s.wave({{decoder, 76, 82}, {3, 8192, 8193}, {2, 2042, 4083}});
+    s.wave({{decoder, 70, 76}}, {4, 6, true, {1, 1}});
+    s.wave({{decoder, 76, 82}, {2, 0, 2042}});
+    s.wave({{decoder, 82, 88}, {3, 8192, 8193}, {2, 2042, 4083}});
 }
 void cancellation_and_slot_reuse() {
     Scenario s;
     auto& oldest = s.admit({2, 30000});
-    s.admit({3, 8192});
-    s.wave({{3, 0, 4096}}, wide);
-    s.wave({{3, 4096, 8192}}, wide);
+    s.fitting_arrivals(8);
     fill_output(oldest);
     s.admit({4, 2048});
     s.wave({{4, 0, 2048}});
@@ -233,27 +283,28 @@ void tiny_cap_and_backpressure() {
     s.admit({3, 12});
     for (const auto prompt : {Prompt{2, 1}, Prompt{1, 8}})
         fill_output(s.admit(prompt));
-    s.wave({{decoder, 64, 70}}, {4, 6, true, 1});
-    s.wave({{decoder, 70, 76}, {3, 0, 1}}, {4, 7, true, 1});
+    s.wave({{decoder, 64, 70}}, {4, 6, true, {1, 1}});
+    s.wave({{decoder, 70, 76}, {3, 0, 1}}, {4, 7, true, {1, 1}});
 }
 void legacy_order() {
     Scenario pure;
     pure.admit({2, 32000});
     pure.admit({1, 5000});
-    pure.wave({{2, 0, 2048}}, {4, 2048, false, 1});
-    pure.wave({{1, 0, 5000}, {2, 2048, 5240}}, {4, 32768, false, 1});
+    pure.wave({{2, 0, 2048}}, {4, 2048, false, {1, 1}});
+    pure.wave({{1, 0, 5000}, {2, 2048, 5240}}, {4, 32768, false, {1, 1}});
     Scenario single;
     single.admit({decoder, 64});
     single.admit({2, 32000});
     single.admit({1, 5000});
-    single.wave({{decoder, 64, 70}, {2, 0, 2042}}, {1, 32768, true, 1});
+    single.wave({{decoder, 64, 70}, {2, 0, 2042}}, {1, 32768, true, {1, 1}});
 }
 
 struct PressureCase {
-    std::array<int, 3> rows;
+    std::array<int, 4> rows;
     int heavy;
     int cap;
     int debt;
+    int holds;
 };
 void mixed_pressure(PressureCase input, Location caller = Location::current()) {
     std::array<Scenario, 4> group;
@@ -264,10 +315,14 @@ void mixed_pressure(PressureCase input, Location caller = Location::current()) {
         job.pos = job.pend;
         w.add(3, job, decode_phase, job.pos + 6);
     }
-    for (int r = 0; r < 3; ++r) {
-        group[r].admit({1, 1});
+    int ready = 0;
+    for (int r = 0; r < 4; ++r) {
+        if (input.rows[r] == 0)
+            continue;
+        ++ready;
+        group[r].admit({24, 1});
         if (input.rows[r] > 1)
-            group[r].admit({2, 8052 + input.rows[r] - 1, 8192});
+            group[r].admit({25, 8052 + input.rows[r] - 1, 8192});
     }
     group[3].admit({21, 2048}).mark_cancelled();
     group[3].admit({22, 1}).in.abort_ctl = aborted;
@@ -276,39 +331,45 @@ void mixed_pressure(PressureCase input, Location caller = Location::current()) {
     detail::PrefillPressure pressure;
     for (const auto& s : group)
         pressure.add(s.rank);
-    expect(pressure.ready == 3 && pressure.heavy == input.heavy, "Wrong rank pressure", caller);
+    expect(pressure.ready == ready && pressure.heavy == input.heavy, "Wrong pressure", caller);
     int debt = 0;
     int hold = 0;
     expect(!detail::dep_decide_skip_prefill(4, w.dec, pressure, debt, hold),
            "Initial mixed wave held below 36 decodes", caller);
-    const int cap = detail::dep_prefill_cap({4, 32768, true, pressure.heavy});
-    expect(cap == input.cap, "Light ranks changed the mixed cap", caller);
-    for (int r = 0; r < 4; ++r)
+    const int cap = detail::dep_prefill_cap({4, 32768, true, pressure});
+    expect(cap == input.cap, "Wrong cap for ready and heavy ranks", caller);
+    for (int r = 0; r < 4; ++r) {
         detail::dep_plan_prefill(group[r].rank, r, w, cap, true);
-    for (int r = 0; r < 3; ++r)
-        expect(w.rows[r] == std::min(input.rows[r], input.cap), "Wrong rank budget", caller);
-    expect(w.rows[3] == 120, "Unavailable prefills scheduled with decode", caller);
+        const int wanted = input.rows[r] + (r == 3 ? 120 : 0);
+        expect(w.rows[r] == std::min(wanted, input.cap), "Wrong rank budget", caller);
+    }
     const auto [ranks, maximum] = detail::dep_planned_prefill_stats(w);
-    expect(ranks == 3 && maximum == std::min(input.rows[0], input.cap),
+    expect(ranks == ready && maximum == std::min(input.rows[0], input.cap),
            "Wrong planned prefill rows across ranks", caller);
     debt = detail::dep_next_decode_debt({debt, w.dec, ranks, maximum});
-    expect(debt == input.debt, "Wrong decode debt for a three-rank prefill", caller);
+    expect(debt == input.debt, "Wrong decode debt for planned prefill", caller);
     expect(detail::dep_decide_skip_prefill(4, w.dec, pressure, debt, hold) == (input.debt > 0),
            "Mixed wave ignored decode debt", caller);
     debt = 0;
-    expect(detail::dep_decide_skip_prefill(4, 36, pressure, debt, hold) == (input.heavy < 3),
-           "Light ranks defeated initial decode hold", caller);
+    for (int i = 0; i < input.holds; ++i)
+        expect(detail::dep_decide_skip_prefill(4, 36, pressure, debt, hold),
+               "Light ranks defeated initial decode hold", caller);
     expect(!detail::dep_decide_skip_prefill(4, 36, pressure, debt, hold),
-           "Three ready ranks held longer than one wave", caller);
+           "Ready prefill held too long", caller);
 }
 void pressure_boundaries() {
-    mixed_pressure({{30000, 1, 1}, 1, 2048, 1});
-    mixed_pressure({{30000, 30000, 1}, 2, 3072, 1});
-    mixed_pressure({{30000, 30000, 30000}, 3, 4096, 1});
-    mixed_pressure({{30000, 2048, 2048}, 1, 2048, 1});
-    mixed_pressure({{30000, 2049, 2049}, 3, 4096, 1});
-    mixed_pressure({{1024, 1, 1}, 0, 2048, 0});
-    mixed_pressure({{1025, 1, 1}, 0, 2048, 1});
+    mixed_pressure({{30000, 0, 0, 0}, 1, 2048, 1, 3});
+    mixed_pressure({{30000, 1, 0, 0}, 1, 3072, 1, 1});
+    mixed_pressure({{30000, 1, 1, 0}, 1, 3072, 1, 1});
+    mixed_pressure({{30000, 30000, 1, 0}, 2, 3072, 1, 1});
+    mixed_pressure({{30000, 30000, 30000, 0}, 3, 4096, 1, 0});
+    mixed_pressure({{30000, 1, 1, 30000}, 2, 3072, 1, 1});
+    mixed_pressure({{30000, 30000, 1, 30000}, 3, 4096, 1, 0});
+    mixed_pressure({{30000, 30000, 30000, 30000}, 4, 4096, 1, 0});
+    mixed_pressure({{30000, 2048, 2048, 0}, 1, 3072, 1, 1});
+    mixed_pressure({{30000, 2049, 2049, 0}, 3, 4096, 1, 0});
+    mixed_pressure({{1024, 1, 1, 0}, 0, 3072, 0, 1});
+    mixed_pressure({{1025, 1, 1, 0}, 0, 3072, 1, 1});
 }
 void pacing_transitions() {
     struct Tier {
@@ -444,7 +505,9 @@ int main() {
         remaining_work_and_replay();
         no_size_cliff();
         fitting_oldest();
-        continuous_fitting_arrivals();
+        short_after_two_predecessors();
+        continuous_fitting_arrivals({65536, 81920, 32, 54});
+        continuous_fitting_arrivals({81920, 65536, 38, 52});
         one_row_refund();
         decode_and_short_prefill_residual();
         available_after_decode();

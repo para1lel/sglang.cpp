@@ -11,7 +11,7 @@ namespace {
 using Clock = EngineService::Clock;
 using Lock = std::scoped_lock<std::mutex>;
 constexpr int kBasePrefillRows = 2048;
-constexpr int kBypassDebtLimit = 16384;
+constexpr int kBypassDebtLimit = 65536;
 }
 int dep_pages_for(int tok) noexcept {
     return (tok + kDepPageToks - 1) / kDepPageToks;
@@ -255,10 +255,12 @@ void PrefillPressure::add(const DepRank& rk) {
     heavy += static_cast<int>(rows > kBasePrefillRows);
 }
 int dep_prefill_cap(PrefillCapArgs args) noexcept {
-    static constexpr std::array<int, 5> kCaps{kBasePrefillRows, kBasePrefillRows, 3072, 4096, 4096};
-    const int idx = args.dp_ranks == 1 ? 0 : std::clamp(args.heavy_ranks, 0, 4);
-    return std::min(args.max_target_rows,
-                    args.any_decode ? kCaps[static_cast<std::size_t>(idx)] : 8192);
+    int cap = kBasePrefillRows;
+    if (!args.any_decode)
+        cap = 8192;
+    else if (args.dp_ranks > 1 && args.pressure.ready >= 2)
+        cap = args.pressure.heavy >= 3 ? 4096 : 3072;
+    return std::min(args.max_target_rows, cap);
 }
 void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode) {
     if (w.rows[r] >= pre_cap)

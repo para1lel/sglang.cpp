@@ -604,8 +604,8 @@ struct DepEngine final : EngineService {
                 pressure.add(rk);
         const bool skip_prefill =
             detail::dep_decide_skip_prefill(dp_ranks, dec_lanes, pressure, decode_debt, pre_hold);
-        const int cap = detail::dep_prefill_cap(
-            {dp_ranks, opt.dep.max_target_rows, any_decode, pressure.heavy});
+        const int cap =
+            detail::dep_prefill_cap({dp_ranks, opt.dep.max_target_rows, any_decode, pressure});
         for (int r = 0; r < dp_ranks; ++r)
             plan_rank(m, r, w, {any_decode, skip_prefill ? 0 : cap});
         if (w.width == 0 && skip_prefill)

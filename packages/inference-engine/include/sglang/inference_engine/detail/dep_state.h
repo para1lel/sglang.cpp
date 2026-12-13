@@ -125,7 +125,7 @@ struct PrefillCapArgs {
     int dp_ranks;
     int max_target_rows;
     bool any_decode;
-    int heavy_ranks;
+    PrefillPressure pressure;
 };
 int dep_prefill_cap(PrefillCapArgs args) noexcept;
 void dep_plan_prefill(DepRank& rk, int r, DepWave& w, int pre_cap, bool any_decode);

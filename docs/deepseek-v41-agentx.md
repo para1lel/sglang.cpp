@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash AgentX on four B200s
 
-**[Stage 5 parity failed](#formal-dep4-result).** `bbbb555a28` was valid. The baseline remains `082c5b54`. See the [AgentX standard](performance.md#agentx-performance-standard), [Engram contract](engram-host-offload.md) and `benchmarks/agentx/deepseek_v41_report.html`.
+[Formal DEP4 result](#formal-dep4-result) · [AgentX standard](performance.md#agentx-performance-standard) · [Engram contract](engram-host-offload.md)
 
 ## Frozen inputs
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | Checkpoint & tokenizer | `/data1/shared/dongwu.chen/DeepSeek-V4.1-Flash`, alias `DeepSeek-V4.1-Flash`, base `314113f8a7dadb388215396ba5fbee2c610a04d6` |
 | vLLM & router | `/data1/shared/dongwu.chen/environments/vllm-08c86d27333c/venv`, commit `08c86d27333cce0d8ac73c587e562394bf1ae0be`, wheel `0.34.1rc1.dev457+g08c86d273`, `vllm-router==0.1.17` |
-| Reference recipe | `b200_agentx_dep` / `dep4_c66` (local K5 DSpark, published InferenceX C66 synthetic acceptance 3.51) |
+| Reference recipe | `b200_agentx_dep` / `dep4_c66` (local K5 DSpark) |
 | Replay harness | `agentx-harness==1.0.14` (`benchmarks/agentx/pixi.lock`) |
 | CUTLASS headers | Official NVIDIA CUTLASS `v4.9.0` (`0383f97e16189dd5872503395e2f9be7dcf26c3f`, `cutlass-4.9.0.tar.gz`) |
 | Native LMCache | Standalone CPU-only LMCache `v0.5.9` (`1f3b3a4732d912fb91d93828f83f2e374a234671`, `/data1/shared/dongwu.chen/environments/lmcache-0.5.9`) |
@@ -66,7 +66,7 @@ All topologies default to host Engram and [tiered LMCache](plugins.md#deepseek-e
 Check `GET /server_info`. Allow [32 GiB spare](development.md#plugin-boundaries-and-verification) during Engram allocation.
 
 - **Engram** requires `engram_offload.enabled=true` and `host_bytes=202758032400`. Expect the first GPU’s `numa_node` for `backing=cumem_host_numa`. Registered anonymous memory gives `mmap_thp_pinned`. Different backings give `mixed`. Node `-1` indicates unknown or inconsistent placement. Check `prefetch_overlap` and `background_ctas` (cap 24). [Measure overlap](performance.md#operator-qualification) separately.
-- **Page size** follows driver policy. `vmm_alignment_bytes` measures alignment. `huge_pages=true` requires full host `smaps` coverage. Driver evidence indicated 4 KiB across 96 DEP4 allocations and 384 mappings without inspecting GPU page tables.
+- **Page size** follows driver policy. `vmm_alignment_bytes` measures alignment. `huge_pages=true` requires full host `smaps` coverage. Use driver allocation and mapping records to infer page size. They do not directly expose GPU page tables.
 - **Capacity** requires DEP4 `dep_cache_pages_per_rank` ≥300,000. Expect `lmcache.enabled=true`, `ready=true` and `storage=dram_disk`. Compare `dram_capacity_bytes` and `disk_capacity_bytes` against [limits](plugins.md#deepseek-external-kv-storage) from `startup_mem_available_bytes`, `startup_shm_available_bytes` and `startup_disk_available_bytes`. `staging_capacity_bytes` repeats `dram_capacity_bytes`.
 - Verify [LMCache counters and disk control](development.md#plugin-boundaries-and-verification).
 
@@ -85,10 +85,12 @@ Start one arm at a time. For native Release, set `install_prefix`. Require HTTP 
 
 ```bash
 # Reference arm
+mkdir -p "$PWD/artifacts"
 server_log=$(mktemp "$PWD/artifacts/vllm-deepseek-v41-startup.XXXXXX.log")
 bash benchmarks/agentx/serve-hbm.sh vllm-deepseek-v41 > "$server_log" 2>&1
 
 # Native arm (--topology tp4 | tep4 | dep4)
+mkdir -p "$PWD/artifacts"
 server_log=$(mktemp "$PWD/artifacts/native-deepseek-v41-startup.XXXXXX.log")
 bash benchmarks/agentx/serve-deepseek-v41.sh native-deepseek-v41 17384 \
     "$install_prefix/bin/sglang-server" "$install_prefix/bin/runtime.json" \
@@ -97,9 +99,10 @@ bash benchmarks/agentx/serve-deepseek-v41.sh native-deepseek-v41 17384 \
 
 Match `server_log`, `arm` and `server_url` (`server_ready`). Use `native` on port 17384 or `vllm` on 8000. Leave `AGENTX_CONCURRENCY` unset.
 
-Keep both tiers enabled. Record external activity. For the 1,200 s diagnostic, substitute `deepseek-v41-c128-screen` and `--screen` for `deepseek-v41-c128` and `--require-valid`. Proceed only without material throughput or P90 interactivity regression. Require zero formal errors, clean shutdown and no headline regression against `082c5b54`.
+Keep both tiers enabled. Record external activity. For the 1,200 s diagnostic, substitute `deepseek-v41-c128-screen` and `--screen` for `deepseek-v41-c128` and `--require-valid`. Proceed only without material throughput or P90 interactivity regression. Apply the [Stage 5 acceptance criteria](engram-host-offload.md#verification-and-acceptance-gates) separately from submission validity.
 
 ```bash
+mkdir -p "$PWD/artifacts"
 run=$(mktemp -d "$PWD/artifacts/deepseek-v41-${arm}.XXXXXX")
 AGENTX_SERVER_LOG="$server_log" bash benchmarks/agentx/run-agentx.sh deepseek-v41-c128 \
     "$server_url" DeepSeek-V4.1-Flash "$run/replay" &&
@@ -107,58 +110,25 @@ python3 benchmarks/agentx/score.py "$run/replay" --chips 4 --concurrency 128 \
     --manifest "$run/replay/dataset-manifest.json" --require-valid > "$run/score.json"
 ```
 
-## DEP4 gateway screen
-
-Historical c=128 screens ran 1,200 s with 333,538 pages/rank. CPU overlap limits attribution. The archived control saw GPU contention.
-
-| Configuration | Output / input tok/s/chip | P90 TTFT / ITL (ms) | P90 tok/s/user | KV hit |
-| --- | ---: | ---: | ---: | ---: |
-| Archived, LMCache disabled `c2412f82` | 1,375.21 / 146,262.95 | 1,108.22 / 12.934 | 61.36 | 95.446% |
-| Tiered direct `52101754da` | 1,372.11 / 145,473.62 | 1,081.55 / 13.279 | 59.99 | 95.554% |
-| Tiered gateway `bbbb555a28` | 1,357.47 / 142,603.12 | 1,131.15 / 13.236 | 59.26 | 95.475% |
-| `bbbb555a28` vs. direct | −1.07% / −1.97% | +4.59% / −0.32% | −1.22% | −0.079 pp |
-| Gateway `68345b85a1` (admitted prefill weight 0.13) | 1,351.27 / 141,456.02 | 837.65 / 13.558 | 60.29 | 95.488% |
-| Combined fixes `d804ae8f5f` (failed screen) | 1,362.62 / 144,884.57 | 1,526.80 / 12.901 | 57.59 | 95.522% |
-| Combined release `6fa43988` | 1,369.13 / 145,448.61 | 1,032.84 / 12.851 | 60.87 | 95.573% |
-| Hold threshold `2530922c` | 1,357.36 / 145,424.61 | 922.11 / 13.115 | 61.74 | 95.564% |
-
-`bbbb555a28` recorded 6,738 error-free turns and 8,164 matched assignments. All 1,521 sessions retained affinity.
-
-`68345b85a1` versus `bbbb555a28` cut P90 TTFT 25.95% but raised ITL 2.43%. Waits over 20 s rose from one to seven. Among 325 matched turns with 8,193–16,384 uncached control tokens, P90 TTFT rose from 4,428 to 6,176 ms.
-
-`d804ae8f5f` failed against `68345b85a1` with 82.27% higher P90 TTFT despite 4.85% lower ITL. See [matched cohorts](lessons.md#l025--fitting-prefill-chunks-bypassed-the-fairness-limit).
-
-Compared with `6fa43988`, the [`2530922c` screen](performance.md#two-heavy-ranks) recorded 10.72% lower P90 TTFT and 2.06% higher P90 ITL.
-
 ## Formal DEP4 result
 
-**Historical `bbbb555a28`, `submission_valid=true`, failed parity.** The 3,600 s c=128 run achieved 100% TTFT and ITL duration coverage. Deltas use unrounded scores against published baselines.
+**Revision `05115c69ba8e7b3e7c43dbcfe8fe1998f9fc1a96` passed AgentX validation** (`--require-valid` exited 0, `submission_valid=true`). The run did not meet the [Stage 5 no-regression requirements](engram-host-offload.md#verification-and-acceptance-gates).
 
-| Metric | Sealed `082c5b54` | Gateway `bbbb555a28` | Change |
-| --- | ---: | ---: | ---: |
-| Output tok/s/chip | 1,338.29 | 1,318.19 | −1.50% |
-| Input tok/s/chip | 167,273.28 | 162,729.29 | −2.72% |
-| P90 interactivity tok/s/user | 68.44 | 64.45 | −5.84% |
-| P90 TTFT (ms) | 785.78 | 890.95 | +13.38% |
-| P90 ITL (ms) | 11.88 | 12.54 | +5.56% |
-| Actual KV hit | 96.57% | 96.519% | −0.051 pp |
-| Theoretical KV hit | 96.94% | 96.902% | −0.038 pp |
-| HBM pages/rank | 112,920 | 333,538 | +220,618 |
+The native gateway served 128 lanes on four NUMA0 B200s with host Engram and both LMCache tiers enabled. Dispatch lasted 3,600 s with a 30 s drain. TTFT and ITL each covered 100% of the profiling duration.
 
-All 18,281 profiling turns finalized with zero errors or exclusions. Drain cancelled two additional requests. Seven of 1,422 HTTP 200 warmup streams had empty content and triggered `InvalidInferenceResultError`. All 19,705 assignments matched by rank. All 3,032 sessions retained affinity.
+| Metric | Formal result |
+| --- | ---: |
+| Output tok/s/chip | 1,325.50 |
+| Input tok/s/chip | 165,194.41 |
+| P90 normalized end-to-end interactivity (tok/s/user) | 66.44 |
+| P90 TTFT | 753.60 ms |
+| P90 ITL | 12.36 ms |
+| Actual KV hit | 96.5396% |
+| Theoretical KV hit | 96.9160% |
+| HBM pages/rank | 333,538 |
 
-LMCache stored 525,954 pages and restored 36,450 without spills, disk reads or transfer errors. The cache recorded 14 partial stores and did not admit 139 pages. Cleanup succeeded and all 34 LMCache tests passed. CPU overlap appeared in 484 of 816 client samples and 11 startup samples. One client sample showed another GPU context.
-
-## Historical results (auto 0.92 KV)
-
-These 3,600 s NUMA0 runs predate host Engram, tiered storage and llm-d.
-
-| Sealed 3,600 s config (commit) | Out tok/s/chip | In tok/s/chip | P90 E2E tok/s/user | P90 TTFT / ITL (ms) | KV hit act / theo | Turns (err) | Pages/rank |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `TP4 · c=8` (`ac085115`) | 105.78 | 14,357.9 | 168.66 | 328.2 / 4.88 | 97.43% / 97.73% | 1,367 (0) | 144,558 |
-| `TEP4 · c=24` (`1cf85aea`) | 263.55 | 42,508.9 | 128.68 | 373.8 / 6.20 | 97.32% / 97.80% | 3,821 (0) | 144,147 |
-| `DEP4 · c=128` HBM-only (`d2984cd6`) | 1,333.65 | 166,219.5 | 66.04 | 846.1 / 12.25 | 96.45% / 96.93% | 18,404 (1) | 112,989 |
-| `DEP4 · c=128` disk L2 `v0.5.9` (`082c5b54`) | **1,338.29** | **167,273.28** | **68.44** | **785.78 / 11.88** | **96.57% / 96.94%** | **18,522 (0)** | 112,920 |
-
-- **Disk baseline** wrote 543,237 pages directly to disk (113.55 GiB) and reloaded 16,672 without transfer errors.
-- **Earlier C64 DEP4** compared `187cc6f3` with vLLM PR #11 ([L024](lessons.md#l024--single-rank-dep4-prefills-stalled-decode-behind-ep-barriers)).
+- **Coverage.** All 18,343 finalized profiling turns scored without errors or exclusions. Drain cancelled three additional requests. Five of 1,422 warmup streams returned HTTP 200 and `[DONE]` without content, triggering `InvalidInferenceResultError`.
+- **First-token latency.** P99 reached 6,659.17 ms. TTFT exceeded 5 s on 256 turns, 10 s on 84 and 20 s on 13. All 13 had at least 32,768 uncached tokens. The maximum was 75.29 s.
+- **Routing.** All 19,768 admissions reconciled by rank. Ranks 0–3 admitted 4,882, 5,186, 5,131 and 4,569 requests respectively. All 3,024 sessions retained affinity.
+- **LMCache.** The daemon stored 528,553 pages and restored 35,867 without spills, disk reads or transfer errors. It recorded 250 unadmitted pages, 13 partial stores and four dropped stores. The engine skipped 313 offloads.
+- **Placement.** Native and LMCache used CPUs 0–43, Envoy 44–45, EPP 46–47 and the client 48–63. CPU overlap appeared in 483 of 799 client samples and 21 additional startup samples. No client sample showed foreign GPU owners. Cleanup succeeded.

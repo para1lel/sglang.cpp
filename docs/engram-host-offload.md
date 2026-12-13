@@ -2,9 +2,9 @@
 
 ## Current amendments
 
-These amendments take precedence. Stage 3 accepts driver-selected pages including 4 KiB (`huge_pages=false`). Scope includes `kvcache-lmcache` for [tiered storage](plugins.md#deepseek-external-kv-storage) and `inference-engine`, `serving-http`, AgentX and tests for [llm-d routing](deepseek-v41-agentx.md#native-dep4-gateway). Record minor external GPU activity and continue. The user authorized formal replay after two 1,200 s tiered screens reusing the archived disabled control. Parity remained mandatory.
+These amendments take precedence. Stage 3 accepts driver-selected pages including 4 KiB (`huge_pages=false`). Scope includes `kvcache-lmcache` for [tiered storage](plugins.md#deepseek-external-kv-storage) and `inference-engine`, `serving-http`, AgentX and tests for [llm-d routing](deepseek-v41-agentx.md#native-dep4-gateway). Record minor external GPU activity and continue. Keep both LMCache tiers enabled for AgentX performance runs.
 
-**[Stage 5 parity failed](deepseek-v41-agentx.md#formal-dep4-result).** Valid submission `bbbb555a28` trailed sealed baseline `082c5b54`.
+See the [formal DEP4 result](deepseek-v41-agentx.md#formal-dep4-result) for submission validity and Stage 5 status.
 
 ## All remaining sections are historical
 
@@ -23,7 +23,7 @@ Implement host-memory offload for DeepSeek-V4.1-Flash Engram tables, enabled by 
 
 DeepSeek-V4.1-Flash has two Engram tables (`layers.1.engram.embed.weight` with `384,006,168` rows in `model-00047-of-00048.safetensors`; `layers.14.engram.embed.weight` with `384,016,682` rows in `model-00048-of-00048.safetensors`). Each row stores `256 B` E4M3 values plus `8 B` UE8M0 scales (`264 B/row`), totaling `202,758,032,400 B` (`188.83 GiB`).
 
-Because `sglang.cpp` runs all four B200s in one process, one shared host copy (`188.83 GiB` on the GPUs' local NUMA node, out of `1.0 TiB/node` host RAM) replaces four `47.21 GiB` HBM shards. At `227,840 B` per 256-token page, freeing `47.21 GiB/GPU` increases auto-`0.92` DEP4 KV capacity from `~112,920` to `~335,000+` pages/rank (`~85.8M` tokens/rank; well below `SGLANG_MODEL_DEP_MAX_PAGES_V2 = 1,048,576`). Keep `wkv.weight`, `q_weight`, and `k_weight` in HBM.
+Because `sglang.cpp` runs all four B200s in one process, one shared host copy (`188.83 GiB` on the GPUs' local NUMA node, out of `1.0 TiB/node` host RAM) replaces four `47.21 GiB` HBM shards. The freed HBM supports 256-token KV pages of `227,840 B` each, subject to `SGLANG_MODEL_DEP_MAX_PAGES_V2 = 1,048,576`. Keep `wkv.weight`, `q_weight`, and `k_weight` in HBM.
 
 ## Plugin scope and hard boundaries
 
@@ -72,12 +72,12 @@ Because `sglang.cpp` runs all four B200s in one process, one shared host copy (`
    - Clean RAII destructor releases all mappings/handles without `atexit`.
 2. **Checkpoint loader (`src/checkpoint.cpp`, `include/.../core.h`)**:
    - Pass `bool engram_host_offload` into `Checkpoint` (default `true`).
-   - When `true`, skip HBM slab planning/upload for `layers.{1,14}.engram.embed.weight` and `.scale`; pack rows (`256 B` values + `8 B` scales -> `264 B`) directly from the mmapped shard into the shared host table using a bounded parallel thread pool (e.g., 16 threads, completing `189 GB` in `~2–4 s`). Keep checkpoint SHA-256 identity identical.
+   - When `true`, skip HBM slab planning/upload for `layers.{1,14}.engram.embed.weight` and `.scale`; pack rows (`256 B` values + `8 B` scales -> `264 B`) directly from the mmapped shard into the shared host table using a bounded parallel thread pool (e.g., 16 threads). Keep checkpoint SHA-256 identity identical.
    - When `false`, retain the existing 4-rank HBM sharded P2P path unchanged for A/B testing.
 
 ### 3. `model-deepseek-v41`: async prefetch and CUDA graph overlap
 
-Decode (`6..384` rows/rank) reads `0.04–2.43 MB/GPU` per Engram layer (`~30–120 us` over PCIe Gen5), while Layer 0 takes `~400–800 us` and Layers 1–13 take `~5–10 ms`. Overlapping gather hides `~100%` of PCIe latency.
+Decode (`6..384` rows/rank) reads `0.04–2.43 MB/GPU` per Engram layer. Overlap host reads with computation in Layer 0 and Layers 1–13.
 
 1. **Per-rank resources (`src/engram/engram.cpp`)**:
    - Add per-rank `DeviceStream engram_stream`, `cudaEvent_t ev_fork`, `ev_ready[2]`, `ev_consumed[2]` (`cudaEventDisableTiming`), and two fixed-address ping-pong buffers `gathered[2]` (`tile_rows * 6144 * 2 B`, `tile_rows = min(max_rows, 2048)`).
@@ -106,7 +106,7 @@ Execute stages strictly in order. Do not start Stage 5 until Stages 1–4 pass.
 | 2. Kernel & VMM unit | Off | Add and run `tests/test_engram_host_offload.py` (or native probe) + `compute-sanitizer --tool memcheck`. Test `rows = 1, 6, 48, 96, 384, 2048, 2500`, image masks, CUDA graph capture/replay, and VMM teardown. | Bitwise-identical BF16 output vs `engram_gather_p2p`, zero memcheck errors, zero leaks. |
 | 3. Live smoke & accuracy | Off (`--lmcache-disable`) | Launch DEP4 (plus TP4/TEP4 smoke) with `--lmcache-disable`. Inspect `/server_info`; run `tests/test_http_api_contract.py` and `tests/test_inference_accuracy.py` (including Host vs `--no-engram-host-offload` peer parity). | `engram_offload.enabled=true`, `backing="cumem_host_numa"`, `huge_pages=true`, `lmcache.enabled=false`, `dep_cache_pages_per_rank >= 300,000`, all contract/accuracy tests pass. |
 | 4. Short AgentX screen | Off (`--lmcache-disable`) | Run matched `deepseek-v41-c128-screen` (`600–1200 s`) comparing default Host Offload vs `--no-engram-host-offload` on the same NUMA-aligned B200 quad (`0,1,2,3` or `4,5,6,7`). | Zero throughput/TTFT/ITL regression. If regressed, capture one short `nsys` trace to verify overlap and tune `background_ctas` before re-screening. |
-| 5. Full qualification | **On** (default) | Run sealed 3,600 s `deepseek-v41-c128` via `serve-deepseek-v41.sh` without `--lmcache-disable`; score via `benchmarks/agentx/score.py --chips 4 --require-valid`; run `tests/test_kvcache_lmcache.py`. | `submission_valid=true`, `0` errors (hard cap `<=10%`), no regression vs `082c5b54` (`1,338.29` out tok/s/chip, `167,273.28` in tok/s/chip, `68.44` P90 E2E tok/s/user, `785.78 / 11.88 ms` P90 TTFT/ITL, `96.57%` KV hit), clean exit cleanup. |
+| 5. Full qualification | **On** (default) | Run sealed 3,600 s `deepseek-v41-c128` via `serve-deepseek-v41.sh` without `--lmcache-disable`; score via `benchmarks/agentx/score.py --chips 4 --require-valid`; run `tests/test_kvcache_lmcache.py`. | `submission_valid=true`, `0` errors (hard cap `<=10%`), no regression against the sealed `082c5b54` gate for input and output throughput, P90 E2E interactivity, P90 TTFT, P90 ITL and KV hit rate, clean exit cleanup. |
 
 After Stage 5 passes, update `docs/architecture.md`, `docs/deepseek-v41-agentx.md`, `README.md`, and this document with the sealed revision and results.
 

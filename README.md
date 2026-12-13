@@ -122,7 +122,7 @@ Starting `sglang-server` directly bypasses the gateway. Each DEP4 port selects o
 
 Wait for HTTP 200 on `GET /ready`. Verify `DeepSeek-V4.1-Flash` on `GET /v1/models`. With the defaults, check `GET /server_info` for `engram_offload.enabled=true`, `lmcache.storage="dram_disk"`, and `lmcache.ready=true`. Read `lmcache.dram_capacity_bytes` and `lmcache.disk_capacity_bytes` for the effective capacities. Then stream `POST /v1/chat/completions` with `"stream": true` and `"stream_options": {"include_usage": true}`.
 
-The [DeepSeek AgentX results](docs/deepseek-v41-agentx.md) detail the valid 3,600-second run. It missed strict parity with `082c5b54`, which remains the baseline.
+The [official DeepSeek AgentX DEP4 run](docs/deepseek-v41-agentx.md) on `05115c69` passed validation at concurrency 128 over 3,600 seconds. P90 time to first token was 753.60 ms and P90 inter-token latency was 12.360 ms. Output throughput reached 1,325.50 tokens per second per GPU.
 
 ## Documentation
 

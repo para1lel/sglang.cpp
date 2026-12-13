@@ -66,13 +66,13 @@ A timed-out `nsys` session inherited all eight GPU ordinal/UUID lease FDs, block
 DeepSeek vision patch projection uses 588 BF16 elements/row (1,176 B pitch), leaving odd rows 8-byte aligned. Choose producer row pitch (e.g., 592 BF16 / 1,184 B) or prepack reusable operands to match the fastest aligned operator while zero-filling and masking padding.
 
 ## L022 · Width guards hid slower operators
-Narrow width guards sent DeepSeek DSpark W60 WO-B to a slow generic path (788 µs) and caused target W64/W72 buckets to miss retained attention; reusing padded W96 cut median cycle time 9.6–11.8%. Trace producer, consumer, and stream dispatch, compare padded graph reuse before adding widths, and remove confirmed slow fallthroughs.
+Narrow width guards sent DeepSeek DSpark W60 WO-B to a generic path and caused target W64/W72 buckets to miss retained attention. Trace dispatch through producer and consumer streams. Check padded W96 graph reuse before adding widths. Remove confirmed slow fallthroughs.
 
 ## L023 · Codebase compression introduced silent kernel and cache regressions
 Compressing kernels and cache helpers dropped `__shared__` before `alignas(...)` (16-byte shared-memory OOB writes in `text_normalization.cu` and `gdn_chunk.cu`), inverted the `!st.auto_ckpts` GDN checkpoint loan guard, and risked `ReplaySSM` `window < DR` ring overruns alongside HTTP wire regressions (duplicate `[DONE]`, unbracketed `output_ids`, narrow `/v1/score` integer parsing). Enforce ring geometry with `static_assert(window >= DR)`, run `compute-sanitizer --tool memcheck` after kernel refactors, and run `tests/test_http_api_contract.py` against live servers before qualification (`e916eea9`, `a675249c`).
 
 ## L024 · Single-rank DEP4 prefills stalled decode behind EP barriers
-In lock-step DEP4 waves, one rank running a long prefill stalled all other ranks' decode lanes behind EP collective barriers; full-60m C64 output also hit AgentX's `~13.53 s` closed-loop client think-time ceiling (`avg_active_concurrency ~ 21/64`). The historical fix used 2,048 mixed and 8,192 pure prefill rows, shorter jobs first and decode-only waves (`0d05732f`, `0f2a85e0`, `187cc6f3`). Separate wave efficiency from client think time.
+In lock-step DEP4 waves, a long prefill on one rank can stall every other rank’s decode lanes behind EP collective barriers. Check [mixed-wave limits](architecture.md#deepseek-v41-flash) and decode-only waves. Separate wave efficiency from client think time.
 
 ## L025 · Fitting prefill chunks bypassed the fairness limit
 
@@ -80,16 +80,7 @@ In lock-step DEP4 waves, one rank running a long prefill stalled all other ranks
 
 For each runnable predecessor, the [mixed planner](architecture.md#deepseek-v41-flash) enforces `2B ≤ 65,536 + S`. `B` counts younger rows planned ahead of it. `S` counts its committed prefill rows. Without service, at most 32,768 younger rows can pass. Exercise saturated predecessors, continuous arrivals, one-row progress and failed decode reservations in `tests/test_dep_wave.py`.
 
-At ≥36 decode lanes, two heavy ranks skip the extra prefill hold. `6fa43988` required three. Decode debt still takes precedence. With 16–35 decode lanes, planning over 1,024 prefill rows on any rank incurs one decode-only wave.
-
-**[Screen failed](deepseek-v41-agentx.md#dep4-gateway-screen).** `d804ae8f5f` finalized 6,787 turns without profiling errors. Drain cancelled three requests. With 8,192 initial bypass rows, waits over 20 s fell from seven to three versus `68345b85a1`. Interactivity fell 4.47%. 6,608 turns matched cached and output counts.
-
-| Uncached control tokens | Turns | P90 TTFT (ms), control → candidate |
-| --- | ---: | ---: |
-| 4,097–8,192 | 684 | 996 → 3,022 |
-| 8,193–16,384 | 329 | 6,412 → 4,819 |
-
-All 110 turns slowing by over one second in the first cohort overlapped an acknowledged same-rank request awaiting first content. Timestamps cannot reveal wave order or debt. Compare both cohorts alongside [long-job progress and decode pacing](performance.md#dep4-latency-diagnostic).
+At ≥36 decode lanes, two heavy ranks skip the extra prefill hold. Decode debt still takes precedence. With 16–35 decode lanes, planning over 1,024 prefill rows on any rank incurs one decode-only wave. Check [long-job progress and decode pacing](performance.md#dep4-latency-diagnostic) separately.
 
 ## L026 · Daemon liveness concealed loss of disk service
 
